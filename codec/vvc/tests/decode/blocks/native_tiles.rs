@@ -1,0 +1,225 @@
+//! VTM 24.0 low-delay, 10-bit 4:2:0, one rectangular slice.
+//! Reference samples can straddle the current tile's bounds even with
+//! the loop filters disabled across the tile edge.
+
+use super::{
+    BUDGET, BlockMapError, Decoder, InterMotion, TILE_CTU32_B, TILE_IMPLICIT_P, TILE_TB64_P,
+    alongside, assemble, assert_motion, changed_samples, check_inter_tile_tail, check_rows, coded,
+    native_sha256, replay_last_with_map, same_picture, trace_digest, without_suffix_sei_from,
+};
+
+// A checkerboard moves left by three and up by two samples. The P
+// stream has six WPP subsets with explicit sizes. The B stream uses
+// implicit sizes and enables TMVP. ALF_P has no row synchronization.
+const WPP_P: &[u8] = include_bytes!("../../vtm-tile-wpp-motion-p.vvc");
+const WPP_B: &[u8] = include_bytes!("../../vtm-tile-wpp-motion-b.vvc");
+const ALF_P: &[u8] = include_bytes!("../../vtm-tile-alf-motion-p.vvc");
+
+#[test]
+fn prediction_reads_across_tiles_regardless_of_the_loop_filter_boundary() {
+    for (bytes, entries, trace, hashes, (byte, mask), changes, isolated_hash) in [
+        (
+            WPP_P,
+            &[3, 1, 7, 7, 16][..],
+            "1c244f99e96753bcc23af828d7b60d54efcc0dae1c7a494ce04472105391a039",
+            [
+                "bb972e3bd0da02f3abbc23e676ea63ba22b911731955248987e936ed07951cee",
+                "bbf796abe8fd9d5cf2bbf48f18c8882a5efb8044ecb8f64179c394bf910415f0",
+                "9fdd099a6b6c1162419f94696311810d49c41485e2c8edbd6d634ddd48494237",
+            ],
+            (127, 128),
+            [[753, 310, 310], [760, 391, 364], [764, 493, 473]],
+            "ec1bf3e9179505b5c0e04b9bd91b4aa4294cd49fd288c34c16be86c60163f0a2",
+        ),
+        (
+            WPP_B,
+            &[][..],
+            "542eb9c757d705573e30ff1ba38fa741e6815967b16c4e204af2a6ddadd584b7",
+            [
+                "a965c5c441082d7fde0abacfa34d13737436d42345c1f353e9214865ee678fc4",
+                "deffd5e255b2bc2640bb314f06335e4fab55f2b0eb41cf9a3409ba1b297105bf",
+                "9e5094752bbd6ec24e2fed3dd8b3c114da959b7d319de521d09247586cbbc161",
+            ],
+            (167, 8),
+            [[326, 183, 176], [341, 199, 200], [377, 267, 250]],
+            "04c1b432ecee6875517c7a41dfed435251e66693a9905c7de39167c171689b73",
+        ),
+        (
+            ALF_P,
+            &[][..],
+            "75a51f6489f2c5cd533a46012f983a2eafd758bf6dd0b83520d26e48e8887bcc",
+            [
+                "0dbbfa9c37ce9006c3c40961f304496d50d933b742d36ef7baefff33333bd928",
+                "cbc4903de20d2bf6c0ed26d3c273f31ebbe5683baddd2fc98dfefa25b28a3a7f",
+                "81532a9f22bbb1672c9838b34c5117d9a4fda9d50f40ad40a9dd13efaa941ab0",
+            ],
+            (127, 8),
+            [[764, 14, 23], [1700, 28, 41], [1985, 31, 39]],
+            "bfc398fd48d65a8df0ba167c7bd8d356b8a87767050ccedf34ef863183396dbf",
+        ),
+    ] {
+        let pictures = check_rows(bytes, entries, trace, hashes);
+        let frames = assemble(bytes);
+        assert!(
+            !frames[0]
+                .config()
+                .sequence()
+                .prefix
+                .sps_ref_pic_resampling_enabled_flag
+        );
+        let last = replay_last_with_map(&frames, &pictures);
+        if bytes == WPP_P {
+            // A 64x64 CU reaches both adjacent tiles of the 144x144
+            // reference. A later CU uses the second reference slot.
+            assert_motion(&pictures[1], (64, 64), 0, 0, [48, 32]);
+            assert_motion(&last, (104, 140), 1, 0, [272, -112]);
+        } else if bytes == WPP_B {
+            let cu = last.block_map().unwrap().at(32, 32).unwrap();
+            assert_eq!((cu.rect.width, cu.rect.height), (32, 32));
+            assert_eq!(
+                cu.motion,
+                InterMotion::Translational([Some(coded(0, 1, 48, 32)); 2])
+            );
+            assert_motion(&last, (32, 84), 1, 0, [96, -624]);
+        } else {
+            assert_motion(&pictures[1], (4, 0), 0, 0, [-76, 0]);
+            assert_motion(&pictures[1], (16, 0), 0, 0, [1008, 160]);
+        }
+        let mut isolated = bytes.to_vec();
+        isolated[byte] ^= mask;
+        let controls = without_suffix_sei_from(&isolated, 0);
+        assert_eq!(controls.len(), pictures.len());
+        let mut observing = Decoder::with_block_maps(BUDGET);
+        let mut plain = Decoder::default();
+        for (i, frame) in controls.iter().enumerate() {
+            let grid = frame.config().picture().grid.as_ref().unwrap();
+            assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
+            let local = observing.decode(frame).unwrap().unwrap();
+            same_picture(&local, &plain.decode(frame).unwrap().unwrap());
+            assert_eq!(local.block_map(), pictures[i].block_map());
+            assert_eq!(changed_samples(&pictures[i], &local), changes[i]);
+            if i == 2 {
+                assert_eq!(native_sha256(&local), isolated_hash);
+            }
+        }
+    }
+}
+
+// One 144x144 SPS per stream. Replace PPS 0 at both P pictures
+// (§7.4.3.5), switching between 1x1 and 2x2 tile layouts. Retain
+// only the first DPH. Decode all three pictures afresh in VTM.
+const SWITCH_IN: &[u8] = include_bytes!("../../vtm-tile-switch-in.vvc");
+const SWITCH_OUT: &[u8] = include_bytes!("../../vtm-tile-switch-out.vvc");
+const SWITCH_WPP: &[u8] = include_bytes!("../../vtm-tile-switch-wpp.vvc");
+
+#[test]
+fn replacing_a_pps_keeps_the_refresh_picture_dpb_owner() {
+    for (stream, tiles, trace, hashes) in [
+        (
+            SWITCH_IN,
+            [1, 4, 1],
+            None,
+            [
+                "9373e61661f5185839a87e4003771699f2c4e5cc8e5cb690e4512a4897f219e5",
+                "781c9901dd9afc0aa0df51361576824b8abba2a6b7de2ff9ffa3261bc053a47a",
+                "948d6dabb53d1d69b98a94500440856854ca237b71a256388f930707f90692e5",
+            ],
+        ),
+        (
+            SWITCH_OUT,
+            [4, 1, 4],
+            Some("bc36b1cb7ecce5d350cbce2c2d12bbd07ce00cd5835008b988d20d04d2badffc"),
+            [
+                "d1179048aaea62dd769188220db9654837aadfd01cd9ceafee30d57b75fd4459",
+                "73d33daa4ef6bb7b3622bc69482cdd8353d9ff7ab14e249bd1324e1d568dbbbf",
+                "04aea3eaff81266704d14fba0ba495260abf05158e5df2e3d8f2fffafe6d2389",
+            ],
+        ),
+        (
+            SWITCH_WPP,
+            [1, 4, 1],
+            Some("2ed8da66bd4b6f657c9fe6c1d020808ab9b72c1c54daff6c2d2f68f080907adf"),
+            [
+                "512b89795760053c61155b622bee5e762815e4b4f3f90a5e27a83a1c383f64be",
+                "7dc07d72d378d7bb26fe691f8c9ce609e701508bc6d7201c7e13fe11ca47a4d2",
+                "d9d1e9651a3aef7ab52d5e42f6a2ad9a6dd017bf46e90571b6cacd6123893b35",
+            ],
+        ),
+    ] {
+        let frames = assemble(stream);
+        let pictures = alongside(stream, BUDGET);
+        assert_eq!(pictures.len(), hashes.len());
+        for (i, frame) in frames.iter().enumerate() {
+            let pps = frame.config().picture();
+            assert_eq!(pps.prefix.pps_pic_parameter_set_id, 0);
+            let [rect] = pps.grid.as_ref().unwrap().rectangular_slices() else {
+                panic!("expected one rectangular slice");
+            };
+            assert_eq!(rect.width_in_tiles * rect.height_in_tiles, tiles[i]);
+            assert_eq!(native_sha256(&pictures[i]), hashes[i]);
+        }
+        if let Some(trace) = trace {
+            assert_eq!(trace_digest(&pictures[1..], true), trace);
+        } else {
+            // No SPS tool required a walker and the IDR used one tile.
+            // Requesting a map cannot switch the DPB at the next PPS.
+            assert_eq!(
+                pictures[1].block_map(),
+                Err(BlockMapError::Unsupported("tile or slice partitions"))
+            );
+        }
+        replay_last_with_map(&frames, &pictures);
+    }
+}
+
+#[test]
+fn native_tiles_keep_the_actual_reference_slots_after_an_unobserved_idr() {
+    for (stream, trace) in [
+        (
+            TILE_IMPLICIT_P,
+            "3bfc3618626674c0a6ca8997897c7e43a79c99cf3a2e09dd721ed1c39e1a81f3",
+        ),
+        (
+            TILE_TB64_P,
+            "5c26f21383f9c29a969f55b5ce9d27dec925a3efe1335c1486b6e00e458cde9f",
+        ),
+        (
+            TILE_CTU32_B,
+            "03a2325313487eeb4438d0783f6f9d63692b7fb20c3ba6fb1d9642c54f8540e4",
+        ),
+    ] {
+        let pictures = alongside(stream, BUDGET);
+        assert_eq!(trace_digest(&pictures[1..], true), trace);
+        replay_last_with_map(&assemble(stream), &pictures);
+    }
+}
+
+#[test]
+fn native_tiles_with_optical_flow_retain_native_prediction() {
+    // VTM enabled both refinements in the B picture headers.
+    let bytes = include_bytes!("../../vtm-tile-refine-b.vvc");
+    let frames = assemble(bytes);
+    let pictures = alongside(bytes, BUDGET);
+    for i in 1..=2 {
+        let header = frames[i].picture_header();
+        assert_eq!(header.ph_bdof_disabled_flag, Some(false));
+        assert_eq!(header.ph_dmvr_disabled_flag, Some(false));
+        assert_eq!(
+            pictures[i].block_map(),
+            Err(BlockMapError::Unsupported("tile or slice partitions"))
+        );
+    }
+    let last = replay_last_with_map(&frames, &pictures);
+    assert_eq!(
+        native_sha256(&last),
+        "616db223d955bc12448053437daf628148d2b099ac9d7d55a9e167877f0e247a"
+    );
+}
+
+#[test]
+fn an_invalid_tile_tail_cannot_supply_a_reference() {
+    // VTM rejects each modified byte in BinDecoder::finish.
+    check_inter_tile_tail(TILE_IMPLICIT_P, 435, 1, [3, 8, 0]);
+    check_inter_tile_tail(WPP_B, 1443, 1, [5, 58, 0]);
+    check_inter_tile_tail(SWITCH_WPP, 454, 1, [5, 11, 0]);
+}

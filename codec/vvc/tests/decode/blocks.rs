@@ -9,6 +9,9 @@ use codec_vvc::{
 };
 use sha2::{Digest, Sha256};
 
+#[path = "blocks/native_tiles.rs"]
+mod native_tiles;
+
 // Six synthetic 188x90 8-bit 4:2:0 pictures (moving 9x13 checkerboard
 // beside a gradient). VVenC 1.14.0 --preset faster -t 1 -q 28 -r 24
 // -dph 1 --additional ALF=0:CCALF=0:DualITree=0:CTUSize=128:ConformanceWindowMode=1:IBC=0
@@ -4113,40 +4116,55 @@ fn incomplete_resampled_tiles_cannot_enter_the_next_picture() {
         (TILE_CC_P, 7486, 3, 1600, 0),
         (TILE_CC_B, 12495, 5, 2596, 0),
     ] {
-        let mut damaged = stream.to_vec();
-        damaged[byte] ^= 1;
-        let broken = assemble(&damaged);
-        for mut decoder in [
-            Decoder::default(),
-            Decoder::with_block_maps(1),
-            Decoder::with_block_maps(BUDGET),
-        ] {
-            for au in &broken[..2] {
-                decoder.decode_without_block_map(au).unwrap().unwrap();
-            }
-            let Err(DecodeError::Backend(cause)) = decoder.decode(&broken[2]) else {
-                panic!("expected an invalid tile tail")
-            };
-            assert_eq!(
-                cause.to_string(),
-                format!(
-                    "VVC CABAC subset {subset} at slice data RBSP byte {start}, local CTU row {row}"
-                )
-            );
-            assert!(matches!(
-                cause.source().unwrap().downcast_ref::<DecodeError>(),
-                Some(DecodeError::Syntax(
-                    codec_vvc::VvcCodecError::InvalidField {
-                        field: "rbsp_alignment_zero_bit",
-                        ..
-                    }
-                ))
-            ));
-            assert!(matches!(
-                decoder.decode(&broken[3]),
-                Err(DecodeError::MissingReference)
-            ));
+        check_inter_tile_tail(stream, byte, 2, [subset, start, row]);
+    }
+}
+
+fn check_inter_tile_tail(
+    stream: &[u8],
+    byte: usize,
+    index: usize,
+    [subset, start, row]: [usize; 3],
+) {
+    let mut damaged = stream.to_vec();
+    damaged[byte] ^= 1;
+    let broken = assemble(&damaged);
+    for (mut decoder, observe) in [
+        (Decoder::default(), true),
+        (Decoder::with_block_maps(1), true),
+        (Decoder::with_block_maps(BUDGET), true),
+        (Decoder::with_block_maps(BUDGET), false),
+    ] {
+        for au in &broken[..index] {
+            decoder.decode_without_block_map(au).unwrap().unwrap();
         }
+        let result = if observe {
+            decoder.decode(&broken[index])
+        } else {
+            decoder.decode_without_block_map(&broken[index])
+        };
+        let Err(DecodeError::Backend(cause)) = result else {
+            panic!("expected an invalid tile tail")
+        };
+        assert_eq!(
+            cause.to_string(),
+            format!(
+                "VVC CABAC subset {subset} at slice data RBSP byte {start}, local CTU row {row}"
+            )
+        );
+        assert!(matches!(
+            cause.source().unwrap().downcast_ref::<DecodeError>(),
+            Some(DecodeError::Syntax(
+                codec_vvc::VvcCodecError::InvalidField {
+                    field: "rbsp_alignment_zero_bit",
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            decoder.decode(&broken[index + 1]),
+            Err(DecodeError::MissingReference)
+        ));
     }
 }
 

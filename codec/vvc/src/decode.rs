@@ -187,7 +187,15 @@ pub struct DecodeSupport(Option<DecodePath>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodePath {
     Stream,
-    Walker,
+    Walker(WalkerMode),
+}
+
+// A PPS can start using tiles after refresh. A walker selected solely
+// to observe CUs cannot impose extra syntax or reference checks then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkerMode {
+    Required,
+    Observation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -451,10 +459,10 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         || seq.sps_alf_enabled_flag
         || ((wpp || seq.sps_sao_enabled_flag)
             && seq.prefix.sps_pic_height_max_in_luma_samples > ctu))
-        && intra_row_layout(config)
+        && native_row_layout(config)
 }
 
-fn intra_row_layout(config: &VvcConfig) -> bool {
+fn native_row_layout(config: &VvcConfig) -> bool {
     row_layout_supported(config) && !config.sequence().sps_ibc_enabled_flag && !chroma_bdpcm(config)
 }
 
@@ -521,8 +529,13 @@ fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
             .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
         && walker_sequence(config).is_ok()
         && intra_row_sequence(config)
-        && inter_row_tools(config)
         && multirow_syntax(au, slice)
+        && native_inter_tools(au)
+}
+
+fn native_inter_tools<S>(au: &CodedPicture<'_, S>) -> bool {
+    let seq = au.config().sequence();
+    inter_row_tools(au.config())
         && seq.sps_act_enabled_flag != Some(true)
         && !seq.sps_ciip_enabled_flag
         && seq.sps_gpm_enabled_flag != Some(true)
@@ -558,6 +571,8 @@ fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool, rows: RowSyntax) -> Result
 }
 
 impl DecodePath {
+    const REQUIRED_WALKER: Self = Self::Walker(WalkerMode::Required);
+
     fn select<S, T>(
         previous: Option<Self>,
         au: &CodedPicture<'_, S>,
@@ -570,11 +585,12 @@ impl DecodePath {
                 .iter()
                 .flat_map(|s| s.lists.iter().flatten())
         };
-        let intra_tiles = if batch.skipped_rasl {
-            None
-        } else {
-            intra_tile_plan(au, batch.reset)?
-        };
+        let tiles =
+            if !batch.skipped_rasl && (batch.reset || previous == Some(Self::REQUIRED_WALKER)) {
+                native_tile_plan(au)?
+            } else {
+                None
+            };
         let path = if batch.reset {
             // An inactive §8.3.4 generated entry can become active later.
             // Keep the walker for the whole CLVS, including real pictures
@@ -582,12 +598,14 @@ impl DecodePath {
             let generated = au.random_access() == VvcRandomAccess::Gdr
                 && entries().any(|e| matches!(e.source, VvcReferenceSource::Generated { .. }));
             // A fresh stream decoder would have missed this suffix APS.
-            let suffix = previous == Some(Self::Walker)
-                && au
-                    .config()
-                    .aps()
-                    .iter()
-                    .any(|n| n.header().nal_unit_type == VvcNaluType::SuffixApsNut);
+            let suffix = previous.filter(|p| {
+                matches!(p, Self::Walker(_))
+                    && au
+                        .config()
+                        .aps()
+                        .iter()
+                        .any(|n| n.header().nal_unit_type == VvcNaluType::SuffixApsNut)
+            });
             // StreamDecoder cannot change the reference window. Only
             // opt into the walker for a sequence it can safely retain.
             let rpr = au
@@ -596,15 +614,19 @@ impl DecodePath {
                 .prefix
                 .sps_ref_pic_resampling_enabled_flag;
             let leaves = rpr
-                || intra_tiles.is_some()
+                || tiles.is_some()
                 || intra_row_sequence(au.config())
                 || parallel_sbtmvp(au.config())
-                || observe
                 || au.slices().len() > 1
                 || chroma_bdpcm(au.config())
                 || au.config().sequence().sps_explicit_mts_inter_enabled_flag == Some(true);
-            if generated || suffix || (leaves && walker_sequence(au.config()).is_ok()) {
-                Self::Walker
+            let supported = walker_sequence(au.config()).is_ok();
+            if generated || (leaves && supported) {
+                Self::REQUIRED_WALKER
+            } else if let Some(previous) = suffix {
+                previous
+            } else if observe && supported {
+                Self::Walker(WalkerMode::Observation)
             } else {
                 Self::Stream
             }
@@ -615,7 +637,7 @@ impl DecodePath {
         let mut native = false;
         let mut filters = FilterPlan::Picture;
         if !batch.skipped_rasl {
-            filters = deblocking::plan(au, batch, path == Self::Walker)?;
+            filters = deblocking::plan(au, batch, path != Self::Stream)?;
             // StreamDecoder does not return a motion field. For a Walker
             // the decoded motion and pre-filter planes can still prove
             // that no affected edge exists, even with no DPH.
@@ -627,7 +649,7 @@ impl DecodePath {
             }
             if requires_inter_mts_check(au) {
                 let reason = "explicit inter MTS outside coding-unit traversal";
-                if path != Self::Walker {
+                if path == Self::Stream {
                     return Err(DecodeError::Unsupported(reason));
                 }
                 check_inter_traversal(au, reason, RowSyntax::Walker)?;
@@ -639,12 +661,12 @@ impl DecodePath {
                 match entry.source {
                     VvcReferenceSource::Picture { .. } => {}
                     VvcReferenceSource::Generated { .. }
-                        if path == Self::Walker && batch.output == VvcPictureOutput::Hidden => {}
+                        if path != Self::Stream && batch.output == VvcPictureOutput::Hidden => {}
                     VvcReferenceSource::Generated { .. } | VvcReferenceSource::Missing => {
                         return Err(DecodeError::MissingReference);
                     }
                 }
-                if path == Self::Walker {
+                if path != Self::Stream {
                     match check_walker_reference(entry, !au.config().is_independent_layer())? {
                         Prediction::Native => native = true,
                         Prediction::Resample => {
@@ -682,7 +704,7 @@ impl DecodePath {
         if subblocks {
             let reason = "parallel SbTMVP traversal";
             let seq = au.config().sequence();
-            if path != Self::Walker
+            if path == Self::Stream
                 || au.config().picture().tile_count() != 1
                 || au.config().picture().pps_ref_wraparound_enabled_flag
                 || seq.sps_ibc_enabled_flag
@@ -704,11 +726,9 @@ impl DecodePath {
                 Sampling::Uniform(shifts) => check_buffers(au.config(), shifts, filters)?,
                 Sampling::PerSample(rows) => filters = check_resampling(au, *rows)?,
             }
-        } else if path == Self::Walker
-            && let Some(plan) = intra_tiles
-        {
-            // Reuse the per-tile syntax reader and filter surface. An
-            // intra picture has no active prediction samples to rescale.
+        } else if let Some(plan) = tiles {
+            // The sampler validates motion in full-picture coordinates.
+            // Native references retain the walker's prediction samples.
             filters = plan;
             sampling = Sampling::PerSample(RowSyntax::Subsets);
         } else if filters == FilterPlan::Separate {
@@ -824,32 +844,27 @@ fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
 // §§7.3.11.1, 7.3.11.9. Tile boundaries restart entropy decoding
 // independently of the transform limit. Select the same subset reader
 // even without a block map, for sequences with a shared DPB owner.
-fn intra_tile_plan<S>(
-    au: &CodedPicture<'_, S>,
-    reset: bool,
-) -> Result<Option<FilterPlan>, DecodeError> {
+fn native_tile_plan<S>(au: &CodedPicture<'_, S>) -> Result<Option<FilterPlan>, DecodeError> {
     let [slice] = au.slices() else {
         return Ok(None);
     };
     let config = au.config();
     let seq = config.sequence();
-    if slice.slice_type() != crate::access::VvcSliceType::I
-        || config.picture().tile_count() == 1
+    let intra = slice.slice_type() == crate::access::VvcSliceType::I;
+    if config.picture().tile_count() == 1
         || walker_sequence(config).is_err()
-        || !intra_row_layout(config)
+        || !native_row_layout(config)
         || seq.sps_act_enabled_flag == Some(true)
         || !supports_tile_filters(au)
-        // Only enter mid-sequence if the SPS already required a walker
-        // independently of whether CU evidence was requested.
-        || (!reset && !seq.prefix.sps_ref_pic_resampling_enabled_flag && !intra_row_sequence(config))
+        || (!intra && !native_inter_tools(au))
     {
         return Ok(None);
     }
     match separate_tiles(config) {
         Ok(plan) => Ok(Some(plan)),
         // Preserve the native path above the extra work or scratch
-        // budget unless large CUs can require 32-sample TU splits.
-        Err(DecodeError::Limit) if !tiled_transforms(config) => Ok(None),
+        // budget unless large intra CUs require 32-sample TU splits.
+        Err(DecodeError::Limit) if !intra || !tiled_transforms(config) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -1097,7 +1112,7 @@ impl Picture {
 #[cfg(feature = "decode")]
 enum Backend {
     Stream(Box<StreamDecoder>),
-    Walker(recovery::Recovery),
+    Walker(WalkerMode, recovery::Recovery),
 }
 
 /// One contiguous coded stream. Starting a different assembly branch drops
@@ -1183,16 +1198,18 @@ impl Decoder {
         let au = &au.coded_picture();
         let previous = self.active.as_ref().map(|backend| match backend {
             Backend::Stream(_) => DecodePath::Stream,
-            Backend::Walker(_) => DecodePath::Walker,
+            Backend::Walker(mode, _) => DecodePath::Walker(*mode),
         });
         let observe = self.block_budget.is_some_and(|budget| budget != 0);
         let plan = DecodePath::select(previous, au, &batch, observe)?;
         if batch.reset {
             match plan.path {
-                DecodePath::Walker => {
-                    self.active = Some(Backend::Walker(recovery::Recovery::default()))
+                DecodePath::Walker(mode) => {
+                    self.active = Some(Backend::Walker(mode, recovery::Recovery::default()))
                 }
-                DecodePath::Stream if previous == Some(DecodePath::Walker) => self.active = None,
+                DecodePath::Stream if matches!(previous, Some(DecodePath::Walker(_))) => {
+                    self.active = None
+                }
                 DecodePath::Stream => {}
             }
         }
@@ -1203,7 +1220,7 @@ impl Decoder {
             Backend::Stream(decoder)
         }) {
             Backend::Stream(decoder) => decoder,
-            Backend::Walker(recovery) => {
+            Backend::Walker(_, recovery) => {
                 if batch.skipped_rasl {
                     return Ok(None);
                 }

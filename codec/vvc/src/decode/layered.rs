@@ -79,7 +79,8 @@ impl LayeredDecodeSupport {
             }) {
                 return Err(DecodeError::Unsupported("layered suffix APS replay"));
             }
-            let mut decode = DecodePath::select(Some(DecodePath::Walker), &picture, batch, true)?;
+            let mut decode =
+                DecodePath::select(Some(DecodePath::REQUIRED_WALKER), &picture, batch, true)?;
             let inter_layer = plan_inter_layer(au, &batches[..i], transition, pu, &mut decode)?;
             let filters = if deblocking::independent(&picture) {
                 FilterPlan::Separate
