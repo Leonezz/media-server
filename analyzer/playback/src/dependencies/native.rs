@@ -6,6 +6,12 @@ use analyzer_core::{
 };
 use serde::Serialize;
 
+mod av2;
+pub use av2::{Av2Filter, Av2Fractional};
+
+/// Maximum logical samples in one separable prediction kernel.
+pub const MAX_INPUT_READS: usize = 64;
+
 use super::{
     DependencyError, DependencyGraph, DependencyResult, Edge, Limits, Link, Point, ReadRole, Root,
     SampleRead,
@@ -91,6 +97,7 @@ pub enum Operation {
         #[serde(skip_serializing_if = "Option::is_none")]
         component_denominators: Option<[u8; 2]>,
     },
+    Av2FractionalTranslation(Av2Fractional),
     VvcSkip(VvcPrediction),
     VvcAmvpNoResidual(VvcPrediction),
 }
@@ -202,7 +209,7 @@ impl Node {
             if leg.reference >= address.picture
                 || source.track != owner.track
                 || leg.reads.is_empty()
-                || leg.reads.len() > 64
+                || leg.reads.len() > MAX_INPUT_READS
             {
                 return Err(Link::InputMismatch);
             }
@@ -219,26 +226,35 @@ impl Node {
             }
             if let Operation::Av2IntegerTranslation {
                 source_unit,
-                delta,
                 denominator,
                 component_denominators,
                 ..
-            } = leg.operation
+            }
+            | Operation::Av2FractionalTranslation(Av2Fractional {
+                source_unit,
+                denominator,
+                component_denominators,
+                ..
+            }) = leg.operation
             {
-                let [read] = leg.reads.as_slice() else {
-                    return Err(Link::InputMismatch);
-                };
                 let axes = Av2Translation::component_denominators(sample.layout, address.component)
                     .ok_or(Link::InputMismatch)?;
                 if source.units.first() != Some(&source_unit)
                     || component_denominators != (address.component != Component::Y).then_some(axes)
                     || !matches!(sample.bit_depth, 8 | 10)
                     || denominator != Av2Translation::DENOMINATOR
-                    || read.role != ReadRole::IntegerSample
-                    || read.value != sample.value
-                    || !matches_translation(sample.coded, delta, axes, *read)
                 {
                     return Err(Link::InputMismatch);
+                }
+                match (leg.operation, leg.reads.as_slice()) {
+                    (Operation::Av2IntegerTranslation { delta, .. }, [read])
+                        if read.role == ReadRole::IntegerSample
+                            && read.value == sample.value
+                            && matches_translation(sample.coded, delta, axes, *read) => {}
+                    (Operation::Av2FractionalTranslation(op), reads)
+                        if op.interpolated == sample.value
+                            && op.matches(sample.coded, axes, sample.bit_depth, reads) => {}
+                    _ => return Err(Link::InputMismatch),
                 }
             }
             let edges = leg

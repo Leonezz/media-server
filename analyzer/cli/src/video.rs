@@ -42,11 +42,12 @@ pub enum Operation {
     /// the visible luma block when captured for AV2.
     Pixel,
     /// Follow verified prediction inputs at --xy. AV2 supports whole-picture
-    /// inactive BRU copies and unfiltered, unscaled single-reference integer
-    /// translation without weighting or residuals (8- or 10-bit Y and
-    /// 4:2:0, 4:2:2 or 4:4:4 Cb/Cr). Chroma needs a single owning luma
-    /// block and an integer displacement on both component axes.
-    /// Both AV2 modes require an output without display grain. VVC
+    /// inactive BRU copies and unscaled single-reference translation without
+    /// weighting, residuals or loop filters (8- or 10-bit Y and 4:2:0,
+    /// 4:2:2 or 4:4:4 Cb/Cr). Chroma needs a single owning luma block.
+    /// Fractional translation supports regular, smooth, sharp and bilinear
+    /// filters on luma leaves up to 64x64. All AV2 modes require visible
+    /// source samples and an output without display grain. VVC
     /// supports unfiltered translational Skip or AMVP
     /// without coded residuals for Y and 4:2:0, 4:2:2 or 4:4:4 Cb/Cr.
     /// With deblocking enabled, only points beyond its possible writes

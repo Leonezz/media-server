@@ -41,6 +41,10 @@ pub use blocks::CodecBlocks;
 pub use demo::build_decodable_demo_flv_bytes;
 pub use elementary::native_samples;
 
+/// Largest unsplit AV2 luma leaf with per-sample fractional evidence.
+pub const AV2_TRACE_FRACTIONAL_MAX_SIDE: u32 =
+    codec_av2::decode::block_map::SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
+
 /// VVC deblocking exclusion distances in luma and chroma samples respectively.
 pub const VVC_TRACE_DEBLOCKING_MARGINS: (u32, u32) = (
     codec_vvc::decode::UniPlane::Luma.deblocking_margin(),

@@ -285,7 +285,15 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                     PlaneLayout::Yuv444
                 ]);
                 probes["trace_model"] = if video.probes == VideoProbes::Av2Blocks {
-                    probes["trace_modes"] = json!(["av2_inactive_copy", "av2_integer_translation"]);
+                    use analyzer_playback::dependencies::native::Av2Filter;
+                    probes["trace_modes"] = json!([
+                        "av2_inactive_copy",
+                        "av2_integer_translation",
+                        "av2_fractional_translation"
+                    ]);
+                    probes["trace_fractional_filters"] = json!(Av2Filter::ALL);
+                    probes["trace_fractional_max_luma_leaf_side"] =
+                        json!(analyzer_decode::AV2_TRACE_FRACTIONAL_MAX_SIDE);
                     probes["trace_translation_components"] = json!(["y", "cb", "cr"]);
                     probes["trace_translation_bit_depths"] = json!([8, 10]);
                     "av2_unfiltered_translation"

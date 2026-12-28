@@ -128,16 +128,14 @@ fn integer_luma_keeps_the_actual_edge_read_and_rejects_coincidental_matches() {
         assert_eq!(edge["role"], "integer_sample");
     }
     for (file, id, xy, component) in [
-        (overlay, "4", "16,16", "cb"), // Y is integer, Cb has a vertical half-pel
-        (mono, "1", "0,0", "cr"),      // no chroma plane
+        (mono, "1", "0,0", "cr"),       // no chroma plane
         (filtered, "2", "16,48", "cb"), // shared chroma block, integer Y and MV
-        (overlay, "7", "0,0", "y"),    // compound
-        (tiles, "3", "192,0", "y"),    // partial BRU
-        (mono, "3", "0,0", "y"),       // fractional vertical MV
-        (groups, "4", "192,192", "y"), // weighted, 95 -> 97
-        (groups, "4", "220,192", "y"), // same weighted block, 50 -> 50
-        (scaled, "3", "0,0", "y"),     // zero MV with reference resampling
-        (filtered, "1", "24,24", "y"), // integer MV with active filters
+        (overlay, "7", "0,0", "y"),     // compound
+        (tiles, "3", "192,0", "y"),     // partial BRU
+        (groups, "4", "192,192", "y"),  // weighted, 95 -> 97
+        (groups, "4", "220,192", "y"),  // same weighted block, 50 -> 50
+        (scaled, "3", "0,0", "y"),      // zero MV with reference resampling
+        (filtered, "1", "24,24", "y"),  // integer MV with active filters
     ] {
         probe(
             &[
@@ -154,6 +152,213 @@ fn integer_luma_keeps_the_actual_edge_read_and_rejects_coincidental_matches() {
             4,
         );
     }
+}
+
+#[test]
+fn fractional_filters_use_the_selected_kernel_and_the_source_samples() {
+    // AVM 1.0.0, 4:2:2 at 8 bits. Change only the second picture's
+    // fixed interpolation_filter, media bits [8929,8931). avmdec gives
+    // distinct top-left predictions for identical references and MVs.
+    let data = include_bytes!("../../../../../codec/av2/tests/data/avm-fractional-422.obu");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filters.obu");
+    for (i, (filter, values)) in [
+        ("regular", [187, 188, 138]),
+        ("smooth", [182, 186, 137]),
+        ("sharp", [187, 189, 139]),
+        ("bilinear", [186, 188, 138]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bytes = data.to_vec();
+        assert_eq!(bytes[1116] & 0x60, 0);
+        bytes[1116] |= (i as u8) << 5;
+        std::fs::write(&path, bytes).unwrap();
+        for (plane, component) in ["y", "cb", "cr"].into_iter().enumerate() {
+            let r = report(&[
+                "video",
+                "trace",
+                path.to_str().unwrap(),
+                "--picture",
+                "1",
+                "--xy",
+                "0,0",
+                "--component",
+                component,
+                "--require-complete",
+            ]);
+            let node = &r["data"]["graph"]["nodes"][0];
+            let op = &node["operations"][0];
+            assert_eq!(op["operation"], "av2_fractional_translation");
+            assert_eq!(op["filter"], filter);
+            assert_eq!(op["picture"], 0);
+            assert_eq!(op["ref_idx"], 0);
+            assert_eq!(op["slot"], 0);
+            assert_eq!(op["delta"], json!([15, -23]));
+            assert_eq!(op["denominator"], 8);
+            let chroma = plane != 0;
+            if chroma {
+                assert_eq!(op["component_denominators"], json!([16, 8]));
+            } else {
+                assert!(op.get("component_denominators").is_none());
+            }
+            assert_eq!(op["phase_16"], json!([if chroma { 15 } else { 14 }, 2]));
+            assert_eq!(
+                op["reference_extent"],
+                json!([if chroma { 32 } else { 64 }, 64])
+            );
+            assert_eq!(op["coefficient_denominator"], 64);
+            assert_eq!(op["interpolated"], values[plane]);
+            assert_eq!(op["interpolated"], node["value"]);
+            assert_eq!(node["value"], r["data"]["samples"]["value"]);
+            let edges = op["edges"].as_array().unwrap();
+            let first = &edges[0];
+            if filter == "bilinear" {
+                assert_eq!(edges.len(), 4);
+                let x = if chroma { 0 } else { 1 };
+                assert_eq!(first["extended_from"], json!([x, -3]));
+                assert_eq!(first["at"], json!([x, 0]));
+                assert_eq!(first["value"], [177, 194, 163][plane]);
+                assert_eq!(
+                    first["role"]["fir"],
+                    json!([if chroma { 4 } else { 8 }, 56])
+                );
+            } else {
+                assert_eq!(edges.len(), 64);
+                assert_eq!(
+                    first["extended_from"],
+                    json!([if chroma { -3 } else { -2 }, -6])
+                );
+                assert_eq!(first["at"], json!([0, 0]));
+                assert_eq!(first["value"], [156, 194, 163][plane]);
+                if filter == "regular" {
+                    assert_eq!(first["role"], "loaded_only");
+                    assert_eq!(first["link"], "loaded_only");
+                    assert!(edges.iter().any(|edge| {
+                        edge["role"]["fir"]
+                            .as_array()
+                            .is_some_and(|pair| pair.iter().any(|v| v.as_i64().unwrap() < 0))
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_sampling_uses_plane_phases_and_rejects_residuals() {
+    let full = "../../codec/av2/tests/data/avm-fractional-444-10.obu";
+    let half = "../../codec/av2/tests/data/avm-overlay.ivf";
+    let mono = "../../codec/av2/tests/data/avm-alpha-reordered.obu";
+    let edge = "../../codec/av2/tests/data/avm-edge-24x48-10.obu";
+    // Independent AVM 1.0.0 raw outputs, at each plane's native precision.
+    for (file, id, xy, plane, phase, count, value) in [
+        (full, "1", "17,11", "y", [14, 4], 64, 247),
+        (full, "1", "17,11", "cb", [14, 4], 64, 292),
+        (full, "1", "17,11", "cr", [14, 4], 64, 510),
+        (half, "4", "16,16", "cb", [0, 8], 8, 47),
+        (half, "4", "16,32", "cr", [8, 0], 8, 127),
+        (mono, "3", "0,0", "y", [0, 4], 8, 0),
+        (edge, "1", "0,0", "cr", [8, 8], 64, 407),
+    ] {
+        let r = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            id,
+            "--xy",
+            xy,
+            "--component",
+            plane,
+            "--require-complete",
+        ]);
+        let node = &r["data"]["graph"]["nodes"][0];
+        let op = &node["operations"][0];
+        assert_eq!(op["operation"], "av2_fractional_translation");
+        assert_eq!(op["phase_16"], json!(phase));
+        assert_eq!(op["edges"].as_array().unwrap().len(), count);
+        assert_eq!(node["value"], value);
+        assert_eq!(op["interpolated"], value);
+        if file == full {
+            assert_eq!(node["bit_depth"], 10);
+            assert_eq!(op["delta"], json!([-25, -30]));
+        }
+    }
+    // The top-left 4:4:4 leaf has a coded residual. Cb on the 4:2:0
+    // edge vector is deblocked independently of Cr.
+    for (file, component) in [(full, "cb"), (edge, "cb")] {
+        probe(
+            &[
+                "video",
+                "trace",
+                file,
+                "--picture",
+                "1",
+                "--xy",
+                "0,0",
+                "--component",
+                component,
+            ],
+            4,
+        );
+    }
+}
+
+#[test]
+fn fractional_recursion_follows_only_the_four_active_chroma_taps() {
+    // AVM 1.0.0 display 6 Cb(48,40)=90. Display 4 supplies four
+    // nonzero taps that cross a later block boundary on display 1.
+    let trace = |depth, status| {
+        json_status(
+            &[
+                "video",
+                "trace",
+                "../../codec/av2/tests/data/avm-overlay.ivf",
+                "--picture",
+                "9",
+                "--xy",
+                "96,80",
+                "--component",
+                "cb",
+                "--depth",
+                depth,
+                "--require-complete",
+            ],
+            status,
+        )
+    };
+    let result = trace("2", 0);
+    let nodes = result["data"]["graph"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 9);
+    let root = &nodes[0];
+    assert_eq!(root["value"], 90);
+    let op = &root["operations"][0];
+    assert_eq!(op["phase_16"], json!([0, 8]));
+    assert_eq!(op["picture"], 7);
+    let edges = op["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 8);
+    for i in [0, 1, 6, 7] {
+        assert_eq!(edges[i]["link"], "loaded_only");
+    }
+    for (i, (value, weight, next)) in [(68, -6, 2), (89, 38, 4), (88, 38, 4), (89, -6, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(edges[i + 2]["role"]["fir"], json!([64, weight]));
+        assert_eq!(edges[i + 2]["value"], value);
+        assert_eq!(edges[i + 2]["link"], json!({"node":i+1}));
+        assert_eq!(nodes[i + 1]["address"]["at"], json!([32, 23 + i]));
+        assert_eq!(nodes[i + 1]["operations"][0]["picture"], 5);
+        assert_eq!(nodes[i + 5]["address"]["at"], json!([40, 31 + i]));
+        assert_eq!(nodes[i + 5]["operations"][0]["picture"], next);
+    }
+    let limited = trace("3", 5);
+    assert_eq!(
+        limited["data"]["graph"]["nodes"][5]["operations"][0]["edges"][0]["link"],
+        "unverified"
+    );
 }
 
 #[test]

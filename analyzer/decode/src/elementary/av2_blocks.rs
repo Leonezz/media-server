@@ -194,15 +194,15 @@ impl Observation {
         Ok(selected)
     }
 
-    /// Use the decoder's actual integer MC path and edge extension, then
+    /// Use the decoder's actual translation and edge extension, then
     /// bind its leaf to the same tile and sources as the block display.
-    pub(super) fn integer_sample_at(
+    pub(super) fn sample_at(
         &self,
         component: Component,
         (x, y): (u32, u32),
-    ) -> Option<(Av2Block, native::IntegerSample)> {
-        let (block, read) = self.map.integer_sample_at(component as usize, x, y)?;
-        Some((self.project(block)?, read))
+    ) -> Option<(Av2Block, native::SamplePlan)> {
+        let (block, plan) = self.map.sample_at(component as usize, x, y)?;
+        Some((self.project(block)?, plan))
     }
 
     fn project(&self, block: &native::Block) -> Option<Av2Block> {

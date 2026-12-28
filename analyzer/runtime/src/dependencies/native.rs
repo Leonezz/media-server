@@ -360,6 +360,12 @@ mod tests {
         // AVM: in 4:2:0 the bottom chroma row remains visible even though
         // the final luma row is cropped. The top-left chroma cell is gone.
         for (component, value, bottom) in [(Component::Cb, 127, 148), (Component::Cr, 187, 49)] {
+            // A vertically fractional sample whose taps all clamp to
+            // (0,0) still needs that actual source position.
+            assert!(matches!(
+                probe(4, component, (14, 14)),
+                Err(Link::OutsideCrop)
+            ));
             let sample = probe(5, component, (0, 0)).unwrap();
             assert_eq!((sample.coded, sample.value), ((1, 1), value));
             let Sources::Single(input) = sample.sources else {
@@ -378,6 +384,117 @@ mod tests {
             assert_eq!(input.reads[0].at, (8, 47));
             assert_eq!(input.reads[0].extended_from, Some((8, 48)));
         }
+    }
+
+    #[test]
+    fn fractional_av2_validates_geometry_and_limits_before_following_the_taps() {
+        use analyzer_playback::dependencies::{
+            ReadRole,
+            native::{Contribution, MAX_INPUT_READS},
+        };
+        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-fractional-422.obu");
+        let s = Inputs::from_source(
+            ByteSource::from_bytes("prediction.obu", bytes.as_slice().into()),
+            AV2_OBU,
+        )
+        .unwrap();
+        let picture = PictureId(1);
+        let index = s.presentation();
+        let record = index
+            .action(index.picture(picture).unwrap().producer)
+            .unwrap()
+            .record;
+        let DecodeState::Ready(frame) = playback().video().decode_selection(
+            &s,
+            record,
+            VideoSelection::Picture(picture),
+            || false,
+        ) else {
+            panic!()
+        };
+        let request = Request {
+            picture,
+            component: Component::Cb,
+            positions: Positions::Lock {
+                visible: (0, 0),
+                display: None,
+            },
+        };
+        let trace = |limits| trace_native(&s, request, &frame, limits, native_samples, || false);
+        assert!(matches!(
+            trace(Limits {
+                bytes: 1024,
+                ..Limits::default()
+            }),
+            Err(DependencyError::ByteLimit { .. })
+        ));
+        let limited = trace(Limits {
+            depth: 1,
+            probes: 1,
+            ..Limits::default()
+        })
+        .unwrap();
+        let edges = &limited.nodes[0].operations[0].edges;
+        assert_eq!(edges.len(), MAX_INPUT_READS);
+        assert!(edges.iter().any(|e| e.link == Link::ProbeLimit));
+        assert!(edges.iter().any(|e| e.link == Link::LoadedOnly));
+        for edge in edges {
+            assert_eq!(
+                edge.link,
+                if edge.read.role == ReadRole::LoadedOnly {
+                    Link::LoadedOnly
+                } else {
+                    Link::ProbeLimit
+                }
+            );
+        }
+
+        let sample = native_samples(&s, request, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let reject = |change: fn(&mut Contribution)| {
+            let mut invalid = sample.clone();
+            let Sources::Single(input) = &mut invalid.sources else {
+                panic!()
+            };
+            change(input);
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, invalid, Limits::default()),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        };
+        reject(|input| input.reads[0].extended_from = None);
+        reject(|input| input.reads[0].at.0 += 1);
+        reject(|input| input.reads[0].role = ReadRole::Fir([1, 1]));
+        reject(|input| {
+            input.reads.pop();
+        });
+        reject(|input| input.reads.push(input.reads[0]));
+        reject(|input| {
+            let Operation::Av2FractionalTranslation(op) = &mut input.operation else {
+                panic!()
+            };
+            op.phase_16[0] ^= 1;
+        });
+        reject(|input| {
+            let Operation::Av2FractionalTranslation(op) = &mut input.operation else {
+                panic!()
+            };
+            op.interpolated ^= 1;
+        });
+        reject(|input| {
+            let Operation::Av2FractionalTranslation(op) = &mut input.operation else {
+                panic!()
+            };
+            op.reference_extent[0] = 0;
+        });
+        let full = trace(Limits::default()).unwrap();
+        assert_eq!(full.nodes[0].value, 188);
+        assert_eq!(full.nodes[0].operations[0].edges.len(), MAX_INPUT_READS);
     }
 
     #[test]
