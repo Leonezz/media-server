@@ -401,8 +401,10 @@ impl Layered {
         origins.position = Some(au.position());
         let first = index.frames[frames.start].record;
         let error = index.bind_vvc_layered_output(&mut self.tracker, frames, &au);
+        // A replay may enter this CVSS from an earlier suffix producer.
+        // Retain the actual selection even when it is not a cold anchor.
         if let Some(slots) = restart
-            && index.vvc_references.replay_start(first) == Some(first)
+            && index.vvc_references.replay_start(first).is_some()
         {
             index.vvc_layered.insert(first, Arc::clone(&self.survey));
             if slots
@@ -529,22 +531,28 @@ impl AssemblyIndex {
 
 impl Selected {
     fn inherit(&mut self, previous: Self) {
+        let old = &previous.origins.positions;
+        let new = &self.origins.positions;
+        let kept = |kind, id| {
+            let slot = VvcParameter::Aps(kind, id);
+            matches!(old.get(&slot), Some(VvcOrigin::Unit(_))) && old.get(&slot) == new.get(&slot)
+        };
         if let (VvcOlsSelection::Independent(before), VvcOlsSelection::Independent(after)) =
             (&previous.plan, &self.plan)
             && before.layer_id() == after.layer_id()
         {
-            let old = &previous.origins.positions;
-            let new = &self.origins.positions;
-            self.origins.references = previous.origins.references.continue_layer(|kind, id| {
-                let slot = VvcParameter::Aps(kind, id);
-                matches!(old.get(&slot), Some(VvcOrigin::Unit(_)))
-                    && old.get(&slot) == new.get(&slot)
-            });
+            self.origins.references = previous.origins.references.continue_layer(kept);
             return;
         }
         let prior = match previous.reader {
             Reader::Independent { .. } => previous.origins.references.into_pending_output(),
-            Reader::Layered(layered) => layered.tracker.into_pending_output(),
+            Reader::Layered(layered) => {
+                if let Reader::Layered(next) = &mut self.reader {
+                    next.tracker = layered.tracker.reselect(kept);
+                    return;
+                }
+                layered.tracker.into_pending_output()
+            }
         };
         match &mut self.reader {
             Reader::Independent { .. } => {

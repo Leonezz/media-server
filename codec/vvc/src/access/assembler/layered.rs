@@ -57,8 +57,42 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn starts_cvs(&self) -> bool {
         self.starts_cvs
     }
+    /// §7.4.3.6. Return each dependency on an earlier AU with the index
+    /// of its consuming PU. A visible suffix from an earlier PU in *this*
+    /// AU is already delivered. The current PU's own suffix comes too late.
+    pub fn required_suffix_aps(&self) -> impl Iterator<Item = (usize, &VvcNalUnit)> {
+        use crate::access::config::Slot;
+        let mut local = Vec::new();
+        let mut cursor = 0;
+        self.pictures()
+            .enumerate()
+            .flat_map(|(i, pu)| {
+                let start = pu.unit_range().start;
+                pu.coded_picture()
+                    .required_suffix_aps()
+                    .map(move |set| (i, start, set))
+            })
+            .filter_map(move |(i, start, set)| {
+                // The assembler has already selected the latest value of
+                // each slot and checked the referencing PU's layer and TID.
+                for (nal, _) in &self.units[cursor..start] {
+                    if nal.header().nal_unit_type == VvcNaluType::SuffixApsNut
+                        && let Ok(slot) = Slot::of(nal)
+                        && !local.contains(&slot)
+                    {
+                        local.push(slot);
+                    }
+                }
+                cursor = start;
+                let slot = Slot::of(set).expect("bound APS");
+                (!local.contains(&slot)).then_some((i, set))
+            })
+    }
     pub fn position(&self) -> VvcAssemblyPosition {
         self.position.clone()
+    }
+    pub(crate) fn starts_assembly(&self) -> bool {
+        self.previous.is_none()
     }
     pub fn follows(&self, previous: &VvcAssemblyPosition) -> bool {
         self.previous

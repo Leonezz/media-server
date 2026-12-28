@@ -63,7 +63,14 @@ const MMVD_HISTORY: &[u8] = include_bytes!("../vtm-mmvd-history.vvc");
 const MMVD_HPEL: &[u8] = include_bytes!("../vtm-mmvd-hpel.vvc");
 const SPATIAL: &[u8] = include_bytes!("../vtm-spatial.vvc");
 
+#[path = "../support/layered_suffix.rs"]
+mod suffix;
+
 fn projected(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
+    seeded(data, &[])
+}
+
+fn seeded(data: &[u8], sets: &[codec_vvc::VvcNalUnit]) -> Vec<VvcLayeredAccessUnit> {
     let stream = VvcAnnexB::decode_exact(Bytes::copy_from_slice(data)).unwrap();
     let mut splitter = VvcAccessUnitSplitter::default();
     let mut survey = VvcLayerSurvey::default();
@@ -76,7 +83,8 @@ fn projected(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
     let VvcOlsSelection::Layered(plan) = survey.select_ols(&input[0], None, None).unwrap() else {
         panic!()
     };
-    let mut assembler = VvcLayeredAccessUnitAssembler::try_new(plan.clone()).unwrap();
+    let mut assembler =
+        VvcLayeredAccessUnitAssembler::try_with_parameter_sets(plan.clone(), sets).unwrap();
     let mut output = Vec::new();
     for au in input {
         for (nal, _) in plan.extract_au(au).unwrap() {
@@ -339,6 +347,118 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             hashes.map(|hash| format!("{:x}", hash.finalize())),
             expected
         );
+    }
+}
+
+fn verified(pictures: Vec<Option<Picture>>) {
+    for picture in pictures {
+        assert_eq!(
+            picture.unwrap().hash_checks().collect::<Vec<_>>(),
+            [HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_layered_suffix_is_available_after_its_pu_and_survives_an_unrelated_layer() {
+    let lower = suffix::lmcs(&ILRP[430..448], 0, 1, 0);
+    let upper = suffix::lmcs(&ILRP[430..448], 1, 1, 0);
+    // A lower suffix before the upper IDR replaces its prefix. Alternatively
+    // the upper IDR delivers its own suffix only after that picture.
+    for (bytes, layer) in [
+        (
+            [&ILRP[..371], &lower, &ILRP[371..430], &ILRP[448..]].concat(),
+            0,
+        ),
+        ([&ILRP[..562], &upper, &ILRP[562..]].concat(), 1),
+    ] {
+        let aus = projected(&bytes);
+        assert_eq!(aus[0].required_suffix_aps().count(), 0);
+        let mut decoder = LayeredDecoder::default();
+        verified(decoder.decode(&aus[0]).unwrap());
+        for au in &aus[1..] {
+            let deps: Vec<_> = au
+                .required_suffix_aps()
+                .map(|(i, set)| (i, set.header().nuh_layer_id.get(), set.parameter_set_id()))
+                .collect();
+            assert_eq!(deps, [(1, layer, Some(1))]);
+            verified(decoder.decode(au).unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_hidden_suffix_needs_its_complete_original_au_even_across_an_idr() {
+    for delayed in [false, true] {
+        let bytes = suffix::from_hidden(delayed);
+        let aus = projected(&bytes);
+        assert_eq!(aus.len(), 6);
+        let first_use = 3 + usize::from(delayed);
+        assert!(aus[3].starts_cvs());
+        assert_eq!(aus[2].required_suffix_aps().count(), 0);
+        assert_eq!(aus[first_use].required_suffix_aps().next().unwrap().0, 1);
+        let mut decoder = LayeredDecoder::default();
+        for au in &aus {
+            verified(decoder.decode_without_block_maps(au).unwrap());
+        }
+        // A fresh assembler has the same bytes, but no delivery continuity.
+        // Explicit reselection also cannot skip the first AUs of a reader.
+        let other = projected(&bytes);
+        if delayed {
+            decoder.reselect(|_, _| true);
+            verified(decoder.decode(&other[3]).unwrap());
+        }
+        assert!(matches!(
+            failure(decoder.decode(&other[first_use]), Some(1)),
+            DecodeError::MissingReference
+        ));
+        assert!(matches!(
+            failure(decoder.decode(&other[first_use + 1]), None),
+            DecodeError::MissingReference
+        ));
+    }
+    let damaged = projected(&suffix::damaged_producer());
+    let mut decoder = LayeredDecoder::default();
+    for au in &damaged[..2] {
+        verified(decoder.decode(au).unwrap());
+    }
+    assert!(matches!(
+        failure(decoder.decode(&damaged[2]), Some(1)),
+        DecodeError::Backend(_)
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&damaged[3]), Some(1)),
+        DecodeError::MissingReference
+    ));
+    verified(decoder.decode(&damaged[0]).unwrap());
+}
+
+#[test]
+fn a_reselected_parameter_snapshot_does_not_establish_suffix_delivery() {
+    let [first, next] = suffix::temporal_switch(0);
+    let units = VvcAnnexB::decode_exact(first.as_slice()).unwrap();
+    let param = &units.units()[13].nal;
+    let first = projected(&first);
+    let next = seeded(&next, std::slice::from_ref(param));
+    for keep in [false, true] {
+        let mut decoder = LayeredDecoder::default();
+        verified(decoder.decode(&first[0]).unwrap());
+        decoder.reselect(|kind, id| keep && kind == codec_vvc::VvcApsType::Lmcs && id == 2);
+        verified(decoder.decode(&next[0]).unwrap());
+        if keep {
+            for au in &next[1..] {
+                verified(decoder.decode(au).unwrap());
+            }
+        } else {
+            assert!(matches!(
+                failure(decoder.decode(&next[1]), Some(1)),
+                DecodeError::MissingReference
+            ));
+        }
     }
 }
 

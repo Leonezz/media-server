@@ -554,8 +554,8 @@ impl Vvc {
             if start != id {
                 return Err("Incomplete VVC replay history".into());
             }
-            *self = if let Some((vps, survey)) = input.index.vvc_layered_restart(start) {
-                Self::Layered(Box::new(vvc_layered::Layered::new(start, vps, survey)))
+            *self = if input.index.vvc_layered_restart(start).is_some() {
+                Self::Layered(Box::new(vvc_layered::Layered::new(start)))
             } else {
                 Self::Independent(Box::default())
             };

@@ -1,6 +1,9 @@
 //! VTM 24 output picture lists, with one physical first-VCL record per PU.
 use super::*;
-use analyzer_inputs::ingest::elementary::FrameAssembly;
+use analyzer_inputs::ingest::elementary::{FrameAssembly, VvcProjection, VvcRestartParameter};
+
+#[path = "../../../../codec/vvc/tests/support/layered_suffix.rs"]
+mod suffix;
 
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
@@ -60,6 +63,146 @@ fn a_layered_restart_requires_its_vps_operating_point_and_original_layer_survey(
     for (ols, htid) in [(0, 0), (2, 0), (1, 1)] {
         let invalid = VvcOperatingPoint::try_new(ols, htid).unwrap();
         assert!(VvcOlsPlan::restore(vps, invalid, survey).is_err());
+    }
+}
+
+#[test]
+fn a_hidden_suffix_anchors_both_pus_at_the_first_actual_use() {
+    // Even with truncated CABAC the NAL/PH parse retains its exact origins.
+    // Pixel replay is responsible for reporting the damaged enhancement PU.
+    for (data, delayed) in [
+        (suffix::from_hidden(false), false),
+        (suffix::from_hidden(true), true),
+        (suffix::damaged_producer(), false),
+    ] {
+        let s = raw(data);
+        let index = assemblies(&s).unwrap();
+        let frames = index.frames();
+        assert_eq!(frames.len(), 12, "{:?}", s.diagnostics);
+        assert_eq!(s.presentation().pictures()[4].output, PictureOutput::Hidden);
+        let source = SubUnitId(21);
+        assert!(frames[4].group.contains(&(source.0 as usize)));
+        assert!(source.0 < frames[5].coded.start as u32);
+        assert!(
+            index
+                .vvc_restart_parameters(&frames[6])
+                .any(|set| matches!(set, VvcRestartParameter::Unit(id) if id == source))
+        );
+        let consumer = if delayed { 9 } else { 7 };
+        assert!(
+            index
+                .vvc_active_parameters(&frames[consumer])
+                .any(|set| matches!(set, VvcRestartParameter::Unit(id) if id == source))
+        );
+        assert_eq!(
+            index.vvc_layered_restart(frames[6].record).unwrap().0,
+            SubUnitId(26)
+        );
+        assert_eq!(
+            s.presentation().restart(frames[6].record) == Restart::Candidate,
+            delayed
+        );
+        for (i, f) in frames.iter().enumerate() {
+            let anchor = if delayed && matches!(i, 6 | 7) { 6 } else { 0 };
+            assert_eq!(
+                s.reference_lists(f.record)
+                    .unwrap()
+                    .replay_start(&s, f.record),
+                Some(frames[anchor].record)
+            );
+            assert_eq!(f.reconstruction_supported, i % 2 == 1);
+        }
+    }
+}
+
+#[test]
+fn a_switch_requires_the_exact_delivered_suffix_even_when_the_nal_is_identical() {
+    for tid in [0, 2] {
+        // The T4 → T0 → T4 sequence has identical suffixes at 13 and
+        // 27. Both variants pass all 14 DPHs in VTM with a fixed T4.
+        let [middle, next] = suffix::temporal_switch(tid);
+        let mut first = middle.clone();
+        first[13] = 0xd5;
+        let s = raw([first, middle, next].concat());
+        let index = assemblies(&s).unwrap();
+        let frames = index.frames();
+        assert_eq!(frames.len(), 11, "{:?}", s.diagnostics);
+        assert_eq!(index.vvc_projection(SubUnitId(13)), VvcProjection::Original);
+        assert_eq!(
+            index.vvc_projection(SubUnitId(27)),
+            if tid == 0 {
+                VvcProjection::Original
+            } else {
+                VvcProjection::Excluded
+            }
+        );
+        assert!(
+            index
+                .vvc_active_parameters(&frames[7])
+                .any(|set| matches!(set, VvcRestartParameter::Unit(SubUnitId(27))))
+        );
+        assert_eq!(
+            s.presentation().restart(frames[4].record),
+            Restart::Candidate
+        );
+        for (i, f) in frames.iter().enumerate().skip(6) {
+            let refs = s.picture_references(f.record).unwrap();
+            let PictureDetails::ReferenceSet { decode_start, .. } = refs.details else {
+                panic!()
+            };
+            assert_eq!(decode_start, (tid == 0).then_some(frames[2].record));
+            assert_eq!(
+                record_preview_compatible(&s, s.frame(f.record).unwrap()),
+                tid == 0 && i != 6
+            );
+        }
+    }
+}
+
+#[test]
+fn a_suffix_cannot_flow_down_a_layer_or_across_a_gap() {
+    // The AUD closes the last valid group before the forbidden_zero_bit.
+    let gap = [0, 0, 0, 1, 0x80, 0x61, 0x6a];
+    let higher = suffix::lmcs(&ILRP[221..239], 1, 0, 0);
+    let same = suffix::lmcs(&ILRP[430..448], 1, 1, 0);
+    for (bytes, failed) in [
+        (
+            [ILRP, &higher, &ILRP[..221], &ILRP[239..562], ILRP].concat(),
+            29,
+        ),
+        (
+            [
+                ILRP,
+                &same,
+                &ILRP[..7],
+                &gap,
+                &ILRP[..430],
+                &ILRP[448..562],
+                ILRP,
+            ]
+            .concat(),
+            36,
+        ),
+    ] {
+        let s = raw(bytes);
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 12, "{:?}", s.diagnostics);
+        assert_eq!(frames[5].record, s.frames[21].id);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.frame_id == Some(s.frames[failed].id)
+                    && d.code == "VVC_ASSEMBLY_UNRESOLVED"
+                    && d.detail.contains("vvc.missing_parameter_set"))
+        );
+        assert_eq!(
+            s.presentation().restart(frames[6].record),
+            Restart::Candidate
+        );
+        assert_eq!(
+            s.nearest_restart_before(frames[11].record),
+            Some(frames[6].record)
+        );
     }
 }
 

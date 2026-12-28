@@ -6,7 +6,7 @@ use super::{
     VvcReferenceTarget, check_limits, deblocking, diff_pic_order_cnt, walker_sequence,
 };
 use crate::{
-    VvcAssemblyPosition, VvcNaluType,
+    VvcApsType, VvcAssemblyPosition, VvcNaluType, VvcSuffixHistory, VvcSyntax,
     access::{VvcLayeredAccessUnit, VvcPictureUnit},
     output::VvcPictureOutputBatch,
 };
@@ -18,9 +18,22 @@ use crate::{
 pub struct LayeredDecodeSupport {
     last: Option<VvcAssemblyPosition>,
     largest: SampleCount,
+    suffix: VvcSuffixHistory,
 }
 
 impl LayeredDecodeSupport {
+    /// Start a new projected reader at a CVSS. Keep only suffixes whose
+    /// original physical NAL survived the change of selection. The next
+    /// use must still match the exact bytes and header delivered earlier.
+    pub fn reselect(&mut self, kept: impl Fn(VvcApsType, u8) -> bool) {
+        self.last = None;
+        self.largest = SampleCount::default();
+        self.suffix.retain(|set| {
+            matches!(set.syntax(), VvcSyntax::Aps(a)
+                if kept(a.aps_params_type, a.aps_adaptation_parameter_set_id))
+        });
+    }
+
     pub fn advance<S, T: Copy + Eq>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
@@ -35,8 +48,17 @@ impl LayeredDecodeSupport {
         batches: &[VvcPictureOutputBatch<T>],
         picture_index: &mut Option<usize>,
     ) -> Result<Vec<(DecodePlan, Option<usize>)>, DecodeError> {
-        let previous = std::mem::take(self);
-        if !au.starts_cvs() && previous.last.is_none_or(|p| !au.follows(&p)) {
+        let mut previous = std::mem::take(self);
+        // A reselected reader must deliver its very first AU. Jumping
+        // straight to a later CVSS could skip a replacement of the slot.
+        let continuous = match &previous.last {
+            Some(position) => au.follows(position),
+            None => au.starts_assembly(),
+        };
+        if !continuous {
+            previous = Self::default();
+        }
+        if !au.starts_cvs() && previous.last.is_none() {
             return Err(DecodeError::MissingReference);
         }
         if batches.len() != au.pictures().len() {
@@ -61,6 +83,7 @@ impl LayeredDecodeSupport {
             + 1
             + batches.len() as u64;
         let mut plans = Vec::with_capacity(batches.len());
+        let mut required = au.required_suffix_aps().peekable();
         for (i, (pu, transition)) in au.pictures().zip(batches).enumerate() {
             *picture_index = Some(i);
             let picture = pu.coded_picture();
@@ -74,10 +97,10 @@ impl LayeredDecodeSupport {
                 return Err(DecodeError::InconsistentPicture);
             }
             walker_sequence(config).map_err(DecodeError::Unsupported)?;
-            if config.aps().iter().any(|n| {
-                n.header().nal_unit_type == VvcNaluType::SuffixApsNut && picture.references_aps(n)
-            }) {
-                return Err(DecodeError::Unsupported("layered suffix APS replay"));
+            while let Some((_, set)) = required.next_if(|(index, _)| *index == i) {
+                if !previous.suffix.contains(set) {
+                    return Err(DecodeError::MissingReference);
+                }
             }
             let mut decode =
                 DecodePath::select(Some(DecodePath::REQUIRED_WALKER), &picture, batch, true)?;
@@ -92,6 +115,14 @@ impl LayeredDecodeSupport {
         }
         self.last = Some(au.position());
         self.largest = largest;
+        if !au
+            .units()
+            .last()
+            .is_some_and(|(n, _)| n.header().nal_unit_type == VvcNaluType::EobNut)
+        {
+            previous.suffix.commit(au.units());
+            self.suffix = previous.suffix;
+        }
         *picture_index = None;
         Ok(plans)
     }
@@ -377,6 +408,16 @@ impl LayeredDecoder {
             block_budget: self.block_budget,
             ..Self::default()
         };
+    }
+
+    /// Change OLS or temporal target at a confirmed CVSS, using only the
+    /// original sources retained by both projections. Call [Self::reset]
+    /// instead after any gap or failed delivery.
+    pub fn reselect(&mut self, kept: impl Fn(VvcApsType, u8) -> bool) {
+        self.order.reset();
+        self.layers.clear();
+        self.serial = 0;
+        self.support.reselect(kept);
     }
 
     /// Return PUs in coding order, including hidden reference layers. Only

@@ -41,36 +41,61 @@ impl VvcSuffixHistory {
     /// Advance only if every referenced suffix was delivered previously.
     /// A replacement on this picture is available to the next one.
     pub fn advance<T>(&mut self, unit: &VvcAccessUnit<T>) -> bool {
-        use super::config::Slot;
-        let previous = self.sets.as_deref().unwrap_or_default();
-        if unit
-            .required_suffix_aps()
-            .any(|set| !previous.contains(set))
-        {
+        if unit.required_suffix_aps().any(|set| !self.contains(set)) {
             return false;
         }
-        let mut suffixes = unit
-            .units()
-            .iter()
-            .map(|(nal, _)| nal)
-            .filter(|nal| nal.header().nal_unit_type == VvcNaluType::SuffixApsNut)
-            .peekable();
-        let current = unit.config().aps();
-        if suffixes.peek().is_none() && previous.iter().all(|set| current.contains(set)) {
-            return true;
-        }
-        let mut next: Vec<_> = previous
-            .iter()
-            .filter(|set| current.contains(set))
-            .cloned()
-            .collect();
-        for nal in suffixes {
-            let Ok(slot) = Slot::of(nal) else { continue };
-            next.retain(|old| Slot::of(old).ok() != Some(slot));
-            next.push(nal.detached());
-        }
-        self.sets = (!next.is_empty()).then(|| next.into());
+        self.retain(|set| unit.config().aps().contains(set));
+        self.commit(unit.units());
         true
+    }
+
+    pub(crate) fn contains(&self, set: &VvcNalUnit) -> bool {
+        self.sets.as_deref().is_some_and(|sets| sets.contains(set))
+    }
+
+    pub(crate) fn retain(&mut self, keep: impl Fn(&VvcNalUnit) -> bool) {
+        let Some(previous) = &self.sets else { return };
+        let Some(first) = previous.iter().position(|set| !keep(set)) else {
+            return;
+        };
+        let mut next = previous[..first].to_vec();
+        next.extend(
+            previous[first + 1..]
+                .iter()
+                .filter(|set| keep(set))
+                .cloned(),
+        );
+        self.sets = (!next.is_empty()).then(|| next.into());
+    }
+
+    // §7.4.3.6. All layers write the same slots. In a multi-layer AU an
+    // individual PU's snapshot omits sets it cannot see, so only an actual
+    // prefix or suffix replacement can retire a delivered slot.
+    pub(crate) fn commit<T>(&mut self, units: &[(VvcNalUnit, T)]) {
+        use super::config::Slot;
+        let previous = self.sets.as_deref().unwrap_or_default();
+        let mut updates = None;
+        for (nal, _) in units {
+            let kind = nal.header().nal_unit_type;
+            if !matches!(kind, VvcNaluType::PrefixApsNut | VvcNaluType::SuffixApsNut) {
+                continue;
+            }
+            let Ok(slot) = Slot::of(nal) else { continue };
+            if kind == VvcNaluType::PrefixApsNut
+                && updates.is_none()
+                && !previous.iter().any(|n| Slot::of(n).ok() == Some(slot))
+            {
+                continue;
+            }
+            let next = updates.get_or_insert_with(|| previous.to_vec());
+            next.retain(|old| Slot::of(old).ok() != Some(slot));
+            if kind == VvcNaluType::SuffixApsNut {
+                next.push(nal.detached());
+            }
+        }
+        if let Some(next) = updates {
+            self.sets = (!next.is_empty()).then(|| next.into());
+        }
     }
 }
 
@@ -197,6 +222,11 @@ impl<'a, T> CodedPicture<'a, T> {
     pub(crate) fn random_access(&self) -> VvcRandomAccess {
         self.picture.random_access()
     }
+    fn required_suffix_aps(self) -> impl Iterator<Item = &'a VvcNalUnit> {
+        self.config().aps().iter().filter(move |set| {
+            set.header().nal_unit_type == VvcNaluType::SuffixApsNut && self.references_aps(set)
+        })
+    }
     /// Test an APS from the activated configuration, after the assembler
     /// has restricted its layer and TemporalId (§7.4.3.6).
     pub(crate) fn references_aps(&self, nal: &VvcNalUnit) -> bool {
@@ -318,9 +348,9 @@ impl<T> VvcAccessUnit<T> {
     /// Suffix APS dependencies which a receiver must already have obtained
     /// from earlier pictures. The current picture's own suffixes come later.
     pub fn required_suffix_aps(&self) -> impl Iterator<Item = &VvcNalUnit> {
-        self.config().aps().iter().filter(|set| {
-            set.header().nal_unit_type == VvcNaluType::SuffixApsNut && self.references_aps(set)
-        })
+        self.coded_picture()
+            .required_suffix_aps()
+            .filter(|nal| nal.header().nuh_layer_id == self.layer_id())
     }
     /// The same active VPS/SPS/PPS with any suffix APS updates applied for
     /// subsequent pictures (§7.4.3.6). This picture still uses [Self::config].

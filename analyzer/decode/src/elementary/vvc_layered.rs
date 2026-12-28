@@ -1,12 +1,13 @@
 //! A layered AU is one reconstruction transaction even though Annex B
 //! indexes each PU on a distinct physical record. Consume pending results
 //! in that order, never by POC alone.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::{FrameId, FrameSyntax, Record, SubUnitId, VideoIssue, VvcNalUnit, vvc};
 use codec_h26x::VideoSignal;
-use codec_vvc::access::{
-    VvcLayerSurvey, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcOlsPlan,
+use codec_vvc::{
+    VvcApsType, VvcNaluType, VvcSyntax,
+    access::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcOlsPlan},
 };
 
 struct Binding {
@@ -17,19 +18,18 @@ struct Binding {
 
 pub(super) struct Layered {
     anchor: FrameId,
-    vps: SubUnitId,
-    survey: VvcLayerSurvey,
+    // Only suffixes delivered by complete, successfully decoded AUs.
+    suffixes: BTreeMap<(VvcApsType, u8), SubUnitId>,
     reader: Option<VvcLayeredAccessUnitAssembler<SubUnitId>>,
     decoder: vvc::LayeredDecoder,
     pending: VecDeque<(Binding, Option<vvc::Picture>)>,
 }
 
 impl Layered {
-    pub(super) fn new(anchor: FrameId, vps: SubUnitId, survey: VvcLayerSurvey) -> Self {
+    pub(super) fn new(anchor: FrameId) -> Self {
         Self {
             anchor,
-            vps,
-            survey,
+            suffixes: BTreeMap::new(),
             reader: None,
             decoder: vvc::LayeredDecoder::with_block_maps(super::MAX_BLOCK_BYTES),
             pending: VecDeque::new(),
@@ -48,29 +48,29 @@ impl Layered {
         else {
             return Err("Expected a layered VVC access unit".into());
         };
-        // Only a cold start has to look up the selected VPS before the AUD
-        // can be passed to the projected assembler. Read each NAL once.
+        // The replay may have started at an earlier suffix producer. At
+        // each CVSS restore its own VPS, selection and surviving slots.
         let mut initial = Vec::new();
-        let cold = self.reader.is_none();
-        if cold {
+        let restart = input.index.vvc_layered_restart(frame.record);
+        if let Some((selected, survey)) = restart {
             let sets = input.vvc_restart_sets(stop)?;
             input.vvc_group(stop, |id, nal| {
                 initial.push((id, nal));
                 Ok(())
             })?;
-            let vps = if (self.vps.0 as usize) < frame.group.start {
+            let vps = if (selected.0 as usize) < frame.group.start {
                 sets.iter()
-                    .find(|(id, _)| *id == Some(self.vps))
+                    .find(|(id, _)| *id == Some(selected))
                     .map(|(_, n)| n)
             } else {
                 initial
                     .iter()
                     .take_while(|(_, n)| !n.header().nal_unit_type.is_vcl())
-                    .find(|(id, _)| *id == self.vps)
+                    .find(|(id, _)| *id == selected)
                     .map(|(_, n)| n)
             }
             .ok_or("Missing selected VVC VPS at the replay anchor")?;
-            let plan = VvcOlsPlan::restore(vps, operating_point, self.survey)
+            let plan = VvcOlsPlan::restore(vps, operating_point, survey)
                 .map_err(vvc::DecodeError::from)?;
             self.reader = Some(
                 VvcLayeredAccessUnitAssembler::try_with_parameter_sets(
@@ -79,8 +79,14 @@ impl Layered {
                 )
                 .map_err(vvc::DecodeError::from)?,
             );
+            // Re-reading a parameter snapshot does not prove delivery.
+            // Even identical bytes at a different source must not survive.
+            self.suffixes
+                .retain(|_, source| sets.iter().any(|(id, _)| *id == Some(*source)));
+            self.decoder
+                .reselect(|kind, id| self.suffixes.contains_key(&(kind, id)));
         }
-        let reader = self.reader.as_mut().expect("restored OLS");
+        let reader = self.reader.as_mut().ok_or("Missing layered VVC restart")?;
         let mut complete = None;
         let mut feed = |id: SubUnitId, nal: VvcNalUnit| -> Result<(), VideoIssue> {
             if complete.is_some() {
@@ -91,7 +97,7 @@ impl Layered {
             complete = reader.push(nal, id).map_err(vvc::DecodeError::from)?;
             Ok(())
         };
-        if cold {
+        if restart.is_some() {
             for (id, nal) in initial {
                 if stop() {
                     return Err(VideoIssue::Cancelled);
@@ -108,7 +114,7 @@ impl Layered {
                 .map_err(vvc::DecodeError::from)?
                 .ok_or("Incomplete layered VVC access unit")?,
         };
-        if au.operating_point() != operating_point || au.starts_cvs() != cold {
+        if au.operating_point() != operating_point || au.starts_cvs() != restart.is_some() {
             return Err("Replayed VVC operating point or CVS changed".into());
         }
         Ok(au)
@@ -120,6 +126,7 @@ impl Layered {
         &self,
         input: &Record<'_>,
         au: &VvcLayeredAccessUnit<SubUnitId>,
+        anchor: FrameId,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Binding>, VideoIssue> {
         let first = SubUnitId(input.assembly.coded.start as u32);
@@ -144,7 +151,7 @@ impl Layered {
                     .session
                     .reference_lists(frame.record)
                     .and_then(|l| l.replay_start(input.session, frame.record))
-                    != Some(self.anchor)
+                    != Some(anchor)
             {
                 return Err("VVC replay disagrees with the indexed picture unit".into());
             }
@@ -172,13 +179,13 @@ impl Layered {
         verify: bool,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<(Option<vvc::Picture>, Option<VideoSignal>), VideoIssue> {
-        if anchor != self.anchor {
-            return Err("VVC layer replay crossed its indexed CVSS".into());
+        if anchor < self.anchor || anchor > input.assembly.record {
+            return Err("Incomplete layered VVC replay history".into());
         }
         let first = SubUnitId(input.assembly.coded.start as u32);
         if self.pending.is_empty() {
             let au = self.assemble(input, stop)?;
-            let group = self.bind(input, &au, stop)?;
+            let group = self.bind(input, &au, anchor, stop)?;
             // Preserve evidence for a subsequent seek into this same
             // AU even when its first PU was requested as a thumbnail.
             let observe = group
@@ -202,6 +209,16 @@ impl Layered {
             }
             if pictures.len() != group.len() {
                 return Err("Incomplete layered VVC reconstruction".into());
+            }
+            for (nal, source) in au.units() {
+                if let VvcSyntax::Aps(aps) = nal.syntax() {
+                    let slot = (aps.aps_params_type, aps.aps_adaptation_parameter_set_id);
+                    if nal.header().nal_unit_type == VvcNaluType::SuffixApsNut {
+                        self.suffixes.insert(slot, *source);
+                    } else {
+                        self.suffixes.remove(&slot);
+                    }
+                }
             }
             self.pending.extend(group.into_iter().zip(pictures));
         }

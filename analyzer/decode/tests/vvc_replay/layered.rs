@@ -3,6 +3,9 @@ use super::*;
 use analyzer_core::ReferenceSource;
 use analyzer_playback::model::SpatialMotion;
 
+#[path = "../../../../codec/vvc/tests/support/layered_suffix.rs"]
+mod suffix;
+
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scaled-ilrp.vvc");
@@ -679,6 +682,127 @@ fn cancelling_replay_with_a_pending_or_hidden_pu_allows_a_cold_retry() {
             );
         }
     }
+}
+
+#[test]
+fn a_hidden_suffix_replays_through_the_next_cvss_and_its_delayed_displays() {
+    let control = open("control.vvc", ILRP.to_vec());
+    let expected = [1, 3, 5].map(|i| ready(&mut playback().video(), &control, i));
+    for delayed in [false, true] {
+        let s = open("hidden.vvc", ended(&suffix::from_hidden(delayed)));
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 12, "{:?}", s.diagnostics);
+        let mut cursor = playback().video();
+        // Warm traversal from the old anchor, then a seek from the new
+        // IDR, which cannot supply the older suffix on its own.
+        for i in [1, 3, 5, 7, 9, 11, 7, 9, 5, 11] {
+            let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
+                panic!("PU {i}, delayed={delayed}")
+            };
+            assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+            assert_eq!(image.planes, expected[(i % 6) / 2]);
+            assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
+        }
+        let graph = s.presentation();
+        assert_eq!(graph.displays().len(), 6);
+        for (i, event) in graph.displays().iter().enumerate() {
+            let record = graph.action(event.trigger).unwrap().record;
+            assert_eq!(record, frames[if i < 3 { 6 } else { 11 }].record);
+            let selection = VideoSelection::Display(event.id);
+            let DecodeState::Ready(image) =
+                cursor.decode_selection(&s, record, selection, || false)
+            else {
+                panic!("display {i}, delayed={delayed}")
+            };
+            assert_eq!(image.planes, expected[i % 3]);
+        }
+    }
+}
+
+#[test]
+fn a_suffix_producer_depends_on_every_pu_in_its_au() {
+    // A's last upper PU supplies slot 1 to B's upper IDR. B's lower IDR
+    // already supplied slot 0 to C by then. C must still start at A.
+    // VTM 24.0 DecoderApp -p 1 -t 0: all 14 DPHs match.
+    let upper = suffix::lmcs(&ILRP[430..448], 1, 1, 0);
+    let lower = suffix::lmcs(&ILRP[221..239], 0, 0, 0);
+    let bytes = [
+        ILRP,
+        &upper,
+        &ILRP[..371],
+        &lower,
+        &ILRP[371..430],
+        &ILRP[448..562],
+        &ILRP[..221],
+        &ILRP[239..],
+    ]
+    .concat();
+    let s = open("chain.vvc", bytes);
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 14);
+    let mut cursor = playback().video();
+    let expected = [1, 3, 5].map(|i| ready(&mut cursor, &s, i));
+    for (i, original) in [(7, 0), (9, 0), (11, 1), (13, 2)] {
+        let id = frames[i].record;
+        assert_eq!(
+            s.reference_lists(id).unwrap().replay_start(&s, id),
+            Some(frames[0].record)
+        );
+        assert_eq!(ready(&mut cursor, &s, i), expected[original]);
+        assert_eq!(ready(&mut playback().video(), &s, i), expected[original]);
+    }
+}
+
+#[test]
+fn a_temporal_switch_replays_only_the_delivered_layered_suffix() {
+    let control = open("control.vvc", MIXED_ILRP.to_vec());
+    let mut cursor = playback().video();
+    for tid in [0, 2] {
+        let mut bytes = suffix::temporal_switch(tid).concat();
+        bytes.extend_from_slice(MIXED_ILRP);
+        let s = open("switch.vvc", bytes);
+        for i in [1, 3, 5, 6, 7, 8, 3, 8, 10, 12, 15] {
+            if tid != 0 && (5..=8).contains(&i) {
+                assert!(matches!(
+                    select(&mut cursor, &s, i),
+                    DecodeState::Undecodable { .. }
+                ));
+                continue;
+            }
+            let original = if i == 1 { 1 } else { (i - 2) % 7 };
+            let expected = ready(&mut playback().video(), &control, original);
+            assert_eq!(ready(&mut cursor, &s, i), expected);
+            assert_eq!(ready(&mut playback().video(), &s, i), expected);
+        }
+    }
+}
+
+#[test]
+fn an_upper_pu_failure_cannot_publish_a_lower_suffix_or_move_the_error_to_the_consumer() {
+    // The last CVS replaces the damaged AU's suffix with its own prefix.
+    let s = open(
+        "damaged.vvc",
+        [suffix::damaged_producer().as_slice(), ILRP].concat(),
+    );
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 18);
+    let mut cursor = playback().video();
+    let first = ready(&mut cursor, &s, 1);
+    for i in [5, 7, 9, 11, 7] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
+            panic!("PU {i}")
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[5].record);
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq),
+            Some(codec_vvc::decode::DecodeError::Backend(_))
+        ));
+    }
+    assert_eq!(ready(&mut cursor, &s, 13), first);
+    assert_eq!(
+        ready(&mut cursor, &s, 17),
+        ready(&mut playback().video(), &s, 17)
+    );
 }
 
 #[test]

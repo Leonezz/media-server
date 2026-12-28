@@ -263,6 +263,39 @@ impl VvcReferenceIndex {
     }
 }
 
+type VvcSuffixStarts = imbl::OrdMap<(VvcApsType, u8), FrameId>;
+
+// §7.4.3.6. Each delivered suffix depends on the entire AU that supplied
+// it. Resolve all incoming dependencies before publishing any replacement,
+// even when the consumer is the last PU and the producer was hidden.
+fn suffix_anchor<'a, S>(
+    starts: &mut VvcSuffixStarts,
+    start: Option<FrameId>,
+    required: impl Iterator<Item = &'a VvcNalUnit>,
+    units: &[(VvcNalUnit, S)],
+) -> Option<FrameId> {
+    let mut start = start?;
+    for nal in required {
+        let VvcSyntax::Aps(aps) = nal.syntax() else {
+            unreachable!("required suffix APS")
+        };
+        let slot = (aps.aps_params_type, aps.aps_adaptation_parameter_set_id);
+        start = start.min(*starts.get(&slot)?);
+    }
+    for (nal, _) in units {
+        let VvcSyntax::Aps(aps) = nal.syntax() else {
+            continue;
+        };
+        let slot = (aps.aps_params_type, aps.aps_adaptation_parameter_set_id);
+        if nal.header().nal_unit_type == VvcNaluType::SuffixApsNut {
+            starts.insert(slot, start);
+        } else {
+            starts.remove(&slot);
+        }
+    }
+    Some(start)
+}
+
 /// Lives with the input's parameter origins, including their loss boundaries.
 /// The session keeps only the resolved picture and reference identities.
 #[derive(Debug, Clone, Default)]
@@ -272,7 +305,7 @@ pub(crate) struct VvcReferenceTracker {
     previous: Arc<[DpbEntry]>,
     decode_start: Option<FrameId>,
     // Only suffix APS values actually delivered during a proven replay.
-    suffix_starts: imbl::OrdMap<(VvcApsType, u8), FrameId>,
+    suffix_starts: VvcSuffixStarts,
 }
 
 impl VvcReferenceTracker {
@@ -322,31 +355,15 @@ impl VvcReferenceTracker {
             // can introduce a new anchor.
             self.decode_start = au.is_decoding_refresh().then_some(frame);
         }
-        for nal in au.required_suffix_aps() {
-            let VvcSyntax::Aps(aps) = nal.syntax() else {
-                unreachable!("required suffix APS")
-            };
-            let slot = (aps.aps_params_type, aps.aps_adaptation_parameter_set_id);
-            self.decode_start = self
-                .decode_start
-                .zip(self.suffix_starts.get(&slot))
-                .map(|(start, &origin)| start.min(origin));
-        }
-        let Some(start) = self.decode_start else {
+        self.decode_start = suffix_anchor(
+            &mut self.suffix_starts,
+            self.decode_start,
+            au.required_suffix_aps(),
+            au.units(),
+        );
+        if self.decode_start.is_none() {
             self.support = codec_vvc::decode::DecodeSupport::default();
             self.suffix_starts.clear();
-            return;
-        };
-        for (nal, _) in au.units() {
-            let VvcSyntax::Aps(aps) = nal.syntax() else {
-                continue;
-            };
-            let slot = (aps.aps_params_type, aps.aps_adaptation_parameter_set_id);
-            if nal.header().nal_unit_type == VvcNaluType::SuffixApsNut {
-                self.suffix_starts.insert(slot, start);
-            } else {
-                self.suffix_starts.remove(&slot);
-            }
         }
     }
 
@@ -405,13 +422,13 @@ impl VvcReferenceTracker {
 }
 
 /// Tracks one projected multi-layer OLS across complete, consecutive AUs.
-/// All PUs share the first physical VCL of their replayable CVSS as an
-/// anchor, including a hidden lower layer needed by later PUs.
+/// All PUs share one anchor, including earlier CVSSs supplying suffixes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VvcLayeredReferenceTracker {
     order: VvcLayeredOutputOrder<VvcPictureId>,
     support: codec_vvc::decode::LayeredDecodeSupport,
     decode_start: Option<FrameId>,
+    suffix_starts: VvcSuffixStarts,
     position: Option<VvcAssemblyPosition>,
     previous: Arc<[DpbEntry]>,
 }
@@ -431,6 +448,19 @@ impl VvcLayeredReferenceTracker {
             order: VvcLayeredOutputOrder::from_pending_output(pending),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn reselect(self, kept: impl Fn(VvcApsType, u8) -> bool) -> Self {
+        let mut next = Self::after_switch(self.order.into_pending_output());
+        for (&(kind, id), &start) in &self.suffix_starts {
+            if kept(kind, id) {
+                next.suffix_starts.insert((kind, id), start);
+            }
+        }
+        next.support = self.support;
+        next.support
+            .reselect(|kind, id| next.suffix_starts.contains_key(&(kind, id)));
+        next
     }
 
     pub(crate) fn observe(
@@ -472,6 +502,16 @@ impl VvcLayeredReferenceTracker {
             self.decode_start = None;
         } else if au.starts_cvs() {
             self.decode_start = Some(ids[0].frame);
+        }
+        self.decode_start = suffix_anchor(
+            &mut self.suffix_starts,
+            self.decode_start,
+            au.required_suffix_aps().map(|(_, set)| set),
+            au.units(),
+        );
+        if self.decode_start.is_none() {
+            self.support = codec_vvc::decode::LayeredDecodeSupport::default();
+            self.suffix_starts.clear();
         }
         for (i, (pu, result)) in au.pictures().zip(&batches).enumerate() {
             // A CLVSS of just one layer retains the remaining layers' DPB.
