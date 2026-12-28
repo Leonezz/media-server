@@ -493,7 +493,7 @@ fn mono_single(chroma_disabled: Option<bool>) -> Vec<u8> {
 }
 
 #[test]
-fn monochrome_restoration_only_projects_the_backend_sequence() {
+fn monochrome_restoration_reads_only_luma_for_all_sequence_chroma_flags() {
     for disabled in [None, Some(false), Some(true)] {
         let bytes = mono_single(disabled);
         let stream = units(&bytes);
@@ -501,7 +501,18 @@ fn monochrome_restoration_only_projects_the_backend_sequence() {
             format!("{:x}", Sha256::digest(pixels(&stream))),
             "c29457dc2b785ae9532cf033efb8ba37fb34011d57773cc4eb4cbd6cede1b592"
         );
-        let config = stream[0].frames()[0].config();
+        let frame = &stream[0].frames()[0];
+        let lr = frame
+            .info()
+            .tools
+            .as_ref()
+            .unwrap()
+            .restoration
+            .as_ref()
+            .unwrap();
+        assert_eq!(lr.planes.len(), 1);
+        assert_eq!(lr.lr_chroma_use_half_size, None);
+        let config = frame.config();
         let tools = config
             .syntax()
             .sequence_filter_config

@@ -7,7 +7,7 @@ use crate::{
     errors::Av2CodecError,
     frame::{Av2InterpolationFilter, NUM_REF_FRAMES},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
-    seq::{Av2ChromaFormat, Av2SequenceHeader, SequenceBoundary},
+    seq::{Av2SequenceHeader, SequenceBoundary},
 };
 use bytes::{Bytes, BytesMut};
 use wire_codec::{BitRead, BitWrite, ByteWriter, MsbBitReader, MsbBitWriter, WireEncode};
@@ -103,9 +103,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
     let single_size = mfh::inherited_size(frame).filter(|_| seq.prefix.single_picture_header_flag);
     let fixed_table = mfh::fixed_table(seq);
     let local_tiles = mfh::resized_still_tiles(frame);
-    let mono_restoration = seq.sequence_filter_config.lr_tools_disable.filter(|tools| {
-        seq.prefix.chroma_format_idc == Av2ChromaFormat::Monochrome && !tools.chroma_nonsep_disabled
-    });
     if !embedded
         && !temporal
         && !explicit
@@ -113,7 +110,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
         && single_size.is_none()
         && !fixed_table
         && !local_tiles
-        && mono_restoration.is_none()
     {
         return Ok(None);
     }
@@ -127,7 +123,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
     let mut tiles = 0..0;
     let mut hint_bit = 0;
     let mut explicit_bit = 0;
-    let mut restoration_chroma_bit = 0;
     let mut expected = Av2SequenceHeader::parse_with_boundaries(
         &mut MsbBitReader::new(original.payload()),
         |field, b| match field {
@@ -141,7 +136,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
             SequenceBoundary::TemporalEnd => table.end = b.position_bits(),
             SequenceBoundary::OrderHintBits => hint_bit = b.position_bits(),
             SequenceBoundary::ExplicitFlag => explicit_bit = b.position_bits(),
-            SequenceBoundary::RestorationChroma => restoration_chroma_bit = b.position_bits(),
             SequenceBoundary::TileConfigStart => tiles.start = b.position_bits(),
             SequenceBoundary::TileConfigEnd => tiles.end = b.position_bits(),
         },
@@ -219,20 +213,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
         expected
             .sequence_inter_config
             .enable_short_refresh_frame_flags = false;
-    }
-    if let Some(mut tools) = mono_restoration {
-        // §5.18.7.11 signals restoration only for NumPlanes. rav2d reads
-        // all three planes even for monochrome. §6.4.10 permits explicit
-        // chroma disables here, making both absent planes consume no bits.
-        copy_to(&mut input, &mut output, restoration_chroma_bit)?;
-        input
-            .skip_bits(1 + u32::from(tools.lr_tools_uv_present))
-            .map_err(Av2CodecError::from)?;
-        output.write_bit(true);
-        output.write_bit(true);
-        tools.lr_tools_uv_present = true;
-        tools.chroma_nonsep_disabled = true;
-        expected.sequence_filter_config.lr_tools_disable = Some(tools);
     }
     if local_tiles {
         copy_to(&mut input, &mut output, tiles.start)?;

@@ -1471,9 +1471,15 @@ pub fn parse_frame_hdr(
             1 + ulog2(hdr.n_ref_frames as u32 - 1)
         };
 
-        // restoration
+        // §5.18.7.11 signals restoration tools and filter banks only for
+        // NumPlanes, even if the sequence allows chroma restoration.
+        let n_planes = if seqhdr.layout == PixelLayout::I400 {
+            1
+        } else {
+            3
+        };
         if hdr.all_lossless == 0 && seqhdr.restoration {
-            for p in 0..3usize {
+            for p in 0..n_planes {
                 let disable_mask = seqhdr.rst_disable_mask[if p != 0 { 1 } else { 0 }];
                 hdr.restoration.p[p].restoration_type = if disable_mask == 0 {
                     gb.get_bits(2) as u8
@@ -1561,7 +1567,7 @@ pub fn parse_frame_hdr(
             }
 
             // NS wiener filter parsing
-            for p in 0..3usize {
+            for p in 0..n_planes {
                 let mut ref_filters = [[0i8; 18]; 48];
                 if hdr.restoration.p[p].ns.frame_filters_on == 0 {
                     continue;
@@ -1778,11 +1784,6 @@ pub fn parse_frame_hdr(
         if hdr.all_lossless == 0 && seqhdr.ccso {
             hdr.ccso.enabled = (seqhdr.reduced_still_picture_header || gb.get_bit() != 0) as u8;
             if hdr.ccso.enabled != 0 {
-                let n_planes = if seqhdr.layout == PixelLayout::I400 {
-                    1
-                } else {
-                    3
-                };
                 for p in 0..n_planes {
                     hdr.ccso.p[p].enabled = gb.get_bit() as u8;
                     if hdr.ccso.p[p].enabled == 0 {
