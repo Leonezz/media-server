@@ -98,7 +98,7 @@ pub(super) fn run(
         Operation::Histogram => "video.histogram",
         Operation::Pixel => "video.pixel",
         Operation::Trace => "video.trace",
-        Operation::Refs => unreachable!("handled by reference index"),
+        Operation::Refs | Operation::OperatingPoints => unreachable!("handled by the index"),
     };
     let mut report = target.report(s, command);
     let mut info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
@@ -190,7 +190,7 @@ pub(super) fn run(
         Operation::Pixel | Operation::Trace => {
             super::samples::probe(s, target, &frame, q, &mut report)?
         }
-        Operation::Refs => unreachable!("handled by reference index"),
+        Operation::Refs | Operation::OperatingPoints => unreachable!("handled by the index"),
     }
     report.data["frame"] = info;
     Ok(report)

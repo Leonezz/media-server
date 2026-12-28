@@ -651,6 +651,8 @@
   "failure_unterminated": "字符串缺少结束引号",
   "failure_uri": "本地文件 URI 无效",
   "failure_value": "此处需要比较值",
+  "failure_video_configuration": "轨道 #%{track} 缺少所选视频编码的有效配置。",
+  "failure_video_selection": "当前序列不支持所选的视频层。",
   "failure_write": "无法写入导出文件",
   "file_number": "第 %{number} 个文件",
   "filter_after": " → SAO %{value} (%{delta}) · 净变化 %{net}",

@@ -448,6 +448,14 @@ fn exercise(profile: FrameProfile, delayed: bool) {
             None
         };
         check(&session, profile, delayed, independent);
+        if name == "config-only.mp4" {
+            let track = session.frames.last().unwrap().track_id;
+            let selected = analyzer_inputs::RecordingOptions::default()
+                .with_av1_operating_point(track, Default::default())
+                .index_source(session.source, session.format)
+                .unwrap();
+            check(&selected, profile, delayed, None);
+        }
     }
 }
 

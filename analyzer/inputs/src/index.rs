@@ -383,9 +383,13 @@ impl SessionIndex {
 }
 
 pub fn analyzers() -> crate::TrackAnalyzers {
+    analyzers_for(crate::RecordingOptions::default())
+}
+
+pub(crate) fn analyzers_for(options: crate::RecordingOptions) -> crate::TrackAnalyzers {
     let mut providers = crate::TrackAnalyzers::default();
     crate::video::Bindings::default()
-        .install(&mut providers)
+        .install(&mut providers, options)
         .expect("distinct built-in video capabilities");
     for binding in crate::audio::BUILTINS {
         (binding.install)(&mut providers, binding);

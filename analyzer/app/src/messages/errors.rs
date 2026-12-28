@@ -91,6 +91,14 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
             )
         }
         E::InvalidTrackSelection => t!("failure_mp4_selection", locale = locale),
+        E::VideoSelection(_) => t!("failure_video_selection", locale = locale),
+        E::MissingVideoConfiguration { track } => {
+            t!(
+                "failure_video_configuration",
+                locale = locale,
+                track = track
+            )
+        }
         E::InspectionUnavailable(_) => t!("failure_inspect", locale = locale),
         E::FilterSyntax { offset, source, .. } => {
             let reason = match source {
@@ -127,6 +135,20 @@ mod tests {
             let text = analyzer_error(&conflict, locale);
             assert!(text.contains("#1") && text.contains("#4") && text.contains(select));
             assert!(analyzer_error(&AnalyzerError::InvalidTrackSelection, locale).contains(select));
+        }
+    }
+
+    #[test]
+    fn video_selection_errors_report_the_track_without_rendering_the_source() {
+        let selection = AnalyzerError::VideoSelection(yams_diagnostics::ContextError::new(
+            std::io::Error::other("PRIVATE"),
+        ));
+        let missing = AnalyzerError::MissingVideoConfiguration { track: 27 };
+        for (locale, word) in [("en", "video"), ("zh-CN", "视频")] {
+            let message = analyzer_error(&selection, locale);
+            assert!(message.contains(word) && !message.contains("PRIVATE"));
+            let message = analyzer_error(&missing, locale);
+            assert!(message.contains(word) && message.contains("#27"));
         }
     }
 

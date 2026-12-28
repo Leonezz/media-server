@@ -21,7 +21,7 @@ use wire_codec::{WireDecode, WireInspect, WireInspectWith};
 pub(super) const AV1: Binding = Binding {
     codec: codecs::AV1,
     common: Some(VideoCodecCommon::AV1),
-    install: install::<Producers<Av1>>,
+    install: |into, id, options| into.register_video(id, Producers::<Av1>::new(options.av1)),
     create: create::<Av1Index>,
     limit: Some(|config| {
         let VideoConfig::Av1(av1) = config else {

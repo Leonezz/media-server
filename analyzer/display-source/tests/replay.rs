@@ -1958,3 +1958,79 @@ fn avc_field_replay_preserves_both_samples_and_never_prefetches_half_a_pair() {
             .is_some()
     );
 }
+
+fn av1_selection(
+    session: &analyzer_core::AnalysisSession,
+    index: u8,
+) -> analyzer_core::AnalysisSession {
+    let track = session.frames.last().unwrap().track_id;
+    analyzer_inputs::RecordingOptions::default()
+        .with_av1_operating_point(track, index.try_into().unwrap())
+        .index_source(session.source.clone(), session.format)
+        .unwrap()
+}
+
+#[test]
+fn explicit_unrestricted_av1_preserves_cold_warm_and_split_replay() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let key = p[0];
+    let init = [&[0x81, 0, 0x0c, 0][..], &key[2..14]].concat();
+    // The sequence is present only in av1C. Reinsert it for frame-unit
+    // devices but keep the bytes untouched for a whole-sample decoder.
+    let s = webm(b"V_AV1", [66, 50], &init, &[&key[14..], p[1]]);
+    let selected = av1_selection(&s, 0);
+    assert_eq!(selected.presentation().displays().len(), 2);
+    let id = selected.frames.last().unwrap().id;
+    let request = Request::new(&selected, id).unwrap();
+    let first = Request::new(&selected, request.anchor()).unwrap();
+    let cold = first.plan(None, &mut || false).unwrap();
+    assert_eq!(cold.samples[0].bytes.as_ref(), &key[14..]);
+    let warm = request.plan(Some(cold.position), &mut || false).unwrap();
+    assert!(warm.resume);
+    assert_eq!(warm.samples.len(), 1);
+    assert_eq!(warm.samples[0].bytes.as_ref(), p[1]);
+    let (_, frames) = request.framed_batch_420(0, &mut || false).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].sample.bytes.as_ref(), &key[2..]);
+    assert_eq!(frames[1].sample.bytes.as_ref(), p[1]);
+}
+
+#[test]
+fn av1_layer_selection_never_submits_excluded_pictures_to_a_device() {
+    // Two spatial layers per temporal unit. Selecting S0 leaves only one
+    // picture in the graph, but submitting the original bytes would send S1.
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1-svc.ivf"));
+    let init = [&[0x81, 0, 0x0c, 0][..], &p[0][2..20]].concat();
+    let s = webm(b"V_AV1", [64, 64], &init, &p);
+    for (index, count) in [(0, 16), (1, 8), (2, 8), (3, 4)] {
+        let selected = av1_selection(&s, index);
+        assert_eq!(selected.presentation().displays().len(), count);
+        for event in selected.presentation().displays().iter() {
+            let action = selected.presentation().action(event.trigger).unwrap();
+            assert!(Request::new(&selected, action.record).is_none());
+        }
+    }
+}
+
+#[test]
+fn an_excluded_prefix_cannot_cross_into_an_unrestricted_av1_sequence() {
+    let svc = ivf_frames(include_bytes!("../../decode/tests/av1-svc.ivf"));
+    let ordinary = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let key = ordinary[0];
+    let init = [&[0x81, 0, 0x0c, 0][..], &svc[0][2..20]].concat();
+    // T2 is excluded by the opening mask (0x303). The next sequence has
+    // no filter and its key is the only action retained from this sample.
+    let changed = [&key[..2], &[0x36, 0x40, 1, 0x80], &key[2..]].concat();
+    for (sample, allowed) in [(key, true), (&changed, false)] {
+        let s = webm(b"V_AV1", [66, 50], &init, &[sample]);
+        let selected = av1_selection(&s, 0);
+        assert_eq!(selected.presentation().displays().len(), 1);
+        let id = selected.frames.last().unwrap().id;
+        let request = Request::new(&selected, id).unwrap();
+        assert_eq!(request.plan(None, &mut || false).is_some(), allowed);
+        assert_eq!(
+            request.framed_batch_420(0, &mut || false).is_some(),
+            allowed
+        );
+    }
+}

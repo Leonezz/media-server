@@ -160,6 +160,8 @@ Check the [available analysis commands](docs/reference.md#从命令行查询索�
 
 On this sample, the native Y value at (326, 325) is 80. The audio command reads sample 512 from the first channel of record #452.
 
+For layered AV1, list each sequence’s operating points with `./yams-probe video operating-points clip.ivf`. Add `--track 0 --av1-operating-point 1` to a video query if the sequence on track 0 declares point 1. See the [layer selection example](docs/reference.md#解码参考关系和像素追踪).
+
 The [36-second film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) on macOS. The 12.012-second H.264/AAC sample and field sound are adapted from [Benoît Prieur’s train footage](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm) under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
 
 ## Protocol support

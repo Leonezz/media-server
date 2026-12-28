@@ -146,7 +146,16 @@ pub(super) fn av1_target(
     let picture = graph.displays_for_record(id).next()?.target.ok()?;
     let producer = graph.action(graph.picture(picture)?.producer)?;
     let config = producer.configuration?;
-    let color = av1::sequence(session, config)?.color_config;
+    let sequence = av1::sequence(session, config)?;
+    // Both backends submit every OBU and leave the decoder at its default
+    // operating point. A single retained display does not prove equivalence.
+    if let Some(point) = av1::selected_operating_point(session, producer.track)
+        && (point != av1::Av1OperatingPointIndex::FIRST
+            || sequence.select_operating_point(point).ok()?.idc != av1::Av1OperatingPointIdc::ALL)
+    {
+        return None;
+    }
+    let color = sequence.color_config;
     Some((
         Initialization::Av1(config),
         RequiredOutput::CodedYuv {
@@ -214,6 +223,9 @@ impl Request<'_> {
         let mut actions = self.frame_actions(self.anchor);
         let picture = actions.next()?;
         let first = self.session.sub_unit(*picture.units.first()?)?;
+        let active = self.session.presentation().configuration(config)?;
+        let switching_selection = active.record == self.anchor
+            && av1::selected_operating_point(self.session, key.track_id).is_some();
         let mut offset = 0;
         for &id in &key.sub_units {
             let unit = self.session.sub_unit(id)?;
@@ -231,7 +243,6 @@ impl Request<'_> {
                 // A leading repeat of the *previous* sequence may have
                 // produced no Configure action. The active replacement
                 // must still be the first sequence header in this sample.
-                let active = self.session.presentation().configuration(config)?;
                 if active.record == self.anchor && active.units.first() != Some(&id) {
                     return None;
                 }
@@ -239,6 +250,10 @@ impl Request<'_> {
             }
             if code == Av1ObuType::TemporalDelimiter.as_u8() {
                 offset = unit.byte_range.end.checked_sub(key.payload_range.start)?;
+            } else if switching_selection {
+                // This prefix belongs to the previous operating point. It
+                // may contain excluded pictures absent from the new graph.
+                return None;
             }
         }
         // Reusing a stale sequence after an in-band change is unsafe,

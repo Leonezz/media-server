@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 const TRAIN: &str = "../../landing/media/analyzer/train-passage.mp4";
 const VP9: &str = "../decode/tests/vp9-refs.ivf";
+const AV1_SVC: &str = "../decode/tests/av1-svc.ivf";
 const HEVC: &str = "../decode/tests/translation.h265";
 const RAW: &str = "../decode/tests/changing.h264";
 

@@ -1,7 +1,10 @@
 //! Syntax retained by a sequence header for decoding later frame headers.
-use wire_codec::{BitCursor, BitWrite, MsbBitWriter};
+use wire_codec::{BitCursor, BitWrite, MsbBitWriter, WireSchema};
 
-use super::{Av1InitialDisplayDelay, Av1Level, Av1SequenceHeader, Av1Tier};
+use super::{
+    Av1InitialDisplayDelay, Av1Level, Av1OperatingPointIdc, Av1OperatingPointIndex,
+    Av1SequenceHeader, Av1Tier,
+};
 use crate::errors::{Av1CodecError, Av1CodecResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,19 +23,36 @@ pub struct Av1DecoderModel {
     pub frame_presentation_time_length: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "operating_parameters_info", spec = media_standards::AV1, syntax = "5.5.5", semantics = "6.4.5")]
 pub struct Av1BufferDelay {
+    /// Smoothing buffer decoder delay for this operating point.
+    #[wire(rename = "decoder_buffer_delay")]
     pub decoder: u32,
+    /// Smoothing buffer encoder delay for this operating point.
+    #[wire(rename = "encoder_buffer_delay")]
     pub encoder: u32,
+    /// Low delay mode of the smoothing buffer.
+    #[wire(rename = "low_delay_mode_flag")]
     pub low_delay_mode: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
+#[wire(name = "operating_point", spec = media_standards::AV1, syntax = "5.5.1", semantics = "6.4.1")]
 pub struct Av1OperatingPoint {
-    pub idc: u16,
+    /// Temporal and spatial layer mask, or zero for the entire sequence.
+    #[wire(rename = "operating_point_idc")]
+    pub idc: Av1OperatingPointIdc,
+    /// Level index of the selected substream.
+    #[wire(rename = "seq_level_idx_0")]
     pub level: Av1Level,
+    /// Tier, inferred as Main below level 4.0.
+    #[wire(rename = "seq_tier_0")]
     pub tier: Av1Tier,
+    #[wire(skip)]
     pub buffer_delay: Option<Av1BufferDelay>,
+    /// Number of decoded frames required before initial display, minus one.
+    #[wire(rename = "initial_display_delay_minus_1_0")]
     pub initial_display_delay: Option<Av1InitialDisplayDelay>,
 }
 
@@ -55,7 +75,7 @@ pub struct Av1FrameIdLengths {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Av1SequenceTools {
     pub timing: Option<Av1TimingInfo>,
-    pub operating_point_idc_0: u16,
+    pub operating_point_idc_0: Av1OperatingPointIdc,
     pub buffer_delay_0: Option<Av1BufferDelay>,
     pub additional_operating_points: Vec<Av1OperatingPoint>,
     /// Non-minimal frame_width_bits / frame_height_bits from the bitstream.
@@ -104,7 +124,7 @@ impl Av1SequenceHeader {
                 || self.seq_tier_0.is_high()
                 || has_delay
                 || count != 0
-                || self.tools.operating_point_idc_0 != 0
+                || self.tools.operating_point_idc_0 != Av1OperatingPointIdc::ALL
                 || self.tools.buffer_delay_0.is_some()
             {
                 return Err(invalid("reduced_still_picture_header"));
@@ -112,7 +132,7 @@ impl Av1SequenceHeader {
             bw.write_bits(5, u64::from(self.seq_level_idx_0.get()))?;
             return Ok(());
         }
-        if count > 31 {
+        if count > usize::from(Av1OperatingPointIndex::MAX) {
             return Err(invalid("operating_points_cnt_minus_1"));
         }
         bw.write_bit(timing.is_some());
@@ -142,10 +162,11 @@ impl Av1SequenceHeader {
             }
         }
         bw.write_bit(has_delay);
-        bw.write_bits(5, count as u64)?;
-        for op in self.operating_points() {
+        bw.write_bits(Av1OperatingPointIndex::BITS, count as u64)?;
+        for (index, op) in self.operating_points().enumerate() {
+            self.tools.check_distinct_idc(index, op.idc)?;
             op.level.validate_tier(op.tier)?;
-            bw.write_bits(12, u64::from(op.idc))?;
+            bw.write_bits(Av1OperatingPointIdc::BITS, u64::from(op.idc.get()))?;
             bw.write_bits(5, u64::from(op.level.get()))?;
             if op.level.allows_high_tier() {
                 bw.write_bit(op.tier.is_high());
