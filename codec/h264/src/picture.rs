@@ -811,10 +811,7 @@ mod tests {
         assert!(!first.complementary_field(&other));
     }
 
-    #[test]
-    fn wrap_cannot_reuse_the_number_of_a_retained_field() {
-        use Mmco::ForgetShort;
-        use RefMarking::{Adaptive, Sliding};
+    fn field_fixture() -> (SliceHeader, Sps) {
         let bytes = Bytes::from_static(include_bytes!("../tests/fixtures/paff-forget-top-tff.264"));
         let mut nals =
             wire_codec::nalu::find_annexb_nalu_ranges(&bytes).map(|(_, range)| bytes.slice(range));
@@ -822,8 +819,65 @@ mod tests {
         for nal in nals.by_ref().take(2) {
             assert!(sets.observe_bytes(nal));
         }
-        let (mut h, sps) = sets.parse_slice(&nals.next().unwrap()).unwrap();
-        let mut s = sps.clone();
+        let (h, sps) = sets.parse_slice(&nals.next().unwrap()).unwrap();
+        (h, sps.clone())
+    }
+
+    #[test]
+    fn first_field_reset_on_wrap_can_be_followed_by_its_own_release() {
+        use Mmco::{ForgetShort, Reset};
+        use RefMarking::{Adaptive, Sliding};
+        for (kind, original, bottom) in [(0, 32, -1), (1, 48, 1), (2, 32, 0)] {
+            let (mut h, mut s) = field_fixture();
+            s.pic_order_cnt_type = kind;
+            s.pic_order_cnt_type_1 = (kind == 1).then(cycle);
+            s.log2_max_pic_order_cnt_lsb_minus4 = (kind == 0).then_some(2);
+            let mut tracker = PictureTracker::default();
+            h.field_pic_flag = Some(false);
+            h.bottom_field_flag = None;
+            for n in 0u16..16 {
+                h.frame_num = n;
+                h.pic_order_cnt_lsb = (kind == 0).then_some(2 * n);
+                tracker.push(u32::from(n), [Ok((h.clone(), &s))]).unwrap();
+                h.idr_pic_id = None;
+                h.marking = Sliding;
+            }
+            h.frame_num = 0;
+            h.field_pic_flag = Some(true);
+            h.bottom_field_flag = Some(false);
+            h.pic_order_cnt_lsb = (kind == 0).then_some(32);
+            h.marking = Adaptive(vec![Reset]);
+            let mut second = h.clone();
+            second.bottom_field_flag = Some(true);
+            second.pic_order_cnt_lsb = (kind == 0).then_some(63);
+            second.marking = Adaptive(vec![ForgetShort(1)]);
+            let reset = tracker
+                .push(16, [Ok((h.clone(), &s)), Ok((second, &s))])
+                .unwrap();
+            assert_eq!(reset.prediction_fields, [original, bottom]);
+            assert_eq!(reset.poc, bottom.min(0));
+            assert_eq!(
+                tracker.retained_references().collect::<Vec<_>>(),
+                [RetainedReference {
+                    id: 16,
+                    slot: ReferenceSlot::Short(0),
+                    only_field: Some(Parity::Bottom),
+                }]
+            );
+            h.frame_num = 1;
+            h.field_pic_flag = Some(false);
+            h.bottom_field_flag = None;
+            h.pic_order_cnt_lsb = (kind == 0).then_some(2);
+            h.marking = Sliding;
+            assert_eq!(tracker.push(17, [Ok((h, &s))]).unwrap().poc, 2);
+        }
+    }
+
+    #[test]
+    fn wrap_cannot_reuse_the_number_of_a_retained_field() {
+        use Mmco::ForgetShort;
+        use RefMarking::{Adaptive, Sliding};
+        let (mut h, mut s) = field_fixture();
         s.max_num_ref_frames = 2;
         s.pic_order_cnt_type = 2;
         s.log2_max_pic_order_cnt_lsb_minus4 = None;
