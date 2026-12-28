@@ -3,7 +3,7 @@
 mod blocks;
 mod sample;
 
-use analyzer_core::{AnalysisSession, FrameId, MediaFrame};
+use analyzer_core::{AnalysisSession, FrameId, InspectView, MediaFrame, SubUnit};
 use analyzer_playback::{
     BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout,
     VideoPlanes, reconstruction::Component,
@@ -12,6 +12,7 @@ use codec_jpeg::{
     ColorInterpretation as Color, FrameComponent, Sampling,
     decode::{CodedImage, DecodeError},
 };
+use wire_codec::{InspectFocus, InspectReport};
 
 use crate::{
     errors::VideoIssue,
@@ -132,6 +133,34 @@ fn issue(error: DecodeError) -> VideoIssue {
         DecodeError::Cancelled => VideoIssue::Cancelled,
         other => other.into(),
     }
+}
+
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &SubUnit,
+    focus: Option<InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<InspectView, FrameError> {
+    intra::inspect(
+        session,
+        unit,
+        focus,
+        cancelled,
+        |bytes, offset, cancelled| {
+            if analyzer_inputs::indexed_jpeg_unit(session, unit.frame_id) != Some(unit) {
+                return Err("Expected one indexed JPEG image".into());
+            }
+            let InspectReport { parsed, tree } =
+                codec_jpeg::decode::inspect(bytes.clone(), offset, cancelled);
+            let diagnostic = match parsed {
+                Ok(_) => None,
+                Err(DecodeError::Cancelled) => return Err(VideoIssue::Cancelled),
+                Err(error) => Some(issue(error).at(unit.frame_id, "jpeg.entropy")),
+            };
+            Ok((tree, diagnostic))
+        },
+    )
+    .map_err(|e| e.at(unit.frame_id, "jpeg.inspect"))
 }
 
 fn reconstruct(

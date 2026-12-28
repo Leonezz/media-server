@@ -31,7 +31,11 @@ pub(super) const MJPEG: Binding = Binding {
     },
     roots: &["sample_data", "jpeg_image"],
     sample: |raw, _, _| inspect(raw),
-    contextual: |_, _, _| None,
+    contextual: |root, node, _| {
+        (root.desc == JpegImage::SCHEMA.root.descriptor()
+            && node.desc == JpegImage::F.codestream.descriptor())
+        .then_some(u::JPEG_IMAGE)
+    },
     mount: None,
 };
 

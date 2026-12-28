@@ -14,6 +14,9 @@ pub enum DecodeError {
     #[context(from = WireCodecError, diagnostic)]
     #[error("JPEG coded bits")]
     Wire,
+    #[context(from = wire_codec::GraftError, diagnostic)]
+    #[error("JPEG entropy inspection")]
+    Inspect,
     #[context]
     #[error("JPEG scan")]
     Scan,
@@ -38,7 +41,11 @@ pub enum DecodeError {
 impl Diagnostic for DecodeError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
-            Self::Syntax(err) | Self::Wire(err) | Self::Scan(err) | Self::Interval(err) => {
+            Self::Inspect(err)
+            | Self::Syntax(err)
+            | Self::Wire(err)
+            | Self::Scan(err)
+            | Self::Interval(err) => {
                 return err.diagnostic();
             }
             Self::Invalid { field, value } => {

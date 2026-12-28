@@ -284,3 +284,84 @@ fn unsupported_and_damaged_records_keep_independent_diagnostics() {
     assert!(cursor.decode_thumbnail(&s, id, || true).frame().is_none());
     assert!(matches!(cursor.decode_frame(&s, id), DecodeState::Ready(_)));
 }
+
+/// Opening the first page and later targeting a byte in another progressive
+/// scan must preserve the exact sample and its previously known markers.
+#[test]
+fn byte_focused_inspection_projects_jpeg_entropy_in_the_owning_record() {
+    use analyzer_core::{EntityAnchor, inspect_lineage_node};
+    use codec_jpeg::{JpegImage, SegmentData};
+    use wire_codec::{BitHit, BitPos, InspectFocus, SyntaxValue, WireDecode};
+
+    let data = vector!("progressive_411").0;
+    let image = JpegImage::decode_exact(data).unwrap();
+    let segments: Vec<_> = image
+        .segments()
+        .iter()
+        .filter_map(|s| match &s.data {
+            SegmentData::Scan { entropy, .. } | SegmentData::Restart(entropy) => {
+                Some(entropy.range.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(segments.len() > 2);
+    let last = segments.last().unwrap();
+    let mut damaged = data.to_vec();
+    damaged.insert(last.end, 0);
+    let s = open(&[data, &damaged, data]);
+    for i in [1, 0, 2] {
+        let id = s.frames[i].sub_units[0];
+        let unit = s.sub_unit(id).unwrap();
+        let read = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+        let lineage = s.resolve_lineage(EntityAnchor::SubUnit(id));
+        let initial = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
+        let region = initial.region_for_unit(&s, id).unwrap();
+        let initial_page = read(&s, unit, None, &mut || false).unwrap();
+        let first = initial.with_unit_page(&s, region, initial_page).unwrap();
+        assert_eq!(first.raw_bytes, initial.raw_bytes);
+        assert!(first.unit_loaded(id) && !initial.unit_loaded(id));
+        let selected = segments[0].start;
+        let first_bit = BitPos::new(selected as u32, 0);
+        let BitHit::Node(n) = first.tree.node_at_bit(first_bit) else {
+            panic!()
+        };
+        assert_eq!(first.tree.get(n).unwrap().name(), "prefix");
+        assert_eq!(first.unit_error(id).is_some(), i == 1);
+        if i == 1 {
+            continue;
+        }
+        let pos = BitPos::new(last.start as u32, 0);
+        let BitHit::Node(folded) = first.tree.node_at_bit(pos) else {
+            panic!()
+        };
+        assert!(matches!(
+            first.tree.get(folded).unwrap().value,
+            SyntaxValue::OmittedRange { .. }
+        ));
+        let page = read(&s, unit, Some(InspectFocus::Byte(last.start)), &mut || {
+            false
+        })
+        .unwrap();
+        let detail = first
+            .with_unit_page(&s, first.region_for_unit(&s, id).unwrap(), page)
+            .unwrap();
+        let BitHit::Node(owner) = detail.tree.node_at_bit(pos) else {
+            panic!()
+        };
+        assert!(detail.tree.node_path(owner).contains("data.mcu["));
+        assert_eq!(detail.raw_bytes, initial.raw_bytes);
+        assert!(detail.tree.find_by_path("segment[0].marker").is_some());
+        assert!(detail.unit_error(id).is_none());
+        let mut wrong = unit.clone();
+        wrong.byte_range.end -= 1;
+        assert!(read(&s, &wrong, None, &mut || false).is_err());
+        assert!(
+            read(&s, unit, Some(InspectFocus::Byte(data.len())), &mut || {
+                false
+            })
+            .is_err()
+        );
+        assert!(read(&s, unit, None, &mut || true).is_err());
+    }
+}

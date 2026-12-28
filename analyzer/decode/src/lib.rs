@@ -98,7 +98,7 @@ pub fn playback() -> analyzer_playback::Playback {
         },
         VideoProvider {
             probes: analyzer_playback::VideoProbes::Intra,
-            inspect_unit: None,
+            inspect_unit: Some(mjpeg::inspect_unit),
             accepts_configuration: Some(mjpeg::accepts_configuration),
             codec: MJPEG_ID,
             create: || Box::<video::Decoder<mjpeg::MjpegDecoder>>::default(),

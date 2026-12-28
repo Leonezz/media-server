@@ -1,6 +1,6 @@
 //! Expand one bounded entropy partition inside the ordinary ProRes
 //! frame tree. The picture and slice table remain authoritative for offsets.
-use analyzer_core::{AnalysisSession, ByteBacking, InspectView, SubUnit};
+use analyzer_core::{AnalysisSession, InspectView, SubUnit};
 use analyzer_playback::FrameError;
 use codec_prores::{
     Component, Picture, ProResError, ProResFrame, Slice,
@@ -9,7 +9,7 @@ use codec_prores::{
 use tokio_util::bytes::Bytes;
 use wire_codec::{FieldSpec, Graft, InspectFocus, InspectReport, SyntaxTree, WireInspectWith};
 
-use crate::errors::VideoIssue;
+use crate::{errors::VideoIssue, intra};
 
 pub(crate) fn inspect_unit(
     session: &AnalysisSession,
@@ -17,55 +17,30 @@ pub(crate) fn inspect_unit(
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InspectView, FrameError> {
-    let mut read = || -> Result<_, VideoIssue> {
-        if cancelled() {
-            return Err(VideoIssue::Cancelled);
-        }
-        let framing = analyzer_inputs::prores_framing(unit).ok_or("Expected a ProRes frame")?;
-        let owner = session.frame(unit.frame_id).ok_or("Missing ProRes owner")?;
-        if session.sub_unit(unit.id) != Some(unit)
-            || !owner.sub_units.contains(&unit.id)
-            || unit.byte_range != owner.payload_range
-        {
-            return Err("Mismatched ProRes unit".into());
-        }
-        let bytes = session.source.slice_bytes(unit.byte_range.clone())?;
-        let offset = match focus {
-            None => None,
-            Some(InspectFocus::Byte(n)) if n < bytes.len() => Some(n),
-            _ => return Err("Invalid ProRes partition focus".into()),
-        };
-        let InspectReport { parsed, mut tree } =
-            ProResFrame::inspect_bytes_with(bytes.clone(), framing);
-        if cancelled() {
-            return Err(VideoIssue::Cancelled);
-        }
-        let diagnostic = match parsed {
-            Ok(frame) => expand(&frame, &bytes, offset, &mut tree)?,
-            Err(e) => Some(e),
-        };
-        if cancelled() {
-            return Err(VideoIssue::Cancelled);
-        }
-        Ok(InspectView::new(
-            session,
-            unit.inspect_target,
-            &unit.label,
-            ByteBacking::StreamSlice {
-                layer_range: unit.byte_range.clone(),
-                outer_range: owner.byte_range.clone(),
-            },
-            bytes,
-            tree,
-            diagnostic.map(|e| {
-                VideoIssue::from(e)
-                    .at(unit.frame_id, "prores.partition")
-                    .summary()
-                    .to_owned()
-            }),
-        ))
-    };
-    read().map_err(|e| e.at(unit.frame_id, "prores.inspect"))
+    intra::inspect(
+        session,
+        unit,
+        focus,
+        cancelled,
+        |bytes, offset, cancelled| {
+            let framing = analyzer_inputs::prores_framing(unit).ok_or("Expected a ProRes frame")?;
+            let InspectReport { parsed, mut tree } =
+                ProResFrame::inspect_bytes_with(bytes.clone(), framing);
+            if cancelled() {
+                return Err(VideoIssue::Cancelled);
+            }
+            let diagnostic = match parsed {
+                Ok(frame) => expand(&frame, bytes, offset, &mut tree)?,
+                Err(e) => Some(e),
+            };
+            Ok((
+                tree,
+                diagnostic
+                    .map(|error| VideoIssue::from(error).at(unit.frame_id, "prores.partition")),
+            ))
+        },
+    )
+    .map_err(|error| error.at(unit.frame_id, "prores.inspect"))
 }
 
 fn selection(frame: &ProResFrame, offset: Option<usize>) -> Option<(&Picture, &Slice)> {

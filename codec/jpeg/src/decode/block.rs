@@ -15,6 +15,7 @@ use super::{
     plan::Coding,
 };
 
+#[derive(Clone)]
 pub(super) struct EndRun {
     remaining: u16,
     pub source: Range<usize>,
