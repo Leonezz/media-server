@@ -362,10 +362,22 @@ impl Plan<'_> {
                     "arrival_us":s.has_packet_arrivals.then_some(p.arrival_us),
                     "range":p.byte_range, "records":p.all_frame_ids().collect::<Vec<_>>(),
                     "target":p.inspect_target}))),
-            Entity::Transport => page.collect(s.transport.iter().map(|t| json!({
-                "transport":t.id, "protocol":t.protocol,"direction":t.direction,
-                "timestamp_us":t.timestamp_us,"wire_len":t.wire_len(),"unavailable":t.no_bytes_reason(),
-            }))),
+            Entity::Transport => page.collect(s.transport.iter().map(|t| {
+                let mut row = json!({
+                    "transport":t.id, "protocol":t.protocol,"direction":t.direction,
+                    "timestamp_us":t.timestamp_us,"wire_len":t.wire_len(),"unavailable":t.no_bytes_reason(),
+                });
+                if let Some(evidence) = s.queries().rtp_evidence(t.id) {
+                    row["rtp"] = json!(evidence);
+                    if let Some(packet) = evidence.packet_id.and_then(|id| s.packet(id)) {
+                        row["records"] = json!(packet.all_frame_ids().collect::<Vec<_>>());
+                    }
+                }
+                if let Some(event) = s.queries().delivery_evidence(t.id) {
+                    row["delivery"] = json!(event);
+                }
+                row
+            })),
             Entity::Signaling => page.collect(s.signaling.iter()
                 .filter(|e| !filter.constrained() || e.frame_id.is_some_and(accept)).map(|e| json!({
                     "signaling":e.id,"protocol":e.protocol,"direction":e.direction,
@@ -593,10 +605,14 @@ pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {
 
 fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
     if select.is_empty() {
-        return json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
+        let mut row = json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
             "pts_us":Clock::Pts.read(s,f),"dts_us":Clock::Dts.read(s,f),
             "size":s.frame_byte_len(f.id), "packets":f.packet_ids.len(),"units":f.sub_units.len(),
             "has_issue":f.is_corrupted || s.has_actionable_frame_issue(f.id),"corrupted":f.is_corrupted});
+        if let Some(events) = s.queries().delivery_events(f.id) {
+            row["delivery_events"] = json!(events.iter().collect::<Vec<_>>());
+        }
+        return row;
     }
     let mut row = json!({"record":f.id});
     for field in select {

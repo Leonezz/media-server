@@ -56,8 +56,7 @@ impl Queue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn send(&self, record: TapRecord) {
-        let mut state = self.lock();
+    fn send_locked(&self, mut state: std::sync::MutexGuard<'_, State>, record: TapRecord) {
         let State::Open(tx) = &*state else { return };
         let error = match tx.try_send(record) {
             Ok(()) => return,
@@ -98,14 +97,19 @@ pub struct JsonlTap {
 }
 
 impl JsonlTap {
-    fn record(&self, now: Instant, summary: Summary) {
-        self.queue.send(TapRecord {
+    fn record(&self, now: Instant, summary: Summary) -> TapRecord {
+        TapRecord {
             unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
             elapsed_ms: now.saturating_duration_since(self.start).as_millis() as u64,
             summary,
-        });
+        }
+    }
+
+    fn send(&self, now: Instant, summary: Summary) {
+        let record = self.record(now, summary);
+        self.queue.send_locked(self.queue.lock(), record);
     }
 }
 
@@ -113,11 +117,19 @@ impl WireTap for JsonlTap {
     const ENABLED: bool = true;
 
     fn on_event(&mut self, now: Instant, event: TapEvent) {
-        self.record(now, event.into());
+        self.send(now, event.into());
+    }
+
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if let Ok(state) = self.queue.state.try_lock() {
+            let event = TapEvent::flush_cancelled(frame_seq, submission);
+            self.queue
+                .send_locked(state, self.record(now, event.into()));
+        }
     }
 
     fn on_manifest(&mut self, now: Instant, kind: ManifestKind, body: Bytes) {
-        self.record(now, Summary::manifest(kind, body.len()));
+        self.send(now, Summary::manifest(kind, body.len()));
     }
 }
 
@@ -499,6 +511,40 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn cancellation_skips_a_borrowed_writer_and_records_only_the_available_receipt() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let queue = Arc::new(Queue {
+            state: Mutex::new(State::Open(tx)),
+            failed: CancellationToken::new(),
+        });
+        let now = Instant::now();
+        let mut tap = JsonlTap {
+            start: now,
+            queue: queue.clone(),
+        };
+        let held = queue.lock();
+        let (done, ready) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tap.try_on_flush_cancelled(now, 9, 1);
+            done.send(tap).unwrap();
+        });
+        let result = ready.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        worker.join().unwrap();
+        let mut tap = result.expect("cancellation waited for the writer queue");
+        tap.try_on_flush_cancelled(now, 9, 2);
+        assert!(matches!(
+            rx.try_recv().unwrap().summary,
+            Summary::FrameDelivery {
+                frame_seq: 9,
+                submission: Some(2),
+                step: "flush_cancelled",
+            }
+        ));
+        assert!(!queue.failed.is_cancelled());
     }
 
     #[tokio::test]

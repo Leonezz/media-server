@@ -109,7 +109,11 @@ impl Watch {
                     let mut timer = interval_at(Instant::now() + SAMPLE_INTERVAL, SAMPLE_INTERVAL);
                     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
                     self.phase = Phase::Live(timer);
-                    return Ok(Some(Event::default().event("synced").data("{}")));
+                    return Ok(Some(
+                        Event::default()
+                            .event(cluster_types::node::Event::SYNCED)
+                            .data("{}"),
+                    ));
                 }
                 Phase::CatchingUp(left) => {
                     *left -= 1;

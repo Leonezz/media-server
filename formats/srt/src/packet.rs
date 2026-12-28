@@ -9,7 +9,7 @@ use wire_codec::{
 use crate::{
     control::SrtControlCif,
     errors::{SrtFormatError, SrtFormatResult},
-    header::{ControlPacketHeader, DataPacketHeader},
+    header::{ControlPacketHeader, ControlType, DataPacketHeader},
 };
 
 /// SRT data packet consisting of a 16-byte header and payload bytes.
@@ -58,6 +58,13 @@ pub struct SrtControlPacket {
 }
 
 impl SrtControlPacket {
+    /// The PEERERROR code is the second header word, even when a padding word follows.
+    pub fn peer_error_code(&self) -> Option<u32> {
+        (self.header.control_type == ControlType::PeerError
+            && matches!(self.cif, SrtControlCif::PeerError(_)))
+        .then_some(self.header.type_specific_info)
+    }
+
     pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
         let header = cursor.scope(Self::F.header, ControlPacketHeader::decode_wire)?;
         let cif = cursor.scope(Self::F.cif, |c| {
@@ -71,6 +78,14 @@ impl WireEncode for SrtControlPacket {
     type Error = SrtFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> SrtFormatResult<()> {
+        if (self.header.control_type.to_wire() == ControlType::PeerError.to_wire()
+            || matches!(self.cif, SrtControlCif::PeerError(_)))
+            && self.peer_error_code().is_none()
+        {
+            return Err(SrtFormatError::InvalidControl(
+                "PEERERROR header and CIF disagree",
+            ));
+        }
         writer.transaction(|w| {
             self.header.encode(w)?;
             self.cif.encode(w)?;

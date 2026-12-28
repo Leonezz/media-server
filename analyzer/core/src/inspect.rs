@@ -4,7 +4,7 @@ mod unit;
 use crate::{
     AnalysisSession, AnalyzerResult, ByteBacking, InspectTarget, LineageNode, PayloadKind,
 };
-pub use explanation::{CompositionClock, FieldExplanation, FieldMeasurement};
+pub use explanation::{CompositionClock, FieldExplanation, FieldMeasurement, LengthRead};
 use std::fmt::Write;
 use tokio_util::bytes::Bytes;
 pub use transport::TransportPayload;

@@ -203,6 +203,47 @@ fn controls(tap: &MemoryTap, name: &'static str, dir: TapDir) -> usize {
         .count()
 }
 
+// The demo logs the LOC properties first and prints the payload one byte at a
+// time. Count only complete lines from the same object callback, even when a
+// read ends exactly after the last hex digit but before the newline.
+fn complete_loc_payloads(log: &str) -> impl Iterator<Item = &str> {
+    log.split("Incoming object: ").skip(1).filter_map(|block| {
+        let (header, body) = block.split_once('\n')?;
+        let bytes = header
+            .split_once("payload=")?
+            .1
+            .split_once(' ')?
+            .0
+            .parse::<usize>()
+            .ok()?;
+        if bytes == 0 || !body.contains("LOC Timestamp") {
+            return None;
+        }
+        let digits = bytes.checked_mul(2)?;
+        body.split_inclusive('\n').find_map(|line| {
+            let hex = line.strip_prefix("  -- ")?.strip_suffix('\n')?;
+            (hex.len() == digits && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+        })
+    })
+}
+
+#[test]
+fn observer_progress_requires_the_complete_loc_payload_in_the_same_callback() {
+    let prefix = "Incoming object: payload=2 bytes\n  >> Property '16' (LOC Timestamp) = 0\n  -- ";
+    for partial in ["", "ab", "ab\n", "abcd", "abxy\n"] {
+        let log = format!("{prefix}{partial}");
+        assert_eq!(complete_loc_payloads(&log).count(), 0);
+    }
+    let log = format!(
+        "{prefix}abcd\nIncoming object: payload=2 bytes\n  -- 0123\n\
+         Incoming object: payload=0 bytes\n{prefix}abcd\n"
+    );
+    assert_eq!(
+        complete_loc_payloads(&log).collect::<Vec<_>>(),
+        ["abcd", "abcd"]
+    );
+}
+
 pub(super) async fn run() {
     let dir = tempfile::tempdir().unwrap();
     let examples = PathBuf::from(std::env::var_os("IMQUIC_EXAMPLES").expect("set IMQUIC_EXAMPLES"))
@@ -268,7 +309,7 @@ pub(super) async fn run() {
     }
     let received_log = || fs::read_to_string(dir.path().join("sub")).unwrap();
     until("cached LOC samples", || {
-        received_log().matches("LOC Timestamp").count() >= count(history)
+        complete_loc_payloads(&received_log()).count() >= count(history)
     })
     .await;
     assert_video_fetch(config.clone(), &url, &sent, 3).await;
@@ -301,7 +342,7 @@ pub(super) async fn run() {
                 panic!("MoQ client exited before delivery of object {total}: {exit:?}");
             }
             tapped_media(&received).len() >= total
-                && received_log().matches("LOC Timestamp").count() >= total
+                && complete_loc_payloads(&received_log()).count() >= total
         })
         .await;
     }
@@ -321,17 +362,20 @@ pub(super) async fn run() {
     assert_eq!(controls(&received, "SUBSCRIBE_OK", TapDir::Rx), 3);
     assert_eq!(controls(&received, "PUBLISH_DONE", TapDir::Rx), 3);
     let log = received_log();
-    let independent: BTreeSet<_> = log
-        .lines()
-        .filter_map(|line| line.strip_prefix("  -- "))
-        .collect();
+    let mut independent: Vec<_> = complete_loc_payloads(&log).collect();
     let published = tapped_media(&sent);
     let subscribed = tapped_media(&received);
     assert_eq!((published.len(), subscribed.len()), (total, total));
+    assert_eq!(independent.len(), total);
+    let mut expected: Vec<_> = published
+        .iter()
+        .map(|(_, _, body)| format!("{body:x}"))
+        .collect();
+    independent.sort_unstable();
+    expected.sort_unstable();
     assert!(
-        published
-            .iter()
-            .all(|(_, _, body)| independent.contains(format!("{body:x}").as_str()))
+        independent == expected,
+        "imquic received different media payloads"
     );
     let received_set: BTreeSet<_> = subscribed.into_iter().collect();
     assert_eq!(received_set.len(), total);
