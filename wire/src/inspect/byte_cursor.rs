@@ -18,17 +18,42 @@ use crate::{
 
 pub use traced::InspectByteReader;
 
-/// Unsigned payload size in bytes, excluding the prefix itself.
+/// Unsigned length encoding. Unless stated otherwise the value counts payload bytes.
 /// The enclosing syntax chooses which encodings are legal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LengthPrefix {
     U8,
     U16Be,
+    /// Big-endian size of a record including the two length bytes themselves.
+    U16BeInclusive,
     U24Be,
     U32Be,
 }
 
 impl LengthPrefix {
+    /// Convert the raw field to the extent presented to the child cursor.
+    /// The inspection tree retains the field exactly as it appeared on the wire.
+    pub fn payload_bytes(self, raw: u32) -> WireCodecResult<u32> {
+        let min = match self {
+            Self::U16BeInclusive => size_of::<u16>() as u32,
+            _ => 0,
+        };
+        let max = match self {
+            Self::U8 => u32::from(u8::MAX),
+            Self::U16Be | Self::U16BeInclusive => u32::from(u16::MAX),
+            Self::U24Be => (1 << 24) - 1,
+            Self::U32Be => u32::MAX,
+        };
+        if !(min..=max).contains(&raw) {
+            return Err(WireCodecError::ValueOutOfRange {
+                value: raw.into(),
+                min: min.into(),
+                max: max.into(),
+            });
+        }
+        Ok(raw - min)
+    }
+
     #[inline]
     fn read<E: From<WireCodecError> + fmt::Display>(
         self,
@@ -36,12 +61,15 @@ impl LengthPrefix {
         field: FieldSpec,
         validate: impl FnOnce(usize) -> Result<(), E>,
     ) -> Result<usize, E> {
-        let len = match self {
-            Self::U8 => usize::from(c.u8(field)?),
-            Self::U16Be => usize::from(c.u16_be(field)?),
-            Self::U24Be => c.u24_be(field)? as usize,
-            Self::U32Be => c.u32_be(field)? as usize,
+        let raw = match self {
+            Self::U8 => u32::from(c.u8(field)?),
+            Self::U16Be | Self::U16BeInclusive => u32::from(c.u16_be(field)?),
+            Self::U24Be => c.u24_be(field)?,
+            Self::U32Be => c.u32_be(field)?,
         };
+        let len = self
+            .payload_bytes(raw)
+            .map_err(|e| c.field_error(field, E::from(e)))? as usize;
         validate(len).map_err(|error| c.field_error(field, error))?;
         Ok(len)
     }
@@ -57,6 +85,26 @@ fn unpack_u4(bytes: &[u8], count: usize) -> (Vec<u16>, Option<u8>) {
         values.push(u16::from(byte & 0xf));
     }
     (values, None)
+}
+
+// The predicate carries state across buffer segments, including when
+// the first byte of a delimiter is the last byte of a segment.
+fn prefix_len(
+    mut input: impl bytes::Buf,
+    limit: usize,
+    mut accept: impl FnMut(u8) -> bool,
+) -> usize {
+    let mut matched = 0;
+    while matched < limit && input.has_remaining() {
+        let chunk = input.chunk();
+        let n = chunk.len().min(limit - matched);
+        if let Some(end) = chunk[..n].iter().position(|&b| !accept(b)) {
+            return matched + end;
+        }
+        matched += n;
+        input.advance(n);
+    }
+    matched
 }
 
 /// Zero-overhead byte-level cursor contract accepting ONLY compile-time [`FieldSpec`],
@@ -80,6 +128,10 @@ pub trait ByteCursor {
 
     /// Non-destructively copy up to `dst.len().min(self.remaining())` lookahead bytes into `dst`.
     fn peek_up_to(&self, dst: &mut [u8]) -> usize;
+
+    /// Count consecutive accepted bytes, looking at most `limit` bytes ahead.
+    /// Stops on the first rejection without consuming input or recording fields.
+    fn peek_prefix_len(&self, limit: usize, accept: impl FnMut(u8) -> bool) -> usize;
 
     /// Non-destructively copy up to `dst.len().min(self.remaining())` trailing bytes into `dst`.
     fn peek_tail(&self, dst: &mut [u8]) -> usize;
@@ -371,7 +423,8 @@ pub trait ByteCursor {
     }
 
     /// Like [Self::length_prefixed], with a syntax constraint on the declared
-    /// length. A rejected prefix is committed and marked invalid before any
+    /// payload length, after excluding any counted prefix bytes. A rejected
+    /// prefix is committed and marked invalid before any
     /// payload bytes are requested. No child or length bound is created.
     #[inline]
     fn try_length_prefixed<Sc, T, E, F>(
@@ -503,6 +556,85 @@ mod tests {
     struct Packet;
 
     #[test]
+    fn bounded_lookahead_is_non_consuming_across_chunks_and_child_limits() {
+        fn scan(c: &impl ByteCursor, limit: usize) -> usize {
+            let mut last = None;
+            c.peek_prefix_len(limit, |byte| {
+                let before = last.replace(byte);
+                !(before == Some(b'\\') && byte == b'n')
+            })
+        }
+        let data = Bytes::from_static(b"x\\t\\ny");
+        for split in 0..=data.len() {
+            for limit in [0, 1, 2, 3, 4, 5, 6, usize::MAX] {
+                let mut plain = ByteReader::new(crate::tests::split_buffer(&data, split));
+                assert_eq!(scan(&plain, limit), limit.min(4));
+                assert_eq!(plain.read_remaining_bytes(), data);
+            }
+        }
+        let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, data.clone());
+        assert_eq!(scan(&traced, usize::MAX), 4);
+        assert_eq!(traced.remaining(), data.len());
+        let result: WireCodecResult<_> = traced.sub_bytes(Packet::F.group, 3, |child| {
+            assert_eq!(child.peek_prefix_len(usize::MAX, |_| true), 3);
+            assert_eq!(child.peek_prefix_len(0, |_| panic!("over limit")), 0);
+            child.bytes(Packet::F.other, 3)
+        });
+        let (report, tail) = traced.finish_prefix(result);
+        assert_eq!(report.parsed.unwrap(), data.slice(..3));
+        assert_eq!(tail, data.slice(3..));
+        assert_eq!(report.tree.nodes.len(), 3);
+    }
+
+    #[test]
+    fn inclusive_size_rejects_underflow_at_the_prefix_and_allows_an_empty_body() {
+        use crate::NodeStatus;
+        for raw in 0..=2u8 {
+            let bytes = Bytes::copy_from_slice(&[0, raw, 42]);
+            let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, bytes);
+            let parsed: WireCodecResult<_> = c.length_prefixed(
+                Packet::F.byte,
+                LengthPrefix::U16BeInclusive,
+                Packet::F.group,
+                |child| Ok(child.remaining()),
+            );
+            let (report, tail) = c.finish_prefix(parsed);
+            for split in 0..=3 {
+                let input = [0, raw, 42];
+                let mut plain = ByteReader::new(crate::tests::split_buffer(&input, split));
+                let parsed: WireCodecResult<_> = plain.length_prefixed(
+                    Packet::F.byte,
+                    LengthPrefix::U16BeInclusive,
+                    Packet::F.group,
+                    |child| Ok(child.remaining()),
+                );
+                assert_eq!(
+                    parsed.map_err(|e| e.to_string()),
+                    report.parsed.as_ref().copied().map_err(|e| e.to_string())
+                );
+                assert_eq!(plain.read_remaining_bytes(), tail);
+            }
+            assert_eq!(tail.as_ref(), [42]);
+            let prefix = report.tree.find_by_path("byte").unwrap();
+            assert_eq!(prefix.value, SyntaxValue::UInt(u64::from(raw)));
+            if raw == 2 {
+                assert_eq!(report.parsed.unwrap(), 0);
+                assert_eq!(
+                    report.tree.length_bound(prefix.id).unwrap().progress,
+                    PayloadProgress::Consumed(0)
+                );
+            } else {
+                assert!(matches!(
+                    report.parsed,
+                    Err(WireCodecError::ValueOutOfRange { min: 2, .. })
+                ));
+                assert_eq!(prefix.status, NodeStatus::Invalid);
+                assert!(report.tree.length_bounds.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn length_prefixes_commit_the_prefix_and_the_payload_separately_across_splits() {
         use crate::{BitCoding, NodeStatus};
 
@@ -515,10 +647,17 @@ mod tests {
         for (width, prefix) in [
             (1, LengthPrefix::U8),
             (2, LengthPrefix::U16Be),
+            (2, LengthPrefix::U16BeInclusive),
             (3, LengthPrefix::U24Be),
             (4, LengthPrefix::U32Be),
         ] {
-            let sample = Bytes::from_static(&[0, 0, 0, 2, 0xab, 0xcd, 0xff]).slice(4 - width..);
+            let raw = if prefix == LengthPrefix::U16BeInclusive {
+                4
+            } else {
+                2
+            };
+            let sample =
+                Bytes::copy_from_slice(&[0, 0, 0, raw, 0xab, 0xcd, 0xff]).slice(4 - width..);
             for end in 0..=sample.len() {
                 let data = sample.slice(..end);
                 let committed = if end < width {
@@ -542,9 +681,11 @@ mod tests {
                     assert!(tree.length_bounds.is_empty());
                     assert!(tree.find_by_path("group").is_none());
                 } else {
+                    assert_eq!(field.value, SyntaxValue::UInt(u64::from(raw)));
                     let bound = tree.length_bound(field.id).unwrap();
                     let payload = tree.find_by_path("group").unwrap();
-                    assert_eq!(field.value, SyntaxValue::UInt(2));
+                    assert_eq!(bound.encoding, prefix);
+                    assert_eq!(bound.encoding.payload_bytes(u32::from(raw)).unwrap(), 2);
                     assert_eq!(bound.payload, payload.id);
                     assert_eq!(tree.length_bound(payload.id), Some(bound));
                     assert_eq!(payload.span.byte_range(), width..end.min(width + 2));
