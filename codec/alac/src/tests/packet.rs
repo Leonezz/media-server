@@ -342,6 +342,32 @@ fn invalid(cfg: &SpecificConfig, input: &[u8], path: &str) -> AlacError {
 }
 
 #[test]
+fn impossible_low_planes_are_corrupt_but_a_wide_pair_is_a_decoder_limit() {
+    let path = "encoded.body.elements[0].body.shifted_bytes";
+    for (depth, mask) in [(16, 0x08), (8, 0x04), (8, 0x08)] {
+        let mut bytes = QUIET.to_vec();
+        bytes[2] ^= mask;
+        let err = invalid(&config(depth, 1, 4096), &bytes, path);
+        assert!(
+            matches!(err, AlacError::InvalidLowPlane {depth:d,shift} if d == depth && shift >= d)
+        );
+        assert!(!err.is_unsupported(), "{err}");
+    }
+    let mut pair = QUIET.to_vec();
+    pair[0] |= 0x20;
+    let err = invalid(&config(32, 2, 4096), &pair, path);
+    assert!(matches!(
+        err,
+        AlacError::ResidualWidth {
+            depth: 32,
+            shift: 0,
+            channels: 2
+        }
+    ));
+    assert!(err.is_unsupported());
+}
+
+#[test]
 fn invalid_headers_and_run_lengths_pin_the_original_fields() {
     let cfg = config(16, 1, 4096);
     for (offset, mask, path) in [

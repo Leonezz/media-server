@@ -47,6 +47,8 @@ pub enum AlacError {
     ShiftedBytes(u8),
     #[error("ALAC verbatim element has a separate low-byte plane")]
     EscapeShift,
+    #[error("ALAC low plane of {shift} bits leaves no coded high bits at depth {depth}")]
+    InvalidLowPlane { depth: u8, shift: u8 },
     #[error(
         "unsupported ALAC residual precision at {depth} bits with {shift} low bits and {channels} channels"
     )]
@@ -119,6 +121,9 @@ impl Diagnostic for AlacError {
             Self::ReservedHeader => reason!("alac.reserved_header"),
             Self::ShiftedBytes(bytes) => reason!("alac.shifted_bytes", bytes),
             Self::EscapeShift => reason!("alac.escape_shift"),
+            Self::InvalidLowPlane { depth, shift } => {
+                reason!("alac.invalid_low_plane", depth, shift)
+            }
             Self::ResidualWidth {
                 depth,
                 shift,

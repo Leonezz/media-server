@@ -387,21 +387,22 @@ impl AudioElement {
             }
             // Only coded pairs have a sign guard bit. A 32-bit verbatim
             // pair remains two ordinary signed 32-bit values.
-            let precision = depth
-                .checked_sub(shift)
-                .filter(|&n| n != 0)
-                .map(|n| n + channels - 1)
-                .filter(|&n| u32::from(n) <= i32::BITS)
-                .ok_or_else(|| {
-                    b.field_error(
-                        f.shifted_bytes,
-                        AlacError::ResidualWidth {
-                            depth,
-                            shift,
-                            channels,
-                        },
-                    )
-                })?;
+            if shift >= depth {
+                return Err(
+                    b.field_error(f.shifted_bytes, AlacError::InvalidLowPlane { depth, shift })
+                );
+            }
+            let precision = depth - shift + channels - 1;
+            if u32::from(precision) > i32::BITS {
+                return Err(b.field_error(
+                    f.shifted_bytes,
+                    AlacError::ResidualWidth {
+                        depth,
+                        shift,
+                        channels,
+                    },
+                ));
+            }
             AudioData::Compressed(b.scope(f.data, |b| {
                 Compressed::read(b, packet, config, channels, samples, shift, precision)
             })?)
