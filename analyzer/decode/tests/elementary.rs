@@ -717,22 +717,22 @@ fn av2_custom_quantizers_are_bound_only_when_their_level_is_selected() {
         let id = action.record;
         let mut cursor = playback().video();
         let state = cursor.decode_selection(&s, id, VideoSelection::Display(event.id), || false);
-        if matrix == CUSTOM && level14 {
+        // SHA-256 of AVM 1.0.0 --i420 --rawvideo --output-bit-depth=8.
+        let expected = if matrix == CUSTOM && level14 {
             assert!(
                 s.configuration_spans(action.configuration.unwrap())
                     .any(|span| span.range == (24..24 + matrix.len()))
             );
-            assert!(!cursor.supports_thumbnail(&s, id));
-            assert!(state.frame().is_none());
+            "7f84697670b865e07323a67f32bbc207018156ba3162bbe8450b224491294079"
+        } else if level14 {
+            "073cacdc17fcf0659c2e49e139fd412ecb9722101808edb0b375816e4bd140f3"
         } else {
-            assert!(cursor.supports_thumbnail(&s, id));
-            let expected = if level14 {
-                "073cacdc17fcf0659c2e49e139fd412ecb9722101808edb0b375816e4bd140f3"
-            } else {
-                "ef802620d335dc8c6489702ca64d08c7b3b95821a0633a36806ed0b59c30e835"
-            };
-            assert_eq!(av2_digest(ready(state)), expected);
-        }
+            "ef802620d335dc8c6489702ca64d08c7b3b95821a0633a36806ed0b59c30e835"
+        };
+        assert!(cursor.supports_thumbnail(&s, id));
+        assert_eq!(av2_digest(ready(state)), expected);
+        let thumbnail = ready(playback().video().decode_thumbnail(&s, id, || false));
+        assert_eq!(av2_digest(thumbnail), expected);
     }
 }
 
