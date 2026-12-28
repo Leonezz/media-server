@@ -94,17 +94,23 @@ impl DecodedPicture {
             depth,
             ..Limits::default()
         });
-        crate::dependencies::probe_region(
+        let id = self.decoded_for.frame_id;
+        let mut trace = crate::dependencies::probe_region(
             session,
-            self.decoded_for.frame_id,
+            id,
             frame,
             TracePoint {
                 visible: point,
                 component,
             },
             limits,
-            cancelled,
-        )
+            &cancelled,
+        )?;
+        trace.alpha = crate::dependencies::probe_alpha(session, id, frame, point, &cancelled);
+        if matches!(trace.alpha, Some(Err(PredictionError::Cancelled))) || cancelled() {
+            return Err(PredictionError::Cancelled);
+        }
+        Ok(trace)
     }
 
     /// Run on a background executor. A single-location replay shares the

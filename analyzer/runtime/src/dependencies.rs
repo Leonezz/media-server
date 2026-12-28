@@ -4,7 +4,7 @@
 use std::{collections::HashMap, hash::Hash};
 
 mod regions;
-pub use regions::{RegionTrace, probe_region};
+pub use regions::{RegionTrace, probe_alpha, probe_region};
 
 use analyzer_core::{AnalysisSession, FrameId, model::PictureGeometry};
 use analyzer_playback::{DecodeState, DecodedVideoFrame, VideoCursor};

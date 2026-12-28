@@ -11,7 +11,7 @@ use analyzer_playback::{
     BlockMap, ColorConversion, DecodedVideoFrame, DefaultMatrix, FrameError, PlaneLayout,
     VideoPlanes,
 };
-use codec_prores::{Alpha, Chroma, FieldOrder, ProResError, decode::decode_with_framing};
+use codec_prores::{Chroma, FieldOrder, ProResError, decode::decode_with_framing};
 
 use crate::{
     errors::VideoIssue,
@@ -94,10 +94,9 @@ fn reconstruct(
         [output.y, output.cb, output.cr],
         &mut *cancelled,
     )?;
-    let planes = match (header.alpha, output.alpha) {
-        (Alpha::None, None) => planes,
-        (Alpha::Eight, Some(a)) => planes.with_alpha(8, a, &mut *cancelled)?,
-        (Alpha::Sixteen, Some(a)) => planes.with_alpha(16, a, &mut *cancelled)?,
+    let planes = match (header.alpha.bit_depth(), output.alpha) {
+        (None, None) => planes,
+        (Some(bits), Some(a)) => planes.with_alpha(bits, a, &mut *cancelled)?,
         _ => return Err(VideoIssue::Invalid("Inconsistent ProRes alpha plane")),
     };
     let fields = match header.order {

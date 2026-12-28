@@ -888,6 +888,12 @@ signature. Resolve slice offsets against the stored representation. For a
 field picture, map each source row to its display parity before matching a
 pixel or checking a reconstructed block. Keep the alpha plane at its own
 depth. Only the display conversion scales it to eight bits.
+A locked point can request a separate native alpha run through
+`RegionProbe::alpha_replay`. The worker validates the retained display and
+replays only the selected slice's alpha partition. It checks the entire
+partition and compares the sample with the native plane before publishing
+the run. Its unit-relative origins identify the complete code pair and the
+numeric syntax leaves. This evidence has no prediction or transform grid.
 
 The decoder preserves the active coded colour description. The input reader
 exposes the colour declaration for the exact sample description. Playback

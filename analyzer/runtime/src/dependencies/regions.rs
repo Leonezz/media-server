@@ -13,7 +13,10 @@ use analyzer_playback::{
         regions::{Boundary, RegionAddress, RegionGraph, RegionNode},
     },
     prediction::TracePoint,
-    regions::{EvidenceError, ProducerCapture, ProducerReplay, RegionProbe, SampleEvidence},
+    regions::{
+        AlphaRunEvidence, EvidenceError, ProducerCapture, ProducerReplay, RegionProbe,
+        SampleEvidence,
+    },
 };
 
 use super::{Batches, Probes};
@@ -23,6 +26,22 @@ use super::{Batches, Probes};
 pub struct RegionTrace {
     pub sample: SampleEvidence,
     pub graph: Option<DependencyResult<RegionGraph>>,
+    /// Interactive workbenches also request native alpha at the locked
+    /// point. Failure to explain it never replaces the colour observation.
+    pub alpha: Option<Result<AlphaRunEvidence, PredictionError>>,
+}
+
+/// A separate path for run-coded opacity. A retained alpha plane alone
+/// does not imply that its compressed representation can be replayed.
+pub fn probe_alpha(
+    session: &AnalysisSession,
+    id: FrameId,
+    frame: &DecodedVideoFrame,
+    point: Point,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<Result<AlphaRunEvidence, PredictionError>> {
+    let replay = frame.blocks.as_ref()?.regions()?.alpha_replay()?;
+    Some(replay(session, id, frame, point, &mut cancelled))
 }
 
 /// Shared worker entry point for the inspector and the CLI. Avoid a replay
@@ -91,7 +110,11 @@ pub fn probe_region(
     if stop() {
         return Err(PredictionError::Cancelled);
     }
-    Ok(RegionTrace { sample, graph })
+    Ok(RegionTrace {
+        sample,
+        graph,
+        alpha: None,
+    })
 }
 
 fn trace_region(

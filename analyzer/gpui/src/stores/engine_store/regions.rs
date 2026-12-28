@@ -100,7 +100,9 @@ impl EngineStore {
             return None;
         };
         let probe = decoded.blocks.as_ref()?.regions()?;
-        probe.sample_replay()?;
+        if probe.sample_replay().is_none() && probe.alpha_replay().is_none() {
+            return None;
+        }
         let component = if decoded.layout().sampling(component).is_some() {
             component
         } else {
@@ -156,10 +158,15 @@ impl EngineStore {
                 .and_then(DecodeState::frame)
                 .and_then(|frame| frame.blocks.as_ref())
                 .and_then(|blocks| blocks.regions());
-            if !matches!(
-                probe.map(|p| p.sample(target.point, target.component)),
-                Some(Err(EvidenceError::Budget | EvidenceError::NotCaptured))
-            ) {
+            // Alpha has its own compressed partition, even when the
+            // selected colour sample is already available in memory.
+            if !probe.is_some_and(|probe| {
+                probe.alpha_replay().is_some()
+                    || matches!(
+                        probe.sample(target.point, target.component),
+                        Err(EvidenceError::Budget | EvidenceError::NotCaptured)
+                    )
+            }) {
                 self.region.clear();
                 return None;
             }
@@ -230,6 +237,152 @@ mod tests {
             .engine
             .apply_event(analyzer_app::AppEvent::FrameDecoded(rendered.summary()));
         store.caches.entry(key.session_id).or_default().frame = Some(DisplayFrame::new(rendered));
+    }
+
+    #[test]
+    fn prores_alpha_is_bound_to_the_locked_point_and_uses_field_rows() {
+        use analyzer_app::{AppCommand, PreparedSession};
+        use analyzer_core::EntityAnchor;
+        use analyzer_playback::regions::SampleRows;
+        let bytes = include_bytes!("../../../../decode/tests/prores-alpha.mkv");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("alpha.mkv", bytes.as_slice().into(), None)
+                .unwrap();
+        let mut store =
+            EngineStore::new(vec![("alpha".into(), None, PreparedSession::new(session))]);
+        let id = FrameId(1);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(id)));
+        display(&mut store, id);
+        for (y, rows, value) in [
+            (16, SampleRows::TopField, 127),
+            (15, SampleRows::BottomField, 63),
+        ] {
+            let point = (14, y);
+            let job = store.region_job(Some(point), Component::Y, 0).unwrap();
+            let target = job.target;
+            store.region.finish(target, job.run());
+            let result = store
+                .active_region(point, Component::Y, 0)
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            let alpha = result.alpha.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(
+                (alpha.rows, alpha.sample.value, alpha.field_point),
+                (rows, value, (14, y / 2))
+            );
+            assert!(result.graph.is_none());
+            assert!(store.active_region((13, y), Component::Y, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn alpha_still_schedules_when_colour_is_cached_without_a_replay_provider() {
+        use analyzer_app::PreparedSession;
+        use analyzer_playback::{
+            BlockMap, BlockProbe, CodingRegion, PlaneLayout,
+            model::PictureGeometry,
+            regions::{
+                AlphaReplay, AlphaRunEvidence, Displacement, RegionDetails, RegionLayout,
+                RegionProbe, SampleEvidence,
+            },
+        };
+        #[derive(Debug)]
+        struct Captured {
+            original: BlockMap,
+            sample: SampleEvidence,
+            alpha: AlphaRunEvidence,
+        }
+        impl BlockProbe for Captured {
+            fn picture_geometry(&self) -> PictureGeometry {
+                self.original.picture_geometry()
+            }
+            fn region_at(&self, x: u32, y: u32) -> Option<CodingRegion> {
+                self.original.region_at(x, y)
+            }
+            fn regions(&self) -> Option<&dyn RegionProbe> {
+                Some(self)
+            }
+            fn same_map(&self, other: &dyn BlockProbe) -> bool {
+                std::ptr::eq(self as &dyn BlockProbe, other)
+            }
+        }
+        impl RegionProbe for Captured {
+            fn plane_layout(&self) -> PlaneLayout {
+                self.original.regions().unwrap().plane_layout()
+            }
+            fn layout(&self, at: Point) -> Option<RegionLayout> {
+                self.original.regions().unwrap().layout(at)
+            }
+            fn visit_motion(&self, _: Point, _: &mut dyn FnMut(Displacement)) {}
+            fn details(&self, at: Point) -> Option<RegionDetails> {
+                self.original.regions().unwrap().details(at)
+            }
+            fn sample(&self, _: Point, _: Component) -> Result<SampleEvidence, EvidenceError> {
+                Ok(self.sample.clone())
+            }
+            fn alpha_replay(&self) -> Option<AlphaReplay> {
+                Some(|_, _, frame, _, _| {
+                    Ok(frame
+                        .blocks
+                        .as_ref()
+                        .unwrap()
+                        .native::<Self>()
+                        .unwrap()
+                        .alpha
+                        .clone())
+                })
+            }
+        }
+
+        let bytes = include_bytes!("../../../../decode/tests/prores-alpha.mkv");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("alpha.mkv", bytes.as_slice().into(), None)
+                .unwrap();
+        let mut store =
+            EngineStore::new(vec![("alpha".into(), None, PreparedSession::new(session))]);
+        let id = FrameId(0);
+        store.engine.reduce(analyzer_app::AppCommand::SelectAnchor(
+            analyzer_core::EntityAnchor::Frame(id),
+        ));
+        display(&mut store, id);
+        let point = (0, 1);
+        let tab = store.active_tab();
+        let session_id = tab.id;
+        let trace = store
+            .frame_for(tab)
+            .unwrap()
+            .picture
+            .probe_region(&tab.session, point, Component::Y, 0, || false)
+            .unwrap();
+        let alpha = trace.alpha.unwrap().unwrap();
+        let picture = &mut store
+            .caches
+            .get_mut(&session_id)
+            .unwrap()
+            .frame
+            .as_mut()
+            .unwrap()
+            .picture;
+        let mut frame = picture.state.frame().unwrap().clone();
+        frame.blocks = Some(BlockMap::new(Captured {
+            original: frame.blocks.take().unwrap(),
+            sample: trace.sample,
+            alpha: alpha.clone(),
+        }));
+        picture.state = Arc::new(DecodeState::Ready(frame));
+        let job = store.region_job(Some(point), Component::Y, 0).unwrap();
+        let target = job.target;
+        store.region.finish(target, job.run());
+        let trace = store
+            .active_region(point, Component::Y, 0)
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(trace.alpha.as_ref().unwrap().as_ref().unwrap(), &alpha);
+        assert!(store.region_job(Some(point), Component::Y, 0).is_none());
     }
 
     #[test]

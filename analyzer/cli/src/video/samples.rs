@@ -1,9 +1,8 @@
 use analyzer_core::AnalysisSession;
 use analyzer_playback::{
-    DecodedVideoFrame,
+    AlphaSample, DecodedVideoFrame,
     dependencies::{Limits, Link, Observation, Stage},
     prediction::TracePoint,
-    reconstruction::Component,
     regions::{EvidenceError, SampleEvidence},
 };
 use serde_json::{Value, json};
@@ -20,18 +19,53 @@ pub(super) fn probe(
 ) -> Result<(), ProbeError> {
     let point = q.xy.ok_or(ProbeError::Usage("expected --xy"))?;
     let plane = q.component.unwrap_or_default();
-    let component = Component::from(plane);
+    let pixel = frame
+        .probe_pixel(point.0, point.1)
+        .ok_or(ProbeError::Usage("point is outside picture"))?;
+    report.selection["component"] = json!(plane);
+    let Some(component) = plane.color() else {
+        let alpha = pixel
+            .alpha
+            .ok_or(ProbeError::Unavailable("picture has no alpha plane"))?;
+        report.data["samples"] = json!({"bit_depth":alpha.bit_depth, "component_xy":point,
+            "value":alpha.value, "alpha":alpha_code(alpha)});
+        report.data["preview"] = json!({"bit_depth":8,"component_xy":point,
+            "value":alpha.to_u8(),"alpha":alpha.to_u8(),"rgb":[pixel.r,pixel.g,pixel.b]});
+        if q.operation == Operation::Trace {
+            report.selection["depth"] = 0.into();
+            let result =
+                analyzer_runtime::dependencies::probe_alpha(s, target.record, frame, point, || {
+                    false
+                })
+                .ok_or(ProbeError::Unavailable(
+                    "no alpha run evidence for this picture",
+                ))?;
+            let run = match result {
+                Err(analyzer_playback::PredictionError::Evidence(error)) => {
+                    report.partial(json!({"code":reason(error)}));
+                    return Ok(());
+                }
+                result => result?,
+            };
+            report.data["origin"] = json!(run.origin);
+            report.data["native"] = json!({
+                "kind":"alpha_run", "rows":run.rows, "field_xy":run.field_point, "slice":run.slice,
+                "entry":run.entry, "first":run.run.start, "selected":run.selected,
+                "index_in_run":run.index_in_run(), "length":run.run.len(),
+                "initial":run.previous.is_none(), "previous":run.base_value(), "difference":run.difference,
+                "value":run.sample.value, "bit_depth":run.sample.bit_depth,
+                "difference_origin":run.difference_origin,"run_origin":run.run_origin
+            });
+        }
+        return Ok(());
+    };
     let trace_point = TracePoint {
         visible: point,
         component,
     };
-    let pixel = frame
-        .probe_pixel(point.0, point.1)
-        .ok_or(ProbeError::Usage("point is outside picture"))?;
     let component_xy = frame
         .component_point(component, point)
         .ok_or(ProbeError::Unavailable("picture has no such component"))?;
-    report.selection["component"] = json!(plane);
     let color = frame.layout() != analyzer_playback::PlaneLayout::Monochrome;
     let codes = |depth: u8| {
         let shift = frame.source_bit_depth() - depth;
@@ -43,7 +77,7 @@ pub(super) fn probe(
     report.data["preview"] = codes(8);
     report.data["preview"]["rgb"] = json!([pixel.r, pixel.g, pixel.b]);
     if let Some(alpha) = pixel.alpha {
-        report.data["samples"]["alpha"] = json!({"bit_depth":alpha.bit_depth,"value":alpha.value});
+        report.data["samples"]["alpha"] = alpha_code(alpha);
         report.data["preview"]["alpha"] = alpha.to_u8().into();
     }
     let depth = q.depth.unwrap_or_default();
@@ -142,6 +176,10 @@ pub(super) fn probe(
         report.data["native"] = json!(sample);
     }
     Ok(())
+}
+
+fn alpha_code(alpha: AlphaSample) -> Value {
+    json!({"bit_depth":alpha.bit_depth,"value":alpha.value})
 }
 
 fn reason(error: EvidenceError) -> &'static str {

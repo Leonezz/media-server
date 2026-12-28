@@ -1,6 +1,106 @@
 use super::*;
 
 #[test]
+fn alpha_is_not_a_block_or_recursive_prediction_grid() {
+    let input = "../decode/tests/prores-alpha.mkv";
+    for op in ["blocks", "motion"] {
+        probe(
+            &["video", op, input, "--record", "0", "--component", "alpha"],
+            2,
+        );
+    }
+    probe(
+        &[
+            "video",
+            "trace",
+            input,
+            "--record",
+            "0",
+            "--component",
+            "alpha",
+            "--xy",
+            "0,1",
+            "--depth",
+            "1",
+        ],
+        2,
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn alpha_run_trace_reports_native_values_and_unit_relative_fields() {
+    let input = "../decode/tests/prores-alpha.mkv";
+    let args = |op, record, xy| {
+        [
+            "video",
+            op,
+            input,
+            "--record",
+            record,
+            "--xy",
+            xy,
+            "--component",
+            "alpha",
+        ]
+    };
+    let first = report(&args("pixel", "0", "14,0"));
+    assert_eq!(first["data"]["samples"]["value"], 32800);
+    assert_eq!(first["data"]["preview"]["value"], 128);
+    let trace = report(&args("trace", "0", "0,1"));
+    assert_eq!(trace["selection"]["component"], "alpha");
+    let data = &trace["data"];
+    assert_eq!(
+        data["samples"]["alpha"],
+        json!({"bit_depth":16,"value":32797})
+    );
+    assert_eq!(data["origin"]["bits"], json!({"start":438,"end":462}));
+    assert!(data.get("graph").is_none());
+    let run = &data["native"];
+    assert_eq!(run["kind"], "alpha_run");
+    assert!(run.get("block").is_none() && run.get("prediction").is_none());
+    assert_eq!(run["previous"], 32800);
+    assert_eq!(run["difference"], json!({"mode":"signed","value":-3}));
+    assert_eq!(run["index_in_run"], 1);
+    assert_eq!(run["length"], 241);
+    assert_eq!(
+        run["difference_origin"]["bits"],
+        json!({"start":439,"end":445})
+    );
+    assert_eq!(run["run_origin"]["bits"], json!({"start":451,"end":462}));
+    let field = report(&args("trace", "1", "14,16"));
+    let run = &field["data"]["native"];
+    assert_eq!(run["rows"], "top_field");
+    assert_eq!(run["field_xy"], json!([14, 8]));
+    assert_eq!(run["slice"], 1);
+    assert_eq!(run["index_in_run"], 142);
+    assert_eq!(run["previous"], -1);
+    assert_eq!(run["value"], 127);
+    assert_eq!(run["bit_depth"], 8);
+    assert_eq!(
+        run["difference_origin"]["bits"],
+        json!({"start":577,"end":585})
+    );
+    probe(&args("trace", "1", "15,16"), 2);
+    for op in ["pixel", "trace"] {
+        probe(
+            &[
+                "video",
+                op,
+                HEVC,
+                "--record",
+                "5",
+                "--xy",
+                "5,5",
+                "--component",
+                "alpha",
+            ],
+            4,
+        );
+    }
+}
+
+#[test]
 fn candidate_slots_are_queryable_without_decoding() {
     let capabilities = report(&["capabilities", "--codec", "hevc"]);
     let video = &capabilities["data"]["codecs"][0]["video"];
