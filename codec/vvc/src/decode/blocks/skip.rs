@@ -9,7 +9,7 @@ use oxideav_h266::inter::ExplicitWpTables;
 pub(super) enum Eligible {
     None,
     Luma,
-    Yuv420,
+    All,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub enum SkipPlane {
     Luma,
     /// Cb and Cr have the same motion and filter. Supply samples from
     /// the requested component only.
-    Chroma420,
+    Chroma,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28,6 +28,7 @@ pub struct Skip {
     pub bit_depth: u8,
     /// Only luma has an alternative half-sample interpolation filter.
     pub hpel_if_idx: Option<u8>,
+    motion_scale: [i32; 2],
     point: [u32; 2],
     size: [u32; 2],
 }
@@ -43,6 +44,9 @@ pub struct SkipTap {
 
 #[derive(Clone, Copy, Debug)]
 pub struct SkipPrediction {
+    /// Signed displacement in the requested component's sample grid.
+    /// The original spatial MV remains in 1/16 luma units on [Skip].
+    pub delta: [i32; 2],
     /// Motion and phase precision in the requested component's sample grid.
     pub denominator: u8,
     pub phase: [u8; 2],
@@ -68,7 +72,7 @@ impl CodingUnit {
         &self,
         references: &VvcSliceReferences<R>,
         weights: Option<&ExplicitWpTables>,
-        single_420: bool,
+        single_tree: bool,
     ) -> Eligible {
         let Some((list, mv)) = self.skip_motion() else {
             return Eligible::None;
@@ -94,8 +98,8 @@ impl CodingUnit {
                 return Eligible::Luma;
             }
         }
-        if single_420 {
-            Eligible::Yuv420
+        if single_tree {
+            Eligible::All
         } else {
             Eligible::Luma
         }
@@ -107,16 +111,19 @@ impl BlockMap {
     /// unweighted same-resolution prediction with a proved path to the
     /// final component sample is eligible.
     pub fn skip_at(&self, plane: SkipPlane, x: u32, y: u32) -> Option<Skip> {
-        let bit_depth = self.skip_depth?.get();
+        let format = self.skip_format?;
         let (sw, sh) = match plane {
             SkipPlane::Luma => (1, 1),
-            SkipPlane::Chroma420 => VvcChromaFormat::Yuv420.units(),
+            SkipPlane::Chroma if format.chroma == VvcChromaFormat::Monochrome => return None,
+            SkipPlane::Chroma => format.chroma.units(),
         };
         let unit = self.at(x.checked_mul(sw)?, y.checked_mul(sh)?)?;
         let hpel = unit.hpel_if_idx.filter(|&index| index <= 1)?;
-        let hpel_if_idx = match (plane, unit.skip_planes) {
-            (SkipPlane::Luma, Eligible::Luma | Eligible::Yuv420) => Some(hpel),
-            (SkipPlane::Chroma420, Eligible::Yuv420) => None,
+        // (606)–(607). Convert 1/16 luma MV numerators to 1/32 chroma
+        // per axis, before splitting the signed integer and fractional parts.
+        let (hpel_if_idx, motion_scale) = match (plane, unit.skip_planes) {
+            (SkipPlane::Luma, Eligible::Luma | Eligible::All) => (Some(hpel), [1, 1]),
+            (SkipPlane::Chroma, Eligible::All) => (None, [2 / sw as i32, 2 / sh as i32]),
             _ => return None,
         };
         let (list, motion) = unit.skip_motion()?;
@@ -124,8 +131,9 @@ impl BlockMap {
             slice_index: unit.slice_index,
             list,
             motion,
-            bit_depth,
+            bit_depth: format.depth,
             hpel_if_idx,
+            motion_scale,
             point: [x, y],
             size: [self.coded_width / sw, self.coded_height / sh],
         })
@@ -137,8 +145,6 @@ impl Skip {
     /// load one position, fractional axes all eight (Y) or four (Cb, Cr).
     /// A missing read rejects the whole operation, including edge taps.
     pub fn predict(&self, read: impl FnMut(SkipTap) -> Option<u16>) -> Option<SkipPrediction> {
-        // (606)–(607): in 4:2:0 both subsampling factors are two. The
-        // numerator stays unchanged in units of 1/32 chroma sample.
         match self.hpel_if_idx {
             Some(index) => self.filter(16, |p| rpr::luma_filter(p, index == 1), read),
             None => self.filter(32, rpr::chroma_filter, read),
@@ -159,7 +165,10 @@ impl Skip {
             i32::try_from(w.checked_sub(1)?).ok()?,
             i32::try_from(h.checked_sub(1)?).ok()?,
         ];
-        let mv = [self.motion.dx_16, self.motion.dy_16];
+        let mv = [
+            self.motion.dx_16.checked_mul(self.motion_scale[0])?,
+            self.motion.dy_16.checked_mul(self.motion_scale[1])?,
+        ];
         let phase = mv.map(|v| v.rem_euclid(i32::from(denominator)) as u8);
         let integer = mv.map(|v| v.div_euclid(i32::from(denominator)));
         let [cx, cy] = phase.map(|p| coefficients(usize::from(p)));
@@ -196,6 +205,7 @@ impl Skip {
         let interpolated = rpr::separable(cx, cy, (depth - 8).min(4), |i, j| taps[j][i]);
         let (value, fractional_bits) = rpr::uni_sample(interpolated, depth);
         Some(SkipPrediction {
+            delta: mv,
             denominator,
             phase,
             interpolated,
@@ -217,7 +227,6 @@ mod tests {
 
     #[test]
     fn exact_native_samples_across_integer_half_and_fractional_edge_phases() {
-        set_chroma_subsampling(2, 2);
         for depth in [8, 10, 12, 16] {
             let mut src = PicturePlane::filled_bd(9, 7, 0, depth);
             let mut dst = src.clone();
@@ -229,7 +238,13 @@ mod tests {
                     .into_iter()
                     .chain((0..32).map(|p| (p - 32, 31 - p)));
                 for (dx, dy) in phases {
-                    for hpel_if_idx in [Some(0), Some(1), None] {
+                    for (hpel_if_idx, motion_scale) in [
+                        (Some(0), [1, 1]),
+                        (Some(1), [1, 1]),
+                        (None, [1, 1]),
+                        (None, [1, 2]),
+                        (None, [2, 2]),
+                    ] {
                         let op = Skip {
                             slice_index: 0,
                             list: 1,
@@ -241,6 +256,7 @@ mod tests {
                             },
                             bit_depth: depth as u8,
                             hpel_if_idx,
+                            motion_scale,
                             point: [x, y],
                             size: [9, 7],
                         };
@@ -266,13 +282,18 @@ mod tests {
                                 .unwrap();
                             (15, 8)
                         } else {
+                            set_chroma_subsampling(
+                                2 / motion_scale[0] as u32,
+                                2 / motion_scale[1] as u32,
+                            );
                             predict_chroma_block(&mut dst, x, y, 1, 1, &src, mv).unwrap();
                             (31, 4)
                         };
                         let count = |m: i32| if m & mask == 0 { 1 } else { width };
-                        assert_eq!(taps.len(), count(dx) * count(dy));
+                        let [mx, my] = prediction.delta;
+                        assert_eq!(taps.len(), count(mx) * count(my));
                         assert_eq!(prediction.denominator, (mask + 1) as u8);
-                        assert_eq!(prediction.phase, [dx, dy].map(|v| (v & mask) as u8));
+                        assert_eq!(prediction.phase, [mx, my].map(|v| (v & mask) as u8));
                         if taps.iter().any(|t| t.weights.contains(&0)) {
                             assert!(
                                 op.predict(|t| (!t.weights.contains(&0)).then_some(0))
@@ -287,5 +308,6 @@ mod tests {
                 }
             }
         }
+        set_chroma_subsampling(2, 2);
     }
 }

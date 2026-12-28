@@ -73,7 +73,7 @@ pub(super) fn probe(
                     ProbeError::Unavailable(if model == VideoProbes::Av2Blocks {
                         "AV2 trace requires a verified whole-picture inactive BRU copy without display grain"
                     } else {
-                        "VVC trace requires verified unfiltered, unweighted, unscaled single-list translational Skip for Y or 4:2:0 Cb/Cr"
+                        "VVC trace requires verified unfiltered, unweighted, unscaled single-list translational Skip for Y or 4:2:0, 4:2:2 or 4:4:4 Cb/Cr"
                     }),
                 DependencyError::Region { reason: Link::OutsideCrop, .. } =>
                     ProbeError::Unavailable("a required reference sample lies outside the decoded crop"),

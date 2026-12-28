@@ -13,11 +13,10 @@ use oxideav_h266::{
 
 use super::{
     BlockMap, BlockMapError, Builder, CELL, CodingUnit, InterMotion, Mode, Rect, Result,
-    Translation,
+    SkipFormat, Translation,
     edges::{SubblockEdges, TileEdges},
 };
 use crate::{
-    VvcChromaFormat,
     access::CodedPicture,
     decode::{
         CHROMA_EDGE, DecodeError, MAX_LUMA_SAMPLES, RowSyntax, backend, check_rows, chroma_bdpcm,
@@ -299,9 +298,15 @@ impl Capture {
                             && !slice_alf(au, sh)
                     })
                 {
-                    builder.skip_depth = u8::try_from(walker.sps().bit_depth_y())
-                        .ok()
-                        .and_then(std::num::NonZeroU8::new);
+                    // Use the active SPS. The backend also gives its
+                    // monochrome placeholder planes a 2x2 footprint.
+                    builder.skip_format =
+                        u8::try_from(walker.sps().bit_depth_y())
+                            .ok()
+                            .map(|depth| SkipFormat {
+                                depth,
+                                chroma: config.sequence().prefix.sps_chroma_format_idc,
+                            });
                 }
                 Ok(builder)
             }),
@@ -485,14 +490,12 @@ impl Capture {
                         } else if unit.ctu_address != ctu.ctu_addr_rs {
                             return Err(BlockMapError::Inconsistent);
                         }
-                        if builder.skip_depth.is_some() {
-                            // The backend also gives monochrome placeholder
-                            // planes a 2x2 footprint. Check the coded format.
-                            let single_420 = info.tree == TreeType::SingleTree
-                                && walker.sps().sps_chroma_format_idc
-                                    == VvcChromaFormat::Yuv420 as u8;
-                            unit.skip_planes =
-                                unit.eligible_planes(references, weights, single_420);
+                        if builder.skip_format.is_some() {
+                            unit.skip_planes = unit.eligible_planes(
+                                references,
+                                weights,
+                                info.tree == TreeType::SingleTree,
+                            );
                         }
                         builder.record(unit, walker.motion_field(), references)
                     });

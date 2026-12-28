@@ -281,8 +281,12 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                 probes["trace_model"] = if video.probes == VideoProbes::Av2Blocks {
                     "av2_inactive_bru_copy"
                 } else {
-                    probes["trace_chroma_layouts"] =
-                        json!([analyzer_playback::PlaneLayout::Yuv420]);
+                    use analyzer_playback::PlaneLayout;
+                    probes["trace_chroma_layouts"] = json!([
+                        PlaneLayout::Yuv420,
+                        PlaneLayout::Yuv422,
+                        PlaneLayout::Yuv444
+                    ]);
                     "vvc_unfiltered_uni_skip"
                 }
                 .into();

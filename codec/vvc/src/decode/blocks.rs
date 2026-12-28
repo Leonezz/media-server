@@ -1,9 +1,9 @@
 //! H.266 V4 §§7.3.11.4–5 and 8.7.1. Evidence is collected from decoded
 //! leaf CUs. Arithmetic decoder positions are not wire bit ranges.
 
-use std::{fmt, num::NonZeroU8, sync::Arc};
+use std::{fmt, sync::Arc};
 
-use crate::output::VvcReferenceSource;
+use crate::{VvcChromaFormat, output::VvcReferenceSource};
 
 mod capture;
 mod edges;
@@ -100,8 +100,14 @@ pub struct BlockMap {
     pub coded_height: u32,
     pub ctu_size: u32,
     pub crop: Rect,
-    skip_depth: Option<NonZeroU8>,
+    skip_format: Option<SkipFormat>,
     index: Arc<Index>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SkipFormat {
+    depth: u8,
+    chroma: VvcChromaFormat,
 }
 
 impl fmt::Debug for BlockMap {
@@ -193,7 +199,7 @@ fn index_bytes(cells: usize, units: usize) -> usize {
 struct Builder {
     index: Index,
     /// A necessary picture-level condition. Each PU must also qualify.
-    skip_depth: Option<NonZeroU8>,
+    skip_format: Option<SkipFormat>,
     width: u32,
     height: u32,
     ctu: u32,
@@ -256,7 +262,7 @@ impl Builder {
                 units: Vec::new(),
                 fields: Vec::new(),
             },
-            skip_depth: None,
+            skip_format: None,
             width,
             height,
             ctu,
@@ -317,7 +323,7 @@ impl Builder {
             coded_height: self.height,
             ctu_size: self.ctu,
             crop: self.crop,
-            skip_depth: self.skip_depth,
+            skip_format: self.skip_format,
             index: Arc::new(self.index),
         })
     }

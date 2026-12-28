@@ -67,11 +67,12 @@ pub(super) fn samples(
         return Err(Link::InputMismatch);
     }
     let component = request.component;
-    let plane = match component {
-        Component::Y => SkipPlane::Luma,
-        Component::Cb | Component::Cr if current.frame.layout() == PlaneLayout::Yuv420 => {
-            SkipPlane::Chroma420
-        }
+    let plane = match (component, current.frame.layout()) {
+        (Component::Y, _) => SkipPlane::Luma,
+        (
+            Component::Cb | Component::Cr,
+            PlaneLayout::Yuv420 | PlaneLayout::Yuv422 | PlaneLayout::Yuv444,
+        ) => SkipPlane::Chroma,
         _ => return Err(Link::Unverified),
     };
     let map = current
@@ -158,7 +159,7 @@ fn sample(
         list: skip.list,
         slot: skip.motion.ref_idx,
         poc: skip.motion.reference.poc().ok_or(Link::MissingReference)?,
-        delta: [skip.motion.dx_16, skip.motion.dy_16],
+        delta: result.delta,
         denominator: result.denominator,
         hpel_if_idx: skip.hpel_if_idx,
         phase: result.phase,

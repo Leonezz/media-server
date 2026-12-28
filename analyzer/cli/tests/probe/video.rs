@@ -543,7 +543,10 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["trace_model"], "av2_inactive_bru_copy");
         } else {
             assert_eq!(video["trace_model"], "vvc_unfiltered_uni_skip");
-            assert_eq!(video["trace_chroma_layouts"], json!(["Yuv420"]));
+            assert_eq!(
+                video["trace_chroma_layouts"],
+                json!(["Yuv420", "Yuv422", "Yuv444"])
+            );
         }
         assert_eq!(video["trace"], "available");
         assert_eq!(video["max_trace_depth"], 3);
@@ -719,27 +722,29 @@ fn vvc_skip_trace_respects_the_selected_weight_window_and_half_pel_filter() {
 }
 
 #[cfg(feature = "deep-analysis")]
+fn skip_query<'a>(file: &'a str, xy: &'a str, component: &'a str) -> [&'a str; 9] {
+    [
+        "video",
+        "trace",
+        file,
+        "--picture",
+        "1",
+        "--xy",
+        xy,
+        "--component",
+        component,
+    ]
+}
+
+#[cfg(feature = "deep-analysis")]
 #[test]
 fn vvc_skip_trace_uses_coded_chroma_positions_and_actual_filter_reads() {
-    fn query<'a>(file: &'a str, xy: &'a str, component: &'a str) -> [&'a str; 9] {
-        [
-            "video",
-            "trace",
-            file,
-            "--picture",
-            "1",
-            "--xy",
-            xy,
-            "--component",
-            component,
-        ]
-    }
     let file = "../../codec/vvc/tests/vtm-skip-420-crop.vvc";
     for (component, label, internal, value, first) in [
         ("cb", "Cb", 6248, 391, [392, 392, 391, 391]),
         ("cr", "Cr", 9087, 568, [569, 569, 570, 571]),
     ] {
-        let trace = report(&query(file, "23,5", component));
+        let trace = report(&skip_query(file, "23,5", component));
         let data = &trace["data"];
         assert_eq!(data["samples"]["component_xy"], json!([11, 2]));
         assert_eq!(data["samples"]["value"], value);
@@ -764,9 +769,9 @@ fn vvc_skip_trace_uses_coded_chroma_positions_and_actual_filter_reads() {
         assert_eq!(reads[1]["role"]["fir"], json!([54, -4]));
         assert_eq!(reads[15]["at"], json!([16, 6]));
         // One chroma row higher needs coded row 2, outside the crop.
-        probe(&query(file, "23,3", component), 4);
+        probe(&skip_query(file, "23,3", component), 4);
     }
-    let odd = report(&query(
+    let odd = report(&skip_query(
         "../../codec/vvc/tests/vtm-affine-prof.vvc",
         "13,105",
         "cb",
@@ -778,13 +783,13 @@ fn vvc_skip_trace_uses_coded_chroma_positions_and_actual_filter_reads() {
     assert_eq!(op["edges"][15]["at"], json!([7, 56]));
 
     // An alternative half-pel filter on Y still uses Table 33 on Cb.
-    let alt = report(&query(file, "83,11", "cb"));
+    let alt = report(&skip_query(file, "83,11", "cb"));
     let op = &alt["data"]["graph"]["nodes"][0]["operations"][0];
     assert_eq!(op["phase"], json!([0, 8]));
     assert!(op.get("hpel_if_idx").is_none());
     assert_eq!(op["edges"].as_array().unwrap().len(), 4);
     assert_eq!(op["edges"][0]["role"]["fir"], json!([64, -4]));
-    let edge = report(&query(
+    let edge = report(&skip_query(
         "../../codec/vvc/tests/vtm-skip-default.vvc",
         "24,0",
         "cr",
@@ -795,10 +800,76 @@ fn vvc_skip_trace_uses_coded_chroma_positions_and_actual_filter_reads() {
     assert_eq!(taps[0]["at"], json!([10, 0]));
     assert_eq!(taps[1]["at"], taps[0]["at"]);
     let weighted = "../../codec/vvc/tests/vtm-skip-420-weight.vvc";
-    probe(&query(weighted, "63,63", "y"), 0);
+    probe(&skip_query(weighted, "63,63", "y"), 0);
     for component in ["cb", "cr"] {
-        probe(&query(weighted, "63,63", component), 4);
+        probe(&skip_query(weighted, "63,63", component), 4);
     }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_skip_trace_scales_each_chroma_axis_before_resolving_negative_phases() {
+    // The same original MotionBufL0 vector (-52, -20) and visible
+    // luma lock select different full-height chroma grids.
+    for (layout, depth, x, coded_x, dx, phase, first_x, outside, samples) in [
+        (
+            422,
+            8,
+            11,
+            16,
+            -52,
+            12,
+            13,
+            "1,59",
+            [("cb", 6276, 98, 98), ("cr", 9110, 142, 142)],
+        ),
+        (
+            444,
+            12,
+            23,
+            32,
+            -104,
+            24,
+            27,
+            "0,27",
+            [("cb", 6242, 1561, 1567), ("cr", 9128, 2282, 2280)],
+        ),
+    ] {
+        let file = format!("../../codec/vvc/tests/vtm-skip-{layout}-crop.vvc");
+        let blocks = report(&["video", "blocks", &file, "--picture", "1", "--xy", "23,3"]);
+        let l0 = &blocks["data"]["rows"][0]["l0"];
+        assert_eq!(l0["delta"], json!([-52, -20]));
+        assert_eq!(l0["denominator"], 16);
+        for (component, internal, value, first) in samples {
+            let result = report(&skip_query(&file, "23,3", component));
+            let data = &result["data"];
+            assert_eq!(data["samples"]["component_xy"], json!([x, 3]));
+            assert_eq!(data["samples"]["value"], value);
+            let node = &data["graph"]["nodes"][0];
+            assert_eq!(node["address"]["at"], json!([coded_x, 8]));
+            assert_eq!(node["bit_depth"], depth);
+            assert_eq!(node["value"], value);
+            let op = &node["operations"][0];
+            assert_eq!(op["delta"], json!([dx, -40]));
+            assert_eq!(op["denominator"], 32);
+            assert_eq!(op["phase"], json!([phase, 24]));
+            assert_eq!(op["interpolated"], internal);
+            assert_eq!(op["fractional_bits"], 14 - depth);
+            assert!(op.get("hpel_if_idx").is_none());
+            let taps = op["edges"].as_array().unwrap();
+            assert_eq!(taps.len(), 16);
+            assert_eq!(taps[0]["at"], json!([first_x, 5]));
+            assert_eq!(taps[0]["value"], first);
+            assert_eq!(taps[15]["at"], json!([first_x + 3, 8]));
+            probe(&skip_query(&file, outside, component), 4);
+        }
+        let weighted = format!("../../codec/vvc/tests/vtm-skip-{layout}-weight.vvc");
+        probe(&skip_query(&weighted, "63,63", "y"), 0);
+        probe(&skip_query(&weighted, "63,63", "cr"), 4);
+    }
+    let gray = "../../codec/vvc/tests/vtm-skip-gray.vvc";
+    probe(&skip_query(gray, "63,63", "y"), 0);
+    probe(&skip_query(gray, "63,63", "cb"), 4);
 }
 
 #[cfg(feature = "deep-analysis")]

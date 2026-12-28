@@ -56,7 +56,8 @@ pub enum Operation {
         source_unit: SubUnitId,
     },
     /// H.266 V4 §§8.5.6.3.2, 8.5.6.3.4. The signed delta and phase
-    /// use 1/16 luma or 1/32 4:2:0 chroma sample units.
+    /// use 1/16 luma or 1/32 chroma sample units. Chroma numerators
+    /// include the horizontal and vertical subsampling factors.
     VvcSkip {
         slice: usize,
         list: usize,

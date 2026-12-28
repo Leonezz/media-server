@@ -290,26 +290,83 @@ fn skip_trace_checks_the_selected_luma_weight_and_every_vtm_sample() {
     assert_eq!(replay.block_map().unwrap(), map);
 }
 
+// VTM 24.0 lowdelay_P as above, WeightedPredP=0. Replace Cb/Cr by
+// distinct moving gradients. FFmpeg with -apply_cropping 0 matches
+// the uncropped controls and the visible planes match DecoderApp.
 #[test]
 fn skip_420_reads_match_both_vtm_planes_inside_the_coded_crop() {
-    // VTM 24.0 lowdelay_P as above, WeightedPredP=0, 10-bit 4:2:0.
-    // Replace Cb/Cr by distinct moving gradients. Set window offsets
-    // (10,6,6,2) in luma samples. FFmpeg with -apply_cropping 0 matches
-    // the uncropped control and its visible planes match DecoderApp.
-    let pictures = alongside(include_bytes!("../vtm-skip-420-crop.vvc"), BUDGET);
+    check_chroma_crop(
+        include_bytes!("../vtm-skip-420-crop.vvc"),
+        10,
+        (2, 2),
+        (10, 6),
+        92,
+        [91, 1637, 24128],
+        [
+            "29ab3851639cc6a5b5d7a1c8d2c6580c54b3a9d1de40277f2a4e11087b602d9e",
+            "c8f053855cfed847f4fb3e3d2f3879555e16e6dda73696994628141bc51ecd46",
+        ],
+    );
+}
+
+#[test]
+fn skip_422_scales_vertical_motion_only_in_the_full_height_plane() {
+    check_chroma_crop(
+        include_bytes!("../vtm-skip-422-crop.vvc"),
+        8,
+        (2, 1),
+        (10, 5),
+        77,
+        [261, 2859, 36048],
+        [
+            "825df4642ce6681d78ebec4ef92033e211d36710b881e4b227a759e7ecf0a8f0",
+            "52100e9248a9a6320ed80b3f05380a4a65721a218506541ce2d4ea309144eaca",
+        ],
+    );
+}
+
+#[test]
+fn skip_444_scales_both_motion_axes_in_the_full_size_plane() {
+    check_chroma_crop(
+        include_bytes!("../vtm-skip-444-crop.vvc"),
+        12,
+        (1, 1),
+        (9, 5),
+        79,
+        [254, 6322, 57664],
+        [
+            "cd1e8cf1e68c8a15ccb32c65d977c4d90652819a3ed1d89967936a973a5c7dd6",
+            "7abb938dc8b0e4bb91196169a8db086408d112c59021500de9caf5ee0a1c529a",
+        ],
+    );
+}
+
+fn check_chroma_crop(
+    data: &[u8],
+    depth: u8,
+    (sw, sh): (u32, u32),
+    (x, y): (u32, u32),
+    skip_count: usize,
+    expected_counts: [usize; 3],
+    digests: [&str; 2],
+) {
+    let pictures = alongside(data, BUDGET);
     let map = pictures[1].block_map().unwrap();
+    assert_eq!(pictures[1].bit_depth(), depth);
     assert_eq!(
         map.crop,
         Rect {
-            x: 10,
-            y: 6,
+            x,
+            y,
             width: 112,
             height: 120
         }
     );
-    assert_eq!(map.units().iter().filter(|u| u.skip).count(), 92);
-    assert!(map.skip_at(SkipPlane::Chroma420, 64, 4).is_none());
-    assert!(map.skip_at(SkipPlane::Chroma420, u32::MAX, 4).is_none());
+    let (left, top) = (x / sw, y / sh);
+    assert_eq!(map.units().iter().filter(|u| u.skip).count(), skip_count);
+    assert!(map.skip_at(SkipPlane::Chroma, 128 / sw, 4).is_none());
+    assert!(map.skip_at(SkipPlane::Chroma, 4, 128 / sh).is_none());
+    assert!(map.skip_at(SkipPlane::Chroma, u32::MAX, 4).is_none());
     assert!(
         pictures
             .iter()
@@ -321,27 +378,18 @@ fn skip_420_reads_match_both_vtm_planes_inside_the_coded_crop() {
     );
 
     // Independent raster digests from VTM D_BLOCK_STATISTICS_ALL
-    // MotionBufL0, m_chromaFilter and raw 10-bit DPB samples. Hash
+    // MotionBufL0, m_chromaFilter and raw DPB samples. Hash
     // little-endian coordinates, motion, phases, pre/post-rounding
     // predictions and every loaded tap, including its two coefficients.
-    for (component, expected) in [
-        (
-            1,
-            "29ab3851639cc6a5b5d7a1c8d2c6580c54b3a9d1de40277f2a4e11087b602d9e",
-        ),
-        (
-            2,
-            "c8f053855cfed847f4fb3e3d2f3879555e16e6dda73696994628141bc51ecd46",
-        ),
-    ] {
+    for (component, expected) in (1..=2).zip(digests) {
         let reference: Vec<_> = pictures[0].rows(component).collect();
         let output: Vec<_> = pictures[1].rows(component).collect();
         let mut digest = Sha256::new();
         let mut counts = [0; 3];
         let mut taps = Vec::with_capacity(16);
-        for y in 3..63 {
-            for x in 5..61 {
-                let Some(op) = map.skip_at(SkipPlane::Chroma420, x, y) else {
+        for y in top..top + map.crop.height / sh {
+            for x in left..left + map.crop.width / sw {
+                let Some(op) = map.skip_at(SkipPlane::Chroma, x, y) else {
                     continue;
                 };
                 assert_eq!(op.hpel_if_idx, None);
@@ -349,8 +397,8 @@ fn skip_420_reads_match_both_vtm_planes_inside_the_coded_crop() {
                 let prediction = op.predict(|tap| {
                     let (u, v) = tap.at;
                     let value = *reference
-                        .get(v.checked_sub(3)? as usize)?
-                        .get(u.checked_sub(5)? as usize)?;
+                        .get(v.checked_sub(top)? as usize)?
+                        .get(u.checked_sub(left)? as usize)?;
                     taps.push((tap, value));
                     Some(value)
                 });
@@ -359,13 +407,20 @@ fn skip_420_reads_match_both_vtm_planes_inside_the_coded_crop() {
                     continue;
                 };
                 assert_eq!(p.denominator, 32);
-                assert_eq!(p.value, output[y as usize - 3][x as usize - 5]);
+                assert_eq!(
+                    p.delta,
+                    [
+                        op.motion.dx_16 * 2 / sw as i32,
+                        op.motion.dy_16 * 2 / sh as i32
+                    ]
+                );
+                assert_eq!(p.value, output[(y - top) as usize][(x - left) as usize]);
                 counts[1] += 1;
                 counts[2] += taps.len();
                 digest.update(x.to_le_bytes());
                 digest.update(y.to_le_bytes());
-                digest.update(op.motion.dx_16.to_le_bytes());
-                digest.update(op.motion.dy_16.to_le_bytes());
+                digest.update(p.delta[0].to_le_bytes());
+                digest.update(p.delta[1].to_le_bytes());
                 digest.update(p.phase);
                 digest.update(p.interpolated.to_le_bytes());
                 digest.update(p.value.to_le_bytes());
@@ -378,34 +433,66 @@ fn skip_420_reads_match_both_vtm_planes_inside_the_coded_crop() {
                 }
             }
         }
-        assert_eq!(counts, [91, 1637, 24128]);
+        assert_eq!(counts, expected_counts);
         assert_eq!(format!("{:x}", digest.finalize()), expected);
     }
 }
 
 #[test]
-fn skip_420_chroma_only_weights_leave_unweighted_luma_available() {
-    // VTM 24.0 WeightedPredMethod=1, two 64x64 frames (400,412,708)
-    // then (400,476,620). A single Skip has offsets for both chromas.
-    let data = include_bytes!("../vtm-skip-420-weight.vvc");
-    let units = assemble(data);
-    let weights = units[1].slices()[0].controls.weights.as_ref().unwrap();
-    assert_eq!(weights.delta_luma_weight_l0, [None]);
-    assert_eq!(weights.delta_chroma_offset_l0, [Some([16, -22])]);
-    let pictures = alongside(data, BUDGET);
+fn skip_monochrome_has_no_placeholder_chroma_prediction() {
+    // VTM 24.0 lowdelay_P, two identical 64x64 10-bit pictures.
+    let pictures = alongside(include_bytes!("../vtm-skip-gray.vvc"), BUDGET);
     let map = pictures[1].block_map().unwrap();
-    assert_eq!(map.units().len(), 1);
-    assert_eq!(
-        map.skip_at(SkipPlane::Luma, 63, 63).unwrap().motion,
-        coded(0, 0, 0, 0)
-    );
-    assert!(map.skip_at(SkipPlane::Chroma420, 31, 31).is_none());
-    // The reconstructed first Cb is 413. The actual offset adds 64.
-    assert_eq!(pictures[0].rows(1).next().unwrap()[0], 413);
-    assert_eq!(
-        [0, 1, 2].map(|c| pictures[1].rows(c).next().unwrap()[0]),
-        [400, 477, 620]
-    );
+    assert!(map.skip_at(SkipPlane::Luma, 0, 0).is_some());
+    assert!(map.skip_at(SkipPlane::Chroma, 0, 0).is_none());
+}
+
+#[test]
+fn skip_chroma_only_weights_leave_unweighted_luma_available() {
+    // VTM 24.0 WeightedPredMethod=1, two 64x64 frames (100,103,177)
+    // then (100,119,155), scaled for 8/10/12 bits. A single Skip has
+    // offsets for both chromas. The 10-bit control reconstructs Cb=413.
+    for (data, position, first_cb, output) in [
+        (
+            include_bytes!("../vtm-skip-420-weight.vvc").as_slice(),
+            (31, 31),
+            413,
+            [400, 477, 620],
+        ),
+        (
+            include_bytes!("../vtm-skip-422-weight.vvc").as_slice(),
+            (31, 63),
+            103,
+            [100, 119, 155],
+        ),
+        (
+            include_bytes!("../vtm-skip-444-weight.vvc").as_slice(),
+            (63, 63),
+            1648,
+            [1600, 1904, 2480],
+        ),
+    ] {
+        let units = assemble(data);
+        let weights = units[1].slices()[0].controls.weights.as_ref().unwrap();
+        assert_eq!(weights.delta_luma_weight_l0, [None]);
+        assert_eq!(weights.delta_chroma_offset_l0, [Some([16, -22])]);
+        let pictures = alongside(data, BUDGET);
+        let map = pictures[1].block_map().unwrap();
+        assert_eq!(map.units().len(), 1);
+        assert_eq!(
+            map.skip_at(SkipPlane::Luma, 63, 63).unwrap().motion,
+            coded(0, 0, 0, 0)
+        );
+        assert!(
+            map.skip_at(SkipPlane::Chroma, position.0, position.1)
+                .is_none()
+        );
+        assert_eq!(pictures[0].rows(1).next().unwrap()[0], first_cb);
+        assert_eq!(
+            [0, 1, 2].map(|c| pictures[1].rows(c).next().unwrap()[0]),
+            output
+        );
+    }
 
     // Luma-only signalling instead dispatches both chroma planes to
     // high precision WP with a different reference window, even when
@@ -418,7 +505,7 @@ fn skip_420_chroma_only_weights_leave_unweighted_luma_available() {
     let pictures = alongside(data, BUDGET);
     let map = pictures[1].block_map().unwrap();
     assert!(map.at(63, 63).unwrap().skip);
-    assert!(map.skip_at(SkipPlane::Chroma420, 31, 31).is_none());
+    assert!(map.skip_at(SkipPlane::Chroma, 31, 31).is_none());
     assert!(pictures[0].rows(1).eq(pictures[1].rows(1)));
 }
 
@@ -472,7 +559,7 @@ fn skip_trace_excludes_shifted_windows_and_active_filters() {
             InterMotion::Translational([Some(_), None])
         ));
         assert!(map.skip_at(SkipPlane::Luma, 0, 0).is_none());
-        assert!(map.skip_at(SkipPlane::Chroma420, 0, 0).is_none());
+        assert!(map.skip_at(SkipPlane::Chroma, 0, 0).is_none());
         assert!(pictures[1].hash_checks().eq([HashCheck::Compared {
             method: HashMethod::Md5,
             y: true,
@@ -511,8 +598,8 @@ fn skip_trace_selects_weights_per_slot_inside_one_slice() {
             InterMotion::Translational([Some(coded(0, 1, 0, 0)), None])
         );
         assert!(map.skip_at(SkipPlane::Luma, 64, y).is_none());
-        assert!(map.skip_at(SkipPlane::Chroma420, 31, y / 2).is_some());
-        assert!(map.skip_at(SkipPlane::Chroma420, 32, y / 2).is_none());
+        assert!(map.skip_at(SkipPlane::Chroma, 31, y / 2).is_some());
+        assert!(map.skip_at(SkipPlane::Chroma, 32, y / 2).is_none());
     }
     assert_eq!(pictures[1].rows(0).nth(63).unwrap()[64], 859);
     assert_eq!(&pictures[2].rows(0).nth(63).unwrap()[63..65], &[633, 795]);
