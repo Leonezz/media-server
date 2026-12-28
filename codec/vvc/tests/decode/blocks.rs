@@ -1250,6 +1250,29 @@ fn wide_wpp_restores_first_ctu_contexts_and_excludes_above_right_motion() {
 }
 
 #[test]
+fn wide_wpp_amvp_recognizes_different_slots_for_one_picture() {
+    // VTM 24.0, MaxNumMergeCand=1, MMVD=0, TMVPMode=0. Setting
+    // abs_delta_poc_st[0][9][1] to zero gives POC 2 the active
+    // list [POC 1, POC 1]. VTM decoded the modified SPS with
+    // unchanged PH and slices to obtain the trace and hashes.
+    let pictures = check_rows(
+        include_bytes!("../vtm-rpr-wpp-amvp-alias.vvc"),
+        &[18],
+        "2d8ebc54fb1e420740d4215965b4c1c4e6d446a7c90c7ce6189cc6e9c0aeba63",
+        [
+            "fa2a0dda5e18d6e539d04edfc80b10969c6f5af1a21daf7f9b1c8e3bbacbfb7d",
+            "dc2c7bb0b22cb0a7dd1ddefbe36171adbb6e638e01fe4da2cdd2940db30f5013",
+            "a54ee3bce9b059dda68b3c63efe058680a1f161c7dd66a6f32439299b363e262",
+        ],
+    );
+    let p = &pictures[2];
+    assert_motion(p, (64, 63), 1, 1, [0, 128]); // B0
+    assert_motion(p, (63, 63), 0, 1, [0, 128]); // B1
+    assert!(!p.block_map().unwrap().at(0, 64).unwrap().merge);
+    assert_motion(p, (0, 64), 1, 1, [0, 64]);
+}
+
+#[test]
 fn unverified_wavefront_prediction_never_commits_to_the_dpb() {
     for (stream, index, reason) in [
         (
