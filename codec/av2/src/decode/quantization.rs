@@ -55,7 +55,9 @@ pub(super) fn deltas(frame: &Av2CodedFrame) -> Result<Option<[i16; 5]>, DecodeEr
     let Some(tools) = &info.tools else {
         return Ok(None);
     };
-    if !needs_projection(modes) {
+    let project = needs_projection(modes);
+    let ten_bit = seq.prefix.bit_depth_idc == Av2BitDepth::Ten;
+    if !project && !ten_bit {
         return Ok(None);
     }
     let q = info.quantization.ok_or(DecodeError::InconsistentPicture)?;
@@ -63,10 +65,18 @@ pub(super) fn deltas(frame: &Av2CodedFrame) -> Result<Option<[i16; 5]>, DecodeEr
     let segments = &tools.segments;
     let (min, max) = segments.qindex_bounds;
     const BACKEND_MAX: i16 = u8::MAX as i16;
-    if q.base_q_idx > BACKEND_MAX as u16 || max > BACKEND_MAX {
+    // §7.14.2 permits 10-bit indices through 303. rav2d's dq_lookup
+    // saturates at 255 even on the direct, unmodified bitstream path.
+    if q.base_q_idx > BACKEND_MAX as u16
+        || max > BACKEND_MAX
+        || (ten_bit && deltas.iter().any(|&d| max + d > BACKEND_MAX))
+    {
         return Err(DecodeError::Unsupported(
             "quantizer index above backend range",
         ));
+    }
+    if !project {
+        return Ok(None);
     }
     if segments.coded_lossless() {
         // qindex is zero throughout, so all non-positive deltas select
@@ -83,11 +93,7 @@ pub(super) fn deltas(frame: &Av2CodedFrame) -> Result<Option<[i16; 5]>, DecodeEr
             let [_, _, u, v] = filter.apply_deblocking_filter;
             (u && uac != 0) || (v && vac != 0)
         });
-        if seq.prefix.bit_depth_idc == Av2BitDepth::Ten
-            || (min, max) != (base, base)
-            || deltas.iter().any(|&d| d < 0)
-            || clips_filter
-        {
+        if ten_bit || (min, max) != (base, base) || deltas.iter().any(|&d| d < 0) || clips_filter {
             return Err(DecodeError::Unsupported("variable quantizer clipping"));
         }
     } else if deltas != [0; 5] {
@@ -99,11 +105,6 @@ pub(super) fn deltas(frame: &Av2CodedFrame) -> Result<Option<[i16; 5]>, DecodeEr
             // and filter. A nonzero qindex must never select Ac_Qlookup[0].
             for d in &mut deltas {
                 let target = (min + *d).max(i16::from(min != 0));
-                if seq.prefix.bit_depth_idc == Av2BitDepth::Ten && target > BACKEND_MAX {
-                    return Err(DecodeError::Unsupported(
-                        "quantizer index above backend range",
-                    ));
-                }
                 *d = target.min(BACKEND_MAX) - min;
             }
         } else if deltas

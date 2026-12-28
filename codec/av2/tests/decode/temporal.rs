@@ -495,6 +495,7 @@ fn projected_quantizers_match_avm_without_rewriting_the_assembled_stream() {
 const DISTINCT_Q: &[u8] = include_bytes!("../data/avm-q-distinct.obu");
 const SHARED_Q: &[u8] = include_bytes!("../data/avm-q-shared.obu");
 const MAX_Q: &[u8] = include_bytes!("../data/avm-q-max.obu");
+const DIRECT_Q: &[u8] = include_bytes!("../data/avm-q-direct.obu");
 const BLOCK_Q: &[u8] = include_bytes!("../data/avm-q-block.obu");
 
 // AVM 1.0.0 two-tile 128x16 ramps. Only the sequence offsets, frame
@@ -506,12 +507,15 @@ fn key_delta(base: u8, coded: [u8; 2]) -> Vec<u8> {
     bytes
 }
 
-fn quantizer_streams() -> [(Vec<u8>, &'static str); 10] {
+fn quantizer_streams() -> [(Vec<u8>, &'static str); 12] {
     // Both implicit and explicit filtered TIP outputs have a raw AC
     // delta of -5 and a sequence offset of +5, giving zero in §7.16.
     let mut explicit = SHARED_Q[..131].to_vec();
     explicit[19] |= 1;
     explicit.extend([1, 8, 8, 0x38, 0xe0, 0x4a, 0xa0, 0x73, 0x5b, 0xfe, 0xf8]);
+    let mut base_255 = MAX_Q.to_vec();
+    base_255[12] = 0x37; // zero sequence offset
+    base_255[19] = 0xe3; // base_q_idx = 255
     [
         (
             DISTINCT_Q.to_vec(),
@@ -544,6 +548,15 @@ fn quantizer_streams() -> [(Vec<u8>, &'static str); 10] {
             MAX_Q.to_vec(),
             "b9b7bf88ac1849f183940b6a286450ebbf702f392a9f8fd3f3927cdf49ac573f",
         ),
+        // No projection, both the base alone and a direct AC delta reach 255.
+        (
+            base_255,
+            "429af989fc99de127a00f249a32896b61e6047b6d0f1d1a5e9aa904b8b8c337a",
+        ),
+        (
+            DIRECT_Q.to_vec(),
+            "0b6f53e8b1265177e2afd60fa9d52e0cbbc053f8b72546f9c64c14d88a47ed9e",
+        ),
         // Per-block delta Q with +2 and no chroma deblocking.
         (
             BLOCK_Q.to_vec(),
@@ -561,8 +574,9 @@ fn quantizer_streams() -> [(Vec<u8>, &'static str); 10] {
     ]
 }
 
-fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 5] {
+fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 7] {
     const RANGE: &str = "effective quantizer delta outside signed field";
+    const INDEX: &str = "quantizer index above backend range";
     // Both references have raw zero deltas. The sequence's +5 remains
     // visible to the first filtered TIP and cannot be dropped.
     let mut filtered = SHARED_Q.to_vec();
@@ -570,14 +584,29 @@ fn unsupported_quantizers() -> [(Vec<u8>, usize, &'static str, &'static str); 5]
     filtered[121..123].copy_from_slice(&[0xc8, 0]);
     let mut above_max = MAX_Q.to_vec();
     above_max[12] = 0x3a; // 253 + 3 = 256
+    let mut direct = DIRECT_Q.to_vec();
+    direct[21] = 0x63; // frame AC delta +3 without any sequence offset
     let mut negative = BLOCK_Q.to_vec();
     negative[12..14].copy_from_slice(&[0x8c, 0x80]); // -5 may cross index 1
     [
         (
             above_max,
             0,
-            "quantizer index above backend range",
+            INDEX,
             "d6a2432bfe6760e5f08b584bb3b487c437cc2913038c3a330d3db8eb14f9ccc2",
+        ),
+        (
+            direct,
+            0,
+            INDEX,
+            "6d3ff2b2462d39fa48f509dd3ee135a3315fe5f73c806d32a7b6c559780b3a21",
+        ),
+        // Unmodified AVM --qp=210 --deltaq-mode=0, base_q_idx = 258.
+        (
+            include_bytes!("../data/avm-q-258.obu").to_vec(),
+            0,
+            INDEX,
+            "9409a75853a2f66e90b4dbd5da01dbdb3964dba04d779a401c95b50886531cfa",
         ),
         (
             negative,
