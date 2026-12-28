@@ -541,3 +541,52 @@ fn split_fields_require_native_weaving_and_have_no_second_display() {
         assert_eq!((pairs, continuations), (expected, expected));
     }
 }
+
+#[test]
+fn hevc_field_sequence_is_not_a_whole_hardware_surface() {
+    for bytes in [
+        include_bytes!("../../decode/tests/field-tff.mp4").as_slice(),
+        include_bytes!("../../decode/tests/field-bff.mp4").as_slice(),
+    ] {
+        let session = Inputs::from_bytes("fields.mp4", bytes.into(), None).unwrap();
+        let mut count = 0;
+        for frame in session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        {
+            let picture = session.picture_references(frame.id).unwrap();
+            assert!(picture.timing().unwrap().field_sequence);
+            assert!(Request::new(&session, frame.id).is_none());
+            count += 1;
+        }
+        assert_eq!(count, 12);
+    }
+}
+
+#[test]
+fn hevc_reference_only_picture_forces_native_replay_of_its_dependents() {
+    let s = Inputs::from_bytes(
+        "hidden.mp4",
+        include_bytes!("../../decode/tests/weighted-hidden.mp4")
+            .as_slice()
+            .into(),
+        None,
+    )
+    .unwrap();
+    assert!(
+        Request::new(&s, FrameId(1))
+            .unwrap()
+            .plan(None, &mut || false)
+            .is_some()
+    );
+    assert!(
+        s.picture_references(FrameId(2))
+            .unwrap()
+            .output_suppressed()
+    );
+    assert!(Request::new(&s, FrameId(2)).is_none());
+    // This surface API cannot express a submitted reference without output.
+    let trailing = Request::new(&s, FrameId(3)).unwrap();
+    assert!(trailing.plan(None, &mut || false).is_none());
+}

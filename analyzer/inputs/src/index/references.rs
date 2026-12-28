@@ -2,13 +2,14 @@
 //! order. Appended snapshots share completed pictures and fork each track's DPB.
 
 mod selections;
+mod timing;
 
 pub use super::parameters::{ParameterActivation, ParameterDeclaration, ParameterKind};
 use super::parameters::{ParameterChange, ParameterSnapshot, ParameterTimeline, VideoParameters};
 use crate::index::{BuiltinSession, parameters::ParameterQuery};
 use crate::{
-    AnalysisSession, ByteSource, CodecKind, FrameId, MediaFrame, SnapshotVec, SubUnit, SubUnitId,
-    SubUnitKind, TrackId,
+    AnalysisSession, ByteSource, CodecKind, FrameId, IndexedNal, MediaFrame, SnapshotVec, SubUnit,
+    SubUnitId, SubUnitKind, TrackId,
 };
 use crate::{
     DpbEntry, DpbMarking, DpbSlot, DpbTransition, Mmco, PictureDetails, PictureReferences,
@@ -16,7 +17,7 @@ use crate::{
 };
 use codec_h264::{nalu_type::NALUType, picture as avc};
 use codec_hevc::{
-    nalu::{HevcLayerId, HevcNaluHeader, HevcNaluType},
+    nalu::{HevcLayerId, HevcNaluType},
     picture as hevc,
 };
 use imbl::HashMap;
@@ -25,15 +26,41 @@ use selections::Selections;
 use std::sync::Arc;
 use yams_diagnostics::Diagnostic;
 
-fn hevc_header(source: &ByteSource, unit: &SubUnit) -> Option<HevcNaluHeader> {
-    let range = &unit.byte_range;
-    if range.len() < HevcNaluHeader::LEN || range.end > source.len() {
-        return None;
+/// A record-local view. Projected bytes are authoritative for reassembled
+/// NALs. Both prefix SEI and VCL use the same lookup.
+#[derive(Clone, Copy)]
+struct PictureInput<'a> {
+    frame: &'a MediaFrame,
+    units: &'a SnapshotVec<SubUnit>,
+    source: &'a ByteSource,
+    projected: Option<&'a [crate::SourceUnit]>,
+}
+
+impl<'a> PictureInput<'a> {
+    fn ordered(
+        self,
+        continuation: Option<&'a MediaFrame>,
+    ) -> impl Iterator<Item = Result<IndexedNal<'a>, crate::MissingNal>> {
+        crate::video::ordered_nals(
+            self.frame,
+            continuation,
+            self.units,
+            self.source,
+            self.projected,
+        )
     }
-    let bytes = source
-        .slice_bytes(range.start..range.start + HevcNaluHeader::LEN)
-        .ok()?;
-    HevcNaluHeader::from_bytes([bytes[0], bytes[1]]).ok()
+}
+
+impl crate::MissingNal {
+    pub(super) fn in_frame(self, frame: &MediaFrame) -> ReferenceError {
+        ReferenceError::at(
+            frame,
+            "references.read",
+            Some(self.0),
+            "Missing indexed NAL unit",
+            self,
+        )
+    }
 }
 
 fn marking(value: codec_h264::slice::RefMarking) -> RefMarking {
@@ -136,19 +163,27 @@ impl ReferenceIndex {
         }
         let mut slices = Vec::new();
         let mut sequence_end = false;
-        for unit in frame
-            .sub_units
-            .iter()
-            .chain(continuation.into_iter().flat_map(|next| &next.sub_units))
-            .filter_map(|id| units.get(id.0 as usize))
-        {
+        let input = PictureInput {
+            frame,
+            units,
+            source,
+            projected,
+        };
+        for entry in input.ordered(continuation) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.reject(frame, error.in_frame(frame));
+                    return;
+                }
+            };
+            let unit = entry.unit;
             let vcl = match unit.kind {
                 crate::units::AVC_DECODER_CONFIG | crate::units::HEVC_DECODER_CONFIG => {
                     // A publisher can repeat its sequence header between pictures.
                     // The tracker checks the SPS in use at the next slice and
                     // applies IDR/IRAP semantics there, including open-GOP CRA.
-                    let config =
-                        parameters.map(|p| p.at_frame(unit.frame_id, unit.byte_range.start));
+                    let config = parameters.map(|p| p.at_unit(unit));
                     if !matches!(
                         (self.tracks.get(&track), config),
                         (Some(Tracker::Avc(..)), Some(VideoParameters::Avc(_)))
@@ -173,14 +208,12 @@ impl ReferenceIndex {
                     let Ok(ty) = HevcNaluType::try_from_u8(nal_type) else {
                         continue;
                     };
+                    if !ty.is_vcl() && !matches!(ty, HevcNaluType::EosNut | HevcNaluType::EobNut) {
+                        continue;
+                    }
                     // Enhancement-layer slices and end markers do not advance
                     // the base-layer DPB. Leave malformed headers to the parser.
-                    let header = projected
-                        .and_then(|list| list.iter().find(|u| u.unit == Some(unit.id)))
-                        .and_then(|u| u.backing.source_bytes(source).ok())
-                        .filter(|bytes| bytes.len() >= HevcNaluHeader::LEN)
-                        .and_then(|bytes| HevcNaluHeader::from_bytes([bytes[0], bytes[1]]).ok())
-                        .or_else(|| hevc_header(source, unit));
+                    let header = entry.hevc_header();
                     if let Some(header) = header
                         && header.layer_id != HevcLayerId::BASE
                     {
@@ -192,7 +225,7 @@ impl ReferenceIndex {
                 _ => false,
             };
             if vcl {
-                slices.push(unit);
+                slices.push(entry);
             }
         }
         if !slices.is_empty() {
@@ -202,14 +235,7 @@ impl ReferenceIndex {
                 .or_insert_with(|| Tracker::new(&frame.codec));
             // The lazy iterator records exactly the headers that parsed.
             // Only the completed picture can promote them to actual users.
-            let picture = match tracker.push(
-                frame,
-                &slices,
-                source,
-                projected,
-                parameters,
-                &mut self.selections,
-            ) {
+            let picture = match tracker.push(input, &slices, parameters, &mut self.selections) {
                 Ok(picture) => picture,
                 Err(error) => {
                     self.reject(frame, error);
@@ -294,13 +320,12 @@ impl Tracker {
 
     fn push(
         &mut self,
-        frame: &MediaFrame,
-        units: &[&SubUnit],
-        source: &ByteSource,
-        projected: Option<&[crate::SourceUnit]>,
+        input: PictureInput<'_>,
+        units: &[IndexedNal<'_>],
         parameters: Option<&ParameterTimeline>,
         selections: &mut Selections,
     ) -> Result<PictureReferences, ReferenceError> {
+        let frame = input.frame;
         if matches!(self, Self::Hevc(..)) != (frame.codec == crate::codecs::HEVC) {
             *self = Self::new(&frame.codec);
         }
@@ -308,16 +333,11 @@ impl Tracker {
         // replace an earlier codec failure. A read failure ends the iterator;
         // discard any partial picture and its tracker before publishing it.
         let mut read_failure = None;
-        let data = units.iter().map_while(|unit| {
-            let entry =
-                projected.and_then(|list| list.iter().find(|entry| entry.unit == Some(unit.id)));
-            let before = entry.map_or(unit.byte_range.start, |entry| entry.before);
-            let snapshot = parameters.and_then(|timeline| timeline.snapshot(unit.frame_id, before));
+        let data = units.iter().map_while(|entry| {
+            let unit = entry.unit;
+            let snapshot = parameters.and_then(|timeline| timeline.snapshot_at_unit(unit));
             let params = snapshot.map_or(&VideoParameters::Missing, |s| &s.sets);
-            let loaded = match entry {
-                Some(entry) => entry.backing.source_bytes(source),
-                None => source.slice_bytes(unit.byte_range.clone()),
-            };
+            let loaded = entry.bytes();
             match loaded {
                 Ok(bytes) => Some((unit.id, snapshot, params, bytes)),
                 Err(error) => {
@@ -333,7 +353,7 @@ impl Tracker {
             }
         });
         let mut failed_slice = None;
-        let ids = units.iter().map(|unit| unit.id);
+        let ids = units.iter().map(|entry| entry.unit.id);
         match self {
             Self::Avc(tracker, previous) => {
                 use codec_h264::slice::SliceType;
@@ -486,6 +506,8 @@ impl Tracker {
                         pps_id: picture.pps_id,
                         decode_start: picture.decode_start.map(FrameId),
                         temporal_id: picture.temporal_id,
+                        output: picture.output,
+                        timing: input.timing(units[0].unit.id, picture.timing, picture.temporal_id),
                         skipped_rasl: picture.skipped_rasl,
                         rps,
                     },
@@ -676,7 +698,7 @@ impl DecoderParameters for AnalysisSession {
         ) {
             return None;
         }
-        match self.video_parameters(Some(unit.frame_id), unit.byte_range.start) {
+        match self.unit_parameters(unit) {
             VideoParameters::Hevc(sets) => Some(sets),
             _ => None,
         }
@@ -716,9 +738,13 @@ impl DecoderParameters for AnalysisSession {
         };
         self.hevc_decoder_parameters(id)
             .is_some_and(|p| p.single_layer_configuration)
+            // An enclosing fragment is not a complete hardware sample.
+            && crate::ingest::projected_units(self, frame).is_none()
             && frame.sub_units.iter().all(|&unit| {
                 self.sub_unit(unit)
-                    .and_then(|u| hevc_header(&self.source, u))
+                    .and_then(|unit| {
+                        IndexedNal::contiguous(unit,&self.source).hevc_header()
+                    })
                     .is_some_and(|h| h.layer_id == HevcLayerId::BASE)
             })
     }
@@ -900,6 +926,95 @@ mod tests {
             tag(66 + i as u8, &sample(0x17, units));
         }
         crate::Inputs::from_bytes("again.flv", bytes.into(), None).unwrap()
+    }
+
+    #[test]
+    fn projected_nal_identity_is_checked_before_committing_any_parameter_history() {
+        use crate::{ByteBacking, RecordContext, SourceUnit};
+        use tokio_util::bytes::Bytes;
+        let session = repeated_config(&[]);
+        let first = &session.frames[1];
+        let next = &session.frames[3];
+        let id = first.sub_units[0];
+        let slice = session.sub_unit(id).unwrap();
+        let project = |unit, bytes: &'static [u8], before| SourceUnit {
+            unit,
+            packet: None,
+            target: crate::targets::H264_NALU,
+            backing: ByteBacking::Decoded {
+                bytes: Bytes::from_static(bytes),
+            },
+            before,
+            after: before + bytes.len(),
+        };
+        let mut timeline = ParameterTimeline::default();
+        let observe =
+            |timeline: &mut ParameterTimeline, frame: &MediaFrame, units: &[SourceUnit]| {
+                timeline.observe_projected(
+                    RecordContext {
+                        format: crate::formats::RTSP,
+                        source: &session.source,
+                        frame,
+                        units: &session.sub_units,
+                        projected: Some(Ok(units)),
+                        sample: true,
+                        epoch: Some(1),
+                        description: None,
+                    },
+                    units,
+                )
+            };
+        let pps = SPS.len();
+        let prefix = pps + PPS.len();
+        let valid = [
+            project(None, SPS, 0),
+            project(None, PPS, pps),
+            project(Some(id), IDR, prefix),
+        ];
+        observe(&mut timeline, first, &valid).unwrap();
+        let active = |t: &ParameterTimeline| t.at_unit(slice).avc().decoder_ebsp(0).is_some();
+        assert!(active(&timeline));
+        for bad in [id, SubUnitId(session.sub_units.len() as u32)] {
+            let trial = [project(None, SPS, 0), project(Some(bad), PPS, pps)];
+            let error = observe(&mut timeline, next, &trial).unwrap_err();
+            assert_eq!(
+                yams_diagnostics::find_source::<crate::MissingNal>(&error)
+                    .unwrap()
+                    .0,
+                bad
+            );
+            assert!(timeline.changes_for(next.id).is_empty());
+            assert!(timeline.declarations(next.id).is_none());
+            assert!(active(&timeline));
+        }
+    }
+
+    #[test]
+    fn projected_picture_precedes_its_physical_continuation() {
+        let session = repeated_config(&[&[IDR]]);
+        let frame = &session.frames[1];
+        let next = &session.frames[4];
+        let projected = [crate::SourceUnit {
+            unit: Some(frame.sub_units[0]),
+            packet: None,
+            target: crate::targets::H264_NALU,
+            backing: crate::ByteBacking::Decoded {
+                bytes: tokio_util::bytes::Bytes::from_static(IDR),
+            },
+            before: 0,
+            after: IDR.len(),
+        }];
+        let input = PictureInput {
+            frame,
+            units: &session.sub_units,
+            source: &session.source,
+            projected: Some(&projected),
+        };
+        let ids: Vec<_> = input
+            .ordered(Some(next))
+            .map(|n| n.unwrap().unit.id)
+            .collect();
+        assert_eq!(ids, [frame.sub_units[0], next.sub_units[0]]);
     }
 
     #[test]

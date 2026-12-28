@@ -72,7 +72,7 @@ fn layout(
             kind if kind.is_vcl() => return None,
             _ => continue,
         }
-        let snapshot = parameters.snapshot(unit.frame_id, unit.byte_range.start)?;
+        let snapshot = parameters.snapshot_at_unit(unit)?;
         let sets = snapshot.sets.avc();
         if !sets.may_contain_fields() {
             return None;

@@ -2202,21 +2202,45 @@ fn picture_hash_must_follow_all_the_slices_and_report_its_own_location() {
     // Annex B closes the access unit at its suffix. Exercise an inconsistent
     // index by attributing the existing suffix to the following picture.
     let suffix = session.frames[ids[0].0 as usize].sub_units.pop().unwrap();
-    session.sub_units[suffix.0 as usize].frame_id = ids[1];
-    session.frames[ids[1].0 as usize].sub_units.push(suffix);
-    let mut cursor = analyzer_decode::playback().video();
-    let DecodeState::Ready(frame) = cursor.decode_frame(&session, ids[1]) else {
-        panic!("suffix placement must not suppress the preview");
-    };
-    let Some(PictureHashCheck::Invalid(reason)) = frame.picture_hash else {
-        panic!("expected an invalid binding, got {:?}", frame.picture_hash);
-    };
-    let unit = session.sub_unit(suffix).unwrap();
-    let report = suffix_diagnostic(&reason, unit);
-    assert_eq!(report.code(), "hevc.hash_order");
-    assert!(report.reason().unwrap().fields().iter().any(
-        |f| f.key == "suffix_start" && f.value == Value::Unsigned(unit.byte_range.start as u64)
-    ));
+    let tail = session.frames[ids[1].0 as usize].sub_units.len();
+    // Check NAL order alone, byte order alone, then both together.
+    for (id, slot) in [(ids[0], 0), (ids[1], tail), (ids[1], 0)] {
+        session.sub_units[suffix.0 as usize].frame_id = id;
+        let last = session
+            .picture_references(id)
+            .unwrap()
+            .slices
+            .last()
+            .unwrap()
+            .sub_unit_id;
+        session.frames[id.0 as usize].sub_units.insert(slot, suffix);
+        let mut cursor = analyzer_decode::playback().video();
+        let DecodeState::Ready(frame) = cursor.decode_frame(&session, id) else {
+            panic!("suffix placement must not suppress the preview");
+        };
+        let Some(PictureHashCheck::Invalid(reason)) = frame.picture_hash else {
+            panic!("expected an invalid binding, got {:?}", frame.picture_hash);
+        };
+        let unit = session.sub_unit(suffix).unwrap();
+        let report = suffix_diagnostic(&reason, unit);
+        assert_eq!(report.code(), "hevc.hash_order");
+        assert!(
+            report
+                .reason()
+                .unwrap()
+                .fields()
+                .iter()
+                .any(|f| f.key == "suffix_start"
+                    && f.value == Value::Unsigned(unit.byte_range.start as u64))
+        );
+        assert!(report.frames().iter().any(|context| {
+            context
+                .fields()
+                .iter()
+                .any(|f| f.key == "slice_id" && f.value == Value::Unsigned(last.0.into()))
+        }));
+        session.frames[id.0 as usize].sub_units.remove(slot);
+    }
 }
 
 #[test]
@@ -2866,4 +2890,283 @@ fn extended_precision_seeks_keep_native_samples_filter_windows_and_prediction_sc
         assert!(checked);
     }
     assert!(inter > 0);
+}
+
+// testsrc2=size=128x128:rate=12:duration=0.5, setfield=tff (or bff),separatefields.
+// libx265 fast, YUV420p, interlace=tff (or bff), bframes=2:b-adapt=0:scenecut=0:
+// open-gop=0:keyint=12:aud=1:hash=3:info=0:pools=none:frame-threads=1,
+// tag hvc1, -video_track_timescale 24000 -use_editlist 0.
+// FFprobe PTS = (POC + 2) * 1000 ticks, including the reorder delay.
+#[test]
+fn hevc_field_sequences_preserve_each_coded_picture_and_verify_its_own_hash() {
+    use analyzer_core::{
+        DisplayStructure, FieldAssociation,
+        FieldParity::{Bottom, Top},
+        SourceScan, TimingIndication,
+    };
+    use analyzer_playback::{PictureHashCheck, PictureHashMethod};
+    const ORDER: [i64; 12] = [0, 3, 2, 1, 6, 5, 4, 9, 8, 7, 11, 10];
+    for (data, first, second) in [
+        (include_bytes!("field-tff.mp4").as_slice(), Top, Bottom),
+        (include_bytes!("field-bff.mp4").as_slice(), Bottom, Top),
+    ] {
+        let session = analyzer_inputs::Inputs::from_bytes("fields.mp4", data.into(), None).unwrap();
+        let ids = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), ORDER.len());
+        let mut decoder = analyzer_decode::playback().video();
+        for i in (0..ids.len()).chain([3, 10, 1, 0]) {
+            let id = ids[i];
+            let poc = ORDER[i];
+            let reference = session
+                .picture_references(id)
+                .unwrap_or_else(|| panic!("missing {id:?}: {:?}", session.reference_error(id)));
+            assert_eq!(reference.poc, poc);
+            assert_eq!(
+                session.presentation_time_us(id),
+                Some((poc + 2) * 1_000_000 / 24)
+            );
+            let timing = reference.timing().unwrap();
+            let parity = if poc % 2 == 0 { first } else { second };
+            assert!(timing.field_sequence);
+            assert_eq!(
+                timing.structure(),
+                Some(DisplayStructure::Field {
+                    parity,
+                    association: FieldAssociation::Unspecified
+                })
+            );
+            let TimingIndication::Signalled(signal) = &timing.indication else {
+                panic!("missing timing {timing:?}")
+            };
+            assert_eq!(signal.scan, SourceScan::Interlaced);
+            assert!(!signal.duplicate);
+            let unit = session.sub_unit(signal.unit).unwrap();
+            assert_eq!(unit.frame_id, id);
+            assert_eq!(
+                (
+                    signal.span.start.to_wire_bits(),
+                    signal.span.end.to_wire_bits()
+                ),
+                (32, 39)
+            );
+            let raw = &data[unit.byte_range.clone()];
+            assert_eq!(
+                raw[signal.span.byte_range()],
+                [if parity == Top { 0x11 } else { 0x21 }]
+            );
+            let state = decoder.decode_frame(&session, id);
+            let DecodeState::Ready(frame) = state else {
+                panic!("field {id:?}: {state:?}")
+            };
+            assert_eq!((frame.width(), frame.height()), (128, 64));
+            assert_eq!(
+                frame.picture_hash,
+                Some(PictureHashCheck::Compared {
+                    method: PictureHashMethod::Checksum,
+                    y: true,
+                    chroma: Some([true, true])
+                })
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an independent ffmpeg HEVC decoder"]
+fn hevc_field_planes_match_ffmpeg_by_output_poc() {
+    for name in ["field-tff.mp4", "field-bff.mp4"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(name);
+        let reference = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-threads", "1", "-i"])
+            .arg(&path)
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(reference.status.success());
+        const SAMPLES: usize = 128 * 64 * 3 / 2;
+        assert_eq!(reference.stdout.len(), 12 * SAMPLES);
+        let session = analyzer_inputs::Inputs::open_file(path).unwrap();
+        let mut decoder = analyzer_decode::playback().video();
+        let mut seen = [false; 12];
+        for record in session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        {
+            let id = record.id;
+            let poc = usize::try_from(session.picture_references(id).unwrap().poc).unwrap();
+            assert!(!std::mem::replace(&mut seen[poc], true));
+            let (DecodeState::Ready(frame), _) = decoder.decode_for_scan(&session, id, || false)
+            else {
+                panic!("missing native field {id:?}");
+            };
+            let actual = Component::ALL
+                .into_iter()
+                .flat_map(|c| frame.planes.samples(c));
+            let expected = &reference.stdout[poc * SAMPLES..(poc + 1) * SAMPLES];
+            assert!(
+                actual.eq(expected.iter().copied().map(u16::from)),
+                "{name} POC {poc}"
+            );
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+}
+
+// The first IDR of field-tff.mp4, remuxed with hevc_mp4toannexb, -muxdelay
+// 0 -muxpreload 0 -f mpegts. Repacketize the 1411 PES bytes as 115, seven
+// times 184 and 8 bytes, padding adaptation fields and preserving PCR.
+// This splits the picture-timing NAL header, slice and checksum payload.
+#[test]
+fn hevc_ts_fragments_bind_timing_slice_inspection_and_hash_to_the_same_picture() {
+    use analyzer_core::{ByteBacking, DisplayStructure, FieldParity, TimingIndication};
+    let input = include_bytes!("field-fragments.ts");
+    let session =
+        analyzer_inputs::Inputs::from_bytes("sample.ts", input.as_slice().into(), None).unwrap();
+    let id = FrameId(1);
+    let picture = session.picture_references(id).unwrap();
+    let timing = picture.timing().unwrap();
+    assert!(matches!(
+        timing.structure(),
+        Some(DisplayStructure::Field {
+            parity: FieldParity::Top,
+            ..
+        })
+    ));
+    let TimingIndication::Signalled(info) = &timing.indication else {
+        panic!()
+    };
+    let prefix = analyzer_inputs::hevc_unit_backing(&session, id, info.unit).unwrap();
+    let ByteBacking::Reassembled {
+        bytes,
+        source_ranges,
+    } = &prefix
+    else {
+        panic!("{prefix:?}")
+    };
+    assert_eq!(source_ranges.len(), 2);
+    assert_eq!(source_ranges[0].len(), 1);
+    assert_eq!(bytes[info.span.byte_range()], [0x11]);
+    assert_eq!(prefix.local_byte(source_ranges[1].start + 3), Some(4));
+
+    let playback = analyzer_decode::playback();
+    let slice = picture.slices[0].sub_unit_id;
+    let inspect = playback.unit_inspector(&session, slice).unwrap();
+    let unit = session.sub_unit(slice).unwrap();
+    let view = inspect(&session, unit, None, &mut || false).unwrap();
+    assert!(view.error_message.is_none(), "{:?}", view.error_message);
+    assert!(view.tree.find_by_path("slice_segment_data").is_some());
+    assert!(view.backing.byte_len() < unit.byte_range.len());
+    assert!(
+        inspect(
+            &session,
+            unit,
+            Some(InspectFocus::Byte(view.backing.byte_len())),
+            &mut || false
+        )
+        .is_err()
+    );
+
+    let suffix = *session.frame(id).unwrap().sub_units.last().unwrap();
+    let ByteBacking::Reassembled { source_ranges, .. } =
+        analyzer_inputs::hevc_unit_backing(&session, id, suffix).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(source_ranges.len(), 2);
+    let decode = |s: &AnalysisSession| {
+        let DecodeState::Ready(frame) = playback.video().decode_frame(s, id) else {
+            panic!()
+        };
+        frame
+    };
+    let raw = decode(&session);
+    assert!(raw.picture_hash.as_ref().unwrap().is_verified());
+    let mut changed = input.to_vec();
+    changed[source_ranges[1].end - 2] ^= 1;
+    let broken = analyzer_inputs::Inputs::from_bytes("changed.ts", changed.into(), None).unwrap();
+    let also = decode(&broken);
+    assert_eq!(raw.planes, also.planes);
+    assert!(matches!(
+        also.picture_hash,
+        Some(analyzer_playback::PictureHashCheck::Compared {
+            y: true,
+            chroma: Some([true, false]),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn hidden_hevc_reference_never_consumes_a_warm_display_cursor() {
+    // weighted.h265 remuxed to hvc1, enabling output_flag_present_flag in
+    // the PPS and inserting pic_output_flag = [1,0,1] before the POC syntax.
+    // Unchanged CABAC data. FFmpeg emits pictures 0 and 2 bit-exactly.
+    let session = analyzer_inputs::Inputs::from_bytes(
+        "hidden.mp4",
+        include_bytes!("weighted-hidden.mp4").as_slice().into(),
+        None,
+    )
+    .unwrap();
+    let [first, hidden, last] = [1, 2, 3].map(FrameId);
+    assert!(
+        session
+            .picture_references(hidden)
+            .unwrap()
+            .output_suppressed()
+    );
+    assert!(
+        session
+            .picture_references(last)
+            .unwrap()
+            .slots()
+            .any(|slot| *slot == Some(hidden))
+    );
+    let mut cursor = analyzer_decode::playback().video();
+    assert!(matches!(
+        cursor.decode_frame(&session, first),
+        DecodeState::Ready(_)
+    ));
+    let DecodeState::Undecodable { missing_prereq, .. } = cursor.decode_frame(&session, hidden)
+    else {
+        panic!("reference without output must not produce a preview")
+    };
+    assert_eq!(missing_prereq.frame_id(), hidden);
+    assert_eq!(missing_prereq.stage(), "hevc.output");
+    let mut warm = 0;
+    let DecodeState::Ready(frame) = cursor.decode_cancellable(&session, last, || {
+        warm += 1;
+        false
+    }) else {
+        panic!("dependent must reconstruct its hidden reference")
+    };
+    let mut cold = 0;
+    let fresh = analyzer_decode::playback()
+        .video()
+        .decode_cancellable(&session, last, || {
+            cold += 1;
+            false
+        });
+    assert!(warm < cold, "warm={warm} cold={cold}");
+    assert_eq!(fresh.frame(), Some(&frame));
+    let (original, ids) = stream(WEIGHTED);
+    let reference = analyzer_decode::playback()
+        .video()
+        .decode_frame(&original, ids[2]);
+    assert_eq!(frame.planes, reference.frame().unwrap().planes);
 }
