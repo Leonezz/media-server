@@ -193,25 +193,21 @@ fn tile_entry_offsets_and_implicit_boundaries_must_match_real_termination() {
 }
 
 #[test]
-fn inter_row_wpp_and_cross_tile_filters_keep_the_native_dispatcher() {
-    // The two VVenC sequences also exercise CABAC EPBs. DecoderApp
-    // and FFmpeg agree on the native samples in presentation order
-    // (see vvenc_native_planes_match_ffmpeg_across_coding_tools).
-    for (bytes, inter) in [
-        (
-            include_bytes!("../vvenc-wpp.vvc").as_slice(),
-            "wavefront parallel processing",
-        ),
-        (
-            include_bytes!("../vvenc-tiles.vvc").as_slice(),
-            "tile or slice partitions",
-        ),
-    ] {
-        let pictures = alongside(bytes, 256 * 1024);
-        assert_eq!(pictures.len(), 3);
-        for pic in &pictures[1..] {
-            assert_eq!(pic.block_map(), Err(BlockMapError::Unsupported(inter)));
-        }
+fn wavefront_with_ibc_keeps_cu_evidence_and_cross_tile_filters_remain_native() {
+    // Both sequences exercise CABAC EPBs. DecoderApp and FFmpeg agree
+    // on the samples (vvenc_native_planes_match_ffmpeg_across_coding_tools).
+    let wpp = alongside(include_bytes!("../vvenc-wpp.vvc"), 512 * 1024);
+    assert_eq!(wpp.len(), 3);
+    for (pic, count) in wpp.iter().zip([581, 509, 512]) {
+        assert_eq!(pic.block_map().unwrap().units().len(), count);
+    }
+    let tiled = alongside(include_bytes!("../vvenc-tiles.vvc"), 512 * 1024);
+    assert_eq!(tiled.len(), 3);
+    for pic in tiled {
+        assert_eq!(
+            pic.block_map(),
+            Err(BlockMapError::Unsupported("tile or slice partitions"))
+        );
     }
 }
 

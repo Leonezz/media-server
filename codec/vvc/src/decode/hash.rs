@@ -45,12 +45,11 @@ pub(super) enum PictureHashes {
     Verified(Box<[HashCheck]>),
 }
 
-impl Picture {
+impl PictureHashes {
     // A complete matching DPH can prove a result whose chroma edge
     // flags are unavailable. A good method must not hide a second
     // failed comparison, component-count error or declaration conflict.
-    pub(super) fn verify_chroma(&mut self) -> Result<(), DecodeError> {
-        let checks: Box<[_]> = self.hash_checks().collect();
+    fn require_chroma(checks: Box<[HashCheck]>) -> Result<Self, DecodeError> {
         if checks.is_empty() {
             return Err(DecodeError::Unsupported(UNVERIFIED_BDPCM));
         }
@@ -69,7 +68,66 @@ impl Picture {
         if !verified {
             return Err(DecodeError::UnverifiedChroma(checks));
         }
-        self.hashes = PictureHashes::Verified(checks);
+        Ok(Self::Verified(checks))
+    }
+}
+
+#[test]
+fn proof_requires_at_least_one_complete_method_and_no_failed_method() {
+    let md5 = HashCheck::Compared {
+        method: HashMethod::Md5,
+        y: true,
+        chroma: Some([true, true]),
+    };
+    let unknown = HashCheck::Unsupported { hash_type: u8::MAX };
+    assert!(matches!(
+        PictureHashes::require_chroma(Box::new([])),
+        Err(DecodeError::Unsupported(UNVERIFIED_BDPCM))
+    ));
+    assert!(matches!(
+        PictureHashes::require_chroma(Box::new([unknown])),
+        Err(DecodeError::UnverifiedChroma(_))
+    ));
+    assert!(matches!(
+        PictureHashes::require_chroma(Box::new([md5, unknown])),
+        Ok(PictureHashes::Verified(checks)) if *checks == [md5, unknown]
+    ));
+    for invalid in [
+        HashCheck::Invalid(HashError::Components),
+        HashCheck::Invalid(HashError::Conflicting),
+        HashCheck::Compared {
+            method: HashMethod::Crc,
+            y: true,
+            chroma: None,
+        },
+        HashCheck::Compared {
+            method: HashMethod::Crc,
+            y: false,
+            chroma: Some([true, true]),
+        },
+        HashCheck::Compared {
+            method: HashMethod::Crc,
+            y: true,
+            chroma: Some([false, true]),
+        },
+        HashCheck::Compared {
+            method: HashMethod::Crc,
+            y: true,
+            chroma: Some([true, false]),
+        },
+    ] {
+        for checks in [[md5, invalid], [invalid, md5]] {
+            assert!(matches!(
+                PictureHashes::require_chroma(Box::new(checks)),
+                Err(DecodeError::UnverifiedChroma(actual)) if *actual == checks
+            ));
+        }
+    }
+}
+
+impl Picture {
+    pub(super) fn verify_chroma(&mut self) -> Result<(), DecodeError> {
+        self.hashes = PictureHashes::require_chroma(self.hash_checks().collect())?;
         Ok(())
     }
 

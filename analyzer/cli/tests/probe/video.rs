@@ -1365,12 +1365,24 @@ fn vvc_leaf_units_are_paged_and_spatial_motion_precedes_dmvr() {
     assert_eq!(intra["motion"], "not_inter");
     assert!(intra["l0"].is_null() && intra["l1"].is_null());
 
-    // CU QP deltas and IBC retain the native WPP dispatcher. Samples
+    let wpp = report(&[
+        "video",
+        "pixel",
+        "../../codec/vvc/tests/vvenc-wpp.vvc",
+        "--picture",
+        "0",
+        "--xy",
+        "0,0",
+    ]);
+    assert!(wpp["data"]["coding_unit"].is_object());
+    assert!(wpp["data"]["frame"]["block_error"].is_null());
+
+    // Cross-tile filters retain the native dispatcher. Samples
     // remain available even when no coding-unit map was collected.
     let fallback = report(&[
         "video",
         "pixel",
-        "../../codec/vvc/tests/vvenc-wpp.vvc",
+        "../../codec/vvc/tests/vvenc-tiles.vvc",
         "--picture",
         "0",
         "--xy",
@@ -1633,7 +1645,7 @@ fn vvc_used_references_follow_the_display_producer_and_visible_crop() {
     counts.sort_unstable();
     assert_eq!(counts, [1920, 2816]);
     for (file, picture) in [
-        ("../../codec/vvc/tests/vvenc-wpp.vvc", "0"),
+        ("../../codec/vvc/tests/vvenc-tiles.vvc", "0"),
         ("../../codec/vvc/tests/vtm-gdr-p.vvc", "0"),
         ("../../codec/vvc/tests/vtm-row-geo-b.vvc", "1"),
     ] {

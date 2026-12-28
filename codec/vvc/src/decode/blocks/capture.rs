@@ -441,8 +441,22 @@ impl Capture {
                         None
                     } else if wpp_edge {
                         let poc = rows.as_ref().ok_or(DecodeError::InconsistentPicture)?.poc;
-                        s.wavefront_input(walker, info, references, poc)?
-                            .map(Projection::translation)
+                        let corrected = s.wavefront_input(walker, info, references, poc)?;
+                        // §§8.5.1 and 8.5.6.1. Projecting a merge candidate
+                        // as explicit motion can change native refinement.
+                        if let Some((_, mv)) = &corrected
+                            && mv.pred_flag_l0
+                            && mv.pred_flag_l1
+                            && (self.bdof || self.dmvr)
+                            && !references
+                                .lists
+                                .iter()
+                                .flatten()
+                                .any(|r| r.active && r.scale.is_some_and(|s| s.constraints_active))
+                        {
+                            return Err(DecodeError::Unsupported("WPP bidirectional refinement"));
+                        }
+                        corrected.map(Projection::translation)
                     } else {
                         s.inter_input(walker, info, references)?
                     }

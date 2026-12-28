@@ -820,7 +820,7 @@ mod tests {
     fn vvc_unavailable_maps_do_not_prove_zero_usage() {
         for (data, i) in [
             (
-                include_bytes!("../../../codec/vvc/tests/vvenc-wpp.vvc").as_slice(),
+                include_bytes!("../../../codec/vvc/tests/vvenc-tiles.vvc").as_slice(),
                 0,
             ),
             (

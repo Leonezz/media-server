@@ -181,7 +181,7 @@ fn vvc_geometric_motion_and_missing_maps_leave_candidates_unmeasured() {
             8,
         ),
         (
-            include_bytes!("../../../../codec/vvc/tests/vvenc-wpp.vvc").as_slice(),
+            include_bytes!("../../../../codec/vvc/tests/vvenc-tiles.vvc").as_slice(),
             6,
         ),
     ] {

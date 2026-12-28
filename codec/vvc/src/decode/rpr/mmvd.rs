@@ -94,7 +94,10 @@ impl Sampler<'_> {
         match info.pred_mode {
             CuPredMode::Intra => return Ok(None),
             CuPredMode::Inter => {}
-            CuPredMode::Ibc | CuPredMode::Plt => {
+            // §8.6.2.2 uses A1, B1 and row-local block-vector history.
+            // IBC never consults the excluded above-right candidate B0.
+            CuPredMode::Ibc => return Ok(None),
+            CuPredMode::Plt => {
                 return Err(DecodeError::Unsupported("WPP prediction mode"));
             }
         }

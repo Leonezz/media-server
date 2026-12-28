@@ -503,12 +503,17 @@ fn multirow_syntax<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceH
     (wpp || slice_sao(au, slice)) && height > ctu && !single_row_tiles(config)
 }
 
+fn subset_layout(config: &VvcConfig) -> bool {
+    config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && row_tools_supported(config)
+        // Split chroma transform trees have a separate mode reader.
+        && (!tiled_transforms(config) || !chroma_bdpcm(config))
+}
+
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
-    config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        && row_tools_supported(config)
-        && (!tiled_transforms(config) || !chroma_bdpcm(config))
+    subset_layout(config)
         && inter_row_tools(config)
         && (multirow_syntax(au, slice) || tiled_transforms(config))
 }
@@ -529,12 +534,7 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
     let multirow = multirow_syntax(au, slice);
     let tiled = tiled_transforms(config);
     config.picture().tile_count() == 1
-        && (intra_row_sequence(config)
-            || (!wpp
-                && row_tools_supported(config)
-                && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-                // Split chroma transform trees have a separate mode reader.
-                && (!tiled || !chroma_bdpcm(config))))
+        && (intra_row_sequence(config) || ((intra || !wpp) && subset_layout(config)))
         && (intra
             || ((!wpp || (tiled && !multirow))
                 && inter_row_tools(config)
@@ -543,8 +543,8 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
 }
 
 // At native resolution the sampler verifies the §6.4.4 prediction
-// boundary, then retains the walker's samples. Select it only when
-// disabling the scaled-reference tools has no effect on this picture.
+// boundary and keeps native motion refinement. A change to a
+// bidirectional predictor is checked at the CU before reconstruction.
 fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
@@ -555,10 +555,9 @@ fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
             .sample_format
             .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
         && walker_sequence(config).is_ok()
-        && intra_row_sequence(config)
+        && subset_layout(config)
         && multirow_syntax(au, slice)
         && native_inter_tools(au)
-        && bdof_and_dmvr_disabled(au)
 }
 
 fn native_inter_tools<S>(au: &CodedPicture<'_, S>) -> bool {
