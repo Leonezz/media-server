@@ -23,7 +23,7 @@ use oxideav_h266::{
     sao_syntax::{SaoCtxs, SaoSyntaxConfig, decode_sao_ctb},
 };
 
-use super::{DecodeError, Leaves, QpSubdivisions, Result, backend, tiles::Subsets};
+use super::{DecodeError, Leaves, QpSubdivisions, Rect, Result, backend, tiles::Subsets};
 
 // Keep only this CTU and the previous CTU row's bottom edge. The first
 // row and column are availability sentinels at a slice or tile edge.
@@ -138,6 +138,35 @@ struct Contexts {
     leaf: LeafCuCtxs,
 }
 
+enum AlfGrid<'s> {
+    Picture(AlfPicture),
+    Tile {
+        picture: &'s mut AlfPicture,
+        x: u32,
+        y: u32,
+    },
+}
+
+impl<'s> AlfGrid<'s> {
+    fn new(layout: CtuLayout, tile: Option<(&'s mut AlfPicture, Rect)>) -> Result<Self> {
+        let cols = layout.pic_width_in_ctbs_y;
+        let rows = layout.pic_height_in_ctbs_y;
+        let Some((picture, rect)) = tile else {
+            return Ok(Self::Picture(AlfPicture::empty(cols, rows)));
+        };
+        let size = layout.ctb_size_y;
+        let (x, y) = (rect.x / size, rect.y / size);
+        if !rect.x.is_multiple_of(size)
+            || !rect.y.is_multiple_of(size)
+            || x + cols > picture.pic_width_in_ctbs_y
+            || y + rows > picture.pic_height_in_ctbs_y
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        Ok(Self::Tile { picture, x, y })
+    }
+}
+
 pub(super) struct Reader<'a, 's> {
     data: &'s mut Subsets<'a>,
     arith: ArithDecoder<'a>,
@@ -145,7 +174,7 @@ pub(super) struct Reader<'a, 's> {
     size: u32,
     row: u32,
     sao: SaoPicture,
-    alf: Option<(AlfSyntaxConfig, AlfPicture)>,
+    alf: Option<(AlfSyntaxConfig, AlfGrid<'s>)>,
     cfg: SaoSyntaxConfig,
     ctx: Contexts,
     sync: Option<Box<Contexts>>,
@@ -162,6 +191,7 @@ impl<'a, 's> Reader<'a, 's> {
         layout: CtuLayout,
         data: &'s mut Subsets<'a>,
         alf: Option<AlfSyntaxConfig>,
+        tile_alf: Option<(&'s mut AlfPicture, Rect)>,
         qp_subdiv: QpSubdivisions,
     ) -> Result<Self> {
         if !matches!(layout.ctb_size_y, 32 | 64 | 128) {
@@ -195,12 +225,9 @@ impl<'a, 's> Reader<'a, 's> {
             wpp: sps.sps_entropy_coding_sync_enabled_flag,
             sao: SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y),
             cfg,
-            alf: alf.map(|cfg| {
-                (
-                    cfg,
-                    AlfPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y),
-                )
-            }),
+            alf: alf
+                .map(|cfg| AlfGrid::new(layout, tile_alf).map(|grid| (cfg, grid)))
+                .transpose()?,
             ctx: Contexts {
                 alf: alf.map(|_| AlfCtxs::init(qp)),
                 sao: SaoCtxs::init(qp),
@@ -268,9 +295,13 @@ impl<'a, 's> Reader<'a, 's> {
         .map_err(backend)?;
         self.sao.set(ctu.x_ctb, ctu.y_ctb, params);
         // §7.3.11.2. The ALF decisions precede both coding trees.
-        // Only the contexts synchronize. Left and upper availability
-        // refer to the picture's actual single-slice, single-tile grid.
-        if let Some((cfg, picture)) = &mut self.alf {
+        // CABAC availability is tile-local even when filtering across
+        // tiles. Store each decision at its final picture coordinates.
+        if let Some((cfg, grid)) = &mut self.alf {
+            let (picture, x, y) = match grid {
+                AlfGrid::Picture(p) => (p, 0, 0),
+                AlfGrid::Tile { picture, x, y } => (&mut **picture, *x, *y),
+            };
             decode_alf_ctu(
                 &mut self.arith,
                 self.ctx
@@ -279,8 +310,8 @@ impl<'a, 's> Reader<'a, 's> {
                     .ok_or(DecodeError::InconsistentPicture)?,
                 cfg,
                 picture,
-                ctu.x_ctb,
-                ctu.y_ctb,
+                x + ctu.x_ctb,
+                y + ctu.y_ctb,
                 AlfNeighbours {
                     left_avail: ctu.x_ctb != 0,
                     up_avail: ctu.y_ctb != 0,
@@ -347,7 +378,7 @@ impl<'a, 's> Reader<'a, 's> {
             "end_of_tile_one_bit"
         };
         let consumed = self.terminate(end)?;
-        if let Some((_, picture)) = self.alf.take() {
+        if let Some((_, AlfGrid::Picture(picture))) = self.alf.take() {
             walker.set_alf_picture(picture).map_err(backend)?;
         }
         Ok((consumed, &self.sao))

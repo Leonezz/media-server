@@ -7,7 +7,7 @@ mod tiles;
 use std::sync::Arc;
 
 use oxideav_h266::{
-    alf::AlfApsBinding,
+    alf::{AlfApsBinding, AlfPicture},
     alf_syntax::AlfSyntaxConfig,
     aps::{AdaptationParameterSet, AlfApsData, parse_aps},
     ctu::{CtuCu, CtuLayout, CtuPos, CtuWalker},
@@ -377,6 +377,11 @@ impl Recovery {
                 .then(|| alf_aps(&aps, first.sh_alf_cc_cr_aps_id))
                 .transpose()?,
         };
+        // A single rectangular slice shares one complete ALF grid. The
+        // tile walkers retain empty grids, so their local DBF/SAO pass
+        // never applies ALF to the scratch picture.
+        let mut tiled_alf = (tiled && subsets && first.sh_alf_enabled_flag)
+            .then(|| AlfPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y));
         let mut frame = surface.allocate(0);
         let retain = !au.picture_header().prefix.ph_non_ref_pic_flag;
         let mut temporal = None;
@@ -438,6 +443,7 @@ impl Recovery {
                         layout,
                         tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,
                         alf,
+                        tiled_alf.as_mut().zip(placement.map(|(_, rect)| rect)),
                         qp_subdiv,
                     )?)),
                 };
@@ -525,6 +531,16 @@ impl Recovery {
             check
         };
         let blocks = capture.finish(&walker, &mut frame)?;
+        if let Some(picture) = tiled_alf {
+            region::filter_alf(
+                &mut frame,
+                &picture,
+                &walker,
+                &filters,
+                &scan,
+                deblocking::independent(au),
+            );
+        }
         let decoded = Reconstruction {
             poc: batch.poc,
             chroma_format_idc: surface.chroma as u8,

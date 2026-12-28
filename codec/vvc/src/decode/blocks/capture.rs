@@ -107,7 +107,7 @@ fn check_traversal<T>(
     if !local && (au.slices().len() != 1 || config.picture().tile_count() != 1) {
         return Err(BlockMapError::Unsupported("tile or slice partitions"));
     }
-    if sh.sh_alf_enabled_flag && !rows.reads_alf(config) {
+    if sh.sh_alf_enabled_flag && !rows.reads_alf() {
         return Err(BlockMapError::Unsupported("ALF CTU syntax"));
     }
     if !local {

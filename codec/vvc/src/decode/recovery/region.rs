@@ -2,7 +2,11 @@
 //! inter prediction in full-picture coordinates. Only the reconstructed
 //! region of each slice and its refined temporal motion leave its walker.
 use oxideav_h266::{
-    ctu::CtuLayout, inter::MotionField, reconstruct::PictureBuffer, tile_scan::TileScan,
+    alf::{AlfApsBinding, AlfConfig, AlfPicture, apply_alf_clipped},
+    ctu::{CtuLayout, CtuWalker},
+    inter::MotionField,
+    reconstruct::PictureBuffer,
+    tile_scan::TileScan,
 };
 
 use super::{DecodeError, Rect, Result, SliceType, StatefulSliceHeader};
@@ -11,6 +15,50 @@ use crate::{
     access::CodedPicture,
     decode::{self, FilterPlan, deblocking},
 };
+
+// §8.8.5.1. Apply the selected filters once after the entire deblocked
+// picture has passed through SAO. The ALF primitive retains that input
+// Y plane for CC-ALF, which updates the filtered Cb and Cr planes.
+pub(super) fn filter_alf(
+    frame: &mut PictureBuffer,
+    picture: &AlfPicture,
+    walker: &CtuWalker<'_, '_>,
+    filters: &AlfApsBinding<'_>,
+    scan: &TileScan,
+    independent: bool,
+) {
+    let layout = walker.layout();
+    let bounds = independent.then(|| {
+        // §§8.8.5.5–6. The final tile may contain a partial CTU.
+        let positions = |axis: &[u32], length| {
+            axis.iter()
+                .map(|&v| (v * layout.ctb_size_y).min(length))
+                .collect::<Vec<_>>()
+        };
+        (
+            positions(&scan.tile_col_bd_val, layout.pic_width_luma),
+            positions(&scan.tile_row_bd_val, layout.pic_height_luma),
+        )
+    });
+    let sh = walker.slice_header();
+    let cfg = AlfConfig {
+        alf_enabled: sh.sh_alf_enabled_flag,
+        cb_enabled: sh.sh_alf_cb_enabled_flag,
+        cr_enabled: sh.sh_alf_cr_enabled_flag,
+        cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
+        cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
+        bit_depth: walker.sps().bit_depth_y(),
+        ctb_log2_size_y: layout.ctb_log2_size_y,
+        chroma_format_idc: u32::from(walker.sps().sps_chroma_format_idc),
+    };
+    apply_alf_clipped(
+        frame,
+        picture,
+        &cfg,
+        filters,
+        bounds.as_ref().map(|(c, r)| (c.as_slice(), r.as_slice())),
+    );
+}
 
 pub(super) struct Local {
     pub rect: Rect,
@@ -57,7 +105,7 @@ pub(super) fn local_views<T>(
             (!subsets
                 && sh.sh_slice_type == SliceType::I
                 && seq.sps_qtbtt_dual_tree_intra_flag == Some(true))
-                || sh.sh_alf_enabled_flag
+                || (!subsets && sh.sh_alf_enabled_flag)
                 || sh.sh_lmcs_used_flag
         })
         || decode::check_buffers(config, sampling.shifts(), FilterPlan::Separate).is_err()

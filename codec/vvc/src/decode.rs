@@ -224,10 +224,9 @@ enum RowSyntax {
 }
 
 impl RowSyntax {
-    // Only the full picture reader retains an ALF decision for every
-    // CTU until the post-SAO pass. Tile-local grids are not composited.
-    fn reads_alf(self, config: &VvcConfig) -> bool {
-        self == Self::Subsets && config.picture().tile_count() == 1
+    // The subset reader retains all CTU decisions until the post-SAO pass.
+    fn reads_alf(self) -> bool {
+        self == Self::Subsets
     }
 }
 
@@ -797,7 +796,7 @@ fn check_inter_traversal<S>(
     check_rows(au, sao, rows)?;
     if walker_sequence(config).is_err()
         || slice.slice_type() == crate::access::VvcSliceType::I
-        || (slice_alf(au, slice) && !rows.reads_alf(config))
+        || (slice_alf(au, slice) && !rows.reads_alf())
     {
         return Err(DecodeError::Unsupported(reason));
     }
@@ -824,7 +823,6 @@ fn tiled_intra<S>(au: &CodedPicture<'_, S>) -> bool {
         && tiled_transforms(config)
         && intra_row_sequence(config)
         && seq.sps_act_enabled_flag != Some(true)
-        && !slice_alf(au, slice)
         && supports_tile_filters(au)
 }
 

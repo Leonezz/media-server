@@ -1318,6 +1318,8 @@ const PH_CC_I: &[u8] = include_bytes!("../vtm-ph-ccalf-i.vvc");
 // The 144x144 and 304x288 pictures use chroma CCLM and leave a partial
 // CTU in the bottom right tile. The 192x160 pair omits entry offsets.
 const TILE_I_QP: &[u8] = include_bytes!("../vtm-tb32-tile-qp.vvc");
+const TILE_ALF_FIXED: &[u8] = include_bytes!("../vtm-tile-alf-fixed.vvc");
+const TILE_CC_PH: &[u8] = include_bytes!("../vtm-tile-ccalf-ph.vvc");
 const TILE_I_IMPLICIT: &str = "b91b82cf14b62481f311831d16d75fc6cab103f7394371f5dc4755c3668d1431";
 
 #[test]
@@ -1408,6 +1410,30 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             "f37e31325fef5183117b8fd562eafb4915ce70a1acf23b16fc1e1ab58df1b5d9",
         ),
         (
+            TILE_ALF_FIXED,
+            64,
+            &[513, 243, 545][..],
+            243,
+            "21bb771b43485693e833b2782e48545a8e6626702b4aa60a4cb3d2769235678e",
+            "6827b4cfdbff840db4bd32df3a8293b6d12ff832fd0128f7183f9f5ba1bd47aa",
+        ),
+        (
+            TILE_CC_PH,
+            64,
+            &[1070, 1062, 1028][..],
+            841,
+            "21214cee7bc6bf8b29f223438d682515c68f5797f956d0e48c86d5b1986f6794",
+            "115ea0261f63a3ea138216863fcc042a5dceca052b97f5c2a37e9ef6a52e5a47",
+        ),
+        (
+            include_bytes!("../vtm-tile-alf-128.vvc").as_slice(),
+            128,
+            &[220, 117, 33, 27, 44][..],
+            94,
+            "6438f7c3f81963f07134ddb8d400a5a9e77b458d460792bcebda591791e84354",
+            "abf4a7ded5da175006e570efd61d7a1fd872425d1331da623b7337967b85adf8",
+        ),
+        (
             TILE_I_QP,
             64,
             &[133, 26, 13, 9, 20][..],
@@ -1484,6 +1510,85 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             same_picture(expected, &limited);
             same_picture(expected, &hidden);
         }
+    }
+}
+
+#[test]
+fn tile_alf_clips_both_sides_of_each_boundary_without_dbf_or_sao() {
+    // VTM 24.0 checkerboards with chroma from luma differences.
+    // The first stream uses two tile columns, the second a 2x2 grid.
+    // With DBF and SAO off the control isolates ALF and CC-ALF.
+    for (stream, expected, hash) in [
+        (
+            TILE_ALF_FIXED,
+            [[123, 0, 0], [200, 0, 0], [65, 0, 0], [110, 0, 0]],
+            "f9ba24842197e6eddbaa11c0dbff80e0e4d47a370526fcebf97ff1230763ce8e",
+        ),
+        (
+            TILE_CC_PH,
+            [[136, 78, 56], [307, 69, 64], [239, 101, 80], [394, 86, 87]],
+            "67b2705b020b16e207126415e0e68bacca526e4c48dfe31263f62aa39612c241",
+        ),
+    ] {
+        let first = &assemble(stream)[0];
+        assert!(!first.config().sequence().sps_sao_enabled_flag);
+        assert_eq!(
+            first.config().picture().pps_deblocking_filter_disabled_flag,
+            Some(true)
+        );
+        if stream == TILE_ALF_FIXED {
+            let sh = &first.slices()[0];
+            assert_eq!(sh.sh_alf_enabled_flag, Some(true));
+            assert!(sh.sh_alf_aps_id_luma.is_empty());
+            assert!(first.config().aps().is_empty());
+        } else {
+            let ph = first.picture_header();
+            assert_eq!(ph.ph_alf_aps_id_luma, [7]);
+            assert_eq!(ph.ph_alf_aps_id_chroma, Some(7));
+            assert_eq!(
+                (ph.ph_alf_cc_cb_aps_id, ph.ph_alf_cc_cr_aps_id),
+                (Some(7), Some(7))
+            );
+            let stripped = first
+                .units()
+                .iter()
+                .filter(|(nal, _)| nal.header().nal_unit_type != VvcNaluType::PrefixApsNut)
+                .map(|(nal, _)| nal.clone())
+                .collect();
+            assert!(matches!(
+                VvcAccessUnit::try_new(None, stripped),
+                Err(codec_vvc::VvcCodecError::MissingParameterSet {
+                    kind: "ALF APS",
+                    id: 7
+                })
+            ));
+        }
+        let mut isolated = stream.to_vec();
+        isolated[127] ^= 0x08;
+        let control = &without_suffix_sei_from(&isolated, 0)[0];
+        let grid = control.config().picture().grid.as_ref().unwrap();
+        assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
+        let decode = |frame| {
+            Decoder::with_block_maps(BUDGET)
+                .decode(frame)
+                .unwrap()
+                .unwrap()
+        };
+        let filtered = decode(first);
+        let local = decode(control);
+        assert_eq!(filtered.block_map(), local.block_map());
+        assert_eq!(native_sha256(&local), hash);
+        // Count the differences in raster CTU order. Include both
+        // components on every side of the horizontal and vertical edges.
+        let mut changes = [[0; 3]; 4];
+        for (plane, size) in [64, 32, 32].into_iter().enumerate() {
+            for (y, (a, b)) in filtered.rows(plane).zip(local.rows(plane)).enumerate() {
+                for (x, (p, q)) in a.iter().zip(b).enumerate() {
+                    changes[2 * (y / size) + x / size][plane] += usize::from(p != q);
+                }
+            }
+        }
+        assert_eq!(changes, expected);
     }
 }
 
@@ -1606,20 +1711,35 @@ fn dual_intra_tiles_filter_both_trees_before_the_next_reference() {
         frames[0].config().sequence().sps_qtbtt_dual_tree_intra_flag,
         Some(true)
     );
-    // DecoderApp control with cross-tile filtering off. Only the
-    // larger pictures have tiles. Smaller pictures inherit the change
-    // through the two prediction lists, even on a map-free replay.
+    check_tiled_references(
+        stream,
+        &pictures,
+        168,
+        [
+            [2241, 930, 930],
+            [751, 308, 308],
+            [3395, 1233, 1233],
+            [938, 302, 302],
+        ],
+    );
+    check_intra_row_tail(stream, 446, [5, 242, 0], [pixels[1], pixels[2], pixels[3]]);
+}
+
+// DecoderApp control with cross-tile filtering off. Only the larger
+// pictures have tiles. Smaller pictures inherit the change through
+// the prediction lists, even on a map-free replay.
+fn check_tiled_references(
+    stream: &[u8],
+    pictures: &[Picture],
+    flag: usize,
+    changes: [[usize; 3]; 4],
+) {
+    let frames = assemble(stream);
     let mut isolated = stream.to_vec();
-    isolated[168] ^= 0x80;
+    isolated[flag] ^= 0x80;
     let alternate = without_suffix_sei_from(&isolated, 0);
     let mut control = Decoder::default();
     let mut replay = Decoder::with_block_maps(BUDGET);
-    let changes = [
-        [2241, 930, 930],
-        [751, 308, 308],
-        [3395, 1233, 1233],
-        [938, 302, 302],
-    ];
     for (i, frame) in frames.iter().enumerate() {
         if i % 2 == 0 {
             let grid = alternate[i].config().picture().grid.as_ref().unwrap();
@@ -1638,7 +1758,66 @@ fn dual_intra_tiles_filter_both_trees_before_the_next_reference() {
         };
         same_picture(&pictures[i], &replayed);
     }
-    check_intra_row_tail(stream, 446, [5, 242, 0], [pixels[1], pixels[2], pixels[3]]);
+}
+
+const TILE_CC_P: &[u8] = include_bytes!("../vtm-rpr-tile-ccalf-p.vvc");
+const TILE_CC_B: &[u8] = include_bytes!("../vtm-rpr-tile-ccalf-b.vvc");
+
+#[test]
+fn tile_ccalf_uses_the_selected_aps_before_resampling_for_p_and_b_slices() {
+    // VTM 24.0, 144x144 P and 192x192 B with alternating half-sized
+    // pictures. CC-ALF uses post-SAO Y even with chroma ALF off.
+    for (stream, intra, inter, pixels, flag, changes) in [
+        (
+            TILE_CC_P,
+            "48d081197897168f5e083ea64efaeb31987d3161753f9e7a1d28f7a78c8a9ec2",
+            "ae3b8fce58edf9d1d65a62b5af0711ee2805f3c158a69ced69e793f1408b4a40",
+            [
+                "3914a051e1de149b422a8fa2284c408803208aabeb248b8245a8a628cfdeb253",
+                "d4444365dd789be53ecfe85bea34c6e81f8e9d0ed18db12e6c74715cb4b7fbc7",
+                "42fb110fa4d9429b4c0d90683d01a5acbd886e2a88a5bf10b9c4bd0e7910e501",
+                "6a60c499801c3dfcd6bf5aa0b6a24ba1553bc80203e606edbdd818dc3cd4dc01",
+            ],
+            126,
+            [
+                [1503, 49, 72],
+                [598, 9, 12],
+                [3825, 44, 206],
+                [1046, 11, 47],
+            ],
+        ),
+        (
+            TILE_CC_B,
+            "44243eaff445baf7218be57cf397d879ebaaad2868b2d36124c1ce9acd11e7b4",
+            "5bd35d8d9c4457c8700ad00544f5e99a8038c4a1ed2429839bc03da050245bb9",
+            [
+                "87274104f7bd5dd517e5b62a69be17dfb8dabd6b9b8d5aba146e581ee6241d70",
+                "7ffdbd90bc0271776ab23b4f4857aa8cc936c851809f8e19fab507c1c14cd0d4",
+                "5a5c2da695580ab063166d924a40e3e5535a2c8c3ce58e813570359d641d4a4f",
+                "575044c9f90f8704c8b0524953fda874777787a9f924fc2133bcadc903220a9c",
+            ],
+            167,
+            [
+                [2092, 56, 97],
+                [885, 11, 24],
+                [5976, 55, 345],
+                [1675, 18, 55],
+            ],
+        ),
+    ] {
+        let pictures = check_rows(stream, &[], inter, pixels);
+        assert_eq!(trace_digest(&pictures[..1], true), intra);
+        let frames = assemble(stream);
+        let sh = |i: usize| &frames[i].slices()[0];
+        assert_eq!(sh(0).sh_alf_aps_id_luma, [7]);
+        assert_eq!(sh(1).sh_alf_aps_id_luma, [7]);
+        assert_eq!(sh(2).sh_alf_aps_id_luma, [6]);
+        assert_eq!(sh(2).sh_alf_aps_id_chroma, None);
+        assert_eq!(sh(2).sh_alf_cc_cr_aps_id, Some(6));
+        assert_eq!(sh(3).sh_alf_enabled_flag, Some(false));
+        assert_motion(&pictures[3], (0, 0), 0, 2, [16, 0]);
+        check_tiled_references(stream, &pictures, flag, changes);
+    }
 }
 
 #[test]
@@ -1805,6 +1984,38 @@ fn check_intra_row_tail<const N: usize>(
 // both axes. POC 2 has only the filtered POC 1 in its active lists.
 const RPR_CC_P: &[u8] = include_bytes!("../vtm-rpr-wpp-ccalf-p.vvc");
 const RPR_CC_B: &[u8] = include_bytes!("../vtm-rpr-wpp-ccalf-b.vvc");
+
+#[test]
+fn resampled_wpp_rows_use_fixed_filters_then_both_cross_component_aps() {
+    // VTM 24.0, 144x144 → 72x72 → 144x144. The first P picture
+    // selects fixed filters. POC 2 uses three tile columns and CC-ALF.
+    let stream = include_bytes!("../vtm-rpr-wpp-alf-tiles.vvc");
+    let pictures = check_rows(
+        stream,
+        &[158],
+        "4a01448e54025b053edd69b9326a453f37275e3898b1268a4b47aabf189fe7f3",
+        [
+            "26bde4679a3c81b8f20025ec7024985447089f67cb2730dcfbee2ea274d0f519",
+            "8d54d42418feee25e57afc9cdf970908129506f01a507e76b687f66d87f1c8f8",
+            "3249c9344f732d4ae483106c8b6121eb6f1369d6e764629ce8f23ced3f257093",
+        ],
+    );
+    let frames = assemble(stream);
+    let fixed = &frames[1].slices()[0];
+    assert_eq!(fixed.sh_alf_enabled_flag, Some(true));
+    assert!(fixed.sh_alf_aps_id_luma.is_empty());
+    let sh = &frames[2].slices()[0];
+    assert_eq!(
+        (sh.sh_alf_cc_cb_aps_id, sh.sh_alf_cc_cr_aps_id),
+        (Some(7), Some(7))
+    );
+    assert_eq!(
+        sh.controls.sh_entry_point_offset_minus1,
+        [407, 389, 102, 442, 420, 101, 111, 87]
+    );
+    let last = replay_last_with_map(&frames, &pictures);
+    assert_motion(&last, (0, 0), 0, 1, [32, 0]);
+}
 
 #[test]
 fn resampled_rows_keep_alf_and_cross_component_filters_in_the_reference_picture() {
@@ -3779,6 +3990,10 @@ fn incomplete_resampled_tiles_cannot_enter_the_next_picture() {
     for (stream, byte, subset, start, row) in [
         (RPR_INTRA_COLS, 1697, 7, 861, 1),
         (RPR_INTRA_TALL, 822, 3, 247, 0),
+        // A fully decoded CC-ALF grid is insufficient to accept a
+        // damaged final CABAC subset on the resampled P or B picture.
+        (TILE_CC_P, 7486, 3, 1600, 0),
+        (TILE_CC_B, 12495, 5, 2596, 0),
     ] {
         let mut damaged = stream.to_vec();
         damaged[byte] ^= 1;
