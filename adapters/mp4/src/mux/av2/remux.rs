@@ -1,7 +1,9 @@
 //! A file copy keeps its original declaration. The active frame headers
 //! alone do not describe unselected sequences, au2C maxima or ICC data.
 
+mod file;
 mod pair;
+pub use file::{Av2FileRemuxEntry, Av2FileValidator};
 pub use pair::{Av2AlphaEntry, Av2PairSample, Av2PairValidator};
 
 use std::{collections::BTreeMap, fmt, num::NonZeroU32, sync::Arc};
@@ -24,12 +26,12 @@ use crate::{
     av2,
     errors::{Mp4AdapterError, Mp4AdapterResult},
     mux::{VIDEO_TIMESCALE, timing},
-    track::{DecodedTrackConfig, decode_av2_entry, validate_av2_sample_dimensions},
+    track::{DecodedTrackConfig, av2_entry_properties, validate_av2_sample_dimensions},
 };
 
 /// Preflight the stts/ctts tables for a cut without opening a destination.
-/// Callers supply already validated single-output samples in decode order.
-#[derive(Default)]
+/// Callers supply already validated temporal units in decode order.
+#[derive(Default, Clone)]
 pub struct Av2RemuxClock {
     // Track origin in ns and the previous relative tick.
     previous: Option<(u64, u64)>,
@@ -59,16 +61,31 @@ impl Av2RemuxClock {
 
     pub fn push(&mut self, header: &MediaFrame, dts_ns: u64, pts_ns: u64) -> Mp4AdapterResult<()> {
         let (selected, _) = configuration(header)?;
+        self.push_file(
+            selected.syntax().prefix.monotonic_output_order_flag,
+            dts_ns,
+            pts_ns,
+        )
+    }
+
+    /// Use the common monotonic_output_order_flag of the assembled unit,
+    /// including when its layers cannot share one transport configuration.
+    pub fn push_file(&mut self, monotonic: bool, dts_ns: u64, pts_ns: u64) -> Mp4AdapterResult<()> {
+        self.advance(monotonic, dts_ns, pts_ns).map(drop)
+    }
+
+    fn advance(
+        &mut self,
+        monotonic: bool,
+        dts_ns: u64,
+        pts_ns: u64,
+    ) -> Mp4AdapterResult<(u64, i64)> {
         let origin = self.previous.map_or(dts_ns, |p| p.0);
         let dts = timing::video_decode_tick(origin, dts_ns, self.previous.map(|p| p.1))?;
         let pts = timing::video_composition_tick(origin, pts_ns);
-        self.offsets = self.offsets.next(
-            dts,
-            pts,
-            selected.syntax().prefix.monotonic_output_order_flag,
-        )?;
+        self.offsets = self.offsets.next(dts, pts, monotonic)?;
         self.previous = Some((origin, dts));
-        Ok(())
+        Ok((dts, pts))
     }
 
     /// A negative initial CTS can change the bounds of every offset.
@@ -135,6 +152,16 @@ impl Av2RemuxEntry {
         description_index: u32,
         role: Av2AlphaRole,
     ) -> Mp4AdapterResult<Self> {
+        let entry = Self::decode_source(bytes, description_index, role)?;
+        av2::validate_description(&entry.binding, role)?;
+        Ok(entry)
+    }
+
+    fn decode_source(
+        bytes: Bytes,
+        description_index: u32,
+        role: Av2AlphaRole,
+    ) -> Mp4AdapterResult<Self> {
         let description_index = NonZeroU32::new(description_index).ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable("AV2 source description index is zero".into())
         })?;
@@ -168,9 +195,7 @@ impl Av2RemuxEntry {
         // Keep this restriction on file output, away from raw extraction.
         if role == Av2AlphaRole::Colour
             && config.kind() == mp4_formats::boxes::Av2SampleEntryKind::Av02
-            && !av2::Av2EmbeddedAlpha::new(config, pixi.as_ref())?
-                .pairs()
-                .is_empty()
+            && av2::Av2EmbeddedAlpha::requires_association(config, pixi.as_ref())?
         {
             return Err(Mp4AdapterError::UnsupportedCodec(
                 "av02 embedded alpha requires per-layer pixi and a container association".into(),
@@ -182,10 +207,11 @@ impl Av2RemuxEntry {
             content,
             has_nclx,
             ..
-        } = decode_av2_entry(source.entry(), role)?
+        } = av2_entry_properties(source.entry())?
         else {
             unreachable!("AV2 source binding")
         };
+        av2::validate_sequence_bank(&config)?;
         av2::check_channels(pixi.as_ref(), role)?;
         // Validate the complete external bank before accepting a candidate
         // for preview, even if the first picture uses only a subset.
@@ -309,17 +335,21 @@ impl Av2RemuxEntry {
                 "AV2 remux must start each description at a closed random access point with known dimensions".into(),
             ));
         }
+        Ok(Some(self.preserved(layer)))
+    }
+
+    fn preserved(&self, layer: Option<&str>) -> MuxVideoConfig {
         let SampleEntry::Av2 { visual, .. } = self.source.entry() else {
             unreachable!("AV2 source entry")
         };
-        Ok(Some(MuxVideoConfig {
+        MuxVideoConfig {
             codec: VideoCodecCommon::AV2,
             entry: SampleEntry::PreservedAv2(self.source.clone()),
             width: visual.width.into(),
             height: visual.height.into(),
             selected_layer: layer.map(str::to_owned),
             cenc_params: None,
-        }))
+        }
     }
 }
 

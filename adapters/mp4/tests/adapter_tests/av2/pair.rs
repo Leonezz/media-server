@@ -505,3 +505,36 @@ fn a_failed_auxiliary_switch_keeps_the_previous_reference_and_both_offsets() {
         .concat()
     );
 }
+
+#[test]
+fn standalone_file_samples_never_bypass_the_colour_and_alpha_association() {
+    use mp4_adapter::{mux::Av2FileRemuxEntry, track::Av2PairLayout};
+    use mp4_formats::boxes::TrackHeaderBox;
+    let f = Fixture::new(Au02, Av02);
+    let standalone = Av2FileRemuxEntry::decode_exact(entry(Au02, false), 6).unwrap();
+    assert!(Av2FileRemuxEntry::decode_exact(entry(Av02, true), 4).is_err());
+    let mut single = Mp4Muxer::new(Cursor::new(Vec::new()));
+    single
+        .write_av2_file_sample(&standalone, Some(&f.header), 100, f.sample(0, 40).colour)
+        .unwrap();
+    assert!(single.write_av2_pair(f.sample(40, 40)).is_err());
+    single.finish().unwrap();
+    let layout = Av2PairLayout::from(&TrackHeaderBox::default_video(1, 64, 64, 80));
+    for configured in [false, true] {
+        let mut mux = Mp4Muxer::new(Cursor::new(Vec::new()));
+        if configured {
+            mux = mux.with_av2_pair_layout(layout);
+            assert!(
+                mux.write_av2_file_sample(&standalone, None, 100, f.sample(0, 40).colour)
+                    .is_err()
+            );
+        }
+        mux.write_av2_pair(f.sample(0, 40)).unwrap();
+        assert!(
+            mux.write_av2_file_sample(&standalone, None, 200, f.sample(40, 40).colour)
+                .is_err()
+        );
+        mux.write_av2_pair(f.sample(40, 40)).unwrap();
+        mux.finish().unwrap();
+    }
+}

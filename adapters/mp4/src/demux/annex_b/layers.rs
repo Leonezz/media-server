@@ -161,15 +161,14 @@ impl Av2DirectLayer {
             .find(|f| Self::of(f) == self)
             .map(Av2CodedFrame::header)
     }
-}
 
-impl Av2AnnexBExtractor {
-    pub(super) fn check_layers(
-        &self,
+    pub(crate) fn for_file(
+        previous: Option<Self>,
         unit: &Av2TemporalUnit,
-    ) -> Mp4AdapterResult<Option<Av2DirectLayer>> {
+        has_properties: bool,
+    ) -> Mp4AdapterResult<Option<Self>> {
         // §7.3.1. Assembly can retain evidence from a partial join,
-        // but an extracted multistream TU needs a common declaration.
+        // but a complete multistream TU needs a common declaration.
         // Distinct Xs appear in increasing order (§7.3.7).
         let first = &unit.frames()[0];
         let selection = first.layer_selection();
@@ -180,18 +179,45 @@ impl Av2AnnexBExtractor {
                 .is_some_and(|last| last.header().xlayer_id() != first.header().xlayer_id())
         {
             return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 multistream extraction requires an active MSDO or global LCR".into(),
+                "AV2 multistream output requires an active MSDO or global LCR".into(),
             ));
         }
-        if self.pixi.is_none()
-            && !self.has_nclx
-            && self.content.is_none()
-            && self.clli.is_none()
-            && self.mdcv.is_none()
-        {
-            return Ok(None);
+        has_properties
+            .then(|| Self::resolve(previous, unit))
+            .transpose()
+    }
+
+    pub(crate) fn validate_properties(
+        self,
+        unit: &Av2TemporalUnit,
+        pixi: Option<&Av2PixelInformationBox>,
+        content: Option<Av2ContentInterpretation>,
+        has_nclx: bool,
+    ) -> Mp4AdapterResult<()> {
+        if let (Some(pixi), Some(layer)) = (pixi, self.physical(unit)) {
+            pixi.validate_direct(unit, layer)?;
         }
-        Av2DirectLayer::resolve(self.direct, unit).map(Some)
+        if has_nclx {
+            let color = content
+                .and_then(|ci| ci.color())
+                .unwrap_or(av2::DEFAULT_COLOR);
+            self.validate_color(unit, color)?;
+        }
+        Ok(())
+    }
+}
+
+impl Av2AnnexBExtractor {
+    pub(super) fn check_layers(
+        &self,
+        unit: &Av2TemporalUnit,
+    ) -> Mp4AdapterResult<Option<Av2DirectLayer>> {
+        let has_properties = self.pixi.is_some()
+            || self.has_nclx
+            || self.content.is_some()
+            || self.clli.is_some()
+            || self.mdcv.is_some();
+        Av2DirectLayer::for_file(self.direct, unit, has_properties)
     }
 
     pub(super) fn verify_properties(
@@ -217,16 +243,7 @@ impl Av2AnnexBExtractor {
         let Some(direct) = direct else {
             return Ok(());
         };
-        if let (Some(pixi), Some(layer)) = (&self.pixi, direct.physical(input)) {
-            pixi.validate_direct(input, layer)?;
-        }
-        if self.has_nclx {
-            let color = self
-                .content
-                .and_then(|ci| ci.color())
-                .unwrap_or(av2::DEFAULT_COLOR);
-            direct.validate_color(input, color)?;
-        }
+        direct.validate_properties(input, self.pixi.as_ref(), self.content, self.has_nclx)?;
         // Check each represented T once per M. Layer declarations and
         // applicable OPS colours are fixed within the assembled TU.
         let mut previous = None;

@@ -71,6 +71,32 @@ struct InBand {
 }
 
 impl Av2EmbeddedAlpha {
+    fn colour(pixi: Option<&Av2PixelInformationBox>) -> bool {
+        pixi.is_some_and(|p| {
+            p.channels().iter().any(|c| {
+                matches!(
+                    c.channel_idc,
+                    PixelChannelId::FirstColour
+                        | PixelChannelId::SecondColour
+                        | PixelChannelId::ThirdColour
+                        | PixelChannelId::FourthColour
+                )
+            })
+        })
+    }
+
+    /// A reader needs a stable positive match to choose an alpha plane.
+    /// A writer must also rule out a possible alpha hidden by a second SH.
+    pub(crate) fn requires_association(
+        config: &Av2CodecConfiguration,
+        pixi: Option<&Av2PixelInformationBox>,
+    ) -> Mp4AdapterResult<bool> {
+        Ok(
+            Self::colour(pixi)
+                && configuration_pairs(config)?.is_none_or(|pairs| !pairs.is_empty()),
+        )
+    }
+
     /// Use the entry's direct pixi after normal sample-entry validation.
     /// For av02 all evidence comes from av2C. au02 starts with no evidence.
     pub fn new(
@@ -81,21 +107,13 @@ impl Av2EmbeddedAlpha {
             pairs: Arc::default(),
             in_band: None,
         };
-        if !pixi.is_some_and(|p| {
-            p.channels().iter().any(|c| {
-                matches!(
-                    c.channel_idc,
-                    PixelChannelId::FirstColour
-                        | PixelChannelId::SecondColour
-                        | PixelChannelId::ThirdColour
-                        | PixelChannelId::FourthColour
-                )
-            })
-        }) {
+        if !Self::colour(pixi) {
             return Ok(evidence);
         }
         match config.kind() {
-            Av2SampleEntryKind::Av02 => evidence.pairs = configuration_pairs(config)?.into(),
+            Av2SampleEntryKind::Av02 => {
+                evidence.pairs = configuration_pairs(config)?.unwrap_or_default().into()
+            }
             Av2SampleEntryKind::Au02 => evidence.in_band = Some(InBand::default()),
         }
         Ok(evidence)
@@ -340,23 +358,26 @@ impl InBand {
 
 // The configuration can hold several SHs, even for the same X (draft
 // Issue 2). Only a declaration common to the possible selections proves
-// a stable association. An unreferenced LCR proves nothing.
+// a stable association. An unreferenced LCR proves nothing. None denotes
+// conflicting alternatives that prevent ruling out output alpha on write.
 fn configuration_pairs(
     config: &Av2CodecConfiguration,
-) -> Mp4AdapterResult<Vec<Av2EmbeddedAlphaPair>> {
+) -> Mp4AdapterResult<Option<Vec<Av2EmbeddedAlphaPair>>> {
     super::validate_sequence_bank(config)?;
     if !config
         .obus()
         .iter()
         .any(|o| o.layer_configuration_record().is_some())
     {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let mut context = Av2LayerContext::default();
     let mut offset = config.first_obu_offset().expect("av2C");
     let mut common: Option<Av2LayerSelection> = None;
     let mut layers = Vec::<Declaration>::new();
     let mut seen = 0u32;
+    let mut ambiguous = false;
+    let mut possible_alpha = false;
     let mut lowest = None;
     for obu in config.obus() {
         let start = offset;
@@ -401,20 +422,31 @@ fn configuration_pairs(
                 .filter(|d| d.layer.stream_id == stream)
                 .ne(&candidates)
             {
-                // No active sample can resolve conflicting alternatives
-                // for the out-of-band form (§3.5.1.2).
-                return Ok(Vec::new());
+                ambiguous = true;
+                possible_alpha |= candidates
+                    .iter()
+                    .any(|d| d.role == Some(Av2AlphaRole::Auxiliary));
             }
         }
         if let Some(first) = &common {
             if first.global().map(|s| s.offset()) != current.global().map(|s| s.offset()) {
-                return Ok(Vec::new());
+                ambiguous = true;
+                possible_alpha |= global_alpha(&current);
             }
         } else {
             common = Some(current);
         }
     }
     let selection = common.expect("sequence bank checked");
+    if ambiguous {
+        // No single declaration describes the bank. Only SH-reachable
+        // records count. An unrelated dormant LCR cannot turn an ordinary
+        // multi-sequence entry into an auxiliary one.
+        possible_alpha |= layers
+            .iter()
+            .any(|d| d.role == Some(Av2AlphaRole::Auxiliary));
+        return Ok((!possible_alpha && !global_alpha(&selection)).then(Vec::new));
+    }
     add_global(&mut layers, &selection);
     let mut first = lowest.expect("sequence bank checked");
     if let Some(msdo) = selection.msdo().and_then(|s| s.obu().msdo()) {
@@ -435,7 +467,19 @@ fn configuration_pairs(
         .map(|d| d.layer)
         .min_by_key(|layer| layer.mlayer_id)
     else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
-    Ok(matches_for(&layers, texture, &selection))
+    Ok(Some(matches_for(&layers, texture, &selection)))
+}
+
+fn global_alpha(selection: &Av2LayerSelection) -> bool {
+    let Some(record @ Av2LayerConfigurationRecord::Global(global)) = selection
+        .global()
+        .and_then(|s| s.obu().layer_configuration_record())
+    else {
+        return false;
+    };
+    global
+        .xlayer_ids()
+        .any(|x| declarations(record.xlayer(x), x).any(|d| d.role == Some(Av2AlphaRole::Auxiliary)))
 }

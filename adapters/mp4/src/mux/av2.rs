@@ -3,7 +3,10 @@
 
 mod projection;
 mod remux;
-pub use remux::{Av2AlphaEntry, Av2PairSample, Av2PairValidator, Av2RemuxClock, Av2RemuxEntry};
+pub use remux::{
+    Av2AlphaEntry, Av2FileRemuxEntry, Av2FileValidator, Av2PairSample, Av2PairValidator,
+    Av2RemuxClock, Av2RemuxEntry,
+};
 
 use std::sync::Arc;
 

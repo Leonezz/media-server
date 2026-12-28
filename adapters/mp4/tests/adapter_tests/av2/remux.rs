@@ -1,6 +1,9 @@
 //! Copy genuine SVT media from a fragmented source to a local file.
 //! Keep extended headers and valid, non-minimal OBU length fields.
 
+#[path = "remux/file.rs"]
+mod file;
+
 use super::*;
 use mp4_adapter::mux::Av2RemuxEntry;
 use mp4_formats::boxes::{Av2SourceEntry, moov::MovieInventory};

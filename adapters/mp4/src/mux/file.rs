@@ -7,7 +7,10 @@ use std::{
 use super::{
     DEFAULT_MAX_FRAGMENT_BYTES, MOVIE_TIMESCALE, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig,
     VIDEO_TIMESCALE,
-    av2::{Av2PairSample, Av2PairValidator, Av2RemuxEntry, Av2Track, Prepared},
+    av2::{
+        Av2FileRemuxEntry, Av2FileValidator, Av2PairSample, Av2PairValidator, Av2RemuxEntry,
+        Av2Track, Prepared,
+    },
     build_mux_audio_config, encode_video_sample_payload, require_codec,
     timing::{
         AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
@@ -462,22 +465,25 @@ struct AuxiliaryTrack {
     samples: Vec<StdSampleRecord>,
 }
 
-enum PairState {
-    Unpaired,
-    Active(Box<AuxiliaryTrack>),
-    // Write + Seek cannot truncate a partially transferred pair.
+enum VideoMode {
+    Standard,
+    File(Box<Av2FileValidator>),
+    Paired(Box<AuxiliaryTrack>),
+    // Write + Seek cannot truncate a partially transferred sample.
     WriteFailed,
 }
 
-impl PairState {
-    fn check(&self, single_video: bool) -> Mp4AdapterResult<()> {
+impl VideoMode {
+    fn check(&self, standard_video: bool) -> Mp4AdapterResult<()> {
         match self {
             Self::WriteFailed => Err(Mp4AdapterError::InvalidSampleTable(
-                "incomplete AV2 colour and alpha write".into(),
+                "incomplete AV2 sample write".into(),
             )),
-            Self::Active(_) if single_video => Err(Mp4AdapterError::UnsupportedCodec(
-                "cannot mix paired AV2 and standalone video".into(),
-            )),
+            Self::File(_) | Self::Paired(_) if standard_video => {
+                Err(Mp4AdapterError::UnsupportedCodec(
+                    "cannot mix AV2 file or paired samples with standard video".into(),
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -497,7 +503,7 @@ pub struct Mp4Muxer<W: Write + Seek> {
     video_cfg: Option<MuxVideoConfig>,
     av2: Av2Track,
     av2_clock: super::av2::Av2FileClock,
-    pair: PairState,
+    video_mode: VideoMode,
     pair_layout: Option<Av2PairLayout>,
     video_entries: Vec<SampleEntry>,
     video_active_desc_index: NonZeroU32,
@@ -536,7 +542,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             video_cfg: None,
             av2: Av2Track::new(kind),
             av2_clock: super::av2::Av2FileClock::default(),
-            pair: PairState::Unpaired,
+            video_mode: VideoMode::Standard,
             pair_layout: None,
             video_entries: Vec::new(),
             video_active_desc_index: one,
@@ -630,25 +636,57 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         let size = u32::try_from(payload.len()).map_err(|_| {
             Mp4AdapterError::InvalidSampleTable("video sample exceeds 4 GiB".to_owned())
         })?;
-        self.ensure_file_header()?;
-        let file_offset = self.bytes_written;
-        self.writer.write_all(payload)?;
+        self.write_video_record(
+            dts_ns,
+            payload,
+            StdSampleRecord {
+                file_offset: 0,
+                size,
+                dts_ticks,
+                pts_ticks,
+                is_sync: info.frame_type == FrameType::KeyFrame,
+                intrinsic_duration_ticks: duration,
+                sample_description_index: description,
+            },
+        )?;
         self.av2_clock = av2_clock;
-        self.video_first_dts_ns = Some(track_start_ns);
-        self.video_last_dts_ticks = dts_ticks;
-        self.video_cadence = self.video_cadence.after(dts_ns).0;
-        self.mdat_payload_bytes += u64::from(size);
-        self.bytes_written += u64::from(size);
-        self.video_samples.push(StdSampleRecord {
-            file_offset,
-            size,
-            dts_ticks,
-            pts_ticks,
-            is_sync: info.frame_type == FrameType::KeyFrame,
-            intrinsic_duration_ticks: duration,
-            sample_description_index: description,
-        });
         Ok(())
+    }
+
+    fn write_video_record(
+        &mut self,
+        dts_ns: u64,
+        payload: &Bytes,
+        mut record: StdSampleRecord,
+    ) -> Mp4AdapterResult<()> {
+        self.ensure_file_header()?;
+        record.file_offset = self.bytes_written;
+        let end = self
+            .bytes_written
+            .checked_add(u64::from(record.size))
+            .ok_or_else(|| {
+                Mp4AdapterError::InvalidSampleTable("video file size overflow".into())
+            })?;
+        self.writer.write_all(payload)?;
+        self.video_first_dts_ns.get_or_insert(dts_ns);
+        self.video_last_dts_ticks = record.dts_ticks;
+        self.video_cadence = self.video_cadence.after(dts_ns).0;
+        self.mdat_payload_bytes += u64::from(record.size);
+        self.bytes_written = end;
+        self.video_samples.push(record);
+        Ok(())
+    }
+
+    fn commit_av2_description(&mut self, index: NonZeroU32, mut cfg: MuxVideoConfig) {
+        if let Some(previous) = &self.video_cfg {
+            cfg.width = cfg.width.max(previous.width);
+            cfg.height = cfg.height.max(previous.height);
+        }
+        if index.get() as usize > self.video_entries.len() {
+            self.video_entries.push(cfg.entry.clone());
+        }
+        self.video_active_desc_index = index;
+        self.video_cfg = Some(cfg);
     }
 
     fn write_av2_sample(
@@ -675,17 +713,11 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             self.video_active_desc_index
         };
         self.write_video_sample(info, &payload, duration, index)?;
-        if let Some(mut cfg) = description {
-            if let Some(previous) = &self.video_cfg {
-                cfg.width = cfg.width.max(previous.width);
-                cfg.height = cfg.height.max(previous.height);
-            }
+        if let Some(cfg) = description {
             if index.get() as usize > self.video_entries.len() {
                 self.av2.commit_file_slot(self.video_entries.len());
-                self.video_entries.push(cfg.entry.clone());
             }
-            self.video_active_desc_index = index;
-            self.video_cfg = Some(cfg);
+            self.commit_av2_description(index, cfg);
         }
         self.av2.commit(continuation);
         Ok(())
@@ -764,9 +796,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     /// A failed validation leaves both tracks untouched. A transfer failure
     /// prevents finalizing a file that might contain half of a pair.
     pub fn write_av2_pair(&mut self, pair: Av2PairSample<'_>) -> Mp4AdapterResult<()> {
-        self.pair.check(false)?;
-        let mut prepared = match &self.pair {
-            PairState::Unpaired => {
+        self.video_mode.check(false)?;
+        let mut prepared = match &self.video_mode {
+            VideoMode::Standard => {
                 if self.av2.configured()
                     || self.video_cfg.is_some()
                     || !self.pending_video.is_empty()
@@ -777,18 +809,23 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 }
                 Av2PairValidator::default().prepare(&pair)?
             }
-            PairState::Active(track) => track.validator.prepare(&pair)?,
-            PairState::WriteFailed => unreachable!("checked file state"),
+            VideoMode::File(_) => {
+                return Err(Mp4AdapterError::UnsupportedCodec(
+                    "cannot mix paired AV2 and standalone video".into(),
+                ));
+            }
+            VideoMode::Paired(track) => track.validator.prepare(&pair)?,
+            VideoMode::WriteFailed => unreachable!("checked file state"),
         };
         let overflow =
             || Mp4AdapterError::InvalidSampleTable("AV2 sample or file size overflow".into());
         let size = u32::try_from(pair.colour.payload.len()).map_err(|_| overflow())?;
         let alpha_size = u32::try_from(pair.alpha.payload.len()).map_err(|_| overflow())?;
         let total = u64::from(size) + u64::from(alpha_size);
-        let mut track = match std::mem::replace(&mut self.pair, PairState::WriteFailed) {
-            PairState::Active(track) => track,
-            PairState::Unpaired => Box::<AuxiliaryTrack>::default(),
-            PairState::WriteFailed => unreachable!("checked file state"),
+        let mut track = match std::mem::replace(&mut self.video_mode, VideoMode::WriteFailed) {
+            VideoMode::Paired(track) => track,
+            VideoMode::Standard => Box::<AuxiliaryTrack>::default(),
+            VideoMode::File(_) | VideoMode::WriteFailed => unreachable!("checked file state"),
         };
         self.ensure_file_header()?;
         let end = self.bytes_written.checked_add(total).ok_or_else(overflow)?;
@@ -821,15 +858,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         self.mdat_payload_bytes += total;
         self.bytes_written = end;
 
-        if let Some(mut cfg) = prepared.colour.description.take() {
-            if let Some(previous) = &self.video_cfg {
-                cfg.width = cfg.width.max(previous.width);
-                cfg.height = cfg.height.max(previous.height);
-            }
-            if prepared.colour.slot.get() as usize > self.video_entries.len() {
-                self.video_entries.push(cfg.entry.clone());
-            }
-            self.video_cfg = Some(cfg);
+        if let Some(cfg) = prepared.colour.description.take() {
+            self.commit_av2_description(prepared.colour.slot, cfg);
         }
         if let Some(cfg) = prepared.alpha.description.take()
             && prepared.alpha.slot.get() as usize > track.entries.len()
@@ -837,7 +867,66 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             track.entries.push(cfg.entry);
         }
         track.validator.commit(prepared);
-        self.pair = PairState::Active(track);
+        self.video_mode = VideoMode::Paired(track);
+        Ok(())
+    }
+
+    /// Copy a complete, clear single-track AV2 sample without rewriting
+    /// its payload or stsd entry. Pass a transport configuration when one
+    /// exists. Use this path for every video sample of the selection, never
+    /// for either member of an associated colour and alpha pair.
+    pub fn write_av2_file_sample(
+        &mut self,
+        entry: &Av2FileRemuxEntry,
+        expected: Option<&MediaFrame>,
+        source_offset: u64,
+        sample: RemuxSample,
+    ) -> Mp4AdapterResult<()> {
+        self.video_mode.check(false)?;
+        let mixed = || {
+            Mp4AdapterError::UnsupportedCodec(
+                "AV2 file copy requires one standalone video track".into(),
+            )
+        };
+        if self.pair_layout.is_some() {
+            return Err(mixed());
+        }
+        let mut prepared = match &self.video_mode {
+            VideoMode::Standard
+                if !self.av2.configured()
+                    && self.video_cfg.is_none()
+                    && self.pending_video.is_empty() =>
+            {
+                Av2FileValidator::default().prepare(entry, expected, source_offset, &sample)?
+            }
+            VideoMode::File(track) => track.prepare(entry, expected, source_offset, &sample)?,
+            _ => return Err(mixed()),
+        };
+        // All semantic checks precede I/O. Once any bytes may have reached
+        // the writer, an error is terminal for this movie.
+        let mut track = match std::mem::replace(&mut self.video_mode, VideoMode::WriteFailed) {
+            VideoMode::Standard => Box::<Av2FileValidator>::default(),
+            VideoMode::File(track) => track,
+            _ => unreachable!("checked file state"),
+        };
+        self.write_video_record(
+            sample.dts_ns,
+            &sample.payload,
+            StdSampleRecord {
+                file_offset: 0,
+                size: prepared.size,
+                dts_ticks: prepared.dts_ticks,
+                pts_ticks: prepared.pts_ticks,
+                is_sync: sample.is_sync,
+                intrinsic_duration_ticks: Some(prepared.duration),
+                sample_description_index: prepared.slot,
+            },
+        )?;
+        if let Some(cfg) = prepared.description.take() {
+            self.commit_av2_description(prepared.slot, cfg);
+        }
+        track.commit(prepared);
+        self.video_mode = VideoMode::File(track);
         Ok(())
     }
 
@@ -849,7 +938,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         entry: &Av2RemuxEntry,
         header: &MediaFrame,
     ) -> Mp4AdapterResult<()> {
-        self.pair.check(true)?;
+        self.video_mode.check(true)?;
         let (config, layer) = entry.checked(header)?;
         self.check_pending_video(VideoCodecCommon::AV2, layer)?;
         if self.av2.other_layer(layer) {
@@ -870,7 +959,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         config: &MediaFrame,
         sample: RemuxSample,
     ) -> Mp4AdapterResult<()> {
-        self.pair
+        self.video_mode
             .check(matches!(config, MediaFrame::VideoConfig { .. }))?;
         let missing =
             || Mp4AdapterError::InvalidSampleTable("missing active sample description".into());
@@ -959,7 +1048,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
     /// Push one [`MediaFrame`] into the muxer.
     pub fn write_frame(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<()> {
-        self.pair.check(matches!(
+        self.video_mode.check(matches!(
             frame,
             MediaFrame::VideoConfig { .. } | MediaFrame::Video { .. }
         ))?;
@@ -1137,8 +1226,16 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
     /// Finalize the `mdat` header size and write trailing `moov` box.
     pub fn finish(mut self) -> Mp4AdapterResult<Mp4MuxStats> {
-        self.pair.check(false)?;
-        let media_span = if let PairState::Active(track) = &mut self.pair {
+        self.video_mode.check(false)?;
+        if let VideoMode::File(track) = &self.video_mode {
+            if self.pair_layout.is_some() {
+                return Err(Mp4AdapterError::UnsupportedCodec(
+                    "AV2 file copy requires one standalone video track".into(),
+                ));
+            }
+            track.check_finish()?;
+        }
+        let media_span = if let VideoMode::Paired(track) = &mut self.video_mode {
             let (span, delta) = track.validator.finish_timing(self.video_presentation)?;
             for samples in [&mut self.video_samples, &mut track.samples] {
                 let last = samples
@@ -1283,7 +1380,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 vcfg.height.min(u32::from(u16::MAX)) as u16,
                 tkhd_duration,
             );
-            if let (PairState::Active(_), Some(layout)) = (&self.pair, self.pair_layout) {
+            if let (VideoMode::Paired(_), Some(layout)) = (&self.video_mode, self.pair_layout) {
                 layout.apply(&mut tkhd);
             }
             if tkhd.duration > u64::from(u32::MAX) {
@@ -1301,7 +1398,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 language: *b"und",
             };
             let timing = VideoTiming::new(tkhd, mdhd, edts, plan.timings)?;
-            let auxiliary = if let PairState::Active(track) = self.pair {
+            let auxiliary = if let VideoMode::Paired(track) = self.video_mode {
                 // Apply the validated common interval to both decode orders.
                 let invalid = || {
                     Mp4AdapterError::InvalidSampleTable(

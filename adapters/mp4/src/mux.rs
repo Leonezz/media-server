@@ -5,7 +5,10 @@ mod fragment;
 mod timing;
 mod tracks;
 
-pub use av2::{Av2AlphaEntry, Av2PairSample, Av2PairValidator, Av2RemuxClock, Av2RemuxEntry};
+pub use av2::{
+    Av2AlphaEntry, Av2FileRemuxEntry, Av2FileValidator, Av2PairSample, Av2PairValidator,
+    Av2RemuxClock, Av2RemuxEntry,
+};
 pub use boxes::encode_styp_box;
 pub use file::{Mp4Muxer, RemuxSample, VideoPresentation};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
