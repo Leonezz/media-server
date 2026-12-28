@@ -7,7 +7,9 @@ const TRANSIENT_RETRY_MS: u64 = 1_000;
 
 use bytes::{Bytes, BytesMut};
 use moq_formats::{
-    primitives::{FullTrackName, Location, RequestId, TrackAlias, TrackNamespace},
+    primitives::{
+        FullTrackName, Location, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
+    },
     transport::{
         error_codes::{RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
         kvp::RawKeyValuePair,
@@ -73,6 +75,7 @@ pub(super) struct PeerStream {
     buf: BytesMut,
     binding: Option<(RequestId, u64)>,
     update_scope: Option<TokenScope>,
+    pub(super) fetch_priority: SubscriberPriority,
     stage: PeerStage,
     peer_fin: bool,
 }
@@ -159,11 +162,15 @@ impl MoqtSessionEngine {
         if !self.write_response(sid, msg, false) {
             return false;
         }
+        self.establish_peer_stream(sid);
+        true
+    }
+
+    pub(super) fn establish_peer_stream(&mut self, sid: StreamId) {
         self.peer_req_streams
             .get_mut(&sid)
             .expect("pending peer stream")
             .stage = PeerStage::Established;
-        true
     }
 
     pub(super) fn finish_peer_request(&mut self, id: RequestId) {
@@ -437,6 +444,7 @@ impl MoqtSessionEngine {
                         };
                         if self.write_response(sid, RequestStreamMessage::RequestError(err), true) {
                             self.finish_peer_request(id);
+                            self.retire_request(id);
                             self.pending_events
                                 .push(MoqtSessionEvent::RequestCancelled { request_id: id });
                         }
@@ -515,6 +523,7 @@ impl MoqtSessionEngine {
                 Some(TokenScope::Publish(request.track.namespace.clone()))
             }
             RequestStreamMessage::Fetch(request) => {
+                stream.fetch_priority = request.subscriber_priority();
                 Some(TokenScope::Play(request.track.namespace.clone()))
             }
             RequestStreamMessage::PublishNamespace(request) => {
@@ -565,6 +574,7 @@ impl MoqtSessionEngine {
                 }
                 let summary = match TrackPropertySummary::parse(&request.track_properties) {
                     Ok(p) if p.malformed => {
+                        self.cancel_malformed_track(&request.track);
                         return self.reject_request(
                             id,
                             RequestErrorCode::MalformedTrack,
@@ -666,12 +676,9 @@ impl MoqtSessionEngine {
         let Some(stream) = self.peer_req_streams.remove(&sid) else {
             return;
         };
-        let Some((id, kind)) = stream.binding else {
+        let Some((id, _)) = stream.binding else {
             return;
         };
-        if kind == MSG_FETCH && self.outbound_fetches.contains_key(&id) {
-            self.cancel_outbound_fetch(id);
-        }
         if self.peer_req_id_to_stream.remove(&id).is_some() {
             self.retire_request(id);
             self.abort_request_stream(sid, StreamResetErrorCode::Cancelled);

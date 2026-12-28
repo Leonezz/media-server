@@ -99,6 +99,8 @@ pub enum H264SDPError {
     UnexpectedParameterSet { index: usize, kind: u8 },
     #[error("unpaired sprop-level-parameter-sets entry")]
     InvalidSpropLevelParameterSets,
+    #[error("missing H.264 stream parameter {0}")]
+    MissingStreamParameter(&'static str),
     #[error("missing H.264 decoder configuration field {0}")]
     MissingDecoderField(&'static str),
     #[context]
@@ -115,6 +117,9 @@ impl Diagnostic for H264SDPError {
                 reason!("h264.parameter_kind", index = *index, kind = *kind)
             }
             Self::InvalidSpropLevelParameterSets => reason!("h264.unpaired_parameter_sets"),
+            Self::MissingStreamParameter(field) => {
+                reason!("h264.missing_stream_parameter", field = *field)
+            }
             Self::MissingDecoderField(field) => reason!("h264.decoder_field", field = *field),
             _ => find_source::<ContextError>(self)
                 .and_then(Diagnostic::diagnostic)

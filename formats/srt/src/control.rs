@@ -452,10 +452,17 @@ impl WireEncode for DropReqCif {
     }
 }
 
+/// PEERERROR has no CIF in draft-sharabayko-srt-01 §3.2.10. Preserve the
+/// optional zero word sent by libsrt without treating it as an error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerErrorPadding {
+    Absent,
+    ZeroWord,
+}
+
 /// Control Information Field variants carried by SRT control packets.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "srt_control_cif", variant_scopes, spec = media_standards::SRT_DRAFT_01)]
-#[wire_transient(error_code, hex, doc = "32-bit peer error status code.")]
 #[wire_transient(
     reserved_cif,
     hex,
@@ -482,8 +489,8 @@ pub enum SrtControlCif {
     AckAck,
     /// Message drop request specifying a sequence number range to skip.
     DropReq(DropReqCif),
-    /// Peer-reported error condition carrying a 32-bit code.
-    PeerError(u32),
+    /// PEERERROR has no control information field. Its error code is in the header.
+    PeerError(PeerErrorPadding),
     /// Keying material request payload (`KMREQ`).
     KmReq(KmPayload),
     /// Keying material response payload (`KMRSP`).
@@ -533,9 +540,26 @@ impl SrtControlCif {
             ControlType::DropReq => Ok(Self::DropReq(
                 cursor.scope(Self::F.drop_req, DropReqCif::decode_wire)?,
             )),
+            ControlType::PeerError if !cursor.has_remaining() => {
+                Ok(Self::PeerError(PeerErrorPadding::Absent))
+            }
             ControlType::PeerError => {
-                let code = cursor.scope(Self::F.peer_error, |c| c.u32_be(Self::F.error_code))?;
-                Ok(Self::PeerError(code))
+                cursor.scope(Self::F.peer_error, |c| {
+                    c.try_map_u32_be(Self::F.reserved_cif, |word| {
+                        if word != 0 {
+                            return Err(SrtFormatError::InvalidControl(
+                                "nonzero PEERERROR padding",
+                            ));
+                        }
+                        Ok(())
+                    })
+                })?;
+                if cursor.has_remaining() {
+                    return Err(SrtFormatError::InvalidControl(
+                        "unexpected data after PEERERROR padding",
+                    ));
+                }
+                Ok(Self::PeerError(PeerErrorPadding::ZeroWord))
             }
             ControlType::UserDefined if subtype == 3 => Ok(Self::KmReq(
                 cursor.scope(Self::F.km_req, KmPayload::decode_wire)?,
@@ -554,18 +578,19 @@ impl SrtControlCif {
     pub fn encode(&self, writer: &mut ByteWriter<'_>) -> SrtFormatResult<()> {
         match self {
             Self::Handshake(hs) => hs.encode(writer),
-            Self::KeepAlive | Self::CongestionWarning | Self::Shutdown | Self::AckAck => {
-                // `libsrt` requires control packet CIFs to be > 0 and 4-byte aligned.
+            Self::KeepAlive
+            | Self::CongestionWarning
+            | Self::Shutdown
+            | Self::AckAck
+            | Self::PeerError(PeerErrorPadding::ZeroWord) => {
+                // libsrt sends a zero padding word for empty control packets.
                 writer.write_u32_be(0);
                 Ok(())
             }
             Self::Ack(ack) => ack.encode(writer),
             Self::Nak(nak) => nak.encode(writer),
             Self::DropReq(drop_req) => drop_req.encode(writer),
-            Self::PeerError(code) => {
-                writer.write_u32_be(*code);
-                Ok(())
-            }
+            Self::PeerError(PeerErrorPadding::Absent) => Ok(()),
             Self::KmReq(km) | Self::KmRsp(km) => km.encode(writer),
             Self::Raw(bytes) => {
                 writer.write_slice(bytes);

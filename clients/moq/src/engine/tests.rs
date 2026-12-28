@@ -674,7 +674,7 @@ fn connect_keeps_the_quinn_error_without_exporting_the_authority_or_stream() {
             namespace: TrackNamespace::from_yams_stream("live", "PRIVATE"),
             mode: MoqSessionMode::Push {
                 publish_mode: MoqPublishMode::PublishTracks,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
             auth: None,
             moqt_cfg: MoqtEngineConfig::default(),
@@ -754,14 +754,14 @@ async fn oversized_request_token_keeps_the_encoding_error() {
             "PUBLISH_NAMESPACE",
             MoqSessionMode::Push {
                 publish_mode: MoqPublishMode::PublishNamespace,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
         ),
         (
             "PUBLISH",
             MoqSessionMode::Push {
                 publish_mode: MoqPublishMode::PublishTracks,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
         ),
     ] {
@@ -867,7 +867,7 @@ async fn publisher_and_server<T: WireTap>(
             namespace: TrackNamespace::from_yams_stream("live", "drain_test"),
             mode: MoqSessionMode::Push {
                 publish_mode,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
             auth: None,
             moqt_cfg: MoqtEngineConfig::default(),

@@ -128,15 +128,10 @@ impl SessionState {
         let packet = self.inspected_packet();
         // One mdat can contain many tracks. A selected nested sample
         // takes precedence over the packet's first (or previously active) frame.
-        let nested = self.inspect_view.as_ref().and_then(|view| {
-            let mut id = self.selection.selected_node_id?;
-            loop {
-                if let Some(sample) = view.sample_at(id) {
-                    return Some(sample);
-                }
-                id = view.tree.get(id)?.parent?;
-            }
-        });
+        let nested = self
+            .inspect_view
+            .as_ref()
+            .and_then(|view| view.enclosing_sample(self.selection.selected_node_id?));
         let frame = nested
             .or(self.selection.selected_frame)
             .or_else(|| self.session.packet(packet?)?.frame_id);
@@ -858,6 +853,13 @@ mod tests {
             assert_eq!(field, prefix);
             assert_eq!(lengths.missing_bytes.value, 60);
             assert_eq!(tab.context_guide().title, "Incomplete payload");
+            let payload = view.tree.length_bound(prefix).unwrap().payload;
+            let message = tab.length_context(payload).unwrap();
+            assert_eq!(
+                tab.length_context(prefix).as_deref(),
+                Some(message.as_str())
+            );
+            assert!(message.contains("64 B") && message.contains("60 B"));
             let context = view.prefix_context(&tab.session, frame, field).unwrap();
             assert_eq!(context.binding.state.value, 4);
             assert_eq!(context.declaration.unwrap().record, FrameId(1));

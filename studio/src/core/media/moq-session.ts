@@ -49,9 +49,11 @@ export interface IncomingMedia {
   datagram: (object: MoqObject & { trackAlias: bigint }) => Promise<void>;
 }
 
-export interface Publication {
+interface Publication {
   latest: () => Location | undefined;
   newGroup?: () => void;
+  // Synchronously stop accepting media, then report the final stream count after FIN.
+  seal: () => Promise<number>;
 }
 
 export interface Subscription extends ReturnType<typeof decodeSubscribeOk> {
@@ -73,6 +75,12 @@ function unexpected(): never {
   throw new MoqWireError(Close.unexpectedMessage, 'Unexpected MoQ message');
 }
 
+function checkPublisherRole(frame: ControlFrame) {
+  if (frame.msgType === MSG_PUBLISH_STATE_NOTIFY) {
+    throw new MoqWireError(Close.roleViolation, 'Subscriber sent PUBLISH_STATE_NOTIFY');
+  }
+}
+
 function goaway(frame: ControlFrame): never {
   decodeGoaway(frame.payload);
   // Studio does not migrate sessions or credentials to a peer-supplied endpoint.
@@ -86,6 +94,7 @@ interface Request {
   cancel: () => void;
   update?: ReturnType<typeof pending<Location | undefined>>;
   done?: ReturnType<typeof pending<ReturnType<typeof decodePublishDone>>>;
+  ending?: Promise<void>;
 }
 
 /** Owns both long-lived control streams and all application streams for one WT session. */
@@ -243,6 +252,7 @@ export class MoqConnection {
       const frame = await reader.readControlFrame();
       this.signal.throwIfAborted();
       if (!frame) throw MediaFailure.track(operation, role, 'trackUnanswered');
+      if (operation === 'PUBLISH') checkPublisherRole(frame);
       if (frame.msgType === MSG_REQUEST_ERROR) {
         const error = requestErrorCode(frame.payload);
         this.requests.delete(request);
@@ -290,16 +300,33 @@ export class MoqConnection {
     }));
     if (result.error !== undefined) throw MediaFailure.track('PUBLISH', role, 'trackRefused', result.error);
     validatePublishResponse(result.payload);
-    void this.observe(result.request, publication);
+    const { request } = result;
+    void this.observe(request, publication);
+    return async () => {
+      // Updates can still arrive during a slow media close. A rejection owns
+      // the terminal response if it won the race with an explicit stop.
+      const streams = await publication.seal();
+      return request.ending ??= this.endPublication(request, 'ended', streams);
+    };
   }
 
-  async endPublication(role: MoqTrackRole, streamCount: number) {
-    const request = [...this.requests].find(req => req.role === role);
-    if (!request) return;
-    await request.writer.write(publishDone('ended', streamCount));
-    this.requests.delete(request);
+  private async endPublication(request: Request, status: 'ended' | 'update-failed', streams: number) {
+    this.signal.throwIfAborted();
+    await request.writer.write(publishDone(status, streams));
     await request.writer.close();
+    this.requests.delete(request);
     void request.reader.cancel();
+  }
+
+  private async rejectUpdate(request: Request, publication: Publication) {
+    const timer = setTimeout(() => this.fail('moqClosed'), MAX_CLOSE_MS);
+    try {
+      const [streams] = await Promise.all([publication.seal(), request.writer.write(notSupported())]);
+      await this.endPublication(request, 'update-failed', streams);
+      this.fail('moqClosed');
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async observe(request: Request, publication?: Publication) {
@@ -307,7 +334,7 @@ export class MoqConnection {
     try {
       while (this.requests.has(request)) {
         const frame = await reader.readControlFrame();
-        if (!this.requests.has(request)) return;
+        if (!this.requests.has(request) || request.ending) return;
         if (!frame) {
           // A subscriber may FIN when it will send no more updates. A publisher
           // must send PUBLISH_DONE before FIN on an established subscription.
@@ -316,20 +343,23 @@ export class MoqConnection {
         }
         if (frame.msgType === MSG_GOAWAY) goaway(frame);
         if (publication) {
+          checkPublisherRole(frame);
           if (frame.msgType !== MSG_REQUEST_UPDATE) unexpected();
           const update = decodePublisherUpdate(frame.payload);
           this.rememberPeerRequest(update.requestId);
           if (!update.supported) {
-            await writer.write(notSupported());
-            await writer.write(publishDone('update-failed'));
-            await writer.close();
-            throw new MediaFailure('moqClosed');
+            request.ending = this.rejectUpdate(request, publication);
+            await request.ending;
+            return;
           }
           const latest = publication.latest();
           if (update.group !== undefined && (!latest || !update.group || update.group > latest.groupId)) {
             publication.newGroup?.();
           }
-          await writer.write(encodeUpdateOk(latest));
+          // WT serializes writes. Keep consuming updates even if an earlier
+          // reply is blocked, so stop cannot overtake a pending rejection.
+          // MAX_PEER_REQUESTS bounds the number of queued replies.
+          void writer.write(encodeUpdateOk(latest)).catch(cause => this.fail('moqSend', cause));
         } else if (frame.msgType === MSG_PUBLISH_STATE_NOTIFY) {
           validateStateNotify(frame.payload);
         } else if (frame.msgType === MSG_PUBLISH_DONE) {

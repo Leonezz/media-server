@@ -278,7 +278,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.run_session(
             url,
-            playback::new(sink, &self.config.session, self.config.want_video)?,
+            playback::new(
+                sink,
+                &self.config.session,
+                self.config.want_video,
+                &self.tap,
+            )?,
             control_rx,
         )
         .await
@@ -293,7 +298,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.run_session(
             url,
-            playback::new(sink, &self.config.session, self.config.want_video)?,
+            playback::new(
+                sink,
+                &self.config.session,
+                self.config.want_video,
+                &self.tap,
+            )?,
             control_rx,
         )
         .await

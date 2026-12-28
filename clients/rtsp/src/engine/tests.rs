@@ -273,9 +273,23 @@ fn aggregated_audio_config_and_samples_share_the_source_packet() {
             .unwrap();
 
         let events = tap.snapshot();
-        let [(_, TapEvent::TransportUnit { id, .. }), lineage @ ..] = events.as_slice() else {
-            panic!("expected the source RTP packet");
+        let [
+            (_, TapEvent::TransportUnit { id, .. }),
+            (
+                _,
+                TapEvent::Qos(TapQosEvent::RtpAdmission {
+                    source,
+                    decision: client_utils::tap::TapRtpAdmission::Accepted,
+                    ..
+                }),
+            ),
+            lineage @ ..,
+        ] = events.as_slice()
+        else {
+            panic!("expected the admitted source RTP packet");
         };
+        assert_eq!(source.unit, *id);
+        assert_eq!(source.generation, Some(*id));
         assert_eq!(lineage.len(), 3, "{encoding}");
         for (_, event) in lineage {
             let TapEvent::Qos(TapQosEvent::FrameLineage {
@@ -486,6 +500,26 @@ fn aac_lineage_follows_the_accepted_source_even_when_old_packets_arrive_late() {
         })
         .collect();
     assert_eq!(sources.len(), 38);
+    let decisions = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source, decision, ..
+            }) => Some((source.unit, source.generation, *decision)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    use client_utils::tap::TapRtpAdmission::{Accepted, RetiredSource, UnexpectedPayloadType};
+    assert_eq!(decisions[33], (sources[33], Some(sources[0]), Accepted));
+    assert_eq!(
+        &decisions[34..],
+        &[
+            (sources[34], Some(sources[34]), Accepted),
+            (sources[35], None, RetiredSource),
+            (sources[36], None, UnexpectedPayloadType),
+            (sources[37], Some(sources[34]), Accepted),
+        ]
+    );
     let mut audio = Vec::new();
     while let Some(event) = engine.step(now, &mut tap).unwrap() {
         if let RtspClientEvent::MediaFrame(item) = event
@@ -511,6 +545,77 @@ fn aac_lineage_follows_the_accepted_source_even_when_old_packets_arrive_late() {
         .unwrap();
     assert_eq!(units.as_slice(), &[sources[34], sources[37]]);
     assert_eq!(missing, 0);
+}
+
+#[test]
+fn rtp_receive_wrap_and_reset_do_not_reopen_a_filled_gap() {
+    use client_utils::tap::{NoopTap, TapRtpAdmission};
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+
+    fn run(now: Instant, tap: &mut impl WireTap) -> Vec<(u64, u64, Bytes)> {
+        let mut engine = aac_play_engine(now);
+        for (seq, index) in [(u16::MAX, 0u8), (1, 2), (0, 1), (2, 3), (20_000, 4)] {
+            let header = RtpHeaderBuilder::new(98.try_into().unwrap())
+                .ssrc(123)
+                .sequence_number(seq)
+                .timestamp(u32::from(index) * 960)
+                .marker(true)
+                .build();
+            let pkt = RtpTrivialPacket::new(header, vec![0, 16, 0, 8, index].into());
+            engine
+                .process_inbound_track_packet(now, 0, false, pkt.encode_to_bytes().unwrap(), tap)
+                .unwrap();
+        }
+        assert!(engine.finish_ingest(now, tap));
+        let mut frames = Vec::new();
+        while let Some(event) = engine.step(now, tap).unwrap() {
+            if let RtspClientEvent::MediaFrame(item) = event {
+                let ts = item.frame.get_presentation_timestamp_ns();
+                if let MediaFrame::Audio { payload, .. } = item.frame {
+                    frames.push((item.frame_seq, ts, payload));
+                }
+            }
+        }
+        frames
+    }
+    let now = Instant::now();
+    let mut tap = MemoryTap::new();
+    let observed = run(now, &mut tap);
+    assert_eq!(observed.len(), 5);
+    assert_eq!(observed, run(now, &mut NoopTap));
+    let events = tap.snapshot();
+    let admissions = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source, decision, ..
+            }) => Some((*source, *decision)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(admissions.len(), 5);
+    let first = admissions[0].0;
+    assert!(
+        admissions[..4]
+            .iter()
+            .all(|(source, decision)| source.generation == Some(first.unit)
+                && *decision == TapRtpAdmission::Accepted)
+    );
+    let (reset, decision) = admissions[4];
+    assert_eq!(decision, TapRtpAdmission::Resynchronized);
+    assert_eq!(reset.generation, Some(reset.unit));
+    let gaps = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::SequenceGap {
+                source,
+                expected_seq,
+                actual_seq,
+            }) => Some((*source, *expected_seq, *actual_seq)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(gaps, [(admissions[1].0, 0, 1)]);
 }
 
 #[test]
@@ -819,7 +924,10 @@ a=control:control=video\r\n";
     let events = tap.snapshot();
     assert!(events.iter().any(|(_, e)| matches!(
         e,
-        TapEvent::Qos(TapQosEvent::SequenceGap { track_key: 0, .. })
+        TapEvent::Qos(TapQosEvent::SequenceGap {
+            source: client_utils::tap::TapRtpSource { track_key: 0, .. },
+            ..
+        })
     )));
     let kf_lineage = events
         .iter()

@@ -26,7 +26,7 @@ use codec_common::{
 use codec_opus::access_unit::OpusAccessUnit;
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::config::inspect_vp9_sample;
-use flate2::bufread::GzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
     codec_id::WebCodecsCodec,
@@ -64,8 +64,9 @@ struct TrackProperties {
     compression: Option<MsfCompression>,
 }
 
-/// MSF-02 §12.1 applies to both catalog and media payloads. Keep the normal
-/// path zero-copy. Never trust ISIZE or consume a second member as one object.
+/// MSF-02 §12.1 applies to both catalog and media payloads. RFC 1952 §2.2
+/// permits multiple members in one gzip file. Bound their combined output
+/// without trusting any member's ISIZE and validate the entire file.
 fn msf_payload(
     input: Bytes,
     track: Option<MsfCompression>,
@@ -79,7 +80,7 @@ fn msf_payload(
     if object.or(track) != Some(MsfCompression::Gzip) {
         return Ok(input);
     }
-    let mut decoder = GzDecoder::new(input.as_ref());
+    let mut decoder = MultiGzDecoder::new(input.as_ref());
     let mut output = Vec::new();
     decoder
         .by_ref()

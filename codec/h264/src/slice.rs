@@ -14,7 +14,8 @@ pub use parameters::pps_sps_id;
 use references::RefLimits;
 pub use references::{Mmco, PredictionWeights, RefMarking, RefModification, Weight};
 use wire_codec::{
-    BitCursor, FieldSpec, InspectLabel, InspectReport, SyntaxValue, WireSchema,
+    BitCursor, FieldSpec, InspectLabel, InspectReport, InspectValues, RefRole, SyntaxValue,
+    ValueInfo, ValueKey, ValueStatus, ValueTable, WireSchema,
     ebsp::invalid_escape,
     inspect::{OwnedRbspBitReader, TracedBitSource},
     inspect_rbsp,
@@ -64,13 +65,90 @@ impl AvcParameterSets {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
-pub enum SliceType {
-    P,
-    B,
-    I,
-    SP,
-    SI,
+// A normalized slice kind alone cannot select either of its two table rows.
+// Keep the constraint alongside the kind until the header takes ownership.
+struct SliceTypeCode {
+    kind: SliceType,
+    requires_uniform_type: bool,
+}
+
+impl InspectLabel for SliceTypeCode {
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.kind.inspect_label()
+    }
+
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        SliceType::TABLE.lookup(self.kind.code(self.requires_uniform_type).into())
+    }
+}
+
+macro_rules! slice_types {
+    ($($kind:ident = $single:literal | $uniform:literal, $description:literal;)+) => {
+        /// Coding type shared by the two corresponding entries in Table 7-6.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
+        pub enum SliceType {
+            $(
+                #[doc = $description]
+                $kind,
+            )+
+        }
+
+        impl SliceType {
+            const fn code(self, requires_uniform_type: bool) -> u8 {
+                match self {
+                    $(Self::$kind => if requires_uniform_type { $uniform } else { $single },)+
+                }
+            }
+        }
+
+        impl TryFrom<u64> for SliceTypeCode {
+            type Error = H264CodecError;
+
+            fn try_from(code: u64) -> H264CodecResult<Self> {
+                match code {
+                    $($single | $uniform => Ok(Self {
+                        kind: SliceType::$kind,
+                        requires_uniform_type: code == $uniform,
+                    }),)+
+                    _ => Err(invalid("slice_type outside 0..=9")),
+                }
+            }
+        }
+
+        impl InspectValues for SliceType {
+            const TABLE: &'static ValueTable = {
+                static TABLE: ValueTable = ValueTable::new(
+                    "h264.slice_type",
+                    &[media_standards::H264_V15.reference(RefRole::ValueTable, Some("Table 7-6"))],
+                    &[
+                        $(slice_type_row($single, stringify!($kind), $description),)+
+                        $(slice_type_row($uniform, stringify!($kind), concat!(
+                            $description, " All other slices in the coded picture must have the same type."
+                        )),)+
+                    ],
+                );
+                &TABLE
+            };
+        }
+    }
+}
+
+const fn slice_type_row(code: u64, label: &'static str, summary: &'static str) -> ValueInfo {
+    ValueInfo {
+        key: ValueKey::Exact(code),
+        label,
+        summary: Some(summary),
+        status: ValueStatus::Assigned,
+        refs: &[],
+    }
+}
+
+slice_types! {
+    P = 0 | 5, "Predictive slice.";
+    B = 1 | 6, "Bi-predictive slice.";
+    I = 2 | 7, "Intra slice.";
+    SP = 3 | 8, "Switching predictive slice.";
+    SI = 4 | 9, "Switching intra slice.";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
@@ -237,8 +315,13 @@ pub struct SliceHeader {
     pub nal_ref_idc: u8,
     /// Raster-scan address of the first macroblock (or macroblock pair in MBAFF frames) in this slice.
     pub first_mb_in_slice: u64,
-    /// Slice type codes 0 through 4 select P, B, I, SP and SI. Adding 5 declares that all slices of the picture share that type.
+    /// Coding type and optional picture-wide type constraint carried by one Exp-Golomb code.
+    #[wire(values = SliceType)]
     pub slice_type: SliceType,
+    /// This slice requires all other slices of the same coded picture to have its type.
+    /// False makes no claim about the types of the other slices.
+    #[wire(skip)]
+    pub requires_uniform_slice_type: bool,
     /// Identifies the active picture parameter set (0 to 255) governing this slice.
     pub pic_parameter_set_id: u8,
     /// Identifies the independently coded colour plane (0 for Y, 1 for Cb or 2 for Cr) in a 4:4:4 picture.
@@ -315,6 +398,11 @@ fn se(c: &mut impl BitCursor, field: FieldSpec, min: i64, max: i64) -> H264Codec
 }
 
 impl SliceHeader {
+    /// Recover the original Table 7-6 code, including the picture-wide constraint.
+    pub const fn slice_type_code(&self) -> u8 {
+        self.slice_type.code(self.requires_uniform_slice_type)
+    }
+
     /// H.264 §7.4.1.2.4. Compare consecutive primary VCL units using the
     /// signalled frame number before MMCO 5. Slice order and type may vary.
     pub fn same_picture(&self, other: &Self) -> bool {
@@ -384,14 +472,10 @@ impl SliceHeader {
         };
         let f = &Self::F;
         let first_mb_in_slice = ue(c, f.first_mb_in_slice, u32::MAX.into())?;
-        let slice_type = c.try_map_ue(f.slice_type, |v| match v {
-            0 | 5 => Ok(P),
-            1 | 6 => Ok(B),
-            2 | 7 => Ok(I),
-            3 | 8 => Ok(SP),
-            4 | 9 => Ok(SI),
-            _ => Err(invalid("slice_type outside 0..=9")),
-        })?;
+        let SliceTypeCode {
+            kind: slice_type,
+            requires_uniform_type: requires_uniform_slice_type,
+        } = c.try_map_ue(f.slice_type, SliceTypeCode::try_from)?;
         let pic_parameter_set_id = ue(c, f.pic_parameter_set_id, 255)? as u8;
         let (_, p) = sets
             .and_then(|s| s.pictures.get(&pic_parameter_set_id))
@@ -576,6 +660,7 @@ impl SliceHeader {
             nal_ref_idc: header.nal_ref_idc,
             first_mb_in_slice,
             slice_type,
+            requires_uniform_slice_type,
             pic_parameter_set_id,
             colour_plane_id,
             frame_num,

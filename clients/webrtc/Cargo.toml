@@ -24,7 +24,7 @@ tokio-util = { workspace = true, features = ["codec", "rt"] }
 tracing = { workspace = true }
 url = { workspace = true }
 
-client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
+client-utils = { workspace = true, default-features = false, features = ["rtp-lineage"] }
 codec-common = { workspace = true }
 iana-formats = { workspace = true }
 rtp-adapter = { workspace = true }

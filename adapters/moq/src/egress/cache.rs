@@ -8,7 +8,7 @@ use std::{
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::LocProperty,
-    primitives::{GroupId, Location, ObjectId, SubgroupId},
+    primitives::{GroupId, Location, ObjectId},
     transport::kvp::RawParamValue,
 };
 
@@ -30,7 +30,6 @@ pub struct FetchWindow {
     // An evicted group may end before the requested upper bound, with no
     // retained object to delimit its missing suffix in descending order.
     absent_tail: Option<Location>,
-    subgroup: Option<SubgroupId>,
     closed_through: Option<GroupId>,
     track_end: Option<Location>,
 }
@@ -42,7 +41,6 @@ impl FetchWindow {
             objects,
             gone: None,
             absent_tail: None,
-            subgroup: Some(SubgroupId(0)),
             closed_through: None,
             track_end: None,
         }
@@ -61,15 +59,6 @@ impl FetchWindow {
     /// Last requested position of the known absent suffix of the Gone group.
     pub fn absent_tail(&self) -> Option<Location> {
         self.absent_tail
-    }
-
-    pub fn with_datagram_delivery(mut self) -> Self {
-        self.subgroup = None;
-        self
-    }
-
-    pub fn subgroup_id(&self) -> Option<SubgroupId> {
-        self.subgroup
     }
 
     pub fn with_track_end(mut self, last: Location) -> Self {
@@ -462,9 +451,8 @@ mod tests {
         assert!(partial.ends_group(GroupId(5)));
         assert!(!partial.ends_group(GroupId(6)));
         assert_eq!(partial.with_track_end(d.location()).track_end(), None);
-        let live = snapshot(b.location(), d.location()).with_datagram_delivery();
+        let live = snapshot(b.location(), d.location());
         assert_eq!(live.gone(), None);
-        assert_eq!(live.subgroup_id(), None);
         assert!(!live.ends_group(GroupId(6)));
         let frozen = live.with_track_end(d.location());
         cache.withdraw();
@@ -493,6 +481,5 @@ mod tests {
         );
         assert!(window.ends_group(GroupId(3)));
         assert_eq!(window.objects(), &[a]);
-        assert_eq!(window.subgroup_id(), Some(SubgroupId(0)));
     }
 }

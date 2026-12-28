@@ -15,8 +15,9 @@ From the workspace root, with a fresh build directory:
     YAMS_BIN="$PWD/target/debug" python3 -B "$testdir/run.py"
 
 Reuse an existing in-tree imquic 134ccba build by setting IMQUIC_SOURCE to
-its root and skipping the source build. Only the temporary copy adds the
-missing native AUTHORITY option. All clients connect to 127.0.0.1.
+its root and skipping the source build. The temporary copy adds the missing
+native AUTHORITY option and synchronizes clock startup and shutdown with
+the subscriber. All clients connect to 127.0.0.1.
 """
 
 import json
@@ -31,6 +32,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from bisect import bisect_left
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
@@ -47,8 +49,9 @@ from verify import (
 )
 
 HERE = Path(__file__).resolve().parent
-# src/moq.c from meetecho/imquic@134ccba28182456d3a2ee999b3b73733da76f2cb.
+# Sources from meetecho/imquic@134ccba28182456d3a2ee999b3b73733da76f2cb.
 MOQ_C_SHA256 = "3c80785df11c408424a436daa29a80db389f2414dce7335c63ff1a72b095b93a"
+MOQ_PUB_SHA256 = "0cde1fbc0330262fc6cc0fd2d0f06a3d54cb25401a1116ca23c1ab21bc400439"
 
 
 def compile_peers(tmp, source):
@@ -56,11 +59,15 @@ def compile_peers(tmp, source):
     # address is the authority of the loopback URI (MOQT-23 §9.1.1).
     if sha256((source / "src/moq.c").read_bytes()).hexdigest() != MOQ_C_SHA256:
         raise ValueError("Expected unmodified imquic 134ccba src/moq.c")
+    if sha256((source / "examples/moq-pub.c").read_bytes()).hexdigest() != MOQ_PUB_SHA256:
+        raise ValueError("Expected unmodified imquic 134ccba examples/moq-pub.c")
     build = tmp / "imquic"
     shutil.copytree(source, build, symlinks=True, ignore=shutil.ignore_patterns(".git"))
     src = build / "src/moq.c"
-    if src.resolve() != src or (build / "src/.libs").is_symlink():
-        raise ValueError("Expected an in-tree imquic build")
+    clock = build / "examples/moq-pub.c"
+    for path in (src, clock):
+        if path.resolve() != path or (path.parent / ".libs").is_symlink():
+            raise ValueError("Expected an in-tree imquic build")
     marker = "parameters.path_set = TRUE;"
     code = src.read_text()
     assert code.count(marker) == 1
@@ -73,11 +80,23 @@ def compile_peers(tmp, source):
             + marker,
         )
     )
-    build_lib = sp.run(
-        ["make", "-C", build / "src", "-j2", "libimquic.la"], stdout=sp.PIPE, stderr=sp.STDOUT, text=True
-    )
-    if build_lib.returncode:
-        raise RuntimeError(build_lib.stdout[-2000:])
+    # Start ticking on subscription. Otherwise a minute rollover before the
+    # subscriber arrives consumes the first group without sending its prefix.
+    code = clock.read_text()
+    marker = "!g_atomic_int_get(&connected)"
+    assert code.count(marker) == 1
+    code = code.replace(marker, marker + " || !g_atomic_int_get(&send_objects)")
+    # PUBLISH_DONE queues a write on the transport thread. Wait for the
+    # receiver before withdrawing the namespace or shutting down QUIC.
+    marker = '"Publisher left");'
+    assert code.count(marker) == 1
+    clock.write_text('#include <stdio.h>\n' + code.replace(marker, marker + '\n\t(void)getchar();'))
+    for directory, target in (("src", "libimquic.la"), ("examples", "imquic-moq-pub")):
+        result = sp.run(
+            ["make", "-C", build / directory, "-j2", target], stdout=sp.PIPE, stderr=sp.STDOUT, text=True
+        )
+        if result.returncode:
+            raise RuntimeError(result.stdout[-2000:])
 
     # Reuse the configured Jansson include path even for local static installs.
     cfg = (source / "src/Makefile").read_text()
@@ -120,25 +139,48 @@ def stop(process):
             process.wait()
 
 
+def finish_subscriber(subscriber, tag, *, discovery=False):
+    # A direct imquic subscription exits on PUBLISH_DONE. Its callback and
+    # connection teardown both increment the demo's stop counter. A SIGINT
+    # during teardown can therefore force exit(1) before QLOG is flushed.
+    if discovery:
+        # Namespace subscriptions stay open for future announcements.
+        stop(subscriber)
+    else:
+        subscriber.wait(timeout=12)
+    assert subscriber.returncode == 0, f"{tag} exited with {subscriber.returncode}"
+
+
 def fragmented_input(path):
-    # Pause after the first fragment, inside the first video GOP. Letting
-    # the file run freely would make the history boundary depend on CPU load.
+    # Pause inside the first video GOP for discovery and FETCH. Index the
+    # actual fragment boundaries so we can also pace the live suffix by
+    # receiver progress, independent of how long the initial exchange took.
+    # At 25 fps with 20 ms Opus frames, split just after 200 ms. In this
+    # fixture the last audio frame in a GOP precedes the next IDR by 2.5 ms.
+    # A shorter split can put that frame in the next GOP's fragment.
     data = sp.check_output(
         ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-c", "copy", "-movflags",
-         "+empty_moov+default_base_moof+frag_keyframe", "-frag_duration", "190000", "-f", "mp4", "-"],
+         "+empty_moov+default_base_moof+frag_keyframe", "-frag_duration", "210000", "-f", "mp4", "-"],
         timeout=30,
     )
+    probe = sp.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "packet=pos", "-of", "json", "-"],
+        input=data, timeout=30,
+    )
+    positions = sorted(int(p["pos"]) for p in json.loads(probe)["packets"])
     # Small, explicitly sized top-level boxes in this generated fixture only.
+    ends = []
     offset = 0
     while offset + 8 <= len(data):
         size = int.from_bytes(data[offset:offset + 4], "big")
         assert 8 <= size <= len(data) - offset
         end = offset + size
         if data[offset + 4:offset + 8] == b"mdat":
-            assert end < len(data)
-            return data[:end], data[end:]
+            ends.append(end)
         offset = end
-    raise AssertionError("missing first video fragment")
+    assert len(ends) >= 2 and offset == len(data)
+    ends[-1] = len(data)  # Include the trailing index in the final write.
+    return [(data[start:end], bisect_left(positions, end)) for start, end in zip([0] + ends, ends)]
 
 
 def exercise(tmp, source, server_bin):
@@ -197,7 +239,8 @@ otlp_enable = false
             f"-M 23 -q -b 127.0.0.1 -d 5 -r 127.0.0.1 -R {relay_port or port} -S localhost -H /moq "
             f"{namespace} -l moq -J {options}"
         )
-        return start(tag, [exe, *args.split(), "-Q", qlog], linked)
+        clock_publisher = relay_port is not None and kind == "pub"
+        return start(tag, [exe, *args.split(), "-Q", qlog], linked, interactive=clock_publisher)
 
     def peer_trace(tag, authority):
         # The demo's debug logger labels stream type 0x05 as REQUEST_ERROR
@@ -241,8 +284,8 @@ otlp_enable = false
             relay_port = json.load(response)["moq"]["object_relay_port"]
         assert relay_port > 0 and relay_port != port
         relay = f"127.0.0.1:{relay_port}"
-        # Both unmodified example applications use a clock track outside
-        # the media namespace. Capture raw QLOG payloads only for this fixture.
+        # Use the clock track outside the media namespace. Capture raw QLOG
+        # payloads only for this fixture.
         pairs = {}
         for mode in ("subgroup", "datagram"):
             options = f"-N clock -D {mode} -f 7 -i 37 -x -Y"
@@ -256,10 +299,14 @@ otlp_enable = false
         for mode, (pub, sub) in pairs.items():
             tag = mode + "-sub"
             wait_for(f"{mode} clock objects", sub, lambda: len(PAYLOAD_LINE.findall(log(tag))) >= 2)
-            stop(pub)
-            wait_for(f"{mode} PUBLISH_DONE", sub, lambda: ">> PUBLISH_DONE" in log(tag))
-            stop(sub)
-            assert pub.returncode == sub.returncode == 0
+            pub.send_signal(signal.SIGINT)
+            try:
+                finish_subscriber(sub, tag)
+                assert ">> PUBLISH_DONE" in log(tag), f"Missing {mode} PUBLISH_DONE"
+            finally:
+                pub.stdin.close()
+            rc = pub.wait(timeout=5)
+            assert rc == 0, f"{mode}-pub exited with {rc}"
             verify_object_relay(mode, peer_trace(mode + "-pub", relay), peer_trace(tag, relay), log(tag))
             print(f"imquic {mode} clock payloads, locations and properties verified", flush=True)
 
@@ -284,11 +331,11 @@ otlp_enable = false
         return fetched
 
     def finish_subscription(subscriber, tag, role):
-        # PUBLISH_DONE can precede the last media callback. SIGINT also prints
-        # to stdout, so wait for the payload newline before stopping the demo.
-        wait_for("all LOC payloads", subscriber, lambda: complete_loc_samples(log(tag)) >= len(packets))
-        wait_for("three PUBLISH_DONE messages", subscriber, lambda: log(tag).count(">> PUBLISH_DONE") >= 3)
         if role == "discovery":
+            # PUBLISH_DONE can precede the last media callback. SIGINT also
+            # prints to stdout, so wait for the final payload newline first.
+            wait_for("all LOC payloads", subscriber, lambda: complete_loc_samples(log(tag)) >= len(packets))
+            wait_for("three PUBLISH_DONE messages", subscriber, lambda: log(tag).count(">> PUBLISH_DONE") >= 3)
             wait_for("NAMESPACE_DONE", subscriber, lambda: ">> NAMESPACE_DONE" in log(tag))
             expected = {
                 "setup": 1, "request_ok": 2, "namespace": 1, "publish": 3,
@@ -296,15 +343,19 @@ otlp_enable = false
             }
         else:
             expected = {"setup": 1, "subscribe_ok": 3, "publish_done": 3}
-        stop(subscriber)
+        finish_subscriber(subscriber, tag, discovery=role == "discovery")
+        output = log(tag)
+        assert complete_loc_samples(output) >= len(packets), f"{tag} ended without all LOC payloads"
+        assert output.count(">> PUBLISH_DONE") >= 3, f"{tag} ended without three PUBLISH_DONE messages"
         actual = controls(tag, authority, role)
         assert actual == expected, actual
-        return objects(log(tag))
+        return objects(output)
 
     def publish_from_rust():
         tag = "rust-discovery"
         stream = "from-rust"
-        head, tail = fragmented_input(tmp / "input.mp4")
+        (head, _), *tail = fragmented_input(tmp / "input.mp4")
+        assert tail[-1][1] == len(packets)
         tx = start(
             "rust-sender",
             [*cli, "push", f"moqt://{authority}/moq/live/{stream}",
@@ -340,7 +391,14 @@ otlp_enable = false
 
         wait_for("all three Fills", subscriber, lambda: initial_fill_group() is not None)
         fetched = fetch_prefix("rust-fetch", stream, initial_fill_group())
-        tx.communicate(input=tail, timeout=45)
+        # The real-time pacer catches up after blocked stdin. Wait for each
+        # fragment, including the mixer's trailing samples, before letting
+        # another group compete for the bounded live queue.
+        for fragment, total in tail[:-1]:
+            tx.stdin.write(fragment)
+            tx.stdin.flush()
+            wait_for(f"{total} Rust LOC payloads", subscriber, lambda: complete_loc_samples(log(tag)) >= total)
+        tx.communicate(input=tail[-1][0], timeout=45)
         assert tx.returncode == 0, log("rust-sender")[-500:]
         received = finish_subscription(subscriber, tag, "discovery")
         print("YAMS CLI publisher to imquic namespace and track discovery subscriber", flush=True)
