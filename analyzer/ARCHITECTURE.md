@@ -382,10 +382,27 @@ configuration. A citation alone says nothing about which checks ran.
   A continuous description change can release earlier implicit displays while
   starting new reference history. A skipped sample prevents that release.
   Oversized samples retain their inspected syntax with a diagnostic.
-  For a single clear AV2 track, the CLI's `extract --av2-annex-b` target uses
-  the [adapter extractor](../adapters/mp4/src/demux/annex_b.rs) to reconstruct
-  a length-prefixed OBU stream. Planning processes the entire range before
-  creating a destination. A required visual group or a gap can rule out export.
+  For flat MP4, export planning checks positive decode steps and the final
+  composition offset range using the [writer's clock](../adapters/mp4/src/mux/timing.rs).
+  Rounding uses the actual clip origin after any rewind. An edit can exclude
+  a sample from presentation while its bytes still supply a required reference
+  or release an earlier picture. The CLI's `extract --av2-annex-b` target and
+  the desktop export dialog use the [adapter extractor](../adapters/mp4/src/demux/annex_b.rs)
+  for a consecutive range from one clear sample entry. That stream carries
+  neither MP4 timestamps nor an associated alpha track. Planning checks the
+  entire range before creating a destination and rejects any required visual
+  association that the output would lose.
+- **AV2 alpha tracks.** The [association resolver](inputs/src/ingest/mp4/alpha.rs)
+  retains the physical auxiliary track and checks its `auxv` handler, `cdsc`
+  link and single alpha channel in `pixi`. A valid pair has one selectable
+  colour presentation. The [pair timeline](../adapters/mp4/src/av2/pair.rs)
+  checks the two decode clocks, then matches releases in presentation order.
+  Their producer and release records can differ on each track. A time selection
+  includes both release instructions. Preview replays the two histories
+  independently and attaches the matching opacity plane. MP4 export keeps both
+  sample sequences, their separate composition offsets and the shared edit.
+  A broken link or a missing match cannot silently turn the picture opaque.
+- **OBU stream recovery.**
   For length-prefixed OBUs, advance past a terminated zero length by its exact
   encoded width. On an incomplete length or payload keep the remaining bytes
   in that record. Beyond `Av2ObuStream::MAX_OBUS`, inspection and indexing
@@ -968,8 +985,10 @@ prediction traces or measured reference usage.
   reference pictures generated under H.266 §8.3.4 use neutral sample planes.
   Generated long-term, inter-layer or resampled references, mixed NAL types
   and missing active references prevent reconstruction. The decoder also
-  checks reference geometry and can translate a coded reference for supported
-  equal-scale window changes. Match the decoded POC, crop
+  checks reference geometry. The [resampling path](../codec/vvc/src/decode/rpr.rs)
+  uses the post-merge motion field and the two scaling windows. For supported
+  blocks it combines scaled prediction, explicit weights and residuals
+  before in-loop filtering and insertion into the DPB. Match the decoded POC, crop
   and plane layout to the indexed producer. Decoded picture hash SEI checks
   use the uncropped component planes and belong to that producer.
   [Coding unit capture](decode/src/elementary/vvc_blocks.rs) maps luma leaves
@@ -982,7 +1001,11 @@ prediction traces or measured reference usage.
   layers use the verified references and global motion parameters. Switch
   and RAS pictures require a backend representation that preserves reference
   distances and the active prediction and restoration tools. The decoder
-  joins complete tile groups without changing the source index. Picture
+  joins complete tile groups without changing the source index. Multi-frame
+  headers can change the coded dimensions, segmentation table or tile grid.
+  The backend copy must preserve each effective boundary. [Bridge pictures](../codec/av2/src/decode/bridge.rs)
+  use ungrained references and can feed another bridge. Ordinary prediction
+  from a bridge and reads requiring unavailable source padding are rejected. Picture
   selection returns the reconstruction before film grain synthesis. Display
   selection applies the model and seed of the actual display instruction
   after cropping. SEF can add, replace or remove grain on a fresh display
@@ -991,7 +1014,7 @@ prediction traces or measured reference usage.
   A redisplay has its own verdict. A passing whole-frame declaration cannot
   mask a failing plane or establish a separate result for each component.
   Both modes reject selected custom quantization matrices, BRU tile activation,
-  unsupported multi-frame overrides and prediction distances above 127.
+  unsupported grid changes and prediction distances above 127.
   The [selection tests](cli/tests/probe/video.rs) cover delayed and repeated
   presentations, including two displays triggered by one IVF record.
 

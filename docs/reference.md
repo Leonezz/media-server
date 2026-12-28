@@ -187,14 +187,14 @@
 - **接收顺序。** SDP 中 `sprop-max-don-diff` 缺省或为零时按序接收。值为 1 至 32,767 时须同时声明非零的 `sprop-depack-buf-bytes`，本地上限为 8 MiB。接收端先重组完整 NAL，再按解码顺序号（DON）重排。超出缓冲上限或依赖 SSRC 专属参数集时拒绝交付。发生缺口后需重新等到有效 IDR。
 - **选层声明。** [RTP 轨道绑定](../formats/rtp/src/codec/vvc/operating.rs)将 `sprop-sublayer-id` 作为 TemporalId 上限。`sprop-ols-id` 需要能从 VPS 确认所选输出层集只含一个可独立解码的层。声明与实际 NAL 及带内参数集必须相符。Rust 调用方可用 `VvcSendMode::with_ols_id` 和 `with_sublayer_id` 指定发送约束。发送方需提供已满足约束的码流。
 - **发送顺序。** 客户端推流和服务端分发默认都按解码顺序发送。Rust 调用方可分别设置 [`RtspClientEngineConfig.vvc_send_mode`](../clients/rtsp/src/engine.rs) 和 [`RtspServer::with_vvc_send_mode`](../servers/rtsp/src/server.rs)。[`VvcSendMode::slice_first(bytes)`](../formats/rtp/src/codec/vvc/parameters.rs) 只把同一访问单元的首个切片及其全部分片移到相邻前缀 NAL 之前，声明的最大 DON 差为 1。缓冲容量须能容纳实际重排数据。命令行没有这个开关。
-- **MPEG-TS。** 单层 VVC 使用 PMT `0x33`，按访问单元分隔符（AUD）定界。读写器可处理跨 PES 的画面，写出时按需补入 AUD 和参数集。SRT、RIST Simple / Main 和本地 TS 复用同一适配器。同一空间层也可以分多个 PID 传输。基础流用 `0x33`，附加时间子集用 `0x34`。接收端按 [PMT 层级关系](../formats/mpegts/src/psi/vvc_program.rs)确定归属，各 PID 独立组帧后按 DTS 合并。层级有歧义、时间层不符或需要跨空间层合并时拒绝交付。Rust 封装器可用 [`VvcTemporalPlan`](../formats/mpegts/src/psi/temporal.rs) 分配从零开始、连续且互不重叠的 TemporalId 范围。HLS 客户端可以读 TS 分片，服务端的 HLS 和 DASH 输出使用 CMAF。
+- **MPEG-TS。** 单层 VVC 使用 PMT `0x33`，按访问单元分隔符（AUD）定界。读写器可处理跨 PES 的画面，写出时按需补入 AUD 和参数集。SRT、RIST Simple / Main 和本地 TS 复用同一适配器。同一空间层也可以分多个 PID 传输。基础流用 `0x33`，附加时间子集用 `0x34`。接收端按 [PMT 层级关系](../formats/mpegts/src/psi/vvc_program.rs)确定归属，各 PID 独立组帧后按 DTS 合并。层级有歧义、时间层不符或需要跨空间层合并时拒绝交付。Rust 封装器可用 [`VvcTemporalPlan`](../formats/mpegts/src/psi/temporal.rs) 分配从零开始、连续且互不重叠的 TemporalId 范围。通过 [`MpegTsMuxPlan::try_new`](../adapters/mpegts/src/mux.rs) 把计划交给 SRT 或 RIST 的客户端推流配置 `mux` 或服务端分发配置 `egress_mux`。默认只用一个视频 PID。显式指定时间层计划后，视频轨仅接受符合计划的 VVC。HLS 客户端可以读 TS 分片，服务端的 HLS 和 DASH 输出使用 CMAF。
 - **容器限制。** 项目尚未取得 ISO/IEC 14496-15:2024 正文，未实现 VVC 的 MP4 样本映射。录制请选择 `.ts`。VVC 暂不能走 MP4、CMAF、HTTP-fMP4、服务端 HLS / DASH、WebRTC、RTMP、HTTP-FLV 或 MoQ。
 
 <a id="av2-isobmff"></a>
 
 #### AV2 的实验性 MP4 和直播路径
 
-文件读写和直播适配采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。两种样本项都要求 `ftyp` 声明 `av02` 品牌。每个样本恰好包含一个完整时间单元，可以有多幅画面。多帧头（MFH）随样本携带。样本内不放时间分隔符、填充或内容解释（CI）OBU。可表达的色彩、位深和像素宽高比写入容器。多层、无法映射的元数据和 AV2 加密轨道不受支持。
+文件读写和直播适配采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。两种样本项都要求 `ftyp` 声明 `av02` 品牌。每个样本恰好包含一个完整时间单元，可以有多幅画面。多帧头（MFH）随样本携带。样本内不放时间分隔符、填充或内容解释（CI）OBU。可表达的色彩、位深和像素宽高比写入容器。当前直播路径限单层、单视频轨。无法映射的元数据和 AV2 加密轨道不受支持。
 
 | 样本项 | 解码配置 | 选择方式 |
 | --- | --- | --- |
@@ -202,7 +202,8 @@
 | `au02` | `au2C` 声明 profile、level 和 tier 上限，实际序列头在带内提供 | Rust 封装器可用 `new_with_av2_entry` 指定 `Av2SampleEntryKind::Au02`。直播使用 [`Fmp4StreamMuxConfig.av2_entry`](../adapters/mp4/src/live.rs) 或 [`CmafSegmenterConfig.av2_entry`](../adapters/mp4/src/cmaf.rs)。命令行没有样本项开关 |
 
 - **起播与变更。** 写出新样本描述需要能独立起播的闭环关键帧和已知的画面尺寸。普通 MP4 可在满足条件时切换描述。连续 fMP4 输出遇到已有初始化段无法表达的新配置时报错。CMAF 推流要在首个 AV2 视频样本验证通过后才发布，只有初始化段无法开流。CMAF 同一轨道的 profile、单画面标志、level、tier、色度格式、位深和初始显示延迟须保持一致。
-- **选择分片。** HTTP-fMP4 可直接拉流。YAMS 拉取 HLS / LL-HLS 时读取主播放列表中所选变体的 `CODECS`，拉取 DASH 时先读所选 `Representation` 的 `codecs`，缺省时继承 `AdaptationSet`。其中须有且仅有一个与该视频轨全部样本描述匹配的 AV2 声明，例如 `av02.0000M`。`av02` 需要能从 `av2C` 唯一确定序列，`au02` 按 `au2C` 的上限匹配。仅提供 HLS 媒体播放列表、声明缺失或重复、使用保留值或不支持的描述符扩展、与初始化段不符时均会被[清单校验](../adapters/mp4/src/track/manifest.rs)拒绝。
+- **选择分片。** HTTP-fMP4 可直接拉流。YAMS 拉取 HLS / LL-HLS 时读取主播放列表中所选变体的 `CODECS`，拉取 DASH 时先读所选 `Representation` 的 `codecs`，缺省时继承 `AdaptationSet`。其中须有且仅有一个与该视频轨全部样本描述匹配的 AV2 声明，例如 `av02.0000M`。也接受带有单个编码和完整 CICP 三元组的描述符，例如 `desc.codec=av02.0000M+colr=1.13.1`。色彩声明必须与实际轨道相符。描述符中要求额外视图、图层或子采样处理的组合不可用。`av02` 需要能从 `av2C` 唯一确定序列，`au02` 按 `au2C` 的上限匹配。仅提供 HLS 媒体播放列表、声明缺失或重复、使用保留值或不支持的描述符扩展、与初始化段不符时均会被[清单校验](../adapters/mp4/src/track/manifest.rs)拒绝。
+- **文件中的透明度轨。** 按草案 §3.5.1.1，独立的 `auxv` 轨用 `cdsc` 指向颜色轨，样本项的 `pixi` 只有一个通道，`channel_idc` 为 5。Analyzer 可将支持的单色透明度轨与颜色轨配对，按显示时间合成预览。两轨须有相同的解码节奏，画面尺寸、像素宽高比和显示变换须匹配。允许两轨独立重排或再次显示画面。无法确定唯一配对、显示时间不匹配或缺少所需画面时，保留可检查的轨道信息，禁止丢弃透明度后继续导出。
 - **协议限制。** 项目尚未采用 AV2 的 RTP 载荷标准，无法通过 `AV2/90000` 协商 RTSP 或 WebRTC。AV2 也不支持 MPEG-TS、RTMP、HTTP-FLV 或 MoQ。
 
 ---
@@ -651,12 +652,12 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 **VVC 的参考与输出。** [解码图像缓冲区（DPB）](../codec/vvc/src/output.rs) 依据画面顺序计数（POC）、每个切片的长短期参考列表和重排限制确定显示顺序。码流结束单元（EOB）可触发剩余输出。单独的序列结束单元（EOS）或文件读完都不会触发剩余画面显示。
 
 - 独立起播标记要求配置齐全且不依赖更早后缀 APS 的 IDR。解码器还可从满足刷新条件的 CRA 或 GDR 重放。从 CRA 冷启动时跳过关联的 RASL。GDR 恢复期间按 H.266 §8.3.4 为允许生成的短期参考图填充中性样本，恢复前的画面不显示。需生成长期、层间或重采样参考图时拒绝重建。若依赖先前的后缀 APS，须从提供它的访问单元开始重放。
-- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
+- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
 
 **AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)从闭环关键帧开始，对每个独立扩展层分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
 
 - 一条指令可触发多幅画面显示。显示已有帧（SEF）可再次显示参考槽中的画面，无需生成第二幅重建图像。遇到历史中断、顺序冲突或不支持的层依赖时停止推导。仅到达文件末尾不会强行输出等待中的画面。
-- [原生像素重建](../codec/av2/src/decode.rs)支持 X0/M0 的 8 位或 10 位单色、4:2:0，要求参考历史连续且分块完整。常规时间分层码流会按实际参考列表和全局运动参数重建。支持符合后端约束的 Switch 和 RAS 画面，包括部分受限参考、CCSO 和 Wiener 滤波组合。多个分块组会在送入解码器时合并，原始位置仍可检查。选用自定义量化矩阵、BRU 分块激活、部分多帧头覆盖、展开后的预测距离超过 127、同一时间单元混用多个序列，或缺少闭环重启点时无法重建。
+- [原生像素重建](../codec/av2/src/decode.rs)支持 X0/M0 的 8 位或 10 位单色、4:2:0，要求参考历史连续且分块完整。常规时间分层码流会按实际参考列表和全局运动参数重建。支持符合后端约束的 Switch 和 RAS 画面，包括部分受限参考、CCSO 和 Wiener 滤波组合。多个分块组会在送入解码器时合并，原始位置仍可检查。多帧头可覆盖尺寸、分段表和分块网格，解码时核对实际生效值。[桥接帧](../codec/av2/src/decode/bridge.rs)可从已验证的参考槽重建，也可引用先前的桥接帧。普通预测直接使用桥接帧、源图所需的边缘样本不可用、选用自定义量化矩阵、BRU 分块激活、无法保留原有分块边界、展开后的预测距离超过 127、同一时间单元混用多个序列，或缺少闭环重启点时无法重建。
 - 用 `--picture` 检查合成胶片颗粒前的重建样本。用 `--display` 查看显示事件时，Analyzer 先裁剪，再按显示指令选用的模型和种子在副本上合成颗粒。SEF 可添加、替换或移除颗粒，参考图像保持原样。
 - [帧元数据](../analyzer/inputs/src/ingest/elementary/av2_metadata.rs)记录声明、更新、取消和继承的来源。时间码的时、分、秒可分别追溯到不同的 OBU。码流携带解码帧哈希时，`doctor --decode` 会按声明核对重建或显示时的整帧、分量 MD5。显示已有帧时单独核验本次显示。整帧通过但某个分量不符时仍报告 `PICTURE_HASH_MISMATCH`。
 
@@ -678,16 +679,18 @@ AV2 样例的记录 1 依次显示画面 2 和画面 1。选择显示事件 2 �
 
 **导出。** 提取裸流选区会保留原始单元，不补写参数集。AV2 可用 `yam_client` 录制或转封装为符合上述约束的 MP4。Analyzer 的 [MP4 裁剪导出](../analyzer/inputs/src/export/mp4.rs)保留已验证的 `av02` 或 `au02` 样本项、压缩样本和合成时间偏移。首个视频样本和切换样本项后的首帧都必须是闭环随机访问点。同一样本项内的配置更新仍须符合该项声明的限制。
 
+选择已配对的 AV2 颜色轨会自动带上透明度轨。导出时保留两条轨道各自的合成时间和两者共同的可见区间。时间选区会包含触发延迟显示所需的样本，必要时回溯到两轨均可重放的位置。预检会按选区的实际起点换算目标时钟。如果两个解码时间在目标时基下合为同一刻，或者合成偏移无法表示，将在创建文件前报错。
+
 <a id="av2-annex-b"></a>
 
-**从 MP4 提取 AV2 裸流。** `yams-probe extract --av2-annex-b` 从一个未加密的 AV2 视频轨生成带长度前缀的 OBU 流。选区必须包含可独立起播的首帧。多条视频轨用 `--video-track` 指定从零开始的轨道编号。输出不含音频和容器时间戳。默认会回溯到可起播位置，`--no-snap-idr` 要求从指定位置开始。
+**从 MP4 提取 AV2 裸流。** 桌面导出对话框和 `yams-probe extract --av2-annex-b` 都能从一个未加密的 AV2 视频轨生成带长度前缀的 OBU 流。选区必须包含可独立起播的首帧。多条视频轨用 `--video-track` 指定从零开始的轨道编号。输出不含音频和容器时间戳。默认会回溯到可起播位置，`--no-snap-idr` 要求从指定位置开始。
 
 ```bash
 yams-probe extract input.mp4 --av2-annex-b --from 0ms --to 120ms --clock dts --dry-run
 yams-probe extract input.mp4 --av2-annex-b --from 0ms --to 120ms --clock dts -o clip.av2
 ```
 
-[`--dry-run`](../analyzer/cli/src/extract.rs) 与实际写出使用同一套[选区与逐样本校验](../analyzer/inputs/src/export/mp4.rs)，预先报告输出记录数和字节数。描述变化时重新核对起播条件。缺失样本、样本尺寸超出声明、依赖尚不支持的样本组或无法在裸流保留的容器属性时拒绝导出。仍可在索引中检查可解析的样本和错误来源。
+[`--dry-run`](../analyzer/cli/src/extract.rs) 与实际写出使用同一套[选区与逐样本校验](../analyzer/inputs/src/export/mp4.rs)，预先报告输出记录数和字节数。按草案 §3.4.1，一个裸流的全部样本必须来自同一个样本项。关联透明度轨、缺失样本、样本尺寸超出声明、依赖尚不支持的样本组或无法在裸流保留的容器属性时拒绝导出。仍可在索引中检查可解析的样本和错误来源。
 
 ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
 
