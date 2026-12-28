@@ -69,12 +69,14 @@ fn fields_weave_in_either_order_and_reject_incomplete_or_mixed_pairs() {
     let top = coding(1);
     let bottom = coding(2);
     let flat = payload(1, &format!("00001 0 1 1 {DC}"));
-    let mut second = I.to_vec();
-    second[5] |= 0x40;
     for (a, b) in [(&top, &bottom), (&bottom, &top)] {
-        let f = decode(&mut decoder, &[I, a, FIRST, &second, b, &flat]).unwrap();
+        let mut other = b.clone();
+        other[7] |= 0x10; // Independent q_scale_type.
+        let f = decode(&mut decoder, &[I, a, FIRST, I, &other, &flat]).unwrap();
         assert_eq!(f.first_picture().temporal_reference, 0);
-        assert_eq!(f.second_field().unwrap().temporal_reference, 1);
+        assert_eq!(f.second_field().unwrap().temporal_reference, 0);
+        assert!(!f.first_picture().coding.q_scale_type);
+        assert!(f.second_field().unwrap().coding.q_scale_type);
         for (i, row) in f.visible_rows(Plane::Luma).enumerate() {
             if (i % 2 == 0) == (a == &top) {
                 assert_eq!(row[0], if i < 16 { 130 } else { 0 });
@@ -275,4 +277,66 @@ fn dimensions_are_bounded_before_allocating_or_decoding_a_slice() {
             ..
         }
     ));
+}
+
+#[test]
+fn temporal_reference_must_match_except_for_low_delay_big_pictures() {
+    let mut other = I.to_vec();
+    other[5] |= 0x40;
+    let pair = &[I, &coding(1), FIRST, &other, &coding(2), FIRST];
+    let cfg = config(16, 32, false, 1);
+    let mut decoder = Decoder::from_config(cfg.clone()).unwrap();
+    assert!(matches!(
+        decode(&mut decoder, pair),
+        Err(VideoError::Invalid {
+            field: "second_field.temporal_reference",
+            value: 1
+        })
+    ));
+    let mut low = cfg.to_vec();
+    low[SEQUENCE.len() + 9] |= 0x80;
+    let mut decoder = Decoder::from_config(low.into()).unwrap();
+    let f = decode(&mut decoder, pair).unwrap();
+    assert_eq!(f.first_picture().temporal_reference, 0);
+    assert_eq!(f.second_field().unwrap().temporal_reference, 1);
+}
+
+#[test]
+fn misplaced_extensions_are_distinct_from_unsupported_scalable_tools() {
+    let cfg = config(16, 16, true, 1);
+    let q = bits(0xb5, &[(4, 3), (4, 0)]);
+    let scalable = bits(0xb5, &[(4, 5), (4, 13)]);
+    let spatial = bits(0xb5, &[(4, 9), (4, 13)]);
+    let mut decoder = Decoder::from_config(cfg.clone()).unwrap();
+    for ext in [&q[..], IC, EXT, &spatial] {
+        assert!(matches!(
+            Decoder::from_config([&cfg[..], ext].concat().into()),
+            Err(VideoError::Invalid { .. })
+        ));
+    }
+    for ext in [IC, EXT, &scalable] {
+        assert!(matches!(
+            decode(&mut decoder, &[I, IC, ext, FIRST]),
+            Err(VideoError::Invalid { .. })
+        ));
+    }
+    assert!(matches!(
+        Decoder::from_config([&cfg[..], &scalable].concat().into()),
+        Err(VideoError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        decode(&mut decoder, &[I, IC, &spatial, FIRST]),
+        Err(VideoError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn configuration_checks_image_budget_without_a_picture() {
+    let mut cfg = config(4095, 4095, true, 3).to_vec();
+    for (extension, resource) in [(0xa0, "image pixels"), (0x20, "padded component samples")] {
+        cfg[SEQUENCE.len() + 6] = extension;
+        assert!(
+            matches!(Decoder::from_config(Bytes::copy_from_slice(&cfg)),Err(VideoError::Limit{resource:what,..}) if what==resource)
+        );
+    }
 }

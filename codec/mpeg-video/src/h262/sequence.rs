@@ -350,6 +350,18 @@ impl<'a> Sequence<'a> {
         )
     }
 
+    /// §6.3.3 rounds an interlaced sequence to complete field pairs.
+    pub(super) fn macroblock_dimensions(self) -> (u16, u16) {
+        const MB_SIDE: u16 = 16;
+        let (width, height) = self.dimensions();
+        let rows = if self.extension.progressive_sequence {
+            height.div_ceil(MB_SIDE)
+        } else {
+            height.div_ceil(2 * MB_SIDE) * 2
+        };
+        (width.div_ceil(MB_SIDE), rows)
+    }
+
     pub fn bit_rate(self) -> u64 {
         let rate = (u64::from(self.extension.bit_rate_extension) << RATE_BITS)
             | u64::from(self.header.bit_rate_value);

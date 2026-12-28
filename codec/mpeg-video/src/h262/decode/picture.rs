@@ -3,7 +3,10 @@
 //! field-local overrides are staged until the entire sample is accepted.
 use std::sync::Arc;
 
-use super::{Quantisers, grid::Scan};
+use super::{
+    Quantisers,
+    grid::{FrameLayout, Scan},
+};
 use crate::{
     VideoError, VideoResult,
     error::{invalid, unsupported},
@@ -19,6 +22,7 @@ pub(super) struct Parameters {
     header: SequenceHeader,
     extension: SequenceExtension,
     pub display: Option<SequenceDisplay>,
+    pub layout: FrameLayout,
 }
 
 impl Parameters {
@@ -84,6 +88,17 @@ impl<'a> Sample<'a> {
                     return Err(invalid(
                         "second_field.picture_structure",
                         u8::from(next.context.coding.picture_structure),
+                    ));
+                }
+                // §6.3.9 Note 1 permits different references if the first
+                // low-delay field is a big picture. VBV removal timing is
+                // external to this decoder. Preserve both values in that case.
+                if !active.params.extension.low_delay
+                    && first.header.temporal_reference != next.header.temporal_reference
+                {
+                    return Err(invalid(
+                        "second_field.temporal_reference",
+                        next.header.temporal_reference,
                     ));
                 }
                 Some(next)
@@ -192,15 +207,18 @@ impl<'a> Input<'a> {
         let mut display = None;
         self.extensions(|ext| {
             let ExtensionData::Display(d) = &ext.data else {
-                return Err(unsupported(
-                    "sequence extension",
-                    u8::from(ext.extension_start_code_identifier),
-                ));
+                let id = ext.extension_start_code_identifier;
+                return Err(if id == ExtensionId::SequenceScalable {
+                    unsupported("sequence extension", u8::from(id))
+                } else {
+                    invalid("extension_start_code_identifier", u8::from(id))
+                });
             };
             display = Some(*d);
             Ok(())
         })?;
         let params = Arc::new(Parameters {
+            layout: FrameLayout::try_new(Sequence { header, extension })?,
             header: header.clone(),
             extension: *extension,
             display,
@@ -262,10 +280,18 @@ impl<'a> Input<'a> {
                             | ExtensionId::ItuT
                     ) => {}
                 _ => {
-                    return Err(unsupported(
-                        "picture extension",
-                        u8::from(ext.extension_start_code_identifier),
-                    ));
+                    let id = ext.extension_start_code_identifier;
+                    return Err(
+                        if matches!(
+                            id,
+                            ExtensionId::PictureSpatialScalable
+                                | ExtensionId::PictureTemporalScalable
+                        ) {
+                            unsupported("picture extension", u8::from(id))
+                        } else {
+                            invalid("extension_start_code_identifier", u8::from(id))
+                        },
+                    );
                 }
             }
             Ok(())

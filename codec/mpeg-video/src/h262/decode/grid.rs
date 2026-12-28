@@ -9,7 +9,6 @@ use crate::{
     h262::{
         Sequence,
         codes::{ChromaFormat, PictureStructure},
-        slice::NonScalable,
     },
 };
 
@@ -71,7 +70,7 @@ impl Grid {
             (pair / 2, pair % 2)
         };
         // 4:2:0 chroma always has a single block per component.
-        let interleaved = field_dct && l.mb_height == MB;
+        let interleaved = matches!(address.scan, Scan::Frame) && field_dct && l.mb_height == MB;
         let x = address.column * l.mb_width + right * SIDE;
         let y = address.row * l.mb_height + bottom * if interleaved { 1 } else { SIDE };
         let step = if interleaved { 2 } else { 1 };
@@ -124,8 +123,11 @@ pub(super) struct Address {
 
 pub(super) struct Image([Grid; 3]);
 
-impl Image {
-    pub fn new(sequence: Sequence<'_>, ctx: NonScalable<'_>, scan: Scan) -> VideoResult<Self> {
+pub(super) struct FrameLayout([Layout; 3]);
+
+impl FrameLayout {
+    pub fn try_new(sequence: Sequence<'_>) -> VideoResult<Self> {
+        let (columns, rows) = sequence.macroblock_dimensions();
         let (w, h) = sequence.dimensions();
         let (width, height) = (usize::from(w), usize::from(h));
         if width * height > MAX_PIXELS {
@@ -137,17 +139,12 @@ impl Image {
         let luma = Layout {
             width,
             height,
-            stride: usize::from(ctx.columns()) * MB,
-            lines: usize::from(ctx.rows())
-                * MB
-                * match scan {
-                    Scan::Frame => 1,
-                    Scan::Field(_) => 2,
-                },
+            stride: usize::from(columns) * MB,
+            lines: usize::from(rows) * MB,
             mb_width: MB,
             mb_height: MB,
         };
-        let chroma = match ctx.chroma {
+        let chroma = match sequence.extension().chroma_format {
             ChromaFormat::Yuv420 => luma.subsampled(2, 2),
             ChromaFormat::Yuv422 => luma.subsampled(2, 1),
             ChromaFormat::Yuv444 => luma,
@@ -159,9 +156,15 @@ impl Image {
                 limit: MAX_PADDED_SAMPLES,
             });
         }
-        Ok(Self([luma, chroma, chroma].map(Grid::new)))
+        Ok(Self([luma, chroma, chroma]))
     }
 
+    pub fn allocate(&self) -> Image {
+        Image(self.0.map(Grid::new))
+    }
+}
+
+impl Image {
     pub fn write(&mut self, address: Address, field_dct: bool, blocks: &[Residual<'_>]) {
         for block in blocks {
             self.0[block.plane() as usize].write(address, field_dct, block);

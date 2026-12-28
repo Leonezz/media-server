@@ -16,8 +16,8 @@ use crate::{
     h262::{Headers, PictureCoding, Sequence, SequenceDisplay, codes::PictureType},
 };
 
-/// A coded picture. Complementary fields keep independent temporal
-/// references and coding flags (§6.3.10).
+/// One picture's coding flags and display-order reference. Low-delay
+/// field pairs may carry distinct references (§6.3.9, Note 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PictureInfo {
     pub temporal_reference: u16,
@@ -80,6 +80,20 @@ pub struct Decoder {
     active: Option<Active>,
 }
 
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder")
+            .field(
+                "dimensions",
+                &self
+                    .active
+                    .as_ref()
+                    .map(|a| a.params.sequence().dimensions()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl Decoder {
     /// Initialise from the sequence portion of an elementary stream.
     /// Group, picture and slice units are not configuration data.
@@ -100,10 +114,9 @@ impl Decoder {
         check_cancelled(&mut cancelled)?;
         let headers = Headers::decode_exact(raw.clone())?;
         let sample = Sample::plan(&headers, self.active.as_ref())?;
-        let sequence = sample.active.params.sequence();
         let first = &sample.first;
         check_cancelled(&mut cancelled)?;
-        let mut image = Image::new(sequence, first.context, first.scan)?;
+        let mut image = sample.active.params.layout.allocate();
         first.reconstruct(&raw, &mut image, &mut cancelled)?;
         if let Some(second) = &sample.second {
             second.reconstruct(&raw, &mut image, &mut cancelled)?;
