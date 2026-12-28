@@ -370,6 +370,48 @@ fn full_width_intra_columns_check_wpp_before_returning_uhd_pixels() {
 }
 
 #[test]
+fn uhd_isp_columns_share_preflight_and_keep_directional_filter_order() {
+    // CTU 128, MaxTbSizeY 32, 260 ISP CUs. Each 2160-line column
+    // pair costs at most 63,936 slots including preserved splits.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-isp-uhd.vvc");
+    let frame = &assemble(bytes)[0];
+    let sps = frame.config().sequence();
+    assert!(sps.sps_isp_enabled_flag);
+    assert_eq!(sps.sps_max_luma_transform_size_64_flag, Some(false));
+    let batch = VvcOutputOrder::default().observe(frame, ()).unwrap();
+    DecodeSupport::default().advance(frame, &batch).unwrap();
+    let pictures = alongside(bytes, 16 * BUDGET);
+    let pic = &pictures[0];
+    assert_eq!(
+        native_sha256(pic),
+        "1c1aa3ad86124cd90d6f1842b73d4078d9c6bbe13ab8dc113454a861fb370058"
+    );
+    // Repeating vertical internal edges or dropping horizontal ones
+    // changes these samples independently.
+    assert_eq!(pic.rows(0).nth(2143).unwrap()[2104], 399);
+    assert_eq!(pic.rows(0).nth(38).unwrap()[3496], 474);
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 2904);
+    let last = map.at(3839, 2159).unwrap();
+    assert_eq!(
+        (
+            last.slice_index,
+            last.ctu_address,
+            last.rect.width,
+            last.rect.height
+        ),
+        (29, 509, 8, 16)
+    );
+    check_termination(
+        bytes,
+        0,
+        35884,
+        "VVC slice 29, CABAC subset 15 at slice data RBSP byte 855, local CTU row 15",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
 fn wide_intra_columns_with_implicit_transforms_pass_preflight_and_reconstruction() {
     // CTU 64, MaxTbSizeY 32. This requires the same subset walker
     // even without a block-map request.

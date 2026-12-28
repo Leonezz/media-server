@@ -372,7 +372,8 @@ pub(super) fn within_work_limit((width, height): (u32, u32), slices: usize) -> b
     slices > 0 && pixels <= MAX_LUMA_SAMPLES / slices as u64
 }
 
-// The direct intra implementation reuses a two-column projection.
+// Direct intra windows already charge every possible ISP backup
+// against the same two-column storage limit as unsplit leaves.
 // Still cap the full-coordinate walker passes independently of storage.
 // One pass per CTU-128 column at UHD costs at most 248,832,000 luma
 // sample visits across the picture. Taller narrow pictures continue
@@ -385,10 +386,8 @@ pub(super) fn within_intra_column_work_limit(
     const MAX_WIDTH: u32 = 3840;
     const MAX_HEIGHT: u32 = 2160;
     const MAX_PASSES: usize = 30;
-    matches!(
-        plan,
-        FilterPlan::Columns(ColumnLimits::Intra { isp: 0, .. })
-    ) && (1..=MAX_WIDTH).contains(&width)
+    matches!(plan, FilterPlan::Columns(ColumnLimits::Intra { .. }))
+        && (1..=MAX_WIDTH).contains(&width)
         && (1..=MAX_HEIGHT).contains(&height)
         && (2..=MAX_PASSES).contains(&columns)
 }
@@ -567,7 +566,7 @@ mod tests {
                 isp: 17_280
             }
         );
-        assert!(!within_intra_column_work_limit(
+        assert!(within_intra_column_work_limit(
             FilterPlan::Columns(fit),
             (3840, 2160),
             30
