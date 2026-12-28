@@ -218,3 +218,94 @@ fn intra_transform_windows_keep_cu_geometry_and_the_quantizers_of_each_tree() {
         "end_of_subset_one_bit",
     );
 }
+
+#[test]
+fn isp_only_filters_new_transform_edges_and_preserves_the_previous_border() {
+    // VTM 24.0, CTU 64, MaxTbSizeY=32, EncDbOpt=0, high deblocking
+    // offsets. The 22 horizontal and 23 vertical ISP CUs include a
+    // 4x32 CU split into four 1x32 luma transform blocks.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-isp-joint.vvc");
+    let frames = assemble(bytes);
+    let sps = frames[0].config().sequence();
+    let pps = frames[0].config().picture();
+    assert!(sps.sps_isp_enabled_flag);
+    assert_eq!(sps.sps_qtbtt_dual_tree_intra_flag, Some(false));
+    assert_eq!(pps.pps_luma_beta_offset_div2, Some(12));
+    assert_eq!(pps.pps_luma_tc_offset_div2, Some(6));
+    let pictures = alongside(bytes, 2 * BUDGET);
+    let pic = &pictures[0];
+    assert_eq!(
+        native_sha256(pic),
+        "c332c107761dde002560b43cb03699eeb06c28e072eb6176930228dc48ef4cd8"
+    );
+    let map = pic.block_map().unwrap();
+    assert_eq!(map.units().len(), 487);
+    let narrow = map.at(255, 63).unwrap();
+    assert_eq!((narrow.rect.width, narrow.rect.height), (4, 32));
+    assert!(std::ptr::eq(narrow, map.at(252, 32).unwrap()));
+    // The next vertical seam at x=384 uses the final 2-sample P-side
+    // transform of this 8x8 CU. Reusing the CU width changes the sample
+    // at (382, 2147) after the subsequent horizontal pass.
+    let border = map.at(383, 2148).unwrap();
+    assert_eq!(
+        (border.rect.width, border.rect.height, border.slice_index),
+        (8, 8, 5)
+    );
+    assert_eq!(pic.rows(0).nth(2147).unwrap()[382], 393);
+    let tiny = Decoder::with_block_maps(1)
+        .decode(&frames[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(tiny.block_map(), Err(BlockMapError::BudgetExceeded));
+    assert_eq!(native_sha256(&tiny), native_sha256(pic));
+    check_termination(
+        bytes,
+        0,
+        5390,
+        "VVC slice 7, CABAC subset 32 at slice data RBSP byte 489, local CTU row 32",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn dual_tree_isp_preserves_chroma_edges_and_the_original_cu_quantizers() {
+    // VTM 24.0, 504x1680. Seven horizontal and twelve vertical
+    // ISP CUs use the luma tree. The last column is partial.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-isp-dual.vvc");
+    let frames = assemble(bytes);
+    let sps = frames[0].config().sequence();
+    assert_eq!(sps.sps_qtbtt_dual_tree_intra_flag, Some(true));
+    assert!(sps.sps_isp_enabled_flag);
+    let pictures = alongside(bytes, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "f6fe1fe5efd9a58d71a5e76c68e06cfecf089276319dbbf40b4c8500835f4e3d"
+    );
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "6db3448f43a80c4577fe0a9747334df5f334962c104d107aa4f90dad28f6e81d"
+    );
+    check_termination(
+        bytes,
+        0,
+        11583,
+        "VVC slice 7, CABAC subset 24 at slice data RBSP byte 906, local CTU row 24",
+        "byte_alignment_bit_equal_to_one",
+    );
+}
+
+#[test]
+fn allowing_isp_without_using_it_still_walks_oversized_intra_cus() {
+    // VTM 24.0 reports ISPMode=0 throughout this joint-tree picture.
+    let bytes = include_bytes!("../../../vtm-wpp-slices-rolling-isp-unused.vvc");
+    assert!(assemble(bytes)[0].config().sequence().sps_isp_enabled_flag);
+    let pictures = alongside(bytes, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "94f33ab488069ce6f4b5bde9fe8deca5a6fb36e90a58a3208ee2af8193a97fb5"
+    );
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "cbf02fc7ef7ece8a373564edff0b84edcc0793695ee3bc6563065e52106b3616"
+    );
+}

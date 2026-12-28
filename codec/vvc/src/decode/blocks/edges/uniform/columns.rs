@@ -10,9 +10,10 @@ use super::{
 };
 use crate::decode::{Rect, deblocking::ColumnLimits};
 
-// The backend builds at most two Option<u32> lookup grids. One row
-// and one column mask need at most one extra byte per 4x4 cell for
-// these windows (both dimensions >= 32). See deblocking::column_limits.
+// The backend builds at most two Option<u32> lookup grids. Each axis
+// spans at least ten 4x4 cells (one CTU and at least eight samples).
+// For w,h >= 10, the masks including up to three narrow ISP edges
+// cost 4*(w+h+3) <= w*h bytes. See deblocking::column_limits.
 const _: () = assert!(
     size_of::<DeblockCu>() + size_of::<DeblockMvCell>() + size_of::<TreeType>()
         >= 4 * (size_of::<DeblockMvCell>() + 2 * size_of::<Option<u32>>() + 1)
@@ -67,6 +68,34 @@ impl ProjectedTiles {
     }
 }
 
+// §§8.4.5.1 and 8.8.3.3. The exclusion lists affect leading
+// edges only. Expose internal ISP edges solely in their own pass.
+// For an already filtered column the crossing edge still needs
+// the actual width of the adjacent P-side luma transform block.
+fn vertical_luma(mut cu: DeblockCu, completed: u32) -> Result<DeblockCu> {
+    let Some(split) = cu.tb_split else {
+        return Ok(cu);
+    };
+    if !cu.intra || !split.luma_only || !matches!(split.n_bounds, 1 | 3) {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    if !split.vertical {
+        cu.tb_split = None;
+    } else if cu.x < completed {
+        cu.tb_split = None;
+        if cu.x + cu.w == completed {
+            let last = split.bounds[usize::from(split.n_bounds - 1)];
+            if last == 0 || last >= cu.w {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            cu.x += last;
+            cu.w -= last;
+            cu.tu_y_coded = split.y_coded[usize::from(split.n_bounds)];
+        }
+    }
+    Ok(cu)
+}
+
 impl TileEdges {
     pub(in crate::decode::blocks) fn start_columns(&mut self, limits: ColumnLimits) {
         // The directional projection is mandatory here, including
@@ -118,14 +147,19 @@ impl TileEdges {
             .checked_sub(origin)
             .ok_or(DecodeError::InconsistentPicture)?;
         let width = end - origin;
+        if join == 0 || !join.is_multiple_of(CELL) || !width.is_multiple_of(CELL) {
+            return Err(DecodeError::InconsistentPicture);
+        }
         let last = end == self.width;
         let n = records.trees.len();
+        let isp = records.cus.iter().any(|cu| cu.tb_split.is_some());
+        let completed = if origin == 0 { 0 } else { join };
         let luma_len = records
             .trees
             .iter()
             .filter(|&&t| t != TreeType::DualTreeChroma)
             .count();
-        let chroma_len = if records.trees.iter().any(|&t| t != TreeType::SingleTree) {
+        let chroma_len = if isp || records.trees.iter().any(|&t| t != TreeType::SingleTree) {
             records
                 .trees
                 .iter()
@@ -141,13 +175,12 @@ impl TileEdges {
         let mut chroma = (chroma_len > 0).then(|| Vec::with_capacity(chroma_len));
         let mut rows = vec![0; (self.height / CELL) as usize];
         for (&cu, &tree) in records.cus.iter().zip(&records.trees) {
-            // Exclusion lists only disable CU boundaries. Never use them
-            // for a projection with an interior transform or subblock edge.
+            // Only validated ISP can still have interior edges here.
             if cu.x < origin
                 || cu.x + cu.w > end
                 || cu.y + cu.h > self.height
                 || cu.tu64.is_some()
-                || cu.tb_split.is_some()
+                || (tree == TreeType::DualTreeChroma && cu.tb_split.is_some())
                 || cu.num_sb.is_some()
             {
                 return Err(DecodeError::InconsistentPicture);
@@ -158,12 +191,15 @@ impl TileEdges {
             };
             rows[(cu.y / CELL) as usize] = cu.y;
             if tree != TreeType::DualTreeChroma {
-                luma.push(cu);
+                luma.push(vertical_luma(cu, completed)?);
             }
             if tree != TreeType::DualTreeLuma
                 && let Some(grid) = &mut chroma
             {
-                grid.push(cu);
+                grid.push(DeblockCu {
+                    tb_split: None,
+                    ..cu
+                });
             }
         }
         let field = records
@@ -176,7 +212,16 @@ impl TileEdges {
             (self.height / CELL) as usize,
             luma.iter().zip(field),
         )?;
-        let columns: Vec<_> = (0..join).step_by(CELL as usize).collect();
+        // The exposed P-side transform may be narrower than one
+        // 4x4 cell. Its leading edge also belongs to the completed
+        // column. Keep the original chroma blocks on their own grid.
+        let horizontal = if last && isp { width } else { join };
+        let narrow = if isp { completed.min(CELL - 1) } else { 0 };
+        let mut columns = Vec::with_capacity((horizontal / CELL + narrow) as usize);
+        columns.extend((0..completed).step_by(CELL as usize));
+        columns.extend(completed - narrow..completed);
+        let prefix = columns.len();
+        columns.extend((completed..horizontal).step_by(CELL as usize));
         rows.retain(|&y| y != 0);
 
         // Region decoding has already copied its native planes out of
@@ -192,13 +237,30 @@ impl TileEdges {
             &luma,
             chroma.as_deref(),
             &grid,
-            if origin == 0 { &[] } else { &columns },
-            if last { &[] } else { &rows },
+            &columns[..prefix],
+            if last && !isp { &[] } else { &rows },
         );
-        if !last {
-            // Finish horizontal edges only in the left column. The
-            // right column must wait for the next vertical boundary.
-            let left = |cus: &[DeblockCu]| cus.partition_point(|cu| cu.x < join);
+        if !last || isp {
+            // Horizontal filtering needs every original CU, including
+            // the full width of a P-side vertical ISP block. The right
+            // column waits for the next vertical boundary unless last.
+            if isp {
+                let source = records
+                    .cus
+                    .iter()
+                    .zip(&records.trees)
+                    .filter_map(|(cu, &tree)| (tree != TreeType::DualTreeChroma).then_some(cu));
+                for (dst, &cu) in luma.iter_mut().zip(source) {
+                    if cu.tb_split.is_some() {
+                        *dst = DeblockCu {
+                            x: cu.x - origin,
+                            tb_split: cu.tb_split.filter(|s| !s.vertical),
+                            ..cu
+                        };
+                    }
+                }
+            }
+            let left = |cus: &[DeblockCu]| cus.partition_point(|cu| cu.x < horizontal);
             apply_excluding(
                 walker,
                 scratch,

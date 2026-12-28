@@ -220,10 +220,10 @@ pub(super) fn columns(config: &VvcConfig, kind: VvcSliceType) -> Option<FilterPl
     let (width, height) = config.reference_geometry().coded_size();
     let format = sps.prefix.sps_chroma_format_idc;
     let tiled = super::tiled_transforms(config);
-    if sps.sps_isp_enabled_flag
-        || (kind != VvcSliceType::I && sps.sps_sbt_enabled_flag)
+    let isp = sps.sps_isp_enabled_flag;
+    if (kind != VvcSliceType::I && sps.sps_sbt_enabled_flag)
         || (ctu > 64 && !dual)
-        || (tiled && (kind != VvcSliceType::I || format != VvcChromaFormat::Yuv420))
+        || ((tiled || isp) && (kind != VvcSliceType::I || format != VvcChromaFormat::Yuv420))
         || config.picture().tile_count() != width.div_ceil(ctu)
     {
         return None;
@@ -231,7 +231,7 @@ pub(super) fn columns(config: &VvcConfig, kind: VvcSliceType) -> Option<FilterPl
     // An implicit 32x32 TU may be smaller than MinCbSizeY.
     let min_cb = 1 << (2 + sps.sps_log2_min_luma_coding_block_size_minus2);
     let min_record = if tiled { min_cb.min(32) } else { min_cb };
-    column_limits((2 * ctu, height), format, min_record, dual).map(FilterPlan::Columns)
+    column_limits((2 * ctu, height), format, min_record, dual, isp).map(FilterPlan::Columns)
 }
 
 fn column_limits(
@@ -239,6 +239,7 @@ fn column_limits(
     format: VvcChromaFormat,
     min_cb: u32,
     dual: bool,
+    isp: bool,
 ) -> Option<ColumnLimits> {
     let (cells, extra) = leaf_bound(size, format, min_cb, dual)?;
     let raw = cells + extra;
@@ -246,7 +247,8 @@ fn column_limits(
     // dual tree. Reserve those copies at the same time as the raw
     // records. One further record covers four 4x4 grid cells and
     // the row/column masks (checked against decoder types at build).
-    let projected = cells * if extra == 0 { 1 } else { 2 };
+    // ISP also needs an unsplit chroma view in a joint tree.
+    let projected = cells * if extra == 0 && !isp { 1 } else { 2 };
     let grid = u64::from(size.0.div_ceil(4)) * u64::from(size.1.div_ceil(4));
     (raw + projected + grid.div_ceil(4) <= MAX_CUS as u64).then_some(ColumnLimits {
         raw: raw as usize,
@@ -406,19 +408,21 @@ mod tests {
         use VvcChromaFormat::*;
         // 17,472 cells, up to 8,736 local chroma leaves, two 17,472
         // component copies and 4,368 grid units use 65,520 slots.
-        let fit = column_limits((128, 2184), Yuv420, 4, false).unwrap();
+        let fit = column_limits((128, 2184), Yuv420, 4, false, false).unwrap();
         assert_eq!((fit.raw, fit.projected), (26_208, 34_944));
-        assert!(column_limits((128, 2192), Yuv420, 4, false).is_none());
-        let dual = column_limits((256, 1080), Yuv420, 4, true).unwrap();
+        assert!(column_limits((128, 2192), Yuv420, 4, false, false).is_none());
+        let dual = column_limits((256, 1080), Yuv420, 4, true, false).unwrap();
         assert_eq!((dual.raw, dual.projected), (21_600, 34_560));
-        let mono = column_limits((128, 2192), Monochrome, 4, false).unwrap();
+        let mono = column_limits((128, 2192), Monochrome, 4, false, false).unwrap();
         assert_eq!((mono.raw, mono.projected), (17_536, 17_536));
-        assert!(column_limits((128, 8200), Yuv420, 8, false).is_some());
-        assert!(column_limits((128, 6560), Yuv420, 8, true).is_none());
+        assert!(column_limits((128, 8200), Yuv420, 8, false, false).is_some());
+        assert!(column_limits((128, 6560), Yuv420, 8, true, false).is_none());
         for format in [Yuv422, Yuv444] {
-            assert!(column_limits((128, 800), format, 4, false).is_none());
+            assert!(column_limits((128, 800), format, 4, false, false).is_none());
         }
-        assert!(column_limits((u32::MAX, u32::MAX), Yuv420, 4, true).is_none());
+        assert!(column_limits((u32::MAX, u32::MAX), Yuv420, 4, true, false).is_none());
+        assert!(column_limits((128, 8192), Yuv420, 8, false, true).is_some());
+        assert!(column_limits((128, 8200), Yuv420, 8, false, true).is_none());
         assert!(!within_work_limit((3840, 2160), 30));
     }
 
