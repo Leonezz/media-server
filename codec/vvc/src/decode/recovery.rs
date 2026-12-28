@@ -242,7 +242,13 @@ impl Recovery {
         let sampling = &plan.sampling;
         let shifts = sampling.shifts();
         let require_tiles = sampling.resamples() && au.config().picture().tile_count() > 1;
-        let local = if require_tiles || budget.is_some_and(|n| n > 0) {
+        // Native prediction (including optical flow) also consumes
+        // each tile's terminating bin. If independent tile traversal
+        // fits the same limits, map requests cannot select that reader.
+        let native_tiles = plan.path == super::DecodePath::REQUIRED_WALKER
+            && slices.len() == 1
+            && config.picture().tile_count() > 1;
+        let local = if require_tiles || native_tiles || budget.is_some_and(|n| n > 0) {
             region::local_views(au, &layout, &scan, &slices, sampling, require_tiles)?
         } else {
             None
@@ -490,6 +496,8 @@ impl Recovery {
                 let last_row = row_layout.unwrap_or(layout).pic_height_in_ctbs_y - 1;
                 data.finish(consumed)
                     .map_err(|cause| data.failure(last_row, cause))?;
+            } else if plan.path == super::DecodePath::REQUIRED_WALKER {
+                tiles::finish_slice(i, sh, consumed)?;
             }
             if let Some(work) = &mut scratch {
                 let rect = match placement {

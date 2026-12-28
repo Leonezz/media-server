@@ -11,8 +11,8 @@ use wire_codec::{
 use super::{CodedPicture, DecodeError, Result, StatefulSliceHeader};
 use crate::{VvcCodecError, VvcCodecResult};
 
-// The only byte position known here is the start of the subset
-// relative to slice_data() after removal of emulation-prevention bytes.
+// All byte offsets below are relative to slice_data() after removal
+// of emulation-prevention bytes, including when there are several slices.
 #[derive(Debug, thiserror::Error)]
 #[error("VVC CABAC subset {index} at slice data RBSP byte {start}, local CTU row {row}")]
 struct SubsetFailure {
@@ -21,6 +21,53 @@ struct SubsetFailure {
     row: u32,
     #[source]
     cause: DecodeError,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("VVC slice {index}, CABAC end in slice data RBSP byte {byte}")]
+struct SliceEndFailure {
+    index: usize,
+    byte: u64,
+    #[source]
+    cause: DecodeError,
+}
+
+// §§7.3.2.15 and 9.3.4.3.5. The native picture walker starts a fresh
+// arithmetic reader for each slice and keeps its position through
+// internal WPP or tile restarts. Only the final boundary is exposed.
+pub(super) fn finish_slice(index: usize, sh: &StatefulSliceHeader, consumed: u64) -> Result<()> {
+    let end = consumed
+        .checked_sub(1)
+        .ok_or(DecodeError::InconsistentPicture)?;
+    alignment(&sh.trailing_bits, consumed, true)
+        .map(|_| ())
+        .map_err(|cause| {
+            super::backend(SliceEndFailure {
+                index,
+                byte: end / 8,
+                cause,
+            })
+        })
+}
+
+fn alignment(data: &[u8], consumed: u64, last: bool) -> Result<usize> {
+    let invalid = || DecodeError::InconsistentPicture;
+    let size = usize::try_from(consumed.div_ceil(8)).map_err(|_| invalid())?;
+    let (coded, tail) = data.split_at_checked(size).ok_or_else(invalid)?;
+    // The last bit shifted into ivlOffset is the alignment one.
+    let end = coded.last().ok_or_else(invalid)?;
+    let mut bits = MsbBitReader::new(std::slice::from_ref(end));
+    bits.skip_bits(((consumed - 1) % 8) as u32)
+        .map_err(VvcCodecError::from)?;
+    if last {
+        crate::syntax::trailing_bits(&mut bits)?;
+        if !tail.len().is_multiple_of(2) || tail.iter().any(|&v| v != 0) {
+            return Err(invalid());
+        }
+    } else {
+        crate::access::VvcSliceControls::byte_alignment(&mut bits)?;
+    }
+    Ok(size)
 }
 
 pub(super) struct Subsets<'a> {
@@ -120,30 +167,15 @@ impl<'a> Subsets<'a> {
 
     pub(super) fn finish(&mut self, consumed: u64) -> Result<()> {
         let index = self.index;
-        if index >= self.count || consumed == 0 {
+        if index >= self.count {
             return Err(DecodeError::InconsistentPicture);
         }
-        let invalid = || DecodeError::InconsistentPicture;
-        let size = usize::try_from(consumed.div_ceil(8)).map_err(|_| invalid())?;
         let data = self.data()?;
-        let (coded, tail) = data.split_at_checked(size).ok_or_else(invalid)?;
-        // The last bit shifted into ivlOffset is the alignment one.
-        let last = coded.last().ok_or_else(invalid)?;
-        let mut bits = MsbBitReader::new(std::slice::from_ref(last));
-        bits.skip_bits(((consumed - 1) % 8) as u32)
-            .map_err(VvcCodecError::from)?;
-        if self.is_last() {
-            crate::syntax::trailing_bits(&mut bits)?;
-        } else {
-            crate::access::VvcSliceControls::byte_alignment(&mut bits)?;
-        }
-        if index < self.ends.len() && !tail.is_empty() {
+        let size = alignment(data, consumed, self.is_last())?;
+        if index < self.ends.len() && size != data.len() {
             return Err(
                 VvcCodecError::picture("CABAC subset shorter than its entry point offset").into(),
             );
-        }
-        if self.is_last() && (!tail.len().is_multiple_of(2) || tail.iter().any(|&v| v != 0)) {
-            return Err(invalid());
         }
         self.start += size;
         self.index += 1;

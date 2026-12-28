@@ -17,6 +17,7 @@ use wire_codec::{BitHit, WireInspectWith};
 const ROWS: &[u8] = include_bytes!("../vtm-two-slices.vvc");
 const COLUMNS: &[u8] = include_bytes!("../vtm-tiled-wpp.vvc");
 const FOUR: &[u8] = include_bytes!("../vtm-four-slices.vvc");
+const COLUMNS_HASH: &str = "3da3d55854c4dcc3deadbc4cb2fb8eca909b034b1f6130aa152139514e47e722";
 const ROWS_HASH: &str = "9c389c4dc50be259c973fb3cbb8c8fd04efe2569a44d44f7f52b21f0e3d67052";
 
 // VTM 24.0, DualITree=0, DisableLoopFilterAcrossSlices=1 and TMVP.
@@ -262,6 +263,150 @@ fn a_failed_later_slice_cannot_commit_an_earlier_region_or_its_motion() {
 }
 
 #[test]
+fn each_slice_checks_its_own_last_cabac_byte_before_committing_any_region() {
+    // VTM 24.0 rejects each single-bit edit in BinDecoder::finish.
+    // The byte index inside slice_data excludes the NAL header, the
+    // aligned SH (D_HEADER) and escapes. It includes any WPP subsets.
+    const STOP: &str = "rbsp_stop_one_bit";
+    const ZERO: &str = "rbsp_alignment_zero_bit";
+    let refined = include_bytes!("../vtm-tile-refine-b.vvc");
+    for (stream, picture, edit, index, byte, field) in [
+        (ROWS, 1, 4573, 0, 51, ZERO),
+        (COLUMNS, 0, 4420, 1, 2119, STOP),
+        (FOUR, 0, 1265, 0, 1109, STOP),
+        (GRID, 1, 3262, 3, 211, ZERO),
+        (EDGES, 0, 2193, 1, 1076, STOP),
+        (MIXED, 1, 4386, 1, 37, ZERO),
+        // The native B dispatcher retains optical flow and walks
+        // all six tile/row subsets inside a single slice.
+        (refined.as_slice(), 1, 358, 0, 11, ZERO),
+    ] {
+        check_termination(
+            stream,
+            picture,
+            edit,
+            &format!("VVC slice {index}, CABAC end in slice data RBSP byte {byte}"),
+            field,
+        );
+    }
+}
+
+#[test]
+fn native_prediction_checks_independent_tile_boundaries_without_a_map() {
+    // VTM 24.0 low-delay B, 144x144, 2x3 tiles, WPP, no cross-tile
+    // filtering. BDOF and DMVR are enabled in both picture headers.
+    let stream = include_bytes!("../vtm-tile-independent-refine-b.vvc");
+    let frames = assemble(stream);
+    let header = frames[1].picture_header();
+    assert_eq!(header.ph_bdof_disabled_flag, Some(false));
+    assert_eq!(header.ph_dmvr_disabled_flag, Some(false));
+    assert_eq!(
+        frames[1].slices()[0].controls.sh_entry_point_offset_minus1,
+        [2, 1, 2, 1, 1]
+    );
+    verify(
+        stream,
+        true,
+        "b87b50b4acacf901417fe241443c138dadffb2c2e7fe0d8418c0d04ae1ae4d4c",
+    );
+    let pictures = alongside(stream, 256 * 1024);
+    assert_eq!(
+        trace_digest(&pictures[1..], true),
+        "9c77f272598d20eb1690544ec68298c8867272d3b474da1089491b2ee1624f2b"
+    );
+    check_termination(
+        stream,
+        1,
+        492,
+        "VVC CABAC subset 2 at slice data RBSP byte 5, local CTU row 0",
+        "byte_alignment_bit_equal_to_zero",
+    );
+    check_termination(
+        stream,
+        1,
+        498,
+        "VVC CABAC subset 5 at slice data RBSP byte 12, local CTU row 0",
+        "rbsp_alignment_zero_bit",
+    );
+}
+
+fn check_termination(
+    stream: &[u8],
+    picture: usize,
+    edit: usize,
+    expected_location: &str,
+    field: &str,
+) {
+    let mut damaged = stream.to_vec();
+    damaged[edit] ^= 1;
+    let broken = assemble(&damaged);
+    let valid = assemble(stream);
+    let budget = 256 * 1024;
+    for (limit, map) in [
+        (None, true),
+        (Some(1), true),
+        (Some(budget), true),
+        (Some(budget), false),
+    ] {
+        let new_decoder = || limit.map_or_else(Decoder::default, Decoder::with_block_maps);
+        let mut decoder = new_decoder();
+        for au in &broken[..picture] {
+            decoder.decode_without_block_map(au).unwrap().unwrap();
+        }
+        let result = if map {
+            decoder.decode(&broken[picture])
+        } else {
+            decoder.decode_without_block_map(&broken[picture])
+        };
+        let Err(DecodeError::Backend(error)) = result else {
+            panic!("expected a bad slice tail");
+        };
+        assert_eq!(error.to_string(), expected_location);
+        assert!(matches!(
+            error.source().unwrap().downcast_ref::<DecodeError>(),
+            Some(DecodeError::Syntax(codec_vvc::VvcCodecError::InvalidField { field: actual, .. })) if *actual == field
+        ));
+        assert!(matches!(
+            decoder.decode(&broken[picture + 1]),
+            Err(DecodeError::MissingReference)
+        ));
+        let expected = new_decoder().decode(&valid[0]).unwrap().unwrap();
+        let recovered = decoder.decode(&valid[0]).unwrap().unwrap();
+        assert_eq!(
+            super::native_sha256(&recovered),
+            super::native_sha256(&expected)
+        );
+        assert_eq!(recovered.block_map(), expected.block_map());
+    }
+}
+
+#[test]
+fn a_wpp_slice_cannot_borrow_its_trailing_bytes_from_the_next_slice() {
+    // VTM accepts the escaped zero word before the second slice but
+    // rejects any nonzero data after the first slice's aligned stop.
+    let insert = |extra: &[u8]| [&COLUMNS[..2288], extra, &COLUMNS[2288..]].concat();
+    verify(&insert(&[0, 0, 3]), true, COLUMNS_HASH);
+    let broken = assemble(&insert(&[0, 0, 3, 3]));
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(256 * 1024)] {
+        let Err(DecodeError::Backend(error)) = decoder.decode(&broken[0]) else {
+            panic!("expected a trailing byte error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "VVC slice 0, CABAC end in slice data RBSP byte 2131"
+        );
+        assert!(matches!(
+            error.source().unwrap().downcast_ref::<DecodeError>(),
+            Some(DecodeError::InconsistentPicture)
+        ));
+        assert!(matches!(
+            decoder.decode(&broken[1]),
+            Err(DecodeError::MissingReference)
+        ));
+    }
+}
+
+#[test]
 fn the_last_slice_does_not_redefine_earlier_reference_slots() {
     // VTM 24.0 re-decodes of ROWS without the original suffix DPHs.
     // Replace the bottom slice header at POC 2, leaving CABAC unchanged.
@@ -320,11 +465,7 @@ fn the_last_slice_does_not_redefine_earlier_reference_slots() {
 #[test]
 fn two_rectangles_preserve_the_first_slice_field_and_both_entry_points() {
     verify(ROWS, true, ROWS_HASH);
-    verify(
-        COLUMNS,
-        true,
-        "3da3d55854c4dcc3deadbc4cb2fb8eca909b034b1f6130aa152139514e47e722",
-    );
+    verify(COLUMNS, true, COLUMNS_HASH);
     verify(
         FOUR,
         true,
