@@ -1,3 +1,6 @@
+#[path = "inter.rs"]
+mod inter;
+
 use super::*;
 use codec_mpeg_video::h262::decode::{DecodedFrame, Decoder, Plane};
 use std::error::Error;
@@ -246,8 +249,6 @@ fn framing_requires_adjacent_extensions_and_rejects_unsupported_picture_tools() 
         vec![I, &bad_chroma, FIRST],
         vec![I, &bad_top, FIRST],
         vec![I, &bad_repeat, FIRST],
-        vec![P, PC, FIRST],
-        vec![B, BC, FIRST],
     ] {
         assert!(decode(&mut decoder, &raw).is_err());
     }

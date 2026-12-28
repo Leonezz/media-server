@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use super::{
     Quantisers,
-    references::History,
     grid::{FrameLayout, Scan},
+    references::History,
 };
 use crate::{
     VideoError, VideoResult,

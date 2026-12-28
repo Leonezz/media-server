@@ -103,3 +103,35 @@ fn component(
     }
     Ok((value, next))
 }
+
+// The three distinct roundings in §§4.1 and 7.6 are deliberate.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Differential::{MinusOne, PlusOne, Zero};
+
+    #[test]
+    fn dual_prime_distance_and_vertical_offset_depend_on_output_order() {
+        let v = Vector { x: -3, y: 5 };
+        assert_eq!(
+            v.opposite(Parity::Top, None, [Zero, Zero]),
+            Vector { x: -2, y: 2 }
+        );
+        assert_eq!(
+            v.opposite(Parity::Bottom, None, [Zero, Zero]),
+            Vector { x: -2, y: 4 }
+        );
+        assert_eq!(
+            v.opposite(Parity::Top, Some(Parity::Bottom), [PlusOne, MinusOne]),
+            Vector { x: -4, y: 6 }
+        );
+        assert_eq!(
+            v.opposite(Parity::Bottom, Some(Parity::Top), [MinusOne, PlusOne]),
+            Vector { x: -6, y: 10 }
+        );
+        assert_eq!(
+            v.opposite(Parity::Top, Some(Parity::Top), [Zero, Zero]),
+            Vector { x: -2, y: 2 }
+        );
+    }
+}
