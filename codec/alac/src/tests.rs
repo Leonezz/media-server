@@ -1,3 +1,5 @@
+mod packet;
+
 use std::{collections::VecDeque, fmt::Debug};
 
 use bytes::{Bytes, BytesMut};
