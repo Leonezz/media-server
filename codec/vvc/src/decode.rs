@@ -962,7 +962,8 @@ fn native_tile_plan<S, T>(
 }
 
 // §§6.5.1, 7.3.11.1. In tile raster order, each slice owns exactly
-// one complete one-CTU-wide tile. WPP synchronizes only within it.
+// one complete one-CTU-wide tile. Without WPP its CTU rows all
+// share one arithmetic stream. WPP restarts only inside the tile.
 // Do not project multiple slice-specific filters onto one picture.
 fn native_slice_tiles<S, T>(
     au: &CodedPicture<'_, S>,
@@ -976,25 +977,29 @@ fn native_slice_tiles<S, T>(
     let slices = au.slices();
     let first = &slices[0];
     let rectangles = grid.rectangular_slices();
+    let seq = config.sequence();
+    let wpp = seq
+        .prefix
+        .sample_format?
+        .sps_entropy_coding_sync_enabled_flag;
+    // A joint 128x128 intra CU can appear in any slice type.
+    // Expose its transform blocks even without a row restart.
+    let intra = first.slice_type() == crate::access::VvcSliceType::I;
+    let joint = seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && seq.prefix.sps_log2_ctu_size_minus5 == 2
+        && (!intra || seq.sps_qtbtt_dual_tree_intra_flag != Some(true));
     if !matches!(
-        config.sequence().prefix.sps_chroma_format_idc,
+        seq.prefix.sps_chroma_format_idc,
         VvcChromaFormat::Monochrome | VvcChromaFormat::Yuv420
     ) || slices.len() != config.picture().tile_count() as usize
         || rectangles.len() != slices.len()
         || batch.references.len() != slices.len()
-        || !config
-            .sequence()
-            .prefix
-            .sample_format
-            .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
-        || !rectangles.iter().any(|r| r.height_in_ctus > 1)
         || grid.pps_tile_column_width_minus1.iter().any(|&v| v != 0)
-        || !native_inter_tools(au)
-        || !bdof_and_dmvr_disabled(au)
-        || !matches!(
-            first.slice_type(),
-            crate::access::VvcSliceType::I | crate::access::VvcSliceType::P
-        )
+        || (!joint
+            && (!wpp
+                || !rectangles.iter().any(|r| r.height_in_ctus > 1)
+                || first.slice_type() == crate::access::VvcSliceType::B))
+        || ((!intra || !joint) && (!native_inter_tools(au) || !bdof_and_dmvr_disabled(au)))
     {
         return None;
     }
@@ -1013,7 +1018,7 @@ fn native_slice_tiles<S, T>(
             || slice.collocated_reference(ph).is_some()
             || refs.collocated.is_some()
             || slice_lmcs(au, slice)
-            || slice_sao(au, slice)
+            || (!joint && slice_sao(au, slice))
             || slice_alf(au, slice)
             || deblocking::effective(au, slice) != filter
         {
@@ -1037,10 +1042,12 @@ fn native_slice_tiles<S, T>(
         || deblocking::fits_subsets(
             first.slice_type(),
             config,
-            slices
-                .iter()
-                .zip(rectangles)
-                .map(|(slice, rect)| (slice.unparsed_rbsp_bits, rect.height_in_ctus)),
+            slices.iter().zip(rectangles).map(|(slice, rect)| {
+                (
+                    slice.unparsed_rbsp_bits,
+                    if wpp { rect.height_in_ctus } else { 1 },
+                )
+            }),
         )
     {
         return Some(FilterPlan::Separate);

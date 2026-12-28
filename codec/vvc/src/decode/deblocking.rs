@@ -325,18 +325,22 @@ pub(super) fn fits_subsets(
 ) -> bool {
     const MAX_MERGE_CANDIDATES: u8 = 6;
     let sequence = config.sequence();
-    let max_merge = MAX_MERGE_CANDIDATES - sequence.sps_six_minus_max_num_merge_cand;
-    let min_bins = match kind {
-        VvcSliceType::I => 3,
-        VvcSliceType::P => 1 + u64::from(sequence.sps_mmvd_enabled_flag || max_merge > 1),
-        VvcSliceType::B => return false,
-    };
-    fits_projection(
+    if fits_projection(
         config.reference_geometry().coded_size(),
         sequence.prefix.sps_chroma_format_idc,
         1 << (sequence.sps_log2_min_luma_coding_block_size_minus2 + 2),
         kind == VvcSliceType::I && sequence.sps_qtbtt_dual_tree_intra_flag == Some(true),
-    ) || fits_bin_budget(min_bins, slices)
+    ) {
+        return true;
+    }
+    let max_merge = MAX_MERGE_CANDIDATES - sequence.sps_six_minus_max_num_merge_cand;
+    let min_bins = match kind {
+        VvcSliceType::I => 3,
+        VvcSliceType::P => 1 + u64::from(sequence.sps_mmvd_enabled_flag || max_merge > 1),
+        // Only the geometric bound above is used for B slices.
+        VvcSliceType::B => return false,
+    };
+    fits_bin_budget(min_bins, slices)
 }
 
 // §§9.3.2.5 and 9.3.4.3.2–5. Each subset starts with 9 bits and

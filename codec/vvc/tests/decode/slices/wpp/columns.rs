@@ -818,3 +818,117 @@ fn large_joint_intra_cus_keep_their_real_transform_boundaries_across_columns() {
         "byte_alignment_bit_equal_to_zero",
     );
 }
+
+#[test]
+fn one_subset_per_column_keeps_the_crossing_filter_order() {
+    // Same 640x1536 VTM steps as the WPP stream. With synchronization
+    // off, all twelve CTU rows share one CABAC engine in each slice.
+    for (bytes, across, hash) in [
+        (
+            include_bytes!("../../../vtm-slices-joint128.vvc"),
+            true,
+            "a202e5e8a841afb7f3e30184997a7cb7a13a60c4483af336d96748f0cf538e6d",
+        ),
+        (
+            include_bytes!("../../../vtm-slices-joint128-off.vvc"),
+            false,
+            "8c8df1a10acf1e3cbb93e83dda3f91e530cfde92807c5df841f4e03819689135",
+        ),
+    ] {
+        let frame = &assemble(bytes)[0];
+        let grid = frame.config().picture().grid.as_ref().unwrap();
+        assert_eq!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(across));
+        assert_eq!(
+            grid.pps_loop_filter_across_slices_enabled_flag,
+            Some(across)
+        );
+        assert_eq!(frame.slices().len(), 5);
+        let pictures = alongside(bytes, 2 * BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), hash);
+        let map = pictures[0].block_map().unwrap();
+        assert_eq!(map.units().len(), 201);
+        assert_eq!(map.at(639, 1535).unwrap().ctu_address, 59);
+    }
+
+    // 384x384 with textured borders. VTM's SAO changes 31336 Y,
+    // 6929 Cb and 6870 Cr samples after deblocking.
+    let bytes = include_bytes!("../../../vtm-slices-joint128-sao.vvc");
+    let pictures = alongside(bytes, BUDGET);
+    assert_eq!(
+        native_sha256(&pictures[0]),
+        "5c14780d42701d3777031e99f55d607fdf6a7e40dfc3141c25c846183f77b3d6"
+    );
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "5fdc65a4c032138f8d7730871fa1d5501aad95cde22f27f912846dffe2224f57"
+    );
+}
+
+#[test]
+fn column_slices_preserve_joint_intra_cus_in_inter_pictures() {
+    // VTM 24.0, 512x384. In POC 2 of each MaxTbSizeY 64 stream
+    // the two bottom CTUs of slice 2 are 128x128 intra CUs.
+    let p = include_bytes!("../../../vtm-slices-joint128-p.vvc");
+    for (bytes, wpp, trace, hash) in [
+        (
+            &p[..],
+            false,
+            "6681647e59b6b505fe469468f04f644935d7ee4319bd6cf94a647841562d3f2d",
+            "fa7008cc1dcb23bc3aefd7e3f7dd973f3475fed14535ee167987630237d2722b",
+        ),
+        (
+            include_bytes!("../../../vtm-slices-joint128-b.vvc"),
+            false,
+            "0ee22db22b8ff057ef5009cc77d7f8c9495d795030fd7e81a9f1f5fea9b304b0",
+            "32b5282d65a5fb38f63010b28df1762241751264bbd6b2133ddaaabc2aa67eb7",
+        ),
+        (
+            include_bytes!("../../../vtm-wpp-slices-joint128-sao-b.vvc"),
+            true,
+            "0f3f3d3aa5fb65cd4b8d6a7af7530481a62384ae6988b2d20d5de212cf5ad351",
+            "91bcf550fe86f87974e6847f5dce0e5a38606fab45202018c9f7346548b1c0db",
+        ),
+        (
+            include_bytes!("../../../vtm-slices-joint128-tb32-p.vvc"),
+            false,
+            "9e0abe93020e3de2e36b72030901af99856fa0ed3ac76abee75dc8e363c937e2",
+            "6c1d2ec284a9ec72a47c953a7de67e64d66c9d692a6aaca60a35e7ae8ac3323c",
+        ),
+    ] {
+        let frames = assemble(bytes);
+        let mut order = VvcOutputOrder::default();
+        let mut support = DecodeSupport::default();
+        for frame in &frames {
+            let batch = order.observe(frame, ()).unwrap();
+            support.advance(frame, &batch).unwrap();
+            assert_eq!(frame.slices().len(), 4);
+            for slice in frame.slices() {
+                assert_eq!(
+                    slice.controls.sh_entry_point_offset_minus1.len(),
+                    if wpp { 2 } else { 0 }
+                );
+            }
+        }
+        let pictures = alongside(bytes, BUDGET);
+        assert_eq!(trace_digest(&pictures, true), trace);
+        assert_eq!(native_sha256(pictures.last().unwrap()), hash);
+        for pic in &pictures {
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]));
+        }
+    }
+
+    // A byte after the last CTU of the unobserved I picture must
+    // not enter the DPB or become the first P picture's prefix.
+    let extra = [&p[..394], &[1], &p[394..]].concat();
+    check_bad_tail(
+        p,
+        &extra,
+        0,
+        "VVC slice 3, CABAC end in slice data RBSP byte 59",
+        None,
+    );
+}

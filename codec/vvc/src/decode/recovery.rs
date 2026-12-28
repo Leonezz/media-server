@@ -314,12 +314,15 @@ impl Recovery {
         let per_slice = subsets && slices.len() > 1;
         let mut open_subsets = |i: usize| {
             let (nal, _) = vcl.next().ok_or(DecodeError::InconsistentPicture)?;
-            let count = if per_slice {
+            let count = if !per_slice {
+                count
+            } else if sps.sps_entropy_coding_sync_enabled_flag {
                 local.as_ref().ok_or(DecodeError::InconsistentPicture)?[i]
                     .layout
                     .pic_height_in_ctbs_y as usize
             } else {
-                count
+                // One complete tile per VCL, with no row restarts.
+                1
             };
             tiles::Subsets::new(
                 nal,
