@@ -17,6 +17,55 @@ fn flat() -> Vec<u8> {
 }
 
 #[test]
+fn replay_consumes_leading_b_updates_without_requiring_the_retired_gop() {
+    let cfg = config(16, 16, true, 1);
+    let mut decoder = Decoder::from_config(cfg.clone()).unwrap();
+    let ac = payload(1, "00100 0 1 1 100 110 10 100 10 100 10 100 10 00 10 00 10");
+    let original = decode(&mut decoder, &[I, IC, &ac]).unwrap();
+    let mut table = vec![(4, 3), (1, 1), (8, 8)];
+    table.extend([(8, 112); 63]);
+    table.extend([(1, 0); 3]);
+    let update = bits(0xb5, &table);
+    let forward = payload(1, "00001 0 1 0010 1 1");
+    let b = Bytes::from([B, BC, &update, &forward].concat());
+    missing(
+        decoder.decode(b.clone(), || false),
+        "mpeg_video.missing_reference",
+    );
+    let mut stop = [false, true].into_iter();
+    assert!(matches!(
+        decoder.advance_references(b.clone(), || stop.next().unwrap_or(true)),
+        Err(VideoError::Cancelled)
+    ));
+    let mut clean = Decoder::from_config(cfg.clone()).unwrap();
+    let p = Bytes::from([P, PC, &payload(1, "00001 0 1 001 1 1")].concat());
+    assert!(matches!(
+        clean.advance_references(p.clone(), || false),
+        Err(VideoError::Macroblock(_))
+    ));
+    let baseline = decode(&mut decoder, &[I, IC, &ac]).unwrap();
+    same_picture(&original, &baseline);
+    let mut decoder = Decoder::default();
+    decoder
+        .advance_references(Bytes::from([&cfg[..], I, IC, &ac].concat()), || false)
+        .unwrap();
+    decoder.advance_references(b, || false).unwrap();
+    same_picture(&original, &decoder.decode(p.clone(), || false).unwrap());
+    let next = decode(&mut decoder, &[I, IC, &ac]).unwrap();
+    assert_ne!(bytes(&original, Plane::Luma), bytes(&next, Plane::Luma));
+    same_picture(&next, &decode(&mut clean, &[I, IC, &update, &ac]).unwrap());
+    decoder
+        .advance_references(Bytes::from([B, BC, &forward, END].concat()), || false)
+        .unwrap();
+    assert!(matches!(
+        decoder.decode(p, || false),
+        Err(VideoError::Missing {
+            syntax: "active sequence"
+        })
+    ));
+}
+
+#[test]
 fn b_directions_average_two_display_neighbours_without_displacing_either() {
     let mut d = Decoder::from_config(config(16, 16, true, 1)).unwrap();
     let forward = payload(1, "00001 0 1 0010 1 1");

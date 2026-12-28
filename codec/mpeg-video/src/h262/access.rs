@@ -1,12 +1,12 @@
-//! Sample framing and activation (H.262 §§6.2.2, 6.3.2, 6.3.10–11).
-//! Consume the typed header list once. A sequence, its matrices and any
-//! field-local overrides are staged until the entire sample is accepted.
-use std::sync::Arc;
+//! Non-scalable H.262 sample framing and activation (§§6.2.2, 6.3.2, 6.3.10–11).
+//! Planning consumes typed headers only. Slice decoding, reference availability
+//! and committing a successfully reconstructed frame belong to the consumer.
+use std::{fmt, sync::Arc};
 
 use super::{
-    Quantisers,
-    grid::{FrameLayout, Scan},
-    references::History,
+    PictureCoding,
+    layout::{FrameLayout, Scan},
+    matrices::Downloads,
 };
 use crate::{
     VideoError, VideoResult,
@@ -19,6 +19,7 @@ use crate::{
     },
 };
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Parameters {
     header: SequenceHeader,
     extension: SequenceExtension,
@@ -48,14 +49,31 @@ impl Parameters {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Active {
-    pub params: Arc<Parameters>,
-    tables: Quantisers,
-    pub history: History,
+/// The effective sequence and matrix downloads at one point in decoding
+/// order. This snapshot owns no input bytes or reference pixels.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Configuration {
+    pub(super) params: Arc<Parameters>,
+    pub(super) tables: Arc<Downloads>,
 }
 
-impl Active {
+impl fmt::Debug for Configuration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Configuration")
+            .field("dimensions", &self.sequence().dimensions())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Configuration {
+    pub fn sequence(&self) -> Sequence<'_> {
+        self.params.sequence()
+    }
+    pub fn display(&self) -> Option<&SequenceDisplay> {
+        self.params.display.as_ref()
+    }
+
+    /// Exact out-of-band sequence fragment, without a group or picture.
     pub fn from_headers(headers: &Headers) -> VideoResult<Self> {
         let mut input = Input::new(headers);
         let active = input.sequence()?;
@@ -64,33 +82,73 @@ impl Active {
     }
 }
 
-pub(super) struct Picture<'a> {
-    pub header: &'a PictureHeader,
-    pub context: NonScalable<'a>,
-    pub scan: Scan,
-    pub tables: Quantisers,
-    pub slices: &'a [Unit],
-    pub start: usize,
+/// One frame picture or one field, with its own effective matrices.
+pub struct Picture<'a> {
+    pub(super) header: &'a PictureHeader,
+    pub(super) context: NonScalable<'a>,
+    pub(super) scan: Scan,
+    pub(super) config: Configuration,
+    pub(super) slices: &'a [Unit],
+    pub(super) start: usize,
 }
 
-pub(super) struct Sample<'a> {
-    pub active: Active,
-    pub first: Picture<'a>,
-    pub second: Option<Picture<'a>>,
-    pub ended: bool,
+impl<'a> Picture<'a> {
+    pub fn header(&self) -> &'a PictureHeader {
+        self.header
+    }
+    pub fn coding(&self) -> &'a PictureCoding {
+        self.context.coding
+    }
+    pub fn configuration(&self) -> &Configuration {
+        &self.config
+    }
+    pub fn context(&self) -> NonScalable<'a> {
+        self.context
+    }
+    /// Index in the original header list, including any sequence prefix.
+    pub fn first_slice_index(&self) -> usize {
+        self.start
+    }
+    pub fn slices(&self) -> &'a [Unit] {
+        self.slices
+    }
 }
 
-impl<'a> Sample<'a> {
-    pub fn plan(headers: &'a Headers, current: Option<&Active>) -> VideoResult<Self> {
+/// A single framed sample with one picture or a complementary pair.
+/// The presence of slice units alone does not validate their payloads.
+pub struct AccessUnit<'a> {
+    first: Picture<'a>,
+    second: Option<Picture<'a>>,
+    reset: bool,
+    ended: bool,
+}
+
+impl<'a> AccessUnit<'a> {
+    pub fn first_picture(&self) -> &Picture<'a> {
+        &self.first
+    }
+    pub fn second_field(&self) -> Option<&Picture<'a>> {
+        self.second.as_ref()
+    }
+
+    /// True on a cold start, a new format, or a closed or broken group.
+    pub fn resets_references(&self) -> bool {
+        self.reset
+    }
+
+    /// State for the next sample, if this access unit is committed.
+    /// A sequence end retires even the last field's updates.
+    pub fn next_configuration(&self) -> Option<&Configuration> {
+        (!self.ended).then(|| self.second.as_ref().unwrap_or(&self.first).configuration())
+    }
+
+    pub fn plan(headers: &'a Headers, current: Option<&Configuration>) -> VideoResult<Self> {
         let mut input = Input::new(headers);
         let repeated_header = matches!(input.peek(), Some(Header::Sequence(_)));
+        let mut reset = current.is_none();
         let mut active = if repeated_header {
-            let mut next = input.sequence()?;
-            if let Some(previous) = current
-                && next.params.repeats(&previous.params)
-            {
-                next.history = previous.history.clone();
-            }
+            let next = input.sequence()?;
+            reset = current.is_none_or(|previous| !next.params.repeats(&previous.params));
             next
         } else {
             current.cloned().ok_or(VideoError::Missing {
@@ -101,7 +159,7 @@ impl<'a> Sample<'a> {
             input.next += 1;
             input.user_data();
             if group.closed_gop || group.broken_link {
-                active.history = History::Empty;
+                reset = true;
             }
             Some(group)
         } else {
@@ -153,7 +211,7 @@ impl<'a> Sample<'a> {
         }
         input.finish()?;
         Ok(Self {
-            active,
+            reset,
             first,
             second,
             ended,
@@ -220,7 +278,7 @@ impl<'a> Input<'a> {
         }
     }
 
-    fn sequence(&mut self) -> VideoResult<Active> {
+    fn sequence(&mut self) -> VideoResult<Configuration> {
         let Some(Header::Sequence(header)) = self.peek() else {
             return Err(VideoError::Missing {
                 syntax: "sequence_header",
@@ -266,15 +324,11 @@ impl<'a> Input<'a> {
             extension: *extension,
             display,
         });
-        let tables = Quantisers::try_new(params.sequence())?;
-        Ok(Active {
-            params,
-            tables,
-            history: History::Empty,
-        })
+        let tables = Arc::new(Downloads::from_sequence(params.sequence())?);
+        Ok(Configuration { params, tables })
     }
 
-    fn picture(&mut self, active: &mut Active) -> VideoResult<Picture<'a>> {
+    fn picture(&mut self, active: &mut Configuration) -> VideoResult<Picture<'a>> {
         let Some(Header::Picture(header)) = self.peek() else {
             return Err(VideoError::Missing {
                 syntax: "picture_header",
@@ -316,7 +370,9 @@ impl<'a> Input<'a> {
         }
         self.extensions(|ext| {
             match &ext.data {
-                ExtensionData::Matrices(update) => active.tables = active.tables.updated(update)?,
+                ExtensionData::Matrices(update) => {
+                    active.tables = Arc::new(active.tables.with_extension(update)?)
+                }
                 ExtensionData::Unparsed(_)
                     if matches!(
                         ext.extension_start_code_identifier,
@@ -355,7 +411,7 @@ impl<'a> Input<'a> {
             header,
             context,
             scan,
-            tables: active.tables.clone(),
+            config: active.clone(),
             slices: &self.units[start..self.next],
             start,
         })
