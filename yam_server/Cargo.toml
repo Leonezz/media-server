@@ -27,7 +27,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
 
-client-utils = { workspace = true, default-features = false }
+yams-net = { workspace = true }
 observability = { workspace = true }
 gb28181-server = { workspace = true }
 rtmp-server = { workspace = true }
@@ -71,6 +71,7 @@ codec-common = { workspace = true }
 codec-g711 = { workspace = true }
 codec-g722 = { workspace = true }
 codec-h264 = { workspace = true }
+codec-vvc = { workspace = true }
 dash-client = { workspace = true }
 dash-formats = { workspace = true }
 futures = { workspace = true }
@@ -111,7 +112,7 @@ stun_client_core = { workspace = true }
 stun-formats = { workspace = true }
 stun-server = { workspace = true }
 tempfile = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
+tokio-util = { workspace = true, features = ["codec", "io"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-client = { workspace = true }
 turn-formats = { workspace = true }

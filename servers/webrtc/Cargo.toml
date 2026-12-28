@@ -22,7 +22,7 @@ tokio-util = { workspace = true, features = ["codec", "rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
-client-utils = { workspace = true, default-features = false }
+yams-net = { workspace = true }
 codec-common = { workspace = true }
 observability = { workspace = true }
 rtp-adapter = { workspace = true }
@@ -38,6 +38,7 @@ stun-proto = { workspace = true }
 utils = { workspace = true }
 webrtc-formats = { workspace = true }
 webrtc-proto = { workspace = true }
+webrtc-transport = { workspace = true }
 wire-codec = { workspace = true, features = ["framed"] }
 
 [dev-dependencies]

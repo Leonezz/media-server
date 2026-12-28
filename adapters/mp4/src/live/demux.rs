@@ -2,7 +2,10 @@ use bytes::{Bytes, BytesMut};
 
 use media_core::{MediaFrame, sample::SampleSource};
 use mp4_formats::{
-    boxes::{FileTypeBox, MovieBox, MovieFragmentBox, TrackExtendsBox},
+    boxes::{
+        Av2SampleEntryKind, FileTypeBox, HandlerType, MovieBox, MovieFragmentBox, SampleEntry,
+        TrackExtendsBox, VvcSampleEntryKind,
+    },
     errors::Mp4FormatError,
     fourcc::FourCC,
     header::BoxHeader,
@@ -90,7 +93,8 @@ impl Fmp4StreamDemuxEngine {
     }
 
     /// Require every audio description in each initialization to match a
-    /// supported CMAF profile, including unselected audio tracks.
+    /// supported CMAF profile, including unselected audio tracks. Reject
+    /// fallback to audio alone when requested VVC or AV2 video cannot be read.
     pub fn new_cmaf(config: Fmp4StreamDemuxConfig) -> Self {
         Self {
             cmaf: true,
@@ -370,6 +374,9 @@ impl Fmp4StreamDemuxEngine {
             }
             let (mut tracks, file_info, startup_frames) =
                 DemuxTracks::open_stream(&moov, &self.config.demux, self.ftyp_brand.clone())?;
+            if self.cmaf && self.config.demux.include_video && file_info.video_codec.is_none() {
+                validate_cmaf_video_fallback(&moov)?;
+            }
             if self.tracks.timeline_committed() {
                 tracks.align_timeline_with(&self.tracks);
             }
@@ -496,6 +503,29 @@ impl Fmp4StreamDemuxEngine {
         // Auxiliary boxes (`free`, `skip`, `prft`, `mfra`, `uuid`, etc.) are skipped safely.
         Ok(())
     }
+}
+
+fn validate_cmaf_video_fallback(moov: &MovieBox) -> Mp4AdapterResult<()> {
+    for track in &moov.tracks {
+        if track.mdia.hdlr.handler_type != HandlerType::Video {
+            continue;
+        }
+        for entry in &track.mdia.minf.stbl.stsd.entries {
+            let format = match entry {
+                SampleEntry::Encrypted { sinf, .. } => sinf.frma.data_format,
+                _ => entry.format(),
+            };
+            if VvcSampleEntryKind::from_fourcc(format).is_some()
+                || Av2SampleEntryKind::from_fourcc(format).is_some()
+            {
+                return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                    "CMAF video description {format} in track {}",
+                    track.tkhd.track_id
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn emit_emsg(

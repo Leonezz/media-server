@@ -92,6 +92,61 @@ fn check(input: Replay<'_>) -> (Recipe, Value) {
 }
 
 #[test]
+fn an_av2_implicit_picture_and_a_display_in_the_same_record_replay_separate_index_entries() {
+    let file = Path::new("../inputs/tests/svt-av2.ivf").to_owned();
+    let session = Inputs::open_file(&file).unwrap();
+    let mut engine = WorkspaceEngine::new(vec![("sample.ivf".into(), Some(file), session)]).0;
+    engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Video));
+    let panel =
+        analyzer_app::project_presentation(&engine.active_tab().session, FrameId(1)).unwrap();
+    engine.reduce(AppCommand::SelectAnalysis(
+        panel.rows[0].picture.as_ref().unwrap().key,
+    ));
+    let (recipe, deferred) = check(replay(engine.active_tab()));
+    assert!(recipe.note.unwrap().contains("Implicit"));
+    assert_eq!(deferred["data"]["rows"][0]["picture"], 1);
+    assert_eq!(deferred["data"]["rows"][0]["output"], "implicit");
+    assert_eq!(deferred["data"]["rows"][0]["display"], 2);
+    for (row, event, picture) in [(1, 1, 2), (0, 2, 1)] {
+        let key = panel.rows[row].display.as_ref().unwrap().key;
+        engine.reduce(AppCommand::SelectAnalysis(key));
+        assert_eq!(engine.active_tab().selection.analysis, Some(key));
+        let (recipe, shown) = check(replay(engine.active_tab()));
+        assert!(recipe.note.unwrap().contains("No preview decoder"));
+        assert_eq!(shown["data"]["rows"][0]["display"], event);
+        assert_eq!(shown["data"]["rows"][0]["picture"], picture);
+    }
+}
+
+#[test]
+fn an_av2_unconfirmed_display_request_replays_its_own_obu() {
+    let mut ivf = include_bytes!("../../../../inputs/tests/svt-av2.ivf")[..300].to_vec();
+    // Keep the second record's delimiter. Replace the remaining OBUs with
+    // a hidden reconstruction and a show-existing request for slot 2.
+    ivf.extend_from_slice(&[0x06, 0x1c, 0xe0, 0x12, 0xac, 0xaa, 0x80, 0x02, 0x30, 0xd6]);
+    let size = (ivf.len() - 298) as u32;
+    ivf[286..290].copy_from_slice(&size.to_le_bytes());
+    let mut file = tempfile::Builder::new().suffix(".ivf").tempfile().unwrap();
+    file.write_all(&ivf).unwrap();
+    let path = file.path().to_owned();
+    let session = Inputs::open_file(&path).unwrap();
+    let mut engine = WorkspaceEngine::new(vec![("hidden.ivf".into(), Some(path), session)]).0;
+    engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Video));
+    let panel =
+        analyzer_app::project_presentation(&engine.active_tab().session, FrameId(1)).unwrap();
+    let hidden = &panel.rows[0];
+    let request = &panel.rows[1];
+    assert!(hidden.picture.is_some() && hidden.display.is_none());
+    assert!(request.picture.is_none() && request.display.is_none());
+    assert_ne!(hidden.note, request.note);
+    engine.reduce(AppCommand::SelectAnalysis(request.action.key));
+    let (recipe, query) = check(replay(engine.active_tab()));
+    assert!(recipe.note.unwrap().contains("unconfirmed"));
+    assert_eq!(query["data"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(query["data"]["rows"][0]["unit_id"], 5);
+}
+
+#[test]
 fn demo_overview_timing_zero_and_issue_match_the_index() {
     let mut engine = engine();
     engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Overview));
@@ -135,6 +190,26 @@ fn filter_and_marked_range_are_read_only() {
     assert!(range.command.contains("--end 9 "));
     assert_eq!(report["data"]["written"], false);
     assert!(range.note.is_some());
+}
+
+#[test]
+fn an_elementary_export_preserves_the_workbench_marks_in_both_replays() {
+    let path = Path::new("../inputs/tests/vtm.vvc").to_owned();
+    let session = Inputs::open_file(&path).unwrap();
+    let mut engine = WorkspaceEngine::new(vec![("vtm.vvc".into(), Some(path), session)]).0;
+    let tab = engine.active_tab_mut();
+    tab.set_frame_range((7, 9));
+    let marked = tab.effective_export_range().unwrap();
+    assert_eq!((marked.start_frame, marked.end_frame), (7, 9));
+    assert_eq!(
+        tab.session.nearest_keyframe_before(FrameId(7)),
+        Some(FrameId(5))
+    );
+    let (_, report) = check(replay(tab));
+    assert_eq!(report["data"]["output"]["start"], 7);
+    assert_eq!(report["data"]["output"]["end_inclusive"], 9);
+    assert_eq!(report["data"]["snapped"], false);
+    assert_eq!(report["data"]["written"], false);
 }
 
 #[test]

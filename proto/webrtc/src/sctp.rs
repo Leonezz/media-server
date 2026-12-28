@@ -6,11 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::{Bytes, BytesMut};
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::Sha256;
 use thiserror::Error;
-use tokio_util::bytes::{Bytes, BytesMut};
 use webrtc_formats::{
     dcep::{
         DataChannelOpen, DcepChannelType, DcepError, DcepMessage, PPID_DCEP, PPID_WEBRTC_BINARY,
@@ -127,6 +127,20 @@ fn rto_for_attempt(attempt: u32) -> Duration {
     DEFAULT_RTO
         .saturating_mul(1u32 << attempt.min(5))
         .min(MAX_RTO)
+}
+
+// Keep the SCTP layer in the error chain when a wire operation propagates
+// directly from a WebRTC engine method.
+impl From<SctpFormatError> for WebRtcProtoError {
+    fn from(error: SctpFormatError) -> Self {
+        Self::Sctp(SctpError::Format(error))
+    }
+}
+
+impl From<DcepError> for WebRtcProtoError {
+    fn from(error: DcepError) -> Self {
+        Self::Sctp(SctpError::Dcep(error))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -458,7 +472,7 @@ impl SctpDataChannelEngine {
             label: label.to_owned(),
             protocol: protocol.to_owned(),
         });
-        let bytes = open_msg.encode_to_bytes().map_err(SctpError::from)?;
+        let bytes = open_msg.encode_to_bytes()?;
         if bytes.len() > self.send_queue_available() {
             return Err(SctpError::InflightBufferFull.into());
         }
@@ -607,8 +621,7 @@ impl SctpDataChannelEngine {
             label: label.to_owned(),
             protocol: protocol.to_owned(),
         })
-        .encode_to_bytes()
-        .map_err(SctpError::from)?;
+        .encode_to_bytes()?;
         let needed = open_bytes.len().saturating_add(data.len());
         if needed > MAX_SEND_QUEUE_BYTES {
             return Err(SctpError::MessageTooLarge.into());
@@ -1090,8 +1103,7 @@ impl SctpDataChannelEngine {
             checksum: 0,
             chunks: vec![SctpChunk::ForwardTsn(chunk)],
         }
-        .encode_with_checksum()
-        .map_err(SctpError::from)?;
+        .encode_with_checksum()?;
         for tsn in to_remove {
             if let Some(removed) = self.sent_chunks.remove(&tsn) {
                 self.inflight_bytes = self
@@ -1114,7 +1126,7 @@ impl SctpDataChannelEngine {
         if !SctpPacket::verify_checksum(raw) {
             return Err(SctpError::ChecksumMismatch.into());
         }
-        let pkt = SctpPacket::decode_exact(Bytes::copy_from_slice(raw)).map_err(SctpError::from)?;
+        let pkt = SctpPacket::decode_exact(Bytes::copy_from_slice(raw))?;
         if pkt.src_port != self.cfg.remote_port || pkt.dst_port != self.cfg.local_port {
             return Err(SctpError::PortMismatch.into());
         }
@@ -1705,7 +1717,7 @@ impl SctpDataChannelEngine {
 
         match ppid {
             PPID_DCEP => {
-                let msg = DcepMessage::decode_exact(payload).map_err(SctpError::from)?;
+                let msg = DcepMessage::decode_exact(payload)?;
                 match msg {
                     DcepMessage::Open(open) => {
                         // RFC 8832 §6: DTLS client opens even streams (0, 2, ...); server opens odd (1, 3, ...).
@@ -1719,9 +1731,7 @@ impl SctpDataChannelEngine {
                         if self.channels.len() >= self.cfg.max_channels {
                             return Err(SctpError::ChannelLimitReached.into());
                         }
-                        let ack = DcepMessage::Ack
-                            .encode_to_bytes()
-                            .map_err(SctpError::from)?;
+                        let ack = DcepMessage::Ack.encode_to_bytes()?;
                         if ack.len() > self.send_queue_available() {
                             return Err(SctpError::InflightBufferFull.into());
                         }
@@ -1910,7 +1920,7 @@ impl SctpDataChannelEngine {
             checksum: 0,
             chunks,
         };
-        Ok(pkt.encode_with_checksum().map_err(SctpError::from)?)
+        Ok(pkt.encode_with_checksum()?)
     }
 
     fn queue_packet(&mut self, vtag: u32, chunks: Vec<SctpChunk>) -> WebRtcProtoResult<()> {

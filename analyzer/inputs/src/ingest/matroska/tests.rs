@@ -242,6 +242,55 @@ fn open_mkv(data: &[&[u8]]) -> crate::AnalysisSession {
 }
 
 #[test]
+fn vvc_identity_does_not_turn_opaque_laces_into_elementary_nals() {
+    use crate::TrackCapabilityReason;
+
+    let private = element(&[0x63, 0xa2], b"\xff");
+    let tracks = tracks(
+        &[
+            entry(1, 1, b"V_MPEGI/ISO/VVC", &private),
+            entry(2, 1, b"V_MPEGI/ISO/VVC", &[]),
+            entry(3, 2, b"V_MPEGI/ISO/VVC", &[]),
+        ]
+        .concat(),
+    );
+    // Fixed lacing with two plausible VVC NAL headers and a sync flag.
+    let laces = block(b"\x81\0\x21\x84\x01\x00\xa1\x80\x00\xa1\x80");
+    let no_private = block(b"\x82\0\x43\x80\x00\xa1\x80");
+    let s = open_mkv(&[&tracks, CLUSTER, b"\xe7\x80", &laces, &no_private]);
+    assert_eq!(s.frames.len(), 3);
+    assert!(s.sub_units.is_empty());
+    for track in &s.tracks[..2] {
+        assert_eq!(track.codec, codecs::VVC);
+        let caps = s.track_capabilities(track.id).unwrap();
+        assert!(caps.discovered && caps.demux_supported && caps.indexed);
+        assert!(!caps.syntax_inspectable && !caps.preview_compatible);
+        assert!(matches!(
+            caps.reason,
+            Some(TrackCapabilityReason::PreviewLimit(_))
+        ));
+        assert_eq!(s.indexed_samples(track.id), 0);
+    }
+    assert!(s.tracks[2].codec.id().is_none());
+    assert!(
+        s.matroska_track(s.tracks[0].id)
+            .unwrap()
+            .codec_private
+            .is_some()
+    );
+    assert_eq!(s.frame_time(FrameId(0)).unwrap().elapsed_ticks, 33_000_000);
+    assert_eq!(s.frame_time(FrameId(2)).unwrap().elapsed_ticks, 67_000_000);
+    for f in &s.frames {
+        assert_eq!(f.kind, FrameKind::Unit);
+        assert!(!f.is_corrupted);
+        assert_eq!(
+            s.source.slice(f.payload_range.clone()).unwrap(),
+            b"\x00\xa1\x80"
+        );
+    }
+}
+
+#[test]
 fn hevc_preview_ignores_the_description_of_an_enhancement_only_block() {
     use crate::DecoderParameters;
     use codec_hevc::hvcc::HevcDecoderConfigurationRecord;
@@ -373,6 +422,60 @@ fn layered_hevc_uses_base_vcl_even_when_a_block_declares_sync() {
 }
 
 #[test]
+fn repeated_and_invalid_codec_state_keep_lace_users_separate() {
+    use crate::{SampleFraming, StateDecision};
+    let private = element(&[0x63, 0xa2], &avcc(1));
+    let track = tracks(&entry(1, 1, b"V_MPEG4/ISO/AVC", &private));
+    let group = |state: &[u8], time: u8| {
+        let coded = element(&[0xa1], &[0x81, 0, time, 0, 4, 0x65, 0xb8, 0x4a, 0x80]);
+        element(&[0xa0], &[coded, element(&[0xa4], state)].concat())
+    };
+    // Two fixed laces. Each has a complete length field and a short NAL.
+    let lace = block(&[0x81, 0, 0, 0x84, 1, 5, 0x65, 0xb8, 5, 0x65, 0xb8]);
+    let repeated = group(&avcc(1), 40);
+    let rejected = group(&avcc(2)[..5], 80);
+    let restored = group(&avcc(1), 120);
+    let s = open_mkv(&[
+        &track,
+        CLUSTER,
+        b"\xe7\x80",
+        &lace,
+        &repeated,
+        &rejected,
+        &restored,
+    ]);
+    let index = s.framing().unwrap();
+    let users = |id| {
+        index
+            .widths
+            .users(FrameId(id))
+            .unwrap()
+            .iter()
+            .map(|v| v.0)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(users(0), [1, 2]);
+    for id in [FrameId(1), FrameId(2)] {
+        assert_eq!(s.truncated_nalu_size(id), Some((5, 2)));
+        assert_eq!(
+            s.length_shortfall(id).unwrap().0.start,
+            s.frame(id).unwrap().payload_range.start
+        );
+    }
+    assert_eq!(
+        index.widths.change(FrameId(3)).unwrap().decision,
+        StateDecision::Repeated
+    );
+    assert_eq!(users(3), [4]);
+    let failed = index.widths.change(FrameId(5)).unwrap();
+    assert!(failed.after.is_none() && users(5).is_empty());
+    assert_eq!(failed.decision, StateDecision::Rejected);
+    assert!(index.widths.binding(FrameId(6)).is_none());
+    assert_eq!(s.sample_nalu_length_size(FrameId(6)), None);
+    assert_eq!(users(7), [8]);
+}
+
+#[test]
 fn late_tracks_and_codec_state_keep_the_original_config_for_each_picture() {
     use crate::{EntityAnchor, SampleFraming, inspect_lineage_node};
 
@@ -396,6 +499,13 @@ fn late_tracks_and_codec_state_keep_the_original_config_for_each_picture() {
         let frame = s.frame(id).unwrap();
         let config = FrameId(id.0 - 1);
         assert_eq!(s.sample_binding(frame).configuration, Some(config));
+        let history = &s.framing().unwrap().widths;
+        let resolved = history.resolve(id).unwrap();
+        assert_eq!(resolved.binding.state.value, width);
+        assert_eq!(resolved.declaration.unwrap().record, config);
+        let uses = history.users(config).unwrap();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0], id);
         assert_eq!(s.sample_nalu_length_size(id), Some(width));
         assert_eq!(s.sample_nalu_length_size(config), None);
         assert_eq!(

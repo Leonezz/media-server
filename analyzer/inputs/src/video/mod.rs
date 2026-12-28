@@ -12,8 +12,8 @@ pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 pub(crate) use elementary::av2_unit_len;
 mod nal;
 mod prores;
-pub(crate) use nal::NAL_WATCHES;
 pub use nal::{AvcUnit, avc_units, hevc_unit_bytes, supports_avc_preview_format};
+pub(crate) use nal::{NAL_WATCHES, length_width_field};
 #[cfg(test)]
 mod tests;
 mod vp;
@@ -97,6 +97,8 @@ impl Syntax {
     }
 }
 
+type PreviewCheck = fn(&VideoConfig) -> Option<TrackCapabilityReason>;
+
 #[derive(Debug)]
 pub(crate) struct Binding {
     pub codec: CodecKind,
@@ -104,7 +106,8 @@ pub(crate) struct Binding {
     pub common: Option<VideoCodecCommon>,
     install: fn(&mut TrackAnalyzers, CodecId) -> Result<(), RegistrationError>,
     create: fn() -> Box<dyn AccessUnits>,
-    limit: fn(&VideoConfig) -> Option<TrackCapabilityReason>,
+    // None means no decoder exists, even if the container has no transport config.
+    limit: Option<PreviewCheck>,
     pub configuration: Option<Syntax>,
     syntax: &'static [Syntax],
     unit: fn(SubUnitKind) -> Option<UnitProfile>,
@@ -129,6 +132,11 @@ impl Binding {
         self.codec.id().expect("registered video identity")
     }
     pub fn preview_limit(&self, config: Option<&Encoded>) -> Option<TrackCapabilityReason> {
+        let Some(check) = self.limit else {
+            return Some(TrackCapabilityReason::NoPreviewDecoder {
+                codec: self.codec.clone(),
+            });
+        };
         // An in-band parameter set can make a sample decodable later.
         let Some(Encoded::VideoConfig { config, .. }) = config else {
             return None;
@@ -138,7 +146,7 @@ impl Binding {
                 code: "incompatible_video_config".into(),
             });
         }
-        (self.limit)(config)
+        check(config)
     }
     pub fn syntax(&self, target: InspectTarget) -> Option<&Syntax> {
         self.configuration

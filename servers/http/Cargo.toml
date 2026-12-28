@@ -16,6 +16,9 @@ cpu-profiling = ["cpu-stats", "observability/cpu-profiling"]
 otlp = ["observability/otlp"]
 
 [dependencies]
+cluster-types = { workspace = true }
+media-event-dispatch = { workspace = true }
+media-events = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 stream-types = { workspace = true }
 thiserror = { workspace = true }
@@ -61,6 +64,7 @@ wire-codec = { workspace = true }
 ws-formats = { workspace = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 yams-diagnostics = { workspace = true, features = ["test-support"] }

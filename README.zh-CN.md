@@ -13,6 +13,7 @@
 | 你想做什么？ | 从哪个工具开始？ |
 | --- | --- |
 | 接收摄像头或编码器的推流，保留原始编码，分发给浏览器和播放器 | [YAMS Server](#yams-server) · `yam_server`（可选用 [Studio 控制台](#yams-studio)） |
+| 在两个节点间验证 RTMP 推流与 HTTP-FLV 播放调度 | [集群调度 POC](docs/reference.md#集群调度-poc) · 从源码构建 `yam_agent` 和 `yam_scheduler` |
 | 用文件推流、录制直播，或在 CI 里验证多种推拉流组合 | [YAMS Client](#yams-client) · `yam_client` |
 | 对照同一时刻的时序、参考画面、码流和声音 | [YAMS Analyzer](#yams-analyzer) · 桌面应用 |
 | 在终端里逐帧检查、抓取直播或生成 JSON 诊断报告 | [yams-probe](#yams-probe) · CLI 和 TUI |
@@ -30,6 +31,10 @@
 ```sh
 ./yam_server -c config/config.example.ini
 ```
+
+本机 Agent 可以通过 `GET /rest/v1/node` [读取节点状态](docs/reference.md#节点状态与实时同步)，或通过 `GET /rest/v1/node/watch` 订阅发布、订阅数与中继任务的实时变化。
+
+在本机验证调度链路时，先执行 `cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler`，安装 FFmpeg 后运行 `python3 tests/cluster_poc.py`。每个 Agent 通过 HTTP 自动发现媒体端口，客户端向调度器获取地址后直连选中的媒体服务器。调度器没有鉴权，仅限可信测试网络。
 
 <a id="yams-studio"></a>
 
@@ -189,7 +194,7 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 
 **Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
 
-项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。VVC Annex B、AV2 OBU 和 AV2 IVF 文件支持逐单元检查，暂不支持画面预览和直播推拉。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
+项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。单层 VVC 支持 RTSP 推拉、本地 MPEG-TS 读写，以及通过 SRT 和 RIST（Simple、Main）推拉 MPEG-TS。Analyzer 可索引 VVC 画面和 AV2 时间单元，包括 IVF 与实验性 MP4 中的 AV2。MP4 和 Matroska 中的 VVC 仅提供轨道与样本信息。两种编码均未接入原生播放，AV2 暂不支持直播推拉。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
 
 ## 模块如何协作
 

@@ -122,6 +122,28 @@ pub(super) struct RtspTrackState {
 }
 
 impl RtspTrackState {
+    fn malformed(
+        &mut self,
+        track_index: usize,
+        rtcp: bool,
+        bytes: usize,
+        error: &rtp_session::errors::RtpSessionError,
+    ) {
+        if let Some(count) = self.drops.record(rtcp) {
+            yams_diagnostics::log_failure!(
+                DEBUG,
+                "rtp.decode",
+                error,
+                yams_diagnostics::Diagnostic::diagnostic_or(error, "rtp.malformed"),
+                "Discarding malformed RTSP server track packet",
+                track_index = track_index,
+                rtcp = rtcp,
+                bytes = bytes,
+                count = count
+            );
+        }
+    }
+
     pub(super) fn new(
         plan: &RtspSetupPlan<'_>,
         server_transport: &TransportHeader,
@@ -692,9 +714,7 @@ impl RtspServerEngine {
                 }
                 Err(err) => {
                     let err = rtp_session::errors::RtpSessionError::from(err);
-                    track
-                        .drops
-                        .malformed(track_index, is_rtcp, data.len(), &err);
+                    track.malformed(track_index, is_rtcp, data.len(), &err);
                     return Ok(());
                 }
             }
@@ -735,9 +755,7 @@ impl RtspServerEngine {
                     }
                 }
                 Err(err) => {
-                    track
-                        .drops
-                        .malformed(track_index, is_rtcp, data.len(), &err);
+                    track.malformed(track_index, is_rtcp, data.len(), &err);
                 }
             }
             return Ok(());
@@ -751,9 +769,7 @@ impl RtspServerEngine {
         let pkt = match track.rtp_engine.on_inbound_rtp_bytes(now, data) {
             Ok(p) => p,
             Err(err) => {
-                track
-                    .drops
-                    .malformed(track_index, is_rtcp, data.len(), &err);
+                track.malformed(track_index, is_rtcp, data.len(), &err);
                 return Ok(());
             }
         };

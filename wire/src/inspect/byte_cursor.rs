@@ -10,7 +10,9 @@ use crate::{
     errors::{WireCodecError, WireCodecResult},
     inspect::{
         bit_cursor::{BitCursor, RbspBitCursor},
-        tree::{ComputedSpec, FieldSpec, InspectLabel, ScopeTarget, SyntaxTree, SyntaxValue},
+        tree::{
+            BitPos, ComputedSpec, FieldSpec, InspectLabel, ScopeTarget, SyntaxTree, SyntaxValue,
+        },
     },
 };
 
@@ -28,13 +30,20 @@ pub enum LengthPrefix {
 
 impl LengthPrefix {
     #[inline]
-    fn read(self, c: &mut (impl ByteCursor + ?Sized), field: FieldSpec) -> WireCodecResult<usize> {
-        Ok(match self {
+    fn read<E: From<WireCodecError> + fmt::Display>(
+        self,
+        c: &mut (impl ByteCursor + ?Sized),
+        field: FieldSpec,
+        validate: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let len = match self {
             Self::U8 => usize::from(c.u8(field)?),
             Self::U16Be => usize::from(c.u16_be(field)?),
             Self::U24Be => c.u24_be(field)? as usize,
             Self::U32Be => c.u32_be(field)? as usize,
-        })
+        };
+        validate(len).map_err(|error| c.field_error(field, error))?;
+        Ok(len)
     }
 }
 
@@ -227,6 +236,19 @@ pub trait ByteCursor {
         error
     }
 
+    /// Pin a deferred error to an exact descendant, even after its scope has
+    /// closed. The physical bit position is relative to the inspection root.
+    /// The caller still returns the same error if the field was not recorded.
+    #[inline(always)]
+    fn field_error_at<E: fmt::Display>(
+        &mut self,
+        _field: FieldSpec,
+        _start: BitPos,
+        error: E,
+    ) -> E {
+        error
+    }
+
     /// Decode a variable-length field, keeping its raw byte range on validation
     /// failure. A short read consumes nothing and never calls the mapper.
     #[inline]
@@ -345,7 +367,27 @@ pub trait ByteCursor {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(&mut Self::Sub) -> Result<T, E>,
     {
-        let len = prefix.read(self, field)?;
+        self.try_length_prefixed(field, prefix, scope, |_| Ok(()), f)
+    }
+
+    /// Like [Self::length_prefixed], with a syntax constraint on the declared
+    /// length. A rejected prefix is committed and marked invalid before any
+    /// payload bytes are requested. No child or length bound is created.
+    #[inline]
+    fn try_length_prefixed<Sc, T, E, F>(
+        &mut self,
+        field: FieldSpec,
+        prefix: LengthPrefix,
+        scope: Sc,
+        validate: impl FnOnce(usize) -> Result<(), E>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self::Sub) -> Result<T, E>,
+    {
+        let len = prefix.read(self, field, validate)?;
         self.sub_bytes(scope, len, f)
     }
 
@@ -527,6 +569,72 @@ mod tests {
                         parse(&mut plain, prefix).map_err(|e| e.to_string()),
                         expected
                     );
+                    assert_eq!(plain.read_remaining_bytes(), tail);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn length_constraints_precede_payload_availability_and_preserve_the_invalid_field() {
+        use crate::{NodeStatus, SyntaxValue};
+
+        fn parse(c: &mut impl ByteCursor) -> WireCodecResult<u16> {
+            c.try_length_prefixed(
+                Packet::F.byte,
+                LengthPrefix::U16Be,
+                Packet::F.group,
+                |len| match len {
+                    2 => Ok(()),
+                    _ => Err(WireCodecError::InvalidData("expected two bytes")),
+                },
+                |child| child.u16_be(Packet::F.other),
+            )
+        }
+
+        for len in [0, 1, 2, 3] {
+            let bytes = Bytes::from(vec![0, len, 0xab, 0xcd, 0xff]);
+            for end in 0..=bytes.len() {
+                let data = bytes.slice(..end);
+                let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, data.clone());
+                let result = parse(&mut c);
+                let (report, tail) = c.finish_prefix(result);
+                let tree = report.tree;
+                let field = tree.find_by_path("byte").unwrap();
+                let committed = if end < 2 {
+                    assert_eq!(field.status, NodeStatus::Truncated);
+                    assert!(tree.length_bounds.is_empty());
+                    0
+                } else if len != 2 {
+                    assert!(matches!(
+                        report.parsed,
+                        Err(WireCodecError::InvalidData("expected two bytes"))
+                    ));
+                    assert_eq!(field.value, SyntaxValue::UInt(u64::from(len)));
+                    assert_eq!(field.status, NodeStatus::Invalid);
+                    assert_eq!(tree.diagnostics.len(), 1);
+                    assert_eq!(tree.diagnostics[0].node_id, field.id);
+                    assert_eq!(tree.diagnostics[0].span, field.span);
+                    assert!(tree.length_bounds.is_empty());
+                    assert!(tree.find_by_path("group").is_none());
+                    2
+                } else {
+                    let bound = tree.length_bound(field.id).unwrap();
+                    assert_eq!(bound.payload, tree.find_by_path("group").unwrap().id);
+                    if end < 4 {
+                        assert_eq!(bound.progress, PayloadProgress::ShortBy((4 - end) as u32));
+                        2
+                    } else {
+                        assert_eq!(bound.progress, PayloadProgress::Consumed(2));
+                        assert!(matches!(report.parsed, Ok(0xabcd)));
+                        4
+                    }
+                };
+                assert_eq!(tail, data.slice(committed..));
+                let expected = report.parsed.map_err(|e| e.to_string());
+                for split in 0..=end {
+                    let mut plain = ByteReader::new(crate::tests::split_buffer(&data, split));
+                    assert_eq!(parse(&mut plain).map_err(|e| e.to_string()), expected);
                     assert_eq!(plain.read_remaining_bytes(), tail);
                 }
             }
@@ -927,6 +1035,116 @@ mod tests {
         assert_eq!(bad.span.byte_range(), 4..6);
         assert_eq!(bad.value, SyntaxValue::UInt(2));
         assert_eq!(tree.node_at_bit(bad.span.start), BitHit::Node(bad.id));
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert_eq!(tree.diagnostics[0].node_id, bad.id);
+        assert_eq!(tree.diagnostics[0].span, bad.span);
+    }
+
+    #[test]
+    fn deferred_field_error_survives_the_node_budget_even_if_the_parent_recovers() {
+        use crate::{ChildFailure, NodeStatus};
+
+        fn parse(c: &mut impl ByteCursor, kept: bool) -> WireCodecResult<()> {
+            let f = Packet::F;
+            c.scope(f.group, |sub| sub.u8(f.byte))?;
+            for _ in 1..SyntaxTree::MAX_NODES {
+                c.u8(f.other)?;
+            }
+            let last = c.current_byte_offset();
+            c.u8(f.byte)?;
+            // A later constraint rejects either the closed first field or
+            // its omitted repeat. The enclosing record recovers in both cases.
+            let pos = BitPos::from_byte(if kept { 0 } else { last });
+            c.field_error_at(f.byte, pos, "inconsistent field");
+            Ok(())
+        }
+
+        for kept in [false, true] {
+            let data = Bytes::from(vec![0; SyntaxTree::MAX_NODES + 2]);
+            let mut plain = ByteReader::from_bytes(data.clone());
+            let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, data);
+            parse(&mut plain, kept).unwrap();
+            let result = parse(&mut traced, kept);
+            let (report, rest) = traced.finish_prefix(result);
+            assert!(report.parsed.is_ok());
+            assert_eq!(rest, plain.into_inner());
+            assert_eq!(rest.len(), 1);
+            let tree = report.tree;
+            assert!(tree.output_budget_exhausted);
+            let group = tree.find_by_path("group").unwrap();
+            let field = tree.find_by_path("group.byte").unwrap();
+            let status = if kept {
+                NodeStatus::Invalid
+            } else {
+                NodeStatus::Ok
+            };
+            assert_eq!(group.status, status);
+            assert_eq!(field.status, status);
+            assert_eq!(field.span.byte_range(), 0..1);
+            let failure = if kept {
+                ChildFailure::Node(group.id)
+            } else {
+                ChildFailure::Omitted
+            };
+            assert_eq!(tree.coverage().failed_child, Some(failure));
+        }
+    }
+
+    #[test]
+    fn deferred_field_error_marks_only_the_selected_closed_bit_scope() {
+        use crate::{BitHit, NodeStatus};
+
+        fn parse(c: &mut impl ByteCursor) -> WireCodecResult<()> {
+            let f = Packet::F;
+            c.u8(f.other)?;
+            let base = BitPos::from_byte(c.current_byte_offset());
+            for index in 0..2 {
+                c.scope_indexed(f.group, index, |sub| {
+                    sub.msb_fields::<1, _, _, WireCodecError, _>(f.group, |bits| {
+                        bits.bits(f.other, 3)?;
+                        bits.bits(f.byte, 5)?;
+                        Ok(())
+                    })
+                })?;
+            }
+            let start = BitPos::new(base.byte, 3);
+            // Neither a wrong descriptor nor a missing position may fall
+            // back to a similarly named field in the last scope.
+            c.field_error_at(f.other, start, "wrong descriptor");
+            c.field_error_at(f.byte, BitPos::new(base.byte, 4), "wrong position");
+            Err(c.field_error_at(f.byte, start, WireCodecError::InvalidData("first group")))
+        }
+
+        let data = Bytes::from_static(&[0, 0x22, 0x22, 9]);
+        let mut plain = ByteReader::from_bytes(data.clone());
+        let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, data.clone());
+        let result = parse(&mut traced);
+        let (report, rest) = traced.finish_prefix(result);
+        assert_eq!(
+            parse(&mut plain).unwrap_err().to_string(),
+            report.parsed.unwrap_err().to_string()
+        );
+        assert_eq!(plain.into_inner(), rest);
+        assert_eq!(rest, data.slice(3..));
+        let tree = report.tree;
+        let bad = tree.find_by_path("group[0].group.byte").unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(bad.value, SyntaxValue::UInt(2));
+        assert_eq!(bad.span.start, BitPos::new(1, 3));
+        assert_eq!(bad.span.end, BitPos::from_byte(2));
+        assert_eq!(tree.node_at_bit(bad.span.start), BitHit::Node(bad.id));
+        assert_eq!(
+            tree.find_by_path("group[0]").unwrap().status,
+            NodeStatus::Invalid
+        );
+        assert_eq!(
+            tree.find_by_path("group[0].group").unwrap().status,
+            NodeStatus::Invalid
+        );
+        assert_eq!(
+            tree.find_by_path("group[1].group.byte").unwrap().status,
+            NodeStatus::Ok
+        );
         assert_eq!(tree.diagnostics.len(), 1);
         assert_eq!(tree.diagnostics[0].node_id, bad.id);
         assert_eq!(tree.diagnostics[0].span, bad.span);

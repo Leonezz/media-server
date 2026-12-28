@@ -274,23 +274,26 @@ impl Outline {
                 .selection
                 .selected_node_id
                 .and_then(|id| view.tree.get(id))
-            && !matches!(
-                node.value,
-                wire_codec::SyntaxValue::OmittedRange { .. } | wire_codec::SyntaxValue::Incomplete
-            )
+            && !matches!(node.value, SyntaxValue::OmittedRange { .. })
         {
-            if area.height >= 9
-                && let Some(context) = tab.prefix_context(node.id)
-            {
-                lines.push(Line::styled(clean(&context), DIM));
+            if area.height >= 9 {
+                if let Some(context) = tab.length_context(node.id) {
+                    lines.push(Line::styled(clean(&context), DIM));
+                }
+                // The reader chose its width before attempting to read the prefix.
+                if let Some(context) = tab.prefix_context(node.id) {
+                    lines.push(Line::styled(clean(&context), DIM));
+                }
             }
-            let reading = analyzer_core::FieldExplanation::new(node);
-            let description = reading.description();
-            if !description.is_empty() {
-                lines.push(Line::styled(clean(&description), DIM));
-            }
-            if let Some(source) = reading.citation() {
-                lines.push(Line::styled(clean(&source), ACCENT));
+            if !matches!(node.value, SyntaxValue::Incomplete) {
+                let reading = analyzer_core::FieldExplanation::new(node);
+                let description = reading.description();
+                if !description.is_empty() {
+                    lines.push(Line::styled(clean(&description), DIM));
+                }
+                if let Some(source) = reading.citation() {
+                    lines.push(Line::styled(clean(&source), ACCENT));
+                }
             }
         }
         self.page = area.height as usize - lines.len();

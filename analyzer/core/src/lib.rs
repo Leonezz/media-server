@@ -8,8 +8,8 @@ mod session;
 pub use session::*;
 mod context;
 pub use context::{
-    BoundState, FramingIndex, LengthFailure, LengthFailures, StateBinding, StateChange,
-    StateDecision, StateHistory, StateOrigin, StateVersion,
+    BoundState, DescriptionId, FramingIndex, LengthFailure, LengthFailures, StateBinding,
+    StateChange, StateDecision, StateHistory, StateOrigin, StateVersion, WidthDeclaration,
 };
 mod capture;
 pub use capture::{
@@ -59,8 +59,8 @@ pub use export::{
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{
     CompositionClock, CoverageSummary, DecodeState, Expansion, ExpansionError, FieldExplanation,
-    FieldMeasurement, InspectMessage, InspectView, RecordRole, SyntaxProfile, UnitProfile,
-    UnitRole, format_syntax_tree_text, format_view_text, inspect_lineage_node,
+    FieldMeasurement, InspectMessage, InspectView, LengthRead, RecordRole, SyntaxProfile,
+    UnitProfile, UnitRole, format_syntax_tree_text, format_view_text, inspect_lineage_node,
 };
 pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,

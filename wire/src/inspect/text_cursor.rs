@@ -360,7 +360,7 @@ pub trait TextCursor<'a>: Sized {
         T: TryFrom<u8> + InspectLabel,
         E: fmt::Display + From<TextFieldError> + From<T::Error>,
     {
-        self.map_decimal_byte(field, token, |v| T::try_from(v).map_err(E::from))
+        self.map_decimal_byte(field, token, |v| Ok(T::try_from(v)?))
     }
 
     /// Parse a signed integer `N` (`i8`, `i16`, `i32`, `i64`) directly via [`std::str::FromStr`],

@@ -28,7 +28,7 @@ use std::{
 };
 
 use media_events::{EventKind, MediaEvent};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 mod reporter;
 mod state;
@@ -38,6 +38,7 @@ pub use state::{StateReader, StateWriter};
 
 type Inbox = mpsc::Sender<Arc<MediaEvent>>;
 
+#[derive(Clone)]
 struct Target {
     inbox: Inbox,
     loss: Arc<Loss>,
@@ -88,9 +89,10 @@ impl DeliveryLoss {
 }
 
 /// Mutable only while wiring a server. Registrations never change on a producer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Dispatch {
     routes: HashMap<EventKind, Vec<Target>>,
+    live: Vec<broadcast::Sender<Arc<MediaEvent>>>,
 }
 
 impl Dispatch {
@@ -120,19 +122,22 @@ impl Dispatch {
     }
 
     fn send(&self, kind: EventKind, build: impl FnOnce() -> MediaEvent) {
-        let Some(targets) = self.routes.get(&kind) else {
-            return;
-        };
         let event = LazyCell::new(|| {
             let event = build();
             debug_assert_eq!(event.kind(), kind);
             Arc::new(event)
         });
-        for target in targets {
+        for target in self.routes.get(&kind).into_iter().flatten() {
             match target.inbox.try_reserve() {
                 Ok(slot) => slot.send(Arc::clone(&event)),
                 Err(mpsc::error::TrySendError::Full(_)) => target.loss.record(),
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
+        for inbox in &self.live {
+            if inbox.receiver_count() != 0 {
+                // The final reader may leave between the check and send.
+                let _ = inbox.send(Arc::clone(&event));
             }
         }
     }
@@ -145,6 +150,15 @@ impl Dispatch {
 pub struct Reporter(Option<Arc<Dispatch>>);
 
 impl Reporter {
+    /// Attach a consumer-owned live feed for all event kinds before handing
+    /// this reporter to producers. Existing clones keep their original routes.
+    /// Each reader starts at subscription and must reconcile on `Lagged`.
+    /// No events are built for a feed with no readers.
+    pub fn attach_live(&mut self, inbox: broadcast::Sender<Arc<MediaEvent>>) {
+        let dispatch = self.0.get_or_insert_with(Arc::default);
+        Arc::make_mut(dispatch).live.push(inbox);
+    }
+
     fn send(&self, kind: EventKind, build: impl FnOnce() -> MediaEvent) {
         if let Some(dispatch) = &self.0 {
             dispatch.send(kind, build);

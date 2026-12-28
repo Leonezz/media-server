@@ -2,11 +2,12 @@
 //! Free text, diagnostic messages and media buffers stay in the session.
 use analyzer_core::{
     AnalysisSession, ByteBacking, CoverageSummary, DecodeState, EntityAnchor, EvidenceFields,
-    FieldExplanation, FrameId, InspectMessage, InspectView, LineageNode,
+    FieldExplanation, FrameId, InspectMessage, InspectView, LengthRead, LineageNode,
 };
 use serde_json::{Value, json};
 use wire_codec::{
-    BitHit, BitPos, BitSpan, Publisher, SyntaxNode, SyntaxTree, SyntaxValue, ValueKey,
+    BitHit, BitPos, BitSpan, PayloadProgress, Publisher, SyntaxNode, SyntaxTree, SyntaxValue,
+    ValueKey,
 };
 
 use super::Request;
@@ -33,6 +34,12 @@ impl<'a> Output<'a> {
             "cursor":request.cursor.unwrap_or(0)});
         if request.explain {
             selection["explain"] = true.into();
+        }
+        if let Some(id) = request.picture {
+            selection["picture"] = id.into();
+        }
+        if let Some(id) = request.display {
+            selection["display"] = id.into();
         }
         Self {
             request,
@@ -152,6 +159,9 @@ impl<'a> Output<'a> {
         let cursor = self.request.cursor.unwrap_or(0);
         let limit = self.request.limit.unwrap_or(1000) as usize;
         let mut parent_depth = None;
+        // Bound memory by the requested page. Node ids refer to this tree only,
+        // including when its parent and a decoded attachment share the same ids.
+        let mut page = std::collections::HashMap::new();
         for node_id in tree.preorder_ids() {
             let Some(node) = tree.get(node_id) else {
                 continue;
@@ -180,8 +190,15 @@ impl<'a> Output<'a> {
             if self.matched >= cursor && self.rows.len() < limit {
                 let mut row = node_row(tree, id, node, base);
                 if self.request.explain {
+                    let context = context.and_then(|(view, anchor)| {
+                        let record = view.enclosing_sample(node.id).or(anchor)?;
+                        Some((view, record))
+                    });
                     row["explanation"] = explanation(FieldExplanation::new(node));
-                    if let Some((view, Some(record))) = context {
+                    if !tree.length_bounds.is_empty() {
+                        page.insert(node_id, self.rows.len());
+                    }
+                    if let Some((view, record)) = context {
                         if let Some(clock) = view.composition_clock(self.session, record, node.id) {
                             row["explanation"]["clock"] = json!(clock);
                         }
@@ -193,6 +210,16 @@ impl<'a> Output<'a> {
                 self.rows.push(row);
             }
             self.matched += 1;
+        }
+        if !page.is_empty() {
+            for read in LengthRead::in_tree(tree) {
+                for endpoint in [read.prefix.id, read.payload.id] {
+                    if let Some(&index) = page.get(&endpoint) {
+                        self.rows[index]["explanation"]["length_bound"] =
+                            length_bound(id, read, base);
+                    }
+                }
+            }
         }
         // A transformed child owns its own buffer and coordinate system.
         // Neither the outer media base nor the outer focus carries over.
@@ -292,6 +319,22 @@ fn span(bits: BitSpan, base: Option<usize>) -> Value {
         .and_then(|v| Some([v.checked_add(start)?, v.checked_add(end)?]));
     json!({"bits":[start,end],"media_bits":media, "effective_bits":bits.effective_bits,
         "order":format!("{:?}",bits.bit_order)})
+}
+
+/// The other endpoint need not be on this page. Keep its identity and local
+/// position without expanding children, disclosing bytes or joining domains.
+fn length_bound(tree: usize, read: LengthRead<'_>, base: Option<usize>) -> Value {
+    let endpoint = |node: &SyntaxNode| {
+        json!({"node":node.id.0,"key":node.desc.key,"span":span(node.span,base),
+            "status":format!("{:?}",node.status)})
+    };
+    let progress = match read.progress {
+        PayloadProgress::Consumed(n) => json!({"kind":"consumed","bytes":n}),
+        PayloadProgress::ShortBy(n) => json!({"kind":"short_by","bytes":n}),
+    };
+    json!({"tree":tree,"prefix":endpoint(read.prefix),"payload":endpoint(read.payload),
+        "declared_bytes":read.declared_bytes,"available_bytes":read.available_bytes,
+        "progress":progress})
 }
 
 /// Preserve each association, including references shared by the value table

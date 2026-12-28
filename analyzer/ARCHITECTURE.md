@@ -262,8 +262,13 @@ configuration. A citation alone says nothing about which checks ran.
   inspecting only missing direct dependencies on demand. It retains evidence
   for missing or ambiguous fields and hashes only inspected media records.
   Record fingerprints do not identify an entire input or transport session.
-  A length shortfall needs a complete prefix and a bounded payload. Wire
-  coverage is independent and uses verified intersections in receive order.
+  A length shortfall needs a complete prefix and a bounded payload.
+  [`LengthRead`](core/src/inspect/explanation.rs) resolves either endpoint
+  of a recorded `LengthBound` within its own tree. A failed child may have
+  consumed a fraction of a fully available slice. Only `ShortBy` establishes
+  that the parent could not supply the declared bytes. Filtering a page
+  preserves the other endpoint, while cropping it out of the tree drops the pair.
+  Wire coverage is independent and uses verified intersections in receive order.
   Decode order uses the two records compared by the rule, even with audio
   or configuration changes interleaved. The FLV reader also records any
   nanosecond modifier and the preceding access units that advance a sample's
@@ -302,17 +307,53 @@ configuration. A citation alone says nothing about which checks ran.
   to the track analyzer for one record. Configuration order and physical offsets
   are independent. A failed assembly keeps the packet links and blocks decoding
   of the incomplete unit.
+- **RTP receive decisions.** A tap unit identifies the observed input, including
+  an RTX packet before decapsulation. The reorder owner records admission,
+  late arrivals and duplicates. A sequence gap or a repaired detector entry
+  carries no guarantee of frame assembly. Only contributors retained by the
+  depacketizer establish packet-to-frame links. Late links are published in
+  a new snapshot. Unknown contributors never share a timestamp-based guess.
+- **Local delivery.** The capture sink queues a media record synchronously
+  inside `start_send`. The subsequent submission event can refer only to
+  that accepted frame. The driver supplies the original frame sequence and
+  a distinct submission number for every replay. Only a matching flush
+  observation closes the link. Missing events stay unknown, even on close.
+  During teardown the driver calls only `WireTap::try_on_flush_cancelled`.
+  Each wrapper must forward this opt-in hook without waiting for a lock
+  or capacity. A busy recorder can omit the receipt.
+  Transport queries expose the step and records link back to its event IDs.
 - **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
   and the parameter sets needed for decoding. The first resolved picture supplies
   the track's visible dimensions. Trailing zero bytes belong to the packet.
 - **VVC and AV2.** The [elementary readers](inputs/src/ingest/elementary.rs)
-  index a VVC Annex B NAL or a length-prefixed AV2 OBU as one untimed
-  `FrameKind::Unit`. IVF with FourCC `AV02` retains its record timestamps and
-  can hold multiple AV2 temporal units in one record. The [video bindings](inputs/src/video/elementary.rs)
-  expose syntax without a streaming codec ID or a preview provider. Unit counts
-  do not establish pictures, random access points or a presentation timeline.
+  keep one untimed record per VVC Annex B NAL or length-prefixed AV2 OBU.
+  The assembly index binds each resolved picture to its coded units and the
+  parameter records it used. A record can contribute to more than one picture.
+  IVF with FourCC `AV02` keeps its own timestamps. A single IVF record can carry
+  multiple AV2 temporal units. Output instructions distinguish immediate,
+  implicit, hidden and unknown presentation. From a closed-loop key, the
+  [AV2 output tracker](../codec/av2/src/assembly/output.rs) can resolve implicit
+  output for a single layer with one coded picture per temporal unit and at most
+  one refreshed slot per regular frame. A single action can trigger several
+  displays. The picture still points to the original coded bytes. A gap or
+  unsupported dependency invalidates the pending order, and a cut recording
+  does not establish a decoder flush. Neither codec has a preview decoder.
+  [MP4 input](inputs/src/ingest/mp4/av2.rs) uses the active AV2 sample description
+  and the physical sample boundary, retaining separate offsets for out-of-band
+  parameters. An implicit display uses the coded sample's composition time.
+  IVF record times are never assigned to individual AV2 displays.
+  VVC tracks in MP4 and Matroska keep opaque samples. The
+  [MPEG-TS reader](inputs/src/ingest/mpegts/vvc.rs) joins VVC pictures to
+  individual PES and transport packet fragments, including across PES boundaries.
+  For RTSP, [demuxed video](inputs/src/video/demuxed.rs) keeps each validated
+  VVC access unit with its reconstructed NALs. The capture associates RTP
+  packets with the whole record. Only in-band parameter bytes can supply
+  physical configuration spans in this reconstructed stream. A changed PPS or
+  a suffix APS keeps the origins of unchanged sets across consecutive pictures.
+  The assembler records adjacency at commit time, so a gap followed by an
+  identical SDP configuration cannot revive earlier byte locations.
   AV2 recovery advances past a terminated zero length by its exact encoded
   width. If the record exceeds `Av2ObuStream::MAX_OBUS`, the index retains
   the remaining bytes as one `UninspectedTail`. Packet inspection uses the
@@ -389,6 +430,12 @@ Multi-file batches and other formats publish completed recordings.
 [MP4 ingest](inputs/src/ingest/mp4/inventory.rs) lists tracks before interpreting samples.
 When a sample description is unsupported, the track retains its container metadata
 and accessible byte ranges. Browsing the recording does not require a decoder.
+The [fragment duration index](inputs/src/ingest/mp4/duration.rs) captures the
+adapter's selected declaration before sorting or discarding layout rows.
+It links a frame only when the sample is published. Defaults are scoped by
+initialization or fragment packet and syntax ordinal. Missing media, a layout
+error and an absent duration remain distinguishable. A capture-wide limit
+reports omitted rows even when an individual reverse lookup returns no rows.
 
 The [file adapter](gpui/src/stores/engine_store/files.rs) delivers progress and
 results by task ID. A partial tab retains its identity and selection when the

@@ -887,7 +887,12 @@ async fn instance_policy_partitions_cursors_and_blocks_global_aggregates() {
             discovery.grant().access_scope().instance_id.as_deref(),
             Some(id)
         );
-        for action in [ManagementAction::Overview, ManagementAction::ServerInfo] {
+        for action in [
+            ManagementAction::Overview,
+            ManagementAction::ServerInfo,
+            ManagementAction::ReadNode,
+            ManagementAction::WatchNode,
+        ] {
             assert!(matches!(
                 authorize(&service, meta.clone(), action, &credential).await,
                 Err(AuthError::Forbidden { .. })
@@ -925,17 +930,50 @@ async fn local_access_requires_a_verified_loopback_peer() {
             peer.map(|p| p.parse().unwrap()),
             None,
         );
-        assert_eq!(
-            authorize(
-                &local,
-                meta,
-                ManagementAction::Overview,
-                &AuthCredential::None
-            )
-            .await
-            .is_ok(),
-            allowed
-        );
+        for action in [
+            ManagementAction::Overview,
+            ManagementAction::ReadNode,
+            ManagementAction::WatchNode,
+        ] {
+            assert_eq!(
+                authorize(&local, meta.clone(), action, &AuthCredential::None)
+                    .await
+                    .is_ok(),
+                allowed
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn permissive_policy_cannot_turn_viewer_proofs_into_node_access() {
+    #[derive(Debug)]
+    struct Viewer(Subject);
+    impl Authenticator for Viewer {
+        fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(async {
+                Ok(Identity {
+                    subject: self.0.clone(),
+                    expires_at: None,
+                })
+            })
+        }
+    }
+    impl AccessPolicy for Viewer {
+        fn evaluate(&self, _: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            Ok(Decision::Allow(Approval::default()))
+        }
+    }
+    for subject in [Subject::Anonymous, Subject::WhepResource([0; 32])] {
+        let viewer = Arc::new(Viewer(subject));
+        let service = AdmissionService::new(viewer.clone(), viewer);
+        for action in [ManagementAction::ReadNode, ManagementAction::WatchNode] {
+            let meta = RequestMeta::new(AuthProtocol::Management, None, None);
+            assert!(matches!(
+                authorize(&service, meta, action, &AuthCredential::None).await,
+                Err(AuthError::Forbidden { .. })
+            ));
+        }
     }
 }
 

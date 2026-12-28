@@ -266,6 +266,646 @@ fn build_mp4(moov: &MovieBox, mdat_payload: &[u8]) -> Bytes {
     Bytes::from([ftyp, moov_bytes, mdat].concat())
 }
 
+mod width_evidence {
+    use super::*;
+    use analyzer_inputs::{
+        DescriptionId, FramingEvidence, Inputs, LengthFailure, SampleFraming, StateOrigin,
+    };
+    use codec_h264::avcc::AvccNaluStream;
+    use codec_hevc::hvcc::{HevcDecoderConfigurationRecord, HvccNaluStream};
+
+    fn two_byte_avc() -> SampleEntry {
+        let mut entry = avc_entry();
+        let SampleEntry::Avc { avcc, .. } = &mut entry else {
+            unreachable!()
+        };
+        let mut config = AvcDecoderConfigurationRecord::decode_exact(avcc.clone()).unwrap();
+        config.length_size_minus_one = 1;
+        *avcc = config.encode_to_bytes().unwrap();
+        entry
+    }
+
+    fn avc_switches() -> Bytes {
+        let mut pps = AvcDecoderConfigurationRecord::decode_exact(avcc_bytes())
+            .unwrap()
+            .picture_parameter_sets
+            .remove(0)
+            .parameter_set;
+        pps.pic_init_qp_minus26 += 1;
+        let pps = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let mut update = (pps.len() as u32).to_be_bytes().to_vec();
+        update.extend(pps);
+        update.extend(len_prefixed_idr());
+        let mut short_idr = (TEST_IDR_NALU.len() as u16).to_be_bytes().to_vec();
+        short_idr.extend_from_slice(TEST_IDR_NALU);
+        let samples = [
+            len_prefixed_idr(),
+            update,
+            vec![0, 6, 0x65, 0x88], // The new slot's very first sample is truncated.
+            short_idr.clone(),
+            short_idr,
+            vec![0], // No complete length field.
+            len_prefixed_idr(),
+            len_prefixed_idr(), // Unsupported slot: do not reuse the previous width.
+        ];
+        let mut entry = avc_entry();
+        let SampleEntry::Avc { kind, .. } = &mut entry else {
+            unreachable!()
+        };
+        *kind = AvcSampleEntryKind::Avc3;
+        let mut table = single_stbl(
+            entry,
+            samples.iter().map(|s| s.len() as u32).collect(),
+            1,
+            0,
+        );
+        let mut rejected = avc_entry();
+        let SampleEntry::Avc { avcc, .. } = &mut rejected else {
+            unreachable!()
+        };
+        // The width bits are present but the decoder record is incomplete.
+        *avcc = avcc.slice(..5);
+        table
+            .stsd
+            .entries
+            .extend([two_byte_avc(), two_byte_avc(), rejected]);
+        table.stsc.entries = [(1, 1), (3, 2), (5, 3), (7, 1), (8, 4)]
+            .map(|(chunk, slot)| StscEntry {
+                first_chunk: NonZeroU32::new(chunk).unwrap(),
+                samples_per_chunk: 1,
+                sample_description_index: NonZeroU32::new(slot).unwrap(),
+            })
+            .into();
+        table.stco.offsets = vec![0; samples.len()];
+        let mut movie = MovieBox {
+            mvhd: MovieHeaderBox::default(),
+            tracks: vec![make_track(
+                TrackHeaderBox::default_video(1, 640, 360, 8),
+                HandlerType::Video,
+                "Video",
+                *b"und",
+                1000,
+                8,
+                table,
+            )],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        let payload = samples.concat();
+        let mut wire = Vec::new();
+        for _ in 0..2 {
+            let mut at = (wire.len() + build_mp4(&movie, &payload).len() - payload.len()) as u64;
+            for (offset, bytes) in movie.tracks[0]
+                .mdia
+                .minf
+                .stbl
+                .stco
+                .offsets
+                .iter_mut()
+                .zip(&samples)
+            {
+                *offset = at;
+                at += bytes.len() as u64;
+            }
+            wire.extend(build_mp4(&movie, &payload));
+        }
+        wire.into()
+    }
+
+    #[test]
+    fn stsd_identity_survives_in_band_pps_switch_failures_equal_widths_and_new_inits() {
+        let session = Inputs::from_bytes("widths.mp4", avc_switches(), None).unwrap();
+        let framing = session.framing().unwrap();
+        assert_eq!(session.tracks.len(), 2);
+        assert_ne!(session.tracks[0].init_packet, session.tracks[1].init_packet);
+        for track in &session.tracks {
+            let key = |entry| DescriptionId {
+                packet: track.init_packet.unwrap(),
+                track: track.id,
+                entry,
+            };
+            let samples: Vec<_> = session
+                .track_frames(track.id)
+                .iter()
+                .copied()
+                .filter(|&id| session.mp4_record(id).unwrap().clock().is_some())
+                .collect();
+            assert_eq!(samples.len(), 8);
+            let record = |i: usize| session.mp4_record(samples[i]).unwrap();
+            assert_ne!(record(0).source.generation, record(1).source.generation);
+            let in_band = record(1).config.unwrap();
+            assert!(matches!(
+                session.mp4_record(in_band).unwrap().source.payload,
+                media_core::sample::SamplePayload::InBand
+            ));
+            assert!(framing.widths.binding(in_band).is_none());
+            assert_eq!(session.sample_nalu_length_size(in_band), None);
+            // A failed slot switch does not commit decoder state.
+            assert_eq!(record(2).config, None);
+            assert!(record(3).config.is_some());
+            for (slot, width, positions) in
+                [(1, 4, &[0, 1, 6][..]), (2, 2, &[2, 3]), (3, 2, &[4, 5])]
+            {
+                let id = key(slot);
+                let declaration = framing.description(id).unwrap();
+                assert_eq!(declaration.width, width);
+                assert_eq!(
+                    declaration.field,
+                    AvcDecoderConfigurationRecord::F
+                        .length_size_minus_one
+                        .descriptor()
+                        .key
+                );
+                let uses: Vec<_> = positions.iter().map(|&i| samples[i]).collect();
+                assert!(
+                    framing
+                        .description_users(id)
+                        .unwrap()
+                        .iter()
+                        .copied()
+                        .eq(uses.iter().copied())
+                );
+                for sample in uses {
+                    let selection = framing.widths.binding(sample).unwrap();
+                    assert_eq!(selection.state.origin, StateOrigin::Description { id });
+                    assert_eq!(
+                        selection.field,
+                        AvccNaluStream::F.nalu_length.descriptor().key
+                    );
+                    assert_eq!(session.sample_nalu_length_size(sample), Some(width));
+                    assert_eq!(
+                        session.mp4_description(sample).unwrap().record.as_ref(),
+                        Some(&declaration.media)
+                    );
+                }
+            }
+            assert!(framing.description(key(4)).is_none());
+            assert!(
+                session
+                    .mp4_description(samples[7])
+                    .unwrap()
+                    .record
+                    .is_some()
+            );
+            assert!(framing.widths.binding(samples[7]).is_none());
+            assert_eq!(session.sample_nalu_length_size(samples[7]), None);
+            assert_eq!(
+                framing.failures(samples[2]).unwrap().terminal,
+                Some(LengthFailure::ShortPayload {
+                    prefix: 0..2,
+                    declared: 6,
+                    available: 2..4
+                })
+            );
+            assert_eq!(session.truncated_nalu_size(samples[2]), Some((6, 2)));
+            let Some(FramingEvidence::Sample {
+                description: Some(description),
+                declaration: None,
+                shortfall: Some(shortfall),
+                ..
+            }) = session.framing_evidence(samples[2])
+            else {
+                panic!("expected the selected stsd entry and observed shortfall")
+            };
+            assert_eq!(description.id, key(2));
+            let start = session.frame(samples[2]).unwrap().payload_range.start;
+            assert_eq!(shortfall.prefix.media, start..start + 2);
+            assert_eq!(shortfall.lengths.missing_bytes.value, 4);
+            assert_eq!(
+                framing.failures(samples[5]).unwrap().terminal,
+                Some(LengthFailure::IncompletePrefix {
+                    prefix: 0..1,
+                    expected: 2
+                })
+            );
+            assert_eq!(session.truncated_nalu_size(samples[5]), None);
+        }
+    }
+
+    #[test]
+    fn hevc_uses_hvcc_fields_and_the_original_decoder_record_range() {
+        let session = Inputs::from_bytes(
+            "hevc.mp4",
+            Bytes::from_static(include_bytes!("../../decode/tests/nclx-hevc.mp4")),
+            None,
+        )
+        .unwrap();
+        let sample = &session.frames[1];
+        let record = session.mp4_record(sample.id).unwrap();
+        let key = DescriptionId {
+            packet: record.init,
+            track: sample.track_id,
+            entry: record.source.description_index,
+        };
+        let framing = session.framing().unwrap();
+        let declaration = framing.description(key).unwrap();
+        let cfg = HevcDecoderConfigurationRecord::decode_exact(
+            session
+                .source
+                .slice_bytes(declaration.media.clone())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(declaration.media, session.frames[0].payload_range);
+        assert_eq!(declaration.width, cfg.length_size.byte_len());
+        assert_eq!(
+            declaration.field,
+            HevcDecoderConfigurationRecord::F
+                .length_size
+                .descriptor()
+                .key
+        );
+        let binding = framing.widths.binding(sample.id).unwrap();
+        assert_eq!(binding.state.origin, StateOrigin::Description { id: key });
+        assert_eq!(
+            binding.field,
+            HvccNaluStream::F.nalu_length.descriptor().key
+        );
+        assert!(framing.failures(sample.id).is_none());
+    }
+}
+
+fn single_video_file(entry: SampleEntry, samples: &[&[u8]]) -> analyzer_inputs::AnalysisSession {
+    video_file(entry, samples, |_| {})
+}
+
+fn video_file(
+    entry: SampleEntry,
+    samples: &[&[u8]],
+    edit: impl FnOnce(&mut SampleTableBox),
+) -> analyzer_inputs::AnalysisSession {
+    let duration = samples.len() as u64 * 40;
+    let payload = samples.concat();
+    let mut movie = MovieBox {
+        mvhd: MovieHeaderBox {
+            next_track_id: 2,
+            ..Default::default()
+        },
+        tracks: vec![make_track(
+            TrackHeaderBox::default_video(1, 64, 64, duration),
+            HandlerType::Video,
+            "Video",
+            *b"und",
+            1000,
+            duration,
+            single_stbl(
+                entry,
+                samples.iter().map(|s| s.len() as u32).collect(),
+                40,
+                0,
+            ),
+        )],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    edit(&mut movie.tracks[0].mdia.minf.stbl);
+    let offset = build_mp4(&movie, &payload).len() - payload.len();
+    for pos in &mut movie.tracks[0].mdia.minf.stbl.stco.offsets {
+        *pos += offset as u64;
+    }
+    analyzer_inputs::Inputs::from_bytes("video.mp4", build_mp4(&movie, &payload), None).unwrap()
+}
+
+#[test]
+fn mixed_video_descriptions_keep_the_avc_samples_inspectable_in_both_orders() {
+    use mp4_formats::boxes::VvcSampleEntryKind;
+    for vvc_first in [true, false] {
+        let vvc = SampleEntry::Vvc {
+            kind: VvcSampleEntryKind::Vvc1,
+            visual: VisualSampleEntryHeader::new(64, 64),
+            vvcc: Bytes::from_static(b"opaque"),
+            pasp: None,
+            btrt: None,
+            visual_ext: Default::default(),
+        };
+        let idr = len_prefixed_idr();
+        let opaque = &b"not a decoded VVC picture"[..];
+        let (a, b, first, second) = if vvc_first {
+            (vvc, avc_entry(), opaque, idr.as_slice())
+        } else {
+            (avc_entry(), vvc, idr.as_slice(), opaque)
+        };
+        let s = video_file(a, &[first, second, first], |stbl| {
+            stbl.stsd.entries.push(b);
+            stbl.stsc.entries = [1, 2, 1]
+                .into_iter()
+                .enumerate()
+                .map(|(i, slot)| StscEntry {
+                    first_chunk: NonZeroU32::new(i as u32 + 1).unwrap(),
+                    samples_per_chunk: 1,
+                    sample_description_index: NonZeroU32::new(slot).unwrap(),
+                })
+                .collect();
+            stbl.stco.offsets = vec![0, first.len() as u64, (first.len() + second.len()) as u64];
+        });
+        let track = s.tracks[0].id;
+        let caps = s.track_capabilities(track).unwrap();
+        assert!(
+            caps.indexed && caps.demux_supported && caps.syntax_inspectable,
+            "{caps:?}"
+        );
+        let desc = s.mp4_descriptions(track);
+        assert_eq!(
+            desc[usize::from(!vvc_first)].status,
+            Mp4DescriptionStatus::Unsupported
+        );
+        assert_eq!(
+            desc[usize::from(vvc_first)].status,
+            Mp4DescriptionStatus::Supported
+        );
+        let mut pictures = 0;
+        for f in s.frames.iter().filter(|f| f.kind != FrameKind::Config) {
+            if f.codec == analyzer_inputs::codecs::VVC {
+                assert_eq!(f.kind, FrameKind::Unit);
+                assert!(f.sub_units.is_empty());
+            } else {
+                assert_eq!(f.kind, FrameKind::VideoKey);
+                assert!(!f.sub_units.is_empty());
+                pictures += 1;
+            }
+        }
+        assert_eq!(pictures, if vvc_first { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn registered_vvc_entries_keep_raw_records_without_guessing_nal_width() {
+    use mp4_formats::boxes::VvcSampleEntryKind::{Vvc1, Vvi1};
+    for kind in [Vvc1, Vvi1] {
+        let entry = SampleEntry::Vvc {
+            kind,
+            visual: VisualSampleEntryHeader::new(64, 64),
+            vvcc: Bytes::from_static(b"\x00\x00\x00\x00\xff"),
+            pasp: None,
+            btrt: None,
+            visual_ext: Default::default(),
+        };
+        let sample = b"\0\0\0\x03\0\xa1\x80";
+        let s = single_video_file(entry, &[sample, sample]);
+        let track = &s.tracks[0];
+        assert_eq!(track.codec, analyzer_inputs::codecs::VVC);
+        assert_eq!(s.indexed_samples(track.id), 0);
+        assert_eq!(s.frames.len(), 2);
+        let caps = s.track_capabilities(track.id).unwrap();
+        assert!(caps.discovered && !caps.demux_supported && !caps.preview_compatible);
+        assert!(!caps.syntax_inspectable);
+        let desc = &s.mp4_descriptions(track.id)[0];
+        assert_eq!(desc.status, Mp4DescriptionStatus::Unsupported);
+        assert_eq!(
+            s.source.slice(desc.record.clone().unwrap()).unwrap(),
+            b"\x00\x00\x00\x00\xff"
+        );
+        for (i, f) in s.frames.iter().enumerate() {
+            assert_eq!(f.codec, analyzer_inputs::codecs::VVC);
+            assert_eq!(f.kind, FrameKind::Unit);
+            assert_eq!(f.pts_ms, 40 * i as i64);
+            assert!(f.sub_units.is_empty() && !f.is_corrupted);
+            assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), sample);
+        }
+    }
+}
+
+fn av2_entry(kind: mp4_formats::boxes::Av2SampleEntryKind, record: Vec<u8>) -> SampleEntry {
+    use mp4_formats::boxes::{
+        Av2CodecConfiguration, Av2PixelInformationBox, Av2SampleEntryKind::Av02,
+    };
+    use wire_codec::WireDecodeWith;
+    SampleEntry::Av2 {
+        visual: VisualSampleEntryHeader::new(64, 64),
+        config: Av2CodecConfiguration::decode_with_exact(Bytes::from(record), kind).unwrap(),
+        pixi: (kind == Av02).then(|| {
+            Av2PixelInformationBox::decode_exact(Bytes::from_static(&[0, 0, 0, 1, 1, 8, 0x20]))
+                .unwrap()
+        }),
+        additional_colr: Vec::new(),
+        pasp: None,
+        btrt: None,
+        visual_ext: Default::default(),
+    }
+}
+
+#[test]
+fn av2_delayed_display_keeps_its_coded_samples_composition_time() {
+    use analyzer_inputs::presentation::PictureId;
+    use mp4_formats::boxes::{
+        Av2SampleEntryKind::Av02, CompositionOffsetBox, CttsEntries, CttsEntryV1,
+    };
+
+    let ivf = include_bytes!("svt-av2.ivf");
+    let mut entry = av2_entry(Av02, [&[0, 0][..], &ivf[46..68]].concat());
+    let SampleEntry::Av2 { visual, .. } = &mut entry else {
+        unreachable!()
+    };
+    *visual = VisualSampleEntryHeader::new(128, 96);
+    // Reuse only coded OBUs. Each sample supplies its own TU boundary.
+    let s = video_file(
+        entry,
+        &[&ivf[68..286], &ivf[300..530], &ivf[532..551]],
+        |stbl| {
+            stbl.ctts = Some(CompositionOffsetBox {
+                full_header: FullBoxHeader::new(1, 0),
+                entries: CttsEntries::V1(
+                    [0, 40, -40]
+                        .map(|sample_offset| CttsEntryV1 {
+                            sample_count: 1,
+                            sample_offset,
+                        })
+                        .into(),
+                ),
+            });
+        },
+    );
+    let graph = s.presentation();
+    assert!(graph.displays().iter().map(|event| event.target).eq([
+        Ok(PictureId(0)),
+        Ok(PictureId(2)),
+        Ok(PictureId(1))
+    ]));
+    let delayed = &graph.displays()[2];
+    let coded = graph.action(graph.pictures()[1].producer).unwrap().record;
+    let trigger = graph.action(delayed.trigger).unwrap().record;
+    assert_ne!(coded, trigger);
+    assert_eq!(s.display_time(delayed.id), s.frame_time(coded));
+    let times: Vec<_> = graph
+        .displays()
+        .iter()
+        .map(|event| s.display_time(event.id).unwrap().checked_micros().unwrap())
+        .collect();
+    assert_eq!(times, [0, 40_000, 80_000]);
+}
+
+#[test]
+fn av2_external_parameter_offsets_follow_cancelled_global_metadata() {
+    use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+    use mp4_formats::boxes::Av2SampleEntryKind::Av02;
+    let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
+    let cancel = [5, 0xa0, 0x1f, 8, 1, 0x80];
+    let record = [&[0, 1][..], &cancel, &gray[2..24]].concat();
+    let s = single_video_file(av2_entry(Av02, record), &[&gray[24..], &gray[24..]]);
+    let config = &s.frames[0];
+    assert_eq!(config.kind, FrameKind::Config);
+    let index = assemblies(&s).unwrap();
+    assert_eq!(index.frames().len(), 2);
+    for frame in index.frames().iter() {
+        let FrameSyntax::Av2 { sequence, .. } = frame.syntax else {
+            panic!()
+        };
+        let header = s.sub_unit(sequence).unwrap();
+        assert_eq!(header.frame_id, config.id);
+        assert_eq!(
+            header.byte_range.start,
+            config.payload_range.start + 2 + cancel.len()
+        );
+    }
+    assert!(!s.diagnostics.iter().any(|d| d.code == "MP4_AV2_UNRESOLVED"));
+}
+
+#[test]
+fn av2_conflicting_external_sequences_never_select_the_last_copy() {
+    use mp4_formats::boxes::Av2SampleEntryKind::Av02;
+    let data = include_bytes!("svt-av2.ivf");
+    let seq = &data[46..68];
+    let mut alt = seq.to_vec();
+    *alt.last_mut().unwrap() = 0xa5;
+    for (first, second) in [(seq, alt.as_slice()), (alt.as_slice(), seq)] {
+        let record = [&[0, 1][..], first, second].concat();
+        let media = &data[68..286];
+        let prefixed = [first, media].concat();
+        let s = single_video_file(av2_entry(Av02, record), &[media, &prefixed]);
+        assert!(
+            s.frames
+                .iter()
+                .all(|f| matches!(f.kind, FrameKind::Unit | FrameKind::Config))
+        );
+        assert!(s.diagnostics.iter().any(|d| d.code == "MP4_AV2_INVALID"));
+    }
+}
+
+#[test]
+fn av2_unknown_access_does_not_contradict_an_implicit_sync_declaration() {
+    use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+    use codec_av2::assembly::Av2RandomAccess;
+    use mp4_formats::boxes::{Av2SampleEntryKind::Au02, SyncSampleBox};
+    let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
+    let sample = [&gray[2..24], &[5, 0x20, 0, 3, 0x41, 0x80], &gray[24..]].concat();
+    let s = single_video_file(av2_entry(Au02, vec![0, 0]), &[&sample]);
+    let index = assemblies(&s).unwrap();
+    assert!(matches!(
+        index.frames()[0].syntax,
+        FrameSyntax::Av2 {
+            access: Av2RandomAccess::RequiresContext,
+            ..
+        }
+    ));
+    assert!(!s.diagnostics.iter().any(|d| d.code == "MP4_SYNC_CONFLICT"));
+    assert!(!s.frames.iter().any(|f| f.kind == FrameKind::VideoKey));
+
+    // stss is present and identifies only the second of two proven CLK samples.
+    let s = video_file(
+        av2_entry(Au02, vec![0, 0]),
+        &[&gray[2..], &gray[2..]],
+        |t| {
+            t.stss = Some(SyncSampleBox {
+                full_header: FullBoxHeader::new(0, 0),
+                sample_numbers: vec![NonZeroU32::new(2).unwrap()],
+            });
+        },
+    );
+    let conflicts: Vec<_> = s
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "MP4_SYNC_CONFLICT")
+        .collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].frame_id, Some(s.frames[1].id));
+}
+
+#[test]
+fn av2_samples_use_the_selected_description_and_keep_real_obu_spans() {
+    use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+    use mp4_formats::boxes::Av2SampleEntryKind::{Au02, Av02};
+    let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
+    for kind in [Av02, Au02] {
+        let (record, media) = match kind {
+            Av02 => ([&[0, 0][..], &gray[2..24]].concat(), &gray[24..]),
+            Au02 => (vec![0, 0], &gray[2..]),
+        };
+        let entry = av2_entry(kind, record.clone());
+        // Stored samples forbid the explicit TD, even though it is legal in
+        // the corresponding elementary stream. Recovery must rebind the slot.
+        let s = single_video_file(entry, &[media, gray, media]);
+        let track = &s.tracks[0];
+        assert_eq!(track.codec, analyzer_inputs::codecs::AV2);
+        let caps = s.track_capabilities(track.id).unwrap();
+        assert!(
+            caps.indexed
+                && caps.demux_supported
+                && caps.syntax_inspectable
+                && !caps.preview_compatible,
+            "{caps:?}"
+        );
+        assert_eq!(
+            s.mp4_descriptions(track.id)[0].status,
+            Mp4DescriptionStatus::Supported
+        );
+        assert_eq!(
+            caps.reason,
+            Some(TrackCapabilityReason::NoPreviewDecoder {
+                codec: analyzer_inputs::codecs::AV2,
+            })
+        );
+        assert_eq!(s.frames.len(), 5);
+        assert_eq!(s.frames[2].kind, FrameKind::Unit);
+        assert!(s.frames[2].is_corrupted);
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 2);
+        for i in [1, 4] {
+            let f = &s.frames[i];
+            assert_eq!(f.kind, FrameKind::VideoKey);
+            assert!(!f.is_corrupted);
+            assert_eq!(s.source.slice(f.payload_range.clone()).unwrap(), media);
+            let config = &s.frames[i - 1];
+            assert_eq!(config.kind, FrameKind::Config);
+            let node = s.resolve_lineage(EntityAnchor::Frame(config.id));
+            let view = inspect_lineage_node(&s, node.active_node().unwrap()).unwrap();
+            assert!(view.error_message.is_none(), "{:?}", view.error_message);
+            let version = view
+                .tree
+                .nodes
+                .iter()
+                .find(|node| node.name() == "version")
+                .unwrap();
+            assert_eq!(version.span.wire_bits(), 4);
+            assert_eq!(
+                s.source.slice(config.payload_range.clone()).unwrap(),
+                record
+            );
+            assert_eq!(s.mp4_record(f.id).unwrap().config, Some(config.id));
+            let frame = index.for_record(f.id).next().unwrap();
+            let FrameSyntax::Av2 { sequence, .. } = frame.syntax else {
+                panic!()
+            };
+            let seq = s.sub_unit(sequence).unwrap();
+            assert_eq!(seq.frame_id, if kind == Av02 { config.id } else { f.id });
+            assert_eq!(
+                s.source.slice(seq.byte_range.clone()).unwrap(),
+                &gray[2..24]
+            );
+            assert_eq!(
+                s.sub_units_of(f.id)[0].byte_range.start,
+                f.payload_range.start
+            );
+            let node = s.resolve_lineage(EntityAnchor::Frame(f.id));
+            let report = inspect_lineage_node(&s, node.active_node().unwrap()).unwrap();
+            assert!(report.error_message.is_none(), "{:?}", report.error_message);
+        }
+    }
+}
+
 #[test]
 fn mixed_track_movie_lists_all_tracks_in_order_and_navigates_to_stsd() {
     let v0 = len_prefixed_idr();
@@ -841,6 +1481,336 @@ fn audio_fragment(entry: SampleEntry) -> Vec<u8> {
         result.extend_from_slice(&child.encode_to_bytes().unwrap());
     }
     result
+}
+
+mod duration_evidence {
+    use super::*;
+    use analyzer_inputs::{
+        ByteSource, SessionBuilder, SessionOrigin, formats,
+        ingest::{
+            IngestDraft,
+            mp4::{Mp4DurationSource, Mp4Stream, push_box},
+        },
+    };
+    use mp4_formats::{
+        boxes::{MovieFragmentBox, TrackRunBox, TrunSample},
+        header::parse_child_boxes,
+    };
+
+    fn fixture(default: Option<u32>) -> (Vec<u8>, MovieFragmentBox) {
+        let wire = audio_fragment(aac_entry(2, &[0x11, 0x90]));
+        let boxes = parse_child_boxes(wire.into()).unwrap();
+        let payload = |kind| {
+            boxes
+                .iter()
+                .find(|b| b.header.box_type == kind)
+                .unwrap()
+                .payload
+                .clone()
+        };
+        let mut movie = MovieBox::decode_exact(payload(FourCC::MOOV)).unwrap();
+        let trex = &mut movie.mvex.as_mut().unwrap().trexs;
+        if let Some(ticks) = default {
+            trex[0].default_sample_duration = ticks;
+        } else {
+            trex.clear();
+        }
+        let moof = MovieFragmentBox::decode_exact(payload(FourCC::MOOF)).unwrap();
+        (build_mp4(&movie, &[]).to_vec(), moof)
+    }
+
+    fn run(offset: i32, durations: &[Option<u32>]) -> TrackRunBox {
+        TrackRunBox {
+            full_header: FullBoxHeader::new(0, 0),
+            data_offset: Some(offset),
+            first_sample_flags: None,
+            sample_count: durations.len() as u32,
+            samples: durations
+                .iter()
+                .map(|&duration| TrunSample {
+                    duration,
+                    size: Some(4),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    fn append(bytes: &mut Vec<u8>, mut moof: MovieFragmentBox, count: usize) {
+        // Test vectors specify offsets relative to the mdat payload.
+        let base = encode_box(FourCC::MOOF, &moof).unwrap().len() as i32 + 8;
+        for traf in &mut moof.trafs {
+            for run in &mut traf.truns {
+                *run.data_offset.as_mut().unwrap() += base;
+            }
+        }
+        bytes.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+        bytes
+            .extend(encode_raw_box(FourCC::MDAT, &[0x21, 0x10, 0x04, 0x60].repeat(count)).unwrap());
+    }
+
+    #[test]
+    fn equal_values_keep_the_actual_declaration_across_sorting_skips_and_reinitialization() {
+        use Mp4DurationSource::{Tfhd, Trex, Trun};
+        let (init, mut moof) = fixture(Some(1024));
+        let mut wire = init.clone();
+        let mut inherited = moof.trafs[0].clone();
+        inherited.truns = vec![run(16, &[None])];
+        let mut skipped = inherited.clone();
+        skipped.tfhd.track_id += 10;
+        skipped.truns = vec![run(0, &[Some(1024)])];
+        let mut later = inherited.clone();
+        later.tfdt.as_mut().unwrap().base_media_decode_time = 2048;
+        later.tfhd.default_sample_duration = Some(1024);
+        later.truns = vec![
+            run(4, &[None]),
+            run(8, &[Some(0), Some(1024)]),
+            run(-1, &[None]), // Starts inside the mdat header and never becomes a frame.
+        ];
+        moof.trafs = vec![skipped, later, inherited.clone()];
+        append(&mut wire, moof.clone(), 5);
+        inherited.truns = vec![run(0, &[None])];
+        moof.trafs = vec![inherited];
+        append(&mut wire, moof.clone(), 1);
+        wire.extend(init);
+        append(&mut wire, moof, 1);
+        let session =
+            analyzer_inputs::Inputs::from_bytes("choices.mp4", wire.into(), None).unwrap();
+        let index = session.mp4_durations().unwrap();
+        assert_eq!(index.omitted(), 0);
+        let rows: Vec<_> = index.rows().collect();
+        assert_eq!(rows.len(), 7);
+        let moof = rows[0].moof;
+        assert_eq!(index.fragment(moof).len(), 5);
+        assert!(index.row(moof, 0, 0, 0).is_none());
+        let tfhd = Tfhd { moof, traf: 1 };
+        let trex = Trex {
+            init: rows[0].init,
+            trex: 0,
+        };
+        assert_eq!(rows[0].source, Some(tfhd));
+        assert_eq!(rows[0].ticks, Some(1024));
+        assert_eq!(rows[1].ticks, Some(0));
+        assert_eq!(rows[1].dts_ticks, rows[2].dts_ticks);
+        assert_eq!(rows[2].ticks, Some(1024));
+        for sample in 0..2 {
+            let source = Trun {
+                moof,
+                traf: 1,
+                run: 1,
+                sample,
+            };
+            assert_eq!(index.uses(source).collect::<Vec<_>>(), [rows[sample + 1]]);
+        }
+        assert_eq!(
+            index
+                .uses(Trun {
+                    moof,
+                    traf: 1,
+                    run: 0,
+                    sample: 0
+                })
+                .count(),
+            0
+        );
+        assert_eq!(index.uses(tfhd).collect::<Vec<_>>(), [rows[0], rows[3]]);
+        assert_eq!(
+            index.users(tfhd).collect::<Vec<_>>(),
+            [rows[0].frame.unwrap()]
+        );
+        assert_eq!(rows[3].layout_error, None);
+        assert_eq!(rows[3].frame, None);
+        assert_eq!(rows[4].ticks, Some(1024));
+        assert!(rows[4].frame.unwrap() < rows[0].frame.unwrap());
+        assert_ne!(rows[4].moof, rows[5].moof);
+        assert_eq!(index.uses(trex).collect::<Vec<_>>(), [rows[4], rows[5]]);
+        assert_ne!(rows[6].init, rows[5].init);
+        assert_eq!(
+            index.uses(rows[6].source.unwrap()).collect::<Vec<_>>(),
+            [rows[6]]
+        );
+        for row in rows {
+            assert_eq!(
+                index.row(row.moof, row.traf, row.run, row.sample),
+                Some(row)
+            );
+            if let Some(id) = row.frame {
+                assert_eq!(index.sample(id), Some(row));
+                let record = session.mp4_record(id).unwrap();
+                assert_eq!(record.init, row.init);
+                assert_eq!(record.clock().unwrap().duration, row.ticks.unwrap());
+                assert_eq!(
+                    session.frame(id).unwrap().payload_range.start as u64,
+                    row.file_offset.unwrap()
+                );
+            }
+        }
+        for frame in session
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Config)
+        {
+            assert!(index.sample(frame.id).is_none());
+        }
+    }
+
+    #[test]
+    fn non_local_rows_and_reversed_mdat_arrivals_keep_their_original_positions() {
+        use mp4_formats::boxes::{DataEntryUrlBox, DataInformationBox, DataReferenceEntry};
+        let (init, mut moof) = fixture(Some(1024));
+        let moov = parse_child_boxes(init.into()).unwrap().pop().unwrap();
+        let mut movie = MovieBox::decode_exact(moov.payload).unwrap();
+        let minf = &mut movie.tracks[0].mdia.minf;
+        let mut refs = DataInformationBox::self_contained();
+        refs.dref
+            .entries
+            .push(DataReferenceEntry::Url(DataEntryUrlBox {
+                full_header: FullBoxHeader::new(0, 0),
+                location: "alternate.m4a".into(),
+            }));
+        minf.dinf = Some(refs);
+        let mut external = minf.stbl.stsd.entries[0].clone();
+        let SampleEntry::Mp4a { audio, .. } = &mut external else {
+            unreachable!()
+        };
+        audio.data_reference_index = 2;
+        minf.stbl.stsd.entries.push(external);
+
+        let mut wire = build_mp4(&movie, &[]).to_vec();
+        let mut remote = moof.trafs[0].clone();
+        remote.tfhd.sample_description_index = Some(2);
+        remote.truns = vec![run(0, &[None])];
+        // The first local sample belongs to the second mdat. The second
+        // shares a byte coordinate with the excluded external sample.
+        moof.trafs[0].truns = vec![run(12, &[None]), run(0, &[None])];
+        moof.trafs.insert(0, remote);
+        append(&mut wire, moof, 1);
+        wire.extend(encode_raw_box(FourCC::MDAT, &[0x21, 0x10, 0x04, 0x60]).unwrap());
+        let session = analyzer_inputs::Inputs::from_bytes("split.mp4", wire.into(), None).unwrap();
+        let index = session.mp4_durations().unwrap();
+        let rows: Vec<_> = index.rows().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].file_offset, rows[2].file_offset);
+        assert_eq!(rows[0].layout_error, None);
+        assert_eq!(rows[0].frame, None);
+        let first = rows[1].frame.unwrap();
+        let second = rows[2].frame.unwrap();
+        assert!(second < first);
+        assert_eq!(index.sample(first), Some(rows[1]));
+        assert_eq!(index.sample(second), Some(rows[2]));
+        let source = rows[0].source.unwrap();
+        assert_eq!(index.uses(source).count(), 3);
+        assert_eq!(index.users(source).collect::<Vec<_>>(), [first, second]);
+    }
+
+    #[test]
+    fn missing_duration_and_lost_clock_retain_distinct_rows_until_tfdt_recovers() {
+        let (mut wire, mut moof) = fixture(None);
+        let first = &mut moof.trafs[0];
+        first.truns = vec![run(0, &[None]), run(4, &[Some(0)])];
+        let mut recovered = first.clone();
+        recovered.tfdt.as_mut().unwrap().base_media_decode_time = 200;
+        recovered.tfhd.default_sample_duration = Some(0);
+        recovered.truns = vec![run(8, &[None])];
+        moof.trafs.push(recovered);
+        append(&mut wire, moof, 3);
+        let session = analyzer_inputs::Inputs::from_bytes("lost.mp4", wire.into(), None).unwrap();
+        let index = session.mp4_durations().unwrap();
+        let rows: Vec<_> = index.rows().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].source, None);
+        assert_eq!(rows[0].ticks, None);
+        assert_eq!(rows[0].layout_error, Some("missing sample duration"));
+        assert_eq!(rows[1].ticks, Some(0));
+        assert_eq!(rows[1].dts_ticks, None);
+        assert_eq!(
+            rows[1].layout_error,
+            Some("unresolved or overflowing decode time")
+        );
+        let source = rows[1].source.unwrap();
+        assert_eq!(index.uses(source).collect::<Vec<_>>(), [rows[1]]);
+        assert_eq!(index.users(source).count(), 0);
+        assert!(rows[..2].iter().all(|row| row.frame.is_none()));
+        assert_eq!(rows[2].dts_ticks, Some(200));
+        assert_eq!(rows[2].ticks, Some(0));
+        assert_eq!(index.sample(rows[2].frame.unwrap()), Some(rows[2]));
+    }
+
+    #[test]
+    fn a_late_file_only_configuration_is_never_the_duration_consumer() {
+        // The AAC payload is invalid for this dec3, but a physical sample
+        // still exists and gets a separate record after the configuration.
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "damaged.mp4",
+            audio_fragment(eac3_entry()).into(),
+            None,
+        )
+        .unwrap();
+        let index = session.mp4_durations().unwrap();
+        let frames = session.track_frames(TrackId(0));
+        assert_eq!(frames.len(), 2);
+        let (config, sample) = (frames[0], frames[1]);
+        assert_eq!(session.frame(config).unwrap().kind, FrameKind::Config);
+        assert!(session.frame(sample).unwrap().is_corrupted);
+        assert!(index.sample(config).is_none());
+        assert_eq!(index.rows().len(), 1);
+        let row = index.sample(sample).unwrap();
+        assert_eq!(row.frame, Some(sample));
+        assert_eq!(row.layout_error, None);
+        assert_eq!(
+            index.users(row.source.unwrap()).collect::<Vec<_>>(),
+            [sample]
+        );
+    }
+
+    #[test]
+    fn appending_mdat_and_another_moof_preserves_previously_published_evidence() {
+        let (mut wire, mut moof) = fixture(Some(1024));
+        moof.trafs[0].truns = vec![run(0, &[None])];
+        append(&mut wire, moof.clone(), 1);
+        append(&mut wire, moof, 1);
+        let bytes = Bytes::from(wire);
+        let mut stream = Mp4Stream::default();
+        let mut builder = SessionBuilder::new(formats::MP4, SessionOrigin::LiveTransport);
+        let mut snapshots = Vec::new();
+        let mut draft = IngestDraft::default();
+        let mut start = 0;
+        for child in parse_child_boxes(bytes.clone()).unwrap() {
+            let kind = child.header.box_type;
+            let end = start + child.encode_to_bytes().unwrap().len();
+            let source = ByteSource::from_bytes("live", bytes.slice(..end));
+            let id = push_box(&mut draft, kind.0, start..end, 0);
+            stream
+                .index_box(&mut draft, &source, id, None, &mut ())
+                .unwrap();
+            start = end;
+            if kind == FourCC::MDAT {
+                // The new frame also links back to an already published moof.
+                builder.mark_prefix_changed();
+            }
+            snapshots.push(builder.snapshot_appended(source, &mut draft).unwrap());
+        }
+        let [_, init, before, first, second, complete] = snapshots.as_slice() else {
+            panic!()
+        };
+        assert!(init.mp4_durations().is_none());
+        let pending = before.mp4_durations().unwrap().rows().next().unwrap();
+        let source = pending.source.unwrap();
+        assert_eq!(pending.frame, None);
+        assert_eq!(before.mp4_durations().unwrap().users(source).count(), 0);
+        let first = first.mp4_durations().unwrap();
+        let second = second.mp4_durations().unwrap();
+        let complete = complete.mp4_durations().unwrap();
+        assert_eq!(first.uses(source).count(), 1);
+        assert_eq!(first.users(source).count(), 1);
+        assert_eq!(second.uses(source).count(), 2);
+        assert_eq!(second.users(source).count(), 1);
+        assert_eq!(complete.users(source).count(), 2);
+        let new = complete.users(source).last().unwrap();
+        assert!(first.sample(new).is_none());
+        assert!(second.sample(new).is_none());
+        assert_eq!(complete.sample(new), complete.rows().last());
+    }
 }
 
 #[test]

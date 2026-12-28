@@ -135,7 +135,8 @@ impl Command {
                     GroupOrder::Ascending,
                     None,
                     properties(),
-                    &[(record, object.raw_properties)]
+                    &[(record, object.raw_properties)],
+                    Default::default()
                 ));
             }
             Self::Forward(alias, sample) => assert!(
@@ -145,7 +146,7 @@ impl Command {
                         &sample,
                         SubscriberPriority::default(),
                         GroupOrder::Ascending,
-                        None
+                        Default::default()
                     )
                     .unwrap()
             ),

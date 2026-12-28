@@ -467,3 +467,129 @@ async fn skip_is_authorized_once_per_generation_even_after_credit_returns() {
     router.refresh_discovery();
     quiet(&mut viewer);
 }
+
+#[tokio::test]
+async fn a_paused_direct_publish_reaches_authorized_track_discovery_in_both_orders() {
+    use moq_formats::primitives::{GroupId, ObjectId};
+    let current = Location {
+        group: GroupId(9),
+        object: ObjectId(7),
+    };
+    for (watch_first, largest) in [(true, Some(current)), (false, None)] {
+        let (mut router, mut viewer, mut publisher, grant) = fixture().await;
+        let watch = key(&viewer, 0);
+        let subscribe = |router: &mut Router, viewer: &mut Session| {
+            router.discovery(watch, discovery(watch.id, true, vec![]), grant.clone());
+            assert!(matches!(next(viewer), Action::Discovery(_, None)));
+        };
+        if watch_first {
+            subscribe(&mut router, &mut viewer);
+        }
+        let allowed = FullTrackName::new(namespace(b"public"), b"video");
+        for (id, track) in [
+            (0, FullTrackName::new(namespace(b"hidden"), b"denied")),
+            (
+                2,
+                FullTrackName::new(
+                    TrackNamespace(vec![Bytes::from_static(b"elsewhere")]),
+                    b"other",
+                ),
+            ),
+            (4, allowed.clone()),
+        ] {
+            let source = key(&publisher, id);
+            router.publish(
+                source,
+                PublishRequest {
+                    request_id: source.id,
+                    track,
+                    track_alias: TrackAlias(id),
+                    parameters: [Param::Paused(true)]
+                        .into_iter()
+                        .chain(largest.map(|_| Param::LargestObject(Location::ZERO)))
+                        .collect(),
+                    track_properties: vec![],
+                },
+                grant.clone(),
+            );
+            assert!(matches!(next(&mut publisher), Action::Publish(..)));
+            router.confirmed(source);
+            if id != 4 || !watch_first {
+                quiet(&mut publisher);
+            }
+        }
+        if !watch_first {
+            subscribe(&mut router, &mut viewer);
+        }
+        assert!(matches!(
+            next(&mut publisher),
+            Action::UpstreamUpdate(RequestId(4), delivery::UpstreamUpdate::Resume(None))
+        ));
+        let source = key(&publisher, 4);
+        router.update_started(source, RequestId(1));
+        router.refresh_discovery();
+        quiet(&mut viewer);
+        quiet(&mut publisher);
+        router.update_accepted(source, RequestId(1), largest);
+        let Action::Start(ticket, Start::Offer(track, params, _)) = next(&mut viewer) else {
+            panic!("an authorized watcher must receive the paused track")
+        };
+        assert_eq!(track, allowed);
+        let positions: Vec<_> = params
+            .iter()
+            .filter_map(|p| match p {
+                Param::LargestObject(at) => Some(*at),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(positions, largest.as_slice());
+        assert!(params.contains(&Param::SubscribeTracksId(watch.id)));
+        quiet(&mut viewer);
+        quiet(&mut publisher);
+        let reader = key(&viewer, 1);
+        router.started(viewer.id, ticket, Some(reader.id));
+        quiet(&mut publisher);
+        router.offer_accepted(reader);
+        router.refresh_discovery();
+        quiet(&mut publisher);
+        quiet(&mut viewer);
+    }
+}
+
+#[tokio::test]
+async fn withdrawing_during_discovery_resume_cannot_revive_an_offer_from_a_late_ack() {
+    for cancel_publisher in [true, false] {
+        let (mut router, mut viewer, mut publisher, grant) = fixture().await;
+        let watch = key(&viewer, 0);
+        let source = key(&publisher, 0);
+        let track = FullTrackName::new(namespace(b"public"), b"video");
+        router.discovery(watch, discovery(watch.id, true, vec![]), grant.clone());
+        assert!(matches!(next(&mut viewer), Action::Discovery(_, None)));
+        router.publish(
+            source,
+            PublishRequest {
+                request_id: source.id,
+                track: track.clone(),
+                track_alias: TrackAlias(1),
+                parameters: vec![Param::Paused(true)],
+                track_properties: vec![],
+            },
+            grant,
+        );
+        assert!(matches!(next(&mut publisher), Action::Publish(..)));
+        router.confirmed(source);
+        assert!(matches!(next(&mut publisher), Action::UpstreamUpdate(..)));
+        router.update_started(source, RequestId(1));
+        router.retire(
+            if cancel_publisher { source } else { watch },
+            Done::GoingAway,
+        );
+        router.update_accepted(source, RequestId(1), Some(Location::ZERO));
+        router.refresh_discovery();
+        assert!(router.opening.is_empty() && router.readers.is_empty());
+        assert_eq!(router.sources.contains_key(&source), !cancel_publisher);
+        assert_eq!(router.tracks.contains_key(&track), !cancel_publisher);
+        quiet(&mut viewer);
+        quiet(&mut publisher);
+    }
+}

@@ -23,12 +23,12 @@ pub(super) const AV1: Binding = Binding {
     common: Some(VideoCodecCommon::AV1),
     install: install::<Producers<Av1>>,
     create: create::<Av1Index>,
-    limit: |config| {
+    limit: Some(|config| {
         let VideoConfig::Av1(av1) = config else {
             return None;
         };
         sampling_limit(&av1.av1c)
-    },
+    }),
     configuration: Some(Syntax {
         embeds_units: true,
         ..Syntax::new(

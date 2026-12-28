@@ -32,7 +32,7 @@ use stream_types::{EndpointInfo, PublicationId, StreamIdentifier};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 use wire_codec::{TextInspect, WireDecode};
@@ -434,6 +434,99 @@ enum TcpEvent {
     Closed(TcpIdentity),
 }
 
+/// The listener owns both counters, so reconnects share a sampling window.
+struct TcpAdmission {
+    slots: Arc<Semaphore>,
+    events: mpsc::Sender<TcpEvent>,
+    connection_limit: FailureCount,
+    queue_full: FailureCount,
+}
+
+struct TcpPermits {
+    _slot: OwnedSemaphorePermit,
+    opened: mpsc::OwnedPermit<TcpEvent>,
+    closed: mpsc::OwnedPermit<TcpEvent>,
+}
+
+impl TcpAdmission {
+    fn new(events: mpsc::Sender<TcpEvent>) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_TCP_SIP_CONNECTIONS)),
+            events,
+            connection_limit: FailureCount::default(),
+            queue_full: FailureCount::default(),
+        }
+    }
+
+    fn reserve(&mut self, stop: &CancellationToken, now: Instant) -> Option<TcpPermits> {
+        if stop.is_cancelled() || self.events.is_closed() {
+            return None;
+        }
+        let slot = match self.slots.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(TryAcquireError::Closed) => return None,
+            Err(TryAcquireError::NoPermits) => {
+                if let Some(count) = self.connection_limit.record_at(now) {
+                    tracing::warn!(
+                        operation = "gb28181.tcp.accept",
+                        code = "gb28181.tcp_connection_limit",
+                        limit = MAX_TCP_SIP_CONNECTIONS,
+                        count,
+                        "rejected TCP SIP connection at the connection limit"
+                    );
+                }
+                return None;
+            }
+        };
+        // Reserve both events before handing off the socket. A partial reservation
+        // or an unpolled worker releases all capacity without announcing a peer.
+        let mut event = || match self.events.clone().try_reserve_owned() {
+            Ok(permit) => Some(permit),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if let Some(count) = self.queue_full.record_at(now) {
+                    tracing::warn!(
+                        operation = "gb28181.tcp.accept",
+                        code = "gb28181.tcp_event_queue_full",
+                        limit = self.events.max_capacity(),
+                        count,
+                        "rejected TCP SIP connection without room for open and close events"
+                    );
+                }
+                None
+            }
+        };
+        Some(TcpPermits {
+            _slot: slot,
+            opened: event()?,
+            closed: event()?,
+        })
+    }
+}
+
+impl TcpPermits {
+    async fn run(self, stream: TcpStream, peer: SocketAddr, stop: CancellationToken) {
+        if stop.is_cancelled() {
+            return;
+        }
+        let (sender, outgoing) = mpsc::channel(32);
+        let id = TcpIdentity {
+            peer,
+            sender: sender.downgrade(),
+        };
+        let conn = TcpPeer {
+            sender,
+            stop: stop.clone(),
+        };
+        let incoming = self.opened.send(TcpEvent::Opened(peer, conn));
+        let _closed = TcpClose(Some((self.closed, id.clone())));
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = run_tcp_sip_conn(stream, &id, incoming, outgoing) => {}
+        }
+    }
+}
+
 /// A dropped worker must not leave a routable registration behind, even at capacity.
 struct TcpClose(Option<(mpsc::OwnedPermit<TcpEvent>, TcpIdentity)>);
 impl Drop for TcpClose {
@@ -556,35 +649,14 @@ impl SipRuntime {
         let mut tcp_peers = TcpPeerMap::default();
         // Reserve room for a terminal event per live connection, in addition to input.
         let (tcp_in_tx, mut tcp_in_rx) = mpsc::channel::<TcpEvent>(128 + MAX_TCP_SIP_CONNECTIONS);
-        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_SIP_CONNECTIONS));
+        let mut admission = TcpAdmission::new(tcp_in_tx);
         let tcp_stop = CancellationToken::new();
         let tcp =
             server_utils::tcp::serve_tcp(listener, tcp_stop.clone(), move |stream, peer, stop| {
-                let incoming = tcp_in_tx.clone();
-                let slot = slots.clone().try_acquire_owned();
+                let permits = admission.reserve(&stop, Instant::now());
                 async move {
-                    let Ok(_slot) = slot else {
-                        return;
-                    };
-                    let Ok(closed) = incoming.clone().try_reserve_owned() else {
-                        return;
-                    };
-                    let (sender, outgoing) = mpsc::channel(32);
-                    let id = TcpIdentity {
-                        peer,
-                        sender: sender.downgrade(),
-                    };
-                    let conn = TcpPeer {
-                        sender,
-                        stop: stop.clone(),
-                    };
-                    if incoming.try_send(TcpEvent::Opened(peer, conn)).is_err() {
-                        return;
-                    }
-                    let _closed = TcpClose(Some((closed, id.clone())));
-                    tokio::select! {
-                        _ = stop.cancelled() => {}
-                        _ = run_tcp_sip_conn(stream, &id, incoming, outgoing) => {}
+                    if let Some(permits) = permits {
+                        permits.run(stream, peer, stop).await;
                     }
                 }
             });
@@ -1393,11 +1465,14 @@ async fn accept_tcp_passive_peer(
     expected_ip: IpAddr,
     call_id: &str,
 ) -> Option<TcpStream> {
+    let mut unexpected = FailureCount::default();
     loop {
         match tokio::time::timeout_at(deadline, listener.accept()).await {
             Ok(Ok((stream, addr))) if addr.ip() == expected_ip => return Some(stream),
             Ok(Ok((_, addr))) => {
-                tracing::warn!(call_id, %addr, expected = %expected_ip, "rejected TCP media peer IP mismatch");
+                if let Some(count) = unexpected.record_at(Instant::now()) {
+                    tracing::warn!(call_id, %addr, expected = %expected_ip, count, "rejected TCP media peer IP mismatch");
+                }
             }
             Ok(Err(error)) => {
                 log_failure!(
@@ -1493,7 +1568,7 @@ impl<'a> PsIngest<'a> {
             self.depacketizer.push_packet(&packet, &mut frames)
         })();
         if let Err(error) = result
-            && let Some(count) = self.failures.record()
+            && let Some(count) = self.failures.record_at(Instant::now())
         {
             log_failure!(
                 DEBUG,
@@ -1638,6 +1713,114 @@ async fn run_tcp_sip_conn(
 #[cfg(test)]
 mod tcp_peer_tests {
     use super::*;
+
+    #[test]
+    fn tcp_admission_samples_each_limit_and_rolls_back_partial_reservations() {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = yams_diagnostics::testing::set_default!(subscriber);
+        let (events, mut rx) = mpsc::channel(2);
+        let mut admission = TcpAdmission::new(events.clone());
+        let stop = CancellationToken::new();
+        let now = Instant::now();
+        let busy = admission
+            .slots
+            .clone()
+            .try_acquire_many_owned(MAX_TCP_SIP_CONNECTIONS.try_into().unwrap())
+            .unwrap();
+        for _ in 0..4 {
+            assert!(admission.reserve(&stop, now).is_none());
+        }
+        let next = now + Duration::from_secs(60);
+        assert!(admission.reserve(&stop, next).is_none());
+        drop(busy);
+
+        // No room for either event, then room for only the first.
+        let first = events.try_reserve().unwrap();
+        let second = events.try_reserve().unwrap();
+        assert!(admission.reserve(&stop, next).is_none());
+        drop(second);
+        for _ in 0..2 {
+            assert!(admission.reserve(&stop, next).is_none());
+            assert_eq!(events.capacity(), 1);
+        }
+        drop(first);
+        assert_eq!(admission.slots.available_permits(), MAX_TCP_SIP_CONNECTIONS);
+        let permits = admission.reserve(&stop, next).unwrap();
+        assert_eq!(events.capacity(), 0);
+        drop(permits);
+        assert_eq!(events.capacity(), 2);
+        assert!(rx.try_recv().is_err());
+
+        stop.cancel();
+        assert!(admission.reserve(&stop, next).is_none());
+        rx.close();
+        assert!(admission.reserve(&CancellationToken::new(), next).is_none());
+        assert_eq!(admission.connection_limit.total(), 5);
+        assert_eq!(admission.queue_full.total(), 3);
+        let report = logs.contents();
+        let samples = |code: &str| {
+            report
+                .lines()
+                .filter(|line| line.contains(code))
+                .map(|line| {
+                    assert!(line.contains("gb28181.tcp.accept"));
+                    line.split_whitespace()
+                        .find(|field| field.starts_with("count="))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            samples("gb28181.tcp_connection_limit"),
+            ["count=1", "count=2", "count=4", "count=5"]
+        );
+        assert_eq!(
+            samples("gb28181.tcp_event_queue_full"),
+            ["count=1", "count=2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_tcp_worker_keeps_its_slot_and_can_close_at_capacity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (events, mut rx) = mpsc::channel(2);
+        let mut admission = TcpAdmission::new(events.clone());
+        let stop = CancellationToken::new();
+        let permits = admission.reserve(&stop, Instant::now()).unwrap();
+        let worker = tokio::spawn(permits.run(stream, peer, stop));
+        let Some(TcpEvent::Opened(addr, conn)) =
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected an opened TCP SIP connection");
+        };
+        assert_eq!(addr, peer);
+        assert_eq!(
+            admission.slots.available_permits(),
+            MAX_TCP_SIP_CONNECTIONS - 1
+        );
+        let _busy = events.try_reserve().unwrap();
+        assert_eq!(events.capacity(), 0);
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        let TcpEvent::Closed(id) = rx.try_recv().unwrap() else {
+            panic!("expected the reserved close event");
+        };
+        assert_eq!(id.peer, peer);
+        assert!(id.matches(&conn.sender));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(admission.slots.available_permits(), MAX_TCP_SIP_CONNECTIONS);
+    }
 
     #[tokio::test]
     async fn registration_end_releases_only_its_waiters_and_preserves_event_order() {

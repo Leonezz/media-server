@@ -47,6 +47,7 @@ mod dash;
 mod delivery;
 mod hls;
 mod httpfmp4;
+pub(crate) mod node;
 mod packager;
 
 #[derive(Debug)]
@@ -114,6 +115,7 @@ fn playback_router(
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback,
         stream_center: handle.clone(),
         signaling: None,
@@ -136,6 +138,7 @@ pub(super) fn router(
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: center.handle(),
         signaling: Some(bus),
@@ -149,7 +152,7 @@ pub(super) fn router(
     })
 }
 
-pub(super) fn request(method: Method, uri: &str, body: Body) -> Request {
+pub(crate) fn request(method: Method, uri: &str, body: Body) -> Request {
     Request::builder()
         .method(method)
         .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
@@ -438,6 +441,7 @@ async fn unavailable_optional_ice_authorization_omits_secrets_and_keeps_the_offe
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: StreamCenter::new().handle(),
         signaling: Some(bus),
@@ -1155,6 +1159,8 @@ async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_
             "/rest/v1/server-info",
             StatusCode::UNAUTHORIZED,
         ),
+        (Method::GET, "/rest/v1/node", StatusCode::UNAUTHORIZED),
+        (Method::GET, "/rest/v1/node/watch", StatusCode::UNAUTHORIZED),
         (
             Method::OPTIONS,
             "/rest/v1/events/stream",
@@ -1163,6 +1169,22 @@ async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_
         (
             Method::HEAD,
             "/rest/v1/events/stream",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (Method::OPTIONS, "/rest/v1/node", StatusCode::NO_CONTENT),
+        (
+            Method::OPTIONS,
+            "/rest/v1/node/watch",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            Method::HEAD,
+            "/rest/v1/node",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::HEAD,
+            "/rest/v1/node/watch",
             StatusCode::METHOD_NOT_ALLOWED,
         ),
         (
@@ -1338,6 +1360,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         protocols_info,
         moq_cert_hashes_getter: Some(Arc::new(|| vec!["ab".repeat(32)])),
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: StreamCenter::new().handle(),
         signaling: None,

@@ -28,7 +28,9 @@ const MAX_PREFIX: usize = 2 * 8; // Two QUIC varints, including non-minimal enco
 
 #[derive(Default)]
 pub(super) struct Streams {
+    // A FIN on one half of a bidirectional stream does not close the other.
     active: HashSet<StreamId>,
+    sending: HashSet<StreamId>,
     ignored: HashSet<StreamId>,
     prefixes: BTreeMap<StreamId, BytesMut>,
     early: BTreeMap<StreamId, EarlyStream>,
@@ -42,8 +44,26 @@ struct EarlyStream {
 }
 
 impl Streams {
-    pub(super) fn register_local_bi(&mut self, id: StreamId) {
-        self.active.insert(id);
+    pub(super) fn register_local(&mut self, id: StreamId) {
+        if id.dir() == Dir::Bi {
+            self.active.insert(id);
+        }
+        self.sending.insert(id);
+    }
+
+    pub(super) fn release_send(&mut self, id: StreamId) {
+        self.sending.remove(&id);
+    }
+
+    pub(super) fn associated(&self, id: StreamId) -> bool {
+        self.active.contains(&id) || self.sending.contains(&id)
+    }
+
+    pub(super) fn take_session(&mut self) -> (HashSet<StreamId>, HashSet<StreamId>) {
+        (
+            std::mem::take(&mut self.active),
+            std::mem::take(&mut self.sending),
+        )
     }
 
     pub(super) fn release(&mut self, id: StreamId) {
@@ -101,6 +121,9 @@ impl Streams {
     }
 
     fn deliver(&mut self, id: StreamId, body: Bytes, fin: bool, poll: &mut UnderlayPoll) {
+        if id.dir() == Dir::Bi {
+            self.sending.insert(id);
+        }
         if !fin {
             self.active.insert(id);
         }
@@ -164,11 +187,18 @@ impl WebTransport {
         fin: bool,
         poll: &mut UnderlayPoll,
     ) -> FramingResult<()> {
-        if self.control.critical(id) {
-            return self.critical_data(id, data, fin, poll);
-        }
         if self.connect.stream() == Some(id) {
             return self.connect_data(id, data, fin, poll);
+        }
+        if self.connect.is_closed()
+            && (self.control.critical(id)
+                || id.initiator() == self.endpoint.side()
+                || self.streams.active.contains(&id))
+        {
+            return Ok(());
+        }
+        if self.control.critical(id) {
+            return self.critical_data(id, data, fin, poll);
         }
         if self.streams.ignored.contains(&id) {
             if fin {
@@ -249,7 +279,11 @@ impl WebTransport {
             Err(e) => return Err((H3_ID_ERROR, e)),
         };
         let body = &data[len - rest.len() - previous.len()..];
-        if let Some(connect) = self.connect.active() {
+        if self.connect.is_closed() {
+            // This WT_STREAM raced CONNECT termination on a different QUIC
+            // stream. Reject it even while a final DATA write is blocked.
+            poll.reject(id, WT_SESSION_GONE);
+        } else if let Some(connect) = self.connect.active() {
             if header.session_id != u64::from(connect) {
                 poll.reject(id, WT_SESSION_GONE);
             } else {

@@ -138,6 +138,17 @@ impl Router {
             Event::PublishAccepted { request_id, .. } => self.offer_accepted(key(request_id)),
             Event::PublishDone {
                 request_id,
+                status_code: Done::MalformedTrack,
+                ..
+            }
+            | Event::Object {
+                request_id,
+                event: ObjectEvent::MalformedTrack,
+            } if self.sources.contains_key(&key(request_id)) => {
+                self.malformed_source(key(request_id))
+            }
+            Event::PublishDone {
+                request_id,
                 status_code,
                 ..
             } => self.retire(key(request_id), status_code),
@@ -159,16 +170,9 @@ impl Router {
             }
             Event::RequestUpdated {
                 request_id,
+                update_id,
                 largest_object,
-                ..
-            } => self.source_state(
-                key(request_id),
-                largest_object,
-                &[
-                    Param::Paused(false),
-                    Param::LocationFilter(LocationFilter::None),
-                ],
-            ),
+            } => self.update_accepted(key(request_id), update_id, largest_object),
             Event::Object { request_id, event } if self.sources.contains_key(&key(request_id)) => {
                 self.receive(key(request_id), event)
             }
@@ -213,7 +217,8 @@ impl Router {
                 owner,
                 track,
                 grant,
-            } => self.subscription_started(owner, track, grant, key),
+                groups,
+            } => self.subscription_started(owner, track, grant, groups, key),
             Purpose::Offer { watch, reader } => {
                 if let Some(key) = key {
                     if self.watches.contains_key(&watch)

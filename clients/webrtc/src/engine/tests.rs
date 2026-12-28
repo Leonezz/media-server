@@ -17,9 +17,10 @@ use webrtc_proto::{
     cert::WebRtcCertificate,
     ice::{IceAgent, IceAgentConfig, IceRole},
     negotiate::{
-        NegotiateParams, SessionRole, WhepClientOfferParams, WhepMsidConfig, WhipClientOfferParams,
-        WhipSimulcastLayerSpec, apply_client_offer_answer, build_client_local_candidates,
-        build_whep_client_offer, build_whip_client_offer, negotiate_sdp,
+        NegotiateParams, OfferExtensions, SessionRole, WhepClientOfferParams, WhepMsidConfig,
+        WhipClientOfferParams, WhipSimulcastLayerSpec, apply_client_offer_answer,
+        build_client_local_candidates, build_whep_client_offer_with_extensions,
+        build_whip_client_offer, negotiate_sdp,
     },
     transport::TransportId,
     types::IceMode,
@@ -29,9 +30,7 @@ use webrtc_server::{
     obs::WebRtcSessionObs,
 };
 
-use super::{
-    WebRtcClientEngine, WebRtcClientEvent, lineage::TrackLineageRing, tracks::ClientMedia,
-};
+use super::{WebRtcClientEngine, WebRtcClientEvent, tracks::ClientMedia};
 
 #[test]
 fn client_event_debug_omits_candidates_media_and_rids() {
@@ -89,13 +88,14 @@ struct WhepPair<T: WireTap> {
 }
 
 fn connect_whep<T: WireTap>(mtu: usize, enable_trickle: bool, tap: T) -> WhepPair<T> {
-    connect_whep_with_rsize(mtu, enable_trickle, true, tap)
+    connect_whep_with_options(mtu, enable_trickle, true, OfferExtensions::default(), tap)
 }
 
-fn connect_whep_with_rsize<T: WireTap>(
+fn connect_whep_with_options<T: WireTap>(
     mtu: usize,
     enable_trickle: bool,
     rtcp_rsize: bool,
+    extensions: OfferExtensions,
     tap: T,
 ) -> WhepPair<T> {
     let t0 = Instant::now();
@@ -118,16 +118,19 @@ fn connect_whep_with_rsize<T: WireTap>(
     cli_ice.add_local_host_candidates(&ips, cli_addr.port(), None);
     let cli_cands = build_client_local_candidates(&ips, Some(cli_addr.port()), false);
 
-    let mut cli_neg = build_whep_client_offer(WhepClientOfferParams {
-        local_ufrag: cli_ice.local_ufrag(),
-        local_pwd: cli_ice.local_pwd(),
-        cert_fingerprint: &cli_cert.sha256_fingerprint,
-        local_candidates: &cli_cands,
-        want_video: true,
-        want_audio: false,
-        preferred_video_codec: Some(RtpVideoCodec::Vp8),
-        enable_trickle,
-    })
+    let mut cli_neg = build_whep_client_offer_with_extensions(
+        WhepClientOfferParams {
+            local_ufrag: cli_ice.local_ufrag(),
+            local_pwd: cli_ice.local_pwd(),
+            cert_fingerprint: &cli_cert.sha256_fingerprint,
+            local_candidates: &cli_cands,
+            want_video: true,
+            want_audio: extensions.audio_red,
+            preferred_video_codec: Some(RtpVideoCodec::Vp8),
+            enable_trickle,
+        },
+        extensions,
+    )
     .unwrap();
 
     let mut srv_ice = IceAgent::new(t0, IceAgentConfig::default());
@@ -148,7 +151,7 @@ fn connect_whep_with_rsize<T: WireTap>(
         tcp_port: None,
         ice_mode: IceMode::Lite,
         has_video: true,
-        has_audio: false,
+        has_audio: extensions.audio_red,
         whep_msid: WhepMsidConfig {
             preferred_video_codec: Some(VideoCodecCommon::VP8),
             ..Default::default()
@@ -381,6 +384,58 @@ fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
 }
 
 #[test]
+fn whep_samples_fec_failures_again_after_a_quiet_minute() {
+    use rtp_formats::{
+        header::{PayloadType, RtpHeaderBuilder},
+        packet::RtpTrivialPacket,
+    };
+    use rtp_session::fec::FecReceiver;
+    use webrtc_proto::negotiate::NegotiatedVideoFec;
+
+    let WhepPair {
+        mut cli_engine,
+        now,
+        ..
+    } = connect_whep(1200, false, client_utils::tap::NoopTap);
+    let red_pt = 116;
+    cli_engine.negotiated.video_fec = Some(NegotiatedVideoFec::RedUlpFec {
+        red_pt,
+        ulpfec_pt: 117,
+    });
+    let video = cli_engine.media.receive_track(true).unwrap();
+    video.fec_rx = Some(FecReceiver::new(video.remote_ssrc));
+    let header = RtpHeaderBuilder::new(PayloadType::try_from(red_pt).unwrap())
+        .ssrc(video.remote_ssrc.unwrap_or(1))
+        .build();
+    let empty_red = RtpTrivialPacket::new(header, Bytes::new());
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = yams_diagnostics::testing::set_default!(subscriber);
+
+    for seconds in [0, 0, 0, 0, 0, 60] {
+        cli_engine
+            .handle_incoming_whep_rtp(
+                now + Duration::from_secs(seconds),
+                empty_red.clone(),
+                false,
+                TapUnitId(1),
+            )
+            .unwrap();
+    }
+    let report = logs.contents();
+    let samples: Vec<_> = report
+        .lines()
+        .filter(|line| line.contains("whep.fec"))
+        .collect();
+    assert_eq!(samples.len(), 4, "{report}");
+    assert!(samples.last().unwrap().contains("count=6"), "{report}");
+}
+
+#[test]
 fn replayed_or_invalid_srtp_packet_is_dropped_without_closing_session() {
     let WhepPair {
         mut cli_engine,
@@ -447,35 +502,410 @@ fn replayed_or_invalid_srtp_packet_is_dropped_without_closing_session() {
     assert_eq!(video_count, 2);
 }
 
+fn decrypted_rtp(
+    src_addr: SocketAddr,
+    packet: &rtp_formats::packet::RtpTrivialPacket,
+) -> webrtc_proto::peer::ReceivedMedia {
+    use wire_codec::WireEncode;
+
+    let raw = packet.encode_to_bytes().unwrap();
+    webrtc_proto::peer::ReceivedMedia {
+        transport_id: TransportId::UdpV4,
+        src_addr,
+        raw_len: raw.len(),
+        is_rtcp: false,
+        plaintext: Ok(raw.to_vec()),
+    }
+}
+
 #[test]
-fn lineage_shares_inband_config_and_consumes_repaired_frame_once() {
-    let mut ring = TrackLineageRing::default();
-    let mut tap = MemoryTap::new();
-    let now = Instant::now();
-    ring.record_primary_packet(42, u16::MAX, 20, TapUnitId(10), now, &mut tap);
-    ring.record_primary_packet(42, 1, 20, TapUnitId(11), now, &mut tap);
-    ring.record_rtx_repaired_unit(20, TapUnitId(12));
-    let (config, missing) = ring.for_frame(Some(20), true);
-    assert_eq!(config.as_slice(), &[TapUnitId(10)]);
-    assert_eq!(missing, 0);
-    let (frame, missing) = ring.for_frame(Some(20), false);
-    assert_eq!(
-        frame.as_slice(),
-        &[TapUnitId(10), TapUnitId(11), TapUnitId(12)]
+fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
+    use client_utils::tap::{TapDir, TapRtpAdmission, TapRtxSkip, TapTransportKind};
+    use rtp_formats::{
+        codec::rtx::wrap_rtx_packet, header::RtpHeaderBuilder, packet::RtpTrivialPacket,
+    };
+
+    let tap = MemoryTap::new();
+    let WhepPair {
+        mut cli_engine,
+        srv_addr,
+        now,
+        ..
+    } = connect_whep(1200, true, tap.clone());
+    let video = cli_engine.negotiated().video.as_ref().unwrap();
+    let (local, ssrc, pt) = (
+        video.ssrc,
+        video.remote_ssrc.expect("negotiated video source"),
+        video.payload_type,
     );
-    assert_eq!(missing, 0);
-    assert!(ring.for_frame(Some(20), false).0.is_empty());
-    assert!(matches!(
-        tap.snapshot().as_slice(),
-        [(
-            _,
+    let rtx = video.rtx.unwrap();
+    let packet = |seq, timestamp, marker, payload: &[u8]| {
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(ssrc)
+            .sequence_number(seq)
+            .timestamp(timestamp)
+            .marker(marker)
+            .build();
+        RtpTrivialPacket::new(header, Bytes::copy_from_slice(payload))
+    };
+    let repair = |packet: &RtpTrivialPacket, seq| {
+        wrap_rtx_packet(
+            packet,
+            rtx.payload_type.try_into().unwrap(),
+            rtx.remote_ssrc.unwrap_or_else(|| ssrc.wrapping_add(1)),
+            seq,
+        )
+    };
+    // Exercise the actual decrypted ingress, including the remote SSRC's
+    // loss detector, PT-based RTX routing and the session's unit allocator.
+    let feed = |engine: &mut WebRtcClientEngine<MemoryTap>, now, packet: RtpTrivialPacket| {
+        engine
+            .handle_media(now, decrypted_rtp(srv_addr, &packet))
+            .unwrap();
+    };
+    // One valid VP8 keyframe in three fragments. A duplicate of 12 is
+    // decapsulated before the true repair of 11, and another 11 arrives late.
+    let first = packet(10, 100, false, &[0x10, 0x10, 0, 0, 0x9d, 1, 0x2a]);
+    let middle = packet(11, 100, false, &[0, 0x40, 1, 0xf0, 0]);
+    let end = packet(12, 100, true, &[0, 0x42, 0x42, 0x42, 0x42]);
+    for pkt in [
+        first,
+        end.clone(),
+        repair(&end, 50),
+        repair(&middle, 51),
+        repair(&middle, 52),
+    ] {
+        feed(&mut cli_engine, now, pkt);
+    }
+
+    // Time out 13. The loss detector can still mark its later RTX repaired
+    // while the ordered stream has already released 14.
+    let single = [0x10, 0x10, 0, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xf0, 0, 0x42];
+    feed(&mut cli_engine, now, packet(14, 200, true, &single));
+    let deadline = cli_engine.media_deadline().expect("gap watchdog");
+    cli_engine.poll_watchdogs(deadline).unwrap();
+    let late = repair(&packet(13, 200, true, &single), 53);
+    feed(&mut cli_engine, deadline, late);
+    // 15 passes the reorder window, but a VP8 continuation without a start
+    // never contributes to 16, even when the timestamp is reused.
+    let orphan = repair(&packet(15, 300, true, &[0, 0x42]), 54);
+    feed(&mut cli_engine, deadline, orphan);
+    feed(&mut cli_engine, deadline, packet(16, 300, true, &single));
+    // An OSN without a media body is an RTX probe. One byte cannot hold the OSN.
+    for (seq, payload) in [(55, &[0, 11][..]), (56, &[0x42][..])] {
+        let mut skipped = repair(&middle, seq);
+        skipped.payload = Bytes::copy_from_slice(payload);
+        feed(&mut cli_engine, deadline, skipped);
+    }
+
+    let events = tap.snapshot();
+    let inputs = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::TransportUnit {
+                id,
+                direction: TapDir::Rx,
+                kind: TapTransportKind::Rtp { .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 11);
+    let arrival = |unit: &TapUnitId| {
+        inputs
+            .iter()
+            .position(|id| id == unit)
+            .expect("observed datagram")
+    };
+    let mut gaps = Vec::new();
+    let mut recovered = Vec::new();
+    let mut skipped = Vec::new();
+    let mut admissions = Vec::new();
+    let mut contributors = Vec::new();
+    for (_, event) in &events {
+        match event {
             TapEvent::Qos(TapQosEvent::SequenceGap {
-                track_key: 42,
-                expected_seq: 0,
-                actual_seq: 1
-            })
-        )]
+                source,
+                expected_seq,
+                actual_seq,
+            }) => {
+                gaps.push((arrival(&source.unit), *expected_seq, *actual_seq));
+            }
+            TapEvent::Qos(TapQosEvent::RtxRecovered {
+                source,
+                recovered_seq,
+                repaired_gap,
+                ..
+            }) => {
+                recovered.push((arrival(&source.unit), *recovered_seq, *repaired_gap));
+            }
+            TapEvent::Qos(TapQosEvent::RtxSkipped { source, reason, .. }) => {
+                skipped.push((arrival(&source.unit), *reason));
+            }
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source,
+                seq,
+                decision,
+            }) => {
+                assert_eq!(source.media_ssrc, Some(ssrc));
+                assert_eq!(source.track_key, u64::from(local));
+                assert_eq!(source.generation, Some(inputs[0]));
+                admissions.push((arrival(&source.unit), *seq, *decision));
+            }
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                missing_fragments,
+                is_keyframe: true,
+                ..
+            }) => {
+                assert_eq!(*missing_fragments, 0);
+                contributors.push(units.iter().map(arrival).collect::<Vec<_>>());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(gaps, [(1, 11, 12), (5, 13, 14)]);
+    assert_eq!(
+        recovered,
+        [
+            (2, 12, false),
+            (3, 11, true),
+            (4, 11, false),
+            (6, 13, true),
+            (7, 15, false)
+        ]
+    );
+    assert_eq!(
+        skipped,
+        [(9, TapRtxSkip::PaddingProbe), (10, TapRtxSkip::Malformed)]
+    );
+    use TapRtpAdmission::{Accepted, AlreadyBuffered, BehindWindow};
+    assert_eq!(
+        admissions,
+        [
+            (0, 10, Accepted),
+            (1, 12, Accepted),
+            (2, 12, AlreadyBuffered),
+            (3, 11, Accepted),
+            (4, 11, BehindWindow),
+            (5, 14, Accepted),
+            (6, 13, BehindWindow),
+            (7, 15, Accepted),
+            (8, 16, Accepted),
+        ]
+    );
+    assert_eq!(contributors, [vec![0, 3, 1], vec![5], vec![8]]);
+
+    // The repaired OSN starts a new window despite having the same SSRC.
+    // Both decisions must point at this RTX input, not the preceding window.
+    let jump = repair(&packet(3000, 400, true, &single), 57);
+    feed(&mut cli_engine, deadline, jump);
+    let events = tap.snapshot();
+    let mut decisions = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(qos) => Some(qos),
+            _ => None,
+        })
+        .skip_while(|event| !matches!(event, TapQosEvent::RtxRecovered { rtx_seq: 57, .. }));
+    let Some(TapQosEvent::RtxRecovered {
+        source,
+        recovered_seq: 3000,
+        ..
+    }) = decisions.next()
+    else {
+        panic!("missing RTX recovery");
+    };
+    assert_ne!(source.unit, inputs[0]);
+    assert_eq!(source.generation, Some(source.unit));
+    assert!(matches!(
+        decisions.next(),
+        Some(TapQosEvent::RtpAdmission {
+            source: admitted,
+            seq: 3000,
+            decision: TapRtpAdmission::Resynchronized,
+        }) if admitted == source
     ));
+}
+
+#[test]
+fn whep_audio_red_attributes_both_blocks_to_one_received_datagram() {
+    use client_utils::tap::{TapDir, TapRtpAdmission, TapTransportKind};
+    use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    use rtp_session::fec::AudioRedSender;
+
+    let tap = MemoryTap::new();
+    let WhepPair {
+        mut cli_engine,
+        srv_addr,
+        now,
+        ..
+    } = connect_whep_with_options(
+        1200,
+        true,
+        true,
+        OfferExtensions {
+            audio_red: true,
+            ..Default::default()
+        },
+        tap.clone(),
+    );
+    let audio = cli_engine.negotiated().audio.as_ref().unwrap();
+    let ssrc = audio.remote_ssrc.expect("negotiated audio source");
+    let pt = audio.payload_type;
+    let red_pt = cli_engine.negotiated().audio_fec.unwrap().red_pt;
+    let packet = |seq: u16| {
+        let header = RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(ssrc)
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 960)
+            .build();
+        RtpTrivialPacket::new(header, Bytes::from_static(&[0xf8, 0, 0xfe]))
+    };
+    let mut sender = AudioRedSender::new(red_pt.try_into().unwrap(), 1200, 1);
+    // Lose the first datagram. Only the next one carries both Opus frames.
+    let _lost = sender.wrap(&packet(10)).unwrap();
+    let red = sender.wrap(&packet(11)).unwrap();
+    for received in [red, packet(12)] {
+        cli_engine
+            .handle_media(now, decrypted_rtp(srv_addr, &received))
+            .unwrap();
+    }
+    let mut inputs = Vec::new();
+    let mut admissions = Vec::new();
+    let mut lineage = Vec::new();
+    for (_, event) in tap.snapshot() {
+        match event {
+            TapEvent::TransportUnit {
+                id,
+                direction: TapDir::Rx,
+                kind:
+                    TapTransportKind::Rtp {
+                        seq, payload_type, ..
+                    },
+                ..
+            } => inputs.push((id, seq, payload_type)),
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source,
+                seq,
+                decision,
+            }) => {
+                assert_eq!(decision, TapRtpAdmission::Accepted);
+                assert_eq!(source.media_ssrc, Some(ssrc));
+                assert_eq!(source.generation, Some(inputs[0].0));
+                admissions.push((source.unit, seq));
+            }
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq, units, ..
+            }) => {
+                lineage.push((frame_seq, units.to_vec()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(inputs.len(), 2);
+    let (red, direct) = (inputs[0].0, inputs[1].0);
+    assert_ne!(red, direct);
+    assert_eq!(inputs, [(red, 11, red_pt), (direct, 12, pt)]);
+    assert_eq!(admissions, [(red, 10), (red, 11), (direct, 12)]);
+    let frames = std::iter::from_fn(|| cli_engine.pop_event())
+        .filter_map(|event| match event {
+            WebRtcClientEvent::MediaFrame(frame) => Some(frame),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 4);
+    assert!(matches!(frames[0].frame, MediaFrame::AudioConfig { .. }));
+    assert!(
+        frames[1..]
+            .iter()
+            .all(|frame| matches!(frame.frame, MediaFrame::Audio { .. }))
+    );
+    assert_eq!(
+        lineage,
+        [
+            (frames[0].frame_seq, vec![]),
+            (frames[1].frame_seq, vec![red]),
+            (frames[2].frame_seq, vec![red]),
+            (frames[3].frame_seq, vec![direct]),
+        ]
+    );
+}
+
+#[test]
+fn rtp_receive_untagged_repair_and_failed_ingest_do_not_create_false_links() {
+    use client_utils::{rtp::RtpReceiveTap, tap::TapRtpAdmission};
+    use rtp_adapter::engine::RtpIngestTrackEngine;
+    use rtp_formats::{
+        header::RtpHeaderBuilder,
+        packet::{RtpTrivialPacket, sequencer::PacketOrigins},
+    };
+    use sdp_formats::{attributes::rtpmap::RtpMap, session::SDPMediaType};
+
+    let now = Instant::now();
+    let mut ingest = RtpIngestTrackEngine::from_sdp(
+        SDPMediaType::Audio,
+        &RtpMap {
+            payload_type: 111,
+            encoding_name: "opus".into(),
+            clock_rate: 48_000,
+            encoding_params: Some(2),
+        },
+        None,
+        64,
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    let mut lineage = RtpReceiveTap::new(7);
+    let mut tap = MemoryTap::new();
+    let packet = |seq| {
+        let header = RtpHeaderBuilder::new(111.try_into().unwrap())
+            .ssrc(1)
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 960)
+            .marker(true)
+            .build();
+        RtpTrivialPacket::new(header, Bytes::from_static(&[0xf8, 0, 0xfe]))
+    };
+    let mut push = |unit: Option<u64>, packet| {
+        lineage.push_rtp(now, unit.map(TapUnitId), packet, &mut ingest, &mut tap)
+    };
+    push(Some(70), packet(10)).unwrap();
+    let mut repaired = packet(11);
+    repaired.header.origins = PacketOrigins::single(70);
+    let anonymous = push(None, repaired).unwrap();
+    assert_eq!(anonymous.frames.len(), 1);
+    assert!(anonymous.frames[0].origins.units().is_empty());
+    let accepted = push(Some(71), packet(12)).unwrap();
+    assert_eq!(accepted.frames[0].origins.units(), &[71]);
+
+    // A packet larger than the reorder byte budget never enters the window.
+    let mut oversized = packet(13);
+    oversized.payload = vec![0; 8 * 1024 * 1024].into();
+    assert!(push(Some(72), oversized).is_err());
+    assert!(push(Some(73), packet(14)).unwrap().frames.is_empty());
+    let events = tap.snapshot();
+    let gaps = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::SequenceGap {
+                source,
+                expected_seq,
+                actual_seq,
+            }) => Some((source.unit.0, *expected_seq, *actual_seq)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(gaps, [(73, 13, 14)]);
+    assert!(events.iter().any(|(_, event)| matches!(
+        event,
+        TapEvent::Qos(TapQosEvent::RtpAdmission {
+            source,
+            seq: 13,
+            decision: TapRtpAdmission::IngestFailed,
+        }) if source.unit == TapUnitId(72) && source.generation == Some(TapUnitId(70))
+    )));
 }
 
 #[test]
@@ -581,7 +1011,13 @@ fn client_without_rtcp_rsize_wraps_feedback_in_minimal_compound_and_drops_standa
         cli_addr,
         srv_addr,
         mut now,
-    } = connect_whep_with_rsize(1200, false, false, MemoryTap::new());
+    } = connect_whep_with_options(
+        1200,
+        false,
+        false,
+        OfferExtensions::default(),
+        MemoryTap::new(),
+    );
     assert!(!cli_engine.negotiated().rtcp_rsize);
 
     // Deliver one VP8 keyframe so the client learns the server's remote video SSRC.

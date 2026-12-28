@@ -66,6 +66,10 @@ pub enum WebRtcPeerEvent {
     /// Previous `ice-ufrag` grace window expired (`SessionNotify::UfragRetired`).
     UfragRetired(String),
     /// Peer session terminated internally (ICE timeout, consent expiry, DTLS `close_notify` or mismatch).
+    AppDataDropped {
+        dropped: u64,
+        limit: usize,
+    },
     Closed(CloseReason),
 }
 
@@ -78,6 +82,7 @@ impl std::fmt::Debug for WebRtcPeerEvent {
             Self::PeerAddrBound(_) => "PeerAddrBound(..)",
             Self::UfragRotated(_) => "UfragRotated(..)",
             Self::UfragRetired(_) => "UfragRetired(..)",
+            Self::AppDataDropped { .. } => "AppDataDropped",
             Self::Closed(_) => "Closed(..)",
         })
     }
@@ -154,6 +159,9 @@ impl WebRtcPeerEngine {
         whep_initial_layers: (Vec<String>, Option<String>),
         obs: WebRtcSessionObs,
     ) -> WebRtcServerResult<Self> {
+        if let Some(track) = &negotiated.video {
+            webrtc_proto::negotiate::webrtc_video_codec(track.codec.into())?;
+        }
         let now = clock_anchor.mono;
         let dtls = match negotiated.dtls_setup {
             SetupRole::Active => DtlsSession::new_client(cert.clone(), now)?,
@@ -536,6 +544,10 @@ impl WebRtcPeerEngine {
                 );
                 self.next_maintenance_at = now + MAINTENANCE_INTERVAL;
                 self.next_rtcp_report_at = now + RTCP_REPORT_INTERVAL;
+            }
+            TransportEvent::AppDataDropped { dropped, limit } => {
+                self.events
+                    .push_back(WebRtcPeerEvent::AppDataDropped { dropped, limit });
             }
             TransportEvent::Closed(reason) => {
                 if reason == CloseReason::CloseNotify {

@@ -27,7 +27,7 @@ mod respond;
 mod tracks;
 
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
-pub use codec::{is_webrtc_audio_codec, whip_audio_codec};
+pub use codec::{is_webrtc_audio_codec, webrtc_video_codec, whip_audio_codec};
 pub use offer::{
     build_whep_client_offer, build_whep_client_offer_with_extensions, build_whip_client_offer,
     build_whip_client_offer_with_extensions, generate_whep_offer,
@@ -55,6 +55,15 @@ pub struct NegotiatedDataChannel {
     pub local_sctp_port: u16,
     pub remote_sctp_port: u16,
     pub max_message_size: u64,
+}
+
+/// Convert an SDP repair payload type at the same protocol boundary on
+/// both endpoints. Invalid values are negotiation errors even when the
+/// caller also accepts RTP errors directly for packet operations.
+pub fn fec_payload_type(
+    pt: u8,
+) -> crate::errors::WebRtcProtoResult<rtp_formats::header::PayloadType> {
+    Ok(rtp_formats::header::PayloadType::try_from(pt)?)
 }
 
 /// Negotiated video Forward Error Correction scheme (`RED+ULPFEC` or `FlexFEC-03`).

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="YAMS 是开源 Rust 流媒体工具箱。用 Server 分发直播并在服务端控制台对比播放，用 Client 验证推拉流，再用 Analyzer 和 yams-probe 逐帧排查。" data-en="Stream over RTMP, RTSP, WebRTC, HLS and DASH with YAMS Server. Test delivery with Client and inspect frames with Analyzer or yams-probe.">
-  <title data-en="YAMS — Rust media server, stream testing and frame analysis">YAMS — 开源流媒体服务器、推拉流测试与逐帧分析</title>
+  <meta name="description" content="YAMS 是开源 Rust 流媒体工具箱。Server 支持 RTMP、RTSP、WebRTC、HLS 和 DASH 直播分发。用 Studio 对比播放，用 Client 验证推拉流，再用 Analyzer 或 yams-probe 逐帧排查。" data-en="YAMS is an open-source Rust streaming toolkit. Server streams over RTMP, RTSP, WebRTC, HLS and DASH. Compare playback in Studio, test push and pull with Client and inspect frames with Analyzer or yams-probe.">
+  <title data-en="YAMS — Open-source Rust media server, stream testing and frame analysis">YAMS — 开源 Rust 流媒体服务器、推拉流测试与逐帧分析</title>
   <link rel="icon" href="./yams.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="./analyzer.css">
@@ -673,13 +673,22 @@
           <p><a href="#client" data-en="Run the two-protocol matrix">运行两种拉流协议的测试</a><span data-en=" with the sample server. Look for two passed cases and zero failures. Check the audio and video frame counts, time to first media frame and cleanup status for each output.">，使用示例服务配置。先核对报告中是否有两项通过、零项失败。再分别查看两条拉流路径的音视频帧数、首个媒体帧耗时和清理状态。</span></p>
           <p data-en="If only RTSP fails, compare its first frame and codecs with the HTTP-FLV result for the same input. If both pass but the player shows a blank picture, check the video frame count and the player’s codec support. Receiving audio alone can produce a first-frame time.">如果只有 RTSP 失败，先用同一推流的 HTTP-FLV 结果对照首帧和编码。如果两项都通过但播放器黑屏，检查视频帧数和播放器支持的编码。只收到音频也可能有首个媒体帧耗时。</p>
         </details>
-        <details>
+        <details id="analyzer-inputs">
           <summary><strong data-en="What can Analyzer open?">Analyzer 能打开什么？</strong><i></i></summary>
-          <p data-en="Open MP4, fMP4, CMAF, FLV, IVF, H.264 or HEVC Annex B, AV1 OBU, AAC ADTS, MP3, AC-3 and local HLS or DASH recordings. VVC Annex B and AV2 OBU or IVF files support unit inspection only, without playback. For a media-only fragment, open the matching initialization file with it. Live capture supports RTMP, RTSP, HTTP-FLV, HTTP-fMP4, HLS, DASH and MoQ.">本地可以打开 MP4、fMP4、CMAF、FLV、IVF、H.264 或 HEVC 的 Annex B 码流、AV1 OBU、AAC ADTS、MP3、AC-3，以及 HLS 和 DASH 点播录制。VVC Annex B 和 AV2 OBU、IVF 文件支持逐单元检查，暂不支持播放。单独检查媒体分片时，请同时打开对应的初始化文件。直播抓取支持 RTMP、RTSP、HTTP-FLV、HTTP-fMP4、HLS、DASH 和 MoQ。</p>
+          <p data-en="Open MP4, MOV with ProRes, fMP4, CMAF, FLV, MPEG-TS, MPEG-PS, Matroska (MKV/WebM), Ogg, IVF and local HLS or DASH recordings. For a media-only fragment, open the matching initialization file with it.">本地可以打开 MP4、含 ProRes 的 MOV、fMP4、CMAF、FLV、MPEG-TS、MPEG-PS、Matroska（MKV/WebM）、Ogg、IVF，以及 HLS 和 DASH 点播录制。单独检查媒体分片时，请同时打开对应的初始化文件。</p>
+          <p data-en="Analyzer also reads H.264 or HEVC Annex B, AV1 OBU, AAC ADTS, MP3, AC-3 and E-AC-3.">Analyzer 也能读取 H.264 或 HEVC 的 Annex B 码流、AV1 OBU、AAC ADTS、MP3、AC-3 和 E-AC-3。</p>
+          <p data-en="Inspect VVC pictures in Annex B and MPEG-TS, and AV2 temporal units in OBU, IVF and experimental MP4 files. Native playback is unavailable for both codecs.">可检查 Annex B 和 MPEG-TS 中的 VVC 画面，以及 OBU、IVF 和实验性 MP4 文件中的 AV2 时间单元。两种编码均未接入原生播放。</p>
+          <p data-en="For network diagnostics, open PCAP or PCAPNG captures, RTSP messages or SDP files.">排查网络问题时，可以打开 PCAP 或 PCAPNG 抓包文件、RTSP 报文和 SDP 文件。</p>
+          <p data-en="Live capture supports RTMP, RTSP, WHEP, HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS, DASH, MoQ, SRT and RIST.">直播抓取支持 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HTTP-TS、HLS、DASH、MoQ、SRT 和 RIST。</p>
         </details>
         <details>
           <summary><strong data-en="Does the media server transcode?">跨协议分发会转码吗？</strong><i></i></summary>
           <p data-en="YAMS Server repackages encoded frames without transcoding. The output container, protocol and player must support the source codecs.">YAMS Server 重新封装已编码的音视频帧，不做转码。能否播放取决于目标协议、封装格式和播放器是否支持源编码。</p>
+        </details>
+        <details>
+          <summary><strong data-en="How can a local agent track live streams?">本机 Agent 怎样跟踪开播和下线？</strong><i></i></summary>
+          <p data-en="Read the current node state at GET /rest/v1/node. For live updates, GET /rest/v1/node/watch sends a snapshot followed by changes over SSE. The agent can reconnect to get a fresh snapshot.">通过 GET /rest/v1/node 读取节点当前状态。需要实时跟踪时，GET /rest/v1/node/watch 会通过 SSE 先发送快照，再推送变化。断线重连后会收到新快照。</p>
+          <p data-en="Build yam_agent and yam_scheduler from source to try RTMP publishing and HTTP-FLV playback across nodes. The scheduler returns a direct media URL. Use this unauthenticated demo only on a trusted test network.">从源码构建 yam_agent 和 yam_scheduler，即可在多个节点间验证 RTMP 推流和 HTTP-FLV 播放调度。调度器返回媒体直连地址。演示服务没有鉴权，仅限可信测试网络。</p>
         </details>
         <details>
           <summary><strong data-en="Can I host the server console myself?">可以自己部署服务端控制台吗？</strong><i></i></summary>

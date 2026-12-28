@@ -322,6 +322,21 @@ fn vp8(ms: u64, payload: &'static [u8]) -> MediaFrame {
     }
 }
 
+fn av2_config() -> MediaFrame {
+    use codec_common::video::reader::parse_to_nal_units;
+    let ivf = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+    let VideoFrameUnit::Av2 { unit } =
+        parse_to_nal_units(&ivf[44..286], VideoCodecCommon::AV2, None).unwrap()
+    else {
+        unreachable!()
+    };
+    MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(unit.config().unwrap().clone().into()),
+        layer_id: None,
+    }
+}
+
 fn subscribe(id: u64, stream: &str, name: &str) -> Message {
     Message::Subscribe(SubscribeRequest {
         request_id: RequestId(id),

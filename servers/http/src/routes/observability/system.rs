@@ -3,6 +3,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use cluster_types::node::HttpMediaCapabilities;
 use observability::{ObservabilityCapabilities, ObservabilityError};
 use serde::{Deserialize, Serialize};
 use yams_diagnostics::{Diagnostic, log_failure};
@@ -39,14 +40,7 @@ struct ServerInfoResponse {
     #[serde(flatten)]
     protocols: crate::config::ServerProtocolsInfo,
     capabilities: ObservabilityCapabilities,
-    http_media: HttpMediaCapabilities,
-}
-
-/// Route availability, independent of the caller's playback grants.
-#[derive(Serialize, Default)]
-struct HttpMediaCapabilities {
-    playback: Vec<&'static str>,
-    publish: Vec<&'static str>,
+    http_media: HttpMediaCapabilities<&'static str>,
 }
 
 fn refresh_moq_pins(ctx: &HttpServerContext, endpoint: &mut crate::config::MoqEndpointInfo) {

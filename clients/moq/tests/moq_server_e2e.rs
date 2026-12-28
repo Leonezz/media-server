@@ -7,7 +7,7 @@
 //!    W3C `serverCertificateHashes` SHA-256 pinning and full `WireTap` telemetry (`QuicEstablished`,
 //!    `MoqtControl`, `MsfCatalog`, `MoqObject`, and 1:1 `FrameLineage`).
 //! 2. `MoqPublishMode::PublishNamespace` (`PUBLISH_NAMESPACE` -> server-initiated odd-`RequestId`
-//!    `SUBSCRIBE`s) + unreliable `OBJECT_DATAGRAM` audio delivery +
+//!    `SUBSCRIBE`s) + MSF group-mapped audio subgroups +
 //!    subscriber `ClientControl::RequestKeyFrame` (`REQUEST_UPDATE` `NewGroupRequest`).
 //! 3. Absolute and latest-group history (`TRACK_STATUS`, `FETCH`, `REQUEST_OK` and `FETCH_HEADER`)
 //!    and MOQT `AuthToken` authentication (`RequestErrorCode::Unauthorized` rejection
@@ -578,10 +578,9 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
 }
 
 #[tokio::test]
-async fn queued_oversized_audio_datagram_fails_push_on_both_transports() {
+async fn queued_audio_above_path_mtu_drains_on_both_transports() {
     let env = TestMoqEnv::start(None).await;
-    let mut config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
-    config.audio_over_datagram = true;
+    let config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
     let client = MoqClient::new(config);
     for (underlay, url) in [
         ("raw_quic", env.raw_quic_url("live", "oversized_quic")),
@@ -598,26 +597,21 @@ async fn queued_oversized_audio_datagram_fails_push_on_both_transports() {
         tx.send(audio).await.unwrap();
         drop(tx);
         // EOF may arrive before REQUEST_OK releases the queued object.
-        let error = timeout(Duration::from_secs(10), client.push(&url, rx, None))
+        let report = timeout(Duration::from_secs(10), client.push(&url, rx, None))
             .await
             .expect("publication did not terminate")
-            .unwrap_err();
-        assert_eq!(
-            yams_diagnostics::find_source::<moq_quinn_proto::SendDatagramError>(&error),
-            Some(&moq_quinn_proto::SendDatagramError::TooLarge)
-        );
-        let report = yams_diagnostics::DiagnosticReport::capture(&error);
-        assert_eq!(report.code(), "quic.datagram_too_large");
-        assert!(report.to_string().contains(&format!("underlay={underlay}")));
+            .unwrap();
+        assert_eq!(report.frames_published, 1, "{underlay}");
+        assert!(report.bytes_sent > 4096, "{underlay}");
     }
     env.tasks.shutdown().await;
 }
 
 #[tokio::test]
-async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
+async fn test_moq_publish_namespace_audio_subgroups_and_keyframe_request() {
     let env = TestMoqEnv::start(None).await;
-    let push_url = env.raw_quic_url("live", "pub_ns_dgram");
-    let pull_url = env.webtransport_url("live", "pub_ns_dgram");
+    let push_url = env.raw_quic_url("live", "pub_ns_subgroup");
+    let pull_url = env.webtransport_url("live", "pub_ns_subgroup");
 
     let (vcfg, make_vf) = build_video_generator(VideoCodecCommon::AVC);
     let (acfg_frame, make_af) = build_audio_generator(AudioCodecCommon::OPUS);
@@ -625,7 +619,6 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     let pub_tap = MemoryTap::new();
     let mut pub_cfg = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
     pub_cfg.publish_mode = MoqPublishMode::PublishNamespace;
-    pub_cfg.audio_over_datagram = true;
     let pub_client = MoqClient::new(pub_cfg).with_tap(pub_tap.clone());
 
     let (pub_frame_tx, pub_frame_rx) = mpsc::channel(64);
@@ -643,7 +636,7 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     pub_frame_tx.send(acfg_frame).await.unwrap();
     pub_frame_tx.send(make_vf(0)).await.unwrap();
     pub_frame_tx.send(make_af(0, 10)).await.unwrap();
-    env.wait_stream_ready("live", "pub_ns_dgram").await;
+    env.wait_stream_ready("live", "pub_ns_subgroup").await;
 
     let sub_tap = MemoryTap::new();
     let sub_client = MoqClient::new(
@@ -671,14 +664,13 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
                 match item.frame {
                     MediaFrame::Video { .. } => got_video = true,
                     MediaFrame::Audio { payload, .. } => {
-                        // The initial Fill can also have no subgroup. Wait for
-                        // an Opus packet actually sent as an OBJECT_DATAGRAM.
+                        // Wait for an actual live subgroup after any initial Fill.
                         got_audio |= pub_tap.snapshot().iter().any(|(_, event)| matches!(
                             event,
                             TapEvent::TransportUnit {
                                 direction: TapDir::Tx,
                                 kind: TapTransportKind::MoqObject {
-                                    delivery: TapMoqDelivery::Datagram { .. }, ..
+                                    delivery: TapMoqDelivery::Subgroup { subgroup_id: 0, .. }, ..
                                 },
                                 payload: bytes, ..
                             } if *bytes == payload
@@ -698,7 +690,7 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     assert!(got_video, "missing video over PUBLISH_NAMESPACE");
     assert!(
         got_audio,
-        "missing audio delivered via OBJECT_DATAGRAM over PUBLISH_NAMESPACE"
+        "missing live audio subgroup over PUBLISH_NAMESPACE"
     );
 
     // Issue ClientControl::RequestKeyFrame -> verifies subscriber transmits REQUEST_UPDATE(NewGroupRequest)

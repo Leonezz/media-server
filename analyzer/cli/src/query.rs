@@ -3,9 +3,10 @@
 use analyzer_core::{
     AnalysisSession, FieldRegistry, FieldValue, FilterExpr, FrameId, FrameKind, MediaFrame,
     TrackKind,
-    presentation::ActionKind,
+    presentation::{ActionKind, PictureOutput},
     schema::{SyntaxLookup, lookup_syntax},
 };
+use analyzer_inputs::{Movie, ingest::mp4::Mp4Duration};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +30,8 @@ pub enum Entity {
     Configs,
     /// Actual sample-prefix width declarations, bindings and framing failures.
     Framing,
+    /// Fragmented MP4 duration choices in original fragment row order.
+    Durations,
     Pictures,
     Displays,
     Gops,
@@ -56,6 +59,15 @@ pub struct Query {
     /// Only samples that used this declaration record (query framing).
     #[arg(long, value_name = "RECORD")]
     pub declared_by: Option<u32>,
+    /// Samples using an exact description, given its packet, analyzer track and one-based entry.
+    #[arg(long, value_name = "PACKET,TRACK,ENTRY", value_parser = parse_description, conflicts_with = "declared_by")]
+    pub description: Option<analyzer_core::DescriptionId>,
+    /// Select an MP4 movie fragment by packet ID (query durations).
+    #[arg(long, value_name = "PACKET")]
+    pub moof: Option<u32>,
+    /// Use the exact duration declaration selected for this sample (query durations).
+    #[arg(long, value_name = "RECORD")]
+    pub same_source_as: Option<u32>,
     #[command(flatten)]
     pub page: Page,
     #[arg(long, value_enum, default_value_t)]
@@ -65,6 +77,24 @@ pub struct Query {
 pub struct Plan<'a> {
     query: &'a Query,
     predicate: Option<FilterExpr>,
+}
+
+fn parse_description(value: &str) -> Result<analyzer_core::DescriptionId, &'static str> {
+    const USAGE: &str = "expected PACKET,TRACK,ENTRY with a one-based entry";
+    let mut ids = value.split(',').map(str::parse::<u32>);
+    let (Some(Ok(packet)), Some(Ok(track)), Some(Ok(entry)), None) =
+        (ids.next(), ids.next(), ids.next(), ids.next())
+    else {
+        return Err(USAGE);
+    };
+    if entry == 0 {
+        return Err(USAGE);
+    }
+    Ok(analyzer_core::DescriptionId {
+        packet: analyzer_core::PacketId(packet),
+        track: analyzer_core::TrackId(track),
+        entry,
+    })
 }
 
 fn check_field(field: &str) -> Result<(), ProbeError> {
@@ -134,6 +164,16 @@ impl Query {
         }
         if self.entity != Entity::Framing && self.declared_by.is_some() {
             return Err(ProbeError::Usage("--declared-by applies to query framing"));
+        }
+        if self.entity != Entity::Framing && self.description.is_some() {
+            return Err(ProbeError::Usage("--description applies to query framing"));
+        }
+        if self.entity != Entity::Durations
+            && (self.moof.is_some() || self.same_source_as.is_some())
+        {
+            return Err(ProbeError::Usage(
+                "--moof and --same-source-as apply to query durations",
+            ));
         }
         if self.entity != Entity::Records && (self.predicate.is_some() || !self.select.is_empty()) {
             return Err(ProbeError::Usage(
@@ -208,11 +248,26 @@ impl Plan<'_> {
         if let Some(record) = q.declared_by {
             selection["declared_by"] = record.into();
         }
+        if let Some(description) = q.description {
+            selection["description"] = json!(description);
+        }
+        if let Some(packet) = q.moof {
+            selection["moof"] = packet.into();
+        }
+        if let Some(record) = q.same_source_as {
+            selection["same_source_as"] = record.into();
+        }
         let mut report = Report::new("query", session, selection, data);
-        if q.entity == Entity::Framing
+        if matches!(q.entity, Entity::Framing | Entity::Durations)
             && let Some(session) = session
         {
             report.include_evidence_context(session);
+        }
+        if q.entity == Entity::Durations
+            && let Some(index) = session.and_then(Movie::mp4_durations)
+            && index.omitted() != 0
+        {
+            report.partial(json!({"code":"duration_rows_omitted","capture_total":index.omitted()}));
         }
         let incomplete = report.data["rows"]
             .as_array()
@@ -240,6 +295,7 @@ impl Plan<'_> {
             Entity::Records => page.collect(records().filter(|f| self.predicate.as_ref().is_none_or(|p| p.matches(f,s)))
                 .map(|f| record_row(s,f,&q.select))),
             Entity::Timing => page.collect(records().map(|f| timing(s,f))),
+            Entity::Durations => duration_rows(s, q)?,
             Entity::Framing => {
                 let index = s.framing().ok_or(ProbeError::Unavailable(
                     "this input has no recorded sample framing decisions",
@@ -247,10 +303,18 @@ impl Plan<'_> {
                 let row = |f: &MediaFrame| json!({
                     "record":f.id, "track":f.track_id, "framing":s.framing_evidence(f.id)
                 });
-                if let Some(id) = q.declared_by {
-                    let users = index.widths.users(FrameId(id)).ok_or(ProbeError::Usage(
+                let users = if let Some(id) = q.description {
+                    Some(index.description_users(id).ok_or(ProbeError::Usage(
+                        "expected a known sample width description",
+                    ))?)
+                } else if let Some(id) = q.declared_by {
+                    Some(index.widths.users(FrameId(id)).ok_or(ProbeError::Usage(
                         "expected a framing declaration record",
-                    ))?;
+                    ))?)
+                } else {
+                    None
+                };
+                if let Some(users) = users {
                     page.collect(users.iter().filter_map(|&id| s.frame(id))
                         .filter(|f| filter.matches(s, f)).map(row))
                 } else {
@@ -265,10 +329,22 @@ impl Plan<'_> {
                     "arrival_us":s.has_packet_arrivals.then_some(p.arrival_us),
                     "range":p.byte_range, "records":p.all_frame_ids().collect::<Vec<_>>(),
                     "target":p.inspect_target}))),
-            Entity::Transport => page.collect(s.transport.iter().map(|t| json!({
-                "transport":t.id, "protocol":t.protocol,"direction":t.direction,
-                "timestamp_us":t.timestamp_us,"wire_len":t.wire_len(),"unavailable":t.no_bytes_reason(),
-            }))),
+            Entity::Transport => page.collect(s.transport.iter().map(|t| {
+                let mut row = json!({
+                    "transport":t.id, "protocol":t.protocol,"direction":t.direction,
+                    "timestamp_us":t.timestamp_us,"wire_len":t.wire_len(),"unavailable":t.no_bytes_reason(),
+                });
+                if let Some(evidence) = s.queries().rtp_evidence(t.id) {
+                    row["rtp"] = json!(evidence);
+                    if let Some(packet) = evidence.packet_id.and_then(|id| s.packet(id)) {
+                        row["records"] = json!(packet.all_frame_ids().collect::<Vec<_>>());
+                    }
+                }
+                if let Some(event) = s.queries().delivery_evidence(t.id) {
+                    row["delivery"] = json!(event);
+                }
+                row
+            })),
             Entity::Signaling => page.collect(s.signaling.iter()
                 .filter(|e| !filter.constrained() || e.frame_id.is_some_and(accept)).map(|e| json!({
                     "signaling":e.id,"protocol":e.protocol,"direction":e.direction,
@@ -301,18 +377,34 @@ impl Plan<'_> {
             })),
             Entity::Pictures => page.collect(graph.pictures().iter().filter_map(|p| {
                 let a = graph.action(p.producer)?;
+                // A deferred first presentation belongs to this picture. A
+                // later show-existing request does not change a hidden action.
+                let display = if p.output == PictureOutput::Implicit {
+                    graph.first_display_for_picture(p.id).map(|event| event.id)
+                } else {
+                    a.display
+                };
                 accept(a.record).then(|| json!({"picture":p.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
-                    "display":a.display.map(|v| v.0),"temporal":p.layer.map(|l|l.temporal),
+                    "display":display.map(|v| v.0),"output":p.output,"temporal":p.layer.map(|l|l.temporal),
                     "spatial":p.layer.map(|l|l.spatial)}))
             })),
             Entity::Displays => page.collect(graph.displays().iter().filter_map(|d| {
                 let a = graph.action(d.trigger)?;
+                let trigger = s.frame(a.record)?;
+                // One trigger can release pictures with different composition times.
+                let pts_us = s.display_time(d.id).and_then(|t| t.checked_micros());
+                if !filter.matches_row(trigger, |clock| match clock {
+                    Clock::Pts => pts_us,
+                    Clock::Dts | Clock::Arrival => clock.read(s, trigger),
+                }) {
+                    return None;
+                }
                 let target = d.target.ok();
                 let producer = target.and_then(|id|graph.picture(id)).and_then(|p|graph.action(p.producer));
-                accept(a.record).then(|| json!({"display":d.id.0,"action":a.id.0,"record":a.record,
+                Some(json!({"display":d.id.0,"action":a.id.0,"record":a.record,
                     "track":a.track,"picture":target.map(|v|v.0),"origin_record":producer.map(|p|p.record),
-                    "pts_us":s.display_time(d.id).and_then(|t|t.checked_micros()),
+                    "pts_us":pts_us,
                     "missing":d.target.err().map(|e|e.to_string())}))
             })),
             Entity::Gops => page.collect(gops(s,filter)),
@@ -326,6 +418,49 @@ impl Plan<'_> {
     }
 }
 
+fn duration_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeError> {
+    use analyzer_inputs::ingest::mp4::Mp4DurationLookup;
+
+    let index = session.mp4_durations().ok_or(ProbeError::Unavailable(
+        "this input has no recorded fragment duration decisions",
+    ))?;
+    let moof = q.moof.map(analyzer_core::PacketId);
+    if moof.is_some_and(|id| session.mp4_box_type(id) != Some(*b"moof")) {
+        return Err(ProbeError::Usage("expected a moof packet"));
+    }
+    // Use the declaration identity selected at layout time. Equal tick counts,
+    // track IDs and even fragment offsets can occur under different defaults.
+    let rows: Box<dyn Iterator<Item = &Mp4Duration> + '_> = if let Some(id) = q.same_source_as {
+        let frame = crate::selection::record(session, id, None)?;
+        match session.mp4_duration_source(frame.id) {
+            Mp4DurationLookup::Declared(source) => Box::new(index.uses(source)),
+            // Keep the normal page and capture-wide omission diagnostic.
+            Mp4DurationLookup::Omitted => Box::new(std::iter::empty()),
+            Mp4DurationLookup::Unavailable => {
+                return Err(ProbeError::Unavailable(
+                    "no duration declaration recorded for this sample",
+                ));
+            }
+        }
+    } else if let Some(id) = q.selection.record {
+        Box::new(index.sample(FrameId(id)).into_iter())
+    } else if let Some(id) = moof {
+        Box::new(index.fragment(id))
+    } else {
+        Box::new(index.rows())
+    };
+    Ok(q.page.collect(
+        rows.filter(|r| {
+            moof.is_none_or(|id| id == r.moof)
+                && (!q.selection.constrained()
+                    || r.frame
+                        .and_then(|id| session.frame(id))
+                        .is_some_and(|f| q.selection.matches(session, f)))
+        })
+        .map(|r| json!(r)),
+    ))
+}
+
 pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {
     let time = s.frame_time(f.id);
     json!({"record":f.id,"track":f.track_id,
@@ -337,10 +472,14 @@ pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {
 
 fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
     if select.is_empty() {
-        return json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
+        let mut row = json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
             "pts_us":Clock::Pts.read(s,f),"dts_us":Clock::Dts.read(s,f),
             "size":s.frame_byte_len(f.id), "packets":f.packet_ids.len(),"units":f.sub_units.len(),
             "has_issue":f.is_corrupted || s.has_actionable_frame_issue(f.id),"corrupted":f.is_corrupted});
+        if let Some(events) = s.queries().delivery_events(f.id) {
+            row["delivery_events"] = json!(events.iter().collect::<Vec<_>>());
+        }
+        return row;
     }
     let mut row = json!({"record":f.id});
     for field in select {

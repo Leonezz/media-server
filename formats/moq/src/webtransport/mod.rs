@@ -1,6 +1,7 @@
 //! HTTP/3 WebTransport framing. The native endpoints use draft-17. Browser
 //! CONNECT negotiation also recognizes the draft-02 and draft-07 signals.
 
+mod capsules;
 mod connect;
 mod protocol;
 pub mod qpack;
@@ -8,6 +9,7 @@ mod streams;
 #[cfg(test)]
 mod tests;
 
+pub use capsules::{WebTransportCapsules, WebTransportClose};
 pub use connect::{
     WebTransportConnectRequest, WebTransportConnectResponse, valid_authority, valid_origin,
     valid_path,
@@ -277,6 +279,17 @@ impl H3Frame {
         buf.freeze()
     }
 
+    /// Consume only the DATA header. CONNECT can carry a capsule across
+    /// several DATA frames, or a whole capsule before the DATA frame ends.
+    pub fn take_data_header(buf: &mut BytesMut) -> Option<u64> {
+        let (ty, len, header_len) = peek_header(buf)?;
+        if ty != Self::TYPE_DATA {
+            return None;
+        }
+        buf.advance(header_len);
+        Some(len)
+    }
+
     /// Bound the declared length before the framed decoder reserves a buffer.
     pub fn try_decode_bounded(buf: &mut BytesMut, limit: usize) -> MoqFormatResult<Option<Self>> {
         FramedWireCodec::<Self>::with_max_frame_len(limit).decode_frame(buf)
@@ -416,16 +429,19 @@ impl WireDecode for H3Frame {
     }
 }
 
+// RFC 9114 §7.1 and RFC 9297 §3.2 share the same type/length delimiter.
+fn peek_header(buf: &[u8]) -> Option<(u64, u64, usize)> {
+    let mut peek = ByteReader::from_slice(buf);
+    let ty = peek.try_read_quic_varint()?;
+    let len = peek.try_read_quic_varint()?;
+    Some((ty, len, buf.len() - peek.remaining()))
+}
+
 impl WireFrame for H3Frame {
     fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
-        let mut peek = ByteReader::from_slice(buf);
-        if peek.try_read_quic_varint().is_none() {
-            return Ok(None);
-        }
-        let Some(frame_len) = peek.try_read_quic_varint() else {
+        let Some((_, frame_len, header_len)) = peek_header(buf) else {
             return Ok(None);
         };
-        let header_len = buf.len() - peek.remaining();
         let len = usize::try_from(frame_len)
             .ok()
             .and_then(|len| len.checked_add(header_len))

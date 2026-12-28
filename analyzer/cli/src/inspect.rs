@@ -54,6 +54,14 @@ pub enum Domain {
     Local,
 }
 
+/// A physical unit can trigger several displays. Keep the requested entity
+/// alongside its byte anchor when rendering the classic text report.
+#[derive(Clone, Copy)]
+pub(super) enum Focus {
+    SubUnit(usize),
+    Presentation(AnalysisEntity),
+}
+
 #[derive(Args, Default)]
 pub struct Request {
     /// Global record ID (defaults to 0).
@@ -172,6 +180,18 @@ impl Request {
         }
     }
 
+    pub(super) fn focus(&self) -> Option<Focus> {
+        if let Some(id) = self.picture {
+            Some(Focus::Presentation(AnalysisEntity::Picture(PictureId(id))))
+        } else if let Some(id) = self.display {
+            Some(Focus::Presentation(AnalysisEntity::Display(
+                DisplayEventId(id),
+            )))
+        } else {
+            self.sub_unit.map(Focus::SubUnit)
+        }
+    }
+
     pub fn anchor(&self, s: &AnalysisSession) -> Result<EntityAnchor, ProbeError> {
         let missing = ProbeError::Usage("selection is outside the indexed input");
         let a = if let Some(time) = self.time {
@@ -190,12 +210,8 @@ impl Request {
             EntityAnchor::Issue(DiagnosticId(id))
         } else if let Some(id) = self.transport {
             EntityAnchor::Transport(TransportId(id))
-        } else if let Some(id) = self.picture {
-            s.entity_anchor(AnalysisEntity::Picture(PictureId(id)))
-                .ok_or(missing)?
-        } else if let Some(id) = self.display {
-            s.entity_anchor(AnalysisEntity::Display(DisplayEventId(id)))
-                .ok_or(missing)?
+        } else if let Some(Focus::Presentation(entity)) = self.focus() {
+            s.entity_anchor(entity).ok_or(missing)?
         } else if let Some(byte) = self.offset {
             match self.domain.unwrap_or_default() {
                 Domain::Media => s.media_byte_anchor(byte).ok_or(missing)?,

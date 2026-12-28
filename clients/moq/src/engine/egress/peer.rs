@@ -47,9 +47,6 @@ impl Publisher {
 impl<T: WireTap> MoqClientEngine<T> {
     fn fetch_window(&self, kind: Kind, start: Location, end: Location) -> FetchWindow {
         let mut window = self.publisher.packager.fetch_window(kind, start, end);
-        if self.uses_datagrams(kind) {
-            window = window.with_datagram_delivery();
-        }
         if self.publisher.drain.is_some()
             && let Some(last) = self.publisher.packager.largest_location(kind)
         {
@@ -267,7 +264,6 @@ impl<T: WireTap> MoqClientEngine<T> {
                 Transmission::Fill {
                     owner: sub.track_alias,
                     subscription: sub.request_id,
-                    subgroup: window.subgroup_id(),
                 },
                 order,
                 window.objects(),
@@ -319,9 +315,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             self.record_read(
                 now,
                 id,
-                Transmission::Fetch {
-                    subgroup: window.subgroup_id(),
-                },
+                Transmission::Fetch,
                 req.group_order(),
                 window.objects(),
             );

@@ -1943,6 +1943,7 @@ mod tests {
             draft.container_configs.mp4.frames.insert(
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
+                    duration_omitted: false,
                     sync: None,
                     edited_ns: None,
                     delivered: false,
@@ -2209,6 +2210,7 @@ mod tests {
         let (video, audio, key) = test_video_and_audio_tracks();
         let mk_mp4_record =
             |seq: u64, dts_ms: u64, pts_ms: u64, dur_ms: u32| crate::ingest::mp4::Mp4Record {
+                duration_omitted: false,
                 sync: None,
                 edited_ns: None,
                 delivered: false,
@@ -2768,6 +2770,7 @@ mod tests {
             draft.container_configs.mp4.frames.insert(
                 frame_id,
                 crate::ingest::mp4::Mp4Record {
+                    duration_omitted: false,
                     sync: None,
                     edited_ns: None,
                     delivered: false,
@@ -3149,6 +3152,7 @@ mod tests {
             draft.container_configs.mp4.frames.insert(
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
+                    duration_omitted: false,
                     sync: None,
                     edited_ns: None,
                     delivered: false,

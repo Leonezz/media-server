@@ -1,7 +1,6 @@
 //! UDP raw MPEG-TS (unicast/multicast) and RFC 2250 `RTP/MP2T` pull client.
 
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -12,8 +11,8 @@ use client_utils::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SessionOptions, settle_delivery,
     },
     tap::{
-        NoopTap, RtpWireTransport, TapDir, TapEvent, TapSequencer, TapTransportKind, TapUnitId,
-        WireTap,
+        NoopTap, RtpWireTransport, TapDir, TapEvent, TapMpegTsPackets, TapSequencer,
+        TapTransportKind, WireTap,
     },
 };
 use mpegts_adapter::{CcDiscontinuityPolicy, MpegTsDemuxConfig, MpegTsStreamInfo};
@@ -167,7 +166,7 @@ impl<T: WireTap> UdpTsClient<T> {
             self.config.rtp_gap_wait,
             demux_cfg,
         );
-        let mut rtp_pkt_units: HashMap<u64, TapUnitId> = HashMap::new();
+        let mut rtp_pkt_units = TapMpegTsPackets::default();
         let mut rtp_packets_seen = 0u64;
         let mut rtp_raw_inband: Vec<bool> = Vec::with_capacity(16);
         let mut rtp_raw_after_disc: Vec<bool> = Vec::with_capacity(16);
@@ -245,11 +244,10 @@ impl<T: WireTap> UdpTsClient<T> {
                                 &mut batch,
                             );
                         }));
-                        if rtp_pkt_units.len() > 16_384 {
-                            let cutoff = rtp_packets_seen.saturating_sub(8_192);
-                            rtp_pkt_units.retain(|&seq, _| seq >= cutoff);
+                        if T::ENABLED {
+                            rtp_pkt_units.trim(rtp_bridge.demux());
                         }
-                        let disc = rtp_bridge.demux_mut().has_pending_discontinuity();
+                        let disc = rtp_bridge.demux_mut().take_video_discontinuity();
                         (res, &rtp_raw_after_disc, disc)
                     }
                     Some((len, peer)) => {
@@ -278,7 +276,7 @@ impl<T: WireTap> UdpTsClient<T> {
                                     &mut self.tap,
                                     &mut batch,
                                 );
-                                let disc = raw_demux.has_pending_discontinuity();
+                                let disc = raw_demux.take_video_discontinuity();
                                 (res, raw_demux.last_batch_after_discontinuity(), disc)
                             }
                             UdpTsMode::RtpMp2t => {
@@ -343,11 +341,10 @@ impl<T: WireTap> UdpTsClient<T> {
                                             &mut batch,
                                         );
                                     }));
-                                if rtp_pkt_units.len() > 16_384 {
-                                    let cutoff = rtp_packets_seen.saturating_sub(8_192);
-                                    rtp_pkt_units.retain(|&seq, _| seq >= cutoff);
+                                if T::ENABLED {
+                                    rtp_pkt_units.trim(rtp_bridge.demux());
                                 }
-                                let disc = rtp_bridge.demux_mut().has_pending_discontinuity();
+                                let disc = rtp_bridge.demux_mut().take_video_discontinuity();
                                 (res, &rtp_raw_after_disc, disc)
                             }
                             UdpTsMode::Auto => unreachable!(),

@@ -6,7 +6,8 @@ use moq_client::{client::MoqCertVerification, url::MoqTargetUrl};
 use rtsp_client::url::RtspTargetUrl;
 use std::pin::Pin;
 use webrtc_client::client::{WebRtcClient, WebRtcClientConfig};
-use webrtc_proto::{transport::detect_default_candidate_ips, types::IceServerConfig};
+use webrtc_proto::types::IceServerConfig;
+use webrtc_transport::detect_default_candidate_ips;
 
 type CaptureTask = Pin<Box<dyn Future<Output = Result<(), CaptureFailure>> + Send>>;
 
@@ -655,6 +656,10 @@ impl<W: WireTap> WireTap for WhepCaptureTap<W> {
         self.0.wants_keylog()
     }
 
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        self.0.try_on_flush_cancelled(now, frame_seq, submission);
+    }
+
     fn on_event(&mut self, now: Instant, event: TapEvent) {
         let sanitized = match event {
             TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
@@ -912,9 +917,16 @@ mod tests {
         tap.on_event(
             now,
             TapEvent::Qos(TapQosEvent::RtxRecovered {
-                media_ssrc: 0x0102_0304,
+                source: client_utils::tap::TapRtpSource {
+                    unit: TapUnitId(22),
+                    track_key: 2,
+                    media_ssrc: Some(0x0102_0304),
+                    generation: Some(TapUnitId(7)),
+                },
+                rtx_ssrc: 0x0506_0708,
                 rtx_seq: 99,
                 recovered_seq: 42,
+                repaired_gap: true,
             }),
         );
         // Reduced-size compound RTCP: Receiver Report + PLI.

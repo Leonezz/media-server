@@ -200,6 +200,16 @@ impl SyntaxTreeBuilder {
         start: BitPos,
         error: &impl fmt::Display,
     ) {
+        self.invalidate_field_at(field, start, error, |coding| coding == BitCoding::Text);
+    }
+
+    pub(in crate::inspect) fn invalidate_field_at(
+        &mut self,
+        field: FieldSpec,
+        start: BitPos,
+        error: &impl fmt::Display,
+        accepts: impl Fn(BitCoding) -> bool,
+    ) {
         let Some(parent) = self.current_parent() else {
             return;
         };
@@ -208,7 +218,7 @@ impl SyntaxTreeBuilder {
             .rev()
             .find(|node| {
                 node.span.start == start
-                    && node.coding == BitCoding::Text
+                    && accepts(node.coding)
                     && std::ptr::eq(node.desc, field.descriptor())
             })
         else {

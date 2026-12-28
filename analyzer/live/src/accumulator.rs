@@ -5,10 +5,11 @@ use std::{
 };
 
 use analyzer_inputs::{
-    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DemuxedVideo, FrameId,
-    FrameKind, FrameTime, HttpPartKind, InputFormat, InspectTarget, MediaFrame, MediaTrack,
-    PacketId, PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, TrackId,
-    TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping, WireRecord,
+    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DeliveryEvidence,
+    DeliverySource, DeliveryStep, DemuxedVideo, FrameId, FrameKind, FrameTime, HttpPartKind,
+    InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, RtpAdmission,
+    RtpDecision, RtpEvidence, RtxSkip, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId,
+    TrackId, TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping, WireRecord,
     ingest::{
         IngestDraft,
         flv::FlvTagIndexer,
@@ -21,9 +22,9 @@ use analyzer_inputs::{
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        HttpBodyKind, ManifestKind, TapBoxPosition, TapDir, TapEvent, TapHandshakeEvent,
-        TapMoqDelivery, TapQosEvent, TapSampleSource, TapSignalingEvent, TapTransportKind,
-        TapUnitId,
+        HttpBodyKind, ManifestKind, TapBoxPosition, TapDeliveryStep, TapDir, TapEvent,
+        TapFrameSource, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpAdmission,
+        TapRtpSource, TapRtxSkip, TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
 use flv_formats::{file, header::FLVHeader, tag::flv_tag_header::FLVTagType};
@@ -84,7 +85,7 @@ struct PendingFrame {
     frame: Option<FrameId>,
     units: Option<Vec<TapUnitId>>,
     missing_fragments: u16,
-    source: Option<TapSampleSource>,
+    source: Option<TapFrameSource>,
 }
 
 #[derive(Default)]
@@ -95,6 +96,12 @@ struct Lineage {
     // ABR probe samples need a second copy of an access unit.
     mp4_media: HashMap<u64, StreamMediaFrame>,
     waiting: HashMap<TapUnitId, Vec<u64>>,
+    waiting_rtp: HashMap<TapUnitId, Vec<TransportId>>,
+    // CaptureWriter enqueues the accepted frame before start_send returns.
+    // The driver has exactly one in-flight submission. Never search an older
+    // frame with the same sequence when a retained config is replayed.
+    accepted: Option<(u64, FrameId)>,
+    flushing: Option<(u64, u64, FrameId)>,
 }
 
 /// Appending a batch never mutates the bytes seen by previously published sessions.
@@ -391,6 +398,8 @@ pub struct LiveSessionAccumulator {
     mp4: Mp4Delivery,
     mp4_streams: HashMap<TapUnitId, Mp4Stream>,
     ts_epoch: u64,
+    ts_vvc: analyzer_inputs::ingest::mpegts::VvcIndex,
+    ts_vvc_tracks: HashMap<u16, TrackId>,
     ts_delivered: usize,
     ts_pmt_pid: Option<u16>,
     ts_pat_asm: LivePsiAssembler,
@@ -470,6 +479,8 @@ impl LiveSessionAccumulator {
             mp4: Mp4Delivery::default(),
             mp4_streams: HashMap::new(),
             ts_epoch: 0,
+            ts_vvc: Default::default(),
+            ts_vvc_tracks: HashMap::new(),
             ts_delivered: 0,
             ts_pmt_pid: None,
             ts_pat_asm: LivePsiAssembler::default(),
@@ -507,9 +518,12 @@ impl LiveSessionAccumulator {
         let Some(pending) = self.lineage.frames.get(&seq) else {
             return;
         };
-        let (Some(source), Some(units)) = (pending.source, pending.units.as_ref()) else {
+        let (Some(TapFrameSource::IsoBmff(source)), Some(units)) =
+            (pending.source.as_ref(), pending.units.as_ref())
+        else {
             return;
         };
+        let source = *source;
         let Some(&init) = self.lineage.packets.get(&source.init) else {
             return;
         };
@@ -638,6 +652,17 @@ impl LiveSessionAccumulator {
 
     fn record_packet(&mut self, unit: TapUnitId, packet: PacketId) {
         self.lineage.packets.insert(unit, packet);
+        if let Some(records) = self.lineage.waiting_rtp.remove(&unit)
+            && self.draft.packets[packet.0 as usize].inspect_target
+                == analyzer_inputs::targets::RTP_PACKET
+        {
+            for id in records {
+                self.draft
+                    .container_configs
+                    .link_rtp_packet(id, unit.0, packet);
+            }
+            self.builder.mark_prefix_changed();
+        }
         for seq in self.lineage.waiting.remove(&unit).unwrap_or_default() {
             self.resolve_frame(seq);
         }
@@ -672,24 +697,36 @@ impl LiveSessionAccumulator {
             return;
         };
         let missing_fragments = pending.missing_fragments;
-        self.lineage.frames.remove(&seq);
+        let origin = self
+            .lineage
+            .frames
+            .remove(&seq)
+            .expect("pending TS frame")
+            .source;
         let media = self.ts_media.remove(&seq).expect("checked");
+        let source_pid = match &origin {
+            Some(TapFrameSource::MpegTsVvc(vvc)) => Some(vvc.pid),
+            Some(TapFrameSource::MpegTsVvcConfig { pid, .. }) => Some(*pid),
+            _ => None,
+        };
         let track_id = match &media {
             StreamMediaFrame::VideoConfig { config, .. } => {
                 let codec = match codec_common::video::VideoCodecCommon::from(config.as_ref()) {
                     codec_common::video::VideoCodecCommon::AVC => analyzer_inputs::codecs::AVC,
                     codec_common::video::VideoCodecCommon::HEVC => analyzer_inputs::codecs::HEVC,
+                    codec_common::video::VideoCodecCommon::VVC => analyzer_inputs::codecs::VVC,
                     other => CodecKind::Unknown(format!("{other:?}")),
                 };
-                self.video_track(&codec, None)
+                self.ts_video_track(&codec, source_pid)
             }
             StreamMediaFrame::Video { frame_info, .. } => {
                 let codec = match frame_info.codec_id {
                     codec_common::video::VideoCodecCommon::AVC => analyzer_inputs::codecs::AVC,
                     codec_common::video::VideoCodecCommon::HEVC => analyzer_inputs::codecs::HEVC,
+                    codec_common::video::VideoCodecCommon::VVC => analyzer_inputs::codecs::VVC,
                     other => CodecKind::Unknown(format!("{other:?}")),
                 };
-                self.video_track(&codec, None)
+                self.ts_video_track(&codec, source_pid)
             }
             StreamMediaFrame::AudioConfig { config, .. } => {
                 let codec = analyzer_inputs::ingest::mpegts::audio_codec_from_config(config);
@@ -734,22 +771,68 @@ impl LiveSessionAccumulator {
         let acfg = self.ts_audio_cfg.get(&track_id).copied();
         let audio_cursor = self.ts_audio_cursors.entry(track_id).or_default();
         let source = self.wire_buf.snapshot("");
-        let result = analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
-            &mut self.draft,
-            frame_id,
-            media,
-            packets,
-            |r| source.slice_bytes(r),
-            &mut self.audio,
-            track_id,
-            self.ts_epoch,
-            missing_fragments,
-            vcfg,
-            acfg,
-            audio_cursor,
-        );
+        let links_published_packets = packets
+            .iter()
+            .any(|id| (id.0 as usize) < self.published_packets);
+        let result = if let Some(TapFrameSource::MpegTsVvc(origin)) = origin {
+            let origin = *origin;
+            let transport = analyzer_inputs::ingest::mpegts::VvcTransport {
+                media: &media,
+                packet_ids: packets,
+                discontinuity_sequence: origin.discontinuity_sequence,
+                after_discontinuity: origin.after_discontinuity,
+                pid: origin.pid,
+                pts_ticks_rel: origin.pts_ticks_rel,
+                dts_ticks_rel: origin.dts_ticks_rel,
+                packet_seqs: &origin.packet_seqs,
+                framed_slices: &origin.framed_slices,
+                source: origin.source,
+            };
+            self.ts_vvc
+                .index(&mut self.draft, track_id, vcfg, transport, &|r| {
+                    source.slice_bytes(r)
+                })
+        } else {
+            let epoch = match origin {
+                Some(TapFrameSource::MpegTsVvcConfig {
+                    pid,
+                    discontinuity_sequence,
+                    after_discontinuity,
+                }) => self.ts_vvc.epoch_for(
+                    track_id,
+                    pid,
+                    discontinuity_sequence,
+                    after_discontinuity,
+                ),
+                _ => self.ts_epoch,
+            };
+            analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
+                &mut self.draft,
+                frame_id,
+                media,
+                packets,
+                |r| source.slice_bytes(r),
+                &mut self.audio,
+                track_id,
+                epoch,
+                missing_fragments,
+                vcfg,
+                acfg,
+                audio_cursor,
+            )
+        };
+        if result.is_err()
+            && self.draft.tracks[track_id.0 as usize].codec == analyzer_inputs::codecs::VVC
+        {
+            // A rejected AU may have replaced a parameter set. Do not
+            // attribute later pictures to the previous physical occurrence.
+            self.ts_vvc.discard_origins();
+        }
         match result {
             Ok(_) => {
+                if links_published_packets {
+                    self.builder.mark_prefix_changed();
+                }
                 self.ts_delivered += 1;
                 if is_video_cfg {
                     self.ts_video_cfg.insert(track_id, frame_id);
@@ -922,6 +1005,9 @@ impl LiveSessionAccumulator {
         };
         if let Some(idx) = *slot
             && (slot_kind != TrackKind::Audio || self.draft.tracks[idx].codec == codec)
+            && (self.format != analyzer_inputs::formats::MPEG_TS
+                || (self.draft.tracks[idx].codec == analyzer_inputs::codecs::VVC)
+                    == (codec == analyzer_inputs::codecs::VVC))
         {
             return self.draft.tracks[idx].id;
         }
@@ -952,6 +1038,25 @@ impl LiveSessionAccumulator {
             init_packet: None,
             container_info: None,
         });
+        id
+    }
+
+    fn ts_video_track(&mut self, codec: &CodecKind, pid: Option<u16>) -> TrackId {
+        let Some(pid) = pid.filter(|_| *codec == analyzer_inputs::codecs::VVC) else {
+            return self.video_track(codec, None);
+        };
+        let id = *self.ts_vvc_tracks.entry(pid).or_insert_with(|| {
+            let tracks = &mut self.draft.tracks;
+            let id = Self::add_track(
+                tracks,
+                TrackKind::Video,
+                codec.clone(),
+                format!("Live Video (VVC, PID 0x{pid:04x})"),
+            );
+            tracks[id.0 as usize].source_track_id = Some(pid.into());
+            id
+        });
+        self.video_track_idx = Some(id.0 as usize);
         id
     }
 
@@ -1240,7 +1345,11 @@ impl LiveSessionAccumulator {
                 if self.format == analyzer_inputs::formats::MP4 && source.is_none() {
                     return; // Derived stream metadata is not an encoded AMF frame.
                 }
-                for &unit in units.iter().chain(source.as_ref().map(|s| &s.init)) {
+                let init = match &source {
+                    Some(TapFrameSource::IsoBmff(s)) => Some(&s.init),
+                    _ => None,
+                };
+                for &unit in units.iter().chain(init) {
                     if !self.lineage.packets.contains_key(&unit) {
                         self.lineage
                             .waiting
@@ -1255,28 +1364,226 @@ impl LiveSessionAccumulator {
                 pending.source = source;
                 self.resolve_frame(frame_seq);
             }
+            TapEvent::Qos(TapQosEvent::FrameDelivery {
+                frame_seq,
+                submission,
+                step,
+            }) => {
+                self.record_delivery(ts_us, frame_seq, submission, step);
+            }
+            TapEvent::Qos(TapQosEvent::SequenceGap {
+                source,
+                expected_seq,
+                actual_seq,
+            }) => {
+                self.record_rtp(
+                    ts_us,
+                    source,
+                    RtpDecision::SequenceGap {
+                        expected_seq,
+                        actual_seq,
+                    },
+                );
+            }
             TapEvent::Qos(TapQosEvent::RtxRecovered {
-                media_ssrc,
+                source,
+                rtx_ssrc,
                 rtx_seq,
                 recovered_seq,
+                repaired_gap,
+            }) => self.record_rtp(
+                ts_us,
+                source,
+                RtpDecision::RtxRecovered {
+                    rtx_ssrc,
+                    rtx_seq,
+                    recovered_seq,
+                    repaired_gap,
+                },
+            ),
+            TapEvent::Qos(TapQosEvent::RtxSkipped {
+                source,
+                rtx_ssrc,
+                rtx_seq,
+                reason,
             }) => {
-                let index = self.draft.transport.len();
-                self.draft.transport.push(TransportEvent {
-                    id: TransportId(index as u32),
-                    index,
-                    timestamp_us: ts_us,
-                    direction: "Rx".to_owned(),
-                    protocol: "RTX".to_owned(),
-                    summary: format!(
-                        "RTX recovered ssrc={media_ssrc:08x} seq={recovered_seq} via rtx_seq={rtx_seq}"
-                    ),
-                    byte_range: 0..0,
-                    inspect_target: InspectTarget::RawBytes,
-                    wire: None,
-                });
+                let reason = match reason {
+                    TapRtxSkip::PaddingProbe => RtxSkip::PaddingProbe,
+                    TapRtxSkip::Malformed => RtxSkip::Malformed,
+                };
+                self.record_rtp(
+                    ts_us,
+                    source,
+                    RtpDecision::RtxSkipped {
+                        rtx_ssrc,
+                        rtx_seq,
+                        reason,
+                    },
+                );
+            }
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source,
+                seq,
+                decision,
+            }) => {
+                let outcome = match decision {
+                    TapRtpAdmission::Accepted => RtpAdmission::Accepted,
+                    TapRtpAdmission::Resynchronized => RtpAdmission::Resynchronized,
+                    TapRtpAdmission::AlreadyBuffered => RtpAdmission::AlreadyBuffered,
+                    TapRtpAdmission::BehindWindow => RtpAdmission::BehindWindow,
+                    TapRtpAdmission::RetiredSource => RtpAdmission::RetiredSource,
+                    TapRtpAdmission::UnexpectedPayloadType => RtpAdmission::UnexpectedPayloadType,
+                    TapRtpAdmission::IngestFailed => RtpAdmission::IngestFailed,
+                };
+                self.record_rtp(ts_us, source, RtpDecision::Admission { seq, outcome });
             }
             TapEvent::Qos(_) => {}
         }
+    }
+
+    fn record_delivery(
+        &mut self,
+        timestamp_us: i64,
+        frame_seq: u64,
+        submission: Option<u64>,
+        step: TapDeliveryStep,
+    ) {
+        let step = match step {
+            TapDeliveryStep::Offered => DeliveryStep::Offered,
+            TapDeliveryStep::OfferRejected => DeliveryStep::OfferRejected,
+            TapDeliveryStep::SubmitFailed => DeliveryStep::SubmitFailed,
+            TapDeliveryStep::Submitted => DeliveryStep::Submitted,
+            TapDeliveryStep::Flushed => DeliveryStep::Flushed,
+            TapDeliveryStep::FlushFailed => DeliveryStep::FlushFailed,
+            TapDeliveryStep::FlushTimedOut => DeliveryStep::FlushTimedOut,
+            TapDeliveryStep::FlushCancelled => DeliveryStep::FlushCancelled,
+        };
+        let mut source = None;
+        let record = match step {
+            DeliveryStep::Offered | DeliveryStep::OfferRejected => {
+                source = self.lineage.frames.get(&frame_seq).and_then(|pending| {
+                    Some(DeliverySource {
+                        units: pending.units.as_ref()?.iter().map(|id| id.0).collect(),
+                        missing_fragments: pending.missing_fragments,
+                    })
+                });
+                None
+            }
+            DeliveryStep::SubmitFailed => {
+                self.lineage.accepted = None;
+                None
+            }
+            DeliveryStep::Submitted => {
+                self.lineage.flushing = self
+                    .lineage
+                    .accepted
+                    .take()
+                    .filter(|(seq, _)| *seq == frame_seq)
+                    .zip(submission)
+                    .map(|((seq, frame), number)| (seq, number, frame));
+                self.lineage.flushing.map(|(_, _, frame)| frame)
+            }
+            DeliveryStep::Flushed
+            | DeliveryStep::FlushFailed
+            | DeliveryStep::FlushTimedOut
+            | DeliveryStep::FlushCancelled => self
+                .lineage
+                .flushing
+                .take_if(|(seq, number, _)| *seq == frame_seq && Some(*number) == submission)
+                .map(|(_, _, frame)| frame),
+        };
+        let index = self.draft.transport.len();
+        let id = TransportId(index as u32);
+        self.draft.container_configs.record_delivery(
+            id,
+            DeliveryEvidence {
+                frame_seq,
+                submission,
+                step,
+                record,
+                source,
+            },
+        );
+        self.draft.transport.push(TransportEvent {
+            id,
+            index,
+            timestamp_us,
+            direction: "Local".to_owned(),
+            protocol: "Delivery".to_owned(),
+            summary: format!("Frame {frame_seq} {step:?}"),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::RawBytes,
+            wire: None,
+        });
+    }
+
+    fn record_rtp(&mut self, timestamp_us: i64, source: TapRtpSource, decision: RtpDecision) {
+        let (protocol, summary) = match decision {
+            RtpDecision::SequenceGap {
+                expected_seq,
+                actual_seq,
+            } => (
+                "RTP",
+                format!("RTP sequence gap expected={expected_seq} received={actual_seq}"),
+            ),
+            RtpDecision::RtxRecovered {
+                rtx_seq,
+                recovered_seq,
+                repaired_gap,
+                ..
+            } => (
+                "RTX",
+                format!(
+                    "RTX decapsulated seq={recovered_seq} via rtx_seq={rtx_seq} detector_gap_repaired={repaired_gap}"
+                ),
+            ),
+            RtpDecision::RtxSkipped {
+                rtx_seq, reason, ..
+            } => ("RTX", format!("RTX skipped seq={rtx_seq} {reason:?}")),
+            RtpDecision::Admission { seq, outcome } => {
+                ("RTP", format!("RTP reorder seq={seq} {outcome:?}"))
+            }
+        };
+        let index = self.draft.transport.len();
+        let id = TransportId(index as u32);
+        let packet_id = self
+            .lineage
+            .packets
+            .get(&source.unit)
+            .copied()
+            .filter(|packet| {
+                self.draft.packets[packet.0 as usize].inspect_target
+                    == analyzer_inputs::targets::RTP_PACKET
+            });
+        if packet_id.is_none() {
+            self.lineage
+                .waiting_rtp
+                .entry(source.unit)
+                .or_default()
+                .push(id);
+        }
+        self.draft.container_configs.record_rtp_evidence(
+            id,
+            RtpEvidence {
+                unit: source.unit.0,
+                packet_id,
+                track_key: source.track_key,
+                media_ssrc: source.media_ssrc,
+                generation: source.generation.map(|unit| unit.0),
+                decision,
+            },
+        );
+        self.draft.transport.push(TransportEvent {
+            id,
+            index,
+            timestamp_us,
+            direction: "Rx".to_owned(),
+            protocol: protocol.to_owned(),
+            summary,
+            byte_range: 0..0,
+            inspect_target: InspectTarget::RawBytes,
+            wire: None,
+        });
     }
 
     fn handle_handshake(&mut self, ts_us: i64, hs: TapHandshakeEvent) {
@@ -2168,6 +2475,7 @@ impl LiveSessionAccumulator {
                 });
             }
         }
+        self.lineage.accepted = Some((item.frame_seq, frame_id));
         self.lineage.frames.entry(item.frame_seq).or_default().frame = Some(frame_id);
         self.resolve_frame(item.frame_seq);
     }
@@ -2338,19 +2646,21 @@ mod tests {
                         units: Default::default(),
                         missing_fragments: 0,
                         is_keyframe: true,
-                        source: Some(TapSampleSource {
-                            init,
-                            discontinuity_sequence: None,
-                            sample: SampleSource {
-                                track_id: 7,
-                                generation: 0,
-                                description_index: 1,
-                                payload: SamplePayload::Description(SourceSpan {
-                                    offset: 8,
-                                    size: frame_seq as u32,
-                                }),
+                        source: Some(TapFrameSource::IsoBmff(
+                            client_utils::tap::TapSampleSource {
+                                init,
+                                discontinuity_sequence: None,
+                                sample: SampleSource {
+                                    track_id: 7,
+                                    generation: 0,
+                                    description_index: 1,
+                                    payload: SamplePayload::Description(SourceSpan {
+                                        offset: 8,
+                                        size: frame_seq as u32,
+                                    }),
+                                },
                             },
-                        }),
+                        )),
                     }),
                 );
             }

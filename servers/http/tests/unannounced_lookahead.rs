@@ -13,6 +13,7 @@ use codec_common::{
     },
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
 };
+use futures::StreamExt;
 use mp4_adapter::{
     cmaf::CmafSegmenterConfig,
     live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine, FragmentMode},
@@ -20,7 +21,7 @@ use mp4_adapter::{
 use observability::ObservabilityHub;
 use server_utils::auth::AdmissionService;
 use stream_center::{
-    events::{PublishRequest, StreamTrackIds},
+    events::{Publication, PublishRequest, StreamTrackIds},
     gop::MediaFrame,
     metadata::StreamMetadata,
     stream_center::{StreamCenter, StreamCenterHandle},
@@ -35,7 +36,7 @@ use http_server::{
     server::{HttpServer, HttpServerContext},
     sessions::{
         cmaf_packager::{CmafPackagerConfig, CmafPackagerManager},
-        httpfmp4::HttpFmp4SessionConfig,
+        httpfmp4::{HttpFmp4SessionConfig, errors::HttpFmp4SessionError},
     },
 };
 
@@ -48,6 +49,7 @@ fn build_test_app(
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         relays: None,
+        node: None,
         playback: Default::default(),
         stream_center: handle.clone(),
         signaling: None,
@@ -101,6 +103,182 @@ fn vp8_frame(ts_ns: u64, is_key: bool) -> MediaFrame {
             },
         },
     }
+}
+
+async fn send_aac(publisher: &Publication, samples: u64) {
+    let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
+    publisher
+        .send(MediaFrame::audio_config(0, AudioConfig::from(asc)).unwrap())
+        .await
+        .unwrap();
+    for i in 0..samples {
+        publisher
+            .send(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    i * 40_000_000,
+                ),
+                payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn announced_vvc_and_av2_with_aac_require_explicit_audio_only_playback() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = CmafPackagerManager::default();
+    let app = build_test_app(&handle, packager.clone(), Default::default());
+    for (codec, auto_status) in [
+        (VideoCodecCommon::VVC, StatusCode::NOT_ACCEPTABLE),
+        (VideoCodecCommon::AV2, StatusCode::NOT_ACCEPTABLE),
+        // Legacy FLV announcements have no sample representation and keep
+        // their existing fallback to the playable AAC track.
+        (VideoCodecCommon::SorensonH263, StatusCode::OK),
+    ] {
+        let sid = StreamIdentifier::new("live".into(), "mixed".into()).unwrap();
+        let mut req = PublishRequest::new(PublishProtocol::RTSP, sid);
+        req.track_ids = StreamTrackIds {
+            announced_audio_codec: Some(AudioCodecCommon::AAC),
+            announced_video_codec: Some(codec),
+            complete: true,
+            ..Default::default()
+        };
+        let mut publisher = handle.publish(req).await.unwrap();
+        publisher.ignore_control();
+        send_aac(&publisher, 8).await;
+        for path in [
+            "/fmp4/v1/live/mixed.mp4",
+            "/hls/v1/live/mixed/master.m3u8",
+            "/hls/v1/live/mixed/index.m3u8",
+            "/dash/v1/live/mixed/manifest.mpd",
+        ] {
+            let resp = app.clone().oneshot(get_req(path)).await.unwrap();
+            assert_eq!(resp.status(), auto_status, "{codec:?} {path}");
+        }
+        let video = app
+            .clone()
+            .oneshot(get_req("/fmp4/v1/live/mixed.mp4?tracks=video"))
+            .await
+            .unwrap();
+        assert_eq!(video.status(), StatusCode::NOT_ACCEPTABLE);
+        for path in [
+            "/hls/v1/live/mixed/master.m3u8?tracks=audio",
+            "/dash/v1/live/mixed/manifest.mpd?tracks=audio",
+        ] {
+            let resp = app.clone().oneshot(get_req(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{codec:?} {path}");
+        }
+        let resp = app
+            .clone()
+            .oneshot(get_req("/fmp4/v1/live/mixed.mp4?tracks=audio"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        publisher.close().await.unwrap();
+        let bytes = to_bytes(resp.into_body(), 512 * 1024).await.unwrap();
+        let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        demux.push_bytes(&bytes, &mut frames).unwrap();
+        demux.finish_eof().unwrap();
+        assert!(!frames.iter().any(MediaFrame::is_video));
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f.audio_codec_id() == Some(AudioCodecCommon::AAC))
+                .count(),
+            8
+        );
+    }
+    packager.shutdown_and_wait().await;
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_vvc_and_av2_fail_the_open_fmp4_body_and_pending_cmaf_playlist() {
+    use codec_common::video::reader::parse_to_nal_units;
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = CmafPackagerManager::default();
+    let app = build_test_app(&handle, packager.clone(), Default::default());
+    let vtm = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
+    let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+    for (codec, bytes) in [
+        (VideoCodecCommon::VVC, &vtm[..364]),
+        (VideoCodecCommon::AV2, &ivf[44..286]),
+    ] {
+        let payload = parse_to_nal_units(bytes, codec, None).unwrap();
+        let config = match &payload {
+            VideoFrameUnit::Vvc { unit } => VideoConfig::from(unit.config().clone()),
+            VideoFrameUnit::Av2 { unit } => VideoConfig::from(unit.config().unwrap().clone()),
+            _ => unreachable!(),
+        };
+        for late in [
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(config),
+                layer_id: None,
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    codec,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(0),
+                ),
+                payload,
+            },
+        ] {
+            let sid = StreamIdentifier::new("live".into(), "late_video".into()).unwrap();
+            let mut publisher = handle
+                .publish(PublishRequest::new(PublishProtocol::RTSP, sid))
+                .await
+                .unwrap();
+            publisher.ignore_control();
+            send_aac(&publisher, 1).await;
+            let playlist = tokio::spawn(
+                app.clone()
+                    .oneshot(get_req("/hls/v1/live/late_video/index.m3u8")),
+            );
+            let stream = app
+                .clone()
+                .oneshot(get_req("/fmp4/v1/live/late_video.mp4"))
+                .await
+                .unwrap();
+            assert_eq!(stream.status(), StatusCode::OK);
+            let mut body = stream.into_body().into_data_stream();
+            // The first audio fragment proves the companion probe has ended.
+            // One AAC packet cannot yet complete a CMAF part.
+            assert!(!body.next().await.unwrap().unwrap().is_empty());
+            assert!(!playlist.is_finished());
+            publisher.send(late).await.unwrap();
+            publisher.close().await.unwrap();
+            let err = body
+                .next()
+                .await
+                .expect("late video must terminate the body")
+                .unwrap_err();
+            assert!(matches!(
+                yams_diagnostics::find_source::<HttpFmp4SessionError>(&err),
+                Some(HttpFmp4SessionError::NoCompatibleTracks)
+            ));
+            assert!(body.next().await.is_none());
+            assert_eq!(
+                playlist.await.unwrap().unwrap().status(),
+                StatusCode::NOT_ACCEPTABLE
+            );
+        }
+    }
+    packager.shutdown_and_wait().await;
+    task.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -466,33 +644,7 @@ async fn unannounced_empty_close_returns_404_init_timeout_returns_503_and_incomp
         .await
         .unwrap();
     audio_pub.ignore_control();
-    let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
-    let acfg = AudioConfig::from(asc);
-    let afmt = acfg.audio_format().unwrap();
-    audio_pub
-        .send(MediaFrame::AudioConfig {
-            timestamp_nano: 0,
-            audio_format: afmt,
-            config: Box::new(acfg),
-        })
-        .await
-        .unwrap();
-    for i in 0..8u64 {
-        audio_pub
-            .send(MediaFrame::Audio {
-                frame_info: AudioFrameInfo::new(
-                    AudioCodecCommon::AAC,
-                    FrameType::KeyFrame,
-                    SampleRate::Hz48000,
-                    SampleFormat::S16,
-                    ChannelLayout::Stereo,
-                    i * 40_000_000,
-                ),
-                payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
-            })
-            .await
-            .unwrap();
-    }
+    send_aac(&audio_pub, 8).await;
     let t0 = tokio::time::Instant::now();
     let fmp4_audio_resp = fast_app
         .clone()

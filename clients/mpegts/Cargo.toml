@@ -16,14 +16,13 @@ hyper-client = ["client-utils/hyper-client"]
 
 [dependencies]
 bytes = { workspace = true }
-client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
+client-utils = { workspace = true, default-features = false, features = ["mpegts-tap"] }
 futures = { workspace = true }
 media-core = { workspace = true }
 mpegts-adapter = { workspace = true }
 mpegts-formats = { workspace = true }
 rtp-adapter = { workspace = true }
 rtp-formats = { workspace = true, features = ["codecs"] }
-smallvec = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }

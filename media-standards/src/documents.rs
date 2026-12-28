@@ -17,6 +17,8 @@ macro_rules! documents {
 }
 
 documents! {
+    (H222_0_V9, ItuT, Specification, "ITU-T H.222.0", "2023-08", "Generic coding of moving pictures and associated audio information — Systems",
+        Some("https://www.itu.int/rec/T-REC-H.222.0-202308-S/en")),
     (H264_V15, ItuT, Specification, "ITU-T H.264", "2024-08", "Advanced video coding for generic audiovisual services",
         Some("https://www.itu.int/rec/T-REC-H.264-202408-I/en")),
     (H264_2026, ItuT, Specification, "ITU-T H.264", "2026-06", "Advanced video coding for generic audiovisual services",
@@ -108,6 +110,16 @@ documents! {
         Some("https://av2.aomedia.org/v1.0.0/index.html")),
     (AV1_ISOBMFF, Aomedia, Specification, "AV1-ISOBMFF", "1.2.0", "AV1 Codec ISO Media File Format Binding",
         Some("https://aomediacodec.github.io/av1-isobmff/v1.2.0.html")),
+    (AV2_ISOBMFF_20261221, Aomedia, Draft, "AV2-ISOBMFF", "2026-12-21", "AV2 Codec ISO Media File Format Binding",
+        Some("https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs")),
+    (MPEG_W25891, Other("MPEG"), Draft, "MPEG w25891", "153", "Potential improvement on ISO/IEC 14496-12 8th edition DAM 2 Carriage of depth and alpha",
+        Some("https://www.mpeg.org/wp-content/uploads/mpeg_meetings/153_OnLine/w25891.zip")),
+    (MP4RA_CODECS_20261227, Other("MP4RA"), Registry, "MP4RA Codecs", "2026-12-27", "Registered sample entry codes",
+        Some("https://mp4ra.org/registered-types/codecs")),
+    (MP4RA_SAMPLE_ENTRY_BOXES_20261227, Other("MP4RA"), Registry, "MP4RA Sample Entry Boxes", "2026-12-27", "Registered boxes in sample entries",
+        Some("https://mp4ra.org/registered-types/sample-entry-boxes")),
+    (MATROSKA_CODECS_22, Ietf, Draft, "draft-ietf-cellar-codec", "22", "Matroska Media Container Codec Specifications",
+        Some("https://www.ietf.org/archive/id/draft-ietf-cellar-codec-22.html")),
     (AV1_RTP, Aomedia, Specification, "RTP AV1", "1.0.0", "RTP Payload Format For AV1",
         Some("https://aomediacodec.github.io/av1-rtp-spec/v1.0.0.html")),
     (VP9, WebM, Draft, "VP9", "0.6", "VP9 Bitstream & Decoding Process Specification",

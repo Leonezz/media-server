@@ -26,10 +26,8 @@ use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use media_core::MediaFrame;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use tokio::sync::mpsc;
-use webrtc_proto::{
-    negotiate::WhipSimulcastLayerSpec, transport::detect_default_candidate_ips,
-    types::IceServerConfig,
-};
+use webrtc_proto::{negotiate::WhipSimulcastLayerSpec, types::IceServerConfig};
+use webrtc_transport::detect_default_candidate_ips;
 
 use crate::errors::WebRtcClientResult;
 use publication::Publication;
@@ -280,7 +278,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.run_session(
             url,
-            playback::new(sink, &self.config.session, self.config.want_video)?,
+            playback::new(
+                sink,
+                &self.config.session,
+                self.config.want_video,
+                &self.tap,
+            )?,
             control_rx,
         )
         .await
@@ -295,7 +298,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.run_session(
             url,
-            playback::new(sink, &self.config.session, self.config.want_video)?,
+            playback::new(
+                sink,
+                &self.config.session,
+                self.config.want_video,
+                &self.tap,
+            )?,
             control_rx,
         )
         .await
