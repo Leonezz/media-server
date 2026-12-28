@@ -245,7 +245,8 @@ impl Recovery {
         let first = &slices[0];
         let sampling = &plan.sampling;
         let shifts = sampling.shifts();
-        let require_tiles = sampling.per_cu() && au.config().picture().tile_count() > 1;
+        let require_tiles = sampling.per_cu()
+            && (au.config().picture().tile_count() > 1 || plan.filters == FilterPlan::Strips);
         // Native prediction (including optical flow) also consumes
         // each tile's terminating bin. If independent tile traversal
         // fits the same limits, map requests cannot select that reader.
@@ -548,8 +549,8 @@ impl Recovery {
                         .map_err(backend)?;
                 }
                 region::samples(rect, surface.chroma, work, &mut frame)?;
-                if matches!(plan.filters, FilterPlan::Columns(_)) {
-                    capture.filter_column(&walker, rect, work, &mut frame)?;
+                if matches!(plan.filters, FilterPlan::Columns(_) | FilterPlan::Strips) {
+                    capture.filter_region(&walker, rect, work, &mut frame, plan.filters)?;
                 }
                 if retain {
                     region::motion(rect, walker.motion_field_for_temporal(), &mut temporal)?;

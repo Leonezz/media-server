@@ -311,7 +311,12 @@ impl<'a> Sampler<'a> {
         if inter.merge_data.gpm_flag
             || inter.merge_data.merge_subblock_flag
             || inter.non_merge.inter_affine_flag
-            || inter.merge_data.ciip_flag
+            || (inter.merge_data.ciip_flag
+                && refs
+                    .lists
+                    .iter()
+                    .flatten()
+                    .any(|r| r.active && r.scale.is_none_or(|s| s.constraints_active)))
         {
             return Err(DecodeError::Unsupported(
                 "RPR subblock, geometric or combined prediction",

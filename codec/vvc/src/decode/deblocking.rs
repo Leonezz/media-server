@@ -114,12 +114,13 @@ pub(super) enum FilterPlan {
     // list. The picture-wide filter and temporal export need both.
     Rebind([usize; 2]),
     Separate,
+    Strips,
     Columns(ColumnLimits),
 }
 
 impl FilterPlan {
     pub(super) fn separate(self) -> bool {
-        matches!(self, Self::Separate | Self::Columns(_))
+        matches!(self, Self::Separate | Self::Strips | Self::Columns(_))
     }
 }
 
@@ -413,6 +414,74 @@ pub(super) fn within_intra_column_work_limit(
         && (2..=MAX_PASSES).contains(&columns)
 }
 
+// §§6.5.1, 8.8.3, 8.8.4. A single tile can be split into
+// full-width CTU strips. Each strip has its own entropy context, but
+// vertical deblocking must precede the Q-side horizontal seam and SAO
+// classification must see the fully deblocked picture.
+fn supports_strips<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) -> bool {
+    let cfg = au.config();
+    let seq = cfg.sequence();
+    let Some(grid) = &cfg.picture().grid else {
+        return false;
+    };
+    let slices = au.slices();
+    let kind = slices[0].slice_type();
+    let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
+    let (width, height) = cfg.reference_geometry().coded_size();
+    if cfg.picture().tile_count() != 1
+        || !super::native_row_tools(cfg)
+        || !super::supports_local_filters(au)
+        || super::tiled_transforms(cfg)
+        || ctu > 64
+        || seq.sps_act_enabled_flag == Some(true)
+        || !matches!(
+            seq.prefix.sps_chroma_format_idc,
+            VvcChromaFormat::Monochrome | VvcChromaFormat::Yuv420
+        )
+        || (kind != VvcSliceType::I
+            && (!super::native_motion_tools(au) || !super::bdof_and_dmvr_disabled(au)))
+        || grid.rectangular_slices().len() != slices.len()
+    {
+        return false;
+    }
+    let mut top = 0;
+    for (i, ((sh, rect), refs)) in slices
+        .iter()
+        .zip(grid.rectangular_slices())
+        .zip(&batch.references)
+        .enumerate()
+    {
+        if sh.picture_address() != i as u32
+            || rect.top_in_ctus != top
+            || sh.slice_type() != kind
+            || super::slice_lmcs(au, sh)
+            || sh.collocated_reference(au.picture_header()).is_some()
+            || refs.collocated.is_some()
+        {
+            return false;
+        }
+        top += rect.height_in_ctus;
+        for (list, count) in refs.lists.iter().zip(sh.active_counts()) {
+            let Ok(active) = super::active_bindings(list, count) else {
+                return false;
+            };
+            if active.iter().any(|entry| {
+                !matches!(
+                    entry.source,
+                    crate::output::VvcReferenceSource::Picture { .. }
+                ) || entry.scale.is_none_or(|s| s.constraints_active)
+                    || super::short_term_poc(batch.poc, entry).is_err()
+            }) {
+                return false;
+            }
+        }
+    }
+    // At most one record per component per 4×4 cell plus the
+    // directional luma view. P-side records occupy the preceding strip.
+    top == height.div_ceil(ctu)
+        && u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) <= MAX_CUS as u64 / 3
+}
+
 pub(super) fn plan<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
@@ -475,7 +544,6 @@ pub(super) fn plan<S, T>(
     };
     if !walker
         || super::walker_sequence(au.config()).is_err()
-        || !independent(au)
         || first
             .sh_alf_enabled_flag
             .or(au.picture_header().ph_alf_enabled_flag)
@@ -489,7 +557,13 @@ pub(super) fn plan<S, T>(
     ) {
         return Err(DecodeError::Limit);
     }
-    Ok(FilterPlan::Separate)
+    if independent(au) {
+        Ok(FilterPlan::Separate)
+    } else if supports_strips(au, batch) {
+        Ok(FilterPlan::Strips)
+    } else {
+        Err(DecodeError::Unsupported(reason))
+    }
 }
 
 #[cfg(test)]

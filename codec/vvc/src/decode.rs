@@ -573,10 +573,13 @@ fn native_wavefront<S>(au: &CodedPicture<'_, S>) -> bool {
 }
 
 fn native_inter_tools<S>(au: &CodedPicture<'_, S>) -> bool {
+    native_motion_tools(au) && !au.config().sequence().sps_ciip_enabled_flag
+}
+
+fn native_motion_tools<S>(au: &CodedPicture<'_, S>) -> bool {
     let seq = au.config().sequence();
     inter_row_tools(au.config())
         && seq.sps_act_enabled_flag != Some(true)
-        && !seq.sps_ciip_enabled_flag
         && seq.sps_gpm_enabled_flag != Some(true)
         && wraparound_and_prof_disabled(au)
 }
@@ -777,6 +780,9 @@ impl DecodePath {
             // The sampler validates motion in full-picture coordinates.
             // Native references retain the walker's prediction samples.
             filters = plan;
+            sampling = Sampling::NativeSubsets;
+        } else if filters == FilterPlan::Strips {
+            check_buffers(au.config(), &[], filters)?;
             sampling = Sampling::NativeSubsets;
         } else if filters.separate() {
             check_buffers(au.config(), &[], filters)?;

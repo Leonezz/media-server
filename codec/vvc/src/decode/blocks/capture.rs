@@ -333,7 +333,6 @@ impl Capture {
             }),
         };
         let crossing = local && !deblocking::independent(au);
-        let sh = walker.slice_header();
         Ok(Self {
             map,
             dmvr: walker.sps().tool_flags.dmvr_enabled_flag
@@ -343,11 +342,11 @@ impl Capture {
             deblocking,
             inter_mts,
             large_intra,
-            crossing_sao: (crossing && (sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag))
+            crossing_sao: (crossing && au.slices().iter().any(|s| crate::decode::slice_sao(au, s)))
                 .then(|| {
                     SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y)
                 }),
-            edges: (crossing && deblocking::enabled(au, &au.slices()[0]))
+            edges: (crossing && au.slices().iter().any(|s| deblocking::enabled(au, s)))
                 .then(|| TileEdges::new(layout.pic_width_luma, layout.pic_height_luma)),
             subblocks: SubblockEdges::new(au, resampling && !local),
         })
@@ -643,17 +642,24 @@ impl Capture {
         Ok(())
     }
 
-    pub(in crate::decode) fn filter_column(
+    pub(in crate::decode) fn filter_region(
         &mut self,
         walker: &CtuWalker<'_, '_>,
         rect: Rect,
         scratch: &mut PictureBuffer,
         frame: &mut PictureBuffer,
+        plan: deblocking::FilterPlan,
     ) -> std::result::Result<(), DecodeError> {
-        self.edges
-            .as_mut()
-            .ok_or(DecodeError::InconsistentPicture)?
-            .filter_column(walker, rect, scratch, frame)
+        match (&mut self.edges, plan) {
+            (Some(edges), deblocking::FilterPlan::Columns(_)) => {
+                edges.filter_column(walker, rect, scratch, frame)
+            }
+            (Some(edges), deblocking::FilterPlan::Strips) => {
+                edges.filter_strip(walker, rect, frame)
+            }
+            (None, deblocking::FilterPlan::Strips) => Ok(()),
+            _ => Err(DecodeError::InconsistentPicture),
+        }
     }
 
     // A split grid has already used the original picture edges. Crossing
@@ -683,8 +689,10 @@ impl Capture {
                 frame,
                 sao,
                 &SaoConfig {
-                    luma_used: sh.sh_sao_luma_used_flag,
-                    chroma_used: sh.sh_sao_chroma_used_flag,
+                    // A disabled strip contributes NotApplied CTUs. The
+                    // last SH alone cannot suppress an earlier strip.
+                    luma_used: self.crossing_sao.is_some() || sh.sh_sao_luma_used_flag,
+                    chroma_used: self.crossing_sao.is_some() || sh.sh_sao_chroma_used_flag,
                     bit_depth: walker.sps().bit_depth_y(),
                     ctb_log2_size_y: walker.layout().ctb_log2_size_y,
                     chroma_format_idc: u32::from(walker.sps().sps_chroma_format_idc),

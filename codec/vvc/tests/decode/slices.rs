@@ -491,24 +491,16 @@ fn the_last_slice_does_not_redefine_earlier_reference_slots() {
     // An explicit bottom L0 = [0, 1] reverses the targets. The common
     // filter cannot resolve both slices with a single picture-wide RPL.
     let mut reversed = replace(&[0x51, 0xad, 0x54, 0x59, 0x65, 0xe0]);
-    let mut order = VvcOutputOrder::default();
-    let mut support = DecodeSupport::default();
-    let mut decoders = [Decoder::default(), Decoder::with_block_maps(256 * 1024)];
-    for (i, au) in assemble(&reversed).iter().enumerate() {
-        let batch = order.observe(au, ()).unwrap();
-        let unsupported = |e| matches!(e, DecodeError::Unsupported("per-slice reference lists"));
-        if i == 2 {
-            assert!(support.advance(au, &batch).is_err_and(unsupported));
-            for decoder in &mut decoders {
-                assert!(decoder.decode(au).is_err_and(unsupported));
-            }
-        } else {
-            support.advance(au, &batch).unwrap();
-            for decoder in &mut decoders {
-                decoder.decode(au).unwrap().unwrap();
-            }
-        }
-    }
+    // The two strips contribute resolved motion, including the
+    // original POC on each side of the shared edge.
+    verify(
+        &reversed,
+        false,
+        "a60a77ae0755c5160659a300f92c91d114fd43908097a7aa505cec11c65d4391",
+    );
+    let pictures = alongside(&reversed, 256 * 1024);
+    super::assert_motion(&pictures[2], (0, 0), 0, 1, [0, 0]);
+    super::assert_motion(&pictures[2], (0, 64), 0, 0, [0, 0]);
     // Disable cross-slice filtering. Both slices use slot zero, but
     // their actual reference pictures differ.
     reversed[129] &= 0x7f;
@@ -609,7 +601,7 @@ fn out_of_band_pps_uses_the_same_two_slice_layout_on_cold_replay() {
 }
 
 #[test]
-fn compare_effective_slice_filters_before_advertising_reconstruction() {
+fn reconstruct_crossing_strips_with_effective_slice_filters() {
     // In the bottom IDR slice omit the override of the identical
     // PPS [-2,0] offsets. VTM confirms the same pixels and all DPHs.
     let inherited = [&ROWS[..2286], &[0x43, 0x58], &ROWS[2290..]].concat();
@@ -624,37 +616,137 @@ fn compare_effective_slice_filters_before_advertising_reconstruction() {
     );
     verify(&inherited, true, ROWS_HASH);
 
-    // Changing the bottom beta to -3 makes the parameters incompatible
-    // with the backend's single picture-wide deblocking pass.
+    // VTM 24.0 re-decoded the following IDRs without suffix hashes.
+    // Only the bottom slice changes beta, including at the shared edge.
     let mut changed = ROWS[..4445].to_vec();
     changed[2287] ^= 1;
     let au = &assemble(&changed)[0];
     assert_eq!(au.slices()[1].controls.sh_luma_beta_offset_div2, Some(-3));
-    unsupported(au, "per-slice deblocking overrides");
+    check_strip(
+        au,
+        "8c393e4e0af67289db48d55faf0ba85eea570433cafced216495480c2a66072b",
+    );
+
+    // §8.8.3.1. The slice containing Q governs the seam. Disabling
+    // the upper slice must not disable the first edge in the lower one.
+    for (index, at, address, expected) in [
+        (
+            0,
+            150,
+            0x03,
+            "7fae238695367841fef98c78d42e63f50e9c637219b6b59459f7d7ba3e097866",
+        ),
+        (
+            1,
+            2286,
+            0x43,
+            "693f45d75d3d9e35a7433fe4ce01a50898331032695666292d2d80fc98bf3d3c",
+        ),
+    ] {
+        let stream = [&ROWS[..at], &[address, 0x7c], &ROWS[at + 4..4445]].concat();
+        let au = &assemble(&stream)[0];
+        assert_eq!(
+            au.slices()[index]
+                .controls
+                .sh_deblocking_filter_disabled_flag,
+            Some(true)
+        );
+        check_strip(au, expected);
+    }
 
     // The VTM-decoded IDR combines the SAO=1 upper slice and the
     // original lower slice with both SAO flags set to zero.
     let sao = &assemble(include_bytes!("../vtm-sao-mixed.vvc"))[0];
     assert_eq!(sao.slices()[0].controls.sh_sao_luma_used_flag, Some(true));
     assert_eq!(sao.slices()[1].controls.sh_sao_luma_used_flag, Some(false));
-    unsupported(sao, "per-slice loop-filter parameters");
+    check_strip(
+        sao,
+        "80cc76544da47786b712fab63220acc0fcc8a49d9c6a02f361b0ea7ec98b0951",
+    );
+
+    // Swap the two equal-height strips and flip sh_slice_address. The
+    // first slice no longer uses SAO, but the second still needs it.
+    let input = include_bytes!("../vtm-sao-mixed.vvc");
+    let (prefix, lower) = (145, 2291);
+    let mut reversed = [&input[..prefix], &input[lower..], &input[prefix..lower]].concat();
+    for start in [prefix, prefix + input.len() - lower] {
+        reversed[start + 5] ^= 0x40;
+    }
+    let bottom = &assemble(&reversed)[0];
+    assert_eq!(
+        bottom.slices()[0].controls.sh_sao_luma_used_flag,
+        Some(false)
+    );
+    assert_eq!(
+        bottom.slices()[1].controls.sh_sao_luma_used_flag,
+        Some(true)
+    );
+    check_strip(
+        bottom,
+        "014a52773895127e1159a3a5deb61e4b4848288d1251646091aedae21a49a459",
+    );
 }
 
-fn unsupported(au: &VvcAccessUnit, reason: &str) {
+#[test]
+fn per_slice_offsets_preserve_wpp_and_combined_inter_intra_edges() {
+    // VTM 24.0 encoder_lowdelay_P_vtm.cfg, 184x320 moving disc over
+    // gradients, 8 -> 10 bits, QP 30, CTU 64. Split one tile into
+    // 1/1/2/1 rows, WPP without entry offsets, SAO, dual intra tree.
+    // Set all three SH beta offsets to -3 on strip 1 and remove DPH.
+    // The P picture has a 16x4 CIIP leaf at (64,124) just above strip 2.
+    let stream = include_bytes!("../vtm-strip-wpp.vvc");
+    let units = assemble(stream);
+    assert_eq!(units.len(), 2);
+    let mut support = DecodeSupport::default();
+    let mut order = VvcOutputOrder::default();
+    let mut zero = Decoder::with_block_maps(0);
+    let pictures = alongside(stream, 256 * 1024);
+    // SHA-256 of each visible yuv420p10le picture from VTM DecoderApp.
+    for ((au, picture), expected) in units.iter().zip(pictures).zip([
+        "f184bc8bac1f83dd71c921aea32570066594fa36663c3c06f288c152d9adf3f4",
+        "e0452c6df738f27f8c86d84ee030fe4df3ec80d43e47119e932caffd437d259b",
+    ]) {
+        assert!(
+            au.config()
+                .sequence()
+                .prefix
+                .sample_format
+                .unwrap()
+                .sps_entropy_coding_sync_enabled_flag
+        );
+        assert_eq!(au.slices().len(), 4);
+        for (slice, beta) in au.slices().iter().zip([-2, -3, -2, -2]) {
+            let controls = &slice.controls;
+            assert_eq!(controls.sh_luma_beta_offset_div2, Some(beta));
+            assert_eq!(controls.sh_cb_beta_offset_div2, Some(beta));
+            assert_eq!(controls.sh_cr_beta_offset_div2, Some(beta));
+        }
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .unwrap();
+        assert!(picture.block_map().is_ok());
+        assert_eq!(super::native_sha256(&picture), expected);
+        let other = zero.decode(au).unwrap().unwrap();
+        assert_eq!(other.block_map(), Err(BlockMapError::BudgetExceeded));
+        assert_eq!(super::native_sha256(&other), expected);
+    }
+}
+
+fn check_strip(au: &VvcAccessUnit, expected: &str) {
     let batch = VvcOutputOrder::default().observe(au, ()).unwrap();
-    let matches = |e| matches!(e, DecodeError::Unsupported(message) if message == reason);
-    assert!(
-        DecodeSupport::default()
-            .advance(au, &batch)
-            .is_err_and(matches)
-    );
-    for mut decoder in [Decoder::default(), Decoder::with_block_maps(256 * 1024)] {
-        assert!(decoder.decode(au).is_err_and(matches));
+    DecodeSupport::default().advance(au, &batch).unwrap();
+    for mut decoder in [
+        Decoder::default(),
+        Decoder::with_block_maps(0),
+        Decoder::with_block_maps(256 * 1024),
+    ] {
+        let picture = decoder.decode(au).unwrap().unwrap();
+        assert_eq!(super::native_sha256(&picture), expected);
     }
 }
 
 #[test]
-fn only_decoded_slices_require_a_common_filter_pass() {
+fn warm_leading_pictures_filter_each_strip_and_cold_cra_skips_them() {
     // VTM 24.0 encoder_randomaccess_vtm_gop16.cfg, IntraPeriod=16,
     // ROWS geometry, same three synthetic inputs repeated six times.
     // POC 8 has only one override. POC 4 has two overrides of different
@@ -682,27 +774,30 @@ fn only_decoded_slices_require_a_common_filter_pass() {
     let decoders = || [Decoder::default(), Decoder::with_block_maps(256 * 1024)];
     let mut order = VvcOutputOrder::default();
     let mut support = DecodeSupport::default();
-    let mut warm = decoders();
-    for (i, au) in full.iter().take(3).enumerate() {
+    for au in &full {
         let batch = order.observe(au, ()).unwrap();
         assert!(!batch.skipped_rasl);
-        let unsupported = |e| {
-            matches!(
-                e,
-                DecodeError::Unsupported("per-slice deblocking overrides")
-            )
-        };
-        if i == 2 {
-            assert!(support.advance(au, &batch).is_err_and(unsupported));
-            for decoder in &mut warm {
-                assert!(decoder.decode(au).is_err_and(unsupported));
-            }
-        } else {
-            support.advance(au, &batch).unwrap();
-            for decoder in &mut warm {
-                decoder.decode(au).unwrap().unwrap();
+        support.advance(au, &batch).unwrap();
+    }
+    for mut decoder in decoders() {
+        let mut pictures = full
+            .iter()
+            .map(|au| decoder.decode(au).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        pictures.sort_by_key(|p| p.poc());
+        let mut sum = Sha256::new();
+        for (poc, picture) in pictures.iter().enumerate() {
+            assert_eq!(picture.poc(), poc as i32);
+            for channel in 0..3 {
+                for &sample in picture.rows(channel).flatten() {
+                    sum.update(sample.to_le_bytes());
+                }
             }
         }
+        assert_eq!(
+            format!("{:x}", sum.finalize()),
+            "cbbb09ddcb6093b70ee13c06ff74c0cbb873a6c666c31a067cdbcc3a3c76e27d"
+        );
     }
     let mut order = VvcOutputOrder::default();
     let mut support = DecodeSupport::default();
@@ -732,5 +827,18 @@ fn only_decoded_slices_require_a_common_filter_pass() {
                 assert_eq!(super::native_sha256(&picture), expected);
             }
         }
+    }
+}
+
+fn unsupported(au: &VvcAccessUnit, reason: &str) {
+    let batch = VvcOutputOrder::default().observe(au, ()).unwrap();
+    let matches = |e| matches!(e, DecodeError::Unsupported(message) if message == reason);
+    assert!(
+        DecodeSupport::default()
+            .advance(au, &batch)
+            .is_err_and(matches)
+    );
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(256 * 1024)] {
+        assert!(decoder.decode(au).is_err_and(matches));
     }
 }

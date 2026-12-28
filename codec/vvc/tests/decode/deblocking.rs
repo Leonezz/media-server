@@ -203,7 +203,7 @@ fn inferred_filter_switches_never_consume_wire_bits() {
 }
 
 #[test]
-fn incompatible_slice_overrides_fail_before_cabac_in_both_paths() {
+fn supported_slice_overrides_still_require_complete_cabac_in_both_paths() {
     // Two CTU rows split into two slices of one tile. The second
     // either leaves the filter disabled or signals a different beta.
     // Header-only VTM variants with intentionally short coded payloads.
@@ -224,19 +224,19 @@ fn incompatible_slice_overrides_fail_before_cabac_in_both_paths() {
         assert_eq!(units[0].slices().len(), 2);
         let au = &units[0];
         let batch = VvcOutputOrder::default().observe(au, ()).unwrap();
-        let unsupported = |e| {
-            matches!(
-                e,
-                DecodeError::Unsupported("per-slice deblocking overrides")
-            )
-        };
-        assert!(
-            DecodeSupport::default()
-                .advance(au, &batch)
-                .is_err_and(unsupported)
-        );
+        DecodeSupport::default().advance(au, &batch).unwrap();
         for mut decoder in [Decoder::default(), Decoder::with_block_maps(256 * 1024)] {
-            assert!(decoder.decode(au).is_err_and(unsupported));
+            let Err(DecodeError::Backend(error)) = decoder.decode(au) else {
+                panic!("expected truncated slice data");
+            };
+            assert_eq!(
+                error.to_string(),
+                "VVC slice 0, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0"
+            );
+            assert!(matches!(
+                error.source().unwrap().downcast_ref::<DecodeError>(),
+                Some(DecodeError::Backend(_))
+            ));
         }
     }
 }

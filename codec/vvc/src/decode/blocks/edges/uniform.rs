@@ -3,6 +3,7 @@
 //! uniform motion on the 4×4 grid. Filter the assembled picture or
 //! its complete adjacent columns in the same directional order.
 mod columns;
+mod strips;
 use oxideav_h266::{
     coding_tree::TreeType,
     ctu::CtuWalker,
@@ -248,7 +249,7 @@ pub(super) fn record(cu: &LeafCuInfo, qp_y: i32, qp_c: [i32; 3], layout: Layout)
         bdpcm_luma: cu.intra_bdpcm_luma,
         bdpcm_chroma: cu.intra_bdpcm_chroma,
         plt: false,
-        ciip: false,
+        ciip: cu.inter.merge_data.ciip_flag,
         ibc: false,
         num_sb: None,
         tu64,
