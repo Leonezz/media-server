@@ -141,6 +141,42 @@ fn a_renumbered_stream_keeps_its_pixels_and_original_declarations() {
 }
 
 #[test]
+fn a_bridge_after_an_msdo_swap_reads_the_logical_streams_slot() {
+    // §§7.3.2, 7.4.6. Replace the first P after the exchange with a
+    // 64×48 bridge of slot 0, followed by a SEF. AVM 1.0.0 with
+    // --num-streams=2 shows stream 1 as 191, never stream 0's 16.
+    let s = include_bytes!("../data/avm-x-swap.obu");
+    let data = [
+        &s[..96],
+        &s[119..176],
+        &[0x04, 0x4c, 0x83, 0xf5, 0xf0, 0x03, 0x30, 0xc0, 0x0c],
+    ]
+    .concat();
+    let units = assemble(&data, &[(0, data.len())]);
+    let src = &units[0].frames()[1];
+    let bridge = &units[2].frames()[0];
+    assert_eq!((src.stream_id(), src.header().xlayer_id()), (1, 1));
+    assert_eq!((bridge.stream_id(), bridge.header().xlayer_id()), (1, 0));
+    assert_eq!(bridge.info().bridge_frame_ref_idx, Some(0));
+    assert_eq!(units[2].frames()[1].info().frame_to_show_map_idx, Some(0));
+    for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+        let mut decoder = Decoder::new(mode);
+        for (tu, unit) in units.iter().enumerate() {
+            for i in 0..unit.frames().len() {
+                let picture = decoder.decode_frame(unit, i).unwrap();
+                match (tu, i) {
+                    (2, 0) => {
+                        assert_eq!(grain::visible_bytes(&picture.unwrap()), vec![191; 64 * 48])
+                    }
+                    (2, 1) => assert!(picture.is_none()),
+                    _ => assert!(picture.is_some()),
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn repeated_declarations_use_the_stream_identity_and_keep_their_new_offsets() {
     use codec_av2::{assembly::Av2AssemblyError, errors::Av2CodecError};
     let data = include_bytes!("../data/avm-x-swap.obu");

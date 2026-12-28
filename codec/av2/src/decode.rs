@@ -822,7 +822,14 @@ impl LayerDecoder {
                 .ok_or(DecodeError::MissingReference)?;
             return self
                 .bridges
-                .reconstruct(decoder, frame, slot, output_mode, motion)
+                .reconstruct(
+                    decoder,
+                    frame,
+                    slot,
+                    starts_stream(unit, index),
+                    output_mode,
+                    motion,
+                )
                 .map(Some);
         }
         let data = annex_b(unit, index, frame, adjustments)?;

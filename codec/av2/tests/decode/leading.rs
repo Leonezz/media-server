@@ -135,6 +135,56 @@ fn an_open_key_keeps_a_bridge_for_leading_redisplay_and_tip() {
     }
 }
 
+// §§5.18.2, 7.4.4. A bridge refreshes slot 7 in the open-key TU
+// or starts the first regular TU itself. A later regular frame and
+// another bridge must see the surviving slot in either case.
+fn bridge_at_open_key_boundary(first: bool) -> Vec<u8> {
+    let s = EXTRA_BRIDGE;
+    let mut data = if first {
+        [&s[..206], &[1, 8], &s[66..71], &[3, 0x30, 0xf8, 0x4c]].concat()
+    } else {
+        [&s[..195], &s[66..71], &s[195..206]].concat()
+    };
+    data.extend_from_slice(&s[342..367]);
+    data.extend_from_slice(&[1, 8, 4, 0x4c, 0xf3, 0xef, 0xc0, 3, 0x30, 0xf8, 0x64]);
+    data
+}
+
+#[test]
+fn a_regular_bridge_refresh_survives_the_open_key_boundary() {
+    for (first, expected) in [
+        (
+            false,
+            "86ac227d10649320fa82a564655fd44431eb0882fe3fe0bf4edd03da1b959c1b",
+        ),
+        (
+            true,
+            "6a55fa31dfbcc8fe8c384c51eb63edf804f855075306ece5755fcf8903aa0e71",
+        ),
+    ] {
+        let data = bridge_at_open_key_boundary(first);
+        let stream = assemble(&data, &[(0, data.len())]);
+        let update = &stream[if first { 2 } else { 1 }].frames()[usize::from(!first)];
+        assert_eq!(update.info().bridge_frame_ref_idx, Some(0));
+        assert_eq!(update.info().refresh_mask(), Some(1 << 7));
+        assert_eq!(
+            stream.last().unwrap().frames()[0]
+                .info()
+                .bridge_frame_ref_idx,
+            Some(7)
+        );
+        // No external Picture holds the underlying slot alive.
+        let mut decoder = Decoder::default();
+        for unit in &stream {
+            for i in 0..unit.frames().len() {
+                decoder.decode_frame(unit, i).unwrap();
+            }
+        }
+        let (_, bytes) = mlayer::rendered(&stream, OutputMode::Display);
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected);
+    }
+}
+
 #[test]
 #[ignore = "requires AVM 1.0.0 avmdec on PATH"]
 fn leading_tip_and_redisplays_match_avm() {
@@ -142,6 +192,8 @@ fn leading_tip_and_redisplays_match_avm() {
         LEADING,
         EXTRA_BRIDGE,
         &leading_bridge_tip(),
+        &bridge_at_open_key_boundary(false),
+        &bridge_at_open_key_boundary(true),
         TEMPORAL,
         EMBEDDED,
     ] {

@@ -123,6 +123,7 @@ impl References {
         decoder: &mut rav2d::Decoder,
         frame: &Av2CodedFrame,
         slot: u8,
+        first_in_tu: bool,
         mode: OutputMode,
         motion: Option<super::global_motion::Prepared<'_>>,
     ) -> Result<Picture, DecodeError> {
@@ -142,6 +143,9 @@ impl References {
         let crop = config
             .visible_rect(size.0, size.1)
             .map_err(|_| DecodeError::InconsistentPicture)?;
+        // §§7.3.2, 7.4.6. Both slot tables belong to this logical stream.
+        // The backend verifies the exact producer by identity, even if
+        // an intervening MSDO reassigned its original extended-layer ID.
         let original = self.slots[usize::from(slot)]
             .as_ref()
             .and_then(|s| s.producer.upgrade())
@@ -149,15 +153,15 @@ impl References {
         if frame.display_size() != Some((crop.2, crop.3))
             || (original.width as u32, original.height as u32) != source.size
             || Some(original.display_order_hint) != info.display_order_hint()
-            || original.xlayer_id != frame.header().xlayer_id()
             || mask == 0
             || transition.stored != mask
         {
             return Err(DecodeError::InconsistentPicture);
         }
 
-        let layers = (frame.header().tlayer_id(), frame.header().mlayer_id());
-        let raw = decoder.reconstruct_bridge(slot, &original, size, mask, layers)?;
+        let h = frame.header();
+        let layers = (h.tlayer_id(), h.mlayer_id(), h.xlayer_id());
+        let raw = decoder.reconstruct_bridge(slot, &original, size, mask, layers, first_in_tu)?;
         let header = raw
             .frame_hdr
             .as_ref()
@@ -173,7 +177,7 @@ impl References {
             || raw.p.bpc != i32::from(seq.prefix.bit_depth())
             || header.frame_offset != original.frame_offset
             || header.display_order_hint != original.display_order_hint
-            || (header.tlayer_id, header.mlayer_id) != layers
+            || (header.tlayer_id, header.mlayer_id, header.xlayer_id) != layers
             || header.n_ref_frames != 1
             || header.refidx[0] != slot as i8
             || header.refresh_frame_flags != mask
