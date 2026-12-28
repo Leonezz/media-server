@@ -3,6 +3,7 @@
 
 use oxideav_h266::{
     leaf_cu::{InterTu, IspSplitType, derive_tu_c_res_mode},
+    reconstruct::chroma_subsampling,
     residual::{
         decode_tb_coefficients_opts, decode_ts_tb_coefficients_range, read_cu_chroma_qp_offset,
         read_transform_skip_flag, read_tu_cb_coded_flag, read_tu_cr_coded_flag,
@@ -89,7 +90,6 @@ impl Reader<'_, '_> {
             if self.chroma.is_none()
                 || tools.palette
                 || tools.bdpcm
-                || tools.chroma_format_idc != 1
                 || tools.max_tb_size_y != 32
                 || w.max(h) > 64
             {
@@ -193,16 +193,19 @@ impl Reader<'_, '_> {
     ) -> Result<(bool, Vec<i32>)> {
         let arith = &mut self.arith;
         let ctx = &mut self.ctx.leaf.residual;
-        let (w, h) = (tile.w / 2, tile.h / 2);
+        // §7.3.11.10. Transform splits are in luma units. The
+        // transform-skip gate and residual dimensions use this plane.
+        let (sw, sh) = chroma_subsampling(tools.chroma_format_idc);
+        let (w, h) = (tile.w as usize / sw, tile.h as usize / sh);
         let skip = tools.transform_skip_enabled
-            && w.max(h) <= tools.max_ts_size
+            && w.max(h) <= tools.max_ts_size as usize
             && read_transform_skip_flag(arith, ctx, component).map_err(backend)?;
         let levels = if skip && !tools.ts_residual_coding_disabled {
             decode_ts_tb_coefficients_range(
                 arith,
                 ctx,
-                w as usize,
-                h as usize,
+                w,
+                h,
                 component,
                 tools.ts_residual_coding_rice_idx,
                 false,
@@ -210,16 +213,9 @@ impl Reader<'_, '_> {
             )
             .map_err(backend)?
         } else {
-            decode_tb_coefficients_opts(
-                arith,
-                ctx,
-                w as usize,
-                h as usize,
-                component,
-                tools.rc_opts,
-            )
-            .map_err(backend)?
-            .0
+            decode_tb_coefficients_opts(arith, ctx, w, h, component, tools.rc_opts)
+                .map_err(backend)?
+                .0
         };
         Ok((skip, levels))
     }

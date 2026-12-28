@@ -34,6 +34,8 @@ struct Cell {
     height: u32,
     depth: u32,
     skip: bool,
+    merge_subblock: bool,
+    inter_affine: bool,
     mode: IntraNeighbour,
     // Effective QpY − SliceQpY. Both are in −48..=63.
     qp_delta: i8,
@@ -89,6 +91,8 @@ impl Neighbours {
             height: cu.h,
             depth: cu.cqt_depth,
             skip: info.inter.cu_skip_flag,
+            merge_subblock: info.inter.merge_data.merge_subblock_flag,
+            inter_affine: info.inter.non_merge.inter_affine_flag,
             qp_delta: info.cu_qp_delta_val as i8,
             mode: IntraNeighbour {
                 intra_pred_mode_y: info.intra_pred_mode_y,
@@ -128,7 +132,12 @@ impl Neighbours {
             above_cu_skip: self.cells[pos - self.stride].skip,
             left_intra: left.and_then(|r| r.pred_mode) == Some(CuPredMode::Intra),
             above_intra: above.and_then(|r| r.pred_mode) == Some(CuPredMode::Intra),
-            ..CuNeighbourhood::default()
+            // §9.3.4.2.2, Table 133. Both flags contribute at the
+            // neighbours of the top-left sample, not the MPM endpoints.
+            left_merge_subblock: self.cells[pos - 1].merge_subblock,
+            above_merge_subblock: self.cells[pos - self.stride].merge_subblock,
+            left_inter_affine: self.cells[pos - 1].inter_affine,
+            above_inter_affine: self.cells[pos - self.stride].inter_affine,
         }
     }
 }
@@ -249,7 +258,8 @@ impl<'a, 's> Reader<'a, 's> {
                     sps,
                     layout.pic_width_luma,
                     layout.pic_height_luma,
-                ),
+                )
+                .with_chroma_format(tools.chroma_format_idc),
                 neighbours: Neighbours::new(layout.ctb_size_y, layout.pic_width_in_ctbs_y),
             }),
         })
@@ -456,21 +466,24 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     fn child_modes(&mut self, cu: Cu, split: Split, parent: Modes) -> Result<Modes> {
-        // §7.4.12.4. Monochrome infers ModeTypeCondition = 0
+        // §7.4.12.4. Monochrome and 4:4:4 infer ModeTypeCondition = 0
         // even for the smallest splits. There is no non_inter_flag
         // or deferred chroma subtree.
+        let format = self.tools.chroma_format_idc;
         if parent != Modes::All
-            || self.tools.chroma_format_idc == VvcChromaFormat::Monochrome as u32
+            || format == VvcChromaFormat::Monochrome as u32
+            || format == VvcChromaFormat::Yuv444 as u32
         {
             return Ok(parent);
         }
-        // ModeTypeCondition for single-tree 4:2:0.
+        // Only 4:2:0 also applies the two area-only tests for condition 2.
+        let yuv420 = format == VvcChromaFormat::Yuv420 as u32;
         let area = cu.w * cu.h;
         match split {
             Split::Qt | Split::Tt(_) if area == 64 => return Ok(Modes::Intra),
             Split::Bt(_) if area == 32 => return Ok(Modes::Intra),
-            Split::Bt(v) if area == 64 || v && cu.w == 8 => (),
-            Split::Tt(v) if area == 128 || v && cu.w == 16 => (),
+            Split::Bt(v) if (yuv420 && area == 64) || (v && cu.w == 8) => (),
+            Split::Tt(v) if (yuv420 && area == 128) || (v && cu.w == 16) => (),
             _ => return Ok(Modes::All),
         }
         // For these splits an I slice infers MODE_TYPE_INTRA (condition 1).

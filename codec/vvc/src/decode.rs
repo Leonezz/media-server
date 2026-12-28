@@ -487,8 +487,7 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
 }
 
 fn native_row_layout(config: &VvcConfig) -> bool {
-    config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        && native_row_tools(config)
+    native_row_tools(config) && config.sequence().sps_act_enabled_flag != Some(true)
 }
 
 fn native_row_tools(config: &VvcConfig) -> bool {
@@ -546,12 +545,12 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
     let multirow = multirow_syntax(au, slice);
     let tiled = tiled_transforms(config);
     config.picture().tile_count() == 1
-        && (intra_row_sequence(config) || ((intra || !wpp) && subset_layout(config)))
-        && (intra
-            || ((!wpp || (tiled && !multirow))
-                && inter_row_tools(config)
-                && walker_sequence(config).is_ok()))
-        && (tiled || slice_alf(au, slice) || multirow)
+        && (native_row_layout(config) || ((intra || !wpp) && subset_layout(config)))
+        && (intra || ((!wpp || (tiled && !multirow)) && walker_sequence(config).is_ok()))
+        && (tiled
+            || slice_alf(au, slice)
+            || multirow
+            || (intra && seq.sps_qtbtt_dual_tree_intra_flag == Some(true)))
 }
 
 // At native resolution the sampler verifies the §6.4.4 prediction

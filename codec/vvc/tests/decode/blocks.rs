@@ -2405,6 +2405,80 @@ fn explicit_entries() -> Vec<u8> {
     .concat()
 }
 
+// VTM 24.0, ENABLE_HIGH_BITDEPTH, 24 Hz, decoded-picture MD5.
+// Reference digests cover visible Y, Cb, Cr as little-endian u16 in
+// DecoderApp output order. The low-delay GOP has no reordered pictures.
+// 400: 136x104 moving texture, ALF. 420: 104x88 low-delay B, MaxTb32.
+// 422/444: smooth 32-sample steps, QP 32, transform skip off, MaxTb32.
+// Their split chroma TBs are 16x32 and 32x32 respectively. The 444
+// picture includes a WPP restart and a partial right and bottom CTU.
+#[test]
+fn native_rows_use_the_actual_chroma_grid_and_inter_neighbours() {
+    use codec_vvc::VvcChromaFormat::*;
+    for (stream, format, depth, hashes) in [
+        (
+            include_bytes!("../vtm-rows-gray-12.vvc").as_slice(),
+            Monochrome,
+            12,
+            &[
+                "791c9456fb22f6661b0d5eb4304761917779fc89193783c54e226b74cc127e99",
+                "950851c50f03fcb0a9d48664ef0b9e32046f69acd53e429972b26631220ed12c",
+                "ced190a3ce6279c622f6504953c88ea2365d710369c91f2cc45d9fa43273b563",
+                "9388158a5422348598f805852cc85ee5c503f68b8a6555ed081482b7c7c8eea0",
+            ][..],
+        ),
+        (
+            include_bytes!("../vtm-rows-affine-32.vvc").as_slice(),
+            Yuv420,
+            10,
+            &[
+                "db44235c6d9c2c1ef53272a738c8206393ea5be9ca9f91782f599d3098ddeb4b",
+                "cc10a8e08d6ca8d2f20014a6dd91e310d7013e2a9100e7d059f3b458279d6840",
+                "8885e5bbc133c840568a898913aaed093c3c721f467e3c4d36750e7ad7b6d4e6",
+                "c7f3a26e6886224c43e53c02e97035d7885dfea3b96c26df369b226502acbf28",
+            ][..],
+        ),
+        (
+            include_bytes!("../vtm-rows-422-32.vvc").as_slice(),
+            Yuv422,
+            12,
+            &[
+                "2f03f10f802ebe58f7a5ca906d93ce609db7af755805ad9544c8d8f17f580dff",
+                "d0af534add0d6cc9971547f8f8a0639ef76328012cdf7b755b27551d1af43ff9",
+            ][..],
+        ),
+        (
+            include_bytes!("../vtm-rows-444-wpp.vvc").as_slice(),
+            Yuv444,
+            10,
+            &["4b774f8a58dea5b5d30c563c9a5e8935c8165d4efe87a77ab198c89c8f6d0407"][..],
+        ),
+    ] {
+        let pictures = alongside(stream, BUDGET);
+        let bare = without_suffix_sei_from(stream, 0);
+        assert_eq!(pictures.len(), hashes.len());
+        assert_eq!(bare.len(), pictures.len());
+        let mut decoder = Decoder::with_block_maps(0);
+        for ((pic, hash), au) in pictures.iter().zip(hashes).zip(&bare) {
+            assert_eq!(pic.chroma_format(), format);
+            assert_eq!(pic.bit_depth(), depth);
+            assert_eq!(native_sha256(pic), *hash);
+            assert!(!pic.block_map().unwrap().units().is_empty());
+            assert_eq!(
+                pic.hash_checks().collect::<Vec<_>>(),
+                [HashCheck::Compared {
+                    method: HashMethod::Md5,
+                    y: true,
+                    chroma: (format != Monochrome).then_some([true, true]),
+                }]
+            );
+            let unverified = decoder.decode(au).unwrap().unwrap();
+            assert!(unverified.hash_checks().next().is_none());
+            assert_eq!(native_sha256(&unverified), *hash);
+        }
+    }
+}
+
 #[test]
 fn cabac_rows_preserve_local_dual_trees_and_merge_sao_before_reference_reuse() {
     const SAO_TRACE: &str = "0d189be03721e5c11b324c22c00cc7e2ec129efae5c16fa41bebee695d9850cf";

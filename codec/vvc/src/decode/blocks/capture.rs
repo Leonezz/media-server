@@ -227,18 +227,24 @@ struct IntraColumn<'a> {
 }
 
 impl<'a> IntraColumn<'a> {
-    fn clip(frame: &'a mut PictureBuffer, right: u32) -> std::result::Result<Self, DecodeError> {
+    fn clip(
+        frame: &'a mut PictureBuffer,
+        right: u32,
+        sub_width: usize,
+    ) -> std::result::Result<Self, DecodeError> {
         let right = right as usize;
         let widths = [frame.luma.width, frame.cb.width, frame.cr.width];
-        // The row reader admits only 4:2:0. A WPP edge has a next CTU.
+        // Use the allocation geometry of the native planes, including
+        // the placeholder chroma planes of a monochrome buffer.
         if right == 0
-            || !right.is_multiple_of(2)
+            || !right.is_multiple_of(sub_width)
             || right >= widths[0]
-            || widths[1..] != [widths[0] / 2; 2]
+            || widths[1..] != [widths[0] / sub_width; 2]
         {
             return Err(DecodeError::InconsistentPicture);
         }
-        [frame.luma.width, frame.cb.width, frame.cr.width] = [right, right / 2, right / 2];
+        [frame.luma.width, frame.cb.width, frame.cr.width] =
+            [right, right / sub_width, right / sub_width];
         Ok(Self { frame, widths })
     }
 }
@@ -520,7 +526,7 @@ impl Capture {
                         if wpp_edge && info.pred_mode == CuPredMode::Intra {
                             let right = placement.map_or(0, |(_, tile)| tile.x)
                                 + (ctu.x_ctb + 1) * layout.ctb_size_y;
-                            let view = IntraColumn::clip(frame, right)?;
+                            let view = IntraColumn::clip(frame, right, sw)?;
                             reconstruct(info, view.frame)?;
                         } else {
                             reconstruct(info, frame)?;
@@ -977,7 +983,7 @@ mod tests {
         frame.cb.set(63, 31, 8).unwrap();
         frame.cr.set(63, 31, 9).unwrap();
         let rejected = |frame: &mut PictureBuffer| {
-            let view = IntraColumn::clip(frame, 128)?;
+            let view = IntraColumn::clip(frame, 128, 2)?;
             for (plane, x, y, value) in [
                 (&view.frame.luma, 127, 63, 7),
                 (&view.frame.cb, 63, 31, 8),
@@ -991,7 +997,7 @@ mod tests {
         assert!(matches!(rejected(&mut frame), Err(DecodeError::Limit)));
         for right in [0, 63, 160] {
             assert!(matches!(
-                IntraColumn::clip(&mut frame, right),
+                IntraColumn::clip(&mut frame, right, 2),
                 Err(DecodeError::InconsistentPicture)
             ));
         }
