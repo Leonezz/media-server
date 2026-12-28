@@ -202,6 +202,26 @@ impl Mp4Records {
         Some((config.as_ref(), audio_format.sample_rate.as_hz()))
     }
 
+    // File-only packets have an empty audible range on validation failure.
+    // Project the authored edit against the sample table independently.
+    // Do not publish a replacement for the unavailable decoder evidence.
+    pub(crate) fn declared_audio_samples(
+        &self,
+        id: FrameId,
+        output_rate: u32,
+    ) -> Option<Range<usize>> {
+        let sample = self.frames.get(&id)?;
+        let Configuration::FileAudio(_) = self.configs.get(&sample.config?)? else {
+            return None;
+        };
+        let clock = sample.clock()?;
+        if clock.duration == 0 || output_rate == 0 {
+            return None;
+        }
+        let edit = self.edits.get(&(sample.init, sample.source.track_id))?;
+        clip_samples(clock, output_rate, edit.audio_interval(output_rate))
+    }
+
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
         let indexed = sample.audible_samples.as_ref()?;

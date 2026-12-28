@@ -17,6 +17,7 @@ use yams_diagnostics::{
 
 use analyzer_playback::{AudioDecoder, DecodeError, DecodedAudioChunk, spectrum::SpectrumAnalyzer};
 
+const MICROS_PER_SECOND: u32 = 1_000_000;
 const FFT_SIZE: usize = 1024;
 const MAX_COLUMNS: usize = 2048;
 const MAX_WAVEFORM_BINS: usize = 8192;
@@ -153,49 +154,93 @@ fn check_cancelled(flag: &AtomicBool) -> Result<(), AudioContextError> {
 #[derive(Clone, Copy)]
 struct Stamp {
     id: FrameId,
-    us: i64,
+    pts_ns: i128,
     resolution_us: u64,
+}
+
+// Keep the signed absolute clock until the requested boundary. At 384 kHz
+// truncating PTS and the final block duration separately can lose a sample.
+fn nearest(value: i128, scale: i128) -> i64 {
+    let rounded = (value + value.signum() * (scale / 2)) / scale;
+    rounded.clamp(i64::MIN.into(), i64::MAX.into()) as i64
 }
 
 impl Stamp {
     fn new(session: &AnalysisSession, frame: &MediaFrame) -> Self {
-        let clock = session.frame_time(frame.id);
+        let pts_ns = session.frame_time(frame.id).map_or_else(
+            || i128::from(frame.pts_ms) * 1_000_000,
+            |t| {
+                t.checked_nanos()
+                    .unwrap_or_else(|| i128::from(t.micros()) * 1000)
+            },
+        );
         Self {
             id: frame.id,
-            us: clock.map_or_else(|| frame.pts_ms.saturating_mul(1000), |t| t.micros()),
+            pts_ns: pts_ns.clamp(i128::from(i64::MIN) * 1000, i128::from(i64::MAX) * 1000),
             resolution_us: session.timestamp_resolution_us(frame.id).unwrap_or(1000),
         }
     }
 
-    // Plan in the window's own clock. A declared AAC core rate can be
-    // half the decoded rate. Rounding an edit to that rate can turn the
-    // last audible sample into an empty priming packet.
-    fn audible_start(self, session: &AnalysisSession) -> Option<i64> {
-        const MICROS_PER_SECOND: u32 = 1_000_000;
-        let audible = session
-            .queries()
-            .container()
-            .and_then(|p| p.audible_samples(self.id, MICROS_PER_SECOND));
-        match audible {
-            Some(range) if range.is_empty() => {
-                let frame = session.frame(self.id)?;
-                (frame.is_corrupted || frame.is_error_propagated).then_some(self.us)
+    fn us(self) -> i64 {
+        (self.pts_ns / 1000) as i64
+    }
+
+    // An implicit AAC extension can double the core rate. Ask the container
+    // for time, not for sample indices rounded to the configured core rate.
+    fn presentation(self, session: &AnalysisSession) -> Option<Range<usize>> {
+        let container = session.queries().container()?;
+        let range = container.audible_samples(self.id, MICROS_PER_SECOND)?;
+        if range.is_empty() {
+            let frame = session.frame(self.id)?;
+            if frame.is_corrupted || frame.is_error_propagated {
+                // A decoder cannot establish any audible samples. Only an
+                // independent container edit can still bound the missing time.
+                return container.declared_audio_samples(self.id, MICROS_PER_SECOND);
             }
-            Some(range) => Some(self.us.saturating_add_unsigned(range.start as u64)),
-            None => Some(self.us),
+        }
+        Some(range)
+    }
+
+    fn audible_start(self, session: &AnalysisSession) -> Option<i64> {
+        match self.presentation(session) {
+            Some(range) if range.is_empty() => None,
+            Some(range) => Some(self.sample_time(range.start, MICROS_PER_SECOND)),
+            None => Some(self.us()),
         }
     }
 
+    fn gap_end(self, session: &AnalysisSession) -> Option<i64> {
+        if let Some(range) = self.presentation(session)
+            && range.end != usize::MAX
+        {
+            return Some(self.sample_time(range.end, MICROS_PER_SECOND));
+        }
+        session
+            .audio_duration_us(self.id)
+            .filter(|&us| us > 0)
+            .map(|us| self.us().saturating_add_unsigned(us))
+    }
+
     fn sample_time(self, sample: usize, rate: u32) -> i64 {
-        let offset = sample as u128 * 1_000_000 / u128::from(rate);
-        self.us
-            .saturating_add_unsigned(u64::try_from(offset).unwrap_or(u64::MAX))
+        if sample == 0 {
+            return self.us();
+        }
+        let rate = i128::from(rate);
+        nearest(
+            self.pts_ns * rate + sample as i128 * 1_000_000_000,
+            rate * 1000,
+        )
+    }
+
+    fn sample_offset(self, origin: i64, rate: u32) -> i64 {
+        let nanos = self.pts_ns - i128::from(origin) * 1000;
+        nearest(nanos * i128::from(rate), 1_000_000_000)
     }
 
     // A neighbouring timestamp may be quantized by one source tick.
     // Never bridge a longer clock hole or extrapolate packet duration.
     fn offset(self, origin: i64, rate: u32, written: usize, prior_length: usize) -> i64 {
-        let offset = sample_offset(self.us, origin, rate);
+        let offset = self.sample_offset(origin, rate);
         let packet_us = (prior_length as u64 * 1_000_000) / u64::from(rate);
         let tolerance = analyzer_playback::audio_clock_tolerance_us(self.resolution_us, packet_us);
         if written > 0 && offset.abs_diff(written as i64) <= u64::from(rate) * tolerance / 1_000_000
@@ -210,6 +255,49 @@ impl Stamp {
 enum Window {
     Centered(u32),
     Interval(Range<i64>),
+}
+
+fn audible_edge(
+    session: &AnalysisSession,
+    stamps: impl Iterator<Item = Stamp>,
+    cancelled: &AtomicBool,
+) -> Result<Option<(Stamp, i64)>, AudioContextError> {
+    for stamp in stamps {
+        check_cancelled(cancelled)?;
+        if let Some(start) = stamp.audible_start(session) {
+            return Ok(Some((stamp, start)));
+        }
+    }
+    Ok(None)
+}
+
+// A millisecond duration cannot distinguish a short or trimmed final
+// access unit. Probe only the last playable packet, on a fresh decoder.
+// The sequential pass still owns any failure, its cause and the skip count.
+fn last_sample_time(
+    cursor: &AudioCursor,
+    session: &AnalysisSession,
+    last: Stamp,
+    cancelled: &AtomicBool,
+) -> Result<Option<i64>, AudioContextError> {
+    check_cancelled(cancelled)?;
+    let chunk = match cursor.fresh().decode_request(
+        session,
+        last.id,
+        analyzer_playback::AudioPurpose::Pcm,
+        &mut || cancelled.load(Ordering::Relaxed),
+    ) {
+        Ok(chunk) if chunk.sample_rate > 0 && !chunk.layout.is_empty() => chunk,
+        Err(DecodeError::Cancelled) => return Err(AudioContextError::Cancelled),
+        _ => return Ok(None),
+    };
+    let samples = chunk.samples.len() / chunk.layout.len();
+    let end = session
+        .queries()
+        .container()
+        .and_then(|projection| projection.audible_samples(last.id, chunk.sample_rate))
+        .map_or(samples, |r| r.end.min(samples));
+    Ok(Some(last.sample_time(end, chunk.sample_rate)))
 }
 
 // Frame IDs, unlike PTS, are monotonic on a track. Stay on the selected side
@@ -237,10 +325,17 @@ fn window(
     }
     let center = Stamp::new(session, frame);
     let binding = session.sample_binding(frame);
-    let (width, earliest) = match &selection {
+    let (width, mut earliest) = match &selection {
         Window::Centered(seconds) if matches!(seconds, 1 | 5 | 10 | 30) => {
             let width = i64::from(*seconds) * 1_000_000;
-            (width, center.us.saturating_sub(width))
+            // A selected padding packet can be arbitrarily far past the
+            // last playable packet. Start the lookback at real media.
+            (
+                width,
+                center
+                    .audible_start(session)
+                    .map(|t| t.saturating_sub(width)),
+            )
         }
         Window::Centered(seconds) => return Err(AudioContextError::InvalidDuration(*seconds)),
         Window::Interval(range) => {
@@ -252,16 +347,16 @@ fn window(
             // Keep the bounded search around the selected packet. A long
             // access unit (e.g. FLAC) may itself cover the requested start.
             // Only the decoded samples can prove coverage of the interval.
-            let before = center.us < range.start.saturating_sub(1_000_000);
-            if center.us >= range.end
+            let before = center.us() < range.start.saturating_sub(1_000_000);
+            if center.us() >= range.end
                 || (before
                     && !session
                         .audio_duration_us(selected)
-                        .is_some_and(|duration| center.us.abs_diff(range.start) < duration))
+                        .is_some_and(|duration| center.us().abs_diff(range.start) < duration))
             {
                 return Err(AudioContextError::IncompleteInterval { frame: selected });
             }
-            (width, range.start)
+            (width, Some(range.start))
         }
     };
     let ids = session.track_frames(frame.track_id);
@@ -281,41 +376,43 @@ fn window(
         let stamp = Stamp::new(session, f);
         if f.codec != frame.codec
             || session.sample_binding(f) != binding
-            || stamp.us >= stamps.last().unwrap().us
+            || stamp.pts_ns >= stamps.last().unwrap().pts_ns
         {
             break;
         }
         // Take at most one packet straddling the left edge. A valid
         // packet can span more than a second at low sample rates.
-        let duration = session.audio_duration_us(id).unwrap_or(250_000);
-        if stamp.us < earliest && stamp.us.abs_diff(earliest) > duration {
-            break;
+        if let Some(edge) = earliest {
+            let duration = session.audio_duration_us(id).unwrap_or(250_000);
+            if stamp.us() < edge && stamp.us().abs_diff(edge) > duration {
+                break;
+            }
+        } else if let Some(t) = stamp.audible_start(session) {
+            earliest = Some(t.saturating_sub(width));
         }
         stamps.push(stamp);
-        if stamp.us <= earliest {
+        if earliest.is_some_and(|edge| stamp.us() <= edge) {
             break;
         }
     }
     stamps.reverse();
-    // Near the start or end of a recording, borrow time from the other side
-    // so a 5 s request still shows 5 s when the track is long enough.
-    let (mut start, left_edge) = match &selection {
+    // A fully trimmed packet warms the decoder, but does not locate either
+    // edge. A damaged packet still owns time even when its PCM is unavailable.
+    let centered = matches!(selection, Window::Centered(_));
+    let mut left_edge = None;
+    let mut start = match &selection {
         Window::Centered(_) => {
-            let anchor = center.audible_start(session).unwrap_or(center.us);
-            let mut left = stamps[0].us;
-            for &stamp in &stamps {
-                check_cancelled(cancelled)?;
-                if let Some(first) = stamp.audible_start(session) {
-                    left = first;
-                    break;
-                }
-            }
-            (anchor.saturating_sub(width / 2).max(left), Some(left))
+            left_edge = audible_edge(session, stamps.iter().copied(), cancelled)?.map(|(_, t)| t);
+            let anchor = center.audible_start(session).unwrap_or(center.us());
+            anchor
+                .saturating_sub(width / 2)
+                .max(left_edge.unwrap_or(center.us()))
         }
-        Window::Interval(range) => (range.start, None),
+        Window::Interval(range) => range.start,
     };
-    let limit = start.saturating_add(width);
+    let mut limit = start.saturating_add(width);
     let mut reached_limit = false;
+    let mut previous = center;
     for &id in ids.range(at + 1..).take(MAX_TRACK_ENTRIES) {
         check_cancelled(cancelled)?;
         let Some(f) = session.frame(id).filter(|f| f.kind == FrameKind::Audio) else {
@@ -324,11 +421,24 @@ fn window(
         let stamp = Stamp::new(session, f);
         if f.codec != frame.codec
             || session.sample_binding(f) != binding
-            || stamp.us <= stamps.last().unwrap().us
+            || stamp.pts_ns <= previous.pts_ns
         {
             break;
         }
-        if stamp.us >= limit {
+        previous = stamp;
+        if centered && (left_edge.is_none() || stamp.us() >= limit) {
+            match stamp.audible_start(session) {
+                None if stamp.us() >= limit => continue,
+                Some(first) if left_edge.is_none() => {
+                    // All earlier packets, including the selection, were priming.
+                    left_edge = Some(first);
+                    start = first;
+                    limit = start.saturating_add(width);
+                }
+                _ => {}
+            }
+        }
+        if stamp.us() >= limit {
             reached_limit = true;
             break;
         }
@@ -337,36 +447,26 @@ fn window(
     if !reached_limit
         && let Some(left) = left_edge
         && start > left
+        && let Some((last, anchor)) =
+            audible_edge(session, stamps.iter().rev().copied(), cancelled)?
     {
-        let last = stamps.last().unwrap();
-        // Indexed milliseconds cannot distinguish a 2.5 ms packet or the
-        // fractional end of an AAC block. Probe just the final packet. On
-        // failure keep the indexed bounds. The timeline decodes this packet
-        // in sequence and owns its failure and skip count.
-        check_cancelled(cancelled)?;
-        if let Ok(chunk) = cursor.fresh().decode_request(
-            session,
-            last.id,
-            analyzer_playback::AudioPurpose::Pcm,
-            &mut || cancelled.load(Ordering::Relaxed),
-        ) && chunk.sample_rate > 0
-        {
-            let samples = chunk
-                .samples
-                .len()
-                .checked_div(chunk.layout.len())
-                .unwrap_or(0);
-            let end = session
-                .queries()
-                .container()
-                .and_then(|projection| projection.audible_samples(last.id, chunk.sample_rate))
-                .map_or(samples, |r| r.end.min(samples));
-            let end = last.sample_time(end, chunk.sample_rate).min(limit);
-            start = end.saturating_sub(width).max(left);
+        start = match last_sample_time(cursor, session, last, cancelled)? {
+            Some(end) => end.min(limit).saturating_sub(width),
+            None => {
+                // A selection in padding must not jump past a damaged
+                // predecessor. Keep the same context as selecting that
+                // packet, borrowing further only up to its known extent.
+                let at = start.min(anchor.saturating_sub(width / 2));
+                last.gap_end(session)
+                    .map_or(at, |end| at.min(end.saturating_sub(width)))
+            }
         }
+        .max(left);
     }
     // Preserve a packet straddling the left edge for sample-accurate trimming.
-    let skip = stamps.partition_point(|s| s.us <= start).saturating_sub(1);
+    let skip = stamps
+        .partition_point(|s| s.us() <= start)
+        .saturating_sub(1);
     stamps.drain(..skip);
     Ok((stamps, start..start.saturating_add(width)))
 }
@@ -375,7 +475,7 @@ fn window(
 // accumulated clock drift even when 1024 samples do not fill whole milliseconds.
 fn sample_offset(us: i64, start_us: i64, rate: u32) -> i64 {
     let ticks = (i128::from(us) - i128::from(start_us)) * i128::from(rate);
-    ((ticks + ticks.signum() * 500_000) / 1_000_000) as i64
+    nearest(ticks, 1_000_000)
 }
 
 struct Timeline {
@@ -395,7 +495,7 @@ fn decode_window(
     mut replay: Option<&mut Replay>,
 ) -> Result<Timeline, AudioContextError> {
     let mut decoder = cursor;
-    let mut start_us = stamps[0].us.max(bounds.start);
+    let mut start_us = stamps[0].us().max(bounds.start);
     let mut spans: Vec<AudioSpan> = Vec::new();
     let mut pcm = DecodedAudioChunk {
         gaps: Vec::new(),
@@ -444,7 +544,9 @@ fn decode_window(
                 if let Some(log) = &mut replay {
                     log.record(stamp, Slot::Skipped);
                 }
-                last_gap = Some(stamp);
+                if stamp.audible_start(session).is_some() {
+                    last_gap = Some(stamp);
+                }
                 if failure.is_none() || stamp.id == selected {
                     failure = Some((stamp.id, err));
                 }
@@ -471,7 +573,7 @@ fn decode_window(
                 if stamp.id > selected {
                     break;
                 }
-                start_us = stamp.us.max(bounds.start);
+                start_us = stamp.us().max(bounds.start);
                 spans.clear();
                 if let Some(log) = &mut replay {
                     log.clear();
@@ -498,10 +600,15 @@ fn decode_window(
             if let Some(log) = &mut replay {
                 log.record(stamp, Slot::Priming);
             }
-            last_gap = None;
             continue;
         }
-        if audible.is_some() && pcm.samples.is_empty() && last_gap.is_none() {
+        // A PTS requested in microseconds can already select the first
+        // audible sample even if its exact clock rounds a microsecond later.
+        if audible.is_some()
+            && pcm.samples.is_empty()
+            && last_gap.is_none()
+            && stamp.sample_offset(start_us, rate) > -(first_sample as i64)
+        {
             let first_us = stamp.sample_time(first_sample, rate);
             start_us = first_us.max(start_us).min(bounds.end);
         }
@@ -513,8 +620,7 @@ fn decode_window(
             written,
             if last_gap.is_none() { last_length } else { 0 },
         );
-        last_gap = None;
-        last_length = length;
+
         let end = (offset + end_sample as i64).max(0) as usize;
         let end = end.min(max_samples);
         let mut start = (offset + first_sample as i64).max(0) as usize;
@@ -547,6 +653,10 @@ fn decode_window(
         if start >= end {
             continue;
         }
+        // Only an actual placement supersedes a pending tail gap. A
+        // clipped packet contributes neither coverage nor a new duration.
+        last_gap = None;
+        last_length = length;
         let first = (start as i64 - offset) as usize;
         pcm.samples.resize(pcm_len(stamp.id, end, stride)?, 0.);
         for run in measured_ranges(&chunk.gaps, first..first + (end - start)) {
@@ -571,14 +681,9 @@ fn decode_window(
     // When its duration is unknown, use the preceding block length only for
     // the display extent. No span is created for the missing PCM.
     if let Some(last) = last_gap {
-        let end = match session.audio_duration_us(last.id).filter(|&us| us > 0) {
-            Some(duration) => {
-                // Limit the gap by the requested window before converting to
-                // samples. The track clock may contain an oversized duration.
-                let end_us = last.us.saturating_add_unsigned(duration).min(bounds.end);
-                sample_offset(end_us, start_us, pcm.sample_rate)
-            }
-            None => (sample_offset(last.us, start_us, pcm.sample_rate) + last_length as i64)
+        let end = match last.gap_end(session) {
+            Some(end_us) => sample_offset(end_us.min(bounds.end), start_us, pcm.sample_rate),
+            None => (last.sample_offset(start_us, pcm.sample_rate) + last_length as i64)
                 .min(sample_offset(bounds.end, start_us, pcm.sample_rate)),
         };
         let len = pcm_len(last.id, end.max(0) as usize, pcm.layout.len())?;
@@ -831,6 +936,36 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_is_aligned_by_its_first_sample_instead_of_a_rounded_microsecond() {
+        let input = Bytes::from_static(include_bytes!("../../decode/tests/aac-eld-512.mp4"));
+        let session = analyzer_inputs::Inputs::from_bytes("edit.mp4", input, None).unwrap();
+        let frame = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap()
+            .id;
+        let read = |start| {
+            decode_audio_interval(
+                analyzer_decode::playback().audio(),
+                &session,
+                frame,
+                start..start + 1000,
+                &false.into(),
+            )
+        };
+        // 289 / 48000 seconds equals 6020.833... us. Either adjacent
+        // integer timestamp selects the same first sample.
+        let first = read(6020).unwrap();
+        assert_eq!(first.samples.len(), 48 * first.layout.len());
+        assert_eq!(read(6021).unwrap().samples, first.samples);
+        assert!(matches!(
+            read(6000),
+            Err(AudioContextError::IncompleteInterval { .. })
+        ));
+    }
+
+    #[test]
     fn fixed_interval_preserves_native_samples_and_rejects_uncovered_edges() {
         let session =
             analyzer_inputs::Inputs::from_bytes("long.aac", DEMO_AAC_ADTS.repeat(8).into(), None)
@@ -959,6 +1094,37 @@ mod tests {
         let after = analyze(&session, ids[3]);
         assert_eq!(after.spans.len(), 2);
         assert_eq!(after.span(ids[3]), Some(0..1024));
+    }
+
+    #[test]
+    fn packet_rounded_outside_the_right_edge_cannot_clear_an_earlier_gap() {
+        let mut session = analyzer_inputs::Inputs::from_bytes(
+            "short.aac",
+            Bytes::from_static(DEMO_AAC_ADTS),
+            None,
+        )
+        .unwrap();
+        session.frames[1].is_corrupted = true;
+        let stamps = [0, 1, 2].map(|i| Stamp::new(&session, &session.frames[i]));
+        // The third packet begins inside the window in PTS, but its
+        // first sample rounds to the exclusive endpoint.
+        let edge = stamps[2].us() + 1;
+        let timeline = decode_window(
+            analyzer_decode::playback().audio(),
+            &session,
+            stamps[1].id,
+            &stamps,
+            0..edge,
+            &false.into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(timeline.skipped, 1);
+        assert_eq!(
+            timeline.pcm.gaps.as_slice(),
+            std::slice::from_ref(&(1024..2048))
+        );
+        assert_eq!(timeline.spans.len(), 1);
     }
 
     #[test]
