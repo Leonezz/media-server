@@ -104,7 +104,70 @@ fn finish(channel: &mut ChannelEvidence, evidence: bool) -> Result<(), DecodeErr
     Ok(())
 }
 
+impl ChannelEvidence {
+    /// Keep channel selection in the codec. A coupled target sees the
+    /// common source and its own selector and gains, even in a shared CPE.
+    pub fn core_inputs(&self, coupling: &[CouplingEvidence]) -> super::CoreInputs {
+        let mut transform = Vec::with_capacity(3);
+        if !self.header_bits.is_empty() {
+            transform.push(self.header_bits.clone());
+        }
+        transform.push(self.bits.clone());
+        transform.extend(self.stereo_peer.clone());
+        let mut independent = Vec::new();
+        for cce in coupling {
+            let dst = if cce.point == CouplingPoint::TimeDomain {
+                &mut independent
+            } else if cce.source.bands.iter().any(|b| b.codebook != 0) {
+                &mut transform
+            } else {
+                continue;
+            };
+            let before = dst.len();
+            for target in &cce.targets {
+                if !target.channels.contains(&self.channel) {
+                    continue;
+                }
+                if dst.len() == before {
+                    dst.extend(cce.shared_inputs());
+                }
+                if !dst[before..].contains(&target.selection_bits) {
+                    dst.push(target.selection_bits.clone());
+                }
+                if !target.bits.is_empty() {
+                    dst.push(target.bits.clone());
+                }
+            }
+        }
+        super::CoreInputs {
+            transform,
+            independent,
+        }
+    }
+}
+
 impl CouplingEvidence {
+    /// Common CCE control and ICS ranges. The target selectors in the
+    /// middle of the header and trailing gain lists belong to each route.
+    pub fn shared_inputs(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let header = &self.source.header_bits;
+        let first = self
+            .targets
+            .first()
+            .map_or(header.end, |t| t.selection_bits.start);
+        let last = self
+            .targets
+            .last()
+            .map_or(header.end, |t| t.selection_bits.end);
+        [
+            header.start..first,
+            last..header.end,
+            self.source.bits.clone(),
+        ]
+        .into_iter()
+        .filter(|r| !r.is_empty())
+    }
+
     fn mix_spectra(&self, channels: &mut [ChannelEvidence]) {
         // The CCE's own band table determines which lines it contributes.
         // The target may use different groupings or have no coded bands.
@@ -189,10 +252,12 @@ fn stereo(left: &mut ChannelEvidence, right: &mut ChannelEvidence) {
         let mid = &mut left.spectrum[l.lines.clone()];
         let side = &mut right.spectrum[r.lines.clone()];
         if r.stereo == StereoBand::Intensity {
+            right.stereo_peer = Some(left.bits.clone());
             for (x, y) in mid.iter().zip(side) {
                 *y = *x * r.gain;
             }
         } else if r.ms_used && l.noise && r.noise {
+            right.stereo_peer = Some(left.bits.clone());
             l.stereo = StereoBand::CorrelatedNoise;
             r.stereo = StereoBand::CorrelatedNoise;
             let ratio = r.gain / l.gain;
@@ -200,6 +265,8 @@ fn stereo(left: &mut ChannelEvidence, right: &mut ChannelEvidence) {
                 *y = *x * ratio;
             }
         } else if r.ms_used && !l.noise && !r.noise {
+            left.stereo_peer = Some(right.bits.clone());
+            right.stereo_peer = Some(left.bits.clone());
             l.stereo = StereoBand::MidSide;
             r.stereo = StereoBand::MidSide;
             for (x, y) in mid.iter_mut().zip(side) {

@@ -2,12 +2,12 @@
 //! band index separate from the deinterleaved bin and the PCM sample index.
 use analyzer_playback::{
     AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioSeries, AudioSharing, AudioSynthesis,
-    ChannelLayout, Speaker,
+    AudioTerm, AudioWindow, AudioWindowKind, AudioWindowValues, ChannelLayout, Speaker,
 };
 use codec_aac::{
     decode::{
         AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
-        SbrHeaderSource, SpatialReconstruction, StereoBand, WindowSequence,
+        SbrHeaderSource, SpatialReconstruction, StereoBand, WindowInput, WindowSequence,
         spatial::{SmoothMode, SpatialFrame},
     },
     raw_data_block::{AacCoreConfig, MsMask, RawDataBlockPrefix},
@@ -155,7 +155,11 @@ pub(super) fn adts(
             region.samples.start += block.samples.start;
             region.samples.end += block.samples.start;
         }
+        for window in &mut part.windows {
+            window.first_sample += block.samples.start;
+        }
         if let Some(probe) = &mut probe {
+            probe.windows.extend(part.windows);
             probe.regions.extend(part.regions);
             probe.sources.extend(part.sources);
         } else {
@@ -175,25 +179,19 @@ fn element_name(kind: &str, tag: Option<u8>) -> String {
 }
 
 // Current-block coded inputs to each post-QMF output in speaker order.
-// Stereo reconstruction adds the peer stream below when a tool uses it.
+// The codec records the peer stream only when a stereo tool read it.
 // Only the contributing extension is included. Exclude ER fill and any
 // SBR belonging to an unrelated element.
 fn pcm_inputs(frame: &DecodedFrame) -> Vec<Vec<std::ops::Range<usize>>> {
-    let mut inputs = vec![Vec::new(); frame.channels.len()];
-    for ch in &frame.channels {
-        inputs[usize::from(ch.channel)].extend([ch.header_bits.clone(), ch.bits.clone()]);
-    }
-    for coupling in &frame.coupling {
-        for target in &coupling.targets {
-            for &channel in &target.channels {
-                inputs[usize::from(channel)].extend([
-                    coupling.source.header_bits.clone(),
-                    coupling.source.bits.clone(),
-                    target.bits.clone(),
-                ]);
-            }
-        }
-    }
+    let mut inputs: Vec<_> = frame
+        .channels
+        .iter()
+        .map(|ch| {
+            let mut core = ch.core_inputs(&frame.coupling);
+            core.transform.extend(core.independent);
+            core.transform
+        })
+        .collect();
     for packet in &frame.sbr {
         inputs[usize::from(packet.channel)].push(packet.bits.clone());
     }
@@ -282,6 +280,27 @@ fn spatial_regions(
     }
 }
 
+// The codec has already located each block within its payload, including
+// earlier blocks of the same ADTS frame. Map each slice exactly once, in
+// the original record's byte domain, preserving fragment boundaries.
+fn window_term(
+    access: &Access<'_>,
+    values: &[f32],
+    inputs: Vec<WindowInput>,
+) -> Result<AudioTerm<AudioWindowValues>, AudioIssue> {
+    let mut sources = Vec::new();
+    for input in inputs {
+        let owner = access
+            .prior(input.inputs_back)?
+            .ok_or(AudioIssue::InvalidUnit)?;
+        sources.extend(owner.origins(input.bits)?);
+    }
+    Ok(AudioTerm {
+        value: AudioWindowValues::F32(values.into()),
+        sources: sources.into(),
+    })
+}
+
 pub(super) fn build(
     access: &Access<'_>,
     decoded: DecodedFrame,
@@ -337,7 +356,8 @@ pub(super) fn build(
     let mut regions = Vec::new();
     // Both channels of a CPE share the same element header span. The
     // interleaved speaker order need not leave this pair adjacent.
-    let mut pcm = post_qmf.then(|| pcm_inputs(&decoded));
+    let pcm = post_qmf.then(|| pcm_inputs(&decoded));
+    let mut windows = Vec::new();
     let mut stereo = Vec::new();
     for (i, left) in decoded.channels.iter().enumerate() {
         let Some(right) = decoded.channels[i + 1..]
@@ -356,14 +376,6 @@ pub(super) fn build(
         let ms = uses(StereoBand::MidSide);
         let joint = AudioSharing::stereo(ms, uses(StereoBand::Intensity));
         let pns = uses(StereoBand::CorrelatedNoise).then_some(AudioSharing::CorrelatedNoise);
-        if let Some(inputs) = &mut pcm {
-            if ms {
-                inputs[usize::from(left.channel)].push(right.bits.clone());
-            }
-            if joint.is_some() || pns.is_some() {
-                inputs[usize::from(right.channel)].push(left.bits.clone());
-            }
-        }
         for reason in [joint, pns].into_iter().flatten() {
             // Only M/S mixes both spectra into both outputs. Intensity and
             // correlated PNS reconstruct the right from the left.
@@ -397,6 +409,21 @@ pub(super) fn build(
         let mut sources = origins(ch.header_bits.clone())?;
         sources.extend(origins(ch.bits.clone())?);
         let mut series = spectra(&ch);
+        for span in ch.windows {
+            let term = |values: &[f32], inputs: Vec<WindowInput>| {
+                window_term(access, &values[span.samples.clone()], inputs)
+            };
+            windows.push(AudioWindow {
+                kind: AudioWindowKind::OverlapAdd,
+                channel,
+                first_sample: span.samples.start,
+                current: term(&ch.windowed, span.current)?,
+                previous: (!span.previous.is_empty())
+                    .then(|| term(&ch.overlap, span.previous))
+                    .transpose()?,
+            });
+        }
+
         series.extend([
             plot(
                 "Quantized coefficients",
@@ -492,6 +519,10 @@ pub(super) fn build(
     // It has no speaker of its own. Keep the source spectrum, selection
     // flags and gain lists separate from the post-coupling output.
     for coupling in decoded.coupling {
+        let mut shared = Vec::new();
+        for bits in coupling.shared_inputs() {
+            shared.extend(origins(bits)?);
+        }
         let source = coupling.source;
         let tag = source.tag.ok_or(AudioIssue::InvalidUnit)?;
         let point = match coupling.point {
@@ -537,7 +568,7 @@ pub(super) fn build(
             },
             label: format!("CCE {tag} · Source"),
             samples: 0..n,
-            sources: origins(coupling.bits)?,
+            sources: shared,
             fields: vec![
                 ("Coupling point", point.into()),
                 ("Gain lists", coupling.targets.len().to_string()),
@@ -861,7 +892,7 @@ pub(super) fn build(
     let probe = AudioProbe {
         title: "AAC",
         truncated: false,
-        windows: Vec::new(),
+        windows,
         synthesis: Some(AudioSynthesis {
             transform: if matches!(decoded.profile, OutputProfile::EldMps(_)) {
                 "Inverse low-delay MDCT, asymmetric overlap-add, spatial mixing and stereo QMF synthesis"

@@ -10,7 +10,8 @@ use wire_codec::{
 };
 
 use super::{
-    DecodeError, DecodedFrame, Decoder, RawDataBlock, SynthesisMode, checksum::Checksum, sbr,
+    DecodeError, DecodedFrame, Decoder, PayloadBlock, RawDataBlock, SynthesisMode,
+    checksum::Checksum, sbr,
 };
 use crate::{adts::AdtsFrame, errors::AACCodecError};
 
@@ -21,7 +22,8 @@ pub struct AdtsBlock {
     pub bytes: Range<usize>,
     /// Per-channel output sample range relative to the start of this frame.
     pub samples: Range<usize>,
-    /// All evidence bit offsets are relative to the start of this block.
+    /// Syntax fields are relative to this block. Cross-block window
+    /// inputs use the payload of the containing ADTS frame.
     pub frame: DecodedFrame,
 }
 
@@ -204,9 +206,14 @@ impl Decoder {
         let mut out = Vec::with_capacity(unit.blocks.len());
         let mut staged = None;
         let mut cursor = 0;
-        for (bytes, raw) in unit.blocks {
+        let payload = unit.frame.header.payload_offset();
+        for (index, (bytes, raw)) in unit.blocks.into_iter().enumerate() {
             let current = staged.as_ref().unwrap_or(self);
-            let (next, frame) = current.synthesize(raw, mode)?;
+            let block = PayloadBlock {
+                index,
+                bit_offset: (bytes.start - payload) * 8,
+            };
+            let (next, frame) = current.synthesize(raw, mode, block)?;
             if staged.is_some()
                 && (current.channels() != next.channels()
                     || current.sample_rate() != next.sample_rate())
