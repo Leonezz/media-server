@@ -562,10 +562,12 @@ pub(crate) fn decode_for(
     })
 }
 
-/// Preserve all layers of a file sample, without requiring one common
-/// MediaFrame configuration. Direct properties are checked against the
-/// selected layer by the extractor, including on sparse temporal units.
-pub(crate) fn decode_all_layers(
+/// Preserve every layer of a clear sample and check optional copies (§3.3.2).
+/// Initialize the assembler with this entry's external OBUs, then use it
+/// in decoding order with physical file offsets. Discard it on error, gaps
+/// or a change of entry. The caller checks the sample clock, dimensions
+/// and direct properties against the selected layer, even on sparse TUs.
+pub fn decode_all_layers(
     assembler: &mut Av2TemporalAssembler,
     config: &Av2CodecConfiguration,
     file_offset: u64,
@@ -720,12 +722,23 @@ fn assemble_for(
         single_layer_for(obu, role)?;
     }
     let unit = assembler.assemble_external_unit(offset, sample.into_obus())?;
-    active(&unit)?;
+    single_layer_config(&unit, pixi, role)?;
+    Ok(unit)
+}
+
+/// The transport mapping admits only X0/M0. File inspection uses this
+/// same check when projecting an already assembled single-layer unit.
+pub(crate) fn single_layer_config<'a>(
+    unit: &'a Av2TemporalUnit,
+    pixi: Option<&Av2PixelInformationBox>,
+    role: Av2AlphaRole,
+) -> Mp4AdapterResult<&'a Av2FrameConfig> {
+    let config = active(unit)?;
     check_channels(pixi, role)?;
     if let Some(pixi) = pixi {
-        pixi.validate_direct(&unit)?;
+        pixi.validate_direct(unit, (0, 0))?;
     }
-    Ok(unit)
+    Ok(config)
 }
 
 /// AV2-ISOBMFF §3.5.1.1. Check an actual colour or alpha picture,
@@ -736,11 +749,7 @@ pub fn validate_av2_paired_plane(
     unit: &Av2TemporalUnit,
     role: Av2AlphaRole,
 ) -> Mp4AdapterResult<(u32, u32)> {
-    check_channels(pixi, role)?;
-    if let Some(pixi) = pixi {
-        pixi.validate_direct(unit)?;
-    }
-    let config = active(unit)?;
+    let config = single_layer_config(unit, pixi, role)?;
     single_layer_for(config.sequence(), role)?;
     if role == Av2AlphaRole::Auxiliary
         && config.syntax().prefix.chroma_format_idc != Av2ChromaFormat::Monochrome

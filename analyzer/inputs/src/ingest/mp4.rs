@@ -66,6 +66,11 @@ pub struct Mp4Record {
     pub dts_ns: u64,
     pub pts_ns: u64,
     pub config: Option<FrameId>,
+    /// Physical (X, M) of the AV2 layer described by this entry's direct
+    /// visual properties in this sample (§3.2.3). None for non-AV2 records,
+    /// declarations, unresolved mappings or a TU missing the direct layer.
+    /// For a delayed display, consult the picture producer's record.
+    pub av2_direct_layer: Option<(u8, u8)>,
     /// In the sample description's clock. Playback requests its own PCM rate.
     pub audible_samples: Option<Range<usize>>,
     pub presentation: Option<AudioPresentation>,
@@ -882,6 +887,7 @@ impl Mp4Indexer {
                 .config
                 .filter(|(g, _)| *g == source.generation)
                 .map(|(_, id)| id),
+            av2_direct_layer: None,
             audible_samples: None,
             presentation: None,
         };

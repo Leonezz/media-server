@@ -288,15 +288,12 @@ impl Av2PixelInformationBox {
         &self.channels
     }
 
-    /// Direct children describe the lowest available extended and embedded
-    /// layer (§3.2.3). Decoding order alone does not identify that layer.
-    pub fn validate_direct(&self, unit: &Av2TemporalUnit) -> Mp4FormatResult<()> {
-        let layer = |frame: &Av2CodedFrame| {
-            let header = frame.header();
-            (header.xlayer_id(), header.mlayer_id())
-        };
-        if let Some(first) = unit.frames().iter().map(layer).min() {
-            for frame in unit.frames().iter().filter(|frame| layer(frame) == first) {
+    /// Check only the physical (X, M) selected for this entry (§3.2.3).
+    /// The lowest layer present in a sparse TU can belong to another stream.
+    pub fn validate_direct(&self, unit: &Av2TemporalUnit, direct: (u8, u8)) -> Mp4FormatResult<()> {
+        for frame in unit.frames() {
+            let h = frame.header();
+            if (h.xlayer_id(), h.mlayer_id()) == direct {
                 self.validate_layer(frame)?;
             }
         }

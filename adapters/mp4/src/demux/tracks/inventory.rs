@@ -1,11 +1,12 @@
 //! Interpret one physically located track without requiring other tracks
 //! or descriptions to be playable. The caller owns the raw index.
 use bytes::Bytes;
+use codec_av2::assembly::Av2TemporalUnit;
 use media_core::{
     MediaFrame,
     sample::{SamplePayload, SampleSource, SourceSpan},
 };
-use mp4_formats::boxes::{MovieBox, TrackBox};
+use mp4_formats::boxes::{Av2AlphaRole, MovieBox, TrackBox};
 
 use super::{SampleUse, SelectedTrack, decode_description, record_spans, track_defaults};
 use crate::{
@@ -17,6 +18,13 @@ use crate::{
 
 pub struct SampleInterpreter {
     track: SelectedTrack,
+}
+
+/// The transport projection of an already assembled file sample. This
+/// carries only the source and any newly activated configuration.
+pub struct Av2SampleActivation {
+    pub source: SampleSource,
+    pub configuration: Option<(SampleSource, MediaFrame)>,
 }
 
 pub struct InterpretedSample {
@@ -92,13 +100,63 @@ impl SampleInterpreter {
         (Self { track: state }, errors)
     }
 
-    /// Only parameters still addressable by a subsequent sample need
-    /// physical origins in the caller's rolling index.
-    pub fn av2_parameter_offsets(&self) -> impl Iterator<Item = usize> + '_ {
-        self.track
-            .av2
-            .iter()
-            .flat_map(|av2| av2.parameter_offsets())
+    /// Project an inspected clear AV2 TU without decoding it a second time.
+    /// The caller owns the file assembler across all samples of this entry,
+    /// including after a TU can no longer use a single transport configuration.
+    /// None preserves the original TU for file inspection. Only delivery via
+    /// the normal demuxer can publish a MediaFrame.
+    pub fn project_av2(
+        &mut self,
+        unit: Av2TemporalUnit,
+        sample: IndexedSample,
+        span: SourceSpan,
+    ) -> Mp4AdapterResult<(Av2TemporalUnit, Option<Av2SampleActivation>)> {
+        let slot = self
+            .track
+            .frag
+            .description_slot(sample.sample_description_index)?;
+        let Some(DecodedTrackConfig::Av2 {
+            content,
+            has_nclx,
+            pixi,
+            ..
+        }) = self.description(sample.sample_description_index)
+        else {
+            return Ok((unit, None));
+        };
+        let project = || {
+            for record in unit.obus() {
+                crate::av2::single_layer(&record.obu)?;
+            }
+            crate::av2::single_layer_config(&unit, pixi.as_ref(), Av2AlphaRole::Colour)?;
+            crate::av2::resolved_content(&unit, *content, *has_nclx)
+        };
+        let unit = match project() {
+            Err(Mp4AdapterError::UnsupportedCodec(_)) => return Ok((unit, None)),
+            Err(error) => return Err(error),
+            Ok(Some(ci)) => unit.with_external_content(ci)?,
+            Ok(None) => unit,
+        };
+        let dts = u64::try_from(sample.dts_ns.max(0)).map_err(|_| {
+            Mp4AdapterError::InvalidSampleTable("sample DTS exceeds u64 nanoseconds".into())
+        })?;
+        let changed = self.track.needs_configuration || slot != self.track.active_slot;
+        let emit = self.track.activate_av2(&unit, changed)?;
+        let configuration = self
+            .track
+            .finish_description(slot, emit, dts)?
+            .and_then(|frame| Some((self.track.config_source()?, frame)));
+        let source = self.track.source(SamplePayload::Data {
+            span,
+            clock: sample.clock,
+        });
+        Ok((
+            unit,
+            Some(Av2SampleActivation {
+                source,
+                configuration,
+            }),
+        ))
     }
 
     /// Keep the edit in source ticks for decoders that refine the PCM clock.

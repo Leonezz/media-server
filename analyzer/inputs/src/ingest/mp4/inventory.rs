@@ -1195,18 +1195,7 @@ impl Mp4Stream {
         let status = desc.map_or(Mp4DescriptionStatus::Invalid, |d| d.status);
         let sync = SampleSync::from(&item);
         let local = desc.and_then(|d| d.local.clone());
-        let mut av2 = None;
-        if matches!(local, Some(description::Local::Av2(_)))
-            && reader
-                .description(sample.sample_description_index)
-                .is_some()
-        {
-            // The demux stream's logical file offsets can differ from the
-            // capture. Keep SampleSource box-relative and the OBU spans physical.
-            let mut physical = sample;
-            physical.file_offset = range.start as u64;
-            av2 = Some(reader.interpret(raw.clone(), physical, span, shift));
-        }
+        let color = desc.and_then(|d| d.color);
         let mut failure = None;
         if status == Mp4DescriptionStatus::Supported && local.is_none() {
             match reader.interpret(raw.clone(), sample, span, shift) {
@@ -1247,7 +1236,7 @@ impl Mp4Stream {
             .map(|d| d.codec.clone())
             .unwrap_or_else(|| CodecKind::Unknown("Unknown".into()));
         let missing = desc.is_none();
-        if av2.is_none() {
+        if !matches!(local, Some(description::Local::Av2(_))) {
             reader.invalidate();
         }
         let state = self
@@ -1296,6 +1285,7 @@ impl Mp4Stream {
             config: config.map(|(_, c)| c),
             dts_ns: sample.dts_ns.clamp(0, u64::MAX.into()) as u64,
             pts_ns: sample.pts_ns.clamp(0, u64::MAX.into()) as u64,
+            av2_direct_layer: None,
             audible_samples: None,
             presentation: None,
         };
@@ -1324,9 +1314,9 @@ impl Mp4Stream {
                             kind: FrameKind::Unit,
                             damaged: false,
                         },
-                        (location, &desc),
+                        (location, &desc, color),
                         previous_av2,
-                        av2.map(|result| (result, &*reader)),
+                        (reader, sample, span),
                     )?;
                     check_sample(draft, reader, packet, frame_id, item);
                 }

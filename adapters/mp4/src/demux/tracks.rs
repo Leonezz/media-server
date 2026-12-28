@@ -1,6 +1,6 @@
 //! One selection and description state for indexed files and both streaming readers.
 mod inventory;
-pub use inventory::{InterpretedSample, SampleInterpreter};
+pub use inventory::{Av2SampleActivation, InterpretedSample, SampleInterpreter};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use codec_av2::assembly::Av2TemporalAssembler;
+use codec_av2::assembly::{Av2TemporalAssembler, Av2TemporalUnit};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
@@ -614,16 +614,7 @@ impl SelectedTrack {
                     )
                     .with_reason(e.diagnostic())
                 })?;
-                let activated = crate::av2::active(&unit)?;
-                if changed
-                    || !matches!(self.effective_video.as_deref(),
-                        Some(VideoConfig::Av2(previous)) if previous.same_decoder_config(activated)
-                    )
-                {
-                    self.effective_video = Some(Arc::new(VideoConfig::from(activated.clone())));
-                    emit_config = true;
-                }
-                self.parameters = None;
+                emit_config = self.activate_av2(&unit, changed)?;
                 let frame_type = if unit.is_closed_random_access() {
                     FrameType::KeyFrame
                 } else {
@@ -801,6 +792,28 @@ impl SelectedTrack {
                 }],
             },
         };
+        Ok((self.finish_description(slot, emit_config, dts_ns)?, frames))
+    }
+
+    fn activate_av2(&mut self, unit: &Av2TemporalUnit, changed: bool) -> Mp4AdapterResult<bool> {
+        let activated = crate::av2::active(unit)?;
+        let emit = changed
+            || !matches!(self.effective_video.as_deref(),
+                Some(VideoConfig::Av2(previous)) if previous.same_decoder_config(activated)
+            );
+        if emit {
+            self.effective_video = Some(Arc::new(VideoConfig::from(activated.clone())));
+        }
+        self.parameters = None;
+        Ok(emit)
+    }
+
+    fn finish_description(
+        &mut self,
+        slot: usize,
+        emit_config: bool,
+        dts_ns: u64,
+    ) -> Mp4AdapterResult<Option<MediaFrame>> {
         if emit_config {
             self.generation = self.generation.checked_add(1).ok_or_else(|| {
                 Mp4AdapterError::InvalidSampleTable("configuration generation overflow".into())
@@ -808,7 +821,7 @@ impl SelectedTrack {
         }
         self.active_slot = slot;
         self.needs_configuration = false;
-        Ok((emit_config.then(|| self.config_frame(dts_ns)), frames))
+        Ok(emit_config.then(|| self.config_frame(dts_ns)))
     }
 }
 

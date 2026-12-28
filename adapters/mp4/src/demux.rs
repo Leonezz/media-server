@@ -26,10 +26,11 @@ use crate::{
 
 mod annex_b;
 mod tracks;
-pub use annex_b::Av2AnnexBExtractor;
+pub use crate::av2::decode_all_layers as decode_av2_file_sample;
+pub use annex_b::{Av2AnnexBExtractor, Av2DirectLayer};
 use tracks::IndexedTracks;
+pub use tracks::{Av2SampleActivation, InterpretedSample, SampleInterpreter, declared_duration};
 pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace, validate_cmaf_audio};
-pub use tracks::{InterpretedSample, SampleInterpreter, declared_duration};
 
 pub(crate) const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
 

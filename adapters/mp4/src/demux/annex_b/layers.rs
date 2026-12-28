@@ -40,13 +40,13 @@ pub(super) fn check_entry(
 
 /// §7.6 permits X labels to be reassigned. The decoder context follows
 /// the sub-stream index, even when that stream is absent from a TU.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct DirectLayer {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av2DirectLayer {
     stream: u8,
     embedded: u8,
 }
 
-impl DirectLayer {
+impl Av2DirectLayer {
     fn of(frame: &Av2CodedFrame) -> Self {
         Self {
             stream: frame.stream_id(),
@@ -54,54 +54,14 @@ impl DirectLayer {
         }
     }
 
-    pub(super) fn access_header(self, unit: &Av2TemporalUnit) -> Option<Av2ObuHeader> {
-        if !unit.frames().iter().any(|f| {
-            f.stream_id() == self.stream
-                && matches!(
-                    f.header().obu_type,
-                    Kind::ClosedLoopKey | Kind::OpenLoopKey | Kind::RasFrame
-                )
-        }) {
-            return None;
-        }
-        unit.frames()
-            .iter()
-            .find(|f| Self::of(f) == self)
-            .map(Av2CodedFrame::header)
-    }
-}
-
-impl Av2AnnexBExtractor {
-    pub(super) fn check_layers(
-        &self,
-        unit: &Av2TemporalUnit,
-    ) -> Mp4AdapterResult<Option<DirectLayer>> {
-        // §7.3.1. Assembly can retain evidence from a partial join,
-        // but an extracted multistream TU needs a common declaration.
-        // Distinct Xs appear in increasing order (§7.3.7).
+    /// Resolve the sample entry's direct layer (§3.2.3) in decoding order.
+    /// Preserve the returned identity until a discontinuity or entry change.
+    pub fn resolve(previous: Option<Self>, unit: &Av2TemporalUnit) -> Mp4AdapterResult<Self> {
         let first = &unit.frames()[0];
         let selection = first.layer_selection();
-        if selection.is_none_or(|s| s.msdo().is_none() && s.global().is_none())
-            && unit
-                .frames()
-                .last()
-                .is_some_and(|last| last.header().xlayer_id() != first.header().xlayer_id())
-        {
-            return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 multistream extraction requires an active MSDO or global LCR".into(),
-            ));
-        }
-        if self.pixi.is_none()
-            && !self.has_nclx
-            && self.content.is_none()
-            && self.clli.is_none()
-            && self.mdcv.is_none()
-        {
-            return Ok(None);
-        }
         // The first picture of a sparse TU can belong to another stream.
         // A non-output long-term prefix can also precede a lower M (§7.3.9).
-        let stream = self.direct.map_or_else(|| first.stream_id(), |d| d.stream);
+        let stream = previous.map_or_else(|| first.stream_id(), |d| d.stream);
         let base = unit
             .frames()
             .iter()
@@ -112,9 +72,8 @@ impl Av2AnnexBExtractor {
                 "AV2 direct sample-entry properties require an unambiguous first layer".into(),
             )
         };
-        let direct = self
-            .direct
-            .or_else(|| base.map(DirectLayer::of))
+        let direct = previous
+            .or_else(|| base.map(Av2DirectLayer::of))
             .ok_or_else(unsupported)?;
         if let Some(msdo) = selection
             .and_then(|s| s.msdo())
@@ -157,14 +116,87 @@ impl Av2AnnexBExtractor {
                 }
             }
         }
-        Ok(Some(direct))
+        Ok(direct)
+    }
+
+    /// Physical (X, M) in this TU. A sparse TU may omit this layer.
+    pub fn physical(self, unit: &Av2TemporalUnit) -> Option<(u8, u8)> {
+        unit.frames()
+            .iter()
+            .find(|f| Self::of(f) == self)
+            .map(|f| (f.header().xlayer_id(), self.embedded))
+    }
+
+    /// Match nclx against each represented T's selected LCR and OPS.
+    pub fn validate_color(
+        self,
+        unit: &Av2TemporalUnit,
+        color: codec_av2::content::Av2Color,
+    ) -> Mp4AdapterResult<()> {
+        let mut seen = 0u8;
+        for frame in unit.frames().iter().filter(|f| Self::of(f) == self) {
+            let bit = 1 << frame.header().tlayer_id();
+            if seen & bit == 0 {
+                av2::frame_color(unit, frame, Some(color))?;
+                seen |= bit;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn access_header(self, unit: &Av2TemporalUnit) -> Option<Av2ObuHeader> {
+        if !unit.frames().iter().any(|f| {
+            f.stream_id() == self.stream
+                && matches!(
+                    f.header().obu_type,
+                    Kind::ClosedLoopKey | Kind::OpenLoopKey | Kind::RasFrame
+                )
+        }) {
+            return None;
+        }
+        unit.frames()
+            .iter()
+            .find(|f| Self::of(f) == self)
+            .map(Av2CodedFrame::header)
+    }
+}
+
+impl Av2AnnexBExtractor {
+    pub(super) fn check_layers(
+        &self,
+        unit: &Av2TemporalUnit,
+    ) -> Mp4AdapterResult<Option<Av2DirectLayer>> {
+        // §7.3.1. Assembly can retain evidence from a partial join,
+        // but an extracted multistream TU needs a common declaration.
+        // Distinct Xs appear in increasing order (§7.3.7).
+        let first = &unit.frames()[0];
+        let selection = first.layer_selection();
+        if selection.is_none_or(|s| s.msdo().is_none() && s.global().is_none())
+            && unit
+                .frames()
+                .last()
+                .is_some_and(|last| last.header().xlayer_id() != first.header().xlayer_id())
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 multistream extraction requires an active MSDO or global LCR".into(),
+            ));
+        }
+        if self.pixi.is_none()
+            && !self.has_nclx
+            && self.content.is_none()
+            && self.clli.is_none()
+            && self.mdcv.is_none()
+        {
+            return Ok(None);
+        }
+        Av2DirectLayer::resolve(self.direct, unit).map(Some)
     }
 
     pub(super) fn verify_properties(
         &self,
         input: &Av2TemporalUnit,
         output: &Av2TemporalUnit,
-        direct: Option<DirectLayer>,
+        direct: Option<Av2DirectLayer>,
         transport: bool,
     ) -> Mp4AdapterResult<()> {
         if transport {
@@ -183,12 +215,22 @@ impl Av2AnnexBExtractor {
         let Some(direct) = direct else {
             return Ok(());
         };
+        if let (Some(pixi), Some(layer)) = (&self.pixi, direct.physical(input)) {
+            pixi.validate_direct(input, layer)?;
+        }
+        if self.has_nclx {
+            let color = self
+                .content
+                .and_then(|ci| ci.color())
+                .unwrap_or(av2::DEFAULT_COLOR);
+            direct.validate_color(input, color)?;
+        }
         // Check each represented T once per M. Layer declarations and
         // applicable OPS colours are fixed within the assembled TU.
         let mut previous = None;
         let mut checked = 0u8;
         for (before, after) in input.frames().iter().zip(output.frames()) {
-            let layer = DirectLayer::of(before);
+            let layer = Av2DirectLayer::of(before);
             let ci = after.config().content_interpretation().copied();
             if layer.stream != direct.stream {
                 if ci.is_some() {
@@ -206,16 +248,6 @@ impl Av2AnnexBExtractor {
                     return Err(Mp4AdapterError::Av2ConfigurationMismatch);
                 }
                 self.verify_hdr(after)?;
-                if let Some(pixi) = &self.pixi {
-                    pixi.validate_layer(before)?;
-                }
-                if self.has_nclx && checked & bit == 0 {
-                    let color = self
-                        .content
-                        .and_then(|ci| ci.color())
-                        .unwrap_or(av2::DEFAULT_COLOR);
-                    av2::frame_color(input, before, Some(color))?;
-                }
             } else if let Some(ci) = ci
                 && (ci.chroma_positions.is_some()
                     || ci.aspect_ratio.is_some()

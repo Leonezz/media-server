@@ -5,7 +5,7 @@ mod layers;
 
 use std::fmt;
 
-use layers::DirectLayer;
+pub use layers::Av2DirectLayer;
 
 use bytes::{Bytes, BytesMut};
 use codec_av2::{
@@ -42,7 +42,7 @@ pub struct Av2AnnexBExtractor {
     clli: Option<Av2HdrCll>,
     mdcv: Option<Av2HdrMdcv>,
     dimensions: (u16, u16),
-    direct: Option<DirectLayer>,
+    direct: Option<Av2DirectLayer>,
     source: Av2TemporalAssembler,
     elementary: Av2TemporalAssembler,
     transport: Transport,
@@ -394,7 +394,7 @@ impl Av2AnnexBExtractor {
         &self,
         input: &Av2TemporalUnit,
         elementary: &mut Av2TemporalAssembler,
-        direct: Option<DirectLayer>,
+        direct: Option<Av2DirectLayer>,
     ) -> Mp4AdapterResult<Av2TemporalUnit> {
         let delimiter = Av2Obu::try_new(Av2ObuHeader::new(Kind::TemporalDelimiter), Bytes::new())?;
         let external = self.binding.kind() == Av2SampleEntryKind::Av02;

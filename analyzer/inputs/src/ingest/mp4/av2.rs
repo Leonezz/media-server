@@ -4,19 +4,21 @@ use std::{collections::HashMap, ops::Range};
 
 use codec_av2::{
     assembly::{Av2LocatedObu, Av2TemporalAssembler},
+    content::Av2Color,
     obu::Av2Obu,
 };
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
-    demux::{InterpretedSample, SampleInterpreter},
-    errors::Mp4AdapterError,
+    demux::{Av2DirectLayer, SampleInterpreter, decode_av2_file_sample},
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+    timeline::IndexedSample,
     track::{validate_av2_sample_clock, validate_av2_sample_dimensions},
 };
 use mp4_formats::{
-    boxes::{Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, FileTypeBox, SampleEntry},
+    boxes::{Av2CodecConfiguration, Av2PixelInformationBox, FileTypeBox, SampleEntry},
     fourcc::FourCC,
 };
-use wire_codec::{WireDecode, WireDecodeWith};
+use wire_codec::WireDecode;
 
 use super::{Captured, Mp4Record, Track, inventory, span_in};
 use crate::{
@@ -93,14 +95,12 @@ pub(super) struct Description {
     pub height: u16,
 }
 
-enum Resolver {
-    Transport,
-    File(Box<Av2TemporalAssembler>),
-    Unavailable,
-}
-
 pub(super) struct State {
-    resolver: Resolver,
+    // One physical description owns one decoding and display history.
+    // A transport projection may stop being possible partway through it.
+    assembler: Av2TemporalAssembler,
+    file_only: bool,
+    direct: Option<Av2DirectLayer>,
     order: crate::ingest::elementary::Av2History,
     // Only the origins of still-addressable parameter sets cross samples.
     origins: HashMap<usize, SubUnitId>,
@@ -152,13 +152,17 @@ impl Units<'_> {
     }
 }
 
-fn unsupported(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |e| e.source()).any(|e| {
-        matches!(
-            e.downcast_ref::<Mp4AdapterError>(),
-            Some(Mp4AdapterError::UnsupportedCodec(_))
-        )
-    })
+fn nclx(color: Option<crate::VideoColor>) -> Mp4AdapterResult<Option<Av2Color>> {
+    let Some(crate::VideoColor {
+        primaries: Some(primaries),
+        transfer: Some(transfer),
+        matrix: Some(matrix),
+        full_range: Some(range),
+    }) = color
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Av2Color::try_new(primaries, transfer, matrix, range)?))
 }
 
 impl Track {
@@ -184,7 +188,7 @@ impl Track {
         sample: &Mp4Record,
         location: SourceSpan,
         config: &Av2CodecConfiguration,
-    ) -> AnalyzerResult<(FrameId, usize)> {
+    ) -> AnalyzerResult<FrameId> {
         let range = span_in(&draft.packets[sample.init.0 as usize], location)?;
         let raw = config.as_bytes().clone();
         if raw.len() != range.len() {
@@ -212,58 +216,6 @@ impl Track {
             },
             Units::Configuration(first, config.obus()),
         );
-        Ok((id, first))
-    }
-
-    fn bind_av2(
-        &mut self,
-        draft: &mut IngestDraft,
-        sample: &mut Mp4Record,
-        location: SourceSpan,
-        config: &Av2CodecConfiguration,
-        transport: bool,
-    ) -> AnalyzerResult<FrameId> {
-        if let Some(state) = &self.av2
-            && sample.config.is_some()
-            && transport == matches!(state.resolver, Resolver::Transport)
-        {
-            return Ok(state.declaration);
-        }
-        if !transport {
-            sample.source.generation = draft.frames.len() as u64 + 1;
-        }
-        let (id, first) = self.av2_declaration(draft, sample, location, config)?;
-        let resolver = if transport {
-            Resolver::Transport
-        } else {
-            let mut assembler = Box::<Av2TemporalAssembler>::default();
-            match assembler.install_external_parameters(first, config.obus()) {
-                Ok(()) => Resolver::File(assembler),
-                Err(error) => {
-                    inventory::issue(
-                        draft,
-                        sample.init,
-                        Some(id),
-                        "MP4_AV2_UNRESOLVED",
-                        error.to_string(),
-                    );
-                    Resolver::Unavailable
-                }
-            }
-        };
-        let origins = draft.frames[id.0 as usize]
-            .sub_units
-            .iter()
-            .map(|&sub| (draft.sub_units[sub.0 as usize].byte_range.start, sub))
-            .collect();
-        self.av2 = Some(Box::new(State {
-            resolver,
-            origins,
-            declaration: id,
-            order: Default::default(),
-        }));
-        self.config = Some((sample.source.generation, id));
-        sample.config = Some(id);
         Ok(id)
     }
 
@@ -272,145 +224,72 @@ impl Track {
         draft: &mut IngestDraft,
         mut record: Mp4Record,
         mut sample: Captured,
-        (location, desc): (SourceSpan, &Description),
+        (location, desc, color): (SourceSpan, &Description, Option<crate::VideoColor>),
         previous: Option<Box<State>>,
-        interpreted: Option<(
-            Result<InterpretedSample, Mp4AdapterError>,
-            &SampleInterpreter,
-        )>,
+        (reader, indexed, span): (&mut SampleInterpreter, IndexedSample, SourceSpan),
     ) -> AnalyzerResult<FrameId> {
         let packet = *sample.packets.last().expect("sample belongs to mdat");
-        let mut reader = None;
-        let mut failure = None;
-        let mut visual_error = None;
-        let mut pixel_error = None;
-        let transport_error = matches!(&interpreted, Some((Err(e), _)) if !unsupported(e));
-        let tu = match interpreted {
-            Some((Ok(parsed), interpreter)) => {
-                visual_error = parsed.visual_error;
-                use codec_common::video::VideoFrameUnit;
-                use media_core::MediaFrame::Video;
-                let Video {
-                    payload: VideoFrameUnit::Av2 { unit },
-                    ..
-                } = parsed.frame
-                else {
-                    return Err(AnalyzerError::SampleCodecMismatch {
-                        track_id: parsed.source.track_id,
-                        init: record.init.0,
-                    });
-                };
-                record.source = parsed.source;
-                let declaration =
-                    self.bind_av2(draft, &mut record, location, &desc.config, true)?;
-                if let Some((source, frame)) = parsed.configuration {
-                    let active = match source.payload {
-                        SamplePayload::Description(span) if span == location => {
-                            if draft.container_configs.mp4.frames[&declaration].source == source {
-                                declaration
-                            } else {
-                                self.av2_declaration(draft, &record, location, &desc.config)?
-                                    .0
-                            }
-                        }
-                        SamplePayload::InBand => {
-                            // The activation belongs to mdat but has no contiguous
-                            // encoding. Keep the physical stsd record separate.
-                            let mut packets = sample.packets.clone();
-                            let range =
-                                super::locate(draft, record.init, source, &mut packets, &frame)?;
-                            self.av2_configuration(
-                                draft,
-                                &record,
-                                source,
-                                Captured {
-                                    raw: Default::default(),
-                                    range,
-                                    packets,
-                                    codec: codecs::AV2,
-                                    kind: FrameKind::Config,
-                                    damaged: false,
-                                },
-                                Units::Sample(&[]),
-                            )
-                        }
-                        _ => {
-                            return Err(AnalyzerError::InvalidSampleSource {
-                                track_id: source.track_id,
-                                init: record.init.0,
-                            });
-                        }
-                    };
-                    self.config = Some((source.generation, active));
-                    record.config = Some(active);
-                    let mp4 = &mut draft.container_configs.mp4;
-                    mp4.av2_declarations.insert(active, declaration);
-                    mp4.configs.insert(
-                        active,
-                        super::Configuration::Transport(std::sync::Arc::new(frame)),
-                    );
-                }
-                reader = Some(interpreter);
-                Some(*unit)
-            }
-            Some((Err(error), _)) if transport_error => {
-                sample.damaged = !crate::ingest::elementary::av2_unresolved(&error);
-                failure = Some(inventory::reason(&error));
-                None
-            }
-            None | Some((Err(_), _)) => {
-                // The track is still inspectable when its description cannot be
-                // represented by a transport MediaFrame.
-                self.bind_av2(draft, &mut record, location, &desc.config, false)?;
-                let state = self.av2.as_mut().expect("bound AV2 description");
-                let framed = Av2Sample::decode_with_exact(sample.raw.clone(), &desc.config);
-                let tu = match framed {
-                    Err(error) => {
-                        sample.damaged = true;
-                        failure = Some(error.to_string());
-                        None
-                    }
-                    Ok(framed) => {
-                        if let Resolver::File(assembler) = &mut state.resolver {
-                            match assembler
-                                .assemble_external_unit(sample.range.start, framed.into_obus())
-                            {
-                                Ok(tu) => Some(tu),
-                                Err(error) => {
-                                    sample.damaged =
-                                        !crate::ingest::elementary::av2_unresolved(&error);
-                                    failure = Some(error.to_string());
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                };
-                if let Some(unit) = &tu
-                    && let Some(pixi) = &desc.pixi
-                    && let Err(error) = pixi.validate_direct(unit)
-                {
-                    pixel_error = Some(error);
-                }
-                if let Some(unit) = &tu {
-                    // A file-only colour description cannot suppress the
-                    // same cropped-picture check used by SampleInterpreter.
-                    visual_error = validate_av2_sample_dimensions(unit, desc.width, desc.height)
-                        .err()
-                        .map(Box::new);
-                }
-                tu
+        // Bind the bank once. The first sample can also activate an external
+        // configuration, so assign the physical record's generation afterwards.
+        let mut initial = if self.av2.is_none() {
+            let range = span_in(&draft.packets[record.init.0 as usize], location)?;
+            let first = range.start + desc.config.first_obu_offset().unwrap_or_default();
+            Some((first, Box::<Av2TemporalAssembler>::default()))
+        } else {
+            None
+        };
+        let file_only = self.av2.as_ref().is_some_and(|state| state.file_only);
+        let mut decode = || -> Mp4AdapterResult<_> {
+            let assembler = if let Some((first, assembler)) = &mut initial {
+                assembler.install_external_parameters(*first, desc.config.obus())?;
+                &mut **assembler
+            } else {
+                &mut self.av2.as_mut().expect("bound AV2 description").assembler
+            };
+            // Use the physical capture offset, which can differ from the
+            // demux stream's logical offset. The SampleSource stays box-relative.
+            let unit = decode_av2_file_sample(
+                assembler,
+                &desc.config,
+                sample.range.start as u64,
+                sample.raw.clone(),
+            )?;
+            if file_only {
+                Ok((unit, None))
+            } else {
+                reader.project_av2(unit, indexed, span)
             }
         };
-        let Some(tu) = tu else {
-            if let Some(state) = &mut self.av2 {
-                state.order.reset();
-            }
-            let damaged = sample.damaged;
-            let id = self.index_record(draft, record, sample);
-            if let Some(detail) = failure {
+        let decoded = decode();
+        if let Ok((_, Some(activation))) = &decoded {
+            record.source = activation.source;
+        } else if initial.is_some() {
+            record.source.generation = draft.frames.len() as u64 + 1;
+        }
+        if let Some((_, assembler)) = initial {
+            let id = self.av2_declaration(draft, &record, location, &desc.config)?;
+            let origins = draft.frames[id.0 as usize]
+                .sub_units
+                .iter()
+                .map(|&sub| (draft.sub_units[sub.0 as usize].byte_range.start, sub))
+                .collect();
+            self.av2 = Some(Box::new(State {
+                assembler: *assembler,
+                file_only: false,
+                direct: None,
+                order: Default::default(),
+                origins,
+                declaration: id,
+            }));
+            self.config = Some((record.source.generation, id));
+            record.config = Some(id);
+        }
+        let (tu, activation) = match decoded {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let damaged = !crate::ingest::elementary::av2_unresolved(&error);
+                sample.damaged = damaged;
+                let id = self.index_record(draft, record, sample);
                 inventory::issue(
                     draft,
                     packet,
@@ -420,14 +299,112 @@ impl Track {
                     } else {
                         "MP4_AV2_UNRESOLVED"
                     },
-                    detail,
+                    inventory::reason(&error),
+                );
+                reader.invalidate();
+                self.invalidate();
+                return Ok(id);
+            }
+        };
+        let declaration = self
+            .av2
+            .as_ref()
+            .expect("bound AV2 description")
+            .declaration;
+        let is_transport = activation.is_some();
+        if let Some(parsed) = activation {
+            if let Some((source, frame)) = parsed.configuration {
+                let active = match source.payload {
+                    SamplePayload::Description(span) if span == location => {
+                        if draft.container_configs.mp4.frames[&declaration].source == source {
+                            declaration
+                        } else {
+                            self.av2_declaration(draft, &record, location, &desc.config)?
+                        }
+                    }
+                    SamplePayload::InBand => {
+                        // The activation belongs to mdat but has no contiguous
+                        // encoding. Keep the physical stsd record separate.
+                        let mut packets = sample.packets.clone();
+                        let range =
+                            super::locate(draft, record.init, source, &mut packets, &frame)?;
+                        self.av2_configuration(
+                            draft,
+                            &record,
+                            source,
+                            Captured {
+                                raw: Default::default(),
+                                range,
+                                packets,
+                                codec: codecs::AV2,
+                                kind: FrameKind::Config,
+                                damaged: false,
+                            },
+                            Units::Sample(&[]),
+                        )
+                    }
+                    _ => {
+                        return Err(AnalyzerError::InvalidSampleSource {
+                            track_id: source.track_id,
+                            init: record.init.0,
+                        });
+                    }
+                };
+                self.config = Some((source.generation, active));
+                record.config = Some(active);
+                let mp4 = &mut draft.container_configs.mp4;
+                mp4.av2_declarations.insert(active, declaration);
+                mp4.configs.insert(
+                    active,
+                    super::Configuration::Transport(std::sync::Arc::new(frame)),
                 );
             }
-            if damaged || transport_error {
-                self.invalidate();
+        } else if !file_only {
+            reader.invalidate();
+            self.av2.as_mut().expect("bound AV2 description").file_only = true;
+            // A new in-band activation is not a new physical av2C. Leave any
+            // earlier transport projection available to its original samples.
+            let active = if draft
+                .container_configs
+                .mp4
+                .configs
+                .contains_key(&declaration)
+            {
+                let id = self.av2_declaration(draft, &record, location, &desc.config)?;
+                draft
+                    .container_configs
+                    .mp4
+                    .av2_declarations
+                    .insert(id, declaration);
+                id
+            } else {
+                declaration
+            };
+            self.config = Some((record.source.generation, active));
+            record.config = Some(active);
+        }
+        let state = self.av2.as_mut().expect("bound AV2 description");
+        let mut property_error = None;
+        let mut pixel_error = None;
+        match Av2DirectLayer::resolve(state.direct, &tu) {
+            Ok(layer) => {
+                state.direct = Some(layer);
+                record.av2_direct_layer = layer.physical(&tu);
+                if !is_transport && let Some(physical) = record.av2_direct_layer {
+                    if let Some(pixi) = &desc.pixi {
+                        pixel_error = pixi.validate_direct(&tu, physical).err();
+                    }
+                    property_error = nclx(color)
+                        .and_then(|color| color.map_or(Ok(()), |c| layer.validate_color(&tu, c)))
+                        .err();
+                }
             }
-            return Ok(id);
-        };
+            Err(error) if desc.pixi.is_some() || desc.pasp.is_some() || color.is_some() => {
+                property_error = Some(error);
+            }
+            Err(_) => {}
+        }
+        let visual_error = validate_av2_sample_dimensions(&tu, desc.width, desc.height).err();
         sample.kind = if tu.is_closed_random_access() {
             FrameKind::VideoKey
         } else {
@@ -439,7 +416,11 @@ impl Track {
             .clock()
             .and_then(|clock| validate_av2_sample_clock(&tu, clock).err());
         sample.damaged |= clock_error.is_some();
-        if visual_error.is_some() || pixel_error.is_some() || clock_error.is_some() {
+        if visual_error.is_some()
+            || pixel_error.is_some()
+            || clock_error.is_some()
+            || property_error.is_some()
+        {
             record.status = super::Mp4DescriptionStatus::Invalid;
         }
         if let Some(link) = draft.container_configs.mp4.av2_alpha.get_mut(&self.id) {
@@ -463,6 +444,15 @@ impl Track {
                 inventory::reason(&error),
             );
         }
+        if let Some(error) = property_error {
+            inventory::issue(
+                draft,
+                packet,
+                Some(id),
+                "MP4_AV2_INVALID",
+                inventory::reason(&error),
+            );
+        }
         if let Some(error) = pixel_error {
             super::alpha::invalidate(draft, self.id);
             inventory::issue(
@@ -479,7 +469,7 @@ impl Track {
                 packet,
                 Some(id),
                 "MP4_AV2_DIMENSIONS",
-                inventory::reason(&*error),
+                inventory::reason(&error),
             );
         }
         let state = self.av2.as_mut().expect("bound AV2 description");
@@ -517,15 +507,11 @@ impl Track {
             caps.preview_compatible = caps.demux_supported && caps.indexed && caps.reason.is_none();
         }
         let origin = |offset| state.origins.get(&offset).map(|&sub| (offset, sub));
-        state.origins = match reader {
-            Some(reader) => reader.av2_parameter_offsets().filter_map(origin).collect(),
-            None => {
-                let Resolver::File(assembler) = &state.resolver else {
-                    unreachable!("file TU")
-                };
-                assembler.parameter_offsets().filter_map(origin).collect()
-            }
-        };
+        state.origins = state
+            .assembler
+            .parameter_offsets()
+            .filter_map(origin)
+            .collect();
         Ok(id)
     }
 }

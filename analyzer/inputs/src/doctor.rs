@@ -2020,6 +2020,7 @@ mod tests {
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
                     sync: None,
+                    av2_direct_layer: None,
                     edited_ns: None,
                     delivered: false,
                     gap_before: false,
@@ -2287,6 +2288,7 @@ mod tests {
         let mk_mp4_record =
             |seq: u64, dts_ms: u64, pts_ms: u64, dur_ms: u32| crate::ingest::mp4::Mp4Record {
                 sync: None,
+                av2_direct_layer: None,
                 edited_ns: None,
                 delivered: false,
                 gap_before: false,
@@ -2847,6 +2849,7 @@ mod tests {
                 frame_id,
                 crate::ingest::mp4::Mp4Record {
                     sync: None,
+                    av2_direct_layer: None,
                     edited_ns: None,
                     delivered: false,
                     gap_before: false,
@@ -3229,6 +3232,7 @@ mod tests {
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
                     sync: None,
+                    av2_direct_layer: None,
                     edited_ns: None,
                     delivered: false,
                     gap_before: false,
