@@ -302,6 +302,8 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                         json!(analyzer_decode::AV2_TRACE_FRACTIONAL_MAX_SIDE);
                     probes["trace_scaled_max_luma_leaf_side"] =
                         json!(analyzer_decode::AV2_TRACE_FRACTIONAL_MAX_SIDE);
+                    probes["trace_scaled_blends"] =
+                        json!(["single_reference", "equal_average", "cwp"]);
                     probes["trace_translation_components"] = json!(["y", "cb", "cr"]);
                     probes["trace_translation_bit_depths"] = json!([8, 10]);
                     "av2_unfiltered_translation"

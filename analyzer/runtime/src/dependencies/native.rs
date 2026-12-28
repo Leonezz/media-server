@@ -836,6 +836,180 @@ mod tests {
     }
 
     #[test]
+    fn scaled_compound_requires_two_consistent_grids_and_all_prefetched_samples() {
+        use analyzer_playback::dependencies::native::{Av2ImplicitMask, Blend, Contribution};
+        let bytes =
+            include_bytes!("../../../../codec/av2/tests/data/avm-scaled-compound-420-10.obu");
+        let (s, request, frame) = av2_probe(bytes.to_vec(), PictureId(3), (10, 10));
+        // The other leg remains readable. The 44-wide source of the
+        // second leg lacks a zero-weight load at x=34 and an active load
+        // at y=35. Neither probe may disturb a later point in this replay.
+        let points = Request {
+            positions: Positions::Coded(&[(34, 0), (10, 35), (33, 0), (10, 10)]),
+            ..request
+        };
+        let batch = native_samples(&s, points, &mut || false).unwrap();
+        assert!(matches!(batch[0], Err(Link::OutsideCrop)));
+        assert!(matches!(batch[1], Err(Link::OutsideCrop)));
+        assert_eq!(batch[2].as_ref().unwrap().value, 407);
+        let sample = batch[3].as_ref().unwrap();
+        let reject = |edit: fn(&mut [Contribution; 2])| {
+            let mut bad = sample.clone();
+            let Sources::Average(pair) = &mut bad.sources else {
+                panic!()
+            };
+            edit(pair);
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, bad, Limits::default()),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        };
+        reject(|pair| {
+            let Operation::Av2CompoundTranslation { scale, .. } = &mut pair[1].operation else {
+                panic!()
+            };
+            *scale = None;
+        });
+        reject(|pair| {
+            let Operation::Av2CompoundTranslation {
+                scale: Some(scale), ..
+            } = &mut pair[0].operation
+            else {
+                panic!()
+            };
+            // Still covers (10,10) and leaves this leg's own phase intact.
+            scale.block_size[0] = 32;
+        });
+        reject(|pair| {
+            let Operation::Av2CompoundTranslation {
+                scale: Some(scale), ..
+            } = &mut pair[1].operation
+            else {
+                panic!()
+            };
+            scale.step_1024[1] += 1;
+        });
+        reject(|pair| {
+            let Operation::Av2CompoundTranslation { prediction, .. } = &mut pair[1].operation
+            else {
+                panic!()
+            };
+            prediction.slot = 0;
+        });
+        reject(|pair| {
+            for input in pair {
+                let Operation::Av2CompoundTranslation { weighting, .. } = &mut input.operation
+                else {
+                    panic!()
+                };
+                // The numerical average is unchanged, but §7.13.3.14
+                // excludes scaled references from the implicit mask.
+                *weighting = Some(Av2CompoundWeight::ImplicitMask(Av2ImplicitMask {
+                    weight: 1,
+                    denominator: Av2ImplicitMask::DENOMINATOR,
+                }));
+            }
+        });
+        let graph = trace_native(
+            &s,
+            request,
+            &frame,
+            Limits {
+                depth: 1,
+                probes: 2,
+                ..Limits::default()
+            },
+            native_samples,
+            || false,
+        )
+        .unwrap();
+        let root = &graph.nodes[0];
+        assert_eq!(root.value, 299);
+        assert!(matches!(root.blend, Some(Blend::EqualAverage)));
+        let second = &root.operations[1].edges;
+        assert_eq!(root.operations[0].edges.len(), 64);
+        assert_eq!(second.len(), 8);
+        assert_eq!(
+            second.iter().filter(|e| e.link == Link::LoadedOnly).count(),
+            7
+        );
+        assert_eq!(second[3].read.at, (12, 12));
+        assert_eq!(second[3].link, Link::ProbeLimit);
+        assert!(matches!(
+            Graph::from_native(
+                &s,
+                request,
+                &frame,
+                sample.clone(),
+                Limits {
+                    bytes: graph.json().unwrap().len() / 2,
+                    ..Limits::default()
+                }
+            ),
+            Err(DependencyError::ByteLimit { .. })
+        ));
+        // A cold replay with room for all active reads reaches picture 2
+        // through the sole contributing row of this second input. It is
+        // itself predicted from the two independently scaled CWP inputs.
+        let full = trace_native(
+            &s,
+            request,
+            &frame,
+            Limits {
+                depth: 1,
+                probes: 64,
+                ..Limits::default()
+            },
+            native_samples,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(full.nodes.len(), 2);
+        assert_eq!(full.nodes[0].operations[1].edges[3].link, Link::Node(1));
+        let child = &full.nodes[1];
+        assert_eq!(child.address.picture, PictureId(2));
+        assert_eq!(child.value, 344);
+        assert!(matches!(child.blend, Some(Blend::Cwp)));
+        for (i, input) in child.operations.iter().enumerate() {
+            assert_eq!(input.picture, PictureId(i as u32));
+            assert_eq!(input.edges.len(), 64);
+        }
+    }
+
+    #[test]
+    fn mixed_compound_checks_the_plain_extent_even_when_the_tap_is_interior() {
+        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-scaled-cwp-420-8.obu");
+        let (s, request, frame) = av2_probe(bytes.to_vec(), PictureId(2), (16, 16));
+        let mut sample = native_samples(&s, request, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let Sources::Average(pair) = &mut sample.sources else {
+            panic!()
+        };
+        let Operation::Av2CompoundTranslation {
+            prediction,
+            scale: None,
+            ..
+        } = &mut pair[0].operation
+        else {
+            panic!()
+        };
+        assert_eq!(prediction.reference_extent, [48, 48]);
+        prediction.reference_extent = [40, 40];
+        assert!(matches!(
+            Graph::from_native(&s, request, &frame, sample, Limits::default()),
+            Err(DependencyError::Region {
+                reason: Link::InputMismatch,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn compound_av2_budgets_both_footprints_and_rejects_incomplete_pairs() {
         use analyzer_playback::dependencies::{
             ReadRole,

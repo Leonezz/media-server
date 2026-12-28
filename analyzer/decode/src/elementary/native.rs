@@ -279,7 +279,15 @@ impl Av2Read {
                 value,
             ));
         };
-        if let Some(grid) = plan.scaled_grid() {
+        let scale = plan.scaled_grid().map(|grid| Av2ScaledGrid {
+            current_size: grid.current_size,
+            reference_size: grid.reference_size,
+            block_origin: grid.block_origin,
+            block_size: grid.block_size,
+            start_1024: grid.start_1024,
+            step_1024: grid.step_1024,
+        });
+        if let Some(grid) = scale {
             let crop = source.crop;
             if crop
                 .x
@@ -344,6 +352,7 @@ impl Av2Read {
             let prepared = plan.prepare(read).ok_or(failure)?;
             let operation = Operation::Av2CompoundTranslation {
                 ref_list,
+                scale,
                 weighting: match blend {
                     CompoundBlend::EqualAverage => None,
                     CompoundBlend::ImplicitMask { weight } => {
@@ -370,16 +379,9 @@ impl Av2Read {
             return Ok(Leg::Average(input(operation, reads), prepared));
         }
         let predicted = plan.predict(read).ok_or(failure)?;
-        let operation = if let Some(grid) = plan.scaled_grid() {
+        let operation = if let Some(scale) = scale {
             Operation::Av2ScaledTranslation {
-                scale: Av2ScaledGrid {
-                    current_size: grid.current_size,
-                    reference_size: grid.reference_size,
-                    block_origin: grid.block_origin,
-                    block_size: grid.block_size,
-                    start_1024: grid.start_1024,
-                    step_1024: grid.step_1024,
-                },
+                scale,
                 prediction: prediction(i32::from(predicted)),
             }
         } else if filter.is_some() {

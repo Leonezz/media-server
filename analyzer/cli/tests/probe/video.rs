@@ -576,6 +576,10 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert_eq!(video["trace_fractional_max_luma_leaf_side"], 64);
             assert_eq!(video["trace_scaled_max_luma_leaf_side"], 64);
             assert_eq!(
+                video["trace_scaled_blends"],
+                json!(["single_reference", "equal_average", "cwp"])
+            );
+            assert_eq!(
                 video["trace_translation_components"],
                 json!(["y", "cb", "cr"])
             );

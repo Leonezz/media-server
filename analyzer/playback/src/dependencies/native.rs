@@ -112,6 +112,9 @@ pub enum Operation {
         /// Ordered AV2 RefFrame index, distinct from the local ref_idx and DPB slot.
         ref_list: u8,
         fractional_bits: u8,
+        /// Present only on the inputs that the decoder actually resampled.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scale: Option<Av2ScaledGrid>,
         #[serde(flatten)]
         weighting: Option<Av2CompoundWeight>,
         #[serde(flatten)]
@@ -298,6 +301,7 @@ impl Node {
                         Operation::Av2CompoundTranslation {
                             prediction,
                             fractional_bits,
+                            scale,
                             ..
                         },
                         reads,
@@ -307,7 +311,7 @@ impl Node {
                             axes,
                             sample.bit_depth,
                             reads,
-                            None,
+                            scale,
                         ) => {}
                     _ => return Err(Link::InputMismatch),
                 }
@@ -358,12 +362,14 @@ impl Node {
                     Operation::Av2CompoundTranslation {
                         ref_list: 0,
                         weighting: first,
+                        scale: first_scale,
                         prediction: x,
                         ..
                     },
                     Operation::Av2CompoundTranslation {
                         ref_list: 1,
                         weighting: second,
+                        scale: second_scale,
                         prediction: y,
                         ..
                     },
@@ -374,7 +380,7 @@ impl Node {
                 let blend = x
                     .compound_blend(
                         &y,
-                        [first, second],
+                        [(first, first_scale), (second, second_scale)],
                         sample.coded,
                         av2_axes()?,
                         sample.bit_depth,

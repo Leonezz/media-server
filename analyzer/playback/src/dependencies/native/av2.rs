@@ -72,6 +72,13 @@ pub struct Av2ScaledGrid {
 }
 
 impl Av2ScaledGrid {
+    fn matches_extent(size: [u32; 2], extent: [u32; 2], axes: [u8; 2]) -> bool {
+        (0..2).all(|i| {
+            let sub = i64::from(axes[i] / Av2Translation::DENOMINATOR);
+            ((i64::from(size[i]) + 7) & !7) / sub == i64::from(extent[i])
+        })
+    }
+
     /// Check the reported geometry independently of the filter. The scale
     /// applies once at the MC origin. A rounded step advances inside the unit.
     fn anchor(
@@ -80,7 +87,9 @@ impl Av2ScaledGrid {
         coded: Point,
         axes: [u8; 2],
     ) -> Option<[i64; 2]> {
-        if self.current_size == self.reference_size {
+        if self.current_size == self.reference_size
+            || !Self::matches_extent(self.reference_size, prediction.reference_extent, axes)
+        {
             return None;
         }
         let mut anchor = [0; 2];
@@ -98,7 +107,6 @@ impl Av2ScaledGrid {
                 || origin * sub % 4 != 0
                 || !matches!(size * sub, 4 | 8 | 16 | 32 | 64)
                 || !(origin..origin + size).contains(&point)
-                || ((reference + 7) & !7) / sub != i64::from(prediction.reference_extent[i])
             {
                 return None;
             }
@@ -157,30 +165,62 @@ impl Av2SamplePrediction {
         })
     }
 
+    // The two legs predict one MC unit. Each scaled grid is also checked
+    // against its own source and taps in matches(). A plain input uses the
+    // aligned current picture dimensions, even when the other leg is scaled.
+    fn compatible_grids(
+        &self,
+        other: &Self,
+        scales: [Option<Av2ScaledGrid>; 2],
+        axes: [u8; 2],
+    ) -> bool {
+        let same_source = self.source_unit == other.source_unit;
+        match scales {
+            [None, None] => self.reference_extent == other.reference_extent,
+            [Some(a), Some(b)] => {
+                a.current_size == b.current_size
+                    && a.block_origin == b.block_origin
+                    && a.block_size == b.block_size
+                    && (!same_source || a.reference_size == b.reference_size)
+            }
+            [Some(grid), None] | [None, Some(grid)] => {
+                let plain = if scales[0].is_none() { self } else { other };
+                !same_source
+                    && Av2ScaledGrid::matches_extent(
+                        grid.current_size,
+                        plain.reference_extent,
+                        axes,
+                    )
+            }
+        }
+    }
+
     /// AV2 §7.13.3.14. Check that the reported pair is consistent with
     /// the verified output. The outer rounding intervals include clipping.
     pub(super) fn compound_blend(
         &self,
         other: &Self,
-        weighting: [Option<Av2CompoundWeight>; 2],
+        inputs: [(Option<Av2CompoundWeight>, Option<Av2ScaledGrid>); 2],
         coded: Point,
         axes: [u8; 2],
         bit_depth: u8,
         value: u16,
     ) -> Option<Blend> {
+        let scales = inputs.map(|(_, grid)| grid);
         if !matches!(bit_depth, 8 | 10)
             || (self.ref_idx == other.ref_idx && self.slot != other.slot)
             || (self.slot == other.slot && self.source_unit != other.source_unit)
-            || self.reference_extent != other.reference_extent
+            || !self.compatible_grids(other, scales, axes)
             || self.filter.zip(other.filter).is_some_and(|(x, y)| x != y)
         {
             return None;
         }
         use Av2CompoundWeight::{Cwp, ImplicitMask};
-        let (blend, weights, denominator) = match weighting {
+        let (blend, weights, denominator) = match inputs.map(|(weight, _)| weight) {
             [None, None] => (Blend::EqualAverage, [1, 1], 2),
             [Some(ImplicitMask(a)), Some(ImplicitMask(b))]
-                if a.denominator == Av2ImplicitMask::DENOMINATOR
+                if scales.iter().all(Option::is_none)
+                    && a.denominator == Av2ImplicitMask::DENOMINATOR
                     && b.denominator == Av2ImplicitMask::DENOMINATOR =>
             {
                 // The border test uses the integer anchor before FIR

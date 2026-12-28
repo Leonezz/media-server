@@ -872,6 +872,195 @@ fn signed_cwp_preserves_unrounded_inputs_and_the_actual_weight_source() {
     );
 }
 
+// AVM 1.0.0. Use the signed CWP signal above at (j,i) on both streams,
+// including the respective t, limit, lag, depth and chroma settings.
+// Enable CWP and one-sided compound. Also disable warped-motion, warp-extend,
+// warp-delta, warp-causal and six-param-warp-delta. --resize-denominator=8.
+// 8-bit 48x48: cpu-used=3, qp=90, resize-mode=1, resize-kf-denominator=10.
+// avmdec rawvideo SHA-256 3b44902b594ad61d59d1d14f76696127c96cb2ca541eafc4458369405d065561.
+// 10-bit 60x60: cpu-used=5, qp=130, resize-mode=2, resize-kf-denominator=8.
+// avmdec rawvideo SHA-256 da09262fd3d49907a2db0323939b7b4bb1209c4c04a91172fb92c6d81e2963be.
+const MIXED_CWP: &str = "../../codec/av2/tests/data/avm-scaled-cwp-420-8.obu";
+const SCALED_PAIR: &str = "../../codec/av2/tests/data/avm-scaled-compound-420-10.obu";
+
+fn scaled_pair(file: &str, picture: &str, xy: &str, component: &str) -> Value {
+    let r = report(&[
+        "video",
+        "trace",
+        file,
+        "--picture",
+        picture,
+        "--xy",
+        xy,
+        "--component",
+        component,
+        "--require-complete",
+    ]);
+    let root = &r["data"]["graph"]["nodes"][0];
+    assert_eq!(root["value"], r["data"]["samples"]["value"]);
+    let ops = root["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2);
+    for (i, op) in ops.iter().enumerate() {
+        assert_eq!(op["operation"], "av2_compound_translation");
+        assert_eq!(op["ref_list"], i);
+        assert_eq!(op["ref_idx"], i);
+        assert_eq!(op["fractional_bits"], 4);
+        assert!(op.get("implicit_mask").is_none());
+    }
+    root.clone()
+}
+
+#[test]
+fn scaled_cwp_keeps_each_source_grid_for_explicit_and_inherited_weights() {
+    // AVM's two unrounded convolution inputs before joint CWP rounding.
+    for (file, xy, source, inputs, outputs) in [
+        (
+            MIXED_CWP,
+            "0,0",
+            "explicit",
+            [[2528, 1783], [2896, 2540], [2480, 2834]],
+            [170, 187, 149],
+        ),
+        (
+            MIXED_CWP,
+            "16,16",
+            "skip_candidate",
+            [[1632, 958], [1328, 1762], [1440, 1192]],
+            [113, 76, 94],
+        ),
+        (
+            SCALED_PAIR,
+            "0,0",
+            "explicit",
+            [[7202, 13505], [10354, 13210], [11302, 8437]],
+            [549, 692, 662],
+        ),
+        (
+            SCALED_PAIR,
+            "32,0",
+            "skip_candidate",
+            [[8577, 9931], [8363, 3233], [7721, 6722]],
+            [557, 443, 467],
+        ),
+    ] {
+        let mixed = file == MIXED_CWP;
+        let weights = if mixed { [20, -4] } else { [12, 4] };
+        for (p, plane) in ["y", "cb", "cr"].into_iter().enumerate() {
+            let root = scaled_pair(file, "2", xy, plane);
+            assert_eq!(root["value"], outputs[p]);
+            assert_eq!(root["blend"], "cwp");
+            for (i, op) in root["operations"].as_array().unwrap().iter().enumerate() {
+                let slot = if mixed { 1 - i } else { i };
+                assert_eq!(op["picture"], slot);
+                assert_eq!(op["slot"], slot);
+                assert_eq!(op["interpolated"], inputs[p][i]);
+                assert_eq!(
+                    op["cwp"],
+                    json!({"weight":weights[i],"denominator":16,"source":source})
+                );
+                let edges = op["edges"].as_array().unwrap();
+                let sub = if p == 0 { 1 } else { 2 };
+                if mixed && i == 0 {
+                    assert!(op.get("scale").is_none() && op.get("filter").is_none());
+                    assert_eq!(edges.len(), 1);
+                    assert_eq!(edges[0]["role"], "integer_sample");
+                    assert_eq!(op["reference_extent"], json!([48 / sub, 48 / sub]));
+                    continue;
+                }
+                let (size, extent, step) = if mixed {
+                    (38, 40, 811)
+                } else {
+                    [(40, 40, 931), (32, 32, 745)][i]
+                };
+                assert_eq!(edges.len(), 64);
+                assert_eq!(op["reference_extent"], json!([extent / sub, extent / sub]));
+                assert_eq!(op["scale"]["reference_size"], json!([size, size]));
+                assert_eq!(op["scale"]["step_1024"], json!([step, step]));
+                if source == "explicit" {
+                    assert_eq!(edges[0]["extended_from"], json!([-4, -4]));
+                    assert_eq!(edges[0]["at"], json!([0, 0]));
+                } else if !mixed {
+                    let x = if p == 0 {
+                        [29775, 23724]
+                    } else {
+                        [14880, 11808]
+                    };
+                    assert_eq!(op["scale"]["block_origin"], json!([32 / sub, 0]));
+                    let y = [-15, -108];
+                    assert_eq!(op["scale"]["start_1024"], json!([x[i], y[i]]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_average_retains_the_full_zero_phase_read_window() {
+    // Fixed filter at media bits [4663,4665) of coded picture 3.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixed.obu");
+    for (index, (filter, first, output)) in [
+        ("regular", 4076, 299),
+        ("smooth", 4557, 314),
+        ("sharp", 4082, 300),
+        ("bilinear", 4180, 303),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bytes = std::fs::read(SCALED_PAIR).unwrap();
+        assert_eq!(bytes[582] & 3, 0);
+        assert_eq!(bytes[583] & 0x80, 0);
+        bytes[582] |= (index as u8) >> 1;
+        bytes[583] |= (index as u8) << 7;
+        std::fs::write(&path, bytes).unwrap();
+        let root = scaled_pair(path.to_str().unwrap(), "3", "10,10", "y");
+        assert_eq!(root["blend"], "equal_average");
+        assert_eq!(root["value"], output);
+        for (i, op) in root["operations"].as_array().unwrap().iter().enumerate() {
+            assert!(op.get("cwp").is_none());
+            assert_eq!(op["picture"], [0, 2][i]);
+            assert_eq!(op["slot"], [0, 2][i]);
+            assert_eq!(op["scale"]["current_size"], json!([37, 37]));
+            assert_eq!(
+                op["scale"]["reference_size"],
+                json!([[40, 40], [44, 44]][i])
+            );
+            assert_eq!(op["filter"], filter);
+            assert_eq!(op["interpolated"], [first, 5504][i]);
+            assert_eq!(op["phase_16"], json!([[14, 14], [0, 0]][i]));
+            let edges = op["edges"].as_array().unwrap();
+            let bilinear = filter == "bilinear";
+            assert_eq!(edges.len(), if bilinear { 4 } else { [64, 8][i] });
+            if i == 1 {
+                let active = &edges[if bilinear { 0 } else { 3 }];
+                assert_eq!(active["role"]["fir"], json!([64, 64]));
+                assert_eq!(active["at"], json!([12, 12]));
+                assert_eq!(active["value"], 344);
+                assert_eq!(
+                    edges.iter().filter(|e| e["link"] == "loaded_only").count(),
+                    edges.len() - 1
+                );
+            }
+        }
+    }
+    // One column farther right would require a zero-weight prefetch
+    // outside the visible 44-wide input. No partial pair is allowed.
+    assert_eq!(scaled_pair(SCALED_PAIR, "3", "33,0", "y")["value"], 407);
+    probe(
+        &[
+            "video",
+            "trace",
+            SCALED_PAIR,
+            "--picture",
+            "3",
+            "--xy",
+            "34,0",
+        ],
+        4,
+    );
+}
+
 #[test]
 fn fractional_recursion_follows_only_the_four_active_chroma_taps() {
     // AVM 1.0.0 display 6 Cb(48,40)=90. Display 4 supplies four
