@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use analyzer_core::{AnalysisSession, FrameId, presentation::Restart};
-use analyzer_display_source::{FrameScan, Framed420, H26x420, Request, Sample};
-use analyzer_playback::{ColorConversion, display::PlaneFormat};
+use analyzer_display_source::{FrameScan, Framed420, H26xLayout, Request, Sample};
+use analyzer_playback::{ColorConversion, PlaneLayout, display::PlaneFormat};
 
 use super::Failure;
 
@@ -98,7 +98,7 @@ impl Timeline {
 }
 
 pub(super) enum Input {
-    Nalu(NalFormat, H26x420),
+    Nalu(NalFormat, H26xLayout),
     Frame(Framed420),
 }
 
@@ -121,28 +121,26 @@ impl Input {
             return None;
         }
         // Framed replay has already validated each action against one layout.
-        if let Self::Nalu(_, shape) = self {
-            let candidate = next.h26x_420()?;
-            if candidate.size != shape.size
-                || candidate.depth != shape.depth
-                || candidate.scan != shape.scan
-                || candidate.profile != shape.profile
-            {
-                return None;
-            }
+        if let Self::Nalu(_, shape) = self
+            && !shape.matches_picture(session, id)
+        {
+            return None;
         }
         Some(next.color())
     }
 
     pub(super) fn output(&self) -> Option<PlaneFormat> {
-        let depth = match self {
-            Self::Nalu(_, shape) => shape.depth,
-            Self::Frame(shape) => shape.profile.depth(),
+        let (sampling, depth) = match self {
+            Self::Nalu(_, shape) => (shape.sampling, shape.depth),
+            Self::Frame(shape) => (PlaneLayout::Yuv420, shape.profile.depth()),
         };
-        match depth {
-            8 => Some(PlaneFormat::Nv12),
-            10 => Some(PlaneFormat::P010Le),
-            12 => Some(PlaneFormat::P012Le),
+        match (sampling, depth) {
+            (PlaneLayout::Yuv420, 8) => Some(PlaneFormat::Nv12),
+            (PlaneLayout::Yuv420, 10) => Some(PlaneFormat::P010Le),
+            (PlaneLayout::Yuv420, 12) => Some(PlaneFormat::P012Le),
+            (PlaneLayout::Yuv444, 8) => Some(PlaneFormat::Y444),
+            (PlaneLayout::Yuv444, 10) => Some(PlaneFormat::Y444TenLe),
+            (PlaneLayout::Yuv444, 12) => Some(PlaneFormat::Y444TwelveLe),
             _ => None,
         }
     }
@@ -179,7 +177,7 @@ impl Batch {
         let following = MAX_PICTURES - 1;
         let (input, samples): (_, Vec<_>) = if let Some(format) = NalFormat::parse(request.format())
         {
-            let shape = request.h26x_420()?;
+            let shape = request.h26x_layout()?;
             let samples = match shape.scan {
                 FrameScan::AvcFieldPair(_) => request
                     .avc_field_batch(following, cancelled)?
@@ -237,6 +235,15 @@ impl Batch {
             }
             let (s, output) = &group[0];
             let id = s.id;
+            // An earlier coded picture can select another SPS without
+            // changing the sample entry. Its mapped planes still have to
+            // describe the same negotiated batch, even if discarded.
+            if id < target
+                && let Input::Nalu(_, shape) = &input
+                && !shape.matches_picture(session, id)
+            {
+                return None;
+            }
             let mut lo = earliest.min(s.pts).min(s.dts.unwrap_or(s.pts));
             let mut hi = latest.max(s.pts).max(s.dts.unwrap_or(s.pts));
             if let Output::WithSecondField(second) = output {
@@ -395,7 +402,7 @@ mod tests {
         for target in [ids[0], ids[1]] {
             let request = Request::new(&session, target).unwrap();
             for (field, prior) in [(0, 1), (1, 0), (1, 1)] {
-                let input = Input::Nalu(NalFormat::Avc, request.h26x_420().unwrap());
+                let input = Input::Nalu(NalFormat::Avc, request.h26x_layout().unwrap());
                 let mut pairs = request.avc_field_batch(1, &mut || false).unwrap();
                 pairs[1][field].pts = pairs[0][prior].pts;
                 let samples = pairs
@@ -435,7 +442,7 @@ mod tests {
             let request = Request::new(&session, target).unwrap();
             let input = Input::Nalu(
                 NalFormat::parse(request.format()).unwrap(),
-                request.h26x_420().unwrap(),
+                request.h26x_layout().unwrap(),
             );
             let mut samples: Vec<_> = request
                 .batch(1, &mut || false)

@@ -80,14 +80,14 @@ fn sample(format: gstreamer_video::VideoFormat, crop: bool) -> gst::Sample {
     let mut bytes = vec![0_u8; info.size()];
     let split = info.offset()[1];
     let data = match format {
-        VideoFormat::Nv12 => [235, 128],
-        VideoFormat::P01010le => [940, 512],
+        VideoFormat::Nv12 | VideoFormat::Y444 => [235, 128],
+        VideoFormat::P01010le | VideoFormat::Y44416le => [940, 512],
         VideoFormat::P012Le => [3760, 2048],
         _ => unreachable!(),
     };
     let (y, uv) = bytes.split_at_mut(split);
     for (buf, code) in [y, uv].into_iter().zip(data) {
-        if format == VideoFormat::Nv12 {
+        if matches!(format, VideoFormat::Nv12 | VideoFormat::Y444) {
             buf.fill(code as u8);
         } else {
             let shift = if format == VideoFormat::P012Le { 4 } else { 6 };
@@ -134,6 +134,17 @@ fn mapped_samples_must_match_the_indexed_geometry_precision_and_range() {
             VideoFormat::P012Le,
             PlaneFormat::P012Le,
             PlaneFormat::P010Le,
+        ),
+        (VideoFormat::Y444, PlaneFormat::Y444, PlaneFormat::Nv12),
+        (
+            VideoFormat::Y44416le,
+            PlaneFormat::Y444TenLe,
+            PlaneFormat::P010Le,
+        ),
+        (
+            VideoFormat::Y44416le,
+            PlaneFormat::Y444TwelveLe,
+            PlaneFormat::P012Le,
         ),
     ] {
         let raw = sample(format, false);

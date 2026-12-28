@@ -10,25 +10,34 @@ pub enum PlaneFormat {
     Nv12,
     P010Le,
     P012Le,
+    Y444,
+    /// Ten significant bits in the high end of planar 16-bit LE samples.
+    Y444TenLe,
+    /// Twelve significant bits in the high end of planar 16-bit LE samples.
+    Y444TwelveLe,
 }
 
 impl PlaneFormat {
     pub fn depth(self) -> u8 {
         match self {
-            Self::Nv12 => 8,
-            Self::P010Le => 10,
-            Self::P012Le => 12,
+            Self::Nv12 | Self::Y444 => 8,
+            Self::P010Le | Self::Y444TenLe => 10,
+            Self::P012Le | Self::Y444TwelveLe => 12,
+        }
+    }
+
+    pub fn plane_count(self) -> u32 {
+        match self {
+            Self::Nv12 | Self::P010Le | Self::P012Le => 2,
+            Self::Y444 | Self::Y444TenLe | Self::Y444TwelveLe => 3,
         }
     }
 
     pub fn bytes_per_code(self) -> usize {
-        match self {
-            Self::Nv12 => 1,
-            Self::P010Le | Self::P012Le => 2,
-        }
+        usize::from(self.depth()).div_ceil(8)
     }
 
-    /// P010 and P012 store each code in the high bits of a little-endian word.
+    /// High-bit-depth surfaces store each code at the top of a little-endian word.
     pub fn padding_bits(self) -> u8 {
         (self.bytes_per_code() * 8) as u8 - self.depth()
     }
@@ -57,35 +66,44 @@ enum ChromaGrid {
     InterleavedFields,
 }
 
-/// 4:2:0 with independent byte strides for Y and interleaved CbCr.
-pub struct BiPlanar420<'a> {
+enum Chroma<'a> {
+    Interleaved420(Plane<'a>, ChromaGrid),
+    Planar444(Plane<'a>, Plane<'a>),
+}
+
+/// Borrowed YUV planes, each with its own validated byte stride.
+pub struct MappedYuv<'a> {
     format: PlaneFormat,
     size: [u32; 2],
     y: Plane<'a>,
-    uv: Plane<'a>,
-    grid: ChromaGrid,
+    chroma: Chroma<'a>,
     full_range: Option<bool>,
 }
 
-impl<'a> BiPlanar420<'a> {
-    pub fn new(
-        format: PlaneFormat,
-        size: [u32; 2],
-        luma: (&'a [u8], usize),
-        chroma: (&'a [u8], usize),
-    ) -> Option<Self> {
+impl<'a> MappedYuv<'a> {
+    /// Planes are Y, CbCr for 4:2:0 and Y, Cb, Cr for 4:4:4.
+    pub fn new(format: PlaneFormat, size: [u32; 2], planes: &[(&'a [u8], usize)]) -> Option<Self> {
         let [w, h] = size.map(|n| n as usize);
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || planes.len() != format.plane_count() as usize {
             return None;
         }
         let bytes = format.bytes_per_code();
+        let row = w.checked_mul(bytes)?;
+        let (luma, chroma) = planes.split_first()?;
+        let chroma = match chroma {
+            [uv] => Chroma::Interleaved420(
+                Plane::new(*uv, w.div_ceil(2).checked_mul(2 * bytes)?, h.div_ceil(2))?,
+                ChromaGrid::Frame,
+            ),
+            [cb, cr] => Chroma::Planar444(Plane::new(*cb, row, h)?, Plane::new(*cr, row, h)?),
+            _ => return None,
+        };
         Some(Self {
             format,
             size,
             full_range: None,
-            grid: ChromaGrid::Frame,
-            y: Plane::new(luma, w.checked_mul(bytes)?, h)?,
-            uv: Plane::new(chroma, w.div_ceil(2).checked_mul(2 * bytes)?, h.div_ceil(2))?,
+            y: Plane::new(*luma, row, h)?,
+            chroma,
         })
     }
 
@@ -94,7 +112,10 @@ impl<'a> BiPlanar420<'a> {
         if !self.size[1].is_multiple_of(4) {
             return None;
         }
-        self.grid = ChromaGrid::InterleavedFields;
+        let Chroma::Interleaved420(_, grid) = &mut self.chroma else {
+            return None;
+        };
+        *grid = ChromaGrid::InterleavedFields;
         Some(self)
     }
 
@@ -130,9 +151,11 @@ impl<'a> BiPlanar420<'a> {
         let center = |i: u32, input: u32, output: u32| {
             ((2 * u64::from(i) + 1) * u64::from(input) / (2 * u64::from(output))) as usize
         };
-        let sample = |row: &[u8], i: usize| match self.format {
-            PlaneFormat::Nv12 => u16::from(row[i]),
-            PlaneFormat::P010Le | PlaneFormat::P012Le => {
+        let bytes = self.format.bytes_per_code();
+        let sample = |row: &[u8], i: usize| {
+            if bytes == 1 {
+                u16::from(row[i])
+            } else {
                 u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) >> self.format.padding_bits()
             }
         };
@@ -143,15 +166,20 @@ impl<'a> BiPlanar420<'a> {
             }
             let y = center(py, height, h);
             let luma = self.y.row(y);
-            let chroma = self.uv.row(match self.grid {
-                ChromaGrid::Frame => y / 2,
-                ChromaGrid::InterleavedFields => crate::frame::field_chroma_row(y),
-            });
+            let (cb, cr, subsampled) = match &self.chroma {
+                Chroma::Interleaved420(uv, grid) => {
+                    let row = uv.row(match grid {
+                        ChromaGrid::Frame => y / 2,
+                        ChromaGrid::InterleavedFields => crate::frame::field_chroma_row(y),
+                    });
+                    (row, &row[bytes..], true)
+                }
+                Chroma::Planar444(cb, cr) => (cb.row(y), cr.row(y), false),
+            };
             for px in 0..w {
                 let x = center(px, width, w);
-                let c = x & !1;
-                let (r, g, b) =
-                    renderer.rgb([sample(luma, x), sample(chroma, c), sample(chroma, c + 1)]);
+                let c = if subsampled { x & !1 } else { x };
+                let (r, g, b) = renderer.rgb([sample(luma, x), sample(cb, c), sample(cr, c)]);
                 pixels.extend_from_slice(&[b, g, r, 255]);
             }
         }
@@ -175,7 +203,7 @@ mod tests {
     fn strided_odd_nv12_uses_the_center_of_each_output_pixel() {
         let y = [16, 72, 235, 1, 1, 80, 150, 170, 2, 2, 95, 190, 210];
         let uv = [128, 128, 90, 121, 13, 14, 150, 144, 128, 128];
-        let source = BiPlanar420::new(PlaneFormat::Nv12, [3, 3], (&y, 5), (&uv, 6)).unwrap();
+        let source = MappedYuv::new(PlaneFormat::Nv12, [3, 3], &[(&y, 5), (&uv, 6)]).unwrap();
         let (w, h, bytes) = source
             .render(ID, color(), DisplayBounds::new(2, 2), &mut || false)
             .unwrap()
@@ -200,7 +228,7 @@ mod tests {
         let luma = [128; 24];
         let uv = [48, 128, 0, 94, 128, 0, 152, 128, 0, 207, 128, 0];
         let source = |h| {
-            BiPlanar420::new(PlaneFormat::Nv12, [2, h], (&luma, 3), (&uv, 3))
+            MappedYuv::new(PlaneFormat::Nv12, [2, h], &[(&luma, 3), (&uv, 3)])
                 .unwrap()
                 .with_interleaved_fields()
         };
@@ -232,7 +260,7 @@ mod tests {
         };
         let y = codes(&[64, 132, 640, 940]);
         let uv = codes(&[550, 482]);
-        let source = BiPlanar420::new(PlaneFormat::P010Le, [2, 2], (&y, 4), (&uv, 4)).unwrap();
+        let source = MappedYuv::new(PlaneFormat::P010Le, [2, 2], &[(&y, 4), (&uv, 4)]).unwrap();
         for transfer in [16, 18] {
             let hdr =
                 ColorConversion::new(VideoColor::new(9, transfer, 9, false), DefaultMatrix::Bt709);
@@ -262,7 +290,7 @@ mod tests {
             .collect::<Vec<_>>();
         uv.extend([0xff; 6]);
         uv.extend([2001, 1941, 2161, 2079].into_iter().flat_map(pack));
-        let source = BiPlanar420::new(PlaneFormat::P012Le, [3, 3], (&y, 10), (&uv, 14)).unwrap();
+        let source = MappedYuv::new(PlaneFormat::P012Le, [3, 3], &[(&y, 10), (&uv, 14)]).unwrap();
         for full in [false, true] {
             let color = ColorConversion::new(VideoColor::new(1, 1, 1, full), DefaultMatrix::Bt709);
             let (_, _, pixels) = source
@@ -281,7 +309,66 @@ mod tests {
                 assert_eq!(pixel, &[b, g, r, 255]);
             }
         }
-        assert!(BiPlanar420::new(PlaneFormat::P012Le, [3, 3], (&y, 10), (&uv[..21], 14)).is_none());
+        assert!(
+            MappedYuv::new(PlaneFormat::P012Le, [3, 3], &[(&y, 10), (&uv[..21], 14)]).is_none()
+        );
+    }
+
+    #[test]
+    fn planar_444_samples_each_component_at_the_same_position_with_independent_strides() {
+        for (format, bits) in [
+            (PlaneFormat::Y444, 8),
+            (PlaneFormat::Y444TenLe, 10),
+            (PlaneFormat::Y444TwelveLe, 12),
+        ] {
+            let bytes = format.bytes_per_code();
+            let code = |base: u16, i: u16| ((base + i * 5) << (bits - 8)) + (i % (1 << (bits - 8)));
+            let plane = |base, stride| {
+                let mut data = Vec::new();
+                for y in 0..3 {
+                    data.resize(y * stride, 0xff);
+                    for x in 0..3 {
+                        let v = code(base, (y * 3 + x) as u16);
+                        if bits == 8 {
+                            data.push(v as u8);
+                        } else {
+                            let padding = 16 - bits;
+                            data.extend(((v << padding) | ((1 << padding) - 1)).to_le_bytes());
+                        }
+                    }
+                }
+                data
+            };
+            let [a, b, c] = [3 * bytes + 2, 3 * bytes + 4, 3 * bytes + 1];
+            let (y, cb, cr) = (plane(72, a), plane(85, b), plane(103, c));
+            let planes = [(y.as_slice(), a), (cb.as_slice(), b), (cr.as_slice(), c)];
+            let surface = MappedYuv::new(format, [3, 3], &planes).unwrap();
+            let (_, _, pixels) = surface
+                .render(ID, color(), DisplayBounds::new(3, 3), &mut || false)
+                .unwrap()
+                .into_bgra();
+            let renderer = color().renderer(bits);
+            for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (r, g, b) = renderer.rgb([72, 85, 103].map(|base| code(base, i as u16)));
+                assert_eq!(pixel, &[b, g, r, 255], "{format:?} at {i}");
+            }
+            assert!(MappedYuv::new(format, [3, 3], &planes[..2]).is_none());
+            assert!(MappedYuv::new(PlaneFormat::Nv12, [3, 3], &planes).is_none());
+            for i in 0..3 {
+                let mut short = planes;
+                short[i].0 = &short[i].0[..short[i].0.len() - 1];
+                assert!(MappedYuv::new(format, [3, 3], &short).is_none());
+                let mut narrow = planes;
+                narrow[i].1 = 3 * bytes - 1;
+                assert!(MappedYuv::new(format, [3, 3], &narrow).is_none());
+            }
+            assert!(
+                MappedYuv::new(format, [1, 4], &[(&[0; 8][..], 2); 3])
+                    .unwrap()
+                    .with_interleaved_fields()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -292,7 +379,7 @@ mod tests {
         };
         let conversion = ColorConversion::new(signal, DefaultMatrix::Bt709);
         for (full, level) in [(false, 0), (true, 16)] {
-            let image = BiPlanar420::new(PlaneFormat::Nv12, [1, 1], (&[16], 1), (&[128, 128], 2))
+            let image = MappedYuv::new(PlaneFormat::Nv12, [1, 1], &[(&[16], 1), (&[128, 128], 2)])
                 .unwrap()
                 .with_range(Some(full))
                 .render(ID, conversion, DisplayBounds::new(1, 1), &mut || false)
@@ -307,7 +394,7 @@ mod tests {
         let bytes = [128; 32];
         let invalid = |size, stride, y: &[u8], uv: &[u8]| {
             assert!(
-                BiPlanar420::new(PlaneFormat::P010Le, size, (y, stride), (uv, stride)).is_none()
+                MappedYuv::new(PlaneFormat::P010Le, size, &[(y, stride), (uv, stride)]).is_none()
             );
         };
         invalid([0, 1], 4, &bytes, &bytes);
@@ -316,7 +403,7 @@ mod tests {
         invalid([3, 3], 8, &bytes, &bytes[..15]);
         invalid([2, 4], usize::MAX, &bytes, &bytes);
         invalid([u32::MAX, u32::MAX], usize::MAX, &bytes, &bytes);
-        let src = BiPlanar420::new(PlaneFormat::Nv12, [2, 4], (&bytes, 2), (&bytes, 2)).unwrap();
+        let src = MappedYuv::new(PlaneFormat::Nv12, [2, 4], &[(&bytes, 2), (&bytes, 2)]).unwrap();
         let mut count = 0;
         assert!(
             src.render(ID, color(), DisplayBounds::new(2, 4), &mut || {

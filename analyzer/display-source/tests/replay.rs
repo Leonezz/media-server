@@ -24,7 +24,7 @@ fn chunked_replay_shares_local_ranges_and_joins_only_split_samples() {
     };
     assert_eq!(header.as_ptr(), raw[entry.clone()].as_ptr());
     assert_eq!(
-        request.h26x_420().unwrap().initialization.as_ptr(),
+        request.h26x_layout().unwrap().initialization.as_ptr(),
         raw[config.clone()].as_ptr()
     );
     let planned = request.plan(None, &mut || false).unwrap();
@@ -42,7 +42,7 @@ fn chunked_replay_shares_local_ranges_and_joins_only_split_samples() {
         };
         assert_eq!(&header[..], &raw[entry.clone()]);
         assert_eq!(
-            request.h26x_420().unwrap().initialization,
+            request.h26x_layout().unwrap().initialization,
             &raw[config.clone()]
         );
         let planned = request.plan(None, &mut || false).unwrap();
@@ -600,10 +600,17 @@ fn the_portable_420_description_uses_the_bound_parameter_bytes() {
     )
     .unwrap();
     let mkv = matroska_hevc();
-    let a = Request::new(&mp4, FrameId(1)).unwrap().h26x_420().unwrap();
-    let b = Request::new(&mkv, FrameId(1)).unwrap().h26x_420().unwrap();
+    let a = Request::new(&mp4, FrameId(1))
+        .unwrap()
+        .h26x_layout()
+        .unwrap();
+    let b = Request::new(&mkv, FrameId(1))
+        .unwrap()
+        .h26x_layout()
+        .unwrap();
     assert_eq!(a, b);
     assert_eq!(a.depth, 10);
+    assert_eq!(a.sampling, analyzer_playback::PlaneLayout::Yuv420);
     assert_eq!(
         a.initialization,
         mp4.source
@@ -624,7 +631,12 @@ fn the_portable_420_description_uses_the_bound_parameter_bytes() {
         None,
     )
     .unwrap();
-    assert!(Request::new(&vp9, FrameId(1)).unwrap().h26x_420().is_none());
+    assert!(
+        Request::new(&vp9, FrameId(1))
+            .unwrap()
+            .h26x_layout()
+            .is_none()
+    );
 }
 
 fn matroska_avc<'a>(
@@ -920,7 +932,7 @@ fn active_mp4_parameters_follow_the_picture_without_rewriting_the_source() {
                     matches!(original.description(), Description::Iso(b) if b == &bytes[entry.range.clone()])
                 );
                 assert_eq!(
-                    original.h26x_420().unwrap().initialization,
+                    original.h26x_layout().unwrap().initialization,
                     &bytes[config.payload_range.clone()]
                 );
                 assert_eq!(
@@ -998,7 +1010,7 @@ fn identity_requires_coded_full_range_and_matching_container_signal() {
             request.color().matrix(),
             analyzer_playback::YuvMatrix::Identity
         );
-        assert!(request.h26x_420().is_none());
+        assert!(request.h26x_layout().is_none());
         assert!(request.plan(None, &mut || false).is_some());
     }
     // Change only nclx. A disagreement must not be hidden by the priority
@@ -1084,7 +1096,7 @@ fn the_first_hls_media_sequence_can_bind_to_an_unnumbered_init() {
                     assert_eq!(binding.generation, Some(0));
                 }
                 let request = Request::for_active_parameters(&session, f.id).unwrap();
-                assert!(request.h26x_420().is_none());
+                assert!(request.h26x_layout().is_none());
                 assert!(request.plan(None, &mut || false).is_some());
                 pictures += 1;
             }
@@ -1277,7 +1289,7 @@ fn preroll_compares_the_active_chain_across_pending_revisions() {
         let b = Request::for_active_parameters(&session, delta.id).unwrap();
         assert_eq!(b.anchor(), first.id);
         assert_ne!(a.key(), b.key());
-        assert!(b.h26x_420().is_none());
+        assert!(b.h26x_layout().is_none());
         let old = a.plan(None, &mut || false).unwrap().position;
         for previous in [None, Some(old)] {
             let replay = b.plan(previous, &mut || false);
@@ -1348,7 +1360,9 @@ fn avc_frame_pictures_remain_eligible_in_a_field_capable_sequence() {
     assert_eq!(frames.len(), 12);
     for frame in frames {
         let request = Request::new(&session, frame.id).unwrap();
-        let shape = request.h26x_420().expect("a complete non-adaptive frame");
+        let shape = request
+            .h26x_layout()
+            .expect("a complete non-adaptive frame");
         assert_eq!(shape.size, [256, 160]);
         assert_eq!(shape.depth, 8);
         assert_eq!(shape.scan, FrameScan::AvcFrameInFieldSequence);
@@ -1418,7 +1432,7 @@ fn avc_prefetch_keeps_whole_frames_and_stops_before_independent_fields_or_mbaff(
         Request::for_active_parameters(&mbaff, FrameId(1)),
     ] {
         let request = request.unwrap();
-        assert!(request.h26x_420().is_none());
+        assert!(request.h26x_layout().is_none());
         assert!(request.plan(None, &mut || false).is_none());
         assert!(request.batch(8, &mut || false).is_none());
     }
@@ -1506,7 +1520,7 @@ fn avc_field_replay_preserves_both_samples_and_never_prefetches_half_a_pair() {
         let request = Request::new(&session, id).unwrap();
         assert!(request.plan(None, &mut || false).is_none());
         assert_eq!(
-            request.h26x_420().unwrap().scan,
+            request.h26x_layout().unwrap().scan,
             FrameScan::AvcFieldPair(FieldParity::Top)
         );
         let replay = request.avc_field_batch(0, &mut || false).unwrap();

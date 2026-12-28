@@ -17,7 +17,7 @@ pub use description::{Description, RequiredOutput};
 use description::{InBand, Initialization};
 pub use framed::{FrameProfile, FrameSample, Framed420};
 pub use h26x::{
-    ActiveParameters, FrameScan, H26x420, H26xProfile, ParameterSets, prefer_native_cold_still,
+    ActiveParameters, FrameScan, H26xLayout, H26xProfile, ParameterSets, prefer_native_cold_still,
 };
 
 use limits::MAX_SAMPLE;

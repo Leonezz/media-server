@@ -8,7 +8,7 @@ use analyzer_display_source::{FrameProfile, Request};
 use analyzer_inputs::Inputs;
 use analyzer_playback::{
     ChannelView, Playback,
-    display::{DisplayBackend, DisplayBounds, DisplaySurface},
+    display::{DisplayBackend, DisplayBounds, DisplaySurface, PlaneFormat},
 };
 
 use analyzer_runtime::thumbnails;
@@ -93,17 +93,25 @@ fn generate(dir: &Path, profile: FrameProfile, delayed: bool) {
     }
 }
 
-fn compare(image: DisplaySurface, expected: &[u8], id: FrameId, bounds: DisplayBounds) {
+fn compare(
+    image: DisplaySurface,
+    expected: &[u8],
+    id: FrameId,
+    bounds: DisplayBounds,
+    [source_w, source_h]: [u32; 2],
+) {
     let (width, height, bytes) = image.into_bgra();
-    assert_eq!(Some((width, height)), bounds.fit(256, 160));
+    assert_eq!(Some((width, height)), bounds.fit(source_w, source_h));
+    let (source_w, source_h) = (source_w as usize, source_h as usize);
+    assert_eq!(expected.len(), source_w * source_h * 4);
     let width = width as usize;
     let height = height as usize;
     let mut differences = 0;
     let mut peak = 0;
     for (index, bgra) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let x = (2 * (index % width) + 1) * 256 / (2 * width);
-        let y = (2 * (index / width) + 1) * 160 / (2 * height);
-        let start = 4 * (y * 256 + x);
+        let x = (2 * (index % width) + 1) * source_w / (2 * width);
+        let y = (2 * (index / width) + 1) * source_h / (2 * height);
+        let start = 4 * (y * source_w + x);
         let original = &expected[start..start + 4];
         differences += usize::from(bgra != original);
         for (a, b) in bgra.iter().zip(original) {
@@ -208,16 +216,23 @@ fn check(
         );
         for (record, image) in images {
             assert!(remaining.remove(&record));
-            compare(image.surface().unwrap(), &references[&record], record, full);
+            compare(
+                image.surface().unwrap(),
+                &references[&record],
+                record,
+                full,
+                size,
+            );
         }
     }
-    check_thumbnails(session, &displays, &references);
+    check_thumbnails(session, &displays, &references, [256, 160]);
 }
 
 fn check_thumbnails(
     session: &AnalysisSession,
     displays: &[FrameId],
     references: &std::collections::HashMap<FrameId, Vec<u8>>,
+    size: [u32; 2],
 ) {
     let thumb = DisplayBounds::new(63, 41);
     let mut renderer = Renderer::default();
@@ -227,7 +242,7 @@ fn check_thumbnails(
         let image = renderer
             .render(session, id, thumb, &mut || false)
             .unwrap_or_else(|| panic!("thumbnail {id:?}"));
-        compare(image, &references[&id], id, thumb);
+        compare(image, &references[&id], id, thumb, size);
     }
     // Exercise the runtime's actual supersampling and final thumbnail
     // filter. The hardware-only run has no native provider to fall back to.
@@ -313,7 +328,7 @@ fn avc_paired_fields() {
     ] {
         let request = Request::new(s, ids[0]).unwrap();
         assert_eq!(
-            request.h26x_420().unwrap().scan,
+            request.h26x_layout().unwrap().scan,
             analyzer_display_source::FrameScan::AvcFieldPair(first)
         );
         let batch = Batch::prepare(s, &request, ids[0], &mut || false).unwrap();
@@ -329,12 +344,13 @@ fn avc_paired_fields() {
 }
 
 fn check_nalu(session: &AnalysisSession, ids: &[FrameId]) {
-    let bounds = DisplayBounds::new(256, 160);
     let mut references = std::collections::HashMap::new();
     let mut native = playback().video();
     let mut renderer = Renderer::default();
     let request = Request::new(session, ids[0]).unwrap();
     let batch = Batch::prepare(session, &request, ids[0], &mut || false).unwrap();
+    let size = batch.input.size();
+    let bounds = DisplayBounds::new(size[0], size[1]);
     eprintln!(
         "H.26x display on {}",
         pipeline::factory(&batch.input).unwrap()
@@ -348,7 +364,7 @@ fn check_nalu(session: &AnalysisSession, ids: &[FrameId]) {
         let image = renderer
             .render(session, id, bounds, &mut || false)
             .unwrap_or_else(|| panic!("hardware record {id:?}"));
-        compare(image, &expected, id, bounds);
+        compare(image, &expected, id, bounds, size);
         references.insert(id, expected);
     }
     for i in [11, 0, 7, 2, 9] {
@@ -356,9 +372,9 @@ fn check_nalu(session: &AnalysisSession, ids: &[FrameId]) {
         let image = Renderer::default()
             .render(session, id, bounds, &mut || false)
             .unwrap();
-        compare(image, &references[&id], id, bounds);
+        compare(image, &references[&id], id, bounds, size);
     }
-    check_thumbnails(session, ids, &references);
+    check_thumbnails(session, ids, &references, size);
 }
 
 fn exercise(profile: FrameProfile, delayed: bool) {
@@ -542,12 +558,12 @@ fn black_va_picture_does_not_poison_prefetch_or_cool_down_the_track() {
         if i == 1 {
             assert!(expected.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
             if let Some(image) = output {
-                compare(image, &expected, id, bounds);
+                compare(image, &expected, id, bounds, [256, 160]);
             } else {
                 eprintln!("VA full-range black fell back only at {id:?}");
             }
         } else {
-            compare(output.unwrap(), &expected, id, bounds);
+            compare(output.unwrap(), &expected, id, bounds, [256, 160]);
         }
         if i <= 1 {
             assert!(worker.cache.as_ref().unwrap().images.contains_key(&ids[2]));
@@ -629,11 +645,9 @@ fn hevc_clip(dir: &Path, pixel: &str, size: &str) -> AnalysisSession {
     Inputs::open_file(dir.join("hevc.mp4")).unwrap()
 }
 
-#[test]
-#[ignore = "requires ffmpeg, libx265 and Windows NVDEC HEVC Main 12 hardware"]
-fn nvdec_hevc_main_12() {
+fn check_nvdec_hevc(pixel: &str, size: &str, profile: &str, expected: PlaneFormat) {
     let dir = tempfile::tempdir().unwrap();
-    let s = hevc_clip(dir.path(), "yuv420p12le", "256x160");
+    let s = hevc_clip(dir.path(), pixel, size);
     let mut ids: Vec<_> = s
         .frames
         .iter()
@@ -645,18 +659,36 @@ fn nvdec_hevc_main_12() {
     assert!(!ids.is_sorted());
     let request = Request::new(&s, ids[0]).unwrap();
     let batch = Batch::prepare(&s, &request, ids[0], &mut || false).unwrap();
-    assert_eq!(
-        batch.output,
-        analyzer_playback::display::PlaneFormat::P012Le
-    );
+    assert_eq!(batch.output, expected);
     assert_eq!(pipeline::factory(&batch.input), Some("nvh265dec"));
     gstreamer::init().unwrap();
     let caps = crate::caps::input(&batch);
     assert_eq!(
         caps.structure(0).unwrap().get::<&str>("profile").unwrap(),
-        "main-12"
+        profile
     );
+    eprintln!("{profile} {pixel} {size} {expected:?}");
     check_nalu(&s, &ids);
+}
+
+#[test]
+#[ignore = "requires ffmpeg, libx265 and Windows NVDEC HEVC Main 12 hardware"]
+fn nvdec_hevc_main_12() {
+    check_nvdec_hevc("yuv420p12le", "256x160", "main-12", PlaneFormat::P012Le);
+}
+
+#[test]
+#[ignore = "requires ffmpeg, multilib libx265 and Windows NVDEC HEVC 4:4:4 hardware"]
+fn nvdec_hevc_444() {
+    for (pixel, profile, output) in [
+        ("yuv444p", "main-444", PlaneFormat::Y444),
+        ("yuv444p10le", "main-444-10", PlaneFormat::Y444TenLe),
+        ("yuv444p12le", "main-444-12", PlaneFormat::Y444TwelveLe),
+    ] {
+        for size in ["256x160", "258x162"] {
+            check_nvdec_hevc(pixel, size, profile, output);
+        }
+    }
 }
 
 #[test]

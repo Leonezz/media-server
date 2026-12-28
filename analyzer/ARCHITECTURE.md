@@ -1005,13 +1005,18 @@ Discard the resume point on failure.
 
 On Linux and Windows, `gstreamer-video` selects an explicit hardware
 [decoder](gstreamer/src/pipeline.rs). Linux uses VA. Windows uses D3D11
-for 8/10-bit AVC, HEVC, VP9 and AV1. It selects NVDEC for VP8, 12-bit VP9
-Profile 2 and 12-bit HEVC Main 12. HEVC uses the active SPS and the nine
-constraint flags in ITU-T H.265 Table A.2. VP9 checks the configuration and
-the restart picture, then every new intra header. Require P012_LE at both
-negotiation and mapping for 12-bit output. Read each plane with its own
-stride and keep the high 12 bits until color conversion. Decline an
-unsupported profile separately from a missing plugin or mapping failure.
+for 8/10-bit 4:2:0 AVC, HEVC, VP9 and AV1. It selects NVDEC for VP8,
+12-bit VP9 Profile 2, HEVC Main 12 and HEVC Main 4:4:4 at 8, 10 or 12 bits.
+HEVC uses the active SPS and the nine constraint flags in ITU-T H.265
+Table A.2. Compare the active layout and profile even for discarded
+preroll. VP9 checks the configuration and the restart picture, then
+every new intra header. Require P012_LE for 12-bit 4:2:0. For 4:4:4,
+require three full-size planes in Y444 or Y444_16LE. Resolve the number
+of significant high bits from the SPS and require the negotiated format
+again on the mapped frame. The [borrowed planes](playback/src/display/mapped.rs)
+have independent strides. Only 4:2:0 uses subsampled chroma coordinates.
+Keep all significant bits until color conversion. Decline an unsupported
+profile separately from a missing plugin or mapping failure.
 The [shared replay planner](display-source/src/framed.rs)
 checks the restart and 4:2:0 layout, separates VP9 superframes and AV1 frame
 units, and inserts matching sequence and metadata OBUs when the sequence

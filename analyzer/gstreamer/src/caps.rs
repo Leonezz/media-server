@@ -1,6 +1,7 @@
 //! Negotiate access units against the hardware decoder's sink template.
 //! Codec data and coded geometry come from the same indexed description.
 use analyzer_display_source::{FrameProfile, H26xProfile};
+use analyzer_playback::display::PlaneFormat;
 use codec_hevc::ptl::{HevcProfileIdc, HevcProfileSpace, HevcProfileTierLevel, HevcRangeProfile};
 use gstreamer as gst;
 
@@ -15,6 +16,9 @@ enum HevcProfile {
     Main10,
     MainStillPicture,
     Main12,
+    Main444,
+    Main444Ten,
+    Main444Twelve,
 }
 
 impl HevcProfile {
@@ -34,6 +38,9 @@ impl HevcProfile {
             .map(|&(_, profile)| profile)
             .or_else(|| match ptl.range_profile()? {
                 HevcRangeProfile::Main12 => Some(Self::Main12),
+                HevcRangeProfile::Main444 => Some(Self::Main444),
+                HevcRangeProfile::Main444Ten => Some(Self::Main444Ten),
+                HevcRangeProfile::Main444Twelve => Some(Self::Main444Twelve),
                 _ => None,
             })
     }
@@ -44,20 +51,27 @@ impl HevcProfile {
             Self::Main10 => "main-10",
             Self::MainStillPicture => "main-still-picture",
             Self::Main12 => "main-12",
+            Self::Main444 => "main-444",
+            Self::Main444Ten => "main-444-10",
+            Self::Main444Twelve => "main-444-12",
         }
     }
 }
 
-/// This NVDEC route has been verified only for true 12-bit Main 12.
-/// A shallower Main 12 stream is legal, but must not reach VA or D3D11
-/// as Main/Main 10. Other 8/10-bit extensions keep their existing caps probe.
-pub(super) fn matches_depth(value: H26xProfile, depth: u8) -> bool {
+/// Only advertise a range-extension profile with its verified surface.
+/// Shallower samples are legal, but must not reach VA or D3D11 under a
+/// different profile. Other 4:2:0 extensions retain their existing caps probe.
+pub(super) fn matches_output(value: H26xProfile, output: PlaneFormat) -> bool {
+    use PlaneFormat::*;
     match value {
-        H26xProfile::Avc { .. } => matches!(depth, 8 | 10),
+        H26xProfile::Avc { .. } => matches!(output, Nv12 | P010Le),
         H26xProfile::Hevc(ptl) => match HevcProfile::resolve(ptl) {
-            Some(HevcProfile::Main12) => depth == 12,
-            Some(HevcProfile::Main | HevcProfile::MainStillPicture) => depth == 8,
-            Some(HevcProfile::Main10) | None => matches!(depth, 8 | 10),
+            Some(HevcProfile::Main12) => output == P012Le,
+            Some(HevcProfile::Main444) => output == Y444,
+            Some(HevcProfile::Main444Ten) => output == Y444TenLe,
+            Some(HevcProfile::Main444Twelve) => output == Y444TwelveLe,
+            Some(HevcProfile::Main | HevcProfile::MainStillPicture) => output == Nv12,
+            Some(HevcProfile::Main10) | None => matches!(output, Nv12 | P010Le),
         },
     }
 }
@@ -211,20 +225,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(profile(H26xProfile::Hevc(main12)), Some("main-12"));
-        for (idc, flags, name, depth) in [
-            (HevcProfileIdc::Main, 0x4800_0000, "main", 8),
-            (HevcProfileIdc::Main10, 0x2800_0000, "main-10", 10),
+        use PlaneFormat::*;
+        assert!(!matches_output(avc(110, 0), P012Le));
+        assert!(!matches_output(avc(100, 0), Y444));
+        assert!(!matches_output(hevc(1, 0), P010Le));
+        for (idc, flags, name, output) in [
+            (HevcProfileIdc::Main, 0x4800_0000, "main", Nv12),
+            (HevcProfileIdc::Main10, 0x2800_0000, "main-10", P010Le),
             (
                 HevcProfileIdc::MainStillPicture,
                 0x1800_0000,
                 "main-still-picture",
-                8,
+                Nv12,
             ),
             (
                 HevcProfileIdc::FormatRangeExtensions,
                 0x2800_0000,
                 "main-10",
-                10,
+                P010Le,
             ),
         ] {
             let profile_value = H26xProfile::Hevc(HevcProfileTierLevel {
@@ -233,11 +251,11 @@ mod tests {
                 ..main12
             });
             assert_eq!(profile(profile_value), Some(name));
-            assert!(matches_depth(profile_value, depth));
-            assert!(!matches_depth(profile_value, 12));
+            assert!(matches_output(profile_value, output));
+            assert!(!matches_output(profile_value, P012Le));
         }
-        for depth in [8, 10] {
-            assert!(!matches_depth(H26xProfile::Hevc(main12), depth));
+        for output in [Nv12, P010Le] {
+            assert!(!matches_output(H26xProfile::Hevc(main12), output));
         }
         assert_eq!(
             profile(H26xProfile::Hevc(HevcProfileTierLevel {
@@ -246,6 +264,28 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn each_hevc_444_profile_only_negotiates_its_matching_three_plane_surface() {
+        use PlaneFormat::*;
+        use codec_hevc::ptl::HevcConstraintFlags;
+        for (flags, name, expected) in [
+            (0x9e08_0000_0000, "main-444", Y444),
+            (0x9c08_0000_0000, "main-444-10", Y444TenLe),
+            (0x9808_0000_0000, "main-444-12", Y444TwelveLe),
+        ] {
+            let value = H26xProfile::Hevc(HevcProfileTierLevel {
+                general_profile_idc: HevcProfileIdc::FormatRangeExtensions,
+                general_profile_compatibility_flags: 0x0800_0000,
+                general_constraint_indicator_flags: HevcConstraintFlags::from_u48(flags),
+                ..Default::default()
+            });
+            assert_eq!(profile(value), Some(name));
+            for output in [Nv12, P010Le, P012Le, Y444, Y444TenLe, Y444TwelveLe] {
+                assert_eq!(matches_output(value, output), expected == output);
+            }
+        }
     }
 
     #[test]
