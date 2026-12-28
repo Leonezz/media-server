@@ -577,19 +577,20 @@ fn stream_preflight_checks_only_active_resampled_references() {
 
 #[test]
 fn single_column_resampling_preserves_all_rows_and_references() {
-    // D_BLOCK_STATISTICS_ALL for both P pictures, including fractional
-    // L0 MVs and references to both the previous picture and the IDR.
-    for (bytes, reason, counts, trace) in [
+    // D_BLOCK_STATISTICS_ALL for the dual-tree IDR and both P pictures,
+    // including fractional L0 MVs and references to the previous picture
+    // and the IDR.
+    for (bytes, intra, counts, trace) in [
         (
             rpr::WPP,
-            "wavefront parallel processing",
-            [5, 24],
+            "8f19d1792a344db32c7a0142ee628715b8a2e296e227cb70ade8ce1110eae224",
+            [516, 5, 24],
             "e79bd8064adf31de4377e183898c1b9e7dc9a37b0e0e40415dea067a5bd67563",
         ),
         (
             rpr::SAO,
-            "multi-row SAO CTU syntax",
-            [5, 29],
+            "e3b0ad5d5fc2be69ee544060aa3025cd691b47b57c4f8e2f56352a529beb0ba1",
+            [742, 5, 29],
             "73c890e02102691899b31d030b7af15788471d08690295746548cb2d7e3fc632",
         ),
     ] {
@@ -597,10 +598,7 @@ fn single_column_resampling_preserves_all_rows_and_references() {
         let mut support = DecodeSupport::default();
         let pictures = blocks::alongside(bytes, 128 * 1024);
         assert_eq!(pictures.len(), 3);
-        assert_eq!(
-            pictures[0].block_map(),
-            Err(BlockMapError::Unsupported(reason))
-        );
+        assert_eq!(blocks::trace_digest(&pictures[..1], true), intra);
         assert_eq!(blocks::trace_digest(&pictures[1..], true), trace);
         for (i, (au, pic)) in assemble(bytes).iter().zip(&pictures).enumerate() {
             support
@@ -613,9 +611,7 @@ fn single_column_resampling_preserves_all_rows_and_references() {
                 y: true,
                 chroma: Some([true, true]),
             }]));
-            if i != 0 {
-                assert_eq!(pic.block_map().unwrap().units().len(), counts[i - 1]);
-            }
+            assert_eq!(pic.block_map().unwrap().units().len(), counts[i]);
         }
     }
 }

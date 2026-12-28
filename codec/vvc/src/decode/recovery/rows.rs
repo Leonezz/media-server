@@ -4,6 +4,9 @@
 //! Non-WPP SAO keeps the engine and reads both left and upper neighbours.
 //! Both use the same public leaf reader as ordinary reconstruction.
 
+mod dual;
+
+use dual::{Cclm, Chroma};
 use oxideav_h266::{
     cabac::{ArithDecoder, ContextModel},
     coding_tree::{Cu, SplitConstraints, TreeCtxs, TreeType},
@@ -141,6 +144,7 @@ pub(super) struct Reader<'a, 's> {
     splits: SplitConstraints,
     neighbours: Neighbours,
     tools: CuToolFlags,
+    chroma: Option<Chroma>,
 }
 
 impl<'a, 's> Reader<'a, 's> {
@@ -187,6 +191,14 @@ impl<'a, 's> Reader<'a, 's> {
             splits,
             neighbours: Neighbours::new(layout.ctb_size_y, layout.pic_width_in_ctbs_y),
             tools,
+            chroma: (!tools.slice_is_inter && tools.qtbtt_dual_tree_intra).then(|| Chroma {
+                splits: SplitConstraints::intra_chroma(
+                    sps,
+                    layout.pic_width_luma,
+                    layout.pic_height_luma,
+                ),
+                neighbours: Neighbours::new(layout.ctb_size_y, layout.pic_width_in_ctbs_y),
+            }),
         })
     }
 
@@ -243,7 +255,17 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let mut leaves = Leaves::default();
         self.neighbours.begin(ctu.x_ctb);
-        self.visit(root, 0, None, Modes::All, &mut leaves)?;
+        if let Some(chroma) = &mut self.chroma {
+            chroma.neighbours.begin(ctu.x_ctb);
+            self.read_dual(root, &mut leaves)?;
+            self.chroma
+                .as_mut()
+                .ok_or(DecodeError::InconsistentPicture)?
+                .neighbours
+                .finish(ctu.x_ctb);
+        } else {
+            self.visit(root, 0, None, Branch::Joint(Modes::All), &mut leaves)?;
+        }
         self.neighbours.finish(ctu.x_ctb);
         Ok(leaves)
     }
@@ -283,7 +305,7 @@ impl<'a, 's> Reader<'a, 's> {
         cu: Cu,
         offset: u32,
         middle_tt: Option<bool>,
-        parent: Modes,
+        parent: Branch,
         out: &mut Leaves,
     ) -> Result<()> {
         if cu.x >= self.splits.pic_w || cu.y >= self.splits.pic_h {
@@ -295,9 +317,14 @@ impl<'a, 's> Reader<'a, 's> {
         // Each branch at least halves one dimension. A 128x128
         // root can descend at most ten levels before the 4x4 floor.
         let Some(split) = self.split(cu, offset, middle_tt, parent)? else {
-            return self.read_leaf(cu, parent, parent.luma_tree(), out);
+            let cclm = parent != Branch::Chroma(Cclm::Disabled);
+            return self.read_leaf(cu, parent.modes(), parent.kind(), cclm, out);
         };
-        let modes = self.child_modes(cu, split, parent)?;
+        let child_branch = match parent {
+            Branch::Joint(modes) => Branch::Joint(self.child_modes(cu, split, modes)?),
+            Branch::Luma => Branch::Luma,
+            Branch::Chroma(cclm) => Branch::Chroma(cclm.split(split)),
+        };
         let offset = offset
             + u32::from(match split {
                 Split::Bt(true) => cu.x + cu.w > self.splits.pic_w,
@@ -317,12 +344,12 @@ impl<'a, 's> Reader<'a, 's> {
                 Split::Tt(v) if i == 1 => Some(v),
                 _ => None,
             };
-            self.visit(child, offset, next, modes, out)?;
+            self.visit(child, offset, next, child_branch, out)?;
         }
         // §§6.4.1–3, 7.3.11.4. A local intra subtree ends in a
         // single unsplit chroma CU covering its luma children.
-        if parent == Modes::All && modes == Modes::Intra {
-            self.read_leaf(cu, modes, TreeType::DualTreeChroma, out)?;
+        if parent == Branch::Joint(Modes::All) && child_branch == Branch::Joint(Modes::Intra) {
+            self.read_leaf(cu, Modes::Intra, TreeType::DualTreeChroma, true, out)?;
         }
         Ok(())
     }
@@ -367,7 +394,14 @@ impl<'a, 's> Reader<'a, 's> {
         })
     }
 
-    fn read_leaf(&mut self, cu: Cu, modes: Modes, tree: TreeType, out: &mut Leaves) -> Result<()> {
+    fn read_leaf(
+        &mut self,
+        cu: Cu,
+        modes: Modes,
+        tree: TreeType,
+        cclm: bool,
+        out: &mut Leaves,
+    ) -> Result<()> {
         let mut info = LeafCuInfo {
             x0: cu.x,
             y0: cu.y,
@@ -397,8 +431,16 @@ impl<'a, 's> Reader<'a, 's> {
                 mode.intra_pred_mode_y
             };
             reader
-                .decode_dual_chroma(&mut info, &mut residual, luma, self.tools.cclm_enabled)
+                .decode_dual_chroma(
+                    &mut info,
+                    &mut residual,
+                    luma,
+                    self.tools.cclm_enabled && cclm,
+                )
                 .map_err(backend)?;
+            if let Some(chroma) = &mut self.chroma {
+                chroma.neighbours.commit(cu, &info);
+            }
         } else {
             reader
                 .decode(&mut info, &mut residual, &self.neighbours.leaf(cu))
@@ -420,21 +462,30 @@ impl<'a, 's> Reader<'a, 's> {
         cu: Cu,
         offset: u32,
         middle_tt: Option<bool>,
-        modes: Modes,
+        branch: Branch,
     ) -> Result<Option<Split>> {
-        let mut a = self.splits.allows_off(
+        let (splits, neighbours) = if matches!(branch, Branch::Chroma(_)) {
+            let chroma = self
+                .chroma
+                .as_ref()
+                .ok_or(DecodeError::InconsistentPicture)?;
+            (&chroma.splits, &chroma.neighbours)
+        } else {
+            (&self.splits, &self.neighbours)
+        };
+        let mut a = splits.allows_off(
             cu.x,
             cu.y,
             cu.w,
             cu.h,
             cu.mtt_depth,
-            modes.luma_tree(),
+            branch.kind(),
             middle_tt,
             u32::from(middle_tt.is_some()),
             offset,
         );
         // §§6.4.2–3 prohibit 4x4 inter children.
-        if modes == Modes::Inter {
+        if branch.modes() == Modes::Inter {
             match cu.w * cu.h {
                 32 => {
                     a.bt_ver = false;
@@ -447,9 +498,9 @@ impl<'a, 's> Reader<'a, 's> {
                 _ => (),
             }
         }
-        let pos = self.neighbours.index(cu.x, cu.y);
-        let l = self.neighbours.cells[pos - 1];
-        let u = self.neighbours.cells[pos - self.neighbours.stride];
+        let pos = neighbours.index(cu.x, cu.y);
+        let l = neighbours.cells[pos - 1];
+        let u = neighbours.cells[pos - neighbours.stride];
         let left = l.width != 0;
         let above = u.width != 0;
         let mut read = |contexts: &mut [ContextModel], index: u32| -> Result<bool> {
@@ -554,12 +605,26 @@ enum Modes {
     Inter = 2,
 }
 
-impl Modes {
-    fn luma_tree(self) -> TreeType {
-        if self == Self::Intra {
-            TreeType::DualTreeLuma
-        } else {
-            TreeType::SingleTree
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Branch {
+    Joint(Modes),
+    Luma,
+    Chroma(Cclm),
+}
+
+impl Branch {
+    fn kind(self) -> TreeType {
+        match self {
+            Self::Luma | Self::Joint(Modes::Intra) => TreeType::DualTreeLuma,
+            Self::Chroma(_) => TreeType::DualTreeChroma,
+            Self::Joint(_) => TreeType::SingleTree,
+        }
+    }
+
+    fn modes(self) -> Modes {
+        match self {
+            Self::Joint(modes) => modes,
+            Self::Luma | Self::Chroma(_) => Modes::All,
         }
     }
 }

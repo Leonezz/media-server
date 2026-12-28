@@ -398,7 +398,6 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
         // At CTU size 32 the SPS omits the flag and MaxTbSizeY is 32.
         && (ctu == 32 || seq.sps_max_luma_transform_size_64_flag == Some(true))
-        && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)
         && !seq.sps_ibc_enabled_flag
         && !seq.sps_palette_enabled_flag
         && !chroma_bdpcm(config)

@@ -44,7 +44,7 @@ pub(super) fn alongside(bytes: &[u8], budget: usize) -> Vec<Picture> {
 // --TraceRule=D_BLOCK_STATISTICS_ALL:poc>=0. Hash x and y as little-endian
 // u16 and all remaining fields except motion as single bytes, in
 // the order below for every non-empty luma PredMode record in decode order.
-// VTM emits zero-area records for some local dual-tree chroma leaves.
+// VTM emits zero-area luma records for separate chroma leaves.
 // VTM omits MergeFlag on skip; §7.4.12.5 infers it as one. For each
 // inter list append RefIdx, reference POC from the decoder log, then
 // the two signed little-endian i32 MotionBuf components, or 0xff alone
@@ -1074,8 +1074,15 @@ const WPP_I: &[u8] = include_bytes!("../vtm-wpp-i.vvc");
 const WPP_I32: &[u8] = include_bytes!("../vtm-wpp-i32.vvc");
 const SAO_I128: &[u8] = include_bytes!("../vtm-sao-i128.vvc");
 
+// The same 4:2:0 input pattern with DualITree=1. The 152x152 picture
+// at CTU size 128 has four complete and five partial 64x64 regions.
+// The 32x32 and 128x128 configurations also enable MIP, ISP and LFNST.
+const WPP_DUAL_I: &[u8] = include_bytes!("../vtm-wpp-dual-i.vvc");
+const WPP_DUAL_I32: &[u8] = include_bytes!("../vtm-wpp-dual-i32.vvc");
+const WPP_DUAL_I128: &[u8] = include_bytes!("../vtm-wpp-dual-i128.vvc");
+
 #[test]
-fn single_tree_intra_rows_keep_cabac_and_pixels_independent_of_observation() {
+fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
     for (stream, ctu, entries, count, trace, digest) in [
         (
             WPP_I,
@@ -1100,6 +1107,30 @@ fn single_tree_intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             485,
             "b3ff26207ad1f3caa28247f3fed23c9a9ec9baf14f2b538987d2e4ae9f00acdc",
             "9bcb590001f2192d2f120e94293def85a0aeac0ea8ed3f76e56a6641b25283cf",
+        ),
+        (
+            WPP_DUAL_I,
+            64,
+            &[1432, 1343][..],
+            760,
+            "52646b920a82f0a998a484207ec2ed00073256470b6fe5097e5c476249dc0a85",
+            "6b5dacb27a2588a6f48d6ccfa46d808ff0e46aac0d477eeb8efab1c06a738cb2",
+        ),
+        (
+            WPP_DUAL_I32,
+            32,
+            &[][..],
+            372,
+            "d0632ebd1cc6b29160d801173bf2646e867da74c28db2ee8208483c9889e9b34",
+            "5c008b400020437469ad84976a33d08ac9b3834e1f4fbe4f953afaaa1447fd41",
+        ),
+        (
+            WPP_DUAL_I128,
+            128,
+            &[2726][..],
+            709,
+            "ea68b57d0aaac9309cc006b879c71450703e0b2f5570fcd8dceb8f8c42b8ad95",
+            "67fe2be59ba38afa64e62043991fe3752fae6108615690dfd58a72b87350a432",
         ),
     ] {
         let pictures = alongside(stream, BUDGET);
@@ -1145,10 +1176,31 @@ fn single_tree_intra_rows_keep_cabac_and_pixels_independent_of_observation() {
 fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
     // The DPH is intact. DecoderApp rejects this last alignment bit
     // after reconstructing the bottom row's partial CTUs.
-    let mut damaged = WPP_I.to_vec();
-    damaged[3188] ^= 1;
+    check_intra_row_tail(
+        WPP_I,
+        3188,
+        2862,
+        [
+            "62ee65e4dd3e4c24058f1a16c3143f3fba2cd5ba10f01ae238a605b5dafcd392",
+            "b56db3089d7965fec1583ad7aa37a94d9a54578cfa60d67d7f344e07ec577e1e",
+        ],
+    );
+    check_intra_row_tail(
+        WPP_DUAL_I,
+        3110,
+        2777,
+        [
+            "2a754b9d9b7732ecfc1acd39358f359312c30f53109b99e62600e267ab345a62",
+            "22bdc471043ec96da3f0fb942c630abe2cfdc203ca2ae10b6084db6d538542f4",
+        ],
+    );
+}
+
+fn check_intra_row_tail(stream: &[u8], offset: usize, start: usize, digests: [&str; 2]) {
+    let mut damaged = stream.to_vec();
+    damaged[offset] ^= 1;
     let broken = assemble(&damaged);
-    let valid = assemble(WPP_I);
+    let valid = assemble(stream);
     for (mut decoder, observe) in [
         (Decoder::default(), true),
         (Decoder::with_block_maps(BUDGET), true),
@@ -1165,7 +1217,7 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
         };
         assert_eq!(
             cause.to_string(),
-            "VVC CABAC subset 2 at slice data RBSP byte 2862, local CTU row 2"
+            format!("VVC CABAC subset 2 at slice data RBSP byte {start}, local CTU row 2")
         );
         assert!(matches!(
             cause.source().unwrap().downcast_ref::<DecodeError>(),
@@ -1184,10 +1236,8 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
             .decode_without_block_map(&valid[0])
             .unwrap()
             .unwrap();
-        for (frame, digest) in valid[1..].iter().zip([
-            "62ee65e4dd3e4c24058f1a16c3143f3fba2cd5ba10f01ae238a605b5dafcd392",
-            "b56db3089d7965fec1583ad7aa37a94d9a54578cfa60d67d7f344e07ec577e1e",
-        ]) {
+        assert_eq!(valid.len(), digests.len() + 1);
+        for (frame, digest) in valid[1..].iter().zip(digests) {
             assert_eq!(
                 native_sha256(&decoder.decode(frame).unwrap().unwrap()),
                 digest

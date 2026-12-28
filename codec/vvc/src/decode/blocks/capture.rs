@@ -25,7 +25,7 @@ use crate::{
     output::{VvcReferenceSource, VvcSliceReferences},
 };
 
-/// The backend's tile, ALF and global dual-tree dispatchers are private.
+/// The backend's native tile, ALF and global dual-tree dispatchers are private.
 /// Never skip syntax or decode a slice a second time to recover it.
 fn check_traversal<T>(
     walker: &CtuWalker<'_, '_>,
@@ -56,6 +56,7 @@ fn check_traversal<T>(
         })?;
     }
     if sh.sh_slice_type == SliceType::I
+        && rows != RowSyntax::Subsets
         && walker
             .sps()
             .partition_constraints
