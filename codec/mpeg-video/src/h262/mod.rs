@@ -1,6 +1,7 @@
 //! Header inspection for an externally delimited H.262 sample or
 //! configuration record. A slice is a separate, context-dependent layer.
 //! A lone sequence_header is shared with MPEG-1 and does not prove H.262.
+pub mod block;
 pub mod codes;
 mod picture;
 mod sequence;

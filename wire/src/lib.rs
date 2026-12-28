@@ -15,6 +15,7 @@ pub mod inspect;
 pub mod nalu;
 pub mod rfc4571;
 pub mod traits;
+pub mod vlc;
 #[cfg(feature = "xml")]
 pub mod xml;
 
@@ -44,6 +45,7 @@ pub use traits::{
     BitDecode, BitDecodeWith, BitEncode, BitEncodeWith, DEFAULT_MAX_WIRE_FRAME_LEN,
     FramedWireCodec, WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireFrame,
 };
+pub use vlc::{VlcTable, VlcTableError, VlcWord};
 pub use wire_macros::{InspectLabel, WireSchema};
 
 #[cfg(test)]
