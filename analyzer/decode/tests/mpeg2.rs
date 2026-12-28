@@ -240,3 +240,55 @@ fn a_single_visible_chroma_row_agrees_with_preview_capabilities() {
         assert!(p.probe_pixel(0, p.height() - 1).is_some());
     }
 }
+
+#[test]
+fn a_skipped_mp4_sample_retires_warm_references_without_a_configuration_record() {
+    use yams_diagnostics::Diagnostic;
+    let mut bytes = MP4.to_vec();
+    // The fixture has no decoder-specific information. Split mdat over
+    // sample 3. Its original offset now points into the second box header,
+    // so ingest drops just this sample without publishing a damaged frame.
+    assert_eq!(&bytes[40..44], b"mdat");
+    bytes[36..40].copy_from_slice(&(176u32 - 36).to_be_bytes());
+    bytes[176..180].copy_from_slice(&(524u32 - 176).to_be_bytes());
+    bytes[180..184].copy_from_slice(b"mdat");
+    let s = Inputs::from_bytes("gap.mp4", bytes.into(), None).unwrap();
+    assert_eq!(s.frames.len(), 11);
+    let previous = s.frames[2].id;
+    let intra = s.frames[3].id;
+    let leading = s.frames[4].id;
+    assert_eq!(s.frames[3].payload_range.start, 208);
+    assert_eq!(s.frames[4].payload_range.start, 270);
+    assert!(
+        indexed_h262_sample(&s, intra)
+            .unwrap()
+            .configuration()
+            .is_none()
+    );
+    assert_eq!(
+        indexed_h262_sample(&s, leading).unwrap().replay_anchor(),
+        Some(intra)
+    );
+    for (warm, visit_intra) in [(false, false), (true, false), (true, true)] {
+        let mut cursor = analyzer_decode::playback().video();
+        if warm {
+            assert!(cursor.decode_frame(&s, previous).frame().is_some());
+        }
+        if visit_intra {
+            assert!(cursor.decode_frame(&s, intra).frame().is_some());
+        }
+        let state = cursor.decode_frame(&s, leading);
+        let DecodeState::Undecodable { missing_prereq, .. } = state else {
+            panic!("unexpected output after a gap (warm={warm}, visit_intra={visit_intra})")
+        };
+        assert_eq!(
+            missing_prereq.diagnostic().unwrap().code(),
+            "mpeg_video.missing_reference"
+        );
+        assert!(
+            yams_diagnostics::find_source::<codec_mpeg_video::VideoError>(&missing_prereq)
+                .is_some()
+        );
+        assert!(cursor.decode_frame(&s, intra).frame().is_some());
+    }
+}

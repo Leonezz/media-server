@@ -83,13 +83,15 @@ impl PictureDecoder for Mpeg2Decoder {
                 let input = indexed_h262_sample(session, frame.id)
                     .ok_or("Missing H.262 sample boundary")?;
                 let raw = session.source.slice_bytes(frame.payload_range.clone())?;
-                let decoder = cursor.get_or_insert_with(|| {
-                    input
-                        .configuration()
-                        .cloned()
-                        .map(Decoder::from_configuration)
-                        .unwrap_or_default()
-                });
+                // A dropped container sample may leave no record in the
+                // replay window. Without an incoming sequence even identical
+                // in-band headers must start with empty reference planes.
+                let decoder = match input.configuration() {
+                    Some(config) => {
+                        cursor.get_or_insert_with(|| Decoder::from_configuration(config.clone()))
+                    }
+                    None => cursor.insert(Decoder::default()),
+                };
                 if frame.id == target.id {
                     let picture = decoder.decode(raw, &mut *stop).map_err(issue)?;
                     selected = Some(present(&picture, target, stop)?);
