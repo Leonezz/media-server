@@ -1157,3 +1157,113 @@ fn a_dense_window_stops_before_allocating_an_extra_record_and_can_restart() {
         assert_eq!(native_sha256(&pic), SPARSE_HASH);
     }
 }
+
+fn verify_joint_b(
+    stream: &[u8],
+    wpp: bool,
+    trace: &str,
+    hashes: [&str; 3],
+) -> Vec<codec_vvc::decode::Picture> {
+    let mut order = VvcOutputOrder::default();
+    let mut support = DecodeSupport::default();
+    for frame in &assemble(stream) {
+        let batch = order.observe(frame, ()).unwrap();
+        support.advance(frame, &batch).unwrap();
+        assert_eq!(frame.slices().len(), 4);
+        for slice in frame.slices() {
+            assert_eq!(
+                slice.controls.sh_entry_point_offset_minus1.len(),
+                if wpp { 11 } else { 0 }
+            );
+        }
+    }
+    let pictures = alongside(stream, BUDGET);
+    assert_eq!(pictures.len(), 5);
+    assert_eq!(trace_digest(&pictures, true), trace);
+    for pic in &pictures {
+        assert!(pic.hash_checks().eq([HashCheck::Compared {
+            method: HashMethod::Md5,
+            y: true,
+            chroma: Some([true, true]),
+        }]));
+    }
+    for (pic, hash) in pictures.iter().skip(2).zip(hashes) {
+        assert_eq!(native_sha256(pic), hash);
+    }
+    pictures
+}
+
+#[test]
+fn sparse_b_slices_retain_the_joint_intra_transform_grid_across_references() {
+    use codec_vvc::decode::{InterMotion, Mode};
+    // VTM 24.0 low-delay B, 512x1536, four 1x12-CTU slices. A
+    // full-resolution CU bound exceeds the projection cap. B2 has
+    // eleven joint 128x128 intra CUs in column 2, each with four TBs.
+    // B3 predicts from B2, then B4 from B3. Both entropy layouts
+    // give the same 429 leaves (216 bi-predicted) and samples.
+    let plain = include_bytes!("../../../vtm-slices-joint128-sparse-b.vvc");
+    let wpp = include_bytes!("../../../vtm-wpp-slices-joint128-sparse-b.vvc");
+    for (stream, wavefront) in [(&plain[..], false), (&wpp[..], true)] {
+        let pictures = verify_joint_b(
+            stream,
+            wavefront,
+            "c56370d52ff780a6b9924b1b3c888f69a4af724b347d791d3a0b3a83a025b070",
+            [
+                "9c9695438a17b066e2c376aae122ec8c30fd558db2bd14d74810322031703db1",
+                "83d18d4aabf75d1d7c00137a2ef294b90cc67e37ec75ba165e3dca3556ced5b6",
+                "ca18d2de0f0991c71b628316171aa5bad5c0c5851887fc4bae629c990956e144",
+            ],
+        );
+        let cu = pictures[2].block_map().unwrap().at(256, 128).unwrap();
+        assert_eq!(
+            (cu.mode, cu.rect.width, cu.rect.height, cu.slice_index),
+            (Mode::Intra, 128, 128, 2)
+        );
+        for (i, x, y) in [(3, 256, 128), (4, 448, 1024)] {
+            let unit = pictures[i].block_map().unwrap().at(x, y).unwrap();
+            let InterMotion::Translational([Some(l0), Some(l1)]) = unit.motion else {
+                panic!("expected bi-prediction");
+            };
+            for t in [l0, l1] {
+                assert_eq!(
+                    (t.ref_idx, t.reference.poc(), t.dx_16, t.dy_16),
+                    (0, Some(pictures[i - 1].poc()), 0, 0)
+                );
+            }
+        }
+    }
+    check_termination(
+        plain,
+        2,
+        1248,
+        "VVC slice 2, CABAC end in slice data RBSP byte 109",
+        "rbsp_alignment_zero_bit",
+    );
+    check_termination(
+        wpp,
+        2,
+        1511,
+        "VVC slice 2, CABAC subset 10 at slice data RBSP byte 109, local CTU row 10",
+        "byte_alignment_bit_equal_to_zero",
+    );
+}
+
+#[test]
+fn mmvd_supplies_a_second_bin_with_one_regular_merge_candidate() {
+    let stream = include_bytes!("../../../vtm-slices-joint128-mmvd-b.vvc");
+    let frames = assemble(stream);
+    let sequence = frames[2].config().sequence();
+    assert_eq!(sequence.sps_six_minus_max_num_merge_cand, 5);
+    assert!(sequence.sps_mmvd_enabled_flag);
+    // B2's 1,264 coded bits no longer prove admission at one bin per CU.
+    verify_joint_b(
+        stream,
+        false,
+        "5bd536096091c661561cced063963c4198a88208c4ac2d5c60fb84188740a1e4",
+        [
+            "3651979d071f0807423824d9046cc72b3d9d0a52b08ad71889da293201946ab5",
+            "c8e899ab7606ca1d45be075e736de4d2dcf41b6d7f954674f5e779afa7d0b0aa",
+            "b28f2c3d11584f354d5156f63d55bdd6afed1f0e976db8a2b2a99483a6bb47b9",
+        ],
+    );
+}

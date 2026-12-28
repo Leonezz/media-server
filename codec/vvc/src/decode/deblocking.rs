@@ -330,8 +330,11 @@ fn column_limits(
 // §§7.3.11.5, 7.3.11.7 and 7.4.12.5. Inferred skip flags on 4x4
 // and intra-only leaves still lead to the intra case. Every inter CU
 // signals cu_skip_flag. A non-skip also signals general_merge_flag.
-// On skip the second bin is mmvd_merge_flag or the first merge_idx
-// bin, unless MMVD is off and (58) gives only one candidate.
+// On skip, a signalled merge_subblock_flag or regular_merge_flag
+// supplies the second bin, including the GPM branch of a B slice.
+// Otherwise they are inferred as 0 and 1 respectively (§7.4.12.7).
+// Then mmvd_merge_flag or the first merge_idx bin is present unless
+// MMVD is off and (58) gives only one candidate.
 pub(super) fn fits_subsets(
     kind: VvcSliceType,
     config: &VvcConfig,
@@ -350,9 +353,9 @@ pub(super) fn fits_subsets(
     let max_merge = MAX_MERGE_CANDIDATES - sequence.sps_six_minus_max_num_merge_cand;
     let min_bins = match kind {
         VvcSliceType::I => 3,
-        VvcSliceType::P => 1 + u64::from(sequence.sps_mmvd_enabled_flag || max_merge > 1),
-        // Only the geometric bound above is used for B slices.
-        VvcSliceType::B => return false,
+        VvcSliceType::P | VvcSliceType::B => {
+            1 + u64::from(sequence.sps_mmvd_enabled_flag || max_merge > 1)
+        }
     };
     fits_bin_budget(min_bins, slices)
 }
