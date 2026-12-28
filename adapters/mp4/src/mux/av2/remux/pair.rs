@@ -2,7 +2,10 @@
 //! committed together. Both source tracks keep independent decoder banks
 //! and stsd slots, even when the two descriptions have identical headers.
 
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use bytes::Bytes;
 use codec_av2::{
@@ -10,15 +13,16 @@ use codec_av2::{
     frame::{Av2FrameSources, Av2ReferenceSources},
 };
 use codec_common::MediaFrameTimestamp;
-use media_core::MediaFrame;
+use media_core::{MediaFrame, sample::SampleClock};
 use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, SampleEntry};
 
 use super::{Av2RemuxEntry, projection};
 use crate::{
     av2::{self, Av2PairTimeline, Av2PlaneTime},
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    mux::{MuxVideoConfig, RemuxSample, VIDEO_TIMESCALE, av2::Av2FileClock, timing},
-    timeline::u_ticks_to_ns,
+    mux::{
+        MuxVideoConfig, RemuxSample, VIDEO_TIMESCALE, VideoPresentation, av2::Av2FileClock, timing,
+    },
 };
 
 /// An auxiliary declaration can only be used through a paired remux.
@@ -116,12 +120,21 @@ impl Output {
 }
 
 #[derive(Clone, Copy)]
+struct CompositionPoint {
+    source: i128,
+    output: i64,
+}
+
+#[derive(Clone, Copy)]
 struct Clock {
     origin_ns: u64,
     dts: u64,
     pts: i64,
     alpha_pts: i64,
-    last_display: Option<i64>,
+    source: SampleClock,
+    display: Option<(CompositionPoint, CompositionPoint)>,
+    // Next source CTS if every display still matches the constant DTS grid.
+    next_cts: Option<i128>,
 }
 
 impl Clock {
@@ -146,12 +159,18 @@ impl Clock {
         {
             return Err(mismatch());
         }
+        let next_cts = match previous {
+            None => Some(i128::from(c.clock.dts)),
+            Some(p) => p.next_cts.filter(|_| c.clock.duration == p.source.duration),
+        };
         Ok(Self {
             origin_ns,
             dts,
             pts: Self::project(origin_ns, c.pts_ns),
             alpha_pts: Self::project(origin_ns, a.pts_ns),
-            last_display: previous.and_then(|p| p.last_display),
+            source: c.clock,
+            display: previous.and_then(|p| p.display),
+            next_cts,
         })
     }
 
@@ -162,22 +181,73 @@ impl Clock {
         )
     }
 
-    fn present(&mut self, pts_ns: u64) -> Mp4AdapterResult<()> {
-        let pts = Self::project(self.origin_ns, pts_ns);
-        if self.last_display.is_some_and(|prev| pts <= prev) {
+    fn present(&mut self, sample: Av2PlaneTime<u64>) -> Mp4AdapterResult<()> {
+        let point = CompositionPoint {
+            source: sample.clock.pts(),
+            output: Self::project(self.origin_ns, sample.pts_ns),
+        };
+        if self
+            .display
+            .is_some_and(|(_, prev)| point.output <= prev.output)
+        {
             return Err(Mp4AdapterError::InvalidSampleTable(
                 "AV2 presentation times collide or regress on the output video clock".into(),
             ));
         }
-        self.last_display = Some(pts);
+        self.display = Some((self.display.map_or(point, |(first, _)| first), point));
+        self.next_cts = self
+            .next_cts
+            .filter(|&next| point.source == next)
+            .map(|next| next + i128::from(self.source.duration));
         Ok(())
+    }
+
+    /// ISO/IEC 14496-12 §8.6.1.2.3. A terminal decode delta supplies a
+    /// composition duration only on a plane that also presents last. If
+    /// neither does, require a known media interval or a proven cadence.
+    fn finish(self, edit: Option<VideoPresentation>) -> Mp4AdapterResult<(NonZeroU64, u32)> {
+        let invalid = || {
+            Mp4AdapterError::InvalidSampleTable(
+                "AV2 colour and alpha require a known common composition end".into(),
+            )
+        };
+        let (first, latest) = self.display.ok_or_else(invalid)?;
+        let aligned = latest.output == self.pts || latest.output == self.alpha_pts;
+        let elapsed = latest.output.abs_diff(first.output);
+        let duration = i128::from(self.source.duration);
+        let span = match edit.and_then(|e| e.media_span) {
+            Some(span) => span,
+            None if aligned || self.next_cts.is_some() => timing::video_media_span(
+                latest.source - first.source + duration,
+                self.source.timescale,
+            )
+            .ok_or_else(invalid)?,
+            None => return Err(invalid()),
+        };
+        let terminal = span
+            .get()
+            .checked_sub(elapsed)
+            .filter(|&d| d != 0)
+            .ok_or_else(invalid)?;
+        let delta = if aligned {
+            terminal
+        } else {
+            // Neither final STTS entry controls composition. Preserve the
+            // same physical decode duration on both tracks.
+            timing::video_media_span(duration, self.source.timescale)
+                .ok_or_else(invalid)?
+                .get()
+        };
+        if let Some(edit) = edit {
+            edit.check_span(u128::from(span.get()))?;
+        }
+        Ok((span, u32::try_from(delta).map_err(|_| invalid())?))
     }
 }
 
 pub(in crate::mux) struct PreparedPair {
     pub(in crate::mux) colour: PreparedTrack,
     pub(in crate::mux) alpha: PreparedTrack,
-    pub(in crate::mux) duration: u32,
     clock: Clock,
     timeline: Av2PairTimeline<u64>,
     layer: Option<String>,
@@ -330,11 +400,25 @@ impl Av2PairValidator {
     }
 
     /// Require every submitted sample to have exactly one matched output.
-    /// A clip ending with a queued implicit picture is incomplete.
-    pub fn finish(&self) -> Mp4AdapterResult<()> {
+    /// Pass the same presentation as the file muxer. A clip ending with
+    /// a queued implicit picture or an unknown composition end is incomplete.
+    pub fn finish_with_presentation(
+        &self,
+        edit: Option<VideoPresentation>,
+    ) -> Mp4AdapterResult<()> {
+        self.finish_timing(edit).map(|_| ())
+    }
+
+    pub(in crate::mux) fn finish_timing(
+        &self,
+        edit: Option<VideoPresentation>,
+    ) -> Mp4AdapterResult<(NonZeroU64, u32)> {
         self.timeline.finish()?;
         self.colour.file_clock.finish()?;
-        self.alpha.file_clock.finish()
+        self.alpha.file_clock.finish()?;
+        self.clock
+            .ok_or(Mp4AdapterError::NoSupportedTracks)?
+            .finish(edit)
     }
 
     pub(in crate::mux) fn prepare(
@@ -342,13 +426,6 @@ impl Av2PairValidator {
         pair: &Av2PairSample<'_>,
     ) -> Mp4AdapterResult<PreparedPair> {
         let mut clock = Clock::next(self.clock, pair)?;
-        let duration = timing::video_duration(u_ticks_to_ns(
-            u64::from(pair.colour.clock.duration),
-            pair.colour.clock.timescale,
-        ))?
-        .ok_or_else(|| {
-            Mp4AdapterError::InvalidSampleTable("AV2 pair duration is below one nanosecond".into())
-        })?;
         let colour = self.colour.prepare(
             pair.colour_entry,
             &pair.colour,
@@ -367,7 +444,7 @@ impl Av2PairValidator {
             alpha.time,
             colour.released.iter().copied(),
             alpha.released.iter().copied(),
-            |c, _| clock.present(c.pts_ns),
+            |c, _| clock.present(c),
         )?;
         let MediaFrame::VideoConfig { layer_id, .. } = pair.colour_config else {
             unreachable!("checked colour configuration")
@@ -378,7 +455,6 @@ impl Av2PairValidator {
         Ok(PreparedPair {
             colour,
             alpha,
-            duration,
             clock,
             timeline,
             layer: layer_id.clone(),

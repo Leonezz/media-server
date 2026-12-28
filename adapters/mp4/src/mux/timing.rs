@@ -76,6 +76,16 @@ impl RemuxAudioStart {
     }
 }
 
+/// Convert the entire composition interval once, rounding its exclusive
+/// end up so the last picture is never truncated by a clock conversion.
+pub(super) fn video_media_span(source_ticks: i128, scale: NonZeroU32) -> Option<NonZeroU64> {
+    let ticks = u128::try_from(source_ticks)
+        .ok()?
+        .checked_mul(u128::from(VIDEO_TIMESCALE))?
+        .div_ceil(u128::from(scale.get()));
+    NonZeroU64::new(u64::try_from(ticks).ok()?)
+}
+
 /// Constant-space preflight for a video cut requiring a presentation edit.
 /// Track the source composition interval separately from the output stts/ctts
 /// clocks. The final presented picture need not be the final decoded picture.
@@ -150,16 +160,9 @@ impl VideoClipTiming {
         let (latest, pts) = self.latest.ok_or_else(unknown)?;
         let end = edit.composition_end(latest).ok_or_else(unknown)?;
         // The next CTS can lie outside this cut. Keep the full picture in
-        // mdhd and apply clipping in elst. Round the exclusive bound up.
-        let ticks = u128::try_from(end - self.source_first)
-            .map_err(|_| unknown())?
-            .checked_mul(u128::from(VIDEO_TIMESCALE))
-            .ok_or_else(unknown)?
-            .div_ceil(u128::from(latest.timescale.get()));
-        let media_span = u64::try_from(ticks)
-            .ok()
-            .and_then(NonZeroU64::new)
-            .ok_or_else(unknown)?;
+        // mdhd and apply clipping in elst.
+        let media_span =
+            video_media_span(end - self.source_first, latest.timescale).ok_or_else(unknown)?;
         let delta = self.first + i128::from(media_span.get()) - pts;
         if delta <= 0
             || (self.last.is_some_and(|(_, c)| c.pts() == latest.pts())
@@ -171,7 +174,7 @@ impl VideoClipTiming {
             .clip_ns(self.source_first, end)
             .map_err(|e| Mp4AdapterError::InvalidSampleTable(e.reason().into()))?;
         let mut plan = VideoPresentation::try_new(skip, span)?;
-        plan.check_span(ticks)?;
+        plan.check_span(u128::from(media_span.get()))?;
         plan.media_span = Some(media_span);
         let audio = if let Some(start) = audio {
             let video = i128::from(self.first_dts_ns)

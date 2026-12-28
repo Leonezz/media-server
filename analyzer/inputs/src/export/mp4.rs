@@ -715,12 +715,6 @@ pub(super) fn plan(
             }
             check_av2_range(session, track.id, first, last)?;
             config_count += entries.plan_av2(session, first, last, &mut av2, checkpoint)?;
-            if let Some(pair) = &linked {
-                let (extra, configs) =
-                    pair.prepare(session, output, &av2, &mut alpha, checkpoint)?;
-                total_bytes = total_bytes.checked_add(extra).ok_or_else(missing)?;
-                config_count += configs;
-            }
             continue;
         }
         let config = |id| {
@@ -794,6 +788,12 @@ pub(super) fn plan(
                 .diagnose(AnalyzerError::Container)
         })
         .transpose()?;
+    if let Some(pair) = &linked {
+        let (extra, configs) =
+            pair.prepare(session, output, &av2, &mut alpha, video_edit, checkpoint)?;
+        total_bytes = total_bytes.checked_add(extra).ok_or_else(missing)?;
+        config_count += configs;
+    }
     Ok(PreparedExport {
         plan: ExportPlan {
             requested_start: range.start_frame,

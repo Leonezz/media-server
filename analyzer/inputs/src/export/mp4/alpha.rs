@@ -83,6 +83,7 @@ impl<'a> Linked<'a> {
         range: ExportRange,
         colour: &BTreeMap<u32, Av2RemuxEntry>,
         alpha: &mut BTreeMap<u32, Av2AlphaEntry>,
+        video_edit: Option<mp4_adapter::mux::VideoPresentation>,
         checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<(usize, usize)> {
         let pairs = self.binding.samples();
@@ -118,7 +119,9 @@ impl<'a> Linked<'a> {
                 .ok_or_else(missing)?;
             state.validate(input).diagnose(AnalyzerError::Container)?;
         }
-        state.finish().diagnose(AnalyzerError::Container)?;
+        state
+            .finish_with_presentation(video_edit)
+            .diagnose(AnalyzerError::Container)?;
         Ok((bytes, configs))
     }
 }

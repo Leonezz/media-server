@@ -813,7 +813,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             dts_ticks,
             pts_ticks,
             is_sync: pair.colour.is_sync,
-            intrinsic_duration_ticks: Some(prepared.duration),
+            // The common terminal delta depends on both presentation orders.
+            intrinsic_duration_ticks: None,
             sample_description_index: prepared.colour.slot,
         };
         track.samples.push(StdSampleRecord {
@@ -1148,9 +1149,18 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     /// Finalize the `mdat` header size and write trailing `moov` box.
     pub fn finish(mut self) -> Mp4AdapterResult<Mp4MuxStats> {
         self.pair.check(false)?;
-        if let PairState::Active(track) = &self.pair {
-            track.validator.finish()?;
-        }
+        let media_span = if let PairState::Active(track) = &mut self.pair {
+            let (span, delta) = track.validator.finish_timing(self.video_presentation)?;
+            for samples in [&mut self.video_samples, &mut track.samples] {
+                let last = samples
+                    .last_mut()
+                    .ok_or(Mp4AdapterError::NoSupportedTracks)?;
+                last.intrinsic_duration_ticks = Some(delta);
+            }
+            Some(span)
+        } else {
+            self.video_presentation.and_then(|p| p.media_span)
+        };
         if !self.pending_video.is_empty() || !self.pending_audio.is_empty() {
             return Err(Mp4AdapterError::InvalidSampleTable(
                 "end of input while waiting for track configuration".into(),
@@ -1194,7 +1204,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 self.video_first_dts_ns.unwrap_or(0),
                 self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                 timescale,
-                self.video_presentation.and_then(|p| p.media_span),
+                media_span,
             )?)
         } else {
             None
@@ -1303,24 +1313,18 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             };
             let timing = VideoTiming::new(tkhd, mdhd, edts, plan.timings)?;
             let auxiliary = if let PairState::Active(track) = self.pair {
-                // The same presentation instant may belong to a different
-                // sample on each track. The colour interval determines the
-                // terminal duration when the last alpha picture presents last.
+                // Apply the validated common interval to both decode orders.
                 let invalid = || {
                     Mp4AdapterError::InvalidSampleTable(
                         "AV2 colour and alpha composition intervals differ".into(),
                     )
                 };
-                let span = u64::try_from(plan.span_ticks)
-                    .ok()
-                    .and_then(NonZeroU64::new)
-                    .ok_or_else(invalid)?;
                 let alpha_plan = prepare_track_timing(
                     &track.samples,
                     self.video_first_dts_ns.unwrap_or(0),
                     self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                     timescale,
-                    Some(span),
+                    media_span,
                 )?;
                 if alpha_plan.media_end != media_duration_ticks {
                     return Err(invalid());
