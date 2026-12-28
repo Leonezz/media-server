@@ -603,6 +603,19 @@ fn check_420_ranges(encoder: Encoder) {
                 [258, 162],
                 8,
             );
+            if matches!(encoder, Encoder::Av1) {
+                let selected = analyzer_inputs::RecordingOptions::default()
+                    .with_av1_operating_point(first.track_id, Default::default())
+                    .index_source(session.source, session.format)
+                    .unwrap();
+                check_coded_yuv(
+                    &selected,
+                    analyzer_playback::PlaneLayout::Yuv420,
+                    depth,
+                    [258, 162],
+                    8,
+                );
+            }
         }
     }
 }

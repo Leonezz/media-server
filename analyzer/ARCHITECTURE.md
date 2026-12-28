@@ -333,8 +333,10 @@ configuration. A citation alone says nothing about which checks ran.
   retains the original records and byte ranges. Only selected OBUs update
   references, picture assembly and display times. A filtered sync sample
   cannot start a replay. Switching points creates a fresh analysis snapshot,
-  so resolve picture and display IDs again. Hardware sample replay stays
-  disabled on the selected track until it can apply the same filter.
+  so resolve picture and display IDs again. A device can replay the original
+  samples for an explicit selection only at the first operating point with
+  an unrestricted mask. A sequence switch must also leave no potentially
+  filtered OBUs ahead of its header. Other selections use native replay.
 - **Packet links.** `MediaFrame.packet_ids` covers fragmentation. In the reverse direction,
   `PacketRecord::all_frame_ids()` yields `frame_id` and `extra_frame_ids` to cover aggregation.
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range
