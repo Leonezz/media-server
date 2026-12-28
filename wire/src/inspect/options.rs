@@ -56,6 +56,13 @@ pub enum TableSelection {
         byte_offset: usize,
         page_size: usize,
     },
+    /// Begin at the first row that touches this byte and continue forward
+    /// for at most `page_size` rows. For densely packed fields multiple
+    /// rows in the byte may straddle an aligned page boundary.
+    FromByte {
+        byte_offset: usize,
+        page_size: usize,
+    },
 }
 
 impl TableSelection {
@@ -81,14 +88,29 @@ impl TableSelection {
             page_size,
         }
     }
+
+    #[inline]
+    pub const fn from_byte(byte_offset: usize, page_size: usize) -> Self {
+        Self::FromByte {
+            byte_offset,
+            page_size,
+        }
+    }
 }
 
-/// A physical byte in this input or a repeated group whose position can
-/// differ between records. A group is relative to its arithmetic partition.
+/// A byte or bit-addressed table in this input, or a group relative
+/// to its arithmetic partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectFocus {
     Byte(usize),
-    Group { scope: super::ScopeSpec, index: u32 },
+    Group {
+        scope: super::ScopeSpec,
+        index: u32,
+    },
+    TableRow {
+        table_start: super::BitPos,
+        index: u32,
+    },
 }
 
 impl From<usize> for InspectFocus {
@@ -153,16 +175,27 @@ impl InspectOptions {
             }
         }
         for &selection in &self.table_selections {
-            if let TableSelection::ContainingByte {
-                byte_offset,
-                page_size,
-            } = selection
-                && start.byte as usize <= byte_offset
+            let (byte_offset, page_size) = match selection {
+                TableSelection::ContainingByte {
+                    byte_offset,
+                    page_size,
+                }
+                | TableSelection::FromByte {
+                    byte_offset,
+                    page_size,
+                } => (byte_offset, page_size),
+                _ => continue,
+            };
+            if start.byte as usize <= byte_offset
                 && byte_offset < limit
                 && let Some(hit) = locate(byte_offset)
             {
                 let page = page_size.max(1);
-                let first = hit / page * page;
+                let first = if matches!(selection, TableSelection::FromByte { .. }) {
+                    hit
+                } else {
+                    hit / page * page
+                };
                 return Some(clip(TableWindow::new(first, first.saturating_add(page))));
             }
         }
@@ -188,6 +221,25 @@ impl InspectOptions {
         self.arithmetic_focus = Some(focus.into());
         self.arithmetic_page_size = Some(nodes.max(1));
         self
+    }
+
+    /// Select a forward page so even rows packed across the final byte
+    /// of an aligned page remain visible. For a nested table, open its
+    /// enclosing rows by physical position and its own page by row index.
+    pub fn with_table_page(self, focus: InspectFocus, page_size: usize) -> Self {
+        let (options, byte) = match focus {
+            InspectFocus::Byte(byte) => (self, byte),
+            InspectFocus::TableRow { table_start, index } => {
+                let first = index as usize;
+                let window = TableWindow::new(first, first.saturating_add(page_size.max(1)));
+                (
+                    self.with_table_selection(TableSelection::window_at_bit(table_start, window)),
+                    table_start.byte as usize,
+                )
+            }
+            InspectFocus::Group { .. } => return self,
+        };
+        options.with_table_selection(TableSelection::from_byte(byte, page_size))
     }
 
     #[inline]

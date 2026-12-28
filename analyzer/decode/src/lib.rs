@@ -125,7 +125,7 @@ pub fn playback() -> analyzer_playback::Playback {
         },
         AudioProvider {
             codec: FLAC_ID,
-            inspect_unit: None,
+            inspect_unit: Some(flac::inspect_unit),
             factory: AudioFactory::Fixed(|| Box::new(FlacDecoder)),
         },
         AudioProvider {

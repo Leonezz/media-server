@@ -25,19 +25,27 @@ pub(super) struct Pages {
     nodes: usize,
 }
 
-/// A folded range counts symbols, not group IDs. Resolve the requested
-/// group through a visible sibling's schema, independently for every
-/// partition. A control partition can already have the requested group
-/// while a token partition in the same unit still needs a replay.
-fn folded_group(tree: &SyntaxTree, path: &str) -> Option<InspectFocus> {
-    if !path.contains('[') || !tree.has_omitted_ranges() {
+/// Resolve indexed tables from their physical origin. Arithmetic ranges
+/// count symbols, so use a visible sibling's schema for the group instead.
+/// Each partition can have a different set of visible groups.
+fn folded_target(tree: &SyntaxTree, path: &str) -> Option<InspectFocus> {
+    if !path.contains('[') {
         return None;
     }
-    let folded: HashSet<_> = tree
-        .omitted_ranges()
-        .iter()
-        .filter_map(|n| n.parent)
-        .collect();
+    let ranges = tree.omitted_ranges();
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut folded = HashSet::new();
+    for range in ranges {
+        let Some(parent) = range.parent else { continue };
+        if let Some(index) = requested_group(path, &tree.logical_node_path(parent), range.name())
+            && let Some(target) = tree.omitted_table_row(range.id, index)
+        {
+            return Some(target);
+        }
+        folded.insert(parent);
+    }
     let mut candidates = BTreeMap::new();
     for node in &tree.nodes {
         let Some(parent) = node.parent.filter(|p| folded.contains(p)) else {
@@ -167,24 +175,40 @@ pub(super) fn load(
                 }
                 out.attempted += 1;
                 let mut detail = reader(session, sub, focus, cancelled);
-                if focus.is_none()
+                // An outer page can reveal another folded table in the
+                // requested path. Bound retries even for ambiguous suffixes
+                // or readers that cannot materialize the requested page.
+                let mut seen = Vec::new();
+                while focus.is_none()
                     && let Ok(initial) = &detail
                     && initial.error_message.is_none()
-                    && let Some(group) = out
+                    && let Some(target) = out
                         .request
                         .path
                         .as_deref()
-                        .and_then(|path| folded_group(&initial.tree, path))
+                        .and_then(|path| folded_target(&initial.tree, path))
                 {
-                    if out.attempted < MAX_UNIT_READS {
-                        out.attempted += 1;
-                        match reader(session, sub, Some(group), cancelled) {
-                            Ok(page) => detail = Ok(page),
-                            Err(error) => read_failure(out, unit, &error),
-                        }
-                    } else {
+                    if seen.contains(&target) {
+                        out.report
+                            .partial(json!({"code":"unit_page_incomplete","unit_id":unit}));
+                        break;
+                    }
+                    if out.attempted >= MAX_UNIT_READS {
                         out.report
                             .partial(json!({"code":"unit_budget_exceeded","limit":MAX_UNIT_READS}));
+                        break;
+                    }
+                    seen.push(target);
+                    out.attempted += 1;
+                    match reader(session, sub, Some(target), cancelled) {
+                        Ok(page) => detail = Ok(page),
+                        Err(error) => {
+                            read_failure(out, unit, &error);
+                            break;
+                        }
+                    }
+                    if matches!(target, InspectFocus::Group { .. }) {
+                        break;
                     }
                 }
                 if let Ok(detail) = &detail {

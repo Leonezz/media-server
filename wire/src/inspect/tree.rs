@@ -411,6 +411,35 @@ impl SyntaxTree {
             .collect()
     }
 
+    /// Resolve an omitted table row in this tree's coordinate space.
+    /// The table may begin with an omitted prefix and its indices need
+    /// not start at zero. Arithmetic omissions count symbols instead.
+    pub fn omitted_table_row(&self, id: NodeId, index: u32) -> Option<super::InspectFocus> {
+        let node = self.get(id)?;
+        let SyntaxValue::OmittedRange {
+            start_index,
+            end_index,
+            ..
+        } = node.value
+        else {
+            return None;
+        };
+        if !matches!(node.role(), FieldRole::Scope | FieldRole::Stored)
+            || !(start_index..end_index).contains(&index)
+        {
+            return None;
+        }
+        let first = self.nodes[..=id.index()].iter().find(|row| {
+            row.parent == node.parent
+                && row.desc == node.desc
+                && (row.index.is_some() || matches!(row.value, SyntaxValue::OmittedRange { .. }))
+        })?;
+        Some(super::InspectFocus::TableRow {
+            table_start: first.span.start,
+            index,
+        })
+    }
+
     /// True when at least one table entry range remains unexpanded in this tree.
     #[inline]
     pub fn has_omitted_ranges(&self) -> bool {

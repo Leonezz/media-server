@@ -1601,6 +1601,40 @@ mod tests {
             assert_eq!(t.node_at_bit(BitPos::new(2, 1)), BitHit::Node(node.id));
             assert!(t.find_by_path("bits.entries[7].id").is_none());
         }
+        // Entries 9 and 10 share byte 2 across an aligned page boundary.
+        // Forward selection starts with 9 even though the first two bits
+        // are the tail of a field that began in the preceding byte.
+        let forward = run(
+            data.clone(),
+            small
+                .clone()
+                .with_table_selection(TableSelection::from_byte(2, 2)),
+        );
+        assert_eq!(forward.tree.omitted_entry_count(), 7);
+        for i in 5..14 {
+            assert_eq!(
+                forward
+                    .tree
+                    .find_by_path(&format!("bits.entries[{i}].id"))
+                    .is_some(),
+                (9..11).contains(&i),
+            );
+        }
+        let last = forward.tree.omitted_ranges()[1].id;
+        let focus = forward.tree.omitted_table_row(last, 12).unwrap();
+        assert_eq!(
+            focus,
+            crate::InspectFocus::TableRow {
+                table_start: BitPos::new(0, 3),
+                index: 12
+            }
+        );
+        assert!(forward.tree.omitted_table_row(last, 10).is_none());
+        assert!(forward.tree.omitted_table_row(last, 14).is_none());
+        let indexed = run(data.clone(), small.clone().with_table_page(focus, 2));
+        assert!(indexed.tree.find_by_path("bits.entries[12].id").is_some());
+        assert!(indexed.tree.find_by_path("bits.entries[13].id").is_some());
+        assert_eq!(indexed.tree.omitted_entry_count(), 7);
         let mut bad = data.to_vec();
         bad[2] |= 1;
         let invalid = run(bad.into(), small.clone());

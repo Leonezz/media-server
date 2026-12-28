@@ -541,3 +541,113 @@ fn flac_damaged_long_tail_remains_visible_without_a_measured_span() {
         decode_audio_interval(playback().audio(), &s, ids[0], 1_100_000..2_400_000, &stop).is_err()
     );
 }
+
+// FFmpeg 9.1 mono s16le, one 16,384-sample block at 48 kHz. Write 1
+// when i % 37 == 0 and 0 otherwise. Encode with -c:a flac -strict -2
+// -compression_level 0 -min_partition_order 7 -max_partition_order 7
+// -frame_size 16384 -use_editlist 0 -fflags +bitexact -flags:a +bitexact
+// -movflags +faststart. Both the CLI and runtime read these same bytes.
+const ROWS: &[u8] = include_bytes!("../../../decode/tests/flac-rows.mp4");
+
+#[test]
+fn flac_bit_pages_reveal_the_next_rice_code_in_the_same_byte() {
+    use wire_codec::{BitHit, BitPos, InspectFocus, SyntaxValue};
+    let s = open(ROWS);
+    let id = track(&s, 1)[0];
+    let uid = s.frame(id).unwrap().sub_units[0];
+    let unit = s.sub_unit(uid).unwrap();
+    let read = playback().unit_inspector(&s, uid).unwrap();
+    assert!(read(&s, unit, None, &mut || true).is_err());
+    assert!(
+        read(
+            &s,
+            unit,
+            Some(InspectFocus::Byte(unit.byte_range.len())),
+            &mut || false
+        )
+        .is_err()
+    );
+    for anchor in [EntityAnchor::Frame(id), EntityAnchor::SubUnit(uid)] {
+        let stack = s.resolve_lineage(anchor);
+        let initial = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        let mut page = initial.clone();
+        assert!(page.tree.has_omitted_ranges());
+        assert!(page.tree.find_by_path("partitions[64]").is_none());
+        // The first two samples are warm-up values. The default 64
+        // residuals end three bits into the same byte as sample 66.
+        for (index, bit) in [
+            (66, 171u32),
+            (128, 251),
+            (191, 328),
+            (8260, 10175),
+            (16383, 20083),
+            (66, 171),
+        ] {
+            let region = page.region_for_unit(&s, uid).unwrap();
+            let pos = BitPos::new(bit / 8, (bit % 8) as u8);
+            let detail = read(
+                &s,
+                unit,
+                Some(InspectFocus::Byte(pos.byte as usize)),
+                &mut || false,
+            )
+            .unwrap();
+            page = page.with_unit_page(&s, region, detail).unwrap();
+            assert_eq!(page.raw_bytes, initial.raw_bytes);
+            assert!(page.unit_loaded(uid));
+            assert!(page.unit_error(uid).is_none());
+            assert!(page.tree.find_by_path("crc16").is_some());
+            let field = page
+                .tree
+                .find_by_path(&format!(
+                    "partitions[{}].sample[{index}].values",
+                    index / 128
+                ))
+                .unwrap();
+            assert_eq!(field.value, SyntaxValue::Int(0));
+            assert_eq!(field.span.start, pos.shifted_bytes(region.start));
+            assert_eq!(field.span.effective_bits, 1);
+            assert_eq!(
+                page.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+        }
+    }
+}
+
+#[test]
+fn flac_pages_preserve_a_bad_crc_and_the_indexed_prefix() {
+    let original = open(ROWS);
+    let last = original
+        .frame(track(&original, 1)[0])
+        .unwrap()
+        .payload_range
+        .end;
+    let mut corrupt = ROWS.to_vec();
+    corrupt[last - 1] ^= 1;
+    let s = open(corrupt);
+    let id = track(&s, 1)[0];
+    assert!(s.mp4_flac_sample(id).is_none());
+    let uid = s.frame(id).unwrap().sub_units[0];
+    let unit = s.sub_unit(uid).unwrap();
+    let stack = s.resolve_lineage(EntityAnchor::Frame(id));
+    let initial = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let region = initial.region_for_unit(&s, uid).unwrap();
+    let read = playback().unit_inspector(&s, uid).unwrap();
+    let detail = read(
+        &s,
+        unit,
+        Some(wire_codec::InspectFocus::Byte(2510)),
+        &mut || false,
+    )
+    .unwrap();
+    let page = initial.with_unit_page(&s, region, detail).unwrap();
+    assert!(matches!(
+        page.unit_error(uid),
+        Some(analyzer_core::InspectMessage::Invalid(_))
+    ));
+    assert!(page.tree.find_by_path("sample[16383].values").is_some());
+    let crc = page.tree.find_by_path("crc16").unwrap();
+    assert_eq!(crc.status, wire_codec::NodeStatus::Invalid);
+    assert!(page.tree.diagnostics.iter().any(|d| d.node_id == crc.id));
+}

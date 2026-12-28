@@ -250,7 +250,12 @@ pub(super) fn inspect(
         } else {
             return Err(AudioIssue::InvalidUnit);
         };
-        if matches!(focus, Some(InspectFocus::Byte(offset)) if offset >= bytes.len()) {
+        let offset = match focus {
+            Some(InspectFocus::Byte(byte)) => Some(byte),
+            Some(InspectFocus::TableRow { table_start, .. }) => Some(table_start.byte as usize),
+            _ => None,
+        };
+        if offset.is_some_and(|byte| byte >= bytes.len()) {
             return Err(AudioIssue::InvalidUnit);
         }
         let (tree, error) = read(&access, bytes.clone(), cancelled)?;

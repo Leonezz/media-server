@@ -1368,6 +1368,11 @@ cannot exceed the preceding block length. Neither case supplies samples.
 Queries use the measured integers directly, including when two values round
 to the same float. The microsecond preview clock requires at least two ticks
 per sample. Higher rates share the existing aggregate window budget.
+The unit inspector can reopen omitted residuals from that same description,
+even when a bad frame checksum prevents playback. Byte queries keep the
+first row touching the byte and its successors. Indexed paths reopen the
+enclosing partition before selecting a row by the table's original bit
+position and its block-relative index. All reads share the request budget.
 
 [E-AC-3](inputs/src/audio/eac3.rs) keeps an access unit's physical syncframes
 together. Count blocks in the primary independent service once. The

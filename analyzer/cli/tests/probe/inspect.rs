@@ -1162,6 +1162,38 @@ fn deep_eac3_paths_resolve_the_selected_programmes_dependent_block() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn flac_rows_can_be_read_by_bit_or_nested_index_in_both_layers() {
+    let file = "../decode/tests/flac-rows.mp4";
+    for layer in ["frame", "unit"] {
+        for (path, start, reads) in [
+            ("partitions[0].sample[66].values", 171, 2),
+            ("partitions[1].sample[192].values", 329, 2),
+            ("partitions[64].sample[8260].values", 10_175, 3),
+            ("partitions[127].sample[16383].values", 20_083, 3),
+        ] {
+            let args = ["inspect", file, "--record", "1", "--layer", layer, "--deep"];
+            let read = |extra: &[&str]| report(&[&args[..], extra].concat());
+            let by_bit = read(&[
+                "--byte",
+                &(start / 8).to_string(),
+                "--bit",
+                &(start % 8).to_string(),
+            ]);
+            let by_path = read(&["--path", path, "--depth", "0"]);
+            for (r, total) in [(&by_bit, 1), (&by_path, reads)] {
+                assert_eq!(r["coverage"]["unit_reads"], total, "{layer} {path}");
+                let rows = r["data"]["rows"].as_array().unwrap();
+                assert_eq!(rows.len(), 1, "{layer} {path}");
+                assert!(rows[0]["path"].as_str().unwrap().ends_with(path));
+                assert_eq!(rows[0]["span"]["bits"], json!([start, start + 1]));
+                assert_eq!(rows[0]["value"], 0);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn indexed_paths_replay_folded_groups_without_guessing_a_byte() {
     let vp8 = "../decode/tests/vp8.ivf";
     let args = ["inspect", vp8, "--record", "0", "--layer", "unit", "--deep"];

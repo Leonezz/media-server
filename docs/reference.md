@@ -423,6 +423,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe inspect train-passage.mp4 --record 453 --layer unit --byte 1 --bit 1 --format json
 ./yams-probe inspect train-passage.mp4 --track 0 --time 5872.533ms --layer frame --depth 2
 ./yams-probe inspect train-passage.mp4 --record 453 --layer all --deep --path 'macroblock[1620]' --depth 0 --format json
+./yams-probe inspect analyzer/decode/tests/flac-rows.mp4 --record 1 --layer unit --deep --path 'partitions[127].sample[16383].values' --depth 0 --format json
 ```
 
 前三条可交叉核对同一字段。首条从媒体源反查，第二条同时给出样本和单元内的路径，第三条使用单元内坐标。`span.bits` 是树内位范围，`span.media_bits` 只用于连续映射到媒体源的树。两者均为左闭右开。比特序见 `span.order`，`effective_bits` 排除转义字节。重组数据保留各段 `source_ranges`，转换后的附件以 `tree`、`node` 和 `index` 关联父字段，独立计数。
@@ -431,6 +432,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - 入口可选 `--record`、`--packet`、`--transport`、`--signaling`、`--issue`、`--picture`、`--display`、`--track`，或按 `--time` 在单条轨道上找最近的记录。`--byte` 相对单层，`--offset` 默认相对媒体源，实录收发流可指定 `--domain rx|tx`，单层局部坐标可用 `--domain local`。
 - 仓库的命令行打包流程启用深度分析。旧版本请先检查可用命令。源码构建时使用 `cargo build --release -p analyzer-cli --features deep-analysis` 启用解码器。用 `capabilities` 查构建能力，再运行 `./target/release/yams-probe inspect landing/media/analyzer/train-passage.mp4 --record 453 --layer all --deep --format json`。深读需要从有效配置和参考图像恢复状态。按字节重新定位可载入对应的算术编码页。一次请求至多检查 128 个层内对象，执行 32 次单元读取，达到限制后保留已取得的字段和覆盖信息。
 - 查询算术编码分区时，`--deep --path` 可通过首个语法页上同类分组的定义重读指定编号。上例的宏块 1620 包含像素 (326, 325)，样本层与单元层的 `media_bits` 均为 `[24389079, 24389097)`。将路径改为 `macroblock[1620].mb_origin_y` 可取到值 320。用单引号保护方括号，避免 Shell 展开。
+- FLAC 的残差按块内采样编号索引。仓库样本最后一条命令依次展开分区 127 和采样 16383，命中位范围 `[20083, 20084)`。在同一层用 `--byte 2510 --bit 3` 替换 `--path` 和 `--depth` 可直接查到该位。若多个声道含有同名字段，请在路径中指定 `subframes[索引]` 及其下级路径。
 - `--cursor` 只对已载入的节点翻页。算术编码的折叠范围按符号计数，无法直接当作宏块序号。显式指定字节时优先定位该字节。若其他范围仍被折叠，即使找到目标，整棵树的 `coverage.complete` 仍为 `false`。按 `coverage.matched_nodes` 检查命中数。`compare fields --deep` 和计划中的 `inspect` 也遵循这套规则。
 
 - 在深度检查中，解码器明确报告暂不支持的编码工具时，单元诊断为 `unsupported_configuration`，`cause` 保留原因码（如 `eac3.unsupported_tool`）。非法字段仍会报告 `corrupted`。两者都可保留已解析的字段和位段，使用 `--require-complete` 时均返回退出码 5。

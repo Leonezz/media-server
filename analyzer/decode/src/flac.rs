@@ -2,18 +2,21 @@
 //! Only ingest has enough context to prove the position of a short block.
 use std::sync::Arc;
 
-use analyzer_core::{AnalysisSession, FrameId};
-use analyzer_inputs::{Movie, MovieInventory, codecs::FLAC_ID};
+use analyzer_core::{AnalysisSession, FrameId, InspectView, SubUnit};
+use analyzer_inputs::{Movie, MovieInventory, codecs::FLAC_ID, ingest::mp4::FlacConfig, units};
 use analyzer_playback::{
     AudioChannels, AudioDecoder, AudioProbe, AudioPurpose, AudioRegion, AudioSharing,
-    AudioSynthesis, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, IntegerPcm,
-    Speaker,
+    AudioSynthesis, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk, FrameError,
+    IntegerPcm, Speaker,
 };
 use codec_flac::{ChannelAssignment, Frame, Samples, Speaker as Coded};
-use wire_codec::{DEFAULT_MAX_WIRE_FRAME_LEN, InspectLabel, WireDecodeWith};
+use wire_codec::{
+    DEFAULT_MAX_WIRE_FRAME_LEN, DEFAULT_TABLE_INLINE_LIMIT, InspectFocus, InspectLabel,
+    InspectOptions, WireDecodeWith, WireInspectWith,
+};
 
 use crate::{
-    audio::{Access, check},
+    audio::{self, Access, check},
     errors::AudioIssue,
 };
 
@@ -38,10 +41,7 @@ impl AudioDecoder for FlacDecoder {
                 ));
             }
             let raw = access.bounded_bytes(DEFAULT_MAX_WIRE_FRAME_LEN)?;
-            let config = session
-                .mp4_description(id)
-                .and_then(|d| d.flac_config())
-                .ok_or(AudioIssue::MissingHeader)?;
+            let config = config(session, id)?;
             let native = session.mp4_flac_sample(id).ok_or(AudioIssue::Unsupported(
                 "The FLAC sample boundary has not been confirmed",
             ))?;
@@ -73,6 +73,49 @@ impl AudioDecoder for FlacDecoder {
         };
         run().map_err(|issue| issue.at(record, "flac.decode"))
     }
+}
+
+fn config(session: &AnalysisSession, id: FrameId) -> Result<&FlacConfig, AudioIssue> {
+    session
+        .mp4_description(id)
+        .and_then(|d| d.flac_config())
+        .ok_or(AudioIssue::MissingHeader)
+}
+
+// The frame has no inter-packet prediction. A damaged frame or an
+// unconfirmed short block can still expose its verified syntax prefix.
+pub(super) fn inspect_unit(
+    session: &AnalysisSession,
+    unit: &SubUnit,
+    focus: Option<InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<InspectView, FrameError> {
+    audio::inspect(
+        session,
+        unit,
+        FLAC_ID,
+        DEFAULT_MAX_WIRE_FRAME_LEN,
+        focus,
+        cancelled,
+        |_, bytes, _| {
+            if unit.kind != units::FLAC_FRAME {
+                return Err(AudioIssue::InvalidUnit);
+            }
+            let info = config(session, unit.frame_id)?.stream_info();
+            let mut options = InspectOptions::new();
+            if let Some(target) = focus {
+                options = options.with_table_page(target, DEFAULT_TABLE_INLINE_LIMIT);
+            }
+            let report = Frame::inspect_bytes_with_options(bytes, info, options);
+            Ok((
+                report.tree,
+                report
+                    .parsed
+                    .err()
+                    .map(|err| AudioIssue::from(err).inspection_message()),
+            ))
+        },
+    )
 }
 
 fn layout(order: &[Coded]) -> ChannelLayout {
