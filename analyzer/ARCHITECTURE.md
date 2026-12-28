@@ -1001,7 +1001,17 @@ available without a pixel decoder. For `video refs --mode used`, VVC unites
 the visible luma regions that select each verified reference picture. AV2
 resolves pre-refresh slots to producer pictures, including separate pictures
 in one record, without inferring a sample count. Incomplete evidence leaves
-usage unverified. Neither provider implements pixel-level prediction traces.
+usage unverified.
+
+For `video trace`, the [native providers](decode/src/elementary/native.rs)
+verify each reconstructed component against its inputs. VVC can trace
+unscaled translational Skip and residual-free AMVP samples where loop
+filters cannot affect the result. A single list can have explicit weights.
+A default bidirectional average combines both interpolations before rounding.
+Refined motion and other unverified blends stop the trace. AV2 verifies
+co-located copies from a wholly inactive BRU picture without display grain.
+The [runtime](runtime/src/dependencies/native.rs) tracks each input separately
+and preserves a missing or unverifiable dependency at the requested depth.
 
 - [VVC](../codec/vvc/src/decode.rs) replays from a verified IDR, CRA or GDR.
   Suffix APS dependencies can move the replay point into an earlier access
