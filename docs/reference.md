@@ -494,7 +494,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 - `--xy` 是可见亮度平面上的零基坐标。`samples` 给出可见画面的原位深分量值，`native` 提供已捕获的重建证据。`preview` 保留分量的高 8 位，RGB 和 PNG 由原位深样本转换到 8 位。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。64 个区间共用相同的高 6 位索引，`native_bin_width` 给出原位深下的区间宽度，`bin_width` 给出 8 位预览下的宽度。
 - `frame.color` 分别给出码流及其解码配置 `coded`、容器 `container` 和实际采用的 `effective`。MP4 的 `nclx` 只补齐缺失或标为未指定的字段，明确声明不一致时 `conflict` 为真。`mapping` 记录 RGB 预览采用的转换，`approximate` 表示当前只能近似显示。
-- `--mode candidates` 读取 AVC / HEVC / VVC 的参考列表。对 AVC 和 HEVC，还可用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
+- `--mode candidates` 读取 AVC / HEVC / VVC 的参考列表。对 AVC、HEVC、VVC 和 AV2，可用 `--mode used` 检查解码时实际选择的参考，用 `--direction users` 反查依赖当前画面的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
 - MP4 和 Matroska 中采用帧场自适应编码的 AVC 轨道，可用 `query pictures` 和 `query displays` 查看重建与显示顺序。分开存放的两场只占一个画面编号。用 `video frame` 选择首场记录、`--picture` 或 `--display`。次场的 `capabilities --record` 通过 `continuation_of` 标出首场，仍能单独检查原始切片。`doctor --decode` 按整幅画面计数，缺少互补场时报告 `missing_prerequisite`。
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
 - 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。损坏的图像可能仍有可用预览。`video frame --require-complete` 会报告损坏并跳过 PNG 写入，`data.written` 为 `false`，退出码为 5。
@@ -652,7 +652,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 **VVC 的参考与输出。** [解码图像缓冲区（DPB）](../codec/vvc/src/output.rs) 依据画面顺序计数（POC）、每个切片的长短期参考列表和重排限制确定显示顺序。码流结束单元（EOB）可触发剩余输出。单独的序列结束单元（EOS）或文件读完都不会触发剩余画面显示。
 
 - 独立起播标记要求配置齐全且不依赖更早后缀 APS 的 IDR。解码器还可从满足刷新条件的 CRA 或 GDR 重放。从 CRA 冷启动时跳过关联的 RASL。GDR 恢复期间按 H.266 §8.3.4 为允许生成的短期参考图填充中性样本，恢复前的画面不显示。需生成长期、层间或重采样参考图时拒绝重建。若依赖先前的后缀 APS，须从提供它的访问单元开始重放。
-- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。[波前解码](../codec/vvc/src/decode/recovery/rows.rs)支持部分单片、单瓦片的 I、P 和 B 画面。支持按图覆盖分区约束、亮度和色度量化组、I 片亮度与色度双树，以及部分 I、P、B 片的自适应环路滤波（ALF）和跨分量 ALF。单树画面在最大亮度变换尺寸为 32 时，可按变换单元顺序重建部分较大的编码单元，块图仍记录原始编码单元。子块时域运动预测（SbTMVP）会核对并行合并区域的邻块可用性和实际运动场。若层间参考要求修正同一编码单元内不同的子块运动，解码器会核对运动场，去块滤波使用原始分区边界。无法精确表示的运动仍会中断重建。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
+- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖 8 位和 10 位 4:2:0、10 位单色。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。[波前解码](../codec/vvc/src/decode/recovery/rows.rs)支持部分单片、单瓦片的 I、P 和 B 画面。支持按图覆盖分区约束、亮度和色度量化组、I 片亮度与色度双树，以及部分 I、P、B 片的自适应环路滤波（ALF）和跨分量 ALF。最大亮度变换尺寸为 32 时，部分单树和双树 I 片可按变换顺序重建较大的编码单元，包括跨多个瓦片的画面。块图保留原始编码分区。子块时域运动预测（SbTMVP）会核对并行合并区域的邻块可用性和实际运动场。若层间参考要求修正同一编码单元内不同的子块运动，解码器会核对运动场，去块滤波使用原始分区边界。无法精确表示的运动仍会中断重建。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
 
 **AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)从闭环关键帧开始，对每个独立扩展层分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
 
@@ -662,7 +662,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 - 用 `--picture` 检查合成胶片颗粒前的重建样本。用 `--display` 查看显示事件时，Analyzer 先裁剪，再按显示指令选用的模型和种子在副本上合成颗粒。SEF 可添加、替换或移除颗粒，参考图像保持原样。
 - [帧元数据](../analyzer/inputs/src/ingest/elementary/av2_metadata.rs)记录声明、更新、取消和继承的来源。时间码的时、分、秒可分别追溯到不同的 OBU。码流携带解码帧哈希时，`doctor --decode` 会按声明核对重建或显示时的整帧、分量 MD5。显示已有帧时单独核验本次显示。整帧通过但某个分量不符时仍报告 `PICTURE_HASH_MISMATCH`。
 
-**验证像素。** 桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 使用[原生 Rust 解码器](../analyzer/decode/src/elementary.rs)。两种编码都可预览、导出 PNG、读取原位深分量和直方图。VVC 可用 `video blocks` 检查受支持画面的亮度叶编码单元，用 `video motion` 查看平移预测的 L0/L1 参考槽和运动矢量。分量以 1/16 亮度样本为单位，取自解码端细化前的运动场。几何分区和子块运动只标出模式。某些画面可重建像素但无法生成块图，具体原因见 `block_error`。AV2 的 `video blocks` 和 `video motion` 按原始生产帧返回亮度叶块，重显沿用生产帧的块图。可查看裁剪前后的范围、超级块、瓦片及其所在 OBU、分段、量化索引和预测模式。参考项保留排名、刷新前的槽号和来源单元。平移量以缩放前的 1/8 亮度样本为单位。无法用单一平移表示时，`translation` 为 `null`，不等同于零运动。整图 TIP 等没有编码叶块的画面仍可预览。两者均不提供逐像素预测追踪或 `refs --mode used`。序列声明的最大宽高每边不得超过 16,888，亮度样本数不得超过 35,651,584，参考缓存另有总量限制。轻量构建仍可查索引、语法和 VVC 候选参考。
+**验证像素。** 桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 使用[原生 Rust 解码器](../analyzer/decode/src/elementary.rs)。两种编码都可预览、导出 PNG、读取原位深分量和直方图。VVC 可用 `video blocks` 检查受支持画面的亮度叶编码单元，用 `video motion` 查看平移预测的 L0/L1 参考槽和运动矢量。分量以 1/16 亮度样本为单位，取自解码端细化前的运动场。几何分区和子块运动只标出模式。某些画面可重建像素但无法生成块图，具体原因见 `block_error`。AV2 的 `video blocks` 和 `video motion` 按原始生产帧返回亮度叶块，重显沿用生产帧的块图。可查看裁剪前后的范围、超级块、瓦片及其所在 OBU、分段、量化索引和预测模式。参考项保留排名、刷新前的槽号和来源单元。平移量以缩放前的 1/8 亮度样本为单位。无法用单一平移表示时，`translation` 为 `null`，不等同于零运动。整图 TIP 等没有编码叶块的画面仍可预览。两种编码均支持 `video refs --mode used`，逐像素预测追踪仍不可用。VVC 用可见亮度区域统计每张参考图的覆盖面积，指向同一张图的重叠区域只计一次。AV2 用 `picture` 和 `reference_picture` 区分同一记录中的不同画面，不报告面积。无法核实引用时，`--require-complete` 会让命令失败。序列声明的最大宽高每边不得超过 16,888，亮度样本数不得超过 35,651,584，参考缓存另有总量限制。轻量构建仍可查索引、语法和 VVC 候选参考。
 
 以下示例在仓库根目录执行。前三条只读取索引和参考列表，其余命令需要启用解码器。
 
@@ -670,6 +670,8 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 ./target/release/yams-probe query displays analyzer/inputs/tests/svt-av2.ivf --record 1 --format json
 ./target/release/yams-probe query pictures codec/vvc/tests/vtm-ols.vvc --vvc-operating-point 1:0 --format json
 ./target/release/yams-probe video refs codec/vvc/tests/vvenc-b.vvc --display 0 --mode candidates
+./target/release/yams-probe video refs codec/vvc/tests/vvenc-cu.vvc --picture 2 --mode used --require-complete --format json
+./target/release/yams-probe video refs analyzer/inputs/tests/svt-av2.ivf --picture 1 --mode used --direction users --require-complete --format json
 ./target/release/yams-probe video pixel analyzer/inputs/tests/svt-av2.ivf --display 2 --xy 0,0 --format json
 ./target/release/yams-probe video blocks analyzer/inputs/tests/svt-av2.ivf --picture 0 --xy 64,0 --format json
 ./target/release/yams-probe video motion analyzer/inputs/tests/svt-av2.ivf --display 2 --format json

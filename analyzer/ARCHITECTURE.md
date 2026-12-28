@@ -997,8 +997,11 @@ approximate. Never feed display-mapped RGB into sample or filter analysis.
 replay the selected producer in coding order. The desktop build and the CLI's
 `deep-analysis` feature install both providers. Both expose frames, native
 samples and histograms. VVC candidate lists come from the index and remain
-available without a pixel decoder. Neither provider implements pixel-level
-prediction traces or measured reference usage.
+available without a pixel decoder. For `video refs --mode used`, VVC unites
+the visible luma regions that select each verified reference picture. AV2
+resolves pre-refresh slots to producer pictures, including separate pictures
+in one record, without inferring a sample count. Incomplete evidence leaves
+usage unverified. Neither provider implements pixel-level prediction traces.
 
 - [VVC](../codec/vvc/src/decode.rs) replays from a verified IDR, CRA or GDR.
   Suffix APS dependencies can move the replay point into an earlier access
@@ -1017,9 +1020,9 @@ prediction traces or measured reference usage.
   entropy contexts at row boundaries. A picture-local view applies signalled
   partition overrides to the row reader and reconstruction walker together.
   Row decoding preserves luma and chroma quantization group boundaries.
-  With a 32-sample transform limit, supported single-tree intra blocks are
-  reconstructed in transform order while capture retains the coded partition.
-  Dual-tree intra coding keeps separate
+  With a 32-sample transform limit, supported single-tree and dual-tree intra
+  pictures use transform order within each tile. Capture preserves the coded
+  partition. Dual-tree intra coding keeps separate
   split neighbours for luma and chroma. The decoder reads each CTU's ALF
   controls once before either tree. [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
