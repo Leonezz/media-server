@@ -1,0 +1,81 @@
+use thiserror::Error;
+use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
+
+#[derive(Debug, Error)]
+pub enum FlacError {
+    #[error("FLAC wire error: {0}")]
+    Wire(#[from] WireCodecError),
+    #[error("invalid FLAC minimum block size {0}")]
+    BlockMinimum(u16),
+    #[error("invalid FLAC block size bounds {min}..={max}")]
+    BlockRange { min: u16, max: u16 },
+    #[error("invalid FLAC encoded frame size bounds {min}..={max}")]
+    FrameRange { min: u32, max: u32 },
+    #[error("invalid FLAC precision {0} bits per sample")]
+    Precision(u8),
+    #[error("FLAC stream has no audio sample rate")]
+    NonAudio,
+    #[error("invalid FLAC frame sync code {0:#06x}")]
+    Sync(u16),
+    #[error("reserved FLAC block size code {0}")]
+    BlockCode(u8),
+    #[error("forbidden FLAC sample rate code {0}")]
+    RateCode(u8),
+    #[error("reserved FLAC channel assignment {0}")]
+    ChannelCode(u8),
+    #[error("reserved FLAC bit depth code {0}")]
+    DepthCode(u8),
+    #[error("reserved FLAC frame header bit is set")]
+    ReservedBit,
+    #[error("FLAC frame number {0} exceeds 31 bits")]
+    FrameNumber(u64),
+    #[error("FLAC block of 65536 samples exceeds the STREAMINFO limit")]
+    BlockOverflow,
+    #[error("FLAC header CRC {actual:#04x} does not match calculated {expected:#04x}")]
+    HeaderCrc { expected: u8, actual: u8 },
+    #[error("FLAC frame uses {actual} Hz but the audio stream uses {expected} Hz")]
+    RateChange { expected: u32, actual: u32 },
+    #[error("FLAC frame uses {actual} channels but the audio stream uses {expected}")]
+    ChannelChange { expected: u8, actual: u8 },
+    #[error("FLAC frame uses {actual} bits per sample but the audio stream uses {expected}")]
+    DepthChange { expected: u8, actual: u8 },
+    #[error("FLAC blocking strategy disagrees with STREAMINFO bounds {min}..={max}")]
+    BlockingStrategy { min: u16, max: u16 },
+    #[error("FLAC block size {actual} outside {min}..={max} samples")]
+    BlockSize { min: u16, max: u16, actual: u16 },
+    #[error("FLAC block ends at {end} samples, incompatible with stream length {total}")]
+    SampleEnd { end: u64, total: u64 },
+}
+
+impl Diagnostic for FlacError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::Wire(ref err) => return err.diagnostic(),
+            Self::BlockMinimum(min) => reason!("flac.minimum_block_size", min),
+            Self::BlockRange { min, max } => reason!("flac.block_bounds", min, max),
+            Self::FrameRange { min, max } => reason!("flac.frame_bounds", min, max),
+            Self::Precision(bits) => reason!("flac.precision", bits),
+            Self::NonAudio => reason!("flac.non_audio"),
+            Self::Sync(sync) => reason!("flac.sync", sync),
+            Self::BlockCode(code) => reason!("flac.block_code", code),
+            Self::RateCode(code) => reason!("flac.rate_code", code),
+            Self::ChannelCode(code) => reason!("flac.channel_assignment", code),
+            Self::DepthCode(code) => reason!("flac.depth_code", code),
+            Self::ReservedBit => reason!("flac.reserved_bit"),
+            Self::FrameNumber(number) => reason!("flac.frame_number", number),
+            Self::BlockOverflow => reason!("flac.block_overflow"),
+            Self::HeaderCrc { expected, actual } => reason!("flac.header_crc", expected, actual),
+            Self::RateChange { expected, actual } => reason!("flac.rate_change", expected, actual),
+            Self::ChannelChange { expected, actual } => {
+                reason!("flac.channel_change", expected, actual)
+            }
+            Self::DepthChange { expected, actual } => {
+                reason!("flac.depth_change", expected, actual)
+            }
+            Self::BlockingStrategy { min, max } => reason!("flac.blocking_strategy", min, max),
+            Self::BlockSize { min, max, actual } => reason!("flac.block_size", min, max, actual),
+            Self::SampleEnd { end, total } => reason!("flac.sample_end", end, total),
+        })
+    }
+}
