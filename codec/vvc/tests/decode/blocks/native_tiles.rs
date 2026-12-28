@@ -310,8 +310,11 @@ fn a_later_picture_with_symmetric_references_keeps_both_refinements() {
         native_sha256(&pictures[2]),
         "a0c22a269b9b153056cdb8be26cb05b87df02c3e7aba24f5ece0db3731c0a598"
     );
-    let unsupported = BlockMapError::Unsupported("tile or slice partitions");
-    assert_eq!(pictures[2].block_map(), Err(unsupported));
+    assert_eq!(pictures[2].block_map().unwrap().units().len(), 31);
+    assert_eq!(
+        trace_digest(&pictures, true),
+        "7ae5df5e1945f18089287dbb941ebc56ec39c89d25ce8ef4e362ba7d6ceabfab"
+    );
     replay_last_with_map(&assemble(bytes), &pictures);
     for (mask, changed, digest) in [
         (
@@ -354,14 +357,75 @@ fn a_later_picture_with_symmetric_references_keeps_both_refinements() {
                 assert_eq!(lists[1][0].source.poc(), Some(2));
                 assert_eq!(changed_samples(&pictures[2], &pic), [changed, 0, 0]);
                 assert_eq!(native_sha256(&pic), digest);
-                if mask == 0xc0 {
-                    assert_eq!(pic.block_map().unwrap().units().len(), 31);
-                    assert_eq!(limited.block_map(), Err(BlockMapError::BudgetExceeded));
-                } else {
-                    assert_eq!(pic.block_map(), Err(unsupported));
-                }
+                // DMVR and BDOF affect prediction samples without
+                // rewriting the spatial CU motion in the block map.
+                assert_eq!(pic.block_map(), pictures[2].block_map());
+                assert_eq!(limited.block_map(), Err(BlockMapError::BudgetExceeded));
             }
         }
+    }
+}
+
+#[test]
+fn temporal_mvp_reads_both_refined_directions_after_an_unobserved_b_picture() {
+    // VTM 24.0 random access, 64x64, CTU32, four tiles, QP 26.
+    // Five linearly interpolated frames between two diagonal ramps.
+    let stream = include_bytes!("../../vtm-tile-refined-tmvp-b.vvc");
+    let frames = assemble(stream);
+    let pictures = check_rows(
+        stream,
+        &[97, 116, 118],
+        "59c17e8dedd1fd96186cb00bc7d2a3f247d94f7eb759012c0568a22172dc5254",
+        [
+            "aa7a79865897cb48c82806f3181c1a555a8caa24f845719d57518f0dee7637e1",
+            "6dc9718ed692c9e2c9d7f185ac50b4696d8bbc8efbdd8313a10a7224b3f0ee97",
+            "941812d9a4644300036e85f7fb4f7a1a352a85e31d7ea0a6318cbc5b0df8d3d4",
+            "b32529a94ceb90c9aebbc08efa9b575829362f6ac931efe13ab594af9084dd65",
+            "6fb91f5b98e7695c681e2652d6ed9b5b023b1de6d6ff1182d87e9f8b9f226128",
+        ],
+    );
+    assert!(pictures.iter().map(|p| p.poc()).eq([0, 4, 2, 1, 3]));
+    let field = pictures[2].block_map().unwrap();
+    assert_eq!(
+        field.at(48, 48).unwrap().motion,
+        InterMotion::Translational([Some(coded(0, 0, -4, 0)), Some(coded(0, 4, 0, 0))])
+    );
+
+    // §§8.5.2.11–12. Both pictures select ColPic = POC 2. The
+    // first 16x16 skip in tile 3 has no spatial merge candidate.
+    // At (48,48) its DMVR field is L0 (-2,1), L1 (-2,-1), in
+    // sixteenths. With NoBackwardPredFlag = 0, the direction is
+    // sh_collocated_from_l0_flag. The two selectors yield opposite
+    // horizontal signs after temporal scaling.
+    let mut order = codec_vvc::output::VvcOutputOrder::default();
+    let mut replay = Decoder::with_block_maps(BUDGET);
+    for (i, frame) in frames.iter().enumerate() {
+        let batch = order.observe(frame, ()).unwrap();
+        if i < 3 {
+            let bare = replay.decode_without_block_map(frame).unwrap().unwrap();
+            same_picture(&pictures[i], &bare);
+            assert_eq!(bare.block_map(), Err(BlockMapError::Disabled));
+            continue;
+        }
+        let (list, dx) = if i == 3 { (1, -1) } else { (0, 1) };
+        assert_eq!(
+            frame.slices()[0].collocated_reference(frame.picture_header()),
+            Some((list, 0))
+        );
+        assert_eq!(batch.references[0].collocated.unwrap().poc(), Some(2));
+        let observed = replay.decode(frame).unwrap().unwrap();
+        same_picture(&pictures[i], &observed);
+        assert_eq!(observed.block_map(), pictures[i].block_map());
+        let cu = observed.block_map().unwrap().at(32, 32).unwrap();
+        assert!(cu.skip && cu.merge);
+        let poc = observed.poc();
+        assert_eq!(
+            cu.motion,
+            InterMotion::Translational([
+                Some(coded(0, poc - 1, dx, 0)),
+                Some(coded(0, poc + 1, -dx, 0))
+            ])
+        );
     }
 }
 

@@ -241,7 +241,7 @@ impl Recovery {
         let first = &slices[0];
         let sampling = &plan.sampling;
         let shifts = sampling.shifts();
-        let require_tiles = sampling.resamples() && au.config().picture().tile_count() > 1;
+        let require_tiles = sampling.per_cu() && au.config().picture().tile_count() > 1;
         // Native prediction (including optical flow) also consumes
         // each tile's terminating bin. If independent tile traversal
         // fits the same limits, map requests cannot select that reader.
@@ -262,7 +262,7 @@ impl Recovery {
         let slice_index = |step| if tiled { 0 } else { step };
         // The same CABAC reader owns all accepted subsets, including
         // thumbnails and requests whose map cannot fit the budget.
-        let rows = if !sampling.resamples() && shifts.is_empty() && super::native_filter_rows(au) {
+        let rows = if !sampling.per_cu() && shifts.is_empty() && super::native_filter_rows(au) {
             RowSyntax::Subsets
         } else {
             sampling.rows()
@@ -270,7 +270,7 @@ impl Recovery {
         // Native subblock verification needs CU traversal but preserves
         // the signalled optical-flow tools for all other predictions.
         let subblocks = sampling.native_subblocks(au);
-        let sample_cus = sampling.resamples() || subblocks;
+        let sample_cus = sampling.per_cu() || subblocks;
         // §§8.5.2.11–12, 8.5.5.2. Excluding WPP B0 or same-region A1
         // can change the temporal candidate. Validate the actual ColPic
         // once before reusing its motion field throughout this slice.

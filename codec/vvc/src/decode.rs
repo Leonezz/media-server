@@ -226,6 +226,8 @@ struct DecodePlan {
 enum Sampling {
     Uniform(Vec<ReferenceShift>),
     PerSample(RowSyntax),
+    // Read the same subset boundaries, preserving native PH refinements.
+    NativeSubsets,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -255,7 +257,7 @@ impl Sampling {
     }
 
     fn wavefront<S>(&self, au: &CodedPicture<'_, S>) -> bool {
-        matches!(self, Self::PerSample(RowSyntax::Subsets))
+        self.rows() == RowSyntax::Subsets
             && au
                 .config()
                 .sequence()
@@ -269,17 +271,22 @@ impl Sampling {
     }
 
     #[cfg(feature = "decode")]
+    fn per_cu(&self) -> bool {
+        !matches!(self, Self::Uniform(_))
+    }
+
     fn rows(&self) -> RowSyntax {
         match self {
             Self::Uniform(_) => RowSyntax::Walker,
             Self::PerSample(rows) => *rows,
+            Self::NativeSubsets => RowSyntax::Subsets,
         }
     }
 
     fn shifts(&self) -> &[ReferenceShift] {
         match self {
             Self::Uniform(shifts) => shifts,
-            Self::PerSample(_) => &[],
+            Self::PerSample(_) | Self::NativeSubsets => &[],
         }
     }
 }
@@ -738,19 +745,20 @@ impl DecodePath {
             {
                 return Err(DecodeError::Unsupported("mixed or subpicture RPR"));
             }
-            match &sampling {
-                Sampling::Uniform(shifts) => check_buffers(au.config(), shifts, filters)?,
-                Sampling::PerSample(rows) => filters = check_resampling(au, *rows)?,
+            if let Sampling::Uniform(shifts) = &sampling {
+                check_buffers(au.config(), shifts, filters)?;
+            } else {
+                filters = check_resampling(au, sampling.rows())?;
             }
         } else if let Some(plan) = tiles {
             // The sampler validates motion in full-picture coordinates.
             // Native references retain the walker's prediction samples.
             filters = plan;
-            sampling = Sampling::PerSample(RowSyntax::Subsets);
+            sampling = Sampling::NativeSubsets;
         } else if filters == FilterPlan::Separate {
             check_buffers(au.config(), &[], filters)?;
         } else if native && native_wavefront(au) {
-            sampling = Sampling::PerSample(RowSyntax::Subsets);
+            sampling = Sampling::NativeSubsets;
         }
         if sampling.wavefront(au) || subblocks {
             check_independent_references(au, batch)?;
@@ -897,7 +905,8 @@ fn native_tile_plan<S, T>(
         if !supports_tile_filters(au)
             || (!intra
                 && (!native_inter_tools(au)
-                    || (!bdof_and_dmvr_disabled(au) && !one_sided_references(slice, batch))))
+                    || (!bdof_and_dmvr_disabled(au)
+                        && !native_tile_refinements(config, slice, batch))))
         {
             return Ok(None);
         }
@@ -1050,7 +1059,8 @@ fn bdof_and_dmvr_disabled<S>(au: &CodedPicture<'_, S>) -> bool {
 // §§8.5.1 and 8.5.6.1. Both DMVR and BDOF need equidistant short-term
 // pictures on opposite sides of the current POC. With all active slots
 // strictly on one side the PH flags cannot change any prediction.
-fn one_sided_references<T>(
+fn native_tile_refinements<T>(
+    config: &VvcConfig,
     slice: &crate::access::VvcSliceHeader,
     batch: &VvcOutputBatch<T>,
 ) -> bool {
@@ -1060,7 +1070,8 @@ fn one_sided_references<T>(
     if slice.slice_type() != crate::access::VvcSliceType::B {
         return false;
     }
-    let mut past = None;
+    let mut past = false;
+    let mut future = false;
     for (list, count) in refs.lists.iter().zip(slice.active_counts()) {
         let Ok(active) = active_bindings(list, count) else {
             return false;
@@ -1077,14 +1088,23 @@ fn one_sided_references<T>(
             let Ok(poc) = short_term_poc(batch.poc, entry) else {
                 return false;
             };
-            let before = poc < batch.poc;
-            if past.is_some_and(|v| v != before) {
-                return false;
-            }
-            past = Some(before);
+            past |= poc < batch.poc;
+            future |= poc > batch.poc;
         }
     }
-    true
+    // With a single CTU per tile there is no previous WPP row
+    // whose B0 exclusion could require changing a native predictor.
+    // The walker publishes the refined field for subsequent TMVP
+    // while retaining the original spatial vectors for this picture.
+    !past
+        || !future
+        || (single_row_tiles(config)
+            && config
+                .picture()
+                .grid
+                .as_ref()
+                .is_some_and(|grid| grid.pps_tile_column_width_minus1.iter().all(|&w| w == 0))
+            && deblocking::within_cu_limit(config.reference_geometry().coded_size()))
 }
 
 fn check_walker_reference<T>(

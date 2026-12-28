@@ -438,15 +438,34 @@ fn a_wpp_slice_cannot_borrow_its_trailing_bytes_from_the_next_slice() {
 }
 
 #[test]
-fn symmetric_references_keep_the_native_cabac_end_check() {
-    // VTM 24.0 rejects this byte after the final slice in remaining_bytes.
+fn refined_references_require_every_cabac_subset_to_finish() {
+    // POC 2 in the second stream supplies TMVP to
+    // two later pictures. VTM rejects each edit in BinDecoder::finish.
     let stream = include_bytes!("../vtm-tile-symmetric-refine-b.vvc");
+    let temporal = include_bytes!("../vtm-tile-refined-tmvp-b.vvc");
+    for (bytes, edits) in [
+        (&stream[..], [(1200, 0), (1206, 5), (1212, 11)]),
+        (&temporal[..], [(1605, 0), (1661, 40), (1704, 96)]),
+    ] {
+        for (index, (edit, start)) in edits.into_iter().enumerate() {
+            check_termination(
+                bytes,
+                2,
+                edit,
+                &format!(
+                    "VVC CABAC subset {index} at slice data RBSP byte {start}, local CTU row 0"
+                ),
+                "byte_alignment_bit_equal_to_zero",
+            );
+        }
+    }
+    // VTM rejects this byte after the final slice in remaining_bytes.
     let extra = [&stream[..1218], &[1], &stream[1218..]].concat();
     check_bad_tail(
         stream,
         &extra,
         2,
-        "VVC slice 0, CABAC end in slice data RBSP byte 21",
+        "VVC CABAC subset 3 at slice data RBSP byte 17, local CTU row 0",
         None,
     );
 }
