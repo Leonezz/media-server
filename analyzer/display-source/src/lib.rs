@@ -95,6 +95,7 @@ pub struct Replay {
     pub position: Position,
     pub resume: bool,
     pub samples: Vec<Sample>,
+    sequence: framed::SequenceStart,
     remaining_records: usize,
     remaining_bytes: usize,
 }
@@ -235,14 +236,15 @@ impl<'a> Request<'a> {
             None
         };
         let color = Self::resolve_color(session, target, format, prores)?;
+        let (initialization, output) = description.output(session, frame, color, prores)?;
         let key = Configuration {
-            initialization: description.initialization(),
+            initialization,
             source: session.source_id,
             revision: session.revision,
             track: frame.track_id,
             binding,
             format,
-            output: RequiredOutput::resolve(session, frame, color, prores)?,
+            output,
         };
         Some(Self {
             session,
@@ -263,9 +265,19 @@ impl<'a> Request<'a> {
         following: usize,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Vec<Sample>> {
+        let (samples, _) = self.batch_with_sequence(following, cancelled)?;
+        Some(samples)
+    }
+
+    fn batch_with_sequence(
+        &self,
+        following: usize,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<(Vec<Sample>, framed::SequenceStart)> {
         let Replay {
             mut samples,
             mut position,
+            sequence,
             remaining_records,
             mut remaining_bytes,
             ..
@@ -300,7 +312,7 @@ impl<'a> Request<'a> {
             position = replay.position;
             samples.extend(replay.samples);
         }
-        (!cancelled()).then_some(samples)
+        (!cancelled()).then_some((samples, sequence))
     }
 
     /// Check the complete replay before submitting its first sample. An
@@ -381,6 +393,13 @@ impl<'a> Request<'a> {
         {
             return None;
         }
+        if cancelled() {
+            return None;
+        }
+        let sequence = match (self.key.initialization, resume) {
+            (Initialization::Av1(config), None) => self.av1_start(config)?,
+            _ => framed::SequenceStart::Original,
+        };
         let mut samples = Vec::with_capacity(count);
         for &id in ids.range(first..end) {
             if cancelled() {
@@ -428,6 +447,7 @@ impl<'a> Request<'a> {
                         return None;
                     }
                 }
+                b"av01" => self.check_av1_record(id, cancelled)?,
                 _ => {
                     if session
                         .presentation()
@@ -441,6 +461,7 @@ impl<'a> Request<'a> {
             // A warm cursor and discarded preroll must obey the same
             // output contract as the picture that will be shown.
             if id != self.target
+                && matches!(frame.codec.id()?, codecs::AVC_ID | codecs::HEVC_ID)
                 && matches!(self.key.output, RequiredOutput::CodedYuv { .. })
                 && h26x::yuv_output(session, id)? != self.key.output
             {
@@ -461,6 +482,7 @@ impl<'a> Request<'a> {
                 last: self.target,
             },
             resume: resume.is_some(),
+            sequence,
             samples,
             remaining_records: MAX_ANALYSIS_RECORDS - count,
             remaining_bytes: remaining,

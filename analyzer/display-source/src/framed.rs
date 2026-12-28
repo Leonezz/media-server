@@ -1,12 +1,12 @@
-//! Prove a single-layer 4:2:0 replay for decoders consuming individual
-//! VPx frames or AV1 frame units. The presentation index owns visibility,
-//! picture identity and all original sub-unit boundaries.
+//! Validate the indexed VPx and AV1 pictures of a replay. A whole-sample
+//! decoder receives the original bytes. Frame-unit backends also need
+//! entry-point sequence OBUs and exact boundaries for each hidden picture.
 use analyzer_core::{
-    FrameId, SubUnitKind,
-    presentation::{ActionKind, ConfigurationId, DecodeAction, DisplayEventId},
+    AnalysisSession, FrameId, SubUnitKind,
+    presentation::{ActionKind, ConfigurationId, DecodeAction, DisplayEventId, PictureId},
 };
 use analyzer_inputs::{ingest::av1, units};
-use analyzer_playback::MAX_ANALYSIS_RECORDS;
+use analyzer_playback::{MAX_ANALYSIS_RECORDS, PlaneLayout};
 use bytes::{Bytes, BytesMut};
 use codec_av1::{
     av1c::Av1CodecConfigurationRecord,
@@ -19,7 +19,8 @@ use codec_vp9::{
 };
 
 use super::{
-    Description, MAX_REPLAY_BYTES, MAX_SAMPLE, Request, Sample, description::MAX_ENTRY, valid_size,
+    Description, Initialization, MAX_REPLAY_BYTES, MAX_SAMPLE, Request, RequiredOutput, Sample,
+    description::MAX_ENTRY, valid_size,
 };
 
 /// Only layouts for which the display backend can preserve native precision.
@@ -58,24 +59,67 @@ pub struct FrameSample {
     pub display: Option<DisplayEventId>,
 }
 
-struct SequencePrefix {
-    offset: usize,
-    obus: Bytes,
+/// A split-frame backend has to insert an out-of-band sequence once.
+/// Whole-sample decoders already receive the validated codec record.
+pub(super) enum SequenceStart {
+    Original,
+    Insert { offset: usize, obus: Bytes },
 }
 
-impl SequencePrefix {
+impl SequenceStart {
+    fn extra_bytes(&self) -> usize {
+        match self {
+            Self::Original => 0,
+            Self::Insert { obus, .. } => obus.len(),
+        }
+    }
+
     fn insert(self, sample: &mut Bytes) -> Option<()> {
-        let len = self.obus.len().checked_add(sample.len())?;
-        if len > MAX_SAMPLE || self.offset > sample.len() {
+        let Self::Insert { offset, obus } = self else {
+            return Some(());
+        };
+        let len = obus.len().checked_add(sample.len())?;
+        if len > MAX_SAMPLE || offset > sample.len() {
             return None;
         }
         let mut bytes = BytesMut::with_capacity(len);
-        bytes.extend_from_slice(&sample[..self.offset]);
-        bytes.extend_from_slice(&self.obus);
-        bytes.extend_from_slice(&sample[self.offset..]);
+        bytes.extend_from_slice(&sample[..offset]);
+        bytes.extend_from_slice(&obus);
+        bytes.extend_from_slice(&sample[offset..]);
         *sample = bytes.freeze();
         Some(())
     }
+}
+
+fn av1_size(session: &AnalysisSession, picture: PictureId) -> Option<[u16; 2]> {
+    let size = av1::picture_size(session, picture)?;
+    let [w, h] = size.decoded;
+    let [width, height]: [u16; 2] = [w.try_into().ok()?, h.try_into().ok()?];
+    (size.render == size.decoded && valid_size(width.into(), height.into()))
+        .then_some([width, height])
+}
+
+pub(super) fn av1_target(
+    session: &AnalysisSession,
+    id: FrameId,
+) -> Option<(Initialization, RequiredOutput)> {
+    let graph = session.presentation();
+    let picture = graph.displays_for_record(id).next()?.target.ok()?;
+    let producer = graph.action(graph.picture(picture)?.producer)?;
+    let config = producer.configuration?;
+    let color = av1::sequence(session, config)?.color_config;
+    Some((
+        Initialization::Av1(config),
+        RequiredOutput::CodedYuv {
+            size: av1_size(session, picture)?,
+            sampling: PlaneLayout::from_subsampling(
+                color.mono_chrome,
+                color.subsampling_x,
+                color.subsampling_y,
+            ),
+            depth: color.bit_depth.as_u8(),
+        },
+    ))
 }
 
 impl Request<'_> {
@@ -98,7 +142,7 @@ impl Request<'_> {
         Framed420::vp9(&config, &header)
     }
 
-    fn av1_layout(&self, config: ConfigurationId) -> Option<(Framed420, Option<SequencePrefix>)> {
+    pub(super) fn av1_start(&self, config: ConfigurationId) -> Option<SequenceStart> {
         let sequence = av1::sequence(self.session, config)?;
         let record = Av1CodecConfigurationRecord::decode_checked(self.codec_record()?).ok()?;
         record.validate_sequence(sequence).ok()?;
@@ -116,25 +160,6 @@ impl Request<'_> {
         if !supported {
             return None;
         }
-        let color = sequence.color_config;
-        if sequence.seq_profile != Av1Profile::Main
-            || color.mono_chrome
-            || !color.subsampling_x
-            || !color.subsampling_y
-            || sequence.film_grain_params_present
-        {
-            return None;
-        }
-        let profile = match color.bit_depth {
-            Av1BitDepth::Bit8 => FrameProfile::Av1Main8,
-            Av1BitDepth::Bit10 => FrameProfile::Av1Main10,
-            Av1BitDepth::Bit12 => return None,
-        };
-        let size = [
-            sequence.max_frame_width.get(),
-            sequence.max_frame_height.get(),
-        ];
-        let layout = Framed420 { profile, size };
         // An in-band header must precede the first picture. When only
         // av1C supplies it, keep a leading temporal delimiter first.
         let key = self.session.frame(self.anchor)?;
@@ -154,7 +179,7 @@ impl Request<'_> {
                 continue;
             };
             if code == Av1ObuType::SequenceHeader.as_u8() {
-                return Some((layout, None));
+                return Some(SequenceStart::Original);
             }
             if code == Av1ObuType::TemporalDelimiter.as_u8() {
                 offset = unit.byte_range.end.checked_sub(key.payload_range.start)?;
@@ -165,13 +190,67 @@ impl Request<'_> {
         if config.info.sequence_header.as_ref()? != sequence {
             return None;
         }
-        Some((
-            layout,
-            Some(SequencePrefix {
-                offset,
-                obus: record.config_obus,
-            }),
-        ))
+        Some(SequenceStart::Insert {
+            offset,
+            obus: record.config_obus,
+        })
+    }
+
+    fn av1_layout(&self, config: ConfigurationId) -> Option<Framed420> {
+        let sequence = av1::sequence(self.session, config)?;
+        let color = sequence.color_config;
+        if sequence.seq_profile != Av1Profile::Main
+            || color.mono_chrome
+            || !color.subsampling_x
+            || !color.subsampling_y
+            || sequence.film_grain_params_present
+        {
+            return None;
+        }
+        let profile = match color.bit_depth {
+            Av1BitDepth::Bit8 => FrameProfile::Av1Main8,
+            Av1BitDepth::Bit10 => FrameProfile::Av1Main10,
+            Av1BitDepth::Bit12 => return None,
+        };
+        let RequiredOutput::CodedYuv { size, .. } = self.required_output() else {
+            return None;
+        };
+        let maximum = [
+            sequence.max_frame_width.get(),
+            sequence.max_frame_height.get(),
+        ];
+        (size.map(u32::from) == maximum).then_some(Framed420 {
+            profile,
+            size: maximum,
+        })
+    }
+
+    pub(super) fn check_av1_record(
+        &self,
+        id: FrameId,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Option<()> {
+        let Initialization::Av1(config) = self.key.initialization else {
+            return None;
+        };
+        let RequiredOutput::CodedYuv { size, .. } = self.required_output() else {
+            return None;
+        };
+        let mut actions = self.frame_actions(id).peekable();
+        actions.peek()?;
+        let mut displayed = false;
+        for action in actions {
+            if cancelled()
+                || action.configuration != Some(config)
+                || (action.display.is_some() && displayed)
+                || self.session.action_last_record(action.id)? != id
+                || av1_size(self.session, self.replay_picture(action)?)? != size
+            {
+                return None;
+            }
+            displayed |= action.display.is_some();
+        }
+        Some(())
     }
 
     fn frame_actions(&self, id: FrameId) -> impl Iterator<Item = &DecodeAction> {
@@ -181,7 +260,7 @@ impl Request<'_> {
             .filter(|action| !matches!(action.kind, ActionKind::Configure(_)))
     }
 
-    fn available(&self, action: &DecodeAction, layout: Framed420) -> Option<()> {
+    fn replay_picture(&self, action: &DecodeAction) -> Option<PictureId> {
         let graph = self.session.presentation();
         let picture = match action.kind {
             ActionKind::Reconstruct(id) => graph.picture(id)?,
@@ -191,22 +270,13 @@ impl Request<'_> {
             }
             _ => return None,
         };
-        if matches!(
-            layout.profile,
-            FrameProfile::Av1Main8 | FrameProfile::Av1Main10
-        ) {
-            let size = av1::picture_size(self.session, picture.id)?;
-            if size.decoded != layout.size.map(|n| n as usize) || size.render != size.decoded {
-                return None;
-            }
-        }
         let producer = graph.action(picture.producer)?;
         (producer.track == action.track
             && producer.record >= self.anchor
             && producer.id.0 <= action.id.0
             && producer.configuration == action.configuration
             && !picture.layer.is_some_and(|layer| layer.spatial != 0))
-        .then_some(())
+        .then_some(picture.id)
     }
 
     /// VP9 superframe indexes are not part of any coded frame. AV1
@@ -266,23 +336,20 @@ impl Request<'_> {
         if !matches!(&self.key.format, b"vp08" | b"vp09" | b"av01") {
             return None;
         }
-        let samples = self.batch(following, cancelled)?;
+        let (samples, sequence) = self.batch_with_sequence(following, cancelled)?;
         let first = samples.first()?;
         let configuration = self.frame_actions(first.id).next()?.configuration;
-        let (layout, prefix) = match &self.key.format {
+        let layout = match &self.key.format {
             b"vp08" => {
                 let Description::Bare { width, height } = self.description else {
                     return None;
                 };
-                (
-                    Framed420 {
-                        profile: FrameProfile::Vp8,
-                        size: [width as u32, height as u32],
-                    },
-                    None,
-                )
+                Framed420 {
+                    profile: FrameProfile::Vp8,
+                    size: [width as u32, height as u32],
+                }
             }
-            b"vp09" => (self.vp9_layout(first)?, None),
+            b"vp09" => self.vp9_layout(first)?,
             b"av01" => self.av1_layout(configuration?)?,
             _ => return None,
         };
@@ -290,8 +357,7 @@ impl Request<'_> {
         if !valid_size(w.try_into().ok()?, h.try_into().ok()?) {
             return None;
         }
-        let prefix_len = prefix.as_ref().map_or(0, |p| p.obus.len());
-        let mut remaining = MAX_REPLAY_BYTES.checked_sub(prefix_len)?;
+        let mut remaining = MAX_REPLAY_BYTES.checked_sub(sequence.extra_bytes())?;
         let mut frames = Vec::with_capacity(samples.len());
         'records: for sample in samples {
             let id = sample.id;
@@ -309,7 +375,7 @@ impl Request<'_> {
                     if frames.len() >= MAX_ANALYSIS_RECORDS
                         || action.configuration != configuration
                         || (action.display.is_some() && displayed)
-                        || self.available(action, layout).is_none()
+                        || self.replay_picture(action).is_none()
                     {
                         break;
                     }
@@ -336,12 +402,10 @@ impl Request<'_> {
             frames.truncate(checkpoint);
             break;
         }
-        if let Some(prefix) = prefix {
-            if cancelled() {
-                return None;
-            }
-            prefix.insert(&mut frames.first_mut()?.sample.bytes)?;
+        if cancelled() {
+            return None;
         }
+        sequence.insert(&mut frames.first_mut()?.sample.bytes)?;
         (!cancelled()).then_some((layout, frames))
     }
 }

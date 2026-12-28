@@ -352,8 +352,15 @@ fn metal_preserves_full_range_gbr_on_seek_and_resize() {
 
 /// Two closed GOPs, with a crop that leaves nontrivial plane strides.
 /// Set both the container and the encoder range for full-range HEVC.
-fn h26x_sample(
-    encoder: &str,
+#[derive(Clone, Copy, Debug)]
+enum Encoder {
+    Avc,
+    Hevc,
+    Av1,
+}
+
+fn coded_sample(
+    encoder: Encoder,
     grid: &str,
     depth: u8,
     range: &str,
@@ -377,8 +384,6 @@ fn h26x_sample(
         "lavfi",
         "-i",
         &source,
-        "-c:v",
-        encoder,
         "-colorspace",
         "bt709",
         "-color_primaries",
@@ -389,21 +394,40 @@ fn h26x_sample(
         range,
         "-g",
         "4",
-        "-bf",
-        "0",
     ]);
-    if encoder == "libx265" {
-        let signal = if range == "pc" { "full" } else { "limited" };
-        cmd.args([
-            "-tag:v",
-            "hvc1",
-            "-x265-params",
-            &format!(
-                "open-gop=0:scenecut=0:log-level=error:pools=1:frame-threads=1:range={signal}"
-            ),
-        ]);
-    } else {
-        cmd.args(["-x264-params", "scenecut=0:threads=1"]);
+    match encoder {
+        Encoder::Avc => {
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-x264-params",
+                "scenecut=0:threads=1",
+            ]);
+        }
+        Encoder::Hevc => {
+            cmd.args(["-c:v", "libx265", "-bf", "0"]);
+            let signal = if range == "pc" { "full" } else { "limited" };
+            cmd.args([
+                "-tag:v",
+                "hvc1",
+                "-x265-params",
+                &format!(
+                    "open-gop=0:scenecut=0:log-level=error:pools=1:frame-threads=1:range={signal}"
+                ),
+            ]);
+        }
+        Encoder::Av1 => {
+            cmd.args([
+                "-c:v",
+                "libsvtav1",
+                "-preset",
+                "10",
+                "-svtav1-params",
+                "lp=1:lookahead=0:pred-struct=1:hierarchical-levels=2",
+            ]);
+        }
     }
     assert!(cmd.arg(&path).status().unwrap().success(), "{cmd:?}");
     Inputs::open_file(path).unwrap()
@@ -415,7 +439,7 @@ fn hevc_twelve_bit_never_negotiates_a_ten_bit_surface() {
     use analyzer_display_source::RequiredOutput;
     use analyzer_playback::{PlaneLayout, display::DisplayBackend};
 
-    let session = h26x_sample("libx265", "420", 12, "tv");
+    let session = coded_sample(Encoder::Hevc, "420", 12, "tv");
     let id = session
         .frames
         .iter()
@@ -475,7 +499,7 @@ fn unsupported_depth_preserves_an_unrelated_warm_decoder() {
         .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
     let key = video.next().unwrap().id;
     let next = video.next().unwrap().id;
-    let hevc = h26x_sample("libx265", "420", 12, "tv");
+    let hevc = coded_sample(Encoder::Hevc, "420", 12, "tv");
     let unsupported = hevc
         .frames
         .iter()
@@ -500,23 +524,89 @@ fn unsupported_depth_preserves_an_unrelated_warm_decoder() {
 #[ignore = "requires ffmpeg, multilib libx264/libx265 and Metal with 8/10-bit AVC and HEVC 4:2:0/4:2:2/4:4:4"]
 fn metal_h26x_matches_native_at_the_coded_sampling_and_depth() {
     use analyzer_playback::PlaneLayout::*;
-    for encoder in ["libx264", "libx265"] {
+    for encoder in [Encoder::Avc, Encoder::Hevc] {
         for (grid, sampling) in [("420", Yuv420), ("422", Yuv422), ("444", Yuv444)] {
             for depth in [8, 10] {
                 for range in ["tv", "pc"] {
-                    eprintln!("{encoder} {grid} {depth} {range}");
-                    let session = h26x_sample(encoder, grid, depth, range);
-                    check_coded_yuv(&session, sampling, depth);
+                    eprintln!("{encoder:?} {grid} {depth} {range}");
+                    let session = coded_sample(encoder, grid, depth, range);
+                    check_coded_yuv(&session, sampling, depth, [258, 162], 8);
                 }
             }
         }
     }
 }
 
+#[test]
+#[ignore = "requires ffmpeg with libsvtav1, Metal and hardware AV1 Main 8/10"]
+fn metal_av1_matches_native_at_both_ranges_and_depths() {
+    for depth in [8, 10] {
+        for range in ["tv", "pc"] {
+            let session = coded_sample(Encoder::Av1, "420", depth, range);
+            let first = session
+                .frames
+                .iter()
+                .find(|f| f.kind == FrameKind::VideoKey)
+                .unwrap();
+            let request = Request::new(&session, first.id).unwrap();
+            assert_eq!(request.color().coded().full_range, Some(range == "pc"));
+            check_coded_yuv(
+                &session,
+                analyzer_playback::PlaneLayout::Yuv420,
+                depth,
+                [258, 162],
+                8,
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires ffmpeg, Metal and hardware AV1 Main 8/10"]
+fn metal_av1_matches_the_displayed_picture_including_redisplay_and_grain() {
+    for (name, size, depth, count) in [
+        ("av1-ref", [128, 96], 8, 18),
+        ("av1-grain", [96, 80], 8, 3),
+        ("av1-tiles", [192, 64], 8, 2),
+        ("av1-sr", [128, 96], 8, 3),
+        ("av1-qm", [194, 142], 10, 6),
+        ("av1-10", [80, 64], 10, 4),
+        ("2020-av1", [64, 64], 10, 1),
+        ("p3-av1", [64, 64], 10, 1),
+    ] {
+        eprintln!("{name}");
+        let session = remux_ivf(name);
+        check_coded_yuv(
+            &session,
+            analyzer_playback::PlaneLayout::Yuv420,
+            depth,
+            size,
+            count,
+        );
+    }
+}
+
+fn remux_ivf(name: &str) -> analyzer_core::AnalysisSession {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.mp4");
+    let input = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../decode/tests")
+        .join(format!("{name}.ivf"));
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-v", "error", "-threads", "1", "-i"])
+        .arg(input)
+        .args(["-map", "0:v:0", "-c:v", "copy"])
+        .arg(&path);
+    assert!(cmd.status().unwrap().success(), "{cmd:?}");
+    Inputs::open_file(path).unwrap()
+}
+
 fn check_coded_yuv(
     session: &analyzer_core::AnalysisSession,
     sampling: analyzer_playback::PlaneLayout,
     depth: u8,
+    size: [u16; 2],
+    count: usize,
 ) {
     use analyzer_display_source::RequiredOutput;
     use analyzer_playback::{ChannelView, DecodeState};
@@ -529,10 +619,14 @@ fn check_coded_yuv(
         .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
         .map(|f| f.id)
         .collect();
-    assert_eq!(ids.len(), 8);
-    for (i, limit) in (0..8)
-        .map(|i| (i, 258))
-        .chain([(7, 113), (1, 113), (5, 113), (0, 113)])
+    assert_eq!(ids.len(), count);
+    let [w, h] = size.map(u32::from);
+    let full = w.max(h);
+    let small = full * 7 / 16 + 1;
+    let seeks = [count - 1, 1.min(count - 1), 5.min(count - 1), 0];
+    for (i, limit) in (0..count)
+        .map(|i| (i, full))
+        .chain(seeks.into_iter().map(|i| (i, small)))
     {
         let id = ids[i];
         let bounds = DisplayBounds::new(limit, limit);
@@ -540,28 +634,28 @@ fn check_coded_yuv(
         assert_eq!(
             request.required_output(),
             RequiredOutput::CodedYuv {
-                size: [258, 162],
+                size,
                 sampling,
                 depth
             }
         );
-        if limit == 113 {
+        if limit == small {
             assert!(hardware.render(session, id, bounds, &mut || true).is_none());
         }
         let (width, height, bgra) = hardware
             .render(session, id, bounds, &mut || false)
             .unwrap_or_else(|| panic!("missing hardware output at {id:?}"))
             .into_bgra();
-        assert_eq!(Some((width, height)), bounds.fit(258, 162));
+        assert_eq!(Some((width, height)), bounds.fit(w, h));
         let DecodeState::Ready(frame) = native.decode_frame(session, id) else {
             panic!("missing reference at {id:?}");
         };
         let expected = frame.to_bgra(ChannelView::Rgb);
         let (width, height) = (width as usize, height as usize);
         for (index, pixel) in bgra.as_chunks::<4>().0.iter().enumerate() {
-            let x = (2 * (index % width) + 1) * 258 / (2 * width);
-            let y = (2 * (index / width) + 1) * 162 / (2 * height);
-            let start = 4 * (y * 258 + x);
+            let x = (2 * (index % width) + 1) * w as usize / (2 * width);
+            let y = (2 * (index / width) + 1) * h as usize / (2 * height);
+            let start = 4 * (y * w as usize + x);
             assert_eq!(pixel, &expected[start..start + 4], "{id:?} at {x},{y}");
         }
     }
