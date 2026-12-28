@@ -24,6 +24,11 @@ const MIXED_ILRP: &[u8] = include_bytes!("../vtm-mixed-ilrp.vvc");
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
 const MMVD_MIXED: &[u8] = include_bytes!("../vtm-mmvd-mixed.vvc");
+// Two moving regions at POC 4, AllowDisFracMMVD=0. The first stream
+// uses both MMVD bases across five CUs. The second inherits a half-pel
+// filter and adds a quarter-sample offset at (64,0).
+const MMVD_HISTORY: &[u8] = include_bytes!("../vtm-mmvd-history.vvc");
+const MMVD_HPEL: &[u8] = include_bytes!("../vtm-mmvd-hpel.vvc");
 const SPATIAL: &[u8] = include_bytes!("../vtm-spatial.vvc");
 
 fn projected(data: &[u8]) -> Vec<VvcLayeredAccessUnit> {
@@ -106,6 +111,22 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 "75970fa2d8c1d5ca64d142010edd3d6f6f73d53e55891388cc23af00e962164f",
             ],
         ),
+        (
+            MMVD_MIXED,
+            [64, 96],
+            [
+                "ec059b1eedad0af38ca38ef57af3c646d1283e09b9ab9f23095de8fc9a2f0a29",
+                "943450d02bfe9c7139d1b9fc5e432fceb67cb7b0a507060a78829a2fa8f2dba5",
+            ],
+        ),
+        (
+            MMVD_HISTORY,
+            [64, 96],
+            [
+                "e1b4f663110a6144f765cfb198b9cf825b47aa449f02f834dc48e93f5d7cd627",
+                "3d26a993c998d3f9cfd3fa03887bd76d32c9cc5af34a3f5163fe218454ee4b5a",
+            ],
+        ),
     ] {
         let mut hashes = [Sha256::new(), Sha256::new()];
         let mut pocs = [Vec::new(), Vec::new()];
@@ -149,7 +170,7 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 }
             }
         }
-        if data == MIXED_ILRP || data == MMVD_ILRP {
+        if [MIXED_ILRP, MMVD_ILRP, MMVD_MIXED, MMVD_HISTORY].contains(&data) {
             assert_eq!(pocs, [vec![0, 4], vec![0, 4, 2, 1, 3]]);
         } else {
             assert_eq!(pocs, [vec![0, 1, 2], vec![0, 1, 2]]);
@@ -300,13 +321,12 @@ fn mixed_lists_still_reject_a_collocated_picture_without_long_term_marking() {
 #[test]
 fn mmvd_checks_the_selected_base_before_any_layer_is_published() {
     let good = projected(MMVD_ILRP);
-    let bad = projected(MMVD_MIXED);
+    let bad = projected(MMVD_HPEL);
     for budget in [None, Some(0), Some(1 << 20)] {
         let mut decoder = LayeredDecoder::with_block_maps(budget.unwrap_or_default());
         decoder.decode_without_block_maps(&bad[0]).unwrap();
-        // VTM D_SYNTAX and D_BLOCK_STATISTICS_ALL, POC 4, (0,0) 64×64:
-        // MMVD L0[1] ILRP, L1[1] STRP. The required horizontal MVs are
-        // -64/+64 in 1/16 units. Treating both as STRPs gives 0/+64.
+        // POC 4, (64,0) 32×32: horizontal MVs 20 and 60 in 1/16 units
+        // cannot be expressed on the inherited half-sample grid.
         let result = if budget.is_some() {
             decoder.decode(&bad[1])
         } else {
@@ -314,7 +334,7 @@ fn mmvd_checks_the_selected_base_before_any_layer_is_published() {
         };
         assert!(matches!(
             failure(result, Some(1)),
-            DecodeError::Unsupported("mixed inter-layer MMVD")
+            DecodeError::Unsupported("mixed inter-layer MMVD precision")
         ));
         assert!(matches!(
             failure(decoder.decode(&bad[2]), None),
@@ -343,6 +363,65 @@ fn mmvd_checks_the_selected_base_before_any_layer_is_published() {
             assert_eq!(
                 cu.motion,
                 InterMotion::Translational([motion(1, -16), motion(0, 0)])
+            );
+        }
+    }
+}
+
+#[test]
+fn mmvd_preserves_both_reference_orders_and_the_original_skip_and_merge_flags() {
+    // VTM D_SYNTAX, D_BLOCK_STATISTICS_ALL, POC 4. At (0,0) of
+    // MMVD_MIXED the previous unmarked ILRP got 0 instead of -64.
+    // In MMVD_HISTORY the ILRP is L1. The second CU carries residual.
+    for (data, slot, pocs, expected) in [
+        (MMVD_MIXED, 1, [4, 0], &[(0, 0, true, [-64, 64])][..]),
+        (
+            MMVD_HISTORY,
+            0,
+            [0, 4],
+            &[
+                (0, 0, true, [-8, 8]),
+                (8, 0, false, [24, -24]),
+                (36, 0, true, [16, -16]),
+                (64, 0, true, [28, -28]),
+                (0, 64, true, [24, 8]),
+            ][..],
+        ),
+    ] {
+        let aus = projected(data);
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        decoder.decode_without_block_maps(&aus[0]).unwrap();
+        let output = decoder.decode(&aus[1]).unwrap();
+        let picture = output[1].as_ref().unwrap();
+        let map = picture.block_map().unwrap();
+        for &(x, y, skip, dx) in expected {
+            let cu = map.at(x, y).unwrap();
+            assert_eq!(
+                (cu.rect.x, cu.rect.y, cu.skip, cu.merge),
+                (x, y, skip, true)
+            );
+            assert_eq!(
+                cu.motion,
+                InterMotion::Translational([0, 1].map(|list| Some(Translation {
+                    ref_idx: slot,
+                    reference: VvcReferenceSource::Picture {
+                        id: (),
+                        poc: pocs[list]
+                    },
+                    dx_16: dx[list],
+                    dy_16: 0,
+                })))
+            );
+        }
+        for mut cold in [
+            LayeredDecoder::default(),
+            LayeredDecoder::with_block_maps(0),
+        ] {
+            cold.decode_without_block_maps(&aus[0]).unwrap();
+            let replay = cold.decode(&aus[1]).unwrap();
+            assert_eq!(
+                native_sha256(replay[1].as_ref().unwrap()),
+                native_sha256(picture)
             );
         }
     }

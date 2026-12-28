@@ -9,6 +9,8 @@ const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scale
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const MMVD_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-ilrp.vvc");
 const MMVD_MIXED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-mixed.vvc");
+const MMVD_HISTORY: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-history.vvc");
+const MMVD_HPEL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-hpel.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
 
 fn ended(data: &[u8]) -> Vec<u8> {
@@ -201,7 +203,7 @@ fn mixed_prediction_replays_sparse_layers_and_keeps_both_motion_sources() {
 #[test]
 fn mmvd_failure_reports_the_upper_pu_and_does_not_seed_later_predictions() {
     use codec_vvc::decode::DecodeError;
-    let s = open("mmvd.vvc", [MMVD_MIXED, MMVD_ILRP].concat());
+    let s = open("mmvd.vvc", [MMVD_HPEL, MMVD_ILRP].concat());
     let frames = assemblies(&s).unwrap().frames();
     assert_eq!(frames.len(), 14);
     let mut cursor = playback().video();
@@ -216,11 +218,11 @@ fn mmvd_failure_reports_the_upper_pu_and_does_not_seed_later_predictions() {
         assert_eq!(missing_prereq.stage(), "picture.decode");
         assert_eq!(
             missing_prereq.summary(),
-            "unsupported VVC reconstruction feature: mixed inter-layer MMVD"
+            "unsupported VVC reconstruction feature: mixed inter-layer MMVD precision"
         );
         assert!(matches!(
             yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-            Some(DecodeError::Unsupported("mixed inter-layer MMVD"))
+            Some(DecodeError::Unsupported("mixed inter-layer MMVD precision"))
         ));
         assert_eq!(
             yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
@@ -255,6 +257,46 @@ fn mmvd_failure_reports_the_upper_pu_and_does_not_seed_later_predictions() {
         format!("{:x}", hash.finalize()),
         "ee4635a4f1cde4251e7f8d150cf058fc9f2eeef426ad18cc2199e04434e736f9"
     );
+}
+
+#[test]
+fn mixed_mmvd_replay_uses_original_layer_records_on_either_list() {
+    for (data, x, slot, source, pocs, dx, skip) in [
+        (MMVD_MIXED, 0, 1, [2, 1], [4, 0], [-64, 64], true),
+        (MMVD_HISTORY, 8, 0, [1, 2], [0, 4], [24, -24], false),
+    ] {
+        let s = open("mmvd.vvc", ended(data));
+        let frames = assemblies(&s).unwrap().frames();
+        let mut cursor = playback().video();
+        // A cold seek to the last prerequisite chain decodes POC 4 without a map.
+        let last = ready(&mut cursor, &s, 6);
+        let DecodeState::Ready(image) = select(&mut cursor, &s, 3) else {
+            panic!()
+        };
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        let cu = image
+            .blocks
+            .as_ref()
+            .unwrap()
+            .coding_units()
+            .unwrap()
+            .visible()
+            .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == (x, 0))
+            .unwrap();
+        assert_eq!((cu.skip, cu.merge), (skip, true));
+        let SpatialMotion::Translational([Some(l0), Some(l1)]) = cu.motion else {
+            panic!()
+        };
+        for (i, mv) in [l0, l1].into_iter().enumerate() {
+            assert_eq!(mv.source, ReferenceSource::Coded(frames[source[i]].record));
+            assert_eq!(
+                (mv.slot, mv.poc, mv.dx_16, mv.dy_16),
+                (slot, pocs[i], dx[i], 0)
+            );
+        }
+        assert_eq!(image.planes, ready(&mut playback().video(), &s, 3));
+        assert_eq!(last, ready(&mut cursor, &s, 6));
+    }
 }
 
 #[test]

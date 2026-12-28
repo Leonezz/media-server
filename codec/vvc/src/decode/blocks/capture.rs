@@ -282,15 +282,28 @@ impl Capture {
                 if self.inter_mts && has_inter_mts_idx(info, &residual.luma_levels)? {
                     return Err(DecodeError::Unsupported("explicit inter MTS syntax"));
                 }
+                let projected = if let Some(s) = sampler.as_deref() {
+                    s.mmvd_input(walker, info, references)?
+                } else {
+                    None
+                };
+                let dispatch = projected.as_ref().map_or(&*info, |(view, _)| view);
                 if let Some(deblocking) = &mut self.deblocking {
-                    deblocking.reconstruct(walker, cu, info, residual, frame)?;
+                    deblocking.reconstruct(walker, cu, dispatch, residual, frame)?;
                 } else {
                     walker
-                        .reconstruct_leaf_cu(cu, info, residual, frame)
+                        .reconstruct_leaf_cu(cu, dispatch, residual, frame)
                         .map_err(backend)?;
                 }
                 if let Some(sampler) = sampler.as_deref_mut() {
-                    sampler.reconstruct(walker, info, residual, frame, references)?;
+                    sampler.reconstruct(
+                        walker,
+                        info,
+                        residual,
+                        frame,
+                        references,
+                        projected.map(|(_, m)| m),
+                    )?;
                 }
                 if info.tree != TreeType::DualTreeChroma
                     && let Ok(builder) = &mut self.map
