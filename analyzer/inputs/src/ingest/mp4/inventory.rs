@@ -144,7 +144,6 @@ impl MovieInventory for AnalysisSession {
             || self
                 .mp4_record(action.record)
                 .is_none_or(|r| r.status != Mp4DescriptionStatus::Supported)
-            || binding.pairs.len() != 1
             || binding.colour.len() != 1
             || self.mp4_av2_alpha(action.track).is_some()
             || self
@@ -156,6 +155,8 @@ impl MovieInventory for AnalysisSession {
         {
             return MissingOrAmbiguousOpacity;
         }
+        // §3.5.1.2 may identify multiple ALPHA_AUX layers for one view.
+        // Only this sample's output instructions can resolve a sparse mask.
         let [alpha] = &*binding.opacity else {
             return MissingOrAmbiguousOpacity;
         };

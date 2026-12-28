@@ -201,6 +201,103 @@ fn embedded_alpha_uses_each_display_instruction_and_preserves_raw_layers() {
 }
 
 #[test]
+fn embedded_alpha_resolves_sparse_outputs_without_guessing_between_two_masks() {
+    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
+    use analyzer_playback::DecodeState;
+    use mp4_formats::boxes::Av2PixelInformationBox;
+    // Three independent streams in one MSDO. AVM 1.0.0 --num-streams=3
+    // --all-layers --rawvideo gives two constant 8-bit opacity streams,
+    // X1 = 0 and X2 = 191. Each has two outputs. Both share X0's view.
+    const DATA: &[u8] = include_bytes!("../../../inputs/tests/av2-alpha-sparse.obu");
+    let [a, b, c] = [&DATA[2..367], &DATA[369..682], &DATA[684..]];
+    let out = [
+        [&a[43..261], &a[298..313], &a[350..]].concat(),
+        [&b[43..261], &b[298..]].concat(),
+        [&c[43..261], &c[298..]].concat(),
+    ];
+    for external in [false, true] {
+        let samples = if external {
+            out.each_ref().map(Vec::as_slice)
+        } else {
+            [a, b, c]
+        };
+        let s = movie_with(samples, false, |entry| {
+            let SampleEntry::Av2 {
+                config,
+                pixi,
+                visual_ext,
+                ..
+            } = entry
+            else {
+                unreachable!()
+            };
+            if external {
+                // Move the MSDO and three LCR/SH pairs to av2C.
+                *config = Av2CodecConfiguration::decode_with_exact(
+                    Bytes::from([&[0, 6][..], &a[..43], &a[261..298], &a[313..350]].concat()),
+                    Av2SampleEntryKind::Av02,
+                )
+                .unwrap();
+            }
+            *pixi = Some(
+                Av2PixelInformationBox::decode_exact(Bytes::from_static(&[
+                    0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80,
+                ]))
+                .unwrap(),
+            );
+            visual_ext.colr = Some(ColourInformationBox {
+                colour_type: ColourType::Nclx {
+                    colour_primaries: 2,
+                    transfer_characteristics: 2,
+                    matrix_coefficients: 2,
+                    full_range_flag: false,
+                },
+            });
+        });
+        let g = s.presentation();
+        let d = g.displays();
+        assert_eq!(d.len(), 7, "{:?}", s.diagnostics);
+        let first = g.action(d[0].trigger).unwrap().record;
+        assert_eq!(
+            s.mp4_av2_plane(d[0].id),
+            Mp4Av2Plane::MissingOrAmbiguousOpacity
+        );
+        for mask in [&d[1], &d[2]] {
+            assert_eq!(s.mp4_av2_plane(mask.id), Mp4Av2Plane::Opacity);
+        }
+        let mut decoder = playback().video();
+        assert!(matches!(
+            decoder.decode_thumbnail(&s, first, || false),
+            DecodeState::Undecodable { .. }
+        ));
+        for (index, value) in [(5, 191), (3, 0), (5, 191)] {
+            let event = &d[index];
+            let id = g.action(event.trigger).unwrap().record;
+            let planes = s.mp4_av2_embedded_alpha(id).unwrap();
+            assert_eq!((planes.pairs.len(), planes.opacity.len()), (2, 1));
+            assert_eq!(
+                s.mp4_av2_plane(event.id),
+                Mp4Av2Plane::Colour {
+                    opacity: d[index + 1].id
+                }
+            );
+            assert!(analyzer_inputs::record_preview_compatible(
+                &s,
+                s.frame(id).unwrap()
+            ));
+            let image = ready(decoder.decode_selection(&s, id, VideoSelection::Default, || false));
+            let (depth, alpha) = image.planes.alpha().unwrap();
+            assert_eq!((depth, alpha.len()), (8, 128 * 96));
+            assert!(alpha.iter().all(|&sample| sample == value));
+        }
+        assert!(matches!(
+            decoder.decode_selection(&s, first, VideoSelection::Default, || false),
+            DecodeState::Undecodable { .. }
+        ));
+    }
+}
+
+#[test]
 fn missing_embedded_alpha_does_not_reuse_a_mask_or_silently_turn_opaque() {
     use analyzer_inputs::MovieInventory;
     use analyzer_playback::DecodeState;
