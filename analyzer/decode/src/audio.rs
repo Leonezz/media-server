@@ -106,9 +106,16 @@ impl<'a> Access<'a> {
         limit: usize,
         parse: impl FnOnce(Bytes) -> Result<T, AudioIssue>,
     ) -> Result<T, AudioIssue> {
-        let value = parse(self.sample_bytes(limit)?)?;
-        self.check_integrity()?;
-        Ok(value)
+        let parsed = parse(self.sample_bytes(limit)?);
+        // Unsupported syntax alone cannot explain external damage. A
+        // concrete syntax fault, however, carries a more precise cause.
+        match parsed {
+            Err(issue) if !issue.unsupported_configuration() => Err(issue),
+            result => {
+                self.check_integrity()?;
+                result
+            }
+        }
     }
 
     fn check_integrity(&self) -> Result<(), AudioIssue> {

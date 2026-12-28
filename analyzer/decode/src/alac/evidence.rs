@@ -107,7 +107,16 @@ pub(super) fn probe(
             ("Samples per channel", count.to_string()),
             ("Bit depth", packet.config().bit_depth.get().to_string()),
         ],
-        sources: Vec::new(),
+        // There is no common header. Frame navigation spans the element
+        // sequence through END, without the trailing byte alignment.
+        sources: access.origins(
+            0..packet
+                .elements()
+                .last()
+                .ok_or(AudioIssue::InvalidUnit)?
+                .bit_range()
+                .end as usize,
+        )?,
         regions,
         truncated: false,
     })

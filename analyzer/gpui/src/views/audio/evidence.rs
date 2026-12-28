@@ -713,6 +713,48 @@ mod tests {
     }
 
     #[test]
+    fn alac_keeps_the_frame_and_both_selected_code_ranges_in_the_same_record() {
+        use analyzer_core::FrameKind;
+        use analyzer_inputs::Inputs;
+        use analyzer_playback::AudioDecoder;
+        let bytes = include_bytes!("../../../../decode/tests/alac-stereo-24.m4a").as_slice();
+        let s = Inputs::from_bytes("alac.m4a", bytes.into(), None).unwrap();
+        let frame = s
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Audio)
+            .unwrap();
+        let id = frame.id;
+        let a = crate::playback()
+            .audio()
+            .decode_audio(&s, id)
+            .unwrap()
+            .analysis();
+        let plain = Evidence::new(s.source_id, id, &a, 0, None).unwrap();
+        let sources = SourceGroup::Frame.origins(&plain.probe);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].frame_id, id);
+        assert_eq!(sources[0].bits.start, frame.payload_range.start as u64 * 8);
+        let selected = Evidence::new(s.source_id, id, &a, 0, Some(4095)).unwrap();
+        assert_eq!(
+            selected.integer,
+            Some(IntegerSample {
+                value: 6_143_047,
+                bits_per_sample: 24,
+                native_index: 4095
+            })
+        );
+        assert_eq!(selected.selected, [0, 1, 3]);
+        for (index, bits) in [(1, 71_143..71_151), (3, 83_787..83_793)] {
+            let group = SourceGroup::Sample(index, selected.sample_codes[&index].sources.clone());
+            let input = group.origins(&selected.probe);
+            assert_eq!(input.len(), 1);
+            assert_eq!(input[0].bits, bits);
+            assert!(sources[0].covers(&input[0]));
+        }
+    }
+
+    #[test]
     fn flac_selection_keeps_the_integer_value_and_physical_source_channel() {
         use analyzer_core::FrameKind;
         use analyzer_inputs::Inputs;

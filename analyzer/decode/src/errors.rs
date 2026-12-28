@@ -418,7 +418,7 @@ pub(crate) enum AudioIssue {
     #[error("Invalid FLAC frame")]
     Flac,
     #[context(from = codec_alac::AlacError, diagnostic)]
-    #[error("Invalid Apple Lossless data")]
+    #[error("{}", alac_failure(.0))]
     Alac,
     #[context(from = analyzer_inputs::ingest::mp4::AlacSampleError, diagnostic)]
     #[error("Cannot decode Apple Lossless sample")]
@@ -480,6 +480,18 @@ fn layer3_failure(source: &ContextError) -> &'static str {
     }
 }
 
+fn alac_unsupported(source: &ContextError) -> bool {
+    find_source::<codec_alac::AlacError>(source).is_some_and(codec_alac::AlacError::is_unsupported)
+}
+
+fn alac_failure(source: &ContextError) -> &'static str {
+    if alac_unsupported(source) {
+        "Unsupported Apple Lossless feature"
+    } else {
+        "Invalid Apple Lossless data"
+    }
+}
+
 fn ac3_failure(source: &ContextError) -> &'static str {
     use codec_ac3::{Ac3Error, Eac3Feature::*};
     match find_source::<Ac3Error>(source) {
@@ -502,12 +514,11 @@ fn ac3_failure(source: &ContextError) -> &'static str {
 }
 
 impl AudioIssue {
-    fn unsupported_configuration(&self) -> bool {
+    pub(crate) fn unsupported_configuration(&self) -> bool {
         use codec_aac::decode::DecodeError as Aac;
         use codec_ac3::Ac3Error;
         match self {
-            Self::Alac(source) => find_source::<codec_alac::AlacError>(source)
-                .is_some_and(codec_alac::AlacError::is_unsupported),
+            Self::Alac(source) => alac_unsupported(source),
             Self::AlacSample(source) => {
                 find_source::<analyzer_inputs::ingest::mp4::AlacSampleError>(source)
                     .is_some_and(analyzer_inputs::ingest::mp4::AlacSampleError::is_unsupported)

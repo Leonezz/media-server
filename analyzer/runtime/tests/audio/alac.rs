@@ -332,6 +332,61 @@ fn decoder_reports_the_affected_record_and_preserves_the_typed_failure() {
 }
 
 #[test]
+fn deep_inspection_distinguishes_unsupported_tools_from_invalid_headers() {
+    use analyzer_core::InspectMessage;
+    for (depth, channels, header, code) in [
+        (32, 2, [0x20, 0, 0], "alac.residual_width"),
+        (16, 1, [0x40, 0, 0], "alac.unsupported_element"),
+    ] {
+        let config = description(depth, channels);
+        let original = single_audio_chunk(
+            b"alac",
+            channels,
+            (b"alac", &config),
+            4096,
+            &[&header],
+            None,
+        );
+        let id = track(&original, 1)[0];
+        let unit = original.sub_units_of(id)[0];
+        let read = playback().unit_inspector(&original, unit.id).unwrap();
+        let view = read(&original, unit, None, &mut || false).unwrap();
+        let Some(InspectMessage::Unsupported { summary, cause }) = view.error_message else {
+            panic!("lost {code}")
+        };
+        assert_eq!(cause.code(), code);
+        assert_eq!(summary, "Unsupported Apple Lossless feature");
+    }
+    let config = description(16, 1);
+    let s = single_audio_chunk(b"alac", 1, (b"alac", &config), 4096, &[&[0, 0, 0x08]], None);
+    let unit = s.sub_units_of(track(&s, 1)[0])[0];
+    let read = playback().unit_inspector(&s, unit.id).unwrap();
+    let view = read(&s, unit, None, &mut || false).unwrap();
+    assert!(matches!(
+        view.error_message,
+        Some(InspectMessage::Invalid(_))
+    ));
+}
+
+#[test]
+fn an_unsupported_element_does_not_disguise_a_damaged_frame() {
+    let config = description(16, 1);
+    let original = single_audio_chunk(b"alac", 1, (b"alac", &config), 4096, &[&[0x40, 0, 0]], None);
+    let id = track(&original, 1)[0];
+    for propagated in [false, true] {
+        let mut s = original.clone();
+        let frame = &mut s.frames[id.0 as usize];
+        frame.is_corrupted = !propagated;
+        frame.is_error_propagated = propagated;
+        let failure = playback().audio().decode_audio(&s, id).unwrap_err();
+        assert!(
+            matches!(failure, DecodeError::DecoderFailed(ref e) if e.frame_id()==id),
+            "{failure:?}"
+        );
+    }
+}
+
+#[test]
 fn a_valid_local_packet_never_overrides_external_damage() {
     let original = open(STEREO);
     let ids = track(&original, 1);
