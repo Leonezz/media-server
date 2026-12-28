@@ -11,7 +11,9 @@ use crate::{
     },
 };
 
-use super::{BitCursor, BitReadCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource};
+use super::{
+    BitCursor, BitGroupRange, BitReadCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource,
+};
 
 /// Traced bit cursor recording exact [`BitSpan`]s, [`FieldDescriptor`] pointers, and diagnostics.
 #[derive(Debug)]
@@ -70,7 +72,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
     /// Keep wire and logical offsets synchronized even if the read crosses an escape or fails.
     fn read_spanned<T>(
         &mut self,
-        field: FieldSpec,
+        field: impl ScopeTarget,
         coding: BitCoding,
         read_fn: impl FnOnce(&mut S) -> WireCodecResult<T>,
     ) -> WireCodecResult<(T, BitSpan)> {
@@ -109,7 +111,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
                     NodeStatus::Invalid
                 };
                 let id = self.builder.push_node(
-                    field.descriptor(),
+                    field.scope_descriptor(),
                     None,
                     span,
                     coding,
@@ -338,6 +340,27 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
 
     fn bit_range(&mut self, field: FieldSpec, count: u32) -> WireCodecResult<()> {
         self.trace_bit_range(field, |s| s.skip_bits(count))
+    }
+
+    fn omitted_groups(
+        &mut self,
+        scope: impl ScopeTarget,
+        groups: BitGroupRange,
+        count: u32,
+    ) -> WireCodecResult<()> {
+        let ((), span) = self.read_spanned(scope, BitCoding::Group, |s| s.skip_bits(count))?;
+        if !self.silent {
+            self.builder.push_node(
+                scope.scope_descriptor(),
+                None,
+                span,
+                BitCoding::Group,
+                groups.into(),
+                None,
+                NodeStatus::Ok,
+            );
+        }
+        Ok(())
     }
 
     fn u8_bits(&mut self, field: FieldSpec, count: u32) -> WireCodecResult<u8> {

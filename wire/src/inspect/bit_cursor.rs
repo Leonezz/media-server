@@ -17,6 +17,38 @@ pub use owned::{OwnedLsbBitReader, OwnedMsbBitReader};
 pub use rbsp::OwnedRbspBitReader;
 pub use traced::{InspectBitReader, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix};
 
+/// Previously decoded groups outside the visible page. Logical indices
+/// are independent of the number of bits they contribute (possibly zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitGroupRange {
+    start: u32,
+    end: u32,
+    total: u32,
+}
+
+impl BitGroupRange {
+    pub fn try_new(groups: std::ops::Range<u32>, total: u32) -> WireCodecResult<Self> {
+        if groups.is_empty() || groups.end > total {
+            return Err(WireCodecError::InvalidData("invalid bit group range"));
+        }
+        Ok(Self {
+            start: groups.start,
+            end: groups.end,
+            total,
+        })
+    }
+}
+
+impl From<BitGroupRange> for SyntaxValue {
+    fn from(range: BitGroupRange) -> Self {
+        Self::OmittedRange {
+            start_index: range.start,
+            end_index: range.end,
+            total: range.total,
+        }
+    }
+}
+
 /// Zero-overhead bit-level cursor contract accepting ONLY compile-time [`FieldSpec`],
 /// [`ScopeTarget`], and [`ComputedSpec`] handles declared via `#[derive(WireSchema)]`.
 pub trait BitCursor: BitRead {
@@ -37,6 +69,20 @@ pub trait BitCursor: BitRead {
     /// need not be byte aligned.
     #[inline(always)]
     fn bit_range(&mut self, _field: FieldSpec, count: u32) -> WireCodecResult<()> {
+        self.skip_bits(count)
+    }
+
+    /// Project a validated run of indexed groups as a single range.
+    /// The caller must first run the ordinary grammar on the same input
+    /// and context to derive the count and the exact logical bit extent.
+    /// Never use this to bypass syntax or to conceal a failed read.
+    #[inline(always)]
+    fn omitted_groups(
+        &mut self,
+        _scope: impl ScopeTarget,
+        _groups: BitGroupRange,
+        count: u32,
+    ) -> WireCodecResult<()> {
         self.skip_bits(count)
     }
 
