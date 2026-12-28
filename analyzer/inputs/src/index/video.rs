@@ -4,7 +4,7 @@ mod fields;
 mod hevc_fields;
 
 use super::{parameters, references};
-use crate::ingest::presentation::{Algorithm, Producers, RecordProducer};
+use crate::ingest::presentation::{Algorithm, InBandConfiguration, Producers, RecordProducer};
 use analyzer_core::{
     AnalyzerResult, FrameId, Key, RecordContext, ReferenceLists, TrackId, VideoAnalyzer,
     ViewDescriptor, ViewKind,
@@ -42,23 +42,41 @@ pub(crate) struct NalVideo {
     configs: Producers<NalConfig>,
     lists: Lists,
     field_order: hevc_fields::FieldOrder,
+    publications: HashMap<FrameId, InBandConfiguration>,
     hevc: HashMap<TrackId, Option<crate::TrackCapabilityReason>>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct NalConfig;
 impl Algorithm for NalConfig {
-    fn in_band_parameter(kind: &crate::SubUnitKind) -> bool {
-        parameters::is_parameter_unit(kind)
-    }
     fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
         Ok(())
     }
 }
 
 #[derive(Debug, Clone, Default)]
+struct TrackParameters {
+    // A container owns the transitions only for its interpreted tracks.
+    // Other tracks keep an incremental NAL history on every append.
+    committed: HashMap<TrackId, parameters::ParameterTimeline>,
+    observed: HashMap<TrackId, parameters::ParameterTimeline>,
+}
+
+impl TrackParameters {
+    fn get(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
+        self.committed
+            .get(&track)
+            .or_else(|| self.observed.get(&track))
+    }
+
+    fn timelines(&self) -> impl Iterator<Item = &parameters::ParameterTimeline> {
+        self.observed.values().chain(self.committed.values())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct Lists {
-    parameters: HashMap<TrackId, parameters::ParameterTimeline>,
+    parameters: TrackParameters,
     references: references::ReferenceIndex,
     fields: fields::Fields,
     epochs: HashMap<TrackId, u64>,
@@ -84,11 +102,11 @@ impl Lists {
                     .is_some_and(|last| last != epoch)
             {
                 self.references.interrupt(frame.track_id);
-                if let Some(timeline) = self.parameters.get_mut(&frame.track_id) {
+                if let Some(timeline) = self.parameters.observed.get_mut(&frame.track_id) {
                     timeline.discontinuity(frame.id);
                 }
             }
-            let timeline = self.parameters.entry(frame.track_id).or_default();
+            let timeline = self.parameters.observed.entry(frame.track_id).or_default();
             let Ok(units) = projection else {
                 timeline.discontinuity(frame.id);
                 self.references
@@ -104,19 +122,24 @@ impl Lists {
                 // A synthetic slice header has no physical unit ID. Keep its
                 // parameter history, but never publish a partial slice list.
                 if frame.kind != crate::FrameKind::Config {
+                    self.references.note_unindexed_record();
                     self.references.interrupt(frame.track_id);
                 }
                 return None;
             }
             projected_units = Some(units);
-        } else {
+        } else if !self.parameters.committed.contains_key(&frame.track_id)
+            && !record.description.is_some_and(|d| d.inspection_only)
+        {
+            // A rejected sample can still expose an intact parameter NAL for
+            // inspection. Only the interpreter knows whether it committed.
             for unit in record.children() {
                 if parameters::is_parameter_unit(&unit.kind) {
-                    self.parameters.entry(frame.track_id).or_default().observe(
-                        format.profile.configuration_update,
-                        source,
-                        unit,
-                    );
+                    self.parameters
+                        .observed
+                        .entry(frame.track_id)
+                        .or_default()
+                        .observe(format.profile.configuration_update, source, unit);
                     // The record already includes the SPS/PPS sub-units exposed
                     // for navigation. Do not apply them a second time.
                     if matches!(
@@ -128,7 +151,7 @@ impl Lists {
                 }
             }
         }
-        let parameters = self.parameters.get(&frame.track_id);
+        let parameters = self.parameters.get(frame.track_id);
         if frame.codec == crate::codecs::AVC
             && (format == crate::formats::MP4 || format == crate::formats::MATROSKA)
             && record.projected.is_none()
@@ -150,6 +173,31 @@ impl Lists {
 }
 
 impl NalVideo {
+    pub(super) fn bind_mp4(
+        &mut self,
+        timelines: HashMap<TrackId, parameters::ParameterTimeline>,
+        publications: HashMap<FrameId, InBandConfiguration>,
+    ) {
+        self.lists.parameters.committed = timelines;
+        self.publications = publications;
+    }
+
+    pub(super) fn first_omitted_change(&self) -> Option<FrameId> {
+        self.lists
+            .parameters
+            .timelines()
+            .filter_map(parameters::ParameterTimeline::first_omitted)
+            .min()
+    }
+
+    pub(super) fn omitted_parameter_changes(&self) -> usize {
+        self.lists
+            .parameters
+            .timelines()
+            .map(parameters::ParameterTimeline::omitted)
+            .fold(0, usize::saturating_add)
+    }
+
     // Keep one result per resolved track. Missing entries still use the
     // declaration, e.g. damaged pictures without a usable slice header.
     fn observe_hevc(&mut self, record: RecordContext<'_>) {
@@ -185,7 +233,11 @@ impl NalVideo {
     }
 
     pub(super) fn parameters(&self, track: TrackId) -> Option<&parameters::ParameterTimeline> {
-        self.lists.parameters.get(&track)
+        self.lists.parameters.get(track)
+    }
+
+    pub(super) fn reference_index(&self) -> &references::ReferenceIndex {
+        &self.lists.references
     }
 }
 
@@ -225,7 +277,8 @@ impl VideoAnalyzer for NalVideo {
         record: RecordContext<'_>,
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
-        self.configs.record(graph, record)?;
+        let update = self.publications.get(&record.frame.id);
+        self.configs.record_with_update(graph, record, update)?;
         let recovered = self.lists.observe(record, graph);
         self.observe_hevc(record);
         // A container key flag remains visible on the source record. An

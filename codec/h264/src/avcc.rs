@@ -25,12 +25,27 @@ pub struct AvccNaluStream {
     pub nalus: Vec<NalUnit>,
 }
 
+/// Tables selected by a sample interpreter that applies parameter sets in
+/// batches. Only a PPS in the deferred batch uses its SPS table. All slices
+/// in the sample use the picture table, regardless of physical NAL order.
+#[derive(Clone, Copy, Debug)]
+pub struct AvccSampleParameters<'a> {
+    pub picture: &'a AvcParameterSets,
+    /// First deferred parameter NAL ordinal and the table after that batch.
+    pub deferred: Option<(usize, &'a AvcParameterSets)>,
+}
+
+enum Parameters<'a> {
+    Sequential(Option<&'a AvcParameterSets>),
+    Committed(AvccSampleParameters<'a>),
+}
+
 impl WireInspectWith<u8> for AvccNaluStream {
     type Error = H264CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(c: &mut C, length_size: u8) -> Result<Self, Self::Error> {
-        Self::read_sample(c, length_size, None)
+        Self::read_sample(c, length_size, Parameters::Sequential(None))
     }
 }
 
@@ -42,7 +57,19 @@ impl WireInspectWith<(u8, &AvcParameterSets)> for AvccNaluStream {
         c: &mut C,
         (length_size, sets): (u8, &AvcParameterSets),
     ) -> Result<Self, Self::Error> {
-        Self::read_sample(c, length_size, Some(sets))
+        Self::read_sample(c, length_size, Parameters::Sequential(Some(sets)))
+    }
+}
+
+impl WireInspectWith<(u8, AvccSampleParameters<'_>)> for AvccNaluStream {
+    type Error = H264CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        (length_size, sets): (u8, AvccSampleParameters<'_>),
+    ) -> Result<Self, Self::Error> {
+        Self::read_sample(c, length_size, Parameters::Committed(sets))
     }
 }
 
@@ -50,7 +77,7 @@ impl AvccNaluStream {
     fn read_sample<C: ByteCursor>(
         c: &mut C,
         length_size: u8,
-        sets: Option<&AvcParameterSets>,
+        parameters: Parameters<'_>,
     ) -> Result<Self, H264CodecError> {
         let mut local = None;
         let f = &Self::F;
@@ -69,11 +96,22 @@ impl AvccNaluStream {
         let mut idx = 0u32;
         while c.has_remaining() {
             let nalu = c.scope_indexed(f.entry, idx, |ec| {
-                ec.length_prefixed(f.nalu_length, prefix, f.nalu, |nc| {
-                    NalUnit::read_nalu(nc, local.as_ref().or(sets))
+                ec.length_prefixed(f.nalu_length, prefix, f.nalu, |nc| match parameters {
+                    Parameters::Sequential(sets) => NalUnit::read_nalu(nc, local.as_ref().or(sets)),
+                    Parameters::Committed(sets) => {
+                        NalUnit::read_with_chroma(nc, Some(sets.picture), |body| {
+                            sets.deferred
+                                .filter(|&(first, _)| idx as usize >= first)
+                                .map_or(sets.picture, |(_, tail)| tail)
+                                .pps_chroma(body)
+                        })
+                    }
                 })
             })?;
-            if C::TRACING && matches!(nalu.header.nal_unit_type, NALUType::SPS | NALUType::PPS) {
+            if C::TRACING
+                && let Parameters::Sequential(sets) = parameters
+                && matches!(nalu.header.nal_unit_type, NALUType::SPS | NALUType::PPS)
+            {
                 local
                     .get_or_insert_with(|| sets.cloned().unwrap_or_default())
                     .observe(&nalu);

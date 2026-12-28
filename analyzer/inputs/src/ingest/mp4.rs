@@ -54,6 +54,9 @@ pub struct Mp4Record {
     pub edited_ns: Option<(i128, i128)>,
     /// Delivery evidence is optional and can arrive after the raw record.
     pub delivered: bool,
+    /// The sample interpreter rejected the candidate. Any remaining sub-units
+    /// describe the original input only, irrespective of delivery.
+    pub(crate) inspection_only: bool,
     pub status: Mp4DescriptionStatus,
     /// HLS clock shared by all renditions in the same discontinuity sequence.
     pub discontinuity_sequence: Option<u64>,
@@ -79,6 +82,7 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
             generation: m.source.generation,
             has_configuration: m.config.is_some(),
             supported: m.status == Mp4DescriptionStatus::Supported,
+            inspection_only: m.inspection_only,
             in_band: m.is_in_band_configuration(),
         }),
         sample: m.clock().is_some(),
@@ -160,6 +164,8 @@ impl Configuration {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
+    pub(crate) parameters: crate::index::parameters::mp4::Mp4Parameters,
+    pub(crate) uninterpreted_parameter_samples: u64,
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
     durations: Mp4Durations,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
@@ -203,6 +209,26 @@ pub(crate) fn cenc_sample(
 }
 
 impl Mp4Records {
+    fn note_uninterpreted_parameter_samples(&mut self, count: u64) {
+        self.uninterpreted_parameter_samples =
+            self.uninterpreted_parameter_samples.saturating_add(count);
+    }
+
+    pub(crate) fn configuration_base(
+        &self,
+        configuration: &crate::presentation::Configuration,
+    ) -> Option<Range<usize>> {
+        if !self.parameters.resets_description(configuration.record) {
+            return None;
+        }
+        let slot = configuration.description?.checked_sub(1)?;
+        self.descriptions
+            .get(&configuration.track)?
+            .get(slot as usize)?
+            .record
+            .clone()
+    }
+
     // Use the configuration bound to this sample, including when replaying
     // a realigned capture. The current track may have changed descriptions.
     fn audio_clock(&self, sample: &Mp4Record) -> Option<(AudioCodecCommon, u32)> {
@@ -473,6 +499,9 @@ struct Mp4Indexer {
 
 struct Track {
     id: TrackId,
+    /// Whole-track counts are conclusive only for a nonempty stsd with
+    /// no other possible codec, even if an essential group blocks layout.
+    avc_hevc_only: bool,
     config: Option<(u64, FrameId)>,
     gop: u32,
     video: video::Track,
@@ -492,9 +521,10 @@ impl Track {
         self.video.invalidate();
     }
 
-    fn new(id: TrackId) -> Self {
+    fn new(id: TrackId, avc_hevc_only: bool) -> Self {
         Self {
             id,
+            avc_hevc_only,
             config: None,
             gop: 0,
             video: video::Track::default(),
@@ -709,6 +739,7 @@ impl Mp4Indexer {
         draft: &mut IngestDraft,
         bytes: &ByteSource,
         located: LocatedFrame,
+        parameters: Option<mp4_adapter::demux::SampleParameters>,
     ) -> AnalyzerResult<FrameId> {
         let LocatedFrame {
             init,
@@ -749,6 +780,7 @@ impl Mp4Indexer {
             sync: None,
             edited_ns: None,
             delivered: false,
+            inspection_only: false,
             status: Mp4DescriptionStatus::Supported,
             discontinuity_sequence,
             dts_ns,
@@ -823,7 +855,9 @@ impl Mp4Indexer {
                 .configs
                 .insert(id, Configuration::Transport(Arc::new(frame)));
         }
-        Ok(state.index_record(
+        let description = record.description_id(state.id);
+        let config = record.config;
+        let id = state.index_record(
             draft,
             record,
             Captured {
@@ -834,7 +868,20 @@ impl Mp4Indexer {
                 kind: frame_kind,
                 damaged: false,
             },
-        ))
+        );
+        let mp4 = &mut draft.container_configs.mp4;
+        let indexed = &draft.frames[id.0 as usize];
+        if let Some(batch) = parameters {
+            mp4.parameters
+                .record_sample(indexed, description, config, batch);
+        } else if matches!(source.payload, SamplePayload::Description(_))
+            && let Some(Encoded::VideoConfig { config, .. }) =
+                mp4.configs.get(&id).and_then(Configuration::transport)
+        {
+            mp4.parameters
+                .record_description(indexed, description, config);
+        }
+        Ok(id)
     }
 }
 
