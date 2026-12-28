@@ -3,6 +3,7 @@
 use crate::Movie;
 use crate::MovieInventory;
 use crate::SampleFraming;
+use crate::index::parameters::SampleContext;
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use mp4_formats::{
@@ -22,9 +23,7 @@ use wire_codec::{
 
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-use super::{
-    Expansion, ExpansionError, InspectView, NodeExpansion, VideoParameters, inspect_target_bytes,
-};
+use super::{Expansion, ExpansionError, InspectView, NodeExpansion, inspect_target_bytes};
 use crate::{
     AnalysisSession, ByteBacking, FrameId, FrameKind, MediaFrame,
     ingest::mp4::{Mp4DescriptionStatus, Mp4Record},
@@ -295,7 +294,7 @@ pub(super) fn inspect_sample(
     session: &AnalysisSession,
     frame: Option<FrameId>,
     slice: &Bytes,
-    parameters: &VideoParameters,
+    parameters: SampleContext<'_>,
 ) -> (Bytes, SyntaxTree, Option<String>) {
     let Some((frame, record)) =
         frame.and_then(|id| Some((session.frame(id)?, session.mp4_record(id)?)))

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
+use codec_h26x::ParameterEffect;
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, errors::H264CodecError,
     nalu::NalUnit, nalu_type::NALUType, slice::AvcParameterSets,
@@ -506,6 +507,50 @@ fn read_hevc_parameters<'a>(
     })
 }
 
+/// The boundary at which a parameter group is visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParameterPhase {
+    /// Seeded from the selected decoder record.
+    Description,
+    /// Visible to the current picture, including a prior delayed update.
+    Prefix,
+    /// Follows the first picture NAL and applies to a later picture.
+    Tail,
+}
+
+/// Borrowed decoder tables. Clone the copy-on-write snapshot only if retained.
+#[derive(Clone, Copy)]
+pub enum ParameterSetsRef<'a> {
+    Avc(&'a AvcParameterSets),
+    Hevc(&'a HevcParameterSets),
+}
+
+impl std::fmt::Debug for ParameterSetsRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Avc(_) => "Avc(..)",
+            Self::Hevc(_) => "Hevc(..)",
+        })
+    }
+}
+
+/// Decisions in application order, followed by a snapshot at initialization or
+/// when a group's changes take effect. A pending tail can produce a prefix
+/// snapshot without another change. Discard events if the enclosing sample fails.
+#[derive(Clone, Copy, Debug)]
+pub enum ParameterEvent<'a> {
+    Change {
+        phase: ParameterPhase,
+        /// Zero-based NAL index in the original sample or flattened record.
+        ordinal: usize,
+        effect: ParameterEffect,
+    },
+    Snapshot {
+        phase: ParameterPhase,
+        sets: ParameterSetsRef<'a>,
+    },
+}
+
 /// A parameter set following the first slice belongs to a later picture.
 /// Prepare changes on a shared snapshot, committing only on full success.
 #[derive(Clone, Debug, Default)]
@@ -527,13 +572,22 @@ impl InbandAvcParameterSets {
         self.pending
             || nal_units
                 .iter()
-                .any(|n| matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS))
+                .any(|n| n.header.nal_unit_type.parameter_kind().is_some())
     }
 
     pub fn observe(
         &mut self,
         base: Option<&AvcDecoderConfigurationRecord>,
         nal_units: &[NalUnit],
+    ) -> CodecCommonResult<Option<AvcDecoderConfigurationRecord>> {
+        self.observe_with(base, nal_units, |_| {})
+    }
+
+    fn observe_with(
+        &mut self,
+        base: Option<&AvcDecoderConfigurationRecord>,
+        nal_units: &[NalUnit],
+        mut emit: impl FnMut(ParameterEvent<'_>),
     ) -> CodecCommonResult<Option<AvcDecoderConfigurationRecord>> {
         if !self.needs_update(nal_units) {
             return Ok(None);
@@ -544,13 +598,31 @@ impl InbandAvcParameterSets {
             .unwrap_or(nal_units.len());
         let (prefix, tail) = nal_units.split_at(first_slice);
         let mut staged = self.sets.clone();
-        let changed = Self::apply(&mut staged, prefix, 0)? || self.pending;
+        let changed =
+            Self::apply(&mut staged, prefix, 0, ParameterPhase::Prefix, &mut emit)? || self.pending;
         let next = if changed {
-            staged.decoder_record(base)?
+            let record = staged.decoder_record(base)?;
+            emit(ParameterEvent::Snapshot {
+                phase: ParameterPhase::Prefix,
+                sets: ParameterSetsRef::Avc(&staged),
+            });
+            record
         } else {
             None
         };
-        let pending = Self::apply(&mut staged, tail, first_slice)?;
+        let pending = Self::apply(
+            &mut staged,
+            tail,
+            first_slice,
+            ParameterPhase::Tail,
+            &mut emit,
+        )?;
+        if pending {
+            emit(ParameterEvent::Snapshot {
+                phase: ParameterPhase::Tail,
+                sets: ParameterSetsRef::Avc(&staged),
+            });
+        }
         self.sets = staged;
         self.pending = pending;
         Ok(next)
@@ -560,6 +632,8 @@ impl InbandAvcParameterSets {
         sets: &mut AvcParameterSets,
         units: &[NalUnit],
         start: usize,
+        phase: ParameterPhase,
+        mut emit: impl FnMut(ParameterEvent<'_>),
     ) -> CodecCommonResult<bool> {
         let mut changed = false;
         // Resolve PPS chroma from its own SPS in this group, even when the
@@ -570,17 +644,23 @@ impl InbandAvcParameterSets {
                 .enumerate()
                 .filter(|(_, n)| n.header.nal_unit_type == ty)
             {
-                changed |=
-                    sets.try_observe(unit)
-                        .ctx(CodecCommonError::ParseH264NaluFailed, |e| {
-                            frame!(
-                                "codec.avc_parameter",
-                                kind,
-                                index = start + index,
-                                bytes = unit.body.len() + 1
-                            )
-                            .with_reason(e.diagnostic())
-                        })?;
+                changed |= sets
+                    .try_observe_with(unit, |effect| {
+                        emit(ParameterEvent::Change {
+                            phase,
+                            ordinal: start + index,
+                            effect,
+                        })
+                    })
+                    .ctx(CodecCommonError::ParseH264NaluFailed, |e| {
+                        frame!(
+                            "codec.avc_parameter",
+                            kind,
+                            index = start + index,
+                            bytes = unit.body.len() + 1
+                        )
+                        .with_reason(e.diagnostic())
+                    })?;
             }
         }
         Ok(changed)
@@ -602,14 +682,47 @@ enum Sets {
 
 impl InbandParameterSets {
     pub fn from_config(config: &VideoConfig) -> Option<Self> {
+        Self::from_config_with(config, |_| {})
+    }
+
+    /// Emit decisions from the actual decoder record, including skipped NAL
+    /// positions, then exactly one initial snapshot for a supported record.
+    pub fn from_config_with(
+        config: &VideoConfig,
+        mut emit: impl FnMut(ParameterEvent<'_>),
+    ) -> Option<Self> {
+        let phase = ParameterPhase::Description;
+        let entry = |ordinal, effect| {
+            emit(ParameterEvent::Change {
+                phase,
+                ordinal,
+                effect,
+            })
+        };
         let sets = match config {
-            VideoConfig::H264(c) => Sets::Avc(InbandAvcParameterSets::from_avcc(
-                c.avc_decoder_configuration_record.as_ref()?,
-            )),
-            VideoConfig::Hevc(c) => Sets::Hevc {
-                sets: HevcParameterSets::from_hvcc(c.hvcc.as_ref()?),
-                pending: false,
-            },
+            VideoConfig::H264(c) => {
+                let mut state = InbandAvcParameterSets::default();
+                state
+                    .sets
+                    .update_from_avcc_with(c.avc_decoder_configuration_record.as_ref()?, entry);
+                emit(ParameterEvent::Snapshot {
+                    phase,
+                    sets: ParameterSetsRef::Avc(&state.sets),
+                });
+                Sets::Avc(state)
+            }
+            VideoConfig::Hevc(c) => {
+                let mut sets = HevcParameterSets::default();
+                sets.update_from_hvcc_with(c.hvcc.as_ref()?, entry);
+                emit(ParameterEvent::Snapshot {
+                    phase,
+                    sets: ParameterSetsRef::Hevc(&sets),
+                });
+                Sets::Hevc {
+                    sets,
+                    pending: false,
+                }
+            }
             _ => return None,
         };
         Some(Self(sets))
@@ -622,13 +735,24 @@ impl InbandParameterSets {
         base: &VideoConfig,
         unit: &VideoFrameUnit,
     ) -> CodecCommonResult<Option<VideoConfig>> {
+        self.observe_with(base, unit, |_| {})
+    }
+
+    /// Observe the same candidate changes used for decoder configuration.
+    /// The caller commits the candidate and its events together on success.
+    pub fn observe_with(
+        &mut self,
+        base: &VideoConfig,
+        unit: &VideoFrameUnit,
+        mut emit: impl FnMut(ParameterEvent<'_>),
+    ) -> CodecCommonResult<Option<VideoConfig>> {
         let next = match (&mut self.0, base, unit) {
             (Sets::Avc(sets), VideoConfig::H264(c), VideoFrameUnit::H264 { nal_units }) => {
                 let record = c
                     .avc_decoder_configuration_record
                     .as_ref()
                     .ok_or(InvalidParameterSets("missing avcC"))?;
-                sets.observe(Some(record), nal_units)?
+                sets.observe_with(Some(record), nal_units, emit)?
                     .map(VideoConfig::from)
             }
             (
@@ -643,22 +767,46 @@ impl InbandParameterSets {
                         .position(|n| n.header.is_base_vcl())
                         .unwrap_or(nal_units.len()),
                 );
-                for n in prefix {
-                    changed |= sets.observe(n);
+                for (ordinal, n) in prefix.iter().enumerate() {
+                    changed |= sets.observe_with(n, |effect| {
+                        emit(ParameterEvent::Change {
+                            phase: ParameterPhase::Prefix,
+                            ordinal,
+                            effect,
+                        })
+                    });
                 }
                 let next = if changed {
                     let record = c
                         .hvcc
                         .as_ref()
                         .ok_or(InvalidParameterSets("missing hvcC"))?;
-                    sets.decoder_record(record)?
+                    let next = sets
+                        .decoder_record(record)?
                         .map(VideoConfig::try_from)
-                        .transpose()?
+                        .transpose()?;
+                    emit(ParameterEvent::Snapshot {
+                        phase: ParameterPhase::Prefix,
+                        sets: ParameterSetsRef::Hevc(sets),
+                    });
+                    next
                 } else {
                     None
                 };
-                for n in tail {
-                    *pending |= sets.observe(n);
+                for (index, n) in tail.iter().enumerate() {
+                    *pending |= sets.observe_with(n, |effect| {
+                        emit(ParameterEvent::Change {
+                            phase: ParameterPhase::Tail,
+                            ordinal: prefix.len() + index,
+                            effect,
+                        })
+                    });
+                }
+                if *pending {
+                    emit(ParameterEvent::Snapshot {
+                        phase: ParameterPhase::Tail,
+                        sets: ParameterSetsRef::Hevc(sets),
+                    });
                 }
                 next
             }

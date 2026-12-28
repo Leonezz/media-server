@@ -141,6 +141,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 ```sh
 ./yams-probe doctor train-passage.mp4 --format json
 ./yams-probe inspect train-passage.mp4 --frame 453
+./yams-probe query units train-passage.mp4 --record 453 --format json
 ./yams-probe extract train-passage.mp4 --start 428 --end 570 --output train-clip.mp4
 ```
 
