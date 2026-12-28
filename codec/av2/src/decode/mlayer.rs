@@ -45,23 +45,17 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
         }
     }
     let info = frame.info();
-    if info.frame_is_inter == Some(true) || kind.is_tip_frame() {
-        if seq.sequence_inter_config.enable_bru {
-            return Err(DecodeError::Unsupported(
-                "layered prediction with BRU signalling",
-            ));
-        }
-        if info.reference_slots().is_none_or(<[u8]>::is_empty)
+    if (info.frame_is_inter == Some(true) || kind.is_tip_frame())
+        && (info.reference_slots().is_none_or(<[u8]>::is_empty)
             || info
                 .parameters
                 .as_ref()
                 .is_none_or(|p| p.reference_map_bit.is_none())
-            || info.prediction.is_none()
-        {
-            return Err(DecodeError::Unsupported(
-                "unresolved layered reference list",
-            ));
-        }
+            || info.prediction.is_none())
+    {
+        return Err(DecodeError::Unsupported(
+            "unresolved layered reference list",
+        ));
     }
     Ok(())
 }

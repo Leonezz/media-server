@@ -473,6 +473,11 @@ fn reframed_tiles(
     copy_to(&mut input, &mut output, end)?;
     if count > 1 {
         output.write_bit(false); // tile_start_and_end_present_flag
+        for group in &info.tile_groups {
+            for &active in &group.bru_tile_active {
+                output.write_bit(active);
+            }
+        }
     }
     let mut output = output.into_vec();
     let extra = bytes
@@ -615,6 +620,7 @@ pub(super) fn check_backend_references(
     if seq.prefix.max_tlayer_id == 0
         && seq.prefix.max_mlayer_id == 0
         && tip.is_none()
+        && !seq.sequence_inter_config.enable_bru
         && info.open_import_bits.is_none()
         && !mfh::needs_reframe(frame)
         && !needs_hint_change(frame, hint)
@@ -631,6 +637,20 @@ pub(super) fn check_backend_references(
         .ok_or(DecodeError::InconsistentPicture)?;
     if info.open_import_bits.is_some()
         && info.long_term_id_plus_1.map(i16::from) != Some(i16::from(hdr.ltr_id) + 1)
+    {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    if hdr.bru.as_ref().map(|b| (b.reference, b.inactive))
+        != info
+            .prediction
+            .and_then(|p| p.bru_ref.map(|r| (r, p.bru_inactive)))
+        || hdr.bru.as_ref().is_some_and(|bru| {
+            (bru.inactive && hdr.disable_cdf_update == 0)
+                || !bru
+                    .tile_active
+                    .iter()
+                    .eq(info.tile_groups.iter().flat_map(|g| &g.bru_tile_active))
+        })
     {
         return Err(DecodeError::InconsistentPicture);
     }

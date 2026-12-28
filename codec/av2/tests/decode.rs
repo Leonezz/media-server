@@ -79,6 +79,9 @@ fn decode_mode(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<Picture> {
 #[path = "decode/bridge.rs"]
 mod bridge;
 
+#[path = "decode/bru.rs"]
+mod bru;
+
 #[path = "decode/chroma.rs"]
 mod chroma;
 

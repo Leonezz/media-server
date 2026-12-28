@@ -41,7 +41,7 @@ pub(super) fn packet(frame: &Av2CodedFrame, bytes: Vec<u8>) -> Result<rav2d::Dat
 
 pub(super) fn verify(frame: &Av2CodedFrame, raw: &rav2d::Picture) -> Result<(), DecodeError> {
     let info = frame.info();
-    if info.tools.is_none() && info.tip_filter.is_none() {
+    if info.tools.is_none() && info.tip_filter.is_none() && !info.inactive() {
         return Ok(());
     }
     let seq = raw

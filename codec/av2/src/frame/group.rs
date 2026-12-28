@@ -30,7 +30,12 @@ pub struct Av2Tile {
 }
 
 impl Av2Tile {
-    fn parse<C: ByteCursor>(c: &mut C, total: usize, width: Option<u8>) -> Av2CodecResult<Self> {
+    fn parse<C: ByteCursor>(
+        c: &mut C,
+        total: usize,
+        width: Option<u8>,
+        inactive: bool,
+    ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let size = if let Some(width) = width {
             let field = f.tile_size_minus_1;
@@ -52,12 +57,14 @@ impl Av2Tile {
         };
         let start = total - c.remaining();
         // §8.2.4: the exit marker can be followed by whole padding bytes.
-        // Its presence is necessary but does not verify the arithmetic symbols.
+        // An inactive BRU tile can have no symbols at all (§5.20.2.1), so
+        // its first bit can be the marker. LR, GDF and CCSO syntax may still
+        // precede it. Only the entropy decoder can check its exact position.
         let bytes = c.bytes(f.data, size.max(1))?;
         if !bytes
             .iter()
             .rposition(|&v| v != 0)
-            .is_some_and(|i| i > 0 || bytes[i] != 0x80)
+            .is_some_and(|i| inactive || i > 0 || bytes[i] != 0x80)
         {
             return Err(c.field_error(f.data, Av2CodecError::invalid("tile_data", size as u64)));
         }
@@ -202,7 +209,9 @@ impl Av2TileGroup {
             let len = if i == self.tg_end { None } else { width };
             self.tiles
                 .push(c.scope_indexed(Self::F.tiles, u32::from(i), |c| {
-                    Av2Tile::parse(c, total, len)
+                    let inactive =
+                        self.bru_tile_active.get(usize::from(i - self.tg_start)) == Some(&false);
+                    Av2Tile::parse(c, total, len, inactive)
                 })?);
         }
         Ok(())

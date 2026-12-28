@@ -189,13 +189,6 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     switch::check(frame)?;
     let info = frame.info();
     mlayer::check(frame)?;
-    if info
-        .tile_groups
-        .iter()
-        .any(|g| !g.bru_tile_active.is_empty())
-    {
-        return Err(DecodeError::Unsupported("BRU tile activation"));
-    }
     if info.tile_groups.len() > 1 && (!info.has_all_tiles() || info.tile_size_field_bit().is_none())
     {
         return Err(DecodeError::InconsistentPicture);
