@@ -515,7 +515,7 @@ impl Recovery {
                 &mut walker,
                 rows,
                 scratch.as_mut().unwrap_or(&mut frame),
-                &batch.references[i],
+                (&batch.references[i], weights.as_ref()),
                 sampler.as_mut(),
                 placement,
             )?;
@@ -770,10 +770,7 @@ fn parse_headers<T>(
                     != slice
                         .sh_explicit_scaling_list_used_flag
                         .unwrap_or(au.picture_header().ph_scaling_list_aps_id.is_some())
-                || sh.sh_lmcs_used_flag
-                    != slice
-                        .sh_lmcs_used_flag
-                        .unwrap_or(au.picture_header().ph_lmcs_aps_id.is_some())
+                || sh.sh_lmcs_used_flag != super::slice_lmcs(au, slice)
                 || sh.trailing_bit_offset != 0
                 || sh.trailing_bits.len() * 8 != slice.unparsed_rbsp_bits as usize
             {

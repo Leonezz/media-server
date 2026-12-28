@@ -419,6 +419,12 @@ fn slice_alf<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader)
         == Some(true)
 }
 
+fn slice_lmcs<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader) -> bool {
+    slice
+        .sh_lmcs_used_flag
+        .unwrap_or(au.picture_header().ph_lmcs_aps_id.is_some())
+}
+
 fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader) -> bool {
     let ph = au.picture_header();
     slice
@@ -960,9 +966,7 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
             || slice.slice_type() != first.slice_type()
             || slice.collocated_reference(ph).is_some()
             || refs.collocated.is_some()
-            || slice
-                .sh_lmcs_used_flag
-                .unwrap_or(ph.ph_lmcs_aps_id.is_some())
+            || slice_lmcs(au, slice)
             || slice_sao(au, slice)
             || slice_alf(au, slice)
             || deblocking::effective(au, slice) != filter
@@ -991,9 +995,7 @@ fn supports_tile_filters<S>(au: &CodedPicture<'_, S>) -> bool {
         .grid
         .as_ref()
         .is_some_and(|grid| grid.rectangular_slices().len() == 1)
-        && !au.slices()[0]
-            .sh_lmcs_used_flag
-            .unwrap_or(au.picture_header().ph_lmcs_aps_id.is_some())
+        && !slice_lmcs(au, &au.slices()[0])
         && supports_local_filters(au)
 }
 

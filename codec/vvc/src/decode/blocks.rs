@@ -1,7 +1,7 @@
 //! H.266 V4 §§7.3.11.4–5 and 8.7.1. Evidence is collected from decoded
 //! leaf CUs. Arithmetic decoder positions are not wire bit ranges.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, num::NonZeroU8, sync::Arc};
 
 use crate::output::VvcReferenceSource;
 
@@ -87,6 +87,9 @@ pub struct CodingUnit {
     /// Effective hpelIfIdx for a uniform translational prediction. At
     /// phase 8 this selects the alternative row of Table 27.
     pub hpel_if_idx: Option<u8>,
+    // The selected slot, its weight table and picture filters were
+    // checked while the slice's actual prediction inputs were available.
+    skip_depth: Option<NonZeroU8>,
 }
 
 /// The visible image starts at (crop.x, crop.y) in the coded picture.
@@ -119,8 +122,6 @@ const EMPTY: u32 = u32::MAX;
 #[derive(PartialEq, Eq)]
 struct Index {
     stride: usize,
-    /// Some only for unfiltered, unscaled and unweighted luma pictures.
-    skip_depth: Option<u8>,
     // A picture has at most one CU and one field per cell. [0, cells)
     // addresses units directly, [cells, 2*cells) addresses spatial fields.
     addresses: Vec<u32>,
@@ -190,6 +191,8 @@ fn index_bytes(cells: usize, units: usize) -> usize {
 
 struct Builder {
     index: Index,
+    /// A necessary picture-level condition. Each PU must also qualify.
+    skip_depth: Option<NonZeroU8>,
     width: u32,
     height: u32,
     ctu: u32,
@@ -248,11 +251,11 @@ impl Builder {
         Ok(Self {
             index: Index {
                 stride,
-                skip_depth: None,
                 addresses,
                 units: Vec::new(),
                 fields: Vec::new(),
             },
+            skip_depth: None,
             width,
             height,
             ctu,
@@ -349,6 +352,7 @@ mod tests {
             mtt_depth: 0,
             motion: InterMotion::NotInter,
             hpel_if_idx: None,
+            skip_depth: None,
         }
     }
 

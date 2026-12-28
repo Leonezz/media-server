@@ -668,6 +668,57 @@ fn vvc_trace_uses_the_skip_cus_exact_sixteenth_sample_motion() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn vvc_skip_trace_respects_the_selected_weight_window_and_half_pel_filter() {
+    let trace = |file, picture, xy| {
+        report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            picture,
+            "--xy",
+            xy,
+            "--require-complete",
+        ])
+    };
+    let unweighted = "../../codec/vvc/tests/vtm-skip-default.vvc";
+    let alternate = trace(unweighted, "1", "92,16");
+    let node = &alternate["data"]["graph"]["nodes"][0];
+    assert_eq!(node["value"], 393);
+    let op = &node["operations"][0];
+    assert_eq!(op["hpel_if_idx"], 1);
+    assert_eq!(op["phase"], json!([0, 8]));
+    assert_eq!(op["interpolated"], 6294);
+    assert_eq!(op["edges"].as_array().unwrap().len(), 8);
+    assert_eq!(op["edges"][3]["role"]["fir"], json!([64, 20]));
+    let edge = trace(unweighted, "1", "104,123");
+    let node = &edge["data"]["graph"]["nodes"][0];
+    assert_eq!(node["value"], 579);
+    let last = &node["operations"][0]["edges"][63];
+    assert_eq!(last["extended_from"], json!([112, 128]));
+    assert_eq!(last["at"], json!([112, 127]));
+    let weighted = "../../codec/vvc/tests/vtm-skip-weighted.vvc";
+    let left = trace(weighted, "2", "63,63");
+    let node = &left["data"]["graph"]["nodes"][0];
+    assert_eq!(node["value"], 633);
+    assert_eq!(node["operations"][0]["slot"], 1);
+    assert_eq!(node["operations"][0]["picture"], 0);
+    for (file, picture, xy) in [
+        (weighted, "2", "64,63"),
+        (weighted, "1", "32,8"),
+        ("../../codec/vvc/tests/vtm-skip-shift.vvc", "1", "0,0"),
+        ("../../codec/vvc/tests/vtm-skip-scale.vvc", "1", "0,0"),
+        ("../../codec/vvc/tests/vtm-skip-sao.vvc", "1", "0,0"),
+    ] {
+        probe(
+            &["video", "trace", file, "--picture", picture, "--xy", xy],
+            4,
+        );
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn vvc_skip_trace_follows_each_actual_producer_until_the_depth_limit() {
     let file = "../../codec/vvc/tests/vtm-skip-chain.vvc";
     let trace = report(&[

@@ -222,6 +222,161 @@ fn skip_luma_replays_actual_table_27_taps_and_rejects_unproved_cus() {
 }
 
 #[test]
+fn skip_trace_checks_the_selected_luma_weight_and_every_vtm_sample() {
+    // Re-encode DecoderApp's 128x128 10-bit vtm-affine-prof output with
+    // VTM 24.0 lowdelay_P, QP 28, DPH MD5. Enable RPR, LMCS and both
+    // weighted prediction flags. Disable affine, PROF, SbTMVP, SAO,
+    // DBF, ALF, dual tree, MTS, SBT and temporal filtering.
+    let data = include_bytes!("../vtm-skip-default.vvc");
+    let units = assemble(data);
+    let p = &units[1];
+    let config = p.config();
+    assert!(config.sequence().prefix.sps_ref_pic_resampling_enabled_flag);
+    assert!(config.sequence().sps_lmcs_enabled_flag);
+    assert!(p.picture_header().ph_lmcs_aps_id.is_none());
+    assert!(config.picture().pps_weighted_pred_flag);
+    assert!(config.picture().pps_weighted_bipred_flag);
+    let weights = p.slices()[0].controls.weights.as_ref().unwrap();
+    assert_eq!(weights.delta_luma_weight_l0, [None]);
+    let pictures = alongside(data, BUDGET);
+    let map = pictures[1].block_map().unwrap();
+    // VTM D_BLOCK_STATISTICS_ALL. Two half-sample phases in the first
+    // CU and the alternative half-pel filter (IMVMode=3) in the second.
+    let regular = map.skip_luma_at(32, 8).unwrap();
+    assert_eq!(regular.motion, coded(0, 0, -56, -24));
+    assert_eq!(regular.hpel_if_idx, 0);
+    let alternative = map.skip_luma_at(92, 16).unwrap();
+    assert_eq!(alternative.motion, coded(0, 0, 0, -56));
+    assert_eq!(alternative.hpel_if_idx, 1);
+    let reference: Vec<_> = pictures[0].rows(0).collect();
+    let output: Vec<_> = pictures[1].rows(0).collect();
+    let mut counts = [0; 5];
+    for cu in map.units().iter().filter(|cu| cu.skip) {
+        let r = cu.rect;
+        let op = map.skip_luma_at(r.x, r.y).unwrap();
+        counts[0] += 1;
+        counts[1] += i32::from((op.motion.dx_16 | op.motion.dy_16) & 15 != 0);
+        for y in r.y..r.y + r.height {
+            for x in r.x..r.x + r.width {
+                let predicted = map
+                    .skip_luma_at(x, y)
+                    .unwrap()
+                    .predict(|tap| {
+                        counts[3] += 1;
+                        let (u, v) = tap.at;
+                        counts[4] += i32::from((u as i32, v as i32) != tap.requested);
+                        Some(reference[v as usize][u as usize])
+                    })
+                    .unwrap();
+                counts[2] += 1;
+                assert_eq!(predicted.value, output[y as usize][x as usize], "{x},{y}");
+            }
+        }
+    }
+    // CUs, fractional CUs, luma samples, filter reads, edge extensions.
+    assert_eq!(counts, [92, 89, 7040, 355584, 1896]);
+    assert!(
+        pictures
+            .iter()
+            .all(|p| p.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]))
+    );
+    let mut cold = Decoder::with_block_maps(BUDGET);
+    cold.decode_without_block_map(&units[0]).unwrap();
+    let replay = cold.decode(p).unwrap().unwrap();
+    assert_eq!(replay.block_map().unwrap(), map);
+}
+
+#[test]
+fn skip_trace_excludes_shifted_windows_and_active_filters() {
+    // VTM 24.0, QP 28, constant 128x128 10-bit 4:2:0 (300,408,408).
+    // Replace the PPS before POC 1 with offsets [1,-1,0,0] or [1,1,1,1].
+    // Both DPHs still match. Even a zero vector with equal coded sizes
+    // and identical input and output samples is not proof of native taps.
+    let shifted = include_bytes!("../vtm-skip-shift.vvc").as_slice();
+    let scaled = include_bytes!("../vtm-skip-scale.vvc").as_slice();
+    for (data, translation) in [(shifted, Some([-2, 0])), (scaled, None)] {
+        let units = assemble(data);
+        let scale = units[1]
+            .config()
+            .reference_geometry()
+            .reference_scale(units[0].config().reference_geometry(), true)
+            .unwrap();
+        assert!(scale.constraints_active);
+        assert_eq!(scale.translation, translation);
+    }
+    // Same VTM input with TestSAODisableAtPictureLevel=1 or 0. The SPS
+    // permits all three filters in both cases. The pixels are identical.
+    let off = include_bytes!("../vtm-skip-sao-off.vvc");
+    let units = assemble(off);
+    let sps = units[1].config().sequence();
+    assert!(sps.sps_sao_enabled_flag && sps.sps_alf_enabled_flag && sps.sps_lmcs_enabled_flag);
+    let sh = &units[1].slices()[0];
+    assert_eq!(sh.controls.sh_sao_luma_used_flag, Some(false));
+    assert_eq!(sh.sh_alf_enabled_flag, Some(false));
+    let inactive = alongside(off, BUDGET);
+    let op = inactive[1].block_map().unwrap().skip_luma_at(0, 0).unwrap();
+    assert_eq!(op.motion, coded(0, 0, 0, 0));
+    let sao = include_bytes!("../vtm-skip-sao.vvc").as_slice();
+    assert_eq!(
+        assemble(sao)[1].slices()[0].controls.sh_sao_luma_used_flag,
+        Some(true)
+    );
+    for data in [shifted, scaled, sao] {
+        let pictures = alongside(data, BUDGET);
+        same_picture(&inactive[1], &pictures[1]);
+        let map = pictures[1].block_map().unwrap();
+        let cu = map.at(0, 0).unwrap();
+        assert!(cu.skip && cu.merge && cu.hpel_if_idx.is_some());
+        assert!(matches!(
+            cu.motion,
+            InterMotion::Translational([Some(_), None])
+        ));
+        assert!(map.skip_luma_at(0, 0).is_none());
+        assert!(pictures[1].hash_checks().eq([HashCheck::Compared {
+            method: HashMethod::Md5,
+            y: true,
+            chroma: Some([true, true]),
+        }]));
+    }
+}
+
+#[test]
+fn skip_trace_selects_weights_per_slot_inside_one_slice() {
+    // VTM 24.0 lowdelay_P. Brighten the second vtm-affine-prof source by
+    // 65. For POC 2, take the reconstructed left half of POC 0 and the
+    // right half of POC 1 minus 64. VTM selects four zero-MV Skip CUs.
+    let data = include_bytes!("../vtm-skip-weighted.vvc");
+    let units = assemble(data);
+    let offsets = |i: usize| {
+        &units[i].slices()[0]
+            .controls
+            .weights
+            .as_ref()
+            .unwrap()
+            .luma_offset_l0
+    };
+    assert_eq!(*offsets(1), [Some(17)]);
+    assert_eq!(*offsets(2), [Some(-16), None]);
+    let pictures = alongside(data, BUDGET);
+    let map = pictures[2].block_map().unwrap();
+    assert!(map.units().iter().all(|cu| cu.skip && cu.merge));
+    for y in [63, 64] {
+        assert_eq!(map.skip_luma_at(63, y).unwrap().motion, coded(1, 0, 0, 0));
+        assert_eq!(
+            map.at(64, y).unwrap().motion,
+            InterMotion::Translational([Some(coded(0, 1, 0, 0)), None])
+        );
+        assert!(map.skip_luma_at(64, y).is_none());
+    }
+    assert_eq!(pictures[1].rows(0).nth(63).unwrap()[64], 859);
+    assert_eq!(&pictures[2].rows(0).nth(63).unwrap()[63..65], &[633, 795]);
+}
+
+#[test]
 fn skip_chain_has_a_single_integer_read_and_each_picture_uses_its_predecessor() {
     // VTM 24.0 encoder_lowdelay_P_vtm.cfg, 5 identical 64x64 YUV420p
     // frames (84,103,177), QP 28, internal 10 bits, DPH MD5. Disabled

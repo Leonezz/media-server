@@ -1,7 +1,10 @@
 use oxideav_h266::{
     coding_tree::TreeType,
     ctu::{CtuCu, CtuIter, CtuWalker},
-    inter::{MotionField, MotionVector, MvField, set_chroma_subsampling, set_ref_subpic_clip},
+    inter::{
+        ExplicitWpTables, MotionField, MotionVector, MvField, set_chroma_subsampling,
+        set_ref_subpic_clip,
+    },
     leaf_cu::{CuPredMode, IspSplitType, LeafCuInfo, LeafCuResidual},
     reconstruct::{PictureBuffer, chroma_subsampling},
     sao::{SaoConfig, SaoPicture, apply_sao},
@@ -21,7 +24,7 @@ use crate::{
         recovery::{Rows, decode_ctu},
         requires_inter_mts_check,
         rpr::{Projection, Sampler, TransformUnit, max_tb_size},
-        walker_sequence,
+        slice_alf, slice_lmcs, slice_sao, walker_sequence,
     },
     output::{VvcReferenceSource, VvcSliceReferences},
 };
@@ -282,23 +285,22 @@ impl Capture {
             Some(budget) => traversal.and_then(|()| {
                 let (width, height) = au.config().reference_geometry().coded_size();
                 let mut builder = Builder::new(width, height, layout.ctb_size_y, crop, budget)?;
-                // Only an observation needs this proof. A slice may inherit
-                // deblocking from the PH or PPS. Never use the SH flag alone.
+                // Filters can cross slice boundaries. Require the effective
+                // settings of every slice, including inherited PH/PPS values.
                 let config = au.config();
-                let sps = config.sequence();
-                let pps = config.picture();
                 if config.is_independent_layer()
-                    && sps.subpictures.is_none()
-                    && !sps.prefix.sps_ref_pic_resampling_enabled_flag
-                    && !pps.pps_ref_wraparound_enabled_flag
-                    && !pps.pps_weighted_pred_flag
-                    && !pps.pps_weighted_bipred_flag
-                    && !sps.sps_lmcs_enabled_flag
-                    && !sps.sps_sao_enabled_flag
-                    && !sps.sps_alf_enabled_flag
-                    && au.slices().iter().all(|sh| !deblocking::enabled(au, sh))
+                    && config.sequence().subpictures.is_none()
+                    && !config.picture().pps_ref_wraparound_enabled_flag
+                    && au.slices().iter().all(|sh| {
+                        !deblocking::enabled(au, sh)
+                            && !slice_lmcs(au, sh)
+                            && !slice_sao(au, sh)
+                            && !slice_alf(au, sh)
+                    })
                 {
-                    builder.index.skip_depth = u8::try_from(walker.sps().bit_depth_y()).ok();
+                    builder.skip_depth = u8::try_from(walker.sps().bit_depth_y())
+                        .ok()
+                        .and_then(std::num::NonZeroU8::new);
                 }
                 Ok(builder)
             }),
@@ -355,7 +357,7 @@ impl Capture {
         walker: &mut CtuWalker<'a, 'a>,
         mut rows: Option<Rows<'a, '_>>,
         frame: &mut PictureBuffer,
-        references: &VvcSliceReferences<R>,
+        (references, weights): (&VvcSliceReferences<R>, Option<&ExplicitWpTables>),
         mut sampler: Option<&mut Sampler<'_>>,
         placement: Option<(usize, Rect)>,
     ) -> std::result::Result<u64, DecodeError> {
@@ -482,6 +484,9 @@ impl Capture {
                         } else if unit.ctu_address != ctu.ctu_addr_rs {
                             return Err(BlockMapError::Inconsistent);
                         }
+                        unit.skip_depth = builder
+                            .skip_depth
+                            .filter(|_| unit.default_skip_luma(references, weights));
                         builder.record(unit, walker.motion_field(), references)
                     });
                     if let Err(error) = recorded {
@@ -757,6 +762,7 @@ fn leaf<R: Copy>(
         mtt_depth: u8::try_from(cu.mtt_depth).map_err(|_| BlockMapError::Inconsistent)?,
         motion,
         hpel_if_idx,
+        skip_depth: None,
     })
 }
 

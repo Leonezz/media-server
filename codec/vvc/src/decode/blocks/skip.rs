@@ -1,8 +1,9 @@
 //! H.266 V4 §§8.5.6.3.2 and 8.5.6.6.2, Table 27. A verified skip CU
 //! has no residual. A single translational list excludes DMVR, BDOF and
 //! PROF. The picture admission proof excludes in-loop sample changes.
-use super::{BlockMap, InterMotion, Mode, Translation, VvcReferenceSource};
-use crate::decode::rpr;
+use super::{BlockMap, CodingUnit, InterMotion, Mode, Translation, VvcReferenceSource};
+use crate::{decode::rpr, output::VvcSliceReferences};
+use oxideav_h266::inter::ExplicitWpTables;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LumaSkip {
@@ -32,23 +33,46 @@ pub struct LumaPrediction {
     pub value: u16,
 }
 
-impl BlockMap {
-    /// Only a physical, single-list, unweighted same-resolution prediction
-    /// with a proved path to the final luma sample is eligible.
-    pub fn skip_luma_at(&self, x: u32, y: u32) -> Option<LumaSkip> {
-        let bit_depth = self.index.skip_depth?;
-        let unit = self.at(x, y)?;
-        if unit.mode != Mode::Inter || !unit.skip || !unit.merge {
+impl CodingUnit {
+    fn skip_motion(&self) -> Option<(usize, Translation)> {
+        if self.mode != Mode::Inter || !self.skip || !self.merge {
             return None;
         }
-        let (list, motion) = match unit.motion {
+        let (list, motion) = match self.motion {
             InterMotion::Translational([Some(mv), None]) => (0, mv),
             InterMotion::Translational([None, Some(mv)]) => (1, mv),
             _ => return None,
         };
-        if !matches!(motion.reference, VvcReferenceSource::Picture { .. }) {
-            return None;
-        }
+        matches!(motion.reference, VvcReferenceSource::Picture { .. }).then_some((list, motion))
+    }
+
+    pub(super) fn default_skip_luma<R>(
+        &self,
+        references: &VvcSliceReferences<R>,
+        weights: Option<&ExplicitWpTables>,
+    ) -> bool {
+        let Some((list, mv)) = self.skip_motion() else {
+            return false;
+        };
+        // §§7.4.9, 8.5.6.3 and 8.5.6.6.1. A shifted window can have
+        // unit ratios. Chroma-only weights do not affect uni-predicted Y.
+        references.lists[list]
+            .get(usize::from(mv.ref_idx))
+            .is_some_and(|r| r.active && r.scale.is_some_and(|s| !s.constraints_active))
+            && weights.is_none_or(|w| {
+                w.entry(list, i32::from(mv.ref_idx))
+                    .is_some_and(|e| !e.luma_flag)
+            })
+    }
+}
+
+impl BlockMap {
+    /// Only a physical, single-list, unweighted same-resolution prediction
+    /// with a proved path to the final luma sample is eligible.
+    pub fn skip_luma_at(&self, x: u32, y: u32) -> Option<LumaSkip> {
+        let unit = self.at(x, y)?;
+        let bit_depth = unit.skip_depth?.get();
+        let (list, motion) = unit.skip_motion()?;
         Some(LumaSkip {
             slice_index: unit.slice_index,
             list,
