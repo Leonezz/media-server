@@ -3,7 +3,7 @@
 //! in that order, never by POC alone.
 use std::collections::VecDeque;
 
-use super::{FrameId, FrameSyntax, Record, SubUnitId, VideoIssue, VvcNalUnit, vvc, vvc_blocks};
+use super::{FrameId, FrameSyntax, Record, SubUnitId, VideoIssue, VvcNalUnit, vvc};
 use codec_h26x::VideoSignal;
 use codec_vvc::access::{
     VvcLayerSurvey, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcOlsPlan,
@@ -31,7 +31,7 @@ impl Layered {
             vps,
             survey,
             reader: None,
-            decoder: vvc::LayeredDecoder::with_block_maps(vvc_blocks::MAX_BYTES),
+            decoder: vvc::LayeredDecoder::with_block_maps(super::MAX_BLOCK_BYTES),
             pending: VecDeque::new(),
         }
     }

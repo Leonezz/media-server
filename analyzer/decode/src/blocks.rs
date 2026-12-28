@@ -17,6 +17,24 @@ pub(crate) fn motion_vector(ref_idx: u8, [dx, dy]: [i16; 2]) -> MotionVector {
     }
 }
 
+/// Preserve rectangular splits, including leaves partially outside a crop.
+pub(crate) fn visible_rect(r: BlockRect, crop: BlockRect) -> Option<BlockRect> {
+    let left = r.x.max(crop.x);
+    let top = r.y.max(crop.y);
+    let right =
+        r.x.checked_add(r.width)?
+            .min(crop.x.checked_add(crop.width)?);
+    let bottom =
+        r.y.checked_add(r.height)?
+            .min(crop.y.checked_add(crop.height)?);
+    (left < right && top < bottom).then(|| BlockRect {
+        x: left - crop.x,
+        y: top - crop.y,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
 /// Clip the square containing a coded pixel to the displayed viewport. The
 /// sample grid stays aligned to the coded origin even with a left/top crop.
 pub(crate) fn visible_square(crop: BlockRect, x: u32, y: u32, size: u32) -> BlockRect {

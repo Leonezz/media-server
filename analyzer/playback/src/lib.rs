@@ -10,7 +10,7 @@ pub mod model;
 pub mod prediction;
 pub mod reconstruction;
 pub mod regions;
-use model::{CodingUnit, PictureGeometry, PredictionCell, VideoBlock};
+use model::{Av2Block, CodingUnit, PictureGeometry, PredictionCell, VideoBlock};
 
 mod audio;
 pub use audio::{
@@ -77,10 +77,20 @@ pub trait CodingUnits: Send + Sync {
     fn visible(&self) -> Box<dyn Iterator<Item = CodingUnit> + '_>;
 }
 
+/// AV2 decisions for a single producer, queried in visible luma coordinates.
+pub trait Av2Blocks: Send + Sync {
+    fn at(&self, x: u32, y: u32) -> Option<Av2Block>;
+    /// Visible leaves in decoding order, including partially cropped blocks.
+    fn visible(&self) -> Box<dyn Iterator<Item = Av2Block> + '_>;
+}
+
 pub trait BlockProbe: Any + Debug + Send + Sync {
     fn picture_geometry(&self) -> PictureGeometry;
     fn region_at(&self, x: u32, y: u32) -> Option<CodingRegion>;
     fn coding_units(&self) -> Option<&dyn CodingUnits> {
+        None
+    }
+    fn av2_blocks(&self) -> Option<&dyn Av2Blocks> {
         None
     }
     fn motion_grid(&self) -> Option<&dyn MotionGrid> {

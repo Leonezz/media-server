@@ -304,6 +304,8 @@ pub enum VideoProbes {
     PreviewOnly,
     /// Leaf geometry, quantization and spatial motion before refinement.
     CodingUnits,
+    /// AV2 luma partitions, segment-adjusted QIndex and local slot references.
+    Av2Blocks,
     /// Independently coded regions and samples with no reference pictures.
     Intra,
     /// List-indexed motion cells and recursive sample dependencies.

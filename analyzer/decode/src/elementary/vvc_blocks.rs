@@ -13,8 +13,7 @@ use codec_vvc::{
 };
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-/// Per retained picture. Decoder reference planes do not retain CU maps.
-pub(super) const MAX_BYTES: usize = 32 * 1024 * 1024;
+use crate::blocks::visible_rect as visible;
 
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
@@ -62,24 +61,6 @@ fn area(r: vvc::Rect) -> BlockRect {
         width: r.width,
         height: r.height,
     }
-}
-
-/// Preserve rectangular splits, including leaves partially outside a crop.
-fn visible(r: BlockRect, crop: BlockRect) -> Option<BlockRect> {
-    let left = r.x.max(crop.x);
-    let top = r.y.max(crop.y);
-    let right =
-        r.x.checked_add(r.width)?
-            .min(crop.x.checked_add(crop.width)?);
-    let bottom =
-        r.y.checked_add(r.height)?
-            .min(crop.y.checked_add(crop.height)?);
-    (left < right && top < bottom).then(|| BlockRect {
-        x: left - crop.x,
-        y: top - crop.y,
-        width: right - left,
-        height: bottom - top,
-    })
 }
 
 impl Observation {

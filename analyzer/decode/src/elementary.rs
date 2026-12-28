@@ -2,6 +2,7 @@
 //! A later display selects the original producer. Decoding just the trigger
 //! record would use the wrong picture for a reordered stream.
 
+mod av2_blocks;
 mod vvc_blocks;
 mod vvc_layered;
 
@@ -29,6 +30,9 @@ use crate::{
     replay::{Configuration, PictureTarget, Replay, ReplayGoal, ReplayPlan, Seek},
     video::{DecodePurpose, PictureDecoder, h26x_color},
 };
+
+/// Per selected picture. Neither reference slots nor thumbnails retain maps.
+const MAX_BLOCK_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct VvcDecoder(Option<Box<Replay<Vvc>>>);
@@ -238,7 +242,7 @@ impl Default for Independent {
     fn default() -> Self {
         Self {
             assembler: None,
-            decoder: vvc::Decoder::with_block_maps(vvc_blocks::MAX_BYTES),
+            decoder: vvc::Decoder::with_block_maps(MAX_BLOCK_BYTES),
         }
     }
 }
@@ -604,6 +608,13 @@ struct PendingAv2 {
     next: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspection {
+    Thumbnail,
+    Hashes,
+    BlocksAndHashes,
+}
+
 #[derive(Clone, Copy)]
 enum Av2Render<'a> {
     Reconstruction,
@@ -746,7 +757,7 @@ impl Av2 {
         &mut self,
         input: Record<'_>,
         selected: Option<Av2Render<'_>>,
-        verify: bool,
+        inspection: Inspection,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Image>, VideoIssue> {
         // Multiple producers may share an IVF/MP4 record or occupy separate
@@ -771,7 +782,17 @@ impl Av2 {
         {
             return Err(av2::DecodeError::MissingReference.into());
         }
-        let pic = self.decoder.decode_frame(tu, index)?;
+        let verify = inspection != Inspection::Thumbnail;
+        let (pic, blocks) = if selected.is_some() && inspection == Inspection::BlocksAndHashes {
+            let observed = self
+                .decoder
+                .decode_frame_with_blocks(tu, index, MAX_BLOCK_BYTES)?
+                .ok_or("An AV2 show-existing action has no new reconstruction")?;
+            let blocks = av2_blocks::capture(&input, frame, &observed.picture, observed.blocks);
+            (Some(observed.picture), Some(blocks))
+        } else {
+            (self.decoder.decode_frame(tu, index)?, None)
+        };
         if index + 1 == tu.frames().len() {
             self.last = Some(SubUnitId((start + tu.frames()[0].obu_range().start) as u32));
         } else {
@@ -860,7 +881,7 @@ impl Av2 {
         Ok(Some(Image {
             planes,
             hash: if verify { hash } else { None },
-            blocks: None,
+            blocks,
             color: ColorConversion::new(
                 color.map(analyzer_inputs::av2_signal).unwrap_or_default(),
                 DefaultMatrix::Bt709,
@@ -935,6 +956,7 @@ impl PictureDecoder for VvcDecoder {
 fn av2_replay(
     s: &AnalysisSession,
     selection: Selection<'_>,
+    inspection: Inspection,
     cursor: &mut Option<Box<Replay<Av2>>>,
     cancelled: &mut dyn FnMut() -> bool,
     blocked: &mut Option<FrameId>,
@@ -948,12 +970,7 @@ fn av2_replay(
         cancelled,
         blocked,
         |decoder, input, chosen, stop| {
-            decoder.push(
-                input,
-                chosen.map(|_| render),
-                !matches!(selection.purpose, DecodePurpose::Thumbnail),
-                stop,
-            )
+            decoder.push(input, chosen.map(|_| render), inspection, stop)
         },
     )
 }
@@ -1048,14 +1065,39 @@ impl PictureDecoder for Av2Decoder {
     ) -> Result<DecodedVideoFrame, FrameError> {
         let colour = Selection::new(s, frame, purpose)?;
         let alpha = opacity(s, colour)?;
-        let mut image = av2_replay(s, colour, &mut self.colour, &mut cancelled, blocked)?;
+        let thumbnail = matches!(purpose, DecodePurpose::Thumbnail);
+        let mut image = av2_replay(
+            s,
+            colour,
+            if thumbnail {
+                Inspection::Thumbnail
+            } else {
+                Inspection::BlocksAndHashes
+            },
+            &mut self.colour,
+            &mut cancelled,
+            blocked,
+        )?;
         let Some(alpha) = alpha else {
             self.alpha = None;
             return Ok(image);
         };
         // Never use the mask's failure to mark a colour GOP as damaged.
         let id = alpha.record.id;
-        let mask = av2_replay(s, alpha, &mut self.alpha, &mut cancelled, &mut None)?;
+        // A composited image owns only the colour producer's block map.
+        // Selecting the mask itself obtains the mask's own observation.
+        let mask = av2_replay(
+            s,
+            alpha,
+            if thumbnail {
+                Inspection::Thumbnail
+            } else {
+                Inspection::Hashes
+            },
+            &mut self.alpha,
+            &mut cancelled,
+            &mut None,
+        )?;
         if mask.picture_hash.as_ref().is_some_and(|h| {
             matches!(
                 h,

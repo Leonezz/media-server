@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use tokio_util::bytes::Bytes;
 use wire_codec::WireEncode;
 
+#[path = "elementary/av2_blocks.rs"]
+mod av2_blocks;
+
 #[path = "elementary/av2_chroma.rs"]
 mod av2_chroma;
 

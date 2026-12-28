@@ -82,7 +82,7 @@ pub fn playback() -> analyzer_playback::Playback {
             create: || Box::<video::Decoder<elementary::VvcDecoder>>::default(),
         },
         VideoProvider {
-            probes: analyzer_playback::VideoProbes::PreviewOnly,
+            probes: analyzer_playback::VideoProbes::Av2Blocks,
             inspect_unit: None,
             accepts_configuration: None,
             codec: AV2_ID,

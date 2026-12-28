@@ -65,6 +65,75 @@ pub struct CodingUnit {
     pub motion: SpatialMotion,
 }
 
+/// AV2 luma prediction, including predictors with no single translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Av2Prediction {
+    Intra,
+    Palette,
+    IntraBlockCopy,
+    Inter,
+    InterIntra,
+    Warp,
+    Refined,
+    Masked,
+    Tip,
+    BruCopy,
+}
+
+impl Av2Prediction {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Intra => "Intra",
+            Self::Palette => "Palette",
+            Self::IntraBlockCopy => "IBC",
+            Self::Inter => "Inter",
+            Self::InterIntra => "Inter-intra",
+            Self::Warp => "Warp",
+            Self::Refined => "Refined",
+            Self::Masked => "Masked",
+            Self::Tip => "TIP",
+            Self::BruCopy => "BRU copy",
+        }
+    }
+}
+
+/// Signed displacement in eighths of a luma sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av2Translation {
+    pub dx_8: i32,
+    pub dy_8: i32,
+}
+
+/// A local list entry and the actual producer occupying the pre-refresh slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av2BlockReference {
+    pub ref_idx: u8,
+    pub slot: u8,
+    pub source: analyzer_core::SubUnitId,
+    /// When true the MV precedes reference resampling. It is not a screen displacement.
+    pub scaled: bool,
+    pub translation: Option<Av2Translation>,
+}
+
+/// AV2 luma leaf. The block and superblock are clipped to the visible window.
+/// The original partition and the containing tile's OBU remain identifiable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av2Block {
+    pub rect: BlockRect,
+    pub coded_rect: BlockRect,
+    pub superblock: BlockRect,
+    pub tile: u32,
+    pub unit_id: analyzer_core::SubUnitId,
+    pub segment_id: u8,
+    pub q_index: u16,
+    pub skip_mode: bool,
+    pub skip_txfm: bool,
+    pub prediction: Av2Prediction,
+    pub intra_mode: Option<u8>,
+    pub inter_mode: Option<u8>,
+    pub references: [Option<Av2BlockReference>; 2],
+}
+
 /// One component at the granularity retained by the entropy decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComponentResidual {
