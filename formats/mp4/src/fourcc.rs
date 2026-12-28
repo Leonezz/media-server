@@ -109,6 +109,7 @@ impl FourCC {
     pub const AU02: Self = Self(*b"au02");
     pub const VP08: Self = Self(*b"vp08");
     pub const VP09: Self = Self(*b"vp09");
+    pub const MP4V: Self = Self(*b"mp4v");
     pub const MP4A: Self = Self(*b"mp4a");
     pub const AC_3: Self = Self(*b"ac-3");
     pub const DAC3: Self = Self(*b"dac3");

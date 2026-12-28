@@ -57,11 +57,20 @@ impl From<DescriptorTag> for u8 {
 pub enum ObjectTypeIndication {
     Mpeg4Visual,
     Mpeg4Audio,
+    /// ISO/IEC 13818-2 video profiles registered for MPEG-4 Systems.
+    Mpeg2VisualSimple,
+    Mpeg2VisualMain,
+    Mpeg2VisualSnrScalable,
+    Mpeg2VisualSpatiallyScalable,
+    Mpeg2VisualHigh,
+    Mpeg2Visual422,
     Mpeg2AudioAacMain,
     Mpeg2AudioAacLc,
     Mpeg2AudioAacSsr,
     /// ISO/IEC 13818-3. The audio frame header identifies the layer.
     Mpeg2Audio,
+    /// ISO/IEC 11172-2 video, distinct from an MPEG-2 sequence.
+    Mpeg1Visual,
     /// ISO/IEC 11172-3. The audio frame header identifies the layer.
     Mpeg1Audio,
     #[inspect(none)]
@@ -69,6 +78,20 @@ pub enum ObjectTypeIndication {
 }
 
 impl ObjectTypeIndication {
+    /// The object type declares a profile, not the existence of a
+    /// sequence extension or the validity of a particular coded picture.
+    pub const fn is_mpeg2_visual(self) -> bool {
+        matches!(
+            self,
+            Self::Mpeg2VisualSimple
+                | Self::Mpeg2VisualMain
+                | Self::Mpeg2VisualSnrScalable
+                | Self::Mpeg2VisualSpatiallyScalable
+                | Self::Mpeg2VisualHigh
+                | Self::Mpeg2Visual422
+        )
+    }
+
     #[inline]
     pub const fn may_contain_aac(self) -> bool {
         matches!(
@@ -87,10 +110,17 @@ impl From<u8> for ObjectTypeIndication {
         match val {
             0x20 => Self::Mpeg4Visual,
             0x40 => Self::Mpeg4Audio,
+            0x60 => Self::Mpeg2VisualSimple,
+            0x61 => Self::Mpeg2VisualMain,
+            0x62 => Self::Mpeg2VisualSnrScalable,
+            0x63 => Self::Mpeg2VisualSpatiallyScalable,
+            0x64 => Self::Mpeg2VisualHigh,
+            0x65 => Self::Mpeg2Visual422,
             0x66 => Self::Mpeg2AudioAacMain,
             0x67 => Self::Mpeg2AudioAacLc,
             0x68 => Self::Mpeg2AudioAacSsr,
             0x69 => Self::Mpeg2Audio,
+            0x6A => Self::Mpeg1Visual,
             0x6B => Self::Mpeg1Audio,
             other => Self::Other(other),
         }
@@ -103,10 +133,17 @@ impl From<ObjectTypeIndication> for u8 {
         match val {
             ObjectTypeIndication::Mpeg4Visual => 0x20,
             ObjectTypeIndication::Mpeg4Audio => 0x40,
+            ObjectTypeIndication::Mpeg2VisualSimple => 0x60,
+            ObjectTypeIndication::Mpeg2VisualMain => 0x61,
+            ObjectTypeIndication::Mpeg2VisualSnrScalable => 0x62,
+            ObjectTypeIndication::Mpeg2VisualSpatiallyScalable => 0x63,
+            ObjectTypeIndication::Mpeg2VisualHigh => 0x64,
+            ObjectTypeIndication::Mpeg2Visual422 => 0x65,
             ObjectTypeIndication::Mpeg2AudioAacMain => 0x66,
             ObjectTypeIndication::Mpeg2AudioAacLc => 0x67,
             ObjectTypeIndication::Mpeg2AudioAacSsr => 0x68,
             ObjectTypeIndication::Mpeg2Audio => 0x69,
+            ObjectTypeIndication::Mpeg1Visual => 0x6A,
             ObjectTypeIndication::Mpeg1Audio => 0x6B,
             ObjectTypeIndication::Other(v) => v,
         }
@@ -252,7 +289,7 @@ fn write_tagged_descriptor(
 )]
 #[wire_transient(
     unknown_sub_descriptor,
-    doc = "Skipped payload bytes of a child descriptor that is unrecognized or a duplicate `DecoderSpecificInfo`."
+    doc = "Payload of an unrecognized child descriptor."
 )]
 pub struct DecoderConfigDescriptor {
     /// MPEG-4 object type code identifying the codec family (for example `0x40` for MPEG-4 Audio or `0x20` for MPEG-4 Visual).
@@ -271,7 +308,7 @@ pub struct DecoderConfigDescriptor {
     /// Average bitrate of the elementary stream, or 0 for variable bitrate streams with unspecified average.
     #[wire(unit = "bps")]
     pub avg_bitrate: u32,
-    /// Raw `DecoderSpecificInfo` (`0x05`) payload bytes (for AAC: `AudioSpecificConfig`).
+    /// Raw `DecoderSpecificInfo` bytes, e.g. an AudioSpecificConfig or a Visual Object Sequence.
     pub decoder_specific_info: Option<Bytes>,
 }
 
@@ -308,7 +345,14 @@ impl WireInspect for DecoderConfigDescriptor {
         while c.has_remaining() {
             c.scope_indexed(f.sub_descriptor, sub_idx, |sc| {
                 let sub_tag = sc.try_map_u8(f.sub_tag, |b| {
-                    Ok::<_, Mp4FormatError>(DescriptorTag::from(b))
+                    let tag = DescriptorTag::from(b);
+                    if tag == DescriptorTag::DecSpecificInfo && decoder_specific_info.is_some() {
+                        return Err(Mp4FormatError::InvalidDescriptor {
+                            tag: b,
+                            reason: "duplicate DecoderSpecificInfo".into(),
+                        });
+                    }
+                    Ok::<_, Mp4FormatError>(tag)
                 })?;
                 if let Some(lbl) = sub_tag.inspect_label() {
                     sc.label_scope(|| lbl);
@@ -321,7 +365,7 @@ impl WireInspect for DecoderConfigDescriptor {
                         reason: format!("truncated sub-descriptor (need {sub_len})"),
                     });
                 }
-                if sub_tag == DescriptorTag::DecSpecificInfo && decoder_specific_info.is_none() {
+                if sub_tag == DescriptorTag::DecSpecificInfo {
                     decoder_specific_info = Some(sc.bytes(f.decoder_specific_info, sub_len)?);
                 } else {
                     sc.advance(f.unknown_sub_descriptor, sub_len)?;
@@ -396,7 +440,7 @@ impl DecoderConfigDescriptor {
 )]
 #[wire_transient(
     unknown_sub_descriptor,
-    doc = "Skipped bytes of an unrecognized child descriptor, a duplicate `DecoderConfigDescriptor`, or trailing bytes after `sl_config_predefined`."
+    doc = "Unrecognized child descriptor or remaining SL configuration bytes."
 )]
 pub struct EsDescriptor {
     /// Elementary stream identifier within the presentation (typically 0 in MP4 `esds`).
@@ -478,7 +522,14 @@ impl WireInspect for EsDescriptor {
         while c.has_remaining() {
             c.scope_indexed(f.sub_descriptor, sub_idx, |sc| {
                 let sub_tag = sc.try_map_u8(f.sub_tag, |b| {
-                    Ok::<_, Mp4FormatError>(DescriptorTag::from(b))
+                    let tag = DescriptorTag::from(b);
+                    if tag == DescriptorTag::DecoderConfigDescr && decoder_config.is_some() {
+                        return Err(Mp4FormatError::InvalidDescriptor {
+                            tag: b,
+                            reason: "duplicate DecoderConfigDescriptor".into(),
+                        });
+                    }
+                    Ok::<_, Mp4FormatError>(tag)
                 })?;
                 if let Some(lbl) = sub_tag.inspect_label() {
                     sc.label_scope(|| lbl);
@@ -492,7 +543,7 @@ impl WireInspect for EsDescriptor {
                     });
                 }
                 match sub_tag {
-                    DescriptorTag::DecoderConfigDescr if decoder_config.is_none() => {
+                    DescriptorTag::DecoderConfigDescr => {
                         let parsed = sc.sub_bytes(f.decoder_config, sub_len, |sub| {
                             let cfg = DecoderConfigDescriptor::decode_wire(sub)?;
                             finish_exact_sub(sub)?;

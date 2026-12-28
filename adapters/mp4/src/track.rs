@@ -318,6 +318,7 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
             })
         }
         SampleEntry::QuickTimeVideo { .. }
+        | SampleEntry::Mp4v { .. }
         | SampleEntry::Vvc { .. }
         | SampleEntry::Av2 { .. }
         | SampleEntry::Eac3 { .. }

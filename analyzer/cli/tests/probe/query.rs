@@ -255,6 +255,20 @@ fn units_report_only_the_source_bytes_of_a_split_ogg_packet() {
 }
 
 #[test]
+fn verbose_mp4_info_keeps_sample_entry_separate_from_the_es_object_type() {
+    let path = "../decode/tests/audio.mp4";
+    let verbose = report(&["info", path, "--verbose"]);
+    let tracks = &verbose["data"]["tracks"];
+    assert_eq!(tracks[0]["codec"], "mp3");
+    assert_eq!(tracks[0]["sample_entry"], "mp4a");
+    assert_eq!(tracks[0]["esds_object_type_indication"], 0x6b);
+    assert_eq!(tracks[1]["sample_entry"], "ac-3");
+    assert!(tracks[1].get("esds_object_type_indication").is_none());
+    let plain = report(&["info", path]);
+    assert!(plain["data"]["tracks"][0].get("sample_entry").is_none());
+}
+
+#[test]
 fn info_exposes_opaque_ogg_packets_and_their_logical_stream() {
     // One logical stream, one page (BOS and EOS), one Vorbis signature.
     let raw = [

@@ -670,3 +670,108 @@ fn inventory_preserves_two_supported_audio_tracks_and_fragmented_init_only() {
         );
     }
 }
+
+#[test]
+fn mp4v_requires_both_a_visual_stream_and_video_handler_and_never_implies_demux() {
+    use mp4_formats::descriptors::ObjectTypeIndication as Oti;
+    for (handler, stream, oti, expected) in [
+        (
+            HandlerType::Video,
+            StreamType::VisualStream,
+            Oti::Mpeg2Visual422,
+            Some(Mp4TrackCodec::Mpeg2Video),
+        ),
+        (
+            HandlerType::Video,
+            StreamType::VisualStream,
+            Oti::Mpeg4Visual,
+            Some(Mp4TrackCodec::Mpeg4Visual),
+        ),
+        (
+            HandlerType::Video,
+            StreamType::AudioStream,
+            Oti::Mpeg4Visual,
+            None,
+        ),
+        (
+            HandlerType::Audio,
+            StreamType::VisualStream,
+            Oti::Mpeg2VisualMain,
+            None,
+        ),
+        (
+            HandlerType::Video,
+            StreamType::VisualStream,
+            Oti::Mpeg1Visual,
+            None,
+        ),
+        (
+            HandlerType::Video,
+            StreamType::VisualStream,
+            Oti::Other(0xe0),
+            None,
+        ),
+        (
+            HandlerType::Video,
+            StreamType::VisualStream,
+            Oti::Mpeg4Audio,
+            None,
+        ),
+    ] {
+        let SampleEntry::Mp4a { mut esds, .. } = mpeg_audio_entry(oti) else {
+            unreachable!()
+        };
+        esds.es_descriptor
+            .decoder_config
+            .as_mut()
+            .unwrap()
+            .stream_type = stream;
+        let entry = SampleEntry::Mp4v {
+            visual: VisualSampleEntryHeader::new(160, 96),
+            esds,
+            pasp: None,
+            btrt: None,
+            visual_ext: Default::default(),
+        };
+        let movie = MovieBox {
+            mvhd: MovieHeaderBox {
+                next_track_id: 2,
+                ..Default::default()
+            },
+            tracks: vec![make_track(
+                TrackHeaderBox::default_video(1, 640, 360, 40),
+                handler,
+                "handler",
+                *b"und",
+                1000,
+                40,
+                single_chunk_stbl(entry, vec![4], 40, 0),
+            )],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        };
+        let tracks = inventory_moov_tracks(&movie);
+        let t = &tracks[0];
+        if let Some(expected) = expected {
+            assert_eq!(t.codec, expected);
+        } else {
+            assert!(matches!(t.codec, Mp4TrackCodec::Unknown(_)));
+        }
+        assert_eq!(t.esds_object_type_indication, Some(u8::from(oti)));
+        assert_eq!(t.sample_entry_fourcc, Some(*b"mp4v"));
+        assert_eq!((t.width, t.height), (Some(160), Some(96)));
+        assert!(
+            t.capabilities.discovered
+                && !t.capabilities.syntax_inspectable
+                && !t.capabilities.demux_supported
+        );
+        assert!(matches!(
+            t.capabilities.reason,
+            Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry {
+                fourcc: FourCC::MP4V
+            })
+        ));
+    }
+}

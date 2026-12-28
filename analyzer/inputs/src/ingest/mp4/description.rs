@@ -12,6 +12,7 @@ use codec_common::video::VideoCodecCommon;
 use mp4_adapter::{errors::Mp4AdapterError, inventory::Mp4TrackCodec, track::DecodedTrackConfig};
 use mp4_formats::{
     boxes::{ColourType, HandlerType, SampleEntry, moov::DescriptionExtent},
+    descriptors::{ObjectTypeIndication, StreamType},
     fourcc::FourCC,
 };
 
@@ -26,12 +27,21 @@ pub enum Mp4DescriptionStatus {
     Invalid,
 }
 
+/// The two independent codes from this slot's DecoderConfigDescriptor.
+/// The optional decoder-specific payload remains a range in the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mp4EsDeclaration {
+    pub object_type: ObjectTypeIndication,
+    pub stream_type: StreamType,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mp4Description {
     pub index: u32,
     pub format: [u8; 4],
     pub range: Range<usize>,
     pub record: Option<Range<usize>>,
+    pub es: Option<Mp4EsDeclaration>,
     pub status: Mp4DescriptionStatus,
     pub color: Option<VideoColor>,
     pub codec: CodecKind,
@@ -100,6 +110,8 @@ pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> Cod
         Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
         Mp4TrackCodec::Ac3 => super::audio_codec(AudioCodecCommon::AC3),
         Mp4TrackCodec::Eac3 => codecs::EAC3,
+        Mp4TrackCodec::Mpeg2Video => codecs::MPEG2_VIDEO,
+        Mp4TrackCodec::Mpeg4Visual => codecs::MPEG4_VISUAL,
         Mp4TrackCodec::Mjpeg => codecs::MJPEG,
         Mp4TrackCodec::ProRes => codecs::PRORES,
         Mp4TrackCodec::Encrypted { original_format } => {
@@ -224,6 +236,9 @@ pub(super) fn classify(
     use Mp4DescriptionStatus as Status;
     let codec = match (entry, decoded) {
         (Some(SampleEntry::Eac3 { .. }), _) => codecs::EAC3,
+        (Some(SampleEntry::Mp4v { esds, .. }), _) => {
+            map_inventory_codec(&Mp4TrackCodec::declared_mp4v(handler, esds), video)
+        }
         (Some(SampleEntry::QuickTimeVideo { kind, .. }), _) => {
             map_inventory_codec(&(*kind).into(), video)
         }
@@ -240,7 +255,9 @@ pub(super) fn classify(
         _ if matches!(failure, Some(Mp4AdapterError::NonLocalData { .. })) => Status::NonLocal,
         _ if extent.error.is_some() => Status::Invalid,
         Some(SampleEntry::Encrypted { .. }) => Status::Encrypted,
-        Some(SampleEntry::Unknown { .. } | SampleEntry::Vvc { .. }) => Status::Unsupported,
+        Some(SampleEntry::Unknown { .. } | SampleEntry::Mp4v { .. } | SampleEntry::Vvc { .. }) => {
+            Status::Unsupported
+        }
         // File-only decoders also need every essential transformation.
         _ if matches!(
             failure,
@@ -297,6 +314,7 @@ pub(super) fn classify(
 pub(super) fn color(entry: &SampleEntry) -> Option<VideoColor> {
     let extensions = match entry {
         SampleEntry::QuickTimeVideo { visual_ext, .. }
+        | SampleEntry::Mp4v { visual_ext, .. }
         | SampleEntry::Avc { visual_ext, .. }
         | SampleEntry::Hevc { visual_ext, .. }
         | SampleEntry::Vvc { visual_ext, .. }

@@ -13,6 +13,13 @@ pub const VVC_CODEC_ID: &str = "V_MPEGI/ISO/VVC";
 /// draft-ietf-cellar-codec-22 §3.3.8. JPEG pictures require no CodecPrivate.
 pub const MJPEG_CODEC_ID: &str = "V_MJPEG";
 
+/// draft-ietf-cellar-codec-22 §3.3.12.
+pub const MPEG2_VIDEO_CODEC_ID: &str = "V_MPEG2";
+/// draft-ietf-cellar-codec-22 §§3.3.14–16. AVC has a separate mapping.
+pub const MPEG4_VISUAL_AP_CODEC_ID: &str = "V_MPEG4/ISO/AP";
+pub const MPEG4_VISUAL_ASP_CODEC_ID: &str = "V_MPEG4/ISO/ASP";
+pub const MPEG4_VISUAL_SP_CODEC_ID: &str = "V_MPEG4/ISO/SP";
+
 const TRACK_NUMBER: u32 = 0xd7;
 const TRACK_UID: u32 = 0x73c5;
 const TRACK_TYPE: u32 = 0x83;

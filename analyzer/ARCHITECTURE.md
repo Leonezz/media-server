@@ -213,6 +213,10 @@ flowchart TD
    Inspection and playback gather only that packet's original byte ranges,
    even when other streams occupy intervening pages.
    MP4 and Matroska preserve Motion JPEG, ProRes and E-AC-3 as file track descriptions.
+   For MPEG-2 Video and MPEG-4 Visual, MP4 resolves the selected `mp4v` slot's
+   handler, stream class and object type through the adapter. Matroska uses
+   its exact CodecID. The declaration preserves sample boundaries and any
+   initialization range independently of picture syntax and decoder support.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.

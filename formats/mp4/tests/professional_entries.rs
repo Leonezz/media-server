@@ -393,3 +393,176 @@ fn quicktime_alias_entries_are_local_only_for_an_explicit_empty_self_reference()
     assert!(DataReferenceBox::decode_exact(short.clone()).is_err());
     assert!(DataReferenceBox::inspect_bytes(short).parsed.is_err());
 }
+
+// The outer description and descriptor lengths are independent of the
+// production writer. The ES, DecoderConfig and SL sizes use four bytes,
+// as in an FFmpeg mp4v entry. 94 is the first child after the visual header.
+fn mp4v(children: &[u8]) -> Vec<u8> {
+    let mut v = visual(b"mp4v");
+    v.truncate(94);
+    v[24..40].fill(0);
+    v[91] = 24;
+    v.extend(children);
+    let size = u32::try_from(v.len() - 8).unwrap();
+    v[8..12].copy_from_slice(&size.to_be_bytes());
+    v
+}
+
+fn visual_esds(oti: u8, specific: &[u8]) -> Vec<u8> {
+    let extra = u8::try_from(specific.len()).unwrap();
+    let mut es = vec![0, 0, 0, 44 + extra, b'e', b's', b'd', b's', 0, 0, 0, 0];
+    es.extend([
+        3,
+        128,
+        128,
+        128,
+        27 + extra,
+        0,
+        1,
+        0,
+        4,
+        128,
+        128,
+        128,
+        13 + extra,
+    ]);
+    es.extend([oti, 0x11, 0, 0, 0, 0, 3, 0x96, 0x60, 0, 3, 0x96, 0x60]);
+    es.extend(specific);
+    es.extend([6, 128, 128, 128, 1, 2]);
+    es
+}
+
+#[test]
+fn mp4v_binds_the_actual_es_descriptor_without_assuming_an_in_band_header() {
+    use mp4_formats::descriptors::{ObjectTypeIndication as Oti, StreamType};
+    let path = "entries[0].box_payload.child_box[0].box_payload.esds.es_descriptor.sub_descriptor[0].decoder_config";
+    assert_eq!(BoxType::from_fourcc(FourCC::MP4V), BoxType::Mp4v);
+    for (code, oti) in [
+        (0x20, Oti::Mpeg4Visual),
+        (0x60, Oti::Mpeg2VisualSimple),
+        (0x61, Oti::Mpeg2VisualMain),
+        (0x62, Oti::Mpeg2VisualSnrScalable),
+        (0x63, Oti::Mpeg2VisualSpatiallyScalable),
+        (0x64, Oti::Mpeg2VisualHigh),
+        (0x65, Oti::Mpeg2Visual422),
+        (0x6a, Oti::Mpeg1Visual),
+        (0xe7, Oti::Other(0xe7)),
+    ] {
+        let dsi = [5, 128, 128, 128, 5, 0, 0, 1, 0xb0, 0xf1];
+        let data = if code == 0x20 { &dsi[..] } else { &[] };
+        let v = Bytes::from(mp4v(&visual_esds(code, data)));
+        let r = SampleDescriptionBox::inspect_bytes(v.clone());
+        let parsed = r.parsed.unwrap();
+        assert_eq!(
+            parsed,
+            SampleDescriptionBox::decode_exact(v.clone()).unwrap()
+        );
+        let entry = &parsed.entries[0];
+        assert_eq!(entry.format(), FourCC::MP4V);
+        assert_eq!(entry.data_reference_index(), 1);
+        let dc = entry.es_decoder_config().unwrap();
+        assert_eq!(dc.object_type_indication, oti);
+        assert_eq!(u8::from(oti), code);
+        assert_eq!(oti.is_mpeg2_visual(), (0x60..=0x65).contains(&code));
+        assert_eq!(dc.stream_type, StreamType::VisualStream);
+        assert_eq!(entry.decoder_record().map(Bytes::as_ref), data.get(5..));
+        coverage(&r.tree, v.len());
+        field(
+            &r.tree,
+            &format!("{path}.object_type_indication"),
+            119,
+            1,
+            SyntaxValue::UInt(code.into()),
+        );
+        let stream = r
+            .tree
+            .find_by_path(&format!("{path}.stream_flags.stream_type"))
+            .unwrap();
+        assert_eq!(stream.span.start, BitPos::new(120, 0));
+        assert_eq!(stream.span.end, BitPos::new(120, 6));
+        assert_eq!(
+            r.tree.node_at_bit(BitPos::new(120, 5)),
+            BitHit::Node(stream.id)
+        );
+        if !data.is_empty() {
+            let d = r
+                .tree
+                .find_by_path(&format!("{path}.sub_descriptor[0].decoder_specific_info"))
+                .unwrap();
+            assert_eq!(d.span.byte_range(), 137..142);
+            assert_eq!(&v[d.span.byte_range()], &dsi[5..]);
+            assert_eq!(r.tree.node_at_bit(BitPos::new(141, 7)), BitHit::Node(d.id));
+        }
+        let encoded = parsed.encode_to_bytes().unwrap();
+        assert_eq!(SampleDescriptionBox::decode_exact(encoded).unwrap(), parsed);
+    }
+}
+
+#[test]
+fn mp4v_does_not_borrow_or_replace_missing_truncated_or_duplicate_records() {
+    use std::collections::VecDeque;
+    let es = visual_esds(0x20, &[5, 2, 0x12, 0x34]);
+    let raw = Bytes::from(mp4v(&es));
+    let parsed = SampleDescriptionBox::decode_exact(raw.clone()).unwrap();
+    for end in 0..raw.len() {
+        let cut = raw.slice(..end);
+        let a = SampleDescriptionBox::decode_exact(cut.clone()).unwrap_err();
+        let r = SampleDescriptionBox::inspect_bytes(cut);
+        assert_eq!(
+            std::mem::discriminant(&a),
+            std::mem::discriminant(&r.parsed.unwrap_err())
+        );
+        assert!(!r.tree.diagnostics.is_empty(), "{end}");
+        if end != 0 {
+            let mut buf = VecDeque::with_capacity(raw.len() + 1);
+            let lead = buf.capacity() - end;
+            buf.resize(lead, 0);
+            buf.extend(&raw[..end]);
+            buf.drain(..lead);
+            buf.extend(&raw[end..]);
+            assert_eq!(buf.as_slices().0.len(), end);
+            assert_eq!(SampleDescriptionBox::decode_exact(buf).unwrap(), parsed);
+        }
+    }
+    let mut trailing = raw.to_vec();
+    trailing.push(0);
+    assert!(SampleDescriptionBox::decode_exact(&trailing[..]).is_err());
+    assert!(
+        SampleDescriptionBox::inspect_slice(&trailing)
+            .parsed
+            .is_err()
+    );
+    let mut inner = es.clone();
+    inner[3] += 1;
+    inner.push(0);
+    let mut wrong = es.clone();
+    wrong[24] += 12; // The decoder descriptor cannot extend into another box.
+    let mut two = es.clone();
+    two[3] += 18;
+    two[16] += 18;
+    two.splice(42..42, es[20..38].iter().copied());
+    two[42 + 4] = 13;
+    for (children, bad_tag) in [
+        (vec![], None),
+        ([es.as_slice(), &es].concat(), None),
+        (inner, None),
+        (wrong, None),
+        (two, Some(94 + 42)),
+        (visual_esds(0x20, &[5, 2, 0, 0, 5, 1, 0]), Some(94 + 42)),
+    ] {
+        let v = Bytes::from(mp4v(&children));
+        let err = SampleDescriptionBox::decode_exact(v.clone()).unwrap_err();
+        let r = SampleDescriptionBox::inspect_bytes(v);
+        assert_eq!(
+            std::mem::discriminant(&err),
+            std::mem::discriminant(&r.parsed.unwrap_err())
+        );
+        assert!(!r.tree.diagnostics.is_empty());
+        if let Some(at) = bad_tag {
+            assert!(matches!(err, Mp4FormatError::InvalidDescriptor { .. }));
+            let d = &r.tree.diagnostics[0];
+            assert_eq!(d.span.byte_range(), at..at + 1);
+            assert_eq!(r.tree.get(d.node_id).unwrap().name(), "sub_tag");
+        }
+    }
+}

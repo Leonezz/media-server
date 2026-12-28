@@ -28,6 +28,10 @@ pub const AV2_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Av2"
 pub const AV2: CodecKind = CodecKind::known(AV2_ID, "AV2");
 pub const VP9_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Vp9");
 pub const VP9: CodecKind = CodecKind::known(VP9_ID, "VP9");
+pub const MPEG2_VIDEO_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Mpeg2Video");
+pub const MPEG2_VIDEO: CodecKind = CodecKind::known(MPEG2_VIDEO_ID, "MPEG-2 Video");
+pub const MPEG4_VISUAL_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Mpeg4Visual");
+pub const MPEG4_VISUAL: CodecKind = CodecKind::known(MPEG4_VISUAL_ID, "MPEG-4 Visual");
 pub const MJPEG_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Mjpeg");
 pub const MJPEG: CodecKind = CodecKind::known(MJPEG_ID, "Motion JPEG");
 pub const PRORES_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("ProRes");
@@ -192,6 +196,8 @@ mod tests {
             (AVC, "H264"),
             (HEVC, "Hevc"),
             (AV1, "Av1"),
+            (MPEG2_VIDEO, "Mpeg2Video"),
+            (MPEG4_VISUAL, "Mpeg4Visual"),
             (MJPEG, "Mjpeg"),
             (PRORES, "ProRes"),
             (VP8, "Vp8"),

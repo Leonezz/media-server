@@ -8,7 +8,7 @@ use mp4_formats::{
         HandlerType, MovieBox, QuickTimeVideoKind, SampleEntry, SampleGroupDescriptionBox,
         TrackBox, TrackFragmentBox, TrackHeaderFlags, VisualSampleEntryHeader,
     },
-    descriptors::ObjectTypeIndication,
+    descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::BoxHeader,
@@ -63,9 +63,12 @@ impl Mp4TrackFlags {
     }
 }
 
-/// Identified codec or sample entry classification without falsely inferring AAC from `mp4a`.
+/// Codec declared by the sample description. A generic entry such as
+/// `mp4a` or `mp4v` is not a codec identifier on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Mp4TrackCodec {
+    Mpeg2Video,
+    Mpeg4Visual,
     Mjpeg,
     ProRes,
     H264,
@@ -85,6 +88,27 @@ pub enum Mp4TrackCodec {
         original_format: FourCC,
     },
     Unknown(String),
+}
+
+impl Mp4TrackCodec {
+    /// Resolve an mp4v declaration for one stsd slot. A matching handler,
+    /// visual stream class and assigned OTI establish the declared family,
+    /// independently of sample parsing and transport support.
+    pub fn declared_mp4v(handler: Option<HandlerType>, esds: &EsdsBox) -> Self {
+        let Some(dc) = esds.es_descriptor.decoder_config.as_ref() else {
+            return Self::Unknown(FourCC::MP4V.to_string());
+        };
+        let oti = dc.object_type_indication;
+        if handler == Some(HandlerType::Video) && dc.stream_type == StreamType::VisualStream {
+            if oti.is_mpeg2_visual() {
+                return Self::Mpeg2Video;
+            }
+            if oti == ObjectTypeIndication::Mpeg4Visual {
+                return Self::Mpeg4Visual;
+            }
+        }
+        Self::Unknown(format!("{} (OTI 0x{:02X})", FourCC::MP4V, u8::from(oti)))
+    }
 }
 
 impl From<QuickTimeVideoKind> for Mp4TrackCodec {
@@ -400,11 +424,13 @@ fn inventory_single_track(
 
     let primary = primary_sample_entry(moov, trak);
     let sample_entry_fourcc = primary.map(|entry| *entry.format().as_bytes());
-    let esds_object_type_indication = primary.and_then(extract_esds_oti);
+    let esds_object_type_indication = primary
+        .and_then(SampleEntry::es_decoder_config)
+        .map(|dc| u8::from(dc.object_type_indication));
     let primary_decoded = primary.map(decode_sample_entry);
     let codec = primary.map_or_else(
         || Mp4TrackCodec::Unknown("Unknown".to_owned()),
-        |entry| classify_sample_entry_codec(entry, primary_decoded.as_ref()),
+        |entry| classify_sample_entry_codec(entry, handler, primary_decoded.as_ref()),
     );
 
     let encrypted_entry = stbl
@@ -472,9 +498,11 @@ fn inventory_single_track(
         capabilities: Mp4TrackCapabilities {
             discovered: true,
             indexed: false,
-            // A registered VVC entry identifies the track, but the opaque
-            // configuration does not establish length-prefixed NAL boundaries.
-            syntax_inspectable: !matches!(primary, Some(SampleEntry::Vvc { .. })),
+            // Track identification alone does not supply a sample grammar.
+            syntax_inspectable: !matches!(
+                primary,
+                Some(SampleEntry::Vvc { .. } | SampleEntry::Mp4v { .. })
+            ),
             demux_supported,
             reason,
         },
@@ -510,22 +538,13 @@ fn is_encrypted_entry(entry: &SampleEntry) -> bool {
         )
 }
 
-fn extract_esds_oti(entry: &SampleEntry) -> Option<u8> {
-    match entry {
-        SampleEntry::Mp4a { esds, .. } => esds
-            .es_descriptor
-            .decoder_config
-            .as_ref()
-            .map(|dc| u8::from(dc.object_type_indication)),
-        _ => None,
-    }
-}
-
 fn classify_sample_entry_codec(
     entry: &SampleEntry,
+    handler: HandlerType,
     decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
 ) -> Mp4TrackCodec {
     match entry {
+        SampleEntry::Mp4v { esds, .. } => Mp4TrackCodec::declared_mp4v(Some(handler), esds),
         SampleEntry::QuickTimeVideo { kind, .. } => (*kind).into(),
         SampleEntry::Eac3 { .. } => Mp4TrackCodec::Eac3,
         SampleEntry::Avc { .. } => Mp4TrackCodec::H264,
@@ -614,6 +633,7 @@ fn declared_track_duration_ticks(trak: &TrackBox, sample_count: u32) -> Option<u
 fn visual_header(entry: &SampleEntry) -> Option<&VisualSampleEntryHeader> {
     match entry {
         SampleEntry::QuickTimeVideo { visual, .. }
+        | SampleEntry::Mp4v { visual, .. }
         | SampleEntry::Avc { visual, .. }
         | SampleEntry::Hevc { visual, .. }
         | SampleEntry::Vvc { visual, .. }
@@ -721,6 +741,7 @@ fn reason_for_entry_error(
             }
         }
         SampleEntry::QuickTimeVideo { .. }
+        | SampleEntry::Mp4v { .. }
         | SampleEntry::Eac3 { .. }
         | SampleEntry::Vvc { .. }
         | SampleEntry::Av2 { .. }
