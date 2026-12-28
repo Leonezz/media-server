@@ -182,7 +182,11 @@ fn mixed_caps_require_a_proven_frame_and_never_admit_a_single_or_repeated_field(
         )
     };
     let frame = FrameScan::AvcFrameInFieldSequence;
-    for flags in [Flags::empty(), Flags::INTERLACED] {
+    for flags in [
+        Flags::empty(),
+        Flags::INTERLACED,
+        Flags::INTERLACED | Flags::TFF,
+    ] {
         assert!(check(frame, Mode::Mixed, flags).is_ok());
         assert!(matches!(
             check(FrameScan::Progressive, Mode::Mixed, flags),
@@ -192,6 +196,9 @@ fn mixed_caps_require_a_proven_frame_and_never_admit_a_single_or_repeated_field(
     assert!(check(frame, Mode::Progressive, Flags::empty()).is_ok());
     for (mode, flags) in [
         (Mode::Progressive, Flags::INTERLACED),
+        (Mode::Progressive, Flags::INTERLACED | Flags::TFF),
+        (Mode::Progressive, Flags::ONEFIELD),
+        (Mode::Progressive, Flags::RFF),
         (Mode::Interleaved, Flags::INTERLACED),
         (Mode::Fields, Flags::empty()),
         (Mode::Mixed, Flags::INTERLACED | Flags::ONEFIELD),
@@ -199,7 +206,9 @@ fn mixed_caps_require_a_proven_frame_and_never_admit_a_single_or_repeated_field(
             Mode::Mixed,
             Flags::INTERLACED | Flags::TFF | Flags::ONEFIELD,
         ),
+        (Mode::Mixed, Flags::ONEFIELD),
         (Mode::Mixed, Flags::RFF),
+        (Mode::Mixed, Flags::INTERLACED | Flags::RFF),
     ] {
         assert!(
             matches!(check(frame, mode, flags), Err(Failure::Layout)),

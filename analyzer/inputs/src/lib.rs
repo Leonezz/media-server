@@ -764,6 +764,7 @@ mod tests {
             assert_eq!(
                 picture.details,
                 PictureDetails::FrameNumber {
+                    pps_id: 0,
                     frame_num: 0,
                     prediction_poc: 0,
                 }

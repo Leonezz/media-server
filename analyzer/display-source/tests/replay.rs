@@ -629,6 +629,30 @@ fn the_portable_420_description_uses_the_bound_parameter_bytes() {
     assert!(Request::new(&vp9, FrameId(1)).unwrap().h26x_420().is_none());
 }
 
+fn matroska_avc<'a>(
+    avcc: &[u8],
+    [width, height]: [u8; 2],
+    slices: impl IntoIterator<Item = (u8, u8, &'a [u8])>,
+) -> analyzer_core::AnalysisSession {
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
+    entry.extend(element(&[0x86], b"V_MPEG4/ISO/AVC"));
+    entry.extend(element(&[0x63, 0xa2], avcc));
+    entry.extend(element(&[0xe0], &[0xb0, 0x81, width, 0xba, 0x81, height]));
+    let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
+    bytes.extend(element(
+        &[0x16, 0x54, 0xae, 0x6b],
+        &element(&[0xae], &entry),
+    ));
+    bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x80");
+    for (pts, flags, nal) in slices {
+        let mut block = vec![0x81, 0, pts, flags];
+        block.extend((nal.len() as u32).to_be_bytes());
+        block.extend_from_slice(nal);
+        bytes.extend(element(&[0xa3], &block));
+    }
+    Inputs::from_bytes("slices.mkv", bytes.into(), None).unwrap()
+}
+
 #[test]
 fn an_avc_sample_marked_as_a_key_still_needs_its_earlier_references() {
     use analyzer_core::presentation::Restart;
@@ -644,27 +668,15 @@ fn an_avc_sample_marked_as_a_key_still_needs_its_earlier_references() {
         &raw[29..34],
     ]
     .concat();
-    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
-    entry.extend(element(&[0x86], b"V_MPEG4/ISO/AVC"));
-    entry.extend(element(&[0x63, 0xa2], &avcc));
-    entry.extend(element(&[0xe0], b"\xb0\x81\x3e\xba\x81\x2e"));
-    let mut bytes = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff".to_vec();
-    bytes.extend(element(
-        &[0x16, 0x54, 0xae, 0x6b],
-        &element(&[0xae], &entry),
-    ));
-    bytes.extend(b"\x1f\x43\xb6\x75\xff\xe7\x80");
-    for (pts, flags, nal) in [
-        (0, 0x80, &raw[37..62]),
-        (80, 0x80, &raw[66..88]),
-        (40, 0, &raw[92..]),
-    ] {
-        let mut block = vec![0x81, 0, pts, flags];
-        block.extend((nal.len() as u32).to_be_bytes());
-        block.extend_from_slice(nal);
-        bytes.extend(element(&[0xa3], &block));
-    }
-    let session = Inputs::from_bytes("flags.mkv", bytes.into(), None).unwrap();
+    let session = matroska_avc(
+        &avcc,
+        [62, 46],
+        [
+            (0, 0x80, &raw[37..62]),
+            (80, 0x80, &raw[66..88]),
+            (40, 0, &raw[92..]),
+        ],
+    );
     let [idr, p, b] = [1, 2, 3].map(FrameId);
     let picture = session.picture_references(p).unwrap();
     assert_eq!(picture.missing_slot_count(), 0);
@@ -1344,5 +1356,72 @@ fn avc_frame_pictures_remain_eligible_in_a_field_capable_sequence() {
         assert_eq!(shape.scan, FrameScan::AvcFrameInFieldSequence);
         let replay = request.plan(None, &mut || false).unwrap();
         assert_eq!(replay.samples.last().unwrap().id, frame.id);
+    }
+}
+
+#[test]
+fn avc_prefetch_keeps_whole_frames_and_stops_before_independent_fields_or_mbaff() {
+    use analyzer_inputs::DecoderParameters;
+    use wire_codec::WireEncode;
+
+    // Both JM vectors have one slice per coded picture. Preserve each field
+    // as a separate SimpleBlock with its own timestamp.
+    let wrap = |raw: &'static [u8], size| {
+        let stream = Inputs::from_bytes("source.h264", raw.into(), None).unwrap();
+        let pictures = stream
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+        let first = pictures.clone().next().unwrap().id;
+        let config = stream
+            .avc_decoder_parameters(first)
+            .unwrap()
+            .decoder_record(None)
+            .unwrap()
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        let slices = pictures
+            .flat_map(|f| &f.sub_units)
+            .enumerate()
+            .map(|(i, &unit)| {
+                let range = stream.sub_unit(unit).unwrap().byte_range.clone();
+                ((i * 20) as u8, if i == 0 { 0x80 } else { 0 }, &raw[range])
+            });
+        matroska_avc(&config, size, slices)
+    };
+    let mixed = wrap(
+        include_bytes!("../../../codec/h264/tests/fixtures/paff-mixed-cavlc.264"),
+        [64, 64],
+    );
+    let first = Request::new(&mixed, FrameId(1)).unwrap();
+    let ids: Vec<_> = first
+        .batch(8, &mut || false)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id.0)
+        .collect();
+    assert_eq!(ids, [1, 2, 3]);
+    assert!(mixed.picture_references(FrameId(4)).unwrap().field_pair());
+    assert!(
+        Request::new(&mixed, FrameId(4))
+            .unwrap()
+            .plan(None, &mut || false)
+            .is_none()
+    );
+    assert!(Request::new(&mixed, FrameId(5)).is_none());
+
+    let mbaff = wrap(
+        include_bytes!("../../../codec/h264/tests/fixtures/mbaff-skip-cabac.264"),
+        [48, 64],
+    );
+    for request in [
+        Request::new(&mbaff, FrameId(1)),
+        Request::for_active_parameters(&mbaff, FrameId(1)),
+    ] {
+        let request = request.unwrap();
+        assert!(request.h26x_420().is_none());
+        assert!(request.plan(None, &mut || false).is_none());
+        assert!(request.batch(8, &mut || false).is_none());
     }
 }

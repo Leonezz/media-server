@@ -346,6 +346,7 @@ impl Tracker {
                         }),
                     ),
                     details: PictureDetails::FrameNumber {
+                        pps_id: picture.pps_id,
                         frame_num: picture.frame_num,
                         prediction_poc: picture.prediction_poc,
                     },
@@ -778,6 +779,7 @@ mod tests {
         assert_eq!(
             picture.details,
             PictureDetails::FrameNumber {
+                pps_id: 0,
                 frame_num: 1,
                 prediction_poc: 6,
             }
