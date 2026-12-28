@@ -1020,10 +1020,10 @@ mod tests {
                         chunk_number: None,
                         bytes: source.slice_bytes(media.clone()).unwrap(),
                         data_range: 0..media.len(),
-                        media: Some(analyzer_core::WireMediaMapping {
+                        media: vec![analyzer_core::WireMediaMapping {
                             wire_start: 0,
                             source: media,
-                        }),
+                        }],
                     }),
                 });
             }

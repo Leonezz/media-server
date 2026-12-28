@@ -1,6 +1,6 @@
 //! Probing a candidate never consumes or truncates either active queue.
 //! Only a complete, playable set of candidate tracks can replace them.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
     HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MediaPlaylist,
@@ -231,6 +231,7 @@ impl HlsPullEngine {
         role: HlsTrackRole,
         fetched_url: &Url,
         media: &MediaPlaylist,
+        started: Option<Instant>,
     ) -> HlsClientResult<()> {
         let mut pending = self.pending_variant.take().expect("active probe");
         let change_audio = self.changes_audio(pending.audio.as_ref());
@@ -272,6 +273,7 @@ impl HlsPullEngine {
                     pending.audio.is_some(),
                     fetched_url,
                     media,
+                    started,
                 )?;
                 if track.reloaded_for_skip
                     || (self.require_complete
@@ -350,6 +352,7 @@ impl HlsPullEngine {
                     pending.audio.is_some(),
                     fetched_url,
                     media,
+                    started,
                 )?;
                 if track.reloaded_for_skip
                     || (self.require_complete

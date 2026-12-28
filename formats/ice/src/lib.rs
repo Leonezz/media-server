@@ -1,8 +1,10 @@
-//! Shared WebRTC ICE mode, ICE server configuration, and RFC 8288 / RFC 9725 `Link` header codecs.
+//! Shared WebRTC ICE mode, ICE server configuration and WHIP/WHEP HTTP fields.
 
+mod conditions;
 mod endpoint;
 mod links;
 
+pub use conditions::{IceEntityTag, IceIfMatch};
 pub use links::{IceLinkHeader, Link, LinkParameter};
 use std::str::FromStr;
 use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireCodecError, WireSchema};

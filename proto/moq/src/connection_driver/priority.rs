@@ -269,6 +269,70 @@ mod tests {
     }
 
     #[test]
+    fn group_priority_keeps_ascending_audio_in_order_above_video_and_below_catalog() {
+        use MoqStandardTrackKind::{Audio, Catalog, Video};
+        let mut schedule = StreamSchedule::default();
+        // Track precedence comes from the accepted priorities, not a fixed
+        // transport class for the codec or the track name.
+        let mut open = |track, alias, group, index, subscriber| {
+            schedule
+                .open(
+                    stream(index),
+                    &OutboundUniContext::Subgroup {
+                        key: OutboundSubgroupKey {
+                            track_alias: TrackAlias(alias),
+                            ..key(group, 0)
+                        },
+                        source: SubgroupSource::Media(track),
+                        priority: StreamPriority {
+                            subscriber: SubscriberPriority(subscriber),
+                            order: GroupOrder::Ascending,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .0
+        };
+        let catalog = open(Catalog, 1, 0, 0, 0);
+        let early = open(Audio, 2, 1, 1, 1);
+        let late = open(Audio, 2, 2, 2, 1);
+        let video = open(Video, 3, 0, 3, 3);
+        let (fetch, _) = schedule.open(
+            stream(4),
+            &OutboundUniContext::Fetch {
+                request_id: RequestId(0),
+                priority: StreamPriority {
+                    subscriber: SubscriberPriority(2),
+                    ..Default::default()
+                },
+                fill: None,
+            },
+        );
+        assert!(placement(&OutboundUniContext::Control).0 > catalog);
+        assert!(catalog > early && early > late && late > fetch && fetch > video);
+    }
+
+    #[test]
+    fn live_group_priority_rolls_over_a_long_stream_using_only_the_active_window() {
+        let mut schedule = StreamSchedule::default();
+        let mut rebalances = 0;
+        for group in 0..4 * BAND as u64 {
+            let (_, adjusted) =
+                schedule.open_live(stream(group), key(group, 0), Default::default());
+            rebalances += usize::from(!adjusted.is_empty());
+            let first = group.saturating_sub(7);
+            let ranks = (first..=group).map(|n| schedule.active[&stream(n)].rank);
+            assert!(ranks.clone().all(|n| n.abs() < BAND / 2));
+            assert!(ranks.is_sorted_by(|a, b| a > b));
+            if group >= 7 {
+                schedule.retire(stream(first));
+            }
+        }
+        assert!(rebalances > 1);
+        assert_eq!(schedule.active.len(), 7);
+    }
+
+    #[test]
     fn fill_competes_with_live_in_either_open_order() {
         for (live_group, live_order, fill_order, fill_first) in [
             (9, GroupOrder::Ascending, GroupOrder::Ascending, true),

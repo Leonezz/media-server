@@ -3,7 +3,9 @@
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use iana_formats::media_types::{SUBTYPE_FLEXFEC, SUBTYPE_RED, SUBTYPE_RTX, SUBTYPE_ULPFEC};
 use rtp_formats::{
-    codec::{flexfec::FlexFecFmtp, red::RedFmtp, rtx::RtxFmtp},
+    codec::{
+        flexfec::FlexFecFmtp, red::RedFmtp, rtx::RtxFmtp, telephone_event::TelephoneEventFmtp,
+    },
     payload_types::{RtpAudioCodec, RtpVideoCodec},
 };
 use sdp_formats::session::{RtpPayload, SDPMediaDescription, SDPMediaType};
@@ -19,6 +21,8 @@ pub(super) const VIDEO_CODECS: [RtpVideoCodec; 5] = [
     RtpVideoCodec::Vp8,
 ];
 pub(super) const OPUS_FMTP: &str = "minptime=10;useinbandfec=1";
+/// PT 97 (the generic RTP default) is already reserved for bundled H.264 RTX.
+pub(super) const AAC_PT: u8 = 110;
 
 /// RTP transport support alone does not establish WebRTC negotiation support.
 pub fn webrtc_video_codec(codec: VideoCodecCommon) -> WebRtcProtoResult<RtpVideoCodec> {
@@ -33,6 +37,7 @@ pub fn is_webrtc_audio_codec(codec: AudioCodecCommon) -> bool {
     matches!(
         codec,
         AudioCodecCommon::OPUS
+            | AudioCodecCommon::AAC
             | AudioCodecCommon::G711MULawLogarithmicPCM
             | AudioCodecCommon::G711ALawLogarithmicPCM
             | AudioCodecCommon::G722
@@ -47,7 +52,7 @@ pub(super) const AUDIO_CODECS: [RtpAudioCodec; 4] = [
 ];
 
 /// WHIP offers and the publisher share the supported WebRTC audio profile.
-/// Other RTP codecs (e.g. MP3/AC-3/AAC) can be used by RTSP without being valid WHIP inputs.
+/// AAC additionally requires an explicit ASC-derived plan when creating the offer.
 pub fn whip_audio_codec(codec: AudioCodecCommon) -> WebRtcProtoResult<RtpAudioCodec> {
     if !is_webrtc_audio_codec(codec) {
         return Err(WebRtcProtoError::UnsupportedWhipAudio(codec));
@@ -102,14 +107,20 @@ pub(super) fn rtp_payloads(
     media: &SDPMediaDescription,
     media_index: usize,
 ) -> WebRtcProtoResult<Vec<RtpPayload<'_>>> {
-    media.rtp_payloads().ctx(WebRtcProtoError::Payloads, |e| {
+    let mut payloads = media.rtp_payloads().ctx(WebRtcProtoError::Payloads, |e| {
         let kind = match media.media_line.media_type {
             SDPMediaType::Video => "video",
             SDPMediaType::Audio => "audio",
             _ => "other",
         };
         frame!("webrtc.rtp_payloads", media_index, kind).with_reason(e.diagnostic())
-    })
+    })?;
+    // The WebRTC peer always demultiplexes RTP and RTCP on the same transport.
+    // Check declarations first, then skip ambiguous PTs (RFC 5761 §4) before
+    // ranking either media or repair candidates, preserving usable alternatives.
+    payloads
+        .retain(|p| iana_formats::rtp_parameters::is_rfc5761_mux_payload_type(p.map.payload_type));
+    Ok(payloads)
 }
 
 fn video_candidate(candidate: &RtpPayload<'_>) -> Option<(u8, RtpVideoCodec, Option<String>)> {
@@ -176,15 +187,37 @@ pub(super) type MatchedAudioCodec = (u8, RtpAudioCodec, u32, Option<u8>, Option<
 pub(super) fn match_audio_codec(
     media: &SDPMediaDescription,
     payloads: &[RtpPayload<'_>],
-    preferred: Option<AudioCodecCommon>,
+    source: Option<&super::WhepMsidConfig>,
 ) -> Option<MatchedAudioCodec> {
-    let preferred = preferred.and_then(|c| RtpAudioCodec::try_from(c).ok());
+    let preferred = source
+        .and_then(|s| s.preferred_audio_codec)
+        .map(RtpAudioCodec::try_from)
+        .transpose()
+        .ok()?;
     let mut candidates: Vec<MatchedAudioCodec> = Vec::new();
     for candidate in payloads {
         let map = candidate.map;
         let Ok(codec) = map.encoding_name.parse::<RtpAudioCodec>() else {
             continue;
         };
+        if codec == RtpAudioCodec::Mpeg4Generic {
+            let Some(aac) = candidate
+                .fmtp
+                .and_then(|f| super::AacHbrParameters::from_sdp(map, f).ok())
+            else {
+                continue;
+            };
+            if source.is_none_or(|s| s.aac.as_deref() == Some(&aac)) {
+                candidates.push((
+                    map.payload_type,
+                    codec,
+                    aac.clock_rate(),
+                    Some(aac.channels()),
+                    Some(aac.fmtp()),
+                ));
+            }
+            continue;
+        }
         let valid = match codec {
             RtpAudioCodec::Opus => map.clock_rate == 48_000 && map.encoding_params == Some(2),
             RtpAudioCodec::Pcmu | RtpAudioCodec::Pcma => {
@@ -229,34 +262,68 @@ pub(super) fn match_audio_codec(
     candidates
         .into_iter()
         .filter(|(_, codec, _, _, _)| preferred.is_none_or(|wanted| wanted == *codec))
-        .min_by_key(|(_, codec, _, _, _)| AUDIO_CODECS.iter().position(|c| c == codec))
+        .min_by_key(|(_, codec, _, _, _)| {
+            AUDIO_CODECS
+                .iter()
+                .position(|c| c == codec)
+                .unwrap_or(AUDIO_CODECS.len())
+        })
+}
+
+impl super::NegotiatedTelephoneEvent {
+    /// Distinct dynamic PTs for every clock in a multi-codec WHEP offer.
+    /// PCMU, PCMA and G.722 use the 8 kHz clock. Only the explicitly
+    /// configured MPEG4-GENERIC payload can add a third clock.
+    pub(super) fn local_payload_type(clock_rate: u32) -> u8 {
+        const OPUS_EVENTS: u8 = 125;
+        const OTHER_AAC_EVENTS: u8 = 124;
+        match clock_rate {
+            8_000 => rtp_formats::payload_types::rtp_payload_type::TELEPHONE_EVENT_AUDIO,
+            48_000 => OPUS_EVENTS,
+            _ => OTHER_AAC_EVENTS,
+        }
+    }
+
+    pub(super) fn offer(clock_rate: u32) -> Self {
+        Self {
+            payload_type: Self::local_payload_type(clock_rate),
+            clock_rate,
+            events: TelephoneEventFmtp::supported_dtmf(),
+        }
+    }
 }
 
 pub(super) fn match_telephone_event(
     payloads: &[RtpPayload<'_>],
     primary_pt: u8,
+    primary_rate: u32,
 ) -> Option<super::NegotiatedTelephoneEvent> {
+    use wire_codec::TextInspect;
+
     payloads.iter().find_map(|candidate| {
         let map = candidate.map;
+        // RFC 7160 §4.1: RTCP is mandatory and we share the primary
+        // audio SSRC, so we can only select its RTP timestamp clock.
         if map.payload_type == primary_pt
+            || map.payload_type > 127
+            || map.clock_rate != u64::from(primary_rate)
+            || !matches!(map.encoding_params, None | Some(1))
             || !map
                 .encoding_name
                 .eq_ignore_ascii_case(iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT)
         {
             return None;
         }
-        if map.payload_type > 127 || map.clock_rate == 0 || map.clock_rate > u64::from(u32::MAX) {
-            return None;
-        }
-        if let Some(fmtp) = candidate.fmtp
-            && <rtp_formats::codec::telephone_event::TelephoneEventFmtp as wire_codec::TextInspect>::parse_text(&fmtp.params)
-                .is_err()
-        {
-            return None;
-        }
+        let events = match candidate.fmtp {
+            Some(fmtp) => TelephoneEventFmtp::parse_text(&fmtp.params)
+                .ok()?
+                .restrict_to_dtmf()?,
+            None => TelephoneEventFmtp::implicit_dtmf(),
+        };
         Some(super::NegotiatedTelephoneEvent {
             payload_type: map.payload_type,
-            clock_rate: map.clock_rate as u32,
+            clock_rate: primary_rate,
+            events,
         })
     })
 }

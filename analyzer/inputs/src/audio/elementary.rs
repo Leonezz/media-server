@@ -1,93 +1,72 @@
-//! Elementary files have no container sample boundaries. Keep the
-//! multiplexed E-AC-3 clock here, outside the fixed-frame transport API.
-use codec_ac3::{Eac3Packet, EnhancedBitStreamInfo};
+//! Common frame boundaries and independently verified audio information.
+use super::{AudioConfig, Bytes, ViewDescriptor};
 
-use super::{
-    AudioConfig, Binding, Bytes, EAC3_ID, FrameError, FrameInfo, Framing, ParsedFrame, WireDecode,
-};
-
+/// The checked frame supplies its own clock. Do not infer it from the
+/// transport timescale or from a declaration on a different track.
 #[derive(Debug, Clone)]
-pub(crate) enum Config {
-    Media(AudioConfig),
-    Enhanced(EnhancedBitStreamInfo),
+pub(crate) struct FrameInfo {
+    pub config: AudioConfig,
+    pub rate: u32,
+    pub samples: u32,
+    pub channels: u8,
+    pub bitrate: u32,
 }
 
-impl Config {
-    pub(crate) fn media(&self) -> Option<&AudioConfig> {
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FrameError {
+    #[error("Invalid audio specific configuration")]
+    Aac(#[from] codec_aac::errors::AACCodecError),
+    #[error("Invalid Opus record")]
+    Opus(#[from] codec_opus::errors::OpusCodecError),
+    #[error("Invalid Layer III frame")]
+    Mp3(#[from] codec_mp3::Mp3Error),
+    #[error("Invalid AC-3 or E-AC-3 access unit")]
+    Ac3(#[from] codec_ac3::Ac3Error),
+}
+
+impl FrameError {
+    /// Recoverable failures stay with their indexed record. Only include
+    /// fields explicitly selected by the codec, never the raw error text.
+    pub(crate) fn report(&self) -> yams_diagnostics::DiagnosticReport {
+        use yams_diagnostics::{Diagnostic, DiagnosticReport};
+        DiagnosticReport::capture(self).with_fallback(self.diagnostic_or("audio.frame"))
+    }
+}
+
+impl yams_diagnostics::Diagnostic for FrameError {
+    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
         match self {
-            Self::Media(v) => Some(v),
-            Self::Enhanced(_) => None,
-        }
-    }
-    pub(crate) fn same_stream_config(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Media(a), Self::Media(b)) => a.same_stream_config(b),
-            (Self::Enhanced(a), Self::Enhanced(b)) => {
-                a.same_decoder_config(b) && a.blocks() == b.blocks()
-            }
-            _ => false,
-        }
-    }
-    pub(crate) fn same_decoder_config(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Media(a), Self::Media(b)) => a.same_decoder_config(b),
-            (Self::Enhanced(a), Self::Enhanced(b)) => a.same_decoder_config(b),
-            _ => false,
+            Self::Aac(error) => error.diagnostic(),
+            Self::Opus(error) => error.diagnostic(),
+            Self::Mp3(error) => error.diagnostic(),
+            Self::Ac3(error) => error.diagnostic(),
         }
     }
 }
 
-pub(crate) enum Reader {
-    Single(Framing),
-    Enhanced,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Framing {
+    pub length: fn(&[u8]) -> Result<Option<usize>, FrameError>,
+    pub parse: fn(Bytes) -> Result<ParsedFrame, FrameError>,
+    pub views: &'static [ViewDescriptor],
 }
 
-impl Reader {
-    pub(crate) fn for_binding(binding: &Binding) -> Option<Self> {
-        if binding.id() == EAC3_ID {
-            Some(Self::Enhanced)
-        } else {
-            binding.framing.map(Self::Single)
-        }
-    }
+/// The header can still locate the next access unit after a checksum failure.
+/// Only a verified frame can establish decoder state.
+pub(crate) struct ParsedFrame {
+    pub info: FrameInfo,
+    pub checksum: Result<(), FrameError>,
+}
 
-    pub(crate) fn length(&self, raw: &[u8]) -> Result<Option<usize>, FrameError> {
-        match self {
-            Self::Single(f) => (f.length)(raw),
-            Self::Enhanced => Ok(Eac3Packet::elementary_len(raw)?),
-        }
+impl ParsedFrame {
+    pub fn verified(self) -> Result<FrameInfo, FrameError> {
+        self.checksum?;
+        Ok(self.info)
     }
+}
 
-    pub(crate) fn parse(&self, raw: Bytes) -> Result<ParsedFrame<Config>, FrameError> {
-        match self {
-            Self::Single(f) => {
-                let ParsedFrame { info, checksum } = (f.parse)(raw)?;
-                Ok(ParsedFrame {
-                    info: FrameInfo {
-                        config: Config::Media(info.config),
-                        rate: info.rate,
-                        samples: info.samples,
-                        channels: info.channels,
-                        bitrate: info.bitrate,
-                    },
-                    checksum,
-                })
-            }
-            Self::Enhanced => {
-                let packet = Eac3Packet::decode_exact(raw)?;
-                let rate = packet.sample_rate();
-                let samples = packet.samples_per_channel();
-                Ok(ParsedFrame {
-                    checksum: packet.validate_crc().map_err(Into::into),
-                    info: FrameInfo {
-                        config: Config::Enhanced(packet.primary().bsi().clone()),
-                        rate,
-                        samples,
-                        channels: packet.primary().channels(),
-                        bitrate: packet.bit_rate(),
-                    },
-                })
-            }
-        }
+impl Framing {
+    pub fn read(&self, bytes: Bytes) -> Result<FrameInfo, FrameError> {
+        (self.parse)(bytes)?.verified()
     }
 }

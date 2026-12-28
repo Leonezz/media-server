@@ -7,7 +7,6 @@ use std::{
 };
 
 use client_utils::tap::{TapUnitId, WireTap};
-use codec_common::video::VideoCodecCommon;
 use media_core::{MediaFrame, StreamMetadata};
 use moq_adapter::{
     egress::{MoqStandardTrackKind as Kind, SubscriptionRange},
@@ -143,6 +142,7 @@ pub(super) struct CatalogSelection {
     catalog_source: Option<TapUnitId>,
     subscriptions: HashMap<FullTrackName, SelectedTrack>,
     emitted: HashMap<FullTrackName, Arc<MediaFrame>>,
+    emitted_metadata: StreamMetadata,
     complete: bool,
 }
 
@@ -156,6 +156,7 @@ impl CatalogSelection {
             catalog_source: None,
             subscriptions: HashMap::new(),
             emitted: HashMap::new(),
+            emitted_metadata: StreamMetadata::default(),
             complete: false,
         }
     }
@@ -204,6 +205,11 @@ impl CatalogSelection {
     ) -> Option<(RequestId, TrackAlias, GroupOrder)> {
         let s = self.subscriptions.get(name)?;
         Some((s.id, s.active()?, s.requested_order.unwrap_or_default()))
+    }
+
+    pub(super) fn media_kind(&self, name: &FullTrackName, alias: TrackAlias) -> Option<Kind> {
+        let track = self.subscriptions.get(name)?;
+        (track.active()? == alias).then_some(track.kind)
     }
 
     pub(super) fn rejected(&mut self, id: RequestId) -> bool {
@@ -392,7 +398,7 @@ impl CatalogSelection {
             if !self.selected(mode, &name) {
                 continue;
             }
-            let Some(config) = ingest.track_config(&name) else {
+            let Some(config) = ingest.include_track_metadata(track, &mut meta) else {
                 continue;
             };
             let changed = !self
@@ -400,37 +406,13 @@ impl CatalogSelection {
                 .get(&name)
                 .is_some_and(|previous| Arc::ptr_eq(previous, config));
             active.insert(name, config.clone());
-            let rate = track
-                .avg_bitrate
-                .or(track.bitrate)
-                .map(|b| b as f64 / 1000.0);
-            match config.as_ref() {
-                MediaFrame::VideoConfig { config, .. } => {
-                    meta.video_codec = Some(VideoCodecCommon::from(config.as_ref()));
-                    meta.width = track.width;
-                    meta.height = track.height;
-                    meta.frame_rate = track.framerate;
-                    meta.video_data_rate = rate;
-                }
-                MediaFrame::AudioConfig {
-                    audio_format,
-                    config,
-                    ..
-                } => {
-                    meta.audio_codec = Some(config.as_ref().into());
-                    meta.audio_sample_rate = Some(audio_format.sample_rate.as_hz());
-                    meta.audio_sample_size = Some(audio_format.sample_format.bit_depth());
-                    meta.audio_channels = Some(audio_format.channels.count());
-                    meta.audio_data_rate = rate;
-                }
-                _ => continue,
-            }
             if changed {
                 cfg_frames.push(config.as_ref().clone());
             }
         }
         self.emitted = active;
-        if !cfg_frames.is_empty() {
+        if !cfg_frames.is_empty() || self.emitted_metadata != meta {
+            self.emitted_metadata = meta.clone();
             cfg_frames.insert(
                 0,
                 MediaFrame::Metadata {
@@ -551,6 +533,9 @@ impl<T: WireTap> MoqClientEngine<T> {
         let Some(selected) = self.catalog.subscriptions.get_mut(&track) else {
             return;
         };
+        if matches!(selected.admission, Admission::Pending(_)) {
+            self.ingest.reset_media_sequence(&track);
+        }
         selected.admission = Admission::Active {
             alias,
             range: SubscriptionRange::new(selected.filter, largest),

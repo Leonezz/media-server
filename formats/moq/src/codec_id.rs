@@ -2,8 +2,9 @@ use std::{fmt, str::FromStr};
 
 use codec_av1::av1c::Av01CodecStringParams;
 use codec_hevc::ptl::HevcProfileTierLevel;
-use codec_vp9::config::Vp09CodecStringParams;
+use codec_vp9::config::{Vp09CodecStringParams, VpLevelPolicy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use wire_codec::TextInspectWith;
 
 /// Strongly-typed RFC 6381 / W3C WebCodecs codec registry string used in MSF catalogs and LOC `CODEC_STRING`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -189,7 +190,8 @@ impl FromStr for WebCodecsCodec {
             return Ok(Self::Hev1(ptl));
         }
         if let Some(rest) = trimmed.strip_prefix("vp09.")
-            && let Ok(params) = rest.parse::<Vp09CodecStringParams>()
+            && let Ok(params) =
+                Vp09CodecStringParams::parse_text_with(rest, VpLevelPolicy::AllowV1_0Undefined)
         {
             return Ok(Self::Vp09(params));
         }

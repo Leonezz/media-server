@@ -26,6 +26,7 @@ pub use source::{
 };
 pub use track::{
     AccessPointProbe, MediaProgress, MpegTsVideoTail, SegmentContinuation, TrackInput,
+    TrackResponse,
 };
 
 /// Combine selected tracks and their diagnostic facts. The correction belongs
@@ -60,6 +61,9 @@ pub fn combined_file_info(
             merged.skipped_tracks = Some(other.clone());
         }
     }
+    merged
+        .skipped_track_details
+        .extend_from_slice(&external.skipped_track_details);
     merged
         .skipped_essential_groups
         .extend_from_slice(&external.skipped_essential_groups);

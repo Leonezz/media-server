@@ -553,6 +553,364 @@ fn large_group_order_decides_the_first_packet_on_both_underlays() {
     }
 }
 
+const LIVE_GROUP: u64 = 1_700_000_000_000_000;
+
+fn newest_subgroup(server: &mut Peer, now: Instant) -> StreamId {
+    server.events(now);
+    let drv = server.driver();
+    *drv.reliable
+        .prefixes
+        .keys()
+        .filter(|&&id| drv.delivery.subgroups.contains(id))
+        .max_by_key(|id| id.index())
+        .expect("outbound subgroup")
+}
+
+fn queue_media_group(
+    server: &mut Peer,
+    now: Instant,
+    alias: TrackAlias,
+    track: MoqStandardTrackKind,
+    order: GroupOrder,
+    group: u64,
+) -> StreamId {
+    enqueue_media_group(server, alias, track, order, group);
+    newest_subgroup(server, now)
+}
+
+fn enqueue_media_group(
+    server: &mut Peer,
+    alias: TrackAlias,
+    track: MoqStandardTrackKind,
+    order: GroupOrder,
+    group: u64,
+) {
+    let engine = server.driver().moqt_mut().unwrap();
+    let obj = PackagedMoqObject {
+        track,
+        group_id: GroupId(group),
+        object_id: ObjectId(0),
+        publisher_priority: Default::default(),
+        properties: vec![],
+        payload: Bytes::from_static(&[0xab; 4096]),
+        is_keyframe: true,
+    };
+    assert!(engine.send_subgroup_object(alias, &obj, order).unwrap());
+    engine.finish_subgroup(alias, obj.group_id);
+}
+
+fn quic_priority(server: &mut Peer, id: StreamId) -> i32 {
+    server.driver().conn.send_stream(id).priority().unwrap()
+}
+
+#[test]
+fn live_group_priority_survives_local_fin_large_jumps_and_an_unrelated_alias() {
+    use MoqStandardTrackKind::{Audio, Video};
+    for alpn in [ALPN_MOQT, ALPN_H3] {
+        for (kind, order) in [
+            (Audio, GroupOrder::Ascending),
+            (Video, GroupOrder::Ascending),
+            (Video, GroupOrder::Descending),
+        ] {
+            let (mut now, mut client, mut server) = pair(alpn, 65_536);
+            let a = subscribe(&mut now, &mut client, &mut server, "a", vec![]);
+            let b = subscribe(&mut now, &mut client, &mut server, "b", vec![]);
+            let first = queue_media_group(&mut server, now, a, kind, order, LIVE_GROUP);
+            // Both complete writes are in Quinn. No packet was sent and neither
+            // FIN was acknowledged, even though the engine retired both groups.
+            assert!(!server.driver().send_buffers.contains_key(&first));
+            let other = queue_media_group(&mut server, now, b, kind, order, 0);
+            let mut previous = first;
+            for group in [LIVE_GROUP + 1, u64::MAX - 1, u64::MAX] {
+                let next = queue_media_group(&mut server, now, a, kind, order, group);
+                let old = quic_priority(&mut server, previous);
+                let new = quic_priority(&mut server, next);
+                match order {
+                    GroupOrder::Ascending => assert!(old > new, "{kind:?} {group} {old} {new}"),
+                    GroupOrder::Descending => assert!(old < new, "{kind:?} {group} {old} {new}"),
+                }
+                previous = next;
+            }
+            assert_eq!(
+                quic_priority(&mut server, first),
+                quic_priority(&mut server, other)
+            );
+        }
+    }
+}
+
+#[test]
+fn live_group_priority_orders_the_first_quic_payload_before_either_fin_is_acked() {
+    use MoqStandardTrackKind::{Audio, Video};
+    for alpn in [ALPN_MOQT, ALPN_H3] {
+        for (kind, order, low, high) in [
+            (Video, GroupOrder::Descending, LIVE_GROUP, LIVE_GROUP + 1),
+            (Video, GroupOrder::Ascending, u64::MAX, LIVE_GROUP),
+            (Audio, GroupOrder::Ascending, LIVE_GROUP + 1, LIVE_GROUP),
+        ] {
+            let (mut now, mut client, mut server) = pair(alpn, 65_536);
+            let alias = subscribe(&mut now, &mut client, &mut server, "media", vec![]);
+            let first = queue_media_group(&mut server, now, alias, kind, order, low);
+            let second = queue_media_group(&mut server, now, alias, kind, order, high);
+            let mut earlier = Capture::default();
+            let mut preferred = Capture::default();
+            for packet in server.packets(now, &mut false) {
+                client.receive(now, server.addr, packet);
+                client.poll_raw(now).unwrap();
+                earlier.read(&mut client, first);
+                preferred.read(&mut client, second);
+                if !earlier.bytes.is_empty() || !preferred.bytes.is_empty() {
+                    break;
+                }
+            }
+            assert!(
+                earlier.bytes.is_empty() && !preferred.bytes.is_empty(),
+                "{alpn:?} {kind:?} {order:?}: first={} preferred={}",
+                earlier.bytes.len(),
+                preferred.bytes.len()
+            );
+            let wire = if alpn == ALPN_H3 {
+                preferred.bytes.strip_prefix(&[0x40, 0x54, 0]).unwrap()
+            } else {
+                &preferred.bytes[..]
+            };
+            let mut bytes = BytesMut::from(wire);
+            let Some(moq_formats::transport::data_streams::UniStreamHeader::Subgroup(header)) =
+                moq_formats::transport::data_streams::UniStreamHeader::try_decode(&mut bytes)
+                    .unwrap()
+            else {
+                panic!("missing subgroup header")
+            };
+            assert_eq!(
+                (header.track_alias, header.group_id),
+                (alias, GroupId(high))
+            );
+        }
+    }
+}
+
+#[test]
+fn live_group_priority_sorts_waiting_opens_after_cancellation_without_consuming_credit() {
+    use MoqStandardTrackKind::{Audio, Catalog, Video};
+    let (mut now, mut client, mut server) = pair(ALPN_MOQT, 65_536);
+    let mut request = |name: &str, priority, order| {
+        let id = client
+            .driver()
+            .moqt_mut()
+            .unwrap()
+            .send_subscribe(
+                FullTrackName::new(TrackNamespace::from_yams_stream("live", "camera"), name),
+                SubscriberPriority(priority),
+                Some(order),
+                LocationFilter::None,
+                vec![],
+            )
+            .unwrap();
+        accept_subscription(&mut now, &mut client, &mut server, id, None, vec![])
+    };
+    let video = request("video", 2, GroupOrder::Descending);
+    let audio = request("audio", 1, GroupOrder::Ascending);
+    let catalog = request("catalog", 0, GroupOrder::Ascending);
+    while server.driver().conn.streams().open(Dir::Uni).is_some() {}
+    enqueue_media_group(
+        &mut server,
+        video,
+        Video,
+        GroupOrder::Descending,
+        LIVE_GROUP,
+    );
+    enqueue_media_group(&mut server, audio, Audio, GroupOrder::Ascending, u64::MAX);
+    server.events(now);
+    enqueue_media_group(&mut server, audio, Audio, GroupOrder::Ascending, LIVE_GROUP);
+    enqueue_media_group(
+        &mut server,
+        catalog,
+        Catalog,
+        GroupOrder::Ascending,
+        LIVE_GROUP,
+    );
+    enqueue_media_group(&mut server, video, Video, GroupOrder::Descending, u64::MAX);
+    server.events(now);
+    let queued = |server: &mut Peer| {
+        // Inspect the admission order without consuming the actual queue or
+        // reserving credit. The driver chooses an index only when opening.
+        let mut queue = server
+            .driver()
+            .pending_uni_opens
+            .iter()
+            .map(|p| PendingUniOpen {
+                context: p.context.clone(),
+                initial_bytes: p.initial_bytes.clone(),
+                fin: p.fin,
+            })
+            .collect::<std::collections::VecDeque<_>>();
+        let mut order = Vec::new();
+        while !queue.is_empty() {
+            let next = crate::connection_driver::priority::next_uni_open(&queue);
+            let OutboundUniContext::Subgroup { key, .. } = queue.remove(next).unwrap().context
+            else {
+                panic!("unexpected queued open")
+            };
+            order.push((key.track_alias, key.group_id.0));
+        }
+        order
+    };
+    let waiting = [
+        (catalog, LIVE_GROUP),
+        (audio, LIVE_GROUP),
+        (audio, u64::MAX),
+        (video, u64::MAX),
+        (video, LIVE_GROUP),
+    ];
+    assert_eq!(queued(&mut server), waiting);
+    let key = OutboundSubgroupKey {
+        track_alias: audio,
+        group_id: GroupId(LIVE_GROUP),
+        subgroup_id: SubgroupId(0),
+    };
+    assert!(
+        server
+            .driver()
+            .moqt_mut()
+            .unwrap()
+            .reset_subgroup_stream(key, StreamResetErrorCode::Cancelled)
+    );
+    server.events(now);
+    assert_eq!(
+        queued(&mut server),
+        [waiting[0], waiting[2], waiting[3], waiting[4]]
+    );
+    assert!(!server.driver().delivery.subgroups.pending());
+}
+
+#[test]
+fn live_group_priority_tracks_blocked_writes_rebalances_and_releases_on_ack() {
+    use MoqStandardTrackKind::Audio;
+    let (mut now, mut client, mut server) = pair(ALPN_MOQT, 512);
+    let alias = subscribe(&mut now, &mut client, &mut server, "audio", vec![]);
+    let mut groups = Vec::new();
+    // Repeatedly split an interior gap while the old streams retain blocked
+    // suffixes. Their prepared priorities must remain strictly ordered.
+    for delta in [0, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
+        let id = queue_media_group(
+            &mut server,
+            now,
+            alias,
+            Audio,
+            GroupOrder::Ascending,
+            LIVE_GROUP + delta,
+        );
+        assert!(server.driver().send_buffers.contains_key(&id));
+        groups.push((delta, id, Capture::default()));
+    }
+    groups.sort_by_key(|(delta, _, _)| *delta);
+    for pair in groups.windows(2) {
+        assert!(quic_priority(&mut server, pair[0].1) > quic_priority(&mut server, pair[1].1));
+    }
+    for _ in 0..2000 {
+        now += Duration::from_millis(1);
+        server.events(now);
+        if !server.driver().delivery.subgroups.pending() {
+            break;
+        }
+        server.send(now, &mut client);
+        client.poll_raw(now).unwrap();
+        for (_, id, capture) in &mut groups {
+            capture.read(&mut client, *id);
+        }
+        client.send(now, &mut server);
+    }
+    assert!(groups.iter().all(|(_, _, capture)| capture.fin));
+    assert!(!server.driver().delivery.subgroups.pending());
+    let fresh = queue_media_group(
+        &mut server,
+        now,
+        alias,
+        Audio,
+        GroupOrder::Ascending,
+        u64::MAX,
+    );
+    let first_priority = quic_priority(&mut server, fresh);
+    server
+        .driver()
+        .reset_outbound(now, fresh, StreamResetErrorCode::Cancelled);
+    assert!(!server.driver().delivery.subgroups.pending());
+    let after_reset = queue_media_group(
+        &mut server,
+        now,
+        alias,
+        Audio,
+        GroupOrder::Ascending,
+        u64::MAX - 1,
+    );
+    assert_eq!(quic_priority(&mut server, after_reset), first_priority);
+}
+
+#[test]
+fn live_group_priority_keeps_forwarded_publisher_and_subscriber_bands_distinct() {
+    for order in [GroupOrder::Ascending, GroupOrder::Descending] {
+        let (mut now, mut client, mut server) = pair(ALPN_MOQT, 65_536);
+        let alias = subscribe(&mut now, &mut client, &mut server, "opaque", vec![]);
+        let mut send = |group, subgroup, subscriber, publisher| {
+            let id = SubgroupId(subgroup);
+            let object = ForwardedObject {
+                location: Location {
+                    group: GroupId(group),
+                    object: ObjectId(0),
+                },
+                delivery: ObjectDelivery::Subgroup {
+                    id,
+                    first_object: true,
+                    end_of_group_on_fin: false,
+                },
+                publisher_priority: PublisherPriority(publisher),
+                status: ObjectStatus::Normal,
+                raw_properties: Bytes::new(),
+                payload: Bytes::from_static(b"opaque"),
+            };
+            let engine = server.driver().moqt_mut().unwrap();
+            assert!(
+                engine
+                    .forward_object(
+                        alias,
+                        &object,
+                        SubscriberPriority(subscriber),
+                        order,
+                        Default::default()
+                    )
+                    .unwrap()
+            );
+            engine.finish_subgroup_stream(
+                OutboundSubgroupKey {
+                    track_alias: alias,
+                    group_id: GroupId(group),
+                    subgroup_id: id,
+                },
+                None,
+            );
+            newest_subgroup(&mut server, now)
+        };
+        // A late sibling can rebalance previously opened streams.
+        let [a, b, sibling, c, publisher, subscriber, last] = [
+            send(LIVE_GROUP, 0, 0, 0),
+            send(LIVE_GROUP + 1, 0, 0, 0),
+            send(LIVE_GROUP, 1, 0, 0),
+            send(u64::MAX, 0, 0, 0),
+            send(0, 1, 0, 255),
+            send(0, 2, 1, 0),
+            send(0, 3, 255, 255),
+        ]
+        .map(|id| quic_priority(&mut server, id));
+        assert!(a > sibling);
+        match order {
+            GroupOrder::Ascending => assert!(sibling > b && b > c, "{sibling} {b} {c}"),
+            GroupOrder::Descending => assert!(a < b && b < c, "{a} {b} {c}"),
+        }
+        assert!(sibling.min(b).min(c) > publisher && publisher > subscriber);
+        assert!(subscriber > last);
+    }
+}
+
 #[test]
 fn forwarding_a_full_datagram_accounts_for_the_target_default_and_path() {
     for alpn in [ALPN_MOQT, ALPN_H3] {

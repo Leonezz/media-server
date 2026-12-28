@@ -13,6 +13,16 @@ pub enum RtpMpeg4Error {
     IoError(#[from] io::Error),
     #[error("wire error: {0}")]
     Wire(#[from] WireCodecError),
+    #[error("codec common error: {0}")]
+    CodecCommon(#[from] codec_common::errors::CodecCommonError),
+    #[error("expected codec configuration")]
+    ExpectedConfiguration,
+    #[error("invalid RTP {field} for PT {payload_type} at {clock_rate} Hz")]
+    InvalidMapping {
+        field: &'static str,
+        payload_type: u8,
+        clock_rate: u64,
+    },
     #[error("invalid stream type: {0}")]
     InvalidStreamType(u8),
     #[error("invalid MPEG4-generic mode")]
@@ -65,6 +75,15 @@ impl Diagnostic for RtpMpeg4Error {
             Self::IoError(ref e) => return e.diagnostic(),
             Self::Wire(ref e) => return e.diagnostic(),
             Self::RtpError(ref e) => return e.diagnostic(),
+            Self::CodecCommon(ref e) => return e.diagnostic(),
+            Self::ExpectedConfiguration => reason!("rtp.expected_configuration"),
+            Self::InvalidMapping {
+                field,
+                payload_type,
+                clock_rate,
+            } => {
+                reason!("rtp.mapping", field, pt = payload_type, clock_rate)
+            }
             Self::InvalidStreamType(stream_type) => reason!("rtp.mpeg4_stream_type", stream_type),
             Self::InvalidMode | Self::UnsupportedGenericMode => reason!("rtp.mpeg4_mode"),
             Self::InvalidFmtp | Self::IncompatibleFmtp { .. } => {

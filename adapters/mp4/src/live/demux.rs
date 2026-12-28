@@ -15,10 +15,11 @@ use wire_codec::{WireCodecError, WireDecode};
 use crate::{
     demux::{
         DemuxDiagnostics, DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment, SampleTrace,
-        validate_cmaf_audio,
+        validate_segmented_audio,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::decode_moof,
+    track::MpegAudioDeclaration,
 };
 
 const DEFAULT_MAX_LIVE_BOX_BYTES: usize = 32 * 1024 * 1024;
@@ -49,10 +50,72 @@ impl Default for Fmp4StreamDemuxConfig {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InputProfile {
+    Fmp4,
+    Cmaf,
+    Dash {
+        mpeg_audio: Option<MpegAudioDeclaration>,
+        init: DashInit,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DashInit {
+    Current,
+    NeedFileType,
+    NeedMovie,
+}
+
+impl InputProfile {
+    fn check_brands(&mut self, box_type: FourCC, brands: &FileTypeBox) -> Mp4AdapterResult<()> {
+        let Self::Dash {
+            mpeg_audio: Some(_),
+            init,
+        } = self
+        else {
+            return Ok(());
+        };
+        let cmaf = [FourCC::CMFC, FourCC::CMFF, FourCC::CMFL, FourCC::CMFS]
+            .into_iter()
+            .any(|brand| brands.has_compatible_brand(brand));
+        let allowed = match box_type {
+            FourCC::FTYP => &[FourCC::ISO5, FourCC::ISO6, FourCC::DASH][..],
+            _ => &[FourCC::MSDH, FourCC::MSIX][..],
+        };
+        if cmaf
+            || !allowed
+                .iter()
+                .any(|&brand| brands.has_compatible_brand(brand))
+        {
+            return Err(Mp4AdapterError::DashAudioBrand { box_type });
+        }
+        if box_type == FourCC::FTYP {
+            *init = DashInit::NeedMovie;
+        }
+        Ok(())
+    }
+
+    fn validate_movie(self, moov: &MovieBox) -> Mp4AdapterResult<()> {
+        match self {
+            Self::Fmp4 => Ok(()),
+            Self::Cmaf => validate_segmented_audio(moov, None),
+            Self::Dash { mpeg_audio, init } => {
+                if mpeg_audio.is_some() && init != DashInit::NeedMovie {
+                    return Err(Mp4AdapterError::DashAudioBrand {
+                        box_type: FourCC::FTYP,
+                    });
+                }
+                validate_segmented_audio(moov, mpeg_audio)
+            }
+        }
+    }
+}
+
 /// Pure Sans-I/O incremental fMP4 / CMAF stream demuxer suitable for async chunked HTTP streams.
 pub struct Fmp4StreamDemuxEngine {
     config: Fmp4StreamDemuxConfig,
-    cmaf: bool,
+    profile: InputProfile,
     buf: BytesMut,
     bytes_consumed: u64,
     ftyp_brand: Option<String>,
@@ -69,7 +132,7 @@ impl Fmp4StreamDemuxEngine {
     pub fn new(config: Fmp4StreamDemuxConfig) -> Self {
         Self {
             config,
-            cmaf: false,
+            profile: InputProfile::Fmp4,
             buf: BytesMut::new(),
             bytes_consumed: 0,
             ftyp_brand: None,
@@ -97,8 +160,35 @@ impl Fmp4StreamDemuxEngine {
     /// fallback to audio alone when requested VVC or AV2 video cannot be read.
     pub fn new_cmaf(config: Fmp4StreamDemuxConfig) -> Self {
         Self {
-            cmaf: true,
+            profile: InputProfile::Cmaf,
             ..Self::new(config)
+        }
+    }
+
+    /// Start with strict playback rules until the selected DASH representation
+    /// explicitly declares MPEG audio in a compatible ISO BMFF profile.
+    pub fn new_dash(config: Fmp4StreamDemuxConfig) -> Self {
+        Self {
+            profile: InputProfile::Dash {
+                mpeg_audio: None,
+                init: DashInit::Current,
+            },
+            ..Self::new(config)
+        }
+    }
+
+    /// Changing the declaration requires a fresh initialization. Neither an
+    /// earlier representation's brands nor its track tables authorize media.
+    pub fn select_dash_mpeg_audio(&mut self, declaration: Option<MpegAudioDeclaration>) {
+        if let InputProfile::Dash { mpeg_audio, init } = &mut self.profile
+            && *mpeg_audio != declaration
+        {
+            *mpeg_audio = declaration;
+            *init = if declaration.is_some() {
+                DashInit::NeedFileType
+            } else {
+                DashInit::NeedMovie
+            };
         }
     }
 
@@ -355,6 +445,7 @@ impl Fmp4StreamDemuxEngine {
                 self.segment_base_ns = None;
             }
             let parsed = FileTypeBox::decode_exact(payload)?;
+            self.profile.check_brands(box_type, &parsed)?;
             if box_type == FourCC::FTYP || self.ftyp_brand.is_none() {
                 self.ftyp_brand = Some(parsed.major_brand.to_string());
             }
@@ -369,13 +460,14 @@ impl Fmp4StreamDemuxEngine {
                 ));
             }
             let moov = MovieBox::decode_exact(payload.clone())?;
-            if self.cmaf {
-                validate_cmaf_audio(&moov)?;
-            }
+            self.profile.validate_movie(&moov)?;
             let (mut tracks, file_info, startup_frames) =
                 DemuxTracks::open_stream(&moov, &self.config.demux, self.ftyp_brand.clone())?;
-            if self.cmaf && self.config.demux.include_video && file_info.video_codec.is_none() {
-                validate_cmaf_video_fallback(&moov)?;
+            if !matches!(self.profile, InputProfile::Fmp4)
+                && self.config.demux.include_video
+                && file_info.video_codec.is_none()
+            {
+                validate_segmented_video_fallback(&moov)?;
             }
             if self.tracks.timeline_committed() {
                 tracks.align_timeline_with(&self.tracks);
@@ -391,11 +483,18 @@ impl Fmp4StreamDemuxEngine {
             self.diagnostics.init(&file_info);
             self.file_info = Some(file_info);
             self.tracks = tracks;
+            if let InputProfile::Dash { init, .. } = &mut self.profile {
+                *init = DashInit::Current;
+            }
             out.extend(startup_frames);
             return Ok(());
         }
 
         if box_type == FourCC::MOOF {
+            if matches!(self.profile, InputProfile::Dash { init, .. } if init != DashInit::Current)
+            {
+                return Err(Mp4AdapterError::MissingMoov);
+            }
             self.allow_optional_empty_mdat = false;
             let info = self
                 .file_info
@@ -505,7 +604,7 @@ impl Fmp4StreamDemuxEngine {
     }
 }
 
-fn validate_cmaf_video_fallback(moov: &MovieBox) -> Mp4AdapterResult<()> {
+fn validate_segmented_video_fallback(moov: &MovieBox) -> Mp4AdapterResult<()> {
     for track in &moov.tracks {
         if track.mdia.hdlr.handler_type != HandlerType::Video {
             continue;
@@ -519,7 +618,7 @@ fn validate_cmaf_video_fallback(moov: &MovieBox) -> Mp4AdapterResult<()> {
                 || Av2SampleEntryKind::from_fourcc(format).is_some()
             {
                 return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                    "CMAF video description {format} in track {}",
+                    "segmented video description {format} in track {}",
                     track.tkhd.track_id
                 )));
             }

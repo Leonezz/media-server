@@ -7,15 +7,17 @@ use std::{fmt, net::IpAddr};
 
 use codec_common::video::VideoCodecCommon;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
+use sdp_formats::errors::SDPError;
 use webrtc_formats::sdp_extension::{
     rfc8122::SetupRole,
-    rfc8445::Candidate,
+    rfc8445::{Candidate, ScopedIceCredentials},
     rfc8830::{Msid, MsidSemantic},
+    rfc8840::{IceRestartAttributes, TrickleIceSdpFrag},
     rfc8851::Rid,
     rfc8853::Simulcast,
 };
 
-use crate::types::IceMode;
+use crate::{ice::IceAgent, types::IceMode};
 
 mod answer;
 mod codec;
@@ -26,6 +28,8 @@ mod remote;
 mod respond;
 mod tracks;
 
+use rtp_session::clock::local_cname;
+
 pub use answer::{apply_client_offer_answer, apply_whep_answer};
 pub use codec::{is_webrtc_audio_codec, webrtc_video_codec, whip_audio_codec};
 pub use offer::{
@@ -34,8 +38,9 @@ pub use offer::{
     generate_whep_offer_with_extensions,
 };
 pub use respond::{
-    PreparedClientOffer, WhepCapabilities, negotiate_sdp, negotiate_whep_server_offer_as_client,
+    MediaKinds, PreparedClientOffer, negotiate_sdp, negotiate_whep_server_offer_as_client,
 };
+pub use rtp_formats::codec::mpeg4_generic::parameters::AacHbrParameters;
 
 #[cfg(test)]
 mod tests;
@@ -87,12 +92,14 @@ pub struct NegotiatedAudioFec {
     pub red_pt: u8,
 }
 
-/// Optional DataChannel and FEC extensions requested when creating an offer.
+/// Optional local capabilities. An AAC payload is offered only with an
+/// explicit RFC 3640 plan, never from the name of the codec alone.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct OfferExtensions {
+pub struct OfferExtensions<'a> {
     pub datachannel: bool,
     pub video_fec: bool,
     pub audio_red: bool,
+    pub aac: Option<&'a AacHbrParameters>,
 }
 
 /// Negotiated RFC 4588 RTX stream associated with a primary media track (`FID` pair).
@@ -136,10 +143,11 @@ impl fmt::Debug for NegotiatedSimulcastLayer {
 }
 
 /// Negotiated RFC 4733 `telephone-event` payload type attached to an audio track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NegotiatedTelephoneEvent {
     pub payload_type: u8,
     pub clock_rate: u32,
+    pub events: rtp_formats::codec::telephone_event::TelephoneEventFmtp,
 }
 
 #[derive(Clone)]
@@ -158,7 +166,7 @@ pub struct NegotiatedTrack<C = RtpCodec> {
     pub telephone_event: Option<NegotiatedTelephoneEvent>,
     /// RFC 8830 `a=msid` bindings on this track.
     pub msids: Vec<Msid>,
-    /// `a=rid` lines (when Simulcast is negotiated on WHIP).
+    /// Accepted WHIP `a=rid` lines, including a single source without simulcast.
     pub rids: Vec<Rid>,
     /// `a=simulcast` attribute.
     pub simulcast: Option<Simulcast>,
@@ -209,6 +217,29 @@ impl<C> NegotiatedTrack<C> {
     }
 }
 
+impl NegotiatedTrack<RtpAudioCodec> {
+    /// Once SDP has been committed, a different ASC cannot be sent on the
+    /// same PT even if both configurations use the same sampling frequency.
+    pub fn accepts_config(&self, config: &codec_common::audio::AudioConfig) -> bool {
+        if codec_common::audio::AudioCodecCommon::from(config) != self.codec.into() {
+            return false;
+        }
+        self.codec != RtpAudioCodec::Mpeg4Generic
+            || AacHbrParameters::from_config(config).is_ok_and(|p| {
+                p.clock_rate() == self.clock_rate
+                    && Some(p.channels()) == self.channels
+                    && self.fmtp.as_deref() == Some(p.fmtp().as_str())
+            })
+    }
+
+    pub fn accepts_sample(&self, info: &codec_common::audio::AudioFrameInfo) -> bool {
+        info.codec_id == self.codec.into()
+            && (self.codec != RtpAudioCodec::Mpeg4Generic
+                || (info.format.sample_rate.as_hz() == self.clock_rate
+                    && Some(info.format.channels.count()) == self.channels))
+    }
+}
+
 /// Outgoing RFC 8830 `a=msid` and codec preference configuration for WHEP (`sendonly`) sessions.
 #[derive(Clone, Default)]
 pub struct WhepMsidConfig {
@@ -222,6 +253,8 @@ pub struct WhepMsidConfig {
     pub preferred_video_codec: Option<VideoCodecCommon>,
     /// Upstream publisher's active audio codec (so WHEP negotiates Opus/PCMU/PCMA/G722 directly).
     pub preferred_audio_codec: Option<codec_common::audio::AudioCodecCommon>,
+    /// Validated source configuration for an MPEG4-GENERIC track.
+    pub aac: Option<Box<AacHbrParameters>>,
 }
 
 impl fmt::Debug for WhepMsidConfig {
@@ -255,9 +288,65 @@ impl NegotiatedExtMap {
     }
 }
 
+/// ICE properties shared by the local SDP and subsequent PATCH bodies.
+/// Only the tagged MID can change when an answer rejects the proposed tag.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalIce {
+    pub bundle_tag: String,
+    pub attributes: IceRestartAttributes,
+}
+
+impl LocalIce {
+    /// Resolve a peer's PATCH or restart response against the transport chosen
+    /// by offer/answer before installing candidates or changing ICE generation.
+    /// Session-only updates can omit MID on this single transport.
+    pub fn parse_remote_fragment(&self, body: &str) -> Result<TrickleIceSdpFrag, SDPError> {
+        let fragment = TrickleIceSdpFrag::parse(body)?;
+        if fragment
+            .mid
+            .as_ref()
+            .is_some_and(|mid| mid != &self.bundle_tag)
+        {
+            return Err(SDPError::InvalidAttributeExtension("mid"));
+        }
+        Ok(fragment)
+    }
+
+    /// RFC 9725 §4.3.2: new candidates for the selected BUNDLE transport.
+    pub fn trickle_fragment(
+        &self,
+        ice: &IceAgent,
+        candidates: Vec<Candidate>,
+    ) -> TrickleIceSdpFrag {
+        TrickleIceSdpFrag {
+            // LocalDescription advertises credentials on the media sections.
+            // RFC 8840 §4.4 preserves this level even for a new ICE generation.
+            credentials: ScopedIceCredentials::for_media(
+                ice.local_ufrag().to_owned(),
+                ice.local_pwd().to_owned(),
+            ),
+            mid: Some(self.bundle_tag.clone()),
+            candidates,
+            ..Default::default()
+        }
+    }
+
+    /// RFC 9725 §4.3.3: replay our own advertised attributes with the new
+    /// credentials and replacement candidates, including on server offers.
+    pub fn restart_fragment(&self, ice: &IceAgent) -> TrickleIceSdpFrag {
+        TrickleIceSdpFrag {
+            ice: self.attributes.clone(),
+            end_of_candidates: self.attributes.ice_lite,
+            ..self.trickle_fragment(ice, ice.local_candidates().cloned().collect())
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct NegotiatedSession {
     pub role: SessionRole,
+    pub local_cname: String,
+    pub local_ice: LocalIce,
     pub remote_ufrag: String,
     pub remote_pwd: String,
     pub remote_fingerprint: Option<String>,
@@ -406,6 +495,10 @@ pub struct WhepClientAnswerParams<'a> {
 #[derive(Clone)]
 pub struct ClientNegotiatedSession {
     pub role: SessionRole,
+    /// Active media sections of the original offer, before any rejection.
+    pub offered: MediaKinds,
+    pub local_cname: String,
+    pub local_ice: LocalIce,
     /// Client's generated Offer SDP (Client-Offer mode) or Answer SDP (WHEP Server-Offer mode).
     pub local_sdp: String,
     pub remote_ufrag: String,
@@ -543,35 +636,20 @@ pub(super) fn parse_datachannel_attrs(
     ))
 }
 
-pub(super) fn bundle_contains_mid(
-    sdp: &sdp_formats::session::Sdp,
-    mid: &str,
-) -> crate::errors::WebRtcProtoResult<bool> {
-    use sdp_formats::attributes::extension::SdpAttributeExtension;
-    use webrtc_formats::sdp_extension::rfc8843::Group;
-    let mut has_bundle = false;
-    for attr in &sdp.attributes {
-        if attr.name().eq_ignore_ascii_case("group") {
-            let group = Group::try_from_attr(attr)?;
-            if group.is_bundle() {
-                has_bundle = true;
-                if group.mids.iter().any(|m| m == mid) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(!has_bundle)
-}
-
 fn validate_bundle(
     video: Option<&NegotiatedTrack<RtpVideoCodec>>,
     audio: Option<&NegotiatedTrack<RtpAudioCodec>>,
     video_fec: Option<NegotiatedVideoFec>,
     audio_fec: Option<NegotiatedAudioFec>,
 ) -> crate::errors::WebRtcProtoResult<()> {
-    let mut pts: Vec<u8> = Vec::with_capacity(6);
+    // Video, RTX, RED, ULPFEC, audio, telephone-event and audio RED.
+    let mut pts: Vec<u8> = Vec::with_capacity(7);
     let mut push = |pt: u8| -> crate::errors::WebRtcProtoResult<()> {
+        if !iana_formats::rtp_parameters::is_rfc5761_mux_payload_type(pt) {
+            return Err(crate::errors::WebRtcProtoError::Negotiation(
+                "selected RTP payload type conflicts with multiplexed RTCP".into(),
+            ));
+        }
         if pts.contains(&pt) {
             return Err(crate::errors::WebRtcProtoError::Negotiation(
                 "conflicting payload types in BUNDLE".into(),
@@ -597,6 +675,9 @@ fn validate_bundle(
     }
     if let Some(audio) = audio {
         push(audio.payload_type)?;
+        if let Some(event) = &audio.telephone_event {
+            push(event.payload_type)?;
+        }
     }
     if let Some(af) = audio_fec {
         push(af.red_pt)?;

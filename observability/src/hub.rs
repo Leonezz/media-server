@@ -200,7 +200,7 @@ mod imp {
         }
 
         pub const fn capabilities(&self) -> ObservabilityCapabilities {
-            ObservabilityCapabilities::current()
+            ObservabilityCapabilities::for_instance(self.inner.is_some())
         }
 
         /// Disabled samplers return no data. A failed reading remains
@@ -219,7 +219,9 @@ mod imp {
             let inner = self
                 .inner
                 .as_ref()
-                .ok_or(ObservabilityError::ProfilingDisabled)?;
+                .ok_or(ObservabilityError::ProfilingUnavailable(
+                    crate::cpu::CpuProfilingUnavailable::Inactive,
+                ))?;
             capture_cpu_profile(Some(&inner.cpu_sampler), duration_secs, frequency_hz).await
         }
 
@@ -375,7 +377,7 @@ mod imp {
         }
 
         pub const fn capabilities(&self) -> ObservabilityCapabilities {
-            ObservabilityCapabilities::current()
+            ObservabilityCapabilities::for_instance(false)
         }
 
         pub const fn sample_cpu(
@@ -389,7 +391,9 @@ mod imp {
             _duration_secs: u64,
             _frequency_hz: u32,
         ) -> ObservabilityResult<CpuProfileReport> {
-            Err(ObservabilityError::ProfilingDisabled)
+            Err(ObservabilityError::ProfilingUnavailable(
+                crate::cpu::CpuProfilingUnavailable::Inactive,
+            ))
         }
 
         pub fn list_nodes(

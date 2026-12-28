@@ -27,8 +27,7 @@ pub struct Gb28181ServerEngineConfig {
     pub server_id: GbDeviceId,
     pub domain: String,
     pub realm: String,
-    pub sip_host: String,
-    pub sip_port: u16,
+    pub sip_addr: SocketAddr,
     pub shared_password: Option<String>,
     pub digest_algorithm: DigestAlgorithm,
     pub nonce_ttl: Duration,
@@ -43,8 +42,7 @@ impl std::fmt::Debug for Gb28181ServerEngineConfig {
             .field("server_id", &self.server_id)
             .field("domain", &self.domain)
             .field("realm", &self.realm)
-            .field("sip_host", &self.sip_host)
-            .field("sip_port", &self.sip_port)
+            .field("sip_addr", &self.sip_addr)
             .field("has_password", &self.shared_password.is_some())
             .field("digest_algorithm", &self.digest_algorithm)
             .field("keepalive_timeout", &self.keepalive_timeout)
@@ -54,19 +52,13 @@ impl std::fmt::Debug for Gb28181ServerEngineConfig {
 }
 
 impl Gb28181ServerEngineConfig {
-    pub fn new(
-        server_id: GbDeviceId,
-        domain: impl Into<String>,
-        sip_host: impl Into<String>,
-        sip_port: u16,
-    ) -> Self {
+    pub fn new(server_id: GbDeviceId, domain: impl Into<String>, sip_addr: SocketAddr) -> Self {
         let domain = domain.into();
         Self {
             server_id,
             realm: domain.clone(),
             domain,
-            sip_host: sip_host.into(),
-            sip_port,
+            sip_addr,
             shared_password: None,
             digest_algorithm: DigestAlgorithm::Md5,
             nonce_ttl: Duration::from_secs(60),
@@ -456,7 +448,7 @@ impl Gb28181ServerEngine {
                     (dialog.peer_addr, dialog.transport.as_str())
                 };
                 events.push(Gb28181ServerEvent::Send(
-                    self.prepare_bye(dialog, target, protocol, next)?,
+                    self.prepare_bye(dialog, target, protocol, next),
                 ));
                 next = next.wrapping_add(1).max(1);
             }
@@ -771,14 +763,7 @@ impl Gb28181ServerEngine {
         let to_addr = msg.to_addr()?;
         let remote_sdp = Gb28181Sdp::parse(&msg.body)?;
         // Validate remote SDP IP matches dialog peer IP and SSRC format is valid 10-digit decimal.
-        let remote_ip: std::net::IpAddr =
-            remote_sdp
-                .connection_ip
-                .parse()
-                .map_err(|_| SipProtoError::InvalidState {
-                    action: "invalid remote SDP c= IP",
-                })?;
-        if remote_ip != dialog.peer_addr.ip() {
+        if remote_sdp.connection_ip != dialog.peer_addr.ip() {
             return Err(SipProtoError::InvalidState {
                 action: "remote SDP c= IP does not match registered peer",
             });
@@ -804,7 +789,7 @@ impl Gb28181ServerEngine {
             });
         }
 
-        let ack_uri = SipUri::parse(&format!("sip:{}@{}", dialog.channel_id, dialog.peer_addr))?;
+        let ack_uri = SipUri::for_endpoint(&dialog.channel_id, dialog.peer_addr);
         let to_hdr = match &to_addr.tag {
             Some(tag) => format!("<sip:{}@{}>;tag={tag}", dialog.channel_id, self.cfg.domain),
             None => format!("<sip:{}@{}>", dialog.channel_id, self.cfg.domain),
@@ -813,11 +798,8 @@ impl Gb28181ServerEngine {
             .with_header(
                 "Via",
                 format!(
-                    "SIP/2.0/{} {}:{};branch=z9hG4bK-ack-{}",
-                    dialog.transport,
-                    crate::sip_host(&self.cfg.sip_host),
-                    self.cfg.sip_port,
-                    dialog.invite_cseq
+                    "SIP/2.0/{} {};branch=z9hG4bK-ack-{}",
+                    dialog.transport, self.cfg.sip_addr, dialog.invite_cseq
                 ),
             )
             .with_header(
@@ -888,15 +870,13 @@ impl Gb28181ServerEngine {
             .clone();
         let cseq = self.alloc_cseq();
         let xml = body.to_xml()?;
-        let uri = SipUri::parse(&format!("sip:{}@{}", device_id, dev.contact_addr))?;
+        let uri = SipUri::for_endpoint(device_id, dev.contact_addr);
         let msg = SipMessage::request(SipMethod::Message, uri)
             .with_header(
                 "Via",
                 format!(
-                    "SIP/2.0/{} {}:{};branch=z9hG4bK-msg-{cseq}",
-                    dev.transport,
-                    crate::sip_host(&self.cfg.sip_host),
-                    self.cfg.sip_port
+                    "SIP/2.0/{} {};branch=z9hG4bK-msg-{cseq}",
+                    dev.transport, self.cfg.sip_addr
                 ),
             )
             .with_header(
@@ -907,7 +887,7 @@ impl Gb28181ServerEngine {
                 ),
             )
             .with_header("To", format!("<sip:{}@{}>", device_id, self.cfg.domain))
-            .with_header("Call-ID", format!("msg-{cseq}@{}", self.cfg.sip_host))
+            .with_header("Call-ID", format!("msg-{cseq}@{}", self.cfg.sip_addr.ip()))
             .with_header("CSeq", format!("{cseq} MESSAGE"))
             .with_header("Max-Forwards", "70")
             .with_body("Application/MANSCDP+xml", xml);
@@ -977,8 +957,7 @@ impl Gb28181ServerEngine {
         now: Instant,
         device_id: &GbDeviceId,
         channel_id: &GbDeviceId,
-        media_ip: &str,
-        media_port: u16,
+        media_addr: SocketAddr,
         media_transport: GbMediaTransport,
     ) -> SipProtoResult<(ActiveInviteDialog, OutboundSipMessage)> {
         let dev = self
@@ -987,25 +966,23 @@ impl Gb28181ServerEngine {
             .clone();
         let cseq = self.alloc_cseq();
         let ssrc = self.alloc_live_ssrc();
-        let call_id = format!("inv-{cseq}-{}@{}", ssrc, self.cfg.sip_host);
+        let call_id = format!("inv-{cseq}-{}@{}", ssrc, self.cfg.sip_addr.ip());
         let from_tag = format!("inv-tag-{cseq}");
         let sdp = Gb28181Sdp::new_live(
             self.cfg.server_id.as_str(),
-            media_ip,
-            media_port,
+            media_addr.ip(),
+            media_addr.port(),
             media_transport,
             ssrc.clone(),
             false,
         );
-        let uri = SipUri::parse(&format!("sip:{}@{}", channel_id, dev.contact_addr))?;
+        let uri = SipUri::for_endpoint(channel_id, dev.contact_addr);
         let msg = SipMessage::request(SipMethod::Invite, uri)
             .with_header(
                 "Via",
                 format!(
-                    "SIP/2.0/{} {}:{};branch=z9hG4bK-inv-{cseq}",
-                    dev.transport,
-                    crate::sip_host(&self.cfg.sip_host),
-                    self.cfg.sip_port
+                    "SIP/2.0/{} {};branch=z9hG4bK-inv-{cseq}",
+                    dev.transport, self.cfg.sip_addr
                 ),
             )
             .with_header(
@@ -1024,12 +1001,7 @@ impl Gb28181ServerEngine {
             )
             .with_header(
                 "Contact",
-                format!(
-                    "<sip:{}@{}:{}>",
-                    self.cfg.server_id,
-                    crate::sip_host(&self.cfg.sip_host),
-                    self.cfg.sip_port
-                ),
+                format!("<sip:{}@{}>", self.cfg.server_id, self.cfg.sip_addr),
             )
             .with_header("Max-Forwards", "70")
             .with_body("Application/SDP", sdp.try_to_wire_string()?);
@@ -1064,7 +1036,7 @@ impl Gb28181ServerEngine {
             .dialogs
             .get(call_id)
             .ok_or(SipProtoError::UnknownDialog)?;
-        let bye = self.prepare_bye(dialog, dialog.peer_addr, &dialog.transport, self.next_cseq)?;
+        let bye = self.prepare_bye(dialog, dialog.peer_addr, &dialog.transport, self.next_cseq);
         self.alloc_cseq();
         self.dialogs.remove(call_id);
         Ok(bye)
@@ -1076,8 +1048,8 @@ impl Gb28181ServerEngine {
         peer: SocketAddr,
         transport: &str,
         cseq: u32,
-    ) -> SipProtoResult<OutboundSipMessage> {
-        let uri = SipUri::parse(&format!("sip:{}@{peer}", dialog.channel_id))?;
+    ) -> OutboundSipMessage {
+        let uri = SipUri::for_endpoint(&dialog.channel_id, peer);
         let to_hdr = match &dialog.to_tag {
             Some(tag) => format!("<sip:{}@{}>;tag={tag}", dialog.channel_id, self.cfg.domain),
             None => format!("<sip:{}@{}>", dialog.channel_id, self.cfg.domain),
@@ -1086,10 +1058,8 @@ impl Gb28181ServerEngine {
             .with_header(
                 "Via",
                 format!(
-                    "SIP/2.0/{} {}:{};branch=z9hG4bK-bye-{cseq}",
-                    transport,
-                    crate::sip_host(&self.cfg.sip_host),
-                    self.cfg.sip_port
+                    "SIP/2.0/{} {};branch=z9hG4bK-bye-{cseq}",
+                    transport, self.cfg.sip_addr
                 ),
             )
             .with_header(
@@ -1103,11 +1073,11 @@ impl Gb28181ServerEngine {
             .with_header("Call-ID", dialog.call_id.clone())
             .with_header("CSeq", format!("{cseq} BYE"))
             .with_header("Max-Forwards", "70");
-        Ok(OutboundSipMessage {
+        OutboundSipMessage {
             peer,
             transport: transport.to_owned(),
             message: msg,
-        })
+        }
     }
 
     pub fn poll_timeouts(&mut self, now: Instant) -> Vec<Gb28181ServerEvent> {

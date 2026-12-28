@@ -84,8 +84,7 @@ impl InspectView {
             }
             ByteBacking::Transport { transport_id, .. } => {
                 let wire = session.transport_event(*transport_id)?.wire.as_ref()?;
-                wire.media_offset(local.end - 1)?;
-                wire.media_offset(local.start)?
+                wire.media_slice(local.clone())?.start
             }
             _ => return None,
         };

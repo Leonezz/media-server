@@ -23,7 +23,7 @@ use std::{
 };
 
 use client_utils::{
-    errors::ClientUtilsError,
+    errors::{ClientUtilsError, NetworkError},
     sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
         MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapMoqDelivery, TapQosEvent,
@@ -64,7 +64,7 @@ use codec_vp9::header::{
 };
 use futures::{Sink, StreamExt};
 use moq_client::{
-    client::{MoqClient, MoqClientConfig},
+    client::{MoqCertVerification, MoqClient, MoqClientConfig},
     engine::MoqPublishMode,
     errors::{MoqClientError, TimeoutStage},
 };
@@ -1633,12 +1633,16 @@ async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_und
         let pub_cfg = config.clone();
         let pub_task =
             tokio::spawn(async move { MoqClient::new(pub_cfg).push(&push_url, rx, None).await });
-        // Default VP8 needs no object-scoped initialization. With zero
-        // samples, the catalog must independently describe the decoder.
-        let (vcfg, _) = build_video_generator(VideoCodecCommon::VP8);
+        // No object will carry initialization or supply missing dimensions.
+        // A 64x64 VP8 picture uses the default vpcC without any overrides.
+        let vcfg = VideoConfig::Vp8(Vp8VideoConfig {
+            width: Some(64),
+            height: Some(64),
+            ..Default::default()
+        });
         tx.send(MediaFrame::VideoConfig {
             timestamp_nano: 0,
-            config: Box::new(vcfg),
+            config: Box::new(vcfg.clone()),
             layer_id: None,
         })
         .await
@@ -1666,7 +1670,10 @@ async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_und
                 .unwrap();
             delivered_count += 1;
             match frame {
-                MediaFrame::VideoConfig { .. } => got_vcfg = true,
+                MediaFrame::VideoConfig { config, .. } => {
+                    assert!(config.same_decoder_config(&vcfg));
+                    got_vcfg = true;
+                }
                 MediaFrame::Metadata { .. } => {}
                 other => panic!("unexpected media frame on catalog-only stream: {other:?}"),
             }
@@ -1702,26 +1709,84 @@ async fn empty_input_push_reports_zero_frames_and_nonzero_quic_bytes_on_both_und
     env.tasks.shutdown().await;
 }
 
+fn assert_quic_crypto_error(err: &MoqClientError) {
+    assert!(
+        matches!(
+            err,
+            MoqClientError::ConnectionClosed(ConnectionClose::Transport(0x0100..=0x01ff))
+        ),
+        "expected QUIC CRYPTO_ERROR alert, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn unrelated_root_rejects_self_signed_cert_on_both_underlays() {
+    let env = TestMoqEnv::start(None).await;
+    // Use the same provider as ServerTlsConfig::prepare for this test certificate.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let unrelated = server_utils::tls::ValidatedCertBundle::generate_ephemeral(
+        &provider,
+        "Unrelated MoQ test root",
+        &[],
+        1,
+    )
+    .unwrap();
+    assert!(!env.cert_hashes.contains(&unrelated.sha256_hex));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(unrelated.leaf_der.into()).unwrap();
+    let client = MoqClient::new(MoqClientConfig::default().with_root_store(Arc::new(roots)));
+
+    for url in [
+        env.raw_quic_url("live", "tls-unrelated"),
+        env.webtransport_url("live", "tls-wt-unrelated"),
+    ] {
+        let (tx, _rx) = mpsc::channel(1);
+        let err = client
+            .pull(&url, tx, None)
+            .await
+            .expect_err("an unrelated root must reject the server's self-signed cert");
+        assert_quic_crypto_error(&err);
+    }
+
+    env.tasks.shutdown().await;
+}
+
 #[tokio::test]
 async fn default_moq_client_rejects_self_signed_cert_while_pinned_and_insecure_accept() {
     let env = TestMoqEnv::start(None).await;
+    let client = MoqClient::default();
+    assert!(matches!(
+        client.config().cert_verification,
+        MoqCertVerification::SystemRoots
+    ));
+    let system_roots = client_utils::tls::try_system_root_store();
 
     for url in [
         env.raw_quic_url("live", "tls-default"),
         env.webtransport_url("live", "tls-wt-default"),
     ] {
         let (tx, _rx) = mpsc::channel(1);
-        let err = MoqClient::default()
+        let err = client
             .pull(&url, tx, None)
             .await
             .expect_err("default MoqClientConfig must reject self-signed cert");
-        assert!(
-            matches!(
-                err,
-                MoqClientError::ConnectionClosed(ConnectionClose::Transport(0x0100..=0x01ff))
+        match &system_roots {
+            Ok(roots) => {
+                assert!(!roots.is_empty());
+                assert_quic_crypto_error(&err);
+            }
+            Err(NetworkError::EmptySystemRootStore { .. }) => assert!(
+                matches!(
+                    err,
+                    MoqClientError::ClientUtils(ClientUtilsError::Network(
+                        NetworkError::EmptySystemRootStore { .. }
+                    ))
+                ),
+                "expected the empty system root store error before dialing, got {err:?}"
             ),
-            "expected QUIC CRYPTO_ERROR alert, got {err:?}"
-        );
+            Err(other) => panic!("unexpected system root store error: {other:?}"),
+        }
     }
 
     for (stream_name, config) in [

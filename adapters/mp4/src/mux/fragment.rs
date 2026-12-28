@@ -30,12 +30,13 @@ use crate::{
     cenc::{
         CencIvState, CencProtectionConfig, CencVideoParams, build_video_subsamples, encrypt_sample,
     },
+    cmaf::{CmafTrackSpan, CmafTrackSpans},
     errors::{Mp4AdapterError, Mp4AdapterResult},
 };
 
 pub(crate) enum InitKind {
     Fmp4,
-    Cmaf,
+    Segmented(super::SegmentProfile),
 }
 
 pub(crate) struct PreparedInit {
@@ -45,12 +46,64 @@ pub(crate) struct PreparedInit {
     offsets: DecodeOffsets,
 }
 
-/// Only the serialized tfdt is local to each edited track. All cursors,
-/// cut decisions and reported intervals stay on the common decode clock.
+/// Cursors and cuts use the common decode clock. Track intervals follow
+/// each written tfdt, composition offsets and the frozen init edits.
 #[derive(Clone, Copy, Default)]
 struct DecodeOffsets {
     video: i64,
     audio: i64,
+    video_edit: PresentationEdit,
+    audio_edit: PresentationEdit,
+}
+
+/// The segmenter's edits are one optional empty lead and one media edit.
+/// Freeze the same mapping used by the init, in ticks of the selected track.
+#[derive(Clone, Copy, Default)]
+struct PresentationEdit {
+    delay: u64,
+    media_time: i64,
+    duration: Option<u64>,
+}
+
+impl PresentationEdit {
+    fn from_init(
+        edit: Option<&EditBox>,
+        movie_scale: NonZeroU32,
+        timescale: u32,
+    ) -> Mp4AdapterResult<Self> {
+        let Some(list) = edit.and_then(|e| e.elst.as_ref()) else {
+            return Ok(Self::default());
+        };
+        let (delay, media) = match list.entries.as_slice() {
+            [media] => (0, media),
+            [empty, media] if empty.media_time == -1 => (empty.segment_duration, media),
+            _ => {
+                return Err(Mp4AdapterError::InvalidFragment(
+                    "unexpected mux edit list".into(),
+                ));
+            }
+        };
+        let scale = |ticks: u64| {
+            let from = u128::from(movie_scale.get());
+            u64::try_from((u128::from(ticks) * u128::from(timescale) + from / 2) / from)
+                .map_err(|_| Mp4AdapterError::InvalidFragment("edit time overflow".into()))
+        };
+        Ok(Self {
+            delay: scale(delay)?,
+            media_time: media.media_time,
+            duration: (media.segment_duration != 0)
+                .then(|| scale(media.segment_duration))
+                .transpose()?,
+        })
+    }
+
+    fn at(self, tfdt: u64, relative_pts: i128) -> Mp4AdapterResult<u64> {
+        let ticks = i128::from(tfdt) + relative_pts - i128::from(self.media_time);
+        let visible = ticks.clamp(0, i128::from(self.duration.unwrap_or(u64::MAX)));
+        u64::try_from(visible + i128::from(self.delay)).map_err(|_| {
+            Mp4AdapterError::InvalidFragment("edited presentation time overflow".into())
+        })
+    }
 }
 
 #[derive(Default)]
@@ -83,15 +136,18 @@ pub(crate) struct FragmentMux {
 }
 
 #[derive(Default)]
-pub(crate) struct Boundary {
+pub(crate) struct Boundary<'a> {
+    /// A validated sample may trigger the very first cut. Its peak must
+    /// already fit the initialization segment produced for that cut.
+    pub(crate) raised_peak: Option<&'a MuxAudioConfig>,
     next_video: Option<u64>,
     next_audio: Option<u64>,
     audio_before: Option<u64>,
     startup_prefix: Option<usize>,
 }
 
-impl Boundary {
-    pub(crate) fn before(pending: &PendingSample) -> Self {
+impl<'a> Boundary<'a> {
+    pub(crate) fn before(pending: &'a PendingSample) -> Self {
         let next = (!pending.sample.gap_before).then_some(pending.sample.dts_ns);
         match pending.track {
             Track::Video { .. } => Self {
@@ -100,6 +156,7 @@ impl Boundary {
             },
             Track::Audio { .. } => Self {
                 next_audio: next,
+                raised_peak: pending.raised_peak.as_deref(),
                 ..Self::default()
             },
         }
@@ -119,6 +176,7 @@ pub(crate) struct Fragment {
     pub(crate) last_ingested_at: Option<std::time::Instant>,
     pub(crate) video_samples: usize,
     pub(crate) audio_samples: usize,
+    pub(crate) tracks: CmafTrackSpans,
     pub(crate) start_ns: u64,
     pub(crate) end_ns: u64,
     video_start_ns: Option<u64>,
@@ -137,6 +195,7 @@ impl Fragment {
 
 struct TrackFragment {
     prepared: PreparedTraf,
+    span: CmafTrackSpan,
     next_dts_ticks: u64,
     start_ns: u64,
     end_ns: u64,
@@ -168,6 +227,14 @@ impl FragmentMux {
     }
 
     pub(crate) fn set_cenc(&mut self, cenc: CencProtectionConfig) -> Mp4AdapterResult<()> {
+        if matches!(
+            self.kind,
+            InitKind::Segmented(super::SegmentProfile::IsoffLive)
+        ) {
+            return Err(Mp4AdapterError::CencError(
+                "CENC is not enabled for the ISO BMFF live DASH output".to_owned(),
+            ));
+        }
         if self.initialized() {
             return Err(Mp4AdapterError::CencError(
                 "cannot change CENC configuration after init segment is emitted".to_owned(),
@@ -220,7 +287,7 @@ impl FragmentMux {
     /// Audio starting at the next video DTS normally travels with the
     /// next sample. A hard cut must leave enough room for that sample, even
     /// when every buffered packet would otherwise stay on the new side.
-    pub(crate) fn video_cut(&self, next: &PendingSample) -> Boundary {
+    pub(crate) fn video_cut<'a>(&self, next: &'a PendingSample) -> Boundary<'a> {
         let dts = next.sample.dts_ns;
         let available = self.payload_limit.saturating_sub(next.sample.payload.len());
         if self.pending_bytes > available {
@@ -284,9 +351,9 @@ impl FragmentMux {
         // A recording can receive a whole video segment (several GOPs)
         // before its companion's first packet. The packet carries the audio
         // edit and may precede the first video DTS. Defer only soft cuts.
-        if matches!(self.selection, TrackSelection::Configured)
+        if let TrackSelection::Configured { expect_audio } = self.selection
             && !self.initialized()
-            && self.audio_cfg.is_some()
+            && (expect_audio || self.audio_cfg.is_some())
             && self.audio.samples.is_empty()
         {
             return false;
@@ -376,15 +443,33 @@ impl FragmentMux {
         Ok((edit, local_dts - common_dts))
     }
 
-    pub(crate) fn prepare_init(&self) -> Mp4AdapterResult<PreparedInit> {
+    pub(crate) fn prepare_init(
+        &self,
+        raised_peak: Option<&MuxAudioConfig>,
+    ) -> Mp4AdapterResult<PreparedInit> {
         let brands: &[FourCC] = match self.kind {
-            InitKind::Fmp4 => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
-            InitKind::Cmaf => &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41],
+            // No Segment Index is written for these streams, so neither
+            // initialization claims the indexed DASH file brand.
+            InitKind::Fmp4 | InitKind::Segmented(super::SegmentProfile::IsoffLive) => {
+                &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41]
+            }
+            InitKind::Segmented(super::SegmentProfile::Cmaf) => {
+                &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41]
+            }
         };
-        let (edits, offsets) = self.init_timing()?;
+        let (edits, mut offsets) = self.init_timing()?;
+        offsets.video_edit =
+            PresentationEdit::from_init(edits.video.as_ref(), edits.movie_scale, VIDEO_TIMESCALE)?;
+        if let Some(cfg) = &self.audio_cfg {
+            offsets.audio_edit = PresentationEdit::from_init(
+                edits.audio.as_ref(),
+                edits.movie_scale,
+                cfg.timescale.get(),
+            )?;
+        }
         let (bytes, video_id, audio_id) = build_fragmented_init_segment(
             self.video_cfg.as_ref(),
-            self.audio_cfg.as_ref(),
+            raised_peak.or(self.audio_cfg.as_ref()),
             brands,
             edits,
             self.cenc.as_ref(),
@@ -407,7 +492,7 @@ impl FragmentMux {
     pub(crate) fn flush_with_init(
         &mut self,
         init: Option<&PreparedInit>,
-        boundary: Boundary,
+        boundary: Boundary<'_>,
     ) -> Mp4AdapterResult<Vec<Fragment>> {
         let Some(first_ns) = self.first_ns() else {
             return Ok(Vec::new());
@@ -454,6 +539,7 @@ impl FragmentMux {
             let mut prepared = Vec::with_capacity(2);
             let mut start_ns = u64::MAX;
             let mut end_ns = 0;
+            let mut tracks = CmafTrackSpans::default();
             let mut video_start_ns = None;
             let mut audio_start_ns = None;
             if !video.is_empty() {
@@ -466,6 +552,7 @@ impl FragmentMux {
                         track_id: eff_video_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
                         timescale: VIDEO_TIMESCALE,
                         decode_offset: offsets.video,
+                        edit: offsets.video_edit,
                         default_step_ticks: self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                         video_codec,
                         video_cenc_params,
@@ -482,6 +569,7 @@ impl FragmentMux {
                 start_ns = track.start_ns;
                 end_ns = track.end_ns;
                 video_start_ns = Some(track.start_ns);
+                tracks.video = Some(track.span);
                 prepared.push(track.prepared);
             }
             if !audio.is_empty() {
@@ -494,6 +582,7 @@ impl FragmentMux {
                         track_id: eff_audio_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
                         timescale: cfg.timescale.get(),
                         decode_offset: offsets.audio,
+                        edit: offsets.audio_edit,
                         default_step_ticks: cfg.default_sample_ticks,
                         video_codec: None,
                         video_cenc_params: None,
@@ -510,6 +599,7 @@ impl FragmentMux {
                 start_ns = start_ns.min(track.start_ns);
                 end_ns = end_ns.max(track.end_ns);
                 audio_start_ns = Some(track.start_ns);
+                tracks.audio = Some(track.span);
                 prepared.push(track.prepared);
             }
             let sequence = u32::try_from(stats.fragments_written + 1).map_err(|_| {
@@ -529,6 +619,7 @@ impl FragmentMux {
                     .max(),
                 video_samples: video.len(),
                 audio_samples: audio.len(),
+                tracks,
                 start_ns,
                 end_ns,
                 video_start_ns,
@@ -559,6 +650,7 @@ struct TrackSpec<'a> {
     track_id: u32,
     timescale: u32,
     decode_offset: i64,
+    edit: PresentationEdit,
     default_step_ticks: u32,
     video_codec: Option<VideoCodecCommon>,
     video_cenc_params: Option<&'a CencVideoParams>,
@@ -579,6 +671,7 @@ fn prepare_track_fragment(
         track_id,
         timescale,
         decode_offset,
+        edit,
         default_step_ticks,
         video_codec,
         video_cenc_params,
@@ -605,11 +698,19 @@ fn prepare_track_fragment(
     let tfdt_base_ticks = sample_points[0].0;
     let next_dts_ticks = next_dts_ns
         .map(|ns| rescale_ns_to_ticks(ns.saturating_sub(base_ns), timescale).max(cursor));
+    let timings =
+        compute_sample_timings(&sample_points, default_step_ticks.max(1), next_dts_ticks)?;
+    let (first_pts, end_pts) = timings.presentation_bounds();
+    let tfdt = tfdt_base_ticks
+        .checked_add_signed(decode_offset)
+        .ok_or_else(|| {
+            Mp4AdapterError::InvalidFragment("fragment decode time outside the track clock".into())
+        })?;
     let SampleTimings {
         durations,
         ctts: ctts_info,
         total_duration,
-    } = compute_sample_timings(&sample_points, default_step_ticks.max(1), next_dts_ticks)?;
+    } = timings;
 
     let end_ticks = tfdt_base_ticks
         .checked_add(total_duration)
@@ -746,13 +847,7 @@ fn prepare_track_fragment(
         },
         tfdt: Some(TrackFragmentDecodeTimeBox {
             full_header: FullBoxHeader::new(1, 0),
-            base_media_decode_time: tfdt_base_ticks
-                .checked_add_signed(decode_offset)
-                .ok_or_else(|| {
-                    Mp4AdapterError::InvalidFragment(
-                        "fragment decode time outside the track clock".into(),
-                    )
-                })?,
+            base_media_decode_time: tfdt,
         }),
         truns: vec![TrackRunBox {
             full_header: FullBoxHeader::new(u8::from(negative_cts), 0),
@@ -770,6 +865,13 @@ fn prepare_track_fragment(
     };
     Ok(TrackFragment {
         prepared: PreparedTraf { traf, payload_len },
+        span: CmafTrackSpan {
+            timescale,
+            start: edit.at(tfdt, first_pts)?,
+            end: edit.at(tfdt, end_pts)?,
+            payload_bytes: payload_len,
+            starts_with_sync_sample: samples[0].is_sync,
+        },
         next_dts_ticks: end_ticks,
         start_ns: rescale_ticks_to_ns(tfdt_base_ticks, timescale),
         end_ns: rescale_ticks_to_ns(end_ticks, timescale),

@@ -3,7 +3,7 @@ import { Check, Copy, Film, Radio, Volume2, X } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { formatBytes, formatDurationMs, formatTimeClock, protocolBadgeStyle, cn } from '@/lib/utils';
 import { isPackager } from '@/domains/association';
-import { audioFormat, flvAudioHeader, videoFormat, videoSize } from '@/domains/telemetry';
+import { audioFormat, flvAudioHeader, packagerProfile, videoFormat, videoSize } from '@/domains/telemetry';
 import { frameAudioCodec } from '@/core/media/audio-codec';
 import type {
   CmafIngestSessionSnapshot,
@@ -369,13 +369,15 @@ export function MediaChannelConfigModal({
     }
     case 'cmaf_packager_session': {
       const w = report.snapshot as CmafPackagerSnapshot;
+      const { label, outputs } = packagerProfile(w);
+      const transport = w.segment_format === 'mpegts';
       channelItems.push(
-        { label: 'CMAF 窗口 ID', value: w.instance_id },
+        { label: `${label} 窗口 ID`, value: w.instance_id },
         { label: '发布 ID', value: w.publication_id },
         { label: '订阅 ID', value: w.subscribe_id ?? '尚未绑定' },
         { label: '请求轨道 / 请求层 / 选中层', value: `${w.tracks} · ${w.layer ?? '自动'} · ${w.selected_layer ?? '–'}` },
-        { label: '初始化段 / 窗口范围 (MSN)', value: `${w.init_ready ? '就绪' : '未就绪'} · ${w.first_msn ?? '–'}…${w.latest_msn ?? '–'}` },
-        { label: 'HLS / DASH 正文输出', value: `${formatBytes(w.delivery.hls.body_bytes)} / ${formatBytes(w.delivery.dash.body_bytes)}` },
+        { label: transport ? 'PAT / PMT 和窗口范围 (MSN)' : '初始化段 / 窗口范围 (MSN)', value: `${w.init_ready ? '就绪' : '未就绪'} · ${w.first_msn ?? '–'}…${w.latest_msn ?? '–'}` },
+        { label: `${outputs.map(o => o.label).join(' / ')} 正文输出`, value: outputs.map(o => formatBytes(o.data.body_bytes)).join(' / ') },
       );
       break;
     }

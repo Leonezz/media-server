@@ -39,7 +39,7 @@ use turn_formats::{
     message::{Message as TurnMessage, MessageFramed},
     methods,
 };
-use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame};
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::{
     config::{TurnClientConfig, TurnControlTransport},
@@ -47,7 +47,7 @@ use crate::{
     obs::TurnClientObs,
 };
 use turn_proto::{
-    engine::{TurnClientEngine, TurnClientEvent, TurnClientPoll},
+    engine::{TurnClientEngine, TurnClientEvent, TurnClientPoll, TurnRelease},
     errors::{TurnFailure, TurnOperation},
 };
 
@@ -206,7 +206,10 @@ pub enum TurnSessionCommand {
         peer_addr: SocketAddr,
         reply: oneshot::Sender<TurnClientResult<u32>>,
     },
-    Deallocate,
+    Deallocate {
+        deadline: tokio::time::Instant,
+        reply: oneshot::Sender<TurnRelease>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -390,13 +393,76 @@ impl TurnClientHandle {
         Err(TurnClientError::Closed)
     }
 
-    /// Enqueue deallocation. Await the session driver to observe local write
-    /// completion. A UDP write does not confirm a server-side release.
-    pub async fn deallocate(&self) -> TurnClientResult<()> {
-        self.cmd_tx
-            .send(TurnSessionCommand::Deallocate)
+    /// Wait for a matching REFRESH response. Drive the session concurrently.
+    /// The driver preserves the underlying error if confirmation is lost.
+    pub async fn deallocate(&self) -> TurnClientResult<TurnRelease> {
+        let deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let (reply, response) = oneshot::channel();
+        tokio::time::timeout_at(
+            deadline,
+            self.cmd_tx
+                .send(TurnSessionCommand::Deallocate { deadline, reply }),
+        )
+        .await
+        .map_err(|_| TurnFailure::Timeout {
+            operation: TurnOperation::Deallocate,
+        })?
+        .map_err(|_| TurnClientError::Closed)?;
+        tokio::time::timeout_at(deadline, response)
             .await
-            .map_err(|_| TurnClientError::Closed)
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| TurnFailure::ReleaseUnconfirmed.into())
+    }
+}
+
+enum SessionProgress {
+    Active,
+    Expired,
+    Released(TurnRelease),
+}
+
+/// A terminal driver result and the sole owner of its control connection.
+/// Stop polling competing application work before finishing this exit.
+#[must_use = "finish the session to release any allocation left by a rejected channel"]
+pub struct TurnSessionExit<T: WireTap> {
+    session: TurnClientSession<T>,
+    result: TurnClientResult<()>,
+    recv_buf: Vec<u8>,
+}
+
+impl<T: WireTap> TurnSessionExit<T> {
+    /// A rejected CHANNEL-BIND ends the driver but leaves the allocation active.
+    /// Bound its cleanup and always return the original rejection. No further
+    /// writes are attempted after a transport failure or an explicit deletion.
+    pub async fn finish(mut self, budget: Duration) -> TurnClientResult<()> {
+        if matches!(
+            self.result,
+            Err(TurnClientError::Protocol(TurnFailure::Rejected {
+                operation: TurnOperation::ChannelBind,
+                ..
+            }))
+        ) {
+            let budget = budget.min(self.session.engine.config().tx_config.reliable_timeout);
+            let cleanup = tokio::time::timeout(budget, self.session.release(&mut self.recv_buf))
+                .await
+                .unwrap_or(Err(TurnFailure::ReleaseUnconfirmed.into()));
+            if let Err(error) = cleanup {
+                log_failure!(
+                    WARN,
+                    "turn.release",
+                    &error,
+                    error.diagnostic_or("turn.release"),
+                    "TURN release also failed after channel rejection"
+                );
+            }
+        }
+        self.session.obs.close(if self.result.is_ok() {
+            "turn.client_closed"
+        } else {
+            "turn.client_failed"
+        });
+        self.result
     }
 }
 
@@ -463,7 +529,8 @@ impl<T: WireTap> TurnClientSession<T> {
             tls,
         } = config;
         let reliable = control_transport.is_reliable();
-        if !config.tx_config.is_representable(reliable) {
+        if !config.tx_config.is_representable(reliable) || !config.tx_config.is_representable(true)
+        {
             return Err(TurnClientError::InvalidTimeout);
         }
         let server_addr = config.server_addr;
@@ -674,19 +741,25 @@ impl<T: WireTap> TurnClientSession<T> {
     }
 
     /// Run the single-loop TURN relay & maintenance driver until deallocation or error.
-    pub async fn run(mut self) -> TurnClientResult<()> {
-        let result = self.run_inner().await;
-        self.obs.close(if result.is_ok() {
-            "turn.client_closed"
-        } else {
-            "turn.client_failed"
-        });
-        result
+    pub async fn run(self) -> TurnClientResult<()> {
+        let budget = self.engine.config().tx_config.reliable_timeout;
+        self.drive().await.finish(budget).await
     }
 
-    async fn run_inner(&mut self) -> TurnClientResult<()> {
+    /// Split shutdown from driving when racing the driver against a probe.
+    /// Once this completes, retain its result and finish cleanup outside the race.
+    pub async fn drive(mut self) -> TurnSessionExit<T> {
+        let mut recv_buf = vec![0; 65_536];
+        let result = self.run_inner(&mut recv_buf).await;
+        TurnSessionExit {
+            session: self,
+            result,
+            recv_buf,
+        }
+    }
+
+    async fn run_inner(&mut self, recv_buf: &mut [u8]) -> TurnClientResult<()> {
         let server_addr = self.engine.server_addr();
-        let mut recv_buf = vec![0u8; 65_536];
 
         loop {
             let next_deadline = self
@@ -752,44 +825,95 @@ impl<T: WireTap> TurnClientSession<T> {
                                 }
                             }
                         }
-                        Some(TurnSessionCommand::Deallocate) | None => {
-                            let now = Instant::now();
-                            if let Some(pkt) = self.engine.start_deallocate(now)
-                                .ctx(TurnClientError::Encoding, |e| frame!("turn.deallocate").with_reason(e.diagnostic()))? {
-                                self.control.send_bytes(server_addr, &pkt, &mut self.tap).await?;
-                                self.obs.on_tx_bytes(pkt.len());
-                            }
-                            if T::ENABLED {
-                                self.tap.on_event(
-                                    now,
-                                    TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
-                                        stage: "deallocate",
-                                        server_addr,
-                                        relayed_addr: self.engine.relayed_addr(),
-                                        detail: String::new(),
-                                    }),
-                                );
-                            }
+                        Some(TurnSessionCommand::Deallocate { deadline, reply }) => {
+                            self.cmd_rx.close();
+                            self.pending_perms.clear();
+                            self.pending_connects.clear();
+                            let outcome = tokio::time::timeout_at(deadline, self.release(recv_buf))
+                                .await.map_err(|_| TurnFailure::ReleaseUnconfirmed)??;
+                            let _ = reply.send(outcome);
                             return Ok(());
+                        }
+                        None => {
+                            // Last handle dropped. Best effort only, with no orphan task.
+                            let budget = self.engine.config().tx_config.reliable_timeout;
+                            return tokio::time::timeout(budget, self.send_release())
+                                .await.map_err(|_| TurnFailure::ReleaseUnconfirmed)?;
                         }
                     }
                 }
-                recv = self.control.recv_packet(&mut recv_buf, server_addr, &mut self.tap) => {
+                recv = self.control.recv_packet(recv_buf, server_addr, &mut self.tap) => {
                     let (src, bytes) = recv?;
                     self.obs.on_rx_bytes(bytes.len());
                     let now = Instant::now();
                     let poll = self.engine.handle_packet(now, src, &bytes);
-                    if self.dispatch_poll(now, server_addr, poll).await? {
+                    if !matches!(self.dispatch_poll(now, server_addr, poll).await?, SessionProgress::Active) {
                         return Ok(());
                     }
                 }
                 _ = tokio::time::sleep_until(next_deadline.into()) => {
                     let now = Instant::now();
                     let poll = self.engine.handle_timeout(now);
-                    if self.dispatch_poll(now, server_addr, poll).await? {
+                    if !matches!(self.dispatch_poll(now, server_addr, poll).await?, SessionProgress::Active) {
                         return Ok(());
                     }
                 }
+            }
+        }
+    }
+
+    async fn send_release(&mut self) -> TurnClientResult<()> {
+        let server_addr = self.engine.server_addr();
+        let now = Instant::now();
+        let pkt = self
+            .engine
+            .start_deallocate(now)
+            .ctx(TurnClientError::Encoding, |e| {
+                frame!("turn.deallocate").with_reason(e.diagnostic())
+            })?
+            .ok_or(TurnClientError::Closed)?;
+        self.control
+            .send_bytes(server_addr, &pkt, &mut self.tap)
+            .await?;
+        self.obs.on_tx_bytes(pkt.len());
+        if T::ENABLED {
+            self.tap.on_event(
+                now,
+                TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
+                    stage: "deallocate_tx",
+                    server_addr,
+                    relayed_addr: self.engine.relayed_addr(),
+                    detail: String::new(),
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    async fn release(&mut self, recv_buf: &mut [u8]) -> TurnClientResult<TurnRelease> {
+        let server_addr = self.engine.server_addr();
+        self.send_release().await?;
+        loop {
+            let deadline = self
+                .engine
+                .next_timeout()
+                .ok_or(TurnFailure::ReleaseUnconfirmed)?;
+            let poll = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline.into()) => self.engine.handle_timeout(Instant::now()),
+                recv = self.control.recv_packet(recv_buf, server_addr, &mut self.tap) => {
+                    let (src, bytes) = recv?;
+                    self.obs.on_rx_bytes(bytes.len());
+                    self.engine.handle_packet(Instant::now(), src, &bytes)
+                }
+            };
+            match self
+                .dispatch_poll(Instant::now(), server_addr, poll)
+                .await?
+            {
+                SessionProgress::Released(outcome) => return Ok(outcome),
+                SessionProgress::Expired => return Err(TurnFailure::ReleaseUnconfirmed.into()),
+                SessionProgress::Active => {}
             }
         }
     }
@@ -799,7 +923,7 @@ impl<T: WireTap> TurnClientSession<T> {
         now: Instant,
         server_addr: SocketAddr,
         poll: TurnClientPoll,
-    ) -> TurnClientResult<bool> {
+    ) -> TurnClientResult<SessionProgress> {
         for tx in &poll.transmits {
             self.control
                 .send_bytes(server_addr, tx, &mut self.tap)
@@ -903,7 +1027,21 @@ impl<T: WireTap> TurnClientSession<T> {
                         );
                     }
                 }
-                TurnClientEvent::Closed => return Ok(true),
+                TurnClientEvent::Closed => return Ok(SessionProgress::Expired),
+                TurnClientEvent::Deallocated(outcome) => {
+                    if T::ENABLED {
+                        self.tap.on_event(
+                            now,
+                            TapEvent::Handshake(TapHandshakeEvent::TurnLifecycle {
+                                stage: "deallocated",
+                                server_addr,
+                                relayed_addr: self.engine.relayed_addr(),
+                                detail: outcome.label().to_owned(),
+                            }),
+                        );
+                    }
+                    return Ok(SessionProgress::Released(outcome));
+                }
                 TurnClientEvent::ConnectFailed { peer_addr, error } => {
                     if let Some(pos) = self
                         .pending_connects
@@ -929,7 +1067,7 @@ impl<T: WireTap> TurnClientSession<T> {
                 _ => {}
             }
         }
-        Ok(false)
+        Ok(SessionProgress::Active)
     }
 }
 
@@ -1018,6 +1156,22 @@ mod tests {
             .encode()
             .unwrap();
             server_sock.send_to(&data_ind, client_addr).await.unwrap();
+
+            let (n, _) = server_sock.recv_from(&mut buf).await.unwrap();
+            let delete = StunMessage::decode(&buf[..n]).unwrap();
+            assert_eq!(delete.message_method(), methods::REFRESH);
+            assert_eq!(
+                delete.get_attr::<Lifetime>().unwrap().unwrap().lifetime(),
+                0
+            );
+            let response = StunMessage::success_response(&delete)
+                .attr(&Lifetime::new(0))
+                .unwrap()
+                .finish(Signing::fingerprint().with_integrity_key(&key))
+                .unwrap()
+                .encode()
+                .unwrap();
+            server_sock.send_to(&response, client_addr).await.unwrap();
         });
 
         let tap = MemoryTap::new();
@@ -1066,7 +1220,11 @@ mod tests {
         assert_eq!(inbound.peer_addr, peer_addr);
         assert_eq!(&inbound.payload[..], b"pong-from-peer");
 
-        handle.deallocate().await.unwrap();
+        assert_eq!(handle.deallocate().await.unwrap(), TurnRelease::Confirmed);
+        assert!(matches!(
+            handle.deallocate().await,
+            Err(TurnClientError::Closed)
+        ));
         runner.await.unwrap().unwrap();
         server_task.await.unwrap();
 
@@ -1104,6 +1262,111 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn channel_rejection_releases_the_allocation_and_keeps_the_original_error() {
+        use turn_formats::error_codes::FORBIDDEN;
+
+        for acknowledge in [true, false] {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr().unwrap();
+            let tap = MemoryTap::new();
+            let relay = async {
+                let mut buf = [0; 2048];
+                let (n, src) = server.recv_from(&mut buf).await.unwrap();
+                let request = StunMessage::decode(&buf[..n]).unwrap();
+                assert_eq!(request.message_method(), methods::ALLOCATE);
+                let allocated = StunMessage::success_response(&request)
+                    .attr(&XorRelayedAddress::new("127.0.0.1:55111".parse().unwrap()))
+                    .unwrap()
+                    .attr(&Lifetime::new(600))
+                    .unwrap()
+                    .finish(Signing::fingerprint())
+                    .unwrap();
+                server
+                    .send_to(&allocated.encode().unwrap(), src)
+                    .await
+                    .unwrap();
+                loop {
+                    let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(src, from);
+                    let request = StunMessage::decode(&buf[..n]).unwrap();
+                    let response = match request.message_method() {
+                        methods::SEND => continue,
+                        methods::CHANNEL_BIND => StunMessage::error_response(&request)
+                            .attr(&ErrorCode::new(FORBIDDEN))
+                            .unwrap()
+                            .finish(Signing::fingerprint())
+                            .unwrap(),
+                        methods::REFRESH => {
+                            assert_eq!(
+                                request.get_attr::<Lifetime>().unwrap().unwrap().lifetime(),
+                                0
+                            );
+                            if !acknowledge {
+                                return;
+                            }
+                            let reply = StunMessage::success_response(&request)
+                                .attr(&Lifetime::new(0))
+                                .unwrap()
+                                .finish(Signing::fingerprint())
+                                .unwrap();
+                            server.send_to(&reply.encode().unwrap(), src).await.unwrap();
+                            return;
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    server
+                        .send_to(&response.encode().unwrap(), src)
+                        .await
+                        .unwrap();
+                }
+            };
+            let client = async {
+                let mut config = TurnClientConfig::new(address, "", "");
+                config.parameters.tx_config.reliable_timeout = Duration::from_millis(500);
+                let (handle, _rx, session) = TurnClientSession::allocate_with_tap(
+                    "127.0.0.1:0".parse().unwrap(),
+                    config,
+                    tap.clone(),
+                )
+                .await
+                .unwrap();
+                handle
+                    .send_to_peer(
+                        "127.0.0.1:59999".parse().unwrap(),
+                        Bytes::from_static(b"echo"),
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    session.run().await,
+                    Err(TurnClientError::Protocol(TurnFailure::Rejected {
+                        operation: TurnOperation::ChannelBind,
+                        status: FORBIDDEN
+                    }))
+                ));
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(client, relay)
+            })
+            .await
+            .expect("cleanup must use the existing allocation and a bounded deadline");
+            let events = tap.snapshot();
+            let count = |name: &str| {
+                events
+                    .iter()
+                    .filter(|(_, event)| {
+                        matches!(event, TapEvent::Handshake(
+                        TapHandshakeEvent::TurnLifecycle { stage, .. }
+                    ) if *stage == name)
+                    })
+                    .count()
+            };
+            assert_eq!(count("deallocate_tx"), 1);
+            assert_eq!(count("deallocated"), usize::from(acknowledge));
+        }
     }
 
     #[tokio::test]

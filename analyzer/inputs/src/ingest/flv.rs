@@ -32,8 +32,8 @@ use crate::{
     errors::{AnalyzerError, AnalyzerResult},
     ingest::IngestDraft,
     model::{
-        CodecKind, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, TrackId,
-        TrackKind,
+        CodecKind, FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, SubUnitId,
+        TrackId, TrackKind,
     },
     source::ByteSource,
 };
@@ -77,6 +77,56 @@ pub(crate) struct FlvConfigs {
     states: SnapshotVec<(usize, FlvConfig)>,
     composition: SnapshotVec<CompositionInput>,
     adjustments: SnapshotVec<ClockAdjustment>,
+    pictures: SnapshotVec<(FrameId, FlvPictureAccess)>,
+}
+
+/// A complete AVC or HEVC picture. The FLV declaration is independent
+/// of the first base picture and the NAL that permits random access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlvPictureAccess {
+    pub declared: FrameTypeFLV,
+    pub first_vcl: SubUnitId,
+    /// The IDR/IRAP itself, or AVC's preceding immediate recovery point SEI.
+    pub restart: Option<SubUnitId>,
+}
+
+impl FlvPictureAccess {
+    fn record(self, draft: &mut IngestDraft, frame: FrameId, packet: PacketId, dts_ms: i64) {
+        draft.container_configs.flv.pictures.push((frame, self));
+        let key = self.restart.is_some();
+        if key == (self.declared == FrameTypeFLV::KeyFrame) {
+            return;
+        }
+        let issues = &mut draft.container_configs.issues;
+        issues.push(DiagnosticIssue {
+            evidence: None,
+            id: DiagnosticId(issues.len() as u32),
+            code: "FLV_SYNC_CONFLICT".into(),
+            severity: DiagnosticSeverity::Warning,
+            title: "FLV seek flag disagrees with coded picture".into(),
+            detail: format!(
+                "Tag declares {:?}, coded random access is {key}",
+                self.declared
+            ),
+            frame_id: Some(frame),
+            packet_id: Some(packet),
+            timestamp_ms: Some(dts_ms),
+            measured_ms: None,
+            threshold_ms: None,
+        });
+    }
+}
+
+pub fn flv_picture_access(
+    session: &crate::AnalysisSession,
+    id: FrameId,
+) -> Option<FlvPictureAccess> {
+    let pictures = &session.builtin()?.container_configs.flv.pictures;
+    let index = pictures.partition_point(|(frame, _)| *frame < id);
+    pictures
+        .get(index)
+        .filter(|(frame, _)| *frame == id)
+        .map(|(_, access)| *access)
 }
 
 pub(crate) trait FlvSession {
@@ -575,6 +625,46 @@ fn process_decoded_flv_tag(
                         }
                         video::PrefixRead::Sample { field, failures } => {
                             framing.record_sample(frame_id, field, *slot, failures);
+                            // Only a complete NAL sample can overrule a tag's
+                            // seek hint. Never infer a restart from a damaged
+                            // prefix, an auxiliary layer or a later slice.
+                            let declared = match header {
+                                VideoTagHeader::Legacy(h) => h.frame_type,
+                                VideoTagHeader::Enhanced(h) => h.frame_type,
+                            };
+                            let access = if frame_corrupted {
+                                None
+                            } else if codec == crate::codecs::AVC {
+                                video::avc_picture_access(
+                                    body,
+                                    payload_range.start,
+                                    &draft.sub_units,
+                                    &sub_unit_ids,
+                                )
+                                .map(|p| FlvPictureAccess {
+                                    declared,
+                                    first_vcl: p.first_vcl,
+                                    restart: p.restart,
+                                })
+                            } else {
+                                result
+                                    .hevc_base_vcl
+                                    .map(|(first_vcl, ty)| FlvPictureAccess {
+                                        declared,
+                                        first_vcl,
+                                        restart: ty.is_random_access().then_some(first_vcl),
+                                    })
+                            };
+                            let key = access.is_some_and(|p| p.restart.is_some());
+                            if key {
+                                frame_kind = FrameKind::VideoKey;
+                                summary.push_str(" · random access");
+                            } else if frame_kind == FrameKind::VideoKey {
+                                frame_kind = FrameKind::VideoDelta;
+                            }
+                            if let Some(access) = access {
+                                access.record(draft, frame_id, packet_id, dts_ms);
+                            }
                         }
                     }
                 }
@@ -801,7 +891,7 @@ pub(crate) fn classify_video_header(
                     format!("{} End of Sequence", codec.short_name())
                 }
                 _ if kind == FrameKind::VideoKey => {
-                    format!("{} Keyframe (IDR)", codec.short_name())
+                    format!("{} Coded Frame (FLV keyframe flag)", codec.short_name())
                 }
                 _ => format!("{} Coded Frame", codec.short_name()),
             };
@@ -927,6 +1017,10 @@ mod tests {
             let offset = frame.byte_range.start;
             assert_eq!(live.flv_config_at(offset), local.flv_config_at(offset));
             assert_eq!(
+                flv_picture_access(&live, frame.id),
+                flv_picture_access(&local, frame.id)
+            );
+            assert_eq!(
                 serde_json::to_value(live.framing_evidence(frame.id)).unwrap(),
                 serde_json::to_value(local.framing_evidence(frame.id)).unwrap(),
             );
@@ -952,6 +1046,124 @@ mod tests {
             local.presentation().displays()
         );
         local
+    }
+
+    #[test]
+    fn nal_random_access_agrees_with_playback_even_when_the_tag_disagrees() {
+        use flv_adapter::{FlvDemuxState, flv_tag_to_media_frames};
+
+        let avc = [
+            tag_bytes(9, &[b"\x17\x01\0\0\0\0\0\0\x04\x41\x9a\x24\x6c"]),
+            tag_bytes(9, &[b"\x27\x01\0\0\0\0\0\0\x05\x65\x88\x84\0\x10"]),
+        ];
+        let hevc = [
+            tag_bytes(9, &[b"\x93hvc1\0\0\0\x03\x02\x01\xc0"]),
+            tag_bytes(9, &[b"\xa3hvc1\0\0\0\x03\x2a\x01\xa0"]),
+        ];
+        for tags in [avc, hevc] {
+            let s = video_file_and_capture(&tags);
+            let mut player = FlvDemuxState::default();
+            for (i, tag) in tags.into_iter().enumerate() {
+                let tag = FLVTag::decode_exact(tag).unwrap();
+                let decoded = flv_tag_to_media_frames(tag, &mut player).unwrap();
+                assert_eq!(decoded.len(), 1);
+                let key = decoded[0].is_video_key_frame();
+                assert_eq!(key, i == 1);
+                let frame = &s.frames[i];
+                assert_eq!(frame.kind == FrameKind::VideoKey, key, "{}", frame.summary);
+                assert_eq!(frame.gop_index, i as u32);
+                assert!(!frame.is_corrupted);
+                let evidence = flv_picture_access(&s, frame.id).unwrap();
+                assert_eq!(evidence.declared == FrameTypeFLV::KeyFrame, !key);
+                assert_eq!(evidence.first_vcl, frame.sub_units[0]);
+                assert_eq!(evidence.restart, key.then_some(frame.sub_units[0]));
+                assert!(
+                    s.frame_diagnostics(frame.id)
+                        .any(|d| d.code == "FLV_SYNC_CONFLICT")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn avc_recovery_binds_the_selected_sei_and_only_the_first_picture() {
+        let aud = b"\0\0\0\x02\x09\xf0";
+        let immediate = b"\0\0\0\x05\x06\x06\x01\xc4\x80";
+        let gradual = b"\0\0\0\x06\x06\x06\x02\x1f\x10\x80";
+        let non_idr = b"\0\0\0\x04\x41\x9a\x24\x6c";
+        let idr = b"\0\0\0\x05\x65\x88\x84\0\x10";
+        let key = b"\x17\x01\0\0\0";
+        let delta = b"\x27\x01\0\0\0";
+        let session = video_file_and_capture(&[
+            tag_bytes(9, &[delta, aud, immediate, non_idr]),
+            tag_bytes(9, &[key, gradual, non_idr]),
+            tag_bytes(9, &[key, non_idr, immediate, idr]),
+            tag_bytes(9, &[key, immediate, gradual, non_idr]),
+            tag_bytes(9, &[key, immediate]),
+            tag_bytes(9, &[key, idr, b"\0\0\0\x06\x41"]),
+        ]);
+        let first = &session.frames[0];
+        let access = flv_picture_access(&session, first.id).unwrap();
+        assert_eq!(access.first_vcl, first.sub_units[2]);
+        assert_eq!(access.restart, Some(first.sub_units[1]));
+        let sei = session.sub_unit(access.restart.unwrap()).unwrap();
+        assert_eq!(
+            session.source.slice_bytes(sei.byte_range.clone()).unwrap(),
+            &immediate[4..]
+        );
+        assert_eq!(first.kind, FrameKind::VideoKey);
+        for i in 1..=3 {
+            let frame = &session.frames[i];
+            let evidence = flv_picture_access(&session, frame.id).unwrap();
+            assert_eq!(evidence.restart, None);
+            assert_eq!(frame.kind, FrameKind::VideoDelta);
+            assert_eq!(frame.gop_index, 1);
+        }
+        assert_eq!(
+            flv_picture_access(&session, FrameId(2)).unwrap().first_vcl,
+            session.frames[2].sub_units[0]
+        );
+        assert!(session.frames[5].is_corrupted);
+        for i in [4, 5] {
+            let frame = &session.frames[i];
+            assert_ne!(frame.kind, FrameKind::VideoKey);
+            assert!(flv_picture_access(&session, frame.id).is_none());
+            assert!(
+                !session
+                    .frame_diagnostics(frame.id)
+                    .any(|d| d.code == "FLV_SYNC_CONFLICT")
+            );
+        }
+    }
+
+    #[test]
+    fn hevc_only_binds_a_complete_base_picture() {
+        let enhancement = b"\0\0\0\x03\x26\x09\xa0"; // layer 1 IDR
+        let base = b"\0\0\0\x03\x02\x01\xc0";
+        let idr = b"\0\0\0\x03\x26\x01\xa0";
+        let session = video_file_and_capture(&[
+            tag_bytes(9, &[b"\x93hvc1", enhancement, base]),
+            tag_bytes(9, &[b"\xa3hvc1", enhancement, idr]),
+            tag_bytes(9, &[b"\x93hvc1", enhancement]),
+            tag_bytes(9, &[b"\x93hvc1", idr, b"\0\0\0\x02\x02\0"]),
+        ]);
+        for i in [0, 1] {
+            let frame = &session.frames[i];
+            let access = flv_picture_access(&session, frame.id).unwrap();
+            assert_eq!(access.first_vcl, frame.sub_units[1]);
+            assert_eq!(access.restart, (i == 1).then_some(frame.sub_units[1]));
+        }
+        assert_eq!(session.frames[2].kind, FrameKind::Unit);
+        assert!(session.frames[3].is_corrupted);
+        for i in [2, 3] {
+            let frame = &session.frames[i];
+            assert!(flv_picture_access(&session, frame.id).is_none());
+            assert!(
+                !session
+                    .frame_diagnostics(frame.id)
+                    .any(|d| d.code == "FLV_SYNC_CONFLICT")
+            );
+        }
     }
 
     #[test]
@@ -1417,6 +1629,12 @@ mod tests {
         assert_ne!(s.frames[3].track_id, s.frames[4].track_id);
         assert_eq!(s.sample_nalu_length_size(FrameId(2)), Some(2));
         assert_eq!(s.sample_nalu_length_size(FrameId(4)), Some(4));
+        for i in [2, 4] {
+            let frame = &s.frames[i];
+            let source = flv_picture_access(&s, frame.id).unwrap();
+            assert_eq!(source.restart, Some(frame.sub_units[0]));
+            assert_eq!(source.first_vcl, frame.sub_units[0]);
+        }
         let history = &s.framing().unwrap().widths;
         assert_eq!(
             history.binding(FrameId(4)).unwrap().state,

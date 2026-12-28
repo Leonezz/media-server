@@ -102,8 +102,10 @@ impl HttpFlvSessionObs {
                 obs.audio_tags.inc();
                 obs.audio_sh_sent.store(true, Ordering::Relaxed);
                 obs.audio_codec.set(codec.get_codec_name().to_owned());
-                if matches!(codec, AudioCodecCommon::OPUS | AudioCodecCommon::AC3)
-                    || (enhanced && codec == AudioCodecCommon::MP3)
+                if matches!(
+                    codec,
+                    AudioCodecCommon::OPUS | AudioCodecCommon::AC3 | AudioCodecCommon::EAC3
+                ) || (enhanced && codec == AudioCodecCommon::MP3)
                 {
                     obs.enhanced_flv.store(true, Ordering::Relaxed);
                 }
@@ -118,8 +120,10 @@ impl HttpFlvSessionObs {
                     obs.audio_sh_sent.store(false, Ordering::Relaxed);
                     obs.audio_codec.set(codec.get_codec_name().to_owned());
                 }
-                if matches!(codec, AudioCodecCommon::OPUS | AudioCodecCommon::AC3)
-                    || (enhanced && codec == AudioCodecCommon::MP3)
+                if matches!(
+                    codec,
+                    AudioCodecCommon::OPUS | AudioCodecCommon::AC3 | AudioCodecCommon::EAC3
+                ) || (enhanced && codec == AudioCodecCommon::MP3)
                 {
                     obs.enhanced_flv.store(true, Ordering::Relaxed);
                 }

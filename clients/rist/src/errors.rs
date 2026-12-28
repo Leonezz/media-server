@@ -33,6 +33,10 @@ pub enum RistClientError {
     #[error("RIST IO error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[context]
+    #[error("RIST UDP bind failed")]
+    Bind,
+
     #[error("invalid RIST target: {0}")]
     InvalidTarget(&'static str),
 
@@ -53,6 +57,7 @@ impl Diagnostic for RistClientError {
             Self::Rtp(ref e) => return e.diagnostic(),
             Self::Wire(ref e) => return e.diagnostic(),
             Self::Io(ref e) => reason!("rist_client.io", os_error = e.raw_os_error().unwrap_or(0)),
+            Self::Bind(_) => reason!("rist_client.udp_bind"),
             Self::InvalidTarget(detail) => reason!("rist_client.invalid_target", detail),
             Self::Closed => reason!("rist_client.closed"),
         })

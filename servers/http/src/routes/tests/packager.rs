@@ -132,7 +132,9 @@ async fn full_packager_rejects_cold_and_already_published_misses_before_source_a
         .unwrap();
     publisher.ignore_control();
     send_first_part(&mut publisher).await;
-    let active = "/hls/v1/live/active/index.m3u8?tracks=video";
+    // Start with the same CMAF window through DASH. No HLS media segment
+    // has been advertised yet, so EOS makes this slot reclaimable.
+    let active = "/dash/v1/live/active/manifest.mpd?tracks=video";
     read_window_response(&app, active).await;
     assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
     // Another track selection on the same generation cannot supersede it.
@@ -180,10 +182,12 @@ async fn full_packager_rejects_cold_and_already_published_misses_before_source_a
     relay.close().await.unwrap();
     publisher.close().await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !std::str::from_utf8(&read_window_response(&app, active).await)
-            .unwrap()
-            .contains("#EXT-X-ENDLIST")
-        {
+        loop {
+            let body = read_window_response(&app, active).await;
+            let mpd = dash_formats::parser::parse_mpd(std::str::from_utf8(&body).unwrap()).unwrap();
+            if mpd.mpd_type == dash_formats::types::MpdType::Static {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
@@ -196,8 +200,32 @@ async fn full_packager_rejects_cold_and_already_published_misses_before_source_a
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
     read_window_response(&app, active).await;
+
+    // Sharing the same ended window with an HLS Media Playlist now commits
+    // the segment's lifetime (RFC 8216 §6.2.1). A new miss must be rejected
+    // before touching the source, and that exact resource must still work.
+    let playlist = read_window_response(&app, "/hls/v1/live/active/index.m3u8?tracks=video").await;
+    let hls_formats::playlist::HlsPlaylist::Media(media) =
+        hls_formats::parser::parse_playlist(std::str::from_utf8(&playlist).unwrap()).unwrap()
+    else {
+        panic!("expected HLS media playlist");
+    };
+    assert!(media.end_list);
+    let asset = format!("/hls/v1/live/active/{}", media.segments[0].uri);
+    let before = read_window_response(&app, &asset).await;
+    for path in UNPINNED_MANIFESTS {
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(manager.active_packager_count(), 1);
+    assert_eq!(read_window_response(&app, &asset).await, before);
     manager.shutdown_and_wait().await;
     task.abort();
 }

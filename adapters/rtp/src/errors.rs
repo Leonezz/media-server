@@ -15,7 +15,7 @@ pub enum RtpAdapterError {
     #[error("h264 sdp fmtp error: {0}")]
     H264Sdp(#[from] H264SDPError),
     #[error("mpeg4-generic sdp fmtp error: {0}")]
-    Mpeg4Sdp(#[from] RtpMpeg4Error),
+    Mpeg4Sdp(#[source] RtpMpeg4Error),
     #[error("sdp format error: {0}")]
     Sdp(#[from] SDPError),
     #[error("codec common error: {0}")]
@@ -52,6 +52,25 @@ pub enum RtpAdapterError {
     ExpectedConfiguration,
     #[error("unsupported telephone-event code {event}")]
     UnsupportedDtmfEvent { event: u8 },
+}
+
+impl From<RtpMpeg4Error> for RtpAdapterError {
+    fn from(error: RtpMpeg4Error) -> Self {
+        match error {
+            RtpMpeg4Error::CodecCommon(error) => Self::CodecCommon(error),
+            RtpMpeg4Error::ExpectedConfiguration => Self::ExpectedConfiguration,
+            RtpMpeg4Error::InvalidMapping {
+                field,
+                payload_type,
+                clock_rate,
+            } => Self::InvalidMapping {
+                field,
+                payload_type,
+                clock_rate,
+            },
+            error => Self::Mpeg4Sdp(error),
+        }
+    }
 }
 
 impl Diagnostic for RtpAdapterError {

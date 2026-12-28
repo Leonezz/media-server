@@ -82,6 +82,68 @@ fn frame_used_rebound_relay(tap: &MemoryTap, seq: u64) -> bool {
     false
 }
 
+#[tokio::test]
+async fn tcp_publication_eof_includes_the_first_sender_report_for_a_single_packet() {
+    use rtp_formats::rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket};
+    use wire_codec::WireDecode;
+
+    let env = TestWebRtcEnv::start(IceMode::Lite, true, Vec::new(), None).await;
+    let tap = MemoryTap::new();
+    let client = WebRtcClient::new(WebRtcClientConfig {
+        transport_policy: IceTransportPolicy::TcpOnly,
+        ..Default::default()
+    })
+    .with_tap(tap.clone());
+    let (input, frames) = mpsc::channel(1);
+    input
+        .send(super::media::make_opus_frame(0, 1))
+        .await
+        .unwrap();
+    drop(input);
+    let url = env.whip_url("live", "tcp_single_packet");
+    let report = timeout(Duration::from_secs(5), client.push(&url, frames, None))
+        .await
+        .expect("the last TCP receipt did not settle")
+        .unwrap();
+    assert_eq!(report.frames_published, 1);
+    let mut source = None;
+    let mut reports = Vec::new();
+    for (_, event) in tap.snapshot() {
+        let TapEvent::TransportUnit {
+            direction: TapDir::Tx,
+            kind,
+            payload,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        match kind {
+            TapTransportKind::Rtp {
+                transport: RtpWireTransport::TcpInterleaved { .. },
+                ssrc,
+                ..
+            } => {
+                assert!(source.replace(ssrc).is_none());
+            }
+            TapTransportKind::Rtcp {
+                transport: RtpWireTransport::TcpInterleaved { .. },
+            } => {
+                let compound = RtcpCompoundPacket::decode_exact(payload).unwrap();
+                for packet in compound.packets() {
+                    if let RtcpPacket::SenderReport(sr) = packet {
+                        assert_eq!(Some(sr.sender_ssrc), source);
+                        reports.push(sr.sender_info.sender_packet_count);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(reports, [1]);
+    env.tasks.shutdown().await;
+}
+
 pub(super) async fn turn_relay_and_tcp() {
     #[derive(Debug)]
     struct TurnLongTermAuth;
@@ -201,6 +263,13 @@ pub(super) async fn turn_relay_and_tcp() {
         let play_report = player.join().await;
         assert!(pub_report.frames_published > 0 && pub_report.bytes_sent > 0);
         assert!(play_report.frames_delivered > 0 && play_report.bytes_received > 0);
+        assert_eq!(play_report.ice_restarts, 1);
+        for report in [pub_report, play_report] {
+            let pair = report.selected_ice_pair.expect("TURN pair");
+            assert_eq!(pair.transport, "turn-udp");
+            assert_eq!(pair.local_type, "relay");
+            assert!(pair.nominated);
+        }
 
         let play_events = play_tap.snapshot();
         assert!(
@@ -271,6 +340,11 @@ pub(super) async fn turn_relay_and_tcp() {
         let play_report = player.join().await;
         assert!(pub_report.frames_published > 0 && pub_report.bytes_sent > 0);
         assert!(play_report.frames_delivered > 0 && play_report.bytes_received > 0);
+        for report in [pub_report, play_report] {
+            let pair = report.selected_ice_pair.expect("ICE-TCP pair");
+            assert_eq!(pair.transport, "tcp");
+            assert!(pair.nominated);
+        }
 
         let play_events = play_tap.snapshot();
         assert!(play_events.iter().any(|(_, ev)| matches!(

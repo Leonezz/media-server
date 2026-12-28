@@ -18,7 +18,8 @@
 use bytes::{Buf, Bytes};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectReport, StructSchema,
-    WireDecode, WireEncode, WireInspect, WireSchema,
+    WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireInspect, WireInspectWith,
+    WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -80,13 +81,30 @@ impl From<VpProfile> for u8 {
     }
 }
 
-/// VP Codec ISO Media File Format Binding v1.1, level table.
-///
-/// Per the VP Codec ISO Media File Format Binding specification, values outside
-/// `{10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62}` are undefined and forbidden.
+/// Both binding editions use FullBox version 1. A container reader cannot
+/// distinguish the edition from the box header. Only v1.0 defines level 0.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VpLevelPolicy {
+    #[default]
+    StrictV1_1,
+    AllowV1_0Undefined,
+}
+
+impl VpLevelPolicy {
+    pub fn parse(self, value: u8) -> Vp8CodecResult<VpLevel> {
+        if self == Self::AllowV1_0Undefined && value == VpLevel::Undefined.as_u8() {
+            return Ok(VpLevel::Undefined);
+        }
+        VpLevel::try_from_u8(value)
+    }
+}
+
+/// VP Codec ISO Media File Format Binding level table. Plain conversions
+/// use v1.1. An explicit policy is required for the v1.0 undefined code.
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VpLevel {
+    Undefined = 0,
     #[default]
     L1_0 = 10,
     L1_1 = 11,
@@ -149,6 +167,7 @@ impl VpLevel {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Undefined => "Undefined (VP-ISOBMFF 1.0)",
             Self::L1_0 => "1.0",
             Self::L1_1 => "1.1",
             Self::L2_0 => "2.0",
@@ -311,7 +330,11 @@ pub struct VpCodecConfigurationRecord {
         note = "Must be 0 for VP8; 0..=3 for VP9 matching bitDepth and chromaSubsampling."
     )]
     pub profile: VpProfile,
-    /// Level code from the VP codec level table, in tenths of a level.
+    /// Level in tenths, or the explicit undefined code from VP-ISOBMFF 1.0.
+    #[wire(
+        reference(spec = media_standards::VP_ISOBMFF_1_0, role = value_table),
+        note = "Level 0 is Undefined in v1.0 and absent from v1.1."
+    )]
     pub level: VpLevel,
     /// Bit depth per luma and chroma sample.
     #[wire(
@@ -416,11 +439,13 @@ impl VpCodecConfigurationRecord {
 
     /// Decode either a 12-byte `FullBox`-prefixed `vpcC` (`[0x01, flags..]` + 8-byte record,
     /// used by FFmpeg/OBS Enhanced FLV) or an 8-byte bare `VPCodecConfigurationRecord`.
+    /// Container interchange accepts the v1.0 undefined level without guessing a level.
     pub fn decode_vpcc_flexible(raw: &[u8], codec: VpCodec) -> Vp8CodecResult<Self> {
+        let policy = VpLevelPolicy::AllowV1_0Undefined;
         let record = if raw.len() == Self::LEN {
-            Self::decode_exact(raw)?
+            Self::decode_with_exact(raw, policy)?
         } else {
-            VpcCFullBox::decode_exact(raw)?.checked_record()?
+            VpcCFullBox::decode_with_exact(raw, policy)?.checked_record()?
         };
         record.validate_for(codec)?;
         Ok(record)
@@ -430,10 +455,11 @@ impl VpCodecConfigurationRecord {
         bytes: Bytes,
         codec: VpCodec,
     ) -> InspectReport<Self, Vp8CodecError> {
+        let policy = VpLevelPolicy::AllowV1_0Undefined;
         let mut report = if bytes.len() == Self::LEN {
-            Self::inspect_bytes(bytes)
+            Self::inspect_bytes_with(bytes, policy)
         } else {
-            let InspectReport { parsed, tree } = VpcCFullBox::inspect_bytes(bytes);
+            let InspectReport { parsed, tree } = VpcCFullBox::inspect_bytes_with(bytes, policy);
             InspectReport {
                 parsed: parsed.and_then(VpcCFullBox::checked_record),
                 tree,
@@ -444,6 +470,14 @@ impl VpCodecConfigurationRecord {
             Ok(record)
         });
         report
+    }
+
+    /// Container counterpart to `decode_vpcc_flexible`. Preserve the actual
+    /// declaration, including v1.0 level 0, in a canonical version-1 FullBox.
+    pub fn encode_vpcc(self, codec: VpCodec) -> Vp8CodecResult<Bytes> {
+        self.validate_for(codec)?;
+        self.into_full_box()
+            .encode_with_to_bytes(VpLevelPolicy::AllowV1_0Undefined)
     }
 
     /// VP Codec ISO Media File Format Binding, Configuration Box semantics.
@@ -496,9 +530,21 @@ impl WireInspect for VpCodecConfigurationRecord {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(c, VpLevelPolicy::StrictV1_1)
+    }
+}
+
+impl WireInspectWith<VpLevelPolicy> for VpCodecConfigurationRecord {
+    type Error = Vp8CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        policy: VpLevelPolicy,
+    ) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let profile = c.try_map_u8(f.profile, VpProfile::try_from_u8)?;
-        let level = c.try_map_u8(f.level, VpLevel::try_from_u8)?;
+        let level = c.try_map_u8(f.level, |v| policy.parse(v))?;
         let (bit_depth, chroma_subsampling, video_full_range_flag) = c
             .msb_fields::<1, _, _, Vp8CodecError, _>(f.pixel_format, |b| {
                 let bit_depth =
@@ -554,10 +600,38 @@ impl WireDecode for VpCodecConfigurationRecord {
     }
 }
 
+impl WireDecodeWith<VpLevelPolicy> for VpCodecConfigurationRecord {
+    type Error = Vp8CodecError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        policy: VpLevelPolicy,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, policy)
+    }
+}
+
 impl WireEncode for VpCodecConfigurationRecord {
     type Error = Vp8CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.encode_with(writer, VpLevelPolicy::StrictV1_1)
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        Self::LEN
+    }
+}
+
+impl WireEncodeWith<VpLevelPolicy> for VpCodecConfigurationRecord {
+    type Error = Vp8CodecError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        policy: VpLevelPolicy,
+    ) -> Result<(), Self::Error> {
+        policy.parse(self.level.as_u8())?;
         writer.write_u8(self.profile.as_u8());
         writer.write_u8(self.level.as_u8());
         let b2 = (self.bit_depth.as_u8() << 4)
@@ -571,7 +645,7 @@ impl WireEncode for VpCodecConfigurationRecord {
         Ok(())
     }
 
-    fn encoded_size_hint(&self) -> usize {
+    fn encoded_size_hint_with(&self, _: &VpLevelPolicy) -> usize {
         Self::LEN
     }
 }
@@ -669,6 +743,18 @@ impl WireInspect for VpcCFullBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(c, VpLevelPolicy::StrictV1_1)
+    }
+}
+
+impl WireInspectWith<VpLevelPolicy> for VpcCFullBox {
+    type Error = Vp8CodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        policy: VpLevelPolicy,
+    ) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let _version = c.try_map_u8(f.version, |version| {
             if version != VPCC_FULLBOX_VERSION_1 {
@@ -677,7 +763,9 @@ impl WireInspect for VpcCFullBox {
             Ok(version)
         })?;
         let flags = VpcCFlags(c.u24_be(f.flags)?);
-        let record = c.scope(f.record, VpCodecConfigurationRecord::decode_wire)?;
+        let record = c.scope(f.record, |c| {
+            VpCodecConfigurationRecord::decode_wire_with(c, policy)
+        })?;
         Ok(Self { flags, record })
     }
 }
@@ -691,16 +779,45 @@ impl WireDecode for VpcCFullBox {
     }
 }
 
+impl WireDecodeWith<VpLevelPolicy> for VpcCFullBox {
+    type Error = Vp8CodecError;
+
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        policy: VpLevelPolicy,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_wire_with(reader, policy)
+    }
+}
+
 impl WireEncode for VpcCFullBox {
     type Error = Vp8CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        writer.write_u8(VPCC_FULLBOX_VERSION_1);
-        writer.write_u24_be(self.flags.get())?;
-        self.record.encode(writer)
+        self.encode_with(writer, VpLevelPolicy::StrictV1_1)
     }
 
     fn encoded_size_hint(&self) -> usize {
+        Self::LEN
+    }
+}
+
+impl WireEncodeWith<VpLevelPolicy> for VpcCFullBox {
+    type Error = Vp8CodecError;
+
+    fn encode_with(
+        &self,
+        writer: &mut ByteWriter<'_>,
+        policy: VpLevelPolicy,
+    ) -> Result<(), Self::Error> {
+        writer.transaction(|writer| {
+            writer.write_u8(VPCC_FULLBOX_VERSION_1);
+            writer.write_u24_be(self.flags.get())?;
+            self.record.encode_with(writer, policy)
+        })
+    }
+
+    fn encoded_size_hint_with(&self, _: &VpLevelPolicy) -> usize {
         Self::LEN
     }
 }

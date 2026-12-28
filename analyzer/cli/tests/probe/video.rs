@@ -408,6 +408,72 @@ fn fmo_capabilities_match_decode_and_explicit_group_membership() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn avc_block_and_pixel_probes_change_units_at_the_slice_boundary() {
+    let file = "../decode/tests/avc_cavlc.h264";
+    let session = analyzer_inputs::Inputs::open_file(file).unwrap();
+    let id = session
+        .frames
+        .iter()
+        .rfind(|f| f.kind == analyzer_inputs::FrameKind::VideoKey)
+        .unwrap()
+        .id
+        .0
+        .to_string();
+    let blocks = report(&["video", "blocks", file, "--record", &id]);
+    let rows = blocks["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 16);
+    let mut units = Vec::new();
+    for (xy, address, slice, y) in [("63,31", 7, 0, 80), ("63,32", 11, 1, 160)] {
+        let query = |op| report(&["video", op, file, "--record", &id, "--xy", xy]);
+        let selected = query("blocks");
+        let row = &selected["data"]["rows"][0];
+        assert_eq!(row["address"], address);
+        assert_eq!(row["slice"], slice);
+        let unit = row["unit_id"].as_u64().unwrap();
+        assert_eq!(rows[address]["unit_id"], unit);
+        assert!(!units.contains(&unit));
+        units.push(unit);
+        let pixel = query("pixel");
+        assert_eq!(pixel["data"]["unit_id"], unit);
+        assert_eq!(pixel["data"]["samples"]["value"], y);
+        let trace = query("trace");
+        assert_eq!(trace["data"]["unit_id"], unit);
+        let node = &trace["data"]["graph"]["nodes"][0];
+        let native = &pixel["data"]["native"];
+        assert_eq!(node["value"], y);
+        assert_eq!(native["slice"], unit);
+        assert_eq!(node["slice"], unit);
+        assert_eq!(native["origin"]["unit"], unit);
+        assert_eq!(native["origin"]["bits"], node["origin"]["bits"]);
+        assert_eq!(native["slice_bytes"], node["slice_bytes"]);
+        let syntax = report(&[
+            "inspect",
+            file,
+            "--record",
+            &id,
+            "--layer",
+            "unit",
+            "--sub-unit",
+            &slice.to_string(),
+            "--deep",
+            "--path",
+            &format!("macroblock[{address}]"),
+            "--depth",
+            "0",
+        ]);
+        assert_eq!(syntax["data"]["layers"][0]["unit_id"], unit);
+        let span = &syntax["data"]["rows"][0]["span"];
+        let base = 8 * native["slice_bytes"]["start"].as_u64().unwrap();
+        for (index, bound) in ["start", "end"].into_iter().enumerate() {
+            let bit = native["origin"]["bits"][bound].as_u64().unwrap();
+            assert_eq!(span["bits"][index], bit);
+            assert_eq!(span["media_bits"][index], base + bit);
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn mbaff_rows_cover_every_line_once_and_report_native_chroma_addresses() {
     let path = "../../codec/h264/tests/fixtures/mbaff-direct-temporal.264";
     for (operation, n) in [("blocks", 36), ("motion", 576)] {

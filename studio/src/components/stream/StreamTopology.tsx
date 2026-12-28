@@ -225,7 +225,7 @@ export function StreamTopology({
           },
         ],
         footerLeft: `PLI 转发/限流: ${gs.keyframe_requests_forwarded}/${gs.keyframe_requests_throttled}`,
-        footerRight: `拉流 ${players} · CMAF 窗口 ${windows + detachedWindows.length}`,
+        footerRight: `拉流 ${players} · 分片窗口 ${windows + detachedWindows.length}`,
         status: streamClosed ? 'closed' : 'ok',
         pliThrottleFlash: Boolean(pliFlash?.throttled),
       },

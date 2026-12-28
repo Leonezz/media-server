@@ -206,10 +206,16 @@ jobs:
           for package in wire-codec flv-formats rtp-formats rtsp-formats stun-formats turn-formats; do
             cargo check --target-dir "$MIN_TARGET" -p "$package" --no-default-features --features framed
           done
-          for feature in media-types codecs; do
+          for feature in media-types aac-fmtp codecs; do
             check_deps rtp-formats "$pure|media-core" --no-default-features --features "$feature"
             cargo check --target-dir "$MIN_TARGET" -p rtp-formats --no-default-features --features "$feature"
           done
+          # Negotiating AAC must not pull in packetizers or session state.
+          check_deps rtp-formats 'tracing|observability|rtp-session|[a-z0-9-]+-adapter' --no-default-features --features aac-fmtp
+          cargo test --target-dir "$MIN_TARGET" -p rtp-formats --no-default-features --features aac-fmtp --lib
+          check_deps rtp-adapter 'rtp-session' --no-default-features
+          check_deps rtp-adapter "$pure" --no-default-features --features opus-red
+          cargo test --target-dir "$MIN_TARGET" -p rtp-adapter --no-default-features --features opus-red --lib opus_red
           # Minimal MP4 readers preserve AV2 sample slots without linking an OBU parser.
           cargo test --target-dir "$MIN_TARGET" -p mp4-formats --no-default-features --test av2_vvc --test format_tests
           check_deps mp4-formats "$pure|media-core" --no-default-features --features av2
@@ -369,10 +375,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
-      - name: Install GPUI build dependencies
+      - name: Install GPUI build dependencies and FFmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libxkbcommon-dev libasound2-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libxkbcommon-dev libasound2-dev ffmpeg
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - name: Run workspace tests
@@ -381,6 +387,10 @@ jobs:
         run: cargo nextest run -p observability -p yams --features yams/full-observability --profile ci
       - name: Test headless deep analysis
         run: cargo nextest run -p analyzer-cli --features deep-analysis --profile ci
+      - name: Decode FFmpeg fixtures with the Analyzer CLI
+        run: >-
+          cargo nextest run -p analyzer-cli --test probe --features deep-analysis --profile ci
+          --run-ignored only --no-tests fail -E 'test(ffmpeg)'
       - name: Test interactive probe with and without decoders
         run: |
           for features in tui tui,deep-analysis; do
@@ -409,7 +419,7 @@ jobs:
       - name: Test cross-platform packages on Windows
         run: >-
           cargo nextest run --profile ci
-          --features yams-diagnostics/test-support,observability/cpu-stats
+          --features yams-diagnostics/test-support,observability/cpu-stats,analyzer-gpui/diagnostics
           -p yams-diagnostics
           -p observability
           -p sdp-formats
@@ -421,7 +431,49 @@ jobs:
           -p stun_client
           -p analyzer-live
           -p analyzer-gpui
+      - name: Test Windows Analyzer audio and AVC slice inspection
+        run: >-
+          cargo nextest run --profile ci -p analyzer-cli -p analyzer-runtime
+          --features analyzer-cli/deep-analysis --test probe --test audio
+          -E 'binary_id(=analyzer-runtime::audio) | test(audio::) |
+          test(avc_block_and_pixel_probes_change_units_at_the_slice_boundary)'
       - name: Test client and server library units on Windows
         run: cargo nextest run --profile ci -p yam_client -p yam_server --lib
       - name: Test client recording replacement on Windows
         run: cargo nextest run --profile ci -p yam_client --test recording_and_redaction
+      - name: Check the Windows observability feature graph
+        shell: pwsh
+        run: |
+          $graph = cargo tree --color never -p yams --features full-observability --edges normal,build --prefix none --format '{p}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($graph -match '^(pprof|fxprof-processed-profile) v') {
+            throw 'A SIGPROF dependency entered the Windows server build'
+          }
+          if (-not ($graph -match '^opentelemetry-otlp v')) {
+            throw 'The Windows full-observability build lost its OTLP exporter'
+          }
+          cargo check -p observability --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check -p observability --no-default-features --features cpu-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check -p observability --no-default-features --features otlp
+      - name: Build Windows media and scheduling endpoints with full observability
+        run: cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler --features full-observability
+      - name: Install FFmpeg for Windows integration tests
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Inspect FFmpeg fixtures with the Windows Analyzer CLI
+        run: >-
+          cargo nextest run -p analyzer-cli --test probe --profile ci
+          --run-ignored only --no-tests fail -E 'test(ffmpeg)'
+      - name: Check graceful withdrawal and lease expiry on Windows
+        run: python -X utf8 tests/cluster_poc.py
+      - name: Test Windows CPU capabilities and authorized HTTP responses
+        run: >-
+          cargo nextest run --profile ci --lib -p observability -p http-server
+          --features observability/otlp,http-server/cpu-profiling
+          -E 'package(=observability) | test(cpu_profile_capabilities_match_authorized_routes)'

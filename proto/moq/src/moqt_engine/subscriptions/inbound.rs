@@ -136,7 +136,9 @@ impl MoqtSessionEngine {
             );
             self.remember_retired_alias(alias);
         }
-        self.evict_subgroups(Some(alias));
+        // The cancelled OK identifies the track. A replacement request
+        // issued before a buffered stream started can still own that stream.
+        self.evict_subgroups(None);
     }
 
     pub(super) fn retire_inbound_alias(&mut self, id: RequestId, alias: TrackAlias) {

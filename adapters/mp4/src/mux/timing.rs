@@ -103,18 +103,22 @@ pub(super) const DEFAULT_VIDEO_STEP_NS: u64 = 33_333_333;
 const MAX_SAMPLE_STEP_NS: u64 = 10_000_000_000;
 
 /// The only estimate we need is the duration of a video sample without lookahead.
-/// A repeated slow interval establishes a new frame rate. A single missed frame
-/// or longer pause keeps the old cadence for both sides of the gap.
+/// A repeated outlier establishes a new frame rate. A single short VFR
+/// interval must not turn the next ordinary interval into a missing frame.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Cadence {
     pub(crate) last_ns: Option<u64>,
     step_ns: Option<u64>,
-    slow_interval_ns: Option<u64>,
+    candidate_ns: Option<u64>,
 }
 
 impl Cadence {
     pub(crate) fn step_ns(self) -> u64 {
-        self.step_ns.unwrap_or(DEFAULT_VIDEO_STEP_NS)
+        // For an unbounded tail use the latest continuous interval, even
+        // when a shorter interval is still provisional for gap detection.
+        // A suspected pause must never extend the preceding picture.
+        let step = self.step_ns.unwrap_or(DEFAULT_VIDEO_STEP_NS);
+        self.candidate_ns.map_or(step, |delta| step.min(delta))
     }
 
     pub(super) fn after(self, dts_ns: u64) -> (Self, bool) {
@@ -128,17 +132,23 @@ impl Cadence {
         let Some(delta) = dts_ns.checked_sub(previous).filter(|d| *d > 0) else {
             return (self, false);
         };
-        next.slow_interval_ns = None;
+        next.candidate_ns = None;
         if delta > MAX_SAMPLE_STEP_NS {
             return (next, true);
         }
-        if self.step_ns.is_some_and(|step| delta >= step * 2)
-            && !self
-                .slow_interval_ns
-                .is_some_and(|prev| prev.abs_diff(delta) <= prev.min(delta) / 4)
-        {
-            next.slow_interval_ns = Some(delta);
-            return (next, true);
+        if let Some(step) = self.step_ns {
+            let gap = delta >= step * 2;
+            // Keep the actual DTS delta as lookahead. Only the prediction
+            // for a future sample needs confirmation of a faster cadence.
+            let shorter = delta < step - step / 4;
+            if (gap || shorter)
+                && !self.candidate_ns.is_some_and(|prev| {
+                    (prev < step) == shorter && prev.abs_diff(delta) <= prev.min(delta) / 4
+                })
+            {
+                next.candidate_ns = Some(delta);
+                return (next, gap);
+            }
         }
         next.step_ns = Some(delta);
         (next, false)

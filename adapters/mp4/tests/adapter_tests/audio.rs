@@ -8,6 +8,7 @@ use mp4_adapter::{
 };
 
 pub(super) const AC3: &[u8] = include_bytes!("../../../../codec/ac3/tests/surround.ac3");
+const EAC3: &[u8] = include_bytes!("../../../../codec/ac3/tests/mono.eac3");
 
 pub(super) fn mp3(mpeg1: bool) -> Bytes {
     // Empty side information and main data. MPEG-1 stereo, 48 kHz, 160 kb/s,
@@ -271,43 +272,47 @@ fn high_rate_aac_keeps_mp4a_version_zero_and_exact_output_clock() {
     }
 }
 
-#[test]
-#[ignore = "requires FFmpeg with an AAC decoder"]
-fn ffmpeg_decodes_high_rate_aac_on_the_output_clock() {
+fn ffmpeg_framecrc(data: &[u8], label: &str) -> String {
     use std::{
         io::Write,
         process::{Command, Stdio},
     };
+    let mut decoder = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "framecrc",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    decoder.stdin.take().unwrap().write_all(data).unwrap();
+    let output = decoder.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{label}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+#[ignore = "requires FFmpeg with an AAC decoder"]
+fn ffmpeg_decodes_high_rate_aac_on_the_output_clock() {
     for &(raw, rate, ticks) in AAC_CLOCK_CASES {
         for (kind, data) in aac_clock_outputs(raw, rate) {
-            let mut decoder = Command::new("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-xerror",
-                    "-i",
-                    "pipe:0",
-                    "-map",
-                    "0:a:0",
-                    "-c:a",
-                    "pcm_s16le",
-                    "-f",
-                    "framecrc",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            decoder.stdin.take().unwrap().write_all(&data).unwrap();
-            let output = decoder.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "{kind} {raw:x?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let report = String::from_utf8(output.stdout).unwrap();
+            let report = ffmpeg_framecrc(&data, &format!("{kind} {raw:x?}"));
             assert!(
                 report
                     .lines()
@@ -416,6 +421,14 @@ fn sample_entries_and_clocks_roundtrip_without_inventing_an_audio_configuration(
         (AudioCodecCommon::MP3, mp3(true), "mp4a.6b", 48_000, 2, 1152),
         (AudioCodecCommon::MP3, mp3(false), "mp4a.69", 24_000, 1, 576),
         (
+            AudioCodecCommon::EAC3,
+            Bytes::from_static(EAC3),
+            "ec-3",
+            48_000,
+            1,
+            1536,
+        ),
+        (
             AudioCodecCommon::AC3,
             Bytes::from_static(AC3),
             "ac-3",
@@ -434,6 +447,9 @@ fn sample_entries_and_clocks_roundtrip_without_inventing_an_audio_configuration(
         if let SampleEntry::Ac3 { audio, dac3, .. } = &entry {
             assert_eq!(audio.channel_count, 2);
             assert_eq!(&dac3[..], &[0x10, 0x3c, 0xc0]);
+        } else if let SampleEntry::Eac3 { audio, dec3, .. } = &entry {
+            assert_eq!(audio.channel_count, 2);
+            assert_eq!(&dec3[..], &[2, 0, 0x20, 2, 0]);
         } else {
             assert!(matches!(
                 decode_sample_entry(&entry).unwrap(),
@@ -464,6 +480,9 @@ fn sample_entries_and_clocks_roundtrip_without_inventing_an_audio_configuration(
                 match source.payload {
                     SamplePayload::Description(span) if codec == AudioCodecCommon::AC3 => {
                         assert_eq!(span.size, 3)
+                    }
+                    SamplePayload::Description(span) if codec == AudioCodecCommon::EAC3 => {
+                        assert_eq!(span.size, 5)
                     }
                     SamplePayload::InBand if codec == AudioCodecCommon::MP3 => {}
                     other => panic!("wrong configuration origin: {other:?}"),
@@ -504,6 +523,374 @@ fn sample_entries_and_clocks_roundtrip_without_inventing_an_audio_configuration(
             }
         }
     }
+}
+
+#[test]
+fn fast_start_eac3_selection_precedes_the_first_validated_audio_sample() {
+    let [audio_config, mut audio] = frames(AudioCodecCommon::EAC3, Bytes::from_static(EAC3));
+    let MediaFrame::Audio { frame_info, .. } = &mut audio else {
+        unreachable!()
+    };
+    frame_info.timestamp_nano = 80_000_000;
+    let mut video = build_h264_and_opus_test_frames()
+        .into_iter()
+        .filter(MediaFrame::is_video);
+    let video_config = video.next().unwrap();
+    let key = video.next().unwrap();
+    let idr = |ms| {
+        let mut frame = key.clone();
+        let MediaFrame::Video { frame_info, .. } = &mut frame else {
+            unreachable!()
+        };
+        frame_info.timestamp = MediaFrameTimestamp::with_timestamp_ms(ms);
+        frame
+    };
+    let movie = mux(&[video_config, audio_config, idr(0), idr(40), audio], false);
+    let input = super::roundtrip::edit_fast_start(movie, |_| {});
+    let mut reader = Fmp4StreamDemuxer::open(NoSeek(&input[..]), Default::default()).unwrap();
+    assert!(!reader.file_info().is_fragmented);
+    assert_eq!(reader.file_info().audio_track_id, Some(2));
+    let mut output = Vec::new();
+    let mut recorder = Fmp4Muxer::new(&mut output, Default::default()).with_expected_audio();
+    let mut keys = 0;
+    let mut configured = false;
+    while let Some(frame) = reader.next_frame().unwrap() {
+        keys += usize::from(frame.is_video_key_frame());
+        if let MediaFrame::AudioConfig { .. } = &frame {
+            assert_eq!(keys, 2);
+            configured = true;
+        }
+        if let MediaFrame::Audio {
+            payload,
+            frame_info,
+        } = &frame
+        {
+            assert!(configured);
+            assert_eq!(payload.as_ref(), EAC3);
+            assert_eq!(frame_info.timestamp_nano, 80_000_000);
+        }
+        recorder.write_frame(&frame).unwrap();
+    }
+    let stats = recorder.finish().unwrap();
+    assert_eq!((stats.video_frames, stats.audio_frames), (2, 1));
+}
+
+#[test]
+fn large_eac3_first_sample_uses_the_packet_limit_in_file_and_pipe() {
+    // Two six-block independent services, each with 2048 extra fill bytes.
+    // The headers encode substream IDs 0 and 1, and 1152 words per frame.
+    let mut raw = Vec::new();
+    for (codes, crc) in [(0x047f_u16, 0xfa0f_u16), (0x0c7f, 0x69c4)] {
+        raw.extend_from_slice(&EAC3[..2]);
+        raw.extend_from_slice(&codes.to_be_bytes());
+        raw.extend_from_slice(&EAC3[4..EAC3.len() - 2]);
+        raw.resize(raw.len() + 2048, 0);
+        raw.extend_from_slice(&crc.to_be_bytes());
+    }
+    let raw = Bytes::from(raw);
+    let input = frames(AudioCodecCommon::EAC3, raw.clone());
+    let flat = super::roundtrip::edit_fast_start(mux(&input, false), |_| {});
+    for data in [flat, mux(&input, true)] {
+        let mut file = Mp4Demuxer::open(Cursor::new(&data), Default::default()).unwrap();
+        let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&data[..]), Default::default()).unwrap();
+        for frames in [
+            std::iter::from_fn(|| file.next_frame().unwrap()).collect::<Vec<_>>(),
+            std::iter::from_fn(|| pipe.next_frame().unwrap()).collect::<Vec<_>>(),
+        ] {
+            let [
+                MediaFrame::Metadata { .. },
+                MediaFrame::AudioConfig { config, .. },
+                MediaFrame::Audio { payload, .. },
+            ] = frames.as_slice()
+            else {
+                panic!("expected one configured E-AC-3 sample")
+            };
+            assert!(matches!(config.as_ref(), AudioConfig::Eac3(cfg) if cfg.streams().len() == 2));
+            assert_eq!(payload, &raw);
+        }
+    }
+}
+
+#[test]
+fn flat_protected_audio_confirms_configuration_from_the_first_clear_sample() {
+    use mp4_adapter::cenc::{CencKey, CencKeyRing, CencProtectionConfig, encrypt_sample};
+
+    for (codec, raw) in [
+        (AudioCodecCommon::MP3, mp3(true)),
+        (AudioCodecCommon::AC3, Bytes::from_static(AC3)),
+    ] {
+        let key = CencKey::new([3; 16], [9; 16]);
+        let iv = [7; 16];
+        let protection = CencProtectionConfig::cbcs(key.clone(), iv);
+        let mut data =
+            super::roundtrip::edit_fast_start(mux(&frames(codec, raw.clone()), false), |movie| {
+                let entry = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0];
+                *entry = entry
+                    .into_encrypted(
+                        protection.scheme.fourcc(),
+                        0x0001_0000,
+                        protection.to_tenc(false),
+                    )
+                    .unwrap();
+            });
+        let start = data.len() - raw.len();
+        assert_eq!(&data[start..], &raw[..]);
+        let (crypt, skip) = protection.pattern_for(false);
+        encrypt_sample(
+            protection.scheme,
+            &key,
+            &iv,
+            crypt,
+            skip,
+            &mut data[start..],
+            &[],
+        )
+        .unwrap();
+        let config = Mp4DemuxConfig {
+            cenc_keys: CencKeyRing::new().with_key(key),
+            ..Default::default()
+        };
+        let mut file = Mp4Demuxer::open(Cursor::new(&data), config.clone()).unwrap();
+        let mut pipe = Fmp4StreamDemuxer::open(NoSeek(&data[..]), config).unwrap();
+        for frames in [
+            std::iter::from_fn(|| file.next_frame().unwrap()).collect::<Vec<_>>(),
+            std::iter::from_fn(|| pipe.next_frame().unwrap()).collect::<Vec<_>>(),
+        ] {
+            assert!(matches!(frames.as_slice(), [
+                MediaFrame::Metadata { .. },
+                MediaFrame::AudioConfig { config, .. },
+                MediaFrame::Audio { payload, .. },
+            ] if AudioCodecCommon::from(config.as_ref()) == codec && *payload == raw));
+        }
+        for info in [file.file_info(), pipe.file_info()] {
+            assert_eq!(info.total_audio_samples, 1);
+            assert_eq!(info.audio_codec, Some(codec));
+        }
+    }
+}
+
+#[test]
+fn first_audio_sample_is_bounded_by_its_description_before_reading_media() {
+    for (codec, raw, limit) in [
+        (AudioCodecCommon::MP3, mp3(true), 4096),
+        (AudioCodecCommon::AC3, Bytes::from_static(AC3), 4096),
+        (
+            AudioCodecCommon::EAC3,
+            Bytes::from_static(EAC3),
+            codec_ac3::Eac3Packet::MAX_BYTES,
+        ),
+    ] {
+        let data = super::roundtrip::edit_fast_start(mux(&frames(codec, raw), false), |movie| {
+            movie.tracks[0].mdia.minf.stbl.stsz.mode = SampleSizeMode::Uniform {
+                sample_size: NonZeroU32::new(limit as u32 + 1).unwrap(),
+                sample_count: 1,
+            };
+        });
+        assert!(matches!(
+            Fmp4StreamDemuxer::open(NoSeek(&data[..]), Default::default()),
+            Err(Mp4AdapterError::InvalidSampleTable(reason)) if reason.contains("oversize self-describing")
+        ));
+    }
+}
+
+fn eac3_vbr() -> [MediaFrame; 4] {
+    let codec = AudioCodecCommon::EAC3;
+    let [config, first] = frames(codec, Bytes::from_static(EAC3));
+    // Independent service zero, 1152 words, 2048 additional fill bytes.
+    let mut raw = EAC3[..EAC3.len() - 2].to_vec();
+    raw[2..4].copy_from_slice(&0x047f_u16.to_be_bytes());
+    raw.resize(raw.len() + 2048, 0);
+    raw.extend_from_slice(&0xfa0f_u16.to_be_bytes());
+    let [_, mut peak] = frames(codec, Bytes::from(raw));
+    peak.set_decode_timestamp_ns(32_000_000);
+    let mut last = first.clone();
+    last.set_decode_timestamp_ns(64_000_000);
+    [config, first, peak, last]
+}
+
+#[test]
+#[ignore = "requires FFmpeg with an E-AC-3 decoder"]
+fn ffmpeg_decodes_eac3_vbr_with_the_same_pcm_and_clock_in_both_containers() {
+    let mut reference = None;
+    for fragmented in [false, true] {
+        let data = mux(&eac3_vbr(), fragmented);
+        let report = ffmpeg_framecrc(&data, "E-AC-3 VBR");
+        assert!(report.lines().any(|line| line == "#sample_rate 0: 48000"));
+        let frames: Vec<_> = report
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect();
+        assert_eq!(frames.len(), 3, "{report}");
+        for (i, line) in frames.iter().enumerate() {
+            let fields: Vec<_> = line.split(',').map(str::trim).collect();
+            assert_eq!(fields[2], (i * 1536).to_string());
+            assert_eq!(fields[3], "1536");
+        }
+        let pcm = frames.join("\n");
+        assert_eq!(reference.get_or_insert_with(|| pcm.clone()), &pcm);
+    }
+}
+
+#[test]
+fn eac3_vbr_raises_dec3_until_the_initialization_is_frozen() {
+    let [config, first, peak, last] = eac3_vbr();
+    for fragmented in [false, true] {
+        let data = mux(
+            &[
+                config.clone(),
+                first.clone(),
+                peak.clone(),
+                config.clone(),
+                last.clone(),
+            ],
+            fragmented,
+        );
+        let mut reader = Mp4Demuxer::open(Cursor::new(&data), Default::default()).unwrap();
+        assert!(matches!(
+            reader.next_frame().unwrap(),
+            Some(MediaFrame::Metadata { .. })
+        ));
+        assert!(
+            matches!(reader.next_frame().unwrap(), Some(MediaFrame::AudioConfig { config, .. })
+            if matches!(config.as_ref(), AudioConfig::Eac3(c) if c.data_rate_kbps() == 576))
+        );
+        for expected in [256, 2304, 256] {
+            assert!(
+                matches!(reader.next_frame().unwrap(), Some(MediaFrame::Audio { payload, .. })
+                if payload.len() == expected)
+            );
+        }
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+}
+
+#[test]
+fn eac3_live_rejects_a_higher_peak_after_init_without_committing_the_sample() {
+    let [config, first, peak, last] = eac3_vbr();
+    let mut live = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: false,
+        ..Default::default()
+    })
+    .unwrap();
+    live.push_frame(&config).unwrap();
+    live.push_frame(&first).unwrap();
+    live.poll_timeout().unwrap();
+    assert!(live.init_emitted());
+    assert!(matches!(
+        live.push_frame(&peak),
+        Err(Mp4AdapterError::AudioConfigurationChanged)
+    ));
+    assert_eq!(live.pending_samples(), 0);
+    live.push_frame(&last).unwrap();
+    live.poll_timeout().unwrap();
+    assert_eq!(live.stats().audio_frames, 2);
+}
+
+#[test]
+fn eac3_first_cut_considers_only_an_admitted_lookahead() {
+    let [config, first, peak, _] = eac3_vbr();
+    for (limit, expected) in [(2304, 576), (1024, 64)] {
+        let mut live = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: false,
+            max_fragment_bytes: limit,
+            ..Default::default()
+        })
+        .unwrap();
+        live.push_frame(&config).unwrap();
+        live.push_frame(&first).unwrap();
+        assert!(!live.init_emitted());
+        let chunk = match live.push_frame(&peak) {
+            Ok(Some(chunk)) => {
+                assert_eq!(limit, 2304);
+                assert_eq!(live.pending_samples(), 1);
+                chunk
+            }
+            Err(Mp4AdapterError::InvalidFragment(_)) => {
+                assert_eq!(limit, 1024);
+                assert_eq!(live.pending_samples(), 1);
+                live.poll_timeout().unwrap().unwrap()
+            }
+            other => panic!("unexpected first cut: {other:?}"),
+        };
+        let mut reader = Mp4Demuxer::open(Cursor::new(chunk), Default::default()).unwrap();
+        assert!(matches!(
+            reader.next_frame().unwrap(),
+            Some(MediaFrame::Metadata { .. })
+        ));
+        assert!(
+            matches!(reader.next_frame().unwrap(), Some(MediaFrame::AudioConfig { config, .. })
+            if matches!(config.as_ref(), AudioConfig::Eac3(c) if c.data_rate_kbps() == expected))
+        );
+    }
+}
+
+#[test]
+fn eac3_preserves_dec3_including_peak_rate_and_extensions_and_checks_each_access_unit() {
+    use codec_ac3::Eac3Config;
+    let codec = AudioCodecCommon::EAC3;
+    let [_, sample] = frames(codec, Bytes::from_static(EAC3));
+    // A 192 kb/s maximum, an associated service, and additional reserved bytes.
+    let record = Bytes::from_static(&[6, 0, 0x20, 0x82, 0, 0, 0x42, 0x53]);
+    let cfg = AudioConfig::Eac3(Eac3Config::decode_exact(record.clone()).unwrap());
+    let config = MediaFrame::audio_config(0, cfg.clone()).unwrap();
+    for fragmented in [false, true] {
+        let mut data = mux(&[config.clone(), sample.clone()], fragmented);
+        let dec3 = data.windows(4).position(|b| b == b"dec3").unwrap() + 4;
+        assert_eq!(&data[dec3..dec3 + record.len()], record);
+        let mut reader = Mp4Demuxer::open(Cursor::new(&data), Default::default()).unwrap();
+        assert!(matches!(
+            reader.next_frame().unwrap(),
+            Some(MediaFrame::Metadata { .. })
+        ));
+        assert!(
+            matches!(reader.next_frame().unwrap(), Some(MediaFrame::AudioConfig { config, .. })
+            if config.same_stream_config(&cfg))
+        );
+        assert!(
+            matches!(reader.next_frame().unwrap(), Some(MediaFrame::Audio { payload, .. }) if payload == EAC3)
+        );
+        drop(reader);
+        data[dec3 + 3] ^= 1; // dec3 now claims an LFE channel absent from BSI.
+        let result = Mp4Demuxer::open(Cursor::new(&data), Default::default());
+        if let Ok(mut demux) = result {
+            assert!(matches!(
+                demux.next_frame(),
+                Ok(Some(MediaFrame::Metadata { .. }))
+            ));
+            assert!(matches!(
+                demux.next_frame(),
+                Err(Mp4AdapterError::DecodeAudioSample(_))
+            ));
+        } else {
+            assert!(matches!(result, Err(Mp4AdapterError::DecodeAudioSample(_))));
+        }
+    }
+    let mut out = Cursor::new(Vec::new());
+    let mut writer = Mp4Muxer::new(&mut out);
+    writer.write_frame(&config).unwrap();
+    for invalid in [
+        Bytes::from_static(AC3),
+        Bytes::from(EAC3.repeat(2)),
+        Bytes::from_static(&EAC3[..255]),
+    ] {
+        let mut bad = sample.clone();
+        let MediaFrame::Audio { payload, .. } = &mut bad else {
+            unreachable!()
+        };
+        *payload = invalid;
+        assert!(matches!(
+            writer.write_frame(&bad),
+            Err(Mp4AdapterError::Ac3(_))
+        ));
+    }
+    writer.write_frame(&sample).unwrap();
+    assert_eq!(writer.finish().unwrap().audio_frames, 1);
+    let mut cmaf = CmafSegmenter::new(Default::default()).unwrap();
+    assert!(matches!(
+        cmaf.push_frame(&config),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+    assert!(!cmaf.init_emitted());
 }
 
 #[test]
@@ -616,6 +1003,225 @@ fn cmaf_checks_profile_before_emitting_or_accepting_initialization() {
         encode_audio_sample_entry(1, &AudioConfig::Mp3(mpeg25)),
         Err(Mp4AdapterError::UnsupportedCodec(_))
     ));
+}
+
+#[test]
+fn isoff_live_mpeg_audio_has_general_brands_and_preserves_projected_access_units() {
+    use mp4_adapter::{cmaf::CmafMediaTrack, track::MpegAudioDeclaration};
+
+    // Neither initialization nor media may promise a Segment Index or CMAF.
+    const FTYP: &[u8] = b"\0\0\0\x1cftypiso5\0\0\x02\0iso5iso6mp41";
+    const STYP: &[u8] = b"\0\0\0\x14stypmsdh\0\0\0\0msdh";
+    for (mpeg1, token) in [(true, "mp4a.6b"), (false, "mp4a.69")] {
+        for video in [false, true] {
+            let payload = mp3(mpeg1);
+            let [cfg, sample] = frames(AudioCodecCommon::MP3, payload.clone());
+            let mut segmenter = CmafSegmenter::new_isoff_live(CmafSegmenterConfig {
+                expect_video: video,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut events = Vec::new();
+            events.extend(segmenter.push_frame(&cfg).unwrap());
+            if video {
+                for f in build_h264_and_opus_test_frames()
+                    .iter()
+                    .filter(|f| f.is_video())
+                    .take(2)
+                {
+                    events.extend(segmenter.push_frame(f).unwrap());
+                }
+            }
+            events.extend(segmenter.push_frame(&sample).unwrap());
+            events.extend(segmenter.finish().unwrap());
+            let [
+                CmafEvent::Init(init),
+                CmafEvent::Part(part),
+                CmafEvent::Segment(segment),
+            ] = events.as_slice()
+            else {
+                panic!("expected one complete ISO BMFF segment")
+            };
+            assert_eq!(init.audio_codec_rfc6381.as_deref(), Some(token));
+            assert!(init.bytes.starts_with(FTYP));
+            assert!(part.bytes.starts_with(STYP));
+            assert!(segment.bytes.starts_with(STYP));
+            let (view, init) = init.single_track(CmafMediaTrack::Audio).unwrap();
+            let media: Vec<u8> = view
+                .media(segment.bytes.clone())
+                .flat_map(Result::unwrap)
+                .collect();
+            assert!(init.starts_with(FTYP));
+            assert!(media.starts_with(STYP));
+            let mut out = Vec::new();
+            let mut reader = Fmp4StreamDemuxEngine::new_dash(Default::default());
+            reader.select_dash_mpeg_audio(MpegAudioDeclaration::from_codec_string(token));
+            for bytes in init.chunks(5).chain(media.chunks(7)) {
+                reader.push_bytes(bytes, &mut out).unwrap();
+            }
+            reader.finish_eof().unwrap();
+            assert!(
+                matches!(out.last(), Some(MediaFrame::Audio { payload: actual, .. }) if *actual == payload)
+            );
+            assert_eq!(
+                out.iter()
+                    .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn isoff_mp3_reservoir_dependency_reaches_sample_part_and_segment_flags() {
+    // 41 MPEG-2 Layer III frames from the decoder's reservoir regression.
+    // At 610 ms the second segment starts on a non-empty 255-byte back-pointer.
+    let mut input = Bytes::from_static(include_bytes!(
+        "../../../../analyzer/decode/tests/reservoir.mp3"
+    ));
+    let mut segmenter = CmafSegmenter::new_isoff_live(CmafSegmenterConfig {
+        expect_video: false,
+        target_segment_duration_ns: 610_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    let mut dependencies = Vec::new();
+    let mut storage = Cursor::new(Vec::new());
+    let mut file = Mp4Muxer::new(&mut storage);
+    while !input.is_empty() {
+        let (mp3, rest) = codec_mp3::Mp3Frame::decode_prefix(input.clone()).unwrap();
+        let raw = input.slice(..input.len() - rest.len());
+        let [config, mut frame] = frames(AudioCodecCommon::MP3, raw);
+        if dependencies.is_empty() {
+            events.extend(segmenter.push_frame(&config).unwrap());
+            file.write_frame(&config).unwrap();
+        }
+        let MediaFrame::Audio { frame_info, .. } = &mut frame else {
+            unreachable!()
+        };
+        frame_info.timestamp_nano = dependencies.len() as u64 * 576_000_000_000 / 22_050;
+        dependencies.push(mp3.side_info.main_data_begin);
+        events.extend(segmenter.push_frame(&frame).unwrap());
+        file.write_frame(&frame).unwrap();
+        input = rest;
+    }
+    events.extend(segmenter.finish().unwrap());
+    assert_eq!(dependencies.len(), 41);
+    assert_eq!((dependencies[0], dependencies[23]), (0, 255));
+    file.finish().unwrap();
+    let (_, moov) = extract_top_level_boxes(storage.get_ref()).pop().unwrap();
+    let movie = MovieBox::decode_exact(moov).unwrap();
+    let stss = movie.tracks[0].mdia.minf.stbl.stss.as_ref().unwrap();
+    assert_eq!(stss.sample_numbers, [NonZeroU32::MIN]);
+    let mut seen = 0;
+    let mut starts = Vec::new();
+    for event in events {
+        let CmafEvent::Segment(segment) = event else {
+            continue;
+        };
+        starts.push(seen);
+        assert_eq!(segment.independent, dependencies[seen] == 0);
+        let mut parts = segment.parts.iter();
+        for (kind, bytes) in extract_top_level_boxes(&segment.bytes) {
+            if kind != FourCC::MOOF {
+                continue;
+            }
+            let part = parts.next().unwrap();
+            assert_eq!(part.independent, dependencies[seen] == 0);
+            assert_eq!(
+                part.tracks.audio.unwrap().starts_with_sync_sample,
+                part.independent
+            );
+            let moof = MovieFragmentBox::decode_exact(bytes).unwrap();
+            for sample in &moof.trafs[0].truns[0].samples {
+                assert_eq!(
+                    sample.flags.unwrap().is_sync(),
+                    dependencies[seen] == 0,
+                    "sample {seen}"
+                );
+                seen += 1;
+            }
+        }
+        assert!(parts.next().is_none());
+    }
+    assert_eq!(starts, [0, 23]);
+    assert_eq!(seen, dependencies.len());
+}
+
+#[test]
+fn isoff_live_mpeg_audio_requires_matching_initialization_and_media_brands() {
+    use mp4_adapter::track::MpegAudioDeclaration;
+
+    let input = frames(AudioCodecCommon::MP3, mp3(true));
+    let wire = mux(&input, true);
+    let boxes = extract_top_level_boxes(&wire);
+    let init_len = boxes[0].1.len() + boxes[1].1.len() + 16;
+    let (init, media) = wire.split_at(init_len);
+    let reader = |declaration| {
+        let mut r = Fmp4StreamDemuxEngine::new_dash(Default::default());
+        r.select_dash_mpeg_audio(Some(declaration));
+        r
+    };
+    let mut out = Vec::new();
+    let mut wrong = reader(MpegAudioDeclaration::Mpeg2);
+    assert!(matches!(
+        wrong.push_bytes(init, &mut out),
+        Err(Mp4AdapterError::DashAudioDescription {
+            track_id: 1,
+            description_index: 1
+        })
+    ));
+    assert!(out.is_empty() && wrong.file_info().is_none());
+    let moov = &init[8 + boxes[0].1.len()..];
+    for prefix in [
+        &b""[..],
+        b"\0\0\0\x18ftypiso5\0\0\0\0iso6cmfc",
+        b"\0\0\0\x18ftypcmfc\0\0\0\0iso6mp41",
+    ] {
+        let mut r = reader(MpegAudioDeclaration::Layer3);
+        assert!(matches!(
+            r.push_bytes(&[prefix, moov].concat(), &mut out),
+            Err(Mp4AdapterError::DashAudioBrand {
+                box_type: FourCC::FTYP
+            })
+        ));
+        assert!(out.is_empty() && r.file_info().is_none());
+    }
+    let mut r = reader(MpegAudioDeclaration::Layer3);
+    r.push_bytes(init, &mut out).unwrap();
+    out.clear();
+    let styp = b"\0\0\0\x18stypmsdh\0\0\0\0msdhcmfs";
+    assert!(matches!(
+        r.push_bytes(&[styp.as_slice(), media].concat(), &mut out),
+        Err(Mp4AdapterError::DashAudioBrand {
+            box_type: FourCC::STYP
+        })
+    ));
+    assert!(out.is_empty());
+    let mut r = reader(MpegAudioDeclaration::Layer3);
+    r.push_bytes(init, &mut out).unwrap();
+    out.clear();
+    r.select_dash_mpeg_audio(None);
+    assert!(matches!(
+        r.push_bytes(media, &mut out),
+        Err(Mp4AdapterError::MissingMoov)
+    ));
+    assert!(out.is_empty());
+    let eac3 = frames(AudioCodecCommon::EAC3, Bytes::from_static(EAC3));
+    let mut s = CmafSegmenter::new_isoff_live(Default::default()).unwrap();
+    assert!(matches!(
+        s.push_frame(&eac3[0]),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+    assert!(!s.init_emitted());
+    let mut r = reader(MpegAudioDeclaration::Layer3);
+    assert!(matches!(
+        r.push_bytes(&mux(&eac3, true), &mut out),
+        Err(Mp4AdapterError::DashAudioDescription { .. })
+    ));
+    assert!(out.is_empty());
 }
 
 #[test]

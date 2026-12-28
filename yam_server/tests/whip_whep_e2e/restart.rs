@@ -7,34 +7,21 @@ use super::{
     },
     services,
 };
-use tokio::time::{Duration, sleep};
+use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+use tokio::time::{Duration, timeout};
+use tokio_util::bytes::Bytes;
+use wire_codec::{WireDecode, WireEncode};
 
-fn extract_rtp_payload(decrypted: &[u8]) -> &[u8] {
-    if decrypted.len() < 12 {
-        return &[];
-    }
-    let cc = (decrypted[0] & 0x0F) as usize;
-    let has_ext = (decrypted[0] & 0x10) != 0;
-    let has_padding = (decrypted[0] & 0x20) != 0;
-    let mut offset = 12 + cc * 4;
-    if has_ext {
-        if decrypted.len() < offset + 4 {
-            return &[];
-        }
-        let ext_words = u16::from_be_bytes([decrypted[offset + 2], decrypted[offset + 3]]) as usize;
-        offset += 4 + ext_words * 4;
-    }
-    let end = if has_padding {
-        let pad_len = *decrypted.last().unwrap_or(&0) as usize;
-        decrypted.len().saturating_sub(pad_len)
-    } else {
-        decrypted.len()
-    };
-    if offset <= end && end <= decrypted.len() {
-        &decrypted[offset..end]
-    } else {
-        &[]
-    }
+fn opus_marker(seq: u8) -> Vec<u8> {
+    let header = RtpHeaderBuilder::new(111u8.try_into().unwrap())
+        .sequence_number(u16::from(seq))
+        .timestamp(u32::from(seq) * 960)
+        .ssrc(0x1122_3344)
+        .build();
+    // 20 ms at 48 kHz, one independently identifiable packet.
+    RtpTrivialPacket::new(header, Bytes::copy_from_slice(&[0xfc, seq]))
+        .encode_to_vec()
+        .unwrap()
 }
 
 pub(super) async fn migrate_publisher() {
@@ -74,10 +61,7 @@ pub(super) async fn migrate_publisher() {
             .await;
 
     // Seed initial Opus packet
-    let mut seed_rtp = vec![
-        0x80, 111, 0x00, 0x01, 0x00, 0x00, 0x03, 0xc0, 0x11, 0x22, 0x33, 0x44,
-    ];
-    seed_rtp.extend_from_slice(b"SEED_OPUS");
+    let seed_rtp = opus_marker(1);
     whip_sock_1
         .send(&whip_srtp.outbound.protect_rtp(&seed_rtp).unwrap())
         .await
@@ -105,13 +89,13 @@ pub(super) async fn migrate_publisher() {
             .await;
 
     // 3. Trigger ICE Restart on WHIP session via PATCH
-    let restart_frag = "a=ice-ufrag:restartedClientUfrag\r\na=ice-pwd:restartedClientPassword123456\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\n";
+    let restart_frag = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=ice-ufrag:restartedClientUfrag\r\na=ice-pwd:restartedClientPassword123456\r\n";
     let (status, restart_head, restart_body) = send_http_request_with_headers(
         http_port,
         "PATCH",
         &whip_loc,
         Some("application/trickle-ice-sdpfrag"),
-        &[("If-Match", &whip_etag)],
+        &[("If-Match", "*")],
         restart_frag,
     )
     .await;
@@ -120,10 +104,11 @@ pub(super) async fn migrate_publisher() {
     assert_ne!(new_etag, whip_etag);
     let parsed_frag =
         webrtc_formats::sdp_extension::rfc8840::TrickleIceSdpFrag::parse(&restart_body).unwrap();
-    let new_srv_ufrag = parsed_frag.ice_ufrag.unwrap();
-    let new_srv_pwd = parsed_frag.ice_pwd.unwrap();
-    assert_ne!(new_srv_ufrag, whip_ufrag);
-    assert_ne!(new_srv_pwd, whip_pwd);
+    let credentials = parsed_frag.credentials.into_effective();
+    let new_srv_ufrag = credentials.ice_ufrag.unwrap();
+    let new_srv_pwd = credentials.ice_pwd.unwrap();
+    assert!(new_srv_ufrag != whip_ufrag);
+    assert!(new_srv_pwd != whip_pwd);
 
     // 4. Migrate WHIP publisher onto a brand-new UDP socket WITHOUT re-running DTLS!
     let whip_sock_2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -142,7 +127,18 @@ pub(super) async fn migrate_publisher() {
         .unwrap()
         .encode()
         .unwrap();
+    // Hold three in-flight markers from the old route until the server
+    // accepts the new port. The publisher has not read its reply yet.
+    let mut protect = |seq| whip_srtp.outbound.protect_rtp(&opus_marker(seq)).unwrap();
+    let delayed = [2, 3, 4].map(&mut protect);
     whip_sock_2.send(&bind_new).await.unwrap();
+    let new_peer = whip_sock_2.local_addr().unwrap().to_string();
+    wait_for_session(http_port, &whip_id, |r| {
+        let ice = &r["snapshot"]["ice"];
+        ice["restart_count"] == 1 && ice["nominated"] == true && ice["peer_addr"] == new_peer
+    })
+    .await;
+    whip_sock_1.send(&delayed[0]).await.unwrap();
     let mut stun_buf = vec![0u8; 1024];
     let n = tokio::time::timeout(Duration::from_secs(2), whip_sock_2.recv(&mut stun_buf))
         .await
@@ -153,58 +149,47 @@ pub(super) async fn migrate_publisher() {
         new_srv_pwd.as_bytes()
     ));
 
-    // Stream Opus frames over whip_sock_2 using the EXISTING SRTP context!
-    let marker_payload = b"POST_RESTART_ZERO_DOWNTIME_OPUS";
-    let sender = tokio::spawn(async move {
-        for seq in 2u16..=65u16 {
-            let mut pkt = vec![
-                0x80,
-                111,
-                (seq >> 8) as u8,
-                (seq & 0xFF) as u8,
-                0,
-                0,
-                0,
-                0,
-                0x11,
-                0x22,
-                0x33,
-                0x44,
-            ];
-            let ts = (seq as u32) * 960;
-            pkt[4..8].copy_from_slice(&ts.to_be_bytes());
-            pkt.extend_from_slice(marker_payload);
-            let protected = whip_srtp.outbound.protect_rtp(&pkt).unwrap();
-            let _ = whip_sock_2.send(&protected).await;
-            sleep(Duration::from_millis(5)).await;
-        }
-    });
+    // Cross the two paths deliberately. The old-path suffix must fill
+    // the hole without resetting the selected pair or the reorder window.
+    whip_sock_2.send(&protect(5)).await.unwrap();
+    for packet in &delayed[1..] {
+        whip_sock_1.send(packet).await.unwrap();
+    }
+    const LAST: u8 = 65;
+    for seq in 6..=LAST {
+        whip_sock_2.send(&protect(seq)).await.unwrap();
+        tokio::task::yield_now().await;
+    }
 
-    let mut rx_buf = vec![0u8; 4096];
-    let mut got_post_restart = false;
-    for _ in 0..40 {
-        let n = tokio::time::timeout(Duration::from_secs(3), whep_sock.recv(&mut rx_buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let pkt = &rx_buf[..n];
-        if !is_srtp_packet(pkt) {
-            continue;
+    timeout(Duration::from_secs(5), async {
+        let mut rx_buf = vec![0u8; 4096];
+        let mut expected = 2;
+        let mut previous: Option<u16> = None;
+        loop {
+            let n = whep_sock.recv(&mut rx_buf).await.unwrap();
+            let pkt = &rx_buf[..n];
+            if !is_srtp_packet(pkt) {
+                continue;
+            }
+            let plain = whep_srtp.inbound.unprotect_rtp(pkt).unwrap();
+            let packet = RtpTrivialPacket::decode_exact(&plain[..]).unwrap();
+            if let Some(seq) = previous {
+                assert_eq!(packet.header.sequence_number, seq.wrapping_add(1));
+            } else if packet.payload.as_ref() == [0xfc, 1] {
+                // The subscriber joined after the seed.
+                previous = Some(packet.header.sequence_number);
+                continue;
+            }
+            previous = Some(packet.header.sequence_number);
+            assert_eq!(packet.payload.as_ref(), [0xfc, expected]);
+            if expected == LAST {
+                break;
+            }
+            expected += 1;
         }
-        let decrypted = whep_srtp.inbound.unprotect_rtp(pkt).unwrap();
-        if extract_rtp_payload(&decrypted) == marker_payload {
-            got_post_restart = true;
-            break;
-        }
-    }
-    sender.abort();
-    if let Err(error) = sender.await {
-        assert!(error.is_cancelled());
-    }
-    assert!(
-        got_post_restart,
-        "WHEP must receive SRTP sent from migrated WHIP socket"
-    );
+    })
+    .await
+    .expect("WHEP must receive all in-flight and new-path Opus markers");
 
     // 5. Verify observability snapshot recorded restart_count == 1
     let (code, _, snap_body) = send_http_request(
@@ -217,6 +202,8 @@ pub(super) async fn migrate_publisher() {
     .await;
     assert_eq!(code, 200);
     let snap: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
+    assert_eq!(snap["snapshot"]["srtp"]["rtp_ok"], LAST);
+    assert_eq!(snap["snapshot"]["ice"]["peer_addr"], new_peer);
     assert_eq!(snap["snapshot"]["ice"]["restart_count"], 1);
     assert!(snap["snapshot"]["ice"].get("local_ufrag").is_none());
     assert!(!snap_body.contains(&new_srv_ufrag));

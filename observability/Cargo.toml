@@ -38,7 +38,7 @@ json-schema = ["enabled", "dep:schemars", "rate-meter/json-schema"]
 # Optional lightweight process CPU% (user / system) & resident memory sampling
 cpu-stats = ["enabled", "dep:libc"]
 
-# Optional on-demand SIGPROF CPU stack sampling & Flamegraph generation
+# Enable the SIGPROF backend where available. Other targets keep CPU/RSS statistics.
 cpu-profiling = ["cpu-stats", "dep:pprof", "dep:fxprof-processed-profile", "tokio/time", "tokio/rt"]
 
 # Parse endpoints in the application even when export is disabled.
@@ -78,8 +78,6 @@ uuid = { workspace = true, features = ["v4"], optional = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 hdrhistogram = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
-pprof = { workspace = true, optional = true }
-fxprof-processed-profile = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 opentelemetry-http = { workspace = true, optional = true }
@@ -97,3 +95,5 @@ yams-diagnostics = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
+pprof = { workspace = true, optional = true }
+fxprof-processed-profile = { workspace = true, optional = true }

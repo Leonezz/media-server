@@ -18,6 +18,12 @@ pub(super) struct Coding {
     bsid: u8,
 }
 
+impl Coding {
+    pub(super) fn blocks(&self) -> u8 {
+        BLOCK_COUNTS[self.numblkscod as usize]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.2", semantics = "Annex E.1.3.1")]
 #[wire_transient(

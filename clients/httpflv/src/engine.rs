@@ -680,8 +680,9 @@ mod tests {
         assert!(hdr.has_audio());
         assert!(hdr.has_video());
         assert_eq!(engine.tags_received(), 8);
-        assert_eq!(engine.frames_emitted(), 8);
-        assert_eq!(out.len(), 8);
+        // Neither VP declaration was followed by a picture with dimensions.
+        assert_eq!(engine.frames_emitted(), 6);
+        assert_eq!(out.len(), 6);
 
         // Verify HEVC CTS + ModEx nanosecond timestamp roundtrip (DTS = 33.75ms, PTS = 49.75ms)
         match &out[2].frame {
@@ -695,7 +696,7 @@ mod tests {
         }
 
         // Verify Opus ModEx sub-millisecond timestamp roundtrip (20.4ms)
-        match &out[7].frame {
+        match &out[5].frame {
             MediaFrame::Audio {
                 frame_info,
                 payload,
@@ -707,11 +708,14 @@ mod tests {
             other => panic!("expected Opus Audio frame, got {other:?}"),
         }
 
-        // Verify 1:1 TapEvent::TransportUnit(FlvTag) + TapQosEvent::FrameLineage correlation
+        // Both declarations remain inspectable as transport units. Only
+        // effective decoder configurations consume a frame sequence number.
         let events = tap.snapshot();
-        assert_eq!(events.len(), 16);
+        assert_eq!(events.len(), 14);
+        let mut events = events.iter();
+        let mut next_seq = 0;
         for i in 0..8usize {
-            match &events[i * 2].1 {
+            match &events.next().unwrap().1 {
                 TapEvent::TransportUnit {
                     id,
                     direction: TapDir::Rx,
@@ -724,14 +728,18 @@ mod tests {
                 }
                 other => panic!("expected FlvTag TransportUnit, got {other:?}"),
             }
-            match &events[i * 2 + 1].1 {
+            if matches!(i, 4 | 5) {
+                continue;
+            }
+            match &events.next().unwrap().1 {
                 TapEvent::Qos(TapQosEvent::FrameLineage {
                     frame_seq,
                     units,
                     missing_fragments: 0,
                     ..
                 }) => {
-                    assert_eq!(*frame_seq, i as u64);
+                    assert_eq!(*frame_seq, next_seq);
+                    next_seq += 1;
                     assert_eq!(units.as_slice(), &[client_utils::tap::TapUnitId(i as u64)]);
                 }
                 other => panic!("expected FrameLineage, got {other:?}"),
@@ -861,15 +869,18 @@ mod tests {
         assert_eq!(engine.frames_emitted(), 4);
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].frame.video_layer(), Some("0"));
-        assert_eq!(out[1].frame.video_layer(), Some("1"));
-        assert_eq!(out[2].frame.video_layer(), Some("0"));
-        assert_eq!(out[2].frame.video_codec_id(), Some(VideoCodecCommon::AVC));
-        assert_eq!(out[2].frame.get_decode_timestamp_ns(), 100_500_000);
-        assert_eq!(out[2].frame.get_presentation_timestamp_ns(), 110_500_000);
+        assert_eq!(out[1].frame.video_layer(), Some("0"));
+        assert_eq!(out[1].frame.video_codec_id(), Some(VideoCodecCommon::AVC));
+        assert_eq!(out[1].frame.get_decode_timestamp_ns(), 100_500_000);
+        assert_eq!(out[1].frame.get_presentation_timestamp_ns(), 110_500_000);
+        assert_eq!(out[2].frame.video_layer(), Some("1"));
+        assert!(
+            matches!(&out[2].frame, MediaFrame::VideoConfig { config, .. } if config.dimensions().is_some())
+        );
         assert_eq!(out[3].frame.video_layer(), Some("1"));
         assert_eq!(out[3].frame.video_codec_id(), Some(VideoCodecCommon::VP8));
 
-        // 2 FlvTags -> 4 FrameLineage events (frames 0 & 1 point to TapUnitId(0); frames 2 & 3 point to TapUnitId(1))
+        // The second tag completes VP8 and emits both that config and its keyframe.
         let lineages: Vec<(u64, u64)> = tap
             .snapshot()
             .into_iter()
@@ -880,7 +891,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(lineages, vec![(0, 0), (1, 0), (2, 1), (3, 1)]);
+        assert_eq!(lineages, vec![(0, 0), (1, 1), (2, 1), (3, 1)]);
     }
 
     #[tokio::test]

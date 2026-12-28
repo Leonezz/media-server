@@ -230,6 +230,10 @@ impl VvcDepacketizer {
             .map(|au| au.map(|(_, units)| units))
     }
 
+    pub(super) fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        self.budget.account_non_media(ssrc, sequence);
+    }
+
     pub(super) fn push_with_header(
         &mut self,
         packet: &RtpTrivialPacket,

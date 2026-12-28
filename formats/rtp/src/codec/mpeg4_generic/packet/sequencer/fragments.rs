@@ -25,6 +25,15 @@ impl RtpMpeg4GenericFragmentationBuffer {
         self.current.as_ref().map(|item| item.timestamp)
     }
 
+    pub(super) fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        if let Some(part) = self.current.as_mut()
+            && part.ssrc == ssrc
+            && part.next_seq == sequence
+        {
+            part.next_seq = sequence.wrapping_add(1);
+        }
+    }
+
     pub(super) fn discard(&mut self) {
         self.current = None;
     }

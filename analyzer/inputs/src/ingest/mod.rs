@@ -309,6 +309,7 @@ fn avc_nalu_label(ty: NALUType, len: usize) -> String {
 pub(crate) struct NaluSample {
     pub damaged: bool,
     pub hevc: HevcAccessUnitHeaders,
+    pub hevc_base_vcl: Option<SubUnitId>,
     pub failures: analyzer_core::LengthFailures,
 }
 
@@ -330,6 +331,9 @@ impl NaluSample {
             let header = match HevcNaluHeader::from_prefix(bytes) {
                 Ok(header) => {
                     self.hevc.observe(header);
+                    if self.hevc.base_vcl().is_some() {
+                        self.hevc_base_vcl.get_or_insert(id);
+                    }
                     Some(header)
                 }
                 Err(_) => {

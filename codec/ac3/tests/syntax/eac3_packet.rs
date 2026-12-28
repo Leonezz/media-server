@@ -1,5 +1,6 @@
 use super::*;
-use codec_ac3::Eac3Packet;
+use codec_ac3::{Eac3Aggregate, Eac3Packet};
+use wire_codec::{WireDecodeWith, WireInspectWith};
 
 fn unit(kind: u8, id: u8, code: u8) -> Vec<u8> {
     metadata_frame(kind, id, code, 1, |_| {})
@@ -45,6 +46,10 @@ fn packets_index_synchronous_services_and_match_the_configuration() {
     let config = Eac3Config::decode_exact(&[0x14, 1, 0x20, 2, 2, 0, 0x20, 2, 0][..]).unwrap();
     packet.validate_config(&config).unwrap();
     packet.validate_iso_sample(&config).unwrap();
+    let derived = Eac3Config::from_packet(&packet).unwrap();
+    assert!(config.matches_inband(&derived));
+    assert_eq!(derived.data_rate_kbps(), 96);
+    assert_eq!(derived.streams(), config.streams());
     let short = Eac3Packet::decode_exact(input.slice(..192)).unwrap();
     short.validate_config(&config).unwrap();
     assert_eq!(short.blocks(), 3);
@@ -56,6 +61,95 @@ fn packets_index_synchronous_services_and_match_the_configuration() {
     ] {
         let cfg = Eac3Config::decode_exact(raw).unwrap();
         assert!(packet.validate_config(&cfg).is_err());
+    }
+}
+
+#[test]
+fn aggregate_stops_before_the_next_group_would_exceed_six_blocks() {
+    let short = [unit(0, 0, 2), unit(1, 0, 2)].concat();
+    let long = [unit(0, 0, 3), unit(1, 0, 3)].concat();
+    for (first, next, blocks) in [(&short, &long, 3), (&long, &short, 6)] {
+        let input = Bytes::from([first.as_slice(), next].concat());
+        let (packet, tail) = Eac3Packet::decode_with_prefix(input.clone(), Eac3Aggregate).unwrap();
+        let (report, suffix) = Eac3Packet::inspect_prefix_with(input.clone(), Eac3Aggregate);
+        assert_eq!(report.parsed.unwrap(), packet);
+        assert_eq!(packet.blocks(), blocks);
+        assert_eq!(packet.frames().len(), 2);
+        assert_eq!(tail, next.as_slice());
+        assert_eq!(suffix, tail);
+        assert_eq!(tail.as_ptr(), input[first.len()..].as_ptr());
+        coverage(&report.tree, first.len());
+        assert!(Eac3Packet::decode_exact(input).is_err());
+    }
+}
+
+#[test]
+fn dec3_peak_tracks_synchronous_groups_instead_of_averaging_the_packet() {
+    // Same-sized groups span one, two and three blocks at 48 kHz.
+    // The first has an independent and a dependent stream at 96 kb/s each.
+    let input = (0..3)
+        .flat_map(|code| [unit(0, 0, code), unit(1, 0, code)])
+        .flatten()
+        .collect::<Vec<_>>();
+    let packet = Eac3Packet::decode_exact(input.as_slice()).unwrap();
+    assert_eq!(packet.bit_rate(), 96_000);
+    let cfg = Eac3Config::from_packet(&packet).unwrap();
+    assert_eq!(cfg.data_rate_kbps(), 192);
+    packet.validate_iso_sample(&cfg).unwrap();
+}
+
+#[test]
+fn fractional_word_padding_at_44100_hz_keeps_the_nominal_dec3_rate() {
+    // FFmpeg's 64 kb/s, 44.1 kHz stream alternates 139 and 140 words
+    // per six blocks. Its dec3 advertises 64 throughout.
+    for words in [139_u16, 140] {
+        let mut raw = ENHANCED[..ENHANCED.len() - 2].to_vec();
+        raw[2..4].copy_from_slice(&(words - 1).to_be_bytes());
+        raw[4] = 0x72; // fscod=1, six blocks, mono, no LFE
+        raw.resize(usize::from(words) * 2 - 2, 0);
+        raw.extend_from_slice(&wire_codec::crc::crc16_8005(0, &raw[2..]).to_be_bytes());
+        let packet = Eac3Packet::decode_exact(raw.as_slice()).unwrap();
+        packet.validate_crc().unwrap();
+        let cfg = Eac3Config::from_packet(&packet).unwrap();
+        assert_eq!(cfg.data_rate_kbps(), 64);
+    }
+}
+
+#[test]
+fn aggregate_boundary_includes_all_synchronous_substreams_and_preserves_the_next_primary() {
+    let group = [unit(0, 0, 2), unit(1, 0, 2), unit(0, 1, 2)].concat();
+    let input = Bytes::from(group.repeat(3));
+    let (packet, tail) = Eac3Packet::decode_with_prefix(input.clone(), Eac3Aggregate).unwrap();
+    let (report, suffix) = Eac3Packet::inspect_prefix_with(input.clone(), Eac3Aggregate);
+    assert_eq!(report.parsed.unwrap(), packet);
+    assert_eq!(packet.samples_per_channel(), Eac3Packet::ISO_SAMPLE_TICKS);
+    assert_eq!(tail, group);
+    assert_eq!(tail, suffix);
+    coverage(&report.tree, input.len() - tail.len());
+    field(
+        &report.tree,
+        "substreams.frame[5].syncframe.header.codes.substreamid",
+        5 * 512 + 18,
+        3,
+        SyntaxValue::UInt(1),
+    );
+    assert!(Eac3Packet::decode_exact(input.clone()).is_err());
+    let (short, empty) = Eac3Packet::decode_with_prefix(tail, Eac3Aggregate).unwrap();
+    assert_eq!(short.samples_per_channel(), 768);
+    assert!(empty.is_empty());
+    for n in 0..group.len() {
+        let truncated = input.slice(..n);
+        let (report, tail) = Eac3Packet::inspect_prefix_with(truncated.clone(), Eac3Aggregate);
+        let mut reader = ByteReader::from_bytes(truncated);
+        let result = Eac3Packet::decode_with(&mut reader, Eac3Aggregate);
+        assert_eq!(reader.into_inner(), tail);
+        match result {
+            Ok(packet) => assert_eq!(report.parsed.unwrap(), packet),
+            Err(error) => {
+                assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+                assert!(!report.tree.diagnostics.is_empty());
+            }
+        }
     }
 }
 
@@ -137,6 +231,7 @@ fn one_frame_packet_keeps_the_original_truncation_and_checksum_boundaries() {
     truncated::<Eac3Packet>(ENHANCED);
     let cfg = Eac3Config::decode_exact(&[0x02, 0, 0x20, 2, 0][..]).unwrap();
     let p = Eac3Packet::decode_exact(ENHANCED).unwrap();
+    assert_eq!(Eac3Config::from_packet(&p).unwrap(), cfg);
     p.validate_iso_sample(&cfg).unwrap();
     p.validate_crc().unwrap();
     let mut shifted = ENHANCED.to_vec();

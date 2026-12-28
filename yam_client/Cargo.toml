@@ -63,9 +63,16 @@ rtsp-client = { workspace = true }
 srt-client = { workspace = true }
 srt-proto = { workspace = true }
 turn-client = { workspace = true }
+turn-proto = { workspace = true }
 webrtc-client = { workspace = true }
 webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
 
 [dev-dependencies]
 yams-diagnostics = { workspace = true, features = ["test-support"] }

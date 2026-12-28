@@ -13,6 +13,30 @@ use rtp_formats::packet::{
 
 use crate::tap::{TapEvent, TapQosEvent, TapRtpAdmission, TapRtpSource, TapUnitId, WireTap};
 
+/// Media sequence identity of a single observed input. The original wire
+/// unit is absent for repairs that require more than one datagram.
+#[derive(Clone, Copy, Debug)]
+pub struct RtpInput {
+    pub unit: Option<TapUnitId>,
+    pub ssrc: u32,
+    pub seq: u16,
+}
+
+impl RtpInput {
+    /// Keep the input identity on the packet while it waits for ordering
+    /// and on the receipt while a compound datagram awaits commit.
+    pub fn tag(unit: Option<TapUnitId>, packet: &mut RtpTrivialPacket) -> Self {
+        packet.header.origins = unit
+            .map(|id| PacketOrigins::single(id.0))
+            .unwrap_or_default();
+        Self {
+            unit,
+            ssrc: packet.header.ssrc,
+            seq: packet.header.sequence_number,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Window {
     ssrc: u32,
@@ -60,32 +84,66 @@ impl RtpReceiveTap {
         ingest: &mut RtpIngestTrackEngine,
         tap: &mut T,
     ) -> RtpAdapterResult<RtpIngestOutput> {
-        self.push_rtp_with(now, unit, packet, ingest, tap, |_, _| {})
+        self.push_with(now, unit, packet, tap, |packet| {
+            ingest.push_rtp(now, packet)
+        })
     }
 
-    /// Ingest determines the window identity. Publish an earlier action
-    /// (e.g. RTX decapsulation) with that identity immediately before its
-    /// admission event. Even a failed ingest can report an observed input.
+    /// Auxiliary packets participate in the existing reorder window but
+    /// cannot establish a replacement source.
     #[inline]
-    pub fn push_rtp_with<T: WireTap>(
+    pub fn push_repair<T: WireTap>(
+        &mut self,
+        now: Instant,
+        unit: Option<TapUnitId>,
+        packet: RtpTrivialPacket,
+        ingest: &mut RtpIngestTrackEngine,
+        tap: &mut T,
+    ) -> RtpAdapterResult<RtpIngestOutput> {
+        self.push_with(now, unit, packet, tap, |packet| {
+            ingest.push_repair(now, packet)
+        })
+    }
+
+    #[inline]
+    fn push_with<T: WireTap>(
         &mut self,
         now: Instant,
         unit: Option<TapUnitId>,
         mut packet: RtpTrivialPacket,
-        ingest: &mut RtpIngestTrackEngine,
+        tap: &mut T,
+        push: impl FnOnce(RtpTrivialPacket) -> RtpAdapterResult<RtpIngestOutput>,
+    ) -> RtpAdapterResult<RtpIngestOutput> {
+        let input = T::ENABLED.then(|| RtpInput::tag(unit, &mut packet));
+        let result = push(packet);
+        if let Some(input) = input {
+            self.observe_admission(
+                now,
+                input,
+                result.as_ref().ok().and_then(|out| out.admission),
+                tap,
+                |_, _| {},
+            );
+        }
+        result
+    }
+
+    /// Report only the committed admission of a compound input. A rejected
+    /// source change must not advance the current high-water mark. Report
+    /// RTX decapsulation with the committed source before its admission.
+    #[inline]
+    pub fn observe_admission<T: WireTap>(
+        &mut self,
+        now: Instant,
+        input: RtpInput,
+        admission: Option<RtpAdmission>,
         tap: &mut T,
         before_admission_event: impl FnOnce(&mut T, TapRtpSource),
-    ) -> RtpAdapterResult<RtpIngestOutput> {
+    ) {
         if !T::ENABLED {
-            return ingest.push_rtp(now, packet);
+            return;
         }
-        let ssrc = packet.header.ssrc;
-        let seq = packet.header.sequence_number;
-        packet.header.origins = unit
-            .map(|id| PacketOrigins::single(id.0))
-            .unwrap_or_default();
-        let result = ingest.push_rtp(now, packet);
-        let admission = result.as_ref().ok().and_then(|out| out.admission);
+        let RtpInput { unit, ssrc, seq } = input;
         let mut gap = None;
         if let Some(RtpAdmission::Reorder { decision, .. }) = admission
             && decision.accepted()
@@ -112,7 +170,7 @@ impl RtpReceiveTap {
         let Some(unit) = unit else {
             // FEC can advance an existing window but cannot supply a single
             // observed input for an event, a new generation or a frame.
-            return result;
+            return;
         };
         let decision = match admission {
             Some(RtpAdmission::Reorder { decision, .. }) => match decision {
@@ -122,6 +180,7 @@ impl RtpReceiveTap {
                 ReorderDecision::BehindWindow => TapRtpAdmission::BehindWindow,
             },
             Some(RtpAdmission::RetiredSource) => TapRtpAdmission::RetiredSource,
+            Some(RtpAdmission::AuxiliaryRejected) => TapRtpAdmission::AuxiliaryRejected,
             Some(RtpAdmission::UnexpectedPayloadType) => TapRtpAdmission::UnexpectedPayloadType,
             None => TapRtpAdmission::IngestFailed,
         };
@@ -145,7 +204,6 @@ impl RtpReceiveTap {
                 }),
             );
         }
-        result
     }
 }
 

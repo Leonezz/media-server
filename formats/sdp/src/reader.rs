@@ -139,17 +139,31 @@ impl SessionDescriptionReader {
         Some([b[0], b[1]])
     }
 
+    // The first pass that bounds a media block and the actual field reader
+    // must agree about the last byte. For a= fields the value may end in SP
+    // or HTAB, including when those are the only bytes after the colon.
+    fn field_line(line: &str) -> &str {
+        let line = line.trim_start();
+        if line.starts_with("a=") && line.contains(':') {
+            line
+        } else {
+            line.trim_end()
+        }
+    }
+
     fn next_line_with_prefix<'a, C: TextCursor<'a>>(
         c: &mut C,
         expected: &[u8; 2],
     ) -> SDPResult<(&'a str, &'a str)> {
-        let line = c
-            .next_non_empty_trimmed_line()
-            .ok_or(SDPError::InvalidPayload(
-                "unexpected EOF while reading SDP line",
-            ))?;
-        let val = Self::expect_prefix(line, expected)?;
-        Ok((line, val))
+        while let Some(raw) = c.next_line() {
+            let line = Self::field_line(raw);
+            if !line.is_empty() {
+                return Ok((line, Self::expect_prefix(line, expected)?));
+            }
+        }
+        Err(SDPError::InvalidPayload(
+            "unexpected EOF while reading SDP line",
+        ))
     }
 
     fn transition_session_state<'a, C: TextCursor<'a>>(
@@ -582,7 +596,13 @@ impl SessionDescriptionReader {
                 Some(nl) => (&tail[..nl], scan_offset + nl + 1),
                 None => (tail, rem.len()),
             };
-            let trimmed = raw_line.trim();
+            // At EOF next_line also removes a single CR. If there are two,
+            // keep the delimiter here so the field parser sees the extra CR.
+            let content = raw_line
+                .strip_suffix('\r')
+                .filter(|v| !v.ends_with('\r'))
+                .unwrap_or(raw_line);
+            let trimmed = Self::field_line(content);
             if !trimmed.is_empty() {
                 if trimmed.starts_with("m=") {
                     if first_m_seen {

@@ -160,6 +160,34 @@ macro_rules! define_media_types {
 }
 
 define_media_types!(
+    // File media types. These registrations do not specify an RTP clock.
+    (
+        VIDEO_MP4,
+        Video,
+        "video",
+        "mp4",
+        None,
+        None,
+        refs!(RFC4337 => "3.1")
+    ),
+    (
+        AUDIO_MP4,
+        Audio,
+        "audio",
+        "mp4",
+        None,
+        None,
+        refs!(RFC4337 => "3.2")
+    ),
+    (
+        APPLICATION_MP4,
+        Application,
+        "application",
+        "mp4",
+        None,
+        None,
+        refs!(RFC4337 => "3.3")
+    ),
     // Signaling & Session Description Media Types
     (
         APPLICATION_SDP,
@@ -460,6 +488,10 @@ mod tests {
 
     #[test]
     fn test_iana_media_types_lookup_and_matching() {
+        for ty in [VIDEO_MP4::INFO, AUDIO_MP4::INFO, APPLICATION_MP4::INFO] {
+            assert_eq!(from_mime_type(ty.mime_type), Some(&ty));
+            assert_eq!(ty.rtp_clock_rate, None);
+        }
         assert_eq!(
             from_mime_type("application/sdp; charset=utf-8").map(|i| i.mime_type),
             Some(MIME_APPLICATION_SDP)

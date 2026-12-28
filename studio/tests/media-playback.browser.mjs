@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { chromium, firefox, webkit } from 'playwright';
 import { preview } from 'vite';
-import { pagesOrigin, probeMoqHandshake, testHostedMoq, testHostedStudio } from './hosted-studio.browser.mjs';
+import { browserLaunchDetail, pagesOrigin, probeMoqHandshake, testHostedMoq, testHostedStudio } from './hosted-studio.browser.mjs';
 
 const sleepUntil = async (read, label, timeout = 20000) => {
   const end = Date.now() + timeout;
@@ -54,9 +54,12 @@ const servedInstances = new Set();
 const transfers = { manifests: [], media: [] };
 const dashStatuses = [];
 const hasDashRefreshAndRollover = () =>
-  ['manifest', 'segment'].every(asset =>
-    dashStatuses.filter(s => s.asset === asset && s.status === 200).length >= 2,
-  );
+  dashStatuses.filter(s => s.asset === 'manifest' && s.status === 200).length >= 2 &&
+  ['audio', 'video'].every(track => {
+    const ok = dashStatuses.filter(s => s.track === track && s.status === 200);
+    return ok.some(s => s.asset === 'init') &&
+      new Set(ok.filter(s => s.asset === 'segment').map(s => s.sequence)).size >= 2;
+  });
 function observeMedia(page, base) {
   const pending = new WeakMap();
   page.on('request', request => {
@@ -66,9 +69,10 @@ function observeMedia(page, base) {
     const protocol = /^\/(dash|hls|cmaf|live_stream|fmp4)\//.exec(path)?.[1];
     if (!protocol) return;
     const manifest = /\.(mpd|m3u8)$/.test(path);
-    const sequence = /\/seg_(\d{1,20})\.m4s$/.exec(path)?.[1];
-    const asset = manifest ? 'manifest' : path.endsWith('/init.mp4') ? 'init' : sequence ? 'segment' : 'media';
-    const sample = { protocol, asset, sequence, state: 'requested' };
+    const media = /\/(?:isoff_)?(?:(audio|video)_)?(init\.mp4|seg_(\d{1,20})\.(?:m4s|ts))$/.exec(path);
+    const track = media?.[1], sequence = media?.[3];
+    const asset = manifest ? 'manifest' : media?.[2] === 'init.mp4' ? 'init' : sequence ? 'segment' : 'media';
+    const sample = { protocol, asset, track, sequence, state: 'requested' };
     pending.set(request, sample);
     const recent = manifest ? transfers.manifests : transfers.media;
     recent.push(sample);
@@ -80,7 +84,7 @@ function observeMedia(page, base) {
     sample.status = response.status();
     sample.state = 'headers';
     if (sample.protocol === 'dash') {
-      dashStatuses.push({ asset: sample.asset, status: sample.status });
+      dashStatuses.push({ asset: sample.asset, track: sample.track, sequence: sample.sequence, status: sample.status });
     }
     // Keep the instance for the ownership assertion only, never in the report.
     const instance = /\/instances\/([^/]+)\//.exec(new URL(response.url()).pathname)?.[1];
@@ -94,7 +98,11 @@ function observeMedia(page, base) {
   }
 }
 
-async function launchBrowser(engine = 'chromium') {
+// Only fixed labels and bounded numeric fields belong in the probe report.
+// Browser launch errors can contain the command line and local paths.
+class BrowserCheckError extends Error {}
+
+async function launchBrowser(engine) {
   if (engine === 'chromium') return chromium.launch({
     executablePath: process.env.STUDIO_CHROME,
     channel: process.env.STUDIO_CHROME_CHANNEL,
@@ -135,10 +143,13 @@ async function handshakeLog() {
 // error. Run sequential probes before any media, then match the local server's
 // CONNECT decisions. No connection with the wrong pin may reach HTTP/3.
 async function checkWebTransport(browser, base, moq, origin, deniedOrigin) {
-  const label = browser.browserType().name() + ' ' + browser.version() + ' WebTransport';
+  const version = browser.version().match(/^\d{1,5}(?:\.\d{1,10}){0,4}$/)?.[0] ?? 'unknown';
+  const label = browser.browserType().name() + ' ' + version + ' WebTransport';
   const probe = async (from, protocols, endpoint = moq) => {
-    const page = await browser.newPage();
+    let page, result;
+    let stage = 'page setup';
     try {
+      page = await browser.newPage();
       if (from.startsWith('https://')) {
         await page.context().grantPermissions(['local-network-access'], { origin: from });
         await page.route(from + '/**', route => route.fulfill({ contentType: 'text/html', body: '<title>MoQ</title>' }));
@@ -147,13 +158,26 @@ async function checkWebTransport(browser, base, moq, origin, deniedOrigin) {
         // Intercepting a request can stall Firefox's UDP connection.
         await page.goto(from + (from === base ? '/rest/v1/server-info' : '/studio/'));
       }
-      return await probeMoqHandshake(page, base, endpoint, protocols);
+      stage = 'probe evaluation';
+      result = await probeMoqHandshake(page, base, endpoint, protocols);
+    } catch {
+      throw new BrowserCheckError(label + ' ' + stage + ' failed');
     } finally {
-      await page.close();
+      await page?.close().catch(() => {
+        if (result !== undefined) throw new BrowserCheckError(label + ' page cleanup failed');
+      });
     }
+    if (['moqt-23', 'rejected', 'mismatch'].includes(result)) return result;
+    // A missing API must never count as a rejected negative policy probe.
+    const known = ['insecure context', 'missing WebTransport constructor', 'missing WebTransport.protocol',
+      'construction failed', 'CONNECT timeout'].includes(result);
+    throw new BrowserCheckError(label + ' failed (' + (known ? result : 'unknown probe result') + ')');
   };
   const selected = await probe(origin);
-  if (selected !== 'moqt-23') assert.fail(label + ' failed (' + ((await handshakeLog()).failure ?? selected) + ')');
+  if (selected !== 'moqt-23') {
+    const detail = selected === 'rejected' ? (await handshakeLog()).failure ?? selected : selected;
+    throw new BrowserCheckError(label + ' handshake failed (' + detail + ')');
+  }
   if (deniedOrigin) {
     assert.equal(await probe(deniedOrigin), 'rejected', 'Untrusted WebTransport origin');
     assert.equal(await probe(origin, []), 'rejected', 'Missing WebTransport protocol offer');
@@ -175,8 +199,8 @@ async function checkWebTransport(browser, base, moq, origin, deniedOrigin) {
 async function run() {
   const moqOnly = process.argv.find(arg => arg === '--moq' || arg.startsWith('--moq='));
   const probe = process.argv.find(arg => arg === '--moq-handshake' || arg.startsWith('--moq-handshake='));
-  const engine = probe ? probe.slice('--moq-handshake='.length)
-    : moqOnly && moqOnly !== '--moq' ? moqOnly.slice('--moq='.length) : 'chromium';
+  const option = probe ?? moqOnly;
+  const engine = option?.includes('=') ? option.slice(option.indexOf('=') + 1) : 'chromium';
   if (probe || moqOnly) {
     assert.ok(['chromium', 'firefox', 'webkit'].includes(engine), 'Expected chromium|firefox|webkit');
     assert.ok(!(moqOnly && probe) && !process.argv.includes('--pages'), 'Run each browser check separately');
@@ -184,8 +208,18 @@ async function run() {
   const localMoq = moqOnly && engine !== 'chromium';
   const pages = process.argv.includes('--pages');
   const binary = resolve(process.env.YAM_SERVER ?? '../target/debug/yam_server');
-  await access(binary, constants.X_OK);
-  if (moqOnly || pages) await access('dist/pages/studio/index.html');
+  await access(binary, constants.X_OK).catch(() => {
+    throw new BrowserCheckError('yam_server executable unavailable (check YAM_SERVER or build yam_server)');
+  });
+  if (moqOnly || pages) await access('dist/pages/studio/index.html').catch(() => {
+    throw new BrowserCheckError('Studio Pages bundle unavailable (run npm run build:pages in studio)');
+  });
+  // Launch before starting the local services so their logs cannot obscure
+  // a browser installation or startup failure.
+  browser = await launchBrowser(engine).catch(error => {
+    const detail = browserLaunchDetail(error);
+    throw new BrowserCheckError(engine + ' launch failed on ' + process.platform + '/' + process.arch + ' (' + detail + ')');
+  });
   const kinds = ['http', 'rtmp', 'rtsp', 'webrtc', 'moq'];
   const ports = await unusedPorts(kinds.length);
   const base = `http://127.0.0.1:${ports[0]}`;
@@ -201,12 +235,14 @@ async function run() {
     '--otlp-enable', 'false', ...kinds.flatMap((kind, index) => [`--${kind}-port`, String(ports[index])]),
   ], { YAM_HTTP_CMAF_IDLE_TIMEOUT_MS: '6000' });
   const info = await sleepUntil(() => {
-    assert.equal(server.exitCode, null, server.log);
+    assert.equal(server.exitCode, null);
     return api('server-info').catch(() => null);
-  }, 'HTTP discovery');
+  }, 'HTTP discovery').catch(() => {
+    const exit = server.exitCode === null ? '' : ' (exitCode=' + server.exitCode + ')';
+    throw new BrowserCheckError('yam_server HTTP discovery failed' + exit);
+  });
 
   if (probe || moqOnly || pages) {
-    browser = await launchBrowser(engine);
     if (probe) {
       await checkWebTransport(browser, base, info.moq, base);
       return;
@@ -217,7 +253,7 @@ async function run() {
     if (moqOnly) return;
   }
 
-  for (const proto of ['httpflv', 'httpfmp4', 'hls', 'dash']) assert.ok(info.http_media.playback.includes(proto));
+  for (const proto of ['httpflv', 'httpfmp4', 'hls', 'hls-ts', 'dash', 'dash-isoff']) assert.ok(info.http_media.playback.includes(proto));
   assert.ok(info.http_media.publish.includes('cmaf'));
 
   const encoder = [
@@ -234,7 +270,6 @@ async function run() {
     return (await api('sessions')).some(n => n.meta.kind === 'cmaf_ingest_session' && n.snapshot.video_frames >= 40);
   }, 'CMAF video frames');
 
-  browser ??= await launchBrowser();
   page = await browser.newPage({ viewport: { width: 1500, height: 960 } });
   await page.addInitScript((httpBaseUrl) => {
     const send = window.fetch;
@@ -337,7 +372,7 @@ async function run() {
   await sleepUntil(async () => !(await api('sessions')).some(
     n => n.meta.kind === 'cmaf_packager_session' && n.lifecycle.state === 'active',
   ), 'CMAF window idle expiry', 20000);
-  for (const staleFile of ['init.mp4', 'seg_0.m4s']) {
+  for (const staleFile of ['init.mp4', 'seg_0.m4s', 'audio_init.mp4', 'video_init.mp4', 'audio_seg_0.m4s', 'video_seg_0.m4s']) {
     const staleRes = await fetch(`${base}/dash/v1/live/browser/instances/${firstInstanceId}/${staleFile}`);
     assert.equal(staleRes.status, 404, `retired DASH instance_id ${staleFile} must return HTTP 404`);
     await staleRes.body?.cancel();
@@ -411,6 +446,48 @@ async function run() {
   await sleepUntil(async () => !(await playback()).length, 'all slots stopped');
   console.log('Independent comparison slots, window recreation and cleanup passed');
 
+  await page.goto(`${studio}/streams/live/browser`);
+  await page.getByRole('button', { name: '播放 HLS-TS', exact: true }).click();
+  await sleepUntil(async () => {
+    const [v] = await playback();
+    return v && v.width === 320 && v.height === 180 && v.frames > 35 && v.time > 1.4 && !v.error;
+  }, 'HLS MPEG-TS browser playback', 30000);
+  const tsRequests = await page.evaluate(() => window.mediaRequests.filter(r => r.path.startsWith('/hls/')));
+  assert.ok(tsRequests.some(r => r.path.endsWith('/index-ts.m3u8')));
+  assert.ok(tsRequests.some(r => r.path.endsWith('.ts')));
+  assert.ok(tsRequests.every(r => r.credentials === 'omit' && r.redirect === 'error'));
+  const tsWindow = (await api('sessions')).find(n => n.meta.kind === 'cmaf_packager_session' &&
+    n.lifecycle.state === 'active' && n.snapshot.segment_format === 'mpegts');
+  assert.ok(tsWindow && tsWindow.snapshot.delivery.hls.body_bytes > 0);
+  assert.notEqual(tsWindow.snapshot.instance_id, recreatedId);
+  await page.getByTitle('停止该路播放').click();
+  await sleepUntil(async () => !(await playback()).length, 'HLS MPEG-TS stopped');
+  console.log('HLS MPEG-TS H.264 and AAC browser playback passed');
+
+  dashStatuses.length = 0;
+  await page.goto(`${studio}/streams/live/browser`);
+  await page.getByRole('button', { name: '播放 DASH ISO BMFF', exact: true }).click();
+  await sleepUntil(async () => {
+    const [v] = await playback();
+    return v && v.width === 320 && v.height === 180 && v.frames > 35 && v.time > 1.4 && !v.error &&
+      hasDashRefreshAndRollover();
+  }, 'DASH ISO BMFF browser playback across complete segments', 30000);
+  const isoRequests = await page.evaluate(() => window.mediaRequests.filter(r => r.path.startsWith('/dash/')));
+  assert.ok(isoRequests.some(r => r.path.endsWith('/manifest-isoff.mpd')));
+  assert.ok(isoRequests.every(r => r.path.endsWith('/manifest-isoff.mpd') || r.path.includes('/isoff_')));
+  assert.ok(isoRequests.every(r => r.credentials === 'omit' && r.redirect === 'error'));
+  assert.deepEqual(dashStatuses.filter(s => s.status >= 400), []);
+  const isoWindow = (await api('sessions')).find(n => n.meta.kind === 'cmaf_packager_session' &&
+    n.lifecycle.state === 'active' && n.snapshot.segment_format === 'dash-isoff');
+  assert.ok(isoWindow && isoWindow.snapshot.delivery.dash.body_bytes > 0);
+  assert.equal(isoWindow.snapshot.delivery.hls.body_bytes, 0);
+  assert.notEqual(isoWindow.snapshot.instance_id, recreatedId);
+  assert.notEqual(isoWindow.snapshot.instance_id, tsWindow.snapshot.instance_id);
+  assert.ok(servedInstances.has(`dash/${isoWindow.snapshot.instance_id}`));
+  await page.getByTitle('停止该路播放').click();
+  await sleepUntil(async () => !(await playback()).length, 'DASH ISO BMFF stopped');
+  console.log('DASH ISO BMFF H.264 and AAC browser playback passed');
+
   await page.goto(`${studio}/compare?app=live&stream=browser&protocol=httpfmp4&tracks=audio`);
   await page.getByRole('button', { name: '连接', exact: true }).first().click();
   await sleepUntil(async () => {
@@ -422,6 +499,67 @@ async function run() {
   await page.getByText(/音频起播/).first().waitFor();
   await page.getByRole('button', { name: '停止', exact: true }).click();
   console.log('Audio-only playback passed');
+
+  // Requires FFmpeg with libmp3lame and a browser with MPEG audio MSE support.
+  // An audio-only presentation cannot progress on decoded video alone.
+  if (process.argv.includes('--mp3')) {
+    const mp3 = start('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-re', '-f', 'lavfi', '-i', 'sine=frequency=800:sample_rate=44100',
+      '-vn', '-c:a', 'libmp3lame', '-ar', '44100', '-ac', '2', '-b:a', '128k', '-f', 'flv',
+      `rtmp://127.0.0.1:${ports[kinds.indexOf('rtmp')]}/live/tsmp3`,
+    ]);
+    await sleepUntil(async () => {
+      assert.equal(mp3.exitCode, null, mp3.log);
+      return (await api('streams')).some(({ snapshot: s }) =>
+        s.app === 'live' && s.stream_name === 'tsmp3' && s.audio_frames_total > 0 && s.video_frames_total === 0);
+    }, 'MP3 publication');
+    await page.goto(`${studio}/compare?app=live&stream=tsmp3&protocol=hls-ts&tracks=audio`);
+    await page.getByRole('button', { name: '连接', exact: true }).first().click();
+    const audioStart = await sleepUntil(async () => {
+      const [v] = await playback();
+      return v && !v.width && !v.error && v.time > 0 && v.time;
+    }, 'HLS MPEG-TS MP3 start', 30000);
+    const audioTime = await sleepUntil(async () => {
+      const [v] = await playback();
+      return v && !v.width && !v.error && v.time >= audioStart + 1.4 && v.time;
+    }, 'HLS MPEG-TS MP3 audio progress', 10000);
+    const requests = await page.evaluate(() => window.mediaRequests.filter(r => r.path.startsWith('/hls/v1/live/tsmp3/')));
+    assert.ok(requests.some(r => r.path.endsWith('/index-ts.m3u8')));
+    assert.ok(requests.some(r => r.path.endsWith('.ts')));
+    assert.ok(requests.every(r => r.credentials === 'omit' && r.redirect === 'error'));
+    await page.getByRole('button', { name: '停止', exact: true }).click();
+    console.log('HLS MPEG-TS MP3 audio-only playback passed', audioStart, audioTime);
+
+    await page.goto(`${studio}/compare?app=live&stream=tsmp3&protocol=dash-isoff&tracks=audio`);
+    const supported = await page.evaluate(() => MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.6b"'));
+    if (supported) {
+      await page.getByRole('button', { name: '连接', exact: true }).first().click();
+      const start = await sleepUntil(async () => {
+        const [v] = await playback();
+        return v && !v.width && !v.error && v.time > 0 && v.time;
+      }, 'DASH ISO BMFF MP3 audio-only start', 30000);
+      await sleepUntil(async () => {
+        const [v] = await playback();
+        return v && !v.width && !v.error && v.time >= start + 1.4;
+      }, 'DASH ISO BMFF MP3 audio progress', 10000);
+      await page.getByRole('button', { name: '停止', exact: true }).click();
+      console.log('DASH ISO BMFF MP3 audio-only playback passed');
+    } else {
+      await page.getByText(/DASH ISO BMFF.*MP3.*HLS-TS/).first().waitFor();
+      assert.ok(await page.getByRole('button', { name: '轨道不兼容', exact: true }).first().isDisabled());
+      assert.deepEqual(await playback(), []);
+      console.log('DASH ISO BMFF MP3 unavailable in this browser, HLS-TS alternative shown');
+    }
+    await page.goto(`${studio}/streams/live/tsmp3`);
+    await page.getByRole('button', { name: '推流 / 拉流', exact: true }).click();
+    await page.getByRole('button', { name: '命令行 / OBS', exact: true }).click();
+    await page.getByLabel('协议与方式').selectOption('dash-isoff_play');
+    await page.locator('pre').filter({ hasText: /ffplay .*\/live\/tsmp3\/manifest-isoff\.mpd\?tracks=auto/ }).waitFor();
+    await page.getByText(/需要支持 DASH 解复用的 ffplay/).waitFor();
+    await page.getByLabel('协议与方式').selectOption('dash_play');
+    await page.getByRole('alert').filter({ hasText: /CMAF.*不支持 MP3/ }).waitFor();
+    console.log('DASH ISO BMFF ffplay command generation and CMAF MP3 rejection passed');
+  }
 
   const file = join(temp, 'upload.mp4');
   const fixture = start('ffmpeg', [...encoder.filter(a => a !== '-re'), '-t', '2', file]);
@@ -489,8 +627,13 @@ try {
       await page.screenshot({ path: process.env.STUDIO_SCREENSHOT }).catch(() => {});
     }
   }
-  for (const child of children) if (child.log) console.error(child.log);
-  throw err;
+  if (err instanceof BrowserCheckError) {
+    console.error(err.message);
+    process.exitCode = 1;
+  } else {
+    for (const child of children) if (child.log) console.error(child.log);
+    throw err;
+  }
 } finally {
   for (const child of children.reverse()) {
     if (child.exitCode !== null || child.signalCode !== null) continue;

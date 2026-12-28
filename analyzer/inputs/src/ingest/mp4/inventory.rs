@@ -1068,9 +1068,10 @@ impl Mp4Stream {
             is_sync: sample.is_sync,
             explicit: item.flags_explicit,
         };
-        let local = desc.and_then(|d| d.local.clone());
         let mut failure = None;
-        if status == Mp4DescriptionStatus::Supported && local.is_none() {
+        // A local fallback may retain diagnostic samples. Only the shared
+        // interpreter can commit the generation used by the delivery tap.
+        if desc.is_some_and(|d| d.status == Mp4DescriptionStatus::Supported && !d.file_only()) {
             match reader.interpret(raw.clone(), sample, span, shift) {
                 Ok(parsed) => {
                     if let Some((source, frame)) = parsed.configuration {
@@ -1116,6 +1117,7 @@ impl Mp4Stream {
         let codec = desc
             .map(|d| d.codec.clone())
             .unwrap_or_else(|| CodecKind::Unknown("Unknown".into()));
+        let local = desc.and_then(|d| d.local.clone());
         let missing = desc.is_none();
         reader.invalidate();
         let state = self
@@ -1217,7 +1219,7 @@ impl Mp4Stream {
                             init: init.0,
                         },
                     )?;
-                    state.index_eac3(
+                    state.index_rejected_eac3(
                         draft,
                         bytes,
                         record,
@@ -1229,8 +1231,10 @@ impl Mp4Stream {
                             kind: FrameKind::Audio,
                             damaged: false,
                         },
-                        location,
-                        config,
+                        (location, &config),
+                        failure
+                            .as_ref()
+                            .expect("E-AC-3 uses the shared interpreter"),
                     )
                 }
             };

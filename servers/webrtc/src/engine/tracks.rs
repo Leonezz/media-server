@@ -13,14 +13,15 @@ use rtp_formats::{
     },
     packet::{
         RtpTrivialPacket,
-        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog},
+        sequencer::{RepairSlot, RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog},
     },
     payload_types::RtpVideoCodec,
 };
 use rtp_session::{fec::FecReceiver, mux::RtpMuxedEngine};
+use webrtc_proto::peer::EarlyPadding;
 use yams_diagnostics::{Diagnostic, FailureCount};
 
-use crate::negotiate::{NegotiatedSession, NegotiatedTrack, SessionRole};
+use crate::negotiate::{NegotiatedSession, NegotiatedTrack, NegotiatedVideoFec, SessionRole};
 
 /// Validate before committing a remote answer or mutating the mux.
 pub(super) fn outbound_rtx(
@@ -48,7 +49,13 @@ pub(super) fn register_local_tracks(
         return;
     }
     if let Some(v) = &negotiated.video {
-        mux.add_track(v.ssrc, 90_000, 2_000_000, Some("yams-video".into()), 512);
+        mux.add_track(
+            v.ssrc,
+            90_000,
+            2_000_000,
+            Some(negotiated.local_cname.clone()),
+            512,
+        );
         mux.set_track_codec(v.ssrc, v.payload_type, v.codec.as_sdp_name());
         if let Some((ssrc, payload_type)) = outbound_rtx {
             mux.configure_outbound_rtx(
@@ -56,8 +63,11 @@ pub(super) fn register_local_tracks(
                 ssrc,
                 payload_type,
                 90_000,
-                Some("yams-video".into()),
+                Some(negotiated.local_cname.clone()),
             );
+            if let Some(NegotiatedVideoFec::RedUlpFec { red_pt, .. }) = negotiated.video_fec {
+                mux.set_outbound_rtx_red(v.ssrc, red_pt);
+            }
         }
     }
     if let Some(a) = &negotiated.audio {
@@ -65,7 +75,7 @@ pub(super) fn register_local_tracks(
             a.ssrc,
             u64::from(a.clock_rate),
             128_000,
-            Some("yams-audio".into()),
+            Some(negotiated.local_cname.clone()),
             256,
         );
         mux.set_track_codec(a.ssrc, a.payload_type, a.codec.as_sdp_name());
@@ -98,11 +108,13 @@ pub(super) struct InboundVideoLayer {
     pub(super) primary_ssrc: Option<u32>,
     pub(super) rtx_ssrc: Option<u32>,
     pub(super) fec_rx: Option<FecReceiver>,
+    pub(super) early_padding: EarlyPadding,
     reorder_failures: FailureCount,
     pub(super) rejected_packets: FailureCount,
     pub(super) rejected_units: FailureCount,
     pkt_sequencer: RtpTrivialSequencer,
     gap_watchdog: SequencerGapWatchdog,
+    pub(super) continuity: rtp_adapter::engine::RtpPacketContinuity,
     pub(super) video_sequencer: Box<dyn RtpBufferedSequencer + Send + Sync>,
     pub(super) first_fragment: Option<(u32, Instant)>,
     pub(super) ts_anchor: Option<rtp_adapter::RtpMediaClock>,
@@ -112,6 +124,31 @@ pub(super) struct InboundVideoLayer {
 }
 
 impl InboundVideoLayer {
+    pub(super) const GAP_WAIT: Duration = Duration::from_millis(200);
+
+    pub(super) fn is_missing_sequence(&self, seq: u16) -> bool {
+        self.pkt_sequencer.is_missing_sequence(seq)
+    }
+
+    pub(super) fn take_early_padding(
+        &mut self,
+        now: Instant,
+        ssrc: u32,
+        sequence: u16,
+    ) -> Vec<(Instant, RtpTrivialPacket)> {
+        self.early_padding.take_missing(now, ssrc, sequence, |seq| {
+            self.pkt_sequencer.is_missing_sequence(seq)
+        })
+    }
+
+    pub(super) fn repair_slot(&self, sequence: u16) -> RepairSlot {
+        self.pkt_sequencer.repair_slot(sequence)
+    }
+
+    pub(super) fn can_accept_repair(&self, sequence: u16) -> bool {
+        self.pkt_sequencer.can_accept_repair(sequence)
+    }
+
     /// The first layer uses the receiver already registered by register_local_tracks.
     /// Additional layers need independent loss history and RTCP contexts.
     pub(super) fn register(
@@ -121,10 +158,16 @@ impl InboundVideoLayer {
         rid: Option<String>,
         primary_ssrc: Option<u32>,
         rtx_ssrc: Option<u32>,
-        has_fec: bool,
+        negotiated: &NegotiatedSession,
     ) -> Self {
         let layer_id = rid;
-        let rid = layer_id.clone().unwrap_or_else(|| "main".into());
+        // A lone RFC 8851 RID can be negotiated without RFC 8853
+        // simulcast. Keep its wire identity without inventing a media layer.
+        let rid = match (layer_id.as_ref(), track.rids.as_slice()) {
+            (Some(id), _) => id.clone(),
+            (None, [single]) => single.id.clone(),
+            (None, _) => "main".into(),
+        };
         let local_rx_ssrc = track.ssrc.wrapping_add((index as u32) * 2);
         let codec = track.codec;
         if index > 0 {
@@ -132,7 +175,7 @@ impl InboundVideoLayer {
                 local_rx_ssrc,
                 90_000,
                 2_000_000,
-                Some(format!("yams-video-{rid}")),
+                Some(negotiated.local_cname.clone()),
                 256,
             );
             mux.set_track_codec(local_rx_ssrc, track.payload_type, codec.as_sdp_name());
@@ -151,13 +194,18 @@ impl InboundVideoLayer {
             local_rx_ssrc,
             primary_ssrc,
             rtx_ssrc,
-            fec_rx: has_fec
-                .then(|| FecReceiver::new(primary_ssrc).with_media_pt(track.payload_type)),
+            fec_rx: negotiated.extmap.video_fec_receiver(
+                negotiated.video_fec,
+                primary_ssrc,
+                track.payload_type,
+            ),
             reorder_failures: FailureCount::default(),
+            early_padding: EarlyPadding::new(Self::GAP_WAIT),
             rejected_packets: FailureCount::default(),
             rejected_units: FailureCount::default(),
             pkt_sequencer: RtpTrivialSequencer::new_realtime(128),
-            gap_watchdog: SequencerGapWatchdog::new(Duration::from_millis(200)),
+            gap_watchdog: SequencerGapWatchdog::new(Self::GAP_WAIT),
+            continuity: rtp_adapter::engine::RtpPacketContinuity::video(codec, track.payload_type),
             video_sequencer: create_webrtc_video_sequencer(codec),
             first_fragment: None,
             ts_anchor: None,
@@ -181,13 +229,14 @@ impl InboundVideoLayer {
         now: Instant,
         pkt: RtpTrivialPacket,
         diagnostics: &mut super::PeerDiagnostics,
-    ) -> Vec<RtpTrivialPacket> {
+    ) -> (bool, Vec<RtpTrivialPacket>) {
         let sequence = pkt.header.sequence_number;
-        if let Err(error) = self.pkt_sequencer.enqueue(pkt)
+        let accepted = self.pkt_sequencer.enqueue_if_new(pkt);
+        if let Err(error) = &accepted
             && let Some(count) = self.reorder_failures.record()
         {
             diagnostics.push(super::PeerDiagnostic::Reorder {
-                report: yams_diagnostics::DiagnosticReport::capture(&error)
+                report: yams_diagnostics::DiagnosticReport::capture(error)
                     .with_fallback(error.diagnostic_or("rtp.reorder")),
                 local_ssrc: self.local_rx_ssrc,
                 sequence,
@@ -196,7 +245,7 @@ impl InboundVideoLayer {
         }
         let mut out = self.pkt_sequencer.try_dump();
         out.extend(self.poll_gap(now));
-        out
+        (accepted.unwrap_or(false), out)
     }
 
     pub(super) fn abandon(&mut self, now: Instant, abandoned: &[u16]) -> Vec<RtpTrivialPacket> {

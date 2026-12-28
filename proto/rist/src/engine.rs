@@ -39,12 +39,22 @@ use crate::{
 pub const MP2T_PAYLOAD_TYPE: u8 = 33;
 const DEFAULT_HISTORY_CAPACITY: usize = 2048;
 const DEFAULT_NACK_INTERVAL: Duration = Duration::from_millis(25);
-const DEFAULT_RTCP_INTERVAL: Duration = Duration::from_millis(200);
+// VSF TR-06-1:2020 §5.2.1. Use the longest allowed interval to minimize
+// periodic overhead. Every NACK and echo reply already contains RR + SDES.
+const MAX_RTCP_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1000);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REXMIT_PER_RTCP: usize = 256;
 const MIN_REXMIT_COOLDOWN: Duration = Duration::from_millis(25);
 const MAX_REXMIT_PER_SEQ: u32 = 4;
+// A normal RTCP heartbeat arrives once per MAX_RTCP_INTERVAL. Allow
+// scheduling jitter, but never turn a burst of queued reports into a burst of
+// challenges. These are YAMS egress admission limits, not wire constants.
+const ECHO_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_ECHO_RETRIES: u8 = 2;
+
+#[cfg(test)]
+mod echo_tests;
 
 #[derive(Debug, Clone, Copy)]
 struct RexmitState {
@@ -96,8 +106,8 @@ pub fn rtp_timestamp_90khz(pts_ns: i128, start_offset: u32) -> u32 {
 }
 
 /// Order unique RTP sequence numbers along the contiguous arc modulo `2^16`
-/// (starting immediately after the largest wrap-aware gap) and merge into at most
-/// `MAX_RIST_NACK_RANGES` [`RistSeqRange`] items.
+/// (starting immediately after the largest wrap-aware gap). Merge all gaps
+/// before splitting reports at the per-packet range limit.
 fn build_wrap_merged_ranges(seqs: impl IntoIterator<Item = u16>) -> Vec<RistSeqRange> {
     let mut unique: Vec<u16> = seqs.into_iter().collect();
     if unique.is_empty() {
@@ -120,7 +130,7 @@ fn build_wrap_merged_ranges(seqs: impl IntoIterator<Item = u16>) -> Vec<RistSeqR
     }
     let mut ranges = Vec::new();
     let mut i = 0usize;
-    while i < unique.len() && ranges.len() < MAX_RIST_NACK_RANGES {
+    while i < unique.len() {
         let start = unique[i];
         let mut additional = 0u16;
         while i + 1 < unique.len()
@@ -183,6 +193,77 @@ pub enum RistAction {
     Closed,
 }
 
+/// Outcome of processing one datagram from the already bound egress peer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EchoProgress {
+    Confirmed,
+    Waiting,
+    Rejected,
+    Expired,
+}
+
+enum EchoPhase {
+    Sending,
+    Waiting { retry_after: Instant },
+    Finished,
+}
+
+/// A single egress confirmation. Dropping it cancels all remaining retries.
+/// No timer sends a packet and no input extends the original deadline.
+pub struct PendingEcho<'a> {
+    engine: &'a mut RistSessionEngine,
+    nonce: [u8; 8],
+    challenge: RistAction,
+    deadline: Instant,
+    phase: EchoPhase,
+    retries_left: u8,
+}
+
+impl PendingEcho<'_> {
+    /// The first attempt and all retries carry the same nonce and SSRC.
+    pub fn pending_challenge(&self, now: Instant) -> Option<&RistAction> {
+        (now < self.deadline && matches!(self.phase, EchoPhase::Sending)).then_some(&self.challenge)
+    }
+
+    /// Rate-limit from actual send completion, including a failed attempt.
+    pub fn on_attempt_finished(&mut self, now: Instant) {
+        if matches!(self.phase, EchoPhase::Sending) {
+            self.phase = EchoPhase::Waiting {
+                retry_after: now + ECHO_RETRY_INTERVAL,
+            };
+        }
+    }
+
+    /// Only the driver that owns the registered peer may supply input here.
+    /// Check arrival as well as processing time so stale queued heartbeats
+    /// cannot restart the exchange. Stop driving on Confirmed or Expired.
+    pub fn on_datagram(
+        &mut self,
+        bytes: Bytes,
+        received_at: Instant,
+        now: Instant,
+    ) -> EchoProgress {
+        if now >= self.deadline || received_at >= self.deadline {
+            self.phase = EchoPhase::Finished;
+            return EchoProgress::Expired;
+        }
+        let EchoPhase::Waiting { retry_after } = self.phase else {
+            return EchoProgress::Rejected;
+        };
+        let outcome = self.engine.check_echo(bytes, &self.nonce, received_at);
+        if outcome == EchoProgress::Confirmed {
+            self.phase = EchoPhase::Finished;
+        } else if outcome == EchoProgress::Waiting
+            && self.retries_left > 0
+            && received_at >= retry_after
+        {
+            self.retries_left -= 1;
+            self.phase = EchoPhase::Sending;
+        }
+        outcome
+    }
+}
+
 pub struct RistSessionEngine {
     cfg: RistSessionConfig,
     next_seq: u16,
@@ -235,6 +316,11 @@ impl RistSessionEngine {
 
     pub fn sender_ssrc(&self) -> u32 {
         self.cfg.sender_ssrc
+    }
+
+    /// Original SSRC of the current inbound RTP stream, independent of retransmissions.
+    pub fn media_ssrc(&self) -> Option<u32> {
+        self.media_ssrc
     }
 
     pub fn is_closed(&self) -> bool {
@@ -345,12 +431,21 @@ impl RistSessionEngine {
                 "expected RTP payload type 33 (MP2T)",
             ));
         }
-        self.last_recv_at = now;
-        self.received_packets += 1;
-
         let raw_ssrc = pkt.header.ssrc;
         let is_rexmit = is_retransmitted_ssrc(raw_ssrc);
         let base_ssrc = original_ssrc(raw_ssrc);
+        // An old repair may have the exact sequence number missing from the
+        // new source. Reject it before changing its clock, gap window or route.
+        if self.cfg.profile == RistProfile::Simple
+            && self.media_ssrc != Some(base_ssrc)
+            && !crate::simple::can_start_media(&pkt)
+        {
+            return Err(RistProtoError::InvalidPacket(
+                "expected primary media to establish Simple Profile source",
+            ));
+        }
+        self.last_recv_at = now;
+        self.received_packets += 1;
         if let Some(prev_ssrc) = self.media_ssrc
             && prev_ssrc != base_ssrc
         {
@@ -371,7 +466,8 @@ impl RistSessionEngine {
         } else if self.loss_detector.on_packet_received(seq) {
             let entries = self.loss_detector.poll_nacks(now, Duration::ZERO);
             if !entries.is_empty() {
-                actions.push(self.build_nack_action(base_ssrc, &entries)?);
+                self.append_nack_actions(base_ssrc, &entries, &mut actions)?;
+                self.last_rtcp_at = now;
                 self.last_nack_at = now;
             }
         }
@@ -392,99 +488,73 @@ impl RistSessionEngine {
         bytes: Bytes,
         now: Instant,
     ) -> RistProtoResult<Vec<RistAction>> {
-        if bytes.len() < 4 {
-            return Err(RistProtoError::InvalidPacket(
-                "RTCP packet shorter than 4 bytes",
-            ));
-        }
+        // The reduced-size parser also accepts standalone APP and RTPFB packets.
+        // Both those and full RR + SDES compounds use the same RIST syntax.
+        let compound =
+            RtcpCompoundPacket::decode_exact_with_mode(bytes, RtcpValidationMode::ReducedSize)?;
         let expected_ssrc = original_ssrc(self.cfg.sender_ssrc);
         let mut seen = HashSet::new();
         let mut missing_seqs = Vec::new();
         let mut echo_req: Option<(u32, [u8; 8])> = None;
         let mut push_seq = |seq: u16| -> bool {
-            if seen.insert(seq) {
+            if missing_seqs.len() < MAX_REXMIT_PER_RTCP && seen.insert(seq) {
                 missing_seqs.push(seq);
             }
             missing_seqs.len() >= MAX_REXMIT_PER_RTCP
         };
 
-        // Parse compound RTCP (accepting both strict RFC 3550 SR/RR+SDES+APP/NACK and RR+APP/NACK).
-        if let Ok(compound) = RtcpCompoundPacket::decode_exact_with_mode(
-            bytes.clone(),
-            RtcpValidationMode::ReducedSize,
-        ) {
-            self.last_recv_at = now;
-            'packets: for p in compound.packets() {
-                match p {
-                    RtcpPacket::App(app)
-                        if app.name == RIST_APP_NAME
-                            && app.header.count == RIST_APP_SUBTYPE_RANGE_NACK
-                            && app.payload.len() >= 4
-                            && app.payload.len().is_multiple_of(4) =>
-                    {
-                        let media_ssrc = u32::from_be_bytes([
-                            app.payload[0],
-                            app.payload[1],
-                            app.payload[2],
-                            app.payload[3],
-                        ]);
-                        if media_ssrc != expected_ssrc {
-                            continue;
-                        }
-                        for chunk in app.payload[4..].as_chunks::<4>().0 {
-                            let range = RistSeqRange {
-                                start: u16::from_be_bytes([chunk[0], chunk[1]]),
-                                additional: u16::from_be_bytes([chunk[2], chunk[3]]),
-                            };
-                            for seq in range.iter_seqs() {
-                                if push_seq(seq) {
-                                    break 'packets;
-                                }
-                            }
-                        }
+        // VSF TR-06-1:2020 §§5.3.2.1–5.3.2.2 allow either value of the
+        // retransmit bit. A Range APP has no separate packet-sender SSRC.
+        // Keep validating the remaining compound after reaching the repair
+        // budget so an invalid tail cannot commit earlier requests.
+        for packet in compound.packets() {
+            match packet {
+                RtcpPacket::App(app)
+                    if app.name == RIST_APP_NAME
+                        && app.header.count == RIST_APP_SUBTYPE_RANGE_NACK =>
+                {
+                    let nack = RistRangeNack::from_app_fields(
+                        app.header.count,
+                        app.ssrc,
+                        app.name,
+                        app.payload.clone(),
+                    )?;
+                    if original_ssrc(nack.media_ssrc) != expected_ssrc {
+                        continue;
                     }
-                    RtcpPacket::App(app)
-                        if app.name == RIST_APP_NAME
-                            && app.header.count == RIST_APP_SUBTYPE_ECHO_REQUEST
-                            && app.payload.len() == RIST_ECHO_PAYLOAD_LEN =>
-                    {
-                        if echo_req.is_none() {
-                            let mut nonce = [0u8; 8];
-                            nonce.copy_from_slice(&app.payload[..8]);
-                            echo_req = Some((app.ssrc, nonce));
-                        }
-                    }
-                    RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack))
-                    | RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Nack(nack)) => {
-                        if nack.media_ssrc != expected_ssrc {
-                            continue;
-                        }
-                        for entry in &nack.entries {
-                            for seq in entry.lost_sequence_numbers() {
-                                if push_seq(seq) {
-                                    break 'packets;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if bytes[1] == rist_formats::RTCP_PT_APP {
-            let app = RistRangeNack::decode_exact(bytes)?;
-            self.last_recv_at = now;
-            if app.media_ssrc == expected_ssrc {
-                'ranges: for r in app.ranges {
-                    for seq in r.iter_seqs() {
+                    for seq in nack.ranges.into_iter().flat_map(RistSeqRange::iter_seqs) {
                         if push_seq(seq) {
-                            break 'ranges;
+                            break;
                         }
                     }
                 }
+                RtcpPacket::App(app)
+                    if app.name == RIST_APP_NAME
+                        && app.header.count == RIST_APP_SUBTYPE_ECHO_REQUEST
+                        && app.payload.len() == RIST_ECHO_PAYLOAD_LEN
+                        && echo_req.is_none() =>
+                {
+                    let mut nonce = [0u8; 8];
+                    nonce.copy_from_slice(&app.payload[..8]);
+                    echo_req = Some((app.ssrc, nonce));
+                }
+                RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack))
+                    if original_ssrc(nack.media_ssrc) == expected_ssrc =>
+                {
+                    for seq in nack
+                        .entries
+                        .iter()
+                        .flat_map(NackEntry::lost_sequence_numbers)
+                    {
+                        if push_seq(seq) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
-        } else {
-            return Err(RistProtoError::InvalidPacket("malformed RTCP datagram"));
         }
+        self.last_recv_at = now;
 
         // Retransmit matched packets using odd SSRC (`retransmit_ssrc`), enforcing
         // per-sequence cooldown and max retransmission count to prevent amplification.
@@ -524,6 +594,7 @@ impl RistSessionEngine {
         }
         if let Some((echo_ssrc, nonce)) = echo_req {
             actions.push(self.build_echo_response_action(echo_ssrc, nonce)?);
+            self.last_rtcp_at = now;
         }
         Ok(actions)
     }
@@ -582,6 +653,23 @@ impl RistSessionEngine {
         self.emit_rtcp(buf.freeze())
     }
 
+    /// Begin one fixed-deadline exchange with a bounded, heartbeat-driven retry budget.
+    pub fn begin_echo_confirmation(
+        &mut self,
+        nonce: [u8; 8],
+        deadline: Instant,
+    ) -> RistProtoResult<PendingEcho<'_>> {
+        let challenge = self.build_echo_challenge(nonce)?;
+        Ok(PendingEcho {
+            engine: self,
+            nonce,
+            challenge,
+            deadline,
+            phase: EchoPhase::Sending,
+            retries_left: MAX_ECHO_RETRIES,
+        })
+    }
+
     /// Verify an inbound handshake response against this session's `sender_ssrc` and
     /// `expected_nonce`.
     ///
@@ -594,20 +682,21 @@ impl RistSessionEngine {
         expected_nonce: &[u8; 8],
         now: Instant,
     ) -> bool {
+        self.check_echo(bytes, expected_nonce, now) == EchoProgress::Confirmed
+    }
+
+    fn check_echo(&mut self, bytes: Bytes, expected_nonce: &[u8; 8], now: Instant) -> EchoProgress {
         let rtcp_bytes = match self.cfg.profile {
             RistProfile::Main => {
                 let Ok(gre) = GrePacket::decode_exact(bytes) else {
-                    return false;
+                    return EchoProgress::Rejected;
                 };
                 if gre.is_keepalive() {
-                    return false;
+                    return EchoProgress::Rejected;
                 }
                 let Some((_src, _dst, inner)) = gre.split_reduced_overhead() else {
-                    return false;
+                    return EchoProgress::Rejected;
                 };
-                if inner.len() < 2 || !matches!(inner[1], 200..=207) {
-                    return false;
-                }
                 inner
             }
             RistProfile::Simple => bytes,
@@ -615,8 +704,21 @@ impl RistSessionEngine {
         let Ok(compound) =
             RtcpCompoundPacket::decode_exact_with_mode(rtcp_bytes, RtcpValidationMode::Compound)
         else {
-            return false;
+            return EchoProgress::Rejected;
         };
+        // Compound validation already requires a non-empty CNAME for the
+        // reporting SSRC. No APP, feedback or other payload can solicit a retry.
+        if let [
+            RtcpPacket::ReceiverReport(rr),
+            RtcpPacket::SourceDescription(sdes),
+        ] = compound.packets()
+            && rr.report_blocks().is_empty()
+            && rr.profile_specific_extension().is_none()
+            && sdes.chunks().len() == 1
+            && sdes.chunks()[0].items.len() == 1
+        {
+            return EchoProgress::Waiting;
+        }
         let expected_ssrc = original_ssrc(self.cfg.sender_ssrc);
         let matched = compound.packets().iter().any(|p| match p {
             RtcpPacket::App(app) => {
@@ -630,36 +732,48 @@ impl RistSessionEngine {
         });
         if matched {
             self.last_recv_at = now;
+            EchoProgress::Confirmed
+        } else {
+            EchoProgress::Rejected
         }
-        matched
     }
 
-    fn build_nack_action(
+    fn append_nack_actions(
         &self,
         media_ssrc: u32,
         entries: &[NackEntry],
-    ) -> RistProtoResult<RistAction> {
-        let mut buf = BytesMut::new();
-        let mut writer = ByteWriter::new(&mut buf);
-        // Prepend empty RR + SDES CNAME so outgoing RTCP satisfies strict RFC 3550 §6.1 for `librist`.
-        self.encode_rr_sdes(&mut writer)?;
+        actions: &mut Vec<RistAction>,
+    ) -> RistProtoResult<()> {
         match self.cfg.nack_mode {
             RistNackMode::RangeApp => {
                 let ranges = build_wrap_merged_ranges(
-                    entries.iter().flat_map(|e| e.lost_sequence_numbers()),
+                    entries.iter().flat_map(NackEntry::lost_sequence_numbers),
                 );
-                let pkt = RistRangeNack {
-                    sender_ssrc: self.cfg.sender_ssrc,
-                    media_ssrc,
-                    ranges,
-                };
-                pkt.encode(&mut writer)?;
+                for chunk in ranges.chunks(MAX_RIST_NACK_RANGES) {
+                    let nack = RistRangeNack {
+                        media_ssrc,
+                        ranges: chunk.to_vec(),
+                    };
+                    actions.push(self.compound_nack(&nack)?);
+                }
             }
             RistNackMode::GenericRtpfb => {
                 let nack = RtcpNackPacket::new(self.cfg.sender_ssrc, media_ssrc, entries.to_vec());
-                nack.encode(&mut writer)?;
+                actions.push(self.compound_nack(&nack)?);
             }
         }
+        Ok(())
+    }
+
+    fn compound_nack<N: WireEncode>(&self, nack: &N) -> RistProtoResult<RistAction>
+    where
+        RistProtoError: From<N::Error>,
+    {
+        // Each datagram carries its own RR + SDES (VSF TR-06-1:2020 §5.2.1).
+        let mut buf = BytesMut::new();
+        let mut writer = ByteWriter::new(&mut buf);
+        self.encode_rr_sdes(&mut writer)?;
+        nack.encode(&mut writer)?;
         self.emit_rtcp(buf.freeze())
     }
 
@@ -688,7 +802,8 @@ impl RistSessionEngine {
                 }
             }
             if !outcome.nacks.is_empty() {
-                actions.push(self.build_nack_action(media_ssrc, &outcome.nacks)?);
+                self.append_nack_actions(media_ssrc, &outcome.nacks, &mut actions)?;
+                self.last_rtcp_at = now;
             }
             self.last_nack_at = now;
         }
@@ -699,7 +814,7 @@ impl RistSessionEngine {
             }
         }
 
-        if now.saturating_duration_since(self.last_rtcp_at) >= DEFAULT_RTCP_INTERVAL {
+        if now.saturating_duration_since(self.last_rtcp_at) >= MAX_RTCP_INTERVAL {
             actions.push(self.build_heartbeat_rtcp_action()?);
             self.last_rtcp_at = now;
         }
@@ -723,7 +838,7 @@ impl RistSessionEngine {
 
     pub fn next_deadline(&self, now: Instant) -> Instant {
         let idle = self.idle_deadline();
-        let rtcp = self.last_rtcp_at + DEFAULT_RTCP_INTERVAL;
+        let rtcp = self.last_rtcp_at + MAX_RTCP_INTERVAL;
         let mut d = idle.min(rtcp);
         if self.media_ssrc.is_some() && self.loss_detector.missing_count() > 0 {
             d = d.min(self.last_nack_at + DEFAULT_NACK_INTERVAL);

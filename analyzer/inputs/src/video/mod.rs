@@ -13,7 +13,7 @@ pub(crate) use elementary::av2_unit_len;
 mod nal;
 mod prores;
 pub use nal::{AvcUnit, avc_units, hevc_unit_bytes, supports_avc_preview_format};
-pub(crate) use nal::{NAL_WATCHES, length_width_field};
+pub(crate) use nal::{NAL_WATCHES, avc_picture_access, length_width_field};
 #[cfg(test)]
 mod tests;
 mod vp;
@@ -297,6 +297,7 @@ pub(crate) struct Outcome {
     pub damaged: bool,
     pub dimensions: Option<(u32, u32)>,
     pub prefix: Option<PrefixRead>,
+    pub hevc_base_vcl: Option<(SubUnitId, codec_hevc::nalu::HevcNaluType)>,
     pub preview_limit: Option<TrackCapabilityReason>,
 }
 impl Outcome {
@@ -306,6 +307,7 @@ impl Outcome {
             damaged,
             dimensions: None,
             prefix: None,
+            hevc_base_vcl: None,
             preview_limit: None,
         }
     }

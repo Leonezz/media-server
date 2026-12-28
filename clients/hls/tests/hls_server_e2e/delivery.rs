@@ -28,10 +28,12 @@ seg-1.m4s
         ("/init.mp4", &init),
         ("/seg-1.m4s", &body),
     ];
+    let (tx, mut progress) = tokio::sync::oneshot::channel();
     let client = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
         session: SessionOptions::ordered(),
         ..Default::default()
-    });
+    })
+    .with_progress(tx);
     let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
             client_utils::http::serve_get_responses(listener, responses),
@@ -40,6 +42,16 @@ seg-1.m4s
     })
     .await
     .unwrap();
+    let progress = progress.try_recv().unwrap();
+    assert_eq!(progress.playlists_fetched, 1);
+    assert!(progress.first_media_request.is_some());
+    assert!(progress.bytes_received > init.len() as u64);
+    if malformed_tail {
+        // The valid media prefix is real even though this segment never committed.
+        assert_eq!(progress.segments_fetched, 0);
+        assert_eq!(progress.first_media_complete, None);
+        assert_eq!(progress.media_samples_received, 6);
+    }
     result.map(drop)
 }
 
@@ -455,8 +467,10 @@ async fn e2e_hls_hard_cancellation_after_setup_returns_err_cancelled() {
         ..Default::default()
     };
     let (mut sink, mut rx) = frame_channel(32);
+    let (tx, mut progress) = tokio::sync::oneshot::channel();
     let pull_task = tokio::spawn(async move {
         HlsClient::<NativeHttp1Backend>::new(cfg)
+            .with_progress(tx)
             .pull_into_sink(&url, &mut sink)
             .await
     });
@@ -478,5 +492,9 @@ async fn e2e_hls_hard_cancellation_after_setup_returns_err_cancelled() {
         ),
         "expected Err(Cancelled) on hard CancellationToken after setup, got {res:?}"
     );
+    let progress = progress.try_recv().unwrap();
+    assert!(progress.playlists_fetched > 0);
+    assert!(progress.bytes_received > 0);
+    assert!(progress.frames_emitted > 0);
     pub_handle.close().await.unwrap();
 }

@@ -14,12 +14,13 @@ framed = ["dep:tokio-util"]
 # Keep the standalone crate's API. Packet-only workspace consumers opt out.
 default = ["codecs"]
 media-types = ["dep:codec-common"]
+# Offer/answer needs the RFC 3640 parameters without packetizers or tracing.
+aac-fmtp = ["media-types", "dep:codec-aac", "dep:sdp-formats", "dep:utils", "yams-diagnostics/macros"]
 codecs = [
-    "dep:either",
-    "media-types", "yams-diagnostics/macros",
-    "dep:codec-h264", "dep:codec-hevc", "dep:codec-vvc", "dep:codec-aac", "dep:codec-opus",
+    "aac-fmtp", "dep:either",
+    "dep:codec-h264", "dep:codec-hevc", "dep:codec-vvc", "dep:codec-opus",
     "dep:codec-vp8", "dep:codec-vp9", "dep:codec-av1",
-    "dep:tracing", "dep:utils", "dep:itertools", "dep:base64", "dep:mpegts-formats", "dep:sdp-formats",
+    "dep:tracing", "dep:itertools", "dep:base64", "dep:mpegts-formats",
 ]
 
 [dependencies]

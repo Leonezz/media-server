@@ -2,12 +2,12 @@
 
 use std::time::{Duration, Instant};
 
-use client_utils::{sink::ClientControl, tap::WireTap};
+use client_utils::tap::WireTap;
 use media_core::MediaFrame;
 use rtp_adapter::{engine::MAX_SAMPLE_BYTES, errors::RtpAdapterError};
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use tokio::{sync::mpsc, time};
-use webrtc_proto::negotiate::{WhipSimulcastLayerSpec, webrtc_video_codec};
+use webrtc_proto::negotiate::{AacHbrParameters, WhipSimulcastLayerSpec, webrtc_video_codec};
 
 use super::{
     WhipProbe, WhipPublishSpec,
@@ -109,30 +109,6 @@ impl Media for Publication {
     }
 }
 
-/// The first frame may never arrive. Allow explicit Stop to end
-/// probing without opening a signaling resource or starting a forwarding task.
-pub(super) async fn probe(
-    frames: &mut mpsc::Receiver<MediaFrame>,
-    controls: &mut Option<mpsc::Receiver<ClientControl>>,
-    probe: WhipProbe,
-) -> WebRtcClientResult<Option<(WhipPublishSpec, Vec<MediaFrame>)>> {
-    let Some(rx) = controls else {
-        return probe_initial_whip_frames(frames, probe).await.map(Some);
-    };
-    tokio::select! {
-        biased;
-        () = async {
-            while let Some(command) = rx.recv().await {
-                if command == ClientControl::Stop {
-                    return;
-                }
-            }
-            std::future::pending::<()>().await
-        } => Ok(None),
-        result = probe_initial_whip_frames(frames, probe) => result.map(Some),
-    }
-}
-
 fn video_codec(frame: &MediaFrame) -> WebRtcClientResult<Option<RtpVideoCodec>> {
     let codec = match frame {
         MediaFrame::VideoConfig { config, .. } => config.as_ref().into(),
@@ -171,7 +147,7 @@ fn record_probed_whip_frame(
 
 const PROBE_BYTES: usize = 8 * 1024 * 1024;
 
-async fn probe_initial_whip_frames(
+pub(super) async fn probe_initial_whip_frames(
     frame_rx: &mut mpsc::Receiver<MediaFrame>,
     probe: WhipProbe,
 ) -> WebRtcClientResult<(WhipPublishSpec, Vec<MediaFrame>)> {
@@ -184,6 +160,7 @@ async fn probe_initial_whip_frames(
         .map(webrtc_proto::negotiate::whip_audio_codec)
         .transpose()?;
     let mut discovered_rids: Vec<String> = Vec::new();
+    let mut aac = None;
 
     // Stop probing at the first limit once a track is usable. Do not drain
     // an arbitrarily large backlog just to look for a companion track.
@@ -214,7 +191,22 @@ async fn probe_initial_whip_frames(
             &mut audio_codec,
             &mut discovered_rids,
         )?;
+        if let MediaFrame::AudioConfig { config, .. } = &frame
+            && audio_codec == Some(RtpAudioCodec::Mpeg4Generic)
+        {
+            let current = AacHbrParameters::from_config(config).map_err(RtpAdapterError::from)?;
+            if aac.as_deref().is_some_and(|old| *old != current) {
+                return Err(WebRtcClientError::WhipTracksChanged(
+                    RtpAudioCodec::Mpeg4Generic.into(),
+                ));
+            }
+            aac = Some(Box::new(current));
+        }
         buffered.push(frame);
+        if audio_codec == Some(RtpAudioCodec::Mpeg4Generic) && aac.is_none() {
+            // An announced codec name or a raw AU cannot establish an ASC.
+            continue;
+        }
         if payload || (video_codec.is_some() && audio_codec.is_some()) {
             companion_deadline.get_or_insert_with(|| {
                 deadline.min(time::Instant::now() + Duration::from_millis(40))
@@ -228,8 +220,13 @@ async fn probe_initial_whip_frames(
     if video_codec.is_none() && audio_codec.is_none() {
         return Err(WebRtcClientError::NoSupportedMediaTracks);
     }
+    if audio_codec == Some(RtpAudioCodec::Mpeg4Generic) && aac.is_none() {
+        return Err(RtpAdapterError::ExpectedConfiguration.into());
+    }
 
-    let simulcast_layers = if discovered_rids.len() >= 2 {
+    let simulcast_layers = if !probe.simulcast_layers.is_empty() {
+        probe.simulcast_layers
+    } else if discovered_rids.len() >= 2 {
         discovered_rids
             .into_iter()
             .enumerate()
@@ -249,6 +246,7 @@ async fn probe_initial_whip_frames(
             video_fmtp: None,
             simulcast_layers,
             audio_codec,
+            aac,
             keyframe_request_tx: probe.keyframe_request_tx,
         },
         buffered,
@@ -394,6 +392,51 @@ mod tests {
         ));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn early_audio_configuration_survives_slow_simulcast_but_late_audio_is_a_change() {
+        use codec_common::audio::OpusConfig;
+        use rtp_formats::payload_types::RtpCodec;
+
+        let config = || MediaFrame::audio_config(0, OpusConfig::default().into()).unwrap();
+        let probe = || WhipProbe {
+            simulcast_layers: vec![
+                WhipSimulcastLayerSpec::new("low", 11, None),
+                WhipSimulcastLayerSpec::new("high", 12, None),
+            ],
+            ..Default::default()
+        };
+        for early in [true, false] {
+            let (tx, mut rx) = mpsc::channel(4);
+            if early {
+                tx.try_send(config()).unwrap();
+            }
+            tx.try_send(video(16, "low")).unwrap();
+            let (spec, _) = probe_initial_whip_frames(&mut rx, probe()).await.unwrap();
+            assert_eq!(spec.video_codec, Some(RtpVideoCodec::Vp8));
+            assert_eq!(spec.audio_codec, early.then_some(RtpAudioCodec::Opus));
+            assert_eq!(spec.simulcast_layers.len(), 2);
+            time::advance(Duration::from_millis(100)).await;
+            let mut publication = Publication::probed(spec, vec![], rx);
+            tx.try_send(video(16, "high")).unwrap();
+            tx.try_send(config()).unwrap();
+            assert!(matches!(
+                publication.drive_media().await,
+                Ok(MediaAction::Frame(_))
+            ));
+            let second = publication.drive_media().await;
+            if early {
+                assert!(matches!(second, Ok(MediaAction::Frame(_))));
+            } else {
+                assert!(matches!(
+                    second,
+                    Err(WebRtcClientError::WhipTracksChanged(RtpCodec::Audio(
+                        RtpAudioCodec::Opus
+                    )))
+                ));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn video_does_not_mask_an_unsupported_whip_audio_track() {
         use codec_common::{
@@ -499,6 +542,43 @@ mod tests {
         assert_eq!(spec.audio_codec, Some(RtpAudioCodec::Opus));
         assert_eq!(buffered.len(), 256);
         assert_eq!(rx.len(), 44);
+    }
+
+    #[tokio::test]
+    async fn explicit_layers_keep_source_codecs_and_restart_during_probing() {
+        use crate::client::{Inbox, WebRtcControl};
+
+        let (frames, mut input) = mpsc::channel(1);
+        let (commands, receiver) = mpsc::channel(1);
+        commands.try_send(WebRtcControl::IceRestart).unwrap();
+        let mut controls = Inbox::new(Some(receiver));
+        let probe = WhipProbe {
+            simulcast_layers: vec![
+                WhipSimulcastLayerSpec::new("low", 101, None),
+                WhipSimulcastLayerSpec::new("high", 102, None),
+            ],
+            ..Default::default()
+        };
+        let feed = async move {
+            // Capacity becomes available only after the probe has observed
+            // the restart. No signaling or background forwarder is running.
+            commands
+                .send(WebRtcControl::RebindUdpAndRestart)
+                .await
+                .unwrap();
+            frames.send(video(8, "high")).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            controls.until_stop(probe_initial_whip_frames(&mut input, probe)),
+            feed,
+        );
+        let (spec, buffered) = result.unwrap().unwrap();
+        assert_eq!(spec.video_codec, Some(RtpVideoCodec::Vp8));
+        assert_eq!(spec.audio_codec, None);
+        assert_eq!(spec.simulcast_layers.len(), 2);
+        assert_eq!(buffered.len(), 1);
+        assert_eq!(controls.next().await, WebRtcControl::IceRestart);
+        assert_eq!(controls.next().await, WebRtcControl::RebindUdpAndRestart);
     }
 
     #[tokio::test]

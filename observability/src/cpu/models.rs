@@ -1,20 +1,46 @@
 use serde::{Deserialize, Serialize};
 
+/// The reason an authorized caller cannot start a stack sampling session.
+/// Enabling a Cargo feature cannot install a missing platform backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CpuProfilingUnavailable {
+    #[error("CPU profiling is disabled for this instance")]
+    Inactive,
+    #[error("cpu-profiling feature is not enabled in this build")]
+    FeatureDisabled,
+    #[error("CPU stack sampling is unavailable on this platform")]
+    UnsupportedPlatform,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct ObservabilityCapabilities {
     pub prometheus: bool,
     pub cpu_stats: bool,
     pub cpu_profiling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_profiling_unavailable: Option<CpuProfilingUnavailable>,
     pub otlp: bool,
 }
 
 impl ObservabilityCapabilities {
     pub const fn current() -> Self {
+        Self::for_instance(true)
+    }
+
+    pub(crate) const fn for_instance(active: bool) -> Self {
+        let cpu_profiling_unavailable = if active {
+            super::profiler::UNAVAILABLE
+        } else {
+            Some(CpuProfilingUnavailable::Inactive)
+        };
         Self {
             prometheus: cfg!(feature = "prometheus"),
-            cpu_stats: cfg!(feature = "cpu-stats"),
-            cpu_profiling: cfg!(feature = "cpu-profiling"),
+            cpu_stats: active && cfg!(all(feature = "cpu-stats", any(unix, windows))),
+            cpu_profiling: cpu_profiling_unavailable.is_none(),
+            cpu_profiling_unavailable,
             otlp: cfg!(feature = "otlp"),
         }
     }

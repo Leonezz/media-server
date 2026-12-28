@@ -15,7 +15,7 @@ use super::{
         match_red_ulpfec, match_rtx_for_pt, rtp_payloads,
     },
     media::{direction, has_rtcp_rsize},
-    remote::{RemoteKind, RemoteTransport},
+    remote::{RemoteKind, RemoteTransport, SelectedTransport},
     tracks::{
         apply_whip_simulcast_answer, collect_tracks_msid_semantic, extract_fec_fr_ssrc,
         extract_media_msids, extract_media_ssrcs, remote_msid_semantic,
@@ -24,7 +24,7 @@ use super::{
 use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 
 struct Answer {
-    remote: RemoteTransport,
+    remote: SelectedTransport,
     extensions: NegotiatedExtMap,
     rtcp_rsize: bool,
     video: Option<NegotiatedTrack<RtpVideoCodec>>,
@@ -60,6 +60,7 @@ impl<C> AcceptedMedia<'_, C> {
 
 fn accepted_media<'a, C>(
     answer: &'a Sdp,
+    remote: &RemoteTransport,
     kind: SDPMediaType,
     offered: Option<&'a NegotiatedTrack<C>>,
 ) -> WebRtcProtoResult<Option<AcceptedMedia<'a, C>>> {
@@ -71,12 +72,20 @@ fn accepted_media<'a, C>(
             continue;
         }
         let direction = direction(answer, media);
-        if matches!(direction, MediaDirection::Inactive) {
+        // An inactive, non-rejected answer tag can carry the common
+        // transport. Other inactive sections never participate in ICE.
+        let inactive = direction == MediaDirection::Inactive;
+        if inactive && !remote.is_bundle_tag(&offered.mid) {
             continue;
         }
-        let mid = super::parse_unique_mid(media, "accepted media section")?.ok_or_else(|| {
-            WebRtcProtoError::Negotiation("accepted media section missing a=mid".into())
-        })?;
+        let Some(mid) = super::parse_unique_mid(media, "accepted media section")? else {
+            if inactive {
+                continue;
+            }
+            return Err(WebRtcProtoError::Negotiation(
+                "accepted media section missing a=mid".into(),
+            ));
+        };
         if mid != offered.mid {
             continue;
         }
@@ -91,10 +100,11 @@ fn accepted_media<'a, C>(
     Ok(None)
 }
 
-fn accepted_datachannel(
-    answer: &Sdp,
+fn accepted_datachannel<'a>(
+    answer: &'a Sdp,
+    remote: &RemoteTransport,
     offered: Option<&NegotiatedDataChannel>,
-) -> WebRtcProtoResult<Option<NegotiatedDataChannel>> {
+) -> WebRtcProtoResult<Option<(NegotiatedDataChannel, &'a SDPMediaDescription)>> {
     let Some(offered) = offered else {
         return Ok(None);
     };
@@ -117,7 +127,7 @@ fn accepted_datachannel(
         if mid != offered.mid {
             continue;
         }
-        if !super::bundle_contains_mid(answer, &mid)? {
+        if !remote.bundle_contains_mid(&mid) {
             continue;
         }
         let (remote_sctp_port, remote_max) = super::parse_datachannel_attrs(
@@ -125,12 +135,15 @@ fn accepted_datachannel(
             offered.remote_sctp_port,
             offered.max_message_size,
         )?;
-        return Ok(Some(NegotiatedDataChannel {
-            mid: offered.mid.clone(),
-            local_sctp_port: offered.local_sctp_port,
-            remote_sctp_port,
-            max_message_size: super::effective_max_message_size(remote_max),
-        }));
+        return Ok(Some((
+            NegotiatedDataChannel {
+                mid: offered.mid.clone(),
+                local_sctp_port: offered.local_sctp_port,
+                remote_sctp_port,
+                max_message_size: super::effective_max_message_size(remote_max),
+            },
+            media,
+        )));
     }
     Ok(None)
 }
@@ -140,6 +153,7 @@ impl Answer {
     fn negotiate(
         sdp: &Sdp,
         peer: RemoteKind,
+        offered_tag: &str,
         receiving: bool,
         offered_video: Option<&NegotiatedTrack<RtpVideoCodec>>,
         offered_audio: Option<&NegotiatedTrack<RtpAudioCodec>>,
@@ -150,15 +164,15 @@ impl Answer {
         let remote = RemoteTransport::read(sdp, peer)?;
         let mut extensions = NegotiatedExtMap::default();
         // Structural payload conflicts take precedence over direction checks.
-        let video = accepted_media(sdp, SDPMediaType::Video, offered_video)?;
-        let audio = accepted_media(sdp, SDPMediaType::Audio, offered_audio)?;
-        let datachannel = accepted_datachannel(sdp, offered_dc)?;
+        let video = accepted_media(sdp, &remote, SDPMediaType::Video, offered_video)?;
+        let audio = accepted_media(sdp, &remote, SDPMediaType::Audio, offered_audio)?;
+        let datachannel = accepted_datachannel(sdp, &remote, offered_dc)?;
         let expected = if receiving {
             MediaDirection::SendOnly
         } else {
             MediaDirection::RecvOnly
         };
-        let mut accepted_count = 0usize;
+        let mut accepted = Vec::new();
         let mut all_rtcp_rsize = true;
         let mut any_rtcp_rsize = false;
         let mut video_fec = None;
@@ -168,114 +182,170 @@ impl Answer {
             // Only a WHEP client offers a list. Senders already have a packetizer
             // configured for the exact codec and payload they offered.
             && (receiving || (pt == video.offered.payload_type && codec == video.offered.codec))
+            && (video.direction != MediaDirection::Inactive || !receiving || codec.default_payload_type() == pt)
         {
-            video.validate_direction(expected)?;
-            let AcceptedMedia {
-                offered,
-                media,
-                payloads,
-                ..
-            } = video;
-            let mut track = offered.clone();
-            let (ssrc, rtx_ssrc) = extract_media_ssrcs(media);
-            track.remote_ssrc = ssrc;
-            if receiving {
-                track.msids = extract_media_msids(media, ssrc);
-            }
-            track.payload_type = pt;
-            track.codec = codec;
-            track.clock_rate = codec.clock_rate();
-            track.fmtp = fmtp;
-            track.rtx = offered.rtx.and_then(|mut rtx| {
-                let (rtx_pt, time_ms) = match_rtx_for_pt(&payloads, pt, track.clock_rate.into())?;
-                rtx.payload_type = rtx_pt;
-                rtx.remote_ssrc = rtx_ssrc;
-                rtx.rtx_time_ms = time_ms;
-                Some(rtx)
-            });
-            video_fec = match offered_video_fec {
-                Some(NegotiatedVideoFec::FlexFec { ssrc: fec_ssrc, .. }) => {
-                    match_flexfec(&payloads)?.map(|(payload_type, repair_window_us)| {
-                        NegotiatedVideoFec::FlexFec {
-                            payload_type,
-                            ssrc: fec_ssrc,
-                            remote_ssrc: extract_fec_fr_ssrc(media, ssrc),
-                            repair_window_us,
-                        }
-                    })
+            accepted.push((video.offered.mid.as_str(), video.media));
+            if video.direction == MediaDirection::Inactive {
+                None
+            } else {
+                video.validate_direction(expected)?;
+                let AcceptedMedia {
+                    offered,
+                    media,
+                    payloads,
+                    ..
+                } = video;
+                let mut track = offered.clone();
+                let (ssrc, rtx_ssrc) = extract_media_ssrcs(media);
+                track.remote_ssrc = ssrc;
+                if receiving {
+                    track.msids = extract_media_msids(media, ssrc);
                 }
-                Some(NegotiatedVideoFec::RedUlpFec { .. }) => match_red_ulpfec(&payloads)
-                    .map(|(red_pt, ulpfec_pt)| NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }),
-                None => {
-                    if match_flexfec(&payloads)?.is_some() || match_red_ulpfec(&payloads).is_some()
-                    {
-                        return Err(WebRtcProtoError::Negotiation(
-                            "answer negotiated video FEC that was not offered".into(),
-                        ));
+                track.payload_type = pt;
+                track.codec = codec;
+                track.clock_rate = codec.clock_rate();
+                track.fmtp = fmtp;
+                track.rtx = offered.rtx.and_then(|mut rtx| {
+                    let (rtx_pt, time_ms) =
+                        match_rtx_for_pt(&payloads, pt, track.clock_rate.into())?;
+                    rtx.payload_type = rtx_pt;
+                    rtx.remote_ssrc = rtx_ssrc;
+                    rtx.rtx_time_ms = time_ms;
+                    Some(rtx)
+                });
+                video_fec = match offered_video_fec {
+                    Some(NegotiatedVideoFec::FlexFec { ssrc: fec_ssrc, .. }) => {
+                        match_flexfec(&payloads)?.map(|(payload_type, repair_window_us)| {
+                            NegotiatedVideoFec::FlexFec {
+                                payload_type,
+                                ssrc: fec_ssrc,
+                                remote_ssrc: extract_fec_fr_ssrc(media, ssrc),
+                                repair_window_us,
+                            }
+                        })
                     }
-                    None
+                    Some(NegotiatedVideoFec::RedUlpFec { .. }) => {
+                        match_red_ulpfec(&payloads).map(|(red_pt, ulpfec_pt)| {
+                            NegotiatedVideoFec::RedUlpFec { red_pt, ulpfec_pt }
+                        })
+                    }
+                    None => {
+                        if match_flexfec(&payloads)?.is_some()
+                            || match_red_ulpfec(&payloads).is_some()
+                        {
+                            return Err(WebRtcProtoError::Negotiation(
+                                "answer negotiated video FEC that was not offered".into(),
+                            ));
+                        }
+                        None
+                    }
+                };
+                let video_extensions = NegotiatedExtMap::for_media(sdp, media, pt, expected);
+                if !receiving && matches!(peer, RemoteKind::ServerAnswer) {
+                    apply_whip_simulcast_answer(
+                        media,
+                        &mut track,
+                        &mut video_fec,
+                        &video_extensions,
+                    )?;
                 }
-            };
-            let video_extensions = NegotiatedExtMap::for_media(sdp, media, pt);
-            if !receiving && matches!(peer, RemoteKind::ServerAnswer) {
-                apply_whip_simulcast_answer(media, &mut track, &mut video_fec, &video_extensions)?;
+                extensions.merge(&video_extensions);
+                let has_rsize = has_rtcp_rsize(media);
+                all_rtcp_rsize &= has_rsize;
+                any_rtcp_rsize |= has_rsize;
+                Some(track)
             }
-            extensions.merge(&video_extensions);
-            accepted_count += 1;
-            let has_rsize = has_rtcp_rsize(media);
-            all_rtcp_rsize &= has_rsize;
-            any_rtcp_rsize |= has_rsize;
-            Some(track)
         } else {
             None
         };
         let audio = if let Some(audio) = audio
             && let Some((pt, codec, clock_rate, channels, fmtp)) =
                 match_audio_codec(audio.media, &audio.payloads, None)
-            && (receiving || (audio.offered.codec == codec && audio.offered.payload_type == pt))
+            && (receiving
+                || (audio.offered.codec == codec && audio.offered.payload_type == pt)
+                || codec == RtpAudioCodec::Mpeg4Generic)
         {
-            audio.validate_direction(expected)?;
-            let AcceptedMedia {
-                offered,
-                media,
-                payloads,
-                ..
-            } = audio;
-            let mut track = offered.clone();
-            let (ssrc, _) = extract_media_ssrcs(media);
-            track.remote_ssrc = ssrc;
-            if receiving {
-                track.msids = extract_media_msids(media, ssrc);
+            let offered = audio.offered;
+            let allowed = if codec == RtpAudioCodec::Mpeg4Generic {
+                offered.codec == codec
+                    && offered.payload_type == pt
+                    && offered.clock_rate == clock_rate
+                    && offered.channels == channels
+                    && offered.fmtp == fmtp
+            } else if receiving {
+                super::codec::AUDIO_CODECS.contains(&codec) && codec.default_payload_type() == pt
+            } else {
+                offered.codec == codec && offered.payload_type == pt
+            };
+            if !allowed {
+                return Err(WebRtcProtoError::Negotiation(
+                    "answer changed the offered audio payload".into(),
+                ));
             }
-            track.codec = codec;
-            track.payload_type = pt;
-            track.clock_rate = clock_rate;
-            track.channels = channels;
-            track.telephone_event = super::codec::match_telephone_event(&payloads, pt);
-            track.fmtp = fmtp;
-            audio_fec = if codec == RtpAudioCodec::Opus {
-                match offered_audio_fec {
-                    Some(_) => {
-                        match_audio_red(&payloads, pt)?.map(|red_pt| NegotiatedAudioFec { red_pt })
-                    }
-                    None => {
-                        if match_audio_red(&payloads, pt)?.is_some() {
-                            return Err(WebRtcProtoError::Negotiation(
-                                "answer negotiated audio RED that was not offered".into(),
-                            ));
-                        }
-                        None
+            accepted.push((offered.mid.as_str(), audio.media));
+            if audio.direction == MediaDirection::Inactive {
+                None
+            } else {
+                audio.validate_direction(expected)?;
+                let AcceptedMedia {
+                    offered,
+                    media,
+                    payloads,
+                    ..
+                } = audio;
+                let mut track = offered.clone();
+                let (ssrc, _) = extract_media_ssrcs(media);
+                track.remote_ssrc = ssrc;
+                if receiving {
+                    track.msids = extract_media_msids(media, ssrc);
+                }
+                track.codec = codec;
+                track.payload_type = pt;
+                track.clock_rate = clock_rate;
+                track.channels = channels;
+                track.telephone_event =
+                    super::codec::match_telephone_event(&payloads, pt, clock_rate);
+                if let Some(te) = &track.telephone_event {
+                    let offered_pt = if receiving {
+                        // The WHEP receive offer lists events for every advertised clock.
+                        Some(super::NegotiatedTelephoneEvent::local_payload_type(
+                            clock_rate,
+                        ))
+                    } else {
+                        offered
+                            .telephone_event
+                            .as_ref()
+                            .map(|event| event.payload_type)
+                    };
+                    if offered_pt != Some(te.payload_type) {
+                        return Err(WebRtcProtoError::Negotiation(
+                            "answer changed the offered telephone-event payload".into(),
+                        ));
                     }
                 }
-            } else {
-                None
-            };
-            extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt));
-            accepted_count += 1;
-            let has_rsize = has_rtcp_rsize(media);
-            all_rtcp_rsize &= has_rsize;
-            any_rtcp_rsize |= has_rsize;
-            Some(track)
+                track.fmtp = fmtp;
+                audio_fec = if codec == RtpAudioCodec::Opus {
+                    match offered_audio_fec {
+                        Some(_) => match_audio_red(&payloads, pt)?
+                            .map(|red_pt| NegotiatedAudioFec { red_pt }),
+                        None => {
+                            if match_audio_red(&payloads, pt)?.is_some() {
+                                return Err(WebRtcProtoError::Negotiation(
+                                    "answer negotiated audio RED that was not offered".into(),
+                                ));
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                extensions.merge(&NegotiatedExtMap::for_media(sdp, media, pt, expected));
+                let has_rsize = has_rtcp_rsize(media);
+                all_rtcp_rsize &= has_rsize;
+                any_rtcp_rsize |= has_rsize;
+                Some(track)
+            }
         } else {
             None
         };
@@ -291,15 +361,37 @@ impl Answer {
                 "peer rejected all offered video and audio media tracks".into(),
             ));
         }
+        if !video
+            .as_ref()
+            .is_some_and(|t| remote.bundle_contains_mid(&t.mid))
+            && !audio
+                .as_ref()
+                .is_some_and(|t| remote.bundle_contains_mid(&t.mid))
+        {
+            return Err(WebRtcProtoError::Negotiation(
+                "answer has no active media in the BUNDLE group".into(),
+            ));
+        }
+        if let Some((dc, media)) = &datachannel {
+            accepted.push((dc.mid.as_str(), *media));
+        }
+        let remote = remote.select_transport(sdp, accepted.iter().copied())?;
+        // RFC 9143 §§7.3.1 and 7.4. Our local offer has only one
+        // nonzero transport. An answer cannot promote a bundle-only MID.
+        if remote.bundle_tag != offered_tag {
+            return Err(WebRtcProtoError::Negotiation(
+                "answer selected a transport absent from the local offer".into(),
+            ));
+        }
         Ok(Self {
             remote,
             extensions,
-            rtcp_rsize: accepted_count > 0 && all_rtcp_rsize,
+            rtcp_rsize: all_rtcp_rsize,
             video,
             audio,
             video_fec,
             audio_fec,
-            datachannel,
+            datachannel: datachannel.map(|(dc, _)| dc),
         })
     }
 }
@@ -323,6 +415,7 @@ pub fn apply_client_offer_answer(
     } = Answer::negotiate(
         &sdp,
         RemoteKind::ServerAnswer,
+        &session.local_ice.bundle_tag,
         receiving,
         session.video.as_ref(),
         session.audio.as_ref(),
@@ -341,8 +434,8 @@ pub fn apply_client_offer_answer(
     session.video_fec = video_fec;
     session.audio_fec = audio_fec;
     session.datachannel = datachannel;
-    session.remote_ufrag = remote.ufrag;
-    session.remote_pwd = remote.pwd;
+    session.remote_ufrag = remote.credentials.ufrag;
+    session.remote_pwd = remote.credentials.pwd;
     session.remote_fingerprint = remote.fingerprint;
     session.remote_candidates = remote.candidates;
     session.remote_ice_lite = remote.ice_lite;
@@ -371,6 +464,7 @@ pub fn apply_whep_answer(
     } = Answer::negotiate(
         &sdp,
         RemoteKind::ClientAnswer,
+        &session.local_ice.bundle_tag,
         false,
         session.video.as_ref(),
         session.audio.as_ref(),
@@ -385,8 +479,8 @@ pub fn apply_whep_answer(
     session.video_fec = video_fec;
     session.audio_fec = audio_fec;
     session.datachannel = datachannel;
-    session.remote_ufrag = remote.ufrag;
-    session.remote_pwd = remote.pwd;
+    session.remote_ufrag = remote.credentials.ufrag;
+    session.remote_pwd = remote.credentials.pwd;
     session.remote_fingerprint = remote.fingerprint;
     session.remote_candidates = remote.candidates;
     session.dtls_setup = remote.local_setup;

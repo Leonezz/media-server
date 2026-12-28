@@ -6,7 +6,7 @@ use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema
 
 use crate::{
     errors::{SipFormatError, SipFormatResult},
-    id::SipUri,
+    id::{SipUri, split_host_port},
 };
 
 const SIP_VERSION: &str = "SIP/2.0";
@@ -207,7 +207,8 @@ impl TextInspect for SipVia {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or(SipFormatError::InvalidHeader { header: "Via" })?;
-        let (host_slice, port_slice) = split_sent_by(sent_by)?;
+        let (host_slice, port_slice) =
+            split_host_port(sent_by).ok_or(SipFormatError::InvalidHeader { header: "Via" })?;
         c.record_str(f.host, host_slice);
         let port = match port_slice {
             Some(ps) => Some(c.try_map_uint_str(f.port, ps, |raw| {
@@ -267,28 +268,6 @@ impl TextInspect for SipVia {
             rport,
         })
     }
-}
-
-fn split_sent_by(raw: &str) -> SipFormatResult<(&str, Option<&str>)> {
-    if let Some(rest) = raw.strip_prefix('[') {
-        let (addr, tail) = rest
-            .split_once(']')
-            .ok_or(SipFormatError::InvalidHeader { header: "Via" })?;
-        let port = if tail.is_empty() {
-            None
-        } else if let Some(p) = tail.strip_prefix(':') {
-            Some(p)
-        } else {
-            return Err(SipFormatError::InvalidHeader { header: "Via" });
-        };
-        return Ok((addr, port));
-    }
-    if let Some((h, p)) = raw.rsplit_once(':')
-        && !h.contains(':')
-    {
-        return Ok((h, Some(p)));
-    }
-    Ok((raw, None))
 }
 
 /// Parsed `From`, `To`, or `Contact` address header with optional `tag`.

@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::{
     KnownFrequencyIndex, SamplingFrequencyIndex as AACSamplingFrequencyIndex,
 };
-pub use codec_ac3::Ac3Config;
+pub use codec_ac3::{Ac3Config, Eac3Config};
 pub use codec_g711::{G711Config, G711Law};
 pub use codec_g722::{G722Config, G722Mode};
 pub use codec_mp3::{Mp3Config, MpegVersion};
@@ -195,8 +195,20 @@ impl std::fmt::Display for ChannelLayout {
 
 impl From<&Ac3Config> for ChannelLayout {
     fn from(config: &Ac3Config) -> Self {
-        let lfe = config.lfeon();
-        match config.acmod() {
+        Self::from_acmod(config.acmod(), config.lfeon())
+    }
+}
+
+impl From<&Eac3Config> for ChannelLayout {
+    fn from(config: &Eac3Config) -> Self {
+        let primary = config.primary();
+        Self::from_acmod(primary.acmod(), primary.lfeon)
+    }
+}
+
+impl ChannelLayout {
+    fn from_acmod(acmod: u8, lfe: bool) -> Self {
+        match acmod {
             0 => Self::DualMono { lfe },
             1 if lfe => Self::MonoLfe,
             1 => Self::Mono,
@@ -207,7 +219,7 @@ impl From<&Ac3Config> for ChannelLayout {
             5 => Self::ThreeFrontRearCenter { lfe },
             6 => Self::StereoSidePair { lfe },
             7 => Self::ThreeFrontSidePair { lfe },
-            _ => unreachable!("Ac3Config validates the three-bit acmod"),
+            _ => unreachable!("AC-3 and E-AC-3 validate the three-bit acmod"),
         }
     }
 }
@@ -405,6 +417,7 @@ pub enum AudioConfig {
     Opus(OpusConfig),
     Mp3(Mp3Config),
     Ac3(Ac3Config),
+    Eac3(Eac3Config),
     G711(G711Config),
     G722(G722Config),
 }
@@ -416,7 +429,7 @@ impl AudioConfig {
         match self {
             Self::Mp3(cfg) => Some(cfg.samples_per_frame()),
             Self::Ac3(cfg) => Some(cfg.samples_per_frame()),
-            Self::AAC(_) | Self::Opus(_) | Self::G711(_) | Self::G722(_) => None,
+            Self::AAC(_) | Self::Opus(_) | Self::Eac3(_) | Self::G711(_) | Self::G722(_) => None,
         }
     }
 
@@ -426,7 +439,16 @@ impl AudioConfig {
     pub fn same_stream_config(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Ac3(a), Self::Ac3(b)) => a == b,
+            (Self::Eac3(a), Self::Eac3(b)) => a == b,
             _ => self.same_decoder_config(other),
+        }
+    }
+
+    /// Self-describing packets do not carry all the fields of an MP4 dec3.
+    pub fn matches_inband(&self, actual: &Self) -> bool {
+        match (self, actual) {
+            (Self::Eac3(declared), Self::Eac3(packet)) => declared.matches_inband(packet),
+            _ => self.same_stream_config(actual),
         }
     }
 
@@ -436,6 +458,9 @@ impl AudioConfig {
             (Self::Opus(a), Self::Opus(b)) => a == b,
             (Self::Mp3(a), Self::Mp3(b)) => a == b,
             (Self::Ac3(a), Self::Ac3(b)) => a.same_decoder_config(b),
+            (Self::Eac3(a), Self::Eac3(b)) => {
+                a.streams() == b.streams() && a.complexity_index() == b.complexity_index()
+            }
             (Self::G711(a), Self::G711(b)) => a == b,
             (Self::G722(a), Self::G722(b)) => a == b,
             (Self::AAC(a), Self::AAC(b)) => {
@@ -462,6 +487,11 @@ impl AudioConfig {
             }),
             Self::Ac3(config) => Ok(AudioFormat {
                 sample_rate: SampleRate::from_hz(config.sample_rate()),
+                sample_format: SampleFormat::S16,
+                channels: config.into(),
+            }),
+            Self::Eac3(config) => Ok(AudioFormat {
+                sample_rate: SampleRate::from_hz(config.primary().sample_rate()),
                 sample_format: SampleFormat::S16,
                 channels: config.into(),
             }),
@@ -502,6 +532,7 @@ impl From<&AudioConfig> for AudioCodecCommon {
             AudioConfig::Opus(_) => Self::OPUS,
             AudioConfig::Mp3(_) => Self::MP3,
             AudioConfig::Ac3(_) => Self::AC3,
+            AudioConfig::Eac3(_) => Self::EAC3,
             AudioConfig::G711(cfg) => match cfg.law() {
                 G711Law::MuLaw => Self::G711MULawLogarithmicPCM,
                 G711Law::ALaw => Self::G711ALawLogarithmicPCM,

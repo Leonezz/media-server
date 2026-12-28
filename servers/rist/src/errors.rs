@@ -8,6 +8,10 @@ pub enum RistServerError {
     #[error("RIST server IO error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[context]
+    #[error("RIST server UDP bind failed")]
+    Bind,
+
     #[error("RIST protocol error: {0}")]
     Proto(#[from] RistProtoError),
 
@@ -27,6 +31,7 @@ impl Diagnostic for RistServerError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             Self::Io(ref e) => reason!("rist.io", os_error = e.raw_os_error().unwrap_or(0)),
+            Self::Bind(_) => reason!("rist.udp_bind"),
             Self::Proto(ref e) => return e.diagnostic(),
             Self::MpegTs(ref e) => return e.diagnostic(),
             Self::Center(ref e) => return e.diagnostic(),

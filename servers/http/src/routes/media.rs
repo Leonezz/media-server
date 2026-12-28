@@ -6,6 +6,7 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::{HeaderMap, HeaderName, Method, StatusCode, header, request::Parts},
 };
+use mp4_adapter::cmaf::CmafMediaTrack;
 
 use server_utils::{
     auth::{
@@ -22,6 +23,7 @@ use stream_types::{LayerId, LayerSelection, PlaybackOptions, StreamIdentifier, T
 use crate::{
     errors::{HttpServerError, HttpServerResult},
     server::HttpServerContext,
+    sessions::cmaf_packager::SegmentFormat,
 };
 
 /// The response header identifies exactly the session the browser opened.
@@ -75,6 +77,8 @@ pub(crate) struct CmafIngest(pub AuthorizedRequest<PublishIntent>);
 pub(crate) enum HlsAsset {
     MasterPlaylist,
     MediaPlaylist,
+    TsPlaylist,
+    TsSegment(u64),
     SubtitlePlaylist,
     InitSegment,
     MediaSegment(u64),
@@ -95,14 +99,37 @@ pub(crate) struct Hls {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DashAsset {
     Manifest,
-    InitSegment,
-    MediaSegment(u64),
+    InitSegment(Option<CmafMediaTrack>),
+    MediaSegment(u64, Option<CmafMediaTrack>),
     SubtitleInitSegment,
     SubtitleMediaSegment(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DashProfile {
+    Cmaf,
+    IsoffLive,
+}
+
+impl DashProfile {
+    pub(super) fn format(self) -> SegmentFormat {
+        match self {
+            Self::Cmaf => SegmentFormat::Cmaf,
+            Self::IsoffLive => SegmentFormat::DashIsoff,
+        }
+    }
+
+    pub(super) fn asset_prefix(self) -> &'static str {
+        match self {
+            Self::Cmaf => "",
+            Self::IsoffLive => "isoff_",
+        }
+    }
+}
+
 pub(crate) struct Dash {
     pub request: AuthorizedRequest<PlayIntent>,
+    pub(super) profile: DashProfile,
     pub asset: DashAsset,
     pub instance_id: Option<String>,
 }
@@ -317,8 +344,8 @@ fn apply_path_layer(
     .map_err(|_| ParamError::Invalid("layer"))
 }
 
-fn parse_seg_m4s(other: &str) -> Option<u64> {
-    let num = other.strip_prefix("seg_")?.strip_suffix(".m4s")?;
+fn parse_segment(other: &str, suffix: &str) -> Option<u64> {
+    let num = other.strip_prefix("seg_")?.strip_suffix(suffix)?;
     if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
         num.parse::<u64>().ok()
     } else {
@@ -334,12 +361,16 @@ fn parse_hls_asset(
     match file {
         "master.m3u8" if !has_layer_prefix && !has_instance => Ok(HlsAsset::MasterPlaylist),
         "index.m3u8" => Ok(HlsAsset::MediaPlaylist),
+        "index-ts.m3u8" => Ok(HlsAsset::TsPlaylist),
         "subs.m3u8" => Ok(HlsAsset::SubtitlePlaylist),
         "init.mp4" => Ok(HlsAsset::InitSegment),
         "sub_init.mp4" => Ok(HlsAsset::SubtitleInitSegment),
         other => {
-            if let Some(msn) = parse_seg_m4s(other) {
+            if let Some(msn) = parse_segment(other, ".m4s") {
                 return Ok(HlsAsset::MediaSegment(msn));
+            }
+            if let Some(msn) = parse_segment(other, ".ts") {
+                return Ok(HlsAsset::TsSegment(msn));
             }
             if let Some(num) = other
                 .strip_prefix("sub_seg_")
@@ -377,14 +408,36 @@ fn parse_hls_asset(
     }
 }
 
+pub(super) fn dash_track_prefix(track: Option<CmafMediaTrack>) -> &'static str {
+    match track {
+        Some(CmafMediaTrack::Video) => "video_",
+        Some(CmafMediaTrack::Audio) => "audio_",
+        None => "",
+    }
+}
+
 fn parse_dash_asset(
     file: &str,
     has_layer_prefix: bool,
     has_instance: bool,
-) -> Result<DashAsset, ParamError> {
+) -> Result<(DashProfile, DashAsset), ParamError> {
+    if !has_layer_prefix && !has_instance {
+        match file {
+            "manifest.mpd" => return Ok((DashProfile::Cmaf, DashAsset::Manifest)),
+            "manifest-isoff.mpd" => return Ok((DashProfile::IsoffLive, DashAsset::Manifest)),
+            _ => {}
+        }
+    }
+    let (profile, name) = file
+        .strip_prefix(DashProfile::IsoffLive.asset_prefix())
+        .map_or((DashProfile::Cmaf, file), |name| {
+            (DashProfile::IsoffLive, name)
+        });
+    parse_dash_media(name).map(|asset| (profile, asset))
+}
+
+fn parse_dash_media(file: &str) -> Result<DashAsset, ParamError> {
     match file {
-        "manifest.mpd" if !has_layer_prefix && !has_instance => Ok(DashAsset::Manifest),
-        "init.mp4" => Ok(DashAsset::InitSegment),
         "sub_init.mp4" => Ok(DashAsset::SubtitleInitSegment),
         other => {
             if let Some(num) = other
@@ -396,8 +449,19 @@ fn parse_dash_asset(
                 let msn = num.parse::<u64>().map_err(|_| ParamError::Target)?;
                 return Ok(DashAsset::SubtitleMediaSegment(msn));
             }
-            parse_seg_m4s(other)
-                .map(DashAsset::MediaSegment)
+            let (track, name) = [CmafMediaTrack::Video, CmafMediaTrack::Audio]
+                .into_iter()
+                .find_map(|kind| {
+                    other
+                        .strip_prefix(dash_track_prefix(Some(kind)))
+                        .map(|name| (Some(kind), name))
+                })
+                .unwrap_or((None, other));
+            if name == "init.mp4" {
+                return Ok(DashAsset::InitSegment(track));
+            }
+            parse_segment(name, ".m4s")
+                .map(|msn| DashAsset::MediaSegment(msn, track))
                 .ok_or(ParamError::Target)
         }
     }
@@ -425,10 +489,10 @@ pub(crate) fn classify_dash_asset(path: &str) -> &'static str {
     let Ok(file) = decode_segment(raw_file) else {
         return "other";
     };
-    match parse_dash_asset(&file, has_layer, has_instance) {
+    match parse_dash_asset(&file, has_layer, has_instance).map(|(_, asset)| asset) {
         Ok(DashAsset::Manifest) => "manifest",
-        Ok(DashAsset::InitSegment | DashAsset::SubtitleInitSegment) => "init",
-        Ok(DashAsset::MediaSegment(_) | DashAsset::SubtitleMediaSegment(_)) => "segment",
+        Ok(DashAsset::InitSegment(_) | DashAsset::SubtitleInitSegment) => "init",
+        Ok(DashAsset::MediaSegment(..) | DashAsset::SubtitleMediaSegment(_)) => "segment",
         Err(_) => "other",
     }
 }
@@ -462,6 +526,7 @@ impl FromRequestParts<HttpServerContext> for Hls {
                 asset,
                 HlsAsset::InitSegment
                     | HlsAsset::MediaSegment(_)
+                    | HlsAsset::TsSegment(_)
                     | HlsAsset::PartialSegment(_, _)
                     | HlsAsset::SubtitleSegment(_)
                     | HlsAsset::SubtitleInitSegment
@@ -488,7 +553,8 @@ impl FromRequestParts<HttpServerContext> for Dash {
     ) -> HttpServerResult<Self> {
         let (stream, path_layer, instance_id, file) =
             parse_layered_asset_path(parts.uri.path(), "/dash/v1/")?;
-        let asset = parse_dash_asset(&file, path_layer.is_some(), instance_id.is_some())?;
+        let (profile, asset) =
+            parse_dash_asset(&file, path_layer.is_some(), instance_id.is_some())?;
         let options = apply_path_layer(parse_dash(parts.uri.query())?, path_layer)?;
 
         let request = admit(
@@ -498,19 +564,12 @@ impl FromRequestParts<HttpServerContext> for Dash {
             PlayIntent { stream, options },
         )
         .await?;
-        if instance_id.is_none()
-            && matches!(
-                asset,
-                DashAsset::InitSegment
-                    | DashAsset::MediaSegment(_)
-                    | DashAsset::SubtitleInitSegment
-                    | DashAsset::SubtitleMediaSegment(_)
-            )
-        {
+        if instance_id.is_none() && asset != DashAsset::Manifest {
             return Err(StatusCode::NOT_FOUND.into());
         }
         Ok(Self {
             request,
+            profile,
             asset,
             instance_id,
         })

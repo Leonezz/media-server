@@ -168,6 +168,15 @@ impl RtpMpeg4GenericSequencer {
 }
 
 impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
+    fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        if let Some(order) = &mut self.interleaving {
+            order.observe_sequence(sequence);
+        }
+        if let Some(buffer) = &mut self.fragmentation_buffer {
+            buffer.account_non_media(ssrc, sequence);
+        }
+    }
+
     fn enqueue(&mut self, packet: crate::packet::RtpTrivialPacket) -> Result<(), RtpError> {
         let sequence = packet.header.sequence_number;
         if let Some(order) = &mut self.interleaving {

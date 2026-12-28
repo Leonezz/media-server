@@ -27,5 +27,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+utils = { workspace = true }
 wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }

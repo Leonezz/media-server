@@ -9,6 +9,20 @@ import messages from '../src/core/media/media-error.zh-CN.json' with { type: 'js
 
 export const pagesOrigin = 'https://yams.zhuwenq.cc';
 
+// Playwright includes the command line, paths and browser stderr in a launch
+// error. Only report the child process status, including Windows DWORDs.
+export function browserLaunchDetail(error) {
+  const message = typeof error?.message === 'string' ? error.message : '';
+  if (message.includes('Host system is missing dependencies to run browsers')) return 'missing host dependencies';
+  const status = message.match(/<process did exit: exitCode=(-?\d{1,10}|null), signal=(SIG[A-Z]{2,8}|null)>/);
+  if (status) {
+    const code = Number(status[1]);
+    if (code >= -0x80000000 && code <= 0xffffffff) return 'exitCode=' + code;
+    if (status[1] === 'null' && status[2] !== 'null') return 'terminated by signal';
+  }
+  return 'check browser installation and dependencies';
+}
+
 function moqEndpoint(base, moq) {
   assert.ok(moq?.enabled && moq.cert_sha256_hashes?.length, 'MoQ endpoint and certificate pins required');
   assert.ok(moq.cert_sha256_hashes.every(pin => /^[0-9a-f]{64}$/i.test(pin)), 'Invalid MoQ certificate pin');
@@ -23,7 +37,9 @@ function moqEndpoint(base, moq) {
 export async function probeMoqHandshake(page, base, moq, protocols = ['moqt-23']) {
   const endpoint = moqEndpoint(base, moq);
   return page.evaluate(async ({ url, hashes, protocols }) => {
-    if (!globalThis.WebTransport || !('protocol' in WebTransport.prototype)) return 'unsupported';
+    if (!globalThis.isSecureContext) return 'insecure context';
+    if (typeof globalThis.WebTransport !== 'function') return 'missing WebTransport constructor';
+    if (!WebTransport.prototype || !('protocol' in WebTransport.prototype)) return 'missing WebTransport.protocol';
     const serverCertificateHashes = hashes.map(hex => ({
       algorithm: 'sha-256', value: Uint8Array.from(hex.match(/../g), pair => parseInt(pair, 16)),
     }));
@@ -37,7 +53,7 @@ export async function probeMoqHandshake(page, base, moq, protocols = ['moqt-23']
       return await Promise.race([
         transport.ready.then(() => transport.protocol === 'moqt-23' ? 'moqt-23' : 'mismatch', () => 'rejected'),
         transport.closed.then(() => 'rejected', () => 'rejected'),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('CONNECT timeout')), 10000)),
+        new Promise(resolve => setTimeout(() => resolve('CONNECT timeout'), 10000)),
       ]);
     } finally {
       transport.close();
@@ -263,6 +279,8 @@ export async function testHostedMoq(browser, base, api, sleepUntil, localOrigin)
         Number.isFinite(snapshot.first_keyframe_ms) && active.some(s => ready(s, 'publish'));
     }, 'MOQT-23 publication, catalog, ' + videoCodec + ' and Opus');
 
+    await checkOtherPublishTab(dialog, 'MoQ', 'WHIP');
+    await dialog.getByRole('button', { name: 'MoQ 推流', exact: true }).click();
     await subscriber.bringToFront();
     await subscriber.getByRole('button', { name: '播放 MoQ', exact: true }).click();
     const remote = await liveTracks(subscriber);
@@ -399,12 +417,24 @@ async function checkProbeGuide(page) {
 
 async function checkToolSelection(page, requireDownloads = false) {
   await checkProbeGuide(page);
-  await page.goto(site + 'en/#server');
+  await page.locator('#navigation a[href="#server"]').click();
+  await page.waitForURL(site + 'en/#server');
   assert.equal(await page.locator('#navigation a[href="#studio"]').count(), 0);
-  await page.locator('#server a[href="#studio"]').click();
+  const activeServer = page.locator('#navigation a[href="#server"][aria-current="location"]');
+  await activeServer.waitFor({ state: 'attached' });
+  // A locator click can scroll the sticky story into its next chapter and
+  // make the intro inert. Click the link where the browser can hit it.
+  const point = await page.waitForFunction(() => {
+    const link = document.querySelector('#server a[href="#studio"]');
+    const { left, top, width, height } = link.getBoundingClientRect();
+    const x = left + width / 2, y = top + height / 2;
+    return link.contains(document.elementFromPoint(x, y)) && { x, y };
+  });
+  const { x, y } = await point.jsonValue();
+  await page.mouse.click(x, y);
   await page.waitForURL(site + 'en/#studio');
   await page.locator('#server #studio .launch').click();
-  await page.locator('#navigation a[href="#server"][aria-current="location"]').waitFor({ state: 'attached' });
+  await activeServer.waitFor({ state: 'attached' });
   const consoleDialog = page.getByRole('dialog', { name: 'YAMS Server · Studio console' });
   await consoleDialog.frameLocator('iframe').getByRole('heading', { name: 'Connect to YAMS Server' }).waitFor();
   await consoleDialog.getByRole('button', { name: 'Close' }).click();
@@ -494,6 +524,46 @@ async function sessionProgress(api) {
       })),
     };
   });
+}
+
+// The stream name alone must never grant the other tab a stop action.
+async function checkOtherPublishTab(dialog, owner, target) {
+  await dialog.getByRole('button', { name: target + ' 推流', exact: true }).click();
+  await dialog.getByRole('status').filter({ hasText: '请先停止同名的 ' + owner + ' 推流' }).waitFor();
+  const wrongStop = target === 'WHIP' ? '停止推流 (DELETE)' : '停止 MoQ 推流';
+  const start = target === 'WHIP' ? '开始推流' : '开始 MoQ 推流';
+  assert.equal(await dialog.getByRole('button', { name: wrongStop, exact: true }).count(), 0);
+  assert.ok(await dialog.getByRole('button', { name: start, exact: true }).isDisabled());
+  assert.ok(await dialog.getByRole('button', { name: '停止推流', exact: true }).isEnabled());
+}
+
+// Exercise the drawer while a real synthetic WHIP source is still running.
+// Only this frame lacks WebTransport. The next WHEP check uses the same stream.
+async function checkMissingMoqTransport(studio) {
+  const dialog = studio.getByRole('dialog');
+  const stream = dialog.getByRole('textbox').nth(1);
+  const original = await stream.inputValue();
+  const restore = await stream.evaluateHandle(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'WebTransport');
+    Object.defineProperty(globalThis, 'WebTransport', { configurable: true, value: undefined });
+    return () => {
+      if (descriptor) Object.defineProperty(globalThis, 'WebTransport', descriptor);
+      else delete globalThis.WebTransport;
+    };
+  });
+  try {
+    await checkOtherPublishTab(dialog, 'WHIP', 'MoQ');
+    const notice = dialog.getByRole('status').filter({ hasText: messages.webTransportUnsupported });
+    await notice.waitFor();
+    await stream.fill('other_moq_target');
+    await notice.waitFor();
+    assert.ok(await dialog.getByRole('button', { name: '开始 MoQ 推流', exact: true }).isDisabled());
+    assert.ok(await dialog.getByRole('button', { name: '停止推流', exact: true }).isEnabled());
+  } finally {
+    await restore.evaluate(restoreTransport => restoreTransport());
+    await restore.dispose();
+    await stream.fill(original);
+  }
 }
 
 export async function testHostedStudio(browser, base, api, sleepUntil) {
@@ -605,6 +675,8 @@ export async function testHostedStudio(browser, base, api, sleepUntil) {
         lifecycle.state === 'active' && snapshot?.topology?.publisher?.session_id === whipSession &&
         Number.isFinite(snapshot.first_keyframe_ms));
     }, 'first keyframe from the hosted WHIP publisher');
+    await checkMissingMoqTransport(studio);
+    assert.equal(deleteRequests, 0, 'An unavailable transport must preserve the active publisher');
     await studio.getByRole('button', { name: '浏览器拉流', exact: true }).click();
     await studio.getByRole('button', { name: '在流详情页播放' }).click();
     // Keep the last attached sample even if teardown clears the video on timeout.

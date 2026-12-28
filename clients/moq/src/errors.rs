@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use moq_formats::primitives::{GroupId, ObjectId, SubgroupId, TrackAlias};
 use moq_formats::transport::error_codes::{
     PublishDoneCode, RequestErrorCode, StreamResetErrorCode,
 };
@@ -89,6 +90,15 @@ pub enum ObjectFailure {
     #[context]
     #[error("invalid fetched media object")]
     Fetch,
+    #[error("subscribed media arrived after a newer group was delivered")]
+    LateGroup {
+        alias: TrackAlias,
+        group: GroupId,
+        /// DATAGRAM objects have no subgroup, including subgroup zero.
+        subgroup: Option<SubgroupId>,
+        object: ObjectId,
+        newer: GroupId,
+    },
 }
 
 impl Diagnostic for ObjectFailure {
@@ -98,6 +108,25 @@ impl Diagnostic for ObjectFailure {
             | Self::Catalog(e)
             | Self::Subscription(e)
             | Self::Fetch(e) => e.diagnostic(),
+            Self::LateGroup {
+                alias,
+                group,
+                subgroup,
+                object,
+                newer,
+            } => {
+                let reason = reason!(
+                    "moq.late_group",
+                    alias = alias.0,
+                    group = group.0,
+                    object = object.0,
+                    newer_group = newer.0
+                );
+                Some(match subgroup {
+                    Some(id) => reason.field("subgroup", id.0),
+                    None => reason.field("datagram", true),
+                })
+            }
             Self::NoLargestObject => Some(reason!("moq.fetch_no_largest_object")),
             Self::ObjectGap { group, object } => {
                 Some(reason!("moq.object_gap", group = *group, object = *object))

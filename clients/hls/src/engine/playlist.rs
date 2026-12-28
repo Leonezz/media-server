@@ -1,5 +1,8 @@
 //! Reconcile each playlist window with committed segment and part progress.
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use super::{
     HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MIN_RELOAD_DELAY, PendingReload,
@@ -28,6 +31,7 @@ impl HlsPullEngine {
         role: HlsTrackRole,
         fetched_url: &Url,
         media: &MediaPlaylist,
+        started: Option<Instant>,
     ) -> HlsClientResult<()> {
         let mode = self.mode;
         let ordered = self.require_complete;
@@ -35,7 +39,7 @@ impl HlsPullEngine {
         let Some(track) = self.track_mut(role) else {
             return Ok(());
         };
-        let plan = track.plan_playlist(mode, ordered, split, fetched_url, media)?;
+        let plan = track.plan_playlist(mode, ordered, split, fetched_url, media, started)?;
         if let Some((epoch, stale)) = track.waiting_for_init.take()
             && plan.actions.is_empty()
             && !track.is_finished()
@@ -112,6 +116,7 @@ impl HlsTrackState {
         split: bool,
         fetched_url: &Url,
         media: &MediaPlaylist,
+        started: Option<Instant>,
     ) -> HlsClientResult<TrackPlan> {
         let use_ll = mode == HlsPullMode::AutoLowLatency
             && (!media.trailing_parts.is_empty()
@@ -210,6 +215,13 @@ impl HlsTrackState {
             return Err(PlaylistError::MediaDurationOverflow.into());
         }
 
+        // A playlist may change without advancing the last MSN, for example
+        // when a tag is added to an initially empty presentation.
+        let changed = mode == HlsPullMode::StandardSegments
+            && self
+                .last_media
+                .as_ref()
+                .is_none_or(|(_, prev)| prev != media);
         self.last_media = Some((fetched_url.clone(), media.clone()));
 
         // Bind each segment's effective `#EXT-X-KEY` (method + explicit IV)
@@ -409,7 +421,7 @@ impl HlsTrackState {
             last_seg_parts_len: media.segments.last().map_or(0, |s| s.parts.len()),
             end_list: media.end_list,
         };
-        let advanced = self.last_progress != Some(current_progress);
+        let advanced = changed || self.last_progress != Some(current_progress);
         self.last_progress = Some(current_progress);
 
         let mut plan = SegmentPlan::new(fetched_url, media, self, split)?;
@@ -437,6 +449,7 @@ impl HlsTrackState {
 
         if media.end_list {
             self.pending_reload = None;
+            self.reload_deadline = None;
         } else {
             let base = self.media_url.as_ref().unwrap_or(&cleaned_base);
             self.pending_reload = Some(build_reload_plan(
@@ -447,6 +460,12 @@ impl HlsTrackState {
                 advanced,
                 queued_media_count,
             ));
+            if mode == HlsPullMode::StandardSegments
+                && let Some(started) = started
+                && let Some(PendingReload::Delayed { delay, .. }) = self.pending_reload
+            {
+                self.reload_deadline = Some(started.checked_add(delay).ok_or_else(too_long)?);
+            }
         }
         Ok(TrackPlan {
             actions: new_actions,

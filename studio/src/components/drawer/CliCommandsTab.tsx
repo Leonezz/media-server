@@ -3,7 +3,8 @@ import { Check, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { cn } from '@/lib/utils';
 import type { PlaybackMedia } from '@/core/media/audio-codec';
-import type { PlaybackOptions } from '@/core/media/media-request';
+import { availablePlayback, type PlaybackOptions } from '@/core/media/media-request';
+import type { ServerProtocolsInfo } from '@/types/common';
 import { mediaHint } from '@/core/media/media-error';
 import {
   buildMediaCommand, CLI_AUDIO, commandMediaIssue, httpPlaybackCommands, type CliAudioSpec, type CliKind, type CliProfile,
@@ -28,6 +29,7 @@ const CLI_PRESETS: Array<{
 export function CliCommandsTab({
   app,
   stream,
+  serverInfo,
   media,
   endpoints,
   playback,
@@ -35,6 +37,7 @@ export function CliCommandsTab({
 }: {
   app: string;
   stream: string;
+  serverInfo: ServerProtocolsInfo | null;
   media?: PlaybackMedia;
   endpoints: {
     httpBaseUrl: string;
@@ -62,7 +65,9 @@ export function CliCommandsTab({
     cliKind === 'cmaf_pub' || cliKind === 'rtmp_pub' || cliKind === 'rtsp_tcp' || cliKind === 'rtsp_udp';
   const isPlayCli = cliKind.endsWith('_play');
 
-  const commandIssue = commandMediaIssue(cliKind, cliAudio, media, playback);
+  const protocol = httpPlaybackCommands.find(({ id }) => id === cliKind)?.protocol;
+  const commandIssue = protocol && !availablePlayback(protocol, serverInfo)
+    ? 'playbackUnavailable' : commandMediaIssue(cliKind, cliAudio, media, playback);
   const cliText = commandIssue ? '' : buildMediaCommand({
     app, stream, endpoints, cliKind, cliSource, cliFilePath, cliRes, cliFps, cliKbps,
     cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback, media,
@@ -72,8 +77,9 @@ export function CliCommandsTab({
     <div className="p-4 space-y-3.5">
       <div className="grid grid-cols-2 gap-2.5">
         <div className={cn(!isPublishCli && 'col-span-2')}>
-          <label className="block text-[11px] text-zinc-400 mb-1">协议与方式</label>
+          <label htmlFor="cli-kind" className="block text-[11px] text-zinc-400 mb-1">协议与方式</label>
           <select
+            id="cli-kind"
             value={cliKind}
             onChange={(e) => {
               const next = e.target.value as CliKind;
@@ -89,8 +95,8 @@ export function CliCommandsTab({
             <option value="obs">OBS Studio 配置</option>
             <option value="rtsp_play">RTSP 拉流 (ffplay)</option>
             <option value="rtmp_play">RTMP 拉流 (ffplay)</option>
-            {httpPlaybackCommands.map(({ id, label }) => (
-              <option key={id} value={id}>{label} 拉流 (ffplay)</option>
+            {httpPlaybackCommands.map(({ id, label, protocol }) => (
+              <option key={id} value={id} disabled={!availablePlayback(protocol, serverInfo)}>{label} 拉流 (ffplay)</option>
             ))}
           </select>
         </div>
@@ -288,7 +294,7 @@ export function CliCommandsTab({
               checked={cliPlayLowDelay}
               onChange={(e) => setCliPlayLowDelay(e.target.checked)}
             />
-            <span>极低延迟 (-fflags nobuffer -flags low_delay)</span>
+            <span>减少 ffplay 缓冲 (-fflags nobuffer -flags low_delay)</span>
           </label>
         </div>
       )}
@@ -318,6 +324,11 @@ export function CliCommandsTab({
         <pre className="p-3 text-[11px] mono-num text-amber-200/90 overflow-x-auto whitespace-pre-wrap leading-relaxed m-0">
           {cliText}
         </pre>
+        {(protocol === 'dash' || protocol === 'dash-isoff') && (
+          <p className="px-3 pb-3 text-[11px] text-zinc-400">
+            需要支持 DASH 解复用的 ffplay。运行 <code>ffplay -hide_banner -demuxers</code>，确认列表含 <code>dash</code>。
+          </p>
+        )}
       </div>}
 
       <ConnectionSteps

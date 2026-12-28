@@ -2,6 +2,7 @@
 
 use crate::codec::mpeg4_generic::errors::RtpMpeg4Error;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
 #[repr(u8)]
 pub enum StreamType {
     Forbidden = 0x00,

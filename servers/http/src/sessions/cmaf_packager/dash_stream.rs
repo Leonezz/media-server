@@ -11,12 +11,13 @@ use futures::{Stream, stream};
 use tokio::sync::watch;
 use tokio_util::bytes::Bytes;
 
+use mp4_adapter::cmaf::CmafMediaTrack;
 use server_utils::auth::Grant;
 
 use super::{
     errors::{CmafPackagerError, CmafPackagerResult},
     handle::{CmafPackagerHandle, sleep_until_optional},
-    window::CmafCursor,
+    window::{CmafCursor, DashSegmentLookup},
 };
 
 pub struct DashChunkedSegmentStream {
@@ -39,7 +40,8 @@ pub enum DashSegmentStream {
 impl CmafPackagerHandle {
     pub async fn open_dash_segment(
         self: &Arc<Self>,
-        msn: u64,
+        number: u64,
+        projected: Option<CmafMediaTrack>,
         grant: &Grant,
     ) -> CmafPackagerResult<DashSegmentStream> {
         if grant.is_expired() {
@@ -51,35 +53,26 @@ impl CmafPackagerHandle {
         let mut watch_rx = self.subscribe_cursor();
         let wait_deadline = tokio::time::Instant::now().checked_add(self.config().block_timeout());
         let mut waited_rollover = false;
-        let styp = loop {
+        let (msn, styp) = loop {
             let _ = watch_rx.borrow_and_update();
-            let styp = {
+            {
                 let win = self.window().read().unwrap_or_else(|e| e.into_inner());
                 if grant.is_expired() {
                     return Err(CmafPackagerError::Forbidden);
                 }
-                if let Some(bytes) = win.get_segment_bytes(msn) {
-                    drop(win);
-                    if waited_rollover {
-                        self.touch();
+                match win.dash_segment(number, projected) {
+                    DashSegmentLookup::Complete(bytes) => {
+                        drop(win);
+                        if waited_rollover {
+                            self.touch();
+                        }
+                        return Ok(DashSegmentStream::Complete(bytes));
                     }
-                    return Ok(DashSegmentStream::Complete(bytes));
+                    _ if win.cursor.failed => return Err(self.terminal_or_default()),
+                    DashSegmentLookup::Missing => return Err(CmafPackagerError::NotFound),
+                    DashSegmentLookup::Active(msn) => break (msn, win.styp_bytes.clone()),
+                    DashSegmentLookup::Pending => {}
                 }
-                let c = win.cursor;
-                if c.failed {
-                    return Err(self.terminal_or_default());
-                }
-                if c.ended
-                    || c.closed
-                    || msn < c.current_msn
-                    || msn > c.current_msn.saturating_add(1)
-                {
-                    return Err(CmafPackagerError::NotFound);
-                }
-                (msn == c.current_msn).then(|| win.styp_bytes.clone())
-            };
-            if let Some(styp) = styp {
-                break styp;
             }
 
             waited_rollover = true;

@@ -822,6 +822,87 @@ fn publisher_and_subscriber_timeout_values_combine_after_first_object_overrides(
 }
 
 #[test]
+fn open_opaque_subgroup_fin_and_publish_done_settle_once_in_either_order() {
+    // Independent wire vectors: TrackEnded and an unknown status (the
+    // deprecated SubscriptionEnded used by the pinned imquic clock).
+    // MOQT-23 §13 treats the latter as InternalError, not a session close.
+    for (wire_status, expected) in [
+        (2, PublishDoneCode::TrackEnded),
+        (3, PublishDoneCode::InternalError),
+    ] {
+        let done = [0x0b, 3, wire_status, 1, 0];
+        for done_first in [true, false] {
+            let (mut rx, _, id, alias) = opaque_pair();
+            let request = rx.request_stream(id).unwrap();
+            let sid = data_stream(Side::Server, 0);
+            let mut bytes = encode_group_wire(alias, GroupId(7), 1).to_vec();
+            bytes.extend_from_slice(&[0, 1, b'b']); // next object, no properties, one byte
+            rx.handle_uni_stream_data(sid, &bytes, false);
+            let mut objects = rx.drain_events().into_iter();
+            for index in [0, 1] {
+                assert!(matches!(objects.next(), Some(MoqtSessionEvent::Object {
+                request_id, event: ObjectEvent::Live { stream_id: Some(stream), object, .. }
+            }) if request_id == id && stream == sid && object.location.object == ObjectId(index)));
+            }
+            assert!(objects.next().is_none());
+            assert!(rx.has_unsettled_pull_streams());
+
+            if done_first {
+                rx.handle_bi_stream_data(request, &done, true);
+                assert!(rx.drain_events().is_empty());
+                // The five-second wait covers missing streams only. This one
+                // already delivered both objects and still owns its boundary.
+                assert!(rx.next_timeout().is_none());
+                rx.handle_timeout(rx.now + Duration::from_secs(6));
+                assert!(rx.drain_events().is_empty());
+                assert!(rx.has_unsettled_pull_streams());
+            }
+
+            rx.handle_uni_stream_data(sid, &[], true);
+            let mut events = rx.drain_events();
+            if !done_first {
+                assert_eq!(events.len(), 1, "{events:?}");
+                rx.handle_bi_stream_data(request, &done, false);
+                events.extend(rx.drain_events());
+            }
+            assert!(
+                matches!(events.as_slice(), [
+            MoqtSessionEvent::Object {
+                request_id, event: ObjectEvent::SubgroupEnded {
+                    stream_id, group: GroupId(7), subgroup: SubgroupId(0),
+                    last: ObjectId(1), end_of_group_on_fin: true, reset: None, ..
+                }
+            },
+            MoqtSessionEvent::PublishDone {
+                request_id: settled, status_code, stream_count: 1
+            }
+        ] if *request_id == id && *stream_id == sid && *settled == id && *status_code == expected),
+                "{events:?}"
+            );
+
+            // A separately delivered request FIN and a later timer turn must
+            // not repeat either terminal event or the local half-close.
+            if !done_first {
+                rx.handle_bi_stream_data(request, &[], true);
+            }
+            rx.handle_timeout(rx.now + Duration::from_secs(6));
+            let poll = rx.poll();
+            assert!(
+                poll.events.is_empty() && poll.next_timeout.is_none(),
+                "{poll:?}"
+            );
+            assert!(
+                matches!(poll.actions.as_slice(), [
+            MoqtTransportAction::WriteStream { stream_id, bytes, fin: true }
+        ] if *stream_id == request && bytes.is_empty()),
+                "{poll:?}"
+            );
+            assert!(!rx.is_closed() && !rx.has_unsettled_pull_streams());
+        }
+    }
+}
+
+#[test]
 fn early_reset_replays_complete_objects_then_settles_the_counted_subgroup() {
     for mode in [ObjectMode::Opaque, ObjectMode::Media] {
         let (mut rx, mut tx) = pair();

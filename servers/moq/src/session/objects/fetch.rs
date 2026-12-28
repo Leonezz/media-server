@@ -512,6 +512,33 @@ impl Router {
         }
     }
 
+    pub(super) fn history_goaway(&mut self, upstream: Key) {
+        let Some((&caller, route)) = self
+            .history
+            .iter_mut()
+            .map(|(key, item)| (key, &mut item.route))
+            .chain(
+                self.lookups
+                    .iter_mut()
+                    .map(|(key, item)| (key, &mut item.route)),
+            )
+            .find(|(_, route)| route.upstream == Some(upstream))
+        else {
+            // Cancellation or expiry has already closed this request.
+            return;
+        };
+        // The engine emits no rejection after a local cancellation. Detach
+        // first so settling the downstream request never resets it twice.
+        route.upstream = None;
+        let code = if route.deadline <= Deadline::now() {
+            Code::Timeout
+        } else {
+            Code::GoingAway
+        };
+        self.send(upstream.peer, Action::Cancel(upstream.id, Reset::GoingAway));
+        self.fail_history(caller, code);
+    }
+
     pub(super) fn history_event(&mut self, upstream: Key, event: Event) {
         if let Some(key) = self
             .lookups
@@ -1307,7 +1334,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn sparse_fetch_only_opens_unknown_ranges_and_shares_a_single_deadline() {
-        for timeout in [false, true] {
+        for interruption in [None, Some(TimedOut), Some(Unknown)] {
             let (mut router, mut reader, mut owner) = peers();
             publish(&mut router, &mut owner).await;
             for point in [at(0, 1), at(1, 1)] {
@@ -1343,12 +1370,20 @@ mod tests {
             assert_eq!(same_deadline, deadline);
             assert!(reader.actions.try_recv().is_err());
             router.started(owner.id, second, Some(RequestId(3)));
-            if timeout {
-                time::advance(TIMEOUT / 2).await;
-                router.expire_history(Deadline::now());
+            if let Some(kind) = interruption {
+                let reset = if kind == TimedOut {
+                    time::advance(TIMEOUT / 2).await;
+                    router.expire_history(Deadline::now());
+                    Reset::Cancelled
+                } else {
+                    // REQUEST_GOAWAY interrupts only this hole. It cannot
+                    // invalidate the earlier Gone or either cached object.
+                    goaway(&mut router, &owner, 3);
+                    Reset::GoingAway
+                };
                 assert!(matches!(
                     owner.actions.try_recv().unwrap().value,
-                    Action::Cancel(RequestId(3), _)
+                    Action::Cancel(RequestId(3), code) if code == reset
                 ));
             } else {
                 // FIN on a header-only response is authoritative absence.
@@ -1361,14 +1396,14 @@ mod tests {
                 (gap(Gone, start), Bytes::new()),
                 (object(at(0, 1)), Bytes::new()),
             ];
-            if timeout {
-                expected.push((gap(TimedOut, at(1, 0)), Bytes::new()));
+            if let Some(kind) = interruption {
+                expected.push((gap(kind, at(1, 0)), Bytes::new()));
             }
             expected.push((object(end), Bytes::new()));
             assert_eq!(reply.data.records, expected);
             assert!(router.history.is_empty());
             request_range(&mut router, &reader, 2, start, end).await;
-            if timeout {
+            if interruption.is_some() {
                 assert!(
                     matches!(owner.actions.try_recv().unwrap().value, Action::Start(_, Start::Fetch(_, retry, ..)) if retry == second_hole)
                 );
@@ -1412,6 +1447,156 @@ mod tests {
         );
     }
 
+    async fn start_status(
+        router: &mut Router,
+        reader: &Session,
+        owner: &mut Session,
+        downstream: u64,
+        upstream: u64,
+    ) {
+        let event = Event::TrackStatusRequested {
+            stream_id: StreamId::new(Side::Client, Dir::Bi, downstream / 2),
+            request: TrackStatusRequest {
+                request_id: RequestId(downstream),
+                track: track_name(),
+                parameters: vec![],
+            },
+        };
+        admit(router, reader, event).await;
+        let Action::Start(ticket, Start::Status(..)) = owner.actions.try_recv().unwrap().value
+        else {
+            panic!("expected upstream TRACK_STATUS")
+        };
+        router.started(owner.id, ticket, Some(RequestId(upstream)));
+    }
+
+    fn goaway(router: &mut Router, owner: &Session, id: u64) {
+        router.event(
+            owner.id,
+            Box::new(Event::RequestGoaway {
+                request_id: RequestId(id),
+                new_session_uri: String::new(),
+                timeout: None,
+            }),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_goaway_preserves_the_fetch_prefix_and_isolates_status() {
+        let (mut router, mut reader, mut owner) = announced().await;
+        start_fetch(&mut router, &reader, &mut owner).await;
+        start_status(&mut router, &reader, &mut owner, 2, 3).await;
+        let order = router.history[&key(&reader, 0)].order;
+        for event in [
+            Event::FetchAccepted {
+                request_id: RequestId(1),
+                group_order: order,
+                largest_object: Some(at(1, 1)),
+                track_properties: vec![],
+            },
+            Event::Object {
+                request_id: RequestId(1),
+                event: ObjectEvent::Fetched {
+                    record: object(at(1, 0)),
+                    raw_properties: Bytes::new(),
+                    received_at: Instant::now(),
+                },
+            },
+        ] {
+            router.event(owner.id, Box::new(event));
+        }
+        goaway(&mut router, &owner, 1);
+        assert!(router.history.is_empty());
+        assert_eq!(
+            router.lookups[&key(&reader, 2)].upstream(),
+            Some(key(&owner, 3))
+        );
+        let Action::History(reply) = reader.actions.try_recv().unwrap().value else {
+            panic!("expected partial FETCH")
+        };
+        assert_eq!(reply.id, RequestId(0));
+        assert_eq!(reply.data.records.len(), 2);
+        assert_eq!(reply.data.records[0].0, object(at(1, 0)));
+        assert_eq!(reply.data.records[1].0, gap(Unknown, at(1, 1)));
+        goaway(&mut router, &owner, 1);
+        goaway(&mut router, &owner, 3);
+        assert!(router.lookups.is_empty());
+        assert!(matches!(
+            reader.actions.try_recv().unwrap().value,
+            Action::Reject(RequestId(2), None, Code::GoingAway, _)
+        ));
+        for expected in [1, 3] {
+            assert!(matches!(owner.actions.try_recv().unwrap().value,
+                Action::Cancel(RequestId(id), Reset::GoingAway) if id == expected));
+        }
+        time::advance(TIMEOUT).await;
+        router.expire_history(Deadline::now());
+        assert!(router.namespaces.contains_key(&key(&owner, 0)));
+        assert!(owner.actions.try_recv().is_err());
+        assert!(reader.actions.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_goaway_correlates_fill_by_peer_and_preserves_expiry() {
+        let (mut router, mut reader, mut owner) = announced().await;
+        let id = key(&reader, 2);
+        let parent = key(&reader, 0);
+        let until = Duration::from_millis(10);
+        let expiry = Some(Deadline::now() + until);
+        router
+            .history
+            .insert(id, opening(key(&owner, 0), Some(parent), expiry));
+        router.history_started(id, Some(key(&owner, 1)));
+        goaway(&mut router, &reader, 1);
+        assert!(router.history.contains_key(&id));
+        assert!(reader.actions.try_recv().is_err());
+        time::advance(until).await;
+        goaway(&mut router, &owner, 1);
+        assert!(router.history.is_empty());
+        assert!(matches!(
+            reader.actions.try_recv().unwrap().value,
+            Action::AbortFill(RequestId(2))
+        ));
+        assert!(matches!(
+            owner.actions.try_recv().unwrap().value,
+            Action::Cancel(RequestId(1), Reset::GoingAway)
+        ));
+        assert!(owner.actions.try_recv().is_err());
+        assert!(reader.actions.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_goaway_completes_live_fill_but_cannot_overtake_status_timeout() {
+        let (mut router, mut reader, mut owner) = announced().await;
+        start_status(&mut router, &reader, &mut owner, 0, 1).await;
+        let fill = key(&reader, 4);
+        router
+            .history
+            .insert(fill, opening(key(&owner, 0), Some(key(&reader, 2)), None));
+        router.history_started(fill, Some(key(&owner, 3)));
+        goaway(&mut router, &owner, 3);
+        let Action::History(reply) = reader.actions.try_recv().unwrap().value else {
+            panic!("expected fill reply")
+        };
+        assert!(reply.fill);
+        assert_eq!(reply.id, fill.id);
+        assert_eq!(reply.data.records.len(), 1);
+        assert_eq!(reply.data.records[0].0, gap(Unknown, at(1, 1)));
+        time::advance(TIMEOUT).await;
+        goaway(&mut router, &owner, 1);
+        assert!(matches!(
+            reader.actions.try_recv().unwrap().value,
+            Action::Reject(RequestId(0), None, Code::Timeout, _)
+        ));
+        assert!(router.lookups.is_empty() && router.history.is_empty());
+        for expected in [3, 1] {
+            assert!(matches!(owner.actions.try_recv().unwrap().value,
+                Action::Cancel(RequestId(id), Reset::GoingAway) if id == expected));
+        }
+        assert!(reader.actions.try_recv().is_err());
+        assert!(owner.actions.try_recv().is_err());
+    }
+
     fn reject_query(router: &mut Router, reader: &mut Session, owner: &Session) {
         router.event(
             owner.id,
@@ -1445,20 +1630,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn malformed_namespace_status_spares_a_later_publication() {
         let (mut router, mut reader, mut owner) = announced().await;
-        let event = Event::TrackStatusRequested {
-            stream_id: StreamId::new(Side::Client, Dir::Bi, 0),
-            request: TrackStatusRequest {
-                request_id: RequestId(0),
-                track: track_name(),
-                parameters: vec![],
-            },
-        };
-        admit(&mut router, &reader, event).await;
-        let Action::Start(ticket, Start::Status(..)) = owner.actions.try_recv().unwrap().value
-        else {
-            panic!("expected upstream TRACK_STATUS")
-        };
-        router.started(owner.id, ticket, Some(RequestId(1)));
+        start_status(&mut router, &reader, &mut owner, 0, 1).await;
         reject_after_publish(&mut router, &mut reader, &owner).await;
     }
 

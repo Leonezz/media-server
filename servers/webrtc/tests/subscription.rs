@@ -122,6 +122,67 @@ fn client_offer(want_video: bool, want_audio: bool) -> String {
     .local_sdp
 }
 
+/// A zero port can also indicate a bundle-only offer. Conversely, a
+/// nonzero inactive section in an answer can carry ICE without a sender.
+fn assert_whep_tracks(sdp: &str, video: bool, audio: bool) {
+    use sdp_formats::{
+        attributes::{
+            SDPAttribute, extension::SdpAttributeExtension, media_direction::MediaDirection,
+        },
+        session::{SDPMediaType, Sdp},
+    };
+    use webrtc_formats::sdp_extension::rfc8843::{BundleOnly, Group, Mid};
+    let description = Sdp::parse(sdp).unwrap();
+    let group = description
+        .attributes
+        .iter()
+        .find_map(|a| Group::try_from_attr(a).ok().filter(Group::is_bundle))
+        .expect("WHEP BUNDLE group");
+    for (kind, expected) in [(SDPMediaType::Video, video), (SDPMediaType::Audio, audio)] {
+        let mut sections = description
+            .media_description
+            .iter()
+            .filter(|m| m.media_line.media_type == kind);
+        let Some(section) = sections.next() else {
+            assert!(!expected, "missing {kind:?} track");
+            continue;
+        };
+        assert!(sections.next().is_none(), "duplicate {kind:?} track");
+        let attrs = &section.attributes;
+        let mid = attrs
+            .iter()
+            .find_map(|a| Mid::try_from_attr(a).ok())
+            .unwrap()
+            .0;
+        let bundled = group.mids.contains(&mid);
+        let only = attrs.iter().any(|a| BundleOnly::try_from_attr(a).is_ok());
+        let port = section.media_line.port.port;
+        let mut directions = attrs.iter().filter_map(|a| match a {
+            SDPAttribute::MediaDirection(d) => Some(*d),
+            _ => None,
+        });
+        let direction = directions.next().expect("WHEP direction");
+        assert!(directions.next().is_none());
+        if expected {
+            assert!(bundled);
+            assert_eq!(port, if only { 0 } else { 9 });
+            assert_eq!(direction, MediaDirection::SendOnly);
+            assert!(attrs.iter().any(|a| a.name() == "ssrc"));
+        } else {
+            assert!(!only);
+            assert_eq!(direction, MediaDirection::Inactive);
+            assert!(!attrs.iter().any(|a| matches!(a.name(), "ssrc" | "msid")));
+            if bundled {
+                assert_eq!(group.mids.first(), Some(&mid));
+                assert_eq!(port, 9);
+                assert!(attrs.iter().any(|a| a.name() == "ice-ufrag"));
+            } else {
+                assert_eq!(port, 0);
+            }
+        }
+    }
+}
+
 fn answer_request(offer: &WhepPlayResponse, want_video: bool) -> WebRtcPatchSessionRequest {
     let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
         server_offer_sdp: &offer.sdp,
@@ -282,7 +343,7 @@ async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
             bus.patch(WebRtcPatchSessionRequest {
                 decision: Default::default(),
                 authorization: resource(&session.session_id, ResourceAction::Patch),
-                if_match: Some(session.etag),
+                if_match: Some(format!("\"{}\"", session.etag)),
                 payload: WebRtcPatchPayload::TrickleIceSdpFrag("a=end-of-candidates\r\n".into()),
             })
             .await,
@@ -425,8 +486,7 @@ async fn whep_waits_for_the_receivable_tracks_and_answers_only_those_sections() 
                 .await
                 .unwrap();
             assert_eq!(received.try_recv().unwrap(), tracks);
-            assert_eq!(response.sdp.contains("m=video 9 "), tracks.video());
-            assert_eq!(response.sdp.contains("m=audio 9 "), tracks.audio());
+            assert_whep_tracks(&response.sdp, tracks.video(), tracks.audio());
             assert!(
                 bus.delete(delete(&response.session_id))
                     .await
@@ -506,13 +566,16 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
         for client_offer in [None, Some(client_offer(true, true))] {
             let is_answer = client_offer.is_some();
             let response = open_play(&bus, request(client_offer)).await.unwrap();
-            assert!(response.sdp.contains("m=video 9 "));
+            assert_whep_tracks(&response.sdp, true, !is_answer);
             assert!(response.sdp.contains("VP8/90000"));
             assert!(!response.sdp.contains("opus/48000"));
             if is_answer {
                 assert!(response.sdp.contains("m=audio 0 "));
             } else {
-                assert!(!response.sdp.contains("m=audio "));
+                assert!(response.sdp.contains("m=audio 0 "));
+                assert!(response.sdp.contains("a=bundle-only\r\n"));
+                assert!(response.sdp.contains("mpeg4-generic/48000/2"));
+                assert!(response.sdp.contains("config=1190"));
             }
 
             wait_for_subscribers(&tx, 1).await;
@@ -538,6 +601,87 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
     })
     .await
     .expect("WHEP cleanup must not wait for another frame or the ICE timeout");
+}
+
+#[tokio::test]
+async fn replay_budget_rejection_preserves_the_cause_and_releases_admission() {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoFrameInfo, VideoFrameUnit},
+    };
+    use stream_center::{
+        errors::StreamCenterError, events::SubscribeRequest, stream_source::PlayProtocol,
+    };
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    timeout(Duration::from_secs(5), async {
+        let (tx, _center) = start_center();
+        let publisher = publish(&tx).await;
+        let (bus, _server) = start_server(tx.clone()).await;
+        // Each unread cursor is charged for this keyframe, but all share
+        // its backing allocation. No peer starts ICE or transmits its bytes.
+        publisher
+            .send(MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(0),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: vec![0; 4 * 1024 * 1024].into(),
+                },
+            })
+            .await
+            .unwrap();
+        publisher
+            .observe_tracks()
+            .wait_for(|tracks| tracks.video_key.is_some())
+            .await
+            .unwrap();
+        let query = Some("tracks=video&replayGops=100");
+        let options = parse_playback(query).unwrap();
+        let mut held = Vec::new();
+        loop {
+            let request =
+                SubscribeRequest::current(PlayProtocol::WebRTC, stream_id(), options.clone());
+            match tx.subscribe(request).await {
+                Ok(subscription) => held.push(subscription),
+                Err(StreamCenterError::ReplayTooLarge) => break,
+                Err(error) => panic!("unexpected subscription failure: {error}"),
+            }
+        }
+        for offer in [None, Some(client_offer(true, false))] {
+            let error = open_play(&bus, play_request(offer, query))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, WebRtcSignalingError::SourceUnavailable(_)));
+            assert!(matches!(
+                find_source::<StreamCenterError>(&error),
+                Some(StreamCenterError::ReplayTooLarge)
+            ));
+            assert_eq!(
+                DiagnosticReport::capture(&error).code(),
+                "stream.replay_too_large"
+            );
+            assert_eq!(
+                tx.describe(&stream_id()).await.unwrap().subscribers.len(),
+                held.len()
+            );
+        }
+        held.pop().unwrap().close().await.unwrap();
+        let replay = open_play(&bus, play_request(None, query)).await.unwrap();
+        assert!(
+            bus.delete(delete(&replay.session_id))
+                .await
+                .unwrap()
+                .deleted
+        );
+        drop(held);
+        wait_for_subscribers(&tx, 0).await;
+        publisher.close().await.unwrap();
+    })
+    .await
+    .expect("WHEP replay budget was not released");
 }
 
 /// Hold the Subscribe event until the source has changed, after WHEP has built its SDP.
@@ -907,6 +1051,27 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
 }
 
 #[tokio::test]
+async fn explicit_whep_audio_needs_a_matching_asc_before_registering() {
+    let (tx, _center) = start_center();
+    let (bus, _server) = start_server(tx.clone()).await;
+    let publisher = publish(&tx).await;
+    let browser = client_offer(true, true);
+    assert!(matches!(
+        open_play(&bus, play_request(Some(browser), Some("tracks=audio"))).await,
+        Err(WebRtcSignalingError::BadRequest(_))
+    ));
+    assert_eq!(tx.describe(&stream_id()).await.unwrap().subscriber_count, 0);
+    let offer = open_play(&bus, play_request(None, Some("tracks=audio")))
+        .await
+        .unwrap();
+    assert!(offer.sdp.contains("mpeg4-generic/48000/2"));
+    assert!(!offer.sdp.contains("m=video"));
+    assert!(bus.delete(delete(&offer.session_id)).await.unwrap().deleted);
+    wait_for_subscribers(&tx, 0).await;
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn whep_rejects_requested_mpeg_or_ac3_audio_before_subscribing() {
     timeout(Duration::from_secs(5), async {
         let (tx, _center) = start_center();
@@ -923,8 +1088,7 @@ async fn whep_rejects_requested_mpeg_or_ac3_audio_before_subscribing() {
                 let response = open_play(&bus, play_request(offer, Some("tracks=video")))
                     .await
                     .unwrap();
-                assert!(response.sdp.contains("m=video 9 "));
-                assert!(!response.sdp.contains("m=audio 9 "));
+                assert_whep_tracks(&response.sdp, true, false);
                 assert!(
                     bus.delete(delete(&response.session_id))
                         .await
@@ -965,13 +1129,11 @@ async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
                 let res = open_play(&bus, request(sdp)).await;
                 if playable_audio || playable_video {
                     let res = res.unwrap();
-                    for (kind, playable) in [("video", playable_video), ("audio", playable_audio)] {
-                        assert_eq!(res.sdp.contains(&format!("m={kind} 9 ")), playable);
-                        assert_eq!(
-                            res.sdp.contains(&format!("m={kind} 0 ")),
-                            is_answer && !playable
-                        );
-                    }
+                    assert_whep_tracks(&res.sdp, playable_video, playable_audio);
+                    // Answers keep both offered m-lines. A server offer
+                    // includes only the tracks the source can actually send.
+                    assert_eq!(res.sdp.contains("m=video "), is_answer || playable_video);
+                    assert_eq!(res.sdp.contains("m=audio "), is_answer || playable_audio);
                     assert!(bus.delete(delete(&res.session_id)).await.unwrap().deleted);
                 } else if !complete {
                     assert!(matches!(res, Err(WebRtcSignalingError::Unavailable)));
@@ -1123,8 +1285,7 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
                 let reply = open_play(&bus, play_request(sdp, Some(params)))
                     .await
                     .unwrap();
-                assert_eq!(reply.sdp.contains("m=video 9 "), video);
-                assert_eq!(reply.sdp.contains("m=audio 9 "), !video);
+                assert_whep_tracks(&reply.sdp, video, !video);
                 let desc = tx.describe(&stream_id()).await.unwrap();
                 let sub = desc.subscribers.values().next().unwrap();
                 assert_eq!(sub.options, parse_playback(Some(params)).unwrap());

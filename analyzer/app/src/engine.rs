@@ -852,7 +852,7 @@ impl WorkspaceEngine {
             AppCommand::RevealTransportPackets(id) => {
                 let tab = self.active_tab_mut();
                 if tab.transport_view == TransportView::Full
-                    && !tab.session.transport_packet_range(id).is_empty()
+                    && tab.session.transport_packet_ranges(id).next().is_some()
                 {
                     if tab.selection.anchor != EntityAnchor::Transport(id) {
                         effects.extend(tab.select_anchor(EntityAnchor::Transport(id), true));

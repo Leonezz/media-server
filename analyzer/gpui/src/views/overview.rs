@@ -185,7 +185,7 @@ fn source_name(tab: &SessionState, model: &OverviewProjection<'_>) -> Div {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(tab.title.clone()),
                 )
-                .child(StatusBadge::new(tab.session.format.short_label()).accent()),
+                .child(StatusBadge::new(tab.session.summary.source_label().into_owned()).accent()),
         )
         .child(
             div()

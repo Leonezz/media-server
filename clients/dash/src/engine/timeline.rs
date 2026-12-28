@@ -2,7 +2,7 @@
 use chrono::DateTime;
 use dash_formats::{
     mpd::Mpd,
-    types::{MpdType, SegmentTemplate},
+    types::{MpdType, SegmentTemplate, UtcTiming},
 };
 
 use super::{
@@ -232,6 +232,42 @@ pub(super) fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
         .map(|dt| dt.timestamp_millis())
+}
+
+/// Wall clock for the current presentation only. A cached MPD may repeat
+/// the same direct timestamp, so continue from the initial observation
+/// until a new timestamp is advertised. Never use this for I/O deadlines.
+#[derive(Clone, Copy)]
+pub(super) struct DirectUtc {
+    advertised_ms: i64,
+    observed_ms: i64,
+}
+
+impl DirectUtc {
+    pub(super) fn project(previous: Option<Self>, mpd: &Mpd, local_ms: i64) -> (Option<Self>, i64) {
+        if mpd.mpd_type != MpdType::Dynamic {
+            return (None, local_ms);
+        }
+        let Some(advertised_ms) = mpd
+            .utc_timings
+            .iter()
+            .filter(|utc| utc.scheme_id_uri == UtcTiming::DIRECT_2014)
+            .filter_map(|utc| utc.value.as_deref())
+            .find_map(parse_rfc3339_ms)
+        else {
+            return (None, local_ms);
+        };
+        let anchor = previous
+            .filter(|a| {
+                a.advertised_ms == advertised_ms && a.observed_ms > 0 && local_ms >= a.observed_ms
+            })
+            .unwrap_or(Self {
+                advertised_ms,
+                observed_ms: local_ms,
+            });
+        let elapsed_ms = local_ms.saturating_sub(anchor.observed_ms);
+        (Some(anchor), advertised_ms.saturating_add(elapsed_ms))
+    }
 }
 
 pub(super) fn mpd_elapsed_since_ast_ns(mpd: &Mpd, now_unix_ms: i64) -> Option<i128> {

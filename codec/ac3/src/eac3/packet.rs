@@ -4,12 +4,21 @@
 use std::ops::Range;
 
 use bytes::Buf;
-use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireSchema};
+use wire_codec::{
+    ByteCursor, ByteReader, StructSchema, WireDecode, WireDecodeWith, WireInspect, WireInspectWith,
+    WireSchema,
+};
 
 use super::{Eac3Config, Eac3Frame, Eac3StreamType};
 use crate::Ac3Error;
 
 const MAX_GROUP_FRAMES: usize = 8 * (1 + 8);
+
+/// A bounded aggregate may have consecutive access units. Take whole
+/// synchronous groups up to six blocks without splitting a group.
+/// The ordinary packet decoder instead requires the supplied extent to be one unit.
+#[derive(Clone, Copy, Debug)]
+pub struct Eac3Aggregate;
 
 /// One to six audio blocks per substream. Frame order and per-frame
 /// integrity information are preserved even without PCM reconstruction.
@@ -36,9 +45,13 @@ pub struct Eac3Packet {
 }
 
 impl Eac3Packet {
+    /// ETSI TS 102 366 F.2, per service, including multi-syncframe samples.
+    pub const ISO_BLOCKS: u8 = 6;
+    pub const ISO_SAMPLE_TICKS: u32 = Self::ISO_BLOCKS as u32 * 256;
+
     /// Six one-block groups, each with at most eight independent programmes
     /// and eight dependent frames per programme. frmsiz is an 11-bit word count.
-    pub const MAX_BYTES: usize = 6 * MAX_GROUP_FRAMES * 4096;
+    pub const MAX_BYTES: usize = Self::ISO_BLOCKS as usize * MAX_GROUP_FRAMES * 4096;
 
     /// Size of the first presentation group in the remaining bytes of a
     /// finite elementary recording. Only a new independent substream zero
@@ -114,6 +127,21 @@ impl Eac3Packet {
         self.frames.iter().try_for_each(Eac3Frame::validate_crc)
     }
 
+    /// The packet reader already checked the order and consistency of later groups.
+    pub(super) fn services(&self) -> impl Iterator<Item = (usize, &Eac3Frame, &[Eac3Frame])> {
+        let mut first = 0;
+        (0..self.independent).map(move |_| {
+            let index = first;
+            let following = &self.frames[index + 1..];
+            let count = following
+                .iter()
+                .take_while(|frame| frame.stream_type() == Eac3StreamType::Dependent)
+                .count();
+            first += 1 + count;
+            (index, &self.frames[index], &following[..count])
+        })
+    }
+
     /// Compare the actual service and speaker configuration with dec3.
     /// The data rate can be a peak rate and need not equal this packet's rate.
     pub fn validate_config(&self, cfg: &Eac3Config) -> Result<(), Ac3Error> {
@@ -123,15 +151,7 @@ impl Eac3Packet {
             self.independent,
             cfg.streams().len() as u8,
         )?;
-        let mut first = 0;
-        for service in cfg.streams() {
-            let frame = &self.frames[first];
-            let next = first
-                + 1
-                + self.frames[first + 1..]
-                    .iter()
-                    .take_while(|f| f.stream_type() == Eac3StreamType::Dependent)
-                    .count();
+        for ((first, frame, dependent), service) in self.services().zip(cfg.streams()) {
             let bsi = frame.bsi();
             check(
                 first,
@@ -146,32 +166,32 @@ impl Eac3Packet {
             check(
                 first,
                 "dependent_substreams",
-                (next - first - 1) as u8,
+                dependent.len() as u8,
                 service.dependent_substreams,
             )?;
             if let Some(locations) = service.channel_locations {
-                let mut actual = 0;
-                for dep in &self.frames[first + 1..next] {
-                    let map = dep.bsi().chanmap.unwrap_or(0);
-                    // Tables E.1.4 and F.6.1. chanmap counts from the MSB,
-                    // chan_loc from the LSB, omitting Lts/Rts and bed speakers.
-                    actual |= ((map.reverse_bits() >> 5) & 0xff) | ((map & 2) << 7);
-                }
-                check(first, "chan_loc", actual, locations)?;
+                check(first, "chan_loc", channel_locations(dependent), locations)?;
             }
-            first = next;
         }
         Ok(())
     }
 
     /// Require a complete ISO sample, independent of container timing.
     pub fn validate_iso_sample(&self, cfg: &Eac3Config) -> Result<(), Ac3Error> {
-        check(0, "audio_blocks", self.blocks, 6u8)?;
+        check(0, "audio_blocks", self.blocks, Self::ISO_BLOCKS)?;
         self.validate_config(cfg)
     }
 
     pub(crate) fn read_with<C: ByteCursor>(
         c: &mut C,
+        read: impl FnMut(&mut C::Sub, bool) -> Result<Eac3Frame, Ac3Error>,
+    ) -> Result<Self, Ac3Error> {
+        Self::read_packet(c, None, read)
+    }
+
+    fn read_packet<C: ByteCursor>(
+        c: &mut C,
+        aggregate: Option<Eac3Aggregate>,
         mut read: impl FnMut(&mut C::Sub, bool) -> Result<Eac3Frame, Ac3Error>,
     ) -> Result<Self, Ac3Error> {
         let f = Self::F;
@@ -185,9 +205,14 @@ impl Eac3Packet {
         c.scope(f.substreams, |c| {
             let mut group = Group::default();
             loop {
+                let remaining = aggregate
+                    .filter(|_| packet.blocks != 0)
+                    .map(|_| Self::ISO_BLOCKS - packet.blocks);
+                let Some((len, primary)) = Eac3Frame::window(c, remaining) else {
+                    break;
+                };
                 let index = packet.frames.len();
                 c.scope_indexed(f.frame, index as u32, |c| {
-                    let (len, primary) = Eac3Frame::window(c);
                     let frame = c.sub_bytes(f.syncframe, len, |sub| read(sub, primary))?;
                     group.push(&mut packet, frame)
                 })?;
@@ -198,6 +223,36 @@ impl Eac3Packet {
             group.finish(&packet)
         })?;
         Ok(packet)
+    }
+}
+
+pub(super) fn channel_locations(dependent: &[Eac3Frame]) -> u16 {
+    dependent.iter().fold(0, |locations, dep| {
+        let map = dep.bsi().chanmap.unwrap_or(0);
+        // Tables E.1.4 and F.6.1. chanmap counts from the MSB,
+        // chan_loc from the LSB, omitting Lts/Rts and bed speakers.
+        locations | ((map.reverse_bits() >> 5) & 0xff) | ((map & 2) << 7)
+    })
+}
+
+impl WireDecodeWith<Eac3Aggregate> for Eac3Packet {
+    type Error = Ac3Error;
+    fn decode_with<B: Buf + Clone>(
+        r: &mut ByteReader<B>,
+        context: Eac3Aggregate,
+    ) -> Result<Self, Ac3Error> {
+        Self::decode_wire_with(r, context)
+    }
+}
+
+impl WireInspectWith<Eac3Aggregate> for Eac3Packet {
+    type Error = Ac3Error;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+    fn decode_wire_with<C: ByteCursor>(
+        c: &mut C,
+        context: Eac3Aggregate,
+    ) -> Result<Self, Ac3Error> {
+        Self::read_packet(c, Some(context), |sub, _| Eac3Frame::decode_wire(sub))
     }
 }
 
@@ -252,12 +307,12 @@ impl Group {
                 self.independent = 0;
             }
             let total = packet.blocks + frame.blocks();
-            if total > 6 {
+            if total > Eac3Packet::ISO_BLOCKS {
                 return Err(Ac3Error::Packet {
                     frame: index,
                     field: "audio_blocks",
                     actual: total.into(),
-                    expected: 6,
+                    expected: Eac3Packet::ISO_BLOCKS.into(),
                 });
             }
             packet.blocks = total;

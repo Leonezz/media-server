@@ -468,6 +468,12 @@ pub struct UtcTiming {
     pub value: Option<String>,
 }
 
+impl UtcTiming {
+    /// ISO/IEC 23009-1 §5.8.5.7. The descriptor itself carries the time,
+    /// without dereferencing a network location.
+    pub const DIRECT_2014: &'static str = "urn:mpeg:dash:utc:direct:2014";
+}
+
 /// Audio channel layout descriptor declared by <AudioChannelConfiguration>.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(

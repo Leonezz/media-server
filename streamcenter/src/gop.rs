@@ -51,6 +51,8 @@ pub struct GopQueue {
     bytes: usize,
     header_bytes: [usize; 3],
     evicted_config: [bool; 2],
+    // Unlike video_count, this survives cache eviction and decoder changes.
+    seen_keyframe: bool,
     video_count: usize,
     timed_count: usize,
     max_duration_ms: u64,
@@ -74,6 +76,7 @@ impl GopQueue {
             bytes: 0,
             header_bytes: [0; 3],
             evicted_config: [false; 2],
+            seen_keyframe: false,
             video_count: 0,
             timed_count: 0,
             dropped_gops_cnt: 0,
@@ -245,6 +248,36 @@ impl GopQueue {
         }
     }
 
+    /// Audio may have been delivered live before the first keyframe was
+    /// available. Move its coincident suffix only inside the cache. Frozen
+    /// replay cursors, publication sequences and global charges stay intact.
+    fn start_first_gop(&mut self, key: Arc<MediaFrame>) {
+        let dts = key.get_decode_timestamp_ns();
+        let mut next = Gop::default();
+        next.append(key);
+        if let Some(prefix) = self.gops.back_mut() {
+            let start = prefix
+                .media_frames
+                .iter()
+                .rposition(|f| !f.is_audio() || f.get_decode_timestamp_ns() < dts)
+                .map_or(0, |i| i + 1);
+            if prefix
+                .media_frames
+                .get(start)
+                .is_some_and(|f| f.get_decode_timestamp_ns() == dts)
+            {
+                for audio in prefix.media_frames.drain(start..) {
+                    prefix.bytes -= audio.retained_bytes();
+                    next.append(audio);
+                }
+                if prefix.media_frames.is_empty() {
+                    self.gops.pop_back();
+                }
+            }
+        }
+        self.gops.push_back(next);
+    }
+
     pub(crate) fn append_frame(&mut self, frame: MediaFrame) -> CacheUpdate {
         if frame.is_sequence_header() {
             if !self.changes_decoder(&frame) {
@@ -287,6 +320,8 @@ impl GopQueue {
             self.metadata_frame = Some(frame);
             return CacheUpdate::Cached;
         }
+        let first_key = frame.is_video_key_frame() && !self.seen_keyframe;
+        self.seen_keyframe |= first_key;
         let bytes = frame.retained_bytes();
         let dts = frame.get_decode_timestamp_ns();
         while let Some(first) = self.gops.front().and_then(|g| g.media_frames.front()) {
@@ -308,15 +343,22 @@ impl GopQueue {
             self.non_keyframe_drops_cnt += 1;
             return CacheUpdate::Uncached;
         }
-        if frame.is_video_key_frame() || self.gops.is_empty() {
-            self.gops.push_back(Gop::default());
-        }
         self.video_count += usize::from(frame.is_video());
         self.timed_count += usize::from(frame.is_timed_metadata());
-        self.gops
-            .back_mut()
-            .expect("GOP created above")
-            .append(Arc::new(frame));
+        if first_key
+            && frame.video_layer().is_none()
+            && frame.get_presentation_timestamp_ns() == dts
+        {
+            self.start_first_gop(Arc::new(frame));
+        } else {
+            if frame.is_video_key_frame() || self.gops.is_empty() {
+                self.gops.push_back(Gop::default());
+            }
+            self.gops
+                .back_mut()
+                .expect("GOP created above")
+                .append(Arc::new(frame));
+        }
         self.bytes += bytes;
         self.total_frame_cnt += 1;
         CacheUpdate::Cached
@@ -334,8 +376,9 @@ impl GopQueue {
 mod tests {
     use super::*;
     use codec_common::{
-        FrameType,
+        FrameType, MediaFrameTimestamp,
         audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
     };
     use media_core::{StreamMetadata, SubtitleFormat, TimedStreamEvent, TimedSubtitleSample};
     use tokio_util::bytes::Bytes;
@@ -351,6 +394,19 @@ mod tests {
                 ts_ms * 1_000_000,
             ),
             payload: Bytes::from_static(&[1, 2, 3, 4]),
+        }
+    }
+
+    fn keyframe(ts_ms: u64) -> MediaFrame {
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(ts_ms),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[0x10, 0, 0, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]),
+            },
         }
     }
 
@@ -385,6 +441,102 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[test]
+    fn first_keyframe_starts_at_the_matching_audio_au_without_duplicating_the_prefix() {
+        let mut q = GopQueue::new(1000, 20);
+        let mut bytes = 0;
+        for frame in [
+            audio_frame(0),
+            audio_frame(20),
+            audio_frame(40),
+            keyframe(20),
+        ] {
+            bytes += frame.retained_bytes();
+            assert_eq!(q.append_frame(frame), CacheUpdate::Cached);
+        }
+        let samples = |count| {
+            q.replay(count)
+                .map(|frame| (frame.is_video(), frame.get_decode_timestamp_ns()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            samples(1),
+            [(true, 20_000_000), (false, 20_000_000), (false, 40_000_000)]
+        );
+        assert_eq!(
+            samples(2),
+            [
+                (false, 0),
+                (true, 20_000_000),
+                (false, 20_000_000),
+                (false, 40_000_000)
+            ]
+        );
+        assert_eq!(q.get_gops_cnt(), 2);
+        assert_eq!(q.get_audio_frame_cnt(), 3);
+        assert_eq!(q.retained_bytes(), bytes);
+        q.evict_oldest();
+        assert_eq!(q.retained_bytes(), bytes - audio_frame(0).retained_bytes());
+        assert_eq!(q.get_dropped_audio_cnt(), 1);
+        q.evict_oldest();
+        assert_eq!(q.retained_bytes(), 0);
+        assert_eq!(q.get_dropped_audio_cnt(), 3);
+        assert_eq!(q.get_dropped_video_cnt(), 1);
+    }
+
+    #[test]
+    fn first_gop_never_pulls_in_a_real_audio_lead_a_different_layer_or_a_previous_gop() {
+        let mut offset = keyframe(0);
+        offset.set_presentation_timestamp_ns(1);
+        for (audio, video) in [
+            (audio_frame(0), keyframe(1)),
+            (audio_frame(1), keyframe(0)),
+            (audio_frame(0), offset),
+            (
+                audio_frame(0),
+                keyframe(0).with_video_layer(Some("s".into())),
+            ),
+        ] {
+            let mut q = GopQueue::new(1000, 20);
+            q.append_frame(audio);
+            q.append_frame(video);
+            assert_eq!(q.replay(1).count(), 1);
+            assert_eq!(q.replay(2).count(), 2);
+        }
+        let mut q = GopQueue::new(1000, 20);
+        q.append_frame(keyframe(0));
+        q.append_frame(audio_frame(20));
+        q.append_frame(keyframe(20));
+        assert_eq!(q.replay(1).count(), 1);
+        q.invalidate(true);
+        q.append_frame(keyframe(20));
+        assert_eq!(q.replay(1).count(), 1);
+        assert_eq!(q.replay(2).count(), 2);
+    }
+
+    #[test]
+    fn first_gop_respects_eviction_and_does_not_cross_a_timed_event() {
+        let mut q = GopQueue::new(1000, 1);
+        q.append_frame(audio_frame(0));
+        q.append_frame(keyframe(0));
+        assert_eq!(q.replay(1).count(), 1);
+        assert_eq!(q.get_dropped_audio_cnt(), 1);
+        assert_eq!(q.retained_bytes(), keyframe(0).retained_bytes());
+
+        let mut q = GopQueue::new(1000, 20);
+        q.append_frame(audio_frame(0));
+        q.append_frame(timed_event_frame(0));
+        q.append_frame(keyframe(0));
+        assert_eq!(q.replay(1).count(), 1);
+        assert_eq!(q.replay(2).count(), 3);
+        q.evict_oldest();
+        q.evict_oldest();
+        q.evict_oldest();
+        q.append_frame(audio_frame(20));
+        q.append_frame(keyframe(20));
+        assert_eq!(q.replay(1).count(), 1);
     }
 
     #[test]

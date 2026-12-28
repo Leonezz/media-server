@@ -719,6 +719,10 @@ impl RtpAv1Sequencer {
 }
 
 impl RtpBufferedSequencer for RtpAv1Sequencer {
+    fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        self.budget.account_non_media(ssrc, sequence);
+    }
+
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         let queued = self.seq.enqueue(packet);
         let drained = drain_ordered(self.seq.try_dump(), |pkt| {

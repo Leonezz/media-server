@@ -119,7 +119,9 @@ impl Router {
     }
 
     pub(in crate::session::objects) fn leave(&mut self, peer: PeerId) {
-        self.peers.remove(&peer);
+        let Some(reason) = self.peers.remove(&peer).map(|peer| peer.on_disconnect) else {
+            return;
+        };
         self.pending.retain(|k, p| {
             if k.peer != peer {
                 return true;
@@ -146,7 +148,7 @@ impl Router {
             .copied()
             .collect();
         for key in keys {
-            self.retire(key, Done::GoingAway);
+            self.retire(key, reason);
         }
     }
 
@@ -237,7 +239,7 @@ impl Router {
             })
             .collect();
         for source in sources {
-            self.stop_source(source, Reset::Cancelled, Done::GoingAway);
+            self.stop_source(source, Reset::Cancelled, Done::InternalError);
         }
     }
 
@@ -380,8 +382,8 @@ impl Router {
                 self.finish_reader(key, reader, Done::MalformedTrack);
             }
         }
-        // Do not let the last interested peer's departure issue GoingAway
-        // for another reader before it gets its MALFORMED_TRACK indication.
+        // Releasing the last source must not end another reader before
+        // it gets its MALFORMED_TRACK indication.
         self.release_unused_sources(track);
         self.refresh_discovery();
     }

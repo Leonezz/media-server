@@ -1446,7 +1446,10 @@ async fn stale_play_releases_udp_and_session_before_redescribe_on_same_connectio
     let mut client = spawn_rtsp_session(center.clone());
     let setup = setup_player(&mut client, "RTP/AVP;unicast;client_port=52000-52001").await;
     let first_sid = session_id(&setup);
-    let ports = setup.headers().transport().unwrap().server_port.unwrap();
+    let transport = setup.headers().transport().unwrap();
+    let ports = transport
+        .unicast_ports(transport.server_port.unwrap(), setup.version())
+        .unwrap();
     let replace = control(RtspMethod::Describe, "source").build().unwrap();
     assert_eq!(
         send_and_recv_response(&mut client, replace).await.status(),

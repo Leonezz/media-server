@@ -64,7 +64,12 @@ impl WireIndex {
         }
     }
 
-    pub(super) fn append(&mut self, record: TransportId, wire: &WireRecord) {
+    pub(super) fn append(
+        &mut self,
+        record: TransportId,
+        wire: &WireRecord,
+        added: &mut Vec<WireSegment>,
+    ) {
         if wire.bytes.is_empty() {
             return;
         }
@@ -77,26 +82,30 @@ impl WireIndex {
         let start = stream.source.len();
         stream.source.push(wire.bytes.clone());
         stream.records.push((record, start..stream.source.len()));
-        let (Some(local), Some(media)) =
-            (wire.mapped_data(), wire.media.as_ref().map(|m| &m.source))
-        else {
-            return;
-        };
-        // A rejected/restarted response may reuse offsets. Don't attach
-        // ambiguous spans or break binary search on an existing snapshot.
-        if tx
-            || self
-                .segments
-                .last()
-                .is_some_and(|s| s.media.end > media.start)
-        {
+        if tx {
             return;
         }
-        self.segments.push(WireSegment {
+        added.extend(wire.media_spans().map(|(local, media)| WireSegment {
             record,
             wire: start + local.start..start + local.end,
-            media: media.clone(),
-        });
+            media,
+        }));
+    }
+
+    // Wire bytes follow capture order. Concurrent responses can complete
+    // boxes in another order, so only their reverse lookup is sorted.
+    pub(super) fn link_media(&mut self, mut added: Vec<WireSegment>) {
+        added.sort_by_key(|s| s.media.start);
+        for segment in added {
+            // Reject overlapping offsets, including a restarted response.
+            if self
+                .segments
+                .last()
+                .is_none_or(|s| s.media.end <= segment.media.start)
+            {
+                self.segments.push(segment);
+            }
+        }
     }
 }
 
@@ -165,10 +174,9 @@ impl AnalysisSession {
                     check.end = check.end.max(p.byte_range.end.min(s.media.end));
                 }
             }
-            let Some(local_data) = wire.mapped_data() else {
+            let Some(local) = wire.local_offset(check.start) else {
                 continue;
             };
-            let local = local_data.start + (check.start - s.media.start);
             if let Some(bytes) = wire.bytes.get(local..local + check.len())
                 && self.source.matches_at(check.start, bytes)
             {

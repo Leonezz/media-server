@@ -124,6 +124,10 @@ fn events(body: &str) -> Vec<Value> {
     let mut last = None;
     for event in &events[1..events.len() - 2] {
         assert_eq!(event["event"], "snapshot");
+        assert_eq!(
+            event["summary"]["live_source"],
+            json!({"protocol":"httpflv","transport":"http","container":"Flv"})
+        );
         assert_eq!(event["usage"], event["boundary"]["usage"]);
         assert_eq!(event["snapshot"]["revision"], event["revision"]);
         assert_eq!(event["snapshot"]["source_id"], end["snapshot"]["source_id"]);
@@ -308,6 +312,11 @@ fn the_last_tag_distinguishes_exact_budget_rejection_and_truncation() {
     ] {
         let exit = if exceeded.is_some() { 5 } else { 0 };
         let result = capture(Response::Flv, max_bytes, max_records, exit);
+        assert_eq!(result["summary"]["format"], "Flv");
+        assert_eq!(
+            result["summary"]["live_source"],
+            json!({"protocol":"httpflv","transport":"http","container":"Flv"})
+        );
         let boundary = &result["capture"]["boundary"];
         let usage = &boundary["usage"];
         assert_eq!(boundary["accepted_inputs"], usage["records"]);

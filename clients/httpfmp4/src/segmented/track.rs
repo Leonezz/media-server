@@ -599,13 +599,18 @@ impl AccessPointProbe {
 
 /// Borrow the selected track for exactly one response. Track selection and
 /// recovery policy stay with its protocol engine.
-pub struct TrackInput<'a> {
+pub struct TrackResponse<'a> {
     pub primary: bool,
     pub require_complete: bool,
     pub continuation: SegmentContinuation<'a>,
     pub demux: &'a mut HttpFmp4DemuxEngine,
-    pub sequencer: &'a mut TapSequencer,
     pub awaiting_video_keyframe: &'a mut bool,
+}
+
+/// Both tracks share one transport/frame sequence and one session chunk count.
+pub struct TrackInput<'a> {
+    pub track: TrackResponse<'a>,
+    pub sequencer: &'a mut TapSequencer,
     pub chunk_counter: Option<&'a mut u64>,
 }
 
@@ -617,13 +622,26 @@ impl TrackInput<'_> {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
+        self.track.push(bytes, now, self.sequencer, tap, out)
+    }
+}
+
+impl TrackResponse<'_> {
+    pub(super) fn push<T: WireTap>(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        sequencer: &mut TapSequencer,
+        tap: &mut T,
+        out: &mut Vec<SequencedMediaFrame>,
+    ) -> HttpFmp4ClientResult<()> {
         let initial = out.len();
         let init_before = self.demux.init_boxes_received();
         self.demux.set_mpegts_strict_cc(self.require_complete);
         let decoded = self.demux.push_bytes_with_sequencer(
             bytes,
             now,
-            self.sequencer,
+            sequencer,
             self.continuation.discontinuity_sequence,
             tap,
             out,
@@ -631,20 +649,12 @@ impl TrackInput<'_> {
         self.process_decoded_batch(initial, init_before, decoded, now, out)
     }
 
-    /// Flush completed or unbounded PES packets at an HLS segment/part EOF before committing progress.
-    pub fn finish_segment<T: WireTap>(
-        &mut self,
-        now: Instant,
-        tap: &mut T,
-        out: &mut Vec<SequencedMediaFrame>,
-    ) -> HttpFmp4ClientResult<()> {
-        self.finish_mpegts(MpegTsBoundary::Segment, now, tap, out)
-    }
-
+    /// Differentiate a segment's trailing PES from a completed timeline or stream.
     pub(super) fn finish_mpegts<T: WireTap>(
         &mut self,
         boundary: MpegTsBoundary,
         now: Instant,
+        sequencer: &mut TapSequencer,
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
@@ -657,7 +667,7 @@ impl TrackInput<'_> {
             boundary,
             self.continuation.discontinuity_sequence,
             now,
-            self.sequencer,
+            sequencer,
             tap,
             out,
         );
@@ -1123,12 +1133,14 @@ mod tests {
             let mut awaiting_kf = true;
             let mut out = Vec::new();
             let mut input = TrackInput {
-                primary: true,
-                require_complete: true,
-                continuation: SegmentContinuation::resume_at(&mut progress, 250_000_000),
-                demux: &mut demux,
+                track: TrackResponse {
+                    primary: true,
+                    require_complete: true,
+                    continuation: SegmentContinuation::resume_at(&mut progress, 250_000_000),
+                    demux: &mut demux,
+                    awaiting_video_keyframe: &mut awaiting_kf,
+                },
                 sequencer: &mut seq,
-                awaiting_video_keyframe: &mut awaiting_kf,
                 chunk_counter: None,
             };
             if traced {
@@ -1172,13 +1184,15 @@ mod tests {
         let mut out = vec![sentinel];
         let mut tap = NoopTap;
         let mut bad_input = TrackInput {
-            primary: true,
-            require_complete: true,
-            continuation: SegmentContinuation::resume_at(&mut progress, i128::MAX)
-                .with_access_point_probe(&mut probe),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: true,
+                continuation: SegmentContinuation::resume_at(&mut progress, i128::MAX)
+                    .with_access_point_probe(&mut probe),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut awaiting_kf,
+            },
             sequencer: &mut seq,
-            awaiting_video_keyframe: &mut awaiting_kf,
             chunk_counter: None,
         };
         assert!(bad_input.push(&wire, now, &mut tap, &mut out).is_err());
@@ -1607,12 +1621,14 @@ mod tests {
         demux.push_bytes(&init, now, &mut tap, &mut out).unwrap();
         out.clear();
         let mut lead_input = TrackInput {
-            primary: true,
-            require_complete: true,
-            continuation: SegmentContinuation::resume_at(&mut progress, -3_000_000_000),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: true,
+                continuation: SegmentContinuation::resume_at(&mut progress, -3_000_000_000),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut awaiting_kf,
+            },
             sequencer: &mut seq,
-            awaiting_video_keyframe: &mut awaiting_kf,
             chunk_counter: None,
         };
         lead_input.push(&frags[0], now, &mut tap, &mut out).unwrap();
@@ -1635,12 +1651,14 @@ mod tests {
 
         let full_seg: Vec<u8> = frags.iter().flat_map(|b| b.iter().copied()).collect();
         let mut dedup_input = TrackInput {
-            primary: true,
-            require_complete: false,
-            continuation: SegmentContinuation::resume(&mut progress),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: false,
+                continuation: SegmentContinuation::resume(&mut progress),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut awaiting_kf,
+            },
             sequencer: &mut seq,
-            awaiting_video_keyframe: &mut awaiting_kf,
             chunk_counter: None,
         };
         dedup_input
@@ -1692,15 +1710,18 @@ mod tests {
         out.push(p_frame);
         demux.set_batch_flags_for_test(vec![false, false], vec![false, true]);
         let mut input = TrackInput {
-            primary: true,
-            require_complete: false,
-            continuation: SegmentContinuation::resume(&mut progress),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: false,
+                continuation: SegmentContinuation::resume(&mut progress),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut awaiting_kf,
+            },
             sequencer: &mut seq,
-            awaiting_video_keyframe: &mut awaiting_kf,
             chunk_counter: None,
         };
         input
+            .track
             .process_decoded_batch(0, 0, Ok(()), now, &mut out)
             .unwrap();
         // IDR passes, post-loss P-frame is gated and re-arms awaiting_video_keyframe.

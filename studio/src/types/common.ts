@@ -17,6 +17,7 @@ export interface ObservabilityCapabilities {
   prometheus: boolean;
   cpu_stats: boolean;
   cpu_profiling: boolean;
+  cpu_profiling_unavailable?: 'inactive' | 'feature_disabled' | 'unsupported_platform';
   otlp?: boolean;
 }
 

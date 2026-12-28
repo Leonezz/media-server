@@ -11,10 +11,7 @@ use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, ClockDomain, CodecKind, FrameId, FrameKind,
     FrameTime, IndexObserver, IndexPhase, InputFormat, InspectTarget, MediaFrame, MediaTrack,
     PacketId, PacketRecord, SubUnit, SubUnitId, TrackId, TrackKind,
-    audio::{
-        FrameInfo, Syntax, binding,
-        elementary::{Config, Reader},
-    },
+    audio::{FrameInfo, Syntax, binding},
 };
 
 /// Only format changes need an entry. Bitrate changes in a VBR file do
@@ -30,7 +27,7 @@ enum Boundary {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Run {
-    pub info: FrameInfo<Config>,
+    pub info: FrameInfo,
     pub epoch: u64,
 }
 
@@ -49,14 +46,16 @@ impl Runs {
         }
     }
 
-    fn record(&mut self, id: FrameId, info: Option<FrameInfo<Config>>, clock: Option<(u32, u32)>) {
+    fn record(&mut self, id: FrameId, info: Option<FrameInfo>, clock: Option<(u32, u32)>) {
         let Some(info) = info else {
             self.0.insert(id, Boundary::Damaged(clock));
             return;
         };
         let mut epoch = u64::from(id.0);
         if let Some(prev) = self.at(id) {
-            if prev.info.config.same_stream_config(&info.config) {
+            if prev.info.samples == info.samples
+                && prev.info.config.same_stream_config(&info.config)
+            {
                 return;
             }
             if prev.info.config.same_decoder_config(&info.config) {
@@ -253,7 +252,7 @@ fn record_id(index: usize) -> AnalyzerResult<u32> {
 const MAX_LEADING_TAGS: usize = 128;
 
 pub(super) fn recognize(mut audio: &[u8], codec: &CodecKind, tagged: bool) -> bool {
-    let Some(framing) = binding(codec).and_then(Reader::for_binding) else {
+    let Some(framing) = binding(codec).and_then(|b| b.framing) else {
         return false;
     };
     if tagged {
@@ -271,7 +270,7 @@ pub(super) fn recognize(mut audio: &[u8], codec: &CodecKind, tagged: bool) -> bo
         }
     }
     // The extension still selects the reader for short or malformed data.
-    matches!(framing.length(audio), Ok(Some(len)) if len > 0 && len <= audio.len())
+    matches!((framing.length)(audio), Ok(Some(len)) if len > 0 && len <= audio.len())
 }
 
 pub(super) fn read(
@@ -283,7 +282,7 @@ pub(super) fn read(
 ) -> AnalyzerResult<IngestDraft> {
     let binding = binding(&codec).expect("registered elementary audio reader");
     let syntax = binding.sample.expect("elementary sample syntax");
-    let framing = Reader::for_binding(binding).expect("elementary frame boundary");
+    let framing = binding.framing.expect("elementary frame boundary");
     let bytes = source.as_slice();
     let mut start = 0;
     let end = bytes.len();
@@ -346,7 +345,7 @@ pub(super) fn read(
             stream.metadata(pos..end, crate::targets::ID3V1, "ID3v1")?;
             break;
         }
-        let len = match framing.length(remaining) {
+        let len = match (framing.length)(remaining) {
             Ok(Some(n)) if n > 0 => n.min(remaining.len()),
             Err(error) if stream.len() == 0 => {
                 return Err(error).ctx(AnalyzerError::RecordingHeader, |e| {
@@ -362,7 +361,7 @@ pub(super) fn read(
         };
         let index = stream.len();
         let range = pos..pos + len;
-        let parsed = framing.parse(source.slice_bytes(range.clone())?);
+        let parsed = (framing.parse)(source.slice_bytes(range.clone())?);
         let clock = parsed.as_ref().ok().map(|f| (f.info.rate, f.info.samples));
         if index == 0
             && let Some((rate, _)) = clock
@@ -530,7 +529,12 @@ mod tests {
                 (i % 2 == 0).then_some(i as u64)
             );
             assert_eq!(s.audio_configuration(f.id), (i % 2 == 0).then_some(f.id));
-            assert!(crate::effective_audio_config(&s, f.id).is_none());
+            assert_eq!(
+                matches!(crate::effective_audio_config(&s, f.id),
+                    Some(codec_common::audio::AudioConfig::Eac3(cfg))
+                        if cfg.primary().sample_rate() == 48_000 && cfg.primary().channels() == 1),
+                i % 2 == 0,
+            );
         }
         let raw = include_bytes!("../../../../codec/ac3/tests/surround.ac3");
         assert_eq!(

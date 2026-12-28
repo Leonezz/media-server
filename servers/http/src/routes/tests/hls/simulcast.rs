@@ -439,6 +439,30 @@ async fn simulcast_audio_only_query_propagation_encoded_rid_eos_grace_and_error_
     .unwrap();
     assert!(audio_mpd_xml.contains("init.mp4?tracks=audio"));
     assert!(audio_mpd_xml.contains("seg_$Number$.m4s?tracks=audio"));
+    assert!(audio_mpd_xml.contains("mimeType=\"audio/mp4\""));
+    let hls_formats::playlist::HlsPlaylist::Media(audio_media) =
+        hls_formats::parser::parse_playlist(&audio_index_str).unwrap()
+    else {
+        panic!("expected an audio media playlist");
+    };
+    let prefix = extract_hls_instance_prefix(&audio_media);
+    for path in [
+        format!("/hls/v1/live/sim_rich/{prefix}init.mp4?tracks=audio"),
+        format!("/dash/v1/live/sim_rich/{prefix}init.mp4?tracks=audio"),
+        format!("/dash/v1/live/sim_rich/{prefix}seg_0.m4s?tracks=audio"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, &path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "audio/mp4",
+            "{path}"
+        );
+    }
 
     // Simulcast `?tracks=video` percent-encodes rid `"h/1"` -> `"layers/h%2F1/instances/{id}/index.m3u8?tracks=video"`.
     let video_master = app

@@ -806,13 +806,13 @@ pub struct WireRecord {
     pub bytes: Bytes,
     /// Available payload in local wire coordinates, excluding all chunk framing.
     pub data_range: Range<usize>,
-    pub media: Option<WireMediaMapping>,
+    /// Ordered, disjoint in both domains. One HTTP read can span two boxes
+    /// completed on either side of a box from another response.
+    pub media: Vec<WireMediaMapping>,
 }
 
 impl WireRecord {
-    /// Local wire extent of the mapping, excluding framing and skipped body bytes.
-    pub fn mapped_data(&self) -> Option<Range<usize>> {
-        let mapping = self.media.as_ref()?;
+    fn local_range(&self, mapping: &WireMediaMapping) -> Option<Range<usize>> {
         let end = mapping.wire_start.checked_add(mapping.source.len())?;
         (!mapping.source.is_empty()
             && self.data_range.start <= mapping.wire_start
@@ -821,26 +821,63 @@ impl WireRecord {
         .then_some(mapping.wire_start..end)
     }
 
-    pub fn media_range(&self) -> Option<Range<usize>> {
-        self.mapped_data()?;
-        Some(self.media.as_ref()?.source.clone())
+    /// Validated extents in local wire and media coordinates respectively.
+    pub fn media_spans(&self) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
+        self.media
+            .iter()
+            .filter_map(|m| Some((self.local_range(m)?, m.source.clone())))
     }
 
-    pub fn media_offset(&self, local_offset: usize) -> Option<usize> {
-        let local = self.mapped_data()?;
-        let media = &self.media.as_ref()?.source;
-        local
-            .contains(&local_offset)
-            .then(|| media.start + (local_offset - local.start))
+    /// A single range exists only if all mapped bytes are contiguous.
+    pub fn media_range(&self) -> Option<Range<usize>> {
+        let [mapping] = self.media.as_slice() else {
+            return None;
+        };
+        self.local_range(mapping)?;
+        Some(mapping.source.clone())
+    }
+
+    fn mapping_at(&self, local: usize) -> Option<&WireMediaMapping> {
+        let i = self.media.partition_point(|m| m.wire_start <= local);
+        let mapping = self.media.get(i.checked_sub(1)?)?;
+        self.local_range(mapping)?
+            .contains(&local)
+            .then_some(mapping)
+    }
+
+    pub fn media_offset(&self, local: usize) -> Option<usize> {
+        let m = self.mapping_at(local)?;
+        Some(m.source.start + (local - m.wire_start))
+    }
+
+    /// A field may only be projected contiguously within one mapping.
+    pub fn media_slice(&self, local: Range<usize>) -> Option<Range<usize>> {
+        let m = self.mapping_at(local.start)?;
+        let start = m.source.start + (local.start - m.wire_start);
+        let end = start.checked_add(local.len())?;
+        (!local.is_empty() && end <= m.source.end).then_some(start..end)
+    }
+
+    pub(crate) fn local_offset(&self, media: usize) -> Option<usize> {
+        let i = self.media.partition_point(|m| m.source.end <= media);
+        let m = self.media.get(i)?;
+        self.local_range(m)?;
+        m.source
+            .contains(&media)
+            .then(|| m.wire_start + (media - m.source.start))
     }
 
     pub fn packet_overlap(&self, packet: &PacketRecord) -> Option<Range<usize>> {
-        let local = self.mapped_data()?;
-        let media = &self.media.as_ref()?.source;
-        let start = media.start.max(packet.byte_range.start);
-        let end = media.end.min(packet.byte_range.end);
-        (start < end)
-            .then(|| (local.start + (start - media.start))..(local.start + (end - media.start)))
+        let i = self
+            .media
+            .partition_point(|m| m.source.end <= packet.byte_range.start);
+        let m = self.media.get(i)?;
+        let local = self.local_range(m)?;
+        let start = m.source.start.max(packet.byte_range.start);
+        let end = m.source.end.min(packet.byte_range.end);
+        (start < end).then(|| {
+            (local.start + (start - m.source.start))..(local.start + (end - m.source.start))
+        })
     }
 }
 
@@ -980,7 +1017,10 @@ pub struct TrackGopStats {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionSummary {
+    /// Reader identity retained for consumers of file-format reports.
     pub format: InputFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_source: Option<crate::LiveSource>,
     pub total_bytes: usize,
     pub duration_ms: i64,
     pub frame_count: usize,
@@ -993,6 +1033,20 @@ pub struct SessionSummary {
 }
 
 impl SessionSummary {
+    /// Show the selected live protocol even for a stopped or failed capture.
+    /// An unidentified offline input keeps its original format label.
+    pub fn source_label(&self) -> std::borrow::Cow<'static, str> {
+        let Some(source) = self.live_source else {
+            return self.format.short_label().into();
+        };
+        let mut label = format!("{} · {}", source.protocol.label(), source.transport.label());
+        if let Some(container) = source.container {
+            label.push_str(" · ");
+            label.push_str(container.short_label());
+        }
+        label.into()
+    }
+
     #[inline]
     pub const fn actionable_count(&self) -> usize {
         self.error_count + self.warning_count
@@ -1084,33 +1138,34 @@ impl AnalysisSession {
         self.queries().maps_transport_bytes(self.origin)
     }
 
-    /// Resolve an explicit metadata link or a range of disjoint tags and
-    /// top-level boxes. Later chunks may have completed more packets.
-    pub fn transport_packet_range(&self, id: TransportId) -> Range<usize> {
-        if let Some(packet) = self
+    /// An explicit metadata link takes precedence over disjoint wire overlaps.
+    /// Later chunks can complete additional packets in a newer snapshot.
+    pub fn transport_packet_ranges(
+        &self,
+        id: TransportId,
+    ) -> impl Iterator<Item = Range<usize>> + '_ {
+        let linked = self
             .queries()
             .related_packet(id)
             .and_then(|id| self.packet(id))
-        {
-            return packet.index..packet.index + 1;
-        }
-        if !self.supports_wire_mapping() {
-            return 0..0;
-        }
-        let Some(range) = self
+            .map(|p| p.index..p.index + 1);
+        let wire = self
             .transport_event(id)
             .and_then(|event| event.wire.as_ref())
-            .and_then(WireRecord::media_range)
-        else {
-            return 0..0;
-        };
-        let first = self
-            .packets
-            .partition_point(|p| p.byte_range.end <= range.start);
-        let end = self
-            .packets
-            .partition_point(|p| p.byte_range.start < range.end);
-        if first < end { first..end } else { 0..0 }
+            .filter(|_| linked.is_none() && self.supports_wire_mapping());
+        linked.into_iter().chain(
+            wire.into_iter()
+                .flat_map(WireRecord::media_spans)
+                .filter_map(|(_, range)| {
+                    let first = self
+                        .packets
+                        .partition_point(|p| p.byte_range.end <= range.start);
+                    let end = self
+                        .packets
+                        .partition_point(|p| p.byte_range.start < range.end);
+                    (first < end).then_some(first..end)
+                }),
+        )
     }
 
     /// Resolve a picked wire byte to a complete tag or box. Framing, the FLV
@@ -1151,7 +1206,8 @@ impl AnalysisSession {
     }
 
     pub fn transport_packets(&self, id: TransportId) -> impl Iterator<Item = &PacketRecord> {
-        self.packets.range(self.transport_packet_range(id))
+        self.transport_packet_ranges(id)
+            .flat_map(|range| self.packets.range(range))
     }
 
     #[inline]

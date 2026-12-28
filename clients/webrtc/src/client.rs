@@ -19,20 +19,24 @@ use std::{
 
 use client_utils::{
     http::{DefaultHttpBackend, HttpClientBackend, HttpClientConfig},
-    sink::{ClientControl, FrameSink, TokioMpscMediaSink},
+    sink::{ClientControl, FrameSink, PlaybackTracks, TokioMpscMediaSink},
     tap::{NoopTap, WireTap},
 };
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use media_core::MediaFrame;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
-use tokio::sync::mpsc;
-use webrtc_proto::{negotiate::WhipSimulcastLayerSpec, types::IceServerConfig};
-use webrtc_transport::detect_default_candidate_ips;
+use tokio::sync::{mpsc, watch};
+use webrtc_proto::{
+    negotiate::{MediaKinds, WhipSimulcastLayerSpec},
+    types::IceServerConfig,
+};
 
 use crate::errors::WebRtcClientResult;
+use control::Inbox;
 use publication::Publication;
 
 mod control;
+mod interfaces;
 mod playback;
 mod publication;
 mod session;
@@ -41,6 +45,29 @@ mod tcp;
 #[cfg(test)]
 mod tests;
 mod transport;
+
+/// A layer command can be acknowledged while the source is still waiting
+/// for a new keyframe. These counters do not prove the identity of a decoded RID.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WhepLayerProgress {
+    /// Local exchanges started, including an exchange interrupted by Stop.
+    /// Dispatch alone does not establish that the server saw the request.
+    pub started: u64,
+    /// Commands confirmed by the layer resource.
+    pub confirmed: u64,
+    /// Confirmations followed by at least one newly assembled coded video
+    /// frame flushed to the sink before the next layer response or shutdown.
+    pub video_delivered: u64,
+}
+
+/// Optional feedback for a single pull. Concurrent pulls do not share state.
+#[derive(Default)]
+pub struct WhepPlaybackFeedback {
+    /// Tracks accepted by WHEP before media delivery.
+    pub tracks: Option<watch::Sender<Option<PlaybackTracks>>>,
+    /// Latest fixed-layer exchange and delivery counters for this pull.
+    pub fixed_layer: Option<watch::Sender<WhepLayerProgress>>,
+}
 
 /// Measured I/O summary returned when a WHIP or WHEP session completes.
 ///
@@ -57,10 +84,56 @@ mod transport;
 ///   and packets dropped under backpressure before socket write).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WebRtcSessionReport {
+    pub rtp_sync: Option<client_utils::sink::RtpSync>,
+    /// Total permanent WHEP gap events across both tracks after reordering
+    /// and repair. One event can span multiple missing packets.
+    pub rtp_sequence_gaps: u64,
+    pub audio_rtp_gaps: crate::engine::RtpGapSummary,
+    pub video_rtp_gaps: crate::engine::RtpGapSummary,
+    pub fixed_layer: WhepLayerProgress,
+    pub auto_layer: WhepLayerProgress,
+    pub selected_ice_pair: Option<crate::engine::SelectedIcePair>,
+    /// Locally started restarts, including a pending or interrupted PATCH.
+    /// This does not imply the request reached the server.
+    pub ice_restarts_started: u64,
+    /// Restart responses with valid remote credentials installed. An
+    /// in-flight PATCH interrupted by Stop does not count as confirmation.
+    pub ice_restarts: u64,
+    /// Applied restarts with a nomination under the new ICE credentials.
+    pub ice_restarts_renominated: u64,
+    /// WHEP restarts followed by a newly assembled video frame flushed to
+    /// the sink after both response and nomination, before the next restart.
+    /// This measures delivery, not which local socket carried each fragment.
+    pub ice_restarts_video_delivered: u64,
+    pub offered: MediaKinds,
+    pub video_codec: Option<RtpVideoCodec>,
+    pub audio_codec: Option<RtpAudioCodec>,
+    /// WHEP tracks that produced a complete coded access unit. Configuration
+    /// events, metadata and transport bytes do not establish reception.
+    pub received: MediaKinds,
+    /// WHIP tracks with a complete frame packetized locally. No inference
+    /// about delivery or decoding at the remote endpoint is possible.
+    pub packetized: MediaKinds,
     pub frames_delivered: u64,
     pub frames_published: u64,
     pub bytes_received: u64,
     pub bytes_sent: u64,
+}
+
+impl WebRtcSessionReport {
+    pub fn selected(&self) -> MediaKinds {
+        MediaKinds {
+            video: self.video_codec.is_some(),
+            audio: self.audio_codec.is_some(),
+        }
+    }
+
+    pub fn omitted(&self) -> MediaKinds {
+        MediaKinds {
+            video: self.offered.video && self.video_codec.is_none(),
+            audio: self.offered.audio && self.audio_codec.is_none(),
+        }
+    }
 }
 
 /// ICE candidate gathering & transport selection policy.
@@ -119,6 +192,9 @@ impl From<ClientControl> for WebRtcControl {
 pub struct WhipProbe {
     pub video: Option<VideoCodecCommon>,
     pub audio: Option<AudioCodecCommon>,
+    /// Explicit layer restrictions, independent of codec discovery. An
+    /// empty list discovers the RIDs from the source frames.
+    pub simulcast_layers: Vec<WhipSimulcastLayerSpec>,
     pub keyframe_request_tx: Option<mpsc::Sender<Option<String>>>,
 }
 
@@ -130,6 +206,9 @@ pub struct WhipPublishSpec {
     pub video_fmtp: Option<String>,
     pub simulcast_layers: Vec<WhipSimulcastLayerSpec>,
     pub audio_codec: Option<RtpAudioCodec>,
+    /// Required for explicit MPEG4-GENERIC publications. Probed publications
+    /// derive it from the source's AudioSpecificConfig.
+    pub aac: Option<Box<webrtc_proto::negotiate::AacHbrParameters>>,
     /// Optional notification channel receiving `Some(rid)` or `None` whenever the server sends RTCP `PLI`/`FIR`.
     pub keyframe_request_tx: Option<mpsc::Sender<Option<String>>>,
 }
@@ -138,13 +217,19 @@ pub struct WhipPublishSpec {
 pub struct WebRtcClientConfig {
     pub session: client_utils::sink::SessionOptions,
     pub http: HttpClientConfig,
+    /// A concrete address pins the ICE sockets. With an unspecified bind
+    /// and no explicit candidates, resolve the signaling destination's routes.
     pub bind_address: IpAddr,
+    /// A non-empty list is authoritative. A concrete bind alone advertises
+    /// just that address. Automatic selection never advertises other NICs.
     pub candidate_ips: Vec<IpAddr>,
     pub ice_servers: Vec<IceServerConfig>,
     /// Issue an RFC 9725 `OPTIONS` preflight request to discover `Link: rel="ice-server"` before Offer generation.
     pub preflight_options: bool,
     pub transport_policy: IceTransportPolicy,
     pub whep_mode: WhepSignalingMode,
+    /// Additional WHEP client-offer profile. Server offers carry their own ASC.
+    pub whep_aac: Option<Box<webrtc_proto::negotiate::AacHbrParameters>>,
     /// Ask a YAMS WHEP origin to end a single-track session when a
     /// complementary track becomes available. The owner must reconnect.
     pub follow_whep_tracks: bool,
@@ -180,12 +265,13 @@ impl Default for WebRtcClientConfig {
         Self {
             session: Default::default(),
             http: HttpClientConfig::default(),
-            bind_address: IpAddr::from([127, 0, 0, 1]),
-            candidate_ips: vec![IpAddr::from([127, 0, 0, 1])],
+            bind_address: IpAddr::from([0; 4]),
+            candidate_ips: Vec::new(),
             ice_servers: Vec::new(),
             preflight_options: false,
             transport_policy: IceTransportPolicy::UdpAndTcp,
             whep_mode: WhepSignalingMode::ClientOffer,
+            whep_aac: None,
             follow_whep_tracks: false,
             preferred_video_codec: None,
             want_video: true,
@@ -200,15 +286,6 @@ impl Default for WebRtcClientConfig {
             write_timeout: Duration::from_secs(5),
             mtu: 1200,
         }
-    }
-}
-
-impl WebRtcClientConfig {
-    /// Populate `candidate_ips` from active host NICs via [`detect_default_candidate_ips`] and bind on `0.0.0.0`.
-    pub fn with_auto_host_interfaces(mut self) -> Self {
-        self.bind_address = IpAddr::from([0; 4]);
-        self.candidate_ips = detect_default_candidate_ips();
-        self
     }
 }
 
@@ -284,7 +361,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 self.config.want_video,
                 &self.tap,
             )?,
-            control_rx,
+            Inbox::new(control_rx),
+            None,
         )
         .await
     }
@@ -296,6 +374,18 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         sink: &mut S,
         control_rx: Option<mpsc::Receiver<WebRtcControl>>,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
+        self.pull_with_feedback(url, sink, control_rx, WhepPlaybackFeedback::default())
+            .await
+    }
+
+    /// Observe track negotiation and fixed-layer progress for this playback.
+    pub async fn pull_with_feedback<S: FrameSink>(
+        &self,
+        url: &str,
+        sink: &mut S,
+        control_rx: Option<mpsc::Receiver<WebRtcControl>>,
+        feedback: WhepPlaybackFeedback,
+    ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.run_session(
             url,
             playback::new(
@@ -303,8 +393,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 &self.config.session,
                 self.config.want_video,
                 &self.tap,
-            )?,
-            control_rx,
+            )?
+            .with_track_selection(feedback.tracks),
+            Inbox::new(control_rx),
+            feedback.fixed_layer,
         )
         .await
     }
@@ -323,18 +415,21 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 
     /// Probe tracks as in [`Self::push`] and forward PLI/FIR without blocking media.
     /// A full channel suppresses new requests until the consumer catches up.
-    pub async fn push_with_probe(
+    pub async fn push_with_probe<C: Into<WebRtcControl> + Send>(
         &self,
         url: &str,
         mut frame_rx: mpsc::Receiver<MediaFrame>,
-        mut control_rx: Option<mpsc::Receiver<ClientControl>>,
+        control_rx: Option<mpsc::Receiver<C>>,
         probe: WhipProbe,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
         self.prepare_signaling(url)?;
+        let mut controls = Inbox::new(control_rx);
         let Some((spec, buffered)) = self
             .config
             .session
-            .until_cancelled(publication::probe(&mut frame_rx, &mut control_rx, probe))
+            .until_cancelled(
+                controls.until_stop(publication::probe_initial_whip_frames(&mut frame_rx, probe)),
+            )
             .await?
         else {
             return Ok(WebRtcSessionReport::default());
@@ -342,7 +437,8 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         self.run_session(
             url,
             Publication::probed(spec, buffered, frame_rx),
-            control_rx,
+            controls,
+            None,
         )
         .await
     }
@@ -356,7 +452,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         frame_rx: mpsc::Receiver<MediaFrame>,
         control_rx: Option<mpsc::Receiver<WebRtcControl>>,
     ) -> WebRtcClientResult<WebRtcSessionReport> {
-        self.run_session(url, Publication::explicit(spec, frame_rx), control_rx)
-            .await
+        self.run_session(
+            url,
+            Publication::explicit(spec, frame_rx),
+            Inbox::new(control_rx),
+            None,
+        )
+        .await
     }
 }

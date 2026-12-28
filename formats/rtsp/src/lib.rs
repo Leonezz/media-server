@@ -190,6 +190,32 @@ impl RtspMessageFramed {
 }
 
 impl RtspMessageFramed {
+    /// Peek (channel ID, exclusive end offset) for complete interleaved frames,
+    /// skipping complete control messages including their bodies. This is a
+    /// framing hint only. Stop at the first incomplete or invalid boundary
+    /// and leave all decoding and error reporting to the actual reader.
+    pub fn interleaved_frame_ends(src: &[u8]) -> impl Iterator<Item = (u8, usize)> + '_ {
+        let mut offset = 0;
+        std::iter::from_fn(move || {
+            loop {
+                let input = &src[offset..];
+                let (channel, len) = if *input.first()? == DOLLAR_SIGN {
+                    let (channel, len) = RtspInterleavedPacket::peek_header(input).ok()??;
+                    (Some(channel), len)
+                } else {
+                    (None, Self::default().text_length(input).ok()??)
+                };
+                if len > input.len() {
+                    return None;
+                }
+                offset += len;
+                if let Some(channel) = channel {
+                    return Some((channel, offset));
+                }
+            }
+        })
+    }
+
     pub fn decode_frame(
         &mut self,
         src: &mut BytesMut,
@@ -442,6 +468,34 @@ Content-Length: 120\r\n\r\n";
             }
             other => panic!("expected Response, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn interleaved_peek_skips_control_bodies_and_stops_at_incomplete_frames() {
+        let control = b"RTSP/1.0 200 OK\r\nCSeq: 8\r\nContent-Length: 5\r\n\r\n$\x01\x00\x01x";
+        let first = b"$\x02\x00\x01y";
+        let second = b"$\x00\x00\x01z";
+        let mut input = first.to_vec();
+        input.extend_from_slice(control);
+        input.extend_from_slice(control);
+        input.extend_from_slice(second);
+        for end in 0..input.len() {
+            let mut frames = RtspMessageFramed::interleaved_frame_ends(&input[..end]);
+            assert_eq!(
+                frames.next(),
+                (end >= first.len()).then_some((2, first.len()))
+            );
+            assert_eq!(frames.next(), None);
+        }
+        assert!(
+            RtspMessageFramed::interleaved_frame_ends(&input)
+                .eq([(2, first.len()), (0, input.len())])
+        );
+        let invalid = b"RTSP/1.0 200 OK\r\nBad header\r\n\r\n$\x00\x00\x01z";
+        assert_eq!(
+            RtspMessageFramed::interleaved_frame_ends(invalid).next(),
+            None
+        );
     }
 
     #[test]

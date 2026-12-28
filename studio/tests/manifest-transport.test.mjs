@@ -260,7 +260,10 @@ test('startDash configures SegmentTimeline timeShiftBuffer and routes non-aborte
   };
   const MediaPlayer = Object.assign(
     () => ({ create: () => mockPlayer }),
-    { events: { ERROR: 'error', BUFFER_LEVEL_UPDATED: 'bufferLevelUpdated' } },
+    { events: {
+      ERROR: 'error', BUFFER_LEVEL_UPDATED: 'bufferLevelUpdated',
+      ADAPTATION_SET_REMOVED_NO_CAPABILITIES: 'removed',
+    } },
   );
 
   const controller = new AbortController();
@@ -274,7 +277,7 @@ test('startDash configures SegmentTimeline timeShiftBuffer and routes non-aborte
       onSession: () => {},
       onDecoded: () => {},
     },
-    async () => ({ MediaPlayer }),
+    'dash-isoff', async () => ({ MediaPlayer }),
   );
 
   assert.deepEqual(calls[0], ['updateSettings', {
@@ -294,9 +297,18 @@ test('startDash configures SegmentTimeline timeShiftBuffer and routes non-aborte
   assert.equal(seen[0].code, 'dashTransport');
   assert.equal(MediaFailure.text(seen[0]), `${messages.dashTransport} (HTTP 404)`);
 
-  controller.abort();
-  onError({ error: { code: 25, data: { response: { status: 404 } } } });
+  const removed = listeners.get(MediaPlayer.events.ADAPTATION_SET_REMOVED_NO_CAPABILITIES);
+  const audio = { adaptationSet: { contentType: 'audio', private: 'PRIVATE' }, remainingAdaptationSets: [] };
+  removed({ ...audio, remainingAdaptationSets: [{}] });
+  removed({ adaptationSet: { contentType: 'video' }, remainingAdaptationSets: [] });
   assert.equal(seen.length, 1);
+  removed(audio);
+  assert.equal(seen[1].code, 'dashIsoffBrowser');
+  assert.doesNotMatch(MediaFailure.text(seen[1]), /PRIVATE/);
+  controller.abort();
+  removed(audio);
+  onError({ error: { code: 25, data: { response: { status: 404 } } } });
+  assert.equal(seen.length, 2);
 
   handle.stop();
   assert.equal(destroyed, 1);
@@ -344,7 +356,7 @@ test('startPersistentSession lets dash.js recover or classify native video Media
     if (err.code === 3 && ++decodeAttempts === 1) return;
     emitError({ error: { code: err.code } });
   });
-  await startPersistentSession(dashSess1, {}, (_, ctx) => startDash(manifest, ctx, async () => ({ MediaPlayer: MediaPlayer1 })));
+  await startPersistentSession(dashSess1, {}, (_, ctx) => startDash(manifest, ctx, 'dash', async () => ({ MediaPlayer: MediaPlayer1 })));
 
   dashVideo1.error = { code: 3 };
   dashVideo1.dispatchEvent(new Event('error'));
@@ -363,9 +375,9 @@ test('startPersistentSession lets dash.js recover or classify native video Media
   await stopPersistentSession(dashSess1);
 
   const dashVideo2 = fakeVideo();
-  const dashSess2 = createPlayerSession('https://media.example', 'dash', 'live', 'cam', dashVideo2);
+  const dashSess2 = createPlayerSession('https://media.example', 'dash-isoff', 'live', 'cam', dashVideo2);
   const MediaPlayer2 = makeDashPlayer((err, emitError) => emitError({ error: { code: err.code } }));
-  await startPersistentSession(dashSess2, {}, (_, ctx) => startDash(manifest, ctx, async () => ({ MediaPlayer: MediaPlayer2 })));
+  await startPersistentSession(dashSess2, {}, (_, ctx) => startDash(manifest, ctx, 'dash-isoff', async () => ({ MediaPlayer: MediaPlayer2 })));
   dashVideo2.error = { code: 4 };
   dashVideo2.dispatchEvent(new Event('error'));
   assert.equal(dashSess2.state.error, messages.dashUnsupported);

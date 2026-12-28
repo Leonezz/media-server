@@ -11,7 +11,7 @@ import { useStudioStore, type DrawerContext } from '@/core/store';
 import { flvMode, playbackIssue, playbackMedia } from '@/core/media/audio-codec';
 import { mediaHint } from '@/core/media/media-error';
 import { cn } from '@/lib/utils';
-import { useBrowserPublishStore } from './browser-publish-store';
+import { BROWSER_PUBLISH_LABEL, useBrowserPublishStore } from './browser-publish-store';
 import { CmafPublishTab } from './CmafPublishTab';
 import { CliCommandsTab } from './CliCommandsTab';
 import { MoqPublishTab } from './MoqPublishTab';
@@ -114,12 +114,12 @@ export function StreamLaunchPanel({
 
   return (
     <div className="divide-y divide-zinc-800/80 text-xs">
-      {(pubState.active || pubState.connecting) && (
+      {pubState.protocol && (
         <div className="px-4 py-2.5 bg-sky-500/10 flex items-center justify-between gap-2">
           <div className="mono-num text-sky-200 truncate">
-            ● 浏览器推流  <b>{pubState.app}/{pubState.stream}</b> ({pubState.stateLabel})
+            ● 浏览器 {BROWSER_PUBLISH_LABEL[pubState.protocol]} 推流 <b>{pubState.app}/{pubState.stream}</b> ({pubState.stateLabel})
           </div>
-          <Button size="xs" variant="danger" onClick={() => void pubState.finishCurrent()}>
+          <Button key={pubState.attemptId} size="xs" variant="danger" onClick={() => void pubState.finishCurrent()}>
             <Square className="w-3 h-3" />
             <span>停止推流</span>
           </Button>
@@ -341,6 +341,7 @@ export function StreamLaunchPanel({
 
       {validTarget && mode === 'cli' && (
         <CliCommandsTab
+          serverInfo={serverInfo}
           media={media}
           playback={validReplay && validRid ? { tracks, replayGops: Number(replayGops), layer: fixedLayer, flv } : { tracks }}
           app={app}

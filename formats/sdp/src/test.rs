@@ -73,6 +73,167 @@ mod tests {
     }
 
     #[test]
+    fn empty_attribute_values_fail_at_the_colon_boundary() {
+        use crate::errors::SDPError;
+        use wire_codec::{BitHit, BitPos, NodeStatus, TextInspect};
+
+        let header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=直播\r\nt=0 0\r\n";
+        for attr in [
+            "bundle-only:",
+            "rtcp-mux-only:",
+            "x-test:",
+            "tool:",
+            "recvonly:",
+            "fmtp:",
+        ] {
+            assert!(matches!(
+                attr.parse::<SDPAttribute>(),
+                Err(SDPError::MissingAttributeValue(_))
+            ));
+            for (section, path) in [
+                ("", "attributes"),
+                ("m=audio 9 RTP/AVP 0\r\n", "media_description[0].attributes"),
+            ] {
+                let prefix = format!("{header}{section}a=x-test:前缀\r\na={attr}");
+                let end = prefix.len();
+                for suffix in ["", "\r\na=sendrecv\r\n"] {
+                    let text = format!("{prefix}{suffix}");
+                    let report = Sdp::inspect_text(&text);
+                    for err in [Sdp::parse(&text).unwrap_err(), report.parsed.unwrap_err()] {
+                        assert!(matches!(err, SDPError::MissingAttributeValue(_)));
+                    }
+                    let tree = report.tree;
+                    assert!(tree.find_by_path(&format!("{path}[0].value")).is_some());
+                    assert!(tree.find_by_path(&format!("{path}[2]")).is_none());
+                    let colon = tree.find_by_path(&format!("{path}[1].colon")).unwrap();
+                    assert_eq!(colon.span.byte_range(), end - 1..end);
+                    assert_eq!(
+                        tree.node_at_bit(BitPos::from_byte(end - 1)),
+                        BitHit::Node(colon.id)
+                    );
+                    let missing = tree.find_by_path(&format!("{path}[1].value")).unwrap();
+                    assert_eq!(missing.span.byte_range(), end..end);
+                    assert_eq!(missing.status, NodeStatus::Invalid);
+                    assert_eq!(tree.diagnostics.len(), 1);
+                    assert_eq!(tree.diagnostics[0].node_id, missing.id);
+                    assert_eq!(tree.diagnostics[0].span, missing.span);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attribute_values_exclude_nul_and_embedded_line_breaks() {
+        use wire_codec::TextInspect;
+
+        for attr in ["x-test:a\0b", "x-test:a\rb", "x-test:a\nb"] {
+            assert!(attr.parse::<SDPAttribute>().is_err());
+        }
+        let header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\n";
+        for section in ["", "m=audio 9 RTP/AVP 0\r\n"] {
+            for value in ["a\0b", "a\rb", "a\r"] {
+                for next in ["", "a=sendrecv\r\n"] {
+                    let prefix = format!("{header}{section}a=x-test:");
+                    let text = format!("{prefix}{value}\r\n{next}");
+                    let report = Sdp::inspect_text(&text);
+                    assert!(report.parsed.is_err() && Sdp::parse(&text).is_err());
+                    assert_eq!(report.tree.diagnostics.len(), 1);
+                    assert_eq!(
+                        report.tree.diagnostics[0].span.byte_range(),
+                        prefix.len()..prefix.len() + value.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attribute_values_preserve_bytes_and_property_attributes_round_trip() {
+        use wire_codec::TextInspect;
+
+        let header = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=直播\r\nt=0 0\r\n";
+        for attr in [
+            "bundle-only",
+            "rtcp-mux-only",
+            "sendonly",
+            "x-test",
+            "x-test: ",
+            "x-test:\t",
+            "x-test:甲:乙 \t",
+            "control:*",
+            "control:trackID=1",
+        ] {
+            assert_eq!(attr.parse::<SDPAttribute>().unwrap().to_string(), attr);
+            let text = format!("{header}a={attr}\r\nm=audio 9 RTP/AVP 0\r\na={attr}\r\n");
+            let report = Sdp::inspect_text(&text);
+            for parsed in [Sdp::parse(&text).unwrap(), report.parsed.unwrap()] {
+                assert_eq!(parsed.attributes[0].to_string(), attr);
+                assert_eq!(parsed.media_description[0].attributes[0].to_string(), attr);
+            }
+            if let Some((_, value)) = attr.split_once(':') {
+                for path in [
+                    "attributes[0].value",
+                    "media_description[0].attributes[0].value",
+                ] {
+                    let range = report.tree.find_by_path(path).unwrap().span.byte_range();
+                    assert_eq!(&text[range], value);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fmtp_preserves_parameter_bytes_and_rtpmap_accounts_for_trailing_whitespace() {
+        use wire_codec::{BitHit, BitPos, TextInspect};
+
+        let prefix = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=x\r\nt=0 0\r\nm=audio 9 RTP/AVP 96\r\n";
+        for attr in ["fmtp:96 x=1 \t", "fmtp:96  "] {
+            assert_eq!(attr.parse::<SDPAttribute>().unwrap().to_string(), attr);
+            let text = format!("{prefix}a={attr}\r\n");
+            let report = Sdp::inspect_text(&text);
+            let params = report
+                .tree
+                .find_by_path("media_description[0].attributes[0].fmtp.params")
+                .unwrap();
+            assert_eq!(&text[params.span.byte_range()], &attr["fmtp:96 ".len()..]);
+            assert_eq!(
+                report.parsed.unwrap().media_description[0].attributes[0].to_string(),
+                attr
+            );
+        }
+        let empty = format!("{prefix}a=fmtp:96 ");
+        assert!(Sdp::parse(&empty).is_err());
+        let report = Sdp::inspect_text(&empty);
+        assert!(report.parsed.is_err());
+        let missing = report
+            .tree
+            .find_by_path("media_description[0].attributes[0].fmtp.params")
+            .unwrap();
+        assert_eq!(missing.span.byte_range(), empty.len()..empty.len());
+        let text = format!("{prefix}a=rtpmap:96 opus/48000/2 \t\r\n");
+        let report = Sdp::inspect_text(&text);
+        assert!(report.parsed.is_ok());
+        let end = text.len() - 2;
+        let padding = report
+            .tree
+            .find_by_path("media_description[0].attributes[0].trailing_whitespace")
+            .unwrap();
+        assert_eq!(padding.span.byte_range(), end - 2..end);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::from_byte(end - 1)),
+            BitHit::Node(padding.id)
+        );
+    }
+
+    #[test]
+    fn media_direction_is_a_property_attribute() {
+        for name in ["recvonly", "sendrecv", "sendonly", "inactive"] {
+            assert!(format!("{name}:1").parse::<SDPAttribute>().is_err());
+            assert_eq!(name.parse::<SDPAttribute>().unwrap().to_string(), name);
+        }
+    }
+
+    #[test]
     fn rejected_rtp_numbers_point_to_the_exact_media_section() {
         use crate::errors::SDPError;
         use wire_codec::{BitHit, BitPos, NodeStatus, TextInspect};
@@ -803,6 +964,34 @@ mod builder_tests {
             SDPMediaProtocol::RtpAvp,
             format.into(),
         )
+    }
+
+    #[test]
+    fn builder_rejects_empty_attribute_values_and_keeps_extension_whitespace() {
+        use crate::attributes::{SDPAttribute, SDPTrivialAttribute};
+
+        let extension = |value: &str| {
+            SDPAttribute::Trivial(SDPTrivialAttribute {
+                name: "x-test".to_owned(),
+                value: Some(value.to_owned()),
+            })
+        };
+        let build = |attr| {
+            session()
+                .connection_info(SDPConnectionInformation::unicast(
+                    Ipv4Addr::UNSPECIFIED.into(),
+                ))
+                .attribute(attr)
+                .media_description(media("96"))
+                .build()
+        };
+        assert!(build(extension("")).is_err());
+        assert!(build(SDPAttribute::Tool(String::new())).is_err());
+        let sdp = build(extension(" \t")).unwrap();
+        assert_eq!(
+            Sdp::parse(&sdp.to_string()).unwrap().attributes[0].to_string(),
+            "x-test: \t"
+        );
     }
 
     #[test]

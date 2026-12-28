@@ -36,6 +36,7 @@ const MAX_NACK_COOLDOWN: Duration = Duration::from_millis(250);
 struct OutboundRtxConfig {
     rtx_ssrc: u32,
     rtx_payload_type: rtp_formats::header::PayloadType,
+    red_payload_type: Option<u8>,
     next_seq: u16,
     packets_tx: u64,
     bytes_tx: u64,
@@ -203,14 +204,34 @@ impl RtpTrackEngine {
         self.outbound_rtx = Some(OutboundRtxConfig {
             rtx_ssrc,
             rtx_payload_type,
+            red_payload_type: None,
             next_seq: 1,
             packets_tx: 0,
             bytes_tx: 0,
         });
     }
 
+    pub(crate) fn set_outbound_rtx_red(&mut self, red_pt: u8) {
+        if let Some(rtx) = &mut self.outbound_rtx {
+            rtx.red_payload_type = Some(red_pt);
+        }
+    }
+
     pub(crate) fn clear_outbound_rtx(&mut self) -> Option<u32> {
         self.outbound_rtx.take().map(|state| state.rtx_ssrc)
+    }
+
+    /// Bind the packetizer's timestamp to the shared media clock. The
+    /// returned RTX SSRC, if any, needs the same mapping.
+    pub fn set_sender_clock(&mut self, clock: crate::clock::SenderClock) -> Option<u32> {
+        if self
+            .rtcp_context
+            .sender_clock
+            .is_none_or(|active| !active.projects(clock, self.clock_rate()))
+        {
+            self.rtcp_context.sender_clock = Some(clock);
+        }
+        self.outbound_rtx.as_ref().map(|rtx| rtx.rtx_ssrc)
     }
 
     pub fn confirm_retransmission(&mut self, now: Instant, packet: &RtpTrivialPacket) {
@@ -256,6 +277,10 @@ impl RtpTrackEngine {
 
     pub(crate) fn repair_loss(&mut self, seq: u16) -> bool {
         self.loss_detector.on_rtx_repaired(seq)
+    }
+
+    pub(crate) fn expire_missing(&mut self, sequence: u16) {
+        self.loss_detector.expire_missing(sequence);
     }
 
     pub(crate) fn record_inbound_rtx(
@@ -314,6 +339,16 @@ impl RtpTrackEngine {
     ) -> RtpSessionResult<crate::rtcp_context::PreparedReport> {
         self.rtcp_context.prepare_report(now, jitter, extra)
     }
+    /// Prepare the final compound report without counting a teardown
+    /// that might be cancelled before the socket accepts it.
+    pub fn prepare_bye(
+        &self,
+        now: Instant,
+        reason: Option<String>,
+    ) -> RtpSessionResult<crate::rtcp_context::PreparedReport> {
+        self.rtcp_context.prepare_bye(now, reason)
+    }
+
     pub fn finish_report(
         &mut self,
         report: crate::rtcp_context::PreparedReport,
@@ -395,6 +430,15 @@ impl RtpTrackEngine {
     pub fn on_outbound_rtp(&mut self, now: Instant, packet: &RtpTrivialPacket) {
         self.record_sent_packet(packet, now);
         self.history.record(packet.clone());
+    }
+
+    /// RFC 6051 §2.1: send an initial SR + SDES after the first accepted
+    /// unicast write. Multicast retains its regular randomized interval.
+    pub fn on_outbound_unicast_rtp(&mut self, now: Instant, packet: &RtpTrivialPacket) {
+        if self.rtcp_context.sender_clock.is_some() && !self.has_sent_rtp() {
+            self.rtcp_context.request_initial_sr(now);
+        }
+        self.on_outbound_rtp(now, packet);
     }
 
     /// Poll due RFC 4585 NACK entries and any newly abandoned sequence numbers on this track.

@@ -102,6 +102,10 @@ impl QuicLink {
         };
         link.exchange();
         assert!(!link.client.is_setup_completed());
+        assert_eq!(
+            link.client.setup_progress(),
+            MoqSetupProgress::TransportReady
+        );
         link
     }
 

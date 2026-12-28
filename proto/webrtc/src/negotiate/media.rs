@@ -10,31 +10,35 @@ use rtp_formats::{
 };
 use sdp_formats::{
     attributes::{
-        SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension,
-        fmtp::FormatParameters, media_direction::MediaDirection, rtpmap::RtpMap,
+        SDPAttribute, SDPTrivialAttribute,
+        extension::SdpAttributeExtension,
+        fmtp::FormatParameters,
+        media_direction::MediaDirection,
+        rtcp::{RtcpMux, RtcpMuxOnly, RtcpRsize},
+        rtpmap::RtpMap,
     },
     builder::{SdpBuilder, SdpMediaBuilder},
     errors::{SDPError, SDPResult},
     session::{
-        SDPAddrType, SDPConnectionInformation, SDPMediaDescription, SDPMediaProtocol, SDPMediaType,
-        SDPNetType, SDPOrigin, SDPTimeInformation, Sdp,
+        RtpPayload, SDPAddrType, SDPConnectionInformation, SDPMediaDescription, SDPMediaProtocol,
+        SDPMediaType, SDPNetType, SDPOrigin, SDPTimeInformation, Sdp,
     },
 };
 use webrtc_formats::sdp_extension::{
     rfc4585::RtcpFb,
     rfc5576::{Ssrc, SsrcGroup, SsrcGroupSemantics, WebRtcSsrcExt},
-    rfc5761::{RtcpMux, RtcpRsize},
     rfc8122::{Fingerprint, Setup, SetupRole},
     rfc8445::{Candidate, IceLite, IceOptions, IcePwd, IceUfrag},
     rfc8830::MsidSemantic,
+    rfc8840::IceRestartAttributes,
     rfc8841::{MaxMessageSize, SctpPort},
-    rfc8843::{Group, Mid},
+    rfc8843::{BundleOnly, Group, Mid},
     rfc8851::Rid,
 };
 
 use super::{
     NegotiatedAudioFec, NegotiatedDataChannel, NegotiatedExtMap, NegotiatedSimulcastLayer,
-    NegotiatedTrack, NegotiatedVideoFec,
+    NegotiatedTelephoneEvent, NegotiatedTrack, NegotiatedVideoFec,
     codec::{AUDIO_CODECS, OPUS_FMTP, VIDEO_CODECS, default_video_fmtp},
 };
 
@@ -57,6 +61,56 @@ pub(super) fn has_rtcp_rsize(media: &SDPMediaDescription) -> bool {
         .any(|attr| RtcpRsize::try_from_attr(attr).is_ok())
 }
 
+fn add_telephone_event(attrs: &mut Vec<SDPAttribute>, te: &NegotiatedTelephoneEvent) {
+    attrs.push(SDPAttribute::RtpMap(RtpMap {
+        payload_type: te.payload_type,
+        encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT.to_owned(),
+        clock_rate: u64::from(te.clock_rate),
+        encoding_params: None,
+    }));
+    attrs.push(SDPAttribute::Fmtp(FormatParameters {
+        fmt: te.payload_type,
+        params: te.events.to_string(),
+    }));
+}
+
+pub(super) fn ice_attributes(trickle: bool, mode: super::IceMode) -> IceRestartAttributes {
+    IceRestartAttributes {
+        ice_options: trickle.then(IceOptions::trickle),
+        ice_lite: mode == super::IceMode::Lite,
+        ice_pacing: None,
+    }
+}
+
+/// RFC 9429 §5.2.1 and RFC 9143 §§7.2–7.3, 10. An initial offer
+/// advertises a single transport. In the answer, accepted members use
+/// its port without repeating its ICE or DTLS parameters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BundleSection {
+    Tagged,
+    BundleOnly,
+    Member,
+}
+
+impl BundleSection {
+    pub fn offer(first: bool) -> Self {
+        if first {
+            Self::Tagged
+        } else {
+            Self::BundleOnly
+        }
+    }
+
+    fn port(self) -> u16 {
+        // A bundle-only offer is not a rejected answer. Port 9 denotes
+        // an ICE transport for which no default address has been chosen.
+        match self {
+            Self::BundleOnly => 0,
+            Self::Tagged | Self::Member => 9,
+        }
+    }
+}
+
 pub(super) struct LocalDescription<'a> {
     pub ufrag: &'a str,
     pub pwd: &'a str,
@@ -64,8 +118,7 @@ pub(super) struct LocalDescription<'a> {
     pub candidates: &'a [Candidate],
     pub cname: String,
     pub setup: SetupRole,
-    pub trickle: bool,
-    pub ice_lite: bool,
+    pub ice: IceRestartAttributes,
     pub rtcp_rsize: bool,
 }
 
@@ -75,7 +128,11 @@ impl LocalDescription<'_> {
         bundle_mids: Vec<String>,
         sections: Vec<SdpMediaBuilder>,
         semantic: &MsidSemantic,
-    ) -> SDPResult<String> {
+    ) -> SDPResult<(String, super::LocalIce)> {
+        let bundle_tag = bundle_mids
+            .first()
+            .cloned()
+            .ok_or(SDPError::SyntaxError("empty local BUNDLE group"))?;
         let mut session = SdpBuilder::new(
             SDPOrigin {
                 user_name: "yams".to_owned(),
@@ -88,11 +145,14 @@ impl LocalDescription<'_> {
             "-".to_owned(),
             SDPTimeInformation::permanent(),
         );
-        if self.ice_lite {
+        if self.ice.ice_lite {
             session = session.attribute_extension(IceLite);
         }
-        if self.trickle {
-            session = session.attribute_extension(IceOptions::trickle());
+        if let Some(options) = &self.ice.ice_options {
+            session = session.attribute_extension(options.clone());
+        }
+        if let Some(pacing) = self.ice.ice_pacing {
+            session = session.attribute_extension(pacing);
         }
         session = session
             .attribute_extension(Group::bundle(bundle_mids))
@@ -100,7 +160,13 @@ impl LocalDescription<'_> {
         for section in sections {
             session = session.media_description(section);
         }
-        Ok(session.build()?.to_string())
+        Ok((
+            session.build()?.to_string(),
+            super::LocalIce {
+                bundle_tag,
+                attributes: self.ice.clone(),
+            },
+        ))
     }
 
     fn attributes(
@@ -109,33 +175,67 @@ impl LocalDescription<'_> {
         extensions: &NegotiatedExtMap,
         direction: MediaDirection,
         include_rids: bool,
+        section: BundleSection,
     ) -> Vec<SDPAttribute> {
         let mut attrs = vec![Mid(mid.to_owned()).into_attr(), RtcpMux.into_attr()];
+        // WHIP §4.4.1 and WHEP-05 §4.6.1 require RTP/RTCP multiplexing.
+        // There is no separate RTCP transport for a bundled RTP track.
+        attrs.push(RtcpMuxOnly.into_attr());
         if self.rtcp_rsize {
             attrs.push(RtcpRsize.into_attr());
         }
-        attrs.push(IceUfrag(self.ufrag.to_owned()).into_attr());
-        attrs.push(IcePwd(self.pwd.to_owned()).into_attr());
-        if self.trickle {
-            attrs.push(IceOptions::trickle().into_attr());
-        }
-        attrs.push(Fingerprint::sha256(self.fingerprint).into_attr());
-        attrs.push(Setup(self.setup).into_attr());
+        self.add_transport(&mut attrs, section);
         extensions.append_to(&mut attrs, include_rids);
         attrs.push(SDPAttribute::MediaDirection(direction));
         attrs
     }
 
-    fn add_candidates(&self, attrs: &mut Vec<SDPAttribute>) {
+    fn add_transport(&self, attrs: &mut Vec<SDPAttribute>, section: BundleSection) {
+        match section {
+            BundleSection::BundleOnly => {
+                attrs.push(BundleOnly.into_attr());
+                return;
+            }
+            BundleSection::Member => return,
+            BundleSection::Tagged => {}
+        }
+        // ice-options, ice-lite and pacing are session attributes.
+        attrs.push(IceUfrag(self.ufrag.to_owned()).into_attr());
+        attrs.push(IcePwd(self.pwd.to_owned()).into_attr());
+        attrs.push(Fingerprint::sha256(self.fingerprint).into_attr());
+        attrs.push(Setup(self.setup).into_attr());
         for candidate in self.candidates {
             attrs.push(candidate.clone().into_attr());
         }
-        if self.ice_lite {
+        if self.ice.ice_lite {
             attrs.push(SDPAttribute::Trivial(SDPTrivialAttribute {
                 name: "end-of-candidates".to_owned(),
                 value: None,
             }));
         }
+    }
+
+    /// Keep the shared transport reachable even when this specific RTP
+    /// kind is not selected. Do not invent a sender, MSID, or source SSRC.
+    pub fn inactive_transport(
+        &self,
+        media_type: SDPMediaType,
+        mid: &str,
+        payload: RtpPayload<'_>,
+    ) -> SdpMediaBuilder {
+        let mut attrs = self.attributes(
+            mid,
+            &NegotiatedExtMap::default(),
+            MediaDirection::Inactive,
+            false,
+            BundleSection::Tagged,
+        );
+        attrs.push(SDPAttribute::RtpMap(payload.map.clone()));
+        if let Some(fmtp) = payload.fmtp {
+            attrs.push(SDPAttribute::Fmtp(fmtp.clone()));
+        }
+        let section = active_section(media_type, payload.map.payload_type, BundleSection::Tagged);
+        attrs.into_iter().fold(section, SdpMediaBuilder::attribute)
     }
 
     /// A WHEP client advertises all supported codecs in one video m-line.
@@ -146,8 +246,18 @@ impl LocalDescription<'_> {
         preferred: RtpVideoCodec,
         video_fec: Option<NegotiatedVideoFec>,
     ) -> SdpMediaBuilder {
-        let mut attrs = self.attributes(mid, extensions, MediaDirection::RecvOnly, false);
-        let mut section = active_section(SDPMediaType::Video, preferred.default_payload_type());
+        let mut attrs = self.attributes(
+            mid,
+            extensions,
+            MediaDirection::RecvOnly,
+            false,
+            BundleSection::Tagged,
+        );
+        let mut section = active_section(
+            SDPMediaType::Video,
+            preferred.default_payload_type(),
+            BundleSection::Tagged,
+        );
         for codec in
             std::iter::once(preferred).chain(VIDEO_CODECS.into_iter().filter(|c| *c != preferred))
         {
@@ -166,7 +276,6 @@ impl LocalDescription<'_> {
                 extensions.transport_wide_cc.is_some(),
             );
         }
-        self.add_candidates(&mut attrs);
         let section = attrs.into_iter().fold(section, SdpMediaBuilder::attribute);
         if let Some(vf) = video_fec {
             append_video_fec(section, 0, &[], &self.cname, false, vf)
@@ -176,53 +285,66 @@ impl LocalDescription<'_> {
     }
 
     /// A WHEP client advertises all supported audio codecs (`Opus`, `PCMU`, `PCMA`, `G722`)
-    /// plus RFC 4733 `telephone-event/8000` in one audio m-line.
+    /// plus RFC 4733 events at each distinct audio clock in the same m-line.
     pub fn audio_offer(
         &self,
-        mid: &str,
+        track: &NegotiatedTrack<rtp_formats::payload_types::RtpAudioCodec>,
         extensions: &NegotiatedExtMap,
-        preferred: rtp_formats::payload_types::RtpAudioCodec,
         audio_fec: Option<NegotiatedAudioFec>,
+        placement: BundleSection,
     ) -> SdpMediaBuilder {
-        let mut attrs = self.attributes(mid, extensions, MediaDirection::RecvOnly, false);
-        let mut section = active_section(SDPMediaType::Audio, preferred.default_payload_type());
+        let preferred = track.codec;
+        let mut attrs = self.attributes(
+            &track.mid,
+            extensions,
+            MediaDirection::RecvOnly,
+            false,
+            placement,
+        );
+        let mut section = active_section(SDPMediaType::Audio, track.payload_type, placement);
+        let mut clocks = Vec::new();
         for codec in
             std::iter::once(preferred).chain(AUDIO_CODECS.into_iter().filter(|c| *c != preferred))
         {
-            let pt = codec.default_payload_type();
-            if codec != preferred {
+            let (pt, rate, channels, fmtp) = if codec == preferred {
+                (
+                    track.payload_type,
+                    track.clock_rate,
+                    track.channels,
+                    track.fmtp.clone(),
+                )
+            } else {
+                let pt = codec.default_payload_type();
                 section = section.media_format(pt.to_string());
+                (
+                    pt,
+                    codec.default_clock_rate(),
+                    codec.rtp_channels(),
+                    (codec == rtp_formats::payload_types::RtpAudioCodec::Opus)
+                        .then(|| OPUS_FMTP.to_owned()),
+                )
+            };
+            if !clocks.contains(&rate) {
+                clocks.push(rate);
             }
             attrs.push(SDPAttribute::RtpMap(RtpMap {
                 payload_type: pt,
                 encoding_name: codec.as_sdp_name().to_owned(),
-                clock_rate: u64::from(codec.default_clock_rate()),
-                encoding_params: codec.rtp_channels().map(u64::from),
+                clock_rate: u64::from(rate),
+                encoding_params: channels.map(u64::from),
             }));
-            if codec == rtp_formats::payload_types::RtpAudioCodec::Opus {
-                attrs.push(SDPAttribute::Fmtp(FormatParameters {
-                    fmt: pt,
-                    params: OPUS_FMTP.to_owned(),
-                }));
+            if let Some(params) = fmtp {
+                attrs.push(SDPAttribute::Fmtp(FormatParameters { fmt: pt, params }));
             }
             if extensions.transport_wide_cc.is_some() {
                 attrs.push(RtcpFb::transport_cc(pt).into_attr());
             }
         }
-        let dtmf_pt = rtp_formats::payload_types::rtp_payload_type::TELEPHONE_EVENT_AUDIO;
-        section = section.media_format(dtmf_pt.to_string());
-        attrs.push(SDPAttribute::RtpMap(RtpMap {
-            payload_type: dtmf_pt,
-            encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT.to_owned(),
-            clock_rate: 8_000,
-            encoding_params: None,
-        }));
-        attrs.push(SDPAttribute::Fmtp(FormatParameters {
-            fmt: dtmf_pt,
-            params: rtp_formats::codec::telephone_event::TelephoneEventFmtp::DEFAULT_DTMF
-                .to_owned(),
-        }));
-        self.add_candidates(&mut attrs);
+        for rate in clocks {
+            let te = NegotiatedTelephoneEvent::offer(rate);
+            section = section.media_format(te.payload_type.to_string());
+            add_telephone_event(&mut attrs, &te);
+        }
         let mut section = attrs.into_iter().fold(section, SdpMediaBuilder::attribute);
         if let Some(af) = audio_fec {
             let opus_pt = rtp_formats::payload_types::RtpAudioCodec::Opus.default_payload_type();
@@ -252,13 +374,13 @@ impl LocalDescription<'_> {
         track: &NegotiatedTrack<C>,
         direction: MediaDirection,
         extensions: &NegotiatedExtMap,
-        bundle_tag: bool,
+        placement: BundleSection,
     ) -> SdpMediaBuilder {
         let sending = matches!(direction, MediaDirection::SendOnly);
         let codec: RtpCodec = track.codec.into();
         let include_rids =
             matches!(codec, RtpCodec::Video(_)) && (!sending || !track.rids.is_empty());
-        let mut attrs = self.attributes(&track.mid, extensions, direction, include_rids);
+        let mut attrs = self.attributes(&track.mid, extensions, direction, include_rids, placement);
         let media_type = match codec {
             RtpCodec::Video(codec) => {
                 add_video_codec(
@@ -305,20 +427,8 @@ impl LocalDescription<'_> {
                 if extensions.transport_wide_cc.is_some() {
                     attrs.push(RtcpFb::transport_cc(track.payload_type).into_attr());
                 }
-                if let Some(te) = track.telephone_event {
-                    attrs.push(SDPAttribute::RtpMap(RtpMap {
-                        payload_type: te.payload_type,
-                        encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT
-                            .to_owned(),
-                        clock_rate: u64::from(te.clock_rate),
-                        encoding_params: None,
-                    }));
-                    attrs.push(SDPAttribute::Fmtp(FormatParameters {
-                        fmt: te.payload_type,
-                        params:
-                            rtp_formats::codec::telephone_event::TelephoneEventFmtp::DEFAULT_DTMF
-                                .to_owned(),
-                    }));
+                if let Some(te) = &track.telephone_event {
+                    add_telephone_event(&mut attrs, te);
                 }
 
                 SDPMediaType::Audio
@@ -327,16 +437,13 @@ impl LocalDescription<'_> {
         if sending {
             add_source_attributes(&mut attrs, track, &self.cname);
         }
-        if bundle_tag {
-            self.add_candidates(&mut attrs);
-        }
 
-        let mut section = active_section(media_type, track.payload_type);
+        let mut section = active_section(media_type, track.payload_type, placement);
         if let Some(rtx) = track.rtx {
             section = section.media_format(rtx.payload_type.to_string());
         }
         if matches!(codec, RtpCodec::Audio(_))
-            && let Some(te) = track.telephone_event
+            && let Some(te) = &track.telephone_event
         {
             section = section.media_format(te.payload_type.to_string());
         }
@@ -348,11 +455,11 @@ impl LocalDescription<'_> {
         track: &NegotiatedTrack<C>,
         direction: MediaDirection,
         extensions: &NegotiatedExtMap,
-        bundle_tag: bool,
+        placement: BundleSection,
         video_fec: Option<NegotiatedVideoFec>,
         audio_fec: Option<NegotiatedAudioFec>,
     ) -> SdpMediaBuilder {
-        let mut section = self.media(track, direction, extensions, bundle_tag);
+        let mut section = self.media(track, direction, extensions, placement);
         let sending = matches!(direction, MediaDirection::SendOnly);
         if let Some(vf) = video_fec {
             section = append_video_fec(
@@ -384,25 +491,18 @@ impl LocalDescription<'_> {
         section
     }
 
-    pub fn datachannel(&self, dc: &NegotiatedDataChannel, bundle_tag: bool) -> SdpMediaBuilder {
-        let mut attrs = vec![
-            Mid(dc.mid.clone()).into_attr(),
-            IceUfrag(self.ufrag.to_owned()).into_attr(),
-            IcePwd(self.pwd.to_owned()).into_attr(),
-        ];
-        if self.trickle {
-            attrs.push(IceOptions::trickle().into_attr());
-        }
-        attrs.push(Fingerprint::sha256(self.fingerprint).into_attr());
-        attrs.push(Setup(self.setup).into_attr());
+    pub fn datachannel(
+        &self,
+        dc: &NegotiatedDataChannel,
+        placement: BundleSection,
+    ) -> SdpMediaBuilder {
+        let mut attrs = vec![Mid(dc.mid.clone()).into_attr()];
+        self.add_transport(&mut attrs, placement);
         attrs.push(SctpPort(dc.local_sctp_port).into_attr());
         attrs.push(MaxMessageSize(crate::sctp::DEFAULT_MAX_MESSAGE_SIZE).into_attr());
-        if bundle_tag {
-            self.add_candidates(&mut attrs);
-        }
         let section = SdpMediaBuilder::new(
             SDPMediaType::Application,
-            9.into(),
+            placement.port().into(),
             SDPMediaProtocol::UdpDtlsSctp,
             "webrtc-datachannel".to_owned(),
         )
@@ -592,10 +692,14 @@ fn append_video_fec(
     }
 }
 
-fn active_section(media_type: SDPMediaType, first_payload_type: u8) -> SdpMediaBuilder {
+fn active_section(
+    media_type: SDPMediaType,
+    first_payload_type: u8,
+    placement: BundleSection,
+) -> SdpMediaBuilder {
     SdpMediaBuilder::new(
         media_type,
-        9.into(),
+        placement.port().into(),
         SDPMediaProtocol::Other("UDP/TLS/RTP/SAVPF".to_owned()),
         first_payload_type.to_string(),
     )

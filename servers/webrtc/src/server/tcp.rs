@@ -1,7 +1,7 @@
 //! RFC 4571 framing and the lifetime of one inbound ICE-TCP connection.
 use std::{future::pending, net::SocketAddr, time::Duration};
 
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use server_utils::tcp::TcpAcceptor;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -9,7 +9,8 @@ use tokio::{
     sync::mpsc,
     time,
 };
-use tokio_util::{bytes::Bytes, codec::Framed};
+use tokio_util::codec::FramedRead;
+use webrtc_transport::{TCP_QUEUE_CAP, TcpWrite, TcpWriter};
 use wire_codec::rfc4571::Rfc4571Framed;
 use yams_diagnostics::{Diagnostic, log_failure, reason};
 
@@ -17,7 +18,6 @@ use crate::{session::IncomingPacket, transport::TransportId};
 
 const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(5);
-const TCP_OUTBOUND_QUEUE_CAP: usize = 256;
 
 pub(super) enum TcpMuxEvent {
     Packet(IncomingPacket),
@@ -49,11 +49,10 @@ async fn drive_connection(
     mux_tx: mpsc::Sender<TcpMuxEvent>,
     write_timeout: Duration,
 ) {
-    let mut framed = Framed::new(
-        stream,
-        Rfc4571Framed::new(webrtc_formats::ICE_TCP_MAX_FRAME_LEN),
-    );
-    let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(TCP_OUTBOUND_QUEUE_CAP);
+    let codec = Rfc4571Framed::new(webrtc_formats::ICE_TCP_MAX_FRAME_LEN);
+    let mut framed = FramedRead::new(stream, codec);
+    let mut writer = TcpWriter::new(conn_id, codec, write_timeout);
+    let (out_tx, mut out_rx) = mpsc::channel::<TcpWrite>(TCP_QUEUE_CAP);
 
     // Enforce 5-second initial frame deadline to prevent unauthenticated slowloris sockets.
     let deadline = time::Instant::now() + TCP_FIRST_PACKET_TIMEOUT;
@@ -137,23 +136,14 @@ async fn drive_connection(
                 }
             }
             outbound = out_rx.recv() => {
-                let Some(bytes) = outbound else { break };
-                // A timed-out send can leave a partial RFC 4571 frame on the
-                // wire. Close this connection, never retry the frame.
-                let len = bytes.len();
-                match time::timeout(write_timeout, framed.send(bytes)).await {
-                    Ok(Ok(())) if !out_rx.is_closed() => {}
-                    Ok(Ok(())) => break,
-                    Ok(Err(error)) => {
-                        log_failure!(DEBUG, "webrtc.tcp.write", &error, error.diagnostic_or("webrtc.tcp"),
-                            "TCP frame write failed", connection_id = conn_id, bytes = len);
-                        break;
-                    }
-                    Err(error) => {
-                        log_failure!(DEBUG, "webrtc.tcp.write", &error, reason!("transport_write_timeout"),
-                            "TCP frame write timed out", connection_id = conn_id, bytes = len);
-                        break;
-                    }
+                let Some(write) = outbound else { break };
+                if let Err(error) = writer.write(framed.get_mut(), write, |_| {}).await {
+                    log_failure!(DEBUG, "webrtc.tcp.write", &error, error.diagnostic_or(error.reason()),
+                        "TCP frame write failed", connection_id = conn_id);
+                    break;
+                }
+                if out_rx.is_closed() {
+                    break;
                 }
             }
         }
@@ -170,6 +160,8 @@ async fn drive_connection(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio_util::bytes::Bytes;
+    use webrtc_transport::WriteQueue;
 
     #[tokio::test]
     async fn stalled_write_releases_socket_after_session_deletion() {
@@ -190,14 +182,20 @@ mod tests {
                 panic!("missing first frame")
             };
             let outbound = packet.tcp_tx.unwrap();
-            outbound
-                .send(Bytes::from_static(&[0xab; 100]))
-                .await
+            let mut queue = WriteQueue::default();
+            queue.select(Some(TransportId::Tcp(42)), 0);
+            queue
+                .send_tcp(42, &outbound, Bytes::from_static(&[0xab; 100]), true, None)
                 .unwrap();
             assert_eq!(peer.read_u16().await.unwrap(), 100);
             drop(outbound);
             assert!(matches!(rx.recv().await, Some(TcpMuxEvent::Closed(42))));
             task.await.unwrap();
+            assert!(matches!(
+                queue.flush_one().await,
+                Err(webrtc_transport::WriteError::Closed)
+            ));
+            assert!(queue.take_sent_rtp().is_none());
             let mut remainder = Vec::new();
             peer.read_to_end(&mut remainder).await.unwrap();
             assert!(remainder.len() < 100);

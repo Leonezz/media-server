@@ -238,7 +238,16 @@ mod tests {
 
     #[test]
     fn srt_url_parser_validates_and_redacts() {
-        assert_eq!(SrtTargetUrl::parse("srt://[::1]:9000").unwrap().host, "::1");
+        assert_eq!(
+            SrtTargetUrl::parse("srt://[::1]:9000").unwrap().host,
+            ::url::Host::<String>::Ipv6(std::net::Ipv6Addr::LOCALHOST)
+        );
+        let v6 = SrtTargetUrl::parse("srt://[::1]:9000?mode=listener").unwrap();
+        assert_eq!(
+            v6.host,
+            ::url::Host::<String>::Ipv6(std::net::Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(v6.mode, SrtMode::Listener);
         let u = SrtTargetUrl::parse(
             "srt://127.0.0.1:9000?mode=caller&streamid=#!::r=live/cam,m=publish&passphrase=TOP_SECRET_123&pbkeylen=32&latency=200",
         )

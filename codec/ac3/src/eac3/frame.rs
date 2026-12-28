@@ -144,13 +144,25 @@ impl Eac3Frame {
     /// Bound per-frame lookahead (in particular the CRC dither seed) to one
     /// syncframe. An incomplete or invalid envelope is re-read in its own
     /// scope so the original field and physical position carry the error.
-    pub(super) fn window(c: &impl ByteCursor) -> (usize, bool) {
-        let mut prefix = [0; 4];
+    /// In a bounded aggregate, leave the next primary and all its siblings
+    /// untouched if their duration would exceed the remaining block budget.
+    pub(super) fn window(
+        c: &impl ByteCursor,
+        remaining_blocks: Option<u8>,
+    ) -> Option<(usize, bool)> {
+        let mut prefix = [0; 6];
         let count = c.peek_up_to(&mut prefix);
-        match Header::read(&mut ByteReader::from_slice(&prefix[..count])) {
-            Ok(h) => (h.frame_size().min(c.remaining()), h.is_primary()),
-            Err(_) => (count, false),
+        let mut reader = ByteReader::from_slice(&prefix[..count]);
+        let Ok(header) = Header::read(&mut reader) else {
+            return Some((count.min(4), false));
+        };
+        if let Some(left) = remaining_blocks
+            && header.is_primary()
+            && (left == 0 || Self::prefix_blocks(&mut reader).is_ok_and(|blocks| blocks > left))
+        {
+            return None;
         }
+        Some((header.frame_size().min(c.remaining()), header.is_primary()))
     }
 
     /// Independent (including converted) substream zero.
@@ -256,6 +268,12 @@ impl Eac3Frame {
 }
 
 impl Eac3Frame {
+    fn prefix_blocks(reader: &mut impl ByteCursor) -> Result<u8, Ac3Error> {
+        reader.msb_prefix::<2, _, _, Ac3Error, _>(Self::F.bits, |b| {
+            Ok(EnhancedBitStreamInfo::coding(b)?.blocks())
+        })
+    }
+
     pub(super) fn prefix(input: &[u8]) -> Result<Option<(usize, bool)>, Ac3Error> {
         if input.len() < 6 {
             if let [hi, lo, ..] = input
@@ -267,9 +285,7 @@ impl Eac3Frame {
         }
         let mut reader = ByteReader::from_slice(input);
         let header = Header::read(&mut reader)?;
-        reader.msb_prefix::<2, _, _, Ac3Error, _>(Self::F.bits, |b| {
-            EnhancedBitStreamInfo::coding(b)
-        })?;
+        Self::prefix_blocks(&mut reader)?;
         Ok(Some((header.frame_size(), header.is_primary())))
     }
 }

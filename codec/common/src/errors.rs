@@ -64,7 +64,7 @@ pub enum CodecCommonError {
     #[error("invalid Layer III audio frame")]
     Mp3Frame,
     #[context(from = codec_ac3::Ac3Error, diagnostic)]
-    #[error("invalid AC-3 sync frame")]
+    #[error("invalid AC-3 or Enhanced AC-3 access unit")]
     Ac3Frame,
     #[error("{0:?} has no supported in-band audio configuration")]
     UnsupportedInbandAudio(crate::audio::AudioCodecCommon),

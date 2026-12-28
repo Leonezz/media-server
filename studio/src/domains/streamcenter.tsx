@@ -319,7 +319,7 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
       <div className="rounded-lg bg-zinc-950/90 border border-zinc-800/90 overflow-hidden">
         <div className="px-3 py-2 border-b border-zinc-800/80 flex items-center justify-between">
           <span className="font-semibold text-zinc-200">
-            下游订阅 · 拉流 {players} · CMAF 窗口 {windows}
+            下游订阅 · 拉流 {players} · 分片窗口 {windows}
           </span>
           <span className="text-[11px] text-zinc-500 mono-num">
             推流端: {s.topology.publisher.protocol.toUpperCase()}{' '}
@@ -343,7 +343,7 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
                       protocolBadgeStyle(sub.protocol),
                     )}
                   >
-                    {isPackager(sub) ? 'CMAF 窗口' : sub.protocol}
+                    {isPackager(sub) ? '分片窗口' : sub.protocol}
                   </span>
                   <span className="text-sky-400">#{shortId(sub.session_id ?? sub.subscribe_id)}</span>
                   <span className="text-zinc-500 truncate">{sub.peer_addr ?? ''}</span>

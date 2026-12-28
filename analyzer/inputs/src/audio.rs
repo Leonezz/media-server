@@ -23,7 +23,8 @@ use wire_codec::{SyntaxTree, WireDecode, WireFrame, WireInspect, WireInspectWith
 
 mod demuxed;
 pub(crate) mod eac3;
-pub(crate) mod elementary;
+mod elementary;
+pub(crate) use elementary::{FrameError, FrameInfo, Framing, ParsedFrame};
 pub(crate) mod recorded;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
 
@@ -52,7 +53,7 @@ pub fn effective_audio_config(
         return Some(config);
     }
     if let Some(run) = containers.elementary.at(id) {
-        return run.info.config.media();
+        return Some(&run.info.config);
     }
     if let Some(packet) = containers.pcap.audio(id) {
         return Some(&packet.info.config);
@@ -253,76 +254,6 @@ const SYNCFRAME: Syntax = Syntax {
     }),
     trace: trace::<Ac3Frame>,
 };
-
-/// The checked frame supplies its own clock. Do not infer it from the
-/// transport timescale or from a declaration on a different track.
-#[derive(Debug, Clone)]
-pub(crate) struct FrameInfo<C = AudioConfig> {
-    pub config: C,
-    pub rate: u32,
-    pub samples: u32,
-    pub channels: u8,
-    pub bitrate: u32,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum FrameError {
-    #[error("Invalid audio specific configuration")]
-    Aac(#[from] codec_aac::errors::AACCodecError),
-    #[error("Invalid Opus record")]
-    Opus(#[from] codec_opus::errors::OpusCodecError),
-    #[error("Invalid Layer III frame")]
-    Mp3(#[from] codec_mp3::Mp3Error),
-    #[error("Invalid AC-3 or E-AC-3 access unit")]
-    Ac3(#[from] codec_ac3::Ac3Error),
-}
-
-impl FrameError {
-    /// Recoverable failures stay with their indexed record. Only include
-    /// fields explicitly selected by the codec, never the raw error text.
-    pub(crate) fn report(&self) -> yams_diagnostics::DiagnosticReport {
-        use yams_diagnostics::{Diagnostic, DiagnosticReport};
-        DiagnosticReport::capture(self).with_fallback(self.diagnostic_or("audio.frame"))
-    }
-}
-
-impl yams_diagnostics::Diagnostic for FrameError {
-    fn diagnostic(&self) -> Option<yams_diagnostics::Reason> {
-        match self {
-            Self::Aac(error) => error.diagnostic(),
-            Self::Opus(error) => error.diagnostic(),
-            Self::Mp3(error) => error.diagnostic(),
-            Self::Ac3(error) => error.diagnostic(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Framing {
-    pub length: fn(&[u8]) -> Result<Option<usize>, FrameError>,
-    pub parse: fn(Bytes) -> Result<ParsedFrame, FrameError>,
-    pub views: &'static [ViewDescriptor],
-}
-
-/// The header can still locate the next access unit after a checksum failure.
-/// Only a verified frame can establish decoder state.
-pub(crate) struct ParsedFrame<C = AudioConfig> {
-    pub info: FrameInfo<C>,
-    pub checksum: Result<(), FrameError>,
-}
-
-impl<C> ParsedFrame<C> {
-    pub fn verified(self) -> Result<FrameInfo<C>, FrameError> {
-        self.checksum?;
-        Ok(self.info)
-    }
-}
-
-impl Framing {
-    pub fn read(&self, bytes: Bytes) -> Result<FrameInfo, FrameError> {
-        (self.parse)(bytes)?.verified()
-    }
-}
 
 /// A declaration can supply the number of independent coded streams and
 /// an output width different from the channel flag of any single frame.
@@ -609,7 +540,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         mp4_config: None,
         flv: None,
         install: fixed,
-        demuxed: Some(demuxed::fixed),
+        demuxed: Some(demuxed::inband),
         limit: |_| None,
         framing: Some(Framing {
             length: |bytes| Ok(Mp3Frame::peek_frame_len(bytes)?),
@@ -643,7 +574,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         mp4_config: Some(&DAC3),
         flv: None,
         install: fixed,
-        demuxed: Some(demuxed::fixed),
+        demuxed: Some(demuxed::inband),
         limit: |_| None,
         framing: Some(Framing {
             length: |bytes| Ok(Ac3Frame::peek_frame_len(bytes)?),

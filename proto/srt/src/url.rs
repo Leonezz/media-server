@@ -3,7 +3,7 @@
 use std::{collections::HashSet, fmt, time::Duration};
 
 use srt_formats::KmKeyLen;
-use url::Url;
+use url::{Host, Url};
 
 use crate::{
     crypto::Passphrase,
@@ -23,7 +23,7 @@ pub enum SrtMode {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct SrtTargetUrl {
-    pub host: String,
+    pub host: Host,
     pub port: u16,
     pub mode: SrtMode,
     pub stream_id: Option<String>,
@@ -94,13 +94,10 @@ impl SrtTargetUrl {
         if url.scheme() != "srt" {
             return Err(SrtProtoError::InvalidUrl("scheme must be srt://"));
         }
-        let host = match url
+        let host = url
             .host()
             .ok_or(SrtProtoError::InvalidUrl("missing host"))?
-        {
-            url::Host::Ipv6(address) => address.to_string(),
-            other => other.to_string(),
-        };
+            .to_owned();
         let port = url
             .port()
             .ok_or(SrtProtoError::InvalidUrl("missing port"))?;

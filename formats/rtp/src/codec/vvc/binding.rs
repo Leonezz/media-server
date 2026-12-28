@@ -344,6 +344,15 @@ impl RtpVvcSequencer {
 }
 
 impl RtpBufferedSequencer for RtpVvcSequencer {
+    fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        // Follow padding both within an AU and across its marker. Never
+        // mask an unaccounted prefix that could have changed the active APS.
+        if self.next_packet == Some((ssrc, sequence)) {
+            self.next_packet = Some((ssrc, sequence.wrapping_add(1)));
+            self.receiver.account_non_media(ssrc, sequence);
+        }
+    }
+
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> RtpResult<()> {
         let ssrc = packet.header.ssrc;
         let received = packet.header.sequence_number;

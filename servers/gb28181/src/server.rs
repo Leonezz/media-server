@@ -635,8 +635,7 @@ impl SipRuntime {
         let mut engine_cfg = Gb28181ServerEngineConfig::new(
             self.cfg.server_id.clone(),
             self.cfg.domain.clone(),
-            media_ip.to_string(),
-            self.bound_addr.port(),
+            SocketAddr::new(media_ip, self.bound_addr.port()),
         );
         engine_cfg.realm = self.cfg.realm.clone();
         engine_cfg.shared_password = self.cfg.shared_password.clone();
@@ -989,15 +988,14 @@ impl SipRuntime {
                     remote_sdp,
                     ..
                 } => {
-                    if let Ok(remote_ip) = remote_sdp.connection_ip.parse::<IpAddr>()
-                        && let Ok(expected_ssrc) = ssrc.parse::<u32>()
+                    if let Ok(expected_ssrc) = ssrc.parse::<u32>()
                         && let Some(entry) = media_tasks.get(&call_id)
                     {
                         establish_media(
                             &entry.established_tx,
                             entry.session.as_ref(),
                             MediaEstablished {
-                                remote_ip,
+                                remote_ip: remote_sdp.connection_ip,
                                 remote_port: remote_sdp.media_port,
                                 expected_ssrc,
                             },
@@ -1244,8 +1242,7 @@ impl SipRuntime {
             Instant::now(),
             device_id,
             channel_id,
-            &media_ip.to_string(),
-            media_port,
+            SocketAddr::new(media_ip, media_port),
             media_transport,
         )?;
         let mut pub_req = PublishRequest::new(PublishProtocol::Gb28181, stream_id.clone());

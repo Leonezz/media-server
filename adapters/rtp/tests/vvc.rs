@@ -79,7 +79,13 @@ fn packetize(tx: &mut RtpEgressTrackEngine, au: &VvcAccessUnit, pts: u64) -> Vec
         Err(RtpAdapterError::BatchTooSmall(_))
     ));
     while tx.has_pending() {
-        packets.extend(tx.take_batch(2, 2 * MTU).unwrap());
+        let batch = tx.take_batch(2, 2 * MTU).unwrap();
+        assert_eq!(batch.clock.is_some(), packets.is_empty());
+        if let Some(clock) = batch.clock {
+            assert_eq!(clock.pts_ns, pts);
+            assert_eq!(clock.rtp_timestamp, batch.packets[0].header.timestamp);
+        }
+        packets.extend(batch.packets);
     }
     packets
 }
@@ -93,11 +99,11 @@ fn payload(packet: &RtpTrivialPacket) -> VvcRtpPayload {
 #[test]
 fn h266_track_requires_dynamic_pt_and_uses_only_its_own_in_order_fmtp() {
     for (pt, clock) in [(35, 90_000), (95, 90_000), (128, 90_000), (96, 48_000)] {
-        assert!(RtpTrackSpec::negotiated(RtpVideoCodec::H266, pt, clock, None).is_err());
+        assert!(RtpTrackSpec::negotiated(RtpVideoCodec::H266, pt, clock, None, None).is_err());
     }
     let unsupported = "sprop-max-don-diff=1;sprop-depack-buf-bytes=512";
-    let err =
-        RtpTrackSpec::negotiated(RtpVideoCodec::H266, 96, 90_000, Some(unsupported)).unwrap_err();
+    let err = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 96, 90_000, None, Some(unsupported))
+        .unwrap_err();
     assert!(matches!(
         find_source::<RtpError>(&err),
         Some(RtpError::VvcInterleavingUnsupported)
@@ -198,6 +204,7 @@ fn a_lower_sdp_level_limits_both_configuration_updates_and_received_pictures() {
         RtpVideoCodec::H266,
         117,
         90_000,
+        None,
         Some(&restriction.to_string()),
     )
     .unwrap();
@@ -215,7 +222,7 @@ fn a_lower_sdp_level_limits_both_configuration_updates_and_received_pictures() {
     ));
     assert!(!tx.has_pending());
     let mut rx = receiver(&restricted);
-    let default = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None).unwrap();
+    let default = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, None).unwrap();
     let mut sender = default.packetizer(7, MTU).unwrap();
     let mut failures = Vec::new();
     for packet in packetize(&mut sender, key, 0) {
@@ -232,7 +239,7 @@ fn a_lower_sdp_level_limits_both_configuration_updates_and_received_pictures() {
 #[test]
 fn three_vtm_aus_preserve_pts_and_nals_across_fragmentation_reordering_and_wrap() {
     let pictures = pictures();
-    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None).unwrap();
+    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, None).unwrap();
     let mut tx = spec.packetizer(7, MTU).unwrap();
     let mut rx = receiver(&spec);
     let now = Instant::now();
@@ -332,7 +339,7 @@ fn three_vtm_aus_preserve_pts_and_nals_across_fragmentation_reordering_and_wrap(
 #[test]
 fn losing_a_middle_vcl_fragment_commits_neither_config_nor_clock_and_next_idr_recovers() {
     let key = &pictures()[0];
-    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None).unwrap();
+    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, None).unwrap();
     let mut tx = spec.packetizer(7, MTU).unwrap();
     let mut damaged = packetize(&mut tx, key, 0);
     let lost = damaged.iter().position(|packet| matches!(
@@ -403,7 +410,7 @@ fn losing_an_aps_prefix_after_a_marker_requires_a_self_contained_idr() {
     assert!(changed.config().aps().contains(&replacement));
     assert_ne!(changed.config(), pictures[0].config());
 
-    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None).unwrap();
+    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, None).unwrap();
     let ap = |seq, timestamp, marker, nals: &[VvcNalUnit]| {
         let header = RtpHeaderBuilder::new(spec.map.payload_type.try_into().unwrap())
             .ssrc(7)
@@ -495,13 +502,13 @@ fn suffix_aps_is_inherited_only_after_the_whole_picture_has_been_handed_off() {
     .unwrap();
     assert!(!first.config().aps().contains(&suffix));
     assert!(second.config().aps().contains(&suffix));
-    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None).unwrap();
+    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, None).unwrap();
     for partial in [false, true] {
         let mut tx = spec.packetizer(7, MTU).unwrap();
         let mut next = tx.alloc_sequence().wrapping_add(1);
         tx.begin_frame(picture(&first, 0)).unwrap();
         if partial {
-            let packet = tx.take_batch(1, MTU).unwrap().remove(0);
+            let packet = tx.take_batch(1, MTU).unwrap().packets.remove(0);
             assert_eq!(packet.header.sequence_number, next);
             assert!(!packet.header.marker);
             next = next.wrapping_add(1);
@@ -542,7 +549,7 @@ fn suffix_aps_is_inherited_only_after_the_whole_picture_has_been_handed_off() {
 #[test]
 fn a_new_ssrc_cannot_reuse_parameter_sets_from_the_previous_source() {
     let pictures = pictures();
-    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None).unwrap();
+    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, None).unwrap();
     let mut rx = receiver(&spec);
     let now = Instant::now();
     let sender = VvcPacketizer::try_new(VvcDonMode::InOrder).unwrap();

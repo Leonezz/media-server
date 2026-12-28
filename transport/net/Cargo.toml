@@ -8,6 +8,7 @@ authors.workspace = true
 
 [features]
 test-support = []
+tls-test-support = ["dep:p256", "dep:rcgen"]
 media-lineage = ["dep:media-core"]
 mpegts-lineage = ["media-lineage", "dep:mpegts-formats"]
 dtls = ["dep:dimpl", "dep:p256", "dep:rcgen"]

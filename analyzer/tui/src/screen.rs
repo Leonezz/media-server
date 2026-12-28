@@ -401,7 +401,7 @@ fn overview(frame: &mut Frame<'_>, area: Rect, tab: &SessionState, focused: bool
     let inner = panel(
         frame,
         area,
-        &format!("{} · {:?}", summary.format.short_label(), data.source),
+        &format!("{} · {:?}", summary.source_label(), data.source),
         focused,
     );
     if inner.is_empty() {

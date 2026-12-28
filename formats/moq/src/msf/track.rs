@@ -92,11 +92,59 @@ pub struct MsfBuffers {
     pub max: Option<u64>,
 }
 
+/// MSF draft-02 §§5.2.12–13 define integer render and alternate group IDs.
+/// Use the exact interoperable JSON integer interval (RFC 8259 §6) shared
+/// with the Studio receiver. Each group kind has its own namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct MsfGroupId(i64);
+
+impl MsfGroupId {
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl From<i32> for MsfGroupId {
+    fn from(value: i32) -> Self {
+        Self(i64::from(value))
+    }
+}
+
+impl From<u32> for MsfGroupId {
+    fn from(value: u32) -> Self {
+        Self(i64::from(value))
+    }
+}
+
+impl TryFrom<i64> for MsfGroupId {
+    type Error = MoqFormatError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        const MAX_SAFE_INTEGER: i64 = (1_i64 << f64::MANTISSA_DIGITS) - 1;
+        if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value) {
+            return Err(invalid("MSF group ID exceeds the JSON safe integer range"));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl<'de> Deserialize<'de> for MsfGroupId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // As in Number.isSafeInteger, accept equivalent JSON spellings 1, 1.0 and 1e0.
+        let number = f64::deserialize(deserializer)?;
+        if number.fract() != 0.0 {
+            return Err(serde::de::Error::custom("non-integer MSF group ID"));
+        }
+        Self::try_from(number as i64).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MsfDependency {
     Track(String),
-    RenderGroup(u32),
+    RenderGroup(MsfGroupId),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, WireSchema)]
@@ -375,7 +423,7 @@ macro_rules! track_fields {
     };
 }
 
-use document::{accessibility, auth_info, buffers, template};
+use document::{accessibility, auth_info, buffers, group_id, template};
 
 track_fields! {
     /// Function of the track within the presentation.
@@ -391,9 +439,9 @@ track_fields! {
     /// Human-readable label for the track.
     label: String => "label", "5.2.11", private;
     /// Identifier shared by tracks intended to be rendered together.
-    render_group: u32 => "renderGroup", "5.2.12", uint;
+    render_group: MsfGroupId => "renderGroup", "5.2.12", group_id;
     /// Identifier shared by alternate renditions with matching media timelines.
-    alt_group: u32 => "altGroup", "5.2.13", uint;
+    alt_group: MsfGroupId => "altGroup", "5.2.13", group_id;
     /// Identifier of the initialization source in the catalog's initDataList.
     init_ref: String => "initRef", "5.2.14", private;
     /// Fixed-interval mapping between media time, MOQT locations and wallclock time.
@@ -510,6 +558,9 @@ impl MsfTrack {
             &self.name,
             &TrackNamespace(Vec::new()),
         )?;
+        if matches!(&self.packaging, MsfPackaging::Custom(name) if name == "cmaf") {
+            return Err(invalid("CMAF uses a different catalog profile"));
+        }
         self.stream_mapping()?;
         if (self.packaging == MsfPackaging::EventTimeline) != self.event_type.is_some() {
             return Err(invalid(

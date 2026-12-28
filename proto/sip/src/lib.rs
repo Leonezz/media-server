@@ -37,26 +37,17 @@ pub fn is_unicast_media_ip(ip: std::net::IpAddr) -> bool {
         && !matches!(ip, std::net::IpAddr::V4(ip) if ip.is_broadcast())
 }
 
-/// URI host and Via sent-by use a bracketed IPv6 literal. SDP carries the bare address.
-fn sip_host(host: &str) -> std::borrow::Cow<'_, str> {
-    if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]").into()
-    } else {
-        host.into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
-        net::SocketAddr,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
         sync::Arc,
         time::{Duration, Instant},
     };
 
     use sip_formats::{
         GbDeviceId, GbMediaTransport, GbPtzAction, GbPtzCommand, SipAuthHeader, SipMessage,
-        SipMethod,
+        SipMethod, SipStartLine,
     };
 
     use super::*;
@@ -98,13 +89,22 @@ mod tests {
 
     #[test]
     fn register_digest_md5_and_sha256_catalog_ptz_invite_bye() {
-        for alg in [DigestAlgorithm::Md5, DigestAlgorithm::Sha256] {
+        let loopbacks = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        for (alg, ip) in [DigestAlgorithm::Md5, DigestAlgorithm::Sha256]
+            .into_iter()
+            .flat_map(|alg| loopbacks.map(|ip| (alg, ip)))
+        {
             let now = Instant::now();
+            let server = SocketAddr::new(ip, 5060);
+            let peer = SocketAddr::new(ip, 5061);
+            let media = SocketAddr::new(ip, 30_000);
             let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
             let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
             let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
-            let mut srv_cfg =
-                Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", "127.0.0.1", 5060);
+            let mut srv_cfg = Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", server);
             srv_cfg.shared_password = Some("secret123".to_owned());
             srv_cfg.digest_algorithm = alg;
             let mut srv = Gb28181ServerEngine::new(srv_cfg);
@@ -114,20 +114,26 @@ mod tests {
                 password: "secret123".to_owned(),
                 server_id: srv_id,
                 server_domain: "3402000000".to_owned(),
-                expected_media_ip: "127.0.0.1".parse().unwrap(),
-                local_host: "127.0.0.1".to_owned(),
-                local_port: 5061,
+                expected_media_ip: media.ip(),
+                local_addr: peer,
                 transport: "UDP".to_owned(),
                 expires_secs: 3600,
                 keepalive_interval: Duration::from_secs(30),
                 manufacturer: "YAMS".to_owned(),
                 model: "Cam".to_owned(),
             });
-            let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
-
             // REGISTER -> 401 -> REGISTER(Digest) -> 200 OK
             let mut r1 = dev.build_register(None, None).unwrap();
             add_quoted_to_extension(&mut r1);
+            let assert_sender = |msg: &SipMessage, endpoint: SocketAddr| {
+                let via = msg.via().unwrap();
+                assert_eq!(via.host, endpoint.ip().to_string());
+                assert_eq!(via.port, Some(endpoint.port()));
+                let uri = msg.contact().unwrap().unwrap().uri;
+                assert_eq!(uri.host, via.host);
+                assert_eq!(uri.port, via.port);
+            };
+            assert_sender(&r1, peer);
             let ev1 = srv
                 .handle_message(now, std::time::UNIX_EPOCH, peer, "UDP", r1)
                 .unwrap();
@@ -180,19 +186,20 @@ mod tests {
 
             // INVITE -> 200 OK -> ACK -> StartMedia -> BYE
             let (dlg, inv) = srv
-                .start_live_invite(
-                    now,
-                    &dev_id,
-                    &ch_id,
-                    "127.0.0.1",
-                    30_000,
-                    GbMediaTransport::TcpPassive,
-                )
+                .start_live_invite(now, &dev_id, &ch_id, media, GbMediaTransport::TcpPassive)
                 .map(|(dlg, mut invite)| {
                     add_quoted_to_extension(&mut invite.message);
                     (dlg, invite)
                 })
                 .unwrap();
+            assert_sender(&inv.message, server);
+            let SipStartLine::Request { uri, .. } = &inv.message.start_line else {
+                panic!("expected INVITE request");
+            };
+            assert_eq!(
+                uri.try_to_wire_string().unwrap(),
+                format!("sip:{ch_id}@{peer}")
+            );
             let dev_inv = dev.handle_message(now, inv.message).unwrap();
             let inv_ok = match &dev_inv[0] {
                 Gb28181DeviceEvent::Send(m) => {
@@ -242,7 +249,9 @@ mod tests {
             assert!(!dev.awaiting_invite_ack());
             dev.expire_unconfirmed_invite(now);
             assert!(dev.handle_message(now, ack).unwrap().is_empty());
-            assert!(matches!(media_ev[0], Gb28181DeviceEvent::StartMedia(_)));
+            assert!(
+                matches!(&media_ev[0], Gb28181DeviceEvent::StartMedia(m) if m.remote_addr == media)
+            );
 
             let bye = srv.stop_live_bye(&dlg.call_id).unwrap();
             let bye_ev = dev.handle_message(now, bye.message).unwrap();
@@ -403,8 +412,11 @@ mod tests {
         let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
         let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
         let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
-        let mut srv_cfg =
-            Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", "127.0.0.1", 5060);
+        let mut srv_cfg = Gb28181ServerEngineConfig::new(
+            srv_id.clone(),
+            "3402000000",
+            "127.0.0.1:5060".parse().unwrap(),
+        );
         srv_cfg.invite_timeout = Duration::from_secs(5);
         let mut srv = Gb28181ServerEngine::new(srv_cfg);
         let mut dev = Gb28181DeviceEngine::new(Gb28181DeviceConfig {
@@ -414,8 +426,7 @@ mod tests {
             server_id: srv_id,
             server_domain: "3402000000".to_owned(),
             expected_media_ip: "127.0.0.1".parse().unwrap(),
-            local_host: "127.0.0.1".to_owned(),
-            local_port: 5061,
+            local_addr: "127.0.0.1:5061".parse().unwrap(),
             transport: "UDP".to_owned(),
             expires_secs: 3600,
             keepalive_interval: Duration::from_secs(30),
@@ -471,8 +482,7 @@ mod tests {
                 now,
                 &dev_id,
                 &ch_id,
-                "127.0.0.1",
-                9,
+                "127.0.0.1:9".parse().unwrap(),
                 GbMediaTransport::TcpActive,
             )
             .unwrap();
@@ -552,8 +562,11 @@ mod tests {
         let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
         let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
         let ch_id = GbDeviceId::try_new("34020000001320000001").unwrap();
-        let mut srv_cfg =
-            Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", "127.0.0.1", 5060);
+        let mut srv_cfg = Gb28181ServerEngineConfig::new(
+            srv_id.clone(),
+            "3402000000",
+            "127.0.0.1:5060".parse().unwrap(),
+        );
         srv_cfg.invite_timeout = Duration::from_secs(5);
         let srv = Gb28181ServerEngine::new(srv_cfg);
         let dev = Gb28181DeviceEngine::new(Gb28181DeviceConfig {
@@ -563,8 +576,7 @@ mod tests {
             server_id: srv_id,
             server_domain: "3402000000".to_owned(),
             expected_media_ip: "127.0.0.1".parse().unwrap(),
-            local_host: "127.0.0.1".to_owned(),
-            local_port: 5061,
+            local_addr: "127.0.0.1:5061".parse().unwrap(),
             transport: transport.to_owned(),
             expires_secs: 3600,
             keepalive_interval: Duration::from_secs(30),
@@ -623,8 +635,7 @@ mod tests {
                     self.now,
                     &self.id,
                     &self.channel,
-                    "127.0.0.1",
-                    30000,
+                    "127.0.0.1:30000".parse().unwrap(),
                     GbMediaTransport::Udp,
                 )
                 .unwrap();
@@ -772,8 +783,7 @@ mod tests {
                 pair.now,
                 &pair.id,
                 &pair.channel,
-                "127.0.0.1",
-                30000,
+                "127.0.0.1:30000".parse().unwrap(),
                 GbMediaTransport::Udp,
             )
             .unwrap();
@@ -871,7 +881,6 @@ mod tests {
         let bye = pair
             .dev
             .build_bye(pair.now, "127.0.0.1:5060".parse().unwrap())
-            .unwrap()
             .unwrap();
         assert!(matches!(
             pair.receive(peer, bye).last(),
@@ -953,8 +962,7 @@ mod tests {
                 now,
                 &dev_id,
                 &ch_id,
-                "127.0.0.1",
-                9000,
+                "127.0.0.1:9000".parse().unwrap(),
                 GbMediaTransport::Udp,
             )
             .unwrap();
@@ -973,8 +981,7 @@ mod tests {
                 now,
                 &dev_id,
                 &ch_id,
-                "127.0.0.1",
-                9000,
+                "127.0.0.1:9000".parse().unwrap(),
                 GbMediaTransport::Udp,
             )
             .unwrap();
@@ -1000,8 +1007,7 @@ mod tests {
                 server_id: srv_id.clone(),
                 server_domain: "3402000000".to_owned(),
                 expected_media_ip: "127.0.0.1".parse().unwrap(),
-                local_host: "127.0.0.1".to_owned(),
-                local_port: 5061,
+                local_addr: "127.0.0.1:5061".parse().unwrap(),
                 transport: "UDP".to_owned(),
                 expires_secs: 3600,
                 keepalive_interval: Duration::from_secs(30),
@@ -1213,8 +1219,7 @@ mod tests {
             server_id: srv_id,
             server_domain: "3402000000".to_owned(),
             expected_media_ip: "127.0.0.1".parse().unwrap(),
-            local_host: "127.0.0.1".to_owned(),
-            local_port: 5061,
+            local_addr: "127.0.0.1:5061".parse().unwrap(),
             transport: "UDP".to_owned(),
             expires_secs: 3600,
             keepalive_interval: Duration::from_secs(30),
@@ -1255,8 +1260,7 @@ mod tests {
             server_id: srv_id.clone(),
             server_domain: "3402000000".to_owned(),
             expected_media_ip: "127.0.0.1".parse().unwrap(),
-            local_host: "127.0.0.1".to_owned(),
-            local_port: 5061,
+            local_addr: "127.0.0.1:5061".parse().unwrap(),
             transport: "UDP".to_owned(),
             expires_secs: 3600,
             keepalive_interval: Duration::from_secs(30),
@@ -1335,7 +1339,7 @@ mod tests {
         use sip_formats::{Gb28181Sdp, SipStartLine, SipUri};
         let sdp = Gb28181Sdp::new_live(
             ch_id.as_str(),
-            "127.0.0.1",
+            "127.0.0.1".parse().unwrap(),
             30_000,
             GbMediaTransport::Udp,
             "0000000001",
@@ -1409,8 +1413,11 @@ mod tests {
         let srv_id = GbDeviceId::try_new("34020000002000000001").unwrap();
         let dev_id = GbDeviceId::try_new("34020000001180000001").unwrap();
         let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
-        let mut cfg =
-            Gb28181ServerEngineConfig::new(srv_id.clone(), "3402000000", "127.0.0.1", 5060);
+        let mut cfg = Gb28181ServerEngineConfig::new(
+            srv_id.clone(),
+            "3402000000",
+            "127.0.0.1:5060".parse().unwrap(),
+        );
         cfg.shared_password = None;
         cfg.gb35114_verifier = Some(Arc::new(TestGb35114Verifier));
         let mut srv = Gb28181ServerEngine::new(cfg);

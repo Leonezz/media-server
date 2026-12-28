@@ -231,7 +231,7 @@ export async function startPersistentSession(
   // dash.js attaches its own <video> error listener before opening MediaSource,
   // retries recoverable MEDIA_ERR_DECODE resets, and forwards terminal MediaErrors
   // through MediaPlayer.events.ERROR -> classifyDashError.
-  if (protocol !== 'dash') {
+  if (protocol !== 'dash' && protocol !== 'dash-isoff') {
     video.addEventListener('error', () => fail(new MediaFailure('decode', { cause: video.error })), { signal });
   }
   video.addEventListener('ended', () => {

@@ -17,19 +17,56 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 BIN = (Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug").resolve()
 HTTP = build_opener(ProxyHandler({}))
-FFMPEG = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
+FFMPEG = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
 ENV = {k: v for k, v in os.environ.items()
        if not k.startswith("YAM_") and k.lower() not in ("http_proxy", "ffreport")}
 ENV.update(YAM_ACCESS_MODE="local-development", YAM_RTSP_ENABLE="false",
            YAM_RTMP_ADDRESS="127.0.0.1", YAM_HTTP_ADDRESS="127.0.0.1")
 
 
+# Run in a detached helper so that Ctrl+C can never reach the test runner's
+# console. Windows cannot target Ctrl+C by process group, and Ctrl+Break
+# would not exercise the agent's and scheduler's graceful Ctrl+C handlers.
+WINDOWS_INTERRUPT = """
+import ctypes
+from ctypes import wintypes
+import os
+import signal
+import sys
+
+pid = int(sys.argv[1])
+api = ctypes.WinDLL("kernel32", use_last_error=True)
+if not api.AttachConsole(pid) or not api.SetConsoleCtrlHandler(None, True):
+    raise ctypes.WinError(ctypes.get_last_error())
+members = (wintypes.DWORD * 2)()
+if api.GetConsoleProcessList(members, len(members)) != len(members) or set(members) != {pid, os.getpid()}:
+    raise RuntimeError("refusing to interrupt a shared console")
+if not api.GenerateConsoleCtrlEvent(signal.CTRL_C_EVENT, 0):
+    raise ctypes.WinError(ctypes.get_last_error())
+"""
+
+
 def stop(proc):
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGINT)
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
+    if proc.poll() is not None:
+        return
+    try:
+        if proc.stdin is not None:
+            # FFmpeg can be a launcher with a second console process. Ask
+            # the encoder to finish through its own command pipe instead.
+            proc.communicate(input=b"q\n", timeout=8)
+            return
+        if os.name == "nt":
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", WINDOWS_INTERRUPT, str(proc.pid)],
+                creationflags=subprocess.DETACHED_PROCESS, stdin=subprocess.DEVNULL, timeout=5,
+            )
+            if proc.poll() is None:
+                result.check_returncode()
+        else:
+            proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=8)
+    finally:
+        if proc.poll() is None:
             proc.kill()
             proc.wait()
 
@@ -37,14 +74,31 @@ def stop(proc):
 def exercise(root, stack):
     logs = {}
 
-    def launch(name, command):
+    def launch(name, command, *, publisher=False):
         directory = root / name
         directory.mkdir()
         log = directory / "output.log"
+        options = {"stdin": subprocess.DEVNULL}
+        if publisher:
+            options["stdin"] = subprocess.PIPE
+        elif os.name == "nt":
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
+            options.update(creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup)
         with log.open("wb") as output:
             proc = subprocess.Popen(command, cwd=directory, env=ENV, stdout=output,
-                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        stack.callback(stop, proc)
+                                    stderr=subprocess.STDOUT, **options)
+
+        def cleanup(_kind, failure, _traceback):
+            try:
+                stop(proc)
+            except Exception as error:
+                if failure is None:
+                    raise
+                print(f"{name} cleanup failed: {error}", file=sys.stderr)
+
+        stack.push(cleanup)
         logs[proc] = log
         return proc
 
@@ -106,11 +160,11 @@ def exercise(root, stack):
 
     def push(name, destination):
         return launch(name, FFMPEG + [
-            "-re", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=12",
+            "-stdin", "-re", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=12",
             "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "12",
             "-c:a", "aac", "-f", "flv", destination,
-        ])
+        ], publisher=True)
 
     wait_for("both agents registered", lambda: len(registered()) == 2)
     assert {n["protocols"]["rtmp"]["port"]: n["protocols"]["http"]["port"]
@@ -147,9 +201,12 @@ def exercise(root, stack):
     logs.pop(reporter)
     stop(reporter)
     assert reporter.returncode == 0
-    wait_for("agent withdrawal", lambda: len(registered()) == 1 and not streams())
+    # The unavailable report must commit before graceful agent exit.
+    # Waiting for expiry here would also accept a lost final report.
+    remaining, = registered()
+    assert remaining["instance_id"] != row["instance_id"] and not streams()
     decoded = subprocess.run(FFMPEG + [
-        "-i", url, "-map", "0:v:0", "-map", "0:a:0", "-t", "1", "-threads", "1",
+        "-nostdin", "-i", url, "-map", "0:v:0", "-map", "0:a:0", "-t", "1", "-threads", "1",
         "-f", "framemd5", "-",
     ], env=ENV, cwd=root, stdout=subprocess.PIPE, text=True, timeout=20, check=True)
     frames = re.findall(r"^([01]),", decoded.stdout, re.MULTILINE)

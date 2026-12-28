@@ -2,6 +2,43 @@
 use super::*;
 use rust_i18n::t;
 
+fn display_only(
+    image: std::sync::Arc<gpui::RenderImage>,
+    message: Cow<'static, str>,
+    actions: Option<gpui::Div>,
+) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(StatusBadge::new(t!("preview_display_only")).config())
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(colors::text_secondary())
+                        .child(message),
+                )
+                .children(actions),
+        )
+        .child(
+            div().w_full().flex_1().min_h_0().relative().child(
+                gpui::img(image)
+                    .size_full()
+                    .absolute()
+                    .object_fit(gpui::ObjectFit::Contain),
+            ),
+        )
+        .into_any_element()
+}
+
 pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
     let store = services.engine.read(cx);
     match store.active_decode_state() {
@@ -11,43 +48,16 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
         }) => {
             let tab = store.active_tab();
             if let Some(image) = store.active_render_image() {
-                return div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(StatusBadge::new(t!("preview_display_only")).config())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(colors::text_secondary())
-                                    .child(t!(
-                                        "preview_analysis_unavailable",
-                                        reason = missing_prereq.to_string()
-                                    )),
-                            )
-                            .when_some(tab.selection.selected_frame, |el, frame| {
-                                el.child(crate::widgets::evidence::frame_actions(
-                                    services, tab, frame,
-                                ))
-                            }),
-                    )
-                    .child(
-                        div().w_full().flex_1().min_h_0().relative().child(
-                            gpui::img(image)
-                                .size_full()
-                                .absolute()
-                                .object_fit(gpui::ObjectFit::Contain),
-                        ),
-                    )
-                    .into_any_element();
+                return display_only(
+                    image,
+                    t!(
+                        "preview_analysis_unavailable",
+                        reason = missing_prereq.to_string()
+                    ),
+                    tab.selection
+                        .selected_frame
+                        .map(|frame| crate::widgets::evidence::frame_actions(services, tab, frame)),
+                );
             }
             let capability = tab
                 .selection
@@ -175,11 +185,16 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
         }
         Some(DecodeState::Ready(frame)) => paired::render(services, frame, cx)
             .unwrap_or_else(|| render_image_frame(services, cx).into_any_element()),
-        None => div()
-            .text_xs()
-            .text_color(colors::text_muted())
-            .child(t!("pair_loading"))
-            .into_any_element(),
+        None => {
+            if let Some(image) = services.video_preview.read(cx).paused_image(store) {
+                return display_only(image, t!("pair_loading"), None);
+            }
+            div()
+                .text_xs()
+                .text_color(colors::text_muted())
+                .child(t!("pair_loading"))
+                .into_any_element()
+        }
     }
 }
 

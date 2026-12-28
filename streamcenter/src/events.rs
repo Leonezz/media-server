@@ -72,7 +72,7 @@ pub use data::{
 };
 pub(crate) use negotiation::SubscribeCondition;
 pub use negotiation::{NegotiationSnapshot, RevisionPolicy};
-pub(crate) use ownership::Registration;
+pub(crate) use ownership::{Registration, RegistrationLayer};
 mod ingress;
 mod lifetime;
 pub(crate) use ingress::{IngressFrame, IngressSender};

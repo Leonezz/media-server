@@ -340,6 +340,35 @@ mod tests {
     };
 
     #[test]
+    fn rejected_auxiliary_rtp_keeps_its_wire_unit_and_reason_in_the_cli() {
+        use client_utils::tap::{TapRtpAdmission, TapRtpSource};
+
+        let source = TapRtpSource {
+            unit: TapUnitId(41),
+            track_key: 2,
+            media_ssrc: Some(123),
+            generation: None,
+        };
+        for (decision, label) in [
+            (TapRtpAdmission::RetiredSource, "retired_source"),
+            (TapRtpAdmission::AuxiliaryRejected, "auxiliary_rejected"),
+            (TapRtpAdmission::IngestFailed, "ingest_failed"),
+        ] {
+            let event = TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source,
+                seq: 15,
+                decision,
+            });
+            let row = serde_json::to_value(Summary::from(event)).unwrap();
+            assert_eq!(row["event"], "RtpAdmission");
+            assert_eq!(row["unit"], 41);
+            assert_eq!(row["media_ssrc"], 123);
+            assert_eq!(row.get("generation"), Some(&serde_json::Value::Null));
+            assert_eq!(row["decision"], label);
+        }
+    }
+
+    #[test]
     fn dropping_setup_removes_the_stage_before_returning_even_with_a_producer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture.jsonl");

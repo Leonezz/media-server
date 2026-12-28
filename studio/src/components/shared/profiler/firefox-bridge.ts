@@ -1,5 +1,23 @@
-export const BUILD_CMD =
-  'RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling --features cpu-profiling';
+import type { ObservabilityCapabilities } from '@/types/observability';
+
+// The server may run on a different platform than the browser. A legacy
+// server that only reports false gives no basis for recommending a rebuild.
+export function cpuSupport(caps: ObservabilityCapabilities | undefined, hasSample: boolean) {
+  const reason = caps?.cpu_profiling_unavailable;
+  const statsEnabled = caps?.cpu_stats ?? hasSample;
+  const profileEnabled = Boolean(caps?.cpu_profiling && !reason);
+  const profileLabel = profileEnabled ? '可用'
+    : reason === 'unsupported_platform' ? '服务端平台不支持'
+    : reason === 'inactive' ? '实例未启用观测'
+    : reason === 'feature_disabled' ? '构建未启用'
+    : caps ? '不可用' : '等待服务端能力信息';
+  const buildCommand = reason === 'feature_disabled'
+    ? 'RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling --features cpu-profiling'
+    : reason === 'unsupported_platform' && !statsEnabled
+      ? 'cargo build --bin yam_server --features cpu-stats'
+      : null;
+  return { statsEnabled, profileEnabled, profileLabel, buildCommand };
+}
 
 export const FIREFOX_PROFILER_ORIGIN = 'https://profiler.firefox.com';
 export const FIREFOX_PROFILER_EMBED_URL = 'https://profiler.firefox.com/from-post-message/';

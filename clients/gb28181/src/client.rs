@@ -24,7 +24,7 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use url::{Host, Url};
 use wire_codec::{TextInspect, WireEncode};
 use yams_diagnostics::FailureCount;
 
@@ -66,14 +66,17 @@ impl Gb28181TargetUrl {
         if url.scheme() != "sip" {
             return Err(Gb28181ClientError::InvalidTarget("expected sip:// scheme"));
         }
-        let ip = match url.host() {
-            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
-            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
-            // Non-special schemes leave IPv4 addresses as domains.
-            Some(url::Host::Domain(host)) => host
+        let ip = match url
+            .host()
+            .ok_or(Gb28181ClientError::InvalidTarget("missing host"))?
+        {
+            Host::Ipv6(ip) => IpAddr::V6(ip),
+            Host::Ipv4(ip) => IpAddr::V4(ip),
+            // The URL crate treats sip:// as a non-special scheme, so
+            // dotted-decimal IPv4 can be reported as an opaque host.
+            Host::Domain(host) => host
                 .parse()
                 .map_err(|_| Gb28181ClientError::InvalidTarget("expected numeric IP host"))?,
-            None => return Err(Gb28181ClientError::InvalidTarget("missing host")),
         };
         let port = url.port().unwrap_or(5060);
         let default_server = GbDeviceId::try_new("34020000002000000001")?;
@@ -162,8 +165,7 @@ impl Gb28181ClientConfig {
                 server_id: target.server_id.clone(),
                 server_domain: target.domain.clone(),
                 expected_media_ip: target.media_ip.unwrap_or_else(|| target.server_addr.ip()),
-                local_host: "127.0.0.1".to_owned(),
-                local_port: 0,
+                local_addr: SocketAddr::new(local_bind_ip(target.server_addr.ip()), 0),
                 transport: if target.use_tcp_sip {
                     "TCP".to_owned()
                 } else {
@@ -179,6 +181,15 @@ impl Gb28181ClientConfig {
             use_tcp_sip: target.use_tcp_sip,
             ptz_tx: None,
         }
+    }
+}
+
+fn local_bind_ip(peer: IpAddr) -> IpAddr {
+    match peer {
+        IpAddr::V4(ip) if ip.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_loopback() => IpAddr::V6(ip),
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
     }
 }
 
@@ -476,22 +487,14 @@ impl<T: WireTap> Gb28181DeviceClient<T> {
                 tokio::time::timeout(connect_timeout, TcpStream::connect(self.cfg.server_addr))
                     .await
                     .map_err(|_| Gb28181ClientError::RegisterTimeout)??;
-            let local = stream.local_addr()?;
-            self.cfg.device.local_host = local.ip().to_string();
-            self.cfg.device.local_port = local.port();
+            self.cfg.device.local_addr = stream.local_addr()?;
             self.cfg.device.transport = "TCP".to_owned();
             SipTransport::Tcp {
                 stream,
                 buf: BytesMut::new(),
             }
         } else {
-            let bind_ip = if self.cfg.server_addr.is_ipv6() {
-                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-            } else if self.cfg.server_addr.ip().is_loopback() {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            } else {
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-            };
+            let bind_ip = local_bind_ip(self.cfg.server_addr.ip());
             let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
             let local = sock.local_addr()?;
             let advertised_ip = if local.ip().is_unspecified() {
@@ -502,8 +505,7 @@ impl<T: WireTap> Gb28181DeviceClient<T> {
             } else {
                 local.ip()
             };
-            self.cfg.device.local_host = advertised_ip.to_string();
-            self.cfg.device.local_port = local.port();
+            self.cfg.device.local_addr = SocketAddr::new(advertised_ip, local.port());
             self.cfg.device.transport = "UDP".to_owned();
             SipTransport::Udp {
                 sock,
@@ -512,12 +514,7 @@ impl<T: WireTap> Gb28181DeviceClient<T> {
             }
         };
 
-        let local_media_ip: IpAddr = self
-            .cfg
-            .device
-            .local_host
-            .parse()
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let local_media_ip = self.cfg.device.local_addr.ip();
         let ptz_tx = self.cfg.ptz_tx.take();
         let keepalive_interval = self.cfg.device.keepalive_interval;
         let server_addr = self.cfg.server_addr;
@@ -542,7 +539,7 @@ impl<T: WireTap> Gb28181DeviceClient<T> {
                         DeviceMedia::Waiting(input) => *input,
                         DeviceMedia::Running(active) => active.finish().await?,
                     };
-                    let bye = engine.build_bye(tokio::time::Instant::now().into_std(), server_addr)?;
+                    let bye = engine.build_bye(tokio::time::Instant::now().into_std(), server_addr);
                     let _ = tokio::time::timeout(connect_timeout, transport.finish(&mut outbox, bye)).await;
                     return Ok(input.report);
                 }
@@ -616,7 +613,7 @@ impl<T: WireTap> Gb28181DeviceClient<T> {
                 // the source so an early EOF cannot mask a failed REGISTER.
                 res = state.advance(), if engine.is_registered() => {
                     if matches!(res, Ok(None)) { continue; }
-                    let bye = engine.build_bye(tokio::time::Instant::now().into_std(), server_addr)?;
+                    let bye = engine.build_bye(tokio::time::Instant::now().into_std(), server_addr);
                     let _ = tokio::time::timeout(connect_timeout, transport.finish(&mut outbox, bye)).await;
                     if let Some(report) = res? { return Ok(report); }
                 }
@@ -659,14 +656,10 @@ async fn send_ps_rtp(
         Tcp(TcpStream),
     }
 
-    let dest = SocketAddr::new(media.remote_ip, media.remote_port);
+    let dest = media.remote_addr;
     let mut tx = match media.transport {
         GbMediaTransport::Udp => {
-            let bind_ip = if dest.is_ipv6() {
-                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-            } else {
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-            };
+            let bind_ip = local_bind_ip(dest.ip());
             let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
             MediaTx::Udp(sock, dest)
         }
@@ -682,7 +675,7 @@ async fn send_ps_rtp(
             MediaTx::Tcp(stream)
         }
         GbMediaTransport::TcpPassive => {
-            let expected_peer_ip = media.remote_ip;
+            let expected_peer_ip = dest.ip();
             let listener = passive_listener.ok_or(Gb28181ClientError::InvalidTarget(
                 "missing passive TCP listener for TcpActive offer",
             ))?;
@@ -910,8 +903,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let media = ActiveDeviceMedia {
             call_id: "call".into(),
-            remote_ip: addr.ip(),
-            remote_port: 9,
+            remote_addr: SocketAddr::new(addr.ip(), 9),
             transport: GbMediaTransport::TcpPassive,
             ssrc_u32: 1,
             ssrc_str: "0000000001".into(),
@@ -978,8 +970,7 @@ mod tests {
         let target = Gb28181TargetUrl::parse("sip://[::1]:5070").unwrap();
         assert_eq!(target.server_addr, "[::1]:5070".parse().unwrap());
         let mut cfg = Gb28181ClientConfig::from_target(&target, String::new());
-        cfg.device.local_host = "::1".into();
-        cfg.device.local_port = 5062;
+        cfg.device.local_addr = "[::1]:5062".parse().unwrap();
         let request = Gb28181DeviceEngine::new(cfg.device)
             .build_register(None, None)
             .unwrap();
@@ -987,6 +978,29 @@ mod tests {
             assert!(request.header(name).unwrap().contains("[::1]:5062"));
         }
         assert!(Gb28181TargetUrl::parse("sip://example.net").is_err());
+    }
+
+    #[test]
+    fn sip_targets_distinguish_bracketed_ipv6_from_unresolvable_names() {
+        for (uri, expected) in [
+            ("sip://[::1]", "[::1]:5060"),
+            (
+                "sip://[2001:db8::5]:5070?transport=tcp",
+                "[2001:db8::5]:5070",
+            ),
+            ("sip://127.0.0.1:5090", "127.0.0.1:5090"),
+        ] {
+            let target = Gb28181TargetUrl::parse(uri).unwrap();
+            assert_eq!(target.server_addr, expected.parse().unwrap());
+            let config = Gb28181ClientConfig::from_target(&target, String::new());
+            assert_eq!(
+                config.device.local_addr.is_ipv6(),
+                target.server_addr.is_ipv6()
+            );
+        }
+        for uri in ["sip://::1:5060", "sip://[::1", "sip://example.test"] {
+            assert!(Gb28181TargetUrl::parse(uri).is_err());
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use super::{
 use crate::errors::WebRtcClientResult;
 
 pub(super) struct PendingFrame {
+    fec: Option<rtp_session::fec::VideoFecFrame>,
     video: bool,
     is_keyframe: bool,
     rid: Option<String>,
@@ -78,6 +79,18 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             return Err(rtp_adapter::errors::RtpAdapterError::PendingSample.into());
         }
         let audio_codec = WebRtcClientEngine::frame_audio_codec(&frame)?;
+        if let (Some(track), Some(codec)) = (&self.negotiated.audio, audio_codec) {
+            let matches = match &frame {
+                MediaFrame::AudioConfig { config, .. } => track.accepts_config(config),
+                MediaFrame::Audio { frame_info, .. } => track.accepts_sample(frame_info),
+                _ => true,
+            };
+            if !matches {
+                return Err(crate::errors::WebRtcClientError::WhipTracksChanged(
+                    codec.into(),
+                ));
+            }
+        }
         // Prime packetizers even before DTLS completes without advancing sequence numbers.
         if matches!(frame, MediaFrame::VideoConfig { .. }) {
             return tx.cache_config(frame);
@@ -116,32 +129,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 timestamp_nano,
                 metadata,
             } if metadata.dtmf.is_some() => {
-                let dtmf = metadata.dtmf.unwrap();
-                let (Some(dtmf_pktzr), Some(audio)) = (tx.audio_dtmf.as_mut(), tx.audio.as_mut())
-                else {
+                let Some(audio) = &mut tx.audio else {
                     return Ok(());
                 };
-                let start_ts =
-                    (*timestamp_nano as u128 * u128::from(dtmf.clock_rate) / 1_000_000_000) as u32;
-                let total = dtmf.duration_ticks.min(u32::from(u16::MAX)) as u16;
-                let step = (dtmf.clock_rate / 50).max(1).min(u32::from(u16::MAX)) as u16;
-                let mut packets = dtmf_pktzr.packetize_tone(
-                    start_ts,
-                    dtmf.event,
-                    dtmf.volume_dbm0.min(63),
-                    total.max(step),
-                    step,
-                )?;
-                // RFC 4733 §2.5 / SRTP: DTMF shares the audio SSRC sequence space.
-                for packet in &mut packets {
-                    packet.header.sequence_number = audio.alloc_sequence();
-                }
-                let wall_now = self.clock_anchor.wall_at(now);
-                for mut packet in packets {
-                    self.attach_rtp_header_extensions(&mut packet, wall_now, None, false)?;
-                    let _ = self.send_rtp_packet(now, &packet, true, false)?;
-                }
-                return Ok(());
+                audio.begin_dtmf(metadata.dtmf.unwrap(), *timestamp_nano)?;
+                (None, audio.has_pending())
             }
             _ => return Ok(()),
         };
@@ -149,6 +141,12 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             return Ok(());
         }
         tx.pending = Some(PendingFrame {
+            fec: self
+                .negotiated
+                .video
+                .as_ref()
+                .filter(|_| video && self.negotiated.video_fec.is_some())
+                .map(|track| rtp_session::fec::VideoFecFrame::new(track.codec)),
             video,
             is_keyframe,
             rid,
@@ -174,6 +172,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
     /// Re-enter the driver after one batch. Packet lineage stays with the
     /// pending frame and is published exactly once, after its final batch.
     pub fn advance_media(&mut self, now: Instant) -> WebRtcClientResult<()> {
+        // A new ICE route can be pending while SRTP remains established.
+        // Keep the accepted AU and its packetizer cursor until nomination.
+        if !self.transport.can_send_media_at(now) {
+            return Ok(());
+        }
         let ClientMedia::Publish(tx) = &mut self.media else {
             return Ok(());
         };
@@ -181,24 +184,33 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             return Ok(());
         };
         let rid = frame.rid.as_deref();
-        let can_send = self.transport.can_send_media();
         // Use the negotiated wire MTU here, since raw RTP lengths exclude
         // the MID / RID extensions and the SRTP authentication tag.
         const BATCH_BYTES: usize = 64 * 1024;
-        let max_packets = (BATCH_BYTES / self.mtu).clamp(1, 32);
+        let max_packets = (BATCH_BYTES / self.mtu).clamp(
+            1,
+            rtp_adapter::RtpEgressTrackEngine::TRANSPORT_BATCH_PACKETS,
+        );
         let track = self.outbound_track(frame.video, rid);
-        if !can_send {
-            track.cancel_pending();
-            return Ok(());
-        }
-        let packets = match track.take_batch(max_packets, BATCH_BYTES) {
-            Ok(packets) => packets,
+        let batch = match track.take_batch(max_packets, BATCH_BYTES) {
+            Ok(batch) => batch,
             Err(error) => {
                 track.cancel_pending();
                 return Err(error.into());
             }
         };
-        let more = track.has_pending();
+        let packets = batch.packets;
+        let sent_media = packets.len();
+        let mut more = track.has_pending();
+        let dtmf = packets
+            .first()
+            .is_some_and(|p| Some(p.header.payload_type()) == track.telephone_event_pt());
+        if let Some(sample) = batch.clock
+            && let ClientMedia::Publish(tx) = &mut self.media
+        {
+            let clock = tx.timeline.sample(now, sample.pts_ns, sample.rtp_timestamp);
+            self.mux_engine.set_sender_clock(sample.ssrc, clock);
+        }
         let wall_now = self.clock_anchor.wall_at(now);
         let mut seq_shift = 0u16;
         for mut packet in packets {
@@ -207,6 +219,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     packet.header.sequence_number.wrapping_add(seq_shift);
             }
             if !frame.video
+                && !dtmf
                 && let ClientMedia::Publish(tx) = &mut self.media
                 && let Some(red) = tx.audio_red_tx.as_mut()
             {
@@ -237,12 +250,24 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             }
             let result = self
                 .attach_rtp_header_extensions(&mut packet, wall_now, rid, false)
-                .and_then(|()| self.send_rtp_packet(now, &packet, true, false));
+                .and_then(|()| {
+                    let red = if frame.video
+                        && let ClientMedia::Publish(tx) = &mut self.media
+                        && let Some(sender) = tx
+                            .select_layer(rid)
+                            .and_then(|layer| layer.video_fec_tx.as_ref())
+                    {
+                        sender.wrap_media(&packet)?
+                    } else {
+                        None
+                    };
+                    self.send_rtp_packet(now, red.as_ref().unwrap_or(&packet), true, false)
+                });
             match result {
                 Ok((sent, maybe_id)) => {
                     frame.sent_any |= sent;
                     frame.all_sent &= sent;
-                    if let Some(id) = maybe_id {
+                    if !dtmf && let Some(id) = maybe_id {
                         frame.units.push(id);
                     }
                     if sent && frame.video {
@@ -250,9 +275,10 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                         let fec_res = if let ClientMedia::Publish(tx) = &mut self.media {
                             tx.select_layer(rid)
                                 .and_then(|layer| layer.video_fec_tx.as_mut())
-                                .map(|fec_tx| {
+                                .zip(frame.fec.as_mut())
+                                .map(|(fec_tx, state)| {
                                     let media_seq = packet.header.sequence_number;
-                                    fec_tx.on_media_packet(&packet, || {
+                                    fec_tx.on_media_packet(state, &packet, || {
                                         allocated_red = true;
                                         seq_shift = seq_shift.wrapping_add(1);
                                         media_seq.wrapping_add(1)
@@ -268,35 +294,8 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                             let _ = layer.egress.alloc_sequence();
                         }
                         match fec_res {
-                            Some(Ok(Some(mut repair))) => {
-                                let repair_len = repair.encoded_len() as u64;
-                                let send_res = self
-                                    .attach_rtp_header_extensions(&mut repair, wall_now, rid, false)
-                                    .and_then(|()| {
-                                        self.send_rtp_packet(now, &repair, false, false)
-                                    });
-                                match send_res {
-                                    Ok((true, _)) => {
-                                        if let Some(v) = &self.negotiated.video {
-                                            self.mux_engine.record_fec_tx(v.ssrc, repair_len);
-                                        }
-                                    }
-                                    Ok((false, _)) => {}
-                                    Err(err) => {
-                                        if let ClientMedia::Publish(tx) = &mut self.media
-                                            && let Some(count) = tx.fec_failures.record_at(now)
-                                        {
-                                            log_failure!(
-                                                WARN,
-                                                "webrtc.whip.video_fec_send",
-                                                &err,
-                                                reason!("webrtc.fec_send"),
-                                                "failed to send outbound WHIP video FEC repair packet",
-                                                count = count
-                                            );
-                                        }
-                                    }
-                                }
+                            Some(Ok(Some(repair))) => {
+                                self.send_video_repair(now, wall_now, rid, repair)
                             }
                             Some(Err(err)) => {
                                 if let ClientMedia::Publish(tx) = &mut self.media
@@ -322,16 +321,36 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 }
             }
         }
+        if !more && let Some(fec) = frame.fec.as_mut() {
+            for _ in sent_media..max_packets {
+                let ClientMedia::Publish(tx) = &mut self.media else {
+                    break;
+                };
+                let Some(layer) = tx.select_layer(rid) else {
+                    break;
+                };
+                let Some(sender) = layer.video_fec_tx.as_mut() else {
+                    break;
+                };
+                let Some(repair) = sender.next_repair(fec, || layer.egress.alloc_sequence()) else {
+                    break;
+                };
+                self.send_video_repair(now, wall_now, rid, repair);
+            }
+            more = fec.has_ready_repairs();
+        }
         if more {
             if let ClientMedia::Publish(tx) = &mut self.media {
                 tx.pending = Some(frame);
             }
-        } else {
+        } else if !dtmf {
             if frame.sent_any
                 && frame.all_sent
                 && let ClientMedia::Publish(tx) = &mut self.media
             {
                 tx.frames_published = tx.frames_published.saturating_add(1);
+                self.packetized.video |= frame.video;
+                self.packetized.audio |= !frame.video;
             }
             if T::ENABLED && !frame.units.is_empty() {
                 let frame_seq = self.tap_seq.next_frame_seq();
@@ -348,6 +367,40 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             }
         }
         Ok(())
+    }
+
+    fn send_video_repair(
+        &mut self,
+        now: Instant,
+        wall_now: SystemTime,
+        rid: Option<&str>,
+        mut repair: RtpTrivialPacket,
+    ) {
+        let repair_len = repair.encoded_len() as u64;
+        let send_res = self
+            .attach_rtp_header_extensions(&mut repair, wall_now, rid, false)
+            .and_then(|()| self.send_rtp_packet(now, &repair, false, false));
+        match send_res {
+            Ok((true, _)) => {
+                let primary = self.outbound_track(true, rid).ssrc();
+                self.mux_engine.record_fec_tx(primary, repair_len);
+            }
+            Ok((false, _)) => {}
+            Err(err) => {
+                if let ClientMedia::Publish(tx) = &mut self.media
+                    && let Some(count) = tx.fec_failures.record_at(now)
+                {
+                    log_failure!(
+                        WARN,
+                        "webrtc.whip.video_fec_send",
+                        &err,
+                        reason!("webrtc.fec_send"),
+                        "failed to send outbound WHIP video FEC repair packet",
+                        count = count
+                    );
+                }
+            }
+        }
     }
 
     fn outbound_track(

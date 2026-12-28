@@ -375,7 +375,7 @@ impl Router {
             }
         }
         for id in cancelled {
-            self.remove_reader(id, Done::GoingAway);
+            self.remove_reader(id, Done::InternalError);
         }
     }
 }

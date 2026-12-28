@@ -33,7 +33,6 @@ mod timestamp_grouper;
 #[derive(Debug, Clone)]
 pub struct RtpH264BufferItem {
     pub nal_units: Vec<NalUnit>,
-    pub is_idr: bool,
     config: Option<Arc<AvcSnapshot>>,
     pub rtp_header: RtpHeader,
     pub decode_order_number: Option<u16>,
@@ -47,13 +46,8 @@ impl RtpH264BufferItem {
         decode_order_number: Option<u16>,
         timestamp_offset: Option<u32>,
     ) -> Self {
-        let is_idr = nal_units
-            .iter()
-            .any(|nal| nal.header.nal_unit_type == NALUType::IDRSlice);
-
         Self {
             nal_units,
-            is_idr,
             config: None,
             rtp_header,
             decode_order_number,
@@ -66,8 +60,12 @@ impl RtpH264BufferItem {
         self.config.as_ref().map(|s| &s.config)
     }
 
+    /// SEI and the first slice can arrive in separate RTP packets.
+    pub fn is_random_access(&self) -> bool {
+        codec_h264::nalu::is_random_access(&self.nal_units)
+    }
+
     fn merge(&mut self, other: Self) {
-        self.is_idr |= other.is_idr;
         self.rtp_header.origins.append(&other.rtp_header.origins);
         self.nal_units.extend(other.nal_units);
     }
@@ -84,7 +82,7 @@ pub struct RtpH264Sequencer {
     packetization_mode: PacketizationMode,
     decoder_buffer: VecDeque<RtpH264BufferItem>,
     de_interleaving_buffer: Option<DeInterleavingBuffer>,
-    fragments_buffer: Option<RtpH264FragmentsBuffer>,
+    fragments_buffer: RtpH264FragmentsBuffer,
     timestamp_grouper: TimestampGrouper,
     parameters: AvcParameters,
     declared_pps: Vec<NalUnit>,
@@ -153,9 +151,7 @@ impl RtpH264Sequencer {
             budget: Default::default(),
             buffer_capacity: DEFAULT_BUFFER_CAPACITY,
             evictions: FailureCount::default(),
-            fragments_buffer: Some(RtpH264FragmentsBuffer::new(
-                DEFAULT_FRAGMENT_BUFFER_CAPACITY,
-            )),
+            fragments_buffer: RtpH264FragmentsBuffer::new(DEFAULT_FRAGMENT_BUFFER_CAPACITY),
 
             packetization_mode,
 
@@ -228,7 +224,7 @@ impl RtpH264Sequencer {
         {
             return previous;
         }
-        if item.is_idr
+        if item.is_random_access()
             && let Some(active) = &self.parameters.active
         {
             item.nal_units
@@ -327,30 +323,40 @@ impl RtpH264Sequencer {
         Ok(())
     }
 
+    /// Reject wire and reassembly failures before grouping complete NALs.
+    /// Parameter validation can still fail for a displaced, earlier picture.
+    fn reject_access_unit(&mut self, sequence: u16) {
+        self.budget.reject(sequence);
+        self.fragments_buffer = RtpH264FragmentsBuffer::new(DEFAULT_FRAGMENT_BUFFER_CAPACITY);
+        self.timestamp_grouper = TimestampGrouper::default();
+    }
+
     fn on_fragmented(
         &mut self,
         rtp_header: RtpHeader,
         packet: FragmentedUnit,
     ) -> RtpH264Result<()> {
-        if let Some(fragment_buffer) = &mut self.fragments_buffer {
-            let fragment_item = RtpH264FragmentsBufferItem {
-                rtp_header,
-                fragment: packet,
-            };
-            let packet = fragment_buffer.enqueue(fragment_item)?;
-            if let Some(packet) = packet {
-                if packet.decode_order_number.is_some() {
-                    self.enqueue_de_interleaving_buffer(packet)?;
-                } else {
-                    self.enqueue_decoder_buffer(packet)?;
-                }
+        let sequence = rtp_header.sequence_number;
+        let fragment_item = RtpH264FragmentsBufferItem {
+            rtp_header,
+            fragment: packet,
+        };
+        let complete = self
+            .fragments_buffer
+            .enqueue(fragment_item)
+            .inspect_err(|_| self.reject_access_unit(sequence))?;
+        if let Some(packet) = complete {
+            if packet.decode_order_number.is_some() {
+                self.enqueue_de_interleaving_buffer(packet)?;
+            } else {
+                self.enqueue_decoder_buffer(packet)?;
             }
         }
 
         Ok(())
     }
 
-    fn check_packet(&self, packet: &RtpH264Packet) -> RtpH264Result<()> {
+    fn check_packet(&mut self, packet: &RtpH264Packet) -> RtpH264Result<()> {
         use PacketizationMode::{Interleaved, NonInterleaved, SingleNalu};
         let mode = self.packetization_mode;
         let (kind, allowed) = match &packet.payload {
@@ -365,15 +371,18 @@ impl RtpH264Sequencer {
             RtpH264NalUnit::Fragmented(FragmentedUnit::FuA(_)) => ("fu-a", mode != SingleNalu),
             RtpH264NalUnit::Fragmented(FragmentedUnit::FuB(_)) => ("fu-b", mode == Interleaved),
         };
-        if allowed {
-            Ok(())
-        } else {
-            Err(RtpH264Error::UnexpectedPacketType { kind, mode })
+        if !allowed {
+            return Err(RtpH264Error::UnexpectedPacketType { kind, mode });
         }
+        if !matches!(packet.payload, RtpH264NalUnit::Fragmented(_)) {
+            self.fragments_buffer.begin_nal(&packet.header)?;
+        }
+        Ok(())
     }
 
     pub fn on_packet(&mut self, packet: RtpH264Packet) -> RtpH264Result<()> {
-        self.check_packet(&packet)?;
+        self.check_packet(&packet)
+            .inspect_err(|_| self.reject_access_unit(packet.header.sequence_number))?;
         let rtp_header = packet.header;
         match packet.payload {
             RtpH264NalUnit::SingleNalu(SingleNalUnit(nalu)) => {
@@ -401,20 +410,23 @@ impl RtpH264Sequencer {
 }
 
 impl RtpBufferedSequencer for RtpH264Sequencer {
-    fn enqueue(&mut self, packet: crate::packet::RtpTrivialPacket) -> Result<(), RtpError> {
-        if let Err(error) = self.budget.admit(&packet) {
-            self.fragments_buffer = Some(RtpH264FragmentsBuffer::new(
-                DEFAULT_FRAGMENT_BUFFER_CAPACITY,
-            ));
-            self.timestamp_grouper = TimestampGrouper::default();
-            return Err(error);
+    fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        if self.budget.account_non_media(ssrc, sequence) {
+            self.fragments_buffer.account_non_media(ssrc, sequence);
         }
+    }
+
+    fn enqueue(&mut self, packet: crate::packet::RtpTrivialPacket) -> Result<(), RtpError> {
         let sequence = packet.header.sequence_number;
-        let h264_packet: RtpH264Packet = packet
-            .try_into()
-            .ctx(RtpError::H264SequenceFailed, |e: &RtpH264Error| {
-                frame!("rtp.h264_decode", sequence).with_reason(e.diagnostic())
-            })?;
+        let h264_packet = self
+            .budget
+            .admit(&packet)
+            .and_then(|()| {
+                RtpH264Packet::try_from(packet).ctx(RtpError::H264SequenceFailed, |e| {
+                    frame!("rtp.h264_decode", sequence).with_reason(e.diagnostic())
+                })
+            })
+            .inspect_err(|_| self.reject_access_unit(sequence))?;
         self.on_packet(h264_packet)
             .ctx(RtpError::H264SequenceFailed, |e| {
                 frame!("rtp.h264_sequence", sequence).with_reason(e.diagnostic())
@@ -456,9 +468,7 @@ impl RtpBufferedSequencer for RtpH264Sequencer {
         // No synthetic marker: an unfinished FU or access unit stays out
         // of the decoder and cannot be completed by a later input.
         self.timestamp_grouper = TimestampGrouper::default();
-        self.fragments_buffer = Some(RtpH264FragmentsBuffer::new(
-            DEFAULT_FRAGMENT_BUFFER_CAPACITY,
-        ));
+        self.fragments_buffer = RtpH264FragmentsBuffer::new(DEFAULT_FRAGMENT_BUFFER_CAPACITY);
         self.budget = Default::default();
         ready
     }
@@ -632,7 +642,7 @@ mod interleaved_tests {
             panic!("expected a single H.264 picture, got {batch:?}");
         };
         assert_eq!(frame.rtp_header.timestamp, timestamp);
-        assert!(frame.rtp_header.marker && frame.is_idr);
+        assert!(frame.rtp_header.marker && frame.is_random_access());
         assert_eq!(frame.decode_order_number, Some(don));
         let idrs: Vec<_> = frame
             .nal_units
@@ -737,5 +747,88 @@ mod interleaved_tests {
             ))
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod access_unit_tests {
+    use super::*;
+    use crate::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    use bytes::Bytes;
+
+    const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+    const START: &[u8] = &[0x7c, 0x85, 0xaa];
+    const CONTINUATION: &[u8] = &[0x7c, 0x05, 0xbb];
+    const END: &[u8] = &[0x7c, 0x45, 0xcc];
+
+    fn packet(seq: u16, ts: u32, marker: bool, payload: &'static [u8]) -> RtpTrivialPacket {
+        let header = RtpHeaderBuilder::new(Default::default())
+            .ssrc(5)
+            .sequence_number(seq)
+            .timestamp(ts)
+            .marker(marker)
+            .build();
+        RtpTrivialPacket::new(header, Bytes::from_static(payload))
+    }
+
+    #[test]
+    fn rejected_fragment_or_payload_discards_the_whole_access_unit() {
+        for payload in [CONTINUATION, END, &[0x7c][..]] {
+            let mut seq =
+                RtpH264Sequencer::new(PacketizationMode::NonInterleaved, Default::default());
+            seq.enqueue(packet(1, 100, false, IDR)).unwrap();
+            let error = seq.enqueue(packet(2, 100, false, payload)).unwrap_err();
+            if payload.len() > 1 {
+                assert_eq!(error.diagnostic().unwrap().code(), "rtp.h264_fragment_gap");
+            }
+            let suffix = seq.enqueue(packet(3, 100, true, IDR)).unwrap_err();
+            assert!(matches!(
+                suffix,
+                RtpError::IncompleteAccessUnit(crate::errors::ReassemblyError::RejectedPrefix {
+                    sequence: 2
+                })
+            ));
+            seq.enqueue(packet(4, 200, true, IDR)).unwrap();
+            let frames = seq.try_dump_packets();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].rtp_header.timestamp, 200);
+        }
+    }
+
+    #[test]
+    fn marker_must_not_complete_an_unfinished_fu() {
+        for (first, last) in [(IDR, START), (START, CONTINUATION), (START, IDR)] {
+            let mut seq =
+                RtpH264Sequencer::new(PacketizationMode::NonInterleaved, Default::default());
+            seq.enqueue(packet(1, 100, false, first)).unwrap();
+            let error = seq.enqueue(packet(2, 100, true, last)).unwrap_err();
+            assert_eq!(
+                error.diagnostic().unwrap().code(),
+                "rtp.unfinished_fragment"
+            );
+            assert!(seq.try_dump().is_empty());
+            // Neither the FU nor a complete NAL preceding it may cross the marker.
+            seq.enqueue(packet(3, 100, true, IDR)).unwrap();
+            let frames = seq.try_dump_packets();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].nal_units.len(), 1);
+            assert_eq!(frames[0].rtp_header.sequence_number, 3);
+        }
+    }
+
+    #[test]
+    fn previous_parameter_error_preserves_the_new_unmarked_picture() {
+        let mut seq = RtpH264Sequencer::new(PacketizationMode::NonInterleaved, Default::default());
+        seq.enqueue(packet(1, 100, false, &[0x67, 0x42])).unwrap();
+        let error = seq.enqueue(packet(2, 200, false, IDR)).unwrap_err();
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert!(report.to_string().contains("timestamp=100"));
+        seq.enqueue(packet(3, 200, false, START)).unwrap();
+        seq.enqueue(packet(4, 200, true, END)).unwrap();
+        let frames = seq.try_dump_packets();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].rtp_header.timestamp, 200);
+        assert_eq!(frames[0].nal_units.len(), 2);
+        assert_eq!(&frames[0].nal_units[1].body[..], &[0xaa, 0xcc]);
     }
 }

@@ -228,7 +228,9 @@ impl SessionState {
         // A chunk may be published before its last tag or box is complete. Attach
         // just the new spans, preserving mounted fields, the byte cursor and folds.
         if stable_prefix && let EntityAnchor::Transport(id) = selection.anchor {
-            if current.transport_packet_range(id) != previous.transport_packet_range(id)
+            if current
+                .transport_packet_ranges(id)
+                .ne(previous.transport_packet_ranges(id))
                 && let Some(view) = self
                     .packet_branch
                     .as_mut()
@@ -565,10 +567,10 @@ mod tests {
                 chunk_number: None,
                 bytes: live.source.slice_bytes(media.clone()).unwrap(),
                 data_range: 0..media.len(),
-                media: Some(analyzer_core::WireMediaMapping {
+                media: vec![analyzer_core::WireMediaMapping {
                     wire_start: 0,
                     source: media,
-                }),
+                }],
             }),
         });
         live.push(FrameKind::Script, 0, None, 0);

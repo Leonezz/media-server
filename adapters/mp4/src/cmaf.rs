@@ -6,6 +6,8 @@
 //! HLS/LL-HLS and MPEG-DASH/LL-DASH packagers without duplicate muxing.
 
 mod planner;
+mod projection;
+pub use projection::{CmafMediaTrack, CmafTrackView};
 
 use std::sync::Arc;
 
@@ -19,7 +21,7 @@ use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     mux::{
         Boundary, DEFAULT_MAX_FRAGMENT_BYTES, DEFAULT_MAX_FRAGMENT_DURATION_NS, FragmentMux,
-        InitKind, Input, Mp4MuxStats, PreparedInit, Track, TrackSelection, encode_styp_box,
+        InitKind, Input, Mp4MuxStats, PreparedInit, SegmentProfile, Track, TrackSelection,
     },
     track::rfc6381_codec_string,
 };
@@ -40,9 +42,9 @@ pub struct CmafSegmenterConfig {
     pub max_segment_duration_ns: u64,
     /// Hard upper bound on buffered/accumulated bytes per segment before force-cutting.
     pub max_segment_bytes: usize,
-    /// Maximum buffered samples before emitting init when an expected track config has not arrived.
+    /// Maximum buffered samples while waiting for configuration or the initial video clock.
     pub max_pending_frames: usize,
-    /// Maximum buffered payload bytes before emitting init when an expected track config has not arrived.
+    /// Maximum buffered payload bytes while waiting for configuration or the initial video clock.
     pub max_pending_bytes: usize,
 }
 
@@ -88,10 +90,63 @@ impl CmafInitSegment {
     }
 }
 
+/// Encoded sample bytes and the half-open interval presented by one track.
+/// Ticks use its mdhd timescale, with signed CTS and movie edits applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CmafTrackSpan {
+    pub timescale: u32,
+    pub start: u64,
+    pub end: u64,
+    pub payload_bytes: usize,
+    /// Whether the first sample in decode order can start without earlier samples.
+    pub starts_with_sync_sample: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CmafTrackSpans {
+    pub video: Option<CmafTrackSpan>,
+    pub audio: Option<CmafTrackSpan>,
+}
+
+impl CmafTrackSpans {
+    pub fn get(self, kind: CmafMediaTrack) -> Option<CmafTrackSpan> {
+        match kind {
+            CmafMediaTrack::Video => self.video,
+            CmafMediaTrack::Audio => self.audio,
+        }
+        .filter(|span| span.end > span.start)
+    }
+}
+
+impl std::iter::Sum for CmafTrackSpans {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        // A single initialization segment fixes both track clocks. A reordered
+        // picture in a later part may still have an earlier presentation time.
+        // Keep the sync flag of the first run, regardless of presentation order.
+        fn merge(total: &mut Option<CmafTrackSpan>, part: Option<CmafTrackSpan>) {
+            let Some(part) = part else { return };
+            if let Some(span) = total {
+                debug_assert_eq!(span.timescale, part.timescale);
+                span.start = span.start.min(part.start);
+                span.end = span.end.max(part.end);
+                span.payload_bytes += part.payload_bytes;
+            } else {
+                *total = Some(part);
+            }
+        }
+        iter.fold(Self::default(), |mut total, part| {
+            merge(&mut total.video, part.video);
+            merge(&mut total.audio, part.audio);
+            total
+        })
+    }
+}
+
 /// Single sub-segment CMAF chunk / LL-HLS partial segment.
 #[derive(Debug, Clone)]
 pub struct CmafPart {
     pub msn: u64,
+    pub tracks: CmafTrackSpans,
     /// Start on the same decode timeline as the containing segment.
     pub start_ns: u64,
     /// True only for the first part following a gap in all tracks.
@@ -109,6 +164,7 @@ pub struct CmafPart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmafPartMeta {
     pub part_index: u32,
+    pub tracks: CmafTrackSpans,
     pub duration_ns: u64,
     pub independent: bool,
     pub size_bytes: usize,
@@ -165,12 +221,22 @@ struct OpenSegment {
 
 impl CmafSegmenter {
     pub fn new(config: CmafSegmenterConfig) -> Mp4AdapterResult<Self> {
+        Self::for_profile(config, SegmentProfile::Cmaf)
+    }
+
+    /// Build complete ISO BMFF DASH media segments without advertising
+    /// CMAF compatibility. The same mux owns the sample clocks and cuts.
+    pub fn new_isoff_live(config: CmafSegmenterConfig) -> Mp4AdapterResult<Self> {
+        Self::for_profile(config, SegmentProfile::IsoffLive)
+    }
+
+    fn for_profile(config: CmafSegmenterConfig, profile: SegmentProfile) -> Mp4AdapterResult<Self> {
         if !config.expect_video && !config.expect_audio {
             return Err(Mp4AdapterError::NoSupportedTracks);
         }
         Ok(Self {
             config,
-            styp: encode_styp_box()?,
+            styp: profile.styp()?,
             mux: FragmentMux::new(
                 TrackSelection::Expected {
                     video: config.expect_video,
@@ -179,7 +245,7 @@ impl CmafSegmenter {
                     max_bytes: config.max_pending_bytes,
                 },
                 config.max_segment_bytes,
-                InitKind::Cmaf,
+                InitKind::Segmented(profile),
             ),
             msn: 0,
             segment: OpenSegment::default(),
@@ -205,6 +271,22 @@ impl CmafSegmenter {
         self.mux.stats
     }
 
+    fn startup_cut_count(&self) -> Option<usize> {
+        let samples = match (
+            self.mux.video.samples.as_slice(),
+            self.mux.audio.samples.as_slice(),
+        ) {
+            (samples, []) | ([], samples) => samples,
+            // Local gaps in a paired fragment are encoded as separate traf runs.
+            _ => return None,
+        };
+        samples
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, s)| s.gap_before.then_some(i))
+    }
+
     fn ensure_init(
         &mut self,
         pending_init: &mut Option<PreparedInit>,
@@ -213,7 +295,7 @@ impl CmafSegmenter {
         if self.mux.initialized() || pending_init.is_some() || self.mux.pending_samples() == 0 {
             return Ok(());
         }
-        let prepared = self.mux.prepare_init()?;
+        let prepared = self.mux.prepare_init(None)?;
         let bytes = prepared.bytes.clone();
         let video = self.mux.video_cfg.as_ref();
         let audio = self.mux.audio_cfg.as_ref();
@@ -237,16 +319,7 @@ impl CmafSegmenter {
         // While waiting for the second config a single track can span
         // several disjoint runs. Close only the earlier runs here so that
         // the last one can still be paired with the incoming track.
-        while let Some(count) = self
-            .mux
-            .video
-            .samples
-            .iter()
-            .chain(&self.mux.audio.samples)
-            .enumerate()
-            .skip(1)
-            .find_map(|(i, s)| s.gap_before.then_some(i))
-        {
+        while let Some(count) = self.startup_cut_count() {
             self.flush_part(pending_init, Boundary::startup_cut(count), events)?;
             self.finish_segment(true, events)?;
         }
@@ -256,11 +329,9 @@ impl CmafSegmenter {
     fn flush_part(
         &mut self,
         pending_init: &mut Option<PreparedInit>,
-        boundary: Boundary,
+        boundary: Boundary<'_>,
         events: &mut Vec<CmafEvent>,
     ) -> Mp4AdapterResult<()> {
-        let independent = self.mux.video_cfg.is_none()
-            || self.mux.video.samples.first().is_some_and(|s| s.is_sync);
         let mut fragments = self.mux.flush_with_init(pending_init.as_ref(), boundary)?;
         let Some(first) = fragments.first() else {
             return Ok(());
@@ -273,6 +344,10 @@ impl CmafSegmenter {
             .filter_map(|f| f.first_start_from(floor_ns))
             .min();
         let end_ns = fragments.iter().map(|f| f.end_ns).max().expect("nonempty");
+        let tracks: CmafTrackSpans = fragments.iter().map(|f| f.tracks).sum();
+        let independent = (self.mux.video_cfg.is_none()
+            || tracks.video.is_some_and(|s| s.starts_with_sync_sample))
+            && tracks.audio.is_none_or(|s| s.starts_with_sync_sample);
         // A local gap can require an extra tfdt without advancing the
         // presentation clock twice. Publish the runs together as one part.
         let raw = if fragments.len() == 1 {
@@ -306,6 +381,7 @@ impl CmafSegmenter {
         let bytes = merge_init_and_segment(&self.styp, &raw);
         segment.parts.push(CmafPartMeta {
             part_index,
+            tracks,
             duration_ns,
             independent,
             size_bytes: bytes.len(),
@@ -314,6 +390,7 @@ impl CmafSegmenter {
         segment.chunks.push(raw.clone());
         events.push(CmafEvent::Part(CmafPart {
             msn: self.msn,
+            tracks,
             part_index,
             start_ns,
             discontinuity: part_index == 0 && segment.discontinuity,
@@ -353,12 +430,20 @@ impl CmafSegmenter {
         }
         self.previous_end_ns = Some(segment.end_ns);
         self.segment.discontinuity = gap;
+        // The first audio run can follow a video-only first part. A later
+        // back-pointer within this segment does not affect its start.
+        let independent = segment.parts[0].independent
+            && segment
+                .parts
+                .iter()
+                .find_map(|p| p.tracks.audio)
+                .is_none_or(|audio| audio.starts_with_sync_sample);
         events.push(CmafEvent::Segment(CmafSegment {
             msn: self.msn,
             start_ns: segment.start_ns,
             discontinuity: segment.discontinuity,
             duration_ns: segment.end_ns - segment.start_ns,
-            independent: segment.parts[0].independent,
+            independent,
             parts: segment.parts,
             events: seg_events,
             bytes: bytes.freeze(),
@@ -367,6 +452,24 @@ impl CmafSegmenter {
         }));
         self.msn += 1;
         Ok(())
+    }
+
+    /// The first decoded picture can present after a later B-frame. Wait
+    /// for the first part boundary before freezing tfdt and elst in that case,
+    /// including when audio arrives before the first picture. Never defer a
+    /// budget fallback or a disjoint startup run that must already be flushed.
+    fn await_video_clock(&self) -> bool {
+        let mux = &self.mux;
+        !mux.initialized()
+            && mux.video_cfg.is_some()
+            && mux
+                .video
+                .samples
+                .first()
+                .is_none_or(|s| s.pts_ns != i128::from(s.dts_ns))
+            && mux.pending_samples() < self.config.max_pending_frames
+            && mux.pending_bytes < self.config.max_pending_bytes
+            && self.startup_cut_count().is_none()
     }
 
     /// Push one [`MediaFrame`] and collect any newly available init, parts and segments.
@@ -397,7 +500,7 @@ impl CmafSegmenter {
                 self.mux.push(next);
             }
         }
-        if self.mux.ready() {
+        if self.mux.ready() && !self.await_video_clock() {
             self.ensure_init(&mut pending_init, &mut events)?;
         }
         if let Some(init) = pending_init {

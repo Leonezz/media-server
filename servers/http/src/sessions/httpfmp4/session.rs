@@ -21,8 +21,8 @@ use observability::ObservabilityHub;
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, Grant, PlayIntent};
 use server_utils::playback::{LiveSubscription, Playback};
 use stream_center::{
-    errors::StreamCenterError, gop::MediaFrame, stream_center::StreamCenterHandle,
-    stream_source::PlayProtocol,
+    errors::StreamCenterError, events::TryRecvError, gop::MediaFrame,
+    stream_center::StreamCenterHandle, stream_source::PlayProtocol,
 };
 use stream_types::EndpointInfo;
 
@@ -30,7 +30,8 @@ use crate::sessions::{
     BoundedControl, STREAM_CENTER_CONTROL_TIMEOUT,
     cmaf_packager::MAX_CMAF_INIT_TIMEOUT,
     lookahead::{
-        Fmp4Profile, InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks,
+        InitialCodecError, InitialTracks, LookaheadError, MAX_FRAMES, MuxProfile,
+        resolve_mux_tracks,
     },
 };
 
@@ -218,11 +219,11 @@ impl HttpFmp4Session {
             has_audio,
             has_video,
             check_late_video,
-            pending,
-        } = match resolve_fmp4_tracks(
+            mut pending,
+        } = match resolve_mux_tracks(
             &mut subscription,
             &options,
-            Fmp4Profile::Continuous,
+            MuxProfile::Continuous,
             tokio::time::Instant::now() + self.config.init_timeout(),
             &mut expiry,
         )
@@ -250,13 +251,13 @@ impl HttpFmp4Session {
                 self.obs.close("lookahead_overflow");
                 return Err(HttpFmp4SessionError::from(limit));
             }
-            Err(InitialCodecError::NoCompatibleTracks) => {
+            Err(InitialCodecError::NoCompatibleTracks | InitialCodecError::UnsupportedAudio(_)) => {
                 self.obs.close("no_compatible_tracks");
                 return Err(HttpFmp4SessionError::NoCompatibleTracks);
             }
         };
 
-        let engine = match Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        let mut engine = match Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
             expect_video: has_video,
             expect_audio: has_audio,
             fragment_mode: self.config.fragment_mode(),
@@ -269,6 +270,47 @@ impl HttpFmp4Session {
             }
         };
 
+        // A snapshot can name the codec before we have seen its sample entry.
+        // Prepare the available header prefix on the very muxer the body will
+        // own. Do not wait for late configuration or consume the first sample.
+        for _ in 0..MAX_FRAMES {
+            let frame = match pending.pop_front() {
+                Some(frame) => frame,
+                None => match subscription.try_recv() {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) | Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Failed(error)) => {
+                        self.obs.close("lookahead_failed");
+                        return Err(error.into());
+                    }
+                },
+            };
+            if check_late_video && MuxProfile::Continuous.rejects_video_frame(&frame) {
+                self.obs.close("no_compatible_tracks");
+                return Err(HttpFmp4SessionError::NoCompatibleTracks);
+            }
+            if !frame.is_sequence_header() && !frame.is_metadata() {
+                pending.push_front(frame);
+                break;
+            }
+            match engine.push_frame_traced(&frame) {
+                Ok(trace) => {
+                    // Without samples neither init nor buffered emsgs can flush.
+                    debug_assert!(trace.all_chunks().next().is_none());
+                    if trace.accepted {
+                        self.obs.on_frame_observed(&frame);
+                    }
+                }
+                Err(error) => {
+                    self.obs.close("mux_init_failed");
+                    return Err(error.into());
+                }
+            }
+        }
+        if expiry.is_expired() {
+            self.obs.close("grant_expired");
+            return Err(HttpFmp4SessionError::Forbidden);
+        }
         self.obs.on_connected(
             subscription.publication(),
             subscription.id(),
@@ -410,7 +452,8 @@ impl Stream for HttpFmp4BodyStream {
             match next {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(frame)))
-                    if this.check_late_video && Fmp4Profile::rejects_video_frame(&frame) =>
+                    if this.check_late_video
+                        && MuxProfile::Continuous.rejects_video_frame(&frame) =>
                 {
                     this.teardown("no_compatible_tracks");
                     return Poll::Ready(Some(Err(HttpFmp4SessionError::NoCompatibleTracks)));

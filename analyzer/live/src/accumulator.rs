@@ -22,8 +22,8 @@ use analyzer_inputs::{
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        HttpBodyKind, ManifestKind, TapBoxPosition, TapDeliveryStep, TapDir, TapEvent,
-        TapFrameSource, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpAdmission,
+        HttpBodyKind, HttpResponseLane, ManifestKind, TapBoxPosition, TapDeliveryStep, TapDir,
+        TapEvent, TapFrameSource, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpAdmission,
         TapRtpSource, TapRtxSkip, TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
@@ -147,6 +147,40 @@ impl CaptureBytes {
             bytes.freeze()
         });
         self.frozen.snapshot(name, header)
+    }
+}
+
+fn http_head(
+    direction: TapDir,
+    status_code: Option<u16>,
+    raw_head: &[u8],
+) -> (HttpPartKind, String) {
+    if direction == TapDir::Tx {
+        let method = raw_head
+            .split(|&b| b == b' ')
+            .next()
+            .and_then(|token| std::str::from_utf8(token).ok())
+            .filter(|method| {
+                matches!(
+                    *method,
+                    "GET" | "POST" | "HEAD" | "OPTIONS" | "PUT" | "PATCH" | "DELETE" | "CONNECT"
+                )
+            });
+        (
+            HttpPartKind::Request,
+            method.map_or_else(
+                || "Request".to_owned(),
+                |method| format!("{method} request"),
+            ),
+        )
+    } else {
+        (
+            HttpPartKind::Response,
+            status_code.map_or_else(
+                || "Invalid or incomplete response".to_owned(),
+                |status| format!("{status} response"),
+            ),
+        )
     }
 }
 
@@ -332,6 +366,20 @@ struct HttpProgress {
     media: Option<MediaResponse>,
 }
 
+/// Concurrent responses share the arrival-ordered wire log, never a body
+/// cursor. These queues retain only references to already admitted records.
+#[derive(Default)]
+struct PairedHttp {
+    chunk: usize,
+    open_chunk: Option<(TransportId, usize)>,
+    body_offset: usize,
+    window: Option<Range<usize>>,
+    parts: VecDeque<(TransportId, Range<usize>)>,
+    selected: usize,
+    boxes: VecDeque<PendingBox>,
+    stream: Option<TapUnitId>,
+}
+
 impl HttpProgress {
     fn map_payload(
         &mut self,
@@ -410,6 +458,7 @@ pub struct LiveSessionAccumulator {
     ts_audio_tracks: HashMap<CodecKind, TrackId>,
     ts_audio_cursors: HashMap<TrackId, Option<(PacketId, usize)>>,
     http: HttpProgress,
+    paired: HashMap<HttpResponseLane, PairedHttp>,
     lineage: Lineage,
     video_track_idx: Option<usize>,
     rtsp_video_tracks: HashMap<String, TrackId>,
@@ -420,6 +469,7 @@ pub struct LiveSessionAccumulator {
     gop_index: u32,
     published_frames: usize,
     published_packets: usize,
+    published_transport: usize,
 }
 
 // A live viewer can keep the next sample. A local recording must account
@@ -444,6 +494,26 @@ impl LiveSessionAccumulator {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn for_capture(
+        name: impl Into<String>,
+        protocol: analyzer_core::LiveProtocol,
+        transport: analyzer_core::CaptureTransport,
+    ) -> Self {
+        use analyzer_inputs::formats::{FLV, MP4, MPEG_TS};
+
+        let format = protocol.input_format();
+        let mut live = Self::new(name, format);
+        live.draft.live_source = Some(analyzer_core::LiveSource {
+            protocol,
+            transport,
+            // HLS chooses between ISO BMFF and TS once media arrives.
+            container: (protocol != analyzer_inputs::protocols::HLS
+                && [FLV, MP4, MPEG_TS].contains(&format))
+            .then_some(format),
+        });
+        live
     }
 
     pub fn new(name: impl Into<String>, format: InputFormat) -> Self {
@@ -493,6 +563,7 @@ impl LiveSessionAccumulator {
             flv_failures: FailureCount::default(),
             mp4_failures: SampleFailures::Live(FailureCount::default()),
             http: HttpProgress::default(),
+            paired: HashMap::new(),
             lineage: Lineage::default(),
             video_track_idx: None,
             rtsp_video_tracks: HashMap::new(),
@@ -503,6 +574,7 @@ impl LiveSessionAccumulator {
             gop_index: 0,
             published_frames: 0,
             published_packets: 0,
+            published_transport: 0,
         }
     }
 
@@ -674,6 +746,9 @@ impl LiveSessionAccumulator {
         }
         if self.draft.frames.is_empty() && self.draft.packets.is_empty() {
             self.format = analyzer_inputs::formats::MPEG_TS;
+            if let Some(source) = &mut self.draft.live_source {
+                source.container = Some(self.format);
+            }
             self.builder = SessionBuilder::new(analyzer_inputs::formats::MPEG_TS, self.origin);
             analyzer_inputs::ingest::mpegts::install_live_mpegts(&mut self.draft);
         }
@@ -748,6 +823,7 @@ impl LiveSessionAccumulator {
                     codec_common::audio::AudioCodecCommon::OPUS => analyzer_inputs::codecs::OPUS,
                     codec_common::audio::AudioCodecCommon::MP3 => analyzer_inputs::codecs::MP3,
                     codec_common::audio::AudioCodecCommon::AC3 => analyzer_inputs::codecs::AC3,
+                    codec_common::audio::AudioCodecCommon::EAC3 => analyzer_inputs::codecs::EAC3,
                     other => CodecKind::Unknown(format!("{other:?}")),
                 };
                 *self
@@ -1433,6 +1509,7 @@ impl LiveSessionAccumulator {
                     TapRtpAdmission::BehindWindow => RtpAdmission::BehindWindow,
                     TapRtpAdmission::RetiredSource => RtpAdmission::RetiredSource,
                     TapRtpAdmission::UnexpectedPayloadType => RtpAdmission::UnexpectedPayloadType,
+                    TapRtpAdmission::AuxiliaryRejected => RtpAdmission::AuxiliaryRejected,
                     TapRtpAdmission::IngestFailed => RtpAdmission::IngestFailed,
                 };
                 self.record_rtp(ts_us, source, RtpDecision::Admission { seq, outcome });
@@ -1787,7 +1864,242 @@ impl LiveSessionAccumulator {
 
     pub(crate) fn finish_http(&mut self) -> bool {
         let mut changed = self.finish_chunk(Bytes::new(), true);
+        changed |= self.finish_paired(HttpResponseLane::Primary);
+        changed |= self.finish_paired(HttpResponseLane::Companion);
         for stream in self.mp4_streams.values_mut() {
+            changed |= stream.finish(&mut self.draft);
+        }
+        changed
+    }
+
+    pub(crate) fn push_http_head(
+        &mut self,
+        lane: HttpResponseLane,
+        now: Instant,
+        direction: TapDir,
+        status: Option<u16>,
+        raw: Bytes,
+    ) {
+        if self.paired.is_empty() {
+            // The initializations preceding a pair were serial requests.
+            self.finish_http();
+            self.http = HttpProgress::default();
+        }
+        self.finish_paired(lane);
+        self.paired.insert(lane, PairedHttp::default());
+        let (kind, summary) = http_head(direction, status, &raw);
+        self.append_http(
+            now.saturating_duration_since(self.start_instant)
+                .as_micros() as i64,
+            format!("{lane:?} · {summary}"),
+            WireRecord {
+                kind: kind.wire(),
+                chunk_number: None,
+                bytes: raw,
+                data_range: 0..0,
+                media: Vec::new(),
+            },
+        );
+    }
+
+    pub(crate) fn begin_paired_media(&mut self, lane: HttpResponseLane, window: Range<usize>) {
+        self.paired.entry(lane).or_default().window = Some(window);
+    }
+
+    pub(crate) fn push_paired_body(
+        &mut self,
+        lane: HttpResponseLane,
+        now: Instant,
+        kind: HttpBodyKind,
+        raw: Bytes,
+    ) {
+        // A size line and its delimiter can have another response's bytes
+        // between them. Keep each observation in its own physical record.
+        let state = self.paired.entry(lane).or_default();
+        let len = raw.len();
+        let (part, summary) = match kind {
+            HttpBodyKind::Body => (
+                HttpPartKind::Body,
+                format!("Body +{} · {len} B", state.body_offset),
+            ),
+            HttpBodyKind::ChunkSize { size } => {
+                state.chunk += 1;
+                (
+                    HttpPartKind::ChunkSize,
+                    format!("Chunk #{} · declared {size} B", state.chunk),
+                )
+            }
+            HttpBodyKind::ChunkData => (
+                HttpPartKind::ChunkData,
+                format!("Chunk #{} · data {len} B", state.chunk),
+            ),
+            HttpBodyKind::ChunkDelimiter => (
+                HttpPartKind::ChunkDelimiter,
+                format!("Chunk #{} · delimiter", state.chunk),
+            ),
+            HttpBodyKind::Trailers => (
+                HttpPartKind::Trailers,
+                format!("Last chunk #{} · trailers", state.chunk),
+            ),
+            HttpBodyKind::IncompleteChunk => {
+                let part = match state.open_chunk {
+                    Some((_, 0)) => HttpPartKind::Trailers,
+                    Some(_) => HttpPartKind::ChunkDelimiter,
+                    None => {
+                        state.chunk += 1;
+                        HttpPartKind::ChunkSize
+                    }
+                };
+                (part, format!("Chunk #{} · incomplete", state.chunk))
+            }
+        };
+        let data_len = if matches!(kind, HttpBodyKind::Body | HttpBodyKind::ChunkData) {
+            len
+        } else {
+            0
+        };
+        let chunk_number = (kind != HttpBodyKind::Body).then_some(state.chunk);
+        let id = self.append_http(
+            now.saturating_duration_since(self.start_instant)
+                .as_micros() as i64,
+            format!("{lane:?} · {summary}"),
+            WireRecord {
+                kind: part.wire(),
+                chunk_number,
+                bytes: raw,
+                data_range: 0..data_len,
+                media: Vec::new(),
+            },
+        );
+        let state = self.paired.get_mut(&lane).unwrap();
+        match kind {
+            HttpBodyKind::ChunkSize { size } => state.open_chunk = Some((id, size)),
+            HttpBodyKind::ChunkDelimiter
+            | HttpBodyKind::Trailers
+            | HttpBodyKind::IncompleteChunk => {
+                state.open_chunk = None;
+            }
+            HttpBodyKind::Body | HttpBodyKind::ChunkData => {
+                let start = state.body_offset;
+                state.body_offset += data_len;
+                let Some(window) = &state.window else {
+                    return;
+                };
+                let first = start.max(window.start);
+                let end = state.body_offset.min(window.end);
+                if first < end {
+                    state.parts.push_back((id, first - start..end - start));
+                    state.selected += end - first;
+                    self.drain_paired(lane, false);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn push_paired_box(
+        &mut self,
+        lane: HttpResponseLane,
+        now: Instant,
+        id: TapUnitId,
+        box_type: [u8; 4],
+        len: usize,
+        position: Option<TapBoxPosition>,
+    ) {
+        let Some(state) = self.paired.get_mut(&lane).filter(|s| s.window.is_some()) else {
+            return;
+        };
+        state.stream = Some(position.map_or(TapUnitId(0), |p| p.stream));
+        state.boxes.push_back(PendingBox {
+            timestamp_us: now
+                .saturating_duration_since(self.start_instant)
+                .as_micros() as i64,
+            id,
+            box_type,
+            position,
+            range: 0..len,
+        });
+        self.drain_paired(lane, false);
+    }
+
+    fn drain_paired(&mut self, lane: HttpResponseLane, closing: bool) -> bool {
+        // Commit each complete box immediately, even when the same read
+        // already contains the start of another box. A different response
+        // may complete a box before that remaining prefix is consumed.
+        let mut changed = false;
+        while let Some(state) = self.paired.get_mut(&lane) {
+            let complete = state
+                .boxes
+                .front()
+                .is_some_and(|b| b.range.len() <= state.selected);
+            if !complete && (!closing || state.selected == 0) {
+                break;
+            }
+            let next = if complete {
+                state.boxes.pop_front()
+            } else {
+                None
+            };
+            let mut remaining = next.as_ref().map_or(state.selected, |b| b.range.len());
+            state.selected -= remaining;
+            let start = self.wire_buf.len();
+            while remaining != 0 {
+                // selected counts the unconsumed suffixes of these records.
+                let (id, part) = state.parts.front_mut().unwrap();
+                let index = id.0 as usize;
+                if index < self.published_transport {
+                    self.builder.mark_prefix_changed();
+                }
+                let wire = self.draft.transport[index].wire.as_mut().unwrap();
+                let len = part.len().min(remaining);
+                let local = part.start..part.start + len;
+                let source = self.wire_buf.append_shared(wire.bytes.slice(local.clone()));
+                if let Some(last) = wire.media.last_mut()
+                    && last.source.end == source.start
+                    && last.wire_start + last.source.len() == local.start
+                {
+                    last.source.end = source.end;
+                } else {
+                    wire.media.push(WireMediaMapping {
+                        wire_start: local.start,
+                        source,
+                    });
+                }
+                remaining -= len;
+                part.start = local.end;
+                if Range::is_empty(part) {
+                    state.parts.pop_front();
+                }
+            }
+            changed = true;
+            let Some(b) = next else {
+                // Terminal bytes of an incomplete box have no packet.
+                break;
+            };
+            let packet = mp4::push_box(
+                &mut self.draft,
+                b.box_type,
+                start..self.wire_buf.len(),
+                b.timestamp_us,
+            );
+            self.record_box(b.id, packet, b.position);
+        }
+        changed
+    }
+
+    fn finish_paired(&mut self, lane: HttpResponseLane) -> bool {
+        let mut changed = self.drain_paired(lane, true);
+        let Some(state) = self.paired.remove(&lane) else {
+            return false;
+        };
+        if let Some((id, _)) = state.open_chunk {
+            let index = id.0 as usize;
+            if index < self.published_transport {
+                self.builder.mark_prefix_changed();
+            }
+            self.draft.transport[index].summary.push_str(" · truncated");
+            changed = true;
+        }
+        if let Some(stream) = state.stream.and_then(|id| self.mp4_streams.get_mut(&id)) {
             changed |= stream.finish(&mut self.draft);
         }
         changed
@@ -1817,6 +2129,9 @@ impl LiveSessionAccumulator {
         let Some(end) = media.next_box.checked_add(len) else {
             return;
         };
+        if let Some(source) = &mut self.draft.live_source {
+            source.container = Some(analyzer_inputs::formats::MP4);
+        }
         media.pending.push_back(PendingMedia::Box(PendingBox {
             timestamp_us: now
                 .saturating_duration_since(self.start_instant)
@@ -2147,30 +2462,39 @@ impl LiveSessionAccumulator {
         let media = self
             .http
             .map_payload(&bytes, data_range.clone(), &mut self.wire_buf);
+        self.append_http(
+            timestamp_us,
+            summary,
+            WireRecord {
+                kind: kind.wire(),
+                chunk_number: (kind == HttpPartKind::Chunk).then_some(self.http.chunk),
+                bytes,
+                data_range,
+                media: media.into_iter().collect(),
+            },
+        );
+        self.drain_http_boxes();
+    }
+
+    fn append_http(&mut self, timestamp_us: i64, summary: String, wire: WireRecord) -> TransportId {
         let index = self.draft.transport.len();
+        let id = TransportId(index as u32);
         self.draft.transport.push(TransportEvent {
-            id: TransportId(index as u32),
+            id,
             index,
             timestamp_us,
-            direction: if kind == HttpPartKind::Request {
-                "Tx"
-            } else {
-                "Rx"
+            direction: match wire.kind.direction {
+                analyzer_core::WireDirection::Tx => "Tx",
+                analyzer_core::WireDirection::Rx => "Rx",
             }
             .to_owned(),
             protocol: "HTTP".to_owned(),
             summary,
             byte_range: 0..0,
-            inspect_target: kind.wire().target,
-            wire: Some(WireRecord {
-                kind: kind.wire(),
-                chunk_number: (kind == HttpPartKind::Chunk).then_some(self.http.chunk),
-                bytes,
-                data_range,
-                media,
-            }),
+            inspect_target: wire.kind.target,
+            wire: Some(wire),
         });
-        self.drain_http_boxes();
+        id
     }
 
     fn handle_signaling(&mut self, ts_us: i64, sig: TapSignalingEvent) {
@@ -2204,40 +2528,7 @@ impl LiveSessionAccumulator {
                     .then_some([0; FLVHeader::LEN]),
                     ..HttpProgress::default()
                 };
-                let (kind, summary) = if direction == TapDir::Tx {
-                    let method = raw_head
-                        .split(|&b| b == b' ')
-                        .next()
-                        .and_then(|token| std::str::from_utf8(token).ok())
-                        .filter(|method| {
-                            matches!(
-                                *method,
-                                "GET"
-                                    | "POST"
-                                    | "HEAD"
-                                    | "OPTIONS"
-                                    | "PUT"
-                                    | "PATCH"
-                                    | "DELETE"
-                                    | "CONNECT"
-                            )
-                        });
-                    (
-                        HttpPartKind::Request,
-                        method.map_or_else(
-                            || "Request".to_owned(),
-                            |method| format!("{method} request"),
-                        ),
-                    )
-                } else {
-                    (
-                        HttpPartKind::Response,
-                        status_code.map_or_else(
-                            || "Invalid or incomplete response".to_owned(),
-                            |status| format!("{status} response"),
-                        ),
-                    )
-                };
+                let (kind, summary) = http_head(direction, status_code, &raw_head);
                 return self.record_http(ts_us, kind, summary, 0..0, raw_head);
             }
             TapSignalingEvent::Sdp {
@@ -2538,6 +2829,7 @@ impl LiveSessionAccumulator {
         let source = self.wire_buf.snapshot(&self.name);
         self.published_frames = self.draft.frames.len();
         self.published_packets = self.draft.packets.len();
+        self.published_transport = self.draft.transport.len();
         source
     }
 
@@ -2576,6 +2868,40 @@ mod tests {
         FrameType,
         video::{VideoCodecCommon, VideoFrameUnit},
     };
+
+    #[test]
+    fn unbound_auxiliary_packets_are_distinct_from_ingest_failures() {
+        for (decision, outcome) in [
+            (
+                TapRtpAdmission::AuxiliaryRejected,
+                RtpAdmission::AuxiliaryRejected,
+            ),
+            (TapRtpAdmission::IngestFailed, RtpAdmission::IngestFailed),
+        ] {
+            let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+            live.push_tap_event(
+                Instant::now(),
+                TapEvent::Qos(TapQosEvent::RtpAdmission {
+                    source: TapRtpSource {
+                        unit: TapUnitId(8),
+                        track_key: 1,
+                        media_ssrc: None,
+                        generation: None,
+                    },
+                    seq: 42,
+                    decision,
+                }),
+            );
+            let session = live.snapshot().unwrap();
+            let evidence = session.queries().rtp_evidence(TransportId(0)).unwrap();
+            assert_eq!(
+                evidence.decision,
+                RtpDecision::Admission { seq: 42, outcome }
+            );
+            assert_eq!((evidence.packet_id, evidence.generation), (None, None));
+            assert!(session.frames.is_empty());
+        }
+    }
 
     #[test]
     fn reconstructed_flv_preamble_follows_accepted_tags_and_keeps_earlier_snapshots() {

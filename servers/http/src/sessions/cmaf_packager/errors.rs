@@ -24,8 +24,12 @@ pub enum CmafPackagerError {
     Mp4AdapterError(#[from] Mp4AdapterError),
     #[error("CMAF initialization budget exhausted")]
     LookaheadOverflow(#[source] std::sync::Arc<yams_diagnostics::ContextError>),
-    #[error("stream has no compatible tracks for HLS/CMAF playback")]
+    #[error("CMAF media retention limit: {0}")]
+    WindowLimit(#[source] super::window::WindowLimit),
+    #[error("stream has no compatible tracks for the requested segment format")]
     NoCompatibleTracks,
+    #[error("unsupported audio track {1:?} for {0:?}")]
+    UnsupportedAudio(super::SegmentFormat, codec_common::audio::AudioCodecCommon),
     #[error("HLS/CMAF asset not found")]
     NotFound,
     #[error("timed out waiting for CMAF initialization segment")]

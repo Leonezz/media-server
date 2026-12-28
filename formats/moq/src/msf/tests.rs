@@ -306,6 +306,106 @@ fn msf_bad_members_preserve_prefix_and_fail_in_both_entry_points() {
 }
 
 #[test]
+fn msf_770_render_and_alternate_ids_keep_their_signed_wire_ranges_and_distinct_scopes() {
+    let raw = r#"{"version":"draft-02","tracks":[
+      {"name":"a","packaging":"loc","isLive":true,"renderGroup":-7,"targetLatency":80},
+      {"name":"b","packaging":"loc","isLive":false,"renderGroup":-7},
+      {"name":"c","packaging":"loc","isLive":true,"altGroup":-7,"targetLatency":90}
+    ]}"#;
+    let report = MsfCatalogDocument::inspect_text(raw);
+    assert_eq!(
+        report.parsed.unwrap(),
+        MsfCatalogDocument::parse_text(raw).unwrap()
+    );
+    for path in ["tracks.item[0].renderGroup", "tracks.item[2].altGroup"] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.value, wire_codec::SyntaxValue::Int(-7));
+        assert_eq!(&raw[node.span.byte_range()], "-7");
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    // A non-live middle entry must not hide the conflict with the first one.
+    let conflict = raw.replace("altGroup", "renderGroup");
+    assert!(MsfCatalogDocument::parse_text(&conflict).is_err());
+    assert!(MsfCatalogDocument::inspect_text(&conflict).parsed.is_err());
+    // A dependency names render groups only.
+    let alt_only = raw.replace(r#""renderGroup":-7"#, r#""depends":[-7]"#);
+    assert!(MsfCatalogDocument::parse_text(&alt_only).is_err());
+}
+
+#[test]
+fn msf_770_playout_settings_are_compared_within_each_group_after_all_edits() {
+    let pair = |left: &str, right: &str| {
+        format!(
+            r#"{{"version":"draft-02","tracks":[
+               {{"name":"left","packaging":"loc","codec":"vp8","bitrate":64000,"framerate":30,{left}}},
+               {{"name":"right","packaging":"loc","codec":"vp8","bitrate":64000,"framerate":30,{right}}}
+            ]}}"#
+        )
+    };
+    for field in ["renderGroup", "altGroup"] {
+        let live = |attr: &str| format!(r#""isLive":true,"{field}":1{attr}"#);
+        for (left, right) in [
+            (r#","targetLatency":100"#, r#","targetLatency":200"#),
+            (r#","targetLatency":100"#, ""),
+            (r#","buffers":{"min":2}"#, r#","buffers":{"min":3}"#),
+            (r#","buffers":{"target":2}"#, r#","buffers":{"max":2}"#),
+            (r#","buffers":{}"#, ""),
+        ] {
+            let raw = pair(&live(left), &live(right));
+            assert!(MsfCatalogDocument::parse_text(&raw).is_err(), "{raw}");
+            assert!(
+                MsfCatalogDocument::inspect_text(&raw).parsed.is_err(),
+                "{raw}"
+            );
+        }
+        snapshot(&pair(
+            &live(r#","targetLatency":100"#),
+            &format!(r#""isLive":false,"{field}":1,"buffers":{{"min":9}}"#),
+        ));
+        snapshot(&pair(
+            &live(r#","buffers":{"min":2,"target":4,"future":1}"#),
+            &live(r#","buffers":{"target":4,"min":2,"other":true}"#),
+        ));
+    }
+    snapshot(&pair(
+        r#""isLive":true,"renderGroup":0,"targetLatency":100"#,
+        r#""isLive":true,"altGroup":0,"targetLatency":200"#,
+    ));
+    snapshot(&pair(
+        r#""isLive":true,"renderGroup":1,"accessibleWindowTime":10"#,
+        r#""isLive":true,"renderGroup":1,"accessibleWindowTime":20"#,
+    ));
+    for live in [true, false] {
+        let raw = pair(
+            r#""isLive":true,"altGroup":1,"accessibleWindowTime":10"#,
+            &format!(r#""isLive":{live},"altGroup":1,"accessibleWindowTime":20"#),
+        );
+        assert!(MsfCatalogDocument::parse_text(&raw).is_err(), "{raw}");
+    }
+    let base = r#""isLive":true,"renderGroup":1,"targetLatency":100"#;
+    let mut catalog = snapshot(&pair(base, base));
+    let original = catalog.clone();
+    let update = |suffix: &str| {
+        delta(&format!(
+            r#"{{"generatedAt":4,"deltaUpdate":[
+          {{"op":"update","tracks":[{{"parentName":"left","targetLatency":200}}]}}{suffix}
+        ]}}"#
+        ))
+    };
+    assert!(catalog.apply_delta(&update("")).is_err());
+    assert_eq!(catalog, original);
+    catalog
+        .apply_delta(&update(
+            r#",{"op":"update","tracks":[{"parentName":"right","targetLatency":200}]}"#,
+        ))
+        .unwrap();
+    assert!(catalog.tracks.iter().all(|t| t.target_latency == Some(200)));
+}
+
+#[test]
 fn malformed_documents_have_the_same_failure_in_parse_and_inspection() {
     for raw in [
         r#"{"version":1,"tracks":[]}"#,

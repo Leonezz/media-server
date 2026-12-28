@@ -201,7 +201,7 @@ pub fn record_properties(
             chunk_number: None,
             data_range: 0..bytes.len(),
             bytes,
-            media: None,
+            media: Vec::new(),
         }),
     });
 }

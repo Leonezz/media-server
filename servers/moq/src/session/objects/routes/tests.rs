@@ -324,6 +324,174 @@ async fn initial_and_updated_fills_resolve_priority_and_order_independently_of_l
     }
 }
 
+async fn namespace_subscription() -> (Router, Session, Session, Key, Key) {
+    let mut router = router();
+    let (mut publisher, mut viewer) = (peer(&mut router), peer(&mut router));
+    let owner = key(&publisher, 0);
+    router.namespace(owner, name().namespace, grant(&router, &publisher).await);
+    assert!(matches!(next(&mut publisher), Action::Namespace(id) if id == owner.id));
+    let reader = subscribe(&mut router, &viewer, 0, vec![]).await;
+    let Action::Start(ticket, Start::Subscribe(track, _, None)) = next(&mut publisher) else {
+        panic!("missing upstream SUBSCRIBE")
+    };
+    assert_eq!(track, name());
+    let source = key(&publisher, 1);
+    router.started(publisher.id, ticket, Some(source.id));
+    router.connected(source, track, None, vec![]);
+    assert!(matches!(next(&mut viewer), Action::Subscribe(id, ..) if id == reader.id));
+
+    (router, publisher, viewer, source, reader)
+}
+
+#[tokio::test(start_paused = true)]
+async fn namespace_publisher_drop_drains_objects_before_one_boundary_and_the_actual_reason() {
+    for (draining, expected) in [(false, Done::InternalError), (true, Done::GoingAway)] {
+        let (mut router, publisher, mut viewer, source, reader) = namespace_subscription().await;
+        if draining {
+            publisher.submit(
+                Command::Event(Box::new(Event::GoawayReceived {
+                    new_session_uri: String::new(),
+                    timeout: None,
+                })),
+                1,
+            );
+            router.advance().await;
+            quiet(&mut viewer);
+        }
+        // Both objects are still in the router FIFO when the owner drops. Its
+        // prepaid Leave must follow them even without a subgroup FIN or PUBLISH_DONE.
+        for index in [0, 1] {
+            publisher.submit(
+                Command::Event(Box::new(Event::Object {
+                    request_id: source.id,
+                    event: object(index, 9),
+                })),
+                1,
+            );
+        }
+        drop(publisher);
+        for index in [0, 1] {
+            router.advance().await;
+            expect_object(&mut viewer, index);
+            quiet(&mut viewer);
+        }
+        assert!(router.readers.contains_key(&reader));
+        router.advance().await;
+        expect_boundary(&mut viewer, Some(Reset::SessionClosed));
+        assert!(
+            matches!(next(&mut viewer), Action::Done(id, code) if id == reader.id && code == expected)
+        );
+        quiet(&mut viewer);
+        assert!(!viewer.stop.is_cancelled());
+        assert!(!router.peers.contains_key(&source.peer));
+        assert!(router.namespaces.is_empty() && router.sources.is_empty());
+        assert!(router.readers.is_empty() && router.tracks.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn upstream_cancellation_and_rejection_do_not_announce_a_migration() {
+    let id = RequestId(1);
+    let rejected = |error_code| Event::RequestRejected {
+        request_id: id,
+        error_code,
+        retry_after: None,
+        reason_bytes: 0,
+    };
+    for (event, expected) in [
+        (
+            Event::RequestCancelled { request_id: id },
+            Done::InternalError,
+        ),
+        (rejected(Code::InternalError), Done::InternalError),
+        (rejected(Code::ExpiredAuthToken), Done::ExpiredAuthToken),
+        (rejected(Code::GoingAway), Done::GoingAway),
+        (rejected(Code::Unauthorized), Done::Unauthorized),
+        (rejected(Code::ExcessiveLoad), Done::ExcessiveLoad),
+    ] {
+        let (mut router, publisher, mut viewer, source, reader) = namespace_subscription().await;
+        assert_eq!(source.id, id);
+        router.event(source.peer, Box::new(event));
+        assert!(
+            matches!(next(&mut viewer), Action::Done(done, code) if done == reader.id && code == expected)
+        );
+        drop(publisher);
+        router.advance().await;
+        quiet(&mut viewer);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn goaway_is_local_to_its_peer_or_request_and_the_last_source_decides() {
+    for request_only in [false, true] {
+        let (mut router, mut first, mut viewer, upstream, reader) = namespace_subscription().await;
+        let mut second = peer(&mut router);
+        let direct = publish(&mut router, &mut second, vec![]).await;
+        let event = if request_only {
+            Event::RequestGoaway {
+                request_id: upstream.id,
+                new_session_uri: String::new(),
+                timeout: None,
+            }
+        } else {
+            Event::GoawayReceived {
+                new_session_uri: String::new(),
+                timeout: None,
+            }
+        };
+        router.event(first.id, Box::new(event));
+        if request_only {
+            assert!(
+                matches!(next(&mut first), Action::Cancel(id, Reset::GoingAway) if id == upstream.id)
+            );
+            assert_eq!(router.peers[&first.id].on_disconnect, Done::InternalError);
+        }
+        drop(first);
+        router.advance().await;
+        quiet(&mut viewer);
+        router.receive(direct, object(0, 1));
+        expect_object(&mut viewer, 0);
+        router.event(
+            second.id,
+            Box::new(Event::RequestCancelled {
+                request_id: direct.id,
+            }),
+        );
+        expect_boundary(&mut viewer, Some(Reset::SessionClosed));
+        assert!(
+            matches!(next(&mut viewer), Action::Done(id, Done::InternalError) if id == reader.id)
+        );
+        drop(second);
+        router.advance().await;
+        quiet(&mut viewer);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_goaway_does_not_override_an_explicit_publish_done() {
+    let (mut router, publisher, mut viewer, source, reader) = namespace_subscription().await;
+    router.event(
+        source.peer,
+        Box::new(Event::GoawayReceived {
+            new_session_uri: String::new(),
+            timeout: None,
+        }),
+    );
+    quiet(&mut viewer);
+    router.event(
+        source.peer,
+        Box::new(Event::PublishDone {
+            request_id: source.id,
+            status_code: Done::TrackEnded,
+            stream_count: 0,
+        }),
+    );
+    assert!(matches!(next(&mut viewer), Action::Done(id, Done::TrackEnded) if id == reader.id));
+    drop(publisher);
+    router.advance().await;
+    quiet(&mut viewer);
+}
+
 #[tokio::test]
 async fn rendezvous_waits_for_confirmation_and_late_start_cannot_reopen_a_cancelled_request() {
     let mut router = router();
@@ -908,7 +1076,7 @@ async fn expiry_and_prepaid_cleanup_survive_a_full_router_mailbox() {
     ));
     assert!(router.readers.is_empty());
     for _ in 0..COMMANDS {
-        reader.submit(Command::Retired(RequestId(0)), 1);
+        reader.submit(Command::Retired(RequestId(0), Done::InternalError), 1);
     }
     assert_eq!(router.slots.available_permits(), 0);
     drop(publisher);

@@ -212,7 +212,8 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         has_video: true,
         has_audio: false,
         cenc: None,
-    });
+    })
+    .unwrap();
     let live_pre_part =
         win.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "");
     assert!(live_pre_part.part_inf.is_some());
@@ -233,7 +234,8 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         bytes: Bytes::from_static(b"seg0"),
         archive_bytes: Bytes::from_static(b"seg0"),
         raw_moof_mdat: Bytes::from_static(b"seg0"),
-    });
+    })
+    .unwrap();
     win.mark_ended();
     let ended_no_parts =
         win.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "");

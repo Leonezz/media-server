@@ -16,6 +16,7 @@ use moq_formats::{
         params::{GroupOrder, LocationFilter, TrackPropertySummary},
     },
 };
+use moq_proto::moqt_engine::{FetchResponseState, fetch_record_location};
 use tokio_util::bytes::Bytes;
 
 use super::cache::{
@@ -50,10 +51,7 @@ enum Waiting {
 }
 
 struct Snapshot {
-    start: Location,
-    end: Location,
-    largest: Option<Location>,
-    largest_pending: bool,
+    response: FetchResponseState,
     track_properties: Vec<RawKeyValuePair>,
     max_cache_duration: Option<Duration>,
 }
@@ -111,21 +109,6 @@ impl Expiry {
     }
 }
 
-pub(super) fn location(record: &FetchObjectRecord) -> Option<Location> {
-    match record {
-        FetchObjectRecord::Object {
-            group_id,
-            object_id,
-            ..
-        } => Some(Location {
-            group: *group_id,
-            object: *object_id,
-        }),
-        FetchObjectRecord::EndOfRange { end, .. } => Some(*end),
-        FetchObjectRecord::EndOfGroup | FetchObjectRecord::EndOfTrack => None,
-    }
-}
-
 fn property_bytes(pair: &RawKeyValuePair) -> usize {
     match &pair.value {
         RawParamValue::Bytes(value) => value.len(),
@@ -172,14 +155,13 @@ pub(super) fn checked_properties(
 impl Snapshot {
     fn new(
         filter: LocationFilter,
+        order: GroupOrder,
         largest: Option<Location>,
         track_properties: Vec<RawKeyValuePair>,
         remaining: &mut usize,
     ) -> Result<Self, RequestErrorCode> {
-        // Absence of LARGEST_OBJECT only gives a bound for finite requests.
-        let bound = largest.or(SubscriptionRange::new(filter, None).end());
-        let (start, end) =
-            SubscriptionRange::fetch(filter, bound).ok_or(RequestErrorCode::InvalidRange)?;
+        let response = FetchResponseState::try_new(filter, order, largest)
+            .map_err(|_| RequestErrorCode::InvalidRange)?;
         charge(
             remaining,
             track_properties.capacity() * size_of::<RawKeyValuePair>(),
@@ -189,53 +171,16 @@ impl Snapshot {
         }
         let summary = checked_properties(&track_properties)?;
         Ok(Self {
-            start,
-            end,
-            largest,
-            largest_pending: largest == Some(end),
+            response,
             track_properties,
             max_cache_duration: summary.max_cache_duration,
         })
     }
 
-    fn observe(
-        &mut self,
-        order: GroupOrder,
-        previous: Option<&Entry>,
-        record: &FetchObjectRecord,
-    ) -> Result<(), RequestErrorCode> {
-        if let Some(at) = location(record) {
-            if !(self.start..=self.end).contains(&at) {
-                return Err(RequestErrorCode::MalformedTrack);
-            }
-            // Crossing into a lower group implicitly closes the first one
-            // (§3.2.2). An unmarked gap cannot include a known published ID.
-            if self.largest_pending
-                && (at == self.end
-                    || (order == GroupOrder::Descending && at.group < self.end.group))
-            {
-                match record {
-                    FetchObjectRecord::Object { .. } if at == self.end => {}
-                    FetchObjectRecord::EndOfRange { kind, .. }
-                        if *kind != FetchRangeKind::NonExistent => {}
-                    _ => return Err(RequestErrorCode::MalformedTrack),
-                }
-                self.largest_pending = false;
-            }
-        } else {
-            // The wire state already required an immediately preceding Object.
-            let at = previous
-                .and_then(|(r, _)| location(r))
-                .ok_or(RequestErrorCode::MalformedTrack)?;
-            if (matches!(record, FetchObjectRecord::EndOfTrack) && self.largest != Some(at))
-                || self
-                    .largest
-                    .is_some_and(|last| last.group == at.group && last > at)
-            {
-                return Err(RequestErrorCode::MalformedTrack);
-            }
-        }
-        Ok(())
+    fn observe(&mut self, record: &FetchObjectRecord) -> Result<(), RequestErrorCode> {
+        self.response
+            .observe(record)
+            .map_err(|_| RequestErrorCode::MalformedTrack)
     }
 }
 
@@ -280,8 +225,8 @@ impl PendingFetch {
             .validate_opaque(&record, &raw_properties)
             .map_err(|_| RequestErrorCode::MalformedTrack)?;
         if let Waiting::Fin(snapshot) = &mut pending.waiting {
-            snapshot.observe(pending.order, pending.records.last(), &record)?;
-        } else if let Some(at) = location(&record)
+            snapshot.observe(&record)?;
+        } else if let Some(at) = fetch_record_location(&record)
             && !SubscriptionRange::new(pending.filter, None).permits(at, at)
         {
             return Err(RequestErrorCode::MalformedTrack);
@@ -303,14 +248,13 @@ impl PendingFetch {
         }
         let mut snapshot = Snapshot::new(
             pending.filter,
+            pending.order,
             largest,
             track_properties,
             &mut pending.remaining,
         )?;
-        let mut previous = None;
-        for entry in &pending.records {
-            snapshot.observe(pending.order, previous, &entry.0)?;
-            previous = Some(entry);
+        for (record, _) in &pending.records {
+            snapshot.observe(record)?;
         }
         if let Waiting::Response { finished_at } = pending.waiting {
             return pending.complete(snapshot, Ok(finished_at)).map(Some);
@@ -359,28 +303,26 @@ impl Collecting {
         snapshot: Snapshot,
         termination: Result<Instant, FetchRangeKind>,
     ) -> Result<FetchResult, RequestErrorCode> {
+        let (start, end) = snapshot.response.bounds();
+        let largest = snapshot.response.largest_in_range();
         match termination {
-            Ok(_) if snapshot.largest_pending => return Err(RequestErrorCode::MalformedTrack),
-            Ok(_) => {}
+            Ok(_) => snapshot
+                .response
+                .finish()
+                .map_err(|_| RequestErrorCode::MalformedTrack)?,
             Err(kind) => {
-                if !append_missing(
-                    &mut self.records,
-                    snapshot.start,
-                    snapshot.end,
-                    self.order,
-                    kind,
-                ) {
+                if !append_missing(&mut self.records, start, end, self.order, kind) {
                     return Err(RequestErrorCode::ExcessiveLoad);
                 }
             }
         }
         Ok(FetchResult {
-            largest: snapshot.largest.filter(|last| *last <= snapshot.end),
+            largest,
             track_properties: snapshot.track_properties,
             records: self.records,
             expiry: snapshot.max_cache_duration.map(|duration| Expiry::Origin {
-                start: snapshot.start,
-                end: snapshot.end,
+                start,
+                end,
                 order: self.order,
                 duration,
                 received_at: self.received_at,
@@ -467,7 +409,7 @@ impl FetchResult {
             if !matches!(record, FetchObjectRecord::EndOfRange { .. }) {
                 cache.observe_fetch(record, raw, received, previous, limit, now)?;
             }
-            previous = location(record);
+            previous = fetch_record_location(record);
         }
         Ok(())
     }
@@ -530,7 +472,7 @@ impl FetchResult {
                 .deadline(seen, record)
                 .is_some_and(|until| until <= now);
             seen += 1;
-            if let Some(end) = location(record) {
+            if let Some(end) = fetch_record_location(record) {
                 previous = Some((end, expired));
                 if expired
                     && !matches!(

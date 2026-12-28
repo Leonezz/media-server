@@ -401,7 +401,18 @@ impl SessionFactory<'_> {
         {
             check_whep_audio(codec)?;
         }
+        let is_aac = audio.codec() == Some(codec_common::audio::AudioCodecCommon::AAC);
+        let aac = if is_aac && options.tracks().audio() {
+            desc.audio_config.as_ref().and_then(|config| {
+                webrtc_proto::negotiate::AacHbrParameters::from_config(config)
+                    .ok()
+                    .map(Box::new)
+            })
+        } else {
+            None
+        };
         let has_audio = options.tracks().audio()
+            && (!is_aac || aac.is_some())
             && audio
                 .codec()
                 .is_some_and(webrtc_proto::negotiate::is_webrtc_audio_codec);
@@ -437,6 +448,7 @@ impl SessionFactory<'_> {
                 .collect(),
             preferred_video_codec: video.codec(),
             preferred_audio_codec: audio.codec(),
+            aac,
         };
 
         let params = ServerDescriptionParams {

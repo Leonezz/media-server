@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { BoxParser, createFile } from 'mp4box';
 import { YamsApiClient } from '../src/core/api-client.ts';
 import { useStudioStore } from '../src/core/store.ts';
-import { publishFromBrowser, useBrowserPublishStore } from '../src/components/drawer/browser-publish-store.ts';
+import { browserPublishTarget, publishFromBrowser, useBrowserPublishStore } from '../src/components/drawer/browser-publish-store.ts';
 import { uploadCmaf } from '../src/core/media/cmaf-publish.ts';
 import { buildMediaCommand, httpPlaybackCommands, shellQuote, cmafLiveCommand } from '../src/core/media/commands.ts';
 import { nextPlayableTime, startFmp4 } from '../src/core/media/fmp4-client.ts';
@@ -22,6 +22,8 @@ test('stream routes preserve case and literal escapes exactly once', () => {
     assert.equal(currentStreamRoute(path), null);
   }
   const options = compareRequest(new URLSearchParams('protocol=dash&tracks=video&layer=Base&flv=standard&replayGops=4'));
+  assert.deepEqual(compareRequest(new URLSearchParams('protocol=dash-isoff&tracks=video&layer=Base&replayGops=4')),
+    { protocol: 'dash-isoff', options: { tracks: 'video', layer: 'Base' } });
   assert.deepEqual(options, { protocol: 'dash', options: { tracks: 'video', layer: 'Base' } });
   assert.equal(compareRequest(new URLSearchParams('protocol=constructor')), null);
 });
@@ -96,7 +98,8 @@ test('fMP4 diagnoses the actual initialization codecs only after MediaSource rej
   t.mock.method(URL, 'createObjectURL', value => { source = value; return 'blob:media'; });
   t.mock.method(globalThis, 'fetch', async () => new Response(init));
   for (const [type, codec, issue] of [
-    ['ac-3', 'ac-3', 'mp4Ac3Codecs'], ['mp4a', 'mp4a.6b', 'mp4MpegAudioCodecs'],
+    ['ac-3', 'ac-3', 'mp4Ac3Codecs'], ['ec-3', 'ec-3', 'mp4Eac3Codecs'],
+    ['mp4a', 'mp4a.6b', 'mp4MpegAudioCodecs'],
     ['mp4a', 'mp4a.69', 'mp4MpegAudioCodecs'], ['Opus', 'opus', 'mp4Codecs'],
   ]) {
     const file = createFile();
@@ -143,6 +146,21 @@ test('MP4 initialization keeps distinct parser failures behind the same reviewed
     assert.equal(error.cause.module, 'BoxParser');
     assert.match(error.cause.message, expected);
   }
+});
+
+test('a standard FLV 406 explains track selection without displaying foreign response text', async t => {
+  let status = 406;
+  t.mock.method(globalThis, 'fetch', async () => new Response('PRIVATE_BODY', { status }));
+  const run = hint => readLiveBody(target.httpBaseUrl, new AbortController().signal, assert.fail, assert.fail, hint);
+  await assert.rejects(run('standardFlvRejected'), error => {
+    const message = MediaFailure.text(error);
+    for (const field of ['406', 'tracks=video', 'flv=enhanced']) assert.ok(message.includes(field));
+    assert.doesNotMatch(message, /PRIVATE_BODY/);
+    return true;
+  });
+  await assert.rejects(run(), { code: 'liveRequest' });
+  status = 403;
+  await assert.rejects(run('standardFlvRejected'), { code: 'liveRequest' });
 });
 
 test('a live reader binds its own response ID and cancels on decoder failure, without attaching credentials', async (t) => {
@@ -203,7 +221,7 @@ test('HTTP playback commands and the launch controls use the same protocols and 
   assert.match(command, /-an[\s\\]+-movflags \+empty_moov\+default_base_moof\+frag_keyframe -f mp4 -method POST/);
   assert.ok(command.endsWith("'" + target.httpBaseUrl + "/cmaf/v1/Live/Cam%2B1'"));
   assert.throws(() => buildMediaCommand({ ...options, cliKind: 'cmaf_pub', cliVideoCodec: 'vp8' }), /VP8/);
-  assert.deepEqual(httpPlaybackCommands.map(c => c.protocol).sort(), ['dash', 'hls', 'httpflv', 'httpfmp4']);
+  assert.deepEqual(httpPlaybackCommands.map(c => c.protocol).sort(), ['dash', 'dash-isoff', 'hls', 'hls-ts', 'httpflv', 'httpfmp4']);
   for (const { id, protocol } of httpPlaybackCommands) {
     const cmd = buildMediaCommand({ ...options, cliKind: id });
     assert.equal(cmd, 'ffplay ' + shellQuote(mediaUrl(protocol, target, options.playback)));
@@ -232,7 +250,19 @@ test('FFmpeg examples enforce muxer restrictions and let AC-3 packets populate d
   });
   assert.match(play('rtmp_play', 'auto'), /ffplay -rtmp_enhanced_codecs ac-3 /);
   assert.doesNotMatch(play('rtmp_play', 'video'), /enhanced_codecs/);
+  const eac3 = tracks => buildMediaCommand({
+    ...options, cliKind: 'rtmp_play', cliAudio: 'none', media: { audioCodec: 'EAC3' }, playback: { tracks },
+  });
+  assert.match(eac3('auto'), /ffplay -rtmp_enhanced_codecs ec-3 /);
+  assert.doesNotMatch(eac3('video'), /enhanced_codecs/);
   assert.throws(() => play('httpflv_play', 'audio'), { code: 'standardFlvAc3' });
+  const dashMp3 = (cliKind, audioSampleRate) => buildMediaCommand({
+    ...options, cliKind, cliAudio: 'none', media: { audioCodec: 'MP3', audioSampleRate }, playback: { tracks: 'audio' },
+  });
+  assert.match(dashMp3('dash-isoff_play', 44100), /manifest-isoff\.mpd\?tracks=audio'/);
+  assert.match(dashMp3('dash-isoff_play', 22050), /manifest-isoff\.mpd\?tracks=audio'/);
+  assert.throws(() => dashMp3('dash-isoff_play', 8000), { code: 'mp4Mpeg25' });
+  assert.throws(() => dashMp3('dash_play', 44100), { code: 'cmafMp3' });
   assert.match(play('httpflv_play', 'video'), /tracks=video/);
   const flvPlay = (playback, videoCodec = 'HEVC') => buildMediaCommand({
     ...options, cliKind: 'httpflv_play', cliAudio: 'none', media: { audioCodec: 'MP3', videoCodec }, playback,
@@ -244,7 +274,13 @@ test('FFmpeg examples enforce muxer restrictions and let AC-3 packets populate d
   const playVideo = (cliKind, videoCodec, tracks = 'auto') => buildMediaCommand({
     ...options, cliKind, cliAudio: 'none', media: { videoCodec, audioCodec: 'AAC' }, playback: { tracks },
   });
-  for (const kind of ['rtmp_play', 'rtsp_play', 'httpflv_play', 'httpfmp4_play', 'hls_play', 'dash_play']) {
+  assert.match(playVideo('hls-ts_play', 'VVC', 'video'), /index-ts\.m3u8\?tracks=video/);
+  for (const codec of ['VP8', 'VP9', 'AV1']) {
+    assert.throws(() => playVideo('hls-ts_play', codec), { code: 'tsVideo' });
+    assert.match(playVideo('hls-ts_play', codec, 'audio'), /tracks=audio/);
+  }
+  assert.throws(() => playVideo('hls-ts_play', 'AV2'), { code: 'playbackAv2' });
+  for (const kind of ['rtmp_play', 'rtsp_play', 'httpflv_play', 'httpfmp4_play', 'hls_play', 'dash_play', 'dash-isoff_play']) {
     assert.throws(() => playVideo(kind, 'AV2'), { code: 'playbackAv2' });
     if (kind === 'rtsp_play') assert.match(playVideo(kind, 'VVC'), /-rtsp_transport tcp/);
     else assert.throws(() => playVideo(kind, 'VVC', 'video'), { code: 'playbackVvc' });
@@ -288,11 +324,133 @@ function fakeCamera(t, stop) {
   });
 }
 
+for (const [protocol, other] of [['whip', 'moq'], ['moq', 'whip']]) {
+  test(`a same-name ${other} start preserves the pending and active ${protocol} publisher`, async t => {
+    const state = useBrowserPublishStore.getState;
+    t.after(() => state().stopCurrent());
+    const stop = t.mock.fn(async () => {});
+    const release = t.mock.fn();
+    fakeCamera(t, release);
+    const capture = t.mock.method(navigator.mediaDevices, 'getUserMedia');
+    const input = { ...target, protocol, sourceKind: 'camera', label: 'live', width: 640, height: 360, fps: 30 };
+    const ready = Promise.withResolvers();
+    const opening = publishFromBrowser(input, () => ready.promise);
+    const pending = state();
+    const connect = t.mock.fn(async () => ({ stop }));
+    const blocked = async () => {
+      const before = state();
+      const { app, stream } = input;
+      assert.equal(browserPublishTarget(before, protocol, app, stream).publisher, before);
+      assert.deepEqual(browserPublishTarget(before, other, app, stream), { publisher: null, blockedBy: protocol });
+      assert.deepEqual(browserPublishTarget(before, other, app.toLowerCase(), stream), { publisher: null, blockedBy: null });
+      assert.equal(await publishFromBrowser({ ...input, protocol: other }, connect), false);
+      assert.equal(state(), before);
+      assert.equal(connect.mock.callCount(), 0);
+      assert.equal(release.mock.callCount(), 0);
+      assert.equal(stop.mock.callCount(), 0);
+    };
+    assert.equal(pending.connecting, true);
+    assert.equal(pending.protocol, protocol);
+    assert.notEqual(pending.attemptId, null);
+    await blocked();
+    ready.resolve({ stop });
+    assert.equal(await opening, true);
+    assert.equal(state().active, true);
+    assert.equal(state().attemptId, pending.attemptId);
+    await blocked();
+    assert.equal(capture.mock.callCount(), 1);
+
+    // A button rendered during setup still owns this exact attempt after it connects.
+    await pending.finishCurrent();
+    assert.equal(state().protocol, null);
+    assert.equal(state().attemptId, null);
+    assert.equal(release.mock.callCount(), 1);
+    assert.equal(stop.mock.callCount(), 1);
+    assert.equal(await publishFromBrowser({ ...input, protocol: other }, connect), true);
+    assert.equal(state().protocol, other);
+    await pending.finishCurrent();
+    assert.equal(state().active, true);
+    await state().finishCurrent();
+    assert.equal(release.mock.callCount(), 2);
+    assert.equal(stop.mock.callCount(), 2);
+  });
+}
+
+test('buttons and callbacks from a retired attempt cannot stop an identical republish', async t => {
+  const state = useBrowserPublishStore.getState;
+  t.after(() => state().stopCurrent());
+  const log = [];
+  fakeCamera(t, () => log.push('capture'));
+  const input = { ...target, protocol: 'whip', sourceKind: 'camera', label: 'live', width: 640, height: 360, fps: 30 };
+  const first = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  const opening = publishFromBrowser(input, async (_, status, signal, fail) => {
+    first.resolve({ status, signal, fail });
+    await ready.promise;
+    return { stop: async () => { log.push('late'); } };
+  });
+  const { status, signal, fail } = await first.promise;
+  const pending = state();
+  await pending.finishCurrent();
+  assert.equal(signal.aborted, true);
+  const start = name => publishFromBrowser(input, async () => ({
+    sessionId: 'same-id', stop: async () => { log.push(name); },
+  }));
+  assert.equal(await start('one'), true);
+  const old = state();
+  assert.equal(await start('two'), true);
+  const current = state();
+  assert.notEqual(current.attemptId, old.attemptId);
+  ready.resolve();
+  assert.equal(await opening, false);
+  status('late');
+  fail('late');
+  await pending.finishCurrent();
+  await old.finishCurrent();
+  await old.stopCurrent();
+  assert.equal(state(), current);
+  assert.deepEqual(log, ['capture', 'capture', 'one', 'late']);
+  await current.finishCurrent();
+  await current.finishCurrent();
+  assert.deepEqual(log, ['capture', 'capture', 'one', 'late', 'capture', 'two']);
+});
+
+test('a different stream can switch protocols while a cancelled capture settles', async t => {
+  const state = useBrowserPublishStore.getState;
+  t.after(() => state().stopCurrent());
+  const release = t.mock.fn();
+  fakeCamera(t, release);
+  const requested = Promise.withResolvers();
+  const capture = Promise.withResolvers();
+  t.mock.method(navigator.mediaDevices, 'getUserMedia', () => {
+    requested.resolve();
+    return capture.promise;
+  }, { times: 1 });
+  const input = { ...target, protocol: 'whip', sourceKind: 'camera', label: 'live', width: 640, height: 360, fps: 30 };
+  const pending = publishFromBrowser(input, () => assert.fail('cancelled camera must not connect'));
+  await requested.promise;
+  const old = state();
+  const stop = t.mock.fn(async () => {});
+  assert.equal(await publishFromBrowser({ ...input, protocol: 'moq', stream: 'new' }, async () => ({ stop })), true);
+  const current = state();
+  await old.finishCurrent();
+  const lateStop = t.mock.fn();
+  capture.resolve({ getTracks: () => [{ stop: lateStop }] });
+  assert.equal(await pending, false);
+  assert.equal(lateStop.mock.callCount(), 1);
+  assert.equal(state(), current);
+  assert.equal(stop.mock.callCount(), 0);
+  assert.equal(release.mock.callCount(), 0);
+  await current.finishCurrent();
+  assert.equal(stop.mock.callCount(), 1);
+  assert.equal(release.mock.callCount(), 1);
+});
+
 test('disconnect stops capture immediately and closes only the old publisher after readers settle', async (t) => {
   const log = [];
   fakeCamera(t, () => log.push('capture'));
   const start = label => publishFromBrowser({
-    ...target, sourceKind: 'camera', label, width: 640, height: 360, fps: 30,
+    ...target, protocol: 'whip', sourceKind: 'camera', label, width: 640, height: 360, fps: 30,
   }, async () => ({ stop: async () => { log.push(label); } }));
   const readers = Promise.withResolvers();
   await start('old');
@@ -315,7 +473,7 @@ test('stop during a pending publish releases capture immediately and retires lat
   const started = Promise.withResolvers();
   const ready = Promise.withResolvers();
   const pending = publishFromBrowser({
-    ...target, sourceKind: 'camera', label: 'pending', width: 640, height: 360, fps: 30,
+    ...target, protocol: 'whip', sourceKind: 'camera', label: 'pending', width: 640, height: 360, fps: 30,
   }, async (stream, status, signal) => {
     started.resolve({ signal, status });
     await ready.promise;

@@ -115,25 +115,32 @@ async fn test_rtsp_digest_auth_401_challenge_pli_and_teardown_e2e() {
         RtspClient::default().with_tap(PublisherFeedback(pli_tx)),
         RtspClient::default().with_tap(play_tap.clone()),
         async |controls| {
+            // Live playback may already have requested its initial keyframe.
+            // Count only new feedback at both ends of the explicit request.
+            let control_start = play_tap.len();
             pli_rx.borrow_and_update();
             controls.send(ClientControl::RequestKeyFrame).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(3), pli_rx.changed())
                 .await
                 .expect("PLI did not reach the publisher")
                 .expect("publisher closed before PLI");
+            assert!(
+                play_tap.snapshot()[control_start..]
+                    .iter()
+                    .any(|(_, ev)| matches!(
+                        ev,
+                        TapEvent::Qos(TapQosEvent::Feedback {
+                            kind: "PLI",
+                            direction: TapDir::Tx,
+                            ..
+                        })
+                    ))
+            );
         },
     )
     .await;
 
     let events = play_tap.snapshot();
-    assert!(events.iter().any(|(_, ev)| matches!(
-        ev,
-        TapEvent::Qos(TapQosEvent::Feedback {
-            kind: "PLI",
-            direction: TapDir::Tx,
-            ..
-        })
-    )));
     assert!(events.iter().any(|(_, ev)| matches!(
         ev,
         TapEvent::Signaling(TapSignalingEvent::RtspControl {

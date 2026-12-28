@@ -1,6 +1,10 @@
+#[cfg(feature = "codecs")]
 pub mod access_unit;
+#[cfg(feature = "codecs")]
 pub mod au_header;
+#[cfg(feature = "codecs")]
 pub mod auxiliary;
 pub mod errors;
+#[cfg(feature = "codecs")]
 pub mod packet;
 pub mod parameters;

@@ -852,7 +852,8 @@ fn expand_sample(view: &mut InspectView, session: &AnalysisSession, node: NodeId
             let Some(offset) = session
                 .transport_event(*transport_id)
                 .and_then(|e| e.wire.as_ref())
-                .and_then(|h| h.media_offset(local.start))
+                .and_then(|h| h.media_slice(local.clone()))
+                .map(|span| span.start)
             else {
                 return false;
             };

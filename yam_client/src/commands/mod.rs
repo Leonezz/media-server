@@ -42,6 +42,132 @@ fn emit_report(
     }
 }
 
+fn write_track_selection(
+    out: &mut dyn io::Write,
+    source: &crate::pipeline::SourceReport,
+) -> io::Result<()> {
+    if let Some(selection) = source
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("track_selection"))
+    {
+        writeln!(out, "  MP4 track selection {selection}")?;
+    }
+    Ok(())
+}
+
+// Only the fixed media classes and numeric wire positions may reach the
+// public matrix or text report. Never forward the nested object wholesale.
+fn first_moq_late_object(moq: &serde_json::Value) -> Option<serde_json::Value> {
+    let first = moq.get("first_late_object")?;
+    let track = first.get("track")?.as_str()?;
+    if !matches!(track, "audio" | "video" | "unknown") {
+        return None;
+    }
+    let subgroup = match first.get("subgroup")? {
+        serde_json::Value::Null => None,
+        value => Some(value.as_u64()?),
+    };
+    Some(serde_json::json!({
+        "track": track,
+        "alias": first.get("alias")?.as_u64()?,
+        "group": first.get("group")?.as_u64()?,
+        "subgroup": subgroup,
+        "object": first.get("object")?.as_u64()?,
+        "newer_group": first.get("newer_group")?.as_u64()?,
+    }))
+}
+
+fn write_moq_drops(out: &mut dyn io::Write, detail: Option<&serde_json::Value>) -> io::Result<()> {
+    if let Some(moq) = detail.and_then(|d| d.get("moq"))
+        && let Some(count) = moq.get("late_objects").and_then(serde_json::Value::as_u64)
+        && let Some(first) = first_moq_late_object(moq)
+    {
+        writeln!(out, "  MoQ late_objects={count} first_late_object={first}")?;
+    }
+    Ok(())
+}
+
+// WHEP reports a session total, RTSP exposes a counter per track. Never
+// forward a track object or an endpoint just to report a gap total.
+fn confirmed_rtp_gaps(detail: &serde_json::Value) -> Option<u64> {
+    if let Some(count) = detail.get("rtp_sequence_gaps") {
+        return count.as_u64();
+    }
+    let tracks = detail.get("tracks")?.as_array()?;
+    if tracks.is_empty() {
+        return None;
+    }
+    tracks.iter().try_fold(0u64, |sum, track| {
+        Some(sum.saturating_add(track.get("rtp_sequence_gaps")?.as_u64()?))
+    })
+}
+
+// Rebuild only the bounded public fields. An invalid optional breakdown
+// must not suppress the session total or weaken the matrix verdict.
+fn webrtc_gap_evidence(detail: &serde_json::Value) -> Option<serde_json::Value> {
+    let total = detail.get("rtp_sequence_gaps")?.as_u64()?;
+    let gaps = detail.get("webrtc_rtp_gaps")?;
+    let track = |kind: &str| {
+        let track = gaps.get(kind)?;
+        let events = track.get("events")?.as_u64()?;
+        let last = track.get("last")?;
+        let last = match (events, last.is_null()) {
+            (0, true) => serde_json::Value::Null,
+            (0, false) | (_, true) => return None,
+            (_, false) => {
+                let expected = u16::try_from(last.get("expected")?.as_u64()?).ok()?;
+                let received = u16::try_from(last.get("received")?.as_u64()?).ok()?;
+                if expected == received {
+                    return None;
+                }
+                serde_json::json!({"expected": expected, "received": received})
+            }
+        };
+        Some((events, serde_json::json!({"events": events, "last": last})))
+    };
+    let (a, audio) = track("audio")?;
+    let (v, video) = track("video")?;
+    (total > 0 && a.saturating_add(v) == total)
+        .then(|| serde_json::json!({"audio": audio, "video": video}))
+}
+
+fn write_webrtc_gaps(
+    out: &mut dyn io::Write,
+    detail: Option<&serde_json::Value>,
+) -> io::Result<()> {
+    if let Some(gaps) = detail.and_then(webrtc_gap_evidence) {
+        writeln!(out, "  WebRTC webrtc_rtp_gaps={gaps}")?;
+    }
+    Ok(())
+}
+
+fn write_protocol_detail(
+    out: &mut dyn io::Write,
+    detail: Option<&serde_json::Value>,
+) -> io::Result<()> {
+    if let Some(gaps) = detail.and_then(confirmed_rtp_gaps) {
+        writeln!(out, "  RTP rtp_sequence_gaps={gaps}")?;
+    }
+    write_webrtc_gaps(out, detail)?;
+    if let Some(ice) = detail.and_then(|d| d.get("webrtc_ice")) {
+        writeln!(out, "  WebRTC ICE {ice}")?;
+    }
+    if let Some(layers) = detail.and_then(|d| d.get("webrtc_layers")) {
+        writeln!(out, "  WebRTC layers {layers}")?;
+    }
+    if let Some(sync) = detail
+        .and_then(|d| d.get("webrtc_sync"))
+        .filter(|s| !s.is_null())
+    {
+        writeln!(out, "  WebRTC RTCP sync {sync}")?;
+    }
+    if let Some(tracks) = detail.and_then(|d| d.get("webrtc_tracks")) {
+        writeln!(out, "  WebRTC tracks {tracks}")?;
+    }
+    write_moq_drops(out, detail)
+}
+
 fn write_report(
     writer: &mut dyn io::Write,
     command: &'static str,

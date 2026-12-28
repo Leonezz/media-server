@@ -18,6 +18,7 @@ use tokio_util::bytes::Bytes;
 pub enum Track {
     Mp3,
     Ac3,
+    Eac3,
 }
 
 impl Track {
@@ -38,6 +39,12 @@ impl Track {
                 AudioCodecCommon::AC3,
                 ChannelLayout::ThreeFrontSidePair { lfe: true },
                 Bytes::from_static(include_bytes!("../../../../codec/ac3/tests/surround.ac3")),
+                32_000_000,
+            ),
+            Self::Eac3 => (
+                AudioCodecCommon::EAC3,
+                ChannelLayout::Mono,
+                Bytes::from_static(include_bytes!("../../../../codec/ac3/tests/mono.eac3")),
                 32_000_000,
             ),
         }
@@ -150,5 +157,6 @@ pub fn assert_delivery(tap: &MemoryTap, track: Track, enhanced: bool, dir: TapDi
         (Track::Mp3, false) => assert_eq!(body[0], 0x2f),
         (Track::Mp3, true) => assert_eq!(&body[..5], b"\x91.mp3"),
         (Track::Ac3, _) => assert_eq!(&body[..5], b"\x91ac-3"),
+        (Track::Eac3, _) => assert_eq!(&body[..5], b"\x91ec-3"),
     }
 }

@@ -156,7 +156,7 @@ pub fn inspect(kind: HttpPartKind, bytes: &Bytes) -> (Bytes, SyntaxTree, Option<
 pub(super) fn payload(target: InspectTarget, tree: &SyntaxTree) -> Option<super::TransportPayload> {
     let kind = HttpPartKind::from_target(target)?;
     let field = match kind {
-        HttpPartKind::Chunk => Http::F.chunk_data,
+        HttpPartKind::Chunk | HttpPartKind::ChunkData => Http::F.chunk_data,
         HttpPartKind::Body => Http::F.body,
         _ => return None,
     };
@@ -181,6 +181,13 @@ impl WireInspectWith<(HttpPartKind, &[u8])> for Http {
         let parsed = match kind {
             HttpPartKind::Request | HttpPartKind::Response => head(c, kind, raw),
             HttpPartKind::Chunk => chunk(c, raw),
+            HttpPartKind::ChunkSize => chunk_head(c, raw).map(|_| ()),
+            HttpPartKind::ChunkData => {
+                c.remaining_bytes(f.chunk_data);
+                Ok(())
+            }
+            HttpPartKind::ChunkDelimiter => crlf(c, f.chunk_delimiter),
+            HttpPartKind::Trailers => fields(c, raw, true),
             HttpPartKind::Body => {
                 c.remaining_bytes(f.body);
                 Ok(())
@@ -392,7 +399,7 @@ fn extension_value_len(raw: &[u8]) -> WireCodecResult<usize> {
     Err(InvalidData("unterminated chunk extension value"))
 }
 
-fn chunk(c: &mut impl ByteCursor, raw: &[u8]) -> WireCodecResult<()> {
+fn chunk_head<'a>(c: &mut impl ByteCursor, raw: &'a [u8]) -> WireCodecResult<(usize, &'a [u8])> {
     let f = Http::F;
     let (size_line, payload) = line(raw)?;
     let size_line = skip_ws(c, size_line)?;
@@ -443,6 +450,12 @@ fn chunk(c: &mut impl ByteCursor, raw: &[u8]) -> WireCodecResult<()> {
         index += 1;
     }
     crlf(c, f.crlf)?;
+    Ok((size, payload))
+}
+
+fn chunk(c: &mut impl ByteCursor, raw: &[u8]) -> WireCodecResult<()> {
+    let f = Http::F;
+    let (size, payload) = chunk_head(c, raw)?;
     if size == 0 {
         return fields(c, payload, true);
     }

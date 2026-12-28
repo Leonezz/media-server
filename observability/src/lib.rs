@@ -80,8 +80,9 @@ mod tests;
 
 pub use cell::{StateCell, ThrottledCell};
 pub use cpu::{
-    CpuFunctionHotspot, CpuModuleShare, CpuOverheadSnapshot, CpuProfileReport, CpuSampler,
-    CpuThreadShare, ObservabilityCapabilities, capture_cpu_profile,
+    CpuFunctionHotspot, CpuModuleShare, CpuOverheadSnapshot, CpuProfileReport,
+    CpuProfilingUnavailable, CpuSampler, CpuThreadShare, ObservabilityCapabilities,
+    capture_cpu_profile,
 };
 pub use errors::{ObservabilityError, ObservabilityResult};
 pub use event_layer::{

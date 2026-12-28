@@ -256,9 +256,15 @@ fn selection_detail(tab: &SessionState, out: &mut Vec<Line<'static>>) {
             } else if let Some(reason) = event.no_bytes_reason() {
                 out.push(Line::styled(reason, DIM));
             }
-            let packets = s.transport_packet_range(id);
-            if !packets.is_empty() {
-                out.push(format!("Packets #{}..#{}", packets.start, packets.end - 1).into());
+            let mut ranges = s.transport_packet_ranges(id);
+            if let Some(first) = ranges.next() {
+                let label = if let Some(second) = ranges.next() {
+                    let count = first.len() + second.len() + ranges.map(|r| r.len()).sum::<usize>();
+                    format!("{count} packets in disjoint ranges")
+                } else {
+                    format!("Packets #{}..#{}", first.start, first.end - 1)
+                };
+                out.push(label.into());
             }
         }
         Anchor::Signaling(id) => {

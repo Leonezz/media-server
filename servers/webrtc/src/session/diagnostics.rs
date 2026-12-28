@@ -93,13 +93,26 @@ pub(crate) fn report_peer_diagnostics(diagnostics: &mut PeerDiagnostics) {
                 count,
                 "WHIP rejected RFC 4733 DTMF packet with mismatched SSRC"
             ),
-            PeerDiagnostic::Dtmf { report, count } => tracing::debug!(
-            operation = "whip.dtmf",
+            PeerDiagnostic::AudioSamples(samples) => yams_diagnostics::log_samples!(samples),
+            PeerDiagnostic::MediaTimeRange { ssrc, count } => tracing::debug!(
+                operation = "whip.sync",
+                code = "rtp.time_range",
+                ssrc,
+                count,
+                "WHIP frame outside the committed media timeline"
+            ),
+            PeerDiagnostic::AudioInput {
+                ssrc,
+                report,
+                count,
+            } => tracing::debug!(
+            operation = "whip.audio",
+            ssrc,
             code = report.code(),
             truncated = report.truncated(),
             error = %report,
             count,
-            "WHIP rejected invalid RFC 4733 DTMF packet"
+            "WHIP rejected audio input"
             ),
             PeerDiagnostic::FlexFec {
                 report,
