@@ -1,6 +1,6 @@
 [package]
 name = "codec-flac"
-description = "FLAC stream metadata, frame headers and sample positions (RFC 9639)"
+description = "FLAC stream metadata, frames and sample positions (RFC 9639)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,0 +1,440 @@
+//! RFC 9639 Appendix D.1–D.3. The byte strings exclude unrelated metadata
+//! blocks. Channel properties and samples also checked against libFLAC.
+use super::{EXAMPLE, check_coverage};
+use crate::{
+    ChannelAssignment, FlacError, Frame, FrameBoundary, ResidualCoding, ResidualMethod, Samples,
+    StreamInfo,
+};
+use bytes::{Bytes, BytesMut};
+use std::collections::VecDeque;
+use wire_codec::{
+    BitCoding, BitHit, BitPos, ByteReader, ByteWriter, NodeStatus, SyntaxTree, SyntaxValue,
+    WireCodecError, WireDecode, WireDecodeWith, WireEncode, WireInspectWith,
+};
+
+const D2_INFO: &[u8] = &[
+    0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x17, 0x00, 0x00, 0x44, 0x0a, 0xc4, 0x42, 0xf0, 0x00, 0x00,
+    0x00, 0x13, 0xd5, 0xb0, 0x56, 0x49, 0x75, 0xe9, 0x8b, 0x8d, 0x8b, 0x93, 0x04, 0x22, 0x75, 0x7b,
+    0x81, 0x03,
+];
+const D2_FIXED: &[u8] = &[
+    0xff, 0xf8, 0x69, 0x98, 0x00, 0x0f, 0x99, 0x12, 0x08, 0x67, 0x01, 0x62, 0x3d, 0x14, 0x42, 0x99,
+    0x8f, 0x5d, 0xf7, 0x0d, 0x6f, 0xe0, 0x0c, 0x17, 0xca, 0xeb, 0x21, 0x00, 0x0e, 0xe7, 0xa7, 0x7a,
+    0x24, 0xa1, 0x59, 0x0c, 0x12, 0x17, 0xb6, 0x03, 0x09, 0x7b, 0x78, 0x4f, 0xaa, 0x9a, 0x33, 0xd2,
+    0x85, 0xe0, 0x70, 0xad, 0x5b, 0x1b, 0x48, 0x51, 0xb4, 0x01, 0x0d, 0x99, 0xd2, 0xcd, 0x1a, 0x68,
+    0xf1, 0xe6, 0xb8, 0x10,
+];
+const D2_LAST: &[u8] = &[
+    0xff, 0xf8, 0x69, 0x18, 0x01, 0x02, 0xa4, 0x02, 0xc3, 0x82, 0xc4, 0x0b, 0xc1, 0x4a, 0x03, 0xee,
+    0x48, 0xdd, 0x03, 0xb6, 0x7c, 0x13, 0x30,
+];
+const D3_INFO: &[u8] = &[
+    0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x1f, 0x07, 0xd0, 0x00, 0x70, 0x00, 0x00,
+    0x00, 0x18, 0xf8, 0xf9, 0xe3, 0x96, 0xf5, 0xcb, 0xcf, 0xc6, 0xdc, 0x80, 0x7f, 0x99, 0x77, 0x90,
+    0x6b, 0x32,
+];
+const D3_LPC: &[u8] = &[
+    0xff, 0xf8, 0x68, 0x02, 0x00, 0x17, 0xe9, 0x44, 0x00, 0x4f, 0x6f, 0x31, 0x3d, 0x10, 0x47, 0xd2,
+    0x27, 0xcb, 0x6d, 0x09, 0x08, 0x31, 0x45, 0x2b, 0xdc, 0x28, 0x22, 0x22, 0x80, 0x57, 0xa3,
+];
+
+fn check_frame(info: &[u8], input: &[u8]) -> (Frame, SyntaxTree) {
+    let info = StreamInfo::decode_exact(info).unwrap();
+    let raw = Bytes::copy_from_slice(input);
+    let report = Frame::inspect_bytes_with(raw.clone(), &info);
+    let value = report.parsed.unwrap();
+    assert_eq!(value, Frame::decode_with_exact(raw.clone(), &info).unwrap());
+    check_coverage(&report.tree, raw.len());
+    let mut output = BytesMut::from(&[0x55][..]);
+    value.encode(&mut ByteWriter::new(&mut output)).unwrap();
+    assert_eq!(output[0], 0x55);
+    assert_eq!(&output[1..], input);
+    assert_eq!(value.stream_info(), &info);
+
+    for split in 0..=raw.len() {
+        let mut buf = VecDeque::with_capacity(raw.len());
+        for &byte in raw[..split].iter().rev() {
+            buf.push_front(byte);
+        }
+        buf.extend(&raw[split..]);
+        assert_eq!(Frame::decode_with_exact(buf, &info).unwrap(), value);
+    }
+    for len in 0..raw.len() {
+        let mut reader = ByteReader::new(raw.slice(..len));
+        let plain = Frame::decode_with(&mut reader, &info).unwrap_err();
+        let (partial, rest) = Frame::inspect_prefix_with(raw.slice(..len), &info);
+        assert_eq!(reader.into_inner(), rest, "cut {len}");
+        assert!(
+            matches!(plain, FlacError::Wire(WireCodecError::UnexpectedEof { .. })),
+            "cut {len}: {plain}"
+        );
+        assert_eq!(
+            partial.parsed.unwrap_err().to_string(),
+            plain.to_string(),
+            "cut {len}"
+        );
+        let diagnostic = &partial.tree.diagnostics[0];
+        let node = partial.tree.get(diagnostic.node_id).unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated, "cut {len}");
+        assert_eq!(diagnostic.span.end, BitPos::from_byte(len), "cut {len}");
+        assert_eq!(node.span, diagnostic.span);
+    }
+    let extra = Bytes::from([input, &[0, 1]].concat());
+    for result in [
+        Frame::decode_with_exact(extra.clone(), &info),
+        Frame::inspect_bytes_with(extra, &info).parsed,
+    ] {
+        assert!(matches!(
+            result,
+            Err(FlacError::Wire(WireCodecError::TrailingBytes(2)))
+        ));
+    }
+    (value, report.tree)
+}
+
+#[test]
+fn wasted_bits_and_verbatim_values_are_per_channel() {
+    let (frame, tree) = check_frame(&EXAMPLE[8..42], &EXAMPLE[42..]);
+    assert_eq!(frame.sample_range(FrameBoundary::Last).unwrap(), 0..1);
+    assert_eq!(frame.crc16(), 0xaa9a);
+    for (n, wasted, expected) in [(0, 2, 6397), (1, 4, 651)] {
+        let sub = &frame.subframes()[n];
+        assert_eq!(sub.wasted_bits(), wasted);
+        assert_eq!(sub.bit_range(), 56 + n * 24..80 + n * 24);
+        let Samples::Verbatim(values) = sub.samples() else {
+            panic!()
+        };
+        assert_eq!(values, &[expected]);
+    }
+    let node = tree
+        .find_by_path("subframes[1].wasted_bits_minus_one")
+        .unwrap();
+    assert_eq!(node.value, SyntaxValue::UInt(3));
+    assert_eq!(node.span.start, BitPos::from_byte(11));
+    assert_eq!(node.span.end, BitPos::new(11, 4));
+    assert_eq!(tree.node_at_bit(BitPos::new(11, 2)), BitHit::Node(node.id));
+}
+
+#[test]
+fn fixed_side_right_and_short_tail_have_contiguous_sample_ranges() {
+    let (frame, tree) = check_frame(D2_INFO, D2_FIXED);
+    assert_eq!(
+        frame.header().channel_assignment(),
+        ChannelAssignment::SideRight
+    );
+    assert_eq!(frame.sample_range(FrameBoundary::Interior).unwrap(), 0..16);
+    for (n, warmup, k) in [(0, 4302, 11), (1, 6070, 12)] {
+        let Samples::Predicted(p) = frame.subframes()[n].samples() else {
+            panic!()
+        };
+        assert_eq!(p.warm_up(), &[warmup]);
+        assert!(p.linear().is_none());
+        assert_eq!(p.residual().method(), ResidualMethod::Rice4);
+        assert_eq!(
+            p.residual().partitions()[0].coding(),
+            ResidualCoding::Rice(k)
+        );
+        assert_eq!(p.residual().values().len(), 15);
+    }
+    let first = tree
+        .find_by_path("subframes[0].samples.residual.partitions[0].sample[1].values")
+        .unwrap();
+    assert_eq!(first.value, SyntaxValue::Int(3194));
+    assert_eq!(first.coding, BitCoding::SignedRice(11));
+    assert_eq!(first.span.start, BitPos::new(11, 3));
+    assert_eq!(first.span.end, BitPos::new(13, 2));
+    assert_eq!(tree.node_at_bit(BitPos::new(12, 0)), BitHit::Node(first.id));
+    let (tail, _) = check_frame(D2_INFO, D2_LAST);
+    assert_eq!(tail.sample_range(FrameBoundary::Last).unwrap(), 16..19);
+    assert_eq!(tail.subframes()[1].wasted_bits(), 1);
+}
+
+#[test]
+fn linear_prediction_keeps_signed_coefficients_and_escape_partitions() {
+    let (frame, tree) = check_frame(D3_INFO, D3_LPC);
+    assert_eq!(frame.sample_range(FrameBoundary::Last).unwrap(), 0..24);
+    let Samples::Predicted(p) = frame.subframes()[0].samples() else {
+        panic!()
+    };
+    let lpc = p.linear().unwrap();
+    assert_eq!(lpc.precision(), 4);
+    assert_eq!(lpc.right_shift(), 2);
+    assert_eq!(lpc.coefficients(), &[7, -6, 2]);
+    assert_eq!(p.warm_up(), &[0, 79, 111]);
+    let modes = p
+        .residual()
+        .partitions()
+        .iter()
+        .map(|part| part.coding())
+        .collect::<Vec<_>>();
+    use ResidualCoding::{Raw, Rice};
+    assert_eq!(modes, [Rice(3), Raw(5), Rice(2), Rice(1)]);
+    let node = tree
+        .find_by_path("linear.coefficient[1].coefficients")
+        .unwrap();
+    assert_eq!(node.value, SyntaxValue::Int(-6));
+    assert_eq!(node.span.start, BitPos::new(12, 5));
+    assert_eq!(node.span.end, BitPos::new(13, 1));
+    assert_eq!(tree.node_at_bit(BitPos::new(12, 6)), BitHit::Node(node.id));
+}
+
+// Build a separately bounded 8-bit, mono frame with an explicit block size.
+fn mono(count: u8, fields: &[(u32, u64)]) -> Bytes {
+    use wire_codec::{
+        BitWrite, MsbBitWriter,
+        crc::{crc8_07, crc16_8005},
+    };
+    let mut frame = D3_LPC[..5].to_vec();
+    frame.push(count - 1);
+    frame.push(crc8_07(0, &frame));
+    let mut bits = MsbBitWriter::new();
+    for &(width, value) in fields {
+        bits.write_bits(width, value).unwrap();
+    }
+    bits.byte_align_zero();
+    frame.extend_from_slice(&bits.into_bytes());
+    frame.extend_from_slice(&crc16_8005(0, &frame).to_be_bytes());
+    frame.into()
+}
+
+fn invalid_frame(input: Bytes, field: &str) -> FlacError {
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    let mut plain = ByteReader::new(input.clone());
+    let error = Frame::decode_with(&mut plain, &info).unwrap_err();
+    let (report, rest) = Frame::inspect_prefix_with(input, &info);
+    assert_eq!(
+        error.to_string(),
+        report.parsed.unwrap_err().to_string(),
+        "{field}"
+    );
+    assert_eq!(plain.into_inner(), rest);
+    let diagnostic = &report.tree.diagnostics[0];
+    let node = report.tree.get(diagnostic.node_id).unwrap();
+    assert_eq!(node.name(), field, "{error}");
+    assert_eq!(node.status, NodeStatus::Invalid, "{field}");
+    assert_eq!(node.span, diagnostic.span);
+    assert!(report.tree.find_by_path("header.header_crc8").is_some());
+    error
+}
+
+#[test]
+fn constants_zero_width_escape_and_rice5_preserve_sample_counts() {
+    let constant = mono(3, &[(8, 0), (8, 0x80)]);
+    let (frame, _) = check_frame(D3_INFO, &constant);
+    assert!(matches!(
+        frame.subframes()[0].samples(),
+        Samples::Constant(-128)
+    ));
+    assert!(matches!(
+        frame.sample_range(FrameBoundary::Last),
+        Err(FlacError::FrameSize { .. })
+    ));
+
+    // Four samples, fixed order 0, two partitions. First two are
+    // implicit zeroes. Parameter 30 gives two 31-bit Rice codewords.
+    let raw = mono(
+        4,
+        &[
+            (8, 0x10),
+            (2, 1),
+            (4, 1),
+            (5, 31),
+            (5, 0),
+            (5, 30),
+            (31, 1 << 30 | 1),
+            (31, 1 << 30 | 2),
+        ],
+    );
+    let (frame, tree) = check_frame(D3_INFO, &raw);
+    let Samples::Predicted(p) = frame.subframes()[0].samples() else {
+        panic!()
+    };
+    let r = p.residual();
+    assert_eq!(r.method(), ResidualMethod::Rice5);
+    assert_eq!(r.partitions()[0].coding(), ResidualCoding::Raw(0));
+    assert_eq!(r.partitions()[1].coding(), ResidualCoding::Rice(30));
+    assert_eq!(r.values(), &[0, 0, -1, 1]);
+    assert!(tree.find_by_path("partitions[0].sample[0]").is_none());
+    assert_eq!(
+        tree.find_by_path("partitions[1].sample[2].values")
+            .unwrap()
+            .value,
+        SyntaxValue::Int(-1)
+    );
+}
+
+#[test]
+fn invalid_subframe_fields_are_local_and_do_not_fall_through_to_crc() {
+    for code in (2..=7).chain(13..=31) {
+        let err = invalid_frame(mono(8, &[(8, code << 1)]), "subframe_type");
+        assert!(matches!(err,FlacError::SubframeType(actual) if u64::from(actual)==code));
+    }
+    assert!(matches!(
+        invalid_frame(mono(8, &[(8, 0x80)]), "zero_padding"),
+        FlacError::SubframePadding
+    ));
+    assert!(matches!(
+        invalid_frame(mono(1, &[(8, 0x12)]), "subframe_type"),
+        FlacError::PredictorOrder { .. }
+    ));
+    assert!(matches!(
+        invalid_frame(mono(8, &[(8, 0x01), (8, 1)]), "wasted_bits_minus_one"),
+        FlacError::Wire(WireCodecError::ValueOutOfRange { .. })
+    ));
+    assert!(matches!(
+        invalid_frame(
+            mono(2, &[(8, 0x40), (8, 0), (4, 15)]),
+            "precision_minus_one"
+        ),
+        FlacError::PredictorPrecision
+    ));
+    assert!(matches!(
+        invalid_frame(
+            mono(2, &[(8, 0x40), (8, 0), (4, 0), (5, 16)]),
+            "right_shift"
+        ),
+        FlacError::NegativeShift(-16)
+    ));
+    for method in [2, 3] {
+        assert!(matches!(
+            invalid_frame(mono(4, &[(8, 0x10), (2, method)]), "method"),
+            FlacError::ResidualMethod(_)
+        ));
+    }
+    for (count, order) in [(5, 1), (4, 2), (4, 15)] {
+        assert!(matches!(
+            invalid_frame(
+                mono(count, &[(8, 0x12), (8, 0), (2, 0), (4, order)]),
+                "partition_order"
+            ),
+            FlacError::PartitionOrder { .. }
+        ));
+    }
+    // Parameter 30, unary quotient 3 and all remainder bits set.
+    let minimum = mono(
+        1,
+        &[
+            (8, 0x10),
+            (2, 1),
+            (4, 0),
+            (5, 30),
+            (4, 1),
+            (30, (1 << 30) - 1),
+        ],
+    );
+    assert!(matches!(
+        invalid_frame(minimum, "values"),
+        FlacError::ResidualLimit
+    ));
+}
+
+#[test]
+fn footer_padding_and_checksum_are_distinct_failures() {
+    let bad_padding = mono(1, &[(8, 0x10), (2, 0), (4, 0), (4, 0), (1, 1), (1, 1)]);
+    assert!(matches!(
+        invalid_frame(bad_padding, "zero_padding"),
+        FlacError::FramePadding
+    ));
+    let mut raw = D3_LPC.to_vec();
+    *raw.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        invalid_frame(raw.into(), "crc16"),
+        FlacError::FrameCrc {
+            expected: 0x57a3,
+            actual: 0x57a2
+        }
+    ));
+}
+
+#[test]
+fn syntax_budget_cannot_skip_footer_verification_or_hide_a_channel_range() {
+    use wire_codec::crc::{crc8_07, crc16_8005};
+    // A verbatim block large enough to exhaust the default tree. Keep
+    // the true bit range even if the footer has no display node.
+    let info = StreamInfo::decode_exact(D3_INFO).unwrap();
+    let mut block = vec![0xff, 0xf8, 0x78, 0x02, 0, 0xff, 0xfe];
+    block.push(crc8_07(0, &block));
+    block.push(2);
+    block.resize(block.len() + usize::from(u16::MAX), 0x7f);
+    let end = block.len() * 8;
+    block.extend_from_slice(&crc16_8005(0, &block).to_be_bytes());
+    let report = Frame::inspect_slice_with(&block, &info);
+    assert!(report.tree.output_budget_exhausted);
+    let frame = report.parsed.unwrap();
+    assert_eq!(frame, Frame::decode_with_exact(&block[..], &info).unwrap());
+    assert_eq!(frame.subframes()[0].bit_range(), 64..end);
+    drop(report.tree);
+    *block.last_mut().unwrap() ^= 1;
+    let report = Frame::inspect_slice_with(&block, &info);
+    assert!(report.tree.output_budget_exhausted);
+    assert!(matches!(report.parsed, Err(FlacError::FrameCrc { .. })));
+    assert!(matches!(
+        Frame::decode_with_exact(&block[..], &info),
+        Err(FlacError::FrameCrc { .. })
+    ));
+}
+
+#[test]
+fn inherited_precision_and_one_sided_frame_bounds_use_the_current_stream() {
+    use wire_codec::{
+        BitWrite, MsbBitWriter,
+        crc::{crc8_07, crc16_8005},
+    };
+    for precision in [4u8, 10, 20, 32] {
+        let mut header = vec![0xff, 0xf8, 0x60, 0, 0, 0];
+        header.push(crc8_07(0, &header));
+        let mut bits = MsbBitWriter::new();
+        bits.write_bits(8, 0).unwrap();
+        bits.write_bits(precision.into(), 1 << (precision - 1))
+            .unwrap();
+        bits.byte_align_zero();
+        header.extend_from_slice(&bits.into_bytes());
+        header.extend_from_slice(&crc16_8005(0, &header).to_be_bytes());
+        let mut data = D3_INFO.to_vec();
+        data[4..10].fill(0);
+        data[if precision < 16 { 6 } else { 9 }] = header.len() as u8;
+        let properties = (0xfffffu64 << 44) | (u64::from(precision - 1) << 36) | 1;
+        data[10..18].copy_from_slice(&properties.to_be_bytes());
+        data[18..].fill(0);
+        let (frame, _) = check_frame(&data, &header);
+        assert_eq!(frame.sample_range(FrameBoundary::Last).unwrap(), 0..1);
+        let Samples::Constant(value) = frame.subframes()[0].samples() else {
+            panic!()
+        };
+        assert_eq!(*value, -(1i64 << (precision - 1)));
+    }
+}
+
+#[test]
+fn decorrelated_channels_can_straddle_bytes_and_need_a_signed_33rd_bit() {
+    use wire_codec::{
+        BitWrite, MsbBitWriter,
+        crc::{crc8_07, crc16_8005},
+    };
+    // One sample, 32-bit side/right. L = i32::MAX, R = i32::MIN.
+    let mut raw = vec![0xff, 0xf8, 0x60, 0x9e, 0, 0];
+    raw.push(crc8_07(0, &raw));
+    let mut body = MsbBitWriter::new();
+    body.write_bits(8, 0).unwrap();
+    body.write_bits(33, 0xffff_ffff).unwrap();
+    body.write_bits(8, 0).unwrap();
+    body.write_bits(32, 0x8000_0000).unwrap();
+    body.byte_align_zero();
+    raw.extend_from_slice(&body.into_bytes());
+    raw.extend_from_slice(&crc16_8005(0, &raw).to_be_bytes());
+    let (frame, tree) = check_frame(&EXAMPLE[8..42], &raw);
+    let channels = frame.subframes();
+    assert_eq!(channels[0].bit_range(), 56..97);
+    assert_eq!(channels[1].bit_range(), 97..137);
+    assert!(matches!(
+        channels[0].samples(),
+        Samples::Constant(4_294_967_295)
+    ));
+    assert!(matches!(
+        channels[1].samples(),
+        Samples::Constant(-2_147_483_648)
+    ));
+    let next = tree.find_by_path("subframes[1].zero_padding").unwrap();
+    assert_eq!(next.span.start, BitPos::new(12, 1));
+    assert_eq!(tree.node_at_bit(BitPos::new(12, 1)), BitHit::Node(next.id));
+}

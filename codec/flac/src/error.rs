@@ -46,6 +46,34 @@ pub enum FlacError {
     BlockSize { min: u16, max: u16, actual: u16 },
     #[error("FLAC block ends at {end} samples, incompatible with stream length {total}")]
     SampleEnd { end: u64, total: u64 },
+    #[error("non-zero initial bit in FLAC subframe")]
+    SubframePadding,
+    #[error("reserved FLAC subframe type {0}")]
+    SubframeType(u8),
+    #[error("FLAC predictor order {order} leaves no residuals in a block of {block} samples")]
+    PredictorOrder { block: u16, order: u8 },
+    #[error("forbidden FLAC LPC precision selector")]
+    PredictorPrecision,
+    #[error("negative FLAC LPC shift {0}")]
+    NegativeShift(i8),
+    #[error("reserved FLAC residual coding method {0}")]
+    ResidualMethod(u8),
+    #[error(
+        "invalid FLAC partition order {exponent} for block {block} and predictor order {order}"
+    )]
+    PartitionOrder { block: u16, order: u8, exponent: u8 },
+    #[error("FLAC residual outside the signed one's-complement 32-bit range")]
+    ResidualLimit,
+    #[error("non-zero FLAC frame alignment bit")]
+    FramePadding,
+    #[error("FLAC frame CRC {actual:#06x} does not match calculated {expected:#06x}")]
+    FrameCrc { expected: u16, actual: u16 },
+    #[error("FLAC frame size {actual} outside {min}..={max} bytes")]
+    FrameSize {
+        actual: usize,
+        min: usize,
+        max: usize,
+    },
 }
 
 impl Diagnostic for FlacError {
@@ -76,6 +104,21 @@ impl Diagnostic for FlacError {
             Self::BlockingStrategy { min, max } => reason!("flac.blocking_strategy", min, max),
             Self::BlockSize { min, max, actual } => reason!("flac.block_size", min, max, actual),
             Self::SampleEnd { end, total } => reason!("flac.sample_end", end, total),
+            Self::SubframePadding => reason!("flac.subframe_padding"),
+            Self::SubframeType(code) => reason!("flac.subframe_type", code),
+            Self::PredictorOrder { block, order } => reason!("flac.predictor_order", block, order),
+            Self::PredictorPrecision => reason!("flac.predictor_precision"),
+            Self::NegativeShift(shift) => reason!("flac.negative_shift", shift),
+            Self::ResidualMethod(code) => reason!("flac.residual_method", code),
+            Self::PartitionOrder {
+                block,
+                order,
+                exponent,
+            } => reason!("flac.partition_order", block, order, exponent),
+            Self::ResidualLimit => reason!("flac.residual_limit"),
+            Self::FramePadding => reason!("flac.frame_padding"),
+            Self::FrameCrc { expected, actual } => reason!("flac.frame_crc", expected, actual),
+            Self::FrameSize { actual, min, max } => reason!("flac.frame_size", actual, min, max),
         })
     }
 }
