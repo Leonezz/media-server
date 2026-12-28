@@ -169,8 +169,21 @@ pub(crate) struct OutputTransition {
     pub restricted: u16,
     /// Slots written with a valid copy of this reconstruction.
     pub stored: u16,
+    /// Slots containing a bridge before this instruction refreshes them.
+    pub bridge_slots: u16,
+    /// Original reference dimensions, before the minimum in §5.18.4.2.
+    pub bridge_source: Option<BridgeSource>,
     /// A derived SEF orders the selected picture using its original M layer.
     pub output_mlayer: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BridgeSource {
+    pub size: (u32, u32),
+    pub kind: Kind,
+    /// Luma samples retained by the live key and bridge pictures, counting
+    /// aliases only once and including the §5.18.4.4 bridge padding.
+    pub retained_luma: u64,
 }
 
 impl Av2ReferenceState {
@@ -279,12 +292,40 @@ impl Av2ReferenceState {
     ) -> Av2CodecResult<Option<OutputTransition>> {
         let restricted = self.prepare_frame(frame, first_picture_in_tu);
         let mut available = restricted;
+        let mut bridge_slots = 0;
         for (i, slot) in self.slots.iter().enumerate() {
             if slot.is_some_and(|p| p.order_hint != RESTRICTED_OH) {
                 available |= 1 << i;
             }
+            if slot.is_some_and(|p| p.header.obu_type == Kind::BridgeFrame) {
+                bridge_slots |= 1 << i;
+            }
         }
         let info = frame.info();
+        let bridge_source = info.bridge_frame_ref_idx.and_then(|index| {
+            let source = self.slots[usize::from(index)]?;
+            let mut seen = 0u32;
+            let mut retained_luma = 0;
+            for p in self.slots.iter().flatten() {
+                if seen & (1 << p.identity) != 0 {
+                    continue;
+                }
+                seen |= 1 << p.identity;
+                let (w, h) = p.size;
+                retained_luma += match p.header.obu_type {
+                    Kind::BridgeFrame => {
+                        u64::from(w.next_multiple_of(8)) * u64::from(h.next_multiple_of(8))
+                    }
+                    Kind::ClosedLoopKey | Kind::OpenLoopKey => u64::from(w) * u64::from(h),
+                    _ => 0,
+                };
+            }
+            Some(BridgeSource {
+                size: source.size,
+                kind: source.header.obu_type,
+                retained_luma,
+            })
+        });
         // §6.17.2 constrains ref_frame_idx, including derived and bridge
         // indices. A SEF selects an output picture, not a prediction source.
         // The active sequence already fixes profile, bit depth and sampling.
@@ -313,6 +354,8 @@ impl Av2ReferenceState {
             available,
             restricted,
             stored,
+            bridge_slots,
+            bridge_source,
             output_mlayer,
         }))
     }

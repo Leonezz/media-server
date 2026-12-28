@@ -243,7 +243,7 @@ fn cropped(seq: &[u8], grain: &[u8], depth: u8) -> Vec<Av2TemporalUnit> {
     single(seq, grain, producer(key, bits, Some((5, 0x1234))))
 }
 
-fn visible_bytes(pic: &Picture) -> Vec<u8> {
+pub(super) fn visible_bytes(pic: &Picture) -> Vec<u8> {
     let (width, height) = pic.size();
     let mut bytes = Vec::new();
     for c in 0..=3 {

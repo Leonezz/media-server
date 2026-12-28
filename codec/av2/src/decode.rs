@@ -11,6 +11,7 @@ use {
         film_grain::Av2FilmGrainObu,
         obu::Av2Obu,
     },
+    bridge::Reconstruction,
     projection::{annex_b, check_backend_references},
     rav2d::{Data, PixelLayout, Rav2dError, Settings},
 };
@@ -19,11 +20,27 @@ use crate::{
     assembly::{Av2CodedFrame, Av2TemporalUnit},
     errors::Av2CodecError,
     obu::Av2ObuType,
-    seq::{Av2ChromaFormat, Av2Profile},
+    seq::{Av2ChromaFormat, Av2Profile, Av2SequenceHeader},
 };
 
 const MAX_LUMA_SAMPLES: u32 = 35_651_584;
 const MAX_SIDE: u32 = 16_888;
+const MAX_REFERENCE_SAMPLES: u64 = 6 * MAX_LUMA_SAMPLES as u64;
+
+// A closed key replaces the whole map. Open keys may coexist in every
+// slot. Admission of ordinary pictures never depends on this extra cache.
+fn can_keep_key(seq: &Av2SequenceHeader, kind: Av2ObuType) -> bool {
+    let slots = u64::from(seq.reference_slots());
+    let copies = match kind {
+        Av2ObuType::ClosedLoopKey => 1,
+        Av2ObuType::OpenLoopKey => slots,
+        _ => return false,
+    };
+    let samples =
+        u64::from(seq.prefix.max_frame_width()) * u64::from(seq.prefix.max_frame_height());
+    !seq.prefix.single_picture_header_flag
+        && samples * (slots + 1 + copies) <= MAX_REFERENCE_SAMPLES
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -91,11 +108,13 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     if s.max_tlayer_id > 0 {
         // Switch/RAS carry explicit T0 references. The backend projection
         // also preserves the resolved order of ordinary temporal lists.
+        // A bridge uses its original, layer-checked slot directly.
         if !matches!(
             frame.header().obu_type,
             Av2ObuType::ClosedLoopKey
                 | Av2ObuType::RegularTileGroup
                 | Av2ObuType::RegularSef
+                | Av2ObuType::BridgeFrame
                 | Av2ObuType::Switch
                 | Av2ObuType::RasFrame
         ) {
@@ -140,7 +159,7 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
     if width > MAX_SIDE
         || height > MAX_SIDE
         || samples > u64::from(MAX_LUMA_SAMPLES)
-        || samples * retained > 6 * u64::from(MAX_LUMA_SAMPLES)
+        || samples * retained > MAX_REFERENCE_SAMPLES
     {
         return Err(DecodeError::Limit);
     }
@@ -160,14 +179,67 @@ fn check_frame(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
             "prediction order hints more than 127 steps apart",
         ));
     }
-    if frame.header().obu_type == Av2ObuType::BridgeFrame {
-        return Err(DecodeError::Unsupported(
-            "bridge frame with an inherited order hint",
-        ));
+    if info.bridge_frame_ref_idx.is_some() {
+        let source = frame
+            .output_transition
+            .and_then(|t| t.bridge_source)
+            .ok_or(DecodeError::MissingReference)?;
+        if matches!(
+            source.kind,
+            Av2ObuType::ClosedLoopKey | Av2ObuType::OpenLoopKey
+        ) && !can_keep_key(seq, source.kind)
+        {
+            return Err(DecodeError::Limit);
+        }
+        let (w, h) = source.size;
+        if source.kind != Av2ObuType::BridgeFrame && (w % 8 != 0 || h % 8 != 0) {
+            // The public backend rows exclude reconstructed samples
+            // between the coded edge and 4 * RefMiCols / RefMiRows.
+            return Err(DecodeError::Unsupported(
+                "bridge source requires unavailable reference padding",
+            ));
+        }
+        let (w, h) = info
+            .coded_size(seq, None)
+            .ok_or(DecodeError::MissingReference)?;
+        let extra = u64::from(w.next_multiple_of(8)) * u64::from(h.next_multiple_of(8));
+        if samples * retained + source.retained_luma + extra > MAX_REFERENCE_SAMPLES {
+            return Err(DecodeError::Limit);
+        }
+    } else if let Some(transition) = frame.output_transition
+        && transition.bridge_slots != 0
+        && !frame.header().obu_type.is_sef()
+    {
+        // Ordinary frames carry the assembler's exact list into the
+        // backend, including when it was implicit on the original wire.
+        // It is safe to overwrite a bridge slot without predicting from
+        // it. No reference pixels or motion field can be injected there.
+        let slots = info
+            .reference_slots()
+            .ok_or(DecodeError::MissingReference)?;
+        if slots
+            .iter()
+            .any(|slot| transition.bridge_slots & (1 << slot) != 0)
+        {
+            return Err(DecodeError::Unsupported("prediction from a bridge picture"));
+        }
+        if frame.header().obu_type != Av2ObuType::RegularTileGroup
+            || (info.frame_is_inter == Some(true)
+                && info
+                    .parameters
+                    .as_ref()
+                    .is_none_or(|p| p.reference_map_bit.is_none()))
+        {
+            return Err(DecodeError::Unsupported(
+                "special frame with live bridge references",
+            ));
+        }
     }
     Ok(())
 }
 
+#[cfg(feature = "decode")]
+mod bridge;
 #[cfg(feature = "decode")]
 mod global_motion;
 mod mfh;
@@ -209,7 +281,7 @@ pub struct Picture {
 #[cfg(feature = "decode")]
 #[expect(clippy::large_enum_variant, reason = "avoid boxing ungrained pictures")]
 enum Samples {
-    Original(rav2d::Picture, OutputMode),
+    Original(Reconstruction, OutputMode),
     Display8([Vec<u8>; 3]),
     Display10([Vec<u16>; 3]),
 }
@@ -221,6 +293,7 @@ impl Picture {
         frame: &Av2CodedFrame,
         hint: u8,
         output_mode: OutputMode,
+        bridges: &mut bridge::References,
     ) -> Result<Self, DecodeError> {
         mfh::verify(frame, &raw)?;
         check_backend_references(&raw, frame, hint)?;
@@ -260,7 +333,7 @@ impl Picture {
             return Err(DecodeError::InconsistentPicture);
         }
         let picture = Self {
-            samples: Samples::Original(raw, OutputMode::Reconstruction),
+            samples: Samples::Original(bridges.observe(frame, raw)?, OutputMode::Reconstruction),
             crop,
             chroma,
             order_hint,
@@ -328,13 +401,15 @@ impl Picture {
         (self.crop.2, self.crop.3)
     }
 
+    /// The producer's original coded order hint. A bridge inherits display
+    /// order from its source and has no order_hint field of its own.
     pub fn order_hint(&self) -> Option<u16> {
         self.order_hint
     }
 
     pub fn bit_depth(&self) -> u8 {
         match &self.samples {
-            Samples::Original(raw, _) => raw.p.bpc as u8,
+            Samples::Original(raw, _) => raw.bit_depth(),
             Samples::Display8(_) => 8,
             Samples::Display10(_) => 10,
         }
@@ -348,7 +423,7 @@ impl Picture {
         &'a self,
         component: usize,
         display: Option<&'a [Vec<T>; 3]>,
-        row: impl Fn(&'a rav2d::Picture, usize, usize) -> Option<&'a [T]> + 'a,
+        row: impl Fn(&'a Reconstruction, usize, usize) -> Option<&'a [T]> + 'a,
     ) -> impl Iterator<Item = &'a [T]> {
         let (left, top, width, height) = self.crop;
         let scale = if component == 0 { 1 } else { 2 };
@@ -373,7 +448,7 @@ impl Picture {
             Samples::Display8(planes) => Some(planes),
             _ => None,
         };
-        self.rows(component, display, rav2d::Picture::plane_row_u8)
+        self.rows(component, display, Reconstruction::row_u8)
     }
 
     /// Visible Y, Cb or Cr rows. Empty for eight-bit or absent planes.
@@ -382,7 +457,7 @@ impl Picture {
             Samples::Display10(planes) => Some(planes),
             _ => None,
         };
-        self.rows(component, display, rav2d::Picture::plane_row_u16)
+        self.rows(component, display, Reconstruction::row_u16)
     }
 }
 
@@ -397,6 +472,7 @@ pub struct Decoder {
     output_mode: OutputMode,
     motion: Option<Box<global_motion::History>>,
     hints: projection::OrderHints,
+    bridges: bridge::References,
 }
 
 #[cfg(feature = "decode")]
@@ -515,10 +591,25 @@ impl Decoder {
                 "sequence change without a closed key",
             ));
         }
+        self.bridges.prepare(
+            frame
+                .output_transition
+                .ok_or(DecodeError::MissingReference)?,
+        );
         if frame.info().frame_to_show_map_idx.is_some() {
             // Section 6.17 permits a new explicit presentation hint. A SEF
             // does not reconstruct or refresh reference samples.
             return Ok(None);
+        }
+        if let Some(slot) = frame.info().bridge_frame_ref_idx {
+            let decoder = self
+                .active
+                .as_deref_mut()
+                .ok_or(DecodeError::MissingReference)?;
+            return self
+                .bridges
+                .reconstruct(decoder, frame, slot, self.output_mode)
+                .map(Some);
         }
         let motion = self
             .motion
@@ -530,19 +621,26 @@ impl Decoder {
         let hint = hints.project(frame)?;
         let data = annex_b(unit, index, frame, hint, adjustments)?;
         let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
-        decoder.send_data(Some(Data::wrap(data)))?;
-        let picture = decoder.get_picture()?;
-        match decoder.get_picture() {
-            Err(Rav2dError::Again) => {
-                if let Some(prepared) = motion {
-                    prepared.verify(&picture)?;
-                }
-                let result = Picture::checked(picture, frame, hint, self.output_mode)?;
-                self.hints = hints;
-                Ok(Some(result))
-            }
-            Err(error) => Err(error.into()),
-            Ok(_) => Err(DecodeError::InconsistentPicture),
+        let picture = backend_picture(decoder, data)?;
+        if let Some(prepared) = motion {
+            prepared.verify(&picture)?;
         }
+        let result = Picture::checked(picture, frame, hint, self.output_mode, &mut self.bridges)?;
+        self.hints = hints;
+        Ok(Some(result))
+    }
+}
+
+#[cfg(feature = "decode")]
+fn backend_picture(
+    decoder: &mut rav2d::Decoder,
+    data: Vec<u8>,
+) -> Result<rav2d::Picture, DecodeError> {
+    decoder.send_data(Some(Data::wrap(data)))?;
+    let picture = decoder.get_picture()?;
+    match decoder.get_picture() {
+        Err(Rav2dError::Again) => Ok(picture),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(DecodeError::InconsistentPicture),
     }
 }

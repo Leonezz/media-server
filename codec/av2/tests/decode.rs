@@ -76,6 +76,9 @@ fn decode_mode(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<Picture> {
         .collect()
 }
 
+#[path = "decode/bridge.rs"]
+mod bridge;
+
 #[path = "decode/grain.rs"]
 mod grain;
 

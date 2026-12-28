@@ -215,28 +215,149 @@ fn expanded_distances_preserve_coded_hints_wire_positions_and_pixels() {
 
 #[test]
 fn bridge_keeps_its_inherited_order_and_never_submits_a_synthetic_hint() {
-    // Crop slot 0 to 64x48 and show the replacement with explicit SEF hint 1.
-    let raw = [
-        &IVF[44..286],
-        &[1, 8, 4, 0x4c, 0x83, 0xf5, 0xf0, 3, 0x30, 0xc0, 0x0c],
-    ]
-    .concat();
-    let units = assemble(&raw, &[(0, raw.len())]);
-    let info = units[1].frames()[0].info();
-    assert_eq!(info.order_hint, None);
-    assert_eq!(info.display_order_hint(), Some(0));
-    let mut decoder = Decoder::default();
-    decoder.decode_frame(&units[0], 0).unwrap();
-    for result in [
-        check_unit(&units[1]),
-        decoder.decode_frame(&units[1], 0).map(|_| ()),
+    use wire_codec::ByteReader;
+
+    // Resize the T0 key in slot 0 from 128x96 to 64x48, then show the
+    // replacement with explicit SEF hint 1. AVM 1.0.0 gives the same
+    // two images for all five sequences, including T1 -> T0.
+    for (seq, layer) in [
+        (&IVF[46..68], 0),
+        (&DEFAULT[..], 0),
+        (&DEFAULT[..], 1),
+        (&EXPLICIT[..], 0),
+        (&EXPLICIT[..], 1),
     ] {
-        assert!(matches!(
-            result,
-            Err(DecodeError::Unsupported(
-                "bridge frame with an inherited order hint"
-            ))
-        ));
+        let raw = [
+            &IVF[44..46],
+            seq,
+            &IVF[68..286],
+            &[1, 8],
+            &[4, 0x4c | layer, 0x83, 0xf5, 0xf0],
+            &[3, 0x30 | layer, 0xc0, 0x0c],
+        ]
+        .concat();
+        let units = assemble(&raw, &[(0, raw.len())]);
+        let frame = &units[1].frames()[0];
+        assert_eq!(frame.header().tlayer_id(), layer);
+        assert_eq!(frame.info().order_hint, None);
+        assert_eq!(frame.info().display_order_hint(), Some(0));
+        assert_eq!(units[1].frames()[1].info().sef_order_hint, Some(1));
+        check_unit(&units[1]).unwrap();
+        let pictures = decode(&units);
+        assert_eq!(pictures.len(), 2);
+        assert_eq!(pictures[1].order_hint(), None);
+        assert_eq!(pictures[1].size(), (64, 48));
+        assert_eq!(
+            pixel_hash(&pictures),
+            "bc6b23d011a6e1d5a6952b8d7419148041ea411107cac10d4460036c1977792e"
+        );
+
+        let mut refs = Av2ReferenceSources::default();
+        refs.observe(&units[0].frames()[0], true, ()).unwrap();
+        let state = refs.snapshot().restore();
+        let record = &units[1].obus()[frame.obu_range().start];
+        assert_eq!(record.offset, raw.len() - 9);
+        assert_eq!(
+            record.obu.encode_to_vec().unwrap(),
+            raw[record.offset..record.offset + 5]
+        );
+        for (index, references) in [(0, Some(&state)), (0, None), (1, Some(&state))] {
+            let mut payload = record.obu.payload().to_vec();
+            payload[0] |= index << 4; // slot 1 is known empty after the CLK
+            let ctx = Av2FrameContext {
+                header: frame.header(),
+                sequence: frame.config().sequence(),
+                multi_frame: frame.config().multi_frame(),
+                references,
+                first_picture_in_tu: true,
+            };
+            let bytes = bytes::Bytes::from(payload);
+            let mut plain = ByteReader::new(bytes.clone());
+            let result = Av2FrameInfo::decode_wire_with(&mut plain, ctx);
+            let (report, rest) = Av2FrameInfo::inspect_prefix_with(bytes, ctx);
+            assert_eq!(plain.remaining(), rest.len());
+            assert_eq!(
+                result.as_ref().map_err(ToString::to_string),
+                report.parsed.as_ref().map_err(ToString::to_string)
+            );
+            let node = report
+                .tree
+                .find_by_path("frame_header_info.bridge_frame_ref_idx")
+                .unwrap();
+            assert_eq!(node.span.start, BitPos::from_total_bits(0, 1));
+            assert_eq!(node.span.end, BitPos::from_total_bits(0, 4));
+            assert_eq!(node.value, SyntaxValue::UInt(index.into()));
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert!(
+                report
+                    .tree
+                    .find_by_path("frame_header_info.order_hint")
+                    .is_none()
+            );
+            if index == 1 {
+                assert!(report.parsed.is_err());
+                assert!(
+                    report
+                        .tree
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.node_id == node.id && d.span == node.span)
+                );
+            } else if references.is_none() {
+                let unresolved = report.parsed.unwrap();
+                assert!(unresolved.missing_reference_history());
+                assert_eq!(unresolved.display_order_hint(), None);
+            } else {
+                assert_eq!(&report.parsed.unwrap(), frame.info());
+                assert!(report.tree.diagnostics.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn t1_bridge_keeps_the_implicit_producer_distinct_from_its_replacement() {
+    use codec_av2::frame::{Av2FrameSources, Av2Output};
+
+    for seq in [DEFAULT, EXPLICIT] {
+        let mut ivf = stream(seq, 1, 1);
+        // The second T1 picture refreshed slot 4. Read the earlier T1
+        // picture in slot 1, replace it and request an explicit SEF at 3.
+        ivf.extend_from_slice(&[1, 8, 4, 0x4d, 0x93, 0xf5, 0xf0, 3, 0x31, 0xc8, 0x1c]);
+        let units = assemble(&ivf, &[(44, 287), (299, ivf.len())]);
+        let mut refs = Av2ReferenceSources::default();
+        for (id, unit) in units[..3].iter().enumerate() {
+            refs.observe(&unit.frames()[0], true, id).unwrap();
+        }
+        assert_eq!(units[1].frames()[0].output(), Av2Output::Implicit);
+        let [bridge, sef] = units[3].frames() else {
+            panic!()
+        };
+        assert_eq!(bridge.header().tlayer_id(), 1);
+        assert_eq!(bridge.info().display_order_hint(), Some(2));
+        assert_eq!(bridge.info().order_hint, None);
+        assert_eq!(
+            refs.observe(bridge, true, 3),
+            Some(Av2FrameSources::References(vec![Some(1)]))
+        );
+        assert_eq!(
+            refs.observe(sef, false, 4),
+            Some(Av2FrameSources::ShowExisting(3))
+        );
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let mut pictures = decode_mode(&units, mode);
+            assert_eq!(pictures.len(), 4);
+            assert_eq!(pictures[3].order_hint(), None);
+            pictures.swap(1, 2);
+            // AVM 1.0.0 outputs 3 x 128x96 followed by 64x48.
+            assert_eq!(
+                pixel_hash(&pictures),
+                "e8f0bf7d0902e599970956031ee29d1fd08648d3268958337cd14b28ef9496e4"
+            );
+        }
     }
 }
 
