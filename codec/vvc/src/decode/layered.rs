@@ -79,9 +79,8 @@ impl LayeredDecodeSupport {
             }) {
                 return Err(DecodeError::Unsupported("layered suffix APS replay"));
             }
-            let decode = DecodePath::select(Some(DecodePath::Walker), &picture, batch, true)?;
-            let inter_layer =
-                inter_layer_source(au, &batches[..i], transition, pu, &decode.sampling)?;
+            let mut decode = DecodePath::select(Some(DecodePath::Walker), &picture, batch, true)?;
+            let inter_layer = plan_inter_layer(au, &batches[..i], transition, pu, &mut decode)?;
             let filters = if deblocking::independent(&picture) {
                 FilterPlan::Separate
             } else {
@@ -100,12 +99,12 @@ impl LayeredDecodeSupport {
 // An ILRP is from this AU, at this POC. The walker's same-layer STRPs
 // have distinct POCs. Keep a single independent lower-layer source even
 // when the active lists also reference pictures of the current layer.
-fn inter_layer_source<S, T: Copy + Eq>(
+fn plan_inter_layer<S, T: Copy + Eq>(
     au: &VvcLayeredAccessUnit<S>,
     earlier: &[VvcPictureOutputBatch<T>],
     transition: &VvcPictureOutputBatch<T>,
     pu: VvcPictureUnit<'_, S>,
-    sampling: &super::Sampling,
+    decode: &mut DecodePlan,
 ) -> Result<Option<usize>, DecodeError> {
     let mut selected = None;
     let mut local = false;
@@ -170,28 +169,36 @@ fn inter_layer_source<S, T: Copy + Eq>(
             return Err(DecodeError::InconsistentPicture);
         }
     }
-    // §§8.3.3, 8.5.2.7 and 8.5.2.12. The walker stores POCs but not
-    // the long-term marking of the ILRP. It cannot distinguish that
-    // marking in a collocated motion field or mixed bi-predicted MMVD.
+    // §§8.3.3 and 8.5.2.12. A collocated field stores POCs, but the
+    // walker's temporal MVP cannot distinguish the ILRP's long-term mark.
     if local && pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true) {
         return Err(DecodeError::Unsupported("dependent layer temporal MVP"));
     }
     if local && selected.is_some() {
-        // Only per-sample RPR observes the resolved MMVD base of every
-        // CU, including prerequisite pictures decoded without block maps.
-        if !sampling.resamples()
+        if !super::mixed_references_supported(&pu.coded_picture()) {
+            return Err(DecodeError::Unsupported(
+                "mixed inter-layer prediction tools",
+            ));
+        }
+        if !decode.sampling.resamples()
             && pu.config().sequence().sps_mmvd_enabled_flag
             && pu
                 .slices()
                 .iter()
                 .any(|s| s.slice_type() == crate::access::VvcSliceType::B)
         {
-            return Err(DecodeError::Unsupported("mixed inter-layer MMVD"));
-        }
-        if !super::mixed_references_supported(&pu.coded_picture()) {
-            return Err(DecodeError::Unsupported(
-                "mixed inter-layer prediction tools",
-            ));
+            // §8.5.2.7 needs the actual pair chosen by each MMVD CU,
+            // including prerequisites decoded without a block map. With
+            // native geometry the sampler verifies the corrected motion
+            // and leaves the walker's samples intact.
+            if !decode.sampling.shifts().is_empty() || pu.config().sequence().subpictures.is_some()
+            {
+                return Err(DecodeError::Unsupported("mixed inter-layer MMVD"));
+            }
+            // Column row syntax is restricted to independent P slices.
+            let rows = super::RowSyntax::Walker;
+            decode.filters = super::check_resampling(&pu.coded_picture(), rows)?;
+            decode.sampling = super::Sampling::PerSample(rows);
         }
     }
     Ok(selected)

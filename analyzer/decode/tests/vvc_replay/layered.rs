@@ -9,6 +9,7 @@ const SCALED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-scale
 const MIXED_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mixed-ilrp.vvc");
 const MMVD_ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-ilrp.vvc");
 const MMVD_MIXED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-mixed.vvc");
+const MMVD_NATIVE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-native.vvc");
 const MMVD_HISTORY: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-history.vvc");
 const MMVD_HPEL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-mmvd-hpel.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-spatial.vvc");
@@ -261,9 +262,34 @@ fn mmvd_failure_reports_the_upper_pu_and_does_not_seed_later_predictions() {
 
 #[test]
 fn mixed_mmvd_replay_uses_original_layer_records_on_either_list() {
-    for (data, x, slot, source, pocs, dx, skip) in [
-        (MMVD_MIXED, 0, 1, [2, 1], [4, 0], [-64, 64], true),
-        (MMVD_HISTORY, 8, 0, [1, 2], [0, 4], [24, -24], false),
+    for (data, pos, slot, source, pocs, motion, skip) in [
+        (
+            MMVD_MIXED,
+            (0, 0),
+            1,
+            [2, 1],
+            [4, 0],
+            [(-64, 0), (64, 0)],
+            true,
+        ),
+        (
+            MMVD_NATIVE,
+            (0, 32),
+            0,
+            [1, 2],
+            [0, 4],
+            [(0, 64), (0, -64)],
+            true,
+        ),
+        (
+            MMVD_HISTORY,
+            (8, 0),
+            0,
+            [1, 2],
+            [0, 4],
+            [(24, 0), (-24, 0)],
+            false,
+        ),
     ] {
         let s = open("mmvd.vvc", ended(data));
         let frames = assemblies(&s).unwrap().frames();
@@ -274,6 +300,8 @@ fn mixed_mmvd_replay_uses_original_layer_records_on_either_list() {
             panic!()
         };
         assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        let side = if data == MMVD_NATIVE { 64 } else { 96 };
+        assert_eq!((image.width(), image.height()), (side, side));
         let cu = image
             .blocks
             .as_ref()
@@ -281,7 +309,7 @@ fn mixed_mmvd_replay_uses_original_layer_records_on_either_list() {
             .coding_units()
             .unwrap()
             .visible()
-            .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == (x, 0))
+            .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == pos)
             .unwrap();
         assert_eq!((cu.skip, cu.merge), (skip, true));
         let SpatialMotion::Translational([Some(l0), Some(l1)]) = cu.motion else {
@@ -291,10 +319,19 @@ fn mixed_mmvd_replay_uses_original_layer_records_on_either_list() {
             assert_eq!(mv.source, ReferenceSource::Coded(frames[source[i]].record));
             assert_eq!(
                 (mv.slot, mv.poc, mv.dx_16, mv.dy_16),
-                (slot, pocs[i], dx[i], 0)
+                (slot, pocs[i], motion[i].0, motion[i].1)
             );
         }
         assert_eq!(image.planes, ready(&mut playback().video(), &s, 3));
+        // POCs 2 and 1 depend on the native MMVD block at POC 4.
+        // Both cold seeks reconstruct it without a block map.
+        for i in [4, 5] {
+            let DecodeState::Ready(cold) = select(&mut playback().video(), &s, i) else {
+                panic!("PU {i}")
+            };
+            assert!(cold.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+            assert_eq!(cold.planes, ready(&mut cursor, &s, i));
+        }
         assert_eq!(last, ready(&mut cursor, &s, 6));
     }
 }

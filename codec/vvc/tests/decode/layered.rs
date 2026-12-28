@@ -24,6 +24,9 @@ const MIXED_ILRP: &[u8] = include_bytes!("../vtm-mixed-ilrp.vvc");
 // drives the enhancement CU to select two ILRPs or an ILRP and an STRP.
 const MMVD_ILRP: &[u8] = include_bytes!("../vtm-mmvd-ilrp.vvc");
 const MMVD_MIXED: &[u8] = include_bytes!("../vtm-mmvd-mixed.vvc");
+// Two 64×64 layers with RPR disabled. The bottom 64×32 CU uses
+// vertical MMVD at POC 4. The result also affects POCs 2 and 1.
+const MMVD_NATIVE: &[u8] = include_bytes!("../vtm-mmvd-native.vvc");
 // Two moving regions at POC 4, AllowDisFracMMVD=0. The first stream
 // uses both MMVD bases across five CUs. The second inherits a half-pel
 // filter and adds a quarter-sample offset at (64,0).
@@ -120,6 +123,14 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             ],
         ),
         (
+            MMVD_NATIVE,
+            [64, 64],
+            [
+                "ec059b1eedad0af38ca38ef57af3c646d1283e09b9ab9f23095de8fc9a2f0a29",
+                "d0f65348dfa423f9d6a682bbfcd8d77d8926c766a3c12865a20799c1af9124d8",
+            ],
+        ),
+        (
             MMVD_HISTORY,
             [64, 96],
             [
@@ -138,6 +149,21 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
             let ids = [2 * i, 2 * i + 1];
             let count = au.pictures().len();
             let batches = order.observe_au(au, &ids[..count]).unwrap();
+            if i == 1 && data == MMVD_NATIVE {
+                for pu in au.pictures() {
+                    let seq = pu.config().sequence();
+                    assert!(!seq.prefix.sps_ref_pic_resampling_enabled_flag);
+                    assert!(seq.sps_mmvd_enabled_flag);
+                }
+                let lists = &batches[1].batch.references[0].lists;
+                assert!(
+                    lists
+                        .iter()
+                        .flatten()
+                        .filter(|r| r.active)
+                        .all(|r| !r.scale.unwrap().constraints_active)
+                );
+            }
             support.advance(au, &batches).unwrap();
             let pictures = decoder.decode(au).unwrap();
             assert_eq!(pictures.len(), count);
@@ -170,7 +196,7 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                 }
             }
         }
-        if [MIXED_ILRP, MMVD_ILRP, MMVD_MIXED, MMVD_HISTORY].contains(&data) {
+        if [MIXED_ILRP, MMVD_ILRP, MMVD_MIXED, MMVD_NATIVE, MMVD_HISTORY].contains(&data) {
             assert_eq!(pocs, [vec![0, 4], vec![0, 4, 2, 1, 3]]);
         } else {
             assert_eq!(pocs, [vec![0, 1, 2], vec![0, 1, 2]]);
@@ -374,17 +400,28 @@ fn mmvd_preserves_both_reference_orders_and_the_original_skip_and_merge_flags() 
     // MMVD_MIXED the previous unmarked ILRP got 0 instead of -64.
     // In MMVD_HISTORY the ILRP is L1. The second CU carries residual.
     for (data, slot, pocs, expected) in [
-        (MMVD_MIXED, 1, [4, 0], &[(0, 0, true, [-64, 64])][..]),
+        (
+            MMVD_MIXED,
+            1,
+            [4, 0],
+            &[(0, 0, true, [(-64, 0), (64, 0)])][..],
+        ),
+        (
+            MMVD_NATIVE,
+            0,
+            [0, 4],
+            &[(0, 32, true, [(0, 64), (0, -64)])][..],
+        ),
         (
             MMVD_HISTORY,
             0,
             [0, 4],
             &[
-                (0, 0, true, [-8, 8]),
-                (8, 0, false, [24, -24]),
-                (36, 0, true, [16, -16]),
-                (64, 0, true, [28, -28]),
-                (0, 64, true, [24, 8]),
+                (0, 0, true, [(-8, 0), (8, 0)]),
+                (8, 0, false, [(24, 0), (-24, 0)]),
+                (36, 0, true, [(16, 0), (-16, 0)]),
+                (64, 0, true, [(28, 0), (-28, 0)]),
+                (0, 64, true, [(24, 0), (8, 0)]),
             ][..],
         ),
     ] {
@@ -394,7 +431,7 @@ fn mmvd_preserves_both_reference_orders_and_the_original_skip_and_merge_flags() 
         let output = decoder.decode(&aus[1]).unwrap();
         let picture = output[1].as_ref().unwrap();
         let map = picture.block_map().unwrap();
-        for &(x, y, skip, dx) in expected {
+        for &(x, y, skip, motion) in expected {
             let cu = map.at(x, y).unwrap();
             assert_eq!(
                 (cu.rect.x, cu.rect.y, cu.skip, cu.merge),
@@ -408,8 +445,8 @@ fn mmvd_preserves_both_reference_orders_and_the_original_skip_and_merge_flags() 
                         id: (),
                         poc: pocs[list]
                     },
-                    dx_16: dx[list],
-                    dy_16: 0,
+                    dx_16: motion[list].0,
+                    dy_16: motion[list].1,
                 })))
             );
         }
