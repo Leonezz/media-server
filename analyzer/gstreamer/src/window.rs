@@ -134,10 +134,16 @@ impl Input {
         Some(next.color())
     }
 
-    fn depth(&self) -> u8 {
-        match self {
+    pub(super) fn output(&self) -> Option<PlaneFormat> {
+        let depth = match self {
             Self::Nalu(_, shape) => shape.depth,
             Self::Frame(shape) => shape.profile.depth(),
+        };
+        match depth {
+            8 => Some(PlaneFormat::Nv12),
+            10 => Some(PlaneFormat::P010Le),
+            12 => Some(PlaneFormat::P012Le),
+            _ => None,
         }
     }
 }
@@ -215,11 +221,7 @@ impl Batch {
         samples: Vec<(Sample, Output)>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Self> {
-        let output = match input.depth() {
-            8 => PlaneFormat::Nv12,
-            10 => PlaneFormat::P010Le,
-            _ => return None,
-        };
+        let output = input.output()?;
         let mut timeline = Timeline::default();
         let mut field_times = BTreeSet::new();
         let mut count = 0;

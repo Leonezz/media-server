@@ -21,15 +21,8 @@ mod fields;
 /// own profile names without reading bytes from the container again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H26xProfile {
-    Avc {
-        idc: u8,
-        constraints: [bool; 6],
-    },
-    Hevc {
-        space: u8,
-        idc: u8,
-        compatibility: u32,
-    },
+    Avc { idc: u8, constraints: [bool; 6] },
+    Hevc(codec_hevc::ptl::HevcProfileTierLevel),
 }
 
 /// How the coded picture maps to the rows of a full-size 4:2:0 surface.
@@ -301,15 +294,10 @@ impl Picture {
                     return None;
                 };
                 let sps = session.hevc_decoder_parameters(id)?.sequence;
-                let ptl = &sps.profile_tier_level.general;
                 Some(Self {
                     size: [sps.cropped_width(), sps.cropped_height()],
                     independent: decode_start == Some(id),
-                    profile: H26xProfile::Hevc {
-                        space: ptl.general_profile_space.as_u8(),
-                        idc: ptl.general_profile_idc.as_u8(),
-                        compatibility: ptl.general_profile_compatibility_flags,
-                    },
+                    profile: H26xProfile::Hevc(sps.profile_tier_level.general),
                     planar: (sps.chroma_format_idc.as_u8() == 1
                         && sps.bit_depth_luma == sps.bit_depth_chroma)
                         .then_some((sps.bit_depth_luma.get(), FrameScan::Progressive)),

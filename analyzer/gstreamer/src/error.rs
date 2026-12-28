@@ -8,6 +8,8 @@ use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
 pub(super) enum Failure {
     #[error("GStreamer initialization failed")]
     Init(#[source] gst::glib::Error),
+    #[error("no hardware display path for this profile on this platform")]
+    UnsupportedProfile,
     #[error("hardware decoder factory is unavailable")]
     Factory(#[source] gst::glib::BoolError),
     #[error("the hardware decoder cannot accept the coded input caps")]
@@ -55,6 +57,7 @@ impl Diagnostic for Failure {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match self {
             Self::Init(_) => reason!("video.gstreamer.init"),
+            Self::UnsupportedProfile => reason!("video.gstreamer.unsupported_profile"),
             Self::Factory(_) => reason!("video.gstreamer.factory"),
             Self::InputCaps => reason!("video.gstreamer.input_caps"),
             Self::Link(_) => reason!("video.gstreamer.link"),

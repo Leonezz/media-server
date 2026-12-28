@@ -13,6 +13,7 @@ analyzer-playback.workspace = true
 bytes.workspace = true
 codec-av1.workspace = true
 codec-h264.workspace = true
+codec-hevc.workspace = true
 codec-prores.workspace = true
 codec-vp8.workspace = true
 codec-vp9.workspace = true

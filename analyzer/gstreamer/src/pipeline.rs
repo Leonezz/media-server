@@ -3,10 +3,7 @@
 use std::time::Instant;
 
 use analyzer_display_source::{FrameProfile, MAX_REPLAY_BYTES, REPLAY_TIMEOUT};
-use analyzer_playback::{
-    MAX_ANALYSIS_RECORDS,
-    display::{DisplayBounds, PlaneFormat},
-};
+use analyzer_playback::{MAX_ANALYSIS_RECORDS, display::DisplayBounds};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::{AppSink, AppSrc};
 use yams_diagnostics::{Diagnostic, log_failure};
@@ -18,8 +15,13 @@ use super::{
 
 const POLL: gst::ClockTime = gst::ClockTime::from_mseconds(5);
 
-fn nal_factory(os: &str, codec: NalFormat) -> Option<&'static str> {
+fn nal_factory(os: &str, codec: NalFormat, depth: u8) -> Option<&'static str> {
     use NalFormat::*;
+    // Select NVDEC explicitly for the verified 12-bit path. Never ask a
+    // different decoder to return a reduced-precision substitute.
+    if depth == 12 {
+        return matches!((os, codec), ("windows", Hvc1 | Hev1)).then_some("nvh265dec");
+    }
     Some(match (os, codec) {
         ("linux", Avc | Avc3) => "vah264dec",
         ("linux", Hvc1 | Hev1) => "vah265dec",
@@ -38,6 +40,7 @@ fn frame_factory(os: &str, profile: FrameProfile) -> Option<&'static str> {
         ("linux", Vp9Profile0 | Vp9Profile2Ten) => "vavp9dec",
         ("linux", Av1Main8 | Av1Main10) => "vaav1dec",
         ("windows", Vp8) => "nvvp8dec",
+        ("windows", Vp9Profile2Twelve) => "nvvp9dec",
         ("windows", Vp9Profile0 | Vp9Profile2Ten) => "d3d11vp9dec",
         ("windows", Av1Main8 | Av1Main10) => "d3d11av1dec",
         _ => return None,
@@ -47,7 +50,12 @@ fn frame_factory(os: &str, profile: FrameProfile) -> Option<&'static str> {
 pub(super) fn factory(input: &Input) -> Option<&'static str> {
     let os = std::env::consts::OS;
     match input {
-        Input::Nalu(format, _) => nal_factory(os, *format),
+        Input::Nalu(format, shape) => {
+            if !super::caps::matches_depth(shape.profile, shape.depth) {
+                return None;
+            }
+            nal_factory(os, *format, shape.depth)
+        }
         Input::Frame(shape) => frame_factory(os, shape.profile),
     }
 }
@@ -109,12 +117,11 @@ impl Pipeline {
         if !input.query_accept_caps(&caps) {
             return Err(Failure::InputCaps);
         }
-        let pixel = match batch.output {
-            PlaneFormat::Nv12 => "NV12",
-            PlaneFormat::P010Le => "P010_10LE",
-        };
         let raw = gst::Caps::builder("video/x-raw")
-            .field("format", pixel)
+            .field(
+                "format",
+                output::pixel_format(batch.output).to_str().as_str(),
+            )
             .build();
         // The planner bounds every complete batch. Nonblocking pushes keep
         // cancellation responsive even when the sink queue is full.
@@ -259,7 +266,7 @@ pub(super) fn decode(
 ) -> Result<Images, Failure> {
     let mut deadline = Deadline::start(cancelled);
     deadline.check()?;
-    let name = factory(&batch.input).ok_or(Failure::Missing)?;
+    let name = factory(&batch.input).ok_or(Failure::UnsupportedProfile)?;
     let pipeline = Pipeline::new(&batch, name)?;
     let result = pipeline.run(batch, bounds, &mut deadline);
     if let Err(source) = pipeline.pipeline.set_state(gst::State::Null) {
@@ -316,16 +323,27 @@ mod tests {
             ),
         ] {
             assert_eq!(codec.stream(), stream);
-            assert_eq!(nal_factory("linux", codec), Some(linux));
-            assert_eq!(nal_factory("windows", codec), Some(windows));
-            assert_eq!(nal_factory("macos", codec), Some("vtdec_hw"));
-            assert_eq!(nal_factory("other", codec), None);
+            for depth in [8, 10] {
+                assert_eq!(nal_factory("linux", codec, depth), Some(linux));
+                assert_eq!(nal_factory("windows", codec, depth), Some(windows));
+                assert_eq!(nal_factory("macos", codec, depth), Some("vtdec_hw"));
+                assert_eq!(nal_factory("other", codec, depth), None);
+            }
+            let expected =
+                matches!(codec, NalFormat::Hvc1 | NalFormat::Hev1).then_some("nvh265dec");
+            assert_eq!(nal_factory("windows", codec, 12), expected);
+            assert_eq!(nal_factory("linux", codec, 12), None);
         }
     }
 
     #[test]
     fn framed_profiles_only_select_explicit_platform_decoders() {
         use FrameProfile::*;
+        assert_eq!(
+            frame_factory("windows", Vp9Profile2Twelve),
+            Some("nvvp9dec")
+        );
+        assert_eq!(frame_factory("linux", Vp9Profile2Twelve), None);
         for (profile, linux, windows) in [
             (Vp8, "vavp8dec", "nvvp8dec"),
             (Vp9Profile0, "vavp9dec", "d3d11vp9dec"),
@@ -337,6 +355,48 @@ mod tests {
             assert_eq!(frame_factory("windows", profile), Some(windows));
             assert_eq!(frame_factory("macos", profile), None);
             assert_eq!(frame_factory("other", profile), None);
+        }
+    }
+
+    #[test]
+    fn unsupported_profiles_fail_before_plugin_startup() {
+        use analyzer_display_source::H26xProfile;
+        use analyzer_inputs::Inputs;
+        use codec_hevc::ptl::{HevcConstraintFlags, HevcProfileIdc, HevcProfileTierLevel};
+
+        let data = include_bytes!("../../display-source/tests/support/hlg-main10.mp4").as_slice();
+        let session = Inputs::from_bytes("main10.mp4", data.into(), None).unwrap();
+        let id = FrameId(1);
+        let request = Request::new(&session, id).unwrap();
+        for (depth, flags, compat) in [
+            (8, 0x9988_0000_0000, 0x0800_0000), // Main 12 tools, 8-bit samples
+            (10, 0x9988_0000_0000, 0x0800_0000),
+            (12, 0x9988_0000_0000, 0x2800_0000), // contradicts Main 10 compatibility
+            (12, 0x99a8_0000_0000, 0x0800_0000), // Main 12 Intra
+            (12, 0x9808_0000_0000, 0x0800_0000), // Main 4:4:4 12
+            (12, 0x9980_0000_0000, 0x0800_0000), // reserved constraints
+        ] {
+            let mut batch = Batch::prepare(&session, &request, id, &mut || false).unwrap();
+            let Input::Nalu(_, shape) = &mut batch.input else {
+                unreachable!()
+            };
+            shape.depth = depth;
+            shape.profile = H26xProfile::Hevc(HevcProfileTierLevel {
+                general_profile_idc: HevcProfileIdc::FormatRangeExtensions,
+                general_profile_compatibility_flags: compat,
+                general_constraint_indicator_flags: HevcConstraintFlags::from_u48(flags),
+                ..Default::default()
+            });
+            batch.output = batch.input.output().unwrap();
+            let Err(failure @ Failure::UnsupportedProfile) =
+                decode(batch, DisplayBounds::new(96, 54), &mut || false)
+            else {
+                panic!("unexpected decoder for {depth} bits, {flags:x}, {compat:x}")
+            };
+            assert_eq!(
+                failure.diagnostic().unwrap().code(),
+                "video.gstreamer.unsupported_profile"
+            );
         }
     }
 

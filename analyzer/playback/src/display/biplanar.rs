@@ -9,6 +9,7 @@ use crate::{ColorConversion, DisplayMapping};
 pub enum PlaneFormat {
     Nv12,
     P010Le,
+    P012Le,
 }
 
 impl PlaneFormat {
@@ -16,7 +17,20 @@ impl PlaneFormat {
         match self {
             Self::Nv12 => 8,
             Self::P010Le => 10,
+            Self::P012Le => 12,
         }
+    }
+
+    pub fn bytes_per_code(self) -> usize {
+        match self {
+            Self::Nv12 => 1,
+            Self::P010Le | Self::P012Le => 2,
+        }
+    }
+
+    /// P010 and P012 store each code in the high bits of a little-endian word.
+    pub fn padding_bits(self) -> u8 {
+        (self.bytes_per_code() * 8) as u8 - self.depth()
     }
 }
 
@@ -64,10 +78,7 @@ impl<'a> BiPlanar420<'a> {
         if w == 0 || h == 0 {
             return None;
         }
-        let bytes = match format {
-            PlaneFormat::Nv12 => 1,
-            PlaneFormat::P010Le => 2,
-        };
+        let bytes = format.bytes_per_code();
         Some(Self {
             format,
             size,
@@ -121,7 +132,9 @@ impl<'a> BiPlanar420<'a> {
         };
         let sample = |row: &[u8], i: usize| match self.format {
             PlaneFormat::Nv12 => u16::from(row[i]),
-            PlaneFormat::P010Le => u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) >> 6,
+            PlaneFormat::P010Le | PlaneFormat::P012Le => {
+                u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) >> self.format.padding_bits()
+            }
         };
         let mut pixels = Vec::with_capacity((w * h * 4) as usize);
         for py in 0..h {
@@ -233,6 +246,42 @@ mod tests {
                 assert_eq!(pixel, &[b, g, r, 255]);
             }
         }
+    }
+
+    #[test]
+    fn p012_keeps_low_code_bits_and_skips_independent_row_padding() {
+        let pack = |v: u16| ((v << 4) | 0x0f).to_le_bytes();
+        let mut y = Vec::new();
+        for row in [[257, 1431, 1533], [752, 1299, 3158], [2049, 2003, 3759]] {
+            y.extend(row.into_iter().flat_map(pack));
+            y.extend([0xff; 4]);
+        }
+        let mut uv = [2047, 2049, 2181, 1919]
+            .into_iter()
+            .flat_map(pack)
+            .collect::<Vec<_>>();
+        uv.extend([0xff; 6]);
+        uv.extend([2001, 1941, 2161, 2079].into_iter().flat_map(pack));
+        let source = BiPlanar420::new(PlaneFormat::P012Le, [3, 3], (&y, 10), (&uv, 14)).unwrap();
+        for full in [false, true] {
+            let color = ColorConversion::new(VideoColor::new(1, 1, 1, full), DefaultMatrix::Bt709);
+            let (_, _, pixels) = source
+                .render(ID, color, DisplayBounds::new(2, 2), &mut || false)
+                .unwrap()
+                .into_bgra();
+            let values = [
+                [257, 2047, 2049],
+                [1533, 2181, 1919],
+                [2049, 2001, 1941],
+                [3759, 2161, 2079],
+            ];
+            let renderer = color.renderer(12);
+            for (pixel, v) in pixels.as_chunks::<4>().0.iter().zip(values) {
+                let (r, g, b) = renderer.rgb(v);
+                assert_eq!(pixel, &[b, g, r, 255]);
+            }
+        }
+        assert!(BiPlanar420::new(PlaneFormat::P012Le, [3, 3], (&y, 10), (&uv[..21], 14)).is_none());
     }
 
     #[test]
