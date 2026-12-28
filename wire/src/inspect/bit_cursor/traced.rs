@@ -334,6 +334,20 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
 impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     const TRACING: bool = true;
 
+    fn vlc<T: Copy + InspectLabel, const N: usize>(
+        &mut self,
+        field: FieldSpec,
+        table: &crate::VlcTable<T, N>,
+    ) -> WireCodecResult<T> {
+        self.trace_mapped(
+            field,
+            BitCoding::Vlc,
+            |word: crate::VlcWord<T>| SyntaxValue::UInt(word.bits),
+            |source| table.read(source),
+            |word| Ok(word.symbol),
+        )
+    }
+
     fn bit(&mut self, field: FieldSpec) -> WireCodecResult<bool> {
         self.trace_primitive(field, BitCoding::Flag, SyntaxValue::Bool, |s| s.read_bit())
     }

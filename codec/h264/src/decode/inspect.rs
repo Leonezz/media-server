@@ -326,6 +326,18 @@ impl BitCursor for Paged<'_> {
         })
     }
 
+    fn vlc<T: Copy + InspectLabel, const N: usize>(
+        &mut self,
+        field: FieldSpec,
+        table: &wire_codec::VlcTable<T, N>,
+    ) -> WireCodecResult<T> {
+        let result = table.read(&mut self.source);
+        self.field(field, BitCoding::Vlc, result, |word| {
+            SyntaxValue::UInt(word.bits)
+        })
+        .map(|word| word.symbol)
+    }
+
     fn ue(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
         let v = self.source.read_ue();
         self.field(field, BitCoding::Ue, v, |&v| SyntaxValue::UInt(v))

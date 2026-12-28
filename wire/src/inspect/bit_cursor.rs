@@ -64,6 +64,18 @@ pub trait BitCursor: BitRead {
         self.read_bits(count)
     }
 
+    /// Read one prefix-free codeword. The trace retains its exact input
+    /// bits, including leading zeroes in the field span. The standard
+    /// inspection tree also attaches the symbol's optional label.
+    #[inline]
+    fn vlc<T: Copy + InspectLabel, const N: usize>(
+        &mut self,
+        _field: FieldSpec,
+        table: &crate::VlcTable<T, N>,
+    ) -> WireCodecResult<T> {
+        table.read(self).map(|word| word.symbol)
+    }
+
     /// Preserve a contiguous bit range without materializing an integer or a buffer.
     /// The logical count excludes emulation prevention bytes and the endpoints
     /// need not be byte aligned.

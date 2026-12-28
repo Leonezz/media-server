@@ -463,6 +463,43 @@ mod tests {
     struct DemoRbspSchema;
 
     #[test]
+    fn vlc_tracks_an_unaligned_word_across_an_escape_and_preserves_failures() {
+        let table = crate::VlcTable::<_, 11>::try_new(&[("00000000001", 42u8), ("1", 9)]).unwrap();
+        let f = DemoRbspSchema::F;
+        let parse = |b: &mut InspectBitReader<OwnedRbspBitReader<&[u8]>>| {
+            b.bits(f.field_a, 13)?;
+            b.vlc(f.field_b, &table)
+        };
+        let input = [0, 0, 3, 1, 0x80];
+        let (report, mut rest) = inspect_rbsp_prefix(DemoRbspSchema::SCHEMA.root, &input, parse);
+        assert_eq!(decode_rbsp(&input, parse).unwrap(), 42);
+        assert_eq!(report.parsed.unwrap(), 42);
+        let word = report.tree.find_by_path("field_b").unwrap();
+        assert_eq!(word.coding, BitCoding::Vlc);
+        assert_eq!(word.value, SyntaxValue::UInt(1));
+        assert_eq!(word.span.effective_bits, 11);
+        assert_eq!(word.span.start, BitPos::new(1, 5));
+        assert_eq!(word.span.end, BitPos::new(4, 0));
+        assert_eq!(report.tree.ebsp_escapes, [2]);
+        assert_eq!(table.read(&mut rest).unwrap().symbol, 9);
+        for (raw, status, width) in [
+            (&[0, 0][..], NodeStatus::Truncated, 3),
+            (&[0, 2, 0x80], NodeStatus::Invalid, 2),
+        ] {
+            let (r, suffix) = inspect_rbsp_prefix(DemoRbspSchema::SCHEMA.root, raw, parse);
+            let plain = decode_rbsp(raw, parse).unwrap_err();
+            assert_eq!(r.parsed.unwrap_err().to_string(), plain.to_string());
+            let bad = r.tree.find_by_path("field_b").unwrap();
+            assert_eq!(bad.status, status);
+            assert_eq!(bad.span.effective_bits, width);
+            assert_eq!(r.tree.diagnostics[0].span, bad.span);
+            if status == NodeStatus::Invalid {
+                assert_eq!(suffix.remaining_rbsp_bits().unwrap(), 9);
+            }
+        }
+    }
+
+    #[test]
     fn remaining_rbsp_bits_preserves_partial_byte_and_pending_escape_in_both_paths() {
         let ebsp = [0, 0, 3, 1, 0, 0, 3, 2, 0x80];
         let mut plain = crate::RbspBitReader::new(&ebsp);

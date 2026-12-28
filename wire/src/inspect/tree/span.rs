@@ -161,6 +161,8 @@ pub enum BitCoding {
     Se,
     Te(u64),
     Uvlc,
+    /// One codeword from a prefix-free variable-length table.
+    Vlc,
     Ns(u32),
     Leb128,
     QuicVarInt,
@@ -185,6 +187,7 @@ impl fmt::Display for BitCoding {
             Self::Se => f.write_str("se(v)"),
             Self::Te(max) => write!(f, "te({max})"),
             Self::Uvlc => f.write_str("uvlc()"),
+            Self::Vlc => f.write_str("vlc"),
             Self::Ns(n) => write!(f, "ns({n})"),
             Self::Leb128 => f.write_str("leb128()"),
             Self::Vi64 => f.write_str("vi64"),

@@ -192,6 +192,7 @@ impl SyntaxNode {
     pub fn formatted_value(&self) -> String {
         let bit_width_hint = match self.coding {
             BitCoding::Flag
+            | BitCoding::Vlc
             | BitCoding::Bits(_)
             | BitCoding::SignedBits(_)
             | BitCoding::BytesBe(_)
