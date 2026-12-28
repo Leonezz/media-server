@@ -133,13 +133,18 @@ pub(super) fn independent<T>(au: &CodedPicture<'_, T>) -> bool {
 }
 
 // The picture-wide postpass retains one record per coded leaf.
-// Bound both luma and chroma trees before selecting a new slice
-// traversal. Even separate trees fit two records per 4x4 luma cell.
 pub(super) const MAX_CUS: usize = 1 << 16;
 
-pub(super) fn within_cu_limit((width, height): (u32, u32)) -> bool {
+// §§6.3, 6.4.1–3, 7.3.11.4 and 7.4.12.4. A single-tree or luma
+// leaf covers at least one 4x4 cell. In a local dual tree the
+// additional chroma leaf covers the parent of a split, at least
+// two cells. That mode transition cannot recur below the parent.
+// A global 4:2:0 chroma tree needs at least 16 chroma samples per
+// leaf, i.e. four luma cells. Partial CTUs still partition exactly
+// the coded picture, before conformance cropping.
+pub(super) fn within_420_cu_limit((width, height): (u32, u32)) -> bool {
     let cells = u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4));
-    cells * 2 <= MAX_CUS as u64
+    cells + cells.div_ceil(2) <= MAX_CUS as u64
 }
 
 // The native dispatcher and the reconstruction walker use full
@@ -235,9 +240,10 @@ mod tests {
 
     #[test]
     fn independent_trees_and_partial_cells_share_the_projection_limit() {
-        assert!(within_cu_limit((512, 1024)));
-        assert!(!within_cu_limit((512, 1025)));
-        assert!(!within_cu_limit((u32::MAX, u32::MAX)));
+        // 43,648 luma cells plus up to 21,824 local chroma leaves.
+        assert!(within_420_cu_limit((512, 1364)));
+        assert!(!within_420_cu_limit((512, 1365)));
+        assert!(!within_420_cu_limit((u32::MAX, u32::MAX)));
     }
 
     #[test]

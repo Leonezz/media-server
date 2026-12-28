@@ -158,11 +158,15 @@ fn an_alignment_error_identifies_the_picture_slice_and_local_subset() {
 
 #[test]
 fn the_edge_record_limit_preserves_the_native_picture_and_slice_tail() {
-    // Eight vertical slices of flat input. 512x1024 is exactly the
-    // worst-case dual-tree limit. One partial CTU row crosses it.
-    let at = include_bytes!("../../vtm-wpp-slices-limit.vvc");
-    let above = include_bytes!("../../vtm-wpp-slices-large.vvc");
-    for bytes in [at.as_slice(), above.as_slice()] {
+    // VTM 24.0, eight vertical slices of flat input. The first pair
+    // has a joint tree at 512x1024 and 512x1032. The second pair
+    // has global dual trees. From 512x1360 to 512x1368 the extra
+    // eight coded rows cross the worst-case edge record limit.
+    let joint = include_bytes!("../../vtm-wpp-slices-limit.vvc");
+    let partial = include_bytes!("../../vtm-wpp-slices-large.vvc");
+    let dual = include_bytes!("../../vtm-wpp-slices-dual-fit.vvc");
+    let above = include_bytes!("../../vtm-wpp-slices-dual-large.vvc");
+    for bytes in [&joint[..], partial, dual, above] {
         let mut order = VvcOutputOrder::default();
         let mut support = DecodeSupport::default();
         let frame = &assemble(bytes)[0];
@@ -170,39 +174,60 @@ fn the_edge_record_limit_preserves_the_native_picture_and_slice_tail() {
             .advance(frame, &order.observe(frame, ()).unwrap())
             .unwrap();
     }
-    let pictures = alongside(at, BUDGET);
-    assert_eq!(
-        native_sha256(&pictures[0]),
-        "edc5a0aa55d5d8c36b8b74d828dca6c6aec39f19287d410c0e9da9548da369da"
-    );
-    assert_eq!(
-        trace_digest(&pictures, true),
-        "fcea1650cef4f77433857689bda38e59bfc3b40950ea6e8ed6a1069ed43f0ade"
-    );
-    check_termination(
-        at,
-        0,
-        163,
-        "VVC slice 0, CABAC subset 2 at slice data RBSP byte 4, local CTU row 2",
-        "byte_alignment_bit_equal_to_zero",
-    );
-    // The native API exposes only the final position in each slice.
-    // A matching DPH provides no evidence for intermediate alignment.
+    for (bytes, pixels, trace, edit, row) in [
+        (
+            &joint[..],
+            "edc5a0aa55d5d8c36b8b74d828dca6c6aec39f19287d410c0e9da9548da369da",
+            "fcea1650cef4f77433857689bda38e59bfc3b40950ea6e8ed6a1069ed43f0ade",
+            163,
+            2,
+        ),
+        (
+            partial,
+            "0c931f864d27b371e5ec645f8236640483eb1d83c875676e580016a1bc17619d",
+            "f60e20407bbae87d049ae51458fc8b7eb504c897c867caf78c35efffe8093a48",
+            160,
+            0,
+        ),
+        (
+            dual,
+            "bc6c4804cc8151ee9aaa4f2661bb5492d4e4ce80ab4d233f688e7b61081d4dbc",
+            "d6a5243308a22dc839ce7f30f067100b70520cfb6c52ceb40fd4201da3dbc62e",
+            245,
+            20,
+        ),
+    ] {
+        let pictures = alongside(bytes, BUDGET);
+        assert_eq!(native_sha256(&pictures[0]), pixels);
+        assert_eq!(trace_digest(&pictures, true), trace);
+        check_termination(
+            bytes,
+            0,
+            edit,
+            &format!(
+                "VVC slice 0, CABAC subset {row} at slice data RBSP byte {}, local CTU row {row}",
+                row * 2
+            ),
+            "byte_alignment_bit_equal_to_zero",
+        );
+    }
+    // Above the limit the native API exposes only each slice's
+    // final position. DPH cannot verify intermediate alignment.
     let pictures = alongside(above, BUDGET);
     assert_eq!(
         native_sha256(&pictures[0]),
-        "0c931f864d27b371e5ec645f8236640483eb1d83c875676e580016a1bc17619d"
+        "b62a9181309570a176d381f5d27e6790bde6e6bcb708a5c6b6c661c9145049ad"
     );
     assert_eq!(
         pictures[0].block_map(),
         Err(BlockMapError::Unsupported("tile or slice partitions"))
     );
-    let extra = [&above[..515], &[1], &above[515..]].concat();
+    let extra = [&above[..655], &[1], &above[655..]].concat();
     check_bad_tail(
         above,
         &extra,
         0,
-        "VVC slice 7, CABAC end in slice data RBSP byte 33",
+        "VVC slice 7, CABAC end in slice data RBSP byte 44",
         None,
     );
 }

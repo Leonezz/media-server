@@ -956,7 +956,7 @@ fn native_slice_tiles<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>)
     let filter = deblocking::effective(au, first);
     if filter.is_some()
         && !deblocking::independent(au)
-        && !deblocking::within_cu_limit(config.reference_geometry().coded_size())
+        && !deblocking::within_420_cu_limit(config.reference_geometry().coded_size())
     {
         // Keep the native picture pass above the edge-record bound.
         // Only its per-slice final CABAC position is observable.
@@ -1104,7 +1104,7 @@ fn native_tile_refinements<T>(
                 .grid
                 .as_ref()
                 .is_some_and(|grid| grid.pps_tile_column_width_minus1.iter().all(|&w| w == 0))
-            && deblocking::within_cu_limit(config.reference_geometry().coded_size()))
+            && deblocking::within_420_cu_limit(config.reference_geometry().coded_size()))
 }
 
 fn check_walker_reference<T>(
