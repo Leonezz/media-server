@@ -70,7 +70,10 @@ async fn execute_inner(
             input: args.input.ok_or_else(|| {
                 ClientError::InvalidArgument("file sources require --input <PATH_OR_->".into())
             })?,
-            ivf: args.ivf_pts_as_dts.map(IvfInput::Cmaf),
+            ivf: args.ivf_pts_as_dts.map(|ticks| IvfInput::Cmaf {
+                ticks,
+                recording: false,
+            }),
             loop_input: args.loop_input,
             pace: args.pace,
             video_track: args.video_track,

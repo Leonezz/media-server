@@ -13,8 +13,9 @@ use super::{
     },
     build_mux_audio_config, encode_video_sample_payload, require_codec,
     timing::{
-        AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
-        rescale_ns_to_ticks, rescale_signed_ticks_to_ns, video_composition_tick, video_decode_tick,
+        AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, gcd,
+        presentation_delay, rescale_ns_to_ticks, rescale_signed_ticks_to_ns,
+        video_composition_tick, video_decode_tick,
     },
 };
 use crate::{
@@ -183,12 +184,6 @@ impl VideoPresentation {
     /// in ns, between the first audible and the first visible timestamps.
     /// Preserve both media clocks without rounding the duration or the delay.
     pub fn movie_timescale(self, audio: Option<(NonZeroU32, u64)>) -> Mp4AdapterResult<NonZeroU32> {
-        fn gcd(mut a: u64, mut b: u64) -> u64 {
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            a
-        }
         let (base, delay) = audio.map_or((MOVIE_TIMESCALE, 0), |(rate, delay)| (rate.get(), delay));
         let common = gcd(Self::SECOND, gcd(self.span_ns.get(), delay));
         let needed = Self::SECOND / common;

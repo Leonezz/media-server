@@ -21,9 +21,10 @@ use ivf_formats::{AV2_FOURCC, IVF_FRAME_HEADER_LEN, IvfFrameHeader, IvfHeader, I
 use media_core::MediaFrame;
 use mp4_adapter::{
     live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine},
-    mux::Av2RemuxClock,
+    mux::{Av2VideoValidator, VideoSourceClock},
     timeline::ticks_to_ns,
 };
+use mp4_formats::boxes::Av2SampleEntryKind;
 use tokio_util::sync::CancellationToken;
 use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -46,8 +47,10 @@ fn clock_error() -> ClientError {
 /// The selected destination defines the applicable AV2 profile checks.
 #[derive(Clone, Copy)]
 pub(crate) enum IvfInput {
+    Inspect(NonZeroU64),
     File(NonZeroU64),
-    Cmaf(NonZeroU64),
+    Fragmented(NonZeroU64),
+    Cmaf { ticks: NonZeroU64, recording: bool },
 }
 
 impl IvfInput {
@@ -78,20 +81,61 @@ pub(super) async fn spawn_ivf_source(
                 ..Default::default()
             };
             let (last_duration, mut mux) = match plan {
-                IvfInput::File(ticks) => (ticks, Fmp4StreamMuxEngine::new(config)?),
-                IvfInput::Cmaf(ticks) => (ticks, Fmp4StreamMuxEngine::new_cmaf(config)?),
+                IvfInput::Inspect(ticks) | IvfInput::File(ticks) => (ticks, None),
+                IvfInput::Fragmented(ticks) => (ticks, Some(Fmp4StreamMuxEngine::new(config)?)),
+                IvfInput::Cmaf { ticks, .. } => {
+                    (ticks, Some(Fmp4StreamMuxEngine::new_cmaf(config)?))
+                }
             };
+            let recording = matches!(
+                plan,
+                IvfInput::File(_)
+                    | IvfInput::Fragmented(_)
+                    | IvfInput::Cmaf {
+                        recording: true,
+                        ..
+                    }
+            );
+            let mut file = matches!(plan, IvfInput::File(_))
+                .then(|| Av2VideoValidator::new(Av2SampleEntryKind::Av02));
             let mut source = IvfFile::open(&path, last_duration)?;
+            if !matches!(plan, IvfInput::Inspect(_)) {
+                source.prepare_clock(loop_input, &stop)?;
+            }
             let Some((span, count)) = source.pass(0, &stop, |frame| {
-                mux.push_frame_traced(&frame)?;
+                if recording {
+                    crate::pipeline::output::check_recording_frame(&frame)?;
+                }
+                if let Some(mux) = &mut mux {
+                    mux.push_frame_traced(&frame)?;
+                }
+                if let Some(file) = &mut file {
+                    match &frame {
+                        MediaFrame::VideoConfig { config, .. } => {
+                            let VideoConfig::Av2(config) = config.as_ref() else {
+                                return Err(invalid("expected AV2 IVF configuration"));
+                            };
+                            file.configure(config)?;
+                        }
+                        MediaFrame::Video {
+                            frame_info,
+                            payload: VideoFrameUnit::Av2 { unit },
+                        } => {
+                            file.sample(frame_info, unit)?;
+                        }
+                        _ => return Err(invalid("expected AV2 IVF picture")),
+                    }
+                }
                 Ok(true)
             })?
             else {
                 return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
             };
-            mux.finish_eof_traced()?;
-            if mux.stats().video_frames != count {
-                return Err(invalid("not all AV2 IVF pictures are representable in MP4"));
+            if let Some(mut mux) = mux {
+                mux.finish_eof_traced()?;
+                if mux.stats().video_frames != count {
+                    return Err(invalid("not all AV2 IVF pictures are representable in MP4"));
+                }
             }
             Ok((source, span, count))
         })
@@ -137,6 +181,7 @@ struct IvfFile {
     header: IvfHeader,
     base: IvfTimeBase,
     last_duration: NonZeroU64,
+    clock: Option<VideoSourceClock>,
 }
 
 impl IvfFile {
@@ -178,6 +223,7 @@ impl IvfFile {
             header,
             base,
             last_duration,
+            clock: None,
         })
     }
 
@@ -188,6 +234,65 @@ impl IvfFile {
                 "AV2 IVF input changed during validation or playback",
             ));
         }
+        Ok(())
+    }
+
+    fn frame_header(&mut self, at: usize) -> ClientResult<IvfFrameHeader> {
+        if self.len - at < IVF_FRAME_HEADER_LEN {
+            return Err(invalid("truncated IVF frame header or trailing bytes"));
+        }
+        let mut prefix = [0; IVF_FRAME_HEADER_LEN];
+        self.reader.read_exact(&mut prefix)?;
+        let record = IvfFrameHeader::decode_exact(prefix.as_slice())
+            .ctx(ClientError::IvfInput, |err| {
+                frame!("ivf.frame", offset = at).with_reason(err.diagnostic())
+            })?;
+        let size = record.frame_size as usize;
+        if size == 0
+            || size > Av2TemporalAssembler::MAX_UNIT_BYTES
+            || size > self.len - at - IVF_FRAME_HEADER_LEN
+        {
+            return Err(invalid("empty, oversized or truncated AV2 IVF record"));
+        }
+        Ok(record)
+    }
+
+    // A loop needs its period before the first sample can be checked.
+    // Walk only record headers and keep a fixed amount of state.
+    fn prepare_clock(&mut self, looping: bool, stop: &CancellationToken) -> ClientResult<()> {
+        let mut at = self.header.header_size();
+        let mut first = None;
+        let mut last = 0;
+        while at < self.len {
+            if stop.is_cancelled() {
+                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+            }
+            self.reader.seek(SeekFrom::Start(at as u64))?;
+            let record = self.frame_header(at)?;
+            first.get_or_insert(record.timestamp);
+            last = record.timestamp;
+            if !looping {
+                break;
+            }
+            at += IVF_FRAME_HEADER_LEN + record.frame_size as usize;
+        }
+        let first = first.ok_or_else(|| invalid("empty AV2 IVF file"))?;
+        let repeat = if looping {
+            Some(
+                last.checked_sub(first)
+                    .and_then(|span| span.checked_add(self.last_duration.get()))
+                    .and_then(NonZeroU64::new)
+                    .ok_or_else(clock_error)?,
+            )
+        } else {
+            None
+        };
+        self.clock = Some(VideoSourceClock::new(
+            self.base.numerator,
+            self.base.denominator,
+            first,
+            repeat,
+        )?);
         Ok(())
     }
 
@@ -211,20 +316,9 @@ impl IvfFile {
             if stop.is_cancelled() {
                 return Ok(None);
             }
-            if self.len - at < IVF_FRAME_HEADER_LEN {
-                return Err(invalid("truncated IVF frame header or trailing bytes"));
-            }
-            let mut prefix = [0; IVF_FRAME_HEADER_LEN];
-            self.reader.read_exact(&mut prefix)?;
-            let record = IvfFrameHeader::decode_exact(prefix.as_slice())
-                .ctx(ClientError::IvfInput, |err| {
-                    frame!("ivf.frame", offset = at).with_reason(err.diagnostic())
-                })?;
+            let record = self.frame_header(at)?;
             at += IVF_FRAME_HEADER_LEN;
             let size = record.frame_size as usize;
-            if size == 0 || size > Av2TemporalAssembler::MAX_UNIT_BYTES || size > self.len - at {
-                return Err(invalid("empty, oversized or truncated AV2 IVF record"));
-            }
             let pts = offset_ticks
                 .checked_add(record.timestamp)
                 .ok_or_else(clock_error)?;
@@ -290,7 +384,6 @@ impl IvfFile {
         if !pictures.order.finish().is_empty() {
             return Err(invalid("AV2 IVF delayed output at EOF"));
         }
-        pictures.clock.finish()?;
         Ok(Some((end - first, count)))
     }
 
@@ -309,7 +402,6 @@ impl IvfFile {
 struct Pictures {
     order: Av2OutputOrder<()>,
     config: Option<Av2FrameConfig>,
-    clock: Av2RemuxClock,
 }
 
 impl Pictures {
@@ -369,18 +461,15 @@ impl Pictures {
         {
             validate_interval(source.base, end - start, timing)?;
         }
-        let dts = source.nanos(start)?;
-        let until = source.nanos(end)?;
-        let duration = NonZeroU64::new(until - dts)
-            .ok_or_else(|| invalid("AV2 IVF duration collapses to zero"))?;
-        // Validate every boundary, including the explicit end time, in the
-        // actual MP4 video clock. Never rely on the muxer's one-tick minimum.
-        if self.config.is_none() {
-            self.clock
-                .push_file(seq.monotonic_output_order_flag, dts, dts)?;
-        }
-        self.clock
-            .push_file(seq.monotonic_output_order_flag, until, until)?;
+        let (dts, duration) = if let Some(clock) = source.clock {
+            clock.interval(start, end)?
+        } else {
+            let dts = source.nanos(start)?;
+            let until = source.nanos(end)?;
+            let duration = NonZeroU64::new(until - dts)
+                .ok_or_else(|| invalid("AV2 IVF duration collapses to zero"))?;
+            (dts, duration)
+        };
         if self
             .config
             .as_ref()
@@ -502,6 +591,9 @@ mod tests {
         )
         .unwrap();
         let mut source = IvfFile::open(path.to_str().unwrap(), NonZeroU64::MIN).unwrap();
+        source
+            .prepare_clock(true, &CancellationToken::new())
+            .unwrap();
         let mut offset = 0;
         for (start, end) in [
             (66_733_333, 100_100_000),

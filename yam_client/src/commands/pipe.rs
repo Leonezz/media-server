@@ -94,17 +94,19 @@ async fn execute_inner(
     let ivf = args
         .ivf_pts_as_dts
         .map(|ticks| {
-            let mut plan = IvfInput::File(ticks);
+            let mut recording = None;
+            let mut cmaf = false;
             for output in &outputs {
                 match output {
                     Output::Stats(_) => {}
-                    Output::Recording(file)
-                        if matches!(
-                            file.format(),
-                            FileOutputFormat::Mp4 | FileOutputFormat::Fmp4
-                        ) => {}
+                    Output::Recording(file) if file.format() == FileOutputFormat::Mp4 => {
+                        recording.get_or_insert(IvfInput::File(ticks));
+                    }
+                    Output::Recording(file) if file.format() == FileOutputFormat::Fmp4 => {
+                        recording = Some(IvfInput::Fragmented(ticks));
+                    }
                     Output::Push(target) if matches!(target.endpoint, Endpoint::Cmaf(_)) => {
-                        plan = IvfInput::Cmaf(ticks);
+                        cmaf = true;
                     }
                     _ => {
                         return Err(ClientError::InvalidArgument(
@@ -113,7 +115,14 @@ async fn execute_inner(
                     }
                 }
             }
-            Ok(plan)
+            Ok(if cmaf {
+                IvfInput::Cmaf {
+                    ticks,
+                    recording: recording.is_some(),
+                }
+            } else {
+                recording.unwrap_or(IvfInput::Inspect(ticks))
+            })
         })
         .transpose()?;
     validate_timeout("connect_timeout", global.connect_timeout)?;

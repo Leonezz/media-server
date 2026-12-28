@@ -125,6 +125,227 @@ fn times(path: &Path) -> Vec<(u64, u64)> {
     extract(path).into_iter().map(|(time, _)| time).collect()
 }
 
+// Inspect the actual stts/trun ticks and stsd slots, without first rounding
+// them to the nanosecond timestamps exposed by the delivery pipeline.
+fn sample_table(path: &Path) -> Vec<(u32, u64, u32)> {
+    let mut reader = Mp4Demuxer::open(fs::File::open(path).unwrap(), Default::default()).unwrap();
+    let mut records = Vec::new();
+    while let Some(item) = reader.next_frame_with_source().unwrap() {
+        if matches!(item.frame, MediaFrame::Video { .. }) {
+            let source = item.source.unwrap();
+            let SamplePayload::Data { clock, .. } = source.payload else {
+                unreachable!()
+            };
+            assert_eq!(clock.timescale.get(), 90_000);
+            assert_eq!(clock.composition_offset, 0);
+            records.push((source.description_index, clock.dts, clock.duration));
+        }
+    }
+    records
+}
+
+#[tokio::test]
+async fn ivf_origin_does_not_change_the_rounding_of_mp4_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("phase.ivf");
+    let options = ["--in-format", "ivf", "--ivf-pts-as-dts", "1"];
+    for (bytes, n, d, expected) in [
+        (
+            TILES,
+            1001,
+            24_000,
+            &[(1, 0, 3754), (1, 3754, 3754), (1, 7508, 3753)][..],
+        ),
+        (TEN_BIT, 1, 180_000, &[(1, 0, 1)][..]),
+    ] {
+        let (mut header, mut frames) = unpack(bytes);
+        header.timebase_numerator = n;
+        header.timebase_denominator = d;
+        for shift in 0..=2 {
+            for (i, frame) in frames.iter_mut().enumerate() {
+                frame.timestamp = shift + i as u64;
+            }
+            fs::write(&input, pack(&header, &frames)).unwrap();
+            for ext in ["mp4", "m4s"] {
+                let file = dir.path().join(format!("{d}-{shift}.{ext}"));
+                pipe(&input, &file, &options).await.unwrap();
+                assert_eq!(sample_table(&file), expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ivf_loop_checks_every_reachable_phase_before_starting_any_sink() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("repeat.ivf");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "http://{}/cmaf/v1/live/input",
+        listener.local_addr().unwrap()
+    );
+    for (sample, rate, pts, tail) in [
+        (TEN_BIT, 150_000, &[0][..], "1"),
+        (TILES, 1_000_000, &[0, 33_333, 66_666][..], "7"),
+    ] {
+        let (mut header, mut frames) = unpack(sample);
+        header.timebase_denominator = rate;
+        header.timebase_numerator = 1;
+        for (frame, &timestamp) in frames.iter_mut().zip(pts) {
+            frame.timestamp = timestamp;
+        }
+        fs::write(&input, pack(&header, &frames)).unwrap();
+        let options = [
+            "--in-format",
+            "ivf",
+            "--ivf-pts-as-dts",
+            tail,
+            "--loop",
+            "--max-frames",
+            "1",
+        ];
+        for ext in ["mp4", "m4s"] {
+            let file = dir.path().join(format!("out.{ext}"));
+            fs::write(&file, b"existing").unwrap();
+            assert!(pipe(&input, &file, &options).await.is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"existing");
+        }
+        let options = [&options[..], &["--out-protocol", "cmaf"]].concat();
+        assert!(pipe(&input, Path::new(&url), &options).await.is_err());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    // A 3½-tick cycle visits only two phases. Its ¾-tick step is safe at both.
+    let (mut header, mut records) = unpack(TILES);
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 360_000;
+    for (frame, pts) in records.iter_mut().zip([0, 5, 8]) {
+        frame.timestamp = pts;
+    }
+    fs::write(&input, pack(&header, &records)).unwrap();
+    for ext in ["mp4", "m4s"] {
+        let file = dir.path().join(format!("safe.{ext}"));
+        pipe(
+            &input,
+            &file,
+            &[
+                "--in-format",
+                "ivf",
+                "--ivf-pts-as-dts",
+                "6",
+                "--loop",
+                "--max-frames",
+                "6",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sample_table(&file),
+            [
+                (1, 0, 1),
+                (1, 1, 1),
+                (1, 2, 2),
+                (1, 4, 1),
+                (1, 5, 1),
+                (1, 6, 1)
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_late_ivf_frame_fails_before_any_recording_or_upload() {
+    use client_utils::errors::ClientUtilsError;
+    use codec_av2::obu::{Av2Obu, Av2ObuHeader, Av2ObuType};
+    use media_core::delivery::{DeliveryError, DeliveryPolicy};
+    use yam_client::errors::ClientError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("large.ivf");
+    let (header, mut frames) = unpack(TILES);
+    let mut padding = vec![0; DeliveryPolicy::ordered().limits().max_bytes()];
+    *padding.last_mut().unwrap() = 0x80;
+    let padding = Av2Obu::try_new(Av2ObuHeader::new(Av2ObuType::Padding), padding.into()).unwrap();
+    let last = frames.last_mut().unwrap();
+    let mut payload = last.payload.to_vec();
+    payload.extend(padding.encode_to_vec().unwrap());
+    last.payload = payload.into();
+    fs::write(&input, pack(&header, &frames)).unwrap();
+    pipe(&input, Path::new("discard"), CLOCK).await.unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "http://{}/cmaf/v1/live/large",
+        listener.local_addr().unwrap()
+    );
+    let mixed = [CLOCK, &["-o", &url, "--out-protocol", "cmaf"]].concat();
+    for (ext, options) in [("mp4", CLOCK), ("m4s", CLOCK), ("mp4", &mixed)] {
+        let file = dir.path().join(format!("out.{ext}"));
+        fs::write(&file, b"existing").unwrap();
+        let result = pipe(&input, &file, options).await;
+        assert!(
+            matches!(
+                result,
+                Err(ClientError::ClientUtils(ClientUtilsError::Delivery(
+                    DeliveryError::FrameTooLarge
+                )))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(file).unwrap(), b"existing");
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn ivf_only_freezes_the_sequence_for_fragmented_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("switch.ivf");
+    let file = dir.path().join("switch.mp4");
+    let (mut header, a) = unpack(TEN_BIT);
+    let (_, b) = unpack(include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf"));
+    header.frame_count = 3;
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 30;
+    let frames = [a[0].clone(), b[0].clone(), a[0].clone()];
+    let frames: Vec<_> = frames
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut f)| {
+            f.timestamp = i as u64;
+            f
+        })
+        .collect();
+    fs::write(&input, pack(&header, &frames)).unwrap();
+    let options = ["--in-format", "ivf", "--ivf-pts-as-dts", "1"];
+    pipe(&input, &file, &options).await.unwrap();
+    assert_eq!(
+        sample_table(&file),
+        [(1, 0, 3000), (2, 3000, 3000), (1, 6000, 3000)]
+    );
+    assert_eq!(
+        pipe(&input, Path::new("discard"), &options)
+            .await
+            .unwrap()
+            .frames_forwarded,
+        3
+    );
+    let fragmented = dir.path().join("out.m4s");
+    let mixed = [&options[..], &["-o", fragmented.to_str().unwrap()]].concat();
+    fs::write(&file, b"existing").unwrap();
+    assert!(pipe(&input, &file, &mixed).await.is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"existing");
+    assert!(!fragmented.exists());
+}
+
 #[tokio::test]
 async fn vfr_clocks_and_explicit_tail_survive_both_recordings() {
     let dir = tempfile::tempdir().unwrap();

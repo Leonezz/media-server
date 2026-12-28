@@ -34,6 +34,18 @@ impl From<mpsc::Sender<MediaFrame>> for MediaSinkSender {
     }
 }
 
+fn recording_cost(frame: &MediaFrame, limits: QueueLimits) -> ClientUtilsResult<u32> {
+    let size = frame.retained_bytes();
+    if size > limits.max_bytes() {
+        return Err(DeliveryError::FrameTooLarge.into());
+    }
+    u32::try_from(size).map_err(|_| DeliveryError::FrameTooLarge.into())
+}
+
+pub(super) fn check_recording_frame(frame: &MediaFrame) -> ClientUtilsResult<()> {
+    recording_cost(frame, DeliveryPolicy::ordered().limits()).map(drop)
+}
+
 impl MediaSinkSender {
     pub async fn send(&self, frame: MediaFrame) -> ClientUtilsResult<()> {
         self.reserve(&frame).await?.send(frame);
@@ -58,11 +70,7 @@ impl MediaSinkSender {
             }
             Channel::Recording { tx, bytes, limits } => (tx, bytes, limits),
         };
-        let size = frame.retained_bytes();
-        if size > limits.max_bytes() {
-            return Err(DeliveryError::FrameTooLarge.into());
-        }
-        let count = u32::try_from(size).map_err(|_| DeliveryError::FrameTooLarge)?;
+        let count = recording_cost(frame, *limits)?;
         let reserve = async {
             let credit = bytes
                 .clone()

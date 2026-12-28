@@ -7,12 +7,12 @@ mod tracks;
 
 pub use av2::{
     Av2AlphaEntry, Av2FileRemuxEntry, Av2FileValidator, Av2PairSample, Av2PairValidator,
-    Av2RemuxClock, Av2RemuxEntry,
+    Av2RemuxClock, Av2RemuxEntry, Av2VideoValidator,
 };
 pub use boxes::encode_styp_box;
 pub use file::{Mp4Muxer, RemuxSample, VideoPresentation};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
-pub use timing::{RemuxAudioStart, VideoClipTiming};
+pub use timing::{RemuxAudioStart, VideoClipTiming, VideoSourceClock};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
 
 use std::{

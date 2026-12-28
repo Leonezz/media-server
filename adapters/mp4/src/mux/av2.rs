@@ -39,6 +39,40 @@ pub(super) struct Av2Track {
     plan: Option<Box<Plan>>,
 }
 
+/// Preflight a single typed video track without retaining the file's
+/// payloads or sample tables. A flat file can open another description
+/// at a closed random access point, unlike a published initialization.
+pub struct Av2VideoValidator {
+    track: Av2Track,
+    current: Option<MuxVideoConfig>,
+}
+
+impl Av2VideoValidator {
+    pub fn new(kind: Av2SampleEntryKind) -> Self {
+        Self {
+            track: Av2Track::new(kind),
+            current: None,
+        }
+    }
+
+    pub fn configure(&mut self, config: &Av2FrameConfig) -> Mp4AdapterResult<()> {
+        self.track.configure(config, None, false).map(drop)
+    }
+
+    pub fn sample(
+        &mut self,
+        info: &VideoFrameInfo,
+        unit: &Av2TemporalUnit,
+    ) -> Mp4AdapterResult<()> {
+        let prepared = self.track.prepare(unit, info, self.current.as_ref())?;
+        if let Some(description) = prepared.description {
+            self.current = Some(description);
+        }
+        self.track.commit(prepared.continuation);
+        Ok(())
+    }
+}
+
 /// ISO/IEC 14496-12 §§8.6.1.1, 8.6.1.3 and AV2-ISOBMFF §2.1.
 /// A flat track normalizes its earliest negative CTS at finalization.
 /// Keep the extrema in the same relative ticks as prepare_track_timing,
