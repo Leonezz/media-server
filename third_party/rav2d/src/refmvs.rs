@@ -3102,7 +3102,11 @@ pub fn init_frame(
     let mut flipmask: u64 = 0;
     for i in 0..n_refs {
         for n in 0..n_refs {
-            let flip = if rf.ref_sign[i] == rf.ref_sign[n] {
+            // AV2 §7.22: a coincident reference is neither past nor
+            // future. In that case retain the coded list order.
+            let flip = if rf.pocdiff[i] == 0 || rf.pocdiff[n] == 0 {
+                0
+            } else if rf.ref_sign[i] == rf.ref_sign[n] {
                 (get_poc_diff(nbits, ref_poc[i] as i32, ref_poc[n] as i32) < 0) as u64
             } else {
                 rf.ref_sign[n] as u64
@@ -3224,15 +3228,17 @@ pub fn init_frame(
                 } else {
                     -1
                 };
-                let mut ord = 0;
-                if ref1 >= 0 && ref2 >= 0 {
+                let past_first = if ref1 >= 0 && ref2 >= 0 {
                     let acr1 =
                         abs_closest_ref(&ref2ref[ref1 as usize], &ref2cur[ref1 as usize], false);
                     let acr2 =
                         abs_closest_ref(&ref2ref[ref2 as usize], &ref2cur[ref2 as usize], true);
-                    ord = (acr1 < acr2) as i32;
-                }
-                if ord != 0 && ref_done[ref1 as usize][1] == 0 {
+                    // AV2 §7.9.1: prefer the past source on a tie.
+                    acr1 <= acr2
+                } else {
+                    false
+                };
+                if past_first && ref_done[ref1 as usize][1] == 0 {
                     debug_assert!(ref1 >= 0);
                     let nm = rf.n_mfmvs as usize;
                     rf.mfmv[nm] = MfmvRef {
@@ -3259,7 +3265,7 @@ pub fn init_frame(
                         break 'adj;
                     }
                 }
-                if ord == 0 && ref1 >= 0 && ref_done[ref1 as usize][1] == 0 {
+                if !past_first && ref1 >= 0 && ref_done[ref1 as usize][1] == 0 {
                     let nm = rf.n_mfmvs as usize;
                     rf.mfmv[nm] = MfmvRef {
                         r#ref: ref1 as u8,
@@ -4861,6 +4867,45 @@ mod tests {
         assert!(!rf.ra.is_empty());
         assert_eq!(rf.n_mfmvs, 0);
         assert_eq!(rf.use_ref_frame_mvs, 0);
+    }
+
+    #[test]
+    fn projection_prefers_the_past_only_when_it_is_at_least_as_close() {
+        use crate::headers::{FrameHeader, SequenceHeader};
+        let seq = SequenceHeader {
+            order_hint_n_bits: 4,
+            ..Default::default()
+        };
+        let hdr = FrameHeader {
+            width: 64,
+            height: 64,
+            n_ref_frames: 2,
+            frame_offset: 3,
+            tmvp_sample_step: 1,
+            use_ref_frame_mvs: 1,
+            motion_field_order: [0, 1, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let grids = std::array::from_fn(|i| (i < 2).then(Vec::new));
+        for (hint, expected) in [(1, 0), (2, 1)] {
+            let mut rf = make_default_frame();
+            let mut saved = [[0; 7]; 7];
+            saved[0][0] = 5;
+            saved[1][0] = hint;
+            init_frame(
+                &mut rf,
+                &seq,
+                &hdr,
+                &[2, 4, 0, 0, 0, 0, 0],
+                &saved,
+                &[1, 1, 0, 0, 0, 0, 0],
+                &grids,
+                false,
+                false,
+            );
+            assert_eq!(rf.mfmv[0].r#ref, expected);
+            assert_eq!(rf.mfmv[1].r#ref, 1 - expected);
+        }
     }
 
     #[test]

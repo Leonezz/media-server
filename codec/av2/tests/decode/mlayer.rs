@@ -14,6 +14,8 @@ use codec_av2::{
 use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncode, WireInspect, WireInspectWith};
 
 const TIP: &[u8] = include_bytes!("../data/avm-mlayer-tip.obu");
+const ORDERING: &[u8] = include_bytes!("../data/avm-mlayer-ordering.obu");
+const TIE: &[u8] = include_bytes!("../data/avm-mlayer-tie.obu");
 const SCALED: &[u8] = include_bytes!("../data/avm-mlayer-scaled.obu");
 const MISMATCH: &[u8] = include_bytes!("../data/avm-mlayer-mismatch.obu");
 const FOUR: &str = "a549bf871390547c90e7cc2430c8d4d043f1e3ebb1c5e29ed5cf6ef43db6d8f3";
@@ -428,6 +430,37 @@ fn a_valid_zero_offset_must_prevent_replacement_by_later_motion() {
 }
 
 #[test]
+fn coincident_compound_references_keep_their_saved_order_and_optflow_syntax() {
+    // AVM 1.0.0, 96x96 ramp, 17-frame lookahead. In the six-input
+    // stream M1 at hint 3 stores [coincident, past]. Swapping them
+    // changes the lower-right block at hint 4 and the following TIP.
+    let stream = units(ORDERING);
+    let next = stream[4].frames()[1].info();
+    assert_eq!(next.reference_slots(), Some(&[5, 7, 1, 4, 2, 6, 3][..]));
+    assert_eq!(next.prediction.unwrap().tip_reference_pair, Some([1, 0]));
+    let (shown, samples) = rendered(&stream, OutputMode::Reconstruction);
+    assert_eq!(shown.len(), 12);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(samples)),
+        "fc3a906bd4df715848e04ceafc097e25c0ce3ce02c3b22c9ba3b3cdf83248be5"
+    );
+
+    // Ten inputs, a delimiter before each M1 frame. At hint 3 the
+    // second interpolation pair ties. Its past projection comes first.
+    // The first block uses [coincident, future] without use_optflow.
+    let stream = units(TIE);
+    let tied = stream[11].frames()[0].info();
+    assert_eq!(tied.reference_slots(), Some(&[0, 6, 7, 2, 3, 4, 5][..]));
+    assert_eq!(tied.prediction.unwrap().tip_reference_pair, Some([2, 0]));
+    let (shown, samples) = rendered(&stream, OutputMode::Reconstruction);
+    assert_eq!(shown.len(), 20);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(samples)),
+        "a126769d8ddfde719064bbd40387d983042ad09d5b0657a1114f88e855712353"
+    );
+}
+
+#[test]
 fn reduced_producers_and_their_selected_references_require_independent_proof() {
     let stream = units(SCALED);
     assert!(stream[0].is_closed_random_access());
@@ -558,6 +591,8 @@ fn every_embedded_layer_matches_the_independent_decoder() {
         TIP.to_vec(),
         reordered_tip(),
         coincident_tip(),
+        ORDERING.to_vec(),
+        TIE.to_vec(),
         SCALED.to_vec(),
         three_keys(),
         explicit_slot(),

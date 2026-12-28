@@ -6986,7 +6986,12 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             if fi.opfl_refine_type != 0
                 && inter_mode != CompInterPredMode::GlobalMvGlobalMv as u8
                 && imin(bw4, bh4) >= 2
-                && fi.refdir[ref0 as usize] != fi.refdir[ref1 as usize]
+                // AV2 §5.20.7.6: one strictly past reference and one
+                // coincident or future reference. refdist is ref - current.
+                && recon.frm_hdr.frame_type != crate::headers::FrameType::Switch
+                && recon.svc[ref0 as usize][0].scale == 0
+                && recon.svc[ref1 as usize][0].scale == 0
+                && (fi.refdist[ref0 as usize] < 0) != (fi.refdist[ref1 as usize] < 0)
             {
                 let ctx = (inter_mode > CompInterPredMode::NearMvNearMv as u8) as usize;
                 if fi.opfl_refine_type == 2 || msac.decode_bool_adapt(cdf_m.opfl(ctx)) != 0 {
