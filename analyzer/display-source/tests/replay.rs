@@ -1,5 +1,5 @@
 use analyzer_core::{FrameId, FrameKind};
-use analyzer_display_source::{Description, Request, RequiredOutput};
+use analyzer_display_source::{Description, FrameProfile, Request, RequiredOutput};
 use analyzer_inputs::Inputs;
 
 mod support;
@@ -185,6 +185,283 @@ fn matroska_keeps_container_color_and_restarts_at_a_codec_state_record() {
     assert_eq!(after.samples[0].pts, 45_000_000);
 }
 
+fn ivf_frames(ivf: &'static [u8]) -> Vec<&'static [u8]> {
+    let session = Inputs::from_bytes("ref.ivf", ivf.into(), None).unwrap();
+    session
+        .frames
+        .iter()
+        .map(|f| &ivf[f.payload_range.clone()])
+        .collect()
+}
+
+fn webm(
+    codec: &[u8],
+    [w, h]: [u8; 2],
+    private: &[u8],
+    packets: &[&[u8]],
+) -> analyzer_core::AnalysisSession {
+    let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
+    entry.extend(element(&[0x86], codec));
+    if !private.is_empty() {
+        entry.extend(element(&[0x63, 0xa2], private));
+    }
+    entry.extend(element(&[0xe0], &[0xb0, 0x81, w, 0xba, 0x81, h]));
+    let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
+    data.extend(element(b"\x16\x54\xae\x6b", &element(&[0xae], &entry)));
+    data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
+    for (i, packet) in packets.iter().enumerate() {
+        let [hi, lo] = i16::try_from(i).unwrap().to_be_bytes();
+        let flags = if i == 0 || *packet == packets[0] {
+            0x80
+        } else {
+            0
+        };
+        data.extend(element(
+            &[0xa3],
+            &[&[0x81, hi, lo, flags][..], *packet].concat(),
+        ));
+    }
+    Inputs::from_bytes("clip.webm", data.into(), None).unwrap()
+}
+
+#[test]
+fn vp8_replay_keeps_a_hidden_update_and_validates_the_restart() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/vp8.ivf"));
+    let mut hidden = p[1].to_vec();
+    hidden[0] &= !0x10;
+    let s = webm(b"V_VP8", [50, 34], &[], &[p[0], &hidden, p[2], p[0]]);
+    assert!(Request::new(&s, FrameId(1)).is_none());
+    let request = Request::new(&s, FrameId(2)).unwrap();
+    assert_eq!(&request.format(), b"vp08");
+    assert_eq!(request.anchor(), FrameId(0));
+    let (layout, frames) = request.framed_batch_420(7, &mut || false).unwrap();
+    assert_eq!(layout.profile, FrameProfile::Vp8);
+    assert_eq!(layout.size, [50, 34]);
+    assert_eq!(frames.len(), 3);
+    assert!(frames[0].display.is_some() && frames[1].display.is_none());
+    assert_eq!(&frames[1].sample.bytes[..], &hidden);
+    assert_eq!(frames[2].sample.id, FrameId(2));
+    let wrong = webm(b"V_VP8", [51, 34], &[], &[p[0]]);
+    assert!(Request::new(&wrong, FrameId(0)).is_none());
+    let mut scaled = p[0].to_vec();
+    scaled[7] |= 0x40;
+    let zoom = webm(b"V_VP8", [50, 34], &[], &[&scaled]);
+    assert!(Request::new(&zoom, FrameId(0)).is_none());
+}
+
+#[test]
+fn vp9_uses_frame_boundaries_and_redisplay_clocks_without_the_superframe_index() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/vp9-refs.ivf"));
+    let s = webm(b"V_VP9", [128, 98], &[], &p[..5]);
+    let request = Request::new(&s, FrameId(4)).unwrap();
+    let (layout, frames) = request.framed_batch_420(0, &mut || false).unwrap();
+    assert_eq!(layout.profile, FrameProfile::Vp9Profile0);
+    assert_eq!(frames.len(), 6);
+    let [hidden, shown] = &frames[1..3] else {
+        unreachable!()
+    };
+    assert_eq!(hidden.sample.id, FrameId(1));
+    assert_eq!(shown.sample.id, hidden.sample.id);
+    assert!(hidden.display.is_none() && shown.display.is_some());
+    let payload = [hidden.sample.bytes.as_ref(), shown.sample.bytes.as_ref()].concat();
+    assert_eq!(&payload, &p[1][..p[1].len() - 6]);
+    let last = frames.last().unwrap();
+    assert_eq!(last.sample.bytes.as_ref(), p[4]);
+    assert_eq!(last.sample.pts, 4_000_000);
+    let index = s.presentation();
+    let event = index.display(last.display.unwrap()).unwrap();
+    let producer = index.picture(event.target.unwrap()).unwrap().producer;
+    assert_ne!(index.action(producer).unwrap().record, last.sample.id);
+    assert!(request.framed_batch_420(0, &mut || true).is_none());
+}
+
+#[test]
+fn vp9_refuses_ambiguous_preroll_and_excess_submissions_before_opening_a_device() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/vp9-refs.ivf"));
+    let twice = [0x88, 0x89, 0xc1, 1, 1, 0xc1];
+    let s = webm(b"V_VP9", [128, 98], &[], &[p[0], &twice, &[0x88]]);
+    assert!(Request::new(&s, FrameId(1)).is_none());
+    let target = Request::new(&s, FrameId(2)).unwrap();
+    assert!(target.framed_batch_420(0, &mut || false).is_none());
+
+    let count = analyzer_playback::MAX_ANALYSIS_RECORDS / 2;
+    let mut packets = vec![p[1]; count];
+    packets[0] = p[0];
+    packets.push(&[0x88]);
+    packets.push(&[0x88]);
+    let s = webm(b"V_VP9", [128, 98], &[], &packets);
+    let batch = |i| {
+        Request::new(&s, FrameId(i))
+            .unwrap()
+            .framed_batch_420(0, &mut || false)
+    };
+    assert_eq!(
+        batch(count as u32).unwrap().1.len(),
+        analyzer_playback::MAX_ANALYSIS_RECORDS
+    );
+    assert!(batch(count as u32 + 1).is_none());
+    // Preloading an extra record must not disqualify the requested one.
+    let request = Request::new(&s, FrameId(count as u32)).unwrap();
+    let (_, frames) = request.framed_batch_420(7, &mut || false).unwrap();
+    assert_eq!(frames.len(), analyzer_playback::MAX_ANALYSIS_RECORDS);
+    assert_eq!(frames.last().unwrap().sample.id, FrameId(count as u32));
+}
+
+#[test]
+fn vp9_profiles_outside_the_semiplanar_contract_stay_native() {
+    for (ivf, size) in [
+        (
+            include_bytes!("../../decode/tests/vp9-p1.ivf").as_slice(),
+            [34, 26],
+        ),
+        (
+            include_bytes!("../../decode/tests/vp9-12.ivf").as_slice(),
+            [66, 50],
+        ),
+    ] {
+        let p = ivf_frames(ivf);
+        let s = webm(b"V_VP9", size, &[], &p[..1]);
+        let request = Request::new(&s, FrameId(0)).unwrap();
+        assert!(request.framed_batch_420(0, &mut || false).is_none());
+    }
+}
+
+#[test]
+fn av1_cold_seek_inserts_only_sequence_obus_in_their_temporal_unit() {
+    // The IVF key begins with a temporal delimiter and a twelve-byte
+    // sequence OBU. Fixed av1C fields were independently muxed by FFmpeg.
+    for (ivf, size, flags, profile) in [
+        (
+            include_bytes!("../../decode/tests/av1.ivf").as_slice(),
+            [66, 50],
+            0x0c,
+            FrameProfile::Av1Main8,
+        ),
+        (
+            include_bytes!("../../decode/tests/av1-10.ivf").as_slice(),
+            [80, 64],
+            0x4c,
+            FrameProfile::Av1Main10,
+        ),
+    ] {
+        let p = ivf_frames(ivf);
+        let key = p[0];
+        assert_eq!(&key[..4], &[0x12, 0, 0x0a, 10]);
+        let init = [&[0x81, 0, flags, 0][..], &key[2..14]].concat();
+        let stripped = [&key[..2], &key[14..]].concat();
+        for (sample, expected) in [(key, key), (&key[14..], &key[2..]), (&stripped, key)] {
+            let s = webm(b"V_AV1", size, &init, &[sample, p[1]]);
+            let id = s.frames.last().unwrap().id;
+            let request = Request::new(&s, id).unwrap();
+            let (layout, frames) = request.framed_batch_420(0, &mut || false).unwrap();
+            assert_eq!(layout.profile, profile);
+            assert_eq!(layout.size, size.map(u32::from));
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0].sample.bytes.as_ref(), expected);
+            assert_eq!(frames[1].sample.bytes.as_ref(), p[1]);
+        }
+    }
+}
+
+#[test]
+fn av1_never_submits_unindexed_actions_from_the_configuration() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let key = p[0];
+    // A second temporal delimiter has no place inside this frame unit.
+    for other in [&key[..2], &key[14..]] {
+        let init = [&[0x81, 0, 0x0c, 0][..], &key[2..14], other].concat();
+        let s = webm(b"V_AV1", [66, 50], &init, &[&key[14..], p[1]]);
+        let id = s.frames.last().unwrap().id;
+        let request = Request::new(&s, id).unwrap();
+        assert!(request.framed_batch_420(0, &mut || false).is_none());
+    }
+}
+
+#[test]
+fn av1_render_size_is_checked_at_the_producer_before_submission() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let mut key = p[0].to_vec();
+    // FFmpeg trace_headers locates render_and_frame_size_different at
+    // bit 39 of this frame OBU. Insert a 132x100 render region at bit 40.
+    assert_eq!(&key[14..19], &[0x32, 0xf8, 3, 0x14, 0]);
+    key[15] += 4;
+    key[18] = 1;
+    key.splice(19..19, [0, 131, 0, 99]);
+    let init = [&[0x81, 0, 0x0c, 0][..], &key[2..14]].concat();
+    let s = webm(b"V_AV1", [66, 50], &init, &[&key]);
+    let id = s.frames.last().unwrap().id;
+    let picture = s
+        .presentation()
+        .actions_for_record(id)
+        .find_map(|a| {
+            if let analyzer_core::presentation::ActionKind::Reconstruct(id) = a.kind {
+                Some(id)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let size = analyzer_inputs::ingest::av1::picture_size(&s, picture).unwrap();
+    assert_eq!(size.decoded, [66, 50]);
+    assert_eq!(size.render, [132, 100]);
+    let request = Request::new(&s, id).unwrap();
+    assert!(request.framed_batch_420(0, &mut || false).is_none());
+}
+
+#[test]
+fn av1_keeps_tiles_hidden_pictures_and_show_existing_in_decode_order() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1-ref.ivf"));
+    let init = [&[0x81, 0, 0x0c, 0][..], &p[0][2..14]].concat();
+    let s = webm(b"V_AV1", [128, 96], &init, &p[..3]);
+    let id = s.frames.last().unwrap().id;
+    let (_, frames) = Request::new(&s, id)
+        .unwrap()
+        .framed_batch_420(0, &mut || false)
+        .unwrap();
+    assert!(frames.iter().any(|f| f.display.is_none()));
+    assert_eq!(frames.iter().filter(|f| f.display.is_some()).count(), 3);
+    let bytes = frames
+        .iter()
+        .flat_map(|f| f.sample.bytes.iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(bytes, p[..3].concat());
+    let last = frames.last().unwrap();
+    assert_eq!(last.sample.id, id);
+    let graph = s.presentation();
+    let trigger = graph.display(last.display.unwrap()).unwrap().trigger;
+    assert!(matches!(
+        graph.action(trigger).unwrap().kind,
+        analyzer_core::presentation::ActionKind::ShowExisting { .. }
+    ));
+}
+
+#[test]
+fn av1_declines_unverified_grain_and_high_profile_outputs() {
+    for (ivf, size, fields) in [
+        (
+            include_bytes!("../../decode/tests/av1-grain.ivf").as_slice(),
+            [96, 80],
+            [0x81, 0, 0x0c, 0],
+        ),
+        (
+            include_bytes!("../../decode/tests/av1-high.ivf").as_slice(),
+            [34, 26],
+            [0x81, 0x20, 0, 0],
+        ),
+    ] {
+        let p = ivf_frames(ivf);
+        let init = [&fields[..], &p[0][2..14]].concat();
+        let s = webm(b"V_AV1", size, &init, &p[..1]);
+        let id = s.frames.last().unwrap().id;
+        assert!(
+            Request::new(&s, id)
+                .unwrap()
+                .framed_batch_420(0, &mut || false)
+                .is_none()
+        );
+    }
+}
+
 #[test]
 fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc() {
     for (ivf, profile, depth) in [
@@ -199,25 +476,13 @@ fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc(
             10,
         ),
     ] {
-        let len = u32::from_le_bytes(ivf[32..36].try_into().unwrap()) as usize;
-        let key = &ivf[44..44 + len];
-        let mut entry = b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01".to_vec();
-        entry.extend(element(&[0x86], b"V_VP9"));
-        entry.extend(element(&[0x63, 0xa2], &[1, 1, profile, 3, 1, depth]));
-        entry.extend(element(&[0xe0], b"\xb0\x81\x42\xba\x81\x32"));
-        let mut data = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff".to_vec();
-        data.extend(element(
-            &[0x16, 0x54, 0xae, 0x6b],
-            &element(&[0xae], &entry),
-        ));
-        data.extend(b"\x1f\x43\xb6\x75\xff\xe7\x81\0");
-        for time in [0, 40] {
-            data.extend(element(
-                &[0xa3],
-                &[&[0x81, 0, time, 0x80][..], key].concat(),
-            ));
-        }
-        let s = Inputs::from_bytes("clip.webm", data.into(), None).unwrap();
+        let key = ivf_frames(ivf)[0];
+        let s = webm(
+            b"V_VP9",
+            [66, 50],
+            &[1, 1, profile, 3, 1, depth],
+            &[key, key],
+        );
         let keys: Vec<_> = s
             .frames
             .iter()
@@ -241,6 +506,9 @@ fn webm_uses_the_vp9_restart_header_instead_of_reading_private_features_as_vpcc(
         assert_eq!(data.len(), 12);
         assert_eq!(&data[..5], &[1, 0, 0, 0, profile]);
         assert_eq!(data[6] >> 4, depth);
+        let (layout, frames) = request.framed_batch_420(7, &mut || false).unwrap();
+        assert_eq!(layout.profile.depth(), depth);
+        assert_eq!(frames.len(), 1);
         let first = request.plan(None, &mut || false).unwrap();
         let next = Request::new(&s, keys[1])
             .unwrap()
@@ -569,4 +837,489 @@ fn split_fields_require_native_weaving_and_have_no_second_display() {
         }
         assert_eq!((pairs, continuations), (expected, expected));
     }
+}
+
+// Two pictures per GOP, encoded from solid red, blue and green with
+// x264 / x265 Main 10. Toggle weightp under the same PPS ID, then resize.
+// Both clips carry repeated headers and use a single sample description.
+#[test]
+fn active_mp4_parameters_follow_the_picture_without_rewriting_the_source() {
+    use analyzer_display_source::ParameterSets;
+    use analyzer_inputs::{Movie, MovieInventory};
+
+    for (tag, bytes) in [
+        (
+            b"avc3",
+            include_bytes!("support/avc3-changes.mp4").as_slice(),
+        ),
+        (
+            b"hev1",
+            include_bytes!("support/hev1-changes.mp4").as_slice(),
+        ),
+    ] {
+        let mut session = Inputs::from_bytes("changes.mp4", bytes.into(), None).unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|frame| matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids.len(), 6);
+        let mut position = None;
+        let mut keys = Vec::new();
+        let mut parameters = Vec::new();
+        for (index, &id) in ids.iter().enumerate() {
+            let frame = session.frame(id).unwrap();
+            let binding = session.sample_binding(frame);
+            let config = session.frame(binding.configuration.unwrap()).unwrap();
+            let record = session.mp4_record(config.id).unwrap();
+            assert_eq!(record.is_in_band_configuration(), index >= 2);
+            assert_eq!(config.payload_range.is_empty(), index >= 2);
+            let request = Request::for_active_parameters(&session, id).unwrap();
+            assert_eq!(&request.format(), tag);
+            let Description::Parameters(active) = request.description() else {
+                panic!("expected active parameter sets");
+            };
+            assert_eq!(active.length_size(), 4);
+            parameters.push(match active.sets() {
+                ParameterSets::Avc(nalus) if tag == b"avc3" => nalus.to_vec(),
+                ParameterSets::Hevc(nalus) if tag == b"hev1" => nalus.to_vec(),
+                _ => panic!("wrong parameter chain"),
+            });
+            keys.push(request.key());
+            let replay = request.plan(position, &mut || false).unwrap();
+            assert_eq!(replay.resume, index % 2 == 1);
+            assert_eq!(replay.samples.len(), 1);
+            let sample = &replay.samples[0];
+            let stored = session.mp4_record(id).unwrap();
+            assert_eq!(sample.pts, i64::try_from(stored.pts_ns).unwrap());
+            assert_eq!(sample.dts, Some(i64::try_from(stored.dts_ns).unwrap()));
+            assert_eq!(sample.bytes, &bytes[frame.payload_range.clone()]);
+            assert_eq!(
+                sample.bytes.as_ptr(),
+                bytes[frame.payload_range.clone()].as_ptr()
+            );
+            assert!(sample.prefix.is_none());
+            position = Some(replay.position);
+            // A backend taking the original codec record still gets that
+            // record and the same access unit. Never pass it a stale entry.
+            if index < 2 {
+                let original = Request::new(&session, id).unwrap();
+                let entry = session.mp4_description(id).unwrap();
+                assert!(
+                    matches!(original.description(), Description::Iso(b) if b == &bytes[entry.range.clone()])
+                );
+                assert_eq!(
+                    original.h26x_420().unwrap().initialization,
+                    &bytes[config.payload_range.clone()]
+                );
+                assert_eq!(
+                    original
+                        .plan(None, &mut || false)
+                        .unwrap()
+                        .samples
+                        .last()
+                        .unwrap()
+                        .bytes,
+                    sample.bytes
+                );
+            } else {
+                assert!(Request::new(&session, id).is_none());
+            }
+        }
+        for n in [0, 2, 4] {
+            assert_eq!(keys[n], keys[n + 1]);
+            assert_eq!(parameters[n], parameters[n + 1]);
+        }
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[2], keys[4]);
+        let pps = parameters[0].len() - 1;
+        assert_eq!(parameters[0][..pps], parameters[2][..pps]);
+        assert_ne!(parameters[0][pps], parameters[2][pps]);
+        assert_ne!(parameters[2][pps - 1], parameters[4][pps - 1]);
+
+        let previous = Request::for_active_parameters(&session, ids[3]).unwrap();
+        let seek = previous.plan(position, &mut || false).unwrap();
+        assert!(!seek.resume);
+        assert_eq!(
+            seek.samples.iter().map(|s| s.id).collect::<Vec<_>>(),
+            ids[2..4]
+        );
+        let config = session
+            .sample_binding(session.frame(ids[3]).unwrap())
+            .configuration
+            .unwrap();
+        let initial = session
+            .sample_binding(session.frame(ids[0]).unwrap())
+            .configuration
+            .unwrap();
+        let initial_range = session.frame(initial).unwrap().payload_range.clone();
+        assert!(!initial_range.is_empty());
+        // Only a derived record may lack a physical range, and a derived
+        // configuration cannot borrow another record's contiguous bytes.
+        session.frames[config.0 as usize].payload_range = initial_range.clone();
+        assert!(Request::for_active_parameters(&session, ids[3]).is_none());
+        session.frames[config.0 as usize].payload_range = 0..0;
+        session.frames[initial.0 as usize].payload_range = 0..0;
+        assert!(Request::for_active_parameters(&session, ids[0]).is_none());
+        assert!(Request::for_active_parameters(&session, ids[3]).is_some());
+        session.frames[initial.0 as usize].payload_range = initial_range;
+        session.frames[config.0 as usize].is_corrupted = true;
+        assert!(Request::for_active_parameters(&session, ids[3]).is_none());
+        assert!(Request::for_active_parameters(&session, ids[0]).is_some());
+    }
+}
+
+#[test]
+fn identity_requires_coded_full_range_and_matching_container_signal() {
+    let bytes = include_bytes!("support/avc-gbr.mp4").as_slice();
+    let session = Inputs::from_bytes("gbr.mp4", bytes.into(), None).unwrap();
+    let ids: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 4);
+    for &id in &ids {
+        let request = Request::for_active_parameters(&session, id).unwrap();
+        assert_eq!(request.required_output(), RequiredOutput::Gbr8([256, 128]));
+        assert_eq!(
+            request.color().matrix(),
+            analyzer_playback::YuvMatrix::Identity
+        );
+        assert!(request.h26x_420().is_none());
+        assert!(request.plan(None, &mut || false).is_some());
+    }
+    // Change only nclx. A disagreement must not be hidden by the priority
+    // given to the coded signal when resolving native preview colours.
+    let nclx = bytes.windows(4).position(|w| w == b"nclx").unwrap();
+    let mut only_coded = bytes.to_vec();
+    assert_eq!(&only_coded[nclx - 4..nclx], b"colr");
+    only_coded[nclx - 4..nclx].copy_from_slice(b"free");
+    let plain = Inputs::from_bytes("no-colr.mp4", only_coded.into(), None).unwrap();
+    let request = Request::for_active_parameters(&plain, ids[0]).unwrap();
+    assert_eq!(request.required_output(), RequiredOutput::Gbr8([256, 128]));
+    assert!(
+        request
+            .color()
+            .container()
+            .is_none_or(|c| c.matrix.is_none())
+    );
+    for (field, value) in [(9, 1), (10, 0)] {
+        let mut conflict = bytes.to_vec();
+        conflict[nclx + field] = value;
+        let other = Inputs::from_bytes("conflict.mp4", conflict.into(), None).unwrap();
+        assert!(Request::for_active_parameters(&other, ids[0]).is_none());
+    }
+}
+
+#[test]
+fn the_first_hls_media_sequence_can_bind_to_an_unnumbered_init() {
+    use analyzer_inputs::{
+        Movie, MovieInventory, SessionBuilder, SessionOrigin,
+        ingest::{
+            IngestDraft,
+            mp4::{Mp4Stream, push_box},
+        },
+    };
+    // Remux the first two pictures of the changes fixtures as fragmented
+    // MP4. Like an HLS client, learn the sequence only at the first moof.
+    for bytes in [
+        include_bytes!("support/avc3-hls.mp4").as_slice(),
+        include_bytes!("support/hev1-hls.mp4").as_slice(),
+    ] {
+        for init_epoch in [None, Some(7), Some(6)] {
+            let local = Inputs::from_bytes("hls.mp4", bytes.into(), None).unwrap();
+            let mut draft = IngestDraft::default();
+            let mut stream = Mp4Stream::default();
+            let mut sequence = init_epoch;
+            for packet in &local.packets {
+                let kind = local.mp4_box_type(packet.id).unwrap();
+                if kind == *b"moof" {
+                    sequence = Some(7);
+                }
+                let id = push_box(&mut draft, kind, packet.byte_range.clone(), 0);
+                let mut position = local.mp4_box_position(packet.id).unwrap();
+                position.epoch = sequence;
+                stream
+                    .index_box(&mut draft, &local.source, id, Some(position), &mut ())
+                    .unwrap();
+            }
+            stream.finish(&mut draft);
+            let session =
+                SessionBuilder::new(analyzer_inputs::formats::MP4, SessionOrigin::Recording)
+                    .finish(local.source, draft)
+                    .unwrap();
+            let mut pictures = 0;
+            for f in session
+                .frames
+                .iter()
+                .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            {
+                let binding = session.sample_binding(f);
+                let config = session.frame(binding.configuration.unwrap()).unwrap();
+                let origin = session.sample_binding(config);
+                assert_eq!(binding.discontinuity, Some(7));
+                if init_epoch == Some(6) {
+                    // The index invalidates the numbered init and publishes
+                    // a distinct configuration at the new discontinuity.
+                    let init = &session.frames[0];
+                    assert_eq!(session.sample_binding(init).discontinuity, init_epoch);
+                    assert_ne!(config.id, init.id);
+                    assert_eq!(origin.discontinuity, Some(7));
+                    assert_eq!(binding.generation, Some(1));
+                } else {
+                    assert_eq!(origin.discontinuity, init_epoch);
+                    assert_eq!(binding.generation, Some(0));
+                }
+                let request = Request::for_active_parameters(&session, f.id).unwrap();
+                assert!(request.h26x_420().is_none());
+                assert!(request.plan(None, &mut || false).is_some());
+                pictures += 1;
+            }
+            assert_eq!(pictures, 2);
+        }
+    }
+}
+
+// Replace one repeated VPS with a seven-byte PPS and an FD_NUT filling
+// the remaining space. Preserve every sample extent and length prefix width.
+fn with_hevc_pps(key: usize, pps: [u8; 7], select: bool) -> analyzer_core::AnalysisSession {
+    let bytes = include_bytes!("support/hev1-changes.mp4").as_slice();
+    let source = Inputs::from_bytes("hev1.mp4", bytes.into(), None).unwrap();
+    let picture = source
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .nth(key)
+        .unwrap();
+    let mut data = bytes.to_vec();
+    let vps = source
+        .sub_unit(picture.sub_units[1])
+        .unwrap()
+        .byte_range
+        .clone();
+    assert_eq!(data[vps.start], 0x40);
+    data[vps.start - 4..vps.start].copy_from_slice(&7u32.to_be_bytes());
+    data[vps.start..vps.start + 7].copy_from_slice(&pps);
+    data[vps.start + 7..vps.end].copy_from_slice(&[
+        0, 0, 0, 13, 0x4c, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80,
+    ]);
+    if select {
+        // Change the first IDR's slice_pic_parameter_set_id from 0 to 1,
+        // consuming two padding bits. All CABAC bytes stay identical.
+        let idr = source
+            .sub_unit(picture.sub_units[4])
+            .unwrap()
+            .byte_range
+            .start;
+        assert_eq!(&data[idr + 2..idr + 5], &[0xaf, 0x1d, 0x80]);
+        data[idr + 2..idr + 5].copy_from_slice(&[0x93, 0xc7, 0x60]);
+    }
+    Inputs::from_bytes("pps.mp4", data.into(), None).unwrap()
+}
+
+#[test]
+fn a_second_pps_in_the_same_snapshot_stops_prefetch_and_cold_replay() {
+    use analyzer_inputs::DecoderParameters;
+    // PPS 1 references SPS 0 and differs from PPS 0 only in its ID.
+    let session = with_hevc_pps(0, [0x44, 1, 0x50, 0x5c, 0xad, 8, 0x90], true);
+    let mut frames = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+    let first = frames.next().unwrap();
+    let second = frames.next().unwrap();
+    assert_eq!(
+        session.sample_binding(first),
+        session.sample_binding(second)
+    );
+    assert_eq!(
+        session.parameter_revision(first.id),
+        session.parameter_revision(second.id)
+    );
+    let key = Request::for_active_parameters(&session, first.id).unwrap();
+    let delta = Request::for_active_parameters(&session, second.id).unwrap();
+    assert_ne!(key.key(), delta.key());
+    assert_eq!(key.batch(4, &mut || false).unwrap().len(), 1);
+    let old = key.plan(None, &mut || false).unwrap().position;
+    assert!(delta.plan(Some(old), &mut || false).is_none());
+    assert!(delta.plan(None, &mut || false).is_none());
+}
+
+#[test]
+fn a_pending_hevc_parameter_cannot_hide_replacement_of_the_active_pps() {
+    use analyzer_display_source::{ParameterSets, ReplayCooldown};
+    // PPS 1 references a future SPS 1. The active PPS 0 changes in the
+    // second IDR before a complete replacement hvcC can be published.
+    let session = with_hevc_pps(1, [0x44, 1, 0x48, 0x17, 0x2b, 0x42, 0x24], false);
+    let frames: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .collect();
+    assert_eq!(frames.len(), 6);
+    assert_eq!(
+        session.sample_binding(frames[1]),
+        session.sample_binding(frames[2])
+    );
+    let request = |i: usize| Request::for_active_parameters(&session, frames[i].id).unwrap();
+    let pps = |i| {
+        let r = request(i);
+        let Description::Parameters(active) = r.description() else {
+            panic!()
+        };
+        let ParameterSets::Hevc(sets) = active.sets() else {
+            panic!()
+        };
+        sets[2].clone()
+    };
+    assert_ne!(pps(1), pps(2));
+    let before = request(1);
+    let after = request(2);
+    assert_ne!(before.key(), after.key());
+    let mut cooldown = ReplayCooldown::default();
+    let now = std::time::Instant::now();
+    cooldown.failed(before.key(), now);
+    assert!(!cooldown.blocked(after.key(), now));
+    let old = before.plan(None, &mut || false).unwrap().position;
+    let replay = after.plan(Some(old), &mut || false).unwrap();
+    assert!(!replay.resume);
+    assert_eq!(replay.samples.len(), 1);
+    assert_eq!(after.batch(5, &mut || false).unwrap().len(), 2);
+}
+
+// Insert an unreferenced PPS 1 pointing to a future SPS 1 in the first P
+// sample. Optionally also replace PPS 0 with the one in the next IDR.
+// The MP4 has a single chunk before moov. Only mdat and stsz sizes change.
+fn hevc_delta_with_pending_pps(replace_active: bool) -> analyzer_core::AnalysisSession {
+    let bytes = include_bytes!("support/hev1-changes.mp4").as_slice();
+    let original = Inputs::from_bytes("source.mp4", bytes.into(), None).unwrap();
+    let frames: Vec<_> = original
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .collect();
+    let delta = frames[1];
+    let at = original
+        .sub_unit(delta.sub_units[0])
+        .unwrap()
+        .byte_range
+        .end;
+    let unit = |i: usize, n: usize| {
+        let range = original
+            .sub_unit(frames[i].sub_units[n])
+            .unwrap()
+            .byte_range
+            .clone();
+        &bytes[range]
+    };
+    let mut suffix = Vec::new();
+    let mut append = |nal: &[u8]| {
+        suffix.extend_from_slice(&u32::try_from(nal.len()).unwrap().to_be_bytes());
+        suffix.extend_from_slice(nal);
+    };
+    append(&[0x44, 1, 0x48, 0x17, 0x2b, 0x42, 0x24]);
+    if replace_active {
+        // The second GOP disables weighted prediction. Its P slice is
+        // encoded with that PPS and references the same preceding POC.
+        append(unit(2, 3));
+        append(unit(3, 1));
+    } else {
+        append(unit(1, 1));
+    }
+    let added = suffix
+        .len()
+        .checked_sub(delta.payload_range.end - at)
+        .unwrap();
+    let offset = |kind: &[u8; 4]| bytes.windows(4).position(|w| w == kind).unwrap();
+    let mut data = bytes.to_vec();
+    let sample_size = offset(b"stsz") + 16 + 4;
+    let read = |i| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+    assert_eq!(read(offset(b"stco") + 8), 1);
+    assert_eq!(read(sample_size) as usize, delta.payload_range.len());
+    for i in [offset(b"mdat") - 4, sample_size] {
+        let len = read(i) + u32::try_from(added).unwrap();
+        data[i..i + 4].copy_from_slice(&len.to_be_bytes());
+    }
+    data.splice(at..delta.payload_range.end, suffix);
+    Inputs::from_bytes("pending.mp4", data.into(), None).unwrap()
+}
+
+#[test]
+fn preroll_compares_the_active_chain_across_pending_revisions() {
+    use analyzer_inputs::DecoderParameters;
+    for replace_active in [false, true] {
+        let session = hevc_delta_with_pending_pps(replace_active);
+        let mut frames = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+        let first = frames.next().unwrap();
+        let delta = frames.next().unwrap();
+        assert_eq!(session.sample_binding(first), session.sample_binding(delta));
+        assert_ne!(
+            session.parameter_revision(first.id),
+            session.parameter_revision(delta.id)
+        );
+        let a = Request::for_active_parameters(&session, first.id).unwrap();
+        let b = Request::for_active_parameters(&session, delta.id).unwrap();
+        assert_eq!(b.anchor(), first.id);
+        assert_ne!(a.key(), b.key());
+        assert!(b.h26x_420().is_none());
+        let old = a.plan(None, &mut || false).unwrap().position;
+        for previous in [None, Some(old)] {
+            let replay = b.plan(previous, &mut || false);
+            if replace_active {
+                assert!(replay.is_none());
+            } else {
+                let replay = replay.unwrap();
+                assert!(!replay.resume);
+                assert_eq!(
+                    replay.samples.iter().map(|s| s.id).collect::<Vec<_>>(),
+                    [first.id, delta.id]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hevc_replay_declines_a_missing_vps_or_a_foreign_sample_layer() {
+    use analyzer_inputs::DecoderParameters;
+    let bytes = include_bytes!("support/hev1-changes.mp4").as_slice();
+    let original = Inputs::from_bytes("source.mp4", bytes.into(), None).unwrap();
+    let first = original
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap();
+    // Keep the hvcC intact. The first in-band SPS selects VPS 1 even
+    // though only VPS 0 has been supplied.
+    let mut data = bytes.to_vec();
+    let sps = original.sub_unit(first.sub_units[2]).unwrap();
+    assert_eq!(data[sps.byte_range.start], 0x42);
+    data[sps.byte_range.start + 2] |= 0x10;
+    let missing = Inputs::from_bytes("missing.mp4", data.into(), None).unwrap();
+    let id = missing
+        .frames
+        .iter()
+        .find(|f| f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .id;
+    assert!(missing.hevc_decoder_parameters(id).unwrap().vps.is_none());
+    assert!(Request::for_active_parameters(&missing, id).is_none());
+
+    let mut data = bytes.to_vec();
+    // Change only the layer ID of the access unit delimiter.
+    let aud = original.sub_unit(first.sub_units[0]).unwrap();
+    data[aud.byte_range.start + 1] |= 1 << 3;
+    let mixed = Inputs::from_bytes("mixed.mp4", data.into(), None).unwrap();
+    assert!(!mixed.hevc_single_layer_sample(first.id));
+    assert!(
+        Request::for_active_parameters(&mixed, first.id)
+            .and_then(|r| r.plan(None, &mut || false))
+            .is_none()
+    );
 }

@@ -954,17 +954,49 @@ its own WebM replay without turning a derived vpcC into a source record.
 Matroska uses the signed presentation timestamp and has no implied DTS.
 
 On macOS, `hardware-video` enables VideoToolbox by default.
+For avc3 and hev1, request the active PPS and its dependencies at the
+target slice. CoreMedia receives those NALs and the original length width.
+The source samples, sample entry, timestamps and inspection spans stay
+unchanged. The selected PPS and the first slice's parameter snapshot
+isolate sessions even if an incomplete pending set delays a new decoder
+record. Compare the selected chain across snapshots before replaying a
+prefix. An unnumbered CMAF init can acquire the first HLS media sequence.
+Keep the media sequence in the replay key and reject mismatched generations.
+GStreamer continues to use the declared codec record and stream format.
 The backend accepts 8- or 10-bit bi-planar images for AVC, HEVC,
-AV1 and VP9. For ProRes, match the FourCC and picture header. Request
+AV1 and VP9. For progressive 8-bit AVC 4:4:4 with full-range Identity
+signalled in the picture, require matching dimensions and a full-range
+`444f` surface. Plane zero carries G and plane one carries B and R.
+A generic `444f` surface or a container tag alone cannot prove this layout.
+Decline conflicting declarations and independently coded colour planes.
+For ProRes, match the FourCC and picture header. Request
 10-bit 4:2:2 or 16-bit 4:4:4 surfaces and require a separate full-range
 alpha plane when signalled. Complete body-only records in CoreMedia's
 buffer. Hold all Core Video texture views until Metal completes the
 conversion. Only a copy of the resulting image crosses the worker boundary.
 Discard the resume point on failure.
 
-On Linux and Windows, `gstreamer-video` selects an explicit VA or D3D11
-[decoder](gstreamer/src/pipeline.rs) for AVC or HEVC. Associate each NV12 or
-P010 output with the original timestamp in its [reference metadata](gstreamer/src/output.rs).
+On Linux and Windows, `gstreamer-video` selects an explicit hardware
+[decoder](gstreamer/src/pipeline.rs). Linux uses VA. Windows uses D3D11
+for AVC, HEVC, VP9 and AV1, and NVDEC for VP8. The [shared replay planner](display-source/src/framed.rs)
+checks the restart and 4:2:0 layout, separates VP9 superframes and AV1 frame
+units, and inserts matching sequence and metadata OBUs when the sequence
+header is absent at a cold start. Check the reconstructed and render sizes
+at the indexed producer of each AV1 picture. Count hidden submissions against
+the replay budget. Stop optional prefetch at the last complete record when
+a budget, layout or clock check fails. Give a redisplay the timestamp of its trigger. Decline records with
+multiple displays, unverified dependencies, or separate alpha.
+
+Pass a complete, representable VPx or AV1 color signal to the device.
+End prefetch at a signal change and check the returned range before conversion.
+Associate each NV12 or P010 output with the original timestamp in its
+[reference metadata](gstreamer/src/output.rs). A VA NV12 or P010 mapping can
+return zeroes for every visible luma code while still reporting valid
+chroma. Release that mapping and map the same surface once more. If the
+plane remains ambiguous, let native playback render only that picture.
+Cache that fallback decision alongside the remaining verified images so a
+black picture cannot discard prefetch or restart the pipeline. Never apply
+device cooldown for a possible full-range black picture.
 The decoder can rewrite presentation timestamps during reordering. Drain and
 verify the entire batch before publishing any image. A missing, duplicate or
 unknown timestamp invalidates the batch. Wait for both an empty, ended

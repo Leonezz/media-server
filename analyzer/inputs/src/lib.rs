@@ -36,7 +36,7 @@ pub mod model;
 #[path = "lineage.rs"]
 mod resolve;
 pub use index::analyzers;
-pub use index::parameters::{ParameterChange, ParameterOutcome, ParameterPhase};
+pub use index::parameters::{ParameterChange, ParameterOutcome, ParameterPhase, ParameterRevision};
 pub use index::references::{
     DecoderParameters, ParameterActivation, ParameterCoverage, ParameterDeclaration, ParameterKind,
 };

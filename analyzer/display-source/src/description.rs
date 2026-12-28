@@ -7,18 +7,73 @@ use analyzer_inputs::{
 
 use bytes::Bytes;
 use codec_prores::{Alpha, Chroma, Framing, ProResFrame};
+use wire_codec::cicp::CicpMatrixCoefficients;
+
+use super::ActiveParameters;
 
 /// A fixed plane layout also fixes the visible extent. Reject a backend
 /// that drops alpha or silently changes the expected chroma sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequiredOutput {
     Native,
+    /// Eight-bit full-range G and interleaved B, R at the coded sampling.
+    Gbr8([u16; 2]),
     Yuv422([u16; 2]),
     Yuv444([u16; 2]),
     Yuva444([u16; 2]),
 }
 
+impl RequiredOutput {
+    pub(super) fn resolve(
+        session: &AnalysisSession,
+        frame: &MediaFrame,
+        color: analyzer_playback::ColorConversion,
+        prores: Option<ProRes>,
+    ) -> Option<Self> {
+        let output = prores.map_or(Self::Native, |p| p.output);
+        if output.accepts_color(color) {
+            return Some(output);
+        }
+        if frame.codec != codecs::AVC {
+            return None;
+        }
+        let gbr = Self::Gbr8(super::h26x::avc_gbr8_size(session, frame.id)?);
+        gbr.accepts_color(color).then_some(gbr)
+    }
+
+    /// A sample entry or a backend pixel format alone cannot establish
+    /// the component order. Enforce the same rule at both boundaries.
+    pub fn accepts_color(self, color: analyzer_playback::ColorConversion) -> bool {
+        let identity = Some(u16::from(CicpMatrixCoefficients::Identity.as_u8()));
+        let coded = color.coded();
+        match self {
+            Self::Gbr8(_) => {
+                coded.matrix == identity && coded.full_range == Some(true) && !color.conflicting()
+            }
+            _ => coded.matrix != identity && color.container().is_none_or(|v| v.matrix != identity),
+        }
+    }
+}
+
 pub(super) const MAX_ENTRY: usize = 1 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Initialization {
+    Declared,
+    Restart(FrameId),
+    ActivePps {
+        revision: analyzer_inputs::ParameterRevision,
+        pps_id: u8,
+    },
+}
+
+/// Some backends accept the original sample entry, others need a single
+/// active parameter chain. Only avc3 and hev1 allow the latter substitution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InBand {
+    SampleEntry,
+    Active,
+}
 
 fn configuration<'a>(
     session: &'a AnalysisSession,
@@ -39,7 +94,9 @@ fn configuration<'a>(
 /// intact in each case. Matroska has no ISO sample-entry header.
 pub enum Description {
     Iso(Bytes),
-    /// Matroska V_PRORES has a FourCC, without an initialization atom.
+    /// MP4 decoder initialization selected at the first slice of the target.
+    Parameters(ActiveParameters),
+    /// Matroska VP8 and ProRes have no initialization atom.
     Bare {
         width: i32,
         height: i32,
@@ -69,16 +126,50 @@ impl Description {
         frame: &MediaFrame,
         binding: SampleBinding,
         anchor: FrameId,
+        in_band: InBand,
     ) -> Option<([u8; 4], Self)> {
         if let Some(description) = session.mp4_description(frame.id) {
             if description.status != Mp4DescriptionStatus::Supported
                 || description.codec != frame.codec
                 || !(1..=MAX_ENTRY).contains(&description.range.len())
-                || (frame.codec != codecs::PRORES
-                    && description.record.as_ref()?
-                        != &configuration(session, frame, binding)?.payload_range)
             {
                 return None;
+            }
+            if frame.codec != codecs::PRORES {
+                let config = configuration(session, frame, binding)?;
+                let declared = description.record.as_ref()? == &config.payload_range;
+                if in_band == InBand::Active && matches!(&description.format, b"avc3" | b"hev1") {
+                    let record = session.mp4_record(config.id)?;
+                    let valid_source = if record.is_in_band_configuration() {
+                        config.payload_range.is_empty()
+                    } else {
+                        declared
+                    };
+                    let mut origin = session.sample_binding(config);
+                    // A CMAF init may have no HLS sequence until the first
+                    // media resource. Never relax a numbered or derived config.
+                    if declared
+                        && !record.is_in_band_configuration()
+                        && origin.generation == Some(0)
+                        && origin.discontinuity.is_none()
+                    {
+                        origin.discontinuity = binding.discontinuity;
+                    }
+                    if !valid_source
+                        || record.init != session.mp4_record(frame.id)?.init
+                        || origin != binding
+                        || record.status != Mp4DescriptionStatus::Supported
+                    {
+                        return None;
+                    }
+                    return Some((
+                        description.format,
+                        Self::Parameters(ActiveParameters::resolve(session, frame.id)?),
+                    ));
+                }
+                if !declared {
+                    return None;
+                }
             }
             let entry = session.source.slice_bytes(description.range.clone()).ok()?;
             return Some((description.format, Self::Iso(entry)));
@@ -93,9 +184,11 @@ impl Description {
         if frame.codec == codecs::PRORES {
             return Some((sample.prores_format()?, Self::Bare { width, height }));
         }
-        // A WebM VP9 feature list is not a vpcC box. Read only the
-        // proven keyframe and keep this configuration local to its GOP.
-        if frame.codec == codecs::VP9 && binding.configuration.is_none() {
+        // WebM VP8 has no private initialization. Its VP9 feature
+        // list is not a vpcC box. Validate both against the indexed restart.
+        if matches!(frame.codec.id()?, codecs::VP8_ID | codecs::VP9_ID)
+            && binding.configuration.is_none()
+        {
             let key = session.frame(anchor)?;
             if key.track_id != frame.track_id
                 || key.kind != FrameKind::VideoKey
@@ -105,6 +198,16 @@ impl Description {
                 return None;
             }
             let bytes = session.sample_bytes(key, super::MAX_SAMPLE).ok()?;
+            if frame.codec == codecs::VP8 {
+                use codec_vp8::frame::{Vp8FrameHeader, Vp8UpscaleFactor};
+                let header = Vp8FrameHeader::inspect(&bytes).ok()?;
+                let key = header.keyframe()?;
+                return (key.horizontal_scale == Vp8UpscaleFactor::None
+                    && key.vertical_scale == Vp8UpscaleFactor::None
+                    && i32::from(key.width.get()) == width
+                    && i32::from(key.height.get()) == height)
+                    .then_some((*b"vp08", Self::Bare { width, height }));
+            }
             let init = analyzer_inputs::Vp9Restart::from_keyframe(&bytes)?;
             if init.width != width as u32 || init.height != height as u32 {
                 return None;
@@ -181,10 +284,16 @@ impl Description {
         })
     }
 
-    pub(super) fn derived(&self) -> Option<FrameId> {
+    pub(super) fn initialization(&self) -> Initialization {
         match self {
-            Self::Private { derived, .. } => *derived,
-            Self::Iso(_) | Self::Bare { .. } => None,
+            Self::Private {
+                derived: Some(id), ..
+            } => Initialization::Restart(*id),
+            Self::Parameters(parameters) => Initialization::ActivePps {
+                revision: parameters.revision,
+                pps_id: parameters.pps_id,
+            },
+            _ => Initialization::Declared,
         }
     }
 
@@ -194,7 +303,7 @@ impl Description {
         id: FrameId,
     ) -> Option<(i64, Option<i64>)> {
         match self {
-            Self::Iso(_) => {
+            Self::Iso(_) | Self::Parameters(_) => {
                 let record = session.mp4_record(id)?;
                 if record.status != Mp4DescriptionStatus::Supported || record.clock().is_none() {
                     return None;

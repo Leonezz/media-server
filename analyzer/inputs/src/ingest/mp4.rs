@@ -83,7 +83,7 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
             has_configuration: m.config.is_some(),
             supported: m.status == Mp4DescriptionStatus::Supported,
             inspection_only: m.inspection_only,
-            in_band: matches!(m.source.payload, SamplePayload::InBand),
+            in_band: m.is_in_band_configuration(),
         }),
         sample: m.clock().is_some(),
         suppress_output: false,
@@ -92,6 +92,12 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
 }
 
 impl Mp4Record {
+    /// The demuxer assembled this configuration from sample NALs. There is
+    /// deliberately no single source span for a decoder record in this case.
+    pub fn is_in_band_configuration(&self) -> bool {
+        matches!(self.source.payload, SamplePayload::InBand)
+    }
+
     fn description_id(&self, track: TrackId) -> crate::DescriptionId {
         crate::DescriptionId {
             packet: self.init,

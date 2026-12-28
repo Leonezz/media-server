@@ -115,9 +115,10 @@ impl DisplayBackend for Renderer {
         bounds: DisplayBounds,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<DisplaySurface> {
-        let request = Request::new(session, record)?;
+        let request = Request::for_active_parameters(session, record)?;
         let now = Instant::now();
-        if self.cooldown.blocked(request.key(), now) {
+        // VP8 replay is available for GStreamer, outside this backend's formats.
+        if &request.format() == b"vp08" || self.cooldown.blocked(request.key(), now) {
             return None;
         }
         let replay = request.plan(
