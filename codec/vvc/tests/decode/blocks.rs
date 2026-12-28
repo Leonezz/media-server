@@ -1442,6 +1442,49 @@ fn native_wavefront_keeps_aps_and_motion_when_only_the_last_picture_is_observed(
     );
 }
 
+// VTM 24.0, CTUSize=32, Log2MaxTbSize=5. The B stream (88x80)
+// has implicit entry lengths and collocated L1. The P stream
+// switches between 80x80 and 40x40 with explicit entries.
+const WPP_B32: &[u8] = include_bytes!("../vtm-wpp-ctu32-b.vvc");
+const WPP_RPR_P32: &[u8] = include_bytes!("../vtm-rpr-wpp-ctu32-p.vvc");
+
+#[test]
+fn native_and_resampled_rows_infer_the_transform_limit_at_ctu_size_32() {
+    for (stream, offsets, trace, pixels) in [
+        (
+            WPP_B32,
+            &[][..],
+            "fc81296f9948f36d3a7f08eba4863ab8f3eafe5e550961676f87fa8e94d4e23c",
+            [
+                "badfc975f6e877b3f16d4a9cf45cb5eda773b0b363224c753842705ffab20e48",
+                "5181e481a674c55f9ad93f623bf71afd316f20f4686c3196bc5f9abdab70053a",
+                "9462216ee7d9b725f129067d21349416984ca662b9854e74080065fc1a5bbc1e",
+            ],
+        ),
+        (
+            WPP_RPR_P32,
+            &[52],
+            "05ac599c43322aca56cd900f946690eff5f4507c7c08fa3b3cd701c1c5a99320",
+            [
+                "a7f9663c83c37c185d4fa35034256b7c9514a6123a9f3f38636efb444a4c724e",
+                "1a46578af3807b0a68d47e15a03a354e087f14c9e77b14ad7f3c62bca35e6b29",
+                "b11e47b66572d44eab678093e8ca3c4fdff408da2fa9aff25ff197ae27d75439",
+            ],
+        ),
+    ] {
+        let frames = assemble(stream);
+        let seq = frames[0].config().sequence();
+        assert_eq!(seq.prefix.sps_log2_ctu_size_minus5, 0);
+        assert_eq!(seq.sps_max_luma_transform_size_64_flag, None);
+        let pictures = check_rows(stream, offsets, trace, pixels);
+        let last = replay_last_with_map(&frames, &pictures);
+        assert_eq!(last.block_map().unwrap().ctu_size, 32);
+        if stream == WPP_RPR_P32 {
+            assert_motion(&last, (0, 0), 0, 1, [32, 0]);
+        }
+    }
+}
+
 #[test]
 fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     let entries = explicit_entries();
@@ -1457,6 +1500,8 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
         (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
         (WPP_IMPLICIT, 1476, 1, 3, 29, 1),   // rbsp_trailing_bits()
         (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1), // after the top-only CCLM CU
+        (WPP_B32, 2085, 1, 2, 210, 2),       // third row at CTU size 32
+        (WPP_RPR_P32, 1651, 1, 1, 53, 1),    // 40x40 reference
         (WPP_CC_P, 4882, 1, 2, 506, 2),      // PH, missing stop bit
         (WPP_CC_B, 5520, 1, 2, 355, 2),      // SH, malformed trailing bits
         (RPR_CC_P, 6170, 1, 1, 205, 1),      // Cr CCALF, explicit entry
@@ -1498,8 +1543,8 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
                 1403 => Some("end_of_slice_one_bit"),
                 1458 => Some("byte_alignment_bit_equal_to_one"),
                 1466 | 1473 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
-                4882 => Some("rbsp_stop_one_bit"),
-                1476 | 1505 | 6170 | 5302 | 5520 => Some("rbsp_alignment_zero_bit"),
+                4882 | 2085 => Some("rbsp_stop_one_bit"),
+                1476 | 1505 | 1651 | 5302 | 5520 | 6170 => Some("rbsp_alignment_zero_bit"),
                 _ => None,
             } {
                 let error = source.downcast_ref::<DecodeError>().unwrap();

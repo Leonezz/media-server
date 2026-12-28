@@ -398,6 +398,18 @@ fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader)
             == Some(true)
 }
 
+// H.266 §§7.3.2.4, 7.4.3.4 (54)–(56). For CTU size 32 the
+// SPS omits the transform flag and MaxTbSizeY is 32. No CU can
+// exceed that limit. Larger CTUs currently require MaxTbSizeY 64.
+fn row_layout_supported(config: &VvcConfig) -> bool {
+    let seq = config.sequence();
+    config.is_independent_layer()
+        && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && (seq.prefix.sps_log2_ctu_size_minus5 == 0
+            || seq.sps_max_luma_transform_size_64_flag == Some(true))
+        && !seq.sps_palette_enabled_flag
+}
+
 // Fix the DPB owner at refresh. A later PPS or slice can change the
 // active tile grid, QP controls, SAO and ALF flags within this sequence.
 fn intra_row_sequence(config: &VvcConfig) -> bool {
@@ -408,13 +420,10 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
     (seq.sps_alf_enabled_flag
-        || ((wpp || seq.sps_sao_enabled_flag) && seq.prefix.sps_pic_height_max_in_luma_samples > ctu))
-        && config.is_independent_layer()
-        && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-        // At CTU size 32 the SPS omits the flag and MaxTbSizeY is 32.
-        && (ctu == 32 || seq.sps_max_luma_transform_size_64_flag == Some(true))
+        || ((wpp || seq.sps_sao_enabled_flag)
+            && seq.prefix.sps_pic_height_max_in_luma_samples > ctu))
+        && row_layout_supported(config)
         && !seq.sps_ibc_enabled_flag
-        && !seq.sps_palette_enabled_flag
         && !chroma_bdpcm(config)
 }
 
@@ -435,10 +444,7 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let supported = if slice.slice_type() == crate::access::VvcSliceType::I {
         (rows || slice_alf(au, slice)) && intra_row_sequence(config) && pps.tile_count() == 1
     } else {
-        rows && config.is_independent_layer()
-            && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
-            && seq.sps_max_luma_transform_size_64_flag == Some(true)
-            && !seq.sps_palette_enabled_flag
+        rows && row_layout_supported(config)
             && !seq.sps_affine_enabled_flag
             && seq.sps_sbtmvp_enabled_flag != Some(true)
     };

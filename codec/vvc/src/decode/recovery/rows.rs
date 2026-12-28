@@ -173,7 +173,9 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let init = cfg.init_type() as u8;
         let qp = walker.slice_qp_y().as_init_qp();
-        let tools = walker.cu_tool_flags();
+        let mut tools = walker.cu_tool_flags();
+        // The backend defaults to 64 even when the SPS omits the flag.
+        tools.max_tb_size_y = layout.ctb_size_y.min(64);
         let splits = if tools.slice_is_inter {
             SplitConstraints::inter(sps, layout.pic_width_luma, layout.pic_height_luma)
         } else {
