@@ -12,6 +12,8 @@ pub mod errors;
 mod filters;
 mod g711;
 mod g722;
+mod intra;
+mod mjpeg;
 mod mp3;
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
@@ -55,7 +57,7 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
         AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID, HEVC_ID,
-        MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
+        MJPEG_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
     };
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -93,6 +95,13 @@ pub fn playback() -> analyzer_playback::Playback {
             accepts_configuration: None,
             codec: VP9_ID,
             create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
+        },
+        VideoProvider {
+            probes: analyzer_playback::VideoProbes::Intra,
+            inspect_unit: None,
+            accepts_configuration: Some(mjpeg::accepts_configuration),
+            codec: MJPEG_ID,
+            create: || Box::<video::Decoder<mjpeg::MjpegDecoder>>::default(),
         },
         VideoProvider {
             probes: analyzer_playback::VideoProbes::Intra,

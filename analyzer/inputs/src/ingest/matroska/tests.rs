@@ -750,7 +750,7 @@ fn multitrack_presentation_duration_spans_all_tracks() {
 
 #[test]
 fn mjpeg_laces_do_not_share_end_markers_or_require_private_tables() {
-    use crate::{EntityAnchor, TrackCapabilityReason, inspect_lineage_node};
+    use crate::{EntityAnchor, inspect_lineage_node};
     let raw = include_bytes!("../../../../../codec/jpeg/tests/data/progressive_420.jpg").as_slice();
     let compressed = element(&[0x62, 0x40], b"\x50\x34\x88\x42\x54\x81\x03\x42\x55\x81!");
     let transformed = element(&[0x6d, 0x80], &compressed);
@@ -773,11 +773,7 @@ fn mjpeg_laces_do_not_share_end_markers_or_require_private_tables() {
     assert!(s.tracks[0].decoder_config.is_none());
     let caps = s.track_capabilities(s.tracks[0].id).unwrap();
     assert!(caps.indexed && caps.demux_supported && caps.syntax_inspectable);
-    assert!(!caps.preview_compatible);
-    assert!(matches!(
-        caps.reason,
-        Some(TrackCapabilityReason::NoPreviewDecoder { .. })
-    ));
+    assert!(caps.preview_compatible && caps.reason.is_none(), "{caps:?}");
     for t in &s.tracks[1..] {
         assert!(t.codec.id().is_none());
         assert!(!s.track_capabilities(t.id).unwrap().syntax_inspectable);

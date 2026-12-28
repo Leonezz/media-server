@@ -35,27 +35,17 @@ pub(super) fn replay(
         .as_ref()
         .and_then(|b| b.native::<Observation>())
         .ok_or("Missing ProRes slice map")?;
-    let unit = observation
+    let origin = observation
         .origin(TracePoint {
             visible: point,
             component,
         })
-        .and_then(|origin| origin.resolve(session))
         .ok_or("Missing ProRes slice source")?;
-    let target = session.frame(id).ok_or("Missing ProRes picture")?;
+    let unit = crate::intra::replay_unit(session, id, expected, observation.picture, &origin)?;
     let crop = observation.picture_geometry().crop;
-    if unit.frame_id != id
-        || target.is_corrupted
-        || target.is_error_propagated
-        || expected.block_error.is_some()
-        || target.pts_ms != expected.pts_ms
-        || expected.layout() != observation.plane_layout()
+    if expected.layout() != observation.plane_layout()
         || expected.source_bit_depth() != observation.frame.header.chroma.decoded_depth()
         || (expected.width(), expected.height()) != (crop.width, crop.height)
-        || session
-            .presentation()
-            .displays_for_record(id)
-            .all(|ev| ev.target.as_ref().ok() != Some(&observation.picture))
     {
         return Err("Stale or damaged ProRes preview".into());
     }

@@ -3776,11 +3776,7 @@ fn mjpeg_samples_keep_their_own_extent_through_truncation_and_extra_images() {
         caps.demux_supported && caps.indexed && caps.syntax_inspectable,
         "{caps:?}"
     );
-    assert!(!caps.preview_compatible);
-    assert!(matches!(
-        caps.reason,
-        Some(TrackCapabilityReason::NoPreviewDecoder { .. })
-    ));
+    assert!(caps.preview_compatible && caps.reason.is_none(), "{caps:?}");
     for (i, raw) in samples.into_iter().enumerate() {
         let f = &s.frames[i];
         assert_eq!(f.is_corrupted, i != 2);

@@ -56,16 +56,50 @@ impl fmt::Debug for DecodedImage {
     }
 }
 
-fn parse(raw: &Bytes, cancelled: &mut dyn FnMut() -> bool) -> DecodeResult<JpegImage> {
-    if cancelled() {
-        return Err(DecodeError::Cancelled);
+/// Parsed syntax bound to the original bytes. A consumer can reject an
+/// unrepresentable output layout before any coefficient planes are allocated.
+pub struct CodedImage {
+    raw: Bytes,
+    image: JpegImage,
+}
+
+impl fmt::Debug for CodedImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodedImage")
+            .field("bytes", &self.raw.len())
+            .field("dimensions", &self.image.dimensions())
+            .field("process", &self.image.process())
+            .finish_non_exhaustive()
     }
-    Ok(JpegImage::decode_exact(raw.clone())?)
+}
+
+impl CodedImage {
+    pub fn parse(raw: Bytes, cancelled: &mut dyn FnMut() -> bool) -> DecodeResult<Self> {
+        if cancelled() {
+            return Err(DecodeError::Cancelled);
+        }
+        let image = JpegImage::decode_exact(raw.clone())?;
+        Ok(Self { raw, image })
+    }
+
+    pub fn image(&self) -> &JpegImage {
+        &self.image
+    }
+
+    pub fn decode(self, cancelled: &mut dyn FnMut() -> bool) -> DecodeResult<DecodedImage> {
+        reconstruct(self, cancelled)
+    }
 }
 
 /// Decode one entire picture. A failure never returns partially decoded planes.
 pub fn decode(raw: Bytes, cancelled: &mut dyn FnMut() -> bool) -> DecodeResult<DecodedImage> {
-    let image = parse(&raw, cancelled)?;
+    CodedImage::parse(raw, cancelled)?.decode(cancelled)
+}
+
+fn reconstruct(
+    CodedImage { raw, image }: CodedImage,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> DecodeResult<DecodedImage> {
     let plan = Plan::prepare(&image)?;
     let precision = image.frame().precision;
     let coefficients = scan::read(&raw, &plan, precision, None, cancelled)?;
@@ -112,7 +146,7 @@ pub fn trace_block(
     y: usize,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> DecodeResult<BlockTrace> {
-    let image = parse(&raw, cancelled)?;
+    let CodedImage { raw, image } = CodedImage::parse(raw, cancelled)?;
     let plan = Plan::prepare(&image)?;
     let component = image
         .frame()

@@ -212,7 +212,7 @@ flowchart TD
    packet, header phase and granule clock. A chain starts a new track.
    Inspection and playback gather only that packet's original byte ranges,
    even when other streams occupy intervening pages.
-   MP4 and Matroska preserve ProRes and E-AC-3 as file track descriptions.
+   MP4 and Matroska preserve Motion JPEG, ProRes and E-AC-3 as file track descriptions.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.
@@ -907,6 +907,15 @@ subtract the reference crop origin for display. Preserve fractional and out-of-v
 positions. Distinguish coded padding from boundary extension. Show interpolation
 support only when the decoder exposes it. Keep native-depth samples and signed
 residuals separate from 8-bit previews and overlay textures.
+
+[Motion JPEG](decode/src/mjpeg.rs) binds each QuickTime `jpeg` sample or
+untransformed Matroska `V_MJPEG` lace to one interchange image. Never borrow
+tables, entropy data or end markers from a neighbour. Resolve colour and
+sampling before allocating coefficient planes. A progressive block can
+span many scans. The retained grid locates its image. An explicit replay
+reports each physical range and verifies the selected component block
+against the native plane. [Intra display ownership](decode/src/intra.rs)
+and replay validation are shared with ProRes.
 
 [ProRes](decode/src/prores.rs) pictures carry their own headers. MOV stores
 a complete frame while Matroska stores the body following the size and

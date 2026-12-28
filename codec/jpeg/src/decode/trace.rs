@@ -54,6 +54,9 @@ pub struct BlockTrace {
 }
 
 impl BlockTrace {
+    /// Edge length in native component samples.
+    pub const SIDE: usize = idct::SIDE;
+
     /// Logical scan index to the input position of the two-dimensional IDCT.
     pub const SCAN_TO_RASTER: [usize; BLOCK_LEN] = idct::RASTER;
 

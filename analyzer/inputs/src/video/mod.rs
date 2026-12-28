@@ -3,7 +3,10 @@
 //! is no process-wide registration or decoder dependency.
 mod av1;
 mod color;
-pub use color::{av1_signal, h26x_signal, indexed_video_color, prores_signal, vp9_signal};
+pub use color::{
+    av1_signal, h26x_signal, indexed_video_color, jpeg_signal, prores_signal, vp9_signal,
+};
+pub use mjpeg::{indexed_jpeg_image, indexed_jpeg_unit};
 pub use prores::{indexed_prores_header, prores_framing};
 pub use vp::Vp9Restart;
 mod demuxed;
