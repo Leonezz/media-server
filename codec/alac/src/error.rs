@@ -67,6 +67,8 @@ pub enum AlacError {
     ZeroRun { run: u32, remaining: u32 },
     #[error("ALAC post-run residual exceeds the unsigned code range")]
     ResidualOverflow,
+    #[error("reconstructed ALAC sample {sample} in channel {channel} exceeds {depth} bits")]
+    PcmRange { channel: u8, sample: u32, depth: u8 },
 }
 
 impl Diagnostic for AlacError {
@@ -113,6 +115,11 @@ impl Diagnostic for AlacError {
             Self::RiceLimit => reason!("alac.rice_limit"),
             Self::ZeroRun { run, remaining } => reason!("alac.zero_run", run, remaining),
             Self::ResidualOverflow => reason!("alac.residual_overflow"),
+            Self::PcmRange {
+                channel,
+                sample,
+                depth,
+            } => reason!("alac.pcm_range", channel, sample, depth),
         })
     }
 }
