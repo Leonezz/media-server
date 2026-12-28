@@ -32,9 +32,9 @@ pub enum Operation {
     Motion,
     /// Inspect indexed candidates or bounded, verified reference usage.
     Refs,
-    /// Read preview and native component measurements at --xy.
+    /// Read preview and native component measurements at --xy or --display-xy.
     Pixel,
-    /// Follow verified prediction inputs at --xy.
+    /// Follow verified prediction inputs at --xy or --display-xy.
     Trace,
     /// Measure 64 bins per visible plane at the source and preview scales.
     Histogram,
@@ -95,9 +95,12 @@ pub struct Request {
     pub clock: Option<Clock>,
     #[arg(long)]
     pub track: Option<u32>,
-    /// Visible luma coordinates for blocks, motion, pixel or trace.
+    /// Visible luma coordinates in one coded picture, including a single field.
     #[arg(long,value_parser=point,value_name="X,Y")]
     pub xy: Option<(u32, u32)>,
+    /// Woven luma coordinates. Requires a resolved field pair at --record or --time.
+    #[arg(long, value_parser=point, value_name="X,Y", conflicts_with_all=["xy","picture","display"])]
+    pub display_xy: Option<(u32, u32)>,
     /// Native component for pixel, trace or an independent block/motion grid (default y).
     #[arg(long, value_enum)]
     pub component: Option<Plane>,
@@ -185,7 +188,7 @@ impl Target {
     }
 
     pub fn report(self, s: &AnalysisSession, command: &str) -> Report {
-        Report::new(
+        let mut report = Report::new(
             command,
             Some(s),
             json!({
@@ -194,7 +197,12 @@ impl Target {
                 "action":self.action.map(|v|v.0)
             }),
             json!({}),
-        )
+        );
+        if s.presentation().field_pair(self.record).is_some() {
+            report.selection["field_presentation"] =
+                crate::catalog::field_presentation(s, self.record);
+        }
+        report
     }
 }
 
@@ -222,10 +230,13 @@ impl Request {
             ));
         }
         let op = self.operation;
-        if self.xy.is_none() && matches!(op, Pixel | Trace) {
-            return Err(ProbeError::Usage("pixel and trace require --xy X,Y"));
+        let has_point = self.xy.is_some() || self.display_xy.is_some();
+        if !has_point && matches!(op, Pixel | Trace) {
+            return Err(ProbeError::Usage(
+                "pixel and trace require --xy X,Y or --display-xy X,Y",
+            ));
         }
-        if self.xy.is_some() && !matches!(op, Pixel | Trace | Motion | Blocks)
+        if has_point && !matches!(op, Pixel | Trace | Motion | Blocks)
             || self.output.is_some() && op != Frame
             || self.depth.is_some() && op != Trace
             || self.component.is_some() && !matches!(op, Pixel | Trace | Blocks | Motion)
@@ -264,6 +275,21 @@ impl Request {
             self.clock.unwrap_or_default(),
         )?;
         #[cfg(feature = "deep-analysis")]
+        let (target, point) = if let Some((x, y)) = self.display_xy {
+            let pair =
+                s.presentation()
+                    .field_pair(target.record)
+                    .ok_or(ProbeError::Unavailable(
+                        "--display-xy requires a resolved pair of video fields",
+                    ))?;
+            let (source, row) = pair.source(y);
+            let field =
+                Target::resolve(s, Some(source.0), None, None, self.track, None, Clock::Pts)?;
+            (field, Some((x, row)))
+        } else {
+            (target, self.xy)
+        };
+        #[cfg(feature = "deep-analysis")]
         if matches!(self.operation, Operation::Motion | Operation::Refs)
             && analyzer_decode::playback().video_probes(s, target.record)
                 == Some(analyzer_playback::VideoProbes::Intra)
@@ -277,7 +303,7 @@ impl Request {
         }
         #[cfg(feature = "deep-analysis")]
         {
-            decode::run(s, target, self, _input, _strict)
+            decode::run(s, target, self, point, _input, _strict)
         }
         #[cfg(not(feature = "deep-analysis"))]
         {

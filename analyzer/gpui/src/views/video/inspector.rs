@@ -255,7 +255,8 @@ pub(crate) fn measurements(services: &AppServices, layout: InspectorLayout, cx: 
     let video = &services.viewport.read(cx).video;
     let locked = video.locked.is_some();
     let interactive = store.engine.secondary_tab().is_none();
-    let sampled = video.probe().and_then(|(x, y)| frame.probe_pixel(x, y));
+    let point = video.probe();
+    let sampled = point.and_then(|(x, y)| frame.probe_pixel(x, y));
     let mut probe = group().child(
         div()
             .flex()
@@ -323,6 +324,14 @@ pub(crate) fn measurements(services: &AppServices, layout: InspectorLayout, cx: 
         probe = probe.child(message.when(!check.is_verified(), |row| {
             row.text_color(colors::warning())
         }));
+    }
+    let tab = store.active_tab();
+    if sampled.is_some()
+        && let StageDataKind::Video { frame_id, .. } = tab.stage_data
+        && let Some(point) = point
+        && let Some(label) = analyzer_app::field_probe_label(&tab.session, frame_id, point)
+    {
+        probe = probe.child(note(label));
     }
     probe = if let Some(pixel) = sampled {
         probe.child(sample_readout(frame, pixel, layout))
