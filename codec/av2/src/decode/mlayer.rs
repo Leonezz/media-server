@@ -31,7 +31,7 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
         // §6.17.2 selects exactly one layer-checked slot. Bridge refresh
         // applies directly to the shared map without projecting a tile header.
         Av2ObuType::BridgeFrame => return Ok(()),
-        Av2ObuType::Switch | Av2ObuType::RasFrame if !embedded => return Ok(()),
+        Av2ObuType::Switch | Av2ObuType::RasFrame => return Ok(()),
         _ if embedded => {
             return Err(DecodeError::Unsupported(
                 "special frame in an embedded-layer sequence",
@@ -56,82 +56,6 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
             "unresolved layered reference list",
         ));
     }
-    Ok(())
-}
-
-#[cfg(feature = "decode")]
-use {
-    super::projection::copy_to,
-    crate::{errors::Av2CodecError, obu::Av2Obu},
-    std::ops::Range,
-    wire_codec::{BitRead, BitWrite, ByteWriter, MsbBitReader, MsbBitWriter, WireEncode},
-};
-
-/// rav2d omits seq_max_mlayer_cnt_minus_1 in §5.4.1. Preserve the validated
-/// AV2 sequence through all projections. Drop only the original count bits
-/// at the backend boundary, before writing the private Annex B length.
-#[cfg(feature = "decode")]
-pub(super) struct Sequence {
-    pub(super) obu: Av2Obu,
-    pub(super) count: Range<usize>,
-}
-
-#[cfg(feature = "decode")]
-impl Sequence {
-    pub(super) fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), DecodeError> {
-        if self.count.is_empty() {
-            return Ok(self.obu.encode(writer)?);
-        }
-        let mut input = MsbBitReader::new(self.obu.payload());
-        let mut output = MsbBitWriter::with_capacity(self.obu.payload().len());
-        copy_to(&mut input, &mut output, self.count.start)?;
-        input
-            .skip_bits(u32::try_from(self.count.len()).map_err(|_| DecodeError::Limit)?)
-            .map_err(Av2CodecError::from)?;
-        let end = input.total_bits();
-        copy_to(&mut input, &mut output, end)?;
-        let payload = output.into_bytes();
-        let header = self.obu.header();
-        let size = header
-            .encoded_len()
-            .checked_add(payload.len())
-            .ok_or(DecodeError::Limit)?;
-        writer.transaction(|w| {
-            w.write_uleb128(u64::try_from(size).map_err(|_| DecodeError::Limit)?);
-            header.encode(w)?;
-            w.write_slice(&payload);
-            Ok(())
-        })
-    }
-}
-
-/// In an embedded sequence rav2d reads every short refresh as a key
-/// index. Full masks preserve a key's one slot, a non-key's optional
-/// refresh (including zero), and the original shared DPB across layers.
-#[cfg(feature = "decode")]
-pub(super) fn write_refresh(
-    frame: &Av2CodedFrame,
-    input: &mut MsbBitReader<'_>,
-    output: &mut MsbBitWriter,
-) -> Result<(), DecodeError> {
-    let info = frame.info();
-    let Some((start, end)) = info.parameters.as_ref().and_then(|p| p.short_refresh_bits) else {
-        return Ok(());
-    };
-    copy_to(input, output, usize::from(start))?;
-    let width = end
-        .checked_sub(start)
-        .ok_or(DecodeError::InconsistentPicture)?;
-    input
-        .skip_bits(u32::from(width))
-        .map_err(Av2CodecError::from)?;
-    let mask = info.refresh_mask().ok_or(DecodeError::MissingReference)?;
-    output
-        .write_bits(
-            u32::from(frame.config().syntax().reference_slots()),
-            u64::from(mask),
-        )
-        .map_err(Av2CodecError::from)?;
     Ok(())
 }
 

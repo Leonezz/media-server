@@ -331,7 +331,6 @@ impl Av2SequenceHeaderPrefix {
             let still = b.bit(f.still_picture)?;
             let tmax = b.u8_bits(f.max_tlayer_id, 2)?;
             let mmax = b.u8_bits(f.max_mlayer_id, 3)?;
-            mark(SequenceBoundary::EmbeddedCountStart, b);
             let count = if mmax == 0 {
                 0
             } else {
@@ -343,7 +342,6 @@ impl Av2SequenceHeaderPrefix {
                     }
                 })?
             };
-            mark(SequenceBoundary::EmbeddedCountEnd, b);
             (
                 lcr,
                 still,
@@ -481,15 +479,10 @@ pub enum Av2LayerMapError {
 /// Locations in sequence_header_obu() used by the pixel backend adapter.
 /// The same parser defines the boundaries for all conditional syntax.
 pub(crate) enum SequenceBoundary {
-    EmbeddedCountStart,
-    EmbeddedCountEnd,
     MaxFrameSize,
-    EmbeddedStart,
-    TemporalStart,
-    TemporalEnd,
+    PrefixEnd,
     SegmentConfig,
     ExplicitFlag,
-    ShortRefresh,
     TileConfigStart,
     TileConfigEnd,
 }
@@ -638,7 +631,7 @@ impl Av2SequenceHeader {
         let prefix = Av2SequenceHeaderPrefix::parse(b, &mut mark)?;
         let mono = prefix.chroma_format_idc == Av2ChromaFormat::Monochrome;
         let single = prefix.single_picture_header_flag;
-        mark(SequenceBoundary::EmbeddedStart, b);
+        mark(SequenceBoundary::PrefixEnd, b);
         let mlayer_dependency_map =
             if prefix.max_mlayer_id > 0 && b.bit(f.mlayer_dependency_present_flag)? {
                 Some(Self::dependencies(
@@ -649,7 +642,6 @@ impl Av2SequenceHeader {
             } else {
                 None
             };
-        mark(SequenceBoundary::TemporalStart, b);
         let mut tlayer_dependency_map = Vec::new();
         if prefix.max_tlayer_id > 0 && b.bit(f.tlayer_dependency_present_flag)? {
             let separate =
@@ -663,7 +655,6 @@ impl Av2SequenceHeader {
                 )?);
             }
         }
-        mark(SequenceBoundary::TemporalEnd, b);
         let sequence_partition_config = b.scope(f.sequence_partition_config, |b| {
             Av2SequencePartitionConfig::parse(b, mono, single)
         })?;

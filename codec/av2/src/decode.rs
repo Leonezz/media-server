@@ -174,8 +174,10 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         return Err(DecodeError::MissingReference);
     }
     let info = frame.info();
+    // Switch pictures may contain only intra blocks (§6.19.7.10–11).
+    // A resolved empty list is valid until a block needs a reference.
     if info.restricted_prediction_switch.is_some()
-        && (info.reference_slots().is_none_or(<[u8]>::is_empty) || info.refresh_mask().is_none())
+        && (info.reference_slots().is_none() || info.refresh_mask().is_none())
     {
         return Err(DecodeError::Unsupported(
             "switch frames without resolved reference slots",

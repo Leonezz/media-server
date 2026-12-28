@@ -60,10 +60,6 @@ pub struct Av2FrameParameters {
     // This also locates an inferred map flag in an implicit-only sequence.
     #[wire(skip)]
     pub(crate) reference_map_bit: Option<u16>,
-    // Exact payload positions of the short refresh syntax, including
-    // has_refresh_frame_flags when present (§5.18.2).
-    #[wire(skip)]
-    pub(crate) short_refresh_bits: Option<(u16, u16)>,
 }
 
 impl Av2FrameParameters {
@@ -97,7 +93,6 @@ impl Av2FrameParameters {
             bridge_frame_height_minus_1: None,
             inherited_size: None,
             reference_map_bit: None,
-            short_refresh_bits: None,
         };
         if bridge {
             result.bridge_frame_overwrite_flag = Some(b.bit(f.bridge_frame_overwrite_flag)?);
@@ -115,7 +110,6 @@ impl Av2FrameParameters {
             || result.bridge_frame_overwrite_flag == Some(false);
         if !inferred_refresh {
             if !switch && inter.enable_short_refresh_frame_flags {
-                let before = b.available_bits_up_to(super::group::MAX_HEADER_BYTES * 8);
                 let refresh = key
                     || b.try_map_bit(f.has_refresh_frame_flags, |present| {
                         if !present && !info.immediate_output_frame {
@@ -126,13 +120,6 @@ impl Av2FrameParameters {
                 if refresh {
                     result.frame_to_refresh =
                         Some(Av2FrameInfo::slot(b, f.frame_to_refresh, slots)?);
-                }
-                if seq.prefix.max_mlayer_id > 0 {
-                    let after = b.available_bits_up_to(super::group::MAX_HEADER_BYTES * 8);
-                    result.short_refresh_bits = Some((
-                        Av2FrameInfo::header_distance(initial, before)?,
-                        Av2FrameInfo::header_distance(initial, after)?,
-                    ));
                 }
             } else {
                 result.refresh_frame_flags =

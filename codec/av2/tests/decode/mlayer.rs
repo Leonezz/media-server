@@ -22,6 +22,9 @@ const SCALED_EDGE: &[u8] = include_bytes!("../data/avm-mlayer-edge.obu");
 const SCALED_WIDE: &[u8] = include_bytes!("../data/avm-mlayer-wide.obu");
 const MONO_EDGE: &[u8] = include_bytes!("../data/avm-mono-edge.obu");
 const MONO_LAYERS: &[u8] = include_bytes!("../data/avm-mlayer-mono-edge.obu");
+const RAS_M7: &[u8] = include_bytes!("../data/avm-mlayer-ras-m7.obu");
+const SWITCH_DELAYED: &[u8] = include_bytes!("../data/avm-mlayer-switch-delayed.obu");
+const SWITCH_INTRA: &[u8] = include_bytes!("../data/avm-mlayer-switch-intra.obu");
 const FOUR: &str = "a549bf871390547c90e7cc2430c8d4d043f1e3ebb1c5e29ed5cf6ef43db6d8f3";
 const FIVE: &str = "2c6e9c6c0956bd1f402365cb4c144f668323bbac6f4dd7aca8e0696a2973ae3b";
 const SCALED_HASH: &str = "57ccb16fd72bd35e260f7ac93a29c80c2eb3746632bf7a4db4abc966253ce0ca";
@@ -220,8 +223,74 @@ pub(super) fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usi
     (shown, bytes)
 }
 
+// AVM 1.0.0 tiles with repacked dependency rows and switch headers.
+// The delayed stream has two independent pictures with identical hints.
+// The explicit cross-layer SEF repeats one producer without consuming its
+// pending implicit output. Compare the actual display sequence, not a set.
 #[test]
-fn projected_dependencies_keep_the_original_wire_and_ordered_producers() {
+fn layered_switches_use_native_dependency_maps_and_preserve_delayed_output() {
+    for (input, order, digest) in [
+        (
+            RAS_M7,
+            &[0, 1, 2, 3][..],
+            "847a9896a307077ab59a40cb26d629e80d9eda6879d7aaf402dc411aad4907ef",
+        ),
+        (
+            SWITCH_DELAYED,
+            &[0, 1, 2, 2, 3],
+            "b50534ef3243297110f96b2fb1d453cdd4c29e9cbd1cf91c933d0ec01ec0edaf",
+        ),
+        (
+            SWITCH_INTRA,
+            &[0, 1, 2],
+            "6fff5b5cb8788a817c3dac5f892a272f2f9e4396eb0da821a8c3514e1aece872",
+        ),
+    ] {
+        let stream = units(input);
+        let wire: Vec<_> = stream
+            .iter()
+            .flat_map(|u| u.obus())
+            .flat_map(|r| r.obu.encode_to_vec().unwrap())
+            .collect();
+        assert_eq!(wire, input);
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (shown, pixels) = rendered(&stream, mode);
+            assert_eq!(shown, order);
+            assert_eq!(format!("{:x}", Sha256::digest(pixels)), digest);
+        }
+    }
+}
+
+#[test]
+fn empty_switch_list_permits_intra_but_rejects_a_block_reading_a_reference() {
+    // §6.19.7.11 read_single_ref requires NumTotalRefs > 0. The
+    // compressed inter tile is unchanged from the one-reference control.
+    let bad = units(include_bytes!("../data/avm-mlayer-switch-no-ref.obu"));
+    let clean = units(SWITCH_INTRA);
+    assert_eq!(bad.len(), 2);
+    for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+        let mut decoder = Decoder::new(mode);
+        for i in 0..bad[0].frames().len() {
+            decoder.decode_frame(&bad[0], i).unwrap().unwrap();
+        }
+        assert!(matches!(
+            decoder.decode_frame(&bad[1], 0),
+            Err(DecodeError::Backend(rav2d::Rav2dError::InvalidData))
+        ));
+        assert!(matches!(
+            decoder.decode_frame(&bad[1], 0),
+            Err(DecodeError::MissingReference)
+        ));
+        for unit in &clean {
+            for i in 0..unit.frames().len() {
+                decoder.decode_frame(unit, i).unwrap().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn native_dependencies_keep_the_original_wire_and_ordered_producers() {
     for (data, temporal) in [(TIP[..113].to_vec(), false), (dependencies(), true)] {
         let stream = units(&data);
         let mut history = None;
@@ -771,6 +840,9 @@ fn every_embedded_layer_matches_the_independent_decoder() {
         SCALED_WIDE.to_vec(),
         MONO_EDGE.to_vec(),
         MONO_LAYERS.to_vec(),
+        RAS_M7.to_vec(),
+        SWITCH_DELAYED.to_vec(),
+        SWITCH_INTRA.to_vec(),
         three_keys(),
         explicit_slot(),
         dependencies(),

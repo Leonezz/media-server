@@ -1,7 +1,7 @@
 //! Private projection into the pinned rav2d backend's supported framing and syntax.
 //! Original OBUs, inspected positions and assembly decisions stay intact.
 
-use super::{DecodeError, global_motion::Adjustments, mfh, mlayer, quantization};
+use super::{DecodeError, global_motion::Adjustments, mfh, quantization};
 use crate::{
     assembly::{Av2CodedFrame, Av2TemporalAssembler, Av2TemporalUnit},
     errors::Av2CodecError,
@@ -31,43 +31,33 @@ pub(super) fn copy_to(
     Ok(())
 }
 
-/// The rav2d temporal table reader omits the last row and each diagonal.
-/// Only the backend copy uses default dependencies and explicit frame lists.
-fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, DecodeError> {
+/// Preserve the original layer maps and refresh signalling. Only project
+/// the frame dimensions, table overrides or explicit-slot capability needed
+/// for reconstructing this sequence through the backend.
+fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError> {
     let config = frame.config();
     let seq = config.syntax();
-    let embedded = seq.prefix.max_mlayer_id != 0;
-    let temporal = !seq.tlayer_dependency_map.is_empty();
     // Ordinary frames can use an implicit map even after a switch.
     let explicit =
         !seq.prefix.single_picture_header_flag && !seq.sequence_inter_config.explicit_ref_frame_map;
     let single_size = mfh::inherited_size(frame).filter(|_| seq.prefix.single_picture_header_flag);
     let fixed_table = mfh::fixed_table(seq);
     let local_tiles = mfh::resized_still_tiles(frame);
-    if !embedded && !temporal && !explicit && single_size.is_none() && !fixed_table && !local_tiles
-    {
+    if !explicit && single_size.is_none() && !fixed_table && !local_tiles {
         return Ok(None);
     }
     let original = config.sequence();
-    let mut count = 0..0;
-    let mut embedded_start = 0;
-    let mut short_refresh_bit = 0;
+    let mut prefix_end = 0;
     let mut size_bit = 0;
     let mut segment_bit = 0;
-    let mut table = 0..0;
     let mut tiles = 0..0;
     let mut explicit_bit = 0;
     let mut expected = Av2SequenceHeader::parse_with_boundaries(
         &mut MsbBitReader::new(original.payload()),
         |field, b| match field {
-            SequenceBoundary::EmbeddedCountStart => count.start = b.position_bits(),
-            SequenceBoundary::EmbeddedCountEnd => count.end = b.position_bits(),
-            SequenceBoundary::EmbeddedStart => embedded_start = b.position_bits(),
-            SequenceBoundary::ShortRefresh => short_refresh_bit = b.position_bits(),
+            SequenceBoundary::PrefixEnd => prefix_end = b.position_bits(),
             SequenceBoundary::MaxFrameSize => size_bit = b.position_bits(),
             SequenceBoundary::SegmentConfig => segment_bit = b.position_bits(),
-            SequenceBoundary::TemporalStart => table.start = b.position_bits(),
-            SequenceBoundary::TemporalEnd => table.end = b.position_bits(),
             SequenceBoundary::ExplicitFlag => explicit_bit = b.position_bits(),
             SequenceBoundary::TileConfigStart => tiles.start = b.position_bits(),
             SequenceBoundary::TileConfigEnd => tiles.end = b.position_bits(),
@@ -79,8 +69,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
         // A single-picture prefix ends with the cropping window. YAMS
         // applies it against the original maximum after reconstruction.
         copy_to(&mut input, &mut output, size_bit)?;
-        let skip = table
-            .start
+        let skip = prefix_end
             .checked_sub(size_bit)
             .ok_or(DecodeError::InconsistentPicture)?;
         input
@@ -93,28 +82,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
         expected.prefix.max_frame_height_minus_1 =
             u16::try_from(size.1 - 1).map_err(|_| DecodeError::Limit)?;
         expected.prefix.cropping_window = None;
-    }
-    // rav2d reads the dependency tables in reverse order with a shorter
-    // row layout. Both absence flags are zero in either order.
-    if seq.mlayer_dependency_map.is_some() {
-        copy_to(&mut input, &mut output, embedded_start)?;
-        let skip = table
-            .start
-            .checked_sub(embedded_start)
-            .ok_or(DecodeError::InconsistentPicture)?;
-        input
-            .skip_bits(u32::try_from(skip).map_err(|_| DecodeError::Limit)?)
-            .map_err(Av2CodecError::from)?;
-        output.write_bit(false);
-        expected.mlayer_dependency_map = None;
-    }
-    if temporal {
-        copy_to(&mut input, &mut output, table.start)?;
-        input
-            .skip_bits(table.len() as u32)
-            .map_err(Av2CodecError::from)?;
-        output.write_bit(false);
-        expected.tlayer_dependency_map.clear();
     }
     if fixed_table {
         // enable_ext_seg and seq_seg_info_present_flag precede the
@@ -130,14 +97,6 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
         output.write_bit(true);
         expected.sequence_inter_config.explicit_ref_frame_map = true;
     }
-    if embedded && seq.sequence_inter_config.enable_short_refresh_frame_flags {
-        copy_to(&mut input, &mut output, short_refresh_bit)?;
-        input.skip_bits(1).map_err(Av2CodecError::from)?;
-        output.write_bit(false);
-        expected
-            .sequence_inter_config
-            .enable_short_refresh_frame_flags = false;
-    }
     if local_tiles {
         copy_to(&mut input, &mut output, tiles.start)?;
         input
@@ -152,10 +111,7 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, D
     if projected.sequence_syntax() != Some(&expected) {
         return Err(DecodeError::InconsistentPicture);
     }
-    Ok(Some(mlayer::Sequence {
-        obu: projected,
-        count,
-    }))
+    Ok(Some(projected))
 }
 
 pub(super) fn write_dimensions(
@@ -200,9 +156,8 @@ fn write_explicit_slots(
     Ok(())
 }
 
-/// The backend sequence omits layer dependencies. Carry the assembler's
-/// complete reference list in its original
-/// order, preserving all position-based syntax (primary, MV and GM).
+/// Carry the assembler's complete list in its original order, including
+/// positions used by primary selection, motion fields and global motion.
 fn write_reference_map(
     frame: &Av2CodedFrame,
     input: &mut MsbBitReader<'_>,
@@ -308,7 +263,6 @@ fn reframed_tiles(
     if size.is_some() {
         mfh::write_size_flag(frame, &mut input, &mut output)?;
     }
-    mlayer::write_refresh(frame, &mut input, &mut output)?;
     if needs_reference_map(frame) {
         write_reference_map(frame, &mut input, &mut output)?;
     }
@@ -437,18 +391,9 @@ pub(super) fn annex_b(
     } else {
         None
     };
-    let sequence = restart.then(|| {
-        projected
-            .as_ref()
-            .map_or_else(|| config.sequence(), |s| &s.obu)
-    });
+    let sequence = restart.then(|| projected.as_ref().unwrap_or_else(|| config.sequence()));
     let joined = (frame.info().tile_groups.len() > 1
         || mfh::needs_reframe(frame)
-        || frame
-            .info()
-            .parameters
-            .as_ref()
-            .is_some_and(|p| p.short_refresh_bits.is_some())
         || needs_reference_map(frame)
         || adjustments != Adjustments::default())
     .then(|| reframed_tiles(unit, frame, adjustments))
@@ -484,13 +429,7 @@ pub(super) fn annex_b(
     let mut encoded = BytesMut::with_capacity(size);
     let mut writer = ByteWriter::new(&mut encoded);
     for obu in records {
-        if obu.header().obu_type == Av2ObuType::SequenceHeader
-            && let Some(seq) = &projected
-        {
-            seq.encode(&mut writer)?;
-        } else {
-            obu.encode(&mut writer)?;
-        }
+        obu.encode(&mut writer)?;
     }
     Ok(encoded.freeze().into())
 }
