@@ -5,7 +5,10 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 use moq_adapter::egress::FetchWindow;
 use moq_formats::{
-    primitives::{FullTrackName, Location, ObjectId, RequestId},
+    primitives::{
+        FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId,
+        SubscriberPriority,
+    },
     transport::{
         data_streams::{FetchHeader, FetchObjectRecord, FetchRangeKind, FetchStreamState},
         error_codes::{RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
@@ -19,18 +22,30 @@ use moq_formats::{
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::{
-    InboundFetch, MAX_PENDING_STREAMS, MAX_QUEUED_STREAM_BYTES, MoqtSessionEngine,
-    MoqtTransportAction, OutboundUniContext, deadlines::StreamDeadlines,
+    FillPosition, InboundFetch, MAX_PENDING_STREAMS, MAX_QUEUED_STREAM_BYTES, MoqtSessionEngine,
+    MoqtTransportAction, OutboundUniContext, StreamPriority, deadlines::StreamDeadlines,
 };
 use crate::errors::{MoqProtoError, MoqProtoResult};
-
-const FETCH_PRIORITY: i32 = 500_000;
 
 #[derive(Debug)]
 pub(super) struct OutboundFetch {
     pub(super) subscription: Option<RequestId>,
+    // A later REQUEST_UPDATE cannot change an already accepted Fill (§9.19.15).
+    subscriber: SubscriberPriority,
     stage: Stage,
     pub(super) deadlines: StreamDeadlines,
+}
+
+struct EncodedFetch {
+    bytes: Bytes,
+    deadlines: StreamDeadlines,
+    first: Option<FirstObject>,
+}
+
+struct FirstObject {
+    group: GroupId,
+    publisher: PublisherPriority,
+    order: GroupOrder,
 }
 
 /// Absolute latest start times for a relay's already ordered FETCH records
@@ -100,7 +115,8 @@ fn encode_fetch(
     order: GroupOrder,
     source: FetchSource<'_>,
     budget: usize,
-) -> MoqProtoResult<(Bytes, StreamDeadlines)> {
+) -> MoqProtoResult<EncodedFetch> {
+    let mut first = None;
     let mut deadlines = StreamDeadlines::default();
     let mut data = BytesMut::new();
     let mut writer = ByteWriter::new(&mut data);
@@ -117,7 +133,21 @@ fn encode_fetch(
             return Err(MoqProtoError::RequestUnavailable);
         }
         let payload_len = match record {
-            FetchObjectRecord::Object { payload, .. } => payload.len(),
+            FetchObjectRecord::Object {
+                payload,
+                group_id,
+                publisher_priority,
+                ..
+            } => {
+                // A FETCH can start with a range marker. Use the first
+                // schedulable object in actual wire order, including DESC.
+                first.get_or_insert(FirstObject {
+                    group: *group_id,
+                    publisher: *publisher_priority,
+                    order,
+                });
+                payload.len()
+            }
             _ => 0,
         };
         // Charge the large slices before copying them, then check the
@@ -148,7 +178,11 @@ fn encode_fetch(
             deadlines.fin = limits.fin_by;
         }
     }
-    Ok((data.freeze(), deadlines))
+    Ok(EncodedFetch {
+        bytes: data.freeze(),
+        deadlines,
+        first,
+    })
 }
 
 /// Media windows are stored in ascending order. Descending order reverses
@@ -231,7 +265,7 @@ impl MoqtSessionEngine {
         id: RequestId,
         track: FullTrackName,
         subscription: Option<RequestId>,
-        order: GroupOrder,
+        order: Option<GroupOrder>,
     ) -> MoqProtoResult<()> {
         if self.inbound_fetches.len() >= MAX_PENDING_STREAMS
             || self.inbound_fetches.contains_key(&id)
@@ -243,14 +277,20 @@ impl MoqtSessionEngine {
             InboundFetch {
                 track,
                 subscription,
-                state: FetchStreamState::new(order),
+                state: order.map(FetchStreamState::new),
+                deferred_reads: Vec::new(),
                 stream_id: None,
             },
         );
         Ok(())
     }
 
-    pub(super) fn expect_outbound_fill(&mut self, subscription: RequestId, id: RequestId) {
+    pub(super) fn expect_outbound_fill(
+        &mut self,
+        subscription: RequestId,
+        id: RequestId,
+        subscriber: SubscriberPriority,
+    ) {
         if self.outbound_fetches.len() >= MAX_PENDING_STREAMS {
             return self.fail_session(
                 SessionErrorCode::InternalError,
@@ -261,6 +301,7 @@ impl MoqtSessionEngine {
             id,
             OutboundFetch {
                 subscription: Some(subscription),
+                subscriber,
                 stage: Stage::AwaitingFill,
                 deadlines: StreamDeadlines::default(),
             },
@@ -333,7 +374,11 @@ impl MoqtSessionEngine {
             }
         };
         let budget = self.fetch_byte_budget().saturating_sub(ok.len());
-        let (bytes, deadlines) = match encode_fetch(id, order, source, budget) {
+        let EncodedFetch {
+            bytes,
+            deadlines,
+            first,
+        } = match encode_fetch(id, order, source, budget) {
             Ok(bytes) => bytes,
             Err(error) => {
                 let code = match error {
@@ -354,11 +399,12 @@ impl MoqtSessionEngine {
             id,
             OutboundFetch {
                 subscription: None,
+                subscriber: self.peer_req_streams[&sid].fetch_priority,
                 stage: Stage::Sending,
                 deadlines,
             },
         );
-        self.queue_fetch_stream(id, bytes, true);
+        self.queue_fetch_stream(id, bytes, true, first);
         true
     }
 
@@ -387,11 +433,15 @@ impl MoqtSessionEngine {
             return false;
         }
         match encode_fetch(id, order, source, self.fetch_byte_budget()) {
-            Ok((bytes, deadlines)) => {
+            Ok(EncodedFetch {
+                bytes,
+                deadlines,
+                first,
+            }) => {
                 let fetch = self.outbound_fetches.get_mut(&id).expect("registered fill");
                 fetch.stage = Stage::Sending;
                 fetch.deadlines = deadlines;
-                self.queue_fetch_stream(id, bytes, true);
+                self.queue_fetch_stream(id, bytes, true, first);
                 true
             }
             Err(_) => {
@@ -541,16 +591,43 @@ impl MoqtSessionEngine {
             *initial_bytes = header;
             *fin = false;
         } else {
-            self.queue_fetch_stream(id, header, false);
+            self.queue_fetch_stream(id, header, false, None);
         }
     }
 
-    fn queue_fetch_stream(&mut self, request_id: RequestId, initial_bytes: Bytes, fin: bool) {
+    fn queue_fetch_stream(
+        &mut self,
+        request_id: RequestId,
+        initial_bytes: Bytes,
+        fin: bool,
+        first: Option<FirstObject>,
+    ) {
+        let fetch = &self.outbound_fetches[&request_id];
+        let priority = StreamPriority {
+            subscriber: fetch.subscriber,
+            publisher: first
+                .as_ref()
+                .map(|object| object.publisher)
+                .unwrap_or_default(),
+            order: first
+                .as_ref()
+                .map(|object| object.order)
+                .unwrap_or_default(),
+        };
+        let fill = fetch
+            .subscription
+            .and_then(|id| self.subscriptions.get(&id)?.alias())
+            .zip(first)
+            .map(|(track_alias, object)| FillPosition {
+                track_alias,
+                group_id: object.group,
+            });
         self.pending_actions
             .push(MoqtTransportAction::OpenUniDataStream {
                 context: OutboundUniContext::Fetch {
                     request_id,
-                    priority: FETCH_PRIORITY,
+                    priority,
+                    fill,
                 },
                 initial_bytes,
                 fin,
@@ -628,7 +705,7 @@ mod tests {
                 FetchSource::Relay(&records, FetchDeadlines::default()),
                 budget,
             )
-            .map(|(bytes, _)| bytes)
+            .map(|encoded| encoded.bytes)
         };
         let wire = encode(MAX_QUEUED_STREAM_BYTES).unwrap();
         for budget in 0..wire.len() {
@@ -648,7 +725,7 @@ mod tests {
             object: ObjectId(3),
         };
         let window = publisher.fetch_window(MoqStandardTrackKind::Video, Location::ZERO, last);
-        let (wire, _) = encode_fetch(
+        let EncodedFetch { bytes: wire, .. } = encode_fetch(
             RequestId(2),
             GroupOrder::Descending,
             FetchSource::Media(&window),

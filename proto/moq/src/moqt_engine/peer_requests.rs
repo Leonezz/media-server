@@ -7,7 +7,9 @@ const TRANSIENT_RETRY_MS: u64 = 1_000;
 
 use bytes::{Bytes, BytesMut};
 use moq_formats::{
-    primitives::{FullTrackName, Location, RequestId, TrackAlias, TrackNamespace},
+    primitives::{
+        FullTrackName, Location, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
+    },
     transport::{
         error_codes::{RequestErrorCode, SessionErrorCode, StreamResetErrorCode},
         kvp::RawKeyValuePair,
@@ -73,6 +75,7 @@ pub(super) struct PeerStream {
     buf: BytesMut,
     binding: Option<(RequestId, u64)>,
     update_scope: Option<TokenScope>,
+    pub(super) fetch_priority: SubscriberPriority,
     stage: PeerStage,
     peer_fin: bool,
 }
@@ -520,6 +523,7 @@ impl MoqtSessionEngine {
                 Some(TokenScope::Publish(request.track.namespace.clone()))
             }
             RequestStreamMessage::Fetch(request) => {
+                stream.fetch_priority = request.subscriber_priority();
                 Some(TokenScope::Play(request.track.namespace.clone()))
             }
             RequestStreamMessage::PublishNamespace(request) => {

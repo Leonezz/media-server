@@ -22,7 +22,7 @@ use moq_formats::{
 use moq_quinn_proto::StreamId;
 use wire_codec::{ByteWriter, WireEncode};
 
-use super::{MoqtSessionEngine, MoqtTransportAction, OutboundSubgroupKey};
+use super::{MoqtSessionEngine, MoqtTransportAction, OutboundSubgroupKey, StreamPriority};
 use crate::errors::{MoqProtoError, MoqProtoResult};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -165,7 +165,7 @@ impl MoqtSessionEngine {
         if self.closed {
             return Ok(false);
         }
-        let Some(default_priority) = self.active_egress_priority(track_alias) else {
+        let Some((_, default_priority)) = self.active_egress_priorities(track_alias) else {
             return Ok(false);
         };
         let location = object.location;
@@ -261,8 +261,11 @@ impl MoqtSessionEngine {
         let queued = if previous.is_some() {
             self.append_subgroup(key, location.object, buf.freeze())?
         } else {
-            let priority =
-                object_priority(subscriber, object.publisher_priority, order, location.group);
+            let priority = StreamPriority {
+                subscriber,
+                publisher: object.publisher_priority,
+                order,
+            };
             self.open_subgroup(key, source, priority, location.object, buf.freeze(), false)?
         };
         if queued
@@ -290,21 +293,4 @@ impl MoqtSessionEngine {
             self.cancel_local_request(id, code);
         }
     }
-}
-
-// Smaller numbers are more urgent on the wire. Quinn gives larger signed
-// values precedence. Reserve the top band for control and request responses.
-fn object_priority(
-    subscriber: SubscriberPriority,
-    publisher: PublisherPriority,
-    order: GroupOrder,
-    group: GroupId,
-) -> i32 {
-    let rank = i32::from(subscriber.0) << 8 | i32::from(publisher.0);
-    let group = group.0.min(0x3fff) as i32;
-    let order = match order {
-        GroupOrder::Ascending => group,
-        GroupOrder::Descending => 0x3fff - group,
-    };
-    -((rank << 14) | order)
 }

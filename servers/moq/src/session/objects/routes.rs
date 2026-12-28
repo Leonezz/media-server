@@ -175,7 +175,6 @@ pub(super) struct Reader {
     pub(super) watch: Option<Key>,
     pub(super) settings: SubscriptionSettings,
     pub(super) grant: Grant,
-    priority: SubscriberPriority,
     include_properties: bool,
     explicit_order: bool,
     fill: Option<Fill>,
@@ -201,15 +200,12 @@ enum ReaderPhase {
 #[derive(Clone, Copy)]
 struct Fill {
     settings: FillSettings,
-    priority: SubscriberPriority,
+    explicit_order: bool,
     timeout: Option<Duration>,
 }
 
-fn priority(params: &[Param]) -> Option<SubscriberPriority> {
-    params.iter().find_map(|param| match param {
-        Param::SubscriberPriority(value) => Some(*value),
-        _ => None,
-    })
+fn explicit_order(params: &[Param]) -> bool {
+    params.iter().any(|p| matches!(p, Param::GroupOrder(_)))
 }
 
 fn new_group(params: &[Param]) -> Option<u64> {
@@ -219,18 +215,14 @@ fn new_group(params: &[Param]) -> Option<u64> {
     })
 }
 
-fn fill(
-    settings: SubscriptionSettings,
-    priority_default: SubscriberPriority,
-    params: &[Param],
-) -> Option<Fill> {
+fn fill(settings: SubscriptionSettings, params: &[Param]) -> Option<Fill> {
     let nested = params.iter().find_map(|p| match p {
         Param::FillParameters(nested) => Some(nested.as_slice()),
         _ => None,
     })?;
     Some(Fill {
         settings: settings.fill(Some(nested))?,
-        priority: priority(nested).unwrap_or(priority_default),
+        explicit_order: explicit_order(nested),
         timeout: nested.iter().find_map(|p| match p {
             Param::FillTimeout(d) => Some(*d),
             _ => None,
@@ -241,12 +233,10 @@ fn fill(
 impl Reader {
     fn new(track: FullTrackName, grant: Grant, params: &[Param], phase: ReaderPhase) -> Self {
         let settings = SubscriptionSettings::from_parameters(params);
-        let priority = priority(params).unwrap_or_default();
         Self {
             track,
             watch: None,
             grant,
-            priority,
             settings,
             phase,
             streams: Outputs::default(),
@@ -254,8 +244,8 @@ impl Reader {
             include_properties: !params
                 .iter()
                 .any(|p| matches!(p, Param::IncludeProperties(false))),
-            explicit_order: params.iter().any(|p| matches!(p, Param::GroupOrder(_))),
-            fill: fill(settings, priority, params),
+            explicit_order: explicit_order(params),
+            fill: fill(settings, params),
         }
     }
 
@@ -443,6 +433,13 @@ impl Router {
                 && let Ok(summary) = TrackPropertySummary::parse(&properties)
             {
                 reader.settings.order = summary.default_group_order;
+                // The track preference is only known at acceptance. A nested
+                // GROUP_ORDER overrides it for this fill alone (§§3.4, 9.19.8).
+                if let Some(fill) = &mut reader.fill
+                    && !fill.explicit_order
+                {
+                    fill.settings.order = reader.settings.order;
+                }
             }
             if !reader.include_properties {
                 properties.clear();
@@ -501,7 +498,7 @@ impl Router {
                 filter: LocationFilter::AbsoluteRange { start, end },
                 ..fill.settings
             };
-            self.fill(key, parent, frozen, fill.priority, fill.timeout);
+            self.fill(key, parent, frozen, fill.timeout);
         }
     }
 
@@ -528,7 +525,6 @@ impl Router {
             return;
         };
         reader.grant = grant;
-        reader.priority = priority(&update.parameters).unwrap_or(reader.priority);
         reader.settings = reader.settings.updated(&update);
         reader.delivery = reader.delivery.updated(&update.parameters);
         if update
@@ -538,7 +534,7 @@ impl Router {
         {
             *range = SubscriptionRange::new(reader.settings.filter, largest);
         }
-        let fill = fill(reader.settings, reader.priority, &update.parameters);
+        let fill = fill(reader.settings, &update.parameters);
         let expiry = reader.grant.expires_at;
         let request_group = new_group(&update.parameters)
             .filter(|&n| n == 0 || largest.is_none_or(|at| n > at.group.0))
@@ -640,7 +636,7 @@ impl Router {
                     let send = || {
                         Live::Object(
                             object.clone(),
-                            reader.priority,
+                            reader.settings.priority,
                             reader.settings.order,
                             reader.grant.expires_at,
                             ForwardingDeadlines {

@@ -255,7 +255,7 @@ impl MoqtSessionEngine {
             }
             RequestStreamMessage::Fetch(req) => {
                 let order = req.group_order();
-                self.register_fetch(id, req.track.clone(), None, order)?;
+                self.register_fetch(id, req.track.clone(), None, Some(order))?;
                 RequestState::Fetching {
                     order,
                     track: req.track,
@@ -767,7 +767,11 @@ impl MoqtSessionEngine {
                             largest_object: largest,
                             track_properties: ok.track_properties,
                         });
+                    // Keep the alias replay contiguous with acceptance. A
+                    // deferred Fill FIN releases the ordered live backlog, so
+                    // enqueue all already-buffered subgroups before that FIN.
                     self.replay_pending_uni_streams_for_alias(alias);
+                    self.resolve_inbound_fill_order(id, properties.default_group_order);
                     self.evict_subgroups(None);
                 }
                 (RequestStreamMessage::RequestOk(ok), state)

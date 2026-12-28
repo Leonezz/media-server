@@ -176,7 +176,7 @@ impl Router {
                         update.filter(|(parent, _)| *parent == key).map(|(_, n)| n)
                     }
                 };
-                Some((key, reader.priority, group))
+                Some((key, reader.settings.priority, group))
             })
         };
         let mut updates = Vec::new();

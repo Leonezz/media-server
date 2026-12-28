@@ -18,7 +18,7 @@ use moq_formats::{
     primitives::{FullTrackName, Location, RequestId, SubgroupId, TrackAlias},
     transport::{
         data_streams::ObjectStatus,
-        params::{GroupOrder, LocationFilter, MessageParameter},
+        params::{LocationFilter, MessageParameter},
     },
 };
 use moq_proto::connection_driver::StreamProgress;
@@ -441,11 +441,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             track_alias: alias,
             live_after: None,
             range: SubscriptionRange::new(LocationFilter::None, None),
-            settings: SubscriptionSettings {
-                filter: LocationFilter::None,
-                order: GroupOrder::Ascending,
-                paused: false,
-            },
+            settings: SubscriptionSettings::default(),
         };
         let PublishTrackState::PendingAccept {
             queue,

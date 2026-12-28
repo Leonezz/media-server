@@ -71,6 +71,14 @@ impl fmt::Debug for MoqtTransportAction {
                 .field("stream_id", stream_id)
                 .field("priority", priority)
                 .finish(),
+            Self::SetPendingSubgroupPriority {
+                track_alias,
+                subscriber,
+            } => f
+                .debug_struct("SetPendingSubgroupPriority")
+                .field("track_alias", track_alias)
+                .field("subscriber", subscriber)
+                .finish(),
             Self::ResetStream { stream_id, code } => f
                 .debug_struct("ResetStream")
                 .field("stream_id", stream_id)

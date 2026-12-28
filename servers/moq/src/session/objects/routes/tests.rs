@@ -248,6 +248,82 @@ async fn namespace_sources_aggregate_until_last_reader_and_keep_independent_gran
     assert!(router.tracks.is_empty() && router.sources.is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn initial_and_updated_fills_resolve_priority_and_order_independently_of_live_delivery() {
+    use GroupOrder::{Ascending, Descending};
+
+    for nested_order in [None, Some(Ascending)] {
+        let mut router = router();
+        let (mut publisher, mut viewer) = (peer(&mut router), peer(&mut router));
+        router.namespace(
+            key(&publisher, 0),
+            name().namespace,
+            grant(&router, &publisher).await,
+        );
+        assert!(matches!(next(&mut publisher), Action::Namespace(_)));
+        let timeout = Duration::from_millis(250);
+        let mut fill = vec![
+            Param::SubscriberPriority(SubscriberPriority(0)),
+            Param::FillTimeout(timeout),
+        ];
+        fill.extend(nested_order.map(Param::GroupOrder));
+        let reader = subscribe(
+            &mut router,
+            &viewer,
+            0,
+            vec![
+                Param::IncludeProperties(false),
+                Param::SubscriberPriority(SubscriberPriority(13)),
+                Param::FillParameters(fill),
+            ],
+        )
+        .await;
+        let Action::Start(ticket, Start::Subscribe(_, SubscriberPriority(13), _)) =
+            next(&mut publisher)
+        else {
+            panic!("the upstream subscription must use the live priority")
+        };
+        let source = key(&publisher, 1);
+        router.started(publisher.id, ticket, Some(source.id));
+        let properties = vec![
+            RawKeyValuePair::even(
+                TrackPropertySummary::DEFAULT_PUBLISHER_GROUP_ORDER,
+                u8::from(Descending).into(),
+            )
+            .unwrap(),
+        ];
+        router.connected(source, name(), Some(location(0)), properties);
+        assert!(matches!(next(&mut viewer), Action::Subscribe(_, _, _, props) if props.is_empty()));
+        assert!(matches!(next(&mut publisher),
+            Action::Start(_, Start::Fetch(_, _, SubscriberPriority(0), order, deadline))
+            if order == nested_order.unwrap_or(Descending) && deadline == Deadline::now() + timeout
+        ));
+
+        // This new fill inherits the updated priority and the track order,
+        // without carrying over the first fill's overrides or its deadline.
+        change(
+            &mut router,
+            &mut viewer,
+            reader,
+            2,
+            vec![
+                Param::SubscriberPriority(SubscriberPriority(8)),
+                Param::FillParameters(vec![]),
+            ],
+        )
+        .await;
+        assert!(matches!(next(&mut publisher),
+            Action::Start(_, Start::Fetch(_, _, SubscriberPriority(8), Descending, deadline))
+            if deadline == Deadline::now() + TIMEOUT
+        ));
+        router.receive(source, object(0, 1));
+        assert!(matches!(
+            next(&mut viewer),
+            Action::Live(_, Live::Object(_, SubscriberPriority(8), Descending, ..))
+        ));
+    }
+}
+
 #[tokio::test]
 async fn rendezvous_waits_for_confirmation_and_late_start_cannot_reopen_a_cancelled_request() {
     let mut router = router();

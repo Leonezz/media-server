@@ -16,12 +16,14 @@ fn cached_fetch_object(group: u64, object: u64) -> PackagedMoqObject {
 
 #[test]
 fn fetch_orders_groups_without_reversing_objects_within_a_group() {
-    let objects = [
+    let mut objects = [
         cached_fetch_object(0, 0),
         cached_fetch_object(0, 1),
         cached_fetch_object(1, 0),
         cached_fetch_object(1, 1),
     ];
+    objects[0].publisher_priority = PublisherPriority(80);
+    objects[2].publisher_priority = PublisherPriority(7);
     let end = Location {
         group: GroupId(1),
         object: ObjectId(1),
@@ -44,7 +46,7 @@ fn fetch_orders_groups_without_reversing_objects_within_a_group() {
             end,
         };
         let id = client
-            .send_fetch(track(), filter, Default::default(), requested, vec![])
+            .send_fetch(track(), filter, SubscriberPriority(9), requested, vec![])
             .unwrap();
         let sid = open(&mut client, &mut server, id);
         assert!(server.fulfill_fetch(
@@ -62,15 +64,30 @@ fn fetch_orders_groups_without_reversing_objects_within_a_group() {
                 fin: false,
             },
             MoqtTransportAction::OpenUniDataStream {
+                context:
+                    OutboundUniContext::Fetch {
+                        priority,
+                        fill: None,
+                        ..
+                    },
                 initial_bytes,
                 fin: true,
-                ..
             },
         ] = actions.as_slice()
         else {
             panic!("unexpected FETCH actions: {actions:?}")
         };
         assert_eq!(*stream_id, sid);
+        assert_eq!(priority.subscriber, SubscriberPriority(9));
+        assert_eq!(priority.order, requested);
+        assert_eq!(
+            priority.publisher,
+            if requested == GroupOrder::Ascending {
+                PublisherPriority(80)
+            } else {
+                PublisherPriority(7)
+            }
+        );
         client.handle_bi_stream_data(sid, bytes, false);
         assert!(matches!(client.poll().events.as_slice(),
             [MoqtSessionEvent::FetchAccepted { request_id, group_order, .. }]
@@ -209,22 +226,24 @@ fn fetch_data_and_request_fin_can_arrive_in_either_order() {
 #[test]
 fn initial_and_updated_fill_streams_use_distinct_request_ids() {
     let (mut client, mut server) = pair();
-    let fill = || {
-        MessageParameter::FillParameters(vec![MessageParameter::LocationFilter(
+    let fill = |priority: Option<SubscriberPriority>| {
+        let mut params = vec![MessageParameter::LocationFilter(
             LocationFilter::RelativeStart { groups: 1 },
-        )])
+        )];
+        params.extend(priority.map(MessageParameter::SubscriberPriority));
+        MessageParameter::FillParameters(params)
     };
     let subscription = client
         .send_subscribe(
             track(),
-            Default::default(),
+            SubscriberPriority(64),
             None,
             LocationFilter::NextObject,
-            vec![fill()],
+            vec![fill(None)],
         )
         .unwrap();
     let sid = open(&mut client, &mut server, subscription);
-    server
+    let alias = server
         .accept_subscribe(subscription, &track(), Some(Location::ZERO), vec![])
         .unwrap();
     let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
@@ -234,7 +253,13 @@ fn initial_and_updated_fill_streams_use_distinct_request_ids() {
     client.handle_bi_stream_data(sid, &bytes, fin);
     client.poll();
     let update = client
-        .send_request_update(subscription, vec![fill()])
+        .send_request_update(
+            subscription,
+            vec![
+                MessageParameter::SubscriberPriority(SubscriberPriority(43)),
+                fill(Some(SubscriberPriority(5))),
+            ],
+        )
         .unwrap()
         .unwrap();
     assert_ne!(update, subscription);
@@ -266,7 +291,12 @@ fn initial_and_updated_fill_streams_use_distinct_request_ids() {
         let actions = server.drain_actions();
         let [
             MoqtTransportAction::OpenUniDataStream {
-                context: OutboundUniContext::Fetch { request_id, .. },
+                context:
+                    OutboundUniContext::Fetch {
+                        request_id,
+                        priority,
+                        fill: Some(position),
+                    },
                 initial_bytes,
                 fin: true,
             },
@@ -275,6 +305,16 @@ fn initial_and_updated_fill_streams_use_distinct_request_ids() {
             panic!("unexpected fill actions {actions:?}")
         };
         assert_eq!(*request_id, id);
+        assert_eq!(position.track_alias, alias);
+        assert_eq!(position.group_id, GroupId(0));
+        assert_eq!(
+            priority.subscriber,
+            if id == update {
+                SubscriberPriority(5)
+            } else {
+                SubscriberPriority(64)
+            }
+        );
         assert_eq!(&initial_bytes[..2], &[0x05, id.0 as u8]);
         client.handle_uni_stream_data(data_stream(Side::Server, index as u64), initial_bytes, true);
         let events = client.drain_events();
@@ -287,6 +327,249 @@ fn initial_and_updated_fill_streams_use_distinct_request_ids() {
         );
     }
     assert!(server.peer_request_active(subscription));
+}
+
+fn descending_properties() -> Vec<RawKeyValuePair> {
+    vec![
+        RawKeyValuePair::even(
+            TrackPropertySummary::DEFAULT_PUBLISHER_GROUP_ORDER,
+            u8::from(GroupOrder::Descending).into(),
+        )
+        .unwrap(),
+    ]
+}
+
+// §11.4.1.1: the first group is absolute. The second group is 9 ± (3 + 1);
+// both directions yield valid coordinates, so a successful parse isn't enough.
+fn two_group_fill(id: RequestId) -> [u8; 11] {
+    assert!(id.0 < 128);
+    [0x05, id.0 as u8, 0x1c, 9, 0, 32, 0, 0x0c, 3, 0, 0]
+}
+
+fn pending_ordered_fill(
+    live: Option<GroupOrder>,
+    nested: Option<GroupOrder>,
+) -> (MoqtSessionEngine, RequestId, StreamId, Bytes) {
+    let (mut client, mut server) = pair();
+    let id = client
+        .send_subscribe(
+            track(),
+            Default::default(),
+            live,
+            LocationFilter::None,
+            vec![MessageParameter::FillParameters(
+                nested
+                    .into_iter()
+                    .map(MessageParameter::GroupOrder)
+                    .collect(),
+            )],
+        )
+        .unwrap();
+    let sid = open(&mut client, &mut server, id);
+    server
+        .accept_subscribe(
+            id,
+            &track(),
+            Some(Location {
+                group: GroupId(13),
+                object: ObjectId(0),
+            }),
+            descending_properties(),
+        )
+        .unwrap();
+    let Some(MoqtTransportAction::WriteStream { bytes, .. }) = server.drain_actions().pop() else {
+        panic!("missing SUBSCRIBE_OK")
+    };
+    (client, id, sid, bytes)
+}
+
+fn assert_fill_groups(client: &mut MoqtSessionEngine, id: RequestId, last: u64) {
+    let events = client.drain_events();
+    assert!(
+        matches!(events.as_slice(), [
+        MoqtSessionEvent::InboundFetchObject { record: FetchObjectRecord::Object { group_id: GroupId(9), .. }, .. },
+        MoqtSessionEvent::InboundFetchObject { record: FetchObjectRecord::Object { group_id, .. }, .. },
+        MoqtSessionEvent::FetchStreamFinished { request_id },
+    ] if *group_id == GroupId(last) && *request_id == id),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn initial_fill_and_updates_inherit_only_the_effective_live_order() {
+    use GroupOrder::{Ascending, Descending};
+    for (live, nested, first, later) in [
+        (None, None, 5, 5),
+        (Some(Ascending), None, 13, 13),
+        (None, Some(Ascending), 13, 5),
+        (Some(Ascending), Some(Descending), 5, 13),
+    ] {
+        let (mut client, id, sid, ok) = pending_ordered_fill(live, nested);
+        let explicit = live.is_some() || nested.is_some();
+        if explicit {
+            client.handle_uni_stream_data(data_stream(Side::Server, 0), &two_group_fill(id), true);
+            assert_fill_groups(&mut client, id, first);
+        }
+        client.handle_bi_stream_data(sid, &ok, false);
+        assert!(matches!(
+            client.drain_events().as_slice(),
+            [MoqtSessionEvent::ServerSubscribeAccepted { .. }]
+        ));
+        if !explicit {
+            client.handle_uni_stream_data(data_stream(Side::Server, 0), &two_group_fill(id), true);
+            assert_fill_groups(&mut client, id, first);
+        }
+        let update = client
+            .send_request_update(id, vec![MessageParameter::FillParameters(vec![])])
+            .unwrap()
+            .unwrap();
+        client.handle_uni_stream_data(data_stream(Side::Server, 1), &two_group_fill(update), true);
+        assert_fill_groups(&mut client, update, later);
+    }
+}
+
+#[test]
+fn early_fill_preserves_read_times_and_the_first_terminal_signal_until_subscribe_ok() {
+    for reset in [false, true] {
+        let (mut client, id, sid, ok) = pending_ordered_fill(None, None);
+        client.cfg.object_mode = ObjectMode::Opaque;
+        let wire = two_group_fill(id);
+        let stream = data_stream(Side::Server, 0);
+        let first = client.now;
+        let second = first + Duration::from_millis(5);
+        client.handle_uni_stream_data(stream, &wire[..4], false);
+        client.set_now(second);
+        client.handle_uni_stream_data(stream, &wire[4..], !reset);
+        if reset {
+            // A RESET commits complete records only, even before the reply.
+            client.handle_uni_stream_data(stream, &[0x0c], false);
+        }
+        client.handle_stream_reset(stream, StreamResetErrorCode::InternalError);
+        assert!(client.drain_events().is_empty());
+        client.set_now(second + Duration::from_secs(1));
+        client.handle_bi_stream_data(sid, &ok, false);
+        let mut events = client.drain_events();
+        let end = if reset {
+            MoqtSessionEvent::FillAborted {
+                request_id: id,
+                subscription: id,
+            }
+        } else {
+            MoqtSessionEvent::FetchStreamFinished { request_id: id }
+        };
+        assert_eq!(events.pop(), Some(end));
+        assert!(
+            matches!(events.as_slice(), [
+            MoqtSessionEvent::ServerSubscribeAccepted { .. },
+            MoqtSessionEvent::Object { event: ObjectEvent::Fetched { record: FetchObjectRecord::Object { group_id: GroupId(9), .. }, received_at: a, .. }, .. },
+            MoqtSessionEvent::Object { event: ObjectEvent::Fetched { record: FetchObjectRecord::Object { group_id: GroupId(5), .. }, received_at: b, .. }, .. },
+        ] if (*a, *b) == (first, second)),
+            "{events:?}"
+        );
+        assert!(client.inbound_uni.is_empty() && client.inbound_fetches.is_empty());
+    }
+}
+
+#[test]
+fn a_header_only_fill_reports_fin_or_reset_before_subscribe_ok() {
+    for reset in [false, true] {
+        let (mut client, id, sid, ok) = pending_ordered_fill(None, None);
+        let stream = data_stream(Side::Server, 0);
+        client.handle_uni_stream_data(stream, &two_group_fill(id)[..2], false);
+        assert!(client.drain_events().is_empty());
+        let expected = if reset {
+            client.handle_stream_reset(stream, StreamResetErrorCode::InternalError);
+            MoqtSessionEvent::FillAborted {
+                request_id: id,
+                subscription: id,
+            }
+        } else {
+            client.handle_uni_stream_data(stream, &[], true);
+            MoqtSessionEvent::FetchStreamFinished { request_id: id }
+        };
+        assert_eq!(client.drain_events(), [expected]);
+        assert!(client.inbound_uni.is_empty() && client.inbound_fetches.is_empty());
+        client.handle_bi_stream_data(sid, &ok, false);
+        assert!(matches!(
+            client.drain_events().as_slice(),
+            [MoqtSessionEvent::ServerSubscribeAccepted { .. }]
+        ));
+    }
+}
+
+#[test]
+fn publish_supplies_the_fill_order_without_waiting_for_another_response() {
+    let (mut tx, mut rx) = pair();
+    let (id, _) = tx
+        .send_publish(
+            track(),
+            vec![
+                MessageParameter::LargestObject(Location {
+                    group: GroupId(9),
+                    object: ObjectId(0),
+                }),
+                MessageParameter::FillParameters(vec![]),
+            ],
+            descending_properties(),
+        )
+        .unwrap();
+    open(&mut tx, &mut rx, id);
+    rx.handle_uni_stream_data(data_stream(Side::Client, 0), &two_group_fill(id), true);
+    assert_fill_groups(&mut rx, id, 5);
+}
+
+#[test]
+fn cancelling_an_early_fill_releases_its_buffer_and_never_replays_it() {
+    for ended in [false, true] {
+        let (mut client, id, sid, ok) = pending_ordered_fill(None, None);
+        let stream = data_stream(Side::Server, 0);
+        client.handle_uni_stream_data(stream, &two_group_fill(id), ended);
+        assert!(client.cancel_fill(id));
+        assert!(client.inbound_fetches.is_empty() && client.inbound_uni.is_empty());
+        let actions = client.drain_actions();
+        if ended {
+            assert!(actions.is_empty());
+        } else {
+            assert!(matches!(actions.as_slice(), [
+                MoqtTransportAction::StopSending { stream_id, code: StreamResetErrorCode::Cancelled }
+            ] if *stream_id == stream));
+            client.handle_uni_stream_data(stream, &[], true);
+        }
+        client.handle_bi_stream_data(sid, &ok, false);
+        assert!(matches!(
+            client.drain_events().as_slice(),
+            [MoqtSessionEvent::ServerSubscribeAccepted { .. }]
+        ));
+        assert!(client.ignored_inbound_uni.is_empty());
+    }
+}
+
+#[test]
+fn deferred_fills_share_the_unresolved_stream_budget_with_subgroups() {
+    let (mut client, id, _, _) = pending_ordered_fill(None, None);
+    client.handle_uni_stream_data(data_stream(Side::Server, 0), &two_group_fill(id), true);
+    let subgroup = encode_subgroup_wire(TrackAlias(99), 8);
+    for index in 1..=MAX_UNRESOLVED_ALIAS_STREAMS {
+        assert!(!client.is_closed());
+        client.handle_uni_stream_data(data_stream(Side::Server, index as u64), &subgroup, true);
+    }
+    assert!(client.is_closed());
+    assert!(client.inbound_uni.is_empty() && client.inbound_fetches.is_empty());
+
+    let (mut client, id, _, _) = pending_ordered_fill(None, None);
+    let stream = data_stream(Side::Server, 0);
+    let mut bytes = two_group_fill(id).to_vec();
+    bytes.resize(2 + MAX_UNRESOLVED_ALIAS_STREAM_BYTES, 0);
+    client.handle_uni_stream_data(stream, &bytes, false);
+    assert!(!client.is_closed());
+    client.handle_uni_stream_data(stream, &[0], false);
+    assert!(matches!(
+        client.drain_actions().as_slice(),
+        [MoqtTransportAction::CloseSession {
+            code: SessionErrorCode::ProtocolViolation,
+            ..
+        }]
+    ));
 }
 
 #[test]

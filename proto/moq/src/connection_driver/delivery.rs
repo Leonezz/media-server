@@ -8,11 +8,12 @@ use crate::underlay_engine::MoqEndpointRole;
 use moq_formats::{primitives::RequestId, transport::error_codes::StreamResetErrorCode};
 use moq_quinn_proto::StreamId;
 
-use super::{OutboundUniContext, subgroups::SubgroupWrites};
+use super::{OutboundUniContext, priority::StreamSchedule, subgroups::SubgroupWrites};
 
 #[derive(Default)]
 pub(super) struct DeliveryWrites {
     control: Option<StreamId>,
+    schedule: StreamSchedule,
     // Only subgroup bytes can extend the publication's idle budget.
     pub(super) subgroups: SubgroupWrites,
     fetches: HashMap<StreamId, RequestId>,
@@ -22,7 +23,11 @@ pub(super) struct DeliveryWrites {
 }
 
 impl DeliveryWrites {
-    pub(super) fn open(&mut self, id: StreamId, context: &OutboundUniContext) {
+    pub(super) fn open(
+        &mut self,
+        id: StreamId,
+        context: &OutboundUniContext,
+    ) -> (i32, Vec<(StreamId, i32)>) {
         match context {
             OutboundUniContext::Control => self.control = Some(id),
             OutboundUniContext::Subgroup { key, .. } => self.subgroups.open(id, *key),
@@ -30,6 +35,7 @@ impl DeliveryWrites {
                 self.fetches.insert(id, *request_id);
             }
         }
+        self.schedule.open(id, context)
     }
 
     /// Wait for terminal replies such as PUBLISH_DONE or a FETCH request's
@@ -62,6 +68,7 @@ impl DeliveryWrites {
         if !self.awaiting_ack.remove(&id) {
             return None;
         }
+        self.schedule.retire(id);
         self.terminal_replies.remove(&id);
         self.control.take_if(|control| *control == id);
         self.subgroups.finished(id);
@@ -87,6 +94,7 @@ impl DeliveryWrites {
         stopped: Option<StreamResetErrorCode>,
     ) -> Interrupted {
         let fin_sent = self.awaiting_ack.remove(&id);
+        self.schedule.retire(id);
         self.terminal_replies.remove(&id);
         let fetch = self.fetches.remove(&id);
         let control = self.control.take_if(|control| *control == id).is_some();
@@ -128,7 +136,8 @@ mod tests {
     fn fetch(id: u64) -> OutboundUniContext {
         OutboundUniContext::Fetch {
             request_id: RequestId(id),
-            priority: 1,
+            priority: Default::default(),
+            fill: None,
         }
     }
 
@@ -163,7 +172,7 @@ mod tests {
             &OutboundUniContext::Subgroup {
                 key,
                 source: crate::moqt_engine::SubgroupSource::Media(MoqStandardTrackKind::Video),
-                priority: 1,
+                priority: Default::default(),
             },
         );
         writes.open(uni(2), &fetch(8));

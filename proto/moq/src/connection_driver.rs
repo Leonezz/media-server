@@ -19,6 +19,7 @@ use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame};
 use crate::errors::{MoqProtoError, MoqProtoResult, QuicExtension};
 
 mod delivery;
+mod priority;
 mod reliable;
 mod subgroups;
 mod writes;
@@ -1076,6 +1077,19 @@ impl QuicMoqConnectionDriver {
                         // associated write handles ClosedStream and retires its buffer.
                         let _ = self.conn.send_stream(stream_id).set_priority(priority);
                     }
+                    MoqtTransportAction::SetPendingSubgroupPriority {
+                        track_alias,
+                        subscriber,
+                    } => {
+                        for pending in &mut self.pending_uni_opens {
+                            if let OutboundUniContext::Subgroup { key, priority, .. } =
+                                &mut pending.context
+                                && key.track_alias == track_alias
+                            {
+                                priority.subscriber = subscriber;
+                            }
+                        }
+                    }
                     MoqtTransportAction::ResetStream { stream_id, code } => {
                         self.reset_outbound(now, stream_id, code);
                     }
@@ -1271,7 +1285,8 @@ mod tests {
         PendingUniOpen {
             context: OutboundUniContext::Fetch {
                 request_id: RequestId(id),
-                priority: 1,
+                priority: Default::default(),
+                fill: None,
             },
             initial_bytes: Bytes::from_static(b"fetch"),
             fin: true,
