@@ -20,6 +20,8 @@ const SCALED: &[u8] = include_bytes!("../data/avm-mlayer-scaled.obu");
 const SCALED_WARP: &[u8] = include_bytes!("../data/avm-mlayer-mismatch.obu");
 const SCALED_EDGE: &[u8] = include_bytes!("../data/avm-mlayer-edge.obu");
 const SCALED_WIDE: &[u8] = include_bytes!("../data/avm-mlayer-wide.obu");
+const MONO_EDGE: &[u8] = include_bytes!("../data/avm-mono-edge.obu");
+const MONO_LAYERS: &[u8] = include_bytes!("../data/avm-mlayer-mono-edge.obu");
 const FOUR: &str = "a549bf871390547c90e7cc2430c8d4d043f1e3ebb1c5e29ed5cf6ef43db6d8f3";
 const FIVE: &str = "2c6e9c6c0956bd1f402365cb4c144f668323bbac6f4dd7aca8e0696a2973ae3b";
 const SCALED_HASH: &str = "57ccb16fd72bd35e260f7ac93a29c80c2eb3746632bf7a4db4abc966253ce0ca";
@@ -552,6 +554,36 @@ fn scaled_redisplay_checks_the_actual_producer_even_at_full_output_size() {
 }
 
 #[test]
+fn monochrome_edge_partitions_keep_the_extended_split_symbol() {
+    // AVM 1.0.0 avmenc --monochrome 28x24, then scalable_encoder with
+    // a 26x34 base and a 52x68 enhancement. A 32x16 block at the bottom
+    // edge keeps its horizontal extended split even without a UV child.
+    for (data, layers, count, digest) in [
+        (
+            MONO_EDGE,
+            1,
+            3,
+            "1476deb8cc2e9ac641a49709609277e5e9f6fd3cddc1b90491e0c7e8088ebd7f",
+        ),
+        (
+            MONO_LAYERS,
+            2,
+            4,
+            "908c7d053b82155a3bf00dee2ed0b5a228e39f8140d81fa2d96ad46a70da111f",
+        ),
+    ] {
+        let stream = units(data);
+        assert_eq!(stream.len(), count);
+        assert!(stream.iter().all(|unit| unit.frames().len() == layers));
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (shown, pixels) = rendered(&stream, mode);
+            assert_eq!(shown.len(), count * layers);
+            assert_eq!(format!("{:x}", Sha256::digest(pixels)), digest);
+        }
+    }
+}
+
+#[test]
 fn scaled_warp_uses_the_reference_grid_and_preserves_following_predictions() {
     // AVM 1.0.0 scalable_encoder, two M layers with 2:1 scaling.
     // The 28x28 reference occupies a 32x32 MI grid. The following
@@ -645,6 +677,8 @@ fn every_embedded_layer_matches_the_independent_decoder() {
         SCALED_WARP.to_vec(),
         SCALED_EDGE.to_vec(),
         SCALED_WIDE.to_vec(),
+        MONO_EDGE.to_vec(),
+        MONO_LAYERS.to_vec(),
         three_keys(),
         explicit_slot(),
         dependencies(),
