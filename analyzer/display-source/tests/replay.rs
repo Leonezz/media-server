@@ -359,6 +359,9 @@ fn av1_cold_seek_inserts_only_sequence_obus_in_their_temporal_unit() {
                     depth: profile.depth(),
                 }
             );
+            let whole = request.plan(None, &mut || false).unwrap();
+            assert_eq!(whole.samples[0].bytes.as_ref(), sample);
+            assert_eq!(whole.samples[1].bytes.as_ref(), p[1]);
             let (layout, frames) = request.framed_batch_420(0, &mut || false).unwrap();
             assert_eq!(layout.profile, profile);
             assert_eq!(layout.size, size.map(u32::from));
@@ -382,6 +385,70 @@ fn av1_never_submits_unindexed_actions_from_the_configuration() {
         assert!(request.plan(None, &mut || false).is_none());
         assert!(request.framed_batch_420(0, &mut || false).is_none());
     }
+}
+
+#[test]
+fn av1_rejects_mixed_sequence_records_before_any_backend_submission() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let key = p[0];
+    let sequence = &key[2..14];
+    let init = [&[0x81, 0, 0x0c, 0][..], sequence].concat();
+    let different = ivf_frames(include_bytes!("../../decode/tests/av1-10.ivf"));
+    let other = &different[0][2..14];
+    let trailing = [key, other].concat();
+    let leading = [&key[..2], other, &key[2..]].concat();
+    for sample in [trailing, leading] {
+        let s = webm(b"V_AV1", [66, 50], &init, &[&sample]);
+        let id = s.frames.last().unwrap().id;
+        let request = Request::new(&s, id).unwrap();
+        assert!(request.plan(None, &mut || false).is_none());
+        assert!(request.framed_batch_420(0, &mut || false).is_none());
+    }
+    for (tail, accept) in [(other, false), (sequence, true)] {
+        let delta = [p[1], tail].concat();
+        let s = webm(b"V_AV1", [66, 50], &init, &[key, &delta]);
+        let id = s.frames.last().unwrap().id;
+        let request = Request::new(&s, id).unwrap();
+        let key = Request::new(&s, request.anchor()).unwrap();
+        let cursor = key.plan(None, &mut || false).unwrap().position;
+        for from in [None, Some(cursor)] {
+            assert_eq!(request.plan(from, &mut || false).is_some(), accept);
+        }
+        assert_eq!(request.framed_batch_420(0, &mut || false).is_some(), accept);
+        let batch = key.batch(1, &mut || false).unwrap();
+        assert_eq!(batch.len(), if accept { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn av1_a_sequence_change_starts_cold_and_cannot_reuse_a_stale_prefix() {
+    let p = ivf_frames(include_bytes!("../../decode/tests/av1.ivf"));
+    let key = p[0];
+    let init = [&[0x81, 0, 0x0c, 0][..], &key[2..14]].concat();
+    // FFmpeg trace_headers: bit 88 of this sequence OBU is color_range.
+    // The fixed av1C fields, maximum dimensions and subsampling stay equal.
+    let mut next = key.to_vec();
+    assert_eq!(next[13], 4);
+    next[13] ^= 0x80;
+    let s = webm(b"V_AV1", [66, 50], &init, &[key, &next, &next[14..]]);
+    let ids: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::VideoKey)
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let first = Request::new(&s, ids[0]).unwrap();
+    let second = Request::new(&s, ids[1]).unwrap();
+    let stripped = Request::new(&s, ids[2]).unwrap();
+    assert_eq!(first.required_output(), second.required_output());
+    assert_ne!(first.key(), second.key());
+    let warm = first.plan(None, &mut || false).unwrap().position;
+    let fresh = second.plan(Some(warm), &mut || false).unwrap();
+    assert!(!fresh.resume);
+    assert_eq!(fresh.samples.len(), 1);
+    assert!(stripped.plan(None, &mut || false).is_none());
+    assert!(stripped.framed_batch_420(0, &mut || false).is_none());
 }
 
 #[test]
@@ -518,7 +585,16 @@ fn av1_split_frame_backend_declines_grain_and_high_profile_without_losing_the_gr
             }
         );
         assert!(request.plan(None, &mut || false).is_some());
-        assert!(request.framed_batch_420(0, &mut || false).is_none());
+        let mut visits = 0;
+        assert!(
+            request
+                .framed_batch_420(7, &mut || {
+                    visits += 1;
+                    false
+                })
+                .is_none()
+        );
+        assert_eq!(visits, 0, "decline before walking the sample range");
     }
 }
 

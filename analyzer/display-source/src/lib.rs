@@ -82,6 +82,12 @@ impl SamplePlan<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Submission {
+    WholeSamples,
+    FrameUnits,
+}
+
 #[derive(Clone, Copy)]
 /// A backend may reuse this position after it has submitted the full replay.
 pub struct Position {
@@ -265,12 +271,14 @@ impl<'a> Request<'a> {
         following: usize,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Vec<Sample>> {
-        let (samples, _) = self.batch_with_sequence(following, cancelled)?;
+        let (samples, _) =
+            self.batch_with_sequence(Submission::WholeSamples, following, cancelled)?;
         Some(samples)
     }
 
     fn batch_with_sequence(
         &self,
+        submission: Submission,
         following: usize,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<(Vec<Sample>, framed::SequenceStart)> {
@@ -281,7 +289,7 @@ impl<'a> Request<'a> {
             remaining_records,
             mut remaining_bytes,
             ..
-        } = self.plan(None, cancelled)?;
+        } = self.plan_with_budget(None, submission, MAX_REPLAY_BYTES, cancelled)?;
         let ids = self.session.track_frames(self.key.track);
         let next = ids.partition_point(|&id| id <= self.target);
         // A skipped leading picture consumed a record but no input bytes.
@@ -301,7 +309,8 @@ impl<'a> Request<'a> {
             if request.key != self.key || request.anchor != self.anchor {
                 break;
             }
-            let Some(replay) = request.plan_with_budget(Some(position), remaining_bytes, cancelled)
+            let Some(replay) =
+                request.plan_with_budget(Some(position), submission, remaining_bytes, cancelled)
             else {
                 break;
             };
@@ -322,7 +331,12 @@ impl<'a> Request<'a> {
         current: Option<Position>,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Replay> {
-        self.plan_with_budget(current, MAX_REPLAY_BYTES, cancelled)
+        self.plan_with_budget(
+            current,
+            Submission::WholeSamples,
+            MAX_REPLAY_BYTES,
+            cancelled,
+        )
     }
 
     /// Every physical record keeps its own byte charge, clock and source.
@@ -366,6 +380,7 @@ impl<'a> Request<'a> {
     fn plan_with_budget(
         &self,
         current: Option<Position>,
+        submission: Submission,
         mut remaining: usize,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<Replay> {
@@ -397,7 +412,9 @@ impl<'a> Request<'a> {
             return None;
         }
         let sequence = match (self.key.initialization, resume) {
-            (Initialization::Av1(config), None) => self.av1_start(config)?,
+            (Initialization::Av1(config), None) => {
+                self.av1_start(config, submission, &mut remaining)?
+            }
             _ => framed::SequenceStart::Original,
         };
         let mut samples = Vec::with_capacity(count);

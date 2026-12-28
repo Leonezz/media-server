@@ -19,7 +19,7 @@ use codec_vp9::{
 };
 
 use super::{
-    Description, Initialization, MAX_REPLAY_BYTES, MAX_SAMPLE, Request, RequiredOutput, Sample,
+    Description, Initialization, MAX_SAMPLE, Request, RequiredOutput, Sample, Submission,
     description::MAX_ENTRY, valid_size,
 };
 
@@ -67,11 +67,19 @@ pub(super) enum SequenceStart {
 }
 
 impl SequenceStart {
-    fn extra_bytes(&self) -> usize {
-        match self {
-            Self::Original => 0,
-            Self::Insert { obus, .. } => obus.len(),
+    // Charge the prefix exactly once, against both the first emitted
+    // frame unit and the replay, before joining any cross-chunk input.
+    fn prepare(
+        offset: usize,
+        obus: Bytes,
+        first_len: usize,
+        remaining: &mut usize,
+    ) -> Option<Self> {
+        if offset > first_len || obus.len().checked_add(first_len)? > MAX_SAMPLE {
+            return None;
         }
+        *remaining = remaining.checked_sub(obus.len())?;
+        Some(Self::Insert { offset, obus })
     }
 
     fn insert(self, sample: &mut Bytes) -> Option<()> {
@@ -142,7 +150,12 @@ impl Request<'_> {
         Framed420::vp9(&config, &header)
     }
 
-    pub(super) fn av1_start(&self, config: ConfigurationId) -> Option<SequenceStart> {
+    pub(super) fn av1_start(
+        &self,
+        config: ConfigurationId,
+        submission: Submission,
+        remaining: &mut usize,
+    ) -> Option<SequenceStart> {
         let sequence = av1::sequence(self.session, config)?;
         let record = Av1CodecConfigurationRecord::decode_checked(self.codec_record()?).ok()?;
         record.validate_sequence(sequence).ok()?;
@@ -150,7 +163,7 @@ impl Request<'_> {
         // sequence/metadata subset. Never inject unindexed frame actions
         // or temporal boundaries into the device's first frame unit.
         let mut supported = true;
-        let config = Av1ObuStream::visit(record.config_obus.clone(), |_, obu| {
+        let obus = Av1ObuStream::visit(record.config_obus.clone(), |_, obu| {
             supported &= matches!(
                 obu.header.obu_type,
                 Av1ObuType::SequenceHeader | Av1ObuType::Metadata
@@ -163,7 +176,8 @@ impl Request<'_> {
         // An in-band header must precede the first picture. When only
         // av1C supplies it, keep a leading temporal delimiter first.
         let key = self.session.frame(self.anchor)?;
-        let picture = self.frame_actions(self.anchor).next()?;
+        let mut actions = self.frame_actions(self.anchor);
+        let picture = actions.next()?;
         let first = self.session.sub_unit(*picture.units.first()?)?;
         let mut offset = 0;
         for &id in &key.sub_units {
@@ -179,6 +193,13 @@ impl Request<'_> {
                 continue;
             };
             if code == Av1ObuType::SequenceHeader.as_u8() {
+                // A leading repeat of the *previous* sequence may have
+                // produced no Configure action. The active replacement
+                // must still be the first sequence header in this sample.
+                let active = self.session.presentation().configuration(config)?;
+                if active.record == self.anchor && active.units.first() != Some(&id) {
+                    return None;
+                }
                 return Some(SequenceStart::Original);
             }
             if code == Av1ObuType::TemporalDelimiter.as_u8() {
@@ -187,13 +208,19 @@ impl Request<'_> {
         }
         // Reusing a stale sequence after an in-band change is unsafe,
         // even when the fixed av1C profile and level still match.
-        if config.info.sequence_header.as_ref()? != sequence {
+        if obus.info.sequence_header.as_ref()? != sequence {
             return None;
         }
-        Some(SequenceStart::Insert {
-            offset,
-            obus: record.config_obus,
-        })
+        if submission == Submission::WholeSamples {
+            return Some(SequenceStart::Original);
+        }
+        let first_len = if actions.next().is_some() {
+            let last = self.session.sub_unit(*picture.units.last()?)?;
+            last.byte_range.end.checked_sub(key.payload_range.start)?
+        } else {
+            key.payload_range.len()
+        };
+        SequenceStart::prepare(offset, record.config_obus, first_len, remaining)
     }
 
     fn av1_layout(&self, config: ConfigurationId) -> Option<Framed420> {
@@ -236,7 +263,20 @@ impl Request<'_> {
         let RequiredOutput::CodedYuv { size, .. } = self.required_output() else {
             return None;
         };
-        let mut actions = self.frame_actions(id).peekable();
+        // At most one effective sequence change, before the first
+        // picture of the anchor. Other Configure actions cannot be
+        // passed through, even after the last visible picture.
+        let mut actions = self
+            .session
+            .presentation()
+            .actions_for_record(id)
+            .peekable();
+        if let ActionKind::Configure(next) = actions.peek()?.kind {
+            if id != self.anchor || next != config {
+                return None;
+            }
+            actions.next();
+        }
         actions.peek()?;
         let mut displayed = false;
         for action in actions {
@@ -333,65 +373,70 @@ impl Request<'_> {
         following: usize,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<(Framed420, Vec<FrameSample>)> {
-        if !matches!(&self.key.format, b"vp08" | b"vp09" | b"av01") {
-            return None;
-        }
-        let (samples, sequence) = self.batch_with_sequence(following, cancelled)?;
-        let first = samples.first()?;
-        let configuration = self.frame_actions(first.id).next()?.configuration;
-        let layout = match &self.key.format {
+        // Reject layouts known to be unsupported before reading the GOP.
+        // VP9 additionally needs the restart header from the first sample.
+        let prepared = match &self.key.format {
             b"vp08" => {
                 let Description::Bare { width, height } = self.description else {
                     return None;
                 };
-                Framed420 {
+                Some(Framed420 {
                     profile: FrameProfile::Vp8,
                     size: [width as u32, height as u32],
-                }
+                })
             }
-            b"vp09" => self.vp9_layout(first)?,
-            b"av01" => self.av1_layout(configuration?)?,
+            b"vp09" => None,
+            b"av01" => {
+                let Initialization::Av1(config) = self.key.initialization else {
+                    return None;
+                };
+                Some(self.av1_layout(config)?)
+            }
             _ => return None,
+        };
+        let (samples, sequence) =
+            self.batch_with_sequence(Submission::FrameUnits, following, cancelled)?;
+        let first = samples.first()?;
+        let configuration = self.frame_actions(first.id).next()?.configuration;
+        let layout = match prepared {
+            Some(layout) => layout,
+            None => self.vp9_layout(first)?,
         };
         let [w, h] = layout.size;
         if !valid_size(w.try_into().ok()?, h.try_into().ok()?) {
             return None;
         }
-        let mut remaining = MAX_REPLAY_BYTES.checked_sub(sequence.extra_bytes())?;
         let mut frames = Vec::with_capacity(samples.len());
         'records: for sample in samples {
             let id = sample.id;
             let checkpoint = frames.len();
-            if let Some(left) = remaining.checked_sub(sample.bytes.len()) {
-                remaining = left;
-                let mut actions = self.frame_actions(id).peekable();
-                let mut offset = 0;
-                let mut displayed = false;
-                while let Some(action) = actions.next() {
-                    if cancelled() {
-                        return None;
-                    }
-                    let last = actions.peek().is_none();
-                    if frames.len() >= MAX_ANALYSIS_RECORDS
-                        || action.configuration != configuration
-                        || (action.display.is_some() && displayed)
-                        || self.replay_picture(action).is_none()
-                    {
-                        break;
-                    }
-                    let Some(end) = self.frame_end(layout, &sample, action, offset, last) else {
-                        break;
-                    };
-                    displayed |= action.display.is_some();
-                    let bytes = sample.bytes.slice(offset..end);
-                    frames.push(FrameSample {
-                        sample: Sample { bytes, ..sample },
-                        display: action.display,
-                    });
-                    offset = end;
-                    if last && (displayed || id < self.target) {
-                        continue 'records;
-                    }
+            let mut actions = self.frame_actions(id).peekable();
+            let mut offset = 0;
+            let mut displayed = false;
+            while let Some(action) = actions.next() {
+                if cancelled() {
+                    return None;
+                }
+                let last = actions.peek().is_none();
+                if frames.len() >= MAX_ANALYSIS_RECORDS
+                    || action.configuration != configuration
+                    || (action.display.is_some() && displayed)
+                    || self.replay_picture(action).is_none()
+                {
+                    break;
+                }
+                let Some(end) = self.frame_end(layout, &sample, action, offset, last) else {
+                    break;
+                };
+                displayed |= action.display.is_some();
+                let bytes = sample.bytes.slice(offset..end);
+                frames.push(FrameSample {
+                    sample: Sample { bytes, ..sample },
+                    display: action.display,
+                });
+                offset = end;
+                if last && (displayed || id < self.target) {
+                    continue 'records;
                 }
             }
             // Commit a complete record or none of it, even if it began
@@ -457,6 +502,24 @@ mod tests {
     use super::*;
     use analyzer_inputs::Inputs;
     use codec_vp9::{config::vpcc_from_vp9_intra_info, header::Vp9FrameHeaderKind};
+
+    #[test]
+    fn av1_prefix_is_reserved_before_reading_and_never_partially_charged() {
+        use crate::MAX_REPLAY_BYTES;
+        let obus = Bytes::from_static(&[0x0a, 1, 0x80]);
+        let mut left = MAX_REPLAY_BYTES;
+        for (offset, len) in [(0, MAX_SAMPLE), (0, usize::MAX), (12, 11)] {
+            assert!(SequenceStart::prepare(offset, obus.clone(), len, &mut left).is_none());
+            assert_eq!(left, MAX_REPLAY_BYTES);
+        }
+        let mut small = obus.len() - 1;
+        assert!(SequenceStart::prepare(0, obus.clone(), 1, &mut small).is_none());
+        assert_eq!(small, obus.len() - 1);
+        assert!(
+            SequenceStart::prepare(2, obus.clone(), MAX_SAMPLE - obus.len(), &mut left).is_some()
+        );
+        assert_eq!(left, MAX_REPLAY_BYTES - obus.len());
+    }
 
     #[test]
     fn vp9_profile_two_requires_a_stable_depth_from_configuration_through_hidden_updates() {
