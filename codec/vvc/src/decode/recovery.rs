@@ -101,13 +101,13 @@ impl<'a> Rows<'a, '_> {
         }
     }
 
-    pub(super) fn finish(&mut self) -> Result<(u64, &SaoPicture)> {
+    pub(super) fn finish(&mut self, walker: &mut CtuWalker<'_, '_>) -> Result<(u64, &SaoPicture)> {
         match &mut self.syntax {
             RowReader::Walker(reader) => {
                 reader.finish_slice().map_err(backend)?;
                 Ok((reader.arith_bits_consumed(), reader.sao_picture()))
             }
-            RowReader::Subsets(reader) => reader.finish(),
+            RowReader::Subsets(reader) => reader.finish(walker),
         }
     }
 
@@ -403,8 +403,12 @@ impl Recovery {
             let [l0, l1] = &batch.references[i].lists;
             let col = au.slices()[i].collocated_reference(au.picture_header());
             let weights = prediction_weights(&pps, &ph, sh)?;
+            let alf = alf_syntax(sps.sps_chroma_format_idc, sh, &filters);
             for walker in std::iter::once(&mut walker).chain(syntax.iter_mut()) {
-                configure_slice(walker, &pps, &ph, sh, &filters)?;
+                configure_slice(walker, &pps, &ph, sh);
+                if !subsets && let Some(cfg) = alf {
+                    walker.set_alf_decode(cfg);
+                }
                 walker.set_explicit_wp(weights.clone());
                 walker.set_ref_pic_list_l0(self.list(l0, inter_layer, &surface, &adjusted)?);
                 walker.set_ref_pic_list_l1(self.list(l1, inter_layer, &surface, &adjusted)?);
@@ -422,6 +426,7 @@ impl Recovery {
                         &walker,
                         layout,
                         tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,
+                        alf,
                     )?)),
                 };
                 Some(Rows {
@@ -905,8 +910,7 @@ fn configure_slice(
     pps: &PicParameterSet,
     ph: &PictureHeader,
     sh: &StatefulSliceHeader,
-    filters: &AlfApsBinding<'_>,
-) -> Result<()> {
+) {
     let intra = sh.sh_slice_type == SliceType::I;
     if pps.pps_cu_qp_delta_enabled_flag {
         walker.set_cu_qp_delta_subdiv(if intra {
@@ -922,29 +926,34 @@ fn configure_slice(
             ph.ph_cu_chroma_qp_offset_subdiv_inter_slice
         });
     }
-    if sh.sh_alf_enabled_flag {
-        walker.set_alf_decode(AlfSyntaxConfig {
-            alf_enabled: true,
-            cb_enabled: sh.sh_alf_cb_enabled_flag,
-            cr_enabled: sh.sh_alf_cr_enabled_flag,
-            cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
-            cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
-            sh_num_alf_aps_ids_luma: sh.sh_num_alf_aps_ids_luma,
-            alf_chroma_num_alt_filters_minus1: filters
-                .chroma_aps
-                .map_or(0, |a| a.alf_chroma_num_alt_filters_minus1 as u8),
-            alf_cc_cb_filters_signalled_minus1: filters
-                .cc_cb_aps
-                .map_or(0, |a| a.cc_cb_coeff.len().saturating_sub(1) as u8),
-            alf_cc_cr_filters_signalled_minus1: filters
-                .cc_cr_aps
-                .map_or(0, |a| a.cc_cr_coeff.len().saturating_sub(1) as u8),
-            chroma_format_idc: u32::from(walker.sps().sps_chroma_format_idc),
-            slice_type: sh.sh_slice_type,
-            sh_cabac_init_flag: sh.sh_cabac_init_flag,
-        });
-    }
-    Ok(())
+}
+
+// Both CABAC readers use the APS counts bound for the actual filter pass.
+fn alf_syntax(
+    chroma_format_idc: u8,
+    sh: &StatefulSliceHeader,
+    filters: &AlfApsBinding<'_>,
+) -> Option<AlfSyntaxConfig> {
+    sh.sh_alf_enabled_flag.then(|| AlfSyntaxConfig {
+        alf_enabled: true,
+        cb_enabled: sh.sh_alf_cb_enabled_flag,
+        cr_enabled: sh.sh_alf_cr_enabled_flag,
+        cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
+        cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
+        sh_num_alf_aps_ids_luma: sh.sh_num_alf_aps_ids_luma,
+        alf_chroma_num_alt_filters_minus1: filters
+            .chroma_aps
+            .map_or(0, |a| a.alf_chroma_num_alt_filters_minus1 as u8),
+        alf_cc_cb_filters_signalled_minus1: filters
+            .cc_cb_aps
+            .map_or(0, |a| a.cc_cb_coeff.len().saturating_sub(1) as u8),
+        alf_cc_cr_filters_signalled_minus1: filters
+            .cc_cr_aps
+            .map_or(0, |a| a.cc_cr_coeff.len().saturating_sub(1) as u8),
+        chroma_format_idc: u32::from(chroma_format_idc),
+        slice_type: sh.sh_slice_type,
+        sh_cabac_init_flag: sh.sh_cabac_init_flag,
+    })
 }
 
 #[test]

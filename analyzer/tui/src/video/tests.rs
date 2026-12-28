@@ -221,7 +221,15 @@ fn av2_sibling_displays_and_vvc_coding_units_do_not_offer_sample_replay() {
         );
         assert!(!detail.contains("needs replay"), "{detail}");
         if record == 5 {
-            assert!(detail.contains("vvc.coding_units"), "{detail}");
+            assert!(
+                detail.contains("CTU #0 · Intra · QP 36 · slice QP 36"),
+                "{detail}"
+            );
+            assert!(
+                detail.contains("CU 16×16 at (0,0) · QT 2 · MTT 2"),
+                "{detail}"
+            );
+            assert!(detail.contains("IntraPredModeY 0"), "{detail}");
         } else if record == 8 {
             assert!(
                 detail.contains("CTU #0 · Inter · QP 45 · slice QP 45"),

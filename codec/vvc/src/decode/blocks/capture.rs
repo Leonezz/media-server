@@ -40,7 +40,7 @@ fn check_traversal<T>(
     if !local && (au.slices().len() != 1 || config.picture().tile_count() != 1) {
         return Err(BlockMapError::Unsupported("tile or slice partitions"));
     }
-    if sh.sh_alf_enabled_flag {
+    if sh.sh_alf_enabled_flag && (sh.sh_slice_type != SliceType::I || rows != RowSyntax::Subsets) {
         return Err(BlockMapError::Unsupported("ALF CTU syntax"));
     }
     if !local {
@@ -395,7 +395,7 @@ impl Capture {
         };
         // §9.3.4.3.5. A tile and the final slice both use the same
         // terminating bin of one. Only the syntax walker consumes it.
-        let (consumed, source) = rows.finish()?;
+        let (consumed, source) = rows.finish(walker)?;
         if let Some(edges) = &mut self.edges {
             let (_, tile) = placement.ok_or(DecodeError::InconsistentPicture)?;
             edges.finish_tile(tile, walker.motion_field(), references)?;

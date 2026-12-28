@@ -152,12 +152,19 @@ fn coded(ref_idx: u8, poc: i32, dx_16: i32, dy_16: i32) -> Translation {
 }
 
 #[test]
-fn vtm_p_slices_follow_a_picture_with_private_alf_syntax() {
+fn vtm_p_slices_follow_a_single_ctu_alf_picture() {
     let pictures = alongside(VTM, BUDGET);
-    assert!(matches!(
-        pictures[0].block_map(),
-        Err(BlockMapError::Unsupported(_))
-    ));
+    assert_eq!(
+        trace_digest(&pictures[..1], true),
+        "893e874c0329992c5270c5d6eff8e593dcdb8fdd3000c63f0f94a59e44fb25d9"
+    );
+    let first = pictures[0].block_map().unwrap();
+    assert_eq!(first.units().len(), 27);
+    let cu = first.at(8, 8).unwrap();
+    assert_eq!(
+        (cu.rect.width, cu.rect.height, cu.intra_mode),
+        (16, 16, Some(0))
+    );
     compare_stats(
         &pictures[1..],
         "ec00ca8598ff3bf588cf391dec120eec7667a555f2f9aa92fea9b4d70454db3b",
@@ -1080,6 +1087,17 @@ const SAO_I128: &[u8] = include_bytes!("../vtm-sao-i128.vvc");
 const WPP_DUAL_I: &[u8] = include_bytes!("../vtm-wpp-dual-i.vvc");
 const WPP_DUAL_I32: &[u8] = include_bytes!("../vtm-wpp-dual-i32.vvc");
 const WPP_DUAL_I128: &[u8] = include_bytes!("../vtm-wpp-dual-i128.vvc");
+const WPP_DUAL_TRACE: &str = "52646b920a82f0a998a484207ec2ed00073256470b6fe5097e5c476249dc0a85";
+
+// VTM 24.0. WPP_DUAL_I re-encoded with ALF on all components.
+// The CC-ALF inputs derive chroma from horizontal and vertical luma
+// differences. D_SYNTAX reports both cross-component filters active
+// in all CTUs. At (64,64) the 144x144 single-tree picture selects
+// the second Cr filter. The 136x56 picture signals the filters in
+// the PH, without primary chroma ALF, SAO or WPP.
+const WPP_ALF_I: &[u8] = include_bytes!("../vtm-wpp-alf-i.vvc");
+const WPP_CC_I: &[u8] = include_bytes!("../vtm-wpp-ccalf-i.vvc");
+const PH_CC_I: &[u8] = include_bytes!("../vtm-ph-ccalf-i.vvc");
 
 #[test]
 fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
@@ -1113,7 +1131,7 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             64,
             &[1432, 1343][..],
             760,
-            "52646b920a82f0a998a484207ec2ed00073256470b6fe5097e5c476249dc0a85",
+            WPP_DUAL_TRACE,
             "6b5dacb27a2588a6f48d6ccfa46d808ff0e46aac0d477eeb8efab1c06a738cb2",
         ),
         (
@@ -1131,6 +1149,30 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
             709,
             "ea68b57d0aaac9309cc006b879c71450703e0b2f5570fcd8dceb8f8c42b8ad95",
             "67fe2be59ba38afa64e62043991fe3752fae6108615690dfd58a72b87350a432",
+        ),
+        (
+            WPP_ALF_I,
+            64,
+            &[1432, 1344][..],
+            760,
+            WPP_DUAL_TRACE,
+            "2e26ab8d5a066968f214985d7a066d6c3787992d8d92390632f51c32006c3b65",
+        ),
+        (
+            WPP_CC_I,
+            64,
+            &[][..],
+            950,
+            "db71552d06b62c90eb453a83a4425cbe1110362c03d110a8f120e77a74ac50ae",
+            "2ac59716be1451321569245c5d30ce4d5b4cfce28d45d0c05fca46ba27ced655",
+        ),
+        (
+            PH_CC_I,
+            64,
+            &[][..],
+            323,
+            "2a649deb2a2491e1f10c06a198ab5f053c705ae06f0cf2364df438a86ac0337d",
+            "aa0a1476de6b43b9f5cdc142812a6941875714e0e3ff831195466e989f34d74b",
         ),
     ] {
         let pictures = alongside(stream, BUDGET);
@@ -1173,6 +1215,35 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
 }
 
 #[test]
+fn intra_filtering_uses_the_bound_slice_or_picture_aps() {
+    let first = |stream| {
+        Decoder::default()
+            .decode(&assemble(stream)[0])
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        changed_samples(&first(WPP_ALF_I), &first(WPP_DUAL_I)),
+        [19387, 4032, 3744]
+    );
+    let embedded = assemble(WPP_CC_I);
+    let sh = &embedded[0].slices()[0];
+    assert_eq!(sh.sh_alf_aps_id_chroma, Some(7));
+    assert_eq!(
+        (sh.sh_alf_cc_cb_aps_id, sh.sh_alf_cc_cr_aps_id),
+        (Some(7), Some(7))
+    );
+    let separate = assemble(PH_CC_I);
+    let ph = separate[0].picture_header();
+    assert_eq!(separate[0].slices()[0].sh_alf_enabled_flag, None);
+    assert_eq!(ph.ph_alf_aps_id_chroma, None);
+    assert_eq!(
+        (ph.ph_alf_cc_cb_aps_id, ph.ph_alf_cc_cr_aps_id),
+        (Some(7), Some(7))
+    );
+}
+
+#[test]
 fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
     // The DPH is intact. DecoderApp rejects this last alignment bit
     // after reconstructing the bottom row's partial CTUs.
@@ -1183,6 +1254,15 @@ fn invalid_intra_row_tail_never_commits_a_reference_even_without_a_map() {
         [
             "62ee65e4dd3e4c24058f1a16c3143f3fba2cd5ba10f01ae238a605b5dafcd392",
             "b56db3089d7965fec1583ad7aa37a94d9a54578cfa60d67d7f344e07ec577e1e",
+        ],
+    );
+    check_intra_row_tail(
+        WPP_ALF_I,
+        3145,
+        2778,
+        [
+            "71859a84204364bb14ffc22f00eab74cc6a37d304bb93294a328ac81b409400c",
+            "1f7808fe4d0b1b6b424da2c4402c89bc77b3114779474490ca9f5210b0e39f67",
         ],
     );
     check_intra_row_tail(

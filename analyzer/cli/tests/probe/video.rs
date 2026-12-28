@@ -425,7 +425,11 @@ fn sample_only_providers_and_cu_maps_do_not_claim_unmeasured_reference_usage() {
         for operation in ["blocks", "motion", "trace"] {
             probe(
                 &["video", operation, file, "--picture", "0", "--xy", "8,8"],
-                4,
+                if codec == "vvc" && operation != "trace" {
+                    0
+                } else {
+                    4
+                },
             );
         }
         probe(
@@ -455,15 +459,30 @@ fn vvc_leaf_units_are_paged_and_spatial_motion_precedes_dmvr() {
         "--require-complete",
     ]);
     assert_eq!(first["data"]["samples"]["bit_depth"], 10);
-    assert_eq!(
-        first["data"]["frame"]["block_error"]["stage"],
-        "vvc.coding_units"
-    );
-    assert_eq!(
-        first["data"]["frame"]["block_error"]["reason"],
-        "vvc.blocks.unsupported"
-    );
-    assert!(first["data"].get("coding_unit").is_none());
+    assert!(first["data"]["frame"].get("block_error").is_none());
+    let intra = &first["data"]["coding_unit"];
+    assert_eq!(intra["mode"], "Intra");
+    assert_eq!(intra["rect"], json!({"x":0,"y":0,"width":16,"height":16}));
+    assert_eq!(intra["intra_mode"], 0);
+    assert_eq!(intra["qp_y"], 36);
+    assert_eq!(intra["motion"], "not_inter");
+    assert!(intra["l0"].is_null() && intra["l1"].is_null());
+
+    // CU QP deltas and IBC retain the native WPP dispatcher. Samples
+    // remain available even when no coding-unit map was collected.
+    let fallback = report(&[
+        "video",
+        "pixel",
+        "../../codec/vvc/tests/vvenc-wpp.vvc",
+        "--picture",
+        "0",
+        "--xy",
+        "0,0",
+    ]);
+    let reason = &fallback["data"]["frame"]["block_error"];
+    assert_eq!(reason["stage"], "vvc.coding_units");
+    assert_eq!(reason["reason"], "vvc.blocks.unsupported");
+    assert!(fallback["data"].get("coding_unit").is_none());
 
     let all = report(&[
         "video",

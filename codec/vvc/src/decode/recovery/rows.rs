@@ -8,6 +8,8 @@ mod dual;
 
 use dual::{Cclm, Chroma};
 use oxideav_h266::{
+    alf::AlfPicture,
+    alf_syntax::{AlfCtxs, AlfNeighbours, AlfSyntaxConfig, decode_alf_ctu},
     cabac::{ArithDecoder, ContextModel},
     coding_tree::{Cu, SplitConstraints, TreeCtxs, TreeType},
     ctu::{CtuCu, CtuLayout, CtuPos, CtuWalker},
@@ -127,6 +129,7 @@ impl Neighbours {
 #[derive(Clone)]
 struct Contexts {
     sao: SaoCtxs,
+    alf: Option<AlfCtxs>,
     tree: TreeCtxs,
     leaf: LeafCuCtxs,
 }
@@ -138,6 +141,7 @@ pub(super) struct Reader<'a, 's> {
     size: u32,
     row: u32,
     sao: SaoPicture,
+    alf: Option<(AlfSyntaxConfig, AlfPicture)>,
     cfg: SaoSyntaxConfig,
     ctx: Contexts,
     sync: Option<Box<Contexts>>,
@@ -152,6 +156,7 @@ impl<'a, 's> Reader<'a, 's> {
         walker: &CtuWalker<'_, '_>,
         layout: CtuLayout,
         data: &'s mut Subsets<'a>,
+        alf: Option<AlfSyntaxConfig>,
     ) -> Result<Self> {
         if !matches!(layout.ctb_size_y, 32 | 64 | 128) {
             return Err(DecodeError::InconsistentPicture);
@@ -182,7 +187,14 @@ impl<'a, 's> Reader<'a, 's> {
             wpp: sps.sps_entropy_coding_sync_enabled_flag,
             sao: SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y),
             cfg,
+            alf: alf.map(|cfg| {
+                (
+                    cfg,
+                    AlfPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y),
+                )
+            }),
             ctx: Contexts {
+                alf: alf.map(|_| AlfCtxs::init(qp)),
                 sao: SaoCtxs::init(qp),
                 tree: TreeCtxs::init_with_init_type(qp, init),
                 leaf: LeafCuCtxs::init_with_init_type(qp, init),
@@ -244,6 +256,27 @@ impl<'a, 's> Reader<'a, 's> {
         )
         .map_err(backend)?;
         self.sao.set(ctu.x_ctb, ctu.y_ctb, params);
+        // §7.3.11.2. The ALF decisions precede both coding trees.
+        // Only the contexts synchronize. Left and upper availability
+        // refer to the picture's actual single-slice, single-tile grid.
+        if let Some((cfg, picture)) = &mut self.alf {
+            decode_alf_ctu(
+                &mut self.arith,
+                self.ctx
+                    .alf
+                    .as_mut()
+                    .ok_or(DecodeError::InconsistentPicture)?,
+                cfg,
+                picture,
+                ctu.x_ctb,
+                ctu.y_ctb,
+                AlfNeighbours {
+                    left_avail: ctu.x_ctb != 0,
+                    up_avail: ctu.y_ctb != 0,
+                },
+            )
+            .map_err(backend)?;
+        }
         let size = self.size;
         let root = Cu {
             x: ctu.x0,
@@ -288,13 +321,17 @@ impl<'a, 's> Reader<'a, 's> {
         Ok(self.arith.bits_consumed())
     }
 
-    pub(super) fn finish(&mut self) -> Result<(u64, &SaoPicture)> {
+    pub(super) fn finish(&mut self, walker: &mut CtuWalker<'_, '_>) -> Result<(u64, &SaoPicture)> {
         let end = if self.data.is_last() {
             "end_of_slice_one_bit"
         } else {
             "end_of_tile_one_bit"
         };
-        Ok((self.terminate(end)?, &self.sao))
+        let consumed = self.terminate(end)?;
+        if let Some((_, picture)) = self.alf.take() {
+            walker.set_alf_picture(picture).map_err(backend)?;
+        }
+        Ok((consumed, &self.sao))
     }
 
     // §7.3.11.4. Read a leaf immediately when its split decision is

@@ -143,23 +143,20 @@ fn vtm_annex_b_and_discontiguous_ts_nals_have_identical_native_samples() {
                     .as_ref()
                     .is_some_and(|hash| hash.is_verified())
             );
+            let blocks = got.blocks.unwrap();
+            let units = blocks.coding_units().unwrap();
+            assert_eq!(units.visible().count(), [27, 8, 7][p.id.0 as usize]);
+            let cu = units.at(0, 0).unwrap();
+            assert_eq!(
+                cu.unit_id,
+                session.picture_references(record).unwrap().slices[0].sub_unit_id
+            );
+            assert_eq!(blocks.region_at(0, 0).unwrap().unit, Some(cu.unit_id));
+            assert!(got.block_error.is_none());
+            assert!(blocks.motion_grid().is_none() && blocks.regions().is_none());
             if p.id.0 == 0 {
-                assert!(got.blocks.is_none());
-                let reason = got.block_error.unwrap();
-                assert_eq!(reason.frame_id(), record);
-                assert_eq!(reason.stage(), "vvc.coding_units");
-            } else {
-                let blocks = got.blocks.unwrap();
-                let units = blocks.coding_units().unwrap();
-                assert_eq!(units.visible().count(), if p.id.0 == 1 { 8 } else { 7 });
-                let cu = units.at(0, 0).unwrap();
-                assert_eq!(
-                    cu.unit_id,
-                    session.picture_references(record).unwrap().slices[0].sub_unit_id
-                );
-                assert_eq!(blocks.region_at(0, 0).unwrap().unit, Some(cu.unit_id));
-                assert!(got.block_error.is_none());
-                assert!(blocks.motion_grid().is_none() && blocks.regions().is_none());
+                assert_eq!((cu.qt_depth, cu.mtt_depth, cu.intra_mode), (2, 2, Some(0)));
+                assert_eq!((cu.qp_y, cu.slice_qp_y), (36, 36));
             }
         }
     }

@@ -384,7 +384,7 @@ fn slice_sao<S>(au: &CodedPicture<'_, S>, slice: &crate::access::VvcSliceHeader)
 }
 
 // Fix the DPB owner at refresh. A later PPS or slice can change the
-// active tile grid, QP controls and SAO flags within this sequence.
+// active tile grid, QP controls, SAO and ALF flags within this sequence.
 fn intra_row_sequence(config: &VvcConfig) -> bool {
     let seq = config.sequence();
     let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
@@ -392,8 +392,8 @@ fn intra_row_sequence(config: &VvcConfig) -> bool {
         .prefix
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
-    (wpp || seq.sps_sao_enabled_flag)
-        && seq.prefix.sps_pic_height_max_in_luma_samples > ctu
+    (seq.sps_alf_enabled_flag
+        || ((wpp || seq.sps_sao_enabled_flag) && seq.prefix.sps_pic_height_max_in_luma_samples > ctu))
         && config.is_independent_layer()
         && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
         // At CTU size 32 the SPS omits the flag and MaxTbSizeY is 32.
@@ -416,22 +416,19 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
         .sample_format
         .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
     let sao = slice_sao(au, slice);
+    let rows = (wpp || sao) && height > ctu && !single_row_tiles(config);
     let supported = if slice.slice_type() == crate::access::VvcSliceType::I {
-        intra_row_sequence(config)
-            && pps.tile_count() == 1
-            && slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) != Some(true)
+        let alf = slice.sh_alf_enabled_flag.or(ph.ph_alf_enabled_flag) == Some(true);
+        (rows || alf) && intra_row_sequence(config) && pps.tile_count() == 1
     } else {
-        config.is_independent_layer()
+        rows && config.is_independent_layer()
             && seq.prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
             && seq.sps_max_luma_transform_size_64_flag == Some(true)
             && !seq.sps_palette_enabled_flag
             && !seq.sps_affine_enabled_flag
             && seq.sps_sbtmvp_enabled_flag != Some(true)
     };
-    (wpp || sao)
-        && height > ctu
-        && !single_row_tiles(config)
-        && supported
+    supported
         && !pps.pps_cu_qp_delta_enabled_flag
         && slice.controls.sh_cu_chroma_qp_offset_enabled_flag != Some(true)
         && ph.ph_partition_constraints_override_flag != Some(true)
