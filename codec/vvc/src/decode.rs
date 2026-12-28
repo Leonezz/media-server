@@ -480,8 +480,7 @@ fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let config = au.config();
     row_layout_supported(config)
         && inter_row_tools(config)
-        && (multirow_syntax(au, slice)
-            || (config.picture().tile_count() == 1 && tiled_transforms(config)))
+        && (multirow_syntax(au, slice) || tiled_transforms(config))
 }
 
 // With no row synchronization the CABAC reader still owns every

@@ -384,12 +384,20 @@ impl<'a, 's> Reader<'a, 's> {
             Branch::Luma => Branch::Luma,
             Branch::Chroma(cclm) => Branch::Chroma(cclm.split(split)),
         };
-        let offset = offset
-            + u32::from(match split {
-                Split::Bt(true) => cu.x + cu.w > self.splits.pic_w,
-                Split::Bt(false) => cu.y + cu.h > self.splits.pic_h,
-                _ => false,
-            });
+        // §7.3.11.4 resets both MTT depth and the boundary offset
+        // on a quad split, including a split inferred at the edge.
+        let (offset, mtt_depth) = match split {
+            Split::Qt => (0, 0),
+            Split::Bt(vertical) => {
+                let outside = if vertical {
+                    cu.x + cu.w > self.splits.pic_w
+                } else {
+                    cu.y + cu.h > self.splits.pic_h
+                };
+                (offset + u32::from(outside), cu.mtt_depth + 1)
+            }
+            Split::Tt(_) => (offset, cu.mtt_depth + 1),
+        };
         for (i, &[x, y, w, h]) in split.parts().iter().enumerate() {
             let child = Cu {
                 x: cu.x + cu.w * x / 4,
@@ -397,7 +405,7 @@ impl<'a, 's> Reader<'a, 's> {
                 w: cu.w * w / 4,
                 h: cu.h * h / 4,
                 cqt_depth: cu.cqt_depth + u32::from(split == Split::Qt),
-                mtt_depth: cu.mtt_depth + u32::from(split != Split::Qt),
+                mtt_depth,
             };
             let next = match split {
                 Split::Tt(v) if i == 1 => Some(v),
@@ -594,11 +602,9 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let inside = cu.x + cu.w <= self.splits.pic_w && cu.y + cu.h <= self.splits.pic_h;
         if !a.any() {
-            return if inside {
-                Ok(None)
-            } else {
-                Err(DecodeError::InconsistentPicture)
-            };
+            // §7.4.12.4. An edge node still infers both split_cu_flag
+            // and split_qt_flag as one when all five allows are false.
+            return Ok((!inside).then_some(Split::Qt));
         }
         let bv = u32::from(a.bt_ver);
         let bh = u32::from(a.bt_hor);

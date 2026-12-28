@@ -931,6 +931,10 @@ const RPR_TILE_SBT: &[u8] = include_bytes!("../vtm-rpr-tile-sbt.vvc");
 // As RPR_JOINT_DBF, QP 29, DualITree=0, Log2MaxTbSize=5, no CU offset
 // lists. Both pictures contain an uncoded 64×16 CU at (0,80).
 const RPR_TILE_SKIP: &[u8] = include_bytes!("../vtm-rpr-tile-skip.vvc");
+// RPR_TILE_SKIP with MinQTNonISlice=64, MaxMTTHierarchyDepth=0.
+// The top-left inter CU has four 32x32 TUs. Only the lower pair
+// has coded Y. The remaining 32x32 CUs use implicit edge splits.
+const RPR_TILE_SPLIT32: &[u8] = include_bytes!("../vtm-rpr-tile-split32.vvc");
 // VTM 24.0 QP 30, vertically mirrored ramp with a moving DC offset in
 // each quadrant. Two 128×128 tiles. Both P pictures use two inter CUs,
 // each with four 64×64 transform units and joint chroma residuals.
@@ -1004,6 +1008,15 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
             ],
         ),
         (
+            RPR_TILE_SPLIT32,
+            "54cca50e38e4be013279d851f6fbf59192527db3a755ed3cb35161582e2b926d",
+            [
+                "38eada88fbabb956e8c661f3dbaeb8dfb1fc893b495ad3b9136863d8f6bf9641",
+                "62a5f275912995a795635a8e38c8f37331e2d7fb90ac168b03218ee47379b678",
+                "9378df2369df1eb4789737be2ebb0bb4a2a20531bb5d4457ede7d67cb57ebcb8",
+            ],
+        ),
+        (
             RPR_TILE_TU,
             "eac0d77f82ccdde7bebea1bc137521a2666d316ab506d332d703ad27d5653bcb",
             [
@@ -1041,11 +1054,17 @@ fn tiled_resampling_uses_one_slice_and_two_real_cabac_subsets() {
             support
                 .advance(au, &order.observe(au, ()).unwrap())
                 .unwrap();
-            assert!(pic.hash_checks().eq([HashCheck::Compared {
-                method: HashMethod::Md5,
-                y: true,
-                chroma: Some([true, true]),
-            }]));
+            // The original split32 control has no suffix SEI on its
+            // inter pictures. Verify the VTM pixel digest in all cases.
+            let has_hash = stream != RPR_TILE_SPLIT32 || pic.poc() == 0;
+            assert!(
+                pic.hash_checks()
+                    .eq(has_hash.then_some(HashCheck::Compared {
+                        method: HashMethod::Md5,
+                        y: true,
+                        chroma: Some([true, true]),
+                    }))
+            );
             assert_eq!(native_sha256(pic), hash);
             let other = zero.decode(au).unwrap().unwrap();
             assert_eq!(other.block_map(), Err(BlockMapError::BudgetExceeded));
@@ -2291,28 +2310,31 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
     // WPP_IMPLICIT POC 1 lengths are 14, 8, 7 and 3 bytes. Keep every
     // declared offset in bounds. VTM rejects all these mutations.
     for (stream, byte, mask, subset, start, row) in [
-        (&entries[..], 1450, 8, 0, 0, 0),    // first entry one byte early
-        (&entries[..], 1451, 8, 2, 22, 0),   // third entry one byte late
-        (WPP_IMPLICIT, 1445, 1, 0, 0, 0),    // invalid first offset register
-        (WPP_IMPLICIT, 1458, 2, 0, 0, 0),    // alignment one after first row
-        (WPP_IMPLICIT, 1466, 1, 1, 14, 1),   // padding after first tile
-        (WPP_IMPLICIT, 1473, 1, 2, 22, 0),   // padding after third subset
-        (WPP_IMPLICIT, 1474, 128, 3, 29, 1), // invalid final offset register
-        (WPP_IMPLICIT, 1476, 1, 3, 29, 1),   // rbsp_trailing_bits()
-        (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1), // after the top-only CCLM CU
-        (ROW_FILTERS_P, 4620, 1, 0, 0, 2),   // SAO and CCALF in PH
-        (ROW_ALF_B, 5589, 1, 0, 0, 2),       // CCALF without SAO
-        (WPP_B32, 2085, 1, 2, 210, 2),       // third row at CTU size 32
-        (WPP_RPR_P32, 1651, 1, 1, 53, 1),    // 40x40 reference
-        (WPP_CC_P, 4882, 1, 2, 506, 2),      // PH, missing stop bit
-        (WPP_CC_B, 5520, 1, 2, 355, 2),      // SH, malformed trailing bits
-        (RPR_CC_P, 6170, 1, 1, 205, 1),      // Cr CCALF, explicit entry
-        (RPR_CC_B, 5302, 1, 1, 144, 1),      // luma ALF, implicit entry
-        (WPP_DENSE, 1691, 1, 0, 0, 0),       // CTU row ends before tile
-        (WPP_DENSE, 1944, 1, 1, 505, 1),     // bottom of first tile
-        (SAO_WIDE, 1403, 1, 0, 0, 1),        // row 1, same subset as row 0
-        (WPP_GRID, 4773, 1, 2, 34, 2),       // last row of two-column tile
-        (WPP_GRID, 4788, 1, 3, 55, 0),       // first row of one-column tile
+        (&entries[..], 1450, 8, 0, 0, 0),      // first entry one byte early
+        (&entries[..], 1451, 8, 2, 22, 0),     // third entry one byte late
+        (WPP_EDGE_QT, 323, 1, 1, 24, 1),       // after inferred dual-tree splits
+        (ROW_EDGE_QT, 434, 1, 0, 0, 1),        // stop bit after a partial CTU
+        (RPR_TILE_SPLIT32, 1893, 1, 1, 25, 0), // final tile after 32x32 TUs
+        (WPP_IMPLICIT, 1445, 1, 0, 0, 0),      // invalid first offset register
+        (WPP_IMPLICIT, 1458, 2, 0, 0, 0),      // alignment one after first row
+        (WPP_IMPLICIT, 1466, 1, 1, 14, 1),     // padding after first tile
+        (WPP_IMPLICIT, 1473, 1, 2, 22, 0),     // padding after third subset
+        (WPP_IMPLICIT, 1474, 128, 3, 29, 1),   // invalid final offset register
+        (WPP_IMPLICIT, 1476, 1, 3, 29, 1),     // rbsp_trailing_bits()
+        (WPP_INTRA_CCLM, 1505, 1, 1, 14, 1),   // after the top-only CCLM CU
+        (ROW_FILTERS_P, 4620, 1, 0, 0, 2),     // SAO and CCALF in PH
+        (ROW_ALF_B, 5589, 1, 0, 0, 2),         // CCALF without SAO
+        (WPP_B32, 2085, 1, 2, 210, 2),         // third row at CTU size 32
+        (WPP_RPR_P32, 1651, 1, 1, 53, 1),      // 40x40 reference
+        (WPP_CC_P, 4882, 1, 2, 506, 2),        // PH, missing stop bit
+        (WPP_CC_B, 5520, 1, 2, 355, 2),        // SH, malformed trailing bits
+        (RPR_CC_P, 6170, 1, 1, 205, 1),        // Cr CCALF, explicit entry
+        (RPR_CC_B, 5302, 1, 1, 144, 1),        // luma ALF, implicit entry
+        (WPP_DENSE, 1691, 1, 0, 0, 0),         // CTU row ends before tile
+        (WPP_DENSE, 1944, 1, 1, 505, 1),       // bottom of first tile
+        (SAO_WIDE, 1403, 1, 0, 0, 1),          // row 1, same subset as row 0
+        (WPP_GRID, 4773, 1, 2, 34, 2),         // last row of two-column tile
+        (WPP_GRID, 4788, 1, 3, 55, 0),         // first row of one-column tile
     ] {
         let mut damaged = stream.to_vec();
         damaged[byte] ^= mask;
@@ -2345,8 +2367,8 @@ fn row_failure_points_at_the_subset_and_invalidates_the_prediction_chain() {
                 1403 => Some("end_of_slice_one_bit"),
                 1458 => Some("byte_alignment_bit_equal_to_one"),
                 1466 | 1473 | 4773 | 4788 => Some("byte_alignment_bit_equal_to_zero"),
-                4882 | 2085 => Some("rbsp_stop_one_bit"),
-                1476 | 1505 | 1651 | 4620 | 5302 | 5520 | 5589 | 6170 => {
+                434 | 4882 | 2085 => Some("rbsp_stop_one_bit"),
+                323 | 1476 | 1505 | 1651 | 1893 | 4620 | 5302 | 5520 | 5589 | 6170 => {
                     Some("rbsp_alignment_zero_bit")
                 }
                 _ => None,
@@ -2994,6 +3016,11 @@ fn cross_tile_sao_reads_all_deblocked_neighbours_before_reference_reuse() {
             [[182, 32, 28], [434, 62, 67]],
         ),
         (
+            RPR_TILE_SPLIT32,
+            [(1816, 8), (1908, 0x20)],
+            [[183, 98, 69], [711, 225, 150]],
+        ),
+        (
             RPR_TILE_TU,
             [(925, 0x80), (1049, 2)],
             [[688, 183, 157], [1000, 310, 259]],
@@ -3034,30 +3061,57 @@ fn cross_tile_sao_reads_all_deblocked_neighbours_before_reference_reuse() {
     }
 }
 
+// VTM 24.0 moving ramps, MinQT=64, MaxMTTHierarchyDepth=0
+// for intra and inter. WPP: 104x88, dual tree, CTU64. Continuous:
+// 160x136, single tree, CTU128, QP groups at subdivision 2.
+const WPP_EDGE_QT: &[u8] = include_bytes!("../vtm-wpp-edge-qt-p.vvc");
+const ROW_EDGE_QT: &[u8] = include_bytes!("../vtm-row-edge-qt-b.vvc");
+
 #[test]
-fn unsupported_crossing_transform_never_enters_the_reference_buffer() {
-    // VTM 24.0 as RPR_TILE_SKIP, MinQTNonISlice=64, MaxMTTHierarchyDepth=0.
-    // The coded 64×64 CU at (0,0) contains four 32×32 TUs. OxideAV 0.0.14
-    // uses a 64-sample threshold and supplies no per-TU records here.
-    let units = assemble(include_bytes!("../vtm-rpr-tile-split32.vvc"));
-    let [idr, crossing, next] = units.as_slice() else {
-        panic!("expected I/P/P pictures")
-    };
-    for mut decoder in [
-        Decoder::default(),
-        Decoder::with_block_maps(0),
-        Decoder::with_block_maps(BUDGET),
+fn clipped_ctus_infer_quad_splits_below_min_qt_without_reading_a_bin() {
+    for (stream, offsets, depth, mode_hash, motion_hash, pixels) in [
+        (
+            WPP_EDGE_QT,
+            &[23][..],
+            3,
+            "087237585419d3bf52393d9c0b12a33b3a489efd25097c5a80e4961e65b878da",
+            "0ca78e67cb54419fcfae9a1a8b47c7ae38e2cb541179b3f2aa0de041fa2696ee",
+            [
+                "81a7b56d80513db53e05ce592f665f33492c05a44f6efdb847f2c6fa50da25b1",
+                "3a6afa327a0369b18cf8e3b48925173cee4517de7336e679e954c6b8d762dbde",
+                "01493095026ce38de412b1875669e338903cea6dde4894202c3ef4f98307bedd",
+            ],
+        ),
+        (
+            ROW_EDGE_QT,
+            &[],
+            4,
+            "3cdf1a70b7988c6f9515b247c9ca9c162254bada0e517e1699a2026ca7329428",
+            "b8e65c09ff38172237144a058c2cb7987a87e02b8b874ae4ef0d945c7fd5d748",
+            [
+                "5fe9e902aba2a7aa8035f99d3f5ea1c867d642a8e18a122b29c75772307cc4d8",
+                "291e1308759edb2dc13a2b9cdcb117923b3c987d1751f98ae29fd7610b498929",
+                "74ce8c7190eb02c98fe257c593e50fca13f74fdd6676579a6746d2349c1aa943",
+            ],
+        ),
     ] {
-        assert!(decoder.decode(idr).unwrap().is_some());
-        assert!(matches!(
-            decoder.decode(crossing),
-            Err(DecodeError::Unsupported("RPR transform tree"))
-        ));
-        assert!(matches!(
-            decoder.decode(next),
-            Err(DecodeError::MissingReference)
-        ));
-        assert!(decoder.decode_without_block_map(idr).unwrap().is_some());
+        let frames = assemble(stream);
+        let seq = frames[0].config().sequence();
+        assert_eq!(seq.sps_max_luma_transform_size_64_flag, Some(true));
+        assert_eq!(seq.sps_max_mtt_hierarchy_depth_inter_slice, 0);
+        assert_eq!(
+            seq.sps_qtbtt_dual_tree_intra_flag,
+            Some(stream == WPP_EDGE_QT)
+        );
+        let pictures = check_rows(stream, offsets, motion_hash, pixels);
+        assert_eq!(trace_digest(&pictures[..1], true), mode_hash);
+        for pic in &pictures {
+            let map = pic.block_map().unwrap();
+            let last = map.at(map.coded_width - 1, map.coded_height - 1).unwrap();
+            assert_eq!((last.rect.width, last.rect.height), (8, 8));
+            assert_eq!((last.qt_depth, last.mtt_depth), (depth, 0));
+        }
+        replay_last_with_map(&frames, &pictures);
     }
 }
 
