@@ -535,40 +535,44 @@ fn scan_with(
                 .as_ref()
                 .and_then(|map| Region::new(anchor, region?, map.picture_geometry()));
         }
-        if row.edges.is_empty() {
-            row.status = if unavailable == ScanStatus::MissingReferences {
-                ScanStatus::MissingReferences
-            } else {
-                ScanStatus::NoReferences
-            };
-            continue;
-        }
         let Some(map) = preview.blocks.as_ref() else {
             row.status = unavailable;
             continue;
         };
         let geometry = map.picture_geometry();
-        if map.motion_grid().is_none() {
-            row.status = unavailable;
-            continue;
-        }
-        let region = area
-            .as_ref()
-            .filter(|_| row.edges.iter().any(|e| e.target == anchor));
+        let region = area.as_ref().filter(|_| {
+            map.motion_grid().is_some() && row.edges.iter().any(|e| e.target == anchor)
+        });
         let mut hits = 0;
-        let usage = ReferenceUsage::analyze(
-            picture,
-            preview.width(),
-            preview.height(),
-            |component, x, y| {
-                let cell = map.for_component(component).prediction_at(x, y)?;
-                if let Some(area) = region {
-                    hits += area.hits(picture, geometry, cell);
-                }
-                Some(cell)
-            },
-            &cancelled,
-        );
+        let usage = if map.coding_units().is_some() {
+            // Generated recovery slots have no physical candidate edge.
+            // Inspect the whole visible picture before certifying zero use.
+            ReferenceUsage::from_coding_units(picture, &preview, &cancelled)
+        } else if map.motion_grid().is_some() {
+            if row.edges.is_empty() {
+                row.status = if unavailable == ScanStatus::MissingReferences {
+                    ScanStatus::MissingReferences
+                } else {
+                    ScanStatus::NoReferences
+                };
+                continue;
+            }
+            ReferenceUsage::analyze(
+                picture,
+                preview.width(),
+                preview.height(),
+                |component, x, y| {
+                    let cell = map.for_component(component).prediction_at(x, y)?;
+                    if let Some(area) = region {
+                        hits += area.hits(picture, geometry, cell);
+                    }
+                    Some(cell)
+                },
+                &cancelled,
+            )
+        } else {
+            None
+        };
         if cancelled() {
             scan.cancelled = true;
             break;
@@ -577,7 +581,11 @@ fn scan_with(
             row.status = unavailable;
             continue;
         };
-        row.status = ScanStatus::Verified;
+        row.status = if row.edges.is_empty() {
+            ScanStatus::NoReferences
+        } else {
+            ScanStatus::Verified
+        };
         for edge in &mut row.edges {
             edge.coverage = usage.target(edge.target);
             if edge.target == anchor && region.is_some() {
@@ -743,6 +751,72 @@ mod tests {
                 scan.picture_users(PictureId(i as u32)),
                 [PictureId(i as u32 + 1)]
             );
+        }
+    }
+
+    #[test]
+    fn vvc_inter_layer_use_keeps_the_hidden_base_with_the_same_poc() {
+        let s = stream(
+            include_bytes!("../../../codec/vvc/tests/vtm-ilrp.vvc"),
+            analyzer_inputs::formats::VVC_ANNEX_B,
+        );
+        let graph = s.presentation();
+        let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+        let (base, upper) = (producer(0), producer(1));
+        assert_ne!(base, upper);
+        assert_eq!(
+            graph.pictures()[0].output,
+            analyzer_core::presentation::PictureOutput::Hidden
+        );
+        assert_eq!(
+            s.picture_references(base).unwrap().poc,
+            s.picture_references(upper).unwrap().poc
+        );
+        let region = BlockRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let scan = scan_references(analyzer_decode::playback(), &s, base, Some(region), || {
+            false
+        });
+        // The layered decoder budgets maps only for output layers. The
+        // base's own usage is unknown, but the upper PU can still select it.
+        assert_eq!(scan.frame(base).unwrap().status, ScanStatus::Unavailable);
+        assert_eq!(scan.frame(upper).unwrap().status, ScanStatus::Verified);
+        let edge = scan.edge(upper, base).unwrap();
+        assert!(edge.coverage.unwrap().used > 0);
+        assert!(edge.overlap.is_none());
+        assert!(scan.users(base).contains(&upper));
+    }
+
+    #[test]
+    fn vvc_unavailable_maps_and_subblocks_do_not_prove_zero_usage() {
+        for (data, i) in [
+            (
+                include_bytes!("../../../codec/vvc/tests/vvenc-wpp.vvc").as_slice(),
+                0,
+            ),
+            (
+                include_bytes!("../../../codec/vvc/tests/vtm-sbtmvp-a1.vvc").as_slice(),
+                2,
+            ),
+            (
+                include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc").as_slice(),
+                0,
+            ),
+        ] {
+            let s = stream(data, analyzer_inputs::formats::VVC_ANNEX_B);
+            let graph = s.presentation();
+            let id = graph.action(graph.pictures()[i].producer).unwrap().record;
+            let scan = scan_references(analyzer_decode::playback(), &s, id, None, || false);
+            let row = scan.frame(id).unwrap();
+            assert_eq!(row.status, ScanStatus::Unavailable);
+            for edge in &row.edges {
+                assert!(edge.coverage.is_none());
+                assert!(!scan.users(edge.target).contains(&id));
+            }
         }
     }
 

@@ -43,7 +43,7 @@ pub(super) fn scan_status(
     }
 }
 
-fn detail(window: &ReferenceWindow<'_>) -> String {
+fn detail(window: &ReferenceWindow<'_>, measured: bool) -> String {
     let graph = &window.graph;
     let mut text = graph.summary();
     if let Some(rps) = graph.picture.rps_summary() {
@@ -52,6 +52,9 @@ fn detail(window: &ReferenceWindow<'_>) -> String {
     }
     if window.can_scan {
         text.push_str(&t!("ref_lists_help"));
+    } else if measured {
+        text.push('\n');
+        text.push_str(&t!("ref_cu_usage"));
     } else {
         text.push('\n');
         text.push_str(&t!("ref_candidates_only"));
@@ -396,10 +399,7 @@ fn evidence_note(
     if window.graph.picture.skipped_rasl() {
         return t!("ref_rasl").into_owned();
     }
-    if !window.can_scan {
-        return t!("ref_candidates_only").into_owned();
-    }
-    if store.scan_running() {
+    if window.can_scan && store.scan_running() {
         return t!("ref_scanning").into_owned();
     }
     if let Some(error) = store
@@ -408,6 +408,9 @@ fn evidence_note(
         .and_then(|frame| frame.block_error.as_ref())
     {
         return t!("ref_block_reason", frame = error.frame_id().0).into_owned();
+    }
+    if !window.can_scan && store.active_reference_usage().is_none() {
+        return t!("ref_candidates_only").into_owned();
     }
     match scope {
         ReferenceScope::Block => match tab.video_focus.probe {
@@ -432,6 +435,8 @@ fn evidence_note(
             if window.count(false) == 0 {
                 return if window.graph.slice().is_none() {
                     t!("ref_select_slice")
+                } else if !window.can_scan {
+                    t!("ref_no_active_slots")
                 } else {
                     t!("ref_no_slots")
                 }
@@ -543,7 +548,7 @@ pub(super) fn render_graph(
         frame: Some(graph.frame),
         title: t!("ref_current").into(),
         proof: format!("POC {}", graph.picture.poc),
-        hint: detail(window),
+        hint: detail(window, usage.is_some()),
         action: Action::Current,
         evidence: None,
         selected: true,
@@ -573,7 +578,10 @@ pub(super) fn render_graph(
     let order_tab = deck.order_tab(scope, lane.is_some(), window.view.show_order);
     let order_only = order_tab == OrderTab::Selected;
     let note = evidence_note(store, scope, window);
-    let explanation = if window.can_scan {
+    // A complete slice measurement needs neither per-pixel navigation
+    // nor the interactive GOP scan.
+    let show_usage = window.can_scan || usage.is_some();
+    let explanation = if show_usage {
         t!("ref_arrows", intro = note).into_owned()
     } else {
         note.clone()
@@ -604,7 +612,7 @@ pub(super) fn render_graph(
         .gap_2()
         .whitespace_nowrap()
         .text_color(colors::text_secondary())
-        .when(window.can_scan, |el| {
+        .when(show_usage, |el| {
             el.child(
                 div()
                     .text_color(colors::accent())

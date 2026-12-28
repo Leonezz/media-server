@@ -322,7 +322,10 @@ impl VideoProbes {
 
     /// Direct selected references can be measured without a sample trace.
     pub fn supports_reference_scan(self) -> bool {
-        matches!(self, Self::MotionGrid | Self::Regions | Self::Av2Blocks)
+        matches!(
+            self,
+            Self::MotionGrid | Self::Regions | Self::Av2Blocks | Self::CodingUnits
+        )
     }
 }
 

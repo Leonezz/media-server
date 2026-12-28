@@ -1,6 +1,8 @@
 //! Direct prediction use in one decoded picture. Keep candidate order in
 //! the session index and keep these measurements with the decoded preview.
 
+mod coding_units;
+
 use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
@@ -438,33 +440,9 @@ impl ReferenceUsage {
         {
             return None;
         }
-        let mut targets = BTreeMap::new();
-        let slices = picture
-            .into_iter()
-            .flat_map(|p| p.slices.iter())
-            .map(|slice| SliceUsage {
-                colour_plane_id: slice.colour_plane_id,
-                total: VisibleArea::default(),
-                slots: slice.lists.each_ref().map(|list| {
-                    list.iter()
-                        .map(|id| {
-                            id.map(|frame| {
-                                targets.insert(frame, VisibleArea::default());
-                                SlotUsage {
-                                    frame,
-                                    used: VisibleArea::default(),
-                                }
-                            })
-                        })
-                        .collect()
-                }),
-            })
-            .collect::<Vec<_>>();
-        let mut usage = (!targets.is_empty()).then_some(Self {
-            slices,
-            targets,
-            total: VisibleArea::default(),
-        });
+        let mut usage = picture
+            .map(Self::for_picture)
+            .filter(|u| !u.targets.is_empty());
         let mut stats = PredictionStats::default();
 
         // A joint grid contributes each visible cell once. With independent
@@ -497,7 +475,13 @@ impl ReferenceUsage {
                 |site, area| {
                     stats.observe(site.mode, site.motion);
                     if let Some(refs) = &mut usage
-                        && refs.observe(site.slice_index, site.motion, area).is_none()
+                        && refs
+                            .observe(
+                                site.slice_index,
+                                site.motion.map(|m| m.map(MotionVector::slot)),
+                                area,
+                            )
+                            .is_none()
                     {
                         // Keep complete grid counts but publish no partial slots.
                         usage = None;
@@ -508,19 +492,44 @@ impl ReferenceUsage {
         (!cancelled()).then_some((stats, usage))
     }
 
-    fn observe(
-        &mut self,
-        slice: usize,
-        motion: [Option<MotionVector>; 2],
-        area: u64,
-    ) -> Option<()> {
+    fn for_picture(picture: &PictureReferences) -> Self {
+        let mut targets = BTreeMap::new();
+        let slices = picture
+            .slices
+            .iter()
+            .map(|slice| SliceUsage {
+                colour_plane_id: slice.colour_plane_id,
+                total: VisibleArea::default(),
+                slots: slice.lists.each_ref().map(|list| {
+                    list.iter()
+                        .map(|id| {
+                            id.map(|frame| {
+                                targets.insert(frame, VisibleArea::default());
+                                SlotUsage {
+                                    frame,
+                                    used: VisibleArea::default(),
+                                }
+                            })
+                        })
+                        .collect()
+                }),
+            })
+            .collect();
+        Self {
+            slices,
+            targets,
+            total: VisibleArea::default(),
+        }
+    }
+
+    fn observe(&mut self, slice: usize, slots: [Option<usize>; 2], area: u64) -> Option<()> {
         let slice = self.slices.get_mut(slice)?;
         self.total.add_cell(area);
         slice.total.add_cell(area);
         let mut previous = None;
-        for (list, mv) in motion.into_iter().enumerate() {
-            let Some(mv) = mv else { continue };
-            let slot = slice.slots[list].get_mut(mv.slot())?.as_mut()?;
+        for (list, index) in slots.into_iter().enumerate() {
+            let Some(index) = index else { continue };
+            let slot = slice.slots[list].get_mut(index)?.as_mut()?;
             slot.used.add_cell(area);
             if previous != Some(slot.frame) {
                 self.targets.get_mut(&slot.frame)?.add_cell(area);
@@ -556,7 +565,7 @@ mod tests {
     use super::*;
     use analyzer_core::{PictureDetails, SliceKind, SubUnitId, model::BlockRect};
 
-    fn picture() -> PictureReferences {
+    pub(super) fn picture() -> PictureReferences {
         PictureReferences {
             color: None,
             dpb: Default::default(),

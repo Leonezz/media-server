@@ -82,6 +82,29 @@ struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
+    /// The VVC index owns a single picture unit per record. A reference
+    /// scan addresses that reconstruction even when its output is hidden
+    /// or the record releases an earlier picture.
+    fn vvc_analysis(s: &AnalysisSession, record: &'a MediaFrame) -> Result<Self, FrameError> {
+        use analyzer_core::presentation::ActionKind;
+
+        let mut actions = s
+            .presentation()
+            .actions_for_record(record.id)
+            .filter(|a| !matches!(a.kind, ActionKind::Configure(_)));
+        let invalid = |message| VideoIssue::Invalid(message).at(record.id, "vvc.references");
+        let (Some(ActionKind::Reconstruct(picture)), None) =
+            (actions.next().map(|a| a.kind), actions.next())
+        else {
+            return Err(invalid("Expected a single VVC reconstruction"));
+        };
+        Ok(Self {
+            record,
+            purpose: DecodePurpose::Analysis,
+            target: PictureTarget::reconstruction(s, picture).map_err(invalid)?,
+        })
+    }
+
     fn new(
         s: &AnalysisSession,
         record: &'a MediaFrame,
@@ -964,7 +987,11 @@ impl PictureDecoder for VvcDecoder {
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
-        let selection = Selection::new(s, frame, purpose)?;
+        let selection = if purpose == DecodePurpose::Analysis {
+            Selection::vvc_analysis(s, frame)?
+        } else {
+            Selection::new(s, frame, purpose)?
+        };
         replay(
             s,
             selection,

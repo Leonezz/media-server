@@ -300,18 +300,26 @@ impl DecodeJob {
                 // A best-effort preview can still have pixels. Only a verified map
                 // can distinguish an unused candidate from missing observations.
                 if matches!(&*picture.state, DecodeState::Ready(_))
-                    && let Some(map) = frame.blocks.as_ref().filter(|m| m.motion_grid().is_some())
+                    && let Some(map) = frame.blocks.as_ref()
                 {
                     #[cfg(feature = "diagnostics")]
                     let _references =
                         tracing::trace_span!(target: "analyzer::perf", "Reference usage").entered();
-                    if let Some((stats, references)) = ReferenceUsage::measure(
-                        session.picture_references(key.frame_id),
-                        frame.width(),
-                        frame.height(),
-                        |component, x, y| map.for_component(component).prediction_at(x, y),
-                        cancelled,
-                    ) {
+                    if map.coding_units().is_some()
+                        && let Some(producer) = key.selection.producer(&session, key.frame_id)
+                        && let Some(refs) = session.picture_references(producer.record)
+                    {
+                        picture.reference_usage =
+                            ReferenceUsage::from_coding_units(refs, frame, cancelled).map(Arc::new);
+                    } else if map.motion_grid().is_some()
+                        && let Some((stats, references)) = ReferenceUsage::measure(
+                            session.picture_references(key.frame_id),
+                            frame.width(),
+                            frame.height(),
+                            |component, x, y| map.for_component(component).prediction_at(x, y),
+                            cancelled,
+                        )
+                    {
                         picture.prediction_stats = Some(stats);
                         picture.reference_usage = references.map(Arc::new);
                     }
@@ -979,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn vvc_coding_units_do_not_count_as_verified_motion_coverage() {
+    fn vvc_coding_units_measure_selected_slots_without_sample_projection() {
         let bytes = include_bytes!("../../inputs/tests/vtm.vvc");
         let inspected = render_annex_b(bytes, analyzer_inputs::formats::VVC_ANNEX_B, 1);
         let image = inspected.state.frame().unwrap();
@@ -988,7 +996,72 @@ mod tests {
         assert_eq!(units.at(0, 0).unwrap().qp_y, 45);
         assert!(!map.supports_sample_trace());
         assert!(inspected.histogram.is_some());
-        assert!(inspected.reference_usage.is_none() && inspected.prediction_stats.is_none());
+        assert!(inspected.prediction_stats.is_none());
+        let usage = inspected.reference_usage.unwrap();
+        assert_eq!(usage.slot(0, 0, 0).unwrap().used, 128 * 96);
+    }
+
+    #[test]
+    fn vvc_delayed_display_measures_the_producers_actual_slice_lists() {
+        use analyzer_core::presentation::{DisplayEventId, PictureId};
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "cropped.vvc",
+            include_bytes!("../../../codec/vvc/tests/vvenc-cu.vvc")
+                .as_slice()
+                .into(),
+            None,
+        )
+        .unwrap();
+        let key = DecodeKey {
+            selection: VideoSelection::Display(DisplayEventId(0)),
+            session_id: SessionId(7),
+            frame_id: FrameId(12),
+            decode_gen: DecodeGen(1),
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        assert_eq!(
+            key.selection
+                .producer(&session, key.frame_id)
+                .unwrap()
+                .record,
+            FrameId(6)
+        );
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
+        let session = Arc::new(session);
+        queue.enqueue(key, session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let inspected = finish_video(&mut queue, done).picture;
+        let usage = inspected.reference_usage.unwrap();
+        // VTM 24.0 D_BLOCK_STATISTICS_ALL at POC 0. Clip each RefIdxLX
+        // rectangle to 188x90, retaining the partially visible last row.
+        for (list, slot, area, cells) in [
+            (0, 0, 6096, 394),
+            (0, 1, 10688, 676),
+            (1, 0, 8544, 544),
+            (1, 1, 3600, 234),
+        ] {
+            let count = usage.slot(0, list, slot).unwrap();
+            assert_eq!((count.used, count.used_cells), (area, cells));
+            assert_eq!((count.total, count.total_cells), (16920, 1081));
+        }
+        // The same record reconstructs POC 4. VTM reports no L1[1] use
+        // there, even though L0[0] selects that same target.
+        let coded = DecodeKey {
+            selection: VideoSelection::Picture(PictureId(5)),
+            decode_gen: DecodeGen(2),
+            ..key
+        };
+        assert!(coded.selection.belongs_to(&session, coded.frame_id));
+        queue.enqueue(coded, session, None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let usage = finish_video(&mut queue, done)
+            .picture
+            .reference_usage
+            .unwrap();
+        let unused = usage.slot(0, 1, 1).unwrap();
+        assert_eq!((unused.used, unused.total), (0, 16920));
+        assert_eq!(usage.slot(0, 0, 0).unwrap().used, 12824);
+        assert_eq!(usage.target(FrameId(2)).unwrap().used, 12824);
     }
 
     #[test]

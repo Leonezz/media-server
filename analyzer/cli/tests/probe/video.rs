@@ -41,18 +41,12 @@ fn av2_blocks_require_a_decoder_build() {
             4,
         );
     }
-    probe(
-        &[
-            "video",
-            "refs",
-            "../inputs/tests/svt-av2.ivf",
-            "--picture",
-            "0",
-            "--mode",
-            "used",
-        ],
-        4,
-    );
+    for file in ["../inputs/tests/svt-av2.ivf", "../inputs/tests/vtm.vvc"] {
+        probe(
+            &["video", "refs", file, "--picture", "0", "--mode", "used"],
+            4,
+        );
+    }
 }
 
 #[test]
@@ -549,14 +543,7 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
             assert!(video.get("max_trace_depth").is_none());
         }
         assert_eq!(video["trace"], "not_implemented");
-        assert_eq!(
-            video["verified_references"],
-            if codec == "av2" {
-                "available"
-            } else {
-                "not_implemented"
-            }
-        );
+        assert_eq!(video["verified_references"], "available");
         for operation in ["blocks", "motion"] {
             assert_eq!(video[operation], "available");
             probe(
@@ -570,7 +557,7 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
         );
         probe(
             &["video", "refs", file, "--picture", "0", "--mode", "used"],
-            if codec == "av2" { 0 } else { 4 },
+            0,
         );
     }
 }
@@ -666,10 +653,20 @@ fn vvc_leaf_units_are_paged_and_spatial_motion_precedes_dmvr() {
         &["video", "trace", file, "--picture", "1", "--xy", "0,0"],
         4,
     );
-    probe(
-        &["video", "refs", file, "--picture", "1", "--mode", "used"],
-        4,
-    );
+    let used = report(&[
+        "video",
+        "refs",
+        file,
+        "--picture",
+        "1",
+        "--mode",
+        "used",
+        "--require-complete",
+    ]);
+    let selected = &used["data"]["rows"][0];
+    assert_eq!(selected["reference"], cu["l0"]["reference"]);
+    assert_eq!(selected["unit_id"], cu["unit_id"]);
+    assert_eq!(selected["coverage"]["used"], 128 * 96);
 
     let file = "../../codec/vvc/tests/vvenc-cu.vvc";
     let b = report(&[
@@ -692,6 +689,65 @@ fn vvc_leaf_units_are_paged_and_spatial_motion_precedes_dmvr() {
         &["video", "blocks", file, "--picture", "3", "--xy", "188,0"],
         2,
     );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_used_references_follow_the_display_producer_and_visible_crop() {
+    let file = "../../codec/vvc/tests/vvenc-cu.vvc";
+    // VTM: POC 0 is the third reconstruction, predicting from POCs 3 and 1.
+    let used = |flag, index| {
+        report(&[
+            "video",
+            "refs",
+            file,
+            flag,
+            index,
+            "--mode",
+            "used",
+            "--require-complete",
+        ])
+    };
+    let coded = used("--picture", "2");
+    let shown = used("--display", "0");
+    assert_eq!(shown["selection"]["picture"], 2);
+    assert_eq!(shown["data"], coded["data"]);
+    let rows = coded["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    // Independent VTM 24.0 RefIdxLX rectangles, unioned by referenced
+    // picture per visible luma location (including partially cropped CUs).
+    for (row, (reference, area, cells)) in rows.iter().zip([(2, 12368, 790), (4, 12784, 818)]) {
+        assert_eq!(row["record"], 6);
+        assert_eq!(row["unit_id"], 6);
+        assert_eq!(row["reference"], reference);
+        assert_eq!(row["coverage"]["used"], area);
+        assert_eq!(row["coverage"]["used_cells"], cells);
+        assert_eq!(row["coverage"]["total"], 188 * 90);
+        assert_eq!(row["coverage"]["total_cells"], 47 * 23);
+    }
+    for (file, picture) in [
+        ("../../codec/vvc/tests/vvenc-wpp.vvc", "0"),
+        ("../../codec/vvc/tests/vtm-sbtmvp-a1.vvc", "2"),
+    ] {
+        let partial = json_status(
+            &[
+                "video",
+                "refs",
+                file,
+                "--picture",
+                picture,
+                "--mode",
+                "used",
+                "--require-complete",
+            ],
+            5,
+        );
+        assert_eq!(
+            partial["diagnostics"][0]["code"],
+            "unverified_reference_usage"
+        );
+        assert_eq!(partial["data"]["rows"], json!([]));
+    }
 }
 
 #[cfg(feature = "deep-analysis")]

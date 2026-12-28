@@ -20,6 +20,8 @@ pub(in crate::views::video) fn controls(
     let button = toggle(tool("reference-graph").label(t!("ref_graph")), graph_open)
         .tooltip(if window.can_scan {
             t!("ref_graph_hint")
+        } else if store.active_reference_usage().is_some() {
+            t!("ref_cu_usage")
         } else {
             t!("ref_candidates_only")
         })

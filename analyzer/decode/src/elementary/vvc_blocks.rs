@@ -73,6 +73,10 @@ impl Observation {
         let refs = session
             .picture_references(id)
             .ok_or(BlockMapError::Inconsistent)?;
+        let track = session
+            .frame(id)
+            .ok_or(BlockMapError::Inconsistent)?
+            .track_id;
         if (map.crop.width, map.crop.height) != picture.size()
             || refs.poc != i64::from(picture.poc())
         {
@@ -93,9 +97,13 @@ impl Observation {
                         (
                             Some(ReferenceSource::Coded(frame)),
                             VvcReferenceSource::Picture { poc, .. },
-                        ) => session
-                            .picture_references(frame)
-                            .is_some_and(|r| r.poc == i64::from(poc)),
+                        ) => {
+                            frame < id
+                                && session.frame(frame).is_some_and(|f| f.track_id == track)
+                                && session
+                                    .picture_references(frame)
+                                    .is_some_and(|r| r.poc == i64::from(poc))
+                        }
                         (
                             Some(ReferenceSource::Generated { poc }),
                             VvcReferenceSource::Generated { poc: expected },
