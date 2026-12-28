@@ -830,6 +830,423 @@ fn a_lone_clock_candidate_still_needs_a_complete_timed_picture_and_a_deadline() 
     }
 }
 
+fn open_header(pts: Option<u64>, dts: Option<u64>) -> PesHeader {
+    let mut header = PesHeader::with_timestamps(
+        stream_id::VIDEO_MIN,
+        0,
+        pts.map(Timestamp33::new_masked),
+        dts.map(Timestamp33::new_masked),
+        false,
+    )
+    .unwrap();
+    header.pes_packet_length = 0;
+    header
+}
+
+fn ts_fragment(cc: &mut u8, pusi: bool, data: &[u8]) -> Vec<u8> {
+    packetize_bytes(pid(PID), cc, pusi, None, data)
+        .unwrap()
+        .concat()
+}
+
+// The first IDR has established the clock and configuration. A failed
+// trial of the next PES must preserve every source, even across segments.
+fn check_deferred_pes(
+    raw: &mut Vec<u8>,
+    timed: bool,
+) -> (MpegTsStreamDemuxEngine, Vec<DemuxedFrame>) {
+    let mut reader = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    reader.push_bytes_traced(raw, collect(&mut frames)).unwrap();
+    let ids = reader.pending_vvc_packet_seqs().collect::<Vec<_>>();
+    let buffered = reader.total_buffered_bytes();
+    let pending = timed.then(|| ticks_to_ns_u64(STEP.into()).unwrap());
+    assert!(!ids.is_empty());
+    for ticks in [BASE + STEP, BASE + 2 * STEP] {
+        let clock = clock_packet(PID, ticks);
+        raw.extend(&clock);
+        reader
+            .push_bytes_traced(&clock, collect(&mut frames))
+            .unwrap();
+        reader.finish_segment_traced(collect(&mut frames)).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(reader.pending_vvc_dts_ns(), pending);
+        assert_eq!(reader.total_buffered_bytes(), buffered);
+        assert!(reader.pending_vvc_packet_seqs().eq(ids.iter().copied()));
+    }
+    (reader, frames)
+}
+
+#[test]
+fn unbounded_clock_probe_retains_split_headers_payload_and_the_original_timestamp() {
+    let picture = &VTM[SECOND..THIRD];
+    let parsed = VvcAnnexB::decode_exact(picture).unwrap();
+    let slice = parsed
+        .units()
+        .iter()
+        .find(|u| u.nal.header().nal_unit_type.is_vcl())
+        .unwrap();
+    let header = open_header(Some(BASE + 2 * STEP), Some(BASE + STEP));
+    let h = header.encoded_len();
+    let body = [&header.encode_to_bytes().unwrap()[..], picture].concat();
+    let cut_vcl = h + slice.nal_range.start + codec_vvc::VvcNaluHeader::LEN;
+    for prefix in [tables(), start(implicit_pair())] {
+        for cut in (1..=h + 6).chain([cut_vcl]) {
+            let mut cc = 0;
+            let mut raw = [
+                prefix.clone(),
+                pes(PID, &mut cc, Some(BASE), None, &VTM[..SECOND]),
+                clock_packet(PID, BASE),
+            ]
+            .concat();
+            let first_seq = (raw.len() / TS_PACKET_LEN) as u64;
+            raw.extend(ts_fragment(&mut cc, true, &body[..cut]));
+            let (mut reader, mut frames) = check_deferred_pes(&mut raw, cut >= h);
+            assert!(reader.pending_vvc_packet_seqs().eq([first_seq]));
+            let split = raw.len();
+            let next_seq = (split / TS_PACKET_LEN) as u64;
+            raw.extend(ts_fragment(&mut cc, false, &body[cut..]));
+            raw.extend(pes(
+                PID,
+                &mut cc,
+                Some(BASE + 3 * STEP),
+                None,
+                &VTM[THIRD..],
+            ));
+            reader
+                .push_bytes_traced(&raw[split..], collect(&mut frames))
+                .unwrap();
+            reader.finish_eof_traced(collect(&mut frames)).unwrap();
+            assert_eq!(frames.len(), 4);
+            let frame = &frames[2];
+            assert_eq!((frame.dts_ticks_rel, frame.pts_ticks_rel), (STEP, 2 * STEP));
+            assert_eq!(frame.packet_seqs.as_slice(), [first_seq, next_seq]);
+            assert_eq!(frame.vvc_source.as_ref().unwrap().pes[0].header, header);
+            assert_eq!(gather(&raw, &frame.framed_slices), picture);
+            check_source(&raw, frame, 0);
+            check_source(&raw, &frames[3], 0);
+            assert_eq!(reader.total_buffered_bytes(), 0);
+        }
+    }
+}
+
+#[test]
+fn an_open_pes_with_low_delay_or_a_split_eob_keeps_its_legal_continuation() {
+    let low_delay = timed_vtm_picture(30_000, &[0x80, 0x09, 0xc2]);
+    for cut in 0..EOB.len() {
+        let (head, continuation) = if cut == 0 {
+            (low_delay.clone(), EOS)
+        } else {
+            (
+                [&VTM[SECOND..THIRD], EOS, &EOB[..cut]].concat(),
+                &EOB[cut..],
+            )
+        };
+        for new_pes in [false, true] {
+            let mut cc = 0;
+            let mut raw = [
+                tables(),
+                pes(PID, &mut cc, Some(BASE), None, &VTM[..SECOND]),
+                clock_packet(PID, BASE),
+                encode_video_pes_packets(PID, &mut cc, BASE + STEP, None, &head),
+            ]
+            .concat();
+            let (mut reader, mut frames) = check_deferred_pes(&mut raw, true);
+            assert_eq!(reader.total_buffered_bytes(), head.len());
+            let tail = if new_pes {
+                pes(PID, &mut cc, None, None, continuation)
+            } else {
+                ts_fragment(&mut cc, false, continuation)
+            };
+            raw.extend(&tail);
+            reader
+                .push_bytes_traced(&tail, collect(&mut frames))
+                .unwrap();
+            reader.finish_eof_traced(collect(&mut frames)).unwrap();
+            assert_eq!(videos(&frames).len(), 2);
+            let frame = frames.last().unwrap();
+            assert_eq!(frame.dts_ticks_rel, STEP);
+            assert_eq!(
+                frame.vvc_source.as_ref().unwrap().pes.len(),
+                1 + usize::from(new_pes)
+            );
+            assert_eq!(
+                gather(&raw, &frame.framed_slices),
+                [&head[..], continuation].concat()
+            );
+            check_source(&raw, frame, 0);
+        }
+    }
+}
+
+#[test]
+fn two_unbounded_pes_need_a_confirmed_next_aud_and_each_own_deadline() {
+    for prefix in [tables(), start(implicit_pair())] {
+        for cut in 1..=5 {
+            let mut cc = 0;
+            let mut raw = [
+                prefix.clone(),
+                encode_video_pes_packets(PID, &mut cc, BASE, None, &VTM[..SECOND]),
+                encode_video_pes_packets(
+                    PID,
+                    &mut cc,
+                    BASE + STEP,
+                    None,
+                    &VTM[SECOND..SECOND + cut],
+                ),
+                clock_packet(PID, BASE),
+            ]
+            .concat();
+            let mut reader = MpegTsStreamDemuxEngine::new(Default::default());
+            let mut frames = vec![];
+            reader
+                .push_bytes_traced(&raw, collect(&mut frames))
+                .unwrap();
+            reader.finish_segment_traced(collect(&mut frames)).unwrap();
+            assert!(frames.is_empty());
+            assert!(reader.pending_vvc_packet_seqs().eq(2..6));
+            let rest = ts_fragment(&mut cc, false, &VTM[SECOND + cut..THIRD]);
+            raw.extend(&rest);
+            reader
+                .push_bytes_traced(&rest, collect(&mut frames))
+                .unwrap();
+            for (ticks, count) in [(BASE + STEP - 1, 1), (BASE + STEP, 2)] {
+                let clock = clock_packet(PID, ticks);
+                raw.extend(&clock);
+                reader
+                    .push_bytes_traced(&clock, collect(&mut frames))
+                    .unwrap();
+                assert_eq!(videos(&frames).len(), count);
+            }
+            assert_eq!(frames[1].packet_seqs.as_slice(), [2, 3, 4]);
+            assert_eq!(frames[2].packet_seqs.as_slice(), [5, 7]);
+            assert_eq!(reader.total_buffered_bytes(), 0);
+            for frame in videos(&frames) {
+                check_source(&raw, frame, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_open_subset_cannot_release_a_queued_base_before_its_deadline() {
+    let bytes = pictures();
+    let mut cc = 0;
+    let mut raw = [
+        start(declarations(&[(PID, 0, 4), (HIGH, 5, 5)])),
+        send(PID, &mut cc, BASE, 0, &bytes[0]),
+        clock_packet(PID, BASE),
+        send(PID, &mut cc, BASE, 1, &bytes[1]),
+        send(PID, &mut cc, BASE, 2, &bytes[2]),
+        encode_video_pes_packets(HIGH, &mut 0, BASE, Some(BASE + 3 * STEP), &bytes[3]),
+        clock_packet(PID, BASE + STEP - 1),
+    ]
+    .concat();
+    let mut reader = MpegTsStreamDemuxEngine::new(Default::default());
+    let mut frames = vec![];
+    reader
+        .push_bytes_traced(&raw, collect(&mut frames))
+        .unwrap();
+    for i in 1..=3 {
+        assert_eq!(videos(&frames).len(), i);
+        assert_eq!(
+            reader.pending_vvc_dts_ns(),
+            Some(ticks_to_ns_u64(i as i128 * i128::from(STEP)).unwrap())
+        );
+        let clock = clock_packet(PID, BASE + i as u64 * STEP);
+        raw.extend(&clock);
+        reader
+            .push_bytes_traced(&clock, collect(&mut frames))
+            .unwrap();
+    }
+    assert_eq!(videos(&frames).len(), 4);
+    assert_eq!(frames.last().unwrap().physical_pid, pid(HIGH));
+    assert_eq!(reader.pending_vvc_packet_seqs().next(), None);
+    reader.finish_eof_traced(collect(&mut frames)).unwrap();
+    for (i, frame) in videos(&frames).iter().enumerate() {
+        assert_eq!(frame.dts_ticks_rel, i as u64 * STEP);
+        assert_eq!(gather(&raw, &frame.framed_slices), bytes[i]);
+        check_source(&raw, frame, 0);
+    }
+}
+
+#[test]
+fn damaged_untimed_and_multi_picture_open_pes_wait_for_a_real_boundary() {
+    let picture = &VTM[SECOND..THIRD];
+    let mut damaged = picture.to_vec();
+    damaged[4] |= 0x80;
+    let next = [picture, &VTM[THIRD..THIRD + 5]].concat();
+    for (timed, data, delivered) in [
+        (false, picture, 1),
+        (true, &damaged, 1),
+        (true, &picture[7..], 1),
+        (true, &next, 1),
+        // One timestamp can cover only the first of the two pictures.
+        (true, &VTM[SECOND..], 2),
+    ] {
+        let header = open_header(timed.then_some(BASE + STEP), None);
+        let body = [&header.encode_to_bytes().unwrap()[..], data].concat();
+        let mut cc = 0;
+        let mut raw = [
+            tables(),
+            pes(PID, &mut cc, Some(BASE), None, &VTM[..SECOND]),
+            clock_packet(PID, BASE),
+            ts_fragment(&mut cc, true, &body),
+        ]
+        .concat();
+        let (mut reader, mut frames) = check_deferred_pes(&mut raw, timed);
+        assert_eq!(reader.total_buffered_bytes(), data.len());
+        assert!(matches!(
+            reader.finish_eof_traced(collect(&mut frames)),
+            Err(MpegTsAdapterError::UnsupportedVvc { .. }
+                | MpegTsAdapterError::DecodeVideoAccessUnit(_))
+        ));
+        assert_eq!(videos(&frames).len(), delivered);
+        for frame in videos(&frames) {
+            check_source(&raw, frame, 0);
+        }
+        assert_eq!(reader.pending_vvc_packet_seqs().next(), None);
+    }
+}
+
+#[test]
+fn unbounded_clock_probe_charges_the_entire_pes_and_header_packets() {
+    let header = open_header(Some(BASE + STEP), None);
+    let bytes = header.encode_to_bytes().unwrap();
+    for (size, max_packets) in [(SECOND, 4), (SECOND + 1, 4), (SECOND, 3)] {
+        let config = MpegTsDemuxConfig {
+            max_pes_bytes: SECOND,
+            max_pes_packets: max_packets,
+            ..Default::default()
+        };
+        let mut picture = VTM[SECOND..THIRD].to_vec();
+        picture.resize(size, 0);
+        let mut cc = 0;
+        let raw = [
+            tables(),
+            pes(PID, &mut cc, Some(BASE), None, &VTM[..SECOND]),
+            clock_packet(PID, BASE),
+            ts_fragment(&mut cc, true, &bytes[..5]),
+            ts_fragment(&mut cc, false, &[&bytes[5..], &picture].concat()),
+            clock_packet(PID, BASE + STEP),
+        ]
+        .concat();
+        let mut reader = MpegTsStreamDemuxEngine::new(config);
+        let mut frames = vec![];
+        let result = reader.push_bytes_traced(&raw, collect(&mut frames));
+        if size > SECOND {
+            assert!(
+                matches!(result, Err(MpegTsAdapterError::PesByteBudgetExceeded { pid: PID, bytes, .. }) if bytes == size)
+            );
+        } else if max_packets < 4 {
+            assert!(matches!(
+                result,
+                Err(MpegTsAdapterError::PesPacketBudgetExceeded {
+                    pid: PID,
+                    packets: 4,
+                    ..
+                })
+            ));
+        } else {
+            result.unwrap();
+            let frame = &frames[2];
+            assert_eq!(&frame.packet_seqs[..], &[6, 7, 8, 9]);
+            assert_eq!(
+                frame.vvc_source.as_ref().unwrap().pes[0]
+                    .header_slices
+                    .len(),
+                2
+            );
+            assert_eq!(gather(&raw, &frame.framed_slices), picture);
+            check_source(&raw, frame, 0);
+        }
+        assert_eq!(
+            frames.len(),
+            2 + usize::from(size == SECOND && max_packets == 4)
+        );
+        assert_eq!(reader.pending_vvc_packet_seqs().next(), None);
+    }
+}
+
+#[test]
+fn a_clock_delimited_pes_requires_a_fresh_pusi_and_recovers_at_a_timed_aud() {
+    for extra in [None, Some(EOS), Some(&VTM[THIRD..])] {
+        let mut cc = 0;
+        let mut raw = [
+            tables(),
+            pes(PID, &mut cc, Some(BASE), None, &VTM[..SECOND]),
+            clock_packet(PID, BASE),
+            encode_video_pes_packets(PID, &mut cc, BASE + STEP, None, &VTM[SECOND..THIRD]),
+            clock_packet(MID, BASE + STEP),
+            clock_packet(PID, BASE + STEP - 1),
+        ]
+        .concat();
+        let mut reader = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut frames = vec![];
+        reader
+            .push_bytes_traced(&raw, collect(&mut frames))
+            .unwrap();
+        reader.finish_segment_traced(collect(&mut frames)).unwrap();
+        assert_eq!(frames.len(), 2);
+        let pending = reader.pending_vvc_packet_seqs().collect::<Vec<_>>();
+        for stamp in [BASE + STEP, BASE + STEP + 1] {
+            let clock = clock_packet(PID, stamp);
+            raw.extend(&clock);
+            reader
+                .push_bytes_traced(&clock, collect(&mut frames))
+                .unwrap();
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[2].packet_seqs.as_slice(), pending);
+            assert_eq!(reader.pending_vvc_dts_ns(), None);
+            assert_eq!(reader.pending_vvc_packet_seqs().next(), None);
+            assert_eq!(reader.total_buffered_bytes(), 0);
+        }
+        check_source(&raw, &frames[2], 0);
+        if let Some(bytes) = extra {
+            let late = ts_fragment(&mut cc, false, bytes);
+            raw.extend(&late);
+            assert!(matches!(
+                reader.push_bytes_traced(&late, collect(&mut frames)),
+                Err(MpegTsAdapterError::UnsupportedVvc { pid: PID, .. })
+            ));
+            assert_eq!(frames.len(), 3);
+        }
+        let offset = raw.len();
+        if extra.is_some() {
+            // Recovery skips the damaged tail but keeps the first two
+            // bytes of the timed AUD across the next PUSI.
+            raw.extend(pes(
+                PID,
+                &mut cc,
+                Some(BASE + 2 * STEP),
+                None,
+                &[0x55, 0, 0],
+            ));
+            raw.extend(pes(PID, &mut cc, None, None, &VTM[2..SECOND]));
+        } else {
+            raw.extend(pes(
+                PID,
+                &mut cc,
+                Some(BASE + 2 * STEP),
+                None,
+                &VTM[THIRD..],
+            ));
+        }
+        reader
+            .push_bytes_traced(&raw[offset..], collect(&mut frames))
+            .unwrap();
+        reader.finish_eof_traced(collect(&mut frames)).unwrap();
+        assert_eq!(videos(&frames).len(), 3);
+        let last = frames.last().unwrap();
+        assert_eq!(last.after_discontinuity, extra.is_some());
+        assert_eq!(last.dts_ticks_rel, 2 * STEP);
+        if extra.is_some() {
+            assert_eq!(last.vvc_source.as_ref().unwrap().pes[0].pes_range, 1..3);
+        }
+        check_source(&raw, last, 0);
+    }
+}
+
 #[test]
 fn closing_an_unbounded_pes_at_pusi_does_not_discard_the_following_suffix() {
     for prefix in [tables(), start(implicit_pair())] {

@@ -23,7 +23,10 @@ use mpegts_formats::{
     VvcTemporalObservations, VvcTimingInfo, stream_id,
 };
 use smallvec::SmallVec;
-use wire_codec::{ByteReader, WireDecode, WireInspect, nalu::find_annexb_nalu_ranges};
+use wire_codec::{
+    ByteReader, WireDecode, WireInspect,
+    nalu::{find_annexb_nalu_ranges, start_code_len},
+};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{
@@ -140,6 +143,17 @@ impl Pending {
                 .take(PREFIX - 1)
                 .take_while(|&&b| b == 0)
                 .count()
+    }
+
+    fn can_probe_tail(&self) -> bool {
+        if !self.saw_vcl {
+            return false;
+        }
+        let suffix = &self.bytes[self.possible_aud_start()..];
+        // H.266 B.2.2: trailing_zero_8bits belong to the final byte-stream
+        // NAL. A second PES may instead carry the timestamp and just the
+        // first zeroes of a split AUD. Keep that PES intact until resolved.
+        suffix.is_empty() || self.pes.len() == 1 && suffix.iter().all(|&b| b == 0)
     }
 
     // A PES after loss can contain the end of a damaged picture before the
@@ -316,7 +330,17 @@ impl Pending {
 
 enum Drain {
     Live,
+    Pcr,
     End,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    Ready,
+    Pending(usize),
+    // One trial per unbounded PES, identified by its PUSI packet. A
+    // failed trial waits for a real boundary even if the PES keeps growing.
+    Unbounded(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -327,6 +351,39 @@ enum Proof {
 }
 
 impl RawAu {
+    // Borrow the transport owner's buffers for one transactional assembly.
+    // The header only contains scalars and shared Bytes. Packet and payload
+    // storage moves in both directions without copying the picture.
+    fn take_unbounded(pes: &mut PesBuffer, dts: i128) -> Self {
+        let PesState::Body { header, .. } = &pes.state else {
+            unreachable!("unbounded head requires a decoded header")
+        };
+        let len = pes.bytes.len();
+        Self {
+            bytes: std::mem::take(&mut pes.bytes).freeze(),
+            pes: vec![BoundPes {
+                source: VvcPesSource {
+                    header: header.clone(),
+                    header_slices: std::mem::take(&mut pes.header_slices),
+                    au_range: 0..len,
+                    pes_range: 0..len,
+                },
+                declarations: pes.vvc_declarations.clone().expect("selected VVC PES"),
+            }],
+            slices: std::mem::take(&mut pes.payload_slices),
+            packet_seqs: std::mem::take(&mut pes.packet_seqs),
+            time: Time::Queued(dts),
+            terminal: None,
+        }
+    }
+
+    fn restore_unbounded(mut self, pes: &mut PesBuffer) {
+        pes.bytes = self.bytes.into();
+        pes.header_slices = self.pes.pop().expect("single PES").source.header_slices;
+        pes.payload_slices = self.slices;
+        pes.packet_seqs = self.packet_seqs;
+    }
+
     fn dts(&self) -> i128 {
         let Time::Queued(dts) = self.time else {
             unreachable!("only timestamped AUs enter the temporal queues")
@@ -354,7 +411,16 @@ struct Elementary {
     pid: Pid,
     pending: Pending,
     ready: VecDeque<RawAu>,
-    seeking_aud: bool,
+    reception: Reception,
+}
+
+#[derive(PartialEq, Eq)]
+enum Reception {
+    SeekingAud,
+    Receiving,
+    // PCR closed the first AU of a PES with no length. A continuation
+    // cannot silently reuse that timestamp or be mistaken for an orphan.
+    AwaitingPusi,
 }
 
 impl Elementary {
@@ -362,14 +428,19 @@ impl Elementary {
         self.pid
     }
 
-    fn head(&self, pcr: Option<i128>) -> Option<i128> {
+    fn head(&self, pcr: Option<i128>, open: Option<&PesBuffer>) -> Option<(i128, Head)> {
         if let Some(au) = self.ready.front() {
-            return Some(au.dts());
+            return Some((au.dts(), Head::Ready));
+        }
+        if self.pending.bytes.is_empty() {
+            let pes = open?;
+            let dts = self.unbounded_aud(pes, pcr?)?;
+            return Some((dts, Head::Unbounded(*pes.packet_seqs.first()?)));
         }
         if !self.pending.saw_aud {
             return None;
         }
-        match self.pending.time {
+        let dts = match self.pending.time {
             Time::Queued(dts) => Some(dts),
             // Single PID: media time was already resolved at the AUD.
             // Compare the wire timestamp around the selected PCR, never
@@ -379,7 +450,34 @@ impl Elementary {
                 Some(extend_near(h.dts.or(h.pts)?.get(), pcr?))
             }
             Time::Preroll | Time::Missing => None,
+        }?;
+        Some((dts, Head::Pending(self.pending.bytes.len())))
+    }
+
+    fn unbounded_aud(&self, pes: &PesBuffer, pcr: i128) -> Option<i128> {
+        let PesState::Body {
+            header,
+            declared_payload_len: None,
+        } = &pes.state
+        else {
+            return None;
+        };
+        // H.222.0 §2.4.3.7 assigns the timestamp to the first AU starting
+        // in the PES. Do not consume a preceding fragment or search for a
+        // later AUD. §2.23.1 and H.266 B.2.2 require the leading zero_byte.
+        if self.reception == Reception::SeekingAud
+            || !stream_id::is_video(header.stream_id)
+            || start_code_len(&pes.bytes) != VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN
+        {
+            return None;
         }
+        let nal =
+            VvcNaluHeader::from_prefix(&pes.bytes[VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN..])
+                .ok()?;
+        if nal.must_discard() || nal.nal_unit_type != VvcNaluType::AudNut {
+            return None;
+        }
+        Some(extend_near(header.dts.unwrap_or(header.pts?).get(), pcr))
     }
 
     fn matches(previous: &PmtStream, next: &PmtStream) -> bool {
@@ -455,7 +553,7 @@ impl Elementary {
     // can close an unbounded PES here. The assembler still validates the AU.
     fn can_finish(&self, boundary: Boundary) -> bool {
         let p = &self.pending;
-        if p.bytes.is_empty() || self.seeking_aud {
+        if p.bytes.is_empty() || self.reception == Reception::SeekingAud {
             return false;
         }
         boundary == Boundary::Eof
@@ -477,10 +575,15 @@ impl Elementary {
         if !stream_id::is_video(header.stream_id) {
             return Err(self.unsupported("expected a video PES stream_id"));
         }
+        if self.reception == Reception::AwaitingPusi {
+            self.reception = Reception::Receiving;
+        }
         let pending = &mut self.pending;
         let offset = pending.bytes.len();
         let len = pes.bytes.len();
-        if len == 0 || (self.seeking_aud && offset == 0 && header.pts.is_none()) {
+        if len == 0
+            || (self.reception == Reception::SeekingAud && offset == 0 && header.pts.is_none())
+        {
             return Ok(false);
         }
         if offset == 0 {
@@ -503,9 +606,12 @@ impl Elementary {
                 pes_range: 0..len,
             },
         });
-        if self.seeking_aud {
-            self.seeking_aud = !pending.seek_aud();
-            return Ok(!self.seeking_aud);
+        if self.reception == Reception::SeekingAud {
+            if !pending.seek_aud() {
+                return Ok(false);
+            }
+            self.reception = Reception::Receiving;
+            return Ok(true);
         }
         Ok(offset == 0)
     }
@@ -533,7 +639,7 @@ struct DecodeOrder {
     pcr: Option<i128>,
     // Repeated PCRs cannot resolve a low-delay HRD exception or missing
     // parameter history. Try again only once the next head changes.
-    waiting_for_head: Option<(i128, Option<usize>)>,
+    waiting_for_head: Option<(i128, Head)>,
     bytes: usize,
     packets: usize,
 }
@@ -554,7 +660,7 @@ fn extend_near(raw: u64, reference: i128) -> i128 {
 pub(super) struct VvcOutput<'a> {
     pub(super) clock: &'a mut TsClockUnwrapper,
     pub(super) generation: &'a mut u64,
-    pub(super) active_pes: &'a HashMap<u16, PesBuffer>,
+    pub(super) active_pes: &'a mut HashMap<u16, PesBuffer>,
     pub(super) emit: &'a mut dyn FnMut(DemuxedFrame),
 }
 
@@ -634,7 +740,11 @@ impl VvcStream {
                     pid: e.stream.elementary_pid,
                     pending: Pending::default(),
                     ready: VecDeque::new(),
-                    seeking_aud: remapped,
+                    reception: if remapped {
+                        Reception::SeekingAud
+                    } else {
+                        Reception::Receiving
+                    },
                 })
                 .collect(),
             declarations: program
@@ -783,11 +893,20 @@ impl VvcStream {
         self.recovering
     }
 
+    pub(super) fn check_continuation(&self, pid: Pid) -> Result<()> {
+        if let Some(e) = self.elements.iter().find(|e| e.pid() == pid)
+            && e.reception == Reception::AwaitingPusi
+        {
+            return Err(e.unsupported("payload after a clock-delimited VVC AU without a new PES"));
+        }
+        Ok(())
+    }
+
     pub(super) fn discard(&mut self) {
         for e in &mut self.elements {
             e.pending = Pending::default();
             e.ready = VecDeque::new();
-            e.seeking_aud = true;
+            e.reception = Reception::SeekingAud;
         }
         self.observations.reset();
         self.order = DecodeOrder::default();
@@ -846,7 +965,7 @@ impl VvcStream {
         if self.elements[index].append(pes)? {
             self.begin(index, out.clock)?;
         }
-        if self.elements[index].seeking_aud {
+        if self.elements[index].reception == Reception::SeekingAud {
             return self.elements[index].check_pending_budget(config);
         }
         while let Some(len) = self.elements[index].pending.boundary(pid)? {
@@ -943,7 +1062,7 @@ impl VvcStream {
                 let Some(au) = e.ready.back() else { continue };
                 (au.dts(), au.terminal == Some(VvcNaluType::EobNut))
             } else {
-                if e.seeking_aud || !p.saw_aud || !p.saw_vcl {
+                if e.reception == Reception::SeekingAud || !p.saw_aud || !p.saw_vcl {
                     return false;
                 }
                 let dts = match p.time {
@@ -984,7 +1103,7 @@ impl VvcStream {
             if e.can_finish(boundary) {
                 let (au, _) = e.pending.take(e.pending.bytes.len());
                 self.queue(index, au, config, &mut out)?;
-            } else if boundary == Boundary::Eof && e.seeking_aud {
+            } else if boundary == Boundary::Eof && e.reception == Reception::SeekingAud {
                 e.pending = Pending::default();
             }
         }
@@ -1016,31 +1135,60 @@ impl VvcStream {
         let ticks = self.order.extend(pcr.base);
         self.order.first.get_or_insert(ticks);
         self.order.pcr = Some(ticks);
-        self.drain(Drain::Live, &mut out)
+        self.drain(Drain::Pcr, &mut out)
     }
 
     fn drain(&mut self, mode: Drain, out: &mut VvcOutput<'_>) -> Result<()> {
-        while let Some((dts, index)) = self
-            .elements
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| e.head(self.order.pcr).map(|time| (time, i)))
-            .min()
-        {
+        loop {
+            // Only an actual selected PCR, after processing its TS packet,
+            // may probe an open PES. A segment boundary or a previous PCR
+            // observed before this PES began is insufficient.
+            let head = |e: &Elementary| {
+                let open = if matches!(mode, Drain::Pcr) && self.last_config.is_some() {
+                    out.active_pes.get(&e.pid().get())
+                } else {
+                    None
+                };
+                e.head(self.order.pcr, open)
+            };
+            let Some((dts, index, kind)) = self
+                .elements
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| head(e).map(|(time, kind)| (time, i, kind)))
+                .min_by_key(|&(time, i, _)| (time, i))
+            else {
+                return Ok(());
+            };
             let selected = &self.elements[index];
-            let pending = selected.ready.is_empty();
-            let mut proof = if pending {
+            let pid = selected.pid().get();
+            let mut proof = if kind != Head::Ready {
                 // §§2.23.2–3 require all bytes at DTS even when no later
-                // picture has arrived. Probe the complete bounded payload
-                // first: low-delay HRD can still allow a late continuation.
-                let p = &selected.pending;
-                if !matches!(mode, Drain::Live)
-                    || self.order.pcr.is_none_or(|ticks| ticks < dts)
-                    || out.active_pes.contains_key(&selected.pid().get())
-                    || !p.saw_vcl
-                    || !p.ends_at_declared_length()
-                    || p.possible_aud_start() != p.bytes.len()
-                {
+                // picture has arrived. Probe before committing: low-delay
+                // HRD can still allow a late continuation.
+                let Some(ticks) = self.order.pcr.filter(|&t| t >= dts) else {
+                    return Ok(());
+                };
+                if matches!(mode, Drain::End) {
+                    return Ok(());
+                }
+                if matches!(kind, Head::Pending(_)) {
+                    // A PUSI closes an unbounded PES, but the new PES can
+                    // continue its picture. A later timed AUD at byte zero
+                    // rules out a continuation even for two such PESs.
+                    let delimited = match out.active_pes.get(&pid) {
+                        Some(pes) => {
+                            matches!(mode, Drain::Pcr)
+                                && selected
+                                    .unbounded_aud(pes, ticks)
+                                    .is_some_and(|next| next > dts)
+                        }
+                        None => selected.pending.ends_at_declared_length(),
+                    };
+                    if !delimited || !selected.pending.can_probe_tail() {
+                        return Ok(());
+                    }
+                } else if self.order.committed.is_some_and(|last| dts <= last) {
                     return Ok(());
                 }
                 Proof::ClockTail
@@ -1053,14 +1201,20 @@ impl VvcStream {
                 }
                 // A confirmed AUD and its PES timestamp can bound the next
                 // AU without assuming that its final NAL is complete.
-                let head = if let Some(time) = e.head(self.order.pcr) {
+                let other = if let Some((time, other)) = head(e) {
+                    if matches!(other, Head::Unbounded(_)) && proof == Proof::Ordered {
+                        if self.order.pcr.is_none_or(|ticks| ticks < dts) {
+                            return Ok(());
+                        }
+                        proof = Proof::Clock;
+                    }
                     time
                 } else if !e.pending.bytes.is_empty() {
                     return Ok(());
                 } else {
                     match mode {
                         Drain::End => continue,
-                        Drain::Live
+                        Drain::Live | Drain::Pcr
                             if self.order.pcr.is_some_and(|ticks| ticks >= dts)
                                 && !out.active_pes.contains_key(&e.pid().get()) =>
                         {
@@ -1072,11 +1226,11 @@ impl VvcStream {
                         _ => return Ok(()),
                     }
                 };
-                if head == dts {
+                if other == dts {
                     return Err(e.unsupported("duplicate DTS across VVC elementary streams"));
                 }
             }
-            let key = (dts, pending.then_some(selected.pending.bytes.len()));
+            let key = (dts, kind);
             if proof != Proof::Ordered
                 && ((self.last_config.is_none() && index != 0)
                     || self.order.waiting_for_head == Some(key))
@@ -1085,33 +1239,40 @@ impl VvcStream {
                 return Ok(());
             }
             let e = &mut self.elements[index];
-            let au = if pending {
-                e.pending.take_for_probe()
-            } else {
-                e.ready.pop_front().expect("selected head")
+            let au = match kind {
+                Head::Ready => e.ready.pop_front().expect("selected head"),
+                Head::Pending(_) => e.pending.take_for_probe(),
+                Head::Unbounded(_) => {
+                    RawAu::take_unbounded(out.active_pes.get_mut(&pid).expect("selected PES"), dts)
+                }
             };
             let bytes = au.bytes.len();
             let packets = au.packet_seqs.len();
             if let Some(deferred) = self.emit(index, au, proof, out)? {
                 let e = &mut self.elements[index];
-                if pending {
-                    e.pending.restore_probe(deferred);
-                } else {
-                    e.ready.push_front(deferred);
+                match kind {
+                    Head::Ready => e.ready.push_front(deferred),
+                    Head::Pending(_) => e.pending.restore_probe(deferred),
+                    Head::Unbounded(_) => deferred
+                        .restore_unbounded(out.active_pes.get_mut(&pid).expect("selected PES")),
                 }
                 self.order.waiting_for_head = Some(key);
                 return Ok(());
             }
             self.order.waiting_for_head = None;
             self.order.committed = Some(dts);
-            if pending {
-                self.elements[index].pending = Pending::default();
-            } else {
-                self.order.bytes -= bytes;
-                self.order.packets -= packets;
+            match kind {
+                Head::Ready => {
+                    self.order.bytes -= bytes;
+                    self.order.packets -= packets;
+                }
+                Head::Pending(_) => self.elements[index].pending = Pending::default(),
+                Head::Unbounded(_) => {
+                    out.active_pes.remove(&pid);
+                    self.elements[index].reception = Reception::AwaitingPusi;
+                }
             }
         }
-        Ok(())
     }
 
     // Returning the raw AU defers an unproven clock boundary. No decoder,
@@ -1144,6 +1305,14 @@ impl VvcStream {
             )
             .with_reason(e.diagnostic())
         })?;
+        let eos = stream.units().last().filter(|u| {
+            !u.nal.must_discard() && u.nal.header().nal_unit_type == VvcNaluType::EosNut
+        });
+        // Zeroes following EOS may still start its optional EOB in the
+        // next fragment. Keep the prefix attached to this picture.
+        if proof == Proof::ClockTail && eos.is_some_and(|u| u.packet.end != u.nal_range.end) {
+            return Ok(Some(raw));
+        }
         if self.recovering
             && (index != 0
                 || !stream
@@ -1212,9 +1381,10 @@ impl VvcStream {
         if self.elements.len() > 1 {
             self.check_base_sets(index, &unit)?;
         }
-        self.tail = match raw.terminal {
-            Some(VvcNaluType::EosNut) => SegmentTail::Eos(physical_pid),
-            _ => SegmentTail::Open,
+        self.tail = if eos.is_some() {
+            SegmentTail::Eos(physical_pid)
+        } else {
+            SegmentTail::Open
         };
         let time = match raw.time {
             Time::Queued(_) => Time::from_header(&raw.pes[0].source.header, out.clock)?,

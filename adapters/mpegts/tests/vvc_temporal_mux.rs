@@ -13,7 +13,7 @@ use mpegts_formats::{
     PesHeader, Pid, PmtSection, TS_PACKET_LEN, TsDescriptor, TsPacket, VvcTemporalPlan,
     VvcTemporalRange,
 };
-use wire_codec::WireDecode;
+use wire_codec::{WireDecode, WireEncode};
 
 const B: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
 const CRA: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-cra.vvc");
@@ -714,57 +714,103 @@ fn the_selected_clock_releases_the_last_vvc_picture_during_an_audio_tail() {
         }
         assert_eq!(check_clock(&out, VVENC_RATE, 2_700_000), 12);
 
-        let mut reader = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
-            strict_eof: true,
-            ..Default::default()
-        });
-        let mut video = Vec::new();
-        let mut audio = 0;
-        // Check every packet, including the pause window (62–72 and 83).
-        // The two PCR intervals cross the final deadlines in one or two steps.
-        let (packets, trailing) = out.as_chunks::<TS_PACKET_LEN>();
-        assert!(trailing.is_empty());
-        for (i, bytes) in packets.iter().enumerate() {
-            reader
-                .push_bytes_traced(bytes, |event| {
-                    if let DemuxTraceEvent::Frame(frame) = event {
-                        match frame.frame {
-                            MediaFrame::Video { .. } => video.push(*frame),
-                            MediaFrame::Audio { .. } => audio += 1,
-                            _ => {}
-                        }
-                    }
-                })
-                .unwrap();
-            if i + 1 < tail {
-                continue;
-            }
-            let clock = mpeg2_formats::signed_mod33_diff(reader.latest_pcr().unwrap().base, ORIGIN);
-            // On a single PID the last AUD already delimited picture 11.
-            let due = if clock >= 41_250 {
-                12
-            } else if layered && clock < 37_500 {
-                10
-            } else {
-                11
-            };
-            assert_eq!(video.len(), due, "packet {}", i + 1);
-            let pending = (due < 12).then(|| ticks_to_ns_u64(due as i128 * 3750).unwrap());
-            assert_eq!(reader.pending_vvc_dts_ns(), pending, "packet {}", i + 1);
-            assert_eq!(reader.pending_vvc_packet_seqs().count(), 12 - due);
-        }
-        assert_eq!((video.len(), audio), (12, 149));
-        assert_eq!(reader.total_buffered_bytes(), 0);
-        assert_eq!(reader.cc_discontinuities(), 0);
-        for (i, frame) in video.iter().enumerate() {
-            assert_eq!(frame.dts_ticks_rel, i as u64 * 3750);
-            assert_eq!(frame.pts_ticks_rel, (POC[i] + 8) * 3750);
-            assert_delivered_picture(picture(frame), &units[i]);
-        }
-        reader
-            .finish_eof_traced(|e| assert!(!matches!(e, DemuxTraceEvent::Frame(_))))
+        // The final picture fits one TS packet. Keep all clock, timestamp
+        // and CC fields while moving stuffing to Annex B trailing_zero_8bits
+        // or omitting the video PES length (§2.4.3.7).
+        let last_pid = if layered { TOP } else { BASE };
+        let (seq, packet) = packets(&out[..tail * TS_PACKET_LEN])
+            .enumerate()
+            .filter(|(_, pkt)| pkt.pid.get() == last_pid && pkt.payload_unit_start_indicator)
+            .last()
             .unwrap();
+        let last = seq * TS_PACKET_LEN..(seq + 1) * TS_PACKET_LEN;
+        let (header, picture) = PesHeader::decode_prefix(packet.payload.clone()).unwrap();
+        assert_eq!(header.payload_len(), Some(picture.len()));
+        for (unbounded, zeros) in [(false, 0), (false, 1), (true, 0), (true, 3)] {
+            let mut pkt = packet.clone();
+            let mut h = header.clone();
+            h.pes_packet_length = if unbounded {
+                0
+            } else {
+                h.pes_packet_length + zeros as u16
+            };
+            pkt.adaptation_field.as_mut().unwrap().stuffing_len -= zeros;
+            let mut payload = h.encode_to_bytes().unwrap().to_vec();
+            payload.extend_from_slice(&picture);
+            payload.resize(payload.len() + zeros, 0);
+            pkt.payload = Bytes::from(payload);
+            out[last.clone()].copy_from_slice(&pkt.encode_to_bytes().unwrap());
+            let frame = check_audio_tail(&out, &units, tail, layered || unbounded);
+            let source = frame.vvc_source.unwrap();
+            assert_eq!(source.pes.len(), 1);
+            assert_eq!(source.pes[0].header, h);
+            assert_eq!(source.pes[0].pes_range, 0..picture.len() + zeros);
+            assert_eq!(
+                source.nals.last().unwrap().packet.end,
+                picture.len() + zeros
+            );
+            assert_eq!(&frame.packet_seqs[..], &[seq as u64]);
+        }
     }
+}
+
+fn check_audio_tail(
+    out: &[u8],
+    units: &[VvcAccessUnit],
+    tail: usize,
+    waits_for_pcr: bool,
+) -> DemuxedFrame {
+    let mut reader = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+        strict_eof: true,
+        ..Default::default()
+    });
+    let mut video = Vec::new();
+    let mut audio = 0;
+    // Check every packet, including the pause window (62–72 and 83).
+    // The two PCR intervals cross the final deadlines in one or two steps.
+    let (packets, trailing) = out.as_chunks::<TS_PACKET_LEN>();
+    assert!(trailing.is_empty());
+    for (i, bytes) in packets.iter().enumerate() {
+        reader
+            .push_bytes_traced(bytes, |event| {
+                if let DemuxTraceEvent::Frame(frame) = event {
+                    match frame.frame {
+                        MediaFrame::Video { .. } => video.push(*frame),
+                        MediaFrame::Audio { .. } => audio += 1,
+                        _ => {}
+                    }
+                }
+            })
+            .unwrap();
+        if i + 1 < tail {
+            continue;
+        }
+        let clock = mpeg2_formats::signed_mod33_diff(reader.latest_pcr().unwrap().base, ORIGIN);
+        // Only a complete single-PID PES already delimited picture 11.
+        let due = if clock >= 41_250 {
+            12
+        } else if waits_for_pcr && clock < 37_500 {
+            10
+        } else {
+            11
+        };
+        assert_eq!(video.len(), due, "packet {}", i + 1);
+        let pending = (due < 12).then(|| ticks_to_ns_u64(due as i128 * 3750).unwrap());
+        assert_eq!(reader.pending_vvc_dts_ns(), pending, "packet {}", i + 1);
+        assert_eq!(reader.pending_vvc_packet_seqs().count(), 12 - due);
+    }
+    assert_eq!((video.len(), audio), (12, 149));
+    assert_eq!(reader.total_buffered_bytes(), 0);
+    assert_eq!(reader.cc_discontinuities(), 0);
+    for (i, frame) in video.iter().enumerate() {
+        assert_eq!(frame.dts_ticks_rel, i as u64 * 3750);
+        assert_eq!(frame.pts_ticks_rel, (POC[i] + 8) * 3750);
+        assert_delivered_picture(picture(frame), &units[i]);
+    }
+    reader
+        .finish_eof_traced(|e| assert!(!matches!(e, DemuxTraceEvent::Frame(_))))
+        .unwrap();
+    video.pop().unwrap()
 }
 
 #[test]

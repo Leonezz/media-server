@@ -1137,7 +1137,7 @@ impl MpegTsStreamDemuxEngine {
                         VvcOutput {
                             clock: &mut self.clock,
                             generation: &mut self.vvc_config_generation,
-                            active_pes: &self.pes_buffers,
+                            active_pes: &mut self.pes_buffers,
                             emit: &mut |df| on_event(DemuxTraceEvent::Frame(Box::new(df))),
                         },
                     )
@@ -1276,7 +1276,7 @@ impl MpegTsStreamDemuxEngine {
                     VvcOutput {
                         clock: &mut self.clock,
                         generation: &mut self.vvc_config_generation,
-                        active_pes: &self.pes_buffers,
+                        active_pes: &mut self.pes_buffers,
                         emit: &mut |df| on_event(DemuxTraceEvent::Frame(Box::new(df))),
                     },
                 )
@@ -1567,7 +1567,7 @@ impl MpegTsStreamDemuxEngine {
                     VvcOutput {
                         clock: &mut self.clock,
                         generation: &mut self.vvc_config_generation,
-                        active_pes: &self.pes_buffers,
+                        active_pes: &mut self.pes_buffers,
                         emit: &mut |df| on_event(DemuxTraceEvent::Frame(Box::new(df))),
                     },
                 )
@@ -1689,6 +1689,11 @@ impl MpegTsStreamDemuxEngine {
         }
 
         let Some(mut pes) = self.pes_buffers.remove(&pid_u16) else {
+            if !pkt.payload.is_empty()
+                && let Some(stream) = &self.vvc
+            {
+                stream.check_continuation(pkt.pid)?;
+            }
             return Ok(());
         };
         pes.packets += 1;
@@ -1858,7 +1863,7 @@ impl MpegTsStreamDemuxEngine {
                         VvcOutput {
                             clock: &mut self.clock,
                             generation: &mut self.vvc_config_generation,
-                            active_pes: &self.pes_buffers,
+                            active_pes: &mut self.pes_buffers,
                             emit: on_frame,
                         },
                     )
