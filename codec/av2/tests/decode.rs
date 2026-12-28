@@ -91,6 +91,9 @@ mod hash;
 #[path = "decode/mfh.rs"]
 mod mfh;
 
+#[path = "decode/mlayer.rs"]
+mod mlayer;
+
 #[path = "decode/multistream.rs"]
 mod multistream;
 

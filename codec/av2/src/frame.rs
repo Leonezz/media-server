@@ -118,6 +118,7 @@ struct ReferencePicture {
     header: crate::obu::Av2ObuHeader,
     shown: bool,
     showable: bool,
+    scaled_prediction: bool,
     inter: bool,
     quantization: quantization::ReferenceQuantization,
     ref_count: u8,

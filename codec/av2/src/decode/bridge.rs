@@ -179,8 +179,8 @@ impl References {
         }
     }
 
-    // 4:2:2 and 4:4:4 cannot source a bridge. Retain only the verified
-    // intermediate output hashes for later show-existing instructions.
+    // Checked producers cannot source a bridge. Retain the verified
+    // ungrained hashes for later show-existing instructions.
     pub(super) fn observe_verified(
         &mut self,
         frame: &Av2CodedFrame,
@@ -296,6 +296,7 @@ impl References {
             crop,
             chroma: seq.prefix.chroma_format_idc,
             order_hint: info.order_hint,
+            requires_raw_hash: false,
         })
     }
 }

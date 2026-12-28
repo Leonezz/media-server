@@ -691,8 +691,7 @@ fn classify(
                         layer[0].header.obu_type == Kind::ClosedLoopKey
                             && layer[0].info.has_all_tiles()
                             && layer.iter().all(|frame| {
-                                frame.config.syntax().prefix.max_mlayer_id == 0
-                                    && frame.info.header_bits().is_some()
+                                frame.info.header_bits().is_some()
                                     && !frame.info.missing_reference_history()
                             })
                     }) =>

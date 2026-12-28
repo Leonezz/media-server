@@ -1,0 +1,507 @@
+//! AVM 1.0.0 scalable_encoder, two embedded layers of an 8-bit I420
+//! ramp. The local LCR references no global record. Both layers of each
+//! shown TU use the same order hint. The scaled cases include AVM's raw
+//! MD5s, alternating whole-picture and per-plane suffix declarations.
+//! The expected SHA-256 digests are over the independent avmdec output.
+
+use super::*;
+use codec_av2::{
+    assembly::{Av2AssemblyError, Av2Output},
+    decode::{ReconstructionHistory, check_unit},
+    errors::Av2CodecError,
+    frame::{Av2FrameContext, Av2FrameInfo, Av2FrameSources, Av2ReferenceSources},
+};
+use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncode, WireInspect, WireInspectWith};
+
+const TIP: &[u8] = include_bytes!("../data/avm-mlayer-tip.obu");
+const SCALED: &[u8] = include_bytes!("../data/avm-mlayer-scaled.obu");
+const MISMATCH: &[u8] = include_bytes!("../data/avm-mlayer-mismatch.obu");
+const FOUR: &str = "a549bf871390547c90e7cc2430c8d4d043f1e3ebb1c5e29ed5cf6ef43db6d8f3";
+const FIVE: &str = "2c6e9c6c0956bd1f402365cb4c144f668323bbac6f4dd7aca8e0696a2973ae3b";
+const SCALED_HASH: &str = "57ccb16fd72bd35e260f7ac93a29c80c2eb3746632bf7a4db4abc966253ce0ca";
+
+fn units(data: &[u8]) -> Vec<Av2TemporalUnit> {
+    assemble(data, &[(0, data.len())])
+}
+
+fn dependencies() -> Vec<u8> {
+    // Explicit M1 and T1 dependency rows, then the second TU at T1.
+    let mut bytes = [
+        &TIP[..17],
+        &[0x19, 4, 0x88, 0x0a, 0x24, 0xca, 0xbf, 0xfe, 0x2f, 0xe7],
+        &TIP[26..113],
+    ]
+    .concat();
+    bytes[90] |= 1;
+    bytes[102] |= 1;
+    bytes
+}
+
+fn key(bytes: &mut Vec<u8>, layer: u8, slot: u8) {
+    bytes.extend([32, 0x90, layer << 5, TIP[44], slot << 1]);
+    bytes.extend(&TIP[46..74]);
+}
+
+fn three_keys() -> Vec<u8> {
+    // One CLK for each M. Only the first resets the shared DPB.
+    let mut bytes = vec![
+        1, 8, 0x18, 4, 0x88, 0x0a, 1, 0x45, 0x5f, 0xff, 3, 0xcc, 0, 0, 1, 0xed, 0xdc, 0xd0, 0x13,
+        0x57, 0xe7, 0x77, 0xea, 0x4d, 0xcc, 0xad, 0x20,
+    ];
+    bytes.extend(&TIP[42..74]);
+    key(&mut bytes, 1, 5);
+    key(&mut bytes, 2, 6);
+    bytes.extend([
+        1, 8, 4, 0xb0, 0x40, 0xe8, 0x0c, 1, 8, 4, 0xb0, 0x20, 0xc0, 0x14, 1, 8, 4, 0xb0, 0x40,
+        0xf0, 0x1c,
+    ]);
+    bytes
+}
+
+fn explicit_slot() -> Vec<u8> {
+    // With both slots 0 and 5 populated, M1 explicitly selects M0.
+    let mut bytes = [&TIP[..2], &TIP[17..74]].concat();
+    bytes[6] = 0;
+    bytes[17] |= 4;
+    key(&mut bytes, 1, 5);
+    bytes.extend([
+        1, 8, 11, 0x9c, 0x20, 0xf8, 9, 0x32, 0x24, 0x34, 0x87, 0xc0, 8, 0x81,
+    ]);
+    bytes
+}
+
+fn full_refresh() -> Vec<u8> {
+    let mut data = TIP[..42].to_vec();
+    data[36] &= !8; // disable short refresh syntax
+    data.extend([
+        32, 0x10, 0xf0, 0, 0x11, 0xa4, 0x3c, 0x0b, 0xd7, 0x9d, 0xfc, 0,
+    ]);
+    data.extend(&TIP[53..74]);
+    // Refresh slots 1 and 2, then redisplay the alias at 2.
+    data.extend([
+        11, 0x9c, 0x20, 0xf8, 0, 0x0d, 0x21, 0xa4, 0x3e, 0, 0x40, 0x81, 1, 8, 4, 0xb0, 0x20, 0xd0,
+        0x0c,
+    ]);
+    data
+}
+
+fn no_refresh() -> Vec<u8> {
+    // The M1 inter frame has no index following has_refresh_frame_flags.
+    [
+        &TIP[..74],
+        &[10, 0x9c, 0x20, 0xf8, 0, 0x90, 0xd2, 0x1f, 0, 0x20, 0x81],
+        &TIP[86..113],
+    ]
+    .concat()
+}
+
+fn redisplays() -> Vec<u8> {
+    // A hidden M0 replaces the old M1 in slot 1. First show the key,
+    // then show that M0 from M1 with a derived and an explicit hint.
+    // A subsequent inter picture still predicts from slots [1, 0].
+    [
+        &TIP[..86],
+        &[
+            1, 8, 11, 0x1c, 0xf0, 8, 0x99, 0x0d, 0x21, 0xf0, 3, 0, 0x8a, 0x34, 3, 0x30, 0xc0, 0x0c,
+            1, 8, 3, 0xb0, 0x20, 0xce, 1, 8, 4, 0xb0, 0x20, 0xc8, 0x1c, 1, 8, 12, 0x9c, 0x20, 0xf8,
+            0x21, 0x51, 0x0d, 0x21, 0xf0, 0x2f, 0x0c, 0x91, 0xb0,
+        ],
+    ]
+    .concat()
+}
+
+fn independent_key() -> Vec<u8> {
+    let mut bytes = SCALED[..85].to_vec();
+    key(&mut bytes, 1, 5);
+    bytes.extend([1, 8, 4, 0xb0, 0x20, 0xe8, 0x0c]);
+    bytes
+}
+
+fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usize>, Vec<u8>) {
+    let mut decoder = Decoder::new(mode);
+    let mut sources = Av2ReferenceSources::default();
+    let mut pictures = Vec::new();
+    let mut shown = Vec::new();
+    for unit in stream {
+        for (i, frame) in unit.frames().iter().enumerate() {
+            let id = pictures.len();
+            let source = sources.observe(frame, i == 0, id).unwrap();
+            let pic = decoder.decode_frame(unit, i).unwrap();
+            match source {
+                Av2FrameSources::ShowExisting(slot) => {
+                    assert!(pic.is_none());
+                    shown.push(slot);
+                }
+                Av2FrameSources::References(list) => {
+                    assert!(list.iter().all(Option::is_some));
+                    assert!(pic.is_some());
+                    if frame.output() == Av2Output::Immediate {
+                        shown.push(id);
+                    }
+                }
+            }
+            pictures.push(pic);
+        }
+    }
+    let bytes = shown
+        .iter()
+        .flat_map(|&i| grain::visible_bytes(pictures[i].as_ref().unwrap()))
+        .collect();
+    (shown, bytes)
+}
+
+#[test]
+fn projected_dependencies_keep_the_original_wire_and_ordered_producers() {
+    for (data, temporal) in [(TIP[..113].to_vec(), false), (dependencies(), true)] {
+        let stream = units(&data);
+        let mut history = None;
+        let mut original = Vec::new();
+        let mut refs = Av2ReferenceSources::default();
+        let mut producers = Vec::new();
+        let seq = &data[17..42 + usize::from(temporal)];
+        let report = Av2Obu::inspect_slice(seq);
+        assert_eq!(report.parsed.unwrap(), Av2Obu::decode_exact(seq).unwrap());
+        assert!(report.tree.diagnostics.is_empty());
+        assert!(!report.tree.output_budget_exhausted);
+        let count = report
+            .tree
+            .find_by_path("open_bitstream_unit.sequence_header_obu.seq_max_mlayer_cnt_minus_1")
+            .unwrap();
+        assert_eq!(count.value, SyntaxValue::UInt(1));
+        assert_eq!(count.span.start, BitPos::from_total_bits(0, 41));
+        assert_eq!(count.span.end, BitPos::from_total_bits(0, 42));
+        assert_eq!(
+            report.tree.node_at_bit(count.span.start),
+            BitHit::Node(count.id)
+        );
+        for (t, unit) in stream.iter().enumerate() {
+            assert_eq!(unit.is_closed_random_access(), t == 0);
+            check_unit(unit).unwrap();
+            history = Some(ReconstructionHistory::advance(history.as_ref(), unit).unwrap());
+            for record in unit.obus() {
+                assert_eq!(record.offset, original.len());
+                original.extend(record.obu.encode_to_vec().unwrap());
+            }
+            for (m, frame) in unit.frames().iter().enumerate() {
+                assert_eq!(frame.header().mlayer_id() as usize, m);
+                assert_eq!(frame.header().tlayer_id(), u8::from(temporal && t == 1));
+                assert_eq!(frame.info().display_order_hint(), Some(t as i32));
+                let state = refs.snapshot_for(frame).restore();
+                let report = Av2FrameInfo::inspect_bytes_with(
+                    unit.obus()[frame.obu_range().start].obu.payload().clone(),
+                    Av2FrameContext {
+                        header: frame.header(),
+                        sequence: frame.config().sequence(),
+                        multi_frame: frame.config().multi_frame(),
+                        references: Some(&state),
+                        first_picture_in_tu: m == 0,
+                    },
+                );
+                assert_eq!(&report.parsed.unwrap(), frame.info());
+                assert!(report.tree.diagnostics.is_empty());
+                assert!(!report.tree.output_budget_exhausted);
+                let index = report
+                    .tree
+                    .find_by_path("frame_header_info.parameters.frame_to_refresh")
+                    .unwrap();
+                let start = if m + t == 0 { 12 } else { 16 };
+                assert_eq!(index.value, SyntaxValue::UInt((m + t) as u64));
+                assert_eq!(index.span.start, BitPos::from_total_bits(0, start));
+                assert_eq!(index.span.end, BitPos::from_total_bits(0, start + 3));
+                assert_eq!(
+                    report.tree.node_at_bit(index.span.start),
+                    BitHit::Node(index.id)
+                );
+                producers.push(refs.observe(frame, m == 0, producers.len()).unwrap());
+            }
+        }
+        assert_eq!(original, data);
+        use Av2FrameSources::References;
+        assert_eq!(
+            producers,
+            [
+                References(vec![]),
+                References(vec![Some(0)]),
+                References(vec![Some(0)]),
+                References(vec![Some(2), Some(0)])
+            ]
+        );
+        let pictures = decode(&stream);
+        assert!(pictures.iter().all(|pic| !pic.requires_raw_hash()));
+        assert_eq!(pixel_hash(&pictures), FOUR);
+    }
+}
+
+#[test]
+fn sparse_layers_and_repeated_keys_reset_once_per_stream() {
+    let single = [&TIP[..74], &TIP[86..100], &TIP[113..122]].concat();
+    let stream = units(&single);
+    assert!(stream[0].is_closed_random_access());
+    assert_eq!(
+        pixel_hash(&decode(&stream)),
+        "b0840e080d857f89a74c6edbc51b5d8052d38283db9a71bf68640ebe29e6d212"
+    );
+    let keys = units(&three_keys());
+    assert!(keys[0].is_closed_random_access());
+    assert_eq!(keys[0].frames().len(), 3);
+    let (ids, bytes) = rendered(&keys, OutputMode::Reconstruction);
+    assert_eq!(ids, [0, 1, 2, 1, 0, 2]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "537ac275fa0943582fbb366952dfaf673921980159613e933ed4cc2e0006f58c"
+    );
+    let explicit = units(&explicit_slot());
+    assert_eq!(
+        explicit[1].frames()[0].info().reference_slots(),
+        Some(&[0][..])
+    );
+    let masks = units(&full_refresh());
+    assert_eq!(masks[0].frames()[1].info().refresh_mask(), Some(6));
+    for stream in [masks, explicit] {
+        let (ids, bytes) = rendered(&stream, OutputMode::Reconstruction);
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bytes)),
+            "5c76dacdb30795cdd704ea7b838e17c4a446227fea2f88cb77035e11a369e642"
+        );
+    }
+    let cleared = units(&no_refresh());
+    assert_eq!(cleared[0].frames()[1].info().refresh_mask(), Some(0));
+    assert_eq!(pixel_hash(&decode(&cleared)), FOUR);
+}
+
+#[test]
+fn a_hidden_replacement_supplies_both_cross_layer_redisplays() {
+    let stream = units(&redisplays());
+    for (t, hint) in [(2, 2), (3, 3)] {
+        let frame = &stream[t].frames()[0];
+        assert_eq!(frame.header().mlayer_id(), 1);
+        assert_eq!(frame.info().display_order_hint(), Some(hint));
+    }
+    assert_eq!(
+        stream[4].frames()[0].info().reference_slots(),
+        Some(&[1, 0][..])
+    );
+    for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+        let (ids, bytes) = rendered(&stream, mode);
+        assert_eq!(ids, [0, 1, 0, 2, 2, 6]);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bytes)),
+            "69d2bad486481f0d66fec798e116169738615d0a7d56013dbdc6df44cfb8dd69"
+        );
+    }
+}
+
+#[test]
+fn a_missing_base_is_not_seekable_and_a_bad_sibling_has_its_own_offset() {
+    let missing = units(&[&TIP[..42], &TIP[74..86]].concat());
+    assert!(!missing[0].is_closed_random_access());
+    assert!(missing[0].frames()[0].info().missing_reference_history());
+    assert!(matches!(
+        check_unit(&missing[0]),
+        Err(DecodeError::MissingReference)
+    ));
+    let mut decoder = Decoder::default();
+    assert!(matches!(
+        decoder.decode_frame(&missing[0], 0),
+        Err(DecodeError::MissingReference)
+    ));
+    let mut data = TIP[..86].to_vec();
+    data[78] |= 8; // M1 cannot use hint 1 alongside M0 hint 0
+    let mut assembler = Av2TemporalAssembler::default();
+    let mut offset = 0;
+    for obu in Av2ObuStream::decode_exact(data.as_slice()).unwrap().obus {
+        let len = obu.encoded_len();
+        assembler.push(offset, obu).unwrap();
+        offset += len;
+    }
+    assert!(matches!(
+        assembler.finish(),
+        Err(Av2CodecError::Assembly {
+            offset: 74,
+            problem: Av2AssemblyError::FrameOrder,
+            ..
+        })
+    ));
+    let valid = units(&TIP[..113]);
+    assert!(matches!(
+        decoder.decode_frame(&valid[1], 0),
+        Err(DecodeError::MissingReference)
+    ));
+    assert!(decoder.decode_frame(&valid[0], 0).unwrap().is_some());
+}
+
+#[test]
+fn a_same_hint_sibling_cannot_replace_the_second_past_tip_reference() {
+    let prefix = units(&TIP[..122]);
+    let frame = &prefix[2].frames()[0];
+    assert_eq!(
+        frame.info().prediction.unwrap().tip_reference_pair,
+        Some([0, 1])
+    );
+    assert_eq!(pixel_hash(&decode(&prefix)), FIVE);
+    let stream = units(TIP);
+    let info = stream[2].frames()[1].info();
+    assert_eq!(info.reference_slots(), Some(&[2, 1, 0][..]));
+    assert_eq!(info.prediction.unwrap().tip_reference_pair, Some([1, 2]));
+    assert_eq!(info.refresh_mask(), Some(8));
+    assert_eq!(
+        pixel_hash(&decode(&stream)),
+        "ed235f40160ee4c64618bbe92c5d9e23251b167895471bf71b011fe5abe8b6a5"
+    );
+}
+
+#[test]
+fn reduced_producers_and_their_selected_references_require_independent_proof() {
+    let stream = units(SCALED);
+    assert!(stream[0].is_closed_random_access());
+    for (t, unit) in stream.iter().enumerate() {
+        assert_eq!(unit.frames().len(), 2);
+        for (m, frame) in unit.frames().iter().enumerate() {
+            assert_eq!(usize::from(frame.header().mlayer_id()), m);
+            assert_eq!(frame.header().tlayer_id(), u8::from(t == 1));
+            assert_eq!(frame.info().display_order_hint(), Some((2 * t) as i32));
+        }
+    }
+    for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+        let pictures = decode_mode(&stream, mode);
+        assert_eq!(pictures.len(), 6);
+        assert!(pictures.iter().all(Picture::requires_raw_hash));
+        assert_eq!(pixel_hash(&pictures), SCALED_HASH);
+    }
+    // An unrelated smaller slot is live at M1, but its independent key
+    // and its redisplay use no scaled references.
+    let separate = units(&independent_key());
+    let pictures = decode(&separate);
+    assert!(pictures[0].requires_raw_hash());
+    assert!(!pictures[1].requires_raw_hash());
+    assert_eq!(rendered(&separate, OutputMode::Reconstruction).0, [0, 1, 1]);
+    for data in [
+        [&SCALED[..63], &SCALED[85..168]].concat(),
+        SCALED[..113].to_vec(),
+    ] {
+        let unproven = units(&data);
+        let mut decoder = Decoder::default();
+        for result in [
+            check_unit(&unproven[0]),
+            decoder.decode_frame(&unproven[0], 0).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(DecodeError::Unsupported(
+                    "a reduced or scaled embedded picture requires a raw decoded frame hash"
+                ))
+            ));
+        }
+    }
+}
+
+fn scaled_redisplay(slot: u8) -> Vec<u8> {
+    let mut data = SCALED[..168].to_vec();
+    data.extend([1, 8, 4, 0xb0, 0x20, 0xc0 | slot << 3, 0x0c]);
+    if slot == 0 {
+        // Redeclare M0's whole-picture hash in the M1 instruction.
+        data.extend([22, 0xa0, 0x20]);
+        data.extend(&SCALED[65..85]);
+    } else {
+        data.extend(&SCALED[113..168]);
+    }
+    data
+}
+
+#[test]
+fn scaled_redisplay_checks_the_actual_producer_even_at_full_output_size() {
+    for slot in [0, 1] {
+        let mut data = scaled_redisplay(slot);
+        for end in [175, data.len()] {
+            let stream = units(&data[..end]);
+            let (shown, _) = rendered(&stream, OutputMode::Display);
+            assert_eq!(shown, [0, 1, usize::from(slot)]);
+        }
+        let last = data.len() - 2;
+        data[last] ^= 1; // Only the SEF's raw declaration changed.
+        let bad = units(&data);
+        check_unit(&bad[1]).unwrap();
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let mut decoder = Decoder::new(mode);
+            for index in 0..2 {
+                decoder.decode_frame(&bad[0], index).unwrap().unwrap();
+            }
+            assert!(matches!(
+                decoder.decode_frame(&bad[1], 0),
+                Err(DecodeError::RawHashMismatch)
+            ));
+            assert!(matches!(
+                decoder.decode_frame(&bad[1], 0),
+                Err(DecodeError::MissingReference)
+            ));
+            decoder.decode_frame(&bad[0], 0).unwrap().unwrap();
+        }
+    }
+}
+
+#[test]
+fn scaled_prediction_disagreement_never_commits_the_wrong_picture() {
+    // AVM verifies both original declarations. With the pinned backend
+    // the first 48x48 reconstruction is exact, but the following 96x96
+    // picture disagrees in Y, U and V.
+    let stream = units(MISMATCH);
+    check_unit(&stream[0]).unwrap();
+    let good = units(SCALED);
+    let mut changed = SCALED[..168].to_vec();
+    changed[119] ^= 1;
+    let damaged = units(&changed);
+    for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+        let mut decoder = Decoder::new(mode);
+        for (rejected, side) in [(&stream[0], 48), (&damaged[0], 32)] {
+            let key = decoder.decode_frame(rejected, 0).unwrap().unwrap();
+            assert_eq!(key.size(), (side, side));
+            assert!(matches!(
+                decoder.decode_frame(rejected, 1),
+                Err(DecodeError::RawHashMismatch)
+            ));
+            assert!(matches!(
+                decoder.decode_frame(rejected, 1),
+                Err(DecodeError::MissingReference)
+            ));
+            assert!(matches!(
+                decoder.decode_frame(&good[1], 0),
+                Err(DecodeError::MissingReference)
+            ));
+        }
+        for index in 0..2 {
+            decoder.decode_frame(&good[0], index).unwrap().unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires AVM 1.0.0 avmdec on PATH"]
+fn every_embedded_layer_matches_the_independent_decoder() {
+    for data in [
+        TIP.to_vec(),
+        SCALED.to_vec(),
+        three_keys(),
+        explicit_slot(),
+        dependencies(),
+        full_refresh(),
+        no_refresh(),
+        redisplays(),
+        independent_key(),
+        scaled_redisplay(0),
+        scaled_redisplay(1),
+    ] {
+        let stream = units(&data);
+        let (_, actual) = rendered(&stream, OutputMode::Reconstruction);
+        let reference = grain::avm_output(&stream, OutputMode::Reconstruction);
+        assert_eq!(actual.len(), reference.len());
+        for (a, b) in actual.chunks(64).zip(reference.chunks(64)) {
+            assert_eq!(a, b);
+        }
+    }
+    let reference = grain::avm_output(&units(MISMATCH), OutputMode::Reconstruction);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(reference)),
+        "ee4698a233987132442deb9169019959ffef82e9c135bf3c6537741a170bc096"
+    );
+}

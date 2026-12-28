@@ -220,6 +220,7 @@ impl Av2SequenceInterConfig {
         let enable_mvd_sign_derive = !single && b.bit(f.enable_mvd_sign_derive)?;
         let enable_flex_mvres = !single && b.bit(f.enable_flex_mvres)?;
         let enable_global_motion = !single && b.bit(f.enable_global_motion)?;
+        mark(super::SequenceBoundary::ShortRefresh, b);
         let enable_short_refresh_frame_flags =
             !single && b.bit(f.enable_short_refresh_frame_flags)?;
         Ok(Self {

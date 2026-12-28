@@ -508,6 +508,7 @@ impl Av2ReferenceState {
                 long_term_id: info.long_term_id(),
                 showable: info.immediate_output_frame || info.implicit_output_frame,
                 shown: info.immediate_output_frame,
+                scaled_prediction: info.scaled_prediction,
                 inter: info.frame_is_inter == Some(true)
                     || kind.is_tip_frame()
                     || kind == Kind::BridgeFrame,

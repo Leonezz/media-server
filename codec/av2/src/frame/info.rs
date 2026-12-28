@@ -237,6 +237,10 @@ pub struct Av2FrameInfo {
     // Maximum separation of the display hints used by inter prediction.
     #[wire(skip)]
     pub(crate) prediction_span: u32,
+    // A reference in the final §7.7 list requires resampling. A SEF
+    // inherits this fact only from the selected reconstruction.
+    #[wire(skip)]
+    pub(crate) scaled_prediction: bool,
     #[wire(skip)]
     display_hint: Option<i32>,
     #[wire(skip)]
@@ -450,6 +454,7 @@ impl Av2FrameInfo {
             segmentation_from_end: None,
             deblocking_from_end: None,
             prediction_span: 0,
+            scaled_prediction: false,
             fgm_id: None,
             grain_seed: None,
         };
@@ -480,6 +485,7 @@ impl Av2FrameInfo {
                 .reference(slot, &info)
                 .map_err(|e| b.field_error(f.frame_to_show_map_idx, e))?;
             info.inherited_size = shown.map(|p| p.size);
+            info.scaled_prediction = shown.is_some_and(|p| p.scaled_prediction);
             info.missing_history = shown.is_none();
             info.refresh = Some(0);
             let derive = b.try_map_bit(f.derive_sef_order_hint, |derive| {
@@ -667,6 +673,7 @@ impl Av2FrameInfo {
                 });
             }
             info.read_inter(b, kind, seq, mfh, size, &refs)?;
+            info.scaled_prediction = refs.pictures.iter().any(|p| p.size != size);
             // §7.9 compares both each reference and its saved sources
             // against the current picture. Only follow these edges for
             // temporal motion fields. Independent references stop here.

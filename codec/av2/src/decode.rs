@@ -30,15 +30,15 @@ const MAX_REFERENCE_SAMPLES: u64 = 6 * MAX_LUMA_SAMPLES as u64;
 // planes, including the final column of an odd-width 4:2:2 picture.
 fn reference_samples(seq: &Av2SequenceHeader, width: u32, height: u32) -> u64 {
     let luma = u64::from(width) * u64::from(height);
-    if chroma::keeps_reference_pixels(seq) {
+    if !chroma::high_chroma(seq.prefix.chroma_format_idc) {
         return luma;
     }
     let (w, h) = Subsampling::plane(seq.prefix.chroma_format_idc, 1).size((width, height));
     ((luma + 2 * u64::from(w) * u64::from(h)) * 2).div_ceil(3)
 }
 
-// A closed key replaces the whole map. Open keys may coexist in every
-// slot. Admission of ordinary pictures never depends on this extra cache.
+// In the single embedded layer supported by bridge reconstruction, a
+// closed key replaces the whole map. Open keys may coexist in every slot.
 fn can_keep_key(seq: &Av2SequenceHeader, kind: Av2ObuType) -> bool {
     let slots = u64::from(seq.reference_slots());
     let copies = match kind {
@@ -51,7 +51,8 @@ fn can_keep_key(seq: &Av2SequenceHeader, kind: Av2ObuType) -> bool {
         seq.prefix.max_frame_width(),
         seq.prefix.max_frame_height(),
     );
-    !seq.prefix.single_picture_header_flag
+    chroma::keeps_reference_pixels(seq)
+        && !seq.prefix.single_picture_header_flag
         && samples * (slots + 1 + copies) <= MAX_REFERENCE_SAMPLES
 }
 
@@ -179,9 +180,6 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
     let config = frame.config();
     let seq = config.syntax();
     let s = &seq.prefix;
-    if s.max_mlayer_id != 0 {
-        return Err(DecodeError::Unsupported("dependent layers"));
-    }
     if matches!(s.seq_profile_idc, Av2Profile::Reserved(_)) {
         return Err(DecodeError::Unsupported("reserved sequence profile"));
     }
@@ -220,42 +218,7 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
             "TIP deblocking with chroma quantizer deltas",
         ));
     }
-    if s.max_tlayer_id > 0 {
-        // Switch/RAS carry explicit T0 references. The backend projection
-        // also preserves the resolved order of ordinary temporal lists.
-        // A bridge uses its original, layer-checked slot directly.
-        if !matches!(
-            frame.header().obu_type,
-            Av2ObuType::ClosedLoopKey
-                | Av2ObuType::RegularTileGroup
-                | Av2ObuType::RegularSef
-                | Av2ObuType::BridgeFrame
-                | Av2ObuType::Switch
-                | Av2ObuType::RasFrame
-        ) {
-            return Err(DecodeError::Unsupported(
-                "temporal layers with special frame types",
-            ));
-        }
-        if info.frame_is_inter == Some(true) {
-            if seq.sequence_inter_config.enable_bru {
-                return Err(DecodeError::Unsupported(
-                    "temporal layers with BRU signalling",
-                ));
-            }
-            if info.reference_slots().is_none_or(<[u8]>::is_empty)
-                || info
-                    .parameters
-                    .as_ref()
-                    .is_none_or(|p| p.reference_map_bit.is_none())
-                || info.prediction.is_none()
-            {
-                return Err(DecodeError::Unsupported(
-                    "unresolved temporal reference list",
-                ));
-            }
-        }
-    }
+    mlayer::check(frame)?;
     if info
         .tile_groups
         .iter()
@@ -436,6 +399,7 @@ mod chroma;
 #[cfg(feature = "decode")]
 mod global_motion;
 mod mfh;
+mod mlayer;
 #[cfg(feature = "decode")]
 mod projection;
 mod quantization;
@@ -471,6 +435,7 @@ pub struct Picture {
     crop: (u32, u32, u32, u32),
     chroma: Av2ChromaFormat,
     order_hint: Option<u16>,
+    requires_raw_hash: bool,
 }
 
 // Keep the allocation-free backend path inline. When synthesis is needed,
@@ -546,6 +511,7 @@ impl Picture {
             crop,
             chroma,
             order_hint,
+            requires_raw_hash: expected.is_some(),
         };
         if let Some(expected) = expected {
             let actual = picture

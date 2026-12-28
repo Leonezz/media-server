@@ -1,6 +1,6 @@
 //! The pinned backend can disagree with AVM on both key and inter pictures
-//! in 4:2:2 and 4:4:4. Admit those producers only with independent, complete
-//! §6.16.13 evidence, and verify the actual visible samples before display.
+//! in 4:2:2 and 4:4:4, and on reduced or scaled embedded pictures. Require
+//! complete §6.16.13 evidence and verify the visible samples before display.
 
 use super::{Av2ChromaFormat, Av2CodedFrame, Av2SequenceHeader, DecodeError};
 use crate::{
@@ -36,13 +36,14 @@ pub(super) struct RawHashes<'a> {
     planes: Option<&'a Av2DecodedFrameHash>,
 }
 
-/// Only layouts supported by the bridge cache keep shadow reference
-/// pictures. Other layouts retain the verified digests for show-existing.
+/// The bridge cache supports one embedded layer in monochrome or 4:2:0.
+/// Other streams use the native reference map and retain digests only
+/// when reconstructed samples must be checked again on show-existing.
 pub(super) fn keeps_reference_pixels(seq: &Av2SequenceHeader) -> bool {
-    !requires_raw_hash(seq.prefix.chroma_format_idc)
+    seq.prefix.max_mlayer_id == 0 && !high_chroma(seq.prefix.chroma_format_idc)
 }
 
-fn requires_raw_hash(format: Av2ChromaFormat) -> bool {
+pub(super) fn high_chroma(format: Av2ChromaFormat) -> bool {
     match format {
         Av2ChromaFormat::Monochrome | Av2ChromaFormat::Yuv420 => false,
         Av2ChromaFormat::Yuv422 | Av2ChromaFormat::Yuv444 => true,
@@ -55,7 +56,7 @@ impl super::Picture {
     /// Replaying a producer directly skips the show-existing instruction.
     /// In that case also check its active raw hashes before applying grain.
     pub fn requires_raw_hash(&self) -> bool {
-        requires_raw_hash(self.chroma_format())
+        self.requires_raw_hash
     }
 }
 
@@ -63,7 +64,9 @@ impl super::Picture {
 /// replacement. Only one-picture declarations can vouch for this producer.
 /// A show-existing instruction can add a check on the selected producer.
 pub(super) fn required(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, DecodeError> {
-    if !requires_raw_hash(frame.config().syntax().prefix.chroma_format_idc) {
+    let prefix = &frame.config().syntax().prefix;
+    let high_chroma = high_chroma(prefix.chroma_format_idc);
+    if !high_chroma && !super::mlayer::requires_raw_hash(frame) {
         return Ok(None);
     }
     if frame.info().bridge_frame_ref_idx.is_some() {
@@ -82,10 +85,11 @@ pub(super) fn required(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, D
             || source.is_inherited()
             || unit.muh_persistence_idc != Some(Av2MetadataPersistence::None)
             || hash.hash_type != Av2HashType::Md5
-            || (hash.per_plane() && hash.is_monochrome)
+            || (hash.per_plane()
+                && hash.is_monochrome != (prefix.chroma_format_idc == Av2ChromaFormat::Monochrome))
         {
             return Err(DecodeError::Unsupported(
-                "4:2:2 or 4:4:4 requires a picture-local raw MD5 covering Y, U and V",
+                "a picture-local raw MD5 must cover every reconstructed plane",
             ));
         }
         let entry = if hash.per_plane() {
@@ -104,9 +108,11 @@ pub(super) fn required(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>, D
         }
     }
     if frame.output() != Av2Output::ShowExisting && raw.frame.is_none() && raw.planes.is_none() {
-        return Err(DecodeError::Unsupported(
-            "4:2:2 or 4:4:4 requires a raw decoded frame hash for every producer",
-        ));
+        return Err(DecodeError::Unsupported(if high_chroma {
+            "4:2:2 or 4:4:4 requires a raw decoded frame hash for every producer"
+        } else {
+            "a reduced or scaled embedded picture requires a raw decoded frame hash"
+        }));
     }
     Ok(Some(raw))
 }

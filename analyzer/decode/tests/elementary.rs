@@ -18,6 +18,9 @@ use wire_codec::WireEncode;
 #[path = "elementary/av2_chroma.rs"]
 mod av2_chroma;
 
+#[path = "elementary/av2_mlayer.rs"]
+mod av2_mlayer;
+
 #[allow(dead_code)]
 #[path = "../../inputs/tests/mpegts/vvc_fixture.rs"]
 mod vvc_fixture;

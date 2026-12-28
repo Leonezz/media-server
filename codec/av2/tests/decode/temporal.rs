@@ -398,27 +398,119 @@ fn consecutive_past_only_tip_outputs_match_avm() {
     }
 }
 
-#[test]
-fn a_coincident_hidden_tip_must_not_replace_the_second_past_picture() {
-    // Same hint (2) on the hidden and shown TIP. The former has a global
-    // horizontal offset of 15. Using it changes 506 samples against AVM.
-    let mut bytes = include_bytes!("../data/avm-tip-past-mono.obu")[..78].to_vec();
-    bytes.extend_from_slice(&[
+fn coincident_tips() -> [(Vec<u8>, &'static str); 4] {
+    let mono = include_bytes!("../data/avm-tip-past-mono.obu");
+    let mut implicit = mono[..78].to_vec();
+    implicit.extend_from_slice(&[
         6, 0x38, 0xc0, 0x25, 0x60, 0x1e, 0x50, 5, 0x38, 0xe0, 0x4b, 0xcd, 0x40,
     ]);
-    let units = assemble(&bytes, &[(0, bytes.len())]);
-    let info = units[2].frames()[1].info();
-    assert_eq!(info.reference_slots(), Some(&[2, 0, 1][..]));
-    assert_eq!(info.prediction.unwrap().tip_reference_pair, Some([2, 1]));
-    assert_eq!(info.base_q_idx(), Some(88));
-    let mut decoder = Decoder::default();
-    for unit in &units {
-        decoder.decode_frame(unit, 0).unwrap().unwrap();
+    // Explicit map on the next TIP: [2, 3, 0] and [3, 2, 0] have the same
+    // hints [2, 2, 0]. §7.9.1 swaps the two tied positions when sorting.
+    let tied = |map| {
+        let mut bytes = mono[..64].to_vec();
+        bytes[17] |= 0x80; // explicit_ref_frame_map
+        bytes.extend_from_slice(&[
+            1, 8, 9, 0x1c, 0xf8, 9, 0x2e, 0xa3, 0, 0x18, 0x45, 0xe8, 1, 8, 6, 0x38, 0xc0, 0x25,
+            0x30, 0x0f, 0x28, 6, 0x38, 0xe0, 0x4b, 0xb2, 0x86, 0x6a, 1, 8, 6, 0x38, 0xe0, 0x65,
+            map, 0x33, 0x50,
+        ]);
+        bytes
+    };
+    // Three more two-layer units. The M1 inter at hint 3 uses the M1 TIP
+    // at hint 2, including the state retained by its slot refresh.
+    let mut layers = include_bytes!("../data/avm-mlayer-tip.obu").to_vec();
+    layers.extend_from_slice(&[
+        1, 8, 0x15, 0x1c, 0xf8, 0x19, 0x7c, 0x9b, 0x48, 0x7c, 0, 0xc0, 0xc3, 0xc9, 0x90, 0x44,
+        0x80, 0x6e, 0xd7, 6, 0xca, 0xd7, 0x4f, 0xa0, 0x0b, 0x9c, 0x20, 0xf8, 0x19, 0x9c, 0x90,
+        0xd2, 0x1f, 0, 0x30, 0x77, 1, 8, 6, 0x38, 0xe0, 0x8c, 0xe3, 0xc5, 0x28, 6, 0xb8, 0x20,
+        0xe0, 0x8d, 0xdf, 0x40, 1, 8, 5, 0x38, 0xe0, 0xad, 0xc4, 0xa0, 6, 0xb8, 0x20, 0xe0, 0xae,
+        0xc4, 0xa0,
+    ]);
+    [
+        (
+            implicit,
+            "6951b6d32623c8ffb5f4ada05828c01f78ced11295822a7a92cd299b51eebc56",
+        ),
+        (
+            tied(0xa6),
+            "4f412da37e2883c1ff10555d18057b22131194af0f72bfce899a4b8773465d70",
+        ),
+        (
+            tied(0xb4),
+            "6ee5dcf419b665e02c59eaad40e9a30522e80d23893f455e5908180e16118a42",
+        ),
+        (
+            layers,
+            "70cc4031ee84a8620f7314b5eed03461f69c2225a614daa35fb700d75560d666",
+        ),
+    ]
+}
+
+#[test]
+fn coincident_tip_keeps_the_primary_and_the_ordered_past_pair() {
+    for (bytes, expected) in coincident_tips() {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        for unit in &units {
+            check_unit(unit).unwrap();
+        }
+        let info = units[2].frames()[1].info();
+        let layered = units[2].frames()[1].header().mlayer_id() == 1;
+        let (slots, pair, primary, q) = match units.len() {
+            3 => ([2, 0, 1], [2, 1], 0, 88),
+            4 => {
+                let next = units[3].frames()[0].info();
+                assert_eq!(next.prediction.unwrap().tip_reference_pair, Some([0, 1]));
+                ([1, 2, 0], [0, 2], 1, 88)
+            }
+            6 => {
+                assert!(layered);
+                let next = units[3].frames()[1].info();
+                assert_eq!(next.reference_slots(), Some(&[3, 2, 1, 0][..]));
+                assert_eq!(next.primary_reference(), Some(0));
+                ([2, 1, 0], [1, 2], 0, 210)
+            }
+            _ => panic!(),
+        };
+        assert_eq!(info.reference_slots(), Some(&slots[..]));
+        assert_eq!(info.prediction.unwrap().tip_reference_pair, Some(pair));
+        assert_eq!(info.primary_reference(), Some(primary));
+        assert_eq!(info.base_q_idx(), Some(q));
+        assert_eq!(info.refresh_mask(), Some(1 << 3));
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let mut pictures = decode_mode(&units, mode);
+            if !layered {
+                // Same hint (2) on the hidden and shown TIP. The former
+                // has a global horizontal offset of 15.
+                let hidden = grain::visible_bytes(&pictures.remove(2));
+                let shown = grain::visible_bytes(&pictures[2]);
+                assert_eq!(
+                    hidden.iter().zip(&shown).filter(|(a, b)| a != b).count(),
+                    506
+                );
+            }
+            let mut digest = Sha256::new();
+            for pic in &pictures {
+                digest.update(grain::visible_bytes(pic));
+            }
+            assert_eq!(format!("{:x}", digest.finalize()), expected);
+        }
+        let original: Vec<_> = units
+            .iter()
+            .flat_map(|u| u.obus())
+            .flat_map(|r| r.obu.encode_to_vec().unwrap())
+            .collect();
+        assert_eq!(original, bytes);
     }
-    assert!(matches!(
-        decoder.decode_frame(&units[2], 1),
-        Err(DecodeError::InconsistentPicture)
-    ));
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn coincident_tip_display_sequences_match_avm() {
+    for (bytes, expected) in coincident_tips() {
+        let units = assemble(&bytes, &[(0, bytes.len())]);
+        let raw = grain::avm_output(&units, OutputMode::Reconstruction);
+        assert_eq!(format!("{:x}", Sha256::digest(raw)), expected);
+    }
 }
 
 #[test]

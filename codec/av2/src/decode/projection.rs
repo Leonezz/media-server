@@ -1,7 +1,7 @@
 //! Private projection into the pinned rav2d backend's supported framing and syntax.
 //! Original OBUs, inspected positions and assembly decisions stay intact.
 
-use super::{DecodeError, global_motion::Adjustments, mfh, quantization, switch};
+use super::{DecodeError, global_motion::Adjustments, mfh, mlayer, quantization, switch};
 use crate::{
     assembly::{Av2CodedFrame, Av2TemporalAssembler, Av2TemporalUnit},
     errors::Av2CodecError,
@@ -90,9 +90,10 @@ pub(super) fn copy_to(
 
 /// The rav2d temporal table reader omits the last row and each diagonal.
 /// Only the backend copy uses default dependencies and explicit frame lists.
-fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError> {
+fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<mlayer::Sequence>, DecodeError> {
     let config = frame.config();
     let seq = config.syntax();
+    let embedded = seq.prefix.max_mlayer_id != 0;
     let temporal = !seq.tlayer_dependency_map.is_empty();
     // A switch later in the sequence needs its explicit slot list even
     // at T0. Changing this flag at that point would clear all references.
@@ -107,7 +108,8 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     let mono_restoration = seq.sequence_filter_config.lr_tools_disable.filter(|tools| {
         seq.prefix.chroma_format_idc == Av2ChromaFormat::Monochrome && !tools.chroma_nonsep_disabled
     });
-    if !temporal
+    if !embedded
+        && !temporal
         && !explicit
         && !hint_width
         && !tip_q
@@ -120,6 +122,9 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
         return Ok(None);
     }
     let original = config.sequence();
+    let mut count = 0..0;
+    let mut embedded_start = 0;
+    let mut short_refresh_bit = 0;
     let mut size_bit = 0;
     let mut segment_bit = 0;
     let mut table = 0..0;
@@ -132,6 +137,10 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     let mut expected = Av2SequenceHeader::parse_with_boundaries(
         &mut MsbBitReader::new(original.payload()),
         |field, b| match field {
+            SequenceBoundary::EmbeddedCountStart => count.start = b.position_bits(),
+            SequenceBoundary::EmbeddedCountEnd => count.end = b.position_bits(),
+            SequenceBoundary::EmbeddedStart => embedded_start = b.position_bits(),
+            SequenceBoundary::ShortRefresh => short_refresh_bit = b.position_bits(),
             SequenceBoundary::MaxFrameSize => size_bit = b.position_bits(),
             SequenceBoundary::SegmentConfig => segment_bit = b.position_bits(),
             SequenceBoundary::TemporalStart => table.start = b.position_bits(),
@@ -166,6 +175,20 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
         expected.prefix.max_frame_height_minus_1 =
             u16::try_from(size.1 - 1).map_err(|_| DecodeError::Limit)?;
         expected.prefix.cropping_window = None;
+    }
+    // rav2d reads the dependency tables in reverse order with a shorter
+    // row layout. Both absence flags are zero in either order.
+    if seq.mlayer_dependency_map.is_some() {
+        copy_to(&mut input, &mut output, embedded_start)?;
+        let skip = table
+            .start
+            .checked_sub(embedded_start)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        input
+            .skip_bits(u32::try_from(skip).map_err(|_| DecodeError::Limit)?)
+            .map_err(Av2CodecError::from)?;
+        output.write_bit(false);
+        expected.mlayer_dependency_map = None;
     }
     if temporal {
         copy_to(&mut input, &mut output, table.start)?;
@@ -206,6 +229,14 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
         output.write_bit(false);
         expected.sequence_inter_config.enable_tip_explicit_qp = false;
     }
+    if embedded && seq.sequence_inter_config.enable_short_refresh_frame_flags {
+        copy_to(&mut input, &mut output, short_refresh_bit)?;
+        input.skip_bits(1).map_err(Av2CodecError::from)?;
+        output.write_bit(false);
+        expected
+            .sequence_inter_config
+            .enable_short_refresh_frame_flags = false;
+    }
     if quant {
         copy_to(&mut input, &mut output, quant_bits.start)?;
         input
@@ -244,7 +275,10 @@ fn backend_sequence(frame: &Av2CodedFrame) -> Result<Option<Av2Obu>, DecodeError
     if projected.sequence_syntax() != Some(&expected) {
         return Err(DecodeError::InconsistentPicture);
     }
-    Ok(Some(projected))
+    Ok(Some(mlayer::Sequence {
+        obu: projected,
+        count,
+    }))
 }
 
 pub(super) fn write_dimensions(
@@ -423,6 +457,7 @@ fn reframed_tiles(
             .map_err(Av2CodecError::from)?;
     }
     switch::write_prefix(frame, hint, &mut input, &mut output)?;
+    mlayer::write_refresh(frame, &mut input, &mut output)?;
     if needs_reference_map(frame) {
         write_reference_map(frame, &mut input, &mut output)?;
     }
@@ -580,13 +615,22 @@ pub(super) fn annex_b(
     } else {
         None
     };
-    let sequence = restart.then(|| projected.as_ref().unwrap_or_else(|| config.sequence()));
+    let sequence = restart.then(|| {
+        projected
+            .as_ref()
+            .map_or_else(|| config.sequence(), |s| &s.obu)
+    });
     let joined = (frame.info().tile_groups.len() > 1
         || frame.info().open_import_bits.is_some()
         || frame.info().explicit_tip_q.is_some()
         || quantization::deltas(frame)?.is_some()
         || mfh::needs_reframe(frame)?
         || needs_hint_change(frame, hint)
+        || frame
+            .info()
+            .parameters
+            .as_ref()
+            .is_some_and(|p| p.short_refresh_bits.is_some())
         || needs_reference_map(frame)
         || quantization::local_tip(frame)
         || frame.info().switch_header.is_some()
@@ -624,7 +668,13 @@ pub(super) fn annex_b(
     let mut encoded = BytesMut::with_capacity(size);
     let mut writer = ByteWriter::new(&mut encoded);
     for obu in records {
-        obu.encode(&mut writer)?;
+        if obu.header().obu_type == Av2ObuType::SequenceHeader
+            && let Some(seq) = &projected
+        {
+            seq.encode(&mut writer)?;
+        } else {
+            obu.encode(&mut writer)?;
+        }
     }
     Ok(encoded.freeze().into())
 }
@@ -641,6 +691,7 @@ pub(super) fn check_backend_references(
     let tip = info.prediction.filter(|p| p.tip_reference_pair.is_some());
     quantization::verify(frame, raw)?;
     if seq.prefix.max_tlayer_id == 0
+        && seq.prefix.max_mlayer_id == 0
         && tip.is_none()
         && info.open_import_bits.is_none()
         && !mfh::needs_reframe(frame)?
