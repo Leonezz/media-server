@@ -474,6 +474,63 @@ fn explicit_tip_quantization_requires_the_exact_base_index_and_both_ac_deltas() 
 }
 
 #[test]
+fn tip_deblocking_uses_the_deltas_of_both_selected_pictures() {
+    // AVM v1.0.0 4:2:0 ramp with U/V deltas +63 and -63 on the inter
+    // picture. Only the last two TIPs apply the filter. Treating their
+    // inherited deltas as zero changes 10 and 5 samples respectively.
+    let bytes = include_bytes!("../data/avm-tip-chroma-deltas.obu");
+    let units = assemble(bytes, &[(0, bytes.len())]);
+    let mut decoder = Decoder::default();
+    for unit in &units[..4] {
+        decoder.decode_frame(unit, 0).unwrap().unwrap();
+    }
+    for result in [
+        check_unit(&units[4]),
+        check_unit(&units[5]),
+        decoder.decode_frame(&units[4], 0).map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(DecodeError::Unsupported(
+                "TIP deblocking with chroma quantizer deltas"
+            ))
+        ));
+    }
+    // Disable just the two TIP filters, preserving all reference deltas.
+    let mut unfiltered = *bytes;
+    unfiltered[162] = 0x40;
+    unfiltered[172] = 0xa8;
+    let units = assemble(&unfiltered, &[(0, unfiltered.len())]);
+    assert_eq!(units[5].frames()[0].info().delta_q_uv_ac(), Some([44, -43]));
+    assert_eq!(
+        pixel_hash(&decode(&units)),
+        "18f71205f02228e2c1f4176ed49bbe9b8a0a857242903c76cbaeb992848f44a4"
+    );
+
+    // -1 and 0 round to 0 under Round2. Filtering is representable again.
+    let mut rounded = *bytes;
+    rounded[122..127].copy_from_slice(&[0xcf, 0xff, 0xff, 0xff, 0xf8]);
+    let units = assemble(&rounded, &[(0, rounded.len())]);
+    assert_eq!(units[2].frames()[0].info().delta_q_uv_ac(), Some([0, 0]));
+    assert_eq!(
+        pixel_hash(&decode(&units)),
+        "5bc63216aa711ca95eb628f0ad27b154260c3150a48d58f757b3d2223e67a7cf"
+    );
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn original_tip_chroma_delta_stream_is_decodable_by_avm() {
+    let bytes = include_bytes!("../data/avm-tip-chroma-deltas.obu");
+    let units = assemble(bytes, &[(0, bytes.len())]);
+    let expected = grain::avm_output(&units, OutputMode::Reconstruction);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(expected)),
+        "7b5bce43a94e2cfd15e36f769aca6c70776d436b6d4055ed2bd62f74a5dec9a7"
+    );
+}
+
+#[test]
 fn a_nonrepresentable_bidirectional_distance_fails_before_submission() {
     for distance in [128, 129] {
         let units = svt_hints(HintSource::T1, 8, [0, distance, 64]);

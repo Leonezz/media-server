@@ -12,12 +12,13 @@ use super::{
     Av2ReferenceState, Av2TileGroup, Av2TipFilter, FrameToolsInput,
     group::MAX_HEADER_BYTES,
     key::SwitchControl,
+    quantization::ReferenceQuantization,
     references::{FrameReferences, RESTRICTED_OH, ReferenceView},
 };
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
-    seq::{Av2SequenceHeader, Av2TileInfo, DELTAWARP},
+    seq::{Av2ChromaFormat, Av2SequenceHeader, Av2TileInfo, DELTAWARP},
 };
 
 /// Immutable source records for a single frame-header inspection. The sequence
@@ -116,6 +117,14 @@ pub(crate) struct SwitchReference {
 #[wire_computed(
     inherited_tip_base_q_idx,
     doc = "Rounded mean of the two TIP references' base quantizer indices."
+)]
+#[wire_computed(
+    inherited_tip_delta_q_u_ac,
+    doc = "Rounded mean of the two TIP references' U AC deltas."
+)]
+#[wire_computed(
+    inherited_tip_delta_q_v_ac,
+    doc = "Rounded mean of the two TIP references' V AC deltas."
 )]
 #[wire_transient(
     use_global_motion,
@@ -228,7 +237,7 @@ pub struct Av2FrameInfo {
     #[wire(skip)]
     inherited_size: Option<(u32, u32)>,
     #[wire(skip)]
-    inherited_q: Option<u16>,
+    inherited_q: Option<ReferenceQuantization>,
     #[wire(skip)]
     primary: Option<u8>,
     #[wire(skip)]
@@ -296,7 +305,16 @@ impl Av2FrameInfo {
     }
     /// Effective quantizer, including BRU, bridge and implicit TIP inheritance.
     pub fn base_q_idx(&self) -> Option<u16> {
-        self.quantization.map(|q| q.base_q_idx).or(self.inherited_q)
+        self.reference_quantization().map(|q| q.base_q_idx)
+    }
+    /// Frame U and V AC deltas before the sequence offset, including inheritance.
+    pub fn delta_q_uv_ac(&self) -> Option<[i8; 2]> {
+        self.reference_quantization().map(|q| q.delta_q_uv_ac)
+    }
+    pub(super) fn reference_quantization(&self) -> Option<ReferenceQuantization> {
+        self.quantization
+            .map(ReferenceQuantization::from)
+            .or(self.inherited_q)
     }
     /// Position in the reference list, if a primary reference was selected.
     pub const fn primary_reference(&self) -> Option<u8> {
@@ -698,21 +716,34 @@ impl Av2FrameInfo {
         let mut tile_reuse = None;
         let mut explicit_tip_q = None;
         if kind.is_tip_frame() {
-            let [first_q, second_q] = prediction
+            let pair = prediction
                 .tip_reference_pair
                 .expect("validated TIP output")
-                .map(|i| refs.pictures[usize::from(i)].base_q_idx);
-            let q = (first_q + second_q).div_ceil(2);
+                .map(|i| refs.pictures[usize::from(i)].quantization);
+            let q = ReferenceQuantization::tip_mean(pair);
             if seq.sequence_inter_config.enable_tip_explicit_qp {
                 let before = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
                 self.quantization =
                     Some(b.scope(f.quantization, |b| Av2Quantization::parse(b, seq, true))?);
-                explicit_tip_q = Some((before, b.available_bits_up_to(MAX_HEADER_BYTES * 8), q));
+                explicit_tip_q = Some((
+                    before,
+                    b.available_bits_up_to(MAX_HEADER_BYTES * 8),
+                    q.base_q_idx,
+                ));
             } else {
                 self.inherited_q = Some(q);
                 b.computed(f.inherited_tip_base_q_idx, || {
-                    (SyntaxValue::UInt(q.into()), None)
+                    (SyntaxValue::UInt(q.base_q_idx.into()), None)
                 });
+                if seq.prefix.chroma_format_idc != Av2ChromaFormat::Monochrome {
+                    let [u, v] = q.delta_q_uv_ac;
+                    b.computed(f.inherited_tip_delta_q_u_ac, || {
+                        (SyntaxValue::Int(u.into()), None)
+                    });
+                    b.computed(f.inherited_tip_delta_q_v_ac, || {
+                        (SyntaxValue::Int(v.into()), None)
+                    });
+                }
             }
             let filter = b.scope(f.tip_filter, |b| Av2TipFilter::parse(b, seq))?;
             self.tip_filter = Some(filter);
@@ -730,8 +761,9 @@ impl Av2FrameInfo {
                     Av2TileInfo::parse(b, seq, size, kind, false).map(|(tiles, _)| tiles)
                 })?);
             }
-            self.inherited_q =
-                Some(refs.pictures[usize::from(prediction.bru_ref.unwrap_or_default())].base_q_idx);
+            self.inherited_q = Some(
+                refs.pictures[usize::from(prediction.bru_ref.unwrap_or_default())].quantization,
+            );
         } else {
             return self.read_coded(b, kind, seq, mfh, size, Some(refs));
         }

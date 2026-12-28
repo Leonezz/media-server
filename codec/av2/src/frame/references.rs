@@ -478,7 +478,7 @@ impl Av2ReferenceState {
                 inter: info.frame_is_inter == Some(true)
                     || kind.is_tip_frame()
                     || kind == Kind::BridgeFrame,
-                base_q_idx: info.base_q_idx()?,
+                quantization: info.reference_quantization()?,
                 ref_count: references.len() as u8,
                 restricted_refs,
                 reference_hint_range,
@@ -726,7 +726,7 @@ impl<'a> ReferenceView<'a> {
                 let cap = (DIST_SCORE_LOOKUP.len() - 1) as i32;
                 DIST_SCORE_LOOKUP[t.min(cap) as usize] + (t - cap).max(0)
             };
-            let score = term + i32::from(p.base_q_idx) - (area_log2(p.size) << 5);
+            let score = term + i32::from(p.quantization.base_q_idx) - (area_log2(p.size) << 5);
             if ranked.iter().any(|r: &Rank| {
                 r.score == score && r.order == p.order_hint && r.layer == p.header.mlayer_id()
             }) {
@@ -737,7 +737,7 @@ impl<'a> ReferenceView<'a> {
                 distance: d,
                 order: p.order_hint,
                 score,
-                q: p.base_q_idx,
+                q: p.quantization.base_q_idx,
                 layer: p.header.mlayer_id(),
             });
         }
@@ -948,7 +948,7 @@ impl FrameReferences {
             })
             .min_by_key(|(_, p)| {
                 (
-                    p.base_q_idx.abs_diff(q),
+                    p.quantization.base_q_idx.abs_diff(q),
                     distance(self.order_hint, p.order_hint).abs() - 2 * area_log2(p.size),
                     -p.order_hint,
                 )

@@ -185,19 +185,23 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
         return Err(DecodeError::Unsupported("custom quantization matrix"));
     }
     let info = frame.info();
-    // The backend only derives the rounded base index and leaves both
-    // chroma AC deltas zero. Preserve these values even for unfiltered TIP
-    // pictures, since they can be used as references by later frames.
-    if let Some(explicit) = info.explicit_tip_q {
-        let q = info.quantization.ok_or(DecodeError::InconsistentPicture)?;
-        if q.base_q_idx != explicit.inferred_base_q_idx
-            || [q.delta_q_u_ac, q.delta_q_v_ac]
-                .into_iter()
-                .flatten()
-                .any(|d| d.delta_q.unwrap_or_default() != 0)
-        {
-            return Err(DecodeError::Unsupported("explicit TIP quantization"));
-        }
+    // rav2d derives only the rounded base index for TIP outputs.
+    if let Some(explicit) = info.explicit_tip_q
+        && (info.base_q_idx() != Some(explicit.inferred_base_q_idx)
+            || info.delta_q_uv_ac() != Some([0; 2]))
+    {
+        return Err(DecodeError::Unsupported("explicit TIP quantization"));
+    }
+    // §7.16 uses the inherited chroma deltas only when deblocking. The
+    // assembler keeps both deltas even across unfiltered TIP outputs.
+    if info
+        .tip_filter
+        .is_some_and(|f| f.apply_deblocking_filter_tip)
+        && info.delta_q_uv_ac() != Some([0; 2])
+    {
+        return Err(DecodeError::Unsupported(
+            "TIP deblocking with chroma quantizer deltas",
+        ));
     }
     if s.max_tlayer_id > 0 {
         // Switch/RAS carry explicit T0 references. The backend projection

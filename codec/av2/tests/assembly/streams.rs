@@ -435,6 +435,57 @@ fn explicit_tip_quantization_preserves_each_chroma_delta_and_the_following_flags
 }
 
 #[test]
+fn tip_chroma_deltas_use_the_signed_mean_and_survive_reference_refreshes() {
+    use codec_av2::frame::Av2ReferenceSources;
+
+    let bytes = include_bytes!("../data/avm-tip-chroma-deltas.obu");
+    let units = assemble_records(bytes, &[(0, bytes.len())]);
+    let mut refs = Av2ReferenceSources::default();
+    let expected = [
+        [0, 0],
+        [63, -63],
+        [32, -31],
+        [48, -47],
+        [40, -39],
+        [44, -43],
+    ];
+    assert_eq!(units.len(), expected.len());
+    for (i, unit) in units.iter().enumerate() {
+        let frame = &unit.frames()[0];
+        assert_eq!(frame.info().delta_q_uv_ac(), Some(expected[i]));
+        let snapshot = refs.snapshot();
+        refs.observe(frame, true, i);
+        let payload = unit.obus()[frame.obu_range().start].obu.payload();
+        let ctx = Av2FrameContext {
+            header: frame.header(),
+            sequence: frame.config().sequence(),
+            multi_frame: None,
+            references: Some(&snapshot.restore()),
+            first_picture_in_tu: true,
+        };
+        let report = Av2FrameInfo::inspect_bytes_with(payload.clone(), ctx);
+        assert_eq!(&report.parsed.unwrap(), frame.info());
+        assert_partition(&report.tree, payload.len());
+        if i >= 2 {
+            for (plane, delta) in ["u", "v"].into_iter().zip(expected[i]) {
+                let field = report
+                    .tree
+                    .find_by_path(&format!(
+                        "frame_header_info.inherited_tip_delta_q_{plane}_ac"
+                    ))
+                    .unwrap();
+                assert_eq!(field.value, SyntaxValue::Int(delta.into()));
+                assert_eq!(field.span.effective_bits, 0);
+                assert_eq!(
+                    field.span.start,
+                    BitPos::from_total_bits(0, 34 + 3 * (i - 2))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_tip_pairs_are_rejected_at_the_enabling_bit() {
     fn reject(units: &[Av2TemporalUnit], payload: &[u8], field: &str, bit: usize) {
         let mut state = Av2ReferenceState::default();

@@ -625,11 +625,11 @@ pub(super) fn check_backend_references(
             || hdr.tip.global_wtd_idx != prediction.tip_global_wtd_index.unwrap_or_default()
             || (hdr.tip.hole_fill != 0) != prediction.allow_tip_hole_fill
             || Some(hdr.quant.yac) != info.base_q_idx()
-            || (info.explicit_tip_q.is_some()
-                && (hdr.quant.uac_delta != 0 || hdr.quant.vac_delta != 0))
             || info.tip_filter.is_some_and(|filter| {
                 (hdr.deblock.sub_pu != 0) != filter.allow_df_sub_pu
                     || (hdr.tip.apply_filter != 0) != filter.apply_deblocking_filter_tip
+                    || ((info.explicit_tip_q.is_some() || filter.apply_deblocking_filter_tip)
+                        && Some([hdr.quant.uac_delta, hdr.quant.vac_delta]) != info.delta_q_uv_ac())
             })
         {
             return Err(DecodeError::InconsistentPicture);

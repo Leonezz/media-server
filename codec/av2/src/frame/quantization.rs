@@ -48,6 +48,43 @@ pub struct Av2Quantization {
     pub delta_q_v_ac: Option<Av2DeltaQ>,
 }
 
+/// The three quantizer values retained by the reference update in §7.23.
+/// The sequence-level chroma offset is added later, in §7.16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReferenceQuantization {
+    pub(super) base_q_idx: u16,
+    pub(super) delta_q_uv_ac: [i8; 2],
+}
+
+impl From<Av2Quantization> for ReferenceQuantization {
+    fn from(q: Av2Quantization) -> Self {
+        let delta = |d: Option<Av2DeltaQ>| d.and_then(|v| v.delta_q).unwrap_or_default();
+        let u = delta(q.delta_q_u_ac);
+        let v = if q.diff_uv_delta {
+            delta(q.delta_q_v_ac)
+        } else {
+            u
+        };
+        Self {
+            base_q_idx: q.base_q_idx,
+            delta_q_uv_ac: [u, v],
+        }
+    }
+}
+
+impl ReferenceQuantization {
+    pub(super) fn tip_mean([a, b]: [Self; 2]) -> Self {
+        Self {
+            base_q_idx: (a.base_q_idx + b.base_q_idx).div_ceil(2),
+            // §5.18.2 uses Round2, including for a negative odd sum.
+            delta_q_uv_ac: std::array::from_fn(|i| {
+                let sum = i16::from(a.delta_q_uv_ac[i]) + i16::from(b.delta_q_uv_ac[i]);
+                ((sum + 1) >> 1) as i8
+            }),
+        }
+    }
+}
+
 impl Av2Quantization {
     pub(super) fn parse<B: BitCursor>(
         b: &mut B,

@@ -84,7 +84,7 @@ struct ReferencePicture {
     shown: bool,
     showable: bool,
     inter: bool,
-    base_q_idx: u16,
+    quantization: quantization::ReferenceQuantization,
     ref_count: u8,
     restricted_refs: u8,
     // Inclusive extrema of this picture and its unrestricted direct
