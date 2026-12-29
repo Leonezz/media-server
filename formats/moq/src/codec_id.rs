@@ -195,8 +195,8 @@ impl FromStr for WebCodecsCodec {
         {
             return Ok(Self::Vp09(params));
         }
-        if let Some(rest) = trimmed.strip_prefix("av01.")
-            && let Ok(params) = rest.parse::<Av01CodecStringParams>()
+        if trimmed.starts_with("av01.")
+            && let Ok(params) = trimmed.parse::<Av01CodecStringParams>()
         {
             return Ok(Self::Av01(params));
         }

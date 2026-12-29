@@ -472,8 +472,6 @@ impl WireEncode for Av1CodecConfigurationRecord {
     }
 }
 
-// Section 5 assigns uppercase characters. Preserve other spellings as
-// read, even when the parser accepts an alias for compatibility.
 wire_codec::value_table! {
     Av01Tier, "av01.tier", media_standards::AV1_ISOBMFF, "5",
     [
@@ -700,8 +698,8 @@ impl TextInspect for Av01CodecStringParams {
             let level = c.map_decimal_byte(f.level, &lt[..2], Av1Level::try_new)?;
             let tier = c.try_map_str(f.tier, &lt[2..], |s| {
                 let tier = match s {
-                    "M" | "m" => Av1Tier::Main,
-                    "H" | "h" => Av1Tier::High,
+                    "M" => Av1Tier::Main,
+                    "H" => Av1Tier::High,
                     _ => {
                         return Err(Av1CodecError::from(TextFieldError::invalid(
                             f.tier, root, s,
