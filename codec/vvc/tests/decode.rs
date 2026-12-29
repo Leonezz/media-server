@@ -169,47 +169,96 @@ fn leading_and_reordered_vvenc_pictures_match_independent_reconstruction() {
 
 #[test]
 fn crei_checks_the_local_chroma_tree_without_requiring_a_block_map() {
-    // VTM 24.0, 64x64 Main 10 4:2:0, intra period and GOP size 2.
-    // Only the top-left 24x32 of the middle input frame differs from
-    // neutral grey, with one value per 8x8 square and matching chroma.
-    // VTM reports exactly one LM_CHROMA_IDX at (8,0), 16x32, in B RASL 1.
-    // Its three luma CUs are 4x32, 8x32 and 4x32, none carries the flag.
-    let source = include_bytes!("vtm-crei-local-cclm.vvc");
-    reference_output(
-        source,
-        3,
-        "74332129530ea1f3e8bf2e2a159e3b796b720b2db6d8d414e2ffbf4a65e257fb",
-    );
-    // The SPS also allows CCLM here, but this constrained stream never
-    // selects it for the B slice.
+    use codec_vvc::{VvcNaluType, access::VvcSliceType};
+
+    // The SPS allows CCLM here, but this constrained stream never selects
+    // it for the B slice.
     reference_output(
         include_bytes!("vtm-crei.vvc"),
         3,
         "fab86b96cb5c6b5bb3d74d721888af099c45fdd762ae6a46f5818cbdcd6c8fec",
     );
-    // Add only the indication, immediately before the first PH.
-    let crei = [0, 0, 0, 1, 0, 0xb9, 207, 0, 0x80];
-    let pictures = assemble(&[&source[..229], &crei, &source[229..]].concat());
-    for budget in [None, Some(0), Some(1), Some(512 * 1024)] {
-        let mut decoder = budget.map(Decoder::with_block_maps).unwrap_or_default();
-        decoder
-            .decode_without_block_map(&pictures[0])
+
+    // VTM 24.0, Main 10 4:2:0, intra period and GOP size 2. The middle
+    // input has a 24x32 patch of 8x8 squares with matching chroma.
+    // In both B RASLs the only LM_CHROMA_IDX covers three luma CUs
+    // (4/8/4 x 32) in a separate 16x32 chroma leaf at (8,0) for 64x64
+    // and (8,64) for 128x128 WPP. Stripes at top right give the first
+    // WPP row 11 luma CUs, while the entire grey CRA has only four.
+    for (source, kind, expected) in [
+        (
+            include_bytes!("vtm-crei-local-cclm.vvc").as_slice(),
+            VvcSliceType::B,
+            "74332129530ea1f3e8bf2e2a159e3b796b720b2db6d8d414e2ffbf4a65e257fb",
+        ),
+        (
+            include_bytes!("vtm-crei-local-cclm-wpp.vvc").as_slice(),
+            VvcSliceType::B,
+            "0d5f3c457e66db1c30b583855aa76daf2e0e9e67a759b764e4b3815210bfd589",
+        ),
+        (
+            include_bytes!("vtm-crei-rasl-i.vvc").as_slice(),
+            VvcSliceType::I,
+            "8a9a2eb09f55d8dafe0a454491320285bdfeb19227bdf785b60163b49a49caf5",
+        ),
+    ] {
+        // Add only the indication, immediately before the first PH.
+        let at = VvcAnnexB::decode_exact(Bytes::from_static(source))
             .unwrap()
-            .unwrap();
-        decoder.decode(&pictures[1]).unwrap().unwrap();
-        assert!(matches!(
-            decoder.decode(&pictures[2]),
-            Err(DecodeError::Syntax(VvcCodecError::InvalidPicture {
-                reason: "CCLM in a constrained RASL P or B slice"
-            }))
-        ));
-        assert!(matches!(
-            decoder.decode(&pictures[2]),
-            Err(DecodeError::MissingReference)
-        ));
-        // Cold CRA skips the RASL. No CU syntax is available to validate.
-        decoder.decode(&pictures[1]).unwrap().unwrap();
-        assert!(decoder.decode(&pictures[2]).unwrap().is_none());
+            .units()
+            .iter()
+            .find(|n| n.nal.header().nal_unit_type == VvcNaluType::PhNut)
+            .unwrap()
+            .packet
+            .start;
+        let crei = [0, 0, 0, 1, 0, 0xb9, 207, 0, 0x80];
+        let indicated = [&source[..at], &crei, &source[at..]].concat();
+        let pictures = assemble(&indicated);
+        let [idr, cra, rasl] = pictures.as_slice() else {
+            panic!("expected IDR, CRA and RASL")
+        };
+        let [slice] = rasl.slices() else {
+            panic!("expected one RASL slice")
+        };
+        assert_eq!(slice.nal_unit_type, VvcNaluType::RaslNut);
+        assert_eq!(slice.slice_type(), kind);
+        if kind == VvcSliceType::I {
+            // D.10.2 permits all nine CCLM blocks in this RASL I slice.
+            reference_output(&indicated, 3, expected);
+            continue;
+        }
+
+        // Use the map size of the flat CRA (POC 2) for all pictures.
+        // The RASL starts collecting and then runs out, before the
+        // second CTU row in WPP. alongside returns decoding order.
+        let reference = reference_output(source, 3, expected);
+        let partial = reference[2].block_map().unwrap().retained_bytes();
+        let bounded = blocks::alongside(source, partial);
+        assert!(bounded[1].block_map().is_ok());
+        assert_eq!(bounded[2].block_map(), Err(BlockMapError::BudgetExceeded));
+
+        let entries = slice.controls.sh_entry_point_offset_minus1.len();
+        for budget in [None, Some(0), Some(partial), Some(512 * 1024)] {
+            let mut decoder = budget.map(Decoder::with_block_maps).unwrap_or_default();
+            decoder.decode_without_block_map(idr).unwrap().unwrap();
+            decoder.decode(cra).unwrap().unwrap();
+            assert!(
+                matches!(
+                    decoder.decode(rasl),
+                    Err(DecodeError::Syntax(VvcCodecError::InvalidPicture {
+                        reason: "CCLM in a constrained RASL P or B slice"
+                    }))
+                ),
+                "{entries} entry points, block map budget {budget:?}"
+            );
+            assert!(matches!(
+                decoder.decode(rasl),
+                Err(DecodeError::MissingReference)
+            ));
+            // Cold CRA skips the RASL. No CU syntax is available to validate.
+            decoder.decode(cra).unwrap().unwrap();
+            assert!(decoder.decode(rasl).unwrap().is_none());
+        }
     }
 }
 
