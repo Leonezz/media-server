@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, num::NonZeroUsize};
 use thiserror::Error;
 
+pub mod delivery;
 mod identity;
 pub use identity::{PublicationId, PublicationKey, SubscriptionId, TrackRevision, TrackState};
 

@@ -707,6 +707,10 @@ pub enum TapQosEvent {
         submission: Option<u64>,
         step: TapDeliveryStep,
     },
+    /// A local queue decision, including the actual input or timer that
+    /// caused it. This never stands in for a submission or flush receipt.
+    #[cfg(feature = "media-lineage")]
+    LiveQueue(media_core::delivery::LiveQueueDecision),
     FrameLineage {
         frame_seq: u64,
         #[cfg(feature = "media-lineage")]

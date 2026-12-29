@@ -340,6 +340,29 @@ mod tests {
     };
 
     #[test]
+    fn live_queue_json_preserves_the_trigger_and_removed_frame() {
+        use media_core::delivery::{
+            LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+        };
+        let event = TapEvent::Qos(TapQosEvent::LiveQueue(LiveQueueDecision {
+            trigger: QueueTrigger::Offer { frame_seq: 22 },
+            effect: QueueEffect::Frame {
+                frame: 11,
+                action: QueueFrameAction::Trimmed {
+                    cause: RecoveryCause::FrameLimit,
+                },
+            },
+        }));
+        let row = serde_json::to_value(Summary::from(event)).unwrap();
+        assert_eq!(row["event"], "LiveQueue");
+        assert_eq!(row["trigger"]["frame_seq"], 22);
+        assert_eq!(row["effect"]["frame"], 11);
+        assert_eq!(row["effect"]["action"]["kind"], "trimmed");
+        assert_eq!(row["effect"]["action"]["cause"], "frame_limit");
+        assert!(row.get("submission").is_none());
+    }
+
+    #[test]
     fn rejected_auxiliary_rtp_keeps_its_wire_unit_and_reason_in_the_cli() {
         use client_utils::tap::{TapRtpAdmission, TapRtpSource};
 
