@@ -1861,6 +1861,42 @@ fn embedded_bridge_displays_sample_their_own_visible_plane_edges() {
 }
 
 #[test]
+fn studio_srgb_and_full_srgb_keep_the_same_verified_av2_samples() {
+    // AV2 §§6.10.6, 6.14. Insert a CI OBU after the sequence header.
+    // AVM 1.0.0 yields identical 10-bit planes and the embedded raw MD5
+    // verifies in either case. Only the range flag changes the preview.
+    let obu = include_bytes!("../../../../../codec/av2/tests/data/avm-444-cdef-edge.obu");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("srgb.obu");
+    for (tail, matrix, rgb) in [
+        (0x82, "IdentityLimited", [102, 28, 155]),
+        (0x8a, "Identity", [103, 40, 149]),
+    ] {
+        let stream = [&obu[..26], &[3, 0x60, 0x60, tail], &obu[26..752]].concat();
+        std::fs::write(&path, stream).unwrap();
+        let pixel = report(&[
+            "video",
+            "pixel",
+            path.to_str().unwrap(),
+            "--display",
+            "0",
+            "--xy",
+            "5,5",
+            "--require-complete",
+        ]);
+        let data = &pixel["data"];
+        let frame = &data["frame"];
+        assert_eq!(frame["matrix"], matrix);
+        assert_eq!(frame["color"]["mapping"], "matrix");
+        assert_eq!(frame["picture_hash"]["status"], "verified");
+        for (component, value) in [("y", 159), ("cb", 596), ("cr", 415)] {
+            assert_eq!(data["samples"][component], value);
+        }
+        assert_eq!(data["preview"]["rgb"], json!(rgb));
+    }
+}
+
+#[test]
 fn cropped_redisplays_share_the_original_leaf_but_apply_their_own_grain() {
     // codec-av2's odd_crop(8) vector. AVM 1.0.0 gives Y=14 and 24 at
     // (0,0) after applying seeds 0x1234 and 0x5678 on the 125×93 crop.

@@ -142,7 +142,7 @@ pub(super) fn run(
     let mut info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
         "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix()),
         "color":{"coded":frame.color.coded(),"container":frame.color.container(),
-            "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.color.mapping()},
+            "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.mapping()},
         "pts_us":target.pts_us(s),
         "picture_output":target.picture.and_then(|id|s.presentation().picture(id)).map(|p|p.output),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});

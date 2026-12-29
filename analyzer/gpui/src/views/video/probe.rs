@@ -11,19 +11,19 @@ pub(super) fn sample_values(
             "{}   {}   {}   {} ({}b)",
             pixel.luma_y, pixel.chroma_u, pixel.chroma_v, a.value, a.bit_depth
         );
-        match (frame.layout(), frame.matrix()) {
+        match (frame.layout(), frame.matrix().is_identity()) {
             (PlaneLayout::Monochrome, _) => (
                 "Y, A",
                 format!("{}   {} ({}b)", pixel.luma_y, a.value, a.bit_depth),
             ),
-            (_, YuvMatrix::Identity) => ("G, B, R, A", values),
+            (_, true) => ("G, B, R, A", values),
             _ => ("Y, Cb, Cr, A", values),
         }
     } else if frame.layout() == PlaneLayout::Monochrome {
         ("Y", pixel.luma_y.to_string())
     } else {
         (
-            if frame.matrix() == YuvMatrix::Identity {
+            if frame.matrix().is_identity() {
                 "G, B, R"
             } else {
                 "Y, Cb, Cr"

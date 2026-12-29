@@ -90,7 +90,7 @@ fn color_conversion(frame: &DecodedVideoFrame) -> String {
         t!("pixel_rgb", matrix = matrix.label())
     }
     .into_owned();
-    let mapping = frame.color.mapping();
+    let mapping = frame.mapping();
     match mapping {
         analyzer_playback::DisplayMapping::Matrix => {}
         analyzer_playback::DisplayMapping::Approximate => {
@@ -207,7 +207,7 @@ pub(crate) fn color_details(
             format!("{}, {}, {}", pixel.r, pixel.g, pixel.b),
         ),
     ];
-    if frame.matrix() != YuvMatrix::Identity
+    if !frame.matrix().is_identity()
         && let Some((u, v)) = frame.component_point(Component::Cb, (x, y))
     {
         fields.push((t!("inspector_chroma_pos"), format!("({u}, {v})")));

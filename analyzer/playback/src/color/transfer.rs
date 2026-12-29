@@ -12,7 +12,10 @@ type Rgb = [f32; 3];
 /// Fold the range and non-constant-luminance matrix into one transform
 /// per picture. Identity samples are in G, B, R order.
 enum Source {
-    Gbr(f32),
+    Gbr {
+        black: f32,
+        scale: f32,
+    },
     Yuv {
         black: f32,
         mid: f32,
@@ -28,13 +31,16 @@ impl Source {
     fn new(matrix: YuvMatrix, depth: u8) -> Self {
         let max = ((1u32 << depth) - 1) as f32;
         let step = (1u32 << (depth - 8)) as f32;
+        let (black, span) = matrix.code_range(depth);
+        let black = black as f32;
+        let scale = 1. / span as f32;
         let Some((kr, kb)) = matrix.luma_weights() else {
-            return Self::Gbr(1. / max);
+            return Self::Gbr { black, scale };
         };
-        let (black, white, excursion) = if matrix.full_range() {
-            (0., max, max)
+        let excursion = if matrix.full_range() {
+            max
         } else {
-            (16. * step, 219. * step, 224. * step)
+            224. * step
         };
         let rv = 2. * (1. - kr) / excursion;
         let bu = 2. * (1. - kb) / excursion;
@@ -42,7 +48,7 @@ impl Source {
         Self::Yuv {
             black,
             mid: 128. * step,
-            scale: 1. / white,
+            scale,
             rv,
             gu: -kb * bu / kg,
             gv: -kr * rv / kg,
@@ -54,7 +60,7 @@ impl Source {
     fn nonlinear(&self, samples: [u16; 3]) -> Rgb {
         let [y, u, v] = samples.map(f32::from);
         match *self {
-            Self::Gbr(scale) => [v * scale, y * scale, u * scale],
+            Self::Gbr { black, scale } => [v, y, u].map(|s| ((s - black) * scale).clamp(0., 1.)),
             Self::Yuv {
                 black,
                 mid,

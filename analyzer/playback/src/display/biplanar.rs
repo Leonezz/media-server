@@ -3,7 +3,7 @@
 use analyzer_core::FrameId;
 
 use super::{DisplayBounds, DisplaySurface};
-use crate::{ColorConversion, DisplayMapping};
+use crate::{ColorConversion, DisplayMapping, PlaneLayout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaneFormat {
@@ -85,8 +85,11 @@ impl<'a> BiPlanar420<'a> {
         bounds: DisplayBounds,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<DisplaySurface> {
+        let display = color.for_planes(PlaneLayout::Yuv420, self.format.depth(), self.full_range);
         if cancelled()
-            || color.mapping() == DisplayMapping::Approximate
+            // Neither NV12 nor P010 can retain three full-resolution planes.
+            || display.matrix.is_identity()
+            || display.mapping == DisplayMapping::Approximate
             || self
                 .full_range
                 .zip(color.effective().full_range)
@@ -96,8 +99,7 @@ impl<'a> BiPlanar420<'a> {
         }
         let [width, height] = self.size;
         let (w, h) = bounds.fit(width, height)?;
-        let renderer = color
-            .renderer_with_default_range(self.format.depth(), self.full_range.unwrap_or(false));
+        let renderer = display.renderer();
         // Match the Metal sampling position in luma coordinates before
         // subsampling chroma. Output area is bounded by DisplayBounds.
         let center = |i: u32, input: u32, output: u32| {
@@ -156,7 +158,10 @@ mod tests {
             [95, 150, 144],
             [210, 128, 128],
         ] {
-            let (r, g, b) = color().renderer(8).rgb(v);
+            let (r, g, b) = color()
+                .for_planes(PlaneLayout::Yuv420, 8, None)
+                .renderer()
+                .rgb(v);
             expected.extend([b, g, r, 255]);
         }
         assert_eq!(bytes, expected);
@@ -181,10 +186,26 @@ mod tests {
                 .render(ID, hdr, DisplayBounds::new(2, 2), &mut || false)
                 .unwrap()
                 .into_bgra();
-            let renderer = hdr.renderer(10);
+            let renderer = hdr.for_planes(PlaneLayout::Yuv420, 10, None).renderer();
             for (pixel, luma) in bytes.as_chunks::<4>().0.iter().zip([64, 132, 640, 940]) {
                 let (r, g, b) = renderer.rgb([luma, 550, 482]);
                 assert_eq!(pixel, &[b, g, r, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn subsampled_surfaces_cannot_present_identity_planes() {
+        for format in [PlaneFormat::Nv12, PlaneFormat::P010Le] {
+            let source = BiPlanar420::new(format, [1, 1], (&[0; 2], 2), (&[0; 4], 4)).unwrap();
+            for full in [false, true] {
+                let signal =
+                    ColorConversion::new(VideoColor::new(1, 13, 0, full), DefaultMatrix::Bt709);
+                assert!(
+                    source
+                        .render(ID, signal, DisplayBounds::new(1, 1), &mut || false)
+                        .is_none()
+                );
             }
         }
     }

@@ -23,7 +23,7 @@ use analyzer_app::AppCommand;
 use analyzer_app::{StageDataKind, VideoMetaSummary};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{ChannelView, DecodeState};
-use analyzer_playback::{DecodedVideoFrame, PlaneLayout, YuvMatrix};
+use analyzer_playback::{DecodedVideoFrame, PlaneLayout};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Corners, Entity, InteractiveElement, IntoElement,
     MouseButton, ParentElement, PinchEvent, StatefulInteractiveElement as _, Styled,
@@ -140,7 +140,7 @@ fn channels(
     let svc = services.clone();
     let selected = frame.map_or(selected, |f| f.effective_channel(selected));
     let mut choices = vec![(ChannelView::Rgb, "RGB", t!("canvas_rgb"))];
-    if frame.is_some_and(|f| f.matrix() == YuvMatrix::Identity) {
+    if frame.is_some_and(|f| f.matrix().is_identity()) {
         choices.extend([
             (ChannelView::LumaY, "G", "G".into()),
             (ChannelView::ChromaU, "B", "B".into()),

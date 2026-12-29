@@ -328,7 +328,7 @@ impl Video {
                 image.layout().label(),
                 image.source_bit_depth(),
                 image.matrix().label(),
-                image.color.mapping().label(),
+                image.mapping().label(),
                 if image.color.conflicting() {
                     " · color tags disagree"
                 } else {

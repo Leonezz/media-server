@@ -156,6 +156,8 @@ pub struct YuvHistogram {
 pub enum YuvMatrix {
     /// Full-range identity matrix. Physical planes are G, B, R.
     Identity,
+    /// Studio-swing G, B, R with one common code range.
+    IdentityLimited,
     Bt601,
     Bt709,
     Bt2020,
@@ -170,6 +172,7 @@ impl YuvMatrix {
     pub fn from_cicp(matrix: u8, full: bool) -> Self {
         match (matrix, full) {
             (0, true) => Self::Identity,
+            (0, false) => Self::IdentityLimited,
             (1, false) => Self::Bt709,
             (1, true) => Self::Bt709Full,
             (9, false) => Self::Bt2020,
@@ -182,13 +185,28 @@ impl YuvMatrix {
     }
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Identity => "GBR",
+            Self::Identity | Self::IdentityLimited => "GBR",
             Self::Bt601 | Self::Bt601Full => "BT.601",
             Self::Bt709 | Self::Bt709Full => "BT.709",
             Self::Bt2020 | Self::Bt2020Full => "BT.2020",
             Self::Smpte240 | Self::Smpte240Full => "SMPTE 240M",
         }
     }
+    pub const fn is_identity(self) -> bool {
+        matches!(self, Self::Identity | Self::IdentityLimited)
+    }
+
+    // H.273 (07/2024) §8.3, equations 23, 27–29 and 33–35. All three
+    // identity components use the luma excursion, never the Cb/Cr one.
+    pub(crate) fn code_range(self, depth: u8) -> (i32, i32) {
+        let shift = depth - 8;
+        if self.full_range() {
+            (0, (1 << depth) - 1)
+        } else {
+            (16 << shift, 219 << shift)
+        }
+    }
+
     pub const fn full_range(self) -> bool {
         matches!(
             self,
@@ -203,7 +221,7 @@ impl YuvMatrix {
     /// Subtract the two green terms. Identity samples are already RGB.
     pub const fn chroma_coefficients(self) -> Option<[i32; 4]> {
         Some(match self {
-            Self::Identity => return None,
+            Self::Identity | Self::IdentityLimited => return None,
             Self::Bt601 => [409, 100, 208, 516],
             Self::Bt709 => [459, 55, 136, 541],
             Self::Bt2020 => [430, 48, 167, 548],
@@ -218,7 +236,7 @@ impl YuvMatrix {
     /// Kr and Kb for expansion into nonlinear RGB before a transfer function.
     pub const fn luma_weights(self) -> Option<(f32, f32)> {
         Some(match self {
-            Self::Identity => return None,
+            Self::Identity | Self::IdentityLimited => return None,
             Self::Bt709 | Self::Bt709Full => (0.2126, 0.0722),
             Self::Bt601 | Self::Bt601Full => (0.299, 0.114),
             Self::Bt2020 | Self::Bt2020Full => (0.2627, 0.0593),
@@ -237,6 +255,15 @@ impl YuvMatrix {
     pub(crate) fn rgb_at_depth(self, [y, u, v]: [u16; 3], depth: u8) -> (u8, u8, u8) {
         let shift = depth - 8;
         let max = (1i32 << depth) - 1;
+        let Some([rv, gu, gv, bu]) = self.chroma_coefficients() else {
+            // H.273 §8.3, equations 48–50. Clamp only the display copy.
+            let (black, span) = self.code_range(depth);
+            let to_byte = |sample| {
+                let code = (i32::from(sample) - black).clamp(0, span);
+                ((code * 255 + span / 2) / span) as u8
+            };
+            return (to_byte(v), to_byte(y), to_byte(u));
+        };
         let c = if self.full_range() {
             256 * i32::from(y)
         } else {
@@ -244,10 +271,6 @@ impl YuvMatrix {
         };
         let d = i32::from(u) - (128 << shift);
         let e = i32::from(v) - (128 << shift);
-        let Some([rv, gu, gv, bu]) = self.chroma_coefficients() else {
-            let to_byte = |sample| ((i32::from(sample) * 255 + max / 2) / max) as u8;
-            return (to_byte(v), to_byte(y), to_byte(u));
-        };
         let channel = |delta: i32| {
             let sum = c + delta;
             if shift > 0 && self.full_range() {
@@ -370,8 +393,18 @@ impl DecodedVideoFrame {
         self.planes.layout
     }
 
+    fn display_color(&self) -> crate::color::DisplayColor {
+        self.color
+            .for_planes(self.layout(), self.source_bit_depth(), None)
+    }
+
     pub fn matrix(&self) -> YuvMatrix {
-        self.color.matrix()
+        self.display_color().matrix
+    }
+
+    /// The mapping applied to these planes, including any layout restriction.
+    pub fn mapping(&self) -> crate::DisplayMapping {
+        self.display_color().mapping
     }
 
     pub fn source_bit_depth(&self) -> u8 {
@@ -391,10 +424,10 @@ impl DecodedVideoFrame {
     }
 
     pub fn component_name(&self, component: Component) -> &'static str {
-        match (self.matrix(), component) {
-            (YuvMatrix::Identity, Component::Y) => "G",
-            (YuvMatrix::Identity, Component::Cb) => "B",
-            (YuvMatrix::Identity, Component::Cr) => "R",
+        match (self.matrix().is_identity(), component) {
+            (true, Component::Y) => "G",
+            (true, Component::Cb) => "B",
+            (true, Component::Cr) => "R",
             (_, component) => component.label(),
         }
     }
@@ -469,8 +502,8 @@ impl DecodedVideoFrame {
     pub fn probe_pixel(&self, x: u32, y: u32) -> Option<PixelSample> {
         let [luma_y, chroma_u, chroma_v] = self.yuv_at(x, y)?;
         let (r, g, b) = self
-            .color
-            .renderer(self.source_bit_depth())
+            .display_color()
+            .renderer()
             .rgb([luma_y, chroma_u, chroma_v]);
         Some(PixelSample {
             x,
@@ -520,8 +553,9 @@ impl DecodedVideoFrame {
             .then(|| self.planes.alpha())
             .flatten();
         let shift = depth - 8;
-        let renderer = self.color.renderer(depth);
-        let identity = self.matrix() == YuvMatrix::Identity;
+        let display = self.display_color();
+        let identity = display.matrix.is_identity();
+        let renderer = display.renderer();
         let mut out = vec![0; w * h * 4];
         for py in 0..h {
             let y_row = py * w;
@@ -1060,6 +1094,41 @@ mod plane_tests {
         color.color = color_signal(0, true);
         assert_eq!(
             Component::ALL.map(|c| color.component_name(c)),
+            ["G", "B", "R"]
+        );
+    }
+
+    #[test]
+    fn studio_srgb_uses_the_native_gbr_range_before_quantizing() {
+        let mut frame = picture(PlaneLayout::Yuv444);
+        frame.color = crate::ColorConversion::new(
+            analyzer_core::VideoColor::new(1, 13, 0, false),
+            crate::DefaultMatrix::Bt709,
+        );
+        // Native samples from AVM 1.0.0 at (5,5), followed by nominal
+        // black/white and headroom/footroom in a 10-bit signal.
+        frame.planes = VideoPlanes::try_from_wide(
+            (3, 1),
+            PlaneLayout::Yuv444,
+            10,
+            [vec![159, 64, 940], vec![596, 940, 0], vec![415, 0, 1023]],
+            || false,
+        )
+        .unwrap();
+        let p = frame.probe_pixel(0, 0).unwrap();
+        assert_eq!([p.luma_y, p.chroma_u, p.chroma_v], [159, 596, 415]);
+        assert_eq!([p.r, p.g, p.b], [102, 28, 155]);
+        assert_eq!(
+            frame.to_rgba(ChannelView::Rgb),
+            [102, 28, 155, 255, 0, 0, 255, 255, 255, 255, 0, 255]
+        );
+        assert_eq!(frame.to_bgra(ChannelView::Rgb)[..4], [155, 28, 102, 255]);
+        assert_eq!(
+            frame.to_bgra(ChannelView::ChromaU)[..4],
+            [149, 149, 149, 255]
+        );
+        assert_eq!(
+            Component::ALL.map(|c| frame.component_name(c)),
             ["G", "B", "R"]
         );
     }
