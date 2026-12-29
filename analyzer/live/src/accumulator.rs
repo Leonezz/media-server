@@ -1,3 +1,4 @@
+mod rtp_parameters;
 mod ts_parameters;
 
 use std::{
@@ -1092,10 +1093,29 @@ impl LiveSessionAccumulator {
             frame: Some(id),
             units: Some(units),
             missing_fragments,
-            ..
+            source,
         }) = self.lineage.frames.get(&seq)
         else {
             return;
+        };
+        let rtp_video = if let Some(TapFrameSource::RtpVideo(source)) = source {
+            let record = rtp_parameters::resolve(source, |unit| {
+                self.lineage.packets.get(unit).copied().filter(|packet| {
+                    self.draft.packets[packet.0 as usize].inspect_target
+                        == analyzer_inputs::targets::RTP_PACKET
+                })
+            });
+            self.draft
+                .container_configs
+                .record_rtp_parameters(*id, Some(record));
+            // A late SDP declaration can change ownership without adding a
+            // packet link. Rebuild just as for a newly resolved packet.
+            if (id.0 as usize) < self.published_frames {
+                self.builder.mark_prefix_changed();
+            }
+            true
+        } else {
+            false
         };
         let frame = &mut self.draft.frames[id.0 as usize];
         if *missing_fragments > 0 && !frame.is_corrupted {
@@ -1116,8 +1136,11 @@ impl LiveSessionAccumulator {
                 complete = false;
                 continue;
             };
-            frame.packet_ids.push(packet_id);
             let pkt = &mut self.draft.packets[packet_id.0 as usize];
+            if rtp_video && pkt.inspect_target != analyzer_inputs::targets::RTP_PACKET {
+                continue;
+            }
+            frame.packet_ids.push(packet_id);
             match pkt.frame_id {
                 None => pkt.frame_id = Some(*id),
                 Some(first) if first != *id && !pkt.extra_frame_ids.contains(id) => {
@@ -2838,6 +2861,21 @@ impl LiveSessionAccumulator {
             video @ (StreamMediaFrame::VideoConfig { .. } | StreamMediaFrame::Video { .. }) => {
                 let input = VideoInput::from_frame(&video).expect("matched video");
                 let codec = input.codec(&self.draft);
+                if matches!(
+                    codec,
+                    analyzer_inputs::codecs::AVC | analyzer_inputs::codecs::HEVC
+                ) && (self.format == analyzer_inputs::formats::RTSP
+                    || self
+                        .draft
+                        .live_source
+                        .as_ref()
+                        .is_some_and(|source| source.protocol == analyzer_inputs::protocols::WHEP))
+                {
+                    // Missing tap data is not proof of an SDP configuration.
+                    self.draft
+                        .container_configs
+                        .record_rtp_parameters(frame_id, None);
+                }
                 let tid = self.video_track(&codec, video.video_layer().map(str::to_owned));
                 let record = self.video_states.entry(tid).or_default().index(
                     &mut self.draft,

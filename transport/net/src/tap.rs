@@ -410,6 +410,9 @@ pub enum TapDeliveryStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapFrameSource {
     IsoBmff(TapSampleSource),
+    /// Parameter bindings in a delivered AVC/HEVC record. Packet identity
+    /// is independent of the RTP timestamp and the media sequence number.
+    RtpVideo(Box<TapRtpVideoSource>),
     /// AVC/HEVC parameter decisions from the demuxer's actual table.
     #[cfg(feature = "mpegts-lineage")]
     MpegTsVideo(Box<TapVideoSource>),
@@ -423,6 +426,78 @@ pub enum TapFrameSource {
         discontinuity_sequence: Option<u64>,
         after_discontinuity: bool,
     },
+}
+
+#[cfg(feature = "media-lineage")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapRtpVideoSource {
+    /// The receive operation that started this reader. It need not have
+    /// supplied any of the declarations below (e.g. an early FEC repair).
+    pub table: TapUnitId,
+    /// Count of gaps confirmed by the ordered cursor within this reader.
+    pub epoch: u64,
+    /// Number of configurations published before or at this record.
+    pub revision: u64,
+    pub record: TapRtpVideoRecord,
+    /// Flattened decoder record ordinals, or original sample NAL ordinals.
+    pub parameters: Vec<(usize, TapRtpParameter)>,
+    pub omitted: bool,
+}
+
+#[cfg(feature = "media-lineage")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapRtpVideoRecord {
+    Negotiated,
+    Configuration,
+    /// Number of leading NALs copied from a published decoder configuration.
+    Picture {
+        inserted_prefix: usize,
+    },
+}
+
+#[cfg(feature = "media-lineage")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TapRtpParameter {
+    Negotiated,
+    NotCaptured,
+    BeforeGap,
+    /// Recovery did not have a single observed datagram.
+    NoUniquePacket,
+    Packets {
+        packet_nal: usize,
+        units: SmallVec<[TapUnitId; 1]>,
+        incomplete: bool,
+    },
+}
+
+#[cfg(feature = "media-lineage")]
+impl TapRtpVideoSource {
+    pub fn retained_records(&self) -> usize {
+        self.parameters.len()
+            + self
+                .parameters
+                .iter()
+                .map(|(_, source)| match source {
+                    TapRtpParameter::Packets { units, .. } => units.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.parameters.capacity() * size_of::<(usize, TapRtpParameter)>()
+            + self
+                .parameters
+                .iter()
+                .map(|(_, source)| match source {
+                    TapRtpParameter::Packets { units, .. } if units.spilled() => {
+                        units.capacity() * size_of::<TapUnitId>()
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
 }
 
 /// Configurations identify their PES but leave its decisions for the next
@@ -937,7 +1012,7 @@ impl TapEvent {
             Self::Qos(q) => match q {
                 TapQosEvent::FrameLineage {
                     units,
-                    #[cfg(feature = "mpegts-lineage")]
+                    #[cfg(feature = "media-lineage")]
                     source,
                     ..
                 } => {
@@ -949,11 +1024,16 @@ impl TapEvent {
                         units.len()
                     };
                     let bytes = slots * size_of::<TapUnitId>();
-                    #[cfg(feature = "mpegts-lineage")]
+                    #[cfg(feature = "media-lineage")]
                     let bytes = match source {
+                        Some(TapFrameSource::RtpVideo(video)) => {
+                            bytes.saturating_add(video.retained_bytes())
+                        }
+                        #[cfg(feature = "mpegts-lineage")]
                         Some(TapFrameSource::MpegTsVideo(video)) => {
                             bytes.saturating_add(video.retained_bytes())
                         }
+                        #[cfg(feature = "mpegts-lineage")]
                         Some(TapFrameSource::MpegTsVvc(vvc)) => {
                             bytes.saturating_add(vvc.retained_bytes())
                         }
@@ -1085,6 +1165,51 @@ fn bounded_capture_charges_spilled_lineage_even_for_synthesized_configs() {
             );
             assert_eq!(futures::executor::block_on(rx.recv()).is_some(), accepted);
         }
+    }
+}
+
+#[cfg(all(test, feature = "media-lineage"))]
+#[test]
+fn bounded_capture_charges_rtp_parameter_fragments_and_record_capacity() {
+    for accepted in [false, true] {
+        let mut units = SmallVec::with_capacity(5);
+        units.extend([TapUnitId(5), TapUnitId(8), TapUnitId(7)]);
+        let mut parameters = Vec::with_capacity(6);
+        let cost = size_of::<(Instant, TapEvent)>()
+            + size_of::<TapRtpVideoSource>()
+            + parameters.capacity() * size_of::<(usize, TapRtpParameter)>()
+            + units.capacity() * size_of::<TapUnitId>();
+        parameters.push((
+            0,
+            TapRtpParameter::Packets {
+                packet_nal: 0,
+                units,
+                incomplete: false,
+            },
+        ));
+        let source = TapRtpVideoSource {
+            table: TapUnitId(5),
+            epoch: 0,
+            revision: 1,
+            record: TapRtpVideoRecord::Configuration,
+            parameters,
+            omitted: false,
+        };
+        assert_eq!(source.retained_records(), 4);
+        let event = TapEvent::Qos(TapQosEvent::FrameLineage {
+            frame_seq: 1,
+            source: Some(TapFrameSource::RtpVideo(Box::new(source))),
+            units: SmallVec::new(),
+            missing_fragments: 0,
+            is_keyframe: false,
+        });
+        assert_eq!(event.retained_size(), cost);
+        let (mut tap, mut rx) =
+            BoundedTap::capture(std::num::NonZeroUsize::MIN, cost - usize::from(!accepted));
+        tap.on_event(Instant::now(), event);
+        drop(tap);
+        assert_eq!(rx.truncated(), !accepted);
+        assert_eq!(futures::executor::block_on(rx.recv()).is_some(), accepted);
     }
 }
 

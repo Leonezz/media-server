@@ -4,6 +4,7 @@
 
 pub(crate) mod mp4;
 pub(crate) mod mpegts;
+pub(crate) mod rtp;
 
 use crate::index::BuiltinSession;
 use std::sync::{Arc, LazyLock};
@@ -27,6 +28,15 @@ use crate::{
     SubUnitId, SubUnitKind, TrackId,
 };
 
+// A caller can install its own provider for the same codec. Only the built-in
+// NAL provider consumes our persistent parameter tables.
+fn nal_video_mut(
+    analyzers: &mut crate::TrackAnalyzers,
+    codec: crate::CodecId,
+) -> Option<&mut super::video::NalVideo> {
+    (analyzers.video_mut(codec)? as &mut dyn std::any::Any).downcast_mut()
+}
+
 /// Container transactions keep a single ordered history. The same history
 /// serves the reference index and field queries, including live snapshots.
 #[derive(Debug, Clone, Default)]
@@ -45,9 +55,7 @@ impl ContainerParameters {
             (crate::codecs::HEVC_ID, &self.hevc),
         ] {
             if !timelines.is_empty()
-                && let Some(provider) = analyzers.video_mut(codec)
-                && let Some(video) = (provider as &mut dyn std::any::Any)
-                    .downcast_mut::<crate::index::video::NalVideo>()
+                && let Some(video) = nal_video_mut(analyzers, codec)
             {
                 video.bind_container(timelines.clone(), self.publications.clone());
             }
@@ -220,6 +228,7 @@ struct ParameterBoundary {
 /// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParameterTimeline {
+    last_rtp: Option<FrameId>,
     changes: imbl::OrdMap<(FrameId, usize), ParameterBoundary>,
     declarations: imbl::HashMap<FrameId, SnapshotVec<ParameterDeclaration>>,
     attempts: imbl::HashMap<FrameId, Arc<Vec<ParameterChange>>>,

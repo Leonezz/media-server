@@ -54,6 +54,7 @@ impl Algorithm for NalConfig {
 
 #[derive(Debug, Clone, Default)]
 struct Lists {
+    rtp: Option<parameters::rtp::RtpRecords>,
     parameters: HashMap<TrackId, parameters::ParameterTimeline>,
     // A container owns the transitions only for its interpreted tracks.
     // Other tracks keep their own incremental NAL history on every append.
@@ -75,6 +76,17 @@ impl Lists {
             ..
         } = record;
         let committed = self.committed.get(&frame.track_id);
+        let mut generated_prefix = 0;
+        if let Some(rtp) = &self.rtp
+            && rtp.contains(frame.id)
+        {
+            let timeline = self.parameters.entry(frame.track_id).or_default();
+            let (interrupted, copied) = timeline.begin_rtp_record(frame, rtp);
+            if interrupted {
+                self.references.interrupt(frame.track_id);
+            }
+            generated_prefix = copied;
+        }
         let mut projected_units = None;
         if let Some(projection) = record.projected {
             if let Some(epoch) = record.epoch
@@ -120,7 +132,7 @@ impl Lists {
         } else if committed.is_none() && !record.description.is_some_and(|d| d.inspection_only) {
             // A rejected sample can still expose an intact parameter NAL for
             // inspection. Only the interpreter knows whether it committed.
-            for unit in record.children() {
+            for unit in record.children().skip(generated_prefix) {
                 if parameters::is_parameter_unit(&unit.kind) {
                     self.parameters.entry(frame.track_id).or_default().observe(
                         format.profile.configuration_update,
@@ -160,6 +172,10 @@ impl Lists {
 }
 
 impl NalVideo {
+    pub(super) fn bind_rtp(&mut self, records: parameters::rtp::RtpRecords) {
+        self.lists.rtp = Some(records);
+    }
+
     pub(super) fn bind_container(
         &mut self,
         timelines: HashMap<TrackId, parameters::ParameterTimeline>,

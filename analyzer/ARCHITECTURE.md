@@ -1062,6 +1062,15 @@ own failure status even when some records were indexed successfully.
   A successful installation owns a version identified by its record, physical
   unit or original ordinal, kind and ID. Repetitions leave the owner intact.
   Invalidations clear only the affected slots.
+- For live AVC and HEVC, [RTP parameter records](inputs/src/index/parameters/rtp.rs)
+  follow the receiver's table, continuity interval and published configuration
+  revision. `rtp_parameter_record` exposes the delivered order, including
+  repeated entries. `rtp_parameter_source` follows a specific installation back
+  to SDP or the contributing packets and the NAL position in an aggregate.
+  A decoder-inserted prefix does not transfer ownership to the picture's
+  packets. Loss can leave bytes usable while breaking the link to an in-band
+  declaration. Missing capture events, a repair without a unique packet and
+  clipped evidence remain explicit. Late links affect only the next snapshot.
 - The [MP4 index](inputs/src/index/parameters/mp4.rs) consumes the interpreter's
   committed AVC3 and HEV1 batches during ingest. It binds persistent tables to
   the installed video provider before linking records. The prefix snapshot is
