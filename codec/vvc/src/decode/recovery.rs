@@ -744,15 +744,24 @@ impl Recovery {
         };
         let picture = Picture::checked(decoded, au, batch.poc)?;
         if retain {
+            let field = temporal.unwrap_or_else(|| {
+                // §8.3.3. The translated sampler has finished the current
+                // picture. Mark its ILRP only for subsequent TMVP queries.
+                if !inter_layer.is_empty()
+                    && !sampling.unshifted()
+                    && super::layered::translated_ilrp_field(au, &batch.references)
+                {
+                    walker.mark_long_term_reference(batch.poc);
+                }
+                walker.motion_field_for_temporal()
+            });
             self.pictures.push(Stored {
                 layer_id: config.layer_id(),
                 origin: config.reference_geometry().scaling_origin(),
                 picture: ReferencePicture {
                     poc: batch.poc,
                     frame: Arc::clone(&picture.decoded.frame),
-                    motion_field: Some(Arc::new(
-                        temporal.unwrap_or_else(|| walker.motion_field_for_temporal()),
-                    )),
+                    motion_field: Some(Arc::new(field)),
                 },
             });
         }

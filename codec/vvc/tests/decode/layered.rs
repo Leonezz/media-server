@@ -966,23 +966,7 @@ fn dependent_motion_matches_vtm_with_or_without_prerequisite_maps() {
                         check_inherited(top, i, data == AFFINE_ABOVE);
                     } else if data == AFFINE_PROJECTED {
                         if i == 0 {
-                            // The above SbCol supplies no affine control
-                            // points to the following 8×16 merge at idx 1.
-                            assert_eq!(top.subblock_at(32, 32), Some([mv(0, 0, 16); 2]));
-                            for y in (0..16).step_by(4) {
-                                for x in [0, 4] {
-                                    let motion = Translation {
-                                        ref_idx: 0,
-                                        reference: VvcReferenceSource::Picture { id: (), poc: 0 },
-                                        dx_16: 36 - 2 * x + 4 * y,
-                                        dy_16: 20 - 4 * x - 2 * y,
-                                    };
-                                    assert_eq!(
-                                        top.subblock_at(32 + x as u32, 48 + y as u32),
-                                        Some([Some(motion), None])
-                                    );
-                                }
-                            }
+                            check_sbcol_before_affine(top);
                         }
                     } else if i == 0 {
                         // VTM D_BLOCK_STATISTICS_ALL. At (12,0) the bottom-right
@@ -2287,18 +2271,115 @@ fn multi_ilrp_failures_discard_the_au_and_identify_the_failed_picture() {
     }
 }
 
+// VTM POC 0. The above SbCol supplies no affine control points to
+// the following 8×16 merge at index 1. Check every 4×4 subblock.
+fn check_sbcol_before_affine(top: &BlockMap) {
+    let mv = |dx_16, dy_16| {
+        Some(Translation {
+            ref_idx: 0,
+            reference: VvcReferenceSource::Picture { id: (), poc: 0 },
+            dx_16,
+            dy_16,
+        })
+    };
+    assert_eq!(top.subblock_at(32, 32), Some([mv(16, 0); 2]));
+    for y in (0..16).step_by(4) {
+        for x in [0, 4] {
+            assert_eq!(
+                top.subblock_at(32 + x as u32, 48 + y as u32),
+                Some([mv(36 - 2 * x + 4 * y, 20 - 4 * x - 2 * y), None])
+            );
+        }
+    }
+}
+
 #[test]
-fn projected_affine_candidates_discard_the_au_when_the_colpic_uses_a_shifted_base() {
+fn a_translated_base_preserves_the_colpic_grid_for_sbcol_and_affine_merge() {
+    // Recode only the base PPS scaling window. VTM 24.0 DecoderApp
+    // -p 2, Y/Cb/Cr for all three POCs of layers 2 and 3 respectively.
+    for (window, translation, expected) in [
+        (
+            [0x0a, 0x9e],
+            [2, 0],
+            [
+                "ad8bee7543d271b183e01524c5bcd1a3d3ca4a683bb8b7f44a911426007feb0f",
+                "0bd0c15b60520cb591dd14ef78480d1786af1fbf7e10803f5f0911a039f959b6",
+            ],
+        ),
+        (
+            [0x0a, 0xd6],
+            [-2, 0],
+            [
+                "cc15a87e987844f1e6ab52f8335326d330e49b5a7f82cfeac8c98da55eb7bd97",
+                "bb31245ccd025d649e1ba8d6fb040f8f625805056c04bdadf38b7432527e7b00",
+            ],
+        ),
+        (
+            [0x0b, 0xa6],
+            [0, 2],
+            [
+                "3577a928405c1fb3b4f96c3723f48de6c9343b93e5fb23940c228d9769295bbd",
+                "4f4112097ae71e34e4eb7c453eee1d079ea028b4c4c126207b59103f8fadd3d1",
+            ],
+        ),
+        (
+            [0x0b, 0xb4],
+            [0, -2],
+            [
+                "ac9edd605e95b86bd844004257ff95f3808e1315631ed957ad52e8bb0e5f8fbd",
+                "c44d3743e2e98e3f8163598a0956a09b73948cf33b3c36c62b395dd0329d56a3",
+            ],
+        ),
+    ] {
+        let mut data = AFFINE_PROJECTED.to_vec();
+        data.splice(152..=152, window);
+        let aus = without_suffix_sei(&data);
+        let batches = VvcLayeredOutputOrder::default()
+            .observe_au(&aus[0], &[0, 1, 2])
+            .unwrap();
+        for list in &batches[1].batch.references[0].lists {
+            let scale = list[0].scale.unwrap();
+            assert!(scale.constraints_active);
+            assert_eq!(scale.translation, Some(translation));
+        }
+        assert_eq!(
+            batches[2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
+        );
+        for budget in [0, 1 << 20] {
+            let mut decoder = LayeredDecoder::with_block_maps(budget);
+            let mut hashes = [Sha256::new(), Sha256::new()];
+            for (i, au) in aus.iter().enumerate() {
+                let pictures = decoder.decode(au).unwrap();
+                for (pic, hash) in pictures[1..].iter().zip(&mut hashes) {
+                    let pic = pic.as_ref().unwrap();
+                    assert!(pic.hash_checks().next().is_none());
+                    hash_samples(hash, pic);
+                }
+                if i == 0 && budget != 0 {
+                    check_sbcol_before_affine(pictures[2].as_ref().unwrap().block_map().unwrap());
+                }
+            }
+            assert_eq!(hashes.map(|h| format!("{:x}", h.finalize())), expected);
+        }
+    }
+}
+
+#[test]
+fn projected_affine_candidates_discard_the_au_when_the_colpic_uses_a_scaled_base() {
     let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    // Keep the upper and middle windows aligned. Shift the base PPS by
-    // (+1, −1) so the middle layer cannot export a native ILRP field.
-    let mut shifted = AFFINE_PROJECTED.to_vec();
-    shifted.splice(152..=152, [0x0a, 0x9e]);
+    // Keep the upper and middle windows aligned. Change just the base
+    // PPS left offset to +1, making its window 62×64.
+    let mut scaled = AFFINE_PROJECTED.to_vec();
+    scaled[152..160].copy_from_slice(&[0x0a, 0xba, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
     let reason = "projected SbTMVP in affine inheritance";
-    let bad = without_suffix_sei(&shifted);
+    let bad = without_suffix_sei(&scaled);
     let mut order = VvcLayeredOutputOrder::default();
     let batches = order.observe_au(&bad[0], &[0, 1, 2]).unwrap();
+    let scale = batches[1].batch.references[0].lists[0][0].scale.unwrap();
+    assert_eq!([scale.x, scale.y], [62 << 8, 1 << 14]);
+    assert_eq!(scale.translation, None);
     let refs = &batches[2].batch.references[0];
     // VTM POC 0. The 8×16 affine merge at (32,48) uses
     // index 1. B1 (39,47) belongs to the projected SbCol

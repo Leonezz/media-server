@@ -482,6 +482,36 @@ fn native_sbcol_replay_preserves_both_lists_and_each_subblock() {
 }
 
 #[test]
+fn a_translated_base_replays_sbcol_then_affine_merge_from_the_middle_record() {
+    let mut shifted = AFFINE_PROJECTED.to_vec();
+    shifted.splice(152..=152, [0x0a, 0x9e]);
+    let s = open("translated.vvc", ended(&without_hashes(&shifted)));
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let last = ready(&mut cursor, &s, 8);
+    let DecodeState::Ready(image) = select(&mut cursor, &s, 2) else {
+        panic!("missing upper PU after rewind")
+    };
+    assert!(image.picture_hash.is_none());
+    let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+    let mv = |dx_16, dy_16| {
+        Some(SpatialTranslation {
+            source: ReferenceSource::Coded(frames[1].record),
+            poc: 0,
+            slot: 0,
+            dx_16,
+            dy_16,
+        })
+    };
+    assert_eq!(units.subblock_at(32, 32).unwrap().vectors, [mv(16, 0); 2]);
+    assert_eq!(
+        units.subblock_at(32, 48).unwrap().vectors,
+        [mv(36, 20), None]
+    );
+    assert_eq!(ready(&mut cursor, &s, 8), last);
+}
+
+#[test]
 fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -490,11 +520,10 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
     // Remove only CABAC bytes from the top VCL at POC 0. All three
     // pictures and both direct reference slots are still indexed.
     let damaged = [&CHAIN_MULTI[..592], &CHAIN_MULTI[607..]].concat();
-    // A (+1, −1) scaling window on the hidden base forces the
-    // collocated motion through the projected inheritance path.
-    let mut shifted = AFFINE_PROJECTED.to_vec();
-    shifted.splice(152..=152, [0x0a, 0x9e]);
-    let projected = without_hashes(&shifted);
+    // A 62×64 window on the hidden base still requires projection.
+    let mut scaled = AFFINE_PROJECTED.to_vec();
+    scaled[152..160].copy_from_slice(&[0x0a, 0xba, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
+    let projected = without_hashes(&scaled);
     for bad in [projected.as_slice(), damaged.as_slice()] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
         let frames = assemblies(&session).unwrap().frames();

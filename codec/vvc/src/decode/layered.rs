@@ -215,6 +215,28 @@ pub(super) fn active_ilrp_poc<T>(refs: &crate::output::VvcSliceReferences<T>) ->
     })
 }
 
+// §§7.4.3.5 and 8.5.2.12. Translating the reference samples leaves
+// ColPic's motion in its own grid. The geometry check for translation
+// requires identical coded extents and exact window sizes.
+pub(super) fn translated_ilrp_field<S, T>(
+    picture: &crate::access::CodedPicture<'_, S>,
+    refs: &[crate::output::VvcSliceReferences<T>],
+) -> bool {
+    let [slice] = refs else { return false };
+    let active = || slice.lists.iter().flatten().filter(|r| r.active);
+    picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
+        && picture.config().picture().tile_count() == 1
+        && picture.config().sequence().subpictures.is_none()
+        && active().next().is_some()
+        && active().all(|r| {
+            matches!(r.target, VvcReferenceTarget::InterLayer { .. })
+                && matches!(r.source, VvcReferenceSource::Picture { .. })
+                && r.scale.is_some_and(|s| {
+                    s.constraints_active && s.translation.is_some_and(|xy| xy != [0, 0])
+                })
+        })
+}
+
 // §§8.3.2–3. Both lists may repeat an earlier PU or select different
 // ones at the same POC. Coalesce the borrowed surfaces by PU only.
 // The original lists retain their order, multiplicity and active slots.
@@ -325,19 +347,20 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // unscaled field with only real long-term references.
                     // The walker checks each selected list's marking during
                     // temporal and subblock candidate derivation.
-                    if native
-                        && lower.len() == 1
-                        && picture.config().picture().tile_count() == 1
-                        && plans[source.index].0.sampling.unshifted()
-                        && active().all(|r| {
-                            (r.target.long_term()
-                                || matches!(r.target, VvcReferenceTarget::InterLayer { .. }))
-                                && r.source.id().is_some()
-                                && r.scale.is_some_and(|s| !s.constraints_active)
-                        })
-                    {
-                        source.temporal = ColMotion::Native;
-                        continue;
+                    if native && lower.len() == 1 && picture.config().picture().tile_count() == 1 {
+                        let unshifted = plans[source.index].0.sampling.unshifted()
+                            && active().all(|r| {
+                                (r.target.long_term()
+                                    || matches!(r.target, VvcReferenceTarget::InterLayer { .. }))
+                                    && r.source.id().is_some()
+                                    && r.scale.is_some_and(|s| !s.constraints_active)
+                            });
+                        if unshifted
+                            || (!multiple && translated_ilrp_field(&picture.coded_picture(), lower))
+                        {
+                            source.temporal = ColMotion::Native;
+                            continue;
+                        }
                     }
                     // Only the single-source sampler can project the
                     // checked ILRPs and STRPs of a dependent layer.
