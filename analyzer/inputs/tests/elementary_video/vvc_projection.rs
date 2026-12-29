@@ -504,6 +504,169 @@ fn a_malformed_following_picture_does_not_erase_an_already_delimited_physical_au
     assert!(s.sub_units[16].label.contains("assembly:"));
 }
 
+fn with_sei_updates(data: &[u8], updates: &[(usize, &[u8])], eob: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (i, (packet, unit)) in wire_codec::nalu::find_annexb_nalu_ranges(data).enumerate() {
+        if let Some((_, message)) = updates.iter().find(|(at, _)| *at == i) {
+            let mut sei = prefix_sei(&[message]);
+            // Match the layer and TemporalId of the following slice.
+            sei[4] = data[unit.start];
+            sei[5] = (sei[5] & !7) | (data[unit.start + 1] & 7);
+            bytes.extend(sei);
+        }
+        bytes.extend_from_slice(&data[packet]);
+    }
+    if eob {
+        let end =
+            VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::EobNut), Bytes::new()).unwrap();
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend(end.encode_to_vec().unwrap());
+    }
+    bytes
+}
+
+#[test]
+fn released_annotations_follow_the_producer_even_when_its_au_precedes_the_update() {
+    use analyzer_inputs::ingest::elementary::VvcRegionsState;
+    // A label and a box have distinct update ordinals in the first SEI.
+    // A later label replacement preserves the original assignment and box.
+    let first = &[
+        202, 30, 31, 226, 16, 97, 0, 0, 128, 0, 0, 32, 98, 0, 34, 92, 0, 8, 0, 6, 0, 10, 0, 13,
+        192, 0, 0, 128, 32, 16, 2, 72,
+    ];
+    let fresh = &[202, 7, 31, 228, 64, 99, 0, 72, 64];
+    for eob in [false, true] {
+        let bytes = with_sei_updates(TEMPORAL, &[(5, first), (6, fresh)], eob);
+        let s = Inputs::from_bytes("regions.vvc", bytes.into(), Some(Path::new("regions.vvc")))
+            .unwrap();
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 12);
+        let origin = metadata(&s, 3).local.regions.unwrap();
+        assert_eq!((origin.unit, origin.rbsp_byte), (SubUnitId(5), 2));
+        let delayed = metadata(&s, 2);
+        assert!(delayed.local.regions.is_none());
+        let event = delayed.annotated_regions.as_deref().unwrap();
+        assert_eq!(event.id.frame, frames[2].record);
+        assert_eq!(event.source.id.local.regions, Some(origin));
+        let VvcRegionsState::Applied(old) = &event.state else {
+            panic!("lost first region table")
+        };
+        let next = metadata(&s, 4);
+        let VvcRegionsState::Applied(new) = &next.annotated_regions.as_ref().unwrap().state else {
+            panic!("lost replacement")
+        };
+        assert_eq!(old.labels[&3].update, 2);
+        assert_eq!(new.labels[&3].message.id.local.regions, next.local.regions);
+        let object = new.object(1).unwrap();
+        let (label, at) = object.label.unwrap();
+        assert_eq!(
+            (label, at.message.id.local.regions, at.update),
+            (3, Some(origin), 2)
+        );
+        let (rect, at) = object.bounding_box.unwrap();
+        assert_eq!(
+            (
+                rect.ar_object_confidence,
+                at.message.id.local.regions,
+                at.update
+            ),
+            (Some(49152), Some(origin), 0)
+        );
+        assert_eq!(frames.iter().filter(|f|matches!(&f.syntax,FrameSyntax::Vvc{metadata:Some(m),..} if m.annotated_regions.is_some())).count(),if eob {12}else{7});
+    }
+}
+
+#[test]
+fn delayed_mask_persistence_and_errors_keep_the_original_layer_and_sei() {
+    use analyzer_inputs::ingest::elementary::VvcMaskState;
+    const MIXED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-mixed.vvc");
+    let sdi = &[208, 6, 5, 4, 0, 0, 0x30, 0];
+    let keep = &[217, 4, 0x76, 0x14, 0x80, 0x28];
+    let new = &[217, 4, 0x36, 0x14, 0x80, 0x28];
+    let open = |updates: &[(usize, &[u8])], eob| {
+        selected("1:4")
+            .open_source(
+                ByteSource::from_bytes("mask.vvc", with_sei_updates(MIXED, updates, eob).into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap()
+    };
+    for eob in [false, true] {
+        let s = open(&[(6, sdi), (21, keep), (26, new)], eob);
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 10);
+        for i in 0..10 {
+            let FrameSyntax::Vvc {
+                metadata: Some(m), ..
+            } = &frames[i].syntax
+            else {
+                panic!("missing SDI")
+            };
+            assert_eq!(m.local.mask.is_some(), matches!(i, 5 | 7));
+            if !eob || !matches!(i, 3 | 5 | 7 | 9) {
+                assert!(m.object_masks.is_none());
+                continue;
+            }
+            let event = m.object_masks.as_ref().unwrap();
+            assert_eq!(event.id.frame, frames[i].record);
+            let origin = event.source.id.local.mask.unwrap();
+            assert_eq!(
+                (origin.unit, origin.rbsp_byte),
+                (SubUnitId(if i == 7 { 28 } else { 22 }), 2)
+            );
+            let VvcMaskState::Applied(planes) = &event.state else {
+                panic!("expected applied mask")
+            };
+            assert_eq!(planes.len(), 1);
+            assert_eq!(planes[0].layer_id.get(), 0);
+            let objects = planes[0].objects.as_deref().unwrap();
+            assert_eq!(objects.len(), 1);
+            assert_eq!(
+                (objects[0].mask_id, objects[0].origin),
+                (0, Some(event.source))
+            );
+        }
+    }
+    let bad = open(&[(6, sdi), (16, new), (26, &[217, 2, 0x36, 8])], true);
+    let issue = bad
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "VVC_ASSEMBLY_INVALID")
+        .expect("invalid inheritance at EOB");
+    assert_eq!(
+        (issue.frame_id, issue.packet_id),
+        (Some(FrameId(28)), Some(PacketId(28)))
+    );
+    assert!(bad.sub_units[28].label.contains("assembly:"));
+}
+
+#[test]
+fn inherited_annotation_outside_a_smaller_picture_marks_the_original_box() {
+    const RPR: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-rpr-p.vvc");
+    // At x=48 even a zero-width box is outside a 96-wide 4:2:0 picture.
+    let large = &[202, 13, 27, 233, 32, 0, 0, 3, 0, 0, 0, 0, 30, 0, 4];
+    let bytes = with_sei_updates(RPR, &[(3, large), (6, &[202, 2, 27, 248])], true);
+    for options in [InputOptions::default(), selected("0:0")] {
+        let s = options
+            .open_source(
+                ByteSource::from_bytes("bounds.vvc", bytes.clone().into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let issue = s
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "VVC_ASSEMBLY_INVALID")
+            .expect("inherited area");
+        assert_eq!(
+            (issue.frame_id, issue.packet_id),
+            (Some(FrameId(3)), Some(PacketId(3)))
+        );
+        assert!(s.sub_units[3].label.contains("assembly:"));
+        assert!(!s.sub_units[7].label.contains("assembly:"));
+    }
+}
+
 #[test]
 fn vvc_omi_sample_width_failure_points_back_to_the_unselected_physical_declaration() {
     let offsets: Vec<_> = wire_codec::nalu::find_annexb_nalu_ranges(BOTH)

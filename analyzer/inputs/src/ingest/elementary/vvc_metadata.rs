@@ -1,8 +1,12 @@
 //! Physical SEI evidence for a VVC picture. An OLS extraction can replace a
 //! whole SEI NAL and promote its nested messages, changing all RBSP offsets.
 
-use super::{AuxiliaryPlane, SubUnitId, VvcAccessUnit};
+use super::{AuxiliaryPlane, SubUnitId, VvcAccessUnit, VvcPictureId};
 use codec_h26x::{VvcAuxiliaryId, VvcDepthRepresentationInfo, VvcLayerRole};
+use codec_vvc::output::{
+    VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState, VvcRegionSource,
+    VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
+};
 use codec_vvc::{VvcLayerId, access::VvcPhysicalAccessUnit};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -23,15 +27,70 @@ pub struct VvcDepth {
     pub value: VvcDepthRepresentationInfo,
 }
 
-/// Evidence from the source bitstream, independent of decoder capabilities
-/// and of which SEI messages survive output-layer selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Messages targeting this picture, in the unprojected access unit. Carry
+/// these through the DPB so a later release never indexes the triggering AU.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VvcAnnotationSources {
+    pub mask: Option<VvcSeiSource>,
+    pub regions: Option<VvcSeiSource>,
+}
+
+/// Source evidence survives selection even when a message is removed.
+/// Output-order snapshots are attached only on actual picture release.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VvcPictureMetadata {
     pub scalability: Option<(VvcSeiSource, VvcLayerRole)>,
     pub depth: Option<Arc<VvcDepth>>,
+    pub local: VvcAnnotationSources,
+    pub object_masks: Option<Box<VvcMaskOutput<VvcPictureId>>>,
+    pub annotated_regions: Option<Box<VvcRegionsOutput<VvcPictureId>>>,
+}
+
+/// A borrowed row in an actual output picture. A plane can have no known
+/// identities, and a region object can have a label without a current box.
+#[derive(Debug, Clone, Copy)]
+pub enum VvcAnnotation<'a> {
+    MaskPlane(&'a VvcMaskPicture<VvcPictureId>),
+    Mask(VvcLayerId, &'a VvcMaskIdentity<VvcPictureId>),
+    Label(u8, &'a VvcRegionSource<VvcPictureId>),
+    Object(u8, &'a VvcTrackedObject<VvcPictureId>),
 }
 
 impl VvcPictureMetadata {
+    /// Borrow the effective identities and assignments. This stays lazy
+    /// even if a large, persistent mask table spans thousands of pictures.
+    pub fn annotations(&self) -> impl Iterator<Item = VvcAnnotation<'_>> {
+        let planes = match self.object_masks.as_deref().map(|event| &event.state) {
+            Some(VvcMaskState::Applied(planes)) => &**planes,
+            _ => &[],
+        };
+        let masks = planes.iter().flat_map(|plane| {
+            std::iter::once(VvcAnnotation::MaskPlane(plane)).chain(
+                plane
+                    .objects
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(move |object| VvcAnnotation::Mask(plane.layer_id, object)),
+            )
+        });
+        let regions = match self.annotated_regions.as_deref().map(|event| &event.state) {
+            Some(VvcRegionsState::Applied(table)) => Some(table),
+            _ => None,
+        };
+        masks.chain(regions.into_iter().flat_map(|table| {
+            table
+                .labels
+                .iter()
+                .map(|(&id, source)| VvcAnnotation::Label(id, source))
+                .chain(
+                    table
+                        .objects()
+                        .map(|(id, object)| VvcAnnotation::Object(id, object)),
+                )
+        }))
+    }
+
     /// H.274 Table 15 code point, when the layer has an unambiguous role.
     pub fn auxiliary_id(&self) -> Option<u8> {
         match self.scalability?.1 {
@@ -88,14 +147,27 @@ impl History {
         }
     }
 
-    fn picture(&self, layer: VvcLayerId, role: VvcLayerRole) -> Option<Arc<VvcPictureMetadata>> {
+    fn picture(
+        &self,
+        layer: VvcLayerId,
+        role: VvcLayerRole,
+        local: VvcAnnotationSources,
+    ) -> Option<Arc<VvcPictureMetadata>> {
         let scalability = self
             .sdi
             .filter(|_| role != VvcLayerRole::Unknown)
             .map(|s| (s, role));
         let depth = self.depths.get(&layer).cloned();
-        (scalability.is_some() || depth.is_some())
-            .then(|| Arc::new(VvcPictureMetadata { scalability, depth }))
+        (scalability.is_some() || depth.is_some() || local != VvcAnnotationSources::default()).then(
+            || {
+                Arc::new(VvcPictureMetadata {
+                    scalability,
+                    depth,
+                    local,
+                    ..Default::default()
+                })
+            },
+        )
     }
 
     /// Apply changes even for absent layers and for NALs removed by C.6.
@@ -121,9 +193,6 @@ impl History {
             );
         }
         let mut records = Snapshots::new();
-        if self.sdi.is_none() && self.depths.is_empty() {
-            return records;
-        }
         let mut seen = 0u64;
         for (nal, unit) in au.units() {
             if nal.must_discard() || !nal.header().nal_unit_type.is_vcl() {
@@ -132,7 +201,14 @@ impl History {
             let layer = nal.header().nuh_layer_id;
             let bit = 1u64 << layer.get();
             if seen & bit == 0
-                && let Some(metadata) = self.picture(layer, au.layer_role(layer))
+                && let Some(metadata) = self.picture(
+                    layer,
+                    au.layer_role(layer),
+                    VvcAnnotationSources {
+                        mask: au.object_mask_update(layer).map(origin),
+                        regions: au.annotated_regions_update(layer).map(origin),
+                    },
+                )
             {
                 records.insert(*unit, metadata);
             }
@@ -179,7 +255,14 @@ impl Sources {
                     au.depth_representation(),
                     au.depth_update().map(origin),
                 );
-                history.picture(layer, au.layer_role())
+                history.picture(
+                    layer,
+                    au.layer_role(),
+                    VvcAnnotationSources {
+                        mask: au.object_mask_update().map(origin),
+                        regions: au.annotated_regions_update().map(origin),
+                    },
+                )
             }
         }
     }

@@ -28,12 +28,15 @@ mod av2_metadata;
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
-pub use vvc_metadata::{VvcDepth, VvcPictureMetadata, VvcSeiSource};
+pub use codec_vvc::output::{VvcMaskState, VvcRegionsState};
+pub use vvc_metadata::{
+    VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPictureMetadata, VvcSeiSource,
+};
 pub use vvc_projection::VvcProjection;
 
 use super::IngestDraft;
 pub(crate) use crate::index::references::VvcLayeredReferenceTracker;
-pub use crate::index::references::VvcResampledReference;
+pub use crate::index::references::{VvcPictureId, VvcResampledReference};
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind,
     IndexObserver, IndexPhase, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord,
@@ -41,7 +44,7 @@ use crate::{
     TrackCapabilityReason, TrackId, TrackKind, codecs,
     index::{
         BuiltinSession,
-        references::{VvcOrderFailure, VvcPictureId, VvcReferenceIndex, VvcReferenceTracker},
+        references::{VvcOrderFailure, VvcReferenceIndex, VvcReferenceTracker},
     },
     presentation::{
         ActionKind, AuxiliaryPlane, Configuration, ConfigurationCause, ConfigurationId,
@@ -768,6 +771,7 @@ impl AssemblyIndex {
             frame: *record,
             unit: SubUnitId(coded.start as u32),
             field: au.field_info().map(|(nal, _)| origin(nal)),
+            local: metadata.as_ref().map(|m| m.local).unwrap_or_default(),
         };
         // A valid SDP base alone cannot recover an APS delivered outside
         // the recording. Require a complete binding at the first VCL.
@@ -810,6 +814,12 @@ impl AssemblyIndex {
                 frame: frame.record,
                 unit: SubUnitId(frame.coded.start as u32),
                 field: pu.field_info().map(|(nal, _)| au.units()[nal].1),
+                local: match &frame.syntax {
+                    FrameSyntax::Vvc {
+                        metadata: Some(m), ..
+                    } => m.local,
+                    _ => Default::default(),
+                },
             })
             .collect::<Vec<_>>();
         let observation = tracker.observe(&mut self.vvc_references, au, &ids)?;
@@ -822,11 +832,35 @@ impl AssemblyIndex {
         Ok(observation.decode_error)
     }
 
+    // A bump may refer to a different AU or a different PU in the same
+    // record. Never attach persistent state to the picture triggering it.
+    fn vvc_output_metadata(&mut self, id: VvcPictureId) -> &mut VvcPictureMetadata {
+        let first = self.frames.partition_point(|f| f.record < id.frame);
+        let offset = self
+            .frames
+            .range(first..)
+            .take_while(|f| f.record == id.frame)
+            .position(|f| f.coded.start == id.unit.0 as usize)
+            .expect("released VVC picture belongs to this index");
+        let FrameSyntax::Vvc { metadata, .. } = &mut self.frames[first + offset].syntax else {
+            unreachable!("attached VVC picture")
+        };
+        Arc::make_mut(metadata.get_or_insert_with(Default::default))
+    }
+
     fn apply_vvc_output(
         &mut self,
         index: usize,
         batch: codec_vvc::output::VvcOutputBatch<VvcPictureId>,
     ) {
+        for event in batch.object_masks {
+            let metadata = self.vvc_output_metadata(event.id);
+            metadata.object_masks = Some(Box::new(event));
+        }
+        for event in batch.annotated_regions {
+            let metadata = self.vvc_output_metadata(event.id);
+            metadata.annotated_regions = Some(Box::new(event));
+        }
         let frame = &mut self.frames[index];
         let FrameSyntax::Vvc { poc, output, .. } = &mut frame.syntax else {
             unreachable!("attached VVC picture")
@@ -1617,7 +1651,7 @@ pub(super) fn av2_unresolved(error: &(dyn std::error::Error + 'static)) -> bool 
 
 impl VvcOrderFailure {
     pub(crate) fn report(self, draft: &mut IngestDraft) {
-        // The reference index retains every failure. Only a known field
+        // The reference index retains every failure. Only a known physical
         // origin warrants a diagnostic on an individual physical NAL.
         if let Some(unit) = self.origin {
             assembly_issue(draft, unit, codecs::VVC, &self.error);

@@ -229,11 +229,12 @@ impl ReferenceIndex {
 /// A separate picture header can precede the record containing the first
 /// VCL. Presentation uses that first coded unit, reference queries the record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct VvcPictureId {
+pub struct VvcPictureId {
     pub frame: FrameId,
     pub unit: SubUnitId,
     // The source may be in a preceding PU and released by a later AU.
-    pub field: Option<SubUnitId>,
+    pub(crate) field: Option<SubUnitId>,
+    pub local: crate::ingest::elementary::VvcAnnotationSources,
 }
 
 #[derive(Debug)]
@@ -275,6 +276,34 @@ impl VvcReferenceIndex {
                     "references.vvc_field_pair",
                     frame_id = id.frame.0,
                     unit_id = unit.0,
+                    nal_index = nal
+                ),
+            )
+        } else if let Some((id, VvcOrderSignal::ObjectMask(nal))) = signal
+            && let Some(message) = id.local.mask
+        {
+            source = Some(message.unit);
+            (
+                "Inconsistent VVC object masks in output order",
+                yams_diagnostics::frame!(
+                    "references.vvc_object_mask",
+                    frame_id = id.frame.0,
+                    unit_id = message.unit.0,
+                    rbsp_byte = message.rbsp_byte,
+                    nal_index = nal
+                ),
+            )
+        } else if let Some((id, VvcOrderSignal::AnnotatedRegions(nal))) = signal
+            && let Some(message) = id.local.regions
+        {
+            source = Some(message.unit);
+            (
+                "Inconsistent VVC annotated regions in output order",
+                yams_diagnostics::frame!(
+                    "references.vvc_annotated_regions",
+                    frame_id = id.frame.0,
+                    unit_id = message.unit.0,
+                    rbsp_byte = message.rbsp_byte,
                     nal_index = nal
                 ),
             )
@@ -1244,6 +1273,7 @@ mod tests {
                 frame,
                 unit: SubUnitId(n as u32),
                 field: None,
+                local: Default::default(),
             };
             tracker
                 .observe(&mut index, &pictures[picture], id, origins, |_| id.unit)
