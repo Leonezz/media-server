@@ -41,7 +41,7 @@ pub struct HeaderExtension {
     /// Repeated intra DC switch.
     #[wire(values=DcThreshold)]
     pub intra_dc_vlc_thr: DcThreshold,
-    /// Repeated forward motion range for predictive VOPs.
+    /// Repeated forward motion range for predictive and bidirectional VOPs.
     pub vop_fcode_forward: Option<NonZeroU8>,
     /// Repeated backward motion range for bidirectional VOPs.
     pub vop_fcode_backward: Option<NonZeroU8>,
@@ -352,6 +352,30 @@ impl Progress {
         Ok(())
     }
 
+    // An all-skipped B packet can expand a single alignment bit into an
+    // entire picture. If only a byte or less remains, no resync can fit.
+    // On a bad suffix, confirm there is no coded MB left before asking
+    // the normal alignment reader to diagnose it.
+    fn check_implicit_tail(
+        b: &mut impl MsbLookahead,
+        texture: &impl Texture,
+        following: std::ops::Range<u32>,
+    ) -> VideoResult<()> {
+        let bits = b.available_bits_up_to(u8::BITS as usize + 1) as u32;
+        if bits > u8::BITS {
+            return Ok(());
+        }
+        if bits != 0 && b.peek_bits(bits)? == alignment_word(bits) {
+            return Ok(());
+        }
+        for index in following {
+            if !texture.co_located_not_coded(index)? {
+                return Ok(());
+            }
+        }
+        align(b)
+    }
+
     fn read_packet(
         &mut self,
         b: &mut impl MsbLookahead,
@@ -398,6 +422,9 @@ impl Progress {
                 .ctx(VideoError::Macroblock, |e| {
                     frame!("mpeg_video.macroblock", index).with_reason(e.diagnostic())
                 })?;
+            if index == packet_start && mb.kind() == super::MacroblockType::CoLocatedSkip {
+                Self::check_implicit_tail(b, texture, index + 1..ctx.layer.count())?;
+            }
             running = mb.quant();
             texture.macroblock(coded, packet_start, index, mb)?;
             self.next += 1;
@@ -415,6 +442,11 @@ impl Progress {
         texture.end_packet(header);
         Ok(())
     }
+}
+
+// Zero followed by ones through the byte boundary (one to eight bits).
+fn alignment_word(width: u32) -> u64 {
+    (1u64 << (width - 1)) - 1
 }
 
 // Peek across the complete next_resync_marker() alignment. A zero
@@ -439,7 +471,7 @@ fn next_packet(
     // At a byte-bounded EOF the marker may have only its first one or
     // two zero bytes. Let the header report the missing bits at their
     // actual position instead of interpreting alignment as texture.
-    let fill = (1u64 << (alignment - 1)) - 1;
+    let fill = alignment_word(alignment);
     let expected = (fill << marker) | u64::from(marker == marker_bits);
     let header = alignment + marker;
     if b.peek_bits(header)? != expected {

@@ -376,5 +376,98 @@ fn a_zero_bit_run_still_counts_macroblocks_and_validates_the_final_alignment() {
     drop(result.tree);
     *raw.last_mut().unwrap() |= 1;
     let t = failure(&raw, &r);
-    assert!(t.output_budget_exhausted);
+    assert!(!t.output_budget_exhausted);
+    assert_eq!(
+        t.find_by_path("video_object_plane.coded.video_packet[0].zero_bit")
+            .unwrap()
+            .status,
+        NodeStatus::Invalid
+    );
+    drop(r);
+    // With one coded MB before the skip run, the normal end check
+    // must still catch a damaged suffix after exhausting the tree.
+    let mut mixed = predictive::prefix(1, false);
+    mixed.extend([(4, 7), (2, 3)]);
+    mixed.extend(std::iter::repeat_n((1, 1), count - 1));
+    let p = syntax(0xb6, &mixed);
+    let mixed =
+        FutureReference::try_from(&Picture::decode_with_exact(&p[..], ctx).unwrap()).unwrap();
+    let mut bits = prefix(1, 1, false, 3);
+    bits.push((1, 1));
+    let mut invalid = syntax(0xb6, &bits);
+    *invalid.last_mut().unwrap() = 0;
+    assert!(failure(&invalid, &mixed).output_budget_exhausted);
+}
+
+#[test]
+fn missing_alignment_cannot_expand_an_implicit_run_or_steal_the_next_coded_bit() {
+    let ctx = layout(8, 32, false, false);
+    let all = reference(ctx, false, &[true, true]);
+    let mixed = reference(ctx, false, &[true, false]);
+    let mut bits = prefix(1, 1, false, 3);
+    // A one-second offset puts the end of the B header at bit 56.
+    bits[1] = (2, 2);
+    let mut raw = syntax(0xb6, &bits);
+    assert_eq!(raw.pop(), Some(0x7f));
+    let t = failure(&raw, &all);
+    let root = "video_object_plane.coded.video_packet[0]";
+    assert_eq!(
+        t.find_by_path(&format!("{root}.zero_bit")).unwrap().status,
+        NodeStatus::Truncated
+    );
+    assert!(t.find_by_path(&format!("{root}.macroblock[1]")).is_none());
+    // A one bit can still be a direct MB after a zero-bit skip.
+    bits.push((1, 1));
+    let (pic, t) = picture(&syntax(0xb6, &bits), &mixed);
+    assert_eq!(pic.packets()[0].macroblocks().len(), 2);
+    field(&t, &format!("{root}.macroblock[1].modb"), 56, 1, 1);
+}
+
+#[test]
+fn an_incomplete_packet_address_beside_a_skip_is_truncated_at_the_address() {
+    let ctx = layout(8, 256, false, true);
+    let mut skipped = [true; 16];
+    skipped[0] = false;
+    let r = reference(ctx, false, &skipped);
+    let mut bits = prefix(6, 1, false, 5);
+    bits.extend([(1, 1), (8, 0x7f), (22, 1), (2, 0)]);
+    let mut raw = syntax(0xb6, &bits);
+    assert_eq!(raw.pop(), Some(0x7f));
+    let t = failure(&raw, &r);
+    let n = t
+        .find_by_path(&format!("{HEADER}.macroblock_number"))
+        .unwrap();
+    assert_eq!(n.status, NodeStatus::Truncated);
+    assert_eq!(n.span.start, BitPos::from_total_bits(0, 86));
+    assert_eq!(t.diagnostics[0].span, n.span);
+}
+
+#[test]
+fn explicit_empty_pattern_skips_quant_and_dct_but_retains_field_prediction() {
+    let r = reference(layout(8, 48, true, false), true, &[false; 3]);
+    let mut bits = prefix(1, 1, true, 6);
+    // Forward fields, backward fields, then bidirectional frame mode.
+    for (width, fields) in [(4, true), (3, true), (2, false)] {
+        bits.extend([(2, 0), (width, 1), (6, 0), (1, fields.into())]);
+        if fields {
+            bits.push((2, 1));
+        }
+        bits.push((4, 15));
+    }
+    let (p, _) = picture(&syntax(0xb6, &bits), &r);
+    let blocks = p.packets()[0].macroblocks();
+    let motion = |i: usize| {
+        let b = blocks[i].bidirectional().unwrap();
+        assert_eq!((b.cbpb, b.dbquant, b.dct_type), (Some(0), None, None));
+        b.motion
+    };
+    assert!(matches!(motion(0), BMotion::Fields(Directions::Forward(_))));
+    assert!(matches!(
+        motion(1),
+        BMotion::Fields(Directions::Backward(_))
+    ));
+    assert!(matches!(
+        motion(2),
+        BMotion::Frame(Directions::Interpolated { .. })
+    ));
 }
