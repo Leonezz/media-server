@@ -13,20 +13,10 @@ fn controls(ch: &ChannelEvidence) -> &LongTermPrediction {
     p
 }
 
-fn check(inspector: &RawInspector, data: &'static [u8]) -> RawDataBlock {
-    let bytes = Bytes::from_static(data);
-    let plain = parse(inspector, bytes.clone()).unwrap();
-    let report = inspector.inspect(bytes);
-    check_tree(&report.tree, data.len());
-    let block = report.parsed.unwrap();
-    assert_eq!(plain.channels, block.channels);
-    block
-}
-
 #[test]
 fn shared_window_signals_each_channel_before_the_stereo_mask() {
     let inspector = reader(&[0x21, 0x90]);
-    let block = check(&inspector, SHARED);
+    let block = check_raw(&inspector, SHARED);
     let report = inspector.inspect(Bytes::from_static(SHARED));
     let (left, right) = (controls(&block.channels[0]), controls(&block.channels[1]));
     assert_eq!((left.ltp_lag.samples(), left.ltp_coef.index()), (1012, 4));
@@ -103,7 +93,7 @@ fn shared_window_signals_each_channel_before_the_stereo_mask() {
 #[test]
 fn absent_window_and_disabled_channel_do_not_consume_a_payload() {
     let pair = reader(&[0x21, 0x90]);
-    let off_left = check(
+    let off_left = check_raw(
         &pair,
         &[
             0x21, 0x00, 0x6b, 0xf4, 0x5a, 0xd0, 0x02, 0x2b, 0x80, 0x23, 0x80,
@@ -111,7 +101,7 @@ fn absent_window_and_disabled_channel_do_not_consume_a_payload() {
     );
     assert_eq!(off_left.channels[0].prediction, Prediction::LongTerm(None));
     assert_eq!(controls(&off_left.channels[1]).ltp_lag.samples(), 1012);
-    let off_right = check(
+    let off_right = check_raw(
         &pair,
         &[
             0x21, 0x00, 0x7f, 0x55, 0xa2, 0xd0, 0x02, 0x2b, 0x80, 0x23, 0x80,
@@ -119,7 +109,7 @@ fn absent_window_and_disabled_channel_do_not_consume_a_payload() {
     );
     assert_eq!(controls(&off_right.channels[0]).ltp_lag.samples(), 1962);
     assert_eq!(off_right.channels[1].prediction, Prediction::LongTerm(None));
-    let individual = check(
+    let individual = check_raw(
         &pair,
         &[
             0x20, 0xb4, 0x00, 0x40, 0x11, 0x5c, 0x00, 0xef, 0xd1, 0x40, 0x23, 0x80,
@@ -127,7 +117,7 @@ fn absent_window_and_disabled_channel_do_not_consume_a_payload() {
     );
     assert_eq!(individual.channels[0].prediction, Prediction::Absent);
     assert_eq!(controls(&individual.channels[1]).ltp_coef.index(), 2);
-    let both = check(
+    let both = check_raw(
         &pair,
         &[
             0x20, 0xb4, 0x00, 0x77, 0xe9, 0x20, 0x11, 0x5c, 0x00, 0xf8, 0x21, 0x40, 0x23, 0x80,
@@ -137,7 +127,7 @@ fn absent_window_and_disabled_channel_do_not_consume_a_payload() {
     assert_eq!(controls(&both.channels[1]).ltp_lag.samples(), 1544);
     let mono = reader(&[0x21, 0x88]);
     assert_eq!(
-        check(&mono, &[0x01, 0x68, 0x00, 0xc0, 0x11, 0xc0]).channels[0].prediction,
+        check_raw(&mono, &[0x01, 0x68, 0x00, 0xc0, 0x11, 0xc0]).channels[0].prediction,
         Prediction::LongTerm(None)
     );
     for bytes in [eight_short_windows(), Bytes::from_static(SINGLE)] {
@@ -176,7 +166,7 @@ fn every_gain_and_lag_endpoint_keep_the_band_mask_within_forty_flags() {
                 true,
             ),
         ] {
-            let block = check(&inspector, data);
+            let block = check_raw(&inspector, data);
             let p = controls(&block.channels[0]);
             assert_eq!((p.ltp_lag.samples(), p.ltp_coef.index()), (lag, gain));
             assert_eq!(p.ltp_long_used, [mask]);
@@ -199,7 +189,7 @@ fn every_gain_and_lag_endpoint_keep_the_band_mask_within_forty_flags() {
             check_tree(&report.tree, data.len());
             assert_eq!(report.parsed.unwrap().channels, block.channels);
         }
-        let high = check(
+        let high = check_raw(
             &inspector,
             &[
                 0x01, 0x68, 0x18, 0xfa, 0xde, 0x40, 0x00, 0x00, 0x00, 0x00, 0x87, 0xe4, 0x38,

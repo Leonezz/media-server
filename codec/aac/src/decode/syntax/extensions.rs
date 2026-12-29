@@ -338,18 +338,17 @@ fn payloads(
                 }
                 (DynamicRange, _) => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input))?,
                 (Sbr | SbrCrc, Location::Fill(preceding)) => {
-                    if input.config.is_main() || input.config.is_ltp() {
-                        return Err(b.field_error(
-                            field,
-                            DecodeError::Unsupported {
-                                tool: if input.config.is_main() {
-                                    "SBR on AAC Main"
-                                } else {
-                                    "SBR on AAC LTP"
-                                },
-                                bit: start,
-                            },
-                        ));
+                    use crate::mpeg4_configuration::program_config_element::ObjectType;
+                    let unsupported = match input.config.program_type() {
+                        Some(ObjectType::AACMain) => Some("SBR on AAC Main"),
+                        Some(ObjectType::AACLTP) => Some("SBR on AAC LTP"),
+                        Some(ObjectType::AACSSR) => Some("SBR on AAC SSR"),
+                        Some(ObjectType::AACLC) | None => None,
+                    };
+                    if let Some(tool) = unsupported {
+                        return Err(
+                            b.field_error(field, DecodeError::Unsupported { tool, bit: start })
+                        );
                     }
                     let Some((channel, pair)) = preceding.filter(|_| index == 0) else {
                         return Err(input.invalid(b, field, start, kind as u8));

@@ -1,8 +1,10 @@
-//! ISO/IEC 14496-3 individual_channel_stream(), Tables 4.6 and 4.44–4.48.
+//! ISO/IEC 14496-3 individual_channel_stream(), Tables 4.6, 4.12 and 4.44–4.48.
 
+mod gain;
 mod prediction;
 mod tools;
 
+pub use gain::{SsrAdjustment, SsrGainBand, SsrGainControl, SsrGainWindow, SsrLevel, SsrLocation};
 pub use prediction::{
     LongTermPrediction, LtpCoefficient, LtpLag, MainPrediction, Prediction, PredictorResetGroup,
 };
@@ -86,7 +88,7 @@ struct LowDelayWindow {
 #[wire_transient(
     predictor_data_present,
     constraint = "4.5.2",
-    note = "Must be 0 for AAC-LC. AAC-LD long-term prediction is unsupported.",
+    note = "Forbidden for AAC-LC, AAC SSR and LFE. AAC-LD long-term prediction is unsupported.",
     doc = "Presence of the long-window prediction controls for this profile."
 )]
 #[wire_scope(
@@ -235,8 +237,13 @@ struct LowDelayWindow {
 #[wire_transient(
     gain_control_data_present,
     constraint = "4.5.2",
-    note = "Must be 0 for AAC-LC and AAC-LD (SSR profile only).",
+    note = "Only AAC SSR may signal gain controls.",
     doc = "1-bit flag indicating SSR gain_control_data() follows."
+)]
+#[wire_scope(
+    gain_control_data,
+    clause = "4.6.12",
+    doc = "SSR gain changes in the upper PQF bands."
 )]
 #[wire_scope(
     spectral_data,
@@ -677,9 +684,17 @@ pub(super) fn decode(
     } else {
         Vec::new()
     };
-    if config.low_delay().is_none() && input.flag(b, f.gain_control_data_present)? {
-        return Err(input.invalid(b, f.gain_control_data_present, input.pos - 1, 1));
-    }
+    let gain_control =
+        if config.low_delay().is_none() && input.flag(b, f.gain_control_data_present)? {
+            if !config.is_ssr() {
+                return Err(input.invalid(b, f.gain_control_data_present, input.pos - 1, 1));
+            }
+            Some(b.scope(f.gain_control_data, |b| {
+                SsrGainControl::read(b, input, info.sequence)
+            })?)
+        } else {
+            None
+        };
     let mut quantized = vec![0; config.samples_per_frame()];
     let bands = b.scope(f.spectral_data, |b| {
         info.coefficients(b, input, &scales, &mut quantized)
@@ -704,6 +719,7 @@ pub(super) fn decode(
         prediction: info.prediction.channel(right),
         window_groups: info.groups.clone(),
         tns_filters,
+        gain_control,
         pulses: pulses.len() as u8,
         bands,
         quantized,

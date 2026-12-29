@@ -8,17 +8,6 @@ use super::*;
 const MONO: &[u8] = &[0x00, 0xc8, 0x01, 0xfe, 0xa0, 0x31, 0xc0];
 const PAIR: &[u8] = &[0x21, 0x00, 0xa9, 0x59, 0x00, 0x41, 0xa4, 0x04, 0x38];
 
-fn reader(header: &[u8]) -> RawInspector {
-    RawInspector::try_new(&AudioSpecificConfig::parse(header).unwrap()).unwrap()
-}
-
-fn parse(inspector: &RawInspector, data: Bytes) -> Result<RawDataBlock, DecodeError> {
-    let mut source = ByteReader::from_bytes(data);
-    let block = RawDataBlock::decode_wire_with(&mut source, inspector)?;
-    assert_eq!(source.remaining(), 0);
-    Ok(block)
-}
-
 #[test]
 fn controls_are_indexed_and_the_shared_header_consumes_only_one_mask() {
     let mono = reader(&[0x09, 0x88]);
@@ -245,8 +234,9 @@ fn short_windows_and_other_profiles_do_not_consume_a_main_mask() {
     ));
     assert!(lc.tree.find_by_path("predictor_data").is_none());
     let ssr = AudioSpecificConfig::parse(&[0x19, 0x88]).unwrap();
+    assert!(RawInspector::try_new(&ssr).is_ok());
     assert!(matches!(
-        RawInspector::try_new(&ssr),
+        AacCoreConfig::try_from(&ssr),
         Err(AacCoreConfigError::Profile)
     ));
     let ltp = AudioSpecificConfig::parse(&[0x21, 0x88]).unwrap();
@@ -257,7 +247,7 @@ fn short_windows_and_other_profiles_do_not_consume_a_main_mask() {
 }
 
 #[test]
-fn a_prediction_core_cannot_be_silently_upgraded_by_a_fill_element() {
+fn only_an_lc_core_can_be_upgraded_by_an_sbr_fill_element() {
     for extension in [ExtensionType::Sbr, ExtensionType::SbrCrc] {
         let mut b = MsbBitWriter::new();
         put(&mut b, 7, 0);
@@ -269,7 +259,11 @@ fn a_prediction_core_cannot_be_silently_upgraded_by_a_fill_element() {
         put(&mut b, 4, extension as u64);
         put(&mut b, 4, 0);
         let data = finish(b);
-        for (aot, rejected) in [(0x09, "SBR on AAC Main"), (0x21, "SBR on AAC LTP")] {
+        for (aot, rejected) in [
+            (0x09, "SBR on AAC Main"),
+            (0x19, "SBR on AAC SSR"),
+            (0x21, "SBR on AAC LTP"),
+        ] {
             let inspector = reader(&[aot, 0x88]);
             let report = inspector.inspect(data.clone());
             for err in [
@@ -296,6 +290,7 @@ fn a_prediction_core_cannot_be_silently_upgraded_by_a_fill_element() {
         &[0x2b, 0x09, 0x84, 0x00][..],   // hierarchical SBR
         &[0xeb, 0x09, 0x84, 0x00],       // hierarchical PS
         &[0x09, 0x88, 0x56, 0xe5, 0x80], // sync extension with SBR
+        &[0x19, 0x88, 0x56, 0xe5, 0x80], // AAC SSR with SBR
         &[0x21, 0x88, 0x56, 0xe5, 0x80], // AAC LTP with SBR
     ] {
         let asc = AudioSpecificConfig::parse(header).unwrap();

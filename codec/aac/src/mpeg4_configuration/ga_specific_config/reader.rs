@@ -66,6 +66,8 @@ impl GASpecificConfig {
         let f = &Self::F;
         let (audio_object_type, channel_configuration, _sampling_frequency_index) = header;
         let frame_length_flag = cursor.bit(f.frame_length_flag)?;
+        Self::check_frame_length(audio_object_type, frame_length_flag)
+            .map_err(|e| cursor.field_error(f.frame_length_flag, e))?;
         let depends_on_core_coder = cursor.bit(f.depends_on_core_coder)?;
         let core_coder_delay = if depends_on_core_coder {
             Some(cursor.bits(f.core_coder_delay, 14)? as u16)

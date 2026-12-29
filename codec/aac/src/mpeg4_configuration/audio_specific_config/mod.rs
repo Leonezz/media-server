@@ -216,6 +216,18 @@ impl AudioSpecificConfig {
         specific.saturating_add(ep)
     }
 
+    /// Typed callers may modify an ASC after parsing. Validate before
+    /// exposing the clock, binding a raw reader or writing the first bit.
+    pub(crate) fn check_ssr(&self) -> AACCodecResult<()> {
+        if self.audio_object_type == AudioObjectType::AACSSR {
+            let SpecificConfig::Ga(ga) = &self.specific_config else {
+                return Err(AACCodecError::InvalidSyntax("mismatched SSR configuration"));
+            };
+            GASpecificConfig::check_frame_length(self.audio_object_type, ga.frame_length_flag)?;
+        }
+        Ok(())
+    }
+
     /// Project and write only the ELD grammar selected by this ASC.
     fn checked_eld(&self) -> AACCodecResult<Option<&ELDSpecificConfig>> {
         match (&self.specific_config, self.audio_object_type) {
@@ -234,6 +246,7 @@ impl AudioSpecificConfig {
     /// Output clock signalled by the ASC, independent of decoder support.
     /// Implicit extensions cannot be inferred until the media is decoded.
     pub fn output_sample_rate(&self) -> Option<u32> {
+        self.check_ssr().ok()?;
         let core = self.sampling_frequency.clock_hz()?;
         if let Some(eld) = self.checked_eld().ok()? {
             if self.signals_outer_extension() {
@@ -346,6 +359,7 @@ impl AudioSpecificConfig {
 
     /// Transform length at the core clock, before replication or downscaling.
     pub(crate) fn core_samples_per_frame(&self) -> Option<u32> {
+        self.check_ssr().ok()?;
         let low_delay = |short| if short { 480 } else { 512 };
         Some(match (&self.specific_config, self.audio_object_type) {
             (SpecificConfig::Ga(ga), AudioObjectType::ERAACLD) => low_delay(ga.frame_length_flag),

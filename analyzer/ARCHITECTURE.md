@@ -1299,6 +1299,14 @@ track properties if one is indeterminate. A mono downmix does not imply
 mono output. Reject unsupported spatial rendering before exposing the
 downmix as playable audio.
 
+AAC SSR (AOT 3) requires 1024 samples per core frame. With a matching
+configuration the raw reader exposes gain changes for up to three upper
+PQF bands. Each channel has its own controls even in a shared window.
+Positions increase strictly within each region in steps of eight subband
+samples. The flat region of a transition has only 14 positions. Short
+windows retain separate gain lists regardless of scale factor grouping.
+Use the SSR TNS limits. Raw inspection does not enable PCM playback.
+
 AAC LTP (AOT 4) raw blocks share the window and section reader. Preserve
 the distinction between an absent window predictor and a disabled channel.
 A shared window signals each channel's presence and optional LTP payload in

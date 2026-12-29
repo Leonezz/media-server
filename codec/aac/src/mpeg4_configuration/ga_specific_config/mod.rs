@@ -1,6 +1,10 @@
 use wire_codec::WireSchema;
 
-use super::program_config_element::ProgramConfigElement;
+use super::{
+    audio_specific_config::audio_object_type::AudioObjectType,
+    program_config_element::ProgramConfigElement,
+};
+use crate::errors::AACCodecError;
 pub mod reader;
 pub mod writer;
 /// Optional extension tail of GASpecificConfig() for ER-BSAC and error-resilient AAC object types.
@@ -44,7 +48,8 @@ pub struct GAExtension {
 pub struct GASpecificConfig {
     /// 1-bit selector for the core transform frame length.
     #[wire(
-        note = "0 selects 1024 samples per core frame (512 for AAC-LD), 1 selects 960 (480 for AAC-LD)."
+        constraint = "4.5.1",
+        note = "0 selects 1024 samples per core frame (512 for AAC-LD), 1 selects 960 (480 for AAC-LD). AAC SSR requires 0."
     )]
     pub frame_length_flag: bool, // 1 bit
     /// 1-bit flag indicating this scalable AAC layer depends on an underlying core coder.
@@ -69,6 +74,18 @@ pub struct GASpecificConfig {
 }
 
 impl GASpecificConfig {
+    pub(crate) fn check_frame_length(
+        aot: AudioObjectType,
+        short: bool,
+    ) -> Result<(), AACCodecError> {
+        if short && aot == AudioObjectType::AACSSR {
+            return Err(AACCodecError::InvalidSyntax(
+                "AAC SSR requires frameLengthFlag = 0",
+            ));
+        }
+        Ok(())
+    }
+
     /// Long transform length for the AAC core profiles that use 1024/960.
     pub(crate) const fn aac_core_samples(&self) -> u32 {
         if self.frame_length_flag { 960 } else { 1024 }
