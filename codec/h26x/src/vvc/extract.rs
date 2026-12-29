@@ -30,6 +30,42 @@ enum Selection<'a> {
     Subpictures(&'a [u16]),
 }
 
+/// A reduced SEI NAL retains the original RBSP coordinates of the
+/// nested messages. Emulation prevention is applied *after* promotion,
+/// so the number of escape bytes at a join does not affect this map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VvcSeiOrigins {
+    // (exclusive end in the new RBSP, original start - new start).
+    // One entry per selected nesting wrapper, not per payload byte.
+    runs: Box<[(u32, u32)]>,
+}
+
+impl VvcSeiOrigins {
+    /// Translate a promoted byte, excluding the regenerated trailing bits.
+    pub fn original_byte(&self, byte: u32) -> Option<u32> {
+        let i = self.runs.partition_point(|&(end, _)| end <= byte);
+        byte.checked_add(self.runs.get(i)?.1)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VvcSeiProjection<'a> {
+    Original(&'a [u8]),
+    Promoted {
+        ebsp: Vec<u8>,
+        origins: VvcSeiOrigins,
+    },
+}
+
+impl AsRef<[u8]> for VvcSeiProjection<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Original(bytes) => bytes,
+            Self::Promoted { ebsp, .. } => ebsp,
+        }
+    }
+}
+
 impl VvcSeiMessages {
     /// H.266 V4 C.6 steps 8 and 9 for an SEI NAL that survived steps 2–7.
     /// `ebsp` is the same NAL body passed to VvcSei::read, excluding its header.
@@ -46,7 +82,7 @@ impl VvcSeiMessages {
         target_layers: &[u8],
         removes_layers: bool,
         same_pic_timing_in_all_ols: bool,
-    ) -> Result<Option<Cow<'a, [u8]>>, SeiError> {
+    ) -> Result<Option<VvcSeiProjection<'a>>, SeiError> {
         let target = Target {
             nal_layer_id,
             ols: target_ols_idx,
@@ -67,7 +103,7 @@ impl VvcSeiMessages {
         target_layers: &[u8],
         subpicture_ids: &[u16],
         same_pic_timing_in_all_ols: bool,
-    ) -> Result<Option<Cow<'a, [u8]>>, SeiError> {
+    ) -> Result<Option<VvcSeiProjection<'a>>, SeiError> {
         if subpicture_ids.len() > target_layers.len() {
             return Err(WireCodecError::InvalidData("too many selected VVC subpictures").into());
         }
@@ -85,7 +121,7 @@ impl VvcSeiMessages {
         ebsp: &'a [u8],
         target: Target<'_>,
         selection: Selection<'_>,
-    ) -> Result<Option<Cow<'a, [u8]>>, SeiError> {
+    ) -> Result<Option<VvcSeiProjection<'a>>, SeiError> {
         check_ebsp_len(ebsp.len()).map_err(SeiError::Limit)?;
         check_layer(target.nal_layer_id)?;
         if target.ols >= MAX_OLSS
@@ -207,6 +243,7 @@ struct Messages<'a> {
     ebsp: &'a [u8],
     rbsp: Option<Cow<'a, [u8]>>,
     selected: Vec<u8>,
+    runs: Vec<(u32, u32)>,
     last_end: usize,
 }
 
@@ -216,6 +253,7 @@ impl<'a> Messages<'a> {
             ebsp,
             rbsp: None,
             selected: Vec::new(),
+            runs: Vec::new(),
             last_end: 0,
         }
     }
@@ -230,20 +268,29 @@ impl<'a> Messages<'a> {
                 "nested SEI range outside original RBSP",
             ));
         }
+        // check_ebsp_len and non-overlapping ranges bound the
+        // concatenated length and this non-negative shift.
+        let shift = range.start - self.selected.len();
         self.last_end = range.end;
         self.selected.extend_from_slice(&source[range]);
+        self.runs.push((self.selected.len() as u32, shift as u32));
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Cow<'a, [u8]>, SeiError> {
+    fn finish(mut self) -> Result<VvcSeiProjection<'a>, SeiError> {
         if self.selected.is_empty() {
-            return Ok(Cow::Borrowed(self.ebsp));
+            return Ok(VvcSeiProjection::Original(self.ebsp));
         }
         // All messages are byte-aligned. No wrapper extension belongs here.
         const RBSP_TRAILING_BITS: u8 = 0x80;
         self.selected.push(RBSP_TRAILING_BITS);
         let escaped = rbsp_vec_to_ebsp_bytes(self.selected);
         check_ebsp_len(escaped.len()).map_err(SeiError::Limit)?;
-        Ok(Cow::Owned(escaped.into()))
+        Ok(VvcSeiProjection::Promoted {
+            ebsp: escaped.into(),
+            origins: VvcSeiOrigins {
+                runs: self.runs.into_boxed_slice(),
+            },
+        })
     }
 }

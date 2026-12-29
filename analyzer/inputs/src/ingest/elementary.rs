@@ -28,9 +28,10 @@ mod av2_metadata;
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
-pub use codec_vvc::output::{VvcMaskState, VvcRegionsState};
+pub use codec_vvc::output::{VvcAlphaState, VvcFilmGrainState, VvcMaskState, VvcRegionsState};
 pub use vvc_metadata::{
-    VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPictureMetadata, VvcSeiSource,
+    VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPictureMetadata, VvcPresentation,
+    VvcSeiSource,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -736,7 +737,8 @@ impl AssemblyIndex {
             .iter()
             .position(|(n, _)| n.header().nal_unit_type.is_vcl())
             .expect("assembled picture has a slice");
-        *metadata = origins.sei.bind(au, slice, &origin);
+        let (physical, local) = origins.sei.bind(au, slice, &origin);
+        *metadata = physical;
         let (prefix, rest) = au.units().split_at(slice);
         origins.observe(prefix, &origin);
         *parameters = origins.selected(au.config());
@@ -771,7 +773,7 @@ impl AssemblyIndex {
             frame: *record,
             unit: SubUnitId(coded.start as u32),
             field: au.field_info().map(|(nal, _)| origin(nal)),
-            local: metadata.as_ref().map(|m| m.local).unwrap_or_default(),
+            local,
         };
         // A valid SDP base alone cannot recover an APS delivered outside
         // the recording. Require a complete binding at the first VCL.
@@ -800,12 +802,14 @@ impl AssemblyIndex {
     /// Publish only after attaching every projected PU and its physical
     /// parameter origins. A hidden reference can be a replay anchor without
     /// itself being eligible for display.
-    pub(crate) fn bind_vvc_layered_output(
+    fn bind_vvc_layered_output(
         &mut self,
         tracker: &mut VvcLayeredReferenceTracker,
         frames: Range<usize>,
         au: &codec_vvc::access::VvcLayeredAccessUnit<SubUnitId>,
+        pending: &mut vvc_metadata::Projected,
     ) -> Result<Option<codec_vvc::decode::DecodeError>, VvcOrderFailure> {
+        let origin = |(i, offset): (usize, u32)| pending.origin(au.units()[i].1, offset);
         let ids = self
             .frames
             .range(frames.clone())
@@ -814,14 +818,17 @@ impl AssemblyIndex {
                 frame: frame.record,
                 unit: SubUnitId(frame.coded.start as u32),
                 field: pu.field_info().map(|(nal, _)| au.units()[nal].1),
-                local: match &frame.syntax {
-                    FrameSyntax::Vvc {
-                        metadata: Some(m), ..
-                    } => m.local,
-                    _ => Default::default(),
+                local: VvcAnnotationSources {
+                    mask: pu.object_mask_update().and_then(origin),
+                    regions: pu.annotated_regions_update().and_then(origin),
+                    film_grain: pu.film_grain_update().and_then(origin),
+                    alpha_channel: pu.alpha_channel_update().and_then(origin),
                 },
             })
             .collect::<Vec<_>>();
+        if let Some((_, last)) = au.units().last() {
+            pending.retire(*last);
+        }
         let observation = tracker.observe(&mut self.vvc_references, au, &ids)?;
         for (index, result) in frames.zip(observation.batches) {
             self.frames[index].reconstruction_supported =
@@ -853,6 +860,18 @@ impl AssemblyIndex {
         index: usize,
         batch: codec_vvc::output::VvcOutputBatch<VvcPictureId>,
     ) {
+        for event in batch.film_grain {
+            self.vvc_output_metadata(event.id).film_grain = Some(VvcPresentation {
+                source: event.source.id.local.film_grain,
+                state: event.state,
+            });
+        }
+        for event in batch.alpha_channel {
+            self.vvc_output_metadata(event.id).alpha_channel = Some(VvcPresentation {
+                source: event.source.id.local.alpha_channel,
+                state: event.state,
+            });
+        }
         for event in batch.object_masks {
             let metadata = self.vvc_output_metadata(event.id);
             metadata.object_masks = Some(Box::new(event));
@@ -1930,7 +1949,7 @@ fn commit_vvc_group(
     {
         origins.reset();
         if let vvc_metadata::Sources::Projected(pending) = &mut origins.sei {
-            pending.clear();
+            *pending = Default::default();
         }
         return;
     }

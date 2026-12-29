@@ -214,7 +214,9 @@ fn promoted_depth_has_a_new_rbsp_offset_but_keeps_the_physical_nal_tag() {
     );
     let (i, offset) = projected.depth_update().unwrap();
     let (rewritten, origin) = &projected.units()[i];
-    assert_eq!(origin, &VvcExtractionSource::Rewritten(7));
+    assert!(
+        matches!(origin, VvcExtractionSource::Promoted(7, origins) if origins.original_byte(2) == Some(17))
+    );
     assert_eq!(offset, 2);
     assert_eq!(rewritten, &prefix(0, DRI.to_vec()));
     assert_eq!(

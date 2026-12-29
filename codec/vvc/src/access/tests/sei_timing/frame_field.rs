@@ -150,10 +150,7 @@ fn frame_field_info_survives_c6_promotion_to_a_single_layer() {
         assert!(reader.push(n, t).unwrap().is_none());
     }
     let au = reader.finish().unwrap().unwrap();
-    assert!(au.units().contains(&(
-        prefix(0, vec![168, 2, 0, 0x24]),
-        VvcExtractionSource::Rewritten(6)
-    )));
+    assert!(au.units().iter().any(|(nal,t)| *nal == prefix(0, vec![168, 2, 0, 0x24]) && matches!(t, VvcExtractionSource::Promoted(6, origins) if origins.original_byte(2) == Some(5))));
 }
 
 fn display(periods_minus1: u8) -> VvcNalUnit {

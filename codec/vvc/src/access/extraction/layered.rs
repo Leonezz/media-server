@@ -8,7 +8,6 @@ use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType,
     access::{VvcDpbParameters, config::same_vps_content, splitter::PhysicalPu},
 };
-use std::borrow::Cow;
 use wire_codec::{ByteReader, WireInspect};
 
 #[derive(Clone, Debug)]
@@ -276,10 +275,8 @@ impl VvcOlsPlan {
             if remove {
                 continue;
             }
-            let item = match self.rewrite.transform(&nal, refresh)? {
-                None => continue,
-                Some(Cow::Owned(rewritten)) => (rewritten, VvcExtractionSource::Rewritten(source)),
-                Some(Cow::Borrowed(_)) => (nal, VvcExtractionSource::Original(source)),
+            let Some(item) = self.rewrite.transform(nal, source, refresh)? else {
+                continue;
             };
             bytes += item.0.encoded_len();
             check_au_size(output.len() + 1, bytes)?;

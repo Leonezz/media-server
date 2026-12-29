@@ -16,8 +16,8 @@ use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax,
 };
 use bytes::Bytes;
+use codec_h26x::{VvcSeiOrigins, VvcSeiProjection};
 pub use layered::{VvcOlsPlan, VvcOlsSelection};
-use std::borrow::Cow;
 use wire_codec::{
     BitRead, BitWrite, ByteReader, MsbBitWriter, RbspBitCursor, RbspByteCursor, WireInspect,
     inspect::OwnedRbspBitReader,
@@ -29,12 +29,14 @@ use wire_codec::{
 pub enum VvcExtractionSource<T> {
     Original(T),
     Rewritten(T),
+    /// C.6 step 9 promoted nested SEI records to the NAL level.
+    Promoted(T, VvcSeiOrigins),
 }
 
 impl<T> VvcExtractionSource<T> {
     pub fn original(&self) -> &T {
         match self {
-            Self::Original(source) | Self::Rewritten(source) => source,
+            Self::Original(source) | Self::Rewritten(source) | Self::Promoted(source, _) => source,
         }
     }
 }
@@ -366,7 +368,7 @@ impl VvcIndependentSubBitstream {
         self.layer
     }
 
-    /// Keep this only for records marked VvcExtractionSource::Rewritten.
+    /// Keep this for rewritten NAL units, including promoted SEI messages.
     pub fn rewrite(&self) -> VvcNalRewrite {
         VvcNalRewrite {
             target: self.target,
@@ -416,10 +418,11 @@ impl VvcIndependentSubBitstream {
             {
                 continue;
             }
-            let item = match self.rewrite().transform(&nal, picture == Some(true))? {
-                None => continue,
-                Some(Cow::Owned(rewritten)) => (rewritten, VvcExtractionSource::Rewritten(source)),
-                Some(Cow::Borrowed(_)) => (nal, VvcExtractionSource::Original(source)),
+            let Some(item) = self
+                .rewrite()
+                .transform(nal, source, picture == Some(true))?
+            else {
+                continue;
             };
             bytes += item.0.encoded_len();
             check_au_size(output.len() + 1, bytes)?;
@@ -593,30 +596,38 @@ impl VvcIndependentSubBitstream {
 
 impl VvcNalRewrite {
     pub fn apply(self, nal: &VvcNalUnit) -> VvcCodecResult<VvcNalUnit> {
-        match self.transform(nal, true)? {
-            Some(Cow::Owned(rewritten)) => Ok(rewritten),
+        match self.transform(nal.clone(), (), true)? {
+            Some((
+                rewritten,
+                VvcExtractionSource::Rewritten(_) | VvcExtractionSource::Promoted(..),
+            )) => Ok(rewritten),
             _ => Err(VvcCodecError::picture(
                 "NAL does not match recorded OLS rewrite",
             )),
         }
     }
 
-    fn transform(
+    fn transform<T>(
         self,
-        nal: &VvcNalUnit,
+        nal: VvcNalUnit,
+        source: T,
         refresh: bool,
-    ) -> VvcCodecResult<Option<Cow<'_, VvcNalUnit>>> {
+    ) -> VvcCodecResult<Option<(VvcNalUnit, VvcExtractionSource<T>)>> {
         let header = nal.header();
         let output = match nal.syntax() {
             VvcSyntax::Opi(opi)
                 if opi.opi_ols_idx != Some(self.target.ols_index().into())
                     || opi.opi_htid_plus1 != Some(self.target.htid_plus1()) =>
             {
-                Cow::Owned(self.rewrite_opi(nal, opi.opi_extension_flag)?)
+                (
+                    self.rewrite_opi(&nal, opi.opi_extension_flag)?,
+                    VvcExtractionSource::Rewritten(source),
+                )
             }
-            VvcSyntax::Aud(aud) if refresh && !aud.aud_irap_or_gdr_flag => {
-                Cow::Owned(aud_nal(header, true, aud.aud_pic_type)?)
-            }
+            VvcSyntax::Aud(aud) if refresh && !aud.aud_irap_or_gdr_flag => (
+                aud_nal(header, true, aud.aud_pic_type)?,
+                VvcExtractionSource::Rewritten(source),
+            ),
             VvcSyntax::Sei(messages) => {
                 let mut layers = [0; LAYERS];
                 let mut remaining = self.layers;
@@ -635,13 +646,16 @@ impl VvcNalRewrite {
                     self.same_timing,
                 )? {
                     None => return Ok(None),
-                    Some(Cow::Borrowed(_)) => Cow::Borrowed(nal),
-                    Some(Cow::Owned(bytes)) => {
-                        Cow::Owned(VvcNalUnit::try_new(header, Bytes::from(bytes))?)
+                    Some(VvcSeiProjection::Original(_)) => {
+                        (nal, VvcExtractionSource::Original(source))
                     }
+                    Some(VvcSeiProjection::Promoted { ebsp, origins }) => (
+                        VvcNalUnit::try_new(header, Bytes::from(ebsp))?,
+                        VvcExtractionSource::Promoted(source, origins),
+                    ),
                 }
             }
-            _ => Cow::Borrowed(nal),
+            _ => (nal, VvcExtractionSource::Original(source)),
         };
         Ok(Some(output))
     }

@@ -128,6 +128,7 @@ fn two_independent_olss_keep_distinct_ids_physical_tags_and_output_order() {
             .map(|(nal, tag)| {
                 match *tag {
                     VvcExtractionSource::Original(i) => assert_eq!(nal, &original[i].0),
+                    VvcExtractionSource::Promoted(..) => panic!("no SEI promotion in this AU"),
                     VvcExtractionSource::Rewritten(i) => {
                         assert_eq!(i, 1);
                         assert_eq!(nal.header().nal_unit_type, OpiNut);
@@ -602,7 +603,11 @@ fn sei_layer_exceptions_and_promotions_depend_on_the_whole_input_vcl_layer_set()
     let reduced = two.extract_au(base).unwrap();
     assert!(!reduced.iter().any(|(_, s)| *s.original() == 30));
     let (promoted, source) = &reduced[7];
-    assert_eq!(*source, VvcExtractionSource::Rewritten(31));
+    let VvcExtractionSource::Promoted(31, origins) = source else {
+        panic!("expected nested picture timing")
+    };
+    assert_eq!(origins.original_byte(2), Some(5));
+    assert_eq!(origins.original_byte(3), None);
     assert_eq!(promoted.payload().as_ref(), &[1, 1, 0xe0, 0x80]);
     assert_eq!(promoted.header().nuh_layer_id, VvcLayerId::BASE);
 
@@ -1061,7 +1066,9 @@ fn direct_sei_layer_is_checked_at_the_associated_vcl_before_extraction() {
             assert!(declaration.is_none());
         } else {
             let (n, tag) = declaration.unwrap();
-            assert_eq!(*tag, VvcExtractionSource::Rewritten(40));
+            assert!(
+                matches!(tag, VvcExtractionSource::Promoted(40, origins) if origins.original_byte(2) == Some(5))
+            );
             assert_eq!(n.header().nuh_layer_id, au.layer_id());
             assert_eq!(n.payload().as_ref(), &[147, 1, 18, 0x80]);
         }

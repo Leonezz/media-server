@@ -1,5 +1,4 @@
 //! Independently packed examples for H.266 D.6, C.6 and C.7.
-use std::borrow::Cow;
 
 use super::*;
 
@@ -149,15 +148,15 @@ fn nested_ols_deltas_and_child_offsets_share_the_original_ebsp() {
     }
     assert!(matches!(
         sei.extract_ols(&ebsp, 0, 2, &[0, 1], false, false).unwrap(),
-        Some(Cow::Borrowed(_))
+        Some(VvcSeiProjection::Original(_))
     ));
     let promoted = sei
         .extract_ols(&ebsp, 0, 2, &[0, 1], true, false)
         .unwrap()
         .unwrap();
-    assert!(matches!(promoted, Cow::Owned(_)));
+    assert!(matches!(promoted, VvcSeiProjection::Promoted { .. }));
     assert_eq!(promoted.as_ref(), &ebsp[4..]);
-    let (unwrapped, _) = valid(Prefix, &promoted);
+    let (unwrapped, _) = valid(Prefix, promoted.as_ref());
     assert!(unwrapped.has_ols_timing());
     assert_eq!(unwrapped.messages.len(), 2);
     assert!(sei.extract_ols(&ebsp, 0, 2, &[0], true, true).is_err());
@@ -199,7 +198,7 @@ fn explicit_layers_infer_index_zero_and_all_layers_start_at_the_nal_layer() {
     for layers in [&[2, 4][..], &[5]] {
         assert!(matches!(
             sei.extract_ols(&raw, 2, 0, layers, true, false).unwrap(),
-            Some(Cow::Borrowed(_))
+            Some(VvcSeiProjection::Original(_))
         ));
     }
     assert_eq!(
@@ -275,7 +274,7 @@ fn subpicture_hash_is_local_until_the_selected_subpicture_is_extracted() {
     assert_eq!(report.tree.diagnostics[0].node_id, bad.id);
     assert!(matches!(
         sei.extract_ols(&raw, 0, 0, &[0], true, false).unwrap(),
-        Some(Cow::Borrowed(_))
+        Some(VvcSeiProjection::Original(_))
     ));
     // C.7 step 7a removes an entire NAL with a direct hash, including its wrappers.
     assert_eq!(
@@ -300,7 +299,7 @@ fn subpicture_hash_is_local_until_the_selected_subpicture_is_extracted() {
         promoted.as_ref(),
         [132, 4, 1, 0x80, 0x12, 0x34, 132, 3, 1, 0x80, 0x66, 0x80]
     );
-    let reparsed = inspect(Suffix, &promoted).parsed.unwrap();
+    let reparsed = inspect(Suffix, promoted.as_ref()).parsed.unwrap();
     assert_eq!(reparsed.picture_hashes(), sn.nested.picture_hashes());
 }
 
@@ -324,7 +323,26 @@ fn c6_replaces_the_whole_nal_and_reescapes_new_message_boundaries() {
         .unwrap()
         .unwrap();
     assert_eq!(output.as_ref(), [42, 2, 0, 0, 3, 2, 1, 0x7e, 0x80]);
-    let (parsed, tree) = valid(Prefix, &output);
+    let VvcSeiProjection::Promoted { origins, .. } = &output else {
+        panic!("expected promotion")
+    };
+    assert_eq!(
+        (0..=7)
+            .map(|i| origins.original_byte(i))
+            .collect::<Vec<_>>(),
+        [
+            Some(6),
+            Some(7),
+            Some(8),
+            Some(9),
+            Some(14),
+            Some(15),
+            Some(16),
+            None
+        ]
+    );
+    assert_eq!(origins.original_byte(u32::MAX), None);
+    let (parsed, tree) = valid(Prefix, output.as_ref());
     assert_eq!(parsed.messages.len(), 2);
     assert_eq!(tree.ebsp_escapes, [4]);
     assert_eq!(parsed.messages[1].header.kind, 2);
@@ -511,7 +529,7 @@ fn extended_nested_headers_and_unknown_payload_are_preserved_byte_for_byte() {
         .unwrap()
         .unwrap();
     assert_eq!(promoted.as_ref(), rbsp_vec_to_ebsp_bytes(record).as_ref());
-    let (reparsed, tree) = valid(Prefix, &promoted);
+    let (reparsed, tree) = valid(Prefix, promoted.as_ref());
     assert_eq!(reparsed.messages[0].header, child.header);
     assert_eq!(tree.ebsp_escapes, [7]);
 }
@@ -643,7 +661,7 @@ fn late_direct_timing_controls_layer_exemption_and_reduction_independently() {
             // This helper assumes step 3 already ran in the AU owner.
             assert!(matches!(
                 sei.extract_ols(&raw, 4, 0, &[2], false, same).unwrap(),
-                Some(Cow::Borrowed(_))
+                Some(VvcSeiProjection::Original(_))
             ));
             let extracted = sei.extract_ols(&raw, 4, 0, &[2], true, same).unwrap();
             assert_eq!(extracted.is_some(), same && kind == 1);
@@ -668,7 +686,10 @@ fn subpicture_extraction_distinguishes_no_partial_and_complete_matches() {
     assert_eq!(nesting(&sei, 0).subpicture_ids(), Some(&[3, 5][..]));
     let select = |ids: &[u16]| sei.extract_subpictures(&raw, 0, 2, &[0, 1], ids, false);
     assert_eq!(select(&[8, 9]).unwrap(), None);
-    assert!(matches!(select(&[3, 4]).unwrap(), Some(Cow::Borrowed(_))));
+    assert!(matches!(
+        select(&[3, 4]).unwrap(),
+        Some(VvcSeiProjection::Original(_))
+    ));
     assert_eq!(
         select(&[5, 3]).unwrap().unwrap().as_ref(),
         [42, 1, 0x59, 0x80]

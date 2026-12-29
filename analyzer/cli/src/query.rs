@@ -7,8 +7,8 @@ use analyzer_core::{
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::ingest::elementary::{
-    FrameSyntax, VvcAnnotation, VvcMaskState, VvcPictureMetadata, VvcProjection, VvcRegionsState,
-    VvcSeiSource, assemblies,
+    FrameSyntax, VvcAlphaState, VvcAnnotation, VvcFilmGrainState, VvcMaskState, VvcPictureMetadata,
+    VvcProjection, VvcRegionsState, VvcSeiSource, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -482,6 +482,40 @@ fn vvc_metadata_fields(s: &AnalysisSession, row: &mut Value, metadata: &VvcPictu
             "source": source(origin),
             "aux_id": metadata.auxiliary_id(),
         });
+    }
+    if let Some(origin) = metadata.local.alpha_channel {
+        row["vvc_alpha_channel_update"] = source(origin);
+    }
+    if let Some(alpha) = metadata.alpha_channel {
+        let mut value = match alpha.state {
+            VvcAlphaState::Signalled(info) => json!({
+                "state":"signalled",
+                "use_idc":u8::from(info.alpha_channel_use_idc),
+                "bit_depth":8 + info.alpha_channel_bit_depth_minus8,
+                "transparent_value":info.alpha_transparent_value,
+                "opaque_value":info.alpha_opaque_value,
+                "increment":info.alpha_channel_incr_flag,
+                "clip_type":info.alpha_channel_clip_type_flag,
+            }),
+            VvcAlphaState::Cancelled => json!({"state":"cancelled"}),
+            VvcAlphaState::Unknown => json!({"state":"unknown"}),
+        };
+        value["source"] = json!(alpha.source.map(source));
+        row["vvc_alpha_channel"] = value;
+    }
+    if let Some(origin) = metadata.local.film_grain {
+        row["vvc_film_grain_update"] = source(origin);
+    }
+    if let Some(grain) = metadata.film_grain {
+        let mut value = match grain.state {
+            VvcFilmGrainState::Signalled { persistent } => {
+                json!({"state":"signalled","persistent":persistent})
+            }
+            VvcFilmGrainState::Cancelled => json!({"state":"cancelled"}),
+            VvcFilmGrainState::Unknown => json!({"state":"unknown"}),
+        };
+        value["source"] = json!(grain.source.map(source));
+        row["vvc_film_grain"] = value;
     }
     if let Some(origin) = metadata.local.mask {
         row["vvc_omi_update"] = source(origin);

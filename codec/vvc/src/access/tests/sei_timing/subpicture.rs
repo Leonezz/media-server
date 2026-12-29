@@ -324,7 +324,7 @@ fn layered_and_independent_projection_keep_their_real_sli_and_validate_before_fi
         single
             .units()
             .iter()
-            .any(|(_, t)| *t == VvcExtractionSource::Rewritten(6))
+            .any(|(_, t)| matches!(t, VvcExtractionSource::Promoted(6, origins) if origins.original_byte(2) == Some(5)))
     );
     let VvcOlsSelection::Layered(layered) = survey.select_ols(&source, None, None).unwrap() else {
         panic!()

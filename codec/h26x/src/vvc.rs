@@ -29,6 +29,7 @@ pub use dui::{
     VvcDecodingUnitDelays, VvcDecodingUnitInfo, VvcDecodingUnitLayout, VvcDecodingUnitPrefix,
 };
 mod extract;
+pub use extract::{VvcSeiOrigins, VvcSeiProjection};
 pub(super) mod film_grain;
 use film_grain::VvcFilmGrainCharacteristics;
 mod hash;

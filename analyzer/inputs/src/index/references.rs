@@ -307,6 +307,20 @@ impl VvcReferenceIndex {
                     nal_index = nal
                 ),
             )
+        } else if let Some((id, VvcOrderSignal::AlphaChannel(nal))) = signal
+            && let Some(message) = id.local.alpha_channel
+        {
+            source = Some(message.unit);
+            (
+                "Inconsistent VVC alpha channel bit depth in output order",
+                yams_diagnostics::frame!(
+                    "references.vvc_alpha_channel",
+                    frame_id = id.frame.0,
+                    unit_id = message.unit.0,
+                    rbsp_byte = message.rbsp_byte,
+                    nal_index = nal
+                ),
+            )
         } else if let [id] = ids {
             (
                 "Missing or inconsistent VVC picture references",

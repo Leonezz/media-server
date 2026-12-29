@@ -200,7 +200,7 @@ fn promoted_dui_uses_the_rewritten_ebsp_for_the_same_delay() {
         .units()
         .iter()
         .enumerate()
-        .find(|(_, (_, t))| *t == VvcExtractionSource::Rewritten(7))
+        .find(|(_, (_, t))| matches!(t, VvcExtractionSource::Promoted(7, origins) if origins.original_byte(2) == Some(5)))
         .unwrap();
     let (sei, tree) = trace_pt(promoted, projected.timing(index).unwrap());
     assert_eq!(at(&tree), BitPos::new(4, 1));

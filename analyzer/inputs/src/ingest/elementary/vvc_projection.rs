@@ -414,7 +414,7 @@ impl Layered {
             let Sources::Projected(pending) = &mut origins.sei else {
                 return Err(invalid());
             };
-            let metadata = pending.remove(&rest[0].1);
+            let metadata = pending.pictures.remove(&rest[0].1);
             snapshots.push((metadata, origins.selected(pu.config()).ok_or_else(invalid)?));
             origins.observe(rest, |i| rest[i].1);
         }
@@ -447,7 +447,10 @@ impl Layered {
         }
         origins.position = Some(au.position());
         let first = index.frames[frames.start].record;
-        let order = index.bind_vvc_layered_output(&mut self.tracker, frames, &au);
+        let Sources::Projected(pending) = &mut origins.sei else {
+            return Err(invalid());
+        };
+        let order = index.bind_vvc_layered_output(&mut self.tracker, frames, &au, pending);
         // A replay may enter this CVSS from an earlier suffix producer.
         // Retain the actual selection even when it is not a cold anchor.
         if let Some(slots) = restart
@@ -640,7 +643,7 @@ impl Selected {
             plan,
             reader,
             origins: VvcOrigins {
-                sei: Sources::Projected(Snapshots::new()),
+                sei: Sources::Projected(Default::default()),
                 ..origins
             },
         })
@@ -719,7 +722,7 @@ impl Selected {
         for (nal, source) in units {
             let id = *source.original();
             *at = id;
-            if matches!(source, VvcExtractionSource::Rewritten(_)) {
+            if !matches!(source, VvcExtractionSource::Original(_)) {
                 draft
                     .container_configs
                     .video_assembly
@@ -728,10 +731,13 @@ impl Selected {
             }
             self.finish_before(draft, &nal, at)?;
             *at = id;
-            if let Some(source) = snapshots.remove(&id)
-                && let Sources::Projected(pending) = &mut self.origins.sei
-            {
-                pending.insert(id, source);
+            if let Sources::Projected(pending) = &mut self.origins.sei {
+                if let VvcExtractionSource::Promoted(_, origins) = source {
+                    pending.promotions.insert(id, origins);
+                }
+                if let Some(metadata) = snapshots.remove(&id) {
+                    pending.pictures.insert(id, metadata);
+                }
             }
             match &mut self.reader {
                 Reader::Independent { reader, pending } => {
@@ -842,7 +848,7 @@ mod tests {
         let mut tracker = VvcLayeredReferenceTracker::default();
         assert!(
             index
-                .bind_vvc_layered_output(&mut tracker, 0..2, &au)
+                .bind_vvc_layered_output(&mut tracker, 0..2, &au, &mut Default::default())
                 .unwrap()
                 .is_none()
         );

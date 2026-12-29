@@ -158,6 +158,126 @@ fn vvc_depth_queries_follow_the_producer_and_replace_the_whole_declaration() {
 }
 
 #[test]
+fn vvc_film_grain_pictures_follow_display_order_and_keep_their_original_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grain.vvc");
+    let stream = include_bytes!("../../../../codec/vvc/tests/vvenc-b.vvc");
+    let keep = [0, 0, 0, 1, 0, 0xbe, 19, 6, 1, 32, 0, 0, 255, 88, 0x80];
+    let cancel = [0, 0, 0, 1, 0, 0xbe, 19, 1, 0xc0, 0x80];
+    let bytes = [
+        &stream[..907],
+        &keep,
+        &stream[907..1047],
+        &cancel,
+        &stream[1047..],
+        &[0, 0, 0, 1, 0, 0xb1],
+    ]
+    .concat();
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_str().unwrap();
+    let pictures = report(&["query", "pictures", path]);
+    let rows = pictures["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    let origin = json!({"unit_id":5,"record":5,"rbsp_byte":2});
+    let stop = json!({"unit_id":7,"record":7,"rbsp_byte":2});
+    assert_eq!(rows[3]["vvc_film_grain_update"], origin);
+    assert_eq!(rows[4]["vvc_film_grain_update"], stop);
+    assert!(rows[2].get("vvc_film_grain_update").is_none());
+    // Picture 2 was decoded first, but displayed after picture 3.
+    assert_eq!(
+        rows[2]["vvc_film_grain"],
+        json!({"state":"signalled","persistent":true,"source":origin})
+    );
+    assert_eq!(rows[3]["vvc_film_grain"], rows[2]["vvc_film_grain"]);
+    assert_eq!(
+        rows[4]["vvc_film_grain"],
+        json!({"state":"cancelled","source":stop})
+    );
+    assert!(rows[1].get("vvc_film_grain").is_none());
+    let displays = report(&["query", "displays", path]);
+    let events = displays["data"]["rows"].as_array().unwrap();
+    assert_eq!(events.len(), 12);
+    for event in events {
+        let i = event["picture"].as_u64().unwrap() as usize;
+        assert_eq!(event.get("vvc_film_grain"), rows[i].get("vvc_film_grain"));
+    }
+}
+
+#[test]
+fn vvc_alpha_channel_retains_selected_and_delayed_sources_across_two_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aci.vvc");
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
+    // SDI identifies primary layer 0 and alpha layer 1. Nested ACI applies
+    // to both. Only layer 0 cancels, before any of the delayed releases.
+    let start = [
+        0, 0, 0, 1, 0, 0xb9, 208, 6, 5, 0, 0, 16, 16, 0, 133, 7, 0x30, 165, 4, 4, 0, 32, 5, 0x80,
+    ];
+    let cancel = [0, 0, 0, 1, 0, 0xb9, 165, 1, 0xc0, 0x80];
+    let bytes = [
+        &stream[..196],
+        &start,
+        &stream[196..649],
+        &cancel,
+        &stream[649..],
+        &[0, 0, 0, 1, 0, 0xb1],
+    ]
+    .concat();
+    std::fs::write(&path, bytes).unwrap();
+    let read = |entity: &str, point: &str| {
+        report(&[
+            "query",
+            entity,
+            path.to_str().unwrap(),
+            "--vvc-operating-point",
+            point,
+        ])
+    };
+    let start = json!({"unit_id":6,"record":6,"rbsp_byte":13});
+    let stop = json!({"unit_id":15,"record":15,"rbsp_byte":2});
+    let expected = json!({
+        "state":"signalled", "use_idc":0,"bit_depth":10,"transparent_value":0,
+        "opaque_value":1024,"increment":true,"clip_type":null,"source":start,
+    });
+    for (point, count) in [("1:0", 6), ("0:0", 3)] {
+        let pictures = read("pictures", point);
+        let rows = pictures["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        let cancelled = if count == 6 { 2 } else { 1 };
+        for (i, picture) in rows.iter().enumerate() {
+            if i < cancelled {
+                assert_eq!(picture["vvc_alpha_channel_update"], start);
+            } else if i == cancelled {
+                assert_eq!(picture["vvc_alpha_channel_update"], stop);
+            } else {
+                assert!(picture.get("vvc_alpha_channel_update").is_none());
+            }
+            if i == cancelled {
+                assert_eq!(
+                    picture["vvc_alpha_channel"],
+                    json!({"state":"cancelled","source":stop})
+                );
+            } else if i < cancelled || (count == 6 && i % 2 == 1) {
+                assert_eq!(picture["vvc_alpha_channel"], expected);
+            } else {
+                assert!(picture.get("vvc_alpha_channel").is_none());
+            }
+        }
+        let displays = read("displays", point);
+        let events = displays["data"]["rows"].as_array().unwrap();
+        assert_eq!(events.len(), count);
+        for event in events {
+            let picture = &rows[event["picture"].as_u64().unwrap() as usize];
+            assert_eq!(event["origin_record"], picture["record"]);
+            assert_eq!(
+                event.get("vvc_alpha_channel"),
+                picture.get("vvc_alpha_channel")
+            );
+        }
+    }
+}
+
+#[test]
 fn vvc_annotations_page_by_producer_and_keep_separate_label_and_box_origins() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("labels.vvc");

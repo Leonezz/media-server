@@ -4,8 +4,8 @@
 use super::{AuxiliaryPlane, SubUnitId, VvcAccessUnit, VvcPictureId};
 use codec_h26x::{VvcAuxiliaryId, VvcDepthRepresentationInfo, VvcLayerRole};
 use codec_vvc::output::{
-    VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState, VvcRegionSource,
-    VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
+    VvcAlphaState, VvcFilmGrainState, VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState,
+    VvcRegionSource, VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
 };
 use codec_vvc::{VvcLayerId, access::VvcPhysicalAccessUnit};
 use std::{
@@ -27,12 +27,23 @@ pub struct VvcDepth {
     pub value: VvcDepthRepresentationInfo,
 }
 
-/// Messages targeting this picture, in the unprojected access unit. Carry
-/// these through the DPB so a later release never indexes the triggering AU.
+/// Local SEI declarations in original input coordinates. Picture metadata
+/// records the physical AU. The DPB carries the declarations that survived
+/// extraction so delayed output and errors point at the selected carrier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VvcAnnotationSources {
     pub mask: Option<VvcSeiSource>,
     pub regions: Option<VvcSeiSource>,
+    pub film_grain: Option<VvcSeiSource>,
+    pub alpha_channel: Option<VvcSeiSource>,
+}
+
+/// An output-order decision and the original input message it depends on.
+/// The model parameters remain in the source SEI, even after OLS selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcPresentation<S> {
+    pub source: Option<VvcSeiSource>,
+    pub state: S,
 }
 
 /// Source evidence survives selection even when a message is removed.
@@ -42,6 +53,8 @@ pub struct VvcPictureMetadata {
     pub scalability: Option<(VvcSeiSource, VvcLayerRole)>,
     pub depth: Option<Arc<VvcDepth>>,
     pub local: VvcAnnotationSources,
+    pub film_grain: Option<VvcPresentation<VvcFilmGrainState>>,
+    pub alpha_channel: Option<VvcPresentation<VvcAlphaState>>,
     pub object_masks: Option<Box<VvcMaskOutput<VvcPictureId>>>,
     pub annotated_regions: Option<Box<VvcRegionsOutput<VvcPictureId>>>,
 }
@@ -207,6 +220,8 @@ impl History {
                     VvcAnnotationSources {
                         mask: au.object_mask_update(layer).map(origin),
                         regions: au.annotated_regions_update(layer).map(origin),
+                        film_grain: au.film_grain_update(layer).map(origin),
+                        alpha_channel: au.alpha_channel_update(layer).map(origin),
                     },
                 )
             {
@@ -220,10 +235,48 @@ impl History {
 
 pub(super) type Snapshots = BTreeMap<SubUnitId, Arc<VvcPictureMetadata>>;
 
+impl VvcAnnotationSources {
+    fn in_au<T>(
+        au: &VvcAccessUnit<T>,
+        origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
+    ) -> Self {
+        Self {
+            mask: au.object_mask_update().and_then(&origin),
+            regions: au.annotated_regions_update().and_then(&origin),
+            film_grain: au.film_grain_update().and_then(&origin),
+            alpha_channel: au.alpha_channel_update().and_then(origin),
+        }
+    }
+}
+
+/// Original snapshots and C.6 byte maps live only until the selected
+/// assembler commits the corresponding AU. Its first surviving message
+/// can be a different repetition from the one in the physical snapshot.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Projected {
+    pub(super) pictures: Snapshots,
+    pub(super) promotions: BTreeMap<SubUnitId, codec_h26x::VvcSeiOrigins>,
+}
+
+impl Projected {
+    pub(super) fn origin(&self, unit: SubUnitId, offset: u32) -> Option<VvcSeiSource> {
+        let rbsp_byte = match self.promotions.get(&unit) {
+            Some(map) => map.original_byte(offset)?,
+            None => offset,
+        };
+        Some(VvcSeiSource { unit, rbsp_byte })
+    }
+
+    pub(super) fn retire(&mut self, last: SubUnitId) {
+        self.pictures.retain(|&id, _| id > last);
+        self.promotions.retain(|&id, _| id > last);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum Sources {
     Direct(History),
-    Projected(Snapshots),
+    Projected(Projected),
 }
 
 impl Default for Sources {
@@ -238,9 +291,15 @@ impl Sources {
         au: &VvcAccessUnit<T>,
         first_vcl: usize,
         unit: &impl Fn(usize) -> SubUnitId,
-    ) -> Option<Arc<VvcPictureMetadata>> {
+    ) -> (Option<Arc<VvcPictureMetadata>>, VvcAnnotationSources) {
         match self {
-            Self::Projected(pending) => pending.remove(&unit(first_vcl)),
+            Self::Projected(pending) => {
+                let selected =
+                    VvcAnnotationSources::in_au(au, |(i, offset)| pending.origin(unit(i), offset));
+                let physical = pending.pictures.remove(&unit(first_vcl));
+                pending.retire(unit(au.units().len() - 1));
+                (physical, selected)
+            }
             Self::Direct(history) => {
                 let origin = |(i, rbsp_byte)| VvcSeiSource {
                     unit: unit(i),
@@ -255,14 +314,8 @@ impl Sources {
                     au.depth_representation(),
                     au.depth_update().map(origin),
                 );
-                history.picture(
-                    layer,
-                    au.layer_role(),
-                    VvcAnnotationSources {
-                        mask: au.object_mask_update().map(origin),
-                        regions: au.annotated_regions_update().map(origin),
-                    },
-                )
+                let local = VvcAnnotationSources::in_au(au, |p| Some(origin(p)));
+                (history.picture(layer, au.layer_role(), local), local)
             }
         }
     }

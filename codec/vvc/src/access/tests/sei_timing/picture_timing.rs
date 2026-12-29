@@ -376,7 +376,7 @@ fn projection_rebinds_promoted_payloads_in_their_own_coordinate_space() {
         .units()
         .iter()
         .enumerate()
-        .find(|(_, (_, tag))| *tag == VvcExtractionSource::Rewritten(7))
+        .find(|(_, (_, tag))| matches!(tag, VvcExtractionSource::Promoted(7, origins) if origins.original_byte(2) == Some(5)))
         .unwrap();
     let (sei, tree) = trace_pt(promoted, projected.timing(at).unwrap());
     assert_eq!(sei.messages[0].data, sn.nested.messages[0].data);

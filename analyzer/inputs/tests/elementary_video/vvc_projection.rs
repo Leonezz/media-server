@@ -244,6 +244,101 @@ fn metadata(
 }
 
 #[test]
+fn vvc_film_grain_distinguishes_a_physical_target_from_a_promoted_message() {
+    use analyzer_inputs::ingest::elementary::{VvcFilmGrainState, VvcSeiSource};
+
+    // The message targets all layers. C.6 step 3 removes the carrier from
+    // OLS 1 before step 9 can promote its nested message there.
+    let sei = prefix_sei(&[&[133, 9, 0x30, 19, 6, 1, 32, 0, 0, 255, 88]]);
+    let raw = [&BOTH[..210], &sei, &BOTH[210..], &[0, 0, 0, 1, 0, 0xb1]].concat();
+    let origin = VvcSeiSource {
+        unit: SubUnitId(7),
+        rbsp_byte: 5,
+    };
+    for point in ["0:0", "1:0"] {
+        let s = selected(point)
+            .open_source(
+                ByteSource::from_bytes("grain.vvc", raw.clone().into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 3);
+        for i in 0..3 {
+            let FrameSyntax::Vvc { metadata, .. } = &index.frames()[i].syntax else {
+                panic!("expected VVC")
+            };
+            let facts = metadata.as_deref();
+            assert_eq!(
+                facts.and_then(|m| m.local.film_grain),
+                (i == 0).then_some(origin)
+            );
+            if point == "1:0" {
+                assert!(facts.and_then(|m| m.film_grain).is_none());
+                continue;
+            }
+            let facts = facts.unwrap();
+            let grain = facts.film_grain.unwrap();
+            assert_eq!(grain.source, Some(origin));
+            assert_eq!(
+                grain.state,
+                VvcFilmGrainState::Signalled { persistent: true }
+            );
+        }
+    }
+}
+
+#[test]
+fn vvc_film_grain_uses_the_surviving_repetition_even_if_its_value_is_identical() {
+    use analyzer_inputs::ingest::elementary::{VvcFilmGrainState, VvcSeiSource};
+    let keep = [19, 6, 1, 32, 0, 0, 255, 88];
+    let nested = prefix_sei(&[&[133, 9, 0x30], &keep]);
+    let mut direct = prefix_sei(&[&keep]);
+    direct[4] = 3;
+    let raw = [
+        &BOTH[..210],
+        &nested,
+        &BOTH[210..569],
+        &direct,
+        &BOTH[569..],
+        &[0, 0, 0, 1, 0, 0xb1],
+    ]
+    .concat();
+    let first = VvcSeiSource {
+        unit: SubUnitId(7),
+        rbsp_byte: 5,
+    };
+    for (point, active) in [
+        ("0:0", first),
+        (
+            "1:0",
+            VvcSeiSource {
+                unit: SubUnitId(14),
+                rbsp_byte: 2,
+            },
+        ),
+    ] {
+        let s = selected(point)
+            .open_source(
+                ByteSource::from_bytes("grain.vvc", raw.clone().into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        assert_eq!(assemblies(&s).unwrap().frames().len(), 3);
+        for i in 0..3 {
+            let m = metadata(&s, i);
+            assert_eq!(m.local.film_grain, (i == 0).then_some(first));
+            let event = m.film_grain.unwrap();
+            assert_eq!(event.source, Some(active));
+            assert_eq!(
+                event.state,
+                VvcFilmGrainState::Signalled { persistent: true }
+            );
+        }
+    }
+}
+
+#[test]
 fn vvc_promoted_depth_uses_the_physical_nested_payload_and_original_sdi() {
     // A nested DRI targets both layers. C.6 removes the SDI and moves
     // the DRI to byte 2, but its *physical* payload starts at byte 17.
