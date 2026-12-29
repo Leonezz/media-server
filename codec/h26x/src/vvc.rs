@@ -20,6 +20,8 @@ pub(super) mod colour_transform;
 use colour_transform::VvcColourTransformInfo;
 pub(super) mod depth;
 use depth::{VvcDepthRepresentationInfo, VvcDepthRepresentationType};
+pub(super) mod encoder_optimization;
+use encoder_optimization::VvcEncoderOptimizationInfo;
 mod subpicture;
 pub use subpicture::{
     VvcLevelIdc, VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary,
@@ -392,6 +394,8 @@ pub enum VvcSeiPayload {
     /// None cancels the prior sample aspect ratio.
     SampleAspectRatio(Option<VvcSampleAspectRatio>),
     ShutterInterval(VvcShutterInterval),
+    /// None cancels the previous encoder optimization information.
+    EncoderOptimizationInfo(Option<VvcEncoderOptimizationInfo>),
     /// None cancels previously persistent source picture timing.
     SourcePictureTimingInfo(Option<VvcSourcePictureTiming>),
     ExtendedDrap(VvcExtendedDrap),
@@ -615,7 +619,7 @@ impl VvcSei {
             (_, 211) => "nn_post_filter_activation",
             (Prefix, 213) => "sei_processing_order",
             (_, 214) => "processing_order_nesting",
-            (_, 215) => "encoder_optimization_info",
+            (_, 215) => return VvcPayloadSyntax::EncoderOptimizationInfo,
             (Prefix, 216) => return VvcPayloadSyntax::SourcePictureTimingInfo,
             (_, 217) => return VvcPayloadSyntax::ObjectMaskInfo,
             (Prefix, 218) => "modality_info",
@@ -636,6 +640,7 @@ impl VvcSei {
 #[derive(Clone, Copy)]
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
+    EncoderOptimizationInfo,
     SourcePictureTimingInfo,
     FilmGrainCharacteristics,
     AnnotatedRegions,
@@ -660,6 +665,7 @@ impl VvcPayloadSyntax {
     fn label(self) -> &'static str {
         match self {
             Self::Prefix(syntax) => syntax.label(),
+            Self::EncoderOptimizationInfo => VvcEncoderOptimizationInfo::SCHEMA.name(),
             Self::SourcePictureTimingInfo => VvcSourcePictureTiming::SCHEMA.name(),
             Self::FilmGrainCharacteristics => VvcFilmGrainCharacteristics::SCHEMA.name(),
             Self::AnnotatedRegions => VvcAnnotatedRegions::SCHEMA.name(),
@@ -699,6 +705,13 @@ impl VvcPayloadSyntax {
                 };
                 (SeiData::Codec(value), tail)
             }
+            Self::EncoderOptimizationInfo => (
+                SeiData::Codec(VvcSeiPayload::EncoderOptimizationInfo(c.scope(
+                    VvcEncoderOptimizationInfo::SCHEMA.root,
+                    VvcEncoderOptimizationInfo::decode,
+                )?)),
+                Extension,
+            ),
             Self::SourcePictureTimingInfo => (
                 SeiData::Codec(VvcSeiPayload::SourcePictureTimingInfo(
                     c.scope(VvcSourcePictureTiming::SCHEMA.root, |b| {

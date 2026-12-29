@@ -351,6 +351,9 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
         VvcPayloadSyntax::SourcePictureTimingInfo => {
             super::VvcSourcePictureTiming::decode(&mut b, None).map(drop)
         }
+        VvcPayloadSyntax::EncoderOptimizationInfo => {
+            super::VvcEncoderOptimizationInfo::decode(&mut b).map(drop)
+        }
         VvcPayloadSyntax::FilmGrainCharacteristics => {
             super::VvcFilmGrainCharacteristics::decode(&mut b, |b| b.has_bits(1)).map(drop)
         }

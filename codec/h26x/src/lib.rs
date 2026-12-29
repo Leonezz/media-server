@@ -23,6 +23,10 @@ pub use vvc::depth::{
     VvcDepthElement, VvcDepthExponent, VvcDepthParameter, VvcDepthRepresentationInfo,
     VvcDepthRepresentationType,
 };
+pub use vvc::encoder_optimization::{
+    VvcEncoderOptimizationInfo, VvcObjectOptimization, VvcOptimizationMethod,
+    VvcOptimizationPurpose, VvcPrivacyMethod, VvcProtectedInformation, VvcSpatialResampling,
+};
 pub use vvc::film_grain::{
     VvcFilmGrainBlending, VvcFilmGrainCharacteristics, VvcFilmGrainColour, VvcFilmGrainComponent,
     VvcFilmGrainExtension, VvcFilmGrainInterval, VvcFilmGrainModel, VvcFilmGrainSignal,
