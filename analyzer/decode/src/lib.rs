@@ -106,7 +106,7 @@ pub fn playback() -> analyzer_playback::Playback {
         },
         VideoProvider {
             probes: analyzer_playback::VideoProbes::PreviewOnly,
-            inspect_unit: None,
+            inspect_unit: Some(mpeg::visual::inspect_unit),
             accepts_configuration: None,
             codec: MPEG4_VISUAL_ID,
             create: || Box::<video::Decoder<mpeg::VisualDecoder>>::default(),

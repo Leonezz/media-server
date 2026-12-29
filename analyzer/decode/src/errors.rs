@@ -68,7 +68,7 @@ pub(crate) enum VideoIssue {
     #[error("JPEG sampling is not representable by native preview planes")]
     JpegSampling,
     #[context(from = codec_mpeg_video::VideoError, diagnostic)]
-    #[error("Could not reconstruct MPEG video picture")]
+    #[error("Could not process MPEG video picture")]
     MpegVideo,
     #[context(from = codec_prores::ProResError, diagnostic)]
     #[error("Could not reconstruct ProRes frame")]
@@ -114,6 +114,12 @@ impl VideoIssue {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
             },
+            VideoIssue::MpegVideo(source) => {
+                match find_source::<codec_mpeg_video::VideoError>(source) {
+                    Some(error) => error,
+                    None => self,
+                }
+            }
             VideoIssue::Hevc(source) => {
                 match find_source::<codec_hevc::decode::DecodeError>(source) {
                     Some(error @ codec_hevc::decode::DecodeError::MissingCtu(_)) => error,

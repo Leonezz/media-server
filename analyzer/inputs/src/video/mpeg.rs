@@ -69,6 +69,10 @@ pub(super) const VISUAL: Binding = Binding {
             "vop_coding_type",
             "vop_time_increment",
         ],
+        contextual_payload: |parent, field| {
+            parent.desc == visual::Plane::F.coded.descriptor()
+                && field.desc == visual::CodedPlane::F.macroblocks.descriptor()
+        },
         ..Syntax::new(
             t::MPEG4_HEADERS,
             "MPEG-4 Visual",
@@ -84,7 +88,11 @@ pub(super) const VISUAL: Binding = Binding {
     },
     roots: &["sample_data", "headers"],
     sample: |raw, _, ctx| visual_trace(raw, ctx.current()),
-    contextual: |_, _, _| None,
+    contextual: |root, node, _| {
+        (root.desc == visual::Headers::SCHEMA.root.descriptor()
+            && node.desc == visual::Headers::F.bitstream.descriptor())
+        .then_some(u::MPEG4_HEADERS)
+    },
     mount: None,
 };
 
@@ -160,29 +168,41 @@ enum References {
         preceding: Option<FrameId>,
     },
     Predictive {
-        anchor: FrameId,
+        current: FrameId,
+        anchor: Option<FrameId>,
     },
 }
 
 impl References {
-    fn latest(&self) -> Option<FrameId> {
+    fn origin(&self) -> Option<FrameId> {
         match self {
             Self::Empty => None,
             Self::Intra { current, .. } => Some(*current),
-            Self::Predictive { anchor } => Some(*anchor),
+            Self::Predictive { anchor, .. } => *anchor,
         }
     }
     fn intra(&mut self, id: FrameId) -> FrameId {
         *self = Self::Intra {
             current: id,
-            preceding: self.latest(),
+            preceding: self.origin(),
         };
         id
     }
-    fn predictive(&mut self) -> Option<FrameId> {
-        let anchor = self.latest()?;
-        *self = Self::Predictive { anchor };
-        Some(anchor)
+    fn predictive(&mut self, id: FrameId) -> Option<FrameId> {
+        let anchor = self.origin();
+        *self = Self::Predictive {
+            current: id,
+            anchor,
+        };
+        anchor
+    }
+    // The latest transmitted I/P supplies co-located syntax for B pictures
+    // even when its own pixel dependencies precede the available recording.
+    fn future(&self) -> Option<FrameId> {
+        match self {
+            Self::Empty => None,
+            Self::Intra { current, .. } | Self::Predictive { current, .. } => Some(*current),
+        }
     }
     fn bidirectional(&self) -> Option<FrameId> {
         match self {
@@ -190,7 +210,7 @@ impl References {
                 preceding: Some(id),
                 ..
             } => Some(*id),
-            _ => self.latest(),
+            _ => self.origin(),
         }
     }
 }

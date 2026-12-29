@@ -1077,30 +1077,65 @@ fn h262_slice_selection_is_local_to_the_sample_and_retains_opaque_siblings() {
                 .any(|d| d["code"] == "opaque_payload")
         );
     }
-    let sample = report(&[
-        "inspect",
-        "../decode/tests/h262-replay.mkv",
-        "--record",
-        "1",
-        "--layer",
-        "all",
-        "--deep",
-        "--limit",
-        "2",
-    ]);
-    assert_eq!(sample["coverage"]["unit_reads"], 1);
-    // The SimpleBlock still owns an opaque container payload. Both
-    // projections of the coded sample reuse the independent complete page.
-    assert_eq!(
-        sample["diagnostics"],
-        json!([{"code":"opaque_payload","tree":0}])
-    );
-    for layer in [1, 2] {
-        assert_eq!(sample["data"]["layers"][layer]["contextual"], true);
-        assert_eq!(sample["data"]["trees"][layer]["opaque_ranges"], 0);
+    for (file, record) in [
+        ("../decode/tests/h262-replay.mkv", "1"),
+        ("../decode/tests/visual-replay.mkv", "3"),
+    ] {
+        let sample = report(&[
+            "inspect", file, "--record", record, "--layer", "all", "--deep", "--limit", "2",
+        ]);
+        assert_eq!(sample["coverage"]["unit_reads"], 1);
+        // The SimpleBlock still owns an opaque container payload. Both
+        // projections of the coded sample reuse the independent complete page.
+        assert_eq!(
+            sample["diagnostics"],
+            json!([{"code":"opaque_payload","tree":0}])
+        );
+        for layer in [1, 2] {
+            assert_eq!(sample["data"]["layers"][layer]["contextual"], true);
+            assert_eq!(sample["data"]["trees"][layer]["opaque_ranges"], 0);
+        }
     }
     let user_data = read(&["--byte", "26"]);
     assert_eq!(user_data["coverage"]["matched_nodes"], 0);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn visual_inspection_uses_the_b_vop_byte_domain_and_keeps_the_group_prefix() {
+    let file = "../decode/tests/visual-replay.mp4";
+    for (record, byte, field, start, width, sample) in [
+        ("3", "7", "macroblock[0].modb", 57, 2, 78),
+        ("1", "13", "macroblock[0].mcbpc", 107, 1, 44),
+    ] {
+        let output = report(&[
+            "inspect", file, "--record", record, "--layer", "unit", "--deep", "--byte", byte,
+            "--path", field, "--depth", "0",
+        ]);
+        assert_eq!(output["coverage"]["unit_reads"], 1);
+        let rows = output["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{output}");
+        let span = &rows[0]["span"];
+        assert_eq!(span["bits"], json!([start, start + width]));
+        assert_eq!(
+            span["media_bits"],
+            json!([sample * 8 + start, sample * 8 + start + width])
+        );
+    }
+    let gov = report(&[
+        "inspect",
+        file,
+        "--record",
+        "1",
+        "--layer",
+        "unit",
+        "--deep",
+        "--byte",
+        "4",
+        "--path",
+        "macroblock[0].mcbpc",
+    ]);
+    assert_eq!(gov["coverage"]["matched_nodes"], 0);
 }
 
 #[cfg(feature = "deep-analysis")]
@@ -1110,6 +1145,7 @@ fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
         ("../decode/tests/avc_cabac.h264", "2", 1),
         ("../decode/tests/translation.h265", "3", 1),
         ("../decode/tests/h262-replay.mp4", "0", 1),
+        ("../decode/tests/visual-replay.mp4", "3", 1),
         ("../decode/tests/vp8.ivf", "0", 1),
         (VP9, "1", 2),
         ("../decode/tests/av1-tiles.ivf", "0", 3),

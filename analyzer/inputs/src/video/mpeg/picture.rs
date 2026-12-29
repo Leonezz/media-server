@@ -79,7 +79,7 @@ impl Reader {
             before: self.config.take(),
             anchor: match kind {
                 PictureType::Intra => Some(self.references.intra(packet.id)),
-                PictureType::Predictive => self.references.predictive(),
+                PictureType::Predictive => self.references.predictive(packet.id),
                 PictureType::Bidirectional => self.references.bidirectional(),
                 PictureType::Reserved(_) => None,
             },

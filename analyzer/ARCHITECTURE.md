@@ -238,6 +238,12 @@ flowchart TD
    unit at a time, including the prefix. Other slices keep their opaque byte
    ranges. The syntax binding distinguishes them from application data and
    lets the workbench request another page by byte.
+   [MPEG-4 Visual inspection](decode/src/mpeg/visual.rs) keeps each start
+   code and replaces only the VOP body. It checks the coded picture and
+   expands the macroblocks at the requested byte. For B pictures the index
+   also identifies the latest I/P in decoding order. Scanning that picture
+   recovers the co-located skip flags without replaying pixels. If the
+   reference is unavailable the target keeps its headers and byte ranges.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.
