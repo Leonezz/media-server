@@ -133,6 +133,18 @@ pub(super) fn scan(
         VideoIssue::Invalid("Missing AV2 assembly index").at(target.id, "av2.references")
     })?;
     let graph = session.presentation();
+    // A projected-out sample has no codec actions to measure, even before
+    // the first selected restart. Keep the cursor at the previous picture.
+    // Its next seek will check continuity and replay the intervening syntax.
+    if index.excluded_av2_sample(session.format, target) {
+        if cancelled() {
+            return Err(VideoIssue::Cancelled.at(target.id, "av2.references"));
+        }
+        if target.is_corrupted || target.is_error_propagated {
+            return Err(VideoIssue::Invalid("Damaged AV2 sample").at(target.id, "av2.references"));
+        }
+        return Ok(Vec::new());
+    }
     let mut result: PictureUses = Ok(Vec::new());
     let seek = Seek {
         session,

@@ -187,20 +187,43 @@ fn av2_mp4_point_replays_across_an_excluded_sample_and_rebinds_on_slot_changes()
             let graph = session.presentation();
             let target = &graph.pictures()[1];
             let record = graph.action(target.producer).unwrap().record;
-            let uses = playback()
-                .video()
-                .scan_pictures(&session, record, || false)
+            let key = graph.action(graph.pictures()[0].producer).unwrap().record;
+            let excluded = session
+                .frames
+                .iter()
+                .find(|f| key < f.id && f.id < record)
                 .unwrap()
-                .unwrap();
-            assert_eq!(uses.len(), 1);
-            assert_eq!(uses[0].picture, target.id);
-            assert!(
-                uses[0]
-                    .references
-                    .iter()
-                    .copied()
-                    .eq([graph.pictures()[0].id])
+                .id;
+            assert!(!graph.allows_record_preview(excluded));
+            let mut warm = playback().video();
+            assert_eq!(
+                warm.scan_pictures(&session, key, || false)
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                1
             );
+            for scan in [&mut warm, &mut playback().video()] {
+                assert!(
+                    scan.scan_pictures(&session, excluded, || false)
+                        .unwrap()
+                        .unwrap()
+                        .is_empty()
+                );
+                let uses = scan
+                    .scan_pictures(&session, record, || false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(uses.len(), 1);
+                assert_eq!(uses[0].picture, target.id);
+                assert!(
+                    uses[0]
+                        .references
+                        .iter()
+                        .copied()
+                        .eq([graph.pictures()[0].id])
+                );
+            }
         }
     }
 }
