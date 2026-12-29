@@ -344,7 +344,7 @@ impl MpegPsRecordDemuxer {
     fn invalidate_adts_programs(&mut self) {
         for audio in self.audio.values_mut() {
             if let AudioParameters::Aac { stream, .. } = &mut audio.config {
-                *stream = AdtsStream::default();
+                stream.invalidate_program();
             }
         }
     }
@@ -400,7 +400,7 @@ impl MpegPsRecordDemuxer {
                 if (stream_id::VIDEO_MIN..=stream_id::VIDEO_MAX).contains(&sid) {
                     output.video = self.push_video_pes(pes)?;
                 } else if (stream_id::AUDIO_MIN..=stream_id::AUDIO_MAX).contains(&sid) {
-                    self.handle_audio_pes(sid, pes.pts, pes.dts, &pes.payload, &mut output.audio)?;
+                    self.handle_audio_pes(sid, pes.pts, pes.dts, &pes.payload, &mut output)?;
                 }
             }
         }
@@ -492,7 +492,7 @@ impl MpegPsRecordDemuxer {
         pts: Option<Timestamp33>,
         dts: Option<Timestamp33>,
         payload: &Bytes,
-        out: &mut Vec<MediaFrame>,
+        output: &mut PsRecordOutput,
     ) -> MpegPsAdapterResult<()> {
         if payload.is_empty() {
             return Ok(());
@@ -502,8 +502,17 @@ impl MpegPsRecordDemuxer {
             Some(stream_type::G711A) => AudioStreamKind::G711A,
             Some(stream_type::G711U) => AudioStreamKind::G711U,
             None if AdtsHeader::has_syncword(payload) => AudioStreamKind::AacAdts,
-            _ => return Ok(()),
+            None => {
+                // A mapless stream is inferred from its payload. A different
+                // payload breaks that evidence, including its clock and PCE.
+                if self.audio.remove(&sid).is_some() {
+                    output.invalidated.insert(sid);
+                }
+                return Ok(());
+            }
+            Some(_) => return Ok(()),
         };
+        let out = &mut output.audio;
         // The caller stages this PES's frames in PsRecordOutput. Keep the
         // corresponding configuration and clock private until all blocks pass.
         let mut audio = self.audio.get(&sid).cloned().unwrap_or_default();
@@ -1191,6 +1200,51 @@ mod tests {
     const CONTINUATION: &[u8] = &[0xff, 0xf1, 0x8c, 0, 1, 0x7f, 0xfc, 1, 0x68, 0x20, 7];
 
     #[test]
+    fn adts_must_be_identified_again_after_unrecognized_mapless_audio() {
+        let sid = stream_id::AUDIO_MIN;
+        let mut demux = MpegPsDemuxer::new();
+        assert_eq!(collect(&mut demux, &pes(sid, PROGRAM)).unwrap().len(), 2);
+        let foreign = pes(sid, &[0, 1, 2, 3]);
+        assert!(collect(&mut demux, &foreign).unwrap().is_empty());
+        assert!(
+            collect(&mut demux, &pes(sid, CONTINUATION))
+                .unwrap()
+                .is_empty()
+        );
+        let resumed = collect(&mut demux, &pes(sid, PROGRAM)).unwrap();
+        assert!(matches!(
+            resumed.as_slice(),
+            [
+                MediaFrame::AudioConfig {
+                    timestamp_nano: 21_333_333,
+                    ..
+                },
+                MediaFrame::Audio { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn adts_protected_first_program_cannot_read_a_crc_and_replace_the_active_program() {
+        let sid = stream_id::AUDIO_MIN;
+        let mut demux = MpegPsDemuxer::new();
+        assert_eq!(collect(&mut demux, &pes(sid, PROGRAM)).unwrap().len(), 2);
+        let broken = [
+            0xff, 0xf0, 0x8c, 0, 3, 0x1f, 0xfd, 0, 3, 0, 0, 0xa1, 0x18, 0x80, 0, 0, 0, 0, 1, 0x68,
+            0x20, 7, 0, 0,
+        ];
+        assert!(matches!(
+            collect(&mut demux, &pes(sid, &broken)),
+            Err(MpegPsAdapterError::DecodeAdts(_))
+        ));
+        let resumed = collect(&mut demux, &pes(sid, CONTINUATION)).unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [MediaFrame::Audio {frame_info, ..}]
+            if frame_info.timestamp_nano == 21_333_333 && frame_info.format.channels == ChannelLayout::Mono)
+        );
+    }
+
+    #[test]
     fn adts_keeps_format_and_clock_across_packets_with_no_new_pts() {
         let sid = stream_id::AUDIO_MIN;
         let mut demux = MpegPsDemuxer::new();
@@ -1383,7 +1437,7 @@ mod tests {
     fn g711_demux_emits_s16_sample_format() {
         let mut demux = MpegPsRecordDemuxer::default();
         demux.stream_types.insert(0xC0, stream_type::G711A);
-        let mut out = Vec::new();
+        let mut out = PsRecordOutput::default();
         demux
             .handle_audio_pes(
                 0xC0,
@@ -1394,6 +1448,7 @@ mod tests {
             )
             .unwrap();
         let audio = out
+            .audio
             .iter()
             .find_map(|f| match f {
                 MediaFrame::Audio { frame_info, .. } => Some(frame_info),

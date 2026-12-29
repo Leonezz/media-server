@@ -172,14 +172,21 @@ impl AdtsHeader {
         ])
     }
 
-    /// Resolve a configuration from a complete headerless block, or all
-    /// concatenated blocks of an unprotected multi-block frame.
+    /// Resolve a configuration from one complete headerless raw data block.
     /// A zero channel index requires a leading program configuration. Its
     /// byte alignment in ASC differs from its alignment after ID_PCE.
     /// When no new PCE is present the caller retains the prior configuration.
     pub fn audio_specific_config_with_pce(
         self,
         raw_data_block: &[u8],
+    ) -> AACCodecResult<Option<Vec<u8>>> {
+        self.config_from_payload(raw_data_block, 1)
+    }
+
+    fn config_from_payload(
+        self,
+        raw_data_block: &[u8],
+        blocks: usize,
     ) -> AACCodecResult<Option<Vec<u8>>> {
         let profile = self.checked_profile()?;
         if self.channel_configuration != 0 {
@@ -191,7 +198,7 @@ impl AdtsHeader {
         }
         let pce = ProgramConfigElement::decode_for(&mut b, self.version())?;
         check_program(profile, self.sampling_frequency_index, &pce)?;
-        check_program_tail(b.remaining_bits() / 8, self.leading_block_count())?;
+        check_program_tail(b.remaining_bits() / 8, blocks)?;
         let mut writer = MsbBitWriter::with_capacity(16);
         writer.write_bits(5, u64::from(u8::from(profile)) + 1)?;
         writer.write_bits(4, u64::from(u8::from(self.sampling_frequency_index)))?;
@@ -476,8 +483,10 @@ impl AdtsFrame {
     /// delimited payload range. A missing program can be inherited only
     /// from the same continuous stream and matching fixed header.
     pub fn audio_specific_config(&self, bytes: &[u8]) -> AACCodecResult<Option<Vec<u8>>> {
-        self.header
-            .audio_specific_config_with_pce(self.leading_payload(bytes)?)
+        self.header.config_from_payload(
+            self.leading_payload(bytes)?,
+            self.header.leading_block_count(),
+        )
     }
 
     /// Data starting at the first syntactic element of this frame. A leading
@@ -626,6 +635,23 @@ mod tests {
         0xa0, 0xa1, 0xaa, 0xbb, // block 0 and CRC
         0xb0, 0xb1, 0xb2, 0xcc, 0xdd, // block 1 and CRC
     ];
+
+    #[test]
+    fn adts_config_for_an_individual_block_does_not_require_sibling_payload() {
+        let frame = [
+            0xff, 0xf1, 0x8c, 0, 1, 0xff, 0xfd, 0xa1, 0x18, 0x80, 0, 0, 0, 0, 0xe0,
+        ];
+        let envelope = AdtsFrame::parse(&frame).unwrap();
+        let first = &frame[AdtsHeader::LEN..];
+        assert!(
+            envelope
+                .header
+                .audio_specific_config_with_pce(first)
+                .unwrap()
+                .is_some()
+        );
+        assert!(envelope.audio_specific_config(&frame).is_err());
+    }
 
     #[test]
     fn seven_byte_header_uses_exact_bit_spans_and_stops_at_frame_end() {

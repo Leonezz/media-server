@@ -526,11 +526,11 @@ impl AudioStreamState {
         self.pes_pts_abs = None;
         self.pes_audio_ticks = 0;
         self.pes_pts_anchor_offset = 0;
-        self.adts = AdtsStream::default();
+        self.adts.invalidate_program();
     }
 
     fn skip_unsynced_adts(&mut self, count: usize) {
-        self.adts = AdtsStream::default();
+        self.adts.invalidate_program();
         self.pending_after_disc = true;
         self.drain_prefix(count);
     }
@@ -822,10 +822,9 @@ impl MpegTsStreamDemuxEngine {
 
     fn note_sync_loss(&mut self) {
         if self.in_sync {
-            if let Some(vvc) = &mut self.vvc {
-                self.pes_buffers.remove(&vvc.pid().get());
-                vvc.discard();
-            }
+            // A run of missing packets can wrap the continuity counter.
+            // Until resync there is no reliable PID to narrow the loss.
+            self.discard_pending_media();
             self.sync_losses += 1;
             self.in_sync = false;
         }
@@ -1135,7 +1134,7 @@ impl MpegTsStreamDemuxEngine {
             }
             if let Some(pes) = self.pes_buffers.remove(&pid) {
                 if pes.is_incomplete() {
-                    self.discard_vvc(Pid::from_masked(pid));
+                    self.discard_pid_media(Pid::from_masked(pid));
                     continue;
                 }
                 if !pes.bytes.is_empty() {
@@ -1161,27 +1160,28 @@ impl MpegTsStreamDemuxEngine {
         Ok(())
     }
 
-    fn discard_vvc(&mut self, pid: Pid) {
-        if let Some(stream) = &mut self.vvc
-            && stream.pid() == pid
+    // A gap invalidates both levels of reassembly, even for an explicit
+    // discontinuity with no counter mismatch or new program clock.
+    fn discard_pid_media(&mut self, pid: Pid) {
+        self.pes_buffers.remove(&pid.get());
+        if let Some(vvc) = &mut self.vvc
+            && vvc.pid() == pid
         {
-            self.pes_buffers.remove(&pid.get());
-            stream.discard();
+            vvc.discard();
+        }
+        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
+            audio.clear();
+            audio.pending_after_disc = true;
         }
     }
 
     fn handle_transport_error(&mut self, pid: Pid) -> MpegTsAdapterResult<()> {
-        self.discard_vvc(pid);
+        self.discard_pid_media(pid);
         if self.config.strict_eof || self.config.cc_policy == CcDiscontinuityPolicy::Fail {
             return Err(MpegTsAdapterError::TransportError { pid: pid.get() });
         }
         self.cc_discontinuities += 1;
         self.discontinuity_pending = true;
-        self.pes_buffers.remove(&pid.get());
-        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
-            audio.clear();
-            audio.pending_after_disc = true;
-        }
         if self.pmt_pid == Some(pid) {
             self.pmt_asm.clear();
         }
@@ -1197,7 +1197,7 @@ impl MpegTsStreamDemuxEngine {
         pkt: &TsPacket,
         expected: u8,
     ) -> MpegTsAdapterResult<()> {
-        self.discard_vvc(pid);
+        self.discard_pid_media(pid);
         let explicit = pkt
             .adaptation_field
             .as_ref()
@@ -1208,12 +1208,6 @@ impl MpegTsStreamDemuxEngine {
         }
         self.cc_discontinuities += 1;
         self.discontinuity_pending = true;
-        // Never emit a half-assembled PES spanning lost packets.
-        self.pes_buffers.remove(&pid.get());
-        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
-            audio.clear();
-            audio.pending_after_disc = true;
-        }
         if self.pmt_pid == Some(pid) {
             self.pmt_asm.clear();
         }
@@ -1290,7 +1284,7 @@ impl MpegTsStreamDemuxEngine {
         self.feed_pes(demuxed, payload_base, &mut |df| {
             on_event(DemuxTraceEvent::Frame(Box::new(df)));
         })
-        .inspect_err(|_| self.discard_vvc(pkt.pid))
+        .inspect_err(|_| self.discard_pid_media(pkt.pid))
     }
 
     fn handle_pat<FPS>(
@@ -1469,7 +1463,7 @@ impl MpegTsStreamDemuxEngine {
             let mut prior_incomplete = false;
             if let Some(prev) = self.pes_buffers.remove(&pid_u16) {
                 if prev.is_incomplete() {
-                    self.discard_vvc(pkt.pid);
+                    self.discard_pid_media(pkt.pid);
                     if self.config.strict_eof {
                         return Err(MpegTsAdapterError::TruncatedAtEof {
                             pid: pid_u16,
@@ -2178,6 +2172,8 @@ impl MpegTsStreamDemuxEngine {
                     };
                     if skip > 0 {
                         state.skip_unsynced_adts(skip);
+                        // A new PES's PTS may now be at the buffer head.
+                        continue;
                     }
                     if state.buf.len() < AdtsHeader::LEN {
                         break;

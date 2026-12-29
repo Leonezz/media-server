@@ -51,6 +51,19 @@ pub struct AdtsBlockFormat {
 }
 
 impl AdtsStream {
+    /// Loss breaks the evidence for an inherited program. An indexed
+    /// configuration is self-contained in each header and may still be
+    /// compared with the last declaration to avoid redundant changes.
+    pub fn invalidate_program(&mut self) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.header.channel_configuration == 0)
+        {
+            self.active = None;
+        }
+    }
+
     /// Observe every complete frame, including those before the playback
     /// origin. On invalid input the previous state is unchanged.
     pub fn observe(&mut self, frame: &AdtsFrame, bytes: &[u8]) -> CodecCommonResult<()> {
@@ -171,6 +184,24 @@ mod tests {
             observe(&mut stream, NEXT).unwrap();
             assert!(stream.take_block_format().is_none());
         }
+    }
+
+    #[test]
+    fn adts_gap_expires_an_inherited_program_but_not_an_indexed_declaration() {
+        let mut stream = AdtsStream::default();
+        observe(&mut stream, PROGRAM).unwrap();
+        stream.invalidate_program();
+        observe(&mut stream, NEXT).unwrap();
+        assert!(stream.take_block_format().is_none());
+
+        let indexed = [0xff, 0xf1, 0x50, 0x80, 1, 0x1f, 0xfc, 0x21];
+        observe(&mut stream, &indexed).unwrap();
+        assert!(stream.take_block_format().unwrap().change.is_some());
+        stream.invalidate_program();
+        observe(&mut stream, &indexed).unwrap();
+        let next = stream.take_block_format().unwrap();
+        assert!(next.change.is_none());
+        assert_eq!(next.format.channels, ChannelLayout::Stereo);
     }
 
     #[test]

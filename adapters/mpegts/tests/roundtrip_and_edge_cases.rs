@@ -1364,6 +1364,134 @@ fn adts_waits_for_a_new_program_after_loss_or_resync() {
     }
 }
 
+#[derive(Debug)]
+enum AdtsGap {
+    Flag,
+    TruncatedPes,
+    LossOfSync,
+}
+
+fn check_adts_gap(gap: AdtsGap) {
+    let mut ts = adts_program_transport();
+    let mut cc = 0;
+    ts.extend_from_slice(&encode_audio_pes_packets(0x101, &mut cc, 0, ADTS_PROGRAM));
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut out = Vec::new();
+    demux.push_bytes(&ts, &mut out).unwrap();
+    if matches!(gap, AdtsGap::TruncatedPes) {
+        let bytes = encode_audio_pes_packets(0x101, &mut cc, 4500, &[0x11; 200]);
+        demux.push_bytes(&bytes[..TS_PACKET_LEN], &mut out).unwrap();
+        cc -= 1; // A new PUSI with no continuity counter gap.
+    }
+    let mut next = encode_audio_pes_packets(0x101, &mut cc, 9000, ADTS_CONTINUATION);
+    if matches!(gap, AdtsGap::Flag) {
+        let mut packet = TsPacket::decode_exact(Bytes::from(next)).unwrap();
+        packet
+            .adaptation_field
+            .as_mut()
+            .unwrap()
+            .discontinuity_indicator = true;
+        next = packet.encode_to_vec().unwrap();
+    } else if matches!(gap, AdtsGap::LossOfSync) {
+        // Several lost packets can leave the counter looking continuous.
+        next.splice(..0, [0x75; TS_PACKET_LEN]);
+    }
+    next.extend_from_slice(&encode_audio_pes_packets(
+        0x101,
+        &mut cc,
+        18000,
+        ADTS_PROGRAM,
+    ));
+    demux.push_bytes(&next, &mut out).unwrap();
+    demux.finish_eof(&mut out).unwrap();
+    assert!(
+        matches!(out.as_slice(), [
+        MediaFrame::AudioConfig {..}, MediaFrame::Audio {..},
+        MediaFrame::AudioConfig {timestamp_nano: 200_000_000, ..},
+        MediaFrame::Audio {frame_info, ..}
+    ] if frame_info.timestamp_nano == 200_000_000),
+        "{gap:?}"
+    );
+}
+
+#[test]
+fn adts_program_expires_at_a_flag_without_a_pcr() {
+    check_adts_gap(AdtsGap::Flag);
+}
+
+#[test]
+fn adts_program_expires_after_an_incomplete_pes() {
+    check_adts_gap(AdtsGap::TruncatedPes);
+}
+
+#[test]
+fn adts_program_expires_on_loss_of_transport_sync() {
+    check_adts_gap(AdtsGap::LossOfSync);
+}
+
+#[test]
+fn adts_resync_consumes_a_pes_timestamp_moved_to_the_buffer_head() {
+    let mut ts = adts_program_transport();
+    let mut cc = 0;
+    let first = [ADTS_PROGRAM, &[0x55, 0x33]].concat();
+    ts.extend_from_slice(&encode_audio_pes_packets(0x101, &mut cc, 0, &first));
+    let next = [ADTS_CONTINUATION, ADTS_PROGRAM].concat();
+    ts.extend_from_slice(&encode_audio_pes_packets(0x101, &mut cc, 9000, &next));
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut out = Vec::new();
+    demux.push_bytes(&ts, &mut out).unwrap();
+    demux.finish_eof(&mut out).unwrap();
+    assert_eq!(out.len(), 4);
+    assert_eq!(out[2].get_presentation_timestamp_ns(), 121_333_333);
+    assert_eq!(out[3].get_presentation_timestamp_ns(), 121_333_333);
+}
+
+#[test]
+fn adts_preroll_supplies_the_program_to_the_first_delivered_block() {
+    let mut ts = adts_program_transport();
+    let body = [ADTS_PROGRAM, ADTS_CONTINUATION].concat();
+    ts.extend_from_slice(&encode_audio_pes_packets(
+        0x101,
+        &mut 0,
+        90_000 - 1920,
+        &body,
+    ));
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    demux.set_origin_ticks(90_000);
+    let mut out = Vec::new();
+    demux.push_bytes(&ts, &mut out).unwrap();
+    demux.finish_eof(&mut out).unwrap();
+    assert!(matches!(out.as_slice(), [
+        MediaFrame::AudioConfig {timestamp_nano: 0, ..},
+        MediaFrame::Audio {frame_info, payload}
+    ] if frame_info.timestamp_nano == 0 && frame_info.format.channels == ChannelLayout::Mono
+        && payload.as_ref() == &ADTS_CONTINUATION[7..]));
+}
+
+#[test]
+fn adts_damaged_program_stops_at_the_block_crc_and_is_not_inherited() {
+    let mut ts = adts_program_transport();
+    let mut cc = 0;
+    ts.extend_from_slice(&encode_audio_pes_packets(0x101, &mut cc, 0, ADTS_PROGRAM));
+    let broken = [
+        0xff, 0xf0, 0x8c, 0, 3, 0x1f, 0xfd, 0, 3, 0, 0, 0xa1, 0x18, 0x80, 0, 0, 0, 0, 1, 0x68,
+        0x20, 7, 0, 0,
+    ];
+    ts.extend_from_slice(&encode_audio_pes_packets(0x101, &mut cc, 4500, &broken));
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut out = Vec::new();
+    let err = demux.push_bytes(&ts, &mut out).unwrap_err();
+    assert!(matches!(err, MpegTsAdapterError::DecodeAudioAccessUnit(_)));
+    assert!(std::error::Error::source(&err).is_some());
+    assert_eq!(out.len(), 2);
+    let next = [ADTS_CONTINUATION, ADTS_PROGRAM].concat();
+    let ts = encode_audio_pes_packets(0x101, &mut cc, 9000, &next);
+    demux.push_bytes(&ts, &mut out).unwrap();
+    demux.finish_eof(&mut out).unwrap();
+    assert_eq!(out.len(), 4);
+    assert_eq!(out[2].get_presentation_timestamp_ns(), 121_333_333);
+}
+
 #[test]
 fn issue_440_unified_av_clock_preroll_bframe_lead_and_out_of_range() {
     use mpegts_adapter::TsClockUnwrapper;
