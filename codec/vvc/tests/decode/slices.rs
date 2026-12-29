@@ -290,12 +290,17 @@ fn each_slice_checks_its_own_last_cabac_byte_before_committing_any_region() {
 // mixes the scaled POC 1 and native POC 0 in both lists. POC 3
 // predicts from POC 2. In 4:2:0 the slices split a single tile
 // into strips. In 4:4:4 each slice covers a complete tile column.
-// With WPP the full pictures are 64x64. Without WPP the 112x112
-// pictures have 1+2+1 CTU rows or columns with partial edge CTUs.
+// The full pictures are 64x64 or 112x112. The latter have 1+2+1
+// CTU rows or columns with partial edge CTUs.
 const RPR_STRIPS: &[u8] = include_bytes!("../vtm-rpr-wpp-strips.vvc");
 const RPR_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-wpp-slices.vvc");
 const RPR_UNEVEN_STRIPS: &[u8] = include_bytes!("../vtm-rpr-strips.vvc");
 const RPR_UNEVEN_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-columns.vvc");
+// VTM's reconstruction, deblocking and SAO traces differ on all
+// three planes at POC 2. On the single-tile 4:4:4 POC 1, SAO changes
+// 615, 759 and 701 samples respectively in one continuous CABAC stream.
+const RPR_FILTERED_STRIPS: &[u8] = include_bytes!("../vtm-rpr-strip-sao.vvc");
+const RPR_FILTERED_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-slice-sao.vvc");
 
 #[test]
 fn slices_keep_their_reference_scales_and_cabac_origins() {
@@ -352,6 +357,32 @@ fn slices_keep_their_reference_scales_and_cabac_origins() {
                 "2a15af6e65841a0fcb62dd724cb5121ca9f44369434d746cb44a61ff3f917d5a",
             ],
         ),
+        (
+            RPR_FILTERED_COLUMNS,
+            false,
+            &[None; 3],
+            "0001101110111110001011",
+            "6302f596cf46047d5bd80439c9fcdfa36a187cb057c46bbfffc14dce7b30fbd7",
+            [
+                "61a05c53f97b0e858841490fa9a4df6b83224b18b9988ec41e2c8ee441c8a6c6",
+                "15705c970ea5247baeb3c94a326a5bafb5f95866cd484233ec14954ad6023d82",
+                "d9d292921b2042b2421be7715a3c46272d9faecc65958d905e9e87eedeeb2b0c",
+                "a0fdb1bbb36221a5bf7a79dc3fa925dfbcb3981bc1cf943679f5af86ac621a31",
+            ],
+        ),
+        (
+            RPR_FILTERED_STRIPS,
+            true,
+            &[None; 3],
+            "0000000000000000000000",
+            "884aa16b4d685527c0d2fb3fd375f4d152f9f483136301a37fe084ac64c30fc5",
+            [
+                "fed689fe11136f1c13eba9079a26505990b0d6cd2c50a62f900ed677e159a98f",
+                "71f58fa8f939275f5af76d0d3745f20a47b322494fbafc64a1721306a2a08f1b",
+                "1f9fbb550970826f59e536da6407f34b2c9a89285600c065c2569fa5d70a5afe",
+                "e541f33c3c668f225161d34346704c44ff80e80118c1be58d1df0e452cb7b5b9",
+            ],
+        ),
     ] {
         let pictures = check_rows(stream, &[], trace, digests);
         let stripped = without_suffix_sei_from(stream, 0);
@@ -364,6 +395,21 @@ fn slices_keep_their_reference_scales_and_cabac_origins() {
             .unwrap();
         assert_eq!(format.sps_entropy_coding_sync_enabled_flag, wpp);
         assert_eq!(slices.len(), offsets.len());
+        if stream == RPR_FILTERED_COLUMNS || stream == RPR_FILTERED_STRIPS {
+            let grid = stripped[2].config().picture().grid.as_ref().unwrap();
+            assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(false));
+            assert_eq!(stripped[1].slices().len(), 1);
+            for au in &stripped {
+                assert_eq!(
+                    au.config().picture().pps_deblocking_filter_disabled_flag,
+                    Some(false)
+                );
+                for slice in au.slices() {
+                    assert_eq!(slice.controls.sh_sao_luma_used_flag, Some(true));
+                    assert_eq!(slice.controls.sh_sao_chroma_used_flag, Some(true));
+                }
+            }
+        }
         for (slice, offset) in slices.iter().zip(offsets) {
             assert_eq!(
                 slice.controls.sh_entry_point_offset_minus1,
@@ -393,6 +439,60 @@ fn slices_keep_their_reference_scales_and_cabac_origins() {
 }
 
 #[test]
+fn resampling_never_clips_a_filter_at_an_open_slice_boundary() {
+    // VTM 24.0 decodes these same VCLs with the PPS crossing flags set
+    // and DPH removed. The modified reference changes POC 1, and the
+    // next three slices need access to each other's deblocked samples.
+    for (stream, switches, poc1) in [
+        (
+            RPR_FILTERED_STRIPS,
+            &[(88, 0x08)][..],
+            "fa2b459dea0272e72ca668121537889ed98860c66b99655c4367740f6fd426d8",
+        ),
+        (
+            RPR_FILTERED_COLUMNS,
+            &[(84, 0x20), (85, 0x04)],
+            "14550888f1543ee090a8c04aa8b26510d9771658a03b1b714e4b50efa00f038c",
+        ),
+    ] {
+        let mut changed = stream.to_vec();
+        for &(byte, mask) in switches {
+            changed[byte] |= mask;
+        }
+        let frames = without_suffix_sei_from(&changed, 0);
+        let grid = frames[2].config().picture().grid.as_ref().unwrap();
+        assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(true));
+        assert_ne!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
+        let rejects = |e| {
+            matches!(
+                e,
+                DecodeError::Unsupported("multi-slice coding-unit traversal")
+            )
+        };
+        let mut support = DecodeSupport::default();
+        let mut order = VvcOutputOrder::default();
+        for (i, au) in frames[..3].iter().enumerate() {
+            let result = support.advance(au, &order.observe(au, ()).unwrap());
+            if i == 2 {
+                assert!(result.is_err_and(rejects));
+            } else {
+                result.unwrap();
+            }
+        }
+        for mut decoder in [Decoder::default(), Decoder::with_block_maps(256 * 1024)] {
+            decoder.decode(&frames[0]).unwrap().unwrap();
+            let pic = decoder.decode(&frames[1]).unwrap().unwrap();
+            assert_eq!(super::native_sha256(&pic), poc1);
+            assert!(decoder.decode(&frames[2]).is_err_and(rejects));
+            assert!(matches!(
+                decoder.decode(&frames[3]),
+                Err(DecodeError::MissingReference)
+            ));
+        }
+    }
+}
+
+#[test]
 fn a_bad_resampled_slice_cannot_supply_the_next_picture() {
     // VTM rejects each edited byte in BinDecoder::finish.
     for (slice, edit) in [(0, 304), (1, 320)] {
@@ -408,12 +508,28 @@ fn a_bad_resampled_slice_cannot_supply_the_next_picture() {
     }
     let zero = "rbsp_alignment_zero_bit";
     let stop = "rbsp_stop_one_bit";
+    check_termination(
+        RPR_FILTERED_STRIPS,
+        2,
+        1656,
+        "VVC slice 1, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+        "byte_alignment_bit_equal_to_one",
+    );
+    check_termination(
+        RPR_FILTERED_COLUMNS,
+        1,
+        1753,
+        "VVC CABAC subset 0 at slice data RBSP byte 0, local CTU row 1",
+        zero,
+    );
     for (stream, edit, slice, end, field) in [
         (RPR_COLUMNS, 322, 1, 4, zero),
         (RPR_STRIPS, 330, 1, 12, zero),
         (RPR_UNEVEN_COLUMNS, 352, 1, 6, zero),
         (RPR_UNEVEN_COLUMNS, 364, 2, 2, stop),
         (RPR_UNEVEN_STRIPS, 360, 1, 14, stop),
+        (RPR_FILTERED_STRIPS, 1833, 1, 348, zero),
+        (RPR_FILTERED_COLUMNS, 2136, 2, 101, zero),
     ] {
         check_termination(
             stream,

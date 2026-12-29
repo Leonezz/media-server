@@ -496,10 +496,20 @@ fn single_tree_tb32(config: &VvcConfig) -> bool {
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
     let [slice] = au.slices() else { return false };
     let config = au.config();
-    subset_layout(config)
-        && row_tools_supported(config)
-        && inter_row_tools(config)
-        && (multirow_syntax(au, slice) || tiled_transforms(config))
+    if subset_layout(config) {
+        return row_tools_supported(config)
+            && inter_row_tools(config)
+            && (multirow_syntax(au, slice) || tiled_transforms(config));
+    }
+    // §7.3.11.3. SAO can merge with the preceding CTU row even
+    // without WPP. A single tile keeps one arithmetic stream.
+    config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv444
+        && config.picture().tile_count() == 1
+        && supports_region_tools(au, slice.slice_type())
+        && slice.collocated_reference(au.picture_header()).is_none()
+        && !slice_lmcs(au, slice)
+        && !slice_alf(au, slice)
+        && multirow_syntax(au, slice)
 }
 
 // The subset reader owns the entropy and filter syntax. Native prediction
@@ -833,6 +843,16 @@ fn check_inter_traversal<S>(
     Ok(())
 }
 
+fn supports_region_tools<S>(au: &CodedPicture<'_, S>, kind: crate::access::VvcSliceType) -> bool {
+    let config = au.config();
+    single_tree_tb32(config)
+        && walker_sequence(config).is_ok()
+        && native_row_tools(config)
+        && supports_local_filters(au)
+        && (kind == crate::access::VvcSliceType::I
+            || (native_inter_tools(au) && bdof_and_dmvr_disabled(au)))
+}
+
 // §§6.5.1, 7.3.11.1 and 9.3.2.1. Each slice owns a complete tile
 // in tile order, or a full-width strip in a single tile. Even adjacent
 // rows of the same tile restart their contexts at a slice boundary.
@@ -845,15 +865,13 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
     let slices = au.slices();
     let count = config.picture().tile_count() as usize;
     let kind = slices[0].slice_type();
+    // §§8.8.3–4. Independent walkers deblock before applying SAO
+    // with all neighbours outside the slice excluded.
+    let closed = deblocking::independent(au);
     if !matches!(
         config.sequence().prefix.sps_chroma_format_idc,
         VvcChromaFormat::Yuv420 | VvcChromaFormat::Yuv444
-    ) || !single_tree_tb32(config)
-        || walker_sequence(config).is_err()
-        || !native_row_tools(config)
-        || !supports_local_filters(au)
-        || (kind != crate::access::VvcSliceType::I
-            && (!native_inter_tools(au) || !bdof_and_dmvr_disabled(au)))
+    ) || !supports_region_tools(au, kind)
         || (count != 1 && count != slices.len())
         || grid.rectangular_slices().len() != slices.len()
         || batch.references.len() != slices.len()
@@ -872,9 +890,8 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
             || rect.height_in_tiles != 1
             || slice.slice_type() != kind
             || slice_lmcs(au, slice)
-            || slice_sao(au, slice)
             || slice_alf(au, slice)
-            || deblocking::effective(au, slice).is_some()
+            || (!closed && (slice_sao(au, slice) || deblocking::effective(au, slice).is_some()))
             || slice.collocated_reference(au.picture_header()).is_some()
             || !local_references(slice, refs, batch.poc, true)
         {
