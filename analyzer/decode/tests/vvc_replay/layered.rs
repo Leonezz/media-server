@@ -1114,6 +1114,22 @@ fn mixed_prof_replay_keeps_both_sources_in_coded_grid_order() {
     }
 }
 
+fn prof_vector(
+    id: FrameId,
+    poc: i32,
+    slot: u8,
+    dx_16: i32,
+    dy_16: i32,
+) -> Option<SpatialTranslation> {
+    Some(SpatialTranslation {
+        source: ReferenceSource::Coded(id),
+        poc,
+        slot,
+        dx_16,
+        dy_16,
+    })
+}
+
 #[test]
 fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
     use gpm::SpatialProf;
@@ -1123,17 +1139,8 @@ fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
             &case.upper(false),
             hash,
             |i, [base, middle], previous, units| {
-                let mv = |id, poc, slot, dx_16, dy_16| {
-                    Some(SpatialTranslation {
-                        source: ReferenceSource::Coded(id),
-                        poc,
-                        slot,
-                        dx_16,
-                        dy_16,
-                    })
-                };
                 if let Some(id) = previous {
-                    let prior = mv(id, (i / 3) as i32 - 1, 0, 0, 0);
+                    let prior = prof_vector(id, (i / 3) as i32 - 1, 0, 0, 0);
                     assert_eq!(
                         units.at(0, 0).unwrap().motion,
                         SpatialMotion::Translational([prior; 2])
@@ -1141,14 +1148,43 @@ fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
                     return;
                 }
                 for (pos, dx, dy) in [(0, 2, 2), (28, -26, 30)] {
-                    let native = mv(middle, 0, 1, dx, dy);
-                    let scaled = mv(base, 0, 0, 0, 0);
-                    let pair = if case == SpatialProf::L0 {
-                        [native, scaled]
-                    } else {
-                        [scaled, native]
-                    };
-                    assert_eq!(units.subblock_at(pos, pos).unwrap().vectors, pair);
+                    let native = prof_vector(middle, 0, 1, dx, dy);
+                    let scaled = prof_vector(base, 0, 0, 0, 0);
+                    assert_eq!(
+                        units.subblock_at(pos, pos).unwrap().vectors,
+                        case.pair(native, scaled)
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn spatial_prof_replays_the_previous_upper_and_current_base_in_list_order() {
+    for (case, [_, hash], _) in gpm::SpatialProf::LOCAL_VTM {
+        replay_weighted_upper(
+            &case.local_upper(false),
+            hash,
+            |i, [base, _], previous, units| {
+                let Some(id) = previous else { return };
+                let poc = (i / 3) as i32;
+                let pair = |dx_16, dy_16| {
+                    case.pair(
+                        prof_vector(id, poc - 1, 0, dx_16, dy_16),
+                        prof_vector(base, poc, 0, 0, 0),
+                    )
+                };
+                if i == 5 {
+                    for (pos, dx, dy) in [(0, 2, 2), (28, -26, 30)] {
+                        assert_eq!(units.subblock_at(pos, pos).unwrap().vectors, pair(dx, dy));
+                    }
+                } else {
+                    assert_eq!(units.at(0, 16).unwrap().motion, SpatialMotion::Geometric);
+                    assert_eq!(
+                        units.at(0, 0).unwrap().motion,
+                        SpatialMotion::Translational(pair(0, 0))
+                    );
                 }
             },
         );

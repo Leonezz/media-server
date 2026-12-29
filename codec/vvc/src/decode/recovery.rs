@@ -642,7 +642,7 @@ impl Recovery {
             };
             let mut sampler = if sample_cus {
                 Some(Sampler::new(
-                    (au, &au.slices()[i]),
+                    (au, &au.slices()[i], &batch.references[i]),
                     &walker,
                     self.active_sources(inter_layer),
                     self.unavailable.as_deref(),

@@ -1127,7 +1127,7 @@ fn mixed_references_supported<S, T>(
     if wraparound_and_prof_disabled(au) {
         return true;
     }
-    // §8.5.5.9. The direct sampler applies PROF independently to
+    // §8.5.5.9. The sampler applies PROF independently to
     // each selected slot. Layered preflight still checks both source
     // PUs and their scaling windows. With TMVP it also validates
     // the native ColPic. Without it no temporal candidate is built.
@@ -1135,15 +1135,16 @@ fn mixed_references_supported<S, T>(
         return false;
     };
     matches!(sampling, Sampling::PerSample(RowSyntax::Walker))
-        && layered::direct_tools(au)
         // §8.5.6.3.3. The backend lifts the integer halo by 14 − BitDepth.
         // The required minimum shift of 2 holds through 12 bits.
         && au.config().sequence().prefix.sample_format
             .is_some_and(|f| f.sps_bitdepth_minus8 <= MAX_PROF_BIT_DEPTH - 8)
-        && refs.lists.iter().flatten().filter(|r| r.active).all(|r| {
-            matches!(r.target, VvcReferenceTarget::InterLayer { .. })
-                && matches!(r.source, VvcReferenceSource::Picture { .. })
-        })
+        && (layered::mixed_spatial_pair(au, refs)
+            || (layered::direct_tools(au)
+                && refs.lists.iter().flatten().filter(|r| r.active).all(|r| {
+                    matches!(r.target, VvcReferenceTarget::InterLayer { .. })
+                        && matches!(r.source, VvcReferenceSource::Picture { .. })
+                })))
 }
 
 fn wraparound_and_prof_disabled<S>(au: &CodedPicture<'_, S>) -> bool {

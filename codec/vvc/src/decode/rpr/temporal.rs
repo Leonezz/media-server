@@ -49,8 +49,14 @@ impl Sampler<'_> {
         }
         let merge = &info.inter.merge_data;
         let subblock = merge.merge_subblock_flag || info.inter.non_merge.inter_affine_flag;
-        let direct = (self.col_slot.is_some() || merge.gpm_flag || subblock)
-            && self.resampled_direct_prediction(walker, info, refs);
+        // With no ColPic both lists keep their original spatial candidates.
+        // The same-layer slot can use PROF. GPM keeps both actual partitions.
+        let direct = if self.mixed_spatial_pair {
+            info.tree == TreeType::SingleTree && (merge.gpm_flag || subblock)
+        } else {
+            (self.col_slot.is_some() || merge.gpm_flag || subblock)
+                && self.resampled_direct_prediction(walker, info, refs)
+        };
         if direct && !merge.gpm_flag && !subblock {
             // §8.3.3. The walker already has both long-term lists and
             // the real ColPic. Sample its final slots, including CIIP.

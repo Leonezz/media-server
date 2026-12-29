@@ -3807,6 +3807,7 @@ fn check_const4_grid(top: &BlockMap) {
 
 fn check_prof_pair(
     upper: impl Fn(bool) -> Vec<u8>,
+    prof_poc: usize,
     expected: [&str; 2],
     changed: [usize; 3],
     explicit: bool,
@@ -3814,7 +3815,7 @@ fn check_prof_pair(
 ) -> Vec<Picture> {
     let [off, on] = [true, false].map(|disabled| {
         let aus = without_suffix_sei(&upper(disabled));
-        let pu = aus[0].pictures().nth(2).unwrap();
+        let pu = aus[prof_poc].pictures().nth(2).unwrap();
         assert_eq!(pu.picture_header().ph_prof_disabled_flag, Some(disabled));
         assert_eq!(pu.picture_header().ph_temporal_mvp_enabled_flag, tmvp);
         assert_eq!(pu.config().picture().pps_weighted_bipred_flag, explicit);
@@ -3865,6 +3866,7 @@ fn mixed_affine_prof_refines_only_native_luma_before_weighting() {
     for (case, expected, changed) in MixedProf::VTM {
         let on = check_prof_pair(
             |disabled| case.upper(disabled),
+            0,
             expected,
             [changed, 0, 0],
             case != MixedProf::DefaultL1,
@@ -3886,34 +3888,61 @@ fn spatial_prof_preserves_both_slots_and_feeds_the_next_upper_picture() {
         let l0 = case == SpatialProf::L0;
         let pictures = check_prof_pair(
             |disabled| case.upper(disabled),
+            0,
             expected,
             changed,
             true,
             l0.then_some(false),
         );
-        let first = pictures[0].block_map().unwrap();
-        let mv = direct_vector(0);
-        for y in (0..32).step_by(4) {
-            for x in (0..32).step_by(4) {
-                let native = Some(Translation {
-                    ref_idx: 1,
-                    ..mv(2 - y, 2 + x).unwrap()
-                });
-                let scaled = mv(0, 0);
-                let pair = if l0 {
-                    [native, scaled]
-                } else {
-                    [scaled, native]
-                };
-                assert_eq!(first.subblock_at(x as u32, y as u32), Some(pair));
-            }
-        }
+        check_spatial_prof_grid(pictures[0].block_map().unwrap(), case, 1, 0);
         for (previous, picture) in pictures[1..].iter().enumerate() {
             assert_eq!(
                 picture.block_map().unwrap().at(0, 0).unwrap().motion,
                 InterMotion::Translational([direct_vector(previous)(0, 0); 2])
             );
         }
+    }
+}
+
+fn check_spatial_prof_grid(
+    map: &BlockMap,
+    case: gpm::SpatialProf,
+    native_slot: u8,
+    scaled_poc: usize,
+) {
+    let scaled = direct_vector(scaled_poc)(0, 0);
+    for y in (0..32).step_by(4) {
+        for x in (0..32).step_by(4) {
+            let native = Some(Translation {
+                ref_idx: native_slot,
+                ..direct_vector(0)(2 - y, 2 + x).unwrap()
+            });
+            assert_eq!(
+                map.subblock_at(x as u32, y as u32),
+                Some(case.pair(native, scaled))
+            );
+        }
+    }
+}
+
+#[test]
+fn spatial_prof_uses_the_previous_upper_and_the_current_scaled_base() {
+    for (case, expected, changed) in gpm::SpatialProf::LOCAL_VTM {
+        let pictures = check_prof_pair(
+            |disabled| case.local_upper(disabled),
+            1,
+            expected,
+            changed,
+            true,
+            Some(false),
+        );
+        check_spatial_prof_grid(pictures[1].block_map().unwrap(), case, 0, 1);
+        let last = pictures[2].block_map().unwrap();
+        assert_eq!(last.at(0, 16).unwrap().motion, InterMotion::Geometric);
+        assert_eq!(
+            last.at(0, 0).unwrap().motion,
+            InterMotion::Translational(case.pair(direct_vector(1)(0, 0), direct_vector(2)(0, 0)))
+        );
     }
 }
 
@@ -3998,14 +4027,32 @@ fn spatial_prof_rejects_smvd_and_shifted_references_without_partial_output() {
 }
 
 #[test]
-fn spatial_prof_does_not_admit_a_local_slot_beside_a_scaled_ilrp() {
-    let mut data = gpm::SpatialProf::L0.upper(false);
-    // Keep L1 STRP −1. Change only L0 to the scaled base at POC 1 and 2.
-    for start in [885, 1176] {
-        data[start..start + 5].copy_from_slice(&[0x25, 0xa6, 0x6c, 0x0d, 0xe0]);
-    }
+fn spatial_prof_rejects_a_substituted_base_or_a_temporal_candidate() {
+    let mut data = gpm::SpatialProf::L1.local_upper(false);
+    let good = without_suffix_sei(&data);
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut support = LayeredDecodeSupport::default();
+    let first = order.observe_au(&good[0], &[0, 1, 2]).unwrap();
+    support.advance(&good[0], &first).unwrap();
+    let mut wrong = order.observe_au(&good[1], &[3, 4, 5]).unwrap();
+    // Same POC, but id 4 belongs to the middle layer.
+    wrong[2].batch.references[0].lists[0][0].source = VvcReferenceSource::Picture { id: 4, poc: 1 };
+    assert!(matches!(
+        failure(support.advance(&good[1], &wrong), Some(2)),
+        DecodeError::MissingReference
+    ));
+
+    // Enable TMVP with the real native L1[0] ColPic at POC 1.
+    data[884] |= 0x04;
+    data[887..901].copy_from_slice(&[
+        0x37, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xee, 0x40, 0xfb, 0x03, 0x2a, 0x03, 0x91, 0xbc,
+    ]);
     let bad = without_suffix_sei(&data);
-    let good = without_suffix_sei(&gpm::SpatialProf::L0.upper(false));
+    let upper = bad[1].pictures().nth(2).unwrap();
+    assert_eq!(
+        upper.slices()[0].collocated_reference(upper.picture_header()),
+        Some((1, 0))
+    );
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     decoder.decode(&bad[0]).unwrap();
     assert!(matches!(

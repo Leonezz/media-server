@@ -249,6 +249,39 @@ pub(super) fn direct_tools<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
         && !seq.sps_smvd_enabled_flag
 }
 
+// §§8.3.2 and 8.5.5.9. A native STRP and a resampled ILRP can use
+// the spatial candidates of both lists. Layered preflight checks the
+// RPL slots, the earlier PU and its scaling window in reference_source.
+pub(super) fn mixed_spatial_pair<S, T>(
+    picture: &crate::access::CodedPicture<'_, S>,
+    refs: &crate::output::VvcSliceReferences<T>,
+) -> bool {
+    let [[a], [b]] = refs.lists.each_ref().map(Vec::as_slice) else {
+        return false;
+    };
+    let (local, direct) = if matches!(a.target, VvcReferenceTarget::ShortTerm(_)) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let (VvcReferenceTarget::ShortTerm(past), VvcReferenceTarget::InterLayer { poc, .. }) =
+        (local.target, direct.target)
+    else {
+        return false;
+    };
+    past < poc
+        && [local, direct]
+            .iter()
+            .all(|r| r.active && matches!(r.source, VvcReferenceSource::Picture { .. }))
+        && local.scale.is_some_and(|s| !s.constraints_active)
+        && direct
+            .scale
+            .is_some_and(|s| s.constraints_active && s.translation.is_none())
+        && refs.collocated.is_none()
+        && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
+        && direct_tools(picture)
+}
+
 // §§8.3.2–3. Both lists may repeat an earlier PU or select different
 // ones at the same POC. Coalesce the borrowed surfaces by PU only.
 // The original lists retain their order, multiplicity and active slots.

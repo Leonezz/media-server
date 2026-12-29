@@ -391,6 +391,63 @@ impl SpatialProf {
         ),
     ];
 
+    // VTM 24.0, same hash and difference convention as VTM above.
+    // The indicated list is now the native STRP at POC 1 and POC 2.
+    pub const LOCAL_VTM: [(Self, [&str; 2], [usize; 3]); 2] = [
+        (
+            Self::L0,
+            [
+                "01741498589c7f9355bf6a0fb57ba99e89d1a779f595d9d8b3ca3a7c6441f928",
+                "354b53813fe00db1c18a154821fe9fdf0791ec428bc1bc9fa63aff085c729b14",
+            ],
+            [0, 422, 247],
+        ),
+        (
+            Self::L1,
+            [
+                "988f7b18cbbf3aaa48e41aa21b23c4cd24cb0407b78cfc7bd20a3905d2eb63ed",
+                "b8a74fb6acc9018797a5671fda40e45abe30150fbede7a5a4501054aff882049",
+            ],
+            [0, 478, 352],
+        ),
+    ];
+
+    pub fn pair<T>(self, native: T, scaled: T) -> [T; 2] {
+        match self {
+            Self::L0 => [native, scaled],
+            Self::L1 => [scaled, native],
+        }
+    }
+
+    // POC 1 is a weighted B slice recoded with BinEncoder_Std at QP 45.
+    // One entry per list. The six-parameter AMVP uses the STRP at −1
+    // and the scaled base ILRP. POC 2 keeps the original GPM payload.
+    pub fn local_upper(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = Self::L0.upper(false);
+        let ([ph, a, b], cabac): ([u8; 3], &[u8]) = match self {
+            Self::L0 => (
+                [0xd1, 0x24, 0xd6],
+                &[0xf5, 0x4e, 0x63, 0x56, 0xed, 0xdd, 0xd6, 0x45, 0xd6],
+            ),
+            Self::L1 => (
+                [0xd0, 0x25, 0xa6],
+                &[
+                    0xf5, 0x51, 0xfb, 0xb0, 0x1d, 0x29, 0x16, 0xed, 0xf9, 0x9e, 0x40,
+                ],
+            ),
+        };
+        data[1176..1181].copy_from_slice(&[a, b, 0x6c, 0x0d, 0xe0]);
+        let header = [
+            ph, a, b, 0x6f, 0x61, 0x24, 0x06, 0x66, 0x05, 0xdc, 0x81, 0xf6, 0x06, 0x54, 0x07, 0x23,
+            0x78,
+        ];
+        data.splice(884..901, header.into_iter().chain(cabac.iter().copied()));
+        if disable_prof {
+            data[885] |= 0x80;
+        }
+        data
+    }
+
     pub fn upper(self, disable_prof: bool) -> Vec<u8> {
         let mut data = prof_amvp_without_tmvp();
         match self {
