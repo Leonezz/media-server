@@ -2290,40 +2290,89 @@ fn mbaff_field_probes_follow_alternating_display_lines() {
     }
 }
 
-// Same TFF sequence as the Annex B check below. FFmpeg 9.1 with
-// -r 50 -i paff-forget-top-tff.264 -vcodec copy -movflags +faststart
+// FFmpeg 9.1 -r 50 -i input.264 -vcodec copy -movflags +faststart
 // stores one field per physical MP4 sample.
 #[test]
-fn paff_released_fields_share_a_single_display_per_pair_of_samples() {
-    let bytes = include_bytes!("paff-forget-top.mp4");
-    let session =
-        analyzer_inputs::Inputs::from_bytes("fields.mp4", Bytes::from_static(bytes), None).unwrap();
-    let video: Vec<_> = session
-        .frames
-        .iter()
-        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
-        .map(|f| f.id)
-        .collect();
-    assert_eq!(video.len(), 6);
-    let graph = session.presentation();
-    assert_eq!(graph.displays().len(), 3);
-    let playback = analyzer_decode::playback();
-    let mut cursor = playback.video();
-    for (pair, ids) in video.as_chunks::<2>().0.iter().enumerate().rev() {
-        let event = graph.displays_for_record(ids[0]).next().unwrap();
-        assert_eq!(event.id.0 as usize, pair);
-        assert_eq!(graph.has_display(ids[1]), Some(false));
-        assert_eq!(session.action_spans(event.trigger).count(), 2);
-        let frame = ready(cursor.decode_frame(&session, ids[0]));
-        assert_eq!(
-            frame.component_at(Component::Y, 5, 0),
-            Some(if pair == 2 { 180 } else { 40 })
-        );
-        assert_eq!(frame.component_at(Component::Y, 5, 1), Some(180));
-        if pair == 2 {
-            let refs = session.picture_references(ids[0]).unwrap();
-            assert!(refs.slices.iter().all(|s| s.lists[0][0] == Some(video[0])));
+fn paff_marking_preserves_a_single_display_per_pair_of_samples() {
+    for (bytes, luma, reference) in [
+        (
+            include_bytes!("paff-forget-top.mp4").as_slice(),
+            [[40, 180], [40, 180], [180, 180]],
+            0,
+        ),
+        (
+            include_bytes!("paff-reset-tff.mp4").as_slice(),
+            [[40, 180], [40, 40], [40, 40]],
+            2,
+        ),
+    ] {
+        let session =
+            analyzer_inputs::Inputs::from_bytes("fields.mp4", Bytes::from_static(bytes), None)
+                .unwrap();
+        let video: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(video.len(), 6);
+        let graph = session.presentation();
+        assert_eq!(graph.displays().len(), 3);
+        let playback = analyzer_decode::playback();
+        let mut cursor = playback.video();
+        for (pair, ids) in video.as_chunks::<2>().0.iter().enumerate().rev() {
+            let event = graph.displays_for_record(ids[0]).next().unwrap();
+            assert_eq!(event.id.0 as usize, pair);
+            assert_eq!(graph.has_display(ids[1]), Some(false));
+            assert_eq!(session.action_spans(event.trigger).count(), 2);
+            let frame = ready(cursor.decode_frame(&session, ids[0]));
+            assert_eq!(frame.component_at(Component::Y, 5, 0), Some(luma[pair][0]));
+            assert_eq!(frame.component_at(Component::Y, 5, 1), Some(luma[pair][1]));
+            if pair == 2 {
+                let refs = session.picture_references(ids[0]).unwrap();
+                assert!(
+                    refs.slices
+                        .iter()
+                        .all(|s| s.lists[0][0] == Some(video[reference]))
+                );
+            }
         }
+    }
+}
+
+#[test]
+fn paff_reset_keeps_the_first_fields_coded_number_and_prediction_poc() {
+    use analyzer_core::{DpbSlot, PictureDetails, model::SampleRows};
+    for data in [
+        include_bytes!("../../../codec/h264/tests/fixtures/paff-reset-tff.264"),
+        include_bytes!("../../../codec/h264/tests/fixtures/paff-reset-bff.264"),
+    ] {
+        let (session, [a, b, c]) = stream(data);
+        let middle = session.picture_references(b).unwrap();
+        assert_eq!(
+            middle.details,
+            PictureDetails::FrameNumber {
+                frame_num: 1,
+                prediction_poc: 2
+            }
+        );
+        assert_eq!(middle.poc, 0);
+        assert!(middle.dpb.marking.resets_poc());
+        assert!(!middle.dpb.marking.is_random_access_reset());
+        assert_eq!(session.nearest_restart_before(c), Some(a));
+        assert_eq!(middle.dpb.after.len(), 1);
+        assert_eq!(middle.dpb.after[0].frame, b);
+        assert_eq!(
+            middle.dpb.after[0].slot,
+            DpbSlot::NumberedShort(0, SampleRows::Frame)
+        );
+        for (slice, reference, before) in [(&middle.slices[0], a, 2), (&middle.slices[1], b, 1)] {
+            assert_eq!(slice.lists[0][0], Some(reference));
+            assert_eq!(slice.field.as_ref().unwrap().poc, before);
+        }
+        let next = session.picture_references(c).unwrap();
+        assert_eq!(next.poc, 2);
+        assert!(next.slices.iter().all(|slice| slice.lists[0][0] == Some(b)));
     }
 }
 

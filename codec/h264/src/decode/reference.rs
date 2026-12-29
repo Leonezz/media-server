@@ -271,7 +271,7 @@ impl Store {
         self.0.push(Reference {
             id,
             poc: picture.poc,
-            fields: picture.prediction_fields,
+            fields: picture.marked_fields(),
             long_term: false,
             geometry,
             surface: Surface::FirstField(first),

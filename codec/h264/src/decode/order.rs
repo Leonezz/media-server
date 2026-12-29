@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     picture::{Picture, PictureTracker},
-    slice::{Mmco, RefMarking},
+    slice::RefMarking,
     sps::Sps,
 };
 
@@ -83,7 +83,7 @@ impl Output {
         if discard {
             discarded = self.drain();
         } else if matches!(picture.marking.first(), RefMarking::Idr { .. })
-            || matches!(picture.marking.first(),RefMarking::Adaptive(ops) if ops.contains(&Mmco::Reset))
+            || picture.marking.first().has_mmco5()
         {
             ready.extend(self.drain());
         }

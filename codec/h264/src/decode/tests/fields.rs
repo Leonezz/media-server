@@ -308,37 +308,109 @@ fn single_field_eviction_preserves_the_other_field_and_its_samples() {
             [[180, 40], [40, 40], [40, 40]],
         ),
     ] {
-        let units = stream(Bytes::from_static(data));
-        let mut decoder = Decoder::default();
-        let mut ready = Vec::new();
-        for (id, slices) in display_slices(&units).enumerate() {
-            let picture = decoder
-                .decode(id as u32, &slices, Capture::default(), || false)
-                .unwrap();
-            ready.extend(picture.ready);
-            assert_eq!(picture.pixels.planes.len(), 3);
-            for (c, plane) in picture.pixels.planes.iter().enumerate() {
-                let edge = if c == 0 { 16 } else { 8 };
-                assert_eq!(plane.visible_rows().len(), 2 * edge);
-                for (y, row) in plane.visible_rows().enumerate() {
-                    assert_eq!(row.len(), edge);
-                    let value = expected[id][y % 2] + 10 * c as u16;
-                    assert!(
-                        row.iter().all(|&x| x == value),
-                        "pair {id} plane {c} row {y}, expected {value}, got {row:?}"
-                    );
-                }
-            }
-        }
-        ready.extend(decoder.drain());
-        assert_eq!(ready, [0, 1, 2]);
+        check_field_planes(data, expected);
     }
 }
 
+// The first field of pair 1 predicts from pair 0 before resetting the DPB.
+// Its sibling predicts from the new field 0. JM 19.0 and FFmpeg agree on
+// all Y, Cb, Cr samples for both decoding orders.
 #[test]
-fn field_marking_keeps_unsupported_long_term_and_reset_operations_explicit() {
+fn first_field_reset_preserves_prediction_and_restarts_reference_numbering() {
+    check_field_planes(
+        include_bytes!("../../../tests/fixtures/paff-reset-tff.264"),
+        [[40, 180], [40, 40], [40, 40]],
+    );
+    check_field_planes(
+        include_bytes!("../../../tests/fixtures/paff-reset-bff.264"),
+        [[180, 40], [40, 40], [40, 40]],
+    );
+}
+
+#[test]
+fn second_field_reset_starts_a_different_picture_and_invalidates_the_chain() {
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/paff-reset-tff.264"
+    )));
+    let mut pairs = display_slices(&units);
+    let key = pairs.next().unwrap();
+    let valid = pairs.next().unwrap();
+    let mut other = pairs.next().unwrap();
+    // Bottom P-skip, frame_num 1, POC 3, MMCO 5. Despite consecutive
+    // frame_num values being equal this is not a pair (§3.37).
+    other[1].nal = &[0x41, 0xe3, 0x86, 0x4d, 0xa5];
+    let h = other[1].parameters.parse_slice(other[1].nal).unwrap().0;
+    assert!(h.marking.has_mmco5());
+    assert_eq!(h.frame_num, 1);
+    assert_eq!(h.bottom_field_flag, Some(true));
+    let mut decoder = Decoder::default();
+    let decode = |decoder: &mut Decoder, id, slices: &[Slice<'_>]| {
+        decoder.decode(id, slices, Capture::default(), || false)
+    };
+    assert!(decode(&mut decoder, 0, &key).unwrap().ready.is_empty());
+    let mut traced = decoder.clone();
+    let report = traced.inspect(1, &other, 1, Capture::default(), || false);
+    assert!(matches!(report.parsed, Err(DecodeError::MultiplePictures)));
+    assert!(matches!(
+        decode(&mut decoder, 1, &other),
+        Err(DecodeError::MultiplePictures)
+    ));
+    for d in [&mut decoder, &mut traced] {
+        assert!(d.tracker.retained_references().next().is_none());
+        assert!(d.output.drain().is_empty());
+        assert!(decode(d, 1, &valid).is_err());
+        decode(d, 0, &key).unwrap();
+        let reset = decode(d, 1, &valid).unwrap();
+        assert_eq!(reset.ready, [0]);
+        assert_eq!(reset.picture.prediction_fields, [2, 1]);
+        assert_eq!(d.stores[0].by_id(1).unwrap().fields, [0, 1]);
+        // Exercise the temporary surface used between fields, too.
+        let mut partial = Store::default();
+        partial.stage_field(
+            1,
+            &reset.picture,
+            crate::picture::Parity::Top,
+            reset.pixels.geometry,
+            &[],
+            None,
+        );
+        assert_eq!(partial.by_id(1).unwrap().fields, [0, 1]);
+        assert_eq!(d.drain(), [1]);
+    }
+}
+
+fn check_field_planes(data: &'static [u8], expected: [[u16; 2]; 3]) {
+    let units = stream(Bytes::from_static(data));
+    let mut decoder = Decoder::default();
+    let mut ready = Vec::new();
+    for (id, slices) in display_slices(&units).enumerate() {
+        let picture = decoder
+            .decode(id as u32, &slices, Capture::default(), || false)
+            .unwrap();
+        ready.extend(picture.ready);
+        assert_eq!(picture.pixels.planes.len(), 3);
+        for (c, plane) in picture.pixels.planes.iter().enumerate() {
+            let edge = if c == 0 { 16 } else { 8 };
+            assert_eq!(plane.visible_rows().len(), 2 * edge);
+            for (y, row) in plane.visible_rows().enumerate() {
+                assert_eq!(row.len(), edge);
+                let value = expected[id][y % 2] + 10 * c as u16;
+                assert!(
+                    row.iter().all(|&x| x == value),
+                    "pair {id} plane {c} row {y}, expected {value}, got {row:?}"
+                );
+            }
+        }
+    }
+    ready.extend(decoder.drain());
+    assert_eq!(ready, [0, 1, 2]);
+}
+
+#[test]
+fn field_marking_keeps_unsupported_long_term_operations_explicit() {
     use crate::slice::{Mmco::*, RefMarking::*};
     for supported in [
+        Adaptive(vec![Reset]),
         Adaptive(vec![ForgetShort(3), ForgetShort(4)]),
         Adaptive(vec![ForgetShort(1)]),
     ] {
@@ -346,7 +418,6 @@ fn field_marking_keeps_unsupported_long_term_and_reset_operations_explicit() {
     }
     for unsupported in [
         Idr { long_term: true },
-        Adaptive(vec![Reset]),
         Adaptive(vec![MarkLong(0)]),
         Adaptive(vec![ForgetShort(2), ForgetLong(0)]),
     ] {

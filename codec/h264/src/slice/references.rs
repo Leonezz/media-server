@@ -40,12 +40,18 @@ pub enum RefMarking {
 }
 
 impl RefMarking {
+    pub(crate) fn has_mmco5(&self) -> bool {
+        matches!(self, Self::Adaptive(ops) if ops.contains(&Mmco::Reset))
+    }
+
     /// Field MMCO uses parity-relative PicNum, including when only one
     /// field of an older pair is released (§8.2.5.4.1).
     pub(crate) fn supported_field_marking(&self) -> bool {
         match self {
             Self::Idr { long_term } => !long_term,
-            Self::Adaptive(ops) => ops.iter().all(|op| matches!(op, Mmco::ForgetShort(_))),
+            Self::Adaptive(ops) => ops
+                .iter()
+                .all(|op| matches!(op, Mmco::ForgetShort(_) | Mmco::Reset)),
             Self::Sliding | Self::None => true,
         }
     }
