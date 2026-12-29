@@ -1,3 +1,5 @@
+#[path = "visual/access.rs"]
+mod access;
 #[cfg(feature = "decode")]
 #[path = "visual/b_frames.rs"]
 mod b_frames;
@@ -38,6 +40,8 @@ const SEQUENCE: &[u8] = b"\0\0\x01\xb0\xf1";
 const VISUAL: &[u8] = b"\0\0\x01\xb5\xa9\x13";
 const OBJECT: &[u8] = b"\0\0\x01\0";
 const VOL: &[u8] = b"\0\0\x01\x20\x08\xd4\x8d\x08\0\x65\x05\x04\x0c\x14\x18\x3f";
+// The same rectangular layer as VOL, without its version and priority.
+const INHERITED: &[u8] = b"\0\0\x01\x20\x08\x84\x40\x03\x28\x28\x20\x60\xa0\xc1";
 const GOV: &[u8] = b"\0\0\x01\xb3\0\x10\x07";
 const I: &[u8] = b"\0\0\x01\xb6\x10\xc1\x5b\x08";
 const P: &[u8] = b"\0\0\x01\xb6\x53\xe0\xa4\x29";
@@ -794,8 +798,6 @@ fn an_exhausted_tree_does_not_change_layer_activation_or_skip_validation() {
 
 #[test]
 fn absent_layer_identifier_inherits_the_visual_object_across_packets() {
-    // The same rectangular layer as VOL, without its version and priority.
-    const INHERITED: &[u8] = b"\0\0\x01\x20\x08\x84\x40\x03\x28\x28\x20\x60\xa0\xc1";
     let empty = Context::default();
     let ctx = check(&[VISUAL, OBJECT].concat(), empty).0.context();
     let (cfg, tree) = check(INHERITED, ctx);

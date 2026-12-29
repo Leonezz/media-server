@@ -1,6 +1,7 @@
 //! MPEG-4 Visual (Part 2) inspection and optional picture reconstruction.
 //! A container supplies the exact configuration or sample boundary. The
 //! input context is a value and never commits a partial layer on error.
+pub mod access;
 pub mod block;
 pub mod codes;
 #[cfg(feature = "decode")]
@@ -170,6 +171,11 @@ impl Context {
     pub fn resolution(self) -> Result<Resolution, DeferredReason> {
         self.layout.map(|l| l.resolution)
     }
+    fn version_of(object: Option<&VisualObject>) -> codes::Version {
+        object
+            .and_then(|o| o.identifier)
+            .map_or(codes::Version::One, |id| id.visual_object_verid)
+    }
     fn studio_sequence(self) -> bool {
         self.profile.is_some_and(ProfileLevel::studio)
     }
@@ -191,11 +197,7 @@ impl Context {
             }
             Header::SequenceEnd | Header::SessionError => *self = Self::default(),
             Header::VisualObject(object) => {
-                self.object_version = object
-                    .available()
-                    .ok()
-                    .and_then(|o| o.identifier)
-                    .map_or(codes::Version::One, |id| id.visual_object_verid);
+                self.object_version = Self::version_of(object.available().ok());
                 self.reset_layer();
             }
             Header::VideoObject => self.reset_layer(),
@@ -350,6 +352,9 @@ impl Unit {
 pub struct Headers {
     #[wire(skip)]
     units: Vec<Unit>,
+    // A sample plan must not reinterpret a VOP read with another VOL.
+    #[wire(skip)]
+    initial: Context,
     #[wire(skip)]
     context: Context,
 }
@@ -371,6 +376,7 @@ impl WireInspectWith<Context> for Headers {
     type Error = VideoError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, mut ctx: Context) -> VideoResult<Self> {
+        let initial = ctx;
         let units = start::units(c, Self::F.leading_zero, Self::F.unit, |c, offset, _| {
             let unit = Unit::read(c, offset, ctx)?;
             ctx.apply(&unit);
@@ -378,6 +384,7 @@ impl WireInspectWith<Context> for Headers {
         })?;
         Ok(Self {
             units,
+            initial,
             context: ctx,
         })
     }

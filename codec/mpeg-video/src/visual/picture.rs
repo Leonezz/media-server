@@ -15,7 +15,7 @@ use super::{
 use crate::{
     VideoError, VideoResult,
     error::{invalid, unsupported},
-    raster::RowAlignment,
+    raster::{FrameLayout, RowAlignment, Sampling},
     start,
 };
 use bytes::Buf;
@@ -98,6 +98,16 @@ impl Combined {
             },
             rect,
         ))
+    }
+
+    // Framing and decoding enforce the same storage budget. Raw
+    // macroblock inspection only needs the syntax-level dimensions.
+    pub(super) fn frame_layout(self) -> VideoResult<FrameLayout> {
+        FrameLayout::try_new(
+            self.dimensions(),
+            RowAlignment::Macroblock,
+            Sampling::Yuv420,
+        )
     }
 
     pub fn dimensions(self) -> (u16, u16) {

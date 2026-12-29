@@ -17,7 +17,7 @@ use super::{
 use crate::{
     VideoError, VideoResult,
     error::unsupported,
-    raster::{Address, FrameLayout, Image, MacroblockMut, Rounding, RowAlignment, Sampling, Scan},
+    raster::{Address, FrameLayout, Image, MacroblockMut, Rounding, Scan},
 };
 use bidirectional::Bidirectional;
 use bytes::Buf;
@@ -55,11 +55,7 @@ impl TryFrom<&Layer> for Decoder {
 
     fn try_from(layer: &Layer) -> VideoResult<Self> {
         let (context, rect) = Combined::prepare(layer)?;
-        let layout = FrameLayout::try_new(
-            context.dimensions(),
-            RowAlignment::Macroblock,
-            Sampling::Yuv420,
-        )?;
+        let layout = context.frame_layout()?;
         Ok(Self {
             context,
             layout,
