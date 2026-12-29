@@ -2162,7 +2162,7 @@ impl Av2Index {
         Self {
             selector: options
                 .av2_operating_point()
-                .map(|p| Av2PointCursor::new(Av2OperatingPointAssembler::new(p))),
+                .map(|p| Av2PointCursor::new(Av2OperatingPointAssembler::new(p), None)),
             assembler: match end {
                 Av2End::Recording => Av2TemporalAssembler::for_random_access(),
                 Av2End::Bitstream => Av2TemporalAssembler::default(),

@@ -6,7 +6,7 @@ use super::{
     Av2TemporalAssembler, Av2TemporalUnit, FrameSyntax, Range, SnapshotVec, SubUnit, SubUnitId,
     av2_kind,
 };
-use crate::{AnalyzerError, AnalyzerResult};
+use crate::{AnalyzerError, AnalyzerResult, FrameId};
 use codec_av2::assembly::{Av2DecodeStep, Av2OperatingPointSelection};
 use yams_diagnostics::ResultExt;
 
@@ -144,18 +144,27 @@ impl Av2PointView {
         {
             return None;
         }
-        // Even a closed key can inherit an OPS or other parameter. Both
-        // the original and extracted streams must be restartable here.
+        // AV2-ISOBMFF §3.3.5. A cold decoder can reinstall this exact
+        // sample description, never an earlier in-band parameter or
+        // another track's declaration. File offsets cannot establish
+        // the order of a moov after mdat, so compare physical unit IDs.
+        let external = |id: SubUnitId| {
+            cursor.declaration.is_some_and(|declaration| {
+                units
+                    .get(id.0 as usize)
+                    .is_some_and(|u| u.frame_id == declaration)
+            })
+        };
         if original.decode_step() == Av2DecodeStep::Restart
-            && (set.external || source.0 >= first.0)
+            && (source >= first || set.external && external(source))
             && selection
                 .unit
                 .as_ref()
                 .is_some_and(|tu| tu.decode_step() == Av2DecodeStep::Restart)
-            // A moov may follow the mdat. Physical file offsets do not
-            // define decode order, but index entries are appended in order.
-            && assembler.parameter_offsets().chain(cursor.selector.parameter_offsets())
-                .all(|p| origin(p).is_some_and(|id| id.0 >= first.0))
+            && assembler
+                .parameter_offsets()
+                .chain(cursor.selector.parameter_offsets())
+                .all(|p| origin(p).is_some_and(|id| id >= first || external(id)))
         {
             cursor.restart = Some(first);
         }
@@ -197,13 +206,18 @@ impl Av2PointView {
 /// sample description can use the same OPS numbers with different meanings.
 pub(in crate::ingest) struct Av2PointCursor {
     pub(in crate::ingest) selector: Av2OperatingPointAssembler,
+    declaration: Option<FrameId>,
     restart: Option<SubUnitId>,
 }
 
 impl Av2PointCursor {
-    pub(in crate::ingest) fn new(selector: Av2OperatingPointAssembler) -> Box<Self> {
+    pub(in crate::ingest) fn new(
+        selector: Av2OperatingPointAssembler,
+        declaration: Option<FrameId>,
+    ) -> Box<Self> {
         Box::new(Self {
             selector,
+            declaration,
             restart: None,
         })
     }

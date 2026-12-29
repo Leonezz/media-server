@@ -286,6 +286,72 @@ pub(super) fn missing_global_point() -> Vec<u8> {
     [&DUAL[2..11], &DUAL[27..180]].concat()
 }
 
+#[test]
+fn sync_points_restart_with_the_current_external_bank_but_not_an_inherited_in_band_set() {
+    let keys = [&DUAL[58..102], &DUAL[135..180]].concat();
+    let local_without_ops = [&TIP[2..8], &TIP[17..86]].concat();
+    let global_without_ops = missing_global_point();
+    for (point, config, bare, full, without_ops, delta, tip) in [
+        (
+            "0:0:0",
+            av2_entry(Av02, [&[0, 2][..], &TIP[2..42]].concat()),
+            &TIP[42..86],
+            &TIP[2..86],
+            &local_without_ops[..],
+            &TIP[88..113],
+            &TIP[115..],
+        ),
+        (
+            "31:1:0",
+            global_config(),
+            &keys[..],
+            &DUAL[2..180],
+            &global_without_ops,
+            &DUAL[182..233],
+            &DUAL[235..],
+        ),
+    ] {
+        // AV2-ISOBMFF §§3.3.2, 3.3.5. Three closed keys, then two dependent
+        // samples. A repeated OBU has a new physical origin. A set omitted
+        // in au02 can still be needed to reconstruct the requested point.
+        for (entry, keys, anchors, carriers) in [
+            (
+                config,
+                [bare, full, bare],
+                [0, 1, 2, 2, 2],
+                [None, Some(1), None, None, None],
+            ),
+            (
+                av2_entry(Au02, vec![7, 255]),
+                [full, without_ops, full],
+                [0, 0, 2, 2, 2],
+                [Some(0), Some(0), Some(2), Some(2), Some(2)],
+            ),
+        ] {
+            let samples = [keys[0], keys[1], keys[2], delta, tip];
+            let bytes = tail(entry, &samples, |table| {
+                table.stss.as_mut().unwrap().sample_numbers =
+                    (1..=3).map(|n| NonZeroU32::new(n).unwrap()).collect();
+            });
+            for complete in [false, true] {
+                let s = open(&bytes, Some(point), complete).unwrap();
+                let index = assemblies(&s).unwrap();
+                let ids = sample_ids(&s);
+                assert_eq!(ids.len(), samples.len());
+                let first = |n: usize| s.frame(ids[n]).unwrap().sub_units[0];
+                for (i, (anchor, carrier)) in anchors.into_iter().zip(carriers).enumerate() {
+                    let binding = index.av2_point_binding(first(i)).unwrap();
+                    let owner = carrier
+                        .map(|n: usize| ids[n])
+                        .unwrap_or_else(|| s.mp4_av2_declaration(ids[i]).unwrap());
+                    assert_eq!(s.sub_unit(binding.source).unwrap().frame_id, owner);
+                    assert_eq!(binding.replay_start, first(anchor), "{point} {i}");
+                }
+            }
+        }
+    }
+}
+
 fn switched(first: SampleEntry, key: &[u8], middle: &[u8]) -> Bytes {
     layered_bytes(first, &[key, middle, key], &[1, 2, 3], |table| {
         table.stsd.entries.push(av2_entry(Au02, vec![7, 255]));
@@ -316,6 +382,8 @@ fn returning_to_an_entry_rebinds_the_declared_bank_and_restarts_at_the_actual_sa
             let index = assemblies(&s).unwrap();
             let ids = sample_ids(&s);
             assert_eq!(s.presentation().displays().len(), 8);
+            // Reusing the same stsd slot still installs a fresh declaration.
+            assert_ne!(s.mp4_av2_declaration(ids[0]), s.mp4_av2_declaration(ids[2]));
             for (i, id) in ids.into_iter().enumerate() {
                 assert_eq!(s.mp4_description(id).unwrap().index, [1, 2, 1][i]);
                 assert_eq!(index.for_record(id).count(), [3, 2, 3][i]);

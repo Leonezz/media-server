@@ -420,9 +420,7 @@ impl Track {
         let mut decode = || -> Mp4AdapterResult<_> {
             let assembler = if let Some(offset) = initial {
                 let (full, selector) = bind_av2_file_sample(&desc.config, offset as u64, point)?;
-                &mut bound
-                    .insert((Box::new(full), selector.map(Av2PointCursor::new)))
-                    .0
+                &mut bound.insert((Box::new(full), selector)).0
             } else {
                 &mut self.av2.as_mut().expect("bound AV2 description").assembler
             };
@@ -456,7 +454,7 @@ impl Track {
                     .collect();
                 self.av2 = Some(Box::new(State {
                     assembler: *assembler,
-                    selector,
+                    selector: selector.map(|s| Av2PointCursor::new(s, Some(id))),
                     deferred: None,
                     samples: previous.as_ref().map_or(0, |old| old.samples),
                     file_only: false,
