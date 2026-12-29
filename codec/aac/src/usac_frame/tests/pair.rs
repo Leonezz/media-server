@@ -364,3 +364,31 @@ fn stalled_right_tcx_preserves_only_the_completed_left_model() {
         Spectrum::NeedsPreviousWindow
     );
 }
+
+#[test]
+fn pending_right_domain_and_final_fac_have_distinct_synthesis_limits() {
+    let config = UsacConfig::decode_exact(PAIR).unwrap();
+    let context = FrameContext::new(&config);
+    let (unknown, _) = checked(
+        PAIR,
+        &[0x08, 0x06, 0x32, 0x3e, 0x8b, 0x8a, 0xe0, 0x04, 0xea, 0x00],
+    );
+    assert_eq!(unknown.end, FrameEnd::NeedsPreviousWindow);
+    assert!(unknown.fd_priming(context).unwrap().is_empty());
+    for (bytes, tool) in [
+        (&[0x26, 0x40, 0x08][..], UnsupportedTool::Lpd),
+        (MIXED, UnsupportedTool::Lpd),
+        (
+            &[
+                0x88, 0x06, 0x32, 0x02, 0x4f, 0x1b, 0x65, 0x7a, 0xe1, 0x40, 0, 0,
+            ],
+            UnsupportedTool::Fac,
+        ),
+    ] {
+        let (frame, _) = checked(PAIR, bytes);
+        assert_eq!(
+            frame.fd_priming(context),
+            Err(SynthesisLimit::Unsupported { bit: 1, tool })
+        );
+    }
+}

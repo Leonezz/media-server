@@ -11,6 +11,7 @@ mod mps;
 mod pre_roll;
 mod sbr;
 mod spectral;
+mod synthesis;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +23,7 @@ use wire_codec::{
 };
 
 #[cfg(feature = "decode")]
-pub(crate) use self::{extension::PreRoll, fd::BandTable, history::Side};
+pub(crate) use self::{fd::BandTable, history::Side};
 pub use crate::mpeg4_configuration::sbr_header::SbrFrequencies;
 pub use crate::sbr::{
     DifferentialCoding, EnvelopeBalance, EnvelopeGrid, EnvelopeLevel, FrameClass, Harmonics,
@@ -64,6 +65,7 @@ pub use sbr::{
     SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
+pub use synthesis::{SynthesisLimit, UnsupportedTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {
@@ -147,6 +149,9 @@ pub struct UsacFrame {
     /// Complete effective slot layout, including any unread suffix.
     #[wire(skip)]
     layout: Arc<history::FrameLayout>,
+    /// Input slot layout, only when the pre-roll changes the active config.
+    #[wire(skip)]
+    replaced_layout: Option<Arc<history::FrameLayout>>,
     /// Reason the element walk ended.
     #[wire(skip)]
     pub end: FrameEnd,
@@ -263,12 +268,16 @@ impl UsacFrame {
                 break reason;
             }
         };
+        let replaced_layout = context
+            .replaces_config(elements.first())
+            .then(|| context.layout());
         let layout = context.after_first(elements.first()).layout();
         Ok(Self {
             bits,
             usac_independency_flag,
             elements,
             layout,
+            replaced_layout,
             end,
         })
     }

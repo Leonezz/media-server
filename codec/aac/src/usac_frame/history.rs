@@ -186,6 +186,15 @@ impl<'a> FrameContext<'a> {
         self
     }
 
+    pub(super) fn has_complete_history(self) -> bool {
+        self.previous.is_some_and(Reference::complete)
+    }
+
+    pub(super) fn replaces_config(self, first: Option<&FrameElement>) -> bool {
+        matches!(Extension::pre_roll(first), PreRoll::Complete(roll)
+            if roll.replacement_for(self.config).is_some())
+    }
+
     pub(super) fn after_first(self, first: Option<&'a FrameElement>) -> Self {
         match Extension::pre_roll(first) {
             PreRoll::Absent => self,
@@ -194,9 +203,9 @@ impl<'a> FrameContext<'a> {
                 // With an uninterrupted stream and unchanged configuration,
                 // the embedded children prime random access only (§7.18).
                 // They are still parsed on their own cold history.
-                if self.previous.is_some_and(Reference::complete)
+                if self.has_complete_history()
                     && !roll.apply_crossfade
-                    && roll.config.as_ref().is_none_or(|c| &c.value == self.config)
+                    && roll.replacement_for(self.config).is_none()
                 {
                     return self;
                 }
@@ -371,16 +380,32 @@ impl FrameElement {
 }
 
 impl UsacFrame {
+    // The leading pre-roll slot belongs to the input configuration even
+    // when its payload replaces the layout for the rest of this AU.
+    pub(super) fn matches_context(&self, context: FrameContext<'_>) -> bool {
+        let first = self.elements.first();
+        match (&self.replaced_layout, context.replaces_config(first)) {
+            (None, false) => {}
+            (Some(input), true) if input.matches(context.config) => {}
+            _ => return false,
+        }
+        first
+            .zip(context.config.elements().first())
+            .is_some_and(|(entry, slot)| entry.matches_slot(slot))
+            && self.matches_layout(context.after_first(first).config)
+    }
+
     fn compatible_with(&self, config: &UsacConfig) -> bool {
+        match Extension::pre_roll(self.elements.first()) {
+            PreRoll::Fragment => false,
+            PreRoll::Complete(roll) if roll.replacement_for(config).is_some() => false,
+            _ => self.matches_layout(config),
+        }
+    }
+
+    fn matches_layout(&self, config: &UsacConfig) -> bool {
         if !self.layout.matches(config) {
             return false;
-        }
-        match Extension::pre_roll(self.elements.first()) {
-            PreRoll::Fragment => return false,
-            PreRoll::Complete(roll) if roll.config.as_ref().is_some_and(|c| &c.value != config) => {
-                return false;
-            }
-            _ => {}
         }
         // Frame elements are public. Verify the supplied prefix also
         // agrees with the private binding before indexing it.

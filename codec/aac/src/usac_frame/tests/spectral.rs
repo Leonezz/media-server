@@ -481,3 +481,120 @@ fn independent_acelp_carries_the_last_pre_roll_window_through_another_acelp_fram
     let (next, _) = after(ROLL_MONO, &middle, ROLL_NEXT);
     assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
 }
+
+#[test]
+fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
+    let wrong = UsacConfig::decode_exact(MONO).unwrap();
+    for (config, bytes, tool) in [
+        (
+            ROLL_MONO,
+            &[
+                0xc1, 0x21, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
+            ][..],
+            UnsupportedTool::Crossfade,
+        ),
+        (
+            ROLL_MONO,
+            &[0xc0, 0xca, 0x30, 0x11, 0xcc, 0, 0, 0, 0, 0],
+            UnsupportedTool::ConfigurationChange,
+        ),
+        (
+            &[0x19, 8, 0xe6, 8, 0],
+            &[0xc0, 0x35, 0xb0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0],
+            UnsupportedTool::FragmentedPreRoll,
+        ),
+    ] {
+        let (frame, _) = checked(config, bytes);
+        let input = UsacConfig::decode_exact(config).unwrap();
+        assert_eq!(
+            frame.fd_priming(FrameContext::new(&wrong)),
+            Err(SynthesisLimit::Layout)
+        );
+        assert!(
+            matches!(frame.fd_priming(FrameContext::new(&input)),Err(SynthesisLimit::Unsupported {tool: actual, ..}) if actual == tool)
+        );
+    }
+}
+
+#[test]
+fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
+    // Same leading pre-roll slot. The payload contains the 48 kHz
+    // configuration and one complete independent FD child.
+    let bytes = &[
+        0xc1, 0xca, 0x32, 0x11, 0xcc, 0, 0, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
+    ];
+    let old = &[0x21, 0x08, 0xe6, 0, 0][..]; // 44.1 kHz
+    let input = UsacConfig::decode_exact(old).unwrap();
+    let repeated = UsacConfig::decode_exact(ROLL_MONO).unwrap();
+    let (switched, _) = checked(old, bytes);
+    let (unchanged, _) = checked(ROLL_MONO, bytes);
+    assert!(matches!(
+        switched.fd_priming(FrameContext::new(&input)),
+        Err(SynthesisLimit::Unsupported {
+            tool: UnsupportedTool::ConfigurationChange,
+            ..
+        })
+    ));
+    assert_eq!(
+        unchanged
+            .fd_priming(FrameContext::new(&repeated))
+            .unwrap()
+            .len(),
+        1
+    );
+    for (frame, wrong) in [
+        (&switched, &repeated),
+        (&unchanged, &input),
+        (
+            &unchanged,
+            &UsacConfig::decode_exact(&[0x19, 8, 0xe6, 8, 0][..]).unwrap(),
+        ),
+        (
+            &unchanged,
+            &UsacConfig::decode_exact(&[0x1b, 8, 0xe6, 0, 0x55, 0x90][..]).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            frame.fd_priming(FrameContext::new(wrong)),
+            Err(SynthesisLimit::Layout)
+        );
+    }
+}
+
+#[test]
+fn only_contributing_pre_roll_children_restrict_fd_synthesis() {
+    let config = UsacConfig::decode_exact(ROLL_MONO).unwrap();
+    let (first, _) = checked(ROLL_MONO, ROLL_FIRST);
+    let saved = first.fd_history(&config).unwrap();
+    let cold = FrameContext::new(&config);
+    let warm = cold.with_fd_history(&saved);
+    let lpd = &[
+        0x40, 0xe0, 0x20, 0, 0x84, 0x65, 0, 6, 0x63, 0x20, 5, 0xf4, 0x5c,
+    ];
+    let (frame, _) = checked(ROLL_MONO, lpd);
+    assert_eq!(
+        frame.fd_priming(cold),
+        Err(SynthesisLimit::Unsupported {
+            bit: 37,
+            tool: UnsupportedTool::Lpd
+        })
+    );
+    let (frame, _) = after(ROLL_MONO, &first, lpd);
+    assert!(frame.fd_priming(warm).unwrap().is_empty());
+    let (frame, _) = checked(
+        ROLL_MONO,
+        &[
+            0xc1, 0x20, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
+        ],
+    );
+    assert_eq!(
+        frame.fd_priming(cold).unwrap(),
+        pre_roll(&frame).access_units
+    );
+    assert!(frame.fd_priming(warm).unwrap().is_empty());
+    let other = UsacConfig::decode_exact(MONO).unwrap();
+    assert_eq!(
+        frame.fd_priming(FrameContext::new(&other)),
+        Err(SynthesisLimit::Layout)
+    );
+}
