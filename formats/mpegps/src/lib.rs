@@ -7,8 +7,8 @@ pub mod errors;
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireFrame,
-    WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectValues, RefRole, StructSchema, ValueInfo,
+    ValueKey, ValueStatus, ValueTable, WireDecode, WireEncode, WireFrame, WireInspect, WireSchema,
 };
 
 pub use errors::{MpegPsFormatError, MpegPsFormatResult};
@@ -72,20 +72,19 @@ fn checked_record_length(id: u8, raw: u16) -> MpegPsFormatResult<u16> {
     Ok(raw)
 }
 
-/// GB/T 28181 Table A.1 / ISO/IEC 13818-1 `stream_type` identifiers.
+/// ISO/IEC 13818-1 stream types and private assignments including GB/T 28181-2022 Annex C.1.
 pub mod stream_type {
-    pub const MPEG2_VIDEO: u8 = 0x02;
-    pub const MP3_11172: u8 = 0x03;
-    pub const MP3_13818: u8 = 0x04;
-    pub const AAC_ADTS: u8 = 0x0F;
-    pub const MPEG4_VIDEO: u8 = 0x10;
-    pub const H264: u8 = 0x1B;
-    pub const HEVC: u8 = 0x24;
+    pub use mpeg2_formats::stream_type::{
+        AAC_ADTS, AVC as H264, HEVC, MPEG1_AUDIO as MP3_11172, MPEG2_AUDIO as MP3_13818,
+        MPEG2_VIDEO, MPEG4_VIDEO,
+    };
     pub const SVAC_VIDEO: u8 = 0x80;
     pub const AC3: u8 = 0x81;
     pub const G711A: u8 = 0x90;
     pub const G711U: u8 = 0x91;
     pub const G722_1: u8 = 0x92;
+    pub const G723_1: u8 = 0x93;
+    pub const G729: u8 = 0x99;
     pub const SVAC_AUDIO: u8 = 0x9B;
 }
 
@@ -97,27 +96,30 @@ use wire_codec::crc::{crc32_mpeg2, crc32_mpeg2_chunks};
 #[wire_scope(fields, doc = "Packed 48-bit system clock reference bitfields.")]
 #[wire_transient(
     prefix,
+    domain = Fixed,
     doc = "Fixed two-bit 01 prefix identifying MPEG-2 pack headers."
 )]
 #[wire_transient(
     base_32_30,
+    domain = Numeric,
     doc = "Most-significant bits 32..30 of the 90 kHz SCR base."
 )]
-#[wire_transient(marker_1, doc = "Fixed marker bit equal to 1.")]
-#[wire_transient(base_29_15, doc = "Middle bits 29..15 of the 90 kHz SCR base.")]
-#[wire_transient(marker_2, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(marker_1, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(base_29_15, domain = Numeric, doc = "Middle bits 29..15 of the 90 kHz SCR base.")]
+#[wire_transient(marker_2, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
 #[wire_transient(
     base_14_0,
+    domain = Numeric,
     doc = "Least-significant bits 14..0 of the 90 kHz SCR base."
 )]
-#[wire_transient(marker_3, doc = "Fixed marker bit equal to 1.")]
-#[wire_transient(marker_4, doc = "Fixed trailing marker bit equal to 1.")]
+#[wire_transient(marker_3, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(marker_4, domain = Fixed, doc = "Fixed trailing marker bit equal to 1.")]
 pub struct ScrClock {
     /// Thirty-three-bit 90 kHz system clock reference base.
-    #[wire(unit = "90kHz")]
+    #[wire(domain = Numeric, unit = "90kHz")]
     base: u64,
     /// Nine-bit 27 MHz system clock reference extension modulo 300.
-    #[wire(unit = "27MHz_mod_300")]
+    #[wire(domain = Numeric, unit = "27MHz_mod_300")]
     extension: u16,
 }
 
@@ -250,23 +252,26 @@ impl WireEncode for ScrClock {
 /// ISO/IEC 13818-1 MPEG-2 Program Stream Pack Header (`0x000001BA`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "ps_pack_header", spec = media_standards::ISO_13818_1_2019, syntax = "2.5.3.3")]
-#[wire_transient(start_code, doc = "Four-byte pack start code 0x000001BA.")]
-#[wire_transient(rate_bits, doc = "Packed 24-bit program mux rate and marker field.")]
-#[wire_transient(marker_1, doc = "Fixed marker bit equal to 1.")]
-#[wire_transient(marker_2, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(start_code, domain = Fixed, doc = "Four-byte pack start code 0x000001BA.")]
+#[wire_transient(rate_bits, domain = Structure, doc = "Packed 24-bit program mux rate and marker field.")]
+#[wire_transient(marker_1, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(marker_2, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
 #[wire_transient(
     stuffing_flags,
+    domain = Structure,
     doc = "Reserved bits and three-bit pack stuffing length byte."
 )]
-#[wire_transient(reserved, doc = "Five reserved bits set to 1.")]
-#[wire_transient(stuffing_bytes, doc = "Trailing pack stuffing octets.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Five reserved bits set to 1.")]
+#[wire_transient(stuffing_bytes, domain = Reserved, doc = "Trailing pack stuffing octets.")]
 pub struct PsPackHeader {
     /// System clock reference field carried in the pack header.
+    #[wire(domain = Structure)]
     pub scr: ScrClock,
     /// Program multiplexing rate in units of 50 bytes per second (400 bps).
-    #[wire(unit = "400bps")]
+    #[wire(domain = Numeric, unit = "400bps")]
     program_mux_rate: u32,
     /// Number of stuffing bytes following the pack header flags byte.
+    #[wire(domain = Numeric)]
     pack_stuffing_length: u8,
 }
 
@@ -394,17 +399,28 @@ impl WireEncode for PsPackHeader {
     }
 }
 
+wire_codec::value_table! {
+    BufferBoundScale, "mpegps.buffer_bound_scale", media_standards::ISO_13818_1_2019, "2.5.3.6",
+    [
+        (Exact(0), Assigned, "128 bytes", "Each unit of the buffer size bound represents 128 bytes."),
+        (Exact(1), Assigned, "1024 bytes", "Each unit of the buffer size bound represents 1024 bytes."),
+    ]
+}
+
 /// One P-STD stream buffer bound entry inside [`PsSystemHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "ps_stream_bound", spec = media_standards::ISO_13818_1_2019, syntax = "2.5.3.5")]
 #[wire_scope(flags, doc = "Packed P-STD buffer bound scale and size word.")]
-#[wire_transient(marker, doc = "Fixed two-bit 11 marker prefix.")]
+#[wire_transient(marker, domain = Fixed, doc = "Fixed two-bit 11 marker prefix.")]
 pub struct PsStreamBound {
-    /// Elementary stream identifier to which the P-STD buffer bound applies.
+    /// PES stream ID or system-header selector for a group of streams or an extended ID.
+    #[wire(values = mpeg2_formats::SystemStreamId)]
     pub stream_id: u8,
     /// Scale multiplier selector (0 for 128 bytes, 1 for 1024 bytes).
+    #[wire(values = BufferBoundScale)]
     pub buffer_bound_scale: bool,
     /// Thirteen-bit P-STD buffer size bound in scaled units.
+    #[wire(domain = Numeric)]
     pub buffer_size_bound: u16,
 }
 
@@ -412,47 +428,61 @@ pub struct PsStreamBound {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "ps_system_header", spec = media_standards::ISO_13818_1_2019, syntax = "2.5.3.5")]
 #[wire_scope(body, doc = "Bounded system header payload after header_length.")]
-#[wire_transient(start_code, doc = "Four-byte system header start code 0x000001BB.")]
-#[wire_transient(rate_bits, doc = "Packed 24-bit rate bound and marker field.")]
+#[wire_transient(start_code, domain = Fixed, doc = "Four-byte system header start code 0x000001BB.")]
+#[wire_transient(rate_bits, domain = Structure, doc = "Packed 24-bit rate bound and marker field.")]
 #[wire_transient(
     audio_video_flags,
+    domain = Structure,
     doc = "Packed audio bound, fixed, and CSPS flags byte."
 )]
 #[wire_transient(
     video_packet_flags,
-    doc = "Packed lock flags, video bound, and packet rate flag bytes."
+    domain = Structure,
+    doc = "Audio and video lock flags, marker bit and video stream bound."
 )]
-#[wire_transient(marker_1, doc = "Fixed marker bit equal to 1.")]
-#[wire_transient(marker_2, doc = "Fixed marker bit equal to 1.")]
-#[wire_transient(marker_3, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(marker_1, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(marker_2, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(marker_3, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
 #[wire_transient(
     reserved_byte,
-    doc = "Reserved trailing byte in the fixed system header."
+    domain = Structure,
+    doc = "Packet rate restriction flag followed by seven reserved bits."
 )]
 #[wire_transient(
     reserved_bits,
+    domain = Reserved,
     doc = "Reserved seven bits in the packet rate restriction byte."
 )]
 pub struct PsSystemHeader {
     /// Number of bytes in the system header immediately following this field.
+    #[wire(domain = Numeric)]
     pub header_length: u16,
-    /// Upper bound on program_mux_rate across the Program Stream.
+    /// Upper bound on program_mux_rate in units of 50 bytes per second.
+    #[wire(domain = Numeric)]
     pub rate_bound: u32,
     /// Maximum number of active audio streams.
+    #[wire(domain = Numeric)]
     pub audio_bound: u8,
-    /// Flag indicating fixed-bitrate operation.
+    /// Set when the program multiplex rate remains constant throughout the program stream.
+    #[wire(domain = Flag)]
     pub fixed_flag: bool,
-    /// Flag indicating constrained-parameters system stream.
+    /// Set when the stream satisfies the constrained system parameter stream limits.
+    #[wire(domain = Flag)]
     pub csps_flag: bool,
     /// Flag indicating audio clock lock to system clock.
+    #[wire(domain = Flag)]
     pub system_audio_lock_flag: bool,
     /// Flag indicating video clock lock to system clock.
+    #[wire(domain = Flag)]
     pub system_video_lock_flag: bool,
     /// Maximum number of active video streams.
+    #[wire(domain = Numeric)]
     pub video_bound: u8,
-    /// Flag indicating packet rate restriction under constrained parameters.
+    /// With CSPS set, one selects equation 2-27 and zero selects 2-28. Otherwise undefined.
+    #[wire(domain = Flag, constraint = "2.7.9")]
     pub packet_rate_restriction_flag: bool,
     /// List of per-stream P-STD buffer size bound entries.
+    #[wire(domain = Structure)]
     pub stream_bounds: Vec<PsStreamBound>,
 }
 
@@ -616,17 +646,87 @@ impl WireEncode for PsSystemHeader {
     }
 }
 
+// The private values below have a registered meaning only within GB/T 28181.
+// Keep both the profile qualification and the private status in an arbitrary PS.
+struct PsmStreamType;
+
+impl InspectValues for PsmStreamType {
+    const TABLE: &'static ValueTable = {
+        const MPEG: &ValueTable = mpeg2_formats::StreamType::TABLE;
+        const USER: ValueInfo = *MPEG.entries().last().unwrap();
+        const GB: &[wire_codec::SpecRef] =
+            &[media_standards::GB_T_28181_2022.reference(RefRole::ValueTable, Some("Annex C.1"))];
+        const PROHIBITION: &[wire_codec::SpecRef] =
+            &[media_standards::ISO_13818_1_2019.reference(RefRole::Constraint, Some("2.5.4.2"))];
+
+        const fn gb(code: u8, label: &'static str) -> ValueInfo {
+            ValueInfo {
+                key: ValueKey::Exact(code as u64),
+                label,
+                summary: Some(
+                    "GB/T 28181 defines this private stream type for video surveillance. Other profiles can reuse it.",
+                ),
+                refs: GB,
+                ..USER
+            }
+        }
+        const PRIVATE: &[ValueInfo] = &[
+            gb(stream_type::SVAC_VIDEO, "GB/T 28181 SVAC video"),
+            ValueInfo {
+                key: ValueKey::Range(0x81, 0x8f),
+                ..USER
+            },
+            gb(stream_type::G711A, "GB/T 28181 G.711 A-law"),
+            gb(stream_type::G711U, "GB/T 28181 G.711 μ-law"),
+            gb(stream_type::G722_1, "GB/T 28181 G.722.1"),
+            gb(stream_type::G723_1, "GB/T 28181 G.723.1"),
+            ValueInfo {
+                key: ValueKey::Range(0x94, 0x98),
+                ..USER
+            },
+            gb(stream_type::G729, "GB/T 28181 G.729"),
+            ValueInfo {
+                key: ValueKey::Exact(0x9a),
+                ..USER
+            },
+            gb(stream_type::SVAC_AUDIO, "GB/T 28181 SVAC audio"),
+            ValueInfo {
+                key: ValueKey::Range(0x9c, 0xff),
+                ..USER
+            },
+        ];
+        const N: usize = MPEG.entries().len() - 1 + PRIVATE.len();
+        const ROWS: [ValueInfo; N] = {
+            let mut rows = mpeg2_formats::with_private_assignments::<N>(MPEG, PRIVATE);
+            let sections = &mut rows[mpeg2_formats::stream_type::PRIVATE_SECTIONS as usize];
+            assert!(matches!(sections.key, ValueKey::Exact(0x05)));
+            sections.status = ValueStatus::Forbidden;
+            sections.summary = Some(
+                "Program stream maps can only identify PES streams. Private sections are prohibited.",
+            );
+            sections.refs = PROHIBITION;
+            rows
+        };
+        &ValueTable::new("mpegps.stream_type", MPEG.refs, &ROWS)
+    };
+}
+
 /// Elementary stream descriptor entry inside [`ProgramStreamMap`].
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "psm_stream_entry", spec = media_standards::ISO_13818_1_2019, syntax = "2.5.4.1")]
 pub struct PsmStreamEntry {
-    /// Eight-bit ISO/IEC 13818-1 stream type identifying the elementary codec.
+    /// Stream type of a PES-carried element. Private values depend on the enclosing system.
+    #[wire(values = PsmStreamType, constraint = "2.5.4.2",
+        note = "Program stream maps prohibit the private sections code 0x05.")]
     pub stream_type: u8,
     /// Eight-bit elementary stream identifier within the program stream.
+    #[wire(values = mpeg2_formats::PesStreamId)]
     pub elementary_stream_id: u8,
     /// Byte length of the following elementary stream descriptor loop.
+    #[wire(domain = Numeric)]
     pub es_info_length: u16,
     /// Raw elementary stream descriptor bytes.
+    #[wire(domain = Opaque)]
     pub es_info: Bytes,
 }
 
@@ -640,28 +740,42 @@ pub struct PsmStreamEntry {
 )]
 #[wire_transient(
     start_code,
+    domain = Fixed,
     doc = "Four-byte Program Stream Map start code 0x000001BC."
 )]
-#[wire_transient(flags, doc = "Packed current/next, reserved, and version bytes.")]
-#[wire_transient(reserved_1, doc = "Two reserved bits set to 1.")]
-#[wire_transient(reserved_2, doc = "Seven reserved bits set to 1.")]
-#[wire_transient(marker, doc = "Fixed marker bit equal to 1.")]
+#[wire_transient(flags, domain = Structure, doc = "Current/next indicator, extension flag, version, reserved bits and marker.")]
+#[wire_transient(
+    reserved_1,
+    domain = Bitmask,
+    doc = "High bit indicates at most one extended-ID stream when set. Low bit is reserved.",
+    semantics = "2.5.4.2"
+)]
+#[wire_transient(reserved_2, domain = Reserved, doc = "Seven reserved bits set to 1.")]
+#[wire_transient(marker, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
 pub struct ProgramStreamMap {
     /// Number of bytes in the Program Stream Map immediately following this field.
+    #[wire(domain = Numeric)]
     pub map_length: u16,
-    /// Flag indicating whether the map is currently applicable.
+    /// Set for the current map, clear for the next applicable map.
+    #[wire(domain = Flag)]
     pub current_next_indicator: bool,
     /// Five-bit version number incremented on map updates.
+    #[wire(domain = Numeric)]
     pub psm_version: u8,
     /// Byte length of program_stream_info descriptors.
+    #[wire(domain = Numeric)]
     pub program_stream_info_length: u16,
     /// Raw program-level descriptor bytes.
+    #[wire(domain = Opaque)]
     pub program_stream_info: Bytes,
     /// Byte length of the elementary stream map loop.
+    #[wire(domain = Numeric)]
     pub elementary_stream_map_length: u16,
     /// Elementary stream declarations mapped by stream_id and stream_type.
+    #[wire(domain = Structure)]
     pub elementary_streams: Vec<PsmStreamEntry>,
     /// MPEG-2 CRC-32 checksum covering the map bytes preceding this field.
+    #[wire(domain = Bytes)]
     pub crc32: u32,
 }
 
@@ -872,33 +986,45 @@ impl WireEncode for ProgramStreamMap {
 /// Optional PES flags excluding the presence bits derived from the timestamps.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "ps_pes_flags", spec = media_standards::ISO_13818_1_2019, syntax = "2.4.3.6")]
-#[wire_transient(marker_10, doc = "Fixed two-bit 10 marker prefix.")]
+#[wire_transient(marker_10, domain = Fixed, doc = "Fixed two-bit 10 marker prefix.")]
 #[wire_transient(
     pts_dts_flags,
+    values = PtsDtsFlags,
     doc = "Presence of the presentation and decoding timestamp fields."
 )]
 pub struct PsPesFlags {
     /// Two-bit PES scrambling control indicator.
+    #[wire(values = mpeg2_formats::PesScramblingControl)]
     pub scrambling: u8,
-    /// PES packet priority.
+    /// Set for a payload of higher priority within its elementary stream.
+    #[wire(domain = Flag)]
     pub priority: bool,
-    /// Access unit alignment indicator.
+    /// Set for data aligned as specified by the alignment descriptor or default. Clear gives no guarantee.
+    #[wire(domain = Flag)]
     pub data_alignment: bool,
-    /// Copyright protection flag.
+    /// Set for copyright-protected material. Clear makes no copyright assertion.
+    #[wire(domain = Flag)]
     pub copyright: bool,
-    /// Original or copy indicator.
+    /// Set for an original payload, clear for a copy.
+    #[wire(domain = Flag)]
     pub original: bool,
     /// Elementary stream clock reference present.
+    #[wire(domain = Flag)]
     pub escr_flag: bool,
     /// Elementary stream rate present.
+    #[wire(domain = Flag)]
     pub es_rate_flag: bool,
     /// DSM trick mode present.
+    #[wire(domain = Flag)]
     pub trick_mode_flag: bool,
     /// Additional copy info present.
+    #[wire(domain = Flag)]
     pub additional_copy_info_flag: bool,
     /// Previous packet CRC present.
+    #[wire(domain = Flag)]
     pub crc_flag: bool,
     /// Extended header present.
+    #[wire(domain = Flag)]
     pub extension_flag: bool,
 }
 
@@ -940,24 +1066,31 @@ impl PsPesFlags {
 #[wire_scope(pes_header_data, doc = "Bounded optional PES header data bytes.")]
 #[wire_scope(pts_scope, doc = "Five-byte presentation timestamp field.")]
 #[wire_scope(dts_scope, doc = "Five-byte decoding timestamp field.")]
-#[wire_transient(start_code, doc = "Three-byte packet start code prefix 0x000001.")]
+#[wire_transient(start_code, domain = Fixed, doc = "Three-byte packet start code prefix 0x000001.")]
 #[wire_transient(
     pes_header_data_length,
+    domain = Numeric,
     doc = "Byte length of optional header fields before payload."
 )]
-#[wire_transient(pes_packet_length, doc = "Number of bytes in the bounded PES body.")]
+#[wire_transient(pes_packet_length, domain = Numeric, doc = "Number of bytes in the bounded PES body.")]
 pub struct PsPesPacket {
     /// Eight-bit stream identifier discriminating PES payload streams.
+    #[wire(values = mpeg2_formats::PesStreamId)]
     pub stream_id: u8,
     /// Non-timing header flags. Streams without an optional header use the empty value.
+    #[wire(domain = Structure)]
     pub header_flags: PsPesFlags,
     /// Original optional fields and stuffing following the timestamps.
+    #[wire(domain = Opaque)]
     pub extra_header_bytes: Bytes,
     /// Optional 33-bit presentation timestamp in 90 kHz ticks.
+    #[wire(domain = Structure)]
     pub pts: Option<Timestamp33>,
     /// Optional 33-bit decoding timestamp in 90 kHz ticks.
+    #[wire(domain = Structure)]
     pub dts: Option<Timestamp33>,
     /// Elementary stream payload bytes carried in this PES packet.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -1184,7 +1317,7 @@ pub enum PsRecord {
 #[wire_scope(system_header, doc = "MPEG-2 Program Stream system header record.")]
 #[wire_scope(program_stream_map, doc = "MPEG-2 Program Stream map record.")]
 #[wire_scope(pes, doc = "Packetized elementary stream packet record.")]
-#[wire_transient(program_end_code, doc = "Four-byte MPEG program end code 0x000001B9.")]
+#[wire_transient(program_end_code, domain = Fixed, doc = "Four-byte MPEG program end code 0x000001B9.")]
 struct PsRecordSchema;
 
 impl WireInspect for PsRecord {
@@ -1357,6 +1490,67 @@ mod tests {
     }
 
     #[test]
+    fn program_map_and_system_header_use_their_own_assignments() {
+        // A PS buffer bound can use system-only selectors that are not PES IDs.
+        let header = [
+            0, 0, 1, 0xbb, 0, 12, 0x80, 0, 3, 0, 0x20, 0xff, 0xb8, 0xc0, 1, 0xb9, 0xe0, 1,
+        ];
+        let report = PsSystemHeader::inspect_slice(&header);
+        assert_eq!(report.parsed.unwrap().stream_bounds.len(), 2);
+        for (index, id, scale) in [
+            (0, "All audio", "128 bytes"),
+            (1, "All video", "1024 bytes"),
+        ] {
+            for (field, label) in [("stream_id", id), ("flags.buffer_bound_scale", scale)] {
+                let path = format!("body.stream_bounds[{index}].{field}");
+                let node = report.tree.find_by_path(&path).unwrap();
+                assert_eq!(node.value_info().unwrap().label, label);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+            }
+        }
+
+        // Table assignments describe restrictions independently of parser acceptance.
+        let psm = ProgramStreamMap::with_streams(1, vec![(0x05, 0xc0), (0x90, 0xc1), (0x1b, 0xe0)])
+            .unwrap();
+        let report = ProgramStreamMap::inspect_bytes(psm.encode_to_bytes().unwrap());
+        assert_eq!(report.parsed.unwrap().elementary_streams.len(), 3);
+        for (index, label, status) in [
+            (0, "Private sections", ValueStatus::Forbidden),
+            (1, "GB/T 28181 G.711 A-law", ValueStatus::Private),
+            (2, "AVC", ValueStatus::Assigned),
+        ] {
+            let path =
+                format!("body.elementary_stream_map.elementary_streams[{index}].stream_type");
+            let field = report.tree.find_by_path(&path).unwrap();
+            let entry = field.value_info().unwrap();
+            assert_eq!((entry.label, entry.status), (label, status));
+        }
+        let table = PsmStreamEntry::F
+            .stream_type
+            .descriptor()
+            .semantics
+            .values
+            .unwrap();
+        assert!((0..=0xff).all(|code| table.lookup(code).is_some()));
+        assert_eq!(table.lookup(0x86).unwrap().label, "User private");
+        assert!(table.lookup(0x86).unwrap().refs.is_empty());
+        assert_eq!(
+            table.lookup(0x90).unwrap().refs[0].spec,
+            &media_standards::GB_T_28181_2022
+        );
+        assert_eq!(
+            table.lookup(0x05).unwrap().refs[0].role,
+            RefRole::Constraint
+        );
+        assert_eq!(table.lookup(0x99).unwrap().label, "GB/T 28181 G.729");
+        assert_eq!(table.lookup(0x9a).unwrap().label, "User private");
+        assert!(table.lookup(0x100).is_none());
+    }
+
+    #[test]
     fn pack_system_psm_and_pes_roundtrip_and_inspect() {
         let pack = PsPackHeader {
             scr: ScrClock::try_new(90_000, 123).unwrap(),
@@ -1445,6 +1639,23 @@ mod tests {
         assert_eq!(parsed_pes.dts.unwrap().get(), 90_000);
         assert_eq!(parsed_pes.payload, pes.payload);
         assert!(pes_report.tree.find_by_path("pes_body.payload").is_some());
+        for (path, label) in [
+            ("stream_id", "Video stream"),
+            ("pes_body.header_flags.pts_dts_flags", "PtsAndDts"),
+            ("pes_body.pes_header_data.pts_scope.guard", "PtsWithDts"),
+            ("pes_body.pes_header_data.dts_scope.guard", "Dts"),
+        ] {
+            assert_eq!(
+                pes_report
+                    .tree
+                    .find_by_path(path)
+                    .unwrap()
+                    .value_info()
+                    .unwrap()
+                    .label,
+                label
+            );
+        }
     }
 
     #[test]

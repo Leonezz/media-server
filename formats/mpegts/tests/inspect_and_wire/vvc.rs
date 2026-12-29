@@ -8,8 +8,8 @@ use mpegts_formats::{
     extension_descriptor_tag, stream_type,
 };
 use wire_codec::{
-    BitHit, ByteReader, ByteWriter, FieldRole, NodeStatus, SyntaxTree, SyntaxValue, WireDecode,
-    WireEncode, WireFrame, WireInspect, crc::crc32_mpeg2,
+    BitHit, ByteReader, ByteWriter, FieldRole, InspectValues, NodeStatus, SyntaxTree, SyntaxValue,
+    ValueDomain, ValueStatus, WireDecode, WireEncode, WireFrame, WireInspect, crc::crc32_mpeg2,
 };
 
 use super::assert_contiguous_coverage;
@@ -62,6 +62,141 @@ fn check_field(tree: &SyntaxTree, path: &str, start: u32, width: u32, value: Syn
     assert_eq!(node.span.effective_bits, width);
     assert_eq!(node.value, value);
     assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+}
+
+#[test]
+fn descriptor_registries_resolve_only_the_selected_tag_space() {
+    for (bytes, path, label, status) in [
+        (
+            &[0x05, 4, b'O', b'p', b'u', b's'][..],
+            "descriptor_tag",
+            "Registration",
+            ValueStatus::Assigned,
+        ),
+        (VIDEO, "descriptor_tag", "VVC video", ValueStatus::Assigned),
+        (
+            &[0x3b, 0],
+            "descriptor_tag",
+            "Reserved",
+            ValueStatus::Reserved,
+        ),
+        (
+            &[0x40, 0],
+            "descriptor_tag",
+            "User private",
+            ValueStatus::Private,
+        ),
+        (
+            HRD_ONLY,
+            "extension.extension_descriptor_tag",
+            "VVC timing and HRD",
+            ValueStatus::Assigned,
+        ),
+        (
+            &[0x3f, 1, 1],
+            "extension.extension_descriptor_tag",
+            "Forbidden",
+            ValueStatus::Forbidden,
+        ),
+        (
+            &[0x3f, 1, 0x1a],
+            "extension.extension_descriptor_tag",
+            "Reserved",
+            ValueStatus::Reserved,
+        ),
+    ] {
+        let (_, tree) = round_trip(bytes);
+        let node = tree.find_by_path(path).unwrap();
+        let info = node.value_info().unwrap();
+        assert_eq!((info.label, info.status), (label, status));
+        let table = node.desc.semantics.values.unwrap();
+        assert!((0..=0xff).all(|raw| table.lookup(raw).is_some()));
+        assert!(table.lookup(0x100).is_none());
+    }
+    let (_, dvb) = round_trip(&[0x7f, 2, 0x15, 0]);
+    assert!(dvb.find_by_path("extension_descriptor_tag").is_none());
+    let short = TsDescriptor::inspect_slice(&[]);
+    assert!(short.parsed.is_err());
+    assert!(
+        short
+            .tree
+            .nodes
+            .iter()
+            .all(|node| node.value_info().is_none())
+    );
+}
+
+#[test]
+fn private_descriptor_uses_are_scoped_to_their_profile_and_tag_space() {
+    let dvb = &media_standards::ETSI_EN_300_468_V1161;
+    let atsc = &media_standards::ATSC_A53_3_2023;
+    for (tag, label, spec, clause) in [
+        (0x6a, "DVB AC-3", dvb, "Table 12"),
+        (0x7a, "DVB Enhanced AC-3", dvb, "Table 12"),
+        (0x7f, "DVB extension", dvb, "Table 12"),
+        (0x81, "ATSC AC-3", atsc, "5.8.1.1"),
+        (0xcc, "ATSC E-AC-3", atsc, "5.8.1.3"),
+    ] {
+        let (_, tree) = round_trip(&[tag, 1, 0x15]);
+        let node = tree.find_by_path("descriptor_tag").unwrap();
+        let entry = node.value_info().unwrap();
+        assert_eq!((entry.label, entry.status), (label, ValueStatus::Private));
+        assert_eq!(entry.refs[0].spec, spec);
+        assert_eq!(entry.refs[0].clause, Some(clause));
+        assert!(tree.find_by_path("extension_descriptor_tag").is_none());
+        let table = node.desc.semantics.values.unwrap();
+        for other in [0x69, 0x6b, 0x80, 0x82, 0x86, 0xff] {
+            let row = table.lookup(other).unwrap();
+            assert_eq!(row.status, ValueStatus::Private);
+            assert!(row.refs.is_empty());
+        }
+    }
+}
+
+#[test]
+fn vvc_profile_level_and_hdr_dependent_tags_have_distinct_sources() {
+    let (_, tree) = round_trip(VIDEO);
+    for (path, table, label) in [
+        (
+            "vvc_video.profile_idc",
+            media_standards::VvcProfileIdc::TABLE,
+            "Main 10",
+        ),
+        (
+            "vvc_video.level_idc",
+            media_standards::VvcLevelIdc::TABLE,
+            "Level 3.1",
+        ),
+    ] {
+        let node = tree.find_by_path(path).unwrap();
+        assert_eq!(node.desc.semantics.values, Some(table));
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
+    let tag = tree
+        .find_by_path("vvc_video.video_properties.video_properties_tag")
+        .unwrap();
+    assert_eq!(tag.desc.semantics.domain, Some(ValueDomain::Contextual));
+    assert!(tag.value_info().is_none());
+    for (hdr, label, max) in [
+        (VvcHdrWcg::Sdr, "BT709_YCC", 5),
+        (VvcHdrWcg::WcgOnly, "BT2020_YCC_NCL", 4),
+        (VvcHdrWcg::HdrWcg, "BT2100_PQ_YCC", 5),
+        (VvcHdrWcg::NoIndication, "Reserved or private", 15),
+    ] {
+        let table = hdr.video_properties_table();
+        assert_eq!(table.lookup(1).unwrap().label, label);
+        assert!(table.lookup(16).is_none());
+        for raw in 0..=15 {
+            let status = match raw {
+                0 => ValueStatus::Unspecified,
+                _ if hdr == VvcHdrWcg::NoIndication => ValueStatus::Private,
+                _ if raw <= max => ValueStatus::Assigned,
+                _ => ValueStatus::Reserved,
+            };
+            assert_eq!(table.lookup(u64::from(raw)).unwrap().status, status);
+            assert_eq!(VvcVideoProperties::try_new(hdr, raw).is_ok(), raw <= max);
+        }
+    }
 }
 
 #[test]
@@ -342,6 +477,65 @@ fn pmt_bytes(streams: &[(u8, &[u8])]) -> Bytes {
 }
 
 #[test]
+fn hierarchy_zero_indications_are_distinct_from_the_reserved_one_bits() {
+    let (_, base) = round_trip(BASE_HIERARCHY);
+    let (_, subset) = round_trip(SUBSET_HIERARCHY);
+    for name in [
+        "no_view_scalability_flag",
+        "no_temporal_scalability_flag",
+        "no_spatial_scalability_flag",
+        "no_quality_scalability_flag",
+        "tref_present_flag",
+    ] {
+        let node = base.find_by_path(name).unwrap();
+        assert_eq!(node.value, SyntaxValue::Bool(true));
+        assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+    }
+    for (name, label) in [
+        ("no_temporal_scalability_flag", "Higher frame rate"),
+        ("tref_present_flag", "TREF permitted"),
+    ] {
+        let node = subset.find_by_path(name).unwrap();
+        assert_eq!(node.value, SyntaxValue::Bool(false));
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
+}
+
+#[test]
+fn pmt_assignments_distinguish_private_sections_from_profile_codes() {
+    let raw = pmt_bytes(&[
+        (0x05, &[]),
+        (0x86, &[]),
+        (0x90, &[]),
+        (0x81, &[]),
+        (0x87, &[]),
+    ]);
+    let report = PmtSection::inspect_bytes(raw);
+    assert_eq!(report.parsed.unwrap().streams.len(), 5);
+    for (index, label, status, clause) in [
+        (0, "Private sections", ValueStatus::Assigned, None),
+        (
+            1,
+            "SCTE 35 splice information",
+            ValueStatus::Private,
+            Some("9.9.1"),
+        ),
+        (2, "User private", ValueStatus::Private, None),
+        (3, "ATSC AC-3", ValueStatus::Private, Some("5.7.1")),
+        (4, "ATSC E-AC-3", ValueStatus::Private, Some("5.7.3")),
+    ] {
+        let path = format!("body.stream[{index}].stream_type");
+        let node = report.tree.find_by_path(&path).unwrap();
+        let entry = node.value_info().unwrap();
+        assert_eq!((entry.label, entry.status), (label, status));
+        assert_eq!(entry.refs.first().and_then(|r| r.clause), clause);
+        let table = node.desc.semantics.values.unwrap();
+        assert!((0..=0xff).all(|code| table.lookup(code).is_some()));
+        assert!(table.lookup(0x100).is_none());
+    }
+}
+
+#[test]
 fn pmt_classification_tracks_declared_dependency_without_promoting_a_subset() {
     let mut base = SUBSET.to_vec();
     base[16] = 0xf8;
@@ -391,6 +585,18 @@ fn pmt_classification_tracks_declared_dependency_without_promoting_a_subset() {
     assert_eq!(
         stream.value_info().unwrap().label,
         "VVC temporal video subset"
+    );
+    assert_eq!(stream.value_info(), VvcStreamType::TABLE.lookup(0x34));
+    assert!(VvcStreamType::TABLE.lookup(0x24).is_none());
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("body.stream[2].stream_type")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "HEVC"
     );
     let path = "body.stream[1].descriptors.descriptor[1].vvc_video.temporal_range.temporal_id_min";
     let byte = 12 + 5 + base_loop.len() + 5 + SUBSET_HIERARCHY.len() + 16;

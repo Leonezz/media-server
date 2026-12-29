@@ -2,8 +2,8 @@
 
 use bytes::{Buf, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireCodecError, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectValues, RefRole, StructSchema, ValueInfo,
+    ValueKey, ValueTable, WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -31,24 +31,80 @@ pub mod table_id {
 }
 
 pub mod stream_type {
-    pub const MPEG1_VIDEO: u8 = 0x01;
-    pub const MPEG2_VIDEO: u8 = 0x02;
-    pub const MPEG1_AUDIO: u8 = 0x03;
-    pub const MPEG2_AUDIO: u8 = 0x04;
-    pub const PRIVATE_SECTIONS: u8 = 0x05;
-    pub const PES_PRIVATE_DATA: u8 = 0x06;
-    pub const AAC_ADTS: u8 = 0x0F;
-    pub const AAC_LATM: u8 = 0x11;
-    pub const TIMED_METADATA: u8 = 0x15;
-    pub const AVC: u8 = 0x1B;
-    pub const HEVC: u8 = 0x24;
-    /// H.222.0 V9 Table 2-34. A complete stream or a temporal sub-bitstream with TemporalId 0.
-    pub const VVC: u8 = super::VvcStreamType::VideoOrTemporalSubBitstream as u8;
-    /// H.222.0 V9 Table 2-34. Requires the associated temporal sub-bitstream.
-    pub const VVC_TEMPORAL_SUBSET: u8 = super::VvcStreamType::TemporalSubset as u8;
+    pub use mpeg2_formats::stream_type::{
+        AAC_ADTS, AAC_LATM, AVC, HEVC, MPEG1_AUDIO, MPEG1_VIDEO, MPEG2_AUDIO, MPEG2_VIDEO,
+        PES_PRIVATE_DATA, PRIVATE_SECTIONS, TIMED_METADATA, VVC, VVC_TEMPORAL_SUBSET,
+    };
     pub const AC3_ATSC: u8 = 0x81;
     pub const SCTE35: u8 = 0x86;
     pub const EAC3_ATSC: u8 = 0x87;
+}
+
+// PMT stream types and descriptor tags can be reused by other systems.
+// Retain the MPEG private status even when the cited profile assigns a name.
+const fn profile_entry(
+    code: u8,
+    label: &'static str,
+    summary: &'static str,
+    refs: &'static [wire_codec::SpecRef],
+) -> ValueInfo {
+    ValueInfo {
+        key: ValueKey::Exact(code as u64),
+        label,
+        summary: Some(summary),
+        status: wire_codec::ValueStatus::Private,
+        refs,
+    }
+}
+
+struct PmtStreamType;
+
+impl InspectValues for PmtStreamType {
+    const TABLE: &'static ValueTable = {
+        const MPEG: &ValueTable = mpeg2_formats::StreamType::TABLE;
+        const USER: ValueInfo = *MPEG.entries().last().unwrap();
+        const AC3: &[wire_codec::SpecRef] =
+            &[media_standards::ATSC_A53_3_2023.reference(RefRole::ValueTable, Some("5.7.1"))];
+        const SPLICE: &[wire_codec::SpecRef] =
+            &[media_standards::SCTE_35_2023.reference(RefRole::ValueTable, Some("9.9.1"))];
+        const EAC3: &[wire_codec::SpecRef] =
+            &[media_standards::ATSC_A53_3_2023.reference(RefRole::ValueTable, Some("5.7.3"))];
+        const PRIVATE: &[ValueInfo] = &[
+            ValueInfo {
+                key: ValueKey::Exact(0x80),
+                ..USER
+            },
+            profile_entry(
+                stream_type::AC3_ATSC,
+                "ATSC AC-3",
+                "ATSC uses this private type for AC-3 audio.",
+                AC3,
+            ),
+            ValueInfo {
+                key: ValueKey::Range(0x82, 0x85),
+                ..USER
+            },
+            profile_entry(
+                stream_type::SCTE35,
+                "SCTE 35 splice information",
+                "SCTE 35 uses this private type for splice information sections.",
+                SPLICE,
+            ),
+            profile_entry(
+                stream_type::EAC3_ATSC,
+                "ATSC E-AC-3",
+                "ATSC uses this private type for Enhanced AC-3 audio.",
+                EAC3,
+            ),
+            ValueInfo {
+                key: ValueKey::Range(0x88, 0xff),
+                ..USER
+            },
+        ];
+        const ROWS: [ValueInfo; MPEG.entries().len() - 1 + PRIVATE.len()] =
+            mpeg2_formats::with_private_assignments(MPEG, PRIVATE);
+        &ValueTable::new("mpegts.stream_type", MPEG.refs, &ROWS)
+    };
 }
 
 /// H.222.0 V9 Table 2-45 and private assignments used by supported audio formats.
@@ -62,6 +118,7 @@ pub mod descriptor_tag {
     pub const EAC3_DVB: u8 = 0x7A;
     pub const EXTENSION_DVB: u8 = 0x7F;
     pub const AC3_ATSC: u8 = 0x81;
+    pub const EAC3_ATSC: u8 = 0xCC;
 }
 
 /// MPEG extension identifiers (H.222.0 V9 Table 2-110), distinct from DVB extensions.
@@ -86,13 +143,15 @@ const CRC_LEN: usize = 4;
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Three reserved bits set to 1 preceding the 13-bit PID."
 )]
 pub struct PatProgram {
     /// Program number mapped to the PID, with 0 reserved for the network PID.
+    #[wire(domain = Identifier)]
     pub program_number: u16,
     /// 13-bit PID of the Program Map Table or Network Information Table packets.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub pid: Pid,
 }
 
@@ -125,34 +184,42 @@ pub struct PatProgram {
 )]
 #[wire_transient(
     section_syntax_indicator,
+    domain = Fixed,
     doc = "1-bit flag fixed to 1 for PAT sections."
 )]
-#[wire_transient(zero_bit, doc = "1-bit field fixed to 0 in PAT sections.")]
-#[wire_transient(reserved_1, doc = "Two reserved bits in the section length word.")]
-#[wire_transient(reserved_2, doc = "Two reserved bits in the version byte.")]
+#[wire_transient(zero_bit, domain = Fixed, doc = "1-bit field fixed to 0 in PAT sections.")]
+#[wire_transient(reserved_1, domain = Reserved, doc = "Two reserved bits in the section length word.")]
+#[wire_transient(reserved_2, domain = Reserved, doc = "Two reserved bits in the version byte.")]
 #[wire_transient(
     section_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Byte count following section_length through the end of crc32."
 )]
 pub struct PatSection {
     /// 8-bit table identifier equal to 0x00 for a Program Association Table.
-    #[wire(hex)]
+    #[wire(domain = Fixed, hex)]
     pub table_id: u8,
     /// Identifier distinguishing this transport stream from others within a network.
+    #[wire(domain = Identifier)]
     pub transport_stream_id: u16,
     /// 5-bit version number incremented modulo 32 whenever the table contents change.
+    #[wire(domain = Numeric)]
     pub version_number: u8,
     /// Indicates whether this PAT is currently applicable (1) or next applicable (0).
+    #[wire(domain = Flag)]
     pub current_next_indicator: bool,
     /// Index of this section within a multi-section PAT.
+    #[wire(domain = Numeric)]
     pub section_number: u8,
     /// Index of the final section in the PAT.
+    #[wire(domain = Numeric)]
     pub last_section_number: u8,
     /// Program-to-PID mapping entries contained in this section.
+    #[wire(domain = Structure)]
     pub programs: Vec<PatProgram>,
     /// MPEG-2 32-bit CRC protecting the entire section.
-    #[wire(hex)]
+    #[wire(domain = Bytes, hex)]
     pub crc32: u32,
 }
 
@@ -430,21 +497,23 @@ impl WireEncode for PatSection {
     descriptor,
     doc = "One elementary stream descriptor inside the ES descriptor loop."
 )]
-#[wire_transient(reserved_1, doc = "Three reserved bits preceding elementary_PID.")]
-#[wire_transient(reserved_2, doc = "Four reserved bits preceding ES_info_length.")]
+#[wire_transient(reserved_1, domain = Reserved, doc = "Three reserved bits preceding elementary_PID.")]
+#[wire_transient(reserved_2, domain = Reserved, doc = "Four reserved bits preceding ES_info_length.")]
 #[wire_transient(
     es_info_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Total length in bytes of the descriptors attached to this elementary stream."
 )]
 pub struct PmtStream {
-    /// 8-bit code identifying the type of elementary stream carried on elementary_pid.
-    #[wire(hex, values = VvcStreamType, spec = media_standards::H222_0_V9, table = "Table 2-34")]
+    /// Elementary stream type on elementary_pid. Private assignments apply only in the named profile.
+    #[wire(hex, values = PmtStreamType, spec = media_standards::H222_0_V9, table = "Table 2-34")]
     pub stream_type: u8,
     /// 13-bit PID of transport stream packets carrying this elementary stream.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub elementary_pid: Pid,
     /// Descriptors specifying coding or carriage metadata for this elementary stream.
+    #[wire(domain = Structure)]
     pub descriptors: Vec<TsDescriptor>,
 }
 
@@ -546,46 +615,56 @@ impl PmtStream {
 )]
 #[wire_transient(
     section_syntax_indicator,
+    domain = Fixed,
     doc = "1-bit flag fixed to 1 for PMT sections."
 )]
-#[wire_transient(zero_bit, doc = "1-bit field fixed to 0 in PMT sections.")]
-#[wire_transient(reserved_1, doc = "Two reserved bits in the section length word.")]
-#[wire_transient(reserved_2, doc = "Two reserved bits in the version byte.")]
-#[wire_transient(reserved_3, doc = "Three reserved bits preceding PCR_PID.")]
-#[wire_transient(reserved_4, doc = "Four reserved bits preceding program_info_length.")]
+#[wire_transient(zero_bit, domain = Fixed, doc = "1-bit field fixed to 0 in PMT sections.")]
+#[wire_transient(reserved_1, domain = Reserved, doc = "Two reserved bits in the section length word.")]
+#[wire_transient(reserved_2, domain = Reserved, doc = "Two reserved bits in the version byte.")]
+#[wire_transient(reserved_3, domain = Reserved, doc = "Three reserved bits preceding PCR_PID.")]
+#[wire_transient(reserved_4, domain = Reserved, doc = "Four reserved bits preceding program_info_length.")]
 #[wire_transient(
     section_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Byte count following section_length through the end of crc32."
 )]
 #[wire_transient(
     program_info_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Total length in bytes of the program-level descriptor loop."
 )]
 pub struct PmtSection {
     /// 8-bit table identifier equal to 0x02 for a Program Map Table.
-    #[wire(hex)]
+    #[wire(domain = Fixed, hex)]
     pub table_id: u8,
     /// Program number to which this program map table applies.
+    #[wire(domain = Identifier)]
     pub program_number: u16,
     /// 5-bit version number incremented modulo 32 whenever the table contents change.
+    #[wire(domain = Numeric)]
     pub version_number: u8,
     /// Indicates whether this PMT is currently applicable (1) or next applicable (0).
+    #[wire(domain = Flag)]
     pub current_next_indicator: bool,
     /// Section index, fixed to 0 for PMT sections.
+    #[wire(domain = Fixed)]
     pub section_number: u8,
     /// Last section index, fixed to 0 for PMT sections.
+    #[wire(domain = Fixed)]
     pub last_section_number: u8,
     /// 13-bit PID carrying PCR fields valid for this program, or 0x1FFF if none.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub pcr_pid: Pid,
     /// Program-level descriptors preceding the elementary stream loop.
+    #[wire(domain = Structure)]
     pub program_descriptors: Vec<TsDescriptor>,
     /// Elementary streams belonging to this program.
+    #[wire(domain = Structure)]
     pub streams: Vec<PmtStream>,
     /// MPEG-2 32-bit CRC protecting the entire section.
-    #[wire(hex)]
+    #[wire(domain = Bytes, hex)]
     pub crc32: u32,
 }
 

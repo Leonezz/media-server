@@ -78,6 +78,26 @@ impl TryFrom<u16> for Pid {
     }
 }
 
+// Only packet headers use the complete PID code space. In a PMT, PCR_PID
+// 0x1FFF instead signals that the program has no associated clock reference.
+wire_codec::value_table! {
+    PidAssignments, "mpegts.pid", media_standards::H222_0_V9, "Table 2-3",
+    [
+        (Exact(Pid::PAT.get() as u64), Assigned, "PAT", "Program association table."),
+        (Exact(Pid::CAT.get() as u64), Assigned, "CAT", "Conditional access table."),
+        (Exact(Pid::TSDT.get() as u64), Assigned, "TSDT", "Transport stream description table."),
+        (Exact(0x0003), Assigned, "IPMP control", "Intellectual property management and protection control information."),
+        (Exact(0x0004), Assigned, "Adaptive streaming", "Adaptive streaming information."),
+        (Range(0x0005, 0x000F), Reserved, "Reserved", "Reserved transport packet identifiers."),
+        (Range(Pid::FIRST_ASSIGNABLE.get() as u64, Pid::NULL.get() as u64 - 1), Dynamic, "Assignable PID", "The transport stream assigns this PID to a table, an elementary stream or another use."),
+        (Exact(Pid::NULL.get() as u64), Assigned, "Null packet", "Padding for transport stream rate adaptation."),
+    ]
+}
+
+impl InspectValues for Pid {
+    const TABLE: &'static ValueTable = PidAssignments::TABLE;
+}
+
 /// ISO/IEC 13818-1 leaves all three nonzero scrambling codes to the user.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 #[repr(u8)]
@@ -204,12 +224,15 @@ impl InspectLabel for AdaptationFieldControl {
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Six reserved bits set to 1 between base and extension."
 )]
 pub struct Pcr {
     /// 33-bit base value of the program clock reference sampled at 90 kHz.
+    #[wire(domain = Numeric)]
     pub base: u64,
     /// 9-bit extension value of the program clock reference in 27 MHz ticks modulo 300.
+    #[wire(domain = Numeric)]
     pub extension: u16,
 }
 
@@ -297,54 +320,69 @@ impl Pcr {
 #[wire_scope(flags, doc = "Eight single-bit adaptation field indicator flags.")]
 #[wire_transient(
     length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Number of bytes following this field in the adaptation field."
 )]
 #[wire_transient(
     private_data_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Number of bytes of transport_private_data following this length byte."
 )]
 #[wire_transient(
     extension_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Number of bytes following this length byte in the adaptation field extension."
 )]
 #[wire_transient(
     stuffing,
+    domain = Reserved,
     unit = "bytes",
     doc = "Trailing 0xFF stuffing bytes filling the remainder of the adaptation field."
 )]
-#[wire_transient(pcr_flag, doc = "Signals presence of the 48-bit PCR field.")]
-#[wire_transient(opcr_flag, doc = "Signals presence of the 48-bit OPCR field.")]
+#[wire_transient(pcr_flag, domain = Flag, doc = "Signals presence of the 48-bit PCR field.")]
+#[wire_transient(opcr_flag, domain = Flag, doc = "Signals presence of the 48-bit OPCR field.")]
 #[wire_transient(
     splicing_point_flag,
+    domain = Flag,
     doc = "Signals presence of the 8-bit splice_countdown field."
 )]
 #[wire_transient(
     transport_private_data_flag,
+    domain = Flag,
     doc = "Signals presence of length-prefixed transport private data bytes."
 )]
 #[wire_transient(
     adaptation_field_extension_flag,
+    domain = Flag,
     doc = "Signals presence of a length-prefixed adaptation field extension."
 )]
 pub struct AdaptationField {
     /// Indicates a discontinuity state for the transport stream packet.
+    #[wire(domain = Flag)]
     pub discontinuity_indicator: bool,
     /// Indicates that the packet contains information aiding random access.
+    #[wire(domain = Flag)]
     pub random_access_indicator: bool,
     /// Prioritizes the elementary stream data carried in this packet.
+    #[wire(domain = Flag)]
     pub elementary_stream_priority_indicator: bool,
     /// Program clock reference value derived from the 27 MHz system clock.
+    #[wire(domain = Structure)]
     pub pcr: Option<Pcr>,
     /// Original program clock reference value copied during re-multiplexing.
+    #[wire(domain = Structure)]
     pub opcr: Option<Pcr>,
     /// Signed count of packets with the same PID until a splice point occurs.
+    #[wire(domain = Numeric)]
     pub splice_countdown: Option<i8>,
     /// Application-specific private data carried in the adaptation field.
+    #[wire(domain = Opaque)]
     pub transport_private_data: Option<Bytes>,
     /// Optional adaptation field extension payload bytes.
+    #[wire(domain = Opaque)]
     pub extension_data: Option<Bytes>,
     #[wire(skip)]
     pub stuffing_len: usize,
@@ -603,16 +641,19 @@ impl AdaptationField {
 )]
 #[wire_scope(header, doc = "Fixed 4-byte transport stream packet header.")]
 #[wire_scope(header_bits, doc = "Bit-packed header fields following sync_byte.")]
-#[wire_transient(sync_byte, hex, doc = "Fixed 0x47 packet synchronization byte.")]
+#[wire_transient(sync_byte, domain = Fixed, hex, doc = "Fixed 0x47 packet synchronization byte.")]
 pub struct TsPacket {
     /// Indicates at least one uncorrectable bit error exists in the packet.
+    #[wire(domain = Flag)]
     pub transport_error_indicator: bool,
     /// Signals start of a new PES packet or PSI section within the payload.
+    #[wire(domain = Flag)]
     pub payload_unit_start_indicator: bool,
     /// Marks the packet as higher priority than other packets with the same PID.
+    #[wire(domain = Flag)]
     pub transport_priority: bool,
     /// 13-bit packet identifier selecting the elementary stream or PSI table.
-    #[wire(hex)]
+    #[wire(values = Pid, hex)]
     pub pid: Pid,
     /// 2-bit scrambling mode applied to the packet payload.
     #[wire(values = ScramblingControl)]
@@ -621,10 +662,13 @@ pub struct TsPacket {
     #[wire(values = AdaptationFieldControl)]
     pub adaptation_field_control: AdaptationFieldControl,
     /// 4-bit counter incrementing modulo 16 with each packet carrying payload on the same PID.
+    #[wire(domain = Numeric)]
     pub continuity_counter: u8,
     /// Optional adaptation field carrying flags, PCR/OPCR, splice data, or stuffing.
+    #[wire(domain = Structure)]
     pub adaptation_field: Option<AdaptationField>,
     /// Elementary stream or PSI payload bytes following the header and adaptation field.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -853,6 +897,15 @@ impl WireEncode for TsPacket {
     }
 }
 
+wire_codec::value_table! {
+    CopyPermission, "m2ts.copy_permission_indicator", media_standards::AACS_BD_PRERECORDED_0953, "Table 7-1",
+    [
+        (Exact(0), Assigned, "Unencrypted", "The BD-ROM clip content is unencrypted."),
+        (Range(1, 2), Reserved, "Reserved", "AACS players treat either reserved code as encrypted."),
+        (Exact(3), Assigned, "Encrypted", "The BD-ROM clip content is encrypted."),
+    ]
+}
+
 /// 192-byte BDAV M2TS packet (`4-byte TP_extra_header + 188-byte TS packet`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "m2ts_packet", spec = media_standards::BDMV_PART_3)]
@@ -861,12 +914,15 @@ impl WireEncode for TsPacket {
     doc = "4-byte TP_extra_header prepended to each 188-byte transport packet."
 )]
 pub struct M2tsPacket {
-    /// 2-bit copy permission indicator controlling content protection state.
+    /// Copy permission code in the extra header, interpreted here for AACS pre-recorded BD-ROM.
+    #[wire(values = CopyPermission)]
     pub copy_permission_indicator: u8,
     /// 30-bit arrival time stamp clocked at 27 MHz for variable-bitrate delivery.
+    #[wire(domain = Numeric)]
     pub arrival_time_stamp: u32,
     /// Encapsulated 188-byte MPEG-2 Transport Stream packet.
     #[wire(
+        domain = Structure,
         direct_only,
         spec = media_standards::ISO_13818_1_2022,
         syntax = "2.4.3.2",
@@ -930,12 +986,14 @@ impl WireEncode for M2tsPacket {
 #[wire(name = "ts204_packet", spec = media_standards::ETSI_EN_300_421_V112)]
 #[wire_transient(
     rs_parity,
+    domain = Bytes,
     unit = "bytes",
     doc = "16-byte shortened Reed-Solomon RS(204,188) error-protection parity trailer."
 )]
 pub struct Ts204Packet {
     /// Encapsulated 188-byte MPEG-2 Transport Stream packet.
     #[wire(
+        domain = Structure,
         direct_only,
         spec = media_standards::ISO_13818_1_2022,
         syntax = "2.4.3.2",
