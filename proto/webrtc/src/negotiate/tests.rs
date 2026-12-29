@@ -528,6 +528,23 @@ a=simulcast:send h;m;~l\r\n";
     assert_eq!(layers[2].rid, "l");
     assert!(layers[2].paused);
 
+    // An invalid RID cannot claim its slot or shift the remaining SIM bindings.
+    let partial = negotiate(&format!(
+        "{}a=ssrc-group:SIM 1001 2001 3001\r\n",
+        sim_offer.replace("a=rid:m send ", "a=rid:m SeNd ")
+    ));
+    let video = partial.video.unwrap();
+    assert!(video.rids.iter().map(|r| r.id.as_str()).eq(["h", "l"]));
+    assert!(
+        video
+            .simulcast_layers
+            .iter()
+            .map(|l| (l.rid.as_str(), l.ssrc))
+            .eq([("h", Some(1001)), ("l", Some(3001))])
+    );
+    assert!(!partial.answer_sdp.contains("a=rid:m "));
+    assert!(partial.answer_sdp.contains("a=simulcast:recv h;~l\r\n"));
+
     let (prefix, _) = sim_offer.split_once("a=rid:").unwrap();
     let ids: Vec<_> = (0..=MAX_SIMULCAST_LAYERS)
         .map(|i| format!("r{i}"))
@@ -559,6 +576,17 @@ a=simulcast:send h;m;~l\r\n";
     let video = fallback.video.unwrap();
     assert_eq!(video.simulcast_layers.len(), MAX_SIMULCAST_LAYERS);
     assert!(video.rids.is_empty());
+
+    // A rejected simulcast attribute still permits independent SIM sources.
+    let rejected = negotiate(&format!(
+        "{}a=ssrc-group:SIM {sources}\r\n",
+        sim_offer.replace("a=simulcast:send ", "a=simulcast:SEND ")
+    ));
+    let track = rejected.video.unwrap();
+    assert_eq!(track.simulcast_layers, video.simulcast_layers);
+    assert!(track.simulcast.is_none() && track.rids.is_empty());
+    assert!(!rejected.answer_sdp.contains("a=rid:"));
+    assert!(!rejected.answer_sdp.contains("a=simulcast:"));
 }
 
 #[test]
@@ -573,6 +601,8 @@ fn whip_single_rid_needs_one_declared_sender_and_a_compatible_stream_id_extensio
         ("4/recvonly", "a=rid:f send\r\n", false),
         ("4/inactive", "a=rid:f send\r\n", false),
         ("4", "a=rid:f recv\r\n", false),
+        ("4", "a=rid:f SEND\r\n", false),
+        ("4", "a=rid:f send\r\na=simulcast:SeNd f\r\n", false),
         ("4", "a=rid:f send\r\na=rid:h send\r\n", false),
         ("4", "a=rid:f send\r\na=rid:f send\r\n", false),
         ("4", "a=rid:f send pt=97\r\n", false),
@@ -769,6 +799,7 @@ a=fmtp:99 apt=98\r\n";
 #[test]
 fn whip_simulcast_answer_rejects_inconsistent_layers_before_commit() {
     use crate::errors::WebRtcProtoError;
+    use sdp_formats::errors::SDPError;
 
     let fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
     let layers = [
@@ -811,10 +842,30 @@ fn whip_simulcast_answer_rejects_inconsistent_layers_before_commit() {
     })
     .unwrap();
     let answer = &server.answer_sdp;
-    let offered = offer.video.as_ref().unwrap().simulcast_layers.clone();
+    let pending = offer.video.as_ref().unwrap().clone();
+    let offered = pending.simulcast_layers.as_slice();
+    let pending_fec = offer.video_fec;
     let rid = "a=rid:l recv\r\n";
     let sim = "a=simulcast:recv l;h\r\n";
     assert!(answer.contains(rid) && answer.contains(sim));
+    for (malformed, field) in [
+        (answer.replace(rid, "a=rid:l ReCv\r\n"), "rid.direction"),
+        (
+            answer.replace(sim, "a=simulcast:RECV l;h\r\n"),
+            "simulcast.direction",
+        ),
+    ] {
+        assert!(matches!(
+            apply_client_offer_answer(&mut offer, &malformed),
+            Err(WebRtcProtoError::Sdp(SDPError::InvalidAttributeExtension(name))) if name == field
+        ));
+        assert!(offer.remote_ufrag.is_empty() && offer.remote_pwd.is_empty());
+        assert_eq!(offer.video_fec, pending_fec);
+        let video = offer.video.as_ref().unwrap();
+        assert_eq!(video.rids, pending.rids);
+        assert_eq!(video.simulcast, pending.simulcast);
+        assert_eq!(video.simulcast_layers, offered);
+    }
     for malformed in [
         answer.replace(rid, ""),
         answer.replace(rid, "a=rid:l send\r\n"),

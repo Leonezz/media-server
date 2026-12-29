@@ -3,8 +3,8 @@
 //! ABNF (RFC 8853 §5.1):
 //! ```text
 //! sc-value    = ( sc-send [SP sc-recv] ) / ( sc-recv [SP sc-send] )
-//! sc-send     = "send" SP sc-str-list
-//! sc-recv     = "recv" SP sc-str-list
+//! sc-send     = %s"send" SP sc-str-list
+//! sc-recv     = %s"recv" SP sc-str-list
 //! sc-str-list = sc-alt-list *( ";" sc-alt-list )
 //! sc-alt-list = sc-id *( "," sc-id )
 //! sc-id       = ["~"] rid-id
@@ -204,22 +204,17 @@ impl wire_codec::TextInspect for Simulcast {
         while let Some(dir) = tokens.next() {
             let list_raw = super::required_token(cursor, f.list, tokens.next(), "simulcast.list")?;
             let direction = cursor.try_map_str(f.direction, dir, |token| {
-                if token.eq_ignore_ascii_case("send") {
-                    if !send.is_empty() {
-                        return Err(SDPError::InvalidAttributeExtension(
-                            "simulcast.duplicate_send",
-                        ));
-                    }
-                    Ok(RidDirection::Send)
-                } else if token.eq_ignore_ascii_case("recv") {
-                    if !recv.is_empty() {
-                        return Err(SDPError::InvalidAttributeExtension(
-                            "simulcast.duplicate_recv",
-                        ));
-                    }
-                    Ok(RidDirection::Recv)
-                } else {
-                    Err(SDPError::InvalidAttributeExtension("simulcast.direction"))
+                let direction = token
+                    .parse::<RidDirection>()
+                    .map_err(|_| SDPError::InvalidAttributeExtension("simulcast.direction"))?;
+                match direction {
+                    RidDirection::Send if !send.is_empty() => Err(
+                        SDPError::InvalidAttributeExtension("simulcast.duplicate_send"),
+                    ),
+                    RidDirection::Recv if !recv.is_empty() => Err(
+                        SDPError::InvalidAttributeExtension("simulcast.duplicate_recv"),
+                    ),
+                    _ => Ok(direction),
                 }
             })?;
             let (field, streams) = match direction {
