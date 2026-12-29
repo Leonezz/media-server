@@ -276,6 +276,13 @@ impl DataReferenceEntry {
     doc = "32-bit count of data reference child boxes following this field."
 )]
 #[wire_scope(box_header, doc = "Header of the current data reference child box.")]
+#[wire_transient(
+    box_type,
+    fourcc,
+    values = crate::box_type::DataEntryBoxType,
+    syntax = "4.2.2",
+    doc = "Child FourCC selecting a data reference entry, free space, or an extended UUID header."
+)]
 #[wire_scope(
     box_payload,
     doc = "Bounded payload bytes of the current data reference child box."
@@ -339,7 +346,9 @@ impl WireInspect for DataReferenceBox {
         let mut entries = Vec::with_capacity(entry_count);
         for idx in 0..entry_count {
             let entry = c.scope_indexed(f.entries, idx as u32, |bc| {
-                let header = bc.scope(f.box_header, BoxHeader::decode_child)?;
+                let header = bc.scope(f.box_header, |hc| {
+                    BoxHeader::decode_child_with_type(hc, f.box_type)
+                })?;
                 let payload_len = header.child_payload_len()?;
                 if bc.remaining() < payload_len {
                     return Err(Mp4FormatError::BoxTruncated {

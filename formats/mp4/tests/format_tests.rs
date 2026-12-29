@@ -91,6 +91,96 @@ fn fourcc_tables_distinguish_brands_sample_formats_and_box_types() {
 }
 
 #[test]
+fn tref_headers_use_only_reference_relations_and_structural_codes() {
+    use wire_codec::BitHit;
+
+    let field = TrackReferenceTypeBox::F.reference_type.descriptor();
+    let path = "child_box[0].box_header.box_type";
+    for (code, label) in [
+        (b"moov", None),
+        (b"avc1", None),
+        (b"zz?!", None),
+        (b"cdsc", Some("cdsc")),
+        (b"thmb", Some("thmb")),
+    ] {
+        let raw = [b"\0\0\0\x0c".as_slice(), code, b"\0\0\0\x01"].concat();
+        let report = TrackReferenceBox::inspect_slice(&raw);
+        let decoded = TrackReferenceBox::decode_exact(raw.as_slice()).unwrap();
+        assert_eq!(report.parsed.unwrap(), decoded);
+        assert_eq!(decoded.references[0].reference_type, FourCC::new(*code));
+        assert_eq!(decoded.references[0].track_ids, [1]);
+        assert_eq!(decoded.encode_to_bytes().unwrap().as_ref(), raw);
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.desc.key, "mp4-formats/tref@1.box_type");
+        assert_eq!(node.span.byte_range(), 4..8);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        assert_eq!(
+            node.value,
+            SyntaxValue::UInt(u32::from_be_bytes(*code).into())
+        );
+        assert_eq!(node.value_info().map(|row| row.label), label);
+        assert_eq!(node.value_info(), field.resolve(Some(&node.value)).value);
+    }
+    // Only the physical header can give these codes a meaning.
+    for code in [b"free", b"skip", b"uuid"] {
+        let raw = [b"\0\0\0\x18".as_slice(), code, &[0xaa; 16]].concat();
+        let report = TrackReferenceBox::inspect_slice(&raw);
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.value_info().unwrap().label.as_bytes(), code);
+        assert!(field.resolve(Some(&node.value)).value.is_none());
+    }
+    let raw = b"\0\0\0\x0ccds";
+    let report = TrackReferenceBox::inspect_slice(raw);
+    assert_eq!(
+        report.parsed.unwrap_err().to_string(),
+        TrackReferenceBox::decode_exact(raw.as_slice())
+            .unwrap_err()
+            .to_string()
+    );
+    let node = report.tree.find_by_path(path).unwrap();
+    assert_eq!(node.status, NodeStatus::Truncated);
+    assert_eq!(node.span.byte_range(), 4..7);
+    assert!(node.value_info().is_none());
+}
+
+#[test]
+fn entry_headers_distinguish_sample_formats_from_data_references() {
+    for (code, expected) in [
+        (b"moov", [None, None]),
+        (b"cdsc", [None, None]),
+        (b"resa", [Some("resa"), None]),
+        (b"url ", [None, Some("url ")]),
+        (b"alis", [None, Some("alis")]),
+    ] {
+        let raw = [
+            b"\0\0\0\0\0\0\0\x01\0\0\0\x10".as_slice(),
+            code,
+            b"\0\0\0\0abc\0",
+        ]
+        .concat();
+        let samples = SampleDescriptionBox::inspect_slice(&raw);
+        let data = DataReferenceBox::inspect_slice(&raw);
+        let stsd = SampleDescriptionBox::decode_exact(raw.as_slice()).unwrap();
+        let dref = DataReferenceBox::decode_exact(raw.as_slice()).unwrap();
+        assert_eq!(samples.parsed.unwrap(), stsd);
+        assert_eq!(data.parsed.unwrap(), dref);
+        assert_eq!(stsd.entries[0].format(), FourCC::new(*code));
+        for (tree, key, label) in [
+            (&samples.tree, "mp4-formats/stsd@1.box_type", expected[0]),
+            (&data.tree, "mp4-formats/dref@1.box_type", expected[1]),
+        ] {
+            let node = tree.find_by_path("entries[0].box_header.box_type").unwrap();
+            assert_eq!(node.desc.key, key);
+            assert_eq!(node.span.byte_range(), 12..16);
+            assert_eq!(node.value_info().map(|row| row.label), label);
+        }
+    }
+}
+
+#[test]
 fn track_dimensions_distinguish_fixed_point_storage_from_derived_pixels() {
     let mut bytes = [0u8; 84];
     bytes[15] = 1;

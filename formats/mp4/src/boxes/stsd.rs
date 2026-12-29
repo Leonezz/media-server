@@ -35,8 +35,8 @@ use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{
-        FullBoxHeader, RawBox, decode_child_boxes, decode_child_boxes_at, decode_list_at,
-        encode_box, encode_raw_box, finish_exact_sub,
+        BoxHeader, FullBoxHeader, RawBox, decode_child_boxes, decode_list_at, encode_box,
+        encode_raw_box, finish_exact_sub,
     },
 };
 
@@ -2417,6 +2417,7 @@ impl VisualChildren {
             (f.child_box, f.box_header, f.box_payload),
             0,
             terminator,
+            BoxHeader::F.box_type,
             |t| {
                 let Some(expected) = required else {
                     return Ok(());
@@ -2522,6 +2523,13 @@ impl VisualChildren {
     syntax = "4.2.2",
     doc = "Box header of each child sample entry inside `stsd`, whose `box_type` selects the entry format."
 )]
+#[wire_transient(
+    box_type,
+    fourcc,
+    values = crate::box_type::SampleEntryBoxType,
+    syntax = "4.2.2",
+    doc = "Child FourCC selecting a sample entry format, free space, or an extended UUID header."
+)]
 #[wire_scope(
     box_payload,
     direct_only,
@@ -2576,12 +2584,13 @@ impl SampleDescriptionBox {
             return Err(Mp4FormatError::SizeOverflow("expanded sample descriptions"));
         }
         let mut entries = Vec::with_capacity(entry_count);
-        decode_child_boxes_at(
+        decode_list_at(
             c,
-            f.entries,
-            f.box_header,
-            f.box_payload,
+            (f.entries, f.box_header, f.box_payload),
             base + 8,
+            None,
+            f.box_type,
+            |_| Ok(()),
             |hdr, sub, payload| {
                 if entries.len() < entry_count {
                     let parsed = SampleEntry::decode_payload(
