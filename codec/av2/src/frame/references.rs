@@ -65,7 +65,11 @@ impl<T> Av2ReferenceSources<T> {
             self.state.layers = Some(layers);
             self.snapshot = None;
         }
-        self.snapshot()
+        let mut snapshot = self.snapshot();
+        if let Some(projected) = self.state.leading_context(frame.is_discarded()) {
+            snapshot.advance(&self.state, &projected);
+        }
+        snapshot
     }
 
     pub fn reset(&mut self) {
@@ -223,6 +227,25 @@ pub(crate) struct BridgeSource {
 }
 
 impl Av2ReferenceState {
+    /// §7.4.4. An imported CLK did not start the sequence containing
+    /// discarded leading pictures. Its empty slots tell us nothing about
+    /// their original DPB. Keep the committed map intact for regular frames.
+    pub(crate) fn leading_context(&self, discarded: bool) -> Option<Self> {
+        if !discarded {
+            return None;
+        }
+        let mut known = self.known;
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.is_none() {
+                known &= !(1 << index);
+            }
+        }
+        (known != self.known).then(|| Self {
+            known,
+            ..self.clone()
+        })
+    }
+
     fn long_term_layers(&self, seq: &Av2SequenceHeader, id: u8) -> impl Iterator<Item = u8> {
         self.slots[..usize::from(seq.reference_slots())]
             .iter()
@@ -478,7 +501,6 @@ impl Av2ReferenceState {
         if kind == Kind::OpenLoopKey {
             let m = usize::from(h.mlayer_id());
             let keep = self.open_refresh.get_or_insert_default();
-            keep.imported |= frame.after_long_term_prefix;
             keep.declared[m] = info.declared_long_term_ids();
             if seq.sequence_inter_config.long_term_frame_id_bits != 0 {
                 keep.surviving[m] = slot_mask(seq);
@@ -586,16 +608,6 @@ impl<'a> ReferenceView<'a> {
     ) -> Self {
         let mut state = previous.cloned().unwrap_or_default();
         state.prepare(seq, header, first, restricted);
-        if leading(header.obu_type) && state.open_refresh.is_some_and(|k| k.imported) {
-            // §7.4.4. The preloaded CLK did not start the sequence these
-            // discarded frames belonged to. Its empty slots carry no
-            // information about their original DPB. Only mask this view.
-            for (index, slot) in state.slots.iter().enumerate() {
-                if slot.is_none() {
-                    state.known &= !(1 << index);
-                }
-            }
-        }
         let allowed = if !first && !leading(header.obu_type) {
             state.open_refresh.map_or(u16::MAX, |keep| keep.refreshed)
         } else {

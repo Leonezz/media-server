@@ -299,6 +299,115 @@ fn svt_regular_intra() -> Av2Obu {
 }
 
 #[test]
+fn only_discarded_leading_frames_can_lack_pre_access_history() {
+    let mut warm = Av2TemporalAssembler::default();
+    assemble(&mut warm, vec![td(), seq(), clk()]).unwrap();
+    for (mut assembler, cold) in [(warm, false), (Av2TemporalAssembler::default(), true)] {
+        let unit = assemble(
+            &mut assembler,
+            vec![
+                td(),
+                seq(),
+                svt_hidden_open(),
+                open_with_refs(4, 2, None, &[1], true),
+            ],
+        )
+        .unwrap();
+        assert_eq!(unit.frames()[1].info().ref_long_term_id, [1]);
+        let show = Av2Obu::try_new(
+            Av2ObuHeader::new(Kind::LeadingSef),
+            show_slot(7, 3).payload().clone(),
+        )
+        .unwrap();
+        let result = assemble(&mut assembler, vec![td(), show]);
+        if cold {
+            let leading = result.unwrap();
+            assert!(leading.frames()[0].is_discarded());
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Av2CodecError::FrameHeader { offset: 2, source }
+                if matches!(*source, Av2CodecError::InvalidField { field: "frame_to_show_map_idx", value: 7 }))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_discarded_sef_snapshot_does_not_clear_known_empty_slots_permanently() {
+    let mut a = Av2TemporalAssembler::default();
+    let unit = assemble(&mut a, vec![td(), seq(), svt_hidden_clk(), svt_open()]).unwrap();
+    let mut sources = Av2ReferenceSources::<usize>::default();
+    for (i, f) in unit.frames().iter().enumerate() {
+        sources.observe(f, i == 0, i);
+    }
+    let show = Av2Obu::try_new(
+        Av2ObuHeader::new(Kind::LeadingSef),
+        show_slot(7, 1).payload().clone(),
+    )
+    .unwrap();
+    let leading = assemble(&mut a, vec![td(), show.clone()]).unwrap();
+    let frame = &leading.frames()[0];
+    assert!(frame.is_discarded());
+    let inspect = |state: &Av2ReferenceState| {
+        Av2FrameInfo::inspect_bytes_with(
+            show.payload().clone(),
+            Av2FrameContext {
+                header: show.header(),
+                sequence: frame.config().sequence(),
+                multi_frame: None,
+                references: Some(state),
+                first_picture_in_tu: true,
+            },
+        )
+        .parsed
+    };
+    let committed = sources.snapshot().restore();
+    assert!(inspect(&committed).is_err());
+    assert!(inspect(&sources.snapshot_for(frame).restore()).is_ok());
+    assert_eq!(sources.observe(frame, true, 2), None);
+    assert_eq!(sources.snapshot().restore(), committed);
+    assemble(&mut a, vec![td(), svt_regular_intra()]).unwrap();
+    assert!(assemble(&mut a, vec![td(), show_slot(7, 6)]).is_err());
+}
+
+#[test]
+fn a_hidden_closed_key_must_be_available_to_the_open_access_layer() {
+    let mut a = Av2TemporalAssembler::default();
+    for warm in [false, true] {
+        let mut state = a.clone();
+        let unit = assemble(
+            &mut state,
+            vec![
+                td(),
+                output::embedded_sequence(true),
+                svt_hidden_clk(),
+                in_embedded_layer(open_with_refs(4, 2, None, &[0], true), 1),
+            ],
+        )
+        .unwrap();
+        assert!(!unit.is_closed_random_access(), "warm={warm}");
+        assert_eq!(
+            unit.decode_step(),
+            codec_av2::assembly::Av2DecodeStep::Continue
+        );
+        if !warm {
+            let ok = assemble(
+                &mut a,
+                vec![
+                    td(),
+                    output::embedded_sequence(true),
+                    svt_hidden_clk(),
+                    open_with_refs(4, 2, None, &[0], true),
+                ],
+            )
+            .unwrap();
+            assert!(ok.is_closed_random_access());
+        }
+    }
+}
+
+#[test]
 fn an_open_access_point_can_import_a_hidden_long_term_key() {
     // AVM v1.0.0 displays the OLK and the regular picture exactly once.
     // Both reconstructions match the unmodified SVT key picture.

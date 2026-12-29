@@ -419,13 +419,11 @@ impl Unit {
             return Ok(());
         }
         let layer = parameters.layer(x);
-        if layer.entry == Entry::Fresh
-            && frame.info.ref_long_term_id.iter().any(|&id| {
-                !layer
-                    .references
-                    .has_long_term(frame.config.syntax(), frame.header, id)
-            })
-        {
+        if frame.info.ref_long_term_id.iter().any(|&id| {
+            !layer
+                .references
+                .has_long_term(frame.config.syntax(), frame.header, id)
+        }) {
             self.missing_keys |= 1 << x;
         }
         frame.output_transition = layer
@@ -468,10 +466,11 @@ impl Unit {
                 .map_err(|e| e.at_frame(record.offset))?;
         }
         layer.references.bind_parameters(h, &config);
+        let leading_history = layer.references.leading_context(discard_leading);
         let info = read_info(
             record,
             &config,
-            &layer.references,
+            leading_history.as_ref().unwrap_or(&layer.references),
             self.first_kind.is_none(),
         )?;
         if let Some(required) = imports {
@@ -758,11 +757,14 @@ fn classify(
         // §§7.4.4–5. Check even keys that the RAP retains for a later
         // picture. A supplied hidden key can itself be the first frame.
         let closed = first.header.obu_type == Kind::ClosedLoopKey;
+        // A hidden CLK may itself be an import for a later OLK. Its
+        // presence cannot supply an ID unavailable to the target layer.
+        let keys_available = missing_keys & bit == 0;
         let cold = ready
             && layer.entry == Entry::Fresh
-            && missing_keys & bit == 0
+            && keys_available
             && random_access_kind(first.header.obu_type);
-        let restart = closed || cold;
+        let restart = closed && keys_available || cold;
         if cold && !closed {
             non_closed |= bit;
         }
