@@ -104,8 +104,15 @@ pub(super) fn write(
         && let Some(table) = weights
     {
         let params = |list: usize| {
-            let index = lists[list].as_ref().map_or(-1, |reference| reference.index);
-            table.params(list, index, component, dst.bit_depth)
+            // §7.4.8 requires a weight entry for every active slot,
+            // even when the flags in that entry infer default weights.
+            // Only an unused direction may omit its parameters.
+            let index = match &lists[list] {
+                None => -1,
+                Some(r) if table.entry(list, r.index).is_some() => r.index,
+                Some(_) => return Err(DecodeError::InconsistentPicture),
+            };
+            Ok(table.params(list, index, component, dst.bit_depth))
         };
         let denom = if chroma {
             table.chroma_log2_denom
@@ -120,8 +127,8 @@ pub(super) fn write(
             l0.is_some(),
             l1.is_some(),
             denom,
-            params(0),
-            params(1),
+            params(0)?,
+            params(1)?,
             dst.bit_depth,
         )
         .map_err(backend)?
@@ -492,6 +499,11 @@ mod tests {
         write(&refs, 3, rect, 0, Some(&weights), &mut dst).unwrap();
         assert_eq!(dst.samples[3], 171);
         let before = dst.samples.clone();
+        // Explicit weighting would require the missing L0 slot.
+        assert!(matches!(
+            write(&refs, 0, rect, 0, Some(&weights), &mut dst),
+            Err(DecodeError::InconsistentPicture)
+        ));
         assert!(write(&refs, BCW_W_LUT.len() as u8, rect, 0, None, &mut dst).is_err());
         assert!(write(&[None, None], 0, rect, 0, None, &mut dst).is_err());
         assert_eq!(dst.samples, before);
@@ -536,11 +548,14 @@ mod tests {
             write(&lists, 0, rect, component, Some(&table), &mut dst).unwrap();
             assert!(dst.samples.iter().all(|&p| p == expected));
         }
-        // A PH table can signal fewer weights than active references.
+        // A missing active entry must never select inferred weights.
         lists[1].as_mut().unwrap().index = 2;
         let mut dst = PicturePlane::filled_bd(8, 8, 0, 10);
-        write(&lists, 0, rect, 0, Some(&table), &mut dst).unwrap();
-        assert!(dst.samples.iter().all(|&p| p == 128));
+        assert!(matches!(
+            write(&lists, 0, rect, 0, Some(&table), &mut dst),
+            Err(DecodeError::InconsistentPicture)
+        ));
+        assert!(dst.samples.iter().all(|&p| p == 0));
     }
 
     #[test]

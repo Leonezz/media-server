@@ -2832,24 +2832,151 @@ fn scaled_affine_amvp_distinguishes_inherited_and_constructed_spatial_predictors
 }
 
 #[test]
-fn scaled_affine_amvp_rejects_weight_tables_activated_after_the_first_picture() {
-    // Enable weighted biprediction in the SPS. Replace only the upper
-    // PPS at POC 1 and insert default pred_weight_table syntax into
-    // both remaining upper slices. VTM still produces the L0 samples.
-    let mut data = scaled_affine_later();
-    data[558] = 0x55;
-    let mut pps = data[565..584].to_vec();
-    pps[12] = 0xe4;
-    for offset in [1243, 944] {
-        data.splice(offset..offset + 2, [0x5b, 0x03, 0x78]);
+fn scaled_affine_amvp_uses_the_pps_activated_after_the_first_picture() {
+    // Replace only layer 3's PPS at POC 1. VTM 24.0 uses the default
+    // weights in one stream and L0 Y/Cb/Cr weights 3/3/1 in the other.
+    for (header, hash) in [
+        (
+            &[0x5b, 0x03, 0x78][..],
+            "6f821ed76205f74bb1159fcb85becceffca05d42220ddea89b00d0ba6dca746c",
+        ),
+        (
+            &[
+                0x59, 0xbd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x72, 0x07, 0xd8, 0x19, 0x50, 0x1c, 0x8d,
+                0xe0,
+            ][..],
+            "34204f6a62ab5cc1c5d4ea32dfe71865ea4bcb36c440d1c4e17b2d5a4a90ed9a",
+        ),
+    ] {
+        let mut data = scaled_affine_later();
+        data[558] = 0x55;
+        let mut pps = data[565..584].to_vec();
+        pps[12] = 0xe4;
+        for offset in [1243, 944] {
+            data.splice(offset..offset + 2, header.iter().copied());
+        }
+        data.splice(934..934, pps);
+        let aus = without_suffix_sei(&data);
+        check_resampled_outputs(
+            &aus,
+            [
+                "f93e3b0529c5f9c06104c4c195260428078d2b88a7f5437904920b9fb16e1c2f",
+                hash,
+            ],
+            |i, _, top| {
+                let upper = aus[i].pictures().nth(2).unwrap();
+                assert_eq!(upper.slices()[0].controls.weights.is_some(), i != 0);
+                if i != 0 {
+                    assert_eq!(
+                        top.subblock_at(0, 0),
+                        Some([direct_vector(i)(0, -98), None])
+                    );
+                }
+            },
+        );
     }
-    data.splice(934..934, pps);
+}
+
+#[test]
+fn scaled_affine_uses_the_coded_weight_slot_even_for_repeated_ilrps() {
+    // VTM 24.0, B slices, QP 40. Both slots in both lists reference
+    // layer 2. POC 1 uses L1[1], POC 2 uses L0[1] and L1[0]. The
+    // first stream weights the selected slots, omitting bcw_idx. In
+    // the second only unused slots carry weights at POC 2, so the
+    // re-encoded CABAC includes bcw_idx 4 (§7.3.11.5).
+    for (first, second, weighted, hash) in [
+        (
+            &[
+                0xd1, 0x2f, 0xdf, 0xd2, 0x37, 0xe8, 0xcc, 0x05, 0x2a, 0x03, 0xe3, 0x09, 0x20, 0x33,
+                0x30, 0x2e, 0xf9, 0x4a, 0x80, 0xdc, 0xc0, 0x47, 0x90, 0x3e, 0xc0, 0xca, 0x80, 0xe4,
+                0x6f, 0x22, 0xd8, 0xd9, 0x2d, 0xcc, 0x99, 0x5a, 0x0f, 0x40,
+            ][..],
+            &[
+                0xd1, 0x2f, 0xdf, 0xd2, 0x37, 0xe8, 0xcc, 0x05, 0x2a, 0x03, 0xe3, 0x09, 0x20, 0x33,
+                0x30, 0x2e, 0xf9, 0x03, 0xec, 0x0c, 0xa8, 0x0e, 0x45, 0x2a, 0x03, 0x73, 0x01, 0x1e,
+                0x6f, 0x3a, 0xcd, 0xda, 0xb8, 0xfb, 0x93, 0x17, 0x40,
+            ][..],
+            true,
+            "37143cf2411a7776d322cef365402d854e9e43a11b0455e0e74db42e9f4e7022",
+        ),
+        (
+            &[
+                0xd1, 0x2f, 0xdf, 0xd2, 0x37, 0xec, 0x24, 0x80, 0xcc, 0xc0, 0xba, 0x8c, 0xc0, 0x52,
+                0xa0, 0x3e, 0x51, 0x03, 0xec, 0x0c, 0xa8, 0x0e, 0x46, 0xf0, 0x22, 0xd8, 0xd9, 0x2d,
+                0xcc, 0x99, 0x5a, 0x0f, 0x40,
+            ][..],
+            &[
+                0xd1, 0x2f, 0xdf, 0xd2, 0x37, 0x4c, 0x24, 0x80, 0xcc, 0xc0, 0xba, 0xa4, 0x0f, 0xb0,
+                0x32, 0xa0, 0x39, 0x1b, 0xc0, 0x3a, 0xcd, 0xda, 0xb8, 0xfb, 0xa1, 0x29, 0x96,
+            ][..],
+            false,
+            "5029706dbbb5ede1f35f8726a8cb5a90a5568ef277f8ce0c908a781d8833ef55",
+        ),
+    ] {
+        let mut data = AFFINE_LATER.to_vec();
+        data[558] = 0x55;
+        data.splice(1240..1251, second.iter().copied());
+        data.splice(941..953, first.iter().copied());
+        data.splice(608..613, [0x68, 0x92, 0xd6, 0x6c, 0x07, 0xf8]);
+        data.splice(
+            575..583,
+            [0x0a, 0xba, 0xe4, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
+        );
+        let aus = without_suffix_sei(&data);
+        check_resampled_outputs(
+            &aus,
+            [
+                "f93e3b0529c5f9c06104c4c195260428078d2b88a7f5437904920b9fb16e1c2f",
+                hash,
+            ],
+            |i, _, top| {
+                if i == 0 {
+                    return;
+                }
+                let upper = aus[i].pictures().nth(2).unwrap();
+                let wp = upper.slices()[0].controls.weights.as_ref().unwrap();
+                assert_eq!(
+                    wp.delta_chroma_offset_l1[2 - i],
+                    weighted.then_some([-50, 57])
+                );
+                if i == 2 {
+                    assert_eq!(wp.delta_luma_weight_l0[1], weighted.then_some(-1));
+                }
+                let slot_one = Some(Translation {
+                    ref_idx: 1,
+                    ..direct_vector(i)(0, 82).unwrap()
+                });
+                let pair = if i == 1 {
+                    [None, slot_one]
+                } else {
+                    [slot_one, direct_vector(i)(0, 0)]
+                };
+                assert_eq!(top.subblock_at(60, 60), Some(pair));
+            },
+        );
+    }
+}
+
+#[test]
+fn resampled_gpm_still_rejects_weights_when_the_middle_picture_first_uses_it() {
+    // Give layer 2 a 62×64 reference and default weights. VTM first
+    // uses GPM there at POC 1, after an ordinary weighted picture.
+    let mut data = CHAIN_COL.to_vec();
+    data[342] = 0x7a;
+    data[360] = 0xb9;
+    data.splice(1081..1083, [0x6c, 0x0d, 0xe0]);
+    data.splice(792..794, [0x59, 0xb0, 0x37, 0x80]);
+    data.splice(395..397, [0x6c, 0x07, 0xf8]);
+    data.splice(
+        152..160,
+        [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
+    );
     let aus = without_suffix_sei(&data);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for _ in 0..2 {
         decoder.decode_without_block_maps(&aus[0]).unwrap();
         assert!(matches!(
-            failure(decoder.decode(&aus[1]), Some(2)),
+            failure(decoder.decode(&aus[1]), Some(1)),
             DecodeError::Unsupported("RPR subblock, geometric or combined prediction")
         ));
         assert!(matches!(
@@ -2909,7 +3036,7 @@ fn scaled_inherited_affine_preserves_the_above_then_left_chain() {
 }
 
 #[test]
-fn scaled_affine_accepts_zero_inheritance_but_rejects_explicit_weights() {
+fn scaled_affine_weights_apply_to_zero_constructed_and_inherited_candidates() {
     // Recode the three upper PHs without TMVP and remove each SH's
     // collocated-list bit. All CABAC bytes remain unchanged.
     let mut data = AFFINE_INHERITED.to_vec();
@@ -2922,9 +3049,46 @@ fn scaled_affine_accepts_zero_inheritance_but_rejects_explicit_weights() {
         575..583,
         [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
     );
+    let weighted = |first: &[u8], later: &[u8]| {
+        let mut data = data.clone();
+        data[558] = 0x55;
+        data[577] = 0xe4;
+        for offset in [1224, 931] {
+            data.splice(offset..offset + 2, later.iter().copied());
+        }
+        data.splice(612..614, first.iter().copied());
+        without_suffix_sei(&data)
+    };
     // At POC 0 the Zero, Const5 and both InheritedA entries all
     // have zero CPMVs, including in the 62×64 scaling window.
+    // H.266 §7.4.9 (144) clips the derived offset, after applying the
+    // weight. Clipping the signalled deltas first changes 5,120 chroma
+    // samples in this VTM 24.0 sequence while leaving every Y sample intact.
+    let extremes = weighted(
+        &[
+            0x10, 0x5c, 0x02, 0x02, 0x03, 0xf8, 0x07, 0xf0, 0x03, 0xf8, 0x00, 0x80, 0x80, 0x10,
+            0x07, 0x01, 0xfc, 0x01, 0x01, 0x00, 0x80, 0x80, 0x10, 0x04, 0x07, 0xf0, 0x03, 0xf8,
+            0x1f, 0xe0,
+        ],
+        &[
+            0x58, 0x41, 0x70, 0x08, 0x08, 0x0f, 0xe0, 0x1f, 0xc0, 0x0f, 0xe0, 0x02, 0x02, 0x00,
+            0x40, 0x1c, 0x07, 0xf0, 0x04, 0x04, 0x02, 0x02, 0x00, 0x40, 0x10, 0x1f, 0xc0, 0x0f,
+            0xe0, 0xde,
+        ],
+    );
+    for au in &extremes {
+        let top = au.pictures().nth(2).unwrap();
+        let wp = top.slices()[0].controls.weights.as_ref().unwrap();
+        assert_eq!(wp.delta_chroma_offset_l0[0], Some([508, -512]));
+        assert_eq!(wp.delta_chroma_offset_l1[0], Some([-512, 508]));
+        assert_eq!(wp.delta_chroma_weight_l0[0], Some([127, -128]));
+        assert_eq!(wp.delta_chroma_weight_l1[0], Some([-128, 127]));
+    }
     for (aus, hash) in [
+        (
+            extremes,
+            "404bf0394fd6ab5c70a7365a6300b13ac3f9178223d12af22eaa116dfe34d0ca",
+        ),
         (
             native,
             "3715767725abdd6a01fe47efb91e4604c90747eea3b3c660c106317b4b0f08a6",
@@ -2932,6 +3096,23 @@ fn scaled_affine_accepts_zero_inheritance_but_rejects_explicit_weights() {
         (
             without_suffix_sei(&data),
             "491169134ad9042d83d9c9b0596c4d2add657a5b1f181e0e0dee249c9d54d009",
+        ),
+        (
+            weighted(&[0xc0, 0x7f, 0x80], &[0x5b, 0x03, 0x78]),
+            "491169134ad9042d83d9c9b0596c4d2add657a5b1f181e0e0dee249c9d54d009",
+        ),
+        (
+            weighted(
+                &[
+                    0x6f, 0x61, 0x24, 0x06, 0x66, 0x05, 0xdc, 0x81, 0xf6, 0x06, 0x54, 0x07, 0x21,
+                    0xfe,
+                ],
+                &[
+                    0x59, 0xbd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x72, 0x07, 0xd8, 0x19, 0x50, 0x1c,
+                    0x8d, 0xe0,
+                ],
+            ),
+            "424bebadf66b18deeb65f17f6d2c31ea3a4b07f47f4c99ffd37b70f004e2dc24",
         ),
     ] {
         check_resampled_outputs(
@@ -2950,15 +3131,23 @@ fn scaled_affine_accepts_zero_inheritance_but_rejects_explicit_weights() {
             },
         );
     }
-    // Enable weighted biprediction in the upper SPS/PPS and insert
-    // a default pred_weight_table in each SH. VTM gives the same
-    // samples, but explicit weights remain outside this sampler.
-    data[558] = 0x55;
-    data[577] = 0xe4;
-    for offset in [1224, 931] {
-        data.splice(offset..offset + 2, [0x5b, 0x03, 0x78]);
+}
+
+#[test]
+fn resampled_gpm_with_weights_cannot_publish_a_partial_chain() {
+    // VTM 24.0 uses GPM at (24,0) in the first upper picture.
+    // Disable upper TMVP, use a 62×64 window and signal default
+    // pred_weight_table entries in all three upper slices.
+    let mut data = CHAIN_COL.to_vec();
+    data[531] = 0x7a;
+    for start in [1172, 882] {
+        data.splice(start..start + 5, [0xd1, 0x25, 0xac, 0xd8, 0x1b, 0xc0]);
     }
-    data.splice(612..614, [0xc0, 0x7f, 0x80]);
+    data.splice(582..587, [0x68, 0x91, 0x6b, 0x36, 0x03, 0xfc]);
+    data.splice(
+        549..557,
+        [0x0a, 0xba, 0xe4, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
+    );
     let bad = without_suffix_sei(&data);
     let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);

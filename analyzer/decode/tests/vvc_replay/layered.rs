@@ -667,14 +667,36 @@ fn scaled_inherited_affine_keeps_the_original_middle_record_across_two_cus() {
     }
     above[674..682].copy_from_slice(&[0x0a, 0xba, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
     above[820..823].copy_from_slice(&[0x64, 0x1d, 0xe8]);
-    let s = open("inherited.vvc", ended(&without_hashes(&above)));
-    let frames = assemblies(&s).unwrap().frames();
+    let plain = open("inherited.vvc", ended(&without_hashes(&above)));
     let mut cursor = playback().video();
+    let unweighted = ready(&mut cursor, &plain, 2);
+    // Non-default luma and chroma weights change the samples while
+    // keeping the same original control points and motion references.
+    above[657] = 0x55;
+    above[676] = 0xe4;
+    for start in [1504, 1153] {
+        above.splice(
+            start..start + 2,
+            [
+                0x59, 0xbd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x72, 0x07, 0xd8, 0x19, 0x50, 0x1c, 0xbe,
+            ],
+        );
+    }
+    above.splice(
+        710..712,
+        [
+            0x6f, 0x61, 0x24, 0x06, 0x66, 0x05, 0xdc, 0x81, 0xf6, 0x06, 0x54, 0x07, 0x21, 0xfe,
+        ],
+    );
+    let s = open("weighted.vvc", ended(&without_hashes(&above)));
+    let frames = assemblies(&s).unwrap().frames();
     let last = ready(&mut cursor, &s, 8);
     let DecodeState::Ready(image) = select(&mut cursor, &s, 2) else {
         panic!("missing resampled inherited affine PU")
     };
     assert!(image.picture_hash.is_none());
+    assert_ne!(image.planes, unweighted);
+    assert_eq!(image.planes, ready(&mut playback().video(), &s, 2));
     let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
     for (x, y, dx_16, dy_16) in [(0, 32, 192, -98), (32, 32, 48, -114), (60, 60, -64, -254)] {
         assert_eq!(units.at(x, y).unwrap().motion, SpatialMotion::Subblock);
@@ -748,17 +770,18 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let mut scaled = scaled_affine_pairs();
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
-    // Disable upper TMVP, use a 62×64 scaling window and signal
-    // explicit, default weights in all upper slices (VTM 24.0).
-    let mut data = AFFINE_INHERITED.to_vec();
-    data[558] = 0x55;
-    for start in [1221, 928] {
-        data.splice(start..start + 4, [0xd1, 0x2b, 0x5b, 0x03, 0x78]);
+    // VTM 24.0 uses GPM at (24,0) in the first upper picture.
+    // Disable upper TMVP, use a 62×64 window and signal default
+    // pred_weight_table entries in all three upper slices.
+    let mut data = CHAIN_COL.to_vec();
+    data[531] = 0x7a;
+    for start in [1172, 882] {
+        data.splice(start..start + 5, [0xd1, 0x25, 0xac, 0xd8, 0x1b, 0xc0]);
     }
-    data.splice(608..613, [0x68, 0x92, 0xd6, 0xc0, 0x7f, 0x80]);
+    data.splice(582..587, [0x68, 0x91, 0x6b, 0x36, 0x03, 0xfc]);
     data.splice(
-        575..583,
-        [0x0a, 0xba, 0xe4, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
+        549..557,
+        [0x0a, 0xba, 0xe4, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
     );
     let unsupported = without_hashes(&data);
     for (bad, failed, reason) in [
