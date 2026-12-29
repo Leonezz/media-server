@@ -17,6 +17,10 @@ macro_rules! documents {
 }
 
 documents! {
+    (T81_1992, ItuT, Specification, "ITU-T T.81", "1992-09", "Information technology – Digital compression and coding of continuous-tone still images – Requirements and guidelines",
+        Some("https://www.itu.int/rec/T-REC-T.81-199209-I/en")),
+    (T871_2011, ItuT, Specification, "ITU-T T.871", "2011-05", "Information technology – Digital compression and coding of continuous-tone still images – JPEG File Interchange Format (JFIF)",
+        Some("https://www.itu.int/rec/T-REC-T.871-201105-I/en")),
     (H222_0_V9, ItuT, Specification, "ITU-T H.222.0", "2023-08", "Generic coding of moving pictures and associated audio information — Systems",
         Some("https://www.itu.int/rec/T-REC-H.222.0-202308-S/en")),
     (H264_V15, ItuT, Specification, "ITU-T H.264", "2024-08", "Advanced video coding for generic audiovisual services",
