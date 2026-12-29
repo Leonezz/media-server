@@ -358,3 +358,83 @@ impl MixedProf {
         data
     }
 }
+
+// VTM 24.0 BinEncoder_Std, QP 35. At (0,0) a six-parameter AMVP
+// selects the native middle picture at slot 1 on the indicated list.
+// The scaled base uses slot 0 on the other list. Both later B pictures
+// reference the previous upper picture on both lists (STRP, delta −1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SpatialProf {
+    L0,
+    L1,
+}
+
+impl SpatialProf {
+    // DecoderApp -p 2. All three Y/Cb/Cr pictures with PROF off/on,
+    // then the number of changed luma samples per picture.
+    pub const VTM: [(Self, [&str; 2], [usize; 3]); 2] = [
+        (
+            Self::L0,
+            [
+                "843640de584f803c9e65ef25f7e178ce7f88c0b410afa12a9c7992c46c91c658",
+                "2d5e1a7eb4effe61e182a1a2820e529eb7f12f538fa6112b8080e111de886df5",
+            ],
+            [350, 350, 350],
+        ),
+        (
+            Self::L1,
+            [
+                "9ea34c7098cff6c06048e8da74c818f6343201669d9a42ed48e3a1ad302b903d",
+                "a8a477a885087866ed1aabe095608747342ebaee6781d7c4e9582d8328ac1c51",
+            ],
+            [311, 311, 324],
+        ),
+    ];
+
+    pub fn upper(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = prof_amvp_without_tmvp();
+        match self {
+            Self::L0 => {
+                // PH explicitly disables TMVP. Keep ph_mvd_l1_zero_flag.
+                if disable_prof {
+                    data[584] |= 0x40;
+                }
+                for start in [884, 1175] {
+                    data[start..start + 5].copy_from_slice(&[0x24, 0xd3, 0x36, 0x06, 0xf0]);
+                }
+                data.splice(
+                    614..623,
+                    [0xf5, 0x34, 0x0a, 0xdd, 0xb1, 0x46, 0x85, 0x53, 0xa0, 0x1c],
+                );
+            }
+            Self::L1 => {
+                // Disable TMVP in the SPS and remove the flag from all
+                // three picture headers. Signal the nonzero MVDs on L1.
+                for start in [883, 1174] {
+                    data[start..start + 6].copy_from_slice(&[0xd2, 0x49, 0xa6, 0x6c, 0x0d, 0xe0]);
+                }
+                let ph = if disable_prof { 0xa3 } else { 0x23 };
+                data.splice(
+                    584..623,
+                    [
+                        ph, 0xe9, 0xf5, 0x48, 0xdf, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xea, 0x33, 0x01,
+                        0x4a, 0x80, 0xf9, 0xe4, 0x0f, 0xb0, 0x32, 0xa0, 0x39, 0x14, 0xa8, 0x0d,
+                        0xcc, 0x04, 0x78, 0xff, 0xf5, 0x2f, 0x79, 0x58, 0xb2, 0xae, 0xa4, 0xac,
+                        0x32, 0xd1, 0x06,
+                    ],
+                );
+                data.splice(533..540, [0xf2, 0x3f, 0xbe, 0xbb, 0x18, 0x81]);
+            }
+        }
+        data
+    }
+}
+
+pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
+    let mut smvd = SpatialProf::L0.upper(false);
+    let mut shifted = smvd.clone();
+    smvd[534] |= 0x40; // sps_smvd_enabled_flag
+    // A unit ratio with scaling offsets (+1, −1) on layer 0.
+    shifted[152..161].copy_from_slice(&[0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62]);
+    [smvd, shifted]
+}

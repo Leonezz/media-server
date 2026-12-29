@@ -3805,57 +3805,132 @@ fn check_const4_grid(top: &BlockMap) {
     }
 }
 
+fn check_prof_pair(
+    upper: impl Fn(bool) -> Vec<u8>,
+    expected: [&str; 2],
+    changed: [usize; 3],
+    explicit: bool,
+    tmvp: Option<bool>,
+) -> Vec<Picture> {
+    let [off, on] = [true, false].map(|disabled| {
+        let aus = without_suffix_sei(&upper(disabled));
+        let pu = aus[0].pictures().nth(2).unwrap();
+        assert_eq!(pu.picture_header().ph_prof_disabled_flag, Some(disabled));
+        assert_eq!(pu.picture_header().ph_temporal_mvp_enabled_flag, tmvp);
+        assert_eq!(pu.config().picture().pps_weighted_bipred_flag, explicit);
+        let weights = pu.slices()[0].controls.weights.as_ref();
+        assert_eq!(weights.is_some(), explicit);
+        if let Some(w) = weights {
+            assert!(w.delta_luma_weight_l0[0].is_some());
+            assert!(w.delta_luma_weight_l1[0].is_some());
+        }
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        let mut hash = Sha256::new();
+        let upper: Vec<_> = aus
+            .iter()
+            .map(|au| {
+                let p = decoder.decode(au).unwrap().pop().unwrap().unwrap();
+                assert!(p.hash_checks().next().is_none());
+                hash_samples(&mut hash, &p);
+                p
+            })
+            .collect();
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            expected[usize::from(!disabled)]
+        );
+        upper
+    });
+    assert_eq!(on.len(), changed.len());
+    for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+        assert_eq!(a.block_map().unwrap(), b.block_map().unwrap());
+        for c in 0..3 {
+            let differences = a
+                .rows(c)
+                .flatten()
+                .zip(b.rows(c).flatten())
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(differences, if c == 0 { changed[i] } else { 0 });
+        }
+    }
+
+    on
+}
+
 #[test]
 fn mixed_affine_prof_refines_only_native_luma_before_weighting() {
     use gpm::MixedProf;
 
     for (case, expected, changed) in MixedProf::VTM {
-        let [off, on] = [true, false].map(|disabled| {
-            let aus = without_suffix_sei(&case.upper(disabled));
-            let pu = aus[0].pictures().nth(2).unwrap();
-            assert_eq!(pu.picture_header().ph_prof_disabled_flag, Some(disabled));
-            let explicit = case != MixedProf::DefaultL1;
-            assert_eq!(pu.config().picture().pps_weighted_bipred_flag, explicit);
-            let weights = pu.slices()[0].controls.weights.as_ref();
-            assert_eq!(weights.is_some(), explicit);
-            if let Some(w) = weights {
-                assert!(w.delta_luma_weight_l0[0].is_some());
-                assert!(w.delta_luma_weight_l1[0].is_some());
-            }
-            let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-            let mut hash = Sha256::new();
-            let upper: Vec<_> = aus
-                .iter()
-                .map(|au| {
-                    let p = decoder.decode(au).unwrap().pop().unwrap().unwrap();
-                    assert!(p.hash_checks().next().is_none());
-                    hash_samples(&mut hash, &p);
-                    p
-                })
-                .collect();
-            assert_eq!(
-                format!("{:x}", hash.finalize()),
-                expected[usize::from(!disabled)]
-            );
-            upper
-        });
-        for (i, (a, b)) in off.iter().zip(&on).enumerate() {
-            assert_eq!(a.block_map().unwrap(), b.block_map().unwrap());
-            for c in 0..3 {
-                let differences = a
-                    .rows(c)
-                    .flatten()
-                    .zip(b.rows(c).flatten())
-                    .filter(|(a, b)| a != b)
-                    .count();
-                assert_eq!(differences, if i == 0 && c == 0 { changed } else { 0 });
-            }
-        }
+        let on = check_prof_pair(
+            |disabled| case.upper(disabled),
+            expected,
+            [changed, 0, 0],
+            case != MixedProf::DefaultL1,
+            Some(true),
+        );
         let map = on[0].block_map().unwrap();
         if case == MixedProf::CroppedL1 {
             assert_eq!((map.crop.x, map.crop.y, on[0].size()), (2, 4, (60, 58)));
         }
         check_const4_grid(map);
+    }
+}
+
+#[test]
+fn spatial_prof_preserves_both_slots_and_feeds_the_next_upper_picture() {
+    use gpm::SpatialProf;
+
+    for (case, expected, changed) in SpatialProf::VTM {
+        let l0 = case == SpatialProf::L0;
+        let pictures = check_prof_pair(
+            |disabled| case.upper(disabled),
+            expected,
+            changed,
+            true,
+            l0.then_some(false),
+        );
+        let first = pictures[0].block_map().unwrap();
+        let mv = direct_vector(0);
+        for y in (0..32).step_by(4) {
+            for x in (0..32).step_by(4) {
+                let native = Some(Translation {
+                    ref_idx: 1,
+                    ..mv(2 - y, 2 + x).unwrap()
+                });
+                let scaled = mv(0, 0);
+                let pair = if l0 {
+                    [native, scaled]
+                } else {
+                    [scaled, native]
+                };
+                assert_eq!(first.subblock_at(x as u32, y as u32), Some(pair));
+            }
+        }
+        for (previous, picture) in pictures[1..].iter().enumerate() {
+            assert_eq!(
+                picture.block_map().unwrap().at(0, 0).unwrap().motion,
+                InterMotion::Translational([direct_vector(previous)(0, 0); 2])
+            );
+        }
+    }
+}
+
+#[test]
+fn spatial_prof_leaves_scaled_affine_and_ciip_controls_unchanged() {
+    let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
+    for (data, hash) in [
+        (
+            gpm::mixed_dual_ciip_upper(false),
+            "aac7001651dab195c0980ad46c8fcb416898d6e6862ded81ed805237425b29ca",
+        ),
+        (
+            gpm::prof_amvp_without_tmvp(),
+            "7cc7ceba6f49bb5463998106fa148b06152ffd186ea48183ce583fa9038360db",
+        ),
+    ] {
+        check_resampled_outputs(&without_suffix_sei(&data), [middle, hash], |_, _, _| {});
     }
 }
 
@@ -3916,19 +3991,44 @@ fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restar
 }
 
 #[test]
-fn mixed_prof_without_tmvp_cannot_publish_a_partial_chain() {
-    reject_mixed_prof(&gpm::mixed_dual_ciip_upper(false));
-    reject_mixed_prof(&gpm::prof_amvp_without_tmvp());
+fn spatial_prof_rejects_smvd_and_shifted_references_without_partial_output() {
+    let [smvd, shifted] = gpm::rejected_spatial_prof();
+    reject_mixed_prof(&smvd, "mixed or subpicture RPR");
+    reject_mixed_prof(&shifted, "multiple inter-layer prediction tools");
 }
 
-fn reject_mixed_prof(data: &[u8]) {
+#[test]
+fn spatial_prof_does_not_admit_a_local_slot_beside_a_scaled_ilrp() {
+    let mut data = gpm::SpatialProf::L0.upper(false);
+    // Keep L1 STRP −1. Change only L0 to the scaled base at POC 1 and 2.
+    for start in [885, 1176] {
+        data[start..start + 5].copy_from_slice(&[0x25, 0xa6, 0x6c, 0x0d, 0xe0]);
+    }
+    let bad = without_suffix_sei(&data);
+    let good = without_suffix_sei(&gpm::SpatialProf::L0.upper(false));
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    decoder.decode(&bad[0]).unwrap();
+    assert!(matches!(
+        failure(decoder.decode_without_block_maps(&bad[1]), Some(2)),
+        DecodeError::Unsupported("mixed or subpicture RPR")
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&good[1]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &good {
+        decoder.decode(au).unwrap();
+    }
+}
+
+fn reject_mixed_prof(data: &[u8], reason: &str) {
     let bad = without_suffix_sei(data);
     let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     let check = |result| {
         assert!(matches!(
             failure(result, Some(2)),
-            DecodeError::Unsupported("mixed or subpicture RPR")
+            DecodeError::Unsupported(found) if found == reason
         ));
     };
     check(decoder.decode_without_block_maps(&bad[0]));

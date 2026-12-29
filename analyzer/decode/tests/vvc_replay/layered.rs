@@ -758,7 +758,7 @@ fn scaled_affine_amvp_replays_l1_then_two_distinct_vectors_from_the_same_picture
 fn replay_weighted_upper(
     data: &[u8],
     expected: &str,
-    check: impl Fn(usize, [FrameId; 2], &dyn analyzer_playback::CodingUnits),
+    check: impl Fn(usize, [FrameId; 2], Option<FrameId>, &dyn analyzer_playback::CodingUnits),
 ) {
     let s = open("weighted.vvc", ended(&without_hashes(data)));
     let frames = assemblies(&s).unwrap().frames();
@@ -779,7 +779,12 @@ fn replay_weighted_upper(
             }
         }
         let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
-        check(i, [frames[i - 2].record, frames[i - 1].record], units);
+        check(
+            i,
+            [frames[i - 2].record, frames[i - 1].record],
+            i.checked_sub(3).map(|j| frames[j].record),
+            units,
+        );
     }
     assert_eq!(format!("{:x}", hash.finalize()), expected);
     assert_eq!(ready(&mut cursor, &s, last_index), last);
@@ -790,7 +795,7 @@ fn weighted_gpm_replays_the_upper_picture_with_its_original_merge_sources() {
     replay_weighted_upper(
         &weighted_gpm_upper(true),
         "b6d2a3c029d21dd4c626beb70ff13b0d8d9010e4afbc60e009610e3111458758",
-        |i, [_, source], units| {
+        |i, [_, source], _, units| {
             if i == 5 {
                 return;
             }
@@ -822,7 +827,7 @@ fn resampled_ciip_replays_the_original_merge_and_inherited_affine_source() {
     replay_weighted_upper(
         &weighted_ciip_upper(true),
         "797cf34c4c6c004a2981c21722bc503826009dc79c67225cdd21155b8c4b0aee",
-        |i, [_, source], units| {
+        |i, [_, source], _, units| {
             if i != 2 {
                 return;
             }
@@ -879,7 +884,7 @@ fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
             "aac7001651dab195c0980ad46c8fcb416898d6e6862ded81ed805237425b29ca",
         ),
     ] {
-        replay_weighted_upper(&data, hash, |i, [base, middle], units| {
+        replay_weighted_upper(&data, hash, |i, [base, middle], _, units| {
             if i != 2 {
                 return;
             }
@@ -931,7 +936,7 @@ fn weighted_colpic_preserves_both_base_slots_for_sbcol_after_ciip_or_gpm() {
             "1e9c2ba304ac0b7f508aacdb4d979bbf79310a9a46206f5227f17b35f2cce825",
         ),
     ] {
-        replay_weighted_upper(&data, hash, |i, [base, middle], units| {
+        replay_weighted_upper(&data, hash, |i, [base, middle], _, units| {
             if i != 2 {
                 return;
             }
@@ -982,7 +987,7 @@ fn temporal_affine_candidates_keep_their_actual_reference_layers() {
         replay_weighted_upper(
             &gpm::temporal_affine_upper(sbcol),
             hash,
-            |i, [base, middle], units| {
+            |i, [base, middle], _, units| {
                 if i != 2 {
                     return;
                 }
@@ -1011,7 +1016,7 @@ fn temporal_affine_candidates_keep_their_actual_reference_layers() {
     replay_weighted_upper(
         &gpm::temporal_const3_upper(CHAIN_SBCOL),
         "086a40a7c2454bd58737bbdc23e87c4099d0f65032b2a2ea9ee81b310b9f0a34",
-        |_, [base, middle], units| {
+        |_, [base, middle], _, units| {
             let mv = |id, dx_16| {
                 Some(SpatialTranslation {
                     source: ReferenceSource::Coded(id),
@@ -1040,7 +1045,7 @@ fn temporal_affine_replay_keeps_single_list_and_distinct_layer_sources() {
     use gpm::TemporalAffine::{self, Amvp, Const2, Const4};
 
     for (case, hash) in TemporalAffine::VTM {
-        replay_weighted_upper(&case.upper(true), hash, |i, [base, middle], units| {
+        replay_weighted_upper(&case.upper(true), hash, |i, [base, middle], _, units| {
             if i != 2 {
                 return;
             }
@@ -1078,7 +1083,7 @@ fn mixed_prof_replay_keeps_both_sources_in_coded_grid_order() {
     use gpm::MixedProf;
 
     for (case, [_, hash], _) in MixedProf::VTM {
-        replay_weighted_upper(&case.upper(false), hash, |i, [base, middle], units| {
+        replay_weighted_upper(&case.upper(false), hash, |i, [base, middle], _, units| {
             if i != 2 {
                 return;
             }
@@ -1110,6 +1115,47 @@ fn mixed_prof_replay_keeps_both_sources_in_coded_grid_order() {
 }
 
 #[test]
+fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
+    use gpm::SpatialProf;
+
+    for (case, [_, hash], _) in SpatialProf::VTM {
+        replay_weighted_upper(
+            &case.upper(false),
+            hash,
+            |i, [base, middle], previous, units| {
+                let mv = |id, poc, slot, dx_16, dy_16| {
+                    Some(SpatialTranslation {
+                        source: ReferenceSource::Coded(id),
+                        poc,
+                        slot,
+                        dx_16,
+                        dy_16,
+                    })
+                };
+                if let Some(id) = previous {
+                    let prior = mv(id, (i / 3) as i32 - 1, 0, 0, 0);
+                    assert_eq!(
+                        units.at(0, 0).unwrap().motion,
+                        SpatialMotion::Translational([prior; 2])
+                    );
+                    return;
+                }
+                for (pos, dx, dy) in [(0, 2, 2), (28, -26, 30)] {
+                    let native = mv(middle, 0, 1, dx, dy);
+                    let scaled = mv(base, 0, 0, 0, 0);
+                    let pair = if case == SpatialProf::L0 {
+                        [native, scaled]
+                    } else {
+                        [scaled, native]
+                    };
+                    assert_eq!(units.subblock_at(pos, pos).unwrap().vectors, pair);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -1121,12 +1167,15 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let mut scaled = scaled_affine_pairs();
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
-    let mixed = without_hashes(&gpm::mixed_dual_ciip_upper(false));
-    let amvp = without_hashes(&gpm::prof_amvp_without_tmvp());
+    let [smvd, shifted] = gpm::rejected_spatial_prof().map(|data| without_hashes(&data));
     let temporal = without_hashes(&gpm::shifted_temporal_dual_ciip_upper(true));
     for (bad, failed, reason) in [
-        (mixed.as_slice(), 2, Some("mixed or subpicture RPR")),
-        (amvp.as_slice(), 2, Some("mixed or subpicture RPR")),
+        (smvd.as_slice(), 2, Some("mixed or subpicture RPR")),
+        (
+            shifted.as_slice(),
+            2,
+            Some("multiple inter-layer prediction tools"),
+        ),
         (
             temporal.as_slice(),
             2,

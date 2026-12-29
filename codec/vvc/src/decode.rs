@@ -1129,13 +1129,13 @@ fn mixed_references_supported<S, T>(
     }
     // §8.5.5.9. The direct sampler applies PROF independently to
     // each selected slot. Layered preflight still checks both source
-    // PUs, the signalled native ColPic and each scaling window.
+    // PUs and their scaling windows. With TMVP it also validates
+    // the native ColPic. Without it no temporal candidate is built.
     let [refs] = batch.references.as_slice() else {
         return false;
     };
     matches!(sampling, Sampling::PerSample(RowSyntax::Walker))
         && layered::direct_tools(au)
-        && au.picture_header().ph_temporal_mvp_enabled_flag == Some(true)
         // §8.5.6.3.3. The backend lifts the integer halo by 14 − BitDepth.
         // The required minimum shift of 2 holds through 12 bits.
         && au.config().sequence().prefix.sample_format
