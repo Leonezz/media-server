@@ -54,7 +54,23 @@ impl VvcOperatingPoint {
     }
 }
 
+impl VvcSequenceHeader {
+    pub(super) fn common_picture_timing(&self) -> bool {
+        self.timing_hrd
+            .as_ref()
+            .and_then(|hrd| hrd.general.general_same_pic_timing_in_all_ols_flag)
+            == Some(true)
+    }
+}
+
 impl VvcVideoParameters {
+    pub(super) fn common_picture_timing(&self) -> bool {
+        self.general_timing_hrd
+            .as_ref()
+            .and_then(|hrd| hrd.general_same_pic_timing_in_all_ols_flag)
+            == Some(true)
+    }
+
     fn default_ols_index(&self) -> VvcCodecResult<u16> {
         let (index, _) = self
             .output_layer_sets
@@ -103,6 +119,7 @@ pub(super) enum LayerChoice {
 pub(super) enum OperatingPoints {
     Implicit(u8),
     Explicit {
+        same_timing: bool,
         default: u16,
         choices: Box<[LayerChoice]>,
     },
@@ -147,6 +164,7 @@ impl OperatingPoints {
             choices.push(choice);
         }
         Ok(Self::Explicit {
+            same_timing: video.common_picture_timing(),
             default: video.default_ols_index()?,
             choices: choices.into_boxed_slice(),
         })
@@ -198,6 +216,19 @@ impl OperatingPoints {
 }
 
 impl VvcConfig {
+    // §7.4.6.1: all signalled general_timing_hrd_parameters() in the
+    // bitstream are identical. A single-layer OLS can signal it in the SPS.
+    pub(super) fn common_picture_timing(&self) -> bool {
+        self.sequence().common_picture_timing()
+            || matches!(
+                self.operating_points(),
+                OperatingPoints::Explicit {
+                    same_timing: true,
+                    ..
+                }
+            )
+    }
+
     /// Resolve a single-layer OLS against this SPS and the already bound
     /// VPS. An OLS containing this layer alongside others is insufficient.
     pub fn independent_ols_max_tid(&self, index: u16) -> VvcCodecResult<u8> {

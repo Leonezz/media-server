@@ -38,6 +38,7 @@ pub struct VvcSeiMessages {
     // Direct NAL-level facts remain available past the detail budget.
     timing: nesting::Timing,
     contents: nesting::Contents,
+    common_timing_conflict: Option<(u32, u32)>,
     direct_hash: bool,
     direct_vcl: bool,
     required_olss: u16,
@@ -73,6 +74,40 @@ impl VvcSeiMessages {
     /// including omitted nesting details. Layer-only messages impose no bound.
     pub fn validate_ols_count(&self, total_num_olss: usize) -> WireCodecResult<()> {
         nesting::check_ols_count(self.required_olss, total_num_olss)
+    }
+
+    /// H.266 D.2.2. Validate every message before selecting or rewriting
+    /// the NAL. Pass true when the general timing HRD parameters specify
+    /// common picture timing. The parser retains independent details even
+    /// when a complete message violates a composition constraint.
+    pub fn validate_composition(&self, same_pic_timing_in_all_ols: bool) -> Result<(), SeiError> {
+        let conflict = match self.contents {
+            nesting::Contents::Conflict { index, kind } => Some((index, kind)),
+            _ => None,
+        };
+        if same_pic_timing_in_all_ols
+            && let Some((index, kind)) = self.common_timing_conflict
+            && conflict.is_none_or(|(prior, _)| index < prior)
+        {
+            let reason = if kind == nesting::SCALABLE_NESTING {
+                "nested PT with common picture timing"
+            } else {
+                "common picture timing requires PT-only SEI NAL"
+            };
+            return Err(SeiError::Message {
+                index,
+                kind,
+                source: WireCodecError::InvalidData(reason),
+            });
+        }
+        if let Some((index, kind)) = conflict {
+            return Err(SeiError::Message {
+                index,
+                kind,
+                source: nesting::Contents::error(),
+            });
+        }
+        Ok(())
     }
 
     /// Owned allocations only. The enclosing NAL owns the original EBSP.
@@ -123,19 +158,29 @@ impl VvcSeiMessages {
                 _ => VvcSeiIssue::Invalid("invalid VVC SEI syntax"),
             }));
         }
+        let index = self.messages.len() as u32 + self.omitted_messages;
+        if self.timing.pt && self.timing.has_other_than_pt() {
+            self.common_timing_conflict
+                .get_or_insert((index, header.kind));
+        }
         let contents = match &data {
             SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
                 self.required_olss = self.required_olss.max(sn.required_olss());
+                if sn.nested.timing.pt {
+                    self.common_timing_conflict
+                        .get_or_insert((index, header.kind));
+                }
                 if sn.nested.has_ols_timing() {
                     Contents::NestedTiming
                 } else {
                     Contents::NestedOther
                 }
             }
-            _ if timing.any() || matches!(syntax, VvcPayloadSyntax::Filler) => Contents::DirectOnly,
+            _ if timing.any() => Contents::DirectTiming,
+            _ if matches!(syntax, VvcPayloadSyntax::Filler) => Contents::Filler,
             _ => Contents::Ordinary,
         };
-        let composition = self.contents.observe(contents);
+        let composition = self.contents.observe(contents, index, header.kind);
         let conflict = match &data {
             SeiData::Codec(VvcSeiPayload::DecodedPictureHash(dph)) => {
                 self.hashes.record(dph.hash())

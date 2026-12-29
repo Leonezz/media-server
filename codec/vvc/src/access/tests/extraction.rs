@@ -1363,3 +1363,163 @@ fn au_content_uses_complete_rbsp_bytes_and_resets_at_au_boundaries() {
     }
     assert!(reader.finish().unwrap().is_some());
 }
+
+#[test]
+fn sei_composition_is_checked_between_slices_and_before_filtering_a_layer() {
+    let mixed = checked_prefix(vec![3, 1, 0xff, 42, 1, 0x59]);
+    let mut units = two_slices();
+    units.insert(4, mixed.clone());
+    assert!(VvcAccessUnit::try_new(None, units.clone()).is_err());
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (i, n) in units.into_iter().enumerate() {
+        assert!(splitter.push(n, i).unwrap().is_none());
+    }
+    let mut at = None;
+    assert!(
+        splitter
+            .finish_tracked(|&t| at = Some(t), Err, |_| {})
+            .is_err()
+    );
+    assert_eq!(at, Some(4));
+
+    let source = input();
+    let mut first = source[0].clone();
+    first.insert(13, (second_layer(6, &mixed), 60));
+    assert!(plan(&source, 0).extract_au(first).is_err());
+    // T.35 plus a reserved type can be placed between the slices.
+    let mut valid = two_slices();
+    valid.insert(4, checked_prefix(vec![4, 3, 181, 0, 1, 42, 1, 0x59]));
+    valid.push(nal(SuffixSeiNut, &[3, 1, 0xff, 0x80]));
+    assert!(VvcAccessUnit::try_new(None, valid).is_ok());
+}
+
+fn sps_with_common_pt(common: bool) -> Vec<VvcNalUnit> {
+    let mut units = vtm()[..7].to_vec();
+    // NAL HRD, variable common PT, no DU parameters, zero scales, one
+    // NAL CPB, duration of one tick. The original SPS follows unchanged.
+    let schedule = [if common { 0xa0 } else { 0x80 }, 0x0f, 0x84];
+    units[1] = with_timing(&units[1], 1001, 30000, &schedule);
+    units
+}
+
+#[test]
+fn sei_composition_uses_active_sps_timing_in_each_entry_point() {
+    for common in [false, true] {
+        let mut base = sps_with_common_pt(common);
+        let first = VvcAccessUnit::try_new(None, base.clone()).unwrap();
+        assert_eq!(
+            first
+                .config()
+                .sequence()
+                .timing_hrd
+                .as_ref()
+                .unwrap()
+                .general
+                .general_same_pic_timing_in_all_ols_flag,
+            Some(common)
+        );
+        let plan = VvcIndependentSubBitstream::for_config(
+            first.config(),
+            VvcOperatingPoint::try_new(0, 0).unwrap(),
+            base.iter().map(VvcNalUnit::header),
+        )
+        .unwrap();
+        base.insert(5, checked_prefix(vec![0, 1, 0x59, 1, 1, 0x51]));
+        assert_eq!(VvcAccessUnit::try_new(None, base.clone()).is_err(), common);
+        assert_eq!(
+            plan.extract_au(base.iter().cloned().zip(0..).collect())
+                .is_err(),
+            common
+        );
+        let mut splitter = VvcAccessUnitSplitter::default();
+        for (i, nal) in base.into_iter().enumerate() {
+            assert!(splitter.push(nal, i).unwrap().is_none());
+        }
+        let mut at = None;
+        assert_eq!(
+            splitter
+                .finish_tracked(|&t| at = Some(t), Err, |_| {})
+                .is_err(),
+            common
+        );
+        if common {
+            assert_eq!(at, Some(5));
+        }
+    }
+}
+
+#[test]
+fn sei_composition_preserves_common_pt_when_the_full_stream_has_other_layers() {
+    let pt = checked_prefix(vec![1, 1, 0xe0]);
+    let nested = checked_prefix(vec![133, 4, 0xb8, 1, 1, 0xe0]);
+    for common in [false, true] {
+        let mut source = sps_with_common_pt(common);
+        source.insert(5, pt.clone());
+        let mut reader = VvcAccessUnitSplitter::default();
+        let mut survey = VvcLayerSurvey::default();
+        // A later CVS has a VPS and layers 0 and 3. C.6 step 9 uses
+        // the entire stream. Common timing applies to both CVSs.
+        let mut groups = Vec::new();
+        for (i, nal) in source
+            .into_iter()
+            .chain(input().remove(0).into_iter().map(|(n, _)| n))
+            .enumerate()
+        {
+            survey.observe(nal.header());
+            groups.extend(reader.push(nal, i).unwrap());
+        }
+        groups.extend(reader.finish().unwrap());
+        assert_eq!(groups.len(), 2);
+        let au = groups.remove(0);
+        let plan = survey.select(&au, None, None).unwrap();
+        let projected = plan.extract_au(au.into_units()).unwrap();
+        assert_eq!(
+            projected
+                .iter()
+                .any(|(n, t)| *t.original() == 5 && n == &pt),
+            common
+        );
+        let plan = survey
+            .select(
+                &groups[0],
+                Some(VvcOperatingPoint::try_new(0, 0).unwrap()),
+                None,
+            )
+            .unwrap();
+        // During replay an OLS 0 wrapper could be lifted only if timing
+        // is not common. A forbidden nested PT must fail before rewriting.
+        let rewritten = plan.rewrite().apply(&nested);
+        if common {
+            assert!(matches!(rewritten, Err(VvcCodecError::Sei(_))));
+        } else {
+            assert_eq!(rewritten.unwrap(), pt);
+        }
+    }
+}
+
+#[test]
+fn sei_composition_honours_bitstream_timing_across_cvs_and_resets_on_failure() {
+    let mut second = vtm()[..7].to_vec();
+    second.insert(5, checked_prefix(vec![0, 1, 0x59, 1, 1, 0x51]));
+    let mut split = VvcAccessUnitSplitter::default();
+    let mut assemble = VvcAccessUnitAssembler::default();
+    // The second IDR replaces the first SPS without signalling a new
+    // general_timing_hrd_parameters(). The bitstream-level flag still applies.
+    for (i, nal) in sps_with_common_pt(true)
+        .into_iter()
+        .chain(second.clone())
+        .enumerate()
+    {
+        assert_eq!(assemble.push(nal.clone(), i).unwrap().is_some(), i == 7);
+        assert_eq!(split.push(nal, i).unwrap().is_some(), i == 7);
+    }
+    assert!(assemble.finish().is_err());
+    assert!(split.finish().is_err());
+    // Each failure resets the parser. No timing from a previous input leaks.
+    for (i, nal) in second.into_iter().enumerate() {
+        assert!(assemble.push(nal.clone(), i).unwrap().is_none());
+        assert!(split.push(nal, i).unwrap().is_none());
+    }
+    assert!(assemble.finish().unwrap().is_some());
+    assert!(split.finish().unwrap().is_some());
+}

@@ -83,6 +83,7 @@ impl<T> VvcPhysicalAccessUnit<T> {
 }
 
 pub(super) struct PhysicalVideo {
+    pub(super) same_timing: bool,
     pub(super) vps: Option<VvcNalUnit>,
     pub(super) layer: VvcLayerId,
     pub(super) max_tid: u8,
@@ -196,7 +197,11 @@ impl SourceSequence {
             .iter()
             .filter(|pu| pu.single_subpicture)
             .fold(0, |m, pu| m | bit(pu.layer));
-        let mut contents = AuSei::new(if starts_cvs { layers } else { self.layers }, single);
+        let mut contents = AuSei::new(
+            if starts_cvs { layers } else { self.layers },
+            single,
+            video.same_timing,
+        );
         for (i, pu) in pictures.iter().enumerate() {
             let end = pictures.get(i + 1).map_or(units.len(), |next| next.start);
             let group = &units[pu.start..end];
@@ -334,6 +339,9 @@ pub struct VvcAccessUnitSplitter<T> {
     pictures: Option<PhysicalPictures>,
     syntax: [Option<(OrderSyntax, bool)>; 1 << SPS_VPS_ID_BITS],
     graph: Option<(VvcNalUnit, Vec<LayerRules>)>,
+    // §7.4.6.1 makes this signal common across all VPSs and SPSs. Keep
+    // positive evidence from the parameter sets we have actually bound.
+    same_timing: bool,
     order: [LayerOrder; VvcLayerId::MAX_ASSIGNED as usize + 1],
     previous: Option<Picture>,
     // An AUD or OPI proves that the preceding AU ended before the
@@ -356,6 +364,7 @@ impl<T> Default for VvcAccessUnitSplitter<T> {
             pictures: None,
             syntax: [None; 1 << SPS_VPS_ID_BITS],
             graph: None,
+            same_timing: false,
             order: [LayerOrder::default(); VvcLayerId::MAX_ASSIGNED as usize + 1],
             previous: None,
             delimited_after: None,
@@ -646,6 +655,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                                 "different VCL temporal IDs in input AU",
                             ));
                         }
+                        state.video.same_timing |= video.same_timing;
                         state.layers |= layer;
                         state.pictures.push(pu);
                         state.required_htid_plus1 =
@@ -737,19 +747,16 @@ impl<T> VvcAccessUnitSplitter<T> {
             unreachable!()
         };
         let id = prefix.sps_video_parameter_set_id;
-        let video = PhysicalVideo {
-            vps: (id != 0)
-                .then(|| self.sets.get(Slot::Vps(id)).cloned())
-                .transpose()?,
-            layer,
-            max_tid: prefix.sps_max_sublayers_minus1,
-        };
+        let vps = (id != 0)
+            .then(|| self.sets.get(Slot::Vps(id)).cloned())
+            .transpose()?;
         let implicit;
-        let rules = if let Some(vps) = &video.vps {
+        let rules = if let Some(vps) = &vps {
             if !same_vps_content(self.graph.as_ref().map(|(nal, _)| nal), Some(vps)) {
                 let params = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                     vps.payload().clone(),
                 ))?;
+                self.same_timing |= params.common_picture_timing();
                 let rules = (0..=params.additional_layers.len())
                     .map(|i| params.layer_rules(params.layer_id(i).expect("known layer")))
                     .collect::<VvcCodecResult<Vec<_>>>()?;
@@ -774,6 +781,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 let sequence = VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(
                     sps.payload().clone(),
                 ))?;
+                self.same_timing |= sequence.common_picture_timing();
                 *slot.insert((
                     OrderSyntax::new(&sequence),
                     sequence
@@ -843,7 +851,12 @@ impl<T> VvcAccessUnitSplitter<T> {
                     header.nuh_temporal_id_plus1.get()
                 },
             },
-            video,
+            PhysicalVideo {
+                vps,
+                layer,
+                max_tid: prefix.sps_max_sublayers_minus1,
+                same_timing: self.same_timing,
+            },
         ))
     }
 }

@@ -374,40 +374,41 @@ struct NestingRules {
 }
 
 /// D.2.2 also constrains siblings outside an individual wrapper. Direct
-/// filler and timing prohibit nesting. Nested timing may only coexist
-/// with other timing wrappers. Keep this state after the detail budget.
+/// timing can only accompany other direct timing, and filler only other
+/// filler. Preserve the first offending message past the detail budget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Contents {
     #[default]
     Empty,
-    DirectOnly,
+    DirectTiming,
+    Filler,
     Ordinary,
     NestedOther,
     NestedTiming,
-    Conflict,
+    Conflict {
+        index: u32,
+        kind: u32,
+    },
 }
 
 impl Contents {
-    pub(super) fn observe(&mut self, next: Self) -> WireCodecResult<()> {
+    pub(super) fn observe(&mut self, next: Self, index: u32, kind: u32) -> WireCodecResult<()> {
         use Contents::*;
         *self = match (*self, next) {
-            (Conflict, _) => return Ok(()),
+            (Conflict { .. }, _) => return Ok(()),
             (Empty, new) => new,
             (a, b) if a == b => a,
-            (Ordinary, DirectOnly) | (DirectOnly, Ordinary) => DirectOnly,
             (Ordinary, NestedOther) | (NestedOther, Ordinary) => NestedOther,
-            _ => Conflict,
+            _ => Conflict { index, kind },
         };
-        self.check()
-    }
-
-    pub(super) fn check(self) -> WireCodecResult<()> {
-        if self == Self::Conflict {
-            return Err(WireCodecError::InvalidData(
-                "incompatible SEI messages alongside scalable nesting",
-            ));
+        if matches!(self, Conflict { .. }) {
+            return Err(Self::error());
         }
         Ok(())
+    }
+
+    pub(super) fn error() -> WireCodecError {
+        WireCodecError::InvalidData("incompatible messages in one VVC SEI NAL unit")
     }
 }
 
@@ -440,8 +441,12 @@ impl Timing {
         self != Self::default()
     }
 
+    pub(super) fn has_other_than_pt(self) -> bool {
+        self.bp || self.dui || self.sli
+    }
+
     pub(super) fn remove_on_reduction(self, same_pic_timing: bool) -> bool {
-        self.bp || self.dui || self.sli || (self.pt && !same_pic_timing)
+        self.has_other_than_pt() || (self.pt && !same_pic_timing)
     }
 
     // All children in the same wrapper apply to the same OLSs. D.2.2

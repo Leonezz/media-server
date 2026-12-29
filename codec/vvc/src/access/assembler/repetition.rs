@@ -189,6 +189,7 @@ struct Pending<'a> {
 }
 
 pub(in crate::access) struct AuSei<'a> {
+    same_timing: bool,
     layers: u64,
     single: u64,
     pending: Option<Pending<'a>>,
@@ -198,8 +199,9 @@ pub(in crate::access) struct AuSei<'a> {
 impl<'a> AuSei<'a> {
     /// D.2.2 and D.6.2. Without the active SPS we can prove intersections
     /// by ID or whole-layer selection but cannot infer singleton coverage.
-    pub(in crate::access) fn new(layers: u64, single: u64) -> Self {
+    pub(in crate::access) fn new(layers: u64, single: u64, same_timing: bool) -> Self {
         Self {
+            same_timing,
             layers,
             single,
             pending: None,
@@ -211,6 +213,7 @@ impl<'a> AuSei<'a> {
         let VvcSyntax::Sei(messages) = nal.syntax() else {
             return Ok(());
         };
+        messages.validate_composition(self.same_timing)?;
         let mut bytes = None;
         for (header, offset, mask, ids) in messages.layer_payloads(nal.header().nuh_layer_id.get())
         {

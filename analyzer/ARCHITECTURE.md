@@ -1023,8 +1023,12 @@ The [runtime](runtime/src/dependencies/native.rs) tracks each input separately
 and preserves a missing or unverifiable dependency at the requested depth.
 
 - [VVC](../codec/vvc/src/decode.rs) replays from a verified IDR, CRA or GDR.
-  Before layer selection, the assembler counts the messages subject to H.266
-  D.2.2 across direct and nested SEI in the same picture unit. A fifth copy
+  Before layer selection, the assembler checks SEI composition under H.266
+  D.2.2. Filler and direct timing each require their own NAL units.
+  When picture timing is common to all output layer sets, PT messages
+  must be direct and can share a NAL only with other PT messages.
+  The assembler counts restricted repetitions across direct and nested SEI
+  in the same picture unit. A fifth copy
   of the same payload type and RBSP bytes fails even in a discarded layer.
   Within an access unit, layer messages subject to the general equality
   rule must agree on intersecting targets, including whole-layer and

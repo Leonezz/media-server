@@ -609,6 +609,7 @@ enum Sequence {
 pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
     sps_in_cvs: u16,
+    same_timing: bool,
     last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
     operating: OperatingState,
@@ -626,6 +627,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
         Self {
             sets: ParameterSets::default(),
             sps_in_cvs: 0,
+            same_timing: false,
             last: None,
             sequence: Sequence::Start,
             operating: OperatingState::default(),
@@ -690,6 +692,7 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// Seed from an out-of-band configuration or a previously committed AU.
     pub fn with_config(config: VvcConfig) -> Self {
         Self {
+            same_timing: config.common_picture_timing(),
             sets: ParameterSets::from_config(config),
             ..Self::default()
         }
@@ -831,7 +834,9 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .subpictures
                 .as_ref()
                 .is_some_and(|layout| layout.regions.len() > 1);
-            let mut contents = AuSei::new(layer, if multi { 0 } else { layer });
+            // §7.4.6.1 makes signalled timing common to the bitstream.
+            self.same_timing |= picture.config.common_picture_timing();
+            let mut contents = AuSei::new(layer, if multi { 0 } else { layer }, self.same_timing);
             for (nal, tag) in &self.units {
                 if !nal.must_discard()
                     && let Err(error) = contents.observe(nal)

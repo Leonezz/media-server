@@ -143,8 +143,15 @@ impl VvcLayerSurvey {
             ))?;
             let target = video.operating_point(index, tid)?;
             if video.output_layer_sets[usize::from(target.ols_index())].is_multilayer() {
-                return VvcOlsPlan::explicit(vps, target, &video, *self, external.is_some())
-                    .map(VvcOlsSelection::Layered);
+                return VvcOlsPlan::explicit(
+                    vps,
+                    target,
+                    &video,
+                    *self,
+                    external.is_some(),
+                    source.same_timing,
+                )
+                .map(VvcOlsSelection::Layered);
             }
             let scoped = self.restricted_to(
                 (0..=video.additional_layers.len())
@@ -159,6 +166,7 @@ impl VvcLayerSurvey {
         };
         // §C.6 step 9, in contrast, explicitly uses the entire bitstream.
         plan.removes_layers = self.is_multilayer();
+        plan.same_timing |= source.same_timing;
         // Under §8.1.1 the default Htid is an upper bound. A short
         // recording may finish before the highest sublayer appears.
         Ok(VvcOlsSelection::Independent(if external.is_some() {
@@ -239,18 +247,13 @@ impl VvcIndependentSubBitstream {
             let id = video.layer_id(i).expect("VPS layer index");
             present[usize::from(id.get())] = true;
         }
-        let same_timing = video
-            .general_timing_hrd
-            .as_ref()
-            .and_then(|timing| timing.general_same_pic_timing_in_all_ols_flag)
-            .unwrap_or(false);
         Self::survey(
             Some(vps),
             target,
             layer,
             &present,
             video.output_layer_sets.len(),
-            same_timing,
+            video.common_picture_timing(),
             survey,
         )
     }
@@ -263,22 +266,25 @@ impl VvcIndependentSubBitstream {
         headers: impl IntoIterator<Item = VvcNaluHeader>,
     ) -> VvcCodecResult<Self> {
         let layer = config.layer_id();
-        if let Some(vps) = config.vps() {
+        let mut plan = if let Some(vps) = config.vps() {
             let plan = Self::try_new(vps, target, headers)?;
             if plan.layer != layer {
                 return Err(VvcCodecError::picture(
                     "target OLS does not match configuration",
                 ));
             }
-            return Ok(plan);
-        }
-        Self::inferred(
-            layer,
-            config.sequence().prefix.sps_max_sublayers_minus1,
-            target,
-            headers.into_iter().collect(),
-        )?
-        .require_target_sublayer()
+            plan
+        } else {
+            Self::inferred(
+                layer,
+                config.sequence().prefix.sps_max_sublayers_minus1,
+                target,
+                headers.into_iter().collect(),
+            )?
+            .require_target_sublayer()?
+        };
+        plan.same_timing |= config.common_picture_timing();
+        Ok(plan)
     }
 
     fn inferred(
@@ -415,7 +421,7 @@ impl VvcIndependentSubBitstream {
             .enumerate()
             .filter(|(_, tids)| **tids != 0)
             .fold(0, |mask, (i, _)| mask | (1u64 << i));
-        let mut contents = AuSei::new(layers, 0);
+        let mut contents = AuSei::new(layers, 0, self.same_timing);
         for (index, (nal, _)) in units.iter().enumerate() {
             size += nal.encoded_len();
             check_au_size(units.len(), size)?;

@@ -539,6 +539,18 @@ fn late_direct_timing_controls_layer_exemption_and_reduction_independently() {
         let mut raw = [42, 1, 0x5a].repeat(MAX_SEI_MESSAGES);
         raw.extend([kind, 1, 0x59, 0x80]);
         let sei = plain(Prefix, &raw).unwrap();
+        assert!(sei.has_ols_timing());
+        // A reserved message cannot accompany direct timing, even when
+        // the first timing descriptor is beyond the detail budget.
+        assert!(matches!(
+            sei.extract_ols(&raw, 4, 0, &[2], true, false),
+            Err(SeiError::Message { index, kind: code, .. })
+                if index as usize == MAX_SEI_MESSAGES && code == u32::from(kind)
+        ));
+        // Isolate composition and C.6 from the independent PU copy limit.
+        let mut raw = [kind, 1, 0x59].repeat(MAX_SEI_MESSAGES + 1);
+        raw.push(0x80);
+        let sei = plain(Prefix, &raw).unwrap();
         assert_eq!(sei.omitted_messages, 1);
         assert!(sei.has_ols_timing());
         for same in [false, true] {
@@ -633,4 +645,96 @@ fn incompatible_siblings_are_diagnosed_before_promoting_any_children() {
             ..
         })
     ));
+}
+
+#[test]
+fn direct_composition_preserves_the_invalid_message_and_its_wire_boundary() {
+    let filler = &[3, 1, 0xff][..];
+    let t35 = &[4, 3, 181, 0, 1][..];
+    let reserved = &[0xff, 2, 1, 0x59][..];
+    let transfer = &[147, 1, 18][..];
+    for (a, b) in [
+        (filler, reserved),
+        (filler, t35),
+        (filler, transfer),
+        (filler, &[1, 1, 0x59]),
+        (&[203, 1, 0x59], reserved),
+        (&[130, 1, 0x59], t35),
+    ] {
+        for (first, second) in [(a, b), (b, a)] {
+            let raw = [first, second, &[0x80]].concat();
+            let report = inspect(Prefix, &raw);
+            let messages = report.parsed.unwrap();
+            assert_eq!(messages.messages.len(), 2);
+            let kind = messages.messages[1].header.kind;
+            let offending = node(&report.tree, "message[1].payload");
+            assert_eq!(report.tree.diagnostics.len(), 1);
+            assert_eq!(report.tree.diagnostics[0].node_id, offending.id);
+            assert_eq!(
+                offending.span.byte_range(),
+                messages.messages[1].rbsp_offset as usize..raw.len() - 1
+            );
+            for common in [false, true] {
+                assert!(matches!(
+                    messages.validate_composition(common),
+                    Err(SeiError::Message { index: 1, kind: code, .. }) if code == kind
+                ));
+                assert!(
+                    messages
+                        .extract_ols(&raw, 0, 0, &[0], false, common)
+                        .is_err()
+                );
+                assert!(
+                    messages
+                        .extract_subpictures(&raw, 0, 0, &[0], &[1], common)
+                        .is_err()
+                );
+            }
+            // An incomplete following message remains a framing error.
+            let bad = [first, second, &[42, 4, 0x59, 0x80]].concat();
+            assert!(inspect(Prefix, &bad).parsed.is_err());
+        }
+    }
+    for body in [
+        [filler, filler].concat(),
+        [t35, reserved, transfer].concat(),
+        [t35, &[133, 4, 0x18, 42, 1, 0x59]].concat(),
+    ] {
+        let raw = [body.as_slice(), &[0x80]].concat();
+        let (messages, _) = valid(Prefix, &raw);
+        messages.validate_composition(true).unwrap();
+    }
+    let suffix = [filler, t35, &[0x80]].concat();
+    let parsed = inspect(Suffix, &suffix).parsed.unwrap();
+    assert!(parsed.validate_composition(false).is_err());
+}
+
+#[test]
+fn common_picture_timing_checks_the_full_nal_before_reduction() {
+    let pt = &[1, 1, 0x59][..];
+    let bp = &[0, 1, 0x59][..];
+    let dui = &[130, 1, 0x59][..];
+    let nested_bp = &[133, 4, 0xb8, 0, 1, 0x59][..];
+    let nested_pt = &[133, 4, 0xb8, 1, 1, 0x59][..];
+    for (earlier, last) in [(bp, pt), (pt, dui), (nested_bp, nested_pt)] {
+        for before in [1, MAX_SEI_MESSAGES] {
+            let raw = [earlier.repeat(before), last.to_vec(), vec![0x80]].concat();
+            let messages = inspect(Prefix, &raw).parsed.unwrap();
+            messages.validate_composition(false).unwrap();
+            for result in [
+                messages.extract_ols(&raw, 0, 1, &[1], true, true),
+                messages.extract_subpictures(&raw, 0, 0, &[0], &[1], true),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(SeiError::Message { index, kind, .. })
+                        if index as usize == before && kind == u32::from(last[0])
+                ));
+            }
+        }
+    }
+    for raw in [[pt, pt, &[0x80]].concat(), [bp, dui, &[0x80]].concat()] {
+        let (messages, _) = valid(Prefix, &raw);
+        messages.validate_composition(true).unwrap();
+    }
 }

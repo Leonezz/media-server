@@ -107,7 +107,7 @@ impl VvcOlsPlan {
         if !video.output_layer_sets[usize::from(index)].is_multilayer() {
             return Err(VvcCodecError::picture("expected a multi-layer OLS"));
         }
-        Self::explicit(vps, target, &video, survey, false)
+        Self::explicit(vps, target, &video, survey, false, false)
     }
 
     pub(super) fn explicit(
@@ -116,6 +116,7 @@ impl VvcOlsPlan {
         video: &VvcVideoParameters,
         survey: VvcLayerSurvey,
         requested: bool,
+        common_timing: bool,
     ) -> VvcCodecResult<Self> {
         let ols = &video.output_layer_sets[usize::from(target.ols_index())];
         let mut sublayers = [0; LAYERS];
@@ -154,18 +155,13 @@ impl VvcOlsPlan {
         } else {
             usize::from(target.highest_tid())
         };
-        let same_timing = video
-            .general_timing_hrd
-            .as_ref()
-            .and_then(|hrd| hrd.general_same_pic_timing_in_all_ols_flag)
-            .unwrap_or(false);
         Ok(Self {
             vps: vps.detached(),
             rewrite: VvcNalRewrite {
                 target,
                 layers,
                 removes_layers: observed_layers & !layers != 0,
-                same_timing,
+                same_timing: common_timing || video.common_picture_timing(),
             },
             output,
             sublayers,

@@ -95,7 +95,7 @@ impl VvcSeiMessages {
         {
             return Err(WireCodecError::InvalidData("invalid VVC SEI extraction target").into());
         }
-        self.contents.check()?;
+        self.validate_composition(target.same_pic_timing)?;
         let mut output = Messages::new(ebsp);
         let mut promoted_timing = Timing::default();
         let mut remove = false;
@@ -106,11 +106,6 @@ impl VvcSeiMessages {
             {
                 return Err(WireCodecError::InvalidData(
                     "nesting layer is not above nuh_layer_id",
-                ));
-            }
-            if target.same_pic_timing && sn.nested.timing.pt {
-                return Err(WireCodecError::InvalidData(
-                    "nested PT with common picture timing",
                 ));
             }
             let applies = sn.applies_to_ols(target.ols);
