@@ -32,8 +32,10 @@ impl Sampler<'_> {
         refs: &VvcSliceReferences<R>,
     ) -> Result<Option<Projection>> {
         let Some((list, index)) = self.col_slot else {
+            let merge = &info.inter.merge_data;
             if info.pred_mode == CuPredMode::Inter
-                && info.inter.merge_data.gpm_flag
+                && (merge.gpm_flag
+                    || (merge.merge_subblock_flag && walker.sps().tool_flags.affine_enabled_flag))
                 && info.tree == TreeType::SingleTree
                 && self.single_region
                 && self.chroma == VvcChromaFormat::Yuv420
@@ -41,7 +43,10 @@ impl Sampler<'_> {
                 && self.weights.is_none()
                 && geometric::resampled_ilrp(refs)
             {
-                return Geometric::resampled(walker, info, refs).map(Some);
+                if merge.gpm_flag {
+                    return Geometric::resampled(walker, info, refs).map(Some);
+                }
+                return subblock::resampled_zero(walker, info, &self.projected_sbcol).map(Some);
             }
             return Ok(self
                 .mmvd_input(walker, info, refs)?

@@ -2512,49 +2512,123 @@ fn a_truncated_gpm_colpic_discards_the_au_and_allows_a_clean_restart() {
 }
 
 #[test]
-fn a_scaled_affine_colpic_fails_in_the_middle_layer_and_discards_the_au() {
-    let good = projected(AFFINE_PROJECTED);
-    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    // The same 62×64 base window, but now layer 2 uses affine merge.
-    // VTM POC 0, (16,0) 8×32, merge index 1.
+fn affine_padding_resamples_the_middle_colpic_before_the_next_merge() {
+    // VTM 24.0, POC 0, layer 2, (16,0) 8×32. Const6 precedes Zero.
+    // Table 30 gives D_TMP luma checksum 642e for the 62×64 window.
+    // Table 27 would change 40 predictions even though both CPMVs are zero.
     let mut scaled = AFFINE_PAIRS.to_vec();
     scaled.splice(
         152..160,
         [0x0a, 0xba, 0xe0, 0x31, 0xec, 0x85, 0x96, 0x58, 0x80],
     );
-    let reason = "RPR subblock, geometric or combined prediction";
-    let bad = without_suffix_sei(&scaled);
-    let mut order = VvcLayeredOutputOrder::default();
-    let batches = order.observe_au(&bad[0], &[0, 1, 2]).unwrap();
-    let scale = batches[1].batch.references[0].lists[0][0].scale.unwrap();
-    assert_eq!([scale.x, scale.y], [62 << 8, 1 << 14]);
-    assert_eq!(scale.translation, None);
-    let refs = &batches[2].batch.references[0];
-    LayeredDecodeSupport::default()
-        .advance(&bad[0], &batches)
-        .unwrap();
-    assert!(matches!(
-        failure(decoder.decode_without_block_maps(&bad[0]), Some(1)),
-        DecodeError::Unsupported(why) if why == reason
-    ));
-    assert_eq!(
-        refs.collocated,
-        Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
-    );
-    for mut cold in [
-        LayeredDecoder::default(),
-        LayeredDecoder::with_block_maps(0),
+    let mut shifted = AFFINE_PAIRS.to_vec();
+    shifted.splice(152..=152, [0x0a, 0x9e]);
+    for (data, width, expected) in [
+        (
+            scaled,
+            62,
+            [
+                "fe9453fc5a4e3ddb508bbdcbfbcb7e6c7f16024dd978c8de6ca69fb2b54654fa",
+                "1e3807ce1cdf2abbf135cbbaa7afdac0803d4c1f07718ae7a511eab45e109d68",
+            ],
+        ),
+        (
+            shifted,
+            64,
+            [
+                "d6b46b55c65bd3e738ae9ca74343e9ce1e4835e07e94757e4797e8b2068c9bae",
+                "74d1e0a4e3dd374a8c0cb12c7afdc66ba8118af01757aff5169f725c3be7c473",
+            ],
+        ),
     ] {
-        assert!(matches!(
-            failure(cold.decode(&bad[0]), Some(1)),
-            DecodeError::Unsupported(why) if why == reason
-        ));
+        let aus = without_suffix_sei(&data);
+        let batches = VvcLayeredOutputOrder::default()
+            .observe_au(&aus[0], &[0, 1, 2])
+            .unwrap();
+        LayeredDecodeSupport::default()
+            .advance(&aus[0], &batches)
+            .unwrap();
+        let scale = batches[1].batch.references[0].lists[0][0].scale.unwrap();
+        assert!(scale.constraints_active);
+        assert_eq!([scale.x, scale.y], [width << 8, 1 << 14]);
+        assert_eq!(scale.translation, (width == 64).then_some([2, 0]));
+        assert_eq!(
+            batches[2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
+        );
+        check_resampled_outputs(&aus, expected, |i, middle, top| {
+            if i == 0 {
+                // D_REC_CB_LUMA_LF. The unfiltered pair was 819/822.
+                assert_eq!(middle.rows(0).nth(17).unwrap()[15..=16], [820, 821]);
+                let map = middle.block_map().unwrap();
+                let cu = map.at(16, 0).unwrap();
+                assert_eq!(cu.motion, InterMotion::Subblock);
+                assert_eq!((cu.rect.width, cu.rect.height), (8, 32));
+                assert!(cu.merge && !cu.skip);
+                let vector = direct_vector(0);
+                for y in (0..32).step_by(4) {
+                    for x in [16, 20] {
+                        assert_eq!(map.subblock_at(x, y), Some([vector(0, 0); 2]));
+                    }
+                }
+                for (x, dx) in [(24, -16), (28, 16)] {
+                    assert_eq!(
+                        map.at(x, 0).unwrap().motion,
+                        InterMotion::Translational([vector(dx, 0); 2])
+                    );
+                }
+            }
+            check_pairs_and_padding(top, i, true);
+        });
     }
+}
+
+#[test]
+fn scaled_affine_merge_rejects_a_constructed_zero_and_discards_the_au() {
+    // Recode the three upper PHs without TMVP and remove each SH's
+    // collocated-list bit. All CABAC bytes remain unchanged.
+    let mut data = AFFINE_INHERITED.to_vec();
+    data[608..613].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
+    for start in [928, 1221] {
+        data[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x58, 0xde]);
+    }
+    // Native control. At POC 0 all four CUs have two identical
+    // zero-motion lists, including the constructed and inherited ones.
+    let native = without_suffix_sei(&data);
+    check_resampled_outputs(
+        &native,
+        [
+            "f93e3b0529c5f9c06104c4c195260428078d2b88a7f5437904920b9fb16e1c2f",
+            "3715767725abdd6a01fe47efb91e4604c90747eea3b3c660c106317b4b0f08a6",
+        ],
+        |i, _, top| {
+            if i == 0 {
+                for (x, y) in [(0, 32), (0, 56), (32, 32), (32, 56)] {
+                    assert_eq!(top.at(x, y).unwrap().motion, InterMotion::Subblock);
+                    assert_eq!(top.subblock_at(x, y), Some([direct_vector(0)(0, 0); 2]));
+                }
+            }
+        },
+    );
+    // Change only the upper PPS window to 62×64. The Zero slot at
+    // (0,32) is valid. Const5 at (0,56) cannot be treated as padding.
+    data.splice(
+        575..583,
+        [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
+    );
+    let bad = without_suffix_sei(&data);
+    let good = projected(AFFINE_PROJECTED);
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let check = |result| {
+        assert!(matches!(
+            failure(result, Some(2)),
+            DecodeError::Unsupported("scaled affine merge requires zero padding")
+        ));
+    };
+    check(decoder.decode_without_block_maps(&bad[0]));
+    check(LayeredDecoder::with_block_maps(0).decode(&bad[0]));
     verified(decoder.decode(&good[0]).unwrap());
-    assert!(matches!(
-        failure(decoder.decode(&bad[0]), Some(1)),
-        DecodeError::Unsupported(why) if why == reason
-    ));
+    check(decoder.decode(&bad[0]));
     for next in [&bad[1], &good[1]] {
         assert!(matches!(
             failure(decoder.decode(next), None),

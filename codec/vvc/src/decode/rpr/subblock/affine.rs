@@ -125,6 +125,48 @@ fn inherited(
         .map_err(backend)
 }
 
+impl Spatial {
+    fn read(walker: &CtuWalker<'_, '_>, info: &LeafCuInfo, prior: &ProjectedSbCol) -> Result<Self> {
+        Ok(Self {
+            corners: prior.spatial(
+                walker.motion_field(),
+                info,
+                walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2,
+            )?,
+            inherited: inherited(walker, info)?,
+        })
+    }
+}
+
+// With TMVP disabled neither SbCol nor the fourth corner is present.
+// A constructed or inherited candidate can also have zero CPMVs.
+pub(super) fn check_padding(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+    prior: &ProjectedSbCol,
+) -> Result<()> {
+    let spatial = Spatial::read(walker, info, prior)?;
+    let list = candidates(
+        info,
+        spatial,
+        false,
+        None,
+        walker.sps().tool_flags.six_param_affine_enabled_flag,
+        walker.cu_tool_flags().max_num_subblock_merge_cand,
+    );
+    require_padding(&list, info.inter.merge_data.merge_subblock_idx)
+}
+
+fn require_padding(list: &SubblockMergeList, index: u32) -> Result<()> {
+    match list.pick(index) {
+        Some((Zero, _)) => Ok(()),
+        Some(_) => Err(DecodeError::Unsupported(
+            "scaled affine merge requires zero padding",
+        )),
+        None => Err(DecodeError::InconsistentPicture),
+    }
+}
+
 pub(super) fn prepare<R>(
     walker: &CtuWalker<'_, '_>,
     refs: &VvcSliceReferences<R>,
@@ -139,14 +181,7 @@ pub(super) fn prepare<R>(
             "inter-layer affine merge requires native 4:2:0 ILRPs",
         ));
     }
-    let spatial = Spatial {
-        corners: prior.spatial(
-            walker.motion_field(),
-            info,
-            tools.log2_parallel_merge_level_minus2 + 2,
-        )?,
-        inherited: inherited(walker, info)?,
-    };
+    let spatial = Spatial::read(walker, info, prior)?;
     let temporal = if tools.six_param_affine_enabled_flag {
         super::super::temporal::affine_corners(input)
     } else {
@@ -388,6 +423,37 @@ mod tests {
         };
         info.inter.merge_data.merge_subblock_idx = index;
         info
+    }
+
+    #[test]
+    fn zero_motion_in_inherited_and_constructed_slots_is_not_padding() {
+        let mut both = vector(0);
+        both.pred_flag_l1 = true;
+        both.ref_idx_l1 = 0;
+        let mut points = spatial([corner(Some(both)), corner(Some(both)), corner(None)]);
+        let (_, zero) = candidates(&cu(1), points, false, None, false, 5)
+            .pick(1)
+            .unwrap();
+        points.inherited[0] = InheritedAffineCandidate {
+            available: true,
+            cand: zero,
+        };
+        let list = candidates(&cu(0), points, false, None, false, 5);
+        assert_eq!(list.kinds, [InheritedA, Const(5), Zero, Zero, Zero]);
+        for i in 0..2 {
+            let (_, cand) = list.pick(i).unwrap();
+            assert_eq!(cand.cpmvs_l0.cpmvs, zero.cpmvs_l0.cpmvs);
+            assert_eq!(cand.cpmvs_l1.cpmvs, zero.cpmvs_l1.cpmvs);
+            assert!(matches!(
+                require_padding(&list, i),
+                Err(DecodeError::Unsupported(_))
+            ));
+        }
+        require_padding(&list, 2).unwrap();
+        assert!(matches!(
+            require_padding(&list, 5),
+            Err(DecodeError::InconsistentPicture)
+        ));
     }
 
     #[test]

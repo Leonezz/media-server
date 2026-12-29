@@ -254,6 +254,34 @@ impl Collocated<'_> {
     }
 }
 
+// §8.5.5.2 (686–695). Both active lists of a B slice use slot
+// zero, default weights and the four-parameter model with zero CPMVs.
+fn zero_padding() -> Result<MvField> {
+    temporal_merge(Some(MotionVector::ZERO), Some(MotionVector::ZERO))
+        .ok_or(DecodeError::InconsistentPicture)
+}
+
+pub(super) fn resampled_zero(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+    prior: &ProjectedSbCol,
+) -> Result<Projection> {
+    if [info.cb_width, info.cb_height]
+        .iter()
+        .any(|&n| !(SIDE..=walker.layout().ctb_size_y).contains(&n) || !n.is_power_of_two())
+    {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    affine::check_padding(walker, info, prior)?;
+    let count = info.cb_width / SIDE * (info.cb_height / SIDE);
+    let grid = Grid {
+        fields: vec![zero_padding()?; count as usize],
+        history: walker.hmvp_table().entries.clone(),
+        prediction: Some(LumaFilter::Affine),
+    };
+    Ok(Projection::Leaf(*info, Expected::Subblocks(grid)))
+}
+
 pub(super) fn prepare<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     refs: &VvcSliceReferences<R>,
@@ -336,8 +364,7 @@ pub(super) fn prepare<R: Copy>(
     let mut scaled = false;
     // With affine disabled there is only SbCol or the zero padding
     // candidate. (725–726) substitute the centre only if both lists fail.
-    let zero = temporal_merge(Some(MotionVector::ZERO), Some(MotionVector::ZERO))
-        .ok_or(DecodeError::InconsistentPicture)?;
+    let zero = zero_padding()?;
     let field_at = |pos, offset, mark_ilrp, centre: Option<MvField>| -> Result<MvField> {
         Ok(match centre {
             Some(c) => col.at(pos, offset, mark_ilrp)?.unwrap_or(c),

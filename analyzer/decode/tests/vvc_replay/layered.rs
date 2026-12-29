@@ -573,6 +573,48 @@ fn a_resampled_gpm_colpic_replays_the_middle_record_and_both_sbcol_lists() {
     assert_eq!(ready(&mut cursor, &broken, 17), last);
 }
 
+fn scaled_affine_pairs() -> Vec<u8> {
+    let mut data = AFFINE_PAIRS.to_vec();
+    data.splice(
+        152..160,
+        [0x0a, 0xba, 0xe0, 0x31, 0xec, 0x85, 0x96, 0x58, 0x80],
+    );
+    data
+}
+
+#[test]
+fn resampled_affine_padding_replays_the_base_and_middle_motion_sources() {
+    let s = open(
+        "padding.vvc",
+        ended(&without_hashes(&scaled_affine_pairs())),
+    );
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let last = ready(&mut cursor, &s, 8);
+    for (i, x, y, dx_16, dy_16) in [(1, 16, 0, 0, 0), (2, 40, 16, -72, -8)] {
+        let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
+            panic!("missing affine PU {i}")
+        };
+        assert!(image.picture_hash.is_none());
+        let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+        let cu = units.at(x, y).unwrap();
+        assert_eq!(cu.motion, SpatialMotion::Subblock);
+        assert!(cu.merge);
+        let mv = Some(SpatialTranslation {
+            source: ReferenceSource::Coded(frames[i - 1].record),
+            poc: 0,
+            slot: 0,
+            dx_16,
+            dy_16,
+        });
+        assert_eq!(
+            units.subblock_at(x, y).unwrap().vectors,
+            [mv, if i == 1 { mv } else { None }]
+        );
+    }
+    assert_eq!(ready(&mut cursor, &s, 8), last);
+}
+
 #[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
@@ -582,15 +624,32 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     // Remove only CABAC bytes from the top VCL at POC 0. All three
     // pictures and both direct reference slots are still indexed.
     let damaged = [&CHAIN_MULTI[..592], &CHAIN_MULTI[607..]].concat();
-    // A 62×64 window on the base requires resampling the middle
-    // layer's affine merge. The upper PU names it as ColPic.
-    let mut scaled = AFFINE_PAIRS.to_vec();
-    scaled.splice(
-        152..160,
-        [0x0a, 0xba, 0xe0, 0x31, 0xec, 0x85, 0x96, 0x58, 0x80],
+    let mut scaled = scaled_affine_pairs();
+    scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
+    let truncated = without_hashes(&scaled);
+    // Recode the three upper PHs without TMVP and remove each SH's
+    // collocated-list bit. All CABAC bytes remain unchanged.
+    let mut data = AFFINE_INHERITED.to_vec();
+    data[608..613].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
+    for start in [928, 1221] {
+        data[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x58, 0xde]);
+    }
+    // The 62×64 upper PPS window puts a true Zero before an
+    // unsupported Const5 candidate with exactly the same zero CPMVs.
+    data.splice(
+        575..583,
+        [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
     );
-    let unsupported = without_hashes(&scaled);
-    for (bad, failed) in [(unsupported.as_slice(), 1), (damaged.as_slice(), 2)] {
+    let unsupported = without_hashes(&data);
+    for (bad, failed, reason) in [
+        (
+            unsupported.as_slice(),
+            2,
+            Some("scaled affine merge requires zero padding"),
+        ),
+        (truncated.as_slice(), 1, None),
+        (damaged.as_slice(), 2, None),
+    ] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
         let frames = assemblies(&session).unwrap().frames();
         for i in [1, 2, 8] {
@@ -602,12 +661,10 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
             assert_eq!(missing_prereq.stage(), "picture.decode");
             let cause =
                 yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq);
-            if failed == 1 {
+            if let Some(expected) = reason {
                 assert!(matches!(
                     cause,
-                    Some(codec_vvc::decode::DecodeError::Unsupported(
-                        "RPR subblock, geometric or combined prediction"
-                    ))
+                    Some(codec_vvc::decode::DecodeError::Unsupported(found)) if *found == expected
                 ));
             } else {
                 assert!(matches!(

@@ -259,7 +259,9 @@ impl<'a> Sampler<'a> {
                 let Some(filter) = grid.prediction else {
                     return Ok(());
                 };
-                if walker.sps().tool_flags.affine_enabled_flag {
+                // A genuine affine zero candidate remains a valid inherited
+                // neighbour. Only synthetic SbCol control points are excluded.
+                if filter == LumaFilter::Normal && walker.sps().tool_flags.affine_enabled_flag {
                     self.projected_sbcol.record(walker.motion_field(), rect);
                 }
                 return self.reconstruct_samples(walker, leaf, frame, rect, |component, dst| {
