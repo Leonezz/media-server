@@ -611,6 +611,8 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 [MPEG-PS](../analyzer/inputs/src/ingest/mpegps.rs) 优先采用当前节目流映射表（PSM）的编码声明。没有声明时，在重组视频访问单元后按流 ID 确认 AVC 或 HEVC。声明的编码不受支持或缺少可靠依据时，保留视频轨道和原始包，不生成视频样本。`yams-probe info recording.ps --verbose --format json` 可查看流 ID 和限制原因。
 
+MPEG-PS 音频按流 ID 记录配置变化。播放、跳转与语法检查使用样本当时的配置。一个 PES 内有多个 ADTS 帧时，各帧保留自己的时间和音频数据范围。由帧头推导的配置不占用音频样本的字节。
+
 [MP4 中的 FLAC](../analyzer/inputs/src/ingest/mp4/flac.rs) 按 `fLaC` 和 `dfLa` 建立文件轨道索引。可检查原生元数据、声道布局、帧头、子帧和校验值。高采样率以 STREAMINFO 为准。只在完整单描述样本表或原生采样总数能证明结尾时接受短尾块。遇到不支持的布局或损坏的样本，仍可检查其他轨道。[原生解码器](../analyzer/decode/src/flac.rs) 支持按声道检查整数采样和随机定位。试听和浮点 WAV 导出按编辑列表裁剪，采样率上限为 500 kHz，单个窗口最多容纳 23,040,000 个交错采样值。更高采样率仍可做单帧分析。暂不支持 FLAC 的 MP4 片段导出和服务端转封装。
 
 [Apple Lossless（ALAC）](../analyzer/inputs/src/ingest/mp4/alac.rs) 从 MP4、M4A 或 MOV 的 `alac` 样本项读取配置，兼容 QuickTime `wave` 包装和独立的 `chan`。可按采样点检查原始整数、预测器、交错低位、残差和连续零游程。[原生解码器](../analyzer/decode/src/alac.rs) 支持最多 8 声道、每包每声道最多 65,536 个采样，已验证 16、20、24 和 32 位。多声道文件缺少布局时保留编码顺序和独立声道编号。试听与浮点 WAV 导出遵循编辑列表。需要 33 位残差、暂不支持的布局或无法确定采样序号的时间轴会给出诊断。暂不支持 ALAC 的 MP4 片段导出和服务端转封装。

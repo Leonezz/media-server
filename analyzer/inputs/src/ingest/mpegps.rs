@@ -12,12 +12,13 @@ use wire_codec::{ByteReader, WireDecode};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
-    AnalyzerError, CodecKind, TrackCapabilities, TrackCapabilityReason,
+    AnalyzerError, ClockDomain, CodecKind, FrameTime, TrackCapabilities, TrackCapabilityReason,
+    audio::DemuxedAudio,
     errors::AnalyzerResult,
-    ingest::{ContainerConfigs, IngestDraft, Projection, UnitInput},
+    ingest::{ContainerConfigs, IngestDraft, Projection, RecordMetadata, UnitInput},
     model::{
-        FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, SubUnit, SubUnitId,
-        TrackId, TrackKind,
+        FrameId, FrameKind, MediaFrame, MediaTrack, PacketId, PacketRecord, SubUnitId, TrackId,
+        TrackKind,
     },
     source::ByteSource,
 };
@@ -31,6 +32,7 @@ pub fn looks_like_mpegps(bytes: &[u8]) -> bool {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PsFrameRecord {
+    dts_ns: u64,
     pub(crate) payload: Vec<Range<usize>>,
     pub(crate) units: Vec<MpegUnitSpec>,
 }
@@ -60,6 +62,13 @@ pub fn ingest_mpegps(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let raw = source.as_slice();
     let mut draft = IngestDraft::default();
     draft.container_configs.packet_units = Some(project_units);
+    draft.container_configs.project = Some(|configs, id| {
+        let record = configs.mpegps.get(&id)?;
+        Some(RecordMetadata {
+            decode_us: Some((record.dts_ns / 1000) as i64),
+            ..Default::default()
+        })
+    });
 
     let mut demuxer = MpegPsRecordDemuxer::default();
     let mut index = PsIndex::default();
@@ -142,7 +151,7 @@ pub fn ingest_mpegps(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
 #[derive(Default)]
 struct PsIndex {
     video_tracks: HashMap<u8, (PsVideoKind, TrackId)>,
-    audio_tracks: HashMap<u8, TrackId>,
+    audio_tracks: HashMap<u8, (TrackId, DemuxedAudio)>,
     video_pes: HashMap<u8, Vec<PesSpan>>,
 }
 
@@ -240,17 +249,30 @@ impl PsIndex {
                     ));
                 }
             };
-            let id = self
+            let sid = pes.stream_id;
+            if self
                 .audio_tracks
-                .get(&pes.stream_id)
-                .copied()
-                .filter(|id| draft.tracks[id.0 as usize].codec == codec)
-                .unwrap_or_else(|| {
-                    let id = new_track(draft, pes.stream_id, TrackKind::Audio, codec);
-                    self.audio_tracks.insert(pes.stream_id, id);
-                    id
-                });
-            append_frames(draft, id, output.audio, FrameSource::Audio { pes, payload })?;
+                .get(&sid)
+                .is_some_and(|(id, _)| draft.tracks[id.0 as usize].codec != codec)
+            {
+                self.audio_tracks.remove(&sid);
+            }
+            let (id, state) = self.audio_tracks.entry(sid).or_insert_with(|| {
+                (
+                    new_track(draft, sid, TrackKind::Audio, codec),
+                    DemuxedAudio::default(),
+                )
+            });
+            append_frames(
+                draft,
+                *id,
+                output.audio,
+                FrameSource::Audio {
+                    pes,
+                    payload,
+                    state,
+                },
+            )?;
         }
         if let Some((payload, pes)) = current
             && !payload.is_empty()
@@ -287,19 +309,52 @@ fn new_track(draft: &mut IngestDraft, sid: u8, kind: TrackKind, codec: CodecKind
 
 enum FrameSource<'a> {
     Video(&'a [PesSpan], &'a ByteSource),
-    Audio { pes: &'a PesSpan, payload: &'a [u8] },
+    Audio {
+        pes: &'a PesSpan,
+        payload: &'a [u8],
+        state: &'a mut DemuxedAudio,
+    },
+}
+
+/// Locate each NAL in the ordered payload fragments, excluding interleaved PES
+/// packets. The Annex B indexer visits ranges in ascending byte order.
+fn video_locator(
+    spans: &[PesSpan],
+) -> impl FnMut(Range<usize>) -> (Option<PacketId>, Vec<Range<usize>>) + '_ {
+    let mut cursor = spans.iter().peekable();
+    let mut base = 0;
+    move |range: Range<usize>| {
+        let mut parts = Vec::new();
+        let mut packet = None;
+        while let Some(span) = cursor.peek() {
+            let end = base + span.payload_range.len();
+            let left = range.start.max(base);
+            let right = range.end.min(end);
+            if left < right {
+                packet.get_or_insert(span.packet_id);
+                let offset = span.payload_range.start;
+                parts.push(offset + (left - base)..offset + (right - base));
+            }
+            if range.end < end {
+                break;
+            }
+            base = end;
+            cursor.next();
+        }
+        (packet, parts)
+    }
 }
 
 fn append_frames(
     draft: &mut IngestDraft,
     track_id: TrackId,
     frames: Vec<media_core::MediaFrame>,
-    source: FrameSource<'_>,
+    mut source: FrameSource<'_>,
 ) -> AnalyzerResult<()> {
     use media_core::MediaFrame as Output;
-    let pes = match source {
-        FrameSource::Video(spans, _) => spans,
-        FrameSource::Audio { pes, .. } => std::slice::from_ref(pes),
+    let pes = match &source {
+        FrameSource::Video(spans, _) => *spans,
+        FrameSource::Audio { pes, .. } => std::slice::from_ref(*pes),
     };
     let Some((first, last)) = pes.first().zip(pes.last()) else {
         return Err(AnalyzerError::InvalidRange(
@@ -307,130 +362,130 @@ fn append_frames(
         ));
     };
     for frame in frames {
-        let track = &mut draft.tracks[track_id.0 as usize];
-        let kind = match &frame {
-            Output::VideoConfig { config, .. } => {
-                if let Some((width, height)) = config.dimensions() {
-                    track.width = Some(width);
-                    track.height = Some(height);
-                }
-                FrameKind::Config
-            }
-            Output::Video { .. } if frame.is_video_key_frame() => FrameKind::VideoKey,
-            Output::Video { .. } => FrameKind::VideoDelta,
-            Output::AudioConfig { audio_format, .. } => {
-                track.sample_rate = Some(audio_format.sample_rate.as_hz());
-                track.channels = Some(u16::from(audio_format.channels.count()));
-                FrameKind::Config
-            }
-            Output::Audio { frame_info, .. } => {
-                track
-                    .sample_rate
-                    .get_or_insert(frame_info.format.sample_rate.as_hz());
-                track
-                    .channels
-                    .get_or_insert(u16::from(frame_info.format.channels.count()));
-                FrameKind::Audio
-            }
-            Output::Metadata { .. } => continue,
-        };
-        let codec = track.codec.clone();
+        let frame_id = FrameId(draft.frames.len() as u32);
         let len = frame.payload_bytes_len();
         let pts_ns = frame.get_presentation_timestamp_ns();
         let dts_ns = frame.get_decode_timestamp_ns();
-        let frame_id = FrameId(draft.frames.len() as u32);
+        let is_key = frame.is_video_key_frame();
+        let codec = draft.tracks[track_id.0 as usize].codec.clone();
+        let mut sub_units = Vec::new();
+        let mut units = Vec::new();
+        let mut duration_ms = None;
+        let mut damaged = false;
+        let (kind, payload_range, payload) = match (&mut source, frame) {
+            (FrameSource::Video(..), Output::VideoConfig { config, .. }) => {
+                if let Some((width, height)) = config.dimensions() {
+                    let track = &mut draft.tracks[track_id.0 as usize];
+                    track.width = Some(width);
+                    track.height = Some(height);
+                }
+                (FrameKind::Config, 0..0, Vec::new())
+            }
+            (FrameSource::Video(spans, source), Output::Video { .. }) => {
+                let ranges: Vec<_> = spans.iter().map(|p| p.payload_range.clone()).collect();
+                let bytes = source.gather_bytes(&ranges, source.as_slice().len())?;
+                mpeg::index_annex_b(
+                    draft,
+                    frame_id,
+                    codec == crate::codecs::HEVC,
+                    &bytes,
+                    video_locator(spans),
+                    &mut sub_units,
+                    &mut units,
+                )?;
+                let kind = if is_key {
+                    FrameKind::VideoKey
+                } else {
+                    FrameKind::VideoDelta
+                };
+                (
+                    kind,
+                    first.payload_range.start..last.payload_range.end,
+                    ranges,
+                )
+            }
+            (
+                FrameSource::Audio { state, .. },
+                Output::AudioConfig {
+                    config,
+                    audio_format,
+                    ..
+                },
+            ) => {
+                let rec = state.configure(draft, frame_id, audio_format, *config);
+                let track = &mut draft.tracks[track_id.0 as usize];
+                track.sample_rate = Some(rec.rate);
+                track.channels = Some(rec.channels);
+                (rec.kind, 0..0, Vec::new())
+            }
+            (
+                FrameSource::Audio {
+                    state,
+                    payload: bytes,
+                    ..
+                },
+                Output::Audio {
+                    frame_info,
+                    payload,
+                },
+            ) => {
+                let local = wire_codec::subslice_byte_range(bytes, &payload).ok_or_else(|| {
+                    AnalyzerError::InvalidRange("MPEG-PS audio outside its PES payload".to_owned())
+                })?;
+                let start = first.payload_range.start;
+                let range = start + local.start..start + local.end;
+                let rec = state.sample(draft, &frame_info, &payload);
+                duration_ms = rec.duration_ms;
+                damaged = rec.damaged;
+                let track = &mut draft.tracks[track_id.0 as usize];
+                track.sample_rate.get_or_insert(rec.rate);
+                track.channels.get_or_insert(rec.channels);
+                sub_units = rec.index_units(draft, frame_id, range.clone());
+                for &id in &sub_units {
+                    units.push(MpegUnitSpec {
+                        unit: id,
+                        packet: Some(first.packet_id),
+                        target: draft.sub_units[id.0 as usize].inspect_target,
+                        ranges: vec![range.clone()],
+                        span: range.clone(),
+                    });
+                }
+                (rec.kind, range.clone(), vec![range])
+            }
+            (_, Output::Metadata { .. }) => continue,
+            _ => {
+                return Err(AnalyzerError::InvalidRange(
+                    "MPEG-PS media kind and source disagree".to_owned(),
+                ));
+            }
+        };
         let byte_range = if kind == FrameKind::Config {
             0..0
         } else {
             first.packet_range.start..last.packet_range.end
         };
-        let payload_range = match (&source, &frame) {
-            (_, Output::VideoConfig { .. } | Output::AudioConfig { .. }) => 0..0,
-            (FrameSource::Audio { payload: bytes, .. }, Output::Audio { payload, .. }) => {
-                let local = wire_codec::subslice_byte_range(bytes, payload).ok_or_else(|| {
-                    AnalyzerError::InvalidRange("MPEG-PS audio outside its PES payload".to_owned())
-                })?;
-                let start = first.payload_range.start;
-                start + local.start..start + local.end
-            }
-            _ => first.payload_range.start..last.payload_range.end,
-        };
-        let mut sub_units = Vec::new();
-        if !frame.is_sequence_header() {
-            let mut units = Vec::new();
-            let payload = match source {
-                FrameSource::Video(spans, source) => {
-                    let ranges: Vec<_> = spans.iter().map(|p| p.payload_range.clone()).collect();
-                    let bytes = source.gather_bytes(&ranges, source.as_slice().len())?;
-                    let mut cursor = spans.iter().peekable();
-                    let mut base = 0;
-                    mpeg::index_annex_b(
-                        draft,
-                        frame_id,
-                        codec == crate::codecs::HEVC,
-                        &bytes,
-                        |range| {
-                            let mut parts = Vec::new();
-                            let mut packet = None;
-                            while let Some(span) = cursor.peek() {
-                                let end = base + span.payload_range.len();
-                                let left = range.start.max(base);
-                                let right = range.end.min(end);
-                                if left < right {
-                                    packet.get_or_insert(span.packet_id);
-                                    let offset = span.payload_range.start;
-                                    parts.push(offset + (left - base)..offset + (right - base));
-                                }
-                                if range.end < end {
-                                    break;
-                                }
-                                base = end;
-                                cursor.next();
-                            }
-                            (packet, parts)
-                        },
-                        &mut sub_units,
-                        &mut units,
-                    )?;
-                    ranges
-                }
-                FrameSource::Audio { .. } => {
-                    let (sub_kind, target) =
-                        if codec == crate::codecs::G711_PCMA || codec == crate::codecs::G711_PCMU {
-                            (crate::units::G711_FRAME, crate::targets::G711_FRAME)
-                        } else if codec == crate::codecs::G722 {
-                            (crate::units::G722_FRAME, crate::targets::G722_FRAME)
-                        } else {
-                            (
-                                crate::units::AAC_RAW_DATA_BLOCK,
-                                crate::targets::AAC_RAW_DATA_BLOCK,
-                            )
-                        };
-                    let id = SubUnitId(draft.sub_units.len() as u32);
-                    draft.sub_units.push(SubUnit {
-                        id,
-                        frame_id,
-                        kind: sub_kind,
-                        label: format!("PS {kind:?} ({len}B)"),
-                        byte_range: payload_range.clone(),
-                        inspect_target: target,
-                    });
-                    sub_units.push(id);
-                    units.push(MpegUnitSpec {
-                        unit: id,
-                        packet: Some(first.packet_id),
-                        target,
-                        ranges: vec![payload_range.clone()],
-                        span: payload_range.clone(),
-                    });
-                    vec![payload_range.clone()]
-                }
-            };
-            draft
-                .container_configs
-                .mpegps
-                .insert(frame_id, PsFrameRecord { payload, units });
-        }
+        draft.container_configs.mpegps.insert(
+            frame_id,
+            PsFrameRecord {
+                dts_ns,
+                payload,
+                units,
+            },
+        );
+        // Preserve the demuxer's presentation clock, including samples that
+        // start part way through a PES. Milliseconds are only a display value.
+        draft.frame_times.insert(
+            frame_id,
+            FrameTime {
+                domain: ClockDomain::MediaPts {
+                    timescale: 1_000_000_000,
+                },
+                ticks: pts_ns,
+                elapsed_ticks: pts_ns.into(),
+                numerator: 1,
+                denominator: 1_000_000_000,
+            },
+        );
         draft.frames.push(MediaFrame {
             id: frame_id,
             track_id,
@@ -439,14 +494,14 @@ fn append_frames(
             codec,
             dts_ms: (dts_ns / 1_000_000) as i64,
             pts_ms: (pts_ns / 1_000_000) as i64,
-            cts_ms: (pts_ns as i64 - dts_ns as i64) / 1_000_000,
-            duration_ms: None,
+            cts_ms: ((i128::from(pts_ns) - i128::from(dts_ns)) / 1_000_000) as i64,
+            duration_ms,
             byte_range,
             payload_range,
             gop_index: 0,
             sub_units,
             packet_ids: Vec::new(),
-            is_corrupted: false,
+            is_corrupted: damaged,
             is_error_propagated: false,
             summary: format!("PS {:?} ({len}B)", kind),
         });
@@ -551,6 +606,22 @@ mod tests {
                 .collect();
             assert_eq!(frames.len(), 3);
             assert_eq!(frames[0].kind, FrameKind::Config);
+            let anchor = index as u64 * 1_000_000_000;
+            let config = &draft.container_configs.audio_configs[&frames[0].id];
+            assert_eq!(config.duration_us, Some(21_334));
+            let format = config.config.audio_format().unwrap();
+            assert_eq!(format.channels.count(), 2);
+            assert_eq!(format.sample_rate.as_hz(), 48_000);
+            for (frame, pts) in frames.iter().zip([anchor, anchor, anchor + 21_333_333]) {
+                assert_eq!(
+                    draft.frame_times[&frame.id].checked_nanos(),
+                    Some(pts.into())
+                );
+                assert_eq!(
+                    draft.container_configs.metadata(frame.id).decode_us,
+                    Some((pts / 1000) as i64)
+                );
+            }
             let end = draft.packets[index].byte_range.end;
             for (frame, stop) in frames[1..].iter().zip([end - adts.len(), end]) {
                 assert_eq!(frame.kind, FrameKind::Audio);
@@ -566,6 +637,50 @@ mod tests {
                     draft.container_configs.mpegps[&frame.id].payload,
                     std::slice::from_ref(&frame.payload_range)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn adts_programs_and_rates_are_specific_to_each_stream_and_configuration() {
+        let sid = stream_id::AUDIO_MIN;
+        let mono = [
+            0xff, 0xf1, 0x8c, 0, 2, 0x5f, 0xfc, 0xa1, 0x18, 0x80, 0, 0, 0, 0, 1, 0x68, 0x20, 7,
+        ];
+        let next = [0xff, 0xf1, 0x8c, 0, 1, 0x7f, 0xfc, 1, 0x68, 0x20, 7];
+        let stereo = [0xff, 0xf1, 0x50, 0x80, 1, 0x1f, 0xfc, 0x21];
+        let bytes = [
+            packet(sid, 0, &mono),
+            packet(sid + 1, 0, &stereo),
+            packet(sid, 1920, &[&next[..], &stereo].concat()),
+        ]
+        .concat();
+        let draft = ingest_mpegps(&ByteSource::from_bytes("change.ps", bytes.into())).unwrap();
+        assert_eq!(draft.tracks.len(), 2);
+        assert_eq!(draft.frames.len(), 7);
+        for (id, channels, rate, duration) in [
+            (0, 1, 48_000, 21_334),
+            (2, 2, 44_100, 23_220),
+            (5, 2, 44_100, 23_220),
+        ] {
+            let entry = &draft.container_configs.audio_configs[&FrameId(id)];
+            let format = entry.config.audio_format().unwrap();
+            assert_eq!(format.channels.count(), channels);
+            assert_eq!(format.sample_rate.as_hz(), rate);
+            assert_eq!(entry.duration_us, Some(duration));
+        }
+        assert_eq!(draft.frames[4].track_id, draft.frames[1].track_id);
+        assert_ne!(draft.frames[4].track_id, draft.frames[3].track_id);
+        assert_eq!(
+            draft.frame_times[&FrameId(6)].checked_nanos(),
+            Some(42_666_666)
+        );
+        for frame in &draft.frames {
+            if frame.kind == FrameKind::Config {
+                assert!(frame.payload_range.is_empty() && frame.sub_units.is_empty());
+            } else {
+                assert_eq!(frame.kind, FrameKind::Audio);
+                assert_eq!(frame.sub_units.len(), 1);
             }
         }
     }
