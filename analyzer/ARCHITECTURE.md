@@ -1024,8 +1024,11 @@ and preserves a missing or unverifiable dependency at the requested depth.
 
 - [VVC](../codec/vvc/src/decode.rs) replays from a verified IDR, CRA or GDR.
   Before layer selection, the assembler counts the messages subject to H.266
-  D.3.1 across direct and nested SEI in the same picture unit. A fifth copy
+  D.2.2 across direct and nested SEI in the same picture unit. A fifth copy
   of the same payload type and RBSP bytes fails even in a discarded layer.
+  Within an access unit, layer messages subject to the general equality
+  rule must agree on intersecting targets, including whole-layer and
+  subpicture selections. The comparison expands up to 65,536 associations.
   Suffix APS dependencies can move the replay point into an earlier access
   unit. A cold CRA skips associated RASL pictures. GDR recovery may require
   suppressed reconstructions. During this interval, missing short-term

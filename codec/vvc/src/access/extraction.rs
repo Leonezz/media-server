@@ -4,7 +4,7 @@
 use super::{
     VvcAccessUnitAssembler, VvcConfig, VvcOperatingPoint, VvcPhysicalAccessUnit,
     VvcVideoParameters,
-    assembler::{PuSei, aud_nal, check_au_size, check_non_vcl_header},
+    assembler::{AuSei, PuSei, aud_nal, check_au_size, check_non_vcl_header},
     config::check_budget,
     layers::bit,
 };
@@ -409,6 +409,13 @@ impl VvcIndependentSubBitstream {
         let mut pending_prefix = None;
         let mut refresh = None;
         let mut sei = PuSei::default();
+        let layers = self
+            .observed
+            .iter()
+            .enumerate()
+            .filter(|(_, tids)| **tids != 0)
+            .fold(0, |mask, (i, _)| mask | (1u64 << i));
+        let mut contents = AuSei::new(layers, 0);
         for (index, (nal, _)) in units.iter().enumerate() {
             size += nal.encoded_len();
             check_au_size(units.len(), size)?;
@@ -432,8 +439,9 @@ impl VvcIndependentSubBitstream {
                 ));
             }
             if !h.nal_unit_type.is_vcl() {
-                // §§3.10, D.3.1 apply before §C.6 can remove either side.
+                // §§3.10, D.2.2 apply before §C.6 can remove either side.
                 if matches!(nal.syntax(), VvcSyntax::Sei(_)) {
+                    contents.observe(nal)?;
                     if h.nal_unit_type.requires_preceding_vcl() {
                         let vcl = previous.ok_or_else(|| {
                             VvcCodecError::picture("suffix SEI without preceding VCL")

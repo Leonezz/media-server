@@ -1,9 +1,9 @@
-//! H.266 V4 D.3.1. The limit concerns the physical PU, not each SEI NAL,
-//! the SEI's target layer or subpicture, or the entire multi-layer AU.
+//! H.266 V4 D.2.2. Repetitions are limited per physical PU. Content
+//! agreement is checked per target over the complete multi-layer AU.
 
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax};
 use bytes::Bytes;
-use codec_h26x::VvcSeiMessages;
+use codec_h26x::{SeiPayload, VvcSeiMessages};
 use std::{borrow::Cow, collections::HashMap};
 use wire_codec::{WireCodecError, ebsp::unescape_ebsp_to_rbsp};
 
@@ -58,26 +58,33 @@ impl PuSei {
     }
 }
 
+fn rbsp(nal: &VvcNalUnit) -> Bytes {
+    // Logical offsets may follow EPBs anywhere in the original NAL.
+    match unescape_ebsp_to_rbsp(nal.payload()) {
+        Cow::Borrowed(_) => nal.payload().clone(),
+        Cow::Owned(bytes) => Bytes::from(bytes),
+    }
+}
+
+fn payload(rbsp: &Bytes, header: SeiPayload, offset: u32) -> VvcCodecResult<Bytes> {
+    let start = offset as usize;
+    let end = start
+        .checked_add(header.size as usize)
+        .filter(|&end| end <= rbsp.len())
+        .ok_or_else(|| VvcCodecError::picture("SEI payload outside RBSP"))?;
+    Ok(rbsp.slice(start..end))
+}
+
 fn record(counts: &mut Counts, nal: &VvcNalUnit) -> VvcCodecResult<()> {
     let VvcSyntax::Sei(messages) = nal.syntax() else {
         unreachable!("only constrained SEI NALs are pending")
     };
-    // The parser indexed logical offsets. Restore the entire NAL at most
-    // once so EPBs spanning a header or payload boundary are handled too.
-    let rbsp = match unescape_ebsp_to_rbsp(nal.payload()) {
-        Cow::Borrowed(_) => nal.payload().clone(),
-        Cow::Owned(bytes) => Bytes::from(bytes),
-    };
+    let rbsp = rbsp(nal);
     for (header, offset) in messages.pu_payloads() {
-        let start = offset as usize;
-        let end = start
-            .checked_add(header.size as usize)
-            .filter(|&end| end <= rbsp.len())
-            .ok_or_else(|| VvcCodecError::picture("SEI payload outside RBSP"))?;
         // Byte equality resolves hash collisions and includes all payload
         // extension and alignment bits, but no sei_message() header.
         let count = counts
-            .entry((header.kind, rbsp.slice(start..end)))
+            .entry((header.kind, payload(&rbsp, header, offset)?))
             .or_default();
         if usize::from(*count) == MAX_IDENTICAL {
             return Err(VvcCodecError::picture(
@@ -87,6 +94,158 @@ fn record(counts: &mut Counts, nal: &VvcNalUnit) -> VvcCodecResult<()> {
         *count += 1;
     }
     Ok(())
+}
+
+// AU target association is independent of both NAL placement and the
+// physical PU in which the nested declaration was received. A whole-layer
+// declaration must agree with every previously targeted subpicture, even
+// if their separate declarations were themselves allowed to differ.
+enum Target {
+    Whole(usize),
+    Parts(HashMap<u16, usize>),
+}
+
+impl Target {
+    fn accepts(&mut self, ids: &[u16], value: usize) -> bool {
+        match self {
+            Self::Whole(first) => *first == value,
+            Self::Parts(by_id) if ids.is_empty() => {
+                // Visit these entries only once, on the transition to Whole.
+                let agrees = by_id.values().all(|&seen| seen == value);
+                *self = Self::Whole(value);
+                agrees
+            }
+            Self::Parts(by_id) => ids
+                .iter()
+                .all(|&id| *by_id.entry(id).or_insert(value) == value),
+        }
+    }
+}
+
+// Cap expanded work as well as retained keys: one scalable nesting header
+// can select many layers and subpictures for every one of its children.
+const MAX_AU_TARGETS: usize = VvcSeiMessages::MAX_LAYER_TARGETS;
+
+#[derive(Default)]
+struct Content {
+    work: usize,
+    values: HashMap<(u32, Bytes), usize>,
+    targets: HashMap<(u32, u32), Target>,
+}
+
+impl Content {
+    fn add(
+        &mut self,
+        kind: u32,
+        bytes: Bytes,
+        mut layers: u64,
+        single: u64,
+        ids: &[u16],
+    ) -> VvcCodecResult<()> {
+        self.work += (layers & single).count_ones() as usize
+            + (layers & !single).count_ones() as usize * ids.len().max(1);
+        if self.work > MAX_AU_TARGETS {
+            return Err(WireCodecError::LengthOverflow {
+                value: self.work,
+                max: MAX_AU_TARGETS,
+            }
+            .into());
+        }
+        // Intern the exact bytes before expanding targets. Do not compare
+        // a large payload repeatedly for every targeted subpicture.
+
+        let next = self.values.len();
+        let value = *self.values.entry((kind, bytes)).or_insert(next);
+        while layers != 0 {
+            let layer = layers.trailing_zeros();
+            layers &= layers - 1;
+            let ids = if single & (1u64 << layer) != 0 {
+                &[]
+            } else {
+                ids
+            };
+            let target = self
+                .targets
+                .entry((kind, layer))
+                .or_insert_with(|| Target::Parts(HashMap::new()));
+            if !target.accepts(ids, value) {
+                return Err(VvcCodecError::picture(
+                    "different SEI payloads for the same AU target",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// Hold the first declaration by reference. The common zero/one-message
+// case never materializes a logical RBSP buffer or allocates a table.
+struct Pending<'a> {
+    nal: &'a VvcNalUnit,
+    header: SeiPayload,
+    offset: u32,
+    layers: u64,
+    ids: &'a [u16],
+}
+
+pub(in crate::access) struct AuSei<'a> {
+    layers: u64,
+    single: u64,
+    pending: Option<Pending<'a>>,
+    content: Content,
+}
+
+impl<'a> AuSei<'a> {
+    /// D.2.2 and D.6.2. Without the active SPS we can prove intersections
+    /// by ID or whole-layer selection but cannot infer singleton coverage.
+    pub(in crate::access) fn new(layers: u64, single: u64) -> Self {
+        Self {
+            layers,
+            single,
+            pending: None,
+            content: Content::default(),
+        }
+    }
+
+    pub(in crate::access) fn observe(&mut self, nal: &'a VvcNalUnit) -> VvcCodecResult<()> {
+        let VvcSyntax::Sei(messages) = nal.syntax() else {
+            return Ok(());
+        };
+        let mut bytes = None;
+        for (header, offset, mask, ids) in messages.layer_payloads(nal.header().nuh_layer_id.get())
+        {
+            let layers = mask & self.layers;
+            if layers == 0 {
+                continue;
+            }
+            if let Some(first) = self.pending.take() {
+                let first_rbsp = rbsp(first.nal);
+                self.content.add(
+                    first.header.kind,
+                    payload(&first_rbsp, first.header, first.offset)?,
+                    first.layers,
+                    self.single,
+                    first.ids,
+                )?;
+                if std::ptr::eq(first.nal, nal) {
+                    bytes = Some(first_rbsp);
+                }
+            } else if self.content.values.is_empty() {
+                self.pending = Some(Pending {
+                    nal,
+                    header,
+                    offset,
+                    layers,
+                    ids,
+                });
+                continue;
+            }
+            let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
+            self.content
+                .add(header.kind, data, layers, self.single, ids)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -109,7 +268,7 @@ mod tests {
 
     #[test]
     fn identity_uses_type_and_all_logical_bytes_not_parsed_values() {
-        // Exercise this restriction in isolation. D.3.1 also imposes
+        // Exercise this restriction in isolation. D.2.2 also imposes
         // separate AU-level rules on some differing declarations.
         for (a, b) in [
             (&[0, 0][..], &[1, 0][..]), // EPBs between successive empty records
@@ -156,5 +315,25 @@ mod tests {
         assert!(matches!(sei.observe(&units, 3), Err(VvcCodecError::Wire(
             WireCodecError::LengthOverflow { value, max: limit }
         )) if value == max + 1 && limit == max));
+    }
+
+    #[test]
+    fn au_content_bounds_expanded_targets_and_shares_one_exact_value() {
+        let mut content = Content::default();
+        let ids: Vec<u16> = (0..64).collect();
+        let layers = u64::from(u32::MAX);
+        for _ in 0..32 {
+            content
+                .add(147, Bytes::from_static(&[18]), layers, 0, &ids)
+                .unwrap();
+        }
+        assert_eq!(content.work, MAX_AU_TARGETS);
+        assert_eq!(content.values.len(), 1);
+        assert_eq!(content.targets.len(), 32);
+        assert!(matches!(
+            content.add(147,Bytes::from_static(&[18]),1,1,&ids),
+            Err(VvcCodecError::Wire(WireCodecError::LengthOverflow{value,max}))
+              if value==MAX_AU_TARGETS+1 && max==MAX_AU_TARGETS
+        ));
     }
 }

@@ -355,7 +355,7 @@ fn vcl_association_depends_on_the_direct_payload_types() {
     // User data and unassigned payload numbers are not in VclAssociatedSeiList.
     let mut raw = [4, 3, 181, 0, 1, 228, 1, 0x80, 0x80];
     assert!(!valid(Prefix, &raw).0.has_vcl_associated());
-    // The final assigned type in D.3.1 is opaque here. Its declaration
+    // The final assigned type in D.2.2 is opaque here. Its declaration
     // still constrains the NAL layer when preceded by ordinary user data.
     raw[5] = 227;
     assert!(valid(Prefix, &raw).0.has_vcl_associated());
@@ -1214,3 +1214,65 @@ fn mounted_ebsp_offsets_and_diagnostics_include_the_enclosing_prefix_once() {
 }
 
 mod nesting;
+
+#[test]
+fn layer_content_uses_original_masks_and_ranges_past_the_detail_budget() {
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(skip);
+        raw.extend([42, 4, 0, 0, 1, 2]);
+        let start = raw.len() as u32;
+        raw.extend([133, 5, 0x54, 0xb6, 147, 1, 18]); // subpictures 3, 1
+        raw.extend([133, 5, 0x08, 0x38, 147, 1, 16]); // additional layer 3
+        raw.extend([133, 4, 0x30, 147, 1, 9]); // all from layer 2
+        raw.extend([147, 1, 14, 0x80]);
+        let input = rbsp_vec_to_ebsp_bytes(raw);
+        let messages = inspect(Prefix, &input).parsed.unwrap();
+        assert!(
+            messages
+                .layer_payloads(2)
+                .map(|(h, offset, layers, ids)| (h.kind, offset - start, layers & 0x3f, ids))
+                .eq([
+                    (147, 6, 4, &[3, 1][..]),
+                    (147, 13, 12, &[]),
+                    (147, 19, 60, &[]),
+                    (147, 22, 4, &[])
+                ])
+        );
+        assert_eq!(messages.omitted_targets.is_some(), skip != 0);
+        if let Some(targets) = &messages.omitted_targets {
+            assert_eq!(
+                messages.retained_heap_bytes(),
+                buffer_bytes(&messages.messages)
+                    + buffer_bytes(&messages.omitted_pu_payloads)
+                    + targets.heap_bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn layer_content_target_budget_includes_retained_and_omitted_wrappers() {
+    let limit = VvcSeiMessages::MAX_LAYER_TARGETS;
+    // 16 four-bit subpicture IDs, 0 through 15, one nested type 147.
+    let wrapper = [
+        133, 14, 0x50, 0x81, 0, 0x48, 0xd1, 0x59, 0xe2, 0x6a, 0xf3, 0x7b, 0xe0, 147, 1, 18,
+    ];
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(skip);
+        raw.extend(wrapper.repeat(limit / 16));
+        raw.push(0x80);
+        let parsed = plain(Prefix, &raw).unwrap();
+        assert_eq!(
+            parsed
+                .layer_payloads(0)
+                .map(|(_, _, _, ids)| ids.len())
+                .sum::<usize>(),
+            limit
+        );
+        raw.pop();
+        raw.extend([133, 5, 0x5a, 0x60, 147, 1, 18, 0x80]);
+        assert!(matches!(inspect(Prefix,&raw).parsed,
+            Err(SeiError::Framing(WireCodecError::LengthOverflow {value,max}))
+            if value==limit+1 && max==limit));
+    }
+}

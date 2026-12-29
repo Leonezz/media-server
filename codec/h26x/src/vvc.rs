@@ -42,9 +42,12 @@ pub struct VvcSeiMessages {
     direct_vcl: bool,
     required_olss: u16,
     omitted_nesting: Option<VvcSei>,
-    // D.3.1 applies even after optional detail retention has stopped.
+    // D.2.2 applies even after optional detail retention has stopped.
     pu_payload_count: usize,
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
+    targeted_ids: usize,
+    omitted_targets: Option<Box<repetition::Selections>>,
+    fillers: [Option<(SeiPayload, u32)>; 2],
 }
 
 impl VvcSeiMessages {
@@ -60,7 +63,7 @@ impl VvcSeiMessages {
         self.timing.any()
     }
 
-    /// H.266 D.3.1 VclAssociatedSeiList. Only direct messages require
+    /// H.266 D.2.2 VclAssociatedSeiList. Only direct messages require
     /// the NAL layer to match the associated VCL, even past the detail limit.
     pub fn has_vcl_associated(&self) -> bool {
         self.direct_vcl
@@ -76,6 +79,10 @@ impl VvcSeiMessages {
     pub fn retained_heap_bytes(&self) -> usize {
         buffer_bytes(&self.messages)
             + buffer_bytes(&self.omitted_pu_payloads)
+            + self
+                .omitted_targets
+                .as_ref()
+                .map_or(0, |targets| targets.heap_bytes())
             + self
                 .messages
                 .iter()

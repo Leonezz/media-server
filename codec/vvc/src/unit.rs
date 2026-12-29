@@ -106,7 +106,7 @@ impl VvcNalUnit {
             || matches!(self.syntax(), VvcSyntax::Aps(a) if matches!(a.aps_params_type, VvcApsType::Reserved(_)))
     }
 
-    /// H.266 V4 §D.3.1, Note 5 and §C.6 step 3. Direct BP, PT, DUI and SLI
+    /// H.266 V4 §D.2.2, Note 5 and §C.6 step 3. Direct BP, PT, DUI and SLI
     /// messages can apply to the entire OLS regardless of their NAL layer.
     pub(crate) fn unconstrained_layer(&self) -> bool {
         use VvcNaluType::*;

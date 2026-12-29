@@ -855,16 +855,17 @@ fn sei_repetition_is_per_physical_pu_even_before_layer_selection() {
     );
 }
 
+fn checked_prefix(mut raw: Vec<u8>) -> VvcNalUnit {
+    raw.push(0x80);
+    VvcNalUnit::try_new(
+        VvcNaluHeader::new(PrefixSeiNut),
+        wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(raw),
+    )
+    .unwrap()
+}
+
 #[test]
 fn sei_repetition_counts_wrappers_and_children_even_after_detail_omission() {
-    let prefix = |mut rbsp: Vec<u8>| {
-        rbsp.push(0x80);
-        VvcNalUnit::try_new(
-            VvcNaluHeader::new(PrefixSeiNut),
-            wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(rbsp),
-        )
-        .unwrap()
-    };
     let check = |n: VvcNalUnit| {
         let mut units = vtm()[..7].to_vec();
         units.insert(5, n);
@@ -874,9 +875,9 @@ fn sei_repetition_counts_wrappers_and_children_even_after_detail_omission() {
     let wrapper = [133, 4, 0x18, 42, 1, 55];
     let nested = [133, 4, 0x18, 147, 1, 18];
     for record in [&direct[..], &wrapper[..]] {
-        assert!(check(prefix(record.repeat(4))).is_ok());
+        assert!(check(checked_prefix(record.repeat(4))).is_ok());
         assert!(matches!(
-            check(prefix(record.repeat(5))),
+            check(checked_prefix(record.repeat(5))),
             Err(VvcCodecError::InvalidPicture {
                 reason: "more than four identical SEI payloads in a picture unit"
             })
@@ -886,12 +887,12 @@ fn sei_repetition_counts_wrappers_and_children_even_after_detail_omission() {
         let mut raw = [42, 1, 55].repeat(count);
         raw.extend(direct.repeat(3));
         raw.extend(nested);
-        assert!(check(prefix(raw.clone())).is_ok());
+        assert!(check(checked_prefix(raw.clone())).is_ok());
         raw.extend(nested);
-        assert!(check(prefix(raw)).is_err());
+        assert!(check(checked_prefix(raw)).is_err());
     }
     for code in [130, 228] {
-        assert!(check(prefix([code, 1, 0x55].repeat(5))).is_ok());
+        assert!(check(checked_prefix([code, 1, 0x55].repeat(5))).is_ok());
     }
 }
 
@@ -1208,4 +1209,157 @@ fn a_partial_idr_becomes_a_refresh_au_only_in_the_selected_ols() {
             }
         }
     }
+}
+
+// D.2.2 counts identical payloads per PU, but requires equal content per
+// targeted layer or subpicture over the whole AU, including nested messages.
+#[test]
+fn au_content_is_compared_before_layer_extraction_and_attributed_to_the_second_nal() {
+    let source = input();
+    let first = &source[0];
+    let upper = second_layer(6, &nal(PrefixSeiNut, &[147, 1, 16, 0x80]));
+    let direct = nal(PrefixSeiNut, &[147, 1, 18, 0x80]);
+    let local = nal(PrefixSeiNut, &[133, 4, 0x18, 147, 1, 18, 0x80]);
+    let all = nal(PrefixSeiNut, &[133, 4, 0x30, 147, 1, 18, 0x80]);
+    // Additional layer 3 (the VPS contains only layers 0 and 3).
+    let both = nal(PrefixSeiNut, &[133, 5, 0x08, 0x38, 147, 1, 18, 0x80]);
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (prefix, conflict) in [
+        (direct, false),
+        (second_layer(6, &local), true),
+        (both, true),
+        (all, true),
+        (local, false),
+    ] {
+        let mut units = first.clone();
+        units.insert(13, (upper.clone(), 42));
+        units.insert(7, (prefix, 41));
+        for selection in [0, 1] {
+            assert_eq!(
+                plan(&source, selection).extract_au(units.clone()).is_err(),
+                conflict
+            );
+        }
+        for (n, tag) in units {
+            assert!(splitter.push(n, tag).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = splitter.finish_tracked(|&t| at = Some(t), Err, |_| {});
+        assert_eq!(result.is_err(), conflict);
+        if conflict {
+            assert_eq!(at, Some(42));
+            assert!(matches!(
+                result,
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "different SEI payloads for the same AU target"
+                })
+            ));
+        }
+    }
+}
+
+#[test]
+fn au_content_respects_nested_subpicture_intersections_and_single_subpicture_inference() {
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../tests/vtm-subpic-id31.vvc").as_slice())
+            .unwrap();
+    let multi: Vec<_> = stream.units()[..6].iter().map(|u| u.nal.clone()).collect();
+    let single = vtm()[..7].to_vec();
+    let sub3 = &[133, 5, 0x5a, 0xe0, 147, 1, 18][..];
+    let sub1 = &[133, 5, 0x5a, 0x60, 147, 1, 16][..];
+    let sub31 = &[133, 5, 0x54, 0xb6, 147, 1, 18][..];
+    let all = &[147, 1, 18][..];
+    for (base, slot) in [(&multi, 2), (&single, 5)] {
+        for (first, conflict) in [(sub3, slot == 5), (sub31, true), (all, true)] {
+            for skip in [0, 4096] {
+                let mut units = base.clone();
+                let mut raw = [42, 1, 55].repeat(skip);
+                raw.extend(first);
+                raw.extend(sub1);
+                units.insert(slot, checked_prefix(raw));
+                assert_eq!(
+                    VvcAccessUnit::try_new(None, units.clone()).is_err(),
+                    conflict
+                );
+                let mut reader = VvcAccessUnitSplitter::default();
+                for (i, n) in units.into_iter().enumerate() {
+                    assert!(reader.push(n, i).unwrap().is_none());
+                }
+                let mut at = None;
+                let result = reader.finish_tracked(|&t| at = Some(t), Err, |_| {});
+                assert_eq!(result.is_err(), conflict);
+                if conflict {
+                    assert_eq!(at, Some(slot));
+                }
+            }
+        }
+    }
+    // A late whole-layer declaration must match both preceding targets.
+    let mut units = multi;
+    units.insert(2, checked_prefix([sub3, sub1, all].concat()));
+    assert!(VvcAccessUnit::try_new(None, units).is_err());
+}
+
+#[test]
+fn au_content_checks_earlier_conflicts_before_the_following_slice_or_ph() {
+    let mut units = two_slices();
+    let last = units.pop().unwrap();
+    let mut header = last.header();
+    header.nal_unit_type = IdrWRadl;
+    units.insert(2, checked_prefix(vec![147, 1, 18]));
+    units.push(checked_prefix(vec![147, 1, 16]));
+    units.push(VvcNalUnit::try_new(header, last.payload().clone()).unwrap());
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (i, nal) in units.into_iter().enumerate() {
+        assert!(splitter.push(nal, i).unwrap().is_none());
+    }
+    let mut at = None;
+    let result = splitter.finish_tracked(|&t| at = Some(t), Err, |_| {});
+    assert!(matches!(
+        result,
+        Err(VvcCodecError::InvalidPicture {
+            reason: "different SEI payloads for the same AU target"
+        })
+    ));
+    assert_eq!(at, Some(5));
+}
+
+#[test]
+fn au_content_uses_complete_rbsp_bytes_and_resets_at_au_boundaries() {
+    let check = |payload: Vec<u8>| {
+        let mut input = vtm()[..7].to_vec();
+        input.insert(5, checked_prefix(payload));
+        VvcAccessUnit::try_new(None, input)
+    };
+    for code in [
+        142, 201, 210, 211, 213, 214, 219, 220, 221, 222, 223, 224, 228, 130,
+    ] {
+        assert!(check(vec![code, 1, 18, code, 1, 16]).is_ok());
+    }
+    for payload in [
+        vec![147, 1, 18, 147, 1, 16],
+        vec![4, 3, 181, 0, 1, 147, 1, 18, 147, 1, 16],
+        vec![147, 2, 18, 0x80, 147, 2, 18, 0x40],
+        vec![147, 1, 18, 133, 4, 0x18, 147, 1, 16],
+        vec![3, 1, 0xff, 3, 2, 0xff, 0xff],
+        vec![227, 4, 0, 0, 3, 0, 227, 4, 0, 0, 3, 1],
+    ] {
+        assert!(matches!(
+            check(payload),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "different SEI payloads for the same AU target"
+            })
+        ));
+    }
+    assert!(check([3, 1, 0xff].repeat(5)).is_ok());
+    let mut units = vtm();
+    // Filler has no CLVS persistence rule. Different AUs can use
+    // different sizes even when their target layer is the same.
+    units.insert(8, checked_prefix(vec![3, 2, 0xff, 0xff]));
+    units.insert(5, checked_prefix(vec![3, 1, 0xff]));
+    let mut reader = VvcAccessUnitAssembler::default();
+    for unit in units {
+        reader.push(unit, ()).unwrap();
+    }
+    assert!(reader.finish().unwrap().is_some());
 }

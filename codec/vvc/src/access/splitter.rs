@@ -3,7 +3,7 @@
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
     assembler::{
-        PuSei, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
+        AuSei, PuSei, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
         check_pu_order,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
@@ -25,6 +25,7 @@ struct LayerOrder {
 
 #[derive(Clone, Copy)]
 struct Picture {
+    single_subpicture: bool,
     layer: VvcLayerId,
     lsb: u16,
     poc: i32,
@@ -36,6 +37,7 @@ struct Picture {
 
 #[derive(Clone, Copy)]
 pub(super) struct PhysicalPu {
+    single_subpicture: bool,
     pub start: usize,
     sps_updates: SpsUpdates,
     pub layer: VvcLayerId,
@@ -190,6 +192,11 @@ impl SourceSequence {
                 at(tag);
             }
         })?;
+        let single = pictures
+            .iter()
+            .filter(|pu| pu.single_subpicture)
+            .fold(0, |m, pu| m | bit(pu.layer));
+        let mut contents = AuSei::new(if starts_cvs { layers } else { self.layers }, single);
         for (i, pu) in pictures.iter().enumerate() {
             let end = pictures.get(i + 1).map_or(units.len(), |next| next.start);
             let group = &units[pu.start..end];
@@ -219,6 +226,7 @@ impl SourceSequence {
                 } else {
                     check_non_vcl_header(n, pu.layer, pu.temporal_id).inspect_err(|_| at(tag))?;
                     sei.observe(group, index).inspect_err(|_| at(tag))?;
+                    contents.observe(n).inspect_err(|_| at(tag))?;
                 }
             }
         }
@@ -324,7 +332,7 @@ pub struct VvcAccessUnitSplitter<T> {
     sets: ParameterSets,
     sequence: SourceSequence,
     pictures: Option<PhysicalPictures>,
-    syntax: [Option<OrderSyntax>; 1 << SPS_VPS_ID_BITS],
+    syntax: [Option<(OrderSyntax, bool)>; 1 << SPS_VPS_ID_BITS],
     graph: Option<(VvcNalUnit, Vec<LayerRules>)>,
     order: [LayerOrder; VvcLayerId::MAX_ASSIGNED as usize + 1],
     previous: Option<Picture>,
@@ -605,6 +613,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
+                        single_subpicture: picture.single_subpicture,
                         sps_updates: self.sets.sps_updates,
                         start: if self.pictures.is_some() {
                             self.candidate
@@ -759,13 +768,19 @@ impl<T> VvcAccessUnitSplitter<T> {
         };
         rules.validate(sps.header().nuh_layer_id, pps_layer, false)?;
         let slot = &mut self.syntax[usize::from(pps.pps_seq_parameter_set_id)];
-        let syntax = match *slot {
+        let (syntax, single_subpicture) = match *slot {
             Some(s) => s,
             None => {
                 let sequence = VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(
                     sps.payload().clone(),
                 ))?;
-                *slot.insert(OrderSyntax::new(&sequence))
+                *slot.insert((
+                    OrderSyntax::new(&sequence),
+                    sequence
+                        .subpictures
+                        .as_ref()
+                        .is_none_or(|layout| layout.regions.len() == 1),
+                ))
             }
         };
         // Resume at the logical end of the already parsed prefix. This
@@ -815,6 +830,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 || (kind == VvcNaluType::GdrNut && order.ph_recovery_poc_cnt == Some(0)));
         Ok((
             Picture {
+                single_subpicture,
                 layer,
                 lsb,
                 poc,

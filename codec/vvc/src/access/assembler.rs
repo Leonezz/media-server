@@ -14,7 +14,7 @@ use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspect
 mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
-pub(super) use repetition::PuSei;
+pub(super) use repetition::{AuSei, PuSei};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,7 +245,7 @@ pub(super) fn check_non_vcl_header(
             "PH or FD layer disagrees with picture",
         ));
     }
-    // §§3.10 and D.3.1. A prefix belongs to the next VCL and a suffix to
+    // §§3.10 and D.2.2. A prefix belongs to the next VCL and a suffix to
     // the preceding one. Both have the layer of this PU's coded picture.
     if h.nuh_layer_id != layer && vcl_associated_sei(nal) {
         return Err(VvcCodecError::picture(
@@ -823,6 +823,24 @@ impl<T> VvcAccessUnitAssembler<T> {
         }
         let picture = self.take_picture()?;
         let kind = picture.header.nal_unit_type;
+        if !self.layered {
+            let layer = super::layers::bit(picture.header.nuh_layer_id);
+            let multi = picture
+                .config
+                .sequence()
+                .subpictures
+                .as_ref()
+                .is_some_and(|layout| layout.regions.len() > 1);
+            let mut contents = AuSei::new(layer, if multi { 0 } else { layer });
+            for (nal, tag) in &self.units {
+                if !nal.must_discard()
+                    && let Err(error) = contents.observe(nal)
+                {
+                    at(tag);
+                    return Err(error);
+                }
+            }
+        }
         let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
             || (!picture.mixed() && kind.is_idr());
         if start {
