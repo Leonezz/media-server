@@ -130,6 +130,12 @@ impl<T> VvcPhysicalAccessUnit<T> {
         self.depth.physical_update(layer)
     }
 
+    /// Updated layers and their physical NAL indices and payload RBSP byte
+    /// offsets. Includes targets with no coded picture in this access unit.
+    pub fn depth_updates(&self) -> impl Iterator<Item = (VvcLayerId, usize, u32)> + '_ {
+        self.depth.physical_updates()
+    }
+
     pub fn starts_cvs(&self) -> bool {
         self.starts_cvs
     }

@@ -1473,6 +1473,7 @@
   "presentation_action": "Action %{id} · %{count} units",
   "presentation_alpha": " · alpha plane",
   "presentation_depth": " · depth plane",
+  "presentation_object_mask": " · object mask",
   "presentation_segmentation": " · segmentation plane",
   "presentation_gain_map": " · gain map",
   "presentation_unspecified_plane": " · unspecified auxiliary plane %{code}",

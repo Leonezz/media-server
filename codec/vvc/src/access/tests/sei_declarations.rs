@@ -185,6 +185,10 @@ fn promoted_depth_has_a_new_rbsp_offset_but_keeps_the_physical_nal_tag() {
     let source = physical(units).unwrap();
     let layer = VvcLayerId::BASE;
     assert_eq!(source.depth_update(layer), Some((7, 17)));
+    assert_eq!(
+        source.depth_updates().collect::<Vec<_>>(),
+        [(layer, 7, 17), (VvcLayerId::try_from(3).unwrap(), 7, 17)]
+    );
     assert_eq!(source.sdi_update(), Some((7, 2)));
     assert_eq!(
         source.layer_role(layer),
@@ -238,6 +242,7 @@ fn depth_scope_in_a_sparse_au_retains_the_actual_cvss_layer_set() {
             let sparse = result.unwrap().unwrap();
             let layer = VvcLayerId::try_from(3).unwrap();
             assert_eq!(sparse.depth_update(layer), Some((1, 5)));
+            assert_eq!(sparse.depth_updates().collect::<Vec<_>>(), [(layer, 1, 5)]);
             assert!(sparse.depth_representation(layer).is_some());
         }
     }

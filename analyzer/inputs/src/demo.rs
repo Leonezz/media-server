@@ -583,6 +583,7 @@ pub fn build_av2_auxiliary_mp4(plane: analyzer_core::presentation::AuxiliaryPlan
         AuxiliaryPlane::Segmentation => Av2LcrAuxiliaryType::Segmentation,
         AuxiliaryPlane::GainMap => Av2LcrAuxiliaryType::GainMap,
         AuxiliaryPlane::Unspecified(code) | AuxiliaryPlane::Reserved(code) => code.into(),
+        AuxiliaryPlane::ObjectMask => panic!("VVC object masks are not AV2 LCR segmentation maps"),
         AuxiliaryPlane::Conflicting => panic!("one LCR cannot declare two roles"),
     };
     let mut file = include_bytes!("../tests/av2-alpha-embedded.mp4").to_vec();

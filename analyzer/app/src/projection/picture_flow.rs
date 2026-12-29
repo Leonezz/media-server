@@ -116,6 +116,7 @@ pub fn project_presentation(
         let suffix = match role {
             AuxiliaryPlane::Alpha => t!("presentation_alpha"),
             AuxiliaryPlane::Depth => t!("presentation_depth"),
+            AuxiliaryPlane::ObjectMask => t!("presentation_object_mask"),
             AuxiliaryPlane::Segmentation => t!("presentation_segmentation"),
             AuxiliaryPlane::GainMap => t!("presentation_gain_map"),
             AuxiliaryPlane::Unspecified(code) => t!("presentation_unspecified_plane", code = code),

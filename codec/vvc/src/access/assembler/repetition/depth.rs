@@ -57,6 +57,26 @@ impl DepthBindings {
         Some((source.raw, source.offset))
     }
 
+    pub(in crate::access) fn physical_updates(
+        &self,
+    ) -> impl Iterator<Item = (VvcLayerId, usize, u32)> + '_ {
+        self.0
+            .iter()
+            .flat_map(|list| list.iter())
+            .filter_map(|b| Some((b.layers, b.source?)))
+            .flat_map(|(mut layers, source)| {
+                std::iter::from_fn(move || {
+                    if layers == 0 {
+                        return None;
+                    }
+                    let layer = VvcLayerId::try_from(layers.trailing_zeros() as u8)
+                        .expect("validated target layer");
+                    layers &= layers - 1;
+                    Some((layer, source.raw, source.offset))
+                })
+            })
+    }
+
     pub(super) fn advance(&mut self) {
         if let Some(list) = &mut self.0
             && list.iter().any(|b| b.source.is_some())

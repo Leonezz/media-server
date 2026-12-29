@@ -21,6 +21,16 @@ pub enum VvcDepthRepresentationType {
 }
 
 impl VvcDepthRepresentationType {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::InverseZ => 0,
+            Self::Disparity => 1,
+            Self::Z => 2,
+            Self::NonlinearDisparity => 3,
+            Self::Reserved(code) => code,
+        }
+    }
+
     fn parse(value: u64) -> WireCodecResult<Self> {
         Ok(match value {
             0 => Self::InverseZ,

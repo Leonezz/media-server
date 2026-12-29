@@ -6,7 +6,9 @@ use analyzer_core::{
     presentation::{ActionKind, DisplayRelease},
     schema::{SyntaxLookup, lookup_syntax},
 };
-use analyzer_inputs::ingest::elementary::{FrameSyntax, VvcProjection, assemblies};
+use analyzer_inputs::ingest::elementary::{
+    FrameSyntax, VvcPictureMetadata, VvcProjection, VvcSeiSource, assemblies,
+};
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -346,7 +348,7 @@ impl Plan<'_> {
                 if s.frame(a.record)?.codec == analyzer_inputs::codecs::VVC
                     && let Some(index) = assemblies(s)
                     && let Some(frame) = index.for_action(a)
-                    && let FrameSyntax::Vvc { operating_point, poc, poc_lsb, .. } = frame.syntax
+                    && let FrameSyntax::Vvc { operating_point, poc, poc_lsb, ref metadata, .. } = frame.syntax
                 {
                     row["vvc_operating_point"] = crate::output::vvc_operating_point(operating_point);
                     // An OPI with htid_plus1 == 0 has additional restrictions
@@ -354,6 +356,9 @@ impl Plan<'_> {
                     row["vvc_htid_plus1"] = json!(operating_point.htid_plus1());
                     row["poc"] = json!(poc);
                     row["poc_lsb"] = json!(poc_lsb);
+                    if let Some(metadata) = metadata {
+                        vvc_metadata_fields(s, &mut row, metadata);
+                    }
                 }
                 Some(row)
             })),
@@ -376,7 +381,13 @@ impl Plan<'_> {
                     "pts_us":pts_us,"explicit_redisplay":graph.is_explicit_redisplay(d.id),
                     "missing":d.target.err().map(|e|e.to_string())});
                 crate::output::display_release(&mut row, s, d.id);
-                match s.mp4_av2_plane(d.id) {
+                if let Some(producer) = producer
+                && let Some(frame) = assemblies(s).and_then(|index| index.for_action(producer))
+                && let FrameSyntax::Vvc { metadata: Some(metadata), .. } = &frame.syntax
+            {
+                vvc_metadata_fields(s, &mut row, metadata);
+            }
+            match s.mp4_av2_plane(d.id) {
                     Mp4Av2Plane::Independent => (),
                     Mp4Av2Plane::Auxiliary(role) => auxiliary_fields(&mut row, role),
                     Mp4Av2Plane::Colour { opacity } => row["alpha_display"] = json!(opacity.0),
@@ -395,11 +406,41 @@ impl Plan<'_> {
     }
 }
 
+fn vvc_metadata_fields(s: &AnalysisSession, row: &mut Value, metadata: &VvcPictureMetadata) {
+    let source = |origin: VvcSeiSource| {
+        json!({
+            "unit_id": origin.unit,
+            "record": s.sub_unit(origin.unit).map(|unit| unit.frame_id),
+            "rbsp_byte": origin.rbsp_byte,
+        })
+    };
+    if let Some((origin, _)) = metadata.scalability {
+        row["vvc_sdi"] = json!({
+            "source": source(origin),
+            "aux_id": metadata.auxiliary_id(),
+        });
+    }
+    if let Some(depth) = &metadata.depth {
+        let value = &depth.value;
+        row["vvc_depth"] = json!({
+            "source": source(depth.source),
+            "type": value.depth_representation_type.code(),
+            "z_near": value.z_near.value(),
+            "z_far": value.z_far.value(),
+            "d_min": value.d_min.value(),
+            "d_max": value.d_max.value(),
+            "disparity_ref_view_id": value.disparity_ref_view_id,
+            "nonlinear_points": value.depth_nonlinear_representation_model.len(),
+        });
+    }
+}
+
 fn auxiliary_fields(row: &mut Value, role: analyzer_core::presentation::AuxiliaryPlane) {
     use analyzer_core::presentation::AuxiliaryPlane::*;
     row["auxiliary"] = json!(match role {
         Alpha => "alpha",
         Depth => "depth",
+        ObjectMask => "object_mask",
         Segmentation => "segmentation",
         GainMap => "gain_map",
         Unspecified(_) => "unspecified",

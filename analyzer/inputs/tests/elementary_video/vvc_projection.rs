@@ -216,6 +216,170 @@ fn vvc_picture_timing_uses_the_buffering_period_of_its_own_au_or_predecessor() {
     }
 }
 
+const DEPTH_0: &[u8] = &[208, 6, 5, 0, 8, 0, 0x43, 0];
+const DRI: &[u8] = &[
+    177, 14, 0xf2, 0x47, 0xc1, 0x21, 2, 0x80, 2, 0x21, 0x37, 0x60, 0, 0x10, 0, 8,
+];
+
+fn prefix_sei(messages: &[&[u8]]) -> Vec<u8> {
+    let mut rbsp = messages.concat();
+    rbsp.push(0x80);
+    let body = wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(rbsp);
+    [&[0, 0, 0, 1, 0, 0xb9][..], &body].concat()
+}
+
+fn metadata(
+    s: &AnalysisSession,
+    index: usize,
+) -> &analyzer_inputs::ingest::elementary::VvcPictureMetadata {
+    let frame = &assemblies(s).unwrap().frames()[index];
+    let FrameSyntax::Vvc {
+        metadata: Some(metadata),
+        ..
+    } = &frame.syntax
+    else {
+        panic!("missing original SEI metadata for {:?}", frame.record)
+    };
+    metadata
+}
+
+#[test]
+fn vvc_promoted_depth_uses_the_physical_nested_payload_and_original_sdi() {
+    // A nested DRI targets both layers. C.6 removes the SDI and moves
+    // the DRI to byte 2, but its *physical* payload starts at byte 17.
+    let sdi = [208, 10, 9, 0, 8, 0, 0x83, 2, 0, 0x21, 0x40, 0x20];
+    let sei = prefix_sei(&[&sdi, &[133, 17, 0x30], DRI]);
+    let raw = [&BOTH[..210], &sei, &BOTH[210..]].concat();
+    for point in ["0:0", "1:0"] {
+        let s = selected(point)
+            .open_source(
+                ByteSource::from_bytes("depth.vvc", raw.clone().into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 3);
+        for i in 0..3 {
+            let facts = metadata(&s, i);
+            let (origin, _) = facts.scalability.unwrap();
+            assert_eq!((origin.unit, origin.rbsp_byte), (SubUnitId(7), 2));
+            assert_eq!(facts.auxiliary_id(), Some(2));
+            let depth = facts.depth.as_ref().unwrap();
+            assert_eq!(
+                (depth.source.unit, depth.source.rbsp_byte),
+                (SubUnitId(7), 17)
+            );
+            assert_eq!(depth.value.z_near.value(), Some(1.5));
+            assert_eq!(depth.value.d_max.value(), Some(11.0));
+            assert_eq!(
+                &*depth.value.depth_nonlinear_representation_model,
+                &[0, 2, 65535]
+            );
+            assert!(std::sync::Arc::ptr_eq(
+                depth,
+                metadata(&s, 0).depth.as_ref().unwrap()
+            ));
+        }
+        if point == "0:0" {
+            assert!(matches!(
+                index.vvc_projection(SubUnitId(7)),
+                VvcProjection::Rewritten(_)
+            ));
+        }
+        let unit = view(&s, EntityAnchor::SubUnit(SubUnitId(7)));
+        assert_eq!(unit.raw_bytes.as_ref(), &sei[4..]);
+    }
+}
+
+#[test]
+fn vvc_depth_mantissa_crosses_an_escape_without_moving_the_following_message() {
+    use wire_codec::{BitHit, BitPos};
+    let crossing = [
+        177, 20, 0xf2, 0, 0x10, 2, 3, 0xe0, 0, 0, 0, 0xef, 0xe1, 0xa7, 0x85, 0x5f, 0x81, 0x48, 0,
+        2, 0, 1,
+    ];
+    let prefix = prefix_sei(&[DEPTH_0, &crossing, &[147, 1, 18]]);
+    let raw = [&VVC[..187], &prefix, &VVC[187..]].concat();
+    let s = Inputs::from_bytes("escape.vvc", raw.into(), Some(Path::new("escape.vvc"))).unwrap();
+    let unit = &s.sub_units[5];
+    let bare = view(&s, EntityAnchor::SubUnit(unit.id));
+    let packet = view(&s, EntityAnchor::Packet(PacketId(5)));
+    assert_eq!(unit.byte_range.start, 191);
+    assert_eq!(bare.raw_bytes[20], 3);
+    let field = bare.tree.find_by_path("z_near.da_mantissa").unwrap();
+    assert_eq!(
+        (field.span.start, field.span.end, field.span.effective_bits),
+        (BitPos::new(17, 3), BitPos::new(22, 3), 32)
+    );
+    let other = packet.tree.find_by_path("z_near.da_mantissa").unwrap();
+    assert_eq!(other.span, field.span.shifted_bytes(4));
+    assert_eq!(
+        bare.tree.node_at_bit(BitPos::new(21, 0)),
+        BitHit::Node(field.id)
+    );
+    assert_eq!(metadata(&s, 0).depth.as_ref().unwrap().source.rbsp_byte, 10);
+    let alt = bare
+        .tree
+        .find_by_path("preferred_transfer_characteristics")
+        .unwrap();
+    assert_eq!(alt.value, SyntaxValue::UInt(18));
+    assert_eq!(alt.span.start, BitPos::new(35, 0));
+}
+
+#[test]
+fn vvc_sdi_distinguishes_auxiliary_roles_in_a_group_and_resets_at_the_next_cvss() {
+    use analyzer_inputs::presentation::AuxiliaryPlane;
+    for (code, role) in [
+        (1u8, AuxiliaryPlane::Alpha),
+        (2, AuxiliaryPlane::Depth),
+        (3, AuxiliaryPlane::ObjectMask),
+        (4, AuxiliaryPlane::Reserved(4)),
+        (128, AuxiliaryPlane::Unspecified(128)),
+        (255, AuxiliaryPlane::Reserved(255)),
+    ] {
+        let [hi, lo] = (u16::from(code) << 4).to_be_bytes();
+        let sei = prefix_sei(&[&[208, 6, 5, 0, 0, 0x10 | hi, lo, 0]]);
+        let raw = [&GROUPED[..196], &sei, &GROUPED[196..], GROUPED].concat();
+        let s = InputOptions::default()
+            .open_source(
+                ByteSource::from_bytes("roles.vvc", raw.into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let graph = s.presentation();
+        assert_eq!(graph.pictures().len(), 12, "aux_id {code}");
+        for (i, picture) in graph.pictures().iter().enumerate() {
+            let expected = (i < 6 && i % 2 == 1).then_some(role);
+            assert_eq!(
+                graph.picture_plane(picture.id),
+                expected,
+                "aux_id {code} picture {i}"
+            );
+            if i < 6 {
+                assert_eq!(
+                    metadata(&s, i).auxiliary_id(),
+                    Some(if i % 2 == 0 { 0 } else { code })
+                );
+            } else {
+                assert!(matches!(
+                    assemblies(&s).unwrap().frames()[i].syntax,
+                    FrameSyntax::Vvc { metadata: None, .. }
+                ));
+            }
+        }
+        let mut auxiliary = 0;
+        for event in graph.displays() {
+            let picture = event.target.unwrap();
+            assert_eq!(
+                graph.auxiliary_plane(event.id),
+                graph.picture_plane(picture)
+            );
+            auxiliary += usize::from(graph.is_auxiliary_display(event.id));
+        }
+        assert!(auxiliary > 0);
+    }
+}
+
 #[test]
 fn vvc_picture_timing_in_a_promoted_message_retains_the_source_offsets() {
     use wire_codec::BitPos;

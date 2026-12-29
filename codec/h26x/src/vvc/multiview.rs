@@ -31,6 +31,18 @@ pub enum VvcAuxiliaryId {
     Reserved(u8),
 }
 
+impl VvcAuxiliaryId {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Primary => 0,
+            Self::Alpha => 1,
+            Self::Depth => 2,
+            Self::ObjectMask => 3,
+            Self::Reserved(code) | Self::Unspecified(code) => code,
+        }
+    }
+}
+
 impl From<u8> for VvcAuxiliaryId {
     fn from(value: u8) -> Self {
         match value {

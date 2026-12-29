@@ -152,6 +152,7 @@ pub enum DisplayRelease {
 pub enum AuxiliaryPlane {
     Alpha,
     Depth,
+    ObjectMask,
     Segmentation,
     GainMap,
     Unspecified(u8),
@@ -374,7 +375,7 @@ impl PresentationIndex {
             .filter(|event| !self.is_auxiliary_display(event.id))
     }
 
-    /// Register a container association before projecting the sample.
+    /// Bind the auxiliary role to the instruction's first unit before indexing it.
     pub fn mark_auxiliary(&mut self, first: SubUnitId, plane: AuxiliaryPlane) {
         self.auxiliary.insert(first, plane);
     }

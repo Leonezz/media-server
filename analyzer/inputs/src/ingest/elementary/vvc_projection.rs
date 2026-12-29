@@ -1,5 +1,6 @@
 //! Physical Annex B indexing stays independent of the §C.6 stream selected
 //! for playback. Only OLS decisions and original SubUnitIds enter the index.
+use super::vvc_metadata::{History, Snapshots, Sources};
 use super::{
     AnalyzerResult, AssemblyIndex, ByteSource, FrameAssembly, FrameKind, FrameSyntax,
     IndexObserver, IndexPhase, IngestDraft, PictureLayer, PictureOutput, Range, SnapshotVec,
@@ -35,6 +36,7 @@ pub(super) struct Projection<'a> {
     splitter: VvcAccessUnitSplitter<SubUnitId>,
     opi: VvcOpiSource,
     selected: Option<Selected>,
+    metadata: History,
     // Only coordinates are retained. A later CVS can select a layer that
     // first announced its parameter sets while another OLS was in use.
     history: std::collections::BTreeMap<(VvcParameter, u8, u8), SubUnitId>,
@@ -78,6 +80,7 @@ impl<'a> Projection<'a> {
                 splitter: VvcAccessUnitSplitter::default(),
                 opi: VvcOpiSource::default(),
                 selected: None,
+                metadata: History::default(),
                 history: Default::default(),
             }),
         )
@@ -162,6 +165,7 @@ impl<'a> Projection<'a> {
             }
         }
         if invalid {
+            self.metadata = History::default();
             self.close_selected(draft);
             self.history.clear();
             return Ok(());
@@ -170,6 +174,9 @@ impl<'a> Projection<'a> {
             .container_configs
             .video_assembly
             .bind_vvc_timing(group.iter().map(|u| u.1), |i| physical.timing(i));
+        // The physical splitter accepted these declarations independently
+        // of whether this AU can be selected for reconstruction.
+        let snapshots = self.metadata.physical(&physical);
         let id = group
             .iter()
             .find(|(n, _)| n.header().nal_unit_type.is_vcl())
@@ -236,7 +243,7 @@ impl<'a> Projection<'a> {
             .selected
             .as_mut()
             .expect("selected OLS")
-            .push(draft, physical, &mut at)
+            .push(draft, physical, &mut at, snapshots)
         {
             self.close_selected(draft);
             self.history.clear();
@@ -249,6 +256,7 @@ impl<'a> Projection<'a> {
         self.close_selected(draft);
         self.history.clear();
         self.opi = VvcOpiSource::default();
+        self.metadata = History::default();
         if !self.splitter.has_ended() {
             self.splitter = VvcAccessUnitSplitter::default();
         }
@@ -378,7 +386,11 @@ impl Layered {
             if au.starts_cvs() && snapshots.is_empty() {
                 restart = Some(origins.positions.clone());
             }
-            snapshots.push(origins.selected(pu.config()).ok_or_else(invalid)?);
+            let Sources::Projected(pending) = &mut origins.sei else {
+                return Err(invalid());
+            };
+            let metadata = pending.remove(&rest[0].1);
+            snapshots.push((metadata, origins.selected(pu.config()).ok_or_else(invalid)?));
             origins.observe(rest, |i| rest[i].1);
         }
         let index = &mut draft.container_configs.video_assembly;
@@ -386,12 +398,18 @@ impl Layered {
             .attach_vvc_layered(&draft.sub_units, start..end, &au)
             .ok_or_else(invalid)?;
         let mut size = None;
-        for ((i, pu), snapshot) in frames.clone().zip(au.pictures()).zip(snapshots) {
+        for ((i, pu), (source, snapshot)) in frames.clone().zip(au.pictures()).zip(snapshots) {
             let frame = &mut index.frames[i];
-            let FrameSyntax::Vvc { parameters, .. } = &mut frame.syntax else {
+            let FrameSyntax::Vvc {
+                parameters,
+                metadata,
+                ..
+            } = &mut frame.syntax
+            else {
                 unreachable!()
             };
             *parameters = Some(snapshot);
+            *metadata = source;
             draft.frames[frame.record.0 as usize].kind =
                 if pu.is_independent_layer() && pu.random_access() == VvcRandomAccess::Idr {
                     FrameKind::VideoKey
@@ -524,6 +542,7 @@ impl AssemblyIndex {
                     },
                     parameters: None,
                     declaration: None,
+                    metadata: None,
                 },
             });
         }
@@ -595,7 +614,10 @@ impl Selected {
         Ok(Self {
             plan,
             reader,
-            origins,
+            origins: VvcOrigins {
+                sei: Sources::Projected(Snapshots::new()),
+                ..origins
+            },
         })
     }
 
@@ -634,6 +656,7 @@ impl Selected {
         draft: &mut IngestDraft,
         physical: VvcPhysicalAccessUnit<SubUnitId>,
         at: &mut SubUnitId,
+        mut snapshots: Snapshots,
     ) -> VvcCodecResult<()> {
         let group = physical.units();
         let start = group[0].1.0 as usize;
@@ -680,6 +703,11 @@ impl Selected {
             }
             self.finish_before(draft, &nal, at)?;
             *at = id;
+            if let Some(source) = snapshots.remove(&id)
+                && let Sources::Projected(pending) = &mut self.origins.sei
+            {
+                pending.insert(id, source);
+            }
             match &mut self.reader {
                 Reader::Independent { reader, pending } => {
                     // A projected AU may keep its PPS, APS or end markers

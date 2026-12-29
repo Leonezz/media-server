@@ -474,6 +474,15 @@ configuration. A citation alone says nothing about which checks ran.
   independently and attaches the matching opacity plane. MP4 export keeps both
   sample sequences, their separate composition offsets and the shared edit.
   A broken link or a missing match cannot silently turn the picture opaque.
+- **VVC auxiliary displays and depth.** The [metadata history](inputs/src/ingest/elementary/vvc_metadata.rs)
+  binds scalability and depth declarations to the original NAL unit and
+  RBSP payload offset. An OLS projection captures this history before
+  extraction can promote a nested message or discard its carrier. A depth
+  update replaces the entire declaration for its layer. Other layers keep
+  their own values across sparse access units until a new sequence starts.
+  Picture and display queries follow the producer. An SDI auxiliary role
+  keeps the picture individually addressable and out of default playback.
+  A role alone provides no compositing instructions.
 - **AV2 auxiliary displays.** For raw OBU, IVF and MP4 input, the graph
   indexes the role selected by each frame instruction at its first unit.
   Picture queries follow the producer. Display queries follow the explicit

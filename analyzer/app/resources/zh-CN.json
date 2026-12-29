@@ -1473,6 +1473,7 @@
   "presentation_action": "动作 %{id} · %{count} 个单元",
   "presentation_alpha": " · 透明度平面",
   "presentation_depth": " · 深度平面",
+  "presentation_object_mask": " · 物体掩码",
   "presentation_segmentation": " · 分割平面",
   "presentation_gain_map": " · 增益图",
   "presentation_unspecified_plane": " · 外部定义的辅助平面 %{code}",

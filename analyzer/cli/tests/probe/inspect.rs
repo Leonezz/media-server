@@ -93,6 +93,71 @@ fn av2_pictures_retain_independent_extended_layers_with_the_same_embedded_id() {
 }
 
 #[test]
+fn vvc_depth_queries_follow_the_producer_and_replace_the_whole_declaration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("depth.vvc");
+    let stream = include_bytes!("../../../inputs/tests/vtm.vvc");
+    let sdi = [0, 0, 0, 1, 0, 0xb9, 208, 6, 5, 0, 8, 0, 0x43, 0, 0x80];
+    let first = [
+        0, 0, 0, 1, 0, 0xb9, 177, 14, 0xf2, 0x47, 0xc1, 0x21, 2, 0x80, 2, 0x21, 0x37, 0x60, 0,
+        0x10, 0, 8, 0x80,
+    ];
+    // Only ZNear is signalled. The payload contains an emulation-prevention byte.
+    let near = [
+        0, 0, 0, 1, 0, 0xb9, 177, 7, 0x86, 1, 0xf0, 0, 0, 3, 0, 8, 0x80,
+    ];
+    let bytes = [
+        &stream[..187],
+        &sdi,
+        &stream[187..371],
+        &first,
+        &stream[371..469],
+        &near,
+        &stream[469..],
+    ]
+    .concat();
+    std::fs::write(&path, bytes).unwrap();
+    let read = |entity: &str| report(&["query", entity, path.to_str().unwrap()]);
+    let pictures = read("pictures");
+    let rows = pictures["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["auxiliary"], "depth");
+        assert_eq!(
+            row["vvc_sdi"],
+            json!({
+                "aux_id": 2,
+                "source": {"unit_id": 5, "record": 5, "rbsp_byte": 2}
+            })
+        );
+    }
+    assert!(rows[0].get("vvc_depth").is_none());
+    assert_eq!(
+        rows[1]["vvc_depth"],
+        json!({
+            "source": {"unit_id": 9, "record": 9, "rbsp_byte": 2},
+            "type": 3, "disparity_ref_view_id": 0, "nonlinear_points": 3,
+            "z_near": 1.5, "z_far": 4.0, "d_min": -2.0, "d_max": 11.0,
+        })
+    );
+    let last = &rows[2]["vvc_depth"];
+    assert_eq!(last["source"]["unit_id"], 13);
+    assert!(last["z_near"].is_number());
+    assert!(last["d_min"].is_null() && last["z_far"].is_null());
+    assert_eq!(last["nonlinear_points"], 0);
+    let displays = read("displays");
+    let events = displays["data"]["rows"].as_array().unwrap();
+    assert!(!events.is_empty());
+    for event in events {
+        let picture = &rows[event["picture"].as_u64().unwrap() as usize];
+        assert_eq!(event["origin_record"], picture["record"]);
+        assert_eq!(event["auxiliary"], "depth");
+        assert_eq!(event["vvc_sdi"], picture["vvc_sdi"]);
+        assert_eq!(event.get("vvc_depth"), picture.get("vvc_depth"));
+    }
+}
+
+#[test]
 fn vvc_operating_point_selects_pictures_without_renumbering_source_records() {
     let file = "../../codec/vvc/tests/vtm-ols.vvc";
     assert!(

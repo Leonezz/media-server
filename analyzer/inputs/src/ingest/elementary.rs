@@ -25,8 +25,10 @@ use wire_codec::{
 use yams_diagnostics::{Diagnostic, ResultExt};
 
 mod av2_metadata;
+mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
+pub use vvc_metadata::{VvcDepth, VvcPictureMetadata, VvcSeiSource};
 pub use vvc_projection::VvcProjection;
 
 use super::IngestDraft;
@@ -76,6 +78,8 @@ pub enum FrameSyntax {
         parameters: Option<Arc<[SubUnitId]>>,
         /// Earlier typed declaration used when the sets are not all in-band.
         declaration: Option<FrameId>,
+        /// Physical SDI/DRI evidence. These SEIs need not survive OLS extraction.
+        metadata: Option<Arc<VvcPictureMetadata>>,
     },
     Av2 {
         access: Av2RandomAccess,
@@ -620,6 +624,7 @@ impl AssemblyIndex {
                 },
                 parameters: None,
                 declaration: None,
+                metadata: None,
             },
         });
         Some(())
@@ -713,6 +718,7 @@ impl AssemblyIndex {
                 FrameSyntax::Vvc {
                     parameters,
                     declaration,
+                    metadata,
                     ..
                 },
             ..
@@ -727,6 +733,7 @@ impl AssemblyIndex {
             .iter()
             .position(|(n, _)| n.header().nal_unit_type.is_vcl())
             .expect("assembled picture has a slice");
+        *metadata = origins.sei.bind(au, slice, &origin);
         let (prefix, rest) = au.units().split_at(slice);
         origins.observe(prefix, &origin);
         *parameters = origins.selected(au.config());
@@ -1211,11 +1218,15 @@ impl AssemblyIndex {
             // A pending texture still owns a presentation timestamp. Only
             // suppress this record if none of its instructions can present
             // an independent picture, irrespective of their order.
-            if let FrameSyntax::Av2 {
-                auxiliary_plane: Some(plane),
-                ..
-            } = assembled.syntax
-            {
+            let plane = match &assembled.syntax {
+                FrameSyntax::Av2 {
+                    auxiliary_plane, ..
+                } => *auxiliary_plane,
+                FrameSyntax::Vvc { metadata, .. } => metadata
+                    .as_deref()
+                    .and_then(VvcPictureMetadata::auxiliary_plane),
+            };
+            if let Some(plane) = plane {
                 graph.mark_auxiliary(trigger, plane);
                 all_hidden.get_or_insert(true);
             } else {
@@ -1754,6 +1765,7 @@ fn vvc_sets(cfg: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VvcOrigins {
+    sei: vvc_metadata::Sources,
     position: Option<VvcAssemblyPosition>,
     references: VvcReferenceTracker,
     declared: Option<(FrameId, VvcConfig)>,
@@ -1763,6 +1775,15 @@ pub(crate) struct VvcOrigins {
 }
 
 impl VvcOrigins {
+    fn reset(&mut self) {
+        // Physical evidence was captured independently, before extraction.
+        let sei = std::mem::take(&mut self.sei);
+        *self = Self::default();
+        if matches!(sei, vvc_metadata::Sources::Projected(_)) {
+            self.sei = sei;
+        }
+    }
+
     // RFC 9328 SDP carries no APS. An SPS/PPS-only declaration can
     // therefore be completed by APS physically present in the first AU.
     fn matches(config: &VvcConfig, active: &VvcConfig) -> bool {
@@ -1773,7 +1794,7 @@ impl VvcOrigins {
     // reset. A fresh announcement, if present, belongs to the new timeline.
     fn check_continuity<T>(&mut self, au: &VvcAccessUnit<T>) {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
-            *self = Self::default();
+            self.reset();
         }
         if self
             .declared
@@ -1873,7 +1894,10 @@ fn commit_vvc_group(
         .attach_vvc(&draft.sub_units, group, &au, |i| units[i].1)
         .is_none()
     {
-        *origins = VvcOrigins::default();
+        origins.reset();
+        if let vvc_metadata::Sources::Projected(pending) = &mut origins.sei {
+            pending.clear();
+        }
         return;
     }
     let order = assembly.bind_vvc_origins(origins, &au, |i| units[i].1);
