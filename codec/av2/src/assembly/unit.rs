@@ -738,6 +738,24 @@ pub(super) fn random_access_kind(kind: Kind) -> bool {
     )
 }
 
+// §7.4.1 step 3.3 tests the whole coded extended layer unit for a
+// switch. Ordinary hidden intra frames before it can be reconstructed
+// locally. They are not §7.3.9.1 imports and cannot supply missing keys.
+fn starts_at_access(group: &[Av2CodedFrame]) -> bool {
+    if random_access_kind(group[0].header.obu_type) {
+        return true;
+    }
+    for frame in group {
+        match frame.header.obu_type {
+            Kind::RegularTileGroup
+                if frame.output() == Av2Output::NotOutput
+                    && frame.info.frame_is_inter == Some(false) => {}
+            kind => return kind == Kind::RasFrame,
+        }
+    }
+    false
+}
+
 /// §7.4.6 applies the leading-picture rule independently to each stream.
 /// Keep stream-local restart decisions even if other streams retain history.
 fn classify(
@@ -808,10 +826,8 @@ fn classify(
         // A hidden CLK may itself be an import for a later OLK. Its
         // presence cannot supply an ID unavailable to the target layer.
         let keys_available = missing_keys & bit == 0;
-        let cold = ready
-            && layer.entry == Entry::Fresh
-            && keys_available
-            && random_access_kind(first.header.obu_type);
+        let cold =
+            ready && layer.entry == Entry::Fresh && keys_available && starts_at_access(group);
         let restart = closed && keys_available || cold;
         if cold && !closed {
             non_closed |= bit;

@@ -344,14 +344,9 @@ fn av2_imported_keys_survive_cold_seek_and_sef_replay() {
     }
 }
 
-#[test]
-fn av2_ras_entry_replays_without_turning_a_switch_into_a_closed_key() {
-    use analyzer_inputs::{ByteSource, InputOptions, formats};
-    let bare = &include_bytes!("../../../codec/av2/tests/data/avm-ras-start.obu")[115..];
-    let raw = Bytes::from_static(bare);
-    let s = open("switch.obu", raw.clone());
+fn verify_ras_replay(s: &AnalysisSession, hidden: usize) {
     let graph = s.presentation();
-    assert_eq!(graph.pictures().len(), 2);
+    assert_eq!(graph.pictures().len(), hidden + 2);
     assert_eq!(graph.displays().len(), 2);
     let first = graph.action(graph.pictures()[0].producer).unwrap().record;
     let mut cursor = playback().video();
@@ -361,27 +356,65 @@ fn av2_ras_entry_replays_without_turning_a_switch_into_a_closed_key() {
         assert_eq!(s.nearest_keyframe_before(trigger), None);
         assert_eq!(s.nearest_restart_before(trigger), Some(first));
         let selection = VideoSelection::Display(event.id);
-        let hot = ready(cursor.decode_selection(&s, trigger, selection, || false));
+        let hot = ready(cursor.decode_selection(s, trigger, selection, || false));
         let cold = ready(
             playback()
                 .video()
-                .decode_selection(&s, trigger, selection, || false),
+                .decode_selection(s, trigger, selection, || false),
         );
         assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
         for plane in hot.planes.as_u8().unwrap() {
             hash.update(plane);
         }
-        let record = graph.action(graph.pictures()[i].producer).unwrap().record;
-        let uses = cursor.scan_pictures(&s, record, || false).unwrap().unwrap();
-        assert_eq!(uses.len(), 1);
-        assert_eq!(uses[0].picture, graph.pictures()[i].id);
-        let expected = graph.pictures().iter().take(i).map(|p| p.id);
-        assert!(uses[0].references.iter().copied().eq(expected));
+        let picture = &graph.pictures()[hidden + i];
+        assert_eq!(event.target, Ok(picture.id));
+        let record = graph.action(picture.producer).unwrap().record;
+        let uses = cursor.scan_pictures(s, record, || false).unwrap().unwrap();
+        let usage = uses.iter().find(|u| u.picture == picture.id).unwrap();
+        let expected = graph.pictures().iter().skip(hidden).take(i).map(|p| p.id);
+        assert!(usage.references.iter().copied().eq(expected));
     }
     assert_eq!(
         format!("{:x}", hash.finalize()),
         "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087"
     );
+}
+
+#[test]
+fn av2_ras_replays_the_hidden_intra_in_the_same_temporal_unit() {
+    // The hidden intra refreshes slot 1. The displayed RAS replaces it
+    // and supplies the reference for the next TU. Neither is a closed key.
+    let ras = include_bytes!("../../../codec/av2/tests/data/avm-ras-start.obu");
+    let intra = include_bytes!("../../../codec/av2/tests/data/avm-olk-warm.obu");
+    let first = [
+        &ras[115..141],
+        &[0x14, 0x1c, 0xe0, 4, 8, 0x23, 0, 0],
+        &intra[33..46],
+        &ras[141..164],
+    ]
+    .concat();
+    let tail = &ras[164..];
+    let raw = [first.as_slice(), tail].concat();
+    verify_ras_replay(&open("hidden.obu", raw.clone()), 1);
+    for records in [vec![raw.as_slice()], vec![first.as_slice(), tail]] {
+        let mut ivf = IVF[..32].to_vec();
+        ivf[12..16].copy_from_slice(&[64, 0, 64, 0]);
+        ivf[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
+        for (i, record) in records.into_iter().enumerate() {
+            ivf.extend_from_slice(&(record.len() as u32).to_le_bytes());
+            ivf.extend_from_slice(&(i as u64).to_le_bytes());
+            ivf.extend_from_slice(record);
+        }
+        verify_ras_replay(&open("hidden.ivf", ivf), 1);
+    }
+}
+
+#[test]
+fn av2_ras_entry_replays_without_turning_a_switch_into_a_closed_key() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    let bare = &include_bytes!("../../../codec/av2/tests/data/avm-ras-start.obu")[115..];
+    let raw = Bytes::from_static(bare);
+    verify_ras_replay(&open("switch.obu", raw.clone()), 0);
     assert!(
         InputOptions::default()
             .with_av2_complete_stream()

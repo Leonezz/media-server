@@ -130,6 +130,173 @@ fn ras_entry_without_retained_keys_reconstructs_both_switch_modes() {
     }
 }
 
+// §7.4.1, step 3.3. This is an ordinary non-output intra frame in
+// the same M0 as the switch. No §7.3.9.1 long-term keys are supplied.
+// Reuse an AVM flat tile at value 71, refreshing only slot 1.
+fn hidden_intra_ras(source: &[u8]) -> Vec<u8> {
+    [
+        &source[..141],
+        &[0x14, 0x1c, 0xe0, 4, 8, 0x23, 0, 0],
+        &include_bytes!("../data/avm-olk-warm.obu")[33..46],
+        &source[141..],
+    ]
+    .concat()
+}
+
+const LAYERED_CUT: usize = 211;
+
+fn layered_hidden_intra_ras() -> Vec<u8> {
+    let switch_tile = &RAS_START[145..164];
+    [
+        &include_bytes!("../data/avm-mlayer-ras-m7.obu")[..246],
+        &[0x15, 0x1c, 0xc2, 0, 4, 8, 0x23, 0, 0],
+        &include_bytes!("../data/avm-olk-warm.obu")[33..46],
+        &[0x18, 0x54, 0xc2, 0x11, 2, 6], // M0 replaces slots 0 and 1
+        switch_tile,
+        &[0x19, 0xd4, 0xe0, 0xc2, 0x11, 3, 0], // M7 replaces slot 7
+        switch_tile,
+    ]
+    .concat()
+}
+
+#[test]
+fn hidden_intra_before_ras_starts_the_whole_layer_without_a_prior_key() {
+    use codec_av2::assembly::{Av2DecodeStep, Av2Output, Av2RandomAccess};
+
+    for (bytes, cut, expected) in [
+        (
+            hidden_intra_ras(RAS_START),
+            RAS_CUT,
+            "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087",
+        ),
+        (
+            layered_hidden_intra_ras(),
+            LAYERED_CUT,
+            "ebdd0192f83fb684601afdab3018e67458094b43630f59ef98093750ab6c43dc",
+        ),
+    ] {
+        let warm = assemble(&bytes, &[(0, bytes.len())]);
+        assert_eq!(warm[1].decode_step(), Av2DecodeStep::Continue);
+        let cold = assemble(&bytes, &[(cut, bytes.len())]);
+        let first = &cold[0].frames()[0];
+        assert_eq!(first.output(), Av2Output::NotOutput);
+        assert_eq!(first.info().frame_is_inter, Some(false));
+        assert_eq!(first.info().refresh_mask(), Some(2));
+        assert_eq!(cold[0].frames()[1].header().obu_type, Av2ObuType::RasFrame);
+        assert_eq!(cold[0].random_access(), Av2RandomAccess::OpenOrSwitch);
+        assert_eq!(cold[0].decode_step(), Av2DecodeStep::Restart);
+        let (ids, pixels) = mlayer::rendered(&cold, OutputMode::Reconstruction);
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(format!("{:x}", Sha256::digest(&pixels)), expected);
+        let (_, sequential) = mlayer::rendered(&warm, OutputMode::Reconstruction);
+        assert!(sequential.ends_with(&pixels));
+    }
+}
+
+#[test]
+fn hidden_intra_before_ras_does_not_supply_missing_history() {
+    use codec_av2::assembly::{Av2DecodeStep, Av2RandomAccess};
+
+    // Warm decoding keeps LT0, used by the inter picture after the RAS.
+    let retained = hidden_intra_ras(RAS_RETAINED);
+    let warm = assemble(&retained, &[(0, retained.len())]);
+    assert_eq!(warm[1].decode_step(), Av2DecodeStep::Continue);
+    assert_eq!(warm[2].frames()[0].info().reference_slots(), Some(&[0][..]));
+    let (shown, samples) = mlayer::rendered(&warm, OutputMode::Reconstruction);
+    assert_eq!(shown, [0, 2, 3]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(samples)),
+        "7b746577da4716c29cd99faeb8dd9a16b8aa0a92c3c7773eaa8a259e3f70b173"
+    );
+    let cut = assemble(&retained, &[(RAS_CUT, retained.len())]);
+    assert_eq!(cut[0].frames()[1].info().ref_long_term_id, [0]);
+    assert_eq!(cut[0].decode_step(), Av2DecodeStep::Continue);
+    assert!(matches!(
+        Decoder::default().decode_frame(&cut[0], 0),
+        Err(DecodeError::MissingReference)
+    ));
+
+    // A regular P can use the freshly written slot 1, but it is not a RAS.
+    let mut regular = hidden_intra_ras(RAS_START);
+    let mut delta = RAS_START[166..].to_vec();
+    delta[5] |= 4;
+    regular.splice(162.., delta);
+    let cut = assemble(&regular, &[(RAS_CUT, regular.len())]);
+    assert_eq!(cut[0].frames()[1].info().reference_slots(), Some(&[1][..]));
+    assert_eq!(cut[0].random_access(), Av2RandomAccess::NotSignalled);
+    assert_eq!(cut[0].decode_step(), Av2DecodeStep::Continue);
+}
+
+#[test]
+fn hidden_intra_before_ras_respects_frame_and_metadata_dependencies() {
+    use codec_av2::{
+        assembly::{Av2DecodeStep, Av2RandomAccess},
+        errors::Av2CodecError,
+        obu::Av2ObuHeader,
+    };
+
+    // The hidden inter frame inherits its size from the preceding CLK.
+    let inter = [
+        &RAS_START[..141],
+        &[0x0e, 0x1c, 0xf2, 4, 2, 0x91, 0x88, 0x3b, 0x87, 0x80, 0x18],
+        &RAS_START[177..],
+        &RAS_START[141..],
+    ]
+    .concat();
+    let warm = assemble(&inter, &[(0, inter.len())]);
+    let inherited = warm[1].frames()[0].info().parameters.as_ref().unwrap();
+    assert_eq!(inherited.found_ref, [true]);
+    let cut = assemble(&inter, &[(RAS_CUT, inter.len())]);
+    assert!(cut[0].frames()[0].info().missing_reference_history());
+    assert_eq!(cut[0].decode_step(), Av2DecodeStep::Continue);
+
+    let mut unknown = hidden_intra_ras(RAS_START);
+    let metadata = Av2Obu::try_new(
+        Av2ObuHeader::new(Av2ObuType::MetadataShort),
+        bytes::Bytes::from_static(&[0, 3, 0x41, 1, 0x80]),
+    )
+    .unwrap();
+    unknown.splice(141..141, metadata.encode_to_vec().unwrap());
+    let cut = assemble(&unknown, &[(RAS_CUT, unknown.len())]);
+    assert_eq!(cut[0].random_access(), Av2RandomAccess::RequiresContext);
+    assert_eq!(cut[0].decode_step(), Av2DecodeStep::Continue);
+
+    // §6.17 requires the switch to refresh the hidden short-term slot.
+    let mut bad = layered_hidden_intra_ras();
+    bad[273] ^= 4;
+    for from in [0, LAYERED_CUT] {
+        let Err(Av2CodecError::FrameHeader { offset, source }) = bridge::assemble(&bad[from..])
+        else {
+            panic!("missing refresh error")
+        };
+        assert_eq!(offset, 268 - from);
+        assert!(matches!(
+            *source,
+            Av2CodecError::InvalidField {
+                field: "refresh_frame_flags",
+                value: 1
+            }
+        ));
+    }
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn hidden_intra_before_ras_preserves_the_avm_output_suffix() {
+    let mode = OutputMode::Reconstruction;
+    for (bytes, cut, keys) in [
+        (hidden_intra_ras(RAS_START), RAS_CUT, 1),
+        (layered_hidden_intra_ras(), LAYERED_CUT, 2),
+    ] {
+        let reference = grain::avm_output(&assemble(&bytes, &[(0, bytes.len())]), mode);
+        let cold = assemble(&bytes, &[(cut, bytes.len())]);
+        assert_eq!(
+            mlayer::rendered(&cold, mode).1,
+            &reference[keys * 64 * 64 * 3 / 2..]
+        );
+    }
+}
+
 #[test]
 fn ras_entry_requires_the_declared_key_even_when_only_the_following_picture_uses_it() {
     use codec_av2::assembly::Av2DecodeStep;
