@@ -125,6 +125,40 @@ fn adts_rejects_unrepresentable_configs_before_psi_or_sample_emission() {
 }
 
 #[test]
+fn adts_round_trip_supplies_the_program_without_duplicating_existing_signalling() {
+    let asc = AudioSpecificConfig::parse(&[0x11, 0x80, 4, 0xc4, 0, 0, 0x20, 0]).unwrap();
+    let config = AudioConfig::AAC(Box::new(asc));
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let mut out = BytesMut::new();
+    mux.push_frame(
+        &MediaFrame::audio_config(0, config.clone()).unwrap(),
+        &mut out,
+    )
+    .unwrap();
+    let block = &[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c][..];
+    let with_program = [&[0xa0, 0x98, 0x80, 0, 4, 0, 0][..], block].concat();
+    let mut padded = with_program.clone();
+    padded[5] = 0x3f;
+    for (timestamp, data) in [(0, block), (21_333_333, &padded[..])] {
+        let mut frame = aac_frame(timestamp, 0);
+        let MediaFrame::Audio { payload, .. } = &mut frame else {
+            unreachable!()
+        };
+        *payload = Bytes::copy_from_slice(data);
+        mux.push_frame(&frame, &mut out).unwrap();
+    }
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&out, &mut frames).unwrap();
+    demux.finish_eof(&mut frames).unwrap();
+    assert!(matches!(frames.as_slice(), [
+        MediaFrame::AudioConfig {config: actual, ..},
+        MediaFrame::Audio {payload: first, ..},
+        MediaFrame::Audio {payload: second, ..},
+    ] if actual.same_decoder_config(&config) && first.as_ref() == with_program && second.as_ref() == padded));
+}
+
+#[test]
 fn h264_and_aac_mux_demux_roundtrip_even_with_one_byte_chunks() {
     let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
     let mut out = BytesMut::new();

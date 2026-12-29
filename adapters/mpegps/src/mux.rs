@@ -336,6 +336,37 @@ mod tests {
     };
 
     #[test]
+    fn adts_round_trip_preserves_nonzero_program_alignment() {
+        let asc = AudioSpecificConfig::parse(&[0x19, 0x80, 8, 0xc4, 0, 0, 0, 0]).unwrap();
+        let config = AudioConfig::AAC(Box::new(asc));
+        let mut mux = MpegPsMuxer::new();
+        mux.mux_frame(&MediaFrame::audio_config(0, config.clone()).unwrap())
+            .unwrap();
+        // SSR mono PCE with six alignment bits set, followed by a silent SCE.
+        let raw = Bytes::from_static(&[0xa1, 0x18, 0x80, 0, 0, 0x3f, 0, 0x01, 0x68, 0x20, 0x07]);
+        let packet = mux
+            .mux_frame(&MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Mono,
+                    0,
+                ),
+                payload: raw.clone(),
+            })
+            .unwrap();
+        let mut frames = Vec::new();
+        let mut demux = crate::MpegPsDemuxer::new();
+        demux.push(&packet, &mut frames).unwrap();
+        frames.extend(demux.flush_eof().unwrap());
+        assert!(matches!(frames.as_slice(), [
+            MediaFrame::AudioConfig {config: actual, ..}, MediaFrame::Audio {payload, ..}
+        ] if actual.same_decoder_config(&config) && payload == &raw));
+    }
+
+    #[test]
     fn adts_boundaries_and_config_changes_do_not_silently_rewrite_audio() {
         let mut muxer = MpegPsMuxer::new();
         let mut asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();

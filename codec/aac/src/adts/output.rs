@@ -11,6 +11,7 @@ use super::{AdtsFrame, AdtsHeader};
 use crate::{
     errors::{AACCodecError, AACCodecResult},
     mpeg4_configuration::{
+        AacVersion,
         audio_specific_config::{
             AudioSpecificConfig, SpecificConfig,
             sampling_frequency_index::{KnownFrequencyIndex, SamplingFrequency},
@@ -77,7 +78,7 @@ impl TryFrom<&AudioSpecificConfig> for AdtsConfig {
                 "unsupported GA configuration for ADTS",
             ));
         }
-        asc.sbr_frequency()?;
+        let sbr = asc.sbr_frequency()?;
         let frequency = asc.sampling_frequency.as_indexed().ok_or_else(|| {
             if let SamplingFrequency::Reserved(_) = asc.sampling_frequency {
                 AACCodecError::UnknownAACSamplingFrequencyIndex(
@@ -87,6 +88,17 @@ impl TryFrom<&AudioSpecificConfig> for AdtsConfig {
                 AACCodecError::InvalidSyntax("ADTS cannot represent explicit sampling frequency")
             }
         })?;
+        // An LC core can carry implicit SBR/PS in its coded elements. The
+        // ADTS header cannot repair a reserved clock or an ER BSAC layout.
+        if asc.sync_extension_audio_object_type22.is_some()
+            || (sbr.is_some() && profile != ObjectType::AACLC)
+            || asc.output_sample_rate().is_none()
+            || asc.output_channels().is_none()
+        {
+            return Err(AACCodecError::InvalidSyntax(
+                "invalid AAC output declaration for ADTS",
+            ));
+        }
         let channels = match (asc.channel_configuration, &ga.program_config_element) {
             (1..=7, None) => Channels::Indexed(asc.channel_configuration),
             (0, Some(pce)) => {
@@ -163,6 +175,9 @@ impl AdtsConfig {
     /// only when its exact boundary and fixed fields match the active track.
     /// A syncword cannot begin a coded AAC element (its first ID is ID_END).
     pub fn encode_access_unit(&self, unit: &[u8], out: &mut ByteWriter<'_>) -> AACCodecResult<()> {
+        if unit.is_empty() {
+            return Err(AACCodecError::InvalidSyntax("empty ADTS raw data block"));
+        }
         if AdtsHeader::has_syncword(unit) {
             let frame = AdtsFrame::parse(unit)?;
             let h = frame.header;
@@ -182,7 +197,12 @@ impl AdtsConfig {
                 } else {
                     payload
                 };
-                if !first.starts_with(pce) {
+                let blocks = if h.protection_absent {
+                    h.block_count()
+                } else {
+                    1
+                };
+                if !has_program(first, pce, h.version(), blocks)? {
                     return Err(AACCodecError::InvalidSyntax(
                         "ADTS frame lacks the configured program",
                     ));
@@ -191,7 +211,12 @@ impl AdtsConfig {
             out.write_slice(unit);
             return Ok(());
         }
-        let prefix = self.program_prefix(unit)?;
+        let prefix = match &self.channels {
+            Channels::Program(pce) if !has_program(unit, pce, AacVersion::Mpeg4, 1)? => {
+                pce.as_ref()
+            }
+            _ => &[],
+        };
         let len = prefix
             .len()
             .checked_add(unit.len())
@@ -204,22 +229,37 @@ impl AdtsConfig {
             Ok(())
         })
     }
+}
 
-    fn program_prefix(&self, raw: &[u8]) -> AACCodecResult<&[u8]> {
-        let Channels::Program(pce) = &self.channels else {
-            return Ok(&[]);
-        };
-        if raw.starts_with(pce) {
-            return Ok(&[]);
+/// Compare the actual program, preserving any alignment bits in the input.
+/// A canonical MPEG-4 prefix was validated during preparation. MPEG-2 has
+/// stricter profile rules even if the encoded program is byte-identical.
+fn has_program(
+    raw: &[u8],
+    expected: &[u8],
+    version: AacVersion,
+    blocks: usize,
+) -> AACCodecResult<bool> {
+    if version == AacVersion::Mpeg2 || !raw.starts_with(expected) {
+        let mut reader = MsbBitReader::new(raw);
+        if RawDataBlockPrefix::read_kind(&mut reader)? != ElementKind::ProgramConfig {
+            return Ok(false);
         }
-        if RawDataBlockPrefix::read_kind(&mut MsbBitReader::new(raw))? == ElementKind::ProgramConfig
-        {
+        let actual = ProgramConfigElement::decode_for(&mut reader, version)?;
+        if encode_program(&actual)?.as_ref() != expected {
             return Err(AACCodecError::InvalidSyntax(
                 "AAC block and configured program disagree",
             ));
         }
-        Ok(pce)
     }
+    // The PCE ends on a byte boundary. Each raw block still needs at least
+    // one byte for ID_END and alignment, even without any channel data.
+    if raw.len().saturating_sub(expected.len()) < blocks {
+        return Err(AACCodecError::InvalidSyntax(
+            "ADTS program leaves no room for raw data blocks",
+        ));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -312,6 +352,72 @@ mod tests {
         incompatible.channel_configuration = 0;
         incompatible.audio_object_type = crate::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType::AACLC;
         assert!(AdtsConfig::try_from(&incompatible).is_err());
+    }
+
+    #[test]
+    fn existing_programs_use_the_enclosing_version_and_keep_alignment_bits() {
+        let asc = AudioSpecificConfig::parse(ASC).unwrap();
+        let config = AdtsConfig::try_from(&asc).unwrap();
+        let mut padded = PROGRAM.to_vec();
+        padded[5] = 0x3f; // six alignment bits before comment_field_bytes
+        let raw = [&padded[..], BLOCK].concat();
+        let mut framed = encode(&config, BLOCK);
+        framed[AdtsHeader::LEN..].copy_from_slice(&raw);
+        assert_eq!(encode(&config, &raw), framed);
+        for id in [0xf1, 0xf9] {
+            framed[1] = id;
+            assert_eq!(encode(&config, &framed), framed);
+        }
+
+        // SSR with a mono mixdown declaration is allowed only in MPEG-4.
+        let with_mixdown =
+            AudioSpecificConfig::parse(&[0x19, 0x80, 8, 0xc4, 0, 1, 0, 0, 0]).unwrap();
+        let mixed = AdtsConfig::try_from(&with_mixdown).unwrap();
+        let mut frame = encode(&mixed, &[0xe0]);
+        assert_eq!(encode(&mixed, &frame), frame);
+        frame[1] = 0xf9;
+        rejected(&mixed, &frame);
+    }
+
+    #[test]
+    fn a_program_must_leave_room_for_each_raw_block_terminator() {
+        let asc = AudioSpecificConfig::parse(ASC).unwrap();
+        let config = AdtsConfig::try_from(&asc).unwrap();
+        rejected(&config, PROGRAM);
+        for header in [
+            [0xff, 0xf1, 0x8c, 0, 2, 0x1f, 0xfc],
+            [0xff, 0xf1, 0x8c, 0, 2, 0x1f, 0xfd],
+        ] {
+            rejected(&config, &[&header[..], PROGRAM].concat());
+        }
+        let mut two = encode(&config, &[0xe0]);
+        two[6] = 0xfd;
+        rejected(&config, &two);
+        // Block 0 occupies 9 program bytes followed by its 2-byte CRC.
+        let protected = [
+            &[0xff, 0xf0, 0x8c, 0, 3, 0x3f, 0xfd, 0, 11, 0, 0][..],
+            PROGRAM,
+            &[0, 0, 0xe0, 0, 0],
+        ]
+        .concat();
+        assert!(AdtsFrame::parse(&protected).is_ok());
+        rejected(&config, &protected);
+    }
+
+    #[test]
+    fn unsupported_or_invalid_outer_extensions_cannot_be_dropped() {
+        for raw in [
+            &[0x2b, 0x16, 0x88, 0][..],      // reserved SBR frequency
+            &[0x13, 0x10, 0x56, 0xf6, 0x10], // ER BSAC channel extension
+            &[0x2b, 0x09, 0x8c, 0],          // SBR on an SSR core
+        ] {
+            let asc = AudioSpecificConfig::parse(raw).unwrap();
+            assert!(AdtsConfig::try_from(&asc).is_err());
+        }
+        for raw in [&[0x2b, 0x09, 0x88, 0][..], &[0x13, 0x10, 0x56, 0xe5, 0]] {
+            let asc = AudioSpecificConfig::parse(raw).unwrap();
+            assert!(AdtsConfig::try_from(&asc).is_ok());
+        }
     }
 
     #[test]
