@@ -1320,6 +1320,18 @@ fn weak_or_conflicting_evidence_does_not_hijack_legacy_formats() {
     }
     assert_eq!(detect_format(&av2, None), formats::AV2_OBU);
     assert_ne!(detect_format(&av2[..2], None), formats::AV2_OBU);
+    let x = include_bytes!("../../../codec/av2/tests/data/avm-x-restart.obu");
+    let waiting = &x[523..544];
+    let header = &x[544..577];
+    assert_ne!(detect_format(waiting, None), formats::AV2_OBU);
+    assert_ne!(
+        detect_format(&[waiting, &header[2..]].concat(), None),
+        formats::AV2_OBU
+    );
+    assert_eq!(
+        detect_format(&[waiting, header].concat(), None),
+        formats::AV2_OBU
+    );
     assert_ne!(detect_format(&VVC[..13], None), formats::VVC_ANNEX_B);
     assert_eq!(
         detect_format(IVF, Some(Path::new("recording.av2"))),

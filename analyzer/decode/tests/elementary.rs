@@ -682,6 +682,122 @@ fn av2_cold_open_preserves_each_streams_history_when_the_other_discards_leading_
 }
 
 #[test]
+fn av2_partial_start_skips_only_the_waiting_layer_and_keeps_the_recording_clock() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+
+    let x = include_bytes!("../../../codec/av2/tests/data/avm-x-restart.obu");
+    // A P for X1 before the first available key and again between pictures.
+    // The next unit has a usable X0 picture and another X1 P in the same TU.
+    let waiting = [&x[..11], &x[525..544]].concat();
+    let groups = [
+        &waiting[..],
+        &x[544..795],
+        &x[523..544],
+        &x[795..1045],
+        &x[1045..],
+    ];
+    let mut ivf = IVF[..32].to_vec();
+    ivf[24..28].copy_from_slice(&(groups.len() as u32).to_le_bytes());
+    for (i, group) in groups.iter().enumerate() {
+        ivf.extend_from_slice(&(group.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&(i as u64).to_le_bytes());
+        ivf.extend_from_slice(group);
+    }
+    for (name, bytes, format) in [
+        ("seek.obu", Bytes::from(groups.concat()), formats::AV2_OBU),
+        ("seek.ivf", Bytes::from(ivf), formats::IVF),
+    ] {
+        let s = open(name, bytes.clone());
+        let graph = s.presentation();
+        assert_eq!(s.format, format);
+        assert_eq!(graph.pictures().len(), 3, "{name} {:?}", s.diagnostics);
+        let explicit = InputOptions::default()
+            .open_source(ByteSource::from_bytes(name, bytes.clone()), format)
+            .unwrap();
+        assert_eq!(explicit.presentation().displays(), graph.displays());
+        assert_eq!(graph.displays().len(), 3);
+        let first = graph.action(graph.pictures()[0].producer).unwrap().record;
+        let mut cursor = playback().video();
+        let mut hash = Sha256::new();
+        // Presentation order differs from IVF sample order. Both the
+        // implicit release and the immediately shown picture keep their producer.
+        for (event, tick) in graph.displays().iter().zip([1, 4, 3]) {
+            let target = graph.picture(event.target.unwrap()).unwrap();
+            assert_eq!(target.layer.unwrap().extended, Some(0));
+            let id = graph.action(target.producer).unwrap().record;
+            assert_eq!(s.nearest_restart_before(id), Some(first));
+            assert_eq!(s.nearest_keyframe_before(id), None);
+            if format == formats::IVF {
+                assert_eq!(id.0, tick);
+                assert_eq!(s.display_clock_record(event.id), Some(id));
+                // IVF timestamps belong to records, which can have multiple displays.
+                assert_eq!(s.frame_time(id).unwrap().ticks, u64::from(tick));
+                assert_eq!(s.display_time(event.id), None);
+            }
+            let selection = VideoSelection::Picture(target.id);
+            let hot = ready(cursor.decode_selection(&s, id, selection, || false));
+            let cold = ready(
+                playback()
+                    .video()
+                    .decode_selection(&s, id, selection, || false),
+            );
+            assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+            digest(&mut hash, &hot, 8);
+        }
+        // AVM output for the independently extracted X0 stream.
+        assert_eq!(format!("{:x}", hash.finalize()), AV2_HASH);
+        assert!(
+            InputOptions::default()
+                .with_av2_complete_stream()
+                .open_source(ByteSource::from_bytes(name, bytes), format)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn an_ivf_record_can_restart_after_waiting_for_a_different_extended_layer() {
+    let x = include_bytes!("../../../codec/av2/tests/data/avm-x-restart.obu");
+    // X1 has no history at the cut. A later TU in the same IVF record
+    // refreshes both layers and can be replayed from the record boundary.
+    let record = [&x[..11], &x[525..544], &x[..291]].concat();
+    let mut bytes = IVF[..32].to_vec();
+    bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&(record.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&3u64.to_le_bytes());
+    bytes.extend_from_slice(&record);
+    let s = open("joined.ivf", bytes);
+    let graph = s.presentation();
+    assert_eq!(graph.pictures().len(), 2, "{:?}", s.diagnostics);
+    let first = s.frames[0].id;
+    assert_eq!(s.nearest_keyframe_before(first), None);
+    assert_eq!(s.nearest_restart_before(first), Some(first));
+    for picture in graph.pictures().iter().rev() {
+        ready(playback().video().decode_selection(
+            &s,
+            first,
+            VideoSelection::Picture(picture.id),
+            || false,
+        ));
+    }
+}
+
+#[test]
+fn av2_partial_start_does_not_redisplay_a_missing_sibling_slot() {
+    let x = include_bytes!("../../../codec/av2/tests/data/avm-x-sef.obu");
+    let s = open("sef.obu", &x[110..]);
+    let graph = s.presentation();
+    assert_eq!(graph.pictures().len(), 2);
+    assert_eq!(graph.displays().len(), 2);
+    for (event, y) in graph.displays().iter().zip([62, 63]).rev() {
+        assert!(!graph.is_explicit_redisplay(event.id));
+        let id = graph.action(event.trigger).unwrap().record;
+        let cold = ready(playback().video().decode_thumbnail(&s, id, || false));
+        assert!(cold.planes.as_u8().unwrap()[0].iter().all(|&v| v == y));
+    }
+}
+
+#[test]
 fn av2_extended_layers_keep_separate_producers_through_local_restart_and_seek() {
     for data in [
         &include_bytes!("../../../codec/av2/tests/data/avm-x-restart.obu")[..],

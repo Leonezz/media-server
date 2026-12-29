@@ -77,6 +77,10 @@ pub enum FrameSyntax {
     },
     Av2 {
         access: Av2RandomAccess,
+        /// First OBU to feed the recording assembler. Earlier, waiting-only
+        /// units can update global declarations without producing pictures.
+        /// Complete streams and container samples use strict assembly.
+        recording_start: Option<SubUnitId>,
         /// Only the first coded record can restart replay. A leading
         /// instruction discarded on open start still has a physical source.
         step: Av2DecodeStep,
@@ -116,21 +120,46 @@ pub struct FrameAssembly {
 }
 
 impl FrameAssembly {
+    // Waiting TUs carry original configuration and are replayed with the
+    // next picture. Keep the coded group's ownership and wire spans separate.
+    fn replay_units(&self) -> Range<usize> {
+        let start = match self.syntax {
+            FrameSyntax::Av2 {
+                recording_start: Some(id),
+                ..
+            } => id.0 as usize,
+            _ => self.group.start,
+        };
+        start..self.group.end
+    }
+
     fn open_start(&self, record: &analyzer_core::MediaFrame, ivf: bool) -> bool {
-        self.reconstruction_supported
-            && matches!(
-                self.syntax,
-                FrameSyntax::Av2 {
-                    access: Av2RandomAccess::OpenOrSwitch,
-                    step: Av2DecodeStep::Restart,
-                    ..
-                }
-            )
-            && (!ivf
-                || record
-                    .sub_units
-                    .first()
-                    .is_some_and(|id| id.0 as usize == self.group.start))
+        let FrameSyntax::Av2 {
+            access,
+            step: Av2DecodeStep::Restart,
+            recording_start,
+            ..
+        } = self.syntax
+        else {
+            return false;
+        };
+        if !self.reconstruction_supported {
+            return false;
+        }
+        if ivf {
+            let Some(&id) = record.sub_units.first() else {
+                return false;
+            };
+            let start = id.0 as usize;
+            if start != self.group.start {
+                // A waiting-only prefix in the same record can precede
+                // even a full CLK restart, without making the record a key.
+                return start < self.group.start && self.replay_units().contains(&start);
+            }
+        }
+        // A subset may be ready while sibling streams still need a key.
+        access == Av2RandomAccess::OpenOrSwitch
+            || (access == Av2RandomAccess::RequiresContext && recording_start.is_some())
     }
 }
 
@@ -176,6 +205,7 @@ pub(super) struct Av2History {
     order: Av2OutputOrder<SubUnitId>,
     reconstruction: Option<codec_av2::decode::ReconstructionHistory>,
     last: Option<(Av2AssemblyPosition, SubUnitId)>,
+    recording_start: Option<SubUnitId>,
     sources: std::collections::BTreeMap<u8, Av2ReferenceSources<SubUnitId>>,
 }
 
@@ -418,6 +448,15 @@ impl AssemblyIndex {
     }
 
     /// Every frame in the AU/TU containing this physical NAL or OBU.
+    /// Original units consumed by the replay step covering this input,
+    /// including waiting extended layers that produced no frame of their own.
+    pub fn replay_units(&self, id: SubUnitId) -> Option<Range<usize>> {
+        let i = id.0 as usize;
+        let next = self.frames.partition_point(|f| f.group.end <= i);
+        let span = self.frames.get(next)?.replay_units();
+        span.contains(&i).then_some(span)
+    }
+
     pub fn for_unit(&self, id: SubUnitId) -> impl Iterator<Item = &FrameAssembly> {
         let i = id.0 as usize;
         let start = self.frames.partition_point(|f| f.group.end <= i);
@@ -738,6 +777,7 @@ impl AssemblyIndex {
                 && source.kind == av2_kind(obu.header().obu_type))
             .then_some(id)
         };
+        let recording_start = history.recording_start.take();
         let previous = history
             .last
             .as_ref()
@@ -851,6 +891,7 @@ impl AssemblyIndex {
                 reconstruction_supported: reconstruction.is_some() && !frame.is_discarded(),
                 syntax: FrameSyntax::Av2 {
                     access: tu.random_access(),
+                    recording_start,
                     step: if frame.is_discarded() {
                         Av2DecodeStep::DiscardLeading
                     } else if self.frames.len() == begin {
@@ -1682,7 +1723,10 @@ pub(super) struct Av2Index {
 impl Av2Index {
     pub(super) fn new(end: Av2End) -> Self {
         Self {
-            assembler: Av2TemporalAssembler::default(),
+            assembler: match end {
+                Av2End::Recording => Av2TemporalAssembler::for_random_access(),
+                Av2End::Bitstream => Av2TemporalAssembler::default(),
+            },
             order: Av2History::default(),
             end,
         }
@@ -1807,6 +1851,14 @@ fn commit_av2(
 ) -> AnalyzerResult<()> {
     let units = &draft.sub_units;
     let first = unit_at(units, tu.obus()[0].offset).expect("indexed delimiter");
+    if end == Av2End::Recording {
+        order.recording_start.get_or_insert(first);
+        if tu.frames().is_empty() {
+            // The OBUs remain inspectable. There is no decoder step,
+            // display instruction or new reference snapshot for this TU.
+            return Ok(());
+        }
+    }
     let incomplete = || {
         AnalyzerError::InvalidRange(format!(
             "Incomplete AV2 temporal unit or reference history at byte {}",

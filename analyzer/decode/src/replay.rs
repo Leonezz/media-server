@@ -42,10 +42,10 @@ fn av2_fragment(
     let mut covered = 0;
     for &unit in &record.sub_units {
         if unit.0 as usize >= covered {
-            let Some(group) = index.for_unit(unit).next() else {
+            let Some(group) = index.replay_units(unit) else {
                 return false;
             };
-            covered = group.group.end;
+            covered = group.end;
         }
     }
     covered != 0

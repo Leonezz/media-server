@@ -683,13 +683,67 @@ impl<'a> Av2Render<'a> {
 }
 
 impl Av2 {
+    fn waiting_units(
+        assembler: &mut Av2TemporalAssembler,
+        record: &Record<'_>,
+        start: SubUnitId,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(), VideoIssue> {
+        let end = record.assembly.group.start;
+        let start = start.0 as usize;
+        if start == end {
+            return Ok(());
+        }
+        // Replay the original global OBUs, including their physical offsets.
+        // The assembler bounds each TU separately and checks every delimiter.
+        let check = |tu: Av2TemporalUnit| -> Result<(), VideoIssue> {
+            if !tu.frames().is_empty() || tu.waiting_xlayers() == 0 {
+                return Err("Unexpected AV2 picture in a waiting interval".into());
+            }
+            Ok(())
+        };
+        for i in start..end {
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            let id = SubUnitId(i as u32);
+            let offset = record
+                .session
+                .sub_unit(id)
+                .ok_or("Missing AV2 OBU")?
+                .byte_range
+                .start;
+            let mut budget = Av2TemporalAssembler::MAX_UNIT_BYTES;
+            let obu = Av2Obu::decode_exact(record.bytes(id, &mut budget)?)
+                .map_err(av2::DecodeError::from)?;
+            if let Some(tu) = assembler
+                .push(offset, obu)
+                .map_err(av2::DecodeError::from)?
+            {
+                check(tu)?;
+            }
+        }
+        check(
+            assembler
+                .finish()
+                .map_err(av2::DecodeError::from)?
+                .ok_or("Missing waiting AV2 temporal unit")?,
+        )
+    }
+
     fn assemble(
         &mut self,
         record: &Record<'_>,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Av2TemporalUnit, VideoIssue> {
         let frame = record.assembly;
-        let FrameSyntax::Av2 { previous, step, .. } = frame.syntax else {
+        let FrameSyntax::Av2 {
+            previous,
+            step,
+            recording_start,
+            ..
+        } = frame.syntax
+        else {
             return Err("Expected an AV2 temporal unit".into());
         };
         // Re-parsing the available OBUs creates a new, apparently continuous
@@ -700,7 +754,11 @@ impl Av2 {
             return Err(av2::DecodeError::MissingReference.into());
         }
         if self.assembler.is_none() {
-            let mut assembler = Av2TemporalAssembler::default();
+            let mut assembler = if recording_start.is_some() {
+                Av2TemporalAssembler::for_random_access()
+            } else {
+                Av2TemporalAssembler::default()
+            };
             // Replay the declaration as a whole. A parameter unselected at
             // the key can be activated by a later producer. Its provenance
             // belongs to the sample description, even in a moov after mdat.
@@ -740,6 +798,9 @@ impl Av2 {
             self.assembler = Some(assembler);
         }
         let assembler = self.assembler.as_mut().ok_or("AV2 assembler unavailable")?;
+        if let Some(start) = recording_start {
+            Self::waiting_units(assembler, record, start, stop)?;
+        }
         let mut remaining = Av2TemporalAssembler::MAX_UNIT_BYTES;
         let mut obus = Vec::new();
         let mut sample = None;
@@ -783,7 +844,12 @@ impl Av2 {
         };
         // The first instruction can be leading even when a peer in the
         // same temporal unit is active. Check its own reconstruction step.
-        let first = if unit.frames()[0].is_discarded() {
+        let first = if unit
+            .frames()
+            .first()
+            .ok_or("Missing AV2 instruction")?
+            .is_discarded()
+        {
             codec_av2::assembly::Av2DecodeStep::DiscardLeading
         } else {
             unit.decode_step()
