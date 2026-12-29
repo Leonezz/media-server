@@ -380,12 +380,12 @@ impl State {
             return;
         }
         if video::mpeg_headers(&self.codec) && kind == FrameKind::Unit {
-            if self.codec == MPEG2_VIDEO && caps.reason.is_none() {
-                h262_header_only(caps);
+            if caps.reason.is_none() {
+                mpeg_header_only(caps, &self.codec);
             }
             return;
         }
-        if self.codec == MPEG2_VIDEO && pending_h262_picture(caps.reason.as_ref()) {
+        if video::mpeg_headers(&self.codec) && pending_mpeg_picture(caps.reason.as_ref()) {
             caps.reason = None;
         }
         let first = !caps.indexed;

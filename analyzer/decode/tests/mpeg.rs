@@ -1,22 +1,32 @@
-//! The two FFmpeg fixtures carry the same twelve 16x16 YUV420P frames
-//! (-r 25 -c:v mpeg2video -bf 2 -g 6 -q:v 3 -sc_threshold 1000000000).
-//! Every 8x8 block is constant. FFmpeg's independent decode reproduces
-//! the input values below exactly, including the open-group B pictures.
+//! Twelve 16x16 frames per file. FFmpeg at 25 Hz, -bf 2 -g 6
+//! -sc_threshold 1000000000 with mpeg2video -q:v 3 or mpeg4 -q:v 2.
+//! Both independent decoders reproduce the input values below exactly,
+//! including the open-group B pictures.
 use analyzer_core::FrameKind;
-use analyzer_inputs::{Inputs, Movie, codecs, indexed_h262_sample, indexed_video_color};
+use analyzer_inputs::{
+    Inputs, Movie, codecs, indexed_h262_sample, indexed_video_color, indexed_visual_sample,
+};
 use analyzer_playback::{DecodeState, PlaneLayout, VideoDecoder, reconstruction::Component};
 use tokio_util::bytes::Bytes;
 
 const MP4: &[u8] = include_bytes!("h262-replay.mp4");
 const MKV: &[u8] = include_bytes!("h262-replay.mkv");
+const VISUAL_MP4: &[u8] = include_bytes!("visual-replay.mp4");
+const VISUAL_MKV: &[u8] = include_bytes!("visual-replay.mkv");
 
 #[test]
 fn decoding_order_and_random_seeks_match_every_native_sample_and_pts() {
-    for (name, bytes) in [("replay.mp4", MP4), ("replay.mkv", MKV)] {
+    for (name, bytes, codec) in [
+        ("replay.mp4", MP4, codecs::MPEG2_VIDEO),
+        ("replay.mkv", MKV, codecs::MPEG2_VIDEO),
+        ("visual.mp4", VISUAL_MP4, codecs::MPEG4_VISUAL),
+        ("visual.mkv", VISUAL_MKV, codecs::MPEG4_VISUAL),
+    ] {
+        let visual = codec == codecs::MPEG4_VISUAL;
         let s = Inputs::from_bytes(name, Bytes::from_static(bytes), None).unwrap();
         let track = s.tracks[0].id;
         let playback = analyzer_decode::playback();
-        assert_eq!(s.tracks[0].codec, codecs::MPEG2_VIDEO);
+        assert_eq!(s.tracks[0].codec, codec);
         let ids = s
             .frames
             .iter()
@@ -45,10 +55,12 @@ fn decoding_order_and_random_seeks_match_every_native_sample_and_pts() {
             let display = order[i];
             let frame = s.frame(id).unwrap();
             assert_eq!(frame.kind == FrameKind::VideoKey, matches!(i, 0 | 4 | 10));
-            assert_eq!(
-                indexed_h262_sample(&s, id).unwrap().replay_anchor(),
-                Some(ids[anchors[i]])
-            );
+            let anchor = if visual {
+                indexed_visual_sample(&s, id).unwrap().replay_anchor()
+            } else {
+                indexed_h262_sample(&s, id).unwrap().replay_anchor()
+            };
+            assert_eq!(anchor, Some(ids[anchors[i]]));
             let time = 40 * i64::from(display);
             // The MP4 edit starts at DTS -40 ms. The shared normalized
             // timeline shifts both clocks, preserving their difference.
@@ -75,6 +87,13 @@ fn decoding_order_and_random_seeks_match_every_native_sample_and_pts() {
             assert_eq!(p.pts_ms, pts);
             assert_eq!(Some(p.color.coded()), indexed_video_color(&s, id));
             assert!(p.blocks.is_none());
+            if visual {
+                let cold = playback.video().decode_frame(&s, id);
+                let cold = cold.frame().unwrap();
+                for c in Component::ALL {
+                    assert!(cold.planes.samples(c).eq(p.planes.samples(c)));
+                }
+            }
             for component in Component::ALL {
                 let samples = p.planes.samples(component);
                 assert_eq!(
@@ -83,6 +102,9 @@ fn decoding_order_and_random_seeks_match_every_native_sample_and_pts() {
                 );
                 for (at, actual) in samples.enumerate() {
                     let expected = match component {
+                        Component::Y if visual => 32 + display * 8,
+                        Component::Cb if visual => 88 + display * 4,
+                        Component::Cr if visual => 164 - display * 4,
                         Component::Y => {
                             32 + ((display * 10
                                 + (at as u16 % 16) / 8 * 64
@@ -105,71 +127,82 @@ fn decoding_order_and_random_seeks_match_every_native_sample_and_pts() {
 #[test]
 fn a_cancelled_replay_does_not_publish_partial_references() {
     use yams_diagnostics::Diagnostic;
-    let s = Inputs::from_bytes("cancel.mkv", Bytes::from_static(MKV), None).unwrap();
-    let mut cursor = analyzer_decode::playback().video();
-    let target = s
-        .frames
-        .iter()
-        .filter(|f| f.kind == FrameKind::VideoDelta)
-        .nth(3)
-        .unwrap()
-        .id;
-    let mut polls = 0;
-    let (state, blocked) = cursor.decode_for_scan(&s, target, || {
-        polls += 1;
-        polls == 5
-    });
-    let DecodeState::Undecodable { missing_prereq, .. } = state else {
-        panic!("{state:?}")
-    };
-    assert_eq!(
-        missing_prereq.diagnostic().unwrap().code(),
-        "video.cancelled"
-    );
-    assert_eq!(blocked, None);
-    let DecodeState::Ready(picture) = cursor.decode_frame(&s, target) else {
-        panic!()
-    };
-    assert_eq!(picture.planes.samples(Component::Y).next(), Some(72));
+    for (data, y) in [(MKV, 72), (VISUAL_MKV, 64)] {
+        let s = Inputs::from_bytes("cancel.mkv", Bytes::from_static(data), None).unwrap();
+        let mut cursor = analyzer_decode::playback().video();
+        let target = s
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::VideoDelta)
+            .nth(3)
+            .unwrap()
+            .id;
+        let mut polls = 0;
+        let (state, blocked) = cursor.decode_for_scan(&s, target, || {
+            polls += 1;
+            polls == 5
+        });
+        let DecodeState::Undecodable { missing_prereq, .. } = state else {
+            panic!("{state:?}")
+        };
+        assert_eq!(
+            missing_prereq.diagnostic().unwrap().code(),
+            "video.cancelled"
+        );
+        assert_eq!(blocked, None);
+        let DecodeState::Ready(picture) = cursor.decode_frame(&s, target) else {
+            panic!()
+        };
+        assert_eq!(picture.planes.samples(Component::Y).next(), Some(y));
+    }
 }
 
 #[test]
 fn a_broken_reference_retains_the_cause_and_does_not_poison_the_next_restart() {
-    let mut damaged = MP4.to_vec();
-    let original = Inputs::from_bytes("known.mp4", Bytes::from_static(MP4), None).unwrap();
-    let pictures = original
-        .frames
-        .iter()
-        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
-        .collect::<Vec<_>>();
-    let broken = pictures[1];
-    let bytes = &mut damaged[broken.payload_range.clone()];
-    let start = bytes.windows(4).position(|w| w == b"\0\0\x01\x01").unwrap();
-    // Keep all start codes and container sizes intact. Only the lazy
-    // slice reader should see the forbidden zero quantiser scale.
-    bytes[start + 4] = 0;
-    let s = Inputs::from_bytes("damaged.mp4", damaged.into(), None).unwrap();
-    assert!(!s.frame(broken.id).unwrap().is_corrupted);
-    let mut cursor = analyzer_decode::playback().video();
-    let (state, blocked) = cursor.decode_for_scan(&s, pictures[2].id, || false);
-    let DecodeState::Undecodable { missing_prereq, .. } = state else {
-        panic!("{state:?}")
-    };
-    assert_eq!(blocked, Some(broken.id));
-    assert_eq!(missing_prereq.frame_id(), broken.id);
-    assert!(
-        yams_diagnostics::find_source::<codec_mpeg_video::VideoError>(&missing_prereq).is_some()
-    );
-    // The first B after this open group still needs the earlier P.
-    assert!(cursor.decode_frame(&s, pictures[5].id).frame().is_none());
-    for i in [4, 7, 11] {
+    for data in [MP4, VISUAL_MP4] {
+        let mut damaged = data.to_vec();
+        let original = Inputs::from_bytes("known.mp4", Bytes::from_static(data), None).unwrap();
+        let pictures = original
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .collect::<Vec<_>>();
+        let broken = pictures[1];
+        let bytes = &mut damaged[broken.payload_range.clone()];
+        if broken.codec == codecs::MPEG4_VISUAL {
+            // Retain the VOP header. Overwrite only the final texture bits.
+            let end = bytes.len();
+            bytes[end - 4..].fill(0xff);
+        } else {
+            let start = bytes.windows(4).position(|w| w == b"\0\0\x01\x01").unwrap();
+            // Keep all start codes and container sizes intact. Only the lazy
+            // slice reader should see the forbidden zero quantiser scale.
+            bytes[start + 4] = 0;
+        }
+        let s = Inputs::from_bytes("damaged.mp4", damaged.into(), None).unwrap();
+        assert!(!s.frame(broken.id).unwrap().is_corrupted);
+        let mut cursor = analyzer_decode::playback().video();
+        let (state, blocked) = cursor.decode_for_scan(&s, pictures[2].id, || false);
+        let DecodeState::Undecodable { missing_prereq, .. } = state else {
+            panic!("{state:?}")
+        };
+        assert_eq!(blocked, Some(broken.id));
+        assert_eq!(missing_prereq.frame_id(), broken.id);
         assert!(
-            matches!(
-                cursor.decode_frame(&s, pictures[i].id),
-                DecodeState::Ready(_)
-            ),
-            "picture {i}"
+            yams_diagnostics::find_source::<codec_mpeg_video::VideoError>(&missing_prereq)
+                .is_some()
         );
+        // The first B after this open group still needs the earlier P.
+        assert!(cursor.decode_frame(&s, pictures[5].id).frame().is_none());
+        for i in [4, 7, 11] {
+            assert!(
+                matches!(
+                    cursor.decode_frame(&s, pictures[i].id),
+                    DecodeState::Ready(_)
+                ),
+                "picture {i}"
+            );
+        }
     }
 }
 
@@ -192,15 +225,81 @@ fn explicit_actions_must_belong_to_the_selected_record() {
 }
 
 fn h262_matroska(sample: &[u8]) -> analyzer_core::AnalysisSession {
+    mpeg_matroska(b"V_MPEG2", &[sample])
+}
+
+fn mpeg_matroska(codec: &[u8], samples: &[&[u8]]) -> analyzer_core::AnalysisSession {
+    let len = u8::try_from(codec.len()).unwrap();
     let mut file = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff\
-        \x16\x54\xae\x6b\x95\xae\x93\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01\
-        \x86\x87V_MPEG2\x1f\x43\xb6\x75\xff\xe7\x80\xa3"
+        \x16\x54\xae\x6b"
         .to_vec();
-    assert!(sample.len() + 4 < 127);
-    file.push(0x80 | (sample.len() + 4) as u8);
-    file.extend_from_slice(b"\x81\0\0\x80");
-    file.extend_from_slice(sample);
+    file.extend([0x8e + len, 0xae, 0x8c + len]);
+    file.extend_from_slice(b"\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01\x86");
+    file.push(0x80 + len);
+    file.extend_from_slice(codec);
+    file.extend_from_slice(b"\x1f\x43\xb6\x75\xff\xe7\x80");
+    for (i, sample) in samples.iter().enumerate() {
+        assert!(sample.len() + 4 < 127);
+        // Even the orphan P and the metadata record carry the key flag.
+        file.extend([
+            0xa3,
+            0x80 | (sample.len() + 4) as u8,
+            0x81,
+            0,
+            i as u8,
+            0x80,
+        ]);
+        file.extend_from_slice(sample);
+    }
     Inputs::from_bytes("one.mkv", file.into(), None).unwrap()
+}
+
+#[test]
+fn visual_replay_requires_an_intra_after_a_gap_and_an_active_vol_after_end() {
+    use yams_diagnostics::Diagnostic;
+    let src = Inputs::from_bytes("sample.mp4", Bytes::from_static(VISUAL_MP4), None).unwrap();
+    let raw = |i: usize| {
+        src.source
+            .slice(src.frames[i].payload_range.clone())
+            .unwrap()
+    };
+    let (cfg, i, p, b) = (raw(0), raw(1), raw(2), raw(3));
+    let orphan = [cfg, p].concat();
+    let end = [p, b"\0\0\x01\xb1"].concat();
+    let packed = [p, b].concat();
+    let first = [cfg, i].concat();
+    let s = mpeg_matroska(
+        b"V_MPEG4/ISO/ASP",
+        &[&orphan, i, &end, p, &first, &packed, p, &first, p],
+    );
+    let id = |n: usize| s.frames[n].id;
+    let mut player = analyzer_decode::playback().video();
+    assert_eq!(s.frames[0].kind, FrameKind::VideoDelta);
+    assert!(!player.supports_thumbnail(&s, id(0)));
+    let DecodeState::Undecodable { missing_prereq, .. } = player.decode_frame(&s, id(0)) else {
+        panic!()
+    };
+    assert_eq!(
+        missing_prereq.diagnostic().unwrap().code(),
+        "mpeg_video.missing"
+    );
+    for n in [3, 5, 6] {
+        let frame = &s.frames[n];
+        assert_eq!(frame.kind, FrameKind::Unit, "{}", frame.summary);
+        assert!(!frame.is_corrupted);
+        assert_eq!(s.presentation().displays_for_record(frame.id).count(), 0);
+        assert!(!player.supports_thumbnail(&s, frame.id));
+        assert!(indexed_visual_sample(&s, frame.id).is_none());
+    }
+    assert!(s.frames[5].summary.contains("mpeg_video.unsupported"));
+    for (n, start) in [(1, 1), (2, 1), (4, 4), (7, 7), (8, 7)] {
+        assert_eq!(
+            indexed_visual_sample(&s, id(n)).unwrap().replay_anchor(),
+            Some(id(start))
+        );
+        let decoded = player.decode_frame(&s, id(n));
+        assert!(decoded.frame().is_some(), "{n} {decoded:?}");
+    }
 }
 
 fn two_rows(height: u8) -> Vec<u8> {

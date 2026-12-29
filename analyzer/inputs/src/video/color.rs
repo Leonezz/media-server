@@ -54,6 +54,17 @@ pub fn h262_signal(colour: Option<codec_mpeg_video::h262::ColourDescription>) ->
     }
 }
 
+/// MPEG-4 Visual defaults to studio range when video_signal_type is absent.
+pub fn visual_signal(signal: Option<codec_mpeg_video::visual::VideoSignal>) -> VideoColor {
+    let colour = signal.and_then(|s| s.colour);
+    VideoColor {
+        primaries: colour.map(|c| u8::from(c.colour_primaries).into()),
+        transfer: colour.map(|c| u8::from(c.transfer_characteristics).into()),
+        matrix: colour.map(|c| u8::from(c.matrix_coefficients).into()),
+        full_range: Some(signal.is_some_and(|s| s.video_range)),
+    }
+}
+
 pub fn h26x_signal(signal: VideoSignal) -> VideoColor {
     let description = signal.colour;
     VideoColor {
@@ -114,6 +125,9 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
         codecs::AVC_ID | codecs::HEVC_ID => session.picture_references(id)?.color,
         codecs::MPEG2_VIDEO_ID => Some(h262_signal(
             super::indexed_h262_sample(session, id)?.colour(),
+        )),
+        codecs::MPEG4_VISUAL_ID => Some(visual_signal(
+            super::indexed_visual_sample(session, id)?.signal(),
         )),
         codecs::MJPEG_ID => jpeg_signal(super::indexed_jpeg_image(session, id)?.color()?),
         codecs::PRORES_ID => {

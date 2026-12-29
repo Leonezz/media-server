@@ -288,16 +288,7 @@ fn mpeg_video_track_identity_limits_header_inspection_to_plain_video_laces() {
         let caps = s.track_capabilities(t.id).unwrap();
         assert!(caps.discovered && caps.demux_supported && !caps.indexed);
         assert!(caps.syntax_inspectable && !caps.preview_compatible);
-        if expected == codecs::MPEG2_VIDEO {
-            assert!(codecs::pending_h262_picture(caps.reason.as_ref()));
-        } else {
-            assert_eq!(
-                caps.reason,
-                Some(crate::TrackCapabilityReason::NoPreviewDecoder {
-                    codec: expected.clone()
-                })
-            );
-        }
+        assert_eq!(caps.reason, codecs::mpeg_picture_required(&expected));
         assert_eq!(s.indexed_samples(t.id), 0);
         assert_eq!(s.frames.len(), 3);
         assert_eq!(s.frames[0].kind, FrameKind::Config);
@@ -309,18 +300,14 @@ fn mpeg_video_track_identity_limits_header_inspection_to_plain_video_laces() {
             s.frames[1].payload_range.end,
             s.frames[2].payload_range.start
         );
-        if expected == codecs::MPEG2_VIDEO {
-            use crate::presentation::{ActionKind, MissingDependency};
-            let graph = s.presentation();
-            assert_eq!(graph.actions().len(), 2);
-            assert!(matches!(graph.actions()[0].kind, ActionKind::Configure(_)));
-            assert_eq!(
-                graph.actions()[1].kind,
-                ActionKind::Unresolved(MissingDependency::DamagedInput)
-            );
-        } else {
-            assert!(s.presentation().actions().is_empty());
-        }
+        use crate::presentation::{ActionKind, MissingDependency};
+        let graph = s.presentation();
+        assert_eq!(graph.actions().len(), 2);
+        assert!(matches!(graph.actions()[0].kind, ActionKind::Configure(_)));
+        assert_eq!(
+            graph.actions()[1].kind,
+            ActionKind::Unresolved(MissingDependency::DamagedInput)
+        );
         assert!(s.presentation().pictures().is_empty());
         assert!(s.presentation().displays().is_empty());
         for (i, raw) in [&init[..8], good].into_iter().enumerate() {
@@ -608,8 +595,28 @@ fn mpeg_video_context_is_track_local_and_recovers_inside_a_laced_block() {
             assert_eq!(tick.value, wire_codec::SyntaxValue::UInt(3));
         }
         assert_eq!(view.raw_bytes.as_ref(), MPEG4_P);
+        assert_eq!(
+            f.kind,
+            if has_layer {
+                FrameKind::VideoDelta
+            } else {
+                FrameKind::Unit
+            }
+        );
+        assert_eq!(
+            s.presentation().displays_for_record(f.id).count(),
+            usize::from(has_layer)
+        );
+        if has_layer {
+            assert!(
+                crate::indexed_visual_sample(&s, f.id)
+                    .unwrap()
+                    .replay_anchor()
+                    .is_none()
+            );
+        }
     }
-    assert!(s.presentation().actions().is_empty());
+    assert_eq!(s.presentation().pictures().len(), 2);
 }
 
 #[test]

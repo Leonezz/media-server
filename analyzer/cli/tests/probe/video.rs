@@ -643,10 +643,12 @@ fn region_dependencies_use_hidden_producers_and_preserve_native_values() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
-fn h262_native_pixels_are_complete_without_claiming_prediction_evidence() {
-    for input in [
-        "../decode/tests/h262-replay.mp4",
-        "../decode/tests/h262-replay.mkv",
+fn mpeg_native_pixels_are_complete_without_claiming_prediction_evidence() {
+    for (input, y, cb) in [
+        ("../decode/tests/h262-replay.mp4", 168, 102),
+        ("../decode/tests/h262-replay.mkv", 168, 102),
+        ("../decode/tests/visual-replay.mp4", 64, 104),
+        ("../decode/tests/visual-replay.mkv", 64, 104),
     ] {
         let pixel = report(&[
             "video",
@@ -659,8 +661,8 @@ fn h262_native_pixels_are_complete_without_claiming_prediction_evidence() {
             "--require-complete",
         ]);
         let samples = &pixel["data"]["samples"];
-        assert_eq!(samples["y"], 168);
-        assert_eq!(samples["cb"], 102);
+        assert_eq!(samples["y"], y);
+        assert_eq!(samples["cb"], cb);
         assert_eq!(samples["cr"], 148);
         assert!(pixel["data"].get("unit_id").is_none());
         for operation in ["motion", "blocks", "trace"] {

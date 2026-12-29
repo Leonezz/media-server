@@ -1,12 +1,14 @@
 //! File-only MPEG video records. Keep the sample boundary intact so the codec
 //! can interpret headers and configuration changes in transmission order.
 mod picture;
+mod vop;
 use super::*;
-use crate::ingest::presentation::{H262 as H262Pictures, Producers};
+use crate::index::parameters::ParameterQuery;
+use crate::ingest::presentation::{MpegVideo, Producers};
 use crate::{codecs, targets as t, units as u};
-use analyzer_core::{AnalyzerResult, RecordContext, presentation::PresentationIndex};
 use codec_mpeg_video::{VideoError, VideoResult, h262, visual};
 pub use picture::{H262Sample, indexed_h262_sample};
+pub use vop::{VisualSample, indexed_visual_sample};
 use wire_codec::{InspectReport, WireDecode, WireDecodeWith, WireInspect, WireInspectWith};
 use yams_diagnostics::{Diagnostic, DiagnosticReport};
 
@@ -20,7 +22,7 @@ pub(crate) fn mpeg_headers(codec: &CodecKind) -> bool {
 pub(super) const H262: Binding = Binding {
     codec: codecs::MPEG2_VIDEO,
     common: None,
-    install: install::<Producers<H262Pictures>>,
+    install: install::<Producers<MpegVideo>>,
     create: create::<picture::Reader>,
     limit: Some(|_| None),
     configuration: None,
@@ -56,9 +58,9 @@ pub(super) const H262: Binding = Binding {
 pub(super) const VISUAL: Binding = Binding {
     codec: codecs::MPEG4_VISUAL,
     common: None,
-    install: install::<HeadersOnly>,
-    create: create::<VisualReader>,
-    limit: None,
+    install: install::<Producers<MpegVideo>>,
+    create: create::<vop::Reader>,
+    limit: Some(|_| None),
     configuration: None,
     syntax: &[Syntax {
         watches: &[
@@ -86,18 +88,26 @@ pub(super) const VISUAL: Binding = Binding {
     mount: None,
 };
 
-// Keep the codec identity reserved without claiming picture production,
-// reference lists, random access or a decoder configuration action.
-#[derive(Debug, Clone, Default)]
-struct HeadersOnly;
-impl VideoAnalyzer for HeadersOnly {
-    fn observe(
-        &mut self,
-        _: RecordContext<'_>,
-        _: &mut PresentationIndex,
-    ) -> AnalyzerResult<Option<FrameId>> {
-        Ok(None)
+fn picture_input(session: &crate::AnalysisSession, id: FrameId) -> Option<&VideoParameters> {
+    let frame = session.frame(id)?;
+    if !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+        return None;
     }
+    let [unit] = frame.sub_units.as_slice() else {
+        return None;
+    };
+    let unit = session.sub_unit(*unit)?;
+    let input = session.video_parameters(Some(id), frame.payload_range.start);
+    let (kind, target) = match (frame.codec.id()?, input) {
+        (codecs::MPEG2_VIDEO_ID, VideoParameters::H262(_)) => (u::MPEG2_HEADERS, t::MPEG2_HEADERS),
+        (codecs::MPEG4_VISUAL_ID, VideoParameters::Vop(_)) => (u::MPEG4_HEADERS, t::MPEG4_HEADERS),
+        _ => return None,
+    };
+    (unit.frame_id == id
+        && unit.kind == kind
+        && unit.inspect_target == target
+        && unit.byte_range == frame.payload_range)
+        .then_some(input)
 }
 
 fn report(error: &VideoError) -> DiagnosticReport {
@@ -117,45 +127,70 @@ fn visual_trace(raw: Bytes, before: &VideoParameters) -> Trace {
     inspected(visual::Headers::inspect_bytes_with(raw, before.visual()))
 }
 
-fn outcome(kind: FrameKind, result: VideoResult<()>) -> Outcome {
+fn failure(kind: FrameKind, error: VideoError) -> Outcome {
     let kind = if kind == FrameKind::Config {
         kind
     } else {
         FrameKind::Unit
     };
     Outcome {
-        diagnosis: result.as_ref().err().map(|error| Box::new(report(error))),
+        diagnosis: Some(Box::new(report(&error))),
         // A valid stream may require unsupported tools or a preceding sequence.
         // Neither is evidence of malformed bytes in this record.
         ..Outcome::new(
             kind,
-            result.is_err_and(|e| {
-                !matches!(
-                    e,
-                    VideoError::Unsupported { .. } | VideoError::MissingSequence
-                )
-            }),
+            !matches!(
+                error,
+                VideoError::Unsupported { .. }
+                    | VideoError::MissingSequence
+                    | VideoError::DeferredLayer { .. }
+            ),
         )
     }
 }
 
+// Only the B pictures between an I and the next I/P in decoding order
+// can still reference a picture before that I. Keep at most two origins.
 #[derive(Debug, Default)]
-struct VisualReader {
-    context: visual::Context,
+enum References {
+    #[default]
+    Empty,
+    Intra {
+        current: FrameId,
+        preceding: Option<FrameId>,
+    },
+    Predictive {
+        anchor: FrameId,
+    },
 }
-impl AccessUnits for VisualReader {
-    fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
-        packet.append(u::MPEG4_HEADERS, t::MPEG4_HEADERS, "MPEG-4 Visual");
-        let before = self.context;
-        let result = visual::Headers::decode_with_exact(packet.bytes, before)
-            .map(|parsed| self.context = parsed.context());
-        Outcome {
-            input: Some(VideoParameters::Visual(before)),
-            ..outcome(packet.kind, result)
+
+impl References {
+    fn latest(&self) -> Option<FrameId> {
+        match self {
+            Self::Empty => None,
+            Self::Intra { current, .. } => Some(*current),
+            Self::Predictive { anchor } => Some(*anchor),
         }
     }
-
-    fn invalidate(&mut self) {
-        self.context = visual::Context::default();
+    fn intra(&mut self, id: FrameId) -> FrameId {
+        *self = Self::Intra {
+            current: id,
+            preceding: self.latest(),
+        };
+        id
+    }
+    fn predictive(&mut self) -> Option<FrameId> {
+        let anchor = self.latest()?;
+        *self = Self::Predictive { anchor };
+        Some(anchor)
+    }
+    fn bidirectional(&self) -> Option<FrameId> {
+        match self {
+            Self::Intra {
+                preceding: Some(id),
+                ..
+            } => Some(*id),
+            _ => self.latest(),
+        }
     }
 }
