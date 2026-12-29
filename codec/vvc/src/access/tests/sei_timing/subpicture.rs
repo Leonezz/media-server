@@ -28,6 +28,133 @@ fn picture(stream: &'static [u8], data: Vec<u8>) -> Vec<VvcNalUnit> {
     idr
 }
 
+// D.6.2. All three headers select every layer from layer 0. The first two
+// carry ID 1 at different widths, even though the picture is a singleton.
+fn scoped(ids: &[u8], omitted: bool) -> VvcNalUnit {
+    let mut data = if omitted {
+        [42, 1, 0x59].repeat(4096)
+    } else {
+        Vec::new()
+    };
+    data.extend([133, (ids.len() + 3) as u8]);
+    data.extend_from_slice(ids);
+    data.extend([42, 1, 0x58]);
+    prefix(0, data)
+}
+
+#[test]
+fn nesting_id_width_persists_across_aus_but_not_a_new_cvs() {
+    let stream = first(DU, 17);
+    let (idr, p) = stream.split_at(10);
+    for omitted in [false, true] {
+        let narrow = scoped(&[0x7e], omitted);
+        let wide = scoped(&[0x74, 0xc0], !omitted);
+        for same_au in [false, true] {
+            let mut readers = Readers::default();
+            let mut first = idr.to_vec();
+            first.insert(2, narrow.clone());
+            if same_au {
+                first.insert(3, wide.clone());
+                readers.picture(&first, Some(3));
+            } else {
+                readers.picture(&first, None);
+                let mut next = p.to_vec();
+                next.insert(0, wide.clone());
+                readers.picture(&next, Some(0));
+            }
+        }
+        let mut a = idr.to_vec();
+        let mut b = idr.to_vec();
+        a.insert(2, narrow);
+        b.insert(2, wide.clone());
+        let mut readers = Readers::default();
+        readers.picture(&a, None);
+        readers.picture(&b, None);
+        let mut next = p.to_vec();
+        next.insert(0, wide);
+        readers.picture(&next, None);
+    }
+}
+
+#[test]
+fn nested_subpictures_are_limited_by_the_referenced_sps_only_in_multi_subpicture_layers() {
+    // Two-bit IDs [3, 1] or [3, 1, 2]. The SPS itself is not a limit on
+    // the signalled ID width. The number of targeted parts is bounded.
+    for omitted in [false, true] {
+        for (stream, too_many) in [(TWO, true), (DU, false)] {
+            for (header, excess) in [([0x69, 0x6c], false), ([0x6d, 0x6d], true)] {
+                let mut picture = first(stream, if stream == TWO { 6 } else { 10 });
+                picture.insert(2, scoped(&header, omitted));
+                Readers::default().picture(&picture, (too_many && excess).then_some(2));
+            }
+        }
+        let mut suffix = if omitted {
+            [42, 1, 0x59].repeat(4096)
+        } else {
+            Vec::new()
+        };
+        suffix.extend([133, 8, 0x6d, 0x6d, 132, 4, 1, 0x80, 0x12, 0x34, 0x80]);
+        let mut picture = first(TWO, 6);
+        picture.push(
+            VvcNalUnit::try_new(
+                VvcNaluHeader::new(VvcNaluType::SuffixSeiNut),
+                wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(suffix),
+            )
+            .unwrap(),
+        );
+        Readers::default().picture(&picture, Some(6));
+    }
+}
+
+#[test]
+fn nesting_requires_equal_multi_subpicture_counts_even_without_an_id_list() {
+    let (map, _) = picture_timing::grouped_context();
+    let one = VvcLayerId::try_from(1).unwrap();
+    for (header, all) in [(0x18, false), (0x30, true), (0xb8, false), (0x97, true)] {
+        for counts in [[1, 3], [2, 1], [2, 2], [2, 3]] {
+            let set = [(VvcLayerId::BASE, counts[0]), (one, counts[1])];
+            let mut au = assembler::CvsNesting::default().begin(true, 3, set, false, &map);
+            let result = au.observe(&prefix(0, vec![133, 4, header, 42, 1, 0x58]));
+            assert_eq!(
+                result.is_err(),
+                all && counts == [2, 3],
+                "{header:x} {counts:?} {:?}",
+                result.err()
+            );
+        }
+    }
+}
+
+#[test]
+fn sparse_nesting_checks_an_absent_multi_subpicture_layer_only_if_targeted() {
+    let stream = first(GROUPED, 16);
+    for (target, reject) in [
+        // Select [3,1,2] in layer 0, all layers, or OLSs 0 and 1.
+        (vec![133, 6, 0x56, 0xb6, 0x80, 42, 1, 0x58], false),
+        (vec![133, 5, 0x6d, 0x6d, 42, 1, 0x58], true),
+        (vec![133, 6, 0xd6, 0xd6, 0xd0, 42, 1, 0x58], true),
+    ] {
+        let mut idr = stream[..8].to_vec();
+        idr.extend(subpicture_pu(TWO, 2, 0));
+        let mut next = stream[13..16].to_vec();
+        next.insert(1, prefix(0, target));
+        // The layer-1 subpicture PU also used PPS 0. Restore the base PPS.
+        next.insert(2, stream[4].clone());
+        let mut reader = VvcAccessUnitSplitter::default();
+        for (group, expected) in [(idr, None), (next, reject.then_some(1))] {
+            for (index, nal) in group.into_iter().enumerate() {
+                assert!(reader.push(nal, index).unwrap().is_none());
+            }
+            let mut at = None;
+            let result = reader.finish_access_unit_tracked(|&i| at = Some(i), Err);
+            assert_eq!(result.is_err(), expected.is_some(), "{:?}", result.err());
+            if result.is_err() {
+                assert_eq!(at, expected);
+            }
+        }
+    }
+}
+
 #[test]
 fn explicit_count_and_treatment_require_only_the_sps_used_by_this_picture() {
     let mut readers = Readers::default();

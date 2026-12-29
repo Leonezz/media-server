@@ -479,6 +479,33 @@ fn extended_nested_headers_and_unknown_payload_are_preserved_byte_for_byte() {
 }
 
 #[test]
+fn subpicture_scopes_survive_detail_omission_for_timing_and_non_timing_messages() {
+    use crate::VvcNestingTargets::{Layers, Ols};
+    let hash = [
+        133, 18, 0x68, 0x20, 0x24, 0x69, 0x57, 0x9a, 0x80, 132, 4, 1, 0x80, 0x12, 0x34, 132, 3, 1,
+        0x80, 0x66,
+    ];
+    for padding in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x59].repeat(padding);
+        raw.extend(hash);
+        raw.push(0x80);
+        let sei = plain(Suffix, &raw).unwrap();
+        assert_eq!(sei.omitted_messages, u32::from(padding != 0));
+        assert!(
+            sei.nesting_scopes(2)
+                .eq([(Layers(u64::MAX << 2), Some((16, &[0x1234, 0xabcd][..])))])
+        );
+        let mut raw = [133, 4, 0xb8, 130, 1, 0x80].repeat(padding);
+        raw.extend([133, 4, 0xfa, 0x60, 1, 0, 0x80]);
+        let sei = plain(Prefix, &raw).unwrap();
+        assert_eq!(
+            sei.nesting_scopes(0).last(),
+            Some((Ols(&[0]), Some((2, &[1][..]))))
+        );
+    }
+}
+
+#[test]
 fn omitted_ols_selectors_still_constrain_the_active_vps_and_extraction() {
     let mut raw = [42, 1, 0x61].repeat(MAX_SEI_MESSAGES);
     // The first delta equals 1. It needs at least three OLSs, not two.

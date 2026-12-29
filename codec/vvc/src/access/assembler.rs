@@ -16,7 +16,8 @@ mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
-    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, PuSei, SliLayer, TimingOls,
+    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, PuSei, SliLayer,
+    TimingOls,
 };
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
@@ -630,6 +631,7 @@ pub struct VvcAccessUnitAssembler<T = ()> {
     sps_in_cvs: u16,
     buffering: CvsBuffering,
     declarations: CvsDeclarations,
+    nesting: CvsNesting,
     same_timing: bool,
     last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
@@ -650,6 +652,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
             sps_in_cvs: 0,
             buffering: CvsBuffering::default(),
             declarations: CvsDeclarations::default(),
+            nesting: CvsNesting::default(),
             same_timing: false,
             last: None,
             sequence: Sequence::Start,
@@ -854,30 +857,33 @@ impl<T> VvcAccessUnitAssembler<T> {
         let mut timing = TimingIndex::default();
         if !self.layered {
             let layer = super::layers::bit(picture.header.nuh_layer_id);
-            let multi = picture
+            let count = picture
                 .config
                 .sequence()
                 .subpictures
                 .as_ref()
-                .is_some_and(|layout| layout.regions.len() > 1);
+                .map_or(1, |layout| layout.regions.len() as u16);
             // §7.4.6.1 makes signalled timing common to the bitstream.
             self.same_timing |= picture.config.common_picture_timing();
-            let mut contents = AuSei::new(
-                layer,
-                if multi { 0 } else { layer },
-                self.same_timing,
-                picture.config.operating_points().timing_ols(),
-            )
-            .with_buffering(
-                &mut self.buffering,
-                start,
-                BpLimits::sequence(picture.config.sequence()),
-            )
-            .with_pictures(BpPictures::single(&picture))
-            .with_max_ctbs(pic_size_in_ctbs(
-                &picture.config.sequence().prefix,
-                &picture.config.picture().prefix,
-            ));
+            let mut contents = self
+                .nesting
+                .begin(
+                    start,
+                    layer,
+                    [(picture.header.nuh_layer_id, count)],
+                    self.same_timing,
+                    picture.config.operating_points().timing_ols(),
+                )
+                .with_buffering(
+                    &mut self.buffering,
+                    start,
+                    BpLimits::sequence(picture.config.sequence()),
+                )
+                .with_pictures(BpPictures::single(&picture))
+                .with_max_ctbs(pic_size_in_ctbs(
+                    &picture.config.sequence().prefix,
+                    &picture.config.picture().prefix,
+                ));
             let delayed_gdr = picture
                 .picture_header()
                 .ph_recovery_poc_cnt
@@ -898,15 +904,18 @@ impl<T> VvcAccessUnitAssembler<T> {
                     }
                 }
             }
-            if let Err((_, error)) = contents.finish() {
-                let (_, tag) = self
-                    .units
-                    .iter()
-                    .find(|(n, _)| !n.must_discard() && n.header().nal_unit_type.is_vcl())
-                    .expect("picture has VCL");
-                at(tag);
-                return Err(error);
-            }
+            self.nesting = match contents.finish() {
+                Ok(state) => state,
+                Err((_, error)) => {
+                    let (_, tag) = self
+                        .units
+                        .iter()
+                        .find(|(n, _)| !n.must_discard() && n.header().nal_unit_type.is_vcl())
+                        .expect("picture has VCL");
+                    at(tag);
+                    return Err(error);
+                }
+            };
             if let Err((i, error)) = self.declarations.check(&self.units, start) {
                 at(&self.units[i].1);
                 return Err(error);

@@ -138,13 +138,10 @@ impl VvcSeiMessages {
         if self.pu_payload_count > Self::MAX_PU_PAYLOADS {
             return;
         }
-        if let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = data
-            && (sn.ols_indices().is_some()
-                || sn.nested.pu_payloads().any(|(h, _)| layer_content(h.kind)))
-        {
+        if let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = data {
             self.targeted_ids += sn.ols_indices().map_or(0, <[u16]>::len)
                 + sn.subpicture_ids().map_or(0, <[u16]>::len);
-            if omitted && self.targeted_ids <= Self::MAX_LAYER_TARGETS {
+            if omitted && self.targeted_ids <= Self::MAX_LAYER_TARGETS && scoped(sn) {
                 self.omitted_targets
                     .get_or_insert_with(Default::default)
                     .push(sn, duis);
@@ -220,6 +217,7 @@ fn contains_payload(children: &Range<u32>, header: SeiPayload, offset: u32) -> b
 struct Selection {
     children: Range<u32>,
     additional: u64,
+    id_bits: Option<u8>,
     ids: Range<u32>,
 }
 
@@ -233,6 +231,7 @@ struct OlsSelection {
     timing: nesting::Timing,
     ids: Range<u32>,
     subpictures: Range<u32>,
+    id_bits: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -274,18 +273,16 @@ impl Selections {
                 timing: sn.nested.timing,
                 ids,
                 subpictures,
+                id_bits: sn.subpicture_id_bits(),
             });
         } else {
-            let additional = additional(sn);
-            let ids = sn.subpicture_ids().unwrap_or_default();
-            if additional != 0 || !ids.is_empty() {
-                let ids = self.extend(ids);
-                self.ranges.push(Selection {
-                    children,
-                    additional,
-                    ids,
-                });
-            }
+            let ids = self.extend(sn.subpicture_ids().unwrap_or_default());
+            self.ranges.push(Selection {
+                children,
+                additional: additional(sn),
+                id_bits: sn.subpicture_id_bits(),
+                ids,
+            });
         }
     }
 
@@ -348,7 +345,74 @@ impl VvcSeiTimingGroup<'_> {
     }
 }
 
+// A local whole-picture wrapper adds no ID or inter-layer constraint.
+fn scoped(sn: &VvcScalableNesting) -> bool {
+    sn.ols_indices().is_some() || sn.subpicture_id_bits().is_some() || additional(sn) != 0
+}
+
+fn layer_mask(nal_layer_id: u8, additional: u64) -> u64 {
+    if additional == u64::MAX {
+        additional
+            .checked_shl(nal_layer_id.into())
+            .unwrap_or_default()
+    } else {
+        1u64.checked_shl(nal_layer_id.into()).unwrap_or_default() | additional
+    }
+}
+
+/// Target set of one scalable nesting SEI message (H.266 D.6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcNestingTargets<'a> {
+    /// Layer mask, including the implicit layer of the containing NAL unit.
+    Layers(u64),
+    /// OLS indices. The applicable VPS resolves these into layer sets.
+    Ols(&'a [u16]),
+}
+
 impl VvcSeiMessages {
+    /// Return the targets and optional (ID width in bits, subpicture IDs) of
+    /// every parsed wrapper, including those beyond the detail budget.
+    /// For agreement checks only. Order is unspecified.
+    /// D.6.2 scopes with OLS, subpicture or additional layer targets.
+    /// Local, whole-picture wrappers impose no cross-target constraints.
+    pub fn nesting_scopes(
+        &self,
+        nal_layer_id: u8,
+    ) -> impl Iterator<Item = (VvcNestingTargets<'_>, Option<(u8, &[u16])>)> + '_ {
+        let layers =
+            move |additional| VvcNestingTargets::Layers(layer_mask(nal_layer_id, additional));
+        let retained = self.messages.iter().filter_map(move |message| {
+            let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = &message.data else {
+                return None;
+            };
+            if !scoped(sn) {
+                return None;
+            }
+            let target = sn
+                .ols_indices()
+                .map(VvcNestingTargets::Ols)
+                .unwrap_or_else(|| layers(additional(sn)));
+            Some((target, sn.subpicture_id_bits().zip(sn.subpicture_ids())))
+        });
+        let omitted = self.omitted_targets.iter().flat_map(move |targets| {
+            let ids = |range: &Range<u32>| &targets.ids[range.start as usize..range.end as usize];
+            let by_layer = targets.ranges.iter().map(move |s| {
+                (
+                    layers(s.additional),
+                    s.id_bits.map(|bits| (bits, ids(&s.ids))),
+                )
+            });
+            let by_ols = targets.ols.iter().map(move |s| {
+                (
+                    VvcNestingTargets::Ols(ids(&s.ids)),
+                    s.id_bits.map(|bits| (bits, ids(&s.subpictures))),
+                )
+            });
+            by_layer.chain(by_ols)
+        });
+        retained.chain(omitted)
+    }
+
     /// H.266 D.2.2. Each group is the non-nested timing in this NAL
     /// or one OLS-based wrapper. Validate composition before applying
     /// these groups in decoding order to the active VPS.
@@ -428,14 +492,8 @@ impl VvcSeiMessages {
         &self,
         nal_layer_id: u8,
     ) -> impl Iterator<Item = (SeiPayload, u32, u64, &[u16])> + '_ {
-        let base = 1u64.checked_shl(nal_layer_id.into()).unwrap_or_default();
-        let layers = move |more: u64| {
-            if more == u64::MAX {
-                more.checked_shl(nal_layer_id.into()).unwrap_or_default()
-            } else {
-                base | more
-            }
-        };
+        let layers = move |more| layer_mask(nal_layer_id, more);
+        let base = layers(0);
         let retained = self.messages.iter().flat_map(move |m| {
             let (mask, ids) = match &m.data {
                 SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => (

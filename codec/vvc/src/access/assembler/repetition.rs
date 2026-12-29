@@ -6,10 +6,12 @@ mod timing;
 pub(in crate::access) use declarations::CvsDeclarations;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
-use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax, access::VvcTimingContext};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcTimingContext,
+};
 use bytes::Bytes;
-use codec_h26x::{SeiPayload, VvcSeiMessages};
-use std::{borrow::Cow, collections::HashMap};
+use codec_h26x::{SeiPayload, VvcNestingTargets, VvcSeiMessages};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use wire_codec::{WireCodecError, ebsp::unescape_ebsp_to_rbsp};
 
 const MAX_IDENTICAL: usize = 4;
@@ -222,7 +224,110 @@ struct Pending<'a> {
     ids: &'a [u16],
 }
 
+// D.6.2. Track the width even for a singleton layer. Only a layer
+// containing several subpictures contributes to the count agreement.
+// A sparse AU does not deactivate the SPS of an absent layer.
+#[derive(Clone, Default)]
+pub(in crate::access) struct CvsNesting {
+    id_bits: Option<u8>,
+    counts: Option<Arc<[u16; VvcLayerId::MAX_ASSIGNED as usize + 1]>>,
+}
+
+impl CvsNesting {
+    pub(in crate::access) fn begin<'a>(
+        &self,
+        start: bool,
+        layers: u64,
+        pictures: impl IntoIterator<Item = (VvcLayerId, u16)>,
+        same_timing: bool,
+        map: &'a TimingOls,
+    ) -> AuSei<'a> {
+        let mut current = if start { Self::default() } else { self.clone() };
+        for (layer, count) in pictures {
+            let i = usize::from(layer.get());
+            if count != current.counts.as_ref().map_or(1, |counts| counts[i]) {
+                let counts = current
+                    .counts
+                    .get_or_insert_with(|| Arc::new([1; VvcLayerId::MAX_ASSIGNED as usize + 1]));
+                Arc::make_mut(counts)[i] = count;
+            }
+        }
+        let mut single = layers;
+        if let Some(counts) = current.counts.as_ref() {
+            for (i, &count) in counts.iter().enumerate() {
+                if count > 1 {
+                    single &= !(1u64 << i);
+                }
+            }
+        }
+        let mut au = AuSei::new(layers, single, same_timing, map);
+        au.nesting = current;
+        au
+    }
+
+    fn check(
+        &mut self,
+        messages: &VvcSeiMessages,
+        layer: u8,
+        map: &TimingOls,
+        multiple: u64,
+        content: &mut Content,
+    ) -> VvcCodecResult<()> {
+        messages.validate_ols_count(map.count())?;
+        for (targets, subpictures) in messages.nesting_scopes(layer) {
+            let layers = match targets {
+                VvcNestingTargets::Layers(mask) => mask,
+                VvcNestingTargets::Ols(ids) => {
+                    // D.2.2 and D.6.2 use the lowest layer over *all* OLSs
+                    // named by this wrapper, including non-timing payloads.
+                    let mut layers = 0u64;
+                    for &id in ids {
+                        layers |= map
+                            .layers(id)
+                            .ok_or_else(|| VvcCodecError::picture("unknown nesting OLS"))?;
+                    }
+                    if layers.trailing_zeros() != u32::from(layer) {
+                        return Err(VvcCodecError::picture(
+                            "scalable nesting OLS layer mismatch",
+                        ));
+                    }
+                    layers
+                }
+            };
+            if let Some((bits, _)) = subpictures
+                && *self.id_bits.get_or_insert(bits) != bits
+            {
+                return Err(VvcCodecError::picture(
+                    "different nested subpicture ID widths in a CVS",
+                ));
+            }
+            let Some(counts) = self.counts.as_ref() else {
+                continue;
+            };
+            let mut mask = layers & multiple;
+            content.charge(mask.count_ones() as usize)?;
+            let mut expected = None;
+            while mask != 0 {
+                let count = counts[mask.trailing_zeros() as usize];
+                if *expected.get_or_insert(count) != count {
+                    return Err(VvcCodecError::picture(
+                        "different SPS subpicture counts in nested target layers",
+                    ));
+                }
+                if subpictures.is_some_and(|(_, ids)| ids.len() > usize::from(count)) {
+                    return Err(VvcCodecError::picture(
+                        "too many nested subpictures for SPS",
+                    ));
+                }
+                mask &= mask - 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::access) struct AuSei<'a> {
+    nesting: CvsNesting,
     same_timing: bool,
     timing: timing::AuTiming<'a>,
     layers: u64,
@@ -254,6 +359,7 @@ impl<'a> AuSei<'a> {
     ) -> Self {
         Self {
             same_timing,
+            nesting: CvsNesting::default(),
             timing: timing::AuTiming::new(map, cvs_layers, single),
             layers,
             single,
@@ -282,8 +388,9 @@ impl<'a> AuSei<'a> {
         self
     }
 
-    pub(in crate::access) fn finish(self) -> Result<(), (crate::VvcLayerId, VvcCodecError)> {
-        self.timing.finish()
+    pub(in crate::access) fn finish(self) -> Result<CvsNesting, (VvcLayerId, VvcCodecError)> {
+        self.timing.finish()?;
+        Ok(self.nesting)
     }
 
     pub(in crate::access) fn observe_vcl(&mut self, h: crate::VvcNaluHeader, delayed_gdr: bool) {
@@ -298,6 +405,13 @@ impl<'a> AuSei<'a> {
             return Ok(None);
         };
         messages.validate_composition(self.same_timing)?;
+        self.nesting.check(
+            messages,
+            nal.header().nuh_layer_id.get(),
+            self.timing.map,
+            self.layers & !self.single,
+            &mut self.content,
+        )?;
         let mut bytes = None;
         let timing = self.timing.observe(
             nal,

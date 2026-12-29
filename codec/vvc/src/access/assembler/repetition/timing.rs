@@ -211,7 +211,7 @@ impl DuCopies {
 }
 
 pub(super) struct AuTiming<'a> {
-    map: &'a TimingOls,
+    pub(super) map: &'a TimingOls,
     layers: Option<u64>,
     direct: Option<Vec<u16>>,
     common: Option<Vec<u16>>,
@@ -288,23 +288,8 @@ impl<'a> AuTiming<'a> {
     ) -> VvcCodecResult<Option<VvcTimingContext>> {
         let mut bindings = TimingBindings::default();
         let mut pending = Vec::new();
-        messages.validate_ols_count(self.map.count())?;
         for group in messages.timing_groups() {
             let ids = if let Some(ids) = group.ols_indices {
-                // D.2.2 and D.6.2. The layer is the lowest over all layers
-                // in all the OLSs named by this particular wrapper.
-                let mut layers = 0u64;
-                for &id in ids {
-                    layers |= self
-                        .map
-                        .layers(id)
-                        .ok_or_else(|| VvcCodecError::picture("unknown timing OLS"))?;
-                }
-                if layers.trailing_zeros() != u32::from(nal.header().nuh_layer_id.get()) {
-                    return Err(VvcCodecError::picture(
-                        "scalable nesting OLS layer mismatch",
-                    ));
-                }
                 if group.timing == VvcSeiTiming::default() {
                     continue;
                 }

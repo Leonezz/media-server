@@ -3,9 +3,9 @@
 use super::{
     VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
-        AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, PuSei, SliLayer, TimingOls,
-        aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
-        pic_size_in_ctbs,
+        BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, PuSei, SliLayer,
+        TimingOls, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
+        check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
@@ -159,7 +159,7 @@ struct SourceSequence {
     buffering: CvsBuffering,
     declarations: CvsDeclarations,
     layers: u64,
-    single_subpicture_layers: u64,
+    nesting: CvsNesting,
     require_clvss: u64,
     vps: Option<VvcNalUnit>,
 }
@@ -222,30 +222,21 @@ impl SourceSequence {
                 at(tag);
             }
         })?;
-        // D.6.2 applies a nested message to the entire picture of each
-        // single-subpicture layer. Absent layers of a sparse AU keep their
-        // last active SPS until they return or a new CVS starts.
-        let absent = if starts_cvs {
-            0
-        } else {
-            self.single_subpicture_layers & !layers
-        };
-        let single = pictures
-            .iter()
-            .filter(|pu| pu.timing.sli.count == 1)
-            .fold(absent, |m, pu| m | bit(pu.layer));
         let mut timing = TimingIndex::default();
-        let mut contents = AuSei::new(
-            if starts_cvs { layers } else { self.layers },
-            single,
-            video.same_timing,
-            &video.timing_ols,
-        )
-        .with_buffering(&mut self.buffering, starts_cvs, video.limits)
-        .with_pictures(BpPictures::physical(&pictures))
-        // A DUI applies to an operation point, not the layer carrying
-        // the SEI NAL. Use a safe upper bound if picture sizes differ.
-        .with_max_ctbs(pictures.iter().map(|p| p.ctbs).max().expect("physical PU"));
+        let mut contents = self
+            .nesting
+            .begin(
+                starts_cvs,
+                if starts_cvs { layers } else { self.layers },
+                pictures.iter().map(|pu| (pu.layer, pu.timing.sli.count)),
+                video.same_timing,
+                &video.timing_ols,
+            )
+            .with_buffering(&mut self.buffering, starts_cvs, video.limits)
+            .with_pictures(BpPictures::physical(&pictures))
+            // A DUI applies to an operation point, not the layer carrying
+            // the SEI NAL. Use a safe upper bound if picture sizes differ.
+            .with_max_ctbs(pictures.iter().map(|p| p.ctbs).max().expect("physical PU"));
         for (i, pu) in pictures.iter().enumerate() {
             let end = pictures.get(i + 1).map_or(units.len(), |next| next.start);
             let group = &units[pu.start..end];
@@ -283,10 +274,10 @@ impl SourceSequence {
                 }
             }
         }
-        if let Err((layer, error)) = contents.finish() {
+        let nesting = contents.finish().map_err(|(layer, error)| {
             at(vcl(layer));
-            return Err(error);
-        }
+            error
+        })?;
         if let Err((i, error)) = self.declarations.check(&units, starts_cvs) {
             at(&units[i].1);
             return Err(error);
@@ -343,7 +334,7 @@ impl SourceSequence {
                 "dependent layer did not restart after EOS",
             ));
         }
-        self.single_subpicture_layers = single;
+        self.nesting = nesting;
         self.require_clvss = (self.require_clvss & !layers) | (eos_dependents & self.layers);
         let mut excluded = 0;
         if let Some(index) = self.info.declared_ols()

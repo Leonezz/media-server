@@ -37,7 +37,7 @@ pub use picture_timing::{
 };
 mod repetition;
 pub use nesting::{Timing as VvcSeiTiming, VvcScalableNesting};
-pub use repetition::VvcSeiTimingGroup;
+pub use repetition::{VvcNestingTargets, VvcSeiTimingGroup};
 pub(super) mod prefix;
 pub use hash::{VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes};
 use prefix::*;
