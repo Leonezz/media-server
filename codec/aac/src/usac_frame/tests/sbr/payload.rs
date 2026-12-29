@@ -191,6 +191,43 @@ fn pvc_variable_lengths_shrink_with_the_remaining_slots() {
 }
 
 #[test]
+fn pvc_requires_room_for_every_remaining_segment_at_the_declared_boundary() {
+    // Table 54 still signals a one-bit length after 14 slots. A zero
+    // advances to slot 15, leaving exactly one slot for the final ID.
+    let (frame, t) = checked(
+        PVC,
+        &[
+            0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x14, 0x05, 0xa4, 0x55, 0xc0, 0x00,
+        ],
+    );
+    span(&t, "segment[2].length", 74, 75);
+    span(&t, "segment[2].pvcID", 75, 82);
+    assert_eq!(&pvc(&frame).ids()[14..], &[Some(17), Some(87)]);
+
+    // Stop at the first impossible length even when the following ID
+    // would be truncated. Each unparsed segment still needs one slot.
+    for (bytes, path) in [
+        (
+            [0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x14, 0x05, 0xc0].as_slice(),
+            "segment[1].length",
+        ),
+        (
+            &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x16, 0x05, 0xa0],
+            "segment[1].length",
+        ),
+        (
+            &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x16, 0x05, 0x84, 0x60],
+            "segment[2].length",
+        ),
+    ] {
+        let (_, t) = rejected(PVC, bytes);
+        let n = t.find_by_path(path).unwrap();
+        assert_eq!(n.status, NodeStatus::Invalid);
+        assert_eq!(t.diagnostics[0].node_id, n.id);
+    }
+}
+
+#[test]
 fn pvc_fixed_grids_only_read_signalled_ids_and_reuse_the_last_slot() {
     for (bytes, count) in [
         (

@@ -168,7 +168,8 @@ impl PvcEnvelope {
                     };
                     let distance = b.u8_bits(f.length, bits)? + 1;
                     start += distance;
-                    if start >= USAC_SLOTS {
+                    // Every segment, including this one, needs at least one slot.
+                    if start > USAC_SLOTS - (count - i) {
                         return Err(b.field_error(
                             f.length,
                             AACCodecError::InvalidSyntax("PVC ID boundary outside frame"),
