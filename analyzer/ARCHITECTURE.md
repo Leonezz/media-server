@@ -1138,8 +1138,12 @@ and preserves a missing or unverifiable dependency at the requested depth.
   Track preferred transfer and shutter interval in decoding order. Keep
   the physical carrier separate from the selected copy, including nested
   messages promoted during OLS extraction. Resolve the shutter interval
-  for the producer's temporal sublayer. Content colour volume and source
-  picture timing instead follow the order of pictures released for output.
+  for the producer's temporal sublayer. Mastering display and ambient
+  viewing metadata persist from their carriers. Content light levels
+  describe the whole CLVS, so a later retained declaration also annotates
+  earlier producers on the same track and layer. Keep the update on its
+  original carrier. Content colour volume and source picture timing follow
+  the order of pictures released for output.
   Source reference direction and temporal reversal are independent. Neither
   changes the presentation clock.
   Bind frame packing to the producer when it leaves the DPB. For temporal

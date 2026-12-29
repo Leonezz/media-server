@@ -737,7 +737,7 @@ impl AssemblyIndex {
             .iter()
             .position(|(n, _)| n.header().nal_unit_type.is_vcl())
             .expect("assembled picture has a slice");
-        let (physical, local) = origins.sei.bind(au, slice, &origin, &mut origins.sequence);
+        let (physical, local, selected) = origins.sei.bind(au, slice, &origin);
         *metadata = physical;
         let (prefix, rest) = au.units().split_at(slice);
         origins.observe(prefix, &origin);
@@ -794,9 +794,14 @@ impl AssemblyIndex {
         }
         // A suffix APS can only supply a later picture.
         origins.observe(rest, |index| origin(slice + index));
-        let batch = batch?;
-        *reconstruction_supported = start.is_some() && batch.output != VvcPictureOutput::Hidden;
-        self.apply_vvc_output(self.frames.len() - 1, batch);
+        if let Ok(batch) = &batch {
+            *reconstruction_supported = start.is_some() && batch.output != VvcPictureOutput::Hidden;
+        }
+        let index = self.frames.len() - 1;
+        origins
+            .sequence
+            .attach(au.layer_id(), &mut self.frames, index, selected);
+        self.apply_vvc_output(index, batch?);
         Ok(())
     }
 

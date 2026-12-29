@@ -9,7 +9,8 @@ use analyzer_core::{
 use analyzer_inputs::ingest::elementary::{
     FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourVolumeStatus,
     VvcConstituentFrame, VvcDisplayState, VvcFilmGrainState, VvcMaskState, VvcOrigin,
-    VvcPictureMetadata, VvcPresentation, VvcProjection, VvcRegionsState, VvcSeiSource, assemblies,
+    VvcPictureMetadata, VvcPresentation, VvcProjection, VvcRegionsState, VvcSeiSource,
+    VvcSequenceMetadata, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -494,6 +495,51 @@ fn vvc_output_state<T>(
     value
 }
 
+fn vvc_lighting_fields(s: &AnalysisSession, row: &mut Value, sequence: &VvcSequenceMetadata) {
+    let source = |src| vvc_sei_source(s, src);
+    for (name, update) in [
+        (
+            "vvc_mastering_display_update",
+            sequence.mastering_display_update,
+        ),
+        ("vvc_content_light_update", sequence.content_light_update),
+        (
+            "vvc_ambient_viewing_update",
+            sequence.ambient_viewing_update,
+        ),
+    ] {
+        if let Some(origin) = update {
+            row[name] = source(origin);
+        }
+    }
+    if let Some(active) = &sequence.mastering_display {
+        let display = &active.state;
+        let (min, max) = display.h274_luminance();
+        row["vvc_mastering_display"] = json!({
+            "source": active.source.map(source),
+            "primaries_xy_x50000": display.display_primaries.each_ref().map(|point| point.h274_xy()),
+            "white_point_xy_x50000": display.h274_white_point(),
+            "min_luminance_cd_m2_x10000": min,
+            "max_luminance_cd_m2_x10000": max,
+        });
+    }
+    if let Some(active) = &sequence.content_light {
+        let (maximum, average) = active.state.upper_bounds();
+        row["vvc_content_light"] = json!({
+            "source": active.source.map(source),
+            "max_cll_cd_m2": maximum, "max_fall_cd_m2": average,
+        });
+    }
+    if let Some(active) = &sequence.ambient_viewing {
+        let environment = &active.state;
+        row["vvc_ambient_viewing"] = json!({
+            "source": active.source.map(source),
+            "illuminance_lux_x10000": environment.ambient_illuminance,
+            "light_xy_x50000": [environment.ambient_light_x, environment.ambient_light_y],
+        });
+    }
+}
+
 fn vvc_colour_and_timing(
     s: &AnalysisSession,
     row: &mut Value,
@@ -503,6 +549,7 @@ fn vvc_colour_and_timing(
 ) {
     let source = |src| vvc_sei_source(s, src);
     if let Some(sequence) = &metadata.sequence {
+        vvc_lighting_fields(s, row, sequence);
         if let Some(origin) = sequence.transfer_update {
             row["vvc_alternative_transfer_update"] = source(origin);
         }

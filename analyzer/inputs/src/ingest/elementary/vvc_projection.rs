@@ -416,9 +416,7 @@ impl Layered {
             };
             let mut metadata = pending.pictures.remove(&rest[0].1);
             let origin = |(i, offset): (usize, u32)| pending.origin(au.units()[i].1, offset);
-            origins.sequence.attach(
-                pu.layer_id(),
-                &mut metadata,
+            let selected = super::vvc_metadata::SelectedSequence::new(
                 pu.alternative_transfer()
                     .map(|state| super::vvc_metadata::VvcPresentation {
                         state,
@@ -431,9 +429,15 @@ impl Layered {
                     }),
                 pu.content_colour_volume_update()
                     .map(|_| pu.content_colour_volume_status()),
+                pu.lighting(),
+                origin,
             );
             origins.attach_vui(pu.config(), &mut metadata);
-            snapshots.push((metadata, origins.selected(pu.config()).ok_or_else(invalid)?));
+            snapshots.push((
+                metadata,
+                selected,
+                origins.selected(pu.config()).ok_or_else(invalid)?,
+            ));
             origins.observe(rest, |i| rest[i].1);
         }
         let index = &mut draft.container_configs.video_assembly;
@@ -441,7 +445,9 @@ impl Layered {
             .attach_vvc_layered(&draft.sub_units, start..end, &au)
             .ok_or_else(invalid)?;
         let mut size = None;
-        for ((i, pu), (source, snapshot)) in frames.clone().zip(au.pictures()).zip(snapshots) {
+        for ((i, pu), (source, selected, snapshot)) in
+            frames.clone().zip(au.pictures()).zip(snapshots)
+        {
             let frame = &mut index.frames[i];
             let FrameSyntax::Vvc {
                 parameters,
@@ -462,6 +468,9 @@ impl Layered {
             if pu.is_output_layer() {
                 size = frame.display_size;
             }
+            origins
+                .sequence
+                .attach(pu.layer_id(), &mut index.frames, i, selected);
         }
         origins.position = Some(au.position());
         let first = index.frames[frames.start].record;

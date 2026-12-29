@@ -696,6 +696,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 
 - `vvc_display_orientation` 给出逆时针旋转角度和旋转后是否水平镜像。`vvc_vui_aspect_ratio` 指向活动 SPS 或配置记录。`vvc_sample_aspect_ratio` 报告样本宽高比信息（SARI）。`vvc_sample_size` 是单个样本的宽高比 `[宽, 高]`，在 SARI 取消或缺席时使用 VUI。声明存在但无法确定比例时为 `null`。画面尚未输出或没有两类声明时，省略这个字段。查询和像素检查保留原画面坐标。
 - `vvc_alternative_transfer` 给出优选传递特性。查询按解码顺序跟踪该声明和 `vvc_shutter_interval`（快门时长）。快门时长为画面所属时间层的 `ticks / time_scale` 秒。被选层过滤的消息可保留原始位置，不能作为该层生效值的来源。
+- `vvc_mastering_display` 给出母版显示器的三原色、白点和亮度范围，`vvc_ambient_viewing` 给出环境照度和光源色度。两者从声明所在画面开始生效。坐标除以 50,000，亮度和照度分别除以 10,000 得到 cd/m² 和 lx。`vvc_content_light` 中的 `max_cll_cd_m2` 和 `max_fall_cd_m2` 分别是像素亮度与帧平均亮度的上限，适用于同层整个编码视频层序列（CLVS），包括声明之前的画面。未指定的分量显示为 `null`。
 - `vvc_content_colour_volume_status` 只判定选层后保留下来的内容颜色体积声明，区分适用（`applicable`）、应忽略（`ignored`）或范围不明（`unknown`）。`vvc_content_colour_volume` 按显示顺序给出原色坐标和亮度的规范整数值。解析时计入 H.274 §8.14.1 的两个保留位。
 - `vvc_source_picture_timing` 描述源画面之间的时间关系。`matches_output` 为真时沿用输出间隔。否则 `interval.direction` 指示相对上一幅或下一幅符合条件的输出画面，`signed_ticks` 则按时间反转标志确定符号，以十进制字符串保留完整乘积。除以 `time_scale` 可得秒数。查询不改写播放 PTS。
 - `vvc_frame_packing` 报告帧打包方式、视图解释、自包含标志和采样网格。空间打包时，`grid_position_16ths` 用十六分之一个采样间距表示两幅子画面的有效位置。时序交替时，`signalled_constituent` 保留声明的初始相位，`constituent` 按本层实际输出顺序推进。只有形成完整的一对时，`paired_with_previous` 才指向前一幅图的图片编号、记录和来源单元。取消、未知或未输出的图像不会产生配对。

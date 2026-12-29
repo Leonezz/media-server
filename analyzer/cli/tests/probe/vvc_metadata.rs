@@ -145,47 +145,172 @@ fn vvc_colour_volume_applicability_uses_the_selected_transfer_and_carrier() {
 }
 
 #[test]
-fn vvc_transfer_survives_only_when_its_carrier_reaches_the_selected_layer() {
+fn vvc_light_level_covers_only_its_selected_clvs_and_keeps_the_actual_carrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lighting.vvc");
+    let path = file.to_str().unwrap();
+    let base = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    // VTM 24.0 mastering display and viewing environment. Place the light
+    // level on the T4 picture, which is decoded second and output last.
+    let mut mastering = [
+        0, 0, 1, 0, 0xb9, 137, 24, 0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8, 0x84, 0xd0,
+        0x3e, 0x80, 0x3d, 0x13, 0x40, 0x42, 0, 0x98, 0x96, 0x80, 0, 0, 3, 0, 1, 0x80,
+    ];
+    let ambient = [
+        0, 0, 1, 0, 0xb9, 148, 8, 0, 1, 0x86, 0xa0, 0x3d, 0x13, 0x40, 0x42, 0x80,
+    ];
+    let mut level = [0, 0, 0, 1, 0, 0xbd, 144, 4, 3, 0xe8, 1, 0x90, 0x80];
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    let compose = |display: &[u8], light: &[u8]| {
+        [
+            &base[..278],
+            display,
+            &ambient,
+            &base[278..515],
+            light,
+            &base[515..],
+        ]
+        .concat()
+    };
+    let stream = compose(&mastering, &level);
+    std::fs::write(&file, [stream.as_slice(), &eob].concat()).unwrap();
+    let source = json!({"unit_id":10,"record":10,"rbsp_byte":2});
+    for kind in ["pictures", "displays"] {
+        let query = report(&["query", kind, path]);
+        let rows = query["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let display = &row["vvc_mastering_display"];
+            assert_eq!(display["source"]["record"], 2);
+            assert_eq!(
+                display["primaries_xy_x50000"],
+                json!([[13250, 34500], [7500, 3000], [34000, 16000]])
+            );
+            assert_eq!(display["white_point_xy_x50000"], json!([15635, 16450]));
+            assert_eq!(display["min_luminance_cd_m2_x10000"], 1);
+            assert_eq!(display["max_luminance_cd_m2_x10000"], 10_000_000);
+            let viewing = &row["vvc_ambient_viewing"];
+            assert_eq!(viewing["source"]["record"], 3);
+            assert_eq!(viewing["light_xy_x50000"], json!([15635, 16450]));
+            assert_eq!(viewing["illuminance_lux_x10000"], 100_000);
+            let active = &row["vvc_content_light"];
+            assert_eq!(active["source"], source);
+            assert_eq!(active["max_cll_cd_m2"], 1000);
+            assert_eq!(active["max_fall_cd_m2"], 400);
+            assert_eq!(
+                row.get("vvc_content_light_update"),
+                (row["picture"] == 1).then_some(&source)
+            );
+            for prop in ["vvc_mastering_display_update", "vvc_ambient_viewing_update"] {
+                assert_eq!(row.get(prop).is_some(), row["picture"] == 0);
+            }
+        }
+    }
+    for (point, len) in [("0:0", 1), ("0:4", 2)] {
+        let query = report(&["query", "pictures", path, "--vvc-operating-point", point]);
+        let rows = query["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), len);
+        for row in rows {
+            assert_eq!(row.get("vvc_content_light").is_some(), len == 2);
+            assert_eq!(row["vvc_mastering_display"]["source"]["record"], 2);
+        }
+    }
+    // Unknown components are independent. No maxima can cross either
+    // boundary, even within a single input and output layer.
+    mastering[7..9].copy_from_slice(&50_000u16.to_be_bytes());
+    level[10..12].fill(0);
+    let partial = compose(&mastering, &level);
+    std::fs::write(&file, [base.as_slice(), &partial, base, &eob].concat()).unwrap();
+    let query = report(&["query", "pictures", path]);
+    let rows = query["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 9);
+    for (index, row) in rows.iter().enumerate() {
+        if (3..6).contains(&index) {
+            let active = &row["vvc_content_light"];
+            assert_eq!(active["source"]["record"], 22);
+            assert_eq!(active["max_cll_cd_m2"], 1000);
+            assert_eq!(active.get("max_fall_cd_m2"), Some(&Value::Null));
+            assert_eq!(
+                row["vvc_mastering_display"]["primaries_xy_x50000"][0],
+                json!([null, 34500])
+            );
+        } else {
+            assert!(row.get("vvc_content_light").is_none());
+            assert!(row.get("vvc_mastering_display").is_none());
+            assert!(row.get("vvc_ambient_viewing").is_none());
+        }
+    }
+}
+
+#[test]
+fn vvc_sequence_fields_use_copies_that_reach_the_selected_layer() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("selected.vvc");
     let path = file.to_str().unwrap();
     let ols = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
     // A nested all-layer declaration on the base layer. OLS 1 keeps only
     // layer 3, which may repeat the same value in a separate SEI.
-    let nested = [
-        0, 0, 0, 1, 0, 0xb9, 208, 6, 5, 0, 0, 48, 16, 0, 133, 4, 0x30, 147, 1, 16, 0x80,
-    ];
-    let repeat = [0, 0, 0, 1, 3, 0xb9, 147, 1, 16, 0x80];
-    let eob = [0, 0, 0, 1, 0, 0xb1];
-    let physical = json!({"unit_id":7,"record":7,"rbsp_byte":13});
-    let selected = json!({"unit_id":14,"record":14,"rbsp_byte":2});
-    for copy in [&repeat[..], &[]] {
-        std::fs::write(
-            &file,
-            [
-                &ols[..210],
-                &nested,
-                &ols[210..569],
-                copy,
-                &ols[569..],
-                &eob,
-            ]
-            .concat(),
-        )
-        .unwrap();
-        for point in ["1:0", "0:0"] {
-            let query = report(&["query", "pictures", path, "--vvc-operating-point", point]);
-            let rows = query["data"]["rows"].as_array().unwrap();
-            assert_eq!(rows.len(), 3);
-            assert_eq!(rows[0]["vvc_alternative_transfer_update"], physical);
-            for (i, row) in rows.iter().enumerate() {
-                assert_eq!(row.get("vvc_alternative_transfer_update").is_some(), i == 0);
-                if point == "0:0" {
-                    assert_eq!(row["vvc_alternative_transfer"]["source"], physical);
-                } else if copy.is_empty() {
-                    assert!(row.get("vvc_alternative_transfer").is_none());
-                } else {
-                    assert_eq!(row["vvc_alternative_transfer"]["source"], selected);
+    for (field, payload) in [
+        ("vvc_alternative_transfer", &[147, 1, 16][..]),
+        ("vvc_content_light", &[144, 4, 3, 0xe8, 1, 0x90][..]),
+    ] {
+        let update = format!("{field}_update");
+        let nested = [
+            &[
+                0,
+                0,
+                0,
+                1,
+                0,
+                0xb9,
+                208,
+                6,
+                5,
+                0,
+                0,
+                48,
+                16,
+                0,
+                133,
+                1 + payload.len() as u8,
+                0x30,
+            ][..],
+            payload,
+            &[0x80],
+        ]
+        .concat();
+        let repeat = [&[0, 0, 0, 1, 3, 0xb9][..], payload, &[0x80]].concat();
+        let eob = [0, 0, 0, 1, 0, 0xb1];
+        let physical = json!({"unit_id":7,"record":7,"rbsp_byte":13});
+        let selected = json!({"unit_id":14,"record":14,"rbsp_byte":2});
+        for copy in [&repeat[..], &[]] {
+            std::fs::write(
+                &file,
+                [
+                    &ols[..210],
+                    &nested,
+                    &ols[210..569],
+                    copy,
+                    &ols[569..],
+                    &eob,
+                ]
+                .concat(),
+            )
+            .unwrap();
+            for point in ["1:0", "0:0"] {
+                let query = report(&["query", "pictures", path, "--vvc-operating-point", point]);
+                let rows = query["data"]["rows"].as_array().unwrap();
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[0][update.as_str()], physical);
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row.get(update.as_str()).is_some(), i == 0);
+                    if point == "0:0" {
+                        assert_eq!(row[field]["source"], physical);
+                    } else if copy.is_empty() {
+                        assert!(row.get(field).is_none());
+                    } else {
+                        assert_eq!(row[field]["source"], selected);
+                    }
                 }
             }
         }

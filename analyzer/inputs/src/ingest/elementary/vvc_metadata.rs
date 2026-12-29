@@ -2,7 +2,8 @@
 //! whole SEI NAL and promote its nested messages, changing all RBSP offsets.
 
 use super::{
-    AuxiliaryPlane, SubUnitId, VvcAccessUnit, VvcOrigin, VvcOrigins, VvcParameter, VvcPictureId,
+    AuxiliaryPlane, FrameAssembly, FrameSyntax, SnapshotVec, SubUnitId, VvcAccessUnit, VvcOrigin,
+    VvcOrigins, VvcParameter, VvcPictureId,
 };
 use codec_h26x::{
     VvcAuxiliaryId, VvcDepthRepresentationInfo, VvcDisplayOrientation, VvcLayerRole,
@@ -13,7 +14,10 @@ use codec_vvc::output::{
     VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState, VvcRegionSource,
     VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
 };
-use codec_vvc::{VvcLayerId, access::VvcPhysicalAccessUnit};
+use codec_vvc::{
+    VvcLayerId,
+    access::{VvcLighting, VvcLightingSignal, VvcPhysicalAccessUnit},
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -85,6 +89,30 @@ pub struct VvcSequenceMetadata {
     pub transfer: Option<VvcPresentation<codec_h26x::VvcAlternativeTransfer>>,
     pub shutter_update: Option<VvcSeiSource>,
     pub shutter: Option<VvcPresentation<codec_h26x::VvcShutterInterval>>,
+    pub mastering_display_update: Option<VvcSeiSource>,
+    pub mastering_display: Option<VvcPresentation<codec_h26x::MasteringDisplay>>,
+    pub content_light_update: Option<VvcSeiSource>,
+    pub content_light: Option<VvcPresentation<codec_h26x::ContentLight>>,
+    pub ambient_viewing_update: Option<VvcSeiSource>,
+    pub ambient_viewing: Option<VvcPresentation<codec_h26x::VvcAmbientViewing>>,
+}
+
+impl VvcSequenceMetadata {
+    fn physical(
+        transfer_update: Option<VvcSeiSource>,
+        shutter_update: Option<VvcSeiSource>,
+        lighting: VvcLighting,
+        origin: impl Fn((usize, u32)) -> VvcSeiSource,
+    ) -> Self {
+        Self {
+            transfer_update,
+            shutter_update,
+            mastering_display_update: lighting.mastering_display.source().map(&origin),
+            content_light_update: lighting.content_light.source().map(&origin),
+            ambient_viewing_update: lighting.ambient_viewing.source().map(&origin),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -231,14 +259,59 @@ pub(super) struct History {
     depths: HashMap<VvcLayerId, Arc<VvcDepth>>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct SequenceOrigins {
     transfer: Option<VvcSeiSource>,
     shutter: Option<VvcSeiSource>,
+    mastering: Option<VvcSeiSource>,
+    content: Option<VvcSeiSource>,
+    ambient: Option<VvcSeiSource>,
+    // Only index positions on this selected track and layer, never the
+    // intervening pictures of a different track. Drained at most once per CLVS.
+    awaiting_content: imbl::Vector<std::ops::Range<usize>>,
 }
 
-/// Only the selected reader can identify which whole-picture messages
-/// survived extraction. H.274 §§8.12.2 and 8.27.2 advance in decoding order.
+/// Messages retained by the selected reader. Resolve promoted nested
+/// messages before the projection discards the per-NAL offset map.
+pub(super) struct SelectedSequence {
+    starts_clvs: bool,
+    transfer: Option<VvcPresentation<codec_h26x::VvcAlternativeTransfer>>,
+    shutter: Option<VvcPresentation<codec_h26x::VvcShutterInterval>>,
+    volume_status: Option<codec_vvc::access::VvcColourVolumeStatus>,
+    mastering: Option<VvcPresentation<codec_h26x::MasteringDisplay>>,
+    content: Option<VvcPresentation<codec_h26x::ContentLight>>,
+    ambient: Option<VvcPresentation<codec_h26x::VvcAmbientViewing>>,
+}
+
+impl SelectedSequence {
+    pub(super) fn new(
+        transfer: Option<VvcPresentation<codec_h26x::VvcAlternativeTransfer>>,
+        shutter: Option<VvcPresentation<codec_h26x::VvcShutterInterval>>,
+        volume_status: Option<codec_vvc::access::VvcColourVolumeStatus>,
+        lighting: VvcLighting,
+        origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
+    ) -> Self {
+        fn bind<T: Copy>(
+            signal: VvcLightingSignal<T>,
+            origin: &impl Fn((usize, u32)) -> Option<VvcSeiSource>,
+        ) -> Option<VvcPresentation<T>> {
+            signal.value().map(|state| VvcPresentation {
+                state,
+                source: signal.update().and_then(origin),
+            })
+        }
+        Self {
+            starts_clvs: lighting.starts_clvs,
+            transfer,
+            shutter,
+            volume_status,
+            mastering: bind(lighting.mastering_display, &origin),
+            content: bind(lighting.content_light, &origin),
+            ambient: bind(lighting.ambient_viewing, &origin),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct SequenceHistory(HashMap<VvcLayerId, SequenceOrigins>);
 
@@ -246,24 +319,63 @@ impl SequenceHistory {
     pub(super) fn attach(
         &mut self,
         layer: VvcLayerId,
-        metadata: &mut Option<Arc<VvcPictureMetadata>>,
-        transfer: Option<VvcPresentation<codec_h26x::VvcAlternativeTransfer>>,
-        shutter: Option<VvcPresentation<codec_h26x::VvcShutterInterval>>,
-        volume_status: Option<codec_vvc::access::VvcColourVolumeStatus>,
+        frames: &mut SnapshotVec<FrameAssembly>,
+        index: usize,
+        selected: SelectedSequence,
     ) {
-        if let Some(status) = volume_status {
-            Arc::make_mut(metadata.get_or_insert_with(Default::default)).volume_status =
-                Some(status);
+        fn picture(frame: &mut FrameAssembly) -> &mut VvcPictureMetadata {
+            let FrameSyntax::Vvc { metadata, .. } = &mut frame.syntax else {
+                unreachable!("VVC sequence contains a different codec")
+            };
+            Arc::make_mut(metadata.get_or_insert_with(Default::default))
         }
-        if transfer.is_none() && shutter.is_none() {
+        if selected.starts_clvs {
             self.0.remove(&layer);
-            return;
         }
         let old = self.0.entry(layer).or_default();
-        let picture = Arc::make_mut(metadata.get_or_insert_with(Default::default));
-        let sequence = picture.sequence.get_or_insert_with(Default::default);
-        sequence.transfer = carry_source(transfer, &mut old.transfer);
-        sequence.shutter = carry_source(shutter, &mut old.shutter);
+        if let Some(status) = selected.volume_status {
+            picture(&mut frames[index]).volume_status = Some(status);
+        }
+        let transfer = carry_source(selected.transfer, &mut old.transfer);
+        let shutter = carry_source(selected.shutter, &mut old.shutter);
+        let mastering = carry_source(selected.mastering, &mut old.mastering);
+        let ambient = carry_source(selected.ambient, &mut old.ambient);
+        let content = carry_source(selected.content, &mut old.content);
+        // H.274 §8.10.2 describes maxima for all pictures of the CLVS.
+        // Other recommendations only persist forward from the carrier.
+        if let Some(light) = content {
+            for earlier in std::mem::take(&mut old.awaiting_content)
+                .into_iter()
+                .flatten()
+            {
+                picture(&mut frames[earlier])
+                    .sequence
+                    .get_or_insert_with(Default::default)
+                    .content_light = Some(light);
+            }
+        } else if let Some(last) = old.awaiting_content.back_mut()
+            && last.end == index
+        {
+            last.end += 1;
+        } else {
+            old.awaiting_content.push_back(index..index + 1);
+        }
+        if transfer.is_none()
+            && shutter.is_none()
+            && mastering.is_none()
+            && ambient.is_none()
+            && content.is_none()
+        {
+            return;
+        }
+        let sequence = picture(&mut frames[index])
+            .sequence
+            .get_or_insert_with(Default::default);
+        sequence.transfer = transfer;
+        sequence.shutter = shutter;
+        sequence.mastering_display = mastering;
+        sequence.content_light = content;
+        sequence.ambient_viewing = ambient;
     }
 }
 
@@ -317,8 +429,7 @@ impl History {
             .filter(|_| role != VvcLayerRole::Unknown)
             .map(|s| (s, role));
         let depth = self.depths.get(&layer).cloned();
-        let sequence = (sequence.transfer_update.is_some() || sequence.shutter_update.is_some())
-            .then(|| Box::new(sequence));
+        let sequence = (sequence != VvcSequenceMetadata::default()).then(|| Box::new(sequence));
         (scalability.is_some()
             || depth.is_some()
             || sequence.is_some()
@@ -379,11 +490,12 @@ impl History {
                         content_colour_volume: au.content_colour_volume_update(layer).map(origin),
                         source_picture_timing: au.source_picture_timing_update(layer).map(origin),
                     },
-                    VvcSequenceMetadata {
-                        transfer_update: au.alternative_transfer_source(layer).map(origin),
-                        shutter_update: au.shutter_interval_source(layer).map(origin),
-                        ..Default::default()
-                    },
+                    VvcSequenceMetadata::physical(
+                        au.alternative_transfer_source(layer).map(origin),
+                        au.shutter_interval_source(layer).map(origin),
+                        au.lighting(layer),
+                        origin,
+                    ),
                 )
             {
                 records.insert(*unit, metadata);
@@ -457,8 +569,11 @@ impl Sources {
         au: &VvcAccessUnit<T>,
         first_vcl: usize,
         unit: &impl Fn(usize) -> SubUnitId,
-        history: &mut SequenceHistory,
-    ) -> (Option<Arc<VvcPictureMetadata>>, VvcAnnotationSources) {
+    ) -> (
+        Option<Arc<VvcPictureMetadata>>,
+        VvcAnnotationSources,
+        SelectedSequence,
+    ) {
         let origin = |(i, rbsp_byte)| match &*self {
             Self::Direct(_) => Some(VvcSeiSource {
                 unit: unit(i),
@@ -476,7 +591,11 @@ impl Sources {
             state,
             source: au.shutter_interval_update().and_then(origin),
         });
-        let mut picture = match self {
+        let volume = au
+            .content_colour_volume_update()
+            .map(|_| au.content_colour_volume_status());
+        let selected = SelectedSequence::new(transfer, shutter, volume, au.lighting(), origin);
+        let picture = match self {
             Self::Projected(pending) => {
                 let physical = pending.pictures.remove(&unit(first_vcl));
                 pending.retire(unit(au.units().len() - 1));
@@ -495,18 +614,15 @@ impl Sources {
                     au.depth_representation(),
                     au.depth_update().map(origin),
                 );
-                let sequence = VvcSequenceMetadata {
-                    transfer_update: au.alternative_transfer_source().map(origin),
-                    shutter_update: au.shutter_interval_source().map(origin),
-                    ..Default::default()
-                };
+                let sequence = VvcSequenceMetadata::physical(
+                    au.alternative_transfer_source().map(origin),
+                    au.shutter_interval_source().map(origin),
+                    au.lighting(),
+                    origin,
+                );
                 physical.picture(layer, au.layer_role(), local, sequence)
             }
         };
-        let volume = au
-            .content_colour_volume_update()
-            .map(|_| au.content_colour_volume_status());
-        history.attach(layer, &mut picture, transfer, shutter, volume);
-        (picture, local)
+        (picture, local, selected)
     }
 }
