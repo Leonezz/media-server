@@ -11,7 +11,7 @@ use wire_codec::{BitCursor, MsbBitCursor, SyntaxValue, WireSchema};
 use super::{
     AACCodecError, AACCodecResult, FacData, FrameContext, SpectralWindow, Spectrum, UsacConfig,
     history::{Previous, Side},
-    spectral::Geometry,
+    spectral::{Geometry, Model},
 };
 use crate::mpeg4_configuration::usac_specific_config::{CoreConfig, StereoConfig};
 pub use delta::{ScaleFactorGroup, ScaleFactors};
@@ -267,7 +267,7 @@ impl AcSpectralData {
         geometry: Geometry,
         info: IcsInfo,
         independent: bool,
-        previous: Option<&SpectralWindow>,
+        previous: Option<Model<'_>>,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let arith_reset_flag = (!independent)
@@ -290,7 +290,7 @@ impl AcSpectralData {
             let mut windows = Vec::with_capacity(usize::from(count));
             let initial = if reset { None } else { previous };
             for index in 0..count {
-                let prior = windows.last().or(initial);
+                let prior = windows.last().map(Model::Window).or(initial);
                 let window = b.scope_indexed(f.spectrum, index.into(), |b| {
                     SpectralWindow::read(b, geometry, prior)
                 })?;

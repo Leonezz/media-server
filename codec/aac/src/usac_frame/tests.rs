@@ -1,4 +1,5 @@
 mod fd;
+mod lpc;
 mod lpd;
 mod pair;
 mod spectral;
@@ -8,6 +9,9 @@ use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxTree, WireDecode};
 
 const MONO: &[u8] = &[0x19, 0x08, 0x00];
 const PAIR: &[u8] = &[0x19, 0x10, 0x20];
+// An independent long TCX with an immediate arithmetic stop and two Q0 indices.
+const TCX: &[u8] = &[0xc6, 0x50, 0x00, 0x30, 0x0f, 0xd8];
+const MIXED: &[u8] = &[0xa0, 0x00, 0x00, 0x65, 0x00, 0x03, 0x00, 0xfd, 0x80];
 const ROLL: &[u8] = &[0x19, 0x10, 0xe6, 0x02, 0x00];
 
 fn checked(config: &[u8], bytes: &[u8]) -> (UsacFramePrefix, SyntaxTree) {
@@ -68,12 +72,12 @@ fn span(tree: &SyntaxTree, path: &str, start: usize, end: usize) {
 
 #[test]
 fn mode_bits_follow_the_core_count_not_the_output_layout() {
-    let (mono, _) = checked(MONO, &[0xc0, 0x1f]);
+    let (mono, _) = checked(MONO, TCX);
     assert!(matches!(
         mono.core.element,
         CoreElement::Single(ChannelPrefix::LinearPrediction(_))
     ));
-    let (pair, tree) = checked(PAIR, &[0xa0, 0x00, 0x00, 0x01, 0x80]);
+    let (pair, tree) = checked(PAIR, MIXED);
     assert!(pair.usac_independency_flag);
     assert!(matches!(
         pair.core.element,
@@ -91,9 +95,9 @@ fn mode_bits_follow_the_core_count_not_the_output_layout() {
         22,
         25,
     );
-    span(&tree, "core.coded_data", 33, 40);
+    span(&tree, "core.coded_data", 66, 72);
     let mps = &[0x1b, 0x10, 0x2a, 0x4a, 0x14, 0x74, 0x00];
-    let (single, tree) = checked(mps, &[0x40, 0x1f]);
+    let (single, tree) = checked(mps, &[0x46, 0x50, 0x01, 0x18, 0x07, 0xec]);
     assert!(matches!(
         single.core.element,
         CoreElement::Pair {
@@ -102,8 +106,11 @@ fn mode_bits_follow_the_core_count_not_the_output_layout() {
         }
     ));
     assert!(!single.usac_independency_flag);
-    span(&tree, "core.coded_data", 13, 16);
-    let (roll, tree) = checked(ROLL, &[0x90, 0x00, 0x00, 0x00, 0xc0]);
+    span(&tree, "core.coded_data", 47, 48);
+    let (roll, tree) = checked(
+        ROLL,
+        &[0x90, 0x00, 0x00, 0x32, 0x80, 0x01, 0x80, 0x7e, 0xc0],
+    );
     assert!(roll.extensions[0].data.is_none());
     span(&tree, "extensions[0].usac_ext_element_present", 1, 2);
 }
@@ -118,22 +125,23 @@ fn pre_roll(frame: &UsacFramePrefix) -> &AudioPreRoll {
 #[test]
 fn pre_roll_preserves_unaligned_child_boundaries_and_parent_modes() {
     // No replacement config. Crossfade and the advisory reserved bit are
-    // both set. One two-byte child starts at bit 35. Current modes are FD/LPD.
+    // both set. One 12-byte child starts at bit 35. Current modes are FD/LPD.
     let (frame, tree) = checked(
         ROLL,
         &[
-            0xc0, 0xa1, 0xa0, 0x00, 0x54, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x60,
+            0xc1, 0xe1, 0xa0, 0x01, 0x96, 0x32, 0x80, 0x01, 0x80, 0x7e, 0xc3, 0x28, 0x00, 0x18,
+            0x07, 0xec, 0x08, 0x00, 0x00, 0x19, 0x40, 0x00, 0xc0, 0x3f, 0x60,
         ],
     );
     let roll = pre_roll(&frame);
     assert!(roll.config.is_none() && roll.apply_crossfade && roll.reserved);
-    assert_eq!(roll.bits, 11..51);
+    assert_eq!(roll.bits, 11..131);
     let [child] = roll.access_units.as_slice() else {
         panic!()
     };
-    assert_eq!(child.bits, 35..51);
-    assert_eq!(child.core.coded_data, 50..51);
-    assert_eq!(frame.core.coded_data, 83..88);
+    assert_eq!(child.bits, 35..131);
+    assert_eq!(child.core.coded_data, 127..131);
+    assert_eq!(frame.core.coded_data, 196..200);
     let path = "bits.extensions[0].data.audio_pre_roll";
     for (field, start, end) in [
         ("config_len", 11, 15),
@@ -153,29 +161,31 @@ fn pre_roll_preserves_unaligned_child_boundaries_and_parent_modes() {
             42,
             47,
         ),
-        ("frame[0].access_unit.core.coded_data", 50, 51),
+        ("frame[0].access_unit.core.coded_data", 127, 131),
     ] {
         span(&tree, &format!("{path}.{field}"), start, end);
     }
-    span(&tree, "bits.core.channel[0].core_mode", 51, 52);
-    span(&tree, "bits.core.coded_data", 83, 88);
+    span(&tree, "bits.core.channel[0].core_mode", 131, 132);
+    span(&tree, "bits.core.coded_data", 196, 200);
     let (frame, tree) = checked(
         ROLL,
         &[
-            0xc1, 0xc0, 0x60, 0x00, 0x05, 0x40, 0x0e, 0x00, 0x05, 0x40, 0x0e, 0x00, 0x05, 0x40,
-            0x0e, 0x08, 0x00, 0x00, 0x00, 0x60,
+            0xc3, 0x40, 0x60, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00,
         ],
     );
     assert_eq!(pre_roll(&frame).access_units.len(), 3);
     span(&tree, &format!("{path}.num_pre_roll_frames"), 17, 23);
-    span(&tree, &format!("{path}.byte_alignment"), 119, 123);
+    span(&tree, &format!("{path}.byte_alignment"), 215, 219);
 }
 
 #[test]
 fn replacement_applies_to_children_and_current_core_but_does_not_mutate_the_description() {
     // A five-octet replacement at bit 15 changes the first CPE to SCE.
     let bytes = &[
-        0xc1, 0x4a, 0x32, 0x11, 0xcc, 0x00, 0x00, 0x20, 0x00, 0x54, 0x01, 0xc0, 0x00, 0x01,
+        0xc1, 0xca, 0x32, 0x11, 0xcc, 0x00, 0x00, 0x20, 0x00, 0xd4, 0x65, 0x00, 0x03, 0x00, 0xfd,
+        0x80, 0x00, 0x00,
     ];
     let (frame, tree) = checked(ROLL, bytes);
     let roll = pre_roll(&frame);
@@ -192,7 +202,7 @@ fn replacement_applies_to_children_and_current_core_but_does_not_mutate_the_desc
     ));
     span(&tree, "config.usac_sampling_frequency_index", 15, 20);
     span(&tree, "config.byte_alignment", 49, 55);
-    span(&tree, "bits.core.channel[0].core_mode", 91, 92);
+    span(&tree, "bits.core.channel[0].core_mode", 123, 124);
     let original = UsacConfig::decode_exact(ROLL).unwrap();
     UsacFramePrefix::decode_with_exact(bytes.as_slice(), FrameContext::new(&original)).unwrap();
     assert_eq!(original.core_channels(), 2);
@@ -200,8 +210,12 @@ fn replacement_applies_to_children_and_current_core_but_does_not_mutate_the_desc
 
 fn rejected(config: &[u8], bytes: &[u8]) -> (AACCodecError, SyntaxTree) {
     let config = UsacConfig::decode_exact(config).unwrap();
-    let plain = UsacFramePrefix::decode_with_exact(bytes, FrameContext::new(&config)).unwrap_err();
-    let report = UsacFramePrefix::inspect_slice_with(bytes, FrameContext::new(&config));
+    rejected_with(FrameContext::new(&config), bytes)
+}
+
+fn rejected_with(ctx: FrameContext<'_>, bytes: &[u8]) -> (AACCodecError, SyntaxTree) {
+    let plain = UsacFramePrefix::decode_with_exact(bytes, ctx).unwrap_err();
+    let report = UsacFramePrefix::inspect_slice_with(bytes, ctx);
     let traced = report.parsed.unwrap_err();
     assert_eq!(format!("{plain:?}"), format!("{traced:?}"));
     assert!(!report.tree.diagnostics.is_empty());

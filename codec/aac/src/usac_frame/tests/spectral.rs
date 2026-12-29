@@ -250,11 +250,11 @@ fn lfe_restricts_nonzero_lines_without_shortening_the_coded_spectrum() {
 }
 
 #[test]
-fn incompatible_slots_frame_lengths_and_lpd_do_not_seed_fd() {
-    let (lpd, _) = checked(MONO, &[0xc0, 0x1f]);
+fn incompatible_slots_frame_lengths_and_unresolved_tcx_do_not_seed_fd() {
+    let (lpd, _) = checked(MONO, &[0x46, 0x50, 0x00, 0x66]);
     let (lfe, _) = checked(&[0x19, 0x00, 0x46, 0x10], &[0x80, 0, 1]);
     let (small, _) = checked(&[0x18, 0x08, 0], FIRST);
-    let (pair, _) = checked(PAIR, &[0xa0, 0x00, 0x00, 0x01, 0x80]);
+    let (pair, _) = checked(PAIR, MIXED);
     for previous in [&lpd, &lfe, &small, &pair] {
         let (frame, tree) = after(MONO, previous, NEXT);
         assert_eq!(spectrum(&frame), &Spectrum::NeedsPreviousWindow);
@@ -317,13 +317,13 @@ fn pre_roll_starts_cold_and_only_its_last_completed_window_can_seed_the_outer_au
         &Spectrum::NeedsPreviousWindow
     );
     assert_eq!(spectrum(&cold), &Spectrum::NeedsPreviousWindow);
-    // A replacement without children, and a final LPD child.
+    // A replacement without children, and a final TCX child missing history.
     for bytes in [
         &[
             0x40, 0xca, 0x32, 0x11, 0xcc, 0x00, 0x00, 0x03, 0x20, 0x05, 0xf4, 0x5c,
         ][..],
         &[
-            0x40, 0xa0, 0x20, 0x00, 0x54, 0x01, 0xe3, 0x20, 0x05, 0xf4, 0x5c,
+            0x40, 0xe0, 0x20, 0x00, 0x84, 0x65, 0x00, 0x06, 0x63, 0x20, 0x05, 0xf4, 0x5c, 0x00,
         ][..],
     ] {
         let (frame, _) = after(ROLL_MONO, &first, bytes);
@@ -351,4 +351,57 @@ fn opaque_pre_roll_fragments_break_continuity_in_both_directions() {
     assert_eq!(spectrum(&next), &Spectrum::NeedsPreviousWindow);
     let (empty, _) = after(fragmented, &first, &[0x63, 0x20, 0x05, 0xf4, 0x5c]);
     assert!(window(&empty).coefficients().take(4).eq([0, 1, -3, 0]));
+}
+
+#[test]
+fn dependent_acelp_keeps_the_model_until_a_new_independent_boundary() {
+    let (first, _) = checked(MONO, FIRST);
+    let mut data = lpd::acelp_after_fd(false);
+    let (carried, _) = after(MONO, &first, &data);
+    let (next, _) = after(MONO, &carried, NEXT);
+    assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
+    data[0] |= 0x80;
+    let (reset, _) = after(MONO, &first, &data);
+    let (cold, _) = after(MONO, &reset, NEXT);
+    assert_eq!(spectrum(&cold), &Spectrum::NeedsPreviousWindow);
+    // A TCX model can also cross a superframe boundary without a reset.
+    let (tcx, _) = checked(MONO, TCX);
+    let (next, tree) = after(MONO, &tcx, &[0x46, 0x50, 0x00, 0x02, 0x01, 0xfb, 0x00]);
+    assert!(lpd::lpd(&next).is_complete());
+    assert_eq!(next.core.coded_data.start, 49);
+    span(&tree, "tcx_coding[0].arith_reset_flag", 23, 24);
+}
+
+#[test]
+fn the_window_sequence_constrains_fac_even_before_the_spectrum_is_decodable() {
+    let cfg = UsacConfig::decode_exact(MONO).unwrap();
+    for (bytes, short) in [
+        (FIRST, false),
+        (NEXT, false),
+        (&[0x0c, 0x90, 0x7f, 0x86, 0x67], true),
+    ] {
+        let (fd, _) = checked(MONO, bytes);
+        let (lp, tree) = after(MONO, &fd, &lpd::acelp_after_fd(short));
+        let LpdTail::Complete {
+            transition: Some(t),
+            ..
+        } = &lpd::lpd(&lp).tail
+        else {
+            panic!()
+        };
+        assert_eq!(t.short_fac_flag, short);
+        assert_eq!(t.fac_data.fac_gain, 69);
+        assert_eq!(
+            t.fac_data.code_book_indices.len(),
+            if short { 8 } else { 16 }
+        );
+        let pos = tree.find_by_path("short_fac_flag").unwrap().span.start;
+        let ctx = FrameContext::new(&cfg).with_previous(&fd);
+        let (_, tree) = rejected_with(ctx, &lpd::acelp_after_fd(!short));
+        let field = tree.find_by_path("short_fac_flag").unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.start, pos);
+        assert_eq!(field.id, tree.diagnostics[0].node_id);
+        assert!(tree.find_by_path("fac_gain").is_none());
+    }
 }

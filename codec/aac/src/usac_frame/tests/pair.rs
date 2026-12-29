@@ -147,22 +147,17 @@ fn fac_uses_actual_window_duration_and_checks_the_previous_domain() {
             );
         }
     }
-    let (acelp, _) = checked(MONO, &[0xc0, 0x1f]);
+    let (acelp, _) = checked(MONO, &lpd::acelp_after_fd(false));
     let (next, _) = after(MONO, &acelp, long);
     assert_eq!(transition(&next).fac_gain, 69);
-    let (tcx, _) = checked(MONO, &[0xc6, 0x40, 0, 0]);
+    let (tcx, _) = checked(MONO, TCX);
     let cfg = UsacConfig::decode_exact(MONO).unwrap();
     for prior in [&next, &tcx] {
         let ctx = FrameContext::new(&cfg).with_previous(prior);
-        let plain = UsacFramePrefix::decode_with_exact(long.as_slice(), ctx).unwrap_err();
-        let report = UsacFramePrefix::inspect_slice_with(long, ctx);
-        assert_eq!(
-            format!("{plain:?}"),
-            format!("{:?}", report.parsed.unwrap_err())
-        );
-        let node = report.tree.find_by_path("fac_data_present").unwrap();
+        let (_, tree) = rejected_with(ctx, long);
+        let node = tree.find_by_path("fac_data_present").unwrap();
         assert_eq!(node.status, NodeStatus::Invalid);
-        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        assert_eq!(tree.diagnostics[0].node_id, node.id);
     }
 }
 
@@ -243,7 +238,7 @@ fn byte_aligned_spectral_data_still_requires_the_fac_flag() {
 fn a_frame_length_switch_discards_even_an_unresolved_previous_mode() {
     let fac = &[0x8c, 0x80, 0x0c, 0x50, 0, 0];
     let small = &[0x18, 0x08, 0];
-    for bytes in [&[0xc6, 0x40, 0, 0][..], &[0x0c, 0x80, 0x17, 0x6b, 0xe0]] {
+    for bytes in [TCX, &[0x0c, 0x80, 0x17, 0x6b, 0xe0]] {
         let (old, _) = checked(small, bytes);
         let (next, _) = after(MONO, &old, fac);
         assert_eq!(transition(&next).fac_gain, 69);
@@ -272,16 +267,57 @@ fn an_unlocated_right_stream_still_has_a_known_coding_domain() {
     assert!(stereo_channels(&fresh).1.fac_data.is_some());
     let config = UsacConfig::decode_exact(PAIR).unwrap();
     let ctx = FrameContext::new(&config).with_previous(&cold);
-    let plain = UsacFramePrefix::decode_with_exact(data.as_slice(), ctx).unwrap_err();
-    let report = UsacFramePrefix::inspect_slice_with(data, ctx);
-    assert_eq!(
-        format!("{plain:?}"),
-        format!("{:?}", report.parsed.unwrap_err())
-    );
-    let field = report
-        .tree
+    let (_, tree) = rejected_with(ctx, data);
+    let field = tree
         .find_by_path("second_channel.fd_channel_stream.fac_data_present")
         .unwrap();
     assert_eq!(field.status, NodeStatus::Invalid);
-    assert_eq!(field.id, report.tree.diagnostics[0].node_id);
+    assert_eq!(field.id, tree.diagnostics[0].node_id);
+}
+
+#[test]
+fn a_completed_left_tcx_locates_the_fd_stream_but_a_cold_one_does_not() {
+    let (full, tree) = checked(
+        PAIR,
+        &[0xc3, 0x28, 0x00, 0x18, 0x07, 0xec, 0x00, 0x00, 0x00],
+    );
+    assert!(matches!(
+        full.core.element,
+        CoreElement::Pair {
+            first: ChannelPrefix::LinearPrediction(_),
+            second: Some(SecondChannel::Separate(ChannelPrefix::FrequencyDomain(_)))
+        }
+    ));
+    span(&tree, "second_channel.tns_data_present", 47, 48);
+    span(
+        &tree,
+        "second_channel.fd_channel_stream.fac_data_present",
+        65,
+        66,
+    );
+    for (bytes, mode) in [
+        ([0x43, 0x28, 0x00, 0x33], CoreMode::FrequencyDomain),
+        ([0x63, 0x28, 0x00, 0x33], CoreMode::LinearPrediction),
+    ] {
+        let (cold, tree) = checked(PAIR, &bytes);
+        assert!(
+            matches!(&cold.core.element,CoreElement::Pair{second:Some(SecondChannel::Pending(m)),..} if *m==mode)
+        );
+        span(&tree, "core.coded_data", 25, 32);
+        assert!(tree.find_by_path("second_channel").is_none());
+        let config = UsacConfig::decode_exact(PAIR).unwrap();
+        let ctx = FrameContext::new(&config).with_previous(&cold);
+        let after_fd = &[0xa0, 0x00, 0x00, 0x64, 0x00, 0x03, 0x00, 0xfd, 0xbf, 0xb0];
+        let (good, bad) = match mode {
+            CoreMode::FrequencyDomain => (after_fd.as_slice(), MIXED),
+            CoreMode::LinearPrediction => (MIXED, after_fd.as_slice()),
+        };
+        after(PAIR, &cold, good);
+        let (_, tree) = rejected_with(ctx, bad);
+        let node = tree
+            .find_by_path("second_channel.lpd_channel_stream.core_mode_last")
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(tree.diagnostics[0].node_id, node.id);
+    }
 }

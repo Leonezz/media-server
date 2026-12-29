@@ -1014,8 +1014,8 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
     for (first, id) in [(true, "1"), (false, "4")] {
         let source = analyzer_inputs::demo::build_switching_audio_mp4(first);
         let prefix = [
-            0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc0, 0xc8, 0x00, 0x01, 0x04, 0x9e, 0x36, 0xcb,
-            0x60, 0x00, 0x00,
+            0xc1, 0xe0, 0x20, 0x01, 0x96, 0x32, 0x80, 0x01, 0x80, 0x7e, 0xc3, 0x28, 0x00, 0x18,
+            0x07, 0xec, 0x00, 0xc8, 0x00, 0x01, 0x04, 0x9e, 0x36, 0xcb, 0x60, 0x00, 0x00,
         ];
         let at = source
             .windows(prefix.len())
@@ -1051,28 +1051,36 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
         assert_eq!(count["value"], 1);
         let modes: Vec<_> = rows.iter().filter(|r| r["name"] == "core_mode").collect();
         assert_eq!(modes.len(), 4);
-        for (row, bit) in modes.into_iter().zip([37, 38, 51, 52]) {
+        for (row, bit) in modes.into_iter().zip([37, 38, 131, 132]) {
             assert_eq!(row["span"]["bits"], json!([bit, bit + 1]));
             assert_eq!(row["span"]["media_bits"], json!([at + bit, at + bit + 1]));
         }
-        let gain = rows.iter().find(|r| r["name"] == "global_gain").unwrap();
-        assert_eq!(gain["value"], 100);
-        assert_eq!(gain["span"]["bits"], json!([55, 63]));
-        assert_eq!(gain["span"]["media_bits"], json!([at + 55, at + 63]));
-        let right = rows
+        let gains = rows
             .iter()
             .filter(|r| r["name"] == "global_gain")
-            .nth(1)
-            .unwrap();
-        assert_eq!(right["value"], 91);
-        assert_eq!(right["span"]["bits"], json!([107, 115]));
-        assert_eq!(right["span"]["media_bits"], json!([at + 107, at + 115]));
-        let finish = rows
+            .collect::<Vec<_>>();
+        assert_eq!(gains.len(), 4);
+        for (row, (value, start, end)) in
+            gains
+                .into_iter()
+                .zip([(0, 53, 60), (0, 97, 104), (100, 135, 143), (91, 187, 195)])
+        {
+            assert_eq!(row["value"], value);
+            assert_eq!(row["span"]["bits"], json!([start, end]));
+            assert_eq!(row["span"]["media_bits"], json!([at + start, at + end]));
+        }
+        let finishes = rows
             .iter()
-            .find(|row| row["name"] == "arith_finish")
-            .unwrap();
-        assert_eq!(finish["span"]["bits"], json!([101, 103]));
-        assert_eq!(finish["span"]["media_bits"], json!([at + 101, at + 103]));
+            .filter(|r| r["name"] == "arith_finish")
+            .collect::<Vec<_>>();
+        assert_eq!(finishes.len(), 3);
+        for (row, start) in finishes.into_iter().zip([63, 107, 181]) {
+            assert_eq!(row["span"]["bits"], json!([start, start + 2]));
+            assert_eq!(
+                row["span"]["media_bits"],
+                json!([at + start, at + start + 2])
+            );
+        }
         let coefficients: Vec<_> = rows
             .iter()
             .filter(|r| r["name"] == "x_ac_dec")
@@ -1084,6 +1092,7 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
             ("lpd_mode", 42, 47),
             ("core_mode_last", 48, 49),
             ("fac_data_present", 49, 50),
+            ("lpc_first_approximation_index", 65, 73),
         ] {
             let row = rows.iter().find(|r| r["name"] == field).unwrap();
             assert_eq!(row["span"]["bits"], json!([start, end]));
@@ -1115,7 +1124,7 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
 
         // Increase the payload length beyond the containing packet.
         let mut broken = source.to_vec();
-        broken[at / 8] |= 1;
+        broken[at / 8] |= 0x1f;
         std::fs::write(&file, &broken).unwrap();
         let result = read();
         let diagnostics = result["diagnostics"].as_array().unwrap();
