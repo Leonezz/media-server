@@ -301,6 +301,10 @@ const RPR_UNEVEN_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-columns.vvc");
 // 615, 759 and 701 samples respectively in one continuous CABAC stream.
 const RPR_FILTERED_STRIPS: &[u8] = include_bytes!("../vtm-rpr-strip-sao.vvc");
 const RPR_FILTERED_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-slice-sao.vvc");
+const RPR_FILTERED_STRIPS_TRACE: &str =
+    "884aa16b4d685527c0d2fb3fd375f4d152f9f483136301a37fe084ac64c30fc5";
+const RPR_FILTERED_COLUMNS_TRACE: &str =
+    "6302f596cf46047d5bd80439c9fcdfa36a187cb057c46bbfffc14dce7b30fbd7";
 
 #[test]
 fn slices_keep_their_reference_scales_and_cabac_origins() {
@@ -362,7 +366,7 @@ fn slices_keep_their_reference_scales_and_cabac_origins() {
             false,
             &[None; 3],
             "0001101110111110001011",
-            "6302f596cf46047d5bd80439c9fcdfa36a187cb057c46bbfffc14dce7b30fbd7",
+            RPR_FILTERED_COLUMNS_TRACE,
             [
                 "61a05c53f97b0e858841490fa9a4df6b83224b18b9988ec41e2c8ee441c8a6c6",
                 "15705c970ea5247baeb3c94a326a5bafb5f95866cd484233ec14954ad6023d82",
@@ -375,7 +379,7 @@ fn slices_keep_their_reference_scales_and_cabac_origins() {
             true,
             &[None; 3],
             "0000000000000000000000",
-            "884aa16b4d685527c0d2fb3fd375f4d152f9f483136301a37fe084ac64c30fc5",
+            RPR_FILTERED_STRIPS_TRACE,
             [
                 "fed689fe11136f1c13eba9079a26505990b0d6cd2c50a62f900ed677e159a98f",
                 "71f58fa8f939275f5af76d0d3745f20a47b322494fbafc64a1721306a2a08f1b",
@@ -443,16 +447,28 @@ fn resampling_never_clips_a_filter_at_an_open_slice_boundary() {
     // VTM 24.0 decodes these same VCLs with the PPS crossing flags set
     // and DPH removed. The modified reference changes POC 1, and the
     // next three slices need access to each other's deblocked samples.
-    for (stream, switches, poc1) in [
+    for (stream, switches, trace, digests) in [
         (
             RPR_FILTERED_STRIPS,
             &[(88, 0x08)][..],
-            "fa2b459dea0272e72ca668121537889ed98860c66b99655c4367740f6fd426d8",
+            RPR_FILTERED_STRIPS_TRACE,
+            [
+                "d80f46d9ab4fed0b7add2afbe53e4f1d50c97e2ff1861683f5921ffe85338c7b",
+                "fa2b459dea0272e72ca668121537889ed98860c66b99655c4367740f6fd426d8",
+                "d426c7e907e81c275d7abd95549688a55aa9c3dcbb24b36b7f78d6e0e77abb49",
+                "edb261a057d15e67fec76c85748a3b7bd2bbf6312ea4e88615658d6f32a319e1",
+            ],
         ),
         (
             RPR_FILTERED_COLUMNS,
             &[(84, 0x20), (85, 0x04)],
-            "14550888f1543ee090a8c04aa8b26510d9771658a03b1b714e4b50efa00f038c",
+            RPR_FILTERED_COLUMNS_TRACE,
+            [
+                "427f8598fb0f5e0b37ffeba69391bb1e36ac0b6dc37839bb71c1f2157596027d",
+                "14550888f1543ee090a8c04aa8b26510d9771658a03b1b714e4b50efa00f038c",
+                "7632450fd6aa5edaf62b6db9cbde58b7b2e803c6f8f4c43a7c206d95f9d3aacb",
+                "9affa88cbaf50e264781b52e113d0dc8657075f7d4e6b46bc297a002f53fe538",
+            ],
         ),
     ] {
         let mut changed = stream.to_vec();
@@ -463,31 +479,42 @@ fn resampling_never_clips_a_filter_at_an_open_slice_boundary() {
         let grid = frames[2].config().picture().grid.as_ref().unwrap();
         assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(true));
         assert_ne!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
-        let rejects = |e| {
-            matches!(
-                e,
-                DecodeError::Unsupported("multi-slice coding-unit traversal")
-            )
-        };
         let mut support = DecodeSupport::default();
         let mut order = VvcOutputOrder::default();
-        for (i, au) in frames[..3].iter().enumerate() {
-            let result = support.advance(au, &order.observe(au, ()).unwrap());
-            if i == 2 {
-                assert!(result.is_err_and(rejects));
-            } else {
-                result.unwrap();
+        let mut plain = Decoder::default();
+        let mut tiny = Decoder::with_block_maps(1);
+        let mut mapped = Decoder::with_block_maps(256 * 1024);
+        let mut pictures = Vec::new();
+        assert_eq!(frames.len(), digests.len());
+        for (i, (au, digest)) in frames.iter().zip(digests).enumerate() {
+            support
+                .advance(au, &order.observe(au, ()).unwrap())
+                .unwrap();
+            let pic = mapped.decode(au).unwrap().unwrap();
+            let limited = tiny.decode(au).unwrap().unwrap();
+            let normal = plain.decode(au).unwrap().unwrap();
+            assert_eq!(super::native_sha256(&pic), digest);
+            for component in 0..3 {
+                assert!(pic.rows(component).eq(normal.rows(component)));
+                assert!(pic.rows(component).eq(limited.rows(component)));
             }
+            if i != 0 {
+                assert_eq!(limited.block_map(), Err(BlockMapError::BudgetExceeded));
+            }
+            pictures.push(pic);
         }
-        for mut decoder in [Decoder::default(), Decoder::with_block_maps(256 * 1024)] {
-            decoder.decode(&frames[0]).unwrap().unwrap();
-            let pic = decoder.decode(&frames[1]).unwrap().unwrap();
-            assert_eq!(super::native_sha256(&pic), poc1);
-            assert!(decoder.decode(&frames[2]).is_err_and(rejects));
-            assert!(matches!(
-                decoder.decode(&frames[3]),
-                Err(DecodeError::MissingReference)
-            ));
+        assert_eq!(trace_digest(&pictures[1..], true), trace);
+        if stream == RPR_FILTERED_STRIPS {
+            // Break the first subset of the centre strip after the upper
+            // strip has already contributed its motion and filter records.
+            changed[1656] ^= 1;
+            check_bad_units(
+                &frames,
+                &without_suffix_sei_from(&changed, 0),
+                2,
+                "VVC slice 1, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+                Some("byte_alignment_bit_equal_to_one"),
+            );
         }
     }
 }
@@ -635,6 +662,16 @@ fn check_bad_tail(
 ) {
     let broken = assemble(damaged);
     let valid = assemble(stream);
+    check_bad_units(&valid, &broken, picture, expected_location, field);
+}
+
+fn check_bad_units(
+    valid: &[VvcAccessUnit],
+    broken: &[VvcAccessUnit],
+    picture: usize,
+    expected_location: &str,
+    field: Option<&str>,
+) {
     let budget = 256 * 1024;
     for (limit, map) in [
         (None, true),

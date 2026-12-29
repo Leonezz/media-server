@@ -865,9 +865,6 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
     let slices = au.slices();
     let count = config.picture().tile_count() as usize;
     let kind = slices[0].slice_type();
-    // §§8.8.3–4. Independent walkers deblock before applying SAO
-    // with all neighbours outside the slice excluded.
-    let closed = deblocking::independent(au);
     if !matches!(
         config.sequence().prefix.sps_chroma_format_idc,
         VvcChromaFormat::Yuv420 | VvcChromaFormat::Yuv444
@@ -875,6 +872,26 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
         || (count != 1 && count != slices.len())
         || grid.rectangular_slices().len() != slices.len()
         || batch.references.len() != slices.len()
+    {
+        return false;
+    }
+    let crossing = !deblocking::independent(au);
+    let offsets = deblocking::effective(au, &slices[0]);
+    let sao = slice_sao_components(au, &slices[0]);
+    // §§8.8.3–4. Open edges need a single picture-wide deblocking pass
+    // followed by SAO. Only select this pass for actual resampling,
+    // keeping the native path for unscaled and shifted pictures.
+    if crossing
+        && (offsets.is_some() || sao.contains(&true))
+        && !batch.references.iter().any(|refs| {
+            refs.lists.iter().flatten().any(|entry| {
+                entry.active
+                    && matches!(
+                        check_walker_reference(entry, false),
+                        Ok(Prediction::Resample)
+                    )
+            })
+        })
     {
         return false;
     }
@@ -891,7 +908,9 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
             || slice.slice_type() != kind
             || slice_lmcs(au, slice)
             || slice_alf(au, slice)
-            || (!closed && (slice_sao(au, slice) || deblocking::effective(au, slice).is_some()))
+            || (crossing
+                && (deblocking::effective(au, slice) != offsets
+                    || slice_sao_components(au, slice) != sao))
             || slice.collocated_reference(au.picture_header()).is_some()
             || !local_references(slice, refs, batch.poc, true)
         {
