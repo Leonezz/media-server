@@ -9,7 +9,7 @@ use super::{
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
-    layers::{DciFields, LayerRules, bit, immediate_refresh},
+    layers::{LayerRules, SourceProfiles, bit, immediate_refresh},
     operating_point::{OperatingInfo, opi_unit},
     picture::OrderSyntax,
     vui::SourceScan,
@@ -160,7 +160,7 @@ struct PhysicalPictures {
 #[derive(Default)]
 struct SourceSequence {
     selected: Option<VvcOperatingPoint>,
-    dci_fields: DciFields,
+    profiles: SourceProfiles,
     info: OperatingInfo,
     sps_in_cvs: u16,
     buffering: CvsBuffering,
@@ -221,6 +221,14 @@ impl SourceSequence {
         // Check the physical PU order before an OLS can discard any of them.
         if starts_cvs {
             self.sps_in_cvs = 0;
+            self.profiles.start_cvs(layers, &video.timing_ols);
+        } else if layers & !self.layers != 0
+            || !same_vps_content(self.vps.as_ref(), video.vps.as_ref())
+        {
+            if let Some(pu) = pictures.iter().find(|pu| self.layers & bit(pu.layer) == 0) {
+                at(vcl(pu.layer));
+            }
+            return Err(VvcCodecError::picture("new layer or VPS within a CVS"));
         }
         let refresh = same_refresh_class && (starts_cvs || layers == self.layers);
         let aud = aud_unit(&units);
@@ -252,21 +260,26 @@ impl SourceSequence {
             let group = &units[pu.start..end];
             pu.sps_updates
                 .check(&mut self.sps_in_cvs, group, &mut *at)?;
-            let field_in_ols = pu.timing.field_seq
-                && video
-                    .timing_ols
-                    .includes_picture(pu.layer, pu.temporal_id, pu.immediate);
+            let mut first_vcl = true;
             let mut sei = PuSei::default();
             for (index, (n, tag)) in group.iter().enumerate() {
                 if n.must_discard() {
                     discarded += 1;
                     continue;
                 }
-                self.dci_fields
-                    .observe(n, field_in_ols)
-                    .inspect_err(|_| at(tag))?;
                 let kind = n.header().nal_unit_type;
                 if kind.is_vcl() {
+                    if first_vcl {
+                        self.profiles
+                            .check_picture(
+                                &video.timing_ols,
+                                n.header(),
+                                pu.immediate,
+                                pu.timing.field_seq,
+                            )
+                            .inspect_err(|_| at(tag))?;
+                        first_vcl = false;
+                    }
                     contents.observe_vcl(n.header(), !pu.mixed && !pu.immediate);
                     if !pu.mixed && kind != pu.kind {
                         at(tag);
@@ -284,6 +297,7 @@ impl SourceSequence {
                     }
                 } else {
                     check_non_vcl_header(n, pu.layer, pu.temporal_id).inspect_err(|_| at(tag))?;
+                    self.profiles.dci.observe(n).inspect_err(|_| at(tag))?;
                     sei.observe(group, index).inspect_err(|_| at(tag))?;
                     timing.push(
                         pu.start + index,
@@ -337,13 +351,6 @@ impl SourceSequence {
         if starts_cvs {
             self.layers = layers;
             self.vps = video.vps.clone();
-        } else if layers & !self.layers != 0
-            || !same_vps_content(self.vps.as_ref(), video.vps.as_ref())
-        {
-            if let Some(pu) = pictures.iter().find(|pu| self.layers & bit(pu.layer) == 0) {
-                at(vcl(pu.layer));
-            }
-            return Err(VvcCodecError::picture("new layer or VPS within a CVS"));
         }
         // §§7.4.2.2, 7.4.3.11. An EOS may belong to a different layer
         // than the containing PU. Its dependent layers must start a new

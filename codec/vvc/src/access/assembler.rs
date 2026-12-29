@@ -4,7 +4,7 @@ use super::{
     VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
     config::{ParameterSets, allocation, nal_bytes, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
-    layers::DciFields,
+    layers::DciProfiles,
     operating_point::{ExternalSelection, OperatingState},
 };
 use crate::{
@@ -642,7 +642,7 @@ enum Sequence {
 #[derive(Clone)]
 pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
-    dci_fields: DciFields,
+    dci: DciProfiles,
     sps_in_cvs: u16,
     buffering: CvsBuffering,
     declarations: CvsDeclarations,
@@ -664,7 +664,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
     fn default() -> Self {
         Self {
             sets: ParameterSets::default(),
-            dci_fields: DciFields::default(),
+            dci: DciProfiles::default(),
             sps_in_cvs: 0,
             buffering: CvsBuffering::default(),
             declarations: CvsDeclarations::default(),
@@ -918,14 +918,18 @@ impl<T> VvcAccessUnitAssembler<T> {
                 if nal.must_discard() {
                     continue;
                 }
-                if let Err(error) = self
-                    .dci_fields
-                    .observe(nal, picture.config.sequence().sps_field_seq_flag)
-                {
+                let vcl = nal.header().nal_unit_type.is_vcl();
+                let profile = if vcl {
+                    self.dci
+                        .require(picture.config.sequence().sps_field_seq_flag, false)
+                } else {
+                    self.dci.observe(nal)
+                };
+                if let Err(error) = profile {
                     at(tag);
                     return Err(error);
                 }
-                if nal.header().nal_unit_type.is_vcl() {
+                if vcl {
                     contents.observe_vcl(nal.header(), delayed_gdr);
                 } else {
                     match contents.observe_fields(nal, |_, info| {

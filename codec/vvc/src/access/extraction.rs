@@ -8,7 +8,7 @@ use super::{
         AuSei, CvsDeclarations, PuSei, TimingOls, aud_nal, check_au_size, check_non_vcl_header,
     },
     config::check_budget,
-    layers::bit,
+    layers::{SourceProfiles, bit},
 };
 mod layered;
 use crate::{
@@ -395,7 +395,15 @@ impl VvcIndependentSubBitstream {
         &self,
         units: Vec<(VvcNalUnit, T)>,
     ) -> VvcCodecResult<Vec<(VvcNalUnit, VvcExtractionSource<T>)>> {
-        let picture = self.picture(&units)?;
+        self.extract(units, Some(SourceProfiles::default()))
+    }
+
+    fn extract<T>(
+        &self,
+        units: Vec<(VvcNalUnit, T)>,
+        profiles: Option<SourceProfiles>,
+    ) -> VvcCodecResult<Vec<(VvcNalUnit, VvcExtractionSource<T>)>> {
+        let picture = self.picture(&units, profiles)?;
         let mut output = Vec::new();
         let mut bytes = 0;
         for (nal, source) in units {
@@ -422,7 +430,11 @@ impl VvcIndependentSubBitstream {
     /// Determine whether the AU keeps a picture, and if so whether that
     /// picture makes it an IRAP/GDR AU. In particular, a mixed picture with
     /// one IDR slice is not an IRAP picture.
-    fn picture<T>(&self, units: &[(VvcNalUnit, T)]) -> VvcCodecResult<Option<bool>> {
+    fn picture<T>(
+        &self,
+        units: &[(VvcNalUnit, T)],
+        mut profiles: Option<SourceProfiles>,
+    ) -> VvcCodecResult<Option<bool>> {
         check_au_size(units.len(), 0)?;
         let mut size = 0;
         let mut previous: Option<VvcNaluHeader> = None;
@@ -440,6 +452,12 @@ impl VvcIndependentSubBitstream {
         let cvs = self
             .cvs_layers
             .or_else(|| layers.is_power_of_two().then_some(layers));
+        // The typed physical-AU path already checked these declarations.
+        // With only an external boundary, check what the headers prove.
+        let mut first_dci = None;
+        if let Some(profiles) = &mut profiles {
+            profiles.start_cvs(layers, &self.timing_ols);
+        }
         let mut contents = AuSei::for_source(
             cvs.unwrap_or(layers),
             0,
@@ -470,6 +488,12 @@ impl VvcIndependentSubBitstream {
                 ));
             }
             if !h.nal_unit_type.is_vcl() {
+                if h.nal_unit_type == VvcNaluType::DciNut
+                    && let Some(profiles) = &mut profiles
+                {
+                    first_dci.get_or_insert(nal);
+                    profiles.dci.observe_with(nal, Bytes::clone)?;
+                }
                 // §§3.10, D.2.2 apply before §C.6 can remove either side.
                 if matches!(nal.syntax(), VvcSyntax::Sei(_)) {
                     contents.observe(nal)?;
@@ -506,6 +530,17 @@ impl VvcIndependentSubBitstream {
                         "invalid picture layer order in input AU",
                     ));
                 }
+                if let Some(profiles) = &mut profiles {
+                    // §C.6 step 4 always keeps an IRAP slice. Only the
+                    // physical splitter can establish GDR recovery and
+                    // whether the active SPS signals field pictures.
+                    profiles.check_picture(
+                        &self.timing_ols,
+                        h,
+                        h.nal_unit_type.is_irap(),
+                        false,
+                    )?;
+                }
                 sei = PuSei::default();
             } else if previous_layer != Some(layer.get()) {
                 return Err(VvcCodecError::picture("missing picture header in input AU"));
@@ -534,6 +569,9 @@ impl VvcIndependentSubBitstream {
         }
         if previous.is_none() || pending_ph.is_some() || pending_prefix.is_some() {
             return Err(VvcCodecError::picture("incomplete input AU"));
+        }
+        if let (Some(dci), Some(h)) = (first_dci, previous) {
+            check_non_vcl_header(dci, h.nuh_layer_id, h.temporal_id())?;
         }
         // This stand-alone entry has one source AU. Check its declarations
         // before dropping any NAL. The splitter owns the cross-AU history.

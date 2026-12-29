@@ -171,13 +171,265 @@ fn frame_only_reference_layer_uses_the_actual_sublayer_limit() {
         // to every OLS but not to an ordinary PU removed from them all.
         let layer = video.layer_id(1).unwrap();
         let all = assembler::TimingOls::explicit(&video);
-        assert!(all.includes_picture(layer, 2, false));
+        assert!(all.picture_profiles(layer, 2, false).next().is_some());
         video.output_layer_sets.truncate(3);
         video.output_layer_sets.remove(1);
         let reference = assembler::TimingOls::explicit(&video);
-        assert!(reference.includes_picture(layer, 0, true));
+        assert!(reference.picture_profiles(layer, 0, true).next().is_some());
         for tid in 0..=2 {
-            assert_eq!(reference.includes_picture(layer, tid, false), tid < limit);
+            assert_eq!(
+                reference
+                    .picture_profiles(layer, tid, false)
+                    .next()
+                    .is_some(),
+                tid < limit
+            );
         }
     }
+}
+
+#[test]
+fn bitstream_profile_dci_must_match_across_cvs_boundaries() {
+    let mut units = vtm()[..7].to_vec();
+    units.insert(1, dci(false));
+    let mut readers = Readers::default();
+    readers.picture(&units, None);
+    // A new source layer in the NAL header does not change DCI content.
+    let mut header = units[1].header();
+    header.nuh_layer_id = VvcLayerId::try_from(17).unwrap();
+    units[1] = VvcNalUnit::try_new(header, units[1].payload().clone()).unwrap();
+    readers.picture(&units, None);
+    units[1] = edited(&units[1], |p| p[2] = 0x40);
+    readers.picture(&units, Some(1));
+    // Failure starts a fresh reader. No previous DCI can be inherited.
+    readers.picture(&units, None);
+}
+
+#[test]
+fn bitstream_profile_uses_the_whole_dci_payload_after_discard() {
+    let mut units = vtm()[..7].to_vec();
+    let extension = edited(&dci(false), |p| p[5] = 0xa0);
+    let other = edited(&extension, |p| p[5] = 0xe0);
+    assert_eq!(extension.syntax(), other.syntax());
+    units.insert(1, extension.clone());
+    let mut header = other.header();
+    header.nuh_reserved_zero_bit = true;
+    units.insert(
+        2,
+        VvcNalUnit::try_new(header, other.payload().clone()).unwrap(),
+    );
+    units.insert(3, extension);
+    Readers::default().picture(&units, None);
+    units[3] = other;
+    Readers::default().picture(&units, Some(3));
+}
+
+#[test]
+fn bitstream_profile_eos_keeps_the_dci_and_eob_ends_the_bitstream() {
+    let mut units = vtm()[..7].to_vec();
+    units.insert(1, dci(false));
+    let mut first = units.clone();
+    first.push(nal(VvcNaluType::EosNut, &[]));
+    let mut readers = Readers::default();
+    readers.picture(&first, None);
+    units[1] = dci(true);
+    readers.picture(&units, Some(1));
+
+    let mut single = VvcAccessUnitAssembler::default();
+    let mut split = VvcAccessUnitSplitter::default();
+    for nal in first {
+        assert!(single.push(nal.clone(), ()).unwrap().is_none());
+        assert!(split.push(nal, ()).unwrap().is_none());
+    }
+    let eob = nal(VvcNaluType::EobNut, &[]);
+    assert!(single.push(eob.clone(), ()).unwrap().is_none());
+    assert!(split.push(eob, ()).unwrap().is_some());
+    assert!(single.finish_access_unit().unwrap().is_some());
+    assert!(single.push(units[1].clone(), ()).is_err());
+    assert!(split.push(units[1].clone(), ()).is_err());
+    single.reset();
+    for n in units {
+        assert!(single.push(n, ()).unwrap().is_none());
+    }
+    assert!(single.finish().unwrap().is_some());
+}
+
+#[test]
+fn bitstream_profile_vps_checks_real_layers_in_one_ols() {
+    // The VTM stream with two single-layer OLSs is allowed.
+    assert!(physical(first(SEPARATE, 15)).is_ok());
+    let mut units = first(GROUPED, 13);
+    assert!(physical(units.clone()).is_ok());
+    // PTL 1 now excludes a second layer in the OLS containing 0 and 1.
+    units[2] = edited(&units[2], |p| p[12] &= !0x40);
+    // The declaration alone is insufficient: the upper layer can be absent.
+    assert!(physical(units[..8].to_vec()).is_ok());
+    let mut separate = first(SEPARATE, 15);
+    separate.insert(3, edited(&units[2], |p| p[0] ^= 0x30));
+    assert!(physical(separate).is_ok());
+    assert_eq!(physical(units).err(), Some(11));
+}
+
+fn alternatives(together: bool) -> VvcNalUnit {
+    // First PTL permits fields in a single layer. The second permits
+    // multiple layers, optionally including fields.
+    let n = nal(
+        VvcNaluType::DciNut,
+        &[1, 2, 0x33, 0, 0, 0x22, 0x33, 0xc0, 0, 0x40],
+    );
+    if together {
+        edited(&n, |p| p[7] &= !0x80)
+    } else {
+        n
+    }
+}
+
+#[test]
+fn bitstream_profile_dci_needs_one_compatible_alternative_per_ols() {
+    let mut units = first(SEPARATE, 15);
+    units.insert(2, dci(false));
+    assert!(physical(units).is_ok());
+    let mut units = first(GROUPED, 13);
+    units.insert(2, dci(false));
+    assert_eq!(physical(units).err(), Some(12));
+    for together in [false, true] {
+        let mut units = grouped_field(false);
+        units.insert(2, alternatives(together));
+        assert_eq!(physical(units).err(), (!together).then_some(13));
+
+        // The field is in the first layer, before any evidence of
+        // the second. One PTL must still cover both requirements.
+        let mut units = first(GROUPED, 13);
+        units[2] = edited(&units[2], |p| {
+            p[8] &= !0x80;
+            p[12] &= !0x80;
+        });
+        units[3] = edited(&units[3], |s| {
+            s[4] &= !0x80;
+            s[109] |= 1;
+        });
+        units.insert(6, prefix(0, vec![168, 1, 0x92]));
+        units.insert(2, alternatives(together));
+        assert_eq!(physical(units).err(), (!together).then_some(13));
+    }
+}
+
+#[test]
+fn bitstream_profile_late_dci_observes_the_requirements_of_each_prior_cvs() {
+    let mut layered = first(GROUPED, 13);
+    layered.remove(1); // No inherited OPI at the new single-layer CVS.
+    let mut layered_fields = grouped_field(false);
+    layered_fields.remove(1);
+    for (mut first, mut second, signalled, reject) in [
+        // Multi-layer frames and single-layer fields in different CVSs.
+        (layered.clone(), field_au(false), alternatives(false), false),
+        (field_au(false), layered.clone(), alternatives(false), false),
+        // A DCI that cannot cover the first CVS is still a conflict.
+        (layered, field_au(false), dci(true), true),
+        (layered_fields, field_au(false), alternatives(false), true),
+    ] {
+        let mut reader = VvcAccessUnitSplitter::default();
+        first.push(nal(VvcNaluType::EosNut, &[]));
+        second.insert(1, signalled);
+        for (group, fail) in [(first, false), (second, reject)] {
+            for (index, unit) in group.into_iter().enumerate() {
+                assert!(reader.push(unit, index).unwrap().is_none());
+            }
+            let mut at = None;
+            let result = reader.finish_access_unit_tracked(|&i| at = Some(i), Err);
+            assert_eq!(result.is_err(), fail, "{:?}", result.err());
+            if fail {
+                assert_eq!(at, Some(1));
+            }
+        }
+    }
+}
+
+#[test]
+fn bitstream_profile_dci_fits_the_existing_parameter_record_limit() {
+    for extra in [0, 1] {
+        let mut payload = dci(false).payload().to_vec();
+        payload[5] = 0x80; // dci_extension_flag
+        payload.resize(
+            VvcConfig::MAX_PARAMETER_BYTES + extra - VvcNaluHeader::LEN,
+            0x80,
+        );
+        let dci =
+            VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::DciNut), payload.into()).unwrap();
+        let mut units = vtm()[..7].to_vec();
+        units.insert(1, dci);
+        Readers::default().picture(&units, (extra != 0).then_some(1));
+    }
+}
+
+#[test]
+fn bitstream_profile_unchecked_extraction_checks_before_dropping_the_upper_layer() {
+    let check = |units: Vec<VvcNalUnit>| {
+        let plan = VvcIndependentSubBitstream::try_new(
+            &units[2],
+            VvcOperatingPoint::try_new(0, 0).unwrap(),
+            units.iter().map(VvcNalUnit::header),
+        )
+        .unwrap();
+        plan.extract_au(units.into_iter().zip(0..).collect())
+            .is_ok()
+    };
+    let mut units = first(GROUPED, 13);
+    assert!(check(units.clone()));
+    units[2] = edited(&units[2], |p| p[12] &= !0x40);
+    assert!(!check(units));
+    let mut units = first(GROUPED, 13);
+    units.insert(3, dci(false));
+    assert!(!check(units));
+    let mut units = first(SEPARATE, 15);
+    units.insert(9, dci(false));
+    units.insert(3, dci(false));
+    assert!(check(units.clone()));
+    units[10] = dci(true);
+    assert!(!check(units));
+}
+
+#[test]
+fn bitstream_profile_dci_cannot_be_carried_by_a_temporally_removed_au() {
+    let units = first(include_bytes!("../../../../../tests/vvenc-b.vvc"), 4);
+    let initial = physical(units[..3].to_vec()).unwrap();
+    let survey: VvcLayerSurvey = units.iter().map(VvcNalUnit::header).collect();
+    let plan = survey
+        .select(
+            &initial,
+            Some(VvcOperatingPoint::try_new(0, 0).unwrap()),
+            None,
+        )
+        .unwrap();
+    let vcl = units[3].clone();
+    assert_eq!(vcl.header().temporal_id(), 3);
+    assert!(plan.extract_au(vec![(vcl.clone(), ())]).unwrap().is_empty());
+    // §7.4.2.2 requires the containing AU to have temporal ID 0 too.
+    assert!(plan.extract_au(vec![(dci(false), ()), (vcl, ())]).is_err());
+}
+
+#[test]
+fn bitstream_profile_zero_sublayers_only_count_an_immediate_recovery() {
+    use crate::access::layers::{SourceProfiles, bit};
+    let mut data = video::EXPLICIT.to_vec();
+    data[5] &= !0x08; // OLS 2 has no ordinary sublayers from layer index 1.
+    data[12] &= !0x40; // Only PTL 0 (OLSs 0 and 2) excludes multiple layers.
+    let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(data.into())).unwrap();
+    let ols = assembler::TimingOls::explicit(&video);
+    let mut reference = VvcNaluHeader::new(VvcNaluType::GdrNut);
+    reference.nuh_layer_id = video.layer_id(1).unwrap();
+    let mut output = VvcNaluHeader::new(VvcNaluType::GdrNut);
+    output.nuh_layer_id = video.layer_id(2).unwrap();
+    let layers = bit(reference.nuh_layer_id) | bit(output.nuh_layer_id);
+    let mut history = SourceProfiles::default();
+    history.start_cvs(layers, &ols);
+    history
+        .check_picture(&ols, reference, false, false)
+        .unwrap();
+    history.check_picture(&ols, output, false, false).unwrap();
+    // The output PU need not occur again in this AU. A GDR with
+    // recovery_poc_cnt = 0 now proves a second layer within this CVS.
+    assert!(history.check_picture(&ols, reference, true, false).is_err());
+    history.start_cvs(layers, &ols);
+    history.check_picture(&ols, reference, true, false).unwrap();
 }

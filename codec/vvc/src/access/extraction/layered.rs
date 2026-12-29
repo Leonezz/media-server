@@ -67,7 +67,7 @@ impl VvcOlsSelection {
         au: VvcPhysicalAccessUnit<T>,
     ) -> VvcCodecResult<Vec<(VvcNalUnit, VvcExtractionSource<T>)>> {
         match self {
-            Self::Independent(plan) => plan.extract_au(au.into_units()),
+            Self::Independent(plan) => plan.extract(au.into_units(), None),
             Self::Layered(plan) => plan.extract_au(au),
         }
     }

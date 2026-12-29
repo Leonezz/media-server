@@ -25,6 +25,7 @@ use std::{collections::HashMap, sync::Arc};
 struct Ols {
     layers: u64,
     outputs: u64,
+    multilayer_enabled: bool,
     level: Option<u8>,
     ordinary: [u64; MAX_TEMPORAL_ID as usize + 1],
     class: u16,
@@ -76,10 +77,12 @@ impl TimingOls {
                         }
                     }
                 }
+                let profile = video.profile_for_ols(index);
                 Ols {
                     layers,
                     outputs,
-                    level: video.profile_for_ols(index).map(|p| p.general_level_idc),
+                    multilayer_enabled: profile.is_none_or(|p| p.ptl_multilayer_enabled_flag),
+                    level: profile.map(|p| p.general_level_idc),
                     ordinary,
                     class,
                     hrd_index: ols.vps_ols_timing_hrd_idx,
@@ -109,24 +112,26 @@ impl TimingOls {
             .map(|o| o.layers)
     }
 
-    /// Is this PU retained by at least one OLS at its maximum Htid?
-    /// A reference layer can be present with zero ordinary sublayers.
-    pub(in crate::access) fn includes_picture(
+    /// OLSs retaining this PU at their maximum Htid and each applicable
+    /// ptl_multilayer_enabled_flag. A layer may have zero ordinary sublayers.
+    pub(in crate::access) fn picture_profiles(
         &self,
         layer: crate::VvcLayerId,
         tid: u8,
         immediate: bool,
-    ) -> bool {
+    ) -> impl Iterator<Item = (usize, bool)> {
         let mask = crate::access::layers::bit(layer);
-        self.entries.as_ref().is_none_or(|entries| {
-            entries.iter().any(|ols| {
-                let kept = if immediate {
-                    ols.layers
-                } else {
-                    ols.ordinary[usize::from(tid)]
-                };
-                kept & mask != 0
-            })
+        (0..self.count()).filter_map(move |i| {
+            let Some(entries) = &self.entries else {
+                return Some((0, false));
+            };
+            let ols = &entries[i];
+            let kept = if immediate {
+                ols.layers
+            } else {
+                ols.ordinary[usize::from(tid)]
+            };
+            (kept & mask != 0).then_some((i, ols.multilayer_enabled))
         })
     }
 
