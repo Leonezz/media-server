@@ -5,7 +5,7 @@
 use std::{ops::Range, sync::Arc};
 
 use super::{
-    ChannelEvidence, Overlap, WindowSequence, WindowShape, low_overlap_ramp, switched_ramp,
+    ChannelEvidence, Context, Overlap, WindowSequence, WindowShape, low_overlap_ramp, switched_ramp,
 };
 use crate::decode::{CouplingEvidence, PayloadBlock};
 
@@ -50,7 +50,10 @@ impl Overlap {
         analyze: bool,
     ) {
         let n = ch.spectrum.len();
-        let prior = previous.and_then(|p| p.origins.as_ref());
+        let prior = previous.and_then(|p| match &p.context {
+            Context::Traced(origins) => Some(origins),
+            _ => None,
+        });
         let step = usize::from(block.index == 0);
         let offset = block.bit_offset;
         let inputs = ch.core_inputs(coupling);
@@ -90,7 +93,7 @@ impl Overlap {
                     }),
             );
         }
-        self.origins = Some(History {
+        self.context = Context::Traced(History {
             shape_bit: ch.window_bits.as_ref().map(|r| offset + r.end - 1),
             tails,
         });

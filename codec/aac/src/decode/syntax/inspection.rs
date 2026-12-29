@@ -2,6 +2,7 @@
 //! without overlap, synthesis filters or a spatial renderer.
 use super::{AacCoreConfig, DecodeError, RawDataBlock, RawDataBlockUnit, sbr, spatial};
 use crate::{
+    mpeg4_configuration::AacVersion,
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     raw_data_block::AacCoreConfigError,
 };
@@ -13,6 +14,7 @@ use wire_codec::{ByteCursor, ByteReader, InspectReport, StructSchema, WireInspec
 #[derive(Clone, Copy)]
 pub(in crate::decode) struct BlockConfig<'a> {
     pub(super) core: AacCoreConfig,
+    pub(super) version: AacVersion,
     pub(super) spatial: Option<&'a spatial::History>,
 }
 
@@ -20,6 +22,17 @@ impl From<AacCoreConfig> for BlockConfig<'_> {
     fn from(core: AacCoreConfig) -> Self {
         Self {
             core,
+            version: AacVersion::Mpeg4,
+            spatial: None,
+        }
+    }
+}
+
+impl BlockConfig<'_> {
+    pub(in crate::decode) fn adts(core: AacCoreConfig, version: AacVersion) -> Self {
+        Self {
+            core,
+            version,
             spatial: None,
         }
     }
@@ -97,8 +110,8 @@ impl WireInspectWith<&RawInspector> for RawDataBlock {
         Self::parse(
             c,
             BlockConfig {
-                core: reader.core,
                 spatial: reader.spatial.as_ref(),
+                ..reader.core.into()
             },
             sbr::History::Parsed(&reader.previous, reader.startup),
             None,

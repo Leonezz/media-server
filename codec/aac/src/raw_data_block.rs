@@ -110,10 +110,6 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
     type Error = AacCoreConfigError;
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
-        // The gain controls can be inspected without an SSR filterbank.
-        if asc.audio_object_type == AudioObjectType::AACSSR {
-            return Err(AacCoreConfigError::Profile);
-        }
         let core = Self::grammar(asc)?;
         if let Some(spatial) = core.spatial() {
             spatial.check_render(core)?;
@@ -201,8 +197,7 @@ impl AacCoreConfig {
     }
 
     /// SSR uses four PQF subbands and a separate gain control syntax.
-    #[cfg(feature = "decode")]
-    pub(crate) const fn is_ssr(self) -> bool {
+    pub const fn is_ssr(self) -> bool {
         matches!(self.profile, CoreProfile::Ssr)
     }
 
@@ -366,11 +361,11 @@ impl AacCoreConfig {
         matches!(self.profile, CoreProfile::Eld { sbr: Some(_), .. })
     }
 
-    /// Both prediction tools need a continuous synthesis history. Reading
-    /// their raw controls alone does not depend on earlier blocks.
+    /// Prediction and the SSR filterbank can retain history for an
+    /// intermittent coupling channel across many intervening blocks.
     #[cfg(feature = "decode")]
     pub fn needs_ordered_replay(&self) -> bool {
-        self.is_main() || self.is_ltp() || self.needs_ordered_syntax()
+        self.is_main() || self.is_ltp() || self.is_ssr() || self.needs_ordered_syntax()
     }
 
     /// LD-SBR can replace an ASC grid in-band. In multi-element HE-AAC,

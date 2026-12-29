@@ -27,7 +27,7 @@ impl SsrLevel {
 pub struct SsrLocation(u8);
 
 impl SsrLocation {
-    const STEP: usize = 8;
+    pub(in crate::decode) const STEP: usize = 8;
 
     pub const fn code(self) -> u8 {
         self.0

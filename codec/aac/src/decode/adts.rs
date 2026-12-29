@@ -11,7 +11,7 @@ use wire_codec::{
 
 use super::{
     DecodeError, DecodedFrame, Decoder, PayloadBlock, RawDataBlock, SynthesisMode,
-    checksum::Checksum, sbr,
+    checksum::Checksum, sbr, syntax::BlockConfig,
 };
 use crate::{adts::AdtsFrame, errors::AACCodecError};
 
@@ -49,7 +49,12 @@ impl AccessUnit {
         crc: Option<&mut Checksum>,
     ) -> Result<(), DecodeError> {
         let raw = c.sub_bytes(AdtsFrame::F.raw_data_block, len, |c| {
-            RawDataBlock::parse(c, decoder.config.into(), self.history(decoder), crc)
+            RawDataBlock::parse(
+                c,
+                BlockConfig::adts(decoder.config, self.frame.header.version()),
+                self.history(decoder),
+                crc,
+            )
         })?;
         self.blocks.push((offset..offset + len, raw));
         Ok(())
@@ -120,7 +125,7 @@ impl WireInspectWith<&Decoder> for AccessUnit {
                         c.scope(f.raw_data_block, |c| {
                             RawDataBlock::parse_adts_prefix(
                                 c,
-                                decoder.config,
+                                BlockConfig::adts(decoder.config, header.version()),
                                 unit.history(decoder),
                             )
                         })

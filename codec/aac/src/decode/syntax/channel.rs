@@ -13,11 +13,16 @@ use std::ops::Range;
 
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
-use super::{DecodeError, Element, Input, Kind};
+use super::{AacVersion, DecodeError, Element, Input, Kind};
 use crate::decode::{
     BandEvidence, ChannelEvidence, StereoBand, WindowSequence, WindowShape, bands::Bands, huffman,
 };
 use crate::raw_data_block::{LowDelayProfile, MsMask};
+
+const RESERVED_HCB: u8 = 12;
+const NOISE_HCB: u8 = 13;
+const INTENSITY_HCB2: u8 = 14;
+const INTENSITY_HCB: u8 = 15;
 
 #[derive(Clone, Copy, wire_codec::InspectLabel)]
 #[inspect(table = "aac.window_shape", spec = media_standards::ISO_14496_3_2019, clause = "4.5.2")]
@@ -141,7 +146,7 @@ struct LowDelayWindow {
     sect_cb,
     clause = "4.6.3",
     constraint = "4.6.3",
-    note = "0=ZERO, 1..=11=spectral books, 12=reserved, 13=NOISE (PNS), 14..=15=INTENSITY (right common-window CPE only).",
+    note = "0=ZERO, 1..=11=spectral books, 12=reserved, 13=NOISE (reserved in MPEG-2), 14..=15=INTENSITY (right common-window CPE only).",
     doc = "4-bit Huffman codebook or pseudo-codebook selector for this section."
 )]
 #[wire_scope(
@@ -475,7 +480,10 @@ impl WindowInfo {
                 while start < self.max_sfb {
                     b.scope_indexed(f.section, section, |b| {
                         let cb = input.read(b, f.sect_cb, 4)?;
-                        if cb == 12 || (cb >= 14 && !allow_intensity) {
+                        if cb == RESERVED_HCB
+                            || (cb == NOISE_HCB && input.version == AacVersion::Mpeg2)
+                            || (cb >= INTENSITY_HCB2 && !allow_intensity)
+                        {
                             return Err(input.invalid(b, f.sect_cb, input.pos - 4, cb));
                         }
                         let mut end = start;
@@ -560,7 +568,7 @@ impl WindowInfo {
                                 energy: 0.,
                                 ms_used: self.ms_used(index),
                                 stereo: StereoBand::Independent,
-                                noise: scale.cb == 13,
+                                noise: scale.cb == NOISE_HCB,
                                 bits: start..input.pos,
                                 scale_bits: scale.bits.clone(),
                             });
@@ -604,7 +612,7 @@ fn scalefactors(
                 }
                 b.scope_indexed(f.sfb, band as u32, |b| {
                     let (field, value) = match scale.cb {
-                        13 => {
+                        NOISE_HCB => {
                             noise += if absolute {
                                 absolute = false;
                                 input.bits(b, f.dpcm_noise_nrg, 9)? as i16 - 256
@@ -613,7 +621,7 @@ fn scalefactors(
                             };
                             (f.noise_nrg, noise)
                         }
-                        14 | 15 => {
+                        INTENSITY_HCB2 | INTENSITY_HCB => {
                             intensity += huffman::delta(b, input, f.hcod_is_position)?;
                             (f.is_position, intensity)
                         }

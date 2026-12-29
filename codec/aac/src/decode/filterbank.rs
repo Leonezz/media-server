@@ -3,12 +3,13 @@
 
 mod eld;
 pub(super) mod origins;
+mod ssr;
 
 use std::{f64::consts::PI, sync::OnceLock};
 
 use num::complex::Complex64;
 
-use super::{ChannelEvidence, WindowSequence, WindowShape};
+use super::{ChannelEvidence, DecodeError, Origin, SynthesisMode, WindowSequence, WindowShape};
 
 const PCM_SCALE: f64 = 32768.0;
 
@@ -16,7 +17,15 @@ pub(super) struct Overlap {
     pub tag: Option<u8>,
     pub samples: Vec<f32>,
     shape: WindowShape,
-    origins: Option<origins::History>,
+    context: Context,
+}
+
+// Window provenance is only available for direct full-band synthesis.
+// The SSR filter instead carries the last gain fragment per subband.
+enum Context {
+    Plain,
+    Traced(origins::History),
+    Ssr(ssr::History),
 }
 
 // Both the synthesis kernel and its support intervals use the same
@@ -46,6 +55,8 @@ impl Transform {
         static SHORT_120: OnceLock<Transform> = OnceLock::new();
         static LD_512: OnceLock<Transform> = OnceLock::new();
         static LD_480: OnceLock<Transform> = OnceLock::new();
+        static SSR_LONG: OnceLock<Transform> = OnceLock::new();
+        static SSR_SHORT: OnceLock<Transform> = OnceLock::new();
         let plan = match n {
             1024 => &LONG,
             128 => &SHORT,
@@ -53,6 +64,8 @@ impl Transform {
             120 => &SHORT_120,
             512 => &LD_512,
             480 => &LD_480,
+            ssr::LONG => &SSR_LONG,
+            ssr::SHORT => &SSR_SHORT,
             _ => unreachable!("validated transform size"),
         };
         plan.get_or_init(|| Self::new(n))
@@ -104,6 +117,22 @@ impl Transform {
             WindowShape::Sine => &self.sine,
             WindowShape::KaiserBessel | WindowShape::LowOverlap => &self.alternate,
             WindowShape::Eld => unreachable!("ELD uses the asymmetric filterbank"),
+        }
+    }
+
+    fn window_short(
+        &self,
+        raw: &[f32],
+        left: WindowShape,
+        right: WindowShape,
+        mut emit: impl FnMut(usize, f32),
+    ) {
+        let left = self.window(left);
+        let right = self.window(right);
+        let n = left.len();
+        for j in 0..n {
+            emit(j, raw[j] * left[j]);
+            emit(n + j, raw[n + j] * right[n - 1 - j]);
         }
     }
 
@@ -226,40 +255,64 @@ fn bessel_i0(x: f64) -> f64 {
     total
 }
 
-pub(super) fn synthesize(
-    ch: &mut ChannelEvidence,
-    previous: Option<&Overlap>,
-    initial: Option<WindowShape>,
-    evidence: bool,
-) -> Overlap {
-    let n = ch.spectrum.len();
-    let (imdct, mut windowed) = if ch.window_shape == WindowShape::Eld {
-        eld::synthesize(&ch.spectrum, evidence)
-    } else {
-        symmetric(ch, previous, initial)
-    };
-    if evidence {
-        ch.imdct = imdct;
-        ch.overlap = previous.map_or_else(|| vec![0.; n], |s| s.samples[..n].to_vec());
-    }
-    let mut samples = if evidence {
-        windowed[n..].to_vec()
-    } else {
-        windowed.split_off(n)
-    };
-    // ELD has more than one future period. Carry the prior contributions
-    // forward without altering either the current evidence or the old state.
-    if let Some(previous) = previous {
-        for (next, older) in samples.iter_mut().zip(&previous.samples[n..]) {
-            *next += older;
+#[derive(Clone, Copy)]
+pub(super) enum Bank {
+    Regular,
+    Ssr(Origin),
+}
+
+impl Bank {
+    pub(super) fn synthesize(
+        self,
+        ch: &mut ChannelEvidence,
+        previous: Option<&Overlap>,
+        initial: Option<WindowShape>,
+        mode: SynthesisMode,
+    ) -> Result<Overlap, DecodeError> {
+        let n = ch.spectrum.len();
+        let evidence = mode == SynthesisMode::Analyze;
+        let (imdct, mut windowed, context) = match self {
+            Self::Regular => {
+                let (raw, out) = if ch.window_shape == WindowShape::Eld {
+                    eld::synthesize(&ch.spectrum, evidence)
+                } else {
+                    symmetric(ch, previous, initial)
+                };
+                (raw, out, Context::Plain)
+            }
+            Self::Ssr(origin) => {
+                let (raw, out, history) = ssr::synthesize(ch, previous, initial, origin, mode)?;
+                (raw, out, Context::Ssr(history))
+            }
+        };
+        if evidence {
+            ch.imdct = imdct;
+            ch.overlap = previous.map_or_else(|| vec![0.; n], |s| s.samples[..n].to_vec());
         }
-    }
-    ch.windowed = windowed;
-    Overlap {
-        tag: ch.tag,
-        samples,
-        shape: ch.window_shape,
-        origins: None,
+        let mut samples = if evidence {
+            windowed[n..].to_vec()
+        } else {
+            windowed.split_off(n)
+        };
+        // ELD and SSR extend beyond the next block. Keep the prior
+        // contributions out of this block's evidence.
+        if let Some(previous) = previous {
+            for (next, older) in samples.iter_mut().zip(&previous.samples[n..]) {
+                *next += older;
+            }
+        }
+        if matches!(self, Self::Ssr(_)) && samples.iter().any(|v| !v.is_finite()) {
+            return Err(DecodeError::NonFinite {
+                channel: ch.channel,
+            });
+        }
+        ch.windowed = windowed;
+        Ok(Overlap {
+            tag: ch.tag,
+            samples,
+            shape: ch.window_shape,
+            context,
+        })
     }
 }
 
@@ -297,16 +350,12 @@ fn symmetric(
         {
             short_plan.inverse(spectrum, raw, &mut scratch);
             let start = inset + i * short;
-            let left = short_plan.window(if i == 0 {
+            let left = if i == 0 {
                 previous_shape
             } else {
                 ch.window_shape
-            });
-            let right = short_plan.window(ch.window_shape);
-            for j in 0..short {
-                windowed[start + j] += raw[j] * left[j];
-                windowed[start + short + j] += raw[short + j] * right[short - 1 - j];
-            }
+            };
+            short_plan.window_short(raw, left, ch.window_shape, |j, v| windowed[start + j] += v);
         }
     } else {
         let plan = Transform::for_size(n);
@@ -322,7 +371,7 @@ fn window_long(
     out: &mut [f32],
     signal: impl Fn(usize) -> f32,
 ) {
-    let n = ch.spectrum.len();
+    let n = out.len() / 2;
     let ramp = switched_ramp(n);
     let short = ramp.len();
     let inset = ramp.start;

@@ -6,7 +6,7 @@ mod coupling;
 mod extensions;
 mod inspection;
 
-use inspection::BlockConfig;
+pub(super) use inspection::BlockConfig;
 pub use inspection::RawInspector;
 
 pub use channel::{
@@ -25,6 +25,7 @@ use wire_codec::{
 use super::{ChannelEvidence, DecodeError, Decoder, checksum::Checksum, sbr};
 use crate::{
     errors::AACCodecError,
+    mpeg4_configuration::AacVersion,
     mpeg4_configuration::program_config_element::ProgramConfigElement,
     raw_data_block::{
         AacCoreConfig, AacCoreConfigError, ElementKind as Kind, LowDelayProfile, RawDataBlockUnit,
@@ -38,6 +39,7 @@ pub(super) struct Input<'a> {
     pub(super) pos: usize,
     pub(super) limit: usize,
     pub(super) config: AacCoreConfig,
+    version: AacVersion,
     pub(super) history: sbr::History<'a>,
     pub(super) data: &'a [u8],
 }
@@ -272,8 +274,8 @@ impl WireInspectWith<&Decoder> for RawDataBlock {
         Self::parse(
             c,
             BlockConfig {
-                core: decoder.config,
                 spatial: decoder.spatial.as_ref().map(|state| &state.history),
+                ..decoder.config.into()
             },
             sbr::History::Rendered(&decoder.sbr, decoder.sbr_startup),
             None,
@@ -316,7 +318,7 @@ impl RawDataBlock {
     /// integral number of bytes ending at ID_END and its alignment.
     pub(super) fn parse_adts_prefix(
         c: &mut impl ByteCursor,
-        config: AacCoreConfig,
+        frame: BlockConfig<'_>,
         history: sbr::History<'_>,
     ) -> Result<Self, DecodeError> {
         // aac_frame_length is a 13-bit count, including the ADTS header.
@@ -325,7 +327,7 @@ impl RawDataBlock {
         let mut probe = vec![0u8; bytes + 4];
         c.peek_up_to(&mut probe[..bytes]);
         c.msb_prefix::<MAX, _, _, _, _>(RawDataBlockUnit::F.elements, |b| {
-            Self::parse_bits(b, config.into(), history, &probe, false, None)
+            Self::parse_bits(b, frame, history, &probe, false, None)
         })
     }
 
@@ -343,6 +345,7 @@ impl RawDataBlock {
             pos: 0,
             limit: usize::MAX,
             config,
+            version: frame.version,
             history,
             data: probe,
         };
@@ -403,6 +406,9 @@ impl RawDataBlock {
                         extensions::fill(b, &mut input, last, &mut block)
                     })?,
                     Kind::Coupling => {
+                        if config.is_ssr() && frame.version == AacVersion::Mpeg2 {
+                            return Err(input.invalid(b, f.id_syn_ele, start, kind as u8));
+                        }
                         let cce = b.scope(f.coupling_channel_element, |b| {
                             coupling::read(b, &mut input, start, &block.coupling)
                         })?;
@@ -410,16 +416,15 @@ impl RawDataBlock {
                     }
                     Kind::ProgramConfig => {
                         if index != 0 {
-                            return Err(input.invalid(b, f.id_syn_ele, start, 5));
+                            return Err(input.invalid(b, f.id_syn_ele, start, kind as u8));
                         }
                         b.scope(f.program_config_element, |b| {
-                            let pce =
-                                ProgramConfigElement::decode_bits_cursor(b).map_err(|error| {
-                                    match error {
-                                        AACCodecError::Wire(e) => DecodeError::Wire(e),
-                                        other => DecodeError::Program(other),
-                                    }
-                                })?;
+                            let pce = ProgramConfigElement::decode_for(b, frame.version).map_err(
+                                |error| match error {
+                                    AACCodecError::Wire(e) => DecodeError::Wire(e),
+                                    other => DecodeError::Program(other),
+                                },
+                            )?;
                             config.validate_program(&pce).map_err(|error| {
                                 let pce = &ProgramConfigElement::F;
                                 let field = match error {

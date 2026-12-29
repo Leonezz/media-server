@@ -1,6 +1,8 @@
 //! Table 4.12. Independent wire vectors for the four SSR window sequences.
 use super::*;
 
+mod synthesis;
+
 // One long sine window, two adjustments in band 1 and one nonzero
 // spectral tuple. The second location immediately precedes its codeword.
 const LONG: &[u8] = &[0x01, 0x68, 0x00, 0x84, 0x22, 0xa0, 0x07, 0xfe, 0x1c];

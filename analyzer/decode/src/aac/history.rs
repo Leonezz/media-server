@@ -80,8 +80,8 @@ fn replay_depth(
         if matches!(probe, Syntax(_)) && is_adts(access.session, prior.frame) {
             break;
         }
-        // Main and LTP prediction, spatial deltas, ELD grid changes and staggered
-        // headers need a forward pass. A trial can find only part of a set.
+        // Prediction, intermittent SSR channels, spatial deltas, ELD grid
+        // changes and staggered headers need a forward pass.
         if ordered || distance < warmup {
             depth = distance;
             continue;

@@ -416,7 +416,7 @@ mod tests {
                 false,
             ), // LD-MPS with arbitrary downmix gain
             (&[0x09, 0x90], true),                         // AAC Main
-            (&[0x19, 0x90], false),                        // AAC SSR
+            (&[0x19, 0x90], true),                         // AAC SSR
             (&[0x21, 0x90], true),                         // AAC LTP
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();
@@ -1470,6 +1470,81 @@ mod tests {
             );
             assert!(region.sources.iter().all(|source| !source.bits.is_empty()));
         }
+    }
+
+    #[test]
+    fn ssr_replays_gain_and_filter_state_without_claiming_exact_sample_origins() {
+        use codec_aac::decode::DecodeError as AacError;
+
+        // Excite all four PQF bands. The first block has three controlled
+        // bands. The second drops the gain control and changes window shape.
+        let gain = &[
+            0x01, 0x68, 0x16, 0x04, 0x21, 0x91, 0x08, 0x20, 0x42, 0x07, 0x10, 0x81, 0xd9, 0x81,
+            0x82, 0x5f, 0x2e, 0xa2, 0xa8, 0x80, 0x41, 0x00, 0x10, 0x01, 0xc0,
+        ][..];
+        let plain = &[
+            0x01, 0x68, 0x36, 0x04, 0x21, 0x91, 0x08, 0x20, 0x42, 0x07, 0x10, 0x80, 0x80, 0x41,
+            0x00, 0x10, 0x01, 0xc0,
+        ][..];
+        let s = configured_flv(
+            &[0x19, 0x88],
+            [gain, plain, gain, &gain[..6], gain, plain, gain],
+        );
+        let mut warm = AacDecoder::default();
+        for id in [1, 2] {
+            warm.decode_request(&s, FrameId(id), AudioPurpose::Pcm, &mut || false)
+                .unwrap();
+        }
+        let block = warm.decode_audio(&s, FrameId(3)).unwrap();
+        assert_eq!(decode(&s, FrameId(3)).samples, block.samples);
+        assert_eq!(block.sample_rate, 48_000);
+        assert_eq!(block.samples.len(), 1024);
+        let analysis = block.analysis();
+        let probe = analysis.probe.as_ref().unwrap();
+        assert!(probe.fields.contains(&("Object type", "AAC SSR".into())));
+        let ch = probe
+            .regions
+            .iter()
+            .find(|r| r.fields.contains(&("SSR controlled bands", "3".into())))
+            .unwrap();
+        assert!(ch.fields.contains(&("SSR gain changes", "5".into())));
+        let series = |name: &str| &ch.series.iter().find(|s| s.label == name).unwrap().values;
+        assert_eq!(series("SSR inverse MDCT").len(), 2048);
+        let response = series("SSR IPQF contribution");
+        let prior = series("Prior overlap");
+        assert_eq!(response.len(), 2140);
+        assert_eq!(prior.len(), 1024);
+        for (i, &sample) in block.samples.iter().enumerate() {
+            assert_eq!(sample, response[i] + prior[i]);
+        }
+        let page = analysis.region_page(Some(0), Some(0), 0, 4);
+        assert!(page.partial && page.window.is_none());
+
+        for id in [5, 6] {
+            let error = AacDecoder::default()
+                .decode_audio(&s, FrameId(id))
+                .unwrap_err();
+            assert!(matches!(
+                yams_diagnostics::find_source::<AacError>(&error),
+                Some(AacError::MissingOverlap)
+            ));
+        }
+        assert_eq!(decode(&s, FrameId(7)).samples, block.samples);
+        let header = &[0xff, 0xf1, 0x8c, 0x40, 4, 0x1f, 0xfc][..];
+        let other = &[0xff, 0xf1, 0x8c, 0x40, 3, 0x3f, 0xfc][..];
+        let bytes = Bytes::from([header, gain, other, plain, header, gain].concat());
+        let adts = analyzer_inputs::Inputs::from_bytes("ssr.aac", bytes, None).unwrap();
+        assert_eq!(decode(&adts, FrameId(2)).samples, block.samples);
+        let path = "adjustments[0].alevcode";
+        let field = audio::expanded_unit(&s, FrameId(5));
+        let shifted = audio::expanded_unit(&adts, FrameId(2));
+        let raw_level = field.tree.find_by_path(path).unwrap();
+        let adts_level = shifted.tree.find_by_path(path).unwrap();
+        assert_eq!(adts_level.value, raw_level.value);
+        assert_eq!(
+            adts_level.span.start.to_wire_bits(),
+            56 + raw_level.span.start.to_wire_bits()
+        );
     }
 
     #[test]
@@ -3241,7 +3316,7 @@ mod tests {
             let mut bytes = DEMO_AAC_ADTS.to_vec();
             match mode {
                 0 => bytes.truncate(12),                  // truncated packet
-                1 => bytes[2] = (bytes[2] & 0x3f) | 0x80, // AAC SSR
+                1 => bytes[3] = (bytes[3] & 0x3f) | 0x40, // mono header on a stereo pair
                 2 => bytes[6] |= 1,                       // multiple raw data blocks
                 _ => bytes[7] = 0xe0,                     // raw_data_block with no channels
             }
@@ -3270,7 +3345,7 @@ mod tests {
         let mut changed = bytes.to_vec();
         // Place an incompatible config immediately before the second audio tag.
         let mut header = bytes[config.byte_range.start..config.byte_range.end + 4].to_vec();
-        header[config.payload_range.start - config.byte_range.start] = 0x19; // AAC SSR
+        header[config.payload_range.start - config.byte_range.start + 1] = 0x88; // mono ASC on a stereo pair
         changed.splice(next.byte_range.start..next.byte_range.start, header);
         let updated =
             analyzer_inputs::Inputs::from_bytes("updated.flv", changed.into(), None).unwrap();

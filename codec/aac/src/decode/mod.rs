@@ -263,9 +263,10 @@ pub struct ChannelEvidence {
     pub quantized: Vec<i16>,
     /// Input to the inverse transform, after stereo, PNS and TNS.
     pub spectrum: Vec<f32>,
-    /// Unwindowed time samples, concatenating the eight short blocks if used.
+    /// Unwindowed transform samples in window order. SSR groups these by
+    /// PQF band first, then by window within the band.
     pub imdct: Vec<f32>,
-    /// Windowed contribution, including short overlaps or the ELD synthesis tail.
+    /// Full-rate contribution including short overlaps, ELD or SSR filter tails.
     pub windowed: Vec<f32>,
     /// Sum of prior window tails added to the first N current samples.
     pub overlap: Vec<f32>,
@@ -289,6 +290,7 @@ pub struct CoreInputs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputProfile {
     Main,
+    Ssr,
     Ltp,
     Lc,
     Ld,
@@ -316,6 +318,14 @@ pub struct DecodedFrame {
     pub tree: Option<SyntaxTree>,
 }
 
+/// A newly encountered element can start with zeros only at a known
+/// stream boundary. An optional CCE may first appear long after a loss.
+#[derive(Clone, Copy)]
+enum Origin {
+    StreamStart,
+    AfterLoss,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SynthesisMode {
     Preroll,
@@ -334,6 +344,7 @@ struct PayloadBlock {
 
 pub struct Decoder {
     config: AacCoreConfig,
+    origin: Origin,
     history: Vec<Overlap>,
     coupling_history: Vec<Arc<prediction::CouplingTail>>,
     predictors: prediction::History,
@@ -353,9 +364,10 @@ impl Decoder {
     pub fn new(config: AacCoreConfig) -> Self {
         Self {
             config,
+            origin: Origin::StreamStart,
             history: Vec::new(),
             coupling_history: Vec::new(),
-            predictors: prediction::History::new(config, prediction::Origin::StreamStart),
+            predictors: prediction::History::new(config, Origin::StreamStart),
             sbr: Vec::new(),
             spatial: None,
             sbr_startup: SbrStartup::UseCore,
@@ -381,16 +393,17 @@ impl Decoder {
     }
 
     pub fn reset(&mut self) {
-        self.restart(prediction::Origin::StreamStart);
+        self.restart(Origin::StreamStart);
     }
 
     /// Break the run at a lost block or an exhausted seek budget. Prior
     /// registers and time samples are unknown until rebuilt by preroll.
     pub fn reset_after_loss(&mut self) {
-        self.restart(prediction::Origin::AfterLoss);
+        self.restart(Origin::AfterLoss);
     }
 
-    fn restart(&mut self, origin: prediction::Origin) {
+    fn restart(&mut self, origin: Origin) {
+        self.origin = origin;
         self.history.clear();
         self.coupling_history.clear();
         self.predictors = prediction::History::new(self.config, origin);
@@ -463,6 +476,7 @@ impl Decoder {
         // replay run. Only extension headers can use the fast path.
         if self.config.is_main()
             || self.config.is_ltp()
+            || self.config.is_ssr()
             || self.config.has_ld_mps()
             || !self.config.needs_ordered_replay()
             || distance <= Self::SBR_WARMUP
@@ -558,6 +572,11 @@ impl Decoder {
         let count = self.config.channels();
         let mut pcm = vec![0.; count * self.config.samples_per_frame()];
         let mut next = Vec::with_capacity(count);
+        let bank = if self.config.is_ssr() {
+            filterbank::Bank::Ssr(self.origin)
+        } else {
+            filterbank::Bank::Regular
+        };
         for (index, ch) in channels.iter_mut().enumerate() {
             let previous = self.history.get(index);
             if previous.is_some_and(|state| state.tag != ch.tag) {
@@ -566,7 +585,7 @@ impl Decoder {
                     channels: count,
                 });
             }
-            let state = filterbank::synthesize(ch, previous, self.initial_window_shape, evidence);
+            let state = bank.synthesize(ch, previous, self.initial_window_shape, mode)?;
             for (i, &head) in ch
                 .windowed
                 .iter()
@@ -592,17 +611,13 @@ impl Decoder {
                     .iter()
                     .map(|state| &state.overlap)
                     .find(|v| v.tag == cce.source.tag);
-                let state = filterbank::synthesize(
-                    &mut cce.source,
-                    previous,
-                    self.initial_window_shape,
-                    evidence,
-                );
+                let state =
+                    bank.synthesize(&mut cce.source, previous, self.initial_window_shape, mode)?;
                 cce.mix_samples(&mut pcm, count, previous)?;
                 coupling_history.push(Arc::new(prediction.coupling_tail(&cce.source, state)?));
             }
         }
-        if self.config.is_ltp() {
+        if self.config.is_ltp() || self.config.is_ssr() {
             // Optional CCEs resume at their next occurrence. A dormant
             // tag contributes no samples and consumes no new history.
             for prior in &self.coupling_history {
@@ -652,6 +667,7 @@ impl Decoder {
         }
         let mut state = Self {
             config: self.config,
+            origin: self.origin,
             track_windows: self.track_windows,
             history: next,
             coupling_history,
@@ -672,6 +688,8 @@ impl Decoder {
             }
         } else if state.config.is_main() {
             OutputProfile::Main
+        } else if state.config.is_ssr() {
+            OutputProfile::Ssr
         } else if state.config.is_ltp() {
             OutputProfile::Ltp
         } else if state.sbr.first().is_some_and(sbr::Channel::has_ps) {

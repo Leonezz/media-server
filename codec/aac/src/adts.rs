@@ -8,6 +8,7 @@ use wire_codec::{
 
 use crate::{
     errors::{AACCodecError, AACCodecResult},
+    mpeg4_configuration::AacVersion,
     mpeg4_configuration::audio_specific_config::{
         AudioSpecificConfig, indexed_channels,
         sampling_frequency_index::{
@@ -105,6 +106,12 @@ pub struct AdtsHeader {
     pub number_of_raw_data_blocks_in_frame: u8,
 }
 
+impl AacVersion {
+    fn from_adts_id(id: bool) -> Self {
+        if id { Self::Mpeg2 } else { Self::Mpeg4 }
+    }
+}
+
 impl AdtsHeader {
     pub const LEN: usize = 7;
 
@@ -113,20 +120,18 @@ impl AdtsHeader {
         matches!(bytes, [0xff, next, ..] if next & 0xf6 == 0xf0)
     }
 
-    // ISO/IEC 14496-3 Table 1.A.11. The last value is LTP only for
-    // MPEG-4. A reserved MPEG-2 profile cannot select that decoder.
-    fn checked_profile(id: bool, profile: u8) -> AACCodecResult<ObjectType> {
-        let object = ObjectType::try_from(profile)?;
-        if id && object == ObjectType::AACLTP {
-            return Err(AACCodecError::InvalidSyntax("reserved MPEG-2 AAC profile"));
-        }
-        Ok(object)
+    pub(crate) fn version(self) -> AacVersion {
+        AacVersion::from_adts_id(self.id)
+    }
+
+    fn checked_profile(self) -> AACCodecResult<ObjectType> {
+        ObjectType::from_profile(self.profile, self.version())
     }
 
     /// Decoder configuration with default GA flags. A program config element
     /// would require more than the two bytes derivable from the ADTS header.
     pub fn audio_specific_config(self) -> Option<[u8; 2]> {
-        self.indexed_config(Self::checked_profile(self.id, self.profile).ok()?)
+        self.indexed_config(self.checked_profile().ok()?)
     }
 
     fn indexed_config(self, profile: ObjectType) -> Option<[u8; 2]> {
@@ -149,7 +154,7 @@ impl AdtsHeader {
         self,
         raw_data_block: &[u8],
     ) -> AACCodecResult<Option<Vec<u8>>> {
-        let profile = Self::checked_profile(self.id, self.profile)?;
+        let profile = self.checked_profile()?;
         if self.channel_configuration != 0 {
             return Ok(self.indexed_config(profile).map(Vec::from));
         }
@@ -157,7 +162,7 @@ impl AdtsHeader {
         if b.u8_bits(RawDataBlockPrefix::F.id_syn_ele, 3)? != 5 {
             return Ok(None);
         }
-        let pce = ProgramConfigElement::decode_bits_cursor(&mut b)?;
+        let pce = ProgramConfigElement::decode_for(&mut b, self.version())?;
         if pce.object_type != profile
             || pce.sampling_frequency_index != self.sampling_frequency_index.index()
         {
@@ -212,7 +217,9 @@ impl AdtsHeader {
             Ok((
                 id,
                 b.bit(f.protection_absent)?,
-                u8::from(b.try_map_bits(f.profile, 2, |v| Self::checked_profile(id, v as u8))?),
+                u8::from(b.try_map_bits(f.profile, 2, |v| {
+                    ObjectType::from_profile(v as u8, AacVersion::from_adts_id(id))
+                })?),
                 b.try_map_bits(f.sampling_frequency_index, 4, |index| {
                     KnownFrequencyIndex::try_from(index as u8)
                 })?,
@@ -336,7 +343,7 @@ impl AdtsHeader {
 
     /// Encode this 7-byte header into a fixed array after range validation.
     pub fn to_bytes(self) -> AACCodecResult<[u8; Self::LEN]> {
-        Self::checked_profile(self.id, self.profile)?;
+        self.checked_profile()?;
         if self.channel_configuration > 7 {
             return Err(AACCodecError::InvalidSyntax(
                 "ADTS channel configuration exceeds 3-bit range",

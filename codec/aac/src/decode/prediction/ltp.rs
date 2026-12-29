@@ -15,18 +15,9 @@ pub(super) enum Signal {
     Known(Box<[f32]>),
 }
 
+#[derive(Default)]
 pub(in crate::decode) struct History {
-    origin: Origin,
     signals: Vec<Signal>,
-}
-
-impl History {
-    pub(super) fn new(origin: Origin) -> Self {
-        Self {
-            origin,
-            signals: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +86,7 @@ impl Reference<'_> {
 
 pub(in crate::decode) struct Update<'a> {
     previous: &'a History,
+    origin: Origin,
     outputs: &'a [Overlap],
     coupling: &'a [Arc<CouplingTail>],
     mode: SynthesisMode,
@@ -105,6 +97,7 @@ impl<'a> Update<'a> {
     pub(super) fn new(previous: &'a History, decoder: &'a Decoder, mode: SynthesisMode) -> Self {
         Self {
             previous,
+            origin: decoder.origin,
             outputs: &decoder.history,
             coupling: &decoder.coupling_history,
             mode,
@@ -131,7 +124,7 @@ impl<'a> Update<'a> {
         };
         match (signal, tail) {
             (Some(Signal::Known(past)), Some(tail)) => Reference::Known { past, tail },
-            (None, None) if matches!(self.previous.origin, Origin::StreamStart) => Reference::Start,
+            (None, None) if matches!(self.origin, Origin::StreamStart) => Reference::Start,
             _ => Reference::Missing,
         }
     }
@@ -197,9 +190,6 @@ impl<'a> Update<'a> {
         for ch in channels {
             signals.push(self.signal(PredictionSource::Output(ch.channel), ch)?);
         }
-        Ok(History {
-            origin: self.previous.origin,
-            signals,
-        })
+        Ok(History { signals })
     }
 }
