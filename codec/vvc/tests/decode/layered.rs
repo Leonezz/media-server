@@ -4696,7 +4696,7 @@ fn both_native_lists_preserve_their_order_and_nonzero_colpic_slot() {
 }
 
 #[test]
-fn repeated_or_inactive_native_slots_cannot_reuse_a_previous_binding() {
+fn native_sbcol_keeps_repeated_and_inactive_strps_distinct() {
     // VTM produces the same pixels in both streams. L0[1] either
     // repeats active POC 1 or is inactive and names POC 0.
     let repeated = &[
@@ -4707,34 +4707,160 @@ fn repeated_or_inactive_native_slots_cannot_reuse_a_previous_binding() {
         0xd4, 0x26, 0xca, 0x99, 0x6f, 0x61, 0x24, 0x06, 0x66, 0x05, 0xdc, 0x81, 0xf6, 0x06, 0x54,
         0x07, 0x23, 0x78,
     ];
-    let good = without_suffix_sei(&gpm::multi_tmvp_chain(false));
+    for (col, header) in [(1, &repeated[..]), (0, &inactive[..])] {
+        let mut data = gpm::shared_tmvp_chain();
+        data.splice(1188..1205, header.iter().copied());
+        let aus = without_suffix_sei(&data);
+        let producer = aus[2].pictures().nth(2).unwrap();
+        let slice = &producer.slices()[0];
+        assert_eq!(
+            slice.collocated_reference(producer.picture_header()),
+            Some((0, col))
+        );
+        let mut order = VvcLayeredOutputOrder::default();
+        order.observe_au(&aus[0], &[0, 1, 2]).unwrap();
+        order.observe_au(&aus[1], &[3, 4, 5]).unwrap();
+        let batches = order.observe_au(&aus[2], &[6, 7, 8]).unwrap();
+        let refs = &batches[2].batch.references[0];
+        assert_eq!(
+            refs.collocated,
+            Some(VvcReferenceSource::Picture { id: 5, poc: 1 })
+        );
+        let second = refs.lists[0][1];
+        assert_eq!(second.active, col == 1);
+        assert_eq!(
+            second.source,
+            if col == 1 {
+                refs.lists[0][0].source
+            } else {
+                VvcReferenceSource::Picture { id: 2, poc: 0 }
+            }
+        );
+        check_resampled_outputs(&aus, gpm::SHARED_TMVP_HASHES, |i, _, top| {
+            if i == 2 {
+                assert_eq!(
+                    top.subblock_at(32, 32),
+                    Some([direct_vector(1)(24, -28), direct_vector(1)(-24, 28)])
+                );
+            } else if i == 3 {
+                assert_eq!(
+                    top.subblock_at(20, 24),
+                    Some([direct_vector(2)(12, -16), None])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn identical_motion_keeps_the_weight_of_the_actual_repeated_slot() {
+    // VTM 24.0. Same POC and vector. L0[1] repeats POC 1 without
+    // the explicit weights of L0[0], or is inactive and missing (POC 5).
+    let mut repeated = gpm::shared_tmvp_chain();
+    repeated.splice(
+        1188..1208,
+        [
+            0xd4, 0x26, 0xd4, 0xe9, 0xb7, 0x4c, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x90, 0x3e, 0xc0,
+            0xca, 0x80, 0xe4, 0x6f, 0xf5, 0x4d, 0x2f, 0x4e, 0xf5, 0x3f, 0x1a, 0xe4, 0xd3, 0x88,
+            0xa3, 0x2a, 0xad,
+        ],
+    );
+    let mut inactive = gpm::shared_tmvp_chain();
+    inactive.splice(
+        1188..1208,
+        [
+            0xd4, 0x26, 0xc5, 0x36, 0x52, 0xde, 0xc2, 0x48, 0x0c, 0xcc, 0x0b, 0xb9, 0x03, 0xec,
+            0x0c, 0xa8, 0x0e, 0x46, 0xf0, 0xf5, 0x4e, 0xd3, 0x73, 0xa5, 0x32, 0x3f, 0xad, 0x94,
+            0x79, 0x19, 0x05, 0xf0,
+        ],
+    );
+    for (data, slot, hash) in [
+        (
+            &repeated,
+            1,
+            "c6ae25d48a0c3c9f412784303e49daaf812e2b02ee70ba5cad71aad424d87a07",
+        ),
+        (
+            &inactive,
+            0,
+            "d7886000c47856f23ca75ca205d0ee69f411c55c4fb162c59255bac99611f032",
+        ),
+    ] {
+        let aus = without_suffix_sei(data);
+        check_resampled_outputs(&aus, [gpm::SHARED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 2 {
+                let l0 = Translation {
+                    ref_idx: slot,
+                    ..direct_vector(1)(48, -56).unwrap()
+                };
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([Some(l0), direct_vector(1)(-24, 28)])
+                );
+            } else if i == 3 {
+                assert_eq!(
+                    top.subblock_at(28, 28),
+                    Some([direct_vector(2)(45, -53), None])
+                );
+            }
+        });
+    }
+    // Change only strp_entry_sign_flag. The active POC 3 is missing.
+    inactive[1190] &= !0x40;
+    let bad = without_suffix_sei(&inactive);
+    let good = without_suffix_sei(&repeated);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for au in &good {
         decoder.decode(au).unwrap();
     }
-    for (col, header) in [(1, &repeated[..]), (0, &inactive[..])] {
-        let mut data = gpm::shared_tmvp_chain();
-        data.splice(1188..1205, header.iter().copied());
-        let bad = without_suffix_sei(&data);
-        let producer = bad[2].pictures().nth(2).unwrap();
+    for au in &bad[..2] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    assert!(matches!(
+        failure(decoder.decode(&bad[2]), None),
+        DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "missing active reference picture"
+        })
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&good[3]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &good {
+        decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
+fn the_last_active_slot_and_colpic_index_are_independent() {
+    for (last_col, hash, [x, y, dx, dy]) in gpm::FULL_TMVP_VTM {
+        let aus = without_suffix_sei(&gpm::full_tmvp_chain(last_col));
+        let producer = aus[2].pictures().nth(2).unwrap();
+        let slice = &producer.slices()[0];
+        assert_eq!(slice.active_counts(), [15, 15]);
         assert_eq!(
-            producer.slices()[0].collocated_reference(producer.picture_header()),
-            Some((0, col))
+            slice.collocated_reference(producer.picture_header()),
+            Some((0, if last_col { 14 } else { 0 }))
         );
-        for au in &bad[..3] {
-            decoder.decode_without_block_maps(au).unwrap();
-        }
-        assert!(matches!(
-            failure(decoder.decode(&bad[3]), Some(2)),
-            DecodeError::Unsupported("mixed inter-layer subblock merge")
-        ));
-        assert!(matches!(
-            failure(decoder.decode(&good[3]), None),
-            DecodeError::MissingReference
-        ));
-        for au in &good {
-            decoder.decode(au).unwrap();
-        }
+        check_resampled_outputs(&aus, [gpm::SHARED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 2 {
+                let last = |poc, x, y| {
+                    Some(Translation {
+                        ref_idx: 14,
+                        ..direct_vector(poc)(x, y).unwrap()
+                    })
+                };
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([last(1, -24, 28), last(0, x, y)])
+                );
+            } else if i == 3 {
+                assert_eq!(
+                    top.subblock_at(20, 24),
+                    Some([direct_vector(2)(dx, dy), None])
+                );
+            }
+        });
     }
 }
 

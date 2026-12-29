@@ -542,8 +542,7 @@ fn validate_temporal_field(
         return Err(DecodeError::InconsistentPicture);
     }
     if let Some(ColPicBindings::NativeStrps(pocs)) = refs
-        && (pocs.iter().flatten().flatten().any(|&poc| poc >= col_poc)
-            || !field.long_term_pocs().is_empty())
+        && (pocs.iter().flatten().any(|&poc| poc >= col_poc) || !field.long_term_pocs().is_empty())
     {
         return Err(DecodeError::InconsistentPicture);
     }
@@ -567,7 +566,7 @@ fn validate_temporal_field(
                 // The second list selection is the collocated block's own
                 // reference. Its slot was bound to an exact PU by the plan.
                 if let Some(ColPicBindings::NativeStrps(pocs)) = refs
-                    && pocs[list].get(index as usize).copied().flatten() != Some(poc)
+                    && pocs[list].get(index as usize) != Some(&poc)
                 {
                     return Err(DecodeError::MissingReference);
                 }
@@ -676,14 +675,14 @@ fn each_native_colpic_slot_must_match_its_own_short_term_poc() {
     let check = |f: &MotionField, pocs: &NativeStrps| {
         validate_temporal_field(f, 2, (4, 4), Some(ColPicBindings::NativeStrps(pocs)))
     };
-    let single = [[Some(0), None], [Some(1), None]];
-    let both = [[Some(0), Some(1)], [Some(1), Some(0)]];
+    let single: NativeStrps = [Box::new([0]), Box::new([1])];
+    let both: NativeStrps = [Box::new([0, 1]), Box::new([1, 0])];
     field.ref_pocs = vec![(0, 1)];
     check(&field, &single).unwrap();
     check(&field, &both).unwrap();
     for list in [0, 1] {
-        let mut future = both;
-        future[list][1] = Some(2);
+        let mut future = both.clone();
+        future[list][1] = 2;
         assert!(matches!(
             check(&field, &future),
             Err(DecodeError::InconsistentPicture)

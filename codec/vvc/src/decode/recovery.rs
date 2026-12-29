@@ -53,10 +53,9 @@ pub(super) struct Recovery {
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
-// The native ColPic path currently admits up to two active STRPs on
-// each list. Preserve their original positions without another DPB copy.
-const NATIVE_STRP_LIMIT: usize = 2;
-pub(super) type NativeStrps = [[Option<i32>; NATIVE_STRP_LIMIT]; 2];
+// §7.4.8, Eq. (139). The parsed active prefixes have at most 15
+// entries each. Retain only their POCs, in the original slot order.
+pub(super) type NativeStrps = [Box<[i32]>; 2];
 
 pub(super) struct Stored {
     pub(super) layer_id: VvcLayerId,
@@ -80,53 +79,63 @@ fn native_strps<T, R: Copy + Eq>(
         return None;
     };
     let slice = &au.slices()[0];
+    let prefix = |list: usize| {
+        let entries = &refs.lists[list];
+        let count = slice.active_counts()[list];
+        let selected = slice
+            .reference_lists(au.picture_header())
+            .get(list)?
+            .selected(au.config().sequence(), list)?;
+        // §8.3.2. Inactive STRPs may be absent from the DPB. They
+        // participate in marking but cannot supply a motion vector.
+        if count == 0
+            || entries.len() != selected.entries.len()
+            || entries
+                .iter()
+                .any(|r| !matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
+        {
+            return None;
+        }
+        super::active_bindings(entries, count).ok()
+    };
+    let active = [prefix(0)?, prefix(1)?];
     // §7.4.8. The producer's ColPic index is independent of each
     // block's ref_idx_lX. Check the selected slot with its source ID.
     let collocated = match slice.collocated_reference(au.picture_header()) {
         None => None,
-        Some((list, index)) => Some(refs.lists[list].get(index)?.source),
+        Some((list, index)) => Some(active[list].get(index)?.source),
     };
     if refs.collocated != collocated {
         return None;
     }
-    let mut pocs = NativeStrps::default();
-    for (list, count) in slice.active_counts().into_iter().enumerate() {
-        let entries = &refs.lists[list];
-        // Keep empty lists and inactive tails outside this path.
-        if count == 0 || entries.len() != usize::from(count) {
+    let slots = active.into_iter().flatten();
+    for (index, r) in slots.clone().enumerate() {
+        let VvcReferenceSource::Picture { id, poc } = r.source else {
+            return None;
+        };
+        if poc >= batch.poc
+            || r.target != VvcReferenceTarget::ShortTerm(poc)
+            || r.scale.is_none_or(|s| s.constraints_active)
+        {
             return None;
         }
-        let slots = pocs[list].get_mut(..entries.len())?;
-        for (index, r) in entries.iter().enumerate() {
-            let (VvcReferenceTarget::ShortTerm(past), VvcReferenceSource::Picture { id, poc }) =
-                (r.target, r.source)
-            else {
-                return None;
-            };
-            if !r.active
-                || past >= batch.poc
-                || past != poc
-                || r.scale.is_none_or(|s| s.constraints_active)
-            {
-                return None;
-            }
-            // §8.3.2 allows repetition. We only accept a shared source
-            // across lists, and only with an identical binding.
-            let aliases = |other: &VvcReferenceBinding<R>| {
-                other.target == r.target || other.source.id() == Some(id)
-            };
-            if entries[..index].iter().any(aliases)
-                || (list == 1
-                    && refs.lists[0]
-                        .iter()
-                        .any(|other| other != r && aliases(other)))
-            {
-                return None;
-            }
-            slots[index] = Some(past);
+        // §8.3.2, Note 2. Repeated slots within or across the
+        // lists must resolve to the same picture and geometry.
+        if slots
+            .clone()
+            .take(index)
+            .any(|other| other != r && (other.target == r.target || other.source.id() == Some(id)))
+        {
+            return None;
         }
     }
-    Some(pocs)
+    let pocs = |entries: &[VvcReferenceBinding<R>]| {
+        entries
+            .iter()
+            .map(|r| r.source.poc())
+            .collect::<Option<_>>()
+    };
+    Some([pocs(active[0])?, pocs(active[1])?])
 }
 
 // Keep this AU's borrowed PUs out of the current layer's DPB.

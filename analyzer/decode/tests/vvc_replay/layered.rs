@@ -1110,6 +1110,35 @@ fn native_temporal_replay_resolves_each_lists_second_slot_after_reordering() {
 }
 
 #[test]
+fn native_temporal_replay_keeps_the_last_active_slot_when_colpic_changes() {
+    for (last_col, hash, [x, y, dx, dy]) in gpm::FULL_TMVP_VTM {
+        let mut first = None;
+        replay_weighted_upper(
+            &gpm::full_tmvp_chain(last_col),
+            hash,
+            |i, _, previous, units| {
+                if i == 5 {
+                    first = previous;
+                } else if i == 8 {
+                    assert_eq!(
+                        units.at(32, 32).unwrap().motion,
+                        SpatialMotion::Translational([
+                            spatial_vector(previous.unwrap(), 1, 14, -24, 28),
+                            spatial_vector(first.unwrap(), 0, 14, x, y),
+                        ])
+                    );
+                } else if i == 11 {
+                    assert_eq!(
+                        units.subblock_at(20, 24).unwrap().vectors,
+                        [spatial_vector(previous.unwrap(), 2, 0, dx, dy), None]
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (
