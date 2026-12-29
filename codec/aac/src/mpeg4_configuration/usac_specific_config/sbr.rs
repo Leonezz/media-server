@@ -7,7 +7,7 @@ use wire_codec::{BitCursor, BitEncode, BitWrite, WireSchema};
 pub struct SbrConfig {
     /// Enable the harmonic transposer.
     pub harmonic_sbr: bool,
-    /// Inverse temporal envelope shaping.
+    /// Inter-subband-sample temporal envelope shaping.
     pub bs_inter_tes: bool,
     /// Predictive vector coding.
     pub bs_pvc: bool,

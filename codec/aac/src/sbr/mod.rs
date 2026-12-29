@@ -1,6 +1,14 @@
 //! MPEG-4 SBR syntax shared by the AAC decoder and the USAC frame reader.
 //! This module does not depend on either synthesis or a playback feature.
+mod books;
+mod coding;
 mod grid;
+
+pub(crate) use coding::{BandCoding, ScaleKind, scale_order};
+pub use coding::{
+    EnvelopeBalance, EnvelopeLevel, Harmonics, NoiseBalance, NoiseLevel,
+    ScaleFactors as SbrScaleFactors, Start as SbrStart,
+};
 
 pub use grid::{EnvelopeGrid, FrameClass};
 pub(crate) use grid::{GridFormat, USAC_SLOTS};
@@ -137,7 +145,7 @@ impl From<InverseFilterMode> for u8 {
 /// Inverse filtering is transmitted once per noise band, not once per
 /// noise envelope. A coupled pair shares all of these modes.
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
-#[wire(name="sbr_invf",spec = media_standards::ISO_14496_3_2019, syntax="4.4.2.8",semantics="4.6.18.6", reference(spec=media_standards::ISO_23003_3_2020,clause="Table 55", role=syntax))]
+#[wire(name="sbr_invf",spec = media_standards::ISO_14496_3_2019, syntax="Table 4.76",semantics="4.6.18.6", reference(spec=media_standards::ISO_23003_3_2020,clause="Table 55", role=syntax))]
 #[wire_scope(band, doc = "One noise band.")]
 pub struct InverseFiltering {
     /// Inverse filtering strength in ascending frequency order.

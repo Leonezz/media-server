@@ -20,6 +20,17 @@ impl Book {
         Self { counts, indices }
     }
 
+    /// A short prefix selects a tentative code width. Only the caller's
+    /// subsequent field read may consume bits, within the current AU.
+    pub(crate) fn peek_centered(
+        &self,
+        b: &impl wire_codec::MsbBitCursor,
+    ) -> Result<(i16, u32), wire_codec::WireCodecError> {
+        let available = b.available_bits_up_to(u32::BITS as usize) as u32;
+        let word = b.peek_bits(available)? << (u32::BITS - available);
+        Ok(self.centered(word as u32))
+    }
+
     /// The first available bit is at the high end of the word.
     pub(crate) fn centered(&self, word: u32) -> (i16, u32) {
         let (symbol, width) = self.lookup(word);
