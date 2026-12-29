@@ -48,14 +48,22 @@ impl BitDecode for ValidCCElement {
     type Error = AACCodecError;
 
     fn decode_bits<R: BitRead + ?Sized>(reader: &mut R) -> Result<Self, Self::Error> {
-        Self::decode_bits_cursor(&mut BitReadCursor::new(reader))
+        Self::decode_bits_cursor(&mut BitReadCursor::new(reader), None)
     }
 }
 
 impl ValidCCElement {
-    pub(crate) fn decode_bits_cursor(b: &mut impl BitCursor) -> Result<Self, AACCodecError> {
+    fn decode_bits_cursor(
+        b: &mut impl BitCursor,
+        profile: Option<ObjectType>,
+    ) -> Result<Self, AACCodecError> {
         let f = &Self::F;
         let is_ind_sw = b.bit(f.is_ind_sw)?;
+        if let Some(profile) = profile {
+            profile
+                .check_coupling(is_ind_sw)
+                .map_err(|e| b.field_error(f.is_ind_sw, e))?;
+        }
         let tag_select = b.u8_bits(f.tag_select, 4)?;
         Ok(Self {
             is_ind_sw,
@@ -142,7 +150,11 @@ impl ProgramConfigElement {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let valid_cc_elements = (0..u32::from(num_valid_cc_elements))
-            .map(|i| b.scope_indexed(f.valid_cc_elements, i, ValidCCElement::decode_bits_cursor))
+            .map(|i| {
+                b.scope_indexed(f.valid_cc_elements, i, |b| {
+                    ValidCCElement::decode_bits_cursor(b, Some(object_type))
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
         b.align_byte(f.byte_alignment);
         let comment_field_bytes = b.u8_bits(f.comment_field_bytes, 8)?;

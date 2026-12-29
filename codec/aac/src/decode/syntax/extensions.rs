@@ -338,11 +338,15 @@ fn payloads(
                 }
                 (DynamicRange, _) => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input))?,
                 (Sbr | SbrCrc, Location::Fill(preceding)) => {
-                    if input.config.is_main() {
+                    if input.config.is_main() || input.config.is_ltp() {
                         return Err(b.field_error(
                             field,
                             DecodeError::Unsupported {
-                                tool: "SBR on AAC Main",
+                                tool: if input.config.is_main() {
+                                    "SBR on AAC Main"
+                                } else {
+                                    "SBR on AAC LTP"
+                                },
                                 bit: start,
                             },
                         ));

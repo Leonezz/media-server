@@ -416,6 +416,7 @@ mod tests {
             ), // LD-MPS with arbitrary downmix gain
             (&[0x09, 0x90], true),                         // AAC Main
             (&[0x19, 0x90], false),                        // AAC SSR
+            (&[0x21, 0x90], false),                        // AAC LTP
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();
             assert_eq!(
@@ -1467,6 +1468,37 @@ mod tests {
                 origin + bits.start..origin + bits.end
             );
             assert!(region.sources.iter().all(|source| !source.bits.is_empty()));
+        }
+    }
+
+    #[test]
+    fn ltp_control_inspection_is_available_without_a_renderer() {
+        use wire_codec::{BitHit, NodeStatus, SyntaxValue};
+        let pair = &[
+            0x21, 0x00, 0x77, 0xe9, 0x3c, 0x10, 0xae, 0xd0, 0x02, 0x2b, 0x80, 0x23, 0x80,
+        ][..];
+        let s = configured_flv(&[0x21, 0x90], [pair, &pair[..5]]);
+        let path = "ltp_channel[1].ltp_data.ltp_lag";
+        for (id, status, end) in [(1, NodeStatus::Ok, 47), (2, NodeStatus::Truncated, 40)] {
+            let frame = s.frame(FrameId(id)).unwrap();
+            let unit = s.sub_unit(frame.sub_units[0]).unwrap();
+            let view = inspect_unit(&s, unit, None, &mut || false).unwrap();
+            let field = view.tree.find_by_path(path).unwrap();
+            assert_eq!(field.status, status);
+            assert_eq!(field.span.start.to_wire_bits(), 36);
+            assert_eq!(field.span.end.to_wire_bits(), end);
+            assert_eq!(
+                view.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+            if id == 1 {
+                assert!(view.error_message.is_none());
+                assert_eq!(field.value, SyntaxValue::UInt(1544));
+                let expanded = audio::expanded_unit(&s, frame.id);
+                assert_eq!(expanded.tree.find_by_path(path).unwrap().value, field.value);
+            } else {
+                assert!(view.error_message.is_some());
+            }
         }
     }
 

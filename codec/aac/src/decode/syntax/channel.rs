@@ -3,7 +3,9 @@
 mod prediction;
 mod tools;
 
-pub use prediction::{MainPrediction, PredictorResetGroup};
+pub use prediction::{
+    LongTermPrediction, LtpCoefficient, LtpLag, MainPrediction, Prediction, PredictorResetGroup,
+};
 
 use std::ops::Range;
 
@@ -91,6 +93,11 @@ struct LowDelayWindow {
     predictor_data,
     clause = "4.6.6",
     doc = "AAC Main reset and prediction mask."
+)]
+#[wire_scope(
+    ltp_channel,
+    clause = "4.6.7",
+    doc = "Long-term prediction signalling for one channel of this window."
 )]
 #[wire_transient(
     ms_mask_present,
@@ -253,13 +260,33 @@ struct LowDelayWindow {
 )]
 struct Fields;
 
+#[derive(Clone, Copy)]
+enum WindowSource {
+    Individual(Kind),
+    SharedPair,
+}
+
+enum WindowPrediction {
+    Uniform(Prediction),
+    StereoLtp([Option<LongTermPrediction>; 2]),
+}
+
+impl WindowPrediction {
+    fn channel(&self, right: bool) -> Prediction {
+        match self {
+            Self::Uniform(p) => p.clone(),
+            Self::StereoLtp(pair) => Prediction::LongTerm(pair[usize::from(right)].clone()),
+        }
+    }
+}
+
 pub(super) struct WindowInfo {
     sequence: WindowSequence,
     shape: WindowShape,
     window_bits: Option<Range<usize>>,
     bands: Bands,
     max_sfb: usize,
-    prediction: Option<MainPrediction>,
+    prediction: WindowPrediction,
     groups: Vec<u8>,
     ms_mode: MsMask,
     mask: Vec<bool>,
@@ -269,7 +296,7 @@ impl WindowInfo {
     fn read(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        kind: Kind,
+        source: WindowSource,
     ) -> Result<Self, DecodeError> {
         use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
         let config = input.config;
@@ -327,7 +354,7 @@ impl WindowInfo {
                 return Err(input.invalid(b, f.max_sfb, start, max_sfb));
             }
             let mut groups = vec![1];
-            let mut prediction = None;
+            let mut prediction = WindowPrediction::Uniform(Prediction::Absent);
             if short {
                 let mask = input.read(b, f.scale_factor_grouping, 7)?;
                 for shift in (0..7).rev() {
@@ -340,11 +367,32 @@ impl WindowInfo {
             } else if config.low_delay() != Some(LowDelayProfile::Eld)
                 && input.flag(b, f.predictor_data_present)?
             {
-                // §4.5.2.1.3 prohibits prediction in an LFE, even in Main.
-                if config.is_main() && kind != Kind::LowFrequency {
-                    prediction = Some(b.scope(f.predictor_data, |b| {
+                // §4.5.2.1.3 prohibits prediction in an LFE.
+                let field = f.predictor_data_present;
+                if matches!(source, WindowSource::Individual(Kind::LowFrequency)) {
+                    return Err(input.invalid(b, field, input.pos - 1, 1));
+                }
+                if config.is_main() {
+                    let main = b.scope(f.predictor_data, |b| {
                         MainPrediction::read(b, input, usize::from(max_sfb))
-                    })?);
+                    })?;
+                    prediction = WindowPrediction::Uniform(Prediction::Main(main));
+                } else if config.is_ltp() {
+                    let mut read = |index| {
+                        b.scope_indexed(f.ltp_channel, index, |b| {
+                            LongTermPrediction::read(b, input, usize::from(max_sfb))
+                        })
+                    };
+                    prediction = match source {
+                        WindowSource::Individual(_) => {
+                            WindowPrediction::Uniform(Prediction::LongTerm(read(0)?))
+                        }
+                        // In a common window, the second presence bit comes
+                        // *after* the first channel's optional ltp_data().
+                        WindowSource::SharedPair => {
+                            WindowPrediction::StereoLtp([read(0)?, read(1)?])
+                        }
+                    };
                 } else if config.low_delay() == Some(LowDelayProfile::Ld) {
                     return Err(b.field_error(
                         f.predictor_data_present,
@@ -375,7 +423,7 @@ impl WindowInfo {
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
     ) -> Result<Self, DecodeError> {
-        let mut info = Self::read(b, input, Kind::Pair)?;
+        let mut info = Self::read(b, input, WindowSource::SharedPair)?;
         let f = &Fields::F;
         input.reserve(b, f.ms_mask_present, 2)?;
         info.ms_mode = b.try_map_bits(f.ms_mask_present, 2, |value| {
@@ -597,7 +645,7 @@ pub(super) fn decode(
     let info = if let Some(shared) = &element.shared {
         shared
     } else {
-        own = WindowInfo::read(b, input, element.kind)?;
+        own = WindowInfo::read(b, input, WindowSource::Individual(element.kind))?;
         &own
     };
     let mut scales = b.scope(f.section_data, |b| {
@@ -653,7 +701,7 @@ pub(super) fn decode(
         window_bits: info.window_bits.clone(),
         stereo_peer: None,
         max_sfb: info.max_sfb as u8,
-        prediction: info.prediction.clone(),
+        prediction: info.prediction.channel(right),
         window_groups: info.groups.clone(),
         tns_filters,
         pulses: pulses.len() as u8,
