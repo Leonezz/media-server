@@ -356,6 +356,11 @@ configuration. A citation alone says nothing about which checks ran.
   message covers several layers, the diagnostic points at its source NAL
   even if a different layer fails later. Subpicture-only information cannot
   establish a whole-picture pairing.
+  [DRAP and EDRAP](../codec/vvc/src/output/drap.rs) constrain active
+  same-layer references in decoding and output order. The order engine
+  tracks EDRAP IDs per associated IRAP and checks dependencies of the
+  listed pictures. `VvcOrderSignal` identifies the original field-pairing
+  or dependent RAP SEI, including messages carried by another layer.
 - **VVC containers and capture.** MP4 and Matroska retain opaque VVC samples,
   timing and configuration bytes. The project lacks the ISO/IEC 14496-15:2024
   text needed to implement the MP4 binding. The [MPEG-TS reader](inputs/src/ingest/mpegts/vvc.rs)

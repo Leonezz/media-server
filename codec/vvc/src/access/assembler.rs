@@ -106,12 +106,31 @@ impl VvcSuffixHistory {
     }
 }
 
+// The assembler validates the mapping from IDs to contiguous, increasing
+// picture addresses. Multiple slices in one region advance its history once.
+pub(crate) fn subpicture_groups(
+    slices: &[VvcSliceHeader],
+) -> impl Iterator<Item = &[VvcSliceHeader]> {
+    slices.chunk_by(|a, b| a.sh_subpic_id == b.sh_subpic_id)
+}
+
+/// A D.12.4 or D.12.8 indication bound to actual slice ranges. NAL
+/// indices refer to the entire AU, also for a nested cross-PU signal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RapBinding {
+    pub region: Option<usize>,
+    pub slices: std::ops::Range<usize>,
+    pub drap: Option<usize>,
+    pub extended: Option<(usize, codec_h26x::VvcExtendedDrap)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Picture {
     config: VvcConfig,
     header: VvcNaluHeader,
     constrained_rasl: bool,
     field: Option<(usize, codec_h26x::VvcFieldInfo)>,
+    raps: Vec<RapBinding>,
     standalone: Option<Box<VvcPictureHeader>>,
     slices: Vec<VvcSliceHeader>,
     next_address: u32,
@@ -306,6 +325,9 @@ impl<'a, T> CodedPicture<'a, T> {
     }
     pub(crate) fn field(&self) -> Option<(usize, codec_h26x::VvcFieldInfo)> {
         self.picture.field
+    }
+    pub(crate) fn dependent_raps(&self) -> &'a [RapBinding] {
+        &self.picture.raps
     }
     pub(crate) fn slices(&self) -> &'a [VvcSliceHeader] {
         &self.picture.slices
@@ -563,6 +585,7 @@ impl<T> VvcAccessUnit<T> {
             + size_of::<VvcPictureHeader>()
             + self.picture_header().retained_heap_bytes()
             + allocation(&self.picture.slices)
+            + allocation(&self.picture.raps)
             + self
                 .slices()
                 .iter()
@@ -945,7 +968,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             }
             self.nesting = match contents.finish(&self.units) {
                 Ok((state, drap)) => {
-                    if let Err((i, error)) = drap.check_slices(&picture) {
+                    if let Err((i, error)) = drap.bind(&mut picture) {
                         at(&self.units[i].1);
                         return Err(error);
                     }
@@ -1243,6 +1266,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             header: h,
             constrained_rasl: false,
             field: None,
+            raps: Vec::new(),
             standalone: ph.map(Box::new),
             slices: Vec::new(),
             next_address: 0,

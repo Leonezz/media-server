@@ -1524,7 +1524,7 @@ impl VvcOrderFailure {
     pub(crate) fn report(self, draft: &mut IngestDraft) {
         // The reference index retains every failure. Only a known field
         // origin warrants a diagnostic on an individual physical NAL.
-        if let Some(unit) = self.field {
+        if let Some(unit) = self.origin {
             assembly_issue(draft, unit, codecs::VVC, &self.error);
         }
     }

@@ -7,6 +7,63 @@ mod fixture;
 use fixture::{pair, sps};
 
 #[test]
+fn gdr_retains_only_the_preceding_irap_evidence_of_its_own_clvs() {
+    let mut stream = vec![sps(false)];
+    stream.extend(pair(&[0x88, 0x01, 0x80], [IdrNLp; 2]));
+    stream.extend(pair(&[0x10, 0x13], [TrailNut; 2]));
+    stream.extend(pair(&[0xa8, 0x28, 0x58, 0xc0], [GdrNut; 2]));
+    stream.extend(pair(&[0xa8, 0x30, 0x70, 0xc0], [GdrNut; 2]));
+    stream.insert(7, super::drap::prefix(0, super::drap::extended(0, &[0])));
+    let pictures = assemble(stream);
+    for first in [0, 2] {
+        let mut order = VvcOutputOrder::default();
+        for (id, au) in pictures.iter().enumerate().skip(first) {
+            order.observe(au, id).unwrap();
+            let state = order.sequence.as_ref().unwrap();
+            if id >= 2 {
+                assert_eq!(state.associated_irap(), None);
+                assert_eq!(state.previous_irap(None), (first == 0).then_some(0));
+                assert_eq!(state.edraps.len(), 0);
+            } else if id == 1 {
+                assert_eq!(state.edraps.len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn local_edraps_do_not_register_whole_picture_identities() {
+    use super::drap::{extended, prefix};
+    let mut stream = vec![sps(false)];
+    stream.extend(pair(&[0x88, 0x01, 0x80], [IdrNLp; 2]));
+    stream.extend(pair(&[0x10, 0x13], [TrailNut; 2]));
+    stream.extend(pair(&[0x10, 0x23], [TrailNut; 2]));
+    let msg = extended(6, &[0]);
+    stream.insert(11, prefix(0, msg.clone()));
+    for id in [3, 1] {
+        let mut nested = vec![133, 2 + msg.len() as u8, 0x5a, (id << 6) | 0x20];
+        nested.extend_from_slice(&msg);
+        stream.insert(7, prefix(0, nested));
+    }
+    let pictures = assemble(stream);
+    let local = pictures[1].coded_picture().dependent_raps();
+    assert_eq!(local.len(), 2);
+    for (i, binding) in local.iter().enumerate() {
+        assert_eq!(binding.region, Some(i));
+        assert_eq!(binding.slices, i..i + 1);
+        assert_eq!(binding.extended.unwrap().0, 3 - i);
+    }
+    let mut order = VvcOutputOrder::default();
+    for (id, au) in pictures.iter().enumerate() {
+        order.observe(au, id).unwrap();
+        assert_eq!(
+            order.sequence.as_ref().unwrap().edraps.len(),
+            usize::from(id == 2)
+        );
+    }
+}
+
+#[test]
 fn a_partial_idr_has_no_picture_reset_and_cannot_start_the_sequence() {
     let mut stream = vec![sps(false)];
     stream.extend(pair(&[0x88, 0x01, 0x80], [IdrNLp; 2]));

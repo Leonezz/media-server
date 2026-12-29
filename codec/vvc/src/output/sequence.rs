@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{
     references::Mark,
-    refresh::{self, Kind, Position, RecoveryPoints, Refresh, Region, Role, Subpicture},
+    refresh::{Kind, Position, RecoveryPoints, Refresh, Region, Role, Subpicture},
 };
 use crate::{
     VvcAccessUnit, VvcCodecError, VvcCodecResult, VvcConfig, VvcLayerId, VvcNalUnit, VvcNaluType,
     access::{
-        VvcDpbParameters, VvcPictureHeader, VvcReferenceGeometry, VvcSequenceHeader, VvcSliceHeader,
+        RapBinding, VvcDpbParameters, VvcPictureHeader, VvcReferenceGeometry, VvcSequenceHeader,
+        VvcSliceHeader, subpicture_groups,
     },
 };
 
@@ -51,6 +52,8 @@ pub(super) struct Input<'a> {
     pub layer: VvcLayerId,
     pub constrained_rasl: bool,
     pub field: Option<(usize, codec_h26x::VvcFieldInfo)>,
+    pub raps: &'a [RapBinding],
+    pub other_edraps: usize,
     pub tid: u8,
     pub config: &'a VvcConfig,
     pub ph: &'a VvcPictureHeader,
@@ -65,6 +68,8 @@ impl<'a> Input<'a> {
             layer: au.layer_id(),
             constrained_rasl: au.coded_picture().constrained_rasl(),
             field: au.coded_picture().field(),
+            raps: au.coded_picture().dependent_raps(),
+            other_edraps: 0,
             tid: au.temporal_id(),
             config: au.config(),
             ph: au.picture_header(),
@@ -160,6 +165,7 @@ pub(super) struct Sequence {
     layer: VvcLayerId,
     boundary: Boundary,
     refresh: Refresh,
+    pub edraps: super::drap::History,
     recovery_points: RecoveryPoints,
     // Allocated only for an SPS with multiple subpictures. Even uniform
     // pictures can follow a mixed picture with different per-index history.
@@ -172,6 +178,17 @@ pub(super) struct Sequence {
 }
 
 impl Sequence {
+    pub fn previous_irap(&self, region: Option<usize>) -> Option<i32> {
+        match region {
+            None => self.refresh.previous_irap(),
+            Some(i) => self.subpictures.get(i)?.previous_irap(),
+        }
+    }
+
+    pub fn associated_irap(&self) -> Option<i32> {
+        self.refresh.associated_irap()
+    }
+
     pub fn next(state: &mut Option<Self>, input: &Input<'_>) -> VvcCodecResult<Picture> {
         let kind = Kind::of(input)?;
         let sps = input.config.sequence();
@@ -239,6 +256,7 @@ impl Sequence {
                 boundary: input.boundary,
                 subpictures,
                 refresh,
+                edraps: Default::default(),
                 recovery_points: RecoveryPoints::default(),
                 // A layer can restart inside one CVS. §8.3.1 uniqueness
                 // still covers its coded pictures before that CLVSS.
@@ -255,7 +273,7 @@ impl Sequence {
         let role = sequence.refresh.classify(kind, &pos)?;
         let mut subpictures = Vec::with_capacity(sequence.subpictures.len());
         if let Some(layout) = layout {
-            let mut groups = refresh::groups(input.slices);
+            let mut groups = subpicture_groups(input.slices);
             for (region, refresh) in layout.regions.iter().zip(&mut sequence.subpictures) {
                 let first = groups
                     .next()

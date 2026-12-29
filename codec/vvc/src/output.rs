@@ -2,6 +2,7 @@
 //! (H.266 V4 §§8.1, 8.3.1–8.3.4 and C.5.2). The output-order DPB
 //! assigns no clock or decoder timestamps.
 mod dpb;
+mod drap;
 mod fields;
 mod layered;
 mod references;
@@ -19,14 +20,24 @@ pub use references::{
 pub(crate) use sequence::derive_poc;
 use sequence::{Boundary, Input, Order, Picture, Sequence};
 
+/// The SEI responsible for a picture-order failure. Each index is relative
+/// to the complete `units()` of the picture's original access unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcOrderSignal {
+    /// The first field can belong to an earlier access unit.
+    FieldPair(usize),
+    /// A DRAP or EDRAP in the current access unit, possibly in another PU.
+    DependentRap(usize),
+}
+
 /// A bump can diagnose an earlier AU. Carry its exact identity only as
 /// far as the current transaction, never in the public codec error.
 #[derive(Debug)]
 enum OutputError<T> {
     Codec(VvcCodecError),
-    Field {
+    Signal {
         id: T,
-        nal: usize,
+        signal: VvcOrderSignal,
         reason: &'static str,
     },
 }
@@ -40,11 +51,11 @@ impl<T> From<VvcCodecError> for OutputError<T> {
 }
 
 impl<T> OutputError<T> {
-    fn report(self, at: impl FnOnce(T, usize)) -> VvcCodecError {
+    fn report(self, at: impl FnOnce(T, VvcOrderSignal)) -> VvcCodecError {
         match self {
             Self::Codec(error) => error,
-            Self::Field { id, nal, reason } => {
-                at(id, nal);
+            Self::Signal { id, signal, reason } => {
+                at(id, signal);
                 VvcCodecError::picture(reason)
             }
         }
@@ -172,14 +183,14 @@ impl<T: Copy> VvcOutputOrder<T> {
         self.observe_tracked(au, id, |_, _| {})
     }
 
-    /// As [Self::observe], reporting a proven field pairing violation at
-    /// its original picture ID and NAL index in that AU's `units()`. Other
-    /// failures do not invent a source or invoke the callback.
+    /// As [Self::observe], reporting a proven field pairing or dependent RAP
+    /// violation at its original picture ID and SEI. Other failures do not
+    /// invent a source or invoke the callback.
     pub fn observe_tracked<S>(
         &mut self,
         au: &VvcAccessUnit<S>,
         id: T,
-        at: impl FnOnce(T, usize),
+        at: impl FnOnce(T, VvcOrderSignal),
     ) -> VvcCodecResult<VvcOutputBatch<T>> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             self.reset();
@@ -229,7 +240,7 @@ fn advance<T: Copy>(
     }
     let mut marking = None;
     let mut collocated = None;
-    for (index, group) in refresh::groups(input.slices).enumerate() {
+    for (index, group) in crate::access::subpicture_groups(input.slices).enumerate() {
         for slice in group {
             let lists = references::resolve(
                 input,
@@ -273,9 +284,10 @@ fn advance<T: Copy>(
         }
     }
     let marking = marking.ok_or_else(|| VvcCodecError::picture("no coded slices"))?;
+    let following = drap::check(sequence, input, &picture, &batch.references, id)?;
     sequence.commit(&picture, &marking)?;
     dpb.mark(&picture, &marking);
-    dpb.store(&picture, id, &mut batch)?;
+    dpb.store(&picture, id, &mut batch, following)?;
     if input.boundary == Boundary::EndOfBitstream {
         dpb.end_bitstream(picture.layer, &mut batch)?;
     }

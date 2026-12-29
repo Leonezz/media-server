@@ -205,6 +205,55 @@ fn vtm_fields(grouped: bool, second: u8) -> Bytes {
 }
 
 #[test]
+fn dependent_rap_failure_identifies_the_carrier_and_recovers_on_a_new_cvs() {
+    use analyzer_inputs::{FrameId, PacketId};
+    use wire_codec::{ebsp::rbsp_vec_to_ebsp_bytes, nalu::find_annexb_nalu_ranges};
+
+    // POC 2 uses POC 1, not just the IRAP. On the two-layer stream a
+    // nested message in the lower PU also constrains the upper picture.
+    const GROUPED: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-grouped.vvc");
+    for (input, at, pictures) in [(vvc_fixture::VTM, 11, 3), (GROUPED, 19, 6)] {
+        for message in [vec![145, 0], vec![206, 6, 0, 1, 0, 0, 0, 0]] {
+            let mut bytes = Vec::new();
+            for (i, (_, range)) in find_annexb_nalu_ranges(input).enumerate() {
+                if i == at {
+                    let mut rbsp = vec![133, 1 + message.len() as u8, 0x30];
+                    rbsp.extend_from_slice(&message);
+                    rbsp.push(0x80);
+                    bytes.extend([0, 0, 0, 1, 0, 0xb9]);
+                    bytes.extend(rbsp_vec_to_ebsp_bytes(rbsp));
+                }
+                bytes.extend([0, 0, 0, 1]);
+                bytes.extend_from_slice(&input[range]);
+            }
+            bytes.extend_from_slice(input);
+            let s = raw(bytes);
+            let frames = assemblies(&s).unwrap().frames();
+            let invalid = s
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "VVC_ASSEMBLY_INVALID")
+                .collect::<Vec<_>>();
+            assert_eq!(invalid.len(), 1, "{invalid:?}");
+            assert_eq!(invalid[0].frame_id, Some(FrameId(at as u32)));
+            assert_eq!(invalid[0].packet_id, Some(PacketId(at as u32)));
+            assert!(s.sub_units[at].label.contains("assembly:"));
+            let failure = s.reference_error(frames[pictures - 1].record).unwrap();
+            assert!(matches!(
+                yams_diagnostics::find_source::<VvcCodecError>(failure),
+                Some(VvcCodecError::InvalidPicture { .. })
+            ));
+            assert_eq!(frames.len(), 2 * pictures);
+            assert!(
+                frames
+                    .range(pictures..)
+                    .all(|f| s.reference_error(f.record).is_none())
+            );
+        }
+    }
+}
+
+#[test]
 fn field_pairing_reports_the_original_sei_even_if_another_layer_fails_at_bump() {
     use analyzer_inputs::{FrameId, PacketId};
     // Top first, bottom second. For an unpaired following field the

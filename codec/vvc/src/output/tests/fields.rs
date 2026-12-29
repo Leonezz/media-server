@@ -3,6 +3,13 @@
 use super::*;
 use crate::output::fields::Signal;
 
+fn original_nal(signal: VvcOrderSignal) -> usize {
+    let VvcOrderSignal::FieldPair(nal) = signal else {
+        panic!("{signal:?}")
+    };
+    nal
+}
+
 const TOP_FIRST: u8 = 0xb9;
 const BOTTOM_FIRST: u8 = 0xf9;
 const TOP_SECOND: u8 = 0xa9;
@@ -82,7 +89,9 @@ fn field_pair_reports_the_original_picture_and_recovers_after_failure() {
         for (id, au) in prior.iter().enumerate() {
             order.observe_tracked(au, id, |_, _| panic!()).unwrap();
         }
-        let result = order.observe_tracked(last, prior.len(), |id, i| at = Some((id, i)));
+        let result = order.observe_tracked(last, prior.len(), |id, signal| {
+            at = Some((id, original_nal(signal)));
+        });
         assert!(matches!(result, Err(VvcCodecError::InvalidPicture { .. })));
         assert_eq!(at, Some(source));
         let (id, index) = source;
@@ -107,7 +116,9 @@ fn field_pair_follows_poc_and_not_coded_order() {
         assert_eq!(order.observe(&aus[0], 0).unwrap().poc, 0);
         assert_eq!(order.observe(&aus[1], 1).unwrap().before, [0]);
         let mut at = None;
-        let result = order.observe_tracked(&aus[2], 2, |id, nal| at = Some((id, nal)));
+        let result = order.observe_tracked(&aus[2], 2, |id, signal| {
+            at = Some((id, original_nal(signal)));
+        });
         if second == TOP_SECOND {
             assert!(result.is_err());
             assert_eq!(at, Some((2, 0)));
@@ -134,7 +145,9 @@ fn field_pair_eos_defers_the_decision_to_the_new_cvss() {
             order.observe(au, id).unwrap();
         }
         let mut at = None;
-        let result = order.observe_tracked(&aus[3], 3, |id, i| at = Some((id, i)));
+        let result = order.observe_tracked(&aus[3], 3, |id, signal| {
+            at = Some((id, original_nal(signal)));
+        });
         if discard {
             assert_eq!(result.unwrap().discarded, [1]);
             assert_eq!(at, None);
@@ -202,8 +215,12 @@ fn field_pair_never_links_two_clvs_of_a_layer_with_queued_output() {
     };
     let mut batch = VvcOutputBatch::new(&second, 0);
     assert!(matches!(
-        dpb.store(&second, 1, &mut batch),
-        Err(OutputError::Field { id: 0, nal: 2, .. })
+        dpb.store(&second, 1, &mut batch, Default::default()),
+        Err(OutputError::Signal {
+            id: 0,
+            signal: VvcOrderSignal::FieldPair(2),
+            ..
+        })
     ));
 }
 
@@ -246,7 +263,9 @@ fn field_pair_separates_equal_pocs_and_attributes_a_nested_source_in_another_pu(
         let mut order = VvcLayeredOutputOrder::default();
         order.observe_au(&aus[0], &[0, 1]).unwrap();
         let mut at = None;
-        let result = order.observe_au_tracked(&aus[1], &[2, 3], |id, i| at = Some((id, i)));
+        let result = order.observe_au_tracked(&aus[1], &[2, 3], |id, signal| {
+            at = Some((id, original_nal(signal)));
+        });
         if nested {
             assert!(result.is_err());
             assert_eq!(at, Some((3, 1)));
@@ -274,7 +293,9 @@ fn field_pair_selection_handoff_retains_the_old_au_source_until_bump_or_discard(
         }
         let mut order = VvcOutputOrder::from_pending_output(layered.clone().into_pending_output());
         let mut at = None;
-        let result = order.observe_tracked(&assemble(following)[0], 6, |id, i| at = Some((id, i)));
+        let result = order.observe_tracked(&assemble(following)[0], 6, |id, signal| {
+            at = Some((id, original_nal(signal)));
+        });
         if discard {
             assert_eq!(result.unwrap().discarded, [4, 5]);
             assert_eq!(at, None);
@@ -322,8 +343,9 @@ fn field_pair_keeps_the_omitted_ffi_source_after_discarding_a_reserved_nal() {
     let au = output.pop().unwrap();
     assert_eq!(au.units()[12].0, omitted);
     let mut at = None;
-    let result = VvcLayeredOutputOrder::default()
-        .observe_au_tracked(&au, &[1, 2], |id, i| at = Some((id, i)));
+    let result = VvcLayeredOutputOrder::default().observe_au_tracked(&au, &[1, 2], |id, signal| {
+        at = Some((id, original_nal(signal)));
+    });
     assert!(result.is_err());
     assert_eq!(at, Some((2, 12)));
 }

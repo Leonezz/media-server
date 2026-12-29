@@ -6,6 +6,7 @@ use crate::{
 use bytes::Bytes;
 use wire_codec::WireDecode;
 
+mod drap;
 mod fields;
 mod layered;
 mod subpictures;
@@ -478,7 +479,7 @@ fn picture(poc: i32) -> Picture {
 
 fn store(dpb: &mut Dpb<i32>, pic: Picture) -> VvcCodecResult<VvcOutputBatch<i32>> {
     let mut batch = VvcOutputBatch::new(&pic, 1);
-    dpb.store(&pic, pic.poc, &mut batch)
+    dpb.store(&pic, pic.poc, &mut batch, Default::default())
         .map_err(|error| error.report(|_, _| {}))?;
     Ok(batch)
 }

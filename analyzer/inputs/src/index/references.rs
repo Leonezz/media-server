@@ -24,7 +24,7 @@ use codec_vvc::{
     },
     decode::DecodeError as VvcDecodeError,
     output::{
-        VvcLayeredOutputOrder, VvcOutputBatch, VvcOutputOrder, VvcPendingOutput,
+        VvcLayeredOutputOrder, VvcOrderSignal, VvcOutputBatch, VvcOutputOrder, VvcPendingOutput,
         VvcPictureOutputBatch, VvcReferenceSource, VvcReferenceTarget,
     },
 };
@@ -238,7 +238,7 @@ pub(crate) struct VvcPictureId {
 
 #[derive(Debug)]
 pub(crate) struct VvcOrderFailure {
-    pub field: Option<SubUnitId>,
+    pub origin: Option<SubUnitId>,
     pub error: ReferenceError,
 }
 
@@ -246,16 +246,35 @@ impl VvcReferenceIndex {
     fn reject_order(
         &mut self,
         ids: &[VvcPictureId],
-        signal: Option<(VvcPictureId, usize)>,
+        signal: Option<(VvcPictureId, VvcOrderSignal)>,
         error: codec_vvc::VvcCodecError,
+        origin: impl FnOnce(usize) -> SubUnitId,
     ) -> VvcOrderFailure {
-        let (summary, context) = if let Some((id, nal)) = signal {
+        let mut source = None;
+        let (summary, context) = if let Some((id, VvcOrderSignal::DependentRap(nal))) = signal {
+            let unit = origin(nal);
+            source = Some(unit);
+            (
+                "Inconsistent VVC dependent random access point",
+                yams_diagnostics::frame!(
+                    "references.vvc_dependent_rap",
+                    frame_id = id.frame.0,
+                    unit_id = unit.0,
+                    nal_index = nal
+                ),
+            )
+        } else if let Some((id, VvcOrderSignal::FieldPair(nal))) = signal
+            && let Some(unit) = id.field
+        {
+            // Bumping can identify a field from a prior AU. Only its own
+            // stored SEI source is valid, even when the NAL indexes match.
+            source = Some(unit);
             (
                 "Inconsistent VVC field pairing in output order",
                 yams_diagnostics::frame!(
                     "references.vvc_field_pair",
                     frame_id = id.frame.0,
-                    unit_id = id.field.expect("tracked field signal").0,
+                    unit_id = unit.0,
                     nal_index = nal
                 ),
             )
@@ -288,7 +307,7 @@ impl VvcReferenceIndex {
             self.lists.insert(id.frame, Err(error.clone()));
         }
         VvcOrderFailure {
-            field: signal.and_then(|(id, _)| id.field),
+            origin: source,
             error,
         }
     }
@@ -500,10 +519,10 @@ impl VvcReferenceTracker {
         let mut signal = None;
         let batch = self
             .order
-            .observe_tracked(au, id, |id, nal| signal = Some((id, nal)))
+            .observe_tracked(au, id, |id, sei| signal = Some((id, sei)))
             .map_err(|error| {
                 *self = Self::default();
-                index.reject_order(&[id], signal, error)
+                index.reject_order(&[id], signal, error, &origin)
             })?;
         self.advance_restart(au, id.frame, &batch, has_parameters);
         let dpb = vvc_transition(
@@ -583,10 +602,10 @@ impl VvcLayeredReferenceTracker {
         let mut signal = None;
         let batches = self
             .order
-            .observe_au_tracked(au, ids, |id, nal| signal = Some((id, nal)))
+            .observe_au_tracked(au, ids, |id, sei| signal = Some((id, sei)))
             .map_err(|error| {
                 *self = Self::default();
-                index.reject_order(ids, signal, error)
+                index.reject_order(ids, signal, error, |nal| au.units()[nal].1)
             })?;
         self.position = Some(au.position());
         // The caller has already bound every active set to its physical

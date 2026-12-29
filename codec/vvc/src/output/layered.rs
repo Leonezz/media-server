@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use super::{
     Boundary, Dpb, Input, Order, Sequence, VvcAssemblyPosition, VvcCodecError, VvcCodecResult,
-    VvcOutputBatch, VvcPendingOutput, advance, sequence::Limits,
+    VvcOrderSignal, VvcOutputBatch, VvcPendingOutput, advance, sequence::Limits,
 };
 use crate::{VvcLayerId, access::VvcLayeredAccessUnit};
 
@@ -80,14 +80,14 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
         self.observe_au_tracked(au, ids, |_, _| {})
     }
 
-    /// As [Self::observe_au], with the picture ID and the index in the
-    /// entire original AU's `units()` for a field pairing failure. A nested
-    /// SEI can be carried by a different PU in that AU.
+    /// As [Self::observe_au], with the picture ID and the original
+    /// SEI for a field pairing or dependent RAP failure. A nested SEI
+    /// can be carried by a different PU in that AU.
     pub fn observe_au_tracked<S>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         ids: &[T],
-        at: impl FnOnce(T, usize),
+        at: impl FnOnce(T, VvcOrderSignal),
     ) -> VvcCodecResult<Vec<VvcPictureOutputBatch<T>>> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             self.reset();
@@ -152,10 +152,19 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
                 }
                 self.ended = true;
             }
+            let raps = pu.coded_picture().dependent_raps();
             let input = Input {
                 layer,
                 constrained_rasl: pu.coded_picture().constrained_rasl(),
                 field: pu.coded_picture().field(),
+                raps,
+                // The current layer was removed above. Only an EDRAP
+                // can consume another slot in the shared history budget.
+                other_edraps: if raps.iter().any(|r| r.extended.is_some()) {
+                    self.layers.values().map(|s| s.edraps.len()).sum()
+                } else {
+                    0
+                },
                 tid: pu.temporal_id(),
                 config: pu.config(),
                 ph: pu.picture_header(),

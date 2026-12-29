@@ -53,12 +53,6 @@ impl Kind {
     }
 }
 
-// The assembler validates the mapping from IDs to contiguous, increasing
-// picture addresses. Multiple slices in one region advance its history once.
-pub(super) fn groups(slices: &[VvcSliceHeader]) -> impl Iterator<Item = &[VvcSliceHeader]> {
-    slices.chunk_by(|a, b| a.sh_subpic_id == b.sh_subpic_id)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Recovery {
     None,
@@ -187,6 +181,7 @@ impl RecoveryPoints {
 pub(super) struct Refresh {
     kind: VvcNaluType,
     poc: i32,
+    vsei_irap: Option<i32>,
     clvss: bool,
     cold_gdr: Option<i64>,
     preceding_max: Option<i32>,
@@ -197,11 +192,26 @@ pub(super) struct Refresh {
 }
 
 impl Refresh {
+    // H.274 §3.4 and H.266 D.12.1. A zero-count GDR is an IRAP for
+    // these SEI messages. Do not change VVC's NAL or recovery semantics.
+    pub fn previous_irap(&self) -> Option<i32> {
+        self.vsei_irap
+    }
+
+    // A nonzero GDR between this picture and the previous IRAP leaves
+    // no association under H.266 §§3.7–3.8. Do not assign RAP IDs then.
+    pub fn associated_irap(&self) -> Option<i32> {
+        self.vsei_irap.filter(|&poc| poc == self.poc)
+    }
+
     pub fn start(kind: VvcNaluType, pos: &Position, prior: Option<&Self>) -> VvcCodecResult<Self> {
         if kind.is_irap() && pos.previous_max.is_some_and(|p| p >= pos.poc) {
             return Err(VvcCodecError::picture("IRAP precedes a previous picture"));
         }
         let mut refresh = Self::new(kind, pos);
+        if refresh.vsei_irap.is_none() && !pos.clvss {
+            refresh.vsei_irap = prior.and_then(Self::previous_irap);
+        }
         refresh.preceding_refresh = prior.map(Self::last_refresh);
         Ok(refresh)
     }
@@ -214,6 +224,8 @@ impl Refresh {
         Self {
             kind,
             poc: pos.poc,
+            vsei_irap: (kind.is_irap() || (kind == GdrNut && pos.recovery_count == Some(0)))
+                .then_some(pos.poc),
             clvss: pos.clvss,
             cold_gdr: pos.recovery_target().filter(|_| pos.clvss),
             preceding_max: pos.previous_max,

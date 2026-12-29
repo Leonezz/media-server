@@ -199,6 +199,7 @@ struct InterLayer {
 
 // Every active ILRP names one direct layer at the current AU's POC.
 // The plan checks the source PU separately, including repeated entries.
+#[cfg(feature = "decode")]
 pub(super) fn active_ilrp_poc<T>(refs: &crate::output::VvcSliceReferences<T>) -> Option<i32> {
     refs.lists.iter().flatten().find_map(|r| match r.target {
         VvcReferenceTarget::InterLayer { poc, .. } if r.active => Some(poc),

@@ -1,6 +1,6 @@
 //! Reference marking (§§8.3.2–4), storage and bumping (Annex C.5.2).
 use super::{
-    OutputResult, VvcOutputBatch, VvcPendingOutput, VvcPictureOutput,
+    OutputResult, VvcOutputBatch, VvcPendingOutput, VvcPictureOutput, drap,
     fields::{Pairs, Queued},
     references::{Mark, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
     refresh::{Kind, Region, Role},
@@ -91,6 +91,8 @@ struct Entry<T> {
     // Some(PicLatencyCount) iff marked "needed for output".
     latency: Option<u64>,
     field: Option<Queued>,
+    // No state for generated pictures or output left from an older CLVS.
+    rap: Option<drap::Slot>,
     origin: Origin,
     geometry: VvcReferenceGeometry,
     subpictures: Vec<(Region, Origin)>,
@@ -113,6 +115,7 @@ impl<T: Copy> Entry<T> {
             marking,
             latency: (id.is_some() && picture.output).then_some(0),
             field: None,
+            rap: None,
             origin: Origin::new(picture.role.kind),
             geometry: picture.geometry,
             subpictures: picture
@@ -180,6 +183,11 @@ impl<T: Copy> Entry<T> {
         if active && self.tid > picture.tid {
             return Err(VvcCodecError::picture("invalid temporal reference"));
         }
+        if active && picture.output && self.rap.is_some_and(|slot| !slot.permits(picture.poc)) {
+            return Err(VvcCodecError::picture(
+                "active reference crosses a dependent RAP",
+            ));
+        }
         let same_tid = self.tid == picture.tid;
         self.origin
             .check(picture.role, active, same_tid, self.id.is_none())?;
@@ -226,6 +234,7 @@ impl<T> Dpb<T> {
         // Retire all reference-only slots and per-subpicture histories.
         self.entries.retain_mut(|e| {
             e.marking = Marking::Unused;
+            e.rap = None;
             e.subpictures = Vec::new();
             e.latency.is_some()
         });
@@ -384,6 +393,7 @@ impl<T: Copy> Dpb<T> {
         for entry in &mut self.entries {
             if entry.layer == layer {
                 entry.marking = Marking::Unused;
+                entry.rap = None;
             }
         }
         self.remove_unused();
@@ -453,6 +463,7 @@ impl<T: Copy> Dpb<T> {
         picture: &Picture,
         id: T,
         batch: &mut VvcOutputBatch<T>,
+        following: drap::Following,
     ) -> OutputResult<T, ()> {
         if self
             .entries
@@ -466,6 +477,7 @@ impl<T: Copy> Dpb<T> {
         while self.entries.len() >= picture.limits.capacity {
             self.bump(|_, id| batch.before.push(id))?;
         }
+        let mut current = drap::Slot::new(&following);
         if picture.output {
             if self
                 .last_output
@@ -474,6 +486,17 @@ impl<T: Copy> Dpb<T> {
                 return Err(VvcCodecError::picture("picture precedes a committed output").into());
             }
             for entry in &mut self.entries {
+                if entry.layer == picture.layer
+                    && let Some(previous) = &mut entry.rap
+                {
+                    previous.observe(
+                        entry.poc,
+                        entry.latency.is_some(),
+                        &mut current,
+                        picture.poc,
+                        &following,
+                    )?;
+                }
                 if entry.poc > picture.poc
                     && let Some(age) = &mut entry.latency
                 {
@@ -484,6 +507,7 @@ impl<T: Copy> Dpb<T> {
         // §C.3.4 stores even ph_non_ref_pic_flag pictures. Their use as a
         // reference is prohibited, and the next marking pass can remove them.
         let mut entry = Entry::new(picture, Some(id), picture.poc, Marking::Short);
+        entry.rap = Some(current);
         if entry.latency.is_some() {
             entry.field = self.fields.queue(picture.layer, picture.field);
         }

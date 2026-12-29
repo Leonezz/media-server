@@ -399,8 +399,8 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 output: self.plan.is_output_layer(pu.layer),
             });
         }
-        for entry in &entries {
-            if let Err((index, error)) = au.drap.check_slices(&entry.picture) {
+        for entry in &mut entries {
+            if let Err((index, error)) = au.drap.bind(&mut entry.picture) {
                 at(&units[index].1);
                 return Err(error);
             }

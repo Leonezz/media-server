@@ -12,7 +12,8 @@ use crate::{
 };
 use bytes::Bytes;
 use codec_h26x::{
-    SeiPayload, VvcFieldInfo, VvcNestingTargets, VvcPictureStructure, VvcSeiMessages,
+    SeiPayload, VvcDependentRap, VvcExtendedDrap, VvcFieldInfo, VvcNestingTargets,
+    VvcPictureStructure, VvcSeiMessages,
 };
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use wire_codec::{WireCodecError, ebsp::unescape_ebsp_to_rbsp};
@@ -335,20 +336,69 @@ impl CvsNesting {
 #[derive(Default)]
 pub(in crate::access) struct DrapTargets {
     ineligible: u64,
-    sources: HashMap<(u8, Option<u16>), usize>,
+    sources: HashMap<(u8, Option<u16>), Sources>,
+}
+
+#[derive(Default)]
+struct Sources {
+    drap: Option<usize>,
+    extended: Option<(usize, VvcExtendedDrap)>,
+}
+
+impl Sources {
+    fn record(&mut self, index: usize, indication: VvcDependentRap) {
+        match indication {
+            VvcDependentRap::Drap => {
+                self.drap.get_or_insert(index);
+            }
+            VvcDependentRap::Extended(e) => {
+                self.extended.get_or_insert((index, e));
+            }
+        }
+    }
+
+    fn first(&self) -> usize {
+        self.drap
+            .into_iter()
+            .chain(self.extended.map(|v| v.0))
+            .min()
+            .expect("RAP signal")
+    }
+
+    fn bind(&self, region: Option<usize>, slices: std::ops::Range<usize>) -> super::RapBinding {
+        super::RapBinding {
+            region,
+            slices,
+            drap: self.drap,
+            extended: self.extended,
+        }
+    }
 }
 
 impl DrapTargets {
-    fn insert(&mut self, mut layers: u64, whole: u64, ids: &[u16], index: usize) {
+    fn insert(
+        &mut self,
+        mut layers: u64,
+        whole: u64,
+        ids: &[u16],
+        index: usize,
+        indication: VvcDependentRap,
+    ) {
         // The same expansion as Content::add. Duplicates share one source.
         while layers != 0 {
             let layer = layers.trailing_zeros() as u8;
             layers &= layers - 1;
             if whole & (1u64 << layer) != 0 {
-                self.sources.entry((layer, None)).or_insert(index);
+                self.sources
+                    .entry((layer, None))
+                    .or_default()
+                    .record(index, indication);
             } else {
                 for &id in ids {
-                    self.sources.entry((layer, Some(id))).or_insert(index);
+                    self.sources
+                        .entry((layer, Some(id)))
+                        .or_default()
+                        .record(index, indication);
                 }
             }
         }
@@ -358,9 +408,8 @@ impl DrapTargets {
         if let Some(source) = self
             .sources
             .iter()
-            .filter_map(|(&(layer, id), &index)| {
-                (id.is_none() && self.ineligible & (1u64 << layer) != 0).then_some(index)
-            })
+            .filter(|((layer, id), _)| id.is_none() && self.ineligible & (1u64 << layer) != 0)
+            .map(|(_, sources)| sources.first())
             .min()
         {
             return Err((source, Self::error()));
@@ -368,21 +417,32 @@ impl DrapTargets {
         Ok(())
     }
 
-    pub(super) fn check_slices(
-        &self,
-        picture: &super::Picture,
-    ) -> Result<(), (usize, VvcCodecError)> {
-        let header = picture.header;
-        if self.sources.is_empty() || self.ineligible & bit(header.nuh_layer_id) == 0 {
+    pub(super) fn bind(&self, picture: &mut super::Picture) -> Result<(), (usize, VvcCodecError)> {
+        if self.sources.is_empty() {
             return Ok(());
         }
-        for slice in &picture.slices {
-            if (slice.nal_unit_type != VvcNaluType::TrailNut || header.temporal_id() != 0)
-                && let Some(id) = slice.sh_subpic_id
-                && let Some(&index) = self.sources.get(&(header.nuh_layer_id.get(), Some(id)))
+        let layer = picture.header.nuh_layer_id.get();
+        if let Some(sources) = self.sources.get(&(layer, None)) {
+            picture
+                .raps
+                .push(sources.bind(None, 0..picture.slices.len()));
+        }
+        let mut start = 0;
+        for (region, group) in super::subpicture_groups(&picture.slices).enumerate() {
+            let end = start + group.len();
+            if let Some(id) = group[0].sh_subpic_id
+                && let Some(sources) = self.sources.get(&(layer, Some(id)))
             {
-                return Err((index, Self::error()));
+                if picture.header.temporal_id() != 0
+                    || group
+                        .iter()
+                        .any(|s| s.nal_unit_type != VvcNaluType::TrailNut)
+                {
+                    return Err((sources.first(), Self::error()));
+                }
+                picture.raps.push(sources.bind(Some(region), start..end));
             }
+            start = end;
         }
         Ok(())
     }
@@ -591,8 +651,8 @@ impl<'a> AuSei<'a> {
             }
             // Content::add has bounded expansion. A lone pending message
             // has at most 56 assigned layers and 1000 subpicture IDs.
-            if messages.dependent_rap_at(header, offset).is_some() {
-                self.drap.insert(layers, whole, ids, index);
+            if let Some(info) = messages.dependent_rap_at(header, offset) {
+                self.drap.insert(layers, whole, ids, index, info);
             }
         }
         Ok(timing)

@@ -1,6 +1,6 @@
 //! H.274 §§3.47 and 8.16.2. Only actual DPB releases establish
 //! consecutive pictures in the output order of one CLVS.
-use super::{OutputError, OutputResult};
+use super::{OutputError, OutputResult, VvcOrderSignal};
 use crate::VvcLayerId;
 use codec_h26x::VvcFieldInfo;
 
@@ -33,9 +33,9 @@ enum Previous<T> {
 impl<T: Copy> Previous<T> {
     fn close(self) -> OutputResult<T, ()> {
         match self {
-            Self::First { id, nal, .. } => Err(OutputError::Field {
+            Self::First { id, nal, .. } => Err(OutputError::Signal {
                 id,
-                nal,
+                signal: VvcOrderSignal::FieldPair(nal),
                 reason: "field has no matching next field in output order",
             }),
             _ => Ok(()),
@@ -50,9 +50,9 @@ impl<T: Copy> Previous<T> {
                     return match self {
                         Self::Partial => Ok(Self::Closed),
                         Self::First { bottom: first, .. } if first != bottom => Ok(Self::Closed),
-                        _ => Err(OutputError::Field {
+                        _ => Err(OutputError::Signal {
                             id,
-                            nal,
+                            signal: VvcOrderSignal::FieldPair(nal),
                             reason: "field has no matching preceding field in output order",
                         }),
                     };
