@@ -39,7 +39,7 @@ impl MpegUnitSpec {
     }
 }
 
-pub(super) fn read_ranges<F>(ranges: &[Range<usize>], read: &F) -> AnalyzerResult<Bytes>
+pub(crate) fn read_ranges<F>(ranges: &[Range<usize>], read: &F) -> AnalyzerResult<Bytes>
 where
     F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
 {
@@ -109,25 +109,40 @@ pub(super) fn index_annex_b(
         }
         let nal = &payload[range.clone()];
         let (packet, ranges) = locate(range);
-        if ranges.iter().map(Range::len).sum::<usize>() != nal.len() {
-            return Err(AnalyzerError::InvalidRange(
-                "missing MPEG NAL fragment".to_owned(),
-            ));
-        }
-        let span = span_of(&ranges);
-        let id = SubUnitId(draft.sub_units.len() as u32);
-        let (mut sub, _) = sample.index(id, frame_id, span.start, nal, is_hevc);
-        sub.byte_range = span.clone();
-        let target = sub.inspect_target;
-        draft.sub_units.push(sub);
-        sub_ids.push(id);
-        projected.push(MpegUnitSpec {
-            unit: id,
-            packet,
-            target,
-            ranges,
-            span,
-        });
+        let unit = index_nal(draft, frame_id, is_hevc, &mut sample, nal, packet, ranges)?;
+        sub_ids.push(unit.unit);
+        projected.push(unit);
     }
     Ok(())
+}
+
+/// Project a known NAL boundary, including parameter-only PES observations
+/// that do not own a sample or any of the surrounding elementary stream.
+pub(super) fn index_nal(
+    draft: &mut IngestDraft,
+    frame_id: FrameId,
+    is_hevc: bool,
+    sample: &mut NaluSample,
+    nal: &[u8],
+    packet: Option<PacketId>,
+    ranges: Vec<Range<usize>>,
+) -> AnalyzerResult<MpegUnitSpec> {
+    if ranges.iter().map(Range::len).sum::<usize>() != nal.len() {
+        return Err(AnalyzerError::InvalidRange(
+            "missing MPEG NAL fragment".to_owned(),
+        ));
+    }
+    let span = span_of(&ranges);
+    let id = SubUnitId(draft.sub_units.len() as u32);
+    let (mut sub, _) = sample.index(id, frame_id, span.start, nal, is_hevc);
+    sub.byte_range = span.clone();
+    let target = sub.inspect_target;
+    draft.sub_units.push(sub);
+    Ok(MpegUnitSpec {
+        unit: id,
+        packet,
+        target,
+        ranges,
+        span,
+    })
 }

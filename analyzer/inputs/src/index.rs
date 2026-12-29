@@ -54,6 +54,13 @@ impl SessionIndex {
             .container_configs
             .mp4
             .parameters
+            .committed
+            .bind(&mut index.analyzers);
+        draft
+            .container_configs
+            .mpegts
+            .parameters
+            .committed
             .bind(&mut index.analyzers);
         index.navigation = Navigation::link(
             has_packet_arrivals,
@@ -106,9 +113,9 @@ impl SessionIndex {
                 });
                 Ok(RecordPolicy {
                     recovered_key,
-                    decode_us: format.has_dts().then_some(dts_us),
+                    decode_us: (format.has_dts() && !metadata.untimed).then_some(dts_us),
                     clock_period: record.epoch,
-                    presentation: format.has_pts(time),
+                    presentation: !metadata.untimed && format.has_pts(time),
                     configuration,
                     fragmented: fragmented(format, frame),
                 })
@@ -230,11 +237,7 @@ impl crate::SessionQueries for SessionIndex {
             .mpegps
             .get(&unit.frame_id)
             .and_then(|record| record.unit(unit.id))
-            .or_else(|| {
-                self.container_configs
-                    .mpegts
-                    .vvc_unit(unit.frame_id, unit.id)
-            })
+            .or_else(|| self.container_configs.mpegts.unit(unit.frame_id, unit.id))
             .map(|spec| spec.ranges.as_slice())
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {

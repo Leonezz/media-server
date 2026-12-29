@@ -326,6 +326,17 @@ configuration. A citation alone says nothing about which checks ran.
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
   and the parameter sets needed for decoding. The first resolved picture supplies
   the track's visible dimensions. Trailing zero bytes belong to the packet.
+- **AVC and HEVC in MPEG-TS.** The [demuxer](../adapters/mpegts/src/demux/parameters.rs)
+  records parameter decisions in PES order, including PES packets without a picture.
+  The [TS index](inputs/src/index/parameters/mpegts.rs) binds those decisions to the
+  original NAL fragments. Standalone parameters have untimed records. A synthesized
+  configuration refers to the contributing units only when the demuxer includes
+  them in the delivered configuration. A slice can therefore use a PPS from an
+  earlier PES and a newer SPS with the same ID as its predecessor.
+  Live capture associates pending observations with the next delivered picture.
+  A missing update or a recording limit breaks the known chain of owners. Queries
+  retain confirmed uses and report partial coverage. Reference pictures follow
+  the selected video stream's continuity, independently of the parameter table.
 - **VVC and AV2.** The [elementary readers](inputs/src/ingest/elementary.rs)
   keep one untimed record per VVC Annex B NAL or length-prefixed AV2 OBU.
   The assembly index binds each resolved picture to its coded units and the

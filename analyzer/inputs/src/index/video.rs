@@ -88,14 +88,21 @@ impl Lists {
                     timeline.discontinuity(frame.id);
                 }
             }
-            let timeline = self.parameters.entry(frame.track_id).or_default();
             let Ok(units) = projection else {
-                timeline.discontinuity(frame.id);
+                if committed.is_none() {
+                    self.parameters
+                        .entry(frame.track_id)
+                        .or_default()
+                        .discontinuity(frame.id);
+                }
                 self.references
                     .reject(frame, crate::ReferenceError::Damaged { frame: frame.id });
                 return None;
             };
-            if let Err(error) = timeline.observe_projected(record, units) {
+            if committed.is_none()
+                && let timeline = self.parameters.entry(frame.track_id).or_default()
+                && let Err(error) = timeline.observe_projected(record, units)
+            {
                 timeline.discontinuity(frame.id);
                 self.references.reject(frame, error);
                 return None;
@@ -153,7 +160,7 @@ impl Lists {
 }
 
 impl NalVideo {
-    pub(super) fn bind_mp4(
+    pub(super) fn bind_container(
         &mut self,
         timelines: HashMap<TrackId, parameters::ParameterTimeline>,
         publications: HashMap<FrameId, InBandConfiguration>,
@@ -167,6 +174,22 @@ impl NalVideo {
             .parameters
             .values()
             .chain(self.lists.committed.values())
+    }
+
+    pub(super) fn unobserved_parameter_records(&self) -> usize {
+        self.timelines()
+            .map(|t| t.unobserved.saturating_add(t.awaiting_sources.len()))
+            .fold(0, usize::saturating_add)
+    }
+
+    pub(super) fn first_unobserved_record(&self) -> Option<FrameId> {
+        self.timelines()
+            .flat_map(|t| {
+                t.first_unobserved
+                    .into_iter()
+                    .chain(t.awaiting_sources.iter().next().copied())
+            })
+            .min()
     }
 
     pub(super) fn first_omitted_change(&self) -> Option<FrameId> {

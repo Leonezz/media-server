@@ -1,3 +1,5 @@
+mod ts_parameters;
+
 use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
@@ -447,7 +449,8 @@ pub struct LiveSessionAccumulator {
     mp4_streams: HashMap<TapUnitId, Mp4Stream>,
     ts_epoch: u64,
     ts_vvc: analyzer_inputs::ingest::mpegts::VvcIndex,
-    ts_vvc_tracks: HashMap<u16, TrackId>,
+    ts_video_tracks: HashMap<(u16, CodecKind), TrackId>,
+    ts_parameters: ts_parameters::VideoSources,
     ts_delivered: usize,
     ts_pmt_pid: Option<u16>,
     ts_pat_asm: LivePsiAssembler,
@@ -550,7 +553,8 @@ impl LiveSessionAccumulator {
             mp4_streams: HashMap::new(),
             ts_epoch: 0,
             ts_vvc: Default::default(),
-            ts_vvc_tracks: HashMap::new(),
+            ts_video_tracks: HashMap::new(),
+            ts_parameters: Default::default(),
             ts_delivered: 0,
             ts_pmt_pid: None,
             ts_pat_asm: LivePsiAssembler::default(),
@@ -764,6 +768,13 @@ impl LiveSessionAccumulator {
         if !self.ts_media.contains_key(&seq) {
             return;
         }
+        let mut links_published_prefix = false;
+        for unit in ts_parameters::standalone_packets(&pending.source) {
+            let Some(packet) = self.lineage.packets.get(unit) else {
+                return;
+            };
+            links_published_prefix |= (packet.0 as usize) < self.published_packets;
+        }
         let Some(packets) = units
             .iter()
             .map(|u| self.lineage.packets.get(u).copied())
@@ -771,7 +782,7 @@ impl LiveSessionAccumulator {
         else {
             return;
         };
-        let missing_fragments = pending.missing_fragments;
+        let mut missing_fragments = pending.missing_fragments;
         let origin = self
             .lineage
             .frames
@@ -780,6 +791,7 @@ impl LiveSessionAccumulator {
             .source;
         let media = self.ts_media.remove(&seq).expect("checked");
         let source_pid = match &origin {
+            Some(TapFrameSource::MpegTsVideo(video)) => Some(video.pid),
             Some(TapFrameSource::MpegTsVvc(vvc)) => Some(vvc.pid),
             Some(TapFrameSource::MpegTsVvcConfig { pid, .. }) => Some(*pid),
             _ => None,
@@ -840,16 +852,51 @@ impl LiveSessionAccumulator {
             }
             StreamMediaFrame::Metadata { .. } => return,
         };
-        let frame_id = FrameId(self.draft.frames.len() as u32);
         let is_video_cfg = matches!(media, StreamMediaFrame::VideoConfig { .. });
         let is_audio_cfg = matches!(media, StreamMediaFrame::AudioConfig { .. });
+        let source = self.wire_buf.snapshot("");
+        links_published_prefix |= packets
+            .iter()
+            .any(|id| (id.0 as usize) < self.published_packets);
+        let (mut video, origin) = if let Some(TapFrameSource::MpegTsVideo(video)) = origin {
+            if video.missing_packets != 0 {
+                missing_fragments = missing_fragments
+                    .saturating_add(u16::try_from(video.missing_packets).unwrap_or(u16::MAX));
+            }
+            (Some(*video), None)
+        } else {
+            (None, origin)
+        };
+        let sample = if matches!(media, StreamMediaFrame::Video { .. })
+            && matches!(
+                self.draft.tracks[track_id.0 as usize].codec,
+                analyzer_inputs::codecs::AVC | analyzer_inputs::codecs::HEVC
+            ) {
+            // Only replay an already visible prefix. Regular parameter-only
+            // records in a new batch can use the incremental index.
+            links_published_prefix |= self
+                .ts_parameters
+                .has_published_configuration(track_id, self.published_frames);
+            Some(self.ts_parameters.sample(
+                &mut self.draft,
+                track_id,
+                video.take(),
+                &self.lineage.packets,
+                &source,
+            ))
+        } else {
+            None
+        };
+        let frame_id = FrameId(self.draft.frames.len() as u32);
+        let publication = match &media {
+            StreamMediaFrame::VideoConfig { config, .. } if video.is_some() => {
+                analyzer_inputs::ingest::mpegts::ParameterPublication::from_config(frame_id, config)
+            }
+            _ => None,
+        };
         let vcfg = self.ts_video_cfg.get(&track_id).copied();
         let acfg = self.ts_audio_cfg.get(&track_id).copied();
         let audio_cursor = self.ts_audio_cursors.entry(track_id).or_default();
-        let source = self.wire_buf.snapshot("");
-        let links_published_packets = packets
-            .iter()
-            .any(|id| (id.0 as usize) < self.published_packets);
         let result = if let Some(TapFrameSource::MpegTsVvc(origin)) = origin {
             let origin = *origin;
             let transport = analyzer_inputs::ingest::mpegts::VvcTransport {
@@ -906,11 +953,23 @@ impl LiveSessionAccumulator {
         }
         match result {
             Ok(_) => {
-                if links_published_packets {
+                if links_published_prefix {
                     self.builder.mark_prefix_changed();
                 }
                 self.ts_delivered += 1;
+                if let Some(pes) = sample {
+                    analyzer_inputs::ingest::mpegts::record_video_parameters(
+                        &mut self.draft,
+                        frame_id,
+                        pes,
+                        &|r| source.slice_bytes(r),
+                    );
+                }
                 if is_video_cfg {
+                    if let (Some(origin), Some(publication)) = (video, publication) {
+                        self.ts_parameters
+                            .configuration(track_id, publication, origin);
+                    }
                     self.ts_video_cfg.insert(track_id, frame_id);
                 } else if is_audio_cfg {
                     self.ts_audio_cfg.insert(track_id, frame_id);
@@ -1118,20 +1177,23 @@ impl LiveSessionAccumulator {
     }
 
     fn ts_video_track(&mut self, codec: &CodecKind, pid: Option<u16>) -> TrackId {
-        let Some(pid) = pid.filter(|_| *codec == analyzer_inputs::codecs::VVC) else {
+        let Some(pid) = pid else {
             return self.video_track(codec, None);
         };
-        let id = *self.ts_vvc_tracks.entry(pid).or_insert_with(|| {
-            let tracks = &mut self.draft.tracks;
-            let id = Self::add_track(
-                tracks,
-                TrackKind::Video,
-                codec.clone(),
-                format!("Live Video (VVC, PID 0x{pid:04x})"),
-            );
-            tracks[id.0 as usize].source_track_id = Some(pid.into());
-            id
-        });
+        let id = *self
+            .ts_video_tracks
+            .entry((pid, codec.clone()))
+            .or_insert_with(|| {
+                let tracks = &mut self.draft.tracks;
+                let id = Self::add_track(
+                    tracks,
+                    TrackKind::Video,
+                    codec.clone(),
+                    format!("Live Video ({}, PID 0x{pid:04x})", codec.short_name()),
+                );
+                tracks[id.0 as usize].source_track_id = Some(pid.into());
+                id
+            });
         self.video_track_idx = Some(id.0 as usize);
         id
     }
@@ -1425,7 +1487,11 @@ impl LiveSessionAccumulator {
                     Some(TapFrameSource::IsoBmff(s)) => Some(&s.init),
                     _ => None,
                 };
-                for &unit in units.iter().chain(init) {
+                for &unit in units
+                    .iter()
+                    .chain(init)
+                    .chain(ts_parameters::standalone_packets(&source))
+                {
                     if !self.lineage.packets.contains_key(&unit) {
                         self.lineage
                             .waiting
@@ -2789,7 +2855,7 @@ impl LiveSessionAccumulator {
                 .draft
                 .frames
                 .iter()
-                .any(|f| f.kind != FrameKind::Config)
+                .any(|f| !matches!(f.kind, FrameKind::Config | FrameKind::Unit))
             {
                 return Err(analyzer_core::AnalyzerError::UnsupportedFormat(
                     "the recording contains no MPEG-TS media samples".into(),

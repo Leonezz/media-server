@@ -38,30 +38,15 @@ struct Track {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Mp4Parameters {
     tracks: HashMap<TrackId, Track>,
-    avc: HashMap<TrackId, ParameterTimeline>,
-    hevc: HashMap<TrackId, ParameterTimeline>,
-    publications: HashMap<FrameId, InBandConfiguration>,
+    pub(crate) committed: super::ContainerParameters,
 }
 
 impl Mp4Parameters {
     pub(crate) fn resets_description(&self, frame: FrameId) -> bool {
-        self.publications
+        self.committed
+            .publications
             .get(&frame)
             .is_some_and(|commit| commit.reset)
-    }
-
-    /// Share persistent tables with the installed providers. A frozen or
-    /// incremental index never sees changes from a later ingest.
-    pub(crate) fn bind(&self, analyzers: &mut crate::TrackAnalyzers) {
-        for (codec, timelines) in [(codecs::AVC_ID, &self.avc), (codecs::HEVC_ID, &self.hevc)] {
-            if !timelines.is_empty()
-                && let Some(provider) = analyzers.video_mut(codec)
-                && let Some(video) = (provider as &mut dyn std::any::Any)
-                    .downcast_mut::<crate::index::video::NalVideo>()
-            {
-                video.bind_mp4(timelines.clone(), self.publications.clone());
-            }
-        }
     }
 
     /// A physical header is already validated by the adapter. Seed from
@@ -74,8 +59,8 @@ impl Mp4Parameters {
         config: &VideoConfig,
     ) {
         let timeline = match frame.codec {
-            codecs::AVC => self.avc.entry(frame.track_id).or_default(),
-            codecs::HEVC => self.hevc.entry(frame.track_id).or_default(),
+            codecs::AVC => self.committed.avc.entry(frame.track_id).or_default(),
+            codecs::HEVC => self.committed.hevc.entry(frame.track_id).or_default(),
             _ => return,
         };
         let start = frame.payload_range.start;
@@ -123,13 +108,13 @@ impl Mp4Parameters {
             return;
         }
         let timeline = match frame.codec {
-            codecs::AVC => self.avc.entry(frame.track_id).or_default(),
-            codecs::HEVC => self.hevc.entry(frame.track_id).or_default(),
+            codecs::AVC => self.committed.avc.entry(frame.track_id).or_default(),
+            codecs::HEVC => self.committed.hevc.entry(frame.track_id).or_default(),
             _ => return,
         };
         let state = self.tracks.entry(frame.track_id).or_default();
         if let Some(publication) = state.commit(timeline, frame, description, config, batch) {
-            self.publications.insert(frame.id, publication);
+            self.committed.publications.insert(frame.id, publication);
         }
     }
 }
@@ -302,14 +287,15 @@ mod tests {
         let original = &configs.mp4.parameters;
         assert!(
             original
+                .committed
                 .publications
                 .values()
                 .any(|update| !update.units.is_empty())
         );
-        let replay = |committed: &Mp4Parameters| {
+        let replay = |parameters: &Mp4Parameters| {
             let mut providers = crate::index::analyzers();
             let mut graph = PresentationIndex::default();
-            committed.bind(&mut providers);
+            parameters.committed.bind(&mut providers);
             for frame in &session.frames {
                 let m = configs.metadata(frame.id);
                 providers
@@ -332,7 +318,7 @@ mod tests {
             graph
         };
         let mut trimmed = original.clone();
-        for (_, update) in trimmed.publications.iter_mut() {
+        for (_, update) in trimmed.committed.publications.iter_mut() {
             update.units = Arc::from([]);
         }
         let retained = replay(&trimmed);
@@ -358,7 +344,7 @@ mod tests {
         );
         // An actual reset between fields must not be treated like an
         // omitted origin, even with matching description and generation.
-        for (_, update) in trimmed.publications.iter_mut() {
+        for (_, update) in trimmed.committed.publications.iter_mut() {
             update.reset = true;
         }
         assert!(replay(&trimmed).pictures().len() < retained.pictures().len());
