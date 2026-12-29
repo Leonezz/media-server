@@ -10,7 +10,7 @@ use oxideav_h266::{
     affine_merge::{
         AffineCpRecord, AffineMergeCandidate, ConstructedAffineFlags, InheritedAffineCandidate,
         MAX_SUBBLOCK_MERGE_CAND,
-        SubblockMergeCandidateKind::{Const, InheritedA, InheritedB, Zero},
+        SubblockMergeCandidateKind::{self, Const, InheritedA, InheritedB, Zero},
         SubblockMergeList, SubblockMergeListInputs, affine_neighbour_positions,
         build_subblock_merge_cand_list, derive_constructed_affine_merge_candidates,
     },
@@ -155,18 +155,24 @@ pub(super) fn resampled<R>(
         walker.sps().tool_flags.six_param_affine_enabled_flag,
         walker.cu_tool_flags().max_num_subblock_merge_cand,
     );
-    let selected = resampled_candidate(&list, info.inter.merge_data.merge_subblock_idx)?;
+    let (_, selected) = spatial_candidate(&list, info.inter.merge_data.merge_subblock_idx)?;
     Affine::merge(walker, refs, selected)
 }
 
-fn resampled_candidate(list: &SubblockMergeList, index: u32) -> Result<AffineMergeCandidate> {
-    match list.pick(index) {
-        Some((Zero | Const(1 | 5 | 6), selected)) => Ok(selected),
-        Some((InheritedA | InheritedB, _)) => {
-            Err(DecodeError::Unsupported("scaled inherited affine merge"))
-        }
-        _ => Err(DecodeError::InconsistentPicture),
+// §§8.5.5.2, 8.5.5.5 and 8.5.5.6. RPR changes the sampling
+// grid, not the inherited control points. Preserve the neighbour's
+// full list identity, model and BCW just as for a native reference.
+fn spatial_candidate(
+    list: &SubblockMergeList,
+    index: u32,
+) -> Result<(SubblockMergeCandidateKind, AffineMergeCandidate)> {
+    let (kind, selected) = list.pick(index).ok_or(DecodeError::InconsistentPicture)?;
+    if !matches!(kind, InheritedA | InheritedB | Const(1 | 5 | 6) | Zero) {
+        return Err(DecodeError::Unsupported(
+            "inter-layer temporal affine candidate",
+        ));
     }
+    Ok((kind, selected))
 }
 
 pub(super) fn prepare<R>(
@@ -268,15 +274,8 @@ fn dispatch(
     }
     let coded = candidates(info, spatial, coded_sb, coded_br, six, max);
     let index = info.inter.merge_data.merge_subblock_idx;
-    let (kind, selected) = coded.pick(index).ok_or(DecodeError::InconsistentPicture)?;
-    // Inherited A/B and Const1/5/6 depend only on spatial inputs.
-    // All Zero slots have identical flags, indices, BCW and CPMVs.
-    // Never exchange candidate kinds merely because grids coincide.
-    if !matches!(kind, InheritedA | InheritedB | Const(1 | 5 | 6) | Zero) {
-        return Err(DecodeError::Unsupported(
-            "inter-layer temporal affine candidate",
-        ));
-    }
+    // Never exchange candidate kinds merely because their grids coincide.
+    let (kind, selected) = spatial_candidate(&coded, index)?;
     let native = candidates(info, spatial, native_sb, native_br, six, max);
     let mut view = *info;
     if native.kinds[index as usize] != kind {
@@ -497,14 +496,11 @@ mod tests {
             assert_eq!(cand.cpmvs_l0.cpmvs, zero.cpmvs_l0.cpmvs);
             assert_eq!(cand.cpmvs_l1.cpmvs, zero.cpmvs_l1.cpmvs);
         }
+        for (i, kind) in [InheritedA, Const(5), Zero].into_iter().enumerate() {
+            assert_eq!(spatial_candidate(&list, i as u32).unwrap().0, kind);
+        }
         assert!(matches!(
-            resampled_candidate(&list, 0),
-            Err(DecodeError::Unsupported("scaled inherited affine merge"))
-        ));
-        resampled_candidate(&list, 1).unwrap();
-        resampled_candidate(&list, 2).unwrap();
-        assert!(matches!(
-            resampled_candidate(&list, 5),
+            spatial_candidate(&list, 5),
             Err(DecodeError::InconsistentPicture)
         ));
     }

@@ -657,6 +657,40 @@ fn scaled_affine_const6_replays_each_luma_cell_from_the_same_middle_record() {
 }
 
 #[test]
+fn scaled_inherited_affine_keeps_the_original_middle_record_across_two_cus() {
+    // The VTM 24.0 upper layer has no TMVP and a 62×64 scaling window.
+    // Re-encode just the final two affine indices to inherit B0 then A1.
+    let mut above = AFFINE_ABOVE.to_vec();
+    above[707..712].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
+    for start in [1151, 1502] {
+        above[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x5b, 0xe0]);
+    }
+    above[674..682].copy_from_slice(&[0x0a, 0xba, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
+    above[820..823].copy_from_slice(&[0x64, 0x1d, 0xe8]);
+    let s = open("inherited.vvc", ended(&without_hashes(&above)));
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let last = ready(&mut cursor, &s, 8);
+    let DecodeState::Ready(image) = select(&mut cursor, &s, 2) else {
+        panic!("missing resampled inherited affine PU")
+    };
+    assert!(image.picture_hash.is_none());
+    let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+    for (x, y, dx_16, dy_16) in [(0, 32, 192, -98), (32, 32, 48, -114), (60, 60, -64, -254)] {
+        assert_eq!(units.at(x, y).unwrap().motion, SpatialMotion::Subblock);
+        let mv = SpatialTranslation {
+            source: ReferenceSource::Coded(frames[1].record),
+            poc: 0,
+            slot: 0,
+            dx_16,
+            dy_16,
+        };
+        assert_eq!(units.subblock_at(x, y).unwrap().vectors, [Some(mv), None]);
+    }
+    assert_eq!(ready(&mut cursor, &s, 8), last);
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -668,25 +702,24 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let mut scaled = scaled_affine_pairs();
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
-    // Recode the three upper PHs without TMVP and remove each SH's
-    // collocated-list bit. All CABAC bytes remain unchanged.
+    // Disable upper TMVP, use a 62×64 scaling window and signal
+    // explicit, default weights in all upper slices (VTM 24.0).
     let mut data = AFFINE_INHERITED.to_vec();
-    data[608..613].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
-    for start in [928, 1221] {
-        data[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x58, 0xde]);
+    data[558] = 0x55;
+    for start in [1221, 928] {
+        data.splice(start..start + 4, [0xd1, 0x2b, 0x5b, 0x03, 0x78]);
     }
-    // The 62×64 upper PPS window puts Zero and Const5 before
-    // an unsupported InheritedA with exactly the same zero CPMVs.
+    data.splice(608..613, [0x68, 0x92, 0xd6, 0xc0, 0x7f, 0x80]);
     data.splice(
         575..583,
-        [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
+        [0x0a, 0xba, 0xe4, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
     );
     let unsupported = without_hashes(&data);
     for (bad, failed, reason) in [
         (
             unsupported.as_slice(),
             2,
-            Some("scaled inherited affine merge"),
+            Some("RPR subblock, geometric or combined prediction"),
         ),
         (truncated.as_slice(), 1, None),
         (damaged.as_slice(), 2, None),
