@@ -161,6 +161,15 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn omnidirectional(&self, layer: VvcLayerId) -> crate::access::VvcOmnidirectionalSources {
         self.targets.omni_sources(layer, true)
     }
+    /// Local CTI declarations by ID for this target in the physical AU,
+    /// including partial coverage. Resolve the original payload before OLS
+    /// extraction or any rewriting of its scalable nesting carrier.
+    pub fn colour_transforms(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl ExactSizeIterator<Item = crate::access::VvcColourTransformUpdate> + '_ {
+        self.targets.colour_transforms(layer, true)
+    }
     /// Static display metadata for a present layer before OLS extraction.
     /// Local sources address the entire AU, including other carrier layers.
     pub fn lighting(&self, layer: VvcLayerId) -> crate::access::VvcLighting {

@@ -18,6 +18,7 @@ mod packing;
 mod regions;
 mod source_timing;
 mod subpictures;
+mod transforms;
 
 #[allow(dead_code)]
 #[path = "../../tests/support/refresh.rs"]

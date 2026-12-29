@@ -113,6 +113,7 @@ impl ArraySignal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PictureSignal {
+    Transform(u32, VvcDisplayUpdate<bool>),
     AmbientViewing(super::VvcAmbientViewing),
     ContentLight(crate::ContentLight),
     Transfer(VvcAlternativeTransfer),
@@ -127,6 +128,16 @@ pub(super) enum PictureSignal {
 impl PictureSignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
+            SeiData::Codec(VvcSeiPayload::ColourTransformInfo(info)) if !info.ignored() => {
+                Some(Self::Transform(
+                    info.colour_transform_id,
+                    VvcDisplayUpdate::decoded(
+                        info.transform
+                            .as_ref()
+                            .map(|v| v.colour_transform_persistence_flag),
+                    ),
+                ))
+            }
             SeiData::Codec(VvcSeiPayload::AmbientViewing(value)) => {
                 Some(Self::AmbientViewing(*value))
             }
@@ -204,6 +215,17 @@ impl VvcSeiMessages {
         }
         match self.picture_signal_at(offset)? {
             PictureSignal::Field(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// H.274 §8.26.2 CTI ID and cancellation or persistence flag at a
+    /// logical payload offset from [`Self::layer_payloads`]. Includes
+    /// detail-omitted messages. Reserved and malformed messages do not
+    /// supply updates. The caller must still exclude monochrome targets.
+    pub fn colour_transform_at(&self, offset: u32) -> Option<(u32, VvcDisplayUpdate<bool>)> {
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Transform(id, update) => Some((id, update)),
             _ => None,
         }
     }
@@ -749,11 +771,11 @@ impl VvcSeiMessages {
 }
 
 // D.2.2 compares layer-targeted content within an AU, independently of
-// the PU repetition limit. 211 has a separate rule keyed by nnpfa_target_id.
+// the PU repetition limit. CTI (142) instead compares only equal IDs
+// under H.274 §8.26.2. 211 has a separate rule keyed by nnpfa_target_id.
 // OLS timing and DU messages need different association information.
 fn layer_content(kind: u32) -> bool {
-    nesting::vcl_associated(kind)
-        && !matches!(kind, 132 | 142 | 201 | 210 | 211 | 213 | 214 | 219..=224)
+    nesting::vcl_associated(kind) && !matches!(kind, 132 | 201 | 210 | 211 | 213 | 214 | 219..=224)
 }
 
 // Additional target layers only. D.6.2 also includes the NAL layer itself.
@@ -1052,7 +1074,8 @@ impl VvcSeiMessages {
         direct.into_iter().chain(retained).chain(omitted)
     }
 
-    /// D.2.2 layer-associated payloads subject to content equality. The
+    /// Layer-associated payloads subject to content equality (D.2.2, or
+    /// only within the same CTI ID for H.274 §8.26.2). The
     /// tuple gives the header, logical RBSP byte offset, candidate layer
     /// mask (intersect with the active layers), and targeted subpicture IDs.
     /// An empty ID list covers the layer. D.6.2 makes every list cover a

@@ -12,6 +12,7 @@ mod regions;
 mod targets;
 mod timing;
 mod transfer;
+mod transforms;
 pub(in crate::access) use alpha::ActivePictures;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
@@ -23,6 +24,8 @@ pub(crate) use omni::Grid as OmniGrid;
 pub(in crate::access) use targets::PictureTargets;
 pub(crate) use targets::{OmniInput, OutputSignals};
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
+pub(crate) use transforms::TransformGroup;
+pub use transforms::{VvcColourTransformState, VvcColourTransformUpdate};
 
 use crate::{
     VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSyntax,
@@ -175,6 +178,7 @@ const MAX_AU_TARGETS: usize = VvcSeiMessages::MAX_LAYER_TARGETS;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Scope {
     Layer(u32),
+    Transform { layer: u32, id: u32 },
     Ols(u16),
     Du { class: u16, index: u32 },
 }
@@ -220,6 +224,7 @@ impl Content {
         mut layers: u64,
         single: u64,
         ids: &[u16],
+        transform_id: Option<u32>,
     ) -> VvcCodecResult<()> {
         self.charge(
             (layers & single).count_ones() as usize
@@ -234,7 +239,9 @@ impl Content {
             } else {
                 ids
             };
-            if !self.agrees(kind, Scope::Layer(layer), ids, value) {
+            let scope =
+                transform_id.map_or(Scope::Layer(layer), |id| Scope::Transform { layer, id });
+            if !self.agrees(kind, scope, ids, value) {
                 return Err(VvcCodecError::picture(
                     "different SEI payloads for the same AU target",
                 ));
@@ -252,6 +259,7 @@ struct Pending<'a> {
     offset: u32,
     layers: u64,
     ids: &'a [u16],
+    transform_id: Option<u32>,
 }
 
 // D.6.2. Track the width even for a singleton layer. Only a layer
@@ -518,6 +526,7 @@ pub(in crate::access) struct AuSei<'a> {
     layers: u64,
     single: u64,
     pending: Option<Pending<'a>>,
+    transforms: transforms::Pending,
     content: Content,
     pub(in crate::access) drap: DrapTargets,
 }
@@ -589,6 +598,7 @@ impl<'a> AuSei<'a> {
             layers,
             single,
             pending: None,
+            transforms: transforms::Pending::default(),
             content: Content::default(),
             drap: DrapTargets::default(),
         }
@@ -661,6 +671,7 @@ impl<'a> AuSei<'a> {
         self.targets.lighting.active = self.nesting.transfer.lighting.clone();
         self.targets.exposure = self.nesting.transfer.shutter.clone();
         self.targets.preferred = self.nesting.transfer.active.clone();
+        self.targets.transforms = self.transforms.finish();
         Ok(CheckedSei {
             nesting: self.nesting,
             drap: self.drap,
@@ -713,7 +724,21 @@ impl<'a> AuSei<'a> {
         )?;
         for (header, offset, mask, ids) in messages.layer_payloads(nal.header().nuh_layer_id.get())
         {
-            let layers = mask & self.layers;
+            let mut layers = mask & self.layers;
+            // D.2.2 excludes CTI from blanket equality. H.274 §8.26.2
+            // compares only equal IDs on intersecting picture targets.
+            let transform = if header.kind == codec_h26x::VvcColourTransformInfo::PAYLOAD_TYPE {
+                let Some(update) = messages.colour_transform_at(offset) else {
+                    continue;
+                };
+                layers &= self
+                    .transforms
+                    .layers(self.timing.pictures.as_ref(), self.targets.packing.layers);
+                Some(update)
+            } else {
+                None
+            };
+            let transform_id = transform.map(|(id, _)| id);
             if layers == 0 {
                 continue;
             }
@@ -761,6 +786,7 @@ impl<'a> AuSei<'a> {
                     first.layers,
                     self.single,
                     first.ids,
+                    first.transform_id,
                 )?;
                 if std::ptr::eq(first.nal, nal) {
                     bytes = Some(first_rbsp);
@@ -772,12 +798,13 @@ impl<'a> AuSei<'a> {
                     offset,
                     layers,
                     ids,
+                    transform_id,
                 });
             }
             if self.pending.is_none() {
                 let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
                 self.content
-                    .add(header.kind, data, layers, self.single, ids)?;
+                    .add(header.kind, data, layers, self.single, ids, transform_id)?;
             }
             // Content::add has bounded expansion. A lone pending message
             // has at most 56 assigned layers and 1000 subpicture IDs.
@@ -789,6 +816,10 @@ impl<'a> AuSei<'a> {
                 kept: index,
                 offset,
             };
+            if let Some(update) = transform {
+                self.transforms.insert(layers, whole, source, update);
+                continue;
+            }
             if let Some((kind, _)) = messages.omnidirectional_at(header, offset) {
                 let present = layers & self.targets.packing.layers;
                 if present != 0 {
@@ -1026,14 +1057,14 @@ mod tests {
         let layers = u64::from(u32::MAX);
         for _ in 0..32 {
             content
-                .add(147, Bytes::from_static(&[18]), layers, 0, &ids)
+                .add(147, Bytes::from_static(&[18]), layers, 0, &ids, None)
                 .unwrap();
         }
         assert_eq!(content.work, MAX_AU_TARGETS);
         assert_eq!(content.values.len(), 1);
         assert_eq!(content.targets.len(), 32);
         assert!(matches!(
-            content.add(147,Bytes::from_static(&[18]),1,1,&ids),
+            content.add(147,Bytes::from_static(&[18]),1,1,&ids,None),
             Err(VvcCodecError::Wire(WireCodecError::LengthOverflow{value,max}))
               if value==MAX_AU_TARGETS+1 && max==MAX_AU_TARGETS
         ));

@@ -15,6 +15,7 @@ mod picture_timing;
 mod shutter;
 mod subpicture;
 mod transfer;
+mod transforms;
 
 const GROUPED: &[u8] = include_bytes!("../../../tests/vtm-grouped.vvc");
 const SEPARATE: &[u8] = include_bytes!("../../../tests/vtm-ols.vvc");

@@ -23,6 +23,7 @@ pub use alpha::{
 };
 pub use display::{VvcDisplayOutput, VvcDisplayState, VvcFramePackingOutput};
 use dpb::Dpb;
+pub use fields::VvcColourTransformsOutput;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
 pub use masks::{VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState};
@@ -140,6 +141,9 @@ pub struct VvcOutputBatch<T> {
     /// Includes inherited models, partial scope and explicit cancellations.
     /// Hidden and discarded pictures do not participate.
     pub film_grain: Vec<VvcFilmGrainOutput<T>>,
+    /// CTI groups in actual release order, with the originating picture.
+    /// These declarations do not modify the nominal VUI or decoded samples.
+    pub colour_transforms: Vec<VvcColourTransformsOutput<T>>,
     /// H.274 §8.6.2. Frame packing in release order, including
     /// cancellation, inheritance and uncertain subpicture coverage.
     /// Does not change output timing or combine the constituent views.
@@ -195,6 +199,7 @@ impl<T> VvcOutputBatch<T> {
             alpha_channel: Vec::new(),
             alpha_samples: Vec::new(),
             film_grain: Vec::new(),
+            colour_transforms: Vec::new(),
             frame_packing: Vec::new(),
             omnidirectional: Vec::new(),
             display_orientation: Vec::new(),

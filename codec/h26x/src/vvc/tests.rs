@@ -1,5 +1,6 @@
 mod acquisition;
 mod annotated_regions;
+mod colour_transform;
 mod depth;
 mod film_grain;
 mod indications;

@@ -24,6 +24,7 @@ pub(crate) struct OmniInput<'a> {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
+    pub transforms: Option<&'a super::TransformGroup>,
     pub omni: OmniInput<'a>,
     pub packing: Local<codec_h26x::VvcFramePacking>,
     pub source_timing: Local<VvcDisplayUpdate<VvcSourcePictureTiming>>,
@@ -43,6 +44,7 @@ pub(crate) struct OutputSignals<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(super) transforms: super::transforms::Groups,
     pub(super) omni: Option<Box<super::omni::OmniTargets>>,
     pub(in crate::access) lighting: super::lighting::Lighting,
     pub(in crate::access) packing: Targets<codec_h26x::VvcFramePacking>,
@@ -71,6 +73,7 @@ impl Default for PictureTargets {
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            transforms: super::transforms::Groups::default(),
             omni: None,
             lighting: super::lighting::Lighting::new(present),
             packing: Targets::new(present),
@@ -103,6 +106,7 @@ impl PictureTargets {
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
         self.lighting.heap_bytes()
+            + self.transforms.heap_bytes()
             + self.omni.as_ref().map_or(0, |signals| signals.heap_bytes())
             + self.packing.retained_heap_bytes()
             + self.source_timing.retained_heap_bytes()
@@ -130,7 +134,7 @@ impl PictureTargets {
     }
 
     pub(in crate::access) fn signals<'a, T>(
-        &self,
+        &'a self,
         config: &VvcConfig,
         units: &'a [(VvcNalUnit, T)],
         sdi: &'a SdiBinding,
@@ -149,6 +153,7 @@ impl PictureTargets {
             omni.viewport = at(&t.viewport);
         }
         OutputSignals {
+            transforms: self.transforms.get(layer),
             omni,
             packing: self.packing.local(layer),
             source_timing: self.source_timing.local(layer),

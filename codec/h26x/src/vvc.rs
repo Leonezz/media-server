@@ -16,6 +16,8 @@ pub(super) mod acquisition;
 use acquisition::VvcMultiviewAcquisitionInfo;
 pub(super) mod annotated_regions;
 use annotated_regions::VvcAnnotatedRegions;
+pub(super) mod colour_transform;
+use colour_transform::VvcColourTransformInfo;
 pub(super) mod depth;
 use depth::{VvcDepthRepresentationInfo, VvcDepthRepresentationType};
 mod subpicture;
@@ -363,6 +365,7 @@ pub enum VvcSeiPayload {
     ConstrainedRaslEncodingIndication,
     AlternativeTransfer(VvcAlternativeTransfer),
     AmbientViewing(VvcAmbientViewing),
+    ColourTransformInfo(VvcColourTransformInfo),
     /// None cancels the prior volume.
     ContentColourVolume(Option<VvcContentColourVolume>),
     /// None cancels the prior display orientation.
@@ -427,6 +430,7 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         }
         SeiData::Codec(VvcSeiPayload::RegionWisePacking(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::OmniViewport(info)) => info.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::ColourTransformInfo(info)) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::FilmGrainCharacteristics(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => bp.heap_bytes(),
         SeiData::Codec(VvcSeiPayload::PictureTiming(pt)) => pt.heap_bytes(),
@@ -601,7 +605,6 @@ impl VvcSei {
             (Suffix, 132) => return VvcPayloadSyntax::DecodedPictureHash,
             (_, nesting::SCALABLE_NESTING) => return VvcPayloadSyntax::ScalableNesting(self),
             (Prefix, 137) => return VvcPayloadSyntax::MasteringDisplay,
-            (Prefix, 142) => "colour_transform_info",
             (Prefix, 144) => return VvcPayloadSyntax::ContentLight,
             (Prefix, 145) => return VvcPayloadSyntax::DependentRap,
             (Prefix, manifest::PREFIX_INDICATION) => return VvcPayloadSyntax::PrefixIndication,
@@ -881,6 +884,7 @@ prefix_syntax! {
     FramePacking = 45 => VvcFramePacking;
     DisplayOrientation = 47 => VvcDisplayOrientation;
     ParameterSetsInclusion = 129 => VvcParameterSetsInclusion;
+    ColourTransformInfo = VvcColourTransformInfo::PAYLOAD_TYPE => VvcColourTransformInfo;
     AlternativeTransfer = 147 => VvcAlternativeTransfer;
     AmbientViewing = 148 => VvcAmbientViewing;
     ContentColourVolume = 149 => VvcContentColourVolume;

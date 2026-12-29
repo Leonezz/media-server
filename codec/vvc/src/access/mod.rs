@@ -4,12 +4,13 @@ pub use aps::{VvcAdaptationParameters, VvcAlfData, VvcApsData, VvcLmcsData, VvcS
 mod assembler;
 pub(crate) use assembler::{
     CodedPicture, MaskGeometry, MaskInput, OmniGrid, OmniInput, OutputSignals, RapBinding,
-    subpicture_groups,
+    TransformGroup, subpicture_groups,
 };
 pub use assembler::{
-    VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcLayeredAccessUnit,
-    VvcLayeredAccessUnitAssembler, VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources,
-    VvcPictureUnit, VvcRandomAccess, VvcSuffixHistory,
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcColourTransformState,
+    VvcColourTransformUpdate, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcLighting,
+    VvcLightingSignal, VvcOmnidirectionalSources, VvcPictureUnit, VvcRandomAccess,
+    VvcSuffixHistory,
 };
 mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};

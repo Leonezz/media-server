@@ -96,6 +96,13 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn omnidirectional(&self, layer: VvcLayerId) -> crate::access::VvcOmnidirectionalSources {
         self.targets.omni_sources(layer, false)
     }
+    /// Local CTI declarations by ID for this layer in the selected AU.
+    pub fn colour_transforms(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl ExactSizeIterator<Item = crate::access::VvcColourTransformUpdate> + '_ {
+        self.targets.colour_transforms(layer, false)
+    }
     /// Static display metadata for a present layer in the selected OLS.
     /// Local sources address the entire AU, including other carrier layers.
     pub fn lighting(&self, layer: VvcLayerId) -> crate::access::VvcLighting {
@@ -348,6 +355,12 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// coverage. Persistence and applicability depend on output order.
     pub fn omnidirectional(&self) -> crate::access::VvcOmnidirectionalSources {
         self.targets.omni_sources(self.layer_id(), false)
+    }
+    /// Local CTI sources by ID, relative to the complete AU containing this PU.
+    pub fn colour_transforms(
+        &self,
+    ) -> impl ExactSizeIterator<Item = crate::access::VvcColourTransformUpdate> + '_ {
+        self.targets.colour_transforms(self.layer_id(), false)
     }
     /// Static display metadata for this picture in the selected OLS.
     /// Local sources address the entire AU, including other carrier layers.

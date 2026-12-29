@@ -16,6 +16,9 @@ pub use vvc::annotated_regions::{
     VvcRegionChanges, VvcRegionFormat, VvcRegionLabel, VvcRegionLabels, VvcRegionObject,
     VvcRegionSummary, VvcRegionUpdate,
 };
+pub use vvc::colour_transform::{
+    VvcColourTransform, VvcColourTransformInfo, VvcColourTransformSignal,
+};
 pub use vvc::depth::{
     VvcDepthElement, VvcDepthExponent, VvcDepthParameter, VvcDepthRepresentationInfo,
     VvcDepthRepresentationType,

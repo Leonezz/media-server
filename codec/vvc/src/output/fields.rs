@@ -5,7 +5,10 @@ use super::{
     VvcFilmGrainOutput, VvcFilmGrainState, VvcFramePackingOutput, VvcOrderSignal, VvcOutputBatch,
     VvcSeiSource, masks, omni,
 };
-use crate::{VvcLayerId, access::VvcColourVolumeStatus};
+use crate::{
+    VvcLayerId,
+    access::{TransformGroup, VvcColourTransformUpdate, VvcColourVolumeStatus},
+};
 use codec_h26x::{
     VvcConstituentFrame, VvcContentColourVolume, VvcDisplayOrientation, VvcFieldInfo,
     VvcFramePacking, VvcPackingId, VvcSampleAspectRatio, VvcSourcePictureTiming, VvcStereoViews,
@@ -198,6 +201,26 @@ impl<T: Copy> Packing<T> {
     }
 }
 
+/// H.274 §8.26.2. All updates from one picture supersede the previous
+/// group together. A cancellation addresses the preceding group, not
+/// other IDs signalled on the same picture. No composition is implied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VvcColourTransformsOutput<T> {
+    pub id: T,
+    /// Picture owning every source NAL, also for inherited declarations.
+    pub declaration_id: T,
+    group: TransformGroup,
+}
+
+impl<T> VvcColourTransformsOutput<T> {
+    /// One source per ID in numeric order, not an application order.
+    /// Only the persistent subset or uncertainty about previous coverage
+    /// can survive beyond the declaring picture.
+    pub fn updates(&self) -> impl ExactSizeIterator<Item = VvcColourTransformUpdate> + '_ {
+        self.group.updates()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Clvs<T> {
     layer: VvcLayerId,
@@ -206,6 +229,7 @@ struct Clvs<T> {
     previous: Previous<T>,
     packing: Packing<T>,
     omni: Option<Box<omni::History<T>>>,
+    transforms: Option<(T, TransformGroup)>,
     grain: Persistent<T, VvcFilmGrainState>,
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
@@ -221,6 +245,7 @@ pub(super) struct Queued {
     signal: Signal,
     packing: Option<(usize, u32, Option<VvcFramePacking>)>,
     omni: omni::Queued,
+    transforms: Option<TransformGroup>,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     volume_status: VvcColourVolumeStatus,
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
@@ -284,6 +309,7 @@ impl<T: Copy> Histories<T> {
                     queued: 0,
                     previous: Previous::Closed,
                     omni: None,
+                    transforms: None,
                     packing: Packing {
                         active: Persistent(None),
                         previous: None,
@@ -305,6 +331,7 @@ impl<T: Copy> Histories<T> {
             signal,
             packing: input.packing,
             omni: omni::Queued::capture(input.omni, &mut self.omni_ordinal),
+            transforms: input.transforms.cloned(),
             grain: VvcFilmGrainState::capture(input),
             volume_status: input.volume_status,
             volume: input.volume.map(VvcDisplayState::capture),
@@ -326,6 +353,7 @@ impl<T: Copy> Histories<T> {
             signal,
             packing,
             omni,
+            transforms,
             grain,
             volume_status,
             volume,
@@ -351,6 +379,19 @@ impl<T: Copy> Histories<T> {
             batch
                 .film_grain
                 .push(VvcFilmGrainOutput { id, source, state });
+        }
+        let group = if let Some(local) = transforms {
+            clvs.transforms = local.persisted(clvs.transforms.is_some()).map(|g| (id, g));
+            Some((id, local))
+        } else {
+            clvs.transforms.clone()
+        };
+        if let Some((declaration_id, group)) = group {
+            batch.colour_transforms.push(VvcColourTransformsOutput {
+                id,
+                declaration_id,
+                group,
+            });
         }
         if let Some((source, state)) = clvs.alpha.release(id, alpha, |v| v.persists()) {
             if let VvcAlphaState::Signalled(info) = state
