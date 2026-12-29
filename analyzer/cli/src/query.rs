@@ -7,10 +7,10 @@ use analyzer_core::{
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::ingest::elementary::{
-    FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourVolumeStatus,
-    VvcConstituentFrame, VvcDisplayState, VvcFilmGrainState, VvcMaskState, VvcOrigin,
-    VvcPictureMetadata, VvcPresentation, VvcProjection, VvcRegionsState, VvcSeiSource,
-    VvcSequenceMetadata, assemblies,
+    FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourTransform,
+    VvcColourTransformState, VvcColourVolumeStatus, VvcConstituentFrame, VvcDisplayState,
+    VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata, VvcPresentation, VvcProjection,
+    VvcRegionsState, VvcSeiSource, VvcSequenceMetadata, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -833,6 +833,100 @@ fn vvc_display_fields(
     }
 }
 
+fn vvc_transform_rows(s: &AnalysisSession, updates: &[VvcColourTransform]) -> Value {
+    Value::Array(
+        updates
+            .iter()
+            .map(|update| {
+                let mut row = match update.state {
+                    VvcColourTransformState::Signalled { persistent } => {
+                        json!({"state":"signalled","persistent":persistent})
+                    }
+                    VvcColourTransformState::Cancelled => json!({"state":"cancelled"}),
+                    VvcColourTransformState::Unknown => json!({"state":"unknown"}),
+                };
+                row["colour_transform_id"] = json!(update.colour_transform_id);
+                row["source"] = json!(update.source.map(|src| vvc_sei_source(s, src)));
+                row
+            })
+            .collect(),
+    )
+}
+
+fn vvc_imaging_fields(
+    s: &AnalysisSession,
+    row: &mut Value,
+    metadata: &VvcPictureMetadata,
+    released: bool,
+) {
+    for (name, update) in [
+        (
+            "vvc_phase_indication_update",
+            metadata.local.phase_indication,
+        ),
+        ("vvc_modality_update", metadata.local.modality),
+        (
+            "vvc_encoder_optimization_update",
+            metadata.local.encoder_optimization,
+        ),
+    ] {
+        if let Some(source) = update {
+            row[name] = vvc_sei_source(s, source);
+        }
+    }
+    if !metadata.colour_transform_updates().is_empty() {
+        row["vvc_colour_transform_updates"] =
+            vvc_transform_rows(s, metadata.colour_transform_updates());
+    }
+    if !released {
+        return;
+    }
+    if !metadata.colour_transforms().is_empty() {
+        row["vvc_colour_transforms"] = vvc_transform_rows(s, metadata.colour_transforms());
+    }
+    if let Some(event) = &metadata.phase_indication {
+        row["vvc_phase_indication"] = vvc_output_state(s, event, |v| {
+            json!({
+                "horizontal": {"numerator":v.pi_hor_phase_num, "denominator":u16::from(v.pi_hor_phase_den_minus1)+1},
+                "vertical": {"numerator":v.pi_ver_phase_num, "denominator":u16::from(v.pi_ver_phase_den_minus1)+1},
+            })
+        });
+    }
+    if let Some(event) = &metadata.modality {
+        row["vvc_modality"] = vvc_output_state(s, event, |v| {
+            json!({
+                "modality_type":u8::from(v.mi_modality_type),
+                "persistent":v.mi_modality_info_persistence_flag,
+                "ignores_vui_colour":v.ignores_vui_colour(),
+                "min_wavelength_fm":v.spectrum.and_then(|range|range.min_femtometres()).map(|n| n.to_string()),
+                "max_wavelength_fm":v.spectrum.and_then(|range|range.max_femtometres()).map(|n| n.to_string()),
+            })
+        });
+    }
+    if let Some(event) = &metadata.encoder_optimization {
+        row["vvc_encoder_optimization"] = vvc_output_state(s, &event.presentation, |v| {
+            json!({
+                "persistent":v.eoi_persistence_flag,
+                "for_human_viewing_idc":u8::from(v.eoi_for_human_viewing_idc),
+                "for_machine_analysis_idc":u8::from(v.eoi_for_machine_analysis_idc),
+                "type":v.effective_type(),
+                "object_based_idc":v.effective_object_based_idc(),
+                "quant_threshold_delta":v.eoi_quant_threshold_delta,
+                "pic_quant_object_flag":v.eoi_pic_quant_object_flag,
+                "pic_quant":event.pic_quant,
+                "source_picture_indicated":event.source_picture_indicated,
+                "temporal_resampling_type_flag":v.eoi_temporal_resampling_type_flag,
+                "num_int_pics":v.eoi_num_int_pics,
+                "original_size":v.original_size(),
+                "spatial_hor_resampling_type_idc":v.eoi_spatial_hor_resampling_type_idc.map(u8::from),
+                "spatial_ver_resampling_type_idc":v.eoi_spatial_ver_resampling_type_idc.map(u8::from),
+                "privacy_protection_method_idc":v.effective_privacy_protection_method_idc(),
+                "privacy_info_type":v.effective_privacy_info_type(),
+            })
+        });
+    }
+}
+
 fn vvc_metadata_fields(
     s: &AnalysisSession,
     row: &mut Value,
@@ -843,6 +937,7 @@ fn vvc_metadata_fields(
     vvc_display_fields(s, row, metadata, released);
     vvc_packing_fields(s, row, metadata, released);
     vvc_omnidirectional_fields(s, row, metadata, released);
+    vvc_imaging_fields(s, row, metadata, released);
     vvc_colour_and_timing(s, row, metadata, temporal, released);
     let source = |origin| vvc_sei_source(s, origin);
     if let Some((origin, _)) = metadata.scalability {

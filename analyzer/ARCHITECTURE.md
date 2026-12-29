@@ -1171,6 +1171,13 @@ and preserves a missing or unverifiable dependency at the requested depth.
   the order of pictures released for output.
   Source reference direction and temporal reversal are independent. Neither
   changes the presentation clock.
+  Preserve the physical colour transform IDs and their carriers separately
+  from the selected group. Share the persistent subset across outputs.
+  Resolve phase by cropped grid and compute encoder optimization PicQuant
+  on each released picture. A persistent declaration cannot carry a source
+  picture flag to another picture. Apply the modality before deciding
+  colour volume eligibility. For infrared and ultraviolet output, omit the
+  VUI colour description from replay but keep the original SPS evidence.
   Bind frame packing to the producer when it leaves the DPB. For temporal
   interleaving, keep the signalled phase and the effective constituent
   separate. Pair the second constituent with the previous output unit in

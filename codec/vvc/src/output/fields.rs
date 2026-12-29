@@ -344,6 +344,48 @@ impl<T: Copy> Histories<T> {
             .position(|s| s.as_ref().is_some_and(|s| s.layer == layer && !s.ended))
     }
 
+    /// A picture selection may inspect reconstructed pixels before they
+    /// are displayed. Replay just MI over this CLVS's pending POCs on a
+    /// copy of its history. Never bump the DPB or publish provisional SEI.
+    pub(super) fn preview_vui_colour<'a>(
+        &self,
+        current: (i32, T, &'a Queued),
+        pending: impl Iterator<Item = (i32, T, &'a Queued)> + Clone,
+        changes: &mut Vec<super::VvcVuiColourChange<T>>,
+    ) {
+        let (poc, _, queued) = current;
+        let mut history = self.slots[queued.slot]
+            .as_ref()
+            .expect("queued CLVS")
+            .modality
+            .clone();
+        let pending = pending.filter(|(_, _, q)| q.slot == queued.slot);
+        if queued.modality.is_none()
+            && history.0.is_none()
+            && !pending
+                .clone()
+                .any(|(p, _, q)| p < poc && q.modality.is_some())
+        {
+            return;
+        }
+        // Only a local replacement can change an already queued picture.
+        let mut order = pending
+            .filter(|(p, _, _)| *p < poc || queued.modality.is_some())
+            .chain(std::iter::once(current))
+            .collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&(p, _, _)| p);
+        for (p, id, q) in order {
+            let ignore = history
+                .release_scoped(id, q.modality, q.partial_modality_persistent, |info| {
+                    info.mi_modality_info_persistence_flag
+                })
+                .is_some_and(|(_, state)| !state.permits_vui_colour());
+            if p > poc || (p == poc && ignore) {
+                changes.push(super::VvcVuiColourChange { id, ignore });
+            }
+        }
+    }
+
     pub(super) fn queue(
         &mut self,
         layer: VvcLayerId,
@@ -479,6 +521,16 @@ impl<T: Copy> Histories<T> {
                 .push(VvcAlphaOutput { id, source, state });
         }
 
+        let volume_status = if let Some((source, state)) =
+            clvs.modality
+                .release_scoped(id, modality, partial_modality_persistent, |info| {
+                    info.mi_modality_info_persistence_flag
+                }) {
+            batch.modality.push(VvcDisplayOutput { id, source, state });
+            state.colour_volume_status(volume_status)
+        } else {
+            volume_status
+        };
         // The preferred transfer can change eligibility in decoding
         // order. Freeze it with each picture, including delayed output.
         match volume_status {
@@ -530,14 +582,7 @@ impl<T: Copy> Histories<T> {
             clvs.optimization
                 .release_optimization(id, target, &mut batch.encoder_optimization)?;
         }
-        if let Some((source, state)) =
-            clvs.modality
-                .release_scoped(id, modality, partial_modality_persistent, |info| {
-                    info.mi_modality_info_persistence_flag
-                })
-        {
-            batch.modality.push(VvcDisplayOutput { id, source, state });
-        }
+
         clvs.orientation.display(
             id,
             orientation,

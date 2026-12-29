@@ -1,4 +1,4 @@
-//! H.274 §§8.6.2, 8.14.2, 8.17.2, 8.25.2, 8.31.2 and 8.32.2. Independent declarations
+//! H.274 §§8.6.2, 8.14.2, 8.17.2, 8.25.2, 8.31.2, 8.32.2 and 8.34.2. Independent declarations
 //! for pictures released in output order.
 use super::VvcSeiSource;
 use codec_h26x::VvcDisplayUpdate;
@@ -13,6 +13,30 @@ pub enum VvcDisplayState<S> {
     /// Partial coverage, uncertain CCV eligibility or excluded source
     /// timing prevents a whole-picture claim. The source is for tracing only.
     Unknown,
+}
+
+impl VvcDisplayState<codec_h26x::VvcModalityInfo> {
+    /// H.274 §8.34.2 excludes the VUI colour description for infrared
+    /// and ultraviolet imagery. Partial coverage cannot authorize it.
+    pub fn permits_vui_colour(self) -> bool {
+        match self {
+            Self::Signalled(info) => !info.ignores_vui_colour(),
+            Self::Cancelled => true,
+            Self::Unknown => false,
+        }
+    }
+
+    pub fn colour_volume_status(
+        self,
+        nominal: crate::access::VvcColourVolumeStatus,
+    ) -> crate::access::VvcColourVolumeStatus {
+        use crate::access::VvcColourVolumeStatus;
+        if nominal == VvcColourVolumeStatus::Applicable && !self.permits_vui_colour() {
+            VvcColourVolumeStatus::Unknown
+        } else {
+            nominal
+        }
+    }
 }
 
 impl<S> VvcDisplayState<S> {

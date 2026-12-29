@@ -558,6 +558,7 @@ impl Vvc {
         }
         let FrameSyntax::Vvc {
             poc: Some(expected),
+            ref metadata,
             ..
         } = input.assembly.syntax
         else {
@@ -626,7 +627,9 @@ impl Vvc {
             } else {
                 None
             },
-            color: h26x_color(signal),
+            color: h26x_color(
+                signal.filter(|_| metadata.as_ref().is_none_or(|m| m.permits_vui_colour())),
+            ),
             label: format!(
                 "VVC · {} · {}b · POC {}",
                 layout.label(),

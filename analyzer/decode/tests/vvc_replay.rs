@@ -328,6 +328,74 @@ fn a_newly_declared_pps_is_loaded_once_before_its_first_use_in_a_continuous_repl
 }
 
 #[test]
+fn vvc_ir_and_uv_ignore_only_the_effective_vui_and_keep_reconstruction_samples() {
+    let source = include_bytes!("../../../codec/vvc/tests/vtm-atc-ccv.vvc");
+    let reference = open("reference.vvc", source.to_vec());
+    let decoded = |cursor: &mut VideoCursor, session: &AnalysisSession, picture| {
+        let DecodeState::Ready(frame) = select(cursor, session, picture) else {
+            panic!("VVC picture {picture} did not decode")
+        };
+        frame
+    };
+    let infrared = [218, 5, 0x45, 0x33, 0x0c, 0x60, 1];
+    let ultraviolet = [218, 6, 7, 0, 0x26, 0x2f, 0x86, 0xc0];
+    let cancel = [218, 1, 0xc0];
+    for (message, replacement, affected) in [
+        (&infrared[..], &[][..], [true, true, true]),
+        (&ultraviolet[..], &[][..], [true, false, false]),
+        // This low-delay stream cancels the persistent signal on POC 1.
+        (&infrared[..], &cancel[..], [true, false, false]),
+    ] {
+        let prefix = |sei: &[u8]| {
+            if sei.is_empty() {
+                return vec![];
+            }
+            let payload = wire_codec::ebsp::rbsp_vec_to_ebsp_bytes([sei, &[0x80]].concat());
+            [&[0, 0, 0, 1, 0, 0xb9][..], &payload].concat()
+        };
+        let bytes = [
+            &source[..142],
+            &prefix(message),
+            &source[142..341],
+            &prefix(replacement),
+            &source[341..],
+            &[0, 0, 0, 1, 0, 0xb1],
+        ]
+        .concat();
+        let session = open("spectral.vvc", bytes);
+        let mut warm = playback().video();
+        for (i, ignore) in affected.into_iter().enumerate() {
+            let expected = decoded(&mut playback().video(), &reference, i);
+            assert_ne!(expected.color.coded(), Default::default());
+            let record = assemblies(&session).unwrap().frames()[i].record;
+            assert_eq!(
+                analyzer_inputs::indexed_video_color(&session, record),
+                (!ignore).then_some(expected.color.coded())
+            );
+            assert_eq!(
+                session.picture_references(record).unwrap().color,
+                Some(expected.color.coded())
+            );
+            for actual in [
+                decoded(&mut playback().video(), &session, i),
+                decoded(&mut warm, &session, i),
+            ] {
+                assert_eq!(actual.planes, expected.planes);
+                assert_eq!(
+                    actual.color.coded(),
+                    if ignore {
+                        Default::default()
+                    } else {
+                        expected.color.coded()
+                    },
+                    "picture {i}, update {message:?}, replacement {replacement:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cold_idr_combines_its_sdp_base_with_only_previously_delivered_aps() {
     let annex = VvcAnnexB::decode_exact(VTM).unwrap();
     let nals: Vec<_> = annex.units().iter().map(|n| n.nal.clone()).collect();

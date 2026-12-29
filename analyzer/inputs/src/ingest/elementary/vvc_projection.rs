@@ -416,6 +416,11 @@ impl Layered {
             };
             let mut metadata = pending.pictures.remove(&rest[0].1);
             let origin = |(i, offset): (usize, u32)| pending.origin(au.units()[i].1, offset);
+            super::vvc_metadata::TransformGroups::select(
+                &mut metadata,
+                pu.colour_transforms(),
+                origin,
+            );
             let selected = super::vvc_metadata::SelectedSequence::new(
                 pu.alternative_transfer()
                     .map(|state| super::vvc_metadata::VvcPresentation {

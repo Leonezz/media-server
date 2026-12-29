@@ -53,6 +53,32 @@ fn modality_follows_release_order_and_ignores_future_types() {
 }
 
 #[test]
+fn inspecting_pending_pictures_tracks_modality_without_fabricating_an_output() {
+    // POC 1 arrives last and can change the colour handling of POC 2.
+    for (initial, last, before, after) in [
+        (KEEP, CANCEL, true, false),
+        (KEEP, ONCE, true, false),
+        (&[][..], KEEP, false, true),
+        (KEEP, &[][..], true, true),
+    ] {
+        let aus = stream(TIMING, &[initial, &[], last], false);
+        let mut order = VvcOutputOrder::default();
+        let mut suppressed = [false; 3];
+        for (id, au) in aus.iter().enumerate() {
+            let batch = order.observe(au, id).unwrap();
+            for update in batch.vui_colour_changes {
+                suppressed[update.id] = update.ignore;
+            }
+            assert!(batch.modality.iter().all(|m| m.id != 1));
+            if id == 1 {
+                assert_eq!(suppressed, [before, before, false]);
+            }
+        }
+        assert_eq!(suppressed, [before, after, last != CANCEL]);
+    }
+}
+
+#[test]
 fn nested_modality_preserves_physical_and_selected_layer_ownership() {
     let mut units = nals(include_bytes!("../../../tests/vtm-ilrp.vvc"));
     units.insert(6, prefix(0, [&[133, 8, 0x30][..], KEEP].concat()));

@@ -52,6 +52,9 @@ pub struct VvcAnnotationSources {
     pub aspect_ratio: Option<VvcSeiSource>,
     pub content_colour_volume: Option<VvcSeiSource>,
     pub source_picture_timing: Option<VvcSeiSource>,
+    pub phase_indication: Option<VvcSeiSource>,
+    pub modality: Option<VvcSeiSource>,
+    pub encoder_optimization: Option<VvcSeiSource>,
 }
 
 /// An output-order decision and the original input message it depends on.
@@ -106,6 +109,104 @@ impl VvcOmnidirectionalPresentation {
                 .map(|value| bind(value, Kind::OmniViewport)),
         }
     }
+}
+
+/// One identity from H.274 §8.26. The source identifies the original
+/// transform syntax. Numeric ID order does not specify composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcColourTransform {
+    pub colour_transform_id: u32,
+    pub source: Option<VvcSeiSource>,
+    pub state: codec_vvc::access::VvcColourTransformState,
+}
+
+type TransformSet = Arc<[VvcColourTransform]>;
+
+/// The local group belongs to the physical AU. Only selected carriers
+/// can be used by the output process, including after a CLVS change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct TransformGroups {
+    local: TransformSet,
+    selected: TransformSet,
+    pub(super) released: TransformSet,
+}
+
+impl TransformGroups {
+    fn capture(
+        updates: impl Iterator<Item = codec_vvc::access::VvcColourTransformUpdate>,
+        origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
+    ) -> TransformSet {
+        updates
+            .map(|update| VvcColourTransform {
+                colour_transform_id: update.colour_transform_id,
+                source: origin((update.nal, update.rbsp_offset)),
+                state: update.state,
+            })
+            .collect()
+    }
+
+    fn physical(
+        updates: impl ExactSizeIterator<Item = codec_vvc::access::VvcColourTransformUpdate>,
+        origin: impl Fn((usize, u32)) -> VvcSeiSource,
+    ) -> Option<Box<Self>> {
+        (updates.len() != 0).then(|| {
+            let local = Self::capture(updates, |at| Some(origin(at)));
+            Box::new(Self {
+                selected: local.clone(),
+                local,
+                ..Self::default()
+            })
+        })
+    }
+
+    pub(super) fn select(
+        metadata: &mut Option<Arc<VvcPictureMetadata>>,
+        updates: impl ExactSizeIterator<Item = codec_vvc::access::VvcColourTransformUpdate>,
+        origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
+    ) {
+        if updates.len() == 0 {
+            return;
+        }
+        let groups = Arc::make_mut(metadata.get_or_insert_with(Default::default))
+            .transforms
+            .get_or_insert_with(Default::default);
+        let selected = Self::capture(updates, origin);
+        if selected != groups.local {
+            groups.selected = selected;
+        }
+    }
+
+    /// The DPB emits one entire selected group, then the same persistent
+    /// subset for each inheriting picture. Map that subset only once.
+    pub(super) fn release(
+        &mut self,
+        event: &codec_vvc::output::VvcColourTransformsOutput<VvcPictureId>,
+    ) -> TransformSet {
+        if event.updates().len() != self.selected.len() {
+            self.selected = event
+                .updates()
+                .map(|update| {
+                    let i = self
+                        .selected
+                        .binary_search_by_key(&update.colour_transform_id, |t| {
+                            t.colour_transform_id
+                        })
+                        .expect("output transform was declared on its source picture");
+                    self.selected[i]
+                })
+                .collect();
+        }
+        self.selected.clone()
+    }
+}
+
+/// Output-order H.274 §8.31 state. The source-picture indication belongs
+/// to this target, even if an earlier declaration is still persistent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcOptimization {
+    pub presentation: VvcPresentation<VvcDisplayState<codec_h26x::VvcEncoderOptimizationInfo>>,
+    pub pic_quant: i32,
+    pub source_picture_indicated: bool,
 }
 
 /// Temporal packing is resolved at output. The source's signalled phase
@@ -165,9 +266,14 @@ impl VvcSequenceMetadata {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VvcPictureMetadata {
     pub sequence: Option<Box<VvcSequenceMetadata>>,
+    pub phase_indication: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcPhaseIndication>>>,
+    pub modality: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcModalityInfo>>>,
+    pub(super) pending_ignore_vui_colour: bool,
+    pub encoder_optimization: Option<Box<VvcOptimization>>,
+    pub(super) transforms: Option<Box<TransformGroups>>,
     pub source_picture_timing:
         Option<Box<VvcPresentation<VvcDisplayState<codec_h26x::VvcSourcePictureTiming>>>>,
-    /// Eligibility of the local message, independently of output order.
+    /// Eligibility of the local message, refined when the picture is released.
     pub volume_status: Option<codec_vvc::access::VvcColourVolumeStatus>,
     pub content_colour_volume:
         Option<Box<VvcPresentation<VvcDisplayState<codec_h26x::VvcContentColourVolume>>>>,
@@ -232,6 +338,26 @@ impl VvcOrigins {
 }
 
 impl VvcPictureMetadata {
+    /// H.274 §8.34.2. A picture can be inspected before the DPB has
+    /// released it. No provisional declaration is exposed as an output.
+    pub fn permits_vui_colour(&self) -> bool {
+        self.modality
+            .as_ref()
+            .map_or(!self.pending_ignore_vui_colour, |event| {
+                event.state.permits_vui_colour()
+            })
+    }
+
+    /// All local IDs in the physical access unit, including filtered carriers.
+    pub fn colour_transform_updates(&self) -> &[VvcColourTransform] {
+        self.transforms.as_ref().map_or(&[], |g| &g.local)
+    }
+
+    /// CTI attached at picture release in the selected output order.
+    pub fn colour_transforms(&self) -> &[VvcColourTransform] {
+        self.transforms.as_ref().map_or(&[], |g| &g.released)
+    }
+
     /// H.274 §8.17.2. An unspecified or partially scoped SARI still
     /// supersedes the VUI. Cancellation restores the active SPS baseline.
     pub fn sample_size(&self) -> Option<(u16, u16)> {
@@ -471,6 +597,7 @@ impl History {
         role: VvcLayerRole,
         local: VvcAnnotationSources,
         sequence: VvcSequenceMetadata,
+        transforms: Option<Box<TransformGroups>>,
     ) -> Option<Arc<VvcPictureMetadata>> {
         let scalability = self
             .sdi
@@ -481,12 +608,14 @@ impl History {
         (scalability.is_some()
             || depth.is_some()
             || sequence.is_some()
+            || transforms.is_some()
             || local != VvcAnnotationSources::default())
         .then(|| {
             Arc::new(VvcPictureMetadata {
                 scalability,
                 depth,
                 sequence,
+                transforms,
                 local,
                 ..Default::default()
             })
@@ -540,6 +669,9 @@ impl History {
                         aspect_ratio: au.sample_aspect_ratio_update(layer).map(origin),
                         content_colour_volume: au.content_colour_volume_update(layer).map(origin),
                         source_picture_timing: au.source_picture_timing_update(layer).map(origin),
+                        phase_indication: au.phase_indication_update(layer).map(origin),
+                        modality: au.modality_update(layer).map(origin),
+                        encoder_optimization: au.encoder_optimization_update(layer).map(origin),
                     },
                     VvcSequenceMetadata::physical(
                         au.alternative_transfer_source(layer).map(origin),
@@ -547,6 +679,7 @@ impl History {
                         au.lighting(layer),
                         origin,
                     ),
+                    TransformGroups::physical(au.colour_transforms(layer), origin),
                 )
             {
                 records.insert(*unit, metadata);
@@ -574,7 +707,10 @@ impl VvcAnnotationSources {
             orientation: au.display_orientation_update().and_then(&origin),
             aspect_ratio: au.sample_aspect_ratio_update().and_then(&origin),
             content_colour_volume: au.content_colour_volume_update().and_then(&origin),
-            source_picture_timing: au.source_picture_timing_update().and_then(origin),
+            source_picture_timing: au.source_picture_timing_update().and_then(&origin),
+            phase_indication: au.phase_indication_update().and_then(&origin),
+            modality: au.modality_update().and_then(&origin),
+            encoder_optimization: au.encoder_optimization_update().and_then(origin),
         }
     }
 }
@@ -649,7 +785,10 @@ impl Sources {
         let selected = SelectedSequence::new(transfer, shutter, volume, au.lighting(), origin);
         let picture = match self {
             Self::Projected(pending) => {
-                let physical = pending.pictures.remove(&unit(first_vcl));
+                let mut physical = pending.pictures.remove(&unit(first_vcl));
+                TransformGroups::select(&mut physical, au.colour_transforms(), |(i, offset)| {
+                    pending.origin(unit(i), offset)
+                });
                 pending.retire(unit(au.units().len() - 1));
                 physical
             }
@@ -672,7 +811,13 @@ impl Sources {
                     au.lighting(),
                     origin,
                 );
-                physical.picture(layer, au.layer_role(), local, sequence)
+                physical.picture(
+                    layer,
+                    au.layer_role(),
+                    local,
+                    sequence,
+                    TransformGroups::physical(au.colour_transforms(), origin),
+                )
             }
         };
         (picture, local, selected)

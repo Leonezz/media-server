@@ -33,15 +33,15 @@ mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
 pub use codec_h26x::VvcConstituentFrame;
-pub use codec_vvc::access::VvcColourVolumeStatus;
+pub use codec_vvc::access::{VvcColourTransformState, VvcColourVolumeStatus};
 pub use codec_vvc::output::{
     VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
     VvcRegionsState,
 };
 pub use vvc_metadata::{
-    VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcDepth,
-    VvcOmnidirectionalPresentation, VvcPacking, VvcPictureMetadata, VvcPresentation, VvcSeiSource,
-    VvcSequenceMetadata, VvcVuiAspectRatio,
+    VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcColourTransform, VvcDepth,
+    VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking, VvcPictureMetadata,
+    VvcPresentation, VvcSeiSource, VvcSequenceMetadata, VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -852,6 +852,9 @@ impl AssemblyIndex {
                     aspect_ratio: pu.sample_aspect_ratio_update().and_then(origin),
                     content_colour_volume: pu.content_colour_volume_update().and_then(origin),
                     source_picture_timing: pu.source_picture_timing_update().and_then(origin),
+                    phase_indication: pu.phase_indication_update().and_then(origin),
+                    modality: pu.modality_update().and_then(origin),
+                    encoder_optimization: pu.encoder_optimization_update().and_then(origin),
                 },
             })
             .collect::<Vec<_>>();
@@ -924,6 +927,49 @@ impl AssemblyIndex {
                 constituent: event.constituent,
                 paired_with_previous: event.paired_with_previous.map(|mate| mate.unit),
             }));
+        }
+        for event in batch.colour_transforms {
+            let declarations = self
+                .vvc_output_metadata(event.declaration_id)
+                .transforms
+                .as_mut()
+                .expect("selected transforms bound before output");
+            let group = declarations.release(&event);
+            self.vvc_output_metadata(event.id)
+                .transforms
+                .get_or_insert_with(Default::default)
+                .released = group;
+        }
+        for change in batch.vui_colour_changes {
+            self.vvc_output_metadata(change.id)
+                .pending_ignore_vui_colour = change.ignore;
+        }
+        for event in batch.modality {
+            let metadata = self.vvc_output_metadata(event.id);
+            metadata.modality = Some(VvcPresentation {
+                source: event.source.id.local.modality,
+                state: event.state,
+            });
+            if let Some(status) = &mut metadata.volume_status {
+                *status = event.state.colour_volume_status(*status);
+            }
+        }
+        for event in batch.phase_indication {
+            self.vvc_output_metadata(event.id).phase_indication = Some(VvcPresentation {
+                source: event.source.id.local.phase_indication,
+                state: event.state,
+            });
+        }
+        for event in batch.encoder_optimization {
+            self.vvc_output_metadata(event.id).encoder_optimization =
+                Some(Box::new(VvcOptimization {
+                    presentation: VvcPresentation {
+                        source: event.source.id.local.encoder_optimization,
+                        state: event.state,
+                    },
+                    pic_quant: event.pic_quant,
+                    source_picture_indicated: event.source_picture_indicated,
+                }));
         }
         for event in batch.omnidirectional {
             let id = event.id;

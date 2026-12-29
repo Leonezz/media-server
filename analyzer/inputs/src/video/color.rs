@@ -99,7 +99,20 @@ pub fn vp9_signal(
 /// as proof of what was signalled in the compressed sample.
 pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<VideoColor> {
     match session.frame(id)?.codec.id()? {
-        codecs::AVC_ID | codecs::HEVC_ID | codecs::VVC_ID => session.picture_references(id)?.color,
+        codecs::AVC_ID | codecs::HEVC_ID => session.picture_references(id)?.color,
+        codecs::VVC_ID => {
+            use crate::ingest::elementary::{FrameSyntax, assemblies};
+            let mut pictures = assemblies(session)?.for_record(id);
+            let FrameSyntax::Vvc { metadata, .. } = &pictures.next()?.syntax else {
+                return None;
+            };
+            if pictures.next().is_some()
+                || metadata.as_ref().is_some_and(|m| !m.permits_vui_colour())
+            {
+                return None;
+            }
+            session.picture_references(id)?.color
+        }
         codecs::PRORES_ID => {
             let (_, header) = super::indexed_prores_header(session, id)?;
             Some(prores_signal(&header))

@@ -321,6 +321,20 @@ impl VvcReferenceIndex {
                     nal_index = nal
                 ),
             )
+        } else if let Some((id, VvcOrderSignal::EncoderOptimization(nal))) = signal
+            && let Some(message) = id.local.encoder_optimization
+        {
+            source = Some(message.unit);
+            (
+                "Inconsistent VVC encoder optimization information in output order",
+                yams_diagnostics::frame!(
+                    "references.vvc_encoder_optimization",
+                    frame_id = id.frame.0,
+                    unit_id = message.unit.0,
+                    rbsp_byte = message.rbsp_byte,
+                    nal_index = nal
+                ),
+            )
         } else if let Some((id, VvcOrderSignal::Omnidirectional(nal, kind))) = signal
             && let Some(message) = id.local.omnidirectional.get(kind)
         {

@@ -539,6 +539,15 @@ impl<T: Copy> Dpb<T> {
             // A later decoded declaration can precede this picture at output.
             entry.regions = regions::Queued::capture(signals);
         }
+        if let Some(queued) = entry.signals.as_ref() {
+            self.histories.preview_vui_colour(
+                (entry.poc, id, queued),
+                self.entries
+                    .iter()
+                    .filter_map(|e| Some((e.poc, e.id?, e.signals.as_ref()?))),
+                &mut batch.vui_colour_changes,
+            );
+        }
         self.entries.push(entry);
         while self.pending() > picture.limits.reorder
             || picture.limits.latency.is_some_and(|limit| {

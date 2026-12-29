@@ -409,6 +409,143 @@ fn vvc_sequence_fields_use_copies_that_reach_the_selected_layer() {
 }
 
 #[test]
+fn vvc_imaging_updates_and_effective_values_follow_individual_display_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("imaging.vvc");
+    let path = file.to_str().unwrap();
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    // Two VTM CTI IDs in reverse order. A one-picture transform coexists
+    // with a persistent one. The following offsets count unescaped bytes.
+    let local = [
+        142, 25, 12, 24, 72, 128, 73, 16, 0, 0, 0, 8, 3, 255, 0, 64, 32, 12, 4, 1, 65, 16, 132, 65,
+        32, 80, 24,
+    ];
+    let keep = [
+        142, 15, 162, 48, 0, 0, 0, 8, 3, 254, 0, 64, 48, 28, 15, 7, 224,
+    ];
+    let phase = [212, 4, 1, 1, 255, 255];
+    let optimization = [
+        215, 14, 0x78, 0, 63, 0, 27, 0x11, 0x93, 0, 255, 0, 191, 0, 13, 7,
+    ];
+    let infrared = [218, 5, 0x45, 0x33, 0x0c, 0x60, 1];
+    let payload = [&local[..], &keep, &phase, &optimization, &infrared, &[0x80]].concat();
+    let ebsp = wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(payload);
+    let mut bytes = [
+        &stream[..315],
+        &[0, 0, 0, 1, 0, 0xb9],
+        &ebsp,
+        &stream[315..],
+    ]
+    .concat();
+    let carrier = |rbsp_byte: u32| json!({"unit_id":3,"record":3,"rbsp_byte":rbsp_byte});
+    std::fs::write(&file, &bytes).unwrap();
+    let pending = report(&["query", "pictures", path]);
+    let first = &pending["data"]["rows"][0];
+    assert_eq!(
+        first["vvc_colour_transform_updates"][0]["source"],
+        carrier(29)
+    );
+    assert_eq!(
+        first["vvc_colour_transform_updates"][1]["source"],
+        carrier(2)
+    );
+    assert_eq!(first["vvc_phase_indication_update"], carrier(46));
+    assert_eq!(first["vvc_encoder_optimization_update"], carrier(52));
+    assert_eq!(first["vvc_modality_update"], carrier(68));
+    for key in [
+        "vvc_colour_transforms",
+        "vvc_phase_indication",
+        "vvc_encoder_optimization",
+        "vvc_modality",
+    ] {
+        assert!(first.get(key).is_none(), "{key}");
+    }
+
+    bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0xb1]);
+    std::fs::write(&file, bytes).unwrap();
+    let pictures = report(&["query", "pictures", path]);
+    let displays = report(&["query", "displays", path]);
+    for (index, (picture, quant)) in [(0usize, 29), (2, 41), (1, 40)].into_iter().enumerate() {
+        let row = &displays["data"]["rows"][index];
+        assert_eq!(row["picture"], picture);
+        let transforms = row["vvc_colour_transforms"].as_array().unwrap();
+        assert_eq!(transforms.len(), if index == 0 { 2 } else { 1 });
+        assert_eq!(
+            transforms[0],
+            json!({"source":carrier(29),"colour_transform_id":0,"state":"signalled","persistent":true})
+        );
+        if index == 0 {
+            assert_eq!(
+                transforms[1],
+                json!({"source":carrier(2),"colour_transform_id":23,"state":"signalled","persistent":false})
+            );
+        } else {
+            assert!(row.get("vvc_colour_transform_updates").is_none());
+            assert!(row.get("vvc_modality_update").is_none());
+        }
+        assert_eq!(
+            row["vvc_phase_indication"],
+            json!({"state":"signalled","source":carrier(46),
+            "horizontal":{"numerator":1,"denominator":2},"vertical":{"numerator":255,"denominator":256}})
+        );
+        let eoi = &row["vvc_encoder_optimization"];
+        assert_eq!(eoi["source"], carrier(52));
+        assert_eq!(eoi["pic_quant"], quant);
+        assert_eq!(eoi["source_picture_indicated"], index == 0);
+        assert_eq!(eoi["type"], 63);
+        assert_eq!(eoi["original_size"], json!([256, 192]));
+        assert_eq!(
+            row["vvc_modality"],
+            json!({"source":carrier(68),"state":"signalled","persistent":true,
+            "modality_type":2,"ignores_vui_colour":true,
+            "min_wavelength_fm":"780000000","max_wavelength_fm":"1000000000000"})
+        );
+        for key in [
+            "vvc_colour_transforms",
+            "vvc_phase_indication",
+            "vvc_encoder_optimization",
+            "vvc_modality",
+        ] {
+            assert_eq!(pictures["data"]["rows"][picture][key], row[key]);
+        }
+    }
+}
+
+#[test]
+fn vvc_infrared_does_not_infer_colour_volume_from_suppressed_vui_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("infrared.vvc");
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-atc-ccv.vvc");
+    let infrared = [0, 0, 0, 1, 0, 0xb9, 218, 5, 0x45, 0x33, 0x0c, 0x60, 1, 0x80];
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    let mut bytes = [&stream[..142], &infrared, &stream[142..], &eob].concat();
+    // Unknown primaries/matrix prevent a positive CCV decision. A nominal
+    // transfer explicitly excluded by H.274 still rules it out, even with ATC.
+    assert_eq!(bytes[119], 0x1c);
+    for (vui, status) in [(0x1c, "unknown"), (0x08, "ignored")] {
+        bytes[119] = vui;
+        std::fs::write(&file, &bytes).unwrap();
+        for kind in ["pictures", "displays"] {
+            let result = report(&["query", kind, file.to_str().unwrap()]);
+            let rows = result["data"]["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row["vvc_modality"]["ignores_vui_colour"], true);
+                assert_eq!(
+                    row["vvc_alternative_transfer"]["preferred_transfer_characteristics"],
+                    16
+                );
+                assert_eq!(
+                    row.get("vvc_content_colour_volume_status"),
+                    (i == 0).then_some(&json!(status))
+                );
+                assert!(row.get("vvc_content_colour_volume").is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn vvc_transfer_and_colour_volume_keep_their_own_sources_and_applicability() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("colour.vvc");
