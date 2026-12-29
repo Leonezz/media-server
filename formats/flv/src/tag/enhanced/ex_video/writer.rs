@@ -5,9 +5,7 @@ use crate::{
     tag::{
         enhanced::{
             AvMultiTrackType,
-            ex_video::ex_video_header::{
-                ExVideoTagHeader, VideoFourCC, VideoPacketModExType, VideoPacketType,
-            },
+            ex_video::ex_video_header::{ExVideoTagHeader, VideoPacketModExType, VideoPacketType},
         },
         video_tag_header::FrameTypeFLV,
     },
@@ -37,28 +35,26 @@ impl ExVideoTagHeader {
                 "CodedFramesX implies zero composition time".to_owned(),
             ));
         }
-        let base_packet_type = if self.track_type.is_some() {
-            VideoPacketType::Multitrack
-        } else {
-            self.packet_type
-        };
+        let base_packet_type = self.outer_packet_type()?;
         let frame_bits = (u8::from(self.frame_type) & 0b111) << 4;
 
-        if let Some(ts_nano) = self.packet_mod_ex.timestamp_nano {
-            let first_byte =
-                Self::IS_EX_HEADER_BIT | frame_bits | (u8::from(VideoPacketType::ModEx) & 0x0F);
-            writer.write_u8(first_byte);
-            // ModEx data size minus 1: 3-byte u24_be nanosecond offset => `2`
-            writer.write_u8(2);
-            writer.write_u24_be(ts_nano)?;
-            let mod_ex_tail = (u8::from(VideoPacketModExType::TimestampOffsetNano) << 4)
-                | (u8::from(base_packet_type) & 0x0F);
-            writer.write_u8(mod_ex_tail);
-        } else {
-            let first_byte =
-                Self::IS_EX_HEADER_BIT | frame_bits | (u8::from(base_packet_type) & 0x0F);
-            writer.write_u8(first_byte);
+        // Each following discriminator shares its byte with the preceding modifier type.
+        let mut high = Self::IS_EX_HEADER_BIT | frame_bits;
+        for modifier in &self.packet_mod_ex {
+            writer.write_u8(high | u8::from(VideoPacketType::ModEx));
+            // Only the decoder can supply extra data and its matching size form.
+            let size_minus_one = modifier.data_len() - 1;
+            if modifier.extended_size {
+                writer.write_u8(u8::MAX);
+                writer.write_u16_be(size_minus_one as u16);
+            } else {
+                writer.write_u8(size_minus_one as u8);
+            }
+            writer.write_u24_be(modifier.timestamp_nano())?;
+            writer.write_slice(&modifier.extra);
+            high = u8::from(VideoPacketModExType::TimestampOffsetNano) << 4;
         }
+        writer.write_u8(high | u8::from(base_packet_type));
 
         if self.packet_type != VideoPacketType::Metadata
             && self.frame_type == FrameTypeFLV::CommandFrame
@@ -80,9 +76,7 @@ impl ExVideoTagHeader {
                     )
                 })?;
                 writer.write_u32_be(u32::from(track.codec));
-                if self.packet_type == VideoPacketType::CodedFrames
-                    && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC)
-                {
+                if self.packet_type.has_composition_time(track.codec) {
                     writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                 }
             }
@@ -98,9 +92,7 @@ impl ExVideoTagHeader {
                 writer.write_u8(mt_byte);
                 writer.write_u32_be(u32::from(track.codec));
                 writer.write_u8(track_id);
-                if self.packet_type == VideoPacketType::CodedFrames
-                    && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC)
-                {
+                if self.packet_type.has_composition_time(track.codec) {
                     writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                 }
             }
@@ -130,8 +122,7 @@ impl ExVideoTagHeader {
                             "ExVideoTagHeader ManyTracks requires per-track payload".to_owned(),
                         )
                     })?;
-                    let has_cts = self.packet_type == VideoPacketType::CodedFrames
-                        && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC);
+                    let has_cts = self.packet_type.has_composition_time(track.codec);
                     let track_size = (payload.len() + if has_cts { 3 } else { 0 }) as u32;
                     writer.write_u8(track_id);
                     writer.write_u24_be(track_size)?;
@@ -161,8 +152,7 @@ impl ExVideoTagHeader {
                                 .to_owned(),
                         )
                     })?;
-                    let has_cts = self.packet_type == VideoPacketType::CodedFrames
-                        && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC);
+                    let has_cts = self.packet_type.has_composition_time(track.codec);
                     let track_size = (payload.len() + if has_cts { 3 } else { 0 }) as u32;
                     writer.write_u32_be(u32::from(track.codec));
                     writer.write_u8(track_id);
@@ -180,15 +170,17 @@ impl ExVideoTagHeader {
 
 #[test]
 fn enhanced_video_errors_roll_back_the_entire_header() {
+    use super::ex_video_header::VideoFourCC;
     use bytes::BytesMut;
     let mut bytes = BytesMut::from(&b"prefix"[..]);
-    let mut header = ExVideoTagHeader::single_track(
+    let mut header = ExVideoTagHeader::try_single_track(
         FrameTypeFLV::KeyFrame,
         VideoPacketType::CodedFrames,
         VideoFourCC::HEVC,
         Some(1 << 23),
         Some(1),
-    );
+    )
+    .unwrap();
     assert!(header.encode(&mut ByteWriter::new(&mut bytes)).is_err());
     assert_eq!(bytes.as_ref(), b"prefix");
     header.packet_type = VideoPacketType::CodedFramesX;

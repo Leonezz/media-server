@@ -1,171 +1,217 @@
 use std::collections::HashMap;
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
+use smallvec::SmallVec;
 use wire_codec::{
-    ByteCursor, ByteReader, StructSchema, SyntaxValue, WireDecodeWith, WireInspectWith,
+    BitCursor, ByteCursor, ByteReader, LengthPrefix, MsbBitReader, StructSchema, WireDecode,
+    WireDecodeWith, WireInspect, WireInspectWith,
 };
 
 use crate::{
     errors::FLVError,
     tag::{
-        enhanced::{
-            AvMultiTrackType,
-            ex_video::ex_video_header::{
-                VideoFourCC, VideoModEx, VideoPacketModExType, VideoPacketType, VideoTrackInfo,
-            },
-        },
+        enhanced::AvMultiTrackType,
         video_tag_header::{FrameTypeFLV, VideoCommand},
     },
 };
 
-use super::ex_video_header::ExVideoTagHeader;
+use super::ex_video_header::{
+    ExVideoTagHeader, VideoFourCC, VideoModEx, VideoPacketModExType, VideoPacketType,
+    VideoTrackInfo,
+};
 
+impl ExVideoTagHeader {
+    fn read_flags(bits: &mut impl BitCursor) -> Result<(FrameTypeFLV, VideoPacketType), FLVError> {
+        let f = &Self::F;
+        bits.try_map_bit(f.is_ex_header, |set| {
+            set.then_some(()).ok_or(FLVError::MissingExVideoHeaderFlag)
+        })?;
+        let frame = bits.try_map_bits(f.frame_type, 3, |v| FrameTypeFLV::try_from(v as u8))?;
+        let packet = bits.try_map_bits(f.packet_type, 4, |v| VideoPacketType::try_from(v as u8))?;
+        Ok((frame, packet))
+    }
+
+    fn read_mod_ex(c: &mut impl ByteCursor) -> Result<(VideoModEx, VideoPacketType), FLVError> {
+        let f = &VideoModEx::F;
+        let size = c.u8(f.mod_ex_data_size)?;
+        let extended_size = size == u8::MAX;
+        let (len, size_field) = if extended_size {
+            (
+                usize::from(c.u16_be(f.mod_ex_data_size_extended)?) + 1,
+                f.mod_ex_data_size_extended,
+            )
+        } else {
+            (usize::from(size) + 1, f.mod_ex_data_size)
+        };
+        // TimestampOffsetNano is the only supported modifier. Never read its
+        // UI24 across the declared boundary into the following flag byte.
+        let Some(extra_len) = len.checked_sub(VideoModEx::TIMESTAMP_BYTES) else {
+            return Err(c.field_error(size_field, FLVError::InvalidVideoTimestampOffsetSize(len)));
+        };
+        let timestamp_nano = c.u24_be(f.timestamp_nano)?;
+        let extra = if extra_len == 0 {
+            Bytes::new()
+        } else {
+            c.bytes(f.extension, extra_len)?
+        };
+        let next = c.msb_fields::<1, _, _, FLVError, _>(f.flags, |b| {
+            b.try_map_bits(f.mod_ex_type, 4, |v| {
+                VideoPacketModExType::try_from(v as u8)
+            })?;
+            b.try_map_bits(Self::F.packet_type, 4, |v| {
+                VideoPacketType::try_from(v as u8)
+            })
+        })?;
+        let modifier = VideoModEx::from_wire(timestamp_nano, extended_size, extra)
+            .map_err(|e| c.field_error(f.timestamp_nano, e))?;
+        Ok((modifier, next))
+    }
+
+    fn read_multitrack(
+        bits: &mut impl BitCursor,
+    ) -> Result<(AvMultiTrackType, VideoPacketType), FLVError> {
+        let f = &Self::F;
+        let mode = bits.try_map_bits(f.track_type, 4, |v| AvMultiTrackType::try_from(v as u8))?;
+        let packet = bits.try_map_bits(f.packet_type, 4, |v| {
+            VideoPacketType::try_from(v as u8)?.for_track()
+        })?;
+        Ok((mode, packet))
+    }
+
+    fn read_track(
+        c: &mut impl ByteCursor,
+        packet: VideoPacketType,
+        codec: VideoFourCC,
+        bounded: bool,
+    ) -> Result<VideoTrackInfo, FLVError> {
+        let f = &VideoTrackInfo::F;
+        let composition_time = packet
+            .has_composition_time(codec)
+            .then(|| c.i24_be(f.composition_time))
+            .transpose()?;
+        let payload = bounded.then(|| c.remaining_bytes(f.track_payload));
+        Ok(VideoTrackInfo {
+            codec,
+            composition_time,
+            payload,
+        })
+    }
+
+    fn read_after_flags(
+        c: &mut impl ByteCursor,
+        frame_type: FrameTypeFLV,
+        mut packet_type: VideoPacketType,
+    ) -> Result<Self, FLVError> {
+        let f = &Self::F;
+        let mut packet_mod_ex = SmallVec::new();
+        while packet_type == VideoPacketType::ModEx {
+            let (modifier, next) =
+                c.scope_indexed(f.mod_ex, packet_mod_ex.len() as u32, Self::read_mod_ex)?;
+            packet_mod_ex.push(modifier);
+            packet_type = next;
+        }
+
+        let mut tracks = HashMap::new();
+        if frame_type == FrameTypeFLV::CommandFrame && packet_type != VideoPacketType::Metadata {
+            let command = c.try_map_u8(f.video_command, VideoCommand::try_from)?;
+            return Ok(Self {
+                packet_type,
+                frame_type,
+                packet_mod_ex,
+                track_type: None,
+                video_command: Some(command),
+                tracks,
+            });
+        }
+
+        let track_type = if packet_type == VideoPacketType::Multitrack {
+            let (mode, next) =
+                c.msb_fields::<1, _, _, _, _>(f.multitrack_flags, Self::read_multitrack)?;
+            packet_type = next;
+            Some(mode)
+        } else {
+            None
+        };
+        match track_type {
+            None | Some(AvMultiTrackType::OneTrack) => {
+                let codec = c.try_map_u32_be(VideoTrackInfo::F.codec, VideoFourCC::try_from)?;
+                let id = if track_type.is_some() {
+                    c.u8(f.track_id)?
+                } else {
+                    0
+                };
+                tracks.insert(id, Self::read_track(c, packet_type, codec, false)?);
+            }
+            Some(mode) => {
+                let shared = (mode == AvMultiTrackType::ManyTracks)
+                    .then(|| c.try_map_u32_be(VideoTrackInfo::F.codec, VideoFourCC::try_from))
+                    .transpose()?;
+                // A multitrack packet must contain at least one complete entry.
+                while tracks.is_empty() || c.has_remaining() {
+                    let (id, track) = c.scope_indexed(f.track, tracks.len() as u32, |entry| {
+                        let codec = match shared {
+                            Some(codec) => codec,
+                            None => entry
+                                .try_map_u32_be(VideoTrackInfo::F.codec, VideoFourCC::try_from)?,
+                        };
+                        let id = entry.try_map_u8(f.track_id, |id| {
+                            if tracks.contains_key(&id) {
+                                return Err(FLVError::DuplicateVideoTrackId(id));
+                            }
+                            Ok(id)
+                        })?;
+                        let track = entry.length_prefixed(
+                            f.track_data_size,
+                            LengthPrefix::U24Be,
+                            f.track_data,
+                            |data| Self::read_track(data, packet_type, codec, true),
+                        )?;
+                        Ok::<_, FLVError>((id, track))
+                    })?;
+                    tracks.insert(id, track);
+                }
+            }
+        }
+
+        Ok(Self {
+            packet_type,
+            frame_type,
+            packet_mod_ex,
+            track_type,
+            video_command: None,
+            tracks,
+        })
+    }
+}
+
+impl WireInspect for ExVideoTagHeader {
+    type Error = FLVError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let (frame, packet) =
+            cursor.msb_fields::<1, _, _, _, _>(Self::F.flags, Self::read_flags)?;
+        Self::read_after_flags(cursor, frame, packet)
+    }
+}
+
+impl WireDecode for ExVideoTagHeader {
+    type Error = FLVError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+/// The caller already consumed the first byte. Validate it using the same
+/// grammar, without assigning any of its bits to the remaining input.
 impl WireInspectWith<u8> for ExVideoTagHeader {
     type Error = FLVError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire_with<C: ByteCursor>(cursor: &mut C, header: u8) -> Result<Self, Self::Error> {
-        let f = &Self::F;
-        assert!(((header >> 7) & 0b1) == 0b1);
-        let video_frame_type: FrameTypeFLV = ((header >> 4) & 0b111).try_into()?;
-        let mut video_packet_type: VideoPacketType = (header & 0b1111).try_into()?;
-        let mut timestamp_nano = None;
-        while video_packet_type == VideoPacketType::ModEx {
-            let mut mod_ex_data_size: usize = cursor.u8(f.mod_ex_data_size)? as usize + 1;
-            if mod_ex_data_size == 256 {
-                mod_ex_data_size = cursor.u16_be(f.mod_ex_data_size)? as usize + 1;
-            }
-            let mod_ex_data = cursor.sub_bytes(f.mod_ex_data_size, mod_ex_data_size, |sub| {
-                Ok::<_, FLVError>(sub.remaining_bytes(f.mod_ex_data))
-            })?;
-
-            let byte = cursor.u8(f.packet_type)?;
-            let video_packet_mod_ex_type: VideoPacketModExType =
-                ((byte >> 4) & 0b1111).try_into()?;
-            video_packet_type = (byte & 0b1111).try_into()?;
-
-            if video_packet_mod_ex_type == VideoPacketModExType::TimestampOffsetNano {
-                let mut mod_ex_reader = ByteReader::new(mod_ex_data);
-                let nano = mod_ex_reader.read_u24_be()?;
-                cursor.computed(f.timestamp_nano, || (SyntaxValue::UInt(nano as u64), None));
-                timestamp_nano = Some(nano);
-            }
-        }
-
-        let mut video_command: Option<VideoCommand> = None;
-        let mut video_multi_track_type: Option<AvMultiTrackType> = None;
-        let mut video_four_cc: VideoFourCC = VideoFourCC::HEVC;
-
-        if video_packet_type != VideoPacketType::Metadata
-            && video_frame_type == FrameTypeFLV::CommandFrame
-        {
-            video_command = Some(cursor.try_map_u8(f.video_command, VideoCommand::try_from)?);
-            return Ok(ExVideoTagHeader {
-                packet_type: video_packet_type,
-                frame_type: video_frame_type,
-                packet_mod_ex: VideoModEx { timestamp_nano },
-                track_type: None,
-                video_command,
-                tracks: HashMap::new(),
-            });
-        } else if video_packet_type == VideoPacketType::Multitrack {
-            let mtt = cursor.try_map_u8(f.track_type, |byte| {
-                let mtt: AvMultiTrackType = ((byte >> 4) & 0b1111).try_into()?;
-                let pkt: VideoPacketType = (byte & 0b1111).try_into()?;
-                if pkt == VideoPacketType::Multitrack {
-                    return Err(FLVError::UnknownVideoPacketType(pkt.into()));
-                }
-                video_packet_type = pkt;
-                Ok::<_, FLVError>(mtt)
-            })?;
-            video_multi_track_type = Some(mtt);
-
-            if mtt != AvMultiTrackType::ManyTracksManyCodecs {
-                video_four_cc = cursor.try_map_u32_be(f.four_cc, VideoFourCC::try_from)?;
-            }
-        } else {
-            video_four_cc = cursor.try_map_u32_be(f.four_cc, VideoFourCC::try_from)?;
-        }
-
-        let mut tracks: HashMap<u8, VideoTrackInfo> = HashMap::new();
-
-        loop {
-            if !tracks.is_empty() && !cursor.has_remaining() {
-                break;
-            }
-            match video_multi_track_type {
-                None => {
-                    let mut composition_time = None;
-                    if video_packet_type == VideoPacketType::CodedFrames
-                        && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
-                    {
-                        composition_time = Some(cursor.i24_be(f.composition_time)?);
-                    }
-                    tracks.insert(
-                        0,
-                        VideoTrackInfo {
-                            codec: video_four_cc,
-                            composition_time,
-                            payload: None,
-                        },
-                    );
-                    break;
-                }
-                Some(AvMultiTrackType::OneTrack) => {
-                    let id = cursor.u8(f.track_id)?;
-                    let mut composition_time = None;
-                    if video_packet_type == VideoPacketType::CodedFrames
-                        && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
-                    {
-                        composition_time = Some(cursor.i24_be(f.composition_time)?);
-                    }
-                    tracks.insert(
-                        id,
-                        VideoTrackInfo {
-                            codec: video_four_cc,
-                            composition_time,
-                            payload: None,
-                        },
-                    );
-                    break;
-                }
-                Some(multi_track_type) => {
-                    if multi_track_type == AvMultiTrackType::ManyTracksManyCodecs {
-                        video_four_cc = cursor.try_map_u32_be(f.four_cc, VideoFourCC::try_from)?;
-                    }
-                    let id = cursor.u8(f.track_id)?;
-                    let size = cursor.u24_be(f.track_data_size)? as usize;
-                    let (composition_time, payload) =
-                        cursor.sub_bytes(f.track_data_size, size, |sub| {
-                            let mut composition_time = None;
-                            if video_packet_type == VideoPacketType::CodedFrames
-                                && (video_four_cc == VideoFourCC::AVC
-                                    || video_four_cc == VideoFourCC::HEVC)
-                            {
-                                composition_time = Some(sub.i24_be(f.composition_time)?);
-                            }
-                            let payload = Some(sub.remaining_bytes(f.track_payload));
-                            Ok::<_, FLVError>((composition_time, payload))
-                        })?;
-                    tracks.insert(
-                        id,
-                        VideoTrackInfo {
-                            codec: video_four_cc,
-                            composition_time,
-                            payload,
-                        },
-                    );
-                }
-            }
-        }
-        Ok(ExVideoTagHeader {
-            packet_type: video_packet_type,
-            frame_type: video_frame_type,
-            packet_mod_ex: VideoModEx { timestamp_nano },
-            track_type: video_multi_track_type,
-            video_command,
-            tracks,
-        })
+        let (frame, packet) = Self::read_flags(&mut MsbBitReader::new(&[header]))?;
+        Self::read_after_flags(cursor, frame, packet)
     }
 }
 

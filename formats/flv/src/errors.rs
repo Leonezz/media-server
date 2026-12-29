@@ -42,6 +42,8 @@ pub enum FLVError {
     UnknownMultiTrackType(u8),
     #[error("duplicate audio track id: {0}")]
     DuplicateAudioTrackId(u8),
+    #[error("duplicate video track id: {0}")]
+    DuplicateVideoTrackId(u8),
     #[error("unknown audio channel order: {0}")]
     UnknownChannelOrder(u8),
     #[error("unknown audio channel: {0}")]
@@ -66,10 +68,18 @@ pub enum FLVError {
     InvalidAudioTimestampOffsetSize(usize),
     #[error("unknown video packet mod ex type: {0}")]
     UnknownVideoPacketModExType(u8),
+    #[error("expected an enhanced video header, IsExHeader was clear")]
+    MissingExVideoHeaderFlag,
+    #[error("invalid video timestamp offset size: {0} bytes, expected at least 3")]
+    InvalidVideoTimestampOffsetSize(usize),
+    #[error("video timestamp offset {0} ns is not less than one millisecond")]
+    InvalidVideoTimestampOffset(u32),
     #[error("unknown video command type: {0}")]
     UnknownVideoCommandType(u8),
     #[error("unknown video packet type: {0}")]
     UnknownVideoPacketType(u8),
+    #[error("video packet wrapper {0} cannot be the final track packet type")]
+    UnexpectedVideoPacketWrapper(u8),
     #[error("invalid onMetaData: {0}")]
     InvalidOnMetaData(String),
 }
@@ -102,6 +112,9 @@ impl Diagnostic for FLVError {
             Self::DuplicateAudioTrackId(track_id) => {
                 reason!("flv.duplicate_audio_track_id", track_id)
             }
+            Self::DuplicateVideoTrackId(track_id) => {
+                reason!("flv.duplicate_video_track_id", track_id)
+            }
             Self::UnknownChannelOrder(value) => reason!("flv.channel_order", value),
             Self::UnknownAudioChannel(channel) => reason!("flv.audio_channel", channel),
             Self::InvalidChannelCount { order, count, max } => {
@@ -123,9 +136,19 @@ impl Diagnostic for FLVError {
                 reason!("flv.audio_timestamp_offset_size", size)
             }
             Self::UnknownVideoPacketModExType(value) => reason!("flv.video_modex_type", value),
+            Self::MissingExVideoHeaderFlag => reason!("flv.missing_ex_video_header_flag"),
+            Self::InvalidVideoTimestampOffsetSize(size) => {
+                reason!("flv.video_timestamp_offset_size", size)
+            }
+            Self::InvalidVideoTimestampOffset(offset_ns) => {
+                reason!("flv.video_timestamp_offset", offset_ns)
+            }
             Self::UnknownVideoCommandType(value) => reason!("flv.video_command", value),
             Self::UnknownVideoPacketType(packet_type) => {
                 reason!("flv.video_packet_type", packet_type)
+            }
+            Self::UnexpectedVideoPacketWrapper(packet_type) => {
+                reason!("flv.unexpected_video_packet_wrapper", packet_type)
             }
         })
     }

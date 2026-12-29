@@ -800,9 +800,7 @@ mod tests {
                     header: VideoTagHeader::Enhanced(ExVideoTagHeader {
                         packet_type: VideoPacketType::SequenceStart,
                         frame_type: FrameTypeFLV::KeyFrame,
-                        packet_mod_ex: VideoModEx {
-                            timestamp_nano: None,
-                        },
+                        packet_mod_ex: Default::default(),
                         track_type: Some(AvMultiTrackType::ManyTracksManyCodecs),
                         video_command: None,
                         tracks: cfg_tracks,
@@ -846,9 +844,7 @@ mod tests {
                     header: VideoTagHeader::Enhanced(ExVideoTagHeader {
                         packet_type: VideoPacketType::CodedFrames,
                         frame_type: FrameTypeFLV::KeyFrame,
-                        packet_mod_ex: VideoModEx {
-                            timestamp_nano: Some(500_000),
-                        },
+                        packet_mod_ex: [VideoModEx::try_new(500_000).unwrap()].into(),
                         track_type: Some(AvMultiTrackType::ManyTracksManyCodecs),
                         video_command: None,
                         tracks: kf_tracks,

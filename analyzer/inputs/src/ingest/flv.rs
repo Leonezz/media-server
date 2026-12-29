@@ -14,7 +14,7 @@ use flv_formats::{
     header::FLVHeader,
     tag::{
         FLVTag,
-        enhanced::ex_video::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoPacketType},
+        enhanced::ex_video::ex_video_header::{VideoFourCC, VideoPacketType, VideoTrackInfo},
         flv_tag_body::FLVTagBody,
         flv_tag_header::{FLVTagHeader, FLVTagType},
         video_tag_header::{
@@ -917,7 +917,7 @@ pub(crate) fn classify_video_header(
             };
             let composition = track_info
                 .and_then(|t| t.composition_time)
-                .map(|value| (ExVideoTagHeader::F.composition_time, value));
+                .map(|value| (VideoTrackInfo::F.composition_time, value));
             // A seek command uses the same low nibble as SequenceStart.
             let is_seq_hdr = ex.frame_type != FrameTypeFLV::CommandFrame
                 && ex.packet_type == VideoPacketType::SequenceStart;

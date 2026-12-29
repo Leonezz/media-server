@@ -1,7 +1,5 @@
 use bytes::Buf;
-use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect, WireInspectWith,
-};
+use wire_codec::{BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
 
 use crate::{errors::FLVError, tag::enhanced::ex_video::ex_video_header::ExVideoTagHeader};
 
@@ -15,15 +13,10 @@ impl WireInspect for VideoTagHeader {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let mut first = [0u8; 1];
-        if c.peek_up_to(&mut first) == 0 {
-            return Err(FLVError::Wire(wire_codec::WireCodecError::eof_bytes(1, 0)));
-        }
-        let is_ex_header = ((first[0] >> 7) & 0b1) == 0b1;
-        if is_ex_header {
-            let ex_header = c.scope(Self::F.enhanced, |ec| {
-                let header = ec.u8(Self::F.enhanced)?;
-                ExVideoTagHeader::decode_wire_with(ec, header)
-            })?;
+        // Look ahead only to dispatch. Let the cursor record a truncated flags
+        // byte when the input is empty, before either interpretation succeeds.
+        if c.peek_up_to(&mut first) != 0 && first[0] & ExVideoTagHeader::IS_EX_HEADER_BIT != 0 {
+            let ex_header = c.scope(Self::F.enhanced, ExVideoTagHeader::decode_wire)?;
             return Ok(VideoTagHeader::Enhanced(ex_header));
         }
 

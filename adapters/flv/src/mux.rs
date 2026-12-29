@@ -764,13 +764,15 @@ fn video_header(
             }
         },
     };
-    Ok(VideoTagHeader::Enhanced(ExVideoTagHeader::single_track(
-        info.frame_type.into(),
-        packet_type,
-        fourcc,
-        composition_time,
-        mod_ex,
-    )))
+    Ok(VideoTagHeader::Enhanced(
+        ExVideoTagHeader::try_single_track(
+            info.frame_type.into(),
+            packet_type,
+            fourcc,
+            composition_time,
+            mod_ex,
+        )?,
+    ))
 }
 
 fn video_config(
