@@ -107,7 +107,7 @@ fn check_subpicture_filters(bytes: &[u8], count: usize, expected: &str) {
         assert!(
             map.units()
                 .iter()
-                .all(|cu| cu.slice_index == (cu.rect.x / 64) as usize)
+                .all(|cu| cu.slice_index == cu.ctu_address as usize)
         );
         let bare = decoder.decode(au).unwrap().unwrap();
         assert_eq!(bare.block_map(), Err(BlockMapError::BudgetExceeded));
@@ -120,31 +120,39 @@ fn check_subpicture_filters(bytes: &[u8], count: usize, expected: &str) {
 
 #[test]
 fn subpicture_filters_preserve_motion_and_references_between_pictures() {
-    // Only the SPS closes the seam. The right slice is lossless.
-    let stream = include_bytes!("../vtm-subpic-local.vvc");
-    for (i, au) in assemble(stream).iter().enumerate() {
-        let [left, right] = au.slices() else {
-            panic!("expected two subpictures")
-        };
-        for (slice, enabled) in [(left, true), (right, false)] {
-            let sh = &slice.controls;
-            assert_eq!(sh.sh_deblocking_filter_disabled_flag, Some(!enabled));
-            assert_eq!(sh.sh_sao_luma_used_flag, Some(enabled));
-            assert_eq!(sh.sh_sao_chroma_used_flag, Some(enabled));
-            if i != 0 {
-                assert!(slice.collocated_reference(au.picture_header()).is_some());
+    // A lossless second slice after a filtered first slice. The first
+    // stream closes the vertical seam. In the second the upper slice
+    // reads across the horizontal seam before both P pictures use it.
+    for (stream, expected) in [
+        (
+            include_bytes!("../vtm-subpic-local.vvc").as_slice(),
+            "8f5e76138b19047249139b82416ec6b838d3a8b80fbf561f1528b8f337b20494",
+        ),
+        (
+            include_bytes!("../vtm-subpic-open-tb.vvc").as_slice(),
+            "0d2b37d1ed01745d24eeea6f5e883dd3691e34102d691a08feeb07fb3044d4ac",
+        ),
+    ] {
+        for (i, au) in assemble(stream).iter().enumerate() {
+            let [first, second] = au.slices() else {
+                panic!("expected two subpictures")
+            };
+            for (slice, enabled) in [(first, true), (second, false)] {
+                let sh = &slice.controls;
+                assert_eq!(sh.sh_deblocking_filter_disabled_flag, Some(!enabled));
+                assert_eq!(sh.sh_sao_luma_used_flag, Some(enabled));
+                assert_eq!(sh.sh_sao_chroma_used_flag, Some(enabled));
+                if i != 0 {
+                    assert!(slice.collocated_reference(au.picture_header()).is_some());
+                }
             }
         }
+        check_subpicture_filters(stream, 3, expected);
     }
-    check_subpicture_filters(
-        stream,
-        3,
-        "8f5e76138b19047249139b82416ec6b838d3a8b80fbf561f1528b8f337b20494",
-    );
 }
 
 #[test]
-fn subpicture_filters_require_closed_edges_on_both_sides() {
+fn subpicture_filters_use_the_q_side_for_deblocking_and_the_current_side_for_sao() {
     // Reverse the lossless side. The right slice's beta/tC offsets
     // are +12. Opening both SPS gates changes Y(63,0)/Y(64,0) from
     // 96/99 to 97/98 even though the left slice disables deblocking.
@@ -152,6 +160,11 @@ fn subpicture_filters_require_closed_edges_on_both_sides() {
         include_bytes!("../vtm-subpic-dbf-closed.vvc"),
         1,
         "78ff30d838fbcb92f09132049a50a2bc9e8100228a1342a3d0e457c33fd3b02b",
+    );
+    check_subpicture_filters(
+        include_bytes!("../vtm-subpic-dbf-open.vvc"),
+        1,
+        "51adcfb9f4edce3ad959619ca8cb6c1115fef873b4eaa31273eb45d078f80272",
     );
     // Identical VCL with SAO only on the left. Closing either PPS
     // gate suffices. With both open and SPS flags [1,0], the left
@@ -166,19 +179,11 @@ fn subpicture_filters_require_closed_edges_on_both_sides() {
             "5c54ce9acf1f87b471db2faa19c05b300aaf7430dff2bf5ec1da513bdf77caa6",
         );
     }
-    for (bytes, reason) in [
-        (
-            include_bytes!("../vtm-subpic-dbf-open.vvc").as_slice(),
-            "per-slice deblocking overrides",
-        ),
-        (
-            include_bytes!("../vtm-subpic-sao-open.vvc").as_slice(),
-            "per-slice loop-filter parameters",
-        ),
-    ] {
-        unsupported(&assemble(bytes)[0], reason);
-        unsupported(&without_suffix_sei_from(bytes, 0)[0], reason);
-    }
+    check_subpicture_filters(
+        include_bytes!("../vtm-subpic-sao-open.vvc"),
+        1,
+        "c19d2815cfa3bef2af7315d9a3757c3edda381d8a3d7994d77d2ae787013a525",
+    );
 }
 
 #[test]
