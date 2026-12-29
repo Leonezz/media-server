@@ -55,12 +55,12 @@ pub(in crate::decode) enum Expected {
     Geometric(temporal::Geometric),
 }
 
-pub(in crate::decode) enum Projection<'a> {
+pub(in crate::decode) enum Projection {
     Leaf(LeafCuInfo, Expected),
-    Split(subblock::Split<'a>),
+    Split(subblock::Split),
 }
 
-impl Projection<'_> {
+impl Projection {
     pub(in crate::decode) fn translation((view, mv): (LeafCuInfo, MvField)) -> Self {
         Self::Leaf(view, Expected::Translation(mv))
     }

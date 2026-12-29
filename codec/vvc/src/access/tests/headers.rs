@@ -514,6 +514,29 @@ fn scaled(source: &VvcNalUnit, offsets: [i64; 4], wrap: Option<u64>) -> VvcNalUn
 }
 
 #[test]
+fn bdof_control_in_the_sps_disables_refinement_when_the_picture_omits_the_flag() {
+    for control in [None, Some(false), Some(true)] {
+        let mut units = two_slices();
+        units[0] = header(SpsNut, |w| {
+            copy(w, &units[0], 16..862);
+            w.write_bit(control.is_some());
+            if let Some(control) = control {
+                w.write_bit(control);
+            }
+            copy(w, &units[0], 863..899);
+        });
+        let au = VvcAccessUnit::try_new(None, units).unwrap();
+        inspect(&au);
+        let sps = au.config().sequence();
+        let ph = au.picture_header();
+        assert_eq!(sps.sps_bdof_enabled_flag, control.is_some());
+        assert_eq!(sps.sps_bdof_control_present_in_ph_flag, control);
+        assert_eq!(ph.ph_bdof_disabled_flag, None);
+        assert_eq!(ph.bdof_disabled(sps), control != Some(false));
+    }
+}
+
+#[test]
 fn crei_uses_inferred_dmvr_and_the_active_pps_not_sps_wraparound_permission() {
     // As in two_slices(), only the header syntax is significant here.
     let original = two_slices();

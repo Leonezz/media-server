@@ -332,6 +332,11 @@ configuration. A citation alone says nothing about which checks ran.
   decodes every required picture in the access unit before publishing any of
   its results. A failed picture invalidates the group. Its position identifies
   the original record, including failures in a hidden reference layer.
+  With multiple direct reference layers, a single 4:2:0 B slice can use
+  unscaled pictures in the same access unit. History-based merge and
+  deblocking compare both layer and POC. Spatial AMVP uses the POC test
+  from H.266 §8.5.2.10. Reconstruction and subblock projection query the
+  same affine predictor before applying motion vector differences.
   [`VvcOutputOrder`](../codec/vvc/src/output.rs) consumes committed access units,
   derives signed picture order counts, binds each slice's short- and long-term
   L0/L1 entries and maintains the decoded picture buffer (DPB). Its reorder

@@ -6,19 +6,12 @@ use super::{
     temporal::temporal_merge,
 };
 use oxideav_h266::{
-    affine::{AFFINE_SB_SIZE, AffineCpmvs},
-    affine_amvp::{
-        AffineMvpListInputs, AffineMvpRefContext, NeighbourAffineQuery, RefList,
-        build_affine_mvp_cand_list, derive_constructed_affine_mvp_candidate,
-        pick_constructed_corner,
-    },
+    affine::{AFFINE_SB_SIZE, AffineCpmvs, MotionModel},
+    affine_amvp::RefList,
     amvp,
     amvr::AmvrShift,
     ctu::{CtuCu, CtuWalker},
-    inter::{
-        MotionField, MotionVector, MvField, TemporalMergeInputs, compress_temporal_mv,
-        derive_temporal_merge_candidate,
-    },
+    inter::{MotionField, MotionVector, MvField, TemporalMergeInputs, compress_temporal_mv},
     leaf_cu::{LeafCuInfo, LeafCuResidual},
     reconstruct::PictureBuffer,
     sbtmvp::{
@@ -261,13 +254,13 @@ impl Collocated<'_> {
     }
 }
 
-pub(super) fn prepare<'a, R: Copy>(
+pub(super) fn prepare<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     refs: &VvcSliceReferences<R>,
     info: &LeafCuInfo,
-    i: TemporalMergeInputs<'a>,
+    i: TemporalMergeInputs<'_>,
     projected: &ProjectedSbCol,
-) -> Result<Projection<'a>> {
+) -> Result<Projection> {
     let slots = slots(refs, i.current_poc)?;
     let centre = SbTmvpCenterLoc::derive(i.xcb, i.ycb, i.cb_w, i.cb_h, i.ctb_log2_size_y);
     if [info.cb_width, info.cb_height]
@@ -376,37 +369,35 @@ pub(super) fn prepare<'a, R: Copy>(
         let mv = grid.fields[0];
         if grid.fields.iter().any(|m| *m != mv) {
             grid.check_split()?;
-            return Ok(Projection::Split(Split { grid, input: i }));
+            return Ok(Projection::Split(Split { grid, info: *info }));
         }
-        project(walker, refs, info, &i, mv, None)?
+        project(walker, info, mv)?
     } else {
         *info
     };
     Ok(Projection::Leaf(view, Expected::Subblocks(grid)))
 }
 
-pub(in crate::decode) struct Split<'a> {
+pub(in crate::decode) struct Split {
     grid: Grid,
-    input: TemporalMergeInputs<'a>,
+    info: LeafCuInfo,
 }
 
-impl Split<'_> {
+impl Split {
     // Write the §8.5.5.3 grid before any neighbouring CU can observe it.
     // The view has no transform data. The original CU, including all of
     // its residuals, is reconstructed once in Sampler::reconstruct.
-    pub(in crate::decode) fn reconstruct<R: Copy>(
+    pub(in crate::decode) fn reconstruct(
         self,
         walker: &mut CtuWalker<'_, '_>,
         cu: &CtuCu,
-        info: &LeafCuInfo,
-        refs: &VvcSliceReferences<R>,
         frame: &mut PictureBuffer,
     ) -> Result<Expected> {
         let rect = Rect {
-            x: info.x0,
-            y: info.y0,
-            width: info.cb_width,
-            height: info.cb_height,
+            x: self.info.x0,
+            y: self.info.y0,
+            width: self.info.cb_width,
+            height: self.info.cb_height,
         };
         let mut view = *cu;
         view.cu.w = SIDE;
@@ -421,22 +412,14 @@ impl Split<'_> {
             tu_joint_cbcr_residual_flag: false,
             tu_c_res_mode: 0,
             cu_sbt_flag: false,
-            ..*info
+            ..self.info
         };
-        let mut input = TemporalMergeInputs {
-            cb_w: SIDE as i32,
-            cb_h: SIDE as i32,
-            ..self.input
-        };
-        let par = walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2;
         for (block, mv) in self.grid.blocks(rect, [SIDE; 2]) {
             view.cu.x = block.x;
             view.cu.y = block.y;
             part.x0 = block.x;
             part.y0 = block.y;
-            input.xcb = block.x as i32;
-            input.ycb = block.y as i32;
-            let dispatch = project(walker, refs, &part, &input, mv, Some((rect, par)))?;
+            let dispatch = project(walker, &part, mv)?;
             walker
                 .reconstruct_leaf_cu(&view, &dispatch, &empty, frame)
                 .map_err(backend)?;
@@ -459,19 +442,10 @@ impl Split<'_> {
 // For a single view §8.8.3.4 uses max(8, nCb / numSb) on both grids
 // with identical edges and the same length cap. With split views,
 // Capture uses the coded CU and TU edges for the entire filter pass.
-fn project<R: Copy>(
-    walker: &CtuWalker<'_, '_>,
-    refs: &VvcSliceReferences<R>,
-    info: &LeafCuInfo,
-    input: &TemporalMergeInputs<'_>,
-    wanted: MvField,
-    split: Option<(Rect, u32)>,
-) -> Result<LeafCuInfo> {
+fn project(walker: &CtuWalker<'_, '_>, info: &LeafCuInfo, wanted: MvField) -> Result<LeafCuInfo> {
     // Table 16. Both control points of every view carry the unrounded
     // SbCol vector. A split changes geometry only, never the MV precision.
     let shift = AmvrShift::for_affine(true, 0);
-    let field = walker.motion_field();
-    let inherited = affine::projection_predictors(walker, info, refs)?;
     let mut predictors = [[MotionVector::ZERO; 2]; 2];
     for (list, used) in [wanted.pred_flag_l0, wanted.pred_flag_l1]
         .into_iter()
@@ -480,83 +454,22 @@ fn project<R: Copy>(
         if !used {
             continue;
         }
-        // (819–830) try list X before the opposite list. A prior view's
-        // constant CPMVs are valid only for compensating this projection.
-        if let Some(cp) = inherited[list].or(inherited[1 - list]) {
-            let [a, b, _] = cp.cpmvs;
-            predictors[list] = [a, b].map(|mv| amvp::round_mv_amvr(mv, shift));
-            continue;
-        }
-        let poc = |n, idx| mmvd::active(refs, n, idx)?.source.poc();
-        let ctx = AffineMvpRefContext {
-            list: if list == 0 { RefList::L0 } else { RefList::L1 },
-            current_ref_poc: poc(list, SBCOL_REF_IDX).ok_or(DecodeError::MissingReference)?,
-            poc_of_l0_ref: &|idx| poc(0, idx),
-            poc_of_l1_ref: &|idx| poc(1, idx),
-        };
-        // §§8.5.5.7–8. Without a proven inherited predictor we still
-        // require exact agreement at every cell before accepting the view.
-        let at = |x, y| {
-            let m = field.get_at_luma(x, y);
-            let pair = |mv| {
-                let mv = amvp::round_mv_amvr(mv, shift);
-                AffineCpmvs::new_4param(mv, mv)
-            };
-            NeighbourAffineQuery {
-                available: m.available && m.mode_inter,
-                pred_flag_l0: m.pred_flag_l0,
-                pred_flag_l1: m.pred_flag_l1,
-                ref_idx_l0: m.ref_idx_l0,
-                ref_idx_l1: m.ref_idx_l1,
-                cpmvs_l0: pair(m.mv_l0),
-                cpmvs_l1: pair(m.mv_l1),
-                ..NeighbourAffineQuery::UNAVAILABLE
-            }
-        };
-        let (x, y) = (input.xcb, input.ycb);
-        let (right, bottom) = (x + input.cb_w, y + input.cb_h);
-        // §8.5.5.7. Only prior views in this CU have known constant
-        // control points. A0 is below the raster cursor. A1, B0, B1
-        // and B2 use the same ordered list / POC match as the corners.
-        if let Some((rect, par)) = split {
-            let neighbours = [
-                (x - 1, bottom - 1),
-                (right, y - 1),
-                (right - 1, y - 1),
-                (x - 1, y - 1),
-            ]
-            .map(|(nx, ny)| {
-                if nx < rect.x as i32
-                    || ny < rect.y as i32
-                    || nx >= (rect.x + rect.width) as i32
-                    || (x >> par == nx >> par && y >> par == ny >> par)
-                {
-                    NeighbourAffineQuery::UNAVAILABLE
-                } else {
-                    at(nx, ny)
-                }
-            });
-            let prior = pick_constructed_corner(&neighbours, &ctx);
-            if prior.available {
-                predictors[list] = [prior.mv; 2];
-                continue;
-            }
-        }
-        let tl = pick_constructed_corner(&[at(x - 1, y - 1), at(x, y - 1), at(x - 1, y)], &ctx);
-        let tr = pick_constructed_corner(&[at(right - 1, y - 1), at(right, y - 1)], &ctx);
-        let bl = pick_constructed_corner(&[at(x - 1, bottom - 1), at(x - 1, bottom)], &ctx);
-        let candidates = build_affine_mvp_cand_list(AffineMvpListInputs {
-            constructed_corners: [tl, tr, bl],
-            constructed_full: derive_constructed_affine_mvp_candidate(tl, tr, bl, 2, shift),
-            temporal_col: derive_temporal_merge_candidate(&TemporalMergeInputs {
-                x: list as u32,
-                current_ref_poc: ctx.current_ref_poc,
-                ..input.clone()
-            })
-            .map(|m| amvp::round_mv_amvr(m.mv_l0, shift)),
-            ..Default::default()
-        });
-        let [a, b, _] = candidates[0].cp_mvs;
+        // §8.5.5.7. Compensate the exact predictor the walker will
+        // select for this view, including any previously projected cells.
+        let [a, b, _] = walker
+            .affine_amvp_predictor(
+                info.x0 as i32,
+                info.y0 as i32,
+                info.cb_width,
+                info.cb_height,
+                MotionModel::Affine4Param,
+                shift,
+                if list == 0 { RefList::L0 } else { RefList::L1 },
+                SBCOL_REF_IDX as u32,
+                0,
+            )
+            .map_err(backend)?
+            .cp_mvs;
         predictors[list] = [a, b];
     }
     let (mut view, _) = mmvd::dispatch(info, wanted, shift, |list, _, mv| {

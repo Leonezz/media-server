@@ -53,7 +53,7 @@ impl LayeredDecodeSupport {
         au: &VvcLayeredAccessUnit<S>,
         batches: &[VvcPictureOutputBatch<T>],
         picture_index: &mut Option<usize>,
-    ) -> Result<Vec<(DecodePlan, Option<InterLayer>)>, DecodeError> {
+    ) -> Result<Vec<(DecodePlan, Vec<InterLayer>)>, DecodeError> {
         let mut previous = std::mem::take(self);
         // A reselected reader must deliver its very first AU. Jumping
         // straight to a later CVSS could skip a replacement of the slot.
@@ -206,16 +206,17 @@ pub(super) fn active_ilrp_poc<T>(refs: &crate::output::VvcSliceReferences<T>) ->
     })
 }
 
-// The walker's same-layer STRPs have distinct POCs. Both lists can use
-// one earlier PU, even if it too needed an ILRP. Never merge two by POC.
+// §§8.3.2–3. Both lists may repeat an earlier PU or select different
+// ones at the same POC. Coalesce the borrowed surfaces by PU only.
+// The original lists retain their order, multiplicity and active slots.
 fn plan_inter_layer<S, T: Copy + Eq>(
     au: &VvcLayeredAccessUnit<S>,
     earlier: &[VvcPictureOutputBatch<T>],
     transition: &VvcPictureOutputBatch<T>,
     pu: VvcPictureUnit<'_, S>,
     decode: &mut DecodePlan,
-) -> Result<Option<InterLayer>, DecodeError> {
-    let mut selected = None;
+) -> Result<Vec<InterLayer>, DecodeError> {
+    let mut selected = Vec::<InterLayer>::new();
     let mut local = false;
     let batch = &transition.batch;
     for (slice, refs) in pu.slices().iter().zip(&batch.references) {
@@ -229,23 +230,46 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     local |= !pu.is_independent_layer();
                     return Ok(());
                 };
-                if selected
-                    .replace(source)
-                    .is_some_and(|other| other != source)
-                {
-                    return Err(DecodeError::Unsupported(
-                        "multiple inter-layer reference pictures",
-                    ));
+                if !selected.iter().any(|entry| entry.index == source) {
+                    selected.push(InterLayer {
+                        index: source,
+                        temporal: false,
+                    });
                 }
                 Ok(())
             },
         )?;
     }
-    let mut selected = selected.map(|index| InterLayer {
-        index,
-        temporal: false,
-    });
     let temporal = pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true);
+    if selected.len() > 1 {
+        // Only direct, unscaled ILRPs in one native B slice. A translation
+        // would key adjusted planes by POC and a temporal candidate would
+        // require a separately verified ColPic. Native affine retains
+        // the signalled PROF state and uses the same active slots.
+        let config = pu.config();
+        let seq = config.sequence();
+        if local
+            || temporal
+            || pu.slices().len() != 1
+            || config.picture().tile_count() != 1
+            || seq.subpictures.is_some()
+            || seq.prefix.sps_chroma_format_idc != crate::VvcChromaFormat::Yuv420
+            || pu.slices()[0].slice_type() != crate::access::VvcSliceType::B
+            || config.picture().pps_ref_wraparound_enabled_flag
+            || config.picture().pps_weighted_bipred_flag
+            || seq.sps_ibc_enabled_flag
+            || seq.sps_smvd_enabled_flag
+            || !decode.sampling.unshifted()
+        {
+            return Err(DecodeError::Unsupported(
+                "multiple inter-layer prediction tools",
+            ));
+        }
+        if batch.references[0].collocated.is_some() {
+            return Err(DecodeError::MissingReference);
+        }
+        return Ok(selected);
+    }
     if temporal && !pu.is_independent_layer() {
         // §§7.4.8 and 8.3.6. A different slot can name ColPic in each
         // slice. Use the signalled slot and its exact bound source.
@@ -263,7 +287,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             if col.scale.is_none_or(|s| s.constraints_active) {
                 return Err(DecodeError::InconsistentPicture);
             }
-            if let Some(source) = &mut selected {
+            if let [source] = selected.as_mut_slice() {
                 let seq = pu.config().sequence();
                 if matches!(col.target, VvcReferenceTarget::InterLayer { .. }) {
                     // §8.5.2.12. When only ILRPs are requested and ColPic
@@ -305,9 +329,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             }
         }
     }
-    if selected
-        .as_ref()
-        .is_some_and(|source| local || source.temporal)
+    if let [source] = selected.as_slice()
+        && (local || source.temporal)
     {
         // A sole ILRP cannot form the opposite-side STRP pair needed
         // by DMVR or BDOF. The sampler checks actual affine and subblock
@@ -629,13 +652,14 @@ impl LayeredDecoder {
             self.layers.clear();
         }
         let mut output: Vec<Option<Picture>> = Vec::with_capacity(batches.len());
-        for ((pu, transition), (decode, source)) in au.pictures().zip(&batches).zip(plans) {
+        for ((pu, transition), (decode, sources)) in au.pictures().zip(&batches).zip(plans) {
             *picture_index = Some(output.len());
             let layer = pu.layer_id();
             if transition.batch.reset {
                 self.layers.insert(layer, Recovery::default());
             }
-            let inter_layer = source
+            let inter_layer = sources
+                .into_iter()
                 .filter(|_| !transition.batch.skipped_rasl)
                 .map(|source| {
                     let i = source.index;
@@ -662,6 +686,7 @@ impl LayeredDecoder {
                         None
                     };
                     Ok::<_, DecodeError>(Stored {
+                        layer_id: lower.layer_id(),
                         origin: lower.config().reference_geometry().scaling_origin(),
                         picture: ReferencePicture {
                             poc: pic.poc(),
@@ -670,7 +695,7 @@ impl LayeredDecoder {
                         },
                     })
                 })
-                .transpose()?;
+                .collect::<Result<Vec<_>, _>>()?;
             let recovery = self
                 .layers
                 .get_mut(&layer)
@@ -701,7 +726,7 @@ impl LayeredDecoder {
             let picture = recovery.decode(
                 &pu.coded_picture(),
                 &transition.batch,
-                inter_layer.as_ref(),
+                &inter_layer,
                 &decode,
                 budget.filter(|_| pu.is_output_layer()),
             )?;

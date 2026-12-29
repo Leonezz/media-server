@@ -294,6 +294,14 @@ impl OrderSyntax {
 }
 
 impl VvcPictureHeader {
+    /// §7.4.3.8. When per-picture control is enabled, the inferred value
+    /// disables BDOF even if the tool is available at sequence level.
+    pub(crate) fn bdof_disabled(&self, sps: &VvcSequenceHeader) -> bool {
+        self.ph_bdof_disabled_flag.unwrap_or(
+            !sps.sps_bdof_enabled_flag || sps.sps_bdof_control_present_in_ph_flag == Some(true),
+        )
+    }
+
     /// §7.4.3.8. With picture-level control, an absent flag disables
     /// refinement even when the SPS allows it (e.g. an empty L1 in the PH).
     pub(crate) fn dmvr_disabled(&self, sps: &VvcSequenceHeader) -> bool {

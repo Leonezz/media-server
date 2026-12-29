@@ -181,6 +181,7 @@ fn each_output_is_selectable_in_the_middle_of_an_au_or_at_its_delayed_display() 
 fn a_chain_replays_both_outputs_with_their_own_motion_sources() {
     for data in [
         CHAIN,
+        CHAIN_MULTI,
         CHAIN_TMVP,
         CHAIN_LISTS,
         CHAIN_COL,
@@ -216,7 +217,9 @@ fn replay_chain(data: &[u8]) {
                 let source = refs.slices[0].lists[l][usize::from(mv.slot)].unwrap();
                 assert_eq!(mv.source, ReferenceSource::Coded(source));
                 let local = i >= 3 && source == frames[i - 3].record;
-                if (data != CHAIN_TMVP && data != CHAIN_LISTS) || !local {
+                if data == CHAIN_MULTI && i % 3 == 2 {
+                    assert_eq!(source, frames[i - 2 + usize::from(mv.slot)].record);
+                } else if (data != CHAIN_TMVP && data != CHAIN_LISTS) || !local {
                     assert_eq!(source, frames[i - 1].record);
                 }
                 assert_eq!(mv.poc, (i / 3) as i32 - i32::from(local));
@@ -315,6 +318,37 @@ fn replay_chain(data: &[u8]) {
                 _ => 0,
             }
         );
+        if data == CHAIN_MULTI && i % 3 == 2 {
+            // Both layers are at the current POC. Check the actual slot,
+            // source record and MV after resolving the original lists.
+            let motion = |x, y| units.at(x, y).unwrap().motion;
+            let vector = |slot: u8, dx_16, dy_16| {
+                Some(SpatialTranslation {
+                    slot,
+                    source: ReferenceSource::Coded(frames[i - 2 + usize::from(slot)].record),
+                    poc: (i / 3) as i32,
+                    dx_16,
+                    dy_16,
+                })
+            };
+            let uni = |slot, dx, dy| SpatialMotion::Translational([vector(slot, dx, dy), None]);
+            match i {
+                2 => assert_eq!(
+                    motion(0, 0),
+                    SpatialMotion::Translational([vector(1, 0, 0); 2])
+                ),
+                5 => {
+                    assert_eq!(motion(0, 0), uni(0, 32, -16));
+                    assert_eq!(motion(16, 0), SpatialMotion::Geometric);
+                    assert_eq!(motion(0, 32), uni(1, 16, 0));
+                }
+                8 => {
+                    assert_eq!(motion(0, 0), uni(1, 16, 0));
+                    assert_eq!(motion(32, 0), uni(0, 32, 0));
+                }
+                _ => unreachable!(),
+            }
+        }
         if data == CHAIN_SBCOL && i % 3 == 2 {
             for (x, y, dx) in [(48, 32, -5), (32, 48, 9)] {
                 let cell = units.subblock_at(x, y).unwrap();
@@ -356,6 +390,26 @@ fn replay_chain(data: &[u8]) {
         }
         images.push(image.planes);
     }
+    if data == CHAIN_MULTI {
+        // Keep the original VCLs and both direct lists. No picture has
+        // a digest to detect or mask selection of the wrong lower layer.
+        let mut clean = data.to_vec();
+        let annex = VvcAnnexB::decode_exact(data).unwrap();
+        for unit in annex.units().iter().rev() {
+            if unit.nal.header().nal_unit_type == VvcNaluType::SuffixSeiNut {
+                clean.drain(unit.packet.clone());
+            }
+        }
+        let unverified = open("no-hash.vvc", ended(&clean));
+        let mut replay = playback().video();
+        for (i, expected) in [1, 2, 4, 5, 7, 8].into_iter().zip(&images).rev() {
+            let DecodeState::Ready(image) = select(&mut replay, &unverified, i) else {
+                panic!("missing PU {i} without DPH")
+            };
+            assert!(image.picture_hash.is_none());
+            assert_eq!(&image.planes, expected);
+        }
+    }
     let graph = session.presentation();
     let events = graph.displays();
     assert_eq!(events.len(), images.len());
@@ -384,7 +438,10 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
     let mut cursor = playback().video();
     let first = ready(&mut cursor, &baseline, 1);
     let last = ready(&mut cursor, &baseline, 8);
-    for bad in [AFFINE_PROJECTED, CHAIN_MULTI] {
+    // Remove only CABAC bytes from the top VCL at POC 0. All three
+    // pictures and both direct reference slots are still indexed.
+    let damaged = [&CHAIN_MULTI[..592], &CHAIN_MULTI[607..]].concat();
+    for bad in [AFFINE_PROJECTED, damaged.as_slice()] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
         let frames = assemblies(&session).unwrap().frames();
         for i in [1, 2, 8] {
@@ -392,33 +449,36 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
             else {
                 panic!("leaked a partial output at PU {i}")
             };
+            assert_eq!(missing_prereq.frame_id(), frames[2].record);
+            assert_eq!(missing_prereq.stage(), "picture.decode");
+            let cause =
+                yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq);
             if bad == AFFINE_PROJECTED {
-                assert_eq!(missing_prereq.frame_id(), frames[2].record);
-                assert_eq!(missing_prereq.stage(), "picture.decode");
                 assert!(matches!(
-                    yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(
-                        &missing_prereq
-                    ),
+                    cause,
                     Some(codec_vvc::decode::DecodeError::Unsupported(
                         "projected SbTMVP in affine inheritance"
                     ))
                 ));
+            } else {
+                assert!(matches!(
+                    cause,
+                    Some(codec_vvc::decode::DecodeError::Backend(_))
+                ));
             }
         }
-        if bad == AFFINE_PROJECTED {
-            // The first delayed display targets the middle layer and
-            // is triggered by a later AU. The failed PU remains the cause.
-            let graph = session.presentation();
-            let event = &graph.displays()[0];
-            assert_eq!(event.target, Ok(graph.pictures()[1].id));
-            let trigger = graph.action(event.trigger).unwrap().record;
-            assert_eq!(trigger, frames[7].record);
-            assert!(matches!(
-                cursor.decode_selection(&session, trigger, VideoSelection::Display(event.id), || false),
-                DecodeState::Undecodable { missing_prereq, .. }
-                    if missing_prereq.frame_id() == frames[2].record
-            ));
-        }
+        // The first delayed display targets the middle layer and
+        // is triggered by a later AU. The failed PU remains the cause.
+        let graph = session.presentation();
+        let event = &graph.displays()[0];
+        assert_eq!(event.target, Ok(graph.pictures()[1].id));
+        let trigger = graph.action(event.trigger).unwrap().record;
+        assert_eq!(trigger, frames[7].record);
+        assert!(matches!(
+            cursor.decode_selection(&session, trigger, VideoSelection::Display(event.id), || false),
+            DecodeState::Undecodable { missing_prereq, .. }
+                if missing_prereq.frame_id() == frames[2].record
+        ));
         assert_eq!(ready(&mut cursor, &session, 10), first);
         assert_eq!(ready(&mut cursor, &session, 17), last);
     }

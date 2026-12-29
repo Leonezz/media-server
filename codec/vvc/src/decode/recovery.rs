@@ -36,7 +36,7 @@ use super::{
     rpr::{ColumnScale, Mapping, Sampler},
 };
 use crate::{
-    VvcChromaFormat, VvcCodecError, VvcConfig, VvcNaluType,
+    VvcChromaFormat, VvcCodecError, VvcConfig, VvcLayerId, VvcNaluType,
     access::CodedPicture,
     access::VvcSliceType,
     output::{VvcOutputBatch, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
@@ -54,27 +54,43 @@ pub(super) struct Recovery {
 type Result<T> = std::result::Result<T, DecodeError>;
 
 pub(super) struct Stored {
+    pub(super) layer_id: VvcLayerId,
     pub(super) picture: ReferencePicture,
     pub(super) origin: [i64; 2],
 }
 
-// Keep the PU borrowed from this AU out of the current layer's DPB.
+// Keep this AU's borrowed PUs out of the current layer's DPB.
 // Both the walker and per-sample RPR resolve the same RPL entry here.
 pub(super) struct PredictionSources<'a> {
     local: &'a [Stored],
-    inter_layer: Option<&'a Stored>,
+    inter_layer: &'a [Stored],
 }
 
 impl<'a> PredictionSources<'a> {
     pub(super) fn get(&self, target: VvcReferenceTarget, poc: i32) -> Result<&'a Stored> {
         match target {
-            VvcReferenceTarget::InterLayer { .. } => {
-                self.inter_layer.filter(|p| p.picture.poc == poc)
-            }
+            VvcReferenceTarget::InterLayer { layer_id, .. } => self
+                .inter_layer
+                .iter()
+                .find(|p| p.layer_id == layer_id && p.picture.poc == poc),
             _ => self.local.iter().find(|p| p.picture.poc == poc),
         }
         .ok_or(DecodeError::MissingReference)
     }
+}
+
+// §§8.5.2.9 and 8.8.3.5 compare the actual reference pictures. Pass
+// their layer IDs in the same order as the active RPL, including repeats.
+// The walker still uses the original POCs for §8.5.2.10 and temporal export.
+fn inter_layer_ids<T>(entries: &[VvcReferenceBinding<T>]) -> Result<Vec<u8>> {
+    entries
+        .iter()
+        .filter(|r| r.active)
+        .map(|r| match r.target {
+            VvcReferenceTarget::InterLayer { layer_id, .. } => Ok(layer_id.get()),
+            _ => Err(DecodeError::InconsistentPicture),
+        })
+        .collect()
 }
 
 // The syntax reader owns CABAC and QP state. Prediction follows the slice's
@@ -139,10 +155,7 @@ impl Recovery {
         self.pictures.iter().find(|p| p.picture.poc == poc)
     }
 
-    pub(super) fn active_sources<'a>(
-        &'a self,
-        inter_layer: Option<&'a Stored>,
-    ) -> PredictionSources<'a> {
+    pub(super) fn active_sources<'a>(&'a self, inter_layer: &'a [Stored]) -> PredictionSources<'a> {
         PredictionSources {
             local: &self.pictures,
             inter_layer,
@@ -152,7 +165,7 @@ impl Recovery {
     fn list<R: Copy>(
         &mut self,
         entries: &[VvcReferenceBinding<R>],
-        inter_layer: Option<&Stored>,
+        inter_layer: &[Stored],
         surface: &Surface,
         adjusted: &[ReferencePicture],
     ) -> Result<Vec<ReferencePicture>> {
@@ -210,7 +223,7 @@ impl Recovery {
         &mut self,
         au: &CodedPicture<'_, T>,
         batch: &VvcOutputBatch<R>,
-        inter_layer: Option<&Stored>,
+        inter_layer: &[Stored],
         plan: &DecodePlan,
         budget: Option<usize>,
     ) -> Result<Picture> {
@@ -308,7 +321,7 @@ impl Recovery {
                 batch.references.iter().find_map(|s| s.collocated)
         {
             let col = self
-                .active_sources(None)
+                .active_sources(&[])
                 .get(VvcReferenceTarget::ShortTerm(poc), poc)?;
             let field = col
                 .picture
@@ -405,7 +418,7 @@ impl Recovery {
                 }
             }
             configure_picture(&mut walker, &sps, &pps, &ph, slice_aps(sh))?;
-            if inter_layer.is_some() {
+            if !inter_layer.is_empty() {
                 // §§8.5.1 and 8.5.6.1 require two STRPs. In mixed
                 // lists preflight already required these tools to be off.
                 walker.set_ph_dmvr_disabled(true);
@@ -419,7 +432,7 @@ impl Recovery {
                 walker.set_ph_bdof_disabled(true);
                 // PerSample also verifies native motion in a dependent
                 // layer. Keep the signalled PROF state in that case.
-                if inter_layer.is_none()
+                if inter_layer.is_empty()
                     || !shifts.is_empty()
                     || !super::rpr::native_ilrp_affine(
                         sps.sps_chroma_format_idc,
@@ -570,6 +583,11 @@ impl Recovery {
                     col.is_none_or(|(list, _)| list == 0),
                     col.map_or(0, |(_, index)| index as u32),
                 );
+                if inter_layer.len() > 1 {
+                    walker
+                        .set_inter_layer_reference_ids(&inter_layer_ids(l0)?, &inter_layer_ids(l1)?)
+                        .map_err(backend)?;
+                }
             }
             // D.10.2 applies to every CU of P/B slices, including intra CUs.
             let check_cclm = au.constrained_rasl() && sh.sh_slice_type != SliceType::I;
@@ -625,7 +643,12 @@ impl Recovery {
                 &mut walker,
                 rows,
                 scratch.as_mut().unwrap_or(&mut frame),
-                (&batch.references[i], weights.as_ref(), batch.poc),
+                (
+                    &batch.references[i],
+                    weights.as_ref(),
+                    batch.poc,
+                    inter_layer.len() > 1,
+                ),
                 sampler.as_mut(),
                 (i, placement),
             )?;
@@ -707,6 +730,7 @@ impl Recovery {
         let picture = Picture::checked(decoded, au, batch.poc)?;
         if retain {
             self.pictures.push(Stored {
+                layer_id: config.layer_id(),
                 origin: config.reference_geometry().scaling_origin(),
                 picture: ReferencePicture {
                     poc: batch.poc,

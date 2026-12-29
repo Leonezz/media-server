@@ -5,7 +5,7 @@ use oxideav_h266::{
         ExplicitWpTables, MotionField, MotionVector, MvField, set_chroma_subsampling,
         set_ref_subpic_clip,
     },
-    leaf_cu::{CuPredMode, IspSplitType, LeafCuInfo, LeafCuResidual},
+    leaf_cu::{CuPredMode, InterPredDir, IspSplitType, LeafCuInfo, LeafCuResidual},
     reconstruct::{PictureBuffer, chroma_subsampling},
     sao::{SaoConfig, SaoPicture, apply_sao_clipped},
     slice_header::SliceType,
@@ -241,8 +241,7 @@ impl Capture {
         Ok(Self {
             map,
             dmvr: !au.picture_header().dmvr_disabled(au.config().sequence()),
-            bdof: walker.sps().tool_flags.bdof_enabled_flag
-                && au.picture_header().ph_bdof_disabled_flag != Some(true),
+            bdof: !au.picture_header().bdof_disabled(au.config().sequence()),
             large_intra,
             deferred_sao: (defer_sao && au.slices().iter().any(|s| slice_sao(au, s))).then(|| {
                 SaoPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y)
@@ -258,17 +257,33 @@ impl Capture {
         walker: &mut CtuWalker<'a, 'a>,
         mut rows: Option<Rows<'a, '_>>,
         frame: &mut PictureBuffer,
-        (references, weights, poc): (&VvcSliceReferences<R>, Option<&ExplicitWpTables>, i32),
+        (references, weights, poc, multiple_ilrps): (
+            &VvcSliceReferences<R>,
+            Option<&ExplicitWpTables>,
+            i32,
+            bool,
+        ),
         mut sampler: Option<&mut Sampler<'_>>,
         (slice_index, placement): (usize, Option<Rect>),
     ) -> std::result::Result<u64, DecodeError> {
-        let observing = self.map.is_ok();
+        let observing = self.map.is_ok() || multiple_ilrps;
+        let mut affine = Ok(());
         let mut observe = |walker: &CtuWalker<'_, '_>,
                            cu: &CtuCu,
                            info: &LeafCuInfo,
                            residual: &LeafCuResidual| {
             if info.tree == TreeType::DualTreeChroma {
                 return;
+            }
+            // Keep checking reconstruction when the map is disabled
+            // or its independent budget has already been exhausted.
+            if multiple_ilrps
+                && affine.is_ok()
+                && info.pred_mode == CuPredMode::Inter
+                && (info.inter.merge_data.merge_subblock_flag
+                    || info.inter.non_merge.inter_affine_flag)
+            {
+                affine = check_multi_ilrp_affine(walker, info, references);
             }
             if let Ok(builder) = &mut self.map {
                 let recorded = leaf(walker, cu, info, references).and_then(|mut unit| {
@@ -316,7 +331,11 @@ impl Capture {
                 walker.decode_picture_into(frame).map_err(backend)?;
             }
             walker.finish_slice().map_err(backend)?;
+            affine?;
             return Ok(walker.arith_bits_consumed());
+        }
+        if multiple_ilrps {
+            return Err(DecodeError::InconsistentPicture);
         }
 
         // Rows owns the CABAC stream, including any WPP subsets.
@@ -407,7 +426,7 @@ impl Capture {
                         if !walker.slice_header().sh_deblocking_filter_disabled_flag {
                             self.subblocks.select()?;
                         }
-                        Some(split.reconstruct(walker, cu, info, references, frame)?)
+                        Some(split.reconstruct(walker, cu, frame)?)
                     }
                     Some(Projection::Leaf(view, expected)) => {
                         reconstruct(&view, frame)?;
@@ -698,6 +717,53 @@ fn leaf<R: Copy>(
         hpel_if_idx,
         uni_planes: super::uni::Eligible::None,
     })
+}
+
+// §§8.5.5.2, 8.5.5.7 and 8.5.5.9. With TMVP excluded by layered
+// preflight there is no SbCol candidate. An affine merge inherits its
+// slots and BCW, while explicit affine must use the coded slots. Motion
+// varies per 4×4 cell, but list selection and BCW span the entire CU.
+fn check_multi_ilrp_affine<R: Copy>(
+    walker: &CtuWalker<'_, '_>,
+    info: &LeafCuInfo,
+    references: &VvcSliceReferences<R>,
+) -> std::result::Result<(), DecodeError> {
+    if info.tree != TreeType::SingleTree || !walker.sps().tool_flags.affine_enabled_flag {
+        return Err(DecodeError::Unsupported(
+            "multiple inter-layer CU prediction tools",
+        ));
+    }
+    let field = walker.motion_field();
+    let first = field.get_at_luma(info.x0 as i32, info.y0 as i32);
+    let selection = |m: MvField| {
+        (
+            m.pred_flag_l0.then_some(m.ref_idx_l0),
+            m.pred_flag_l1.then_some(m.ref_idx_l1),
+            m.bcw_idx,
+        )
+    };
+    let expected = if info.inter.merge_data.merge_subblock_flag {
+        selection(first)
+    } else {
+        let syntax = info.inter.non_merge;
+        (
+            (syntax.pred_dir != InterPredDir::PredL1).then_some(syntax.ref_idx_l0),
+            (syntax.pred_dir != InterPredDir::PredL0).then_some(syntax.ref_idx_l1),
+            syntax.bcw_idx,
+        )
+    };
+    if !(first.pred_flag_l0 || first.pred_flag_l1) || translations(first, references).is_err() {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    for dy in (0..info.cb_height).step_by(CELL as usize) {
+        for dx in (0..info.cb_width).step_by(CELL as usize) {
+            let cell = field.get_at_luma((info.x0 + dx) as i32, (info.y0 + dy) as i32);
+            if !cell.available || !cell.mode_inter || selection(cell) != expected {
+                return Err(DecodeError::InconsistentPicture);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn motion<R: Copy>(

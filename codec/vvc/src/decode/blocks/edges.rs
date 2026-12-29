@@ -161,7 +161,7 @@ fn scan(
 // match and both components of each MV must differ by less than half
 // a luma sample. For two predictions of the same picture either pairing
 // suffices. Layered preflight admits at most one inter-layer source
-// at the current POC. All short-term references have distinct POCs
+// for tiled pictures. All other active references have distinct POCs
 // from that source.
 fn compatible([p0, p1]: Motion, [q0, q1]: Motion) -> bool {
     fn close(p: Option<Translation>, q: Option<Translation>) -> bool {

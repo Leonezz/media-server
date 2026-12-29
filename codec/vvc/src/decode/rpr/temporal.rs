@@ -25,12 +25,12 @@ pub(in crate::decode) use geometric::Geometric;
 const MIXED_PRECISION: &str = "mixed inter-layer temporal MVP precision";
 
 impl Sampler<'_> {
-    pub(in crate::decode) fn inter_input<'a, R: Copy>(
-        &'a self,
+    pub(in crate::decode) fn inter_input<R: Copy>(
+        &self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
-        refs: &'a VvcSliceReferences<R>,
-    ) -> Result<Option<Projection<'a>>> {
+        refs: &VvcSliceReferences<R>,
+    ) -> Result<Option<Projection>> {
         let Some((list, index)) = self.col_slot else {
             return Ok(self
                 .mmvd_input(walker, info, refs)?

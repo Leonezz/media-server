@@ -5,7 +5,7 @@ use super::{
     MvField, Rect, Result, TemporalMergeInputs, VvcSliceReferences, backend, mmvd,
 };
 use oxideav_h266::{
-    affine::{MotionModel, derive_subblock_mvs},
+    affine::derive_subblock_mvs,
     affine_amvp::{AffineMvpCandidate, cumulate_affine_mvd_cp, derive_final_affine_cpmvs},
     affine_merge::{
         AffineCpRecord, AffineMergeCandidate, ConstructedAffineFlags, InheritedAffineCandidate,
@@ -123,30 +123,6 @@ fn inherited(
             info.cb_height,
         )
         .map_err(backend)
-}
-
-// §§8.5.5.5, 8.5.5.7. When both lists refer exclusively to the one
-// direct ILRP bound by the layer plan, the first available merge
-// neighbour also supplies predictor zero for the walker's 4-parameter
-// view. This includes its own earlier views, never a coded candidate.
-pub(super) fn projection_predictors<R>(
-    walker: &CtuWalker<'_, '_>,
-    info: &LeafCuInfo,
-    refs: &VvcSliceReferences<R>,
-) -> Result<[Option<AffineCpmvs>; 2]> {
-    if !walker.sps().tool_flags.affine_enabled_flag
-        || !super::super::native_ilrp_affine(walker.sps().sps_chroma_format_idc, refs)
-    {
-        return Ok([None; 2]);
-    }
-    let Some(first) = inherited(walker, info)?.into_iter().find(|n| n.available) else {
-        return Ok([None; 2]);
-    };
-    if first.cand.motion_model != MotionModel::Affine4Param {
-        return Ok([None; 2]);
-    }
-    let lists = control_points(refs, first.cand)?;
-    Ok(lists.map(|entry| entry.map(|(_, cp)| cp)))
 }
 
 pub(super) fn prepare<R>(

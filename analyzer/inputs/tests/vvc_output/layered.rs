@@ -767,7 +767,7 @@ fn a_chained_ols_keeps_the_three_layers_and_two_output_obligations_distinct() {
 }
 
 #[test]
-fn a_dependent_colpic_keeps_the_real_list_order_and_a_candidate_until_cu_decode() {
+fn dependent_layers_keep_the_real_list_order_and_a_candidate_until_cu_decode() {
     for data in [
         CHAIN_MULTI,
         CHAIN_COL,
@@ -784,27 +784,16 @@ fn a_dependent_colpic_keeps_the_real_list_order_and_a_candidate_until_cu_decode(
     ] {
         let session = raw(with_eob(data));
         let caps = session.track_capabilities(session.tracks[0].id).unwrap();
-        // Two ILRPs in one picture are known at indexing time. Telling
-        // an available SbCol from a spatial affine candidate needs a CU walk.
-        let candidate = data != CHAIN_MULTI;
-        assert!(caps.indexed && caps.syntax_inspectable);
-        assert_eq!(caps.preview_compatible, candidate);
-        if !candidate {
-            assert!(
-                caps.reason
-                    .as_ref()
-                    .unwrap()
-                    .summary()
-                    .contains("multiple inter-layer reference pictures")
-            );
-        }
+        // The selected RPL names both lower layers in CHAIN_MULTI.
+        // Affine candidate availability still needs the CU walk.
+        assert!(caps.indexed && caps.syntax_inspectable && caps.preview_compatible);
         let frames = assemblies(&session).unwrap().frames();
         assert_eq!(targets(&session), [1, 2, 4, 5, 7, 8]);
         for (i, frame) in frames.iter().enumerate() {
-            assert_eq!(frame.reconstruction_supported, candidate && i % 3 != 0);
+            assert_eq!(frame.reconstruction_supported, i % 3 != 0);
             assert_eq!(
                 session.nearest_restart_before(frame.record),
-                candidate.then_some(frames[0].record)
+                Some(frames[0].record)
             );
             let refs = session.picture_references(frame.record).unwrap();
             if i % 3 == 0 {
@@ -821,7 +810,7 @@ fn a_dependent_colpic_keeps_the_real_list_order_and_a_candidate_until_cu_decode(
                 l1.reverse();
             }
             assert_eq!(refs.slices[0].lists, [l0, l1]);
-            if candidate && i % 3 == 2 {
+            if data != CHAIN_MULTI && i % 3 == 2 {
                 for list in &refs.slices[0].lists {
                     assert!(!list.contains(&Some(frames[i - 2].record)));
                 }

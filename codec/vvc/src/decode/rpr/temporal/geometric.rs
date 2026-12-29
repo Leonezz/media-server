@@ -17,12 +17,12 @@ pub(in crate::decode) struct Geometric {
     history: Vec<MvField>,
 }
 
-impl<'a, R: Copy> Temporal<'a, R> {
+impl<R: Copy> Temporal<'_, R> {
     pub(super) fn geometric(
         &self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
-    ) -> Result<Projection<'a>> {
+    ) -> Result<Projection> {
         let [n0, a0] = self.motion(0, 0)?;
         let [n1, a1] = self.motion(1, 0)?;
         let spatial = mmvd::spatial(walker, info);
