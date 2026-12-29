@@ -51,6 +51,42 @@ fn with_eob(data: &[u8]) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn vvc_record_colour_follows_a_single_release_across_a_clvs_boundary() {
+    use analyzer_inputs::indexed_video_color;
+    let hdr = include_bytes!("../../../codec/vvc/tests/vvenc-hdr.vvc");
+    // Take one IDR from each CLVS. Only the second IDR bumps a picture.
+    // H.274 §8.34.2 persistent infrared modality suppresses VUI colour.
+    let infrared = [0, 0, 0, 1, 0, 0xb9, 218, 5, 0x45, 0x33, 0x0c, 0x60, 1, 0x80];
+    let first = &hdr[..810];
+    let suppressed = [&hdr[..195], &infrared, &hdr[195..810]].concat();
+    for (producer, next, visible) in [
+        (first, suppressed.as_slice(), true),
+        (suppressed.as_slice(), first, false),
+    ] {
+        let s = raw([producer, next].concat());
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 2);
+        let (a, b) = (&frames[0], &frames[1]);
+        let graph = s.presentation();
+        let display = graph.sole_record_display(b.record).unwrap();
+        assert_eq!(
+            graph.display_instruction(display.id).unwrap().record,
+            a.record
+        );
+        let vui = s.picture_references(a.record).unwrap().color.unwrap();
+        assert_eq!(s.picture_references(b.record).unwrap().color, Some(vui));
+        assert_eq!(indexed_video_color(&s, a.record), visible.then_some(vui));
+        assert_eq!(indexed_video_color(&s, b.record), visible.then_some(vui));
+    }
+    // Five pictures released by one EOB have no unique record colour.
+    let s = raw(with_eob(hdr));
+    let last = assemblies(&s).unwrap().frames().last().unwrap().record;
+    assert_eq!(s.presentation().displays().len(), 5);
+    assert!(s.picture_references(last).unwrap().color.is_some());
+    assert!(indexed_video_color(&s, last).is_none());
+}
+
 fn check_b_pictures(s: &AnalysisSession, count: usize) {
     assert!(
         s.analysis_views(s.tracks[0].id)

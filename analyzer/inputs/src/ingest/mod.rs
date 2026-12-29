@@ -100,7 +100,7 @@ pub fn video_color(session: &crate::AnalysisSession, id: FrameId) -> Option<crat
     use self::matroska::MatroskaSession;
     use self::mp4::MovieInventory;
     if session.frame(id)?.codec == crate::codecs::AV2 {
-        return av2_container_color(session, elementary::av2_output_for_record(session, id)?);
+        return av2_container_color(session, elementary::output_for_record(session, id)?);
     }
     if let Some(desc) = session.mp4_description(id) {
         return desc.color;

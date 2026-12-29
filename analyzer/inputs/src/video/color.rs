@@ -101,17 +101,23 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
     match session.frame(id)?.codec.id()? {
         codecs::AVC_ID | codecs::HEVC_ID => session.picture_references(id)?.color,
         codecs::VVC_ID => {
-            use crate::ingest::elementary::{FrameSyntax, assemblies};
-            let mut pictures = assemblies(session)?.for_record(id);
-            let FrameSyntax::Vvc { metadata, .. } = &pictures.next()?.syntax else {
+            use crate::ingest::elementary::{FrameSyntax, output_for_record};
+            let frame = output_for_record(session, id)?;
+            let FrameSyntax::Vvc { metadata, .. } = &frame.syntax else {
                 return None;
             };
-            if pictures.next().is_some()
-                || metadata.as_ref().is_some_and(|m| !m.permits_vui_colour())
-            {
+            if metadata.as_ref().is_some_and(|m| !m.permits_vui_colour()) {
                 return None;
             }
-            session.picture_references(id)?.color
+            // Reference lists are keyed by record. Only trust the VUI
+            // when its slice belongs to the selected picture unit.
+            let refs = session.picture_references(frame.record)?;
+            let first = refs.slices.first()?.sub_unit_id;
+            frame
+                .coded
+                .contains(&(first.0 as usize))
+                .then_some(refs.color)
+                .flatten()
         }
         codecs::PRORES_ID => {
             let (_, header) = super::indexed_prores_header(session, id)?;
@@ -126,8 +132,8 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
             ))
         }
         codecs::AV2_ID => {
-            use crate::ingest::elementary::{FrameSyntax, av2_output_for_record};
-            let frame = av2_output_for_record(session, id)?;
+            use crate::ingest::elementary::{FrameSyntax, output_for_record};
+            let frame = output_for_record(session, id)?;
             let FrameSyntax::Av2 { color, .. } = frame.syntax else {
                 return None;
             };

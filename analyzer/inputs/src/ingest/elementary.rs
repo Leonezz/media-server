@@ -203,6 +203,9 @@ pub struct AssemblyIndex {
     av2_parameters: imbl::HashMap<SubUnitId, Box<[SubUnitId]>>,
     av2_metadata: imbl::HashMap<SubUnitId, Arc<Av2FrameMetadata>>,
     pub(crate) vvc_references: VvcReferenceIndex,
+    // An earlier POC arriving later may change a pending reconstruction's
+    // colour conversion without adding a link to any published packet.
+    first_vvc_colour_change: Option<FrameId>,
     // Physical VCL/PH-shaped NALs discarded by §7.4.2.2 are still inspectable.
     vvc_discarded: imbl::HashSet<SubUnitId>,
     // Only changed or excluded physical units need a selection decision.
@@ -297,10 +300,7 @@ pub fn assemblies(session: &AnalysisSession) -> Option<&AssemblyIndex> {
 /// A record-level colour query is unambiguous only for one output, or
 /// one reconstruction when no picture is displayed. An explicit SEF has
 /// its own presentation settings. An implicit release keeps its producer's.
-pub(crate) fn av2_output_for_record(
-    session: &AnalysisSession,
-    id: FrameId,
-) -> Option<&FrameAssembly> {
+pub(crate) fn output_for_record(session: &AnalysisSession, id: FrameId) -> Option<&FrameAssembly> {
     let graph = session.presentation();
     let action = if let Some(event) = graph.sole_record_display(id) {
         event.target.ok()?;
@@ -887,6 +887,26 @@ impl AssemblyIndex {
         Arc::make_mut(metadata.get_or_insert_with(Default::default))
     }
 
+    pub(crate) fn take_vvc_colour_change(&mut self) -> Option<FrameId> {
+        self.first_vvc_colour_change.take()
+    }
+
+    fn update_vvc_modality(
+        &mut self,
+        id: VvcPictureId,
+        update: impl FnOnce(&mut VvcPictureMetadata),
+    ) {
+        let metadata = self.vvc_output_metadata(id);
+        let previous = metadata.permits_vui_colour();
+        update(metadata);
+        if previous != metadata.permits_vui_colour() {
+            self.first_vvc_colour_change = Some(
+                self.first_vvc_colour_change
+                    .map_or(id.frame, |f| f.min(id.frame)),
+            );
+        }
+    }
+
     fn apply_vvc_output(
         &mut self,
         index: usize,
@@ -941,18 +961,18 @@ impl AssemblyIndex {
                 .released = group;
         }
         for change in batch.vui_colour_changes {
-            self.vvc_output_metadata(change.id)
-                .pending_ignore_vui_colour = change.ignore;
+            self.update_vvc_modality(change.id, |m| m.pending_ignore_vui_colour = change.ignore);
         }
         for event in batch.modality {
-            let metadata = self.vvc_output_metadata(event.id);
-            metadata.modality = Some(VvcPresentation {
-                source: event.source.id.local.modality,
-                state: event.state,
+            self.update_vvc_modality(event.id, |metadata| {
+                metadata.modality = Some(VvcPresentation {
+                    source: event.source.id.local.modality,
+                    state: event.state,
+                });
+                if let Some(status) = &mut metadata.volume_status {
+                    *status = event.state.colour_volume_status(*status);
+                }
             });
-            if let Some(status) = &mut metadata.volume_status {
-                *status = event.state.colour_volume_status(*status);
-            }
         }
         for event in batch.phase_indication {
             self.vvc_output_metadata(event.id).phase_indication = Some(VvcPresentation {

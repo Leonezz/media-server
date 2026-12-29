@@ -851,6 +851,69 @@ fn vvc_temporal_hls_eob_drains_the_earlier_subset_before_discontinuity() {
     }
 }
 
+#[test]
+fn delayed_vvc_modality_invalidates_only_a_changed_live_preview() {
+    use crate::accumulator::LiveSessionAccumulator;
+    use analyzer_inputs::{indexed_video_color, ingest::elementary::assemblies};
+    use client_utils::tap::MemoryTap;
+    use vvc_fixture::{BASE, transport};
+    // VVenC HDR in decode order 3, 1, 0, 2, 4. A persistent modality
+    // preceding POC 1 also governs the still-pending POC 3.
+    let hdr = include_bytes!("../../../../codec/vvc/tests/vvenc-hdr.vvc");
+    let infrared = [0, 0, 0, 1, 0, 0xbd, 218, 5, 0x45, 0x33, 0x0c, 0x60, 1, 0x80];
+    for (signal, changes_colour) in [(&infrared[..], true), (&[][..], false)] {
+        let second = [&hdr[810..817], signal, &hdr[817..1110]].concat();
+        let input = transport(
+            mpegts_formats::stream_type::VVC,
+            &[
+                (&hdr[..810], Some(BASE + 15_000), Some(BASE)),
+                (&second, Some(BASE + 9_000), Some(BASE + 3_000)),
+                (&hdr[1110..1402], Some(BASE + 6_000), Some(BASE + 6_000)),
+            ],
+        );
+        let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+        let now = std::time::Instant::now();
+        let mut frames = vec![];
+        let mut tap = MemoryTap::new();
+        engine
+            .push_bytes(&input, now, &mut tap, &mut frames)
+            .unwrap();
+        engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+        // Replay demuxed frames without transport links. A packet gaining
+        // a late link would invalidate the preview for a different reason.
+        let mut live = LiveSessionAccumulator::new("reordered", formats::RTSP);
+        let third = frames.pop().unwrap();
+        let last = frames.pop().unwrap();
+        for item in frames {
+            live.push_media_frame(item);
+        }
+        let before = live.snapshot().unwrap();
+        let prior = assemblies(&before).unwrap().frames();
+        assert_eq!(prior.len(), 1);
+        let id = prior[0].record;
+        let colour = indexed_video_color(&before, id).unwrap();
+        live.push_media_frame(last);
+        let after = live.snapshot().unwrap();
+        assert_eq!(assemblies(&after).unwrap().frames().len(), 2);
+        assert!(after.presentation().displays().is_empty());
+        assert_eq!(
+            indexed_video_color(&after, id),
+            (!changes_colour).then_some(colour)
+        );
+        assert_eq!(indexed_video_color(&before, id), Some(colour));
+        assert_eq!(after.extends_revision(before.revision), !changes_colour);
+        // The invalidation is consumed once. POC 0 does not alter POC 3 again.
+        live.push_media_frame(third);
+        let stable = live.snapshot().unwrap();
+        assert!(stable.extends_revision(after.revision));
+        assert_eq!(stable.extends_revision(before.revision), !changes_colour);
+        assert_eq!(
+            indexed_video_color(&stable, id),
+            indexed_video_color(&after, id)
+        );
+    }
+}
+
 fn replay_vvc_ts(
     raw: &[u8],
     mut edit: impl FnMut(&mut client_utils::tap::TapEvent),
