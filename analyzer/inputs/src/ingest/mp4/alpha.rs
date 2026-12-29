@@ -516,6 +516,17 @@ pub(super) fn pair_samples(
         {
             continue;
         }
+        // A later fragment can stop either track at a matching prefix.
+        // Pairing may only lift the ordinary alpha restriction, never an
+        // essential sample group or another independent track failure.
+        if ![id, aux].into_iter().all(|track| {
+            let info = draft.tracks[track.0 as usize].container_info.as_ref();
+            matches!(info.and_then(|i| i.capabilities.reason.as_ref()),
+                Some(TrackCapabilityReason::PreviewLimit(limit))
+                    if limit.kind() == crate::Key::literal("mp4_av2_alpha"))
+        }) {
+            continue;
+        }
         let Some(alpha) = records.get(&aux).filter(|a| a.len() == colour.len()) else {
             continue;
         };
@@ -600,11 +611,6 @@ pub(super) fn pair_samples(
             continue;
         };
         let caps = &mut info.capabilities;
-        if !matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
-                if limit.kind() == crate::Key::literal("mp4_av2_alpha"))
-        {
-            continue;
-        }
         let binding = draft.container_configs.mp4.av2_alpha.get_mut(&id).unwrap();
         binding.samples = pairs.into();
         binding.presented = presented.map(Into::into);

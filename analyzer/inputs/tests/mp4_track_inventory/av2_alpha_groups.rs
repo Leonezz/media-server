@@ -233,16 +233,8 @@ fn an_unmapped_auxiliary_sample_uses_its_declared_default() {
     }
 }
 
-#[test]
-fn an_auxiliary_fragment_can_override_the_track_default_for_one_mask() {
-    let kind = FourCC::PASR;
+fn fragment_init() -> MovieBox {
     let mut movie = movie(0);
-    movie.tracks[1]
-        .mdia
-        .minf
-        .stbl
-        .sgpd
-        .push(description(kind, 1));
     movie.mvex = Some(MovieExtendsBox {
         mehd: None,
         trexs: movie
@@ -260,26 +252,50 @@ fn an_auxiliary_fragment_can_override_the_track_default_for_one_mask() {
         leva: None,
         treps: Vec::new(),
     });
+    movie
+}
+
+fn append_pair(
+    wire: &mut Vec<u8>,
+    movie: &MovieBox,
+    seq: u32,
+    edit: impl FnOnce(&mut mp4_formats::boxes::TrackFragmentBox),
+) {
     let [colour, alpha] = samples();
+    let fragment = |sample| av2_fragments::fragment(seq, 1, None, &[(sample, 40)]);
+    let mut moof = fragment(colour);
+    let mut mask = fragment(alpha).trafs.pop().unwrap();
+    moof.trafs[0].tfhd.track_id = movie.tracks[0].tkhd.track_id;
+    mask.tfhd.track_id = movie.tracks[1].tkhd.track_id;
+    edit(&mut mask);
+    moof.trafs.push(mask);
+    let first = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
+    moof.trafs[0].truns[0].data_offset = Some(first as i32);
+    moof.trafs[1].truns[0].data_offset = Some((first + colour.len()) as i32);
+    wire.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+    wire.extend(encode_raw_box(FourCC::MDAT, &[colour, alpha].concat()).unwrap());
+}
+
+#[test]
+fn an_auxiliary_fragment_can_override_the_track_default_for_one_mask() {
+    let kind = FourCC::PASR;
+    let mut movie = fragment_init();
+    movie.tracks[1]
+        .mdia
+        .minf
+        .stbl
+        .sgpd
+        .push(description(kind, 1));
     let mut wire = build_mp4(&movie, &[]).to_vec();
     for seq in 1..=3 {
-        let fragment = |sample| av2_fragments::fragment(seq, 1, None, &[(sample, 40)]);
-        let mut moof = fragment(colour);
-        let mut mask = fragment(alpha).trafs.pop().unwrap();
-        moof.trafs[0].tfhd.track_id = movie.tracks[0].tkhd.track_id;
-        mask.tfhd.track_id = movie.tracks[1].tkhd.track_id;
-        if seq == 1 {
-            mask.sgpd.push(description(kind, 0x10000));
-        } else if seq == 2 {
-            mask.sgpd.push(description(kind, 0));
-            mask.sbgp.push(runs(kind, &[(1, 0x10001)]));
-        }
-        moof.trafs.push(mask);
-        let first = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
-        moof.trafs[0].truns[0].data_offset = Some(first as i32);
-        moof.trafs[1].truns[0].data_offset = Some((first + colour.len()) as i32);
-        wire.extend(encode_box(FourCC::MOOF, &moof).unwrap());
-        wire.extend(encode_raw_box(FourCC::MDAT, &[colour, alpha].concat()).unwrap());
+        append_pair(&mut wire, &movie, seq, |mask| {
+            if seq == 1 {
+                mask.sgpd.push(description(kind, 0x10000));
+            } else if seq == 2 {
+                mask.sgpd.push(description(kind, 0));
+                mask.sbgp.push(runs(kind, &[(1, 0x10001)]));
+            }
+        });
     }
     let s = Inputs::from_bytes("fragments.mp4", wire.into(), None).unwrap();
     check(&s, TrackId(1), &[None, Some(kind), Some(kind)]);
@@ -298,4 +314,83 @@ fn an_unresolved_auxiliary_track_is_not_counted_as_paired() {
     let bytes = file_with_samples(&movie, &samples());
     let s = Inputs::from_bytes("unresolved.mp4", bytes, None).unwrap();
     assert!(!s.is_paired_auxiliary(TrackId(1)));
+}
+
+#[test]
+fn late_essential_groups_cannot_pair_matching_prefixes() {
+    use mp4_formats::boxes::SampleGroupDescriptionBox;
+    let movie = fragment_init();
+    let mut prefix = build_mp4(&movie, &[]).to_vec();
+    append_pair(&mut prefix, &movie, 1, |_| {});
+    let complete = Inputs::from_bytes("pair.mp4", Bytes::copy_from_slice(&prefix), None).unwrap();
+    check(&complete, TrackId(1), &[None]);
+    for slot in [1, 0] {
+        // The second moof contains a single traf. Its sample is declared
+        // but not indexed, leaving an apparently matching one-row prefix.
+        let mut wire = prefix.clone();
+        let sample = samples()[slot];
+        let mut moof = av2_fragments::fragment(2, 1, Some(40), &[(sample, 40)]);
+        moof.trafs[0].tfhd.track_id = movie.tracks[slot].tkhd.track_id;
+        let mut group = SampleGroupDescriptionBox::decode_exact(
+            &b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd"[..],
+        )
+        .unwrap();
+        group.default_sample_description_index = Some(0x10001);
+        moof.trafs[0].sgpd.push(group);
+        let offset = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
+        moof.trafs[0].truns[0].data_offset = Some(offset as i32);
+        wire.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+        wire.extend(encode_raw_box(FourCC::MDAT, sample).unwrap());
+        let s = Inputs::from_bytes("late.mp4", wire.into(), None).unwrap();
+        let track = TrackId(slot as u32);
+        let info = s.tracks[slot].container_info.as_ref().unwrap();
+        assert_eq!(info.declared_sample_count, Some(2));
+        assert_eq!(
+            info.capabilities.reason,
+            Some(TrackCapabilityReason::UnsupportedEssentialGroup {
+                grouping_type: "esgh".into()
+            })
+        );
+        assert!(info.capabilities.syntax_inspectable);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_UNSUPPORTED_ESSENTIAL_GROUP")
+        );
+        for id in [TrackId(0), TrackId(1)] {
+            assert_eq!(s.indexed_samples(id), 1);
+            assert!(s.mp4_av2_alpha(id).unwrap().valid);
+            assert_eq!(
+                s.mp4_descriptions(id)[0].status,
+                Mp4DescriptionStatus::Supported
+            );
+        }
+        let colour = s
+            .frames
+            .iter()
+            .find(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let range = ExportRange {
+            start_frame: colour.index,
+            end_frame: colour.index,
+            snap_to_gop_idr: false,
+        };
+        let error = s.export_plan(range).unwrap_err().to_string();
+        assert_eq!(
+            (
+                s.is_paired_auxiliary(TrackId(1)),
+                s.mp4_av2_alpha(TrackId(0))
+                    .unwrap()
+                    .auxiliary_sample(colour.id),
+                s.mp4_av2_preview_alpha(colour.id),
+                record_preview_compatible(&s, colour)
+            ),
+            (false, None, None, false),
+            "blocked track {track:?}, export: {error}",
+        );
+        assert!(
+            error.contains("esgh") && error.contains(&format!("#{}", track.0)),
+            "{error}"
+        );
+    }
 }

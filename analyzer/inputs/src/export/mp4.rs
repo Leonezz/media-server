@@ -43,12 +43,7 @@ fn group_error(id: FrameId, group: FourCC) -> AnalyzerError {
     ))
 }
 
-fn check_av2_range(
-    session: &AnalysisSession,
-    track: TrackId,
-    first: FrameId,
-    last: FrameId,
-) -> AnalyzerResult<Option<(FrameId, FourCC)>> {
+fn check_av2_essential_group(session: &AnalysisSession, track: TrackId) -> AnalyzerResult<()> {
     // A later fragment can introduce an essential group and stop sample
     // indexing for this track. Its missing suffix has no FrameId to look up.
     if let Some(TrackCapabilityReason::UnsupportedEssentialGroup { grouping_type }) = session
@@ -61,6 +56,16 @@ fn check_av2_range(
             track.0
         )));
     }
+    Ok(())
+}
+
+fn check_av2_range(
+    session: &AnalysisSession,
+    track: TrackId,
+    first: FrameId,
+    last: FrameId,
+) -> AnalyzerResult<Option<(FrameId, FourCC)>> {
+    check_av2_essential_group(session, track)?;
     let required = session.mp4_required_visual_group(track, first, last);
     if let Some((id, group)) = required
         && session.mp4_visual_group_conflict(track).is_some()
@@ -693,6 +698,14 @@ fn select_tracks(
                 continue;
             }
             if !link.paired() {
+                // An otherwise resolved pair can be withheld before the
+                // per-track export checks get a chance to name the group.
+                if link.valid {
+                    check_av2_essential_group(session, track.id)?;
+                    if let &[peer] = &*link.related_tracks {
+                        check_av2_essential_group(session, peer)?;
+                    }
+                }
                 return Err(AnalyzerError::InvalidRange(format!(
                     "MP4 track #{} requires its associated AV2 alpha or colour track",
                     track.id.0
