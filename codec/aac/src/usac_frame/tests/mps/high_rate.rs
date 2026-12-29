@@ -166,6 +166,86 @@ fn pairing_skips_default_sets_but_can_refer_to_a_default_predecessor() {
 }
 
 #[test]
+fn time_pairing_of_two_frequency_vectors_uses_frequency_codes() {
+    let (frame, t) = checked(
+        HIGH,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x43,
+            0x00, 0xa7, 0x78, 0xeb, 0x00, 0x00,
+        ],
+    );
+    let h = huffman(&spatial(&frame).cld);
+    let MpsDifferences::TimePairs(v) = &h.differences else {
+        panic!()
+    };
+    assert_eq!(v.diff_type, [Direction::Frequency; 2]);
+    assert_eq!(h.bs_diff_time_direction, None);
+    assert_eq!(v.huff_part0, Some([14, 20]));
+    assert_eq!(
+        v.paired
+            .pairs
+            .iter()
+            .map(|p| p.deltas().unwrap())
+            .collect::<Vec<_>>(),
+        [[0, 0], [0, 1], [-1, -1], [2, 2], [-2, -3]]
+    );
+    span(&t, "initial_set[0].huff_part0", 113, 117);
+    assert!(t.find_by_path("bs_diff_time_direction").is_none());
+}
+
+#[test]
+fn one_dimensional_pair_reads_time_direction_after_both_vectors() {
+    let (prior, _) = checked(HIGH, FIRST);
+    let (frame, t) = after(
+        HIGH,
+        &prior,
+        &[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0xd2,
+            0x2e, 0x77, 0xcf, 0xa2, 0xe7, 0x7c, 0x00,
+        ],
+    );
+    let h = huffman(&spatial(&frame).icc);
+    let MpsDifferences::Singles(v) = &h.differences else {
+        panic!()
+    };
+    assert_eq!(v.len(), 2);
+    assert_eq!(v[0].diff_type, Direction::Time);
+    assert_eq!(v[0].huff_part0, None);
+    assert_eq!(v[1].diff_type, Direction::Frequency);
+    assert_eq!(v[1].huff_part0, Some(3));
+    let deltas = |v: &MpsVector| v.singles.iter().map(|s| s.delta()).collect::<Vec<_>>();
+    assert_eq!(deltas(&v[0]), [0, -1, 2, -3, 4, -5]);
+    assert_eq!(deltas(&v[1]), [0, -1, 2, -3, 4]);
+    assert_eq!(h.bs_diff_time_direction, Some(TimeReference::Backwards));
+    assert!(t.find_by_path("bs_pairing").is_none());
+    span(&t, "bs_diff_time_direction", 160, 161);
+}
+
+#[test]
+fn coarse_pcm_pairs_alternate_sets_at_every_frequency_step() {
+    let (frame, t) = checked(
+        HIGH,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x22, 0x70,
+            0x7f, 0x67, 0x2c, 0xd6, 0x00,
+        ],
+    );
+    let g = &spatial(&frame).icc.groups[0];
+    assert_eq!(g.bs_freq_res_stride, Stride::Five);
+    assert!(g.bs_quant_coarse);
+    let MpsCoding::Pcm(p) = &g.coding else {
+        panic!()
+    };
+    assert_eq!(
+        p.pcm_value,
+        [vec![2, 3, 2, 0, 1, 2], vec![1, 0, 3, 3, 1, 0]]
+    );
+    span(&t, "band[0].set[1].pcm_value", 124, 126);
+    span(&t, "band[1].set[0].pcm_value", 126, 128);
+    span(&t, "band[5].set[1].pcm_value", 144, 146);
+}
+
+#[test]
 fn paired_direct_indices_are_interleaved_by_band() {
     let (frame, t) = checked(
         LONG,
