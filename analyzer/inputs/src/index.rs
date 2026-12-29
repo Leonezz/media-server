@@ -6,7 +6,7 @@ pub(crate) mod video;
 use crate::{
     AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
     RecordPolicy,
-    ingest::{ContainerConfigs, IngestDraft},
+    ingest::{ContainerConfigs, IngestDraft, LocalDelivery},
 };
 use imbl::HashMap;
 
@@ -268,10 +268,16 @@ impl crate::SessionQueries for SessionIndex {
         self.container_configs.rtp_evidence.get(&record)
     }
     fn delivery_evidence(&self, event: crate::TransportId) -> Option<&crate::DeliveryEvidence> {
-        self.container_configs.deliveries.get(&event)
+        match self.container_configs.local_delivery.get(&event)? {
+            LocalDelivery::Sink(receipt) => Some(receipt),
+            LocalDelivery::Queue(_) => None,
+        }
     }
     fn live_queue_decision(&self, event: crate::TransportId) -> Option<&crate::LiveQueueDecision> {
-        self.container_configs.live_queue.get(&event)
+        match self.container_configs.local_delivery.get(&event)? {
+            LocalDelivery::Queue(decision) => Some(decision),
+            LocalDelivery::Sink(_) => None,
+        }
     }
     fn live_queue_events(&self, frame_seq: u64) -> Option<&crate::SnapshotVec<crate::TransportId>> {
         self.container_configs.live_queue_events.get(&frame_seq)

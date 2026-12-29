@@ -84,8 +84,7 @@ pub struct ContainerConfigs {
     pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
     pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
     pub(crate) rtp_parameters: crate::index::parameters::rtp::RtpRecords,
-    pub(crate) deliveries: imbl::HashMap<crate::TransportId, crate::DeliveryEvidence>,
-    pub(crate) live_queue: imbl::HashMap<crate::TransportId, crate::LiveQueueDecision>,
+    pub(crate) local_delivery: imbl::HashMap<crate::TransportId, LocalDelivery>,
     pub(crate) live_queue_events: imbl::HashMap<u64, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) delivery_events: imbl::HashMap<FrameId, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) ogg: ogg::Records,
@@ -120,42 +119,47 @@ impl RecordMetadata {
     }
 }
 
+/// One local transport event is either a queue decision or a sink receipt.
+/// Their reverse indexes use distinct identities, including for a replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalDelivery {
+    Queue(crate::LiveQueueDecision),
+    Sink(crate::DeliveryEvidence),
+}
+
 #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
-#[error("transport event {0:?} already has a different live queue decision")]
-pub struct LiveQueueConflict(pub crate::TransportId);
+#[error("transport event {0:?} already has different local delivery evidence")]
+pub struct DeliveryConflict(pub crate::TransportId);
 
 impl ContainerConfigs {
-    /// Register each event once. Repeating the same decision is idempotent.
-    /// A conflicting decision leaves both directions of the index unchanged.
-    pub fn record_live_queue(
+    /// Only the first registration adds reverse links. Repeating that exact
+    /// evidence is idempotent, and a conflict leaves all indexes unchanged.
+    pub fn record_local_delivery(
         &mut self,
         event: crate::TransportId,
-        decision: crate::LiveQueueDecision,
-    ) -> Result<(), LiveQueueConflict> {
+        evidence: LocalDelivery,
+    ) -> Result<(), DeliveryConflict> {
         use imbl::hashmap::Entry;
 
-        match self.live_queue.entry(event) {
-            Entry::Occupied(entry) if *entry.get() == decision => Ok(()),
-            Entry::Occupied(_) => Err(LiveQueueConflict(event)),
+        match self.local_delivery.entry(event) {
+            Entry::Occupied(entry) if *entry.get() == evidence => Ok(()),
+            Entry::Occupied(_) => Err(DeliveryConflict(event)),
             Entry::Vacant(entry) => {
-                entry.insert(decision);
-                for seq in decision.related_frames() {
-                    self.live_queue_events.entry(seq).or_default().push(event);
+                match entry.insert(evidence) {
+                    LocalDelivery::Queue(decision) => {
+                        for seq in decision.related_frames() {
+                            self.live_queue_events.entry(seq).or_default().push(event);
+                        }
+                    }
+                    LocalDelivery::Sink(receipt) => {
+                        if let Some(record) = receipt.record {
+                            self.delivery_events.entry(record).or_default().push(event);
+                        }
+                    }
                 }
                 Ok(())
             }
         }
-    }
-
-    pub fn record_delivery(
-        &mut self,
-        event: crate::TransportId,
-        evidence: crate::DeliveryEvidence,
-    ) {
-        if let Some(record) = evidence.record {
-            self.delivery_events.entry(record).or_default().push(event);
-        }
-        self.deliveries.insert(event, evidence);
     }
 
     pub fn record_rtp_evidence(

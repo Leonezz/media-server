@@ -10,12 +10,11 @@ use std::{
 use analyzer_inputs::{
     AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DeliveryEvidence,
     DeliverySource, DeliveryStep, DemuxedVideo, FrameId, FrameKind, FrameTime, HttpPartKind,
-    InputFormat, InspectTarget, LiveQueueDecision, MediaFrame, MediaTrack, PacketId, PacketRecord,
-    RtpAdmission, RtpDecision, RtpEvidence, RtxSkip, SessionBuilder, SessionOrigin, SignalingEvent,
-    SignalingId, TrackId, TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping,
-    WireRecord,
+    InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, RtpAdmission,
+    RtpDecision, RtpEvidence, RtxSkip, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId,
+    TrackId, TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping, WireRecord,
     ingest::{
-        IngestDraft,
+        IngestDraft, LocalDelivery,
         flv::FlvTagIndexer,
         moq::{self, MoqSignaling},
         mp4::{self, LocatedFrame, Mp4BoxPosition, Mp4Delivery, Mp4Stream},
@@ -520,12 +519,6 @@ pub struct LiveSessionAccumulator {
 enum SampleFailures {
     Live(FailureCount),
     Recording(Option<AnalyzerError>),
-}
-
-// One transport row belongs to exactly one kind of local evidence.
-enum LocalDelivery {
-    Queue(LiveQueueDecision),
-    Sink(DeliveryEvidence),
 }
 
 impl LiveSessionAccumulator {
@@ -1728,6 +1721,10 @@ impl LiveSessionAccumulator {
             TapDeliveryStep::FlushTimedOut => DeliveryStep::FlushTimedOut,
             TapDeliveryStep::FlushCancelled => DeliveryStep::FlushCancelled,
         };
+        // Stage the binding alongside its receipt. A rejected event must not
+        // consume the accepted frame or acknowledge the pending submission.
+        let mut accepted = self.lineage.accepted;
+        let mut flushing = self.lineage.flushing;
         let mut source = None;
         let record = match step {
             DeliveryStep::Offered | DeliveryStep::OfferRejected => {
@@ -1740,25 +1737,21 @@ impl LiveSessionAccumulator {
                 None
             }
             DeliveryStep::SubmitFailed => {
-                self.lineage.accepted = None;
+                accepted = None;
                 None
             }
             DeliveryStep::Submitted => {
-                self.lineage.flushing = self
-                    .lineage
-                    .accepted
+                flushing = accepted
                     .take()
                     .filter(|(seq, _)| *seq == frame_seq)
                     .zip(submission)
                     .map(|((seq, frame), number)| (seq, number, frame));
-                self.lineage.flushing.map(|(_, _, frame)| frame)
+                flushing.map(|(_, _, frame)| frame)
             }
             DeliveryStep::Flushed
             | DeliveryStep::FlushFailed
             | DeliveryStep::FlushTimedOut
-            | DeliveryStep::FlushCancelled => self
-                .lineage
-                .flushing
+            | DeliveryStep::FlushCancelled => flushing
                 .take_if(|(seq, number, _)| *seq == frame_seq && Some(*number) == submission)
                 .map(|(_, _, frame)| frame),
         };
@@ -1769,10 +1762,13 @@ impl LiveSessionAccumulator {
             record,
             source,
         };
-        self.local_delivery_event(timestamp_us, LocalDelivery::Sink(evidence));
+        if self.local_delivery_event(timestamp_us, LocalDelivery::Sink(evidence)) {
+            self.lineage.accepted = accepted;
+            self.lineage.flushing = flushing;
+        }
     }
 
-    fn local_delivery_event(&mut self, timestamp_us: i64, event: LocalDelivery) {
+    fn local_delivery_event(&mut self, timestamp_us: i64, event: LocalDelivery) -> bool {
         let index = self.draft.transport.len();
         let mut reject = |error: &(dyn std::error::Error + 'static), code| {
             if let Some(count) = self.delivery_failures.record() {
@@ -1787,25 +1783,26 @@ impl LiveSessionAccumulator {
                     index = index
                 );
             }
+            false
         };
         let id = match u32::try_from(index) {
             Ok(raw) => TransportId(raw),
             Err(error) => return reject(&error, "delivery.id_exhausted"),
         };
         let configs = &mut self.draft.container_configs;
-        let summary = match event {
-            LocalDelivery::Queue(decision) => {
-                if let Err(error) = configs.record_live_queue(id, decision) {
-                    return reject(&error, "delivery.queue_conflict");
-                }
-                format!("{:?} {:?}", decision.trigger, decision.effect)
-            }
-            LocalDelivery::Sink(evidence) => {
-                let summary = format!("Frame {} {:?}", evidence.frame_seq, evidence.step);
-                configs.record_delivery(id, evidence);
-                summary
-            }
+        let (summary, conflict) = match &event {
+            LocalDelivery::Queue(decision) => (
+                format!("{:?} {:?}", decision.trigger, decision.effect),
+                "delivery.queue_conflict",
+            ),
+            LocalDelivery::Sink(evidence) => (
+                format!("Frame {} {:?}", evidence.frame_seq, evidence.step),
+                "delivery.sink_conflict",
+            ),
         };
+        if let Err(error) = configs.record_local_delivery(id, event) {
+            return reject(&error, conflict);
+        }
         self.draft.transport.push(TransportEvent {
             id,
             index,
@@ -1817,6 +1814,7 @@ impl LiveSessionAccumulator {
             inspect_target: InspectTarget::RawBytes,
             wire: None,
         });
+        true
     }
 
     fn record_rtp(&mut self, timestamp_us: i64, source: TapRtpSource, decision: RtpDecision) {
@@ -3159,9 +3157,132 @@ mod tests {
     };
 
     #[test]
+    fn delivery_receipts_are_immutable_and_indexed_once_per_event() {
+        use analyzer_inputs::ingest::DeliveryConflict;
+        use client_utils::tap::TapDeliveryStep as Step;
+
+        let mut live = LiveSessionAccumulator::new("delivery", analyzer_inputs::formats::RTSP);
+        let now = Instant::now();
+        let tap = |submission, step| {
+            TapEvent::Qos(TapQosEvent::FrameDelivery {
+                frame_seq: 11,
+                submission,
+                step,
+            })
+        };
+        live.push_tap_event(now, tap(None, Step::Offered));
+        live.push_media_frame(crate::tests::media(11));
+        live.push_tap_event(now, tap(Some(1), Step::Submitted));
+        let before = live.snapshot().unwrap();
+        let query = before.queries();
+        let offer = query.delivery_evidence(TransportId(0)).unwrap();
+        let submission = query.delivery_evidence(TransportId(1)).unwrap();
+        assert_eq!(offer.record, None);
+        assert_eq!(submission.record, Some(FrameId(0)));
+
+        for (id, evidence) in [(TransportId(0), offer), (TransportId(1), submission)] {
+            let configs = &mut live.draft.container_configs;
+            configs
+                .record_local_delivery(id, LocalDelivery::Sink(evidence.clone()))
+                .unwrap();
+            for conflict in [
+                DeliveryEvidence {
+                    record: Some(FrameId(1)),
+                    ..evidence.clone()
+                },
+                DeliveryEvidence {
+                    submission: Some(2),
+                    ..evidence.clone()
+                },
+                DeliveryEvidence {
+                    source: Some(DeliverySource {
+                        units: vec![8],
+                        missing_fragments: 2,
+                    }),
+                    ..evidence.clone()
+                },
+            ] {
+                assert_eq!(
+                    configs.record_local_delivery(id, LocalDelivery::Sink(conflict)),
+                    Err(DeliveryConflict(id))
+                );
+            }
+        }
+        live.push_tap_event(now, tap(Some(1), Step::Flushed));
+        let after = live.snapshot().unwrap();
+        for (session, events) in [
+            (&before, vec![TransportId(1)]),
+            (&after, vec![TransportId(1), TransportId(2)]),
+        ] {
+            let query = session.queries();
+            assert_eq!(query.delivery_evidence(TransportId(0)), Some(offer));
+            assert_eq!(query.delivery_evidence(TransportId(1)), Some(submission));
+            assert!(
+                query
+                    .delivery_events(FrameId(0))
+                    .unwrap()
+                    .iter()
+                    .eq(&events)
+            );
+            assert!(query.delivery_events(FrameId(1)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_conflicting_sink_event_cannot_publish_or_consume_a_frame_binding() {
+        use analyzer_core::{LiveQueueDecision, QueueEffect, QueueTrigger};
+        use client_utils::tap::TapDeliveryStep as Step;
+
+        let mut live = LiveSessionAccumulator::new("delivery", analyzer_inputs::formats::RTSP);
+        let now = Instant::now();
+        let decision = LiveQueueDecision {
+            trigger: QueueTrigger::VideoSelected,
+            effect: QueueEffect::WaitingForKeyframe,
+        };
+        live.push_media_frame(crate::tests::media(11));
+        for step in [Step::Submitted, Step::Flushed] {
+            let index = live.draft.transport.len();
+            let id = TransportId(index as u32);
+            live.draft
+                .container_configs
+                .record_local_delivery(id, LocalDelivery::Queue(decision))
+                .unwrap();
+            let tap = || {
+                TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    frame_seq: 11,
+                    submission: Some(1),
+                    step,
+                })
+            };
+            live.push_tap_event(now, tap());
+            assert_eq!(live.draft.transport.len(), index);
+            live.push_tap_event(now, TapEvent::Qos(TapQosEvent::LiveQueue(decision)));
+            live.push_tap_event(now, tap());
+        }
+        let session = live.snapshot().unwrap();
+        assert_eq!(live.delivery_failures.total(), 2);
+        assert_eq!(session.transport.len(), 4);
+        let query = session.queries();
+        for id in [TransportId(0), TransportId(2)] {
+            assert_eq!(query.live_queue_decision(id), Some(&decision));
+            assert!(query.delivery_evidence(id).is_none());
+        }
+        assert!(
+            query
+                .delivery_events(FrameId(0))
+                .unwrap()
+                .iter()
+                .copied()
+                .eq([TransportId(1), TransportId(3)])
+        );
+    }
+
+    #[test]
     fn live_queue_event_identity_keeps_both_indexes_consistent_across_snapshots() {
-        use analyzer_core::{QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause};
-        use analyzer_inputs::ingest::LiveQueueConflict;
+        use analyzer_core::{
+            LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+        };
+        use analyzer_inputs::ingest::DeliveryConflict;
 
         let trim = |frame_seq, frame| LiveQueueDecision {
             trigger: QueueTrigger::Offer { frame_seq },
@@ -3179,10 +3300,12 @@ mod tests {
         let before = live.snapshot().unwrap();
         let id = before.transport[0].id;
         let configs = &mut live.draft.container_configs;
-        configs.record_live_queue(id, decision).unwrap();
+        configs
+            .record_local_delivery(id, LocalDelivery::Queue(decision))
+            .unwrap();
         assert_eq!(
-            configs.record_live_queue(id, trim(44, 33)),
-            Err(LiveQueueConflict(id))
+            configs.record_local_delivery(id, LocalDelivery::Queue(trim(44, 33))),
+            Err(DeliveryConflict(id))
         );
 
         // The same effect observed in another event is still a distinct fact.
@@ -3336,7 +3459,7 @@ mod tests {
         queue
             .draft
             .container_configs
-            .record_live_queue(id, original)
+            .record_local_delivery(id, LocalDelivery::Queue(original))
             .unwrap();
         for frame_seq in 1..=9 {
             let conflicting = analyzer_core::LiveQueueDecision {
