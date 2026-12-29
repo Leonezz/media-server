@@ -407,7 +407,7 @@ fn long_term(i: &TemporalMergeInputs<'_>) -> Option<MotionVector> {
         .or_else(|| long_term_at(i, i.xcb + i.cb_w / 2, i.ycb + i.cb_h / 2))
 }
 
-fn bottom_right(i: &TemporalMergeInputs<'_>) -> Option<(i32, i32)> {
+pub(super) fn bottom_right(i: &TemporalMergeInputs<'_>) -> Option<(i32, i32)> {
     let (x, y) = (i.xcb + i.cb_w, i.ycb + i.cb_h);
     (y >> i.ctb_log2_size_y == i.ycb >> i.ctb_log2_size_y && x < i.pic_w && y < i.pic_h)
         .then_some((x & !7, y & !7))

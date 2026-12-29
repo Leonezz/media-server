@@ -348,15 +348,18 @@ pub(super) fn prepare<R: Copy>(
         && (central.is_none() || info.inter.merge_data.merge_subblock_idx != 0)
     {
         if i.current_ref_long_term {
-            // A marked mixed pair supports only the available SbCol
-            // at index zero. Affine fallback here requires two ILRPs.
-            if slots.iter().any(|slot| !slot.long_term) {
-                return Err(DecodeError::Unsupported(MIXED_MERGE));
-            }
-            // §§8.5.5.2, 8.5.5.6. The direct lists already have their
-            // original LT marking. The bottom-right corner is independent
-            // of the centre used for SbCol. Keep the coded merge index.
-            let [_, fourth] = super::temporal::affine_corners(&i);
+            // §§8.5.5.2, 8.5.5.6. A native STRP and a scaled ILRP
+            // can use the original affine list when the bottom-right
+            // temporal corner is outside the picture or CTB row.
+            // Its availability is independent of the SbCol centre.
+            let fourth = if slots.iter().any(|slot| !slot.long_term) {
+                if super::temporal::bottom_right(&i).is_some() {
+                    return Err(DecodeError::Unsupported(MIXED_MERGE));
+                }
+                None
+            } else {
+                super::temporal::affine_corners(&i)[1]
+            };
             let prediction =
                 affine::resampled(walker, info, refs, projected, central.is_some(), fourth)?;
             return Ok(Projection::Leaf(

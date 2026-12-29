@@ -4359,7 +4359,7 @@ fn displaced_mixed_sbcol_preserves_both_lists_in_every_subblock() {
 }
 
 #[test]
-fn mixed_sbcol_requires_an_available_centre_and_index_zero() {
+fn mixed_const6_follows_ciip_with_or_without_a_centre_candidate() {
     let mut later = gpm::mixed_sbcol_upper();
     // BinEncoder_Std, QP 45. Code merge_subblock_idx = 1.
     later[915..937].copy_from_slice(&[
@@ -4369,24 +4369,99 @@ fn mixed_sbcol_requires_an_available_centre_and_index_zero() {
     let mut absent = gpm::displaced_sbcol_upper();
     // Swap ColPic's list markings. Neither matches at the centre.
     absent[885..887].copy_from_slice(&[0x25, 0xa6]);
-    let good = without_suffix_sei(&gpm::mixed_sbcol_upper());
-    for (data, index) in [(later, 1), (absent, 2)] {
-        let bad = without_suffix_sei(&data);
-        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-        for au in &bad[..index] {
-            decoder.decode(au).unwrap();
+    let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
+    // DecoderApp -p 2. Const6 follows SbCol at index 1 or occupies
+    // index 0 itself. Both CUs use the CIIP neighbour's two slots.
+    for (data, index, vector, hash) in [
+        (
+            later,
+            1,
+            (0, 32),
+            "7294ce347cf6d5e7ac8a6daed39eb0fdb09305a09ea6fb1dd0a511ed2efb7217",
+        ),
+        (
+            absent,
+            2,
+            (-352, 0),
+            "cff89ba83b0525692d8bb2f6504d67fcff8743b67f4307aefeee15bad661fdab",
+        ),
+    ] {
+        let aus = without_suffix_sei(&data);
+        check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
+            if i == index {
+                let pair = [
+                    direct_vector(1)(vector.0, vector.1),
+                    direct_vector(if i == 1 { 0 } else { 2 })(0, 0),
+                ];
+                assert_eq!(
+                    top.at(24, 0).unwrap().motion,
+                    InterMotion::Translational(pair)
+                );
+                let affine = top.at(32, 0).unwrap();
+                assert!(affine.merge && !affine.skip);
+                assert_eq!(affine.motion, InterMotion::Subblock);
+                for (x, y) in [(32, 0), (60, 28)] {
+                    assert_eq!(top.subblock_at(x, y), Some(pair));
+                }
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational(pair)
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn mixed_affine_inheritance_after_sbcol_refines_only_native_luma() {
+    let pictures = check_prof_pair(
+        gpm::inherited_mixed_upper,
+        1,
+        gpm::INHERITED_MIXED_HASHES,
+        [0, 587, 345],
+        true,
+        Some(true),
+    );
+    let map = pictures[1].block_map().unwrap();
+    let affine = map.at(32, 0).unwrap();
+    assert!(affine.merge && affine.skip);
+    assert_eq!(affine.motion, InterMotion::Subblock);
+    // VTM MotionBuf, original 1/16 luma units on both lists.
+    for y in (0..32).step_by(4) {
+        for x in (32..64).step_by(4) {
+            let (dx, dy) = (y - 2, -x - 2);
+            assert_eq!(
+                map.subblock_at(x as u32, y as u32),
+                Some([direct_vector(0)(dx, dy), direct_vector(1)(-dx, -dy)])
+            );
         }
-        assert!(matches!(
-            failure(decoder.decode_without_block_maps(&bad[index]), Some(2)),
-            DecodeError::Unsupported("mixed inter-layer subblock merge")
-        ));
-        assert!(matches!(
-            failure(decoder.decode(&good[1]), None),
-            DecodeError::MissingReference
-        ));
-        for au in &good {
-            decoder.decode(au).unwrap();
-        }
+    }
+    assert_eq!(
+        pictures[2].block_map().unwrap().at(0, 16).unwrap().motion,
+        InterMotion::Geometric
+    );
+}
+
+#[test]
+fn mixed_affine_rejects_an_in_bounds_temporal_corner_before_selecting_padding() {
+    // VTM 24.0, QP 45. The first 32×32 CU has a usable bottom-right
+    // location (32,32). Index 1 follows an available SbCol.
+    let mut data = gpm::SpatialProf::L0.local_temporal_upper(false);
+    data.splice(901..910, [0xf9, 0x65, 0xf1, 0x56, 0x51, 0xc2, 0x28]);
+    let bad = without_suffix_sei(&data);
+    let good = without_suffix_sei(&gpm::inherited_mixed_upper(false));
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    decoder.decode(&bad[0]).unwrap();
+    assert!(matches!(
+        failure(decoder.decode_without_block_maps(&bad[1]), Some(2)),
+        DecodeError::Unsupported("mixed inter-layer subblock merge")
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&good[1]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &good {
+        decoder.decode(au).unwrap();
     }
 }
 

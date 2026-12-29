@@ -950,6 +950,34 @@ fn mixed_sbcol_replays_only_the_selected_layers_after_ciip() {
 }
 
 #[test]
+fn mixed_affine_replay_keeps_both_sources_when_prof_changes() {
+    for disabled in [true, false] {
+        replay_weighted_upper(
+            &gpm::inherited_mixed_upper(disabled),
+            gpm::INHERITED_MIXED_HASHES[usize::from(!disabled)],
+            |i, [base, _], previous, units| {
+                if i == 5 {
+                    let affine = units.at(32, 0).unwrap();
+                    assert!(affine.merge && affine.skip);
+                    assert_eq!(affine.motion, SpatialMotion::Subblock);
+                    for (x, y, dx, dy) in [(32, 0, -2, -34), (56, 16, 14, -58), (60, 28, 26, -62)] {
+                        assert_eq!(
+                            units.subblock_at(x, y).unwrap().vectors,
+                            [
+                                spatial_vector(previous.unwrap(), 0, 0, dx, dy),
+                                spatial_vector(base, 1, 0, -dx, -dy)
+                            ]
+                        );
+                    }
+                } else if i == 8 {
+                    assert_eq!(units.at(0, 16).unwrap().motion, SpatialMotion::Geometric);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (

@@ -679,6 +679,26 @@ pub fn displaced_sbcol_upper() -> Vec<u8> {
     data
 }
 
+// VTM 24.0 BinEncoder_Std at QP 45. The right-hand skip CU
+// inherits six-parameter motion from the left after SbCol. Both
+// lists have non-constant motion. Only native L0 can use PROF.
+pub const INHERITED_MIXED_HASHES: [&str; 2] = [
+    "520c9be9fd024645744dfa6eb36d8e7c9f3d97ed1d974a0729beb65f41f948f2",
+    "7a5788439b7eb520be0489f02c52f8a4071735adf6bb14fd8868fec15031ee99",
+];
+
+pub fn inherited_mixed_upper(disable_prof: bool) -> Vec<u8> {
+    let mut data = SpatialProf::L0.local_temporal_upper(disable_prof);
+    data[884] &= !1; // ph_mvd_l1_zero_flag
+    data.splice(
+        901..910,
+        [
+            0xf5, 0x4e, 0xd3, 0x73, 0xa5, 0x32, 0x3f, 0xad, 0xf0, 0x8e, 0x54, 0xf2, 0xcc,
+        ],
+    );
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();
