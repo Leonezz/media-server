@@ -113,7 +113,7 @@ pub struct VvcContentPrimary {
     pub ccv_primaries_y: i32,
 }
 
-fn signed_in_range(
+pub(super) fn signed_in_range(
     b: &mut impl BitCursor,
     field: FieldSpec,
     range: std::ops::RangeInclusive<i32>,
@@ -563,7 +563,7 @@ impl VvcFrameFieldInfo {
     }
 }
 
-/// Horizontal guard band content for an equirectangular projection.
+/// Guard band content for rectangular and cubemap projections and packed regions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
 #[inspect(table = "h274.erp_guard_band_type", spec = media_standards::H274_V4, clause = "8.15.2.2")]
 pub enum VvcGuardBandType {
@@ -581,6 +581,16 @@ pub enum VvcGuardBandType {
     /// Retained on input and treated as unspecified.
     #[inspect(range = 4..=7, status = reserved)]
     Reserved(u8),
+}
+
+impl VvcGuardBandType {
+    /// §8.15.2.2, §8.15.3.2 and §8.15.5.2 treat reserved codes as zero.
+    pub fn effective(self) -> Self {
+        match self {
+            Self::Reserved(_) => Self::Unspecified,
+            other => other,
+        }
+    }
 }
 
 impl TryFrom<u8> for VvcGuardBandType {
@@ -695,10 +705,11 @@ pub struct VvcSphereRotation {
     pub roll_rotation: i32,
 }
 
+pub(super) const HALF_TURN: i32 = 180 << 16;
+pub(super) const QUARTER_TURN: i32 = 90 << 16;
+
 impl VvcSphereRotation {
     pub(super) fn decode(b: &mut impl BitCursor) -> WireCodecResult<Option<Self>> {
-        const HALF_TURN: i32 = 180 << 16;
-        const QUARTER_TURN: i32 = 90 << 16;
         let f = Self::F;
         if b.bit(f.sphere_rotation_cancel_flag)? {
             return Ok(None);

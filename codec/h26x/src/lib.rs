@@ -30,6 +30,12 @@ pub use vvc::object_mask::{
     VvcObjectMaskPicture, VvcObjectMaskRect, VvcObjectMaskRef, VvcObjectMaskSummary,
     VvcObjectMasks,
 };
+pub use vvc::omni::{
+    VvcCubemapCoefficients, VvcCubemapFace, VvcCubemapFaceIndex, VvcCubemapGuardBand,
+    VvcCubemapMapping, VvcCubemapPacking, VvcCubemapRotation, VvcGeneralizedCubemapProjection,
+    VvcOmniViewport, VvcOmniViewportId, VvcPackedRegion, VvcRegionGuardBand, VvcRegionTransform,
+    VvcRegionWisePacking, VvcViewportRegion,
+};
 pub use vvc::prefix::{
     VvcAlphaChannel, VvcAlphaSignal, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
     VvcConstituentFrame, VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation,

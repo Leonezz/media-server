@@ -6,6 +6,7 @@ mod indications;
 mod luminance;
 mod multiview;
 mod object_mask;
+mod omni;
 mod source_timing;
 
 use std::collections::VecDeque;

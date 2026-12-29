@@ -43,6 +43,9 @@ pub use multiview::{
     VvcAuxiliaryId, VvcLayerRole, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo,
     VvcSdiLayer,
 };
+pub(super) mod omni;
+use omni::{VvcGeneralizedCubemapProjection, VvcOmniViewport, VvcRegionWisePacking};
+use std::sync::Arc;
 pub(super) mod object_mask;
 use object_mask::VvcObjectMaskInfo;
 mod nesting;
@@ -364,8 +367,13 @@ pub enum VvcSeiPayload {
     DisplayOrientation(Option<VvcDisplayOrientation>),
     /// None cancels the prior projection.
     EquirectangularProjection(Option<VvcEquirectangularProjection>),
+    /// None cancels the prior cubemap.
+    GeneralizedCubemapProjection(Option<Arc<VvcGeneralizedCubemapProjection>>),
     /// None cancels the prior rotation.
     SphereRotation(Option<VvcSphereRotation>),
+    /// None cancels packed region mapping.
+    RegionWisePacking(Option<Arc<VvcRegionWisePacking>>),
+    OmniViewport(Arc<VvcOmniViewport>),
     /// None cancels the previous alpha channel information.
     AlphaChannel(Option<VvcAlphaChannel>),
     FrameFieldInfo(VvcFrameFieldInfo),
@@ -412,6 +420,11 @@ fn buffer_bytes<T>(values: &Vec<T>) -> usize {
 
 fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
     match data {
+        SeiData::Codec(VvcSeiPayload::GeneralizedCubemapProjection(Some(info))) => {
+            info.detail_bytes()
+        }
+        SeiData::Codec(VvcSeiPayload::RegionWisePacking(Some(info))) => info.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::OmniViewport(info)) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::FilmGrainCharacteristics(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => bp.heap_bytes(),
         SeiData::Codec(VvcSeiPayload::PictureTiming(pt)) => pt.heap_bytes(),
@@ -589,9 +602,6 @@ impl VvcSei {
             (Prefix, 142) => "colour_transform_info",
             (Prefix, 144) => return VvcPayloadSyntax::ContentLight,
             (Prefix, 145) => return VvcPayloadSyntax::DependentRap,
-            (Prefix, 153) => "generalized_cubemap_projection",
-            (Prefix, 155) => "regionwise_packing",
-            (Prefix, 156) => "omni_viewport",
             (Prefix, manifest::PREFIX_INDICATION) => return VvcPayloadSyntax::PrefixIndication,
             (Prefix, 202) => return VvcPayloadSyntax::AnnotatedRegions,
             (Prefix, 207) => return VvcPayloadSyntax::ConstrainedRasl,
@@ -873,7 +883,10 @@ prefix_syntax! {
     AmbientViewing = 148 => VvcAmbientViewing;
     ContentColourVolume = 149 => VvcContentColourVolume;
     EquirectangularProjection = 150 => VvcEquirectangularProjection;
+    GeneralizedCubemapProjection = 153 => VvcGeneralizedCubemapProjection;
     SphereRotation = 154 => VvcSphereRotation;
+    RegionWisePacking = 155 => VvcRegionWisePacking;
+    OmniViewport = 156 => VvcOmniViewport;
     AlphaChannel = 165 => VvcAlphaChannel;
     FrameFieldInfo = 168 => VvcFrameFieldInfo;
     DepthRepresentationInfo = 177 => VvcDepthRepresentationInfo;

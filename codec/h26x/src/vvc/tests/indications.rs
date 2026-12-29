@@ -110,8 +110,11 @@ fn boundaries_do_not_consume_the_next_message_or_use_padding_as_syntax() {
         message(133, 16, &[0x30, 133]), // recursive nesting
         message(133, 39, &[0x30, 144, 4, 0, 1]), // partial nested u(16)
         message(0, 5, &[0x87]),
-        message(45, 2, &[0x7f]), // partial Exp-Golomb
-        message(45, 4, &[0x5e]), // zero alignment bit
+        message(153, 4, &[0x5f]),    // part of gcmp_packing_type
+        message(155, 7, &[0x41]),    // part of rwp_reserved_zero_5bits
+        message(156, 9, &[0, 0x7f]), // part of omni_viewport_id
+        message(45, 2, &[0x7f]),     // partial Exp-Golomb
+        message(45, 4, &[0x5e]),     // zero alignment bit
         message(144, 15, &[0, 1]),
         message(144, 17, &[0, 1, 0xff]),
         message(147, 16, &[16, 0]),
@@ -148,6 +151,9 @@ fn boundaries_do_not_consume_the_next_message_or_use_padding_as_syntax() {
         message(144, 16, &[0, 0]),
         message(5, 129, &[0x7f; 17]),
         message(45, 5, &[0x5f]),
+        message(153, 5, &[0x57]),
+        message(155, 8, &[0x40]),
+        message(156, 10, &[0, 0x7f]),
     ] {
         valid(Prefix, &nal(&[&good]));
     }
