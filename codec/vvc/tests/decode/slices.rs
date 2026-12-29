@@ -186,6 +186,124 @@ fn subpicture_filters_use_the_q_side_for_deblocking_and_the_current_side_for_sao
     );
 }
 
+// VTM 24.0, two 64x64 subpictures, both PPS crossing flags set.
+// These two IDRs allow filtering from only one side of the boundary.
+const SUBPIC_CC: &[u8] = include_bytes!("../vtm-subpic-ccalf.vvc");
+
+#[test]
+fn subpicture_alf_and_cc_alf_follow_the_current_side_for_both_header_locations() {
+    // PH controls, QP 30, SPS [1,0]. The left classification reaches
+    // into the right slice. Symmetric clipping changed Y(60,0) to 150
+    // instead of 153 and also changed both chroma planes.
+    let ph = include_bytes!("../vtm-subpic-alf-ph.vvc");
+    let unit = &assemble(ph)[0];
+    assert_eq!(unit.picture_header().ph_alf_aps_id_luma, [7]);
+    assert!(
+        unit.slices()
+            .iter()
+            .all(|s| s.sh_alf_enabled_flag.is_none())
+    );
+    check_subpicture_filters(
+        ph,
+        1,
+        "ae3ed06ab227f14271aa97400d994b034f64226ee57843f0e3642927f6635b9c",
+    );
+
+    // SH controls, QP 28, SPS [0,1]. Chroma is derived from
+    // horizontal luma differences. Both CC filters read x-1 across
+    // the seam even though both ordinary chroma ALF gates are off.
+    for sh in assemble(SUBPIC_CC)[0].slices() {
+        assert_eq!(sh.sh_alf_aps_id_chroma, None);
+        assert_eq!(sh.sh_alf_cc_cb_aps_id, Some(7));
+        assert_eq!(sh.sh_alf_cc_cr_aps_id, Some(7));
+    }
+    check_subpicture_filters(
+        SUBPIC_CC,
+        1,
+        "111ca885ddd8054d9f8448f358f5a0c902395a0e9e618eaa057a95f41de76d9b",
+    );
+}
+
+#[test]
+fn subpicture_alf_rebinds_the_active_slice_after_an_inactive_picture() {
+    // Lossless right slice. The left slice enables luma ALF on the
+    // IDR and POC 2. POC 2 replaces APS 7 under the same ID.
+    let stream = include_bytes!("../vtm-subpic-alf-p.vvc");
+    let expected = "17f04a809df92df6afe0b3865e61fd07e8302277efd83120ed9af6f8efad36aa";
+    let units = assemble(stream);
+    assert_eq!(units[0].config().aps(), units[1].config().aps());
+    assert_ne!(units[0].config().aps(), units[2].config().aps());
+    for (i, au) in units.iter().enumerate() {
+        let left = &au.slices()[0];
+        assert_eq!(left.sh_alf_enabled_flag, Some(i != 1));
+        if i != 1 {
+            assert_eq!(left.sh_alf_aps_id_luma, [7]);
+        }
+        assert_eq!(au.slices()[1].sh_alf_enabled_flag, Some(false));
+    }
+    check_subpicture_filters(stream, 3, expected);
+
+    // §7.4.3.6. Move the replacement to POC 1 as a suffix APS.
+    // It only takes effect for POC 2, whose PH now needs a zero_byte.
+    let mut suffix = stream[3890..3912].to_vec();
+    assert_eq!(suffix[5], 0x89);
+    suffix[5] = 0x91;
+    let moved = [
+        &stream[..3832],
+        &suffix,
+        &stream[3832..3890],
+        &[0],
+        &stream[3912..],
+    ]
+    .concat();
+    let frames = assemble(&moved);
+    assert_eq!(frames[1].config().aps(), units[1].config().aps());
+    assert_eq!(
+        frames[1].config_after_picture().unwrap().aps(),
+        frames[2].config().aps()
+    );
+    assert_eq!(frames[2].required_suffix_aps().count(), 1);
+    check_subpicture_filters(&moved, 3, expected);
+}
+
+#[test]
+fn subpicture_alf_can_start_in_the_second_slice() {
+    // Combine the left and right independent slices of two VTM streams
+    // with identical SPS, PPS and PH, replacing only the DPH with the
+    // combined planes' MD5. DecoderApp verified the IDR and both P frames.
+    let stream = include_bytes!("../vtm-subpic-ccalf-right.vvc");
+    let frames = assemble(stream);
+    let first = &frames[0];
+    assert_eq!(first.slices()[0].sh_alf_enabled_flag, Some(false));
+    let right = &first.slices()[1];
+    assert_eq!(right.sh_alf_aps_id_luma, [7]);
+    assert_eq!(right.sh_alf_aps_id_chroma, Some(7));
+    assert_eq!(right.sh_alf_cc_cb_aps_id, Some(7));
+    assert_eq!(right.sh_alf_cc_cr_aps_id, Some(7));
+    assert!(first.references_aps(&first.config().aps()[0]));
+    check_subpicture_filters(
+        stream,
+        3,
+        "5f090cfd37cf20c3d62ec1154c82c0b8ef1915fa0f74da6ea3ac3df3e08a410b",
+    );
+}
+
+#[test]
+fn subpicture_alf_cannot_borrow_another_active_slices_aps() {
+    // Copy APS 7 as APS 6 and redirect only the right luma, CC-Cb
+    // or CC-Cr reference. VTM verifies every DPH, but a single binding
+    // cannot stand in for different active references.
+    let mut aps = SUBPIC_CC[133..170].to_vec();
+    assert_eq!(aps[6], 7);
+    aps[6] = 6;
+    for (byte, mask) in [(831, 0x20), (832, 0x80), (832, 0x08)] {
+        let mut bytes = SUBPIC_CC.to_vec();
+        bytes[byte] ^= mask;
+        bytes.splice(170..170, aps.iter().copied());
+        unsupported(&assemble(&bytes)[0], "per-slice loop-filter parameters");
+    }
+}
+
 #[test]
 fn all_slice_leaves_and_reference_slots_match_vtm_in_decoding_order() {
     for (bytes, count, expected, pixels) in [

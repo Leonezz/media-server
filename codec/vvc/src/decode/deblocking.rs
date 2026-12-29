@@ -93,8 +93,7 @@ pub(super) fn replacement<T>(
 // All slices share the PPS and PH. Values routed through either one
 // are already common, so only compare the effective SH overrides.
 // LMCS can genuinely vary per slice and is deliberately excluded.
-fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader, local_aps: bool) -> bool {
-    let (x, y) = (&a.controls, &b.controls);
+fn same_alf(a: &VvcSliceHeader, b: &VvcSliceHeader) -> bool {
     a.sh_alf_enabled_flag == b.sh_alf_enabled_flag
         && a.sh_alf_aps_id_luma == b.sh_alf_aps_id_luma
         && a.sh_alf_cb_enabled_flag == b.sh_alf_cb_enabled_flag
@@ -102,10 +101,13 @@ fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader, local_aps: bool) -
         && a.sh_alf_aps_id_chroma == b.sh_alf_aps_id_chroma
         && a.sh_alf_cc_cb_aps_id == b.sh_alf_cc_cb_aps_id
         && a.sh_alf_cc_cr_aps_id == b.sh_alf_cc_cr_aps_id
-        // §7.4.8. Each column starts a fresh walker with the
-        // common APS and its own sh_explicit_scaling_list_used_flag.
-        && (local_aps
-            || a.sh_explicit_scaling_list_used_flag == b.sh_explicit_scaling_list_used_flag)
+}
+
+// §7.4.8. Each column starts a fresh walker with the
+// common APS and its own sh_explicit_scaling_list_used_flag.
+fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader, local_aps: bool) -> bool {
+    let (x, y) = (&a.controls, &b.controls);
+    (local_aps || a.sh_explicit_scaling_list_used_flag == b.sh_explicit_scaling_list_used_flag)
         && x.sh_cb_qp_offset.unwrap_or(0) == y.sh_cb_qp_offset.unwrap_or(0)
         && x.sh_cr_qp_offset.unwrap_or(0) == y.sh_cr_qp_offset.unwrap_or(0)
 }
@@ -524,9 +526,34 @@ pub(super) fn plan<S, T>(
     let first = &au.slices()[0];
     let common = effective(au, first);
     let local_aps = tiles.is_some_and(|plan| plan.local_aps(au));
+    // §§6.5.1, 8.8.3–5. The native walker owns every CTB in
+    // picture coordinates, with one rectangular slice per subpicture.
+    // Other layouts still require identical ALF controls on every slice.
+    let config = au.config();
+    let subpictures = config
+        .sequence()
+        .subpictures
+        .as_ref()
+        .filter(|layout| layout.regions.len() > 1);
+    let native = tiles.is_none()
+        && config.is_independent_layer()
+        && subpictures.is_some_and(|layout| layout.regions.len() == au.slices().len())
+        && config
+            .picture()
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.rectangular_slices().len() == au.slices().len());
+    // Disabled slices omit the ALF syntax. The remaining slices must
+    // agree on a single ordered APS list and all component switches.
+    let alf = au.slices().iter().find(|s| super::slice_alf(au, s));
     let mut reason = None;
     for slice in &au.slices()[1..] {
-        if !same_picture_tools(first, slice, local_aps) {
+        let compatible = if native {
+            !super::slice_alf(au, slice) || alf.is_some_and(|bound| same_alf(bound, slice))
+        } else {
+            same_alf(first, slice)
+        };
+        if !compatible || !same_picture_tools(first, slice, local_aps) {
             return Err(DecodeError::Unsupported("per-slice loop-filter parameters"));
         }
         let (x, y) = (&first.controls, &slice.controls);
@@ -557,27 +584,10 @@ pub(super) fn plan<S, T>(
     let Some(reason) = reason else {
         return Ok(FilterPlan::Picture);
     };
-    if super::slice_alf(au, first) {
-        return Err(DecodeError::Unsupported(reason));
+    if native {
+        return Ok(FilterPlan::Picture);
     }
-    // §§6.5.1, 8.8.3.2 and 8.8.4.2. The PPS binds at least one
-    // rectangle to each subpicture. With one per region the native
-    // walker keeps the original CTB coordinates and slice ownership:
-    // deblocking uses the Q side and SAO reads the deblocked picture.
-    let config = au.config();
-    if let Some(layout) = &config.sequence().subpictures
-        && layout.regions.len() > 1
-    {
-        if config.is_independent_layer()
-            && layout.regions.len() == au.slices().len()
-            && config
-                .picture()
-                .grid
-                .as_ref()
-                .is_some_and(|grid| grid.rectangular_slices().len() == au.slices().len())
-        {
-            return Ok(FilterPlan::Picture);
-        }
+    if alf.is_some() || subpictures.is_some() {
         return Err(DecodeError::Unsupported(reason));
     }
     if !within_work_limit(

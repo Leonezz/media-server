@@ -447,23 +447,30 @@ impl Recovery {
                 motion_field: source.motion_field.clone(),
             });
         }
-        let luma = first
+        // §8.8.5. The first subpicture may have ALF off. Admission
+        // proved every active slice uses this same binding. Resolve it
+        // anew from this picture's APS snapshot, including reused IDs.
+        let active = slices
+            .iter()
+            .find(|sh| sh.sh_alf_enabled_flag)
+            .unwrap_or(first);
+        let luma = active
             .sh_alf_aps_id_luma
             .iter()
             .map(|&id| alf_aps(&aps, id).map(Some))
             .collect::<Result<Vec<_>>>()?;
         let filters = AlfApsBinding {
             luma_apses: &luma,
-            chroma_aps: (first.sh_alf_cb_enabled_flag || first.sh_alf_cr_enabled_flag)
-                .then(|| alf_aps(&aps, first.sh_alf_aps_id_chroma))
+            chroma_aps: (active.sh_alf_cb_enabled_flag || active.sh_alf_cr_enabled_flag)
+                .then(|| alf_aps(&aps, active.sh_alf_aps_id_chroma))
                 .transpose()?,
-            cc_cb_aps: first
+            cc_cb_aps: active
                 .sh_alf_cc_cb_enabled_flag
-                .then(|| alf_aps(&aps, first.sh_alf_cc_cb_aps_id))
+                .then(|| alf_aps(&aps, active.sh_alf_cc_cb_aps_id))
                 .transpose()?,
-            cc_cr_aps: first
+            cc_cr_aps: active
                 .sh_alf_cc_cr_enabled_flag
-                .then(|| alf_aps(&aps, first.sh_alf_cc_cr_aps_id))
+                .then(|| alf_aps(&aps, active.sh_alf_cc_cr_aps_id))
                 .transpose()?,
         };
         // §§7.3.11.2, 8.8.5. One rectangular slice covering all tiles
