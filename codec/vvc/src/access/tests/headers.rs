@@ -504,6 +504,70 @@ fn scaled(source: &VvcNalUnit, offsets: [i64; 4], wrap: Option<u64>) -> VvcNalUn
 }
 
 #[test]
+fn crei_uses_inferred_dmvr_and_the_active_pps_not_sps_wraparound_permission() {
+    // As in two_slices(), only the header syntax is significant here.
+    let original = two_slices();
+    let slice = |kind: VvcNaluType, address| {
+        header(kind, |w| {
+            w.write_bits(2, address).unwrap();
+            if kind.is_irap() {
+                w.write_bit(false);
+            }
+            w.write_bit(false); // ALF
+            w.write_bits(3, 0b011).unwrap(); // two empty local lists
+            w.write_bits(6, 0b100111).unwrap(); // QP, SAO, dep quant, entry point
+        })
+    };
+    for control in [None, Some(false), Some(true)] {
+        let sps = header(SpsNut, |w| {
+            copy(w, &original[0], 16..858);
+            w.write_bit(true);
+            copy(w, &original[0], 859..864);
+            w.write_bit(control.is_some());
+            if let Some(control) = control {
+                w.write_bit(control);
+            }
+            copy(w, &original[0], 865..899);
+        });
+        let mut cra = vec![
+            sps,
+            original[1].clone(),
+            prefix(0, vec![207, 0]),
+            nal(PhNut, &[0x88, 0x21, 0x80]),
+            slice(CraNut, 0),
+            slice(CraNut, 1),
+        ];
+        let mut reader = VvcAccessUnitAssembler::default();
+        let push = super::sei_declarations::single;
+        push(&mut reader, &cra).unwrap();
+        let mut rasl = vec![
+            nal(PhNut, &[0x10, 0x23]),
+            slice(RaslNut, 0),
+            slice(RaslNut, 1),
+        ];
+        // I slices omit the PH flag. An enabled SPS with no per-picture
+        // control is the only case in which the inferred value is zero.
+        assert_eq!(
+            push(&mut reader.clone(), &rasl),
+            if control == Some(false) {
+                Err(0)
+            } else {
+                Ok(())
+            }
+        );
+        if control != Some(false) {
+            let pps = scaled(&original[1], [0; 4], Some(14));
+            rasl.insert(0, pps.clone());
+            assert_eq!(push(&mut reader.clone(), &rasl), Err(0));
+            cra[1] = pps;
+            let mut fresh = VvcAccessUnitAssembler::default();
+            push(&mut fresh, &cra).unwrap();
+            assert_eq!(push(&mut fresh, &rasl[1..]), Err(0));
+        }
+    }
+}
+
+#[test]
 fn scaling_offsets_and_wraparound_are_checked_in_chroma_and_block_units() {
     let mut units = two_slices();
     units[0] = header(SpsNut, |w| {

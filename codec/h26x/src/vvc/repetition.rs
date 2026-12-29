@@ -86,6 +86,14 @@ impl VvcSeiMessages {
         self.pu_payload_count
     }
 
+    /// Layers addressed by complete H.266 D.10 indications, including
+    /// nested and subpicture targets beyond the retained detail prefix.
+    /// The caller supplies the layer of this SEI NAL unit.
+    pub fn constrained_rasl_layers(&self, nal_layer_id: u8) -> u64 {
+        self.crei_additional
+            .map_or(0, |more| layer_mask(nal_layer_id, more))
+    }
+
     /// D.2.2 payload headers and logical byte offsets in this NAL's RBSP.
     /// The offset addresses the first byte after the payload size field.
     pub fn pu_payloads(&self) -> impl Iterator<Item = (SeiPayload, u32)> + '_ {
@@ -102,6 +110,20 @@ impl VvcSeiMessages {
         data: &SeiData<VvcSeiPayload>,
         omitted: bool,
     ) {
+        // D.2.1 and H.274 §8.41.2: a suffix message with the same
+        // payloadType is reserved. Require a successfully parsed message,
+        // including its extension and, for nested SEI, its whole wrapper.
+        match data {
+            SeiData::Codec(VvcSeiPayload::ConstrainedRaslEncodingIndication) => {
+                self.crei_additional.get_or_insert(0);
+            }
+            SeiData::Codec(VvcSeiPayload::ScalableNesting(sn))
+                if sn.nested.crei_additional.is_some() =>
+            {
+                *self.crei_additional.get_or_insert(0) |= additional(sn);
+            }
+            _ => {}
+        }
         // H.274 §8.2.2: all bytes are ff_byte. Filler has no PU limit.
         if matches!(data, SeiData::Codec(VvcSeiPayload::Filler)) {
             if let Some((first, _)) = self.fillers[0] {

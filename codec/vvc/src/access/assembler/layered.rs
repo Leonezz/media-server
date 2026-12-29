@@ -335,7 +335,11 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                     return Err(VvcCodecError::picture("extra picture within projected PU"));
                 }
             }
-            let picture = self.reader.take_picture()?;
+            let mut picture = self.reader.take_picture()?;
+            if let Err((index, error)) = self.reader.bind_crei(&mut picture, au.crei_active) {
+                at(&self.reader.units[index].1);
+                return Err(error);
+            }
             let prefix = &picture.config.sequence().prefix;
             let format = (
                 prefix.sps_chroma_format_idc,

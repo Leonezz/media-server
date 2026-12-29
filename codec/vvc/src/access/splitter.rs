@@ -73,6 +73,7 @@ pub(super) struct PhysicalPu {
 /// one actually referenced by its first picture, even if the following
 /// picture has already replaced a slot in the splitter.
 pub struct VvcPhysicalAccessUnit<T> {
+    pub(super) crei_active: bool,
     pub(super) timing: TimingIndex,
     pub(super) units: Vec<(VvcNalUnit, T)>,
     pub(super) video: PhysicalVideo,
@@ -359,6 +360,7 @@ impl SourceSequence {
             index(pu.unwrap_or(&pictures[0]).layer)
         });
         Ok(VvcPhysicalAccessUnit {
+            crei_active: self.declarations.crei_active(),
             timing,
             units,
             video,

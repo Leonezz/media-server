@@ -142,6 +142,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
             }
             let input = Input {
                 layer,
+                constrained_rasl: pu.coded_picture().constrained_rasl(),
                 tid: pu.temporal_id(),
                 config: pu.config(),
                 ph: pu.picture_header(),

@@ -133,6 +133,20 @@ impl<T: Copy> Entry<T> {
                 "incompatible collocated reference geometry",
             ));
         }
+        // D.10.2 constrains only ColPic. A same-layer coded picture
+        // retained across the associated CRA precedes it in decoding
+        // order. An ILRP belongs to this AU and an unavailable picture
+        // has no coded origin. Neither can establish that relation.
+        if collocated
+            && picture.constrained_rasl
+            && self.layer == picture.layer
+            && self.id.is_some()
+            && self.origin.before_irap
+        {
+            return Err(VvcCodecError::picture(
+                "constrained RASL collocated reference precedes the associated CRA",
+            ));
+        }
         let source = match self.id {
             Some(id) => VvcReferenceSource::Picture { id, poc: self.poc },
             None => VvcReferenceSource::Generated { poc: self.poc },

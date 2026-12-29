@@ -1128,8 +1128,7 @@ fn wraparound_and_prof_disabled<S>(au: &CodedPicture<'_, S>) -> bool {
 fn bdof_and_dmvr_disabled<S>(au: &CodedPicture<'_, S>) -> bool {
     let sps = au.config().sequence();
     let ph = au.picture_header();
-    (!sps.sps_bdof_enabled_flag || ph.ph_bdof_disabled_flag == Some(true))
-        && (!sps.sps_dmvr_enabled_flag || ph.ph_dmvr_disabled_flag == Some(true))
+    (!sps.sps_bdof_enabled_flag || ph.ph_bdof_disabled_flag == Some(true)) && ph.dmvr_disabled(sps)
 }
 
 // §§8.5.1 and 8.5.6.1. Both DMVR and BDOF need equidistant short-term

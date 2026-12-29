@@ -240,8 +240,7 @@ impl Capture {
         let defer_sao = crossing || filters.is_some_and(|plan| plan.local_aps(au));
         Ok(Self {
             map,
-            dmvr: walker.sps().tool_flags.dmvr_enabled_flag
-                && au.picture_header().ph_dmvr_disabled_flag != Some(true),
+            dmvr: !au.picture_header().dmvr_disabled(au.config().sequence()),
             bdof: walker.sps().tool_flags.bdof_enabled_flag
                 && au.picture_header().ph_bdof_disabled_flag != Some(true),
             large_intra,

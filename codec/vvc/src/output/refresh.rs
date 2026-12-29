@@ -29,12 +29,7 @@ impl Kind {
                 .pps_mixed_nalu_types_in_pic_flag
             {
                 Self::Uniform(first.nal_unit_type)
-            } else if input
-                .slices
-                .iter()
-                .all(|s| matches!(s.nal_unit_type, RadlNut | RaslNut))
-            {
-                // The assembler has proved there are at least two distinct types.
+            } else if VvcSliceHeader::rasl_picture(input.slices) {
                 Self::MixedRasl
             } else {
                 Self::Mixed

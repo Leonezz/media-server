@@ -1,8 +1,11 @@
-//! H.266 D.8.2 and D.9.2. A declaration belongs to the whole source CVS,
+//! H.266 D.8.2–D.10.2. A declaration belongs to the whole source CVS,
 //! including SEI messages in NAL units that layer extraction can discard.
 
 use super::{payload, rbsp};
-use crate::{VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax};
+use crate::{
+    VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType, VvcSyntax,
+    access::layers::bit,
+};
 use bytes::Bytes;
 use codec_h26x::{VvcManifestDescription, VvcSeiDeclaration};
 use std::{
@@ -16,8 +19,63 @@ struct Manifest {
     descriptions: BTreeMap<u16, VvcManifestDescription>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Crei {
+    // A reader seeded with parameter sets can start between CVSS AUs.
+    #[default]
+    Unknown,
+    Absent,
+    Present,
+}
+
+impl Crei {
+    fn check<T>(
+        &mut self,
+        units: &[(VvcNalUnit, T)],
+        initial: bool,
+        targets: u64,
+    ) -> Result<(), (usize, VvcCodecError)> {
+        if targets == 0 || matches!(self, Self::Present) {
+            return Ok(());
+        }
+        // D.10.2 refers to the first picture in decoding order, which
+        // need not be layer zero. A nested message in a later PU can
+        // address it. Only actual pictures of this AU establish presence.
+        let mut layers = units
+            .iter()
+            .filter(|(n, _)| !n.must_discard() && n.header().nal_unit_type.is_vcl())
+            .map(|(n, _)| bit(n.header().nuh_layer_id));
+        let Some(first) = layers.next() else {
+            return Ok(());
+        };
+        let present = layers.fold(first, |all, layer| all | layer);
+        if targets & present == 0 {
+            return Ok(());
+        }
+        if matches!(self, Self::Unknown) || (initial && targets & first != 0) {
+            *self = Self::Present;
+            return Ok(());
+        }
+        // Locate the first offending NAL only on failure. Each lookup
+        // uses the original parser's summary, including omitted messages.
+        let index = units
+            .iter()
+            .position(|(n, _)| {
+                !n.must_discard()
+                    && matches!(n.syntax(), VvcSyntax::Sei(m)
+                    if m.constrained_rasl_layers(n.header().nuh_layer_id.get()) & present != 0)
+            })
+            .expect("a CREI targeted a present layer");
+        Err((
+            index,
+            VvcCodecError::picture("CREI missing for first picture of CVSS AU"),
+        ))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(in crate::access) struct CvsDeclarations {
+    crei: Crei,
     manifest: Option<Arc<Manifest>>,
     // Some(empty) remembers that the first AU included a prefix whose
     // description is reserved. Its contents never take part in comparisons.
@@ -26,6 +84,10 @@ pub(in crate::access) struct CvsDeclarations {
 }
 
 impl CvsDeclarations {
+    pub(in crate::access) fn crei_active(&self) -> bool {
+        matches!(self.crei, Crei::Present)
+    }
+
     pub(in crate::access) fn check<T>(
         &mut self,
         units: &[(VvcNalUnit, T)],
@@ -47,6 +109,16 @@ impl CvsDeclarations {
         first: bool,
     ) -> Result<Self, (usize, VvcCodecError)> {
         let mut current = Self::default();
+        // The independent reader can also be given a cold non-refresh AU.
+        // Its unobserved CVSS cannot prove the absence of a declaration.
+        if first
+            && units.iter().all(|(n, _)| {
+                let kind = n.header().nal_unit_type;
+                n.must_discard() || !kind.is_vcl() || kind.is_irap() || kind == VvcNaluType::GdrNut
+            })
+        {
+            current.crei = Crei::Absent;
+        }
         current.visit(units, true, true)?;
         if first || current.manifest.is_some() {
             current.visit(units, true, false)?;
@@ -60,12 +132,16 @@ impl CvsDeclarations {
         start: bool,
         manifests_only: bool,
     ) -> Result<(), (usize, VvcCodecError)> {
+        let mut targets = 0;
         for (index, (nal, _)) in units.iter().enumerate() {
             let VvcSyntax::Sei(messages) = nal.syntax() else {
                 continue;
             };
             if nal.must_discard() {
                 continue;
+            }
+            if !start || manifests_only {
+                targets |= messages.constrained_rasl_layers(nal.header().nuh_layer_id.get());
             }
             let mut bytes = None;
             for (header, offset, item) in messages.declarations() {
@@ -77,7 +153,7 @@ impl CvsDeclarations {
                 self.observe(item, &data, start).map_err(|e| (index, e))?;
             }
         }
-        Ok(())
+        self.crei.check(units, start, targets)
     }
 
     fn observe(&mut self, item: VvcSeiDeclaration, data: &[u8], start: bool) -> VvcCodecResult<()> {

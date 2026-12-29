@@ -36,10 +36,18 @@ fn a_partial_idr_has_no_picture_reset_and_cannot_start_the_sequence() {
 fn mixed_rasl_is_suppressed_at_a_cold_cra_even_if_its_first_slice_is_radl() {
     let mut stream = vec![sps(true)];
     stream.extend(pair(&[0x88, 0x21, 0x80], [CraNut; 2])); // POC 4
+    stream.insert(2, nal(PrefixSeiNut, &[207, 0, 0x80]));
     stream.extend(pair(&[0x10, 0x23], [RadlNut, RaslNut]));
     stream.extend(pair(&[0x10, 0x33], [RadlNut; 2]));
     stream.push(nal(EobNut, &[]));
     let pictures = assemble(stream);
+    assert_eq!(
+        pictures
+            .iter()
+            .map(|p| p.coded_picture().constrained_rasl())
+            .collect::<Vec<_>>(),
+        [false, true, false]
+    );
     let mut order = VvcOutputOrder::default();
     let cra = order.observe(&pictures[0], 0).unwrap();
     assert_eq!(cra.poc, 4);

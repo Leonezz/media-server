@@ -72,6 +72,8 @@ pub struct VvcSeiMessages {
     common_timing_conflict: Option<(u32, u32)>,
     direct_hash: bool,
     direct_vcl: bool,
+    // D.10 has an empty body. Some(0) targets the containing layer alone.
+    crei_additional: Option<u64>,
     required_olss: u16,
     omitted_nesting: Option<VvcSei>,
     // D.2.2 applies even after optional detail retention has stopped.

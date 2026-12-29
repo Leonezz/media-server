@@ -86,6 +86,83 @@ fn edit(n: &VvcNalUnit, change: impl FnOnce(&mut [u8])) -> VvcNalUnit {
 }
 
 #[test]
+fn crei_allows_the_old_active_reference_until_it_becomes_colpic() {
+    // VTM 24.0 decodes all three variants with the original 3/3 DPH.
+    // Keep IDR 0 in CRA 2's inactive RPL, then enable TMVP for RASL 1.
+    // L0[0] = IDR 0 and L1[0] = CRA 2. Only the ColPic selection changes.
+    let mut order = VvcOutputOrder::default();
+    for (constrained, from_l0) in [(true, false), (true, true), (false, true)] {
+        let mut stream = nals(include_bytes!("../../tests/vtm-crei.vvc"));
+        stream[10] = nal(VvcNaluType::CraNut, &[0x09, 0x61, 0x3c, 0x55, 0x48, 0xa0]);
+        stream[12] = edit(&stream[12], |ph| ph[1] |= 0x02);
+        stream[13] = edit(&stream[13], |sh| {
+            sh[0] |= 1; // strp_entry_sign_flag[0] = 1 in L0
+            sh[1] |= u8::from(from_l0) << 1; // sh_collocated_from_l0_flag
+            sh[2] = 0x7c; // QP, dependent quantization and byte alignment
+        });
+        if !constrained {
+            stream.retain(|n| n.header().nal_unit_type != VvcNaluType::PrefixSeiNut);
+        }
+        let pictures = assemble(stream);
+        order.observe(&pictures[0], 0).unwrap();
+        order.observe(&pictures[1], 1).unwrap();
+        let rasl = order.observe(&pictures[2], 2);
+        if constrained && from_l0 {
+            assert!(matches!(
+                rasl,
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "constrained RASL collocated reference precedes the associated CRA"
+                })
+            ));
+            assert_eq!(order.retained_references().count(), 0);
+            // Starting at the CRA generates an unavailable reference, with
+            // no evidence of a coded picture before that CRA.
+            order.observe(&pictures[1], 1).unwrap();
+            let cold = order.observe(&pictures[2], 2).unwrap();
+            assert!(cold.skipped_rasl);
+            assert_eq!(
+                cold.references[0].collocated,
+                Some(VvcReferenceSource::Generated { poc: 0 })
+            );
+        } else {
+            let refs = &rasl.unwrap().references[0];
+            assert!(refs.lists[0][0].active);
+            assert_eq!(refs.lists[0][0].source.id(), Some(0));
+            assert_eq!(
+                refs.collocated.unwrap().id(),
+                Some(if from_l0 { 0 } else { 1 })
+            );
+        }
+    }
+}
+
+#[test]
+fn crei_does_not_compare_the_collocated_poc_to_the_cra_poc() {
+    // VVenC's second RASL selects the first RASL: POC 23 is below
+    // the CRA's 31, yet it follows that CRA in decoding order.
+    let mut stream = nals(include_bytes!("../../tests/vvenc-cra.vvc"));
+    let first = stream
+        .iter()
+        .position(|n| n.header().nal_unit_type == VvcNaluType::RaslNut)
+        .unwrap();
+    stream.truncate(first + 2);
+    for n in &mut stream[first..] {
+        *n = edit(n, |p| p[2] |= 0x20); // embedded ph_dmvr_disabled_flag
+    }
+    stream.insert(2, nal(VvcNaluType::PrefixSeiNut, &[207, 0, 0x80]));
+    let mut order = VvcOutputOrder::default();
+    let pictures = assemble(stream);
+    let mut leading = Vec::new();
+    for (i, picture) in pictures.iter().enumerate() {
+        let batch = order.observe(picture, i).unwrap();
+        if picture.coded_picture().constrained_rasl() {
+            leading.push((batch.poc, batch.references[0].collocated.unwrap().poc()));
+        }
+    }
+    assert_eq!(leading, [(23, Some(31)), (19, Some(23))]);
+}
+
+#[test]
 fn vtm_low_delay_keeps_active_slots_and_immediate_output() {
     let pictures = assemble(nals(VTM));
     let mut order = VvcOutputOrder::default();
@@ -374,6 +451,7 @@ fn role(kind: VvcNaluType) -> refresh::Role {
 fn picture(poc: i32) -> Picture {
     Picture {
         role: role(VvcNaluType::TrailNut),
+        constrained_rasl: false,
         layer: VvcLayerId::BASE,
         gdr_recovery_zero: false,
         tid: 0,

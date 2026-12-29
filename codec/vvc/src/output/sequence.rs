@@ -49,6 +49,7 @@ pub(super) enum Order {
 
 pub(super) struct Input<'a> {
     pub layer: VvcLayerId,
+    pub constrained_rasl: bool,
     pub tid: u8,
     pub config: &'a VvcConfig,
     pub ph: &'a VvcPictureHeader,
@@ -61,6 +62,7 @@ impl<'a> Input<'a> {
     pub fn single<S>(au: &'a VvcAccessUnit<S>) -> Self {
         Self {
             layer: au.layer_id(),
+            constrained_rasl: au.coded_picture().constrained_rasl(),
             tid: au.temporal_id(),
             config: au.config(),
             ph: au.picture_header(),
@@ -97,6 +99,7 @@ impl From<&VvcDpbParameters> for Limits {
 #[derive(Clone, Debug)]
 pub(super) struct Picture {
     pub role: Role,
+    pub constrained_rasl: bool,
     pub layer: VvcLayerId,
     pub tid: u8,
     pub non_ref: bool,
@@ -278,6 +281,7 @@ impl Sequence {
         }
         Ok(Picture {
             role,
+            constrained_rasl: input.constrained_rasl,
             layer: input.layer,
             tid: input.tid,
             non_ref: ph.prefix.ph_non_ref_pic_flag,

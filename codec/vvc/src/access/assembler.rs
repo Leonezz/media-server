@@ -109,6 +109,7 @@ impl VvcSuffixHistory {
 struct Picture {
     config: VvcConfig,
     header: VvcNaluHeader,
+    constrained_rasl: bool,
     standalone: Option<Box<VvcPictureHeader>>,
     slices: Vec<VvcSliceHeader>,
     next_address: u32,
@@ -297,6 +298,9 @@ impl<'a, T> CodedPicture<'a, T> {
     }
     pub(crate) fn picture_header(&self) -> &'a VvcPictureHeader {
         self.picture.picture_header()
+    }
+    pub(crate) fn constrained_rasl(&self) -> bool {
+        self.picture.constrained_rasl
     }
     pub(crate) fn slices(&self) -> &'a [VvcSliceHeader] {
         &self.picture.slices
@@ -850,7 +854,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             }
             return Ok(None);
         }
-        let picture = self.take_picture()?;
+        let mut picture = self.take_picture()?;
         let kind = picture.header.nal_unit_type;
         let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
             || (!picture.mixed() && kind.is_idr());
@@ -920,6 +924,10 @@ impl<T> VvcAccessUnitAssembler<T> {
                 at(&self.units[i].1);
                 return Err(error);
             }
+            if let Err((i, error)) = self.bind_crei(&mut picture, self.declarations.crei_active()) {
+                at(&self.units[i].1);
+                return Err(error);
+            }
         }
         if start {
             self.sps_in_cvs = 0;
@@ -985,6 +993,41 @@ impl<T> VvcAccessUnitAssembler<T> {
             ));
         }
         Ok(picture)
+    }
+
+    // D.10.2. Only the PU reader has both the full PH and the actual PPS.
+    // A header-only physical splitter cannot infer the tool flags.
+    fn bind_crei(&self, picture: &mut Picture, active: bool) -> Result<(), (usize, VvcCodecError)> {
+        picture.constrained_rasl = active && VvcSliceHeader::rasl_picture(&picture.slices);
+        if !picture.constrained_rasl {
+            return Ok(());
+        }
+        let cfg = &picture.config;
+        let ph = picture.picture_header();
+        let (reason, set) = if !ph.dmvr_disabled(cfg.sequence()) {
+            (
+                "DMVR enabled for a constrained RASL picture",
+                ph.ph_dmvr_disabled_flag.is_none().then(|| cfg.sps()),
+            )
+        } else if cfg.picture().pps_ref_wraparound_enabled_flag {
+            (
+                "wraparound enabled for a constrained RASL picture",
+                Some(cfg.pps()),
+            )
+        } else {
+            return Ok(());
+        };
+        // An inherited parameter is selected by the separate or embedded PH.
+        let index = set
+            .and_then(|p| self.units.iter().rposition(|(n, _)| n == p))
+            .or(self.standalone)
+            .or_else(|| {
+                self.units
+                    .iter()
+                    .position(|(n, _)| n.header().nal_unit_type.is_vcl())
+            })
+            .expect("a complete picture has a PH");
+        Err((index, VvcCodecError::picture(reason)))
     }
 
     fn commit_picture(&mut self, picture: &Picture) -> Vec<(VvcNalUnit, T)> {
@@ -1170,6 +1213,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         let picture = self.picture.get_or_insert_with(|| Picture {
             config,
             header: h,
+            constrained_rasl: false,
             standalone: ph.map(Box::new),
             slices: Vec::new(),
             next_address: 0,

@@ -294,6 +294,14 @@ impl OrderSyntax {
 }
 
 impl VvcPictureHeader {
+    /// §7.4.3.8. With picture-level control, an absent flag disables
+    /// refinement even when the SPS allows it (e.g. an empty L1 in the PH).
+    pub(crate) fn dmvr_disabled(&self, sps: &VvcSequenceHeader) -> bool {
+        self.ph_dmvr_disabled_flag.unwrap_or(
+            !sps.sps_dmvr_enabled_flag || sps.sps_dmvr_control_present_in_ph_flag == Some(true),
+        )
+    }
+
     pub(super) fn collocated_list(&self, slice_type: VvcSliceType, from_l0: Option<bool>) -> usize {
         usize::from(
             slice_type == VvcSliceType::B
@@ -782,6 +790,15 @@ pub struct VvcSliceHeader {
 }
 
 impl VvcSliceHeader {
+    /// §3.118 includes a mixed picture that starts with a RADL slice.
+    pub(crate) fn rasl_picture(slices: &[Self]) -> bool {
+        use VvcNaluType::{RadlNut, RaslNut};
+        slices
+            .iter()
+            .all(|s| matches!(s.nal_unit_type, RaslNut | RadlNut))
+            && slices.iter().any(|s| s.nal_unit_type == RaslNut)
+    }
+
     /// Picture-level slice index, or first tile index in raster-scan mode.
     pub fn picture_address(&self) -> u32 {
         self.picture_address

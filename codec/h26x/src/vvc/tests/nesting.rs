@@ -37,6 +37,44 @@ fn in_layer(placement: VvcSei, layer: u8, ebsp: &[u8]) -> InspectReport<VvcSeiMe
 }
 
 #[test]
+fn crei_coverage_survives_omission_and_only_counts_decoded_messages() {
+    // D.6.1. The explicit list adds layer 5 to layer 2. The next
+    // wrapper selects subpicture 3 of the containing layer alone.
+    let explicit = &[133, 4, 0x08, 0x58, 207, 0];
+    let subpic = &[133, 4, 0x5a, 0xe0, 207, 0];
+    let both = (1 << 2) | (1 << 5);
+    for (body, mask) in [
+        (&[207, 0][..], 1 << 2),
+        (&[207, 1, 0x60], 1 << 2), // ignored reserved extension, D.2.2
+        (&[133, 3, 0x30, 207, 0], u64::MAX << 2),
+        (&explicit[..], both),
+        (&subpic[..], 1 << 2),
+    ] {
+        let raw = [body, &[0x80]].concat();
+        let (values, _) = valid_report(in_layer(Prefix, 2, &raw), &raw);
+        assert_eq!(values.constrained_rasl_layers(2), mask);
+    }
+    let mut late = [42, 1, 0x55].repeat(MAX_SEI_MESSAGES);
+    late.extend(explicit);
+    late.extend(subpic);
+    late.extend([207, 0, 0x80]);
+    let values = plain(Prefix, &late).unwrap();
+    assert_eq!(values.omitted_messages, 3);
+    assert_eq!(values.constrained_rasl_layers(2), both);
+
+    // A reserved suffix, an invalid extension, or an invalid wrapper
+    // with a valid first child cannot activate the CVS constraint.
+    for (placement, raw) in [
+        (Suffix, &[207, 0, 0x80][..]),
+        (Prefix, &[207, 1, 0, 0x80]),
+        (Prefix, &[133, 4, 0x30, 207, 0, 0, 0x80]),
+    ] {
+        let report = in_layer(placement, 2, raw);
+        assert_eq!(report.parsed.unwrap().constrained_rasl_layers(2), 0);
+    }
+}
+
+#[test]
 fn nested_ols_deltas_and_child_offsets_share_the_original_ebsp() {
     // 10 010 1 010 010 0000 selects OLSs 0 and 2 and two SEI messages.
     // The first child's six-byte payload spans seven physical bytes.
