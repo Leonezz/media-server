@@ -17,12 +17,8 @@ const RUN_BITS: u32 = 6;
 const LEVEL_BITS: u32 = 12;
 pub(super) const RESERVED_LEVEL: i16 = -(1 << (LEVEL_BITS - 1));
 
-/// DC codebook selected by the block's colour component.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Component {
-    Luma,
-    Chroma,
-}
+pub use crate::dc::Component;
+use crate::dc::DcSize;
 
 /// Colour component of one block, per H.262 Table 7-1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,15 +67,6 @@ pub enum Coding {
     NonIntra,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DcSize(u8);
-
-impl InspectLabel for DcSize {
-    fn inspect_label(&self) -> Option<Cow<'static, str>> {
-        Some(format!("{} bits", self.0).into())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H262_2012, syntax = "6.2.6", semantics = "7.2.1")]
 pub struct IntraDc {
@@ -118,13 +105,7 @@ impl IntraDc {
 
     /// Signed change to the current component's predictor.
     pub fn delta(self) -> i16 {
-        let range = 1_i16 << self.size();
-        let raw = self.raw() as i16;
-        if raw >= range / 2 {
-            raw
-        } else {
-            raw + 1 - range
-        }
+        self.dct_dc_size.difference(self.dct_dc_differential)
     }
 }
 

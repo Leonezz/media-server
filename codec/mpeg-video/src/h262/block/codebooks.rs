@@ -3,7 +3,7 @@
 use super::{Code, DcSize};
 use wire_codec::VlcTable;
 
-use super::super::codebook;
+use crate::codepoint::codebook;
 
 pub(super) static LUMA: VlcTable<DcSize, 11> = codebook(&[
     ("100", DcSize(0)),
