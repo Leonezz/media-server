@@ -1317,20 +1317,23 @@ and never becomes an AAC MediaFrame. Timeline edits and durations use the
 container clock. The USAC frame prefix reader uses the sample's own description
 for ingestion, unit inspection and the sample subtree in mdat. Pre-roll frames
 stay within the containing access unit and keep their original bit positions.
-The first core's mode signals determine the prefix grammar. For a leading
-FD channel, the reader follows the stereo tools, window, noise parameters,
+The first core's mode signals determine the prefix grammar. For FD channels,
+the reader follows the stereo tools, window, noise parameters,
 time warp, scalefactors and TNS. Band limits use the configured core length
 and SBR ratio. LFE uses its implicit FD syntax and limits nonzero values to
 the lowest 24 lines. The arithmetic reader returns
 signed quantized coefficients in window order. It needs a reset, a zero-band
-window or the preceding window of the same sequence. Pre-roll records can
+window or the preceding window of the same channel. A shared window can
+carry distinct band counts. Each stream has its own arithmetic state and
+transition flag. FAC gain and AVQ indices follow a completed spectrum.
+The second stream begins only at a known first-stream boundary. Pre-roll records can
 supply this history within their AU. The caller owns track and configuration
 continuity. Incompatible core slots and transform lengths cannot seed the next
 window. An unresolved pre-roll fragment also breaks history in both directions.
 Standalone MP4 reads start cold and
-mark missing history before the unresolved payload. For a leading LPD
+mark missing history before the unresolved payload. For an LPD
 channel the reader follows the four-division plan and initial ACELP divisions
-or the first TCX header. It stops before FAC, LPC or TCX arithmetic data.
+or the first TCX header. It stops before LPD-side FAC, LPC or TCX arithmetic data.
 The unresolved suffix makes coverage partial.
 A malformed prefix marks just that sample as damaged.
 USAC has no AAC raw-block syntax or PCM provider.

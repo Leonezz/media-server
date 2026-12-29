@@ -2788,6 +2788,13 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
             .tree
             .find_by_path("arith_data[0].coefficient[0].s")
             .unwrap();
+        let flag = view
+            .tree
+            .find_by_path("bits.core.fd_channel_stream.fac_data_present")
+            .unwrap();
+        let fac = BitPos::from_total_bits(0, start + 104);
+        assert_eq!(flag.span.start, fac);
+        assert_eq!(view.tree.node_at_bit(fac), BitHit::Node(flag.id));
         let first = BitPos::from_total_bits(0, start + 101);
         assert_eq!(sign.span.start, first);
         assert_eq!(view.tree.node_at_bit(first), BitHit::Node(sign.id));

@@ -49,7 +49,7 @@ fn local_noise_and_warp_precede_band_differences_and_arithmetic_reset() {
     span(&tree, "tw_data.node[15].tw_ratio", 74, 77);
     span(&tree, "group[0].sfb[1].hcod_sf", 77, 80);
     span(&tree, "ac_spectral_data.arith_reset_flag", 85, 86);
-    span(&tree, "core.coded_data", 91, 96);
+    span(&tree, "core.coded_data", 92, 96);
     for end in 0..bytes.len() {
         let (_, tree) = rejected(config, &bytes[..end]);
         assert_eq!(
@@ -90,12 +90,12 @@ fn short_window_grouping_only_changes_scalefactor_loops() {
     span(&tree, "group[1].sfb[0].hcod_sf", 26, 29);
     span(&tree, "window[0].filter[0].tap[1].coef", 46, 48);
     span(&tree, "window[7].n_filt", 54, 55);
-    span(&tree, "core.coded_data", 109, 112);
+    span(&tree, "core.coded_data", 110, 112);
 }
 
 #[test]
 fn zero_order_filters_still_advance_the_tns_band_boundary() {
-    let (frame, tree) = checked(MONO, &[0xac, 0x80, 0x0a, 0x68, 0x48, 0x41, 0x5d]);
+    let (frame, tree) = checked(MONO, &[0xac, 0x80, 0x0a, 0x68, 0x48, 0x41, 0x58]);
     let window = &fd(&frame)
         .fd_channel_stream
         .tns_data
@@ -124,10 +124,12 @@ fn zero_order_filters_still_advance_the_tns_band_boundary() {
 }
 
 #[test]
-fn shared_stereo_tools_use_the_wider_mask_but_only_the_left_scalefactors() {
+fn shared_stereo_tools_use_the_wider_mask_and_per_channel_scalefactors() {
     let (frame, tree) = checked(
         &[0x19, 0x10, 0x30],
-        &[0x98, 0x08, 0x1b, 0x6d, 0x08, 0x26, 0x53, 0xa1, 0x80],
+        &[
+            0x98, 0x08, 0x1b, 0x6d, 0x08, 0x26, 0x53, 0xa1, 0x99, 0x41, 0x80,
+        ],
     );
     let tools = stereo(&frame);
     let window = tools.window.as_ref().unwrap();
@@ -148,14 +150,37 @@ fn shared_stereo_tools_use_the_wider_mask_but_only_the_left_scalefactors() {
     span(&tree, "ms_group[0].sfb[2].ms_used", 25, 26);
     span(&tree, "tns_data.window[0].filter[0].tap[0].coef", 45, 48);
     span(&tree, "fd_channel_stream.global_gain", 48, 56);
-    span(&tree, "core.coded_data", 65, 72);
+    let CoreElement::Pair {
+        second: Some(SecondChannel::Stereo(right)),
+        ..
+    } = &frame.core.element
+    else {
+        panic!()
+    };
+    assert_eq!(right.scale_factor_data.groups[0].hcod_sf, [0, 0]);
+    assert!(right.tw_data.is_none() && right.ics_info.is_none() && right.tns_data.is_none());
+    span(
+        &tree,
+        "second_channel.fd_channel_stream.global_gain",
+        66,
+        74,
+    );
+    span(&tree, "core.coded_data", 82, 88);
 }
 
 #[test]
 fn separate_windows_do_not_signal_common_tns() {
     for (bytes, placement, start) in [
-        (&[0x91, 0x64, 0x00, 0x40][..], TnsPlacement::Right, 25),
-        (&[0x94, 0x64, 0x00, 0x20, 0x82][..], TnsPlacement::Left, 38),
+        (
+            &[0x91, 0x64, 0x00, 0x15, 0x40, 0x00][..],
+            TnsPlacement::Right,
+            46,
+        ),
+        (
+            &[0x94, 0x64, 0x00, 0x20, 0x80, 0xaa, 0x00, 0x00][..],
+            TnsPlacement::Left,
+            57,
+        ),
     ] {
         let (frame, tree) = checked(PAIR, bytes);
         assert!(tree.find_by_path("common_tns").is_none());
@@ -164,6 +189,14 @@ fn separate_windows_do_not_signal_common_tns() {
             fd(&frame).fd_channel_stream.tns_data.is_some(),
             placement == TnsPlacement::Left
         );
+        let CoreElement::Pair {
+            second: Some(SecondChannel::Stereo(right)),
+            ..
+        } = &frame.core.element
+        else {
+            panic!()
+        };
+        assert_eq!(right.tns_data.is_some(), placement == TnsPlacement::Right);
         assert_eq!(frame.core.coded_data.start, start);
     }
 }
@@ -203,7 +236,7 @@ fn odd_band_prediction_respects_selection_and_reverses_the_huffman_sign() {
     span(&tree, "usage[0].band[4].cplx_pred_used", 20, 21);
     span(&tree, "group[0].band[4].hcod_sf_im", 33, 36);
     span(&tree, "arith_reset_flag", 48, 49);
-    let (frame, tree) = checked(PAIR, &[0x89, 0x0f, 0xc9, 0x49, 0x20, 0xc0]);
+    let (frame, tree) = checked(PAIR, &[0x89, 0x0f, 0xc9, 0x49, 0x20, 0xcc, 0xc0, 0xc0]);
     let pred = prediction(&frame);
     assert!(
         pred.selection.is_none() && pred.use_prev_frame.is_none() && pred.delta_code_time.is_none()
@@ -270,7 +303,7 @@ fn huffman_lookahead_cannot_commit_bits_beyond_the_access_unit() {
         [-47]
     );
     span(&tree, "group[0].sfb[1].hcod_sf", 20, 39);
-    span(&tree, "core.coded_data", 44, 48);
+    span(&tree, "core.coded_data", 45, 48);
     for (bytes, path) in [
         (&[0x8c, 0x80, 0x2f], "hcod_sf"),
         (&[0x0c, 0x80, 0x50], "arith_reset_flag"),
