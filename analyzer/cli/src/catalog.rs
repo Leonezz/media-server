@@ -408,11 +408,10 @@ fn preview_status(
             decode
         };
     }
-    if target.picture.is_none() {
-        return Availability::MissingPrerequisite;
-    }
     #[cfg(feature = "deep-analysis")]
-    if analyzer_decode::playback()
+    if target.picture.is_none() {
+        Availability::MissingPrerequisite
+    } else if analyzer_decode::playback()
         .video()
         .supports_thumbnail(s, target.record)
     {

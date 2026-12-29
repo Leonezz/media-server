@@ -260,6 +260,10 @@ fn vvc_capabilities_distinguish_the_producer_from_the_default_preview() {
             let r = report(&["video", "frame", path, "--record", id, "--require-complete"]);
             assert_eq!(r["selection"]["origin_record"], origin);
             assert_eq!(r["data"]["frame"]["picture_hash"]["status"], "verified");
+            let doc = report(&["doctor", path, "--record", id, "--decode"]);
+            let coverage = &doc["coverage"]["decode"];
+            assert_eq!(coverage["unavailable"], 1);
+            assert_eq!(coverage["exceptions"][0]["reason"], record["decode"]);
         }
     }
 }
@@ -529,9 +533,17 @@ fn av2_redisplay_does_not_steal_the_implicit_output_link_of_the_same_picture() {
             );
         }
         #[cfg(feature = "deep-analysis")]
-        for id in ["1", "2"] {
-            let frame = report(&["video", "pixel", file, "--display", id, "--xy", "0,0"]);
-            assert_eq!(frame["selection"]["display"], id.parse::<u32>().unwrap());
+        for (flag, id) in [("--display", "1"), ("--display", "2"), ("--record", "2")] {
+            let frame = report(&["video", "pixel", file, flag, id, "--xy", "0,0"]);
+            let selection = &frame["selection"];
+            assert_eq!(selection["display"], id.parse::<u32>().unwrap());
+            assert_eq!(selection["record"], 2);
+            assert_eq!(selection["origin_record"], 1);
+            if flag == "--display" {
+                assert_eq!(selection["action"], rows[0]["action"]);
+            } else {
+                assert_eq!(selection["display"], preview["display"]);
+            }
             assert_eq!(frame["data"]["samples"]["y"], 72);
             assert!(frame["data"]["frame"]["pts_us"].is_null());
         }

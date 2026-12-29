@@ -115,6 +115,17 @@ fn picture_queries_need_an_index_on_a_track_in_the_record_range() {
                 4,
             );
         }
+        // A video index still exists if the physical range is a filter on an
+        // explicit video track, or if no record at all matches beyond EOF.
+        let video = pair[1]["track"].as_u64().unwrap().to_string();
+        let range = format!("{audio}..{end}");
+        for filters in [
+            &["--records", range.as_str(), "--track", video.as_str()][..],
+            &["--records", "1000..1100"],
+        ] {
+            let r = report(&[&["query", entity, path, "--require-complete"][..], filters].concat());
+            assert_eq!(r["data"]["rows"], json!([]));
+        }
         // Including the neighbouring video record enables the index even
         // if reordering leaves this particular record without a display.
         report(&[

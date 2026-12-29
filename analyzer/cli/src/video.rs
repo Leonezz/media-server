@@ -111,7 +111,7 @@ fn point(value: &str) -> Result<(u32, u32), &'static str> {
 pub struct Request {
     #[arg(value_enum)]
     pub operation: Operation,
-    /// Global analyzer record ID. Multi-picture records use the default display.
+    /// Global record ID. Preview the last display it releases, even from an earlier record.
     #[arg(long, visible_alias = "frame", group = "video_target")]
     pub record: Option<u32>,
     /// Explicit reconstruction. A hidden picture has reference evidence but no preview.
@@ -120,7 +120,7 @@ pub struct Request {
     /// Explicit display occurrence, including a redisplay.
     #[arg(long, group = "video_target")]
     pub display: Option<u32>,
-    /// Nearest video record on the selected clock.
+    /// Nearest timed display on PTS, or nearest video record on the other clocks.
     #[arg(long, group = "video_target", allow_hyphen_values = true)]
     pub time: Option<Time>,
     /// Clock used with --time (default pts).

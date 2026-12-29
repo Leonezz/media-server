@@ -191,11 +191,17 @@ impl Plan<'_> {
                         .and_then(|id| s.frame(FrameId(id)))
                         .map(|f| f.track_id.0)
                 });
+                // An explicit track owns its index even if the range filters out
+                // all rows. An empty range beyond EOF likewise cannot infer a track.
+                // A display may be timed by a different producer, so leave time to rows.
+                let records = q
+                    .selection
+                    .records
+                    .as_ref()
+                    .filter(|range| track.is_none() && s.frame(FrameId(range.start)).is_some());
                 if !s.tracks.iter().any(|t| {
                     track.is_none_or(|id| t.id.0 == id)
-                        && q.selection.records.as_ref().is_none_or(|range| {
-                            // A display may be timed by a different producer. Restrict
-                            // index discovery by physical range, leaving time to rows.
+                        && records.is_none_or(|range| {
                             let ids = s.track_frames(t.id);
                             ids.get(ids.partition_point(|id| id.0 < range.start))
                                 .is_some_and(|id| id.0 < range.end)
