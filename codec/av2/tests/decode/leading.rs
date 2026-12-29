@@ -305,6 +305,135 @@ fn leading_tip_and_redisplays_match_avm() {
 // min/max GF interval 8. The OLK at hint 16 precedes hints 9..15.
 const FWD: &[u8] = include_bytes!("../data/avm-fwd.obu");
 const LONG_TERM: &[u8] = include_bytes!("../data/avm-fwd-lt.obu");
+
+// §7.3.9.1. A non-output CLK supplies LT0 before the actual OLK. The
+// short vector has a fully decodable leading frame. The longer AVM vector
+// also uses slots which were never delivered at this entry point.
+const IMPORT_WARM: &[u8] = include_bytes!("../data/avm-olk-warm.obu");
+const IMPORT_SHORT: &[u8] = include_bytes!("../data/avm-olk-import.obu");
+const IMPORT_LONG: &[u8] = include_bytes!("../data/avm-olk-import-long.obu");
+
+const IMPORTS: &[(&[u8], &[u8], usize, &str)] = &[
+    (
+        IMPORT_SHORT,
+        IMPORT_WARM,
+        1,
+        "d3dbe673d43f961be4a01d435529cae8c773635b3ff5dac80fb27077995498c2",
+    ),
+    (
+        IMPORT_LONG,
+        LONG_TERM,
+        7,
+        "cc7a266a812a4f02c5df8008680d5e23d72f374ffd9a4efdef76b46f5437adb6",
+    ),
+];
+
+#[test]
+fn imported_key_is_distinct_from_hidden_keys_shown_by_sef() {
+    use codec_av2::assembly::Av2DecodeStep;
+    let cases: &[(&[u8], bool, &str)] = &[
+        // A hidden OLK supplies another OLK. Its one leading TU is skipped.
+        (
+            include_bytes!("../data/avm-olk-imported-open.obu"),
+            true,
+            "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087",
+        ),
+        // A same-layer SEF resolves a hidden key inside the first TU,
+        // before the next P or the visible M7 key respectively.
+        (
+            include_bytes!("../data/avm-olk-hidden-sef.obu"),
+            false,
+            "d3dbe673d43f961be4a01d435529cae8c773635b3ff5dac80fb27077995498c2",
+        ),
+        (
+            include_bytes!("../data/avm-multi-hidden-sef.obu"),
+            false,
+            "c2f335e5878f512ffc534a4e1458e4a764d98e57c67048a7b5f95a6dca8baf1a",
+        ),
+    ];
+    for &(data, skip, digest) in cases {
+        let units = assemble(data, &[(0, data.len())]);
+        assert_eq!(
+            units
+                .iter()
+                .filter(|u| u.decode_step() == Av2DecodeStep::DiscardLeading)
+                .count(),
+            usize::from(skip)
+        );
+        for mode in [OutputMode::Display, OutputMode::Reconstruction] {
+            let (_, bytes) = mlayer::rendered(&units, mode);
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+        }
+    }
+}
+
+#[test]
+fn imported_key_does_not_hide_the_open_entry_after_it() {
+    use codec_av2::assembly::Av2DecodeStep;
+    for &(input, original, leading, digest) in IMPORTS {
+        let warm = assemble(original, &[(0, original.len())]);
+        let cold = assemble(input, &[(0, input.len())]);
+        assert_eq!(
+            cold[0].frames()[0].header().obu_type,
+            Av2ObuType::ClosedLoopKey
+        );
+        assert_eq!(
+            cold[0].frames()[1].header().obu_type,
+            Av2ObuType::OpenLoopKey
+        );
+        assert_eq!(cold[0].frames()[1].info().ref_long_term_id, [0]);
+        assert_eq!(cold[0].decode_step(), Av2DecodeStep::Restart);
+        for unit in &cold[1..=leading] {
+            assert_eq!(unit.decode_step(), Av2DecodeStep::DiscardLeading);
+        }
+        assert_eq!(cold[leading + 1].decode_step(), Av2DecodeStep::Continue);
+        let open = warm
+            .iter()
+            .position(|u| u.frames()[0].header().obu_type == Av2ObuType::OpenLoopKey)
+            .unwrap();
+        for (seq, late) in warm[open + 1..=open + leading]
+            .iter()
+            .zip(&cold[1..=leading])
+        {
+            assert_eq!(seq.decode_step(), Av2DecodeStep::Continue);
+            assert_eq!(seq.frames()[0].header(), late.frames()[0].header());
+            assert!(
+                seq.obus()
+                    .iter()
+                    .map(|r| &r.obu)
+                    .eq(late.obus().iter().map(|r| &r.obu))
+            );
+        }
+        for mode in [OutputMode::Display, OutputMode::Reconstruction] {
+            let (_, shown) = mlayer::rendered(&cold, mode);
+            assert_eq!(format!("{:x}", Sha256::digest(&shown)), digest);
+            let (_, all) = mlayer::rendered(&warm, mode);
+            assert_eq!(shown, &all[all.len() - shown.len()..]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires AVM 1.0.0 avmdec on PATH"]
+fn imported_key_matches_avm_sequential_tail_and_explicitly_trimmed_start() {
+    for &(input, original, leading, _) in IMPORTS {
+        let mode = OutputMode::Reconstruction;
+        let warm = assemble(original, &[(0, original.len())]);
+        let cold = assemble(input, &[(0, input.len())]);
+        let (_, shown) = mlayer::rendered(&cold, mode);
+        let reference = grain::avm_output(&warm, mode);
+        assert_eq!(shown, &reference[reference.len() - shown.len()..]);
+        let trimmed = assemble(
+            input,
+            &[
+                (0, cold[1].obus()[0].offset),
+                (cold[leading + 1].obus()[0].offset, input.len()),
+            ],
+        );
+        assert_eq!(shown, grain::avm_output(&trimmed, mode));
+    }
+}
+
 // LEADING with film_grain_params_present, an FGM in the first TU
 // and slot 0 selected by the first leading output, seed 0x1234.
 const PRIOR_GRAIN: &[u8] = include_bytes!("../data/avm-leading-grain.obu");

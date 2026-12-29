@@ -214,6 +214,9 @@ struct Unit {
     // Summarize frame-bearing layers so orphan padding is diagnosed at
     // the padding OBU itself, even when it precedes the sequence header.
     frame_layers: u32,
+    // §7.3.9.1. Keys not available at the instant of the reference,
+    // including those which a later refresh in this TU might replace.
+    missing_keys: u32,
     frames: Vec<Av2CodedFrame>,
     frame_budget: FrameBudget,
     metadata_budget: metadata::Budget,
@@ -416,6 +419,15 @@ impl Unit {
             return Ok(());
         }
         let layer = parameters.layer(x);
+        if layer.entry == Entry::Fresh
+            && frame.info.ref_long_term_id.iter().any(|&id| {
+                !layer
+                    .references
+                    .has_long_term(frame.config.syntax(), frame.header, id)
+            })
+        {
+            self.missing_keys |= 1 << x;
+        }
         frame.output_transition = layer
             .references
             .output_transition(frame, first)
@@ -688,6 +700,7 @@ fn classify(
     parameters: &mut Parameters,
     obus: &[Av2LocatedObu],
     frames: &mut [Av2CodedFrame],
+    missing_keys: u32,
 ) -> (Av2RandomAccess, Av2DecodeStep) {
     if frames.iter().all(Av2CodedFrame::is_discarded) {
         return (Av2RandomAccess::NotSignalled, Av2DecodeStep::DiscardLeading);
@@ -742,18 +755,24 @@ fn classify(
             && group
                 .iter()
                 .all(|f| f.info.header_bits().is_some() && !f.info.missing_reference_history());
-        // §§7.4.4–5. Even an intra-only payload may retain a key for a
-        // later picture. Only the signalled list proves independence.
+        // §§7.4.4–5. Check even keys that the RAP retains for a later
+        // picture. A supplied hidden key can itself be the first frame.
+        let closed = first.header.obu_type == Kind::ClosedLoopKey;
         let cold = ready
-            && matches!(first.header.obu_type, Kind::OpenLoopKey | Kind::RasFrame)
             && layer.entry == Entry::Fresh
-            && group.iter().all(|f| f.info.ref_long_term_id.is_empty());
-        let restart = cold || first.header.obu_type == Kind::ClosedLoopKey;
-        if cold {
+            && missing_keys & bit == 0
+            && random_access_kind(first.header.obu_type);
+        let restart = closed || cold;
+        if cold && !closed {
             non_closed |= bit;
         }
-        // Only an OLK can introduce leading pictures.
-        layer.entry = if cold && first.header.obu_type == Kind::OpenLoopKey {
+        // §7.3.9.1. The first key determines the physical entry kind,
+        // but the access frame following the imports controls leading TUs.
+        let target = group
+            .iter()
+            .rfind(|f| f.after_long_term_prefix)
+            .unwrap_or(first);
+        layer.entry = if cold && target.header.obu_type == Kind::OpenLoopKey {
             Entry::OpenStart
         } else {
             Entry::Sequential
@@ -855,7 +874,8 @@ pub(super) fn assemble(
     parameters
         .operating_points
         .activate_external_models(checked)?;
-    let (random_access, decode_step) = classify(parameters, &obus, &mut unit.frames);
+    let (random_access, decode_step) =
+        classify(parameters, &obus, &mut unit.frames, unit.missing_keys);
     parameters.routing.finish_temporal_unit()?;
     parameters.finish_metadata(unit.frame_layers, &unit.global_metadata, metadata_updates)?;
     // Each OPS header precedes the pictures it governs. Snapshot the

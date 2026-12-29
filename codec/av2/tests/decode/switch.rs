@@ -16,6 +16,89 @@ const RAS_RETAINED: &[u8] = include_bytes!("../data/avm-ras-retained.obu");
 const RAS_IMPORT: &[u8] = include_bytes!("../data/avm-ras-import.obu");
 const RAS_CUT: usize = 115;
 
+// §7.3.9.1. With no preceding CLK, only the tile of the hidden OLK
+// changes between these AVM vectors. RAS and P both predict from LT0,
+// and the last SEF presents that same slot.
+const OPEN_71: &[u8] = include_bytes!("../data/avm-ras-inter-71.obu");
+const OPEN_113: &[u8] = include_bytes!("../data/avm-ras-inter-113.obu");
+
+#[test]
+fn ras_entry_can_import_an_open_key_and_reuse_it_after_the_switch() {
+    use codec_av2::assembly::Av2DecodeStep;
+    assert_eq!(&OPEN_71[..36], &OPEN_113[..36]);
+    assert_eq!(&OPEN_71[47..], &OPEN_113[47..]);
+    // Same tile and reference, with ref_long_term_id = [0, 0].
+    let mut twice = OPEN_71.to_vec();
+    twice.splice(
+        47..58,
+        [0x0c, 0x54, 0xe4, 4, 0x11, 0x1f, 0xfe, 0x42, 0, 0x78, 3, 0],
+    );
+    let dark = "254183cfd7f3da637b8e99a6e0da018c753264a8e079a1c22016b52cbcb023be";
+    for (data, ids, digest) in [
+        (OPEN_71, &[0u8][..], dark),
+        (
+            OPEN_113,
+            &[0][..],
+            "a13deec310855bef1b717e0ea1f0da88bda37fff159e7659486dc92d28f01fdc",
+        ),
+        (&twice, &[0, 0][..], dark),
+    ] {
+        let units = assemble(data, &[(0, data.len())]);
+        assert_eq!(
+            units[0].frames()[0].header().obu_type,
+            Av2ObuType::OpenLoopKey
+        );
+        assert_eq!(units[0].frames()[1].info().ref_long_term_id, ids);
+        assert_eq!(units[0].frames()[1].info().refresh_mask(), Some(0xfe));
+        assert_eq!(units[0].decode_step(), Av2DecodeStep::Restart);
+        let (shown, pixels) = mlayer::rendered(&units, OutputMode::Reconstruction);
+        assert_eq!(shown, [1, 2, 0]);
+        assert_eq!(format!("{:x}", Sha256::digest(&pixels)), digest);
+    }
+
+    twice[50] ^= 8; // [0, 1]. The tile still uses only LT 0.
+    let partial = assemble(&twice, &[(0, twice.len())]);
+    let frames = partial[0].frames();
+    assert_eq!(frames[0].info().long_term_id_plus_1, Some(1));
+    assert_eq!(frames[0].info().refresh_mask(), Some(1));
+    assert_eq!(frames[1].info().ref_long_term_id, [0, 1]);
+    assert_eq!(partial[0].decode_step(), Av2DecodeStep::Continue);
+    // The incomplete group must not be accepted even at its hidden start.
+    assert!(matches!(
+        Decoder::default().decode_frame(&partial[0], 0),
+        Err(DecodeError::MissingReference)
+    ));
+}
+
+#[test]
+#[ignore = "requires AVM 1.0.0 avmdec on PATH"]
+fn ras_entry_matches_avm_through_inter_prediction_and_explicit_redisplay() {
+    for data in [OPEN_71, OPEN_113] {
+        let stream = assemble(data, &[(0, data.len())]);
+        let mode = OutputMode::Reconstruction;
+        assert_eq!(
+            mlayer::rendered(&stream, mode).1,
+            grain::avm_output(&stream, mode)
+        );
+    }
+}
+
+#[test]
+fn ras_entry_preserves_keys_from_both_sides_of_a_hidden_open_key() {
+    // Hidden CLK (LT0, slot 3) and OLK (LT1, slot 4). The RAS predicts
+    // from slot 4 and SEF in the next unit still needs slot 3.
+    let data = include_bytes!("../data/avm-ras-import-mixed.obu");
+    let units = assemble(data, &[(0, data.len())]);
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].frames()[2].info().ref_long_term_id, [0, 1]);
+    let (shown, pixels) = mlayer::rendered(&units, OutputMode::Reconstruction);
+    assert_eq!(shown, [2, 0]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&pixels)),
+        "640281bac77bf368f96068d607001f2d6b7194c411476f3e27de39ee1fef7bf1"
+    );
+}
+
 fn ras_modes() -> [Vec<u8>; 2] {
     let mut unrestricted = RAS_START.to_vec();
     unrestricted[143] ^= 0x10; // restricted_prediction_switch

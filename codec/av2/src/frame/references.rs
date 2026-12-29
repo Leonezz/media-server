@@ -223,6 +223,21 @@ pub(crate) struct BridgeSource {
 }
 
 impl Av2ReferenceState {
+    fn long_term_layers(&self, seq: &Av2SequenceHeader, id: u8) -> impl Iterator<Item = u8> {
+        self.slots[..usize::from(seq.reference_slots())]
+            .iter()
+            .flatten()
+            .filter(move |p| p.long_term_id == Some(id))
+            .map(|p| p.header.mlayer_id())
+    }
+
+    pub(crate) fn has_long_term(&self, seq: &Av2SequenceHeader, h: Av2ObuHeader, id: u8) -> bool {
+        // §7.4.4. At random access the supplied picture must belong to
+        // the OLK layer or to one of its dependent layers.
+        self.long_term_layers(seq, id)
+            .any(|m| h.obu_type != Kind::OpenLoopKey || seq.layer_present(m, h.mlayer_id()))
+    }
+
     pub(crate) fn bind_parameters(
         &mut self,
         header: Av2ObuHeader,
@@ -463,6 +478,7 @@ impl Av2ReferenceState {
         if kind == Kind::OpenLoopKey {
             let m = usize::from(h.mlayer_id());
             let keep = self.open_refresh.get_or_insert_default();
+            keep.imported |= frame.after_long_term_prefix;
             keep.declared[m] = info.declared_long_term_ids();
             if seq.sequence_inter_config.long_term_frame_id_bits != 0 {
                 keep.surviving[m] = slot_mask(seq);
@@ -570,6 +586,16 @@ impl<'a> ReferenceView<'a> {
     ) -> Self {
         let mut state = previous.cloned().unwrap_or_default();
         state.prepare(seq, header, first, restricted);
+        if leading(header.obu_type) && state.open_refresh.is_some_and(|k| k.imported) {
+            // §7.4.4. The preloaded CLK did not start the sequence these
+            // discarded frames belonged to. Its empty slots carry no
+            // information about their original DPB. Only mask this view.
+            for (index, slot) in state.slots.iter().enumerate() {
+                if slot.is_none() {
+                    state.known &= !(1 << index);
+                }
+            }
+        }
         let allowed = if !first && !leading(header.obu_type) {
             state.open_refresh.map_or(u16::MAX, |keep| keep.refreshed)
         } else {
@@ -591,14 +617,10 @@ impl<'a> ReferenceView<'a> {
     /// random access. At a join those slots may be supplied externally.
     pub(super) fn may_have_long_term(&self, id: u8) -> bool {
         let mask = slot_mask(self.seq);
+        // In sequential decoding dependency and survival are checked at the
+        // first regular frame of a later TU, after any leading refreshes.
         self.state.known & mask != mask
-            || self
-                .state
-                .slots
-                .iter()
-                .take(usize::from(self.seq.reference_slots()))
-                .flatten()
-                .any(|p| p.long_term_id == Some(id))
+            || self.state.long_term_layers(self.seq, id).next().is_some()
     }
 
     fn first_slot(&self, i: usize, p: &ReferencePicture) -> bool {
@@ -711,7 +733,15 @@ impl<'a> ReferenceView<'a> {
         } else if kind == Kind::ClosedLoopKey {
             mask
         } else if kind == Kind::RasFrame {
-            if self.state.known & mask != mask && !info.ref_long_term_id.is_empty() {
+            // §7.4.5. A RAS can follow hidden OLKs at entry. Its
+            // retention set is determined once all listed keys are supplied;
+            // the other (possibly unknown) slots are refreshed.
+            if self.state.known & mask != mask
+                && info
+                    .ref_long_term_id
+                    .iter()
+                    .any(|&id| !self.state.has_long_term(self.seq, self.header, id))
+            {
                 return Ok(None);
             }
             self.state

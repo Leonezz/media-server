@@ -810,6 +810,12 @@ impl LayerDecoder {
             if let Some(expected) = chroma::raw_hashes(frame)? {
                 expected.verify(self.bridges.hashes(slot)?)?;
             }
+            // An explicit SEF also disambiguates a hidden entry key
+            // (§7.3.9.1). Let the backend finish its prefix and update
+            // its layer context; the presentation order owns the display.
+            let data = annex_b(unit, index, frame, Default::default())?;
+            let decoder = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
+            backend_picture(decoder, frame, Data::wrap(data), None)?;
             return Ok(None);
         }
         let motion = self

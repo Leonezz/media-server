@@ -293,6 +293,58 @@ fn reordered_vvenc_emits_delayed_b_pictures_only_at_observed_output_points() {
 }
 
 #[test]
+fn av2_imported_keys_survive_cold_seek_and_sef_replay() {
+    // The last SEF of each RAS example displays the initial hidden OLK.
+    // The two hidden tiles differ, with identical switching and P pictures.
+    let cases: &[(&[u8], usize, &str)] = &[
+        (
+            include_bytes!("../../../codec/av2/tests/data/avm-ras-inter-71.obu"),
+            3,
+            "254183cfd7f3da637b8e99a6e0da018c753264a8e079a1c22016b52cbcb023be",
+        ),
+        (
+            include_bytes!("../../../codec/av2/tests/data/avm-ras-inter-113.obu"),
+            3,
+            "a13deec310855bef1b717e0ea1f0da88bda37fff159e7659486dc92d28f01fdc",
+        ),
+        (
+            include_bytes!("../../../codec/av2/tests/data/avm-olk-import-long.obu"),
+            4,
+            "cc7a266a812a4f02c5df8008680d5e23d72f374ffd9a4efdef76b46f5437adb6",
+        ),
+        (
+            include_bytes!("../../../codec/av2/tests/data/avm-multi-hidden-sef.obu"),
+            2,
+            "c2f335e5878f512ffc534a4e1458e4a764d98e57c67048a7b5f95a6dca8baf1a",
+        ),
+    ];
+    for &(data, count, expected) in cases {
+        let s = open("import.obu", Bytes::from_static(data));
+        let graph = s.presentation();
+        assert_eq!(graph.displays().len(), count, "{expected}");
+        let first = graph.action(graph.pictures()[0].producer).unwrap().record;
+        let mut hot = playback().video();
+        let mut hash = Sha256::new();
+        for event in graph.displays() {
+            let trigger = graph.action(event.trigger).unwrap().record;
+            assert_eq!(s.nearest_restart_before(trigger), Some(first));
+            let view = VideoSelection::Display(event.id);
+            let actual = ready(hot.decode_selection(&s, trigger, view, || false));
+            let cold = ready(
+                playback()
+                    .video()
+                    .decode_selection(&s, trigger, view, || false),
+            );
+            assert_eq!(actual.planes.as_u8(), cold.planes.as_u8());
+            for plane in actual.planes.as_u8().unwrap() {
+                hash.update(plane);
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), expected);
+    }
+}
+
+#[test]
 fn av2_ras_entry_replays_without_turning_a_switch_into_a_closed_key() {
     use analyzer_inputs::{ByteSource, InputOptions, formats};
     let bare = &include_bytes!("../../../codec/av2/tests/data/avm-ras-start.obu")[115..];

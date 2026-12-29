@@ -101,6 +101,8 @@ impl ParameterLayers {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct OpenRefresh {
     refreshed: u16,
+    // A §7.3.9.1 prefix supplies keys, not pre-entry inter pictures.
+    imported: bool,
     // §7.4.4 tests each OLK independently. A slot overwritten after that
     // OLK can never represent the same reconstruction again, even if the
     // replacement is assigned the very same long-term identifier.
