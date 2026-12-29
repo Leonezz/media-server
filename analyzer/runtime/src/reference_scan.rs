@@ -817,20 +817,33 @@ mod tests {
     }
 
     #[test]
+    fn vvc_native_tiles_count_only_the_inter_picture_cells() {
+        let s = stream(
+            include_bytes!("../../../codec/vvc/tests/vvenc-tiles.vvc"),
+            analyzer_inputs::formats::VVC_ANNEX_B,
+        );
+        let graph = s.presentation();
+        let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+        let (idr, leading) = (producer(0), producer(1));
+        let scan = scan_references(analyzer_decode::playback(), &s, idr, None, || false);
+        assert_eq!(scan.frame(idr).unwrap().status, ScanStatus::NoReferences);
+        assert_eq!(scan.frame(leading).unwrap().status, ScanStatus::Verified);
+        let edge = scan.edge(leading, idr).unwrap();
+        let coverage = edge.coverage.unwrap();
+        assert_eq!((coverage.used_cells, coverage.total_cells), (7776, 8192));
+        assert_eq!(coverage.used, coverage.used_cells * 16);
+        assert!(scan.users(idr).contains(&leading));
+    }
+
+    #[test]
     fn vvc_unavailable_maps_do_not_prove_zero_usage() {
-        for (data, i) in [
-            (
-                include_bytes!("../../../codec/vvc/tests/vvenc-tiles.vvc").as_slice(),
-                0,
-            ),
-            (
-                include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc").as_slice(),
-                0,
-            ),
+        for data in [
+            include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc").as_slice(),
+            include_bytes!("../../../codec/vvc/tests/vtm-lt-gdr-cold.vvc").as_slice(),
         ] {
             let s = stream(data, analyzer_inputs::formats::VVC_ANNEX_B);
             let graph = s.presentation();
-            let id = graph.action(graph.pictures()[i].producer).unwrap().record;
+            let id = graph.action(graph.pictures()[0].producer).unwrap().record;
             let scan = scan_references(analyzer_decode::playback(), &s, id, None, || false);
             let row = scan.frame(id).unwrap();
             assert_eq!(row.status, ScanStatus::Unavailable);

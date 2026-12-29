@@ -1026,9 +1026,9 @@ and preserves a missing or unverifiable dependency at the requested depth.
   Suffix APS dependencies can move the replay point into an earlier access
   unit. A cold CRA skips associated RASL pictures. GDR recovery may require
   suppressed reconstructions. During this interval, missing short-term
-  reference pictures generated under H.266 §8.3.4 use neutral sample planes.
-  Generated long-term, inter-layer or resampled references, mixed NAL types
-  and missing active references prevent reconstruction. The decoder also
+  and long-term references in the same layer can use neutral sample planes
+  under H.266 §8.3.4. Generated inter-layer or resampled references, mixed
+  NAL types and unavailable active references prevent reconstruction. The decoder also
   checks reference geometry. The [resampling path](../codec/vvc/src/decode/rpr.rs)
   uses the post-merge motion field and the two scaling windows. For supported
   blocks it combines scaled prediction, explicit weights and residuals
@@ -1048,6 +1048,11 @@ and preserves a missing or unverifiable dependency at the requested depth.
   tile boundaries after reconstruction. [Multi-tile inter pictures](../codec/vvc/tests/decode/blocks/native_tiles.rs)
   keep references in picture coordinates. Disabling filtering across tiles
   still allows prediction across the corresponding reference boundaries.
+  [Long-term references](../codec/vvc/tests/decode/long_term.rs) retain
+  the signalled marking at each slice's list position. The DPB uses the
+  full POC after resolving the optional MSB cycle. Native tile decoding
+  reports coding units during reconstruction, including when filters
+  operate across tiles. Running out of capture space only stops recording.
   [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
   picture and inter-layer slots before a picture can become a reference.

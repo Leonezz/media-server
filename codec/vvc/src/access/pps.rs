@@ -66,10 +66,6 @@ pub struct VvcTileGrid {
     pub pps_num_slices_in_pic_minus1: Option<u32>,
     /// Explicit tile index deltas between slices.
     pub pps_tile_idx_delta_present_flag: Option<bool>,
-    /// Logical suffix at the inferred zero tile-index-delta flag
-    /// for a pair of explicit rectangular slices (§7.3.2.5).
-    #[wire(skip)]
-    pub(crate) tile_delta_suffix_bits: Option<std::num::NonZeroU32>,
     /// Width in tiles of an explicitly sized rectangular slice minus one.
     pub pps_slice_width_in_tiles_minus1: Vec<Option<u32>>,
     /// Height in tiles of an explicitly sized rectangular slice minus one.
@@ -421,11 +417,6 @@ impl VvcTileGrid {
         let delta = (count.unwrap_or(0) > 1)
             .then(|| b.bit(f.pps_tile_idx_delta_present_flag))
             .transpose()?;
-        let tile_delta_suffix_bits = if count == Some(1) {
-            std::num::NonZeroU32::new(b.remaining_rbsp_bits()?)
-        } else {
-            None
-        };
         let n = count.unwrap_or(0) as usize;
         let mut grid = Self {
             pps_log2_ctu_size_minus5: log2,
@@ -437,7 +428,6 @@ impl VvcTileGrid {
             pps_single_slice_per_subpic_flag: single,
             pps_num_slices_in_pic_minus1: count,
             pps_tile_idx_delta_present_flag: delta,
-            tile_delta_suffix_bits,
             pps_slice_width_in_tiles_minus1: vec![None; n],
             pps_slice_height_in_tiles_minus1: vec![None; n],
             pps_exp_slice_height_in_ctus_minus1: vec![Vec::new(); n],

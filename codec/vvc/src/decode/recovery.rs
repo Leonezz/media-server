@@ -267,7 +267,7 @@ impl Recovery {
         let native_tiles = plan.path == super::DecodePath::REQUIRED_WALKER
             && slices.len() == 1
             && config.picture().tile_count() > 1;
-        let local = if require_tiles || native_tiles || budget.is_some_and(|n| n > 0) {
+        let local = if require_tiles || native_tiles {
             region::local_views(au, &layout, &scan, &slices, plan, require_tiles)?
         } else {
             None
@@ -282,16 +282,13 @@ impl Recovery {
         // The same CABAC reader owns all accepted subsets, including
         // thumbnails and requests whose map cannot fit the budget.
         let rows = sampling.syntax_for(au);
-        // Native subblock verification needs CU traversal but preserves
-        // the signalled optical-flow tools for all other predictions.
-        let subblocks = sampling.native_subblocks(au);
         // A deblocking window still needs the per-CU chroma QPs,
         // including when a column binds its LMCS alignment points.
-        let sample_cus = !direct && (sampling.per_cu() || subblocks);
+        let sample_cus = !direct && sampling.per_cu();
         // §§8.5.2.11–12, 8.5.5.2. The plan checked each slice's slot.
         // Validate the shared ColPic field once, including the reference
         // POCs that each producing slice exported at its own positions.
-        if (sampling.checks_colpic(au) || subblocks)
+        if sampling.checks_colpic(au)
             && let Some(VvcReferenceSource::Picture { poc, .. }) =
                 batch.references.iter().find_map(|s| s.collocated)
         {
@@ -382,6 +379,16 @@ impl Recovery {
                 .map_err(backend)?;
             if syntax.is_none() {
                 walker.set_tile_scan(Arc::clone(&scan));
+            }
+            // All slices retain the same pictures and agree on their marking
+            // (§8.3.2). Snapshot the resolved POC even for LSB-only requests.
+            // A later picture may mark the same DPB entry differently.
+            for binding in batch.references[0].lists.iter().flatten() {
+                if binding.target.long_term()
+                    && let Some(poc) = binding.source.poc()
+                {
+                    walker.mark_long_term_reference(poc);
+                }
             }
             configure_picture(&mut walker, &sps, &pps, &ph, slice_aps(sh))?;
             if inter_layer.is_some() {
@@ -486,7 +493,7 @@ impl Recovery {
                     .continue_slice(sh, ph.ph_qp_delta, &sh.trailing_bits)
                     .map_err(backend)?;
             }
-            let placement = local.as_ref().map(|views| (i, views[step].rect));
+            let placement = local.as_ref().map(|views| views[step].rect);
             let row_layout = local
                 .as_ref()
                 .map(|views| views[step].layout)
@@ -527,7 +534,7 @@ impl Recovery {
                         layout,
                         tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,
                         alf,
-                        tiled_alf.as_mut().zip(placement.map(|(_, rect)| rect)),
+                        tiled_alf.as_mut().zip(placement),
                         qp_subdiv,
                     )?)),
                 };
@@ -543,7 +550,7 @@ impl Recovery {
                         .as_ref()
                         .filter(|_| sh.sh_lmcs_used_flag)
                         .zip(placement)
-                        .and_then(|(map, (_, rect))| map.column(rect)),
+                        .and_then(|(map, rect)| map.column(rect)),
                     syntax,
                     layout,
                 })
@@ -552,7 +559,7 @@ impl Recovery {
             };
             let mut sampler = if sample_cus {
                 Some(Sampler::new(
-                    (au, &au.slices()[i], subblocks.then_some(batch.poc)),
+                    (au, &au.slices()[i]),
                     &walker,
                     self.active_sources(inter_layer),
                     self.unavailable.as_deref(),
@@ -570,7 +577,7 @@ impl Recovery {
                 scratch.as_mut().unwrap_or(&mut frame),
                 (&batch.references[i], weights.as_ref(), batch.poc),
                 sampler.as_mut(),
-                placement,
+                (i, placement),
             )?;
             if let Some(data) = &mut tiles {
                 let last_row = row_layout.unwrap_or(layout).pic_height_in_ctbs_y - 1;
@@ -580,7 +587,7 @@ impl Recovery {
             }
             if let Some(work) = &mut scratch {
                 let rect = match placement {
-                    Some((_, rect)) => rect,
+                    Some(rect) => rect,
                     None => region::bounds(au, &layout, &scan, sh.pic_level_slice_idx)?,
                 };
                 // Even an identity pass would rebuild the full 4x4 motion
@@ -612,23 +619,6 @@ impl Recovery {
                     region::motion(rect, walker.motion_field_for_temporal(), &mut temporal)?;
                 }
             }
-        }
-        if !separate && let FilterPlan::Rebind([i, j]) = plan.filters {
-            // The CABAC and prediction stages have finished. Recover
-            // slots used by earlier slices without exposing them to
-            // any slice that signalled a shorter active list.
-            walker.set_ref_pic_list_l0(self.list(
-                &batch.references[i].lists[0],
-                inter_layer,
-                &surface,
-                &adjusted,
-            )?);
-            walker.set_ref_pic_list_l1(self.list(
-                &batch.references[j].lists[1],
-                inter_layer,
-                &surface,
-                &adjusted,
-            )?);
         }
         if !separate && !capture.deferred_deblocking() {
             walker

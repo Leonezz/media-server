@@ -465,7 +465,7 @@ fn joint_tree_transform_groups_fit_the_full_window_budget() {
 }
 
 #[test]
-fn columns_over_the_grid_limit_or_using_ibc_keep_the_native_path() {
+fn native_columns_capture_ibc_and_pictures_over_the_local_grid_limit() {
     // At 640x3040, CTU 128, two columns and their grids need 65,664
     // slots. The second sequence fits but uses a real IBC prediction
     // at (0, 32), with motion-dependent boundary strength.
@@ -489,12 +489,19 @@ fn columns_over_the_grid_limit_or_using_ibc_keep_the_native_path() {
         );
         let pictures = alongside(bytes, 4 * BUDGET);
         assert_eq!(native_sha256(&pictures[0]), hash);
-        assert_eq!(
-            pictures[0].block_map(),
-            Err(BlockMapError::Unsupported("tile or slice partitions"))
+        let map = pictures[0].block_map().unwrap();
+        crate::blocks::check_index(map);
+        assert_eq!(map.units().len(), if enabled { 1058 } else { 578 });
+        assert!(
+            map.units()
+                .iter()
+                .all(|cu| cu.slice_index == (cu.rect.x / map.ctu_size) as usize)
         );
+        if enabled {
+            assert_eq!(map.at(0, 32).unwrap().mode, codec_vvc::decode::Mode::Ibc);
+        }
     }
-    // Only the native final CABAC position remains available.
+    // Capture does not move the native dispatcher's final CABAC position.
     let extra = [&over[..5507], &[1], &over[5507..]].concat();
     check_bad_tail(
         over,

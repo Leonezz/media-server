@@ -41,8 +41,7 @@ pub(super) fn rbsp<'a, T>(
     Ok(Cow::Owned(header))
 }
 
-// Both fixes can apply to the same PPS. Positions and lengths are
-// measured in the source RBSP even after an earlier insertion.
+// Move a common deblocking override into the PPS for this picture.
 fn rewrite<'a, T>(
     au: &CodedPicture<'_, T>,
     nal: &'a VvcNalUnit,
@@ -50,14 +49,7 @@ fn rewrite<'a, T>(
 ) -> VvcCodecResult<Option<(Vec<u8>, &'a [u8])>> {
     let pps = au.config().picture();
     let ty = nal.header().nal_unit_type;
-    let delta = if ty == VvcNaluType::PpsNut {
-        pps.grid
-            .as_ref()
-            .and_then(|grid| grid.tile_delta_suffix_bits)
-    } else {
-        None
-    };
-    if pps.dbf_suffix_bits.is_none() && delta.is_none() {
+    if pps.dbf_suffix_bits.is_none() {
         return Ok(None);
     }
     let (suffix, data_bits, current) = match ty {
@@ -73,64 +65,49 @@ fn rewrite<'a, T>(
         }
         _ => return Ok(None),
     };
-    let dbf = suffix.zip(deblocking::replacement(au, current));
-    if dbf.is_none() && delta.is_none() {
+    let Some((suffix, values)) = suffix.zip(deblocking::replacement(au, current)) else {
         return Ok(None);
-    }
+    };
     let mut source = OwnedRbspBitReader::new(nal.payload().as_ref());
     let total = source.remaining_rbsp_bits()?;
     let head = total.checked_sub(data_bits).ok_or_else(inconsistent)?;
     let mut out = MsbBitWriter::new();
     source.with_rbsp_bytes((head / 8) as usize, |source| -> VvcCodecResult<()> {
-        // §7.3.2.5 signals pps_tile_idx_delta_present_flag only for
-        // more than two slices. The backend also reads it for two.
-        if let Some(delta) = delta {
-            copy(
-                source,
-                &mut out,
-                total.checked_sub(delta.get()).ok_or_else(inconsistent)?,
-            )?;
-            out.write_bit(false);
-        }
         // Move common offsets into this picture's injected PPS and
         // let each PH or SH inherit them, including chroma inference.
-        if let Some((suffix, values)) = dbf {
-            let disabled = pps.pps_deblocking_filter_disabled_flag == Some(true);
-            let info =
-                u32::from(ty == VvcNaluType::PpsNut && pps.pps_dbf_info_in_ph_flag.is_some());
-            let values = if pps.pps_chroma_tool_offsets_present_flag {
-                &values[..]
-            } else {
-                &values[..2]
-            };
-            let prefix = total
-                .checked_sub(suffix.get() + 1 + info)
-                .and_then(|n| n.checked_sub(source.logical_bits_read()))
-                .ok_or_else(inconsistent)?;
-            copy(source, &mut out, prefix)?;
-            if source.read_bit()? != (ty != VvcNaluType::PpsNut || disabled) {
-                return Err(inconsistent());
+        let disabled = pps.pps_deblocking_filter_disabled_flag == Some(true);
+        let info = u32::from(ty == VvcNaluType::PpsNut && pps.pps_dbf_info_in_ph_flag.is_some());
+        let values = if pps.pps_chroma_tool_offsets_present_flag {
+            &values[..]
+        } else {
+            &values[..2]
+        };
+        let prefix = total
+            .checked_sub(suffix.get() + 1 + info)
+            .ok_or_else(inconsistent)?;
+        copy(source, &mut out, prefix)?;
+        if source.read_bit()? != (ty != VvcNaluType::PpsNut || disabled) {
+            return Err(inconsistent());
+        }
+        out.write_bit(false);
+        if ty == VvcNaluType::PpsNut {
+            copy(source, &mut out, info)?;
+            if !disabled {
+                skip_offsets(
+                    source,
+                    &[
+                        pps.pps_luma_beta_offset_div2.unwrap_or(0),
+                        pps.pps_luma_tc_offset_div2.unwrap_or(0),
+                    ],
+                )?;
             }
-            out.write_bit(false);
-            if ty == VvcNaluType::PpsNut {
-                copy(source, &mut out, info)?;
-                if !disabled {
-                    skip_offsets(
-                        source,
-                        &[
-                            pps.pps_luma_beta_offset_div2.unwrap_or(0),
-                            pps.pps_luma_tc_offset_div2.unwrap_or(0),
-                        ],
-                    )?;
-                }
-                for &value in values {
-                    out.write_se(value.into())?;
-                }
-            } else {
-                // Only an enabled PPS carries an explicit PH disabled bit.
-                source.skip_bits(u32::from(!disabled))?;
-                skip_offsets(source, values)?;
+            for &value in values {
+                out.write_se(value.into())?;
             }
+        } else {
+            // Only an enabled PPS carries an explicit PH disabled bit.
+            source.skip_bits(u32::from(!disabled))?;
+            skip_offsets(source, values)?;
         }
         let tail = source.rbsp_data_bits()?.ok_or_else(inconsistent)?;
         copy(source, &mut out, tail)?;

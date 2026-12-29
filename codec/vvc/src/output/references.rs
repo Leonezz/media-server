@@ -28,11 +28,11 @@ pub enum VvcReferenceTarget {
 }
 
 impl VvcReferenceTarget {
-    pub(super) fn long_term(self) -> bool {
+    pub(crate) fn long_term(self) -> bool {
         matches!(self, Self::LongTerm(_) | Self::LongTermLsb(_))
     }
 
-    pub(super) fn matches(self, poc: i32, modulus: i32) -> bool {
+    pub(crate) fn matches(self, poc: i32, modulus: i32) -> bool {
         match self {
             Self::ShortTerm(p) | Self::LongTerm(p) => p == poc,
             Self::LongTermLsb(lsb) => i32::from(lsb) == poc.rem_euclid(modulus),

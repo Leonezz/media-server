@@ -499,6 +499,9 @@ impl VvcConfig {
     pub fn sequence(&self) -> &VvcSequenceHeader {
         &self.0.sequence
     }
+    pub(crate) fn poc_modulus(&self) -> i32 {
+        super::picture::OrderSyntax::new(self.sequence()).modulus()
+    }
     pub(super) fn operating_points(&self) -> &OperatingPoints {
         &self.0.points
     }

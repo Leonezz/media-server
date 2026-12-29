@@ -100,44 +100,47 @@ fn intra_tiles(
     Ok(())
 }
 
-/// The backend's native tile, ALF and global dual-tree dispatchers are private.
-/// Never skip syntax or decode a slice a second time to recover it.
+/// Validate the custom CTU reader only when it owns the syntax. Native
+/// observers run inside the walker's own tile, ALF and dual-tree paths.
 fn check_traversal<T>(
     walker: &CtuWalker<'_, '_>,
     au: &CodedPicture<'_, T>,
     local: bool,
     rows: RowSyntax,
+    native: bool,
 ) -> Result<()> {
     let config = au.config();
     walker_sequence(config).map_err(BlockMapError::Unsupported)?;
     let layout = walker.layout();
     let sh = walker.slice_header();
-    if !local && (au.slices().len() != 1 || config.picture().tile_count() != 1) {
-        return Err(BlockMapError::Unsupported("tile or slice partitions"));
-    }
-    if sh.sh_alf_enabled_flag && !rows.reads_alf() {
-        return Err(BlockMapError::Unsupported("ALF CTU syntax"));
-    }
-    if !local {
-        check_rows(
-            au,
-            sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag,
-            rows,
-        )
-        .map_err(|err| match err {
-            DecodeError::Limit => BlockMapError::BudgetExceeded,
-            DecodeError::Unsupported(reason) => BlockMapError::Unsupported(reason),
-            _ => BlockMapError::Inconsistent,
-        })?;
-    }
-    if sh.sh_slice_type == SliceType::I
-        && rows != RowSyntax::Subsets
-        && walker
-            .sps()
-            .partition_constraints
-            .qtbtt_dual_tree_intra_flag
-    {
-        return Err(BlockMapError::Unsupported("global dual-tree intra coding"));
+    if !native {
+        if !local && (au.slices().len() != 1 || config.picture().tile_count() != 1) {
+            return Err(BlockMapError::Unsupported("tile or slice partitions"));
+        }
+        if sh.sh_alf_enabled_flag && !rows.reads_alf() {
+            return Err(BlockMapError::Unsupported("ALF CTU syntax"));
+        }
+        if !local {
+            check_rows(
+                au,
+                sh.sh_sao_luma_used_flag || sh.sh_sao_chroma_used_flag,
+                rows,
+            )
+            .map_err(|err| match err {
+                DecodeError::Limit => BlockMapError::BudgetExceeded,
+                DecodeError::Unsupported(reason) => BlockMapError::Unsupported(reason),
+                _ => BlockMapError::Inconsistent,
+            })?;
+        }
+        if sh.sh_slice_type == SliceType::I
+            && rows != RowSyntax::Subsets
+            && walker
+                .sps()
+                .partition_constraints
+                .qtbtt_dual_tree_intra_flag
+        {
+            return Err(BlockMapError::Unsupported("global dual-tree intra coding"));
+        }
     }
 
     let sps = &config.sequence().prefix;
@@ -184,7 +187,8 @@ impl Capture {
         resampling: bool,
     ) -> std::result::Result<Self, DecodeError> {
         let local = filters.is_some();
-        let traversal = check_traversal(walker, au, local, rows);
+        let native = !local && !resampling && rows == RowSyntax::Walker;
+        let traversal = check_traversal(walker, au, local, rows, native);
         if (resampling || rows == RowSyntax::Subsets) && traversal.is_err() {
             return Err(DecodeError::InconsistentPicture);
         }
@@ -251,10 +255,6 @@ impl Capture {
         })
     }
 
-    fn walks_cus(&self, resampling: bool) -> bool {
-        self.large_intra || self.map.is_ok() || resampling
-    }
-
     pub(in crate::decode) fn decode_slice<'a, R: Copy>(
         &mut self,
         walker: &mut CtuWalker<'a, 'a>,
@@ -262,10 +262,61 @@ impl Capture {
         frame: &mut PictureBuffer,
         (references, weights, poc): (&VvcSliceReferences<R>, Option<&ExplicitWpTables>, i32),
         mut sampler: Option<&mut Sampler<'_>>,
-        placement: Option<(usize, Rect)>,
+        (slice_index, placement): (usize, Option<Rect>),
     ) -> std::result::Result<u64, DecodeError> {
-        if placement.is_none() && rows.is_none() && !self.walks_cus(sampler.is_some()) {
-            walker.decode_picture_into(frame).map_err(backend)?;
+        let observing = self.map.is_ok();
+        let mut observe = |walker: &CtuWalker<'_, '_>,
+                           cu: &CtuCu,
+                           info: &LeafCuInfo,
+                           residual: &LeafCuResidual| {
+            if info.tree == TreeType::DualTreeChroma {
+                return;
+            }
+            if let Ok(builder) = &mut self.map {
+                let recorded = leaf(walker, cu, info, references).and_then(|mut unit| {
+                    unit.slice_index = slice_index;
+                    let layout = walker.layout();
+                    let size = layout.ctb_size_y;
+                    if placement.is_none()
+                        && unit.ctu_address
+                            != (unit.rect.y / size) * layout.pic_width_in_ctbs_y
+                                + unit.rect.x / size
+                    {
+                        return Err(BlockMapError::Inconsistent);
+                    }
+                    if builder.uni_format.is_some()
+                        && !info.cu_sbt_flag
+                        && (unit.skip || uncoded_amvp(info, residual))
+                    {
+                        unit.uni_planes = builder.eligible_planes(
+                            &unit,
+                            references,
+                            weights,
+                            info.tree == TreeType::SingleTree,
+                            walker.motion_field(),
+                            super::uni::Refinements {
+                                poc,
+                                dmvr: self.dmvr && !info.inter.merge_data.mmvd_merge_flag,
+                                bdof: self.bdof,
+                                sym_mvd: !unit.merge && info.inter.non_merge.sym_mvd_flag,
+                            },
+                        )?;
+                    }
+                    builder.record(unit, walker.motion_field(), references)
+                });
+                if let Err(error) = recorded {
+                    self.map = Err(error);
+                }
+            }
+        };
+        if placement.is_none() && rows.is_none() && sampler.is_none() && !self.large_intra {
+            if observing {
+                walker
+                    .decode_picture_into_observed(frame, observe)
+                    .map_err(backend)?;
+            } else {
+                walker.decode_picture_into(frame).map_err(backend)?;
+            }
             walker.finish_slice().map_err(backend)?;
             return Ok(walker.arith_bits_consumed());
         }
@@ -279,7 +330,7 @@ impl Capture {
         let layout = rows.as_ref().map_or(*walker.layout(), |r| r.layout);
         let prediction_start = rows.as_ref().map(|_| walker.arith_bits_consumed());
         let first_ctu = rows.as_ref().map_or(0, |r| r.first_ctu);
-        let (x, y) = placement.map_or((0, 0), |(_, rect)| (rect.x, rect.y));
+        let (x, y) = placement.map_or((0, 0), |rect| (rect.x, rect.y));
         for ctu in CtuIter::raster(&layout) {
             // The prediction walker owns the full picture. Check the tile's
             // syntax coordinates against its actual position in slice order.
@@ -301,7 +352,7 @@ impl Capture {
                 return Err(DecodeError::InconsistentPicture);
             }
             for ((cu, info), residual) in cus.iter_mut().zip(&mut infos).zip(&residuals) {
-                if let Some((_, rect)) = placement {
+                if let Some(rect) = placement {
                     if cu.ctu_addr_rs != ctu.ctu_addr_rs
                         || (cu.cu.x, cu.cu.y) != (info.x0, info.y0)
                         || (cu.cu.w, cu.cu.h) != (info.cb_width, info.cb_height)
@@ -319,7 +370,7 @@ impl Capture {
                     info.y0 = cu.cu.y;
                 }
                 if let Some(edges) = &mut self.edges {
-                    let (_, tile) = placement.ok_or(DecodeError::InconsistentPicture)?;
+                    let tile = placement.ok_or(DecodeError::InconsistentPicture)?;
                     let sampler = sampler.as_deref().ok_or(DecodeError::InconsistentPicture)?;
                     edges.check_leaf(tile, info, residual, walker, sampler)?;
                 }
@@ -378,39 +429,7 @@ impl Capture {
                         expected,
                     )?;
                 }
-                if info.tree != TreeType::DualTreeChroma
-                    && let Ok(builder) = &mut self.map
-                {
-                    let recorded = leaf(walker, cu, info, references).and_then(|mut unit| {
-                        if let Some((index, _)) = placement {
-                            unit.slice_index = index;
-                        } else if unit.ctu_address != ctu.ctu_addr_rs {
-                            return Err(BlockMapError::Inconsistent);
-                        }
-                        if builder.uni_format.is_some()
-                            && !info.cu_sbt_flag
-                            && (unit.skip || uncoded_amvp(info, residual))
-                        {
-                            unit.uni_planes = builder.eligible_planes(
-                                &unit,
-                                references,
-                                weights,
-                                info.tree == TreeType::SingleTree,
-                                walker.motion_field(),
-                                super::uni::Refinements {
-                                    poc,
-                                    dmvr: self.dmvr && !info.inter.merge_data.mmvd_merge_flag,
-                                    bdof: self.bdof,
-                                    sym_mvd: !unit.merge && info.inter.non_merge.sym_mvd_flag,
-                                },
-                            )?;
-                        }
-                        builder.record(unit, walker.motion_field(), references)
-                    });
-                    if let Err(error) = recorded {
-                        self.map = Err(error);
-                    }
-                }
+                observe(walker, cu, info, residual);
             }
             if prediction_start.is_some_and(|bits| walker.arith_bits_consumed() != bits) {
                 return Err(DecodeError::InconsistentPicture);
@@ -427,7 +446,7 @@ impl Capture {
         walker: &mut CtuWalker<'a, 'a>,
         rows: Option<&mut Rows<'a, '_>>,
         references: &VvcSliceReferences<R>,
-        placement: Option<(usize, Rect)>,
+        placement: Option<Rect>,
     ) -> std::result::Result<u64, DecodeError> {
         let Some(rows) = rows else {
             walker.finish_slice().map_err(backend)?;
@@ -439,10 +458,10 @@ impl Capture {
         // terminating bin of one. Only the syntax walker consumes it.
         let (consumed, source) = rows.finish(walker)?;
         if let Some(edges) = &mut self.edges {
-            let (_, tile) = placement.ok_or(DecodeError::InconsistentPicture)?;
+            let tile = placement.ok_or(DecodeError::InconsistentPicture)?;
             edges.finish_tile(tile, walker.motion_field(), references)?;
         }
-        if let Some((_, rect)) = placement
+        if let Some(rect) = placement
             && (walker.slice_header().sh_sao_luma_used_flag
                 || walker.slice_header().sh_sao_chroma_used_flag)
         {

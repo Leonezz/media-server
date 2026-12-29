@@ -2,8 +2,7 @@
 //! preserve its reference POCs for long-term inter-layer marking.
 use super::{
     DecodeError, Projection, Result, Sampler, VvcReferenceSource, VvcReferenceTarget,
-    VvcSliceReferences, mmvd,
-    subblock::{self, Scope},
+    VvcSliceReferences, mmvd, subblock,
 };
 use oxideav_h266::{
     amvp::{
@@ -41,23 +40,15 @@ impl Sampler<'_> {
             return Ok(None);
         }
         let merge = &info.inter.merge_data;
-        let (poc, scope) = if let Some(poc) = self.subblock_poc {
-            if !merge.merge_subblock_flag {
-                return Ok(None);
-            }
-            (poc, Scope::Independent)
-        } else if let Some(poc) = crate::decode::layered::active_ilrp_poc(refs) {
-            // The signalled ColPic may itself be the ILRP. A zero
-            // temporal distance does not suppress a long-term pair.
-            (poc, Scope::Mixed)
-        } else {
+        // The signalled ColPic may itself be the ILRP. A zero
+        // temporal distance does not suppress a long-term pair.
+        let Some(poc) = crate::decode::layered::active_ilrp_poc(refs) else {
             return Ok(None);
         };
         if info.tree != TreeType::SingleTree || merge.ciip_flag {
-            return Err(DecodeError::Unsupported(match scope {
-                Scope::Independent => "independent SbTMVP mode",
-                Scope::Mixed => "mixed inter-layer temporal MVP mode",
-            }));
+            return Err(DecodeError::Unsupported(
+                "mixed inter-layer temporal MVP mode",
+            ));
         }
         let binding = refs.lists[list]
             .get(index)
@@ -71,10 +62,7 @@ impl Sampler<'_> {
             return Err(DecodeError::MissingReference);
         }
         let t = Temporal::new(walker, info, refs, poc, list, &col.picture);
-        let inter_layer_col = matches!(
-            (scope, binding.target),
-            (Scope::Mixed, VvcReferenceTarget::InterLayer { .. })
-        );
+        let inter_layer_col = matches!(binding.target, VvcReferenceTarget::InterLayer { .. });
         if info.inter.non_merge.inter_affine_flag {
             if !inter_layer_col {
                 return Err(DecodeError::Unsupported(
@@ -103,16 +91,13 @@ impl Sampler<'_> {
                 || (merge.merge_subblock_idx != 0 && !tools.affine_enabled_flag)
                 || !(local || inter_layer_col)
             {
-                return Err(DecodeError::Unsupported(match scope {
-                    Scope::Independent => "independent SbTMVP candidate",
-                    Scope::Mixed if inter_layer_col => {
-                        "non-SbCol candidate with inter-layer ColPic"
-                    }
-                    Scope::Mixed => "mixed inter-layer subblock merge",
+                return Err(DecodeError::Unsupported(if inter_layer_col {
+                    "non-SbCol candidate with inter-layer ColPic"
+                } else {
+                    "mixed inter-layer subblock merge"
                 }));
             }
-            return subblock::prepare(walker, refs, info, t.input, scope, &self.projected_sbcol)
-                .map(Some);
+            return subblock::prepare(walker, refs, info, t.input, &self.projected_sbcol).map(Some);
         }
         let projected = if info.inter.general_merge_flag {
             t.merge(walker, info, self.mmvd_fullpel)
@@ -150,6 +135,7 @@ impl<'a, R: Copy> Temporal<'a, R> {
                 ctb_log2_size_y: layout.ctb_log2_size_y,
                 current_poc: poc,
                 current_ref_poc: poc,
+                current_ref_long_term: false,
                 col_pic,
                 // Both paths validate the per-cell POC export up front.
                 // No inter cell can use this backend fallback argument.
@@ -448,6 +434,7 @@ fn long_term_selection_checks_the_selected_list_before_trying_the_centre() {
         ctb_log2_size_y: 5,
         current_poc: 8,
         current_ref_poc: 8,
+        current_ref_long_term: false,
         col_pic: &col,
         col_ref_poc: 8,
         x: 0,

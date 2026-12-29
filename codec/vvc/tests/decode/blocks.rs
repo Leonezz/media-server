@@ -68,6 +68,26 @@ fn compare_stats(pictures: &[Picture], expected: &str) {
     assert_eq!(trace_digest(pictures, false), expected);
 }
 
+pub(super) fn check_index(map: &BlockMap) {
+    let mut area = 0;
+    for cu in map.units() {
+        let r = cu.rect;
+        assert_eq!(
+            cu.ctu_address,
+            (r.y / map.ctu_size) * map.coded_width.div_ceil(map.ctu_size) + r.x / map.ctu_size
+        );
+        area += r.width * r.height;
+        for y in r.y..r.y + r.height {
+            for x in r.x..r.x + r.width {
+                assert!(std::ptr::eq(map.at(x, y).unwrap(), cu));
+            }
+        }
+    }
+    assert_eq!(area, map.coded_width * map.coded_height);
+    assert!(map.at(map.coded_width, 0).is_none());
+    assert!(map.at(0, map.coded_height).is_none());
+}
+
 // For partitioned pictures include IndependentSliceIdx, the raster CTU
 // address and SliceQpY immediately after POC. Subblock (0xfe) and
 // geometric (0xfd) prediction have no single pair of reference slots.
@@ -76,21 +96,11 @@ pub(super) fn trace_digest(pictures: &[Picture], partitioned: bool) -> String {
     for pic in pictures {
         let map = pic.block_map().unwrap();
         assert!(map.retained_bytes() <= BUDGET);
-        let mut area = 0;
+        check_index(map);
         for cu in map.units() {
             let r = cu.rect;
             if !partitioned {
                 assert_eq!(cu.slice_index, 0);
-            }
-            assert_eq!(
-                cu.ctu_address,
-                (r.y / map.ctu_size) * map.coded_width.div_ceil(map.ctu_size) + r.x / map.ctu_size
-            );
-            area += r.width * r.height;
-            for y in r.y..r.y + r.height {
-                for x in r.x..r.x + r.width {
-                    assert!(std::ptr::eq(map.at(x, y).unwrap(), cu));
-                }
             }
             hash.update([pic.poc() as u8]);
             if partitioned {
@@ -149,9 +159,6 @@ pub(super) fn trace_digest(pictures: &[Picture], partitioned: bool) -> String {
                 }
             }
         }
-        assert_eq!(area, map.coded_width * map.coded_height);
-        assert!(map.at(map.coded_width, 0).is_none());
-        assert!(map.at(0, map.coded_height).is_none());
     }
     format!("{:x}", hash.finalize())
 }
@@ -3031,7 +3038,7 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
 }
 
 #[test]
-fn tiled_intra_with_ibc_or_bdpcm_stays_on_native_dispatch() {
+fn native_tiled_intra_captures_ibc_and_bdpcm_coding_units() {
     // VTM 24.0, 176x80 CTU64 and 104x88 CTU32. Each SPS enables
     // one of the two tools excluded from separate intra traversal.
     for (bytes, ibc, digest) in [
@@ -3052,10 +3059,10 @@ fn tiled_intra_with_ibc_or_bdpcm_stays_on_native_dispatch() {
         assert_eq!(seq.sps_bdpcm_enabled_flag, Some(!ibc));
         let picture = &alongside(bytes, BUDGET)[0];
         assert_eq!(native_sha256(picture), digest);
-        assert_eq!(
-            picture.block_map(),
-            Err(BlockMapError::Unsupported("tile or slice partitions"))
-        );
+        let map = picture.block_map().unwrap();
+        check_index(map);
+        assert_eq!(map.units().len(), if ibc { 27 } else { 45 });
+        assert!(map.units().iter().all(|cu| cu.slice_index == 0));
     }
 }
 

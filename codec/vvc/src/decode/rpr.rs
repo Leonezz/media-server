@@ -75,7 +75,6 @@ pub(super) struct Sampler<'a> {
     collocated: [bool; 2],
     mmvd_fullpel: bool,
     col_slot: Option<(usize, usize)>,
-    subblock_poc: Option<i32>,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
     projected_sbcol: subblock::ProjectedSbCol,
@@ -83,7 +82,7 @@ pub(super) struct Sampler<'a> {
 
 impl<'a> Sampler<'a> {
     pub(super) fn new<S>(
-        (au, slice, subblock_poc): (&CodedPicture<'_, S>, &VvcSliceHeader, Option<i32>),
+        (au, slice): (&CodedPicture<'_, S>, &VvcSliceHeader),
         walker: &CtuWalker<'_, '_>,
         pictures: PredictionSources<'a>,
         unavailable: Option<&'a PictureBuffer>,
@@ -120,7 +119,6 @@ impl<'a> Sampler<'a> {
             ],
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
             col_slot: slice.collocated_reference(au.picture_header()),
-            subblock_poc,
             chroma_qps,
             lmcs,
             projected_sbcol: subblock::ProjectedSbCol::default(),
@@ -221,11 +219,6 @@ impl<'a> Sampler<'a> {
             return Err(DecodeError::InconsistentPicture);
         }
         let inter = &info.inter;
-        // With native independent references only the selected SbTMVP
-        // grid needs verification. Other CUs use the original dispatch.
-        if self.subblock_poc.is_some() && !inter.merge_data.merge_subblock_flag {
-            return Ok(());
-        }
         let expected = match expected {
             Some(Expected::Geometric(geometry)) => return geometry.verify(walker, info),
             Some(Expected::Affine(affine)) => return affine.verify(walker, rect),

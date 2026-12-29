@@ -114,9 +114,6 @@ fn same_picture_tools(a: &VvcSliceHeader, b: &VvcSliceHeader, local_aps: bool) -
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FilterPlan {
     Picture,
-    // Slice carrying the longest compatible active prefix of each
-    // list. The picture-wide filter and temporal export need both.
-    Rebind([usize; 2]),
     Separate,
     // Full-height independent columns without a DBF window. The
     // inverse map can precede picture-wide SAO and ALF passes.
@@ -504,7 +501,7 @@ fn supports_strips<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) ->
                     entry.source,
                     crate::output::VvcReferenceSource::Picture { .. }
                 ) || entry.scale.is_none_or(|s| s.constraints_active)
-                    || super::short_term_poc(batch.poc, entry).is_err()
+                    || super::same_layer_poc(au.config(), batch.poc, entry).is_err()
             }) {
                 return false;
             }
@@ -557,38 +554,10 @@ pub(super) fn plan<S, T>(
     {
         return Ok(FilterPlan::Separate);
     }
-    // A shared walker resolves deblocking and exported collocated
-    // POCs against the last slice's active lists. If the active counts
-    // differ, a common prefix can be extended *after* reconstruction.
-    // A conflicting target at a shared index needs independent walkers.
-    let last = batch.references.len() - 1;
-    let mut owner = [last; 2];
-    for i in 0..last {
-        for (list, index) in owner.iter_mut().enumerate() {
-            let a = &batch.references[*index].lists[list];
-            let b = &batch.references[i].lists[list];
-            let na = a.partition_point(|r| r.active);
-            let nb = b.partition_point(|r| r.active);
-            if a[..na]
-                .iter()
-                .zip(&b[..nb])
-                .any(|(x, y)| x.target != y.target)
-            {
-                reason.get_or_insert("per-slice reference lists");
-            }
-            if nb > na {
-                *index = i;
-            }
-        }
-    }
+    // The walker resolves each CTU's motion against its producing slice
+    // for both boundary strength and collocated motion export.
     let Some(reason) = reason else {
-        return if owner == [last; 2] {
-            Ok(FilterPlan::Picture)
-        } else if walker {
-            Ok(FilterPlan::Rebind(owner))
-        } else {
-            Err(DecodeError::Unsupported("per-slice reference lists"))
-        };
+        return Ok(FilterPlan::Picture);
     };
     if !walker
         || super::walker_sequence(au.config()).is_err()

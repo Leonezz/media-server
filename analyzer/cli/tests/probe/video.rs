@@ -1476,21 +1476,26 @@ fn vvc_leaf_units_are_paged_and_spatial_motion_precedes_dmvr() {
     assert!(wpp["data"]["coding_unit"].is_object());
     assert!(wpp["data"]["frame"]["block_error"].is_null());
 
-    // Cross-tile filters retain the native dispatcher. Samples
-    // remain available even when no coding-unit map was collected.
-    let fallback = report(&[
+    // Cross-tile filtering uses native reconstruction. IBC copies from
+    // the current picture and must not invent an inter-picture reference.
+    let tiled = report(&[
         "video",
         "pixel",
         "../../codec/vvc/tests/vvenc-tiles.vvc",
         "--picture",
         "0",
         "--xy",
-        "0,0",
+        "0,32",
+        "--require-complete",
     ]);
-    let reason = &fallback["data"]["frame"]["block_error"];
-    assert_eq!(reason["stage"], "vvc.coding_units");
-    assert_eq!(reason["reason"], "vvc.blocks.unsupported");
-    assert!(fallback["data"].get("coding_unit").is_none());
+    let data = &tiled["data"];
+    assert!(data["frame"].get("block_error").is_none());
+    assert_eq!(data["samples"]["y"], 621);
+    let unit = &data["coding_unit"];
+    assert_eq!(unit["rect"], json!({"x":0,"y":32,"width":16,"height":16}));
+    assert_eq!(unit["mode"], "IBC");
+    assert_eq!(unit["motion"], "not_inter");
+    assert!(unit["l0"].is_null() && unit["l1"].is_null());
 
     let all = report(&[
         "video",
@@ -1743,8 +1748,23 @@ fn vvc_used_references_follow_the_display_producer_and_visible_crop() {
         .collect::<Vec<_>>();
     counts.sort_unstable();
     assert_eq!(counts, [1920, 2816]);
+    let native = report(&[
+        "video",
+        "refs",
+        "../../codec/vvc/tests/vvenc-tiles.vvc",
+        "--picture",
+        "1",
+        "--mode",
+        "used",
+        "--require-complete",
+    ]);
+    let rows = native["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["reference"], 4);
+    assert_eq!(rows[0]["coverage"]["used"], 124416);
+    assert_eq!(rows[0]["coverage"]["total"], 512 * 256);
+
     for (file, picture) in [
-        ("../../codec/vvc/tests/vvenc-tiles.vvc", "0"),
         ("../../codec/vvc/tests/vtm-gdr-p.vvc", "0"),
         ("../../codec/vvc/tests/vtm-row-geo-b.vvc", "1"),
     ] {

@@ -40,7 +40,7 @@ pub use hash::{HashCheck, HashError, HashMethod};
 
 use crate::{
     VvcAccessUnit, VvcChromaFormat, VvcCodecError, VvcConfig, VvcNaluType, VvcRandomAccess,
-    access::{CodedPicture, MAX_DPB_PICTURES},
+    access::{CodedPicture, MAX_DPB_PICTURES, VvcPictureHeader, VvcSliceHeader},
     output::{
         VvcOutputBatch, VvcPictureOutput, VvcReferenceBinding, VvcReferenceSource,
         VvcReferenceTarget,
@@ -235,18 +235,6 @@ impl RowSyntax {
 }
 
 impl Sampling {
-    // Only unscaled pictures use the native subblock dispatch. An RPR
-    // operation keeps its own restrictions and interpolation strategy.
-    fn native_subblocks<S>(&self, au: &CodedPicture<'_, S>) -> bool {
-        matches!(self, Self::Uniform(shifts) if shifts.is_empty())
-            && parallel_sbtmvp(au.config())
-            && au.picture_header().ph_temporal_mvp_enabled_flag == Some(true)
-            && au
-                .slices()
-                .iter()
-                .any(|s| s.slice_type() == crate::access::VvcSliceType::B)
-    }
-
     fn syntax_for<S>(&self, au: &CodedPicture<'_, S>) -> RowSyntax {
         match self {
             Self::Uniform(shifts) if shifts.is_empty() && native_filter_rows(au) => {
@@ -257,7 +245,7 @@ impl Sampling {
     }
 
     fn checks_colpic<S>(&self, au: &CodedPicture<'_, S>) -> bool {
-        (self.resamples() && au.slices().len() > 1)
+        (au.config().is_independent_layer() && au.slices().len() > 1)
             || self.syntax_for(au) == RowSyntax::Subsets
                 && au
                     .config()
@@ -316,30 +304,13 @@ impl DecodeSupport {
 /// for block evidence or a reference under a different scaling window.
 fn walker_sequence(config: &VvcConfig) -> Result<(), &'static str> {
     let seq = config.sequence();
-    if seq.sps_long_term_ref_pics_flag {
-        Err("long-term reference marking")
-    } else if config.is_independent_layer()
-        && seq.sps_inter_layer_prediction_enabled_flag == Some(true)
-    {
+    if config.is_independent_layer() && seq.sps_inter_layer_prediction_enabled_flag == Some(true) {
         Err("inter-layer prediction")
     } else if seq.subpictures.is_some() {
         Err("subpicture boundaries")
     } else {
         Ok(())
     }
-}
-
-// §8.5.5.2. The walker can take a temporal displacement from A1 even
-// when it is in the same parallel merge region as the current CU.
-// Keep the motion-field owner across the CLVS, with or without CU maps.
-fn parallel_sbtmvp(config: &VvcConfig) -> bool {
-    let seq = config.sequence();
-    config.is_independent_layer()
-        && seq.sps_sbtmvp_enabled_flag == Some(true)
-        && !seq.sps_affine_enabled_flag
-        // A1 is on the bottom row of a CU at least eight samples
-        // high. A 4×4 region can never contain it and the CU origin.
-        && seq.sps_log2_parallel_merge_level_minus2 != 0
 }
 
 fn chroma_bdpcm(config: &VvcConfig) -> bool {
@@ -613,6 +584,7 @@ impl DecodePath {
             // StreamDecoder cannot change the reference window. Only
             // opt into the walker for a sequence it can safely retain.
             let leaves = rpr
+                || au.config().sequence().sps_long_term_ref_pics_flag
                 || tiles.is_some()
                 || intra_row_sequence(au.config())
                 // §7.4.3.5 permits a later PPS to split either an
@@ -620,7 +592,6 @@ impl DecodePath {
                 // Keep the CABAC owner even for the initial single subset.
                 || (au.config().picture().tile_count() == 1
                     && (native_row_tools(au.config()) || large_intra_tree(au.config())))
-                || parallel_sbtmvp(au.config())
                 || au.slices().len() > 1
                 || chroma_bdpcm(au.config())
                 || au.config().sequence().sps_explicit_mts_inter_enabled_flag == Some(true);
@@ -693,20 +664,6 @@ impl DecodePath {
                 slice_regions && sampling.resamples(),
             )?;
         }
-        let subblocks = !batch.skipped_rasl && sampling.native_subblocks(au);
-        if subblocks {
-            let reason = "parallel SbTMVP traversal";
-            let seq = au.config().sequence();
-            if path == Self::Stream
-                || au.config().picture().tile_count() != 1
-                || au.config().picture().pps_ref_wraparound_enabled_flag
-                || seq.sps_ibc_enabled_flag
-                || seq.sps_act_enabled_flag == Some(true)
-            {
-                return Err(DecodeError::Unsupported(reason));
-            }
-            check_inter_traversal(au, reason, sampling.syntax_for(au))?;
-        }
         if !matches!(&sampling, Sampling::Uniform(shifts) if shifts.is_empty()) {
             // The walker's wraparound and optical-flow gates apply to
             // all active references. Never suppress a native entry's tools.
@@ -736,7 +693,8 @@ impl DecodePath {
         } else if filters.separate() {
             check_buffers(au.config(), &[], filters)?;
         }
-        if !batch.skipped_rasl && (sampling.checks_colpic(au) || subblocks) {
+        if !batch.skipped_rasl && (au.config().is_independent_layer() || sampling.checks_colpic(au))
+        {
             check_independent_references(au, batch)?;
         }
         Ok(DecodePlan {
@@ -758,8 +716,21 @@ fn check_independent_references<S, T>(
     }
     let mut col_poc = None;
     for (slice, refs) in au.slices().iter().zip(&batch.references) {
+        visit_active_references(
+            au.config(),
+            au.picture_header(),
+            slice,
+            refs,
+            |ilrp_idx, binding| {
+                if ilrp_idx.is_some() {
+                    return Err(DecodeError::MissingReference);
+                }
+                same_layer_poc(au.config(), batch.poc, binding)?;
+                Ok(())
+            },
+        )?;
         let slot = slice.collocated_reference(au.picture_header());
-        if let Some(poc) = check_collocated_reference(slice, slot, refs, batch.poc)?
+        if let Some(poc) = check_collocated_reference(slot, refs)?
             && col_poc.replace(poc).is_some_and(|previous| previous != poc)
         {
             return Err(DecodeError::InconsistentPicture);
@@ -769,10 +740,8 @@ fn check_independent_references<S, T>(
 }
 
 fn check_collocated_reference<T>(
-    slice: &crate::access::VvcSliceHeader,
     slot: Option<(usize, usize)>,
     refs: &crate::output::VvcSliceReferences<T>,
-    poc: i32,
 ) -> Result<Option<i32>, DecodeError> {
     let (list, index) = match (slot, &refs.collocated) {
         (None, None) => return Ok(None),
@@ -800,12 +769,37 @@ fn check_collocated_reference<T>(
         }
         _ => return Err(DecodeError::MissingReference),
     };
-    for (bindings, count) in refs.lists.iter().zip(slice.active_counts()) {
-        for binding in active_bindings(bindings, count)? {
-            short_term_poc(poc, binding)?;
+    Ok(Some(col_poc))
+}
+
+// Match each active slot to the selected RPL, including repeated entries.
+// The output batch may have come from a separate analysis pass.
+fn visit_active_references<T>(
+    config: &VvcConfig,
+    ph: &VvcPictureHeader,
+    slice: &VvcSliceHeader,
+    refs: &crate::output::VvcSliceReferences<T>,
+    mut visit: impl FnMut(Option<u8>, &VvcReferenceBinding<T>) -> Result<(), DecodeError>,
+) -> Result<(), DecodeError> {
+    let choices = slice.reference_lists(ph);
+    for (list, count) in slice.active_counts().into_iter().enumerate() {
+        let active = active_bindings(&refs.lists[list], count)?;
+        if active.is_empty() {
+            continue;
+        }
+        let entries = choices
+            .get(list)
+            .and_then(|s| s.selected(config.sequence(), list))
+            .and_then(|rpl| rpl.entries.get(..active.len()))
+            .ok_or(DecodeError::MissingReference)?;
+        for (entry, binding) in entries.iter().zip(active) {
+            if binding.target.long_term() != (entry.st_ref_pic_flag == Some(false)) {
+                return Err(DecodeError::MissingReference);
+            }
+            visit(entry.ilrp_idx, binding)?;
         }
     }
-    Ok(Some(col_poc))
+    Ok(())
 }
 
 fn active_bindings<T>(
@@ -821,12 +815,16 @@ fn active_bindings<T>(
     Ok(active)
 }
 
-fn short_term_poc<T>(current: i32, binding: &VvcReferenceBinding<T>) -> Result<i32, DecodeError> {
+fn same_layer_poc<T>(
+    config: &VvcConfig,
+    current: i32,
+    binding: &VvcReferenceBinding<T>,
+) -> Result<i32, DecodeError> {
     let poc = match binding.source {
         VvcReferenceSource::Picture { poc, .. } | VvcReferenceSource::Generated { poc } => poc,
         VvcReferenceSource::Missing => return Err(DecodeError::MissingReference),
     };
-    if binding.target != VvcReferenceTarget::ShortTerm(poc) || poc == current {
+    if !binding.target.matches(poc, config.poc_modulus()) || poc == current {
         return Err(DecodeError::MissingReference);
     }
     // NoBackwardPredFlag and currPocDiff have opposite signs.
@@ -928,7 +926,7 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
                 && (deblocking::effective(au, slice) != offsets
                     || slice_sao_components(au, slice) != sao))
             || (!temporal && refs.collocated.is_some())
-            || !local_references(slice, refs, batch.poc, true)
+            || !local_references(au.config(), slice, refs, batch.poc, true)
         {
             return false;
         }
@@ -938,6 +936,7 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
 
 // §8.3.2. Each slice binds its own active slots and scale factors.
 fn local_references<T>(
+    config: &VvcConfig,
     slice: &crate::access::VvcSliceHeader,
     refs: &crate::output::VvcSliceReferences<T>,
     poc: i32,
@@ -953,7 +952,7 @@ fn local_references<T>(
                         && entry
                             .scale
                             .is_some_and(|s| allow_scaled || !s.constraints_active)
-                        && short_term_poc(poc, entry).is_ok()
+                        && same_layer_poc(config, poc, entry).is_ok()
                 })
             })
         })
@@ -1084,7 +1083,7 @@ fn native_slice_tiles<S, T>(
             || slice.slice_type() != first.slice_type()
             || slice.collocated_reference(ph).is_some()
             || refs.collocated.is_some()
-            || !local_references(slice, refs, batch.poc, false)
+            || !local_references(config, slice, refs, batch.poc, false)
             || (!joint && (slice_sao(au, slice) || slice_alf(au, slice)))
             || deblocking::effective(au, slice) != filter
         {
@@ -1264,11 +1263,13 @@ fn native_tile_refinements<T>(
             {
                 return false;
             }
-            let Ok(poc) = short_term_poc(batch.poc, entry) else {
+            let Ok(poc) = same_layer_poc(config, batch.poc, entry) else {
                 return false;
             };
-            past |= poc < batch.poc;
-            future |= poc > batch.poc;
+            if !entry.target.long_term() {
+                past |= poc < batch.poc;
+                future |= poc > batch.poc;
+            }
         }
     }
     // With a single CTU per tile there is no previous WPP row
@@ -1294,9 +1295,11 @@ fn check_walker_reference<T>(
         VvcReferenceTarget::ShortTerm(_) => {}
         VvcReferenceTarget::InterLayer { .. } if layered => {}
         VvcReferenceTarget::LongTerm(_) | VvcReferenceTarget::LongTermLsb(_) => {
-            return Err(DecodeError::Unsupported(
-                "GDR long-term reference prediction",
-            ));
+            if layered {
+                return Err(DecodeError::Unsupported(
+                    "layered long-term reference prediction",
+                ));
+            }
         }
         VvcReferenceTarget::InterLayer { .. } => {
             return Err(DecodeError::Unsupported(

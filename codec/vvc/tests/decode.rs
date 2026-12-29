@@ -18,6 +18,8 @@ mod blocks;
 mod deblocking;
 #[path = "decode/layered.rs"]
 mod layered;
+#[path = "decode/long_term.rs"]
+mod long_term;
 #[path = "support/refresh.rs"]
 mod refresh;
 #[path = "support/rpr.rs"]
@@ -208,12 +210,9 @@ fn gdr_generates_short_term_samples_only_on_a_valid_recovery_path() {
         .unwrap()
         .constraints_active = false;
     batch.references[0].lists[0][0].target = VvcReferenceTarget::LongTerm(0);
-    assert!(matches!(
-        check(&batch),
-        Err(DecodeError::Unsupported(
-            "GDR long-term reference prediction"
-        ))
-    ));
+    // The SPS and RPL specify a short-term reference. Even an unavailable
+    // picture cannot be promoted by changing only the preflight binding.
+    assert!(matches!(check(&batch), Err(DecodeError::MissingReference)));
     let units = assemble(VTM);
     assert!(matches!(
         decoder.decode(&units[1]),
@@ -557,13 +556,25 @@ fn stream_preflight_checks_only_active_resampled_references() {
     let mut scaled_order = VvcOutputOrder::default();
     scaled_order.observe(&scaled[0], ()).unwrap();
     let change = scaled_order.observe(&scaled[1], ()).unwrap();
+    let mut inactive = batch.clone();
     let reference = &mut batch.references[0].lists[0][0];
     reference.scale = change.references[0].lists[0][0].scale;
     assert!(reference.active && reference.scale.unwrap().constraints_active);
-    let mut inactive = batch.clone();
-    inactive.references[0].lists[0][0].active = false;
+    // Add an inactive tail entry, leaving the signalled active prefix intact.
+    let mut tail = *reference;
+    tail.active = false;
+    inactive.references[0].lists[0].push(tail);
     let mut control = support;
     control.advance(current, &inactive).unwrap();
+
+    // Flipping an active slot's flag cannot hide the resampling requirement.
+    let mut missing = batch.clone();
+    missing.references[0].lists[0][0].active = false;
+    let mut control = support;
+    assert!(matches!(
+        control.advance(current, &missing),
+        Err(DecodeError::MissingReference)
+    ));
     assert!(matches!(
         support.advance(current, &batch),
         Err(DecodeError::Unsupported(

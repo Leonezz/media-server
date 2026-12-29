@@ -180,13 +180,7 @@ impl Sequence {
         if previous.is_some_and(|s| s.boundary == Boundary::EndOfBitstream) {
             return Err(VvcCodecError::picture("picture after EOB"));
         }
-        let modulus = 1i32
-            << (sps
-                .prefix
-                .sample_format
-                .expect("bound SPS")
-                .sps_log2_max_pic_order_cnt_lsb_minus4
-                + 4);
+        let modulus = input.config.poc_modulus();
         let (poc, clvss, output_layer, limits) = match input.order {
             Order::Single { htid_plus1 } => {
                 let clvss = kind.refresh().is_some_and(VvcNaluType::is_idr)

@@ -174,18 +174,22 @@ fn vvc_pinned_subblock_changes_lists_inside_the_same_cu() {
 }
 
 #[test]
-fn vvc_geometric_motion_and_missing_maps_leave_candidates_unmeasured() {
-    for (bytes, record) in [
+fn vvc_native_tile_motion_is_measured_but_geometric_motion_is_unknown() {
+    for (bytes, record, usage, motion) in [
         (
             include_bytes!("../../../../codec/vvc/tests/vtm-row-geo-b.vvc").as_slice(),
             8,
+            "L0[0] #4  ?  ?",
+            None,
         ),
         (
             include_bytes!("../../../../codec/vvc/tests/vvenc-tiles.vvc").as_slice(),
             6,
+            "L0[0] #4  used",
+            Some("pre-DMVR (+256,+768)/16"),
         ),
     ] {
-        let s = Inputs::from_bytes("unknown.vvc", bytes.into(), None).unwrap();
+        let s = Inputs::from_bytes("motion.vvc", bytes.into(), None).unwrap();
         let engine = selected(s, FrameId(record));
         let picture = decode(&engine, analyzer_decode::playback());
         let mut video = Video::default();
@@ -193,7 +197,10 @@ fn vvc_geometric_motion_and_missing_maps_leave_candidates_unmeasured() {
             .locate(engine.active_tab(), Some(&picture), 72, 40)
             .unwrap();
         let text = draw(&mut video, &engine, Some(&picture), true, 96, 36);
-        assert!(text.contains("L0[0] #4  ?  ?"), "{text}");
+        assert!(text.contains(usage), "{text}");
+        if let Some(motion) = motion {
+            assert!(text.contains(motion), "{text}");
+        }
     }
 }
 

@@ -573,6 +573,44 @@ fn sequential(data: &[u8]) -> Vec<VideoPlanes> {
 }
 
 #[test]
+fn long_term_reference_survives_a_matching_lsb_and_reverse_seek() {
+    use analyzer_core::ReferenceSource;
+    use analyzer_playback::model::SpatialMotion;
+
+    let data = include_bytes!("../../../codec/vvc/tests/vtm-lt-wrap.vvc");
+    let session = open("long-term.vvc", data.to_vec());
+    let frames = assemblies(&session).unwrap().frames();
+    let expected = sequential(data);
+    assert_eq!(frames.len(), 18);
+    let mut cursor = playback().video();
+    for i in [17, 0, 15, 16, 17, 1, 17] {
+        let DecodeState::Ready(image) = select(&mut cursor, &session, i) else {
+            panic!("picture {i}");
+        };
+        assert_eq!(image.planes, expected[i]);
+        assert_eq!(image.planes, ready(&mut playback().video(), &session, i));
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        if i == 17 {
+            let block = image
+                .blocks
+                .as_ref()
+                .unwrap()
+                .coding_units()
+                .unwrap()
+                .visible()
+                .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == (0, 0))
+                .unwrap();
+            let SpatialMotion::Translational([Some(mv), None]) = block.motion else {
+                panic!("missing long-term prediction");
+            };
+            // POCs 0 and 16 both have LSB 0. The coded MSB cycle
+            // selects the first picture even on a completely cold seek.
+            assert_eq!(mv.source, ReferenceSource::Coded(frames[0].record));
+        }
+    }
+}
+
+#[test]
 fn same_region_subblocks_survive_cold_replay_without_prerequisite_maps() {
     use analyzer_playback::model::SpatialMotion;
 
@@ -668,22 +706,29 @@ fn gdr_replays_hidden_but_reconstructed_dependencies_before_the_first_output() {
 
 #[test]
 fn cold_gdr_seeks_match_vtm_after_four_hidden_recovery_pictures() {
-    // VTM 24.0 DecoderApp output for POCs 9..11, yuv420p10le.
-    for (bytes, expected) in [
+    // VTM 24.0 DecoderApp output for POCs 9 through the final picture.
+    for (bytes, last_index, expected) in [
         (
             include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc").as_slice(),
+            6,
             "c4ce4a5d869dc13b804d33a361f2cc0597d69a6f68277e05b0eafc3fa0371e3a",
         ),
         (
             include_bytes!("../../../codec/vvc/tests/vtm-gdr-b.vvc").as_slice(),
+            6,
             "a1c7da47d378c552daaeeb1086374c9d31b2e41db68051627980b7552de6c032",
+        ),
+        (
+            include_bytes!("../../../codec/vvc/tests/vtm-lt-gdr-cold.vvc").as_slice(),
+            5,
+            "571b949b10abb3504de1261d271e547045e40738f87f11ff28525da08793e188",
         ),
     ] {
         let session = open("cold-gdr.vvc", bytes.to_vec());
         let frames = assemblies(&session).unwrap().frames();
-        assert_eq!(frames.len(), 7);
+        assert_eq!(frames.len(), last_index + 1);
         let mut cursor = playback().video();
-        let last = ready(&mut cursor, &session, 6);
+        let last = ready(&mut cursor, &session, last_index);
         for (i, frame) in frames.iter().take(4).enumerate() {
             assert!(matches!(
                 select(&mut cursor, &session, i),
@@ -692,15 +737,21 @@ fn cold_gdr_seeks_match_vtm_after_four_hidden_recovery_pictures() {
             assert!(!cursor.supports_thumbnail(&session, frame.record));
         }
         let mut hash = Sha256::new();
-        for i in 4..7 {
+        for i in 4..=last_index {
             let planes = ready(&mut cursor, &session, i);
             assert_eq!(planes, ready(&mut playback().video(), &session, i));
-            if i == 6 {
+            if i == last_index {
                 assert_eq!(planes, last);
             }
-            for plane in planes.as_u16().unwrap() {
-                for sample in plane {
-                    hash.update(sample.to_le_bytes());
+            if let Some(planes) = planes.as_u8() {
+                for plane in planes {
+                    hash.update(plane);
+                }
+            } else {
+                for plane in planes.as_u16().unwrap() {
+                    for sample in plane {
+                        hash.update(sample.to_le_bytes());
+                    }
                 }
             }
         }

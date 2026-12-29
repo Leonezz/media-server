@@ -193,7 +193,7 @@ fn tile_entry_offsets_and_implicit_boundaries_must_match_real_termination() {
 }
 
 #[test]
-fn wavefront_with_ibc_keeps_cu_evidence_and_cross_tile_filters_remain_native() {
+fn wavefront_and_cross_tile_filters_both_preserve_coding_units() {
     // Both sequences exercise CABAC EPBs. DecoderApp and FFmpeg agree
     // on the samples (vvenc_native_planes_match_ffmpeg_across_coding_tools).
     let wpp = alongside(include_bytes!("../vvenc-wpp.vvc"), 512 * 1024);
@@ -203,11 +203,11 @@ fn wavefront_with_ibc_keeps_cu_evidence_and_cross_tile_filters_remain_native() {
     }
     let tiled = alongside(include_bytes!("../vvenc-tiles.vvc"), 512 * 1024);
     assert_eq!(tiled.len(), 3);
-    for pic in tiled {
-        assert_eq!(
-            pic.block_map(),
-            Err(BlockMapError::Unsupported("tile or slice partitions"))
-        );
+    for (pic, count) in tiled.iter().zip([716, 458, 512]) {
+        let map = pic.block_map().unwrap();
+        super::blocks::check_index(map);
+        assert_eq!(map.units().len(), count);
+        assert!(map.units().iter().all(|cu| cu.slice_index == 0));
     }
 }
 
@@ -827,7 +827,7 @@ fn crossing_permission_without_filters_still_uses_slice_local_references() {
         );
         if stream == RPR_UNEVEN_COLUMNS {
             // The SPS permits RPR. Simulate a batch with no actual scaling.
-            // The shared native walker cannot resolve conflicting slots.
+            // The walker now resolves a slot using the list of its producing CTU.
             let mut order = VvcOutputOrder::default();
             let mut support = DecodeSupport::default();
             for au in &frames[..2] {
@@ -845,10 +845,7 @@ fn crossing_permission_without_filters_still_uses_slice_local_references() {
             {
                 entry.scale = Some(native);
             }
-            assert!(matches!(
-                support.advance(&frames[2], &batch),
-                Err(DecodeError::Unsupported("per-slice reference lists"))
-            ));
+            support.advance(&frames[2], &batch).unwrap();
         }
     }
 }
@@ -865,7 +862,11 @@ fn sao_only_tmvp_still_requires_an_unscaled_collocated_picture() {
     bytes.splice(88..91, [0xa0, 0x20]);
     let mut invalid = bytes.clone();
     invalid.splice(2470..2475, [0x33, 0x59, 0xad, 0x4b, 0x4b, 0x80]);
-    check_bad_colpic(&without_suffix_sei_from(&invalid, 0));
+    check_bad_colpic(
+        &without_suffix_sei_from(&invalid, 0),
+        RPR_TMVP_COLUMNS,
+        "incompatible collocated reference geometry",
+    );
 
     bytes[2370] &= !2;
     bytes[2380..2382].copy_from_slice(&[0xab, 0x80]);
@@ -887,16 +888,245 @@ fn sao_only_tmvp_still_requires_an_unscaled_collocated_picture() {
     assert_eq!([a.dx_16, a.dy_16, b.dx_16, b.dy_16], [32, -16, 0, 0]);
 }
 
+// VTM 24.0, 112×112 moving 4:2:0 ramps, CTU32, GOPSize=2, QP=32.
+// One tile, 1+2+1 rows, DBF and SAO across strips. No RPR or WPP.
+const NATIVE_TMVP_STRIPS: &[u8] = include_bytes!("../vtm-native-tmvp-strips.vvc");
+
+fn reordered_strips() -> Vec<u8> {
+    // Preserve CABAC. Reverse L0 in the middle strip at POC 2 and
+    // both lists at POC 4. At POC 4 its L0[1] and the neighbouring
+    // L1[0] slots still identify the same ColPic.
+    let mut bytes = NATIVE_TMVP_STRIPS.to_vec();
+    bytes[1725..1730].copy_from_slice(&[0x33, 0x59, 0xfd, 0x22, 0xb8]);
+    bytes.splice(2655..2660, [0x33, 0x59, 0xad, 0x49, 0x4b, 0x80]);
+    bytes
+}
+
+#[test]
+fn native_tmvp_exports_reference_pocs_from_each_producing_strip() {
+    let bytes = reordered_strips();
+    let frames = without_suffix_sei_from(&bytes, 2);
+    let au = &frames[4];
+    assert!(
+        !au.config()
+            .sequence()
+            .prefix
+            .sps_ref_pic_resampling_enabled_flag
+    );
+    assert!(
+        au.slices()
+            .iter()
+            .map(|sh| sh.collocated_reference(au.picture_header()))
+            .eq([Some((1, 0)), Some((0, 1)), Some((1, 0))])
+    );
+    let pictures = check_crossing_references(
+        &frames,
+        "8d6d4157ad1dbebd6c8c3529886d35e378de1364e342d64994427a440efbea54",
+    );
+    // VTM D_BLOCK_STATISTICS_ALL. The same indices resolve to
+    // different pictures above and below y=32, in both lists at POC 4.
+    for (poc, y, refs, vectors) in [
+        (2, 31, [1, 1], [[80, 16], [48, 32]]),
+        (2, 32, [0, 1], [[64, 80], [48, 32]]),
+        (4, 31, [3, 3], [[144, -16], [48, 32]]),
+        (4, 32, [2, 2], [[160, 32], [96, 64]]),
+    ] {
+        let cu = pictures[poc].block_map().unwrap().at(32, y).unwrap();
+        let super::InterMotion::Translational([Some(a), Some(b)]) = cu.motion else {
+            panic!("expected bidirectional motion")
+        };
+        for ((mv, target), vector) in [a, b].into_iter().zip(refs).zip(vectors) {
+            assert_eq!((mv.ref_idx, mv.reference.poc()), (0, Some(target)));
+            assert_eq!([mv.dx_16, mv.dy_16], vector);
+        }
+    }
+
+    // Replay from IDR without observing the producer or its first
+    // consumer. Start collecting motion only at POC 4.
+    for budget in [0, 256 * 1024] {
+        let mut decoder = Decoder::with_block_maps(budget);
+        for (i, au) in frames.iter().enumerate() {
+            let pic = if i == 4 {
+                let pic = decoder.decode(au).unwrap().unwrap();
+                if budget == 0 {
+                    assert_eq!(pic.block_map(), Err(BlockMapError::BudgetExceeded));
+                } else {
+                    assert_eq!(pic.block_map(), pictures[i].block_map());
+                }
+                pic
+            } else {
+                decoder.decode_without_block_map(au).unwrap().unwrap()
+            };
+            for c in 0..3 {
+                assert!(pic.rows(c).eq(pictures[i].rows(c)));
+            }
+        }
+    }
+
+    // Remove TMVP only at POC 3. Clear the PH bit and omit all
+    // three SH selectors. VTM first differs at POC 3.
+    let mut disabled = bytes;
+    disabled[2177] &= !2;
+    for offset in [2428, 2228, 2188] {
+        disabled.splice(offset..offset + 2, [0x6e]);
+    }
+    let control = check_crossing_references(
+        &without_suffix_sei_from(&disabled, 2),
+        "04062c15d570035db14995044ef6f2c7e90bc5c8e4e9dbdbf88931dcf466998d",
+    );
+    for c in 0..3 {
+        assert!(pictures[2].rows(c).eq(control[2].rows(c)));
+        assert!(pictures[3].rows(c).ne(control[3].rows(c)));
+    }
+}
+
+#[test]
+fn native_tmvp_rejects_a_conflicting_colpic_or_broken_strip_before_commit() {
+    let bytes = reordered_strips();
+    let frames = without_suffix_sei_from(&bytes, 2);
+    // A missing binding cannot turn off the signalled TMVP path.
+    let mut order = VvcOutputOrder::default();
+    let mut support = DecodeSupport::default();
+    for au in &frames[..2] {
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .unwrap();
+    }
+    let mut missing = order.observe(&frames[2], ()).unwrap();
+    missing.references[0].collocated = None;
+    assert!(matches!(
+        support.advance(&frames[2], &missing),
+        Err(DecodeError::MissingReference)
+    ));
+
+    // §7.4.8. Selecting L0[0] changes the middle strip's ColPic to POC 2.
+    let mut invalid = bytes.clone();
+    invalid.splice(2659..2661, [0xae]);
+    check_bad_colpic(
+        &without_suffix_sei_from(&invalid, 2),
+        NATIVE_TMVP_STRIPS,
+        "different collocated pictures across slices",
+    );
+    // VTM 24.0 rejects each of these changes in BinDecoder::finish.
+    for (poc, edit, offset) in [(2, 2052, 322), (4, 2908, 247)] {
+        let mut broken = bytes.clone();
+        broken[edit] ^= 1;
+        check_bad_units(
+            &frames,
+            &without_suffix_sei_from(&broken, 2),
+            poc,
+            &format!("VVC slice 1, CABAC end in slice data RBSP byte {offset}"),
+            Some("rbsp_alignment_zero_bit"),
+        );
+    }
+}
+
+// VTM 24.0, 112×112 4:4:4/10, one WPP slice per tile (1+2+1 CTU
+// columns). The middle SH reverses both lists at POC 4. POC 2 becomes
+// long-term in every slice. The last picture uses POC 4 as ColPic.
+// Hashes were generated from DecoderApp samples after editing the RPLs.
+const LT_ST_COLUMNS: &[u8] = include_bytes!("../vtm-lt-st-wpp.vvc");
+
+#[test]
+fn wpp_columns_bind_long_term_motion_to_the_producing_slice() {
+    use super::{
+        InterMotion,
+        VvcReferenceTarget::{LongTerm, LongTermLsb, ShortTerm},
+    };
+    let frames = assemble(LT_ST_COLUMNS);
+    let pictures = check_crossing_references(
+        &frames,
+        "becf0223f9e1f747929cbcf2e2ed4d6c513c01642a0956d2f1dd6686e5797f82",
+    );
+    let mut order = VvcOutputOrder::default();
+    for (au, pic) in frames.iter().zip(&pictures) {
+        assert!(pic.hash_checks().eq([HashCheck::Compared {
+            method: HashMethod::Md5,
+            y: true,
+            chroma: Some([true, true]),
+        }]));
+        let batch = order.observe(au, ()).unwrap();
+        if batch.poc == 4 {
+            for (i, refs) in batch.references.iter().enumerate() {
+                let pair = if i == 1 {
+                    [LongTerm(2), ShortTerm(3)]
+                } else {
+                    [ShortTerm(3), LongTerm(2)]
+                };
+                for list in &refs.lists {
+                    assert!(list.iter().filter(|r| r.active).map(|r| r.target).eq(pair));
+                }
+            }
+        } else if batch.poc == 5 {
+            for refs in &batch.references {
+                assert_eq!(refs.collocated.unwrap().poc(), Some(4));
+                assert_eq!(refs.lists[0][1].target, LongTermLsb(2));
+            }
+        }
+    }
+    // D_BLOCK_STATISTICS_ALL MotionBufL0/L1 in sixteenths. At y=32
+    // slot 0 in both lists changes from ST to LT and back across columns.
+    let map = pictures[4].block_map().unwrap();
+    for (x, slice, address, poc, vectors) in [
+        (31, 0, 4, 3, [[48, 32], [48, 32]]),
+        (32, 1, 5, 2, [[0, 0], [0, 0]]),
+        (96, 2, 7, 3, [[-976, 544], [-848, 480]]),
+    ] {
+        let cu = map.at(x, 32).unwrap();
+        assert_eq!((cu.slice_index, cu.ctu_address), (slice, address));
+        let InterMotion::Translational([Some(a), Some(b)]) = cu.motion else {
+            panic!("expected bidirectional motion")
+        };
+        for (mv, expected) in [a, b].into_iter().zip(vectors) {
+            assert_eq!((mv.ref_idx, mv.reference.poc()), (0, Some(poc)));
+            assert_eq!([mv.dx_16, mv.dy_16], expected);
+        }
+    }
+    let next = pictures[5].block_map().unwrap().at(32, 64).unwrap();
+    let InterMotion::Translational([Some(a), Some(b)]) = next.motion else {
+        panic!("expected bidirectional motion")
+    };
+    assert_eq!((next.slice_index, next.ctu_address), (1, 9));
+    assert_eq!(
+        (a.ref_idx, a.reference.poc(), a.dx_16, a.dy_16),
+        (1, Some(2), 48, -16)
+    );
+    assert_eq!(
+        (b.ref_idx, b.reference.poc(), b.dx_16, b.dy_16),
+        (0, Some(4), 0, 48)
+    );
+}
+
+#[test]
+fn one_slice_cannot_remark_a_long_term_picture_as_short_term() {
+    // §8.3.2. Encode [ST2, ST3] in both lists only in the middle SH at
+    // POC 4. Same POCs, ColPic and CABAC, different marking for POC 2.
+    let mut bytes = LT_ST_COLUMNS.to_vec();
+    bytes.splice(
+        2859..2869,
+        [0x33, 0xae, 0x75, 0xd4, 0xb4, 0xb2, 0xea, 0xbe, 0x80],
+    );
+    check_bad_colpic(
+        &assemble(&bytes),
+        LT_ST_COLUMNS,
+        "different reference sets across slices",
+    );
+}
+
 #[test]
 fn tmvp_rejects_a_scaled_colpic_before_publishing_any_slice() {
     // §7.4.8 forbids POC 3 (56x56) as ColPic for POC 4 (112x112).
     // Change only the middle SH to L1[0] and restore its alignment.
     let mut bytes = RPR_TMVP_COLUMNS.to_vec();
     bytes[2474..2476].copy_from_slice(&[0xaa, 0xe0]);
-    check_bad_colpic(&assemble(&bytes));
+    check_bad_colpic(
+        &assemble(&bytes),
+        RPR_TMVP_COLUMNS,
+        "incompatible collocated reference geometry",
+    );
 }
 
-fn check_bad_colpic(frames: &[VvcAccessUnit]) {
+fn check_bad_colpic(frames: &[VvcAccessUnit], restart: &[u8], expected: &str) {
     for mut decoder in [
         Decoder::default(),
         Decoder::with_block_maps(1),
@@ -907,15 +1137,13 @@ fn check_bad_colpic(frames: &[VvcAccessUnit]) {
         }
         assert!(matches!(
             decoder.decode(&frames[4]),
-            Err(DecodeError::Syntax(super::VvcCodecError::InvalidPicture {
-                reason: "incompatible collocated reference geometry"
-            }))
+            Err(DecodeError::Syntax(super::VvcCodecError::InvalidPicture { reason })) if reason == expected
         ));
         assert!(matches!(
             decoder.decode(&frames[5]),
             Err(DecodeError::MissingReference)
         ));
-        for au in assemble(RPR_TMVP_COLUMNS) {
+        for au in assemble(restart) {
             let pic = decoder.decode(&au).unwrap().unwrap();
             assert!(pic.hash_checks().eq([HashCheck::Compared {
                 method: HashMethod::Md5,
@@ -1010,7 +1238,7 @@ fn low_delay_tiles_check_internal_wpp_alignment_and_the_slice_stop() {
 }
 
 #[test]
-fn native_prediction_checks_independent_tile_boundaries_without_a_map() {
+fn native_prediction_preserves_independent_tile_boundaries_with_and_without_capture() {
     // VTM 24.0 low-delay B, 144x144, 2x3 tiles, WPP, no cross-tile
     // filtering. BDOF and DMVR are enabled in both picture headers.
     let stream = include_bytes!("../vtm-tile-independent-refine-b.vvc");

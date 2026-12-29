@@ -215,22 +215,15 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     let mut local = false;
     let batch = &transition.batch;
     for (slice, refs) in pu.slices().iter().zip(&batch.references) {
-        let lists = slice.reference_lists(pu.picture_header());
-        for (list, count) in slice.active_counts().into_iter().enumerate() {
-            let active = super::active_bindings(&refs.lists[list], count)?;
-            if active.is_empty() {
-                continue;
-            }
-            let entries = lists
-                .get(list)
-                .and_then(|s| s.selected(pu.config().sequence(), list))
-                .and_then(|rpl| rpl.entries.get(..active.len()))
-                .ok_or(DecodeError::MissingReference)?;
-            for (entry, binding) in entries.iter().zip(active) {
-                let Some(source) = reference_source(au, earlier, pu, entry.ilrp_idx, binding)?
-                else {
+        super::visit_active_references(
+            pu.config(),
+            pu.picture_header(),
+            slice,
+            refs,
+            |ilrp_idx, binding| {
+                let Some(source) = reference_source(au, earlier, pu, ilrp_idx, binding)? else {
                     local |= !pu.is_independent_layer();
-                    continue;
+                    return Ok(());
                 };
                 if selected
                     .replace(source)
@@ -240,8 +233,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         "multiple inter-layer reference pictures",
                     ));
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
     }
     let mut selected = selected.map(|index| InterLayer {
         index,

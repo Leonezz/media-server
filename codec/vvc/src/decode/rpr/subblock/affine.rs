@@ -59,9 +59,8 @@ impl ProjectedSbCol {
         let (x, y) = (info.x0 as i32, info.y0 as i32);
         let n = affine_neighbour_positions(x, y, info.cb_width, info.cb_height);
         let at = |(nx, ny)| {
-            let mv = field.get_at_luma(nx, ny);
-            (mv.available && mv.mode_inter && (nx >> par != x >> par || ny >> par != y >> par))
-                .then_some(mv)
+            let mv = field.subblock_neighbour((x, y), (nx, ny), par);
+            mv.available.then_some(mv)
         };
         for pos in [n.a0, n.a1, n.b0, n.b1, n.b2] {
             if at(pos).is_some() && self.contains(field, pos.0 as u32, pos.1 as u32) {
