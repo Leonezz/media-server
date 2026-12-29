@@ -8,13 +8,13 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use codec_aac::{adts::AdtsFrame, mpeg4_configuration::audio_specific_config::AudioSpecificConfig};
+use codec_aac::adts::{AdtsFrame, AdtsHeader};
 use codec_ac3::Ac3Frame;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
-        AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
-        SampleRate,
+        AdtsStream, AudioCodecCommon, AudioConfig, AudioFrameInfo, COMMON_AUDIO_TIMESCALE,
+        ChannelLayout, OpusConfig, SampleFormat, SampleRate, adts_frame_ticks,
     },
     video::{HevcVideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
@@ -505,7 +505,9 @@ struct AudioStreamState {
     buf: BytesMut,
     map: TrackedSliceMap,
     pes_pts_abs: Option<i128>,
-    pes_pts_samples_emitted: u64,
+    /// Samples at the native rate, or COMMON_AUDIO_TIMESCALE ticks for
+    /// ADTS so a rate change cannot reinterpret the preceding blocks.
+    pes_audio_ticks: u64,
     /// Offset in `buf` where the latest PES header's PTS applies.
     pes_pts_anchor_offset: usize,
     last_config_bytes: Option<Bytes>,
@@ -513,7 +515,7 @@ struct AudioStreamState {
     emitted_opus_config: bool,
     /// Pending PES timestamps paired with buffer byte positions.
     pts_markers: Vec<(usize, i128)>,
-    sample_rate: u32,
+    adts: AdtsStream,
 }
 
 impl AudioStreamState {
@@ -522,8 +524,15 @@ impl AudioStreamState {
         self.map.clear();
         self.pts_markers.clear();
         self.pes_pts_abs = None;
-        self.pes_pts_samples_emitted = 0;
+        self.pes_audio_ticks = 0;
         self.pes_pts_anchor_offset = 0;
+        self.adts.invalidate_program();
+    }
+
+    fn skip_unsynced_adts(&mut self, count: usize) {
+        self.adts.invalidate_program();
+        self.pending_after_disc = true;
+        self.drain_prefix(count);
     }
 
     fn drain_prefix(&mut self, count: usize) {
@@ -813,10 +822,9 @@ impl MpegTsStreamDemuxEngine {
 
     fn note_sync_loss(&mut self) {
         if self.in_sync {
-            if let Some(vvc) = &mut self.vvc {
-                self.pes_buffers.remove(&vvc.pid().get());
-                vvc.discard();
-            }
+            // A run of missing packets can wrap the continuity counter.
+            // Until resync there is no reliable PID to narrow the loss.
+            self.discard_pending_media();
             self.sync_losses += 1;
             self.in_sync = false;
         }
@@ -1126,7 +1134,7 @@ impl MpegTsStreamDemuxEngine {
             }
             if let Some(pes) = self.pes_buffers.remove(&pid) {
                 if pes.is_incomplete() {
-                    self.discard_vvc(Pid::from_masked(pid));
+                    self.discard_pid_media(Pid::from_masked(pid));
                     continue;
                 }
                 if !pes.bytes.is_empty() {
@@ -1152,27 +1160,28 @@ impl MpegTsStreamDemuxEngine {
         Ok(())
     }
 
-    fn discard_vvc(&mut self, pid: Pid) {
-        if let Some(stream) = &mut self.vvc
-            && stream.pid() == pid
+    // A gap invalidates both levels of reassembly, even for an explicit
+    // discontinuity with no counter mismatch or new program clock.
+    fn discard_pid_media(&mut self, pid: Pid) {
+        self.pes_buffers.remove(&pid.get());
+        if let Some(vvc) = &mut self.vvc
+            && vvc.pid() == pid
         {
-            self.pes_buffers.remove(&pid.get());
-            stream.discard();
+            vvc.discard();
+        }
+        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
+            audio.clear();
+            audio.pending_after_disc = true;
         }
     }
 
     fn handle_transport_error(&mut self, pid: Pid) -> MpegTsAdapterResult<()> {
-        self.discard_vvc(pid);
+        self.discard_pid_media(pid);
         if self.config.strict_eof || self.config.cc_policy == CcDiscontinuityPolicy::Fail {
             return Err(MpegTsAdapterError::TransportError { pid: pid.get() });
         }
         self.cc_discontinuities += 1;
         self.discontinuity_pending = true;
-        self.pes_buffers.remove(&pid.get());
-        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
-            audio.clear();
-            audio.pending_after_disc = true;
-        }
         if self.pmt_pid == Some(pid) {
             self.pmt_asm.clear();
         }
@@ -1188,7 +1197,7 @@ impl MpegTsStreamDemuxEngine {
         pkt: &TsPacket,
         expected: u8,
     ) -> MpegTsAdapterResult<()> {
-        self.discard_vvc(pid);
+        self.discard_pid_media(pid);
         let explicit = pkt
             .adaptation_field
             .as_ref()
@@ -1199,12 +1208,6 @@ impl MpegTsStreamDemuxEngine {
         }
         self.cc_discontinuities += 1;
         self.discontinuity_pending = true;
-        // Never emit a half-assembled PES spanning lost packets.
-        self.pes_buffers.remove(&pid.get());
-        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
-            audio.clear();
-            audio.pending_after_disc = true;
-        }
         if self.pmt_pid == Some(pid) {
             self.pmt_asm.clear();
         }
@@ -1281,7 +1284,7 @@ impl MpegTsStreamDemuxEngine {
         self.feed_pes(demuxed, payload_base, &mut |df| {
             on_event(DemuxTraceEvent::Frame(Box::new(df)));
         })
-        .inspect_err(|_| self.discard_vvc(pkt.pid))
+        .inspect_err(|_| self.discard_pid_media(pkt.pid))
     }
 
     fn handle_pat<FPS>(
@@ -1460,7 +1463,7 @@ impl MpegTsStreamDemuxEngine {
             let mut prior_incomplete = false;
             if let Some(prev) = self.pes_buffers.remove(&pid_u16) {
                 if prev.is_incomplete() {
-                    self.discard_vvc(pkt.pid);
+                    self.discard_pid_media(pkt.pid);
                     if self.config.strict_eof {
                         return Err(MpegTsAdapterError::TruncatedAtEof {
                             pid: pid_u16,
@@ -2137,7 +2140,7 @@ impl MpegTsStreamDemuxEngine {
             state.pts_markers.push((anchor_offset, pts_abs));
             if state.pes_pts_abs.is_none() {
                 state.pes_pts_abs = Some(pts_abs);
-                state.pes_pts_samples_emitted = 0;
+                state.pes_audio_ticks = 0;
                 state.pes_pts_anchor_offset = anchor_offset;
             }
         }
@@ -2156,7 +2159,7 @@ impl MpegTsStreamDemuxEngine {
                 && off == 0
             {
                 state.pes_pts_abs = Some(abs);
-                state.pes_pts_samples_emitted = 0;
+                state.pes_audio_ticks = 0;
                 state.pts_markers.remove(0);
             }
             let Some(anchor_pts) = state.pes_pts_abs.or(pes_pts_abs) else {
@@ -2168,12 +2171,14 @@ impl MpegTsStreamDemuxEngine {
                         break;
                     };
                     if skip > 0 {
-                        state.drain_prefix(skip);
+                        state.skip_unsynced_adts(skip);
+                        // A new PES's PTS may now be at the buffer head.
+                        continue;
                     }
-                    if state.buf.len() < 7 {
+                    if state.buf.len() < AdtsHeader::LEN {
                         break;
                     }
-                    let hdr = match codec_aac::adts::AdtsHeader::parse(&state.buf) {
+                    let hdr = match AdtsHeader::parse(&state.buf) {
                         Ok(h) => h,
                         Err(e) => {
                             adts_resync_bytes += 1;
@@ -2190,7 +2195,7 @@ impl MpegTsStreamDemuxEngine {
                                     },
                                 );
                             }
-                            state.drain_prefix(1);
+                            state.skip_unsynced_adts(1);
                             continue;
                         }
                     };
@@ -2214,7 +2219,7 @@ impl MpegTsStreamDemuxEngine {
                                 },
                             );
                         }
-                        state.drain_prefix(1);
+                        state.skip_unsynced_adts(1);
                         continue;
                     }
                     if state.buf.len() < frame_len {
@@ -2241,7 +2246,7 @@ impl MpegTsStreamDemuxEngine {
                                     },
                                 );
                             }
-                            state.drain_prefix(1);
+                            state.skip_unsynced_adts(1);
                             continue;
                         }
                     };
@@ -2250,56 +2255,52 @@ impl MpegTsStreamDemuxEngine {
                     let framed_slices = state.map.sub_slices(0..frame_len);
                     let payload_slices = state.map.sub_slices(payload_off..frame_len);
                     let packet_seqs = state.map.distinct_packets(&framed_slices);
-                    let sample_rate = adts.header.sampling_frequency_index.hz();
-                    state.sample_rate = sample_rate;
                     let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,
-                        state.pes_pts_samples_emitted,
-                        sample_rate,
+                        state.pes_audio_ticks,
+                        COMMON_AUDIO_TIMESCALE,
                     )?;
-                    let channels = adts
-                        .header
-                        .channels()
-                        .map(|c| ChannelLayout::from_count(c as u8))
-                        .unwrap_or(ChannelLayout::Stereo);
-                    state.pes_pts_samples_emitted += 1024 * adts.header.block_count() as u64;
+                    state.pes_audio_ticks = state
+                        .pes_audio_ticks
+                        .checked_add(adts_frame_ticks(adts.header))
+                        .ok_or(MpegTsAdapterError::TimestampOutOfRange)?;
                     state.drain_prefix(frame_len);
+                    if let Err(error) = state.adts.observe(&adts, &frame_bytes) {
+                        state.adts = AdtsStream::default();
+                        state.pending_after_disc = true;
+                        return Err(error).ctx(MpegTsAdapterError::DecodeAudioAccessUnit, |e| {
+                            frame!("mpegts.demux.adts.config", pid = pid.get(), frame_len)
+                                .with_reason(e.diagnostic())
+                        });
+                    }
                     let Some((ts_ns, ticks_rel)) = sample_ts else {
+                        continue;
+                    };
+                    let Some(block) = state.adts.take_block_format() else {
                         continue;
                     };
                     self.clock.mark_anchored();
                     let after_disc = std::mem::take(&mut state.pending_after_disc);
 
-                    if let Ok(Some(asc_vec)) =
-                        adts.header.audio_specific_config_with_pce(&raw_block)
-                    {
-                        let asc_bytes = Bytes::from(asc_vec);
-                        if state.last_config_bytes.as_ref() != Some(&asc_bytes)
-                            && let Ok(asc) = AudioSpecificConfig::parse(&asc_bytes)
-                        {
-                            state.last_config_bytes = Some(asc_bytes);
-                            let cfg = AudioConfig::AAC(Box::new(asc));
-                            if let Ok(fmt) = cfg.audio_format() {
-                                on_frame(DemuxedFrame {
-                                    frame: MediaFrame::AudioConfig {
-                                        timestamp_nano: ts_ns,
-                                        audio_format: fmt,
-                                        config: Box::new(cfg),
-                                    },
-                                    pid,
-                                    pts_ticks_rel: ticks_rel,
-                                    dts_ticks_rel: ticks_rel,
-                                    is_inband_config: true,
-                                    packet_seqs: packet_seqs.clone(),
-                                    pes_header_ref: pes.header_slices.first().cloned(),
-                                    payload_slices: Vec::new(),
-                                    framed_slices: Vec::new(),
-                                    after_discontinuity: after_disc,
-                                    vvc_source: None,
-                                    is_synthesized_config: true,
-                                });
-                            }
-                        }
+                    if let Some(cfg) = block.change {
+                        on_frame(DemuxedFrame {
+                            frame: MediaFrame::AudioConfig {
+                                timestamp_nano: ts_ns,
+                                audio_format: block.format,
+                                config: Box::new(cfg),
+                            },
+                            pid,
+                            pts_ticks_rel: ticks_rel,
+                            dts_ticks_rel: ticks_rel,
+                            is_inband_config: true,
+                            packet_seqs: packet_seqs.clone(),
+                            pes_header_ref: pes.header_slices.first().cloned(),
+                            payload_slices: Vec::new(),
+                            framed_slices: Vec::new(),
+                            after_discontinuity: after_disc,
+                            vvc_source: None,
+                            is_synthesized_config: true,
+                        });
                     }
 
                     on_frame(DemuxedFrame {
@@ -2307,9 +2308,9 @@ impl MpegTsStreamDemuxEngine {
                             frame_info: AudioFrameInfo::new(
                                 AudioCodecCommon::AAC,
                                 FrameType::CodedFrames,
-                                SampleRate::from_hz(sample_rate),
-                                SampleFormat::S16,
-                                channels,
+                                block.format.sample_rate,
+                                block.format.sample_format,
+                                block.format.channels,
                                 ts_ns,
                             ),
                             payload: raw_block,
@@ -2356,10 +2357,10 @@ impl MpegTsStreamDemuxEngine {
                     let packet_seqs = state.map.distinct_packets(&payload_slices);
                     let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,
-                        state.pes_pts_samples_emitted,
+                        state.pes_audio_ticks,
                         cfg.sample_rate(),
                     )?;
-                    state.pes_pts_samples_emitted += u64::from(cfg.samples_per_frame());
+                    state.pes_audio_ticks += u64::from(cfg.samples_per_frame());
                     state.drain_prefix(frame_len);
                     let Some((ts_ns, ticks_rel)) = sample_ts else {
                         continue;
@@ -2447,10 +2448,10 @@ impl MpegTsStreamDemuxEngine {
                     let packet_seqs = state.map.distinct_packets(&payload_slices);
                     let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,
-                        state.pes_pts_samples_emitted,
+                        state.pes_audio_ticks,
                         cfg.sample_rate(),
                     )?;
-                    state.pes_pts_samples_emitted += 1536;
+                    state.pes_audio_ticks += 1536;
                     state.drain_prefix(frame_len);
                     let Some((ts_ns, ticks_rel)) = sample_ts else {
                         continue;
@@ -2546,10 +2547,10 @@ impl MpegTsStreamDemuxEngine {
                     )?;
                     let sample_ts = self.clock.audio_sample_ns_opt(
                         anchor_pts,
-                        state.pes_pts_samples_emitted,
+                        state.pes_audio_ticks,
                         48_000,
                     )?;
-                    state.pes_pts_samples_emitted += u64::from(samples_48k);
+                    state.pes_audio_ticks += u64::from(samples_48k);
                     state.drain_prefix(total_len);
                     let Some((ts_ns, ticks_rel)) = sample_ts else {
                         continue;

@@ -190,23 +190,17 @@ impl AdtsConfig {
                     "ADTS frame and output configuration disagree",
                 ));
             }
-            if let Channels::Program(pce) = &self.channels {
-                let payload = &unit[h.payload_offset()..];
-                let first = if h.block_count() > 1 && !h.protection_absent {
-                    &payload[..frame.protected_len(0)]
-                } else {
-                    payload
-                };
-                let blocks = if h.protection_absent {
-                    h.block_count()
-                } else {
-                    1
-                };
-                if !has_program(first, pce, h.version(), blocks)? {
-                    return Err(AACCodecError::InvalidSyntax(
-                        "ADTS frame lacks the configured program",
-                    ));
-                }
+            if let Channels::Program(pce) = &self.channels
+                && !has_program(
+                    frame.leading_payload(unit)?,
+                    pce,
+                    h.version(),
+                    h.leading_block_count(),
+                )?
+            {
+                return Err(AACCodecError::InvalidSyntax(
+                    "ADTS frame lacks the configured program",
+                ));
             }
             out.write_slice(unit);
             return Ok(());
@@ -252,13 +246,7 @@ fn has_program(
             ));
         }
     }
-    // The PCE ends on a byte boundary. Each raw block still needs at least
-    // one byte for ID_END and alignment, even without any channel data.
-    if raw.len().saturating_sub(expected.len()) < blocks {
-        return Err(AACCodecError::InvalidSyntax(
-            "ADTS program leaves no room for raw data blocks",
-        ));
-    }
+    super::check_program_tail(raw.len().saturating_sub(expected.len()), blocks)?;
     Ok(true)
 }
 

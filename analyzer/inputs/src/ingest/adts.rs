@@ -54,9 +54,9 @@ impl Index {
         &mut self,
         id: FrameId,
         header: Option<AdtsHeader>,
-        payload: &[u8],
+        bytes: &[u8],
         previous: Option<AdtsHeader>,
-        damaged: bool,
+        frame: Option<&AdtsFrame>,
     ) -> Result<(), AACCodecError> {
         let Some(h) = header else {
             self.end_program(id);
@@ -69,11 +69,11 @@ impl Index {
             self.additional_blocks
                 .insert(FrameId(next), self.extra_before(id) + u64::from(extra));
         }
-        if h.channel_configuration != 0 || damaged {
+        let Some(frame) = frame.filter(|_| h.channel_configuration == 0) else {
             self.end_program(id);
             return Ok(());
-        }
-        let bytes = h.audio_specific_config_with_pce(payload)?;
+        };
+        let bytes = frame.audio_specific_config(bytes)?;
         if let Some(bytes) = bytes {
             let asc = AudioSpecificConfig::parse(&bytes)?;
             let config = AudioConfig::AAC(Box::new(asc));
@@ -83,12 +83,7 @@ impl Index {
             {
                 self.programs.insert(id, Some(config));
             }
-        } else if !previous.is_some_and(|p| {
-            p.id == h.id
-                && p.profile == h.profile
-                && p.sampling_frequency_index == h.sampling_frequency_index
-                && p.channel_configuration == 0
-        }) {
+        } else if !previous.is_some_and(|p| p.same_audio_config(h)) {
             self.end_program(id);
         }
         Ok(())
@@ -192,9 +187,9 @@ pub(super) fn ingest_aac_adts_observed(
         let observation = adts.observe(
             id,
             header,
-            &bytes[payload_start..end],
+            &bytes[offset..end],
             previous,
-            parsed.is_err(),
+            parsed.as_ref().ok(),
         );
         if observation.is_err() {
             adts.end_program(id);
@@ -231,12 +226,7 @@ pub(super) fn ingest_aac_adts_observed(
         stream.push(super::audio::ElementaryFrame {
             range: offset..end,
             payload_start,
-            clock: header.map(|h| {
-                (
-                    h.sampling_frequency_index.hz(),
-                    1024 * h.block_count() as u32,
-                )
-            }),
+            clock: header.map(|h| (h.sampling_frequency_index.hz(), h.samples_per_frame())),
             damaged: error.is_some(),
             summary,
         })?;
@@ -342,6 +332,25 @@ mod tests {
                 .changes
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_program_cannot_read_the_crc_or_next_block_as_part_of_its_declaration() {
+        // The first block holds just ID_PCE and a few more bits. Its CRC
+        // and the second block would complete a plausible mono program.
+        let protected = [
+            0xff, 0xf0, 0x8c, 0, 3, 0x1f, 0xfd, 0, 3, 0, 0, 0xa1, 0x18, 0x80, 0, 0, 0, 0, 1, 0x68,
+            0x20, 7, 0, 0,
+        ];
+        let next = [0xff, 0xf1, 0x8c, 0, 1, 0x7f, 0xfc, 1, 0x68, 0x20, 7];
+        let draft = ingest(&[&protected, &next]);
+        assert!(draft.frames[0].is_corrupted);
+        assert!(!draft.frames[1].is_corrupted);
+        assert_eq!(draft.frames[1].payload_range, 31..35);
+        assert_eq!(draft.tracks[0].channels, None);
+        for id in [FrameId(0), FrameId(1)] {
+            assert!(draft.container_configs.adts.program(id).is_none());
+        }
     }
 
     #[test]

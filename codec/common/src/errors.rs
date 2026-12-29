@@ -60,6 +60,9 @@ pub enum CodecCommonError {
     ExpectedSingleVideoUnit(&'static str),
     #[error("opus codec error: {0}")]
     OpusCodec(#[from] codec_opus::errors::OpusCodecError),
+    #[context(from = codec_aac::errors::AACCodecError, diagnostic)]
+    #[error("invalid ADTS audio configuration")]
+    AdtsConfig,
     #[context(from = codec_mp3::Mp3Error, diagnostic)]
     #[error("invalid Layer III audio frame")]
     Mp3Frame,
@@ -133,6 +136,7 @@ impl Diagnostic for CodecCommonError {
                 reason!("codec.invalid_sampling_frequency", index = *index)
             }
             Self::ParseH264NaluFailed(e)
+            | Self::AdtsConfig(e)
             | Self::Mp3Frame(e)
             | Self::Ac3Frame(e)
             | Self::EncodeH264ParameterSet(e)

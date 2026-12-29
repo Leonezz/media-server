@@ -173,7 +173,7 @@ impl Elementary {
         {
             // All supported sample rates divide this clock. Convert the prefix
             // only on the first rate change, before exposing the recording.
-            const COMMON: u32 = 28_224_000;
+            use codec_common::audio::COMMON_AUDIO_TIMESCALE as COMMON;
             if !COMMON.is_multiple_of(rate) || (self.ticks > 0 && !COMMON.is_multiple_of(scale)) {
                 return Err(AnalyzerError::InvalidRange(
                     "Incompatible audio clock".into(),

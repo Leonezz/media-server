@@ -12,7 +12,14 @@ use crate::{
     FrameType,
     errors::{CodecCommonError, CodecCommonResult},
 };
+mod adts;
 pub mod reader;
+
+pub use adts::{AdtsBlockFormat, AdtsStream, adts_frame_ticks};
+
+/// Least common multiple of the indexed AAC and MPEG audio rates.
+/// Accumulate in this domain when a recording can change sample rate.
+pub const COMMON_AUDIO_TIMESCALE: u32 = 28_224_000;
 
 pub use codec_identity::AudioCodecCommon;
 
