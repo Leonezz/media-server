@@ -237,6 +237,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn source_picture_timing_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.source_timing.source(layer, true)
     }
+    /// Local sampling phase declaration, including partial coverage.
+    /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
+    pub fn phase_indication_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.phase.source(layer, true)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {

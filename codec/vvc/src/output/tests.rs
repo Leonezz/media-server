@@ -15,6 +15,7 @@ mod layered;
 mod masks;
 mod omni;
 mod packing;
+mod phase;
 mod regions;
 mod source_timing;
 mod subpictures;

@@ -167,6 +167,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn source_picture_timing_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.source_timing.source(layer, false)
     }
+    /// Local sampling phase declaration, including partial coverage.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn phase_indication_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.phase.source(layer, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -416,6 +421,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// is in the entire AU and the offset in the NAL's logical RBSP.
     pub fn source_picture_timing_update(&self) -> Option<(usize, u32)> {
         self.targets.source_timing.source(self.layer_id(), false)
+    }
+    /// Local sampling phase declaration, including partial coverage.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn phase_indication_update(&self) -> Option<(usize, u32)> {
+        self.targets.phase.source(self.layer_id(), false)
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.

@@ -10,6 +10,7 @@ mod film_grain;
 mod layered;
 mod masks;
 mod omni;
+mod phase;
 mod references;
 mod refresh;
 mod regions;
@@ -155,6 +156,9 @@ pub struct VvcOutputBatch<T> {
     /// order. Rotation precedes horizontal mirroring. Includes inherited
     /// declarations, partial coverage and cancellations.
     pub display_orientation: Vec<VvcDisplayOutput<T, codec_h26x::VvcDisplayOrientation>>,
+    /// H.274 §8.29.2. Luma phase declarations for released pictures of
+    /// the same layer, CLVS and cropped luma dimensions as the source.
+    pub phase_indication: Vec<VvcDisplayOutput<T, codec_h26x::VvcPhaseIndication>>,
     /// H.274 §8.17.2. SARI in release order, with the same scope rules
     /// as orientation. In the absence of an override or after cancellation
     /// the applicable VUI remains the baseline.
@@ -203,6 +207,7 @@ impl<T> VvcOutputBatch<T> {
             frame_packing: Vec::new(),
             omnidirectional: Vec::new(),
             display_orientation: Vec::new(),
+            phase_indication: Vec::new(),
             sample_aspect_ratio: Vec::new(),
             content_colour_volume: Vec::new(),
             source_picture_timing: Vec::new(),

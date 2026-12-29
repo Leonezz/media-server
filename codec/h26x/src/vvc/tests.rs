@@ -2,6 +2,7 @@ mod acquisition;
 mod annotated_regions;
 mod colour_transform;
 mod depth;
+mod encoder_optimization;
 mod film_grain;
 mod indications;
 mod luminance;
@@ -698,6 +699,36 @@ fn display_orientation_uses_table_19_before_horizontal_mirroring() {
         assert_eq!(transform.mirrors_horizontally(), mirror);
         assert_eq!(usize::from(u8::from(transform)), id);
     }
+}
+
+#[test]
+fn reduced_resolution_phase_keeps_its_raw_spacing_position_and_omitted_target() {
+    // VTM 24.0 PI for the half-size RPR picture. An EPB precedes ver_phase_num.
+    let original = [212, 4, 0, 0, 3, 1, 0, 0x80];
+    let (sei, tree) = valid(Prefix, &original);
+    let (header, offset, ..) = sei.layer_payloads(0).next().unwrap();
+    let expected = VvcPhaseIndication {
+        pi_hor_phase_num: 0,
+        pi_hor_phase_den_minus1: 0,
+        pi_ver_phase_num: 1,
+        pi_ver_phase_den_minus1: 0,
+    };
+    assert_eq!(sei.phase_indication_at(header, offset), Some(expected));
+    let y = node(&tree, "pi_ver_phase_num");
+    assert_eq!(y.span.start, BitPos::new(5, 0));
+    assert_eq!(tree.node_at_bit(y.span.start), BitHit::Node(y.id));
+    assert_eq!(
+        plain(Suffix, &original)
+            .unwrap()
+            .phase_indication_at(header, offset),
+        None
+    );
+    let mut raw = [42, 1, 0x55].repeat(MAX_SEI_MESSAGES);
+    raw.extend([133, 7, 0x30, 212, 4, 0, 0, 1, 0, 0x80]);
+    let m = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+    let (h, at, ..) = m.layer_payloads(0).next().unwrap();
+    assert_eq!(at as usize, 3 * MAX_SEI_MESSAGES + 5);
+    assert_eq!(m.phase_indication_at(h, at), Some(expected));
 }
 
 #[test]

@@ -918,6 +918,9 @@ impl<'a> AuSei<'a> {
             if let Some(update) = messages.alpha_channel_at(header, offset) {
                 self.targets.alpha.insert(layers, whole, source, update);
             }
+            if let Some(update) = messages.phase_indication_at(header, offset) {
+                self.targets.phase.insert(layers, whole, source, update);
+            }
             if let Some(update) = messages.display_orientation_at(header, offset) {
                 self.targets
                     .orientation

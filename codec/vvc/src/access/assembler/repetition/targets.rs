@@ -36,10 +36,19 @@ pub(crate) struct OutputSignals<'a> {
     pub alpha: Local<VvcAlphaSignal>,
     pub grain: Local<VvcFilmGrainSignal>,
     pub orientation: Local<VvcDisplayUpdate<VvcDisplayOrientation>>,
+    pub phase: Local<codec_h26x::VvcPhaseIndication>,
     pub aspect_ratio: Local<VvcDisplayUpdate<VvcSampleAspectRatio>>,
     pub masks: MaskInput<'a>,
     pub regions: Local<VvcAnnotatedRegionsRef<'a>>,
     pub cropped_grid: (u32, u32),
+}
+
+impl OutputSignals<'_> {
+    /// D.12.12 and D.12.14 use cropped luma dimensions. The annotated
+    /// regions grid above may be subsampled.
+    pub(crate) fn cropped_luma(&self) -> Option<(u32, u32)> {
+        self.omni.grid.map(|g| g.size)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +68,7 @@ pub(in crate::access) struct PictureTargets {
     pub(in crate::access) alpha: Targets<VvcAlphaSignal>,
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) orientation: Targets<VvcDisplayUpdate<VvcDisplayOrientation>>,
+    pub(in crate::access) phase: Targets<codec_h26x::VvcPhaseIndication>,
     pub(in crate::access) aspect_ratio: Targets<VvcDisplayUpdate<VvcSampleAspectRatio>>,
     pub(in crate::access) masks: Targets,
     pub(in crate::access) regions: Targets,
@@ -88,6 +98,7 @@ impl PictureTargets {
             alpha: Targets::new(present),
             grain: Targets::new(present),
             orientation: Targets::new(present),
+            phase: Targets::new(present),
             aspect_ratio: Targets::new(present),
             masks: Targets::new(present),
             regions: Targets::new(present),
@@ -118,6 +129,7 @@ impl PictureTargets {
             + self.alpha.retained_heap_bytes()
             + self.grain.retained_heap_bytes()
             + self.orientation.retained_heap_bytes()
+            + self.phase.retained_heap_bytes()
             + self.aspect_ratio.retained_heap_bytes()
             + self.masks.retained_heap_bytes()
             + self.regions.retained_heap_bytes()
@@ -166,6 +178,7 @@ impl PictureTargets {
             alpha: self.alpha.local(layer),
             grain: self.grain.local(layer),
             orientation: self.orientation.local(layer),
+            phase: self.phase.local(layer),
             aspect_ratio: self.aspect_ratio.local(layer),
             masks: MaskInput {
                 layers: self.masks.layers,

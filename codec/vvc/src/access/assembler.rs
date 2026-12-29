@@ -571,6 +571,13 @@ impl<T> VvcAccessUnit<T> {
             .source_timing
             .source(self.picture.header.nuh_layer_id, false)
     }
+    /// Local sampling phase declaration, including partial coverage.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn phase_indication_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .phase
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self) -> Option<(usize, u32)> {

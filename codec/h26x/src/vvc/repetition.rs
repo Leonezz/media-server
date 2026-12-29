@@ -120,6 +120,7 @@ pub(super) enum PictureSignal {
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
     Orientation(VvcDisplayUpdate<VvcDisplayOrientation>),
+    Phase(super::VvcPhaseIndication),
     AspectRatio(VvcDisplayUpdate<VvcSampleAspectRatio>),
     Rap(VvcDependentRap),
     Regions(Option<super::annotated_regions::VvcRegionSummary>),
@@ -147,6 +148,7 @@ impl PictureSignal {
             SeiData::Codec(VvcSeiPayload::DisplayOrientation(info)) => {
                 Some(Self::Orientation(VvcDisplayUpdate::decoded(*info)))
             }
+            SeiData::Codec(VvcSeiPayload::PhaseIndication(info)) => Some(Self::Phase(*info)),
             SeiData::Codec(VvcSeiPayload::SampleAspectRatio(info)) => {
                 Some(Self::AspectRatio(VvcDisplayUpdate::decoded(*info)))
             }
@@ -402,6 +404,25 @@ impl VvcSeiMessages {
             },
             ArraySignal::from_data,
         )
+    }
+
+    /// H.274 §8.29.2 sampling phase, including nested and detail-omitted
+    /// messages at logical payload offsets from [`Self::layer_payloads`].
+    pub fn phase_indication_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<super::VvcPhaseIndication> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::PhaseIndication)
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Phase(info) => Some(info),
+            _ => None,
+        }
     }
 
     /// H.274 §8.25 update at a logical offset returned by [`Self::layer_payloads`].

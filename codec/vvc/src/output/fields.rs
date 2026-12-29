@@ -3,7 +3,7 @@
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
     VvcFilmGrainOutput, VvcFilmGrainState, VvcFramePackingOutput, VvcOrderSignal, VvcOutputBatch,
-    VvcSeiSource, masks, omni,
+    VvcSeiSource, masks, omni, phase,
 };
 use crate::{
     VvcLayerId,
@@ -234,6 +234,7 @@ struct Clvs<T> {
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
     orientation: Persistent<T, VvcDisplayState<VvcDisplayOrientation>>,
+    phase: Option<phase::History<T>>,
     aspect_ratio: Persistent<T, VvcDisplayState<VvcSampleAspectRatio>>,
     alpha: Persistent<T, VvcAlphaState>,
     masks: Option<Box<masks::History<T>>>,
@@ -252,6 +253,7 @@ pub(super) struct Queued {
     source_timing: Option<(usize, u32, VvcDisplayState<VvcSourcePictureTiming>)>,
     source_timing_excluded: bool,
     orientation: Option<(usize, u32, VvcDisplayState<VvcDisplayOrientation>)>,
+    phase: phase::Queued,
     aspect_ratio: Option<(usize, u32, VvcDisplayState<VvcSampleAspectRatio>)>,
     alpha: Option<(usize, u32, VvcAlphaState)>,
     alpha_conflicts: u8,
@@ -264,6 +266,7 @@ pub(super) struct Queued {
 pub(super) struct Histories<T> {
     slots: Vec<Option<Clvs<T>>>,
     omni_ordinal: u64,
+    phase_entries: usize,
     budget: masks::Budget,
 }
 
@@ -272,6 +275,7 @@ impl<T> Default for Histories<T> {
         Self {
             slots: Vec::new(),
             omni_ordinal: 0,
+            phase_entries: 0,
             budget: masks::Budget::default(),
         }
     }
@@ -318,6 +322,7 @@ impl<T: Copy> Histories<T> {
                     volume: Persistent(None),
                     source_timing: Persistent(None),
                     orientation: Persistent(None),
+                    phase: None,
                     aspect_ratio: Persistent(None),
                     alpha: Persistent(None),
                     masks: None,
@@ -338,6 +343,7 @@ impl<T: Copy> Histories<T> {
             source_timing: input.source_timing.map(VvcDisplayState::capture),
             source_timing_excluded: input.source_timing_excluded,
             orientation: input.orientation.map(VvcDisplayState::capture),
+            phase: phase::Queued::capture(input),
             aspect_ratio: input.aspect_ratio.map(VvcDisplayState::capture),
             alpha: VvcAlphaState::capture(input),
             alpha_conflicts: input.alpha_conflicts,
@@ -360,6 +366,7 @@ impl<T: Copy> Histories<T> {
             source_timing,
             source_timing_excluded,
             orientation,
+            phase,
             aspect_ratio,
             alpha,
             alpha_conflicts,
@@ -449,6 +456,12 @@ impl<T: Copy> Histories<T> {
                 .source_picture_timing
                 .push(VvcDisplayOutput { id, source, state });
         }
+        phase.release(
+            id,
+            &mut clvs.phase,
+            &mut self.phase_entries,
+            &mut batch.phase_indication,
+        )?;
         clvs.orientation.display(
             id,
             orientation,
@@ -482,6 +495,9 @@ impl<T: Copy> Histories<T> {
     fn close(&mut self, slot: usize) -> OutputResult<T, ()> {
         let clvs = self.slots[slot].take().expect("active or queued CLVS");
         clvs.previous.close()?;
+        if let Some(history) = clvs.phase {
+            self.phase_entries -= history.len();
+        }
         if let Some(history) = clvs.masks {
             history.retire(&mut self.budget);
         }
@@ -496,6 +512,7 @@ impl<T: Copy> Histories<T> {
             }
         }
         self.slots.clear();
+        self.phase_entries = 0;
         self.budget = masks::Budget::default();
         Ok(())
     }
