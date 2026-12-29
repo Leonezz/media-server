@@ -202,6 +202,7 @@ pub(super) fn expand_inspect_label(input: &DeriveInput) -> syn::Result<TokenStre
     };
     let mut rename_rule = RenameRule::Verbatim;
     let mut table = None;
+    let mut entries = Vec::new();
     let mut refs = References::default();
     for meta in attributes(&input.attrs)? {
         match &meta {
@@ -211,9 +212,36 @@ pub(super) fn expand_inspect_label(input: &DeriveInput) -> syn::Result<TokenStre
             Meta::NameValue(nv) if nv.path.is_ident("table") && table.is_none() => {
                 table = Some(extract_str_lit(&nv.value)?);
             }
+            Meta::NameValue(nv) if nv.path.is_ident("reserved") => {
+                // Closed enums reject these codes. Include them in the field's
+                // table without introducing a constructible reserved variant.
+                let key = match ungroup(&nv.value) {
+                    Expr::Range(_) => Key::range(&nv.value)?,
+                    _ => {
+                        let n = number(&nv.value)?;
+                        Key::Number(n, n)
+                    }
+                };
+                let code = key.tokens();
+                entries.push((
+                    key,
+                    quote! {
+                        ::wire_codec::ValueInfo {
+                            key: #code, label: "Reserved", summary: ::core::option::Option::None,
+                            status: ::wire_codec::ValueStatus::Reserved, refs: &[],
+                        }
+                    },
+                ));
+            }
             _ if refs.parse(&meta)? => {}
             _ => return Err(Error::new_spanned(meta, "invalid inspect table option")),
         }
+    }
+    if table.is_none() && !entries.is_empty() {
+        return Err(Error::new_spanned(
+            enum_ident,
+            "reserved codes require an inspect table",
+        ));
     }
     if table.is_none() && !refs.is_empty() {
         return Err(Error::new_spanned(
@@ -224,7 +252,6 @@ pub(super) fn expand_inspect_label(input: &DeriveInput) -> syn::Result<TokenStre
 
     let mut labels = Vec::new();
     let mut lookups = Vec::new();
-    let mut entries = Vec::new();
     for variant in &de.variants {
         let name = &variant.ident;
         let pattern = match &variant.fields {
