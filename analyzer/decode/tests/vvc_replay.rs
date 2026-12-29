@@ -611,6 +611,45 @@ fn long_term_reference_survives_a_matching_lsb_and_reverse_seek() {
 }
 
 #[test]
+fn a_picture_limit_preserves_vvc_syntax_and_the_next_restart() {
+    use codec_vvc::decode::DecodeError;
+
+    for source in [
+        &include_bytes!("../../../codec/vvc/tests/vtm-wpp-slices-joint128-closed-alf.vvc")[..],
+        &include_bytes!("../../../codec/vvc/tests/vtm-wpp-slices-joint128-closed-sao.vvc")[..],
+        &include_bytes!("../../../codec/vvc/tests/vtm-wpp-slices-joint128-only-sao.vvc")[..],
+    ] {
+        let s = open("limit.vvc", [source, VTM].concat());
+        let frames = assemblies(&s).unwrap().frames();
+        let first = frames[0].record;
+        assert!(s.reference_lists(first).is_some());
+        assert!(s.reference_error(first).is_none());
+        assert!(!frames[0].reconstruction_supported);
+        let mut cursor = playback().video();
+        for _ in 0..2 {
+            let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, 0) else {
+                panic!("decoded a picture over the filter budget")
+            };
+            assert_eq!(missing_prereq.frame_id(), first);
+            assert_eq!(missing_prereq.stage(), "picture.preflight");
+            assert_eq!(missing_prereq.summary(), DecodeError::Limit.to_string());
+            assert_eq!(
+                yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
+                "vvc.limit"
+            );
+            assert!(matches!(
+                yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+                Some(DecodeError::Limit)
+            ));
+            assert_eq!(
+                ready(&mut cursor, &s, 1),
+                ready(&mut playback().video(), &open("idr.vvc", VTM.to_vec()), 0)
+            );
+        }
+    }
+}
+
+#[test]
 fn same_region_subblocks_survive_cold_replay_without_prerequisite_maps() {
     use analyzer_playback::model::SpatialMotion;
 

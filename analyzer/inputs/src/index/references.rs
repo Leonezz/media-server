@@ -22,6 +22,7 @@ use codec_vvc::{
     access::{
         VvcLayeredAccessUnit, VvcPictureHeader, VvcReferenceScale, VvcSliceHeader, VvcSliceType,
     },
+    decode::DecodeError as VvcDecodeError,
     output::{
         VvcLayeredOutputOrder, VvcOutputBatch, VvcOutputOrder, VvcPendingOutput,
         VvcPictureOutputBatch, VvcReferenceSource, VvcReferenceTarget,
@@ -252,14 +253,72 @@ pub struct VvcResampledReference {
 pub(crate) struct VvcReferenceIndex {
     pub lists: ReferenceIndex,
     pub resampling: HashMap<SubUnitId, Arc<[VvcResampledReference]>>,
+    blocked: HashMap<FrameId, VvcBlocker>,
 }
 
 impl VvcReferenceIndex {
+    pub fn preflight_error(&self, frame: FrameId) -> Option<(FrameId, VvcDecodeError)> {
+        Some(match *self.blocked.get(&frame)? {
+            VvcBlocker::Limit(at) => (at, VvcDecodeError::Limit),
+            VvcBlocker::Unsupported(at, why) => (at, VvcDecodeError::Unsupported(why)),
+        })
+    }
+
     pub fn replay_start(&self, frame: FrameId) -> Option<FrameId> {
         match self.lists.picture(frame)?.details {
             PictureDetails::ReferenceSet { decode_start, .. } => decode_start,
             PictureDetails::FrameNumber { .. } => None,
         }
+    }
+}
+
+// A valid reference graph need not have a supported reconstruction. Retain
+// only static preflight reasons, never a bitstream or a backend error.
+#[derive(Debug, Clone, Copy)]
+enum VvcBlocker {
+    Limit(FrameId),
+    Unsupported(FrameId, &'static str),
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+enum VvcReplay {
+    #[default]
+    Missing,
+    From(FrameId),
+    Blocked(VvcBlocker),
+}
+
+impl VvcReplay {
+    fn reject(&mut self, frame: FrameId, error: &VvcDecodeError) {
+        // Once synchronization is lost, subsequent pictures usually report
+        // MissingReference. Preserve the original reason until a new CVS.
+        if !matches!(self, Self::Blocked(_)) {
+            *self = match error {
+                VvcDecodeError::Limit => Self::Blocked(VvcBlocker::Limit(frame)),
+                VvcDecodeError::Unsupported(why) => {
+                    Self::Blocked(VvcBlocker::Unsupported(frame, why))
+                }
+                _ => Self::Missing,
+            };
+        }
+    }
+
+    /// Resolve APS history only for pictures that can actually be replayed.
+    fn bind<'a, S>(
+        &mut self,
+        starts: &mut VvcSuffixStarts,
+        required: impl Iterator<Item = &'a VvcNalUnit>,
+        units: &[(VvcNalUnit, S)],
+    ) -> bool {
+        if let Self::From(start) = *self {
+            if let Some(anchor) = suffix_anchor(starts, start, required, units) {
+                *self = Self::From(anchor);
+                return true;
+            }
+            *self = Self::Missing;
+        }
+        starts.clear();
+        false
     }
 }
 
@@ -270,11 +329,10 @@ type VvcSuffixStarts = imbl::OrdMap<(VvcApsType, u8), FrameId>;
 // even when the consumer is the last PU and the producer was hidden.
 fn suffix_anchor<'a, S>(
     starts: &mut VvcSuffixStarts,
-    start: Option<FrameId>,
+    mut start: FrameId,
     required: impl Iterator<Item = &'a VvcNalUnit>,
     units: &[(VvcNalUnit, S)],
 ) -> Option<FrameId> {
-    let mut start = start?;
     for nal in required {
         let VvcSyntax::Aps(aps) = nal.syntax() else {
             unreachable!("required suffix APS")
@@ -303,7 +361,7 @@ pub(crate) struct VvcReferenceTracker {
     order: VvcOutputOrder<VvcPictureId>,
     support: codec_vvc::decode::DecodeSupport,
     previous: Arc<[DpbEntry]>,
-    decode_start: Option<FrameId>,
+    replay: VvcReplay,
     // Only suffix APS values actually delivered during a proven replay.
     suffix_starts: VvcSuffixStarts,
 }
@@ -343,27 +401,31 @@ impl VvcReferenceTracker {
         batch: &VvcOutputBatch<VvcPictureId>,
         has_parameters: bool,
     ) {
-        // A missing parameter, unsupported picture or unavailable reference
-        // breaks the whole replay path. Keep indexing syntax and outputs.
-        if !has_parameters
-            || codec_vvc::decode::check_limits(au.config()).is_err()
-            || self.support.advance(au, batch).is_err()
-        {
-            self.decode_start = None;
-        } else if batch.reset {
-            // A live CRA keeps its earlier RASL dependencies. Only a CLVSS
-            // can introduce a new anchor.
-            self.decode_start = au.is_decoding_refresh().then_some(frame);
+        if batch.reset {
+            // A live CRA keeps its earlier RASL dependencies. Only a
+            // CLVSS can introduce a new anchor.
+            self.replay = if au.is_decoding_refresh() {
+                VvcReplay::From(frame)
+            } else {
+                VvcReplay::Missing
+            };
         }
-        self.decode_start = suffix_anchor(
+        if has_parameters {
+            if let Err(error) = codec_vvc::decode::check_limits(au.config())
+                .and_then(|()| self.support.advance(au, batch))
+            {
+                self.replay.reject(frame, &error);
+            }
+        } else if matches!(self.replay, VvcReplay::From(_)) {
+            // A missing source invalidates an anchor, not an earlier rejection.
+            self.replay = VvcReplay::Missing;
+        }
+        if !self.replay.bind(
             &mut self.suffix_starts,
-            self.decode_start,
             au.required_suffix_aps(),
             au.units(),
-        );
-        if self.decode_start.is_none() {
+        ) {
             self.support = codec_vvc::decode::DecodeSupport::default();
-            self.suffix_starts.clear();
         }
     }
 
@@ -414,7 +476,7 @@ impl VvcReferenceTracker {
             },
             &batch,
             dpb,
-            self.decode_start,
+            self.replay,
             origin,
         );
         Some(batch)
@@ -427,7 +489,7 @@ impl VvcReferenceTracker {
 pub(crate) struct VvcLayeredReferenceTracker {
     order: VvcLayeredOutputOrder<VvcPictureId>,
     support: codec_vvc::decode::LayeredDecodeSupport,
-    decode_start: Option<FrameId>,
+    replay: VvcReplay,
     suffix_starts: VvcSuffixStarts,
     position: Option<VvcAssemblyPosition>,
     previous: Arc<[DpbEntry]>,
@@ -497,21 +559,20 @@ impl VvcLayeredReferenceTracker {
         self.position = Some(au.position());
         // The caller has already bound every active set to its physical
         // origin. Preflight the entire AU before publishing its first PU.
-        let decode_error = self.support.advance(au, &batches).err();
-        if decode_error.is_some() {
-            self.decode_start = None;
-        } else if au.starts_cvs() {
-            self.decode_start = Some(ids[0].frame);
+        if au.starts_cvs() {
+            self.replay = VvcReplay::From(ids[0].frame);
         }
-        self.decode_start = suffix_anchor(
+        let decode_error = self.support.advance(au, &batches).err().map(|error| {
+            let at = error.picture_index.map_or(ids[0].frame, |i| ids[i].frame);
+            self.replay.reject(at, &error.source);
+            error.source
+        });
+        if !self.replay.bind(
             &mut self.suffix_starts,
-            self.decode_start,
             au.required_suffix_aps().map(|(_, set)| set),
             au.units(),
-        );
-        if self.decode_start.is_none() {
+        ) {
             self.support = codec_vvc::decode::LayeredDecodeSupport::default();
-            self.suffix_starts.clear();
         }
         for (i, (pu, result)) in au.pictures().zip(&batches).enumerate() {
             // A CLVSS of just one layer retains the remaining layers' DPB.
@@ -532,7 +593,7 @@ impl VvcLayeredReferenceTracker {
                 },
                 &result.batch,
                 dpb,
-                self.decode_start,
+                self.replay,
                 |i| pu.units()[i].1,
             );
         }
@@ -582,9 +643,17 @@ impl VvcReferenceIndex {
         pu: VvcPicture<'_, S>,
         batch: &VvcOutputBatch<VvcPictureId>,
         dpb: DpbTransition,
-        decode_start: Option<FrameId>,
+        replay: VvcReplay,
         origin: impl Fn(usize) -> SubUnitId,
     ) {
+        let decode_start = match replay {
+            VvcReplay::From(start) => Some(start),
+            VvcReplay::Blocked(reason) => {
+                self.blocked.insert(frame, reason);
+                None
+            }
+            VvcReplay::Missing => None,
+        };
         let (rps, slices) = vvc_slices(&pu, batch, origin, self);
         let ph = &pu.ph.prefix;
         let picture = PictureReferences {
@@ -1097,6 +1166,49 @@ mod tests {
             raw.extend_from_slice(nal);
         }
         ByteSource::from_bytes("bframes.h264", raw.into())
+    }
+
+    #[test]
+    fn a_gap_in_parameter_origins_preserves_the_first_replay_failure_until_reset() {
+        use codec_vvc::{VvcAccessUnitAssembler, VvcAnnexB};
+        use wire_codec::WireDecode;
+
+        let stream = VvcAnnexB::decode_exact(&include_bytes!("../../tests/vtm.vvc")[..]).unwrap();
+        let mut assembler = VvcAccessUnitAssembler::default();
+        let mut pictures = Vec::new();
+        for unit in stream.units() {
+            pictures.extend(assembler.push(unit.nal.clone(), ()).unwrap());
+        }
+        pictures.extend(assembler.finish().unwrap());
+        let mut tracker = VvcReferenceTracker::default();
+        let mut index = VvcReferenceIndex::default();
+        // Exercise origin availability independently of the syntax reader. The
+        // decoder knows the PPS, but the recording may not own its source.
+        for (n, (picture, origins)) in [(0, true), (1, false), (2, true), (0, false), (0, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let frame = FrameId(n as u32);
+            let id = VvcPictureId {
+                frame,
+                unit: SubUnitId(n as u32),
+            };
+            tracker
+                .observe(&mut index, &pictures[picture], id, origins, |_| id.unit)
+                .unwrap();
+            match n {
+                0 => tracker.replay.reject(frame, &VvcDecodeError::Limit),
+                1 | 2 => assert!(matches!(
+                    index.preflight_error(frame),
+                    Some((FrameId(0), VvcDecodeError::Limit))
+                )),
+                3 => {
+                    assert!(index.preflight_error(frame).is_none());
+                    assert!(index.replay_start(frame).is_none());
+                }
+                _ => assert_eq!(index.replay_start(frame), Some(frame)),
+            }
+        }
     }
 
     #[test]

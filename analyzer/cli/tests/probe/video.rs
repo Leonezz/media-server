@@ -446,6 +446,43 @@ fn av2_pixel_selection_retains_each_occurrence_and_does_not_invent_ivf_pts() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn vvc_frame_reports_the_preflight_cause_and_its_source_picture() {
+    for (file, selector, index, record, detail) in [
+        (
+            "vtm-wpp-slices-joint128-closed-alf.vvc",
+            "--display",
+            "0",
+            4,
+            "VVC reconstruction exceeds the picture or reference buffer limit",
+        ),
+        (
+            "vtm-spatial.vvc",
+            "--picture",
+            "5",
+            12,
+            "unsupported VVC reconstruction feature: reference picture resampling",
+        ),
+    ] {
+        let file = format!("../../codec/vvc/tests/{file}");
+        let output = Command::new(env!("CARGO_BIN_EXE_yams-probe"))
+            .args(["video", "frame", &file, selector, index])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(4), "{text}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            text.contains(&format!(
+                "frame #{record} could not be decoded at picture.preflight"
+            )),
+            "{text}"
+        );
+        assert!(text.contains(detail), "{text}");
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn vvc_layer_selection_decodes_only_its_own_physical_picture() {
     let file = "../../codec/vvc/tests/vtm-ols.vvc";
     for (point, selected, excluded) in [("0:0", 7, "13"), ("1:0", 13, "7")] {

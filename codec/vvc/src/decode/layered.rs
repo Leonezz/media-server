@@ -38,8 +38,14 @@ impl LayeredDecodeSupport {
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         batches: &[VvcPictureOutputBatch<T>],
-    ) -> Result<(), DecodeError> {
-        self.plan(au, batches, &mut None).map(drop)
+    ) -> Result<(), LayeredDecodeError> {
+        let mut picture_index = None;
+        self.plan(au, batches, &mut picture_index)
+            .map(drop)
+            .map_err(|source| LayeredDecodeError {
+                picture_index,
+                source,
+            })
     }
 
     fn plan<S, T: Copy + Eq>(
@@ -517,7 +523,6 @@ use std::{
 
 /// A failed AU never returns a partial set of pictures. When known, the
 /// index identifies the failing PU in `VvcLayeredAccessUnit::pictures`.
-#[cfg(feature = "decode")]
 #[derive(Debug, thiserror::Error)]
 #[error("{source}")]
 pub struct LayeredDecodeError {

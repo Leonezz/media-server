@@ -365,6 +365,15 @@ impl AssemblyIndex {
         &self.frames
     }
 
+    /// The first known reconstruction limit or unsupported feature on the
+    /// selected VVC picture's dependency path. Syntax remains available.
+    pub fn vvc_preflight_error(
+        &self,
+        frame: FrameId,
+    ) -> Option<(FrameId, codec_vvc::decode::DecodeError)> {
+        self.vvc_references.preflight_error(frame)
+    }
+
     /// Entries with RprConstraintsActiveFlag in the two RPLs of this VCL
     /// NAL. A PH or a slice with only ordinary references has no entries.
     pub fn vvc_resampled_references(&self, slice: SubUnitId) -> &[VvcResampledReference] {

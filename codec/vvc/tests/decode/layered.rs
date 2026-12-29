@@ -132,10 +132,7 @@ fn seeded(data: &[u8], sets: &[codec_vvc::VvcNalUnit]) -> Vec<VvcLayeredAccessUn
     output
 }
 
-fn failure(
-    result: Result<Vec<Option<Picture>>, LayeredDecodeError>,
-    expected_index: Option<usize>,
-) -> DecodeError {
+fn failure<T>(result: Result<T, LayeredDecodeError>, expected_index: Option<usize>) -> DecodeError {
     let Err(error) = result else {
         panic!("unexpected partial or complete AU")
     };
@@ -567,20 +564,20 @@ fn inter_layer_prediction_requires_the_exact_earlier_pu_and_supported_geometry()
     let mut first = order.observe_au(&aus[0], &[0, 1]).unwrap();
     first[1].batch.references[0].lists[0][0].source = VvcReferenceSource::Picture { id: 1, poc: 0 };
     assert!(matches!(
-        support.advance(&aus[0], &first),
-        Err(DecodeError::MissingReference)
+        failure(support.advance(&aus[0], &first), Some(1)),
+        DecodeError::MissingReference
     ));
     let next = order.observe_au(&aus[1], &[2, 3]).unwrap();
     assert!(matches!(
-        support.advance(&aus[1], &next),
-        Err(DecodeError::MissingReference)
+        failure(support.advance(&aus[1], &next), None),
+        DecodeError::MissingReference
     ));
     // This sequence additionally uses ALF in the first scaled PU.
     let scaled = projected(SPATIAL);
     let first = order.observe_au(&scaled[0], &[0, 1]).unwrap();
     assert!(matches!(
-        support.advance(&scaled[0], &first),
-        Err(DecodeError::Unsupported("reference picture resampling"))
+        failure(support.advance(&scaled[0], &first), Some(1)),
+        DecodeError::Unsupported("reference picture resampling")
     ));
     let mut decoder = LayeredDecoder::default();
     assert!(matches!(
@@ -620,22 +617,22 @@ fn a_dependent_ilrp_reads_the_middle_picture_in_this_au_on_both_lists() {
             wrong[2].batch.references[0].lists[1][0].source =
                 VvcReferenceSource::Picture { id: ids[0], poc: 0 };
             assert!(matches!(
-                support.advance(au, &wrong),
-                Err(DecodeError::MissingReference)
+                failure(support.advance(au, &wrong), Some(2)),
+                DecodeError::MissingReference
             ));
             // Substituting the whole pair of bindings would make the
             // target layer and source ID agree, but not the selected RPL.
             wrong[2].batch.references = batches[1].batch.references.clone();
             assert!(matches!(
-                support.advance(au, &wrong),
-                Err(DecodeError::MissingReference)
+                failure(support.advance(au, &wrong), Some(2)),
+                DecodeError::MissingReference
             ));
             // The active prefix in the real slice still includes L1[0].
             wrong[2].batch.references = batches[2].batch.references.clone();
             wrong[2].batch.references[0].lists[1][0].active = false;
             assert!(matches!(
-                support.advance(au, &wrong),
-                Err(DecodeError::MissingReference)
+                failure(support.advance(au, &wrong), Some(2)),
+                DecodeError::MissingReference
             ));
         }
         support.advance(au, &batches).unwrap();
@@ -722,8 +719,8 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
                 r.collocated = Some(middle.lists[0][0].source);
                 r.lists[1][0].source = r.collocated.unwrap();
                 assert!(matches!(
-                    support.clone().advance(au, &wrong),
-                    Err(DecodeError::MissingReference)
+                    failure(support.clone().advance(au, &wrong), Some(2)),
+                    DecodeError::MissingReference
                 ));
             } else if i == 1 {
                 // L0[0] and L1[0] differ only in the explicit RPL. Both
@@ -731,24 +728,24 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
                 assert_eq!(refs.lists[0][0].source.id(), Some(ids[2] - 3));
                 let mut wrong = batches.clone();
                 wrong[2].batch.references[0].collocated = Some(refs.lists[1][1].source);
-                let reject = |wrong: &[_]| {
+                let reject = |wrong: &[_], index| {
                     assert!(matches!(
-                        support.clone().advance(au, wrong),
-                        Err(DecodeError::MissingReference)
+                        failure(support.clone().advance(au, wrong), Some(index)),
+                        DecodeError::MissingReference
                     ))
                 };
-                reject(&wrong);
+                reject(&wrong, 2);
                 // A consistent pair of forged source IDs still must not
                 // make the indirect ancestor the direct reference.
                 wrong[2].batch.references[0].lists[1][0].source = middle.lists[0][1].source;
                 wrong[2].batch.references[0].collocated = Some(middle.lists[0][1].source);
-                reject(&wrong);
+                reject(&wrong, 2);
                 let mut wrong = batches.clone();
                 wrong[1].batch.references[0].lists[0][1].source = refs.lists[0][1].source;
-                reject(&wrong);
+                reject(&wrong, 1);
                 wrong[1].batch.references[0].lists[0][1] = middle.lists[0][1];
                 wrong[1].batch.references[0].lists[0][1].active = false;
-                reject(&wrong);
+                reject(&wrong, 1);
             }
             support.advance(au, &batches).unwrap();
         }
@@ -1460,19 +1457,19 @@ fn scaled_prediction_checks_both_lists_against_the_actual_lower_picture() {
     let binding = &mut wrong_scale[1].batch.references[0].lists[1][0];
     binding.scale.as_mut().unwrap().x += 1;
     assert!(matches!(
-        support.advance(&aus[0], &wrong_scale),
-        Err(DecodeError::InconsistentPicture)
+        failure(support.advance(&aus[0], &wrong_scale), Some(1)),
+        DecodeError::InconsistentPicture
     ));
     support.advance(&aus[0], &first).unwrap();
     let mut mixed = next.clone();
     mixed[1].batch.references[0].lists[1][0].target = VvcReferenceTarget::ShortTerm(0);
     assert!(matches!(
-        support.advance(&aus[1], &mixed),
-        Err(DecodeError::MissingReference)
+        failure(support.advance(&aus[1], &mixed), Some(1)),
+        DecodeError::MissingReference
     ));
     assert!(matches!(
-        support.advance(&aus[1], &next),
-        Err(DecodeError::MissingReference)
+        failure(support.advance(&aus[1], &next), None),
+        DecodeError::MissingReference
     ));
     support.advance(&aus[0], &first).unwrap();
     support.advance(&aus[1], &next).unwrap();
@@ -1494,13 +1491,13 @@ fn dependent_temporal_prediction_uses_the_bound_colpic_and_resets_on_a_gap() {
     // The hidden base has the same POC, with a different record.
     second[0].batch.references[0].collocated = Some(VvcReferenceSource::Picture { id: 0, poc: 0 });
     assert!(matches!(
-        support.advance(&aus[1], &second),
-        Err(DecodeError::MissingReference)
+        failure(support.advance(&aus[1], &second), Some(0)),
+        DecodeError::MissingReference
     ));
     second[0].batch.references[0].collocated = Some(VvcReferenceSource::Picture { id: 1, poc: 0 });
     assert!(matches!(
-        support.advance(&aus[1], &second),
-        Err(DecodeError::MissingReference)
+        failure(support.advance(&aus[1], &second), None),
+        DecodeError::MissingReference
     ));
     support.advance(&aus[0], &first).unwrap();
     support.advance(&aus[1], &second).unwrap();
@@ -1554,7 +1551,7 @@ fn mixed_lists_reject_a_substituted_collocated_slot() {
     local.source = VvcReferenceSource::Picture { id: 1, poc: 0 };
     let mut support = LayeredDecodeSupport::default();
     support.advance(&aus[0], &first).unwrap();
-    let err = support.advance(&aus[1], &next).unwrap_err();
+    let err = failure(support.advance(&aus[1], &next), Some(1));
     assert!(matches!(err, DecodeError::MissingReference), "{err:?}");
 }
 

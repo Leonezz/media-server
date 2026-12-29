@@ -1199,9 +1199,31 @@ fn later_pu_failure_cannot_publish_the_first_pu_or_reuse_its_checkpoint() {
             )
         );
     }
-    let scaled = open("scaled.vvc", ended(SPATIAL));
-    assert!(matches!(
-        select(&mut cursor, &scaled, 1),
-        DecodeState::Undecodable { .. }
-    ));
+}
+
+#[test]
+fn unsupported_layer_preflight_names_the_rejected_pu_across_dependent_pictures() {
+    use codec_vvc::decode::DecodeError;
+    // Seven PUs in the first CVS, followed by three complete two-layer AUs.
+    let s = open("scaled.vvc", ended(&[SPATIAL, ILRP].concat()));
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 13, "{:?}", s.diagnostics);
+    let control = open("recover.vvc", ILRP.to_vec());
+    let mut cursor = playback().video();
+    for i in [5, 1, 3, 6] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
+            panic!("decoded an unsupported enhancement PU {i}")
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[1].record);
+        assert_eq!(missing_prereq.stage(), "picture.preflight");
+        assert!(matches!(
+            yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+            Some(DecodeError::Unsupported("reference picture resampling"))
+        ));
+        assert!(s.reference_lists(frames[i].record).is_some());
+        assert_eq!(
+            ready(&mut cursor, &s, 8),
+            ready(&mut playback().video(), &control, 1)
+        );
+    }
 }

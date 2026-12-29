@@ -168,6 +168,11 @@ fn replay<D: Default>(
     // A VVC suffix APS belongs to an earlier picture even when a later IDR
     // itself has no need for it. Seek from the original delivery in that case.
     let anchor = if target.codec == analyzer_inputs::codecs::VVC {
+        // An unsupported AU has no checkpoint. Report the rejecting PU
+        // before a seek can turn that absence into a generic input error.
+        if let Some((frame, error)) = index.vvc_preflight_error(target.id) {
+            return Err(VideoIssue::from(error).at(frame, "picture.preflight"));
+        }
         session
             .reference_lists(target.id)
             .and_then(|lists| lists.replay_start(session, target.id))

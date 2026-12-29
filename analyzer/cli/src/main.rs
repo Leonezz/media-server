@@ -226,7 +226,7 @@ enum ProbeError {
     #[error("could not resolve --expand or --byte in this syntax")]
     Expand(#[from] ExpansionError),
     #[cfg(feature = "deep-analysis")]
-    #[error("frame #{} could not be decoded at {}", .0.frame_id().0, .0.stage())]
+    #[error("frame #{} could not be decoded at {} · {}", .0.frame_id().0, .0.stage(), .0.summary())]
     Frame(#[from] analyzer_playback::FrameError),
     #[cfg(feature = "deep-analysis")]
     #[error("could not inspect coding blocks for record #{} at {}", .0.frame_id().0, .0.stage())]

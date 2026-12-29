@@ -112,8 +112,9 @@ impl VideoIssue {
                 None => &"Video reference index unavailable",
             },
             VideoIssue::Vvc(source) => {
-                match find_source::<codec_vvc::decode::DecodeError>(source) {
-                    Some(error @ codec_vvc::decode::DecodeError::Unsupported(_)) => error,
+                use codec_vvc::decode::DecodeError;
+                match find_source::<DecodeError>(source) {
+                    Some(error @ (DecodeError::Limit | DecodeError::Unsupported(_))) => error,
                     _ => self,
                 }
             }
@@ -199,7 +200,10 @@ impl Diagnostic for VideoIssue {
             Self::VpConfig(_) => reason!("vp.config"),
             Self::Av1(source) => reason!(av1_failure(source).0),
             Self::Av2(source) => reason!(av2_failure(source).0),
-            Self::Vvc(_) => reason!("vvc.decoder"),
+            Self::Vvc(source) => match find_source::<codec_vvc::decode::DecodeError>(source) {
+                Some(codec_vvc::decode::DecodeError::Limit) => reason!("vvc.limit"),
+                _ => reason!("vvc.decoder"),
+            },
             Self::VvcHash(_) => reason!("vvc.hash_invalid"),
             Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
