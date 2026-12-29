@@ -3,6 +3,7 @@
 use super::*;
 
 mod buffering;
+mod picture_timing;
 
 const GROUPED: &[u8] = include_bytes!("../../../tests/vtm-grouped.vvc");
 const SEPARATE: &[u8] = include_bytes!("../../../tests/vtm-ols.vvc");

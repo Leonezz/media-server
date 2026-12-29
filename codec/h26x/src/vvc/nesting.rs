@@ -447,6 +447,11 @@ pub struct Timing {
 }
 
 impl Timing {
+    /// True even when a bounded BP payload was locally malformed.
+    pub fn has_buffering_period(self) -> bool {
+        self.bp
+    }
+
     /// Common picture timing applies to every OLS, even across layers.
     pub fn has_picture_timing(self) -> bool {
         self.pt

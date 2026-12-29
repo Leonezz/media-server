@@ -4,6 +4,7 @@
 mod buffering;
 mod du;
 mod operation;
+mod picture;
 pub(in crate::access) use buffering::{BpLimits, CvsBuffering};
 pub(in crate::access) use operation::BpPictures;
 use operation::VpsHrd;
@@ -14,7 +15,7 @@ use crate::{
     params::MAX_TEMPORAL_ID,
 };
 use bytes::Bytes;
-use codec_h26x::{VvcSeiMessages, VvcSeiTiming};
+use codec_h26x::{VvcPictureTimingLayout, VvcSeiMessages, VvcSeiTiming};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,7 @@ struct Ols {
     ordinary: [u64; MAX_TEMPORAL_ID as usize + 1],
     class: u16,
     hrd_index: Option<u8>,
+    zero_dpb: bool,
 }
 
 /// Retain membership, temporal selection and equivalence from the VPS
@@ -70,6 +72,15 @@ impl TimingOls {
                     ordinary,
                     class,
                     hrd_index: ols.vps_ols_timing_hrd_idx,
+                    zero_dpb: ols
+                        .dpb
+                        .and_then(|d| {
+                            video
+                                .dpb_parameters
+                                .get(usize::from(d.vps_ols_dpb_params_idx))
+                        })
+                        .and_then(|table| table.sublayers.last())
+                        .is_some_and(|d| d.dpb_max_dec_pic_buffering_minus1 == 0),
                 }
             })
             .collect();
@@ -197,6 +208,7 @@ pub(super) struct AuTiming<'a> {
     copies: HashMap<(u16, usize), DuCopies>,
     single: u64,
     prefix: du::Prefix,
+    pt: picture::Decoder,
     limits: Option<BpLimits>,
     cvs: Option<&'a mut CvsBuffering>,
     pub(super) pictures: Option<BpPictures<'a>>,
@@ -214,6 +226,7 @@ impl<'a> AuTiming<'a> {
             copies: HashMap::new(),
             single,
             prefix: du::Prefix::new(),
+            pt: picture::Decoder::default(),
             limits: map.video,
             cvs: None,
             pictures: None,
@@ -312,6 +325,7 @@ impl<'a> AuTiming<'a> {
             let duis = group
                 .decoding_units()
                 .map(|r| r.map(|(h, offset, info)| (h, offset, Some(info.dui_decoding_unit_idx))));
+            let mut pt = None;
             for (i, record) in regular.chain(duis).enumerate() {
                 let (header, offset, index) = record?;
                 if i != 0 {
@@ -319,6 +333,11 @@ impl<'a> AuTiming<'a> {
                 }
                 let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
                 let value = content.intern(header.kind, data);
+                if let Some(source) = group.picture_timing
+                    && source.rbsp_offset() == offset
+                {
+                    pt = Some((source, value));
+                }
                 for &id in ids {
                     let class = self.map.class(id);
                     let ids = parts(id);
@@ -377,6 +396,42 @@ impl<'a> AuTiming<'a> {
                         if let Some(cvs) = self.cvs.as_deref_mut() {
                             cvs.observe(bp, id, parts(id))?;
                         }
+                    }
+                }
+            }
+            if let (Some(cvs), Some(layers)) = (self.cvs.as_deref_mut(), self.layers)
+                && (group.timing.has_buffering_period() || pt.is_some())
+            {
+                let layout = group
+                    .buffering_period
+                    .map(VvcPictureTimingLayout::try_from)
+                    .transpose()?;
+                for &id in ids {
+                    let Some(limits) =
+                        self.map
+                            .pt_limits(id, layers, self.max_ctbs, self.pictures.as_mut())
+                    else {
+                        continue;
+                    };
+                    // A singleton layer proves overlap for ordering above,
+                    // but cannot widen a partial BP in another layer.
+                    let subpics = if self.map.layers(id).unwrap_or(layers) & !self.single == 0 {
+                        &[][..]
+                    } else {
+                        group.subpicture_ids
+                    };
+                    if group.timing.has_buffering_period() {
+                        // A malformed BP is local. Never decode a later PT
+                        // using this target's stale layout in its place.
+                        cvs.pt.set(id, subpics, layout)?;
+                    }
+                    if let Some((source, value)) = pt {
+                        cvs.pt.visit(id, subpics, content, |current| {
+                            if let Some(layout) = current {
+                                self.pt.check(nal, source, value, layout, limits)?;
+                            }
+                            Ok(())
+                        })?;
                     }
                 }
             }

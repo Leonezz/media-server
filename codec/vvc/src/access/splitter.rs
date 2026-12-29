@@ -38,18 +38,25 @@ struct Picture {
     required_htid_plus1: u8,
 }
 
+#[derive(Clone)]
+pub(super) struct SpsTiming {
+    pub hrd: Option<Arc<VvcTimingHrd>>,
+    pub field_seq: bool,
+    pub zero_dpb: bool,
+}
+
 struct SpsSyntax {
     order: OrderSyntax,
     single_subpicture: bool,
     limits: BpLimits,
-    timing: Option<Arc<VvcTimingHrd>>,
+    timing: SpsTiming,
 }
 
 pub(super) struct PhysicalPu {
-    pub timing: Option<Arc<VvcTimingHrd>>,
+    pub timing: SpsTiming,
     pub max_tid: u8,
     pub not_discardable: bool,
-    ctbs: u64,
+    pub ctbs: u64,
     single_subpicture: bool,
     pub start: usize,
     sps_updates: SpsUpdates,
@@ -767,7 +774,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         &mut self,
         vcl: &VvcNalUnit,
         standalone: Option<usize>,
-    ) -> VvcCodecResult<(Picture, PhysicalVideo, Option<Arc<VvcTimingHrd>>)> {
+    ) -> VvcCodecResult<(Picture, PhysicalVideo, SpsTiming)> {
         let nal = standalone.map_or(vcl, |i| &self.pending[i].0);
         let ph = nal.picture_header().expect("PH or embedded PH");
         let header = vcl.header();
@@ -833,7 +840,14 @@ impl<T> VvcAccessUnitSplitter<T> {
                         .as_ref()
                         .is_none_or(|layout| layout.regions.len() == 1),
                     limits: BpLimits::sequence(&sequence),
-                    timing: sequence.timing_hrd.map(Arc::new),
+                    timing: SpsTiming {
+                        field_seq: sequence.sps_field_seq_flag,
+                        zero_dpb: sequence
+                            .dpb_parameters
+                            .last()
+                            .is_some_and(|d| d.dpb_max_dec_pic_buffering_minus1 == 0),
+                        hrd: sequence.timing_hrd.map(Arc::new),
+                    },
                 })
             }
         };

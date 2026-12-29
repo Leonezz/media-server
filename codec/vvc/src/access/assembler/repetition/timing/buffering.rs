@@ -206,6 +206,7 @@ impl Sums {
 pub(in crate::access) struct CvsBuffering {
     widths: Option<[u8; 5]>,
     schedules: Option<Arc<Sums>>,
+    pub(super) pt: super::picture::History,
 }
 
 impl CvsBuffering {

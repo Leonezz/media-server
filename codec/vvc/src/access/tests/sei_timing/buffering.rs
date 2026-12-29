@@ -3,7 +3,7 @@
 use super::*;
 use wire_codec::{BitWrite, MsbBitWriter};
 
-const DU: &[u8] = include_bytes!("../../../../tests/vtm-du.vvc");
+pub(super) const DU: &[u8] = include_bytes!("../../../../tests/vtm-du.vvc");
 const WIDTHS: [u8; 5] = [16, 9, 9, 7, 16];
 const VALUES: [u32; 8] = [45000; 8];
 
@@ -83,13 +83,13 @@ fn explicit_general_parameters_constrain_only_a_readable_period() {
 }
 
 #[derive(Default)]
-struct Readers {
+pub(super) struct Readers {
     single: VvcAccessUnitAssembler<usize>,
     physical: VvcAccessUnitSplitter<usize>,
 }
 
 impl Readers {
-    fn picture(&mut self, units: &[VvcNalUnit], reject: Option<usize>) {
+    pub(super) fn picture(&mut self, units: &[VvcNalUnit], reject: Option<usize>) {
         for (i, n) in units.iter().enumerate() {
             assert!(self.single.push(n.clone(), i).unwrap().is_none());
             assert!(self.physical.push(n.clone(), i).unwrap().is_none());
@@ -116,7 +116,7 @@ fn widths_and_each_delay_plus_offset_are_stable_only_within_the_cvs() {
     let stream = first(DU, 17);
     let (idr, p) = stream.split_at(10);
     assert_eq!(idr[2], period(WIDTHS, VALUES));
-    let check = |bp: VvcNalUnit, fail: bool| {
+    let check = |bp: VvcNalUnit, fail: bool, wider_pt: bool| {
         let mut next = p.to_vec();
         next.insert(0, bp.clone());
         let mut readers = Readers::default();
@@ -126,6 +126,12 @@ fn widths_and_each_delay_plus_offset_are_stable_only_within_the_cvs() {
         // A confirmed IDR starts a fresh CVS, also after a failed AU.
         let mut fresh = idr.to_vec();
         fresh[2] = bp;
+        if wider_pt {
+            // The original PT still carries a 9 + 9 + 8 bit body. A
+            // wider BP consumes its alignment bit as a display bit.
+            readers.picture(&fresh, Some(3));
+            fresh[3] = prefix(0, vec![1, 4, 0, 0, 0, 0x10]);
+        }
         readers.picture(&fresh, None);
         // An independently retained checkpoint still has the original sums.
         for (i, n) in next.iter().enumerate() {
@@ -133,7 +139,7 @@ fn widths_and_each_delay_plus_offset_are_stable_only_within_the_cvs() {
         }
         assert_eq!(checkpoint.finish_access_unit().is_err(), fail);
     };
-    check(idr[2].clone(), false);
+    check(idr[2].clone(), false, false);
     // A new CVS can change a sum even without a preceding error or EOS.
     let mut updated = VALUES;
     updated[0] += 1;
@@ -145,14 +151,14 @@ fn widths_and_each_delay_plus_offset_are_stable_only_within_the_cvs() {
     for i in 0..WIDTHS.len() {
         let mut widths = WIDTHS;
         widths[i] += 1;
-        check(period(widths, VALUES), true);
+        check(period(widths, VALUES), true, matches!(i, 1 | 2));
     }
     for i in (0..8).step_by(2) {
         let mut values = VALUES;
         values[i] += 1;
-        check(period(WIDTHS, values), true);
+        check(period(WIDTHS, values), true, false);
         values[i + 1] -= 1;
-        check(period(WIDTHS, values), false);
+        check(period(WIDTHS, values), false, false);
     }
 }
 

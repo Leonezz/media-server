@@ -1,7 +1,7 @@
 //! H.266 V4 D.3.2 checks that need a specific operation point. A BP
 //! carried by one layer can describe a different set of pictures.
 
-use super::{Ols, TimingOls};
+use super::{Ols, TimingOls, picture::Limits};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcNaluType,
     access::{
@@ -111,6 +111,7 @@ struct Projection {
     immediate: u64,
     not_discardable: u64,
     mixed: u64,
+    rasl: u64,
 }
 
 impl Projection {
@@ -129,12 +130,25 @@ impl Projection {
             self.irap |= layer;
         } else if kind == VvcNaluType::GdrNut {
             self.gdr |= layer;
+        } else if kind == VvcNaluType::RaslNut {
+            self.rasl |= layer;
         }
         if immediate {
             self.immediate |= layer;
         }
         if not_discardable {
             self.not_discardable |= layer;
+        }
+    }
+
+    fn kept(&self, layers: u64, ols: Option<&Ols>) -> u64 {
+        // C.6 steps 3–4. A temporal cut can remove dependent PUs, except
+        // for IRAP and immediately recovering GDR pictures.
+        let ordinary = ols.map_or(layers, |o| o.ordinary[usize::from(self.tid)]);
+        if ordinary == 0 {
+            0
+        } else {
+            self.present & layers & (ordinary | self.immediate)
         }
     }
 
@@ -145,11 +159,8 @@ impl Projection {
         ols: Option<&Ols>,
         subpictures: bool,
     ) -> VvcCodecResult<bool> {
-        // C.6 steps 3–4. A temporal cut can remove dependent PUs, except
-        // for IRAP and immediately recovering GDR pictures.
-        let ordinary = ols.map_or(layers, |o| o.ordinary[usize::from(self.tid)]);
-        let kept = self.present & layers & (ordinary | self.immediate);
-        if ordinary == 0 || kept == 0 || (subpictures && self.mixed & kept != 0) {
+        let kept = self.kept(layers, ols);
+        if kept == 0 || (subpictures && self.mixed & kept != 0) {
             return Ok(false);
         }
         // §§3.56 and 3.71 require a PU in every layer of this CVS.
@@ -198,6 +209,63 @@ impl<'a> BpPictures<'a> {
 }
 
 impl TimingOls {
+    /// D.4.2 and C.1. Project pictures before testing the AU-wide
+    /// conditions. An extracted stream may lack other source PUs.
+    pub(super) fn pt_limits(
+        &self,
+        id: u16,
+        cvs: u64,
+        ctbs: u64,
+        pictures: Option<&mut BpPictures<'_>>,
+    ) -> Option<Limits> {
+        let ols = self.entries.as_ref().and_then(|m| m.get(usize::from(id)));
+        let layers = ols.map_or(cvs, |o| o.layers);
+        if layers & !cvs != 0 {
+            return None;
+        }
+        let mut limits = Limits {
+            ctbs,
+            zero_dpb: ols.is_some_and(|o| o.zero_dpb),
+            field_seq: false,
+            all_rasl: false,
+        };
+        let Some(pictures) = pictures else {
+            return Some(limits);
+        };
+        let projected = pictures
+            .projection
+            .get_or_insert_with(|| pictures.source.project());
+        let kept = projected.kept(layers, ols);
+        if kept == 0 {
+            return None;
+        }
+        limits.all_rasl = kept & projected.rasl == kept;
+        // Before Htid selection, the last DPB entry proves a one-slot
+        // limit for every sublayer (7.4.5 requires nondecreasing limits).
+        match &pictures.source {
+            Source::Single(pic) => {
+                let sps = pic.config.sequence();
+                limits.field_seq = sps.sps_field_seq_flag;
+                limits.zero_dpb = sps
+                    .dpb_parameters
+                    .last()
+                    .is_some_and(|d| d.dpb_max_dec_pic_buffering_minus1 == 0);
+            }
+            Source::Physical(pus) => {
+                limits.ctbs = 0;
+                limits.field_seq = true;
+                for pu in pus.iter().filter(|p| bit(p.layer) & kept != 0) {
+                    limits.ctbs = limits.ctbs.max(pu.ctbs);
+                    limits.field_seq &= pu.timing.field_seq;
+                    if layers.is_power_of_two() {
+                        limits.zero_dpb = pu.timing.zero_dpb
+                    }
+                }
+            }
+        }
+        Some(limits)
+    }
+
     pub(super) fn check_period(
         &self,
         bp: &VvcBufferingPeriod,
@@ -300,7 +368,7 @@ impl Source<'_> {
                 let pu = pictures
                     .binary_search_by_key(&layer, |p| bit(p.layer))
                     .ok()?;
-                (pictures[pu].max_tid, pictures[pu].timing.as_deref()?)
+                (pictures[pu].max_tid, pictures[pu].timing.hrd.as_deref()?)
             }
         };
         Some(Schedule {
