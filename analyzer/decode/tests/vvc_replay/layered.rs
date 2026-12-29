@@ -12,7 +12,9 @@ const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.
 const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
 const MULTI_SBCOL: &[u8] =
     include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi-sbcol.vvc");
-const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
+#[path = "../../../../codec/vvc/tests/support/layered_gpm.rs"]
+mod gpm;
+use gpm::{CHAIN_COL, scaled_gpm_chain, weighted_ciip_upper, weighted_gpm_upper};
 const CHAIN_SBCOL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-sbcol.vvc");
 const CHAIN_AFFINE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine.vvc");
 const AFFINE_SHIFT: &[u8] =
@@ -521,12 +523,7 @@ fn replay_resampled_colpic(data: &[u8]) {
 
 #[test]
 fn a_resampled_gpm_colpic_replays_the_middle_record_and_both_sbcol_lists() {
-    // Recode only the hidden base PPS scaling window to 62×64.
-    let mut data = CHAIN_COL.to_vec();
-    data.splice(
-        152..160,
-        [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
-    );
+    let mut data = scaled_gpm_chain();
     let clean = without_hashes(&data);
     let s = open("gpm.vvc", ended(&clean));
     let frames = assemblies(&s).unwrap().frames();
@@ -759,6 +756,58 @@ fn scaled_affine_amvp_replays_l1_then_two_distinct_vectors_from_the_same_picture
 }
 
 #[test]
+fn weighted_gpm_replays_the_upper_picture_with_its_original_merge_sources() {
+    let s = open(
+        "weighted-gpm.vvc",
+        ended(&without_hashes(&weighted_gpm_upper(true))),
+    );
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let last = ready(&mut cursor, &s, 8);
+    let mut hash = Sha256::new();
+    for i in [2, 5, 8] {
+        let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
+            panic!("missing weighted upper PU {i}")
+        };
+        assert!(image.picture_hash.is_none());
+        assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
+        for plane in image.planes.as_u16().unwrap() {
+            for sample in plane {
+                hash.update(sample.to_le_bytes());
+            }
+        }
+        if i == 5 {
+            continue;
+        }
+        let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+        let (x, y, after, dx) = if i == 2 {
+            (24, 0, 40, [8, 0])
+        } else {
+            (0, 16, 48, [-32, -32])
+        };
+        assert_eq!(units.at(x, y).unwrap().motion, SpatialMotion::Geometric);
+        let pair = dx.map(|dx_16| {
+            Some(SpatialTranslation {
+                source: ReferenceSource::Coded(frames[i - 1].record),
+                poc: (i / 3) as i32,
+                slot: 0,
+                dx_16,
+                dy_16: 0,
+            })
+        });
+        assert_eq!(
+            units.at(0, after).unwrap().motion,
+            SpatialMotion::Translational(pair)
+        );
+    }
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "b6d2a3c029d21dd4c626beb70ff13b0d8d9010e4afbc60e009610e3111458758"
+    );
+    assert_eq!(ready(&mut cursor, &s, 8), last);
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -770,19 +819,7 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let mut scaled = scaled_affine_pairs();
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
-    // VTM 24.0 uses GPM at (24,0) in the first upper picture.
-    // Disable upper TMVP, use a 62×64 window and signal default
-    // pred_weight_table entries in all three upper slices.
-    let mut data = CHAIN_COL.to_vec();
-    data[531] = 0x7a;
-    for start in [1172, 882] {
-        data.splice(start..start + 5, [0xd1, 0x25, 0xac, 0xd8, 0x1b, 0xc0]);
-    }
-    data.splice(582..587, [0x68, 0x91, 0x6b, 0x36, 0x03, 0xfc]);
-    data.splice(
-        549..557,
-        [0x0a, 0xba, 0xe4, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
-    );
+    let data = weighted_ciip_upper();
     let unsupported = without_hashes(&data);
     for (bad, failed, reason) in [
         (

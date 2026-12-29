@@ -41,12 +41,12 @@ impl Sampler<'_> {
                 && self.single_region
                 && self.chroma == VvcChromaFormat::Yuv420
                 && walker.slice_header().sh_slice_type == SliceType::B
-                // §8.5.6.6 applies weights per selected affine list and
-                // slot. GPM uses the separate §8.5.7 blending process.
-                && (!merge.gpm_flag || self.weights.is_none())
                 && geometric::resampled_ilrp(refs)
             {
                 if merge.gpm_flag {
+                    // §8.5.1 step 4 sends GPM directly to §8.5.7. Blend
+                    // the two interpolated partitions without applying
+                    // the slice's §8.5.6.6 weights to either one.
                     return Geometric::resampled(walker, info, refs).map(Some);
                 }
                 return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol)

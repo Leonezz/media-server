@@ -33,7 +33,9 @@ const MULTI_TMVP: &[u8] = include_bytes!("../vtm-ilrp-chain-multi-tmvp.vvc");
 // bands. Log2ParMrgLevel = 5, affine off. The base SPS and POC 1 slice
 // header signal an LTRP by LSB. Original CABAC, no DPH. DecoderApp -p 2.
 const MULTI_SBCOL: &[u8] = include_bytes!("../vtm-ilrp-chain-multi-sbcol.vvc");
-const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
+#[path = "../support/layered_gpm.rs"]
+mod gpm;
+use gpm::{CHAIN_COL, scaled_gpm_chain, weighted_ciip_upper, weighted_gpm_upper};
 // Same OLS. QP 34, phase-shifted quadrants, 64² merge regions on
 // layer 3. The middle layer's pairwise averages include −5/16 and
 // 9/16. QP 27 uses a vertical shear and allows affine and SbTMVP.
@@ -2440,16 +2442,6 @@ fn a_scaled_base_preserves_the_colpic_grid_and_the_filtered_sbcol_edge() {
     }
 }
 
-fn scaled_gpm_chain() -> Vec<u8> {
-    // Change only the base PPS left scaling offset to +1 (62×64).
-    let mut data = CHAIN_COL.to_vec();
-    data.splice(
-        152..160,
-        [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
-    );
-    data
-}
-
 #[test]
 fn a_resampled_gpm_colpic_preserves_the_filtered_edge_and_both_sbcol_lists() {
     let mut shifted = CHAIN_COL.to_vec();
@@ -2958,31 +2950,85 @@ fn scaled_affine_uses_the_coded_weight_slot_even_for_repeated_ilrps() {
 }
 
 #[test]
-fn resampled_gpm_still_rejects_weights_when_the_middle_picture_first_uses_it() {
-    // Give layer 2 a 62×64 reference and default weights. VTM first
-    // uses GPM there at POC 1, after an ordinary weighted picture.
-    let mut data = CHAIN_COL.to_vec();
-    data[342] = 0x7a;
-    data[360] = 0xb9;
-    data.splice(1081..1083, [0x6c, 0x0d, 0xe0]);
-    data.splice(792..794, [0x59, 0xb0, 0x37, 0x80]);
-    data.splice(395..397, [0x6c, 0x07, 0xf8]);
-    data.splice(
-        152..160,
-        [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
-    );
-    let aus = without_suffix_sei(&data);
-    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    for _ in 0..2 {
-        decoder.decode_without_block_maps(&aus[0]).unwrap();
-        assert!(matches!(
-            failure(decoder.decode(&aus[1]), Some(1)),
-            DecodeError::Unsupported("RPR subblock, geometric or combined prediction")
-        ));
-        assert!(matches!(
-            failure(decoder.decode(&aus[2]), None),
-            DecodeError::MissingReference
-        ));
+fn resampled_gpm_uses_the_geometric_blend_between_weighted_neighbours() {
+    // VTM 24.0. Same CABAC and 62×64 base window. Layer 2 first
+    // uses GPM at POC 1. Both partitions use L0[0] with opposite
+    // horizontal vectors. Only POC 1 changes in the second stream,
+    // using Y/Cb/Cr weights 3/3/1 on L0 and 6/1/3 on L1 over 4/2/2.
+    for (explicit, edge, neighbour, expected) in [
+        (
+            false,
+            [833, 830],
+            [233, 515, 522],
+            [
+                "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c",
+                "944d74fdea18a0af63f92088066fbdf14a1b787da15b41e93761d4db1410562a",
+            ],
+        ),
+        (
+            true,
+            [717, 777],
+            [216, 702, 352],
+            [
+                "2b266532cb9c4a5132831dc0f2460127baa9f40309772eb35dedcc1648fb013a",
+                "63dba66f9463c50cb4c231c5542f6bf43c940cd765e4a3ca837ae9e4b7e712f0",
+            ],
+        ),
+    ] {
+        let mut data = scaled_gpm_chain();
+        data[343] = 0x7a;
+        data[361] = 0xb9;
+        data.splice(1082..1084, [0x6c, 0x0d, 0xe0]);
+        if explicit {
+            data.splice(
+                793..795,
+                [
+                    0x59, 0xbd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x72, 0x07, 0xd8, 0x19, 0x50, 0x1c,
+                    0x8d, 0xe0,
+                ],
+            );
+        } else {
+            data.splice(793..795, [0x59, 0xb0, 0x37, 0x80]);
+        }
+        data.splice(396..398, [0x6c, 0x07, 0xf8]);
+        let aus = without_suffix_sei(&data);
+        check_resampled_outputs(&aus, expected, |i, middle, top| {
+            check_sbcol(top, i, false);
+            let pu = aus[i].pictures().nth(1).unwrap();
+            let table = pu.slices()[0].controls.weights.as_ref().unwrap();
+            let weighted = explicit && i == 1;
+            assert_eq!(table.delta_luma_weight_l0[0], weighted.then_some(-1));
+            assert_eq!(
+                table.delta_chroma_offset_l1[0],
+                weighted.then_some([-50, 57])
+            );
+            if i != 1 {
+                return;
+            }
+            let map = middle.block_map().unwrap();
+            let vector = direct_vector(i);
+            for (y, mv) in [(0, vector(-16, 0)), (40, vector(16, 128))] {
+                assert_eq!(
+                    map.at(0, y).unwrap().motion,
+                    InterMotion::Translational([mv, None])
+                );
+            }
+            assert_eq!(map.at(0, 32).unwrap().motion, InterMotion::Geometric);
+            assert!(map.subblock_at(0, 32).is_none());
+            let sample = |x: usize, y: usize| {
+                [
+                    middle.rows(0).nth(y).unwrap()[x],
+                    middle.rows(1).nth(y / 2).unwrap()[x / 2],
+                    middle.rows(2).nth(y / 2).unwrap()[x / 2],
+                ]
+            };
+            // DBF crosses the CU boundary. The interior samples stay
+            // constant when the ordinary neighbour changes.
+            assert_eq!(sample(10, 12), neighbour);
+            assert_eq!([31, 32].map(|y| sample(16, y)[0]), edge);
+            assert_eq!(sample(16, 35), [816, 457, 530]);
+            assert_eq!(sample(16, 36), [292, 462, 531]);
+        });
     }
 }
 
@@ -3134,20 +3180,43 @@ fn scaled_affine_weights_apply_to_zero_constructed_and_inherited_candidates() {
 }
 
 #[test]
-fn resampled_gpm_with_weights_cannot_publish_a_partial_chain() {
-    // VTM 24.0 uses GPM at (24,0) in the first upper picture.
-    // Disable upper TMVP, use a 62×64 window and signal default
-    // pred_weight_table entries in all three upper slices.
-    let mut data = CHAIN_COL.to_vec();
-    data[531] = 0x7a;
-    for start in [1172, 882] {
-        data.splice(start..start + 5, [0xd1, 0x25, 0xac, 0xd8, 0x1b, 0xc0]);
+fn resampled_gpm_preserves_same_list_and_cross_list_partitions_with_weights() {
+    for (explicit, hash) in [
+        (
+            false,
+            "2bc7a875d334ac4cba8e52d87745e05441a5ac87c0f2a9af8b5d0818c5527144",
+        ),
+        (
+            true,
+            "b6d2a3c029d21dd4c626beb70ff13b0d8d9010e4afbc60e009610e3111458758",
+        ),
+    ] {
+        let aus = without_suffix_sei(&weighted_gpm_upper(explicit));
+        check_resampled_outputs(&aus, [CHAIN_LOWER[1], hash], |i, _, top| {
+            let vector = direct_vector(i);
+            if i == 1 {
+                assert_eq!(top.subblock_at(0, 32), Some([vector(0, 0); 2]));
+                return;
+            }
+            // POC 0 uses L0 twice (+16 and +8). POC 2 selects L0
+            // (−32) and L1 (0). Check the later merge in each picture.
+            let (x, y, after, pair) = if i == 0 {
+                (24, 0, 40, [vector(8, 0), vector(0, 0)])
+            } else {
+                (0, 16, 48, [vector(-32, 0); 2])
+            };
+            assert_eq!(top.at(x, y).unwrap().motion, InterMotion::Geometric);
+            assert!(top.subblock_at(x, y).is_none());
+            let neighbour = top.at(0, after).unwrap();
+            assert!(neighbour.merge);
+            assert_eq!(neighbour.motion, InterMotion::Translational(pair));
+        });
     }
-    data.splice(582..587, [0x68, 0x91, 0x6b, 0x36, 0x03, 0xfc]);
-    data.splice(
-        549..557,
-        [0x0a, 0xba, 0xe4, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
-    );
+}
+
+#[test]
+fn resampled_ciip_with_weights_cannot_publish_a_partial_chain() {
+    let data = weighted_ciip_upper();
     let bad = without_suffix_sei(&data);
     let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
