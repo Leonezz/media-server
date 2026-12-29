@@ -92,6 +92,7 @@ pub struct VvcPhysicalAccessUnit<T> {
     pub(super) cvs_layers: u64,
     starts_cvs: bool,
     pending_opi: Option<usize>,
+    mask_sources: Vec<(u8, usize)>,
 }
 
 impl<T> VvcPhysicalAccessUnit<T> {
@@ -144,6 +145,15 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// offsets. Includes targets with no coded picture in this access unit.
     pub fn depth_updates(&self) -> impl Iterator<Item = (VvcLayerId, usize, u32)> + '_ {
         self.depth.physical_updates()
+    }
+
+    /// Primary layer and original OMI NAL for each new mask precision
+    /// maximum. Keep the latest tag per layer until the next CVS: a later
+    /// auxiliary picture can still satisfy the declaration (H.266 D.12.16).
+    pub fn mask_precision_sources(&self) -> impl Iterator<Item = (u8, &T)> {
+        self.mask_sources
+            .iter()
+            .map(|&(primary, i)| (primary, &self.units[i].1))
     }
 
     pub fn starts_cvs(&self) -> bool {
@@ -217,6 +227,11 @@ struct SourceSequence {
 }
 
 impl SourceSequence {
+    fn finish_cvs(&self) -> VvcCodecResult<()> {
+        self.info.finish_cvs()?;
+        self.declarations.finish_cvs()
+    }
+
     fn complete<T>(
         &mut self,
         pictures: PhysicalPictures,
@@ -382,6 +397,7 @@ impl SourceSequence {
                 });
             }
         }
+        let previous_error = starts_cvs.then(|| self.finish_cvs().err()).flatten();
         let selected = video.vps.as_ref().filter(|_| self.selected.is_some());
         if let Err((i, error)) =
             self.declarations
@@ -394,12 +410,13 @@ impl SourceSequence {
             pu.mask.release_pps();
         }
         let previous = self.info.declared_ols();
-        let checked = if starts_cvs {
-            self.info
-                .observe_tracked(&units, true, required_htid_plus1, on_previous)
-        } else {
-            self.info.observe(&units, false, required_htid_plus1)
-        };
+        if starts_cvs {
+            if let Some(error) = previous_error {
+                on_previous(error)?;
+            }
+            self.info.start_cvs();
+        }
+        let checked = self.info.observe(&units, required_htid_plus1);
         checked.inspect_err(|_| {
             if let Some((_, tag)) = opi {
                 at(tag);
@@ -477,6 +494,7 @@ impl SourceSequence {
             cvs_layers: self.layers,
             starts_cvs,
             pending_opi,
+            mask_sources: self.declarations.take_mask_sources(),
         })
     }
 }
@@ -621,10 +639,10 @@ impl<T> VvcAccessUnitSplitter<T> {
 
     /// Report the source of contextual errors, including a buffered OPI
     /// whose constraints cannot be checked before the complete AU is known.
-    /// If a new CVS confirms a previous OPI conflict, `on_previous` can
-    /// report it against the saved [VvcPhysicalAccessUnit::pending_opi_source]
-    /// and return Ok to continue. A final conflict in the current CVS calls
-    /// `terminal` and still fails, as in [super::VvcAccessUnitAssembler::finish_tracked].
+    /// A new CVS can confirm a conflict in the preceding CVS. `on_previous`
+    /// can report it against [VvcPhysicalAccessUnit::pending_opi_source] or
+    /// [VvcPhysicalAccessUnit::mask_precision_sources] and return Ok to
+    /// continue. A final conflict calls `terminal` and still fails.
     pub fn push_tracked(
         &mut self,
         nal: VvcNalUnit,
@@ -664,12 +682,14 @@ impl<T> VvcAccessUnitSplitter<T> {
         terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcPhysicalAccessUnit<T>>> {
         let au = self.finish_access_unit_tracked(&mut at, on_previous)?;
-        let result = self.sequence.info.finish_cvs().inspect_err(|_| {
-            // A previously delimited AU can have left a pending constraint
-            // even when there are no more NALs buffered at EOF.
-            let source = au
-                .as_ref()
-                .and_then(VvcPhysicalAccessUnit::pending_opi_source);
+        let result = self.sequence.finish_cvs().inspect_err(|error| {
+            // An earlier AU may have been returned before this conflict was known.
+            let source = au.as_ref().and_then(|au| match error {
+                VvcCodecError::MaskSampleWidth { primary, .. } => au
+                    .mask_precision_sources()
+                    .find_map(|(id, tag)| (id == *primary).then_some(tag)),
+                _ => au.pending_opi_source(),
+            });
             if let Some(source) = source {
                 at(source);
             }

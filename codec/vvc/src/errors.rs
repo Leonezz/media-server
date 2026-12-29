@@ -17,6 +17,10 @@ pub enum VvcCodecError {
     Unsupported { feature: &'static str },
     #[error("invalid VVC picture: {reason}")]
     InvalidPicture { reason: &'static str },
+    #[error(
+        "VVC OMI on layer {primary} signals {bits}-bit mask samples above the CVS auxiliary depth of {depth} bits"
+    )]
+    MaskSampleWidth { primary: u8, bits: u8, depth: u8 },
     #[error("invalid VVC EBSP at NAL byte {offset}")]
     InvalidEbsp { offset: usize },
     #[error("invalid VVC SEI: {0}")]
@@ -55,6 +59,11 @@ impl Diagnostic for VvcCodecError {
             }
             Self::Unsupported { feature } => reason!("vvc.unsupported", feature),
             Self::InvalidPicture { reason } => reason!("vvc.invalid_picture", reason),
+            Self::MaskSampleWidth {
+                primary,
+                bits,
+                depth,
+            } => reason!("vvc.mask_sample_width", primary, bits, depth),
             Self::InvalidEbsp { offset } => reason!("vvc.invalid_ebsp", offset),
             Self::Sei(_) => reason!("vvc.invalid_sei"),
             Self::StreamNal(ref e) => return e.diagnostic(),

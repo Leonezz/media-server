@@ -86,7 +86,7 @@ fn omi_checks_the_active_auxiliary_picture_before_selection() {
     for (bits, value, x, y, bad) in [
         (10, 1023, 62, 45, false),
         (11, 1024, 62, 45, true),
-        (11, 1023, 62, 45, false), // future SPS maximum unknown
+        (11, 1023, 62, 45, true), // EOF proves the maximum is 10 bits
         (17, 1, 62, 45, true),
         (10, 1, 63, 45, true),
         (10, 1, 62, 46, true),
@@ -178,11 +178,66 @@ fn omi_layout_survives_cancellation_but_not_a_clvs_restart_or_failed_au() {
     let mut last = raw[18..].to_vec();
     last.insert(1, prefix(0, wider.to_vec()));
     assert_eq!(push_group(&mut split, &last), Err(1));
-    push_group(&mut split, &initial(wider)).unwrap();
+    // Change format at a new CLVS without exceeding this stream's 10-bit SPS.
+    push_group(&mut split, &initial(&[217, 2, 0x38, 0x70])).unwrap();
     push_group(&mut split, &initial(CLEAR)).unwrap();
     assert_eq!(push_group(&mut split, &initial(INHERIT)), Err(6));
     push_group(&mut split, &initial(&[])).unwrap();
     assert_eq!(push_group(&mut split, &second(INHERIT)), Err(1));
+}
+
+#[test]
+fn omi_precision_is_provisional_until_the_physical_cvs_closes() {
+    let bad = first([MASK_3, &boxed(11, 1, 0, 0)].concat());
+    let good = first([MASK_3, CLEAR].concat());
+    for next in [false, true] {
+        let mut reader = VvcAccessUnitSplitter::default();
+        for (i, n) in bad.iter().enumerate() {
+            assert!(reader.push(n.clone(), i).unwrap().is_none());
+        }
+        let group = reader
+            .finish_access_unit_tracked(|_| {}, Err)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            group.mask_precision_sources().collect::<Vec<_>>(),
+            [(0, &7)]
+        );
+        let mut confirmed = None;
+        if next {
+            for (i, n) in good.iter().enumerate() {
+                assert!(reader.push(n.clone(), 100 + i).unwrap().is_none());
+            }
+            let fresh = reader
+                .finish_access_unit_tracked(
+                    |_| {},
+                    |error| {
+                        confirmed = Some(error);
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert!(fresh.starts_cvs());
+            assert_eq!(
+                fresh.mask_precision_sources().collect::<Vec<_>>(),
+                [(0, &107)]
+            );
+            assert!(reader.finish().unwrap().is_none());
+        } else {
+            confirmed = reader
+                .finish_tracked(|_| {}, Err, |source| assert!(source.is_none()))
+                .err();
+        }
+        assert!(matches!(
+            confirmed,
+            Some(VvcCodecError::MaskSampleWidth {
+                primary: 0,
+                bits: 11,
+                depth: 10
+            })
+        ));
+    }
 }
 
 #[test]

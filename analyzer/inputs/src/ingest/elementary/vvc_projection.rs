@@ -35,6 +35,7 @@ pub(super) struct Projection<'a> {
     requested: Option<crate::VvcOperatingPoint>,
     splitter: VvcAccessUnitSplitter<SubUnitId>,
     opi: VvcOpiSource,
+    mask_sources: std::collections::BTreeMap<u8, SubUnitId>,
     selected: Option<Selected>,
     metadata: History,
     // Only coordinates are retained. A later CVS can select a layer that
@@ -79,6 +80,7 @@ impl<'a> Projection<'a> {
                 requested,
                 splitter: VvcAccessUnitSplitter::default(),
                 opi: VvcOpiSource::default(),
+                mask_sources: Default::default(),
                 selected: None,
                 metadata: History::default(),
                 history: Default::default(),
@@ -117,7 +119,14 @@ impl<'a> Projection<'a> {
         let source = |&id: &SubUnitId| at = Some(id);
         let mut broken = false;
         let previous = |error| {
-            self.opi.confirm(draft, error)?;
+            if let VvcCodecError::MaskSampleWidth { primary, .. } = error {
+                let Some(&id) = self.mask_sources.get(&primary) else {
+                    return Err(error);
+                };
+                unresolved(draft, id, &error);
+            } else {
+                self.opi.confirm(draft, error)?;
+            }
             broken = true;
             Ok(())
         };
@@ -130,12 +139,27 @@ impl<'a> Projection<'a> {
         };
         match result {
             Ok(Some(group)) => {
+                if group.starts_cvs() {
+                    self.mask_sources.clear();
+                }
+                self.mask_sources.extend(
+                    group
+                        .mask_precision_sources()
+                        .map(|(id, &source)| (id, source)),
+                );
                 self.opi.observe(group.pending_opi_source());
                 self.process(draft, group, broken)?;
             }
             Ok(None) => (),
             Err(error) => {
-                let at = terminal.and_then(|vcl| self.opi.0.or(vcl)).or(at);
+                let at = terminal
+                    .and_then(|source| match error {
+                        VvcCodecError::MaskSampleWidth { primary, .. } => {
+                            source.or_else(|| self.mask_sources.get(&primary).copied())
+                        }
+                        _ => self.opi.0.or(source),
+                    })
+                    .or(at);
                 self.close(draft);
                 if let Some(at) = at {
                     unresolved(draft, at, &error);
@@ -256,6 +280,7 @@ impl<'a> Projection<'a> {
         self.close_selected(draft);
         self.history.clear();
         self.opi = VvcOpiSource::default();
+        self.mask_sources.clear();
         self.metadata = History::default();
         if !self.splitter.has_ended() {
             self.splitter = VvcAccessUnitSplitter::default();

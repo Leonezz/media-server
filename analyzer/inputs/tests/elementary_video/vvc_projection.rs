@@ -505,6 +505,43 @@ fn a_malformed_following_picture_does_not_erase_an_already_delimited_physical_au
 }
 
 #[test]
+fn vvc_omi_sample_width_failure_points_back_to_the_unselected_physical_declaration() {
+    let offsets: Vec<_> = wire_codec::nalu::find_annexb_nalu_ranges(BOTH)
+        .map(|(range, _)| range.start)
+        .collect();
+    // Unselected layer 0 is primary. Its auxiliary layer 3 uses a 10-bit SPS.
+    // An empty mask list cannot violate the per-value limit, but its 11-bit
+    // declaration still needs at least one 11-bit auxiliary SPS in this CVS.
+    let sdi = [208, 6, 5, 0, 0, 0x30, 0x30, 0];
+    let omi = [217, 2, 0x32, 7];
+    for tail in [&[][..], &BOTH[offsets[15]..], &BOTH[..offsets[15]]] {
+        let input = [
+            &BOTH[..offsets[15]],
+            &BOTH[..offsets[7]],
+            &prefix_sei(&[&sdi, &omi]),
+            &BOTH[offsets[7]..offsets[15]],
+            tail,
+        ]
+        .concat();
+        let session = selected("1:0")
+            .open_source(
+                ByteSource::from_bytes("mask.vvc", Bytes::from(input)),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let issues: Vec<_> = session
+            .diagnostics
+            .iter()
+            .filter(|e| e.code == "VVC_ASSEMBLY_INVALID")
+            .collect();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].frame_id, Some(FrameId(22)));
+        assert_eq!(issues[0].packet_id, Some(PacketId(22)));
+        assert!(session.sub_units[22].label.contains("assembly:"));
+    }
+}
+
+#[test]
 fn a_manifest_missing_from_the_first_selected_au_points_to_the_late_declaration() {
     // A valid physical manifest first on layer 1, then repeated on layer 0. Extraction
     // removes the first one, so only the selected stream violates D.8.2.

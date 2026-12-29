@@ -198,6 +198,14 @@ pub(in crate::access) struct CvsDeclarations {
 }
 
 impl CvsDeclarations {
+    pub(in crate::access) fn take_mask_sources(&mut self) -> Vec<(u8, usize)> {
+        self.masks.take_sources()
+    }
+
+    pub(in crate::access) fn finish_cvs(&self) -> VvcCodecResult<()> {
+        self.masks.finish_cvs()
+    }
+
     pub(in crate::access) fn crei_active(&self) -> bool {
         matches!(self.crei, Crei::Present)
     }
@@ -212,13 +220,22 @@ impl CvsDeclarations {
     ) -> Result<(), (usize, VvcCodecError)> {
         if start {
             *self = Self::from_au(units, true, layers, selected_vps, pictures)?;
-            Ok(())
         } else {
             for pu in pictures.iter().filter(|pu| pu.clvss) {
                 self.masks.restart(bit(pu.layer));
             }
-            self.visit(units, Pass::Following, layers, pictures)
+            self.visit(units, Pass::Following, layers, pictures)?;
         }
+        if selected_vps.is_none()
+            && self
+                .sdi
+                .value
+                .as_ref()
+                .is_some_and(|s| s.auxiliary_layers(VvcAuxiliaryId::ObjectMask) != 0)
+        {
+            self.masks.observe_depths(pictures);
+        }
+        Ok(())
     }
 
     /// Resolve the manifest before even the first prefix in a different NAL.
@@ -346,7 +363,7 @@ impl CvsDeclarations {
                             0,
                         )
                     };
-                self.observe(item, &data, start, aux_layers, layers, pictures)
+                self.observe((index, item), &data, start, aux_layers, layers, pictures)
                     .map_err(|e| (index, e))?;
             }
         }
@@ -355,7 +372,7 @@ impl CvsDeclarations {
 
     fn observe(
         &mut self,
-        item: VvcSeiDeclaration,
+        (index, item): (usize, VvcSeiDeclaration),
         data: &[u8],
         start: bool,
         aux_layers: u64,
@@ -421,6 +438,7 @@ impl CvsDeclarations {
                     aux_layers,
                     layers,
                     update.as_ref(),
+                    index,
                     pictures,
                 )?;
             }
@@ -505,15 +523,15 @@ mod tests {
             ..CvsDeclarations::default()
         };
         history
-            .observe(PrefixIndication(0), &[9], true, 0, 0, &mut [])
+            .observe((0, PrefixIndication(0)), &[9], true, 0, 0, &mut [])
             .unwrap();
         let mut branch = history.clone();
         branch
-            .observe(PrefixIndication(0), &[9], false, 0, 0, &mut [])
+            .observe((0, PrefixIndication(0)), &[9], false, 0, 0, &mut [])
             .unwrap();
         assert!(
             branch
-                .observe(PrefixIndication(u16::MAX), &[9], false, 0, 0, &mut [])
+                .observe((0, PrefixIndication(u16::MAX)), &[9], false, 0, 0, &mut [])
                 .is_err()
         );
         assert_eq!(branch.prefixes.as_ref().unwrap().len(), 1);

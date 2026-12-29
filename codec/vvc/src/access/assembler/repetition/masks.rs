@@ -276,6 +276,8 @@ struct Binding {
     // In SDI association order (Eq. 110), even when layer IDs are sparse.
     auxiliary: Arc<[u8]>,
     format: Option<Format>,
+    // A format can change on a new CLVS, the CVS-wide requirement survives it.
+    peak_bits: u8,
 }
 
 impl Binding {
@@ -328,9 +330,58 @@ pub(super) struct MaskState {
     starts: u64,
     signalled: u64,
     layers: Option<Arc<[Option<Binding>; LAYERS]>>,
+    depths: Option<Arc<[u8; LAYERS]>>,
+    raised: Vec<(u8, usize)>,
 }
 
 impl MaskState {
+    // H.266 D.12.16. Only a referenced SPS is evidence. Remember auxiliary
+    // pictures from before the first OMI, including previous CLVSs.
+    pub(super) fn observe_depths(&mut self, pictures: &[PhysicalPu]) {
+        for pu in pictures {
+            self.observe_depth(pu.layer, pu.mask.geometry.depth);
+        }
+    }
+
+    fn observe_depth(&mut self, layer: VvcLayerId, depth: u8) {
+        let i = usize::from(layer.get());
+        let depths = self.depths.get_or_insert_with(|| Arc::new([0; LAYERS]));
+        if depth > depths[i] {
+            Arc::make_mut(depths)[i] = depth;
+        }
+    }
+
+    pub(super) fn take_sources(&mut self) -> Vec<(u8, usize)> {
+        std::mem::take(&mut self.raised)
+    }
+
+    pub(super) fn finish_cvs(&self) -> VvcCodecResult<()> {
+        if let (Some(layers), Some(depths)) = (&self.layers, &self.depths) {
+            for (primary, binding) in layers.iter().enumerate() {
+                let Some(binding) = binding else { continue };
+                // An extracted CVS may lack an entire associated layer. Its
+                // original maximum cannot be inferred from the retained VPS.
+                let mut depth = 0;
+                for &layer in binding.auxiliary.iter() {
+                    let observed = depths[usize::from(layer)];
+                    if observed == 0 {
+                        depth = 0;
+                        break;
+                    }
+                    depth = depth.max(observed);
+                }
+                if depth != 0 && binding.peak_bits > depth {
+                    return Err(VvcCodecError::MaskSampleWidth {
+                        primary: primary as u8,
+                        bits: binding.peak_bits,
+                        depth,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn restart(&mut self, layers: u64) {
         self.starts |= layers;
         self.signalled &= !layers;
@@ -351,6 +402,7 @@ impl MaskState {
         mut targets: u64,
         present: u64,
         update: Option<&VvcObjectMaskSummary>,
+        source: usize,
         pictures: &mut [PhysicalPu],
     ) -> VvcCodecResult<()> {
         let first = targets & self.starts & !self.signalled;
@@ -377,6 +429,7 @@ impl MaskState {
                 Arc::make_mut(layers)[index] = Some(Binding {
                     auxiliary: sdi.object_mask_layers(id).collect(),
                     format: None,
+                    peak_bits: 0,
                 });
             }
             let b = layers[index].as_ref().expect("known primary");
@@ -388,10 +441,14 @@ impl MaskState {
             }
             let format = b.validate(id, first & bit != 0, update, pictures)?;
             if b.format.is_none() {
-                Arc::make_mut(layers)[index]
+                let binding = Arc::make_mut(layers)[index]
                     .as_mut()
-                    .expect("known primary")
-                    .format = Some(format);
+                    .expect("known primary");
+                binding.format = Some(format);
+                if format.sample_bits > binding.peak_bits {
+                    binding.peak_bits = format.sample_bits;
+                    self.raised.push((id, source));
+                }
             }
         }
         Ok(())
@@ -405,6 +462,39 @@ mod tests {
         VvcAnnexB, VvcNaluHeader, VvcNaluType, VvcSpsWindow, VvcSyntax, tests::assert_coverage,
     };
     use wire_codec::{BitHit, BitPos, BitWrite, MsbBitWriter, WireDecode, WireEncode, WireInspect};
+
+    #[test]
+    fn maximum_depth_counts_only_bound_auxiliaries_across_clvs_boundaries() {
+        let mut masks = MaskState::default();
+        let layer = |id: u8| VvcLayerId::try_from(id).unwrap();
+        masks.observe_depth(layer(0), 12);
+        masks.observe_depth(layer(1), 10);
+        masks.observe_depth(layer(3), 16);
+        let mut layers = std::array::from_fn(|_| None);
+        layers[0] = Some(Binding {
+            auxiliary: Arc::from([1, 2]),
+            format: None,
+            peak_bits: 11,
+        });
+        masks.layers = Some(Arc::new(layers));
+        // The original stream may contain a layer excluded by extraction.
+        masks.finish_cvs().unwrap();
+        masks.observe_depth(layer(2), 8);
+        masks.restart(1);
+        assert!(matches!(
+            masks.finish_cvs(),
+            Err(VvcCodecError::MaskSampleWidth {
+                primary: 0,
+                bits: 11,
+                depth: 10
+            })
+        ));
+        let before = masks.clone();
+        masks.observe_depth(layer(2), 12);
+        masks.observe_depth(layer(2), 8);
+        masks.finish_cvs().unwrap();
+        assert!(before.finish_cvs().is_err());
+    }
 
     #[test]
     fn mask_window_resumes_after_an_escape_and_reuses_the_bound_picture() {

@@ -321,30 +321,17 @@ pub(super) fn opi_unit<T>(units: &[(VvcNalUnit, T)]) -> Option<&(VvcNalUnit, T)>
 }
 
 impl OperatingInfo {
+    pub(super) fn start_cvs(&mut self) {
+        self.cvs_opi = None;
+        self.inherited_ols_error = None;
+        self.required_htid_plus1 = 0;
+    }
+
     pub(super) fn observe<T>(
         &mut self,
         units: &[(VvcNalUnit, T)],
-        cvs_start: bool,
         required_htid_plus1: u8,
     ) -> VvcCodecResult<()> {
-        self.observe_tracked(units, cvs_start, required_htid_plus1, Err)
-    }
-
-    pub(super) fn observe_tracked<T>(
-        &mut self,
-        units: &[(VvcNalUnit, T)],
-        cvs_start: bool,
-        required_htid_plus1: u8,
-        previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
-    ) -> VvcCodecResult<()> {
-        if cvs_start {
-            if let Err(error) = self.finish_cvs() {
-                previous(error)?;
-            }
-            self.cvs_opi = None;
-            self.inherited_ols_error = None;
-            self.required_htid_plus1 = 0;
-        }
         if let Some((nal, _)) = opi_unit(units)
             && let VvcSyntax::Opi(opi) = nal.syntax()
         {
@@ -443,8 +430,13 @@ impl OperatingState {
                 .max()
                 .unwrap_or_default()
         };
-        self.info
-            .observe_tracked(units, cvs_start, required_htid_plus1, previous)?;
+        if cvs_start {
+            if let Err(error) = self.finish_cvs() {
+                previous(error)?;
+            }
+            self.info.start_cvs();
+        }
+        self.info.observe(units, required_htid_plus1)?;
         if let Some(declared) = self.info.declared_ols {
             self.info.check_ols(points.choice(declared).map(|_| ()))?;
         }
