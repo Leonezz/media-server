@@ -127,7 +127,7 @@ pub struct VvcScalableNesting {
     records: Range<u32>,
 }
 
-fn bounded_ue(c: &mut SeiReader<'_>, field: FieldSpec, max: usize) -> WireCodecResult<usize> {
+fn bounded_ue(c: &mut impl BitCursor, field: FieldSpec, max: usize) -> WireCodecResult<usize> {
     c.try_map_ue(field, |v| {
         (v <= max as u64)
             .then_some(v as usize)
@@ -230,11 +230,10 @@ impl VvcScalableNesting {
             + self.nested.retained_heap_bytes()
     }
 
-    pub(super) fn decode(
-        c: &mut SeiReader<'_>,
-        placement: VvcSei,
+    fn header(
+        c: &mut impl BitCursor,
         nal_layer_id: Option<u8>,
-    ) -> WireCodecResult<Self> {
+    ) -> WireCodecResult<(Targets, Option<Subpictures>, usize)> {
         let f = Self::F;
         let ols = c.bit(f.sn_ols_flag)?;
         let subpic = c.bit(f.sn_subpic_flag)?;
@@ -318,13 +317,26 @@ impl VvcScalableNesting {
             })?;
             i += 1;
         }
+        Ok((targets, subpictures, count))
+    }
+
+    pub(super) fn prefix_count(c: &mut impl BitCursor) -> WireCodecResult<usize> {
+        Self::header(c, None).map(|(_, _, count)| count)
+    }
+
+    pub(super) fn decode(
+        c: &mut SeiReader<'_>,
+        placement: VvcSei,
+        nal_layer_id: Option<u8>,
+    ) -> WireCodecResult<Self> {
+        let (targets, subpictures, count) = Self::header(c, nal_layer_id)?;
         let start = c.logical_bits_read() / 8;
         let mut nested = VvcSeiMessages::default();
         let mut state = ReadState::new();
         let rules = NestingRules {
             placement,
-            ols,
-            subpic,
+            ols: matches!(targets, Targets::Olss(_)),
+            subpic: subpictures.is_some(),
         };
         for index in 0..count {
             let mut complete = false;

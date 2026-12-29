@@ -117,19 +117,13 @@ impl VvcSeiPrefix {
         u32::from(self.num_bits_in_prefix_indication_minus1) + 1
     }
 
-    fn decode(b: &mut SeiReader<'_>, target: u16) -> WireCodecResult<Self> {
+    fn decode<C: BitCursor, T>(
+        b: &mut C,
+        read: impl FnOnce(&mut C, u16) -> WireCodecResult<T>,
+    ) -> WireCodecResult<T> {
         let f = Self::F;
         let len = b.u16_bits(f.num_bits_in_prefix_indication_minus1, 16)?;
-        let bits = u32::from(len) + 1;
-        let data = b.bit_field(f.sei_prefix_data_bit, |source| {
-            let mut data = source.read_bytes_vec((bits / 8) as usize)?;
-            let rest = bits % 8;
-            if rest != 0 {
-                data.push(source.read_u8(rest)? << (8 - rest));
-            }
-            validate_prefix(target, &data, bits)?;
-            Ok(data.into_boxed_slice())
-        })?;
+        let data = read(b, len)?;
         let mut index = 0;
         while !b.is_byte_aligned() {
             b.scope_indexed(f.alignment, index, |b| {
@@ -140,10 +134,7 @@ impl VvcSeiPrefix {
             })?;
             index += 1;
         }
-        Ok(Self {
-            num_bits_in_prefix_indication_minus1: len,
-            sei_prefix_data_bit: data,
-        })
+        Ok(data)
     }
 }
 
@@ -162,19 +153,51 @@ pub struct VvcSeiPrefixIndication {
 }
 
 impl VvcSeiPrefixIndication {
-    pub(super) fn decode(b: &mut SeiReader<'_>) -> WireCodecResult<Self> {
+    fn read<C: BitCursor, T>(
+        b: &mut C,
+        mut data: impl FnMut(&mut C, u16, u16) -> WireCodecResult<T>,
+    ) -> WireCodecResult<(u16, Box<[T]>)> {
         let f = Self::F;
         let target = b.u16_bits(f.prefix_sei_payload_type, 16)?;
         let last = b.u8_bits(f.num_sei_prefix_indications_minus1, 8)?;
         let mut indications = Vec::new();
         for i in 0..=last {
             indications.push(b.scope_indexed(f.indications, u32::from(i), |b| {
-                VvcSeiPrefix::decode(b, target)
+                VvcSeiPrefix::decode(b, |b, len| data(b, target, len))
             })?);
         }
+        Ok((target, indications.into_boxed_slice()))
+    }
+
+    pub(super) fn decode(b: &mut SeiReader<'_>) -> WireCodecResult<Self> {
+        let (prefix_sei_payload_type, indications) = Self::read(b, |b, target, len| {
+            let bits = u32::from(len) + 1;
+            let data = b.bit_field(VvcSeiPrefix::F.sei_prefix_data_bit, |source| {
+                // A short optional interpretation must still stop exactly
+                // at this message's boundary. Read octets up to that limit.
+                let available = source.available_bits_up_to(bits as usize);
+                let mut data = Vec::with_capacity(available.div_ceil(8));
+                for _ in 0..available / 8 {
+                    data.push(source.read_u8(8)?);
+                }
+                if available < bits as usize {
+                    return Err(WireCodecError::eof_bits(bits as usize, available));
+                }
+                let rest = bits % 8;
+                if rest != 0 {
+                    data.push(source.read_u8(rest)? << (8 - rest));
+                }
+                validate_prefix(target, &data, bits)?;
+                Ok(data.into_boxed_slice())
+            })?;
+            Ok(VvcSeiPrefix {
+                num_bits_in_prefix_indication_minus1: len,
+                sei_prefix_data_bit: data,
+            })
+        })?;
         Ok(Self {
-            prefix_sei_payload_type: target,
-            indications: indications.into_boxed_slice(),
+            prefix_sei_payload_type,
+            indications,
         })
     }
 
@@ -246,6 +269,53 @@ impl BitRead for PrefixReader<'_> {
 
 impl BitCursor for PrefixReader<'_> {}
 
+fn consume(b: &mut PrefixReader<'_>, mut count: usize) -> WireCodecResult<()> {
+    while count > 0 {
+        let step = count.min(64);
+        b.read_bits(step as u32)?;
+        count -= step;
+    }
+    Ok(())
+}
+
+// Do not recursively interpret embedded indications. Their data bits are
+// individual u(1) syntax elements and may be cut after any such bit.
+fn indication_prefix(b: &mut PrefixReader<'_>) -> WireCodecResult<()> {
+    VvcSeiPrefixIndication::read(b, |b, _, len| {
+        let n = usize::from(len) + 1;
+        let available = b.available_bits_up_to(n);
+        consume(b, available)?;
+        if available < n {
+            return Err(WireCodecError::eof_bits(n, available));
+        }
+        Ok(())
+    })
+    .map(drop)
+}
+
+fn nesting_prefix(b: &mut PrefixReader<'_>, data: &[u8]) -> WireCodecResult<()> {
+    let count = super::VvcScalableNesting::prefix_count(b)?;
+    for _ in 0..count {
+        let kind = crate::read_extended_value(b)?;
+        if kind == super::nesting::SCALABLE_NESTING {
+            return Err(WireCodecError::InvalidData("recursive scalable nesting"));
+        }
+        let size = crate::read_extended_value(b)? as usize;
+        let start = b.source.position_bits();
+        let left = b.end - start;
+        if size > left / 8 {
+            if left > 0
+                && let Ok(target) = u16::try_from(kind)
+            {
+                validate_prefix(target, &data[start / 8..], left as u32)?;
+            }
+            return consume(b, left);
+        }
+        consume(b, size * 8)?;
+    }
+    Ok(())
+}
+
 fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     let mut b = PrefixReader {
         source: MsbBitReader::new(data),
@@ -259,12 +329,23 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     };
     let invalid = WireCodecError::InvalidData("SEI prefix does not end on a syntax element");
     let result = match placement.syntax(kind) {
+        VvcPayloadSyntax::PrefixIndication => indication_prefix(&mut b),
+        VvcPayloadSyntax::ScalableNesting(_) => nesting_prefix(&mut b, data),
+        VvcPayloadSyntax::DecodingUnitInfo => match super::VvcDecodingUnitInfo::decode(&mut b) {
+            Ok(_) => return Ok(()), // The remaining syntax depends on the active BP.
+            Err(e) => Err(e),
+        },
         VvcPayloadSyntax::Prefix(s) => s.decode(&mut b).map(drop),
         VvcPayloadSyntax::MasteringDisplay => mastering_display(&mut b).map(drop),
         VvcPayloadSyntax::ContentLight => content_light(&mut b).map(drop),
         VvcPayloadSyntax::BufferingPeriod => super::VvcBufferingPeriod::decode(&mut b).map(drop),
         VvcPayloadSyntax::DecodedPictureHash => {
-            super::VvcDecodedPictureHash::decode(&mut b).map(drop)
+            match super::VvcDecodedPictureHash::decode(&mut b) {
+                Ok(hash) if matches!(hash.hash(), super::VvcPictureHash::Reserved { .. }) => {
+                    return Ok(());
+                }
+                parsed => parsed.map(drop),
+            }
         }
         VvcPayloadSyntax::DependentRap | VvcPayloadSyntax::ConstrainedRasl => return Err(invalid),
         VvcPayloadSyntax::Filler => {
@@ -292,10 +373,6 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
         _ => Err(invalid),
     }
 }
-
-// The manifest must be first. Index it once so checking many prefix
-// indications does not scan the same list for each target. This temporary
-// state is discarded even when the caller retains the inspection detail.
 
 /// H.266 D.8.2 and D.9.2. A prefix identifies its subject, not a
 /// second message of that type. The caller compares full RBSP payloads,
@@ -372,6 +449,9 @@ impl VvcSeiMessages {
     }
 }
 
+// The manifest must be first. Index it once so checking many prefix
+// indications does not scan the same list for each target. This temporary
+// state is discarded even when the caller retains the inspection detail.
 #[derive(Default)]
 pub(super) struct Composition {
     descriptions: Option<BTreeMap<u16, VvcManifestDescription>>,

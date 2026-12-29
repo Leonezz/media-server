@@ -102,6 +102,14 @@ fn unknown_target_preserves_packed_bits_and_physical_escape() {
 #[test]
 fn boundaries_do_not_consume_the_next_message_or_use_padding_as_syntax() {
     let cases = [
+        message(228, 16, &[0xff]), // one whole byte left before a valid message
+        message(201, 9, &[0, 0xff]),
+        message(130, 6, &[0x13]),
+        message(133, 6, &[0x07]),
+        message(133, 9, &[0x30, 0xff]), // partial nested payloadType
+        message(133, 16, &[0x30, 133]), // recursive nesting
+        message(133, 39, &[0x30, 144, 4, 0, 1]), // partial nested u(16)
+        message(0, 5, &[0x87]),
         message(45, 2, &[0x7f]), // partial Exp-Golomb
         message(45, 4, &[0x5e]), // zero alignment bit
         message(144, 15, &[0, 1]),
@@ -126,6 +134,14 @@ fn boundaries_do_not_consume_the_next_message_or_use_padding_as_syntax() {
         assert!(!report.tree.diagnostics.is_empty(), "{bad:?}");
     }
     for good in [
+        message(132, 32, &[0x91, 0, 0x76, 0]), // reserved hash type
+        message(201, 16, &[0, 4]),
+        message(201, 41, &[0, 4, 0, 0, 7, 0x7f]),
+        message(130, 7, &[0x11]),
+        message(133, 3, &[0x3f]),
+        message(133, 32, &[0x30, 129, 1, 0xc0]),
+        message(133, 40, &[0x30, 144, 4, 0, 0]),
+        message(0, 7, &[0x81]),
         message(4, 8, &[0xff]),
         message(4, 17, &[0xff, 0, 0xff]),
         message(144, 16, &[0, 0]),

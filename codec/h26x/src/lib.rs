@@ -816,6 +816,19 @@ fn trailing_bits(c: &mut Bits<'_>, alignment: u32) -> WireCodecResult<()> {
 
 // Each 0xff extends the type or size by 255. Keep one field even for very
 // long runs and never allocate a buffer proportional to a declared size.
+fn read_extended_value(source: &mut impl BitRead) -> WireCodecResult<u32> {
+    let mut sum = 0u32;
+    loop {
+        let byte = source.read_u8(8)?;
+        sum = sum
+            .checked_add(u32::from(byte))
+            .ok_or(WireCodecError::VarIntOverflow("SEI"))?;
+        if byte != 0xff {
+            return Ok(sum);
+        }
+    }
+}
+
 fn extended_value(
     c: &mut Bits<'_>,
     field: FieldSpec,
@@ -824,18 +837,7 @@ fn extended_value(
 ) -> WireCodecResult<u32> {
     c.byte_field(
         field,
-        |source| {
-            let mut sum = 0u32;
-            loop {
-                let byte = source.read_u8(8)?;
-                sum = sum
-                    .checked_add(u32::from(byte))
-                    .ok_or(WireCodecError::VarIntOverflow("SEI"))?;
-                if byte != 0xff {
-                    return Ok(sum);
-                }
-            }
-        },
+        |source| read_extended_value(source),
         |&value, _| {
             let label = if let Some(vvc) = vvc {
                 Some(vvc.label(value))
