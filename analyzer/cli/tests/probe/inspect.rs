@@ -364,6 +364,60 @@ fn vvc_shape_and_orientation_distinguish_partial_coverage_and_selected_ols() {
 }
 
 #[test]
+fn vvc_display_properties_wait_for_release_and_distinguish_cancellation_from_absence() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pending.vvc");
+    let path = file.to_str().unwrap();
+    let prefix = [0, 0, 0, 1, 0, 0xb9, 47, 1, 0x68, 204, 1, 0xc0, 0x80];
+    let grouped = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
+    std::fs::write(
+        &file,
+        [&grouped[..196], &prefix, &grouped[196..642]].concat(),
+    )
+    .unwrap();
+    let pending = report(&["query", "pictures", path]);
+    let first = &pending["data"]["rows"][0];
+    assert_eq!(
+        first["vvc_display_orientation_update"],
+        json!({"unit_id":6,"record":6,"rbsp_byte":2})
+    );
+    assert_eq!(
+        first["vvc_sample_aspect_ratio_update"],
+        json!({"unit_id":6,"record":6,"rbsp_byte":5})
+    );
+    for key in [
+        "vvc_display_orientation",
+        "vvc_sample_aspect_ratio",
+        "vvc_sample_size",
+    ] {
+        assert!(first.get(key).is_none());
+    }
+    assert_eq!(
+        report(&["query", "displays", path])["data"]["rows"],
+        json!([])
+    );
+
+    // There is no VUI baseline. The cancellation is observable once, but
+    // cannot supply a sample shape for this or any subsequent picture.
+    let clip = include_bytes!("../../../../codec/vvc/tests/vtm-subpic-id31.vvc");
+    std::fs::write(&file, [&clip[..135], &prefix, &clip[135..]].concat()).unwrap();
+    for entity in ["pictures", "displays"] {
+        let output = report(&["query", entity, path]);
+        let rows = output["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].get("vvc_vui_aspect_ratio").is_none());
+        assert_eq!(rows[0]["vvc_sample_aspect_ratio"]["state"], "cancelled");
+        assert_eq!(rows[0].get("vvc_sample_size"), Some(&Value::Null));
+        assert!(rows[1].get("vvc_sample_aspect_ratio").is_none());
+        assert!(rows[1].get("vvc_sample_size").is_none());
+        assert_eq!(
+            rows[1]["vvc_display_orientation"]["source"],
+            rows[0]["vvc_display_orientation_update"]
+        );
+    }
+}
+
+#[test]
 fn vvc_alpha_channel_uses_the_surviving_carrier_and_reports_partial_scope() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("aci.vvc");
