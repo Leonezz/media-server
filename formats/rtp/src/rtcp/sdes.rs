@@ -25,6 +25,22 @@ pub enum SDESItemType {
     PRIV = 8,
 }
 
+// END terminates a chunk before the item parser runs. It has no SDESItemType variant.
+wire_codec::value_table! {
+    SdesItemCode, "rtcp.sdes.item_type", media_standards::RFC3550, "6.5",
+    [
+        (Exact(0), Assigned, "END", "End of the source description chunk's item list."),
+        (Exact(SDESItemType::CNAME as u64), Assigned, "CNAME", "Canonical name for the source."),
+        (Exact(SDESItemType::NAME as u64), Assigned, "NAME", "User's display name."),
+        (Exact(SDESItemType::EMAIL as u64), Assigned, "EMAIL", "Electronic mail address."),
+        (Exact(SDESItemType::PHONE as u64), Assigned, "PHONE", "Telephone number."),
+        (Exact(SDESItemType::LOC as u64), Assigned, "LOC", "Geographic location."),
+        (Exact(SDESItemType::TOOL as u64), Assigned, "TOOL", "Application or tool name."),
+        (Exact(SDESItemType::NOTE as u64), Assigned, "NOTE", "Transient status message."),
+        (Exact(SDESItemType::PRIV as u64), Assigned, "PRIV", "Private extension identified by its prefix."),
+    ]
+}
+
 impl From<SDESItemType> for u8 {
     fn from(value: SDESItemType) -> Self {
         value as u8
@@ -53,14 +69,18 @@ impl TryFrom<u8> for SDESItemType {
 #[wire(name = "sdes_body", spec = media_standards::RFC3550, syntax = "6.5")]
 #[wire_transient(
     prefix_length,
+    domain = Numeric,
     doc = "Byte length of the PRIV item prefix string (present only for item_type PRIV)."
 )]
 pub struct SDESBody {
     /// Byte length of the SDES item payload following this octet (for PRIV, includes the 1-byte prefix_length and prefix).
+    #[wire(domain = Numeric)]
     length: u8,
     /// UTF-8 application prefix string identifying a private extension (present only for item_type PRIV).
+    #[wire(domain = Identifier)]
     prefix: Option<String>,
     /// UTF-8 text without a terminator. For a private item, subtract the prefix length byte and the prefix itself from the item length.
+    #[wire(domain = Text)]
     value: String,
 }
 
@@ -153,8 +173,10 @@ impl WireEncode for SDESBody {
 #[wire(name = "sdes_item", spec = media_standards::RFC3550, syntax = "6.5")]
 pub struct SDESItem {
     /// 1-byte SDES item type code (1=CNAME through 8=PRIV) selecting how item_body is interpreted.
+    #[wire(values = SdesItemCode)]
     item_type: SDESItemType,
     /// Length-prefixed UTF-8 item payload (with an additional prefix string for PRIV items).
+    #[wire(domain = Structure)]
     item_body: SDESBody,
 }
 
@@ -207,10 +229,12 @@ impl WireEncode for SDESItem {
 #[wire(name = "sdes_chunk", spec = media_standards::RFC3550, syntax = "6.5")]
 #[wire_transient(
     item_type,
+    values = SdesItemCode,
     doc = "Indexed 1-byte SDES item type code (1..=8), or 0 terminating this chunk's item list."
 )]
 #[wire_transient(
     padding,
+    domain = Reserved,
     doc = "Zero padding bytes (1..=3) after the terminating 0-type octet to align the chunk to a 32-bit boundary."
 )]
 #[wire_scope(
@@ -219,7 +243,7 @@ impl WireEncode for SDESItem {
 )]
 pub struct SDESChunk {
     /// SSRC or CSRC of the source described by the items in this chunk.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub ssrc: u32,
     #[wire(skip)]
     pub items: Vec<SDESItem>,
@@ -332,7 +356,7 @@ impl WireEncode for SDESChunk {
 #[wire(name = "rtcp_sdes_packet", spec = media_standards::RFC3550, syntax = "6.5")]
 pub struct RtcpSourceDescriptionPacket {
     /// Indexed per-source SDES chunks (0..=31, count given by common header SC).
-    #[wire(rename = "chunk")]
+    #[wire(domain = Structure, rename = "chunk")]
     chunks: Vec<SDESChunk>,
 }
 
@@ -532,6 +556,36 @@ impl RtcpSourceDescriptionPacketBuilder {
                 },
             },
         )
+    }
+}
+
+#[test]
+fn sdes_item_codes_include_the_chunk_terminator_but_do_not_infer_it_on_short_reads() {
+    let report = SDESChunk::inspect_bytes(b"\0\0\0\x01\x01\x01x\0".as_slice().into());
+    assert_eq!(report.parsed.unwrap().items.len(), 1);
+    for (path, label) in [("item_type[0]", "CNAME"), ("item_type[1]", "END")] {
+        assert_eq!(
+            report
+                .tree
+                .find_by_path(path)
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            label
+        );
+    }
+    for bytes in [b"\0\0\0\x01".as_slice(), b"\0\0\0\x01\xff"] {
+        let report = SDESChunk::inspect_bytes(bytes.into());
+        assert!(report.parsed.is_err());
+        assert!(
+            report
+                .tree
+                .find_by_path("item_type[0]")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
     }
 }
 

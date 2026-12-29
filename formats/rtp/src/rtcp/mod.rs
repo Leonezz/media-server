@@ -64,6 +64,7 @@ pub trait RtcpPacketTrait {
 )]
 #[wire_transient(
     padding,
+    domain = Reserved,
     doc = "Trailing RTCP padding octets present when the header P bit is set. The final octet holds the total padding length."
 )]
 pub enum RtcpPacket {

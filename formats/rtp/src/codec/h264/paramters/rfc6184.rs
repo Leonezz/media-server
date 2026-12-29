@@ -43,63 +43,88 @@ impl std::fmt::Debug for SpropParameterSets {
 #[wire(name = "rtp_h264_fmtp", spec = media_standards::RFC6184, syntax = "8.2", semantics = "8.1")]
 #[wire_transient(
     parameter_set,
+    domain = Structure,
     doc = "Indexed Base64-encoded SPS or PPS NAL unit within sprop-parameter-sets."
 )]
 #[wire_transient(
     set_separator,
+    domain = Fixed,
     doc = "Comma delimiter separating Base64-encoded parameter sets in sprop-parameter-sets."
 )]
 pub struct RtpH264Fmtp {
     #[wire(skip)]
     pub fmt: u8, // compatibility only
     /// Negotiated 3-byte hex profile_idc, profile-iop constraint flags, and level_idc of the H.264 stream.
+    #[wire(domain = Structure)]
     pub profile_level_id: Option<RtpH264FmtpProfileLevelId>, // TODO: make this a concrete level id
-    /// Two hexadecimal octets encoding the constraint flags and level_idc of the highest additional level the receiver can decode.
+    /// Two hex octets holding constraint flags and level_idc. The profile from profile-level-id determines their level interpretation.
+    #[wire(domain = Contextual)]
     pub max_recv_level: Option<[u8; 2]>,
     /// Selects the H.264 packetization mode. Absence implies single NAL unit mode.
     #[wire(values = PacketizationMode)]
     pub packetization_mode: Option<PacketizationMode>,
     /// Sender-declared required de-interleaving buffer size in bytes for interleaved mode.
+    #[wire(domain = Numeric)]
     pub sprop_deint_buf_req: Option<u64>, // in [0, 4294967295]
     /// Maximum VCL NAL units preceding a VCL NAL unit in transmission order while following it in decoding order.
+    #[wire(domain = Numeric)]
     pub sprop_interleaving_depth: Option<u16>, // in [0, 32767]
     /// Largest decrease in absolute decoding order number between an earlier and a later NAL unit in transmission order.
+    #[wire(domain = Numeric)]
     pub sprop_max_don_diff: Option<u16>, // in [0, 32767]
     /// Initial de-interleaving buffering time in 90 kHz clock ticks required before decoding starts.
+    #[wire(domain = Numeric)]
     pub sprop_init_buf_time: Option<u64>, // in [0, 4294967295]
     /// Maximum macroblock processing rate the receiver supports, in macroblocks per second.
+    #[wire(domain = Numeric)]
     pub max_mbps: Option<u64>,
     /// Maximum processing rate for static macroblocks, measured in macroblocks per second.
+    #[wire(domain = Numeric)]
     pub max_smbps: Option<u64>,
     /// Largest supported frame size, measured in macroblocks.
+    #[wire(domain = Numeric)]
     pub max_fs: Option<u64>,
     /// Maximum coded picture buffer size in units of 1000 bits for VCL HRD or 1200 bits for NAL HRD.
+    #[wire(domain = Numeric)]
     pub max_cpb: Option<u64>,
     /// Maximum decoded picture buffer capacity, expressed in units of 8/3 macroblocks.
+    #[wire(domain = Numeric)]
     pub max_dpb: Option<u64>,
     /// Maximum video bitrate in units of 1000 bit/s for VCL HRD or 1200 bit/s for NAL HRD.
+    #[wire(domain = Numeric)]
     pub max_br: Option<u64>,
     /// Boolean flag (0 or 1, default 0) indicating whether the receiver can decode redundant coded pictures.
+    #[wire(domain = Flag)]
     pub redundant_pic_cap: Option<bool>, // default to 0
     /// Receiver de-interleaving buffer capacity in bytes for interleaved packetization mode.
+    #[wire(domain = Numeric)]
     pub deint_buf_cap: Option<u64>, // in [0, 4294967295]
     /// Largest NAL unit size in bytes that the receiver can process efficiently.
+    #[wire(domain = Numeric)]
     pub max_rcmd_nalu_size: Option<u64>, // in [0, 4294967295]
-    /// Maximum H.264 sample aspect ratio indicator value (default 13) understood by the receiver.
+    /// Highest aspect_ratio_idc below 255 understood by the receiver (default 13). The SPS signals the actual sample aspect ratio.
+    #[wire(domain = Numeric)]
     pub sar_understood: Option<u8>, // default to 13
-    /// Highest aspect ratio code displayable without distortion, covering codes from 1 through this value. Code 255 signals extended ratios.
+    /// Display capability covering all aspect_ratio_idc values from 1 through this limit. A limit of 255 includes every extended ratio.
+    #[wire(domain = Numeric)]
     pub sar_supported: Option<u8>,
     /// A value of 1 requires in-band transmission because the receiver discards parameter sets supplied in SDP.
+    #[wire(domain = Flag)]
     pub in_band_parameter_sets: Option<bool>,
     /// Boolean flag (0 or 1, default 0) indicating support for sprop-level-parameter-sets.
+    #[wire(domain = Flag)]
     pub use_level_src_parameter_sets: Option<bool>, // default to 0
     /// Boolean flag (0 or 1, default 0) allowing different H.264 levels in offer and answer directions.
+    #[wire(domain = Flag)]
     pub level_asymmetry_allowed: Option<bool>, // default to 0
     /// Comma-separated Base64-encoded out-of-band SPS and PPS NAL units initializing the H.264 decoder.
+    #[wire(domain = Structure)]
     pub sprop_parameter_sets: Option<Box<SpropParameterSets>>,
     /// Out-of-band parameter sets grouped by 3-byte hex profile-level-id for level-downgrade negotiation.
+    #[wire(domain = Structure)]
     pub sprop_level_parameter_sets: Vec<([u8; 3], Vec<String>)>,
     /// Unrecognized fmtp parameter values preserved in encounter order during parsing.
+    #[wire(domain = Opaque)]
     pub unknown: Vec<String>,
 }
 

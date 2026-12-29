@@ -1,4 +1,4 @@
-//! @ses: RFC 7826 Table 4
+//! RTSP 2.0 status assignments from RFC 7826 Table 4.
 use std::fmt::Display;
 
 use wire_codec::InspectLabel;
@@ -59,6 +59,7 @@ pub mod status_description {
 
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "rtsp.status", spec = media_standards::RFC7826, clause = "Table 4")]
 pub enum RtspStatus {
     Continue = 100,
     OK = 200,
@@ -69,6 +70,8 @@ pub enum RtspStatus {
     UseProxy = 305,
     BadRequest = 400,
     Unauthorized = 401,
+    /// Reserved for future use.
+    #[inspect(status = reserved, clause = "17.4.3")]
     PaymentRequired = 402,
     Forbidden = 403,
     NotFound = 404,
@@ -82,6 +85,8 @@ pub enum RtspStatus {
     RequestUriTooLong = 414,
     UnsupportedMediaType = 415,
     ParameterNotUnderstood = 451,
+    /// Reserved in RTSP 2.0. RTSP 1.0 used this for a missing conference.
+    #[inspect(status = reserved, reference(spec = media_standards::RFC2326, clause = "11.3.3"))]
     Reserved = 452,
     NotEnoughBandwidth = 453,
     SessionNotFound = 454,

@@ -43,15 +43,25 @@ impl FramedAudio {
     }
 }
 
+wire_codec::value_table! {
+    MpaLayer, "rtp.mpa.layer", media_standards::RFC3555, "4.1.17",
+    [
+        (Exact(1), Assigned, "Layer I", "MPEG audio using Layer I encoding."),
+        (Exact(2), Assigned, "Layer II", "MPEG audio using Layer II encoding."),
+        (Exact(3), Assigned, "Layer III", "MPEG audio using Layer III encoding."),
+    ]
+}
+
 /// Optional MPEG audio mode and bitrate restrictions.
 /// These cannot be verified from the negotiated decoder configuration.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtp_mpa_fmtp", spec = media_standards::RFC3555, semantics = "4.1.17")]
 pub struct MpaFmtp {
     /// MPEG audio layer signaled for the stream.
+    #[wire(values = MpaLayer)]
     pub layer: Option<u8>,
     /// Audio sampling rate in Hz. RTP timestamps still use the fixed 90 kHz clock.
-    #[wire(rename = "samplerate", unit = "Hz")]
+    #[wire(domain = Numeric, rename = "samplerate", unit = "Hz")]
     pub sample_rate: Option<u32>,
 }
 
@@ -121,13 +131,15 @@ impl TextInspect for MpaFmtp {
 #[wire(name = "mpa_payload", spec = media_standards::RFC2250, syntax = "3.5")]
 #[wire_transient(
     mbz,
+    domain = Reserved,
     doc = "Reserved 16-bit field that must be zero in an MPEG audio payload header."
 )]
 pub struct MpaPayload {
     /// Byte offset within the MPEG audio frame. Zero starts a complete frame, aggregate, or initial fragment.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub frag_offset: u16,
     /// MPEG audio payload bytes carrying one or more complete frames or a single frame fragment.
+    #[wire(domain = Opaque)]
     pub data: Bytes,
 }
 
@@ -171,10 +183,15 @@ impl WireEncode for MpaPayload {
 /// RFC 4184 §4.1.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 #[repr(u8)]
+#[inspect(table = "rtp.ac3.frame_type", spec = media_standards::RFC4184, clause = "4.1.1")]
 pub enum Ac3FrameType {
+    /// One or more complete AC-3 frames.
     Complete = 0,
+    /// Initial fragment containing at least the first five eighths of the frame.
     InitialWithFiveEighths = 1,
+    /// Initial fragment containing less than the first five eighths of the frame.
     InitialShort = 2,
+    /// A fragment other than the initial fragment.
     Continuation = 3,
 }
 
@@ -208,14 +225,18 @@ impl Ac3FrameType {
 )]
 #[wire_transient(
     mbz,
+    domain = Reserved,
     doc = "Six reserved header bits set to zero by senders and ignored by receivers."
 )]
 pub struct Ac3Payload {
     /// Two-bit frame type identifying complete frames (0), an initial fragment (1 or 2) or a later fragment (3).
+    #[wire(values = Ac3FrameType)]
     pub ft: Ac3FrameType,
     /// Complete AC-3 frame count when ft is 0 (at least 1), or total fragments of the frame otherwise (at least 2).
+    #[wire(domain = Numeric)]
     pub nf: u8,
     /// AC-3 payload bytes containing complete sync frames (ft=0) or one fragment of a single frame.
+    #[wire(domain = Opaque)]
     pub data: Bytes,
 }
 
@@ -362,6 +383,8 @@ mod tests {
             Ac3Payload::decode_exact(segmented(&raw, 1)).unwrap()
         );
         assert_eq!(parsed.ft, Ac3FrameType::InitialShort);
+        let frame_type = report.tree.find_by_path("flags.ft").unwrap();
+        assert_eq!(frame_type.value_info().unwrap().label, "InitialShort");
         assert_eq!(&parsed.data[..], &raw[2..]);
         check_tree(
             &report.tree,
@@ -422,6 +445,11 @@ mod tests {
         let raw = "layer=3; samplerate=44100";
         let report = MpaFmtp::inspect_text(raw);
         assert_eq!(report.parsed.unwrap(), MpaFmtp::parse_text(raw).unwrap());
+        let layer = report.tree.find_by_path("layer").unwrap();
+        assert_eq!(layer.value_info().unwrap().label, "Layer III");
+        let layers = layer.desc.semantics.values.unwrap();
+        assert_eq!(layers.lookup(2).unwrap().label, "Layer II");
+        assert!(layers.lookup(4).is_none());
         let rate = report.tree.find_by_path("samplerate").unwrap();
         assert_eq!(rate.value, SyntaxValue::UInt(44_100));
         assert_eq!(&raw[rate.span.byte_range()], "44100");

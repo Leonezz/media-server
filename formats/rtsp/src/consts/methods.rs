@@ -51,6 +51,49 @@ pub enum RtspMethod {
     Record,
 }
 
+impl wire_codec::InspectValues for RtspMethod {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+        const fn method(name: &'static str, summary: &'static str) -> ValueInfo {
+            ValueInfo {
+                key: ValueKey::Text(name),
+                label: name,
+                summary: Some(summary),
+                status: ValueStatus::Assigned,
+                refs: &[],
+            }
+        }
+
+        use method_names::*;
+        static TABLE: ValueTable = ValueTable::new(
+            "rtsp.method",
+            &[
+                media_standards::RFC7826.reference(RefRole::ValueTable, Some("Table 7")),
+                media_standards::RFC2326.reference(RefRole::ValueTable, Some("10")),
+            ],
+            &[
+                method(ANNOUNCE, "Publish a session description in RTSP 1.0."),
+                method(DESCRIBE, "Retrieve a media description."),
+                method(GET_PARAMETER, "Read presentation or stream parameters."),
+                method(OPTIONS, "Query supported options and methods."),
+                method(PAUSE, "Suspend stream delivery."),
+                method(PLAY, "Start or resume stream delivery."),
+                method(
+                    PLAY_NOTIFY,
+                    "Notify the client of a playback event in RTSP 2.0.",
+                ),
+                method(RECORD, "Start recording in RTSP 1.0."),
+                method(REDIRECT, "Request that the client use another server."),
+                method(SETUP, "Establish transport parameters for a stream."),
+                method(SET_PARAMETER, "Set presentation or stream parameters."),
+                method(TEARDOWN, "Stop delivery and release session resources."),
+            ],
+        );
+        &TABLE
+    };
+}
+
 impl From<&RtspMethod> for &'static str {
     fn from(value: &RtspMethod) -> Self {
         match value {

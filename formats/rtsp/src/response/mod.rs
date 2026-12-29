@@ -38,43 +38,50 @@ use crate::{
 )]
 #[wire_transient(
     reason_phrase,
+    domain = Text,
     syntax = "8.1",
     reference(spec = media_standards::RFC2326, clause = "7.1.1", role = syntax),
     doc = "Human-readable textual description associated with the status code."
 )]
 #[wire_transient(
     header_name,
+    values = crate::header::RtspHeader,
     syntax = "5.2",
     reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
     doc = "Case-insensitive RTSP header field name."
 )]
 #[wire_transient(
     header_value,
+    domain = Contextual,
     syntax = "5.2",
     reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
-    doc = "Trimmed RTSP header field value."
+    doc = "Trimmed value interpreted according to the preceding header name."
 )]
 pub struct RtspResponse {
     /// Three-digit numeric RTSP status code.
     #[wire(
+        values = RtspStatus,
         syntax = "8.1",
         reference(spec = media_standards::RFC2326, clause = "7.1.1", role = syntax)
     )]
     status: RtspStatus,
     /// RTSP protocol version token (such as RTSP/1.0 or RTSP/2.0).
     #[wire(
+        values = RtspVersion,
         syntax = "8.1",
         reference(spec = media_standards::RFC2326, clause = "7.1", role = syntax)
     )]
     version: RtspVersion,
     /// Parsed RTSP response header collection.
     #[wire(
+        domain = Structure,
         syntax = "5.2",
         reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax)
     )]
     headers: RtspHeaders,
-    /// Optional message body whose byte length is declared by Content-Length.
+    /// Message body interpreted according to Content-Type and bounded by Content-Length.
     #[wire(
+        domain = Contextual,
         syntax = "9",
         reference(spec = media_standards::RFC2326, clause = "4.3", role = syntax)
     )]

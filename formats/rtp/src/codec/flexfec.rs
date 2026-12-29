@@ -16,6 +16,7 @@ use crate::{errors::RtpError, packet::RtpTrivialPacket};
 #[wire(name = "flexfec_fmtp", spec = media_standards::RFC8627, syntax = "5.1")]
 pub struct FlexFecFmtp {
     /// Duration in microseconds during which repair packets remain valid for recovery.
+    #[wire(domain = Numeric)]
     pub repair_window_us: u64,
 }
 
@@ -243,50 +244,63 @@ impl FlexFecMask {
     mask_word_2,
     doc = "Third 64-bit flexible packet mask word (K2 and 63 mask bits)."
 )]
-#[wire_transient(reserved_24, doc = "Reserved 24-bit field set to zero.")]
+#[wire_transient(reserved_24, domain = Reserved, doc = "Reserved 24-bit field set to zero.")]
 #[wire_transient(
     sn_base,
+    domain = Numeric,
     doc = "Lowest RTP sequence number protected by this repair packet."
 )]
-#[wire_transient(m_columns, doc = "Number of columns M in a fixed grid packet mask.")]
-#[wire_transient(n_rows, doc = "Number of rows N in a fixed grid packet mask.")]
+#[wire_transient(m_columns, domain = Numeric, doc = "Number of columns M in a fixed grid packet mask.")]
+#[wire_transient(n_rows, domain = Numeric, doc = "Rows N in a fixed grid. Zero or one selects a single row, larger values select a column.")]
 #[wire_transient(
     k_bit,
+    domain = Flag,
     doc = "Continuation bit indicating whether another mask word follows."
 )]
 #[wire_transient(
     mask_bits,
+    domain = Bitmask,
     hex,
     doc = "Bitmask indicating protected packet offsets from sn_base."
 )]
 pub struct FlexFecPacket {
-    /// Retransmission flag, fixed to zero for forward error correction packets.
+    /// Set for retransmission, clear for forward error correction.
+    #[wire(domain = Flag)]
     pub r_bit: bool,
     /// Mask format flag selecting flexible bitmask (0) or fixed grid (1).
+    #[wire(domain = Flag)]
     pub f_bit: bool,
-    /// XOR recovery bit for the RTP padding flag.
+    /// Set when an odd number of protected packets have the RTP padding flag set.
+    #[wire(domain = Flag)]
     pub p_recovery: bool,
-    /// XOR recovery bit for the RTP header extension flag.
+    /// Set when an odd number of protected packets have the RTP header extension flag set.
+    #[wire(domain = Flag)]
     pub x_recovery: bool,
-    /// XOR recovery value for the 4-bit RTP CSRC count field.
+    /// XOR of the 4-bit CSRC counts across the protected RTP packets.
+    #[wire(domain = Contextual)]
     pub cc_recovery: u8,
-    /// XOR recovery bit for the RTP marker flag.
+    /// Set when an odd number of protected packets have the RTP marker flag set.
+    #[wire(domain = Flag)]
     pub m_recovery: bool,
-    /// XOR recovery value for the 7-bit RTP payload type field.
+    /// XOR of the 7-bit payload types across the protected RTP packets.
+    #[wire(domain = Contextual)]
     pub pt_recovery: u8,
     /// XOR recovery value for the length of protected RTP packet bytes after the fixed header.
+    #[wire(domain = Contextual)]
     pub length_recovery: u16,
-    /// XOR recovery value for the 32-bit RTP timestamp.
-    #[wire(hex)]
+    /// XOR of the 32-bit timestamps across the protected RTP packets.
+    #[wire(domain = Contextual, hex)]
     pub ts_recovery: u32,
     /// Number of protected source SSRCs carried in this packet.
+    #[wire(domain = Numeric)]
     pub ssrc_count: u8,
     /// SSRC of the media stream protected by this repair packet.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub protected_ssrc: u32,
     #[wire(skip)]
     pub mask: FlexFecMask,
     /// XOR repair payload covering protected RTP packets beyond the fixed header.
+    #[wire(domain = Bytes)]
     pub repair_payload: Bytes,
 }
 
@@ -718,6 +732,17 @@ mod tests {
         let rep = FlexFecPacket::inspect_bytes(raw);
         let parsed = rep.parsed.unwrap();
         assert_eq!(parsed.protected_sequences(), vec![200, 201, 220]);
+        let pt = rep.tree.find_by_path("header_flags.pt_recovery").unwrap();
+        assert_eq!(
+            pt.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Contextual)
+        );
+        assert!(pt.desc.semantics.values.is_none());
+        let mask = rep.tree.find_by_path("mask.mask_word_0.mask_bits").unwrap();
+        assert_eq!(
+            mask.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Bitmask)
+        );
         assert_eq!(
             rep.tree
                 .find_by_path("protected_ssrc")

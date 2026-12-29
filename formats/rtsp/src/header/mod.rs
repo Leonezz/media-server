@@ -21,6 +21,28 @@ macro_rules! header_names {
             Extension(String),
         }
 
+        impl wire_codec::InspectValues for RtspHeader {
+            const TABLE: &'static wire_codec::ValueTable = {
+                use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+                static TABLE: ValueTable = ValueTable::new(
+                    "rtsp.header_name",
+                    &[
+                        media_standards::RFC7826.reference(RefRole::ValueTable, Some("18")),
+                        media_standards::RFC2326.reference(RefRole::ValueTable, Some("12")),
+                    ],
+                    &ValueTable::sorted([$(ValueInfo {
+                        key: ValueKey::Text(header_names::$name),
+                        label: header_names::$name,
+                        summary: None,
+                        status: ValueStatus::Assigned,
+                        refs: &[],
+                    },)+]),
+                );
+                &TABLE
+            };
+        }
+
         impl<'a> From<&'a RtspHeader> for &'a str {
             fn from(header: &'a RtspHeader) -> Self {
                 match header {

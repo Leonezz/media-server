@@ -14,40 +14,56 @@ use wire_codec::WireSchema;
 pub struct RtpMpeg4Fmtp {
     #[wire(skip)]
     pub fmt: u8,
-    /// MPEG-4 elementary stream type (ISO/IEC 14496-1 Table 9).
+    /// Six-bit MPEG-4 Systems streamType identifying the elementary stream category.
+    #[wire(values = media_standards::Mpeg4StreamType)]
     pub stream_type: Option<StreamType>,
-    /// Decimal MPEG-4 profile and level identifier for the elementary stream.
+    /// Decimal profile and level indication. The elementary stream type selects the applicable MPEG-4 profile set.
+    #[wire(domain = Contextual)]
     pub profile_level_id: u16,
-    /// Hex-encoded MPEG-4 decoder configuration (such as AudioSpecificConfig) initializing the codec.
-    #[wire(hex)]
+    /// Hex-encoded decoder configuration selected by streamType and objectType, such as AudioSpecificConfig for MPEG-4 audio.
+    #[wire(domain = Contextual, hex)]
     pub config: Bytes,
     /// Negotiated MPEG-4 packetization mode (generic, CELP-cbr, CELP-vbr, AAC-lbr, or AAC-hbr) governing framing and AU headers.
+    #[wire(values = Mode)]
     pub mode: Mode,
     /// Optional MPEG-4 objectTypeIndication identifying the elementary stream codec type.
+    #[wire(values = media_standards::Mpeg4ObjectTypeIndication)]
     pub object_type: Option<u8>,
     /// Fixed size in bytes of every access unit, mutually exclusive with sizeLength and required in CELP-cbr mode.
+    #[wire(domain = Numeric)]
     pub constant_size: Option<u64>, // The sizeLength and the constantSize parameters MUST NOT be simultaneously present.
     /// Constant duration of each access unit in RTP clock ticks. Required for interleaved AAC-lbr and AAC-hbr streams.
+    #[wire(domain = Numeric)]
     pub constant_duration: Option<u64>,
     /// Maximum allowed RTP timestamp displacement in clock ticks when interleaving access units.
+    #[wire(domain = Numeric)]
     pub max_displacement: Option<u64>,
     /// Required receiver de-interleaving buffer size in bytes for interleaved access units.
+    #[wire(domain = Numeric)]
     pub de_interleave_buffer_size: Option<u64>,
     /// Bit width of the AU-size field in each AU header (encoding AU byte length), mutually exclusive with constantSize.
+    #[wire(domain = Numeric)]
     pub size_length: Option<u64>, // The sizeLength and the constantSize parameters MUST NOT be simultaneously present.
     /// Bit width of the AU-Index field in the first AU header of a packet.
+    #[wire(domain = Numeric)]
     pub index_length: Option<u64>,
     /// Bit width of the AU-Index-delta field in each subsequent AU header, where value N skips N access units.
+    #[wire(domain = Numeric)]
     pub index_delta_length: Option<u64>,
     /// Bit width of the signed CTS-delta field in AU headers, offset in RTP clock ticks from the packet timestamp.
+    #[wire(domain = Numeric)]
     pub cts_delta_length: Option<u64>,
     /// Bit width of the signed DTS-delta field in AU headers, offset in RTP clock ticks relative to CTS.
+    #[wire(domain = Numeric)]
     pub dts_delta_length: Option<u64>,
     /// Flag (0 or 1, default 0) enabling the 1-bit RAP-flag random access point indicator in each AU header.
+    #[wire(domain = Flag)]
     pub random_access_indication: Option<bool>, // default to false
     /// Bit width of the Stream-state field in each AU header (not used for MPEG-4 audio or video streams).
+    #[wire(domain = Numeric)]
     pub stream_state_indication: Option<u64>, // SHALL NOT be present for MPEG-4 audio and MPEG-4 video streams
     /// Bit width (0..=64) of the auxiliary-data-size prefix. Non-zero enables the auxiliary data section in generic mode.
+    #[wire(domain = Numeric)]
     pub auxiliary_data_size_length: Option<u64>,
 }
 

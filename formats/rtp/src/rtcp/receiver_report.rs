@@ -18,12 +18,13 @@ use super::{
 #[wire(name = "rtcp_receiver_report", spec = media_standards::RFC3550, syntax = "6.4.2")]
 pub struct RtcpReceiverReport {
     /// SSRC of the receiver originating this reception report.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub sender_ssrc: u32,
     /// Indexed per-source reception statistics blocks (0..=31, count given by common header RC).
-    #[wire(rename = "report_block")]
+    #[wire(domain = Structure, rename = "report_block")]
     report_blocks: Vec<ReportBlock>,
     /// Optional profile-specific extension bytes remaining after the reception report blocks.
+    #[wire(domain = Opaque)]
     profile_specific_extension: Option<Bytes>,
 }
 

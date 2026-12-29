@@ -238,26 +238,37 @@ impl fmt::Display for OpusPtimeMs {
 #[wire(name = "rtp_opus_fmtp", spec = media_standards::RFC7587, syntax = "7", semantics = "6.1")]
 pub struct RtpOpusFmtp {
     /// Maximum playback sample rate in Hz (`8000..=48000`, default `48000`).
+    #[wire(domain = Numeric)]
     pub maxplaybackrate: Option<OpusSampleRateHint>,
     /// Sender maximum capture sample rate hint in Hz (`8000..=48000`, default `48000`).
+    #[wire(domain = Numeric)]
     pub sprop_maxcapturerate: Option<OpusSampleRateHint>,
     /// Maximum average receive bitrate in bits/sec (`6000..=510000`).
+    #[wire(domain = Numeric)]
     pub maxaveragebitrate: Option<OpusBitrateBps>,
     /// Receiver preference for stereo (`1`) vs mono (`0`, default `0`).
+    #[wire(domain = Flag)]
     pub stereo: Option<bool>,
     /// Sender hint whether stream is stereo (`1`) vs mono (`0`, default `0`).
+    #[wire(domain = Flag)]
     pub sprop_stereo: Option<bool>,
     /// Receiver preference for constant bitrate (`1`) vs VBR (`0`, default `0`).
+    #[wire(domain = Flag)]
     pub cbr: Option<bool>,
     /// Receiver capability to utilize SILK in-band LBRR FEC (`1` or `0`, default `0`).
+    #[wire(domain = Flag)]
     pub useinbandfec: Option<bool>,
     /// Receiver preference for Discontinuous Transmission (`1` or `0`, default `0`).
+    #[wire(domain = Flag)]
     pub usedtx: Option<bool>,
     /// Preferred packet duration in ms (`3..=120`, default `20`).
+    #[wire(domain = Numeric)]
     pub ptime: Option<OpusPtimeMs>,
     /// Minimum packet duration in ms (`3..=120`, default `3`).
+    #[wire(domain = Numeric)]
     pub minptime: Option<OpusPtimeMs>,
     /// Maximum packet duration in ms (`3..=120`, default `120`).
+    #[wire(domain = Numeric)]
     pub maxptime: Option<OpusPtimeMs>,
 }
 

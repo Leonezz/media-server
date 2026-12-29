@@ -12,26 +12,28 @@ use super::simple_ntp::SimpleShortNtp;
 #[wire(name = "rtcp_report_block", spec = media_standards::RFC3550, syntax = "6.4.1")]
 pub struct ReportBlock {
     /// Source being reported on.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub ssrc: u32,
     /// Loss over this reporting interval. Divide the encoded octet by 256.
-    #[wire(unit = "1/256", semantics = "6.4.1")]
+    #[wire(domain = Numeric, unit = "1/256", semantics = "6.4.1")]
     pub fraction_lost: f64,
     /// Signed total loss since reception began. Duplicates can make it negative.
-    #[wire(unit = "packets")]
+    #[wire(domain = Numeric, unit = "packets")]
     pub cumulative_packet_lost: i32,
     /// Low 16 bits of the extended highest sequence number.
+    #[wire(domain = Numeric)]
     pub highest_sequence_number_received: u16,
     /// High 16 bits of the extended highest sequence number.
+    #[wire(domain = Numeric)]
     pub sequence_number_cycles: u16,
     /// Smoothed variation in relative packet transit time.
-    #[wire(unit = "RTP clock ticks")]
+    #[wire(domain = Numeric, unit = "RTP clock ticks")]
     pub interarrival_jitter: u32,
     /// Middle 32 bits of the most recent sender report's NTP timestamp, or zero.
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub last_sender_report_timestamp: SimpleShortNtp,
     /// Time since receiving the last sender report, or zero if none was received.
-    #[wire(unit = "1/65536 s", semantics = "6.4.1")]
+    #[wire(domain = Numeric, unit = "1/65536 s", semantics = "6.4.1")]
     pub delay_since_last_sender_report: u32,
 }
 

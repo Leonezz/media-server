@@ -322,6 +322,84 @@ mod tests {
     }
 
     #[test]
+    fn payload_bindings_are_local_to_the_media_section() {
+        use wire_codec::{TextInspect, ValueDomain, ValueKey};
+
+        let text = concat!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n",
+            "m=audio 5000 RTP/AVP 97\r\na=fmtp:97 stereo=1\r\na=rtpmap:97 opus/48000/2\r\n",
+            "m=video 5002 RTP/AVP 97\r\na=fmtp:97 packetization-mode=1\r\na=rtpmap:97 H264/90000\r\n",
+            "a=x-example:99\r\n",
+        );
+        let report = Sdp::inspect_text(text);
+        let sdp = report.parsed.unwrap();
+        for (index, (encoding, params)) in [("opus", "stereo=1"), ("H264", "packetization-mode=1")]
+            .into_iter()
+            .enumerate()
+        {
+            let media = &sdp.media_description[index];
+            let payloads = media.rtp_payloads().unwrap();
+            assert_eq!(payloads[0].map.encoding_name, encoding);
+            assert_eq!(payloads[0].fmtp.unwrap().params, params);
+            let node = |path: &str| {
+                report
+                    .tree
+                    .find_by_path(&format!("media_description[{index}].{path}"))
+                    .unwrap()
+            };
+            for path in [
+                "media_line.format[0]",
+                "attributes[0].fmtp.fmt",
+                "attributes[0].fmtp.params",
+                "attributes[1].rtpmap.payload_type",
+            ] {
+                assert_eq!(
+                    node(path).desc.semantics.domain,
+                    Some(ValueDomain::Negotiated),
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                node("media_line.protocol").value_info().unwrap().key,
+                ValueKey::Text("RTP/AVP")
+            );
+            assert_eq!(
+                node("attributes[0].name").value_info().unwrap().key,
+                ValueKey::Text("fmtp")
+            );
+        }
+        let extra = report
+            .tree
+            .find_by_path("media_description[1].attributes[2].name")
+            .unwrap();
+        assert!(extra.value_info().is_none());
+        assert_eq!(&text[extra.span.byte_range()], "x-example");
+    }
+
+    #[test]
+    fn attribute_names_distinguish_deprecated_and_registered_extensions() {
+        use wire_codec::{TextInspect, ValueStatus};
+
+        let text = concat!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n",
+            "a=cat:music\r\na=keywds:live\r\n",
+            "m=audio 5000 RTP/AVP 0\r\na=control:track1\r\na=rtcp-mux\r\na=rtcp-mux-only\r\n",
+        );
+        let report = Sdp::inspect_text(text);
+        assert!(report.parsed.is_ok());
+        for name in ["attributes[0].name", "attributes[1].name"] {
+            let attr = report.tree.find_by_path(name).unwrap();
+            assert_eq!(attr.value_info().unwrap().status, ValueStatus::Deprecated);
+        }
+        for (index, spec) in [(0, "RFC 7826"), (1, "RFC 5761"), (2, "RFC 8858")] {
+            let name = format!("media_description[0].attributes[{index}].name");
+            let attr = report.tree.find_by_path(&name).unwrap();
+            assert_eq!(attr.value_info().unwrap().status, ValueStatus::Assigned);
+            assert_eq!(attr.semantics().refs().next().unwrap().spec.id, spec);
+        }
+    }
+
+    #[test]
     fn payload_selection_uses_m_line_order_and_matching_attributes() {
         let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\nm=video 5000 RTP/AVP 97 96\r\nc=IN IP4 127.0.0.1\r\na=rtpmap:96 VP8/90000\r\na=fmtp:98 packetization-mode=0\r\na=fmtp:97 packetization-mode=1\r\na=rtpmap:97 H264/90000\r\n";
         let parsed = Sdp::parse(sdp).unwrap();

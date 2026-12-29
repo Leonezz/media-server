@@ -658,6 +658,36 @@ Content-Length: 120\r\n\r\n";
     }
 
     #[test]
+    fn header_lookup_keeps_literal_wire_spelling_and_unknown_extensions() {
+        use wire_codec::TextInspect;
+
+        let text = "RTSP/1.0 200 OK\r\ncseq: 8\r\nX-Example: token\r\n\r\n";
+        let report = RtspResponse::inspect_text(text);
+        assert_eq!(report.parsed.unwrap().headers().cseq(), Some(8));
+        let version = report.tree.find_by_path("status_line.version").unwrap();
+        assert_eq!(
+            version.value_info().unwrap().key,
+            wire_codec::ValueKey::Text("RTSP/1.0")
+        );
+        for (index, token) in [(0, "cseq"), (1, "X-Example")] {
+            let node = report
+                .tree
+                .find_by_path(&format!("header[{index}].header_name"))
+                .unwrap();
+            assert_eq!(&text[node.span.byte_range()], token);
+            assert!(node.value_info().is_none());
+            assert!(
+                node.desc
+                    .semantics
+                    .values
+                    .unwrap()
+                    .lookup_text("CSeq")
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn rtsp_messages_and_interleaved_packets_expose_versioned_spec_citations() {
         use wire_codec::{NodeStatus, RefRole, TextInspect, WireInspect};
 
@@ -665,10 +695,13 @@ Content-Length: 120\r\n\r\n";
         let req_report = RtspRequest::inspect_text(&full_announce);
         assert!(req_report.parsed.is_ok());
         let method = req_report.tree.find_by_path("request_line.method").unwrap();
+        assert_eq!(method.value_info().unwrap().label, "ANNOUNCE");
         let method_cites: Vec<_> = method.semantics().refs().map(|r| r.citation()).collect();
         assert_eq!(
             method_cites,
             [
+                "RFC 7826 Table 7",
+                "RFC 2326 §10",
                 "RFC 7826 §7.1",
                 "RFC 2326 §6.1",
                 "RFC 7826 §7",
@@ -679,10 +712,12 @@ Content-Length: 120\r\n\r\n";
             .tree
             .find_by_path("header[0].header_name")
             .unwrap();
+        assert_eq!(hdr_name.value_info().unwrap().label, "Content-Type");
         assert_eq!(
             hdr_name
                 .semantics()
                 .refs()
+                .filter(|r| r.role == RefRole::Syntax)
                 .take(2)
                 .map(|r| r.citation())
                 .collect::<Vec<_>>(),
@@ -703,9 +738,20 @@ Content-Length: 120\r\n\r\n";
         assert!(resp_report.parsed.is_ok());
         let status = resp_report.tree.find_by_path("status_line.status").unwrap();
         assert_eq!(
+            status.value_info().unwrap().key,
+            wire_codec::ValueKey::Exact(200)
+        );
+        let codes = status.desc.semantics.values.unwrap();
+        assert_eq!(
+            codes.lookup(452).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        assert!(codes.lookup(499).is_none());
+        assert_eq!(
             status
                 .semantics()
                 .refs()
+                .filter(|r| r.role == RefRole::Syntax)
                 .take(2)
                 .map(|r| r.citation())
                 .collect::<Vec<_>>(),
@@ -734,6 +780,15 @@ Content-Length: 120\r\n\r\n";
         assert_eq!(dollar_first.citation(), "RFC 7826 §14");
         let length = pkt_report.tree.find_by_path("length").unwrap();
         assert_eq!(length.desc.unit, Some("bytes"));
+        assert_eq!(
+            length.desc.semantics.quantity,
+            Some(wire_codec::FieldQuantity::PayloadBytes)
+        );
+        let channel = pkt_report.tree.find_by_path("channel_id").unwrap();
+        assert_eq!(
+            channel.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Negotiated)
+        );
         assert_eq!(
             length
                 .semantics()

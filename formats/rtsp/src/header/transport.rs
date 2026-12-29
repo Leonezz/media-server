@@ -4,6 +4,26 @@ use num::Integer;
 
 use crate::{consts::version::RtspVersion, errors::RtspMessageError};
 
+// Both the abbreviated default-UDP form and an explicit lower transport
+// occur on the wire. Lookup must not depend on the normalized Display form.
+wire_codec::value_table! {
+    TransportProfile, "rtsp.transport.profile", media_standards::RFC7826, "18.54",
+    [
+        (Text("RTP/AVP"), Assigned, "RTP/AVP", "Audio/video profile over the default UDP transport."),
+        (Text("RTP/AVP/TCP"), Assigned, "RTP/AVP/TCP", "Audio/video profile over TCP."),
+        (Text("RTP/AVP/UDP"), Assigned, "RTP/AVP/UDP", "Audio/video profile over UDP."),
+        (Text("RTP/AVPF"), Assigned, "RTP/AVPF", "Feedback profile over the default UDP transport."),
+        (Text("RTP/AVPF/TCP"), Assigned, "RTP/AVPF/TCP", "Feedback profile over TCP."),
+        (Text("RTP/AVPF/UDP"), Assigned, "RTP/AVPF/UDP", "Feedback profile over UDP."),
+        (Text("RTP/SAVP"), Assigned, "RTP/SAVP", "Secure profile over the default UDP transport."),
+        (Text("RTP/SAVP/TCP"), Assigned, "RTP/SAVP/TCP", "Secure profile over TCP."),
+        (Text("RTP/SAVP/UDP"), Assigned, "RTP/SAVP/UDP", "Secure profile over UDP."),
+        (Text("RTP/SAVPF"), Assigned, "RTP/SAVPF", "Secure feedback profile over the default UDP transport."),
+        (Text("RTP/SAVPF/TCP"), Assigned, "RTP/SAVPF/TCP", "Secure feedback profile over TCP."),
+        (Text("RTP/SAVPF/UDP"), Assigned, "RTP/SAVPF/UDP", "Secure feedback profile over UDP."),
+    ]
+}
+
 #[derive(Clone, Copy)]
 pub enum TransportProtocol {
     RtpAvpUdp,
@@ -60,6 +80,16 @@ impl fmt::Debug for TransportProtocol {
     }
 }
 
+wire_codec::value_table! {
+    TransportModeCode, "rtsp.transport.mode", media_standards::RFC2326, "12.39",
+    [
+        (Text("\"PLAY\""), Assigned, "PLAY", "Stream delivery to the client."),
+        (Text("\"RECORD\""), Assigned, "RECORD", "RTSP 1.0 recording on the server."),
+        (Text("PLAY"), Assigned, "PLAY", "Stream delivery to the client."),
+        (Text("RECORD"), Assigned, "RECORD", "RTSP 1.0 recording on the server."),
+    ]
+}
+
 #[derive(Clone)]
 pub enum TransportMode {
     Play,
@@ -83,9 +113,14 @@ impl fmt::Debug for TransportMode {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, wire_codec::InspectLabel)]
+#[inspect(table = "rtsp.transport.cast", spec = media_standards::RFC7826, clause = "18.54")]
 pub enum TransportCast {
+    /// Deliver to one destination.
+    #[inspect(value = "unicast")]
     Unicast,
+    /// Deliver to a multicast group.
+    #[inspect(value = "multicast")]
     Multicast,
 }
 
@@ -159,10 +194,17 @@ impl FromStr for Addr {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, wire_codec::InspectLabel)]
+#[inspect(table = "rtsp.transport.setup", spec = media_standards::RFC7826, clause = "18.54")]
 pub enum Setup {
+    /// Initiate the connection.
+    #[inspect(value = "active")]
     Active,
+    /// Accept a connection from the peer.
+    #[inspect(value = "passive")]
     Passive,
+    /// Allow the peer to choose the active or passive role.
+    #[inspect(value = "actpass")]
     Actpass,
 }
 
@@ -182,9 +224,14 @@ impl fmt::Debug for Setup {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, wire_codec::InspectLabel)]
+#[inspect(table = "rtsp.transport.connection", spec = media_standards::RFC7826, clause = "18.54")]
 pub enum Connection {
+    /// Establish a new connection.
+    #[inspect(value = "new")]
     New,
+    /// Reuse an existing connection.
+    #[inspect(value = "existing")]
     Existing,
 }
 
@@ -276,30 +323,37 @@ pub struct TransportHeader {
     #[wire(skip)]
     pub extensions: Vec<std::ops::Range<usize>>,
     /// Transport protocol, profile, and lower-layer transport (e.g. RTP/AVP/UDP or RTP/AVP/TCP).
+    #[wire(values = TransportProfile)]
     pub profile: Option<TransportProtocol>,
     /// Delivery transmission mode (`unicast` or `multicast`).
+    #[wire(values = TransportCast)]
     pub cast: Option<TransportCast>,
     /// Interleaved binary channel number or range (`ch1[-ch2]`, 0..=255) for TCP multiplexing.
     #[wire(
+        domain = Negotiated,
         semantics = "14",
         reference(spec = media_standards::RFC2326, clause = "10.12", role = semantics)
     )]
     pub interleaved: Option<(u8, u8)>,
     /// Multicast IP Time-To-Live hop count limit (0..=255).
-    #[wire(unit = "hops")]
+    #[wire(domain = Numeric, unit = "hops")]
     pub ttl: Option<u8>,
     /// Number of multicast transport layers (0..=255).
+    #[wire(domain = Numeric)]
     pub layers: Option<u8>,
     /// RTP Synchronization Source (SSRC) 32-bit hexadecimal identifier(s).
     #[wire(
+        domain = Identifier,
         rename = "ssrc",
         reference(spec = media_standards::RFC3550, clause = "5.1", role = semantics)
     )]
     pub ssrc_list: Vec<u32>,
     /// Permitted stream operation mode(s) (`PLAY` in RTSP 1.0/2.0; `RECORD` in RTSP 1.0).
+    #[wire(values = TransportModeCode)]
     pub mode: Vec<TransportMode>,
     /// Destination address/port specification(s) for media delivery.
     #[wire(
+        domain = Structure,
         direct_only,
         spec = media_standards::RFC7826,
         syntax = "18.54",
@@ -308,6 +362,7 @@ pub struct TransportHeader {
     pub dest_addr: Vec<Addr>,
     /// Source address/port specification(s) for media delivery.
     #[wire(
+        domain = Structure,
         direct_only,
         spec = media_standards::RFC7826,
         syntax = "18.54",
@@ -316,6 +371,7 @@ pub struct TransportHeader {
     pub src_addr: Vec<Addr>,
     /// Connection-oriented transport setup role (`active`, `passive`, or `actpass`).
     #[wire(
+        values = Setup,
         direct_only,
         spec = media_standards::RFC7826,
         syntax = "18.54",
@@ -324,6 +380,7 @@ pub struct TransportHeader {
     pub setup: Option<Setup>,
     /// Connection-oriented transport reuse policy (`new` or `existing`).
     #[wire(
+        values = Connection,
         direct_only,
         spec = media_standards::RFC7826,
         syntax = "18.54",
@@ -332,6 +389,7 @@ pub struct TransportHeader {
     pub connection: Option<Connection>,
     /// Signals multiplexing of RTP and RTCP packets on a single port (`RTCP-mux`).
     #[wire(
+        domain = Flag,
         direct_only,
         spec = media_standards::RFC7826,
         syntax = "18.54",
@@ -339,11 +397,12 @@ pub struct TransportHeader {
     )]
     pub rtcp_mux: bool,
     /// Base64-encoded Multimedia Internet KEYing (MIKEY) parameter for SRTP key management.
-    #[wire(direct_only, spec = media_standards::RFC7826, syntax = "18.54")]
+    #[wire(domain = Opaque, direct_only, spec = media_standards::RFC7826, syntax = "18.54")]
     pub mikey: Option<String>,
 
     /// Client unicast RTP/RTCP port or port range.
     #[wire(
+        domain = Structure,
         direct_only,
         spec = media_standards::RFC2326,
         syntax = "12.39",
@@ -352,6 +411,7 @@ pub struct TransportHeader {
     pub client_port: Option<TransportPorts>,
     /// Server unicast RTP/RTCP port or port range.
     #[wire(
+        domain = Structure,
         direct_only,
         spec = media_standards::RFC2326,
         syntax = "12.39",
@@ -360,6 +420,7 @@ pub struct TransportHeader {
     pub server_port: Option<TransportPorts>,
     /// Multicast RTP/RTCP port or port range.
     #[wire(
+        domain = Structure,
         direct_only,
         spec = media_standards::RFC2326,
         syntax = "12.39",
@@ -368,6 +429,7 @@ pub struct TransportHeader {
     pub port: Option<(u16, u16)>,
     /// Requests appending recorded data to an existing resource when `mode=RECORD`.
     #[wire(
+        domain = Flag,
         direct_only,
         spec = media_standards::RFC2326,
         syntax = "12.39",
@@ -376,6 +438,7 @@ pub struct TransportHeader {
     pub append: bool,
     /// Destination host address for media stream delivery.
     #[wire(
+        domain = Identifier,
         direct_only,
         spec = media_standards::RFC2326,
         syntax = "12.39",
@@ -476,11 +539,8 @@ impl fmt::Display for TransportHeader {
 }
 
 impl wire_codec::InspectLabel for TransportProtocol {}
-impl wire_codec::InspectLabel for TransportCast {}
 impl wire_codec::InspectLabel for TransportMode {}
 impl wire_codec::InspectLabel for Addr {}
-impl wire_codec::InspectLabel for Setup {}
-impl wire_codec::InspectLabel for Connection {}
 
 impl wire_codec::TextInspect for TransportHeader {
     type Error = RtspMessageError;
@@ -932,11 +992,21 @@ mod tests {
 
     #[test]
     fn transport_header_distinguishes_rtsp_1_0_and_2_0_parameter_sources() {
-        use wire_codec::{RefOrigin, TextInspect};
+        use wire_codec::{RefOrigin, RefRole, TextInspect};
 
         let v1 = "RTP/AVP;unicast;destination=192.0.2.1;client_port=5000-5001;server_port=6000-6001;port=7000-7001;ttl=16;append;mode=\"RECORD\"";
         let v1_report = TransportHeader::inspect_text(v1);
         assert!(v1_report.parsed.is_ok());
+        let profile = v1_report.tree.find_by_path("profile").unwrap();
+        assert_eq!(
+            profile.value_info().unwrap().key,
+            wire_codec::ValueKey::Text("RTP/AVP")
+        );
+        let mode = v1_report.tree.find_by_path("mode").unwrap();
+        assert_eq!(
+            mode.value_info().unwrap().key,
+            wire_codec::ValueKey::Text("\"RECORD\"")
+        );
         for field in [
             "destination",
             "client_port",
@@ -966,15 +1036,25 @@ mod tests {
             let cites: Vec<_> = node.semantics().refs().map(|r| r.citation()).collect();
             assert_eq!(cites, ["RFC 7826 §18.54"], "{field}");
         }
-        let setup_cites: Vec<_> = v2_report
-            .tree
-            .find_by_path("setup")
-            .unwrap()
-            .semantics()
-            .refs()
-            .map(|r| r.citation())
-            .collect();
-        assert_eq!(setup_cites, ["RFC 7826 §18.54", "RFC 4145 §4"]);
+        let setup = v2_report.tree.find_by_path("setup").unwrap();
+        assert_eq!(setup.value_info().unwrap().label, "Active");
+        assert_eq!(
+            setup
+                .semantics()
+                .sources()
+                .map(|(origin, r)| (origin, r.role, r.spec.id, r.clause))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    RefOrigin::Table,
+                    RefRole::ValueTable,
+                    "RFC 7826",
+                    Some("18.54")
+                ),
+                (RefOrigin::Field, RefRole::Syntax, "RFC 7826", Some("18.54")),
+                (RefOrigin::Field, RefRole::Semantics, "RFC 4145", Some("4")),
+            ],
+        );
         let mux_cites: Vec<_> = v2_report
             .tree
             .find_by_path("rtcp_mux")

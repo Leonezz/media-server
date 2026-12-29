@@ -26,6 +26,7 @@ use super::errors::RtpH264Error;
 pub struct SingleNalUnit(
     #[wire(
         name = "nal_unit",
+        domain = Opaque,
         doc = "Remaining bytes of the single H.264 NAL unit following its leading 1-byte NAL header."
     )]
     pub NalUnit,

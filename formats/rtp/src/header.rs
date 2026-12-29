@@ -73,13 +73,15 @@ impl CsrcList {
 )]
 #[wire_transient(
     version,
+    domain = Fixed,
     doc = "RTP protocol version.",
     constraint = "5.1",
     note = "This specification defines version 2."
 )]
-#[wire_transient(padding, doc = "Indicates that padding octets follow the payload.")]
+#[wire_transient(padding, domain = Flag, doc = "Indicates that padding octets follow the payload.")]
 #[wire_transient(
     extension,
+    domain = Flag,
     doc = "Indicates a header extension following the CSRC list."
 )]
 #[wire_transient(
@@ -89,6 +91,7 @@ impl CsrcList {
 )]
 pub struct RtpHeader {
     /// Profile-specific marker. Its interpretation depends on the payload format.
+    #[wire(domain = Contextual)]
     pub marker: bool,
     /// Seven-bit code. The static RTP/AVP assignments may be superseded by session bindings.
     #[wire(domain = Negotiated, values = iana_formats::rtp_parameters::StaticRtpPayloadTypeInfo,
@@ -101,13 +104,13 @@ pub struct RtpHeader {
     #[wire(unit = "clock ticks", domain = Numeric)]
     pub timestamp: u32,
     /// Synchronization source identifier within this RTP session.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub ssrc: u32,
     /// Identifiers of the sources contributing to a mixed packet.
-    #[wire(rename = "csrc", hex)]
+    #[wire(domain = Identifier, rename = "csrc", hex)]
     csrc_list: CsrcList,
     /// Optional profile-defined header extension following the CSRC list when the X bit is set.
-    #[wire(syntax = "5.3.1")]
+    #[wire(domain = Structure, syntax = "5.3.1")]
     header_extension: Option<RtpHeaderExtension>,
     /// Local provenance accompanying the header through payload reassembly.
     /// Neither transmitted nor reconstructed from sequence numbers.
@@ -168,15 +171,18 @@ pub struct RtpHeaderExtensionEntry {
 )]
 #[wire_transient(
     padding_zero,
+    domain = Reserved,
     doc = "Single zero padding octet skipped between or after header extension elements."
 )]
 #[wire_transient(
     terminator_0xf0,
+    domain = Reserved,
     hex,
-    doc = "One-byte form terminator octet (ID=15) ending extension element parsing."
+    doc = "Reserved ID 15 ends one-byte extension parsing regardless of the low four bits."
 )]
 #[wire_transient(
     trailing_padding,
+    domain = Reserved,
     doc = "Remaining alignment padding bytes after the one-byte form ID=15 terminator."
 )]
 #[wire_transient(
@@ -188,7 +194,8 @@ pub struct RtpHeaderExtension {
     /// Profile identifier selecting the extension format.
     #[wire(hex, values = RtpExtProfile)]
     profile_defined: u16,
-    /// Raw 32-bit-aligned extension payload bytes (length * 4 bytes) following the 4-byte extension header.
+    /// Word-aligned extension body split into entries or an opaque tail according to profile_defined.
+    #[wire(domain = Structure)]
     bytes: Bytes,
 }
 

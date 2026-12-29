@@ -8,12 +8,15 @@ use crate::errors::SDPError;
 #[wire(name = "fmtp", spec = media_standards::RFC8866, syntax = "6.15")]
 #[wire_transient(
     space,
+    domain = Fixed,
     doc = "Single ASCII space separating the format identifier from the parameter string."
 )]
 pub struct FormatParameters {
     /// Media format or RTP payload type within the enclosing media description to which these parameters apply.
+    #[wire(domain = Negotiated)]
     pub fmt: u8,
-    /// Format-specific parameter text bound to the referenced media format.
+    /// Parameter text interpreted using the format bound to fmt in this media section.
+    #[wire(domain = Negotiated)]
     pub params: String,
 }
 

@@ -5,10 +5,16 @@ use wire_codec::InspectLabel;
 use crate::errors::RtspMessageError;
 
 #[derive(Debug, Default, Clone, InspectLabel)]
+#[inspect(table = "rtsp.version", spec = media_standards::RFC7826, clause = "4.1")]
 pub enum RtspVersion {
+    /// Real Time Streaming Protocol version 1.0.
+    #[inspect(value = "RTSP/1.0", spec = media_standards::RFC2326, clause = "3.1")]
     V1,
+    /// Real-Time Streaming Protocol version 2.0.
     #[default]
+    #[inspect(value = "RTSP/2.0")]
     V2,
+    #[inspect(none)]
     Other(String),
 }
 
