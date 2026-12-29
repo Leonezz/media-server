@@ -61,7 +61,7 @@ pub use mvhd::MovieHeaderBox;
 pub use sample_group::{
     CompactSampleToGroupBox, SampleDependencyFlags, SampleDependencyTypeBox,
     SampleGroupDescriptionBox, SampleGroupDescriptionEntry, SampleGroupMapping, SampleToGroupBox,
-    SampleToGroupEntry,
+    SampleToGroupEntry, SapEntry, SapGroupParameter, SapType, UnassignedSapType,
 };
 pub use sample_table::{
     ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox, CttsEntries, CttsEntryV0,

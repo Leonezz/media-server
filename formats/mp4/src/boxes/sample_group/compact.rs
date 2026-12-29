@@ -7,7 +7,7 @@ use wire_codec::{
     StructSchema, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
-use super::check_grouping_parameter;
+use super::{check_grouping_parameter, read_grouping_parameter};
 use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
@@ -209,9 +209,7 @@ impl WireInspect for CompactSampleToGroupBox {
         let grouping_type = FourCC::from_be_u32(c.u32_be(f.grouping_type)?);
         let grouping_type_parameter = parameter
             .then(|| {
-                c.try_map_u32_be(f.grouping_type_parameter, |v| {
-                    check_grouping_parameter(FourCC::CSGP, grouping_type, v)
-                })
+                read_grouping_parameter(c, f.grouping_type_parameter, FourCC::CSGP, grouping_type)
             })
             .transpose()?;
         let count = c.u32_be(f.pattern_count)? as usize;

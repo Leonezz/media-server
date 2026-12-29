@@ -84,6 +84,8 @@ impl FourCC {
     pub const DPND: Self = Self(*b"dpnd");
     pub const SUBT: Self = Self(*b"subt");
     pub const ROLL: Self = Self(*b"roll");
+    /// Stream access point sample group.
+    pub const SAP: Self = Self(*b"sap ");
     pub const ESGH: Self = Self(*b"esgh");
     pub const PASR: Self = Self(*b"pasr");
     pub const CASG: Self = Self(*b"casg");

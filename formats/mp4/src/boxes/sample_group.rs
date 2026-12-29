@@ -1,14 +1,16 @@
 mod compact;
+mod sap;
 pub use compact::{
     CompactGroupIndex, CompactGroupPattern, CompactGroupWidth, CompactSampleToGroupBox,
 };
+pub use sap::{SapEntry, SapGroupParameter, SapType, UnassignedSapType};
 
 use std::{borrow::Cow, collections::BTreeSet};
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, FieldSpec, InspectLabel, StructSchema, WireDecode,
+    WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -174,11 +176,28 @@ pub struct SampleToGroupBox {
     pub entries: Vec<SampleToGroupEntry>,
 }
 
+fn read_grouping_parameter<C: ByteCursor>(
+    c: &mut C,
+    field: FieldSpec,
+    box_type: FourCC,
+    grouping_type: FourCC,
+) -> Mp4FormatResult<u32> {
+    if grouping_type == FourCC::SAP {
+        return SapGroupParameter::decode(c, field);
+    }
+    c.try_map_u32_be(field, |value| {
+        check_grouping_parameter(box_type, grouping_type, value)
+    })
+}
+
 fn check_grouping_parameter(
     box_type: FourCC,
     grouping_type: FourCC,
     parameter: u32,
 ) -> Mp4FormatResult<u32> {
+    if grouping_type == FourCC::SAP {
+        return Ok(SapGroupParameter::from(parameter).canonical_word());
+    }
     if grouping_type == FourCC::ESGH && parameter != 0 {
         return Err(Mp4FormatError::InvalidField {
             box_type,
@@ -200,9 +219,12 @@ impl WireInspect for SampleToGroupBox {
         })?;
         let grouping_type = FourCC::from_be_u32(c.u32_be(f.grouping_type)?);
         let grouping_type_parameter = if full_header.version == 1 {
-            Some(c.try_map_u32_be(f.grouping_type_parameter, |parameter| {
-                check_grouping_parameter(FourCC::SBGP, grouping_type, parameter)
-            })?)
+            Some(read_grouping_parameter(
+                c,
+                f.grouping_type_parameter,
+                FourCC::SBGP,
+                grouping_type,
+            )?)
         } else {
             None
         };
@@ -271,6 +293,13 @@ impl WireEncode for SampleToGroupBox {
 /// Entry payload inside `SampleGroupDescriptionBox` (`sgpd`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sgpd_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.9.3.2", semantics = "8.9.3.3")]
+#[wire_scope(
+    sap,
+    direct_only,
+    syntax = "10.6.2",
+    semantics = "10.6.3",
+    doc = "Stream access point description for the target layers."
+)]
 #[wire_scope(
     esgh,
     direct_only,
@@ -479,7 +508,12 @@ impl WireInspect for SampleGroupDescriptionBox {
             Self::check_grouping_type(full_header.version, FourCC::from_be_u32(value))
         })?;
         let default_length = if full_header.version >= 1 {
-            Some(c.u32_be(f.default_length)?)
+            Some(c.try_map_u32_be(f.default_length, |length| {
+                if grouping_type == FourCC::SAP && length != 0 {
+                    SapEntry::check_length("default_length", length as usize)?;
+                }
+                Ok::<_, Mp4FormatError>(length)
+            })?)
         } else {
             None
         };
@@ -493,6 +527,8 @@ impl WireInspect for SampleGroupDescriptionBox {
         let fixed_v0_len = if full_header.version == 0 {
             if entry_count == 0 {
                 Some(0usize)
+            } else if grouping_type == FourCC::SAP {
+                Some(SapEntry::LEN)
             } else if grouping_type == FourCC::ROLL {
                 let expected = entry_count
                     .checked_mul(2)
@@ -530,19 +566,32 @@ impl WireInspect for SampleGroupDescriptionBox {
         // Each versioned entry consumes either a length word or a non-zero
         // fixed size. Let the cursor locate a short read at the exact entry.
         Self::check_entry_count(entry_count)?;
-        let mut entries = Vec::with_capacity(entry_count.min(1024));
-        for idx in 0..entry_count {
+        let entries = c.table_entries(f.entries, entry_count, |c, idx| {
             let entry_len = if let Some(def_len) = default_length {
                 if def_len == 0 {
-                    c.u32_be_indexed(f.description_length, idx as u32)? as usize
+                    let length = c.u32_be_indexed(f.description_length, idx)? as usize;
+                    if grouping_type == FourCC::SAP {
+                        SapEntry::check_length("description_length", length)
+                            .map_err(|err| c.field_error(f.description_length, err))?;
+                    }
+                    length
                 } else {
                     def_len as usize
                 }
             } else {
                 fixed_v0_len.unwrap_or(0)
             };
-            let payload = if grouping_type == FourCC::ESGH {
-                c.scope_indexed(f.entries, idx as u32, |c| {
+            let payload = if grouping_type == FourCC::SAP {
+                c.scope_indexed(f.entries, idx, |c| {
+                    c.sub_bytes_with_raw(
+                        SampleGroupDescriptionEntry::F.sap,
+                        entry_len,
+                        SapEntry::decode_wire,
+                    )
+                })?
+                .0
+            } else if grouping_type == FourCC::ESGH {
+                c.scope_indexed(f.entries, idx, |c| {
                     c.sub_bytes_with_raw(
                         SampleGroupDescriptionEntry::F.esgh,
                         entry_len,
@@ -551,10 +600,10 @@ impl WireInspect for SampleGroupDescriptionBox {
                 })?
                 .0
             } else {
-                c.bytes_indexed(f.entry_payload, idx as u32, entry_len)?
+                c.bytes_indexed(f.entry_payload, idx, entry_len)?
             };
-            entries.push(SampleGroupDescriptionEntry { payload });
-        }
+            Ok::<_, Mp4FormatError>(SampleGroupDescriptionEntry { payload })
+        })?;
 
         Ok(Self {
             full_header,
@@ -618,6 +667,9 @@ impl WireEncode for SampleGroupDescriptionBox {
             }
         } else {
             let dl = self.default_length.unwrap_or(0);
+            if self.grouping_type == FourCC::SAP && dl != 0 {
+                SapEntry::check_length("default_length", dl as usize)?;
+            }
             if dl > 0 && self.entries.iter().any(|e| e.payload.len() != dl as usize) {
                 return Err(Mp4FormatError::InvalidField {
                     box_type: FourCC::SGPD,
@@ -652,7 +704,11 @@ impl WireEncode for SampleGroupDescriptionBox {
                         .map_err(|_| Mp4FormatError::SizeOverflow("sgpd entry length"))?;
                     writer.write_u32_be(len);
                 }
-                writer.write_slice(&entry.payload);
+                if self.grouping_type == FourCC::SAP {
+                    entry.as_sap()?.encode(writer)?;
+                } else {
+                    writer.write_slice(&entry.payload);
+                }
             }
             Ok(())
         })
