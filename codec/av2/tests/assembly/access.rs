@@ -436,6 +436,53 @@ fn an_open_access_point_can_import_a_hidden_long_term_key() {
     );
 }
 
+#[test]
+fn a_swapped_external_sequence_ignores_unactivated_headers_on_the_waiting_stream() {
+    let ras = include_bytes!("../data/avm-ras-start.obu");
+    let swapped = Av2Obu::decode_exact(&[8, 0x50, 4, 0x24, 0x42, 0, 0, 0x42, 0x70][..]).unwrap();
+    let sequence = Av2Obu::decode_exact(&ras[2..26]).unwrap();
+    let key = Av2Obu::decode_exact(&ras[26..115]).unwrap();
+    let access = Av2Obu::decode_exact(&ras[141..164]).unwrap();
+    let delta = Av2Obu::decode_exact(&ras[166..]).unwrap();
+    let mut changed = ras[2..26].to_vec();
+    changed[19] ^= 0x40;
+    for dormant in [
+        sequence.clone(),
+        remap_sequence_id(sequence.clone(), 1),
+        Av2Obu::decode_exact(&changed[..]).unwrap(),
+    ] {
+        let mut a = Av2TemporalAssembler::for_random_access();
+        let bank = [sequence.clone(), in_extended_layer(dormant, 1)];
+        a.install_external_parameters(9000, &bank).unwrap();
+        a.assemble_external_unit(100, vec![output::operation(false), key.clone()])
+            .unwrap();
+        let waiting = a
+            .assemble_external_unit(500, vec![in_extended_layer(delta.clone(), 1)])
+            .unwrap();
+        assert_eq!(waiting.waiting_xlayers(), 2);
+        assert!(waiting.frames().is_empty());
+        let start = a
+            .assemble_external_unit(1000, vec![swapped.clone(), access.clone()])
+            .unwrap();
+        let next = a.assemble_external_unit(1100, vec![delta.clone()]).unwrap();
+        let mut sources = Av2ReferenceSources::default();
+        assert_eq!(
+            sources.observe(&start.frames()[0], true, 11),
+            Some(References(vec![]))
+        );
+        assert_eq!(
+            sources.observe(&next.frames()[0], true, 12),
+            Some(References(vec![Some(11)]))
+        );
+        for unit in [&start, &next] {
+            let f = &unit.frames()[0];
+            assert_eq!((f.stream_id(), f.header().xlayer_id()), (1, 0));
+            assert_eq!(f.config().sequence(), &bank[0]);
+            assert_eq!(f.config().sequence_offset(), 9000);
+        }
+    }
+}
+
 #[cfg(feature = "decode")]
 #[test]
 fn an_open_key_renumbering_one_stream_preserves_the_other_streams_inter_references() {

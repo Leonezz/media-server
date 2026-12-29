@@ -323,8 +323,7 @@ impl Av2FrameConfig {
     /// After routing by §7.6, a repeated sequence header may name the
     /// same stream using a different X identifier. Retain both originals.
     pub(crate) fn same_stream_sequence(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.sequence, &other.sequence)
-            || parameter_payload(&self.sequence.obu) == parameter_payload(&other.sequence.obu)
+        same_available_header(&self.sequence, &other.sequence)
     }
 
     /// Changes to the signalled interpretation also change the media
@@ -497,8 +496,9 @@ struct Leading {
     content: Content,
 }
 
-// §§5.2.2, 7.3.6, 7.3.8.1. Explicit M0/X0 can repeat a sequence
-// from the inferred base layer. Keep wire configuration identity stricter.
+// §§5.2.2, 7.3.6, 7.3.8.1, 7.6. Both slots already belong to the
+// selected stream. A sequence header is always M0/T0, but its physical X
+// can change at an MSDO reassignment. Keep wire identity stricter.
 fn same_available_header(a: &Parameter, b: &Parameter) -> bool {
     let (left, right) = (a.obu.header(), b.obu.header());
     if left == right {
@@ -506,7 +506,6 @@ fn same_available_header(a: &Parameter, b: &Parameter) -> bool {
     }
     left.obu_type == Av2ObuType::SequenceHeader
         && right.obu_type == left.obu_type
-        && crate::frame::same_layer(left, right)
         && parameter_payload(&a.obu) == parameter_payload(&b.obu)
 }
 
@@ -1067,8 +1066,12 @@ impl Parameters {
         let has_external_metadata = self
             .external_metadata()
             .any(|p| p.obu.metadata().is_some_and(|v| !v.cancellations_only()));
+        // §7.3.8.1. A waiting stream has not activated its old X's
+        // declarations. Its first OLK/RAS starts with the bank for the
+        // current X, just as it would if no earlier units were supplied.
         if kind != Av2ObuType::ClosedLoopKey
             && let Some(layer) = self.layers.get_mut(&x)
+            && let Some(active) = layer.active.take()
         {
             available.entry = layer.entry;
             available.references = std::mem::take(&mut layer.references);
@@ -1083,7 +1086,6 @@ impl Parameters {
             // A RAS may follow hidden frames and only resets dependent layers.
             // Apply reset_qm() at the actual frame header, after this TU's updates.
             available.matrices = std::mem::take(&mut layer.matrices);
-            available.active = layer.active.take();
             available.seen_layers |= layer.seen_layers;
             available.prefix_layers = std::mem::take(&mut layer.prefix_layers);
             // §7.3.8.11 resets CI on CLK and OLK, not a switch frame.
@@ -1092,7 +1094,7 @@ impl Parameters {
                 // installed externally unavailable to a cold start.
                 layer.content.direct.append(&mut available.content.direct);
                 available.content = std::mem::take(&mut layer.content);
-            } else if available.active.is_some() {
+            } else {
                 available.content.begin_open(&mut layer.content);
                 // A cold start skips leading TUs. Keep the previous physical
                 // source for them without hiding persistent external models.
@@ -1108,9 +1110,7 @@ impl Parameters {
             available.multi = surviving_headers(available.multi, &layer.multi);
             // §§7.3.8.7, 7.4.4. A sequential leading picture may still
             // select an older MFH. The OLK itself cannot depend on it.
-            if kind == Av2ObuType::OpenLoopKey
-                && let Some(active) = &available.active
-            {
+            if kind == Av2ObuType::OpenLoopKey {
                 let seq = active.obu.sequence_header().expect("active sequence");
                 layer.multi.retain(|id, m| {
                     !available.multi.contains_key(id)
@@ -1120,6 +1120,7 @@ impl Parameters {
                 });
                 available.pre_open_multi = std::mem::take(&mut layer.multi);
             }
+            available.active = Some(active);
         }
         self.layers.insert(x, available);
         Ok(())

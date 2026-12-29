@@ -38,6 +38,16 @@ fn verify(
     expected: [Oracle; 2],
 ) -> Vec<Av2TemporalUnit> {
     let units = assemble(data, &[(0, data.len())]);
+    verify_units(&units, discard_leading, new_sequence_at, expected);
+    units
+}
+
+fn verify_units(
+    units: &[Av2TemporalUnit],
+    discard_leading: bool,
+    new_sequence_at: Option<usize>,
+    expected: [Oracle; 2],
+) {
     let mut history = None;
     let mut order = Av2OutputOrder::default();
     let mut sources: [Av2ReferenceSources<_>; 2] = Default::default();
@@ -135,7 +145,6 @@ fn verify(
         }
         assert_eq!(format!("{:x}", hash.finalize()), digest, "stream {stream}");
     }
-    units
 }
 
 #[test]
@@ -245,4 +254,180 @@ fn a_late_open_peer_preserves_the_absent_streams_inter_references() {
     let units = verify(&data, true, None, [svt, OPEN]);
     let first = &units[1].frames()[0];
     assert_eq!((first.header().xlayer_id(), first.stream_id()), (1, 1));
+}
+
+// AVM 1.0.0 --num-streams=2 --rawvideo, repeating the matching SH in
+// each RAP. Both streams use slot 0, but one holds 44 and the other 71.
+#[test]
+fn a_swapped_external_sequence_keeps_the_original_streams_reference_pixels() {
+    let ras = include_bytes!("../data/avm-ras-retained.obu");
+    let olk = include_bytes!("../data/avm-olk-warm.obu");
+    let obus = |raw: &[u8]| Av2ObuStream::decode_exact(raw).unwrap().obus;
+    let bank = obus(&[&ras[2..26], &upper(&olk[2..26])].concat());
+    for inline in [false, true] {
+        let mut parser = Av2TemporalAssembler::default();
+        parser.install_external_parameters(10000, &bank).unwrap();
+        let at = if inline { 2 } else { 26 };
+        let units: Vec<_> = [
+            [MSDO, &ras[at..115], &upper(&olk[at..46])].concat(),
+            [SWAPPED, &olk[72..94]].concat(),
+            olk[96..111].to_vec(),
+            olk[113..].to_vec(),
+            [SWAPPED, &upper(&ras[141..165])].concat(),
+            upper(&ras[167..]),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, bytes)| {
+            parser
+                .assemble_external_unit(100 + 1000 * i, obus(&bytes))
+                .unwrap()
+        })
+        .collect();
+        for (x, offset, next) in [(0, 10000, 4), (1, 10024, 1)] {
+            let before = &units[0].frames()[x];
+            let after = &units[next].frames()[0];
+            assert_eq!(before.stream_id(), after.stream_id());
+            assert_ne!(before.header().xlayer_id(), after.header().xlayer_id());
+            assert_eq!(before.config().sequence_is_external(), !inline);
+            assert_eq!(
+                before.config().sequence_offset(),
+                if inline { [109, 222][x] } else { offset }
+            );
+            assert_eq!(after.config().sequence(), &bank[1 - x]);
+            assert_eq!(after.config().sequence_offset(), [10024, 10000][x]);
+            assert!(after.config().sequence_is_external());
+            assert!(!after.config().same_decoder_config(before.config()));
+        }
+        for i in [2, 3, 5] {
+            assert_eq!(
+                units[i].frames()[0].info().reference_slots(),
+                Some(&[0][..])
+            );
+        }
+        verify_units(
+            &units,
+            false,
+            None,
+            [
+                (
+                    &[0, 1, 2],
+                    "7b746577da4716c29cd99faeb8dd9a16b8aa0a92c3c7773eaa8a259e3f70b173",
+                ),
+                (
+                    &[0, 2, 1, 3],
+                    "24479ffe91063a0701733a2f5feef484001c77d6b4df81604f06f7456bff1d55",
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_swapped_external_sequence_is_replaced_only_by_a_new_closed_sequence() {
+    use codec_av2::{assembly::Av2AssemblyError as Problem, errors::Av2CodecError};
+    let olk = include_bytes!("../data/avm-olk-warm.obu");
+    let obus = |raw: &[u8]| Av2ObuStream::decode_exact(raw).unwrap().obus;
+    let sh = &olk[2..26];
+    let mut changed = sh.to_vec();
+    changed[19] ^= 0x40; // enable_global_motion, unused by the key
+    let bank = obus(&[sh, &upper(sh)].concat());
+    let mut parser = Av2TemporalAssembler::default();
+    parser.install_external_parameters(10000, &bank).unwrap();
+    let first = parser
+        .assemble_external_unit(100, obus(&[MSDO, &upper(&olk[26..46])].concat()))
+        .unwrap();
+    let sample = |frame: &[u8]| obus(&[SWAPPED, &changed, frame].concat());
+    assert!(matches!(
+        parser
+            .clone()
+            .assemble_external_unit(500, sample(&olk[72..94])),
+        Err(Av2CodecError::Assembly {
+            offset: 509,
+            problem: Problem::SequenceChange
+        })
+    ));
+    let new = parser
+        .assemble_external_unit(500, sample(&olk[26..46]))
+        .unwrap();
+    let selected = new.config().unwrap();
+    assert!(!selected.sequence_is_external());
+    assert_eq!(selected.sequence_offset(), 509);
+    assert_eq!(
+        selected.external_parameters().collect::<Vec<_>>(),
+        [(10024, &bank[1])]
+    );
+    assert_eq!(
+        pixel_hash(&decode(&[first, new])),
+        "3fb96f0d439646b98c0bc5af29a995d1b3f660384ddd5d5e411c6d0e48711891"
+    );
+    assert!(matches!(
+        parser.assemble_external_unit(1000, obus(&[SWAPPED, &olk[72..94]].concat())),
+        Err(Av2CodecError::Assembly {
+            offset: 1009,
+            problem: Problem::MissingSequence(0)
+        })
+    ));
+}
+
+#[test]
+fn a_swapped_external_sequence_must_match_the_active_stream() {
+    use codec_av2::{assembly::Av2AssemblyError as Problem, errors::Av2CodecError};
+
+    // The new X0 used an otherwise compatible SH with the same ID but
+    // different motion tools. Neither that SH nor the old X1 can supply
+    // the OLK. An in-band repetition on X0 can. This is the extracted
+    // stream's §7.3.1 case. AVM 1.0.0 indexes active_seq by physical X
+    // in the combined input, so use the stream's own sequence here.
+    let olk = include_bytes!("../data/avm-olk-warm.obu");
+    let obus = |raw: &[u8]| Av2ObuStream::decode_exact(raw).unwrap().obus;
+    let mut peer = olk[2..26].to_vec();
+    peer[19] ^= 0x40;
+    let bank = obus(&[&peer[..], &upper(&olk[2..26])].concat());
+    let mut parser = Av2TemporalAssembler::default();
+    parser.install_external_parameters(10000, &bank).unwrap();
+    let key = &olk[26..46];
+    let first = parser
+        .assemble_external_unit(100, obus(&[MSDO, key, &upper(key)].concat()))
+        .unwrap();
+    assert!(matches!(
+        parser
+            .clone()
+            .assemble_external_unit(500, obus(&[SWAPPED, &olk[72..94]].concat())),
+        Err(Av2CodecError::Assembly {
+            offset: 509,
+            problem: Problem::MissingSequence(0)
+        })
+    ));
+    let unit = parser
+        .assemble_external_unit(500, obus(&[SWAPPED, &olk[48..94]].concat()))
+        .unwrap();
+    let selected = unit.config().unwrap();
+    assert!(!selected.sequence_is_external());
+    assert_eq!(selected.sequence_offset(), 509);
+    assert_eq!(
+        selected.sequence(),
+        &Av2Obu::decode_exact(&olk[2..26]).unwrap()
+    );
+    let leading = parser
+        .assemble_external_unit(600, obus(&olk[96..111]))
+        .unwrap();
+    let delta = parser
+        .assemble_external_unit(700, obus(&olk[113..]))
+        .unwrap();
+    verify_units(
+        &[first, unit, leading, delta],
+        false,
+        None,
+        [
+            (
+                &[0],
+                "e280e55129e9bebd5e90cb1a418c4d9e0540a5430df445c50847b7593c3ab8a7",
+            ),
+            (
+                &[0, 2, 1, 3],
+                "24479ffe91063a0701733a2f5feef484001c77d6b4df81604f06f7456bff1d55",
+            ),
+        ],
+    );
 }
