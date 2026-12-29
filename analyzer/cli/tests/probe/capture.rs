@@ -194,6 +194,35 @@ fn follow_flushes_revisions_and_runs_one_plan_on_the_final_prefix() {
     );
 }
 
+#[test]
+fn capture_plans_can_correlate_parameter_changes_in_one_snapshot() {
+    let body = with_stream(Response::Flv, |url| {
+        plan::from_stdin(
+            &["capture", url, "--protocol", "httpflv", "--plan", "-"],
+            json!({"version":1,"queries":[
+                {"id":"declarations","command":"query.parameters"},
+                {"id":"changes","command":"query.parameter-changes"},
+                {"id":"consumers","command":"query.units"}
+            ]})
+            .to_string(),
+            0,
+        )
+    });
+    let report: Value = serde_json::from_str(&body).unwrap();
+    let steps = report["data"]["rows"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    for step in steps {
+        assert_eq!(step["exit_code"], 0);
+        let result = &step["result"];
+        assert_eq!(result["source"]["snapshot"], report["capture"]["snapshot"]);
+        assert!(
+            !result["data"]["rows"].as_array().unwrap().is_empty(),
+            "{}",
+            step["id"]
+        );
+    }
+}
+
 fn failed_capture(raw: Vec<u8>) -> Value {
     let body = with_stream(Response::Wire(raw), |url| {
         plan::from_stdin(
