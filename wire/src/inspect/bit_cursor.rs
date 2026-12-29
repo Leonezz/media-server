@@ -1,6 +1,7 @@
 //! Bit cursor contracts and the adapter for borrowed readers.
 mod owned;
 mod rbsp;
+mod section;
 mod traced;
 
 use std::{borrow::Cow, fmt};
@@ -166,6 +167,31 @@ pub trait BitCursor: BitRead {
         f(self)
     }
 
+    /// Decode exactly `bits` in MSB-first order starting at the current
+    /// bit. Use this with an MSB-first parent (including RBSP). It does
+    /// not change how a parent enumerates the physical bits of a byte.
+    /// The child aligns relative to its own first bit. Each complete
+    /// logical octet is also passed to `observe` (e.g. for checksums),
+    /// excluding escapes. A partial final octet is never padded or emitted.
+    /// On failure the prefix read so far, including observed octets, stays
+    /// consumed. No field may inspect or consume the enclosing suffix.
+    fn msb_section<T, Ctx>(
+        &mut self,
+        bits: u32,
+        ctx: Ctx,
+        observe: impl FnMut(u8),
+    ) -> Result<T, T::Error>
+    where
+        Self: Sized,
+        T: crate::BitInspectWith<Ctx>,
+        T::Error: From<WireCodecError>,
+    {
+        let mut child = section::Section::new(self, bits, observe);
+        let value = T::decode_traced_bits_with(&mut child, ctx)?;
+        child.finish()?;
+        Ok(value)
+    }
+
     /// Emit a zero-bit computed metadata node when inspecting; completely elided on hot paths.
     #[inline(always)]
     fn computed<F>(&mut self, _spec: ComputedSpec, _f: F)
@@ -253,6 +279,10 @@ impl<R: BitRead + ?Sized> BitRead for BitReadCursor<'_, R> {
         self.0.has_bits(count)
     }
 
+    fn section_remaining_bits(&self) -> Option<u32> {
+        self.0.section_remaining_bits()
+    }
+
     fn available_bits_up_to(&self, limit: usize) -> usize {
         self.0.available_bits_up_to(limit)
     }
@@ -267,12 +297,14 @@ impl<R: BitRead + ?Sized> BitCursor for BitReadCursor<'_, R> {}
 
 pub trait TracedBitSource: BitRead {
     const BIT_ORDER: BitOrder;
-    /// Streaming readers stop at the actual failed read, which may be the
-    /// end of a bounded child rather than the end of its enclosing stream.
-    const CONSUMES_ON_EOF: bool = false;
 
     fn wire_pos(&self, base_byte: u32) -> BitPos;
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32);
+    /// Include physical escapes covered by a failed field's diagnostic
+    /// even when a preflight check left the cursor at the field start.
+    fn trace_eof(&self, base_byte: u32, _escapes: &mut Vec<u32>) -> (BitPos, u32) {
+        self.eof_pos(base_byte)
+    }
     fn logical_bits_read(&self) -> u32;
     fn prepare_field_start(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}
     fn flush_escapes(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}
