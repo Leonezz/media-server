@@ -5,9 +5,7 @@
 mod ltp;
 mod main;
 
-use super::{
-    AacCoreConfig, ChannelEvidence, CouplingEvidence, DecodeError, Decoder, SynthesisMode,
-};
+use super::{AacCoreConfig, ChannelEvidence, DecodeError, Decoder, Overlap, SynthesisMode};
 
 pub(super) use main::MissingLines;
 
@@ -31,6 +29,13 @@ impl std::fmt::Display for PredictionSource {
 pub(super) enum Origin {
     StreamStart,
     AfterLoss,
+}
+
+/// Independent coupling has a separate lifetime per instance tag.
+/// Keep the completed LTP samples with the overlap from the same block.
+pub(super) struct CouplingTail {
+    pub(super) overlap: Overlap,
+    signal: Option<ltp::Signal>,
 }
 
 pub(super) enum History {
@@ -90,16 +95,27 @@ impl<'a> Update<'a> {
         Ok(())
     }
 
+    pub(super) fn coupling_tail(
+        &self,
+        ch: &ChannelEvidence,
+        overlap: Overlap,
+    ) -> Result<CouplingTail, DecodeError> {
+        let signal = match self {
+            Self::Ltp(update) => Some(update.signal(PredictionSource::Coupling(ch.channel), ch)?),
+            _ => None,
+        };
+        Ok(CouplingTail { overlap, signal })
+    }
+
     pub(super) fn finish(
         self,
         mode: SynthesisMode,
         channels: &[ChannelEvidence],
-        coupling: &[CouplingEvidence],
     ) -> Result<History, DecodeError> {
         match self {
             Self::Inactive => Ok(History::Inactive),
             Self::Main(update) => update.finish(mode).map(History::Main),
-            Self::Ltp(update) => update.finish(channels, coupling).map(History::Ltp),
+            Self::Ltp(update) => update.finish(channels).map(History::Ltp),
         }
     }
 }

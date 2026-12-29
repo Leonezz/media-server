@@ -346,9 +346,19 @@ fn an_independent_right_window_uses_its_own_presence_bit_and_history() {
     };
     // The same right-only prediction with two independent headers and a
     // shared header. The left ICS does not signal any prediction data.
-    let separate = paired(&[
+    let right_only = &[
         0x20, 0xb4, 0x00, 0x40, 0x11, 0x5c, 0x00, 0xef, 0xd1, 0x40, 0x23, 0x80,
-    ]);
+    ];
+    let separate = paired(right_only);
+    let mut damaged = ltp(0x90);
+    damaged.reset_after_loss();
+    assert!(matches!(
+        damaged.decode_pcm(Bytes::from_static(right_only)),
+        Err(DecodeError::MissingLtp {
+            owner: PredictionSource::Output(1),
+            lag: 1012
+        })
+    ));
     let shared = paired(&[
         0x21, 0x00, 0x6b, 0xf4, 0x52, 0xd0, 0x02, 0x2b, 0x80, 0x23, 0x80,
     ]);
@@ -468,17 +478,19 @@ fn predicted_spectrum_follows_tns_and_both_window_shapes() {
     }
 }
 
+// Silent SCE 0 plus independent CCE 0 at unity gain. Both then
+// request the same estimate, which only the CCE should produce.
+const TRAIN_CCE: &[u8] = &[
+    0x01, 0x68, 0x00, 0x80, 0x21, 0x04, 0x00, 0x2d, 0x00, 0x10, 0x84, 0x21, 0xc0,
+];
+const BOTH_LTP: &[u8] = &[
+    0x01, 0x68, 0x00, 0xf0, 0x01, 0xc0, 0x21, 0x04, 0x00, 0x2d, 0x00, 0x1e, 0x00, 0x38, 0x04, 0x70,
+];
+
 #[test]
 fn the_independent_coupling_mix_does_not_feed_the_output_predictor() {
-    // Silent SCE 0 plus independent CCE 0 at unity gain. Both then
-    // request the same estimate, which only the CCE should produce.
-    let train = Bytes::from_static(&[
-        0x01, 0x68, 0x00, 0x80, 0x21, 0x04, 0x00, 0x2d, 0x00, 0x10, 0x84, 0x21, 0xc0,
-    ]);
-    let both = Bytes::from_static(&[
-        0x01, 0x68, 0x00, 0xf0, 0x01, 0xc0, 0x21, 0x04, 0x00, 0x2d, 0x00, 0x1e, 0x00, 0x38, 0x04,
-        0x70,
-    ]);
+    let train = Bytes::from_static(TRAIN_CCE);
+    let both = Bytes::from_static(BOTH_LTP);
     let mut mixed = ltp(0x88);
     let mut mono = ltp(0x88);
     for _ in 0..2 {
@@ -505,4 +517,91 @@ fn the_independent_coupling_mix_does_not_feed_the_output_predictor() {
             lag: 1024
         })
     ));
+}
+
+#[test]
+fn an_optional_cce_resumes_its_own_signal_and_overlap_after_absence() {
+    let train = Bytes::from_static(TRAIN_CCE);
+    let both = Bytes::from_static(BOTH_LTP);
+    let absent = Bytes::from_static(&[0x01, 0x68, 0x00, 0x80, 0x23, 0x80]);
+    for after_loss in [false, true] {
+        let mut mixed = ltp(0x88);
+        let mut mono = ltp(0x88);
+        if after_loss {
+            mixed.reset_after_loss();
+            mono.reset_after_loss();
+            mixed.preroll(absent.clone(), 7).unwrap();
+            assert!(matches!(
+                mixed.decode_pcm(both.clone()),
+                Err(DecodeError::MissingLtp {
+                    owner: PredictionSource::Coupling(0),
+                    lag: 1024
+                })
+            ));
+        }
+        for distance in (1..=3).rev() {
+            mixed.preroll(train.clone(), distance + 3).unwrap();
+            mono.preroll(Bytes::from_static(SINGLE), distance).unwrap();
+        }
+        for _ in 0..3 {
+            let block = mixed.decode(absent.clone()).unwrap();
+            assert!(block.coupling.is_empty());
+            assert!(block.pcm.iter().all(|&v| v == 0.));
+        }
+        let expected = mono.decode(predict(1024, 3)).unwrap();
+        let resumed = mixed.decode(both.clone()).unwrap();
+        let cc = &resumed.coupling[0].source;
+        assert_eq!(cc.overlap, expected.channels[0].overlap);
+        assert_eq!(cc.spectrum, expected.channels[0].spectrum);
+        assert_eq!(resumed.pcm, expected.pcm);
+        mixed.decode_pcm(absent.clone()).unwrap();
+        assert_eq!(
+            mixed.decode_pcm(train.clone()).unwrap(),
+            mono.decode_pcm(Bytes::from_static(SINGLE)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn alternating_coupling_tags_never_share_overlap_or_estimates() {
+    let mut mixed = ltp(0x88);
+    let mut high = ltp(0x88);
+    let mut low = ltp(0x88);
+    // CCE 15 has gain 156 instead of 180. The output SCE is silent.
+    let train_low = Bytes::from_static(&[
+        0x01, 0x68, 0x00, 0x80, 0x21, 0x7c, 0x00, 0x27, 0x00, 0x10, 0x84, 0x21, 0xc0,
+    ]);
+    let predict_low = Bytes::from_static(&[
+        0x01, 0x68, 0x00, 0xf0, 0x01, 0xc0, 0x21, 0x7c, 0x00, 0x2d, 0x00, 0x1e, 0x00, 0x38, 0x04,
+        0x70,
+    ]);
+    for _ in 0..2 {
+        assert_eq!(
+            mixed.decode_pcm(Bytes::from_static(TRAIN_CCE)).unwrap(),
+            high.decode_pcm(Bytes::from_static(SINGLE)).unwrap()
+        );
+        assert_eq!(
+            mixed.decode_pcm(train_low.clone()).unwrap(),
+            low.decode_pcm(Bytes::from_static(&[0x01, 0x38, 0, 0x84, 0x21, 0x0e]))
+                .unwrap()
+        );
+    }
+    for _ in 0..3 {
+        for (decoder, data) in [
+            (&mut high, Bytes::from_static(BOTH_LTP)),
+            (&mut low, predict_low.clone()),
+        ] {
+            let expected = decoder.decode_pcm(predict(1024, 3)).unwrap();
+            assert_eq!(mixed.decode_pcm(data).unwrap(), expected);
+            assert_eq!(mixed.coupling_history.len(), 2);
+        }
+    }
+    mixed.reset();
+    assert!(
+        mixed
+            .decode_pcm(predict_low)
+            .unwrap()
+            .iter()
+            .all(|&s| s == 0.)
+    );
 }

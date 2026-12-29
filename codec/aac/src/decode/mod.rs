@@ -17,7 +17,7 @@ mod sbr;
 mod spectral;
 mod syntax;
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -331,7 +331,7 @@ struct PayloadBlock {
 pub struct Decoder {
     config: AacCoreConfig,
     history: Vec<Overlap>,
-    coupling_history: Vec<Overlap>,
+    coupling_history: Vec<Arc<prediction::CouplingTail>>,
     predictors: prediction::History,
     sbr: Vec<sbr::Channel>,
     spatial: Option<Box<ld_mps::State>>,
@@ -586,6 +586,7 @@ impl Decoder {
                 let previous = self
                     .coupling_history
                     .iter()
+                    .map(|state| &state.overlap)
                     .find(|v| v.tag == cce.source.tag);
                 let state = filterbank::synthesize(
                     &mut cce.source,
@@ -594,10 +595,22 @@ impl Decoder {
                     evidence,
                 );
                 cce.mix_samples(&mut pcm, count, previous)?;
-                coupling_history.push(state);
+                coupling_history.push(Arc::new(prediction.coupling_tail(&cce.source, state)?));
             }
         }
-        let predictors = prediction.finish(mode, &channels, &coupling)?;
+        if self.config.is_ltp() {
+            // Optional CCEs resume at their next occurrence. A dormant
+            // tag contributes no samples and consumes no new history.
+            for prior in &self.coupling_history {
+                if !coupling_history
+                    .iter()
+                    .any(|next| next.overlap.tag == prior.overlap.tag)
+                {
+                    coupling_history.push(Arc::clone(prior));
+                }
+            }
+        }
+        let predictors = prediction.finish(mode, &channels)?;
         let mut sbr = Vec::new();
         let mut extension_history = Vec::new();
         let mut next_spatial = None;
