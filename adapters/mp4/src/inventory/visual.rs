@@ -1,10 +1,13 @@
 //! Sample-group membership for visual properties that a sample-entry-only
 //! export cannot reproduce. Resolve in sample order before any reordering.
 
+mod sap;
+pub use sap::{SampleSapDescription, SampleSapGroup, SampleSapGroups, SapGroupError};
+
 use mp4_formats::{
     boxes::{
         SampleEntry, SampleGroupDescriptionBox, SampleGroupMapping, SampleTableBox,
-        TrackFragmentBox,
+        TrackFragmentBox, sample_group::CompactGroupIndex,
     },
     fourcc::FourCC,
 };
@@ -43,10 +46,11 @@ impl Descriptions {
     }
 }
 
-/// Track-level descriptions needed by later fragments. No raw group
-/// payload or per-sample allocation is retained.
-#[derive(Debug, Default, Clone, Copy)]
+/// Track-level descriptions needed by later fragments. AV2 tracks retain
+/// the typed SAP entries once, without raw payloads or per-sample allocation.
+#[derive(Debug, Default, Clone)]
 pub struct VisualGroupDefaults {
+    sap: Option<sap::Defaults>,
     descriptions: [Descriptions; VISUAL.len()],
     has_pasp: bool,
     has_clap: bool,
@@ -58,11 +62,13 @@ impl VisualGroupDefaults {
             descriptions: VISUAL.map(|kind| Descriptions::get(&table.sgpd, kind)),
             ..Self::default()
         };
+        let mut av2 = false;
         for entry in &table.stsd.entries {
             let entry = match entry {
                 SampleEntry::PreservedAv2(raw) => raw.entry(),
                 other => other,
             };
+            av2 |= matches!(entry, SampleEntry::Av2 { .. });
             match entry {
                 SampleEntry::Av2 {
                     pasp, visual_ext, ..
@@ -94,6 +100,7 @@ impl VisualGroupDefaults {
                 _ => {}
             }
         }
+        defaults.sap = av2.then(|| sap::Defaults::new(&table.sgpd));
         defaults
     }
 
@@ -116,6 +123,10 @@ impl VisualGroupDefaults {
         let mut invalid = None;
         if count == 0 {
             return VisualSampleGroups {
+                sap: self
+                    .sap
+                    .as_ref()
+                    .and_then(|sap| sap.bind(mappings, fragment, count, 0)),
                 groups,
                 conflict,
                 invalid,
@@ -163,7 +174,12 @@ impl VisualGroupDefaults {
                 }
             }
         }
+        let sap = self
+            .sap
+            .as_ref()
+            .and_then(|sap| sap.bind(mappings, fragment, count, groups.len()));
         VisualSampleGroups {
+            sap,
             groups,
             conflict,
             invalid,
@@ -175,6 +191,7 @@ impl VisualGroupDefaults {
 /// is just as unsafe for export as dropping a known, active one.
 #[derive(Debug)]
 pub struct VisualSampleGroups<'a> {
+    sap: Option<sap::Cursor>,
     groups: Vec<(FourCC, Group<'a>)>,
     conflict: Option<FourCC>,
     invalid: Option<FourCC>,
@@ -190,6 +207,9 @@ impl VisualSampleGroups<'_> {
     /// Advance once for every original sample, including damaged or skipped
     /// rows. The cursor is local to a sample table or a single traf.
     pub fn next_sample(&mut self) -> Option<FourCC> {
+        if let Some(sap) = &mut self.sap {
+            sap.advance();
+        }
         let mut first = self.invalid;
         for (kind, group) in &mut self.groups {
             if group.next() {
@@ -197,6 +217,36 @@ impl VisualSampleGroups<'_> {
             }
         }
         first
+    }
+
+    /// First structural SAP failure, including on an empty sample table.
+    /// A dangling group index is reported at its referenced samples.
+    pub fn sap_error(&self) -> Option<SapGroupError> {
+        self.sap.as_ref()?.error()
+    }
+
+    /// SAP declarations for the most recent original sample, independent
+    /// of the unsupported visual properties returned by [`Self::next_sample`].
+    pub fn sample_sap(&self) -> Option<SampleSapGroups> {
+        self.sap.as_ref()?.current()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Members<'a> {
+    Single(u32),
+    Cycle(&'a [CompactGroupIndex]),
+}
+
+impl Members<'_> {
+    fn at(self, offset: u32) -> CompactGroupIndex {
+        match self {
+            Self::Single(index) => CompactGroupIndex {
+                fragment_local: false,
+                sample_group_description_index: index,
+            },
+            Self::Cycle(pattern) => pattern[offset as usize % pattern.len()],
+        }
     }
 }
 
@@ -207,8 +257,9 @@ struct Group<'a> {
     invalid: bool,
     default: bool,
     run: usize,
-    offset: u32,
     cycle_start: usize,
+    current: Option<(u32, Members<'a>)>,
+    offset: u32,
 }
 
 impl<'a> Group<'a> {
@@ -269,41 +320,54 @@ impl<'a> Group<'a> {
             invalid,
             default,
             run: 0,
-            offset: 0,
             cycle_start: 0,
+            current: None,
+            offset: 0,
         }
     }
 
+    // Walk one encoded run or compact cycle at a time. The visual property
+    // cursor consumes it in order, while SAP keeps the same compressed ranges
+    // for lookups after sample reordering. Only called for validated mappings.
+    fn next_run(&mut self) -> Option<(u32, Members<'a>)> {
+        let run = match self.mapping? {
+            SampleGroupMapping::Runs(table) => {
+                let run = table.entries.get(self.run)?;
+                (
+                    run.sample_count,
+                    Members::Single(run.group_description_index),
+                )
+            }
+            SampleGroupMapping::Compact(table) => {
+                let pattern = table.patterns.get(self.run)?;
+                let start = self.cycle_start;
+                self.cycle_start += pattern.pattern_length as usize;
+                (
+                    pattern.sample_count,
+                    Members::Cycle(&table.indices[start..self.cycle_start]),
+                )
+            }
+        };
+        self.run += 1;
+        Some(run)
+    }
+
     fn next(&mut self) -> bool {
-        // Explicit zero means no group even in the presence of a default.
-        // Any nonzero index needs a resolved property, including a dangling
-        // reference. Never silently substitute the track's static metadata.
-        match self.mapping {
-            Some(SampleGroupMapping::Runs(table)) => {
-                while let Some(run) = table.entries.get(self.run) {
-                    if self.offset < run.sample_count {
-                        self.offset += 1;
-                        return run.group_description_index != 0;
-                    }
-                    self.run += 1;
-                    self.offset = 0;
-                }
-                self.default
-            }
-            Some(SampleGroupMapping::Compact(table)) => {
-                let Some(pattern) = table.patterns.get(self.run) else {
-                    return self.default;
-                };
-                let index = self.cycle_start + (self.offset % pattern.pattern_length) as usize;
+        // A nonzero reference, even a dangling one, requires a visual
+        // property. Explicit zero never falls back to the default.
+        loop {
+            if let Some((count, members)) = self.current
+                && self.offset < count
+            {
+                let index = members.at(self.offset);
                 self.offset += 1;
-                if self.offset == pattern.sample_count {
-                    self.cycle_start += pattern.pattern_length as usize;
-                    self.run += 1;
-                    self.offset = 0;
-                }
-                table.indices[index].sample_group_description_index != 0
+                return index.sample_group_description_index != 0;
             }
-            None => self.default,
+            self.current = self.next_run();
+            self.offset = 0;
+            if self.current.is_none() {
+                return self.default;
+            }
         }
     }
 }

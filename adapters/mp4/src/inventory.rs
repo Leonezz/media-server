@@ -1,7 +1,10 @@
 //! Read-only ISO BMFF track inventory independent of playback track selection and decoders.
 
 mod visual;
-pub use visual::{VisualGroupDefaults, VisualSampleGroups};
+pub use visual::{
+    SampleSapDescription, SampleSapGroup, SampleSapGroups, SapGroupError, VisualGroupDefaults,
+    VisualSampleGroups,
+};
 
 use std::ops::Range;
 

@@ -15,7 +15,7 @@ use wire_codec::WireDecode;
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    inventory::{VisualGroupDefaults, unsupported_essential_group},
+    inventory::{SampleSapGroups, VisualGroupDefaults, unsupported_essential_group},
     timeline::{IndexedSample, ticks_to_ns, u_ticks_to_ns},
 };
 
@@ -254,7 +254,7 @@ pub(crate) fn resolve_selected_samples<'a>(
 
 /// Locate a sample without requiring a supported description. A hole in
 /// an earlier run invalidates decoding history, even after offsets recover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackSample {
     pub track_id: u32,
     pub sample: IndexedSample,
@@ -263,6 +263,9 @@ pub struct TrackSample {
     pub after_gap: bool,
     /// First unsupported visual mapping in an inventory with group bindings.
     pub visual_group: Option<FourCC>,
+    /// 'sap ' mappings in the sample's original traf order. Neither group
+    /// membership nor SAP type overrides sample flags or codec evidence.
+    pub sap: Option<SampleSapGroups>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -376,6 +379,7 @@ fn index_decoded_fragment(
                 samples.push(TrackSample {
                     after_gap,
                     visual_group,
+                    sap: active.as_ref().and_then(|g| g.sample_sap()),
                     ..*item
                 });
             }
@@ -619,6 +623,7 @@ fn resolve_layout<'a>(
                         flags_explicit: flags.is_some(),
                         after_gap: after_gap || (local_overlap && sample_in_traf == 0),
                         visual_group: None,
+                        sap: None,
                     }),
                     sample_in_traf,
                     after_gap,

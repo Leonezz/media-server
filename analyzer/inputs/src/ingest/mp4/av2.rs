@@ -11,6 +11,7 @@ use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Av2DirectLayer, SampleInterpreter, decode_av2_file_sample},
     errors::{Mp4AdapterError, Mp4AdapterResult},
+    inventory::SampleSapGroups,
     timeline::IndexedSample,
     track::{
         Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, validate_av2_sample_clock,
@@ -249,9 +250,15 @@ impl Track {
         mut sample: Captured,
         (location, desc, color): (SourceSpan, &Description, Option<crate::VideoColor>),
         previous: Option<Box<State>>,
-        (reader, indexed, span): (&mut SampleInterpreter, IndexedSample, SourceSpan),
+        (reader, indexed, span, sap): (
+            &mut SampleInterpreter,
+            IndexedSample,
+            SourceSpan,
+            Option<&SampleSapGroups>,
+        ),
     ) -> AnalyzerResult<FrameId> {
         let packet = *sample.packets.last().expect("sample belongs to mdat");
+        let track_id = record.source.track_id;
         // Bind the bank once. The first sample can also activate an external
         // configuration, so assign the physical record's generation afterwards.
         let mut initial = if self.av2.is_none() {
@@ -313,7 +320,16 @@ impl Track {
             Err(error) => {
                 let damaged = !crate::ingest::elementary::av2_unresolved(&error);
                 sample.damaged = damaged;
+                // Missing coded bytes do not erase independent evidence
+                // from the track or fragment's grouping boxes.
+                let fault = sap.and_then(|groups| groups.validate_av2(None).err());
+                if fault.is_some() {
+                    record.status = super::Mp4DescriptionStatus::Invalid;
+                }
                 let id = self.index_record(draft, record, sample);
+                if let Some(error) = fault {
+                    inventory::sap_issue(draft, packet, Some(id), track_id, error);
+                }
                 inventory::issue(
                     draft,
                     packet,
@@ -408,6 +424,11 @@ impl Track {
             record.config = Some(active);
         }
         let state = self.av2.as_mut().expect("bound AV2 description");
+        let sap_error = sap.and_then(|groups| {
+            groups
+                .validate_av2(state.assembler.operating_point_scope(&tu).as_ref())
+                .err()
+        });
         let mut property_error = None;
         let mut pixel_error = None;
         let direct = match Av2DirectLayer::resolve(state.direct, &tu) {
@@ -462,6 +483,7 @@ impl Track {
             || pixel_error.is_some()
             || clock_error.is_some()
             || property_error.is_some()
+            || sap_error.is_some()
         {
             record.status = super::Mp4DescriptionStatus::Invalid;
         }
@@ -508,6 +530,9 @@ impl Track {
                 "MP4_AV2_SAMPLE_CLOCK",
                 inventory::reason(&error),
             );
+        }
+        if let Some(error) = sap_error {
+            inventory::sap_issue(draft, packet, Some(id), track_id, error);
         }
         if let Some(error) = property_error {
             inventory::issue(

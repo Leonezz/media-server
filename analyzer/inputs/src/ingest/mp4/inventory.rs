@@ -230,6 +230,25 @@ impl MovieInventory for AnalysisSession {
     }
 }
 
+pub(super) fn sap_issue(
+    draft: &mut IngestDraft,
+    packet: PacketId,
+    frame: Option<FrameId>,
+    track: u32,
+    error: mp4_adapter::inventory::SapGroupError,
+) {
+    issue(
+        draft,
+        packet,
+        frame,
+        "MP4_AV2_SAP",
+        format!(
+            "Track {track}, {}[{}]. {}",
+            error.box_type, error.index, error.reason
+        ),
+    );
+}
+
 pub(super) fn issue(
     draft: &mut IngestDraft,
     packet: PacketId,
@@ -771,8 +790,9 @@ impl Mp4Stream {
             )
             .then(|| {
                 let defaults = VisualGroupDefaults::new(table);
+                let groups = defaults.samples(table);
                 self.visual_groups.insert(track_id, defaults);
-                defaults.samples(table)
+                groups
             });
             if let Some(kind) = groups.as_ref().and_then(|g| g.track_conflict()) {
                 draft
@@ -782,6 +802,7 @@ impl Mp4Stream {
                     .insert(id, kind);
             }
             let count = table.stsz.sample_count() as usize;
+            let mut table_fault = groups.as_ref().and_then(|g| g.sap_error());
             if count > ((512 * 1024 * 1024) / size_of::<TrackSample>()).saturating_sub(flat.len()) {
                 issue(
                     draft,
@@ -793,6 +814,9 @@ impl Mp4Stream {
             } else {
                 match index_track_samples(trak, movie.mvhd.timescale) {
                     Ok(samples) => {
+                        if !samples.is_empty() {
+                            table_fault = None;
+                        }
                         super::edits::bind_samples(draft, init, track_id, &samples);
                         flat.extend(samples.into_iter().map(|sample| TrackSample {
                             track_id,
@@ -800,6 +824,7 @@ impl Mp4Stream {
                             flags_explicit: table.stss.is_some(),
                             after_gap: false,
                             visual_group: groups.as_mut().and_then(|g| g.next_sample()),
+                            sap: groups.as_ref().and_then(|g| g.sample_sap()),
                         }));
                     }
                     Err(err) => issue(
@@ -810,6 +835,11 @@ impl Mp4Stream {
                         format!("Track {track_id}. {}", reason(&err)),
                     ),
                 }
+            }
+            // Table errors survive an empty or unusable sample index. For
+            // indexed samples we bind the error to their physical records.
+            if let Some(error) = table_fault {
+                sap_issue(draft, init, None, track_id, error);
             }
             self.readers.insert(track_id, reader);
         }
@@ -942,6 +972,7 @@ impl Mp4Stream {
         ready.sort_unstable_by_key(|s| s.order);
         let mut missing = 0;
         let mut first_missing = None;
+        let mut missing_group_fault = None;
         for (index, queued) in ready.into_iter().enumerate() {
             if index.is_multiple_of(128) {
                 observer.checkpoint(IndexPhase::Reading {
@@ -961,9 +992,26 @@ impl Mp4Stream {
             });
             let Some(source) = source else {
                 missing += 1;
-                first_missing.get_or_insert(item);
+                // A sample outside mdat has no frame ID. Retain the first
+                // independent mapping error with the missing extent batch.
+                if missing_group_fault.is_none()
+                    && let Some(groups) = &item.sap
+                    && let Some(track) = self.indexer.tracks.get(&(init, item.track_id))
+                    && let Some(index) = item.sample.sample_description_index.checked_sub(1)
+                    && draft
+                        .container_configs
+                        .mp4
+                        .descriptions
+                        .get(&track.id)
+                        .and_then(|descriptions| descriptions.get(index as usize))
+                        .is_some_and(|d| d.codec == crate::codecs::AV2)
+                    && let Err(error) = groups.validate_av2(None)
+                {
+                    missing_group_fault = Some((item.track_id, error));
+                }
                 self.next_encryption(item.track_id);
                 self.invalidate(item.track_id);
+                first_missing.get_or_insert(item);
                 continue;
             };
             if item.after_gap {
@@ -974,6 +1022,9 @@ impl Mp4Stream {
                 size: item.sample.size,
             };
             self.publish(draft, bytes, init, source.packet, item, span)?;
+        }
+        if let Some((track, error)) = missing_group_fault {
+            sap_issue(draft, self.fragment.unwrap_or(init), None, track, error);
         }
         if let Some(first) = first_missing {
             issue(
@@ -1127,6 +1178,13 @@ impl Mp4Stream {
                             }
                         }
                         for traf in moof.trafs {
+                            let source = traf.tfhd.track_id;
+                            if traf.truns.iter().all(|run| run.sample_count == 0)
+                                && let Some(defaults) = self.visual_groups.get(&source)
+                                && let Some(error) = defaults.fragment(&traf).sap_error()
+                            {
+                                sap_issue(draft, packet, None, source, error);
+                            }
                             if let Some(senc) = traf.senc {
                                 let iv_size = draft
                                     .container_configs
@@ -1393,7 +1451,7 @@ impl Mp4Stream {
                         },
                         (location, &desc, color),
                         previous_av2,
-                        (reader, sample, span),
+                        (reader, sample, span, item.sap.as_ref()),
                     )?;
                     check_sample(draft, reader, packet, frame_id, item);
                 }
@@ -1504,6 +1562,12 @@ impl Mp4Stream {
         super::edits::index_timing(draft, &record, &mut frame);
         draft.container_configs.mp4.insert(frame_id, record, None);
         draft.frames.push(frame);
+        if draft.frames[index].codec == crate::codecs::AV2
+            && let Some(groups) = &item.sap
+            && let Err(error) = groups.validate_av2(None)
+        {
+            sap_issue(draft, packet, Some(frame_id), track_id, error);
+        }
         if let Some(error) = failure {
             issue(
                 draft,

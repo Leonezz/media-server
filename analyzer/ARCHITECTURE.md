@@ -406,7 +406,12 @@ configuration. A citation alone says nothing about which checks ran.
   description supplies either external sequence headers (`av02` / `av2C`) or
   capability limits for in-band headers (`au02` / `au2C`). Keep configuration
   offsets separate from sample offsets. An implicit display uses the producing
-  sample's composition time. [MP4 clip export](inputs/src/export/mp4.rs)
+  sample's composition time. Keep each sample's [SAP mapping](../adapters/mp4/src/inventory/visual/sap.rs)
+  in its original table or fragment order even when trafs are reordered by
+  decode time. The assembled TU determines the active layer and operating
+  point identifiers. Missing media still permits structural diagnostics.
+  SAP membership alone never establishes a closed random access point.
+  [MP4 clip export](inputs/src/export/mp4.rs)
   preserves each validated description and reuses the original sample bytes.
   The first video sample and a transition to a different declaration must
   both be closed random access points. An in-band update within a declaration

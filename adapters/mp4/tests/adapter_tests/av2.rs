@@ -16,6 +16,8 @@ mod pair;
 mod parameters;
 #[path = "av2/remux.rs"]
 mod remux;
+#[path = "av2/sap.rs"]
+mod sap;
 
 use super::*;
 use codec_av2::{

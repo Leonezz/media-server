@@ -22,6 +22,7 @@ fn entry() -> SampleEntry {
 pub(super) fn description(kind: FourCC, default: u32) -> SampleGroupDescriptionBox {
     let payload = match kind {
         FourCC::ILCE => Bytes::from_static(b"\x40"),
+        FourCC::SAP => Bytes::from_static(b"\x01"),
         FourCC::CASG => Bytes::from(
             [60i32, 1, 60, 1, 0, 1, 0, 1]
                 .into_iter()
@@ -54,6 +55,16 @@ pub(super) fn runs(kind: FourCC, values: &[(u32, u32)]) -> SampleGroupMapping {
             )
             .collect(),
     })
+}
+
+pub(super) fn sap_map(parameter: u32, values: &[(u32, u32)]) -> SampleGroupMapping {
+    let mut map = runs(FourCC::SAP, values);
+    let SampleGroupMapping::Runs(table) = &mut map else {
+        unreachable!()
+    };
+    table.full_header.version = 1;
+    table.grouping_type_parameter = Some(parameter);
+    map
 }
 
 fn compact(raw: &[u8]) -> SampleGroupMapping {
@@ -353,6 +364,61 @@ fn a_late_essential_group_cannot_turn_a_partial_index_into_a_complete_export() {
     ] {
         let error = plan.unwrap_err().to_string();
         assert!(error.contains("esgh"), "{error}");
+    }
+}
+
+#[test]
+fn missing_media_preserves_the_fragment_mapping_fault_without_inventing_a_frame() {
+    let mut wire = init(0);
+    fragment(&mut wire, 1, |traf| {
+        traf.sgpd.push(description(FourCC::SAP, 0));
+        traf.sbgp.push(sap_map(1, &[(2, 0x10002)]));
+    });
+    wire.truncate(wire.len() - (8 + 2 * GRAY[24..].len()));
+    let s = analyzer_inputs::Inputs::from_bytes("sap.mp4", wire.into(), None).unwrap();
+    assert!(s.diagnostics.iter().any(|d| d.code == "MP4_SAMPLE_RANGE"));
+    let mut faults = s.diagnostics.iter().filter(|d| d.code == "MP4_AV2_SAP");
+    let fault = faults.next().unwrap();
+    assert_eq!(fault.frame_id, None);
+    assert!(fault.detail.contains("index out of range"));
+    assert!(faults.next().is_none());
+}
+
+#[test]
+fn sap_lookup_follows_original_fragment_runs_and_stops_at_the_traf_boundary() {
+    let mut wire = init(0);
+    fragment(&mut wire, 1, |traf| {
+        traf.sgpd.push(description(FourCC::SAP, 0));
+        traf.sbgp.push(sap_map(1, &[(1, 0x10001), (1, 0x10002)]));
+    });
+    fragment(&mut wire, 2, |traf| {
+        // X0/M1 is absent, including in the second, unassigned sample.
+        traf.sgpd.push(description(FourCC::SAP, 0));
+        traf.sbgp.push(sap_map(0x11, &[(1, 0x10001), (1, 0)]));
+    });
+    fragment(&mut wire, 3, |_| {});
+    let s = analyzer_inputs::Inputs::from_bytes("sap.mp4", wire.into(), None).unwrap();
+    let ids = samples(&s);
+    assert_eq!(ids.len(), 6, "{:?}", s.diagnostics);
+    let issues = s
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "MP4_AV2_SAP")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        issues.iter().map(|d| d.frame_id).collect::<Vec<_>>(),
+        [Some(ids[1]), Some(ids[2]), Some(ids[3])],
+        "{:?}",
+        s.diagnostics
+    );
+    assert!(issues[0].detail.contains("index out of range"));
+    assert!(issues[1].detail.contains("target layer"));
+    for (n, id) in ids.into_iter().enumerate() {
+        assert_eq!(
+            s.mp4_record(id).unwrap().status == Mp4DescriptionStatus::Invalid,
+            (1..=3).contains(&n)
+        );
+        assert!(!s.frame(id).unwrap().is_corrupted);
     }
 }
 

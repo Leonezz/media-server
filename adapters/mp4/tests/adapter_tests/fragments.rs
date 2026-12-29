@@ -814,7 +814,7 @@ fn fragment_duration_binds_the_original_rows_before_dts_sorting() {
         Some(&mut video),
         Some(&mut audio),
         &trex,
-        |usage, result| observed.push((usage, *result.unwrap())),
+        |usage, result| observed.push((usage, result.unwrap().clone())),
     )
     .unwrap();
     let mut indexed = Vec::new();
@@ -823,7 +823,7 @@ fn fragment_duration_binds_the_original_rows_before_dts_sorting() {
         offset,
         &mut tracks,
         &trex,
-        |usage, result| indexed.push((usage, *result.unwrap())),
+        |usage, result| indexed.push((usage, result.unwrap().clone())),
     )
     .unwrap();
     assert_eq!(observed, indexed);
@@ -896,7 +896,7 @@ fn fragment_duration_and_offsets_survive_independent_gaps_and_recoveries() {
     let mut prefix = Vec::new();
     let err =
         resolve_moof_samples_with_durations(&moof, 0, Some(&mut video), None, &[], |usage, row| {
-            prefix.push((usage, row.map_err(|issue| issue.reason).copied()))
+            prefix.push((usage, row.map_err(|issue| issue.reason).cloned()))
         })
         .unwrap_err();
     assert!(matches!(err, Mp4AdapterError::FragmentLayout(issue)
@@ -907,7 +907,7 @@ fn fragment_duration_and_offsets_survive_independent_gaps_and_recoveries() {
     let mut observed = Vec::new();
     let index =
         index_fragment_with_durations(payload.clone(), 0, &mut tracks, &[], |usage, row| {
-            observed.push((usage, row.map_err(|issue| issue.reason).copied()))
+            observed.push((usage, row.map_err(|issue| issue.reason).cloned()))
         })
         .unwrap();
     assert_eq!(&observed[..2], &prefix);

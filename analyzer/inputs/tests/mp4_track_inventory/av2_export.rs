@@ -383,6 +383,140 @@ fn annex_b(s: &analyzer_inputs::AnalysisSession) -> Vec<u8> {
 }
 
 #[test]
+fn sap_identifiers_must_resolve_even_on_unassigned_samples() {
+    use super::av2_groups::{description, sap_map};
+
+    // X0 and X1 restart together. Only X1 contributes to the next sample.
+    for (parameter, bad) in [
+        (0x0001, &[1][..]), // X0 M0
+        (0x1001, &[]),      // X1 M0
+        (0x1f001, &[]),     // all X, M0
+        (0x1fff1, &[]),     // all X, all M
+        (0x1ff1, &[]),      // X1, all M
+        (0x1f011, &[0, 1]), // all X, M1
+        (0x0081, &[0, 1]),  // M8 is not a valid AV2 layer
+        (0x0003, &[]),      // method reserved by the file format
+    ] {
+        let s = layered_file_with(
+            layered_entry(None, false, None),
+            &[&RESTART[2..291], &RESTART[525..544]],
+            &[1],
+            |table| {
+                table.sgpd.push(description(FourCC::SAP, 0));
+                table.sbgp.push(sap_map(parameter, &[(1, 1), (1, 0)]));
+            },
+        );
+        let ids = sample_ids(&s);
+        assert_eq!(ids.len(), 2);
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                s.diagnostics
+                    .iter()
+                    .any(|d| d.code == "MP4_AV2_SAP" && d.frame_id == Some(id)),
+                bad.contains(&i),
+                "{parameter:x} {:?}",
+                s.diagnostics
+            );
+            assert_eq!(
+                s.mp4_record(id).unwrap().status == Mp4DescriptionStatus::Invalid,
+                bad.contains(&i)
+            );
+            assert!(!s.frame(id).unwrap().is_corrupted);
+        }
+        assert_eq!(s.presentation().pictures().len(), 3);
+        if !bad.is_empty() {
+            let range = ExportRange {
+                start_frame: 0,
+                end_frame: s.frames.len() - 1,
+                snap_to_gop_idr: true,
+            };
+            assert!(s.export_plan(range).is_err());
+            assert!(s.export_plan(range.av2_annex_b(s.tracks[0].id)).is_err());
+        }
+    }
+}
+
+#[test]
+fn sap_mapping_damage_is_visible_even_when_the_sample_cannot_be_assembled() {
+    use super::av2_groups::{description, sap_map};
+
+    // The first two samples have the same malformed AV2 payload. An absent
+    // layer cannot be inferred from it, but an impossible index can be proved.
+    let s = layered_file_with(
+        layered_entry(None, false, None),
+        &[&[0xff], &[0xff], &RESTART[2..291]],
+        &[1, 3],
+        |table| {
+            table.sgpd.push(description(FourCC::SAP, 0));
+            table.sbgp.push(sap_map(0x1001, &[(1, 2), (2, 1)]));
+        },
+    );
+    let ids = sample_ids(&s);
+    assert_eq!(ids.len(), 3);
+    assert!(s.frame(ids[0]).unwrap().is_corrupted);
+    assert!(s.frame(ids[1]).unwrap().is_corrupted);
+    assert_eq!(s.frame(ids[2]).unwrap().kind, FrameKind::VideoKey);
+    let issues = s
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "MP4_AV2_SAP")
+        .map(|d| d.frame_id)
+        .collect::<Vec<_>>();
+    assert_eq!(issues, [Some(ids[0])]);
+}
+
+#[test]
+fn sap_operating_point_checks_use_the_active_set_even_without_colour_or_inline_copies() {
+    use super::av2_groups::{description, sap_map};
+    // The first unit includes one OPS (X0, ID 0, one point). Subsequent
+    // samples inherit it. av02 binds the same set via configuration OBUs.
+    for external in [true, false] {
+        let config = external.then(|| [&[0, 2][..], &TIP[2..42]].concat());
+        let first = if external { &TIP[42..86] } else { &TIP[2..86] };
+        let mut entry = layered_entry(config, external, external.then_some((2, false)));
+        if let SampleEntry::Av2 { visual, .. } = &mut entry {
+            *visual = VisualSampleEntryHeader::new(64, 64);
+        }
+        for (param, invalid) in [
+            (0x02, false),
+            (0x72, false),
+            (0x12, true),
+            (0x82, true),
+            (0xf802, true),
+        ] {
+            let s = layered_file_with(
+                entry.clone(),
+                &[first, &TIP[88..113], &TIP[115..]],
+                &[1],
+                |table| {
+                    table.sgpd.push(description(FourCC::SAP, 0));
+                    table.sbgp.push(sap_map(param, &[(1, 1), (2, 0)]));
+                },
+            );
+            let ids = sample_ids(&s);
+            assert_eq!(ids.len(), 3);
+            for id in ids {
+                assert_eq!(
+                    s.diagnostics
+                        .iter()
+                        .any(|d| d.code == "MP4_AV2_SAP" && d.frame_id == Some(id)),
+                    invalid,
+                    "{param:x} {:?}",
+                    s.diagnostics
+                );
+                assert_eq!(
+                    s.mp4_record(id).unwrap().status == Mp4DescriptionStatus::Invalid,
+                    invalid
+                );
+            }
+            if !invalid {
+                assert_eq!(annex_b(&s), TIP);
+            }
+        }
+    }
+}
+
+#[test]
 fn sparse_extended_layers_retain_their_references_across_a_partial_restart() {
     use analyzer_inputs::ingest::elementary::assemblies;
     for (raw, spans, count) in [
