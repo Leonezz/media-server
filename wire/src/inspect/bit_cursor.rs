@@ -203,6 +203,10 @@ pub trait RbspBitCursor: BitCursor {
 /// or error the enclosing limit is restored, retaining exactly the bits read.
 /// A short source stays short so field reads can report the physical EOF.
 pub trait RbspByteCursor: RbspBitCursor {
+    /// Logical bits consumed from the start of this RBSP, excluding
+    /// emulation prevention bytes. A nested byte limit keeps the origin.
+    fn rbsp_position(&self) -> u32;
+
     /// Number of unread logical bits before the final one bit, or `None`
     /// when no stop bit exists. This scans the visible region once, including
     /// a partially consumed byte, without advancing or recording escapes.

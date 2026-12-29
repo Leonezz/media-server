@@ -481,6 +481,7 @@ mod tests {
             let error = b.with_rbsp_bytes(2, |b| b.ue(f.field_b)).unwrap_err();
             assert!(matches!(error, WireCodecError::UnexpectedEof { .. }));
             assert_eq!(b.remaining_rbsp_bits()?, 8);
+            assert_eq!(b.rbsp_position(), 40);
             b.bits(f.field_a, 8)
         }
         let data = Bytes::from_static(&[0, 0, 0x80, 0, 0, 3, 2]);
@@ -503,15 +504,21 @@ mod tests {
                 return b.scope(DemoRbspSchema::SCHEMA.root, |b| read(b, depth - 1));
             }
             let f = &DemoRbspSchema::F;
+            assert_eq!(b.rbsp_position(), 0);
             b.bits(f.field_a, 16)?;
             b.with_rbsp_bytes(4, |b| {
+                assert_eq!(b.rbsp_position(), 16);
                 assert_eq!(b.remaining_rbsp_bits()?, 32);
                 assert_eq!(b.rbsp_data_bits()?, Some(30));
                 assert_eq!(b.bits(f.field_b, 32)?, 0x0100_0002);
+                assert_eq!(b.rbsp_position(), 48);
                 assert_eq!(b.remaining_rbsp_bits()?, 0);
                 Ok::<_, WireCodecError>(())
             })?;
-            b.bits(f.field_a, 8)
+            assert_eq!(b.rbsp_position(), 48);
+            let high = b.bits(f.field_a, 3)?;
+            assert_eq!(b.rbsp_position(), 51);
+            Ok((high << 5) | b.bits(f.field_a, 5)?)
         }
         let data = Bytes::from_static(&[0, 0, 3, 1, 0, 0, 3, 2, 0x80]);
         let mut plain = OwnedRbspBitReader::new(data.clone());

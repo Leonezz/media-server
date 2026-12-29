@@ -304,6 +304,10 @@ impl<B: AsRef<[u8]>> OwnedRbspBitReader<B> {
 }
 
 impl<B: EbspView> RbspByteCursor for OwnedRbspBitReader<B> {
+    fn rbsp_position(&self) -> u32 {
+        self.logical_bits_read()
+    }
+
     fn rbsp_data_bits(&self) -> WireCodecResult<Option<u32>> {
         let mut probe = OwnedRbspBitReader::new(self.ebsp.as_ref());
         probe.next_idx = self.next_idx;
@@ -336,6 +340,10 @@ impl<B: EbspView> RbspByteCursor for OwnedRbspBitReader<B> {
 }
 
 impl<B: EbspView> RbspByteCursor for InspectBitReader<OwnedRbspBitReader<B>> {
+    fn rbsp_position(&self) -> u32 {
+        self.source.rbsp_position()
+    }
+
     fn rbsp_data_bits(&self) -> WireCodecResult<Option<u32>> {
         self.source.rbsp_data_bits()
     }
