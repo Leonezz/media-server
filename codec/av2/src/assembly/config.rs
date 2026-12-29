@@ -447,6 +447,9 @@ pub(super) struct Layer {
     content: Content,
     pub(super) matrices: MatrixState,
     grain: [Option<Parameter>; MAX_FILM_GRAIN],
+    // Pre-OLK in-band models and subsequent leading updates are available
+    // only during sequential decoding of leading TUs (§7.4.4).
+    leading_grain: [Option<Parameter>; MAX_FILM_GRAIN],
     // A later frame in this TU may restore the same values. That cannot
     // undo an earlier supersession of the externally supplied definition.
     superseded_grain: u8,
@@ -467,7 +470,6 @@ struct Leading {
     sequences: BTreeMap<u8, Parameter>,
     multi: BTreeMap<u8, Parameter>,
     content: Content,
-    grain_updates: u8,
 }
 
 /// Preserve the original physical source when the two decoding paths
@@ -609,6 +611,7 @@ impl Parameters {
                     .chain(layer.content.direct.values())
                     .chain(layer.leading.iter().flat_map(|l| l.content.direct.values()))
                     .chain(layer.grain.iter().flatten())
+                    .chain(layer.leading_grain.iter().flatten())
                     .chain(layer.matrices.parameters())
                     .chain(layer.active.iter())
                     .chain(layer.metadata.parameters())
@@ -965,6 +968,13 @@ impl Parameters {
                 available.content = std::mem::take(&mut layer.content);
             } else if available.active.is_some() {
                 available.content.begin_open(&mut layer.content);
+                // A cold start skips leading TUs. Keep the previous physical
+                // source for them without hiding persistent external models.
+                for (id, old) in layer.grain.iter_mut().enumerate() {
+                    if available.grain[id].is_none() {
+                        available.leading_grain[id] = old.take();
+                    }
+                }
             }
             // An earlier in-band update can have superseded an external
             // header. Never resurrect a stale external version at OLK/RAS.
@@ -995,19 +1005,15 @@ impl Layer {
                     sequences: self.sequences.clone(),
                     multi: self.multi.clone(),
                     content: self.content.clone(),
-                    grain_updates: 0,
                 })
             });
         } else if let Some(previous) = self.leading.take() {
             self.metadata = previous.metadata;
             self.sequences = surviving_headers(previous.sequences, &self.sequences);
             self.multi = surviving_headers(previous.multi, &self.multi);
-            self.superseded_grain |= previous.grain_updates;
-            for (id, slot) in self.grain.iter_mut().enumerate() {
-                if previous.grain_updates & (1 << id) != 0 {
-                    *slot = None;
-                }
-            }
+        }
+        if !leading {
+            self.leading_grain.fill(None);
         }
     }
 
@@ -1025,12 +1031,18 @@ impl Layer {
                     || previous.model(id) != Some(model)
                 {
                     self.superseded_grain |= 1 << id;
+                    *slot = None;
                 }
             }
-            *slot = Some(source.clone());
-        }
-        if let Some(leading) = &mut self.leading {
-            leading.grain_updates |= updates.fgm_update_flags();
+            // Keep a regular source across an identical leading repetition.
+            // A changed model invalidates it even if later restored.
+            let leading = &mut self.leading_grain[usize::from(id)];
+            if self.leading.is_some() {
+                *leading = Some(source.clone());
+            } else {
+                *leading = None;
+                *slot = Some(source.clone());
+            }
         }
     }
 
@@ -1061,8 +1073,12 @@ impl Layer {
         seq: &Av2SequenceHeader,
         id: u8,
     ) -> Av2CodecResult<FilmGrainBinding> {
-        let p = self.grain[usize::from(id)]
+        let i = usize::from(id);
+        let p = self
+            .leading
             .as_ref()
+            .and_then(|_| self.leading_grain[i].as_ref())
+            .or(self.grain[i].as_ref())
             .ok_or_else(|| Problem::MissingFilmGrain(id).at(record.offset))?;
         if !seq.allows_reference(record.obu.header(), p.obu.header()) {
             return Err(Problem::FilmGrainLayer(id).at(record.offset));

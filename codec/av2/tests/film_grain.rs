@@ -888,6 +888,76 @@ fn supersession_is_per_slot_and_commits_only_for_complete_units() {
 }
 
 #[test]
+fn a_pre_open_model_is_available_only_while_decoding_leading_units() {
+    let mut a = Av2TemporalAssembler::default();
+    let start = || vec![sequence(), obu(ACTIVE), key(None)];
+    let open = || vec![sequence(), picture(Kind::OpenLoopKey, 4, None)];
+    a.assemble_external_unit(0, start()).unwrap();
+    a.assemble_external_unit(300, open()).unwrap();
+    // A cold start at this OLK drops these TUs (§§7.3.8.1, 7.4.4).
+    // Sequential decoding still binds the original physical declaration.
+    for hint in [1, 2] {
+        let unit = a
+            .assemble_external_unit(
+                400 + usize::from(hint) * 100,
+                vec![picture(Kind::LeadingTileGroup, hint, Some(5))],
+            )
+            .unwrap();
+        assert_eq!(unit.frames()[0].film_grain_offset(), Some(22));
+        assert!(!unit.frames()[0].film_grain_is_external());
+    }
+    a.assemble_external_unit(700, vec![picture(Kind::RegularTileGroup, 5, None)])
+        .unwrap();
+    assert!(!a.parameter_offsets().any(|at| at == 22));
+    rejected(
+        a.assemble_external_unit(800, vec![picture(Kind::RegularTileGroup, 6, Some(5))]),
+        800,
+        Problem::MissingFilmGrain(5),
+    );
+
+    // A regular update at the OLK supersedes the old binding immediately.
+    a.assemble_external_unit(1000, start()).unwrap();
+    let mut local = open();
+    local.insert(1, empty(5));
+    a.assemble_external_unit(1300, local).unwrap();
+    for (at, kind, hint) in [
+        (1400, Kind::LeadingTileGroup, 1),
+        (1500, Kind::RegularTileGroup, 5),
+    ] {
+        let unit = a
+            .assemble_external_unit(at, vec![picture(kind, hint, Some(5))])
+            .unwrap();
+        assert_eq!(unit.frames()[0].film_grain_offset(), Some(1322));
+    }
+
+    // A persistent external SH and model also work without an in-band repetition.
+    a.install_external_parameters(2000, &[sequence(), obu(ACTIVE)])
+        .unwrap();
+    a.assemble_external_unit(2200, vec![key(None)]).unwrap();
+    let external = a
+        .assemble_external_unit(2500, vec![picture(Kind::OpenLoopKey, 4, Some(5))])
+        .unwrap();
+    let leading = a
+        .assemble_external_unit(2600, vec![picture(Kind::LeadingTileGroup, 1, Some(5))])
+        .unwrap();
+    let same = a
+        .assemble_external_unit(
+            2700,
+            vec![obu(ACTIVE), picture(Kind::LeadingTileGroup, 2, Some(5))],
+        )
+        .unwrap();
+    assert_eq!(same.frames()[0].film_grain_offset(), Some(2700));
+    let regular = a
+        .assemble_external_unit(2800, vec![picture(Kind::RegularTileGroup, 5, Some(5))])
+        .unwrap();
+    for unit in [external, leading, regular] {
+        assert!(unit.frames()[0].film_grain_is_external());
+        assert_eq!(unit.frames()[0].film_grain_offset(), Some(2022));
+    }
+    assert!(!a.parameter_offsets().any(|at| at == 2700));
+}
+
+#[test]
 fn leading_updates_are_available_to_leading_frames_only() {
     let mut a = Av2TemporalAssembler::default();
     let access = || {
