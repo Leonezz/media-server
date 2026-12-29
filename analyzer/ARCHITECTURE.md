@@ -397,12 +397,16 @@ configuration. A citation alone says nothing about which checks ran.
   Missing history, conflicting order or an unsupported dependency breaks
   inference. Only a proven sequence boundary can release outstanding pictures
   at a transition. End of input alone does not flush the queue.
-- **Complete AV2 recordings.** For a complete Annex B or AV02 IVF file,
+- **Complete AV2 recordings.** For AV2 Annex B, AV02 IVF or a self-contained MP4,
   `--av2-complete-stream` selects [explicit finalization](inputs/src/ingest/elementary.rs).
   Validate the last temporal unit, reference history and pending timecodes
   before draining all logical streams in output order. Mark each appended
   display with [`DisplayRelease::EndOfBitstream`](core/src/presentation.rs).
-  Navigation uses the last coded instruction as an anchor. Playback selects
+  [MP4 indexing](inputs/src/ingest/mp4/av2.rs) accounts for all declared
+  samples on every AV2 track. A continuous description change carries
+  pending outputs across parameter banks. Finalization happens only once
+  per track, after the last media extent, including for fragmented files.
+  Navigation uses each track's last coded instruction as an anchor. Playback selects
   the display even when the anchor also produced that picture. This preserves
   the original clock association without inventing a record or a timestamp.
   A successful index still requires a separate pixel decode for verification.
@@ -1078,6 +1082,12 @@ and preserves a missing or unverifiable dependency at the requested depth.
   composition and extraction but leave the active timing context intact.
   Nested selections share a subpicture ID width across the CVS and agree
   on the number of subpictures in targeted multi-subpicture layers.
+  Before extraction, the source CVS binds scalability dimensions, camera
+  parameters and view positions under H.274 §§8.19–8.21. It checks ordering,
+  view counts and repeated declarations even when inspection detail is capped.
+  A projected subset may lack the original declaration. Inspection keeps the
+  coded exponent and mantissa fields at their physical bit positions, including
+  shared camera parameters and emulation prevention bytes.
   A constrained RASL encoding indication (H.266 §D.10.2) must cover the
   first picture of the CVSS AU and persists through the CVS. Picture
   assembly checks DMVR and reference wraparound. Reference binding checks

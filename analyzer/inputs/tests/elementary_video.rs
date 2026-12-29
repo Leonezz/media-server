@@ -107,6 +107,56 @@ fn check_video_track(s: &AnalysisSession, codec: CodecKind, samples: usize) {
 mod vvc_projection;
 
 #[test]
+fn vvc_multiview_camera_fields_keep_their_escaped_offsets_in_the_first_au() {
+    use wire_codec::{BitHit, BitPos};
+
+    // VTM 24.0 picture, with SDI, shared intrinsics for two views and
+    // reversed view positions. The 31-bit skew mantissa crosses 00 00 03.
+    let prefix = [
+        0, 0, 0, 1, 0, 0xb9, 208, 4, 6, 0, 0x21, 0xa0, 179, 12, 0x95, 0x82, 9, 0xfe, 0, 0x0c, 0x1b,
+        0xee, 0, 0, 3, 0, 0x30, 180, 1, 0x4b, 0x80,
+    ];
+    let stream = [&VVC[..187], &prefix, &VVC[187..]].concat();
+    let session =
+        Inputs::from_bytes("views.vvc", stream.into(), Some(Path::new("views.vvc"))).unwrap();
+    check_video_track(&session, codecs::VVC, 3);
+    let unit = &session.sub_units[5];
+    assert_eq!(unit.byte_range, 191..187 + prefix.len());
+    let packet = view(&session, EntityAnchor::Packet(PacketId(5)));
+    let bare = view(&session, EntityAnchor::SubUnit(unit.id));
+    assert!(packet.error_message.is_none(), "{:?}", packet.error_message);
+    assert!(bare.error_message.is_none(), "{:?}", bare.error_message);
+    for (field, offset, bits, value) in [
+        ("layer[1].sdi_layer_id", BitPos::new(6, 3), 6, 3),
+        (
+            "intrinsic.view[0].mantissa_skew_factor",
+            BitPos::new(17, 4),
+            31,
+            0x7000_0001,
+        ),
+        ("view[1].view_position", BitPos::new(25, 6), 1, 0),
+    ] {
+        let direct = bare
+            .tree
+            .find_by_path(field)
+            .unwrap_or_else(|| panic!("{field}"));
+        let nested = packet
+            .tree
+            .find_by_path(field)
+            .unwrap_or_else(|| panic!("{field}"));
+        assert_eq!(direct.value, SyntaxValue::UInt(value));
+        assert_eq!(direct.span.start, offset);
+        assert_eq!(direct.span.effective_bits, bits);
+        assert_eq!(nested.value, direct.value);
+        assert_eq!(nested.span, direct.span.shifted_bytes(4));
+        assert_eq!(
+            packet.tree.node_at_bit(nested.span.start),
+            BitHit::Node(nested.id)
+        );
+    }
+}
+
+#[test]
 fn vvc_mounts_each_nal_at_its_real_annex_b_offset() {
     let s = Inputs::from_bytes("unknown.bin", Bytes::from_static(VVC), None).unwrap();
     assert_eq!(s.format, formats::VVC_ANNEX_B);
