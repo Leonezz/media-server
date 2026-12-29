@@ -8,7 +8,7 @@ use wire_codec::{
     WireSchema,
 };
 
-use super::{MAX_SEI_DETAIL_HEAP_BYTES, VvcSei, VvcSeiMessages, buffer_bytes};
+use super::{ReadState, VvcSei, VvcSeiMessages, buffer_bytes};
 use crate::{Sei, SeiPayload, SeiReader, extended_value};
 
 pub(super) const SCALABLE_NESTING: u32 = 133;
@@ -320,7 +320,7 @@ impl VvcScalableNesting {
         }
         let start = c.logical_bits_read() / 8;
         let mut nested = VvcSeiMessages::default();
-        let mut budget = MAX_SEI_DETAIL_HEAP_BYTES;
+        let mut state = ReadState::new();
         let rules = NestingRules {
             placement,
             ols,
@@ -342,7 +342,7 @@ impl VvcScalableNesting {
                             placement,
                             nal_layer_id,
                             SeiPayload { kind, size },
-                            &mut budget,
+                            &mut state,
                         )
                     })
                 });
@@ -381,6 +381,8 @@ pub(super) enum Contents {
     #[default]
     Empty,
     DirectTiming,
+    Manifest,
+    Indications,
     Filler,
     Ordinary,
     NestedOther,
@@ -406,6 +408,8 @@ impl Contents {
             // ordering, in contrast, depends on their actual targets.
             _ if !ordered => Conflict { index, kind },
             (Empty, new) => new,
+            (Manifest, Manifest) => Conflict { index, kind },
+            (Manifest, Indications) => Indications,
             (a, b) if a == b => a,
             (Ordinary, NestedOther) | (NestedOther, Ordinary) => NestedOther,
             _ => Conflict { index, kind },

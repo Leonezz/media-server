@@ -17,9 +17,10 @@ pub use vvc::prefix::{
     VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
 pub use vvc::{
-    VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitInfo, VvcPictureHash, VvcPictureHashes,
-    VvcScalableNesting, VvcSei, VvcSeiIssue, VvcSeiMessages, VvcSeiPayload, VvcSeiTiming,
-    VvcSeiTimingGroup,
+    VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitInfo, VvcManifestDescription,
+    VvcManifestEntry, VvcPictureHash, VvcPictureHashes, VvcScalableNesting, VvcSei,
+    VvcSeiDeclaration, VvcSeiIssue, VvcSeiManifest, VvcSeiMessages, VvcSeiPayload, VvcSeiPrefix,
+    VvcSeiPrefixIndication, VvcSeiTiming, VvcSeiTimingGroup,
 };
 
 use std::{borrow::Cow, ops::Range};
@@ -947,9 +948,9 @@ fn payload_extension(c: &mut Bits<'_>, mut remaining: u32) -> WireCodecResult<()
     marker
 }
 
-fn mastering_display(c: &mut Bits<'_>) -> WireCodecResult<MasteringDisplay> {
+fn mastering_display<C: BitCursor>(c: &mut C) -> WireCodecResult<MasteringDisplay> {
     let f = MasteringDisplay::F;
-    let primary = |c: &mut Bits<'_>, index| {
+    let primary = |c: &mut C, index| {
         c.scope_indexed(f.display_primaries, index, |c| -> WireCodecResult<_> {
             Ok(DisplayPrimary {
                 display_primaries_x: c.u16_bits(DisplayPrimary::F.display_primaries_x, 16)?,
@@ -966,7 +967,7 @@ fn mastering_display(c: &mut Bits<'_>) -> WireCodecResult<MasteringDisplay> {
     })
 }
 
-fn content_light(c: &mut Bits<'_>) -> WireCodecResult<ContentLight> {
+fn content_light(c: &mut impl BitCursor) -> WireCodecResult<ContentLight> {
     let f = ContentLight::F;
     Ok(ContentLight {
         max_content_light_level: c.u16_bits(f.max_content_light_level, 16)?,

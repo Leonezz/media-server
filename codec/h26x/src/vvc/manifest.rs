@@ -1,0 +1,408 @@
+//! H.266 D.8 and D.9. A prefix describes another payload. It does
+//! not activate that payload or import any of its persistent state.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use super::VvcSeiMessages;
+use super::{VvcPayloadSyntax, VvcSei, VvcSeiPayload};
+use crate::{SeiData, SeiPayload, SeiReader, content_light, mastering_display};
+use wire_codec::{
+    BitCursor, BitRead, InspectLabel, MsbBitReader, WireCodecError, WireCodecResult, WireSchema,
+};
+
+pub(super) const PREFIX_INDICATION: u32 = 201;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "h266.manifest_sei_description", spec = media_standards::H266_V4, clause = "Table D.2")]
+pub enum VvcManifestDescription {
+    #[inspect(value = 0)]
+    NotExpected,
+    #[inspect(value = 1)]
+    Necessary,
+    #[inspect(value = 2)]
+    Unnecessary,
+    #[inspect(value = 3)]
+    Undetermined,
+    #[inspect(range = 4..=255, status = reserved)]
+    Reserved(u8),
+}
+
+impl From<u8> for VvcManifestDescription {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => Self::NotExpected,
+            1 => Self::Necessary,
+            2 => Self::Unnecessary,
+            3 => Self::Undetermined,
+            other => Self::Reserved(other),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
+#[wire(name = "manifest_entry", spec = media_standards::H266_V4, syntax = "Annex D.8.1", semantics = "Annex D.8.2")]
+pub struct VvcManifestEntry {
+    /// Payload type described by this entry.
+    pub manifest_sei_payload_type: u16,
+    /// Expected presence and necessity, including the reserved code.
+    #[wire(values = VvcManifestDescription)]
+    pub manifest_sei_description: VvcManifestDescription,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(name = "sei_manifest", spec = media_standards::H266_V4, syntax = "Annex D.8.1", semantics = "Annex D.8.2")]
+#[wire_transient(
+    manifest_num_sei_msg_types,
+    doc = "Number of distinct SEI payload types described."
+)]
+pub struct VvcSeiManifest {
+    /// Entries in bitstream order, including entries ignored under D.8.2.
+    #[wire(rename = "entry")]
+    pub entries: Arc<[VvcManifestEntry]>,
+}
+
+impl VvcSeiManifest {
+    pub(super) fn detail_bytes(&self) -> usize {
+        size_of_val(self.entries.as_ref()) + 2 * size_of::<usize>()
+    }
+    pub(super) fn decode(b: &mut impl BitCursor) -> WireCodecResult<Self> {
+        let f = Self::F;
+        let n = b.u16_bits(f.manifest_num_sei_msg_types, 16)?;
+        let mut seen = BTreeSet::new();
+        let mut entries = Vec::new();
+        for i in 0..n {
+            entries.push(
+                b.scope_indexed(f.entries, u32::from(i), |b| -> WireCodecResult<_> {
+                    let e = VvcManifestEntry::F;
+                    let kind = b.try_map_bits(e.manifest_sei_payload_type, 16, |v| {
+                        let kind = v as u16;
+                        seen.insert(kind)
+                            .then_some(kind)
+                            .ok_or(WireCodecError::InvalidData(
+                                "duplicate manifest SEI payload type",
+                            ))
+                    })?;
+                    let description = b.try_map_bits(e.manifest_sei_description, 8, |v| {
+                        Ok::<_, WireCodecError>(VvcManifestDescription::from(v as u8))
+                    })?;
+                    Ok(VvcManifestEntry {
+                        manifest_sei_payload_type: kind,
+                        manifest_sei_description: description,
+                    })
+                })?,
+            );
+        }
+        Ok(Self {
+            entries: entries.into(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(name = "sei_prefix", spec = media_standards::H266_V4, syntax = "Annex D.9.1", semantics = "Annex D.9.2")]
+#[wire_scope(alignment, doc = "One alignment bit after this prefix.")]
+#[wire_transient(byte_alignment_bit_equal_to_one, doc = "One padding bit set to one.")]
+pub struct VvcSeiPrefix {
+    /// Exact length minus one. The final octet can hold fewer than eight bits.
+    #[wire(unit = "bits")]
+    pub num_bits_in_prefix_indication_minus1: u16,
+    /// Packed MSB first, with unused low bits zeroed. Excludes alignment bits.
+    pub sei_prefix_data_bit: Box<[u8]>,
+}
+
+impl VvcSeiPrefix {
+    pub fn bit_len(&self) -> u32 {
+        u32::from(self.num_bits_in_prefix_indication_minus1) + 1
+    }
+
+    fn decode(b: &mut SeiReader<'_>, target: u16) -> WireCodecResult<Self> {
+        let f = Self::F;
+        let len = b.u16_bits(f.num_bits_in_prefix_indication_minus1, 16)?;
+        let bits = u32::from(len) + 1;
+        let data = b.bit_field(f.sei_prefix_data_bit, |source| {
+            let mut data = source.read_bytes_vec((bits / 8) as usize)?;
+            let rest = bits % 8;
+            if rest != 0 {
+                data.push(source.read_u8(rest)? << (8 - rest));
+            }
+            validate_prefix(target, &data, bits)?;
+            Ok(data.into_boxed_slice())
+        })?;
+        let mut index = 0;
+        while !b.is_byte_aligned() {
+            b.scope_indexed(f.alignment, index, |b| {
+                b.try_map_bit(f.byte_alignment_bit_equal_to_one, |v| {
+                    v.then_some(())
+                        .ok_or(WireCodecError::InvalidData("zero SEI prefix alignment bit"))
+                })
+            })?;
+            index += 1;
+        }
+        Ok(Self {
+            num_bits_in_prefix_indication_minus1: len,
+            sei_prefix_data_bit: data,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(name = "sei_prefix_indication", spec = media_standards::H266_V4, syntax = "Annex D.9.1", semantics = "Annex D.9.2")]
+#[wire_transient(
+    num_sei_prefix_indications_minus1,
+    doc = "Number of indicated prefixes minus one."
+)]
+pub struct VvcSeiPrefixIndication {
+    /// Payload type whose initial syntax elements are given here.
+    pub prefix_sei_payload_type: u16,
+    /// One to 256 independently aligned bit strings.
+    #[wire(rename = "indication")]
+    pub indications: Box<[VvcSeiPrefix]>,
+}
+
+impl VvcSeiPrefixIndication {
+    pub(super) fn decode(b: &mut SeiReader<'_>) -> WireCodecResult<Self> {
+        let f = Self::F;
+        let target = b.u16_bits(f.prefix_sei_payload_type, 16)?;
+        let last = b.u8_bits(f.num_sei_prefix_indications_minus1, 8)?;
+        let mut indications = Vec::new();
+        for i in 0..=last {
+            indications.push(b.scope_indexed(f.indications, u32::from(i), |b| {
+                VvcSeiPrefix::decode(b, target)
+            })?);
+        }
+        Ok(Self {
+            prefix_sei_payload_type: target,
+            indications: indications.into_boxed_slice(),
+        })
+    }
+
+    pub(super) fn detail_bytes(&self) -> usize {
+        size_of_val(self.indications.as_ref())
+            + self
+                .indications
+                .iter()
+                .map(|p| p.sei_prefix_data_bit.len())
+                .sum::<usize>()
+    }
+}
+
+// A prefix may end immediately before the next syntax element, including a
+// variable-length one. Read each primitive transactionally so a partial
+// Exp-Golomb code cannot masquerade as an empty next field. The packed
+// octets have already been unescaped by the original RBSP cursor.
+struct PrefixReader<'a> {
+    source: MsbBitReader<'a>,
+    end: usize,
+}
+
+impl PrefixReader<'_> {
+    fn element<T>(
+        &mut self,
+        read: impl FnOnce(&mut MsbBitReader<'_>) -> WireCodecResult<T>,
+    ) -> WireCodecResult<T> {
+        let mut next = self.source.clone();
+        let value = read(&mut next)?;
+        if next.position_bits() > self.end {
+            return Err(WireCodecError::eof_bits(
+                next.position_bits() - self.source.position_bits(),
+                self.end - self.source.position_bits(),
+            ));
+        }
+        self.source = next;
+        Ok(value)
+    }
+}
+
+impl BitRead for PrefixReader<'_> {
+    fn read_bit(&mut self) -> WireCodecResult<bool> {
+        self.element(|s| s.read_bit())
+    }
+
+    fn read_bits(&mut self, count: u32) -> WireCodecResult<u64> {
+        self.element(|s| s.read_bits(count))
+    }
+
+    fn read_ue(&mut self) -> WireCodecResult<u64> {
+        self.element(|s| s.read_ue())
+    }
+
+    fn has_bits(&self, count: usize) -> bool {
+        count <= self.end - self.source.position_bits()
+    }
+
+    fn is_byte_aligned(&self) -> bool {
+        self.source.is_byte_aligned()
+    }
+
+    fn byte_align(&mut self) {
+        let _ = self.element(|s| {
+            s.byte_align();
+            Ok(())
+        });
+    }
+}
+
+impl BitCursor for PrefixReader<'_> {}
+
+fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
+    let mut b = PrefixReader {
+        source: MsbBitReader::new(data),
+        end: bits as usize,
+    };
+    let kind = u32::from(target);
+    let placement = if kind == super::nesting::DECODED_PICTURE_HASH {
+        VvcSei::Suffix
+    } else {
+        VvcSei::Prefix
+    };
+    let invalid = WireCodecError::InvalidData("SEI prefix does not end on a syntax element");
+    let result = match placement.syntax(kind) {
+        VvcPayloadSyntax::Prefix(s) => s.decode(&mut b).map(drop),
+        VvcPayloadSyntax::MasteringDisplay => mastering_display(&mut b).map(drop),
+        VvcPayloadSyntax::ContentLight => content_light(&mut b).map(drop),
+        VvcPayloadSyntax::DecodedPictureHash => {
+            super::VvcDecodedPictureHash::decode(&mut b).map(drop)
+        }
+        VvcPayloadSyntax::DependentRap | VvcPayloadSyntax::ConstrainedRasl => return Err(invalid),
+        VvcPayloadSyntax::Filler => {
+            return (bits.is_multiple_of(8) && data.iter().all(|&v| v == 0xff))
+                .then_some(())
+                .ok_or(invalid);
+        }
+        // D.9.2 allows a partial byte in the externally defined data
+        // following the country code (and its extension) or the UUID.
+        VvcPayloadSyntax::Registered => {
+            return (bits == 8 || bits >= if data[0] == 0xff { 16 } else { 8 })
+                .then_some(())
+                .ok_or(invalid);
+        }
+        VvcPayloadSyntax::Unregistered => return (bits >= 128).then_some(()).ok_or(invalid),
+        // Payloads requiring an external decoding context, and syntax we
+        // do not interpret, retain their exact bits without inferring fields.
+        _ => return Ok(()),
+    };
+    match result {
+        Ok(()) | Err(WireCodecError::UnexpectedEof { .. }) if b.source.position_bits() == b.end => {
+            Ok(())
+        }
+        Err(e) if !matches!(e, WireCodecError::UnexpectedEof { .. }) => Err(e),
+        _ => Err(invalid),
+    }
+}
+
+// The manifest must be first. Index it once so checking many prefix
+// indications does not scan the same list for each target. This temporary
+// state is discarded even when the caller retains the inspection detail.
+
+/// H.266 D.8.2 and D.9.2. A prefix identifies its subject, not a
+/// second message of that type. The caller compares full RBSP payloads,
+/// including extension data, at the corresponding logical offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VvcSeiDeclaration {
+    Manifest(VvcSeiManifest),
+    PrefixIndication(u16),
+}
+
+type Record = (SeiPayload, u32, VvcSeiDeclaration);
+
+fn direct(h: SeiPayload, offset: u32, data: &SeiData<VvcSeiPayload>) -> Option<Record> {
+    let value = match data {
+        SeiData::Codec(VvcSeiPayload::Manifest(m)) => VvcSeiDeclaration::Manifest(m.clone()),
+        SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => {
+            VvcSeiDeclaration::PrefixIndication(p.prefix_sei_payload_type)
+        }
+        _ => return None,
+    };
+    Some((h, offset, value))
+}
+
+fn declarations(
+    h: SeiPayload,
+    offset: u32,
+    data: &SeiData<VvcSeiPayload>,
+) -> impl Iterator<Item = Record> + '_ {
+    let nested = match data {
+        SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => Some(&sn.nested),
+        _ => None,
+    };
+    direct(h, offset, data)
+        .into_iter()
+        .chain(nested.into_iter().flat_map(|inner| {
+            inner
+                .messages
+                .iter()
+                .filter_map(|m| direct(m.header, m.rbsp_offset, &m.data))
+                .chain(inner.omitted_declarations.iter().cloned())
+        }))
+}
+
+impl VvcSeiMessages {
+    /// Declarations that persist for a CVS, in bitstream order, including
+    /// nested records and those whose optional detail is no longer retained.
+    pub fn declarations(&self) -> impl Iterator<Item = (SeiPayload, u32, VvcSeiDeclaration)> + '_ {
+        self.messages
+            .iter()
+            .flat_map(|m| declarations(m.header, m.rbsp_offset, &m.data))
+            .chain(self.omitted_declarations.iter().cloned())
+    }
+
+    pub(super) fn keep_declarations(
+        &mut self,
+        h: SeiPayload,
+        offset: u32,
+        data: &SeiData<VvcSeiPayload>,
+    ) {
+        self.omitted_declarations
+            .extend(declarations(h, offset, data));
+    }
+
+    pub(super) fn declaration_bytes(&self) -> usize {
+        super::buffer_bytes(&self.omitted_declarations)
+            + self
+                .omitted_declarations
+                .iter()
+                .map(|(_, _, item)| match item {
+                    VvcSeiDeclaration::Manifest(m) => m.detail_bytes(),
+                    VvcSeiDeclaration::PrefixIndication(_) => 0,
+                })
+                .sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Composition {
+    descriptions: Option<BTreeMap<u16, VvcManifestDescription>>,
+    targets: BTreeSet<u16>,
+}
+
+impl Composition {
+    pub(super) fn accepts(&mut self, data: &SeiData<VvcSeiPayload>) -> bool {
+        match data {
+            SeiData::Codec(VvcSeiPayload::Manifest(m)) => {
+                if self.descriptions.is_some() || !self.targets.is_empty() {
+                    return false;
+                }
+                self.descriptions = Some(
+                    m.entries
+                        .iter()
+                        .map(|e| (e.manifest_sei_payload_type, e.manifest_sei_description))
+                        .collect(),
+                );
+                true
+            }
+            SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => {
+                let target = p.prefix_sei_payload_type;
+                self.targets.insert(target)
+                    && self.descriptions.as_ref().is_none_or(|d| {
+                        !matches!(
+                            d.get(&target),
+                            None | Some(VvcManifestDescription::NotExpected)
+                        )
+                    })
+            }
+            _ => true,
+        }
+    }
+}

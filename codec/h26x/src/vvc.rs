@@ -6,6 +6,11 @@ mod dui;
 pub use dui::VvcDecodingUnitInfo;
 mod extract;
 mod hash;
+mod manifest;
+pub use manifest::{
+    VvcManifestDescription, VvcManifestEntry, VvcSeiDeclaration, VvcSeiManifest, VvcSeiPrefix,
+    VvcSeiPrefixIndication,
+};
 mod nesting;
 mod repetition;
 pub use nesting::{Timing as VvcSeiTiming, VvcScalableNesting};
@@ -49,10 +54,25 @@ pub struct VvcSeiMessages {
     // D.2.2 applies even after optional detail retention has stopped.
     pu_payload_count: usize,
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
+    omitted_declarations: Vec<(SeiPayload, u32, VvcSeiDeclaration)>,
     duis: dui::Index,
     targeted_ids: usize,
     omitted_targets: Option<Box<repetition::Selections>>,
     fillers: [Option<(SeiPayload, u32)>; 2],
+}
+
+struct ReadState {
+    budget: usize,
+    prefixes: manifest::Composition,
+}
+
+impl ReadState {
+    fn new() -> Self {
+        Self {
+            budget: MAX_SEI_DETAIL_HEAP_BYTES,
+            prefixes: Default::default(),
+        }
+    }
 }
 
 impl VvcSeiMessages {
@@ -118,6 +138,7 @@ impl VvcSeiMessages {
     pub fn retained_heap_bytes(&self) -> usize {
         buffer_bytes(&self.messages)
             + buffer_bytes(&self.omitted_pu_payloads)
+            + self.declaration_bytes()
             + self.duis.heap_bytes()
             + self
                 .omitted_targets
@@ -136,7 +157,7 @@ impl VvcSeiMessages {
         placement: VvcSei,
         nal_layer_id: Option<u8>,
         header: SeiPayload,
-        budget: &mut usize,
+        state: &mut ReadState,
     ) -> WireCodecResult<()> {
         use nesting::{Contents, Timing};
         let timing = Timing::for_kind(header.kind);
@@ -182,10 +203,15 @@ impl VvcSeiMessages {
                     Contents::NestedOther
                 }
             }
+            _ if matches!(syntax, VvcPayloadSyntax::Prefix(PrefixSyntax::Manifest)) => {
+                Contents::Manifest
+            }
+            _ if matches!(syntax, VvcPayloadSyntax::PrefixIndication) => Contents::Indications,
             _ if timing.any() => Contents::DirectTiming,
             _ if matches!(syntax, VvcPayloadSyntax::Filler) => Contents::Filler,
             _ => Contents::Ordinary,
         };
+        let ordered = ordered && state.prefixes.accepts(&data);
         let composition = self.contents.observe(contents, index, header.kind, ordered);
         let conflict = match &data {
             SeiData::Codec(VvcSeiPayload::DecodedPictureHash(dph)) => {
@@ -199,11 +225,11 @@ impl VvcSeiMessages {
             _ => false,
         };
         let remaining = (self.omitted_messages == 0 && self.messages.len() < MAX_SEI_MESSAGES)
-            .then(|| budget.checked_sub(detail_bytes(&data)))
+            .then(|| state.budget.checked_sub(detail_bytes(&data)))
             .flatten();
         self.record_pu_payloads(header, start / 8, &data, remaining.is_none());
         if let Some(left) = remaining {
-            *budget = left;
+            state.budget = left;
             self.messages.push(SeiMessage {
                 header,
                 rbsp_offset: start / 8,
@@ -232,6 +258,8 @@ impl VvcSeiMessages {
 /// SeiData variants. Unknown and context-dependent syntax stays opaque.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcSeiPayload {
+    Manifest(VvcSeiManifest),
+    PrefixIndication(VvcSeiPrefixIndication),
     /// A run of 0xff octets of the length specified in the message header.
     Filler,
     FramePacking(VvcFramePacking),
@@ -276,6 +304,8 @@ fn buffer_bytes<T>(values: &Vec<T>) -> usize {
 
 fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
     match data {
+        SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
             size_of::<VvcScalableNesting>() + sn.retained_heap_bytes()
         }
@@ -376,9 +406,9 @@ impl VvcSei {
         nal_layer_id: Option<u8>,
     ) -> Result<VvcSeiMessages, SeiError> {
         let mut messages = VvcSeiMessages::default();
-        let mut budget = MAX_SEI_DETAIL_HEAP_BYTES;
+        let mut state = ReadState::new();
         read_sei(b, ebsp, &[], SeiMode::Vvc(self), |c, header| {
-            messages.read_message(c, self, nal_layer_id, header, &mut budget)
+            messages.read_message(c, self, nal_layer_id, header, &mut state)
         })?;
         messages.check_pu_payload_budget()?;
         Ok(messages)
@@ -417,8 +447,7 @@ impl VvcSei {
             (Prefix, 177) => "depth_representation_info",
             (Prefix, 179) => "multiview_acquisition_info",
             (Prefix, 180) => "multiview_view_position",
-            (Prefix, 200) => "sei_manifest",
-            (Prefix, 201) => "sei_prefix_indication",
+            (Prefix, manifest::PREFIX_INDICATION) => return VvcPayloadSyntax::PrefixIndication,
             (Prefix, 202) => "annotated_regions",
             (Prefix, 203) => "subpic_level_info",
             (Prefix, 207) => return VvcPayloadSyntax::ConstrainedRasl,
@@ -449,6 +478,7 @@ impl VvcSei {
 #[derive(Clone, Copy)]
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
+    PrefixIndication,
     Filler,
     DependentRap,
     ConstrainedRasl,
@@ -466,6 +496,7 @@ impl VvcPayloadSyntax {
     fn label(self) -> &'static str {
         match self {
             Self::Prefix(syntax) => syntax.label(),
+            Self::PrefixIndication => VvcSeiPrefixIndication::SCHEMA.name(),
             Self::Filler => Filler::SCHEMA.name(),
             Self::DependentRap => "dependent_rap_indication",
             Self::ConstrainedRasl => "constrained_rasl_encoding_indication",
@@ -489,6 +520,13 @@ impl VvcPayloadSyntax {
         use SeiRemainder::{Extension, Opaque};
         Ok(match self {
             Self::Prefix(syntax) => (SeiData::Codec(syntax.decode(c)?), Extension),
+            Self::PrefixIndication => (
+                SeiData::Codec(VvcSeiPayload::PrefixIndication(c.scope(
+                    VvcSeiPrefixIndication::SCHEMA.root,
+                    VvcSeiPrefixIndication::decode,
+                )?)),
+                Extension,
+            ),
             Self::Filler => {
                 if header.size != 0 {
                     c.byte_field(
@@ -587,7 +625,7 @@ macro_rules! prefix_syntax {
                 match self { $(Self::$kind => $ty::SCHEMA.name(),)+ }
             }
 
-            fn decode(self, b: &mut SeiReader<'_>) -> WireCodecResult<VvcSeiPayload> {
+            fn decode(self, b: &mut impl BitCursor) -> WireCodecResult<VvcSeiPayload> {
                 match self {
                     $(Self::$kind => b.scope($ty::SCHEMA.root, $ty::decode).map(VvcSeiPayload::$kind),)+
                 }
@@ -597,6 +635,7 @@ macro_rules! prefix_syntax {
 }
 
 prefix_syntax! {
+    Manifest = 200 => VvcSeiManifest;
     FramePacking = 45 => VvcFramePacking;
     DisplayOrientation = 47 => VvcDisplayOrientation;
     ParameterSetsInclusion = 129 => VvcParameterSetsInclusion;

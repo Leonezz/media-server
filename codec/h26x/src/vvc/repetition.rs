@@ -106,6 +106,7 @@ impl VvcSeiMessages {
             }
         }
         if omitted {
+            self.keep_declarations(header, offset, data);
             for entry in records(header, offset, data) {
                 self.omitted_pu_payloads.push(entry);
             }

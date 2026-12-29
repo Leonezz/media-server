@@ -1,3 +1,5 @@
+mod indications;
+
 use std::collections::VecDeque;
 
 use wire_codec::{
@@ -384,7 +386,7 @@ fn repetition_ranges_remain_logical_across_escapes_nesting_and_omission() {
 #[test]
 fn repetition_index_is_bounded_independently_of_du_and_user_messages() {
     let n = VvcSeiMessages::MAX_PU_PAYLOADS;
-    let mut raw = [201, 1, 0x55].repeat(n);
+    let mut raw = [227, 1, 0x55].repeat(n);
     raw.extend([130, 1, 0x80].repeat(5));
     raw.extend([4, 3, 181, 0, 1, 228, 1, 0x80, 0x80]);
     let sei = plain(Prefix, &raw).unwrap();
