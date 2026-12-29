@@ -676,7 +676,7 @@ fn a_suspended_pps_has_one_owner_until_replaced_or_removed() {
     assert_eq!(sets.annex_b(), [&[0, 0, 0, 1][..], baseline].concat());
     assert!(matches!(
         sets.parse_slice(idr),
-        Err(H264CodecError::MissingPps { id: 0 })
+        Err(H264CodecError::IncompatiblePps { id: 0, sps_id: 0 })
     ));
     let traced = SliceHeader::inspect_ebsp(
         NaluHeader::try_from(idr[0]).unwrap(),
@@ -685,7 +685,7 @@ fn a_suspended_pps_has_one_owner_until_replaced_or_removed() {
     );
     assert!(matches!(
         traced.parsed,
-        Err(H264CodecError::MissingPps { id: 0 })
+        Err(H264CodecError::IncompatiblePps { id: 0, sps_id: 0 })
     ));
     assert!(traced.tree.find_by_path("pic_parameter_set_id").is_some());
     assert!(traced.tree.find_by_path("frame_num").is_none());
@@ -725,6 +725,10 @@ fn a_suspended_pps_has_one_owner_until_replaced_or_removed() {
     removed.remove_picture(0);
     assert_eq!(observe_effects(&mut removed, &main), [INSTALLED_SPS_0]);
     assert!(removed.decoder_ebsp(0).is_none());
+    assert!(matches!(
+        removed.parse_slice(idr),
+        Err(H264CodecError::MissingPps { id: 0 })
+    ));
 }
 
 #[test]
@@ -802,6 +806,57 @@ fn sps_replacement_rechecks_fmo_against_the_map_grid_and_profile() {
             INSTALLED_SPS_0
         ]
     );
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn preflight_decode_and_inspection_distinguish_incompatible_and_missing_pps() {
+    use crate::decode::{Capture, DecodeError, Decoder, Slice};
+
+    let [main, cabac, idr] = first_nals(CABAC);
+    let [baseline] = first_nals(CAVLC);
+    let mut sets = AvcParameterSets::default();
+    for nal in [main, cabac, baseline] {
+        assert!(sets.observe_bytes(Bytes::from_static(nal)));
+    }
+    let failures = |parameters: &AvcParameterSets| {
+        let slice = Slice {
+            nal: idr,
+            parameters,
+        };
+        let mut decoder = Decoder::default();
+        [
+            slice.check_configuration().unwrap_err(),
+            decoder
+                .decode(0, &[slice], Capture::default(), || false)
+                .unwrap_err(),
+            decoder
+                .inspect(0, &[slice], 0, Capture::default(), || false)
+                .parsed
+                .unwrap_err(),
+        ]
+    };
+    for error in failures(&sets) {
+        assert!(error.is_unsupported());
+        assert!(matches!(
+            error,
+            DecodeError::Header(H264CodecError::IncompatiblePps { id: 0, sps_id: 0 })
+        ));
+    }
+    assert!(sets.observe_bytes(Bytes::from_static(main)));
+    let restored = Slice {
+        nal: idr,
+        parameters: &sets,
+    };
+    assert_eq!(restored.check_configuration().unwrap(), None);
+    sets.remove_picture(0);
+    for error in failures(&sets) {
+        assert!(!error.is_unsupported());
+        assert!(matches!(
+            error,
+            DecodeError::Header(H264CodecError::MissingPps { id: 0 })
+        ));
+    }
 }
 
 #[cfg(feature = "decode")]

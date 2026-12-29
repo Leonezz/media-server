@@ -143,7 +143,7 @@ fn check_indexed(session: &AnalysisSession, frame: &MediaFrame) -> Result<bool, 
                 return Ok(false);
             }
             Ok(_) => {}
-            Err(DecodeError::Unsupported(_)) => return Ok(false),
+            Err(error) if error.is_unsupported() => return Ok(false),
             Err(error) => return Err(error.into()),
         }
     }

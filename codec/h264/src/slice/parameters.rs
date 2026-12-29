@@ -345,9 +345,21 @@ impl AvcParameterSets {
         picture.usable_with(sps).then_some((body, &picture.body))
     }
 
-    pub(crate) fn picture(&self, id: u8) -> Option<&Pps> {
-        let picture = self.pictures.get(&id)?;
-        self.usable(picture).then_some(&picture.parsed)
+    /// Keep a known but incompatible declaration distinct from missing input.
+    pub(crate) fn picture_parameters(&self, id: u8) -> H264CodecResult<(&Pps, &Sps)> {
+        let picture = self
+            .pictures
+            .get(&id)
+            .ok_or(H264CodecError::MissingPps { id })?;
+        let sps_id = picture.parsed.seq_parameter_set_id;
+        let (_, sps) = self
+            .sequences
+            .get(&sps_id)
+            .ok_or(H264CodecError::MissingSps { id: sps_id })?;
+        if !picture.usable_with(sps) {
+            return Err(H264CodecError::IncompatiblePps { id, sps_id });
+        }
+        Ok((&picture.parsed, sps))
     }
 
     /// Look up the SPS referenced by a PPS EBSP, excluding its NAL header.
