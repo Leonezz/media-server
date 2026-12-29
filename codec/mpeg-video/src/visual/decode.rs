@@ -17,6 +17,7 @@ use crate::{
     raster::{Address, FrameLayout, Image, Rounding, RowAlignment, Sampling, Scan},
 };
 use bytes::Buf;
+use motion::LumaPrecision;
 use prediction::Predictors;
 use quant::Quantiser;
 use std::{fmt, num::NonZeroU8, sync::Arc};
@@ -31,7 +32,7 @@ pub struct Decoder {
     layout: FrameLayout,
     quantiser: Quantiser,
     obmc_disable: bool,
-    quarter_sample: bool,
+    precision: LumaPrecision,
     previous: Option<Arc<Image>>,
 }
 
@@ -58,7 +59,11 @@ impl TryFrom<&Layer> for Decoder {
             layout,
             quantiser: Quantiser::prepare(rect.tools.matrices.as_ref()),
             obmc_disable: rect.rectangle.obmc_disable,
-            quarter_sample: rect.tools.quarter_sample.unwrap_or(false),
+            precision: if rect.tools.quarter_sample == Some(true) {
+                LumaPrecision::Quarter
+            } else {
+                LumaPrecision::Half
+            },
             previous: None,
         })
     }
@@ -152,9 +157,6 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
         if !self.decoder.obmc_disable {
             return Err(unsupported("obmc_disable", 0u8));
         }
-        if self.decoder.quarter_sample {
-            return Err(unsupported("quarter_sample", 1u8));
-        }
         let source = self
             .decoder
             .previous
@@ -238,7 +240,13 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
         if let Some((source, motion, rounding)) = inter {
             // A skipped macroblock also invalidates the intra DC/AC edges.
             pixels.edges.clear(index as usize);
-            compensation::predict(&mut target, source, motion, rounding);
+            compensation::predict(
+                &mut target,
+                source,
+                motion,
+                self.decoder.precision,
+                rounding,
+            );
             return texture::inter(&mut target, &mb, vertical, quant);
         }
         pixels

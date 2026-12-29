@@ -153,3 +153,82 @@ fn field_vectors_wrap_before_clipping_in_frame_order() {
         }
     }
 }
+
+#[test]
+fn quarter_sample_uses_the_whole_motion_block_and_clips_between_passes() {
+    // FFmpeg -flags +qpel+mv4, 32x16. P-VOP words are hand packed.
+    // FFmpeg and Xvid agree on every output sample of these pairs.
+    const VOL: &[u8] = b"\0\0\x01\x20\x08\xd4\x8d\x88\x00\x45\x01\x04\x02\x14\x38\x3f";
+    for (raw, edge) in [
+        (
+            &b"\0\0\x01\xb6\x55\xb9\x4b\xad"[..],
+            [130, 125, 134, 104, 26, 35, 31],
+        ), // +1/4
+        (
+            &b"\0\0\x01\xb6\x55\xf9\x4b\xad"[..],
+            [129, 125, 134, 104, 26, 35, 30],
+        ), // round down
+        (
+            &b"\0\0\x01\xb6\x55\xb9\x4b\x96"[..],
+            [131, 122, 140, 80, 20, 38, 29],
+        ), // +1/2
+        (
+            &b"\0\0\x01\xb6\x55\xb9\x4b\x8b\x7f"[..],
+            [130, 125, 134, 56, 26, 35, 31],
+        ), // +3/4
+        // Four equal +1/4 vectors. Each 8x8 block mirrors separately.
+        (
+            &b"\0\0\x01\xb6\x55\xb9\x49\x6b\xfd"[..],
+            [130, 125, 133, 107, 32, 32, 32],
+        ),
+    ] {
+        let mut d = decoder(VOL);
+        d.decode(FIRST, || false).unwrap();
+        let frame = d.decode(split_at(raw, 6), || false).unwrap();
+        for row in frame.visible_rows(Luma) {
+            assert_eq!(row[..4], [128; 4]);
+            assert_eq!(row[4..11], edge);
+            assert_eq!(row[11..], [32; 21]);
+        }
+    }
+    // Two-dimensional step. Offset (+1/4, -1/4), ties down. Vertical
+    // interpolation must see the clipped horizontal quarter samples.
+    let mut d = decoder(VOL);
+    d.decode(
+        &b"\0\0\x01\xb6\x11\x81\xc6\x0f\x00\x23\xe0\x57\xc0\xdc\x7c\x6d\xb7\xef"[..],
+        || false,
+    )
+    .unwrap();
+    let frame = d
+        .decode(&b"\0\0\x01\xb6\x55\xf9\x4b\xa7\x7f"[..], || false)
+        .unwrap();
+    let mut rows = frame.visible_rows(Luma).skip(7);
+    assert_eq!(
+        rows.next().unwrap()[3..13],
+        [247, 249, 242, 251, 188, 4, 12, 6, 8, 8]
+    );
+    assert_eq!(
+        rows.next().unwrap()[3..13],
+        [120, 119, 120, 115, 128, 157, 152, 154, 154, 154]
+    );
+}
+
+#[test]
+fn field_quarter_sample_has_no_mirror_at_column_eight() {
+    // Same step edge as FIRST, interlaced with a +1/4 offset on both
+    // fields. ISO/IEC 14496-2 §7.6.2.2 uses one 16x8 support per field.
+    // FFmpeg 09108af8 and a direct eight-tap sum agree at the edge.
+    let vol = b"\0\0\x01\x20\x08\xd4\x8d\x88\x00\x45\x01\x04\x02\x1c\x38\x3f";
+    let mut d = decoder(vol);
+    d.decode(
+        &b"\0\0\x01\xb6\x11\x80\x71\x98\x27\xdb\xf8\xcd\xb7\xef"[..],
+        || false,
+    )
+    .unwrap();
+    let frame = d
+        .decode(&b"\0\0\x01\xb6\x55\xbc\x52\xf5\x56"[..], || false)
+        .unwrap();
+    for row in frame.visible_rows(Luma) {
+        assert_eq!(row[4..11], [130, 125, 134, 104, 26, 35, 31]);
+    }
+}

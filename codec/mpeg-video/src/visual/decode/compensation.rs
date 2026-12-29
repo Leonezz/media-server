@@ -2,7 +2,9 @@
 //! replicate the edge of the complete reconstructed macroblock grid.
 //! ISO/IEC 14496-2:2004/Cor.1 §7.6.4 clips each tap in frame order,
 //! even if the nearest outer row belongs to the opposite field.
-use super::motion::{Motion, Vector};
+mod quarter;
+
+use super::motion::{LumaPrecision, Motion, Vector};
 use crate::raster::{Grid, Image, MB, MacroblockMut, Parity, Plane, Rounding, Samples, Scan};
 use codec_dct::SIDE;
 
@@ -51,29 +53,69 @@ impl<'a> Reference<'a> {
     }
 }
 
+/// One motion vector addresses a whole block. In quarter-sample mode
+/// these boundaries also determine where each filter mirrors its input.
+#[derive(Clone, Copy)]
+struct Filter {
+    precision: LumaPrecision,
+    rounding: Rounding,
+}
+
+impl Filter {
+    fn block(
+        self,
+        source: &Reference<'_>,
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+        vector: Vector,
+        mut put: impl FnMut(usize, usize, u8),
+    ) {
+        let half = match self.precision {
+            LumaPrecision::Half => vector,
+            LumaPrecision::Quarter
+                if vector.x % quarter::PER_PIXEL == 0 && vector.y % quarter::PER_PIXEL == 0 =>
+            {
+                // Whole samples, including skipped blocks, need no filter.
+                Vector {
+                    x: vector.x / 2,
+                    y: vector.y / 2,
+                }
+            }
+            LumaPrecision::Quarter => {
+                return quarter::predict(source, (x, y), (w, h), vector, self.rounding, put);
+            }
+        };
+        for j in 0..h {
+            for k in 0..w {
+                put(k, j, source.half(x + k, y + j, half, self.rounding));
+            }
+        }
+    }
+}
+
 pub(super) fn predict(
     target: &mut MacroblockMut<'_>,
     image: &Image,
     motion: Motion,
-    round: Rounding,
+    precision: LumaPrecision,
+    rounding: Rounding,
 ) {
     let at = target.address();
+    let chroma = motion.chroma(precision);
     for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+        let (motion, precision) = match plane {
+            Plane::Luma => (motion, precision),
+            Plane::Cb | Plane::Cr => (chroma, LumaPrecision::Half),
+        };
+        let filter = Filter {
+            precision,
+            rounding,
+        };
         let grid = image.grid(plane);
         let (w, h) = grid.macroblock_size();
         let x = at.column * w;
         let y = at.row * h;
         let mut pixels: Samples = [[0; MB]; MB];
-        let scale = |v: Vector| if plane == Plane::Luma { v } else { v.chroma() };
-        let frame = |pixels: &mut Samples, vectors: [Vector; 4]| {
-            let source = Reference::new(grid, Scan::Frame);
-            for (j, row) in pixels[..h].iter_mut().enumerate() {
-                for (k, p) in row[..w].iter_mut().enumerate() {
-                    let v = vectors[(j / SIDE) * 2 + k / SIDE];
-                    *p = source.half(x + k, y + j, v, round);
-                }
-            }
-        };
         match motion {
             Motion::Fields {
                 references,
@@ -86,17 +128,28 @@ pub(super) fn predict(
                 for (i, bottom) in fields.into_iter().enumerate() {
                     let parity = if bottom { Parity::Bottom } else { Parity::Top };
                     let source = Reference::new(grid, Scan::Field(parity));
-                    let vector = scale(vectors[i]);
-                    for (j, row) in pixels[..h].iter_mut().skip(i).step_by(2).enumerate() {
-                        for (k, p) in row[..w].iter_mut().enumerate() {
-                            *p = source.half(x + k, y / 2 + j, vector, round);
-                        }
-                    }
+                    filter.block(&source, (x, y / 2), (w, h / 2), vectors[i], |k, j, v| {
+                        pixels[2 * j + i][k] = v
+                    });
                 }
             }
-            Motion::Frame(v) => frame(&mut pixels, [scale(v); 4]),
-            Motion::Four(v) if plane == Plane::Luma => frame(&mut pixels, v),
-            Motion::Four(v) => frame(&mut pixels, [Vector::chroma_four(v); 4]),
+            Motion::Frame(v) => {
+                let source = Reference::new(grid, Scan::Frame);
+                filter.block(&source, (x, y), (w, h), v, |k, j, v| pixels[j][k] = v);
+            }
+            Motion::Four(vectors) => {
+                let source = Reference::new(grid, Scan::Frame);
+                for (i, vector) in vectors.into_iter().enumerate() {
+                    let (dx, dy) = ((i % 2) * SIDE, (i / 2) * SIDE);
+                    filter.block(
+                        &source,
+                        (x + dx, y + dy),
+                        (SIDE, SIDE),
+                        vector,
+                        |k, j, v| pixels[dy + j][dx + k] = v,
+                    );
+                }
+            }
         }
         target.predict_plane(plane, &pixels);
     }
