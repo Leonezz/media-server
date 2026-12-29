@@ -142,7 +142,7 @@ fn check_indexed(session: &AnalysisSession, frame: &MediaFrame) -> Result<bool, 
     // access unit can still contain both complete fields without those IDs.
     match decode::check_picture_configuration(coded.iter().map(slice)) {
         Ok(complete) => Ok(complete),
-        Err(DecodeError::Unsupported(_)) => Ok(false),
+        Err(error) if error.is_unsupported() => Ok(false),
         Err(error) => Err(error.into()),
     }
 }

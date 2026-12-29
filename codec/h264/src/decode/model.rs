@@ -104,9 +104,7 @@ impl Geometry {
         if let Some(limit) = sps.reconstruction_limit() {
             return Err(Unsupported(limit));
         }
-        let chroma = sps
-            .get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420);
+        let chroma = sps.effective_chroma_format();
         const MAX_FS: u64 = 139_264;
         let mb_width = sps.pic_width_in_mbs_minus1.saturating_add(1);
         let mb_height = sps.frame_height_in_mbs();

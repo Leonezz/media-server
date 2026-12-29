@@ -37,13 +37,18 @@ impl ParameterKey {
     }
 }
 
-/// One decision made by the parameter table owner. A single NAL can invalidate
-/// several dependent slots before installing its own value. Only an installation
-/// establishes a new owner for the slot.
+/// One decision made by the parameter table owner. A single NAL can change
+/// the usability of several dependent slots before installing its own value.
+/// Only an installation establishes a new owner for the slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParameterEffect {
     Installed(ParameterKey),
     Unchanged(ParameterKey),
+    /// The declaration remains installed but cannot be used with its new dependency.
+    Suspended(ParameterKey),
+    /// The original declaration is usable again without a new installation.
+    Resumed(ParameterKey),
+    /// The slot no longer has an owner.
     Invalidated(ParameterKey),
     /// A failed check left the table unchanged. Keep the ID if already decoded.
     Rejected {
@@ -56,7 +61,10 @@ pub enum ParameterEffect {
 
 impl ParameterEffect {
     pub const fn changed(self) -> bool {
-        matches!(self, Self::Installed(_) | Self::Invalidated(_))
+        matches!(
+            self,
+            Self::Installed(_) | Self::Suspended(_) | Self::Resumed(_) | Self::Invalidated(_)
+        )
     }
 }
 

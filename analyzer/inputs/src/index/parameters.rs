@@ -166,6 +166,10 @@ pub enum ParameterPhase {
 pub enum ParameterOutcome {
     Installed,
     Unchanged,
+    /// A dependency became incompatible. Keep the original declaration.
+    Suspended,
+    /// The same declaration can be selected again.
+    Resumed,
     Invalidated,
     Rejected,
     Ignored,
@@ -377,6 +381,8 @@ impl ParameterTimeline {
         let (kind, id, outcome) = match effect {
             E::Installed(k) => (k.kind, Some(k.id), O::Installed),
             E::Unchanged(k) => (k.kind, Some(k.id), O::Unchanged),
+            E::Suspended(k) => (k.kind, Some(k.id), O::Suspended),
+            E::Resumed(k) => (k.kind, Some(k.id), O::Resumed),
             E::Invalidated(k) => (k.kind, Some(k.id), O::Invalidated),
             E::Rejected { kind, id } => (kind, id, O::Rejected),
             E::Ignored(kind) => (kind, None, O::Ignored),
@@ -810,6 +816,65 @@ mod tests {
                 assert!(chain.vps.is_none());
             }
         }
+    }
+
+    #[test]
+    fn avc_resume_preserves_the_original_pps_and_its_users() {
+        use crate::{DecoderParameters, Inputs, formats};
+        use wire_codec::nalu::find_annexb_nalu_ranges;
+
+        let main = include_bytes!("../../../decode/tests/avc_cabac.h264");
+        let baseline = include_bytes!("../../../decode/tests/avc_cavlc.h264");
+        let mut units = find_annexb_nalu_ranges(main);
+        let sps = units.next().unwrap().0;
+        let first_slice = units.nth(1).unwrap().0.start;
+        let temporary = &baseline[find_annexb_nalu_ranges(baseline).next().unwrap().0];
+        let inspect = |replacement: &[u8]| {
+            let data = [&main[..], temporary, replacement, &main[first_slice..]].concat();
+            Inputs::from_source(
+                ByteSource::from_bytes("resume.h264", data.into()),
+                formats::AVC_ANNEX_B,
+            )
+            .unwrap()
+        };
+        let suspended = inspect(&[]);
+        let blocked = suspended
+            .sub_units
+            .iter()
+            .filter(|unit| unit.byte_range.start >= main.len() + temporary.len())
+            .collect::<Vec<_>>();
+        assert_eq!(blocked.len(), 3);
+        for unit in blocked {
+            assert!(suspended.parameter_selection(unit.id).is_none());
+            assert!(suspended.parameter_activation(unit.id).is_none());
+        }
+
+        let session = inspect(&main[sps]);
+        let pictures = session
+            .sub_units
+            .iter()
+            .filter_map(|unit| session.parameter_activation(unit.id))
+            .collect::<Vec<_>>();
+        assert_eq!(pictures.len(), 6);
+        let owner = pictures[0].pps.unwrap();
+        assert!(pictures.iter().all(|chain| chain.pps == Some(owner)));
+        assert_ne!(pictures[0].sps, pictures[3].sps);
+        assert_eq!(session.parameter_users(owner).unwrap().len(), 6);
+        let effects = session
+            .frames
+            .iter()
+            .flat_map(|frame| session.parameter_changes(frame.id))
+            .filter(|change| change.kind == ParameterKind::Pps)
+            .map(|change| change.outcome)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            effects,
+            [
+                ParameterOutcome::Installed,
+                ParameterOutcome::Suspended,
+                ParameterOutcome::Resumed,
+            ]
+        );
     }
 
     #[test]

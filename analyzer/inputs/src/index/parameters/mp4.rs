@@ -9,8 +9,8 @@ use super::{
 use crate::ingest::presentation::InBandConfiguration;
 use crate::{DescriptionId, FrameId, MediaFrame, SubUnitId, TrackId, codecs};
 use codec_common::video::{
-    InbandParameterSets, ParameterEvent, ParameterKey, ParameterPhase as Phase, ParameterSetsRef,
-    VideoConfig,
+    InbandParameterSets, ParameterEvent, ParameterKey, ParameterKind, ParameterPhase as Phase,
+    ParameterSetsRef, VideoConfig,
 };
 use imbl::HashMap;
 use mp4_adapter::demux::{InbandConfigOutcome, ParameterSnapshot as Committed, SampleParameters};
@@ -176,28 +176,38 @@ impl Track {
         initial
     }
 
-    // A complete but identical record also settles the prefix. Slice owners
-    // survive in the snapshot, while the tail starts a fresh set of inputs.
+    // Even a deduplicated record settles the declarations it includes.
+    // A suspended AVC PPS can enter a later avcC without another installation.
     fn finish_prefix(
         &mut self,
         outcome: InbandConfigOutcome,
         reset: bool,
+        sets: &VideoParameters,
     ) -> Option<InBandConfiguration> {
-        let publication = match outcome {
+        let mut units = match outcome {
             InbandConfigOutcome::NoCandidate => return None,
             InbandConfigOutcome::Unchanged => None,
-            InbandConfigOutcome::Published => {
-                let mut units: Vec<_> = self.pending.values().copied().collect();
-                units.sort_unstable_by_key(|id| id.0);
-                units.dedup();
-                Some(InBandConfiguration {
-                    reset,
-                    units: units.into(),
-                })
-            }
+            InbandConfigOutcome::Published => Some(Vec::new()),
         };
-        self.pending.clear();
-        publication
+        self.pending.retain(|key, unit| {
+            if key.kind == ParameterKind::Pps
+                && let VideoParameters::Avc(sets) = sets
+                && sets.decoder_ebsp(key.id).is_none()
+            {
+                return true;
+            }
+            if let Some(units) = &mut units {
+                units.push(*unit);
+            }
+            false
+        });
+        let mut units = units?;
+        units.sort_unstable_by_key(|id| id.0);
+        units.dedup();
+        Some(InBandConfiguration {
+            reset,
+            units: units.into(),
+        })
     }
 
     fn commit(
@@ -267,7 +277,7 @@ impl Track {
             };
             timeline.record_boundary(frame.id, boundary, next.clone(), kind);
             if phase == Phase::Prefix {
-                publication = self.finish_prefix(batch.inband_config, batch.reset);
+                publication = self.finish_prefix(batch.inband_config, batch.reset, &next.sets);
             }
         }
         publication

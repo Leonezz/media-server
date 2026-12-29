@@ -80,6 +80,25 @@ pub enum DecodeError {
 }
 
 impl DecodeError {
+    /// The codec failure without its slice or macroblock location.
+    pub fn root_cause(&self) -> &Self {
+        let mut cause = self;
+        while let Self::Macroblock { source, .. } | Self::ComplementaryField { source, .. } = cause
+        {
+            cause = source;
+        }
+        cause
+    }
+
+    /// Tool and parameter incompatibilities are known before reconstruction.
+    /// Missing or damaged headers retain their input diagnostics.
+    pub fn is_unsupported(&self) -> bool {
+        matches!(
+            self.root_cause(),
+            Self::Unsupported(_) | Self::Header(H264CodecError::IncompatiblePps { .. })
+        )
+    }
+
     /// The index in the submitted slice list, including both fields of a pair.
     pub fn slice_index(&self) -> Option<u32> {
         match self {
@@ -141,20 +160,12 @@ fn header<'a>(c: &mut impl BitCursor, input: Slice<'a>) -> Result<Header<'a>> {
 }
 
 fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<Header<'a>> {
-    let pps = input
+    let (pps, _) = input
         .parameters
-        .picture(syntax.pic_parameter_set_id)
-        .ok_or(DecodeError::Invalid("missing PPS"))?;
+        .picture_parameters(syntax.pic_parameter_set_id)?;
     if syntax.field_pic_flag == Some(true) && syntax.marking.paired().is_none() {
         return Err(DecodeError::Unsupported(
             "unpaired or long-term field marking",
-        ));
-    }
-    if pps.num_slice_groups_minus1 != 0
-        && (pps.entropy_coding_mode_flag || !matches!(sps.profile_idc, 66 | 88))
-    {
-        return Err(DecodeError::Unsupported(
-            "slice groups outside Baseline or Extended CAVLC",
         ));
     }
     if syntax.redundant_pic_cnt != 0 {

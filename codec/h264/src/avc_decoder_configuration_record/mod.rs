@@ -437,9 +437,7 @@ mod tests {
 
         let pps_nalu = NalUnit::decode_exact(pps_ebsp.clone()).unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
-        let chroma = sps
-            .get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420);
+        let chroma = sps.effective_chroma_format();
         let pps = Pps::try_from((chroma, &pps_nalu)).unwrap();
         assert_eq!(sps.profile_idc, 100);
         assert_eq!(sps.get_video_width(), 1280);
