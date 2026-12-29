@@ -98,7 +98,13 @@ pub(super) fn synthesize(
                     *dst += sample;
                 }
             } else {
-                window_long(ch, left, signal, |i| raw[i]);
+                window_long(
+                    super::Windowing::Standard(ch.window_sequence),
+                    left,
+                    ch.window_shape,
+                    signal,
+                    |i| raw[i],
+                );
                 compensate_long(signal, ch.window_sequence, prev, gains);
             }
         }

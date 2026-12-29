@@ -1385,7 +1385,13 @@ before the low bits, then smoothing for every set before temporal shaping.
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.
-USAC has no AAC raw-block syntax or PCM provider.
+The optional codec-aac USAC decoder consumes this same grammar. It owns
+one continuous stream and commits the last parsed frame, per-channel
+noise seeds and synthesis tails together. A cold start uses embedded
+pre-roll without emitting child audio. The FD path handles 768 or 1024
+samples per core channel with no SBR or time warping. TNS runs on the
+signalled side of the M/S matrix. Unsupported tools fail the whole AU.
+USAC has no GA AAC raw-block syntax or analyzer PCM provider.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized
 unsupported coding tool blocks that packet. Missing or damaged media stays

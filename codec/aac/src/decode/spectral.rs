@@ -3,7 +3,7 @@
 
 use super::{
     ChannelEvidence, CouplingEvidence, CouplingPoint, DecodeError, RawDataBlock, StereoBand,
-    TnsFilter, filterbank::Overlap, prediction,
+    filterbank::Overlap, prediction,
 };
 
 /// PNS specifies noise energy and correlation, leaving the random generator
@@ -92,7 +92,7 @@ impl RawDataBlock {
 
 fn filter(channel: &mut ChannelEvidence) {
     for filter in &channel.tns_filters {
-        filter.apply(&mut channel.spectrum, Tns::Synthesis);
+        filter.synthesize(&mut channel.spectrum);
     }
 }
 
@@ -225,6 +225,11 @@ impl CouplingEvidence {
     }
 }
 
+/// Shared power-law dequantization before band scaling or noise filling.
+pub(super) fn inverse_power(v: f32) -> f32 {
+    v * v.abs().cbrt()
+}
+
 fn inverse_quantize(channel: &mut ChannelEvidence, noise: &mut Noise) {
     channel.spectrum.resize(channel.quantized.len(), 0.);
     for band in &mut channel.bands {
@@ -249,8 +254,7 @@ fn inverse_quantize(channel: &mut ChannelEvidence, noise: &mut Noise) {
                     .iter_mut()
                     .zip(&channel.quantized[band.lines.clone()])
                 {
-                    let v = f32::from(q);
-                    *value = v * v.abs().cbrt() * band.gain;
+                    *value = inverse_power(f32::from(q)) * band.gain;
                 }
             }
         }
@@ -310,49 +314,4 @@ fn stereo(
         update.right(right, missing)?;
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum Tns {
-    Analysis,
-    Synthesis,
-}
-
-impl TnsFilter {
-    /// A predicted spectrum passes through the analysis filter before
-    /// masking and addition. Synthesis then runs on the combined signal.
-    pub(super) fn analyze(&self, spectrum: &mut [f32]) {
-        self.apply(spectrum, Tns::Analysis);
-    }
-
-    fn apply(&self, spectrum: &mut [f32], direction: Tns) {
-        let lines = &mut spectrum[self.lines.clone()];
-        let mut delay = [0f64; TnsFilter::MAIN_LONG_ORDER];
-        let coef = &self.coefficients;
-        if coef.is_empty() {
-            return;
-        }
-        for step in 0..lines.len() {
-            let index = if self.reverse {
-                lines.len() - step - 1
-            } else {
-                step
-            };
-            let input = f64::from(lines[index]);
-            let mut value = input;
-            for (&a, &prior) in coef.iter().zip(&delay) {
-                let term = f64::from(a) * prior;
-                match direction {
-                    Tns::Analysis => value += term,
-                    Tns::Synthesis => value -= term,
-                }
-            }
-            delay.copy_within(..coef.len() - 1, 1);
-            delay[0] = match direction {
-                Tns::Analysis => input,
-                Tns::Synthesis => value,
-            };
-            lines[index] = value as f32;
-        }
-    }
 }

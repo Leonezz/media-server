@@ -18,7 +18,7 @@ pub use delta::{ScaleFactorGroup, ScaleFactors};
 pub use prediction::{ComplexPrediction, PredictionDelta, PredictionDirection, PredictionUsage};
 pub use stereo::{CommonWindow, MidSideGroup, StereoMask, StereoTns, StereoTools, TnsPlacement};
 pub use tns::{TnsCoefficients, TnsData, TnsFilter, TnsWindow};
-use window::BandTable;
+pub(crate) use window::BandTable;
 pub use window::{IcsInfo, TimeWarp};
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]

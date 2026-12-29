@@ -333,10 +333,9 @@ impl WindowInfo {
                         LdShape::LowOverlap => WindowShape::LowOverlap,
                     }
                 } else {
-                    match input.labeled(b, f.window_shape, 1, &TransformShape::BY_CODE)? {
-                        TransformShape::Sine => WindowShape::Sine,
-                        TransformShape::KaiserBessel => WindowShape::KaiserBessel,
-                    }
+                    input
+                        .labeled(b, f.window_shape, 1, &TransformShape::BY_CODE)?
+                        .into()
                 };
                 (sequence, shape, Some(sequence_start..input.pos))
             };
@@ -347,18 +346,15 @@ impl WindowInfo {
             if usize::from(max_sfb) > bands.count() {
                 return Err(input.invalid(b, f.max_sfb, start, max_sfb));
             }
-            let mut groups = vec![1];
+            let grouping = short
+                .then(|| input.read(b, f.scale_factor_grouping, 7))
+                .transpose()?;
+            let groups = crate::transform::window_groups(grouping)
+                .map(|windows| windows.len() as u8)
+                .collect();
             let mut prediction = WindowPrediction::Uniform(Prediction::Absent);
-            if short {
-                let mask = input.read(b, f.scale_factor_grouping, 7)?;
-                for shift in (0..7).rev() {
-                    if mask & (1 << shift) == 0 {
-                        groups.push(1);
-                    } else {
-                        *groups.last_mut().expect("first group") += 1;
-                    }
-                }
-            } else if config.low_delay() != Some(LowDelayProfile::Eld)
+            if !short
+                && config.low_delay() != Some(LowDelayProfile::Eld)
                 && input.flag(b, f.predictor_data_present)?
             {
                 // §4.5.2.1.3 prohibits prediction in an LFE.

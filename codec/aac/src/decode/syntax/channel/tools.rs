@@ -1,11 +1,9 @@
 //! Pulse escapes (§4.6.3.3) and temporal noise shaping (§4.6.9).
 
-use std::f64::consts::PI;
-
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
 use super::{DecodeError, Input, WindowInfo, WindowSequence};
-use crate::decode::TnsFilter;
+use crate::decode::{TnsFilter, tns};
 
 /// Syntax elements of pulse_data() and tns_data() channel tools.
 #[derive(WireSchema)]
@@ -244,24 +242,16 @@ fn lpc(
 ) -> Result<Vec<f32>, DecodeError> {
     let f = &Fields::F;
     let width = resolution - u32::from(compress);
-    let mut coefficients = [0.; TnsFilter::MAIN_LONG_ORDER];
-    for i in 0..usize::from(order) {
-        let k = b.scope_indexed(f.coefficient, i as u32, |b| {
+    let mut reflections = [0.; TnsFilter::MAIN_LONG_ORDER];
+    let taps = &mut reflections[..usize::from(order)];
+    for (i, tap) in taps.iter_mut().enumerate() {
+        *tap = b.scope_indexed(f.coefficient, i as u32, |b| {
             let value = b.signed_bits(f.coef, width)?;
             input.pos += width as usize;
-            let divisor = (1u32 << resolution) as f64 + if value < 0 { 1. } else { -1. };
-            let reflection = (PI * value as f64 / divisor).sin();
+            let reflection = tns::reflection(value, resolution);
             b.computed(f.reflection, || (SyntaxValue::Float(reflection), None));
             Ok::<_, DecodeError>(reflection)
         })?;
-        let previous = coefficients;
-        for j in 0..i {
-            coefficients[j] += k * previous[i - j - 1];
-        }
-        coefficients[i] = k;
     }
-    Ok(coefficients[..usize::from(order)]
-        .iter()
-        .map(|&v| v as f32)
-        .collect())
+    Ok(tns::lpc(taps))
 }
