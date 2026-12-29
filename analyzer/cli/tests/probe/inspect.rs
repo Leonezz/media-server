@@ -1007,6 +1007,65 @@ fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
     );
 }
 
+#[test]
+fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("usac.m4a");
+    for (first, id) in [(true, "1"), (false, "4")] {
+        let source = analyzer_inputs::demo::build_switching_audio_mp4(first);
+        let prefix = [0xc0, 0xa0, 0x20, 0x00, 0x50, 0x0a, 0x41, 0xff];
+        let at = source
+            .windows(prefix.len())
+            .position(|w| w == prefix)
+            .unwrap()
+            * 8;
+        std::fs::write(&file, &source).unwrap();
+        let read = || {
+            json_status(
+                &[
+                    "inspect",
+                    file.to_str().unwrap(),
+                    "--record",
+                    id,
+                    "--layer",
+                    "unit",
+                    "--require-complete",
+                ],
+                5,
+            )
+        };
+        let result = read();
+        assert_eq!(result["coverage"]["complete"], false);
+        assert_eq!(result["diagnostics"][0]["code"], "opaque_payload");
+        let tree = &result["data"]["trees"][0];
+        assert_eq!(tree["root_ok"], true);
+        assert_eq!(tree["opaque_ranges"], 2);
+        let rows = result["data"]["rows"].as_array().unwrap();
+        let count = rows
+            .iter()
+            .find(|r| r["name"] == "num_pre_roll_frames")
+            .unwrap();
+        assert_eq!(count["value"], 1);
+        let modes: Vec<_> = rows.iter().filter(|r| r["name"] == "core_mode").collect();
+        assert_eq!(modes.len(), 4);
+        for (row, bit) in modes.into_iter().zip([37, 38, 51, 52]) {
+            assert_eq!(row["span"]["bits"], json!([bit, bit + 1]));
+            assert_eq!(row["span"]["media_bits"], json!([at + bit, at + bit + 1]));
+        }
+        // Increase the payload length beyond the containing packet.
+        let mut broken = source.to_vec();
+        broken[at / 8] |= 1;
+        std::fs::write(&file, &broken).unwrap();
+        let result = read();
+        let diagnostics = result["diagnostics"].as_array().unwrap();
+        for code in ["parse_error", "syntax_diagnostic"] {
+            assert!(diagnostics.iter().any(|d| d["code"] == code), "{result}");
+        }
+        assert!(!diagnostics.iter().any(|d| d["code"] == "opaque_payload"));
+        assert_eq!(result["data"]["trees"][0]["root_ok"], false);
+    }
+}
+
 #[cfg(feature = "deep-analysis")]
 #[test]
 fn ld_mps_keeps_original_bit_coordinates_and_reports_incomplete_smoothing() {

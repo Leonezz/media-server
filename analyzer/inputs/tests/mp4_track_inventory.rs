@@ -2652,7 +2652,7 @@ const USAC_SURROUND: &[u8] = &[
 
 #[test]
 fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
-    use analyzer_inputs::{InspectTarget, codecs::USAC};
+    use analyzer_inputs::codecs::USAC;
     let raw = &[0x81, 0xe0, 0x11, 0x22];
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
@@ -2712,8 +2712,196 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
         assert_eq!(f.sub_units.len(), 1);
         let unit = s.sub_unit(f.sub_units[0]).unwrap();
         assert_eq!(unit.byte_range, f.payload_range);
-        assert_eq!(unit.inspect_target, InspectTarget::RawBytes);
+        assert_eq!(unit.kind, analyzer_inputs::units::USAC_FRAME);
+        assert_eq!(unit.inspect_target, analyzer_inputs::targets::USAC_FRAME);
+        for anchor in [EntityAnchor::SubUnit(unit.id), EntityAnchor::Frame(id)] {
+            let stack = s.resolve_lineage(anchor);
+            let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+            assert_eq!(view.error_message, None);
+            assert_eq!(view.raw_bytes.as_ref(), raw);
+            let mode = view.tree.find_by_path("core.channel[0].core_mode").unwrap();
+            assert_eq!(mode.span.start.to_wire_bits(), 2);
+            assert_eq!(mode.value_info().unwrap().label, "FD");
+            let coded = view.tree.find_by_path("core.coded_data").unwrap();
+            assert_eq!(coded.span.end.to_wire_bits(), 32);
+        }
         assert!(!analyzer_inputs::record_preview_compatible(&s, f));
+    }
+}
+
+#[test]
+fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
+    use analyzer_inputs::inspect::Expansion;
+    use wire_codec::{BitHit, BitPos};
+    // 5.1 starts with a single core channel. One two-octet child at bit 35.
+    let raw = &[0xc0, 0xa0, 0x20, 0x00, 0x50, 0x0a, 0x41, 0xff];
+    let bytes = audio_file(
+        aac_entry(2, USAC_SURROUND),
+        &[(raw, 1024), (raw, 1024)],
+        |_| {},
+    );
+    let s = analyzer_inputs::Inputs::from_bytes("roll.m4a", bytes, None).unwrap();
+    let ids = s.track_frames(TrackId(0));
+    // Embedded access units do not add media records or move the clock.
+    assert_eq!(ids.len(), 3);
+    let f = s.frame(ids[2]).unwrap();
+    assert_eq!(s.mp4_record(f.id).unwrap().clock().unwrap().dts, 1024);
+    for anchor in [
+        EntityAnchor::SubUnit(f.sub_units[0]),
+        EntityAnchor::Frame(f.id),
+        EntityAnchor::Packet(f.packet_ids[0]),
+    ] {
+        let stack = s.resolve_lineage(anchor);
+        let mut view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        let start = if matches!(anchor, EntityAnchor::Packet(_)) {
+            let sample = view
+                .tree
+                .nodes
+                .iter()
+                .find(|n| view.sample_at(n.id) == Some(f.id))
+                .unwrap()
+                .id;
+            let range = view.tree.get(sample).unwrap().span.byte_range();
+            assert_eq!(&view.raw_bytes[range.clone()], raw);
+            assert!(view.expand(&s, Expansion::Node(sample)).unwrap());
+            range.start * 8
+        } else {
+            0
+        };
+        let modes: Vec<_> = view
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.name() == "core_mode")
+            .collect();
+        assert_eq!(modes.len(), 2);
+        for (n, bit) in modes.iter().zip([37, 51]) {
+            let pos = BitPos::from_total_bits(0, start + bit);
+            assert_eq!(n.span.start, pos);
+            assert_eq!(view.tree.node_at_bit(pos), BitHit::Node(n.id));
+        }
+    }
+}
+
+#[test]
+fn a_truncated_usac_extension_does_not_poison_the_next_sample() {
+    let bytes = audio_file(
+        aac_entry(2, USAC_SURROUND),
+        &[(&[0xc0], 480), (&[0x80, 0x11, 0x55, 0x00], 960)],
+        |_| {},
+    );
+    let s = analyzer_inputs::Inputs::from_bytes("damaged.m4a", bytes, None).unwrap();
+    let ids = s.track_frames(TrackId(0));
+    let damaged = s.frame(ids[1]).unwrap();
+    assert!(damaged.is_corrupted);
+    let record = s.mp4_record(damaged.id).unwrap();
+    assert_eq!(
+        record.audio_samples,
+        analyzer_inputs::ingest::mp4::Mp4AudioSamples::Unavailable
+    );
+    assert_eq!(record.audible_samples(), Some(0..0));
+    let container = s.queries().container().unwrap();
+    assert_eq!(container.audible_samples(damaged.id, 0), None);
+    assert_eq!(container.missing_audio_samples(damaged.id, 0), None);
+    for (rate, duration) in [(44_100, 441), (48_000, 480), (1_000_000, 10_000)] {
+        assert_eq!(
+            container.audible_samples(damaged.id, rate),
+            Some(0..0),
+            "at {rate} Hz"
+        );
+        assert_eq!(
+            container.missing_audio_samples(damaged.id, rate),
+            Some(0..duration)
+        );
+    }
+    assert!(s.diagnostics.iter().any(|d| d.code == "MP4_INVALID_SAMPLE"));
+    let good = s.frame(ids[2]).unwrap();
+    assert!(!good.is_corrupted);
+    assert_eq!(s.mp4_record(good.id).unwrap().clock().unwrap().dts, 480);
+    assert_eq!(container.audible_samples(good.id, 48_000), Some(0..960));
+    assert_eq!(container.missing_audio_samples(good.id, 48_000), None);
+    assert_eq!(
+        s.mp4_record(good.id).unwrap().audible_samples(),
+        Some(0..882)
+    );
+    for anchor in [
+        EntityAnchor::SubUnit(damaged.sub_units[0]),
+        EntityAnchor::Frame(damaged.id),
+    ] {
+        let stack = s.resolve_lineage(anchor);
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert!(view.error_message.is_some());
+        let n = view
+            .tree
+            .find_by_path("usac_ext_element_payload_length")
+            .unwrap();
+        assert_eq!(n.status, wire_codec::NodeStatus::Truncated);
+        assert_eq!(n.span.end.to_wire_bits(), 8);
+    }
+}
+
+// Dependent frame without pre-roll. The first core channel is LPD with
+// leading FAC in both the SCE and the stereo CPE descriptions.
+const USAC_SWITCH_PACKET: &[u8; 4] = &[0x20, 0x1e, 0, 0];
+
+fn switching_audio_file(
+    (first, a): (SampleEntry, &[u8; 4]),
+    (second, b): (SampleEntry, &[u8; 4]),
+) -> Bytes {
+    audio_file(first, &[(a, 1024), (b, 1024), (a, 1024)], |movie| {
+        let stbl = &mut movie.tracks[0].mdia.minf.stbl;
+        stbl.stsd.entries.push(second);
+        stbl.stsc.entries = [1, 2, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| StscEntry {
+                first_chunk: NonZeroU32::new(i as u32 + 1).unwrap(),
+                samples_per_chunk: 1,
+                sample_description_index: NonZeroU32::new(slot).unwrap(),
+            })
+            .collect();
+        stbl.stco.offsets = vec![0, 4, 8];
+    })
+}
+
+#[test]
+fn usac_inspection_uses_each_sample_description_even_on_cold_reverse_lookup() {
+    // The same bytes select one core channel in a 5.1 SCE and two in a stereo CPE.
+    let stereo = aac_entry(
+        2,
+        &[
+            0xf9, 0x46, 0x43, 0x22, 0x1c, 0xc0, 0x58, 0x52, 0x00, 0x20, 0x00, 0xa4, 0x58, 0x44,
+            0x00, 0xb8, 0x00,
+        ],
+    );
+    let bytes = switching_audio_file(
+        (aac_entry(2, USAC_SURROUND), USAC_SWITCH_PACKET),
+        (stereo, USAC_SWITCH_PACKET),
+    );
+    let s = analyzer_inputs::Inputs::from_bytes("switched.m4a", bytes, None).unwrap();
+    let ids: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|f| f.kind == FrameKind::Audio)
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    for (id, channels, pair) in [(ids[2], 6, false), (ids[1], 2, true), (ids[0], 6, false)] {
+        let f = s.frame(id).unwrap();
+        assert!(!f.is_corrupted);
+        assert_eq!(s.audio_properties(id).unwrap().channels, Some(channels));
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(f.sub_units[0]));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        let mode = view.tree.find_by_path("core.channel[0].core_mode").unwrap();
+        assert_eq!(mode.span.start.to_wire_bits(), 2);
+        assert_eq!(mode.value_info().unwrap().label, "LPD");
+        let right = view.tree.find_by_path("core.channel[1].core_mode");
+        assert_eq!(
+            right.map(|n| n.span.start.to_wire_bits()),
+            pair.then_some(3)
+        );
     }
 }
 
@@ -2721,27 +2909,10 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
 fn usac_and_aac_switches_keep_distinct_slot_bindings_and_preview_capabilities() {
     use analyzer_inputs::codecs::{AAC, USAC};
     for usac_first in [true, false] {
-        let usac = aac_entry(2, USAC_SURROUND);
-        let aac = aac_entry(2, &[0x11, 0x90]);
+        let usac = (aac_entry(2, USAC_SURROUND), USAC_SWITCH_PACKET);
+        let aac = (aac_entry(2, &[0x11, 0x90]), &[0x21, 0x10, 0x04, 0x60]);
         let (first, second) = if usac_first { (usac, aac) } else { (aac, usac) };
-        let bytes = audio_file(
-            first,
-            &[(&[0x21, 0x10, 0x04, 0x60][..], 1024); 3],
-            |movie| {
-                let stbl = &mut movie.tracks[0].mdia.minf.stbl;
-                stbl.stsd.entries.push(second);
-                stbl.stsc.entries = [1, 2, 1]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, slot)| StscEntry {
-                        first_chunk: NonZeroU32::new(i as u32 + 1).unwrap(),
-                        samples_per_chunk: 1,
-                        sample_description_index: NonZeroU32::new(slot).unwrap(),
-                    })
-                    .collect();
-                stbl.stco.offsets = vec![0, 4, 8];
-            },
-        );
+        let bytes = switching_audio_file(first, second);
         let s = analyzer_inputs::Inputs::from_bytes("mixed.mp4", bytes, None).unwrap();
         let t = &s.tracks[0];
         assert_eq!(s.tracks.len(), 1);
@@ -2755,6 +2926,7 @@ fn usac_and_aac_switches_keep_distinct_slot_bindings_and_preview_capabilities() 
             .filter(|f| f.kind == FrameKind::Audio)
             .enumerate()
         {
+            assert!(!f.is_corrupted);
             let is_usac = usac_first == (i != 1);
             let expected = if is_usac { USAC } else { AAC };
             let m = s.mp4_record(f.id).unwrap();

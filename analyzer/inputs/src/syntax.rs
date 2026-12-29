@@ -41,6 +41,7 @@ pub mod targets {
     pub const AAC_AUDIO_SPECIFIC_CONFIG: InspectTarget =
         InspectTarget::named("AacAudioSpecificConfig");
     pub const AAC_RAW_DATA_BLOCK: InspectTarget = InspectTarget::named("AacRawDataBlock");
+    pub const USAC_FRAME: InspectTarget = InspectTarget::named("UsacFrame");
     pub const MP3_FRAME: InspectTarget = InspectTarget::named("Mp3Frame");
     pub const EAC3_PACKET: InspectTarget = InspectTarget::named("Eac3Packet");
     pub const FLAC_METADATA: InspectTarget = InspectTarget::named("FlacMetadata");
@@ -120,6 +121,7 @@ pub mod units {
     pub const VP9_FRAME: SubUnitKind = SubUnitKind::named("Vp9Frame");
     pub const VP9_SUPERFRAME_INDEX: SubUnitKind = SubUnitKind::named("Vp9SuperframeIndex");
     pub const AAC_RAW_DATA_BLOCK: SubUnitKind = SubUnitKind::named("AacRawDataBlock");
+    pub const USAC_FRAME: SubUnitKind = SubUnitKind::named("UsacFrame");
     pub const MP3_FRAME: SubUnitKind = SubUnitKind::named("Mp3Frame");
     pub const EAC3_PACKET: SubUnitKind = SubUnitKind::named("Eac3Packet");
     pub const FLAC_METADATA: SubUnitKind = SubUnitKind::named("FlacMetadata");
@@ -379,6 +381,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
                 "opus_head",
                 "opus_specific_box",
                 "aac_raw_data_block",
+                codec_aac::usac_frame::UsacFramePrefix::SCHEMA.name(),
                 "mp3_frame",
                 "ac3_syncframe",
                 "ac3_specific_box",

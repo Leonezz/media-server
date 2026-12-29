@@ -8,10 +8,13 @@ use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind, codecs,
     ingest::IngestDraft,
 };
-use codec_aac::mpeg4_configuration::usac_specific_config::UsacConfig;
+use codec_aac::{
+    mpeg4_configuration::usac_specific_config::UsacConfig, usac_frame::UsacFramePrefix,
+};
 use codec_ac3::Eac3Config;
 use media_core::sample::{SamplePayload, SourceSpan};
 use std::sync::Arc;
+use wire_codec::WireDecodeWith;
 use yams_diagnostics::ResultExt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,7 +230,11 @@ impl Track {
         self.bind_file_audio(draft, bytes, &mut record, location, &config)?;
         self.seen_audio = true;
         let checked = match &config {
-            FileAudio::Usac(_) => Ok(Packet::Usac),
+            FileAudio::Usac(c) => {
+                UsacFramePrefix::decode_with_exact(sample.raw.clone(), c.as_ref())
+                    .map(|_| Packet::Usac)
+                    .map_err(|e| inventory::reason(&e))
+            }
             FileAudio::Eac3(c) => crate::audio::eac3::packet(sample.raw.clone(), Some(c))
                 .map(|p| Packet::Eac3 {
                     samples: p.samples_per_channel(),
@@ -253,8 +260,8 @@ impl Track {
             },
         };
         record.audio_samples = match &checked {
-            // The container supplies the edit and clock, but no USAC frame
-            // parser has confirmed the coded packet's PCM extent.
+            // The prefix validates syntax only. Embedded pre-roll AUs
+            // neither extend this sample nor advance its container clock.
             Ok(Packet::Usac) => super::clip_samples(
                 clock,
                 rate,
