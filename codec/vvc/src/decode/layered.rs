@@ -284,7 +284,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         && seq.prefix.sps_chroma_format_idc == crate::VvcChromaFormat::Yuv420
         && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
         && !config.picture().pps_ref_wraparound_enabled_flag
-        && !config.picture().pps_weighted_bipred_flag
+        // §§7.4.8 and 8.5.6.6. Without TMVP the two native ILRPs
+        // keep their original list slots, including each slot's weights.
+        && (!config.picture().pps_weighted_bipred_flag || (selected.len() == 2 && !temporal))
         && !seq.sps_ibc_enabled_flag
         && !seq.sps_smvd_enabled_flag
         && decode.sampling.unshifted();

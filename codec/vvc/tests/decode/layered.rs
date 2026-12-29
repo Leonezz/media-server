@@ -1461,7 +1461,11 @@ fn check_prof_disabled(data: &'static [u8], poc: usize, expected_bit: usize, exp
 
 #[test]
 fn each_direct_ilrp_must_match_its_own_layer_picture_and_scaling_window() {
-    let aus = projected(CHAIN_MULTI);
+    check_direct_ilrp_bindings(&projected(CHAIN_MULTI));
+    check_direct_ilrp_bindings(&without_suffix_sei(&gpm::native_dual_ciip_upper()));
+}
+
+fn check_direct_ilrp_bindings(aus: &[VvcLayeredAccessUnit]) {
     let mut order = VvcLayeredOutputOrder::default();
     let ids = [41, 98, 7];
     let first = order.observe_au(&aus[0], &ids).unwrap();
@@ -3325,6 +3329,122 @@ fn resampled_ciip_keeps_two_sample_chroma_inter_and_repeated_slots() {
     assert_eq!(upper.rows(0).nth(14).unwrap()[38..41], [526, 520, 535]);
     for c in [1, 2] {
         assert_eq!(upper.rows(c).nth(7).unwrap()[18..21], [386, 387, 368]);
+    }
+}
+
+#[test]
+fn ciip_and_the_next_affine_merge_keep_bcw_and_the_original_weight_slots() {
+    // VTM 24.0 BinEncoder_Std, B slice, QP 35. Both lists repeat layer 2.
+    // Only slot 0 is weighted. (12,0) selects slot 1 and signals bcw_idx 3.
+    // §8.5.6.6.2 uses (980) here only for CIIP. The next CU uses (981).
+    let mut scaled = weighted_gpm_upper(false);
+    scaled.splice(
+        583..624,
+        [
+            0x68, 0x91, 0xfb, 0xfa, 0x46, 0xe9, 0x84, 0x90, 0x19, 0x98, 0x17, 0x68, 0x81, 0xf6,
+            0x06, 0x54, 0x07, 0x21, 0xfe, 0xf9, 0x3e, 0x08, 0x9c, 0x91, 0x18, 0x01, 0xd0, 0x5c,
+            0xcc, 0xa6, 0xc3, 0xb4, 0x16, 0x24, 0xe6, 0xf4, 0xa0, 0x14, 0xc3, 0xb5, 0x9e, 0x3e,
+            0x00, 0x7a, 0xde, 0x47, 0xfb, 0x95, 0x50, 0x66, 0x7d, 0x38, 0xf9, 0x8b, 0x80,
+        ],
+    );
+    let mut native = scaled.clone();
+    gpm::native_upper_window(&mut native);
+    for (data, l1, samples, hash) in [
+        (
+            scaled,
+            1,
+            [[822, 542, 539], [471, 537, 545], [303, 526, 555]],
+            "cbab269089f39a839c783a6e2d9ab79228f4f5583bc356919e8e33a3240f519c",
+        ),
+        (
+            native,
+            1,
+            [[828, 542, 543], [484, 541, 544], [309, 526, 556]],
+            "8afeab6211dd5c7c84cb6f3496fe803ceffbc788758bdf0fe7ff686ea14dfbe9",
+        ),
+        // Here both selected slots carry explicit weights, so no bcw_idx.
+        (
+            gpm::native_dual_ciip_upper(),
+            0,
+            [[960, 264, 760], [614, 270, 772], [402, 261, 797]],
+            "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
+        ),
+    ] {
+        let aus = without_suffix_sei(&data);
+        let pictures = LayeredDecoder::default()
+            .decode_without_block_maps(&aus[0])
+            .unwrap();
+        let upper = pictures[2].as_ref().unwrap();
+        assert_eq!(
+            [18, 27, 39].map(|x: usize| [
+                upper.rows(0).nth(18).unwrap()[x],
+                upper.rows(1).nth(9).unwrap()[x / 2],
+                upper.rows(2).nth(9).unwrap()[x / 2],
+            ]),
+            samples
+        );
+        check_resampled_outputs(&aus, [CHAIN_LOWER[1], hash], |i, _, top| {
+            if i != 0 {
+                return;
+            }
+            let vector = |ref_idx, dx| {
+                Some(Translation {
+                    ref_idx,
+                    ..direct_vector(0)(dx, 0).unwrap()
+                })
+            };
+            let pair = [vector(1, 16), vector(l1, 0)];
+            for x in [12, 20, 24] {
+                let cu = top.at(x, 0).unwrap();
+                assert_eq!(cu.merge, x != 12);
+                assert_eq!(cu.hpel_if_idx.is_none(), x == 24);
+                assert_eq!(cu.motion, InterMotion::Translational(pair));
+            }
+            assert_eq!(top.subblock_at(32, 0), Some(pair));
+        });
+    }
+}
+
+#[test]
+fn weighted_dual_ilrp_still_rejects_a_temporal_candidate_and_can_restart() {
+    let good = without_suffix_sei(&gpm::native_dual_ciip_upper());
+    let bad = without_suffix_sei(&gpm::temporal_dual_ciip_upper());
+    let upper = bad[0].pictures().nth(2).unwrap();
+    assert_eq!(
+        upper.slices()[0].collocated_reference(upper.picture_header()),
+        Some((1, 1))
+    );
+    let batches = VvcLayeredOutputOrder::default()
+        .observe_au(&bad[0], &[0, 1, 2])
+        .unwrap();
+    let refs = &batches[2].batch.references[0];
+    assert_eq!(
+        refs.collocated,
+        Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
+    );
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let good_first = decoder.decode(&good[0]).unwrap();
+    for error in [
+        failure(
+            LayeredDecodeSupport::default().advance(&bad[0], &batches),
+            Some(2),
+        ),
+        failure(decoder.decode(&bad[0]), Some(2)),
+    ] {
+        assert!(matches!(
+            error,
+            DecodeError::Unsupported("multiple inter-layer prediction tools")
+        ));
+    }
+    assert!(matches!(
+        failure(decoder.decode(&good[1]), None),
+        DecodeError::MissingReference
+    ));
+    let restored = decoder.decode_without_block_maps(&good[0]).unwrap();
+    let before = good_first[2].as_ref().unwrap();
+    let after = restored[2].as_ref().unwrap();
+    for c in 0..3 {
+        assert!(after.rows(c).eq(before.rows(c)));
     }
 }
 

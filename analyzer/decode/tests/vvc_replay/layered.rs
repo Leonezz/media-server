@@ -758,7 +758,7 @@ fn scaled_affine_amvp_replays_l1_then_two_distinct_vectors_from_the_same_picture
 fn replay_weighted_upper(
     data: &[u8],
     expected: &str,
-    check: impl Fn(usize, FrameId, &dyn analyzer_playback::CodingUnits),
+    check: impl Fn(usize, [FrameId; 2], &dyn analyzer_playback::CodingUnits),
 ) {
     let s = open("weighted.vvc", ended(&without_hashes(data)));
     let frames = assemblies(&s).unwrap().frames();
@@ -777,7 +777,7 @@ fn replay_weighted_upper(
             }
         }
         let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
-        check(i, frames[i - 1].record, units);
+        check(i, [frames[i - 2].record, frames[i - 1].record], units);
     }
     assert_eq!(format!("{:x}", hash.finalize()), expected);
     assert_eq!(ready(&mut cursor, &s, 8), last);
@@ -788,7 +788,7 @@ fn weighted_gpm_replays_the_upper_picture_with_its_original_merge_sources() {
     replay_weighted_upper(
         &weighted_gpm_upper(true),
         "b6d2a3c029d21dd4c626beb70ff13b0d8d9010e4afbc60e009610e3111458758",
-        |i, source, units| {
+        |i, [_, source], units| {
             if i == 5 {
                 return;
             }
@@ -820,7 +820,7 @@ fn resampled_ciip_replays_the_original_merge_and_inherited_affine_source() {
     replay_weighted_upper(
         &weighted_ciip_upper(true),
         "797cf34c4c6c004a2981c21722bc503826009dc79c67225cdd21155b8c4b0aee",
-        |i, source, units| {
+        |i, [_, source], units| {
             if i != 2 {
                 return;
             }
@@ -843,6 +843,36 @@ fn resampled_ciip_replays_the_original_merge_and_inherited_affine_source() {
 }
 
 #[test]
+fn native_weighted_ciip_keeps_two_distinct_sources_at_the_same_poc() {
+    replay_weighted_upper(
+        &gpm::native_dual_ciip_upper(),
+        "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
+        |i, [base, middle], units| {
+            if i != 2 {
+                return;
+            }
+            let pair = [(middle, 1, 16), (base, 0, 0)].map(|(record, slot, dx_16)| {
+                Some(SpatialTranslation {
+                    source: ReferenceSource::Coded(record),
+                    poc: 0,
+                    slot,
+                    dx_16,
+                    dy_16: 0,
+                })
+            });
+            assert_ne!(base, middle);
+            for x in [12, 20, 24] {
+                assert_eq!(
+                    units.at(x, 0).unwrap().motion,
+                    SpatialMotion::Translational(pair)
+                );
+            }
+            assert_eq!(units.subblock_at(32, 0).unwrap().vectors, pair);
+        },
+    );
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -854,14 +884,12 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let mut scaled = scaled_affine_pairs();
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
-    let data = gpm::multi_layer_ciip_upper();
-    let unsupported = without_hashes(&data);
+    let unsupported = without_hashes(&gpm::multi_layer_ciip_upper());
+    let temporal = without_hashes(&gpm::temporal_dual_ciip_upper());
+    let prediction = Some("multiple inter-layer prediction tools");
     for (bad, failed, reason) in [
-        (
-            unsupported.as_slice(),
-            2,
-            Some("multiple inter-layer prediction tools"),
-        ),
+        (unsupported.as_slice(), 2, prediction),
+        (temporal.as_slice(), 2, prediction),
         (truncated.as_slice(), 1, None),
         (damaged.as_slice(), 2, None),
     ] {
