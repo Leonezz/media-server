@@ -743,6 +743,17 @@ pub struct VvcShutterInterval {
 }
 
 impl VvcShutterInterval {
+    /// H.274 §8.27.2, equation (75). Exact numerator in ticks of
+    /// `sii_time_scale` Hz. Zero is meaningful for non-camera content.
+    /// Use the temporal ID of the associated picture, not the SEI carrier.
+    pub fn ticks(&self, temporal_id: u8) -> Option<u32> {
+        let i = usize::from(temporal_id);
+        match &self.duration {
+            VvcShutterDuration::Fixed(ticks) => (i < MAX_SUBLAYERS).then_some(*ticks),
+            VvcShutterDuration::SubLayers(layers) => layers.as_slice().get(i).copied(),
+        }
+    }
+
     pub(super) fn decode(b: &mut impl BitCursor) -> WireCodecResult<Self> {
         let f = Self::F;
         let sii_time_scale = b.try_map_bits(f.sii_time_scale, 32, |v| {

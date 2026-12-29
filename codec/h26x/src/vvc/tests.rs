@@ -1116,6 +1116,51 @@ fn projection_and_rotation_keep_cancellation_guard_bands_and_signed_endpoints() 
 }
 
 #[test]
+fn shutter_interval_lookup_uses_fully_parsed_message_offsets_past_the_detail_limit() {
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(skip);
+        let start = raw.len() as u32;
+        // A zero exposure is meaningful for computer-generated content.
+        raw.extend([133, 12, 0x30, 205, 9, 0, 0, 3, 0xe8, 0x80, 0, 0, 0, 0x40]);
+        raw.extend([149, 1, 0xc0, 0x80]);
+        let messages = inspect(Prefix, &rbsp_vec_to_ebsp_bytes(raw))
+            .parsed
+            .unwrap();
+        let mut records = messages.layer_payloads(0);
+        let (h, offset, ..) = records.next().unwrap();
+        assert_eq!(offset, start + 5);
+        let shutter = messages.shutter_interval_at(h, offset).unwrap();
+        assert_eq!(shutter.sii_time_scale, 1000);
+        assert_eq!(shutter.ticks(6), Some(0));
+        assert_eq!(shutter.ticks(7), None);
+        assert_eq!(messages.content_colour_volume_at(h, offset), None);
+        let (h, offset, ..) = records.next().unwrap();
+        assert_eq!(offset, start + 16);
+        assert!(messages.shutter_interval_at(h, offset).is_none());
+        assert_eq!(
+            messages.content_colour_volume_at(h, offset),
+            Some(VvcDisplayUpdate::Cancelled)
+        );
+    }
+    // VTM 24.0 low-delay P with one input duration writes a variable
+    // table with max=0. H.266 D.12.10 requires fixed syntax in that case.
+    let rbsp = [205, 9, 1, 0x9b, 0xfc, 0xc0, 0, 0, 0x89, 0x54, 0x48, 0x80];
+    for place in [Prefix, Suffix] {
+        let messages = inspect(place, &rbsp).parsed.unwrap();
+        let m = &messages.messages[0];
+        assert!(
+            messages
+                .shutter_interval_at(m.header, m.rbsp_offset)
+                .is_none()
+        );
+        assert_eq!(
+            matches!(m.data, SeiData::Codec(VvcSeiPayload::Invalid(_))),
+            place == Prefix
+        );
+    }
+}
+
+#[test]
 fn shutter_intervals_are_bounded_and_keep_their_temporal_sublayer_indexes() {
     // Independent bit packing. At 1000 Hz the fixed exposure is 100 ticks.
     // For the two variable sublayers the clock measures 25 and 50 ticks.
@@ -1599,7 +1644,7 @@ fn ccv_lookup_keeps_original_ranges_and_charges_omitted_numeric_updates_once() {
         assert_eq!(updates.next(), Some((12, Some(Cancelled))));
         assert!(updates.next().is_none());
         if skip == 0 {
-            assert!(sei.omitted_volumes.is_empty());
+            assert!(sei.omitted_arrays.is_empty());
             let avg = node(&report.tree, "ccv_avg_luminance_value");
             assert_eq!(avg.span.byte_range(), 6..11);
             assert_eq!(avg.span.effective_bits, 32);
@@ -1609,12 +1654,12 @@ fn ccv_lookup_keeps_original_ranges_and_charges_omitted_numeric_updates_once() {
             );
             assert_eq!(report.tree.ebsp_escapes.as_slice(), [8]);
         } else {
-            assert_eq!(sei.omitted_volumes.len(), 2);
+            assert_eq!(sei.omitted_arrays.len(), 2);
             assert_eq!(
                 sei.retained_heap_bytes(),
                 buffer_bytes(&sei.messages)
                     + buffer_bytes(&sei.omitted_pu_payloads)
-                    + buffer_bytes(&sei.omitted_volumes)
+                    + buffer_bytes(&sei.omitted_arrays)
                     + sei.omitted_targets.as_ref().unwrap().heap_bytes()
             );
         }
@@ -1635,7 +1680,7 @@ fn ccv_numeric_updates_do_not_bypass_the_per_nal_payload_limit() {
     let mut raw = [149, 1, 0xc0].repeat(limit);
     raw.push(0x80);
     let messages = plain(Prefix, &raw).unwrap();
-    assert_eq!(messages.omitted_volumes.len(), limit - MAX_SEI_MESSAGES);
+    assert_eq!(messages.omitted_arrays.len(), limit - MAX_SEI_MESSAGES);
     raw.pop();
     raw.extend([149, 1, 0xc0, 0x80]);
     assert!(matches!(plain(Prefix,&raw),

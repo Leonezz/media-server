@@ -1,24 +1,35 @@
-//! H.274 §8.12.2. ATC is a decoding-order recommendation. It does not
-//! replace the transfer characteristics coded in, or inferred for, the VUI.
+//! H.274 §§8.12.2 and 8.27.2. ATC and SII share the same CLVS
+//! lifetime in decoding order. Their first-picture rules differ.
+//! Compare full payloads over intersecting targets, with one bound for
+//! both kinds and a compact per-layer snapshot for consumers.
 use super::{MAX_AU_TARGETS, Target};
 use crate::{VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcLayerId};
 use bytes::Bytes;
-use codec_h26x::VvcAlternativeTransfer;
+use codec_h26x::{VvcAlternativeTransfer, VvcShutterInterval};
 use std::{collections::HashMap, sync::Arc};
 use wire_codec::WireCodecError;
 
 const LAYERS: usize = VvcLayerId::MAX_ASSIGNED as usize + 1;
-type Values = [Option<VvcAlternativeTransfer>; LAYERS];
+type Values<T> = [Option<T>; LAYERS];
 
 /// Only the small whole-picture interpretation travels with an AU.
 /// Validation tables and any extension bytes stay in the assembler.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::access) struct Active {
-    values: Option<Arc<Values>>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::access) struct Active<T> {
+    values: Option<Arc<Values<T>>>,
     partial: u64,
 }
 
-impl Active {
+impl<T> Default for Active<T> {
+    fn default() -> Self {
+        Self {
+            values: None,
+            partial: 0,
+        }
+    }
+}
+
+impl Active<VvcAlternativeTransfer> {
     pub(in crate::access) fn colour_volume_status(
         &self,
         layer: VvcLayerId,
@@ -26,38 +37,75 @@ impl Active {
     ) -> crate::access::VvcColourVolumeStatus {
         base.with_transfer(self.get(layer), self.partial & super::bit(layer) != 0)
     }
+}
 
-    pub(in crate::access) fn get(&self, layer: VvcLayerId) -> Option<VvcAlternativeTransfer> {
+impl<T: Copy> Active<T> {
+    pub(in crate::access) fn get(&self, layer: VvcLayerId) -> Option<T> {
         self.values.as_ref()?[usize::from(layer.get())]
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
         self.values
             .as_ref()
-            .map_or(0, |_| size_of::<Values>() + 2 * size_of::<usize>())
+            .map_or(0, |_| size_of::<Values<T>>() + 2 * size_of::<usize>())
+    }
+    fn set(&mut self, layer: u8, whole: bool, value: T) {
+        let i = usize::from(layer);
+        if whole {
+            let values = self.values.get_or_insert_with(|| Arc::new([None; LAYERS]));
+            Arc::make_mut(values)[i] = Some(value);
+            self.partial &= !(1 << layer);
+        } else if self.values.as_ref().is_none_or(|v| v[i].is_none()) {
+            self.partial |= 1 << layer;
+        }
+    }
+
+    fn end(&mut self, layers: u64, seen: u64) {
+        self.partial &= !layers;
+        if self.partial == seen {
+            self.values = None;
+        } else if let Some(values) = self.values.as_mut() {
+            let values = Arc::make_mut(values);
+            for (i, value) in values.iter_mut().enumerate() {
+                if layers & (1 << i) != 0 {
+                    *value = None;
+                }
+            }
+        }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Transfer,
+    Shutter,
+}
+
+pub(super) enum Update {
+    Transfer(VvcAlternativeTransfer, Option<Bytes>),
+    Shutter(VvcShutterInterval, Bytes),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Identity {
-    value: VvcAlternativeTransfer,
-    extension: Option<usize>,
+enum Identity {
+    Transfer(VvcAlternativeTransfer),
+    Payload(usize),
 }
 
 #[derive(Clone, Default)]
 struct Table {
-    scopes: HashMap<u8, Target<Identity>>,
+    scopes: HashMap<(Kind, u8), Target<Identity>>,
     count: usize,
-    // Most declarations are a single code byte. Intern only actual
-    // extensions, once per distinct payload, independently of fan-out.
-    extensions: HashMap<Bytes, (usize, u64)>,
+    // An ATC with no extension fits in its parsed code. SII is never
+    // byte-aligned, so compare the final extension and alignment bits too.
+    payloads: HashMap<Bytes, (usize, u64)>,
     retained: usize,
     next: usize,
 }
 
 impl Table {
     fn intern(&mut self, raw: Bytes, layers: u64) -> VvcCodecResult<usize> {
-        if let Some((index, mask)) = self.extensions.get_mut(&raw) {
+        if let Some((index, mask)) = self.payloads.get_mut(&raw) {
             *mask |= layers;
             return Ok(*index);
         }
@@ -69,57 +117,66 @@ impl Table {
         let index = self.next;
         self.next = index
             .checked_add(1)
-            .ok_or_else(|| VvcCodecError::picture("ATC payload index overflow"))?;
+            .ok_or_else(|| VvcCodecError::picture("CLVS SEI payload index overflow"))?;
         self.retained = value;
-        self.extensions
+        self.payloads
             .insert(Bytes::copy_from_slice(&raw), (index, layers));
         Ok(index)
     }
 }
 
 #[derive(Clone, Default)]
-pub(super) struct History {
-    // Only a proven IRAP CLVSS rules out a later first declaration.
+struct Presence {
     blocked: u64,
     seen: u64,
+}
+
+impl Presence {
+    fn end<T: Copy>(&mut self, layers: u64, active: &mut Active<T>) {
+        self.blocked &= !layers;
+        if self.seen & layers != 0 {
+            self.seen &= !layers;
+            active.end(layers, self.seen);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct History {
+    atc: Presence,
+    sii: Presence,
     table: Option<Arc<Table>>,
-    pub(super) active: Active,
+    pub(super) active: Active<VvcAlternativeTransfer>,
+    pub(super) shutter: Active<VvcShutterInterval>,
 }
 
 impl History {
-    pub(super) fn finish(&mut self, first_irap: u64) {
-        self.blocked |= first_irap & !self.seen;
+    pub(super) fn finish(&mut self, first_irap: u64, first_picture: u64) {
+        self.atc.blocked |= first_irap & !self.atc.seen;
+        self.sii.blocked |= first_picture & !self.sii.seen;
     }
 
     pub(super) fn end(&mut self, layers: u64) {
-        self.blocked &= !layers;
-        let removed = self.seen & layers;
-        if removed == 0 {
+        let affected = (self.atc.seen | self.sii.seen) & layers;
+        self.atc.end(layers, &mut self.active);
+        self.sii.end(layers, &mut self.shutter);
+        if affected == 0 {
             return;
         }
-        self.seen &= !layers;
-        if self.seen == 0 {
-            self.active = Active::default();
+        if self.atc.seen | self.sii.seen == 0 {
             self.table = None;
             return;
         }
-        let table = Arc::make_mut(self.table.as_mut().expect("active transfer history"));
-        table.scopes.retain(|&layer, scope| {
+        let table = Arc::make_mut(self.table.as_mut().expect("active CLVS history"));
+        table.scopes.retain(|&(_, layer), scope| {
             if layers & (1 << layer) != 0 {
                 table.count -= scope.len();
-                if let Some(values) = self.active.values.as_mut() {
-                    Arc::make_mut(values)[usize::from(layer)] = None;
-                }
                 false
             } else {
                 true
             }
         });
-        self.active.partial &= !layers;
-        if self.active.partial == self.seen {
-            self.active.values = None;
-        }
-        table.extensions.retain(|raw, (_, mask)| {
+        table.payloads.retain(|raw, (_, mask)| {
             *mask &= !layers;
             if *mask == 0 {
                 table.retained -= raw.len();
@@ -130,61 +187,79 @@ impl History {
         });
     }
 
-    fn mismatch() -> VvcCodecError {
-        VvcCodecError::picture(
-            "different alternative transfer characteristics for the same CLVS target",
-        )
-    }
-
     pub(super) fn observe(
         &mut self,
         mut layers: u64,
         whole: u64,
         ids: &[u16],
-        value: VvcAlternativeTransfer,
-        extended: Option<Bytes>,
+        update: Update,
     ) -> VvcCodecResult<()> {
-        if layers & self.blocked != 0 {
-            return Err(VvcCodecError::picture(
-                "alternative transfer characteristics missing on initial IRAP",
-            ));
-        }
         if layers == 0 {
             return Ok(());
         }
-        // The common repeated, one-byte ATC does not copy the validation
-        // table, even if the declaration is narrowed to a subpicture.
-        if extended.is_none()
-            && layers & (self.seen & !self.active.partial) == layers
-            && let Some(table) = &self.table
-            && table.extensions.is_empty()
+        let (kind, presence, missing, conflict) = match update {
+            Update::Transfer(..) => (
+                Kind::Transfer,
+                &mut self.atc,
+                "alternative transfer characteristics missing on initial IRAP",
+                "different alternative transfer characteristics for the same CLVS target",
+            ),
+            Update::Shutter(..) => (
+                Kind::Shutter,
+                &mut self.sii,
+                "shutter interval missing on initial picture",
+                "different shutter intervals for the same CLVS target",
+            ),
+        };
+        if layers & presence.blocked != 0 {
+            return Err(VvcCodecError::picture(missing));
+        }
+        // An identical repetition cannot change a whole-picture scope.
+        // Avoid copying the validation table even for a narrower target.
+        if let Some(table) = &self.table
+            && layers & presence.seen != 0
         {
-            let active = self.active.values.as_ref().expect("whole transfer");
-            while layers != 0 {
-                let index = layers.trailing_zeros() as usize;
-                if active[index] != Some(value) {
-                    return Err(Self::mismatch());
+            let identity = match &update {
+                Update::Transfer(info, None) => Some(Identity::Transfer(*info)),
+                Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) => table
+                    .payloads
+                    .get(raw)
+                    .map(|&(index, _)| Identity::Payload(index)),
+            };
+            let mut seen = layers & presence.seen;
+            while seen != 0 {
+                let layer = seen.trailing_zeros() as u8;
+                seen &= seen - 1;
+                if let Some(Target::Whole(old)) = table.scopes.get(&(kind, layer)) {
+                    if Some(*old) != identity {
+                        return Err(VvcCodecError::picture(conflict));
+                    }
+                    layers &= !(1 << layer);
                 }
-                layers &= layers - 1;
             }
-            return Ok(());
+            if layers == 0 {
+                return Ok(());
+            }
         }
         let table = Arc::make_mut(self.table.get_or_insert_with(Default::default));
-        let extension = extended.map(|raw| table.intern(raw, layers)).transpose()?;
-        let identity = Identity { value, extension };
-        self.active.partial |= layers & !self.seen;
-        self.seen |= layers;
+        let identity = match &update {
+            Update::Transfer(info, None) => Identity::Transfer(*info),
+            Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) => {
+                Identity::Payload(table.intern(raw.clone(), layers)?)
+            }
+        };
+        presence.seen |= layers;
         while layers != 0 {
             let layer = layers.trailing_zeros() as u8;
             layers &= layers - 1;
-            let mask = 1u64 << layer;
+            let whole = whole & (1u64 << layer) != 0;
             let scope = table
                 .scopes
-                .entry(layer)
+                .entry((kind, layer))
                 .or_insert_with(|| Target::Parts(HashMap::new()));
             table.count -= scope.len();
-            if !scope.accepts(if mask & whole != 0 { &[] } else { ids }, identity) {
-                return Err(Self::mismatch());
+            if !scope.accepts(if whole { &[] } else { ids }, identity) {
+                return Err(VvcCodecError::picture(conflict));
             }
             table.count += scope.len();
             if table.count > MAX_AU_TARGETS {
@@ -194,13 +269,9 @@ impl History {
                 }
                 .into());
             }
-            if whole & self.active.partial & mask != 0 {
-                let values = self
-                    .active
-                    .values
-                    .get_or_insert_with(|| Arc::new([None; LAYERS]));
-                Arc::make_mut(values)[usize::from(layer)] = Some(value);
-                self.active.partial &= !mask;
+            match update {
+                Update::Transfer(value, _) => self.active.set(layer, whole, value),
+                Update::Shutter(value, _) => self.shutter.set(layer, whole, value),
             }
         }
         Ok(())
@@ -222,23 +293,33 @@ mod tests {
         let raw = Bytes::from_static(&[16, 0x80]);
         for layers in [3, 1, 2] {
             history
-                .observe(layers, layers, &[], PQ, Some(raw.clone()))
+                .observe(layers, layers, &[], Update::Transfer(PQ, Some(raw.clone())))
                 .unwrap();
         }
-        history.finish(7);
+        history.finish(7, 7);
         let first = history.clone();
         assert_eq!(first.table.as_ref().unwrap().retained, raw.len());
         history.end(1);
         assert!(history.active.get(VvcLayerId::BASE).is_none());
         assert_eq!(history.table.as_ref().unwrap().retained, raw.len());
-        history.observe(1, 1, &[], PQ, None).unwrap();
+        history
+            .observe(1, 1, &[], Update::Transfer(PQ, None))
+            .unwrap();
         history.end(2);
         assert_eq!(history.table.as_ref().unwrap().retained, 0);
-        assert!(history.observe(4, 4, &[], PQ, None).is_err());
+        assert!(
+            history
+                .observe(4, 4, &[], Update::Transfer(PQ, None))
+                .is_err()
+        );
         history.end(4);
-        history.observe(4, 4, &[], PQ, None).unwrap();
+        history
+            .observe(4, 4, &[], Update::Transfer(PQ, None))
+            .unwrap();
         let mut repeat = history.clone();
-        repeat.observe(5, 0, &[3], PQ, None).unwrap();
+        repeat
+            .observe(5, 0, &[3], Update::Transfer(PQ, None))
+            .unwrap();
         assert!(Arc::ptr_eq(
             repeat.table.as_ref().unwrap(),
             history.table.as_ref().unwrap()
@@ -253,14 +334,53 @@ mod tests {
     }
 
     #[test]
+    fn retained_payloads_and_scope_counts_are_shared_across_types() {
+        use codec_h26x::VvcShutterDuration;
+        let mut history = History::default();
+        let bytes = Bytes::from_static(&[0, 0, 3, 0xe8, 0x80, 0, 0, 0x32, 0x40]);
+        let shutter = VvcShutterInterval {
+            sii_time_scale: 1000,
+            duration: VvcShutterDuration::Fixed(100),
+        };
+        let update = || Update::Shutter(shutter, bytes.clone());
+        history.observe(3, 3, &[], update()).unwrap();
+        history
+            .observe(1, 1, &[], Update::Transfer(PQ, None))
+            .unwrap();
+        history.finish(3, 3);
+        let snapshot = history.clone();
+        history.observe(3, 0, &[5], update()).unwrap();
+        assert!(Arc::ptr_eq(
+            snapshot.table.as_ref().unwrap(),
+            history.table.as_ref().unwrap()
+        ));
+        let table = history.table.as_ref().unwrap();
+        assert_eq!((table.retained, table.count), (bytes.len(), 3));
+        history.end(1);
+        assert_eq!(history.table.as_ref().unwrap().retained, bytes.len());
+        assert!(history.shutter.get(VvcLayerId::BASE).is_none());
+        assert_eq!(snapshot.shutter.get(VvcLayerId::BASE), Some(shutter));
+        history.end(2);
+        assert!(history.table.is_none());
+    }
+
+    #[test]
     fn subpicture_ids_cannot_grow_across_aus_without_bound() {
         let mut history = History::default();
         // Many small, disjoint updates. Revisiting an existing ID is free.
         for base in (0..=u16::MAX).step_by(256) {
             let ids: Vec<_> = (base..=base + 255).collect();
-            history.observe(1, 0, &ids, PQ, None).unwrap();
+            history
+                .observe(1, 0, &ids, Update::Transfer(PQ, None))
+                .unwrap();
         }
-        history.observe(1, 0, &[0], PQ, None).unwrap();
-        assert!(history.observe(2, 2, &[], PQ, None).is_err());
+        history
+            .observe(1, 0, &[0], Update::Transfer(PQ, None))
+            .unwrap();
+        assert!(
+            history
+                .observe(2, 2, &[], Update::Transfer(PQ, None))
+                .is_err()
+        );
     }
 }

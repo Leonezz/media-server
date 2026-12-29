@@ -97,8 +97,8 @@ pub struct VvcSeiMessages {
     pu_payload_count: usize,
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
     omitted_picture_signals: Vec<(u32, repetition::PictureSignal)>,
-    // Do not widen every compact signal by the size of a CCV payload.
-    omitted_volumes: Vec<(u32, repetition::VvcDisplayUpdate<VvcContentColourVolume>)>,
+    // Keep fixed arrays out of the much smaller scalar update table.
+    omitted_arrays: Vec<(u32, repetition::ArraySignal)>,
     omitted_depth: Option<Box<depth::Omitted>>,
     omitted_regions: Option<Box<annotated_regions::Omitted>>,
     omitted_declarations: Vec<(SeiPayload, u32, VvcSeiDeclaration)>,
@@ -196,7 +196,7 @@ impl VvcSeiMessages {
         buffer_bytes(&self.messages)
             + buffer_bytes(&self.omitted_pu_payloads)
             + buffer_bytes(&self.omitted_picture_signals)
-            + buffer_bytes(&self.omitted_volumes)
+            + buffer_bytes(&self.omitted_arrays)
             + self.omitted_depth.as_ref().map_or(0, |d| d.heap_bytes())
             + self.omitted_regions.as_ref().map_or(0, |r| r.heap_bytes())
             + self.declaration_bytes()

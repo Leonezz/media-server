@@ -91,6 +91,21 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, false)
     }
+    /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
+    /// May be inherited. Use the target picture’s temporal ID for ticks().
+    pub fn shutter_interval(&self, layer: VvcLayerId) -> Option<codec_h26x::VvcShutterInterval> {
+        self.targets.exposure.get(layer)
+    }
+    /// Whole-picture SII declared in this entire AU. Returns the
+    /// NAL index and the logical RBSP payload byte offset, never a prior AU's.
+    pub fn shutter_interval_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.shutter.update(layer, false)
+    }
+    /// Local SII carrier in this entire AU and logical RBSP payload
+    /// offset. Includes partial scope, which cannot replace a whole-picture source.
+    pub fn shutter_interval_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.shutter.source(layer, false)
+    }
     /// Whole-picture ATC recommendation in decoding order (H.274 §8.12.2).
     /// May be inherited. Does not modify the signalled VUI transfer code.
     pub fn alternative_transfer(
@@ -308,6 +323,21 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// including cancellation and partial coverage.
     pub fn alpha_channel_update(&self) -> Option<(usize, u32)> {
         self.targets.alpha.source(self.layer_id(), false)
+    }
+    /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
+    /// May be inherited. Use the target picture’s temporal ID for ticks().
+    pub fn shutter_interval(&self) -> Option<codec_h26x::VvcShutterInterval> {
+        self.targets.exposure.get(self.layer_id())
+    }
+    /// Whole-picture SII declared in this entire AU. Returns the
+    /// NAL index and the logical RBSP payload byte offset, never a prior AU's.
+    pub fn shutter_interval_update(&self) -> Option<(usize, u32)> {
+        self.targets.shutter.update(self.layer_id(), false)
+    }
+    /// Local SII carrier in this entire AU and logical RBSP payload
+    /// offset. Includes partial scope, which cannot replace a whole-picture source.
+    pub fn shutter_interval_source(&self) -> Option<(usize, u32)> {
+        self.targets.shutter.source(self.layer_id(), false)
     }
     /// Whole-picture ATC recommendation in decoding order (H.274 §8.12.2).
     /// May be inherited. Does not modify the signalled VUI transfer code.

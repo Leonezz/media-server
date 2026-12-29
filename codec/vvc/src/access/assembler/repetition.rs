@@ -311,6 +311,7 @@ impl CvsNesting {
         let mut au = AuSei::new(layers, single, same_timing, map);
         au.nesting = current;
         au.first_irap = first_irap;
+        au.first_picture = starts;
         // Nested signalling can target a whole CVS. Only an actual PU
         // in this AU has a picture subject to an output decision.
         au.targets = PictureTargets::new(present);
@@ -503,6 +504,7 @@ impl DrapTargets {
 pub(in crate::access) struct AuSei<'a> {
     nesting: CvsNesting,
     first_irap: u64,
+    first_picture: u64,
     targets: PictureTargets,
     regions: regions::RegionBounds,
     depth: depth::Updates,
@@ -575,6 +577,7 @@ impl<'a> AuSei<'a> {
             same_timing,
             nesting: CvsNesting::default(),
             first_irap: 0,
+            first_picture: 0,
             targets: PictureTargets::default(),
             regions: regions::RegionBounds::default(),
             depth: depth::Updates::default(),
@@ -648,7 +651,10 @@ impl<'a> AuSei<'a> {
                 .expect("picture has VCL");
             (tag, error)
         })?;
-        self.nesting.transfer.finish(self.first_irap);
+        self.nesting
+            .transfer
+            .finish(self.first_irap, self.first_picture);
+        self.targets.exposure = self.nesting.transfer.shutter.clone();
         self.targets.preferred = self.nesting.transfer.active.clone();
         Ok(CheckedSei {
             nesting: self.nesting,
@@ -721,10 +727,12 @@ impl<'a> AuSei<'a> {
                     field(whole, info);
                 }
             }
-            // The normal ATC payload is exactly u(8). With extensions
-            // we need these bytes for CLVS agreement even when alone.
+            // Even a single SII or extended ATC needs a byte identity
+            // across AUs. Preserve the normal one-byte ATC fast path.
             let alternative = messages.alternative_transfer_at(header, offset);
+            let shutter = messages.shutter_interval_at(header, offset);
             let extended = alternative.is_some() && header.size > 1;
+            let needs_identity = extended || shutter.is_some();
             if let Some(first) = self.pending.take() {
                 let first_rbsp = rbsp(first.nal);
                 self.content.add(
@@ -737,7 +745,7 @@ impl<'a> AuSei<'a> {
                 if std::ptr::eq(first.nal, nal) {
                     bytes = Some(first_rbsp);
                 }
-            } else if self.content.targets.is_empty() && !extended {
+            } else if self.content.targets.is_empty() && !needs_identity {
                 self.pending = Some(Pending {
                     nal,
                     header,
@@ -769,10 +777,23 @@ impl<'a> AuSei<'a> {
                     layers & self.targets.transfer.layers,
                     whole,
                     ids,
-                    info,
-                    raw,
+                    transfer::Update::Transfer(info, raw),
                 )?;
                 self.targets.transfer.insert(layers, whole, source, header);
+            }
+            if let Some(info) = shutter {
+                let present = layers & self.targets.shutter.layers;
+                if let Some(pictures) = &self.timing.pictures {
+                    pictures.shutter(present, info)?;
+                }
+                let raw = payload(bytes.as_ref().expect("shutter payload"), header, offset)?;
+                self.nesting.transfer.observe(
+                    present,
+                    whole,
+                    ids,
+                    transfer::Update::Shutter(info, raw),
+                )?;
+                self.targets.shutter.insert(layers, whole, source, header);
             }
             if let Some(pictures) = &self.timing.pictures
                 && let Some(grain) = messages.film_grain_at(header, offset)

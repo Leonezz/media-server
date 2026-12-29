@@ -3,8 +3,9 @@
 use super::{MaskInput, SdiBinding, Source, bit};
 use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
 use codec_h26x::{
-    SeiPayload, VvcAlphaSignal, VvcAnnotatedRegionsRef, VvcDisplayOrientation, VvcDisplayUpdate,
-    VvcFilmGrainSignal, VvcSampleAspectRatio, VvcSeiMessages,
+    SeiPayload, VvcAlphaSignal, VvcAlternativeTransfer, VvcAnnotatedRegionsRef,
+    VvcDisplayOrientation, VvcDisplayUpdate, VvcFilmGrainSignal, VvcSampleAspectRatio,
+    VvcSeiMessages, VvcShutterInterval,
 };
 
 /// A missing update differs from a present one of uncertain scope.
@@ -29,7 +30,9 @@ pub(crate) struct OutputSignals<'a> {
 pub(in crate::access) struct PictureTargets {
     pub(in crate::access) volume: Targets<VvcDisplayUpdate<codec_h26x::VvcContentColourVolume>>,
     pub(in crate::access) transfer: Targets,
-    pub(in crate::access) preferred: super::transfer::Active,
+    pub(in crate::access) preferred: super::transfer::Active<VvcAlternativeTransfer>,
+    pub(in crate::access) shutter: Targets,
+    pub(in crate::access) exposure: super::transfer::Active<VvcShutterInterval>,
     pub(in crate::access) alpha: Targets<VvcAlphaSignal>,
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) orientation: Targets<VvcDisplayUpdate<VvcDisplayOrientation>>,
@@ -50,6 +53,8 @@ impl PictureTargets {
             volume: Targets::new(present),
             transfer: Targets::new(present),
             preferred: super::transfer::Active::default(),
+            shutter: Targets::new(present),
+            exposure: super::transfer::Active::default(),
             alpha: Targets::new(present),
             grain: Targets::new(present),
             orientation: Targets::new(present),
@@ -63,6 +68,8 @@ impl PictureTargets {
         self.volume.retained_heap_bytes()
             + self.transfer.retained_heap_bytes()
             + self.preferred.heap_bytes()
+            + self.shutter.retained_heap_bytes()
+            + self.exposure.heap_bytes()
             + self.alpha.retained_heap_bytes()
             + self.grain.retained_heap_bytes()
             + self.orientation.retained_heap_bytes()

@@ -245,6 +245,33 @@ impl<'a> BpPictures<'a> {
         }
     }
 
+    // H.266 D.12.10 refers to the bound SPS, independently of
+    // VPS limits, the extraction target's Htid and observed VCL IDs.
+    pub(in crate::access::assembler::repetition) fn shutter(
+        &self,
+        layers: u64,
+        info: codec_h26x::VvcShutterInterval,
+    ) -> VvcCodecResult<()> {
+        let codec_h26x::VvcShutterDuration::SubLayers(table) = info.duration else {
+            return Ok(());
+        };
+        let mismatch = |layer, highest: u8| {
+            layers & bit(layer) != 0 && table.as_slice().len() != usize::from(highest) + 1
+        };
+        if match &self.source {
+            Source::Single(pic) => mismatch(
+                pic.header.nuh_layer_id,
+                pic.config.sequence().prefix.sps_max_sublayers_minus1,
+            ),
+            Source::Physical(pus) => pus.iter().any(|p| mismatch(p.layer, p.max_tid)),
+        } {
+            return Err(VvcCodecError::picture(
+                "shutter interval sublayers differ from the active SPS",
+            ));
+        }
+        Ok(())
+    }
+
     // H.274 §§7.3 and 8.17.2. Only the active SPS of an addressed
     // picture can establish a prohibition, not a pending SPS or the carrier.
     pub(in crate::access::assembler::repetition) fn constant_sar(&self, layers: u64) -> bool {

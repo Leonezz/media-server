@@ -86,6 +86,24 @@ impl<S: Copy> VvcDisplayUpdate<S> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArraySignal {
+    Volume(VvcDisplayUpdate<super::VvcContentColourVolume>),
+    Shutter(super::VvcShutterInterval),
+}
+
+impl ArraySignal {
+    fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
+        match data {
+            SeiData::Codec(VvcSeiPayload::ContentColourVolume(value)) => {
+                Some(Self::Volume(VvcDisplayUpdate::decoded(*value)))
+            }
+            SeiData::Codec(VvcSeiPayload::ShutterInterval(value)) => Some(Self::Shutter(*value)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PictureSignal {
     Transfer(VvcAlternativeTransfer),
     Field(VvcFrameFieldInfo),
@@ -223,21 +241,42 @@ impl VvcSeiMessages {
         ) {
             return None;
         }
+        match self.array_signal_at(offset)? {
+            ArraySignal::Volume(update) => Some(update),
+            _ => None,
+        }
+    }
+
+    /// A complete H.274 §8.27 prefix message at a logical RBSP offset.
+    /// The active SPS of each addressed picture supplies the sublayer bound.
+    pub fn shutter_interval_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<super::VvcShutterInterval> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::ShutterInterval)
+        ) {
+            return None;
+        }
+        match self.array_signal_at(offset)? {
+            ArraySignal::Shutter(sii) => Some(sii),
+            _ => None,
+        }
+    }
+
+    fn array_signal_at(&self, offset: u32) -> Option<ArraySignal> {
         self.signal_at(
             offset,
             |list| {
                 let i = list
-                    .omitted_volumes
+                    .omitted_arrays
                     .binary_search_by_key(&offset, |entry| entry.0)
                     .ok()?;
-                Some(list.omitted_volumes[i].1)
+                Some(list.omitted_arrays[i].1)
             },
-            |data| match data {
-                SeiData::Codec(VvcSeiPayload::ContentColourVolume(value)) => {
-                    Some(VvcDisplayUpdate::decoded(*value))
-                }
-                _ => None,
-            },
+            ArraySignal::from_data,
         )
     }
 
@@ -468,9 +507,8 @@ impl VvcSeiMessages {
     fn keep_picture_signal(&mut self, offset: u32, data: &SeiData<VvcSeiPayload>) {
         if let Some(info) = PictureSignal::from_data(data) {
             self.omitted_picture_signals.push((offset, info));
-        } else if let SeiData::Codec(VvcSeiPayload::ContentColourVolume(value)) = data {
-            self.omitted_volumes
-                .push((offset, VvcDisplayUpdate::decoded(*value)));
+        } else if let Some(info) = ArraySignal::from_data(data) {
+            self.omitted_arrays.push((offset, info));
         }
     }
 
@@ -571,8 +609,7 @@ impl VvcSeiMessages {
                 }
                 self.omitted_picture_signals
                     .extend_from_slice(&inner.omitted_picture_signals);
-                self.omitted_volumes
-                    .extend_from_slice(&inner.omitted_volumes);
+                self.omitted_arrays.extend_from_slice(&inner.omitted_arrays);
             } else {
                 self.keep_picture_signal(offset, data);
             }

@@ -9,6 +9,7 @@ mod display;
 mod drap;
 mod frame_field;
 mod picture_timing;
+mod shutter;
 mod subpicture;
 mod transfer;
 
