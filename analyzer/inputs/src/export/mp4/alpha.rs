@@ -93,15 +93,16 @@ impl<'a> Linked<'a> {
         let &(_, first) = pairs.first().ok_or_else(missing)?;
         let &(_, last) = pairs.last().ok_or_else(missing)?;
         self.auxiliary.check(first, last)?;
-        if let Some((id, kind)) = check_av2_range(session, self.track, first, last)? {
-            return Err(super::group_error(id, kind));
-        }
+        check_av2_range(session, self.track, first, last)?;
         let mut state = Av2PairValidator::default();
         let mut bytes = 0_usize;
         let mut configs = 0;
         let mut previous = None;
         for &(c, a) in pairs {
             checkpoint()?;
+            if let Some((id, kind)) = self.binding.visual_issue(c) {
+                return Err(super::group_error(id, kind));
+            }
             let (declaration, desc) = av2_entry(session, a)?;
             if previous.replace(declaration) != Some(declaration) {
                 configs += 1;

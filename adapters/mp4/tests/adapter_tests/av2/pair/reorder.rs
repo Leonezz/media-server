@@ -6,7 +6,7 @@ use super::*;
 use mp4_adapter::{
     mux::{VideoClipTiming, VideoPresentation},
     timeline::{VideoEdit, index_track_samples},
-    track::{Av2PairTimeline, Av2PlaneTime, validate_av2_sample_clock},
+    track::{Av2PairTimeline, Av2PlaneMatch, Av2PlaneTime, validate_av2_sample_clock},
 };
 use mp4_formats::boxes::CttsEntries;
 
@@ -410,6 +410,67 @@ fn only_a_declared_bitstream_end_can_pair_the_implicit_tail() {
 }
 
 #[test]
+fn reordered_visual_properties_are_checked_on_release_and_written_in_decode_order() {
+    use super::super::visual::group;
+    use mp4_adapter::inventory::VisualGroupDefaults;
+
+    let source = Source::svt();
+    let ratio = group(FourCC::PASR);
+    let crop = group(FourCC::CASG);
+    let mut validator = Av2PairValidator::default();
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    let submit = |index: usize, valid| {
+        let mut pair = source.pair(index);
+        // The second colour sample is released *after* the third one.
+        match index {
+            1 => {
+                pair.colour.visual_groups = Some(ratio.clone());
+                pair.alpha.visual_groups = Some(crop.clone());
+            }
+            2 => {
+                pair.colour.visual_groups = Some(crop.clone());
+                pair.alpha.visual_groups = Some(if valid { ratio.clone() } else { crop.clone() });
+            }
+            _ => {}
+        }
+        pair
+    };
+    for (i, valid) in [(0, true), (1, true), (2, false), (2, true)] {
+        let check = validator.validate(submit(i, valid));
+        let written = mux.write_av2_pair(submit(i, valid));
+        for result in [check, written] {
+            if valid {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("pasr") && error.contains("DTS 40"),
+                    "{error}"
+                );
+            }
+        }
+    }
+    validator.finish_with_presentation(None).unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 3);
+    let movie = init(out.get_ref()).1;
+    assert_eq!(movie.tracks.len(), 2);
+    for (i, track) in movie.tracks.iter().enumerate() {
+        let table = &track.mdia.minf.stbl;
+        assert_eq!(table.sgpd.len(), 2);
+        let mut groups = VisualGroupDefaults::new(table).samples(table);
+        assert!(groups.next_sample().is_none());
+        let mut expected = [ratio.clone(), crop.clone()];
+        if i == 1 {
+            expected.reverse();
+        }
+        for g in expected {
+            assert_eq!(groups.next_sample().unwrap(), g);
+        }
+    }
+}
+
+#[test]
 fn a_delayed_mismatch_rolls_back_both_reference_banks_and_output_queues() {
     let f = Source::svt();
     let mut preview = Av2PairValidator::default();
@@ -532,14 +593,22 @@ fn time(id: u64, pts: u64) -> Av2PlaneTime<u64> {
         pts_ns: pts,
         dimensions: (128, 96),
         aspect: (1, 1),
+        visual_groups: None,
     }
 }
 
 #[test]
 fn source_pairing_is_exact_and_does_not_assume_the_writer_timescale() {
     let mut timeline = Av2PairTimeline::default();
-    let start = time(0, 0);
-    assert_eq!(timeline.push(start, start, [0], [0]).unwrap(), [(0, 0)]);
+    let matched = |colour, alpha| Av2PlaneMatch {
+        colour,
+        alpha,
+        visual_issue: None,
+    };
+    assert_eq!(
+        timeline.push(time(0, 0), time(0, 0), [0], [0]).unwrap(),
+        [matched(0, 0)]
+    );
     assert!(
         timeline
             .push(time(1, 2), time(1, 1), [], [1])
@@ -555,7 +624,7 @@ fn source_pairing_is_exact_and_does_not_assume_the_writer_timescale() {
     assert!(timeline.finish().is_err());
     assert_eq!(
         timeline.push(time(2, 1), time(2, 2), [2, 1], [2]).unwrap(),
-        [(2, 1), (1, 2)]
+        [matched(2, 1), matched(1, 2)]
     );
     timeline.finish().unwrap();
 

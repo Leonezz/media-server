@@ -2,14 +2,20 @@
 //! timestamp. A later instruction can release its implicit picture, while
 //! a show-existing instruction uses the timestamp of the SEF itself.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use codec_av2::assembly::Av2OutputOrder;
 use media_core::sample::SampleClock;
-use mp4_formats::boxes::{TrackHeaderBox, TrackHeaderFlags};
+use mp4_formats::{
+    boxes::{TrackHeaderBox, TrackHeaderFlags},
+    fourcc::FourCC,
+};
 
 use super::{matching_composition_time, matching_decode_clocks};
-use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
+use crate::{
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+    inventory::SampleVisualGroups,
+};
 
 /// ISO/IEC 14496-12 §8.3.2. The complete display transform shared by a
 /// paired colour and alpha track, independent of track IDs and edits.
@@ -47,14 +53,110 @@ impl Av2PairLayout {
 
 /// The single display instruction in a checked colour or auxiliary TU.
 /// `id` uniquely identifies its sample in the track, including for SEF.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Av2PlaneTime<T> {
     pub id: T,
     pub clock: SampleClock,
     pub dts_ns: u64,
     pub pts_ns: u64,
     pub dimensions: (u32, u32),
+    /// Sample-entry ratio, or square pixels if the entry omits pasp.
     pub aspect: (u32, u32),
+    /// Resolved on the source sample, including a fragment-local default.
+    pub visual_groups: Option<Arc<SampleVisualGroups>>,
+}
+
+/// A pair released at the same composition time. A group-specific conflict
+/// retains the two source IDs for inspection, but precludes composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Av2PlaneMatch<T> {
+    pub colour: T,
+    pub alpha: T,
+    pub visual_issue: Option<(T, FourCC)>,
+}
+
+impl<T: Copy> Av2PlaneTime<T> {
+    fn aspect_ratio(&self) -> (u32, u32) {
+        self.visual_groups
+            .as_ref()
+            .and_then(|g| g.pixel_aspect_ratio)
+            .map_or(self.aspect, |p| (p.entry.h_spacing, p.entry.v_spacing))
+    }
+
+    // ISO/IEC 14496-12 §12.1.4. Signed offsets are relative to picture
+    // centre. Keep all four fractions exact, including half-pixel positions.
+    fn aperture(&self) -> [(i64, i64); 4] {
+        let Some(crop) = self.visual_groups.as_ref().and_then(|g| g.clean_aperture) else {
+            return [
+                (self.dimensions.0.into(), 1),
+                (self.dimensions.1.into(), 1),
+                (0, 1),
+                (0, 1),
+            ];
+        };
+        let c = crop.entry;
+        [
+            (c.clean_aperture_width_n, c.clean_aperture_width_d),
+            (c.clean_aperture_height_n, c.clean_aperture_height_d),
+            (c.horiz_off_n, c.horiz_off_d),
+            (c.vert_off_n, c.vert_off_d),
+        ]
+        .map(|(n, d)| (n.into(), d.into()))
+    }
+
+    fn match_mask(&self, alpha: &Self) -> Mp4AdapterResult<Av2PlaneMatch<T>> {
+        if !matching_composition_time(self.clock, alpha.clock)
+            || self.pts_ns != alpha.pts_ns
+            || self.dimensions != alpha.dimensions
+        {
+            return Err(unavailable());
+        }
+        let planes = [self, alpha];
+        let (x, y) = self.aspect_ratio();
+        let (u, v) = alpha.aspect_ratio();
+        let visual_issue = if let Some(issue) = planes.iter().find_map(|p| {
+            p.visual_groups
+                .as_ref()?
+                .unsupported
+                .map(|kind| (p.id, kind))
+        }) {
+            Some(issue)
+        } else if u64::from(x) * u64::from(v) != u64::from(y) * u64::from(u) {
+            // Fixed incompatible descriptions still invalidate the track
+            // binding. A timed property only affects its own display.
+            let plane = planes
+                .into_iter()
+                .find(|p| {
+                    p.visual_groups
+                        .as_ref()
+                        .is_some_and(|g| g.pixel_aspect_ratio.is_some())
+                })
+                .ok_or_else(unavailable)?;
+            Some((plane.id, FourCC::PASR))
+        } else if self
+            .aperture()
+            .into_iter()
+            .zip(alpha.aperture())
+            .any(|((n, d), (a, b))| n * b != a * d)
+        {
+            let plane = planes
+                .into_iter()
+                .find(|p| {
+                    p.visual_groups
+                        .as_ref()
+                        .is_some_and(|g| g.clean_aperture.is_some())
+                })
+                .ok_or_else(unavailable)?;
+            Some((plane.id, FourCC::CASG))
+        } else {
+            None
+        };
+        Ok(Av2PlaneMatch {
+            colour: self.id,
+            alpha: alpha.id,
+            visual_issue,
+        })
+    }
 }
 
 /// A pair of tracks with a common decode cadence, but potentially distinct
@@ -182,11 +284,11 @@ impl<T: Copy + Eq> Av2PairTimeline<T> {
         alpha: Av2PlaneTime<T>,
         colour_display: impl IntoIterator<Item = T>,
         alpha_display: impl IntoIterator<Item = T>,
-    ) -> Mp4AdapterResult<Vec<(T, T)>> {
+    ) -> Mp4AdapterResult<Vec<Av2PlaneMatch<T>>> {
         let mut staged = self.clone();
         let mut pairs = Vec::new();
-        staged.advance(colour, alpha, colour_display, alpha_display, |c, a| {
-            pairs.push((c.id, a.id));
+        staged.advance(colour, alpha, colour_display, alpha_display, |_, pair| {
+            pairs.push(pair);
             Ok(())
         })?;
         *self = staged;
@@ -202,7 +304,7 @@ impl<T: Copy + Eq> Av2PairTimeline<T> {
         alpha: Av2PlaneTime<T>,
         colour_display: impl IntoIterator<Item = T>,
         alpha_display: impl IntoIterator<Item = T>,
-        mut matched: impl FnMut(Av2PlaneTime<T>, Av2PlaneTime<T>) -> Mp4AdapterResult<()>,
+        mut matched: impl FnMut(&Av2PlaneTime<T>, Av2PlaneMatch<T>) -> Mp4AdapterResult<()>,
     ) -> Mp4AdapterResult<()> {
         if !matching_decode_clocks(colour.clock, alpha.clock) || colour.dts_ns != alpha.dts_ns {
             return Err(unavailable());
@@ -212,17 +314,8 @@ impl<T: Copy + Eq> Av2PairTimeline<T> {
         // Each sample creates exactly one obligation. Once the matching
         // prefix is removed, the unmatched FIFO is bounded by the other
         // layer's pending reference slots.
-        while let (Some(&c), Some(&a)) = (self.colour.released.front(), self.alpha.released.front())
-        {
-            if !matching_composition_time(c.clock, a.clock)
-                || c.pts_ns != a.pts_ns
-                || c.dimensions != a.dimensions
-                || u64::from(c.aspect.0) * u64::from(a.aspect.1)
-                    != u64::from(a.aspect.0) * u64::from(c.aspect.1)
-            {
-                return Err(unavailable());
-            }
-            matched(c, a)?;
+        while let (Some(c), Some(a)) = (self.colour.released.front(), self.alpha.released.front()) {
+            matched(c, c.match_mask(a)?)?;
             self.colour.released.pop_front();
             self.alpha.released.pop_front();
         }

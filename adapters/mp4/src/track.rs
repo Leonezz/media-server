@@ -38,7 +38,7 @@ use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 mod manifest;
 pub use crate::av2::{
     Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, Av2EmbeddedLayer, Av2PairLayout, Av2PairTimeline,
-    Av2PlaneTime, validate_av2_paired_plane, validate_av2_sample_clock,
+    Av2PlaneMatch, Av2PlaneTime, validate_av2_paired_plane, validate_av2_sample_clock,
 };
 pub use manifest::ManifestCodecs;
 

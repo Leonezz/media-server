@@ -51,16 +51,20 @@ fn runs(kind: FourCC, parameter: Option<u32>, values: &[(u32, u32)]) -> SampleGr
     SampleGroupMapping::Runs(group)
 }
 
+pub(super) fn group(kind: FourCC) -> Arc<mp4_adapter::inventory::SampleVisualGroups> {
+    let mut stbl = table(Au02);
+    stbl.sgpd = vec![description(kind, 1)];
+    VisualGroupDefaults::new(&stbl)
+        .samples(&stbl)
+        .next_sample()
+        .unwrap()
+}
+
 #[test]
 fn flat_copy_validates_visual_properties_before_committing_samples_and_slots() {
     use mp4_adapter::mux::{Av2FileRemuxEntry, Av2FileValidator};
 
-    let mut table = table(Au02);
-    table.sgpd = vec![description(PASR, 1)];
-    let ratio = VisualGroupDefaults::new(&table)
-        .samples(&table)
-        .next_sample()
-        .unwrap();
+    let ratio = group(PASR);
     let source = |fixed| {
         Av2FileRemuxEntry::decode_exact(remux::source(Au02, fixed), if fixed { 4 } else { 7 })
             .unwrap()

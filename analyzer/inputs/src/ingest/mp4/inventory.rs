@@ -180,14 +180,18 @@ impl MovieInventory for AnalysisSession {
 
     fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId> {
         let track = self.frame(colour)?.track_id;
-        let mask = self.mp4_av2_alpha(track)?.auxiliary_sample(colour)?;
+        let link = self.mp4_av2_alpha(track)?;
+        if link.visual_issue(colour).is_some() {
+            return None;
+        }
+        let mask = link.auxiliary_sample(colour)?;
         let auxiliary = self.frame(mask)?.track_id;
         // Keep the physical pair for inspection and range-specific export
         // diagnostics even when its visual mapping prevents composition.
         let supported = |track, id| {
             self.mp4_video_projection(id)
                 .is_none_or(super::Mp4VideoProjection::has_visible_interval)
-                && self.mp4_required_visual_group(track, id, id).is_none()
+                && self.mp4_visual_group_conflict(track).is_none()
         };
         (supported(track, colour) && supported(auxiliary, mask)).then_some(mask)
     }

@@ -836,8 +836,7 @@ pub(super) fn plan(
                 linked.as_ref(),
                 check_av2_range(session, track.id, first, last)?,
             ) {
-                (Some(_), Some((id, kind))) => return Err(group_error(id, kind)),
-                (Some(_), None) => Av2Layout::Pair,
+                (Some(_), _) => Av2Layout::Pair,
                 (None, Some(_)) => Av2Layout::Grouped,
                 (None, None) => Av2Layout::Single,
             };

@@ -4,7 +4,7 @@
 mod embedded;
 mod pair;
 pub use embedded::{Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, Av2EmbeddedLayer};
-pub use pair::{Av2PairLayout, Av2PairTimeline, Av2PlaneTime};
+pub use pair::{Av2PairLayout, Av2PairTimeline, Av2PlaneMatch, Av2PlaneTime};
 
 use bytes::Bytes;
 use codec_av2::{

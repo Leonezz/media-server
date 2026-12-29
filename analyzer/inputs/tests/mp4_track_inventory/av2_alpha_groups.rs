@@ -86,6 +86,116 @@ fn visual_properties_follow_each_member_of_a_pair_and_its_sample_number() {
 }
 
 #[test]
+fn grouped_overlay_preserves_equivalent_fractions_on_the_displayed_mask_after_clipping() {
+    use mp4_formats::boxes::{CleanApertureBox, PixelAspectRatioBox, SampleGroupDescriptionEntry};
+
+    // The second colour sample displays at CTS 11, the last alpha sample.
+    // Extend only the trailing moov, leaving all offsets and media untouched.
+    let original = include_bytes!("../av2-alpha-overlay.mp4");
+    let (media, tail) = original.split_at(1678);
+    assert_eq!(&tail[4..8], b"moov");
+    let make = |offset: i32| {
+        let mut movie = MovieBox::decode_exact(Bytes::copy_from_slice(&tail[8..])).unwrap();
+        for (index, track) in movie.tracks.iter_mut().enumerate() {
+            let table = &mut track.mdia.minf.stbl;
+            let mut ratio = description(FourCC::PASR, 0);
+            let mut aperture = description(FourCC::CASG, 0);
+            let scale = (index + 1) as i32;
+            ratio.entries[0] = SampleGroupDescriptionEntry::try_from(PixelAspectRatioBox {
+                h_spacing: 4 * scale as u32,
+                v_spacing: 3 * scale as u32,
+            })
+            .unwrap();
+            aperture.entries[0] = SampleGroupDescriptionEntry::try_from(CleanApertureBox {
+                clean_aperture_width_n: 120 * scale,
+                clean_aperture_width_d: scale,
+                clean_aperture_height_n: 90 * scale,
+                clean_aperture_height_d: scale,
+                horiz_off_n: if index == 0 { -1 } else { offset },
+                horiz_off_d: 2 * scale,
+                vert_off_n: 0,
+                vert_off_d: scale,
+            })
+            .unwrap();
+            table.sgpd.extend([ratio, aperture]);
+            for kind in [FourCC::PASR, FourCC::CASG] {
+                let map: &[(u32, u32)] = if index == 0 {
+                    &[(1, 0), (1, 1), (10, 0)]
+                } else {
+                    &[(11, 0), (1, 1)]
+                };
+                table.sbgp.push(runs(kind, map));
+            }
+        }
+        let moov = encode_box(FourCC::MOOV, &movie).unwrap();
+        Bytes::from([media, &moov].concat())
+    };
+    let check = |bytes, aligned| {
+        let s = Inputs::from_bytes("overlay-groups.mp4", bytes, None).unwrap();
+        let planes = |track| {
+            s.frames
+                .iter()
+                .filter(|f| {
+                    f.track_id == TrackId(track)
+                        && matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                })
+                .map(|f| f.id)
+                .collect::<Vec<_>>()
+        };
+        let (colour, masks) = (planes(0), planes(1));
+        assert_eq!((colour.len(), masks.len()), (12, 12));
+        let binding = s.mp4_av2_alpha(TrackId(0)).unwrap();
+        assert_eq!(binding.auxiliary_sample(colour[1]), Some(masks[11]));
+        for (i, &id) in colour.iter().enumerate() {
+            let mask = binding.auxiliary_sample(id).unwrap();
+            assert_eq!(
+                s.mp4_av2_preview_alpha(id),
+                (i != 1 || aligned).then_some(mask)
+            );
+            assert_eq!(
+                record_preview_compatible(&s, s.frame(id).unwrap()),
+                i != 1 || aligned
+            );
+        }
+        for (id, scale) in [(colour[1], 1), (masks[11], 2)] {
+            let groups = s.mp4_visual_groups(id).unwrap();
+            assert_eq!(
+                groups.pixel_aspect_ratio.unwrap().entry.h_spacing,
+                4 * scale
+            );
+            assert_eq!(
+                groups.clean_aperture.unwrap().entry.horiz_off_d,
+                2 * scale as i32
+            );
+        }
+        let range = ExportRange {
+            start_frame: colour[0].0 as usize,
+            end_frame: colour[11].0 as usize,
+            snap_to_gop_idr: false,
+        };
+        if !aligned {
+            let err = s.export_plan(range).unwrap_err().to_string();
+            assert!(
+                err.contains("casg") && err.contains(&format!("#{}", colour[1].0)),
+                "{err}"
+            );
+            assert!(
+                s.export_plan(ExportRange {
+                    end_frame: range.start_frame,
+                    ..range
+                })
+                .is_ok()
+            );
+        }
+        (s, range)
+    };
+    check(make(-1), false);
+    let (session, range) = check(make(-2), true);
+    let copy = analyzer_inputs::export_sample_bytes(&session, range).unwrap();
+    check(copy, true);
+}
+
+#[test]
 fn an_auxiliary_pasp_conflicts_even_outside_the_active_pasr_run() {
     use mp4_formats::boxes::PixelAspectRatioBox;
 

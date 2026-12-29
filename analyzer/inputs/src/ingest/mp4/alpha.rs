@@ -11,7 +11,10 @@ use codec_av2::{
 };
 use mp4_adapter::inventory::Mp4TrackInventory;
 use mp4_adapter::track::{Av2EmbeddedAlphaPair, Av2PairLayout, Av2PairTimeline, Av2PlaneTime};
-use mp4_formats::boxes::{Av2AlphaIssue, Av2AlphaRole, moov::TrackInventory};
+use mp4_formats::{
+    boxes::{Av2AlphaIssue, Av2AlphaRole, moov::TrackInventory},
+    fourcc::FourCC,
+};
 
 use super::{
     Mp4DescriptionStatus, Mp4VideoEdit, Mp4VideoProjection, description::Local, inventory::issue,
@@ -114,6 +117,9 @@ pub struct Mp4Av2Alpha {
     samples: Arc<[(FrameId, FrameId)]>,
     // Allocate only for a reordering or samples discarded on open entry.
     presented: Option<Arc<[Option<FrameId>]>>,
+    // Only mismatches need storage. The key is the colour picture's ID;
+    // a reordered mask may have been decoded at a different instant.
+    visual_issues: Arc<HashMap<FrameId, (FrameId, FourCC)>>,
     // Half-open ranges of colour samples that cannot end a complete clip.
     // The right endpoint is the first subsequent complete pair prefix.
     pending_ranges: Arc<[(FrameId, FrameId)]>,
@@ -137,6 +143,10 @@ impl Mp4Av2Alpha {
         self.presented
             .as_ref()
             .map_or(Some(self.samples[i].1), |ids| ids[i])
+    }
+
+    pub(crate) fn visual_issue(&self, colour: FrameId) -> Option<(FrameId, FourCC)> {
+        self.visual_issues.get(&colour).copied()
     }
 
     pub(crate) fn coded_auxiliary(&self, colour: FrameId) -> Option<FrameId> {
@@ -330,6 +340,7 @@ pub(super) fn index(
                 layout,
                 samples: Arc::default(),
                 presented: None,
+                visual_issues: Arc::default(),
                 pending_ranges: Arc::default(),
             },
         );
@@ -445,6 +456,11 @@ fn plane(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Optio
             pts_ns: record.pts_ns,
             dimensions: dimensions?,
             aspect: desc.pasp.map_or((1, 1), |p| (p.h_spacing, p.v_spacing)),
+            visual_groups: configs
+                .mp4
+                .visual_groups
+                .get(&(frame.track_id, id))
+                .cloned(),
         },
         reconstructible,
         visible,
@@ -509,6 +525,7 @@ pub(super) fn pair_samples(
         let mut colour_outputs = Vec::new();
         let mut alpha_outputs = Vec::new();
         let mut presented = None;
+        let mut visual_issues = HashMap::new();
         let in_decode_order = || alpha.iter().copied().map(Some).collect::<Vec<_>>();
         let mut pending_ranges = Vec::new();
         let mut pending_start = None;
@@ -543,7 +560,11 @@ pub(super) fn pair_samples(
             ) else {
                 continue 'track;
             };
-            for (video, mask) in outputs {
+            for pair in outputs {
+                let (video, mask) = (pair.colour, pair.alpha);
+                if let Some(issue) = pair.visual_issue {
+                    visual_issues.insert(video, issue);
+                }
                 let (v, m) = (&mp4.frames[&video], &mp4.frames[&mask]);
                 if v.init != m.init || !mp4.same_presentation(video, mask) {
                     continue 'track;
@@ -587,6 +608,7 @@ pub(super) fn pair_samples(
         let binding = draft.container_configs.mp4.av2_alpha.get_mut(&id).unwrap();
         binding.samples = pairs.into();
         binding.presented = presented.map(Into::into);
+        binding.visual_issues = Arc::new(visual_issues);
         binding.pending_ranges = pending_ranges.into();
         // This is a paired local file capability. A one-track transport
         // cannot deliver the same picture.

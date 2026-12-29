@@ -847,7 +847,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             // The common terminal delta depends on both presentation orders.
             intrinsic_duration_ticks: None,
             sample_description_index: prepared.colour.slot,
-            visual: Default::default(),
+            visual: prepared.colour.visual.indices(),
         };
         track.samples.push(StdSampleRecord {
             file_offset: self.bytes_written + u64::from(size),
@@ -855,6 +855,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             pts_ticks: alpha_pts_ticks,
             is_sync: pair.alpha.is_sync,
             sample_description_index: prepared.alpha.slot,
+            visual: prepared.alpha.visual.indices(),
             ..colour
         });
         self.video_samples.push(colour);
@@ -1432,13 +1433,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     let colour_id = next_track_id;
                     next_track_id += 1;
                     alpha.tkhd.track_id = next_track_id;
+                    let (colour_groups, mask_groups) = track.validator.into_visual();
                     (
-                        Default::default(),
+                        colour_groups,
                         Some(alpha.track(
                             &track.samples,
                             track.entries,
                             Some(colour_id),
-                            Default::default(),
+                            mask_groups,
                         )),
                     )
                 }

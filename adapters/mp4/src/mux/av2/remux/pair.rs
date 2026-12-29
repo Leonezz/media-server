@@ -20,7 +20,12 @@ use super::{Av2RemuxEntry, projection};
 use crate::{
     av2::{self, Av2PairTimeline, Av2PlaneTime},
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    mux::{MuxVideoConfig, RemuxSample, VideoPresentation, av2::Av2FileClock, timing},
+    mux::{
+        MuxVideoConfig, RemuxSample, VideoPresentation,
+        av2::Av2FileClock,
+        timing,
+        visual::{PreparedVisual, VisualTables},
+    },
 };
 
 /// An auxiliary declaration can only be used through a paired remux.
@@ -63,6 +68,7 @@ pub struct Av2PairValidator {
 
 #[derive(Default)]
 struct Track {
+    visual: VisualTables,
     slots: BTreeMap<NonZeroU32, (NonZeroU32, Av2RemuxEntry)>,
     active: Option<(NonZeroU32, Av2TemporalAssembler)>,
     output: Output,
@@ -178,7 +184,7 @@ impl Clock {
         })
     }
 
-    fn present(&mut self, sample: Av2PlaneTime<u64>) -> Mp4AdapterResult<()> {
+    fn present(&mut self, sample: &Av2PlaneTime<u64>) -> Mp4AdapterResult<()> {
         let point = CompositionPoint {
             source: sample.clock.pts(),
             output: timing::video_composition_tick(self.origin_ns, sample.pts_ns),
@@ -257,6 +263,7 @@ impl PreparedPair {
 }
 
 pub(in crate::mux) struct PreparedTrack {
+    pub(in crate::mux) visual: PreparedVisual,
     pub(in crate::mux) slot: NonZeroU32,
     pub(in crate::mux) description: Option<MuxVideoConfig>,
     source: Av2RemuxEntry,
@@ -293,11 +300,9 @@ impl Track {
         colour: Option<&MediaFrame>,
         ticks: (u64, i64),
     ) -> Mp4AdapterResult<PreparedTrack> {
-        if sample.visual_groups.is_some() {
-            return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 colour and alpha visual sample groups require alignment".into(),
-            ));
-        }
+        let visual = self
+            .visual
+            .prepare(source.source.entry(), sample.visual_groups.as_deref())?;
         let index = source.description_index;
         let slot = match self.slots.get(&index) {
             Some((slot, known)) if known == source => *slot,
@@ -370,10 +375,12 @@ impl Track {
             pts_ns: sample.pts_ns,
             dimensions,
             aspect: aspect(source)?,
+            visual_groups: sample.visual_groups.clone(),
         };
         let mut output = self.output.clone();
         let released = output.observe(&unit, time.id, changed)?;
         Ok(PreparedTrack {
+            visual,
             slot,
             description,
             source: source.clone(),
@@ -386,6 +393,7 @@ impl Track {
     }
 
     fn commit(&mut self, track: PreparedTrack) {
+        self.visual.commit(track.visual);
         let index = track.source.description_index;
         self.slots
             .entry(index)
@@ -412,6 +420,10 @@ fn aspect(entry: &Av2RemuxEntry) -> Mp4AdapterResult<(u32, u32)> {
 }
 
 impl Av2PairValidator {
+    pub(in crate::mux) fn into_visual(self) -> (VisualTables, VisualTables) {
+        (self.colour.visual, self.alpha.visual)
+    }
+
     /// Consume a validated pair only if both sides succeed. On error the
     /// previous clocks, selected slots and reference pictures are unchanged.
     pub fn validate(&mut self, pair: Av2PairSample<'_>) -> Mp4AdapterResult<()> {
@@ -465,11 +477,18 @@ impl Av2PairValidator {
         }
         let mut timeline = self.timeline.clone();
         timeline.advance(
-            colour.time,
-            alpha.time,
+            colour.time.clone(),
+            alpha.time.clone(),
             colour.released.iter().copied(),
             alpha.released.iter().copied(),
-            |c, _| clock.present(c),
+            |c, pair| {
+                if let Some((dts, kind)) = pair.visual_issue {
+                    return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                        "AV2 colour and alpha disagree on {kind} at source DTS {dts}"
+                    )));
+                }
+                clock.present(c)
+            },
         )?;
         if pair.end_of_bitstream {
             timeline.finish()?;
