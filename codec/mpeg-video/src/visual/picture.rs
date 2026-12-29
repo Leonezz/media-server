@@ -5,6 +5,7 @@ mod bidirectional;
 mod macroblock;
 mod motion;
 mod packet;
+mod page;
 
 use super::{
     CodedPlane, CodingType, Layer, Plane, StartCode,
@@ -32,6 +33,7 @@ use macroblock::Mode;
 pub use macroblock::{Dquant, Macroblock, MacroblockType};
 pub use motion::{FieldReferences, ForwardMotion, MotionVector};
 pub use packet::{HeaderExtension, PacketHeader, VideoPacket};
+pub use page::{PictureContext, inspect};
 
 const MAX_DIMENSION: u16 = (1 << DIMENSION_BITS) - 1;
 pub(super) const SAMPLE_BITS: u8 = 8;
@@ -200,6 +202,22 @@ enum ReferenceFlags {
 }
 
 impl FutureReference {
+    fn from_flags(
+        layer: Combined,
+        header: &Plane,
+        flags: impl IntoIterator<Item = bool>,
+    ) -> VideoResult<Self> {
+        if header.coded.is_none() {
+            return Err(invalid("vop_coded", 0u8));
+        }
+        let flags = match header.vop_coding_type {
+            CodingType::Intra => ReferenceFlags::Intra,
+            CodingType::Predictive => ReferenceFlags::Predictive(flags.into_iter().collect()),
+            kind => return Err(invalid("reference_vop_coding_type", u8::from(kind))),
+        };
+        Ok(Self { layer, flags })
+    }
+
     fn skipped(&self, index: u32) -> VideoResult<bool> {
         match &self.flags {
             ReferenceFlags::Intra => Ok(false),
@@ -222,25 +240,15 @@ impl fmt::Debug for FutureReference {
 impl TryFrom<&Picture> for FutureReference {
     type Error = VideoError;
     fn try_from(picture: &Picture) -> VideoResult<Self> {
-        if picture.header.coded.is_none() {
-            return Err(invalid("vop_coded", 0u8));
-        }
-        let flags = match picture.header.vop_coding_type {
-            CodingType::Intra => ReferenceFlags::Intra,
-            CodingType::Predictive => ReferenceFlags::Predictive(
-                picture
-                    .packets
-                    .iter()
-                    .flat_map(VideoPacket::macroblocks)
-                    .map(|mb| mb.kind() == MacroblockType::Skipped)
-                    .collect(),
-            ),
-            kind => return Err(invalid("reference_vop_coding_type", u8::from(kind))),
-        };
-        Ok(Self {
-            layer: picture.layer,
-            flags,
-        })
+        Self::from_flags(
+            picture.layer,
+            &picture.header,
+            picture
+                .packets
+                .iter()
+                .flat_map(VideoPacket::macroblocks)
+                .map(|mb| mb.kind() == MacroblockType::Skipped),
+        )
     }
 }
 
@@ -262,9 +270,12 @@ impl WireInspectWith<&FutureReference> for Picture {
     }
 }
 
-/// A syntax inspection retains all packets. A pixel decoder consumes each
-/// macroblock immediately and commits only a complete, exact VOP.
+/// Complete syntax, bounded inspection pages and reconstruction all
+/// consume the same macroblock stream. Only a full Picture retains it.
 pub(super) trait Texture {
+    fn window(&mut self) -> Option<&mut packet::Window> {
+        None
+    }
     fn begin(&mut self, _prefix: plane::Prefix, _coded: &CodedPlane) -> VideoResult<()> {
         Ok(())
     }

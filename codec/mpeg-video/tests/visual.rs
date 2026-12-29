@@ -11,6 +11,8 @@ mod inter;
 #[cfg(feature = "decode")]
 #[path = "visual/intra.rs"]
 mod intra;
+#[path = "visual/page.rs"]
+mod page;
 #[path = "visual/pictures.rs"]
 mod pictures;
 #[path = "visual/predictive.rs"]

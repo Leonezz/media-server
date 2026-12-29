@@ -18,8 +18,7 @@ pub enum VideoError {
     #[context]
     #[error("MPEG video block reconstruction")]
     Block,
-    #[cfg(feature = "decode")]
-    #[error("MPEG video decode cancelled")]
+    #[error("MPEG video operation cancelled")]
     Cancelled,
     #[cfg(feature = "decode")]
     #[error("MPEG-2 picture coverage expected macroblock {expected}, found {actual}")]
@@ -61,7 +60,6 @@ impl Diagnostic for VideoError {
             Self::Wire(err) | Self::Unit(err) | Self::Macroblock(err) | Self::Block(err) => {
                 return err.diagnostic();
             }
-            #[cfg(feature = "decode")]
             Self::Cancelled => reason!("mpeg_video.cancelled"),
             #[cfg(feature = "decode")]
             Self::Coverage { expected, actual } => reason!(

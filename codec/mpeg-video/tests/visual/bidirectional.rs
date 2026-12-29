@@ -51,7 +51,7 @@ fn a_coded_intra_reference_implies_no_skips_and_an_uncoded_reference_is_rejected
     assert!(FutureReference::try_from(&picture(&uncoded, ctx).0).is_err());
 }
 
-fn reference(ctx: Combined, interlaced: bool, skips: &[bool]) -> FutureReference {
+pub(super) fn reference(ctx: Combined, interlaced: bool, skips: &[bool]) -> FutureReference {
     let mut bits = predictive::prefix(1, interlaced);
     for &skip in skips {
         if skip {

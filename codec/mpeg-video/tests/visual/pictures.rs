@@ -181,7 +181,7 @@ fn interlaced_texture_keeps_sparse_indices_and_original_patterns() {
     );
 }
 
-fn resynchronised(hec: bool) -> Vec<u8> {
+pub(super) fn resynchronised(hec: bool) -> Vec<u8> {
     let mut bits = prefix(1, 14);
     // First MB has no DC. One stuffing MB ends on a byte boundary.
     bits.extend([
