@@ -15,7 +15,7 @@ use yams_diagnostics::Diagnostic;
 use super::{DecodeCoverage, Request};
 use crate::{
     ProbeError,
-    catalog::{Availability, decode_status},
+    catalog::{Availability, action_decode_status},
     selection::Clock,
 };
 
@@ -330,7 +330,7 @@ pub(super) fn check(
             out.next_record.get_or_insert(f.id);
             continue;
         }
-        let support = decode_status(s, f);
+        let support = action_decode_status(s, f);
         let (outcome, action) = if support != Availability::Available {
             (Outcome::Unavailable(support, None), None)
         } else if f.kind == FrameKind::Audio {

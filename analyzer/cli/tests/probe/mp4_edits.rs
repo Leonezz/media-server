@@ -501,6 +501,76 @@ fn mp4_edit_keeps_a_visible_delayed_output_even_when_its_trigger_is_excluded() {
 }
 
 #[test]
+#[cfg(feature = "deep-analysis")]
+fn mp4_doctor_checks_the_record_even_when_it_releases_a_different_last_display() {
+    use analyzer_inputs::demo::edited_pair::pair_with_aspect_mismatch;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("paired.mp4");
+    let path = file.to_str().unwrap();
+    for delayed in [false, true] {
+        std::fs::write(&file, pair_with_aspect_mismatch(delayed)).unwrap();
+        // Record 7 directly reconstructs picture 4, then releases record 5.
+        // Exactly one of the two samples has an incompatible opacity plane.
+        let doctor = report(&["doctor", path, "--decode", "--record", "7"]);
+        let coverage = &doctor["coverage"]["decode"];
+        assert_eq!(coverage["selected"], 1);
+        assert_eq!(coverage["failed"], 0, "{coverage}");
+        assert_eq!(coverage["checked"], u8::from(delayed));
+        assert_eq!(coverage["unavailable"], u8::from(!delayed));
+        if !delayed {
+            assert_eq!(
+                coverage["exceptions"][0]["reason"],
+                "unsupported_configuration"
+            );
+        }
+        for (flag, id, available, alpha) in [
+            ("--record", "7", !delayed, 170),
+            ("--picture", "4", delayed, 85),
+        ] {
+            let args = ["video", "pixel", path, flag, id, "--xy", "0,0"];
+            if available {
+                assert_eq!(report(&args)["data"]["samples"]["alpha"]["value"], alpha);
+            } else {
+                assert!(probe(&args, 4).is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "deep-analysis")]
+fn mp4_an_excluded_record_only_releases_the_visible_pair_by_explicit_display() {
+    use analyzer_inputs::demo::edited_pair::edited_pair;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("edit.mp4");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, edited_pair([(40, 7200); 2], 10_800)).unwrap();
+    let query = report(&["query", "displays", path]);
+    let colour = query["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["track"] == 0)
+        .unwrap();
+    assert_eq!(colour["record"], 7);
+    assert_eq!(colour["origin_record"], 5);
+    assert_eq!(colour["pts_us"], 0);
+    let pixel = report(&[
+        "video",
+        "pixel",
+        path,
+        "--display",
+        &colour["display"].to_string(),
+        "--xy",
+        "0,0",
+    ]);
+    assert_eq!(pixel["data"]["samples"]["alpha"]["value"], 170);
+    assert!(probe(&["video", "pixel", path, "--record", "7", "--xy", "0,0"], 4).is_empty());
+}
+
+#[test]
 fn mp4_edit_rebases_the_audible_head_and_visible_interval_together() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("audio.mp4");

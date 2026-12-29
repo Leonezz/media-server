@@ -764,6 +764,9 @@ pub fn build_av2_mp4_with_aac_edits(movie_scale: u32, delta: u32, entries: &[(u6
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod edited_pair;
+
 /// A single reordered picture changes both visual properties, then the
 /// next sample releases that picture without inheriting its group mapping.
 #[cfg(any(test, feature = "test-support"))]

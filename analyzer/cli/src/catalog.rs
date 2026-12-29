@@ -71,6 +71,8 @@ pub enum Availability {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Decode,
+    #[cfg(feature = "deep-analysis")]
+    CheckActions,
     DeepSyntax,
 }
 
@@ -124,6 +126,10 @@ fn media_status(
             Operation::Decode => !record.map_or(capabilities.preview_compatible, |frame| {
                 analyzer_inputs::record_preview_compatible(s, frame)
             }),
+            #[cfg(feature = "deep-analysis")]
+            Operation::CheckActions => {
+                !record.is_some_and(|frame| analyzer_inputs::record_actions_compatible(s, frame))
+            }
             Operation::DeepSyntax => !capabilities.syntax_inspectable,
         })
     {
@@ -140,7 +146,7 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
         return Availability::NotApplicable;
     }
     let frame = match s.presentation().continuation_of(frame) {
-        Some(_) if operation == Operation::Decode => return Availability::NotApplicable,
+        Some(_) if operation != Operation::DeepSyntax => return Availability::NotApplicable,
         Some(owner) => match s.frame(owner) {
             Some(first) => first,
             None => return Availability::MissingPrerequisite,
@@ -179,6 +185,11 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
         return Availability::UnsupportedConfiguration;
     }
     status
+}
+
+#[cfg(feature = "deep-analysis")]
+pub(super) fn action_decode_status(s: &AnalysisSession, frame: &MediaFrame) -> Availability {
+    record_status(s, frame, Operation::CheckActions)
 }
 
 pub fn decode_status(s: &AnalysisSession, frame: &MediaFrame) -> Availability {

@@ -31,8 +31,7 @@ mod av2_mp4;
 #[path = "../../inputs/tests/mpegts/vvc_fixture.rs"]
 mod vvc_fixture;
 
-#[path = "../../inputs/tests/mp4_track_inventory/edited_pair.rs"]
-mod pair;
+use analyzer_inputs::demo::edited_pair as pair;
 
 const VVENC: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
 const IVF: &[u8] = include_bytes!("../../inputs/tests/svt-av2.ivf");
@@ -1511,6 +1510,10 @@ fn av2_an_excluded_instruction_can_release_a_visible_colour_and_opacity_pair() {
     let trigger = graph.action(event.trigger).unwrap().record;
     let owner = edited.display_clock_record(event.id).unwrap();
     assert_ne!(owner, trigger);
+    assert_eq!(
+        VideoSelection::for_record(&edited, trigger),
+        VideoSelection::Default
+    );
     assert!(edited.mp4_av2_preview_alpha(trigger).is_none());
     assert!(edited.mp4_av2_preview_alpha(owner).is_some());
     assert!(!record_preview_compatible(

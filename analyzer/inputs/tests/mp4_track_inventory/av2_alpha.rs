@@ -899,7 +899,7 @@ fn matching_clocks_cannot_override_a_monotonic_sequence() {
     );
 }
 
-#[path = "edited_pair.rs"]
+#[path = "../../src/demo/edited_pair.rs"]
 mod pair;
 use pair::edited_pair;
 pub(super) use pair::pair_with_aspect_mismatch;

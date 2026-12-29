@@ -17,6 +17,28 @@ pub fn record_preview_compatible(
     session: &crate::AnalysisSession,
     frame: &crate::MediaFrame,
 ) -> bool {
+    record_compatible(session, frame, RecordCheck::Preview)
+}
+
+/// Check the decode actions stored in this record. A delayed last display
+/// belongs to its producer and must not decide whether these actions run.
+pub fn record_actions_compatible(
+    session: &crate::AnalysisSession,
+    frame: &crate::MediaFrame,
+) -> bool {
+    record_compatible(session, frame, RecordCheck::Actions)
+}
+
+enum RecordCheck {
+    Preview,
+    Actions,
+}
+
+fn record_compatible(
+    session: &crate::AnalysisSession,
+    frame: &crate::MediaFrame,
+    check: RecordCheck,
+) -> bool {
     use crate::{DecoderParameters, MovieInventory, index::BuiltinSession};
     if frame.codec == crate::codecs::VVC || frame.codec == crate::codecs::AV2 {
         return matches!(
@@ -27,7 +49,12 @@ pub fn record_preview_compatible(
             && session.track_capabilities(frame.track_id).is_none_or(|c| {
                 c.indexed
                     && c.preview_compatible
-                    && (c.demux_supported || session.mp4_av2_default_alpha(frame.id).is_some())
+                    && (c.demux_supported
+                        || match check {
+                            RecordCheck::Preview => session.mp4_av2_default_alpha(frame.id),
+                            RecordCheck::Actions => session.mp4_av2_preview_alpha(frame.id),
+                        }
+                        .is_some())
             })
             && (if frame.codec == crate::codecs::VVC {
                 session
@@ -39,6 +66,7 @@ pub fn record_preview_compatible(
             })
             && crate::ingest::elementary::assemblies(session).is_some_and(|index| {
                 if frame.codec == crate::codecs::AV2
+                    && matches!(check, RecordCheck::Preview)
                     && let Some(supported) = embedded_preview(session, index, frame.id)
                 {
                     return supported;

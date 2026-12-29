@@ -37,7 +37,7 @@ pub mod model;
 mod resolve;
 pub use index::analyzers;
 pub use index::references::DecoderParameters;
-pub use index::video::record_preview_compatible;
+pub use index::video::{record_actions_compatible, record_preview_compatible};
 pub use ingest::ivf::IvfSession;
 pub use ingest::matroska::{MatroskaSample, MatroskaSession};
 pub use ingest::mp4::{Movie, MovieInventory, Mp4VideoEdit, Mp4VideoProjection};

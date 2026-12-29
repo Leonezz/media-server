@@ -53,7 +53,9 @@ impl VideoSelection {
     /// when a record-only decoder could pick a different picture.
     pub fn for_record(session: &AnalysisSession, record: FrameId) -> Self {
         let graph = session.presentation();
-        if graph.has_display(record) == Some(false) {
+        // An explicitly selected display may cross an edit boundary. A
+        // record preview must still pass the decoder's record eligibility.
+        if graph.clock_excluded(record) || graph.has_display(record) == Some(false) {
             return Self::Default;
         }
         let mut displays = graph.displays_for_record(record);

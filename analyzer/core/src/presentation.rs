@@ -351,6 +351,14 @@ impl PresentationIndex {
         self.records.get(record.0 as usize)?.has_display
     }
 
+    /// The container excludes this record's clock from presentation. The
+    /// record can still release a visible picture with a different clock.
+    pub fn clock_excluded(&self, record: FrameId) -> bool {
+        self.records
+            .get(record.0 as usize)
+            .is_some_and(|r| r.excluded_clock)
+    }
+
     /// Only record-oriented media may use the source clock directly.
     /// Once coded pictures or show instructions are indexed, an occurrence
     /// needs its own display clock. A pending producer does not supply one.
