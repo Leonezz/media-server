@@ -3535,9 +3535,86 @@ fn resampled_ciip_and_gpm_use_distinct_windows_at_the_same_poc() {
 }
 
 #[test]
-fn weighted_dual_ilrp_still_rejects_a_temporal_candidate_and_can_restart() {
-    let good = without_suffix_sei(&gpm::native_dual_ciip_upper());
-    let bad = without_suffix_sei(&gpm::temporal_dual_ciip_upper());
+fn weighted_native_ilrps_select_colpic_before_assigning_prediction_slots() {
+    // VTM 24.0, OLS 2. Selecting layer 2 changes the CIIP vectors
+    // and replaces the subsequent affine candidate with SbCol.
+    for (middle, hash) in [
+        (
+            false,
+            "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
+        ),
+        (
+            true,
+            "d4ff3a91d666e89f04265e2c5d89885231607dc061288799ad1f9a60ad04e35d",
+        ),
+    ] {
+        let aus = without_suffix_sei(&gpm::temporal_dual_ciip_upper(middle));
+        let upper = aus[0].pictures().nth(2).unwrap();
+        let slot = usize::from(middle);
+        assert_eq!(
+            upper.slices()[0].collocated_reference(upper.picture_header()),
+            Some((slot, slot))
+        );
+        let mut order = VvcLayeredOutputOrder::default();
+        let first = order.observe_au(&aus[0], &[41, 98, 7]).unwrap();
+        let next = order.observe_au(&aus[1], &[27, 15, 28]).unwrap();
+        let refs = &first[2].batch.references[0];
+        assert_eq!(
+            refs.collocated,
+            Some(VvcReferenceSource::Picture {
+                id: [41, 98][slot],
+                poc: 0
+            })
+        );
+        let mut wrong = first.clone();
+        wrong[2].batch.references[0].collocated = Some(refs.lists[slot][1 - slot].source);
+        let mut support = LayeredDecodeSupport::default();
+        assert!(matches!(
+            failure(support.advance(&aus[0], &wrong), Some(2)),
+            DecodeError::MissingReference
+        ));
+        assert!(matches!(
+            failure(support.advance(&aus[1], &next), None),
+            DecodeError::MissingReference
+        ));
+        support.advance(&aus[0], &first).unwrap();
+        support.advance(&aus[1], &next).unwrap();
+        check_resampled_outputs(&aus, [CHAIN_LOWER[1], hash], |i, _, top| {
+            if i != 0 {
+                return;
+            }
+            let vector = direct_vector(0);
+            let pair = [
+                Some(Translation {
+                    ref_idx: 1,
+                    ..vector(if middle { -16 } else { 16 }, 0).unwrap()
+                }),
+                vector(if middle { 16 } else { 0 }, 0),
+            ];
+            for x in [12, 20, 24] {
+                let cu = top.at(x, 0).unwrap();
+                assert_eq!(cu.hpel_if_idx.is_none(), x == 24);
+                assert_eq!(cu.motion, InterMotion::Translational(pair));
+            }
+            // §8.5.5.3 (719). SbCol uses slot 0 of each list, both layer 0.
+            let subblock = if middle { [vector(16, 0); 2] } else { pair };
+            for y in (0..32).step_by(4) {
+                for x in (32..64).step_by(4) {
+                    assert_eq!(top.subblock_at(x, y), Some(subblock));
+                }
+            }
+            assert_eq!(
+                top.at(0, 40).unwrap().motion,
+                InterMotion::Translational(if middle { pair } else { [vector(0, 0); 2] })
+            );
+        });
+    }
+}
+
+#[test]
+fn weighted_dual_ilrp_rejects_temporal_prediction_with_a_scaled_slot_and_can_restart() {
+    let good = without_suffix_sei(&gpm::temporal_dual_ciip_upper(true));
+    let bad = without_suffix_sei(&gpm::mixed_temporal_dual_ciip_upper());
     let upper = bad[0].pictures().nth(2).unwrap();
     assert_eq!(
         upper.slices()[0].collocated_reference(upper.picture_header()),

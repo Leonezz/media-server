@@ -850,6 +850,12 @@ fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
             false,
             "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
         ),
+        // The intra base at L0[0] supplies no temporal candidate.
+        (
+            gpm::temporal_dual_ciip_upper(false),
+            false,
+            "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
+        ),
         (
             gpm::scaled_dual_ciip_upper(),
             false,
@@ -900,6 +906,39 @@ fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
 }
 
 #[test]
+fn weighted_colpic_changes_ciip_and_selects_both_base_slots_for_sbcol() {
+    replay_weighted_upper(
+        &gpm::temporal_dual_ciip_upper(true),
+        "d4ff3a91d666e89f04265e2c5d89885231607dc061288799ad1f9a60ad04e35d",
+        |i, [base, middle], units| {
+            if i != 2 {
+                return;
+            }
+            let vector = |record, slot, dx_16| {
+                Some(SpatialTranslation {
+                    source: ReferenceSource::Coded(record),
+                    poc: 0,
+                    slot,
+                    dx_16,
+                    dy_16: 0,
+                })
+            };
+            let pair = [vector(middle, 1, -16), vector(base, 0, 16)];
+            for (x, y) in [(12, 0), (24, 0), (0, 40)] {
+                assert_eq!(
+                    units.at(x, y).unwrap().motion,
+                    SpatialMotion::Translational(pair)
+                );
+            }
+            assert_eq!(
+                units.subblock_at(32, 0).unwrap().vectors,
+                [vector(base, 0, 16); 2]
+            );
+        },
+    );
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -912,7 +951,7 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
     let mixed = without_hashes(&gpm::mixed_dual_ciip_upper(false));
-    let temporal = without_hashes(&gpm::temporal_dual_ciip_upper());
+    let temporal = without_hashes(&gpm::mixed_temporal_dual_ciip_upper());
     for (bad, failed, reason) in [
         (mixed.as_slice(), 2, Some("mixed or subpicture RPR")),
         (

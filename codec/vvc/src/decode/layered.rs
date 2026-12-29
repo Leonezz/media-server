@@ -273,7 +273,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     }
     let temporal = pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true);
     let multiple = selected.len() > 1;
-    let pair = selected.len() == 2 && !temporal;
+    let pair = selected.len() == 2;
     // §§7.4.8 and 8.3.3. Both lists can select different pictures at
     // the same POC. The walker and the sampler keep each original slot.
     let config = pu.config();
@@ -287,6 +287,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         && !config.picture().pps_ref_wraparound_enabled_flag
         && !seq.sps_ibc_enabled_flag
         && !seq.sps_smvd_enabled_flag;
+    // §§8.3.6 and 8.5.6.6. Native prediction selects ColPic by
+    // its signalled slot below. The weight tables remain indexed by
+    // each CU's final slots, including after temporal derivation.
     let native = direct
         && decode.sampling.unshifted()
         && (!config.picture().pps_weighted_bipred_flag || pair);
@@ -295,6 +298,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     // a shifted unit-ratio slot alongside a scaled one.
     let resampled = direct
         && pair
+        && !temporal
         && matches!(
             decode.sampling,
             super::Sampling::PerSample(super::RowSyntax::Walker)

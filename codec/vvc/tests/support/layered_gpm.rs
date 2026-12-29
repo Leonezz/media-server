@@ -101,7 +101,15 @@ pub fn scaled_dual_ciip_upper() -> Vec<u8> {
 }
 
 pub fn mixed_dual_ciip_upper(disable_prof: bool) -> Vec<u8> {
-    let mut data = native_dual_ciip_upper();
+    mixed_window(native_dual_ciip_upper(), disable_prof)
+}
+
+pub fn mixed_temporal_dual_ciip_upper() -> Vec<u8> {
+    // L1[1] is still a native ColPic. Only the base is resampled.
+    mixed_window(temporal_dual_ciip_upper(true), true)
+}
+
+fn mixed_window(mut data: Vec<u8>, disable_prof: bool) -> Vec<u8> {
     if disable_prof {
         data[583] |= 0x40; // ph_prof_disabled_flag at POC 0
     }
@@ -123,14 +131,22 @@ pub fn scaled_dual_gpm_upper() -> Vec<u8> {
     data
 }
 
-pub fn temporal_dual_ciip_upper() -> Vec<u8> {
-    // Enable TMVP. ColPic is the middle layer at L1[1]. Keep all
-    // weight entries and CABAC bins. VTM 24.0 changes the CIIP motion.
+pub fn temporal_dual_ciip_upper(middle_colpic: bool) -> Vec<u8> {
+    // VTM 24.0. Signal layer 2 at L1[1] or layer 0 at L0[0] as ColPic.
+    // Preserve all four weight entries and the complete CABAC data.
     let mut temporal = native_dual_ciip_upper();
     temporal[582] = 0x6a;
-    temporal[587..613].copy_from_slice(&[
-        0x26, 0xfd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x51, 0x98, 0x0a, 0x54, 0x07, 0xcf, 0x20, 0x7d,
-        0x81, 0x95, 0x01, 0xc8, 0xa5, 0x40, 0x6e, 0x60, 0x23, 0xc7, 0xf8,
-    ]);
+    let header = if middle_colpic {
+        [
+            0x26, 0xfd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x51, 0x98, 0x0a, 0x54, 0x07, 0xcf, 0x20,
+            0x7d, 0x81, 0x95, 0x01, 0xc8, 0xa5, 0x40, 0x6e, 0x60, 0x23, 0xc7, 0xf8,
+        ]
+    } else {
+        [
+            0xdb, 0xf6, 0x12, 0x40, 0x66, 0x60, 0x5d, 0x46, 0x60, 0x29, 0x50, 0x1f, 0x3c, 0x81,
+            0xf6, 0x06, 0x54, 0x07, 0x22, 0x95, 0x01, 0xb9, 0x80, 0x8f, 0x1f, 0xe0,
+        ]
+    };
+    temporal[587..613].copy_from_slice(&header);
     temporal
 }
