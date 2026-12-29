@@ -3,7 +3,7 @@
 #[cfg(feature = "decode")]
 mod image;
 #[cfg(feature = "decode")]
-pub(crate) use image::{Address, Grid, Image, Samples};
+pub(crate) use image::{Address, Grid, Image, MacroblockMut, Samples};
 
 use crate::{VideoError, VideoResult, dc::Component, error::invalid};
 
@@ -67,13 +67,13 @@ pub(crate) enum Sampling {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Layout {
-    pub width: usize,
-    pub height: usize,
-    pub stride: usize,
-    pub lines: usize,
-    pub mb_width: usize,
-    pub mb_height: usize,
+struct Layout {
+    width: usize,
+    height: usize,
+    stride: usize,
+    lines: usize,
+    mb_width: usize,
+    mb_height: usize,
 }
 
 impl Layout {
@@ -88,9 +88,10 @@ impl Layout {
         }
     }
 
-    // All sizes originate from at most 14-bit dimensions, rounded
-    // to complete macroblocks. Even three 16384² grids fit in u32.
-    pub fn samples(self) -> usize {
+    // u16 dimensions first satisfy the visible pixel budget. Rounding
+    // up adds at most 15 columns and 31 lines, so even the sum of three
+    // full-size planes fits in u32.
+    fn samples(self) -> usize {
         self.stride * self.lines
     }
 }
@@ -178,6 +179,19 @@ mod tests {
                 assert!(cb == cr);
             }
         }
+    }
+
+    #[test]
+    fn the_last_field_pair_counts_towards_the_padded_sample_limit() {
+        let plan = |align| FrameLayout::try_new((8240, 2704), align, Sampling::Yuv444);
+        assert!(plan(RowAlignment::Macroblock).is_ok());
+        assert!(matches!(
+            plan(RowAlignment::FieldPair),
+            Err(VideoError::Limit {
+                resource: "padded component samples",
+                ..
+            })
+        ));
     }
 
     #[test]

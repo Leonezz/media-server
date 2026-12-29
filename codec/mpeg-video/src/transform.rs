@@ -18,14 +18,16 @@ pub(crate) fn saturate(value: i32) -> i16 {
     value.clamp(COEFF_MIN, COEFF_MAX) as i16
 }
 
-/// Matrix inverse quantisation for AC and non-intra DC. The largest
-/// MPEG-2 product is 4095 × 255 × 112. Use a wider product to cover
+/// Matrix inverse quantisation for AC and non-intra DC. The scale is
+/// in 1/32 units (H.262 quantiser_scale). ISO/IEC 14496-2 matrix
+/// quantisation uses 1/16 units, so its 5-bit quant must be doubled.
+/// The largest MPEG-2 product is 4095 × 255 × 112. Use a wider product to cover
 /// a signed predicted level as well. Division truncates towards zero.
-pub(crate) fn weighted(level: i16, weight: u8, scale: u8, intra: bool) -> i16 {
+pub(crate) fn weighted(level: i16, weight: u8, scale_32nds: u8, intra: bool) -> i16 {
     let q = i64::from(level);
     let offset = if intra { 0 } else { q.signum() };
-    let value =
-        (2 * q + offset) * i64::from(weight) * i64::from(scale) / i64::from(QUANTISER_DIVISOR);
+    let value = (2 * q + offset) * i64::from(weight) * i64::from(scale_32nds)
+        / i64::from(QUANTISER_DIVISOR);
     // Even the full i16 × u8 × u8 range fits in i32 after division.
     saturate(value as i32)
 }
@@ -47,6 +49,16 @@ pub(crate) fn inverse(coefficients: &[i16; AREA]) -> [[i16; SIDE]; SIDE] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn five_bit_matrix_quant_uses_sixteenths() {
+        for quant in 1u8..=31 {
+            for level in [-13i16, -1, 0, 1, 13] {
+                let expected = (2 * level + level.signum()) * 17 * i16::from(quant) / 16;
+                assert_eq!(weighted(level, 17, 2 * quant, false), expected);
+            }
+        }
+    }
 
     #[test]
     fn weighted_levels_keep_signed_rounding_and_saturate_after_wide_products() {

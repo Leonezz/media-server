@@ -5,33 +5,32 @@ use super::{
     motion::{Motion, Projection, Source},
     references::References,
 };
-use crate::raster::{Address, Grid, Image, Layout, MB, Plane, Samples, Scan};
+use crate::raster::{Address, Grid, MB, MacroblockMut, Plane, Samples, Scan};
 use crate::{VideoError, VideoResult};
 
-impl Image {
-    pub(super) fn predict(
-        &mut self,
-        address: Address,
-        refs: References<'_>,
-        motion: Motion,
-    ) -> VideoResult<()> {
-        let (first, other) = match motion {
-            Motion::Intra => return Ok(()),
-            Motion::Single(first) => (first, None),
-            Motion::Average(first, other) => (first, Some(other)),
-        };
-        for component in [Plane::Luma, Plane::Cb, Plane::Cr] {
-            let l = self.grid(component).layout;
-            let mut pixels = [[0; MB]; MB];
-            let read = |source| Ok::<_, VideoError>(refs.resolve(self, source)?.grid(component));
-            project(&mut pixels, l, address, first, read, false)?;
-            if let Some(other) = other {
-                project(&mut pixels, l, address, other, read, true)?;
-            }
-            self.predict_plane(component, address, &pixels);
+pub(super) fn predict(
+    target: &mut MacroblockMut<'_>,
+    refs: References<'_>,
+    motion: Motion,
+) -> VideoResult<()> {
+    let address = target.address();
+    let (first, other) = match motion {
+        Motion::Intra => return Ok(()),
+        Motion::Single(first) => (first, None),
+        Motion::Average(first, other) => (first, Some(other)),
+    };
+    for component in [Plane::Luma, Plane::Cb, Plane::Cr] {
+        let image = target.image();
+        let size = image.grid(component).macroblock_size();
+        let mut pixels = [[0; MB]; MB];
+        let read = |source| Ok::<_, VideoError>(refs.resolve(image, source)?.grid(component));
+        project(&mut pixels, size, address, first, read, false)?;
+        if let Some(other) = other {
+            project(&mut pixels, size, address, other, read, true)?;
         }
-        Ok(())
+        target.predict_plane(component, &pixels);
     }
+    Ok(())
 }
 
 /// A frame's two field predictions write alternating rows. In a field
@@ -44,7 +43,7 @@ struct Region {
 
 fn project<'a>(
     pixels: &mut Samples,
-    l: Layout,
+    (width, height): (usize, usize),
     address: Address,
     projection: Projection,
     read: impl Fn(Source) -> VideoResult<&'a Grid>,
@@ -52,23 +51,23 @@ fn project<'a>(
 ) -> VideoResult<()> {
     let mut render = |source: Source, region: Region| {
         let grid = read(source)?;
-        let x = address.column * l.mb_width;
-        let y = (address.row * l.mb_height + region.first) / region.step;
-        let prediction = Window::new(grid, source, x, y, l.mb_width, region.height)?;
+        let x = address.column * width;
+        let y = (address.row * height + region.first) / region.step;
+        let prediction = Window::new(grid, source, x, y, width, region.height)?;
         for i in 0..region.height {
             let row = &mut pixels[region.first + i * region.step];
-            prediction.read(i, &mut row[..l.mb_width], average);
+            prediction.read(i, &mut row[..width], average);
         }
         Ok::<_, VideoError>(())
     };
-    let half = l.mb_height / 2;
+    let half = height / 2;
     match projection {
         Projection::Whole(source) => render(
             source,
             Region {
                 first: 0,
                 step: 1,
-                height: l.mb_height,
+                height,
             },
         ),
         Projection::Fields([top, bottom]) => {
@@ -126,32 +125,33 @@ impl<'a> Window<'a> {
         width: usize,
         height: usize,
     ) -> VideoResult<Self> {
-        let l = grid.layout;
+        let (mb_width, mb_height) = grid.macroblock_size();
+        let (stride, lines) = grid.coded_size();
         // The chroma displacement uses / (truncate towards zero), then
         // the integer part uses DIV (towards negative infinity).
-        let dx = source.displacement.x / ((MB / l.mb_width) as i32);
-        let dy = source.displacement.y / ((MB / l.mb_height) as i32);
+        let dx = source.displacement.x / ((MB / mb_width) as i32);
+        let dy = source.displacement.y / ((MB / mb_height) as i32);
         let x = x as i32 + dx.div_euclid(2);
         let y = y as i32 + dy.div_euclid(2);
         let half_x = dx % 2 != 0;
         let half_y = dy % 2 != 0;
         let lines = match source.scan {
-            Scan::Frame => l.lines,
-            Scan::Field(_) => l.lines / 2,
+            Scan::Frame => lines,
+            Scan::Field(_) => lines / 2,
         };
         // Bound the full interpolation footprint, including neighbours,
         // against the coded grid. Never clamp to the displayable rectangle.
         if x < 0
             || y < 0
-            || x as usize + width + usize::from(half_x) > l.stride
+            || x as usize + width + usize::from(half_x) > stride
             || y as usize + height + usize::from(half_y) > lines
         {
             return Err(VideoError::MotionBounds { x, y });
         }
         let (row, step) = source.scan.position(y as usize, 1);
         Ok(Self {
-            data: &grid.samples()[row * l.stride + x as usize..],
-            stride: step * l.stride,
+            data: &grid.samples()[row * stride + x as usize..],
+            stride: step * stride,
             half_x,
             half_y,
         })

@@ -9,6 +9,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 use super::{
     Plane, Quantisers, ResidualSlice,
     motion::Predictors,
+    prediction,
     references::{History, References},
 };
 use crate::{
@@ -268,7 +269,9 @@ impl Picture<'_> {
                     };
                     predictors
                         .skipped(self.header.picture_coding_type)
-                        .and_then(|motion| image.predict(at, refs, motion))
+                        .and_then(|motion| {
+                            prediction::predict(&mut image.macroblock(at)?, refs, motion)
+                        })
                         .ctx(VideoError::Macroblock, |e| {
                             frame!("mpeg_video.prediction", row, column = col)
                                 .with_reason(e.diagnostic())
@@ -279,19 +282,21 @@ impl Picture<'_> {
                     row,
                     column,
                 };
+                let mut target = image.macroblock(address)?;
                 predictors
                     .coded(mb)
-                    .and_then(|motion| image.predict(address, refs, motion))
+                    .and_then(|motion| prediction::predict(&mut target, refs, motion))
                     .ctx(VideoError::Macroblock, |e| {
                         frame!("mpeg_video.prediction", row, column).with_reason(e.diagnostic())
                     })?;
                 for block in blocks {
-                    image.add_block(
-                        address,
-                        mb.dct_type.unwrap_or(false),
-                        block.index(),
-                        block.samples(),
-                    );
+                    let index = block.index();
+                    target
+                        .add_block(mb.dct_type.unwrap_or(false), index, block.samples())
+                        .ctx(VideoError::Block, |e| {
+                            frame!("mpeg_video.block", row, column, index)
+                                .with_reason(e.diagnostic())
+                        })?;
                 }
                 next = current + 1;
             }
