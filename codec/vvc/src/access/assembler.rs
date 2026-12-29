@@ -532,6 +532,13 @@ impl<T> VvcAccessUnit<T> {
             .volume
             .source(self.picture.header.nuh_layer_id, false)
     }
+    /// Local frame packing, including partial scope and cancellation. The index
+    /// is in the entire AU and the offset in the NAL's logical RBSP.
+    pub fn frame_packing_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .packing
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     /// Local SPTI, including partial scope and cancellation. The index
     /// is in the entire AU and the offset in the NAL's logical RBSP.
     pub fn source_picture_timing_update(&self) -> Option<(usize, u32)> {

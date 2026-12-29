@@ -503,6 +503,13 @@ pub struct VvcSequenceHeader {
 }
 
 impl VvcSequenceHeader {
+    /// H.274 §7.3. Only a signalled restriction excludes frame packing.
+    pub(super) fn non_packed(&self) -> bool {
+        self.vui
+            .as_ref()
+            .is_some_and(|v| v.vui_non_packed_constraint_flag)
+    }
+
     /// H.274 §7.3. An absent flag imposes no SARI restriction.
     pub(super) fn constant_sar(&self) -> bool {
         self.vui

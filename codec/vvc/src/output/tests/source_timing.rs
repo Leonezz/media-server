@@ -80,40 +80,9 @@ fn vtm_source_intervals_keep_exact_negative_ticks_and_the_original_message() {
 
 #[test]
 fn an_extracted_higher_tid_cancellation_cannot_reach_the_kept_picture() {
-    use crate::access::VvcIndependentSubBitstream;
     let input = stream_with_updates(TIMING, &[&[], &[], CANCEL], false);
-    let plan = VvcIndependentSubBitstream::for_config(
-        input[0].config(),
-        VvcOperatingPoint::try_new(0, 4).unwrap(),
-        input
-            .iter()
-            .flat_map(|au| au.units().iter().map(|(n, _)| n.header())),
-    )
-    .unwrap();
-    let mut reader = plan.assembler().unwrap();
-    let mut kept = Vec::new();
-    for au in input {
-        for (unit, source) in plan
-            .extract_au(au.into_nals().into_iter().zip(0..).collect())
-            .unwrap()
-        {
-            kept.extend(reader.push(unit, source).unwrap());
-        }
-    }
-    kept.extend(
-        reader
-            .push(
-                nal(VvcNaluType::EobNut, &[]),
-                VvcExtractionSource::Original(0),
-            )
-            .unwrap(),
-    );
-    kept.extend(reader.finish().unwrap());
-    assert!(kept.iter().map(|au| au.temporal_id()).eq([0, 4]));
-    let aus: Vec<_> = kept
-        .into_iter()
-        .map(VvcAccessUnit::without_sources)
-        .collect();
+    let aus = temporal_cut(input, 4);
+    assert!(aus.iter().map(VvcAccessUnit::temporal_id).eq([0, 4]));
     let events = release(&aus);
     assert!(
         events

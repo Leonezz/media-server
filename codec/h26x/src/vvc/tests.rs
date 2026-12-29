@@ -1312,6 +1312,52 @@ fn extended_drap_identifiers_keep_both_the_zero_irap_and_all_eight_slots() {
 }
 
 #[test]
+fn vtm_frame_packing_preserves_grid_codes_and_physical_escapes() {
+    use VvcConstituentFrame::{Frame0, Frame1};
+    // VTM 24.0 --SEIFramePacking=1 --SEIFramePackingInterpretation=1,
+    // --SEIFramePackingType=3 / 4. NAL header 00 b9 excluded.
+    for (kind, interpretation, expected) in [(0x81, 0x81, (4, 8)), (0x82, 0x01, (8, 4))] {
+        let ebsp = [45, 6, kind, interpretation, 0, 0, 3, 0, 2, 0x80];
+        let (sei, tree) = valid(Prefix, &ebsp);
+        let (header, offset, ..) = sei.layer_payloads(0).next().unwrap();
+        assert_eq!(offset, 2);
+        let packing = sei.frame_packing_at(header, offset).unwrap();
+        assert!(!packing.ignored());
+        let p = packing.arrangement.unwrap();
+        assert_eq!(p.grid.unwrap().fp_frame0_grid_position_x, 0);
+        assert_eq!(p.grid_position(Frame0), Some(expected));
+        assert_eq!(p.grid_position(Frame1), Some(expected));
+        assert_eq!(p.temporal_frame(), None);
+        assert_eq!(tree.ebsp_escapes.as_slice(), [6]);
+        let persistent = node(&tree, "fp_arrangement_persistence_flag");
+        assert_eq!(persistent.span.start, BitPos::new(8, 6));
+        assert_eq!(
+            tree.node_at_bit(persistent.span.start),
+            BitHit::Node(persistent.id)
+        );
+    }
+}
+
+#[test]
+fn frame_packing_nested_lookup_outlives_the_detail_budget() {
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(skip);
+        let start = raw.len() as u32;
+        raw.extend([133, 7, 0x30, 45, 4, 0x82, 0x81, 0, 2, 0x80]);
+        let sei = inspect(Prefix, &raw).parsed.unwrap();
+        let (header, offset, ..) = sei.layer_payloads(0).next().unwrap();
+        assert_eq!(offset, start + 5);
+        let p = sei.frame_packing_at(header, offset).unwrap();
+        assert_eq!(
+            p.arrangement.unwrap().temporal_frame(),
+            Some(VvcConstituentFrame::Frame1)
+        );
+        assert_eq!(sei.frame_packing_at(header, offset + 1), None);
+        assert_eq!(sei.omitted_arrays.len(), usize::from(skip != 0));
+    }
+}
+
+#[test]
 fn frame_packing_keeps_optional_grids_reserved_codes_and_cancelled_identifiers() {
     let rbsp = vec![
         45, 6, 0x81, 0x81, 0x09, 0x23, 0xfc, 0x03, // side by side
@@ -1332,6 +1378,18 @@ fn frame_packing_keeps_optional_grids_reserved_codes_and_cancelled_identifiers()
         v
     };
     let side = packing(0).arrangement.unwrap();
+    use VvcConstituentFrame::{Frame0, Frame1};
+    assert_eq!(side.grid_position(Frame0), Some((4, 8)));
+    assert_eq!(side.grid_position(Frame1), None);
+    assert_eq!(side.flipped_frame(), None);
+    assert_eq!(
+        VvcPackingParameters {
+            fp_spatial_flipping_flag: true,
+            ..side
+        }
+        .flipped_frame(),
+        Some(Frame1)
+    );
     assert_eq!(side.fp_arrangement_type, VvcPackingType::SideBySide);
     assert_eq!(
         side.fp_content_interpretation_type,
@@ -1353,12 +1411,26 @@ fn frame_packing_keeps_optional_grids_reserved_codes_and_cancelled_identifiers()
     let top = packing(1).arrangement.unwrap();
     assert_eq!(top.fp_arrangement_type, VvcPackingType::TopBottom);
     assert!(top.fp_quincunx_sampling_flag && top.grid.is_none());
+    assert_eq!(top.grid_position(Frame0), None);
     let temporal = packing(2).arrangement.unwrap();
     assert_eq!(
         temporal.fp_arrangement_type,
         VvcPackingType::TemporalInterleaving
     );
     assert!(temporal.fp_current_frame_is_frame0_flag && temporal.grid.is_none());
+    assert_eq!(temporal.temporal_frame(), Some(Frame0));
+    assert_eq!(
+        VvcPackingParameters {
+            fp_spatial_flipping_flag: true,
+            ..temporal
+        }
+        .flipped_frame(),
+        None
+    );
+    assert_eq!(
+        [0, 1, 2, 3, 4, 5, 6].map(|i| packing(i).ignored()),
+        [false, false, false, true, false, true, true]
+    );
     let reserved = packing(3).arrangement.unwrap();
     assert_eq!(reserved.fp_arrangement_type, VvcPackingType::Reserved(7));
     assert_eq!(

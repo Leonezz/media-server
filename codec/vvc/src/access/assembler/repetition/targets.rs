@@ -13,6 +13,7 @@ type Local<S> = Option<(usize, u32, Option<S>)>;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
+    pub packing: Local<codec_h26x::VvcFramePacking>,
     pub source_timing: Local<VvcDisplayUpdate<VvcSourcePictureTiming>>,
     pub source_timing_excluded: bool,
     pub volume_status: crate::access::VvcColourVolumeStatus,
@@ -30,6 +31,7 @@ pub(crate) struct OutputSignals<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(in crate::access) packing: Targets<codec_h26x::VvcFramePacking>,
     pub(in crate::access) source_timing: Targets<VvcDisplayUpdate<VvcSourcePictureTiming>>,
     ffi_present: u64,
     ffi_unique: u64,
@@ -55,6 +57,7 @@ impl Default for PictureTargets {
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            packing: Targets::new(present),
             source_timing: Targets::new(present),
             ffi_present: 0,
             ffi_unique: 0,
@@ -83,7 +86,8 @@ impl PictureTargets {
     }
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
-        self.source_timing.retained_heap_bytes()
+        self.packing.retained_heap_bytes()
+            + self.source_timing.retained_heap_bytes()
             + self.volume.retained_heap_bytes()
             + self.transfer.retained_heap_bytes()
             + self.preferred.heap_bytes()
@@ -115,6 +119,7 @@ impl PictureTargets {
     ) -> OutputSignals<'a> {
         let layer = config.layer_id();
         OutputSignals {
+            packing: self.packing.local(layer),
             source_timing: self.source_timing.local(layer),
             source_timing_excluded: self.ffi_present & !self.ffi_unique & bit(layer) != 0,
             volume_status: self.colour_volume_status(config),

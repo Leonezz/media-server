@@ -1077,6 +1077,14 @@ impl From<VvcStereoViews> for u8 {
     }
 }
 
+/// Indices in H.274 §8.6.2. The interpretation of each frame as a
+/// left or right view is signalled separately (Table 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcConstituentFrame {
+    Frame0,
+    Frame1,
+}
+
 /// Luma sampling positions. (0, 0) selects the arrangement's default and
 /// (15, 15) is unspecified. Other positions use sixteenths of a grid step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
@@ -1124,6 +1132,64 @@ pub struct VvcPackingParameters {
 }
 
 impl VvcPackingParameters {
+    /// Alignment in sixteenths of the constituent's luma sample grid
+    /// spacing before upsampling, including the arrangement-specific
+    /// default. None covers unspecified or absent grid information.
+    pub fn grid_position(&self, frame: VvcConstituentFrame) -> Option<(u8, u8)> {
+        let default = match self.fp_arrangement_type {
+            VvcPackingType::SideBySide => (4, 8),
+            VvcPackingType::TopBottom => (8, 4),
+            _ => return None,
+        };
+        let grid = self.grid?;
+        let position = match frame {
+            VvcConstituentFrame::Frame0 => (
+                grid.fp_frame0_grid_position_x,
+                grid.fp_frame0_grid_position_y,
+            ),
+            VvcConstituentFrame::Frame1 => (
+                grid.fp_frame1_grid_position_x,
+                grid.fp_frame1_grid_position_y,
+            ),
+        };
+        match position {
+            (0, 0) => Some(default),
+            (15, 15) => None,
+            p => Some(p),
+        }
+    }
+
+    /// Horizontally flipped for side-by-side, vertically for top-bottom.
+    /// The raw flags are ignored in temporal packing.
+    pub fn flipped_frame(&self) -> Option<VvcConstituentFrame> {
+        if self.fp_spatial_flipping_flag
+            && matches!(
+                self.fp_arrangement_type,
+                VvcPackingType::SideBySide | VvcPackingType::TopBottom
+            )
+        {
+            Some(if self.fp_frame0_flipped_flag {
+                VvcConstituentFrame::Frame0
+            } else {
+                VvcConstituentFrame::Frame1
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Temporal identity on the picture *carrying* the message. Subsequent
+    /// pictures alternate in output order while the arrangement persists.
+    pub fn temporal_frame(&self) -> Option<VvcConstituentFrame> {
+        (self.fp_arrangement_type == VvcPackingType::TemporalInterleaving).then_some(
+            if self.fp_current_frame_is_frame0_flag {
+                VvcConstituentFrame::Frame0
+            } else {
+                VvcConstituentFrame::Frame1
+            },
+        )
+    }
+
     fn decode(b: &mut impl BitCursor) -> WireCodecResult<Self> {
         let f = Self::F;
         let fp_arrangement_type = b.try_map_bits(f.fp_arrangement_type, 7, |v| {
@@ -1194,6 +1260,20 @@ pub struct VvcFramePacking {
 }
 
 impl VvcFramePacking {
+    /// H.274 §8.6.2. Reserved identifiers, arrangements and content
+    /// interpretations cannot replace an existing display declaration.
+    /// Other reserved fields are ignored individually.
+    pub fn ignored(&self) -> bool {
+        matches!(self.fp_arrangement_id, VvcPackingId::Reserved(_))
+            || self.arrangement.is_some_and(|parameters| {
+                matches!(parameters.fp_arrangement_type, VvcPackingType::Reserved(_))
+                    || matches!(
+                        parameters.fp_content_interpretation_type,
+                        VvcStereoViews::Reserved(_)
+                    )
+            })
+    }
+
     pub(super) fn decode(b: &mut impl BitCursor) -> WireCodecResult<Self> {
         let f = Self::F;
         let fp_arrangement_id = b.try_map_ue(f.fp_arrangement_id, VvcPackingId::try_from)?;

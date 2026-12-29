@@ -48,6 +48,7 @@ pub(super) struct SpsTiming {
     pub field_seq: bool,
     pub scan: Option<SourceScan>,
     pub constant_sar: bool,
+    pub non_packed: bool,
     volume: super::VvcColourVolumeStatus,
     pub zero_dpb: bool,
 }
@@ -206,6 +207,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// offset. Includes partial, ignored and cancelling declarations.
     pub fn content_colour_volume_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.volume.source(layer, true)
+    }
+    /// Local frame packing, including partial scope and cancellation. The index
+    /// is in the physical AU before projection and the offset in the NAL's logical RBSP.
+    pub fn frame_packing_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.packing.source(layer, true)
     }
     /// Local SPTI, including partial scope and cancellation. The index
     /// is in the physical AU before projection and the offset in the NAL's logical RBSP.
@@ -1107,6 +1113,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                         field_seq: sequence.sps_field_seq_flag,
                         scan: sequence.vui.as_ref().map(|v| v.source_scan()),
                         constant_sar: sequence.constant_sar(),
+                        non_packed: sequence.non_packed(),
                         volume: super::VvcColourVolumeStatus::from_vui(sequence.vui.as_ref()),
                         zero_dpb: sequence
                             .dpb_parameters

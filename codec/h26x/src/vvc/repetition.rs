@@ -87,6 +87,7 @@ impl<S: Copy> VvcDisplayUpdate<S> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ArraySignal {
+    Packing(super::VvcFramePacking),
     Volume(VvcDisplayUpdate<super::VvcContentColourVolume>),
     Shutter(super::VvcShutterInterval),
     SourceTiming(VvcDisplayUpdate<super::VvcSourcePictureTiming>),
@@ -95,6 +96,7 @@ pub(super) enum ArraySignal {
 impl ArraySignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
+            SeiData::Codec(VvcSeiPayload::FramePacking(value)) => Some(Self::Packing(*value)),
             SeiData::Codec(VvcSeiPayload::ContentColourVolume(value)) => {
                 Some(Self::Volume(VvcDisplayUpdate::decoded(*value)))
             }
@@ -228,6 +230,25 @@ impl VvcSeiMessages {
         }
         match self.picture_signal_at(offset)? {
             PictureSignal::Transfer(update) => Some(update),
+            _ => None,
+        }
+    }
+
+    /// Complete H.274 §8.6 prefix message. The original codes remain
+    /// available even for declarations ignored by the decoder.
+    pub fn frame_packing_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<super::VvcFramePacking> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::FramePacking)
+        ) {
+            return None;
+        }
+        match self.array_signal_at(offset)? {
+            ArraySignal::Packing(value) => Some(value),
             _ => None,
         }
     }

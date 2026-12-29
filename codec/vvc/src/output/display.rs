@@ -1,4 +1,4 @@
-//! H.274 §§8.14.2, 8.17.2, 8.25.2 and 8.32.2. Independent declarations
+//! H.274 §§8.6.2, 8.14.2, 8.17.2, 8.25.2 and 8.32.2. Independent declarations
 //! for pictures released in output order.
 use super::VvcSeiSource;
 use codec_h26x::VvcDisplayUpdate;
@@ -43,4 +43,24 @@ pub struct VvcDisplayOutput<T, S> {
     /// Original target picture and local syntax in its complete AU.
     pub source: VvcSeiSource<T>,
     pub state: VvcDisplayState<S>,
+}
+
+/// H.274 §8.6.2. The original declaration and its effective temporal
+/// position are distinct when a picture inherits an arrangement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcFramePackingOutput<T> {
+    /// Released target picture in the selected bitstream.
+    pub id: T,
+    /// Original target picture and local syntax in its complete AU.
+    pub source: VvcSeiSource<T>,
+    /// Original syntax for signalled arrangements. In particular the
+    /// current-frame flag always describes the source, even on repeats.
+    pub state: VvcDisplayState<codec_h26x::VvcFramePacking>,
+    /// Effective constituent for a whole frame in temporal interleaving.
+    /// Absent for spatial arrangements, fields and indeterminate updates.
+    pub constituent: Option<codec_h26x::VvcConstituentFrame>,
+    /// Only for frame 1 when an immediately preceding frame 0 with the
+    /// same application ID and view interpretation was released in this
+    /// layer and CLVS. The first observed frame 1 can be unpaired.
+    pub paired_with_previous: Option<T>,
 }

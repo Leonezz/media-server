@@ -1,7 +1,7 @@
-//! H.274 §§8.12.2 and 8.27.2. ATC and SII share the same CLVS
-//! lifetime in decoding order. Their first-picture rules differ.
-//! Compare full payloads over intersecting targets, with one bound for
-//! both kinds and a compact per-layer snapshot for consumers.
+//! H.274 §§8.6.2, 8.12.2 and 8.27.2. One CLVS budget covers
+//! intersecting targets. ATC and SII require identical payloads and
+//! impose first-picture rules. For frame packing only the two
+//! self-containment flags must be stable, even across cancellation.
 use super::{MAX_AU_TARGETS, Target};
 use crate::{VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcLayerId};
 use bytes::Bytes;
@@ -79,17 +79,20 @@ impl<T: Copy> Active<T> {
 enum Kind {
     Transfer,
     Shutter,
+    Packing,
 }
 
 pub(super) enum Update {
     Transfer(VvcAlternativeTransfer, Option<Bytes>),
     Shutter(VvcShutterInterval, Bytes),
+    Packing([bool; 2]),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Identity {
     Transfer(VvcAlternativeTransfer),
     Payload(usize),
+    Packing([bool; 2]),
 }
 
 #[derive(Clone, Default)]
@@ -132,6 +135,13 @@ struct Presence {
 }
 
 impl Presence {
+    fn check(&mut self, layers: u64, missing: &'static str) -> VvcCodecResult<&mut u64> {
+        if layers & self.blocked != 0 {
+            return Err(VvcCodecError::picture(missing));
+        }
+        Ok(&mut self.seen)
+    }
+
     fn end<T: Copy>(&mut self, layers: u64, active: &mut Active<T>) {
         self.blocked &= !layers;
         if self.seen & layers != 0 {
@@ -145,6 +155,7 @@ impl Presence {
 pub(super) struct History {
     atc: Presence,
     sii: Presence,
+    packing: u64,
     table: Option<Arc<Table>>,
     pub(super) active: Active<VvcAlternativeTransfer>,
     pub(super) shutter: Active<VvcShutterInterval>,
@@ -157,13 +168,14 @@ impl History {
     }
 
     pub(super) fn end(&mut self, layers: u64) {
-        let affected = (self.atc.seen | self.sii.seen) & layers;
+        let affected = (self.atc.seen | self.sii.seen | self.packing) & layers;
+        self.packing &= !layers;
         self.atc.end(layers, &mut self.active);
         self.sii.end(layers, &mut self.shutter);
         if affected == 0 {
             return;
         }
-        if self.atc.seen | self.sii.seen == 0 {
+        if self.atc.seen | self.sii.seen | self.packing == 0 {
             self.table = None;
             return;
         }
@@ -197,36 +209,41 @@ impl History {
         if layers == 0 {
             return Ok(());
         }
-        let (kind, presence, missing, conflict) = match update {
+        let (kind, seen_layers, conflict) = match update {
             Update::Transfer(..) => (
                 Kind::Transfer,
-                &mut self.atc,
-                "alternative transfer characteristics missing on initial IRAP",
+                self.atc.check(
+                    layers,
+                    "alternative transfer characteristics missing on initial IRAP",
+                )?,
                 "different alternative transfer characteristics for the same CLVS target",
             ),
             Update::Shutter(..) => (
                 Kind::Shutter,
-                &mut self.sii,
-                "shutter interval missing on initial picture",
+                self.sii
+                    .check(layers, "shutter interval missing on initial picture")?,
                 "different shutter intervals for the same CLVS target",
             ),
+            Update::Packing(_) => (
+                Kind::Packing,
+                &mut self.packing,
+                "different frame packing self-containment flags for the same CLVS target",
+            ),
         };
-        if layers & presence.blocked != 0 {
-            return Err(VvcCodecError::picture(missing));
-        }
         // An identical repetition cannot change a whole-picture scope.
         // Avoid copying the validation table even for a narrower target.
         if let Some(table) = &self.table
-            && layers & presence.seen != 0
+            && layers & *seen_layers != 0
         {
             let identity = match &update {
+                Update::Packing(flags) => Some(Identity::Packing(*flags)),
                 Update::Transfer(info, None) => Some(Identity::Transfer(*info)),
                 Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) => table
                     .payloads
                     .get(raw)
                     .map(|&(index, _)| Identity::Payload(index)),
             };
-            let mut seen = layers & presence.seen;
+            let mut seen = layers & *seen_layers;
             while seen != 0 {
                 let layer = seen.trailing_zeros() as u8;
                 seen &= seen - 1;
@@ -243,12 +260,13 @@ impl History {
         }
         let table = Arc::make_mut(self.table.get_or_insert_with(Default::default));
         let identity = match &update {
+            Update::Packing(flags) => Identity::Packing(*flags),
             Update::Transfer(info, None) => Identity::Transfer(*info),
             Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) => {
                 Identity::Payload(table.intern(raw.clone(), layers)?)
             }
         };
-        presence.seen |= layers;
+        *seen_layers |= layers;
         while layers != 0 {
             let layer = layers.trailing_zeros() as u8;
             layers &= layers - 1;
@@ -272,6 +290,7 @@ impl History {
             match update {
                 Update::Transfer(value, _) => self.active.set(layer, whole, value),
                 Update::Shutter(value, _) => self.shutter.set(layer, whole, value),
+                Update::Packing(_) => {} // display persistence follows output order
             }
         }
         Ok(())
@@ -377,10 +396,15 @@ mod tests {
         history
             .observe(1, 0, &[0], Update::Transfer(PQ, None))
             .unwrap();
-        assert!(
-            history
-                .observe(2, 2, &[], Update::Transfer(PQ, None))
-                .is_err()
-        );
+        for update in [Update::Transfer(PQ, None), Update::Packing([false, true])] {
+            assert!(history.clone().observe(2, 2, &[], update).is_err());
+        }
+        history.end(1);
+        history
+            .observe(2, 2, &[], Update::Packing([false, true]))
+            .unwrap();
+        assert_eq!(history.table.as_ref().unwrap().retained, 0);
+        history.end(2);
+        assert!(history.table.is_none());
     }
 }

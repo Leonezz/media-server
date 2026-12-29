@@ -20,7 +20,7 @@ use crate::{
 pub use alpha::{
     VvcAlphaOutput, VvcAlphaSampleEnd, VvcAlphaSampleEvent, VvcAlphaSamples, VvcAlphaState,
 };
-pub use display::{VvcDisplayOutput, VvcDisplayState};
+pub use display::{VvcDisplayOutput, VvcDisplayState, VvcFramePackingOutput};
 use dpb::Dpb;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
@@ -136,6 +136,10 @@ pub struct VvcOutputBatch<T> {
     /// Includes inherited models, partial scope and explicit cancellations.
     /// Hidden and discarded pictures do not participate.
     pub film_grain: Vec<VvcFilmGrainOutput<T>>,
+    /// H.274 §8.6.2. Frame packing in release order, including
+    /// cancellation, inheritance and uncertain subpicture coverage.
+    /// Does not change output timing or combine the constituent views.
+    pub frame_packing: Vec<VvcFramePackingOutput<T>>,
     /// H.274 §8.25.2. Orientation of the cropped picture, in release
     /// order. Rotation precedes horizontal mirroring. Includes inherited
     /// declarations, partial coverage and cancellations.
@@ -184,6 +188,7 @@ impl<T> VvcOutputBatch<T> {
             alpha_channel: Vec::new(),
             alpha_samples: Vec::new(),
             film_grain: Vec::new(),
+            frame_packing: Vec::new(),
             display_orientation: Vec::new(),
             sample_aspect_ratio: Vec::new(),
             content_colour_volume: Vec::new(),

@@ -32,12 +32,12 @@ pub use vvc::object_mask::{
 };
 pub use vvc::prefix::{
     VvcAlphaChannel, VvcAlphaSignal, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
-    VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation, VvcDisplayTransform,
-    VvcEquirectangularProjection, VvcExtendedDrap, VvcExtendedSar, VvcFieldInfo, VvcFrameFieldInfo,
-    VvcFrameInfo, VvcFramePacking, VvcGuardBand, VvcGuardBandType, VvcPackingGrid, VvcPackingId,
-    VvcPackingParameters, VvcPackingType, VvcParameterSetsInclusion, VvcPhaseIndication,
-    VvcPictureStructure, VvcSampleAspectRatio, VvcShutterDuration, VvcShutterInterval,
-    VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
+    VvcConstituentFrame, VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation,
+    VvcDisplayTransform, VvcEquirectangularProjection, VvcExtendedDrap, VvcExtendedSar,
+    VvcFieldInfo, VvcFrameFieldInfo, VvcFrameInfo, VvcFramePacking, VvcGuardBand, VvcGuardBandType,
+    VvcPackingGrid, VvcPackingId, VvcPackingParameters, VvcPackingType, VvcParameterSetsInclusion,
+    VvcPhaseIndication, VvcPictureStructure, VvcSampleAspectRatio, VvcShutterDuration,
+    VvcShutterInterval, VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
 pub use vvc::{
     VvcAuxiliaryId, VvcLayerRole, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo,

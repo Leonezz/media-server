@@ -1,13 +1,14 @@
-//! H.274 §§3.47, 8.5.2, 8.14.2, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.32.2 and 8.33.2.
+//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.32.2 and 8.33.2.
 //! Field pairs, display metadata and object identities share a CLVS.
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
-    VvcFilmGrainOutput, VvcFilmGrainState, VvcOrderSignal, VvcOutputBatch, VvcSeiSource, masks,
+    VvcFilmGrainOutput, VvcFilmGrainState, VvcFramePackingOutput, VvcOrderSignal, VvcOutputBatch,
+    VvcSeiSource, masks,
 };
 use crate::{VvcLayerId, access::VvcColourVolumeStatus};
 use codec_h26x::{
-    VvcContentColourVolume, VvcDisplayOrientation, VvcFieldInfo, VvcSampleAspectRatio,
-    VvcSourcePictureTiming,
+    VvcConstituentFrame, VvcContentColourVolume, VvcDisplayOrientation, VvcFieldInfo,
+    VvcFramePacking, VvcPackingId, VvcSampleAspectRatio, VvcSourcePictureTiming, VvcStereoViews,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -120,12 +121,90 @@ impl<T: Copy, S: Copy> Persistent<T, VvcDisplayState<S>> {
     }
 }
 
+// H.274 §8.6.2. Output order within one CLVS defines temporal
+// interleaving. Neither POC parity nor the carrier's TemporalId does.
+#[derive(Clone, Copy, Debug)]
+enum Constituent<T> {
+    First(T, VvcPackingId, VvcStereoViews),
+    Second,
+}
+
+#[derive(Clone, Debug)]
+struct Packing<T> {
+    active: Persistent<T, Option<VvcFramePacking>>,
+    previous: Option<Constituent<T>>,
+}
+
+impl<T: Copy> Packing<T> {
+    fn release(
+        &mut self,
+        id: T,
+        signal: Signal,
+        local: Option<(usize, u32, Option<VvcFramePacking>)>,
+    ) -> Option<VvcFramePackingOutput<T>> {
+        use VvcConstituentFrame::{Frame0, Frame1};
+        let previous = self.previous.take();
+        let (source, value) = self.active.release(id, local, |v| {
+            // Partial coverage precludes a whole-picture claim until
+            // replaced. A cancellation supersedes any application ID.
+            v.is_none_or(|packing| {
+                packing
+                    .arrangement
+                    .is_some_and(|p| p.fp_arrangement_persistence_flag)
+            })
+        })?;
+        let mut event = VvcFramePackingOutput {
+            id,
+            source,
+            state: match value {
+                None => VvcDisplayState::Unknown,
+                Some(v) if v.arrangement.is_none() => VvcDisplayState::Cancelled,
+                Some(v) => VvcDisplayState::Signalled(v),
+            },
+            constituent: None,
+            paired_with_previous: None,
+        };
+        if let Some(packing) = value
+            && let Some(p) = packing.arrangement
+            && let Some(origin) = p.temporal_frame()
+            && matches!(signal, Signal::Frame)
+        {
+            // Only advance for complete frames. With fields, the FFI
+            // pairing check is independent of temporal view identity.
+            event.constituent = if local.is_some() {
+                Some(origin)
+            } else {
+                previous.map(|prev| match prev {
+                    Constituent::First(..) => Frame1,
+                    Constituent::Second => Frame0,
+                })
+            };
+            let app = packing.fp_arrangement_id;
+            let views = p.fp_content_interpretation_type;
+            self.previous = match event.constituent {
+                Some(Frame0) => Some(Constituent::First(id, app, views)),
+                Some(Frame1) => {
+                    if let Some(Constituent::First(first, old_app, old_views)) = previous
+                        && (app, views) == (old_app, old_views)
+                    {
+                        event.paired_with_previous = Some(first);
+                    }
+                    Some(Constituent::Second)
+                }
+                None => None,
+            };
+        }
+        Some(event)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Clvs<T> {
     layer: VvcLayerId,
     ended: bool,
     queued: usize,
     previous: Previous<T>,
+    packing: Packing<T>,
     grain: Persistent<T, VvcFilmGrainState>,
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
@@ -139,6 +218,7 @@ struct Clvs<T> {
 pub(super) struct Queued {
     slot: usize,
     signal: Signal,
+    packing: Option<(usize, u32, Option<VvcFramePacking>)>,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     volume_status: VvcColourVolumeStatus,
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
@@ -199,6 +279,10 @@ impl<T: Copy> Histories<T> {
                     ended: false,
                     queued: 0,
                     previous: Previous::Closed,
+                    packing: Packing {
+                        active: Persistent(None),
+                        previous: None,
+                    },
                     grain: Persistent(None),
                     volume: Persistent(None),
                     source_timing: Persistent(None),
@@ -214,6 +298,7 @@ impl<T: Copy> Histories<T> {
         Queued {
             slot,
             signal,
+            packing: input.packing,
             grain: VvcFilmGrainState::capture(input),
             volume_status: input.volume_status,
             volume: input.volume.map(VvcDisplayState::capture),
@@ -233,6 +318,7 @@ impl<T: Copy> Histories<T> {
         Queued {
             slot,
             signal,
+            packing,
             grain,
             volume_status,
             volume,
@@ -297,6 +383,9 @@ impl<T: Copy> Histories<T> {
                 }
             }
         }
+        batch
+            .frame_packing
+            .extend(clvs.packing.release(id, signal, packing));
         // An FFI duplicate is still output. Apply the update at this
         // point but withhold the interval only for this picture.
         if let Some((source, state)) = clvs.source_timing.release(id, source_timing, |state| {

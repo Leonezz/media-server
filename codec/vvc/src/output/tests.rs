@@ -13,6 +13,7 @@ mod fields;
 mod film_grain;
 mod layered;
 mod masks;
+mod packing;
 mod regions;
 mod source_timing;
 mod subpictures;
@@ -105,6 +106,40 @@ fn stream_with_updates(data: &[u8], updates: &[&[u8]], eob: bool) -> Vec<VvcAcce
         units.push(nal(VvcNaluType::EobNut, &[]));
     }
     assemble(units)
+}
+
+fn temporal_cut(input: Vec<VvcAccessUnit>, highest_tid: u8) -> Vec<VvcAccessUnit> {
+    use crate::access::{VvcExtractionSource, VvcIndependentSubBitstream, VvcOperatingPoint};
+    let plan = VvcIndependentSubBitstream::for_config(
+        input[0].config(),
+        VvcOperatingPoint::try_new(0, highest_tid).unwrap(),
+        input
+            .iter()
+            .flat_map(|au| au.units().iter().map(|(n, _)| n.header())),
+    )
+    .unwrap();
+    let mut reader = plan.assembler().unwrap();
+    let mut kept = Vec::new();
+    for au in input {
+        for (unit, source) in plan
+            .extract_au(au.into_nals().into_iter().zip(0..).collect())
+            .unwrap()
+        {
+            kept.extend(reader.push(unit, source).unwrap());
+        }
+    }
+    kept.extend(
+        reader
+            .push(
+                nal(VvcNaluType::EobNut, &[]),
+                VvcExtractionSource::Original(0),
+            )
+            .unwrap(),
+    );
+    kept.extend(reader.finish().unwrap());
+    kept.into_iter()
+        .map(VvcAccessUnit::without_sources)
+        .collect()
 }
 
 fn nal(kind: VvcNaluType, payload: &'static [u8]) -> VvcNalUnit {

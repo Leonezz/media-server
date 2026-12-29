@@ -140,6 +140,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn content_colour_volume_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.volume.source(layer, false)
     }
+    /// Local frame packing, including partial scope and cancellation. The index
+    /// is in the entire AU and the offset in the NAL's logical RBSP.
+    pub fn frame_packing_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.packing.source(layer, false)
+    }
     /// Local SPTI, including partial scope and cancellation. The index
     /// is in the entire AU and the offset in the NAL's logical RBSP.
     pub fn source_picture_timing_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -368,6 +373,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// offset. Includes partial, ignored and cancelling declarations.
     pub fn content_colour_volume_update(&self) -> Option<(usize, u32)> {
         self.targets.volume.source(self.layer_id(), false)
+    }
+    /// Local frame packing, including partial scope and cancellation. The index
+    /// is in the entire AU and the offset in the NAL's logical RBSP.
+    pub fn frame_packing_update(&self) -> Option<(usize, u32)> {
+        self.targets.packing.source(self.layer_id(), false)
     }
     /// Local SPTI, including partial scope and cancellation. The index
     /// is in the entire AU and the offset in the NAL's logical RBSP.

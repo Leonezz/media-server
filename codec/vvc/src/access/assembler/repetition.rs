@@ -771,6 +771,35 @@ impl<'a> AuSei<'a> {
                 kept: index,
                 offset,
             };
+            if let Some(packing) = messages.frame_packing_at(header, offset)
+                && !packing.ignored()
+            {
+                let present = layers & self.targets.packing.layers;
+                // H.274 §7.3 excludes even cancellation and updates
+                // addressing a subpicture in a non-packed CLVS.
+                if self
+                    .timing
+                    .pictures
+                    .as_ref()
+                    .is_some_and(|p| p.non_packed(present))
+                {
+                    return Err(VvcCodecError::picture(
+                        "frame packing conflicts with non-packed VUI",
+                    ));
+                }
+                if let Some(p) = packing.arrangement {
+                    self.nesting.transfer.observe(
+                        present,
+                        whole,
+                        ids,
+                        transfer::Update::Packing([
+                            p.fp_frame0_self_contained_flag,
+                            p.fp_frame1_self_contained_flag,
+                        ]),
+                    )?;
+                }
+                self.targets.packing.insert(layers, whole, source, packing);
+            }
             if let Some(info) = alternative {
                 let raw = extended
                     .then(|| payload(bytes.as_ref().expect("extended ATC"), header, offset))

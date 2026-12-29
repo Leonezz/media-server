@@ -272,8 +272,19 @@ impl<'a> BpPictures<'a> {
         Ok(())
     }
 
-    // H.274 §§7.3 and 8.17.2. Only the active SPS of an addressed
+    // H.274 §§7.3, 8.6.2 and 8.17.2. Only the active SPS of an addressed
     // picture can establish a prohibition, not a pending SPS or the carrier.
+    pub(in crate::access::assembler::repetition) fn non_packed(&self, layers: u64) -> bool {
+        match &self.source {
+            Source::Single(pic) => {
+                layers & bit(pic.header.nuh_layer_id) != 0 && pic.config.sequence().non_packed()
+            }
+            Source::Physical(pus) => pus
+                .iter()
+                .any(|p| p.timing.non_packed && layers & bit(p.layer) != 0),
+        }
+    }
+
     pub(in crate::access::assembler::repetition) fn constant_sar(&self, layers: u64) -> bool {
         match &self.source {
             Source::Single(pic) => {
