@@ -38,6 +38,7 @@ pub struct VvcSeiMessages {
     timing: nesting::Timing,
     contents: nesting::Contents,
     direct_hash: bool,
+    direct_vcl: bool,
     required_olss: u16,
     omitted_nesting: Option<VvcSei>,
 }
@@ -53,6 +54,12 @@ impl VvcSeiMessages {
     /// H.266 C.6 step 3 exempts this entire NAL from layer exclusion.
     pub fn has_ols_timing(&self) -> bool {
         self.timing.any()
+    }
+
+    /// H.266 D.3.1 VclAssociatedSeiList. Only direct messages require
+    /// the NAL layer to match the associated VCL, even past the detail limit.
+    pub fn has_vcl_associated(&self) -> bool {
+        self.direct_vcl
     }
 
     /// Check D.6.2 against the active VPS for every parsed OLS selection,
@@ -83,6 +90,7 @@ impl VvcSeiMessages {
         let timing = Timing::for_kind(header.kind);
         self.timing.merge(timing);
         self.direct_hash |= header.kind == nesting::DECODED_PICTURE_HASH;
+        self.direct_vcl |= nesting::vcl_associated(header.kind);
         let syntax = placement.syntax(header.kind);
         let start = c.logical_bits_read();
         let mut interpreted_bits = 0;

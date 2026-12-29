@@ -41,6 +41,7 @@ fn nested_ols_deltas_and_child_offsets_share_the_original_ebsp() {
     assert!(sn.validate_ols_count(3).is_ok());
     assert!(sn.validate_ols_count(2).is_err());
     assert!(!sei.has_ols_timing() && sn.nested.has_ols_timing());
+    assert!(!sei.has_vcl_associated() && !sn.nested.has_vcl_associated());
     assert_eq!(sei.messages[0].interpreted_bits, 88);
     assert_eq!(sn.nested.messages[0].rbsp_offset, 6);
     assert_eq!(sn.nested.messages[1].rbsp_offset, 12);
@@ -173,6 +174,7 @@ fn explicit_layers_infer_index_zero_and_all_layers_start_at_the_nal_layer() {
         let (parsed, _) = valid(Prefix, &body);
         let sn = nesting(&parsed, 0);
         assert_eq!(sn.all_layers(), all);
+        assert!(!parsed.has_vcl_associated() && sn.nested.has_vcl_associated());
         assert_eq!(
             sn.additional_layer_ids(),
             if all { None } else { Some(&[][..]) }

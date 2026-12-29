@@ -351,6 +351,17 @@ fn envelope_truncation_and_byte_limit_are_fatal_even_for_optional_metadata() {
 }
 
 #[test]
+fn vcl_association_depends_on_the_direct_payload_types() {
+    // User data and unassigned payload numbers are not in VclAssociatedSeiList.
+    let mut raw = [4, 3, 181, 0, 1, 228, 1, 0x80, 0x80];
+    assert!(!valid(Prefix, &raw).0.has_vcl_associated());
+    // The final assigned type in D.3.1 is opaque here. Its declaration
+    // still constrains the NAL layer when preceded by ordinary user data.
+    raw[5] = 227;
+    assert!(valid(Prefix, &raw).0.has_vcl_associated());
+}
+
+#[test]
 fn late_hashes_and_framing_are_checked_after_detail_and_tree_omission() {
     let n = SyntaxTree::MAX_NODES / 5 + 2;
     let mut raw = [42, 1, 0x55].repeat(n);
@@ -360,6 +371,7 @@ fn late_hashes_and_framing_are_checked_after_detail_and_tree_omission() {
     assert!(report.tree.output_budget_exhausted);
     assert_eq!(sei.messages.len(), MAX_SEI_MESSAGES);
     assert_eq!(sei.omitted_messages as usize, n + 1 - MAX_SEI_MESSAGES);
+    assert!(sei.has_vcl_associated());
     assert_eq!(
         sei.retained_heap_bytes(),
         MAX_SEI_MESSAGES * size_of::<SeiMessage<VvcSeiPayload>>()

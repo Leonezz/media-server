@@ -802,6 +802,118 @@ fn original_opi_is_checked_before_layer_and_temporal_rewriting() {
 }
 
 #[test]
+fn direct_sei_layer_is_checked_at_the_associated_vcl_before_extraction() {
+    let source = input();
+    let first = &source[0];
+    let direct = nal(PrefixSeiNut, &[147, 1, 18, 0x80]);
+    // §3.10 associates a prefix with the next VCL, a suffix with the
+    // preceding one. Both layer IDs exist in this AU and in the VPS.
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (index, wrong) in [
+        (7, second_layer(6, &direct)),
+        (9, direct),
+        (8, first[14].0.clone()),
+        (14, first[8].0.clone()),
+    ] {
+        let mut units = first.clone();
+        units.insert(index, (wrong, 40));
+        // An externally delimited AU has not necessarily been through the
+        // physical splitter. The invalid message may be filtered in step 3.
+        for target in [0, 1] {
+            assert!(matches!(
+                plan(&source, target).extract_au(units.clone()),
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "SEI layer disagrees with associated VCL"
+                })
+            ));
+        }
+        for (n, tag) in units {
+            assert!(splitter.push(n, tag).unwrap().is_none());
+        }
+        let mut at = None;
+        let result =
+            splitter.push_tracked(source[1][0].0.clone(), 50, |&t| at = Some(t), Err, |_| {});
+        assert!(matches!(
+            result,
+            Err(VvcCodecError::InvalidPicture {
+                reason: "SEI layer disagrees with associated VCL"
+            })
+        ));
+        assert_eq!(at, Some(40));
+    }
+
+    // A scalable nesting wrapper is not a direct declaration. It may
+    // target layer 3 while preceding the picture in layer 0. §C.6 promotes
+    // its child only in the layer 3 projection, where it now matches.
+    let nested = second_layer(6, &nal(PrefixSeiNut, &[133, 4, 0x18, 147, 1, 18, 0x80]));
+    let mut units = first.clone();
+    units.insert(7, (nested, 40));
+    for (n, tag) in units {
+        assert!(splitter.push(n, tag).unwrap().is_none());
+    }
+    let physical = splitter.finish().unwrap().unwrap();
+    for target in [0, 1] {
+        let selected = plan(&source, target);
+        let mut reader = selected.assembler().unwrap();
+        for (n, tag) in selected.extract_au(physical.units().to_vec()).unwrap() {
+            assert!(reader.push(n, tag).unwrap().is_none());
+        }
+        let au = reader.finish().unwrap().unwrap();
+        let declaration = au.units().iter().find(|(_, tag)| *tag.original() == 40);
+        if target == 0 {
+            assert!(declaration.is_none());
+        } else {
+            let (n, tag) = declaration.unwrap();
+            assert_eq!(*tag, VvcExtractionSource::Rewritten(40));
+            assert_eq!(n.header().nuh_layer_id, au.layer_id());
+            assert_eq!(n.payload().as_ref(), &[147, 1, 18, 0x80]);
+        }
+    }
+}
+
+#[test]
+fn direct_sei_requires_its_original_vcl_even_if_the_picture_is_removed() {
+    let source = input();
+    let base = plan(&source, 0);
+    let prefix = nal(PrefixSeiNut, &[147, 1, 18, 0x80]);
+    let upper = second_layer(6, &prefix);
+    let first = &source[0];
+    let removed = [first[13].clone(), first[14].clone()];
+    let mut units = vec![first[0].clone(), (upper.clone(), 30), (upper.clone(), 31)];
+    units.extend(removed.clone());
+    assert!(base.extract_au(units.clone()).unwrap().is_empty());
+    // Keep both orders. Replacing an outstanding prefix with just the
+    // most recent one, or retaining only the first, would lose a mismatch.
+    for i in [1, 2] {
+        let mut conflicting = units.clone();
+        conflicting[i].0 = prefix.clone();
+        assert!(base.extract_au(conflicting).is_err());
+    }
+    let mut dangling = removed.to_vec();
+    dangling.push((upper, 32));
+    assert!(base.extract_au(dangling).is_err());
+    let mut leading = removed.to_vec();
+    leading.reverse();
+    assert!(base.extract_au(leading).is_err());
+
+    // Neither a nested declaration for layer 0 nor its discarded VCL
+    // consumes the pending layer 3 prefix or changes the suffix's owner.
+    let nested = nal(PrefixSeiNut, &[133, 4, 0x18, 147, 1, 18, 0x80]);
+    let mut header = first[7].0.header();
+    header.nuh_reserved_zero_bit = true;
+    let discarded = VvcNalUnit::try_new(header, first[7].0.payload().clone()).unwrap();
+    units.insert(2, (nested, 33));
+    units.insert(4, (discarded.clone(), 34));
+    units.insert(6, (discarded, 35));
+    let kept = plan(&source, 1).extract_au(units).unwrap();
+    assert!(
+        kept.iter()
+            .map(|(_, tag)| *tag.original())
+            .eq([0, 30, 31, 13, 14])
+    );
+}
+
+#[test]
 fn a_partial_idr_becomes_a_refresh_au_only_in_the_selected_ols() {
     // VTM 24.0. Layer 0 retains its POC 1 TRAIL. Replace layer 3 with
     // its IDR at POC 1, retaining the original CABAC and per-plane DPH.

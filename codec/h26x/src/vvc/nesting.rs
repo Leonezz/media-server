@@ -451,7 +451,7 @@ impl Timing {
     }
 }
 
-fn vcl_associated(kind: u32) -> bool {
+pub(super) fn vcl_associated(kind: u32) -> bool {
     matches!(kind, 3 | 19 | 45 | 47 | 56 | 129 | DECODED_PICTURE_HASH | 137 | 142 | 144 | 145
         | 147..=150 | 153..=156 | 165 | 168 | 177 | 179 | 180 | 200..=202 | 204..=227)
 }

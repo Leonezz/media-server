@@ -243,7 +243,18 @@ pub(super) fn check_non_vcl_header(
             "PH or FD layer disagrees with picture",
         ));
     }
+    // §§3.10 and D.3.1. A prefix belongs to the next VCL and a suffix to
+    // the preceding one. Both have the layer of this PU's coded picture.
+    if h.nuh_layer_id != layer && vcl_associated_sei(nal) {
+        return Err(VvcCodecError::picture(
+            "SEI layer disagrees with associated VCL",
+        ));
+    }
     Ok(())
+}
+
+pub(super) fn vcl_associated_sei(nal: &VvcNalUnit) -> bool {
+    matches!(nal.syntax(), VvcSyntax::Sei(messages) if messages.has_vcl_associated())
 }
 
 fn check_aud_slice(a: &crate::VvcAud, slice: &VvcSliceHeader) -> VvcCodecResult<()> {
