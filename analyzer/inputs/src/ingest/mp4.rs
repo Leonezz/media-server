@@ -288,7 +288,15 @@ impl Mp4Records {
 
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
-        let indexed = sample.audible_samples()?;
+        if output_rate == 0 {
+            return None;
+        }
+        // Only indexed packets have a playable extent to rescale. Container
+        // ticks for unavailable packets belong to missing_audio_samples.
+        let Mp4AudioSamples::Indexed(indexed) = &sample.audio_samples else {
+            return sample.audible_samples();
+        };
+        let indexed = indexed.clone();
         if let Some(Configuration::FileAudio(config)) =
             sample.config.and_then(|id| self.configs.get(&id))
         {

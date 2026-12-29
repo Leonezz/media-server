@@ -1314,7 +1314,12 @@ can be inspected and its output properties are known.
 For local MP4, description inspection returns either a transport configuration
 or a checked USAC configuration. The latter is attached to the exact stsd slot
 and never becomes an AAC MediaFrame. Timeline edits and durations use the
-container clock. A raw access unit has no AAC raw-block syntax or PCM provider.
+container clock. The USAC frame prefix reader uses the sample's own description
+for ingestion, unit inspection and the sample subtree in mdat. Pre-roll frames
+stay within the containing access unit and keep their original bit positions.
+Only the first core's mode signals are exposed. The unresolved suffix makes
+coverage partial. A malformed prefix marks just that sample as damaged.
+USAC has no AAC raw-block syntax or PCM provider.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized
 unsupported coding tool blocks that packet. Missing or damaged media stays

@@ -575,7 +575,8 @@ pub fn build_switching_audio_mp4(usac_first: bool) -> Bytes {
     let mut payload = Vec::new();
     let mut sizes = Vec::new();
     let aac: &[&[u8]] = &[&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c], &[]];
-    let usac: &[&[u8]] = &[&[0x80]];
+    // One embedded two-byte pre-roll AU. Both CPEs use FD mode.
+    let usac: &[&[u8]] = &[&[0xc0, 0xa0, 0x20, 0x00, 0x50, 0x0a, 0x41, 0xff]];
     let chunks = if usac_first { [usac, aac] } else { [aac, usac] };
     table.stsc.entries.clear();
     table.stco.offsets.clear();

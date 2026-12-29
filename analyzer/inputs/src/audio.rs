@@ -9,8 +9,11 @@ use analyzer_core::{
 };
 use codec_aac::{
     adts::AdtsFrame,
-    mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+    mpeg4_configuration::{
+        audio_specific_config::AudioSpecificConfig, usac_specific_config::UsacConfig,
+    },
     raw_data_block::{RawDataBlockPrefix, RawDataBlockUnit, low_delay},
+    usac_frame::UsacFramePrefix,
 };
 use codec_ac3::{Ac3Config, Ac3Frame};
 use codec_common::audio::{AudioCodecCommon, AudioConfig};
@@ -102,6 +105,7 @@ pub(crate) enum TraceContext<'a> {
     Packet(PacketLayout),
     Flac(&'a codec_flac::StreamInfo),
     Alac(&'a codec_alac::SpecificConfig),
+    Usac(&'a UsacConfig),
 }
 impl Default for TraceContext<'_> {
     fn default() -> Self {
@@ -117,6 +121,9 @@ impl<'a> TraceContext<'a> {
             }
             if let Some(config) = description.alac_config() {
                 return Self::Alac(config.specific());
+            }
+            if let Some(config) = description.usac_config() {
+                return Self::Usac(config);
             }
         }
         Self::Packet(PacketLayout::for_frame(session, id))
@@ -212,10 +219,32 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
             (report.tree, report.parsed.err().map(|e| e.to_string()))
         }
         TraceContext::Packet(_) => trace::<RawDataBlockUnit>(bytes, context),
-        TraceContext::Flac(_) | TraceContext::Alac(_) => (
+        TraceContext::Flac(_) | TraceContext::Alac(_) | TraceContext::Usac(_) => (
             SyntaxTree::default(),
             Some("AAC block requires an AAC layout".into()),
         ),
+    },
+};
+const USAC_FRAME: Syntax = Syntax {
+    kind: units::USAC_FRAME,
+    target: targets::USAC_FRAME,
+    label: "USAC frame",
+    badge: "USAC",
+    configuration: false,
+    watches: &["usac_independency_flag", "num_pre_roll_frames", "core_mode"],
+    contextual: None,
+    trace: |bytes, context| {
+        let TraceContext::Usac(config) = context else {
+            return (
+                SyntaxTree::default(),
+                Some("USAC frame requires a USAC configuration".into()),
+            );
+        };
+        let report = UsacFramePrefix::inspect_bytes_with(bytes, config);
+        (
+            report.tree,
+            report.parsed.err().map(|error| error.to_string()),
+        )
     },
 };
 const OPUS_TAGS: Syntax = Syntax {
@@ -620,7 +649,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
         codec: USAC,
         common: &[],
         grammar: PacketGrammar::Mp4Only,
-        sample: None,
+        sample: Some(&USAC_FRAME),
         mp4_config: Some(&ASC),
         framing: None,
         flv: None,
