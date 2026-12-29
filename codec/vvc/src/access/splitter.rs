@@ -125,11 +125,21 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn object_mask_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.masks.update(layer, true)
     }
+    /// Local OMI carrier in the AU and its logical RBSP payload offset.
+    /// Includes partial scope when no whole-picture update is available.
+    pub fn object_mask_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.masks.source(layer, true)
+    }
 
     /// Whole-picture AR update before extraction or rewriting. Returns
     /// an index in units() and a logical RBSP payload byte offset.
     pub fn annotated_regions_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.regions.update(layer, true)
+    }
+    /// Local AR carrier in the AU and its logical RBSP payload offset.
+    /// Includes partial scope when no whole-picture update is available.
+    pub fn annotated_regions_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.regions.source(layer, true)
     }
 
     /// Local film grain source before discard or rewrite. The NAL index

@@ -4,8 +4,9 @@
 use super::{AuxiliaryPlane, SubUnitId, VvcAccessUnit, VvcPictureId};
 use codec_h26x::{VvcAuxiliaryId, VvcDepthRepresentationInfo, VvcLayerRole};
 use codec_vvc::output::{
-    VvcAlphaState, VvcFilmGrainState, VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState,
-    VvcRegionSource, VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
+    VvcAlphaSampleEnd, VvcAlphaSamples, VvcAlphaState, VvcFilmGrainState, VvcMaskIdentity,
+    VvcMaskOutput, VvcMaskPicture, VvcMaskState, VvcRegionSource, VvcRegionsOutput,
+    VvcRegionsState, VvcTrackedObject,
 };
 use codec_vvc::{VvcLayerId, access::VvcPhysicalAccessUnit};
 use std::{
@@ -46,6 +47,14 @@ pub struct VvcPresentation<S> {
     pub state: S,
 }
 
+/// SDI identifies the samples. Channel interpretation has its own lifetime.
+/// A missing end means no terminating event has been observed in this index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcAlphaLifetime {
+    pub samples: VvcAlphaSamples<VvcPictureId>,
+    pub end: Option<VvcAlphaSampleEnd<VvcPictureId>>,
+}
+
 /// Source evidence survives selection even when a message is removed.
 /// Output-order snapshots are attached only on actual picture release.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,6 +64,7 @@ pub struct VvcPictureMetadata {
     pub local: VvcAnnotationSources,
     pub film_grain: Option<VvcPresentation<VvcFilmGrainState>>,
     pub alpha_channel: Option<VvcPresentation<VvcAlphaState>>,
+    pub alpha_samples: Option<Box<VvcAlphaLifetime>>,
     pub object_masks: Option<Box<VvcMaskOutput<VvcPictureId>>>,
     pub annotated_regions: Option<Box<VvcRegionsOutput<VvcPictureId>>>,
 }
@@ -218,8 +228,8 @@ impl History {
                     layer,
                     au.layer_role(layer),
                     VvcAnnotationSources {
-                        mask: au.object_mask_update(layer).map(origin),
-                        regions: au.annotated_regions_update(layer).map(origin),
+                        mask: au.object_mask_source(layer).map(origin),
+                        regions: au.annotated_regions_source(layer).map(origin),
                         film_grain: au.film_grain_update(layer).map(origin),
                         alpha_channel: au.alpha_channel_update(layer).map(origin),
                     },
@@ -241,8 +251,8 @@ impl VvcAnnotationSources {
         origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
     ) -> Self {
         Self {
-            mask: au.object_mask_update().and_then(&origin),
-            regions: au.annotated_regions_update().and_then(&origin),
+            mask: au.object_mask_source().and_then(&origin),
+            regions: au.annotated_regions_source().and_then(&origin),
             film_grain: au.film_grain_update().and_then(&origin),
             alpha_channel: au.alpha_channel_update().and_then(origin),
         }

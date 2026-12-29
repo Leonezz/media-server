@@ -65,10 +65,20 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn object_mask_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.masks.update(layer, false)
     }
+    /// Local OMI carrier in the AU and its logical RBSP payload offset.
+    /// Includes partial scope when no whole-picture update is available.
+    pub fn object_mask_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.masks.source(layer, false)
+    }
     /// Whole-picture AR update in this projected AU only. Returns the
     /// complete AU's NAL index and the logical RBSP payload byte offset.
     pub fn annotated_regions_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.regions.update(layer, false)
+    }
+    /// Local AR carrier in the AU and its logical RBSP payload offset.
+    /// Includes partial scope when no whole-picture update is available.
+    pub fn annotated_regions_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.regions.source(layer, false)
     }
     /// Local film grain source in the entire projected AU and its RBSP
     /// payload byte offset. Includes partial scope and cancellation.
@@ -229,10 +239,20 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     pub fn object_mask_update(&self) -> Option<(usize, u32)> {
         self.targets.masks.update(self.layer_id(), false)
     }
+    /// Local OMI carrier in the AU and its logical RBSP payload offset.
+    /// Includes partial scope when no whole-picture update is available.
+    pub fn object_mask_source(&self) -> Option<(usize, u32)> {
+        self.targets.masks.source(self.layer_id(), false)
+    }
     /// Local whole-picture AR only. The NAL index addresses the entire
     /// projected AU. The offset addresses its carrier NAL's logical RBSP.
     pub fn annotated_regions_update(&self) -> Option<(usize, u32)> {
         self.targets.regions.update(self.layer_id(), false)
+    }
+    /// Local AR carrier in the AU and its logical RBSP payload offset.
+    /// Includes partial scope when no whole-picture update is available.
+    pub fn annotated_regions_source(&self) -> Option<(usize, u32)> {
+        self.targets.regions.source(self.layer_id(), false)
     }
     /// Local film grain source, including cancellation and partial scope.
     /// Index in the entire AU and logical RBSP payload byte offset.

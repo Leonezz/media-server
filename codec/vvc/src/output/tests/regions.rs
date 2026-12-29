@@ -282,6 +282,7 @@ fn omitted_identities_keep_sharing_and_sources_without_promoting_subpicture_upda
     multi.push(nal(VvcNaluType::EobNut, &[]));
     let aus = assemble(multi);
     assert_eq!(aus[0].annotated_regions_update(), None);
+    assert_eq!(aus[0].annotated_regions_source(), Some((2, 6)));
     let events = release(&aus);
     assert_eq!(events.len(), 2);
     assert!(events.iter().all(|e| e.state == VvcRegionsState::Unknown));

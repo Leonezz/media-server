@@ -204,6 +204,101 @@ fn vvc_film_grain_pictures_follow_display_order_and_keep_their_original_messages
 }
 
 #[test]
+fn vvc_alpha_channel_uses_the_surviving_carrier_and_reports_partial_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("aci.vvc");
+    let path = file.to_str().unwrap();
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    let ols = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
+    // After C.6, only the copy in layer 3 survives. Original SDI declares
+    // layer 3 as alpha, but the selected OLS omits its primary layer 0.
+    for (message, state) in [
+        (&[165, 4, 4, 0, 32, 5][..], "signalled"),
+        (&[165, 1, 0xc0], "cancelled"),
+    ] {
+        let prefix = [
+            0,
+            0,
+            0,
+            1,
+            0,
+            0xb9,
+            208,
+            6,
+            5,
+            0,
+            0,
+            48,
+            16,
+            0,
+            133,
+            1 + message.len() as u8,
+            0x30,
+        ];
+        let repeat = [0, 0, 0, 1, 3, 0xb9];
+        std::fs::write(
+            &file,
+            [
+                &ols[..210],
+                &prefix,
+                message,
+                &[0x80],
+                &ols[210..569],
+                &repeat,
+                message,
+                &[0x80],
+                &ols[569..],
+                &eob,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let query = report(&["query", "pictures", path, "--vvc-operating-point", "1:0"]);
+        let rows = query["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0]["vvc_alpha_channel_update"],
+            json!({"unit_id":7,"record":7,"rbsp_byte":13})
+        );
+        for (i, row) in rows.iter().enumerate() {
+            assert!(row.get("vvc_alpha_samples").is_none());
+            if i == 0 || state == "signalled" {
+                assert_eq!(row["vvc_alpha_channel"]["state"], state);
+                assert_eq!(
+                    row["vvc_alpha_channel"]["source"],
+                    json!({"unit_id":14,"record":14,"rbsp_byte":2})
+                );
+            } else {
+                assert!(row.get("vvc_alpha_channel").is_none());
+            }
+        }
+    }
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-subpic-id31.vvc");
+    // SDI plus scalable nesting limited to one subpicture. Persistence may
+    // carry the unknown state, never the payload's whole-picture values.
+    let partial = [
+        0, 0, 0, 1, 0, 0xb9, 208, 6, 5, 0, 0, 16, 16, 0, 133, 8, 0x5a, 0xe0, 165, 4, 0, 0, 0x80,
+        0x78, 0x80,
+    ];
+    std::fs::write(
+        &file,
+        [&stream[..135], &partial, &stream[135..], &eob].concat(),
+    )
+    .unwrap();
+    let query = report(&["query", "displays", path]);
+    let rows = query["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(
+            row["vvc_alpha_channel"],
+            json!({
+                "state":"unknown","source":{"unit_id":2,"record":2,"rbsp_byte":14}
+            })
+        );
+    }
+}
+
+#[test]
 fn vvc_alpha_channel_retains_selected_and_delayed_sources_across_two_layers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aci.vvc");
@@ -245,6 +340,21 @@ fn vvc_alpha_channel_retains_selected_and_delayed_sources_across_two_layers() {
         assert_eq!(rows.len(), count);
         let cancelled = if count == 6 { 2 } else { 1 };
         for (i, picture) in rows.iter().enumerate() {
+            if count == 6 && i % 2 == 1 {
+                let end = if let Some(next) = rows.get(i + 2) {
+                    json!({"reason":"replaced","record":next["record"],"unit_id":next["record"]})
+                } else {
+                    json!({"reason":"end_of_bitstream"})
+                };
+                assert_eq!(
+                    picture["vvc_alpha_samples"],
+                    json!({
+                        "layer_id":1, "associated_primary_layers":[0], "end":end
+                    })
+                );
+            } else {
+                assert!(picture.get("vvc_alpha_samples").is_none());
+            }
             if i < cancelled {
                 assert_eq!(picture["vvc_alpha_channel_update"], start);
             } else if i == cancelled {
@@ -269,6 +379,10 @@ fn vvc_alpha_channel_retains_selected_and_delayed_sources_across_two_layers() {
         for event in events {
             let picture = &rows[event["picture"].as_u64().unwrap() as usize];
             assert_eq!(event["origin_record"], picture["record"]);
+            assert_eq!(
+                event.get("vvc_alpha_samples"),
+                picture.get("vvc_alpha_samples")
+            );
             assert_eq!(
                 event.get("vvc_alpha_channel"),
                 picture.get("vvc_alpha_channel")

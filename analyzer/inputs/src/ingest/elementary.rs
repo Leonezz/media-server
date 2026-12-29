@@ -28,10 +28,12 @@ mod av2_metadata;
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
-pub use codec_vvc::output::{VvcAlphaState, VvcFilmGrainState, VvcMaskState, VvcRegionsState};
+pub use codec_vvc::output::{
+    VvcAlphaSampleEnd, VvcAlphaState, VvcFilmGrainState, VvcMaskState, VvcRegionsState,
+};
 pub use vvc_metadata::{
-    VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPictureMetadata, VvcPresentation,
-    VvcSeiSource,
+    VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPictureMetadata,
+    VvcPresentation, VvcSeiSource,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -819,8 +821,8 @@ impl AssemblyIndex {
                 unit: SubUnitId(frame.coded.start as u32),
                 field: pu.field_info().map(|(nal, _)| au.units()[nal].1),
                 local: VvcAnnotationSources {
-                    mask: pu.object_mask_update().and_then(origin),
-                    regions: pu.annotated_regions_update().and_then(origin),
+                    mask: pu.object_mask_source().and_then(origin),
+                    regions: pu.annotated_regions_source().and_then(origin),
                     film_grain: pu.film_grain_update().and_then(origin),
                     alpha_channel: pu.alpha_channel_update().and_then(origin),
                 },
@@ -871,6 +873,25 @@ impl AssemblyIndex {
                 source: event.source.id.local.alpha_channel,
                 state: event.state,
             });
+        }
+        for event in batch.alpha_samples {
+            use codec_vvc::output::VvcAlphaSampleEvent;
+            match event {
+                VvcAlphaSampleEvent::Activated(samples) => {
+                    self.vvc_output_metadata(samples.id).alpha_samples =
+                        Some(Box::new(VvcAlphaLifetime { samples, end: None }));
+                }
+                VvcAlphaSampleEvent::Ended { samples, reason } => {
+                    let active = self
+                        .vvc_output_metadata(samples.id)
+                        .alpha_samples
+                        .as_mut()
+                        .expect("alpha samples activated before end");
+                    debug_assert_eq!(active.samples, samples);
+                    debug_assert!(active.end.is_none());
+                    active.end = Some(reason);
+                }
+            }
         }
         for event in batch.object_masks {
             let metadata = self.vvc_output_metadata(event.id);

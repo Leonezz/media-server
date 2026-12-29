@@ -7,8 +7,8 @@ use analyzer_core::{
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::ingest::elementary::{
-    FrameSyntax, VvcAlphaState, VvcAnnotation, VvcFilmGrainState, VvcMaskState, VvcPictureMetadata,
-    VvcProjection, VvcRegionsState, VvcSeiSource, assemblies,
+    FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcFilmGrainState, VvcMaskState,
+    VvcPictureMetadata, VvcProjection, VvcRegionsState, VvcSeiSource, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -481,6 +481,22 @@ fn vvc_metadata_fields(s: &AnalysisSession, row: &mut Value, metadata: &VvcPictu
         row["vvc_sdi"] = json!({
             "source": source(origin),
             "aux_id": metadata.auxiliary_id(),
+        });
+    }
+    if let Some(active) = &metadata.alpha_samples {
+        let end = active.end.map(|reason| match reason {
+            VvcAlphaSampleEnd::ReplacedBy(id) => json!({
+                "reason":"replaced", "record":id.frame, "unit_id":id.unit,
+            }),
+            VvcAlphaSampleEnd::EndOfClvs(layer) => {
+                json!({"reason":"end_of_clvs","layer_id":layer.get()})
+            }
+            VvcAlphaSampleEnd::EndOfBitstream => json!({"reason":"end_of_bitstream"}),
+        });
+        row["vvc_alpha_samples"] = json!({
+            "layer_id":active.samples.layer_id.get(),
+            "associated_primary_layers":active.samples.associated_primary_layers().map(|layer| layer.get()).collect::<Vec<_>>(),
+            "end":end,
         });
     }
     if let Some(origin) = metadata.local.alpha_channel {

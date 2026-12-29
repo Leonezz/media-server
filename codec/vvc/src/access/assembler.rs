@@ -446,12 +446,26 @@ impl<T> VvcAccessUnit<T> {
             .masks
             .update(self.picture.header.nuh_layer_id, false)
     }
+    /// Local OMI carrier in the AU and its logical RBSP payload offset.
+    /// Includes partial scope when no whole-picture update is available.
+    pub fn object_mask_source(&self) -> Option<(usize, u32)> {
+        self.targets
+            .masks
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     /// Whole-picture AR update (including cancellation) in this AU only.
     /// Returns the units() index and logical RBSP payload byte offset.
     pub fn annotated_regions_update(&self) -> Option<(usize, u32)> {
         self.targets
             .regions
             .update(self.picture.header.nuh_layer_id, false)
+    }
+    /// Local AR carrier in the AU and its logical RBSP payload offset.
+    /// Includes partial scope when no whole-picture update is available.
+    pub fn annotated_regions_source(&self) -> Option<(usize, u32)> {
+        self.targets
+            .regions
+            .source(self.picture.header.nuh_layer_id, false)
     }
     /// Local film grain source, including cancellation and partial scope.
     /// The pair addresses units() and the logical RBSP payload byte.
