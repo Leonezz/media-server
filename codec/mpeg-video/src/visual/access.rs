@@ -82,6 +82,7 @@ pub struct AccessUnit<'a> {
     plane: &'a Plane,
     index: usize,
     range: &'a Range<usize>,
+    starts_layer: bool,
     reset: bool,
     ended: bool,
 }
@@ -89,6 +90,7 @@ pub struct AccessUnit<'a> {
 impl<'a> AccessUnit<'a> {
     pub fn plan(headers: &'a Headers, current: Option<&Configuration>) -> VideoResult<Self> {
         let (mut input, configuration) = Input::bind(headers, current)?;
+        let starts_layer = input.index != 0;
         let group = if let Some(Header::Group(group)) = input.peek() {
             input.advance_with_user_data();
             Some(available(group)?)
@@ -139,6 +141,7 @@ impl<'a> AccessUnit<'a> {
             plane,
             index,
             range: &unit.range,
+            starts_layer,
             reset,
             ended,
         })
@@ -160,6 +163,10 @@ impl<'a> AccessUnit<'a> {
     /// Byte range in the original sample including the VOP start code.
     pub fn plane_range(&self) -> Range<usize> {
         self.range.clone()
+    }
+    /// A VOL was transmitted, even if its parameters are unchanged.
+    pub fn starts_layer(&self) -> bool {
+        self.starts_layer
     }
     pub fn resets_references(&self) -> bool {
         self.reset

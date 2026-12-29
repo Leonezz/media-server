@@ -19,9 +19,9 @@ use yams_diagnostics::Diagnostic;
 
 // FFmpeg, 32x16 at 8 Hz, -bf 2 -q:v 3. The bright bar at x=0..8 in
 // FIRST shrinks by two columns per display step. The other MB is skipped.
-const FUTURE: &[u8] = b"\0\0\x01\xb6\x57\xc0\xcb\x82\x0d";
-const EARLY: &[u8] = b"\0\0\x01\xb6\x93\x81\x93\x7f";
-const LATE: &[u8] = b"\0\0\x01\xb6\x95\x81\x93\x7f";
+pub(super) const FUTURE: &[u8] = b"\0\0\x01\xb6\x57\xc0\xcb\x82\x0d";
+pub(super) const EARLY: &[u8] = b"\0\0\x01\xb6\x93\x81\x93\x7f";
+pub(super) const LATE: &[u8] = b"\0\0\x01\xb6\x95\x81\x93\x7f";
 
 fn anchors() -> Decoder {
     let mut d = decoder(&rectangular_vol(8, 32, 16, false, false));
@@ -30,7 +30,7 @@ fn anchors() -> Decoder {
     d
 }
 
-fn bar(frame: &DecodedFrame, width: usize) {
+pub(super) fn bar(frame: &DecodedFrame, width: usize) {
     for row in frame.visible_rows(Luma) {
         assert!(row[..width].iter().all(|&v| v == 128), "{row:?}");
         assert!(row[width..].iter().all(|&v| v == 32), "{row:?}");
@@ -367,14 +367,50 @@ fn a_leading_implicit_run_is_filled_only_after_the_first_valid_explicit_motion()
     }
 }
 
+// FFmpeg I, 32x32 at 8 Hz, -q:v 3. Each macroblock starts with
+// eight columns of 128 followed by eight of 32.
+const FOUR_BLOCKS: &[u8] =
+    b"\0\0\x01\xb6\x11\x81\xc6\xc1\x3e\xdf\xc6\x0e\x00\x4f\xb7\xf1\xb6\xdf\xc6\xdb\x7e";
+
+#[test]
+fn deferred_copies_can_cross_a_row_and_be_cancelled_partway() {
+    let mut d = decoder(&rectangular_vol(8, 32, 32, false, false));
+    let past = d.decode(FOUR_BLOCKS, || false).unwrap();
+    let mut p = predictive::prefix(1, false);
+    p.extend([(3, 7), (4, 7), (2, 3)]); // three skips, then explicit zero
+    d.decode(&syntax(0xb6, &p)[..], || false).unwrap();
+    let mut bits = prefix(1, 1, false, 3);
+    bits.extend([(2, 1), (4, 1), (5, 0b00101)]); // forward dx=+2
+    let sample = syntax(0xb6, &bits);
+    let mut checks = 0;
+    assert!(matches!(
+        d.decode(&sample[..], || {
+            checks += 1;
+            checks == 7 // second deferred copy
+        }),
+        Err(VideoError::Cancelled)
+    ));
+    let frame = d.decode(&sample[..], || false).unwrap();
+    for (y, (row, source)) in frame
+        .visible_rows(Luma)
+        .zip(past.visible_rows(Luma))
+        .enumerate()
+    {
+        if y < 16 {
+            assert_eq!(row, source);
+        } else {
+            assert_eq!(&row[..16], &source[..16]);
+            assert_eq!(&row[16..31], &source[17..]);
+            assert_eq!(row[31], source[31]);
+        }
+    }
+}
+
 #[test]
 fn first_direct_or_skipped_macroblock_resets_predictors_on_a_new_row() {
-    // FFmpeg I, 32x32 at 8 Hz, -q:v 3. Each macroblock starts with
-    // eight columns of 128 followed by eight of 32.
-    let raw = b"\0\0\x01\xb6\x11\x81\xc6\xc1\x3e\xdf\xc6\x0e\x00\x4f\xb7\xf1\xb6\xdf\xc6\xdb\x7e";
     for skipped in [false, true] {
         let mut d = decoder(&rectangular_vol(8, 32, 32, false, false));
-        let past = d.decode(&raw[..], || false).unwrap();
+        let past = d.decode(FOUR_BLOCKS, || false).unwrap();
         let mut p = predictive::prefix(1, false);
         for index in 0..4 {
             if index == 2 && skipped {

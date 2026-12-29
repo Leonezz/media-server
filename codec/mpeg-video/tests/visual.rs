@@ -15,6 +15,9 @@ mod intra;
 mod pictures;
 #[path = "visual/predictive.rs"]
 mod predictive;
+#[cfg(feature = "decode")]
+#[path = "visual/samples.rs"]
+mod samples;
 mod support;
 
 use bytes::Bytes;

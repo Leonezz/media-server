@@ -319,3 +319,24 @@ fn a_readable_but_partitioned_vol_never_reuses_the_old_combined_layer() {
         })
     ));
 }
+
+#[test]
+fn an_inherited_context_cannot_hide_out_of_order_configuration_headers() {
+    let current = configuration(VOL);
+    for raw in [
+        [SEQUENCE, SEQUENCE, VOL, I].concat(),
+        [VISUAL, SEQUENCE, VOL, I].concat(),
+        [OBJECT, VISUAL, VOL, I].concat(),
+        [GOV, VOL, I].concat(),
+        [VOL, SEQUENCE, VOL, I].concat(),
+    ] {
+        let headers = check(&raw, current.context()).0;
+        assert!(matches!(
+            AccessUnit::plan(&headers, Some(&current)),
+            Err(VideoError::Invalid {
+                field: "visual start_code",
+                ..
+            })
+        ));
+    }
+}
