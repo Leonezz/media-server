@@ -7,7 +7,7 @@ use stun_formats::{
 };
 use wire_codec::{ByteCursor, StructSchema, WireInspect, WireSchema};
 
-pub const ATTR_CONNECTION_ID: u16 = 0x002A;
+pub use stun_formats::attributes::turn::ATTR_CONNECTION_ID;
 
 /// TURN `CONNECTION-ID` attribute (0x002A) identifying a peer TCP data connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
@@ -18,6 +18,7 @@ pub const ATTR_CONNECTION_ID: u16 = 0x002A;
 )]
 pub struct ConnectionId {
     /// 32-bit unsigned identifier assigned by the server to a peer TCP connection.
+    #[wire(domain = Identifier)]
     pub id: u32,
 }
 

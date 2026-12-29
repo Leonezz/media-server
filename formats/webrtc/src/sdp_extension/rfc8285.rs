@@ -23,14 +23,66 @@ pub const EXTMAP_URI_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_RTP_STREAM_ID;
 /// RFC 8852 §4.2: `RepairedRtpStreamId` SDES RTP header extension URI for Simulcast RTX packets.
 pub const EXTMAP_URI_REPAIRED_RTP_STREAM_ID: &str = RTP_HDREXT_SDES_REPAIRED_RTP_STREAM_ID;
 
+wire_codec::value_table! {
+    ExtMapDirection, "sdp.extmap.direction", media_standards::RFC8285, "5",
+    [
+        (Text("inactive"), Assigned, "inactive", "The extension is neither sent nor received."),
+        (Text("recvonly"), Assigned, "recvonly", "The extension is only received."),
+        (Text("sendonly"), Assigned, "sendonly", "The extension is only sent."),
+        (Text("sendrecv"), Assigned, "sendrecv", "The extension can be sent and received."),
+    ]
+}
+
+// Include the two WebRTC extension URIs alongside the shared RTP registrations.
+struct ExtensionUri;
+
+impl wire_codec::InspectValues for ExtensionUri {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use iana_formats::rtp_parameters::RtpHeaderExtensionInfo;
+        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+        const REGISTERED: &ValueTable = RtpHeaderExtensionInfo::TABLE;
+        const COUNT: usize = REGISTERED.entries().len();
+        const TWCC_REFS: &[wire_codec::SpecRef] =
+            &[media_standards::TWCC_01.reference(RefRole::ValueTable, None)];
+        const ENTRIES: [ValueInfo; COUNT + 2] = {
+            let mut entries = [ValueInfo {
+                key: ValueKey::Text(EXTMAP_URI_ABS_SEND_TIME),
+                label: "Absolute send time",
+                summary: Some("24-bit absolute send timestamp in 6.18 format."),
+                status: ValueStatus::Assigned,
+                refs: &[],
+            }; COUNT + 2];
+            entries[1] = ValueInfo {
+                key: ValueKey::Text(EXTMAP_URI_TRANSPORT_WIDE_CC),
+                label: "Transport-wide congestion control",
+                summary: Some("Packet sequence number shared across the transport."),
+                status: ValueStatus::Assigned,
+                refs: TWCC_REFS,
+            };
+            let mut i = 0;
+            while i < COUNT {
+                entries[i + 2] = REGISTERED.entries()[i];
+                i += 1;
+            }
+            ValueTable::sorted(entries)
+        };
+        static TABLE: ValueTable = ValueTable::new("webrtc.extmap.uri", REGISTERED.refs, &ENTRIES);
+        &TABLE
+    };
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_extmap", spec = media_standards::RFC8285, syntax = "5")]
 pub struct ExtMap {
     /// Local numeric RTP header extension identifier bound to the extension URI in RTP packets.
+    #[wire(domain = Negotiated)]
     pub id: u16,
     /// Optional slash-delimited direction qualifier (sendonly, recvonly, sendrecv, or inactive) for this extension mapping.
+    #[wire(values = ExtMapDirection)]
     pub direction: Option<String>,
     /// Extension URI identifying the RTP header extension format bound to the numeric identifier.
+    #[wire(values = ExtensionUri)]
     pub uri: String,
 }
 

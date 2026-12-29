@@ -1,14 +1,16 @@
 //! MOQT §9.1 options are KVPs spanning the SETUP body. They do not use
 //! the counted message parameter grammar of §9.19.
 use bytes::{Bytes, BytesMut};
-use wire_codec::{ByteCursor, ByteWriter, InspectLabel, WireEncode, WireInspect, WireSchema};
+use wire_codec::{
+    ByteCursor, ByteWriter, InspectLabel, InspectValues, WireEncode, WireInspect, WireSchema,
+};
 
 use super::AuthToken;
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     transport::{
         kvp::{
-            RawKeyValuePair, RawParamValue, decode_key_value_pairs, decode_value,
+            GREASE_START, RawKeyValuePair, RawParamValue, decode_key_value_pairs, decode_value,
             encode_single_stream_kvps,
         },
         messages::DEFAULT_MAX_CONTROL_MESSAGE_SIZE,
@@ -19,7 +21,7 @@ use crate::{
 #[wire(name = "moqt_control_limit", spec = media_standards::MOQT_23, syntax = "9.1.8")]
 struct ControlLimit {
     /// Maximum control message size accepted by the endpoint, in bytes.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     max_control_message_size: u64,
 }
 
@@ -36,6 +38,25 @@ pub enum SetupOption {
     MaxControlMessageSize(u64),
     /// Unrecognized options, including repeated grease types, have no semantics.
     Unknown(RawKeyValuePair),
+}
+
+wire_codec::value_table! {
+    SetupOptionType, "moqt.23.setup_option", media_standards::MOQT_23, "16.4",
+    [
+        (Exact(SetupOption::KEY_PATH), Assigned, "PATH", "Resource path for a native QUIC session."),
+        (Exact(SetupOption::KEY_AUTHORIZATION_TOKEN), Assigned, "AUTHORIZATION_TOKEN", "Carries a session authorization token or token alias."),
+        (Exact(SetupOption::KEY_MAX_AUTH_TOKEN_CACHE_SIZE), Assigned, "MAX_AUTH_TOKEN_CACHE_SIZE", "Sets the maximum token cache size."),
+        (Exact(SetupOption::KEY_AUTHORITY), Assigned, "AUTHORITY", "Authority for a native QUIC session."),
+        (Exact(SetupOption::KEY_MAX_FILTER_RANGES), Assigned, "MAX_FILTER_RANGES", "Limits the number of filter ranges."),
+        (Exact(SetupOption::KEY_MOQT_IMPLEMENTATION), Assigned, "MOQT_IMPLEMENTATION", "Identifies the peer implementation."),
+        (Exact(SetupOption::KEY_MAX_REQUEST_UPDATES), Assigned, "MAX_REQUEST_UPDATES", "Limits concurrent updates on each request stream."),
+        (Exact(SetupOption::KEY_MAX_CONTROL_MESSAGE_SIZE), Assigned, "MAX_CONTROL_MESSAGE_SIZE", "Limits the size of a control message."),
+        (Exact(GREASE_START), Reserved, "Reserved", "First reserved grease identifier."),
+    ]
+}
+
+impl InspectValues for SetupOption {
+    const TABLE: &'static wire_codec::ValueTable = SetupOptionType::TABLE;
 }
 
 impl std::fmt::Debug for SetupOption {
@@ -173,7 +194,7 @@ impl SetupOption {
 
     pub(crate) fn decode_options<C: ByteCursor>(c: &mut C) -> MoqFormatResult<Vec<Self>> {
         let mut previous = None;
-        decode_key_value_pairs(c, "setup.options", |c, key, len| {
+        decode_key_value_pairs(c, "setup.options", Some(Self::TABLE), |c, key, len| {
             if previous == Some(key) && key != Self::KEY_AUTHORIZATION_TOKEN && Self::known(key) {
                 return Err(MoqFormatError::InvalidField("duplicate SETUP option"));
             }

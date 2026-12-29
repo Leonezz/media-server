@@ -143,26 +143,32 @@ impl HeaderInteger {
 )]
 #[wire_computed(
     key_id,
+    domain = Identifier,
     doc = "Decoded key identifier derived from K or extended KID bytes."
 )]
 #[wire_computed(
     counter,
+    domain = Numeric,
     doc = "Decoded frame counter derived from C or extended CTR bytes."
 )]
 #[wire_transient(
     x_extended_kid,
+    domain = Flag,
     doc = "Set for the extended key identifier representation."
 )]
 #[wire_transient(
     k_kid_or_len,
-    doc = "Inline key identifier or extended byte count minus one."
+    domain = Contextual,
+    doc = "Inline key identifier when X is clear, otherwise the extended KID byte count minus one."
 )]
-#[wire_transient(y_extended_ctr, doc = "Set for the extended counter representation.")]
-#[wire_transient(c_ctr_or_len, doc = "Inline counter or extended byte count minus one.")]
+#[wire_transient(y_extended_ctr, domain = Flag, doc = "Set for the extended counter representation.")]
+#[wire_transient(c_ctr_or_len, domain = Contextual, doc = "Inline counter when Y is clear, otherwise the extended CTR byte count minus one.")]
 pub struct SFrameHeader {
     /// Key identifier, including its exact extended representation when present.
+    #[wire(domain = Bytes)]
     kid_bytes: HeaderInteger,
     /// Frame counter, including its exact extended representation when present.
+    #[wire(domain = Bytes)]
     ctr_bytes: HeaderInteger,
 }
 
@@ -272,10 +278,13 @@ impl InspectLabel for RedactedTag {
 #[wire(name = "sframe_packet", spec = media_standards::RFC9605, syntax = "4.2")]
 pub struct SFramePacket {
     /// Unencrypted SFrame header carrying key identifier and counter.
+    #[wire(domain = Structure)]
     pub header: SFrameHeader,
     /// Encrypted media payload bytes (including authentication tag when cipher suite is unspecified).
+    #[wire(domain = Opaque)]
     pub ciphertext: Bytes,
     /// Trailing authentication tag bytes separated according to the active cipher suite.
+    #[wire(domain = Bytes)]
     pub auth_tag: Option<RedactedTag>,
 }
 

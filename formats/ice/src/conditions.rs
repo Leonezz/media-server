@@ -5,11 +5,13 @@ use wire_codec::{FieldSpec, StructSchema, TextCursor, TextInspect, WireCodecErro
 /// An entity-tag retains its exact quoted spelling for the next PATCH.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "ice_entity_tag", spec = media_standards::RFC9110, syntax = "8.8.3")]
-#[wire_transient(padding, doc = "HTTP optional whitespace.")]
+#[wire_transient(padding, domain = Reserved, doc = "HTTP optional whitespace.")]
 pub struct IceEntityTag {
     /// Presence of the case-sensitive weak validator prefix.
+    #[wire(domain = Flag)]
     weak: bool,
     /// Quoted opaque tag, including both delimiters.
+    #[wire(domain = Identifier)]
     quoted: String,
 }
 
@@ -83,11 +85,12 @@ impl TextInspect for IceEntityTag {
 /// A single If-Match field, either a wildcard or a list of opaque tags.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "ice_if_match", spec = media_standards::RFC9110, syntax = "13.1.1")]
-#[wire_transient(wildcard, doc = "Asterisk instead of an entity-tag list.")]
-#[wire_transient(comma, doc = "List separator outside a quoted tag.")]
-#[wire_transient(padding, doc = "HTTP optional whitespace.")]
+#[wire_transient(wildcard, domain = Fixed, doc = "Asterisk instead of an entity-tag list.")]
+#[wire_transient(comma, domain = Fixed, doc = "List separator outside a quoted tag.")]
+#[wire_transient(padding, domain = Reserved, doc = "HTTP optional whitespace.")]
 pub struct IceIfMatch {
     /// None selects the wildcard. A list retains strong and weak validators in order.
+    #[wire(domain = Structure)]
     tags: Option<Vec<IceEntityTag>>,
 }
 

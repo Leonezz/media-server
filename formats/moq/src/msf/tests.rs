@@ -9,6 +9,81 @@ fn delta(raw: &str) -> MsfCatalogDelta {
 }
 
 #[test]
+fn track_and_patch_share_the_same_value_domains_and_registries() {
+    use wire_codec::ValueDomain;
+
+    let snapshot = MsfTrack::SCHEMA.items;
+    let patch = MsfTrackPatch::SCHEMA.items;
+    assert_eq!((snapshot.len(), patch.len()), (42, 44));
+    for field in snapshot {
+        let other = patch.iter().find(|p| p.name == field.name).unwrap();
+        assert!(field.semantics.domain.is_some(), "{}", field.name);
+        assert_eq!(
+            field.semantics.domain, other.semantics.domain,
+            "{}",
+            field.name
+        );
+        assert_eq!(
+            field.semantics.values, other.semantics.values,
+            "{}",
+            field.name
+        );
+    }
+    for field in [
+        MsfTrackPatch::F.parent_name,
+        MsfTrackPatch::F.parent_namespace,
+    ] {
+        assert_eq!(
+            field.descriptor().semantics.domain,
+            Some(ValueDomain::Identifier)
+        );
+    }
+    for (field, raw, count) in [
+        (MsfTrack::F.packaging, "loc", 6),
+        (MsfTrackPatch::F.role, "signlanguage", 11),
+        (MsfTrack::F.encryption_scheme, "moq-secure-objects", 1),
+        (
+            MsfTrackPatch::F.cipher_suite,
+            "aes-128-ctr-hmac-sha256-80",
+            3,
+        ),
+        (
+            MsfAccessibility::F.scheme,
+            "urn:scte:dash:cc:cea-708:2015",
+            2,
+        ),
+        (MsfInitSource::F.kind, "object-property", 3),
+        (MsfOperation::F.op, "clone", 4),
+    ] {
+        let table = field.descriptor().semantics.values.unwrap();
+        assert_eq!(table.entries().len(), count);
+        assert!(table.lookup_text(raw).is_some(), "{raw}");
+        assert!(table.lookup_text("org.example.custom").is_none());
+    }
+    let raw = r#"{"version":"draft-02","tracks":[{"name":"s","packaging":"org.example.custom","isLive":false,"mimeType":"audio/opus"}]}"#;
+    let report = MsfCatalogDocument::inspect_text(raw);
+    let MsfCatalogDocument::Snapshot(catalog) = report.parsed.unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        catalog.tracks[0].packaging,
+        MsfPackaging::Custom("org.example.custom".into())
+    );
+    let mime = report.tree.find_by_path("tracks.item[0].mimeType").unwrap();
+    assert!(
+        mime.desc
+            .semantics
+            .values
+            .unwrap()
+            .lookup_text("audio/opus")
+            .is_some()
+    );
+    // The original private JSON token stays redacted even with a static table.
+    assert!(mime.value_info().is_none());
+    assert!(!format!("{:?}", report.tree).contains("org.example.custom"));
+}
+
+#[test]
 fn msf_member_names_and_extensions_roundtrip_by_object_ordinal() {
     let raw = r#"{"version":"draft-02", "PRIVATE\u0020一":"重复", "tr\u0061cks":[{"name":"一","vendor":42,"packaging":"loc","isLive":true, "extra":42,
         "authInfo":{"PRIVATE-Z":{"token":"PRIVATE-1"},"PRIVATE-A":{}}}], "vendor":"重复"}"#;

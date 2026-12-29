@@ -7,14 +7,41 @@ use sdp_formats::{
     errors::SDPError,
 };
 
+wire_codec::value_table! {
+    FeedbackPayload, "sdp.rtcp_fb.payload_type", media_standards::RFC4585, "4.2",
+    [
+        (Text("*"), Assigned, "All payload types", "Feedback applies to every payload type in the media description."),
+    ]
+}
+
+wire_codec::value_table! {
+    FeedbackType, "sdp.rtcp_fb.type", media_standards::IANA_SDP_PARAMETERS, None,
+    [
+        (Text("3gpp-delay-budget"), Assigned, "3gpp-delay-budget", "Available or requested delay budget."),
+        (Text("3gpp-roi-arbitrary"), Assigned, "3gpp-roi-arbitrary", "Region of interest selected by the endpoint."),
+        (Text("3gpp-roi-predefined"), Assigned, "3gpp-roi-predefined", "Region of interest chosen from predefined regions."),
+        (Text("3gpp-viewport"), Assigned, "3gpp-viewport", "Viewport feedback for panoramic video."),
+        (Text("ack"), Assigned, "ack", "Positive acknowledgement."),
+        (Text("app"), Assigned, "app", "Application-defined feedback."),
+        (Text("ccm"), Assigned, "ccm", "Codec control command or indication."),
+        (Text("goog-remb"), Assigned, "goog-remb", "WebRTC extension reporting the receiver's bitrate estimate."),
+        (Text("nack"), Assigned, "nack", "Negative acknowledgement."),
+        (Text("transport-cc"), Assigned, "transport-cc", "WebRTC extension reporting transport-wide packet reception."),
+        (Text("trr-int"), Assigned, "trr-int", "Minimum receiver report interval."),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_rtcp_fb", spec = media_standards::RFC4585, syntax = "4.2")]
 pub struct RtcpFb {
-    /// Payload type string (numeric PT like `"96"` or wildcard `"*"`).
+    /// A decimal payload type uses the media section's negotiated mapping, while "*" matches every payload type.
+    #[wire(domain = Negotiated, values = FeedbackPayload)]
     pub payload_type: String,
     /// RTCP feedback type token (such as nack, ack, ccm, or transport-cc) enabled for the bound payload type.
+    #[wire(values = FeedbackType, reference(spec = media_standards::TWCC_01, role = informative), reference(spec = media_standards::REMB_03, role = informative))]
     pub fb_type: String,
     /// Optional feedback subtype and trailing parameters qualifying fb_type (such as pli under nack or fir under ccm).
+    #[wire(domain = Contextual)]
     pub param: Option<String>,
 }
 

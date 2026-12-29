@@ -34,6 +34,171 @@ pub const SCTP_CHUNK_FORWARD_TSN: u8 = 192;
 pub const SCTP_PARAM_STATE_COOKIE: u16 = 0x0007;
 pub const SCTP_PARAM_FORWARD_TSN_SUPPORTED: u16 = 0xC000;
 
+wire_codec::value_table! {
+    SctpChunkType, "sctp.chunk_type", media_standards::IANA_SCTP_PARAMETERS, None,
+    [
+        (Exact(SCTP_CHUNK_DATA as u64), Assigned, "DATA", "Carries part or all of a user message."),
+        (Exact(SCTP_CHUNK_INIT as u64), Assigned, "INIT", "Starts association setup."),
+        (Exact(SCTP_CHUNK_INIT_ACK as u64), Assigned, "INIT ACK", "Acknowledges the initiation and supplies a cookie."),
+        (Exact(SCTP_CHUNK_SACK as u64), Assigned, "SACK", "Reports received chunks and gaps."),
+        (Exact(SCTP_CHUNK_HEARTBEAT as u64), Assigned, "HEARTBEAT", "Checks a path to a peer."),
+        (Exact(SCTP_CHUNK_HEARTBEAT_ACK as u64), Assigned, "HEARTBEAT ACK", "Echoes the heartbeat to confirm reachability."),
+        (Exact(SCTP_CHUNK_ABORT as u64), Assigned, "ABORT", "Ends an association immediately."),
+        (Exact(SCTP_CHUNK_SHUTDOWN as u64), Assigned, "SHUTDOWN", "Starts graceful shutdown."),
+        (Exact(SCTP_CHUNK_SHUTDOWN_ACK as u64), Assigned, "SHUTDOWN ACK", "Acknowledges graceful shutdown."),
+        (Exact(SCTP_CHUNK_ERROR as u64), Assigned, "ERROR", "Reports operational errors."),
+        (Exact(SCTP_CHUNK_COOKIE_ECHO as u64), Assigned, "COOKIE ECHO", "Returns the peer's state cookie."),
+        (Exact(SCTP_CHUNK_COOKIE_ACK as u64), Assigned, "COOKIE ACK", "Acknowledges the state cookie."),
+        (Exact(12), Reserved, "ECNE", "Reserved for explicit congestion notification echo."),
+        (Exact(13), Reserved, "CWR", "Reserved for congestion window reduction."),
+        (Exact(14), Assigned, "SHUTDOWN COMPLETE", "Completes the shutdown exchange."),
+        (Exact(15), Assigned, "AUTH", "Authenticates chunks in this packet."),
+        (Range(16, 62), Unassigned, "Unassigned", "No chunk type is registered for this code space."),
+        (Exact(63), Reserved, "Reserved", "Reserved for IETF chunk extensions."),
+        (Exact(64), Assigned, "I-DATA", "Carries user data with support for message interleaving."),
+        (Exact(65), Assigned, "DTLS", "Temporary DTLS chunk assignment in this registry edition."),
+        (Range(66, 126), Unassigned, "Unassigned", "No chunk type is registered for this code space."),
+        (Exact(127), Reserved, "Reserved", "Reserved for IETF chunk extensions."),
+        (Exact(128), Assigned, "ASCONF-ACK", "Acknowledges an address configuration change."),
+        (Exact(129), Unassigned, "Unassigned", "No chunk type is registered for this code space."),
+        (Exact(SCTP_CHUNK_RECONFIG as u64), Assigned, "RE-CONFIG", "Reconfigures streams or sequence numbers."),
+        (Exact(131), Unassigned, "Unassigned", "No chunk type is registered for this code space."),
+        (Exact(132), Assigned, "PAD", "Adds padding to an SCTP packet."),
+        (Range(133, 190), Unassigned, "Unassigned", "No chunk type is registered for this code space."),
+        (Exact(191), Reserved, "Reserved", "Reserved for IETF chunk extensions."),
+        (Exact(SCTP_CHUNK_FORWARD_TSN as u64), Assigned, "FORWARD-TSN", "Advances the receiver beyond abandoned data."),
+        (Exact(193), Assigned, "ASCONF", "Requests changes to association addresses."),
+        (Exact(194), Assigned, "I-FORWARD-TSN", "Advances beyond abandoned interleaved messages."),
+        (Range(195, 254), Unassigned, "Unassigned", "No chunk type is registered for this code space."),
+        (Exact(255), Reserved, "Reserved", "Reserved for IETF chunk extensions."),
+    ]
+}
+
+wire_codec::value_table! {
+    SctpParameterType, "sctp.parameter_type", media_standards::IANA_SCTP_PARAMETERS, None,
+    [
+        (Exact(1), Assigned, "Heartbeat Info", "Information to return in a heartbeat acknowledgement."),
+        (Range(2, 4), Unassigned, "Unassigned", "No parameter type is registered for this code space."),
+        (Exact(5), Assigned, "IPv4 Address", "IPv4 address of an endpoint."),
+        (Exact(6), Assigned, "IPv6 Address", "IPv6 address of an endpoint."),
+        (Exact(SCTP_PARAM_STATE_COOKIE as u64), Assigned, "State Cookie", "Association state for the peer to echo."),
+        (Exact(8), Assigned, "Unrecognized Parameter", "Copies a parameter that the receiver did not recognize."),
+        (Exact(9), Assigned, "Cookie Preservative", "Requests an increase in the valid cookie lifetime."),
+        (Exact(10), Unassigned, "Unassigned", "No parameter type is registered for this code space."),
+        (Exact(11), Assigned, "Host Name Address", "Host name of an endpoint."),
+        (Exact(12), Assigned, "Supported Address Types", "Address types accepted by this endpoint."),
+        (Exact(13), Assigned, "Outgoing SSN Reset Request", "Requests an outgoing stream sequence number reset."),
+        (Exact(14), Assigned, "Incoming SSN Reset Request", "Requests an incoming stream sequence number reset."),
+        (Exact(15), Assigned, "SSN/TSN Reset Request", "Requests a reset of both stream and transport sequence numbers."),
+        (Exact(16), Assigned, "Re-configuration Response", "Returns the result of a reconfiguration request."),
+        (Exact(17), Assigned, "Add Outgoing Streams Request", "Requests more outbound streams."),
+        (Exact(18), Assigned, "Add Incoming Streams Request", "Requests more inbound streams."),
+        (Range(19, 0x7fff), Unassigned, "Unassigned", "No parameter type is registered for this code space."),
+        (Exact(0x8000), Reserved, "ECN Capable", "Reserved for congestion notification capability."),
+        (Exact(0x8001), Assigned, "Zero Checksum Acceptable", "Signals support for a zero SCTP checksum."),
+        (Exact(0x8002), Assigned, "Random", "Random value for chunk authentication."),
+        (Exact(0x8003), Assigned, "Chunk List", "Identifies chunks requiring authentication."),
+        (Exact(0x8004), Assigned, "Requested HMAC Algorithm", "Lists supported message authentication algorithms."),
+        (Exact(0x8005), Assigned, "Padding", "Adds parameter padding."),
+        (Exact(0x8006), Assigned, "DTLS Key Management", "Temporary DTLS key management assignment in this registry edition."),
+        (Exact(0x8007), Unassigned, "Unassigned", "No parameter type is registered for this code space."),
+        (Exact(0x8008), Assigned, "Supported Extensions", "Lists extension chunk types supported by the sender."),
+        (Range(0x8009, 0xbfff), Unassigned, "Unassigned", "No parameter type is registered for this code space."),
+        (Exact(SCTP_PARAM_FORWARD_TSN_SUPPORTED as u64), Assigned, "Forward TSN Supported", "Signals partial reliability support."),
+        (Exact(0xc001), Assigned, "Add IP Address", "Adds an address to the association."),
+        (Exact(0xc002), Assigned, "Delete IP Address", "Removes an address from the association."),
+        (Exact(0xc003), Assigned, "Error Cause Indication", "Identifies a failed address operation and its cause."),
+        (Exact(0xc004), Assigned, "Set Primary Address", "Requests a change of primary address."),
+        (Exact(0xc005), Assigned, "Success Indication", "Reports a successful address operation."),
+        (Exact(0xc006), Assigned, "Adaptation Layer Indication", "Identifies the adaptation layer in use."),
+        (Range(0xc007, 0xfffe), Unassigned, "Unassigned", "No parameter type is registered for this code space."),
+        (Exact(0xffff), Reserved, "Reserved", "Reserved for IETF chunk extensions."),
+    ]
+}
+
+wire_codec::value_table! {
+    SctpPayloadProtocol, "sctp.ppid", media_standards::IANA_SCTP_PARAMETERS, None,
+    [
+        (Exact(0), Reserved, "Reserved", "Reserved by SCTP when no upper-layer identifier is specified."),
+        (Exact(1), Assigned, "IUA", "ISDN Q.921 user adaptation."),
+        (Exact(2), Assigned, "M2UA", "MTP Level 2 user adaptation."),
+        (Exact(3), Assigned, "M3UA", "MTP Level 3 user adaptation."),
+        (Exact(4), Assigned, "SUA", "SCCP user adaptation."),
+        (Exact(5), Assigned, "M2PA", "MTP Level 2 peer-to-peer adaptation."),
+        (Exact(6), Assigned, "V5UA", "V5.2 user adaptation."),
+        (Exact(7), Assigned, "H.248", "Gateway control using H.248."),
+        (Exact(8), Assigned, "BICC/Q.2150.3", "Bearer-independent call control signalling."),
+        (Exact(9), Assigned, "TALI", "Transport adapter layer interface."),
+        (Exact(10), Assigned, "DUA", "DPNSS/DASS 2 user adaptation."),
+        (Exact(11), Assigned, "ASAP", "Aggregate server access."),
+        (Exact(12), Assigned, "ENRP", "Endpoint handlespace redundancy."),
+        (Exact(13), Assigned, "H.323", "H.323 signalling over SCTP."),
+        (Exact(14), Assigned, "Q.IPC/Q.2150.3", "IP connection control signalling."),
+        (Exact(15), Assigned, "SIMCO", "Middlebox communication using SIMCO."),
+        (Exact(16), Assigned, "DDP Segment Chunk", "Direct data placement segment."),
+        (Exact(17), Assigned, "DDP Stream Session Control", "Direct data placement session control."),
+        (Exact(18), Assigned, "S1AP", "3GPP S1 application signalling."),
+        (Exact(19), Assigned, "RUA", "3GPP RANAP user adaptation."),
+        (Exact(20), Assigned, "HNBAP", "3GPP Home Node B application signalling."),
+        (Exact(21), Assigned, "ForCES-HP", "High-priority ForCES traffic."),
+        (Exact(22), Assigned, "ForCES-MP", "Medium-priority ForCES traffic."),
+        (Exact(23), Assigned, "ForCES-LP", "Low-priority ForCES traffic."),
+        (Exact(24), Assigned, "SBc-AP", "3GPP SBc application signalling."),
+        (Exact(25), Assigned, "NBAP", "3GPP Node B application signalling."),
+        (Exact(26), Unassigned, "Unassigned", "No payload protocol is registered for this identifier."),
+        (Exact(27), Assigned, "X2AP", "3GPP X2 application signalling."),
+        (Exact(28), Assigned, "IRCP", "Inter-router capability signalling."),
+        (Exact(29), Assigned, "LCS-AP", "3GPP location services application signalling."),
+        (Exact(30), Assigned, "MPICH2", "MPICH2 message passing."),
+        (Exact(31), Assigned, "SABP", "Service area broadcast signalling."),
+        (Exact(32), Assigned, "FGP", "Fractal generator protocol."),
+        (Exact(33), Assigned, "PPP", "Ping pong protocol."),
+        (Exact(34), Assigned, "CALCAPP", "CalcApp protocol."),
+        (Exact(35), Assigned, "SSP", "Scripting service protocol."),
+        (Exact(36), Assigned, "NPMP-CONTROL", "NetPerfMeter control messages."),
+        (Exact(37), Assigned, "NPMP-DATA", "NetPerfMeter measurement data."),
+        (Exact(38), Assigned, "ECHO", "Echo service."),
+        (Exact(39), Assigned, "DISCARD", "Discard service."),
+        (Exact(40), Assigned, "DAYTIME", "Daytime service."),
+        (Exact(41), Assigned, "CHARGEN", "Character generator service."),
+        (Exact(42), Assigned, "3GPP RNA", "3GPP RNA signalling."),
+        (Exact(43), Assigned, "3GPP M2AP", "3GPP M2 application signalling."),
+        (Exact(44), Assigned, "3GPP M3AP", "3GPP M3 application signalling."),
+        (Exact(45), Assigned, "SSH", "Secure Shell over SCTP."),
+        (Exact(46), Assigned, "Diameter", "Diameter payload in a DATA chunk."),
+        (Exact(47), Assigned, "Diameter over DTLS", "Diameter payload protected by DTLS."),
+        (Exact(48), Assigned, "R14P", "BER-encoded ASN.1 R14P messages."),
+        (Exact(49), Assigned, "GDT", "Generic data transfer."),
+        (Exact(crate::dcep::PPID_DCEP as u64), Assigned, "WebRTC DCEP", "Data channel establishment message."),
+        (Exact(crate::dcep::PPID_WEBRTC_STRING as u64), Assigned, "WebRTC String", "UTF-8 text on a data channel."),
+        (Exact(52), Deprecated, "WebRTC Binary Partial", "Legacy partial binary message."),
+        (Exact(crate::dcep::PPID_WEBRTC_BINARY as u64), Assigned, "WebRTC Binary", "Binary data channel message."),
+        (Exact(54), Deprecated, "WebRTC String Partial", "Legacy partial text message."),
+        (Exact(55), Assigned, "3GPP PUA", "3GPP PUA signalling."),
+        (Exact(crate::dcep::PPID_WEBRTC_STRING_EMPTY as u64), Assigned, "WebRTC String Empty", "Empty text message on a data channel."),
+        (Exact(crate::dcep::PPID_WEBRTC_BINARY_EMPTY as u64), Assigned, "WebRTC Binary Empty", "Empty binary message on a data channel."),
+        (Exact(58), Assigned, "3GPP XwAP", "Xw application signalling."),
+        (Exact(59), Assigned, "3GPP Xw-Control Plane", "Xw control plane messages."),
+        (Exact(60), Assigned, "3GPP NGAP", "NG application signalling."),
+        (Exact(61), Assigned, "3GPP XnAP", "Xn application signalling."),
+        (Exact(62), Assigned, "3GPP F1AP", "F1 application signalling."),
+        (Exact(63), Assigned, "HTTP/SCTP", "HTTP over SCTP."),
+        (Exact(64), Assigned, "3GPP E1AP", "E1 application signalling."),
+        (Exact(65), Assigned, "ELE2", "ELE2 lawful interception messages."),
+        (Exact(66), Assigned, "3GPP NGAP over DTLS", "NG signalling protected by DTLS."),
+        (Exact(67), Assigned, "3GPP XnAP over DTLS", "Xn signalling protected by DTLS."),
+        (Exact(68), Assigned, "3GPP F1AP over DTLS", "F1 signalling protected by DTLS."),
+        (Exact(69), Assigned, "3GPP E1AP over DTLS", "E1 signalling protected by DTLS."),
+        (Exact(70), Assigned, "E2-CP", "O-RAN E2 control plane."),
+        (Exact(71), Assigned, "O-RAN D2", "O-RAN D2 messages."),
+        (Exact(72), Assigned, "E2-DU", "O-RAN E2 distributed unit."),
+        (Exact(73), Assigned, "3GPP W1AP", "W1 application signalling."),
+        (Range(74, 4241), Unassigned, "Unassigned", "No payload protocol is registered for these identifiers."),
+        (Exact(4242), Assigned, "DTLS Chunk Key Management", "Carries DTLS chunk key management messages."),
+        (Range(4243, u32::MAX as u64), Unassigned, "Unassigned", "No payload protocol is registered for these identifiers."),
+    ]
+}
+
 pub type SctpResult<T> = Result<T, SctpError>;
 
 #[derive(Debug, Error)]
@@ -103,15 +268,18 @@ pub enum SctpInitParam {
 #[wire(name = "sctp_init_param_raw", spec = media_standards::RFC9260, syntax = "3.2.1")]
 #[wire_transient(
     padding,
+    domain = Reserved,
     doc = "Zero-byte padding aligning the parameter to a 4-byte boundary."
 )]
 struct SctpInitParamRaw {
     /// Parameter type identifier.
-    #[wire(hex)]
+    #[wire(values = SctpParameterType, hex)]
     param_type: u16,
     /// Total parameter length in bytes including the 4-byte type and length header.
+    #[wire(domain = Numeric)]
     length: u16,
-    /// Parameter value bytes excluding trailing alignment padding.
+    /// Parameter type selects a state cookie, an empty capability indicator, or extension data.
+    #[wire(domain = Contextual)]
     value: Bytes,
 }
 
@@ -181,28 +349,37 @@ impl SctpInitParam {
 #[wire(name = "sctp_data_chunk", spec = media_standards::RFC9260, syntax = "3.3.1")]
 #[wire_scope(
     flags_byte,
-    doc = "Chunk flags byte containing reserved bits and U, B, and E flags."
+    doc = "Chunk flags byte containing the I, U, B, and E flags and four unassigned bits."
 )]
 #[wire_transient(
     reserved_flags,
-    doc = "Reserved upper five flag bits in the DATA chunk header."
+    domain = Bitmask,
+    doc = "The low bit of this five-bit field requests an immediate SACK (I), with four unassigned bits above it."
 )]
 pub struct SctpDataChunk {
     /// Unordered delivery flag allowing delivery without stream sequence ordering.
+    #[wire(domain = Flag)]
     pub unordered: bool,
     /// Beginning fragment flag marking the first fragment of a user message.
+    #[wire(domain = Flag)]
     pub beginning: bool,
     /// Ending fragment flag marking the last fragment of a user message.
+    #[wire(domain = Flag)]
     pub ending: bool,
     /// Transmission sequence number uniquely identifying this DATA chunk.
+    #[wire(domain = Numeric)]
     pub tsn: u32,
     /// Stream identifier to which the user data belongs.
+    #[wire(domain = Identifier)]
     pub stream_id: u16,
     /// Stream sequence number ordering messages within the stream.
+    #[wire(domain = Numeric)]
     pub stream_seq: u16,
     /// Payload protocol identifier passed transparently to upper layers.
+    #[wire(values = SctpPayloadProtocol)]
     pub ppid: u32,
     /// User payload bytes carried by this DATA chunk fragment.
+    #[wire(domain = Opaque)]
     pub user_data: Bytes,
 }
 
@@ -211,17 +388,22 @@ pub struct SctpDataChunk {
 #[wire(name = "sctp_init_chunk", spec = media_standards::RFC9260, syntax = "3.3.2")]
 pub struct SctpInitChunk {
     /// Verification tag value the peer must place in outgoing packets for this association.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub initiate_tag: u32,
     /// Advertised receiver window credit in bytes.
+    #[wire(domain = Numeric)]
     pub a_rwnd: u32,
     /// Number of outbound streams requested by the sender.
+    #[wire(domain = Numeric)]
     pub num_outbound_streams: u16,
     /// Maximum number of inbound streams the sender supports.
+    #[wire(domain = Numeric)]
     pub num_inbound_streams: u16,
     /// Initial transmission sequence number chosen by the sender.
+    #[wire(domain = Numeric)]
     pub initial_tsn: u32,
     /// Optional TLV parameters attached to the INIT or INIT ACK chunk.
+    #[wire(domain = Structure)]
     pub params: Vec<SctpInitParam>,
 }
 
@@ -230,8 +412,10 @@ pub struct SctpInitChunk {
 #[wire(name = "sctp_gap_ack_block", spec = media_standards::RFC9260, syntax = "3.3.4")]
 pub struct SctpGapAckBlock {
     /// Starting offset relative to cumulative TSN ack for acknowledged chunks.
+    #[wire(domain = Numeric)]
     pub start_offset: u16,
     /// Ending offset relative to cumulative TSN ack for acknowledged chunks.
+    #[wire(domain = Numeric)]
     pub end_offset: u16,
 }
 
@@ -240,20 +424,26 @@ pub struct SctpGapAckBlock {
 #[wire(name = "sctp_sack_chunk", spec = media_standards::RFC9260, syntax = "3.3.4")]
 #[wire_transient(
     num_gap_blocks,
+    domain = Numeric,
     doc = "Number of Gap Ack Block entries following the fixed header."
 )]
 #[wire_transient(
     num_dup_tsns,
+    domain = Numeric,
     doc = "Number of duplicate TSN entries following the Gap Ack Blocks."
 )]
 pub struct SctpSackChunk {
     /// Highest TSN up to which all preceding chunks have been received.
+    #[wire(domain = Numeric)]
     pub cum_tsn_ack: u32,
     /// Updated advertised receiver window credit in bytes.
+    #[wire(domain = Numeric)]
     pub a_rwnd: u32,
     /// Out-of-order acknowledged TSN ranges relative to cumulative TSN ack.
+    #[wire(domain = Structure)]
     pub gap_ack_blocks: Vec<SctpGapAckBlock>,
     /// TSNs received more than once since the previous SACK.
+    #[wire(domain = Numeric)]
     pub dup_tsns: Vec<u32>,
 }
 
@@ -262,8 +452,10 @@ pub struct SctpSackChunk {
 #[wire(name = "sctp_forward_tsn_stream", spec = media_standards::RFC3758, syntax = "3.2")]
 pub struct SctpForwardTsnStream {
     /// Stream identifier affected by the cumulative TSN advancement.
+    #[wire(domain = Identifier)]
     pub stream_id: u16,
     /// New highest stream sequence number for skipped ordered messages.
+    #[wire(domain = Numeric)]
     pub stream_seq: u16,
 }
 
@@ -272,8 +464,10 @@ pub struct SctpForwardTsnStream {
 #[wire(name = "sctp_forward_tsn_chunk", spec = media_standards::RFC3758, syntax = "3.2")]
 pub struct SctpForwardTsnChunk {
     /// New cumulative TSN replacing abandoned messages.
+    #[wire(domain = Numeric)]
     pub new_cum_tsn: u32,
     /// Stream and sequence pairs impacted by abandoned ordered messages.
+    #[wire(domain = Structure)]
     pub streams: Vec<SctpForwardTsnStream>,
 }
 
@@ -335,6 +529,7 @@ pub enum SctpChunk {
 #[wire(name = "sctp_shutdown_chunk", spec = media_standards::RFC9260, syntax = "3.3.8")]
 struct SctpShutdownChunk {
     /// Highest TSN up to which all preceding chunks have been received.
+    #[wire(domain = Numeric)]
     cum_tsn_ack: u32,
 }
 
@@ -343,16 +538,21 @@ struct SctpShutdownChunk {
 #[wire(name = "sctp_chunk_frame", spec = media_standards::RFC9260, syntax = "3.2")]
 #[wire_transient(
     padding,
+    domain = Reserved,
     doc = "Zero-byte padding aligning the chunk to a 4-byte boundary."
 )]
 struct SctpChunkFrame {
     /// Chunk type identifier.
+    #[wire(values = SctpChunkType)]
     chunk_type: u8,
-    /// Chunk-specific flag bits.
+    /// Flags selected by chunk type, including the reflected verification tag bit (T) on ABORT and SHUTDOWN COMPLETE.
+    #[wire(domain = Bitmask)]
     flags: u8,
     /// Total chunk length in bytes including the 4-byte header and excluding padding.
+    #[wire(domain = Numeric)]
     length: u16,
-    /// Chunk value bytes bounded by the declared chunk length.
+    /// Chunk body selected by its type and bounded by the declared length.
+    #[wire(domain = Structure)]
     body: Bytes,
 }
 
@@ -776,16 +976,19 @@ impl SctpChunk {
 #[wire(name = "sctp_packet", spec = media_standards::RFC9260, syntax = "3.1")]
 pub struct SctpPacket {
     /// SCTP source port number identifying the sending endpoint.
+    #[wire(domain = Identifier)]
     pub src_port: u16,
     /// SCTP destination port number identifying the receiving endpoint.
+    #[wire(domain = Identifier)]
     pub dst_port: u16,
     /// Association verification tag validating the packet belongs to the session.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub verification_tag: u32,
     /// Little-endian Castagnoli CRC-32C checksum covering the entire SCTP packet.
-    #[wire(hex)]
+    #[wire(domain = Bytes, hex)]
     pub checksum: u32,
     /// Sequence of SCTP chunks following the common header.
+    #[wire(domain = Structure)]
     pub chunks: Vec<SctpChunk>,
 }
 

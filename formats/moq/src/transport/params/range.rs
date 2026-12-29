@@ -8,6 +8,7 @@ use wire_codec::{ByteCursor, ByteWriter, FieldSpec, WireSchema};
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     transport::error_codes::RequestErrorCode,
+    transport::kvp::PropertyType,
 };
 
 use super::{MessageParameter, ParameterType};
@@ -16,8 +17,10 @@ use super::{MessageParameter, ParameterType};
 #[wire(name = "moqt_filter_range", spec = media_standards::MOQT_23, syntax = "8.6")]
 pub struct FilterRange {
     /// Offset from the preceding end, or zero for the first range's origin.
+    #[wire(domain = Numeric)]
     pub start_delta: u64,
     /// Inclusive end minus this start. Only the final range can omit it.
+    #[wire(domain = Numeric)]
     pub end_delta: Option<u64>,
 }
 
@@ -25,10 +28,13 @@ pub struct FilterRange {
 #[wire(name = "moqt_range_filter", spec = media_standards::MOQT_23, syntax = "3.3.2", syntax = "8.6")]
 pub struct RangeFilter {
     /// Identifier grouping filters that must all match within the same filter set.
+    #[wire(domain = Identifier)]
     pub set_id: u8,
-    /// Present only for object and track property filters.
+    /// Property code for object or track filters. Only even codes have numeric values suitable for a range.
+    #[wire(values = PropertyType, reference(spec = media_standards::LOC_05, role = informative, clause = "2.3"))]
     pub property_type: Option<u64>,
     /// Ordered, inclusive value ranges expressed as deltas from the preceding boundary.
+    #[wire(domain = Structure)]
     pub ranges: Vec<FilterRange>,
 }
 

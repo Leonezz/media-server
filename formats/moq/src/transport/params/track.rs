@@ -2,12 +2,15 @@
 //! with the message so unknown values and the precise immutable bytes survive.
 use std::time::Duration;
 
-use wire_codec::{ByteCursor, ByteReader};
+use wire_codec::{ByteCursor, ByteReader, InspectValues};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     primitives::PublisherPriority,
-    transport::kvp::{RawKeyValuePair, RawParamValue, decode_key_value_pairs, decode_value},
+    transport::kvp::{
+        PropertyType, RawKeyValuePair, RawParamValue, decode_key_value_pairs, decode_value,
+        is_grease,
+    },
 };
 
 use super::GroupOrder;
@@ -38,25 +41,30 @@ impl TrackPropertySummary {
     pub const PRIOR_GROUP_ID_GAP: u64 = 0x3C;
     pub const PRIOR_OBJECT_ID_GAP: u64 = 0x3E;
     const MANDATORY: std::ops::RangeInclusive<u64> = 0x4000..=0x7fff;
-    const GREASE_START: u64 = 0x9D;
-    const GREASE_STRIDE: u64 = 0x7F;
 
     pub fn is_mandatory(key: u64) -> bool {
-        Self::MANDATORY.contains(&key)
-            && !(key - Self::GREASE_START).is_multiple_of(Self::GREASE_STRIDE)
+        Self::MANDATORY.contains(&key) && !is_grease(key)
     }
 
     /// Validate connection-level constraints on the field that carries the
     /// offending value. Only the request owner can act on track-local errors.
     pub(crate) fn decode<C: ByteCursor>(c: &mut C) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-        decode_key_value_pairs(c, "track_properties", |c, key, len| {
-            if let (Self::IMMUTABLE_PROPERTIES, Some(len)) = (key, len) {
-                let (raw, _) =
-                    c.sub_bytes_with_raw(RawKeyValuePair::F.value, len, Self::decode_immutable)?;
-                return RawKeyValuePair::odd(key, raw);
-            }
-            Self::read_value(c, key, len)
-        })
+        decode_key_value_pairs(
+            c,
+            "track_properties",
+            Some(PropertyType::TABLE),
+            |c, key, len| {
+                if let (Self::IMMUTABLE_PROPERTIES, Some(len)) = (key, len) {
+                    let (raw, _) = c.sub_bytes_with_raw(
+                        RawKeyValuePair::F.value,
+                        len,
+                        Self::decode_immutable,
+                    )?;
+                    return RawKeyValuePair::odd(key, raw);
+                }
+                Self::read_value(c, key, len)
+            },
+        )
     }
 
     fn read_value<C: ByteCursor>(
@@ -76,7 +84,12 @@ impl TrackPropertySummary {
     // KVP boundary marks the track malformed (§10.7), whereas a decoded
     // numeric value outside its permitted range is fatal (§§10.4–10.6).
     fn decode_immutable<C: ByteCursor>(c: &mut C) -> MoqFormatResult<Option<Vec<RawKeyValuePair>>> {
-        match decode_key_value_pairs(c, "immutable.track_properties", Self::read_value) {
+        match decode_key_value_pairs(
+            c,
+            "immutable.track_properties",
+            Some(PropertyType::TABLE),
+            Self::read_value,
+        ) {
             Ok(nested) => Ok(Some(nested)),
             Err(error @ MoqFormatError::KeyValueFormatting(_)) => Err(error),
             Err(_) => {

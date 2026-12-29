@@ -35,13 +35,13 @@ pub use publish::{
 #[wire(name = "publish_namespace", spec = media_standards::MOQT_23, syntax = "9.13")]
 pub struct PublishNamespaceRequest {
     /// Identifier assigned to this namespace announcement by its publisher.
-    #[wire(semantics = "6.4.2.1")]
+    #[wire(domain = Identifier, semantics = "6.4.2.1")]
     pub request_id: RequestId,
     /// Namespace prefix under which the sender offers tracks.
-    #[wire(syntax = "8.7")]
+    #[wire(domain = Structure, syntax = "8.7")]
     pub namespace: TrackNamespace,
     /// Parameters applying to this announcement, including any authorization tokens.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
@@ -49,13 +49,13 @@ pub struct PublishNamespaceRequest {
 #[wire(name = "subscribe_namespace", spec = media_standards::MOQT_23, syntax = "9.14")]
 pub struct SubscribeNamespaceRequest {
     /// Identifier of the namespace discovery subscription.
-    #[wire(semantics = "6.4.2.1")]
+    #[wire(domain = Identifier, semantics = "6.4.2.1")]
     pub request_id: RequestId,
     /// Tuple prefix matched against advertised namespaces. An empty tuple matches all.
-    #[wire(syntax = "8.7")]
+    #[wire(domain = Structure, syntax = "8.7")]
     pub namespace_prefix: TrackNamespace,
     /// Authorization and other parameters of this discovery subscription.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
@@ -63,10 +63,10 @@ pub struct SubscribeNamespaceRequest {
 #[wire(name = "namespace", spec = media_standards::MOQT_23, syntax = "9.15")]
 pub struct NamespaceMessage {
     /// Namespace fields remaining after the current subscription prefix.
-    #[wire(syntax = "8.7")]
+    #[wire(domain = Structure, syntax = "8.7")]
     pub namespace_suffix: TrackNamespace,
     /// Parameters associated with this advertised namespace.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
@@ -74,7 +74,7 @@ pub struct NamespaceMessage {
 #[wire(name = "namespace_done", spec = media_standards::MOQT_23, syntax = "9.16")]
 pub struct NamespaceDoneMessage {
     /// Suffix of the previously advertised namespace being withdrawn.
-    #[wire(syntax = "8.7")]
+    #[wire(domain = Structure, syntax = "8.7")]
     pub namespace_suffix: TrackNamespace,
 }
 
@@ -82,6 +82,7 @@ pub struct NamespaceDoneMessage {
 #[wire(name = "publish_skipped", spec = media_standards::MOQT_23, syntax = "9.18")]
 pub struct PublishSkippedMessage {
     /// Namespace suffix followed by the complete track name.
+    #[wire(domain = Structure)]
     pub track_suffix: FullTrackName,
 }
 
@@ -89,13 +90,13 @@ pub struct PublishSkippedMessage {
 #[wire(name = "track_status", spec = media_standards::MOQT_23, syntax = "9.12")]
 pub struct TrackStatusRequest {
     /// Identifier of this one-shot track status query.
-    #[wire(semantics = "6.4.2.1")]
+    #[wire(domain = Identifier, semantics = "6.4.2.1")]
     pub request_id: RequestId,
     /// Namespace and track name whose status is requested.
-    #[wire(semantics = "2.4")]
+    #[wire(domain = Structure, semantics = "2.4")]
     pub track: FullTrackName,
     /// Parameters for this query, independent of any active subscription.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
@@ -103,10 +104,10 @@ pub struct TrackStatusRequest {
 #[wire(name = "request_update", spec = media_standards::MOQT_23, syntax = "9.5")]
 pub struct RequestUpdateMessage {
     /// Fresh identifier for this update on the original request stream.
-    #[wire(semantics = "6.4.2.1")]
+    #[wire(domain = Identifier, semantics = "6.4.2.1")]
     pub request_id: RequestId,
     /// Changes to apply in order. Omitted parameters retain their prior values.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 

@@ -6,10 +6,29 @@ use wire_codec::{
 };
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
+use crate::transport::kvp::GREASE_START;
+
+wire_codec::value_table! {
+    AliasOperation, "moqt.23.token_alias", media_standards::MOQT_23, "16.5",
+    [
+        (Exact(AuthToken::DELETE), Assigned, "DELETE", "Removes a cached token alias."),
+        (Exact(AuthToken::REGISTER), Assigned, "REGISTER", "Binds a token value to a session alias."),
+        (Exact(AuthToken::USE_ALIAS), Assigned, "USE_ALIAS", "References a cached token by alias."),
+        (Exact(AuthToken::USE_VALUE), Assigned, "USE_VALUE", "Supplies a token without caching it."),
+    ]
+}
+
+wire_codec::value_table! {
+    TokenType, "moqt.23.token_type", media_standards::MOQT_23, "16.6",
+    [
+        (Exact(0), Reserved, "Reserved", "The client and receiver negotiate this unregistered token type out of band."),
+        (Exact(GREASE_START), Reserved, "Reserved", "First reserved grease identifier."),
+    ]
+}
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "auth_token", spec = media_standards::MOQT_23, syntax = "8.9")]
-#[wire_transient(alias_type, doc = "Token cache operation discriminator.")]
+#[wire_transient(alias_type, values = AliasOperation, doc = "Token cache operation discriminator.")]
 pub enum AuthToken {
     Delete {
         alias: u64,
@@ -39,15 +58,18 @@ impl std::fmt::Debug for AuthToken {
 #[wire(name = "token_reference", spec = media_standards::MOQT_23, syntax = "8.9")]
 struct TokenReference {
     /// Session-scoped index used to register, reference or delete a token.
+    #[wire(domain = Identifier)]
     alias: u64,
 }
 
 #[derive(WireSchema)]
 #[wire(name = "token_value", spec = media_standards::MOQT_23, syntax = "8.9")]
 struct TokenValue {
-    /// Format identifier for the following authorization token.
+    /// Zero indicates an unregistered type negotiated out of band. The sequence 0x9d + 0x7f × N is reserved for greasing.
+    #[wire(values = TokenType)]
     token_type: u64,
-    /// Opaque token octets extending to the end of this option or parameter.
+    /// Credential octets compared as a whole with the token type for uniqueness after alias resolution.
+    #[wire(domain = Bytes)]
     token_value: Bytes,
 }
 

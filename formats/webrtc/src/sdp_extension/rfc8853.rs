@@ -81,16 +81,20 @@ impl fmt::Display for SimulcastStream {
 #[wire(name = "sdp_simulcast", spec = media_standards::RFC8853, syntax = "5.1")]
 #[wire_transient(
     direction,
+    values = RidDirection,
     doc = "Direction keyword ('send' or 'recv', each at most once) selecting which simulcast stream list follows."
 )]
 #[wire_transient(
     list,
+    domain = Text,
     doc = "Stream-list token expected after a direction keyword, recorded when missing before send/recv dispatch."
 )]
 pub struct Simulcast {
     /// Outgoing simulcast stream slots (semicolon-separated) of comma-separated RID alternatives, with optional "~" pause prefix.
+    #[wire(domain = Structure)]
     pub send: Vec<SimulcastStream>,
     /// Incoming simulcast stream slots (semicolon-separated) of comma-separated RID alternatives, with optional "~" pause prefix.
+    #[wire(domain = Structure)]
     pub recv: Vec<SimulcastStream>,
 }
 

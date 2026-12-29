@@ -157,6 +157,11 @@ fn setup_options_are_delta_kvps_bounded_by_the_entire_frame() {
         if raw[2] == 11 {
             assert_eq!(setup.path(), Some("/a"));
             assert_eq!(setup.authority(), Some("ab"));
+            let authority = report
+                .tree
+                .find_by_path("message_payload.options.entry[1].resolved_key")
+                .unwrap();
+            assert_eq!(authority.meaning.as_deref(), Some("AUTHORITY"));
             assert_eq!(setup.implementation(), Some("v"));
         }
     }
@@ -219,6 +224,29 @@ fn setup_options_are_delta_kvps_bounded_by_the_entire_frame() {
 }
 
 #[test]
+fn token_type_zero_selects_an_unregistered_format_by_agreement() {
+    let raw = [3, 0, 0xff];
+    let report = AuthToken::inspect_slice(&raw);
+    assert_eq!(
+        report.parsed.unwrap(),
+        AuthToken::decode_exact(&raw[..]).unwrap()
+    );
+    coverage(&report.tree, raw.len());
+    let kind = report.tree.find_by_path("token_type").unwrap();
+    assert_eq!(kind.span, BitSpan::from_byte_range(1, 2));
+    let info = kind.value_info().unwrap();
+    assert_eq!(info.status, wire_codec::ValueStatus::Reserved);
+    let summary = info.summary.unwrap();
+    assert!(summary.contains("unregistered") && summary.contains("out of band"));
+    let table = kind.desc.semantics.values.unwrap();
+    assert!(table.lookup(1).is_none());
+    assert_eq!(
+        table.lookup(0x9d).unwrap().status,
+        wire_codec::ValueStatus::Reserved
+    );
+}
+
+#[test]
 fn nested_authorization_tokens_are_bounded_and_redacted() {
     for raw in [
         &[0, 0x80, 0x80][..],
@@ -230,12 +258,38 @@ fn nested_authorization_tokens_are_bounded_and_redacted() {
         assert_eq!(token.encode_to_bytes().unwrap().as_ref(), raw);
         let report = AuthToken::inspect_slice(raw);
         assert_eq!(report.parsed.unwrap(), token);
+        let operation = report
+            .tree
+            .find_by_path("alias_type")
+            .unwrap()
+            .value_info()
+            .unwrap();
+        assert_eq!(
+            operation.label,
+            ["DELETE", "REGISTER", "USE_ALIAS", "USE_VALUE"][raw[0] as usize]
+        );
         coverage(&report.tree, raw.len());
     }
     let setup = b"\xaf\x00\x0b\x03\x09\x03\x01PRIVATE";
     let inspected = ControlStreamMessage::inspect_slice(setup);
     let message = inspected.parsed.unwrap();
     assert!(!format!("{message:?}").contains("PRIVATE"));
+    coverage(&inspected.tree, setup.len());
+    let credential = inspected
+        .tree
+        .find_by_path("message_payload.options.entry[0].value.token_value")
+        .unwrap();
+    assert_eq!(credential.coding, wire_codec::BitCoding::Blob);
+    assert_eq!(
+        credential.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Bytes)
+    );
+    assert_eq!(
+        credential.value,
+        SyntaxValue::BytesRange { start: 7, len: 7 }
+    );
+    assert!(credential.meaning.is_none());
+    assert!(!format!("{:?}", inspected.tree).contains("PRIVATE"));
     let node = inspected
         .tree
         .find_by_path("message_payload.options.entry[0].value.token_type")
@@ -566,7 +620,16 @@ fn responses_and_notifications_are_correlated_only_by_stream() {
         assert!(!msg.is_request_initiator());
         assert_eq!(msg.message_type(), expected);
     }
-    for kind in [0x18, 0x1e] {
+    for kind in [0x01, 0x18, 0x1e, 0x20, 0x21, 0x40, 0x41] {
+        let report = RequestStreamMessage::inspect_slice(&[kind, 0]);
+        assert!(report.parsed.is_err());
+        let entry = report
+            .tree
+            .find_by_path("message_type")
+            .unwrap()
+            .value_info()
+            .unwrap();
+        assert_eq!(entry.status, wire_codec::ValueStatus::Reserved);
         invalid_request(&[kind, 0], SessionErrorCode::UnexpectedMessage);
     }
     invalid_request(&INTEROP.setup, SessionErrorCode::UnexpectedMessage);
@@ -795,6 +858,7 @@ fn range_filter_errors_are_rejected_on_the_affected_request_only() {
         .unwrap();
     assert_eq!(kind.value, SyntaxValue::UInt(0x26));
     assert_eq!(kind.meaning.as_deref(), Some("OBJECTID_FILTER"));
+    assert_eq!(kind.value_info().unwrap().label, "OBJECTID_FILTER");
     let [MessageParameter::ObjectIdFilter(Some(filter))] = open.parameters() else {
         panic!()
     };
@@ -825,6 +889,82 @@ fn range_filter_errors_are_rejected_on_the_affected_request_only() {
         );
         assert!(msg.encode_to_bytes().is_err());
     }
+}
+
+#[test]
+fn resolved_kvp_keys_use_only_the_enclosing_registry() {
+    use wire_codec::{InspectValues, ValueDomain};
+
+    // Key 2 is unassigned in SETUP, an object delivery timeout in a
+    // property block and an unsupported property in REQUEST_ERROR.
+    let setup = ControlStreamMessage::inspect_slice(&[0xaf, 0, 2, 2, 1]);
+    let properties = RequestStreamMessage::inspect_slice(&[7, 3, 0, 2, 1]);
+    let details = RequestStreamMessage::inspect_slice(&[5, 7, 0x33, 1, 0, 2, 1, 0, 2]);
+    assert!(setup.parsed.is_ok() && properties.parsed.is_ok() && details.parsed.is_ok());
+    for (tree, path, label) in [
+        (&setup.tree, "message_payload.options.entry[0]", None),
+        (
+            &properties.tree,
+            "message_payload.track_properties.entry[0]",
+            Some("OBJECT_DELIVERY_TIMEOUT"),
+        ),
+        (
+            &details.tree,
+            "message_payload.details.entry[1]",
+            Some("UNSUPPORTED_PROPERTY"),
+        ),
+    ] {
+        let resolved = tree.find_by_path(&format!("{path}.resolved_key")).unwrap();
+        assert_eq!(resolved.value, SyntaxValue::UInt(2));
+        assert_eq!(
+            resolved.desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+        assert_eq!(resolved.meaning.as_deref(), label);
+        assert!(resolved.value_info().is_none());
+        let delta = tree.find_by_path(&format!("{path}.key")).unwrap();
+        assert_eq!(delta.desc.semantics.domain, Some(ValueDomain::Numeric));
+        assert!(delta.value_info().is_none());
+    }
+    let last = details
+        .tree
+        .find_by_path("message_payload.details.entry[1].key")
+        .unwrap();
+    assert_eq!(last.value, SyntaxValue::UInt(0));
+    assert_eq!(SetupOption::TABLE.lookup(1).unwrap().label, "PATH");
+    assert!(SetupOption::TABLE.lookup(2).is_none());
+    assert_eq!(ErrorDetail::TABLE.lookup(1).unwrap().label, "REDIRECT");
+    assert_eq!(
+        ErrorDetail::TABLE.lookup(2).unwrap().label,
+        "UNSUPPORTED_PROPERTY"
+    );
+}
+
+#[test]
+fn property_filter_codes_include_provisional_and_private_assignments() {
+    use wire_codec::ValueStatus::{Private, Reserved};
+
+    let report = RequestStreamMessage::inspect_slice(&[2, 7, 7, 1, 0x28, 3, 1, 0x0a, 1]);
+    assert!(report.parsed.is_ok());
+    let ty = report
+        .tree
+        .find_by_path("message_payload.parameters.parameter[0].value.property_type")
+        .unwrap();
+    assert_eq!(ty.value_info().unwrap().label, "ENCRYPTED_LIST");
+    let table = ty.desc.semantics.values.unwrap();
+    assert_eq!(table.lookup(0x32).unwrap().label, "PADDING");
+    assert_eq!(table.lookup(0x78).unwrap().status, Private);
+    assert_eq!(table.lookup(0x7f).unwrap().status, Private);
+    assert!(table.lookup(0x80).is_none());
+    for code in 0x3800..=0x3fff {
+        let expected = if (code - 0x9d) % 0x7f == 0 {
+            Reserved
+        } else {
+            Private
+        };
+        assert_eq!(table.lookup(code).unwrap().status, expected, "{code:#x}");
+    }
+    assert!(table.lookup(0x4000).is_none());
 }
 
 #[test]

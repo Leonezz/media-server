@@ -31,26 +31,34 @@ pub const LOC_MICROSECOND_TIMESCALE: u64 = 1_000_000;
 )]
 #[wire_transient(
     flags,
+    domain = Bitmask,
     doc = "First octet containing S, E, I, D, B flags and 3-bit TID."
 )]
 pub struct VideoFrameMarking {
     /// `S` bit (`0x80`): Start of Frame.
+    #[wire(domain = Flag)]
     pub start_of_frame: bool,
     /// `E` bit (`0x40`): End of Frame.
+    #[wire(domain = Flag)]
     pub end_of_frame: bool,
     /// `I` bit (`0x20`): Independent (keyframe / IDR decodable without prior frames).
+    #[wire(domain = Flag)]
     pub independent: bool,
     /// `D` bit (`0x10`): Discardable (non-reference frame safe for relay dropping).
+    #[wire(domain = Flag)]
     pub discardable: bool,
     /// `B` bit (`0x08`): Base Layer Sync.
+    #[wire(domain = Flag)]
     pub base_layer_sync: bool,
     /// `TID` (`0x07`): 3-bit temporal layer identifier (`0..=7`).
-    #[wire(note = "3-bit value (0..=7).")]
+    #[wire(domain = Identifier, note = "3-bit value (0..=7).")]
     pub temporal_layer_id: u8,
     /// Optional 8-bit spatial or quality Layer ID (LID).
+    #[wire(domain = Identifier)]
     pub spatial_layer_id: Option<u8>,
     /// Optional third byte `TL0PICIDX`.
     #[wire(
+        domain = Numeric,
         note = "8-bit cyclic Temporal Layer 0 Picture Index; present only when LID is present."
     )]
     pub tl0_pic_idx: Option<u8>,
@@ -394,6 +402,7 @@ impl LocProperty {
 )]
 pub struct LocObjectProperties {
     /// Delta-coded property list carrying timing, decoder configuration and other metadata for one object.
+    #[wire(domain = Structure)]
     pub properties: Vec<LocProperty>,
 }
 

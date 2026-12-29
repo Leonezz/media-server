@@ -391,6 +391,21 @@ fn browser_connect_decodes_static_references_and_huffman_fields() {
         headers[6],
         HeaderField::new("origin", "http://127.0.0.1:8000")
     );
+    let resolved = report
+        .tree
+        .find_by_path("field_line[6].resolved_index")
+        .unwrap();
+    assert_eq!(resolved.span.wire_bits(), 0);
+    assert_eq!(resolved.value, SyntaxValue::UInt(90));
+    assert_eq!(resolved.value_info().unwrap().label, "origin");
+    let table = resolved.desc.semantics.values.unwrap();
+    assert_eq!(table.entries().len(), 99);
+    assert_eq!(table.lookup(15).unwrap().summary, Some("CONNECT"));
+    assert_eq!(table.lookup(98).unwrap().summary, Some("sameorigin"));
+    assert!(table.lookup(99).is_none());
+    for fragment in report.tree.nodes.iter().filter(|n| n.name() == "index") {
+        assert!(fragment.value_info().is_none());
+    }
     let request =
         WebTransportConnectRequest::from_headers(headers, WebTransportVersion::Draft02).unwrap();
     assert_eq!(request.path, "/moq");
@@ -476,6 +491,16 @@ fn webtransport_stream_headers_preserve_nonminimal_varints_and_physical_ranges()
         assert_eq!(id.span.start, BitPos::from_byte(2));
         assert_eq!(id.span.end, BitPos::from_byte(6));
         assert_eq!(id.value, SyntaxValue::UInt(4));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("kind")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .key,
+            wire_codec::ValueKey::Exact(wire_type.into())
+        );
         assert_eq!(
             report.tree.node_at_bit(BitPos::new(5, 7)),
             BitHit::Node(id.id)

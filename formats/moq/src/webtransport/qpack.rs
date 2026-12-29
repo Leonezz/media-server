@@ -12,8 +12,10 @@ use super::{MAX_FIELD_SECTION_SIZE, framing};
 #[wire(name = "field_line", spec = media_standards::RFC9204, syntax = "4.5")]
 pub struct HeaderField {
     /// HTTP field name supplied by a table reference or a literal string.
+    #[wire(domain = Text)]
     pub name: String,
-    /// HTTP field value supplied by an indexed entry or a literal string.
+    /// HTTP field value interpreted according to its decoded field name.
+    #[wire(domain = Contextual)]
     pub value: String,
 }
 
@@ -166,13 +168,13 @@ pub fn decode_qpack_headers<B: Buf + Clone>(
 )]
 struct FieldSectionPrefix {
     /// Encoded Required Insert Count, zero when the section has no dynamic references.
-    #[wire(syntax = "4.5.1.1")]
+    #[wire(domain = Numeric, syntax = "4.5.1.1")]
     required_insert_count: u64,
     /// Set when the Base is less than the Required Insert Count.
-    #[wire(syntax = "4.5.1.2")]
+    #[wire(domain = Flag, syntax = "4.5.1.2")]
     negative: bool,
     /// Distance from the Required Insert Count to the Base, minus one for a negative sign.
-    #[wire(syntax = "4.5.1.2")]
+    #[wire(domain = Numeric, syntax = "4.5.1.2")]
     delta_base: u64,
 }
 
@@ -212,9 +214,14 @@ impl FieldSectionPrefix {
 
 #[derive(WireSchema)]
 #[wire(name = "static_reference", spec = media_standards::RFC9204, syntax = "4.5.2")]
+#[wire_computed(
+    resolved_index,
+    values = StaticReference,
+    doc = "Complete zero-based index after adding any continuation to the integer prefix."
+)]
 struct StaticReference {
-    /// Zero-based static table index for a complete field line or just its name.
-    #[wire(syntax = "4.5.4", semantics = "3.1")]
+    /// Integer prefix or continuation for a field line or name index. An all-ones prefix requires a continuation.
+    #[wire(domain = Numeric, syntax = "4.5.4", semantics = "3.1")]
     index: u64,
 }
 
@@ -225,10 +232,14 @@ impl StaticReference {
         bits: u32,
     ) -> MoqFormatResult<(&'static str, &'static str)> {
         let index = read_prefix_int(c, Self::F.index, bits, self.index)?;
-        usize::try_from(index)
+        let entry = usize::try_from(index)
             .ok()
-            .and_then(static_table_entry)
-            .ok_or_else(|| framing("invalid QPACK static index"))
+            .and_then(|i| Self::ENTRIES.get(i).copied())
+            .ok_or_else(|| framing("invalid QPACK static index"))?;
+        c.computed(Self::F.resolved_index, || {
+            (wire_codec::SyntaxValue::UInt(index), None)
+        });
+        Ok(entry)
     }
 }
 
@@ -236,10 +247,10 @@ impl StaticReference {
 #[wire(name = "literal", spec = media_standards::RFC9204, syntax = "4.5.6")]
 struct LiteralName {
     /// Set when the literal name uses the HPACK Huffman code.
-    #[wire(semantics = "4.1.2")]
+    #[wire(domain = Flag, semantics = "4.1.2")]
     huffman: bool,
     /// Encoded name length in octets, starting with a three-bit integer prefix.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     length: u64,
 }
 
@@ -247,10 +258,10 @@ struct LiteralName {
 #[wire(name = "value_prefix", spec = media_standards::RFC9204, syntax = "4.5")]
 struct ValuePrefix {
     /// Set when the literal value uses the HPACK Huffman code.
-    #[wire(syntax = "4.1.2")]
+    #[wire(domain = Flag, syntax = "4.1.2")]
     huffman: bool,
     /// Encoded value length in octets, starting with a seven-bit integer prefix.
-    #[wire(syntax = "4.1.2", unit = "bytes")]
+    #[wire(domain = Numeric, syntax = "4.1.2", unit = "bytes")]
     length: u64,
 }
 
@@ -264,28 +275,32 @@ enum FieldSource {
 #[wire(name = "qpack_field_prefix", spec = media_standards::RFC9204, syntax = "4.5")]
 #[wire_transient(
     indexed,
+    domain = Flag,
     syntax = "4.5.2",
     doc = "A leading one selects an indexed field line."
 )]
 #[wire_transient(
     name_reference,
+    domain = Flag,
     syntax = "4.5.4",
     doc = "A one after the leading zero selects a literal value with a referenced name."
 )]
 #[wire_transient(
     literal_name,
+    domain = Flag,
     syntax = "4.5.6",
     doc = "A one after two leading zeros selects a literal name and value."
 )]
 #[wire_transient(
     static_table,
+    domain = Flag,
     syntax = "4.5.2",
     semantics = "4.5.4",
     doc = "A set T bit selects the static table for an indexed field or name reference."
 )]
 struct FieldLine {
     /// A set N bit requires intermediaries to forward this field line as a literal.
-    #[wire(semantics = "4.5.4")]
+    #[wire(domain = Flag, semantics = "4.5.4")]
     never_index: bool,
     #[wire(skip)]
     source: FieldSource,
@@ -374,9 +389,9 @@ pub(super) fn decode_field_section<C: ByteCursor>(
     Ok(out)
 }
 
-/// Complete RFC 9204 Appendix A QPACK Static Table (`0..=98`).
-fn static_table_entry(index: usize) -> Option<(&'static str, &'static str)> {
-    const TABLE: &[(&str, &str)] = &[
+impl StaticReference {
+    /// Complete RFC 9204 Appendix A QPACK Static Table (`0..=98`).
+    const ENTRIES: &'static [(&'static str, &'static str)] = &[
         (":authority", ""),
         (":path", "/"),
         ("age", "0"),
@@ -486,7 +501,40 @@ fn static_table_entry(index: usize) -> Option<(&'static str, &'static str)> {
         ("x-frame-options", "deny"),
         ("x-frame-options", "sameorigin"),
     ];
-    TABLE.get(index).copied()
+}
+
+// The original index field records fragments. Only the resolved index can
+// select a row, and a name reference uses only the name from that row.
+impl wire_codec::InspectValues for StaticReference {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+        const ROWS: [ValueInfo; StaticReference::ENTRIES.len()] = {
+            let mut rows = [ValueInfo {
+                key: ValueKey::Exact(0),
+                label: "",
+                summary: None,
+                status: ValueStatus::Assigned,
+                refs: &[],
+            }; StaticReference::ENTRIES.len()];
+            let mut i = 0;
+            while i < rows.len() {
+                let (name, value) = StaticReference::ENTRIES[i];
+                rows[i].key = ValueKey::Exact(i as u64);
+                rows[i].label = name;
+                if !value.is_empty() {
+                    rows[i].summary = Some(value);
+                }
+                i += 1;
+            }
+            rows
+        };
+        static TABLE: ValueTable = ValueTable::new(
+            "qpack.static_index",
+            &[media_standards::RFC9204.reference(RefRole::ValueTable, Some("A"))],
+            &ROWS,
+        );
+        &TABLE
+    };
 }
 
 /// RFC 7541 Appendix B canonical Huffman table `(code, bit_len)` for symbols `0..=256` (`256` = EOS).

@@ -14,11 +14,13 @@ use super::framing;
 
 #[derive(WireSchema)]
 #[wire(name = "wt_protocols", spec = media_standards::WEBTRANSPORT_HTTP3_17, syntax = "3.3")]
-#[wire_transient(separator, doc = "Structured Field comma and optional whitespace.")]
+#[wire_transient(separator, domain = Fixed, doc = "Structured Field comma and optional whitespace.")]
 pub(super) struct Protocols {
     /// Application protocol strings in client preference order or the server's single selection.
+    #[wire(domain = Negotiated)]
     pub items: Vec<String>,
     /// Validated RFC 9651 parameters, in field order, without interpreting their values.
+    #[wire(domain = Text)]
     parameters: Vec<String>,
 }
 

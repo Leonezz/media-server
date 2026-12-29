@@ -70,21 +70,53 @@ impl DcepChannelType {
     }
 }
 
+wire_codec::value_table! {
+    DcepMessageType, "webrtc.dcep.message_type", media_standards::RFC8832, "8.2.1",
+    [
+        (Range(0, 1), Reserved, "Reserved", "Reserved for earlier DCEP drafts."),
+        (Exact(DCEP_MSG_ACK as u64), Assigned, "DATA_CHANNEL_ACK", "Acknowledges a channel opening."),
+        (Exact(DCEP_MSG_OPEN as u64), Assigned, "DATA_CHANNEL_OPEN", "Opens a data channel with the supplied parameters."),
+        (Range(4, 0xfe), Unassigned, "Unassigned", "No message type is assigned."),
+        (Exact(0xff), Reserved, "Reserved", "Reserved for future extensions."),
+    ]
+}
+
+wire_codec::value_table! {
+    DcepChannelCode, "webrtc.dcep.channel_type", media_standards::RFC8832, "8.2.2",
+    [
+        (Exact(DcepChannelType::Reliable as u64), Assigned, "DATA_CHANNEL_RELIABLE", "Reliable ordered delivery."),
+        (Exact(DcepChannelType::PartialReliableRexmit as u64), Assigned, "DATA_CHANNEL_PARTIAL_RELIABLE_REXMIT", "Ordered delivery with a retransmission limit."),
+        (Exact(DcepChannelType::PartialReliableTimed as u64), Assigned, "DATA_CHANNEL_PARTIAL_RELIABLE_TIMED", "Ordered delivery with a message lifetime limit."),
+        (Range(3, 0x7e), Unassigned, "Unassigned", "No ordered channel type is assigned."),
+        (Exact(0x7f), Reserved, "Reserved", "Reserved for future extensions."),
+        (Exact(DcepChannelType::ReliableUnordered as u64), Assigned, "DATA_CHANNEL_RELIABLE_UNORDERED", "Reliable unordered delivery."),
+        (Exact(DcepChannelType::PartialReliableRexmitUnordered as u64), Assigned, "DATA_CHANNEL_PARTIAL_RELIABLE_REXMIT_UNORDERED", "Unordered delivery with a retransmission limit."),
+        (Exact(DcepChannelType::PartialReliableTimedUnordered as u64), Assigned, "DATA_CHANNEL_PARTIAL_RELIABLE_TIMED_UNORDERED", "Unordered delivery with a message lifetime limit."),
+        (Range(0x83, 0xfe), Unassigned, "Unassigned", "No unordered channel type is assigned."),
+        (Exact(0xff), Reserved, "Reserved", "Reserved for future extensions."),
+    ]
+}
+
 /// Payload of a DATA_CHANNEL_OPEN control message.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "dcep_open", spec = media_standards::RFC8832, syntax = "5.1")]
-#[wire_transient(label_len, doc = "Length in bytes of the UTF-8 channel label field.")]
-#[wire_transient(protocol_len, doc = "Length in bytes of the UTF-8 subprotocol field.")]
+#[wire_transient(label_len, domain = Numeric, doc = "Length in bytes of the UTF-8 channel label field.")]
+#[wire_transient(protocol_len, domain = Numeric, doc = "Length in bytes of the UTF-8 subprotocol field.")]
 pub struct DataChannelOpen {
     /// Channel reliability and ordering mode identifier.
+    #[wire(values = DcepChannelCode)]
     pub channel_type: DcepChannelType,
     /// Channel scheduling priority value.
+    #[wire(domain = Numeric)]
     pub priority: u16,
-    /// Maximum retransmissions or lifetime in milliseconds depending on channel type.
+    /// Channel type selects a retransmission limit, a lifetime in milliseconds, or no limit for reliable channels.
+    #[wire(domain = Contextual)]
     pub reliability_parameter: u32,
     /// UTF-8 label identifying the data channel.
+    #[wire(domain = Text)]
     pub label: String,
     /// UTF-8 subprotocol name for the data channel.
+    #[wire(domain = Text)]
     pub protocol: String,
 }
 
@@ -93,6 +125,7 @@ pub struct DataChannelOpen {
 #[wire(name = "dcep_message", variant_scopes, spec = media_standards::RFC8832, syntax = "5")]
 #[wire_transient(
     msg_type,
+    values = DcepMessageType,
     doc = "Message type identifier selecting OPEN (0x03) or ACK (0x02)."
 )]
 pub enum DcepMessage {

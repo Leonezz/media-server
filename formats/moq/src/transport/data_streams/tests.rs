@@ -1003,6 +1003,42 @@ fn opaque_writes_validate_raw_bytes_status_and_typed_kvp_agreement_before_commit
 }
 
 #[test]
+fn stream_types_distinguish_reserved_subgroup_modes_from_assigned_flags() {
+    use wire_codec::ValueStatus::{Assigned, Reserved};
+
+    let types = UniStreamHeader::F
+        .stream_type
+        .descriptor()
+        .semantics
+        .values
+        .unwrap();
+    for code in 0..=0x7f {
+        let expected = if code == 5 {
+            Some(("FETCH_HEADER", Assigned))
+        } else if code & 0x10 == 0 {
+            None
+        } else if code & 6 == 6 {
+            Some(("Reserved", Reserved))
+        } else {
+            Some(("SUBGROUP_HEADER", Assigned))
+        };
+        assert_eq!(
+            types.lookup(code).map(|info| (info.label, info.status)),
+            expected,
+            "{code:#x}"
+        );
+    }
+    assert_eq!(types.lookup(0x132b_3e28).unwrap().label, "PADDING");
+    let report = UniStreamHeader::inspect_slice(&[0x16]);
+    assert!(report.parsed.is_err());
+    let mode = report
+        .tree
+        .find_by_path("stream_type.subgroup_mode")
+        .unwrap();
+    assert_eq!(mode.value_info().unwrap().status, Reserved);
+}
+
+#[test]
 fn non_minimal_subscription_flags_retain_their_physical_bit_positions() {
     let header = UniStreamHeader::inspect_slice(&[0x80, 0x7d, 1, 2, 3]);
     assert!(header.parsed.is_ok());

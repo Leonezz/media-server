@@ -58,8 +58,10 @@ impl From<WebTransportStreamKind> for u64 {
 #[wire(name = "webtransport_stream_header", spec = media_standards::WEBTRANSPORT_HTTP3_17, syntax = "4")]
 pub struct WebTransportStreamHeader {
     /// HTTP/3 stream type on a uni stream or initial signal value on a bidi stream.
+    #[wire(values = WebTransportStreamKind)]
     pub kind: WebTransportStreamKind,
     /// The associated CONNECT stream ID, in full.
+    #[wire(domain = Identifier)]
     pub session_id: u64,
 }
 
@@ -121,8 +123,10 @@ pub fn write_wt_bi_header(session_id: u64, writer: &mut ByteWriter<'_>) -> MoqFo
 )]
 pub struct WebTransportDatagram {
     /// Stream ID of the CONNECT request that established this session, divided by four.
+    #[wire(domain = Identifier)]
     pub quarter_stream_id: u64,
     /// Unmodified WebTransport datagram bytes following the Quarter Stream ID.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 

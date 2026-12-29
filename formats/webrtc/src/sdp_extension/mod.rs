@@ -301,6 +301,104 @@ mod tests {
     }
 
     #[test]
+    fn extension_tables_match_the_raw_text_and_preserve_unknown_tokens() {
+        use wire_codec::{SyntaxValue, ValueDomain, ValueKey, ValueStatus};
+
+        let ice = Candidate::inspect_text("f 1 TCP 123 192.0.2.1 9 typ host tcptype active");
+        assert_eq!(ice.parsed.unwrap().port, 9);
+        let component = ice.tree.find_by_path("component").unwrap();
+        assert_eq!(component.value, SyntaxValue::UInt(1));
+        assert_eq!(component.value_info().unwrap().key, ValueKey::Exact(1));
+        for (token, code, meaning) in [("02", 2, Some(ValueKey::Exact(2))), ("256", 256, None)] {
+            let raw = format!("f {token} UDP 123 192.0.2.1 9 typ host");
+            let report = Candidate::inspect_text(&raw);
+            assert_eq!(report.parsed.unwrap().component.as_u16(), code);
+            let node = report.tree.find_by_path("component").unwrap();
+            assert_eq!(node.span.byte_range(), 2..2 + token.len());
+            assert_eq!(node.value, SyntaxValue::UInt(code.into()));
+            assert_eq!(node.value_info().map(|v| v.key), meaning);
+        }
+        for (path, raw) in [
+            ("transport", "TCP"),
+            ("candidate_type", "host"),
+            ("tcp_type", "active"),
+        ] {
+            let field = ice.tree.find_by_path(path).unwrap();
+            assert_eq!(field.value_info().unwrap().key, ValueKey::Text(raw));
+        }
+        let ext = ExtMap::inspect_text("7/sendonly urn:ietf:params:rtp-hdrext:sdes:mid");
+        assert_eq!(ext.parsed.unwrap().id, 7);
+        assert_eq!(
+            ext.tree.find_by_path("id").unwrap().desc.semantics.domain,
+            Some(ValueDomain::Negotiated)
+        );
+        assert_eq!(
+            ext.tree
+                .find_by_path("direction")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "sendonly"
+        );
+        assert_eq!(
+            ext.tree
+                .find_by_path("uri")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "Media Identification (mid)"
+        );
+        let fb = RtcpFb::inspect_text("* nack pli");
+        assert_eq!(fb.parsed.unwrap().param.as_deref(), Some("pli"));
+        assert_eq!(
+            fb.tree
+                .find_by_path("payload_type")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "All payload types"
+        );
+        assert_eq!(
+            fb.tree
+                .find_by_path("fb_type")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "nack"
+        );
+        assert_eq!(
+            fb.tree.find_by_path("param").unwrap().desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+        let group = Group::inspect_text("FEC a b");
+        assert_eq!(group.parsed.unwrap().mids, ["a", "b"]);
+        assert_eq!(
+            group
+                .tree
+                .find_by_path("semantics")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .status,
+            ValueStatus::Deprecated
+        );
+        let custom = Group::inspect_text("unknown a");
+        assert_eq!(custom.parsed.unwrap().semantics, "unknown");
+        assert!(
+            custom
+                .tree
+                .find_by_path("semantics")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn test_parse_realistic_webrtc_offer_sdp() {
         let raw_sdp = "\
 v=0\r\n\

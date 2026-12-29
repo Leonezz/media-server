@@ -26,7 +26,7 @@ use super::{
 /// SDP `a=sctp-port` attribute specifying the SCTP port number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sdp_sctp_port", spec = media_standards::RFC8841, syntax = "5")]
-#[wire_transient(value, doc = "Non-zero decimal SCTP port number.")]
+#[wire_transient(value, domain = Identifier, doc = "Non-zero decimal SCTP port number.")]
 #[wire_transient(
     padding,
     local,
@@ -97,6 +97,7 @@ impl fmt::Display for SctpPort {
 #[wire(name = "sdp_max_message_size", spec = media_standards::RFC8841, syntax = "6")]
 #[wire_transient(
     value,
+    domain = Numeric,
     doc = "Maximum SCTP message size in bytes, with zero indicating no declared limit."
 )]
 #[wire_transient(

@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, InspectLabel, SyntaxValue, WireInspect, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectValues, SyntaxValue, WireInspect,
+    WireSchema,
 };
 
 use crate::{
@@ -16,6 +17,93 @@ use crate::{
 /// in a default-size control message, including unrecognized setup options.
 const MAX_KVP_COUNT: usize = super::messages::DEFAULT_MAX_CONTROL_MESSAGE_SIZE as usize / 2;
 const MAX_VALUE_LENGTH: u64 = u16::MAX as u64;
+
+// MOQT §13 reserves the same progression in several key registries.
+pub(super) const GREASE_START: u64 = 0x9d;
+const GREASE_STRIDE: u64 = 0x7f;
+
+pub(super) const fn is_grease(key: u64) -> bool {
+    key >= GREASE_START && (key - GREASE_START).is_multiple_of(GREASE_STRIDE)
+}
+
+wire_codec::value_table! {
+    RegisteredProperty, "moqt.23.property_type", media_standards::MOQT_23, "16.8",
+    [
+        (Exact(TrackPropertySummary::OBJECT_DELIVERY_TIMEOUT), Assigned, "OBJECT_DELIVERY_TIMEOUT", "Delivery timeout for objects."),
+        (Exact(TrackPropertySummary::MAX_CACHE_DURATION), Assigned, "MAX_CACHE_DURATION", "Maximum permitted time to cache objects."),
+        (Exact(TrackPropertySummary::SUBGROUP_DELIVERY_TIMEOUT), Assigned, "SUBGROUP_DELIVERY_TIMEOUT", "Delivery timeout for subgroups."),
+        (Exact(LocProperty::ID_TIMESCALE), Assigned, "TIMESCALE", "LOC timestamp ticks per second."),
+        (Exact(LocProperty::ID_VIDEO_FRAME_MARKING), Assigned, "VIDEO_FRAME_MARKING", "LOC frame boundaries, dependencies and layer information."),
+        (Exact(0x0a), Assigned, "ENCRYPTED_LIST", "Provisional Secure Objects property for encrypted entries."),
+        (Exact(TrackPropertySummary::IMMUTABLE_PROPERTIES), Assigned, "IMMUTABLE_PROPERTIES", "Block of properties preserved without modification."),
+        (Exact(LocProperty::ID_AUDIO_LEVEL), Assigned, "AUDIO_LEVEL", "LOC audio level and voice activity indication."),
+        (Exact(LocProperty::ID_VIDEO_CONFIG), Assigned, "VIDEO_CONFIG", "LOC video decoder configuration."),
+        (Exact(TrackPropertySummary::DEFAULT_PUBLISHER_PRIORITY), Assigned, "DEFAULT_PUBLISHER_PRIORITY", "Default object priority in this track."),
+        (Exact(LocProperty::ID_AUDIO_CONFIG), Assigned, "AUDIO_CONFIG", "LOC audio decoder configuration."),
+        (Exact(LocProperty::ID_TIMESTAMP), Assigned, "TIMESTAMP", "LOC presentation timestamp."),
+        (Exact(LocProperty::ID_CODEC_STRING), Assigned, "CODEC_STRING", "LOC WebCodecs codec identifier."),
+        (Exact(TrackPropertySummary::DEFAULT_PUBLISHER_GROUP_ORDER), Assigned, "DEFAULT_PUBLISHER_GROUP_ORDER", "Preferred order for delivering groups."),
+        (Exact(TrackPropertySummary::DYNAMIC_GROUPS), Assigned, "DYNAMIC_GROUPS", "Indicates whether new groups can be requested."),
+        (Exact(0x32), Assigned, "PADDING", "Provisional Secure Objects padding property."),
+        (Exact(TrackPropertySummary::PRIOR_GROUP_ID_GAP), Assigned, "PRIOR_GROUP_ID_GAP", "Gap in group identifiers before this object."),
+        (Exact(TrackPropertySummary::PRIOR_OBJECT_ID_GAP), Assigned, "PRIOR_OBJECT_ID_GAP", "Gap in object identifiers before this object."),
+        (Range(0x78, 0x7f), Private, "Application-specific", "One-byte property codes reserved for application use."),
+        (Exact(GREASE_START), Reserved, "Reserved", "Reserved for greasing."),
+    ]
+}
+
+// MOQT §16.8 reserves a second private interval, intersected by the
+// §13 grease sequence. Split it at those points before indexing the table.
+pub(super) struct PropertyType;
+
+impl InspectValues for PropertyType {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{ValueInfo, ValueKey, ValueStatus, ValueTable};
+        const PREFIX: &[ValueInfo] = RegisteredProperty::TABLE.entries();
+        const GREASE: ValueInfo = PREFIX[PREFIX.len() - 1];
+        const _: () = assert!(matches!(GREASE.key, ValueKey::Exact(GREASE_START)));
+        const START: u64 = 0x3800;
+        const END: u64 = 0x3fff;
+        const FIRST: u64 =
+            GREASE_START + (START - GREASE_START).div_ceil(GREASE_STRIDE) * GREASE_STRIDE;
+        const COUNT: usize = ((END - FIRST) / GREASE_STRIDE + 1) as usize;
+        const LEN: usize = PREFIX.len() + 2 * COUNT + 1;
+        const ROWS: [ValueInfo; LEN] = {
+            let mut rows = [ValueInfo {
+                key: ValueKey::Range(START, END),
+                label: "Application-specific",
+                summary: Some("Two-byte property codes reserved for application use."),
+                status: ValueStatus::Private,
+                refs: &[],
+            }; LEN];
+            let mut i = 0;
+            while i < PREFIX.len() {
+                rows[i] = PREFIX[i];
+                i += 1;
+            }
+            let mut start = START;
+            let mut grease = FIRST;
+            while grease <= END {
+                rows[i].key = ValueKey::Range(start, grease - 1);
+                rows[i + 1] = ValueInfo {
+                    key: ValueKey::Exact(grease),
+                    ..GREASE
+                };
+                start = grease + 1;
+                grease += GREASE_STRIDE;
+                i += 2;
+            }
+            rows[i].key = ValueKey::Range(start, END);
+            rows
+        };
+        static TABLE: ValueTable = ValueTable::new(
+            RegisteredProperty::TABLE.name,
+            RegisteredProperty::TABLE.refs,
+            &ROWS,
+        );
+        &TABLE
+    };
+}
 
 /// Wire value of a MOQT `Key-Value-Pair`:
 /// - Even keys (`key % 2 == 0`) carry a `vi64` integer.
@@ -40,23 +128,31 @@ impl std::fmt::Debug for RawParamValue {
 #[wire_scope(entry, doc = "One ordered key and its parity-dependent value.")]
 #[wire_transient(
     block_len,
+    domain = Numeric,
     unit = "bytes",
     doc = "Byte length of the complete properties block."
 )]
 #[wire_scope(properties, doc = "Ordered properties associated with one object.")]
 #[wire_transient(
     length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Length of the octet string for an odd key."
 )]
 #[wire_computed(
     resolved_key,
-    doc = "Absolute key after adding the preceding key to the encoded delta."
+    domain = Contextual,
+    reference(spec = media_standards::MOQT_23, clause = "16.4", role = value_table),
+    reference(spec = media_standards::MOQT_23, clause = "16.8", role = value_table),
+    reference(spec = media_standards::MOQT_23, clause = "16.11", role = value_table),
+    doc = "Absolute key after delta decoding. The enclosing SETUP, error detail, or property block selects the code space."
 )]
 pub struct RawKeyValuePair {
     /// Absolute key. On the wire this field carries a delta from the preceding key.
+    #[wire(domain = Numeric)]
     pub key: u64,
-    /// Integer for an even absolute key, length-prefixed octets for an odd key.
+    /// The enclosing block and resolved key select the meaning of the integer (even key) or octets (odd key).
+    #[wire(domain = Contextual)]
     pub value: RawParamValue,
 }
 
@@ -172,6 +268,7 @@ fn write_entries<'a>(
 pub(crate) fn decode_key_value_pairs<C: ByteCursor, T>(
     reader: &mut C,
     ctx: &'static str,
+    keys: Option<&'static wire_codec::ValueTable>,
     mut value: impl FnMut(&mut C, u64, Option<usize>) -> MoqFormatResult<T>,
 ) -> MoqFormatResult<Vec<T>> {
     let f = &RawKeyValuePair::F;
@@ -193,7 +290,17 @@ pub(crate) fn decode_key_value_pairs<C: ByteCursor, T>(
                     other => other,
                 })?;
             base = key;
-            c.computed(f.resolved_key, || (SyntaxValue::UInt(key), None));
+            // Raw deltas and the generic KVP reader have no global code space.
+            // Only the enclosing grammar can select a table for this absolute key.
+            c.computed(f.resolved_key, || {
+                let meaning = keys.and_then(|table| {
+                    if is_grease(key) {
+                        return Some("Reserved".into());
+                    }
+                    table.lookup(key).map(|info| info.label.into())
+                });
+                (SyntaxValue::UInt(key), meaning)
+            });
             let length = if key & 1 == 0 {
                 Ok(None)
             } else {
@@ -244,29 +351,36 @@ pub(crate) fn decode_value<C: ByteCursor, T: InspectLabel>(
 pub(crate) fn decode_loc_properties<C: ByteCursor>(
     reader: &mut C,
 ) -> MoqFormatResult<Vec<LocProperty>> {
-    decode_key_value_pairs(reader, "loc_object_properties", |c, key, len| {
-        // Preserve an extended (four-octet) frame marking as an unknown property.
-        if key == LocProperty::ID_VIDEO_FRAME_MARKING
-            && let Some(size) = len
-            && size != 4
-        {
-            c.sub_bytes(
-                RawKeyValuePair::F.value,
-                size,
-                VideoFrameMarking::decode_wire,
-            )
-            .map(LocProperty::VideoFrameMarking)
-        } else {
-            decode_value(c, key, len, LocProperty::from_raw)
-        }
-    })
+    decode_key_value_pairs(
+        reader,
+        "loc_object_properties",
+        Some(PropertyType::TABLE),
+        |c, key, len| {
+            // Preserve an extended (four-octet) frame marking as an unknown property.
+            if key == LocProperty::ID_VIDEO_FRAME_MARKING
+                && let Some(size) = len
+                && size != 4
+            {
+                c.sub_bytes(
+                    RawKeyValuePair::F.value,
+                    size,
+                    VideoFrameMarking::decode_wire,
+                )
+                .map(LocProperty::VideoFrameMarking)
+            } else {
+                decode_value(c, key, len, LocProperty::from_raw)
+            }
+        },
+    )
 }
 
 pub fn decode_single_stream_kvps<C: ByteCursor>(
     reader: &mut C,
     ctx: &'static str,
 ) -> MoqFormatResult<Vec<RawKeyValuePair>> {
-    decode_key_value_pairs(reader, ctx, |c, key, len| decode_value(c, key, len, Ok))
+    decode_key_value_pairs(reader, ctx, None, |c, key, len| {
+        decode_value(c, key, len, Ok)
+    })
 }
 
 /// Relay-visible object facts from both property lists (§§10.1–10.2, 10.7–10.9).
@@ -320,33 +434,42 @@ pub(crate) fn decode_opaque_properties<C: ByteCursor, T>(
         location,
         summary: ObjectPropertySummary::default(),
     };
-    let pairs = decode_key_value_pairs(reader, "object_properties", |c, key, len| {
-        if let (TrackPropertySummary::IMMUTABLE_PROPERTIES, Some(size)) = (key, len) {
-            rules
-                .record(key)
-                .map_err(|e| c.field_error(RawKeyValuePair::F.key, e))?;
-            let (bytes, _) = c.sub_bytes_with_raw(RawKeyValuePair::F.value, size, |nested| {
-                // Never recurse on an inner wrapper. Keep malformed inner
-                // KVPs local to the affected track (§10.7).
-                decode_key_value_pairs(nested, "immutable.object_properties", |c, key, len| {
-                    rules.read_value(c, key, len).map(drop)
-                })
-                .map_err(|error| match error {
-                    MoqFormatError::MalformedObjectProperty { .. } => error,
-                    source => MoqFormatError::MalformedObjectProperty {
-                        key,
-                        reason: "malformed immutable properties",
-                        track_alias: None,
-                        source: Some(Box::new(source)),
-                    },
-                })
-            })?;
-            rules.summary.immutable = Some(bytes.clone());
-            project(RawKeyValuePair::odd(key, bytes)?)
-        } else {
-            project(rules.read_value(c, key, len)?)
-        }
-    })?;
+    let pairs = decode_key_value_pairs(
+        reader,
+        "object_properties",
+        Some(PropertyType::TABLE),
+        |c, key, len| {
+            if let (TrackPropertySummary::IMMUTABLE_PROPERTIES, Some(size)) = (key, len) {
+                rules
+                    .record(key)
+                    .map_err(|e| c.field_error(RawKeyValuePair::F.key, e))?;
+                let (bytes, _) =
+                    c.sub_bytes_with_raw(RawKeyValuePair::F.value, size, |nested| {
+                        // Never recurse on an inner wrapper. Keep malformed inner
+                        // KVPs local to the affected track (§10.7).
+                        decode_key_value_pairs(
+                            nested,
+                            "immutable.object_properties",
+                            Some(PropertyType::TABLE),
+                            |c, key, len| rules.read_value(c, key, len).map(drop),
+                        )
+                        .map_err(|error| match error {
+                            MoqFormatError::MalformedObjectProperty { .. } => error,
+                            source => MoqFormatError::MalformedObjectProperty {
+                                key,
+                                reason: "malformed immutable properties",
+                                track_alias: None,
+                                source: Some(Box::new(source)),
+                            },
+                        })
+                    })?;
+                rules.summary.immutable = Some(bytes.clone());
+                project(RawKeyValuePair::odd(key, bytes)?)
+            } else {
+                project(rules.read_value(c, key, len)?)
+            }
+        },
+    )?;
     Ok((pairs, rules.summary))
 }
 
