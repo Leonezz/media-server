@@ -42,7 +42,7 @@ impl RawDataBlock {
         &mut self,
         noise: &mut Noise,
         evidence: bool,
-        mut prediction: Option<&mut prediction::Update<'_>>,
+        prediction: &mut prediction::Update<'_>,
     ) -> Result<(), DecodeError> {
         for channel in &mut self.channels {
             inverse_quantize(channel, noise);
@@ -55,10 +55,10 @@ impl RawDataBlock {
                 let (second, tail) = rest
                     .split_first_mut()
                     .expect("paired individual channel streams");
-                stereo(first, second, prediction.as_deref_mut())?;
+                stereo(first, second, prediction)?;
                 remaining = tail;
             } else {
-                if let Some(update) = &mut prediction {
+                if let Some(update) = prediction.main() {
                     update.output(first)?;
                 }
                 remaining = rest;
@@ -67,9 +67,7 @@ impl RawDataBlock {
         self.channels.sort_unstable_by_key(|ch| ch.channel);
         for coupling in &mut self.coupling {
             inverse_quantize(&mut coupling.source, noise);
-            if let Some(update) = &mut prediction {
-                update.coupling(&mut coupling.source)?;
-            }
+            prediction.coupling(&mut coupling.source)?;
             filter(&mut coupling.source);
             finish(&mut coupling.source, evidence)?;
             if coupling.point == CouplingPoint::BeforeTns {
@@ -77,6 +75,7 @@ impl RawDataBlock {
             }
         }
         for channel in &mut self.channels {
+            prediction.long_term(channel)?;
             filter(channel);
         }
         for coupling in &self.coupling {
@@ -93,7 +92,7 @@ impl RawDataBlock {
 
 fn filter(channel: &mut ChannelEvidence) {
     for filter in &channel.tns_filters {
-        tns(&mut channel.spectrum[filter.lines.clone()], filter);
+        filter.apply(&mut channel.spectrum, Tns::Synthesis);
     }
 }
 
@@ -261,7 +260,7 @@ fn inverse_quantize(channel: &mut ChannelEvidence, noise: &mut Noise) {
 fn stereo(
     left: &mut ChannelEvidence,
     right: &mut ChannelEvidence,
-    mut prediction: Option<&mut prediction::Update<'_>>,
+    prediction: &mut prediction::Update<'_>,
 ) -> Result<(), DecodeError> {
     let mut intensity = false;
     for (l, r) in left.bands.iter_mut().zip(&mut right.bands) {
@@ -290,7 +289,7 @@ fn stereo(
     }
     // M/S precedes frequency prediction. An intensity band uses the
     // reconstructed left spectrum to update the right predictor.
-    let missing = if let Some(update) = prediction.as_deref_mut() {
+    let missing = if let Some(update) = prediction.main() {
         update.output(left)?
     } else {
         prediction::MissingLines::default()
@@ -307,30 +306,53 @@ fn stereo(
             }
         }
     }
-    if let Some(update) = prediction {
+    if let Some(update) = prediction.main() {
         update.right(right, missing)?;
     }
     Ok(())
 }
 
-fn tns(lines: &mut [f32], filter: &TnsFilter) {
-    let mut delay = [0f64; TnsFilter::MAIN_LONG_ORDER];
-    let coef = &filter.coefficients;
-    if coef.is_empty() {
-        return;
+#[derive(Clone, Copy)]
+enum Tns {
+    Analysis,
+    Synthesis,
+}
+
+impl TnsFilter {
+    /// A predicted spectrum passes through the analysis filter before
+    /// masking and addition. Synthesis then runs on the combined signal.
+    pub(super) fn analyze(&self, spectrum: &mut [f32]) {
+        self.apply(spectrum, Tns::Analysis);
     }
-    for step in 0..lines.len() {
-        let index = if filter.reverse {
-            lines.len() - step - 1
-        } else {
-            step
-        };
-        let mut value = f64::from(lines[index]);
-        for (&a, &prior) in coef.iter().zip(&delay) {
-            value -= f64::from(a) * prior;
+
+    fn apply(&self, spectrum: &mut [f32], direction: Tns) {
+        let lines = &mut spectrum[self.lines.clone()];
+        let mut delay = [0f64; TnsFilter::MAIN_LONG_ORDER];
+        let coef = &self.coefficients;
+        if coef.is_empty() {
+            return;
         }
-        delay.copy_within(..coef.len() - 1, 1);
-        delay[0] = value;
-        lines[index] = value as f32;
+        for step in 0..lines.len() {
+            let index = if self.reverse {
+                lines.len() - step - 1
+            } else {
+                step
+            };
+            let input = f64::from(lines[index]);
+            let mut value = input;
+            for (&a, &prior) in coef.iter().zip(&delay) {
+                let term = f64::from(a) * prior;
+                match direction {
+                    Tns::Analysis => value += term,
+                    Tns::Synthesis => value -= term,
+                }
+            }
+            delay.copy_within(..coef.len() - 1, 1);
+            delay[0] = match direction {
+                Tns::Analysis => input,
+                Tns::Synthesis => value,
+            };
+            lines[index] = value as f32;
+        }
     }
 }

@@ -274,7 +274,7 @@ fn an_absent_cce_preserves_its_own_predictors_and_does_not_heal_a_gap() {
         assert!(matches!(
             decoder.decode(predict.clone()),
             Err(DecodeError::MissingPrediction {
-                channel: 0,
+                owner: PredictionSource::Coupling(0),
                 line: 0
             })
         ));

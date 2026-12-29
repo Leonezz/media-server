@@ -109,10 +109,6 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
         let core = Self::grammar(asc)?;
-        // The raw syntax reader does not require synthesis history.
-        if core.is_ltp() {
-            return Err(AacCoreConfigError::Profile);
-        }
         if let Some(spatial) = core.spatial() {
             spatial.check_render(core)?;
         }
@@ -201,7 +197,8 @@ impl AacCoreConfig {
         matches!(self.profile, CoreProfile::Main)
     }
 
-    pub(crate) const fn is_ltp(self) -> bool {
+    /// AAC LTP uses an independent time-domain history per channel.
+    pub const fn is_ltp(self) -> bool {
         matches!(self.profile, CoreProfile::Ltp)
     }
 
@@ -358,11 +355,11 @@ impl AacCoreConfig {
         matches!(self.profile, CoreProfile::Eld { sbr: Some(_), .. })
     }
 
-    /// Synthesis must see Main prediction updates in stream order. Reading
-    /// the raw controls alone never requires those registers.
+    /// Both prediction tools need a continuous synthesis history. Reading
+    /// their raw controls alone does not depend on earlier blocks.
     #[cfg(feature = "decode")]
     pub fn needs_ordered_replay(&self) -> bool {
-        self.is_main() || self.needs_ordered_syntax()
+        self.is_main() || self.is_ltp() || self.needs_ordered_syntax()
     }
 
     /// LD-SBR can replace an ASC grid in-band. In multi-element HE-AAC,

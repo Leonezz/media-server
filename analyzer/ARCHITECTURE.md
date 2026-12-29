@@ -1303,8 +1303,19 @@ AAC LTP (AOT 4) raw blocks share the window and section reader. Preserve
 the distinction between an absent window predictor and a disabled channel.
 A shared window signals each channel's presence and optional LTP payload in
 turn before the stereo mask. Read at most 40 long-window flags. Reject
-dependent coupling in program declarations and actual elements. The bounded
-raw reader can expose these fields independently of playback support.
+dependent coupling in program declarations and actual elements. Under ADTS,
+only MPEG-4 can signal LTP. MPEG-2 reserves profile 3.
+
+Run LTP after the stereo tools. Each output or independent coupling source
+uses its own completed time samples and previous windowed IMDCT tail.
+Use the current pair of windows for the forward MDCT. Run TNS analysis on
+the estimate before applying the mask, omit noise bands, then synthesize
+the combined spectrum. Store history before the independent coupling mix.
+Retain the full 11-bit lag range even for 960-sample blocks. On loss,
+rebuild a valid right half before retaining new complete samples. Ordered
+preroll may advance incomplete history but cannot expose those samples.
+The raw inspector needs no prediction history. Report single-sample
+provenance as partial for both predictive cores.
 
 AAC Main raw blocks use the same individual channel stream parser as LC.
 A long window can signal a reset group and a rate-limited prediction mask.

@@ -80,6 +80,11 @@ fn prediction_fields(ch: &ChannelEvidence, fields: &mut Vec<(&'static str, Strin
         if let Some(group) = p.predictor_reset_group_number {
             fields.push(("Predictor reset group", group.number().to_string()));
         }
+    } else if let Some(p) = ch.prediction.long_term() {
+        fields.push(("LTP lag (samples)", p.ltp_lag.samples().to_string()));
+        fields.push(("LTP gain index", p.ltp_coef.index().to_string()));
+        fields.push(("LTP gain", p.ltp_coef.gain().to_string()));
+        fields.push(("Prediction mask length", p.ltp_long_used.len().to_string()));
     }
 }
 
@@ -101,16 +106,19 @@ fn spectra(ch: &ChannelEvidence) -> Vec<AudioSeries> {
         band("First spectral line", "line", |b| b.lines.start as f32),
         band("Spectral lines", "lines", |b| b.lines.len() as f32),
     ];
-    if let Some(p) = ch.prediction.main()
-        && !p.prediction_used.is_empty()
-    {
-        // The transmitted flags are shared in a common window. Intensity
-        // and noise substitution can still suppress their application.
+    // Display transmitted flags. Noise and intensity stereo can change
+    // which lines actually use the estimate during reconstruction.
+    let mask = ch
+        .prediction
+        .main()
+        .map(|p| &p.prediction_used)
+        .or_else(|| ch.prediction.long_term().map(|p| &p.ltp_long_used));
+    if let Some(mask) = mask.filter(|flags| !flags.is_empty()) {
         series.push(plot(
             "Signalled prediction mask",
             "Scalefactor band",
             "flag",
-            p.prediction_used.iter().map(|&v| f32::from(v)).collect(),
+            mask.iter().map(|&v| f32::from(v)).collect(),
         ));
     }
     if ch.window_sequence == WindowSequence::EightShort {
@@ -921,6 +929,7 @@ pub(super) fn build(
     }
     let profile = match decoded.profile {
         OutputProfile::Main => "AAC Main",
+        OutputProfile::Ltp => "AAC LTP",
         OutputProfile::Lc => "AAC-LC",
         OutputProfile::Ld => "AAC-LD",
         OutputProfile::Eld => "AAC-ELD",
@@ -938,6 +947,8 @@ pub(super) fn build(
         synthesis: Some(AudioSynthesis {
             transform: if decoded.profile == OutputProfile::Main {
                 "Frequency-domain prediction, inverse MDCT, window and overlap-add"
+            } else if decoded.profile == OutputProfile::Ltp {
+                "Long-term prediction, inverse MDCT, window and overlap-add"
             } else if matches!(decoded.profile, OutputProfile::EldMps(_)) {
                 "Inverse low-delay MDCT, asymmetric overlap-add, spatial mixing and stereo QMF synthesis"
             } else if decoded.profile == OutputProfile::EldSbr {
@@ -951,6 +962,8 @@ pub(super) fn build(
             },
             history: if decoded.profile == OutputProfile::Main {
                 "Earlier blocks supply the overlap and per-line predictor state. The mask describes this block only."
+            } else if decoded.profile == OutputProfile::Ltp {
+                "Each channel predicts from earlier time samples and the previous window tail. The mask describes this block only."
             } else if matches!(decoded.profile, OutputProfile::EldMps(_)) {
                 "Earlier blocks contribute overlap, spatial predictors, matrix smoothing and decorrelation filter state."
             } else if decoded.profile == OutputProfile::EldSbr {

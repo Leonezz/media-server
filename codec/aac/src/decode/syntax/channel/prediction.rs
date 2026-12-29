@@ -26,6 +26,13 @@ impl Prediction {
             _ => None,
         }
     }
+
+    pub fn long_term(&self) -> Option<&LongTermPrediction> {
+        match self {
+            Self::LongTerm(p) => p.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// One-based selector. Group g resets lines g-1, g-1+30, ... after prediction.
@@ -99,6 +106,7 @@ pub struct LtpLag(u16);
 
 impl LtpLag {
     const BITS: u32 = 11;
+    pub const MAX: u16 = (1 << Self::BITS) - 1;
 
     pub const fn samples(self) -> u16 {
         self.0
@@ -114,6 +122,14 @@ impl LtpCoefficient {
 
     pub const fn index(self) -> u8 {
         self.0
+    }
+
+    /// Time-domain prediction multiplier (ISO/IEC 14496-3 §4.6.7).
+    pub const fn gain(self) -> f32 {
+        const GAINS: [f32; 1 << LtpCoefficient::BITS] = [
+            0.570829, 0.696616, 0.813004, 0.911304, 0.984900, 1.067894, 1.194601, 1.369533,
+        ];
+        GAINS[self.0 as usize]
     }
 }
 
@@ -131,6 +147,7 @@ impl LtpCoefficient {
 #[wire_scope(band, doc = "Use of the estimated spectrum in one long-window band.")]
 pub struct LongTermPrediction {
     /// Delay in samples from the current block.
+    #[wire(unit = "samples")]
     pub ltp_lag: LtpLag,
     /// Index of the multiplier applied to the time-domain prediction.
     pub ltp_coef: LtpCoefficient,

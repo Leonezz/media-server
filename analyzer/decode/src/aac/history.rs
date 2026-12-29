@@ -22,7 +22,7 @@ fn predecessor<'a>(
         return Ok(None);
     };
     // A different valid configuration starts a new run. A damaged one
-    // cannot establish a clean starting point for frequency prediction.
+    // cannot establish a clean starting point for prediction.
     let previous =
         config(access.session, prior.frame).map_err(|_| AudioIssue::History(prior.frame.id.0))?;
     Ok((previous == *asc).then_some(prior))
@@ -80,7 +80,7 @@ fn replay_depth(
         if matches!(probe, Syntax(_)) && is_adts(access.session, prior.frame) {
             break;
         }
-        // Main prediction, spatial deltas, ELD grid changes and staggered
+        // Main and LTP prediction, spatial deltas, ELD grid changes and staggered
         // headers need a forward pass. A trial can find only part of a set.
         if ordered || distance < warmup {
             depth = distance;

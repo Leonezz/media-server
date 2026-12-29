@@ -364,6 +364,7 @@ pub(super) fn inspect_unit(
 mod tests {
     use analyzer_inputs::demo::{DEMO_AAC_ADTS, build_demo_flv_bytes};
     use analyzer_playback::MAX_ANALYSIS_RECORDS;
+    use codec_aac::decode::PredictionSource;
 
     use super::*;
 
@@ -416,7 +417,7 @@ mod tests {
             ), // LD-MPS with arbitrary downmix gain
             (&[0x09, 0x90], true),                         // AAC Main
             (&[0x19, 0x90], false),                        // AAC SSR
-            (&[0x21, 0x90], false),                        // AAC LTP
+            (&[0x21, 0x90], true),                         // AAC LTP
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();
             assert_eq!(
@@ -1503,6 +1504,83 @@ mod tests {
     }
 
     #[test]
+    fn ltp_uses_the_same_history_for_adts_playback_and_raw_analysis() {
+        use codec_aac::decode::DecodeError as AacError;
+        let train = &[0x01, 0x68, 0x00, 0x84, 0x21, 0x0e][..];
+        let predict = &[0x01, 0x68, 0x00, 0xf0, 0x01, 0xc0, 0x23, 0x80][..];
+        let s = configured_flv(
+            &[0x21, 0x88],
+            [
+                train,
+                train,
+                predict,
+                &train[..1],
+                predict,
+                train,
+                train,
+                predict,
+            ],
+        );
+        let mut warm = AacDecoder::default();
+        for id in [1, 2] {
+            warm.decode_request(&s, FrameId(id), AudioPurpose::Pcm, &mut || false)
+                .unwrap();
+        }
+        let block = warm.decode_audio(&s, FrameId(3)).unwrap();
+        assert_eq!(decode(&s, FrameId(3)).samples, block.samples);
+        assert_eq!(block.sample_rate, 48000);
+        assert_eq!(block.samples.len(), 1024);
+        assert!(block.samples[1023].abs() > 0.01);
+        let analysis = block.analysis();
+        let probe = analysis.probe.as_ref().unwrap();
+        assert!(probe.fields.contains(&("Object type", "AAC LTP".into())));
+        let channel = probe
+            .regions
+            .iter()
+            .find(|r| r.fields.contains(&("LTP lag (samples)", "1024".into())))
+            .unwrap();
+        assert!(channel.fields.contains(&("LTP gain index", "3".into())));
+        assert!(channel.fields.contains(&("LTP gain", "0.911304".into())));
+        assert_eq!(
+            channel
+                .series
+                .iter()
+                .find(|s| s.label == "Signalled prediction mask")
+                .unwrap()
+                .values,
+            [1.]
+        );
+        let page = analysis.region_page(Some(0), Some(0), 0, 4);
+        assert!(page.partial && page.window.is_none());
+
+        // The lost block invalidates PCM. The coded control remains accessible.
+        let error = AacDecoder::default()
+            .decode_audio(&s, FrameId(5))
+            .unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<AacError>(&error),
+            Some(AacError::MissingLtp {
+                owner: PredictionSource::Output(0),
+                lag: 1024
+            })
+        ));
+        let raw = audio::expanded_unit(&s, FrameId(5));
+        let lag = raw.tree.find_by_path("ltp_lag").unwrap();
+        assert_eq!(lag.span.start.to_wire_bits(), 27);
+        assert_eq!(decode(&s, FrameId(8)).samples, block.samples);
+
+        let header = &[0xff, 0xf1, 0xcc, 0x40, 1, 0xbf, 0xfc][..];
+        let last = &[0xff, 0xf1, 0xcc, 0x40, 1, 0xff, 0xfc][..];
+        let bytes = Bytes::from([header, train, header, train, last, predict].concat());
+        let adts = analyzer_inputs::Inputs::from_bytes("ltp.aac", bytes, None).unwrap();
+        let view = audio::expanded_unit(&adts, FrameId(2));
+        let shifted = view.tree.find_by_path("ltp_lag").unwrap();
+        assert_eq!(shifted.span.start.to_wire_bits(), 56 + 27);
+        assert_eq!(shifted.value, lag.value);
+        assert_eq!(decode(&adts, FrameId(2)).samples, block.samples);
+    }
+
+    #[test]
     fn main_raw_inspection_keeps_the_reset_group_and_its_first_error_in_sample_coordinates() {
         use analyzer_core::InspectMessage;
         use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
@@ -1600,7 +1678,7 @@ mod tests {
         assert!(matches!(
             yams_diagnostics::find_source::<AacError>(&lost),
             Some(AacError::MissingPrediction {
-                channel: 0,
+                owner: PredictionSource::Output(0),
                 line: 0
             })
         ));
@@ -1654,7 +1732,7 @@ mod tests {
         assert!(matches!(
             yams_diagnostics::find_source::<AacError>(&error),
             Some(AacError::MissingPrediction {
-                channel: 0,
+                owner: PredictionSource::Output(0),
                 line: 0
             })
         ));
