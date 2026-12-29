@@ -71,7 +71,7 @@ pub enum VvcDependentRap {
     Extended(VvcExtendedDrap),
 }
 
-/// A complete H.274 §8.14, §8.17, §8.25, §8.31 or §8.32 message. A missing or
+/// A complete H.274 §8.14, §8.17, §8.25, §8.31, §8.32 or §8.40 message. A missing or
 /// malformed message cannot cancel an earlier display declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcDisplayUpdate<S> {
@@ -124,6 +124,7 @@ pub(super) enum PictureSignal {
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
     Text(crate::VvcTextDescriptionSignal),
+    ImageFormat(Option<crate::VvcImageFormatSummary>),
     Modality(VvcDisplayUpdate<super::VvcModalityInfo>),
     Orientation(VvcDisplayUpdate<VvcDisplayOrientation>),
     Phase(super::VvcPhaseIndication),
@@ -151,6 +152,14 @@ impl PictureSignal {
             SeiData::ContentLight(value) => Some(Self::ContentLight(*value)),
             SeiData::Codec(VvcSeiPayload::AlternativeTransfer(info)) => Some(Self::Transfer(*info)),
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
+            SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(info)) => {
+                Some(Self::ImageFormat(info.as_ref().map(|i| {
+                    crate::VvcImageFormatSummary {
+                        omitted: true,
+                        ..i.summary()
+                    }
+                })))
+            }
             SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(info)) => {
                 Some(Self::Text(info.signal().omit()))
             }
@@ -454,6 +463,32 @@ impl VvcSeiMessages {
             PictureSignal::Phase(info) => Some(info),
             _ => None,
         }
+    }
+
+    /// H.274 §8.40. Image metadata at a logical payload offset returned by
+    /// Self::layer_payloads, including omitted or scalable-nested messages.
+    pub fn image_format_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<crate::VvcImageFormatRef<'_>> {
+        use crate::VvcImageFormatRef::{Cancelled, Detail, Omitted};
+        if header.kind != super::VvcImageFormatMetadata::PAYLOAD_TYPE {
+            return None;
+        }
+        self.signal_at(
+            offset,
+            |list| match list.omitted_signal(offset)? {
+                PictureSignal::ImageFormat(signal) => Some(signal.map_or(Cancelled, Omitted)),
+                _ => None,
+            },
+            |data| match data {
+                SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(info)) => {
+                    Some(info.as_ref().map_or(Cancelled, Detail))
+                }
+                _ => None,
+            },
+        )
     }
 
     /// H.274 §8.35. A text description at an offset from

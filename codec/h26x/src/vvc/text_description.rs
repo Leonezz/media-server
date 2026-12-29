@@ -323,39 +323,6 @@ impl TextField for Description {
     }
 
     fn read(self, b: &mut impl BitRead) -> WireCodecResult<Self::Value> {
-        let mut output = self.0.map(|_| String::new());
-        let mut bytes = [0; 256];
-        let mut n = 0;
-        loop {
-            let byte = b.read_u8(8)?;
-            if byte != 0 {
-                bytes[n] = byte;
-                n += 1;
-                if n < bytes.len() {
-                    continue;
-                }
-            }
-            let valid = match std::str::from_utf8(&bytes[..n]) {
-                Ok(s) => s,
-                Err(error) if byte != 0 && error.error_len().is_none() => {
-                    // Up to three octets of one code point continue in the next chunk.
-                    std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("validated prefix")
-                }
-                Err(_) => return Err(WireCodecError::InvalidData("invalid UTF-8 in TDI text")),
-            };
-            if let (Some(text), Some(limit)) = (&mut output, self.0) {
-                if text.len() + valid.len() <= limit {
-                    text.push_str(valid);
-                } else {
-                    output = None;
-                }
-            }
-            if byte == 0 {
-                return Ok(output.map(String::into_boxed_str));
-            }
-            let end = valid.len();
-            bytes.copy_within(end..n, 0);
-            n -= end;
-        }
+        super::text::utf8(b, self.0, "invalid UTF-8 in TDI text", |_| {})
     }
 }

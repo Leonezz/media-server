@@ -277,6 +277,9 @@ impl BitRead for PrefixReader<'_> {
 
 impl BitCursor for PrefixReader<'_> {}
 
+// Each inline IFM byte is a complete b(8) syntax element.
+impl super::image_format::ImageCursor for PrefixReader<'_> {}
+
 impl super::text::TextCursor for PrefixReader<'_> {
     fn sei_text<T: super::text::TextField>(
         &mut self,
@@ -359,6 +362,9 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
         }
         VvcPayloadSyntax::AnnotatedRegions => super::VvcAnnotatedRegions::decode(&mut b).map(drop),
         VvcPayloadSyntax::ObjectMaskInfo => super::VvcObjectMaskInfo::decode(&mut b).map(drop),
+        VvcPayloadSyntax::ImageFormatMetadata => {
+            super::VvcImageFormatMetadata::decode(&mut b, 0).map(drop)
+        }
         VvcPayloadSyntax::TextDescriptionInfo => {
             super::VvcTextDescriptionInfo::decode(&mut b, 0).map(drop)
         }

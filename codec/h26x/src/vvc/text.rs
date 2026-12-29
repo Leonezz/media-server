@@ -112,3 +112,48 @@ impl TextCursor for SeiReader<'_> {
         )
     }
 }
+
+// H.274 §6.3 st(v). The length of TDI and IFM strings is not limited by
+// their syntax. Continue validation after the retention budget runs out.
+pub(super) fn utf8(
+    b: &mut impl BitRead,
+    limit: Option<usize>,
+    error: &'static str,
+    mut observe: impl FnMut(&str),
+) -> WireCodecResult<Option<Box<str>>> {
+    let mut output = limit.map(|_| String::new());
+    let mut bytes = [0; 256];
+    let mut n = 0;
+    loop {
+        let byte = b.read_u8(8)?;
+        if byte != 0 {
+            bytes[n] = byte;
+            n += 1;
+            if n < bytes.len() {
+                continue;
+            }
+        }
+        let valid = match std::str::from_utf8(&bytes[..n]) {
+            Ok(s) => s,
+            Err(error) if byte != 0 && error.error_len().is_none() => {
+                // Up to three octets of one code point continue in the next chunk.
+                std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("validated prefix")
+            }
+            Err(_) => return Err(WireCodecError::InvalidData(error)),
+        };
+        observe(valid);
+        if let (Some(text), Some(limit)) = (&mut output, limit) {
+            if text.len() + valid.len() <= limit {
+                text.push_str(valid);
+            } else {
+                output = None;
+            }
+        }
+        if byte == 0 {
+            return Ok(output.map(String::into_boxed_str));
+        }
+        let end = valid.len();
+        bytes.copy_within(end..n, 0);
+        n -= end;
+    }
+}

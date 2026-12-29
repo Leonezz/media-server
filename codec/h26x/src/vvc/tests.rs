@@ -4,6 +4,7 @@ mod colour_transform;
 mod depth;
 mod encoder_optimization;
 mod film_grain;
+mod image_format;
 mod indications;
 mod luminance;
 mod modality;
@@ -377,9 +378,10 @@ fn vcl_association_depends_on_the_direct_payload_types() {
     // User data and unassigned payload numbers are not in VclAssociatedSeiList.
     let mut raw = [4, 3, 181, 0, 1, 228, 1, 0x80, 0x80];
     assert!(!valid(Prefix, &raw).0.has_vcl_associated());
-    // The final assigned type in D.2.2 is opaque here. Its declaration
-    // still constrains the NAL layer when preceded by ordinary user data.
+    // The last assigned type in D.2.2 (IFM cancellation) constrains
+    // the NAL layer even when preceded by ordinary user data.
     raw[5] = 227;
+    raw[7] = 0xc0;
     assert!(valid(Prefix, &raw).0.has_vcl_associated());
 }
 
@@ -389,7 +391,7 @@ fn repetition_ranges_remain_logical_across_escapes_nesting_and_omission() {
         let mut raw = [42, 1, 0x55].repeat(if omitted { MAX_SEI_MESSAGES } else { 0 });
         raw.extend([42, 4, 0, 0, 1, 2]);
         let start = raw.len() as u32;
-        raw.extend([133, 7, 0x14, 147, 1, 18, 227, 1, 0x55, 147, 1, 18, 0x80]);
+        raw.extend([133, 7, 0x14, 147, 1, 18, 227, 1, 0xc0, 147, 1, 18, 0x80]);
         let input = rbsp_vec_to_ebsp_bytes(raw.clone());
         assert_eq!(input.len(), raw.len() + 1);
         let sei = inspect(Prefix, &input).parsed.unwrap();
@@ -406,7 +408,7 @@ fn repetition_ranges_remain_logical_across_escapes_nesting_and_omission() {
 #[test]
 fn repetition_index_is_bounded_independently_of_du_and_user_messages() {
     let n = VvcSeiMessages::MAX_PU_PAYLOADS;
-    let mut raw = [227, 1, 0x55].repeat(n);
+    let mut raw = [227, 1, 0xc0].repeat(n);
     raw.extend([130, 1, 0x80].repeat(5));
     raw.extend([4, 3, 181, 0, 1, 228, 1, 0x80, 0x80]);
     let sei = plain(Prefix, &raw).unwrap();

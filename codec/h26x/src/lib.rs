@@ -32,6 +32,10 @@ pub use vvc::film_grain::{
     VvcFilmGrainExtension, VvcFilmGrainInterval, VvcFilmGrainModel, VvcFilmGrainSignal,
     VvcFilmGrainSize,
 };
+pub use vvc::image_format::{
+    VvcIccSpecification, VvcIccVersion, VvcImageFormatMetadata, VvcImageFormatRef,
+    VvcImageFormatSummary, VvcImageMetadataData, VvcImageMetadataPayload, VvcImageMetadataType,
+};
 pub use vvc::modality::{VvcModalityInfo, VvcModalityType, VvcWavelengthRange};
 pub use vvc::object_mask::{
     VvcObjectMask, VvcObjectMaskBounds, VvcObjectMaskInfo, VvcObjectMaskLabels,

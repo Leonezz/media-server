@@ -39,6 +39,8 @@ pub use extract::{VvcSeiOrigins, VvcSeiProjection};
 pub(super) mod film_grain;
 use film_grain::VvcFilmGrainCharacteristics;
 mod hash;
+pub(super) mod image_format;
+use image_format::VvcImageFormatMetadata;
 mod manifest;
 pub use manifest::{
     VvcManifestDescription, VvcManifestEntry, VvcSeiDeclaration, VvcSeiManifest, VvcSeiPrefix,
@@ -412,6 +414,8 @@ pub enum VvcSeiPayload {
     /// None cancels the previously persistent modality information.
     ModalityInfo(Option<VvcModalityInfo>),
     TextDescriptionInfo(VvcTextDescriptionInfo),
+    /// None cancels previous image format metadata in output order.
+    ImageFormatMetadata(Option<VvcImageFormatMetadata>),
     ExtendedDrap(VvcExtendedDrap),
     ScalabilityDimensionInfo(VvcScalabilityDimensionInfo),
     PhaseIndication(VvcPhaseIndication),
@@ -465,6 +469,7 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::AnnotatedRegions(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(info)) => info.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
@@ -647,7 +652,9 @@ impl VvcSei {
             (Suffix, 224) => "generative_enhancement_face_video",
             (Prefix, 225) => "ai_usage_restrictions_request",
             (Prefix, 226) => "packed_regions_info",
-            (Prefix, 227) => "image_format_metadata",
+            (Prefix, VvcImageFormatMetadata::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::ImageFormatMetadata;
+            }
             _ => "reserved_message",
         })
     }
@@ -657,6 +664,7 @@ impl VvcSei {
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
     TextDescriptionInfo,
+    ImageFormatMetadata,
     EncoderOptimizationInfo,
     SourcePictureTimingInfo,
     FilmGrainCharacteristics,
@@ -683,6 +691,7 @@ impl VvcPayloadSyntax {
         match self {
             Self::Prefix(syntax) => syntax.label(),
             Self::TextDescriptionInfo => VvcTextDescriptionInfo::SCHEMA.name(),
+            Self::ImageFormatMetadata => VvcImageFormatMetadata::SCHEMA.name(),
             Self::EncoderOptimizationInfo => VvcEncoderOptimizationInfo::SCHEMA.name(),
             Self::SourcePictureTimingInfo => VvcSourcePictureTiming::SCHEMA.name(),
             Self::FilmGrainCharacteristics => VvcFilmGrainCharacteristics::SCHEMA.name(),
@@ -724,6 +733,14 @@ impl VvcPayloadSyntax {
                 };
                 (SeiData::Codec(value), tail)
             }
+            Self::ImageFormatMetadata => (
+                SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(
+                    c.scope(VvcImageFormatMetadata::SCHEMA.root, |b| {
+                        VvcImageFormatMetadata::decode(b, detail_budget)
+                    })?,
+                )),
+                Extension,
+            ),
             Self::TextDescriptionInfo => (
                 SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(
                     c.scope(VvcTextDescriptionInfo::SCHEMA.root, |b| {
