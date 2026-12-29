@@ -1325,7 +1325,7 @@
   "overview_track_reason_unsupported_aac_channels": "AAC preview does not support channelConfiguration %{configuration}",
   "overview_track_reason_unsupported_aac_core_coder": "AAC preview cannot use a dependent core coder",
   "overview_track_reason_unsupported_aac_er_tools": "AAC preview does not support the signalled error protection or resilience tools",
-  "overview_track_reason_unsupported_aac_profile": "Preview supports AAC-LC, HE-AAC, HE-AACv2, AAC-LD and AAC-ELD (including LD-SBR)",
+  "overview_track_reason_unsupported_aac_profile": "Preview supports AAC Main, AAC-LC, HE-AAC, HE-AACv2, AAC-LD and AAC-ELD (including LD-SBR)",
   "overview_track_reason_unsupported_aac_ld_sbr": "AAC-ELD preview cannot use the signalled low-delay SBR configuration",
   "overview_track_reason_unsupported_aac_ld_mps": "AAC-ELD preview does not support this low-delay MPEG Surround (LD-MPS) configuration",
   "overview_track_reason_unsupported_aac_eld_extension": "AAC-ELD preview cannot use this configuration extension",

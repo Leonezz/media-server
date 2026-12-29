@@ -1,9 +1,9 @@
-//! AAC-LC spectral reconstruction before the filterbank. See ISO/IEC
-//! 14496-3 §§4.6.1–2, 4.6.8–9 and 4.6.13.
+//! AAC spectral reconstruction before the filterbank. See ISO/IEC
+//! 14496-3 §§4.6.1–2, 4.6.6, 4.6.8–9 and 4.6.13.
 
 use super::{
     ChannelEvidence, CouplingEvidence, CouplingPoint, DecodeError, RawDataBlock, StereoBand,
-    TnsFilter, filterbank::Overlap,
+    TnsFilter, filterbank::Overlap, prediction,
 };
 
 /// PNS specifies noise energy and correlation, leaving the random generator
@@ -38,7 +38,12 @@ impl Noise {
 }
 
 impl RawDataBlock {
-    pub(super) fn spectra(&mut self, noise: &mut Noise, evidence: bool) -> Result<(), DecodeError> {
+    pub(super) fn spectra(
+        &mut self,
+        noise: &mut Noise,
+        evidence: bool,
+        mut prediction: Option<&mut prediction::Update<'_>>,
+    ) -> Result<(), DecodeError> {
         for channel in &mut self.channels {
             inverse_quantize(channel, noise);
         }
@@ -50,15 +55,21 @@ impl RawDataBlock {
                 let (second, tail) = rest
                     .split_first_mut()
                     .expect("paired individual channel streams");
-                stereo(first, second);
+                stereo(first, second, prediction.as_deref_mut())?;
                 remaining = tail;
             } else {
+                if let Some(update) = &mut prediction {
+                    update.output(first)?;
+                }
                 remaining = rest;
             }
         }
         self.channels.sort_unstable_by_key(|ch| ch.channel);
         for coupling in &mut self.coupling {
             inverse_quantize(&mut coupling.source, noise);
+            if let Some(update) = &mut prediction {
+                update.coupling(&mut coupling.source)?;
+            }
             filter(&mut coupling.source);
             finish(&mut coupling.source, evidence)?;
             if coupling.point == CouplingPoint::BeforeTns {
@@ -247,15 +258,18 @@ fn inverse_quantize(channel: &mut ChannelEvidence, noise: &mut Noise) {
     }
 }
 
-fn stereo(left: &mut ChannelEvidence, right: &mut ChannelEvidence) {
+fn stereo(
+    left: &mut ChannelEvidence,
+    right: &mut ChannelEvidence,
+    mut prediction: Option<&mut prediction::Update<'_>>,
+) -> Result<(), DecodeError> {
+    let mut intensity = false;
     for (l, r) in left.bands.iter_mut().zip(&mut right.bands) {
         let mid = &mut left.spectrum[l.lines.clone()];
         let side = &mut right.spectrum[r.lines.clone()];
         if r.stereo == StereoBand::Intensity {
             right.stereo_peer = Some(left.bits.clone());
-            for (x, y) in mid.iter().zip(side) {
-                *y = *x * r.gain;
-            }
+            intensity = true;
         } else if r.ms_used && l.noise && r.noise {
             right.stereo_peer = Some(left.bits.clone());
             l.stereo = StereoBand::CorrelatedNoise;
@@ -274,6 +288,29 @@ fn stereo(left: &mut ChannelEvidence, right: &mut ChannelEvidence) {
             }
         }
     }
+    // M/S precedes frequency prediction. An intensity band uses the
+    // reconstructed left spectrum to update the right predictor.
+    let missing = if let Some(update) = prediction.as_deref_mut() {
+        update.output(left)?
+    } else {
+        prediction::MissingLines::default()
+    };
+    if intensity {
+        for band in &right.bands {
+            if band.stereo == StereoBand::Intensity {
+                for (dst, src) in right.spectrum[band.lines.clone()]
+                    .iter_mut()
+                    .zip(&left.spectrum[band.lines.clone()])
+                {
+                    *dst = *src * band.gain;
+                }
+            }
+        }
+    }
+    if let Some(update) = prediction {
+        update.right(right, missing)?;
+    }
+    Ok(())
 }
 
 fn tns(lines: &mut [f32], filter: &TnsFilter) {

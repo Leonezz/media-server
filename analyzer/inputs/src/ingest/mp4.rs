@@ -1407,7 +1407,8 @@ mod tests {
         assert_eq!(aac(&[0x11, 0xb8]), None);
         assert_eq!(aac(&[0x2b, 0x11, 0x88, 0]), None);
         assert_eq!(aac(&[0xeb, 0x09, 0x88, 0]), None);
-        assert_eq!(aac(&[0x09, 0x90]), Some(crate::codecs::aac_profile()));
+        assert_eq!(aac(&[0x09, 0x90]), None);
+        assert_eq!(aac(&[0x19, 0x90]), Some(crate::codecs::aac_profile()));
         assert_eq!(
             limit(crate::codecs::OPUS, OpusHead::stereo_48k(0).into()),
             None

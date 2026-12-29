@@ -52,7 +52,7 @@ impl RawInspector {
     /// Partial in-band SBR headers, ELD grid changes and spatial prediction
     /// can all depend on different records in the same continuous run.
     pub fn needs_ordered_replay(&self) -> bool {
-        self.core.needs_ordered_replay()
+        self.core.needs_ordered_syntax()
     }
 
     /// Whether an earlier block can change a cold inspection. A later

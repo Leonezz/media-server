@@ -655,6 +655,8 @@ fn aac_failure(source: &ContextError) -> &'static str {
             SpatialError::IncompleteSmoothing { .. } => "Incomplete AAC LD-MPS smoothing data",
             SpatialError::Downmix => "AAC downmix does not match the LD-MPS configuration",
         },
+        Some(DecodeError::MissingPrediction { .. }) => "Missing previous AAC Main predictor state",
+        Some(DecodeError::MissingOverlap) => "Missing previous AAC Main overlap",
         Some(DecodeError::MissingHeader { .. }) => {
             "Missing previous AAC extension header or envelope"
         }

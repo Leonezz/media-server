@@ -215,3 +215,34 @@ fn malformed_coupling_is_rejected_before_mutating_history() {
     let fresh = programmed(&good).decode_pcm(good.clone()).unwrap();
     assert_eq!(decoder.decode_pcm(good).unwrap(), fresh);
 }
+
+#[test]
+fn a_main_coupling_predictor_does_not_alias_the_output_with_the_same_tag() {
+    // Silent SCE 0, dependent CCE 0 targeting that SCE at unity gain.
+    // The first two CCEs train line 0. The third encodes a zero tuple
+    // with codebook 1, so frequency prediction alone feeds the mix.
+    let train = Bytes::from_static(&[
+        0x01, 0x68, 0x00, 0x80, 0x21, 0x00, 0x00, 0x2d, 0x00, 0x10, 0x84, 0x21, 0xc0,
+    ]);
+    let predict = Bytes::from_static(&[
+        0x01, 0x68, 0x00, 0x80, 0x21, 0x00, 0x00, 0x2d, 0x00, 0x1a, 0x21, 0x07,
+    ]);
+    let asc = AudioSpecificConfig::parse(&[0x09, 0x88]).unwrap();
+    let mut decoder = Decoder::try_new(&asc).unwrap();
+    decoder.preroll(train.clone(), 2).unwrap();
+    decoder.preroll(train, 1).unwrap();
+    let traced = decoder.decode_inspected(predict.clone()).unwrap();
+    let tree = traced.tree.unwrap();
+    check_tree(&tree, predict.len());
+    let bit = tree.find_by_path("band[0].prediction_used").unwrap();
+    assert_eq!(bit.span.start.to_wire_bits(), 78);
+    assert_eq!(tree.node_at_bit(bit.span.start), BitHit::Node(bit.id));
+    let cc = &traced.coupling[0].source;
+    assert_eq!(cc.prediction.as_ref().unwrap().prediction_used, [true]);
+    assert_eq!(cc.spectrum[0], 647168.);
+    assert_eq!(traced.channels[0].spectrum[0], cc.spectrum[0]);
+    let next = decoder
+        .decode(Bytes::from_static(super::prediction::PREDICT))
+        .unwrap();
+    assert_eq!(next.channels[0].spectrum[0], 0.);
+}

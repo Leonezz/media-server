@@ -13,7 +13,9 @@ use super::{
     DecodeError, DecodedFrame, Decoder, PayloadBlock, RawDataBlock, SynthesisMode,
     checksum::Checksum, sbr,
 };
-use crate::{adts::AdtsFrame, errors::AACCodecError};
+use crate::{
+    adts::AdtsFrame, errors::AACCodecError, mpeg4_configuration::program_config_element::ObjectType,
+};
 
 /// One independently timed raw_data_block() inside an ADTS frame.
 #[derive(Debug)]
@@ -69,13 +71,18 @@ impl WireInspectWith<&Decoder> for AccessUnit {
             other => DecodeError::Adts(other),
         })?;
         let header = frame.header;
-        if header.profile != 1
+        let expected = if decoder.config.is_main() {
+            ObjectType::AACMain
+        } else {
+            ObjectType::AACLC
+        };
+        if header.profile != u8::from(expected)
             || header.sampling_frequency_index.hz() != decoder.config.sample_rate()
             || header.channel_configuration != decoder.config.layout()
             || decoder.config.samples_per_frame() != 1024
         {
             return Err(DecodeError::Adts(AACCodecError::InvalidSyntax(
-                "ADTS header and AAC-LC decoder configuration disagree",
+                "ADTS header and AAC decoder configuration disagree",
             )));
         }
         let count = header.block_count();
@@ -180,6 +187,12 @@ impl Decoder {
     /// including the final CRC and synthesis, must succeed to advance state.
     pub fn decode_adts(&mut self, bytes: Bytes) -> Result<Vec<AdtsBlock>, DecodeError> {
         self.process_adts(bytes, SynthesisMode::Analyze)
+    }
+
+    /// Advance a complete, validated transport frame without publishing any
+    /// samples. Each raw block can restore a different Main reset group.
+    pub fn preroll_adts(&mut self, bytes: Bytes) -> Result<(), DecodeError> {
+        self.process_adts(bytes, SynthesisMode::Preroll).map(drop)
     }
 
     /// Concatenate the interleaved samples from all blocks in an ADTS frame.

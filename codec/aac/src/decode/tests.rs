@@ -723,7 +723,7 @@ fn unsupported_core_and_tools_take_precedence_over_a_missing_band_table() {
             AacCoreConfig::try_from(&asc),
             Err(AacCoreConfigError::CoreCoder)
         );
-        asc.audio_object_type = AudioObjectType::AACMain;
+        asc.audio_object_type = AudioObjectType::AACSSR;
         assert_eq!(
             AacCoreConfig::try_from(&asc),
             Err(AacCoreConfigError::Profile)
