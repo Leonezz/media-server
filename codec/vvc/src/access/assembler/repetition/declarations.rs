@@ -1,4 +1,4 @@
-//! H.266 D.8.2–D.10.2 and H.274 §§8.19–8.21, 8.23.
+//! H.266 D.8.2–D.10.2 and H.274 §§8.19–8.23.
 //! A declaration belongs to the whole source CVS,
 //! including SEI messages in NAL units that layer extraction can discard.
 
@@ -80,12 +80,15 @@ impl Crei {
 #[derive(Clone, Default)]
 struct Views {
     first_observed: bool,
-    visible_layers: u8,
+    visible_layers: u64,
     dimensions: Option<Bytes>,
     acquisition: Option<Bytes>,
     positions: Option<Bytes>,
     num_views: Option<u8>,
     alpha: Option<bool>,
+    // Before an SDI arrives on a cold or projected path, remember the
+    // layer IDs that require AUX_DEPTH. Afterwards use the SDI's mask.
+    depth_layers: u64,
 }
 
 impl Views {
@@ -179,7 +182,7 @@ impl CvsDeclarations {
         // §7.4.2.4.2 requires the CVSS AU to carry every layer of the
         // CVS. Even a projected or isolated AU proves this lower bound.
         let visible = layers.count_ones() as u8;
-        current.views.visible_layers = visible;
+        current.views.visible_layers = layers;
         // The independent reader can also be given a cold non-refresh AU.
         // Its unobserved CVSS cannot prove the absence of a declaration.
         if first
@@ -211,6 +214,7 @@ impl CvsDeclarations {
         let mut targets = 0;
         let mut dependent_views = false;
         let mut alpha = false;
+        let mut depth = false;
         for (index, (nal, _)) in units.iter().enumerate() {
             let VvcSyntax::Sei(messages) = nal.syntax() else {
                 continue;
@@ -232,9 +236,11 @@ impl CvsDeclarations {
                     continue;
                 }
                 if let VvcSeiDeclaration::ScalabilityDimensionInfo {
-                    alpha: has_alpha, ..
+                    alpha: has_alpha,
+                    depth_layers,
+                    ..
                 } = item
-                    && (dependent_views || has_alpha && alpha)
+                    && (dependent_views || has_alpha && alpha || depth_layers != 0 && depth)
                 {
                     return Err((
                         index,
@@ -246,35 +252,53 @@ impl CvsDeclarations {
                     VvcSeiDeclaration::MultiviewViewPosition { .. }
                         | VvcSeiDeclaration::MultiviewAcquisitionInfo { .. }
                 );
-                let data = if let Some(mask) =
-                    item.alpha_channel_layers(nal.header().nuh_layer_id.get())
-                {
-                    // §8.23.2 distinguishes presence in the AU (ordering)
-                    // from association with an actual picture (dependency).
-                    alpha = true;
-                    if layers & mask == 0 {
-                        continue;
-                    }
-                    Bytes::new()
-                } else {
-                    payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)
-                        .map_err(|e| (index, e))?
-                };
-                self.observe(item, &data, start).map_err(|e| (index, e))?;
+                let (data, aux_layers) =
+                    if let Some(mask) = item.auxiliary_layers(nal.header().nuh_layer_id.get()) {
+                        // §8.23.2 associates ACI with an actual picture. DRI
+                        // (§8.22.2) also targets layers absent in this AU but
+                        // known to belong to the CVS from its first AU.
+                        let visible =
+                            if matches!(item, VvcSeiDeclaration::DepthRepresentationInfo { .. }) {
+                                depth = true;
+                                layers | self.views.visible_layers
+                            } else {
+                                alpha = true;
+                                layers
+                            };
+                        if visible & mask == 0 {
+                            continue;
+                        }
+                        (Bytes::new(), visible & mask)
+                    } else {
+                        (
+                            payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)
+                                .map_err(|e| (index, e))?,
+                            0,
+                        )
+                    };
+                self.observe(item, &data, start, aux_layers)
+                    .map_err(|e| (index, e))?;
             }
         }
         self.crei.check(units, start, targets)
     }
 
-    fn observe(&mut self, item: VvcSeiDeclaration, data: &[u8], start: bool) -> VvcCodecResult<()> {
+    fn observe(
+        &mut self,
+        item: VvcSeiDeclaration,
+        data: &[u8],
+        start: bool,
+        aux_layers: u64,
+    ) -> VvcCodecResult<()> {
         match item {
             VvcSeiDeclaration::ScalabilityDimensionInfo {
                 max_layers,
                 num_views,
                 alpha,
+                depth_layers,
             } => {
                 let v = &mut self.views;
-                if max_layers < v.visible_layers {
+                if u32::from(max_layers) < v.visible_layers.count_ones() {
                     return Err(VvcCodecError::picture(
                         "more VCL layers than declared in SDI",
                     ));
@@ -289,6 +313,10 @@ impl CvsDeclarations {
                 if *v.alpha.get_or_insert(alpha) != alpha {
                     return Err(VvcCodecError::picture("SDI lacks a required alpha layer"));
                 }
+                if v.depth_layers & !depth_layers != 0 {
+                    return Err(VvcCodecError::picture("SDI lacks a required depth layer"));
+                }
+                v.depth_layers = depth_layers;
             }
             VvcSeiDeclaration::MultiviewViewPosition { num_views }
             | VvcSeiDeclaration::MultiviewAcquisitionInfo { num_views } => {
@@ -306,6 +334,16 @@ impl CvsDeclarations {
                     !start && v.first_observed,
                 )?;
                 v.bind_count(num_views)?;
+            }
+            VvcSeiDeclaration::DepthRepresentationInfo { .. } => {
+                self.views.require_sdi()?;
+                if self.views.dimensions.is_none() {
+                    self.views.depth_layers |= aux_layers;
+                } else if aux_layers & !self.views.depth_layers != 0 {
+                    return Err(VvcCodecError::picture(
+                        "DRI targets a layer not marked AUX_DEPTH in SDI",
+                    ));
+                }
             }
             VvcSeiDeclaration::AlphaChannel { .. } => {
                 self.views.require_sdi()?;
@@ -387,12 +425,12 @@ mod tests {
             retained: VvcAccessUnitAssembler::<()>::MAX_UNIT_BYTES - 1,
             ..CvsDeclarations::default()
         };
-        history.observe(PrefixIndication(0), &[9], true).unwrap();
+        history.observe(PrefixIndication(0), &[9], true, 0).unwrap();
         let mut branch = history.clone();
-        branch.observe(PrefixIndication(0), &[9], false).unwrap();
+        branch.observe(PrefixIndication(0), &[9], false, 0).unwrap();
         assert!(
             branch
-                .observe(PrefixIndication(u16::MAX), &[9], false)
+                .observe(PrefixIndication(u16::MAX), &[9], false, 0)
                 .is_err()
         );
         assert_eq!(branch.prefixes.as_ref().unwrap().len(), 1);

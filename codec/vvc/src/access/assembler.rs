@@ -17,8 +17,8 @@ mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
-    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DrapTargets, PuSei,
-    SliLayer, TimingOls,
+    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
+    DrapTargets, PuSei, SliLayer, TimingOls,
 };
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
@@ -374,6 +374,7 @@ pub struct VvcAssemblyPosition(Arc<()>);
 /// source tags. Only the assembler can construct an access unit.
 #[derive(Clone, Debug)]
 pub struct VvcAccessUnit<T = ()> {
+    depth: DepthBindings,
     timing: TimingIndex,
     units: Vec<(VvcNalUnit, T)>,
     picture: Picture,
@@ -387,6 +388,7 @@ pub struct VvcAccessUnit<T = ()> {
 impl<T: PartialEq> PartialEq for VvcAccessUnit<T> {
     fn eq(&self, other: &Self) -> bool {
         self.units == other.units
+            && self.depth == other.depth
             && self.timing == other.timing
             && self.picture == other.picture
             && self.operating_point == other.operating_point
@@ -423,6 +425,16 @@ impl<T> VvcAccessUnit<T> {
     pub fn field_info(&self) -> Option<(usize, codec_h26x::VvcFieldInfo)> {
         self.coded_picture().field()
     }
+    /// Effective whole-picture H.274 §8.22.2 declaration, possibly
+    /// inherited from a previous AU in the same CLVS.
+    pub fn depth_representation(&self) -> Option<&codec_h26x::VvcDepthRepresentationInfo> {
+        self.depth.value(self.picture.header.nuh_layer_id)
+    }
+    /// Local DRI update only. Returns the index in units() and logical
+    /// RBSP payload byte offset. Inherited values have no local source.
+    pub fn depth_update(&self) -> Option<(usize, u32)> {
+        self.depth.update(self.picture.header.nuh_layer_id)
+    }
     pub fn into_units(self) -> Vec<(VvcNalUnit, T)> {
         self.units
     }
@@ -436,6 +448,7 @@ impl<T> VvcAccessUnit<T> {
 
     pub fn without_sources(self) -> VvcAccessUnit<()> {
         VvcAccessUnit {
+            depth: self.depth,
             timing: self.timing,
             units: self.units.into_iter().map(|(n, _)| (n, ())).collect(),
             picture: self.picture,
@@ -575,6 +588,7 @@ impl<T> VvcAccessUnit<T> {
         // in full, as for the immutable configuration snapshot.
         (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>()
             + allocation(&self.units)
+            + self.depth.retained_heap_bytes()
             + self.timing.retained_heap_bytes()
             + self
                 .units
@@ -918,7 +932,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .begin(
                     start,
                     layer,
-                    [(picture.header.nuh_layer_id, count)],
+                    [(picture.header.nuh_layer_id, count, start)],
                     self.same_timing,
                     picture.config.operating_points().timing_ols(),
                 )
@@ -955,7 +969,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 if vcl {
                     contents.observe_vcl(nal.header(), delayed_gdr);
                 } else {
-                    match contents.observe_fields(nal, index, |_, info| {
+                    match contents.observe_fields(nal, (index, index), |_, info| {
                         field.get_or_insert((index, info));
                     }) {
                         Ok(context) => timing.push(index, context),
@@ -1018,7 +1032,12 @@ impl<T> VvcAccessUnitAssembler<T> {
         }
         let units = self.commit_picture(&picture);
         let position = VvcAssemblyPosition(Arc::new(()));
+        let depth = self.nesting.depth.clone();
+        if matches!(self.sequence, Sequence::AfterEos | Sequence::AfterEob) {
+            self.nesting.depth = DepthBindings::default();
+        }
         Ok(Some(VvcAccessUnit {
+            depth,
             timing,
             units,
             picture,

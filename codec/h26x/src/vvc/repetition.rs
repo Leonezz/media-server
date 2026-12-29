@@ -158,20 +158,60 @@ impl VvcSeiMessages {
     }
 
     fn picture_signal_at(&self, offset: u32) -> Option<PictureSignal> {
+        self.signal_at(
+            offset,
+            |list| {
+                let i = list
+                    .omitted_picture_signals
+                    .binary_search_by_key(&offset, |entry| entry.0)
+                    .ok()?;
+                Some(list.omitted_picture_signals[i].1)
+            },
+            PictureSignal::from_data,
+        )
+    }
+
+    /// Valid DRI at a logical payload offset from [`Self::layer_payloads`].
+    /// Beyond the detail budget only the first update for each target
+    /// layer and scope class is needed to bind whole-picture values.
+    pub fn depth_representation_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<&super::VvcDepthRepresentationInfo> {
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::Prefix(PrefixSyntax::DepthRepresentationInfo)
+        ) {
+            return None;
+        }
+        self.signal_at(
+            offset,
+            |list| list.omitted_depth.as_ref()?.get(offset),
+            |data| match data {
+                SeiData::Codec(VvcSeiPayload::DepthRepresentationInfo(dri)) => Some(dri),
+                _ => None,
+            },
+        )
+    }
+
+    fn signal_at<'a, T>(
+        &'a self,
+        offset: u32,
+        omitted: impl Fn(&'a Self) -> Option<T>,
+        retained: impl Fn(&'a SeiData<VvcSeiPayload>) -> Option<T>,
+    ) -> Option<T> {
         // Each wrapper starts before its children. Both levels record
         // offsets in the same RBSP. D.6.2 forbids recursive nesting.
         let mut list = self;
         for _ in 0..=1 {
-            if let Ok(i) = list
-                .omitted_picture_signals
-                .binary_search_by_key(&offset, |entry| entry.0)
-            {
-                return Some(list.omitted_picture_signals[i].1);
+            if let Some(info) = omitted(list) {
+                return Some(info);
             }
             let end = list.messages.partition_point(|m| m.rbsp_offset <= offset);
             let m = list.messages[..end].last()?;
             if m.rbsp_offset == offset {
-                return PictureSignal::from_data(&m.data);
+                return retained(&m.data);
             }
             list = nested(&m.data)?;
         }

@@ -343,7 +343,10 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
             Ok(_) => return Ok(()), // The remaining syntax depends on the active BP.
             Err(e) => Err(e),
         },
-        VvcPayloadSyntax::Prefix(s) => s.decode(&mut b).map(drop),
+        VvcPayloadSyntax::Prefix(s) => match s.decode(&mut b) {
+            Ok(value) if value.ignores_remainder() => return Ok(()),
+            parsed => parsed.map(drop),
+        },
         VvcPayloadSyntax::MasteringDisplay => mastering_display(&mut b).map(drop),
         VvcPayloadSyntax::ContentLight => content_light(&mut b).map(drop),
         VvcPayloadSyntax::BufferingPeriod => super::VvcBufferingPeriod::decode(&mut b).map(drop),
@@ -382,7 +385,7 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     }
 }
 
-/// H.266 D.8.2–D.9.2 and H.274 §§8.19–8.21 and 8.23. A prefix
+/// H.266 D.8.2–D.9.2 and H.274 §§8.19–8.23. A prefix
 /// identifies its subject without instantiating it. Persistent declarations
 /// compare full RBSP payloads, including extensions, at the logical offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,12 +396,18 @@ pub enum VvcSeiDeclaration {
         max_layers: u8,
         num_views: u8,
         alpha: bool,
+        /// Layer IDs marked AUX_DEPTH by this SDI, regardless of layer order.
+        depth_layers: u64,
     },
     MultiviewAcquisitionInfo {
         num_views: u8,
     },
     MultiviewViewPosition {
         num_views: u8,
+    },
+    /// The containing layer is implicit, also for nested DRI.
+    DepthRepresentationInfo {
+        additional_layers: u64,
     },
     /// Both activation and cancellation require an alpha layer. The NAL
     /// layer is implicit in the scalable nesting syntax.
@@ -408,10 +417,11 @@ pub enum VvcSeiDeclaration {
 }
 
 impl VvcSeiDeclaration {
-    /// Target layers of a non-reserved ACI message, including its NAL layer.
-    pub fn alpha_channel_layers(&self, nal_layer_id: u8) -> Option<u64> {
+    /// Target layers of an ACI or DRI, including the containing NAL layer.
+    pub fn auxiliary_layers(&self, nal_layer_id: u8) -> Option<u64> {
         match *self {
-            Self::AlphaChannel { additional_layers } => {
+            Self::AlphaChannel { additional_layers }
+            | Self::DepthRepresentationInfo { additional_layers } => {
                 Some(repetition::layer_mask(nal_layer_id, additional_layers))
             }
             _ => None,
@@ -435,6 +445,11 @@ fn direct(h: SeiPayload, offset: u32, data: &SeiData<VvcSeiPayload>) -> Option<R
                     .layers
                     .iter()
                     .any(|l| l.auxiliary_id() == VvcAuxiliaryId::Alpha),
+                depth_layers: sdi
+                    .layers
+                    .iter()
+                    .filter(|l| l.auxiliary_id() == VvcAuxiliaryId::Depth)
+                    .fold(0, |mask, l| mask | (1u64 << l.sdi_layer_id)),
             }
         }
         SeiData::Codec(VvcSeiPayload::MultiviewAcquisitionInfo(mai)) => {
@@ -445,6 +460,11 @@ fn direct(h: SeiPayload, offset: u32, data: &SeiData<VvcSeiPayload>) -> Option<R
         SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => {
             VvcSeiDeclaration::MultiviewViewPosition {
                 num_views: mvp.view_position.len() as u8,
+            }
+        }
+        SeiData::Codec(VvcSeiPayload::DepthRepresentationInfo(_)) => {
+            VvcSeiDeclaration::DepthRepresentationInfo {
+                additional_layers: 0,
             }
         }
         SeiData::Codec(VvcSeiPayload::AlphaChannel(aci))
@@ -480,7 +500,10 @@ fn declarations(
                 .filter_map(|m| direct(m.header, m.rbsp_offset, &m.data))
                 .chain(inner.omitted_declarations.iter().cloned())
                 .map(move |(h, offset, mut item)| {
-                    if let VvcSeiDeclaration::AlphaChannel { additional_layers } = &mut item {
+                    if let VvcSeiDeclaration::AlphaChannel { additional_layers }
+                    | VvcSeiDeclaration::DepthRepresentationInfo { additional_layers } =
+                        &mut item
+                    {
                         *additional_layers = more;
                     }
                     (h, offset, item)
@@ -504,8 +527,14 @@ impl VvcSeiMessages {
         offset: u32,
         data: &SeiData<VvcSeiPayload>,
     ) {
-        self.omitted_declarations
-            .extend(declarations(h, offset, data));
+        for record in declarations(h, offset, data) {
+            if let VvcSeiDeclaration::DepthRepresentationInfo { additional_layers } = record.2 {
+                self.omitted_depth
+                    .get_or_insert_with(Default::default)
+                    .keep(record.0, record.1, additional_layers, data);
+            }
+            self.omitted_declarations.push(record);
+        }
     }
 
     pub(super) fn declaration_bytes(&self) -> usize {

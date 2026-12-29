@@ -14,6 +14,8 @@ const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
 pub(super) mod acquisition;
 use acquisition::VvcMultiviewAcquisitionInfo;
+pub(super) mod depth;
+use depth::{VvcDepthRepresentationInfo, VvcDepthRepresentationType};
 mod subpicture;
 pub use subpicture::{
     VvcLevelIdc, VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary,
@@ -86,6 +88,7 @@ pub struct VvcSeiMessages {
     pu_payload_count: usize,
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
     omitted_picture_signals: Vec<(u32, repetition::PictureSignal)>,
+    omitted_depth: Option<Box<depth::Omitted>>,
     omitted_declarations: Vec<(SeiPayload, u32, VvcSeiDeclaration)>,
     duis: dui::Index,
     first_bp: Option<repetition::Period>,
@@ -181,6 +184,7 @@ impl VvcSeiMessages {
         buffer_bytes(&self.messages)
             + buffer_bytes(&self.omitted_pu_payloads)
             + buffer_bytes(&self.omitted_picture_signals)
+            + self.omitted_depth.as_ref().map_or(0, |d| d.heap_bytes())
             + self.declaration_bytes()
             + self.duis.heap_bytes()
             + self
@@ -345,6 +349,7 @@ pub enum VvcSeiPayload {
     /// None cancels the previous alpha channel information.
     AlphaChannel(Option<VvcAlphaChannel>),
     FrameFieldInfo(VvcFrameFieldInfo),
+    DepthRepresentationInfo(VvcDepthRepresentationInfo),
     MultiviewAcquisitionInfo(VvcMultiviewAcquisitionInfo),
     MultiviewViewPosition(VvcMultiviewViewPosition),
     /// None cancels the prior sample aspect ratio.
@@ -357,6 +362,14 @@ pub enum VvcSeiPayload {
     DecodedPictureHash(VvcDecodedPictureHash),
     ScalableNesting(Box<VvcScalableNesting>),
     Invalid(VvcSeiIssue),
+}
+
+impl VvcSeiPayload {
+    /// H.274 §8.22.2 requires ignoring every bit after a reserved type,
+    /// including any fields whose presence was signalled before that type.
+    fn ignores_remainder(&self) -> bool {
+        matches!(self, Self::DepthRepresentationInfo(d) if matches!(d.depth_representation_type,VvcDepthRepresentationType::Reserved(_)))
+    }
 }
 
 /// Failure within a complete payload. The inspection tree supplies the exact
@@ -379,6 +392,9 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
             size_of::<VvcDecodingUnitDelays>()
         }
         SeiData::Codec(VvcSeiPayload::SubpictureLevelInfo(sli)) => sli.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::DepthRepresentationInfo(dri)) => {
+            size_of_val(&*dri.depth_nonlinear_representation_model)
+        }
         SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => sdi.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::MultiviewAcquisitionInfo(mai)) => mai.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => mvp.view_position.len(),
@@ -547,7 +563,6 @@ impl VvcSei {
             (Prefix, 153) => "generalized_cubemap_projection",
             (Prefix, 155) => "regionwise_packing",
             (Prefix, 156) => "omni_viewport",
-            (Prefix, 177) => "depth_representation_info",
             (Prefix, manifest::PREFIX_INDICATION) => return VvcPayloadSyntax::PrefixIndication,
             (Prefix, 202) => "annotated_regions",
             (Prefix, 207) => return VvcPayloadSyntax::ConstrainedRasl,
@@ -623,7 +638,15 @@ impl VvcPayloadSyntax {
     ) -> WireCodecResult<(SeiData<VvcSeiPayload>, SeiRemainder)> {
         use SeiRemainder::{Extension, Opaque};
         Ok(match self {
-            Self::Prefix(syntax) => (SeiData::Codec(syntax.decode(c)?), Extension),
+            Self::Prefix(syntax) => {
+                let value = syntax.decode(c)?;
+                let tail = if value.ignores_remainder() {
+                    Opaque
+                } else {
+                    Extension
+                };
+                (SeiData::Codec(value), tail)
+            }
             Self::PrefixIndication => (
                 SeiData::Codec(VvcSeiPayload::PrefixIndication(c.scope(
                     VvcSeiPrefixIndication::SCHEMA.root,
@@ -775,6 +798,7 @@ prefix_syntax! {
     SphereRotation = 154 => VvcSphereRotation;
     AlphaChannel = 165 => VvcAlphaChannel;
     FrameFieldInfo = 168 => VvcFrameFieldInfo;
+    DepthRepresentationInfo = 177 => VvcDepthRepresentationInfo;
     MultiviewAcquisitionInfo = 179 => VvcMultiviewAcquisitionInfo;
     MultiviewViewPosition = 180 => VvcMultiviewViewPosition;
     SampleAspectRatio = 204 => VvcSampleAspectRatio;

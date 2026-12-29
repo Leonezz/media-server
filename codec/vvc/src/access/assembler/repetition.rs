@@ -2,8 +2,10 @@
 //! agreement is checked per target over the complete multi-layer AU.
 
 mod declarations;
+mod depth;
 mod timing;
 pub(in crate::access) use declarations::CvsDeclarations;
+pub(in crate::access) use depth::DepthBindings;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
 use crate::{
@@ -233,21 +235,33 @@ struct Pending<'a> {
 // A sparse AU does not deactivate the SPS of an absent layer.
 #[derive(Clone, Default)]
 pub(in crate::access) struct CvsNesting {
+    pub(in crate::access) depth: DepthBindings,
+    ended_layers: u64,
     id_bits: Option<u8>,
     counts: Option<Arc<[u16; VvcLayerId::MAX_ASSIGNED as usize + 1]>>,
 }
 
 impl CvsNesting {
+    pub(in crate::access) fn end_clvs(&mut self, layers: u64) {
+        self.ended_layers |= layers;
+        self.depth.end(layers);
+    }
+
     pub(in crate::access) fn begin<'a>(
         &self,
         start: bool,
         layers: u64,
-        pictures: impl IntoIterator<Item = (VvcLayerId, u16)>,
+        pictures: impl IntoIterator<Item = (VvcLayerId, u16, bool)>,
         same_timing: bool,
         map: &'a TimingOls,
     ) -> AuSei<'a> {
         let mut current = if start { Self::default() } else { self.clone() };
-        for (layer, count) in pictures {
+        current.depth.advance();
+        for (layer, count, clvss) in pictures {
+            if clvss {
+                current.ended_layers &= !bit(layer);
+                current.depth.end(bit(layer));
+            }
             let i = usize::from(layer.get());
             if count != current.counts.as_ref().map_or(1, |counts| counts[i]) {
                 let counts = current
@@ -454,6 +468,7 @@ impl DrapTargets {
 
 pub(in crate::access) struct AuSei<'a> {
     nesting: CvsNesting,
+    depth: depth::Updates,
     same_timing: bool,
     timing: timing::AuTiming<'a>,
     layers: u64,
@@ -487,6 +502,7 @@ impl<'a> AuSei<'a> {
         Self {
             same_timing,
             nesting: CvsNesting::default(),
+            depth: depth::Updates::default(),
             timing: timing::AuTiming::new(map, cvs_layers, single),
             layers,
             single,
@@ -572,15 +588,15 @@ impl<'a> AuSei<'a> {
         &mut self,
         nal: &'a VvcNalUnit,
     ) -> VvcCodecResult<Option<VvcTimingContext>> {
-        self.observe_fields(nal, 0, |_, _| {})
+        self.observe_fields(nal, (0, 0), |_, _| {})
     }
 
-    /// Only whole-picture signals can establish an output-order pair.
+    /// Retain both the physical and post-discard NAL positions.
     /// Do not infer the missing parts of a subpicture-scoped message.
     pub(in crate::access) fn observe_fields(
         &mut self,
         nal: &'a VvcNalUnit,
-        index: usize,
+        (raw, index): (usize, usize),
         mut field: impl FnMut(u64, VvcFieldInfo),
     ) -> VvcCodecResult<Option<VvcTimingContext>> {
         let VvcSyntax::Sei(messages) = nal.syntax() else {
@@ -653,6 +669,22 @@ impl<'a> AuSei<'a> {
             // has at most 56 assigned layers and 1000 subpicture IDs.
             if let Some(info) = messages.dependent_rap_at(header, offset) {
                 self.drap.insert(layers, whole, ids, index, info);
+            }
+            // An externally delimited, unbound AU supplies no CLVS
+            // history or active subpicture counts to carry forward.
+            if self.timing.pictures.is_some()
+                && let Some(info) = messages.depth_representation_at(header, offset)
+            {
+                // No association can be carried through a gap between
+                // the terminal EOS of a layer and its next CLVSS.
+                let active = layers & !self.nesting.ended_layers;
+                self.depth.apply(
+                    &mut self.nesting.depth,
+                    active,
+                    whole & active,
+                    info,
+                    (raw, index, offset),
+                );
             }
         }
         Ok(timing)

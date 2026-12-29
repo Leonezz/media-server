@@ -22,7 +22,7 @@ fn alpha_declarations_keep_only_effective_targets_after_detail_omission() {
         let sei = plain(Prefix, &raw).unwrap();
         assert_eq!(
             sei.declarations()
-                .filter_map(|(_, _, d)| d.alpha_channel_layers(2))
+                .filter_map(|(_, _, d)| d.auxiliary_layers(2))
                 .collect::<Vec<_>>(),
             [1 << 2, (1 << 2) | (1 << 5), u64::MAX << 2]
         );

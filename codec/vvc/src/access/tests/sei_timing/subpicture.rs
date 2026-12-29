@@ -112,7 +112,7 @@ fn nesting_requires_equal_multi_subpicture_counts_even_without_an_id_list() {
     let one = VvcLayerId::try_from(1).unwrap();
     for (header, all) in [(0x18, false), (0x30, true), (0xb8, false), (0x97, true)] {
         for counts in [[1, 3], [2, 1], [2, 2], [2, 3]] {
-            let set = [(VvcLayerId::BASE, counts[0]), (one, counts[1])];
+            let set = [(VvcLayerId::BASE, counts[0], true), (one, counts[1], true)];
             let mut au = assembler::CvsNesting::default().begin(true, 3, set, false, &map);
             let result = au.observe(&prefix(0, vec![133, 4, header, 42, 1, 0x58]));
             assert_eq!(

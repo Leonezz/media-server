@@ -1,4 +1,5 @@
 mod acquisition;
+mod depth;
 mod indications;
 mod multiview;
 

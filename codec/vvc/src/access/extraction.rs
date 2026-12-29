@@ -497,7 +497,7 @@ impl VvcIndependentSubBitstream {
                 }
                 // §§3.10, D.2.2 apply before §C.6 can remove either side.
                 if matches!(nal.syntax(), VvcSyntax::Sei(_)) {
-                    contents.observe_fields(nal, index, |_, _| {})?;
+                    contents.observe_fields(nal, (index, index), |_, _| {})?;
                     if h.nal_unit_type.requires_preceding_vcl() {
                         let vcl = previous.ok_or_else(|| {
                             VvcCodecError::picture("suffix SEI without preceding VCL")

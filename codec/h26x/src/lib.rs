@@ -11,6 +11,10 @@ pub use vvc::acquisition::{
     VvcCameraExponent, VvcExtrinsicParameters, VvcExtrinsicRow, VvcExtrinsicView,
     VvcIntrinsicParameters, VvcIntrinsicView, VvcMultiviewAcquisitionInfo, VvcRotationElement,
 };
+pub use vvc::depth::{
+    VvcDepthElement, VvcDepthExponent, VvcDepthParameter, VvcDepthRepresentationInfo,
+    VvcDepthRepresentationType,
+};
 pub use vvc::prefix::{
     VvcAlphaChannel, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
     VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation, VvcDisplayTransform,

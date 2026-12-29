@@ -3,9 +3,9 @@
 use super::{
     VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
-        BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DrapTargets, PuSei,
-        SliLayer, TimingOls, aud_unit, check_after_ph, check_au_size, check_aud,
-        check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
+        BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
+        DrapTargets, PuSei, SliLayer, TimingOls, aud_unit, check_after_ph, check_au_size,
+        check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
@@ -77,6 +77,7 @@ pub(super) struct PhysicalPu {
 /// one actually referenced by its first picture, even if the following
 /// picture has already replaced a slot in the splitter.
 pub struct VvcPhysicalAccessUnit<T> {
+    pub(super) depth: DepthBindings,
     pub(super) drap: DrapTargets,
     pub(super) crei_active: bool,
     pub(super) timing: TimingIndex,
@@ -100,6 +101,22 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// Timing evidence for an original NAL before OLS extraction or rewriting.
     pub fn timing(&self, index: usize) -> Option<&VvcTimingContext> {
         self.timing.get(index)
+    }
+
+    /// Effective whole-picture DRI for this source layer in decoding order.
+    /// A sparse AU may update a layer even if it has no PU in this AU.
+    pub fn depth_representation(
+        &self,
+        layer: VvcLayerId,
+    ) -> Option<&codec_h26x::VvcDepthRepresentationInfo> {
+        self.depth.value(layer)
+    }
+
+    /// Local update only, before any NAL discard, OLS extraction or SEI
+    /// rewrite. The pair identifies the NAL in units() and the logical
+    /// RBSP byte offset of the DRI payload in that NAL.
+    pub fn depth_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.depth.physical_update(layer)
     }
 
     pub fn starts_cvs(&self) -> bool {
@@ -244,7 +261,9 @@ impl SourceSequence {
             .begin(
                 starts_cvs,
                 if starts_cvs { layers } else { self.layers },
-                pictures.iter().map(|pu| (pu.layer, pu.timing.sli.count)),
+                pictures
+                    .iter()
+                    .map(|pu| (pu.layer, pu.timing.sli.count, pu.clvss)),
                 video.same_timing,
                 &video.timing_ols,
             )
@@ -303,15 +322,19 @@ impl SourceSequence {
                     timing.push(
                         pu.start + index,
                         contents
-                            .observe_fields(n, pu.start + index - discarded, |whole, info| {
-                                // One retained source per layer, even for nested
-                                // messages addressing PUs other than their owner.
-                                let fresh = whole & layers & !bound;
-                                if fresh != 0 {
-                                    bound |= fresh;
-                                    fields.push((fresh, pu.start + index - discarded, info));
-                                }
-                            })
+                            .observe_fields(
+                                n,
+                                (pu.start + index, pu.start + index - discarded),
+                                |whole, info| {
+                                    // One retained source per layer, even for nested
+                                    // messages addressing PUs other than their owner.
+                                    let fresh = whole & layers & !bound;
+                                    if fresh != 0 {
+                                        bound |= fresh;
+                                        fields.push((fresh, pu.start + index - discarded, info));
+                                    }
+                                },
+                            )
                             .inspect_err(|_| at(tag))?,
                     );
                 }
@@ -382,6 +405,8 @@ impl SourceSequence {
             ));
         }
         self.nesting = nesting;
+        let depth = self.nesting.depth.clone();
+        self.nesting.end_clvs(eos_layers | eos_dependents);
         self.require_clvss = (self.require_clvss & !layers) | (eos_dependents & self.layers);
         let mut excluded = 0;
         if let Some(index) = self.info.declared_ols()
@@ -406,6 +431,7 @@ impl SourceSequence {
             index(pu.unwrap_or(&pictures[0]).layer)
         });
         Ok(VvcPhysicalAccessUnit {
+            depth,
             drap,
             crei_active: self.declarations.crei_active(),
             timing,
