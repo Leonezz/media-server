@@ -331,3 +331,57 @@ fn opaque_ranges_preserve_physical_ownership_without_claiming_interpretation() {
         }
     }
 }
+
+#[test]
+fn an_empty_or_failed_opaque_read_owns_no_bits() {
+    #[derive(crate::WireSchema)]
+    #[wire(local, doc = "Record with an optional extension and required tail.")]
+    #[wire_transient(extension, local, domain = Opaque, doc = "Optional extension bytes.")]
+    #[wire_opaque(tail, local, doc = "Required tail bytes.")]
+    struct Record;
+    let mut reader = InspectByteReader::new_root(Record::SCHEMA.root, Bytes::new());
+    assert!(reader.bytes(Record::F.extension, 0).unwrap().is_empty());
+    let result = reader.bytes(Record::F.tail, 1);
+    let report = reader.finish(result);
+    assert!(matches!(
+        report.parsed,
+        Err(WireCodecError::UnexpectedEof { .. })
+    ));
+    for (path, status) in [
+        ("extension", NodeStatus::Ok),
+        ("tail", NodeStatus::Truncated),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, status);
+        assert_eq!(node.span.effective_bits, 0);
+        assert!(!node.is_opaque());
+    }
+    let coverage = report.tree.coverage();
+    assert!(!coverage.root_ok);
+    assert_eq!(coverage.opaque_ranges, 0);
+    assert!(!report.tree.is_partial());
+
+    // A short read keeps the available byte as diagnostic context. It did
+    // not transfer that byte to either kind of opaque field.
+    for field in [Record::F.extension, Record::F.tail] {
+        let raw = Bytes::from_static(&[0xaa]);
+        let mut plain = crate::ByteReader::new(raw.clone());
+        let mut traced = InspectByteReader::new_root(Record::SCHEMA.root, raw);
+        assert!(ByteCursor::bytes(&mut plain, field, 2).is_err());
+        let result = traced.bytes(field, 2);
+        assert_eq!(ByteCursor::remaining(&plain), 1);
+        assert_eq!(traced.remaining(), 1);
+        let report = traced.finish(result);
+        assert!(matches!(
+            report.parsed,
+            Err(WireCodecError::UnexpectedEof { .. })
+        ));
+        let node = &report.tree.nodes[1];
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert_eq!(node.value, SyntaxValue::Incomplete);
+        assert_eq!(node.span, BitSpan::from_byte_range(0, 1));
+        assert!(!node.is_opaque());
+        assert_eq!(report.tree.coverage().opaque_ranges, 0);
+        assert!(!report.tree.is_partial());
+    }
+}

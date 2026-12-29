@@ -499,10 +499,13 @@ pub struct Av01CodecStringParams {
     /// Optional chroma sample position digit for 4:2:0 subsampling (0 unknown, 1 vertical, 2 colocated, 3 reserved).
     pub chroma_sample_position: Av1ChromaSamplePosition,
     /// Optional two-digit decimal CICP color primaries code identifying the chromaticity coordinates of the source.
+    #[wire(values = CicpColorPrimaries)]
     pub color_primaries: CicpColorPrimaries,
     /// Optional two-digit decimal CICP transfer characteristics code identifying the opto-electronic transfer function.
+    #[wire(values = CicpTransferCharacteristics)]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// Optional two-digit decimal CICP matrix coefficients code used to derive luma and chroma from RGB.
+    #[wire(values = CicpMatrixCoefficients)]
     pub matrix_coefficients: CicpMatrixCoefficients,
     /// Optional single-digit video range flag (0 for studio swing, 1 for full swing).
     pub full_range: bool,

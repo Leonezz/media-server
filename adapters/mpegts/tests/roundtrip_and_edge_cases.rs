@@ -1197,12 +1197,9 @@ fn encode_video_pes_packets(
     out
 }
 
-#[test]
-fn tracing_parameter_decisions_does_not_change_the_delivered_prefix() {
-    use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
-    use mpegts_adapter::{DEFAULT_PMT_PID, DEFAULT_VIDEO_PID, DemuxTraceEvent, VideoPesOutput};
+fn avc_program() -> Vec<u8> {
+    use mpegts_adapter::{DEFAULT_PMT_PID, DEFAULT_VIDEO_PID};
     use mpegts_formats::{Pid, PmtStream, stream_type};
-    use wire_codec::nalu::write_annexb_start_code;
 
     let mut ts = encode_pat(DEFAULT_PMT_PID, 0);
     ts.extend(encode_pmt(
@@ -1214,6 +1211,93 @@ fn tracing_parameter_decisions_does_not_change_the_delivered_prefix() {
         }],
         0,
     ));
+    ts
+}
+
+#[test]
+fn avc_full_id_spaces_keep_unpublished_chains_available_for_later_pictures() {
+    use mpegts_adapter::DEFAULT_VIDEO_PID;
+    use wire_codec::{BitWrite, MsbBitWriter, nalu::write_annexb_start_code};
+
+    // AVC permits one more ID than avcC can count in each array. Exercise
+    // both limits independently, then switch to the last ID and back at EOF.
+    const LAST_SPS: u8 = AvcDecoderConfigurationRecord::MAX_SEQUENCE_PARAMETER_SETS as u8;
+    const LAST_PPS: u8 = AvcDecoderConfigurationRecord::MAX_PICTURE_PARAMETER_SETS as u8;
+    let (_, first_sps, first_pps) = h264_config(0);
+    let mut sps = Sps::try_from(&first_sps).unwrap();
+    let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &first_pps)).unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(H264_IDR)).unwrap();
+    let mut prefix = MsbBitWriter::new();
+    prefix.write_ue(0).unwrap(); // first_mb_in_slice
+    prefix.write_ue(2).unwrap(); // I slice
+    prefix.write_ue(u64::from(LAST_PPS)).unwrap();
+    prefix.write_rbsp_trailing_bits();
+    let last_idr = NalUnit::new(idr.header, prefix.into_ebsp_bytes());
+    for last_sps in [0, LAST_SPS] {
+        let mut ts = avc_program();
+        let mut cc = 0;
+        let mut push = |index: u64, units: &[NalUnit]| {
+            let mut body = BytesMut::new();
+            let mut writer = ByteWriter::new(&mut body);
+            for unit in units {
+                write_annexb_start_code(&mut writer, true);
+                unit.encode(&mut writer).unwrap();
+            }
+            ts.extend(encode_video_pes_packets(
+                DEFAULT_VIDEO_PID,
+                &mut cc,
+                90_000 + index * 3600,
+                None,
+                &body,
+            ));
+        };
+        push(0, &[first_sps.clone(), first_pps.clone(), idr.clone()]);
+        let mut extra = Vec::new();
+        for id in 1..=last_sps {
+            sps.seq_parameter_set_id = id;
+            extra.push(sps.try_to_nalu().unwrap());
+        }
+        for id in 1..=LAST_PPS {
+            pps.pic_parameter_set_id = id;
+            pps.seq_parameter_set_id = id % (last_sps + 1);
+            extra.push(pps.try_to_nalu().unwrap());
+        }
+        extra.push(idr.clone());
+        push(1, &extra);
+        push(2, std::slice::from_ref(&last_idr));
+        push(3, std::slice::from_ref(&idr));
+        for enabled in [false, true] {
+            let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+            demux.set_parameter_tracing(enabled);
+            let mut frames = Vec::new();
+            demux.push_bytes(&ts, &mut frames).unwrap();
+            demux.finish_eof(&mut frames).unwrap();
+            let mut selected = Vec::new();
+            for frame in &frames {
+                if let MediaFrame::VideoConfig { config, .. } = frame {
+                    config.validate_parameter_sets().unwrap();
+                    let VideoConfig::H264(avc) = config.as_ref() else {
+                        panic!("expected AVC");
+                    };
+                    selected.push((
+                        avc.pps.as_ref().unwrap().pic_parameter_set_id,
+                        avc.sps.as_ref().unwrap().seq_parameter_set_id,
+                    ));
+                }
+            }
+            assert_eq!(selected, [(0, 0), (0, 0), (LAST_PPS, last_sps), (0, 0)]);
+            assert_eq!(frames.iter().filter(|f| f.is_video_key_frame()).count(), 4);
+        }
+    }
+}
+
+#[test]
+fn tracing_parameter_decisions_does_not_change_the_delivered_prefix() {
+    use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
+    use mpegts_adapter::{DEFAULT_VIDEO_PID, DemuxTraceEvent, VideoPesOutput};
+    use wire_codec::nalu::write_annexb_start_code;
+
+    let mut ts = avc_program();
     let truncated = &H264_SPS_A[..2];
     let mut cc = 0;
     for (i, nalus) in [

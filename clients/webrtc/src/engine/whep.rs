@@ -441,6 +441,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         &mut self,
         now: Instant,
         local: u32,
+        trigger: TapUnitId,
         recovered: Vec<RtpTrivialPacket>,
     ) -> WebRtcClientResult<()> {
         for mut packet in recovered {
@@ -455,7 +456,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             {
                 continue;
             }
-            let input = T::ENABLED.then(|| RtpInput::tag(None, &mut packet));
+            let input = T::ENABLED.then(|| RtpInput::recovered_by(trigger, &mut packet));
             let out = video.ingest.push_rtp(now, packet.clone())?;
             if out.accepted_ssrc() == Some(remote) {
                 if let Some(rx) = video.fec_rx.as_mut() {
@@ -775,7 +776,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             {
                 Ok(recovered) => {
                     self.mux_engine.record_fec_packet_rx(v.ssrc, 1, raw_len);
-                    self.push_whep_fec(now, v.ssrc, recovered)?;
+                    self.push_whep_fec(now, v.ssrc, unit_id, recovered)?;
                 }
                 Err(error) => {
                     if let Some(count) = rx.fec_failures.record_at(now) {
@@ -890,7 +891,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                         fec_rx.defer_parity(rtp_pkt);
                         return Ok(());
                     }
-                    self.push_whep_fec(now, v.ssrc, recovered)?;
+                    self.push_whep_fec(now, v.ssrc, unit_id, recovered)?;
                     if first {
                         self.flush_early_whep_parity(now)?;
                     }
@@ -952,7 +953,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 continue;
             }
             let candidate = (!primary).then(|| packet.clone());
-            let input = T::ENABLED.then(|| RtpInput::tag(primary.then_some(unit_id), &mut packet));
+            let input = T::ENABLED.then(|| {
+                if primary {
+                    RtpInput::tag(Some(unit_id), &mut packet)
+                } else {
+                    RtpInput::recovered_by(unit_id, &mut packet)
+                }
+            });
             let result = track.ingest.push_rtp(now, packet);
             let admission = result.as_ref().ok().and_then(|out| out.admission);
             let accepted = result

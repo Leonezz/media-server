@@ -197,15 +197,14 @@ impl Diagnostic for VideoIssue {
 
 fn avc_failure(source: &ContextError) -> (&'static str, &'static str) {
     use codec_h264::{decode::DecodeError, errors::H264CodecError};
-    let Some(mut cause) = find_source::<DecodeError>(source) else {
+    let Some(error) = find_source::<DecodeError>(source) else {
         return ("avc.decode", "AVC picture decoding failed");
     };
-    while let DecodeError::Macroblock { source, .. }
-    | DecodeError::ComplementaryField { source, .. } = cause
-    {
-        cause = source;
-    }
-    match cause {
+    match error.root_cause() {
+        error if error.is_unsupported() => (
+            "avc.unsupported",
+            "Unsupported AVC coding mode. Bitstream inspection is available.",
+        ),
         DecodeError::Header(
             H264CodecError::MissingSps { .. } | H264CodecError::MissingPps { .. },
         ) => ("avc.missing_configuration", "Missing AVC SPS or PPS"),
@@ -217,10 +216,6 @@ fn avc_failure(source: &ContextError) -> (&'static str, &'static str) {
         DecodeError::Cancelled => ("video.cancelled", "AVC picture decode cancelled"),
         DecodeError::Limit(_) => ("avc.limit", "AVC decoding limit exceeded"),
         DecodeError::MissingReference { .. } => ("avc.reference", "Missing AVC reference picture"),
-        DecodeError::Unsupported(_) => (
-            "avc.unsupported",
-            "Unsupported AVC coding mode. Bitstream inspection is available.",
-        ),
         _ => ("avc.syntax", "Invalid or truncated AVC slice data"),
     }
 }
@@ -542,6 +537,36 @@ fn aac_failure(source: &ContextError) -> &'static str {
 mod tests {
     use super::*;
     use yams_diagnostics::DiagnosticReport;
+
+    #[test]
+    fn avc_replay_keeps_parameter_causes_distinct_across_field_context() {
+        use codec_h264::{decode::DecodeError, errors::H264CodecError};
+
+        for (cause, code) in [
+            (
+                H264CodecError::IncompatiblePps { id: 3, sps_id: 2 },
+                "avc.unsupported",
+            ),
+            (
+                H264CodecError::MissingPps { id: 3 },
+                "avc.missing_configuration",
+            ),
+            (
+                H264CodecError::MissingSps { id: 2 },
+                "avc.missing_configuration",
+            ),
+            (H264CodecError::ParameterEscape { offset: 1 }, "avc.header"),
+        ] {
+            let failure = DecodeError::ComplementaryField {
+                slice: 1,
+                source: Box::new(DecodeError::Header(cause)),
+            };
+            assert_eq!(failure.is_unsupported(), code == "avc.unsupported");
+            let error = VideoIssue::from(failure).at(FrameId(7), "picture.replay");
+            assert!(find_source::<H264CodecError>(&error).is_some());
+            assert_eq!(DiagnosticReport::capture(&error).code(), code);
+        }
+    }
 
     #[test]
     fn vp8_replay_preserves_partition_errors_and_frame_identity() {

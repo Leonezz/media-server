@@ -118,6 +118,13 @@ impl<A: Algorithm> VideoAnalyzer for Producers<A> {
     }
 }
 impl<A: Algorithm> Producers<A> {
+    /// A new source or a skipped publication invalidates the old configuration.
+    pub(crate) fn reset_track(&mut self, track: TrackId, graph: &mut PresentationIndex) {
+        if let Some(mut old) = self.tracks.remove(&track) {
+            old.algorithm.reset(graph);
+        }
+    }
+
     pub(crate) fn record(
         &mut self,
         graph: &mut PresentationIndex,

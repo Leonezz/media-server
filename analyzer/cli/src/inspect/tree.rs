@@ -366,7 +366,48 @@ fn explanation(reading: FieldExplanation) -> Value {
         .collect::<Vec<_>>();
     json!({"key":field.key,"owner":field.owner.map(|o|o.key),"role":format!("{:?}",field.role),
         "summary":semantics.summary,"note":semantics.note,
+        "value_domain":semantics.domain.map(|d|format!("{d:?}")),
         "quantity":semantics.quantity.map(|q|format!("{q:?}")),
         "citation_policy":format!("{:?}",semantics.citation_policy),
         "table":semantics.values.map(|t|t.name),"value":value,"sources":sources})
+}
+
+#[test]
+fn negotiated_fields_keep_their_domain_with_or_without_a_static_table() {
+    use analyzer_core::{ByteSource, SessionOrigin, inspect::inspect_target_bytes};
+    use analyzer_inputs::{SessionBuilder, formats::RTSP, targets::RTP_PACKET};
+
+    // PCMU in the static profile and one unbound one-byte extension.
+    let raw = [
+        0x90, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 9, 0xbe, 0xde, 0, 1, 0x10, 0xaa, 0, 0, 0xff,
+    ];
+    let session = SessionBuilder::new(RTSP, SessionOrigin::LiveTransport)
+        .finish(
+            ByteSource::from_bytes("rtp", raw.to_vec().into()),
+            Default::default(),
+        )
+        .unwrap();
+    let view = inspect_target_bytes(
+        &session,
+        RTP_PACKET,
+        "RTP",
+        ByteBacking::StreamSlice {
+            outer_range: 0..raw.len(),
+            layer_range: 0..raw.len(),
+        },
+        None,
+    )
+    .unwrap();
+    let explain = |path| explanation(FieldExplanation::new(view.tree.find_by_path(path).unwrap()));
+    let pt = explain("header.flags.payload_type");
+    assert_eq!(pt["value_domain"], "Negotiated");
+    assert_eq!(pt["value"]["label"], "PCMU");
+    let id = explain("header.header_extension.extension_data.entry[0].header.id");
+    assert_eq!(id["value_domain"], "Negotiated");
+    assert!(id["table"].is_null() && id["value"].is_null());
+    let payload = explain("header.header_extension.extension_data.entry[0].payload");
+    assert_eq!(payload["value_domain"], "Opaque");
+    assert!(payload["value"].is_null());
+    assert_eq!(explain("header.timestamp")["value_domain"], "Numeric");
+    assert!(explain("header.ssrc")["value_domain"].is_null());
 }

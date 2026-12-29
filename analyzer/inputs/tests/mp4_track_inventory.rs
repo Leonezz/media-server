@@ -1276,6 +1276,93 @@ mod parameter_batches {
     }
 
     #[test]
+    fn suspended_avc_pps_contributes_only_to_the_configuration_that_resumes_it() {
+        let (mut entry, baseline, mut cavlc, _) = avc3_fixture();
+        let SampleEntry::Avc { avcc, .. } = &mut entry else {
+            unreachable!()
+        };
+        let cavlc_zero = prefixed(&cavlc.try_to_nalu().unwrap().encode_to_bytes().unwrap());
+        cavlc.pic_parameter_set_id = 1;
+        *avcc = AvcDecoderConfigurationRecord::try_from((&baseline, &cavlc))
+            .unwrap()
+            .encode_to_bytes()
+            .unwrap();
+        // libx264 64×64 gray, Baseline, QP 24. Both pictures use PPS 1.
+        let gray = prefixed(&[
+            0x65, 0x88, 0x41, 0x0e, 0x89, 0x8a, 0x03, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d,
+            0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+        ]);
+        let repeat = prefixed(&[0x41, 0x99, 0x08, 0xa0, 0x8c]);
+        let units = wire_codec::nalu::split_annexb_nalus(Bytes::from_static(include_bytes!(
+            "../../decode/tests/avc_cabac.h264"
+        )));
+        let [main, cabac, idr, ..] = units.as_slice() else {
+            unreachable!()
+        };
+        let main = prefixed(main);
+        let cabac = prefixed(cabac);
+        let resumed = [main.as_slice(), &prefixed(idr)].concat();
+
+        // The tail installs PPS 0. A repeat keeps its owner, a replacement
+        // moves it. Baseline hides the CABAC declaration in either case.
+        let mut changed = baseline.clone();
+        changed.level_idc += 1;
+        for (sps, publish) in [(&baseline, false), (&changed, true)] {
+            let sps = prefixed(&sps.try_to_nalu().unwrap().encode_to_bytes().unwrap());
+            for (tail, update, replaced) in [
+                (&cabac, &[][..], false),
+                (&cabac, cabac.as_slice(), false),
+                (&cavlc_zero, cabac.as_slice(), true),
+            ] {
+                let first = [gray.as_slice(), &main, tail].concat();
+                let middle = [update, &sps, &repeat].concat();
+                let session = single_video_file(entry.clone(), &[&first, &middle, &resumed]);
+                let frames = samples(&session);
+                for (frame, ids) in [(frames[1], &[1][..]), (frames[2], &[1, 0][..])] {
+                    let VideoConfig::H264(actual) = config(&session, frame.id) else {
+                        unreachable!()
+                    };
+                    let avcc = actual.avc_decoder_configuration_record.as_ref().unwrap();
+                    let pictures: Vec<_> = avcc
+                        .picture_parameter_sets
+                        .iter()
+                        .map(|p| p.parameter_set.pic_parameter_set_id)
+                        .collect();
+                    assert_eq!(pictures, ids);
+                }
+                let graph = session.presentation();
+                let configs = graph.configurations();
+                assert_eq!(configs.len(), 2 + usize::from(publish));
+                let middle_sps = frames[1].sub_units[usize::from(!update.is_empty())];
+                if publish {
+                    assert_eq!(configs[1].units, [middle_sps]);
+                } else {
+                    assert!(graph.action_for_unit(middle_sps).is_none());
+                }
+                let pps = if replaced {
+                    frames[1].sub_units[0]
+                } else {
+                    frames[0].sub_units[2]
+                };
+                let restored = configs.last().unwrap();
+                let expected = [pps, frames[2].sub_units[0]];
+                assert_eq!(restored.units, expected);
+                assert_eq!(graph.action_for_unit(pps).unwrap().record, frames[2].id);
+                assert_eq!(
+                    session
+                        .configuration_spans(restored.id)
+                        .map(|s| s.range)
+                        .collect::<Vec<_>>(),
+                    expected.map(|id| session.sub_unit(id).unwrap().byte_range.clone())
+                );
+                let slice = frames[2].sub_units[1];
+                let selected = session.parameter_activation(slice).unwrap().pps.unwrap();
+                assert_eq!(selected.unit, Some(pps));
+            }
+        }
+    }
+
+    #[test]
     fn incomplete_hevc_dependencies_stay_pending_until_a_record_can_be_built() {
         use codec_hevc::params::{HevcPps, HevcPpsId, HevcSpsId};
 

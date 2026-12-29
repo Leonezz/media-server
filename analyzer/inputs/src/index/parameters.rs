@@ -4,6 +4,7 @@
 
 pub(crate) mod mp4;
 pub(crate) mod mpegts;
+pub(crate) mod rtp;
 
 use crate::index::BuiltinSession;
 use std::sync::{Arc, LazyLock};
@@ -27,6 +28,15 @@ use crate::{
     SubUnitId, SubUnitKind, TrackId,
 };
 
+// A caller can install its own provider for the same codec. Only the built-in
+// NAL provider consumes our persistent parameter tables.
+fn nal_video_mut(
+    analyzers: &mut crate::TrackAnalyzers,
+    codec: crate::CodecId,
+) -> Option<&mut super::video::NalVideo> {
+    (analyzers.video_mut(codec)? as &mut dyn std::any::Any).downcast_mut()
+}
+
 /// Container transactions keep a single ordered history. The same history
 /// serves the reference index and field queries, including live snapshots.
 #[derive(Debug, Clone, Default)]
@@ -45,9 +55,7 @@ impl ContainerParameters {
             (crate::codecs::HEVC_ID, &self.hevc),
         ] {
             if !timelines.is_empty()
-                && let Some(provider) = analyzers.video_mut(codec)
-                && let Some(video) = (provider as &mut dyn std::any::Any)
-                    .downcast_mut::<crate::index::video::NalVideo>()
+                && let Some(video) = nal_video_mut(analyzers, codec)
             {
                 video.bind_container(timelines.clone(), self.publications.clone());
             }
@@ -64,6 +72,31 @@ pub(crate) enum VideoParameters {
 }
 
 impl VideoParameters {
+    /// Materialize the delivered decoder record. A transport that has the
+    /// original commits can consume them separately from these byte-level effects.
+    fn configuration(
+        &self,
+        kind: SubUnitKind,
+        bytes: Bytes,
+        emit: impl FnMut(usize, ParameterEffect),
+    ) -> Option<Self> {
+        match kind {
+            crate::units::AVC_DECODER_CONFIG => {
+                let cfg = AvcDecoderConfigurationRecord::decode_exact(bytes).ok()?;
+                let mut sets = self.avc().clone();
+                sets.update_from_avcc_with(&cfg, emit);
+                Some(Self::Avc(Arc::new(sets)))
+            }
+            crate::units::HEVC_DECODER_CONFIG => {
+                let cfg = HevcDecoderConfigurationRecord::decode_exact(bytes).ok()?;
+                let mut sets = self.hevc().clone();
+                sets.update_from_hvcc_with(&cfg, emit);
+                Some(Self::Hevc(Arc::new(sets)))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn avc(&self) -> &AvcParameterSets {
         static EMPTY: LazyLock<AvcParameterSets> = LazyLock::new(AvcParameterSets::default);
         match self {
@@ -133,6 +166,10 @@ pub enum ParameterPhase {
 pub enum ParameterOutcome {
     Installed,
     Unchanged,
+    /// A dependency became incompatible. Keep the original declaration.
+    Suspended,
+    /// The same declaration can be selected again.
+    Resumed,
     Invalidated,
     Rejected,
     Ignored,
@@ -161,6 +198,7 @@ pub struct ParameterDeclaration {
     pub id: u8,
     /// Zero for an individual NAL, otherwise its original position in the
     /// sample, projected list or configuration (SPS then PPS for avcC).
+    /// A transport-only decision without a unit uses its commit-list index.
     pub ordinal: usize,
 }
 
@@ -220,6 +258,7 @@ struct ParameterBoundary {
 /// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParameterTimeline {
+    rtp: Option<Box<rtp::RtpTrack>>,
     changes: imbl::OrdMap<(FrameId, usize), ParameterBoundary>,
     declarations: imbl::HashMap<FrameId, SnapshotVec<ParameterDeclaration>>,
     attempts: imbl::HashMap<FrameId, Arc<Vec<ParameterChange>>>,
@@ -342,6 +381,8 @@ impl ParameterTimeline {
         let (kind, id, outcome) = match effect {
             E::Installed(k) => (k.kind, Some(k.id), O::Installed),
             E::Unchanged(k) => (k.kind, Some(k.id), O::Unchanged),
+            E::Suspended(k) => (k.kind, Some(k.id), O::Suspended),
+            E::Resumed(k) => (k.kind, Some(k.id), O::Resumed),
             E::Invalidated(k) => (k.kind, Some(k.id), O::Invalidated),
             E::Rejected { kind, id } => (kind, id, O::Rejected),
             E::Ignored(kind) => (kind, None, O::Ignored),
@@ -546,41 +587,21 @@ impl ParameterTimeline {
                 .unwrap_or_default(),
             ConfigurationUpdate::Replace => ParameterSnapshot::default(),
         };
-        match unit.kind {
-            crate::units::AVC_DECODER_CONFIG => {
-                if let Ok(cfg) = AvcDecoderConfigurationRecord::decode_exact(bytes) {
-                    let mut sets = next.sets.avc().clone();
-                    sets.update_from_avcc_with(&cfg, |ordinal, effect| {
-                        self.apply(
-                            &mut next,
-                            Position { ordinal, ..at },
-                            ParameterPhase::Configuration,
-                            effect,
-                        );
-                    });
-                    next.sets = VideoParameters::Avc(Arc::new(sets));
-                } else {
-                    next = ParameterSnapshot::default();
-                }
+        let previous = std::mem::take(&mut next.sets);
+        next.sets = match previous.configuration(unit.kind, bytes, |ordinal, effect| {
+            self.apply(
+                &mut next,
+                Position { ordinal, ..at },
+                ParameterPhase::Configuration,
+                effect,
+            );
+        }) {
+            Some(sets) => sets,
+            None => {
+                next.slots.clear();
+                VideoParameters::Missing
             }
-            crate::units::HEVC_DECODER_CONFIG => {
-                if let Ok(cfg) = HevcDecoderConfigurationRecord::decode_exact(bytes) {
-                    let mut sets = next.sets.hevc().clone();
-                    sets.update_from_hvcc_with(&cfg, |ordinal, effect| {
-                        self.apply(
-                            &mut next,
-                            Position { ordinal, ..at },
-                            ParameterPhase::Configuration,
-                            effect,
-                        );
-                    });
-                    next.sets = VideoParameters::Hevc(Arc::new(sets));
-                } else {
-                    next = ParameterSnapshot::default();
-                }
-            }
-            _ => return,
-        }
+        };
         // Nested PPS inspection must see the SPS of its own configuration.
         self.record_frame(at.frame, at.before, next);
     }
@@ -795,6 +816,65 @@ mod tests {
                 assert!(chain.vps.is_none());
             }
         }
+    }
+
+    #[test]
+    fn avc_resume_preserves_the_original_pps_and_its_users() {
+        use crate::{DecoderParameters, Inputs, formats};
+        use wire_codec::nalu::find_annexb_nalu_ranges;
+
+        let main = include_bytes!("../../../decode/tests/avc_cabac.h264");
+        let baseline = include_bytes!("../../../decode/tests/avc_cavlc.h264");
+        let mut units = find_annexb_nalu_ranges(main);
+        let sps = units.next().unwrap().0;
+        let first_slice = units.nth(1).unwrap().0.start;
+        let temporary = &baseline[find_annexb_nalu_ranges(baseline).next().unwrap().0];
+        let inspect = |replacement: &[u8]| {
+            let data = [&main[..], temporary, replacement, &main[first_slice..]].concat();
+            Inputs::from_source(
+                ByteSource::from_bytes("resume.h264", data.into()),
+                formats::AVC_ANNEX_B,
+            )
+            .unwrap()
+        };
+        let suspended = inspect(&[]);
+        let blocked = suspended
+            .sub_units
+            .iter()
+            .filter(|unit| unit.byte_range.start >= main.len() + temporary.len())
+            .collect::<Vec<_>>();
+        assert_eq!(blocked.len(), 3);
+        for unit in blocked {
+            assert!(suspended.parameter_selection(unit.id).is_none());
+            assert!(suspended.parameter_activation(unit.id).is_none());
+        }
+
+        let session = inspect(&main[sps]);
+        let pictures = session
+            .sub_units
+            .iter()
+            .filter_map(|unit| session.parameter_activation(unit.id))
+            .collect::<Vec<_>>();
+        assert_eq!(pictures.len(), 6);
+        let owner = pictures[0].pps.unwrap();
+        assert!(pictures.iter().all(|chain| chain.pps == Some(owner)));
+        assert_ne!(pictures[0].sps, pictures[3].sps);
+        assert_eq!(session.parameter_users(owner).unwrap().len(), 6);
+        let effects = session
+            .frames
+            .iter()
+            .flat_map(|frame| session.parameter_changes(frame.id))
+            .filter(|change| change.kind == ParameterKind::Pps)
+            .map(|change| change.outcome)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            effects,
+            [
+                ParameterOutcome::Installed,
+                ParameterOutcome::Suspended,
+                ParameterOutcome::Resumed,
+            ]
+        );
     }
 
     #[test]

@@ -325,6 +325,7 @@ fn explanations_follow_the_declaring_schema_across_mounts_and_pages() {
     assert_eq!(explained["coverage"], plain["coverage"]);
     let definition = &rows[0]["explanation"];
     assert!(definition["key"].as_str().unwrap().ends_with(".slice_type"));
+    assert_eq!(definition["value_domain"], "Code");
     assert!(definition["owner"].is_string() && definition["summary"].is_string());
     let sources = definition["sources"].as_array().unwrap();
     assert!(sources.iter().any(|s| s["document"] == "ITU-T H.264"
@@ -403,6 +404,7 @@ fn equal_field_names_do_not_transfer_the_sample_width_to_configuration_arrays() 
     let sample = lengths("11");
     let prefix = &sample["data"]["rows"][0];
     assert_eq!(prefix["span"]["effective_bits"], 32);
+    assert_eq!(prefix["explanation"]["value_domain"], "Numeric");
     let width = &prefix["explanation"]["prefix_width"];
     assert_eq!(width["value"], 4);
     assert_eq!(width["origin"]["record"], 1);

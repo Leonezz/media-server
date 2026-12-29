@@ -25,7 +25,8 @@ pub use byte_writer::ByteWriter;
 pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
 pub use inspect::semantics::{
     CitationPolicy, DocumentKind, FieldQuantity, InspectValues, NodeSemantics, Publisher,
-    RefOrigin, RefRole, Semantics, Spec, SpecRef, ValueInfo, ValueKey, ValueStatus, ValueTable,
+    RefOrigin, RefRole, Semantics, Spec, SpecRef, ValueDomain, ValueInfo, ValueKey, ValueStatus,
+    ValueTable,
 };
 pub use inspect::{
     ArithmeticTrace, BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos,

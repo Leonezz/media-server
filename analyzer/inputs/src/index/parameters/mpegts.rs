@@ -2,7 +2,7 @@
 //! parameter table can advance even when the demuxer emits no media.
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
-use codec_common::video::VideoConfig;
+use codec_common::video::{InbandParameterSets, ParameterEvent, VideoConfig};
 use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind, ParameterNal, ParameterOmissions};
 use codec_h264::{errors::H264CodecError, nalu::NalUnit, slice::AvcParameterSets};
 use codec_hevc::nalu::HevcNalUnit;
@@ -39,12 +39,12 @@ pub struct ParameterPes {
     pub publication: Option<ParameterPublication>,
 }
 
-/// The configuration actually emitted by the demuxer. AVC can keep a PPS in
-/// its table until the referenced SPS makes it eligible for an avcC record.
+/// Only declarations present in this decoder record can explain its publication.
+/// Unresolved chains and excess avcC entries stay pending in the TS table.
 #[derive(Debug)]
 pub struct ParameterPublication {
     frame: FrameId,
-    avc_pps: Option<HashSet<u8>>,
+    included: HashSet<ParameterKey>,
 }
 
 impl ParameterPublication {
@@ -53,20 +53,26 @@ impl ParameterPublication {
     }
 
     pub fn from_config(frame: FrameId, config: &VideoConfig) -> Option<Self> {
-        let avc_pps = match config {
-            VideoConfig::H264(avc) => Some(
-                avc.avc_decoder_configuration_record
-                    .as_ref()?
-                    .picture_parameter_sets
-                    .iter()
-                    .map(|entry| entry.parameter_set.pic_parameter_set_id)
-                    .collect(),
-            ),
-            // The TS demuxer includes every stored VPS, SPS and PPS in hvcC.
-            VideoConfig::Hevc(_) => None,
-            _ => return None,
-        };
-        Some(Self { frame, avc_pps })
+        let mut included = HashSet::new();
+        InbandParameterSets::from_config_with(config, |event| {
+            let ParameterEvent::Change { effect, .. } = event else {
+                return;
+            };
+            // Record membership is separate from slice decoder support.
+            // Never infer a key for a NAL that did not identify its slot.
+            match effect {
+                ParameterEffect::Installed(key)
+                | ParameterEffect::Unchanged(key)
+                | ParameterEffect::Invalidated(key) => {
+                    included.insert(key);
+                }
+                ParameterEffect::Rejected { kind, id: Some(id) } => {
+                    included.insert(ParameterKey::new(kind, id));
+                }
+                _ => {}
+            }
+        })?;
+        Some(Self { frame, included })
     }
 }
 
@@ -190,17 +196,27 @@ impl TsParameters {
                 .cloned()
                 .unwrap_or_default();
             timeline.apply(&mut next, at, ParameterPhase::InBand, change.effect);
-            let key = match change.effect {
+            let bytes = || read_ranges(&unit.ranges, read);
+            let applied = match change.effect {
                 ParameterEffect::Installed(key) => {
                     track.pending.insert(key, unit.unit);
-                    key
+                    bytes().map(|bytes| {
+                        track.install(&mut next, frame.codec == codecs::AVC, key, bytes)
+                    })
                 }
-                ParameterEffect::Unchanged(key) if track.needs_reparse(&next.sets, key) => key,
+                ParameterEffect::Unchanged(key) => {
+                    let Some(sets) = track.retry_picture(&mut next.sets, key) else {
+                        continue;
+                    };
+                    // A repeat may become parseable under the current SPS.
+                    // Only an installation can displace the original declaration.
+                    bytes().map(|bytes| {
+                        sets.observe_bytes(bytes);
+                    })
+                }
                 _ => continue,
             };
-            if let Ok(bytes) = read_ranges(&unit.ranges, read) {
-                track.install(&mut next, frame.codec == codecs::AVC, key, bytes);
-            } else {
+            if applied.is_err() {
                 unobserved = true;
                 track.clear();
                 next = ParameterSnapshot::default();
@@ -245,12 +261,7 @@ impl TsParameters {
         };
         let mut units = Vec::new();
         track.pending.retain(|key, unit| {
-            if key.kind == ParameterKind::Pps
-                && publication
-                    .avc_pps
-                    .as_ref()
-                    .is_some_and(|ids| !ids.contains(&key.id))
-            {
+            if !publication.included.contains(key) {
                 return true;
             }
             units.push(*unit);
@@ -293,16 +304,20 @@ impl Track {
         self.waiting.clear();
     }
 
-    // An SPS can evict a parsed AVC PPS without changing the demuxer's
-    // bytes. A retransmission can restore it under the current SPS without
-    // claiming a new declaration. Deferred PPSs already retry on SPS arrival.
-    fn needs_reparse(&self, current: &VideoParameters, key: ParameterKey) -> bool {
+    // A deferred PPS already retries on SPS arrival. An installed but
+    // suspended PPS may also be retransmitted under a new chroma format.
+    fn retry_picture<'a>(
+        &self,
+        current: &'a mut VideoParameters,
+        key: ParameterKey,
+    ) -> Option<&'a mut AvcParameterSets> {
         let VideoParameters::Avc(sets) = current else {
-            return false;
+            return None;
         };
-        key.kind == ParameterKind::Pps
+        (key.kind == ParameterKind::Pps
             && !self.waiting.contains_key(&key.id)
-            && sets.decoder_ebsp(key.id).is_none()
+            && sets.decoder_ebsp(key.id).is_none())
+        .then(|| Arc::make_mut(sets))
     }
 
     // The demuxer owns declarations. The codec separately decides if enough

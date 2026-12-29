@@ -48,7 +48,9 @@ impl UnitOrigin {
             return None;
         }
         let unit = session.sub_unit(self.unit)?;
-        let len = u64::try_from(unit.byte_range.len()).ok()?.checked_mul(8)?;
+        let len = u64::try_from(session.unit_byte_len(unit)?)
+            .ok()?
+            .checked_mul(8)?;
         (self.bits.end <= len).then_some(unit)
     }
 }

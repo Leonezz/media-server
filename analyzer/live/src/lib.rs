@@ -37,6 +37,7 @@ mod tests {
     mod mp4_http;
     mod mp4_inventory;
     mod mpegts;
+    mod rtp_parameters;
     mod whep;
     use std::{
         sync::Arc,
@@ -543,11 +544,11 @@ mod tests {
         }
     }
 
-    fn capture_interleaved(
+    fn interleaved_peer(
         sdp: &'static str,
         tracks: u8,
         send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
-    ) -> AnalysisSession {
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -591,6 +592,15 @@ mod tests {
             }
             send(rtsp.get_mut());
         });
+        (url, server)
+    }
+
+    fn capture_interleaved(
+        sdp: &'static str,
+        tracks: u8,
+        send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> AnalysisSession {
+        let (url, server) = interleaved_peer(sdp, tracks, send);
         let handle = LiveCaptureHandle::start(url).unwrap();
         wait_for_eof(&handle);
         server.join().unwrap();

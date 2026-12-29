@@ -496,6 +496,13 @@ impl AnalysisSession {
             .unwrap_or_else(|| std::slice::from_ref(&unit.byte_range))
     }
 
+    /// Length in the coded unit's own coordinates, excluding packet gaps.
+    pub fn unit_byte_len(&self, unit: &SubUnit) -> Option<usize> {
+        self.unit_ranges(unit)
+            .iter()
+            .try_fold(0usize, |len, range| len.checked_add(range.len()))
+    }
+
     pub fn sample_byte_len(&self, frame: &MediaFrame) -> usize {
         self.sample_ranges(frame)
             .iter()

@@ -117,7 +117,7 @@ pub struct Request {
     /// Read contextual syntax. An indexed --path can load a folded arithmetic group.
     #[arg(long)]
     pub deep: bool,
-    /// Include field definitions, code-table matches and versioned sources for this page.
+    /// Include field definitions, value domains, code-table matches and versioned sources for this page.
     #[arg(long)]
     pub explain: bool,
     /// Maximum depth below the selected field or tree root.

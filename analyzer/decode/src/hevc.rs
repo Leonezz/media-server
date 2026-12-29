@@ -166,7 +166,14 @@ pub(super) fn inspect_unit(
             ..
         }
     ) || session.sub_unit(unit.id) != Some(unit)
-        || matches!(focus,Some(InspectFocus::Byte(b)) if b>=unit.byte_range.len())
+    {
+        return Err(invalid());
+    }
+    let ranges = session.unit_ranges(unit);
+    let len = session.unit_byte_len(unit).ok_or_else(invalid)?;
+    if len == 0
+        || len > unit.byte_range.len()
+        || matches!(focus, Some(InspectFocus::Byte(b)) if b >= len)
     {
         return Err(invalid());
     }
@@ -178,11 +185,6 @@ pub(super) fn inspect_unit(
     if stop() {
         return Err(fail(VideoIssue::Cancelled));
     }
-    let range = unit.byte_range.clone();
-    let bytes = session
-        .source
-        .slice_bytes(range.clone())
-        .map_err(|e| fail(VideoIssue::from(e)))?;
     let mut inspected = None;
     let mut error = None;
     if let Some(picture) = session.picture_references(id)
@@ -205,7 +207,7 @@ pub(super) fn inspect_unit(
                         Request::Syntax {
                             segment,
                             focus: focus.unwrap_or(InspectFocus::Byte(0)),
-                            tree: &mut inspected,
+                            page: &mut inspected,
                         }
                     } else {
                         Request::Reference
@@ -222,9 +224,13 @@ pub(super) fn inspect_unit(
     }
     // Non-VCL units, unavailable prerequisites and unsupported picture tools
     // still expose the ordinary syntax. Preserve any reconstruction error.
-    let tree = match inspected {
-        Some(tree) => tree,
+    let (bytes, tree) = match inspected {
+        Some(page) => page,
         None => {
+            let bytes = session
+                .source
+                .gather_bytes(ranges, len)
+                .map_err(|e| fail(VideoIssue::from(e)))?;
             let empty = Default::default();
             let sets = session.hevc_parameter_sets(unit.id).unwrap_or(&empty);
             let report = HevcNalUnit::inspect_bytes_with(bytes.clone(), sets);
@@ -235,20 +241,31 @@ pub(super) fn inspect_unit(
                         .to_owned()
                 });
             }
-            report.tree
+            (bytes, report.tree)
         }
     };
     if stop() {
         return Err(fail(VideoIssue::Cancelled));
     }
+    if bytes.len() != len {
+        return Err(invalid());
+    }
+    let backing = match ranges {
+        [range] if *range == unit.byte_range => ByteBacking::StreamSlice {
+            outer_range: target.byte_range.clone(),
+            layer_range: range.clone(),
+        },
+        [_, _, ..] => ByteBacking::Reassembled {
+            bytes: bytes.clone(),
+            source_ranges: ranges.to_vec(),
+        },
+        _ => return Err(invalid()),
+    };
     Ok(InspectView::new(
         session,
         unit.inspect_target,
         &unit.label,
-        ByteBacking::StreamSlice {
-            outer_range: range.clone(),
-            layer_range: range,
-        },
+        backing,
         bytes,
         tree,
         error,
