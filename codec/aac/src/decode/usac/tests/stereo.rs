@@ -1,0 +1,229 @@
+//! Stereo fixtures use regular USAC channel pairs. The standalone
+//! cosine sums are independent of the FFT and the MDST implementation.
+use super::*;
+
+fn sample(pcm: &[f32], index: usize, expected: [i16; 2]) {
+    check(pcm[2 * index], expected[0]);
+    check(pcm[2 * index + 1], expected[1]);
+}
+
+#[test]
+fn real_and_complex_prediction_reconstruct_both_directions() {
+    let downmix = power([-13, 5, 0, 2]);
+    let other = power([0, 0, 1, 0]);
+    for (au, re, im, sign) in [
+        (
+            &[0x88, 0x07, 0xcb, 0xa4, 0x04, 0x9e, 0x36, 0xd4, 0x95, 0x80],
+            0.2,
+            0.,
+            1.,
+        ),
+        (
+            &[0x88, 0x07, 0xfa, 0xba, 0x40, 0x49, 0xe3, 0x6d, 0x49, 0x58],
+            -0.1,
+            0.2,
+            -1.,
+        ),
+    ] {
+        let pcm = decode(&mut decoder(PAIR), au);
+        // Sine on both halves. The -1 bin mirrors bin 0 and bin 4
+        // is inside the transform but outside the coded range.
+        let residual: [f64; 4] = std::array::from_fn(|i| {
+            let z = (downmix.get(i + 1).copied().unwrap_or(0.) - downmix[i.saturating_sub(1)]) / 2.;
+            other[i] - re * downmix[i] - im * z
+        });
+        let l = std::array::from_fn(|i| downmix[i] + residual[i]);
+        let r = std::array::from_fn(|i| sign * (downmix[i] - residual[i]));
+        for i in 0..1024 {
+            assert!((f64::from(pcm[2 * i]) - long(1024, i, l)).abs() < 1e-7);
+            assert!((f64::from(pcm[2 * i + 1]) - long(1024, i, r)).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn an_unselected_band_still_contributes_to_the_adjacent_mdst() {
+    // Only the odd final band is predicted. The left impulse on line
+    // seven stays unchanged. Its half-amplitude downmix induces a
+    // residual on line eight. Gain 176 gives a scale of eight.
+    for (code, sign) in [(0x96, -1.), (0x9e, 1.)] {
+        let pcm = decode(
+            &mut decoder(PAIR),
+            &[0x88, 0x0f, code, 0xee, 0xc0, 0xe0, 0xc5, 0x60, 0x0c],
+        );
+        for i in 0..1024 {
+            let t = i as f64 + 0.5;
+            let angle = PI / 1024. * (t + 512.);
+            let weight = 8. * (PI * t / 2048.).sin() / 512.;
+            let pulse = weight * (7.5 * angle).cos();
+            let residual = weight * 0.05 * (8.5 * angle).cos();
+            assert!((f64::from(pcm[2 * i]) - pulse - residual).abs() < 1e-7);
+            assert!((f64::from(pcm[2 * i + 1]) - sign * residual).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn temporal_deltas_clear_imaginary_and_unselected_history() {
+    // Complex, real, complex in the other direction, disabled, then
+    // complex. Each dependent AU reuses the preceding group's deltas.
+    let mut d = decoder(PAIR);
+    for (au, l, r) in [
+        (
+            &[0x88, 0x07, 0xfa, 0xca, 0x40, 0x49, 0xe3, 0x6d, 0x49, 0x58][..],
+            -594,
+            442,
+        ),
+        (
+            &[0x08, 0x07, 0xee, 0xa9, 0x20, 0x93, 0xc6, 0xda, 0x93, 0x58],
+            718,
+            -865,
+        ),
+        (
+            &[
+                0x08, 0x07, 0xde, 0x5d, 0x24, 0x12, 0x78, 0xdb, 0x52, 0x6b, 0,
+            ],
+            768,
+            -2362,
+        ),
+        (
+            &[0x08, 0x07, 0x9f, 0x49, 0x04, 0x9e, 0x36, 0xd4, 0x9a, 0xc0],
+            684,
+            1447,
+        ),
+        (
+            &[0x08, 0x07, 0xdd, 0x94, 0x90, 0x49, 0xe3, 0x6d, 0x49, 0xac],
+            790,
+            -534,
+        ),
+    ] {
+        sample(&decode(&mut d, au), 349, [l, r]);
+    }
+}
+
+#[test]
+fn short_windows_chain_within_and_across_groups() {
+    // Start, two groups of four short windows (sine -> KBD), then
+    // two groups of two and six (KBD -> sine). The last frame has no
+    // coded spectral energy and still uses the previous MDST input.
+    let start = &[
+        0x8a, 0x07, 0xdb, 0xaa, 0x40, 0x49, 0xe3, 0x6d, 0x48, 0x09, 0x3c, 0x6d, 0x80,
+    ];
+    let a = &[
+        0x0d, 0x1e, 0xff, 0xb3, 0x2e, 0x52, 0x03, 0x33, 0x90, 0x3c, 0x85, 0x25, 0x42, 0x56, 0xe7,
+        0x67, 0x3c, 0x18, 0xcd, 0x55, 0x20, 0x33, 0x39, 0x03, 0xc8, 0x52, 0x54, 0x25, 0x6e, 0x76,
+        0x73, 0xc1, 0x8c, 0xd5, 0x00,
+    ];
+    let b = &[
+        0x0c, 0x1b, 0xfe, 0xf5, 0x79, 0x29, 0x11, 0x81, 0x02, 0x04, 0x08, 0x10, 0x20, 0x54, 0x88,
+        0xc0, 0x81, 0x02, 0x04, 0x08, 0x10, 0x20,
+    ];
+    for (cfg, first, second) in [
+        (
+            PAIR,
+            [
+                [6125, 322],
+                [1272, 1601],
+                [-503, 1241],
+                [-2183, 1222],
+                [-4046, 1203],
+            ],
+            [[-10856, 2440], [-104, 104]],
+        ),
+        (
+            &[0x18, 0x10, 0x20],
+            [
+                [9717, 471],
+                [7629, 1603],
+                [4206, 1175],
+                [1044, 1296],
+                [-2388, 1341],
+            ],
+            [[-15036, 3544], [-133, 133]],
+        ),
+    ] {
+        let mut d = decoder(cfg);
+        decode(&mut d, start);
+        let pcm = decode(&mut d, a);
+        let step = pcm.len() / 32;
+        for (index, exp) in [7, 9, 11, 13, 15].into_iter().zip(first) {
+            sample(&pcm, index * step + 21, exp);
+        }
+        let pcm = decode(&mut d, b);
+        for (index, exp) in [7, 9].into_iter().zip(second) {
+            sample(&pcm, index * step + 21, exp);
+        }
+    }
+}
+
+#[test]
+fn cold_kbd_and_stop_start_select_distinct_filters() {
+    let mut d = decoder(PAIR);
+    for (au, expected) in [
+        (
+            &[0x8b, 0x07, 0xda, 0x94, 0x80, 0x93, 0xc6, 0xda, 0x92, 0xb0][..],
+            [-355, -361],
+        ),
+        (
+            &[
+                0x0a, 0x07, 0xfe, 0x65, 0x24, 0x12, 0x78, 0xdb, 0x52, 0x6b, 0x00,
+            ],
+            [1885, 1160],
+        ),
+        (
+            &[
+                0x0f, 0x07, 0xdf, 0x77, 0x49, 0x04, 0x9e, 0x36, 0xd4, 0x9a, 0xc0,
+            ],
+            [1263, -1782],
+        ),
+    ] {
+        sample(&decode(&mut d, au), 349, expected);
+    }
+}
+
+#[test]
+fn pairs_keep_distinct_history_and_reject_partial_advancement() {
+    let mut joint = decoder(&[0x19, 1, 0, 0x12, 0x14, 0x51, 0]);
+    let mut front = decoder(PAIR);
+    let mut surround = decoder(PAIR);
+    let initial = &[
+        0x88, 7, 0xdb, 0x52, 2, 0x4f, 0x1b, 0x6a, 0x4a, 0xc2, 1, 0xf6, 0xea, 0x90, 0x12, 0x78,
+        0xdb, 0x52, 0x56,
+    ];
+    let next = &[
+        8, 7, 0xde, 0x5d, 0x24, 0x12, 0x78, 0xdb, 0x52, 0x6b, 8, 7, 0xfa, 0x6a, 0x92, 9, 0x3c,
+        0x6d, 0xa9, 0x35, 0x80,
+    ];
+    decode(&mut joint, initial);
+    decode(
+        &mut front,
+        &[0x88, 7, 0xdb, 0x52, 2, 0x4f, 0x1b, 0x6a, 0x4a, 0xc0],
+    );
+    decode(
+        &mut surround,
+        &[0x88, 7, 0xdb, 0xaa, 0x40, 0x49, 0xe3, 0x6d, 0x49, 0x58],
+    );
+    assert!(matches!(
+        joint.decode_pcm(Bytes::copy_from_slice(&next[..20])),
+        Err(DecodeError::Syntax(_))
+    ));
+    let pcm = decode(&mut joint, next);
+    let a = decode(
+        &mut front,
+        &[8, 7, 0xde, 0x5d, 0x24, 0x12, 0x78, 0xdb, 0x52, 0x6b, 0],
+    );
+    let b = decode(
+        &mut surround,
+        &[8, 7, 0xfa, 0x6a, 0x92, 9, 0x3c, 0x6d, 0xa9, 0x35, 0x80],
+    );
+    assert_ne!(a, b);
+    assert_eq!(pcm.len(), 4 * 1024);
+    for (i, &v) in pcm.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(v, [a[2 * i], a[2 * i + 1], b[2 * i], b[2 * i + 1]]);
+    }
+    joint.reset();
+    assert!(matches!(
+        joint.decode_pcm(Bytes::from_static(next)),
+        Err(DecodeError::MissingHistory { .. })
+    ));
+}

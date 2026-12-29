@@ -1387,10 +1387,13 @@ Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.
 The optional codec-aac USAC decoder consumes this same grammar. It owns
 one continuous stream and commits the last parsed frame, per-channel
-noise seeds and synthesis tails together. A cold start uses embedded
+noise seeds, synthesis tails and per-pair prediction state together. A cold start uses embedded
 pre-roll without emitting child audio. The FD path handles 768 or 1024
 samples per core channel with no SBR or time warping. TNS runs on the
-signalled side of the M/S matrix. Unsupported tools fail the whole AU.
+signalled side of M/S or complex stereo upmix. Each pair keeps its own
+last reconstructed L/R window and final group's prediction coefficients.
+Only short windows within a frame unconditionally reuse the preceding
+window for the imaginary downmix. Unsupported tools fail the whole AU.
 USAC has no GA AAC raw-block syntax or analyzer PCM provider.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized

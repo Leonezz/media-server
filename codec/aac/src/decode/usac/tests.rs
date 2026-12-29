@@ -1,6 +1,8 @@
 //! Packed AU fixtures. Window/noise checkpoints use FDK AAC 2.0.3,
 //! limiter and DRC disabled. Compare in signed 16-bit units. Synthesis
 //! itself retains floating-point precision and returns the untrimmed frame.
+mod stereo;
+
 use super::*;
 use std::{error::Error as _, f64::consts::PI};
 use wire_codec::WireDecode;
@@ -403,11 +405,6 @@ fn pre_roll_primes_once_never_emits_a_child_and_restarts_after_reset() {
 fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
     for (cfg, au, tool) in [
         (MONO, &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..], Tool::Lpd),
-        (
-            PAIR,
-            &[0x88, 0x07, 0xcb, 0xa4, 0x04, 0x9e, 0x36, 0xd4, 0x95, 0x80],
-            Tool::ComplexPrediction,
-        ),
         (MONO, &[0x8c, 0x80, 0x0c, 0x50, 0, 0], Tool::Fac),
         (
             ROLL,

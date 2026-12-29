@@ -2,7 +2,7 @@
 //! adjacent scalefactor bands or the last unpaired one.
 use wire_codec::{InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
 
-use super::{AACCodecError, AACCodecResult, delta::prediction_delta};
+use super::{AACCodecError, AACCodecResult, CoreContext, IcsInfo, Side, delta::prediction_delta};
 
 const SFB_PER_PRED_BAND: u8 = 2;
 
@@ -68,14 +68,20 @@ pub struct PredictionDelta {
 }
 
 impl ComplexPrediction {
+    pub(crate) fn band_starts(max_sfb: u8) -> impl ExactSizeIterator<Item = u8> + Clone {
+        (0..max_sfb).step_by(SFB_PER_PRED_BAND.into())
+    }
+
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
-        groups: u8,
+        context: CoreContext<'_>,
+        info: IcsInfo,
         max_sfb: u8,
         independent: bool,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
-        let starts = (0..max_sfb).step_by(SFB_PER_PRED_BAND.into());
+        let groups = info.groups();
+        let starts = Self::band_starts(max_sfb);
         let selection = if b.bit(f.selection)? {
             None
         } else {
@@ -100,7 +106,25 @@ impl ComplexPrediction {
         })?;
         let complex_coef = b.bit(f.complex_coef)?;
         let use_prev_frame = (complex_coef && !independent)
-            .then(|| b.bit(f.use_prev_frame))
+            .then(|| {
+                b.try_map_bit(f.use_prev_frame, |use_previous| {
+                    // §7.7.2.3.1. Only a known change proves the
+                    // reference illegal. Cold inspection has no such fact.
+                    if use_previous
+                        && [Side::First, Side::Second].into_iter().any(|side| {
+                            context
+                                .history(side)
+                                .short_window()
+                                .is_some_and(|short| short != info.is_short())
+                        })
+                    {
+                        return Err(AACCodecError::InvalidSyntax(
+                            "USAC use_prev_frame across a transform length change",
+                        ));
+                    }
+                    Ok(use_previous)
+                })
+            })
             .transpose()?;
         let delta_code_time = (!independent)
             .then(|| b.bit(f.delta_code_time))

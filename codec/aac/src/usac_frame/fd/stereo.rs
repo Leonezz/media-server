@@ -2,8 +2,8 @@
 use wire_codec::{BitCursor, InspectLabel, MsbBitCursor, WireSchema};
 
 use super::{
-    AACCodecError, AACCodecResult, ComplexPrediction, IcsInfo, Side, TimeWarp, TnsData,
-    window::BandTable,
+    AACCodecError, AACCodecResult, ComplexPrediction, CoreContext, IcsInfo, Side, TimeWarp,
+    TnsData, window::BandTable,
 };
 use crate::mpeg4_configuration::usac_specific_config::StereoConfig;
 
@@ -25,6 +25,7 @@ impl StereoTools {
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
         table: BandTable,
+        context: CoreContext<'_>,
         stereo: StereoConfig,
         tw_mdct: bool,
         independent: bool,
@@ -33,7 +34,7 @@ impl StereoTools {
         let active = b.bit(f.tns)?;
         let window = b
             .bit(f.window)?
-            .then(|| CommonWindow::read(b, table, stereo, independent))
+            .then(|| CommonWindow::read(b, table, context, stereo, independent))
             .transpose()?;
         let tw_data = (tw_mdct && b.bit(f.common_tw)?)
             .then(|| b.scope(f.tw_data, TimeWarp::read))
@@ -132,6 +133,7 @@ impl CommonWindow {
     fn read(
         b: &mut impl MsbBitCursor,
         table: BandTable,
+        context: CoreContext<'_>,
         stereo: StereoConfig,
         independent: bool,
     ) -> AACCodecResult<Self> {
@@ -159,7 +161,7 @@ impl CommonWindow {
                 (stereo == StereoConfig::Regular)
                     .then(|| {
                         b.scope(f.cplx_pred_data, |b| {
-                            ComplexPrediction::read(b, groups, bands, independent)
+                            ComplexPrediction::read(b, context, ics_info, bands, independent)
                         })
                     })
                     .transpose()?,
