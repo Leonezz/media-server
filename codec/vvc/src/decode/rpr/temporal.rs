@@ -31,12 +31,11 @@ impl Sampler<'_> {
         info: &LeafCuInfo,
         refs: &VvcSliceReferences<R>,
     ) -> bool {
-        self.col_slot.is_none()
-            && info.tree == TreeType::SingleTree
+        info.tree == TreeType::SingleTree
             && self.single_region
             && self.chroma == VvcChromaFormat::Yuv420
             && walker.slice_header().sh_slice_type == SliceType::B
-            && geometric::resampled_ilrp(refs)
+            && geometric::resampled_ilrp(refs, self.col_slot)
     }
 
     pub(in crate::decode) fn inter_input<R: Copy>(
@@ -45,31 +44,26 @@ impl Sampler<'_> {
         info: &LeafCuInfo,
         refs: &VvcSliceReferences<R>,
     ) -> Result<Option<Projection>> {
+        if info.pred_mode != CuPredMode::Inter {
+            return Ok(None);
+        }
+        let merge = &info.inter.merge_data;
+        let subblock = merge.merge_subblock_flag || info.inter.non_merge.inter_affine_flag;
+        let direct = (self.col_slot.is_some() || merge.gpm_flag || subblock)
+            && self.resampled_direct_prediction(walker, info, refs);
+        if direct && !merge.gpm_flag && !subblock {
+            // §8.3.3. The walker already has both long-term lists and
+            // the real ColPic. Sample its final slots, including CIIP.
+            return Ok(None);
+        }
         let Some((list, index)) = self.col_slot else {
-            let merge = &info.inter.merge_data;
-            if info.pred_mode == CuPredMode::Inter
-                && (merge.gpm_flag
-                    || ((merge.merge_subblock_flag || info.inter.non_merge.inter_affine_flag)
-                        && walker.sps().tool_flags.affine_enabled_flag))
-                && self.resampled_direct_prediction(walker, info, refs)
-            {
-                if merge.gpm_flag {
-                    // §8.5.1 step 4 sends GPM directly to §8.5.7. Blend
-                    // the two interpolated partitions without applying
-                    // the slice's §8.5.6.6 weights to either one.
-                    return Geometric::resampled(walker, info, refs).map(Some);
-                }
-                return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol)
-                    .map(Some);
+            if direct {
+                return self.direct_projection(walker, info, refs, None).map(Some);
             }
             return Ok(self
                 .mmvd_input(walker, info, refs)?
                 .map(Projection::translation));
         };
-        if info.pred_mode != CuPredMode::Inter {
-            return Ok(None);
-        }
-        let merge = &info.inter.merge_data;
         // The signalled ColPic may itself be the ILRP. A zero
         // temporal distance does not suppress a long-term pair.
         let Some(poc) = crate::decode::layered::active_ilrp_poc(refs) else {
@@ -88,10 +82,17 @@ impl Sampler<'_> {
             return Err(DecodeError::MissingReference);
         };
         let col = self.pictures.get(binding.target, col_poc)?;
+        let t = Temporal::new(walker, info, refs, poc, list, &col.picture);
+        if direct {
+            // The plan omits only a field with no possible LT candidate.
+            let temporal = col.picture.motion_field.is_some().then_some(t);
+            return self
+                .direct_projection(walker, info, refs, temporal)
+                .map(Some);
+        }
         if col.picture.motion_field.is_none() {
             return Err(DecodeError::MissingReference);
         }
-        let t = Temporal::new(walker, info, refs, poc, list, &col.picture);
         let inter_layer_col = matches!(binding.target, VvcReferenceTarget::InterLayer { .. });
         if info.inter.non_merge.inter_affine_flag {
             if !inter_layer_col {
@@ -135,6 +136,42 @@ impl Sampler<'_> {
             t.amvp(walker, info)
         }?;
         Ok(projected.map(Projection::translation))
+    }
+
+    // §§8.5.4.2, 8.5.5.3 and 8.5.7. Keep the coded candidate indices.
+    // RPR applies to the selected references, never to ColPic's field.
+    fn direct_projection<R: Copy>(
+        &self,
+        walker: &CtuWalker<'_, '_>,
+        info: &LeafCuInfo,
+        refs: &VvcSliceReferences<R>,
+        temporal: Option<Temporal<'_, R>>,
+    ) -> Result<Projection> {
+        let merge = &info.inter.merge_data;
+        let tools = &walker.sps().tool_flags;
+        let Some(mut t) = temporal else {
+            if merge.gpm_flag {
+                return Geometric::resampled(walker, info, refs, None);
+            }
+            if tools.affine_enabled_flag {
+                return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol);
+            }
+            return Err(DecodeError::Unsupported("resampled subblock padding"));
+        };
+        if !walker.motion_field().is_long_term(t.input.current_poc) {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        t.input.current_ref_long_term = true;
+        if merge.gpm_flag {
+            let candidate = temporal_merge(t.motion(0, 0)?[0], t.motion(1, 0)?[0]);
+            return Geometric::resampled(walker, info, refs, candidate);
+        }
+        if tools.sbtmvp_enabled_flag && merge.merge_subblock_flag && merge.merge_subblock_idx == 0 {
+            return subblock::prepare(walker, refs, info, t.input, &self.projected_sbcol);
+        }
+        Err(DecodeError::Unsupported(
+            "resampled temporal affine candidate",
+        ))
     }
 }
 

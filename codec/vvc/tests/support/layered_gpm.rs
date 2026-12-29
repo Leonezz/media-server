@@ -1,12 +1,12 @@
 //! Shared changes to the VTM 24.0 three-layer OLS. All ranges are in bytes.
 pub const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 
-const BASE_LEFT: [u8; 9] = [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88];
+const LEFT_WINDOW: [u8; 9] = [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88];
 
 pub fn scaled_gpm_chain() -> Vec<u8> {
     // Change only the base PPS left scaling offset to +1 (62×64).
     let mut data = CHAIN_COL.to_vec();
-    data.splice(152..160, BASE_LEFT);
+    data.splice(152..160, LEFT_WINDOW);
     data
 }
 
@@ -101,28 +101,44 @@ pub fn scaled_dual_ciip_upper() -> Vec<u8> {
 }
 
 pub fn mixed_dual_ciip_upper(disable_prof: bool) -> Vec<u8> {
-    mixed_window(native_dual_ciip_upper(), disable_prof)
+    mixed_window(native_dual_ciip_upper(), 152, disable_prof)
 }
 
-pub fn mixed_temporal_dual_ciip_upper() -> Vec<u8> {
-    // L1[1] is still a native ColPic. Only the base is resampled.
-    mixed_window(temporal_dual_ciip_upper(true), true)
+pub fn mixed_temporal_dual_ciip_upper(middle_colpic: bool) -> Vec<u8> {
+    // Only the reference other than ColPic has a 62×64 window.
+    let offset = if middle_colpic { 152 } else { 359 };
+    mixed_window(temporal_dual_ciip_upper(middle_colpic), offset, true)
 }
 
-fn mixed_window(mut data: Vec<u8>, disable_prof: bool) -> Vec<u8> {
+pub fn shifted_temporal_dual_ciip_upper(middle_colpic: bool) -> Vec<u8> {
+    // The base has a unit ratio but different offsets (+1, −1).
+    let mut data = temporal_dual_ciip_upper(middle_colpic);
+    data[583] |= 0x40;
+    data.splice(152..=152, [0x0a, 0x9e]);
+    data
+}
+
+fn mixed_window(mut data: Vec<u8>, offset: usize, disable_prof: bool) -> Vec<u8> {
     if disable_prof {
         data[583] |= 0x40; // ph_prof_disabled_flag at POC 0
     }
-    data.splice(152..160, BASE_LEFT);
+    data.splice(offset..offset + 8, LEFT_WINDOW);
     data
 }
 
 pub fn scaled_dual_gpm_upper() -> Vec<u8> {
+    dual_gpm(scaled_dual_ciip_upper(), 626)
+}
+
+pub fn mixed_temporal_dual_gpm_upper() -> Vec<u8> {
+    dual_gpm(mixed_temporal_dual_ciip_upper(true), 625)
+}
+
+fn dual_gpm(mut data: Vec<u8>, start: usize) -> Vec<u8> {
     // VTM 24.0 BinEncoder_Std, B slice, QP 35. Replace CIIP at
     // (24,0) with GPM, split 36, merge candidates 0 and 3.
-    let mut data = scaled_dual_ciip_upper();
     data.splice(
-        626..650,
+        start..start + 24,
         [
             0x40, 0x29, 0xc7, 0x15, 0xdc, 0x9b, 0xd2, 0x80, 0x53, 0x0e, 0xd5, 0x78, 0xf5, 0x1d,
             0x9e, 0x5f, 0x90, 0x90, 0xa4, 0x00, 0x4b, 0x93, 0xbf, 0x34, 0x8c,

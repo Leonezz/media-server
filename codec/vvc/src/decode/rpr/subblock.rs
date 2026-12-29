@@ -331,15 +331,17 @@ pub(super) fn prepare<R: Copy>(
         walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2,
     );
     let pos = (centre.x_ctr_cb, centre.y_ctr_cb);
-    let central = col.at(pos, shift, true)?;
+    // Both direct lists were already marked long-term by the walker.
+    // Only a mixed list needs the second derivation with ILRP marking.
+    let project_ilrp = !i.current_ref_long_term && slots.iter().any(|slot| slot.long_term);
+    let central = col.at(pos, shift, project_ilrp)?;
     // §8.5.5.2 (685). Only an available SbCol precedes every inherited
     // and constructed affine candidate. With affine enabled, index zero
     // alone does not identify SbCol or imply zero padding.
-    let same = slots.iter().all(|slot| !slot.long_term);
-    let native = if same {
-        central
-    } else {
+    let native = if project_ilrp {
         col.at(pos, shift, false)?
+    } else {
+        central
     };
     if walker.sps().tool_flags.affine_enabled_flag
         && (central.is_none() || info.inter.merge_data.merge_subblock_idx != 0)
@@ -369,8 +371,8 @@ pub(super) fn prepare<R: Copy>(
     for y in 0..grid.num_sb_y {
         for x in 0..grid.num_sb_x {
             let pos = grid.subblock_centre(i.xcb, i.ycb, x, y);
-            let m = field_at(pos, shift, true, central)?;
-            if !same && !changed {
+            let m = field_at(pos, shift, project_ilrp, central)?;
+            if project_ilrp && !changed {
                 changed = m != field_at(pos, shift, false, native)?;
             }
             scaled |= (m.pred_flag_l0 && slots[0].scaled) || (m.pred_flag_l1 && slots[1].scaled);

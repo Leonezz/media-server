@@ -857,6 +857,11 @@ fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
             "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
         ),
         (
+            gpm::mixed_temporal_dual_ciip_upper(false),
+            false,
+            "7ebcd95c4dfc28bcb2aac1fedf96a610e49c05d6e478d0d637fa04dc60d8f732",
+        ),
+        (
             gpm::scaled_dual_ciip_upper(),
             false,
             "856166566908a4d6812a7efc4479591ca46ab47e2a550637abc69befd30dbb3e",
@@ -906,11 +911,25 @@ fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
 }
 
 #[test]
-fn weighted_colpic_changes_ciip_and_selects_both_base_slots_for_sbcol() {
-    replay_weighted_upper(
-        &gpm::temporal_dual_ciip_upper(true),
-        "d4ff3a91d666e89f04265e2c5d89885231607dc061288799ad1f9a60ad04e35d",
-        |i, [base, middle], units| {
+fn weighted_colpic_preserves_both_base_slots_for_sbcol_after_ciip_or_gpm() {
+    for (data, gpm, hash) in [
+        (
+            gpm::temporal_dual_ciip_upper(true),
+            false,
+            "d4ff3a91d666e89f04265e2c5d89885231607dc061288799ad1f9a60ad04e35d",
+        ),
+        (
+            gpm::mixed_temporal_dual_ciip_upper(true),
+            false,
+            "14cd4bcb3c102b86f5d0a0177d22a491f5644c42b13b861e332ff1fc2b23f2ec",
+        ),
+        (
+            gpm::mixed_temporal_dual_gpm_upper(),
+            true,
+            "1e9c2ba304ac0b7f508aacdb4d979bbf79310a9a46206f5227f17b35f2cce825",
+        ),
+    ] {
+        replay_weighted_upper(&data, hash, |i, [base, middle], units| {
             if i != 2 {
                 return;
             }
@@ -924,18 +943,26 @@ fn weighted_colpic_changes_ciip_and_selects_both_base_slots_for_sbcol() {
                 })
             };
             let pair = [vector(middle, 1, -16), vector(base, 0, 16)];
-            for (x, y) in [(12, 0), (24, 0), (0, 40)] {
+            for (x, y) in [(12, 0), (0, 40)] {
                 assert_eq!(
                     units.at(x, y).unwrap().motion,
                     SpatialMotion::Translational(pair)
                 );
             }
             assert_eq!(
+                units.at(24, 0).unwrap().motion,
+                if gpm {
+                    SpatialMotion::Geometric
+                } else {
+                    SpatialMotion::Translational(pair)
+                }
+            );
+            assert_eq!(
                 units.subblock_at(32, 0).unwrap().vectors,
                 [vector(base, 0, 16); 2]
             );
-        },
-    );
+        });
+    }
 }
 
 #[test]
@@ -951,7 +978,7 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
     let mixed = without_hashes(&gpm::mixed_dual_ciip_upper(false));
-    let temporal = without_hashes(&gpm::mixed_temporal_dual_ciip_upper());
+    let temporal = without_hashes(&gpm::shifted_temporal_dual_ciip_upper(true));
     for (bad, failed, reason) in [
         (mixed.as_slice(), 2, Some("mixed or subpicture RPR")),
         (

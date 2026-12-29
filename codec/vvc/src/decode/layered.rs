@@ -295,10 +295,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         && (!config.picture().pps_weighted_bipred_flag || pair);
     // §8.5.6.3.1. Per-sample prediction resolves each source by layer
     // and POC. Never share adjusted planes keyed only by POC, or admit
-    // a shifted unit-ratio slot alongside a scaled one.
+    // a shifted unit-ratio slot alongside a scaled one. With TMVP,
+    // §7.4.8 still requires the selected ColPic to be native below.
     let resampled = direct
         && pair
-        && !temporal
         && matches!(
             decode.sampling,
             super::Sampling::PerSample(super::RowSyntax::Walker)
@@ -370,7 +370,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // unscaled field with only real long-term references.
                     // The walker checks each selected list's marking during
                     // temporal and subblock candidate derivation.
-                    if native && lower.len() == 1 && picture.config().picture().tile_count() == 1 {
+                    if (native || resampled)
+                        && lower.len() == 1
+                        && picture.config().picture().tile_count() == 1
+                    {
                         let unshifted = plans[source.index].0.sampling.unshifted()
                             && active().all(|r| {
                                 (r.target.long_term()
@@ -378,8 +381,11 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                                     && r.source.id().is_some()
                                     && r.scale.is_some_and(|s| !s.constraints_active)
                             });
+                        // The other ILRP can be the scaled reference of
+                        // ColPic itself. Sampling it changes ColPic's pixels,
+                        // never its exported motion coordinates or marking.
                         if unshifted
-                            || (!multiple
+                            || ((!multiple || resampled)
                                 && plans[source.index].1.len() == 1
                                 && resampled_ilrp_field(&picture.coded_picture(), lower))
                         {

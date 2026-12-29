@@ -1,7 +1,7 @@
 //! H.266 V4 §§8.5.4.2 and 8.5.7. An LT/LT Col candidate may shift a
 //! partition's merge index. Keep native prediction only when each exact
 //! list, slot and vector can be selected together in the walker's list.
-//! Without TMVP, resample each original partition before blending.
+//! For direct RPR, resample each original partition before blending.
 use super::{
     CtuWalker, DecodeError, LeafCuInfo, MotionVector, MvField, Projection, Result, Temporal,
     VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences, mmvd, temporal_merge,
@@ -72,7 +72,10 @@ fn indices(candidates: &[MvField], parts: [Partition; 2]) -> Option<(u32, u32)> 
 
 // The layered plan checked each slot's exact PU and geometry. At least
 // one reference is scaled. A second direct layer may be native.
-pub(super) fn resampled_ilrp<R>(refs: &VvcSliceReferences<R>) -> bool {
+pub(super) fn resampled_ilrp<R>(
+    refs: &VvcSliceReferences<R>,
+    col_slot: Option<(usize, usize)>,
+) -> bool {
     let Some(first) = refs.lists[0].first() else {
         return false;
     };
@@ -80,7 +83,18 @@ pub(super) fn resampled_ilrp<R>(refs: &VvcSliceReferences<R>) -> bool {
         return false;
     };
     let active = || refs.lists.iter().flatten().filter(|r| r.active);
-    refs.collocated.is_none()
+    let native_col = match col_slot {
+        None => refs.collocated.is_none(),
+        Some((list, index)) => {
+            matches!(refs.collocated, Some(VvcReferenceSource::Picture { .. }))
+                && refs
+                    .lists
+                    .get(list)
+                    .and_then(|r| r.get(index))
+                    .is_some_and(|r| r.active && r.scale.is_some_and(|s| !s.constraints_active))
+        }
+    };
+    native_col
         && refs
             .lists
             .iter()
@@ -94,16 +108,17 @@ pub(super) fn resampled_ilrp<R>(refs: &VvcSliceReferences<R>) -> bool {
 }
 
 impl Geometric {
-    // No temporal candidate, so both coded indices address the walker's
-    // original list. Save the partitions before motion storage combines
-    // or discards them in the blend region (§8.5.7.3).
+    // §8.5.1 step 4 sends GPM directly to §8.5.7, without the slice's
+    // §8.5.6.6 weights. Save the original partitions before motion
+    // storage combines or discards them in the blend region (§8.5.7.3).
     pub(super) fn resampled<R>(
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
         refs: &VvcSliceReferences<R>,
+        temporal: Option<MvField>,
     ) -> Result<Projection> {
         let spatial = mmvd::spatial(walker, info);
-        let candidates = mmvd::merge_candidates(walker, refs, &spatial, None);
+        let candidates = mmvd::merge_candidates(walker, refs, &spatial, temporal);
         let geometry = Self::select(walker, info, &candidates)?;
         Ok(Projection::Leaf(
             *info,
@@ -198,7 +213,7 @@ fn stored([a, b]: [Partition; 2], kind: u8, cu_skip_flag: bool) -> MvField {
 }
 
 #[test]
-fn resampled_gpm_needs_direct_pictures_at_the_same_poc_and_no_temporal_candidate() {
+fn resampled_gpm_needs_direct_pictures_at_the_same_poc_and_a_native_colpic_if_selected() {
     use crate::{VvcLayerId, access::VvcReferenceScale, output::VvcReferenceBinding};
     let direct = VvcReferenceBinding {
         target: VvcReferenceTarget::InterLayer {
@@ -218,13 +233,13 @@ fn resampled_gpm_needs_direct_pictures_at_the_same_poc_and_no_temporal_candidate
         lists: [vec![direct], vec![direct]],
         collocated: None,
     };
-    assert!(resampled_ilrp(&refs));
+    assert!(resampled_ilrp(&refs, None));
     refs.collocated = Some(direct.source);
-    assert!(!resampled_ilrp(&refs));
+    assert!(!resampled_ilrp(&refs, None));
     refs.collocated = None;
     let layer_id = VvcLayerId::try_from(2).unwrap();
     refs.lists[1][0].target = VvcReferenceTarget::InterLayer { layer_id, poc: 1 };
-    assert!(resampled_ilrp(&refs));
+    assert!(resampled_ilrp(&refs, None));
     let native = Some(VvcReferenceScale {
         x: 1 << 14,
         y: 1 << 14,
@@ -232,27 +247,33 @@ fn resampled_gpm_needs_direct_pictures_at_the_same_poc_and_no_temporal_candidate
         translation: Some([0, 0]),
     });
     refs.lists[1][0].scale = native;
-    assert!(resampled_ilrp(&refs));
+    assert!(resampled_ilrp(&refs, None));
+    refs.collocated = Some(direct.source);
+    assert!(resampled_ilrp(&refs, Some((1, 0))));
+    assert!(!resampled_ilrp(&refs, Some((0, 0))));
+    assert!(!resampled_ilrp(&refs, Some((1, 1))));
+    refs.collocated = None;
+    assert!(!resampled_ilrp(&refs, Some((1, 0))));
     refs.lists[0][0].scale = native;
-    assert!(!resampled_ilrp(&refs));
+    assert!(!resampled_ilrp(&refs, None));
     refs.lists[0][0] = direct;
     refs.lists[1][0].source = VvcReferenceSource::Missing;
-    assert!(!resampled_ilrp(&refs));
+    assert!(!resampled_ilrp(&refs, None));
     refs.lists[1][0].source = direct.source;
     for target in [
         VvcReferenceTarget::ShortTerm(0),
         VvcReferenceTarget::InterLayer { layer_id, poc: 2 },
     ] {
         refs.lists[1].push(VvcReferenceBinding { target, ..direct });
-        assert!(!resampled_ilrp(&refs));
+        assert!(!resampled_ilrp(&refs, None));
         refs.lists[1][1].active = false;
-        assert!(resampled_ilrp(&refs));
+        assert!(resampled_ilrp(&refs, None));
         refs.lists[1].pop();
     }
     refs.lists[1][0].scale = None;
-    assert!(!resampled_ilrp(&refs));
+    assert!(!resampled_ilrp(&refs, None));
     refs.lists[1].clear();
-    assert!(!resampled_ilrp(&refs));
+    assert!(!resampled_ilrp(&refs, None));
 }
 
 #[test]

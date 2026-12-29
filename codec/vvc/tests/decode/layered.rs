@@ -3535,20 +3535,49 @@ fn resampled_ciip_and_gpm_use_distinct_windows_at_the_same_poc() {
 }
 
 #[test]
-fn weighted_native_ilrps_select_colpic_before_assigning_prediction_slots() {
+fn weighted_ilrps_select_colpic_before_assigning_prediction_slots() {
     // VTM 24.0, OLS 2. Selecting layer 2 changes the CIIP vectors
     // and replaces the subsequent affine candidate with SbCol.
-    for (middle, hash) in [
+    for (middle, scaled, hashes) in [
         (
             false,
-            "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
+            false,
+            [
+                CHAIN_LOWER[1],
+                "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
+            ],
         ),
         (
             true,
-            "d4ff3a91d666e89f04265e2c5d89885231607dc061288799ad1f9a60ad04e35d",
+            false,
+            [
+                CHAIN_LOWER[1],
+                "d4ff3a91d666e89f04265e2c5d89885231607dc061288799ad1f9a60ad04e35d",
+            ],
+        ),
+        (
+            false,
+            true,
+            [
+                "86e808692c1b7d0012f2b3ecad36060a69f773b79dabb05380712dab56824425",
+                "7ebcd95c4dfc28bcb2aac1fedf96a610e49c05d6e478d0d637fa04dc60d8f732",
+            ],
+        ),
+        (
+            true,
+            true,
+            [
+                "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c",
+                "14cd4bcb3c102b86f5d0a0177d22a491f5644c42b13b861e332ff1fc2b23f2ec",
+            ],
         ),
     ] {
-        let aus = without_suffix_sei(&gpm::temporal_dual_ciip_upper(middle));
+        let data = if scaled {
+            gpm::mixed_temporal_dual_ciip_upper(middle)
+        } else {
+            gpm::temporal_dual_ciip_upper(middle)
+        };
+        let aus = without_suffix_sei(&data);
         let upper = aus[0].pictures().nth(2).unwrap();
         let slot = usize::from(middle);
         assert_eq!(
@@ -3566,6 +3595,10 @@ fn weighted_native_ilrps_select_colpic_before_assigning_prediction_slots() {
                 poc: 0
             })
         );
+        for list in &refs.lists {
+            assert!(!list[slot].scale.unwrap().constraints_active);
+            assert_eq!(list[1 - slot].scale.unwrap().constraints_active, scaled);
+        }
         let mut wrong = first.clone();
         wrong[2].batch.references[0].collocated = Some(refs.lists[slot][1 - slot].source);
         let mut support = LayeredDecodeSupport::default();
@@ -3579,7 +3612,7 @@ fn weighted_native_ilrps_select_colpic_before_assigning_prediction_slots() {
         ));
         support.advance(&aus[0], &first).unwrap();
         support.advance(&aus[1], &next).unwrap();
-        check_resampled_outputs(&aus, [CHAIN_LOWER[1], hash], |i, _, top| {
+        check_resampled_outputs(&aus, hashes, |i, _, top| {
             if i != 0 {
                 return;
             }
@@ -3612,9 +3645,27 @@ fn weighted_native_ilrps_select_colpic_before_assigning_prediction_slots() {
 }
 
 #[test]
-fn weighted_dual_ilrp_rejects_temporal_prediction_with_a_scaled_slot_and_can_restart() {
-    let good = without_suffix_sei(&gpm::temporal_dual_ciip_upper(true));
-    let bad = without_suffix_sei(&gpm::mixed_temporal_dual_ciip_upper());
+fn resampled_gpm_uses_the_temporal_merge_list_before_sbcol() {
+    let aus = without_suffix_sei(&gpm::mixed_temporal_dual_gpm_upper());
+    check_resampled_outputs(
+        &aus,
+        [
+            "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c",
+            "1e9c2ba304ac0b7f508aacdb4d979bbf79310a9a46206f5227f17b35f2cce825",
+        ],
+        |i, _, top| {
+            if i == 0 {
+                assert_eq!(top.at(24, 0).unwrap().motion, InterMotion::Geometric);
+                assert_eq!(top.subblock_at(32, 0), Some([direct_vector(0)(16, 0); 2]));
+            }
+        },
+    );
+}
+
+#[test]
+fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restart() {
+    let good = without_suffix_sei(&gpm::mixed_temporal_dual_ciip_upper(true));
+    let bad = without_suffix_sei(&gpm::shifted_temporal_dual_ciip_upper(true));
     let upper = bad[0].pictures().nth(2).unwrap();
     assert_eq!(
         upper.slices()[0].collocated_reference(upper.picture_header()),
@@ -3642,6 +3693,19 @@ fn weighted_dual_ilrp_rejects_temporal_prediction_with_a_scaled_slot_and_can_res
             DecodeError::Unsupported("multiple inter-layer prediction tools")
         ));
     }
+    assert!(matches!(
+        failure(decoder.decode(&good[1]), None),
+        DecodeError::MissingReference
+    ));
+    // §7.4.8. The same shifted base at L0[0] is not a legal ColPic,
+    // even though layer 2 still has the exact current geometry.
+    let invalid = without_suffix_sei(&gpm::shifted_temporal_dual_ciip_upper(false));
+    assert!(matches!(
+        failure(decoder.decode_without_block_maps(&invalid[0]), None),
+        DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "incompatible collocated reference geometry"
+        })
+    ));
     assert!(matches!(
         failure(decoder.decode(&good[1]), None),
         DecodeError::MissingReference
