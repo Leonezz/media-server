@@ -4865,6 +4865,87 @@ fn the_last_active_slot_and_colpic_index_are_independent() {
 }
 
 #[test]
+fn a_p_colpic_exports_only_its_real_l0_motion_to_either_list() {
+    for (second, hash, [dx, dy]) in gpm::P_COLPIC_VTM {
+        let aus = without_suffix_sei(&gpm::p_colpic_chain(second));
+        let producer = aus[2].pictures().nth(2).unwrap();
+        let slice = &producer.slices()[0];
+        assert_eq!(slice.slice_type(), codec_vvc::access::VvcSliceType::P);
+        assert_eq!(slice.active_counts(), [1 + u8::from(second), 0]);
+        assert_eq!(
+            slice.collocated_reference(producer.picture_header()),
+            Some((0, usize::from(second)))
+        );
+        check_resampled_outputs(&aus, [gpm::SHARED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 2 {
+                let mv = Translation {
+                    ref_idx: u8::from(second),
+                    ..direct_vector(1)(24, -28).unwrap()
+                };
+                if second {
+                    assert_eq!(
+                        top.at(32, 32).unwrap().motion,
+                        InterMotion::Translational([Some(mv), None])
+                    );
+                } else {
+                    assert_eq!(top.subblock_at(32, 32), Some([Some(mv), None]));
+                }
+            } else if i == 3 {
+                let mut expected = [None; 2];
+                expected[usize::from(second)] = direct_vector(2)(dx, dy);
+                assert_eq!(top.subblock_at(20, 24), Some(expected));
+            }
+        });
+    }
+}
+
+#[test]
+fn a_p_colpic_cannot_activate_l1_or_substitute_its_collocated_slot() {
+    for second in [false, true] {
+        let aus = without_suffix_sei(&gpm::p_colpic_chain(second));
+        let mut order = VvcLayeredOutputOrder::default();
+        let batches: Vec<_> = aus
+            .iter()
+            .enumerate()
+            .map(|(i, au)| {
+                order
+                    .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
+                    .unwrap()
+            })
+            .collect();
+        let mut bad = batches[2].clone();
+        let refs = &mut bad[2].batch.references[0];
+        assert_eq!(
+            refs.collocated,
+            Some(VvcReferenceSource::Picture { id: 5, poc: 1 })
+        );
+        if second {
+            assert!(refs.lists[1].is_empty());
+            refs.collocated = Some(refs.lists[0][0].source);
+        } else {
+            assert!(refs.lists[1].iter().all(|r| !r.active));
+            assert_eq!(refs.lists[1][2].source, VvcReferenceSource::Missing);
+            refs.lists[1][0].active = true;
+        }
+        let mut support = LayeredDecodeSupport::default();
+        for (au, step) in aus.iter().zip(&batches).take(2) {
+            support.advance(au, step).unwrap();
+        }
+        assert!(matches!(
+            failure(support.advance(&aus[2], &bad), Some(2)),
+            DecodeError::MissingReference
+        ));
+        assert!(matches!(
+            failure(support.advance(&aus[3], &batches[3]), None),
+            DecodeError::MissingReference
+        ));
+        for (au, step) in aus.iter().zip(&batches) {
+            support.advance(au, step).unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_non_reference_picture_cannot_supply_either_temporal_hop() {
     for (offset, consumer) in [(882, 2), (1186, 3)] {
         let mut data = gpm::shared_tmvp_chain();

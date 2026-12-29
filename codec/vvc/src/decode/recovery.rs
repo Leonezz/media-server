@@ -72,7 +72,7 @@ fn native_strps<T, R: Copy + Eq>(
     au: &CodedPicture<'_, T>,
     batch: &VvcOutputBatch<R>,
 ) -> Option<NativeStrps> {
-    if au.config().is_independent_layer() || !super::layered::direct_tools(au) {
+    if au.config().is_independent_layer() || !super::layered::native_colpic_tools(au) {
         return None;
     }
     let [refs] = batch.references.as_slice() else {
@@ -86,9 +86,10 @@ fn native_strps<T, R: Copy + Eq>(
             .reference_lists(au.picture_header())
             .get(list)?
             .selected(au.config().sequence(), list)?;
-        // §8.3.2. Inactive STRPs may be absent from the DPB. They
-        // participate in marking but cannot supply a motion vector.
-        if count == 0
+        // §§7.4.8 (139), 8.3.2. Inactive STRPs may be missing from
+        // the DPB. In a P slice even a nonempty L1 is wholly inactive.
+        let used = list == 0 || slice.slice_type() == VvcSliceType::B;
+        if (count > 0) != used
             || entries.len() != selected.entries.len()
             || entries
                 .iter()

@@ -237,13 +237,24 @@ pub(super) fn resampled_ilrp_field<S, T>(
 }
 
 pub(super) fn direct_tools<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
+    native_colpic_tools(pu) && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
+}
+
+// The collocated picture may have been predicted using L0 alone.
+// Keep the direct and mixed RPR paths restricted to B slices.
+pub(super) fn native_colpic_tools<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
+    use crate::access::VvcSliceType;
+
     let config = pu.config();
     let seq = config.sequence();
     pu.slices().len() == 1
         && config.picture().tile_count() == 1
         && seq.subpictures.is_none()
         && seq.prefix.sps_chroma_format_idc == crate::VvcChromaFormat::Yuv420
-        && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
+        && matches!(
+            pu.slices()[0].slice_type(),
+            VvcSliceType::P | VvcSliceType::B
+        )
         && !config.picture().pps_ref_wraparound_enabled_flag
         && !seq.sps_ibc_enabled_flag
         && !seq.sps_smvd_enabled_flag
@@ -712,6 +723,15 @@ fn each_native_colpic_slot_must_match_its_own_short_term_poc() {
     field.field[0].pred_flag_l1 = false;
     field.ref_pocs[0].1 = i32::MIN;
     check(&field, &both).unwrap();
+    let p_slice: NativeStrps = [Box::new([0, 1]), Box::default()];
+    check(&field, &p_slice).unwrap();
+    field.field[0].pred_flag_l1 = true;
+    field.field[0].ref_idx_l1 = 0;
+    field.ref_pocs[0].1 = 1;
+    assert!(matches!(
+        check(&field, &p_slice),
+        Err(DecodeError::MissingReference)
+    ));
 }
 
 #[cfg(all(test, feature = "decode"))]

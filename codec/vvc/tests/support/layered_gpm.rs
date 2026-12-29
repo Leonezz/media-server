@@ -848,6 +848,49 @@ pub fn full_tmvp_chain(last_col: bool) -> Vec<u8> {
     data
 }
 
+// VTM 24.0, OLS 2. A P slice supplies the next B slice's ColPic.
+// With SbCol, L1 has three inactive entries. With explicit L0[1],
+// L1 is empty and the next slice requests the vector from L1.
+pub const P_COLPIC_VTM: [(bool, &str, [i32; 2]); 2] = [
+    (
+        false,
+        "1298553f83e4c2e0e194080519f7250933305b6c79f2bc024a07c91c38358188",
+        [12, -16],
+    ),
+    (
+        true,
+        "8a5c114b3ca861ef9522e796b92dfb4910a033798107574d8ea68218b3890220",
+        [32, -36],
+    ),
+];
+
+pub fn p_colpic_chain(second: bool) -> Vec<u8> {
+    let mut data = shared_tmvp_chain();
+    if second {
+        data.splice(
+            data.len() - 28..,
+            [
+                0xd4, 0x25, 0xa6, 0x37, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xee, 0x40, 0xfb, 0x03, 0x2a,
+                0x03, 0x91, 0xbc, 0xfa, 0xe9, 0x5f, 0x56, 0x21, 0x32, 0x6f, 0xc3, 0xcc, 0x51, 0xc0,
+                0xc0,
+            ],
+        );
+        data.splice(
+            1188..1208,
+            [
+                0xd4, 0x11, 0x94, 0x9a, 0xa3, 0x78, 0xf5, 0x3e, 0xbd, 0x3b, 0xcd, 0x64, 0x07, 0x14,
+                0x80,
+            ],
+        );
+    } else {
+        data.splice(
+            1188..1208,
+            [0xd4, 0x11, 0x32, 0x32, 0x8c, 0x1b, 0xc0, 0x89, 0x8d, 0x8e],
+        );
+    }
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();

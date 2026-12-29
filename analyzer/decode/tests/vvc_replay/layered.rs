@@ -1139,6 +1139,36 @@ fn native_temporal_replay_keeps_the_last_active_slot_when_colpic_changes() {
 }
 
 #[test]
+fn a_p_colpic_replays_only_l0_before_the_b_slice_chooses_its_list() {
+    for (second, hash, [dx, dy]) in gpm::P_COLPIC_VTM {
+        replay_weighted_upper(
+            &gpm::p_colpic_chain(second),
+            hash,
+            |i, _, previous, units| {
+                if i == 8 {
+                    let pair = [
+                        spatial_vector(previous.unwrap(), 1, u8::from(second), 24, -28),
+                        None,
+                    ];
+                    if second {
+                        assert_eq!(
+                            units.at(32, 32).unwrap().motion,
+                            SpatialMotion::Translational(pair)
+                        );
+                    } else {
+                        assert_eq!(units.subblock_at(32, 32).unwrap().vectors, pair);
+                    }
+                } else if i == 11 {
+                    let mut expected = [None; 2];
+                    expected[usize::from(second)] = spatial_vector(previous.unwrap(), 2, 0, dx, dy);
+                    assert_eq!(units.subblock_at(20, 24).unwrap().vectors, expected);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (
