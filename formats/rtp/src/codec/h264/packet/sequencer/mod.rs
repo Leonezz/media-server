@@ -18,7 +18,7 @@ use crate::{
     errors::RtpError,
     header::RtpHeader,
     packet::sequencer::{
-        ParameterOrigins, RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer,
+        ParameterBinding, ParameterChanges, RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer,
     },
 };
 use codec_common::video::VideoConfig;
@@ -37,9 +37,7 @@ mod timestamp_grouper;
 pub struct RtpH264BufferItem {
     pub nal_units: Vec<NalUnit>,
     config: Option<Arc<AvcSnapshot>>,
-    config_origins: ParameterOrigins,
-    parameter_nals: ParameterOrigins,
-    inserted_prefix: usize,
+    pub parameters: ParameterBinding,
     pub rtp_header: RtpHeader,
     pub decode_order_number: Option<u16>,
     pub timestamp_offset: Option<u32>,
@@ -55,9 +53,7 @@ impl RtpH264BufferItem {
         Self {
             nal_units,
             config: None,
-            config_origins: ParameterOrigins::default(),
-            parameter_nals: ParameterOrigins::default(),
-            inserted_prefix: 0,
+            parameters: ParameterBinding::default(),
             rtp_header,
             decode_order_number,
             timestamp_offset,
@@ -69,24 +65,15 @@ impl RtpH264BufferItem {
         self.config.as_ref().map(|s| &s.config)
     }
 
-    pub fn config_origins(&self) -> &ParameterOrigins {
-        &self.config_origins
-    }
-
-    /// Parameter NALs still present in the original sample. The reconstructed
-    /// prefix, if any, belongs to the configuration and is not a new declaration.
-    pub fn sample_origins(&self) -> (usize, ParameterOrigins) {
-        (self.inserted_prefix, self.parameter_nals.clone())
-    }
-
     /// SEI and the first slice can arrive in separate RTP packets.
     pub fn is_random_access(&self) -> bool {
         codec_h264::nalu::is_random_access(&self.nal_units)
     }
 
     fn merge(&mut self, other: Self) {
-        self.parameter_nals
-            .append(self.nal_units.len(), other.parameter_nals);
+        self.parameters
+            .sample
+            .append(self.nal_units.len(), other.parameters.sample);
         self.rtp_header.origins.append(&other.rtp_header.origins);
         self.nal_units.extend(other.nal_units);
     }
@@ -100,6 +87,7 @@ pub struct RtpH264Sequencer {
     budget: crate::packet::sequencer::ReassemblyBudget,
     buffer_capacity: usize,
     evictions: FailureCount,
+    evicted_changes: ParameterChanges,
     packetization_mode: PacketizationMode,
     decoder_buffer: VecDeque<RtpH264BufferItem>,
     de_interleaving_buffer: Option<DeInterleavingBuffer>,
@@ -173,6 +161,7 @@ impl RtpH264Sequencer {
             budget: Default::default(),
             buffer_capacity: DEFAULT_BUFFER_CAPACITY,
             evictions: FailureCount::default(),
+            evicted_changes: ParameterChanges::default(),
             fragments_buffer: RtpH264FragmentsBuffer::new(DEFAULT_FRAGMENT_BUFFER_CAPACITY),
 
             packetization_mode,
@@ -190,7 +179,7 @@ impl RtpH264Sequencer {
         }
     }
 
-    fn update_parameters(&mut self, item: &RtpH264BufferItem) -> RtpH264Result<()> {
+    fn update_parameters(&mut self, item: &RtpH264BufferItem) -> RtpH264Result<ParameterBinding> {
         let mut seeded;
         let units = if !self.declared_pps.is_empty()
             && item
@@ -204,7 +193,7 @@ impl RtpH264Sequencer {
         } else {
             &item.nal_units
         };
-        self.origins.update(&mut self.parameters, units, item).ctx(
+        let updates = self.origins.update(&mut self.parameters, units, item).ctx(
             RtpH264Error::ParameterUpdate,
             |e| {
                 frame!(
@@ -221,7 +210,7 @@ impl RtpH264Sequencer {
         if self.parameters.active.is_some() {
             self.declared_pps.clear();
         }
-        Ok(())
+        Ok(updates)
     }
 
     fn enqueue_decoder_buffer(&mut self, item: RtpH264BufferItem) -> RtpH264Result<()> {
@@ -229,13 +218,15 @@ impl RtpH264Sequencer {
         // A new timestamp may expose a missing marker. Consume only complete
         // parameters from that group. Still process the new packet on failure.
         let previous = match grouped.incomplete {
-            Some(incomplete) => self.update_parameters(&incomplete),
+            Some(incomplete) => self
+                .update_parameters(&incomplete)
+                .map(|updates| self.origins.defer(updates)),
             None => Ok(()),
         };
         let Some(mut item) = grouped.complete else {
             return previous;
         };
-        self.update_parameters(&item)?;
+        let mut updates = self.update_parameters(&item)?;
         // An interleaved suffix may be released on its own at EOF.
         // Apply parameter updates, but never turn filler into a picture.
         if item
@@ -246,6 +237,7 @@ impl RtpH264Sequencer {
                 _ => matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS),
             })
         {
+            self.origins.defer(updates);
             return previous;
         }
         if item.is_random_access()
@@ -254,14 +246,17 @@ impl RtpH264Sequencer {
             item.nal_units
                 .retain(|n| !matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS));
             item.nal_units.splice(..0, active.prefix.iter().cloned());
-            item.inserted_prefix = active.prefix.len();
-            item.parameter_nals = ParameterOrigins::default();
+            updates.inserted_prefix = active.prefix.len();
+        } else {
+            updates.sample = std::mem::take(&mut item.parameters.sample);
         }
         item.config = self.parameters.active.clone();
-        item.config_origins = self.origins.active();
+        item.parameters = self.origins.finish(updates);
 
         if self.decoder_buffer.len() >= self.buffer_capacity {
-            self.decoder_buffer.pop_front();
+            if let Some(evicted) = self.decoder_buffer.pop_front() {
+                self.evicted_changes.defer(evicted.parameters);
+            }
             if let Some(count) = self.evictions.record() {
                 tracing::warn!(
                     operation = "rtp.h264_sequence",
@@ -434,6 +429,13 @@ impl RtpH264Sequencer {
     }
 
     pub fn try_dump_packets(&mut self) -> Vec<RtpH264BufferItem> {
+        // Evicting a picture does not roll back its parameter installations.
+        // Join the retained prefix once per drain, even after many evictions.
+        if let Some(first) = self.decoder_buffer.front_mut() {
+            self.evicted_changes
+                .append(std::mem::take(&mut first.parameters.prefix));
+            first.parameters.prefix = std::mem::take(&mut self.evicted_changes);
+        }
         let mut result: Vec<RtpH264BufferItem> = Vec::with_capacity(self.decoder_buffer.len());
         while let Some(item) = self.decoder_buffer.pop_front() {
             result.push(item);
@@ -723,12 +725,39 @@ mod interleaved_tests {
         let batch = seq.finish();
         let frame = picture(&batch, 90, u16::MAX);
         assert_eq!(frame.rtp_header.origins.units(), &[121, 120]);
-        let origins = frame.config_origins().entries();
+        let origins = frame.parameters.config.entries();
         assert_eq!(origins.len(), 2);
         for (index, expected) in [1, 0].into_iter().enumerate() {
             assert!(matches!(&origins[index],
                 (ordinal, ParameterOrigin::Packets { epoch: 7, packet_nal, packets })
                     if *ordinal == index && *packet_nal == expected && packets.units() == [121]));
+        }
+    }
+
+    #[test]
+    fn dropping_a_buffered_picture_preserves_its_committed_parameters() {
+        use crate::packet::sequencer::{PacketOrigins, ParameterOrigin};
+        let [a, b] = slices();
+        let mut seq = sequencer(0);
+        seq.buffer_capacity = 1;
+        seq.begin_parameter_epoch(0);
+        let mut initial = header(1, 90, true);
+        initial.origins = PacketOrigins::single(111);
+        seq.enqueue(stap_b(initial, 0, &[&SAMPLE[4..26], &SAMPLE[30..36], a, b]))
+            .unwrap();
+        let mut next = header(2, 180, true);
+        next.origins = PacketOrigins::single(112);
+        seq.enqueue(stap_b(next, 4, &[a, b])).unwrap();
+        let batch = seq.try_dump();
+        let frame = picture(&batch, 180, 4);
+        assert_eq!(frame.rtp_header.origins.units(), &[112]);
+        assert_eq!(frame.parameters.version, 2);
+        assert_eq!(frame.parameters.prefix.entries().len(), 2);
+        for change in frame.parameters.prefix.entries() {
+            assert!(change.sample_ordinal.is_none());
+            assert!(
+                matches!(&change.source, ParameterOrigin::Packets { packets, .. } if packets.units() == [111])
+            );
         }
     }
 

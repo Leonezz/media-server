@@ -11,7 +11,7 @@ use std::{
 #[cfg(feature = "codecs")]
 mod parameters;
 #[cfg(feature = "codecs")]
-pub use parameters::{ParameterOrigin, ParameterOrigins};
+pub use parameters::{ParameterBinding, ParameterChanges, ParameterOrigin, ParameterOrigins};
 
 /// Thin wall-clock watchdog that observes [`RtpTrivialSequencer::pending_gap`] and skips any
 /// head-of-line gap remaining unrecovered past `max_wait`, keeping [`RtpTrivialSequencer`]
@@ -74,10 +74,10 @@ const MAX_ACCESS_UNIT_PACKETS: usize = 8192;
 /// Opaque session-local input identities carried through reordering and
 /// depacketization. A single input stays inline. Cloned aggregates share their
 /// immutable lists. Missing input identities never become guessed references.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PacketOrigins(Origins);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Origins {
     #[default]
     Unavailable,
