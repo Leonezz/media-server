@@ -251,7 +251,7 @@ impl WireInspectWith<&FutureReference> for Picture {
 /// A syntax inspection retains all packets. A pixel decoder consumes each
 /// macroblock immediately and commits only a complete, exact VOP.
 pub(super) trait Texture {
-    fn begin(&mut self, _kind: CodingType, _coded: &CodedPlane) -> VideoResult<()> {
+    fn begin(&mut self, _prefix: plane::Prefix, _coded: &CodedPlane) -> VideoResult<()> {
         Ok(())
     }
     fn co_located_not_coded(&self, _index: u32) -> VideoResult<bool> {
@@ -301,7 +301,7 @@ impl Picture {
         let end = (start::HEADER_BYTES + size) * 8;
         c.msb_bits(f.video_object_plane, size, |b| {
             Plane::read_with(b, ctx.layout, end, |b, prefix, coded| {
-                texture.begin(prefix.coding, coded)?;
+                texture.begin(prefix, coded)?;
                 packet::read(b, ctx, prefix, coded, texture)
             })
         })

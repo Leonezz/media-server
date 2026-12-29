@@ -15,7 +15,7 @@ use yams_diagnostics::Diagnostic;
 // FFmpeg 32x16 8 Hz -c:v mpeg4 -q:v 3 -bf 0 -flags +mv4. A bar
 // wraps at the left edge. SECOND has inter residuals, THIRD uses
 // only motion, so a stale reference changes both macroblocks.
-const FIRST: &[u8] = b"\0\0\x01\xb6\x11\x81\xc6\xc1\x3e\xdf\xc6\xdb\x7e";
+pub(super) const FIRST: &[u8] = b"\0\0\x01\xb6\x11\x81\xc6\xc1\x3e\xdf\xc6\xdb\x7e";
 const SECOND: &[u8] = b"\0\0\x01\xb6\x53\xc0\xcb\x86\xaa\x1e\x0f\x01\x01\xf8\x3c\
         \x07\xf6\x20\xf0\x70\x1d\x83\x7c\x1e\x22\x01\x30\x78\
         \xbf\xfa\xc1\xf0\x20\x0f\x07\x80\x80\xfc\x1e\x03\xfb\
@@ -60,7 +60,7 @@ fn predictive_frames_advance_only_after_complete_samples() {
     }
 }
 
-fn copy_previous() -> Vec<u8> {
+pub(super) fn copy_previous() -> Vec<u8> {
     let mut bits = prefix(1, false);
     bits.push((2, 3)); // two not_coded macroblocks
     syntax(0xb6, &bits)
@@ -251,15 +251,16 @@ fn field_quarter_sample_has_no_mirror_at_column_eight() {
     }
 }
 
-#[test]
-fn field_quarter_vectors_use_vertical_field_units_for_all_three_planes() {
-    // FFmpeg 32x16: a luma step at y=8 and two opposite chroma ramps.
-    // Top predicts from bottom with a negative displacement, bottom
-    // from top with a positive displacement. The right MB is skipped.
-    let initial = b"\x00\x00\x01\xb6\x11\x80\x6c\x60\x4e\xb0\x32\xcc\
+// FFmpeg 32x16: a luma step at y=8 and two opposite chroma ramps.
+pub(super) const FIELD_STEP: &[u8] = b"\x00\x00\x01\xb6\x11\x80\x6c\x60\x4e\xb0\x32\xcc\
         \x31\x07\x81\xff\x14\x18\x56\x78\x3c\x0c\x09\xe0\
         \xc4\x81\x53\x19\xb6\xf0\x78\x1f\xf1\x41\x85\x78\
         \x3c\x0c\x09\xe0\xc4\x81\x53";
+
+#[test]
+fn field_quarter_vectors_use_vertical_field_units_for_all_three_planes() {
+    // Top predicts from bottom with a negative displacement, bottom
+    // from top with a positive displacement. The right MB is skipped.
     for (raw, y, cb, cr) in [
         (
             &b"\0\0\x01\xb6\x55\xbc\x52\xfa\x0f\x06\xbf"[..], // -7, +7
@@ -279,7 +280,7 @@ fn field_quarter_vectors_use_vertical_field_units_for_all_three_planes() {
         ),
     ] {
         let mut d = decoder(FIELD_VOL);
-        let source = d.decode(&initial[..], || false).unwrap();
+        let source = d.decode(FIELD_STEP, || false).unwrap();
         let result = d.decode(raw, || false).unwrap();
         for (plane, expected) in [(Luma, &y[..]), (Cb, &cb[..]), (Cr, &cr[..])] {
             let rows = result.visible_rows(plane).zip(source.visible_rows(plane));

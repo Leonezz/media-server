@@ -205,9 +205,8 @@ fn known_syntax_does_not_bypass_the_pixel_budget_or_promise_references() {
     ));
     assert!(matches!(
         d.decode(B, || false),
-        Err(VideoError::Unsupported {
-            field: "vop_coding_type",
-            ..
+        Err(VideoError::MissingReference {
+            direction: codec_mpeg_video::visual::decode::Direction::Backward
         })
     ));
 }

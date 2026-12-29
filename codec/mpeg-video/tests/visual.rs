@@ -1,3 +1,6 @@
+#[cfg(feature = "decode")]
+#[path = "visual/b_frames.rs"]
+mod b_frames;
 #[path = "visual/bidirectional.rs"]
 mod bidirectional;
 #[cfg(feature = "decode")]

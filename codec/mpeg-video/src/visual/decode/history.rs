@@ -1,0 +1,260 @@
+//! ISO/IEC 14496-2 §§7.6–7.7. A B-VOP is timed from the past
+//! reference's whole second, not from the last picture in decode order.
+//! Retain co-located vectors only for the most recent reference.
+use super::{
+    Direction,
+    motion::{Motion, Vector},
+};
+use crate::{
+    VideoError, VideoResult,
+    error::invalid,
+    raster::{Image, Parity},
+    visual::{Plane, Resolution, plane::Prefix},
+};
+use std::{num::NonZeroU64, sync::Arc};
+
+#[derive(Clone, Copy)]
+pub(super) enum Colocated {
+    Skipped,
+    Coded(Motion),
+}
+
+pub(super) enum Vectors {
+    Intra,
+    Predictive(Box<[Colocated]>),
+}
+
+impl Vectors {
+    fn at(&self, index: u32) -> VideoResult<Colocated> {
+        match self {
+            Self::Intra => Ok(Colocated::Coded(Motion::Frame(Vector::ZERO))),
+            Self::Predictive(blocks) => blocks
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| invalid("macroblock_number", index)),
+        }
+    }
+}
+
+struct Anchor {
+    image: Arc<Image>,
+    ticks: u64,
+}
+
+struct Window {
+    past: Option<Anchor>,
+    latest: Anchor,
+    vectors: Vectors,
+}
+
+pub(super) struct History {
+    rate: Resolution,
+    window: Option<Window>,
+    // Tframe is established by the first successful B-VOP after a VOL.
+    period: Option<NonZeroU64>,
+}
+
+pub(super) enum Update {
+    Reference { ticks: u64, vectors: Vectors },
+    Between(NonZeroU64),
+}
+
+impl History {
+    pub(super) fn new(rate: Resolution) -> Self {
+        Self {
+            rate,
+            window: None,
+            period: None,
+        }
+    }
+
+    fn timestamp(&self, base: u64, seconds: u16, increment: u16) -> VideoResult<u64> {
+        let rate = u64::from(self.rate.ticks_per_second());
+        let within = u64::from(seconds) * rate + u64::from(increment);
+        (base - base % rate)
+            .checked_add(within)
+            .ok_or_else(|| invalid("modulo_time_base", seconds))
+    }
+
+    pub(super) fn forward(&self) -> VideoResult<&Image> {
+        self.window
+            .as_ref()
+            .map(|w| w.latest.image.as_ref())
+            .ok_or(VideoError::MissingReference {
+                direction: Direction::Forward,
+            })
+    }
+
+    pub(super) fn reference(&self, header: &Plane, vectors: Vectors) -> VideoResult<Update> {
+        let base = self.window.as_ref().map_or(0, |w| w.latest.ticks);
+        let ticks = self.timestamp(base, header.modulo_time_base, header.vop_time_increment)?;
+        Ok(Update::Reference { ticks, vectors })
+    }
+
+    pub(super) fn between(&self, prefix: Prefix) -> VideoResult<Between<'_>> {
+        let window = self.window.as_ref().ok_or(VideoError::MissingReference {
+            direction: Direction::Backward,
+        })?;
+        let past = window.past.as_ref().ok_or(VideoError::MissingReference {
+            direction: Direction::Forward,
+        })?;
+        let current = self.timestamp(past.ticks, prefix.seconds, prefix.increment)?;
+        let time = Times::new(past.ticks, current, window.latest.ticks, self.period)?;
+        Ok(Between {
+            past: &past.image,
+            future: &window.latest.image,
+            vectors: &window.vectors,
+            time,
+        })
+    }
+
+    // Only after decode_with_exact accepts the entire bounded sample.
+    pub(super) fn commit(&mut self, update: Update, image: &Arc<Image>) {
+        match update {
+            Update::Reference { ticks, vectors } => {
+                self.window = Some(Window {
+                    past: self.window.take().map(|w| w.latest),
+                    latest: Anchor {
+                        image: Arc::clone(image),
+                        ticks,
+                    },
+                    vectors,
+                });
+            }
+            Update::Between(period) => self.period = Some(period),
+        }
+    }
+}
+
+pub(super) struct Between<'a> {
+    pub(super) past: &'a Arc<Image>,
+    pub(super) future: &'a Image,
+    vectors: &'a Vectors,
+    pub(super) time: Times,
+}
+
+impl Between<'_> {
+    pub(super) fn colocated(&self, index: u32) -> VideoResult<Colocated> {
+        self.vectors.at(index)
+    }
+
+    pub(super) fn finish(self) -> Update {
+        Update::Between(self.time.period)
+    }
+}
+
+/// Temporal distances in ticks (frame prediction) or field periods.
+/// Adjacent anchor distances are bounded by the two 16-bit clock fields,
+/// so even a doubled distance times a decoded vector fits in i64.
+#[derive(Clone, Copy)]
+pub(super) struct Distances {
+    trb: i64,
+    trd: i64,
+}
+
+impl Distances {
+    pub(super) fn scale(self, vector: Vector, delta: Vector) -> (Vector, Vector) {
+        // Use the transmitted delta per component. For zero delta the
+        // backward displacement has its own truncation towards zero.
+        let component = |v: i32, d: i32| {
+            let forward = (i64::from(v) * self.trb / self.trd) as i32 + d;
+            let backward = if d == 0 {
+                (i64::from(v) * (self.trb - self.trd) / self.trd) as i32
+            } else {
+                forward - v
+            };
+            (forward, backward)
+        };
+        let (x, bx) = component(vector.x, delta.x);
+        let (y, by) = component(vector.y, delta.y);
+        (Vector { x, y }, Vector { x: bx, y: by })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Times {
+    past: u64,
+    current: u64,
+    future: u64,
+    period: NonZeroU64,
+}
+
+impl Times {
+    fn new(past: u64, current: u64, future: u64, period: Option<NonZeroU64>) -> VideoResult<Self> {
+        if current >= future {
+            return Err(invalid("b_vop_time", current));
+        }
+        let distance = current
+            .checked_sub(past)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| invalid("b_vop_time", current))?;
+        let period = period.unwrap_or(distance);
+        Ok(Self {
+            past,
+            current,
+            future,
+            period,
+        })
+    }
+
+    pub(super) fn frame(self) -> Distances {
+        Distances {
+            trb: (self.current - self.past) as i64,
+            trd: (self.future - self.past) as i64,
+        }
+    }
+
+    pub(super) fn field(
+        self,
+        current: Parity,
+        reference: Parity,
+        top_first: bool,
+    ) -> VideoResult<Distances> {
+        let first = if top_first {
+            Parity::Top
+        } else {
+            Parity::Bottom
+        };
+        let offset = i64::from(current != first) - i64::from(reference != first);
+        // Cor.1: round each cumulative timestamp before subtracting.
+        let period = self.period.get();
+        let position = |t: u64| t / period + u64::from(t % period >= period.div_ceil(2));
+        let past = position(self.past);
+        let trb = position(self.current) - past;
+        let trd = position(self.future) - past;
+        if trb == 0 || trb >= trd {
+            return Err(invalid("b_vop_field_time", self.current));
+        }
+        Ok(Distances {
+            trb: 2 * trb as i64 + offset,
+            trd: 2 * trd as i64 + offset,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_uses_separate_backward_truncation_only_for_zero_delta_components() {
+        let distance = Times::new(0, 1, 3, None).unwrap().frame();
+        assert_eq!(
+            distance.scale(Vector { x: 5, y: -5 }, Vector { x: 0, y: 1 }),
+            (Vector { x: 1, y: 0 }, Vector { x: -3, y: 5 })
+        );
+    }
+
+    #[test]
+    fn a_field_interval_can_collapse_after_rounding_absolute_timestamps() {
+        let time = Times::new(5, 6, 9, NonZeroU64::new(4)).unwrap();
+        // 5/4, 6/4, 9/4 round to 1, 2, 2, even for opposite parities.
+        assert!(matches!(
+            time.field(Parity::Top, Parity::Bottom, true),
+            Err(VideoError::Invalid {
+                field: "b_vop_field_time",
+                ..
+            })
+        ));
+    }
+}
