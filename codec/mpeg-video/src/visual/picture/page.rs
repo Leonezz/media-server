@@ -67,6 +67,11 @@ pub fn inspect(
     }
     view.window.expand();
     let InspectReport { parsed, tree } = Projected::inspect_bytes_with(raw, view);
+    if matches!(parsed, Err(VideoError::Cancelled)) {
+        // The trace marks an interrupted scope invalid. Cancellation
+        // says nothing about the input and must not publish that tree.
+        return fail(VideoError::Cancelled);
+    }
     InspectReport {
         parsed: parsed.and_then(|p| measured.map(|_| p.0)),
         tree,
@@ -174,6 +179,9 @@ impl Texture for Scan<'_> {
             return Err(VideoError::Cancelled);
         }
         if coded.vop_fcode_forward.is_some() {
+            if self.skipped.is_empty() {
+                self.skipped.reserve_exact(self.layer.count() as usize);
+            }
             self.skipped.push(mb.kind() == MacroblockType::Skipped);
         }
         Ok(())

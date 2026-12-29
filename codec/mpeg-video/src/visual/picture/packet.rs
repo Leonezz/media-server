@@ -229,7 +229,7 @@ impl PacketHeader {
 #[wire(id="visual_video_packet",spec=media_standards::ISO_14496_2_2004,syntax="6.2.5",semantics="6.3.5")]
 #[wire_scope(
     macroblock,
-    doc = "One macroblock indexed by its absolute position in the VOP."
+    doc = "Absolute VOP address. A folded run also covers intervening and trailing stuffing."
 )]
 #[wire_transient(
     macroblock_stuffing,
@@ -311,10 +311,12 @@ impl Progress {
         &mut self,
         b: &mut impl MsbLookahead,
         ctx: PacketContext<'_>,
+        texture: &mut impl Texture,
     ) -> VideoResult<()> {
         let Some((bits, _)) = ctx.stuffing() else {
             return Ok(());
         };
+        let first = self.stuffing;
         while b.has_bits(bits as usize) && b.peek_bits(bits)? == 1 {
             if self.stuffing == MAX_STUFFING {
                 return Err(VideoError::Limit {
@@ -322,8 +324,17 @@ impl Progress {
                     limit: MAX_STUFFING,
                 });
             }
+            if let Some(window) = texture.window()
+                && let Some(after) = window.stuffing(b, ctx, self.stuffing)?
+            {
+                *self = after;
+                continue;
+            }
             Self::stuffing_word(b, bits)?;
             self.stuffing += 1;
+            if let Some(window) = texture.window() {
+                window.end_stuffing(b, ctx, first, *self);
+            }
         }
         Ok(())
     }
@@ -418,7 +429,7 @@ impl Progress {
         let quant = mb.quant();
         texture.macroblock(ctx.coded, packet_start, index, mb)?;
         self.next += 1;
-        self.skip_stuffing(b, ctx)?;
+        self.skip_stuffing(b, ctx, texture)?;
         Ok(quant)
     }
 
@@ -441,7 +452,7 @@ impl Progress {
                 .map_err(|_| invalid("vop_quant", coded.vop_quant.get()))?,
         };
         let packet_start = self.next;
-        self.skip_stuffing(b, ctx)?;
+        self.skip_stuffing(b, ctx, texture)?;
         loop {
             if let Some(window) = texture.window()
                 && let Some((after, quant)) = window.block(b, ctx, self.next)?

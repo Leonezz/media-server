@@ -4,12 +4,13 @@
 use super::{PacketContext, Picture, Progress, VideoPacket};
 use crate::VideoResult;
 use std::{collections::VecDeque, num::NonZeroU8, ops::Range};
-use wire_codec::{BitCursor, BitGroupRange, ScopeSpec};
+use wire_codec::{BitCursor, BitGroupRange, ScopeTarget};
 
 pub(in crate::visual) struct Window {
     pass: Pass,
     packets: Groups<()>,
     blocks: Groups<NonZeroU8>,
+    stuffing: Groups<()>,
 }
 
 enum Pass {
@@ -49,7 +50,7 @@ impl<T> Groups<T> {
         pass: &Pass,
         b: &mut impl BitCursor,
         ctx: PacketContext<'_>,
-        scope: ScopeSpec,
+        scope: impl ScopeTarget,
         index: u32,
     ) -> VideoResult<Option<Run<T>>> {
         let pos = position(b, ctx);
@@ -112,6 +113,7 @@ impl Window {
             pass: Pass::Measure(focus),
             packets: Groups::new(),
             blocks: Groups::new(),
+            stuffing: Groups::new(),
         }
     }
 
@@ -150,6 +152,52 @@ impl Window {
         {
             // Folding this whole packet subsumes every run inside it.
             self.blocks.runs.retain(|run| run.indices.start < start);
+            self.stuffing
+                .runs
+                .retain(|run| run.end <= self.packets.start);
+        }
+    }
+
+    // Stuffing can account for tens of thousands of words before a
+    // single macroblock. Keep only the runs in an expanded packet and
+    // outside already folded macroblock ranges.
+    pub(super) fn stuffing(
+        &mut self,
+        b: &mut impl BitCursor,
+        ctx: PacketContext<'_>,
+        index: usize,
+    ) -> VideoResult<Option<Progress>> {
+        Ok(self
+            .stuffing
+            .enter(
+                &self.pass,
+                b,
+                ctx,
+                VideoPacket::F.macroblock_stuffing,
+                index as u32,
+            )?
+            .map(|run| run.progress))
+    }
+
+    pub(super) fn end_stuffing(
+        &mut self,
+        b: &impl BitCursor,
+        ctx: PacketContext<'_>,
+        first: usize,
+        progress: Progress,
+    ) {
+        if let Pass::Measure(focus) = self.pass {
+            // Bound by MAX_STUFFING and counted across the entire VOP.
+            let index = progress.stuffing - 1;
+            self.stuffing.total = progress.stuffing as u32;
+            self.stuffing.finish(
+                focus,
+                position(b, ctx),
+                index as u32,
+                progress,
+                (),
+                index == first,
+            );
         }
     }
 
@@ -175,14 +223,18 @@ impl Window {
     ) {
         if let Pass::Measure(focus) = self.pass {
             let index = progress.next - 1;
-            self.blocks.finish(
+            if self.blocks.finish(
                 focus,
                 position(b, ctx),
                 index,
                 progress,
                 quant,
                 index == start,
-            );
+            ) {
+                self.stuffing
+                    .runs
+                    .retain(|run| run.end <= self.blocks.start);
+            }
         }
     }
 }

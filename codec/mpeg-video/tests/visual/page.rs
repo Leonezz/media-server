@@ -71,6 +71,75 @@ fn each_byte_retains_the_same_fields_across_quant_switches_resync_and_skips() {
 }
 
 #[test]
+fn stuffed_packets_and_resynchronised_b_skips_keep_every_focused_word() {
+    let ctx = layout(8, 32, false, false);
+    let mut bits = pictures::prefix(0, 2);
+    bits.extend([(9, 1), (9, 1), INTRA, DC, (9, 1), (9, 1), INTRA, DC, (9, 1)]);
+    compare(&syntax(0xb6, &bits), PictureContext::Layer(ctx));
+    let mut bits = predictive::prefix(1, false);
+    bits.extend([(10, 1), (1, 1), (10, 1), (10, 1), (1, 1), (10, 1)]);
+    compare(&syntax(0xb6, &bits), PictureContext::Layer(ctx));
+
+    let reference = bidirectional::reference(
+        layout(8, 64, false, true),
+        false,
+        &[false, true, true, false],
+    );
+    for address in 1..=3 {
+        let mut bits = bidirectional::prefix(1, 1, false, 5);
+        bits.extend([
+            (1, 1),
+            (8, 0x7f),
+            (18, 1),
+            (2, address),
+            (5, 9),
+            (1, 0),
+            (1, 1),
+        ]);
+        compare(&syntax(0xb6, &bits), PictureContext::Future(&reference));
+    }
+}
+
+#[test]
+fn long_stuffing_runs_are_bounded_without_hiding_the_limit_after_a_fold() {
+    let ctx = PictureContext::Layer(layout(8, 32, false, false));
+    let mut bits = pictures::prefix(0, 2);
+    for _ in 0..2 {
+        bits.extend(std::iter::repeat_n((9, 1), 32_768));
+        bits.extend([INTRA, DC]);
+    }
+    let raw = Bytes::from(syntax(0xb6, &bits));
+    for focus in [None, Some(100), Some(50_000), Some(raw.len() - 2)] {
+        let page = inspect(raw.clone(), ctx, focus, &mut || false);
+        page.parsed.unwrap();
+        let tree = page.tree;
+        cover(&tree, raw.len());
+        assert!(!tree.output_budget_exhausted && tree.nodes.len() < 150);
+        if let Some(byte @ (100 | 50_000)) = focus {
+            for bit in 0..8 {
+                let word = leaf(&tree, BitPos::from_total_bits(0, byte * 8 + bit));
+                assert_eq!(word.name(), "macroblock_stuffing");
+                assert_eq!(word.span.wire_bits(), 9);
+                assert_eq!(word.value, SyntaxValue::UInt(1));
+            }
+        }
+    }
+    bits.push((9, 1));
+    let raw = Bytes::from(syntax(0xb6, &bits));
+    let full = Picture::inspect_bytes_with(raw.clone(), layout(8, 32, false, false));
+    let expected = full.parsed.unwrap_err().diagnostic().unwrap();
+    assert_eq!(expected.code(), "mpeg_video.limit");
+    for focus in [None, Some(100), Some(raw.len() - 1)] {
+        let page = inspect(raw.clone(), ctx, focus, &mut || false);
+        let error = page.parsed.unwrap_err().diagnostic().unwrap();
+        assert_eq!(error.code(), expected.code());
+        assert_eq!(error.fields(), expected.fields());
+        assert_eq!(page.tree.diagnostics[0].span, full.tree.diagnostics[0].span);
+        assert!(page.tree.nodes.len() < 150);
+    }
+}
+
+#[test]
 fn folded_packets_never_hide_the_first_error_or_consume_a_suffix() {
     let ctx = layout(8, 32, false, true);
     let mut invalid = pictures::resynchronised(true);
@@ -207,6 +276,8 @@ fn cancellation_and_bad_references_cannot_produce_a_page() {
         };
         let page = inspect(raw.clone(), PictureContext::Layer(ctx), None, &mut stop);
         assert!(matches!(page.parsed, Err(VideoError::Cancelled)));
+        assert!(page.tree.nodes.is_empty());
+        assert!(page.tree.diagnostics.is_empty());
     }
     let b = Bytes::from_static(b"\0\0\x01\xb6\x93\x81\x93\x7f");
     for bad in [
