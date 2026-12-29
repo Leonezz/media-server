@@ -6,7 +6,7 @@
 pub mod parameters;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
@@ -256,6 +256,14 @@ impl ParameterBatch {
     /// its versions, including while a dependent replacement is pending.
     /// Validation has already rejected conflicting duplicate IDs in a list.
     fn commit(&mut self, previous: &Self, version: &mut u64, changes: &mut ParameterChanges) {
+        // A repeat has its own packet in the journal, but the selected
+        // installation keeps its original packet, including across epochs.
+        struct Installation<'a> {
+            unit: &'a HevcNalUnit,
+            version: u64,
+            source: ParameterOrigin,
+        }
+
         let mut active = HashMap::new();
         let retained = self
             .inputs
@@ -264,8 +272,18 @@ impl ParameterBatch {
             .map(|m| m.key)
             .collect::<HashSet<_>>();
         for (&index, member) in &previous.inputs.members {
-            let prior = active.insert(member.key, (member.version, &previous.units[index]));
-            if prior.is_none() && !retained.contains(&member.key) {
+            let Some(installed) = member.version else {
+                continue;
+            };
+            let Entry::Vacant(slot) = active.entry(member.key) else {
+                continue;
+            };
+            slot.insert(Installation {
+                unit: &previous.units[index],
+                version: installed,
+                source: previous.inputs.origins.at(index),
+            });
+            if !retained.contains(&member.key) {
                 // The first declaration of this kind selected a replacement
                 // list. Removed IDs have no output position in that list.
                 let source = self
@@ -286,33 +304,48 @@ impl ParameterBatch {
                 });
             }
         }
-        for (&index, member) in &mut self.inputs.members {
+        let mut owners = ParameterOrigins::default();
+        for (index, unit) in self.units.iter().enumerate() {
+            let source = self.inputs.origins.at(index);
+            let Some(member) = self.inputs.members.get_mut(&index) else {
+                // Already present when observation began.
+                owners.push(index, source);
+                continue;
+            };
+            if let Some(installed) = member.version {
+                // A cached list contributes no new decision.
+                owners.push(index, source);
+                owners.bind(index, installed);
+                continue;
+            }
             let key = member.key;
-            let unit = &self.units[index];
-            let installed = *member.version.get_or_insert_with(|| {
-                let prior = active
-                    .get(&key)
-                    .and_then(|&(v, old)| v.filter(|_| unit == old));
-                let (effect, selected) = match prior {
-                    Some(v) => (ParameterEffect::Unchanged(key), v),
-                    None => {
-                        *version += 1;
-                        (ParameterEffect::Installed(key), *version)
-                    }
-                };
-                changes.push(ParameterCommit {
-                    effect,
-                    phase: ParameterPhase::Prefix,
-                    version: *version,
-                    source: self.inputs.origins.at(index),
-                    sample_ordinal: None,
-                    config_ordinal: None,
-                });
-                selected
+            let (effect, installed) = match active.entry(key) {
+                Entry::Occupied(slot) if slot.get().unit == unit => {
+                    (ParameterEffect::Unchanged(key), slot.into_mut())
+                }
+                slot => {
+                    *version += 1;
+                    let owner = slot.insert_entry(Installation {
+                        unit,
+                        version: *version,
+                        source: source.clone(),
+                    });
+                    (ParameterEffect::Installed(key), owner.into_mut())
+                }
+            };
+            changes.push(ParameterCommit {
+                effect,
+                phase: ParameterPhase::Prefix,
+                version: *version,
+                source,
+                sample_ordinal: None,
+                config_ordinal: None,
             });
-            active.insert(key, (Some(installed), unit));
-            self.inputs.origins.bind(index, installed);
+            member.version = Some(installed.version);
+            owners.push(index, installed.source.clone());
+            owners.bind(index, installed.version);
         }
+        self.inputs.origins = owners;
     }
 }
 
@@ -1085,6 +1118,98 @@ mod tests {
             .marker(marker)
             .build();
         RtpTrivialPacket::new(header, payload)
+    }
+
+    #[test]
+    fn repeats_keep_installation_owners_in_partial_iraps_and_complete_records() {
+        fn send(seq: &mut RtpHevcSequencer, number: u16, bytes: &Bytes) {
+            let mut input = packet(number, u32::from(number), true, bytes.clone());
+            input.header.origins = PacketOrigins::single(u64::from(number));
+            seq.enqueue(input).unwrap();
+        }
+
+        fn irap(seq: &mut RtpHevcSequencer, number: u16) -> ParameterBinding {
+            send(seq, number, &Bytes::from_static(&[0x26, 1, 0xaa]));
+            let mut frames = seq.try_dump();
+            assert_eq!(frames.len(), 1);
+            let RtpBufferItem::Video(RtpBufferVideoItem::Hevc(item)) = frames.pop().unwrap() else {
+                panic!("expected HEVC picture")
+            };
+            item.parameters
+        }
+
+        let origin = |epoch, number| ParameterOrigin::Packets {
+            epoch,
+            packet_nal: 0,
+            packets: PacketOrigins::single(number),
+        };
+        let (vps, sps, pps, _) = sample_hevc_config();
+        let [vps, sps, pps] =
+            [vps.to_nalu(), sps.to_nalu(), pps.to_nalu()].map(|nal| nal.encode_to_bytes().unwrap());
+        let mut seq = RtpHevcSequencer::new_passthru();
+        seq.begin_parameter_epoch(0);
+        send(&mut seq, 1, &vps);
+        send(&mut seq, 2, &vps);
+        let mut partial = irap(&mut seq, 3);
+        assert_eq!(partial.sample.entries(), &[(0, origin(0, 1))]);
+        partial.prefix.bind(&partial.config, Some(&partial.sample));
+        let [first, repeat] = partial.prefix.entries() else {
+            panic!("expected both VPS declarations")
+        };
+        assert_eq!(first.sample_ordinal, Some(0));
+        assert_eq!(repeat.sample_ordinal, None);
+        assert_eq!(repeat.source, origin(0, 2));
+
+        // All three kinds repeat before the first complete configuration.
+        send(&mut seq, 4, &vps);
+        send(&mut seq, 5, &sps);
+        send(&mut seq, 6, &sps);
+        send(&mut seq, 7, &pps);
+        send(&mut seq, 8, &pps);
+        let mut full = irap(&mut seq, 9);
+        let owners = [(0, origin(0, 1)), (1, origin(0, 5)), (2, origin(0, 7))];
+        assert_eq!(full.version, 3);
+        assert_eq!(full.config.entries(), &owners);
+        full.prefix.bind(&full.config, None);
+        let [_, new_sps, same_sps, new_pps, same_pps] = full.prefix.entries() else {
+            panic!("missing prefix decisions")
+        };
+        assert_eq!(new_sps.config_ordinal, Some(1));
+        assert_eq!(new_pps.config_ordinal, Some(2));
+        assert_eq!(same_sps.source, origin(0, 6));
+        assert_eq!(same_pps.source, origin(0, 8));
+
+        // A later repeat cannot turn a pre-gap installation into a new one.
+        seq.begin_parameter_epoch(1);
+        send(&mut seq, 10, &vps);
+        send(&mut seq, 11, &sps);
+        send(&mut seq, 12, &pps);
+        let repeated = irap(&mut seq, 13);
+        assert_eq!(repeated.version, 3);
+        assert_eq!(repeated.config.entries(), &owners);
+        assert_eq!(repeated.prefix.total(), 3);
+        for (i, change) in repeated.prefix.entries().iter().enumerate() {
+            assert!(matches!(change.effect, ParameterEffect::Unchanged(_)));
+            assert_eq!(change.source, origin(1, 10 + i as u64));
+        }
+
+        // Reinstalling the original bytes after a replacement does transfer ownership.
+        let size = NonZeroU32::new(128).unwrap();
+        let replacement = HevcSps::minimal_main(size, size, Default::default())
+            .to_nalu()
+            .encode_to_bytes()
+            .unwrap();
+        send(&mut seq, 14, &replacement);
+        send(&mut seq, 15, &sps);
+        let mut restored = irap(&mut seq, 16);
+        assert_eq!(restored.version, 5);
+        assert_eq!(restored.config.at(1), origin(1, 15));
+        restored.prefix.bind(&restored.config, None);
+        let [replaced, installed] = restored.prefix.entries() else {
+            panic!("expected replacement and restoration")
+        };
+        assert_eq!(replaced.config_ordinal, None);
+        assert_eq!(installed.config_ordinal, Some(1));
     }
 
     #[test]
