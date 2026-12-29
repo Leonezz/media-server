@@ -38,55 +38,71 @@ impl WireInspectWith<Version> for RtmpS2CCommands {
         reader: &mut C,
         version: Version,
     ) -> Result<Self, Self::Error> {
-        let cmd_name = Value::read_string(reader, version)?
-            .ok_or_else(|| unexpected("expect s2c command name string"))?;
+        reader.delegated_text(
+            Value::SCHEMA.root,
+            0,
+            CallCommandResponse::F.command_name,
+            |reader| {
+                Value::read_string(reader, version)?
+                    .ok_or_else(|| unexpected("expect s2c command name string"))
+            },
+            |reader, cmd_name| decode_response_tail(reader, version, cmd_name),
+            |response| matches!(response, Self::Call(_)),
+        )
+    }
+}
 
-        if cmd_name == s2c_command_names::ON_STATUS {
-            return decode_on_status_tail(reader, version, cmd_name).map(RtmpS2CCommands::OnStatus);
-        }
+// The same response name can belong to a connect, createStream or call reply.
+fn decode_response_tail(
+    reader: &mut impl ByteCursor,
+    version: Version,
+    cmd_name: String,
+) -> ChunkMessageResult<RtmpS2CCommands> {
+    if cmd_name == s2c_command_names::ON_STATUS {
+        return decode_on_status_tail(reader, version, cmd_name).map(RtmpS2CCommands::OnStatus);
+    }
 
-        let tx_id = number(reader, version)?;
+    let tx_id = number(reader, version)?;
 
-        let is_result_or_error =
-            cmd_name == s2c_command_names::RESULT || cmd_name == s2c_command_names::ERROR;
+    let is_result_or_error =
+        cmd_name == s2c_command_names::RESULT || cmd_name == s2c_command_names::ERROR;
 
-        let third_obj = optional_object(reader, version)?;
+    let third_obj = optional_object(reader, version)?;
 
-        if is_result_or_error && tx_id == 1.0 && third_obj.is_some() {
-            let information = optional_value(reader, version)?;
-            return Ok(RtmpS2CCommands::Connect(ConnectCommandResponse {
+    if is_result_or_error && tx_id == 1.0 && third_obj.is_some() {
+        let information = optional_value(reader, version)?;
+        return Ok(RtmpS2CCommands::Connect(ConnectCommandResponse {
+            success: cmd_name == s2c_command_names::RESULT,
+            transaction_id: tx_id
+                .to_u8()
+                .ok_or_else(|| unexpected("transaction id out of range"))?,
+            properties: third_obj,
+            information: information.map(Either::Left),
+        }));
+    }
+
+    if is_result_or_error && reader.has_remaining() {
+        let mut num_peek = [0u8; 16];
+        let peek_len = reader.peek_up_to(&mut num_peek);
+        let mut num_reader = ByteReader::from_slice(&num_peek[..peek_len]);
+        if matches!(Value::read_number(&mut num_reader, version), Ok(Some(_))) {
+            let stream_id = number(reader, version)?;
+            return Ok(RtmpS2CCommands::CreateStream(CreateStreamCommandResponse {
                 success: cmd_name == s2c_command_names::RESULT,
-                transaction_id: tx_id
-                    .to_u8()
-                    .ok_or_else(|| unexpected("transaction id out of range"))?,
-                properties: third_obj,
-                information: information.map(Either::Left),
+                transaction_id: tx_id,
+                command_object: third_obj,
+                stream_id,
             }));
         }
-
-        if is_result_or_error && reader.has_remaining() {
-            let mut num_peek = [0u8; 16];
-            let peek_len = reader.peek_up_to(&mut num_peek);
-            let mut num_reader = ByteReader::from_slice(&num_peek[..peek_len]);
-            if matches!(Value::read_number(&mut num_reader, version), Ok(Some(_))) {
-                let stream_id = number(reader, version)?;
-                return Ok(RtmpS2CCommands::CreateStream(CreateStreamCommandResponse {
-                    success: cmd_name == s2c_command_names::RESULT,
-                    transaction_id: tx_id,
-                    command_object: third_obj,
-                    stream_id,
-                }));
-            }
-        }
-
-        let response = optional_object(reader, version)?;
-        Ok(RtmpS2CCommands::Call(CallCommandResponse {
-            command_name: cmd_name,
-            transaction_id: tx_id,
-            command_object: third_obj,
-            response,
-        }))
     }
+
+    let response = optional_object(reader, version)?;
+    Ok(RtmpS2CCommands::Call(CallCommandResponse {
+        command_name: cmd_name,
+        transaction_id: tx_id,
+        command_object: third_obj,
+        response,
+    }))
 }
 
 impl WireInspectWith<(Version, RtmpS2CCommandsType)> for RtmpS2CCommands {
@@ -152,17 +168,23 @@ impl WireInspectWith<Version> for CallCommandResponse {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let command_name =
-            Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
-        let transaction_id = number(reader, header)?;
-        let command_object = optional_object(reader, header)?;
-        let response = optional_object(reader, header)?;
-        Ok(CallCommandResponse {
-            command_name,
-            transaction_id,
-            command_object,
-            response,
-        })
+        reader.delegated_text(
+            Value::SCHEMA.root,
+            0,
+            Self::F.command_name,
+            |reader| {
+                Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))
+            },
+            |reader, command_name| {
+                Ok(Self {
+                    command_name,
+                    transaction_id: number(reader, header)?,
+                    command_object: optional_object(reader, header)?,
+                    response: optional_object(reader, header)?,
+                })
+            },
+            |_| true,
+        )
     }
 }
 

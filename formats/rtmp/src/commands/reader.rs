@@ -370,73 +370,239 @@ mod tests {
         assert_eq!(diagnostic.span.byte_range().len(), 7);
     }
 
-    #[test]
-    fn text_code_tables_resolve_the_original_amf_command_values() {
-        use wire_codec::{SyntaxValue, ValueDomain};
+    fn assert_delegated_string(
+        tree: &wire_codec::SyntaxTree,
+        path: &str,
+        field: wire_codec::FieldSpec,
+        version: Version,
+        raw: &[u8],
+        argument: std::ops::Range<usize>,
+        label: Option<&str>,
+    ) {
+        use wire_codec::{BitCoding, BitHit, BitPos, BitSpan, SyntaxValue};
 
-        // The AMF cursor owns each string span. Resolve its value in the RTMP field's code space.
-        let publish = PublishCommand::F.publishing_type.descriptor();
-        assert_eq!(publish.semantics.domain, Some(ValueDomain::Code));
-        for (mode, label) in [
-            ("live", Some("Live")),
-            ("record", Some("Record")),
-            ("append", Some("Append")),
-            ("Live", None),
-        ] {
-            let mut raw = b"\x02\0\x07publish\0\0\0\0\0\0\0\0\0\x05\x02\0\x01x\x02\0".to_vec();
-            raw.push(mode.len() as u8);
-            let offset = raw.len();
-            raw.extend_from_slice(mode.as_bytes());
-            let report = RtmpC2SCommands::inspect_slice_with(&raw, Version::Amf0);
-            let text = report
-                .tree
+        assert!(tree.diagnostics.is_empty());
+        let role = tree.find_by_path(path).expect("missing RTMP argument role");
+        assert_eq!(role.desc, field.descriptor());
+        assert_eq!(tree.nodes.iter().filter(|n| n.desc == role.desc).count(), 1);
+        assert_eq!(role.coding, BitCoding::Group);
+        assert_eq!(
+            role.span,
+            BitSpan::from_byte_range(argument.start, argument.end)
+        );
+        assert_eq!(role.value_info().map(|info| info.label), label);
+        let (branch, prefix) = match version {
+            Version::Amf0 => ("amf0", 3),
+            Version::Amf3 => ("amf3", 2),
+        };
+        let amf = tree.find_by_path(&format!("{path}.{branch}")).unwrap();
+        assert_eq!(amf.parent, Some(role.id));
+        assert_eq!(amf.span, role.span);
+        let text = tree
+            .find_by_path(&format!("{path}.{branch}.string"))
+            .unwrap();
+        let start = argument.start + prefix;
+        assert_eq!(text.span, BitSpan::from_byte_range(start, argument.end));
+        assert_eq!(
+            tree.node_at_bit(BitPos::from_byte(start)),
+            BitHit::Node(text.id)
+        );
+        assert!(text.value_info().is_none());
+        match version {
+            Version::Amf0 => assert!(matches!(&text.value, SyntaxValue::Text(s)
+                if s.as_bytes() == &raw[text.span.byte_range()])),
+            Version::Amf3 => assert!(matches!(text.value, SyntaxValue::BytesRange { .. })),
+        }
+        match &role.value {
+            SyntaxValue::Text(key) if label.is_some() => {
+                assert_eq!(key.as_bytes(), &raw[text.span.byte_range()]);
+            }
+            SyntaxValue::Group if label.is_none() => {}
+            _ => panic!("only registered names may be projected onto the RTMP role"),
+        }
+        for group in tree
+            .nodes
+            .iter()
+            .filter(|node| node.coding == BitCoding::Group)
+        {
+            let mut next = group.span.start;
+            for child in tree
                 .nodes
                 .iter()
-                .find(|node| node.span.byte_range() == (offset..raw.len()))
-                .unwrap();
-            assert_eq!(text.value, SyntaxValue::Text(mode.into()));
-            assert_eq!(
-                publish
-                    .resolve(Some(&text.value))
-                    .value
-                    .map(|info| info.label),
-                label
-            );
-            for parsed in [
-                report.parsed,
-                RtmpC2SCommands::decode_with_exact(&raw[..], Version::Amf0),
+                .filter(|node| node.parent == Some(group.id))
+            {
+                assert_eq!(child.span.start, next);
+                next = child.span.end;
+            }
+            assert_eq!(next, group.span.end);
+        }
+    }
+
+    fn assert_unbound_argument(tree: &wire_codec::SyntaxTree, index: u32) {
+        let source = tree
+            .nodes
+            .iter()
+            .find(|node| node.desc == Value::SCHEMA.root.descriptor() && node.index == Some(index))
+            .expect("uncommitted argument keeps its AMF source");
+        assert_eq!(source.value, wire_codec::SyntaxValue::Group);
+        assert!(source.value_info().is_none());
+    }
+
+    #[test]
+    fn publish_delegates_only_the_fifth_argument_even_when_the_name_matches() {
+        // publish, transaction 0, null, stream name "live", followed by the mode.
+        for (version, prefix) in [
+            (
+                Version::Amf0,
+                &b"\x02\0\x07publish\0\0\0\0\0\0\0\0\0\x05\x02\0\x04live"[..],
+            ),
+            (Version::Amf3, &b"\x06\x0fpublish\x04\0\x01\x06\x09live"[..]),
+        ] {
+            for (mode, label) in [("live", "Live"), ("record", "Record"), ("append", "Append")] {
+                let mut raw = BytesMut::from(prefix);
+                Value::write_str(mode, &mut ByteWriter::new(&mut raw), version).unwrap();
+                let report = RtmpC2SCommands::inspect_slice_with(&raw, version);
+                let split = prefix.len() + 1;
+                let mut fragmented = std::collections::VecDeque::with_capacity(raw.len());
+                for &byte in raw[..split].iter().rev() {
+                    fragmented.push_front(byte);
+                }
+                fragmented.extend(&raw[split..]);
+                assert_eq!(fragmented.as_slices(), raw.split_at(split));
+                for parsed in [
+                    report.parsed,
+                    RtmpC2SCommands::decode_with_exact(fragmented, version),
+                ] {
+                    assert!(matches!(parsed, Ok(RtmpC2SCommands::Publish(p))
+                        if p.publishing_name == "live" && p.publishing_type == mode));
+                }
+                assert_delegated_string(
+                    &report.tree,
+                    "publishing_type[4]",
+                    PublishCommand::F.publishing_type,
+                    version,
+                    &raw,
+                    prefix.len()..raw.len(),
+                    Some(label),
+                );
+            }
+        }
+    }
+
+    type ReplyReport = wire_codec::InspectReport<RtmpS2CCommands, ChunkMessageError>;
+
+    fn reply_paths(
+        raw: &[u8],
+        version: Version,
+        kind: RtmpS2CCommandsType,
+    ) -> [(ReplyReport, ChunkMessageResult<RtmpS2CCommands>); 2] {
+        let typed = (version, kind);
+        [
+            (
+                RtmpS2CCommands::inspect_slice_with(raw, version),
+                RtmpS2CCommands::decode_with_exact(raw, version),
+            ),
+            (
+                RtmpS2CCommands::inspect_slice_with(raw, typed),
+                RtmpS2CCommands::decode_with_exact(raw, typed),
+            ),
+        ]
+    }
+
+    #[test]
+    fn call_delegates_the_same_argument_after_typed_and_automatic_dispatch() {
+        for version in [Version::Amf0, Version::Amf3] {
+            for (name, label) in [
+                ("_result", Some("Result")),
+                ("_error", Some("Error")),
+                ("verifyClient", None),
             ] {
-                match label {
-                    Some(_) => assert!(
-                        matches!(parsed, Ok(RtmpC2SCommands::Publish(p)) if p.publishing_type == mode)
-                    ),
-                    None => assert!(matches!(
-                        parsed,
-                        Err(ChunkMessageError::UnexpectedAmfType { .. })
-                    )),
+                let mut raw = BytesMut::new();
+                Value::write_str(name, &mut ByteWriter::new(&mut raw), version).unwrap();
+                let end = raw.len();
+                Value::write_number(2, &mut ByteWriter::new(&mut raw), version).unwrap();
+                for (report, plain) in reply_paths(&raw, version, RtmpS2CCommandsType::Call) {
+                    for parsed in [report.parsed, plain] {
+                        assert!(matches!(parsed, Ok(RtmpS2CCommands::Call(reply))
+                            if reply.command_name == name && reply.transaction_id == 2.0));
+                    }
+                    assert_delegated_string(
+                        &report.tree,
+                        "command_name[0]",
+                        CallCommandResponse::F.command_name,
+                        version,
+                        &raw,
+                        0..end,
+                        label,
+                    );
                 }
             }
         }
-        let response = CallCommandResponse::F.command_name.descriptor();
-        for (name, label) in [
-            ("_result", Some("Result")),
-            ("_error", Some("Error")),
-            ("verifyClient", None),
+    }
+
+    #[test]
+    fn other_reply_kinds_never_acquire_a_call_role() {
+        use RtmpS2CCommandsType::{Connect, CreateStream, OnStatus};
+
+        for (kind, raw) in [
+            (
+                Connect,
+                &b"\x02\0\x07_result\0\x3f\xf0\0\0\0\0\0\0\x03\0\0\x09"[..],
+            ),
+            (
+                CreateStream,
+                &b"\x02\0\x07_result\0\x40\0\0\0\0\0\0\0\x05\0\x40\x08\0\0\0\0\0\0"[..],
+            ),
+            (
+                OnStatus,
+                &b"\x02\0\x08onStatus\0\0\0\0\0\0\0\0\0\x05\x03\
+                \0\x05level\x02\0\x06status\0\x04code\x02\0\x01x\0\0\x09"[..],
+            ),
         ] {
-            let mut raw = BytesMut::new();
-            let mut writer = ByteWriter::new(&mut raw);
-            Value::write_str(name, &mut writer, Version::Amf0).unwrap();
-            Value::write_number(2, &mut writer, Version::Amf0).unwrap();
-            let report = CallCommandResponse::inspect_slice_with(&raw, Version::Amf0);
-            assert_eq!(report.parsed.unwrap().command_name, name);
-            let text = report.tree.find_by_path("string").unwrap();
-            assert_eq!(
-                response
-                    .resolve(Some(&text.value))
-                    .value
-                    .map(|info| info.label),
-                label
-            );
+            let [automatic, typed] = reply_paths(raw, Version::Amf0, kind);
+            assert_unbound_argument(&automatic.0.tree, 0);
+            for (report, plain) in [automatic, typed] {
+                for parsed in [report.parsed, plain] {
+                    assert!(matches!(
+                        (kind, parsed.unwrap()),
+                        (Connect, RtmpS2CCommands::Connect(_))
+                            | (CreateStream, RtmpS2CCommands::CreateStream(_))
+                            | (OnStatus, RtmpS2CCommands::OnStatus(_))
+                    ));
+                }
+                assert!(report.tree.diagnostics.is_empty());
+                assert!(report.tree.find_by_path("amf0.string").is_some());
+                assert!(report.tree.find_by_path("command_name[0]").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_truncated_name_or_transaction_never_commits_the_call_role() {
+        use amf_formats::errors::AmfError;
+        use wire_codec::WireCodecError;
+
+        // Every prefix ends inside the name or before the mandatory transaction id is complete.
+        for (version, raw) in [
+            (Version::Amf0, &b"\x02\0\x07_result\0\x40\0\0\0\0\0\0\0"[..]),
+            (Version::Amf3, &b"\x06\x0f_result\x04\x02"[..]),
+        ] {
+            for end in 0..raw.len() {
+                for (report, plain) in reply_paths(&raw[..end], version, RtmpS2CCommandsType::Call)
+                {
+                    for parsed in [report.parsed, plain] {
+                        assert!(matches!(
+                            parsed,
+                            Err(ChunkMessageError::Amf(AmfError::Wire(
+                                WireCodecError::UnexpectedEof { .. }
+                            )))
+                        ));
+                    }
+                    assert!(!report.tree.diagnostics.is_empty());
+                    assert_unbound_argument(&report.tree, 0);
+                    assert!(report.tree.find_by_path("command_name[0]").is_none());
+                }
+            }
         }
     }
 
@@ -451,19 +617,33 @@ mod tests {
             reply,
             ChunkMessageError::UnexpectedCommandName("_result or _error")
         ));
+        assert!(!format!("{reply:?} {reply}").contains("PRIVATE_"));
         let mut buf = BytesMut::new();
         let mut writer = ByteWriter::new(&mut buf);
         Value::write_number(0.0, &mut writer, version).unwrap();
         Value::write_null(&mut writer, version).unwrap();
         Value::write_str("PRIVATE_NAME", &mut writer, version).unwrap();
-        Value::write_str("PRIVATE_MODE", &mut writer, version).unwrap();
-        let request = PublishCommand::decode_with_exact(buf.freeze(), version).unwrap_err();
-        assert!(matches!(
-            request,
-            ChunkMessageError::UnexpectedAmfType { .. }
-        ));
-        for error in [reply, request] {
-            assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
+        for invalid in ["Live", "PRIVATE_MODE"] {
+            let mut raw = buf.clone();
+            Value::write_str(invalid, &mut ByteWriter::new(&mut raw), version).unwrap();
+            let report = PublishCommand::inspect_slice_with(&raw, version);
+            for parsed in [
+                report.parsed,
+                PublishCommand::decode_with_exact(&raw[..], version),
+            ] {
+                let error = parsed.unwrap_err();
+                assert!(matches!(error, ChunkMessageError::UnexpectedAmfType { .. }));
+                assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
+            }
+            assert_unbound_argument(&report.tree, 4);
+            assert!(report.tree.find_by_path("publishing_type[4]").is_none());
+            assert!(
+                report
+                    .tree
+                    .diagnostics
+                    .iter()
+                    .all(|d| !d.message.contains("PRIVATE_"))
+            );
         }
     }
 

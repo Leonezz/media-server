@@ -224,21 +224,29 @@ impl WireInspectWith<Version> for PublishCommand {
         let transaction_id = read_stream_header(reader, header)?;
         let publishing_name =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
-        let publishing_type =
-            Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
-        if !matches!(
-            publishing_type.as_str(),
-            Self::LIVE | Self::RECORD | Self::APPEND
-        ) {
-            return Err(unexpected("publish type must be live, record or append"));
-        }
-
-        Ok(PublishCommand {
-            _command_name: c2s_command_names::PUBLISH.to_string(),
-            _transaction_id: transaction_id,
-            publishing_name,
-            publishing_type,
-        })
+        reader.delegated_text(
+            Value::SCHEMA.root,
+            4,
+            Self::F.publishing_type,
+            |reader| {
+                Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))
+            },
+            |_, publishing_type| {
+                if !matches!(
+                    publishing_type.as_str(),
+                    Self::LIVE | Self::RECORD | Self::APPEND
+                ) {
+                    return Err(unexpected("publish type must be live, record or append"));
+                }
+                Ok(Self {
+                    _command_name: c2s_command_names::PUBLISH.to_string(),
+                    _transaction_id: transaction_id,
+                    publishing_name,
+                    publishing_type,
+                })
+            },
+            |_| true,
+        )
     }
 }
 
