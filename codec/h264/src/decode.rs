@@ -24,6 +24,8 @@ mod transform;
 pub use model::*;
 pub use probe::*;
 
+use std::borrow::Borrow;
+
 use thiserror::Error;
 use wire_codec::{BitCursor, WireCodecError, ebsp::invalid_escape, inspect::OwnedRbspBitReader};
 
@@ -38,7 +40,7 @@ use self::{
 use crate::{
     errors::H264CodecError,
     nalu_header::NaluHeader,
-    picture::PictureTracker,
+    picture::{PictureSlices, PictureTracker},
     pps::Pps,
     slice::{SliceHeader, SliceType},
     sps::Sps,
@@ -167,15 +169,20 @@ fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<He
     Ok(Header { syntax, pps, sps })
 }
 
-impl Slice<'_> {
+impl<'a> Slice<'a> {
+    fn checked_header(self) -> Result<Header<'a>> {
+        let (syntax, sps) = self.parameters.parse_slice(self.nal)?;
+        let header = resolve(self, syntax, sps)?;
+        Geometry::from_sps(sps)?;
+        Ok(header)
+    }
+
     /// Check the tools and picture format selected by this slice without
     /// allocating a picture, consuming entropy data or changing the DPB.
     /// Return the independently coded field, if one must be paired.
     pub fn check_configuration(self) -> Result<Option<crate::picture::Parity>> {
-        let (syntax, sps) = self.parameters.parse_slice(self.nal)?;
-        let header = resolve(self, syntax, sps)?;
-        Geometry::from_sps(sps)?;
-        Ok(header.syntax.bottom_field_flag.map(|bottom| {
+        let syntax = self.checked_header()?.syntax;
+        Ok(syntax.bottom_field_flag.map(|bottom| {
             if bottom {
                 crate::picture::Parity::Bottom
             } else {
@@ -183,6 +190,76 @@ impl Slice<'_> {
             }
         }))
     }
+}
+
+enum PictureLayout {
+    Frame,
+    SingleField,
+    FieldPair { second: usize },
+}
+
+// Preflight streams owned headers, while reconstruction already has the
+// parsed headers and entropy cursors. Check each slice's active SPS and
+// keep separate origin and marking checks for the two fields.
+fn picture_layout<'a, H: Borrow<Header<'a>>>(
+    mut headers: impl Iterator<Item = Result<H>>,
+) -> Result<PictureLayout> {
+    let first = headers
+        .next()
+        .ok_or(DecodeError::Invalid("empty access unit"))??;
+    let first = first.borrow();
+    let mut group = PictureSlices::try_new(&first.syntax, first.sps)?;
+    for (i, next) in headers.by_ref().enumerate() {
+        let next = next?;
+        let second = next.borrow();
+        if group.try_add(&second.syntax, second.sps)? {
+            continue;
+        }
+        if !group.check_complement(&second.syntax, second.sps)? {
+            return Err(DecodeError::MultiplePictures);
+        }
+        let mut group = PictureSlices::try_new(&second.syntax, second.sps)?;
+        for rest in headers {
+            let rest = rest?;
+            let rest = rest.borrow();
+            if !group.try_add(&rest.syntax, rest.sps)? {
+                return Err(DecodeError::MultiplePictures);
+            }
+        }
+        group.finish()?;
+        return Ok(PictureLayout::FieldPair { second: i + 1 });
+    }
+    group.finish()?;
+    Ok(if first.syntax.field_pic_flag == Some(true) {
+        PictureLayout::SingleField
+    } else {
+        PictureLayout::Frame
+    })
+}
+
+fn bounded_slices<'a>(
+    slices: impl ExactSizeIterator<Item = Slice<'a>>,
+) -> Result<impl ExactSizeIterator<Item = Result<Slice<'a>>>> {
+    if slices.len() > MAX_SLICES {
+        return Err(DecodeError::Limit("slice count"));
+    }
+    let mut bytes_left = MAX_ACCESS_UNIT_BYTES;
+    Ok(slices.map(move |slice| {
+        bytes_left = bytes_left
+            .checked_sub(slice.nal.len())
+            .ok_or(DecodeError::Limit("access unit bytes"))?;
+        Ok(slice)
+    }))
+}
+
+/// Check one decoder submission without decoding entropy or touching the DPB.
+/// A valid field without its complement returns `Ok(false)`. Malformed headers,
+/// mixed pictures, unsupported tools and resource limits keep their own errors.
+pub fn check_picture_configuration<'a>(
+    slices: impl ExactSizeIterator<Item = Slice<'a>>,
+) -> Result<bool> {
+    let layout = picture_layout(bounded_slices(slices)?.map(|slice| slice?.checked_header()))?;
+    Ok(!matches!(layout, PictureLayout::SingleField))
 }
 
 fn check_cancelled(cancel: &mut dyn FnMut() -> bool) -> Result<()> {
@@ -248,23 +325,15 @@ impl Decoder {
         cancel: &mut dyn FnMut() -> bool,
         mut inspect: Option<Selection<'a, '_, '_>>,
     ) -> Result<DecodedPicture> {
-        use DecodeError::{Invalid, Limit};
+        use DecodeError::Invalid;
         check_cancelled(cancel)?;
-        if slices.is_empty() {
-            return Err(Invalid("empty access unit"));
-        }
-        if slices.len() > MAX_SLICES {
-            return Err(Limit("slice count"));
-        }
-        let mut bytes_left = MAX_ACCESS_UNIT_BYTES;
-        let mut headers = Vec::with_capacity(slices.len());
-        for (i, &slice) in slices.iter().enumerate() {
+        let inputs = bounded_slices(slices.iter().copied())?;
+        let mut headers = Vec::with_capacity(inputs.len());
+        for (i, slice) in inputs.enumerate() {
             if i != 0 && i.is_multiple_of(64) {
                 check_cancelled(cancel)?;
             }
-            bytes_left = bytes_left
-                .checked_sub(slice.nal.len())
-                .ok_or(Limit("access unit bytes"))?;
+            let slice = slice?;
             let mut plain = OwnedRbspBitReader::new(slice.nal);
             let parsed = if let Some(selected) = inspect.as_mut().filter(|s| s.index == i) {
                 selected
@@ -277,22 +346,12 @@ impl Decoder {
             headers.push((parsed, plain));
         }
 
+        let split = match picture_layout(headers.iter().map(|(h, _)| Ok(h)))? {
+            PictureLayout::Frame => None,
+            PictureLayout::SingleField => return Err(Invalid("missing complementary field")),
+            PictureLayout::FieldPair { second } => Some(second),
+        };
         let first = &headers[0].0;
-        let split = headers
-            .iter()
-            .position(|(h, _)| !first.syntax.same_picture(&h.syntax));
-        if let Some(i) = split {
-            let second = &headers[i].0.syntax;
-            if !first.syntax.complementary_field(second)
-                || headers[i + 1..]
-                    .iter()
-                    .any(|(h, _)| !second.same_picture(&h.syntax))
-            {
-                return Err(DecodeError::MultiplePictures);
-            }
-        } else if first.syntax.field_pic_flag == Some(true) {
-            return Err(Invalid("missing complementary field"));
-        }
         let geometry = Geometry::from_sps(first.sps)?;
         let video_signal = first.sps.video_signal();
         let separate = first.sps.separate_colour_planes();

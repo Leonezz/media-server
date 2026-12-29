@@ -1,4 +1,7 @@
 mod common;
+#[allow(dead_code)]
+#[path = "../../inputs/tests/mpegts/vvc_fixture.rs"]
+mod ts_fixture;
 
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind};
 use analyzer_decode::CodecBlocks;
@@ -1883,6 +1886,106 @@ fn thumbnail_selection_follows_the_active_hevc_format() {
         state.frame().unwrap().layout(),
         analyzer_playback::PlaneLayout::Yuv444
     );
+}
+
+#[test]
+fn transport_stream_inspection_uses_coded_nal_coordinates() {
+    use analyzer_core::{
+        ByteBacking, EntityAnchor, inspect::inspect_target_bytes, inspect_lineage_node,
+    };
+    use analyzer_playback::{UnitPageError, read_unit_page};
+    use ts_fixture::{BASE, transport};
+
+    let (raw, ids) = stream(TRANSLATION);
+    // Separate PES packets for the IDR and the first P picture. Only the
+    // former crosses a transport packet boundary inside its coded slice.
+    let delta = wire_codec::nalu::find_annexb_nalu_ranges(TRANSLATION)
+        .nth(4)
+        .unwrap()
+        .0;
+    let wire = transport(
+        mpegts_formats::stream_type::HEVC,
+        &[
+            (&TRANSLATION[..delta.start], Some(BASE), None),
+            (&TRANSLATION[delta], Some(BASE + 3600), None),
+        ],
+    );
+    let session = analyzer_inputs::Inputs::from_bytes("picture.ts", wire.into(), None).unwrap();
+    let playback = analyzer_decode::playback();
+    let mut video = playback.video();
+    for (i, kind) in [FrameKind::VideoKey, FrameKind::VideoDelta]
+        .into_iter()
+        .enumerate()
+    {
+        let frame = session.frames.iter().find(|f| f.kind == kind).unwrap();
+        let id = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+        let unit = session.sub_unit(id).unwrap();
+        let ranges = session.unit_ranges(unit);
+        assert_eq!(ranges.len(), if i == 0 { 2 } else { 1 });
+        let reference = raw.picture_references(ids[i]).unwrap().slices[0].sub_unit_id;
+        let nal = &TRANSLATION[raw.sub_unit(reference).unwrap().byte_range.clone()];
+        let decoded = video.decode_frame(&session, frame.id);
+        let original = video.decode_frame(&raw, ids[i]);
+        assert_eq!(
+            decoded.frame().unwrap().planes,
+            original.frame().unwrap().planes
+        );
+        let lineage = session.resolve_lineage(EntityAnchor::SubUnit(id));
+        let node = lineage.active_node().unwrap();
+        let basic = inspect_lineage_node(&session, node).unwrap();
+        let region = basic.region_for_unit(&session, id).unwrap();
+        let inspect = playback.unit_inspector(&session, id).unwrap();
+        let read = |focus| read_unit_page(&session, &basic, region, inspect, focus, &mut || false);
+        let page = read(None).unwrap().unwrap();
+        assert!(page.unit_loaded(id));
+        assert_eq!(page.unit_error(id), None);
+        assert_eq!(page.raw_bytes.as_ref(), nal);
+        let path = "substream[0].symbols.coding_tree_unit[0]";
+        let ctu = page.tree.find_by_path(path).unwrap();
+        let original = playback.unit_inspector(&raw, reference).unwrap()(
+            &raw,
+            raw.sub_unit(reference).unwrap(),
+            None,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!(ctu.span, original.tree.find_by_path(path).unwrap().span);
+        let detail = inspect(&session, unit, None, &mut || false).unwrap();
+        assert_eq!(detail.raw_bytes.as_ref(), nal);
+        assert_eq!(detail.backing, node.backing);
+        assert_eq!(detail.tree.root().unwrap().span.byte_range(), 0..nal.len());
+        assert!(matches!(
+            read(Some(InspectFocus::Byte(nal.len()))),
+            Err(UnitPageError::Read(_))
+        ));
+        if let [first, second] = ranges {
+            assert!(first.end < second.start);
+            assert_eq!(detail.backing.local_byte(first.end), None);
+            assert_eq!(detail.backing.local_byte(second.start), Some(first.len()));
+            let focused = read(Some(InspectFocus::Byte(first.len())))
+                .unwrap()
+                .unwrap();
+            assert_eq!(focused.unit_error(id), None);
+            let mut wrong = detail.clone();
+            let ByteBacking::Reassembled { source_ranges, .. } = &mut wrong.backing else {
+                panic!("a disjoint slice needs its ordered source ranges")
+            };
+            source_ranges.reverse();
+            assert!(basic.with_unit_page(&session, region, wrong).is_err());
+            let envelope = inspect_target_bytes(
+                &session,
+                unit.inspect_target,
+                &unit.label,
+                ByteBacking::StreamSlice {
+                    outer_range: frame.byte_range.clone(),
+                    layer_range: unit.byte_range.clone(),
+                },
+                Some(frame.id),
+            )
+            .unwrap();
+            assert!(envelope.region_for_unit(&session, id).is_none());
+        }
+    }
 }
 
 #[test]

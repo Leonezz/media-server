@@ -303,6 +303,11 @@ configuration. A citation alone says nothing about which checks ran.
   to the track analyzer for one record. Configuration order and physical offsets
   are independent. A failed assembly keeps the packet links and blocks decoding
   of the incomplete unit.
+  AVC thumbnail checks, decoding and slice inspection share
+  [`avc_units`](inputs/src/video/nal.rs). Each NAL carries the snapshot from
+  immediately before it and the backing of its coded bytes. A deep page must
+  match its indexed unit's ordered fragments. Prediction offsets count only
+  those bytes. A synthesized FU-A header does not create an indexed unit.
 - **RTP receive decisions.** A tap unit identifies the observed input, including
   an RTX packet before decapsulation. The reorder owner records admission,
   late arrivals and duplicates. Rejected auxiliary traffic (padding,
