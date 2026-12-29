@@ -1,6 +1,6 @@
 //! A resynchronisation marker starts a fresh packet. It never licenses
 //! skipping, overwriting or synthesising missing macroblocks.
-use super::{Combined, Macroblock, Picture, QUANT_BITS, Texture};
+use super::{Combined, FutureReference, Macroblock, Mode, Picture, QUANT_BITS, Texture};
 use crate::{
     VideoError, VideoResult,
     error::invalid,
@@ -12,10 +12,11 @@ use crate::{
     },
 };
 use std::{fmt, num::NonZeroU8};
-use wire_codec::{BitCursor, MsbLookahead, WireSchema};
+use wire_codec::{BitCursor, FieldSpec, MsbLookahead, WireSchema};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 const RESYNC_PREFIX_BITS: u32 = 16;
+const B_MIN_MARKER_BITS: u32 = 18;
 // Tables B.6–7. In a P-VOP the stuffing word starts with not_coded=0.
 // Once a zero prefix rules out every real MCBPC, report a cut-off
 // stuffing word as truncated even if its terminating one is missing.
@@ -40,33 +41,86 @@ pub struct HeaderExtension {
     /// Repeated intra DC switch.
     #[wire(values=DcThreshold)]
     pub intra_dc_vlc_thr: DcThreshold,
-    /// Repeated forward motion range for predictive VOPs.
+    /// Repeated forward motion range for predictive and bidirectional VOPs.
     pub vop_fcode_forward: Option<NonZeroU8>,
+    /// Repeated backward motion range for bidirectional VOPs.
+    pub vop_fcode_backward: Option<NonZeroU8>,
 }
 
 #[derive(Clone, Copy)]
-struct PacketContext {
+struct PacketContext<'a> {
     layer: Combined,
     prefix: Prefix,
-    threshold: DcThreshold,
-    forward: Option<NonZeroU8>,
+    coded: &'a CodedPlane,
 }
 
-impl PacketContext {
+impl PacketContext<'_> {
     fn marker_bits(self) -> u32 {
-        RESYNC_PREFIX_BITS + self.forward.map_or(1, |v| u32::from(v.get()))
-    }
-    fn stuffing(self) -> (u32, u32) {
-        if self.forward.is_some() {
-            PREDICTIVE_STUFFING
+        let bits = RESYNC_PREFIX_BITS
+            + self
+                .coded
+                .vop_fcode_forward
+                .max(self.coded.vop_fcode_backward)
+                .map_or(1, |v| u32::from(v.get()));
+        if self.coded.vop_fcode_backward.is_some() {
+            bits.max(B_MIN_MARKER_BITS)
         } else {
-            INTRA_STUFFING
+            bits
         }
+    }
+
+    fn address_bits(self) -> u32 {
+        (u32::BITS - (self.layer.count() - 1).leading_zeros()).max(1)
+    }
+
+    fn stuffing(self) -> Option<(u32, u32)> {
+        match self.prefix.coding {
+            CodingType::Intra => Some(INTRA_STUFFING),
+            CodingType::Predictive => Some(PREDICTIVE_STUFFING),
+            CodingType::Bidirectional | CodingType::Sprite => None,
+        }
+    }
+
+    fn mode(self, texture: &impl Texture, index: u32) -> VideoResult<Mode> {
+        Ok(
+            match (self.coded.vop_fcode_forward, self.coded.vop_fcode_backward) {
+                (None, None) => Mode::Intra,
+                (Some(forward), None) => Mode::Predictive(forward),
+                (Some(forward), Some(backward)) => {
+                    if texture.co_located_not_coded(index)? {
+                        Mode::CoLocatedSkip
+                    } else {
+                        Mode::Bidirectional { forward, backward }
+                    }
+                }
+                (None, Some(_)) => {
+                    return Err(VideoError::Missing {
+                        syntax: "vop_fcode_forward",
+                    });
+                }
+            },
+        )
     }
 }
 
 impl HeaderExtension {
-    fn read(b: &mut impl BitCursor, ctx: PacketContext) -> VideoResult<Self> {
+    fn repeated_fcode(
+        b: &mut impl BitCursor,
+        spec: FieldSpec,
+        name: &'static str,
+        expected: Option<NonZeroU8>,
+    ) -> VideoResult<Option<NonZeroU8>> {
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let value = plane::fcode(b, spec, name)?;
+        if value != expected {
+            return Err(b.field_error(spec, invalid(name, value.get())));
+        }
+        Ok(Some(value))
+    }
+
+    fn read(b: &mut impl BitCursor, ctx: PacketContext<'_>) -> VideoResult<Self> {
         let f = Self::F;
         let modulo_time_base = plane::seconds(b, f.modulo_time_base)?;
         if modulo_time_base != ctx.prefix.seconds {
@@ -97,29 +151,30 @@ impl HeaderExtension {
         })?;
         let intra_dc_vlc_thr = b.try_map_bits(f.intra_dc_vlc_thr, DcThreshold::BITS, |v| {
             let value = DcThreshold::try_from(v as u8)?;
-            if value != ctx.threshold {
+            if value != ctx.coded.intra_dc_vlc_thr {
                 return Err(invalid("intra_dc_vlc_thr", v));
             }
             Ok(value)
         })?;
-        let vop_fcode_forward = if let Some(expected) = ctx.forward {
-            let value = plane::fcode(b, f.vop_fcode_forward, "vop_fcode_forward")?;
-            if value != expected {
-                return Err(b.field_error(
-                    f.vop_fcode_forward,
-                    invalid("vop_fcode_forward", value.get()),
-                ));
-            }
-            Some(value)
-        } else {
-            None
-        };
+        let vop_fcode_forward = Self::repeated_fcode(
+            b,
+            f.vop_fcode_forward,
+            "vop_fcode_forward",
+            ctx.coded.vop_fcode_forward,
+        )?;
+        let vop_fcode_backward = Self::repeated_fcode(
+            b,
+            f.vop_fcode_backward,
+            "vop_fcode_backward",
+            ctx.coded.vop_fcode_backward,
+        )?;
         Ok(Self {
             modulo_time_base,
             vop_time_increment,
             vop_coding_type,
             intra_dc_vlc_thr,
             vop_fcode_forward,
+            vop_fcode_backward,
         })
     }
 }
@@ -142,10 +197,10 @@ pub struct PacketHeader {
 }
 
 impl PacketHeader {
-    fn read(b: &mut impl BitCursor, ctx: PacketContext, next: u32) -> VideoResult<Self> {
+    fn read(b: &mut impl BitCursor, ctx: PacketContext<'_>, next: u32) -> VideoResult<Self> {
         let f = Self::F;
         start::literal(b, f.resync_marker, ctx.marker_bits(), 1, "resync_marker")?;
-        let width = (u32::BITS - (ctx.layer.count() - 1).leading_zeros()).max(1);
+        let width = ctx.address_bits();
         let macroblock_number = b.try_map_bits(f.macroblock_number, width, |v| {
             if v != u64::from(next) {
                 return Err(invalid("macroblock_number", v));
@@ -204,13 +259,31 @@ impl VideoPacket {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Collector {
+pub(super) struct Collector<'a> {
     pub(super) packets: Vec<VideoPacket>,
     current: Vec<Macroblock>,
+    future: Option<&'a FutureReference>,
 }
 
-impl Texture for Collector {
+impl<'a> Collector<'a> {
+    pub(super) fn new(future: Option<&'a FutureReference>) -> Self {
+        Self {
+            packets: Vec::new(),
+            current: Vec::new(),
+            future,
+        }
+    }
+}
+
+impl Texture for Collector<'_> {
+    fn co_located_not_coded(&self, index: u32) -> VideoResult<bool> {
+        self.future
+            .ok_or(VideoError::Missing {
+                syntax: "co_located_not_coded",
+            })?
+            .skipped(index)
+    }
+
     fn macroblock(&mut self, _: &CodedPlane, _: u32, _: u32, mb: Macroblock) -> VideoResult<()> {
         self.current.push(mb);
         Ok(())
@@ -232,8 +305,14 @@ struct Progress {
 }
 
 impl Progress {
-    fn skip_stuffing(&mut self, b: &mut impl MsbLookahead, ctx: PacketContext) -> VideoResult<()> {
-        let (bits, _) = ctx.stuffing();
+    fn skip_stuffing(
+        &mut self,
+        b: &mut impl MsbLookahead,
+        ctx: PacketContext<'_>,
+    ) -> VideoResult<()> {
+        let Some((bits, _)) = ctx.stuffing() else {
+            return Ok(());
+        };
         while b.has_bits(bits as usize) && b.peek_bits(bits)? == 1 {
             if self.stuffing == MAX_STUFFING {
                 return Err(VideoError::Limit {
@@ -260,8 +339,10 @@ impl Progress {
     // A single alignment zero and a zero byte also look like the first
     // nine bits of P stuffing. Only classify a partial word once we know
     // another macroblock must follow in this same packet.
-    fn check_prefix(b: &mut impl MsbLookahead, ctx: PacketContext) -> VideoResult<()> {
-        let (bits, min_prefix) = ctx.stuffing();
+    fn check_prefix(b: &mut impl MsbLookahead, ctx: PacketContext<'_>) -> VideoResult<()> {
+        let Some((bits, min_prefix)) = ctx.stuffing() else {
+            return Ok(());
+        };
         if !b.has_bits(bits as usize) {
             let width = b.available_bits_up_to(bits as usize) as u32;
             if width >= min_prefix && b.peek_bits(width)? == 0 {
@@ -271,13 +352,37 @@ impl Progress {
         Ok(())
     }
 
+    // An all-skipped B packet can expand a single alignment bit into an
+    // entire picture. If only a byte or less remains, no resync can fit.
+    // On a bad suffix, confirm there is no coded MB left before asking
+    // the normal alignment reader to diagnose it.
+    fn check_implicit_tail(
+        b: &mut impl MsbLookahead,
+        texture: &impl Texture,
+        following: std::ops::Range<u32>,
+    ) -> VideoResult<()> {
+        let bits = b.available_bits_up_to(u8::BITS as usize + 1) as u32;
+        if bits > u8::BITS {
+            return Ok(());
+        }
+        if bits != 0 && b.peek_bits(bits)? == alignment_word(bits) {
+            return Ok(());
+        }
+        for index in following {
+            if !texture.co_located_not_coded(index)? {
+                return Ok(());
+            }
+        }
+        align(b)
+    }
+
     fn read_packet(
         &mut self,
         b: &mut impl MsbLookahead,
-        ctx: PacketContext,
-        coded: &CodedPlane,
+        ctx: PacketContext<'_>,
         texture: &mut impl Texture,
     ) -> VideoResult<()> {
+        let coded = ctx.coded;
         let f = VideoPacket::F;
         let header = if self.next == 0 {
             None
@@ -299,9 +404,9 @@ impl Progress {
                     let mb = Macroblock::read(
                         b,
                         running,
-                        ctx.threshold,
+                        ctx.coded.intra_dc_vlc_thr,
                         ctx.layer.layout.interlaced,
-                        ctx.forward,
+                        ctx.mode(texture, index)?,
                     )?;
                     for block in mb.blocks().iter().flatten() {
                         self.coefficients += block.coefficients().len();
@@ -317,6 +422,9 @@ impl Progress {
                 .ctx(VideoError::Macroblock, |e| {
                     frame!("mpeg_video.macroblock", index).with_reason(e.diagnostic())
                 })?;
+            if index == packet_start && mb.kind() == super::MacroblockType::CoLocatedSkip {
+                Self::check_implicit_tail(b, texture, index + 1..ctx.layer.count())?;
+            }
             running = mb.quant();
             texture.macroblock(coded, packet_start, index, mb)?;
             self.next += 1;
@@ -325,7 +433,8 @@ impl Progress {
                 stuffing(b)?;
                 break;
             }
-            if ctx.layer.resync && next_packet(b, coded.macroblocks.len(), ctx.marker_bits())? {
+            if ctx.layer.resync && next_packet(b, coded.macroblocks.len(), ctx, texture, self.next)?
+            {
                 align(b)?;
                 break;
             }
@@ -335,9 +444,21 @@ impl Progress {
     }
 }
 
+// Zero followed by ones through the byte boundary (one to eight bits).
+fn alignment_word(width: u32) -> u64 {
+    (1u64 << (width - 1)) - 1
+}
+
 // Peek across the complete next_resync_marker() alignment. A zero
 // prefix alone can also be an ordinary MCBPC, or macroblock stuffing.
-fn next_packet(b: &impl MsbLookahead, bound: usize, marker_bits: u32) -> VideoResult<bool> {
+fn next_packet(
+    b: &impl MsbLookahead,
+    bound: usize,
+    ctx: PacketContext<'_>,
+    texture: &impl Texture,
+    next: u32,
+) -> VideoResult<bool> {
+    let marker_bits = ctx.marker_bits();
     if !b.has_bits(1) || b.peek_bits(1)? != 0 {
         return Ok(false);
     }
@@ -350,9 +471,28 @@ fn next_packet(b: &impl MsbLookahead, bound: usize, marker_bits: u32) -> VideoRe
     // At a byte-bounded EOF the marker may have only its first one or
     // two zero bytes. Let the header report the missing bits at their
     // actual position instead of interpreting alignment as texture.
-    let fill = (1u64 << (alignment - 1)) - 1;
+    let fill = alignment_word(alignment);
     let expected = (fill << marker) | u64::from(marker == marker_bits);
-    Ok(b.peek_bits(alignment + marker)? == expected)
+    let header = alignment + marker;
+    if b.peek_bits(header)? != expected {
+        return Ok(false);
+    }
+    // Several co-located skips can share this exact bit position. Defer
+    // the boundary only while the next address is implicitly skipped and
+    // the marker announces a later address. PacketHeader owns the read
+    // and rejects gaps, duplicates and truncated fields in either case.
+    let width = ctx.address_bits();
+    if ctx.coded.vop_fcode_backward.is_some()
+        && marker == marker_bits
+        && remaining >= header + width
+        && texture.co_located_not_coded(next)?
+    {
+        let announced = b.peek_bits(header + width)? & ((1 << width) - 1);
+        if (u64::from(next) + 1..u64::from(ctx.layer.count())).contains(&announced) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn read(
@@ -365,14 +505,13 @@ pub(super) fn read(
     let ctx = PacketContext {
         layer,
         prefix,
-        threshold: coded.intra_dc_vlc_thr,
-        forward: coded.vop_fcode_forward,
+        coded,
     };
     let mut progress = Progress::default();
     let mut packet = 0;
     while progress.next < layer.count() {
         b.scope_indexed(Picture::F.video_packet, packet, |b| {
-            progress.read_packet(b, ctx, coded, texture)
+            progress.read_packet(b, ctx, texture)
         })?;
         packet += 1;
     }

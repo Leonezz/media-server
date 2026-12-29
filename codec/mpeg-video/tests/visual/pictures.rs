@@ -9,8 +9,8 @@ use wire_codec::SyntaxValue;
 // FFmpeg, 16x16 at 25 Hz, -c:v mpeg4 -q:v 3 -threads 1.
 // Y quadrants 130, 126, 0, 255, Cb 128, Cr 64.
 pub(super) const FLAT: &[u8] = b"\0\0\x01\xb6\x10\x60\x71\xd2\x60\x5f\x40\xff\xe0\x5f\xbf";
-const DC: (u32, u64) = (16, 0x6dbf); // 011 x 4, 11 x 2
-const INTRA: (u32, u64) = (6, 0b10_0011); // INTRA, no AC prediction, zero CBPY
+pub(super) const DC: (u32, u64) = (16, 0x6dbf); // 011 x 4, 11 x 2
+pub(super) const INTRA: (u32, u64) = (6, 0b10_0011); // INTRA, no AC prediction, zero CBPY
 const FIRST: &str = "video_object_plane.coded.video_packet[0].macroblock[0]";
 const SECOND: &str = "video_object_plane.coded.video_packet[1].header";
 
@@ -20,7 +20,11 @@ pub(super) fn layout(rate: u16, width: u16, interlaced: bool, resync: bool) -> C
     Combined::try_from(layer(&packet, 0)).unwrap()
 }
 
-pub(super) fn picture(raw: &[u8], ctx: Combined) -> (Picture, SyntaxTree) {
+pub(super) fn picture<C: Copy>(raw: &[u8], ctx: C) -> (Picture, SyntaxTree)
+where
+    Picture: WireDecodeWith<C, Error = codec_mpeg_video::VideoError>
+        + WireInspectWith<C, Error = codec_mpeg_video::VideoError>,
+{
     let report = Picture::inspect_slice_with(raw, ctx);
     let parsed =
         Picture::decode_with_exact(raw, ctx).unwrap_or_else(|e| panic!("{e:?}: {}", report.tree));
@@ -30,7 +34,11 @@ pub(super) fn picture(raw: &[u8], ctx: Combined) -> (Picture, SyntaxTree) {
     (parsed, report.tree)
 }
 
-pub(super) fn failure(raw: &[u8], ctx: Combined) -> SyntaxTree {
+pub(super) fn failure<C: Copy>(raw: &[u8], ctx: C) -> SyntaxTree
+where
+    Picture: WireDecodeWith<C, Error = codec_mpeg_video::VideoError>
+        + WireInspectWith<C, Error = codec_mpeg_video::VideoError>,
+{
     let mut input = ByteReader::from_slice(raw);
     let error = Picture::decode_with(&mut input, ctx)
         .unwrap_err()
@@ -45,7 +53,7 @@ pub(super) fn failure(raw: &[u8], ctx: Combined) -> SyntaxTree {
     r.tree
 }
 
-fn prefix(threshold: u64, quant: u64) -> Vec<(u32, u64)> {
+pub(super) fn prefix(threshold: u64, quant: u64) -> Vec<(u32, u64)> {
     // I-VOP at tick 2 of 8, modulo_time_base = 0.
     vec![
         (2, 0),
@@ -273,7 +281,7 @@ fn no_packet_for_an_uncoded_vop_and_no_consumption_of_the_next_prefix() {
     let vol = check(VOL, Context::default()).0;
     let other = Combined::try_from(layer(&vol, 0)).unwrap();
     let err = Picture::decode_with_exact(B, other).unwrap_err();
-    assert_eq!(err.diagnostic().unwrap().code(), "mpeg_video.unsupported");
+    assert_eq!(err.diagnostic().unwrap().code(), "mpeg_video.missing");
     failure(B, other);
     // The P fixture contains the header and only a prefix of its texture.
     failure(P, other);

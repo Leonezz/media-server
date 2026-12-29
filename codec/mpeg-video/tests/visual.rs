@@ -1,3 +1,5 @@
+#[path = "visual/bidirectional.rs"]
+mod bidirectional;
 #[cfg(feature = "decode")]
 #[path = "visual/inter.rs"]
 mod inter;
