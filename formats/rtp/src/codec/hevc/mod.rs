@@ -36,8 +36,8 @@ use crate::{
             rtp_timestamp_from_pts_ns,
         },
         sequencer::{
-            RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer,
-            drain_ordered,
+            PacketOrigins, ParameterOrigin, ParameterOrigins, RtpBufferItem, RtpBufferVideoItem,
+            RtpBufferedSequencer, RtpTrivialSequencer, drain_ordered,
         },
     },
     payload_types::rtp_payload_type::HEVC_VIDEO,
@@ -220,17 +220,27 @@ fn validate_parameter_set(nalu: &HevcNalUnit) -> HevcCodecResult<()> {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+struct ParameterBatch {
+    units: Vec<HevcNalUnit>,
+    origins: ParameterOrigins,
+}
+
 /// Keep the latest complete layer-zero parameter batch for each kind.
 /// Other layers stay in the access unit. They cannot replace the base prefix.
 #[derive(Debug, Default, Clone)]
 struct ParameterSets {
-    prefix: Vec<HevcNalUnit>,
-    pending: Option<Vec<HevcNalUnit>>,
+    prefix: ParameterBatch,
+    pending: Option<ParameterBatch>,
     config: Option<Arc<(Vec<u8>, VideoConfig)>>,
 }
 
 impl ParameterSets {
-    fn update(&mut self, units: &mut Vec<HevcNalUnit>) -> CodecCommonResult<()> {
+    fn update(
+        &mut self,
+        units: &mut Vec<HevcNalUnit>,
+        inputs: Option<&ParameterOrigins>,
+    ) -> CodecCommonResult<()> {
         let Some(first) = units.iter().find(|n| {
             n.header.layer_id == HevcLayerId::BASE && n.header.nal_unit_type.is_parameter_set()
         }) else {
@@ -238,21 +248,25 @@ impl ParameterSets {
         };
         let first_kind = first.header.nal_unit_type;
         let previous = self.pending.as_ref().unwrap_or(&self.prefix);
-        let mut prefix = Vec::new();
+        let mut prefix = ParameterBatch::default();
         let mut collect = |kind| -> HevcCodecResult<Vec<Bytes>> {
             let matches = |n: &HevcNalUnit| {
                 n.header.layer_id == HevcLayerId::BASE && n.header.nal_unit_type == kind
             };
-            let source = if units.iter().any(matches) {
-                &*units
+            let (source, origins) = if units.iter().any(matches) {
+                (&*units, inputs)
             } else {
-                previous
+                (&previous.units, inputs.map(|_| &previous.origins))
             };
             source
                 .iter()
-                .filter(|n| matches(n))
-                .map(|n| {
-                    prefix.push(n.clone());
+                .enumerate()
+                .filter(|(_, n)| matches(n))
+                .map(|(index, n)| {
+                    if let Some(origins) = origins {
+                        prefix.origins.push(prefix.units.len(), origins.at(index));
+                    }
+                    prefix.units.push(n.clone());
                     n.encode_to_bytes()
                 })
                 .collect()
@@ -295,12 +309,29 @@ pub struct RtpHevcBufferItem {
     pub nal_units: Vec<HevcNalUnit>,
     pub is_irap: bool,
     config: Option<Arc<(Vec<u8>, VideoConfig)>>,
+    config_origins: ParameterOrigins,
+    inserted_prefix: usize,
 }
 
 impl RtpHevcBufferItem {
     /// Snapshot at this unit. A later update in the same drain cannot change it.
     pub fn inband_config(&self) -> Option<&(Vec<u8>, VideoConfig)> {
         self.config.as_deref()
+    }
+
+    pub fn config_origins(&self) -> &ParameterOrigins {
+        &self.config_origins
+    }
+
+    /// Skip only NALs already represented by an in-band decoder record.
+    /// Before that record is complete, an IRAP may carry a cached VPS or
+    /// SPS as an actual sample declaration, even when SDP supplied a record.
+    pub fn sample_origins(&self) -> (usize, ParameterOrigins) {
+        if self.inserted_prefix != 0 && self.config.is_none() {
+            (0, self.config_origins.clone())
+        } else {
+            (self.inserted_prefix, ParameterOrigins::default())
+        }
     }
 }
 
@@ -565,7 +596,7 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
         }
         let count = nalus.len();
         self.parameters
-            .update(&mut nalus)
+            .update(&mut nalus, None)
             .ctx(RtpError::HevcPacketizationFailed, |e| {
                 frame!("rtp.hevc_configuration", count).with_reason(e.diagnostic())
             })?;
@@ -584,7 +615,7 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
 
         let has_irap = HevcAccessUnitHeaders::from_nalus(&self.nal_units).is_random_access();
         let mut frame_nalus = if has_irap {
-            self.parameters.prefix.clone()
+            self.parameters.prefix.units.clone()
         } else {
             Vec::new()
         };
@@ -617,11 +648,19 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
 struct InProgressHevcAccessUnit {
     first_header: RtpHeader,
     nal_units: Vec<HevcNalUnit>,
-    fragment: Option<(HevcNaluHeader, BytesMut)>,
+    fragment: Option<(HevcNaluHeader, BytesMut, PacketOrigins)>,
+    parameter_epoch: Option<u64>,
+    parameter_nals: ParameterOrigins,
 }
 
 impl InProgressHevcAccessUnit {
-    fn push(&mut self, nalu: HevcNalUnit, sequence: u16) -> Result<(), RtpError> {
+    fn push(
+        &mut self,
+        nalu: HevcNalUnit,
+        sequence: u16,
+        packet_nal: usize,
+        origins: &PacketOrigins,
+    ) -> Result<(), RtpError> {
         check_nalu_count(self.nal_units.len() + 1)?;
         validate_parameter_set(&nalu).ctx(RtpError::HevcSequenceFailed, |error| {
             frame!(
@@ -632,11 +671,25 @@ impl InProgressHevcAccessUnit {
             )
             .with_reason(error.diagnostic())
         })?;
+        if let Some(epoch) = self.parameter_epoch
+            && nalu.header.layer_id == HevcLayerId::BASE
+            && nalu.header.nal_unit_type.is_parameter_set()
+        {
+            self.parameter_nals.push(
+                self.nal_units.len(),
+                ParameterOrigin::from_packets(epoch, packet_nal, origins),
+            );
+        }
         self.nal_units.push(nalu);
         Ok(())
     }
 
-    fn receive(&mut self, packet: HevcRtpPacket, sequence: u16) -> Result<(), RtpError> {
+    fn receive(
+        &mut self,
+        packet: HevcRtpPacket,
+        sequence: u16,
+        origins: &PacketOrigins,
+    ) -> Result<(), RtpError> {
         let mismatch = ReassemblyError::FragmentMismatch {
             codec: "hevc",
             sequence,
@@ -647,10 +700,10 @@ impl InProgressHevcAccessUnit {
             return Err(mismatch.into());
         }
         match packet {
-            HevcRtpPacket::SingleNalu(nalu) => self.push(nalu, sequence)?,
+            HevcRtpPacket::SingleNalu(nalu) => self.push(nalu, sequence, 0, origins)?,
             HevcRtpPacket::Aggregation(nalus) => {
-                for nalu in nalus {
-                    self.push(nalu, sequence)?;
+                for (index, nalu) in nalus.into_iter().enumerate() {
+                    self.push(nalu, sequence, index, origins)?;
                 }
             }
             HevcRtpPacket::Fragmentation {
@@ -664,18 +717,29 @@ impl InProgressHevcAccessUnit {
                     layer_id,
                     temporal_id_plus1,
                 };
-                if let Some((first, mut buf)) = self.fragment.take() {
+                if let Some((first, mut buf, mut parts)) = self.fragment.take() {
                     if first != header {
                         return Err(mismatch.into());
                     }
                     buf.extend_from_slice(&fragment);
+                    if parts.observed() {
+                        parts.append(origins);
+                    }
                     if fu_header.end {
-                        self.push(HevcNalUnit::new(first, buf.freeze()), sequence)?;
+                        self.push(HevcNalUnit::new(first, buf.freeze()), sequence, 0, &parts)?;
                     } else {
-                        self.fragment = Some((first, buf));
+                        self.fragment = Some((first, buf, parts));
                     }
                 } else {
-                    self.fragment = Some((header, BytesMut::from(fragment.as_ref())));
+                    let parts = if self.parameter_epoch.is_some()
+                        && header.layer_id == HevcLayerId::BASE
+                        && header.nal_unit_type.is_parameter_set()
+                    {
+                        origins.clone()
+                    } else {
+                        PacketOrigins::default()
+                    };
+                    self.fragment = Some((header, BytesMut::from(fragment.as_ref()), parts));
                 }
             }
             HevcRtpPacket::Paci(_) => {
@@ -694,6 +758,7 @@ pub struct RtpHevcSequencer {
     seq: RtpTrivialSequencer,
     current_au: Option<InProgressHevcAccessUnit>,
     parameters: ParameterSets,
+    parameter_epoch: Option<u64>,
     budget: crate::packet::sequencer::ReassemblyBudget,
     ready: Vec<RtpBufferItem>,
 }
@@ -702,6 +767,7 @@ impl RtpHevcSequencer {
     pub fn new(capacity: usize, initial_buffer_packets: usize) -> Self {
         Self {
             seq: RtpTrivialSequencer::new(capacity, initial_buffer_packets),
+            parameter_epoch: None,
             current_au: None,
             parameters: ParameterSets::default(),
             budget: Default::default(),
@@ -712,6 +778,7 @@ impl RtpHevcSequencer {
     pub fn new_realtime(capacity: usize) -> Self {
         Self {
             seq: RtpTrivialSequencer::new_realtime(capacity),
+            parameter_epoch: None,
             current_au: None,
             parameters: ParameterSets::default(),
             budget: Default::default(),
@@ -722,6 +789,7 @@ impl RtpHevcSequencer {
     pub fn new_passthru() -> Self {
         Self {
             seq: RtpTrivialSequencer::new_passthru(),
+            parameter_epoch: None,
             current_au: None,
             parameters: ParameterSets::default(),
             budget: Default::default(),
@@ -734,7 +802,10 @@ impl RtpHevcSequencer {
             return Ok(());
         };
         self.parameters
-            .update(&mut au.nal_units)
+            .update(
+                &mut au.nal_units,
+                au.parameter_epoch.map(|_| &au.parameter_nals),
+            )
             .ctx(RtpError::HevcSequenceFailed, |e| {
                 frame!(
                     "rtp.hevc_configuration",
@@ -749,7 +820,7 @@ impl RtpHevcSequencer {
         let is_irap = HevcAccessUnitHeaders::from_nalus(&au.nal_units).is_random_access();
         if is_irap {
             au.nal_units
-                .splice(..0, self.parameters.prefix.iter().cloned());
+                .splice(..0, self.parameters.prefix.units.iter().cloned());
         }
         self.ready
             .push(RtpBufferItem::Video(RtpBufferVideoItem::Hevc(
@@ -758,6 +829,12 @@ impl RtpHevcSequencer {
                     nal_units: au.nal_units,
                     is_irap,
                     config: self.parameters.config.clone(),
+                    config_origins: self.parameters.prefix.origins.clone(),
+                    inserted_prefix: if is_irap {
+                        self.parameters.prefix.units.len()
+                    } else {
+                        0
+                    },
                 },
             )));
         Ok(())
@@ -786,8 +863,10 @@ impl RtpHevcSequencer {
                 first_header: pkt.header.clone(),
                 nal_units: Vec::new(),
                 fragment: None,
+                parameter_epoch: self.parameter_epoch,
+                parameter_nals: ParameterOrigins::default(),
             });
-        au.receive(packet, sequence)?;
+        au.receive(packet, sequence, &pkt.header.origins)?;
         if pkt.header.marker {
             if au.fragment.is_some() {
                 return Err(ReassemblyError::UnfinishedFragment {
@@ -803,6 +882,10 @@ impl RtpHevcSequencer {
 }
 
 impl RtpBufferedSequencer for RtpHevcSequencer {
+    fn begin_parameter_epoch(&mut self, epoch: u64) {
+        self.parameter_epoch = Some(epoch);
+    }
+
     fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
         self.budget.account_non_media(ssrc, sequence);
     }

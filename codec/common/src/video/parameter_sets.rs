@@ -583,7 +583,12 @@ impl InbandAvcParameterSets {
         self.observe_with(base, nal_units, |_| {}, Ok)
     }
 
-    fn observe_with<T>(
+    /// Report candidate changes in application order, retaining the original
+    /// NAL ordinal across prefix and tail. A pending tail can publish a prefix
+    /// without a new change. Commit the observations only after this call and
+    /// the caller's enclosing transaction succeed, even when no record is
+    /// produced. A failed `finish_record` also rolls back both parameter groups.
+    pub fn observe_with<T>(
         &mut self,
         base: Option<&AvcDecoderConfigurationRecord>,
         nal_units: &[NalUnit],
