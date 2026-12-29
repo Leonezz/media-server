@@ -7,6 +7,7 @@ use std::{
     time::Instant,
 };
 
+use analyzer_core::{RtpUnitLinks, TapUnitBinding, TapUnitKind};
 use analyzer_inputs::{
     AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DeliveryEvidence,
     DeliverySource, DeliveryStep, DemuxedVideo, FrameId, FrameKind, FrameTime, HttpPartKind,
@@ -123,7 +124,7 @@ enum TsStage {
 
 #[derive(Default)]
 struct Lineage {
-    packets: HashMap<TapUnitId, PacketId>,
+    units: HashMap<TapUnitId, TapUnitBinding<PacketId>>,
     frames: HashMap<u64, PendingFrame>,
     // Only frames awaiting their source. Neither published media nor dropped
     // ABR probe samples need a second copy of an access unit.
@@ -135,6 +136,29 @@ struct Lineage {
     // frame with the same sequence when a retained config is replayed.
     accepted: Option<(u64, FrameId)>,
     flushing: Option<(u64, u64, FrameId)>,
+}
+
+impl Lineage {
+    fn binding(&self, unit: TapUnitId) -> TapUnitBinding<PacketId> {
+        self.units.get(&unit).copied().unwrap_or_default()
+    }
+
+    /// An earlier decision may reserve a receiver without a packet.
+    fn packet(&self, unit: &TapUnitId) -> Option<PacketId> {
+        self.units.get(unit).and_then(TapUnitBinding::observed)
+    }
+}
+
+/// Checked before appending bytes, committed only after the packet record.
+struct PreparedPacket {
+    unit: TapUnitId,
+    binding: TapUnitBinding<PacketId>,
+}
+
+impl PreparedPacket {
+    fn id(&self) -> PacketId {
+        self.binding.observed().expect("prepared physical unit")
+    }
 }
 
 /// Appending a batch never mutates the bytes seen by previously published sessions.
@@ -645,7 +669,7 @@ impl LiveSessionAccumulator {
             return;
         };
         let source = *source;
-        let Some(&init) = self.lineage.packets.get(&source.init) else {
+        let Some(init) = self.lineage.packet(&source.init) else {
             return;
         };
         if !self.lineage.mp4_media.contains_key(&seq) {
@@ -653,7 +677,7 @@ impl LiveSessionAccumulator {
         }
         let Some(packets) = units
             .iter()
-            .map(|p| self.lineage.packets.get(p).copied())
+            .map(|p| self.lineage.packet(p))
             .collect::<Option<Vec<_>>>()
         else {
             return;
@@ -716,14 +740,24 @@ impl LiveSessionAccumulator {
         }
     }
 
-    fn record_box(&mut self, id: TapUnitId, packet: PacketId, position: Option<TapBoxPosition>) {
+    fn record_box(
+        &mut self,
+        prepared: PreparedPacket,
+        box_type: [u8; 4],
+        range: Range<usize>,
+        ts_us: i64,
+        position: Option<TapBoxPosition>,
+    ) {
+        let packet = mp4::push_box(&mut self.draft, box_type, range, ts_us);
+        debug_assert_eq!(packet, prepared.id());
+        let id = prepared.unit;
         let source = self.wire_buf.snapshot("");
         let stream = position.map_or(TapUnitId(0), |p| p.stream);
         let packet_for = |unit| {
             if unit == id {
                 Some(packet)
             } else {
-                self.lineage.packets.get(&unit).copied()
+                self.lineage.packet(&unit)
             }
         };
         let position = position.map(|p| Mp4BoxPosition {
@@ -768,15 +802,25 @@ impl LiveSessionAccumulator {
             self.builder.mark_prefix_changed();
         }
         // Resolve callbacks only after publishing every sample in the box.
-        self.record_packet(id, packet);
+        self.record_packet(prepared);
     }
 
-    fn record_packet(&mut self, unit: TapUnitId, packet: PacketId) {
-        self.lineage.packets.insert(unit, packet);
-        if let Some(records) = self.lineage.waiting_rtp.remove(&unit)
-            && self.draft.packets[packet.0 as usize].inspect_target
-                == analyzer_inputs::targets::RTP_PACKET
-        {
+    fn prepare_packet(&mut self, unit: TapUnitId, kind: TapUnitKind) -> Option<PreparedPacket> {
+        let packet = PacketId(self.observation_id(self.draft.packets.len())?);
+        let binding = self
+            .lineage
+            .binding(unit)
+            .observe(kind, packet)
+            .inspect_err(|error| self.reject_observation(error, "tap.unit_conflict"))
+            .ok()?;
+        Some(PreparedPacket { unit, binding })
+    }
+
+    fn record_packet(&mut self, prepared: PreparedPacket) {
+        let packet = prepared.id();
+        let PreparedPacket { unit, binding } = prepared;
+        self.lineage.units.insert(unit, binding);
+        if let Some(records) = self.lineage.waiting_rtp.remove(&unit) {
             for id in records {
                 self.draft
                     .container_configs
@@ -861,13 +905,13 @@ impl LiveSessionAccumulator {
         // At EOF index_parameter_pes accounts for missing observations.
         // A missing parameter packet does not truncate the picture.
         for unit in ts_parameters::standalone_packets(&pending.source) {
-            if let Some(packet) = self.lineage.packets.get(unit) {
+            if let Some(packet) = self.lineage.packet(unit) {
                 links_published_prefix |= (packet.0 as usize) < self.published_packets;
             } else if stage == TsStage::Collecting {
                 return false;
             }
         }
-        let ids = units.iter().map(|u| self.lineage.packets.get(u).copied());
+        let ids = units.iter().map(|u| self.lineage.packet(u));
         let packets = if stage == TsStage::EndOfCapture
             && matches!(pending.source, Some(TapFrameSource::MpegTsVideo(_)))
             && self.ts_media.frames[&seq].is_sequence_header()
@@ -980,7 +1024,7 @@ impl LiveSessionAccumulator {
                 &mut self.draft,
                 track_id,
                 video.take(),
-                &self.lineage.packets,
+                &self.lineage,
                 &source,
             ))
         } else {
@@ -1115,7 +1159,7 @@ impl LiveSessionAccumulator {
         };
         let rtp_video = if let Some(TapFrameSource::RtpVideo(source)) = source {
             let record = rtp_parameters::resolve(source, units, |unit| {
-                self.lineage.packets.get(unit).copied().filter(|packet| {
+                self.lineage.packet(unit).filter(|packet| {
                     self.draft.packets[packet.0 as usize].inspect_target
                         == analyzer_inputs::targets::RTP_PACKET
                 })
@@ -1145,10 +1189,10 @@ impl LiveSessionAccumulator {
         let old_links =
             (frame.index < self.published_frames).then(|| std::mem::take(&mut frame.packet_ids));
         frame.packet_ids.clear();
-        let mut complete = rtp_parameters::change_packets(source)
-            .all(|unit| self.lineage.packets.contains_key(unit));
+        let mut complete =
+            rtp_parameters::change_packets(source).all(|unit| self.lineage.packet(unit).is_some());
         for unit in units {
-            let Some(&packet_id) = self.lineage.packets.get(unit) else {
+            let Some(packet_id) = self.lineage.packet(unit) else {
                 complete = false;
                 continue;
             };
@@ -1385,10 +1429,16 @@ impl LiveSessionAccumulator {
                     }
                     return;
                 }
+                let class = match (direction, &kind) {
+                    (TapDir::Rx, TapTransportKind::Rtp { .. }) => TapUnitKind::ReceivedRtp,
+                    _ => TapUnitKind::Other,
+                };
+                let Some(prepared) = self.prepare_packet(id, class) else {
+                    return;
+                };
                 if let TapTransportKind::IsobmffBox { box_type, position } = kind {
                     let range = self.wire_buf.append_shared(payload);
-                    let packet = mp4::push_box(&mut self.draft, box_type, range, ts_us);
-                    self.record_box(id, packet, position);
+                    self.record_box(prepared, box_type, range, ts_us, position);
                     return;
                 }
                 if let TapTransportKind::MpegTsPacket {
@@ -1402,7 +1452,7 @@ impl LiveSessionAccumulator {
                     self.ensure_mpegts();
                     let range = self.wire_buf.append_shared(payload);
                     self.push_ts_packet(
-                        id,
+                        prepared,
                         range,
                         ts_us,
                         pid,
@@ -1429,7 +1479,7 @@ impl LiveSessionAccumulator {
                 } else {
                     self.wire_buf.append(&payload)
                 };
-                let pkt_id = PacketId(self.draft.packets.len() as u32);
+                let pkt_id = prepared.id();
                 let (protocol, seq, inspect_target, summary) = match kind {
                     TapTransportKind::FlvTag {
                         tag_type,
@@ -1593,7 +1643,7 @@ impl LiveSessionAccumulator {
                     inspect_target,
                     summary,
                 });
-                self.record_packet(id, pkt_id);
+                self.record_packet(prepared);
             }
             TapEvent::Qos(TapQosEvent::FrameLineage {
                 frame_seq,
@@ -1615,7 +1665,7 @@ impl LiveSessionAccumulator {
                     .chain(ts_parameters::standalone_packets(&source))
                     .chain(rtp_parameters::change_packets(&source))
                 {
-                    if !self.lineage.packets.contains_key(&unit) {
+                    if self.lineage.packet(&unit).is_none() {
                         let waiting = self.lineage.waiting.entry(unit).or_default();
                         if waiting.last() != Some(&frame_seq) {
                             waiting.push(frame_seq);
@@ -1828,6 +1878,23 @@ impl LiveSessionAccumulator {
     }
 
     fn record_rtp(&mut self, timestamp_us: i64, source: TapRtpSource, decision: RtpDecision) {
+        // Check the input and window origin together. A bad second link or
+        // rejected event ID must not claim the first unit or leave a waiter.
+        let links = RtpUnitLinks::new(source.unit, source.generation).try_map(|unit| {
+            self.lineage
+                .binding(unit)
+                .claim(source.track_key, source.negotiation)
+                .map(|binding| (unit, binding))
+        });
+        let links = match links {
+            Ok(links) => links,
+            Err(error) => {
+                self.reject_observation(&error, "rtp.unit_conflict");
+                return;
+            }
+        };
+        let (_, input) = links.input();
+        let packet_id = input.observed();
         let (protocol, summary) = match decision {
             RtpDecision::SequenceGap {
                 expected_seq,
@@ -1854,16 +1921,7 @@ impl LiveSessionAccumulator {
                 ("RTP", format!("RTP reorder seq={seq} {outcome:?}"))
             }
         };
-        let packet_id = self
-            .lineage
-            .packets
-            .get(&source.unit)
-            .copied()
-            .filter(|packet| {
-                self.draft.packets[packet.0 as usize].inspect_target
-                    == analyzer_inputs::targets::RTP_PACKET
-            });
-        let id = self.rtp_transport(
+        let Some(id) = self.rtp_transport(
             timestamp_us,
             RtpObservation::Decision(RtpEvidence {
                 unit: source.unit.0,
@@ -1876,10 +1934,11 @@ impl LiveSessionAccumulator {
             }),
             protocol,
             summary,
-        );
-        if packet_id.is_none()
-            && let Some(id) = id
-        {
+        ) else {
+            return;
+        };
+        self.lineage.units.extend(links.links());
+        if packet_id.is_none() {
             self.lineage
                 .waiting_rtp
                 .entry(source.unit)
@@ -2372,13 +2431,15 @@ impl LiveSessionAccumulator {
                 // Terminal bytes of an incomplete box have no packet.
                 break;
             };
-            let packet = mp4::push_box(
-                &mut self.draft,
-                b.box_type,
-                start..self.wire_buf.len(),
-                b.timestamp_us,
-            );
-            self.record_box(b.id, packet, b.position);
+            if let Some(prepared) = self.prepare_packet(b.id, TapUnitKind::Other) {
+                self.record_box(
+                    prepared,
+                    b.box_type,
+                    start..self.wire_buf.len(),
+                    b.timestamp_us,
+                    b.position,
+                );
+            }
         }
         changed
     }
@@ -2484,7 +2545,7 @@ impl LiveSessionAccumulator {
     #[allow(clippy::too_many_arguments)]
     fn push_ts_packet(
         &mut self,
-        id: TapUnitId,
+        prepared: PreparedPacket,
         range: Range<usize>,
         ts_us: i64,
         pid: u16,
@@ -2500,7 +2561,7 @@ impl LiveSessionAccumulator {
             mpegts_formats::TS_204_PACKET_LEN => ("TS204", analyzer_inputs::targets::TS204_PACKET),
             _ => ("MPEG-TS", analyzer_inputs::targets::MPEGTS_PACKET),
         };
-        let pkt_id = PacketId(self.draft.packets.len() as u32);
+        let pkt_id = prepared.id();
         self.draft.packets.push(PacketRecord {
             id: pkt_id,
             index: self.draft.packets.len(),
@@ -2517,7 +2578,7 @@ impl LiveSessionAccumulator {
             ),
         });
         self.maybe_index_ts_psi(ts_us, pid, pusi, range);
-        self.record_packet(id, pkt_id);
+        self.record_packet(prepared);
     }
 
     fn maybe_index_ts_psi(&mut self, ts_us: i64, pid: u16, pusi: bool, range: Range<usize>) {
@@ -2661,13 +2722,16 @@ impl LiveSessionAccumulator {
             };
             match next {
                 Some(PendingMedia::Box(b)) => {
-                    let packet =
-                        mp4::push_box(&mut self.draft, b.box_type, b.range, b.timestamp_us);
-                    self.record_box(b.id, packet, b.position);
+                    if let Some(prepared) = self.prepare_packet(b.id, TapUnitKind::Other) {
+                        self.record_box(prepared, b.box_type, b.range, b.timestamp_us, b.position);
+                    }
                 }
                 Some(PendingMedia::TsPacket(p)) => {
+                    let Some(prepared) = self.prepare_packet(p.id, TapUnitKind::Other) else {
+                        continue;
+                    };
                     self.push_ts_packet(
-                        p.id,
+                        prepared,
                         p.range,
                         p.timestamp_us,
                         p.pid,
@@ -3469,7 +3533,7 @@ mod tests {
             c.record_rtp_transport(next, input),
             Err(RtpConflict::Transport(next))
         );
-        live.push_tap_event(now, receive(Some(other), 22));
+        live.push_tap_event(now, admission(22, 21, 0, other.0, 42));
         assert!(!live.lineage.waiting_rtp.contains_key(&TapUnitId(22)));
         assert_eq!(live.draft.transport.len(), 2);
         assert_eq!(live.observation_failures.total(), 1);
@@ -3489,6 +3553,174 @@ mod tests {
         );
         assert!(q.rtp_track_events(other, None).is_none());
         assert!(q.live_queue_events(9).unwrap().iter().eq(&[next]));
+        // Neither the input nor its generation was claimed by the failed event.
+        live.push_tap_event(now, admission(22, 21, 1, id.0, 42));
+        let next = live.snapshot().unwrap();
+        assert_eq!(next.transport.len(), 4);
+        assert_eq!(
+            next.queries()
+                .rtp_evidence(TransportId(3))
+                .unwrap()
+                .track_key,
+            1
+        );
+    }
+
+    fn admission(
+        unit: u64,
+        generation: u64,
+        track_key: u64,
+        negotiation: u64,
+        seq: u16,
+    ) -> TapEvent {
+        TapEvent::Qos(TapQosEvent::RtpAdmission {
+            source: TapRtpSource {
+                unit: TapUnitId(unit),
+                negotiation: Some(analyzer_core::RtpNegotiationId(negotiation)),
+                track_key,
+                media_ssrc: Some(77),
+                generation: Some(TapUnitId(generation)),
+            },
+            seq,
+            decision: analyzer_core::RtpAdmission::Accepted,
+        })
+    }
+
+    fn observed_rtp(unit: u64, direction: TapDir) -> TapEvent {
+        TapEvent::TransportUnit {
+            id: TapUnitId(unit),
+            direction,
+            kind: TapTransportKind::Rtp {
+                transport: client_utils::tap::RtpWireTransport::TcpInterleaved { channel: 0 },
+                ssrc: 77,
+                payload_type: 96,
+                seq: 42,
+                timestamp: 0,
+                marker: true,
+                is_rtx: false,
+            },
+            payload: Bytes::from_static(&[0x80, 0xe0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 77]),
+        }
+    }
+
+    #[test]
+    fn a_receive_event_cannot_bind_an_outbound_unit_or_reuse_its_packet_id() {
+        let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+        let now = Instant::now();
+        live.push_tap_event(now, observed_rtp(88, TapDir::Tx));
+        let before = live.snapshot().unwrap();
+        live.push_tap_event(now, admission(88, 88, 0, 1, 42));
+        live.push_tap_event(now, observed_rtp(88, TapDir::Rx));
+        live.push_tap_event(now, admission(89, 88, 0, 1, 43));
+        let rejected = live.snapshot().unwrap();
+        assert_eq!(live.observation_failures.total(), 3);
+        assert_eq!(rejected.packets.len(), 1);
+        assert_eq!(rejected.source.len(), before.source.len());
+        assert!(rejected.transport.is_empty());
+        // The bad generation did not claim input 89.
+        live.push_tap_event(now, observed_rtp(89, TapDir::Rx));
+        live.push_tap_event(now, admission(89, 89, 1, 2, 42));
+        let after = live.snapshot().unwrap();
+        assert_eq!(
+            after.queries().related_packet(TransportId(0)),
+            Some(PacketId(1))
+        );
+        assert!(rejected.transport.is_empty());
+    }
+
+    #[test]
+    fn late_input_claims_do_not_satisfy_media_or_receive_waiters_until_a_valid_packet_arrives() {
+        let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+        let now = Instant::now();
+        // Multiple RED blocks may use the same physical input.
+        live.push_tap_event(now, admission(88, 88, 0, 1, 41));
+        live.push_tap_event(now, admission(88, 88, 0, 1, 42));
+        live.push_tap_event(
+            now,
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq: 7,
+                units: [TapUnitId(88)].into_iter().collect(),
+                source: None,
+                missing_fragments: 0,
+                is_keyframe: true,
+            }),
+        );
+        live.push_media_frame(crate::tests::media(7));
+        let pending = live.snapshot().unwrap();
+        assert!(pending.frames[0].packet_ids.is_empty());
+        live.push_tap_event(now, observed_rtp(88, TapDir::Tx));
+        let rejected = live.snapshot().unwrap();
+        assert_eq!(live.observation_failures.total(), 1);
+        assert!(rejected.packets.is_empty());
+        assert!(rejected.frames[0].packet_ids.is_empty());
+        live.push_tap_event(now, observed_rtp(88, TapDir::Rx));
+        let after = live.snapshot().unwrap();
+        assert_eq!(after.frames[0].packet_ids, [PacketId(0)]);
+        assert!(pending.frames[0].packet_ids.is_empty());
+        for event in [TransportId(0), TransportId(1)] {
+            assert_eq!(pending.queries().related_packet(event), None);
+            assert_eq!(rejected.queries().related_packet(event), None);
+            assert_eq!(after.queries().related_packet(event), Some(PacketId(0)));
+        }
+    }
+
+    #[test]
+    fn a_late_window_origin_is_checked_but_never_resolves_the_input() {
+        let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+        let now = Instant::now();
+        live.push_tap_event(now, admission(89, 88, 0, 1, 43));
+        live.push_tap_event(
+            now,
+            TapEvent::TransportUnit {
+                id: TapUnitId(88),
+                direction: TapDir::Rx,
+                kind: TapTransportKind::Rtcp {
+                    transport: client_utils::tap::RtpWireTransport::TcpInterleaved { channel: 1 },
+                },
+                payload: Bytes::from_static(&[0x80, 201, 0, 1, 0, 0, 0, 77]),
+            },
+        );
+        assert_eq!(live.observation_failures.total(), 1);
+        assert!(live.draft.packets.is_empty());
+        live.push_tap_event(now, observed_rtp(88, TapDir::Rx));
+        let generation = live.snapshot().unwrap();
+        assert_eq!(generation.packets.len(), 1);
+        assert_eq!(generation.queries().related_packet(TransportId(0)), None);
+        live.push_tap_event(now, observed_rtp(89, TapDir::Rx));
+        let complete = live.snapshot().unwrap();
+        assert_eq!(
+            complete.queries().related_packet(TransportId(0)),
+            Some(PacketId(1))
+        );
+        assert_eq!(generation.queries().related_packet(TransportId(0)), None);
+    }
+
+    #[test]
+    fn an_input_and_its_window_origin_are_claimed_together_by_one_receiver() {
+        for (track, negotiation) in [(1, 1), (0, 2)] {
+            let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+            let now = Instant::now();
+            live.push_tap_event(now, observed_rtp(88, TapDir::Rx));
+            live.push_tap_event(now, admission(88, 88, 0, 1, 42));
+            let original = live.snapshot().unwrap();
+            live.push_tap_event(now, admission(88, 88, track, negotiation, 42));
+            live.push_tap_event(now, admission(89, 88, track, negotiation, 43));
+            assert_eq!(live.observation_failures.total(), 2);
+            // Unit 89 can still be claimed by the original receiver.
+            live.push_tap_event(now, admission(89, 88, 0, 1, 43));
+            live.push_tap_event(now, observed_rtp(89, TapDir::Rx));
+            let after = live.snapshot().unwrap();
+            assert_eq!(original.transport.len(), 1);
+            assert_eq!(after.transport.len(), 2);
+            assert_eq!(
+                after.queries().related_packet(TransportId(0)),
+                Some(PacketId(0))
+            );
+            assert_eq!(
+                after.queries().related_packet(TransportId(1)),
+                Some(PacketId(1))
+            );
+        }
     }
 
     #[test]
@@ -3569,9 +3801,11 @@ mod tests {
             let init = TapUnitId(1);
             // Inject an indexed packet directly to isolate bad sample spans from
             // the independent validation of playlist initialization boxes.
+            let prepared = acc.prepare_packet(init, TapUnitKind::Other).unwrap();
             let range = acc.wire_buf.append(b"\0\0\0\x08moov");
             let packet = mp4::push_box(&mut acc.draft, *b"moov", range, 0);
-            acc.record_packet(init, packet);
+            assert_eq!(packet, prepared.id());
+            acc.record_packet(prepared);
             for frame_seq in 1..=9 {
                 let config = AudioConfig::Opus(OpusConfig::default());
                 acc.push_media_frame(SequencedMediaFrame {

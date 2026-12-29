@@ -4,7 +4,7 @@ use std::{io::Cursor, num::NonZeroU64};
 use analyzer_core::tap_archive::*;
 use stream_types::{
     delivery::{LiveQueueDecision, QueueEffect, QueueFrameAction, QueueFrameRole, QueueTrigger},
-    rtp::{MediaKind, RtpAdmission, RtpMapSource, RtpPayload, RtpTrackConfig},
+    rtp::{MediaKind, RtpAdmission, RtpMapSource, RtpPayload, RtpRtx, RtpTrackConfig},
     tap_archive::{
         Direction, MAX_LINE_BYTES, MoqDelivery, MoqDirection, MoqObject, PacketSummary, RtpSource,
     },
@@ -40,14 +40,18 @@ fn parse(data: &[u8]) -> Result<TapArchive, TapArchiveError> {
 }
 
 fn unit(id: u64) -> TapSummary {
+    rtp(id, Direction::Rx, 96, 17)
+}
+
+fn rtp(id: u64, direction: Direction, payload_type: u8, seq: u16) -> TapSummary {
     TapSummary::TransportUnit {
         id,
-        direction: Direction::Rx,
+        direction,
         bytes: 12,
         packet: PacketSummary::Rtp {
             ssrc: 11,
-            payload_type: 96,
-            seq: 17,
+            payload_type,
+            seq,
             timestamp: 0,
             marker: false,
             is_rtx: false,
@@ -246,6 +250,42 @@ fn neither_replay_nor_receipts_create_lineage_and_late_lineage_is_not_lost() {
     );
 }
 
+#[test]
+fn conflicting_lineage_is_visible_on_each_candidate_even_without_delivery_events() {
+    let claim = |unit| TapSummary::FrameLineage {
+        frame_seq: 0,
+        units: 1,
+        unit_ids: Box::new([unit]),
+        unit_status: UnitStatus::Recorded,
+        missing_fragments: 0,
+        is_keyframe: false,
+    };
+    let archive = parse(&encode([
+        (1, claim(0)),
+        (2, claim(0)),
+        (1, unit(0)),
+        (1, unit(1)),
+        (1, claim(1)),
+        (2, unit(0)),
+    ]))
+    .unwrap();
+    let select = |session, focus| archive.select(TapSelection::Session(id(session), focus));
+    let frame = select(1, TapFocus::Frame(0));
+    assert_eq!(frame.len(), 2);
+    for view in frame.chain(select(1, TapFocus::Event(id(1)))) {
+        assert_eq!(view.frame_sources.len(), 1);
+        assert_eq!(view.frame_sources[0].origin, FrameOrigin::Ambiguous);
+        assert!(view.unit_statuses().any(|s| s == UnitStatus::Unknown));
+        assert!(!view.missing_event());
+    }
+    let unique = select(2, TapFocus::Frame(0)).next().unwrap();
+    assert!(unique.frame_sources.is_empty());
+    assert_eq!(
+        unique.unit_statuses().collect::<Vec<_>>(),
+        [UnitStatus::Recorded]
+    );
+}
+
 fn sdp(n: u64) -> TapSummary {
     TapSummary::Sdp {
         negotiation: Some(RtpNegotiationId(n)),
@@ -255,7 +295,11 @@ fn sdp(n: u64) -> TapSummary {
 }
 
 fn config(n: u64, track_key: u64, media_index: usize) -> TapSummary {
-    TapSummary::RtpTrackConfigured(RtpTrackConfig {
+    TapSummary::RtpTrackConfigured(track(n, track_key, media_index))
+}
+
+fn track(n: u64, track_key: u64, media_index: usize) -> RtpTrackConfig<MediaKind> {
+    RtpTrackConfig {
         negotiation: RtpNegotiationId(n),
         track_key,
         media_index,
@@ -270,21 +314,169 @@ fn config(n: u64, track_key: u64, media_index: usize) -> TapSummary {
         channels: None,
         initial_config: true,
         rtx: None,
-    })
+    }
 }
 
 fn decision(n: Option<u64>, track_key: u64, unit: u64) -> TapSummary {
+    admission(n, track_key, unit, Some(unit), 17)
+}
+
+fn admission(
+    n: Option<u64>,
+    track_key: u64,
+    unit: u64,
+    generation: Option<u64>,
+    seq: u16,
+) -> TapSummary {
     TapSummary::RtpAdmission {
         source: RtpSource {
             unit,
             negotiation: n.map(RtpNegotiationId),
             track_key,
             media_ssrc: Some(11),
-            generation: Some(unit),
+            generation,
         },
-        seq: 17,
+        seq,
         decision: RtpAdmission::Accepted,
     }
+}
+
+#[test]
+fn receive_decisions_require_inbound_rtp_for_both_input_and_window_origin() {
+    let tx = rtp(0, Direction::Tx, 96, 17);
+    let rtcp = TapSummary::TransportUnit {
+        id: 0,
+        direction: Direction::Rx,
+        bytes: 8,
+        packet: PacketSummary::Rtcp,
+    };
+    for invalid in [tx, rtcp, moq_object()] {
+        for input in [0, 1] {
+            let event = admission(Some(1), 0, input, Some(0), 17);
+            for [first, second] in [[event.clone(), invalid.clone()], [invalid.clone(), event]] {
+                assert!(matches!(
+                    parse(&encode([(1, first), (1, second)])),
+                    Err(TapArchiveError::RtpTransport { line: 2 })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_rtp_unit_cannot_belong_to_two_receivers_even_as_a_window_origin() {
+    for (n, track) in [(1, 1), (2, 0)] {
+        for input in [0, 1] {
+            let conflicting = admission(Some(n), track, input, Some(0), 17);
+            let data = encode([(1, unit(0)), (1, decision(Some(1), 0, 0)), (1, conflicting)]);
+            assert!(matches!(
+                parse(&data),
+                Err(TapArchiveError::RtpReceiver { line: 3 })
+            ));
+        }
+    }
+}
+
+#[test]
+fn an_opus_red_unit_can_admit_multiple_sequences_without_binding_an_unknown_negotiation() {
+    let mut audio = track(1, 0, 0);
+    audio.codec = MediaKind::Audio;
+    audio.clock_rate = 48_000;
+    audio.channels = Some(2);
+    let archive = parse(&encode([
+        (1, sdp(1)),
+        (1, TapSummary::RtpTrackConfigured(audio)),
+        (1, admission(None, 0, 0, None, 15)),
+        (1, admission(Some(1), 0, 0, Some(0), 16)),
+        (1, admission(Some(1), 0, 0, Some(0), 17)),
+        (1, rtp(0, Direction::Rx, 120, 17)),
+    ]))
+    .unwrap();
+    let mut unit = archive.select(TapSelection::Session(id(1), TapFocus::Unit(0)));
+    assert_eq!(unit.len(), 4);
+    assert!(unit.next().unwrap().unknown_configuration());
+    assert!(unit.all(|view| !view.unknown_configuration() && !view.missing_event()));
+}
+
+#[test]
+fn late_rtx_and_fec_inputs_do_not_require_outer_header_equality_or_invent_contributions() {
+    let mut video = track(1, 0, 0);
+    video.rtx = Some(RtpRtx {
+        payload: RtpPayload {
+            payload_type: 97,
+            format_index: 1,
+            rtpmap: RtpMapSource::Attribute(3),
+            fmtp_index: Some(4),
+        },
+        apt: video.primary.payload_type,
+        rtx_time_ms: None,
+    });
+    let source = RtpSource {
+        unit: 1,
+        negotiation: Some(RtpNegotiationId(1)),
+        track_key: 0,
+        media_ssrc: Some(11),
+        generation: Some(0),
+    };
+    let accepted = |unit, seq| admission(Some(1), 0, unit, Some(0), seq);
+    let rtx = TapSummary::TransportUnit {
+        id: 1,
+        direction: Direction::Rx,
+        bytes: 16,
+        packet: PacketSummary::Rtp {
+            ssrc: 77,
+            payload_type: 97,
+            seq: 44,
+            timestamp: 0,
+            marker: false,
+            is_rtx: true,
+        },
+    };
+    let rows = [
+        (1, sdp(1)),
+        (1, TapSummary::RtpTrackConfigured(video)),
+        (1, accepted(0, 17)),
+        (1, accepted(2, 19)),
+        (
+            1,
+            TapSummary::RtxRecovered {
+                source,
+                rtx_ssrc: 77,
+                rtx_seq: 44,
+                recovered_seq: 18,
+                repaired_gap: true,
+            },
+        ),
+        (1, accepted(1, 18)),
+        (2, decision(Some(2), 1, 0)),
+        (1, unit(0)),
+        (1, rtx),
+        (1, rtp(2, Direction::Rx, 96, 19)),
+        // A parity input can trigger a reconstruction with no single
+        // physical contributor. Only the producer can assert membership.
+        (1, rtp(3, Direction::Rx, 119, 20)),
+        (
+            1,
+            TapSummary::FrameLineage {
+                frame_seq: 9,
+                units: 0,
+                unit_ids: Box::new([]),
+                unit_status: UnitStatus::Unknown,
+                missing_fragments: 0,
+                is_keyframe: false,
+            },
+        ),
+    ];
+    let archive = parse(&encode(rows)).unwrap();
+    let select = |session, focus| archive.select(TapSelection::Session(id(session), focus));
+    let mut generation = select(1, TapFocus::Unit(0));
+    assert_eq!(generation.len(), 5);
+    assert!(generation.all(|row| !row.missing_event()));
+    assert_eq!(select(1, TapFocus::Unit(3)).len(), 1);
+    let frame = select(1, TapFocus::Frame(9)).next().unwrap();
+    assert_eq!(frame.unit_statuses().next(), Some(UnitStatus::Unknown));
+    let missing = select(2, TapFocus::Unit(0)).next().unwrap();
+    assert_eq!(missing.missing_unit_ids, [0]);
 }
 
 #[test]
@@ -469,9 +661,8 @@ fn duplicate_or_contradictory_negotiation_owners_are_rejected_and_indexes_charge
     ));
 }
 
-#[test]
-fn moq_objects_define_units_in_the_same_namespace_as_transport_events() {
-    let moq = TapSummary::MoqObject {
+fn moq_object() -> TapSummary {
+    TapSummary::MoqObject {
         moq: MoqObject {
             direction: MoqDirection::Rx,
             unit_id: 0,
@@ -486,7 +677,12 @@ fn moq_objects_define_units_in_the_same_namespace_as_transport_events() {
             property_bytes: 0,
             payload_bytes: 111,
         },
-    };
+    }
+}
+
+#[test]
+fn moq_objects_define_units_in_the_same_namespace_as_transport_events() {
+    let moq = moq_object();
     let data = encode([(1, moq.clone()), (1, lineage())]);
     let archive = parse(&data).unwrap();
     let rows: Vec<_> = archive

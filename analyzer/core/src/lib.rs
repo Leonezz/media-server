@@ -46,7 +46,9 @@ pub mod schema;
 mod snapshot;
 pub mod source;
 pub mod tap_archive;
+mod tap_unit;
 pub use snapshot::SnapshotVec;
+pub use tap_unit::{RtpUnitLinks, TapUnitBinding, TapUnitConflict, TapUnitKind};
 
 pub use detect::{
     Clocks, ConfigurationUpdate, FormatProfile, InputFormat, LiveProtocol, RecordBoundary,

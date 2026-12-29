@@ -15,7 +15,7 @@ pub use recording::{open_recording, open_recording_observed, recording_manifest_
 
 use analyzer_core::{
     AnalysisSession, CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureRejection,
-    InputFormat,
+    InputFormat, RtpUnitLinks,
 };
 pub use analyzer_core::{CaptureDelivery, CaptureLimits, CaptureUsage, LiveProtocol};
 use analyzer_inputs::{VideoInput, ingest::moq::MoqSignaling};
@@ -373,7 +373,8 @@ impl Input {
                 (0, 1 + decision.related_frames().count())
             }
             // Charge both negotiation and track lookups before admission.
-            // A decision also owns an input link, even before the packet arrives.
+            // A decision owns its input and any distinct window origin,
+            // including references that arrive before the physical packet.
             Self::Tap(_, TapEvent::Qos(TapQosEvent::RtpTrackConfigured(_))) => (0, 3),
             Self::Tap(
                 _,
@@ -383,7 +384,13 @@ impl Input {
                     | TapQosEvent::RtxRecovered { source, .. }
                     | TapQosEvent::RtxSkipped { source, .. },
                 ),
-            ) => (0, 2 + 2 * usize::from(source.negotiation.is_some())),
+            ) => {
+                let units = RtpUnitLinks::new(source.unit, source.generation);
+                (
+                    0,
+                    1 + units.links().count() + 2 * usize::from(source.negotiation.is_some()),
+                )
+            }
             // One runtime decision and its explicit input link, including
             // a link waiting for the datagram to arrive.
             Self::Tap(_, TapEvent::Qos(_)) => (0, 2),
@@ -1485,7 +1492,7 @@ mod tests {
 
         let limits = CaptureLimits {
             max_bytes: 0,
-            max_records: 5,
+            max_records: 6,
         };
         let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
         let mut tap = CaptureWriter(feed.clone());
@@ -1497,6 +1504,17 @@ mod tests {
             generation: Some(TapUnitId(4)),
         };
         let now = Instant::now();
+        for (generation, records) in [(None, 2), (Some(source.unit), 2), (source.generation, 3)] {
+            let event = TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source: TapRtpSource {
+                    generation,
+                    ..source
+                },
+                seq: 12,
+                decision: TapRtpAdmission::Accepted,
+            });
+            assert_eq!(Input::Tap(now, event).cost(), (0, records));
+        }
         for event in [
             TapQosEvent::Feedback {
                 kind: "NACK",
@@ -1526,14 +1544,14 @@ mod tests {
         let mut inbox = feed.inbox.lock().unwrap();
         let boundary = inbox.boundary(limits);
         assert_eq!(boundary.accepted_inputs, 2);
-        assert_eq!(boundary.usage.records, 4);
+        assert_eq!(boundary.usage.records, 6);
         assert_eq!(
             boundary.first_rejected,
             Some(CaptureRejection {
                 input: CaptureInput::Qos,
                 exceeded: CaptureLimit::Records,
                 bytes: 0,
-                records: Some(2),
+                records: Some(3),
             })
         );
         let mut acc = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);

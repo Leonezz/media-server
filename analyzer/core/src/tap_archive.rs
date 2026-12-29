@@ -20,9 +20,9 @@ pub use stream_types::rtp::RtpNegotiationId;
 pub use stream_types::tap_archive::{
     DeliveryStep, SessionRole, TAP_VERSION, TapRecord, TapSummary, UnitStatus,
 };
-use stream_types::tap_archive::{Direction, MAX_LINE_BYTES, RtpSource};
+use stream_types::tap_archive::{Direction, MAX_LINE_BYTES, PacketSummary, RtpSource};
 
-use crate::CaptureLimits;
+use crate::{CaptureLimits, RtpUnitLinks, TapUnitBinding, TapUnitConflict, TapUnitKind};
 
 #[derive(Debug, Clone, Copy)]
 pub struct TapLimits {
@@ -80,6 +80,10 @@ pub enum TapArchiveError {
     Role { line: usize },
     #[error("duplicate tap unit in the same session at line {line}")]
     DuplicateUnit { line: usize },
+    #[error("RTP receive evidence conflicts with the transport unit at line {line}")]
+    RtpTransport { line: usize },
+    #[error("conflicting receivers for the same RTP unit at line {line}")]
+    RtpReceiver { line: usize },
     #[error("conflicting tap submission in the same session at line {line}")]
     Submission { line: usize },
     #[error("duplicate RTP track configuration in the same negotiation at line {line}")]
@@ -149,8 +153,9 @@ pub enum DeliveryPeer {
     MissingOutcome,
 }
 
-/// The lineage observation for a delivery or queue input. Successful
-/// submission and flush never establish a frame's origin.
+/// The lineage observation for a frame. Multiple candidates are ambiguous
+/// even on a page containing just one of them. Submission and flush never
+/// establish a frame's origin.
 #[derive(Debug, Default, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FrameOrigin {
@@ -288,8 +293,45 @@ struct FrameIndex {
 
 #[derive(Default)]
 struct UnitIndex {
-    observed: bool,
+    binding: TapUnitBinding<()>,
     events: Vec<usize>,
+}
+
+impl UnitIndex {
+    fn insert(
+        &mut self,
+        summary: &TapSummary,
+        role: UnitRole,
+        pos: usize,
+    ) -> Result<(), TapArchiveError> {
+        let line = pos + 1;
+        let at_line = |conflict| match conflict {
+            TapUnitConflict::Duplicate => TapArchiveError::DuplicateUnit { line },
+            TapUnitConflict::Transport => TapArchiveError::RtpTransport { line },
+            TapUnitConflict::Receiver => TapArchiveError::RtpReceiver { line },
+        };
+        if role == UnitRole::Transport {
+            let kind = match summary {
+                TapSummary::TransportUnit {
+                    direction: Direction::Rx,
+                    packet: PacketSummary::Rtp { .. },
+                    ..
+                } => TapUnitKind::ReceivedRtp,
+                _ => TapUnitKind::Other,
+            };
+            self.binding = self.binding.observe(kind, ()).map_err(at_line)?;
+        } else if let Some(source) = rtp_source(summary) {
+            self.binding = self
+                .binding
+                .claim(source.track_key, source.negotiation)
+                .map_err(at_line)?;
+        }
+        // Each append sees the current row last, even for [1, 2, 1].
+        if self.events.last() != Some(&pos) {
+            self.events.push(pos);
+        }
+        Ok(())
+    }
 }
 
 struct Submission {
@@ -443,20 +485,12 @@ impl SessionIndex {
         self.timeline.push(pos);
         for (id, role) in unit_links(&row.summary) {
             charge()?;
-            let unit = self.units.entry(id).or_default();
-            if role == UnitRole::Transport && std::mem::replace(&mut unit.observed, true) {
-                return Err(TapArchiveError::DuplicateUnit { line });
-            }
-            // Each append sees the current row last, even for [1, 2, 1].
-            if unit.events.last() != Some(&pos) {
-                unit.events.push(pos);
-            }
+            self.units
+                .entry(id)
+                .or_default()
+                .insert(&row.summary, role, pos)?;
         }
-        let lineage = match &row.summary {
-            TapSummary::FrameLineage { frame_seq, .. } => Some(*frame_seq),
-            _ => None,
-        };
-        for seq in lineage.into_iter().chain(referenced_frames(&row.summary)) {
+        for seq in frame_links(&row.summary) {
             charge()?;
             self.frames.entry(seq).or_default().events.push(pos);
         }
@@ -532,7 +566,7 @@ impl SessionIndex {
                         unit_status: *unit_status,
                         missing_unit_refs: unit_ids
                             .iter()
-                            .filter(|id| !self.units[id].observed)
+                            .filter(|id| self.units[id].binding.observed().is_none())
                             .count(),
                     };
                 }
@@ -616,7 +650,7 @@ impl SessionIndex {
             if matches!(focus, TapFocus::Unit(selected) if id == selected) {
                 unit_role = Some(role);
             }
-            if !self.units[&id].observed {
+            if self.units[&id].binding.observed().is_none() {
                 missing_unit_ids.push(id);
             }
         }
@@ -642,10 +676,16 @@ impl SessionIndex {
             unit_role,
             rtp_binding: self.binding(&record.summary),
             delivery_peer,
-            frame_sources: referenced_frames(&record.summary)
+            frame_sources: frame_links(&record.summary)
                 .map(|frame_seq| FrameSource {
                     frame_seq,
                     origin: self.frames[&frame_seq].origin,
+                })
+                // A unique lineage already carries its own observation. An
+                // ambiguous one must expose the conflict on every candidate.
+                .filter(|source| match source.origin {
+                    FrameOrigin::Observed { event_seq, .. } => event_seq != record.event_seq,
+                    FrameOrigin::Unknown | FrameOrigin::Ambiguous => true,
                 })
                 .collect(),
             missing_unit_ids,
@@ -676,13 +716,14 @@ fn negotiation_key(summary: &TapSummary) -> Option<(RtpNegotiationId, Option<u64
     }
 }
 
-fn referenced_frames(summary: &TapSummary) -> impl Iterator<Item = u64> {
-    let (delivery, queue) = match summary {
-        TapSummary::FrameDelivery { frame_seq, .. } => (Some(*frame_seq), None),
+fn frame_links(summary: &TapSummary) -> impl Iterator<Item = u64> {
+    let (frame, queue) = match summary {
+        TapSummary::FrameDelivery { frame_seq, .. }
+        | TapSummary::FrameLineage { frame_seq, .. } => (Some(*frame_seq), None),
         TapSummary::LiveQueue(decision) => (None, Some(*decision)),
         _ => (None, None),
     };
-    delivery.into_iter().chain(
+    frame.into_iter().chain(
         queue
             .into_iter()
             .flat_map(|decision| decision.related_frames()),
@@ -692,25 +733,25 @@ fn referenced_frames(summary: &TapSummary) -> impl Iterator<Item = u64> {
 // Keep generation references distinct from actual RTP inputs and from
 // contributions asserted by the producer. Both directions use this projection.
 fn unit_links(summary: &TapSummary) -> impl Iterator<Item = (u64, UnitRole)> + '_ {
-    let (ids, role, generation): (&[u64], _, _) = match summary {
-        TapSummary::TransportUnit { id, .. } => (slice::from_ref(id), UnitRole::Transport, None),
-        TapSummary::MoqObject { moq } => (slice::from_ref(&moq.unit_id), UnitRole::Transport, None),
-        TapSummary::FrameLineage { unit_ids, .. } => (unit_ids, UnitRole::Contribution, None),
-        _ if let Some(source) = rtp_source(summary) => {
-            let role = if source.generation == Some(source.unit) {
-                UnitRole::InputAndGeneration
-            } else {
-                UnitRole::Input
-            };
-            (
-                slice::from_ref(&source.unit),
-                role,
-                source.generation.filter(|&id| id != source.unit),
-            )
-        }
-        _ => (&[], UnitRole::Transport, None),
+    let (ids, role): (&[u64], _) = match summary {
+        TapSummary::TransportUnit { id, .. } => (slice::from_ref(id), UnitRole::Transport),
+        TapSummary::MoqObject { moq } => (slice::from_ref(&moq.unit_id), UnitRole::Transport),
+        TapSummary::FrameLineage { unit_ids, .. } => (unit_ids, UnitRole::Contribution),
+        _ => (&[], UnitRole::Transport),
     };
-    ids.iter()
-        .map(move |&id| (id, role))
-        .chain(generation.map(|id| (id, UnitRole::Generation)))
+    let rtp = rtp_source(summary).into_iter().flat_map(|source| {
+        RtpUnitLinks::new(source.unit, source.generation)
+            .links()
+            .map(move |id| {
+                let role = if id != source.unit {
+                    UnitRole::Generation
+                } else if source.generation == Some(id) {
+                    UnitRole::InputAndGeneration
+                } else {
+                    UnitRole::Input
+                };
+                (id, role)
+            })
+    });
+    ids.iter().map(move |&id| (id, role)).chain(rtp)
 }
