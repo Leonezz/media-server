@@ -11,6 +11,7 @@ use codec_mpeg_video::{
     VideoError,
     visual::{
         Context,
+        access::Timeline,
         decode::{ComponentPlane::Luma, Direction, SampleDecoder},
     },
 };
@@ -235,4 +236,65 @@ fn replayed_b_header_establishes_the_same_field_period_as_a_decoded_b() {
             .collect::<Vec<_>>(),
         expected
     );
+}
+
+#[test]
+fn random_access_at_later_intra_uses_the_first_b_period_of_the_layer() {
+    // At 8 Hz the first pair has B at 1, the next has B at 6, two
+    // ticks after the new I. Both field directions depend on Tframe.
+    let vol = rectangular_vol(8, 32, 16, true, false);
+    let mut p = predictive::prefix(1, true);
+    p[3] = (3, 3);
+    p.extend([(4, 7), (1, 1), (2, 2), (5, 0b10011), (5, 0b10011), (1, 1)]);
+    let mut b = prefix(1, 1, true, 3);
+    b.push((1, 1));
+    let first = [
+        sample(&[FIELD_STEP]),
+        Bytes::from(syntax(0xb6, &p)),
+        Bytes::from(syntax(0xb6, &b)),
+    ];
+    let mut i = FIELD_STEP.to_vec();
+    i[4] |= 4 << 1;
+    p[3] = (3, 7);
+    b[3] = (3, 6);
+    let second = [
+        Bytes::from(i),
+        Bytes::from(syntax(0xb6, &p)),
+        Bytes::from(syntax(0xb6, &b)),
+    ];
+
+    let mut linear = SampleDecoder::from_config(vol.into()).unwrap();
+    let mut timeline = Timeline::from(linear.configuration().unwrap().clone());
+    for raw in &first {
+        let context = timeline.configuration().unwrap().context();
+        timeline.advance(&check(raw, context).0).unwrap();
+        linear.decode(raw.clone(), || false).unwrap();
+    }
+    let mut closed = SampleDecoder::from_timeline(timeline.clone()).unwrap();
+    let mut seek = SampleDecoder::from_timeline(timeline).unwrap();
+    assert!(matches!(
+        seek.decode(first[1].clone(), || false),
+        Err(VideoError::MissingReference {
+            direction: Direction::Forward
+        })
+    ));
+    for (index, raw) in second.iter().enumerate() {
+        let a = linear.decode(raw.clone(), || false).unwrap();
+        // Closed GOV without a new VOL retires references, keeps Tframe.
+        let block = if index == 0 {
+            sample(&[&group(0, 0, 0, true, false), raw])
+        } else {
+            raw.clone()
+        };
+        let c = closed.decode(block, || false).unwrap();
+        assert!(a.visible_rows(Luma).eq(c.visible_rows(Luma)));
+        let b = seek.decode(raw.clone(), || false).unwrap();
+        let mismatches = a
+            .visible_rows(Luma)
+            .flatten()
+            .zip(b.visible_rows(Luma).flatten())
+            .filter(|(x, y)| x != y)
+            .count();
+        assert_eq!(mismatches, 0, "{:?}", a.header().vop_coding_type);
+    }
 }

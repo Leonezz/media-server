@@ -3,7 +3,7 @@
 //! reads the future reference and never modifies either predictor.
 use super::{
     compensation::Prediction,
-    history::{Between, Colocated, Times, Update},
+    history::{Between, Colocated, Update},
     motion::{LumaPrecision, Motion, Vector},
 };
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
     raster::{Image, Parity, Rounding},
     visual::{
         CodedPlane,
+        clock::Times,
         picture::{BMotion, Directions, Macroblock, MacroblockType, MotionVector},
     },
 };

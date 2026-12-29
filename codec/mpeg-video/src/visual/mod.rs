@@ -3,6 +3,7 @@
 //! input context is a value and never commits a partial layer on error.
 pub mod access;
 pub mod block;
+mod clock;
 pub mod codes;
 #[cfg(feature = "decode")]
 pub mod decode;

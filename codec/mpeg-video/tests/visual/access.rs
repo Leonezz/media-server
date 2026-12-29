@@ -1,7 +1,7 @@
 use super::*;
 use codec_mpeg_video::{
     VideoError,
-    visual::access::{AccessUnit, Configuration},
+    visual::access::{AccessUnit, Configuration, Timeline},
 };
 
 fn configuration(raw: &[u8]) -> Configuration {
@@ -339,4 +339,42 @@ fn an_inherited_context_cannot_hide_out_of_order_configuration_headers() {
             })
         ));
     }
+}
+
+#[test]
+fn a_failed_sample_cannot_update_or_clear_the_indexed_clock() {
+    let mut state = Timeline::default();
+    let first = check(&[VOL, I].concat(), Context::default()).0;
+    let plan = state.advance(&first).unwrap();
+    assert!(plan.starts_layer());
+    let ctx = plan.configuration().context();
+    assert_eq!(state.configuration(), Some(plan.configuration()));
+    let future = check(P, ctx).0;
+    assert!(!state.advance(&future).unwrap().starts_layer());
+    let old = state.clone();
+    let mut late = B.to_vec();
+    late[4] = 0x93; // same tick as the P
+    let headers = check(&[&late, END].concat(), ctx).0;
+    assert!(matches!(
+        state.advance(&headers),
+        Err(VideoError::Invalid {
+            field: "b_vop_time",
+            value: 3
+        })
+    ));
+    assert_eq!(state, old);
+    let uncoded = syntax(0xb6, &[(2, 2), (1, 0), (1, 1), (4, 1), (1, 1), (1, 0)]);
+    let headers = check(&[&uncoded, END].concat(), ctx).0;
+    assert!(matches!(
+        state.advance(&headers),
+        Err(VideoError::Unsupported {
+            field: "vop_coded",
+            value: 0
+        })
+    ));
+    assert_eq!(state, old);
+    state.advance(&check(B, ctx).0).unwrap();
+    assert_ne!(state, old);
+    state.advance(&check(&[I, END].concat(), ctx).0).unwrap();
+    assert_eq!(state, Timeline::default());
 }

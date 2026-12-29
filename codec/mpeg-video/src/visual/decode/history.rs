@@ -1,6 +1,5 @@
-//! ISO/IEC 14496-2 §§7.6–7.7. The latest reference and the B-VOPs
-//! leading up to it share the same whole-second origin. A GOV can move
-//! that origin across a second or midnight without invalidating pictures.
+//! Pixel ownership and co-located vectors for the active VOL. Only a
+//! complete picture may replace either reference or commit its clock.
 use super::{
     Direction,
     motion::{Motion, Vector},
@@ -9,7 +8,11 @@ use crate::{
     VideoError, VideoResult,
     error::invalid,
     raster::{Image, Parity},
-    visual::{Group, Plane, Resolution, access::AccessUnit, plane::Prefix},
+    visual::{
+        Plane, Resolution,
+        clock::{Clock, Origin, Times},
+        plane::Prefix,
+    },
 };
 use std::{num::NonZeroU64, sync::Arc};
 
@@ -36,98 +39,37 @@ impl Vectors {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct Origin {
-    group: Option<Group>,
-    starts_layer: bool,
-}
-
-impl From<&AccessUnit<'_>> for Origin {
-    fn from(unit: &AccessUnit<'_>) -> Self {
-        Self {
-            group: unit.group().copied(),
-            starts_layer: unit.starts_layer(),
-        }
-    }
-}
-
-struct Anchor {
-    image: Arc<Image>,
-    ticks: u64,
-}
-
 struct Window {
-    past: Option<Anchor>,
-    latest: Anchor,
-    base: u64,
+    past: Option<Arc<Image>>,
+    latest: Arc<Image>,
     vectors: Vectors,
 }
 
 pub(super) struct History {
-    rate: Resolution,
+    pub(super) clock: Clock,
     window: Option<Window>,
-    // Tframe is established by the first successful B-VOP after a VOL.
-    period: Option<NonZeroU64>,
 }
 
 pub(super) enum Update {
-    Reference {
-        base: u64,
-        ticks: u64,
-        vectors: Vectors,
-        period: Option<NonZeroU64>,
-    },
+    Reference { clock: Clock, vectors: Vectors },
     Between(NonZeroU64),
 }
 
 impl History {
     pub(super) fn new(rate: Resolution) -> Self {
         Self {
-            rate,
+            clock: Clock::new(rate),
             window: None,
-            period: None,
         }
-    }
-
-    fn base(&self, group: Option<Group>) -> VideoResult<u64> {
-        const DAY: u64 = 24 * 60 * 60;
-        let rate = u64::from(self.rate.ticks_per_second());
-        let latest = self.window.as_ref().map_or(0, |w| w.latest.ticks);
-        let whole = latest / rate;
-        let Some(group) = group else {
-            return Ok(whole * rate);
-        };
-        let seconds = (u64::from(group.time_code_hours) * 60 + u64::from(group.time_code_minutes))
-            * 60
-            + u64::from(group.time_code_seconds);
-        let advance = (seconds + DAY - whole % DAY) % DAY;
-        (whole * rate)
-            .checked_add(advance * rate)
-            .ok_or_else(|| invalid("time_code", seconds))
-    }
-
-    fn timestamp(&self, base: u64, seconds: u16, increment: u16) -> VideoResult<u64> {
-        let rate = u64::from(self.rate.ticks_per_second());
-        let within = u64::from(seconds) * rate + u64::from(increment);
-        base.checked_add(within)
-            .ok_or_else(|| invalid("modulo_time_base", seconds))
     }
 
     pub(super) fn forward(&self) -> VideoResult<&Image> {
         self.window
             .as_ref()
-            .map(|w| w.latest.image.as_ref())
+            .map(|w| w.latest.as_ref())
             .ok_or(VideoError::MissingReference {
                 direction: Direction::Forward,
             })
-    }
-
-    fn period(&self, origin: Origin) -> Option<NonZeroU64> {
-        if origin.starts_layer {
-            None
-        } else {
-            self.period
-        }
     }
 
     pub(super) fn reference(
@@ -136,30 +78,10 @@ impl History {
         origin: Origin,
         vectors: Vectors,
     ) -> VideoResult<Update> {
-        let base = self.base(origin.group)?;
-        let ticks = self.timestamp(base, header.modulo_time_base, header.vop_time_increment)?;
         Ok(Update::Reference {
-            base,
-            ticks,
+            clock: self.clock.reference(header, origin)?,
             vectors,
-            period: self.period(origin),
         })
-    }
-
-    // A seek starting at an open group's I picture may skip leading
-    // B-VOPs without the previous group's last anchor.
-    pub(super) fn advance_b(&mut self, plane: &Plane, origin: Origin) -> VideoResult<()> {
-        self.period = if self.window.as_ref().and_then(|w| w.past.as_ref()).is_some() {
-            let prefix = Prefix {
-                coding: plane.vop_coding_type,
-                seconds: plane.modulo_time_base,
-                increment: plane.vop_time_increment,
-            };
-            Some(self.between(prefix, origin)?.time.period)
-        } else {
-            self.period(origin)
-        };
-        Ok(())
     }
 
     pub(super) fn between(&self, prefix: Prefix, origin: Origin) -> VideoResult<Between<'_>> {
@@ -169,16 +91,15 @@ impl History {
         let past = window.past.as_ref().ok_or(VideoError::MissingReference {
             direction: Direction::Forward,
         })?;
-        let current = self.timestamp(window.base, prefix.seconds, prefix.increment)?;
-        let time = Times::new(
-            past.ticks,
-            current,
-            window.latest.ticks,
-            self.period(origin),
-        )?;
+        let time = self
+            .clock
+            .between(prefix, origin)?
+            .ok_or(VideoError::Missing {
+                syntax: "B-VOP reference times",
+            })?;
         Ok(Between {
-            past: &past.image,
-            future: &window.latest.image,
+            past,
+            future: &window.latest,
             vectors: &window.vectors,
             time,
         })
@@ -187,24 +108,15 @@ impl History {
     // Only after decode_with_exact accepts the entire bounded sample.
     pub(super) fn commit(&mut self, update: Update, image: &Arc<Image>) {
         match update {
-            Update::Reference {
-                base,
-                ticks,
-                vectors,
-                period,
-            } => {
-                self.period = period;
+            Update::Reference { clock, vectors } => {
+                self.clock = clock;
                 self.window = Some(Window {
                     past: self.window.take().map(|w| w.latest),
-                    latest: Anchor {
-                        image: Arc::clone(image),
-                        ticks,
-                    },
-                    base,
+                    latest: Arc::clone(image),
                     vectors,
                 });
             }
-            Update::Between(period) => self.period = Some(period),
+            Update::Between(period) => self.clock.commit_b(period),
         }
     }
 }
@@ -254,32 +166,7 @@ impl Distances {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Times {
-    past: u64,
-    current: u64,
-    future: u64,
-    period: NonZeroU64,
-}
-
 impl Times {
-    fn new(past: u64, current: u64, future: u64, period: Option<NonZeroU64>) -> VideoResult<Self> {
-        if current >= future {
-            return Err(invalid("b_vop_time", current));
-        }
-        let distance = current
-            .checked_sub(past)
-            .and_then(NonZeroU64::new)
-            .ok_or_else(|| invalid("b_vop_time", current))?;
-        let period = period.unwrap_or(distance);
-        Ok(Self {
-            past,
-            current,
-            future,
-            period,
-        })
-    }
-
     pub(super) fn frame(self) -> Distances {
         Distances {
             trb: (self.current - self.past) as i64,

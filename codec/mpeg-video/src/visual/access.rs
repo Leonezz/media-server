@@ -4,6 +4,7 @@
 use super::{
     CodingType, Context, Group, Header, Headers, Layer, Plane, ProfileLevel, Section, StartCode,
     Unit, VideoSignal, VisualObject,
+    clock::{Clock, Origin},
     codes::{LayerId, ObjectId, ObjectType},
     picture::Combined,
 };
@@ -71,6 +72,47 @@ impl Configuration {
             object_version: Context::version_of(self.0.object.visual.as_ref()),
             layout: self.0.layer.layout(),
         }
+    }
+}
+
+/// Bitstream timing and configuration at a sample boundary. Cloning
+/// captures the input for a later seek. Contains no pixels, vectors,
+/// source bytes or container timestamps.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Timeline(pub(super) Option<(Configuration, Clock)>);
+
+impl From<Configuration> for Timeline {
+    fn from(config: Configuration) -> Self {
+        let clock = Clock::new(config.combined().resolution());
+        Self(Some((config, clock)))
+    }
+}
+
+impl Timeline {
+    pub fn configuration(&self) -> Option<&Configuration> {
+        self.0.as_ref().map(|(config, _)| config)
+    }
+
+    /// Observe one coded sample in decode order. Changes timing only on
+    /// success. An index cannot establish texture validity or the presence
+    /// of decoded reference images.
+    pub fn advance<'a>(&mut self, headers: &'a Headers) -> VideoResult<AccessUnit<'a>> {
+        let unit = AccessUnit::for_replay(headers, self.configuration())?;
+        let previous = self.0.as_ref().map(|(_, clock)| *clock);
+        let mut clock = previous
+            .filter(|_| !unit.resets_references())
+            .unwrap_or_else(|| Clock::restart(&unit, previous));
+        let origin = Origin::from(&unit);
+        let plane = unit.plane();
+        match plane.vop_coding_type {
+            CodingType::Intra | CodingType::Predictive => clock = clock.reference(plane, origin)?,
+            CodingType::Bidirectional => clock.advance_b(plane, origin)?,
+            CodingType::Sprite => {
+                return Err(unsupported("vop_coding_type", u8::from(CodingType::Sprite)));
+            }
+        }
+        self.0 = unit.next_configuration().cloned().map(|c| (c, clock));
+        Ok(unit)
     }
 }
 
@@ -145,6 +187,17 @@ impl<'a> AccessUnit<'a> {
             reset,
             ended,
         })
+    }
+
+    pub(super) fn for_replay(
+        headers: &'a Headers,
+        current: Option<&Configuration>,
+    ) -> VideoResult<Self> {
+        let unit = Self::plan(headers, current)?;
+        if unit.plane().coded.is_none() {
+            return Err(unsupported("vop_coded", 0u8));
+        }
+        Ok(unit)
     }
 
     pub fn configuration(&self) -> &Configuration {

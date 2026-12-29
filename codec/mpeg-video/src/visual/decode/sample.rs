@@ -1,13 +1,13 @@
 //! One externally bounded sample at a time. Bind the entire prefix and
 //! suffix before reconstruction. A failed sample cannot activate a VOL,
 //! discard the previous group, or end the sequence.
-use super::{DecodedFrame, Decoder, history::Origin};
+use super::{DecodedFrame, Decoder};
 use crate::{
     VideoError, VideoResult,
-    error::unsupported,
     visual::{
         CodingType, Context, Headers,
-        access::{AccessUnit, Configuration},
+        access::{AccessUnit, Configuration, Timeline},
+        clock::{Clock, Origin},
     },
 };
 use bytes::Bytes;
@@ -20,8 +20,9 @@ struct Active {
 }
 
 impl Active {
-    fn new(configuration: Configuration) -> VideoResult<Self> {
-        let decoder = Decoder::try_from(configuration.layer())?;
+    fn new(configuration: Configuration, clock: Clock) -> VideoResult<Self> {
+        let mut decoder = Decoder::try_from(configuration.layer())?;
+        decoder.history.clock = clock;
         Ok(Self {
             configuration,
             decoder,
@@ -43,10 +44,19 @@ impl SampleDecoder {
         Self::from_configuration(Configuration::from_headers(&headers)?)
     }
 
+    /// Initialize at the beginning of a layer, before any timing history.
     pub fn from_configuration(configuration: Configuration) -> VideoResult<Self> {
-        Ok(Self {
-            active: Some(Active::new(configuration)?),
-        })
+        Self::from_timeline(configuration.into())
+    }
+
+    /// Resume from an indexed boundary. Reference times are available for
+    /// field prediction, but reference pictures still require replay from I.
+    pub fn from_timeline(timeline: Timeline) -> VideoResult<Self> {
+        let active = timeline
+            .0
+            .map(|(config, clock)| Active::new(config, clock))
+            .transpose()?;
+        Ok(Self { active })
     }
 
     /// The context for the next sample. Sequence end deactivates it.
@@ -81,7 +91,10 @@ impl SampleDecoder {
             if cancelled() {
                 return Err(VideoError::Cancelled);
             }
-            decoder.history.advance_b(unit.plane(), Origin::from(unit))
+            decoder
+                .history
+                .clock
+                .advance_b(unit.plane(), Origin::from(unit))
         })
     }
 
@@ -99,15 +112,16 @@ impl SampleDecoder {
             .map(Configuration::context)
             .unwrap_or_default();
         let headers = Headers::decode_with_exact(raw.clone(), context)?;
-        let unit = AccessUnit::plan(&headers, self.configuration())?;
-        if unit.plane().coded.is_none() {
-            return Err(unsupported("vop_coded", 0u8));
-        }
-
-        let mut replacement = unit
-            .resets_references()
-            .then(|| Active::new(unit.configuration().clone()))
-            .transpose()?;
+        let unit = AccessUnit::for_replay(&headers, self.configuration())?;
+        let mut replacement = if unit.resets_references() {
+            let previous = self.active.as_ref().map(|a| a.decoder.history.clock);
+            Some(Active::new(
+                unit.configuration().clone(),
+                Clock::restart(&unit, previous),
+            )?)
+        } else {
+            None
+        };
         let active = replacement
             .as_mut()
             .or(self.active.as_mut())
