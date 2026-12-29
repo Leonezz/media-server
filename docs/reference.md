@@ -234,6 +234,7 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
 | 检查本机 YAMS Server 跨协议分发 | `./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp` | 先用示例配置启动 Server。自动发现端口、推流、拉流和清理，核对 `passed` 为 2 且 `failed` 为 0。任意用例失败，命令以非零状态退出 |
 | 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
+| 追查客户端交付过程 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 5s --tap-out trace.jsonl` | 用新的文件名保存脱敏事件。拉流结束后[按会话反查帧与传输单元](#反查客户端交付事件) |
 
 推流可选 RTMP、RTSP、WHIP、CMAF、MoQ、SRT、RIST 和 GB/T 28181 设备模拟。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HTTP-TS、UDP-TS、RTP-TS、HLS、DASH、MoQ、SRT、RIST 和 ONVIF。WebSocket 可承载 FLV 或 fMP4 拉流。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`udp://`、`rtp://`、`srt://`、`rist://`、`sip://`、`onvif://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
 
@@ -650,6 +651,36 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - 结果按请求顺序出现在 `data.rows`，每项携带 `id`、`command`、`status`、`exit_code` 和 `result` 或 `error`。可用 `--format ndjson` 逐条读取。计划先校验所有参数，运行时单项失败仍继续，进程返回第一个非零退出码。
 - 请求通过点号指定子命令，长选项用下划线表示，例如 `decode_limit`。支持 `info`、`capabilities`、`doctor`、`query.*`、`inspect`、只读的 `video.*`、`audio.*` 和 `extract.plan`。禁止切换输入、建立连接、嵌套计划和写文件。每个计划最多 1 MiB、64 个唯一请求 ID，结果数据按 16 MiB 预算计量。
 - 常驻模式 `./yams-probe run train-passage.mp4 --stdio` 按行接收上面 `queries` 中的单个对象。每行最多 1 MiB，单项结果预算 16 MiB。每次立即回复一行 JSON。无效输入或不可用功能仅影响本行。标准输入正常结束时进程退出 0，逐项查看 `exit_code`。
+
+#### 反查客户端交付事件
+
+将 `STREAM_URL` 设为可播放的 HTTP-FLV 地址。先让客户端完成一次拉流，再用探针读取事件。需要检查编码字节时，可在拉流命令中另加 `-o capture.flv` 保存媒体。
+
+```bash
+./yam_client pull "$STREAM_URL" --protocol httpflv --duration 5s --tap-out trace.jsonl
+./yams-probe tap trace.jsonl --limit 10 --format json
+./yams-probe tap trace.jsonl --session 1 --frame-seq 0 --format json
+./yams-probe tap trace.jsonl --session 1 --unit 0 --format json
+./yams-probe tap trace.jsonl --session 1 --event 1 --format json
+```
+
+从第一份探针报告的 `data.rows` 读取实际编号，替换示例中的数字。每次反查都要指定 `--session`，另选下表中的一项。单独指定会话可列出它的时间线。`pipe` 的网络输入和各推流输出分别拥有独立的 `session_id`。即使帧号和时间戳相同，也不能跨会话关联。
+
+上面的 HTTP-FLV 示例可从 `FrameLineage.unit_ids` 找到对应的 FLV Tag。不同协议提供的事件不同。要检查本地提交、刷新和直播队列，可使用带相应采集点的 RTSP 拉流。
+
+| 查询 | 如何核对 |
+| --- | --- |
+| `--frame-seq N` | 查看客户端帧号对应的 `FrameLineage`、`FrameDelivery` 和 `LiveQueue`。从 `unit_ids` 选取要反查的传输单元。帧号和单元号都可能为 0。重放沿用帧号，用 `submission` 区分各次提交，`delivery_peer` 指向配对的提交或刷新结果 |
+| `--unit N` | 查看原始传输事件及引用它的行。`unit_role` 区分帧的实际来源、接收决策的输入和重排窗口的起始单元。仅有接收决策不能证明某一帧使用了这个包 |
+| `--event N` | 按全文件从 1 开始的 `event_seq` 定位一行，并核对所属会话。编号表示入队顺序。顺序相邻不代表因果关系 |
+
+**如何看缺口。** `unit_status` 为 `recorded` 表示已保留采集点提供的来源列表，`partial` 表示已知有缺口，`unknown` 表示来源未知。`budget_exceeded` 只保留前 4,096 项，`units` 仍为原始数量。用 `missing_unit_ids` 检查引用的单元是否缺少对应事件。即使提交和刷新都成功，缺少来源事件时 `frame_sources` 中对应项的 `status` 仍为 `unknown`。缺少回执也不能据此认定丢包。
+
+**脚本与分页。** `--format json` 返回 `yams.tap.v1` 报告，`--format ndjson` 逐行返回结果并以 `end` 汇总。每页默认 100 行，`--limit` 可设为 1 到 10,000。保持筛选条件和 `source.sha256` 所标识的文件不变，将 `data.next_cursor` 传给下一次的 `--cursor`。覆盖情况只针对当前页。查询无匹配或本页有证据缺口时，报告标为 `partial`，加 `--require-complete` 会在输出报告后以 5 退出。
+
+**采集和读取限制。** `--tap-out` 适用于 `push`、`pull` 和 `pipe`，仅记录已接入的协议事件。纯本地管线可能生成空文件。归档省略凭据、原始报文头、SDP 原文和媒体载荷，仍含时间、长度和协议标识。请使用独立的新路径，成功写出会替换目标文件。写入队列溢出或写盘失败会使管线报错，不能依赖失败时生成的文件。
+
+探针只读带 `tap_version: 1` 的非空 JSONL，每条记录须以换行结束。导入上限为 64 MiB、200,000 条记录、4,096 个会话、1,000,000 项关联和每行 96 KiB。版本不符、序号中断、会话角色改变、同一会话重复定义传输单元、末行未提交或超出上限时，整份导入失败，不输出部分结果。`--limit` 只限制返回行数。请用 `--duration` 控制采集时长。
 
 #### 跟踪直播与分析最终快照
 

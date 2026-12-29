@@ -78,6 +78,8 @@ Set `STREAM_URL` to an HTTP-FLV video stream. Require the first media frame with
 
 For HTTP and HTTPS, specify the protocol explicitly. Other playback choices include `httpfmp4`, `hls`, `dash`, `whep` and `moq-wt`.
 
+To trace a frame back to its transport units, add `--tap-out trace.jsonl` to the pull command. Use a new filename. Once the run finishes, read the [redacted client events](docs/reference.md#反查客户端交付事件) with `./yams-probe tap trace.jsonl --session 1 --frame-seq 0 --format json`. The archive contains no media payload.
+
 </details>
 
 #### Publish and record a real stream
