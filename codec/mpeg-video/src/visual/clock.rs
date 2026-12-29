@@ -12,6 +12,7 @@ use std::num::NonZeroU64;
 pub(super) struct Origin {
     group: Option<Group>,
     starts_layer: bool,
+    reset_references: bool,
 }
 
 impl From<&AccessUnit<'_>> for Origin {
@@ -19,6 +20,7 @@ impl From<&AccessUnit<'_>> for Origin {
         Self {
             group: unit.group().copied(),
             starts_layer: unit.starts_layer(),
+            reset_references: unit.resets_references(),
         }
     }
 }
@@ -46,14 +48,9 @@ impl Clock {
         }
     }
 
-    // A closed or broken group drops images but does not itself start
-    // a new VOL. Retain the frame period until a VOL is transmitted.
-    pub(super) fn restart(unit: &AccessUnit<'_>, previous: Option<Self>) -> Self {
-        let mut clock = Self::new(unit.configuration().combined().resolution());
-        if !unit.starts_layer() {
-            clock.period = previous.and_then(|c| c.period);
-        }
-        clock
+    #[cfg(feature = "decode")]
+    pub(super) fn has_past(self) -> bool {
+        self.anchors.is_some_and(|a| a.past.is_some())
     }
 
     fn base(&self, group: Option<Group>) -> VideoResult<u64> {
@@ -67,6 +64,8 @@ impl Clock {
         let seconds = (u64::from(group.time_code_hours) * 60 + u64::from(group.time_code_minutes))
             * 60
             + u64::from(group.time_code_seconds);
+        // Group time codes carry no day count. Interpret a smaller
+        // second of day as a rollover on this continuous timeline.
         let advance = (seconds + DAY - whole % DAY) % DAY;
         (whole * rate)
             .checked_add(advance * rate)
@@ -91,7 +90,10 @@ impl Clock {
     pub(super) fn reference(self, header: &Plane, origin: Origin) -> VideoResult<Self> {
         let base = self.base(origin.group)?;
         let latest = self.timestamp(base, header.modulo_time_base, header.vop_time_increment)?;
-        let past = self.anchors.map(|a| a.latest);
+        let past = self
+            .anchors
+            .filter(|_| !origin.reset_references)
+            .map(|a| a.latest);
         Ok(Self {
             anchors: Some(Anchors { past, base, latest }),
             period: self.period(origin),
@@ -161,5 +163,65 @@ impl Times {
             future,
             period,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::visual::{CodingType, Context, Header, Headers};
+    use wire_codec::WireDecodeWith;
+
+    #[test]
+    fn leading_b_distances_use_both_sides_of_midnight() {
+        let header = b"\0\0\x01\x20\x08\xd4\x8d\x08\x00\x45\x01\x04\x02\x14\x38\x3f\0\0\x01\xb6\x11\x81\xc6\xc1\x3e\xdf\xc6\xdb\x7e";
+        let headers = Headers::decode_with_exact(&header[..], Context::default()).unwrap();
+        let Header::Plane(plane) = &headers.units()[1].header else {
+            panic!()
+        };
+        let mut intra = plane.available().unwrap().clone();
+        let rate = headers.context().resolution().unwrap();
+        assert_eq!(rate.ticks_per_second(), 8);
+        let gov = |h, m, s| Origin {
+            group: Some(Group {
+                time_code_hours: h,
+                time_code_minutes: m,
+                time_code_seconds: s,
+                closed_gov: false,
+                broken_link: false,
+            }),
+            ..Origin::default()
+        };
+        intra.vop_time_increment = 6;
+        let prior = Clock::new(rate).reference(&intra, gov(23, 59, 59)).unwrap();
+        intra.vop_time_increment = 1;
+        let next = prior.reference(&intra, gov(0, 0, 0)).unwrap();
+        let before = |clock: Clock, seconds, increment| {
+            clock
+                .between(
+                    Prefix {
+                        coding: CodingType::Bidirectional,
+                        seconds,
+                        increment,
+                    },
+                    Origin::default(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let zero = before(next, 0, 0);
+        assert_eq!(
+            (zero.past, zero.current, zero.future),
+            (691198, 691200, 691201)
+        );
+        // Same future instant, but the GOV starts one second earlier.
+        intra.modulo_time_base = 1;
+        let next = prior.reference(&intra, gov(23, 59, 59)).unwrap();
+        let last = before(next, 0, 7);
+        assert_eq!(
+            (last.past, last.current, last.future),
+            (691198, 691199, 691201)
+        );
+        assert!(before(next, 1, 0) == zero);
     }
 }
