@@ -517,25 +517,33 @@ impl<'a> AuTiming<'a> {
                     }
                     let reads = usize::from(pt.is_some()) + pending.len();
                     if reads > 0 {
-                        cvs.timing.visit(id, subpics, content, reads, |current| {
-                            bindings.consider(
-                                current.map(|c| c.picture),
-                                current.and_then(|c| c.decoding_unit),
-                            );
-                            if let Some(layout) = current {
-                                if let Some((source, value)) = pt {
-                                    self.pt.check(nal, source, value, layout.picture, limits)?;
+                        cvs.timing
+                            .visit(id, subpics, content, reads, |part, current| {
+                                bindings.consider(
+                                    current.map(|c| c.picture),
+                                    current.and_then(|c| c.decoding_unit),
+                                );
+                                if let Some(layout) = current {
+                                    let count = if let Some((source, value)) = pt {
+                                        self.pt.check(nal, source, value, layout.picture, limits)?
+                                    } else {
+                                        None
+                                    };
+                                    self.dui.check(
+                                        du::Scope {
+                                            ols: id,
+                                            part,
+                                            layout,
+                                            max_dus: limits.max_dus,
+                                        },
+                                        count,
+                                        &pending,
+                                        bytes.as_deref().expect("timing payload"),
+                                        nal.header().temporal_id(),
+                                    )?;
                                 }
-                                if let Some(dui) = layout.decoding_unit
-                                    && let Some(raw) = bytes.as_deref()
-                                {
-                                    for du in &pending {
-                                        self.dui.check(du, raw, dui, nal.header().temporal_id())?;
-                                    }
-                                }
-                            }
-                            Ok(())
-                        })?;
+                                Ok(())
+                            })?;
                     }
                 }
             }

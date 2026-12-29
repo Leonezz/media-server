@@ -57,6 +57,7 @@ pub(super) struct PhysicalPu {
     pub max_tid: u8,
     pub not_discardable: bool,
     pub ctbs: u64,
+    pub vcl_count: u16,
     pub start: usize,
     sps_updates: SpsUpdates,
     pub layer: VvcLayerId,
@@ -683,6 +684,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                         max_tid: video.max_tid,
                         not_discardable: false,
                         ctbs: picture.ctbs,
+                        vcl_count: 0,
                         sps_updates: self.sets.sps_updates,
                         start: if self.pictures.is_some() {
                             self.candidate
@@ -766,19 +768,23 @@ impl<T> VvcAccessUnitSplitter<T> {
                                 .is_some_and(|s| s.pictures[0].temporal_id == header.temporal_id())
                     })
                     .ok_or_else(|| VvcCodecError::picture("missing PH in physical picture unit"))?;
+                // Only proven, non-discarded VCL NALs reach this branch.
+                // One AU is bounded by MAX_ANNEX_B_UNITS.
+                let pu = self
+                    .pictures
+                    .as_mut()
+                    .expect("active picture")
+                    .pictures
+                    .last_mut()
+                    .expect("current PU");
+                pu.vcl_count += 1;
                 if header.temporal_id() == 0
                     && !picture.non_reference
                     && !matches!(kind, RadlNut | RaslNut)
                 {
                     // §§3.115, 3.118 and D.3.2. Even in a mixed picture,
                     // one non-leading VCL proves this is not RADL or RASL.
-                    self.pictures
-                        .as_mut()
-                        .expect("active picture")
-                        .pictures
-                        .last_mut()
-                        .expect("current PU")
-                        .not_discardable = true;
+                    pu.not_discardable = true;
                     self.order[usize::from(picture.layer.get())].previous_tid0 = Some(picture.poc);
                 }
                 self.candidate = None;

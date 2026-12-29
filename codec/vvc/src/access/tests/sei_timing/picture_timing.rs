@@ -46,14 +46,26 @@ fn a_new_period_replaces_or_invalidates_the_old_layout_for_its_target() {
     for (bp, pt, reject) in [
         (idr[2].clone(), short(), true),
         (du_in_pt.clone(), p[0].clone(), true),
-        (du_in_pt, prefix(0, vec![1, 4, 0, 0, 0x20, 0x10]), false),
+        (
+            du_in_pt.clone(),
+            prefix(0, vec![1, 4, 0, 0, 0x20, 0x10]),
+            false,
+        ),
         (prefix(0, vec![0, 1, 0x58]), short(), false),
     ] {
         let mut readers = Readers::default();
         readers.picture(idr, None);
         let mut second = p.to_vec();
         second[0] = pt;
+        let single_du = bp == du_in_pt && !reject;
         second.insert(0, bp);
+        if single_du {
+            // This PT declares one DU. A remaining index 1 contradicts it.
+            readers.picture(&second, Some(5));
+            readers.picture(idr, None);
+            second[2] = prefix(0, vec![130, 3, 0xc0, 0, 0x20]);
+            second.remove(5);
+        }
         readers.picture(&second, reject.then_some(1));
     }
 }
@@ -74,6 +86,10 @@ fn physical_pt_uses_applicable_ols_before_the_unselected_pu_is_removed() {
 fn pt_checks_du_and_nal_counts_against_the_actual_two_ctu_pictures() {
     let mut units = first(DU, 10);
     units[2] = edited(&units[2], |b| b[5] |= 8);
+    // With DU CPB carried in PT, only the optional 16-bit output
+    // delay follows each index. The second DUI now depends on PT count.
+    units[4] = prefix(0, vec![130, 3, 0xc0, 0, 0x20]);
+    units[7] = prefix(0, vec![130, 1, 0x48]);
     for (count, nalus, reject) in [(1, 0, false), (2, 1, false), (2, 2, true), (3, 0, true)] {
         let mut b = MsbBitWriter::new();
         b.write_bits(18, 0).unwrap();
@@ -91,7 +107,19 @@ fn pt_checks_du_and_nal_counts_against_the_actual_two_ctu_pictures() {
         }
         let body = b.into_vec();
         units[3] = prefix(0, [&[1, body.len() as u8][..], &body].concat());
-        Readers::default().picture(&units, reject.then_some(3));
+        let mut picture = units.clone();
+        if count == 1 {
+            Readers::default().picture(&picture, Some(7));
+            picture.remove(7);
+        }
+        Readers::default().picture(&picture, reject.then_some(3));
+        if count == 2 && !reject {
+            // Four CTUs are sufficient, but one VCL cannot form two
+            // DUs (§3.49). The declared count already fails in the PT.
+            let mut single = first(include_bytes!("../../../../tests/vtm-mts-wpp.vvc"), 4);
+            single.splice(2..2, picture[2..4].iter().cloned());
+            Readers::default().picture(&single, Some(3));
+        }
     }
 }
 

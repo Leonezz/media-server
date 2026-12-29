@@ -13,7 +13,7 @@ use std::{
 };
 use wire_codec::WireCodecError;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Layout {
     pub(super) picture: VvcPictureTimingLayout,
     pub(super) decoding_unit: Option<VvcDecodingUnitLayout>,
@@ -101,23 +101,26 @@ impl History {
         parts: &[u16],
         content: &mut Content,
         messages: usize,
-        mut check: impl FnMut(Option<Layout>) -> VvcCodecResult<()>,
+        mut check: impl FnMut(Option<u16>, Option<Layout>) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<()> {
         let Some(sel) = self.0.as_ref().and_then(|state| state.targets.get(&id)) else {
             // Annex C.1 permits the timing inputs to be provided externally.
-            return check(None);
+            return check(None, None);
         };
         if parts.is_empty() {
             // The direct targets were already charged. Also bound the
             // Cartesian product with active local BP overrides.
             content.charge(sel.parts.len().saturating_mul(messages))?;
-            check(sel.whole)?;
-            for &layout in sel.parts.values() {
-                check(layout)?;
+            check(None, sel.whole)?;
+            for (&part, &layout) in &sel.parts {
+                check(Some(part), layout)?;
             }
         } else {
             for part in parts {
-                check(sel.parts.get(part).copied().unwrap_or(sel.whole))?;
+                check(
+                    Some(*part),
+                    sel.parts.get(part).copied().unwrap_or(sel.whole),
+                )?;
             }
         }
         Ok(())
@@ -135,6 +138,7 @@ fn capacity() -> VvcCodecError {
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub(super) ctbs: u64,
+    pub(super) max_dus: u64,
     pub(super) field_seq: bool,
     pub(super) zero_dpb: bool,
     pub(super) all_rasl: bool,
@@ -143,6 +147,7 @@ pub(super) struct Limits {
 #[derive(Clone, Copy)]
 struct Facts {
     required_ctbs: u64,
+    count: Option<u32>,
     output_delay: bool,
     multiple_periods: bool,
     alternatives: bool,
@@ -159,6 +164,7 @@ impl From<&VvcPictureTiming> for Facts {
         }
         Self {
             required_ctbs,
+            count: pt.du_cpb.as_ref().map(|du| du.units.len().max(1) as u32),
             output_delay: pt.pt_dpb_output_delay != 0,
             multiple_periods: pt.pt_display_elemental_periods_minus1 != 0,
             alternatives: !pt.alternatives.is_empty(),
@@ -171,6 +177,14 @@ impl Facts {
         if self.required_ctbs > limits.ctbs {
             return Err(VvcCodecError::picture(
                 "PT decoding unit or NAL count exceeds PicSizeInCtbsY",
+            ));
+        }
+        if self
+            .count
+            .is_some_and(|count| u64::from(count) > limits.max_dus)
+        {
+            return Err(VvcCodecError::picture(
+                "PT has more decoding units than VCL NALs",
             ));
         }
         if self.alternatives && limits.all_rasl {
@@ -206,7 +220,7 @@ impl Decoder {
         value: usize,
         layout: VvcPictureTimingLayout,
         limits: Limits,
-    ) -> VvcCodecResult<()> {
+    ) -> VvcCodecResult<Option<u32>> {
         use std::collections::hash_map::Entry;
         let tid = nal.header().temporal_id();
         let facts = match self.parsed.entry((value, tid, layout)) {
@@ -227,6 +241,7 @@ impl Decoder {
                 *v.insert(Facts::from(&pt))
             }
         };
-        facts.check(limits)
+        facts.check(limits)?;
+        Ok(facts.count)
     }
 }

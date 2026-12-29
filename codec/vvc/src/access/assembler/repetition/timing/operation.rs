@@ -241,7 +241,7 @@ impl<'a> BpPictures<'a> {
 }
 
 impl TimingOls {
-    /// D.4.2 and C.1. Project pictures before testing the AU-wide
+    /// D.4.2, D.5.2 and C.1. Project pictures before testing the AU-wide
     /// conditions. An extracted stream may lack other source PUs.
     pub(super) fn pt_limits(
         &self,
@@ -257,6 +257,7 @@ impl TimingOls {
         }
         let mut limits = Limits {
             ctbs,
+            max_dus: ctbs,
             zero_dpb: ols.is_some_and(|o| o.zero_dpb),
             field_seq: false,
             all_rasl: false,
@@ -277,6 +278,7 @@ impl TimingOls {
         match &pictures.source {
             Source::Single(pic) => {
                 let sps = pic.config.sequence();
+                limits.max_dus = limits.ctbs.min(pic.slices.len() as u64);
                 limits.field_seq = sps.sps_field_seq_flag;
                 limits.zero_dpb = sps
                     .dpb_parameters
@@ -284,6 +286,16 @@ impl TimingOls {
                     .is_some_and(|d| d.dpb_max_dec_pic_buffering_minus1 == 0);
             }
             Source::Physical(pus) => {
+                // §3.49 requires a VCL NAL per DU. Count this OLS's
+                // present pictures, allowing any mixed PU whose slices
+                // could survive C.6 even if its first slice would not.
+                let possible = kept | (projected.mixed & layers);
+                let vcl = pus
+                    .iter()
+                    .filter(|pu| bit(pu.layer) & possible != 0)
+                    .map(|pu| u64::from(pu.vcl_count))
+                    .sum();
+                limits.max_dus = limits.max_dus.min(vcl);
                 limits.ctbs = 0;
                 limits.field_seq = true;
                 for pu in pus.iter().filter(|p| bit(p.layer) & kept != 0) {

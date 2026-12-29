@@ -2,13 +2,13 @@
 //! the number of VCL NALs that could occur between them for this target.
 //! C.1 permits additional DUI messages supplied through other means.
 
-use super::Ols;
+use super::{super::Target, Ols, picture};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluHeader, VvcNaluType,
     annexb::MAX_ANNEX_B_UNITS,
 };
 use codec_h26x::{VvcDecodingUnitLayout, VvcDecodingUnitPrefix};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, hash_map::Entry};
 
 const LAYERS: usize = VvcLayerId::MAX_ASSIGNED as usize + 1;
 const _: () = assert!(MAX_ANNEX_B_UNITS <= u16::MAX as usize);
@@ -22,26 +22,140 @@ pub(super) struct Pending {
     pub(super) prefix: VvcDecodingUnitPrefix,
 }
 
+#[derive(Clone, Copy)]
+struct Facts {
+    output: Option<u32>,
+    nonzero: bool,
+}
+
+/// These are facts about the actual operation point, not its D.2.2
+/// equivalence class. A local BP overrides the whole-OLS default only
+/// for its own subpictures. Distinct grammars never supply one another's
+/// inferred delay or DU count.
+pub(super) struct Scope {
+    pub(super) ols: u16,
+    pub(super) part: Option<u16>,
+    pub(super) layout: picture::Layout,
+    pub(super) max_dus: u64,
+}
+
+#[derive(Default)]
+struct Evidence {
+    output: Option<Target<u32>>,
+    whole_count: Option<u32>,
+    parts: HashMap<u16, u32>,
+    minimum: Option<u32>,
+}
+
+impl Evidence {
+    fn record(&mut self, part: Option<u16>, count: u32) {
+        // D.2.2 has already required identical PT payloads on overlap.
+        if let Some(id) = part {
+            self.parts.insert(id, count);
+        } else {
+            self.whole_count = Some(count);
+        }
+        self.minimum = Some(self.minimum.map_or(count, |old| old.min(count)));
+    }
+
+    fn limit(&self, part: Option<u16>) -> Option<u32> {
+        match part {
+            Some(id) => self.parts.get(&id).copied().or(self.whole_count),
+            None => self.minimum,
+        }
+    }
+
+    fn output(&mut self, part: Option<u16>, delay: u32) -> VvcCodecResult<()> {
+        let seen = self
+            .output
+            .get_or_insert_with(|| Target::Parts(HashMap::new()));
+        if !seen.accepts(part.as_slice(), delay) {
+            return Err(VvcCodecError::picture(
+                "different DUI output delays for one operation point",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Decoder {
     // Content::intern compares all original payload bytes. An exact
     // duplicate in this AU never needs a second reading of the same layout.
-    parsed: HashSet<(usize, u8, VvcDecodingUnitLayout)>,
+    parsed: HashMap<(usize, u8, VvcDecodingUnitLayout), Facts>,
+    evidence: HashMap<(u16, picture::Layout), Evidence>,
 }
 
 impl Decoder {
     pub(super) fn check(
         &mut self,
-        du: &Pending,
+        scope: Scope,
+        count: Option<u32>,
+        pending: &[Pending],
         rbsp: &[u8],
-        layout: VvcDecodingUnitLayout,
         tid: u8,
     ) -> VvcCodecResult<()> {
-        if self.parsed.insert((du.value, tid, layout)) {
-            let start = du.offset as usize;
-            // The range was validated by payload() before interning.
-            du.prefix
-                .decode_delays(&rbsp[start..start + du.size as usize], layout, tid)?;
+        let Some(layout) = scope.layout.decoding_unit else {
+            return if pending.is_empty() {
+                Ok(())
+            } else {
+                Err(VvcCodecError::picture(
+                    "DUI not enabled by active buffering period",
+                ))
+            };
+        };
+        let key = (scope.ols, scope.layout);
+        if let Some(count) = count {
+            self.evidence
+                .entry(key)
+                .or_default()
+                .record(scope.part, count);
+        }
+        let mut max = scope.max_dus;
+        if let Some(count) = self.evidence.get(&key).and_then(|e| e.limit(scope.part)) {
+            max = max.min(u64::from(count));
+        }
+        for du in pending {
+            let n = u64::from(du.prefix.dui_decoding_unit_idx) + 1;
+            if n > max {
+                return Err(VvcCodecError::picture(
+                    "DUI index exceeds decoding unit count",
+                ));
+            }
+            let facts = match self.parsed.entry((du.value, tid, layout)) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    let start = du.offset as usize;
+                    // The range was validated by payload() before interning.
+                    let delays = du.prefix.decode_delays(
+                        &rbsp[start..start + du.size as usize],
+                        layout,
+                        tid,
+                    )?;
+                    *e.insert(Facts {
+                        output: delays.dui_dpb_output_du_delay,
+                        nonzero: delays
+                            .dui_du_cpb_removal_delay_increment
+                            .iter()
+                            .flatten()
+                            .any(|&v| v != 0),
+                    })
+                }
+            };
+            // C.1 permits external timing. Even the final visible DUI may
+            // be a copy for an earlier DU. Only a tight upper bound proves
+            // that no later DU can exist.
+            if n == max && facts.nonzero {
+                return Err(VvcCodecError::picture(
+                    "nonzero removal increment for the last DU",
+                ));
+            }
+            if let Some(delay) = facts.output {
+                self.evidence
+                    .entry(key)
+                    .or_default()
+                    .output(scope.part, delay)?;
+            }
         }
         Ok(())
     }
