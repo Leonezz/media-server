@@ -719,10 +719,10 @@ fn leaf<R: Copy>(
     })
 }
 
-// §§8.5.5.2, 8.5.5.7 and 8.5.5.9. With TMVP excluded by layered
-// preflight there is no SbCol candidate. An affine merge inherits its
-// slots and BCW, while explicit affine must use the coded slots. Motion
-// varies per 4×4 cell, but list selection and BCW span the entire CU.
+// §§8.5.5.2, 8.5.5.7 and 8.5.5.9. Layered preflight excludes eligible
+// collocated motion even when TMVP is enabled, so no SbCol can precede
+// the affine candidates. A merge inherits its slots and BCW. Explicit
+// affine uses the coded slots. Only motion varies per 4×4 cell.
 fn check_multi_ilrp_affine<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,

@@ -337,6 +337,10 @@ configuration. A citation alone says nothing about which checks ran.
   deblocking compare both layer and POC. Spatial AMVP uses the POC test
   from H.266 §8.5.2.10. Reconstruction and subblock projection query the
   same affine predictor before applying motion vector differences.
+  The selected collocated slot identifies a specific layer. If every active
+  reference of that source is short-term, none supplies eligible motion for
+  an inter-layer-only request. A long-term reference cannot be discarded by
+  this test, even when its POC matches that of another layer.
   [`VvcOutputOrder`](../codec/vvc/src/output.rs) consumes committed access units,
   derives signed picture order counts, binds each slice's short- and long-term
   L0/L1 entries and maintains the decoded picture buffer (DPB). Its reorder

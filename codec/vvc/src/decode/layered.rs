@@ -241,15 +241,14 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         )?;
     }
     let temporal = pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true);
-    if selected.len() > 1 {
+    let multiple = selected.len() > 1;
+    if multiple {
         // Only direct, unscaled ILRPs in one native B slice. A translation
-        // would key adjusted planes by POC and a temporal candidate would
-        // require a separately verified ColPic. Native affine retains
-        // the signalled PROF state and uses the same active slots.
+        // would key adjusted planes by POC. Native affine retains the
+        // signalled PROF state and uses the same active slots.
         let config = pu.config();
         let seq = config.sequence();
         if local
-            || temporal
             || pu.slices().len() != 1
             || config.picture().tile_count() != 1
             || seq.subpictures.is_some()
@@ -265,12 +264,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                 "multiple inter-layer prediction tools",
             ));
         }
-        if batch.references[0].collocated.is_some() {
-            return Err(DecodeError::MissingReference);
-        }
-        return Ok(selected);
     }
-    if temporal && !pu.is_independent_layer() {
+    if !pu.is_independent_layer() {
         // §§7.4.8 and 8.3.6. A different slot can name ColPic in each
         // slice. Use the signalled slot and its exact bound source.
         for (slice, refs) in pu.slices().iter().zip(&batch.references) {
@@ -287,24 +282,40 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             if col.scale.is_none_or(|s| s.constraints_active) {
                 return Err(DecodeError::InconsistentPicture);
             }
-            if let [source] = selected.as_mut_slice() {
+            if !selected.is_empty() {
                 let seq = pu.config().sequence();
-                if matches!(col.target, VvcReferenceTarget::InterLayer { .. }) {
-                    // §8.5.2.12. When only ILRPs are requested and ColPic
-                    // has none, every vector fails the long-term test.
+                if let VvcReferenceTarget::InterLayer { layer_id, .. } = col.target {
+                    // reference_source checked this slot's id, layer and POC.
+                    // Other direct layers in the same AU share the POC.
+                    let source = selected
+                        .iter_mut()
+                        .find(|s| earlier[s.index].layer_id == layer_id)
+                        .ok_or(DecodeError::MissingReference)?;
+                    let picture = au.pictures().nth(source.index).expect("earlier PU");
+                    if !pu
+                        .config()
+                        .reference_geometry()
+                        .collocated_compatible(picture.config().reference_geometry())
+                    {
+                        return Err(DecodeError::InconsistentPicture);
+                    }
+                    // §§8.3.3 and 8.5.2.12. Every ILRP requests long-term
+                    // motion. Keep TMVP signalled, but omit ColPic's field
+                    // when all its active references are short-term (or
+                    // absent). Both LTRPs and ILRPs can supply a candidate.
                     let lower = &earlier[source.index].batch.references;
-                    if !local && !lower.iter().any(|r| active_ilrp_poc(r).is_some()) {
+                    if !local
+                        && lower
+                            .iter()
+                            .flat_map(|r| r.lists.iter().flatten())
+                            .filter(|r| r.active)
+                            .all(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
+                    {
                         continue;
                     }
-                    // A mixed request still needs ColPic's STRPs. Only
-                    // dependent layers passed the per-slot source checks
-                    // above, including the ban on generated references.
-                    if au
-                        .pictures()
-                        .nth(source.index)
-                        .expect("earlier PU")
-                        .is_independent_layer()
-                    {
+                    // Only the single-source sampler can consume a field
+                    // from a dependent layer, with checked ILRPs and STRPs.
+                    if multiple || picture.is_independent_layer() {
                         return Err(DecodeError::Unsupported("inter-layer collocated picture"));
                     }
                     if lower.len() != 1 {

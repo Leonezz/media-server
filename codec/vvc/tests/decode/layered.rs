@@ -25,6 +25,10 @@ const CHAIN_DBF: &[u8] = include_bytes!("../vtm-ilrp-chain-dbf.vvc");
 // Layer 3 rotates their left/right halves by ±1/16 displacement per
 // orthogonal sample. Log2ParMrgLevel = 6, affine and PROF on, TMVP off.
 const AFFINE_MER: &[u8] = include_bytes!("../vtm-ilrp-affine-mer.vvc");
+// Same input, Log2ParMrgLevel = 2. The next frame shifts each luma
+// plane four samples left. Layers 2 and 3 enable TMVP, layer 3 also
+// enables SbTMVP. Both select layer 0 as ColPic in both AUs.
+const MULTI_TMVP: &[u8] = include_bytes!("../vtm-ilrp-chain-multi-tmvp.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 // Same OLS. QP 34, phase-shifted quadrants, 64² merge regions on
 // layer 3. The middle layer's pairwise averages include −5/16 and
@@ -1694,7 +1698,12 @@ fn multi_ilrp_affine_amvp_inherits_across_layers_inside_one_merge_region() {
     // original three DPHs and reports the same motion on the other list.
     let mut switched = AFFINE_MER.to_vec();
     switched.splice(663..669, [0x6a, 0x92, 0xc1, 0x07, 0x1a, 0xc7, 0xb0]);
-    for (data, cross_list) in [(AFFINE_MER, false), (&switched, true)] {
+    // VTM --TMVPMode=1 on layer 3. Only the upper SPS and slice header
+    // change. CABAC and all three DPHs remain byte-identical.
+    let mut temporal = AFFINE_MER.to_vec();
+    temporal[619..626].copy_from_slice(&[0xe5, 0x43, 0xee, 0x17, 0x63, 0x10, 0x20]);
+    temporal[651..657].copy_from_slice(&[0x32, 0x3e, 0x9f, 0x54, 0x88, 0xfc]);
+    for (data, cross_list) in [(AFFINE_MER, false), (&switched, true), (&temporal, false)] {
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let pictures = decoder.decode(&projected(data)[0]).unwrap();
         let top = pictures[2].as_ref().unwrap();
@@ -1826,18 +1835,165 @@ fn multi_ilrp_affine_merge_and_bi_prediction_keep_their_actual_slots() {
 }
 
 #[test]
-fn multi_ilrp_affine_rejects_tmvp_and_clears_failed_reconstructions() {
-    // VTM --TMVPMode=1 on layer 3. Only the upper SPS and slice header
-    // change. CABAC and all three DPHs remain byte-identical.
-    let mut temporal = AFFINE_MER.to_vec();
-    temporal[619..626].copy_from_slice(&[0xe5, 0x43, 0xee, 0x17, 0x63, 0x10, 0x20]);
-    temporal[651..657].copy_from_slice(&[0x32, 0x3e, 0x9f, 0x54, 0x88, 0xfc]);
-    let aus = projected(&temporal);
+fn multiple_ilrps_use_the_signalled_intra_or_short_term_colpic() {
+    // Reversing L1 and selecting its second slot keeps the same ColPic.
+    // Layer 2 has long-term motion at this POC, but it is not selected.
+    let mut reversed = MULTI_TMVP.to_vec();
+    reversed[651..655].copy_from_slice(&[0x9d, 0x74, 0x84, 0x3f]);
+    for (data, first_slot) in [(MULTI_TMVP, 0), (&reversed, 1)] {
+        let mut order = VvcLayeredOutputOrder::default();
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        let aus = projected(data);
+        assert_eq!(aus.len(), 2);
+        for (i, au) in aus.iter().enumerate() {
+            let ids = [41 + i, 98 + i, 7 + i];
+            let mut batches = order.observe_au(au, &ids).unwrap();
+            let upper = au.pictures().nth(2).unwrap();
+            let slot = if i == 0 { first_slot } else { 0 };
+            assert_eq!(
+                upper.config().sequence().sps_sbtmvp_enabled_flag,
+                Some(true)
+            );
+            assert_eq!(
+                upper.slices()[0].collocated_reference(upper.picture_header()),
+                Some((1, slot))
+            );
+            let refs = &mut batches[2].batch.references[0];
+            assert_eq!(refs.collocated, Some(refs.lists[1][slot].source));
+            assert_eq!(refs.collocated.unwrap().id(), Some(ids[0]));
+            if i == 0 {
+                refs.collocated = Some(refs.lists[1][1 - slot].source);
+                assert!(matches!(
+                    failure(
+                        LayeredDecodeSupport::default().advance(au, &batches),
+                        Some(2)
+                    ),
+                    DecodeError::MissingReference
+                ));
+            }
+            let pictures = decoder.decode(au).unwrap();
+            if i == 1 {
+                // VTM reports an STRP vector (+4, 0) on hidden layer 0.
+                // §8.5.2.12 excludes it for both ILRP lists of layer 2.
+                assert_eq!(
+                    batches[0].batch.references[0].lists[0][0].target,
+                    VvcReferenceTarget::ShortTerm(0)
+                );
+                let middle = pictures[1].as_ref().unwrap().block_map().unwrap();
+                assert_eq!(
+                    middle.at(0, 0).unwrap().motion,
+                    InterMotion::Translational(
+                        [Some(Translation {
+                            ref_idx: 0,
+                            reference: VvcReferenceSource::Picture { id: (), poc: 1 },
+                            dx_16: 0,
+                            dy_16: 0,
+                        }); 2]
+                    )
+                );
+                let top = pictures[2].as_ref().unwrap();
+                assert_motion(top, (20, 0), 0, 1, [0, 16]);
+                assert_eq!(
+                    top.block_map().unwrap().subblock_at(32, 32),
+                    Some([
+                        Some(Translation {
+                            ref_idx: 1,
+                            reference: VvcReferenceSource::Picture { id: (), poc: 1 },
+                            dx_16: 2,
+                            dy_16: -6,
+                        }),
+                        None
+                    ])
+                );
+            }
+            verified(pictures);
+        }
+
+        let mut hash = Sha256::new();
+        for au in without_suffix_sei(data) {
+            let pictures = decoder.decode_without_block_maps(&au).unwrap();
+            let top = pictures[2].as_ref().unwrap();
+            assert!(top.hash_checks().next().is_none());
+            hash_samples(&mut hash, top);
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "0ce0f80774b6f9428aca2324f788ffab41134a9f7679c4e99a8ddaaeff1330e3"
+        );
+    }
+}
+
+#[test]
+fn ilrp_colpic_with_long_term_motion_cannot_be_treated_as_intra() {
+    // Recode only the base SPS and POC 1 slice header for an LTRP.
+    // VTM now predicts (+4, 0) for both lists of layer 2's 64² merge.
+    // With layer 2 TMVP off, layer 3 still selects two SbCol merges.
+    for (target, header) in [
+        (
+            VvcReferenceTarget::LongTermLsb(0),
+            &[0x94, 0x05, 0x24, 0x00, 0x20, 0x00, 0x37][..],
+        ),
+        (
+            VvcReferenceTarget::LongTerm(0),
+            &[0x94, 0x05, 0x24, 0x00, 0xd0, 0x03, 0x0d, 0xc0],
+        ),
+    ] {
+        for index in [1, 2] {
+            let mut bytes = MULTI_TMVP.to_vec();
+            if index == 2 {
+                // VTM --TMVPMode=0 on layer 2. Same CABAC in both AUs.
+                bytes[364..370].copy_from_slice(&[0x48, 0x7d, 0xce, 0xc6, 0x20, 0x40]);
+                bytes[395..399].copy_from_slice(&[0x24, 0x5a, 0xc3, 0xf0]);
+                bytes[813..817].copy_from_slice(&[0x49, 0x6b, 0x0d, 0xc0]);
+            }
+            bytes.splice(735..740, header.iter().copied());
+            bytes.splice(
+                74..129,
+                [
+                    0x02, 0x04, 0xa7, 0x2b, 0xf8, 0x8c, 0x44, 0xaf, 0x58, 0x8c, 0x44, 0xaf, 0x78,
+                    0x8c, 0x44, 0xaf, 0x26, 0x23, 0x11, 0x2b, 0xcb, 0x88, 0xc4, 0x4a, 0xf3, 0x62,
+                    0x31, 0x12, 0xbc, 0xf8, 0x8c, 0x44, 0x4a, 0x72, 0xbf, 0xac, 0x2d, 0x2b, 0xd6,
+                    0xb0, 0xb4, 0xaf, 0xeb, 0x0c, 0x4a, 0xf5, 0xac, 0x31, 0x2b, 0xf9, 0x30, 0xc4,
+                    0xaf, 0x59, 0x30, 0xc4, 0xaf, 0xeb, 0x0e, 0x48, 0x7d, 0xce, 0xc6, 0x20, 0x40,
+                ],
+            );
+            let aus = without_suffix_sei(&bytes);
+            let mut order = VvcLayeredOutputOrder::default();
+            let mut support = LayeredDecodeSupport::default();
+            let mut decoder = LayeredDecoder::default();
+            let first = order.observe_au(&aus[0], &[0, 1, 2]).unwrap();
+            support.advance(&aus[0], &first).unwrap();
+            decoder.decode_without_block_maps(&aus[0]).unwrap();
+            let next = order.observe_au(&aus[1], &[3, 4, 5]).unwrap();
+            assert_eq!(next[0].batch.references[0].lists[0][0].target, target);
+            for error in [
+                failure(support.advance(&aus[1], &next), Some(index)),
+                failure(decoder.decode_without_block_maps(&aus[1]), Some(index)),
+            ] {
+                assert!(matches!(
+                    error,
+                    DecodeError::Unsupported("inter-layer collocated picture")
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_ilrp_rejects_eligible_sbcol_and_clears_failed_reconstructions() {
+    // Only change sh_collocated_ref_idx to 1. VTM now takes layer 2's
+    // ILRP motion and uses SbCol in three of the six upper CUs.
+    let mut temporal = MULTI_TMVP.to_vec();
+    temporal[653..655].copy_from_slice(&[0x84, 0x3f]);
+    let aus = without_suffix_sei(&temporal);
     let au = &aus[0];
     let batches = VvcLayeredOutputOrder::default()
         .observe_au(au, &[0, 1, 2])
         .unwrap();
-    assert!(batches[2].batch.references[0].collocated.is_some());
+    assert_eq!(
+        batches[2].batch.references[0].collocated,
+        Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
+    );
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for error in [
         failure(
@@ -1850,10 +2006,14 @@ fn multi_ilrp_affine_rejects_tmvp_and_clears_failed_reconstructions() {
     ] {
         assert!(matches!(
             error,
-            DecodeError::Unsupported("multiple inter-layer prediction tools")
+            DecodeError::Unsupported("inter-layer collocated picture")
         ));
     }
-    // POC 1 from the same VTM run with suffix SEIs removed. Its base
+    assert!(matches!(
+        failure(decoder.decode(&aus[1]), None),
+        DecodeError::MissingReference
+    ));
+    // POC 1 from AFFINE_MER's VTM run with suffix SEIs removed. Its base
     // still needs POC 0, even though the upper layer uses only ILRPs.
     let next = [
         0x00, 0x00, 0x00, 0x01, 0x00, 0xa1, 0x28, 0x00, 0x00, 0x01, 0x00, 0x01, 0x94, 0x05, 0x25,
