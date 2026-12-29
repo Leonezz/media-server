@@ -39,29 +39,12 @@ const FLOAT_T35: &[u8] = &[
 ];
 
 fn mapping(rpu: dovi::Rpu) -> Mapping {
-    let dovi::Rpu::Vdr(vdr) = rpu else { panic!() };
-    let dovi::VdrData::Format18(processing) = vdr.header.data else {
-        panic!()
-    };
-    processing.mapping
+    processing(rpu).mapping
 }
 
 fn both(nal: &[u8], t35: &[u8]) -> (Box<Inline>, [SyntaxTree; 2]) {
-    let report = dovi::inspect_nalu(nal);
-    let value = dovi::decode_nalu(nal).unwrap();
-    assert_eq!(report.parsed.unwrap(), value);
-    let data = registered(&mut MsbBitReader::new(t35)).unwrap();
-    let ProviderData::Dolby(d) = data.provider.unwrap().data else {
-        panic!()
-    };
-    assert_eq!(d.dolby_vision.unwrap().rpu, value);
-    let trees = [report.tree, inspect(t35)];
-    for tree in &trees {
-        assert!(tree.coverage().root_ok && tree.diagnostics.is_empty());
-        assert_eq!(tree.coverage().opaque_ranges, 0);
-        continuous(tree);
-    }
-    let Mapping::Inline(data) = mapping(value) else {
+    let (processing, trees) = dovi_pair(nal, t35);
+    let Mapping::Inline(data) = processing.mapping else {
         panic!()
     };
     (data, trees)
