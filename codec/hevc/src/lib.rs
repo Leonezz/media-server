@@ -204,7 +204,7 @@ mod tests {
             );
             let tree = report.tree;
             assert!(tree.diagnostics.is_empty() && tree.coverage().root_ok);
-            assert_eq!(tree.coverage().opaque_ranges, 1);
+            assert_eq!(tree.coverage().opaque_ranges, usize::from(!matched));
             let payload = tree.find_by_path("ebsp_payload").unwrap();
             let expected = if matched {
                 HevcNalUnit::F.payload
