@@ -37,7 +37,7 @@ impl Sampler<'_> {
             && walker.slice_header().sh_slice_type == SliceType::B
             // §§8.5.5.9, 8.5.6.7 and 8.5.7. Without a ColPic, a native
             // STRP and a scaled ILRP keep their actual spatial candidates.
-            && (self.mixed_spatial_pair || geometric::resampled_ilrp(refs, self.col_slot))
+            && ((self.mixed_rpr_pair && self.col_slot.is_none()) || geometric::resampled_ilrp(refs, self.col_slot))
     }
 
     pub(in crate::decode) fn inter_input<R: Copy>(
@@ -92,11 +92,20 @@ impl Sampler<'_> {
                 .direct_projection(walker, info, refs, temporal)
                 .map(Some);
         }
-        if col.picture.motion_field.is_none() {
-            return Err(DecodeError::MissingReference);
-        }
+        let field = col
+            .picture
+            .motion_field
+            .as_deref()
+            .ok_or(DecodeError::MissingReference)?;
         let inter_layer_col = matches!(binding.target, VvcReferenceTarget::InterLayer { .. });
         if info.inter.non_merge.inter_affine_flag {
+            // §§8.5.5.7 and 8.5.2.12. With both ILRP markings
+            // present the walker can derive each list's own AMVP from
+            // the native ColPic, including an unselected candidate.
+            if self.mixed_rpr_pair && t.input.current_ref_long_term && field.is_long_term(col_poc) {
+                return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol)
+                    .map(Some);
+            }
             if !inter_layer_col {
                 return Err(DecodeError::Unsupported(
                     "mixed inter-layer temporal MVP mode",
@@ -151,7 +160,7 @@ impl Sampler<'_> {
     ) -> Result<Projection> {
         let merge = &info.inter.merge_data;
         let tools = &walker.sps().tool_flags;
-        let Some(mut t) = temporal else {
+        let Some(t) = temporal else {
             if merge.gpm_flag {
                 return Geometric::resampled(walker, info, refs, None);
             }
@@ -160,10 +169,9 @@ impl Sampler<'_> {
             }
             return Err(DecodeError::Unsupported("resampled subblock padding"));
         };
-        if !walker.motion_field().is_long_term(t.input.current_poc) {
+        if !t.input.current_ref_long_term {
             return Err(DecodeError::InconsistentPicture);
         }
-        t.input.current_ref_long_term = true;
         if merge.gpm_flag {
             let candidate = temporal_merge(t.motion(0, 0)?[0], t.motion(1, 0)?[0]);
             return Geometric::resampled(walker, info, refs, candidate);
@@ -212,7 +220,7 @@ impl<'a, R: Copy> Temporal<'a, R> {
                 ctb_log2_size_y: layout.ctb_log2_size_y,
                 current_poc: poc,
                 current_ref_poc: poc,
-                current_ref_long_term: false,
+                current_ref_long_term: walker.motion_field().is_long_term(poc),
                 col_pic,
                 // Both paths validate the per-cell POC export up front.
                 // No inter cell can use this backend fallback argument.
@@ -290,6 +298,8 @@ impl<'a, R: Copy> Temporal<'a, R> {
         let i = TemporalMergeInputs {
             x: list as u32,
             current_ref_poc: binding.source.poc().ok_or(DecodeError::MissingReference)?,
+            current_ref_long_term: self.input.current_ref_long_term
+                && matches!(binding.target, VvcReferenceTarget::InterLayer { .. }),
             ..self.input.clone()
         };
         if i.cb_w * i.cb_h <= 32 {

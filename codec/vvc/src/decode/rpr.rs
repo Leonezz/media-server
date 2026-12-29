@@ -79,7 +79,7 @@ pub(super) struct Sampler<'a> {
     prof_disabled: bool,
     col_slot: Option<(usize, usize)>,
     single_region: bool,
-    mixed_spatial_pair: bool,
+    mixed_rpr_pair: bool,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
     projected_sbcol: subblock::ProjectedSbCol,
@@ -129,7 +129,7 @@ impl<'a> Sampler<'a> {
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
             prof_disabled: ph.ph_prof_disabled_flag,
             col_slot: slice.collocated_reference(au.picture_header()),
-            mixed_spatial_pair: super::layered::mixed_spatial_pair(au, refs),
+            mixed_rpr_pair: super::layered::mixed_rpr_pair(au, refs),
             single_region: au.slices().len() == 1
                 && config.picture().tile_count() == 1
                 && seq.subpictures.is_none(),

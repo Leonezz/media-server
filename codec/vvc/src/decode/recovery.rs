@@ -417,20 +417,23 @@ impl Recovery {
                     walker.mark_long_term_reference(poc);
                 }
             }
-            // §8.3.3. Native and two-source direct prediction both
-            // preserve the original motion grid. All ILRPs are long-term
-            // at this AU's POC, including when only one is resampled.
+            // §8.3.3. The direct lists use this AU's POC. A mixed
+            // temporal pair uses that same marking only for the ILRP,
+            // since its native STRP is strictly earlier.
             if !inter_layer.is_empty()
-                && (sampling.unshifted() || inter_layer.len() > 1)
                 && let [refs] = batch.references.as_slice()
-                && refs
-                    .lists
-                    .iter()
-                    .flatten()
-                    .filter(|r| r.active)
-                    .all(|r| matches!(r.target, VvcReferenceTarget::InterLayer { .. }))
             {
-                walker.mark_long_term_reference(batch.poc);
+                let direct = (sampling.unshifted() || inter_layer.len() > 1)
+                    && refs
+                        .lists
+                        .iter()
+                        .flatten()
+                        .filter(|r| r.active)
+                        .all(|r| matches!(r.target, VvcReferenceTarget::InterLayer { .. }));
+                if direct || (refs.collocated.is_some() && super::layered::mixed_rpr_pair(au, refs))
+                {
+                    walker.mark_long_term_reference(batch.poc);
+                }
             }
             configure_picture(&mut walker, &sps, &pps, &ph, slice_aps(sh))?;
             if !inter_layer.is_empty() {

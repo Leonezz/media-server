@@ -412,6 +412,35 @@ impl SpatialProf {
         ),
     ];
 
+    // VTM 24.0. Same CABAC as LOCAL_VTM, with TMVP enabled at POC 1.
+    // Native L0 leaves the available temporal candidate unselected.
+    // Native L1 supplies the scaled L0 predictor (−24, 28) from ColPic.
+    pub const LOCAL_TEMPORAL_VTM: [(Self, [&str; 2], [usize; 3]); 2] = [
+        Self::LOCAL_VTM[0],
+        (
+            Self::L1,
+            [
+                "b102010d8db9449c87fae64768a8c7616d97a6f50aecb70786060f1a3aee28ef",
+                "6a56854b806203138408c6250c081f19271bb6c6aa090a8c448becddecbc6d00",
+            ],
+            [0, 475, 350],
+        ),
+    ];
+
+    pub fn local_temporal_upper(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = self.local_upper(disable_prof);
+        self.enable_local_tmvp(&mut data);
+        data
+    }
+
+    pub fn enable_local_tmvp(self, data: &mut [u8]) {
+        data[884] |= 0x04;
+        let col = if self == Self::L0 { 0xb7 } else { 0x37 };
+        data[887..901].copy_from_slice(&[
+            col, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xee, 0x40, 0xfb, 0x03, 0x2a, 0x03, 0x91, 0xbc,
+        ]);
+    }
+
     pub fn pair<T>(self, native: T, scaled: T) -> [T; 2] {
         match self {
             Self::L0 => [native, scaled],

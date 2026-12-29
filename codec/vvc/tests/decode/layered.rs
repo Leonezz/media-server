@@ -3915,7 +3915,12 @@ fn spatial_prof_preserves_both_slots_and_feeds_the_next_upper_picture() {
             true,
             l0.then_some(false),
         );
-        check_spatial_prof_grid(pictures[0].block_map().unwrap(), case, 1, 0);
+        check_spatial_prof_grid(
+            pictures[0].block_map().unwrap(),
+            case,
+            1,
+            direct_vector(0)(0, 0),
+        );
         for (previous, picture) in pictures[1..].iter().enumerate() {
             assert_eq!(
                 picture.block_map().unwrap().at(0, 0).unwrap().motion,
@@ -3929,9 +3934,8 @@ fn check_spatial_prof_grid(
     map: &BlockMap,
     case: gpm::SpatialProf,
     native_slot: u8,
-    scaled_poc: usize,
+    scaled: Option<Translation>,
 ) {
-    let scaled = direct_vector(scaled_poc)(0, 0);
     for y in (0..32).step_by(4) {
         for x in (0..32).step_by(4) {
             let native = Some(Translation {
@@ -3957,7 +3961,12 @@ fn spatial_prof_uses_the_previous_upper_and_the_current_scaled_base() {
             true,
             Some(false),
         );
-        check_spatial_prof_grid(pictures[1].block_map().unwrap(), case, 0, 1);
+        check_spatial_prof_grid(
+            pictures[1].block_map().unwrap(),
+            case,
+            0,
+            direct_vector(1)(0, 0),
+        );
         let last = pictures[2].block_map().unwrap();
         assert_eq!(last.at(0, 16).unwrap().motion, InterMotion::Geometric);
         assert_eq!(
@@ -4064,23 +4073,76 @@ fn spatial_prof_rejects_a_substituted_base() {
 }
 
 #[test]
-fn mixed_spatial_prediction_rejects_unverified_temporal_candidates() {
-    reject_local_tmvp(
-        gpm::SpatialProf::L1.local_upper(false),
-        "mixed or subpicture RPR",
-    );
-    let mut ciip = gpm::mixed_spatial_ciip_upper();
-    ciip[885] |= 0x80; // Disable PROF so the actual CIIP reaches the sampler.
-    reject_local_tmvp(ciip, "mixed inter-layer temporal MVP mode");
+fn mixed_temporal_amvp_uses_the_native_colpic_for_the_scaled_list() {
+    for (case, expected, changed) in gpm::SpatialProf::LOCAL_TEMPORAL_VTM {
+        let pictures = check_prof_pair(
+            |disabled| case.local_temporal_upper(disabled),
+            1,
+            expected,
+            changed,
+            true,
+            Some(true),
+        );
+        let map = pictures[1].block_map().unwrap();
+        let scaled = match case {
+            gpm::SpatialProf::L0 => direct_vector(1)(0, 0),
+            gpm::SpatialProf::L1 => direct_vector(1)(-24, 28),
+        };
+        check_spatial_prof_grid(map, case, 0, scaled);
+        for (x, y) in [(32, 0), (0, 32), (32, 32)] {
+            assert_eq!(
+                map.at(x, y).unwrap().motion,
+                InterMotion::Translational(case.pair(direct_vector(0)(-24, 28), scaled))
+            );
+        }
+        assert_eq!(
+            pictures[2].block_map().unwrap().at(0, 16).unwrap().motion,
+            InterMotion::Geometric
+        );
+    }
 }
 
-fn reject_local_tmvp(mut data: Vec<u8>, reason: &str) {
+#[test]
+fn mixed_temporal_amvp_rejects_a_substituted_or_resampled_colpic() {
+    let mut data = gpm::SpatialProf::L1.local_temporal_upper(false);
     let good = without_suffix_sei(&data);
-    // Enable TMVP with the real native L1[0] ColPic at POC 1.
-    data[884] |= 0x04;
-    data[887..901].copy_from_slice(&[
-        0x37, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xee, 0x40, 0xfb, 0x03, 0x2a, 0x03, 0x91, 0xbc,
-    ]);
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut support = LayeredDecodeSupport::default();
+    let first = order.observe_au(&good[0], &[0, 1, 2]).unwrap();
+    support.advance(&good[0], &first).unwrap();
+    let mut wrong = order.observe_au(&good[1], &[3, 4, 5]).unwrap();
+    let col = &mut wrong[2].batch.references[0].collocated;
+    assert_eq!(*col, Some(VvcReferenceSource::Picture { id: 2, poc: 0 }));
+    *col = Some(VvcReferenceSource::Picture { id: 0, poc: 0 });
+    assert!(matches!(
+        failure(support.advance(&good[1], &wrong), Some(2)),
+        DecodeError::MissingReference
+    ));
+    data[887] |= 0x80; // §7.4.8. L0[0] is resampled.
+    let bad = without_suffix_sei(&data);
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    decoder.decode(&bad[0]).unwrap();
+    assert!(matches!(
+        failure(decoder.decode_without_block_maps(&bad[1]), None),
+        DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "incompatible collocated reference geometry"
+        })
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&good[1]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &good {
+        decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
+fn mixed_temporal_prediction_still_rejects_ciip() {
+    let mut data = gpm::mixed_spatial_ciip_upper();
+    data[885] |= 0x80; // Disable PROF so the actual CIIP reaches the sampler.
+    let good = without_suffix_sei(&data);
+    gpm::SpatialProf::L1.enable_local_tmvp(&mut data);
     let bad = without_suffix_sei(&data);
     let upper = bad[1].pictures().nth(2).unwrap();
     assert_eq!(
@@ -4091,7 +4153,7 @@ fn reject_local_tmvp(mut data: Vec<u8>, reason: &str) {
     decoder.decode(&bad[0]).unwrap();
     assert!(matches!(
         failure(decoder.decode_without_block_maps(&bad[1]), Some(2)),
-        DecodeError::Unsupported(found) if found == reason
+        DecodeError::Unsupported("mixed inter-layer temporal MVP mode")
     ));
     assert!(matches!(
         failure(decoder.decode(&good[1]), None),

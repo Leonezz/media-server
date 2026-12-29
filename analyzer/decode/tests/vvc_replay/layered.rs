@@ -1185,32 +1185,45 @@ fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
 #[test]
 fn spatial_prof_replays_the_previous_upper_and_current_base_in_list_order() {
     for (case, [_, hash], _) in gpm::SpatialProf::LOCAL_VTM {
-        replay_weighted_upper(
-            &case.local_upper(false),
-            hash,
-            |i, [base, _], previous, units| {
-                let Some(id) = previous else { return };
-                let poc = (i / 3) as i32;
-                let pair = |dx_16, dy_16| {
-                    case.pair(
-                        spatial_vector(id, poc - 1, 0, dx_16, dy_16),
-                        spatial_vector(base, poc, 0, 0, 0),
-                    )
-                };
-                if i == 5 {
-                    for (pos, dx, dy) in [(0, 2, 2), (28, -26, 30)] {
-                        assert_eq!(units.subblock_at(pos, pos).unwrap().vectors, pair(dx, dy));
-                    }
-                } else {
-                    assert_eq!(units.at(0, 16).unwrap().motion, SpatialMotion::Geometric);
-                    assert_eq!(
-                        units.at(0, 0).unwrap().motion,
-                        SpatialMotion::Translational(pair(0, 0))
-                    );
-                }
-            },
-        );
+        replay_local_prof(case, &case.local_upper(false), hash, (0, 0));
     }
+}
+
+#[test]
+fn temporal_amvp_replays_the_colocated_vector_on_the_scaled_list() {
+    for (case, [_, hash], _) in gpm::SpatialProf::LOCAL_TEMPORAL_VTM {
+        let scaled = if case == gpm::SpatialProf::L1 {
+            (-24, 28)
+        } else {
+            (0, 0)
+        };
+        replay_local_prof(case, &case.local_temporal_upper(false), hash, scaled);
+    }
+}
+
+fn replay_local_prof(case: gpm::SpatialProf, data: &[u8], hash: &str, scaled: (i32, i32)) {
+    replay_weighted_upper(data, hash, |i, [base, _], previous, units| {
+        let Some(id) = previous else { return };
+        let poc = (i / 3) as i32;
+        let (sx, sy) = if i == 5 { scaled } else { (0, 0) };
+        let pair = |dx_16, dy_16| {
+            case.pair(
+                spatial_vector(id, poc - 1, 0, dx_16, dy_16),
+                spatial_vector(base, poc, 0, sx, sy),
+            )
+        };
+        if i == 5 {
+            for (pos, dx, dy) in [(0, 2, 2), (28, -26, 30)] {
+                assert_eq!(units.subblock_at(pos, pos).unwrap().vectors, pair(dx, dy));
+            }
+        } else {
+            assert_eq!(units.at(0, 16).unwrap().motion, SpatialMotion::Geometric);
+            assert_eq!(
+                units.at(0, 0).unwrap().motion,
+                SpatialMotion::Translational(pair(0, 0))
+            );
+        }
+    });
 }
 
 #[test]
