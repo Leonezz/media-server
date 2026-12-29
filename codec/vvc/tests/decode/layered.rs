@@ -2704,8 +2704,8 @@ fn scaled_spatial_affine_uses_the_selected_directions_and_chroma_groups() {
     }
 }
 
-#[test]
-fn scaled_affine_amvp_cannot_commit_the_second_access_unit() {
+fn scaled_affine_later() -> Vec<u8> {
+    // Disable upper TMVP and use a 62×64 scaling window.
     let mut data = AFFINE_LATER.to_vec();
     data[608..613].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
     for start in [941, 1240] {
@@ -2715,6 +2715,135 @@ fn scaled_affine_amvp_cannot_commit_the_second_access_unit() {
         575..583,
         [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
     );
+    data
+}
+
+#[test]
+fn scaled_affine_amvp_preserves_each_coded_list_and_precision() {
+    let mut data = scaled_affine_later();
+    let l0 = without_suffix_sei(&data);
+    // VTM 24.0 BinEncoder_Std, B slices, QP 40. Enable affine
+    // AMVR. At POC 1 code L1 in sixteenths. At POC 2 code bi in
+    // whole samples, zero L1 MVD and bcw_idx 4. Keep the residual.
+    data[561] = 0xf9;
+    data.splice(1245..1252, [0x3a, 0x68, 0x06, 0x36, 0x82, 0x22, 0x15, 0x74]);
+    data.splice(
+        946..954,
+        [0x22, 0xc9, 0x4b, 0xf2, 0xbf, 0x9e, 0x76, 0x83, 0xd0],
+    );
+    for (aus, changed, hash) in [
+        (
+            l0,
+            false,
+            "6f821ed76205f74bb1159fcb85becceffca05d42220ddea89b00d0ba6dca746c",
+        ),
+        (
+            without_suffix_sei(&data),
+            true,
+            "ba32c02307c49fa6f46f03a603a2337db75f43fbed43983cf2be2c6132794ff3",
+        ),
+    ] {
+        check_resampled_outputs(
+            &aus,
+            [
+                "f93e3b0529c5f9c06104c4c195260428078d2b88a7f5437904920b9fb16e1c2f",
+                hash,
+            ],
+            |i, _, top| {
+                if i == 0 {
+                    return;
+                }
+                let cu = top.at(0, 0).unwrap();
+                assert_eq!(cu.motion, InterMotion::Subblock);
+                assert!(!cu.skip && !cu.merge);
+                assert_eq!((cu.rect.width, cu.rect.height), (64, 64));
+                let corners = match (i, changed) {
+                    (1, false) => [-98, 82, -98, 82],
+                    (2, false) => [-98, 86, -102, 82],
+                    (1, true) => [-24, 20, -24, 20],
+                    (2, true) => [-392, 343, -407, 328],
+                    _ => unreachable!(),
+                };
+                let vector = direct_vector(i);
+                for ((x, y), dy) in [(0, 0), (60, 0), (0, 60), (60, 60)]
+                    .into_iter()
+                    .zip(corners)
+                {
+                    let mv = vector(0, dy);
+                    let expected = if !changed {
+                        [mv, None]
+                    } else if i == 1 {
+                        [None, mv]
+                    } else {
+                        [mv, vector(0, 0)]
+                    };
+                    assert_eq!(top.subblock_at(x, y), Some(expected));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn scaled_affine_amvp_distinguishes_inherited_and_constructed_spatial_predictors() {
+    // VTM 24.0 B slice, QP 21. Let (0,32) inherit B0. Encode (32,32)
+    // with two explicit control points and coded MVDs (1,0), (0,-1).
+    // Predictor 0 inherits [(56,-104), (-88,-120)] from the left.
+    // Predictor 1 is constructed from [(0,-32), (0,32)].
+    for (tail, list, first, last, hash) in [
+        (
+            &[0x64, 0x3e, 0x39, 0x41, 0x80][..],
+            0,
+            (52, -114),
+            (-56, -258),
+            "95f013e264e439b5d017292c65c21bd2020e83390f87c77ac29b1ff35b6fc512",
+        ),
+        (
+            &[0x64, 0x3f, 0xba, 0x07, 0x0f, 0x80][..],
+            1,
+            (0, -28),
+            (-52, 24),
+            "7b9a82855e73524dcd6f131aaaf4902fb02d537fd4eb44cb52fb2f3633b137a2",
+        ),
+    ] {
+        let mut data = spatial_affine_above(true);
+        data.splice(820..823, tail.iter().copied());
+        check_resampled_outputs(
+            &without_suffix_sei(&data),
+            [
+                "12618e9c6e7c0994d35b7ba59a7c3cf5b979e60f1ff7649a566eab84fc1d649a",
+                hash,
+            ],
+            |i, _, top| {
+                if i != 0 {
+                    return;
+                }
+                let cu = top.at(32, 32).unwrap();
+                assert!(!cu.skip && !cu.merge);
+                assert_eq!(cu.motion, InterMotion::Subblock);
+                for (xy, (dx, dy)) in [(32, first), (60, last)] {
+                    let mut pair = [None; 2];
+                    pair[list] = direct_vector(i)(dx, dy);
+                    assert_eq!(top.subblock_at(xy, xy), Some(pair));
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn scaled_affine_amvp_rejects_weight_tables_activated_after_the_first_picture() {
+    // Enable weighted biprediction in the SPS. Replace only the upper
+    // PPS at POC 1 and insert default pred_weight_table syntax into
+    // both remaining upper slices. VTM still produces the L0 samples.
+    let mut data = scaled_affine_later();
+    data[558] = 0x55;
+    let mut pps = data[565..584].to_vec();
+    pps[12] = 0xe4;
+    for offset in [1243, 944] {
+        data.splice(offset..offset + 2, [0x5b, 0x03, 0x78]);
+    }
+    data.splice(934..934, pps);
     let aus = without_suffix_sei(&data);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for _ in 0..2 {

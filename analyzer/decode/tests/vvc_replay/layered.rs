@@ -691,6 +691,52 @@ fn scaled_inherited_affine_keeps_the_original_middle_record_across_two_cus() {
 }
 
 #[test]
+fn scaled_affine_amvp_replays_l1_then_two_distinct_vectors_from_the_same_picture() {
+    // Disable upper TMVP and use a 62×64 scaling window.
+    let mut data = AFFINE_LATER.to_vec();
+    data[608..613].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
+    for start in [941, 1240] {
+        data[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x58, 0xde]);
+    }
+    data.splice(
+        575..583,
+        [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
+    );
+    // VTM 24.0 BinEncoder_Std, B slices, QP 40. Enable affine
+    // AMVR. At POC 1 code L1 in sixteenths. At POC 2 code bi in
+    // whole samples, zero L1 MVD and bcw_idx 4. Keep the residual.
+    data[561] = 0xf9;
+    data.splice(1245..1252, [0x3a, 0x68, 0x06, 0x36, 0x82, 0x22, 0x15, 0x74]);
+    data.splice(
+        946..954,
+        [0x22, 0xc9, 0x4b, 0xf2, 0xbf, 0x9e, 0x76, 0x83, 0xd0],
+    );
+    let s = open("affine-amvp.vvc", ended(&without_hashes(&data)));
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let last = ready(&mut cursor, &s, 8);
+    for (i, poc, expected) in [(5, 1, [None, Some(20)]), (8, 2, [Some(328), Some(0)])] {
+        let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
+            panic!("missing resampled affine AMVP at PU {i}")
+        };
+        assert!(image.picture_hash.is_none());
+        let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+        assert_eq!(units.at(60, 60).unwrap().motion, SpatialMotion::Subblock);
+        let vectors = expected.map(|dy| {
+            dy.map(|dy_16| SpatialTranslation {
+                source: ReferenceSource::Coded(frames[i - 1].record),
+                poc,
+                slot: 0,
+                dx_16: 0,
+                dy_16,
+            })
+        });
+        assert_eq!(units.subblock_at(60, 60).unwrap().vectors, vectors);
+    }
+    assert_eq!(ready(&mut cursor, &s, 8), last);
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();

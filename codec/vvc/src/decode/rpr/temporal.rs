@@ -35,7 +35,8 @@ impl Sampler<'_> {
             let merge = &info.inter.merge_data;
             if info.pred_mode == CuPredMode::Inter
                 && (merge.gpm_flag
-                    || (merge.merge_subblock_flag && walker.sps().tool_flags.affine_enabled_flag))
+                    || ((merge.merge_subblock_flag || info.inter.non_merge.inter_affine_flag)
+                        && walker.sps().tool_flags.affine_enabled_flag))
                 && info.tree == TreeType::SingleTree
                 && self.single_region
                 && self.chroma == VvcChromaFormat::Yuv420

@@ -1,8 +1,9 @@
 //! H.266 V4 §§8.5.5.2, 8.5.5.6–7 and 8.5.5.9. Preserve the coded
 //! syntax, PROF, transform and deblocking. Verify every affine cell.
 use super::{
-    AFFINE_SB_SIZE, AffineCpmvs, CtuWalker, DecodeError, LeafCuInfo, MotionField, MotionVector,
-    MvField, Rect, Result, TemporalMergeInputs, VvcSliceReferences, backend, mmvd,
+    AFFINE_SB_SIZE, AffineCpmvs, AmvrShift, CtuWalker, DecodeError, LeafCuInfo, MotionField,
+    MotionModel, MotionVector, MvField, Rect, RefList, Result, TemporalMergeInputs,
+    VvcSliceReferences, backend, mmvd,
 };
 use oxideav_h266::{
     affine::{SubblockMvGrid, derive_subblock_mvs},
@@ -147,6 +148,9 @@ pub(super) fn resampled<R>(
     refs: &VvcSliceReferences<R>,
     prior: &ProjectedSbCol,
 ) -> Result<Affine> {
+    if info.inter.non_merge.inter_affine_flag {
+        return Affine::spatial_amvp(walker, refs, info);
+    }
     let list = candidates(
         info,
         Spatial::read(walker, info, prior)?,
@@ -310,19 +314,86 @@ fn explicit_l0(info: &LeafCuInfo, picture: [u32; 2]) -> Result<AffineCpmvs> {
             "inter-layer affine AMVP predictor",
         ));
     }
-    // (165–170), (190), (660–667). Check lMvd before applying AMVR
-    // and adding CP0's difference to the other two differences.
-    let mvd = [nm.mvd_l0, nm.mvd_cp1_l0, nm.mvd_cp2_l0];
+    fold_mvd(
+        AffineMvpCandidate::from_single_mv(MotionVector::ZERO, 3),
+        nm.amvr_shift,
+        [nm.mvd_l0, nm.mvd_cp1_l0, nm.mvd_cp2_l0],
+    )
+}
+
+// (165–176), (190), (660–667). Check lMvd before shifting and
+// adding CP0's difference to each subsequent control point.
+fn fold_mvd(
+    predictor: AffineMvpCandidate,
+    shift: AmvrShift,
+    mvd: [MotionVector; 3],
+) -> Result<AffineCpmvs> {
     if mvd.iter().any(|&mv| mmvd::clip(mv) != mv) {
         return Err(DecodeError::InconsistentPicture);
     }
-    let scaled = mvd.map(|mv| apply_amvr_shift(mv, nm.amvr_shift));
-    let delta = cumulate_affine_mvd_cp(&scaled, 3);
-    let zero = AffineMvpCandidate::from_single_mv(MotionVector::ZERO, 3);
-    Ok(derive_final_affine_cpmvs(&zero, &delta))
+    let scaled = mvd.map(|mv| apply_amvr_shift(mv, shift));
+    let delta = cumulate_affine_mvd_cp(&scaled, predictor.num_cp_mv);
+    Ok(derive_final_affine_cpmvs(&predictor, &delta))
 }
 
 impl Affine {
+    // §§8.5.5.7–8. With TMVP disabled for this single region the
+    // walker has only genuine spatial neighbours and padding. Query
+    // its predictor before reconstruction, keeping each coded list's
+    // own index, precision and differences even for identical ILRPs.
+    fn spatial_amvp<R>(
+        walker: &CtuWalker<'_, '_>,
+        refs: &VvcSliceReferences<R>,
+        info: &LeafCuInfo,
+    ) -> Result<Self> {
+        let nm = &info.inter.non_merge;
+        let model = if nm.cu_affine_type_flag {
+            MotionModel::Affine6Param
+        } else {
+            MotionModel::Affine4Param
+        };
+        let list = |list: RefList, idx, flag, mvd| {
+            let slot = usize::from(list == RefList::L1);
+            mmvd::active(refs, slot, idx).ok_or(DecodeError::MissingReference)?;
+            let predicted = walker
+                .affine_amvp_predictor(
+                    info.x0 as i32,
+                    info.y0 as i32,
+                    info.cb_width,
+                    info.cb_height,
+                    model,
+                    nm.amvr_shift,
+                    list,
+                    idx as u32,
+                    flag,
+                )
+                .map_err(backend)?;
+            fold_mvd(predicted, nm.amvr_shift, mvd).map(|cp| (idx, cp))
+        };
+        let mut lists = [None; 2];
+        if nm.pred_dir != InterPredDir::PredL1 {
+            lists[0] = Some(list(
+                RefList::L0,
+                nm.ref_idx_l0,
+                nm.mvp_l0_flag,
+                [nm.mvd_l0, nm.mvd_cp1_l0, nm.mvd_cp2_l0],
+            )?);
+        }
+        if nm.pred_dir != InterPredDir::PredL0 {
+            lists[1] = Some(list(
+                RefList::L1,
+                nm.ref_idx_l1,
+                nm.mvp_l1_flag,
+                [nm.mvd_l1, nm.mvd_cp1_l1, nm.mvd_cp2_l1],
+            )?);
+        }
+        Ok(Self {
+            lists,
+            bcw: nm.bcw_idx,
+            history: walker.hmvp_table().entries.clone(),
+        })
+    }
+
     fn merge<R>(
         walker: &CtuWalker<'_, '_>,
         refs: &VvcSliceReferences<R>,
@@ -443,10 +514,7 @@ impl AffineGrid {
 mod tests {
     use super::super::tests::mixed;
     use super::*;
-    use oxideav_h266::{
-        affine::MotionModel::{Affine4Param, Affine6Param},
-        amvr::AmvrShift,
-    };
+    use oxideav_h266::affine::MotionModel::{Affine4Param, Affine6Param};
 
     fn vector(y: i32) -> MvField {
         MvField {
