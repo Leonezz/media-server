@@ -5,6 +5,7 @@ mod film_grain;
 mod indications;
 mod multiview;
 mod object_mask;
+mod source_timing;
 
 use std::collections::VecDeque;
 

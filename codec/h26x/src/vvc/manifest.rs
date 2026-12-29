@@ -347,6 +347,10 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     };
     let invalid = WireCodecError::InvalidData("SEI prefix does not end on a syntax element");
     let result = match placement.syntax(kind) {
+        // The indication describes payload syntax without a carrier TemporalId.
+        VvcPayloadSyntax::SourcePictureTimingInfo => {
+            super::VvcSourcePictureTiming::decode(&mut b, None).map(drop)
+        }
         VvcPayloadSyntax::FilmGrainCharacteristics => {
             super::VvcFilmGrainCharacteristics::decode(&mut b, |b| b.has_bits(1)).map(drop)
         }

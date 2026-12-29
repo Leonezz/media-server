@@ -14,6 +14,7 @@ mod film_grain;
 mod layered;
 mod masks;
 mod regions;
+mod source_timing;
 mod subpictures;
 
 #[allow(dead_code)]

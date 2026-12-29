@@ -1,4 +1,4 @@
-//! H.274 §§3.47, 8.5.2, 8.14.2, 8.16.2, 8.17.2, 8.23.2, 8.25.2 and 8.33.2.
+//! H.274 §§3.47, 8.5.2, 8.14.2, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.32.2 and 8.33.2.
 //! Field pairs, display metadata and object identities share a CLVS.
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
@@ -7,6 +7,7 @@ use super::{
 use crate::{VvcLayerId, access::VvcColourVolumeStatus};
 use codec_h26x::{
     VvcContentColourVolume, VvcDisplayOrientation, VvcFieldInfo, VvcSampleAspectRatio,
+    VvcSourcePictureTiming,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +128,7 @@ struct Clvs<T> {
     previous: Previous<T>,
     grain: Persistent<T, VvcFilmGrainState>,
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
+    source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
     orientation: Persistent<T, VvcDisplayState<VvcDisplayOrientation>>,
     aspect_ratio: Persistent<T, VvcDisplayState<VvcSampleAspectRatio>>,
     alpha: Persistent<T, VvcAlphaState>,
@@ -140,6 +142,8 @@ pub(super) struct Queued {
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     volume_status: VvcColourVolumeStatus,
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
+    source_timing: Option<(usize, u32, VvcDisplayState<VvcSourcePictureTiming>)>,
+    source_timing_excluded: bool,
     orientation: Option<(usize, u32, VvcDisplayState<VvcDisplayOrientation>)>,
     aspect_ratio: Option<(usize, u32, VvcDisplayState<VvcSampleAspectRatio>)>,
     alpha: Option<(usize, u32, VvcAlphaState)>,
@@ -197,6 +201,7 @@ impl<T: Copy> Histories<T> {
                     previous: Previous::Closed,
                     grain: Persistent(None),
                     volume: Persistent(None),
+                    source_timing: Persistent(None),
                     orientation: Persistent(None),
                     aspect_ratio: Persistent(None),
                     alpha: Persistent(None),
@@ -212,6 +217,8 @@ impl<T: Copy> Histories<T> {
             grain: VvcFilmGrainState::capture(input),
             volume_status: input.volume_status,
             volume: input.volume.map(VvcDisplayState::capture),
+            source_timing: input.source_timing.map(VvcDisplayState::capture),
+            source_timing_excluded: input.source_timing_excluded,
             orientation: input.orientation.map(VvcDisplayState::capture),
             aspect_ratio: input.aspect_ratio.map(VvcDisplayState::capture),
             alpha: VvcAlphaState::capture(input),
@@ -229,6 +236,8 @@ impl<T: Copy> Histories<T> {
             grain,
             volume_status,
             volume,
+            source_timing,
+            source_timing_excluded,
             orientation,
             aspect_ratio,
             alpha,
@@ -287,6 +296,21 @@ impl<T: Copy> Histories<T> {
                         .release(id, Some((nal, offset, VvcDisplayState::Unknown)), |_| true);
                 }
             }
+        }
+        // An FFI duplicate is still output. Apply the update at this
+        // point but withhold the interval only for this picture.
+        if let Some((source, state)) = clvs.source_timing.release(id, source_timing, |state| {
+            state.persists(|info| info.spti_persistence_flag)
+        }) {
+            let state = if source_timing_excluded && matches!(state, VvcDisplayState::Signalled(_))
+            {
+                VvcDisplayState::Unknown
+            } else {
+                state
+            };
+            batch
+                .source_picture_timing
+                .push(VvcDisplayOutput { id, source, state });
         }
         clvs.orientation.display(
             id,

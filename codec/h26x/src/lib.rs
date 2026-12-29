@@ -51,8 +51,9 @@ pub use vvc::{
     VvcPictureTimingLayout, VvcPictureTimingPayload, VvcPtAlternative, VvcPtAlternativeCpb,
     VvcPtDecodingUnit, VvcPtDuCpb, VvcPtSublayer, VvcScalableNesting, VvcSei, VvcSeiDeclaration,
     VvcSeiIssue, VvcSeiManifest, VvcSeiMessages, VvcSeiOrigins, VvcSeiPayload, VvcSeiPrefix,
-    VvcSeiPrefixIndication, VvcSeiProjection, VvcSeiTiming, VvcSeiTimingGroup, VvcSubpictureLevel,
-    VvcSubpictureLevelInfo, VvcSubpictureLevelSummary, VvcTimingLayout,
+    VvcSeiPrefixIndication, VvcSeiProjection, VvcSeiTiming, VvcSeiTimingGroup,
+    VvcSourceCharacteristic, VvcSourceIntervals, VvcSourcePictureTiming, VvcSourceSublayer,
+    VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary, VvcTimingLayout,
 };
 
 use std::{borrow::Cow, ops::Range};

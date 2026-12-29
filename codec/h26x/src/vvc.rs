@@ -52,6 +52,10 @@ pub use picture_timing::{
     VvcPtAlternativeCpb, VvcPtDecodingUnit, VvcPtDuCpb, VvcPtSublayer,
 };
 mod repetition;
+mod source_timing;
+pub use source_timing::{
+    VvcSourceCharacteristic, VvcSourceIntervals, VvcSourcePictureTiming, VvcSourceSublayer,
+};
 mod text;
 pub use nesting::{Timing as VvcSeiTiming, VvcScalableNesting};
 pub use repetition::{VvcDependentRap, VvcDisplayUpdate, VvcNestingTargets, VvcSeiTimingGroup};
@@ -375,6 +379,8 @@ pub enum VvcSeiPayload {
     /// None cancels the prior sample aspect ratio.
     SampleAspectRatio(Option<VvcSampleAspectRatio>),
     ShutterInterval(VvcShutterInterval),
+    /// None cancels previously persistent source picture timing.
+    SourcePictureTimingInfo(Option<VvcSourcePictureTiming>),
     ExtendedDrap(VvcExtendedDrap),
     ScalabilityDimensionInfo(VvcScalabilityDimensionInfo),
     PhaseIndication(VvcPhaseIndication),
@@ -595,7 +601,7 @@ impl VvcSei {
             (Prefix, 213) => "sei_processing_order",
             (_, 214) => "processing_order_nesting",
             (_, 215) => "encoder_optimization_info",
-            (Prefix, 216) => "source_picture_timing_info",
+            (Prefix, 216) => return VvcPayloadSyntax::SourcePictureTimingInfo,
             (_, 217) => return VvcPayloadSyntax::ObjectMaskInfo,
             (Prefix, 218) => "modality_info",
             (Prefix, 219) => "text_description",
@@ -615,6 +621,7 @@ impl VvcSei {
 #[derive(Clone, Copy)]
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
+    SourcePictureTimingInfo,
     FilmGrainCharacteristics,
     AnnotatedRegions,
     ObjectMaskInfo,
@@ -638,6 +645,7 @@ impl VvcPayloadSyntax {
     fn label(self) -> &'static str {
         match self {
             Self::Prefix(syntax) => syntax.label(),
+            Self::SourcePictureTimingInfo => VvcSourcePictureTiming::SCHEMA.name(),
             Self::FilmGrainCharacteristics => VvcFilmGrainCharacteristics::SCHEMA.name(),
             Self::AnnotatedRegions => VvcAnnotatedRegions::SCHEMA.name(),
             Self::ObjectMaskInfo => VvcObjectMaskInfo::SCHEMA.name(),
@@ -676,6 +684,14 @@ impl VvcPayloadSyntax {
                 };
                 (SeiData::Codec(value), tail)
             }
+            Self::SourcePictureTimingInfo => (
+                SeiData::Codec(VvcSeiPayload::SourcePictureTimingInfo(
+                    c.scope(VvcSourcePictureTiming::SCHEMA.root, |b| {
+                        VvcSourcePictureTiming::decode(b, timing.map(|ctx| ctx.temporal_id))
+                    })?,
+                )),
+                Extension,
+            ),
             Self::FilmGrainCharacteristics => {
                 let info = c.scope(VvcFilmGrainCharacteristics::SCHEMA.root, |b| {
                     VvcFilmGrainCharacteristics::decode(

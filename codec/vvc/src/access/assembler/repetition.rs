@@ -721,6 +721,8 @@ impl<'a> AuSei<'a> {
                 && let Some(pictures) = &mut self.timing.pictures
             {
                 pictures.frame_field(layers, whole, info, nal)?;
+                self.targets
+                    .frame_field(layers, whole, info.ffi_duplicate_flag);
                 if whole != 0
                     && let VvcPictureStructure::Field(info) = info.structure
                 {
@@ -814,6 +816,11 @@ impl<'a> AuSei<'a> {
             if let Some(update) = messages.display_orientation_at(header, offset) {
                 self.targets
                     .orientation
+                    .insert(layers, whole, source, update);
+            }
+            if let Some(update) = messages.source_picture_timing_at(header, offset) {
+                self.targets
+                    .source_timing
                     .insert(layers, whole, source, update);
             }
             if let Some(update) = messages.content_colour_volume_at(header, offset) {

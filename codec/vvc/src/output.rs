@@ -148,6 +148,11 @@ pub struct VvcOutputBatch<T> {
     /// persistence, cancellation and partial coverage. An ignored or
     /// undecidable colour context is available on the AU, not applied here.
     pub content_colour_volume: Vec<VvcDisplayOutput<T, codec_h26x::VvcContentColourVolume>>,
+    /// H.274 §8.32.2. Source timing declarations in actual output order,
+    /// including cancellations. Unknown retains the source for partial
+    /// coverage or a duplicate picture. No absolute time or counterpart
+    /// across fields or frame-packed constituent views is inferred.
+    pub source_picture_timing: Vec<VvcDisplayOutput<T, codec_h26x::VvcSourcePictureTiming>>,
     /// OMI evidence for pictures actually released, in presentation order
     /// across before, the current picture and after. Includes continuing
     /// persistence even without a new OMI. Discarded pictures never appear.
@@ -182,6 +187,7 @@ impl<T> VvcOutputBatch<T> {
             display_orientation: Vec::new(),
             sample_aspect_ratio: Vec::new(),
             content_colour_volume: Vec::new(),
+            source_picture_timing: Vec::new(),
             object_masks: Vec::new(),
             annotated_regions: Vec::new(),
             references: Vec::with_capacity(slices),

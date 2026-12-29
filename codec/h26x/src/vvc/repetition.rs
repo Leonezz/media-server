@@ -71,7 +71,7 @@ pub enum VvcDependentRap {
     Extended(VvcExtendedDrap),
 }
 
-/// A complete H.274 §8.14, §8.17 or §8.25 prefix message. A missing or
+/// A complete H.274 §8.14, §8.17, §8.25 or §8.32 prefix message. A missing or
 /// malformed message cannot cancel an earlier display declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcDisplayUpdate<S> {
@@ -89,6 +89,7 @@ impl<S: Copy> VvcDisplayUpdate<S> {
 pub(super) enum ArraySignal {
     Volume(VvcDisplayUpdate<super::VvcContentColourVolume>),
     Shutter(super::VvcShutterInterval),
+    SourceTiming(VvcDisplayUpdate<super::VvcSourcePictureTiming>),
 }
 
 impl ArraySignal {
@@ -98,6 +99,9 @@ impl ArraySignal {
                 Some(Self::Volume(VvcDisplayUpdate::decoded(*value)))
             }
             SeiData::Codec(VvcSeiPayload::ShutterInterval(value)) => Some(Self::Shutter(*value)),
+            SeiData::Codec(VvcSeiPayload::SourcePictureTimingInfo(value)) => {
+                Some(Self::SourceTiming(VvcDisplayUpdate::decoded(*value)))
+            }
             _ => None,
         }
     }
@@ -262,6 +266,25 @@ impl VvcSeiMessages {
         }
         match self.array_signal_at(offset)? {
             ArraySignal::Shutter(sii) => Some(sii),
+            _ => None,
+        }
+    }
+
+    /// Complete H.274 §8.32 prefix syntax including cancellation. The offset
+    /// is relative to the entire NAL's RBSP even for nested declarations.
+    pub fn source_picture_timing_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<VvcDisplayUpdate<super::VvcSourcePictureTiming>> {
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::SourcePictureTimingInfo
+        ) {
+            return None;
+        }
+        match self.array_signal_at(offset)? {
+            ArraySignal::SourceTiming(update) => Some(update),
             _ => None,
         }
     }

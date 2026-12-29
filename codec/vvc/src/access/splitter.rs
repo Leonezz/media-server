@@ -207,6 +207,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn content_colour_volume_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.volume.source(layer, true)
     }
+    /// Local SPTI, including partial scope and cancellation. The index
+    /// is in the physical AU before projection and the offset in the NAL's logical RBSP.
+    pub fn source_picture_timing_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.source_timing.source(layer, true)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
