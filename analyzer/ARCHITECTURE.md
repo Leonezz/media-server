@@ -1071,6 +1071,9 @@ The decoder preserves the active coded colour description. The input reader
 exposes the colour declaration for the exact sample description. Playback
 resolves missing fields and owns range expansion, gamut conversion and HDR
 mapping for the SDR preview. Probes and thumbnails use the same conversion.
+Studio-range sRGB with identity coefficients requires three full-resolution
+planes and an unambiguous range. Expand G, B and R at native precision
+before converting to the display depth.
 Keep conflicting declarations visible and flag unsupported transforms as
 approximate. Never feed display-mapped RGB into sample or filter analysis.
 
@@ -1111,6 +1114,12 @@ and preserves a missing or unverifiable dependency at the requested depth.
   A projected subset may lack the original declaration. Inspection keeps the
   coded exponent and mantissa fields at their physical bit positions, including
   shared camera parameters and emulation prevention bytes.
+  [Display properties](../codec/vvc/src/output/display.rs) advance per layer
+  when a picture leaves the DPB for output. Keep the local SEI position
+  with the producing access unit and the selected carrier with its active
+  state. A partial subpicture update leaves whole-picture results unknown.
+  On SARI cancellation use the producer's active VUI. The query preserves
+  the coded sample grid even when the bitstream declares a rotation.
   A constrained RASL encoding indication (H.266 §D.10.2) must cover the
   first picture of the CVSS AU and persists through the CVS. Picture
   assembly checks DMVR and reference wraparound. Reference binding checks
@@ -1170,6 +1179,10 @@ and preserves a missing or unverifiable dependency at the requested depth.
   [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
   picture and inter-layer slots before a picture can become a reference.
+  For two direct inter-layer references at the same POC, each active
+  list slot retains its own layer, prediction weights and scaling window.
+  Temporal prediction requires a compatible unscaled collocated picture.
+  The other reference can still be resampled during prediction.
   The deblocking pass uses the original coding and transform boundaries
   and the reconstructed subblock motion field.
   [Coding unit capture](decode/src/elementary/vvc_blocks.rs) maps luma leaves

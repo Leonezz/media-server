@@ -202,7 +202,7 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 
 桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 均可用原生 Rust 解码器重建这两种视频。命令行用 `--picture` 选编码画面，用 `--display` 选某次显示。确认 AV2 裸流、AV02 IVF 或自带初始化信息的 MP4 文件包含完整 AV2 码流时，可给 `yams-probe` 或 `yams-analyzer` 加上 `--av2-complete-stream`，显示结尾仍在等待的画面。对截取的片段保留默认设置。AV2 预览可从参数齐全的开环关键帧或随机访问切换帧（RAS）起播。若起播画面声明了长期参考，同一时间单元须在它之前以隐藏关键帧提供这些参考。只有从开环关键帧起播的流会跳过前导画面。这两类起点都不算闭环关键帧。对本地 VVC Annex B 文件，可在 `yams-probe` 命令或 `yams-analyzer` 启动时加上 `--vvc-operating-point OLS:HTID`，指定输出层集和最高时间层。可检查层间参考，预览符合条件的多层画面，包括引用低分辨率层的画面。两种编码都能查看像素值和直方图、核对受支持的画面哈希。用 `video trace` 可追踪受支持的 VVC 无残差平移预测、AV2 整帧复制（BRU）和平移预测。双参考等权平均时，还可分别查看最终舍入前的两路输入和滤波系数。还可检查受支持 AV2 和 VVC 画面的亮度块与运动矢量。AV2 显示刷新前的参考槽位和缩放前的矢量，VVC 显示编码单元和解码端细化前的矢量，包括仿射预测和 SbTMVP 的 4×4 运动格点。用 `video refs --mode used` 查看实际引用的画面，加上 `--direction users` 可反查哪些画面引用了当前画面。
 
-用 `yams-probe query annotations input.vvc` 追溯对象遮罩和边界框的来源。对于 MP4 中的 AV2，`query displays` 会在 `mp4_visual_groups` 中列出逐样本的像素宽高比和净孔径。要保留这些分组，请选 MP4 导出。如果片段只使用一个样本项、未加密、没有关联透明度轨且无需保留画幅分组，可用桌面导出对话框或 [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b) 提取 AV2 裸流。
+用 `yams-probe query annotations input.vvc` 追溯对象遮罩和边界框的来源。用 `yams-probe query displays input.vvc` 按显示顺序检查旋转、镜像和样本宽高比。对于 MP4 中的 AV2，`query displays` 会在 `mp4_visual_groups` 中列出逐样本的像素宽高比和净孔径。要保留这些分组，请选 MP4 导出。如果片段只使用一个样本项、未加密、没有关联透明度轨且无需保留画幅分组，可用桌面导出对话框或 [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b) 提取 AV2 裸流。
 
 [查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵) · [Analyzer 输入与示例](docs/reference.md#vvc-av2)
 
