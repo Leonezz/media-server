@@ -1,10 +1,12 @@
 //! Access-unit continuity is checked before looking up a channel.
 //! Never substitute the first channel for an unresolved second one.
+mod fd;
+pub use fd::FdHistory;
+
 use super::{
     AACCodecError, AACCodecResult, ChannelPrefix, ChannelSlot, CoreElement, CoreMode, Division,
     Element, Extension, FdChannel, FdTools, FrameElement, FrameEnd, IcsInfo, LpdPrefix,
-    SecondChannel, SpectralWindow, Spectrum, UsacConfig, UsacFrame, extension::PreRoll,
-    spectral::Model,
+    SecondChannel, Spectrum, UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
 };
 
 use crate::mpeg4_configuration::usac_specific_config::{
@@ -25,7 +27,7 @@ pub(super) enum Previous<'a> {
     Pending(CoreMode),
     Fd {
         info: IcsInfo,
-        window: Option<&'a SpectralWindow>,
+        window: Option<Model<'a>>,
     },
     Lpd(&'a LpdPrefix),
 }
@@ -33,7 +35,7 @@ pub(super) enum Previous<'a> {
 impl<'a> Previous<'a> {
     pub(super) fn window(self) -> Option<Model<'a>> {
         match self {
-            Self::Fd { window, .. } => window.map(Model::Window),
+            Self::Fd { window, .. } => window,
             Self::Lpd(lpd) => lpd.last_model(),
             Self::Unknown | Self::Pending(_) => None,
         }
@@ -136,12 +138,27 @@ impl FrameLayout {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Reference<'a> {
+    Parsed(&'a UsacFrame),
+    Frequency(&'a FdHistory),
+}
+
+impl Reference<'_> {
+    fn complete(self) -> bool {
+        match self {
+            Self::Parsed(frame) => frame.end == FrameEnd::Aligned,
+            Self::Frequency(_) => true,
+        }
+    }
+}
+
 /// The caller owns track, configuration and sequence continuity. Only
 /// supply the immediately preceding successful AU. Discontinuities start cold.
 #[derive(Clone, Copy)]
 pub struct FrameContext<'a> {
     pub(super) config: &'a UsacConfig,
-    previous: Option<&'a UsacFrame>,
+    previous: Option<Reference<'a>>,
 }
 
 impl<'a> FrameContext<'a> {
@@ -154,7 +171,18 @@ impl<'a> FrameContext<'a> {
 
     /// Never use the history of a displaced channel or a different transform.
     pub fn with_previous(mut self, frame: &'a UsacFrame) -> Self {
-        self.previous = frame.compatible_with(self.config).then_some(frame);
+        self.previous = frame
+            .compatible_with(self.config)
+            .then_some(Reference::Parsed(frame));
+        self
+    }
+
+    /// Use the last committed FD models only for the same slot layout.
+    pub fn with_fd_history(mut self, history: &'a FdHistory) -> Self {
+        self.previous = history
+            .layout
+            .matches(self.config)
+            .then_some(Reference::Frequency(history));
         self
     }
 
@@ -166,7 +194,7 @@ impl<'a> FrameContext<'a> {
                 // With an uninterrupted stream and unchanged configuration,
                 // the embedded children prime random access only (§7.18).
                 // They are still parsed on their own cold history.
-                if self.previous.is_some_and(|p| p.end == FrameEnd::Aligned)
+                if self.previous.is_some_and(Reference::complete)
                     && !roll.apply_crossfade
                     && roll.config.as_ref().is_none_or(|c| &c.value == self.config)
                 {
@@ -178,7 +206,7 @@ impl<'a> FrameContext<'a> {
                 match roll.access_units.last() {
                     Some(last) => Self {
                         config: active.config,
-                        previous: Some(last),
+                        previous: Some(Reference::Parsed(last)),
                     },
                     None => active,
                 }
@@ -188,7 +216,10 @@ impl<'a> FrameContext<'a> {
 
     pub(super) fn layout(self) -> Arc<FrameLayout> {
         if let Some(previous) = self.previous {
-            return Arc::clone(&previous.layout);
+            return Arc::clone(match previous {
+                Reference::Parsed(frame) => &frame.layout,
+                Reference::Frequency(history) => &history.layout,
+            });
         }
         Arc::new(FrameLayout {
             frame_length: self.config.frame_length(),
@@ -199,7 +230,10 @@ impl<'a> FrameContext<'a> {
     }
 
     fn prior_slot(self, index: usize) -> Option<&'a FrameElement> {
-        self.previous?.elements.get(index)
+        match self.previous? {
+            Reference::Parsed(frame) => frame.elements.get(index),
+            Reference::Frequency(_) => None,
+        }
     }
 
     pub(super) fn sbr(self, index: usize) -> Option<&'a super::SbrPrefix> {
@@ -210,9 +244,16 @@ impl<'a> FrameContext<'a> {
     }
 
     pub(super) fn core(self, index: usize) -> CoreContext<'a> {
-        let previous = match self.prior_slot(index) {
-            Some(FrameElement::Channel { core, .. }) => Some(&core.element),
-            _ => None,
+        let previous = match self.previous {
+            Some(Reference::Frequency(history)) => {
+                history.slots.get(index).map(CoreReference::Frequency)
+            }
+            _ => match self.prior_slot(index) {
+                Some(FrameElement::Channel { core, .. }) => {
+                    Some(CoreReference::Parsed(&core.element))
+                }
+                _ => None,
+            },
         };
         CoreContext {
             config: self.config,
@@ -221,24 +262,35 @@ impl<'a> FrameContext<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CoreReference<'a> {
+    Parsed(&'a CoreElement),
+    Frequency(&'a fd::FdSlot),
+}
+
 /// Slot selection is complete before inspecting either channel.
 #[derive(Clone, Copy)]
 pub(super) struct CoreContext<'a> {
     pub(super) config: &'a UsacConfig,
-    previous: Option<&'a CoreElement>,
+    previous: Option<CoreReference<'a>>,
 }
 impl<'a> CoreContext<'a> {
     pub(super) fn history(self, side: Side) -> Previous<'a> {
-        match (self.previous, side) {
-            (Some(CoreElement::Single(ch) | CoreElement::Pair { first: ch, .. }), Side::First) => {
+        let previous = match self.previous {
+            Some(CoreReference::Frequency(slot)) => return slot.history(side),
+            Some(CoreReference::Parsed(core)) => core,
+            None => return Previous::Unknown,
+        };
+        match (previous, side) {
+            (CoreElement::Single(ch) | CoreElement::Pair { first: ch, .. }, Side::First) => {
                 self.channel(ch)
             }
-            (Some(CoreElement::Lfe(fd)), Side::First) => self.fd(fd, None),
+            (CoreElement::Lfe(fd), Side::First) => self.fd(fd, None),
             (
-                Some(CoreElement::Pair {
+                CoreElement::Pair {
                     first,
                     second: Some(second),
-                }),
+                },
                 Side::Second,
             ) => match second {
                 SecondChannel::Pending(mode) => match first.shared_ics() {
@@ -275,7 +327,7 @@ impl<'a> CoreContext<'a> {
             Some(last) if last.lines().checked_mul(windows.len()) == Some(samples) => {
                 Previous::Fd {
                     info,
-                    window: Some(last),
+                    window: Some(Model::Window(last)),
                 }
             }
             _ => Previous::Unknown,

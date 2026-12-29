@@ -73,6 +73,15 @@ fn each_channel_continues_only_its_own_model() {
     let (partial, tree) = checked(PAIR, left_reset);
     let (l, r) = stereo_channels(&partial);
     assert!(l.is_complete() && !r.is_complete());
+    let config = UsacConfig::decode_exact(PAIR).unwrap();
+    assert!(partial.fd_history(&config).is_none());
+    assert!(checked(PAIR, MIXED).0.fd_history(&config).is_none());
+    let saved = first.fd_history(&config).unwrap();
+    let from_saved = FrameContext::new(&config).with_fd_history(&saved);
+    assert_eq!(
+        UsacFrame::decode_with_exact(both.as_slice(), from_saved).unwrap(),
+        after(PAIR, &first, both).0
+    );
     assert!(
         tree.find_by_path("second_channel.fd_channel_stream.fac_data_present")
             .is_none()
