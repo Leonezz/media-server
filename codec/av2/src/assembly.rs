@@ -9,9 +9,11 @@
 pub(crate) mod config;
 mod metadata;
 mod output;
+mod selection;
 mod unit;
 
 pub use crate::frame::Av2Output;
+pub use crate::ops::Av2LocalOperatingPoint;
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{Av2Continuation, Av2FrameInfo},
@@ -22,6 +24,7 @@ use crate::{
 pub use config::Av2FrameConfig;
 pub use metadata::Av2MetadataSource;
 pub use output::{Av2ImplicitOutputs, Av2OutputOrder};
+pub use selection::{Av2OperatingPointAssembler, Av2OperatingPointSelection};
 use std::{ops::Range, sync::Arc};
 use thiserror::Error;
 
@@ -112,6 +115,14 @@ pub enum Av2AssemblyError {
         "operating point {index} in set {id} violates a layer, key-frame or profile/level constraint"
     )]
     OperatingPoint { id: u8, index: u8 },
+    #[error("local operating point {index} in set {id} for X{x} is not active")]
+    MissingOperatingPoint { x: u8, id: u8, index: u8 },
+    #[error("operating point extraction requires consecutive source units and a decodable entry")]
+    OperatingPointHistory,
+    #[error("operating point extraction changed references or display hints")]
+    OperatingPointDependency,
+    #[error("local operating point extraction requires a single extended layer")]
+    OperatingPointLayers,
     #[error("invalid or inconsistent display crop")]
     InvalidCrop,
 }
@@ -369,7 +380,8 @@ impl Av2TemporalUnit {
     /// Active OPS colours after all declarations in this TU, for points
     /// targeting at least one of its extended layers. Sorted by declaring
     /// extended layer, OPS ID and point index. Use [`Av2OperatingPointColor::applies_to`]
-    /// for a particular picture. Later updates cannot change the selection.
+    /// for a particular picture. An extracted TU exposes only the selected
+    /// point's colour. Later updates cannot change the selection.
     pub fn operating_point_colors(&self) -> &[Av2OperatingPointColor] {
         &self.operating_point_colors
     }
@@ -588,7 +600,7 @@ impl Av2TemporalAssembler {
                 if records.is_empty() {
                     return Err(Av2AssemblyError::MissingOutput.at(first_obu_offset));
                 }
-                self.assemble(records, bytes)
+                self.assemble(records, bytes, None)
             },
         );
         self.commit(result)
@@ -598,6 +610,7 @@ impl Av2TemporalAssembler {
         &mut self,
         obus: Vec<Av2LocatedObu>,
         bytes: usize,
+        extraction: Option<selection::Extraction<'_>>,
     ) -> Av2CodecResult<Av2TemporalUnit> {
         if self.input == Input::Recording && self.parameters.starts_access(&obus) {
             // A recording can begin with one or more inspectable TUs whose
@@ -613,6 +626,7 @@ impl Av2TemporalAssembler {
             bytes,
             &mut self.parameters,
             self.input == Input::RandomAccess,
+            extraction,
         )?;
         output::validate(&mut self.parameters, &unit)?;
         Ok(unit)
@@ -780,7 +794,7 @@ impl Av2TemporalAssembler {
         self.budget = AssemblyBudget::default();
         let records = std::mem::take(&mut self.pending);
         let bytes = std::mem::take(&mut self.encoded_len);
-        let result = self.assemble(records, bytes);
+        let result = self.assemble(records, bytes, None);
         self.commit(result).map(Some)
     }
 

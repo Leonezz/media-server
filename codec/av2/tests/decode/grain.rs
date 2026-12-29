@@ -617,6 +617,14 @@ fn invalid_grain_bindings_and_second_applications_are_rejected() {
 }
 
 pub(super) fn avm_output(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<u8> {
+    avm_output_for_point(units, mode, None)
+}
+
+pub(super) fn avm_output_for_point(
+    units: &[Av2TemporalUnit],
+    mode: OutputMode,
+    point: Option<codec_av2::ops::Av2LocalOperatingPoint>,
+) -> Vec<u8> {
     use std::{
         io::Write,
         process::{Command, Stdio},
@@ -643,6 +651,14 @@ pub(super) fn avm_output(units: &[Av2TemporalUnit], mode: OutputMode) -> Vec<u8>
         .arg(format!("--output-bit-depth={}", seq.bit_depth()));
     if mode == OutputMode::Reconstruction {
         cmd.arg("--skip-film-grain");
+    }
+    if let Some(p) = point {
+        cmd.arg("--all-layers").arg(format!(
+            "--select-local-ops={},{},{}",
+            p.xlayer_id(),
+            p.ops_id(),
+            p.op_index()
+        ));
     }
     let mut child = cmd
         .args(["-o", "-", "-"])

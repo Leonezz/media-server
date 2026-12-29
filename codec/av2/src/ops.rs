@@ -31,6 +31,46 @@ const OPS_COUNT_BITS: u32 = 3;
 const MAX_POINTS: u8 = (1 << OPS_COUNT_BITS) - 1;
 const INTENT_BITS: u32 = 7;
 
+/// A fixed local operating point (§6.10.1), independent of the location or
+/// lifetime of any declaration that occupies the selected slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Av2LocalOperatingPoint {
+    xlayer_id: u8,
+    ops_id: u8,
+    op_index: u8,
+}
+
+impl Av2LocalOperatingPoint {
+    pub fn try_new(xlayer_id: u8, ops_id: u8, op_index: u8) -> Av2CodecResult<Self> {
+        if xlayer_id >= GLOBAL_XLAYER_ID {
+            return Err(Av2CodecError::invalid("obu_xlayer_id", xlayer_id));
+        }
+        if ops_id >= 1 << OPS_ID_BITS {
+            return Err(Av2CodecError::invalid("ops_id", ops_id));
+        }
+        if op_index >= MAX_POINTS {
+            return Err(Av2CodecError::invalid("op_index", op_index));
+        }
+        Ok(Self {
+            xlayer_id,
+            ops_id,
+            op_index,
+        })
+    }
+
+    pub const fn xlayer_id(self) -> u8 {
+        self.xlayer_id
+    }
+
+    pub const fn ops_id(self) -> u8 {
+        self.ops_id
+    }
+
+    pub const fn op_index(self) -> u8 {
+        self.op_index
+    }
+}
+
 // §5.11 has no extension within an individual point. Both aggregate and
 // per-layer PTL take 16 bits. The longest colour selector plus range is
 // longer than the explicit triplet. Each UVLC has at most 31 leading zeros.

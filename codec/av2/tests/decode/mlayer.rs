@@ -6,7 +6,10 @@
 
 use super::*;
 use codec_av2::{
-    assembly::{Av2AssemblyError, Av2Output, Av2OutputOrder},
+    assembly::{
+        Av2AssemblyError, Av2LocalOperatingPoint, Av2OperatingPointAssembler, Av2Output,
+        Av2OutputOrder,
+    },
     decode::{ReconstructionHistory, check_unit},
     errors::Av2CodecError,
     frame::{Av2FrameContext, Av2FrameInfo, Av2FrameSources, Av2ReferenceSources},
@@ -1207,5 +1210,211 @@ fn every_embedded_layer_matches_the_independent_decoder() {
         for (a, b) in actual.chunks(64).zip(reference.chunks(64)) {
             assert_eq!(a, b);
         }
+    }
+}
+
+fn extracted(data: &[u8], choice: Av2LocalOperatingPoint) -> Vec<Av2TemporalUnit> {
+    extract(data, &mut Av2OperatingPointAssembler::new(choice)).unwrap()
+}
+
+fn extract(
+    data: &[u8],
+    point: &mut Av2OperatingPointAssembler,
+) -> Result<Vec<Av2TemporalUnit>, Av2CodecError> {
+    let mut source = Av2TemporalAssembler::default();
+    let mut result = Vec::new();
+    let mut offset = 0;
+    for obu in Av2ObuStream::decode_exact(data).unwrap().obus {
+        let size = obu.encoded_len();
+        if let Some(original) = source.push(offset, obu).unwrap() {
+            result.extend(point.select(&source, &original)?.unit);
+        }
+        offset += size;
+    }
+    let last = source.finish().unwrap().unwrap();
+    result.extend(point.select(&source, &last)?.unit);
+    source.finish_bitstream().unwrap();
+    point.clone().finish_bitstream()?;
+    Ok(result)
+}
+
+// Disjoint points, one independent CLK in each M, followed by an M1
+// SEF. Both retain the same base-layer LCR, OPS and sequence header.
+fn disjoint_points() -> Vec<u8> {
+    let mut input = dependencies()[..75].to_vec();
+    input[25] = 0x37; // M1 references itself, not M0.
+    input.splice(8..17, [11, 0x48, 2, 0, 0, 2, 0, 0x44, 2, 0, 0x84, 0x40]);
+    key(&mut input, 1, 5);
+    input.extend([1, 8, 4, 0xb0, 0x20, 0xe8, 0x0c]);
+    input
+}
+
+#[test]
+fn local_point_above_base_keeps_shared_headers_and_the_original_sef_producer() {
+    let input = disjoint_points();
+    let all = units(&input);
+    assert_eq!(rendered(&all, OutputMode::Display).0, [0, 1, 1]);
+    for (index, shown, digest) in [
+        (
+            0,
+            &[0][..],
+            "8f0991c1367e1ab3ad03723e0a33e05951cf8e41a017b37d80d0db591ad3e840",
+        ),
+        (
+            1,
+            &[0, 0][..],
+            "c897f679ffc32c49ae05fca7fb6fb1c9fadf6ee8e90d48f4067edf9a555bd562",
+        ),
+    ] {
+        let selected = extracted(
+            &input,
+            Av2LocalOperatingPoint::try_new(0, 0, index).unwrap(),
+        );
+        assert_eq!(selected[0].frames()[0].header().mlayer_id(), index);
+        assert_eq!(selected[0].frames()[0].config().sequence_offset(), 20);
+        assert_eq!(selected[0].obus().len(), 5);
+        for (retained, original) in selected[0].obus()[..4].iter().zip(all[0].obus()) {
+            assert_eq!(retained.offset, original.offset);
+            assert_eq!(retained.obu, original.obu);
+        }
+        let (ids, pixels) = rendered(&selected, OutputMode::Display);
+        assert_eq!(ids, shown);
+        assert_eq!(format!("{:x}", Sha256::digest(pixels)), digest);
+    }
+}
+
+fn temporal_points(cold: bool) -> Vec<u8> {
+    let data = include_bytes!("../data/avm-leading-t3.obu");
+    let start = if cold { 77 } else { 0 };
+    // Point 0 selects T0. Point 1 includes T3 and the leading pictures.
+    let points = [
+        0x0e, 0x48, 0x0b, 0, 0, 2, 0, 0x44, 2, 0, 0x7c, 2, 0, 0x44, 0x40,
+    ];
+    [&data[start..start + 2], &points, &data[start + 2..]].concat()
+}
+
+#[test]
+fn local_point_replays_tip_and_empty_temporal_units_in_display_order() {
+    let choice = Av2LocalOperatingPoint::try_new(0, 0, 0).unwrap();
+    let base = extracted(TIP, choice);
+    assert_eq!(base.len(), 3);
+    let (ids, pixels) = rendered(&base, OutputMode::Display);
+    assert_eq!(ids, [0, 1, 2]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(pixels)),
+        "b0840e080d857f89a74c6edbc51b5d8052d38283db9a71bf68640ebe29e6d212"
+    );
+    // M1 refreshes omitted by the sole declared point leave additional
+    // unused reference candidates. The two TIP producers stay unchanged.
+    let (ids, pixels) = rendered(&extracted(TIE, choice), OutputMode::Display);
+    assert_eq!(ids.len(), 10);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(pixels)),
+        "8168b59964be41e363bb59a4de07f4adc2cde35eeaf5218bce29b4b0e40f4151"
+    );
+    for (cold, index, count, digest) in [
+        (
+            false,
+            0,
+            2,
+            "b11d50f8c95ddee4466cf06f012480fb1f2702b9673c584a79f5fc9a4552a0a5",
+        ),
+        (
+            true,
+            0,
+            1,
+            "351db9d0cef2717451bba0d17f075b803d2659a36bafbf8c427a8e172b4c6de6",
+        ),
+        (
+            false,
+            1,
+            12,
+            "25fc3177d9387f6317926611e3097c17d4d81846ecc5599df58733e542babfcb",
+        ),
+        (
+            true,
+            1,
+            4,
+            "fd01774b798dbc4cdd19b4d11521e3a70a292621caa965021701440c5f4214aa",
+        ),
+    ] {
+        let choice = Av2LocalOperatingPoint::try_new(0, 1, index).unwrap();
+        let selected = extracted(&temporal_points(cold), choice);
+        let (shown, pixels) = rendered(&selected, OutputMode::Display);
+        assert_eq!(shown.len(), count, "cold={cold} index={index}");
+        assert_eq!(format!("{:x}", Sha256::digest(pixels)), digest);
+    }
+}
+
+#[test]
+#[ignore = "requires AVM 1.0.0 avmdec on PATH"]
+fn local_point_matches_avm_selection_on_the_unfiltered_original() {
+    let base = Av2LocalOperatingPoint::try_new(0, 0, 0).unwrap();
+    let compare = |data: &[u8], choice| {
+        let selected = extracted(data, choice);
+        let (_, actual) = rendered(&selected, OutputMode::Display);
+        let reference =
+            grain::avm_output_for_point(&units(data), OutputMode::Display, Some(choice));
+        assert_eq!(actual.len(), reference.len());
+        assert!(actual == reference, "{choice:?}");
+    };
+    for data in [
+        TIP,
+        SCALED,
+        SCALED_EDGE,
+        SCALED_WIDE,
+        SCALED_WARP,
+        MONO_LAYERS,
+        ORDERING,
+        TIE,
+        &reordered_tip(),
+        &coincident_tip(),
+    ] {
+        compare(data, base);
+    }
+    for index in [0, 1] {
+        compare(
+            &disjoint_points(),
+            Av2LocalOperatingPoint::try_new(0, 0, index).unwrap(),
+        );
+        for cold in [false, true] {
+            compare(
+                &temporal_points(cold),
+                Av2LocalOperatingPoint::try_new(0, 1, index).unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn local_point_rejects_a_replaced_producer_and_conflicting_point_maps() {
+    let base = Av2LocalOperatingPoint::try_new(0, 0, 0).unwrap();
+    let mut duplicate = TIP[..74].to_vec();
+    // Two independent keys with identical bytes and hint, both in slot
+    // zero. The M0 SEF would silently switch from the second to the first.
+    key(&mut duplicate, 1, 0);
+    duplicate.extend([1, 8, 3, 0x30, 0xc0, 0x0c]);
+    let unit = units(&duplicate);
+    let (shown, _) = rendered(&unit, OutputMode::Display);
+    assert_eq!(shown, [0, 1, 1]);
+    // The ordinary TIE fixture has no point selecting both layers. Add
+    // one: the TIP at original byte 313 now has conflicting §6.4.1 lists.
+    let both = &[12, 0x48, 2, 0, 0, 2, 0, 0x44, 3, 0, 0xc4, 0x40, 0x40];
+    let conflict = [&TIE[..8], both, &TIE[17..]].concat();
+    for (data, expected_offset) in [(&duplicate, 109), (&conflict, 317)] {
+        let mut point = Av2OperatingPointAssembler::new(base);
+        let err = extract(data, &mut point).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Av2CodecError::Assembly {
+                    problem: Av2AssemblyError::OperatingPointDependency,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.assembly_offset(), Some(expected_offset));
+        assert_eq!(point.parameter_offsets().count(), 0);
     }
 }

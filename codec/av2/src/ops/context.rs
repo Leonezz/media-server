@@ -671,6 +671,15 @@ impl Av2OperatingPointContext {
         Ok(Some(set.source))
     }
 
+    /// The unfiltered decoder view need not be a declared operating
+    /// point (§6.4.1). Recognize a distinct selection of this frame
+    /// before allowing unused reference candidates from that view.
+    pub(crate) fn has_other_map(&self, header: Av2ObuHeader, selected: &Av2OpsMlayerInfo) -> bool {
+        self.maps(header.xlayer_id()).any(|(_, map)| {
+            map.info != *selected && map.info.includes(header.mlayer_id(), header.tlayer_id())
+        })
+    }
+
     /// Resolve the retained map of a specific point, including its original
     /// declaration when a different OPS was subsequently changed or cleared.
     pub fn layer_map(

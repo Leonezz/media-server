@@ -3,7 +3,9 @@
 //! local set emitted by AVM with two sets of three operating points.
 use bytes::Bytes;
 use codec_av2::{
-    assembly::{Av2AssemblyError, Av2TemporalAssembler},
+    assembly::{
+        Av2AssemblyError, Av2LocalOperatingPoint, Av2OperatingPointAssembler, Av2TemporalAssembler,
+    },
     content::{Av2Color, Av2ColorDescriptionIdc},
     errors::{Av2CodecError, Av2CodecResult},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, Av2ObuType as Kind, GLOBAL_XLAYER_ID as G},
@@ -2141,6 +2143,7 @@ fn multistream_allocations_apply_in_addition_to_the_native_level() {
 
 // §6.10.1. Local ID 1, BT.709 preset, full range. The point selects
 // embedded and temporal layer zero. The second vector changes range only.
+const COLOR_PAIR: &[u8] = &[13, 0x48, 10, 0, 4, 3, 0x30, 4, 0x40, 3, 0x20, 4, 0x40, 0x40];
 const COLOR_FULL: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x30, 4, 0x40, 0x40];
 const COLOR_STUDIO: &[u8] = &[9, 0x48, 9, 0, 4, 3, 0x20, 4, 0x40, 0x40];
 
@@ -2314,7 +2317,7 @@ fn active_colors_obey_independent_namespaces_point_indices_and_global_masks() {
     // No per-layer PTL or embedded maps. Only the 31-bit global mask
     // identifies the target layers, even though the per-layer list is empty.
     let global = |mask: u8| obu(&[12, 0xc8, 31, 9, 0, 4, 5, 0x30, 0, 0, 0, mask << 3, 0x40]);
-    let pair = obu(&[13, 0x48, 10, 0, 4, 3, 0x30, 4, 0x40, 3, 0x20, 4, 0x40, 0x40]);
+    let pair = obu(COLOR_PAIR);
     let mut second = COLOR_FULL.to_vec();
     second[2] = 0x11;
     let mut a = Av2TemporalAssembler::default();
@@ -2539,4 +2542,322 @@ fn scope_rejects_stale_unrelated_and_empty_units_even_at_the_same_position() {
     assert!(a.operating_point_scope(&next).is_none());
     b.reset();
     assert!(b.operating_point_scope(&other).is_none());
+}
+
+fn selection(x: u8, set: u8, index: u8) -> Av2OperatingPointAssembler {
+    Av2OperatingPointAssembler::new(Av2LocalOperatingPoint::try_new(x, set, index).unwrap())
+}
+
+#[test]
+fn local_point_checks_choice_identity_continuity_and_recovery() {
+    for invalid in [(G, 0, 0), (0, 16, 0), (0, 0, 7)] {
+        assert!(Av2LocalOperatingPoint::try_new(invalid.0, invalid.1, invalid.2).is_err());
+    }
+    let max = selection(30, 15, 6).choice();
+    assert_eq!((max.xlayer_id(), max.ops_id(), max.op_index()), (30, 15, 6));
+
+    let mut a = Av2TemporalAssembler::default();
+    let mut branch = a.clone();
+    let mut point = selection(0, 1, 0);
+    let start = || vec![obu(SIMPLE), sequence(), key()];
+    let first = a.assemble_external_unit(900, start()).unwrap();
+    let other = branch.assemble_external_unit(900, start()).unwrap();
+    assert!(matches!(
+        point.select(&a, &other),
+        Err(Av2CodecError::Assembly {
+            offset: 900,
+            problem: Av2AssemblyError::OperatingPointHistory
+        })
+    ));
+    let result = point.select(&a, &first).unwrap();
+    assert_eq!(result.source.set, source(900, false));
+    assert_eq!(result.source, result.layer_map.origin);
+    assert_eq!(result.frame_indices, [0]);
+    let second = a.assemble_external_unit(200, vec![regular()]).unwrap();
+    let mut skipped = point.clone();
+    let next = point.select(&a, &second).unwrap().unit.unwrap();
+    assert!(next.follows(&result.unit.unwrap().position()));
+    assert!(selection(0, 1, 0).select(&a, &second).is_err());
+    let third = a.assemble_external_unit(1000, start()).unwrap();
+    assert!(skipped.select(&a, &third).is_err());
+    assert!(point.select(&a, &second).is_err());
+    assert!(
+        point
+            .select(&a, &third)
+            .unwrap()
+            .unit
+            .unwrap()
+            .is_closed_random_access()
+    );
+    // A signalled all-zero mask differs from a missing point.
+    let mut full = a.clone();
+    let mut selected = point.clone();
+    let empty = full
+        .assemble_external_unit(500, vec![obu(EMPTY_MAP), regular()])
+        .unwrap();
+    let empty = selected.select(&full, &empty).unwrap();
+    assert!(empty.obu_indices.is_empty());
+    assert!(empty.unit.is_none());
+    assert_eq!(empty.source.set, source(500, false));
+    for reset in [CLEAR, RESET] {
+        let mut full = a.clone();
+        let mut selected = point.clone();
+        let unit = full
+            .assemble_external_unit(400, vec![obu(reset), regular()])
+            .unwrap();
+        assert!(matches!(
+            selected.select(&full, &unit),
+            Err(Av2CodecError::Assembly {
+                offset: 400,
+                problem: Av2AssemblyError::MissingOperatingPoint {
+                    x: 0,
+                    id: 1,
+                    index: 0
+                }
+            })
+        ));
+        assert_eq!(selected.parameter_offsets().count(), 0);
+    }
+    assert!(matches!(
+        selection(0, 1, 1).select(&a, &third),
+        Err(Av2CodecError::Assembly {
+            offset: 1000,
+            problem: Av2AssemblyError::MissingOperatingPoint { index: 1, .. }
+        })
+    ));
+    let mut fresh = Av2TemporalAssembler::default();
+    let no_ops = fresh
+        .assemble_external_unit(1200, vec![sequence(), key()])
+        .unwrap();
+    assert!(matches!(
+        selection(0, 0, 0).select(&fresh, &no_ops),
+        Err(Av2CodecError::Assembly {
+            problem: Av2AssemblyError::MissingOperatingPoint { .. },
+            ..
+        })
+    ));
+    let multi = include_bytes!("data/avm-x-closed.obu");
+    let mut fresh = Av2TemporalAssembler::default();
+    let first = fresh
+        .assemble_external_unit(2, sample(&multi[2..89]))
+        .unwrap();
+    assert!(matches!(
+        selection(0, 0, 0).select(&fresh, &first),
+        Err(Av2CodecError::Assembly {
+            problem: Av2AssemblyError::OperatingPointLayers,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn local_point_preserves_native_offsets_across_jumps_and_dropped_obus() {
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    for x in [0, 3] {
+        let mut a = Av2TemporalAssembler::default();
+        let mut point = selection(x, 0, 0);
+        let mut offset = 500;
+        let mut records = sample(&data[..86]);
+        // M1 padding is omitted. The M0 sequence and frame retain the
+        // original byte positions. The delimiter and local LCR remain.
+        records.insert(3, obu(&[2, 0xe4, 0x20]));
+        for record in records {
+            let h = record.header();
+            let record = if x == 0 || h.obu_type == Kind::TemporalDelimiter {
+                record
+            } else {
+                Av2Obu::try_new(
+                    Av2ObuHeader::try_new(h.obu_type, h.tlayer_id(), Some((h.mlayer_id(), x)))
+                        .unwrap(),
+                    record.payload().clone(),
+                )
+                .unwrap()
+            };
+            let size = record.encoded_len();
+            assert!(a.push(offset, record).unwrap().is_none());
+            offset += size + 3;
+        }
+        let original = a.push(offset, obu(&data[..2])).unwrap().unwrap();
+        let result = point.select(&a, &original).unwrap();
+        assert_eq!(result.source.set.xlayer_id, x);
+        assert_eq!(result.source.set.offset, original.obus()[2].offset);
+        assert_eq!(result.obu_indices, [0, 1, 2, 4, 5]);
+        assert_eq!(result.frame_indices, [0]);
+        let selected = result.unit.unwrap();
+        assert!(selected.has_explicit_delimiter());
+        for (record, i) in selected.obus().iter().zip(result.obu_indices) {
+            assert_eq!(record.offset, original.obus()[i].offset);
+            assert_eq!(record.obu, original.obus()[i].obu);
+        }
+        assert_eq!(
+            selected.frames()[0].config().sequence_offset(),
+            original.obus()[4].offset
+        );
+        assert_eq!(selected.frames()[0].obu_range(), 4..5);
+        assert_eq!(original.frames().len(), 2);
+        assert_eq!(original.frames()[0].obu_range(), 5..6);
+        assert_eq!(
+            selected.encoded_len(),
+            selected
+                .obus()
+                .iter()
+                .map(|r| r.obu.encoded_len())
+                .sum::<usize>()
+        );
+    }
+}
+
+#[test]
+fn local_point_commits_header_only_tus_without_advancing_pictures() {
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    let mut a = Av2TemporalAssembler::default();
+    let mut p = selection(0, 1, 0);
+    let ext = [obu(SIMPLE)];
+    a.install_external_parameters(2000, &ext).unwrap();
+    p.install_external_parameters(2000, &ext).unwrap();
+    let first = a.assemble_external_unit(2, sample(&data[2..74])).unwrap();
+    let result = p.select(&a, &first).unwrap();
+    assert_eq!(result.source.set, source(2000, true));
+    let start = result.unit.unwrap();
+    assert!(!start.has_explicit_delimiter());
+    let mut headers = vec![obu(COLOR_FULL), obu(&data[17..42])];
+    headers.extend(sample(&data[74..86]));
+    let omitted = a.assemble_external_unit(100, headers).unwrap();
+    let none = p.select(&a, &omitted).unwrap();
+    assert!(none.unit.is_none());
+    assert_eq!(none.obu_indices, [0, 1]);
+    assert!(none.frame_indices.is_empty());
+    assert_eq!(none.source.set, source(100, false));
+    assert!(p.parameter_offsets().any(|offset| offset == 100));
+    assert!(!p.parameter_offsets().any(|offset| offset == 2000));
+    let next = a
+        .assemble_external_unit(300, sample(&data[88..113]))
+        .unwrap();
+    let result = p.select(&a, &next).unwrap();
+    assert_eq!(result.source, none.source);
+    assert_eq!(result.obu_indices, [0]);
+    let selected = result.unit.unwrap();
+    assert_eq!(selected.obus()[0].offset, 300);
+    assert_eq!(selected.operating_point_colors()[0].source, none.source);
+    assert!(selected.follows(&start.position()));
+    assert_eq!(
+        selected.frames()[0].config().sequence_offset(),
+        next.frames()[0].config().sequence_offset()
+    );
+    p.finish_bitstream().unwrap();
+    // This extraction-only transition cannot relax the ordinary assembler.
+    assert!(
+        a.assemble_external_unit(100, vec![obu(COLOR_FULL), obu(&data[17..42])])
+            .is_err()
+    );
+}
+
+#[test]
+fn local_point_replacement_needs_history_only_when_adding_layers() {
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    let both = &[9, 0x48, 1, 0, 0, 3, 0, 0xc4, 0x40, 0x40];
+    let key = || {
+        let mut records = sample(&data[2..86]);
+        records[1] = obu(both);
+        records
+    };
+    let mut full = Av2TemporalAssembler::default();
+    let mut point = selection(0, 0, 0);
+    let first = full.assemble_external_unit(2, key()).unwrap();
+    assert_eq!(point.select(&full, &first).unwrap().frame_indices, [0, 1]);
+    let mut next = vec![obu(&data[8..17])];
+    next.extend(sample(&data[88..113]));
+    let second = full.assemble_external_unit(100, next).unwrap();
+    assert_eq!(point.select(&full, &second).unwrap().frame_indices, [0]);
+    let mut trial = full.clone();
+    let mut fresh = point.clone();
+    let mut next = vec![obu(both)];
+    next.extend(sample(&data[115..]));
+    let third = trial.assemble_external_unit(200, next).unwrap();
+    assert!(matches!(
+        fresh.select(&trial, &third),
+        Err(Av2CodecError::Assembly {
+            offset: 200,
+            problem: Av2AssemblyError::OperatingPointHistory
+        })
+    ));
+    let closed = full.assemble_external_unit(300, key()).unwrap();
+    assert_eq!(point.select(&full, &closed).unwrap().frame_indices, [0, 1]);
+    point.reset();
+    assert_eq!(point.parameter_offsets().count(), 0);
+    assert_eq!(point.choice().op_index(), 0);
+    assert_eq!(point.select(&full, &closed).unwrap().frame_indices, [0, 1]);
+}
+
+#[test]
+fn local_point_keeps_a_leading_only_update_out_of_regular_history() {
+    let data = include_bytes!("data/avm-leading-t3.obu");
+    let mut points = THREE.to_vec();
+    points[10] = 0x7c;
+    let mut full = Av2TemporalAssembler::default();
+    let mut point = selection(0, 1, 1);
+    let ext = [obu(&points)];
+    full.install_external_parameters(1000, &ext).unwrap();
+    point.install_external_parameters(1000, &ext).unwrap();
+    for (start, end) in [
+        (2, 77),
+        (79, 208),
+        (210, 255),
+        (257, 260),
+        (262, 269),
+        (271, 274),
+        (276, 307),
+        (309, 312),
+        (314, 327),
+        (329, 350),
+    ] {
+        let mut records = sample(&data[start..end]);
+        if start == 210 {
+            records.insert(0, obu(THREE));
+        }
+        let unit = full.assemble_external_unit(start, records).unwrap();
+        let selection = point.select(&full, &unit).unwrap();
+        if (210..329).contains(&start) {
+            assert!(selection.unit.is_none());
+            assert_eq!(selection.source.set, source(210, false));
+        } else {
+            assert!(selection.unit.is_some());
+            assert_eq!(selection.source.set, source(1000, true));
+        }
+    }
+}
+
+#[test]
+fn local_point_only_exposes_the_selected_colour_without_changing_the_declarations() {
+    let mut a = Av2TemporalAssembler::default();
+    let mut colourless = SIMPLE.to_vec();
+    colourless[2] = 1; // Local set 0, point 0 selects the same layer without colour.
+    let original = a
+        .assemble_external_unit(
+            100,
+            vec![obu(COLOR_PAIR), obu(&colourless), sequence(), key()],
+        )
+        .unwrap();
+    let bare = selection(0, 0, 0)
+        .select(&a, &original)
+        .unwrap()
+        .unit
+        .unwrap();
+    assert!(bare.operating_point_colors().is_empty());
+    let colors = original.operating_point_colors();
+    assert_eq!(colors.len(), 2);
+    for index in [0, 1] {
+        let selected = selection(0, 1, index)
+            .select(&a, &original)
+            .unwrap()
+            .unit
+            .unwrap();
+        let color = &colors[usize::from(index)];
+        assert_eq!(color.info.ops_full_range_flag, index == 0);
+        assert_eq!(
+            selected.operating_point_colors(),
+            std::slice::from_ref(color)
+        );
+        assert_eq!(selected.obus()[0].obu, original.obus()[0].obu);
+    }
 }

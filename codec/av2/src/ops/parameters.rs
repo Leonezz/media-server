@@ -289,8 +289,19 @@ impl Av2OpsMlayerInfo {
         })
     }
 
-    pub(super) fn includes(&self, m: u8, t: u8) -> bool {
+    pub(crate) fn includes(&self, m: u8, t: u8) -> bool {
         self.tlayer_map(m).is_some_and(|mask| mask & (1 << t) != 0)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ops_tlayer_map.iter().all(|&row| row == 0)
+    }
+
+    pub(crate) fn is_subset_of(&self, other: &Self) -> bool {
+        self.ops_tlayer_map
+            .iter()
+            .zip(other.ops_tlayer_map)
+            .all(|(&row, previous)| row & !previous == 0)
     }
 
     /// A selected layer may explicitly retain zero temporal layers.

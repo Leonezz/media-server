@@ -118,6 +118,16 @@ impl Diagnostic for Av2CodecError {
                     Problem::OperatingPoint { id, index } => {
                         reason!("av2.operating_point", offset, id, index)
                     }
+                    Problem::MissingOperatingPoint { x, id, index } => {
+                        reason!("av2.missing_operating_point", offset, x, id, index)
+                    }
+                    Problem::OperatingPointHistory => {
+                        reason!("av2.operating_point_history", offset)
+                    }
+                    Problem::OperatingPointDependency => {
+                        reason!("av2.operating_point_dependency", offset)
+                    }
+                    Problem::OperatingPointLayers => reason!("av2.operating_point_layers", offset),
                     Problem::UnexpectedDelimiter => reason!("av2.unexpected_delimiter", offset),
                     Problem::PendingUnit => reason!("av2.pending_unit", offset),
                     Problem::UnsupportedExternalParameter(obu_type) => reason!(

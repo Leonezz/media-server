@@ -873,11 +873,25 @@ pub(super) fn assemble(
     encoded_len: usize,
     parameters: &mut Parameters,
     random_entry: bool,
+    extraction: Option<super::selection::Extraction<'_>>,
 ) -> Av2CodecResult<Av2TemporalUnit> {
     // §7.4.1 includes RAS preceded by a non-output frame. Resolve HLS
     // before accepting this TU's parameters, independently per extended
     // layer because access points need not be aligned (§7.4.6).
-    let renamed = parameters.routing.prepare_temporal_unit(&obus)?;
+    // Even an otherwise empty extracted TU can carry leading-only
+    // declarations. Use its original leading namespace, but never let
+    // an excluded access frame reset the selected reference state.
+    let boundaries = extraction
+        .filter(|view| {
+            !obus.iter().any(|r| r.obu.starts_frame())
+                && view
+                    .original
+                    .frames()
+                    .iter()
+                    .any(|f| leading(f.header.obu_type))
+        })
+        .map_or(obus.as_slice(), |view| view.original.obus());
+    let renamed = parameters.routing.prepare_temporal_unit(boundaries)?;
     let ends_previous_multistream = parameters.routing.ends_multistream();
     if ends_previous_multistream {
         parameters.end_multistream()?;
@@ -891,7 +905,7 @@ pub(super) fn assemble(
     };
     let mut started = [false; GLOBAL_XLAYER_ID as usize];
     let mut has_leading = false;
-    for record in obus.iter().filter(|r| r.obu.starts_frame()) {
+    for record in boundaries.iter().filter(|r| r.obu.starts_frame()) {
         let h = record.obu.header();
         let x = h.xlayer_id();
         if unit.waiting_xlayers & (1 << x) != 0 {
@@ -917,8 +931,12 @@ pub(super) fn assemble(
             && unit.waiting_xlayers & (1 << record.obu.header().xlayer_id()) == 0;
         unit.accept(&obus, index, record, parameters)?;
     }
-    unit.close_layer()
-        .map_err(|problem| problem.at(obus.last().expect("delimiter").offset))?;
+    // A full input TU always requires an output. Annex F.3.2 can remove
+    // every frame, leaving only the original delimiter and retained HLS.
+    if extraction.is_none() || !unit.frames.is_empty() || unit.prefix.layer.is_some() {
+        unit.close_layer()
+            .map_err(|problem| problem.at(obus.last().expect("delimiter or prefix").offset))?;
+    }
     unit.finish_frame(&obus, parameters)?;
     // Each extended layer has a single active sequence. Validate its
     // dependencies only once, after the complete key-layer set is known.
@@ -934,7 +952,11 @@ pub(super) fn assemble(
             .sequence_conflict(x, frame.config.syntax())
             .map(|(source, _)| source)
             .or_else(|| {
-                points.key_frame_conflict(x, unit.frames.iter().map(Av2CodedFrame::header))
+                // §7.3.6 checks every point against the complete coded
+                // layer, including keys retained only by a different point.
+                let frames =
+                    extraction.map_or(unit.frames.as_slice(), |view| view.original.frames());
+                points.key_frame_conflict(x, frames.iter().map(Av2CodedFrame::header))
             });
         if let Some(source) = conflict {
             return Err(operating_point_error(source));
@@ -972,6 +994,9 @@ pub(super) fn assemble(
     // surviving colours once per TU, without retaining the whole OPS bank.
     let mut colors = Vec::new();
     for color in parameters.operating_points.colors(unit.frame_layers) {
+        if extraction.is_some_and(|view| view.source != color.source) {
+            continue;
+        }
         unit.frame_budget
             .charge(size_of_val(&color).saturating_add(color.retained_heap_bytes()))
             .map_err(|e| e.at(color.source.set.offset))?;
