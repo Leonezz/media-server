@@ -148,15 +148,25 @@ impl Extension {
         config: &UsacConfig,
         end: usize,
         placement: Placement,
+        index: usize,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let kind = ext.usac_ext_element_type;
         let data = if b.bit(f.usac_ext_element_present)? {
-            if placement == Placement::PreRoll && kind == ExtensionType::AudioPreRoll {
-                return Err(b.field_error(
-                    f.usac_ext_element_present,
-                    AACCodecError::InvalidSyntax("recursive USAC audio pre-roll"),
-                ));
+            if kind == ExtensionType::AudioPreRoll {
+                let invalid = match placement {
+                    Placement::PreRoll => Some("recursive USAC audio pre-roll"),
+                    Placement::Current if index != 0 => {
+                        Some("USAC audio pre-roll must be the first element")
+                    }
+                    Placement::Current => None,
+                };
+                if let Some(reason) = invalid {
+                    return Err(b.field_error(
+                        f.usac_ext_element_present,
+                        AACCodecError::InvalidSyntax(reason),
+                    ));
+                }
             }
             Some(b.scope(f.data, |b| ExtensionData::read(b, ext, config, end))?)
         } else {

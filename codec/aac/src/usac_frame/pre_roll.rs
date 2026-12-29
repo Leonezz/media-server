@@ -1,6 +1,7 @@
 //! AudioPreRoll carries its own unaligned octet records. All nested AU
 //! offsets remain relative to the original, enclosing access unit.
 use super::{AACCodecError, AACCodecResult, Placement, UsacConfig, UsacFramePrefix, position};
+use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType};
 use std::ops::Range;
 use wire_codec::{BitInspect, EscapedValueWidths, MsbBitCursor, WireSchema};
 
@@ -49,6 +50,7 @@ pub struct AudioPreRoll {
     #[wire(reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.12.2", role = constraint))]
     pub reserved: bool,
     /// Access units in decoding order. They do not advance the presentation timeline.
+    #[wire(rename = "access_unit")]
     pub access_units: Vec<UsacFramePrefix>,
 }
 
@@ -84,6 +86,18 @@ impl AudioPreRoll {
         } else {
             let start = position(b, end);
             let value = b.sub_bits(f.config, len * 8, Self::read_config)?;
+            // The replacement describes this AU too. The first element
+            // has already been consumed and cannot become a channel.
+            if !matches!(value.elements().first(), Some(Element::Extension(ext))
+                if ext.usac_ext_element_type == ExtensionType::AudioPreRoll)
+            {
+                return Err(b.field_error(
+                    f.config,
+                    AACCodecError::InvalidSyntax(
+                        "USAC replacement lacks the leading audio pre-roll slot",
+                    ),
+                ));
+            }
             Some(EmbeddedConfig {
                 bits: start..start + len * 8,
                 value,

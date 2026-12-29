@@ -113,9 +113,9 @@ fn pre_roll_preserves_unaligned_child_boundaries_and_parent_modes() {
         ("reserved", 16, 17),
         ("num_pre_roll_frames", 17, 19),
         ("frame[0].au_len", 19, 35),
-        ("frame[0].access_units.usac_independency_flag", 35, 36),
-        ("frame[0].access_units.core.channel[0].core_mode", 37, 38),
-        ("frame[0].access_units.core.coded_data", 39, 51),
+        ("frame[0].access_unit.usac_independency_flag", 35, 36),
+        ("frame[0].access_unit.core.channel[0].core_mode", 37, 38),
+        ("frame[0].access_unit.core.coded_data", 39, 51),
     ] {
         span(&tree, &format!("{path}.{field}"), start, end);
     }
@@ -195,12 +195,12 @@ fn nested_errors_cannot_use_bits_from_the_current_core() {
     for (bytes, path, end) in [
         (
             &[0xc0, 0x80, 0x20, 0x00, 0x50, 0x11, 0xff][..],
-            "frame[0].access_units",
+            "frame[0].access_unit",
             43,
         ),
         (
             &[0xc0, 0x60, 0x20, 0x00, 0x11, 0xff],
-            "frame[0].access_units.usac_independency_flag",
+            "frame[0].access_unit.usac_independency_flag",
             35,
         ),
         (&[0xc0, 0x64, 0x32, 0x20, 0x11, 0xff], "config", 31),
@@ -232,7 +232,7 @@ fn too_many_frames_and_recursion_fail_at_the_first_decisive_field() {
         (&[0xc0, 0x40, 0x62, 0x11, 0xff][..], "num_pre_roll_frames"),
         (
             &[0xc0, 0x80, 0x20, 0x00, 0x38, 0x51, 0xff],
-            "access_units.extensions[0].usac_ext_element_present",
+            "access_unit.extensions[0].usac_ext_element_present",
         ),
     ] {
         let (err, tree) = rejected(ROLL, bytes);
@@ -336,4 +336,123 @@ fn all_leading_extensions_follow_their_own_configuration_slot() {
         20,
     );
     span(&tree, "bits.core.channel[0].core_mode", 20, 21);
+}
+
+#[test]
+fn replacement_must_account_for_the_consumed_pre_roll_slot() {
+    // A bare SCE and [SCE, CPE] are legal configurations in isolation.
+    // The latter used to skip the SCE and report the CPE as the first core.
+    for (bytes, end) in [
+        (&[0xc0, 0x86, 0x32, 0x10, 0x00, 0x1f][..], 39),
+        (&[0xc0, 0xa8, 0x32, 0x31, 0x04, 0x00, 0x17], 47),
+    ] {
+        let (err, tree) = rejected(ROLL, bytes);
+        assert!(matches!(err, AACCodecError::InvalidSyntax(_)));
+        let config = tree.find_by_path("audio_pre_roll.config").unwrap();
+        assert_eq!(config.status, NodeStatus::Invalid);
+        assert_eq!(tree.diagnostics[0].node_id, config.id);
+        assert_eq!(
+            (
+                config.span.start.to_wire_bits(),
+                config.span.end.to_wire_bits()
+            ),
+            (15, end)
+        );
+        assert!(tree.find_by_path("bits.core").is_none());
+    }
+}
+
+#[test]
+fn pre_roll_payload_cannot_switch_after_a_previous_extension_slot() {
+    // Both a fill and another pre-roll slot displace the replacement.
+    for config in [
+        &[0x19, 0x11, 0x60, 0x06, 0x60, 0x20][..],
+        &[0x19, 0x11, 0x66, 0x06, 0x60, 0x20],
+    ] {
+        let (err, tree) = rejected(
+            config,
+            &[0xa0, 0x65, 0x19, 0x08, 0xe6, 0x00, 0x00, 0x01, 0x78],
+        );
+        assert!(matches!(err, AACCodecError::InvalidSyntax(_)));
+        let field = tree
+            .find_by_path("extensions[1].usac_ext_element_present")
+            .unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(tree.diagnostics[0].node_id, field.id);
+        assert_eq!(field.span.start.to_wire_bits(), 2);
+        assert!(tree.find_by_path("audio_pre_roll").is_none());
+    }
+}
+
+#[test]
+fn implicit_lfe_and_exhausted_core_prefixes_have_distinct_bit_boundaries() {
+    // Explicit layout with one LFE speaker and no core_mode flag.
+    let (frame, tree) = checked(&[0x19, 0x00, 0x46, 0x10], &[0x8f, 0xaf, 0x00, 0xa0]);
+    assert_eq!(frame.core.core_mode, ChannelModes::Lfe);
+    assert!(tree.find_by_path("core_mode").is_none());
+    span(&tree, "core.coded_data", 1, 32);
+    // Six absent fill slots leave exactly one bit for the SCE mode.
+    for (config, bytes, path, end) in [
+        (MONO, &[][..], "usac_independency_flag", 0),
+        (
+            &[
+                0x19, 0x0b, 0x60, 0x06, 0x00, 0x60, 0x06, 0x00, 0x60, 0x06, 0x00, 0x00,
+            ],
+            &[0x80],
+            "core.coded_data",
+            8,
+        ),
+    ] {
+        let (err, tree) = rejected(config, bytes);
+        assert!(matches!(
+            err,
+            AACCodecError::Wire(WireCodecError::UnexpectedEof { .. })
+        ));
+        let missing = tree.find_by_path(path).unwrap();
+        assert_eq!(missing.status, NodeStatus::Truncated);
+        assert_eq!(missing.span.start.to_wire_bits(), end);
+        assert_eq!(missing.span.end.to_wire_bits(), end);
+    }
+}
+
+#[test]
+fn asc_realignment_does_not_relax_standalone_or_longer_padding() {
+    // exhale 5.1 ASC. 126 configuration bits and ten padding bits.
+    let (frame, tree) = checked(
+        ROLL,
+        &[
+            0xc2, 0x7e, 0x44, 0x26, 0x4c, 0xc0, 0x15, 0x5a, 0x14, 0x80, 0x08, 0x00, 0x29, 0x16,
+            0x11, 0x00, 0x2e, 0x00, 0x00, 0x00, 0x02, 0xf0,
+        ],
+    );
+    assert_eq!(
+        pre_roll(&frame)
+            .config
+            .as_ref()
+            .unwrap()
+            .value
+            .core_channels(),
+        6
+    );
+    span(&tree, "config.asc_padding", 145, 155);
+    let standalone = &[
+        0x21, 0x32, 0x66, 0x00, 0xaa, 0xd0, 0xa4, 0x00, 0x40, 0x01, 0x48, 0xb0, 0x88, 0x01, 0x70,
+        0x00, 0x00,
+    ];
+    assert!(matches!(
+        UsacConfig::decode_exact(standalone.as_slice()),
+        Err(AACCodecError::Wire(WireCodecError::TrailingBytes(1)))
+    ));
+    // An explicit stereo layout occupies 61 bits. Eleven zero bits
+    // would leave a full extra octet beyond its normal alignment.
+    let (err, _) = rejected(
+        ROLL,
+        &[
+            0xc1, 0x52, 0x32, 0x01, 0x00, 0x25, 0x98, 0x18, 0x00, 0x80, 0x00, 0x02, 0xf0,
+        ],
+    );
+    assert!(matches!(
+        err,
+        AACCodecError::Wire(WireCodecError::TrailingBits(8))
+    ));
 }

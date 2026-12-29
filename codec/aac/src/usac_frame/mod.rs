@@ -152,7 +152,7 @@ impl UsacFramePrefix {
                 break b.scope(f.core, |b| CorePrefix::read(b, element, bits.end))?;
             };
             let value = b.scope_indexed(f.extensions, index as u32, |b| {
-                Extension::read(b, ext, active, bits.end, placement)
+                Extension::read(b, ext, active, bits.end, placement, index)
             })?;
             extensions.push(value);
         };
