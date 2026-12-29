@@ -491,6 +491,7 @@ mod tests {
             mux.write_sample(
                 &header,
                 RemuxSample {
+                    visual_groups: None,
                     payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
                     clock: SampleClock {
                         timescale: std::num::NonZeroU32::new(48_000).unwrap(),

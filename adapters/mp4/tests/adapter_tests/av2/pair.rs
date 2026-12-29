@@ -89,6 +89,7 @@ impl Fixture {
 
     fn sample(&self, dts: u64, duration: u32) -> Av2PairSample<'_> {
         let raw = |payload, factor: u32| RemuxSample {
+            visual_groups: None,
             payload: Bytes::from_static(payload),
             clock: SampleClock {
                 timescale: NonZeroU32::new(1_000 * factor).unwrap(),

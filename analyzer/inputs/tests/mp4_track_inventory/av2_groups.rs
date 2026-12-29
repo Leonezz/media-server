@@ -93,19 +93,74 @@ fn check_selection(
         end_frame: last.0 as usize,
         snap_to_gop_idr: false,
     };
-    for plan in [
+    if let Some(blocked @ (_, FourCC::ILCE)) = group {
+        return check_blocked(session, first, last, blocked);
+    }
+    let stream = session.export_plan(range.av2_annex_b(track));
+    if let Some((id, kind)) = group {
+        let error = stream.unwrap_err().to_string();
+        assert!(
+            error.contains(&kind.to_string()) && error.contains(&format!("#{}", id.0)),
+            "{error}"
+        );
+    } else {
+        stream.unwrap();
+    }
+    // A flat output can preserve the two visual properties independently.
+    session.export_plan(range).unwrap();
+    let data = analyzer_inputs::export_sample_bytes(session, range).unwrap();
+    let replay = analyzer_inputs::Inputs::from_bytes("clip.mp4", data, None).unwrap();
+    let source: Vec<_> = samples(session)
+        .into_iter()
+        .filter(|&id| (first..=last).contains(&id))
+        .collect();
+    let output = samples(&replay);
+    assert_eq!(source.len(), output.len());
+    for (input, saved) in source.into_iter().zip(output) {
+        let properties = |s: &AnalysisSession, id| {
+            s.mp4_visual_groups(id).map(|g| {
+                assert_eq!(g.unsupported, None);
+                (
+                    g.pixel_aspect_ratio.map(|p| p.entry),
+                    g.clean_aperture.map(|p| p.entry),
+                )
+            })
+        };
+        assert_eq!(properties(session, input), properties(&replay, saved));
+        let payload = |s: &AnalysisSession, id| {
+            s.source
+                .slice_bytes(s.frame(id).unwrap().payload_range.clone())
+                .unwrap()
+        };
+        assert_eq!(payload(session, input), payload(&replay, saved));
+    }
+}
+
+fn check_blocked(
+    session: &AnalysisSession,
+    first: FrameId,
+    last: FrameId,
+    (id, kind): (FrameId, FourCC),
+) {
+    let track = session.frame(first).unwrap().track_id;
+    assert_eq!(
+        session.mp4_required_visual_group(track, first, last),
+        Some((id, kind))
+    );
+    let range = ExportRange {
+        start_frame: first.0 as usize,
+        end_frame: last.0 as usize,
+        snap_to_gop_idr: false,
+    };
+    for result in [
         session.export_plan(range),
         session.export_plan(range.av2_annex_b(track)),
     ] {
-        if let Some((id, kind)) = group {
-            let error = plan.unwrap_err().to_string();
-            assert!(
-                error.contains(&kind.to_string()) && error.contains(&format!("#{}", id.0)),
-                "{error}"
-            );
-        } else {
-            plan.unwrap();
-        }
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(&kind.to_string()) && error.contains(&format!("#{}", id.0)),
+            "{error}"
+        );
     }
 }
 
@@ -131,7 +186,7 @@ fn default_without_mapping_applies_only_if_nonzero() {
 }
 
 #[test]
-fn only_referenced_entries_block_both_exports_in_the_selected_range() {
+fn only_referenced_groups_apply_to_the_selected_range() {
     for kind in [FourCC::ILCE, FourCC::PASR, FourCC::CASG] {
         let session = video_file(entry(), &[&GRAY[24..]; 4], |stbl| {
             stbl.sgpd.push(description(kind, 1));
@@ -202,9 +257,13 @@ fn subtype_maps_are_combined_and_a_duplicate_subtype_cannot_hide_a_mapping() {
                 .push(compact(b"\0\0\0\x40pasr\0\0\0\x01\0\0\0\x01\x33\0\x10"));
         });
         let ids = samples(&s);
-        check_selection(&s, ids[0], ids[0], (subtype == 1).then_some((ids[0], kind)));
+        if subtype == 1 {
+            check_blocked(&s, ids[0], ids[0], (ids[0], kind));
+        } else {
+            check_selection(&s, ids[0], ids[0], None);
+        }
         for &id in &ids[1..] {
-            check_selection(&s, id, id, Some((id, kind)));
+            check_blocked(&s, id, id, (id, kind));
         }
     }
 }
@@ -252,7 +311,7 @@ fn any_entry_with_pasp_conflicts_with_an_active_pasr_in_the_same_track() {
         stbl.sbgp.push(runs(FourCC::PASR, &[(1, 0), (1, 1)]));
     });
     let id = samples(&s)[0];
-    check_selection(&s, id, id, Some((id, FourCC::PASR)));
+    check_blocked(&s, id, id, (id, FourCC::PASR));
 }
 
 fn init(default: u32) -> Vec<u8> {
@@ -332,6 +391,64 @@ fn fragment(wire: &mut Vec<u8>, seq: u32, edit: impl FnOnce(&mut TrackFragmentBo
     movie.trafs[0].truns[0].data_offset = Some(offset as i32);
     wire.extend(encode_box(FourCC::MOOF, &movie).unwrap());
     wire.extend(encode_raw_box(FourCC::MDAT, &[&GRAY[24..]; 2].concat()).unwrap());
+}
+
+#[test]
+fn clipping_rebases_local_defaults_and_deduplicates_only_equal_payloads() {
+    let mut wire = init(1);
+    fragment(&mut wire, 1, |_| {});
+    fragment(&mut wire, 2, |traf| {
+        let mut ratio = description(FourCC::PASR, 0x10001);
+        ratio.entries[0] = SampleGroupDescriptionEntry::try_from(PixelAspectRatioBox {
+            h_spacing: 7,
+            v_spacing: 5,
+        })
+        .unwrap();
+        traf.sgpd.push(ratio);
+        traf.sgpd.push(description(FourCC::CASG, 0x10001));
+    });
+    fragment(&mut wire, 3, |traf| {
+        // This local slot has the same number as the previous one, but
+        // its bytes equal the first fragment's track-level default.
+        traf.sgpd.push(description(FourCC::PASR, 0));
+        traf.sbgp.push(runs(FourCC::PASR, &[(1, 0x10001), (1, 0)]));
+        traf.sgpd.push(description(FourCC::CASG, 0));
+        traf.sbgp.push(runs(FourCC::CASG, &[(1, 0x10001), (1, 0)]));
+    });
+    let s = analyzer_inputs::Inputs::from_bytes("two-groups.mp4", wire.into(), None).unwrap();
+    let ids = samples(&s);
+    assert_eq!(ids.len(), 6);
+    check_selection(&s, ids[1], ids[5], Some((ids[1], FourCC::PASR)));
+    let clip = analyzer_inputs::export_sample_bytes(
+        &s,
+        ExportRange {
+            start_frame: ids[1].0 as usize,
+            end_frame: ids[5].0 as usize,
+            snap_to_gop_idr: false,
+        },
+    )
+    .unwrap();
+    let moov = mp4_formats::header::parse_child_boxes(clip)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.header.box_type == FourCC::MOOV)
+        .unwrap();
+    let movie = MovieBox::decode_exact(moov.payload).unwrap();
+    let out = &movie.tracks[0].mdia.minf.stbl;
+    assert_eq!(out.sgpd.len(), 2);
+    assert_eq!(out.sgpd[0].entries.len(), 2);
+    assert_eq!(out.sgpd[1].entries.len(), 1);
+    for table in &out.sgpd {
+        assert_eq!(table.default_sample_description_index, None);
+        assert_eq!(table.full_header.version, 1);
+    }
+    assert_eq!(
+        out.sbgp,
+        [
+            runs(FourCC::PASR, &[(1, 1), (2, 2), (1, 1), (1, 0)]),
+            runs(FourCC::CASG, &[(1, 0), (3, 1), (1, 0)]),
+        ]
+    );
 }
 
 #[test]

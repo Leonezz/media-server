@@ -155,6 +155,7 @@ fn original_ticks_and_retimed_input_are_both_checked_before_copy_or_extraction()
                 ..clock
             };
             let sample = |clock, pts_ns| RemuxSample {
+                visual_groups: None,
                 payload: payload.clone(),
                 clock,
                 dts_ns: ns,

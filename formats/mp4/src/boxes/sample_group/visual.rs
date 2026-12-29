@@ -15,8 +15,8 @@ use crate::{
 /// the entry count for known layouts, even when the sizes happen to divide.
 pub(super) fn fixed_len(kind: FourCC) -> Option<usize> {
     match kind {
-        FourCC::PASR => Some(2 * size_of::<u32>()),
-        FourCC::CASG => Some(8 * size_of::<i32>()),
+        FourCC::PASR => Some(size_of::<[u32; 2]>()),
+        FourCC::CASG => Some(size_of::<[i32; 8]>()),
         _ => None,
     }
 }

@@ -579,6 +579,7 @@ fn a_later_closed_key_cannot_restore_an_inherited_ops_on_its_own() {
         mux.write_sample(
             &header,
             RemuxSample {
+                visual_groups: None,
                 payload,
                 ..raw(&[], i as u64, true)
             },
@@ -668,6 +669,7 @@ fn raw_remux_keeps_inherited_colour_without_an_nclx_or_repeated_ops() {
             .enumerate()
         {
             let sample = RemuxSample {
+                visual_groups: None,
                 payload,
                 ..raw(&[], i as u64, i == 0)
             };

@@ -52,6 +52,79 @@ fn runs(kind: FourCC, parameter: Option<u32>, values: &[(u32, u32)]) -> SampleGr
 }
 
 #[test]
+fn flat_copy_validates_visual_properties_before_committing_samples_and_slots() {
+    use mp4_adapter::mux::{Av2FileRemuxEntry, Av2FileValidator};
+
+    let mut table = table(Au02);
+    table.sgpd = vec![description(PASR, 1)];
+    let ratio = VisualGroupDefaults::new(&table)
+        .samples(&table)
+        .next_sample()
+        .unwrap();
+    let source = |fixed| {
+        Av2FileRemuxEntry::decode_exact(remux::source(Au02, fixed), if fixed { 4 } else { 7 })
+            .unwrap()
+    };
+    let plain = source(false);
+    let fixed = source(true);
+    let key = |index, mapped: bool| RemuxSample {
+        visual_groups: mapped.then(|| ratio.clone()),
+        pts_ns: index * STEP,
+        clock: sample_clock(index),
+        ..raw(&IVF[46..286], index, true)
+    };
+
+    // A generic copy has no checked description dictionary to carry the mapping.
+    let mut out = Cursor::new(Vec::new());
+    let mut generic = Mp4Muxer::new(&mut out);
+    let header = &av2_frames()[0];
+    generic.write_frame(header).unwrap();
+    assert!(matches!(
+        generic.write_sample(header, key(0, true)),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+    generic.write_sample(header, key(0, false)).unwrap();
+    assert_eq!(generic.finish().unwrap().video_frames, 1);
+
+    for mapped_first in [false, true] {
+        let mut file = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut file);
+        let mut validator = Av2FileValidator::default();
+        let mut accept = |entry, sample: RemuxSample, expected| {
+            let offset = 400 + sample.clock.dts * 10;
+            let check = validator.validate(entry, None, offset, &sample);
+            let write = mux.write_av2_file_sample(entry, None, offset, sample);
+            assert_eq!(check.is_ok(), expected, "{check:?}");
+            assert_eq!(write.is_ok(), expected, "{write:?}");
+        };
+        accept(&fixed, key(0, true), false);
+        accept(&plain, key(0, false), true);
+        let mut failed = key(1, true);
+        failed.dts_ns = 0;
+        accept(&plain, failed, false);
+        let (first, second) = if mapped_first {
+            (&plain, &fixed)
+        } else {
+            (&fixed, &plain)
+        };
+        accept(first, key(1, mapped_first), true);
+        accept(second, key(2, !mapped_first), false);
+        accept(first, key(2, mapped_first), true);
+        validator.finish().unwrap();
+        assert_eq!(mux.finish().unwrap().video_frames, 3);
+        let movie = init(file.get_ref()).1;
+        let written = &movie.tracks[0].mdia.minf.stbl;
+        assert_eq!(written.stsd.entries.len(), if mapped_first { 1 } else { 2 });
+        if mapped_first {
+            assert_eq!(written.sbgp, [runs(PASR, None, &[(1, 0), (2, 1)])]);
+            assert_eq!(written.sgpd[0].entries[0].as_pasr().unwrap(), RATIO);
+        } else {
+            assert!(written.sbgp.is_empty() && written.sgpd.is_empty());
+        }
+    }
+}
+
+#[test]
 fn independent_properties_preserve_slots_and_reuse_cycle_values() {
     for entry in [Au02, Av02] {
         let mut stbl = table(entry);

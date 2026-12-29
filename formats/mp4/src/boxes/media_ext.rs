@@ -185,7 +185,7 @@ impl WireEncode for ColourInformationBox {
 }
 
 /// `CleanApertureBox` (`clap`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "clap", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.4.2", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "3.1.6"))]
 pub struct CleanApertureBox {
     /// Numerator of the rational clean aperture width in pixels.

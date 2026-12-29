@@ -44,6 +44,7 @@ use mp4_formats::{
 
 #[derive(Debug, Clone)]
 struct StdSampleRecord {
+    visual: super::visual::VisualIndices,
     file_offset: u64,
     size: u32,
     dts_ticks: u64,
@@ -133,6 +134,8 @@ fn rle_ctts(negative: bool, offsets: &[i64]) -> Mp4AdapterResult<CompositionOffs
 /// supplies the terminal duration, while DTS/PTS include edits and any
 /// alignment already applied by the segmented client.
 pub struct RemuxSample {
+    /// Resolved, per-sample properties. Only verified AV2 file copy can carry these.
+    pub visual_groups: Option<std::sync::Arc<crate::inventory::SampleVisualGroups>>,
     pub payload: Bytes,
     pub clock: SampleClock,
     pub dts_ns: u64,
@@ -379,7 +382,9 @@ impl VideoTiming {
         samples: &[StdSampleRecord],
         entries: Vec<SampleEntry>,
         colour_id: Option<u32>,
+        visual: super::visual::VisualTables,
     ) -> TrackBox {
+        let (sbgp, sgpd) = visual.finish(samples.iter().map(|s| s.visual));
         let tref = colour_id.map(|id| TrackReferenceBox {
             references: vec![TrackReferenceTypeBox {
                 reference_type: FourCC::CDSC,
@@ -439,8 +444,8 @@ impl VideoTiming {
                         },
                         stss,
                         sdtp: None,
-                        sbgp: Vec::new(),
-                        sgpd: Vec::new(),
+                        sbgp,
+                        sgpd,
                         saiz: Vec::new(),
                         saio: Vec::new(),
                         senc: None,
@@ -646,6 +651,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 is_sync: info.frame_type == FrameType::KeyFrame,
                 intrinsic_duration_ticks: duration,
                 sample_description_index: description,
+                visual: Default::default(),
             },
         )?;
         self.av2_clock = av2_clock;
@@ -768,6 +774,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             is_sync: true,
             intrinsic_duration_ticks: Some(intrinsic_ticks),
             sample_description_index: self.audio_active_desc_index,
+            visual: Default::default(),
         });
         Ok(())
     }
@@ -840,6 +847,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             // The common terminal delta depends on both presentation orders.
             intrinsic_duration_ticks: None,
             sample_description_index: prepared.colour.slot,
+            visual: Default::default(),
         };
         track.samples.push(StdSampleRecord {
             file_offset: self.bytes_written + u64::from(size),
@@ -918,6 +926,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 is_sync: sample.is_sync,
                 intrinsic_duration_ticks: Some(prepared.duration),
                 sample_description_index: prepared.slot,
+                visual: prepared.visual.indices(),
             },
         )?;
         if let Some(cfg) = prepared.description.take() {
@@ -959,6 +968,11 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     ) -> Mp4AdapterResult<()> {
         self.video_mode
             .check(matches!(config, MediaFrame::VideoConfig { .. }))?;
+        if sample.visual_groups.is_some() {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "visual sample groups require validated AV2 file copy".into(),
+            ));
+        }
         let missing =
             || Mp4AdapterError::InvalidSampleTable("missing active sample description".into());
         match config {
@@ -1391,37 +1405,48 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 language: *b"und",
             };
             let timing = VideoTiming::new(tkhd, mdhd, edts, plan.timings)?;
-            let auxiliary = if let VideoMode::Paired(track) = self.video_mode {
-                // Apply the validated common interval to both decode orders.
-                let invalid = || {
-                    Mp4AdapterError::InvalidSampleTable(
-                        "AV2 colour and alpha composition intervals differ".into(),
+            let (visual, auxiliary) = match self.video_mode {
+                VideoMode::Paired(track) => {
+                    // Apply the validated common interval to both decode orders.
+                    let invalid = || {
+                        Mp4AdapterError::InvalidSampleTable(
+                            "AV2 colour and alpha composition intervals differ".into(),
+                        )
+                    };
+                    let alpha_plan = prepare_track_timing(
+                        &track.samples,
+                        self.video_first_dts_ns.unwrap_or(0),
+                        self.video_cadence.step_ticks(VIDEO_TIMESCALE),
+                        timescale,
+                        media_span,
+                    )?;
+                    if alpha_plan.media_end != media_duration_ticks {
+                        return Err(invalid());
+                    }
+                    let mut alpha = VideoTiming::new(
+                        timing.tkhd.clone(),
+                        timing.mdhd.clone(),
+                        timing.edts.clone(),
+                        alpha_plan.timings,
+                    )?;
+                    let colour_id = next_track_id;
+                    next_track_id += 1;
+                    alpha.tkhd.track_id = next_track_id;
+                    (
+                        Default::default(),
+                        Some(alpha.track(
+                            &track.samples,
+                            track.entries,
+                            Some(colour_id),
+                            Default::default(),
+                        )),
                     )
-                };
-                let alpha_plan = prepare_track_timing(
-                    &track.samples,
-                    self.video_first_dts_ns.unwrap_or(0),
-                    self.video_cadence.step_ticks(VIDEO_TIMESCALE),
-                    timescale,
-                    media_span,
-                )?;
-                if alpha_plan.media_end != media_duration_ticks {
-                    return Err(invalid());
                 }
-                let mut alpha = VideoTiming::new(
-                    timing.tkhd.clone(),
-                    timing.mdhd.clone(),
-                    timing.edts.clone(),
-                    alpha_plan.timings,
-                )?;
-                let colour_id = next_track_id;
-                next_track_id += 1;
-                alpha.tkhd.track_id = next_track_id;
-                Some(alpha.track(&track.samples, track.entries, Some(colour_id)))
-            } else {
-                None
+                VideoMode::File(track) => (track.visual, None),
+                VideoMode::Standard => (Default::default(), None),
+                VideoMode::WriteFailed => unreachable!("checked file state"),
             };
-            tracks.push(timing.track(&self.video_samples, self.video_entries, None));
+            tracks.push(timing.track(&self.video_samples, self.video_entries, None, visual));
             tracks.extend(auxiliary);
             next_track_id += 1;
         }

@@ -512,7 +512,8 @@ impl SampleGroupDescriptionBox {
         Ok(grouping_type)
     }
 
-    fn check_entry_count(count: usize) -> Mp4FormatResult<()> {
+    /// Check the expanded table budget before growing a description dictionary.
+    pub fn check_entry_count(count: usize) -> Mp4FormatResult<()> {
         if count > (64 * 1024 * 1024) / size_of::<SampleGroupDescriptionEntry>() {
             return Err(Mp4FormatError::SizeOverflow("expanded sgpd entries"));
         }

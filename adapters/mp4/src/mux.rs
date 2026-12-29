@@ -4,6 +4,7 @@ mod file;
 mod fragment;
 mod timing;
 mod tracks;
+mod visual;
 
 pub use av2::{
     Av2AlphaEntry, Av2FileRemuxEntry, Av2FileValidator, Av2PairSample, Av2PairValidator,

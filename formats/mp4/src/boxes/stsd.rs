@@ -41,7 +41,7 @@ use crate::{
 };
 
 /// `pasp` (`PixelAspectRatioBox`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "pasp", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.4.2", semantics = "12.1.4.3", constraint = "12.1.4.1")]
 pub struct PixelAspectRatioBox {
     /// Horizontal spacing of adjacent pixels. Dividing by the vertical spacing gives the pixel aspect ratio.

@@ -293,6 +293,11 @@ impl Track {
         colour: Option<&MediaFrame>,
         ticks: (u64, i64),
     ) -> Mp4AdapterResult<PreparedTrack> {
+        if sample.visual_groups.is_some() {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 colour and alpha visual sample groups require alignment".into(),
+            ));
+        }
         let index = source.description_index;
         let slot = match self.slots.get(&index) {
             Some((slot, known)) if known == source => *slot,

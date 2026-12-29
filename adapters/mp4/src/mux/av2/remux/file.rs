@@ -18,7 +18,10 @@ use crate::{
     av2,
     demux::Av2DirectLayer,
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    mux::{MuxVideoConfig, RemuxSample, timing},
+    mux::{
+        MuxVideoConfig, RemuxSample, timing,
+        visual::{PreparedVisual, VisualTables},
+    },
 };
 
 /// One complete clear av02 or au02 stsd entry for a standalone video track.
@@ -53,13 +56,16 @@ impl Av2FileRemuxEntry {
         &self,
         previous: Option<Av2DirectLayer>,
         unit: &Av2TemporalUnit,
+        grouped: bool,
     ) -> Mp4AdapterResult<Option<Av2DirectLayer>> {
         let entry = &self.0;
         let SampleEntry::Av2 { visual_ext, .. } = entry.source.entry() else {
             unreachable!("AV2 source entry")
         };
-        let has_properties =
-            entry.pixels().is_some() || entry.content.is_some() || !visual_ext.is_empty();
+        let has_properties = grouped
+            || entry.pixels().is_some()
+            || entry.content.is_some()
+            || !visual_ext.is_empty();
         let direct = Av2DirectLayer::for_file(previous, unit, has_properties)?;
         if let Some(layer) = direct {
             layer.validate_properties(unit, entry.pixels(), entry.content, entry.has_nclx)?;
@@ -116,11 +122,13 @@ impl References {
 /// retaining an output sample table. A rejected sample changes no state.
 #[derive(Default)]
 pub struct Av2FileValidator {
+    pub(in crate::mux) visual: VisualTables,
     slots: BTreeMap<NonZeroU32, (NonZeroU32, Av2FileRemuxEntry)>,
     active: Option<Active>,
 }
 
 pub(in crate::mux) struct PreparedFile {
+    pub(in crate::mux) visual: PreparedVisual,
     pub(in crate::mux) slot: NonZeroU32,
     pub(in crate::mux) description: Option<MuxVideoConfig>,
     pub(in crate::mux) dts_ticks: u64,
@@ -262,7 +270,14 @@ impl Av2FileValidator {
             ));
         }
         entry.0.validate_sample_dimensions(&unit)?;
-        let direct = entry.direct(previous.and_then(|p| p.direct), &unit)?;
+        let visual = self
+            .visual
+            .prepare(entry.0.source.entry(), sample.visual_groups.as_deref())?;
+        let direct = entry.direct(
+            previous.and_then(|p| p.direct),
+            &unit,
+            sample.visual_groups.is_some(),
+        )?;
         let mut references = previous.map(|p| p.references.clone()).unwrap_or_default();
         references.observe(&unit)?;
 
@@ -286,6 +301,7 @@ impl Av2FileValidator {
         let duration = duration.ticks(origin, sample.dts_ns);
         let (dts_ticks, pts_ticks) = clock.advance(monotonic, sample.dts_ns, sample.pts_ns)?;
         Ok(PreparedFile {
+            visual,
             slot,
             description: previous.is_none().then(|| entry.0.preserved(None)),
             dts_ticks,
@@ -310,6 +326,7 @@ impl Av2FileValidator {
             self.slots
                 .insert(prepared.active.index, (prepared.slot, entry));
         }
+        self.visual.commit(prepared.visual);
         self.active = Some(prepared.active);
     }
 }

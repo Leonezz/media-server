@@ -37,6 +37,7 @@ fn declaration(
 
 fn sample(payload: &[u8], i: u64, is_sync: bool) -> RemuxSample {
     RemuxSample {
+        visual_groups: None,
         payload: Bytes::copy_from_slice(payload),
         clock: sample_clock(i),
         dts_ns: STEP * i,

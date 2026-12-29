@@ -48,6 +48,19 @@ pub struct SampleVisualGroups {
 }
 
 impl SampleVisualGroups {
+    // A flat copy can combine assignments from many independent fragments.
+    // Bound its dictionaries and sample visits just like a single input table.
+    pub(crate) const MAX_PAIRS: usize = MAX_TABLE_BYTES
+        / (size_of::<Self>() + 2 * size_of::<usize>() + 3 * size_of::<(Selection, Arc<Self>)>());
+
+    pub(crate) const fn max_entries<T>() -> usize {
+        MAX_TABLE_BYTES / (4 * size_of::<Option<T>>())
+    }
+
+    pub(crate) fn within_visit_budget(mappings: usize, samples: u64) -> bool {
+        (mappings as u64).saturating_mul(samples) <= MAX_VISUAL_GROUP_VISITS
+    }
+
     pub fn first_kind(&self) -> FourCC {
         self.unsupported
             .unwrap_or(if self.pixel_aspect_ratio.is_some() {
@@ -77,7 +90,7 @@ impl Entries {
                 return Arc::default();
             };
             // Two tables, with room for the temporary conversion buffer.
-            if group.entries.len() > MAX_TABLE_BYTES / (4 * size_of::<Option<T>>()) {
+            if group.entries.len() > SampleVisualGroups::max_entries::<T>() {
                 return Arc::default();
             }
             group.entries.iter().map(|e| read(e).ok()).collect()
@@ -331,7 +344,7 @@ impl VisualGroupDefaults {
                     groups.truncate(start);
                     break;
                 } else if group.used {
-                    if (groups.len() as u64 + 1).saturating_mul(count) > MAX_VISUAL_GROUP_VISITS {
+                    if !SampleVisualGroups::within_visit_budget(groups.len() + 1, count) {
                         invalid.get_or_insert(kind);
                         groups.truncate(start);
                         break;
@@ -418,12 +431,8 @@ impl VisualSampleGroups<'_> {
         // Two short independent cycles can yield many distinct pairs.
         // Include Arc storage and spare hash capacity. On exhaustion,
         // coalesce new combinations by criterion, at most three more keys.
-        const MAX_PAIRS: usize = MAX_TABLE_BYTES
-            / (size_of::<SampleVisualGroups>()
-                + 2 * size_of::<usize>()
-                + 3 * size_of::<(Selection, Arc<SampleVisualGroups>)>());
         let value = selected.resolve(&self.track, &self.local);
-        if self.cache.len() >= MAX_PAIRS {
+        if self.cache.len() >= SampleVisualGroups::MAX_PAIRS {
             selected = Selection {
                 unsupported: Some(value.first_kind()),
                 ..Selection::default()

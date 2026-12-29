@@ -21,6 +21,7 @@ use mp4_adapter::{
         VideoPresentation,
     },
 };
+use mp4_formats::fourcc::FourCC;
 
 use super::{ExportPlan, ExportRange, plan::Layout};
 use crate::{
@@ -35,12 +36,19 @@ fn missing() -> AnalyzerError {
 
 use super::{ExportTarget, ExportTracks, PreparedExport};
 
+fn group_error(id: FrameId, group: FourCC) -> AnalyzerError {
+    AnalyzerError::InvalidRange(format!(
+        "AV2 sample #{} requires visual sample group {group}",
+        id.0
+    ))
+}
+
 fn check_av2_range(
     session: &AnalysisSession,
     track: TrackId,
     first: FrameId,
     last: FrameId,
-) -> AnalyzerResult<()> {
+) -> AnalyzerResult<Option<(FrameId, FourCC)>> {
     // A later fragment can introduce an essential group and stop sample
     // indexing for this track. Its missing suffix has no FrameId to look up.
     if let Some(TrackCapabilityReason::UnsupportedEssentialGroup { grouping_type }) = session
@@ -53,13 +61,19 @@ fn check_av2_range(
             track.0
         )));
     }
-    if let Some((id, group)) = session.mp4_required_visual_group(track, first, last) {
-        return Err(AnalyzerError::InvalidRange(format!(
-            "AV2 sample #{} requires visual sample group {group}",
-            id.0
-        )));
+    let required = session.mp4_required_visual_group(track, first, last);
+    if let Some((id, group)) = required
+        && session.mp4_visual_group_conflict(track).is_some()
+    {
+        return Err(group_error(id, group));
     }
-    Ok(())
+    Ok(required)
+}
+
+enum Av2Layout {
+    Single,
+    Grouped,
+    Pair,
 }
 
 fn check_av2_start(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<()> {
@@ -594,7 +608,7 @@ impl TrackIndex {
         session: &AnalysisSession,
         first: FrameId,
         last: FrameId,
-        paired: bool,
+        layout: Av2Layout,
         checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<(Av2Plan, usize)> {
         let begin = self.av2_runs.partition_point(|&(id, _)| id <= first);
@@ -602,10 +616,10 @@ impl TrackIndex {
         let changes = self.av2_runs.range(begin..end).map(|&(sample, _)| sample);
         let runs = std::iter::once(first).chain(changes);
         let count = 1 + end - begin;
-        if !paired {
+        if !matches!(layout, Av2Layout::Pair) {
             for id in runs.clone() {
                 checkpoint()?;
-                if session.mp4_config(id).is_none() {
+                if matches!(layout, Av2Layout::Grouped) || session.mp4_config(id).is_none() {
                     return Ok((self.file_entries(session, first, last, checkpoint)?, count));
                 }
             }
@@ -632,7 +646,7 @@ impl TrackIndex {
                 .validate_config(session.mp4_config(id).ok_or_else(missing)?)
                 .diagnose(AnalyzerError::Container)?;
         }
-        let plan = if paired {
+        let plan = if matches!(layout, Av2Layout::Pair) {
             Av2Plan::Pair {
                 colour: slots,
                 alpha: BTreeMap::new(),
@@ -760,7 +774,9 @@ pub(super) fn plan(
             return Err(AnalyzerError::InvalidTrackSelection);
         }
         entries.check(first, last)?;
-        check_av2_range(session, track, first, last)?;
+        if let Some((id, group)) = check_av2_range(session, track, first, last)? {
+            return Err(group_error(id, group));
+        }
         check_av2_start(session, first)?;
         let stream = Av2StreamPlan { track, first };
         // Reconstruct incrementally during preflight, before a destination
@@ -816,9 +832,16 @@ pub(super) fn plan(
             AnalyzerError::InvalidRange("MP4 sample bytes exceed platform limits".into())
         })?;
         if session.frame(first).ok_or_else(missing)?.codec == crate::codecs::AV2 {
-            check_av2_range(session, track.id, first, last)?;
-            let (plan, count) =
-                entries.plan_av2(session, first, last, linked.is_some(), checkpoint)?;
+            let layout = match (
+                linked.as_ref(),
+                check_av2_range(session, track.id, first, last)?,
+            ) {
+                (Some(_), Some((id, kind))) => return Err(group_error(id, kind)),
+                (Some(_), None) => Av2Layout::Pair,
+                (None, Some(_)) => Av2Layout::Grouped,
+                (None, None) => Av2Layout::Single,
+            };
+            let (plan, count) = entries.plan_av2(session, first, last, layout, checkpoint)?;
             av2 = Some(plan);
             config_count += count;
             continue;
@@ -927,10 +950,15 @@ pub(super) fn plan(
 fn video_sample(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<(u32, u64, RemuxSample)> {
     let frame = session.frame(id).ok_or_else(missing)?;
     let record = session.mp4_record(id).ok_or_else(missing)?;
+    let visual_groups = session.mp4_visual_groups(id);
+    if let Some(kind) = visual_groups.and_then(|groups| groups.unsupported) {
+        return Err(group_error(id, kind));
+    }
     Ok((
         record.source.description_index,
         frame.payload_range.start as u64,
         RemuxSample {
+            visual_groups: visual_groups.cloned(),
             payload: session.source.slice_bytes(frame.payload_range.clone())?,
             dts_ns: record.dts_ns,
             pts_ns: record.pts_ns,
@@ -1076,6 +1104,7 @@ pub(super) fn emit(
         mux.write_sample(
             config,
             RemuxSample {
+                visual_groups: None,
                 payload: session.source.slice_bytes(frame.payload_range.clone())?,
                 dts_ns: record.dts_ns,
                 pts_ns: record.pts_ns,

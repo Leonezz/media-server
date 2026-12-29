@@ -93,7 +93,9 @@ impl<'a> Linked<'a> {
         let &(_, first) = pairs.first().ok_or_else(missing)?;
         let &(_, last) = pairs.last().ok_or_else(missing)?;
         self.auxiliary.check(first, last)?;
-        check_av2_range(session, self.track, first, last)?;
+        if let Some((id, kind)) = check_av2_range(session, self.track, first, last)? {
+            return Err(super::group_error(id, kind));
+        }
         let mut state = Av2PairValidator::default();
         let mut bytes = 0_usize;
         let mut configs = 0;
