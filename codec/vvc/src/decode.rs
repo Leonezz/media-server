@@ -792,6 +792,8 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
     let crossing = !deblocking::independent(au);
     let offsets = deblocking::effective(au, &slices[0]);
     let sao = slice_sao_components(au, &slices[0]);
+    // The RPR ALF pass assembles each region's SAO grid before
+    // filtering the picture. Crossing DBF still needs shared offsets.
     // Only actual resampling selects the subset reader here for ALF,
     // TMVP or picture-wide deblocking/SAO (§§8.5.6.3, 8.8.3–5).
     let temporal = slices[0]
@@ -824,7 +826,7 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
             || slice_lmcs(au, slice)
             || (crossing
                 && (deblocking::effective(au, slice) != offsets
-                    || slice_sao_components(au, slice) != sao))
+                    || (!alf && slice_sao_components(au, slice) != sao)))
             || (!temporal && refs.collocated.is_some())
             || !local_references(au.config(), slice, refs, batch.poc, true)
         {

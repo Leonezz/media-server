@@ -551,14 +551,14 @@ pub(super) fn plan<S, T>(
     let first = &au.slices()[0];
     let common = effective(au, first);
     let local_aps = tiles.is_some_and(|plan| plan.local_aps(au));
-    // §§7.3.11.3, 8.8.4. The native subset reader starts a fresh
-    // SAO grid per tile. Disabled components contribute NotApplied CTBs
-    // even when edge offsets can use samples from a neighbouring tile.
-    // Region and RPR fallbacks keep their shared-filter constraints.
-    let projected = tiles.is_some()
-        && !slice_regions
-        && sampling.unshifted()
-        && au.config().is_independent_layer();
+    // §§7.3.11.2–3, 8.8.4–5. Each projected tile or strip starts
+    // its own CABAC grid. Disabled SAO components stay NotApplied even
+    // when edges can read samples from the neighbouring slice. Resolve
+    // ALF choices in picture coordinates using the owning slice's APSs.
+    let alf = au.slices().iter().any(|slice| super::slice_alf(au, slice));
+    let resampled = slice_regions && sampling.resamples() && tiles == Some(FilterPlan::Separate);
+    let projected = au.config().is_independent_layer()
+        && ((tiles.is_some() && !slice_regions && sampling.unshifted()) || (resampled && alf));
     let by_id = native_slice_filters(au) && (tiles.is_none() || projected);
     let mut reason = None;
     for slice in &au.slices()[1..] {
@@ -582,12 +582,7 @@ pub(super) fn plan<S, T>(
     // resolves the temporal field and any deblocking grid against
     // each slice's own lists before the next walker opens. SAO uses
     // reconstructed samples, independent of the reference lists.
-    if reason.is_none()
-        && slice_regions
-        && sampling.resamples()
-        && tiles == Some(FilterPlan::Separate)
-        && !independent(au)
-    {
+    if reason.is_none() && resampled && !independent(au) {
         return Ok(FilterPlan::Separate);
     }
     // The walker resolves each CTU's motion against its producing slice
@@ -598,9 +593,7 @@ pub(super) fn plan<S, T>(
     if by_id && tiles.is_none() {
         return Ok(FilterPlan::Picture);
     }
-    if au.slices().iter().any(|slice| super::slice_alf(au, slice))
-        || super::multiple_subpictures(au.config())
-    {
+    if alf || super::multiple_subpictures(au.config()) {
         return Err(DecodeError::Unsupported(reason));
     }
     if !within_work_limit(

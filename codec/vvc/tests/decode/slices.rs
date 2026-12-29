@@ -837,11 +837,8 @@ fn resampled_tiles_apply_alf_before_the_next_picture_uses_them() {
     // Repeat PPS 0 just before POC 2, opening only the slice boundary.
     // With unchanged VCLs DecoderApp changes 1070 samples on POC 2
     // and 296 on the single-slice POC 3. Drop the original DPH.
-    let mut pps = RPR_ALF_COLUMNS[114..134].to_vec();
-    assert_eq!(pps[13], 0x2d);
-    pps[13] |= 0x02;
     let mut bytes = RPR_ALF_COLUMNS.to_vec();
-    bytes.splice(3098..3098, pps);
+    open_resampled_columns(&mut bytes);
     let frames = without_suffix_sei_from(&bytes, 0);
     let grid = frames[2].config().picture().grid.as_ref().unwrap();
     assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(true));
@@ -858,6 +855,99 @@ fn resampled_tiles_apply_alf_before_the_next_picture_uses_them() {
     super::assert_motion(&pics[2], (0, 0), 0, 1, [0, 0]);
     super::assert_motion(&pics[2], (64, 0), 1, 0, [-592, 448]);
     super::assert_motion(&pics[2], (92, 16), 0, 1, [12, 1268]);
+}
+
+fn open_resampled_columns(bytes: &mut Vec<u8>) {
+    let mut pps = RPR_ALF_COLUMNS[114..134].to_vec();
+    assert_eq!(pps[13], 0x2d);
+    pps[13] |= 0x02;
+    bytes.splice(3098..3098, pps);
+}
+
+#[test]
+fn resampled_sao_uses_each_destination_column_component_mask() {
+    // POC 2 VCLs from VTM 24.0, same CTU64/WPP settings, GOP 4.
+    // Flat chroma or luma on POC 0 and a sawtooth on Y or Cb on
+    // POC 2 select SAO on Y or CbCr only. Remap the RPL index
+    // and ALF IDs to RPR_ALF_COLUMNS without changing CABAC.
+    let y = [
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x14, 0xff, 0x94, 0x8a, 0x8b, 0x1a, 0xb8, 0x9c, 0xfc, 0x23,
+        0x3f, 0x40, 0x55, 0x7a, 0xb8, 0xf9, 0x64, 0xc3, 0x71, 0x5c, 0x4b, 0x76, 0x14, 0x0e, 0x15,
+        0x56, 0x89, 0x2e, 0xf3, 0x20, 0xa0, 0xbc, 0xd8, 0xae, 0x79, 0xa1, 0x1a, 0xcd, 0xaf, 0x13,
+        0x98, 0xb5, 0xb2, 0xb9, 0xe6, 0x81, 0x7a, 0x50, 0xb1, 0xb2, 0x80, 0x71, 0x36, 0x0c, 0x6f,
+        0x7c, 0xd8, 0xbb, 0x80,
+    ];
+    let c = [
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x14, 0xff, 0x94, 0x89, 0x8b, 0x1a, 0x88, 0xa2, 0xfb, 0x36,
+        0xf8, 0x56, 0x8a, 0x73, 0x9f, 0x09, 0x46, 0xf2, 0xdc, 0x16, 0xa8, 0x86, 0xaf, 0xf5, 0x31,
+        0x4e, 0xc2, 0xa3, 0x2e, 0x26, 0xd7, 0x9f, 0x34, 0x5d, 0x36, 0xae, 0x54, 0x5c, 0xca, 0x0f,
+        0x7e, 0xd1, 0xe4, 0x98, 0x90, 0x5d, 0x68, 0x6e, 0x08, 0xa1, 0x10, 0x6b, 0xfe, 0x4a, 0xdf,
+        0x7d, 0x0e, 0xa7, 0xcf, 0xc2, 0xbe, 0x26, 0x25, 0x25, 0x9e, 0x15, 0xbf, 0x70, 0xd0, 0x8f,
+        0x2b, 0xa3, 0x98, 0xd3, 0x70,
+    ];
+    // Flat and original right-hand column, DBF disabled in both SHs.
+    // With identical pre-SAO samples DecoderApp changes only x=64
+    // (x=32 for chroma) or x=63 (x=31) at SAO when opening the seam.
+    let off = [
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x14, 0xff, 0x94, 0x88, 0xce, 0xc0, 0x08, 0xf8, 0xec, 0x7e,
+        0x35, 0x13, 0x76, 0xc6, 0xae, 0x99, 0xbd, 0x4a,
+    ];
+    let mut both = RPR_ALF_COLUMNS[3160..3663].to_vec();
+    both[5] &= !0x40;
+    both.splice(9..13, [0xc2, 0x60, 0x90]);
+
+    for (left, right, flags, closed, open) in [
+        (
+            &y[..],
+            &c[..],
+            [true, false],
+            "7fe85ee253cbdc44a257ad2af119ca43a601a94919624ab0ff9aecf10f3c3013",
+            "be1f03e8753604e21730941788fb84678d55cbf991b4bb103f4006a424824abf",
+        ),
+        (
+            &c[..],
+            &y[..],
+            [false, true],
+            "ec94bf4b42e1e1998646346a055124eac6f19479498ad41838bb8b35621ab7ba",
+            "a563ecea0495b7fe317d0fa8dc2556d936b496383a688752b312b137acead672",
+        ),
+        (
+            &off[..],
+            &both[..],
+            [false, false],
+            "0d14c4465a6cfbbaae9c298117c1332d897e2057f21a0453d3f544c9f619ee29",
+            "e8bf8dc051f4101f26f2b0a5f936cf122540101486ef455146c78c44642bae24",
+        ),
+        (
+            &both[..],
+            &off[..],
+            [true, true],
+            "5b146dbba309b951f6cbef1d6658cc3b2ddef5fdeb86bf5311fda51f6ead2d74",
+            "ea9238766903f78643308d2edcbbf0e7658004e6e49f4f7e3054638aead82364",
+        ),
+    ] {
+        let mut slices = [left, right].concat();
+        slices[left.len() + 5] |= 0x40; // sh_slice_address = 1
+        let mut bytes = RPR_ALF_COLUMNS.to_vec();
+        bytes.splice(3136..3663, slices);
+        for (crossing, digest) in [(false, closed), (true, open)] {
+            if crossing {
+                open_resampled_columns(&mut bytes);
+            }
+            let frames = without_suffix_sei_from(&bytes, 2);
+            assert_eq!(frames[2].slices().len(), 2);
+            for (sh, expected) in frames[2].slices().iter().zip([flags, flags.map(|v| !v)]) {
+                assert_eq!(
+                    [
+                        sh.controls.sh_sao_luma_used_flag,
+                        sh.controls.sh_sao_chroma_used_flag
+                    ],
+                    expected.map(Some)
+                );
+            }
+            check_crossing_references(&frames, digest);
+        }
+    }
 }
 
 // Same VTM 24.0 lowdelay_P settings, CTU32. RectSlicePositions
@@ -911,6 +1001,82 @@ fn resampled_strips_clip_each_filter_at_the_slice_edge_inside_a_tile() {
             "7279164f69906d87a43a4b4df14652ff6220cecc28b6fc42e3555dd3d52f0999",
         );
     }
+}
+
+// Repeat POC 0's APS as ID 6 either side of POC 2's replacement
+// for ID 7. Select 6 on one strip for Y and on the other for CbCr.
+fn resampled_strip_aps(y: usize, c: usize, prefix: usize) -> Vec<u8> {
+    let mut bytes = RPR_ALF_STRIPS.to_vec();
+    let mut aps = bytes[134..180].to_vec();
+    assert_eq!(aps[6], 7);
+    aps[6] = 6;
+    bytes[y] ^= 0x10;
+    bytes[c] ^= 0x80;
+    bytes.splice(prefix..prefix, aps);
+    bytes
+}
+
+#[test]
+fn resampled_strips_bind_luma_and_chroma_aps_by_slice() {
+    // DecoderApp 24.0 changes only the selected halves of POC 2's
+    // planes, then 906 or 820 samples on the single-slice POC 3.
+    for (y, c, ids, digest) in [
+        (
+            3186,
+            3625,
+            [6, 7],
+            "407e13b7357a5f3b5b8cc0de81e7ee02b7a43dbcc09854b97cbdb91576934433",
+        ),
+        (
+            3624,
+            3187,
+            [7, 6],
+            "4092655d8862ebf256c872484ffbe40905ab9de359afaf6633257d4d059c55ed",
+        ),
+    ] {
+        for prefix in [3141, 3172] {
+            let bytes = resampled_strip_aps(y, c, prefix);
+            let frames = without_suffix_sei_from(&bytes, 2);
+            for (sh, [luma, chroma]) in frames[2].slices().iter().zip([ids, [ids[1], ids[0]]]) {
+                assert_eq!(sh.sh_alf_aps_id_luma, [luma]);
+                assert_eq!(sh.sh_alf_aps_id_chroma, Some(chroma));
+            }
+            check_crossing_references(&frames, digest);
+        }
+    }
+}
+
+#[test]
+fn resampled_strip_aps_do_not_override_deblocking_constraints() {
+    let mut bytes = resampled_strip_aps(3186, 3625, 3141);
+    bytes[3627 + 46] ^= 2; // Change only the second slice's beta offset.
+    let frames = without_suffix_sei_from(&bytes, 2);
+    let mut order = VvcOutputOrder::default();
+    let mut support = DecodeSupport::default();
+    let mut decoder = Decoder::default();
+    for au in &frames[..2] {
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .unwrap();
+        decoder.decode(au).unwrap().unwrap();
+    }
+    let au = &frames[2];
+    let rejected = |e| {
+        matches!(
+            e,
+            DecodeError::Unsupported("per-slice deblocking overrides")
+        )
+    };
+    assert!(
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .is_err_and(rejected)
+    );
+    assert!(decoder.decode(au).is_err_and(rejected));
+    assert!(matches!(
+        decoder.decode(&frames[3]),
+        Err(DecodeError::MissingReference)
+    ));
 }
 
 #[test]
