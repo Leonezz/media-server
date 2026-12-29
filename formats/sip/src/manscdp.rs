@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use wire_codec::{
-    StructSchema, TextCursor, TextInspect, WireInspect, WireSchema,
+    FieldSpec, StructSchema, TextCursor, TextInspect, WireInspect, WireSchema,
     xml::{StartTag, XmlReader, write_escaped},
 };
 
@@ -14,35 +14,105 @@ use crate::{
 
 pub const MANSCDP_MAX_DEPTH: usize = 8;
 
+const BROADCAST: &str = "Broadcast";
+const CATALOG: &str = "Catalog";
+const DEVICE_CONTROL: &str = "DeviceControl";
+const DEVICE_INFO: &str = "DeviceInfo";
+const KEEPALIVE: &str = "Keepalive";
+
+// The root still determines the operation. A known CmdType may occur in an
+// unsupported message and is useful for inspecting that failure.
+wire_codec::value_table! {
+    ManscdpCommand, "gb28181.manscdp_command", media_standards::GB_T_28181_2022, "A.2",
+    [
+        (Text("Alarm"), Assigned, "Alarm", "Alarm query or notification."),
+        (Text(BROADCAST), Assigned, "Broadcast", "Audio broadcast notification or response."),
+        (Text(CATALOG), Assigned, "Catalog", "Device directory query, subscription or response."),
+        (Text("ConfigDownload"), Assigned, "ConfigDownload", "Read device configuration."),
+        (Text("CruiseTrackListQuery"), Assigned, "CruiseTrackListQuery", "List cruise routes."),
+        (Text("CruiseTrackQuery"), Assigned, "CruiseTrackQuery", "Read one cruise route."),
+        (Text("DeviceConfig"), Assigned, "DeviceConfig", "Configure a device."),
+        (Text(DEVICE_CONTROL), Assigned, "DeviceControl", "Control a device, including PTZ operations."),
+        (Text(DEVICE_INFO), Assigned, "DeviceInfo", "Device information query or response."),
+        (Text("DeviceStatus"), Assigned, "DeviceStatus", "Query device status."),
+        (Text("DeviceUpgradeResult"), Assigned, "DeviceUpgradeResult", "Report a device software upgrade result."),
+        (Text("HomePositionQuery"), Assigned, "HomePositionQuery", "Read the PTZ home position."),
+        (Text(KEEPALIVE), Assigned, "Keepalive", "Device heartbeat notification."),
+        (Text("MediaStatus"), Assigned, "MediaStatus", "Report the status of media transfer."),
+        (Text("MobilePosition"), Assigned, "MobilePosition", "Mobile device position query or notification."),
+        (Text("PTZPosition"), Assigned, "PTZPosition", "Read the precise pan, tilt and zoom position."),
+        (Text("PresetQuery"), Assigned, "PresetQuery", "List preset positions."),
+        (Text("RecordInfo"), Assigned, "RecordInfo", "Read recording information."),
+        (Text("SDCardStatus"), Assigned, "SDCardStatus", "Query storage card status."),
+        (Text("UploadSnapShotFinished"), Assigned, "UploadSnapShotFinished", "Report completion of snapshot transfer."),
+        (Text("VideoUploadNotify"), Assigned, "VideoUploadNotify", "Notify the recipient of live media upload."),
+    ]
+}
+
+wire_codec::value_table! {
+    CatalogStatus, "gb28181.catalog_status", media_standards::GB_T_28181_2022, "A.2.1.4",
+    [
+        (Text("OFF"), Assigned, "Offline", "The listed device or channel is offline."),
+        (Text("ON"), Assigned, "Online", "The listed device or channel is online."),
+    ]
+}
+
+wire_codec::value_table! {
+    ManscdpResult, "gb28181.manscdp_result", media_standards::GB_T_28181_2022, "A.2.1.5",
+    [
+        (Text("ERROR"), Assigned, "Error", "The device reports an error or the operation failed."),
+        (Text("OK"), Assigned, "OK", "The device is operating normally or the operation succeeded."),
+    ]
+}
+
+// The XML source may use character references even within a command name.
+fn read_code<'a>(
+    c: &mut impl TextCursor<'a>,
+    reader: &mut XmlReader<'a>,
+    tag: &StartTag<'a>,
+    field: FieldSpec,
+) -> SipFormatResult<String> {
+    let (raw, value) = reader.scalar(c, tag, field)?;
+    c.try_map_token(field, raw, &value, |_| Ok::<_, SipFormatError>(()))?;
+    Ok(value)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="catalog_item", spec=media_standards::GB_T_28181_2022, syntax="Annex A.2")]
 pub struct CatalogItem {
     /// Identifier of this catalog device or channel.
+    #[wire(domain = Identifier)]
     pub device_id: String,
     /// Device or channel name.
+    #[wire(domain = Text)]
     pub name: String,
     /// Manufacturer of the listed device.
+    #[wire(domain = Text)]
     pub manufacturer: String,
     /// Device model designation.
+    #[wire(domain = Text)]
     pub model: String,
     /// Online or offline status of this entry.
+    #[wire(values = CatalogStatus)]
     pub status: String,
-    /// Whether the entry can have child devices.
+    /// One if this entry has child devices, zero if it has none.
+    #[wire(domain = Flag)]
     pub parental: Option<String>,
     /// Identifier of the parent in the catalog hierarchy.
+    #[wire(domain = Identifier)]
     pub parent_id: Option<String>,
 }
 
 /// GB/T 28181 MANSCDP+XML control, query, notify, and response document.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "manscdp_message", spec = media_standards::GB_T_28181_2022, syntax = "Annex A.2")]
-#[wire_transient(declaration, doc = "XML declaration header.")]
-#[wire_transient(comment, doc = "XML comment node.")]
-#[wire_transient(token, doc = "XML markup or character data token.")]
+#[wire_transient(declaration, domain = Text, doc = "XML declaration header.")]
+#[wire_transient(comment, domain = Text, doc = "XML comment node.")]
+#[wire_transient(token, domain = Text, doc = "XML markup or character data token.")]
 #[wire_scope(root, doc = "Top-level MANSCDP command element.")]
 #[wire_opaque(extension, doc = "Uninterpreted extension element.")]
 #[wire_transient(
-    num,
+    num, domain = Numeric,
     doc = "Number of items in this DeviceList, independent of the catalog total."
 )]
 #[wire_scope(item, doc = "Repeated catalog DeviceList Item element.")]
@@ -237,31 +307,43 @@ impl ManscdpMessage {
 #[wire(name="manscdp_fields",spec=media_standards::GB_T_28181_2022, syntax="Annex A.2")]
 struct ManscdpScratch {
     /// Command name qualified by the root element.
+    #[wire(values = ManscdpCommand)]
     cmd_type: String,
     /// Serial number correlating a request and its response.
+    #[wire(domain = Numeric)]
     sn: Option<u32>,
     /// Device or channel addressed by the command.
+    #[wire(domain = Identifier)]
     device_id: String,
     /// Current device status in a keepalive notification.
+    #[wire(values = ManscdpResult)]
     status: String,
     /// Total number of matching catalog entries across all pages.
+    #[wire(domain = Numeric)]
     sum_num: usize,
     /// Catalog entries carried by this response.
-    #[wire(rename = "device_list")]
+    #[wire(rename = "device_list", domain = Structure)]
     items: Vec<CatalogItem>,
     /// Device manufacturer.
+    #[wire(domain = Text)]
     manufacturer: String,
     /// Device model designation.
+    #[wire(domain = Text)]
     model: String,
     /// Device firmware version.
+    #[wire(domain = Text)]
     firmware: String,
     /// Reported result of the operation.
+    #[wire(values = ManscdpResult)]
     result: String,
     /// Hexadecimal encoding of the eight-byte PTZ command.
+    #[wire(domain = Structure)]
     ptz_cmd: Option<SipFormatResult<GbPtzCommand>>,
     /// Source device of the audio broadcast.
+    #[wire(domain = Identifier)]
     source_id: String,
     /// Destination device of the audio broadcast.
+    #[wire(domain = Identifier)]
     target_id: String,
 }
 
@@ -290,7 +372,7 @@ impl TextInspect for ManscdpMessage {
                 |rc, reader, child| -> SipFormatResult<()> {
                     match child.local_name() {
                         "CmdType" => {
-                            scratch.cmd_type = reader.text_field(rc, &child, fields.cmd_type)?
+                            scratch.cmd_type = read_code(rc, reader, &child, fields.cmd_type)?
                         }
                         "SN" => {
                             let (raw, value) = reader.scalar(rc, &child, fields.sn)?;
@@ -307,9 +389,7 @@ impl TextInspect for ManscdpMessage {
                             scratch.device_id =
                                 reader.redacted_field(rc, &child, fields.device_id)?
                         }
-                        "Status" => {
-                            scratch.status = reader.text_field(rc, &child, fields.status)?
-                        }
+                        "Status" => scratch.status = read_code(rc, reader, &child, fields.status)?,
                         "SumNum" => {
                             let (raw, value) = reader.scalar(rc, &child, fields.sum_num)?;
                             scratch.sum_num = rc
@@ -323,9 +403,7 @@ impl TextInspect for ManscdpMessage {
                         "Firmware" => {
                             scratch.firmware = reader.text_field(rc, &child, fields.firmware)?
                         }
-                        "Result" => {
-                            scratch.result = reader.text_field(rc, &child, fields.result)?
-                        }
+                        "Result" => scratch.result = read_code(rc, reader, &child, fields.result)?,
                         "PTZCmd" => {
                             let (raw, text) = reader.scalar(rc, &child, fields.ptz_cmd)?;
                             scratch.ptz_cmd = Some(
@@ -373,7 +451,7 @@ impl TextInspect for ManscdpMessage {
             reason: "missing SN element",
         })?;
         match (root_name.as_str(), scratch.cmd_type.as_str()) {
-            ("Notify", "Keepalive") => Ok(Self::KeepaliveNotify {
+            ("Notify", KEEPALIVE) => Ok(Self::KeepaliveNotify {
                 sn,
                 device_id: scratch.device_id,
                 status: if scratch.status.is_empty() {
@@ -382,21 +460,21 @@ impl TextInspect for ManscdpMessage {
                     scratch.status
                 },
             }),
-            ("Query", "Catalog") => Ok(Self::CatalogQuery {
+            ("Query", CATALOG) => Ok(Self::CatalogQuery {
                 sn,
                 device_id: scratch.device_id,
             }),
-            ("Response", "Catalog") => Ok(Self::CatalogResponse {
+            ("Response", CATALOG) => Ok(Self::CatalogResponse {
                 sn,
                 device_id: scratch.device_id,
                 sum_num: scratch.sum_num,
                 items: scratch.items,
             }),
-            ("Query", "DeviceInfo") => Ok(Self::DeviceInfoQuery {
+            ("Query", DEVICE_INFO) => Ok(Self::DeviceInfoQuery {
                 sn,
                 device_id: scratch.device_id,
             }),
-            ("Response", "DeviceInfo") => Ok(Self::DeviceInfoResponse {
+            ("Response", DEVICE_INFO) => Ok(Self::DeviceInfoResponse {
                 sn,
                 device_id: scratch.device_id,
                 manufacturer: scratch.manufacturer,
@@ -404,7 +482,7 @@ impl TextInspect for ManscdpMessage {
                 firmware: scratch.firmware,
                 result: scratch.result,
             }),
-            ("Control", "DeviceControl") => {
+            ("Control", DEVICE_CONTROL) => {
                 let ptz_cmd = scratch.ptz_cmd.ok_or(SipFormatError::InvalidManscdp {
                     reason: "missing PTZCmd element",
                 })??;
@@ -414,12 +492,12 @@ impl TextInspect for ManscdpMessage {
                     ptz_cmd,
                 })
             }
-            ("Notify", "Broadcast") => Ok(Self::BroadcastNotify {
+            ("Notify", BROADCAST) => Ok(Self::BroadcastNotify {
                 sn,
                 source_id: scratch.source_id,
                 target_id: scratch.target_id,
             }),
-            ("Response", "Broadcast") => Ok(Self::BroadcastResponse {
+            ("Response", BROADCAST) => Ok(Self::BroadcastResponse {
                 sn,
                 device_id: scratch.device_id,
                 result: scratch.result,
@@ -502,7 +580,7 @@ impl CatalogItem {
                 "Name" => item.name = r.text_field(c, &field, f.name)?,
                 "Manufacturer" => item.manufacturer = r.text_field(c, &field, f.manufacturer)?,
                 "Model" => item.model = r.text_field(c, &field, f.model)?,
-                "Status" => item.status = r.text_field(c, &field, f.status)?,
+                "Status" => item.status = read_code(c, r, &field, f.status)?,
                 "Parental" => item.parental = Some(r.text_field(c, &field, f.parental)?),
                 "ParentID" => item.parent_id = Some(r.redacted_field(c, &field, f.parent_id)?),
                 _ => r.extension(c, field, doc.extension)?,
@@ -525,6 +603,66 @@ mod tests {
         "<Item><DeviceID>b</DeviceID><Name>摄像机</Name><ParentID>a</ParentID></Item>",
         "</DeviceList></Response>"
     );
+
+    #[test]
+    fn catalog_and_heartbeat_status_use_different_xml_code_spaces() {
+        use wire_codec::ValueKey;
+
+        let report = ManscdpMessage::inspect_text(PAGE);
+        let catalog = report
+            .tree
+            .find_by_path("device_list.item[0].status")
+            .unwrap();
+        assert_eq!(catalog.value_info().unwrap().key, ValueKey::Text("OFF"));
+        assert!(
+            catalog
+                .desc
+                .semantics
+                .values
+                .unwrap()
+                .lookup_text("OK")
+                .is_none()
+        );
+        // The omitted status defaults in the model, without generating a wire token.
+        assert!(
+            report
+                .tree
+                .find_by_path("device_list.item[1].status")
+                .is_none()
+        );
+
+        let xml =
+            "<Notify><CmdType>Keep&#97;live</CmdType><SN>3</SN><Status>O&#75;</Status></Notify>";
+        let report = ManscdpMessage::inspect_text(xml);
+        assert_eq!(report.parsed.unwrap(), ManscdpMessage::parse(xml).unwrap());
+        let cmd = report.tree.find_by_path("cmd_type").unwrap();
+        assert_eq!(cmd.value_info().unwrap().key, ValueKey::Text("Keepalive"));
+        assert_eq!(&xml[cmd.span.byte_range()], "Keep&#97;live");
+        let beat = report.tree.find_by_path("status").unwrap();
+        assert_eq!(beat.value_info().unwrap().key, ValueKey::Text("OK"));
+        assert!(
+            beat.desc
+                .semantics
+                .values
+                .unwrap()
+                .lookup_text("OFF")
+                .is_none()
+        );
+        for (token, known) in [("Alarm", true), ("VendorCommand", false)] {
+            let xml = format!("<Notify><CmdType>{token}</CmdType><SN>3</SN></Notify>");
+            let report = ManscdpMessage::inspect_text(&xml);
+            assert!(report.parsed.is_err() && ManscdpMessage::parse(&xml).is_err());
+            assert_eq!(
+                report
+                    .tree
+                    .find_by_path("cmd_type")
+                    .unwrap()
+                    .value_info()
+                    .is_some(),
+                known
+            );
+        }
+    }
 
     #[test]
     fn catalog_page_counts_and_raw_spans() {

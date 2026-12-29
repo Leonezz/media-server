@@ -14,11 +14,16 @@ use crate::{
 pub const SRT_HEADER_LEN: usize = 16;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "srt.packet_position", spec = media_standards::SRT_DRAFT_01, clause = "3.1")]
 #[repr(u8)]
 pub enum PacketPosition {
+    /// A fragment between the first and last packets of a message.
     Middle = 0b00,
+    /// The final packet of a fragmented message.
     Last = 0b01,
+    /// The first packet of a fragmented message.
     First = 0b10,
+    /// A complete message contained in a single packet.
     #[default]
     Solo = 0b11,
 }
@@ -55,6 +60,18 @@ impl KeySpec {
             _ => Self::InvalidOrBoth,
         }
     }
+}
+
+// KK describes the data packet's encryption here. In a KM message the same
+// bits describe which keys are supplied, including a valid two-key case.
+wire_codec::value_table! {
+    DataKeySpec, "srt.data_key_spec", media_standards::SRT_DRAFT_01, "3.1",
+    [
+        (Exact(KeySpec::Unencrypted as u64), Assigned, "Unencrypted", "The data payload is in the clear."),
+        (Exact(KeySpec::Even as u64), Assigned, "Even", "The even stream key protects the data payload."),
+        (Exact(KeySpec::Odd as u64), Assigned, "Odd", "The odd stream key protects the data payload."),
+        (Exact(KeySpec::InvalidOrBoth as u64), Forbidden, "ControlOnly", "Only control packets may select both keys."),
+    ]
 }
 
 const CONTROL_TYPE_MASK: u16 = 0x7fff;
@@ -133,23 +150,31 @@ control_types! {
     flags_and_seq,
     doc = "First eight bytes containing packet type flag, sequence number, message flags, and message number."
 )]
-#[wire_transient(is_control, doc = "Packet type flag (0 for data packets).")]
+#[wire_transient(is_control, domain = Fixed, doc = "Packet type flag (0 for data packets).")]
 pub struct DataPacketHeader {
     /// 31-bit packet sequence number.
+    #[wire(domain = Numeric)]
     pub seq_number: SeqNumber,
     /// Two-bit packet position flag indicating solo, first, middle, or last packet of a message.
+    #[wire(values = PacketPosition)]
     pub position: PacketPosition,
     /// Indicates whether the message must be delivered in order.
+    #[wire(domain = Flag)]
     pub in_order: bool,
-    /// Two-bit encryption key specification (`00` unencrypted, `01` even, `10` odd).
+    /// Data encryption selector. A data packet cannot select both keys.
+    #[wire(values = DataKeySpec)]
     pub encryption: KeySpec,
     /// Indicates whether this packet is a retransmission.
+    #[wire(domain = Flag)]
     pub retransmitted: bool,
     /// 26-bit message sequence number grouping related packets.
+    #[wire(domain = Numeric)]
     pub msg_number: MsgNumber,
     /// Packet timestamp in microseconds relative to connection start.
+    #[wire(domain = Numeric)]
     pub timestamp_us: u32,
     /// Destination SRT socket identifier.
+    #[wire(domain = Identifier)]
     pub dst_socket_id: u32,
 }
 
@@ -253,19 +278,22 @@ impl WireEncode for DataPacketHeader {
     flags_and_type,
     doc = "First four bytes containing packet type flag, control type, and subtype."
 )]
-#[wire_transient(is_control, doc = "Packet type flag (1 for control packets).")]
+#[wire_transient(is_control, domain = Fixed, doc = "Packet type flag (1 for control packets).")]
 pub struct ControlPacketHeader {
     /// 15-bit control packet type identifier.
     #[wire(values = ControlType, syntax = "3.2")]
     pub control_type: ControlType,
-    /// 16-bit control subtype or extended message type identifier.
+    /// Subtype selected by control type, e.g. KMREQ (3) and KMRSP (4) under User-Defined Type.
+    #[wire(domain = Contextual)]
     pub subtype: u16,
-    /// Control-type-specific 32-bit word. For PEERERROR this holds the peer error code.
-    #[wire(syntax = "3.2")]
+    /// Control-type-specific word, e.g. ACK number, DROPREQ message number or PEERERROR code.
+    #[wire(syntax = "3.2", domain = Contextual)]
     pub type_specific_info: u32,
     /// Packet timestamp in microseconds relative to connection start.
+    #[wire(domain = Numeric)]
     pub timestamp_us: u32,
     /// Destination SRT socket identifier.
+    #[wire(domain = Identifier)]
     pub dst_socket_id: u32,
 }
 

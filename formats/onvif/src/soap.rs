@@ -18,14 +18,19 @@ use crate::{
 #[wire(spec=media_standards::ONVIF_CORE_SPEC)]
 pub struct DeviceInformation {
     /// Manufacturer of the responding device.
+    #[wire(domain = Text)]
     pub manufacturer: String,
     /// Model designation of the device.
+    #[wire(domain = Text)]
     pub model: String,
     /// Installed firmware version.
+    #[wire(domain = Text)]
     pub firmware_version: String,
     /// Serial number assigned to this device.
+    #[wire(domain = Identifier)]
     pub serial_number: String,
     /// Identifier of the hardware platform.
+    #[wire(domain = Identifier)]
     pub hardware_id: String,
 }
 
@@ -33,37 +38,77 @@ pub struct DeviceInformation {
 #[wire(spec=media_standards::ONVIF_CORE_SPEC)]
 pub struct OnvifService {
     /// Namespace identifying the service specification.
+    #[wire(domain = Identifier)]
     pub namespace: String,
     /// Address of the service endpoint.
+    #[wire(domain = Text)]
     pub xaddr: String,
     /// Major version of the service specification.
+    #[wire(domain = Numeric)]
     pub version_major: Option<u32>,
     /// Minor version of the service specification.
+    #[wire(domain = Numeric)]
     pub version_minor: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "onvif.media_profile_version")]
 pub enum MediaProfileVersion {
+    /// Profile representation selected by the Media1 namespace.
+    #[inspect(value = "Profile S")]
     ProfileS,
+    /// Profile representation selected by the Media2 namespace.
+    #[inspect(value = "Profile T")]
     ProfileT,
+}
+
+// The two generations share these fields. Cover the explicit enumerations
+// in onvif.xsd, leaving other media subtypes available to the application.
+wire_codec::value_table! {
+    VideoEncoding, "onvif.video_encoding", media_standards::ONVIF_CORE_SPEC,
+    "onvif.xsd VideoEncoding and VideoEncodingMimeNames",
+    [
+        (Text("H264"), Assigned, "H.264", "Advanced Video Coding."),
+        (Text("H265"), Assigned, "H.265", "High Efficiency Video Coding."),
+        (Text("JPEG"), Assigned, "JPEG", "JPEG image encoding."),
+        (Text("MPEG4"), Assigned, "MPEG-4 Visual", "Media1 MPEG-4 video encoding."),
+        (Text("MPV4-ES"), Assigned, "MPEG-4 Visual", "Media2 schema spelling of the MP4V-ES subtype retained for compatibility."),
+    ]
+}
+
+wire_codec::value_table! {
+    AudioEncoding, "onvif.audio_encoding", media_standards::ONVIF_CORE_SPEC,
+    "onvif.xsd AudioEncoding and AudioEncodingMimeNames",
+    [
+        (Text("AAC"), Assigned, "AAC", "Media1 Advanced Audio Coding."),
+        (Text("G711"), Assigned, "G.711", "Media1 G.711 audio encoding."),
+        (Text("G726"), Assigned, "G.726", "G.726 ADPCM at 16, 24, 32 or 40 kbit/s."),
+        (Text("MP4A-LATM"), Assigned, "MP4A-LATM", "MPEG-4 audio in the Low-overhead Audio Transport Multiplex."),
+        (Text("PCMU"), Assigned, "PCMU", "G.711 mu-law audio."),
+        (Text("mpeg4-generic"), Assigned, "MPEG-4 generic", "Generic MPEG-4 elementary stream payload for audio."),
+    ]
 }
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::ONVIF_CORE_SPEC)]
 #[wire_computed(
-    profile_version,
-    doc = "Profile generation from the media namespace of GetProfilesResponse."
+    profile_version, values = MediaProfileVersion,
+    doc = "Profile representation inferred from the media namespace of GetProfilesResponse. This does not establish device certification."
 )]
 pub struct MediaProfile {
     /// Unique token identifying the media profile.
+    #[wire(domain = Identifier)]
     pub token: String,
     /// Display name of this profile.
+    #[wire(domain = Text)]
     pub name: String,
     #[wire(skip)]
     pub version: MediaProfileVersion,
-    /// Video encoder encoding format.
+    /// Video encoding name from the Media1 or Media2 encoder configuration.
+    #[wire(values = VideoEncoding)]
     pub video_encoding: Option<String>,
-    /// Audio encoder encoding format.
+    /// Audio encoding name from the Media1 or Media2 encoder configuration.
+    #[wire(values = AudioEncoding)]
     pub audio_encoding: Option<String>,
 }
 
@@ -71,6 +116,7 @@ pub struct MediaProfile {
 #[wire(spec=media_standards::ONVIF_CORE_SPEC)]
 pub struct StreamUri {
     /// URI for initiating a media streaming session.
+    #[wire(domain = Text)]
     pub uri: String,
 }
 
@@ -86,9 +132,9 @@ pub enum SoapResponseBody {
 /// Parsed ONVIF SOAP 1.2 response envelope.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "onvif_soap_response", spec = media_standards::SOAP_1_2_PART1, syntax = "5")]
-#[wire_transient(declaration, doc = "XML declaration header.")]
-#[wire_transient(comment, doc = "XML comment node.")]
-#[wire_transient(token, doc = "XML markup or character data token.")]
+#[wire_transient(declaration, domain = Text, doc = "XML declaration header.")]
+#[wire_transient(comment, domain = Text, doc = "XML comment node.")]
+#[wire_transient(token, domain = Text, doc = "XML markup or character data token.")]
 #[wire_scope(
     envelope,
     doc = "SOAP 1.2 envelope carrying an ONVIF response or fault."
@@ -98,6 +144,7 @@ pub enum SoapResponseBody {
 #[wire_opaque(extension, doc = "Uninterpreted SOAP header or response extension.")]
 pub struct SoapResponseEnvelope {
     /// Result of one ONVIF operation.
+    #[wire(domain = Structure)]
     pub body: SoapResponseBody,
 }
 
@@ -556,7 +603,10 @@ impl MediaProfile {
                     .as_deref()
                     .is_none_or(|ns| ns == SCHEMA_NAMESPACE || ns == self.version.field_namespace())
             {
-                *dest = Some(r.text_field(c, &tag, field)?);
+                // Look up the XML value while retaining its original entity spellings.
+                let (raw, value) = r.scalar(c, &tag, field)?;
+                c.try_map_token(field, raw, &value, |_| Ok::<_, OnvifFormatError>(()))?;
+                *dest = Some(value);
             } else {
                 r.extension(c, tag, doc.extension)?;
             }
@@ -594,15 +644,29 @@ impl StreamUri {
     }
 }
 
+wire_codec::value_table! {
+    SoapFaultCode, "soap.fault_code", media_standards::SOAP_1_2_PART1, "5.4.6",
+    [
+        (Text("DataEncodingUnknown"), Assigned, "DataEncodingUnknown", "The node does not support the requested data encoding."),
+        (Text("MustUnderstand"), Assigned, "MustUnderstand", "A mandatory header targeted at the node was not understood."),
+        (Text("Receiver"), Assigned, "Receiver", "The receiver could not process the message for reasons outside its contents."),
+        (Text("Sender"), Assigned, "Sender", "The message is malformed or lacks information needed for processing."),
+        (Text("VersionMismatch"), Assigned, "VersionMismatch", "The envelope element has the wrong name or namespace."),
+    ]
+}
+
 #[derive(Default, WireSchema)]
 #[wire(spec=media_standards::SOAP_1_2_PART1,syntax="5.4")]
 #[wire_scope(translation, doc = "An additional localized SOAP fault reason.")]
 struct Fault {
-    /// Top-level SOAP fault code.
+    /// Top-level fault QName, keyed by local name in the SOAP 1.2 envelope namespace.
+    #[wire(values = SoapFaultCode)]
     code: String,
-    /// More specific fault classification.
+    /// Application-specific QName interpreted under its namespace and parent fault code.
+    #[wire(domain = Contextual)]
     subcode: Option<String>,
     /// Human-readable text explaining the fault.
+    #[wire(domain = Text)]
     reason: String,
 }
 

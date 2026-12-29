@@ -86,6 +86,55 @@ mod tests {
     }
 
     #[test]
+    fn frame_codes_include_rejected_opcodes_and_distinguish_length_sentinels() {
+        use wire_codec::{
+            InspectLabel, InspectValues, NodeStatus, ValueDomain, ValueKey, ValueStatus,
+        };
+
+        for raw in 0..=15 {
+            let report = WsFrameHeader::inspect_slice(&[0x80 | raw, 0]);
+            let node = report.tree.find_by_path("byte0.opcode").unwrap();
+            let info = node.value_info().unwrap();
+            assert_eq!(Some(info), WsOpcode::TABLE.lookup(raw.into()));
+            if matches!(raw, 3..=7 | 11..=15) {
+                assert!(
+                    matches!(report.parsed, Err(WsFormatError::InvalidOpcode(value)) if value == raw)
+                );
+                assert_eq!(node.status, NodeStatus::Invalid);
+                assert_eq!(info.status, ValueStatus::Reserved);
+                assert_eq!(
+                    info.key,
+                    if raw < 8 {
+                        ValueKey::Range(3, 7)
+                    } else {
+                        ValueKey::Range(11, 15)
+                    }
+                );
+            } else {
+                let opcode = report.parsed.unwrap().opcode;
+                assert_eq!(opcode as u8, raw);
+                assert_eq!(opcode.value_info(), Some(info));
+                assert_eq!(info.status, ValueStatus::Assigned);
+                assert_eq!(info.key, ValueKey::Exact(raw.into()));
+            }
+        }
+        assert!(WsOpcode::TABLE.lookup(16).is_none());
+        for (input, label, length) in [
+            (&[0x82, 125][..], "Inline", 125),
+            (&[0x82, 126, 0, 126], "Extended16", 126),
+            (&[0x82, 127, 0, 0, 0, 0, 0, 1, 0, 0], "Extended64", 65536),
+        ] {
+            let report = WsFrameHeader::inspect_slice(input);
+            assert_eq!(report.parsed.unwrap().payload_len(), length);
+            let code = report.tree.find_by_path("byte1.payload_len_code").unwrap();
+            assert_eq!(code.value_info().unwrap().label, label);
+            let resolved = report.tree.find_by_path("payload_len").unwrap();
+            assert_eq!(resolved.desc.semantics.domain, Some(ValueDomain::Numeric));
+            assert!(resolved.value_info().is_none());
+        }
+    }
+
+    #[test]
     fn assembler_fragmentation_control_interleaving_and_budgets() {
         let mut asm = WsMessageAssembler::new(WsAssemblerConfig {
             require_masked: true,

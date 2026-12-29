@@ -8,7 +8,7 @@ use wire_codec::{
 
 use crate::{
     errors::{SrtFormatError, SrtFormatResult},
-    handshake::HandshakeCif,
+    handshake::{EXT_KMREQ, EXT_KMRSP, HandshakeCif},
     header::ControlType,
     km::KmPayload,
     seq::SeqNumber,
@@ -25,32 +25,34 @@ pub const MAX_ACK_EXTRA_WORDS: usize = 16;
     doc = "Leading reserved bit and 31-bit last acknowledged sequence number."
 )]
 #[wire_transient(
-    reserved_msb,
+    reserved_msb, domain = Reserved,
     doc = "Reserved most significant bit of the ACK sequence word (must be 0)."
 )]
-#[wire_transient(extra_word, hex, doc = "Optional trailing 32-bit ACK extension word.")]
+#[wire_transient(extra_word, domain = Opaque, hex, doc = "Optional trailing 32-bit ACK extension word.")]
 pub struct AckCif {
     /// Sequence number of the next expected packet following all acknowledged packets.
+    #[wire(domain = Numeric)]
     pub last_ack_seq: SeqNumber,
     /// Estimated round-trip time in microseconds.
-    #[wire(unit = "us")]
+    #[wire(unit = "us", domain = Numeric)]
     pub rtt_us: Option<u32>,
     /// Round-trip time variance in microseconds.
-    #[wire(unit = "us")]
+    #[wire(unit = "us", domain = Numeric)]
     pub rtt_var_us: Option<u32>,
     /// Available receiver buffer capacity in packets.
-    #[wire(unit = "packets")]
+    #[wire(unit = "packets", domain = Numeric)]
     pub avail_buf_pkts: Option<u32>,
     /// Estimated packet reception rate in packets per second.
-    #[wire(unit = "pps")]
+    #[wire(unit = "pps", domain = Numeric)]
     pub pkt_recv_rate_pps: Option<u32>,
     /// Estimated link capacity in packets per second.
-    #[wire(unit = "pps")]
+    #[wire(unit = "pps", domain = Numeric)]
     pub est_link_cap_pps: Option<u32>,
     /// Estimated payload reception rate in bytes per second.
-    #[wire(unit = "Bps")]
+    #[wire(unit = "Bps", domain = Numeric)]
     pub recv_rate_bps: Option<u32>,
     /// Additional 32-bit extension words following the standard full ACK fields.
+    #[wire(domain = Structure)]
     pub extra_words: Vec<u32>,
 }
 
@@ -242,20 +244,21 @@ pub enum NakEntry {
     doc = "Second word of a range entry containing the inclusive ending sequence number."
 )]
 #[wire_transient(
-    is_range,
+    is_range, domain = Flag,
     doc = "Indicates a two-word sequence range (1) or a single sequence number (0)."
 )]
-#[wire_transient(seq_number, doc = "31-bit lost packet sequence number or range start.")]
+#[wire_transient(seq_number, domain = Numeric, doc = "31-bit lost packet sequence number or range start.")]
 #[wire_transient(
-    reserved_msb,
+    reserved_msb, domain = Reserved,
     doc = "Reserved most significant bit of a NAK range end word (must be 0)."
 )]
 #[wire_transient(
-    end_seq,
+    end_seq, domain = Numeric,
     doc = "31-bit inclusive ending sequence number of a lost range."
 )]
 pub struct NakCif {
     /// List of missing single sequence numbers and inclusive sequence ranges.
+    #[wire(domain = Structure)]
     pub entries: Vec<NakEntry>,
 }
 
@@ -370,13 +373,15 @@ impl WireEncode for NakCif {
     doc = "Second word containing the reserved MSB and ending sequence number."
 )]
 #[wire_transient(
-    reserved_msb,
+    reserved_msb, domain = Reserved,
     doc = "Reserved most significant bit of a DROPREQ sequence word (must be 0)."
 )]
 pub struct DropReqCif {
     /// 31-bit first packet sequence number in the dropped message range.
+    #[wire(domain = Numeric)]
     pub first_seq: SeqNumber,
     /// 31-bit inclusive last packet sequence number in the dropped message range.
+    #[wire(domain = Numeric)]
     pub last_seq: SeqNumber,
 }
 
@@ -464,12 +469,12 @@ pub enum PeerErrorPadding {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "srt_control_cif", variant_scopes, spec = media_standards::SRT_DRAFT_01)]
 #[wire_transient(
-    reserved_cif,
+    reserved_cif, domain = Reserved,
     hex,
     doc = "Reserved 32-bit zero padding word in control packets without data fields."
 )]
 #[wire_transient(
-    data,
+    data, domain = Opaque,
     doc = "Uninterpreted bytes for user-defined or unknown control packet types."
 )]
 pub enum SrtControlCif {
@@ -561,10 +566,10 @@ impl SrtControlCif {
                 }
                 Ok(Self::PeerError(PeerErrorPadding::ZeroWord))
             }
-            ControlType::UserDefined if subtype == 3 => Ok(Self::KmReq(
+            ControlType::UserDefined if subtype == EXT_KMREQ => Ok(Self::KmReq(
                 cursor.scope(Self::F.km_req, KmPayload::decode_wire)?,
             )),
-            ControlType::UserDefined if subtype == 4 => Ok(Self::KmRsp(
+            ControlType::UserDefined if subtype == EXT_KMRSP => Ok(Self::KmRsp(
                 cursor.scope(Self::F.km_rsp, KmPayload::decode_wire)?,
             )),
             ControlType::UserDefined | ControlType::Unknown(_) => {
