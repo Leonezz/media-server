@@ -14,13 +14,16 @@ const NEXT: &[u8] = &[0x14, 0x80, 0x17, 0xd1, 0x70];
 const LPD: &[u8] = &[0xc6, 0x40, 0x00, 0x30, 0x0f, 0xdb, 0xfb, 0x00];
 const PRE_ROLL: &[u8] = &[0xf9, 0x46, 0x23, 0x21, 0x1c, 0xc0, 0];
 const ROLL_FIRST: &[u8] = &[0x8a, 0x40, 0x08, 0x24, 0xf1, 0xb6];
+const ROLL_MISSING: &[u8] = &[0x06, 0x40, 0x0b, 0xe8, 0xb8];
+// Same TCX data as LPD after the absent pre-roll flag.
+const ROLL_LPD: &[u8] = &[0xa3, 0x20, 0x00, 0x18, 0x07, 0xed, 0xfd, 0x80];
 const EMPTY: &[u8] = &[0x80, 0, 0];
 const IPF: &[u8] = &[
     0xc1, 0x20, 0x20, 0, 0xd1, 0x48, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
 ];
 
 fn file(chunks: &[(&[u8], &[&[u8]])]) -> AnalysisSession {
-    Inputs::from_bytes("fd.m4a", demo::build_mp4a_chunks(chunks), None).unwrap()
+    Inputs::from_bytes("fd.m4a", demo::build_mp4a_chunks(chunks, None), None).unwrap()
 }
 
 #[test]
@@ -87,6 +90,41 @@ fn cancellation_drops_sequential_and_seek_state() {
 }
 
 #[test]
+fn an_unused_lpd_pre_roll_does_not_block_continuous_fd_playback() {
+    let packet = &[
+        0x40, 0xe0, 0x20, 0, 0x84, 0x65, 0, 6, 0x63, 0x20, 5, 0xf4, 0x5c,
+    ][..];
+    let s = file(&[(PRE_ROLL, &[ROLL_FIRST, packet])]);
+    assert!(!s.mp4_usac_pre_roll(FrameId(2)));
+    assert!(s.track_capabilities(TrackId(0)).unwrap().preview_compatible);
+    let mut cursor = UsacDecoder::default();
+    cursor.decode_audio(&s, FrameId(1)).unwrap();
+    let hot = cursor.decode_audio(&s, FrameId(2)).unwrap();
+    let seek = UsacDecoder::default().decode_audio(&s, FrameId(2)).unwrap();
+    assert_eq!(hot.samples, seek.samples);
+    assert_eq!(hot.samples.len(), 1024);
+
+    let cold = file(&[(PRE_ROLL, &[packet])]);
+    assert!(
+        !cold
+            .track_capabilities(TrackId(0))
+            .unwrap()
+            .preview_compatible
+    );
+    let err = cursor.decode_audio(&cold, FrameId(1)).unwrap_err();
+    let DecodeError::UnsupportedTrack(failure) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(
+        find_source::<SynthesisLimit>(&failure),
+        Some(&SynthesisLimit::Unsupported {
+            bit: 37,
+            tool: UnsupportedTool::Lpd
+        })
+    );
+}
+
+#[test]
 fn unsupported_tool_preserves_the_sample_and_the_preroll_cause() {
     let s = file(&[(MONO, &[FIRST, LPD, FIRST])]);
     let caps = s.track_capabilities(TrackId(0)).unwrap();
@@ -114,6 +152,51 @@ fn unsupported_tool_preserves_the_sample_and_the_preroll_cause() {
             })
         );
         assert!(decoder.active.is_none());
+    }
+}
+
+#[test]
+fn a_damaged_target_is_rejected_before_warming_any_predecessor() {
+    use yams_diagnostics::Diagnostic;
+
+    let damaged = &[0xc0][..];
+    let mut beyond_budget = vec![EMPTY; MAX_ANALYSIS_RECORDS + 2];
+    beyond_budget.push(damaged);
+    for (config, run) in [
+        (MONO, [LPD, damaged].as_slice()),
+        (MONO, &[damaged, damaged]),
+        (MONO, &[FIRST, damaged]),
+        (PRE_ROLL, &beyond_budget),
+    ] {
+        let s = file(&[(config, run)]);
+        let target = FrameId(run.len() as u32);
+        assert!(s.frame(target).unwrap().is_corrupted);
+        let mut cursor = UsacDecoder::default();
+        let error = cursor
+            .decode_request(&s, target, AudioPurpose::Verify, &mut || false)
+            .unwrap_err();
+        let DecodeError::DecoderFailed(failure) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(failure.frame_id(), target);
+        assert_eq!(failure.stage(), "usac.decode");
+        assert_eq!(failure.diagnostic().unwrap().code(), "audio.damaged");
+        assert!(cursor.active.is_none());
+    }
+}
+
+#[test]
+fn an_earlier_entry_preserves_overlap_after_a_broken_or_unresolved_run() {
+    for bad in [&[0xc0][..], ROLL_MISSING] {
+        let s = file(&[(PRE_ROLL, &[bad, IPF, EMPTY, IPF])]);
+        let mut cursor = UsacDecoder::default();
+        for id in [2, 3] {
+            cursor.decode_audio(&s, FrameId(id)).unwrap();
+        }
+        let continuous = cursor.decode_audio(&s, FrameId(4)).unwrap();
+        let seek = UsacDecoder::default().decode_audio(&s, FrameId(4)).unwrap();
+        assert_eq!(continuous.samples, vec![0.; 1024]);
+        assert_eq!(seek.samples, continuous.samples);
     }
 }
 
@@ -154,8 +237,7 @@ fn complete_pre_roll_recovers_after_damage_but_never_replaces_continuous_overlap
 
 #[test]
 fn missing_arithmetic_history_does_not_hide_a_later_complete_pre_roll() {
-    let missing = &[0x06, 0x40, 0x0b, 0xe8, 0xb8][..];
-    let s = file(&[(PRE_ROLL, &[missing, IPF, EMPTY])]);
+    let s = file(&[(PRE_ROLL, &[ROLL_MISSING, IPF, EMPTY])]);
     assert!(!s.frame(FrameId(1)).unwrap().is_corrupted);
     assert!(s.mp4_usac_pre_roll(FrameId(2)));
     let mut decoder = UsacDecoder::default();
@@ -210,13 +292,66 @@ fn seek_to_a_pre_roll_frame_uses_an_earlier_entry_for_the_real_overlap() {
     let target = FrameId(packets.len() as u32);
     let mut cursor = UsacDecoder::default();
     assert_eq!(cursor.decode_audio(&s, target).unwrap().samples[318], 0.);
-    // A real intervening failure can still recover at the target itself.
+    // Damage cuts the run before replay. The target itself can start cold.
     packets.pop();
     packets.extend([&[0xc0][..], IPF]);
     let s = file(&[(PRE_ROLL, &packets)]);
     let target = FrameId(packets.len() as u32);
     let output = cursor.decode_audio(&s, target).unwrap();
     assert!((output.samples[318] - 0.043246284).abs() < 1e-7);
+}
+
+#[test]
+fn recovery_only_moves_forward_to_a_complete_entry() {
+    // Neither the missing model nor this LPD packet is a broken byte
+    // range. Both failures occur during actual replay.
+    let mut packets = vec![EMPTY; MAX_ANALYSIS_RECORDS + 2];
+    packets.extend([IPF, ROLL_LPD, IPF]);
+    for run in [&packets[..], &[ROLL_MISSING, IPF, ROLL_LPD, IPF][..]] {
+        let s = file(&[(PRE_ROLL, run)]);
+        let target = FrameId(run.len() as u32);
+        assert!(!s.frame(FrameId(target.0 - 1)).unwrap().is_corrupted);
+        let access = Access::new(&s, s.frame(target).unwrap(), USAC_ID)
+            .unwrap()
+            .in_coded_order();
+        let plan = ReplayPlan::try_new(&access, &mut || false).unwrap();
+        if run.len() == 4 {
+            assert_eq!(plan.first, 3);
+            assert_eq!(plan.restart_after(3), Some(2));
+        } else {
+            assert_eq!(plan.first, 2);
+        }
+        assert_eq!(plan.restart_after(1), Some(0));
+        let output = UsacDecoder::default().decode_audio(&s, target).unwrap();
+        assert!((output.samples[318] - 0.043246284).abs() < 1e-7);
+    }
+    packets.extend([EMPTY, IPF]);
+    let s = file(&[(PRE_ROLL, &packets)]);
+    let target = s.frame(FrameId(packets.len() as u32)).unwrap();
+    let access = Access::new(&s, target, USAC_ID).unwrap().in_coded_order();
+    let plan = ReplayPlan::try_new(&access, &mut || false).unwrap();
+    assert_eq!(plan.first, 2);
+    assert_eq!(plan.restart_after(1), Some(0));
+    assert_eq!(
+        UsacDecoder::default()
+            .decode_audio(&s, target.id)
+            .unwrap()
+            .samples[318],
+        0.
+    );
+
+    // An entry before the failed packet cannot fix a later failure.
+    let s = file(&[(PRE_ROLL, &[ROLL_FIRST, IPF, ROLL_LPD, EMPTY])]);
+    let err = UsacDecoder::default()
+        .decode_audio(&s, FrameId(4))
+        .unwrap_err();
+    let DecodeError::UnsupportedTrack(failure) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(
+        (failure.frame_id(), failure.stage()),
+        (FrameId(3), "usac.preroll")
+    );
 }
 
 #[test]

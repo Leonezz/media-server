@@ -50,19 +50,40 @@ impl AudioDecoder for UsacDecoder {
             .map_err(|e| e.at(frame, "usac.sample"))?
             .in_coded_order();
         let config = config(session, id).map_err(|e| e.at(frame, "usac.config"))?;
-        let mut stream =
-            match previous.filter(|s| access.follows(s.at) && s.decoder.config() == config) {
-                Some(stream) => stream,
-                None => prime(&access, config, cancelled).map_err(|e| e.at(frame, "usac.seek"))?,
-            };
-        let samples = feed(&access, &mut stream.decoder, cancelled)
-            .map_err(|e| e.at(frame, "usac.decode"))?;
+        let packet = || {
+            access
+                .bounded_bytes(MAX_PACKET_BYTES)
+                .map_err(|e| e.at(frame, "usac.decode"))
+        };
+        let (mut decoder, layout, bytes) = match previous
+            .filter(|s| access.follows(s.at) && s.decoder.config() == config)
+        {
+            Some(stream) => (stream.decoder, stream.layout, packet()?),
+            None => {
+                let mut decoder = Decoder::try_new(config)
+                    .map_err(|e| AudioIssue::from(e).at(frame, "usac.config"))?;
+                let layout = layout(config.layout()).map_err(|e| e.at(frame, "usac.config"))?;
+                // Validate the target before reading any predecessors. A
+                // damaged sample must retain its own failure in doctor.
+                let bytes = packet()?;
+                prime(&access, &mut decoder, cancelled).map_err(|e| e.at(frame, "usac.seek"))?;
+                (decoder, layout, bytes)
+            }
+        };
         if cancelled() {
             return Err(DecodeError::Cancelled);
         }
-        stream.at = access.position;
-        let layout = stream.layout.clone();
-        self.active = Some(stream);
+        let samples = decoder
+            .decode_pcm(bytes)
+            .map_err(|e| AudioIssue::from(e).at(frame, "usac.decode"))?;
+        if cancelled() {
+            return Err(DecodeError::Cancelled);
+        }
+        self.active = Some(Stream {
+            at: access.position,
+            decoder,
+            layout: layout.clone(),
+        });
         Ok(DecodedAudioChunk {
             sample_rate: config.frequency().hz(),
             layout,
@@ -85,82 +106,84 @@ fn config(session: &AnalysisSession, id: FrameId) -> Result<&UsacConfig, AudioIs
         .ok_or(AudioIssue::MissingHeader)
 }
 
-fn feed(
+fn prime(
     access: &Access<'_>,
     decoder: &mut Decoder,
     stop: &mut dyn FnMut() -> bool,
-) -> Result<Vec<f32>, AudioIssue> {
-    check(stop)?;
-    let bytes = access.bounded_bytes(MAX_PACKET_BYTES)?;
-    Ok(decoder.decode_pcm(bytes)?)
-}
-
-fn prime(
-    access: &Access<'_>,
-    config: &UsacConfig,
-    stop: &mut dyn FnMut() -> bool,
-) -> Result<Stream, AudioIssue> {
-    let mut decoder = Decoder::try_new(config)?;
-    let layout = layout(config.layout())?;
-    let mut starts = replay_starts(access, stop)?;
-    let mut depth = starts
-        .next()
-        .ok_or(AudioIssue::History(access.frame.id.0))?;
+) -> Result<(), AudioIssue> {
+    let plan = ReplayPlan::try_new(access, stop)?;
+    let mut depth = plan.first;
     while depth > 0 {
         let prior = access
             .prior(depth)?
             .ok_or(AudioIssue::History(access.frame.id.0))?;
-        if let Err(error) = feed(&prior, &mut decoder, stop) {
-            // A well-formed packet may still lack the model needed to
-            // decode it. Only a later complete pre-roll can restart PCM.
-            if matches!(error, AudioIssue::Usac(_))
-                && let Some(entry) = starts.find(|&entry| entry < depth)
-            {
+        check(stop)?;
+        let bytes = prior
+            .bounded_bytes(MAX_PACKET_BYTES)
+            .map_err(|e| e.preroll(prior.frame, "usac.preroll"))?;
+        if let Err(error) = decoder.decode_pcm(bytes) {
+            // Only decoder failures can recover at a later complete
+            // entry. Cancellation and input errors propagate immediately.
+            if let Some(entry) = plan.restart_after(depth) {
                 decoder.reset();
                 depth = entry;
                 continue;
             }
-            return Err(error.preroll(prior.frame, "usac.preroll"));
+            return Err(AudioIssue::from(error).preroll(prior.frame, "usac.preroll"));
         }
         depth -= 1;
     }
-    Ok(Stream {
-        at: access.position,
-        decoder,
-        layout,
-    })
+    Ok(())
 }
 
-/// Try the binding's true start, then the nearest earlier independent
-/// pre-roll, and only then the selected frame's own pre-roll. Its embedded
-/// transform need not match the previous packet's continuous overlap.
-fn replay_starts(
-    access: &Access<'_>,
-    stop: &mut dyn FnMut() -> bool,
-) -> Result<impl Iterator<Item = usize> + use<>, AudioIssue> {
-    let mut beginning = None;
-    let mut earlier = None;
-    let mut current = None;
-    for depth in 0..=MAX_ANALYSIS_RECORDS {
-        check(stop)?;
-        let prior = match access.prior(depth) {
-            Ok(Some(prior)) => prior,
-            Ok(None) | Err(AudioIssue::History(_)) => break,
-            Err(error) => return Err(error),
-        };
-        if prior.starts_binding() {
-            beginning = Some(depth);
-            break;
-        }
-        if earlier.is_none() && access.session.mp4_usac_pre_roll(prior.frame.id) {
-            if depth == 0 {
-                current = Some(0);
-            } else {
-                earlier = Some(depth);
+/// A non-empty plan in decreasing distance from the requested packet.
+struct ReplayPlan {
+    first: usize,
+    fallbacks: [Option<usize>; 2],
+}
+
+impl ReplayPlan {
+    /// Start at the binding when possible. Otherwise prefer a preceding
+    /// entry over the target's own embedded approximation of its overlap.
+    fn try_new(access: &Access<'_>, stop: &mut dyn FnMut() -> bool) -> Result<Self, AudioIssue> {
+        let mut beginning = None;
+        let mut earlier = None;
+        let mut current = None;
+        for depth in 0..=MAX_ANALYSIS_RECORDS {
+            check(stop)?;
+            let prior = match access.prior(depth) {
+                Ok(Some(prior)) => prior,
+                Ok(None) | Err(AudioIssue::History(_)) => break,
+                Err(error) => return Err(error),
+            };
+            if prior.starts_binding() {
+                beginning = Some(depth);
+                break;
+            }
+            if earlier.is_none() && access.session.mp4_usac_pre_roll(prior.frame.id) {
+                if depth == 0 {
+                    current = Some(0);
+                } else {
+                    earlier = Some(depth);
+                }
             }
         }
+        let mut entries = [beginning, earlier, current].into_iter().flatten();
+        Ok(Self {
+            first: entries
+                .next()
+                .ok_or(AudioIssue::History(access.frame.id.0))?,
+            fallbacks: std::array::from_fn(|_| entries.next()),
+        })
     }
-    Ok([beginning, earlier, current].into_iter().flatten())
+
+    fn restart_after(&self, failed_depth: usize) -> Option<usize> {
+        self.fallbacks
+            .iter()
+            .flatten()
+            .copied()
+            .find(|&entry| entry < failed_depth)
+    }
 }
 
 fn layout(layout: &Layout) -> Result<ChannelLayout, AudioIssue> {

@@ -551,13 +551,17 @@ pub fn build_switching_audio_mp4(usac_first: bool) -> Bytes {
     if !usac_first {
         chunks.reverse();
     }
-    build_mp4a_chunks(&chunks)
+    build_mp4a_chunks(&chunks, None)
 }
 
 /// Each chunk has a fresh stsd slot. Use 1024 ticks per packet on a
 /// 48 kHz media clock, independently of the mp4a header's placeholders.
+/// An optional edit selects a nonempty, half-open span of media ticks.
 #[cfg(feature = "test-support")]
-pub fn build_mp4a_chunks(chunks: &[(&[u8], &[&[u8]])]) -> Bytes {
+pub fn build_mp4a_chunks(
+    chunks: &[(&[u8], &[&[u8]])],
+    edit: Option<std::ops::Range<u32>>,
+) -> Bytes {
     use mp4_formats::{
         boxes::{
             AudioSampleEntryHeader, FileTypeBox, MovieBox, MovieHeaderBox, SampleEntry,
@@ -570,6 +574,26 @@ pub fn build_mp4a_chunks(chunks: &[(&[u8], &[&[u8]])]) -> Bytes {
     use std::num::NonZeroU32;
     let samples = chunks.iter().map(|(_, packets)| packets.len() as u32).sum();
     let mut track = demo_mp4_audio_track(1, samples);
+    let mut mvhd = MovieHeaderBox::default();
+    if let Some(edit) = edit {
+        use mp4_formats::{
+            boxes::{EditBox, EditListBox, EditListEntry},
+            header::FullBoxHeader,
+        };
+        assert!(!edit.is_empty());
+        mvhd.timescale = track.mdia.mdhd.timescale;
+        track.edts = Some(EditBox {
+            elst: Some(EditListBox {
+                full_header: FullBoxHeader::new(0, 0),
+                entries: vec![EditListEntry {
+                    segment_duration: u64::from(edit.end - edit.start),
+                    media_time: i64::from(edit.start),
+                    media_rate_integer: 1,
+                    media_rate_fraction: 0,
+                }],
+            }),
+        });
+    }
     let table = &mut track.mdia.minf.stbl;
     table.stsd.entries.clear();
     let ftyp = encode_box(
@@ -614,7 +638,7 @@ pub fn build_mp4a_chunks(chunks: &[(&[u8], &[&[u8]])]) -> Bytes {
     let moov = encode_box(
         FourCC::MOOV,
         &MovieBox {
-            mvhd: MovieHeaderBox::default(),
+            mvhd,
             tracks: vec![track],
             mvex: None,
             udta: None,

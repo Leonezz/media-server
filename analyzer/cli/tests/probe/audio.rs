@@ -1106,6 +1106,115 @@ fn enhanced_audio_comparison_and_errors_respect_each_programme_request() {
     assert!(!out.exists());
 }
 
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn usac_wav_keeps_element_order_and_applies_the_edit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ordered.m4a");
+    // Every channel carries the same four spectral coefficients
+    // [-13, 5, 0, 2] with gain descending by 4 per channel. The first
+    // checkpoint is a direct cosine sum at coded sample 318.
+    for (asc, packet, channels, mask) in [
+        // C, L, R, LS, RS, LFE. Preserve this order without a WAVE mask.
+        (
+            [0xf9, 0x46, 0x03, 0x26, 0x30, 0x44, 0x80].as_slice(),
+            [
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x14, 0x00, 0x10, 0x49, 0xe3, 0x6d, 0x38, 0x01,
+                0x04, 0x9e, 0x36, 0xc1, 0x30, 0x01, 0x04, 0x9e, 0x36, 0xd2, 0x80, 0x10, 0x49, 0xe3,
+                0x6d, 0x20, 0x01, 0x04, 0x9e, 0x36, 0xc0,
+            ]
+            .as_slice(),
+            6,
+            0u32,
+        ),
+        // Explicit L, R, C. These positions are already in mask order.
+        (
+            &[0xf9, 0x46, 0x03, 0x20, 0x18, 0x02, 0x22, 0x00, 0x00],
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x50, 0x00, 0x41, 0x27, 0x8d, 0xb1, 0x38, 0x01,
+                0x04, 0x9e, 0x36, 0xc0,
+            ],
+            3,
+            7,
+        ),
+    ] {
+        std::fs::write(
+            &file,
+            analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[packet])], Some(78..558)),
+        )
+        .unwrap();
+        let output = dir.path().join(format!("ordered-{channels}.wav"));
+        // The first coded PTS is normalized to zero. The edit preserves
+        // [78, 558) on its sample clock, so an earlier interval has a gap.
+        let export = |from, to, status| {
+            probe(
+                &[
+                    "audio",
+                    "wav",
+                    file.to_str().unwrap(),
+                    "--track",
+                    "0",
+                    "--from",
+                    from,
+                    "--to",
+                    to,
+                    "-o",
+                    output.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+                status,
+            )
+        };
+        export("0s", "10ms", 4);
+        assert!(!output.exists());
+        let result: Value = serde_json::from_str(&export("1625us", "11625us", 0)).unwrap();
+        assert_eq!(result["data"]["samples_per_channel"], 480);
+        let wav = std::fs::read(output).unwrap();
+        assert_eq!(&wav[20..22], &0xfffeu16.to_le_bytes());
+        assert_eq!(&wav[22..24], &(channels as u16).to_le_bytes());
+        assert_eq!(&wav[24..28], &48_000u32.to_le_bytes());
+        assert_eq!(&wav[40..44], &mask.to_le_bytes());
+        assert_eq!(&wav[72..76], b"data");
+        assert_eq!(wav.len(), 80 + 480 * channels * 4);
+        for channel in 0..channels {
+            let offset = 80 + (240 * channels + channel) * 4;
+            let sample = f32::from_le_bytes(wav[offset..offset + 4].try_into().unwrap());
+            let expected = -0.016308485 / (1 << channel) as f32;
+            assert!(
+                (sample - expected).abs() < 1e-7,
+                "{channels} {channel} {sample}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn usac_doctor_keeps_a_damaged_target_separate_from_an_unsupported_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.m4a");
+    let asc = &[0xf9, 0x46, 0x23, 0x21, 0, 0];
+    let lpd = &[0xc6, 0x40, 0x00, 0x30, 0x0f, 0xdb, 0xfb, 0x00][..];
+    std::fs::write(
+        &path,
+        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[lpd, &[0xc0]])], None),
+    )
+    .unwrap();
+    let doctor = report(&["doctor", path.to_str().unwrap(), "--decode"]);
+    let coverage = &doctor["coverage"]["decode"];
+    assert_eq!(coverage["unavailable"], 1, "{coverage}");
+    assert_eq!(coverage["failed"], 1);
+    assert_eq!(
+        coverage["exceptions"][0]["reason"],
+        "unsupported_configuration"
+    );
+    let target = &coverage["exceptions"][1];
+    assert_eq!(target["failed_record"], 2);
+    assert_eq!(target["stage"], "usac.decode");
+    assert_eq!(target["reason"], "audio.damaged");
+}
+
 #[test]
 fn usac_fd_support_follows_the_selected_description_and_the_built_provider() {
     let dir = tempfile::tempdir().unwrap();
@@ -1116,7 +1225,7 @@ fn usac_fd_support_follows_the_selected_description_and_the_built_provider() {
     let next = &[0x14, 0x80, 0x17, 0xd1, 0x70][..];
     std::fs::write(
         file,
-        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, next])]),
+        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, next])], None),
     )
     .unwrap();
     let caps = report(&["capabilities", file, "--record", "2"]);
@@ -1143,7 +1252,7 @@ fn usac_fd_support_follows_the_selected_description_and_the_built_provider() {
         // decode failure. No implicit zero history and no WAV on failure.
         std::fs::write(
             file,
-            analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[next])]),
+            analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[next])], None),
         )
         .unwrap();
         let decode = &report(&["doctor", file, "--decode"])["coverage"]["decode"];

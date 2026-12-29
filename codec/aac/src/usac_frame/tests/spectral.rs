@@ -543,6 +543,8 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
             .len(),
         1
     );
+    assert!(unchanged.has_fd_pre_roll(&repeated));
+    assert!(!switched.has_fd_pre_roll(&input));
     for (frame, wrong) in [
         (&switched, &repeated),
         (&unchanged, &input),
@@ -555,6 +557,7 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
             &UsacConfig::decode_exact(&[0x1b, 8, 0xe6, 0, 0x55, 0x90][..]).unwrap(),
         ),
     ] {
+        assert!(!frame.has_fd_pre_roll(wrong));
         assert_eq!(
             frame.fd_priming(FrameContext::new(wrong)),
             Err(SynthesisLimit::Layout)
