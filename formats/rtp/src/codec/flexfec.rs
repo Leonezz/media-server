@@ -30,18 +30,20 @@ impl TextInspect for FlexFecFmtp {
                 return Ok(());
             }
             if pair.key.eq_ignore_ascii_case("repair-window") {
-                let val = c.try_map_str(Self::F.repair_window_us, pair.value, |s| {
-                    let n: u64 = s
-                        .parse()
-                        .map_err(|_| RtpError::FecPacket("invalid FlexFEC repair-window"))?;
-                    if n == 0 {
-                        return Err(RtpError::FecPacket(
+                repair_window_us = Some(c.try_map_checked_uint_str(
+                    Self::F.repair_window_us,
+                    pair.value,
+                    |s| {
+                        s.parse::<u64>()
+                            .map_err(|_| RtpError::FecPacket("invalid FlexFEC repair-window"))
+                    },
+                    |n| match n {
+                        0 => Err(RtpError::FecPacket(
                             "FlexFEC repair-window must be non-zero",
-                        ));
-                    }
-                    Ok(n)
-                })?;
-                repair_window_us = Some(val);
+                        )),
+                        _ => Ok(n),
+                    },
+                )?);
             } else {
                 pair.unknown(c);
             }
@@ -685,6 +687,28 @@ mod tests {
     }
 
     #[test]
+    fn flexfec_repair_window_retains_a_complete_number_on_rejection() {
+        use wire_codec::{NodeStatus, SyntaxValue};
+
+        for (token, expected) in [
+            ("00", SyntaxValue::UInt(0)),
+            ("PRIVATE", SyntaxValue::Text("PRIVATE".into())),
+        ] {
+            let raw = format!("repair-window={token}");
+            let report = FlexFecFmtp::inspect_text(&raw);
+            assert_eq!(
+                report.parsed.unwrap_err().to_string(),
+                FlexFecFmtp::parse_text(&raw).unwrap_err().to_string()
+            );
+            let node = report.tree.find_by_path("repair_window_us").unwrap();
+            assert_eq!(&raw[node.span.byte_range()], token);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, expected);
+            assert!(!report.tree.diagnostics[0].message.contains("PRIVATE"));
+        }
+    }
+
+    #[test]
     fn flexfec_generate_inspect_recover_and_fmtp() {
         let p0 = mk(0xCAFE, 200, 9000, b"alpha");
         let p1 = mk(0xCAFE, 201, 12000, b"bravo-pkt");
@@ -749,7 +773,10 @@ mod tests {
 
         let fmtp = FlexFecFmtp::inspect_text("repair-window=200000");
         assert_eq!(fmtp.parsed.unwrap().repair_window_us, 200_000);
-        assert!(FlexFecFmtp::parse_text("repair-window=0").is_err());
+        assert_eq!(
+            fmtp.tree.find_by_path("repair_window_us").unwrap().value,
+            wire_codec::SyntaxValue::UInt(200_000)
+        );
 
         // RFC 8627 §4.2.2.2 F=1 row/column mask validation.
         let row_mask = FlexFecMask::Grid {

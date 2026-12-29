@@ -473,19 +473,25 @@ impl CandidateComponent {
             Self::Other(v) => v,
         }
     }
+
+    fn parse_id(s: &str) -> Result<u16, SDPError> {
+        s.parse()
+            .map_err(|e| SDPError::integer("candidate.component", e))
+    }
+
+    fn checked_id(id: u16) -> Result<Self, SDPError> {
+        if id == 0 || id > 256 {
+            return Err(SDPError::InvalidAttributeExtension("candidate.component"));
+        }
+        Ok(Self::from_u16(id))
+    }
 }
 
 impl FromStr for CandidateComponent {
     type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let id: u16 = s
-            .parse()
-            .map_err(|e| SDPError::integer("candidate.component", e))?;
-        if id == 0 || id > 256 {
-            return Err(SDPError::InvalidAttributeExtension("candidate.component"));
-        }
-        Ok(Self::from_u16(id))
+        Self::checked_id(Self::parse_id(s)?)
     }
 }
 
@@ -1000,8 +1006,12 @@ impl wire_codec::TextInspect for Candidate {
         }
         let foundation =
             cursor.try_map_str(f.foundation, tokens[0], |v| Ok::<_, SDPError>(v.to_owned()))?;
-        let component: CandidateComponent =
-            cursor.try_map_str(f.component, tokens[1], |v| v.parse())?;
+        let component = cursor.try_map_checked_uint_str(
+            f.component,
+            tokens[1],
+            CandidateComponent::parse_id,
+            CandidateComponent::checked_id,
+        )?;
         let transport: CandidateTransport =
             cursor.try_map_str(f.transport, tokens[2], |v| v.parse())?;
         let priority: u32 = parse_uint(cursor, f.priority, tokens[3], "candidate.priority")?;
@@ -1064,6 +1074,37 @@ impl fmt::Display for Candidate {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn candidate_component_records_only_complete_ids() {
+        use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
+
+        for (token, expected) in [
+            ("0", SyntaxValue::UInt(0)),
+            ("257", SyntaxValue::UInt(257)),
+            ("65536", SyntaxValue::Text("65536".into())),
+        ] {
+            let raw = format!("1 {token} UDP 1 192.0.2.1 5000 typ host");
+            let report = Candidate::inspect_text(&raw);
+            let error = token.parse::<CandidateComponent>().unwrap_err().to_string();
+            assert_eq!(raw.parse::<Candidate>().unwrap_err().to_string(), error);
+            assert_eq!(report.parsed.unwrap_err().to_string(), error);
+            let node = report.tree.find_by_path("component").unwrap();
+            assert_eq!(node.span.byte_range(), 2..2 + token.len());
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, expected);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        }
+        let report = Candidate::inspect_text("1 256 UDP 1 192.0.2.1 5000 typ host");
+        assert_eq!(
+            report.parsed.unwrap().component,
+            CandidateComponent::Other(256)
+        );
+        assert_eq!(
+            report.tree.find_by_path("component").unwrap().value,
+            SyntaxValue::UInt(256)
+        );
+    }
 
     #[test]
     fn rejected_candidates_locate_the_field_without_echoing_its_value() {

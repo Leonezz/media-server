@@ -45,15 +45,20 @@ impl TextInspect for RedFmtp {
                 if idx as usize >= MAX_RED_BLOCKS {
                     return Err(RtpError::FecPacket("RED fmtp exceeds MAX_RED_BLOCKS"));
                 }
-                let pt = c.try_map_uint_str(Self::F.encodings, part, |s| {
-                    let v: u8 = s
-                        .parse()
-                        .map_err(|_| RtpError::FecPacket("invalid RED fmtp payload type"))?;
-                    if v > 127 {
-                        return Err(RtpError::FecPacket("RED payload type must be 0..=127"));
-                    }
-                    Ok((u64::from(v), v))
-                })?;
+                let pt = c.try_map_checked_uint_str(
+                    Self::F.encodings,
+                    part,
+                    |s| {
+                        s.parse::<u8>()
+                            .map_err(|_| RtpError::FecPacket("invalid RED fmtp payload type"))
+                    },
+                    |v| {
+                        if v > 127 {
+                            return Err(RtpError::FecPacket("RED payload type must be 0..=127"));
+                        }
+                        Ok(v)
+                    },
+                )?;
                 encodings.push(pt);
                 idx += 1;
             }

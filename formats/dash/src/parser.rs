@@ -237,14 +237,16 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "id" => {
-                id = Some(
-                    c.try_map_uint_str(f.id, attr.raw, |_| {
-                        let value = parse_number(attr, "ServiceDescription@id")?;
+                id = Some(map_uint_cursor(
+                    c,
+                    f.id,
+                    attr,
+                    "ServiceDescription@id",
+                    |value| {
                         register_service_id(service_ids, value)?;
-                        Ok::<_, DashFormatError>((u64::from(value), value))
-                    })
-                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
-                );
+                        Ok(value)
+                    },
+                )?);
             }
             _ => {
                 c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
@@ -659,14 +661,16 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                 )?);
             }
             "startWithSAP" => {
-                start_with_sap = Some(
-                    c.try_map_uint_str(f.start_with_sap, attr.raw, |_| {
-                        let value = parse_number(attr, "startWithSAP")?;
+                start_with_sap = Some(map_uint_cursor(
+                    c,
+                    f.start_with_sap,
+                    attr,
+                    "startWithSAP",
+                    |value| {
                         crate::types::validate_start_with_sap(value)?;
-                        Ok::<_, DashFormatError>((u64::from(value), value))
-                    })
-                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
-                );
+                        Ok(value)
+                    },
+                )?);
             }
             "lang" => lang = Some(record_attribute(c, f.lang, attr)?),
             _ => {
@@ -1109,19 +1113,12 @@ fn decode_event_stream_cursor<'a, C: TextCursor<'a>>(
             }
             "value" => value = Some(record_attribute(c, f.value, attr)?),
             "timescale" => {
-                timescale = Some(
-                    c.try_map_uint_str(f.timescale, attr.raw, |_| {
-                        let v = u64::from(parse_number::<u32>(attr, "EventStream@timescale")?);
-                        if v == 0 {
-                            return Err(DashFormatError::number(
-                                "EventStream@timescale",
-                                NumberError::Positive,
-                            ));
-                        }
-                        Ok((v, v))
-                    })
-                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
-                );
+                timescale = Some(parse_positive_uint_cursor::<u32>(
+                    c,
+                    f.timescale,
+                    attr,
+                    "EventStream@timescale",
+                )?);
             }
             _ => {
                 c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
@@ -1235,19 +1232,12 @@ fn decode_segment_base_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "timescale" => {
-                timescale = Some(
-                    c.try_map_uint_str(f.timescale, attr.raw, |_| {
-                        let v = u64::from(parse_number::<u32>(attr, "SegmentBase@timescale")?);
-                        if v == 0 {
-                            return Err(DashFormatError::number(
-                                "SegmentBase@timescale",
-                                NumberError::Positive,
-                            ));
-                        }
-                        Ok((v, v))
-                    })
-                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
-                );
+                timescale = Some(parse_positive_uint_cursor::<u32>(
+                    c,
+                    f.timescale,
+                    attr,
+                    "SegmentBase@timescale",
+                )?);
             }
             "presentationTimeOffset" => {
                 presentation_time_offset = Some(parse_uint_cursor(
@@ -1346,18 +1336,8 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "timescale" => {
-                template.timescale = c
-                    .try_map_uint_str(f.timescale, attr.raw, |_| {
-                        let v = u64::from(parse_number::<u32>(attr, "timescale")?);
-                        if v == 0 {
-                            return Err(DashFormatError::number(
-                                "timescale",
-                                NumberError::Positive,
-                            ));
-                        }
-                        Ok((v, v))
-                    })
-                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?;
+                template.timescale =
+                    parse_positive_uint_cursor::<u32>(c, f.timescale, attr, "timescale")?;
                 template.has_timescale = true;
             }
             "duration" => {
@@ -1366,19 +1346,12 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                 template.offsets.duration = c.byte_offset_of(attr.raw);
             }
             "k" => {
-                template.k = Some(
-                    c.try_map_uint_str(f.k, attr.raw, |_| {
-                        let value = parse_number(attr, "SegmentTemplate@k")?;
-                        if value == 0 {
-                            return Err(DashFormatError::number(
-                                "SegmentTemplate@k",
-                                NumberError::Positive,
-                            ));
-                        }
-                        Ok((value, value))
-                    })
-                    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
-                );
+                template.k = Some(parse_positive_uint_cursor::<u64>(
+                    c,
+                    f.k,
+                    attr,
+                    "SegmentTemplate@k",
+                )?);
                 template.offsets.k = c.byte_offset_of(attr.raw);
             }
             "endNumber" => {
@@ -1631,14 +1604,10 @@ fn decode_pattern_cursor<'a, C: TextCursor<'a>>(
     let mut unknown = 0;
     for attr in &tag.attrs {
         if attr.name == "id" {
-            id = Some(
-                c.try_map_uint_str(f.id, attr.raw, |_| {
-                    let value = parse_number(attr, "Pattern@id")?;
-                    patterns.register(value)?;
-                    Ok::<_, DashFormatError>((value, value))
-                })
-                .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?,
-            );
+            id = Some(map_uint_cursor(c, f.id, attr, "Pattern@id", |value| {
+                patterns.register(value)?;
+                Ok(value)
+            })?);
         } else {
             c.record_str_indexed(f.unknown_attribute, unknown, attr.raw);
             unknown += 1;
@@ -1811,10 +1780,12 @@ fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(
             .validate()
         })
     } else {
-        c.try_map_uint_str(field, attr.raw, |_| {
-            let rate = parse_rate(first.ok_or_else(invalid_count)?)?;
-            Ok((u64::from(rate), AudioSamplingRate::Single(rate).validate()?))
-        })
+        c.try_map_checked_uint_str(
+            field,
+            attr.raw,
+            |_| parse_rate(first.ok_or_else(invalid_count)?),
+            |rate| AudioSamplingRate::Single(rate).validate(),
+        )
     }
     .map_err(|e: DashFormatError| e.at_byte(c.byte_offset_of(attr.raw)))
 }
@@ -1855,11 +1826,42 @@ where
     C: TextCursor<'a>,
     N: Copy + Into<u64> + InspectLabel + std::str::FromStr<Err = std::num::ParseIntError>,
 {
-    c.try_map_uint_str(field, attr.raw, |_| {
-        let value = parse_number::<N>(attr, context)?;
-        Ok::<_, DashFormatError>((value.into(), value))
-    })
+    map_uint_cursor(c, field, attr, context, Ok)
+}
+
+fn map_uint_cursor<'a, N, T>(
+    c: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    attr: &Attribute<'a>,
+    context: &'static str,
+    convert: impl FnOnce(N) -> DashFormatResult<T>,
+) -> DashFormatResult<T>
+where
+    N: Copy + Into<u64> + std::str::FromStr<Err = std::num::ParseIntError>,
+    T: InspectLabel,
+{
+    c.try_map_checked_uint_str(
+        field,
+        attr.raw,
+        |_| parse_number::<N>(attr, context),
+        convert,
+    )
     .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
+}
+
+fn parse_positive_uint_cursor<'a, N>(
+    c: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    attr: &Attribute<'a>,
+    context: &'static str,
+) -> DashFormatResult<u64>
+where
+    N: Copy + Into<u64> + std::str::FromStr<Err = std::num::ParseIntError>,
+{
+    map_uint_cursor(c, field, attr, context, |value: N| match value.into() {
+        0 => Err(DashFormatError::number(context, NumberError::Positive)),
+        value => Ok(value),
+    })
 }
 
 fn parse_f64_cursor<'a, C: TextCursor<'a>>(

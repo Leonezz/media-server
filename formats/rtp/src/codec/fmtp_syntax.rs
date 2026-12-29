@@ -1,10 +1,7 @@
 //! Shared field boundaries for codec FMTP readers and packet-only RTX builds.
-#[cfg(feature = "aac-fmtp")]
 use std::{num::ParseIntError, str::FromStr};
 
-use wire_codec::{DelimitedFields, TextCursor, WireSchema};
-#[cfg(feature = "aac-fmtp")]
-use wire_codec::{FieldSpec, TextFieldError};
+use wire_codec::{DelimitedFields, FieldSpec, TextCursor, TextFieldError, WireSchema};
 
 /// Local syntax-tokenization fields shared by semicolon-delimited codec FMTP readers.
 ///
@@ -135,7 +132,6 @@ pub(super) fn hex(
     Ok(())
 }
 
-#[cfg(feature = "aac-fmtp")]
 #[track_caller]
 pub(super) fn decimal<N: FromStr<Err = ParseIntError>>(
     field: FieldSpec,
