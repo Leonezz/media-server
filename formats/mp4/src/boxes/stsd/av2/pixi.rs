@@ -125,12 +125,21 @@ impl PixelSubsampling {
         })
     }
 
+    /// MPEG w25891 Table XX2 maps all six defined positions of type 0
+    /// to the same (0, 0) offset. Reserved positions do not establish a grid.
+    pub fn is_full_resolution(self) -> bool {
+        self.subsampling_type == Self::FULL
+            && self.subsampling_location <= Av2ChromaPosition::Bottom.as_u8()
+    }
+
     fn av2_chroma_position(self) -> Mp4FormatResult<Option<Av2ChromaPosition>> {
         use Av2ChromaPosition::{Bottom, BottomLeft, Center, Left, Top, TopLeft};
+        if self.is_full_resolution() {
+            return Ok(None);
+        }
         let pos = Av2ChromaPosition::try_from(self.subsampling_location).ok();
         // The vertical location digits have no effect on the 4:2:2 grid.
         match (self.subsampling_type, pos) {
-            (Self::FULL, Some(p)) if p != Av2ChromaPosition::Unspecified => Ok(None),
             (Self::YUV422, Some(Left | TopLeft | BottomLeft)) => Ok(Some(Left)),
             (Self::YUV422, Some(Center | Top | Bottom)) => Ok(Some(Center)),
             (Self::YUV420, Some(p)) if p != Av2ChromaPosition::Unspecified => Ok(Some(p)),
@@ -389,6 +398,9 @@ impl Av2PixelInformationBox {
                         }
                     }
                 }
+                // In 4:0:0 the sole plane is always on the reference grid,
+                // regardless of its role. SubsamplingX/Y apply only to chroma.
+                _ if seq.chroma_format_idc == Av2ChromaFormat::Monochrome => PixelSubsampling::FULL,
                 _ => continue,
             };
             if channel

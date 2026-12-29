@@ -886,9 +886,14 @@ pub(crate) fn check_channels(
     pixi: Option<&Av2PixelInformationBox>,
     role: Av2AlphaRole,
 ) -> Mp4AdapterResult<()> {
+    use mp4_formats::boxes::PixelSubsampling;
+
     let channels = pixi.map_or(&[][..], Av2PixelInformationBox::channels);
     match role {
-        Av2AlphaRole::Auxiliary if !matches!(channels, [c] if c.channel_idc == PixelChannelId::Alpha && c.subsampling.is_none()) => {
+        Av2AlphaRole::Auxiliary
+            if !matches!(channels, [c] if c.channel_idc == PixelChannelId::Alpha
+                && c.subsampling.is_none_or(PixelSubsampling::is_full_resolution)) =>
+        {
             Err(Mp4AdapterError::UnsupportedCodec(
                 "AV2 alpha pairing requires one direct full-resolution alpha channel".into(),
             ))

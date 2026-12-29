@@ -819,6 +819,45 @@ fn au2c_checks_profile_features_level_and_tier_independently() {
 
 #[cfg(feature = "av2")]
 #[test]
+fn av2_monochrome_plane_is_full_resolution_even_without_a_colour_label() {
+    // av2C with the 64×64 10-bit monochrome AVM sequence from codec-av2's
+    // decoded-frame hash test. There are no chroma planes to subsample.
+    let record = [
+        0, 0, 0x12, 4, 0x80, 5, 0x10, 0x55, 0x7f, 0xfc, 0x18, 0x7d, 0xdc, 0xd4, 0x13, 0x57, 0xe3,
+        0x77, 0xf1, 0x59, 0x51,
+    ];
+    let entry = |channel, depth, grid| {
+        let pixels = [0, 0, 0, 1, 1, depth, channel, grid];
+        description(b"av02", &[(b"av2C", &record), (b"pixi", &pixels)])
+    };
+    for channel in [0x22, 0xa2, 0xc2] {
+        // unspecified, alpha, depth
+        let full = entry(channel, 10, 5);
+        let parsed = SampleDescriptionBox::decode_exact(full.clone()).unwrap();
+        assert_eq!(parsed.encode_to_bytes().unwrap(), full);
+        for grid in [0x10, 0x20, 0x30, 0x40] {
+            assert!(matches!(
+                rejected(entry(channel, 10, grid)),
+                Mp4FormatError::InvalidField {
+                    box_type: FourCC::PIXI,
+                    field: "subsampling_type",
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            rejected(entry(channel, 8, 0)),
+            Mp4FormatError::InvalidField {
+                box_type: FourCC::PIXI,
+                field: "bits_per_channel",
+                ..
+            }
+        ));
+    }
+}
+
+#[cfg(feature = "av2")]
+#[test]
 fn av2_first_colour_uses_the_full_resolution_grid_in_yuv420() {
     let config = config(Av02);
     let seq = config.obus()[0].sequence_header().unwrap();

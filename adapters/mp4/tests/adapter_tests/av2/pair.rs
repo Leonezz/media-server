@@ -25,12 +25,16 @@ const ALPHA: &[u8] = &[
 const VARYING: &[u8] = include_bytes!("../../../../../codec/av2/tests/data/avm-alpha.obu");
 
 fn entry(kind: Av2SampleEntryKind, alpha: bool) -> Bytes {
+    entry_with_alpha(kind, alpha.then_some(&[0, 0, 0, 1, 1, 8, 0xa0]))
+}
+
+fn entry_with_alpha(kind: Av2SampleEntryKind, pixels: Option<&[u8]>) -> Bytes {
     let mut body = VisualSampleEntryHeader::new(64, 64)
         .encode_to_vec()
         .unwrap();
     let mut child = |name, data: &[u8]| body.extend(encode_raw_box(name, data).unwrap());
-    let sequence = if alpha {
-        child(FourCC::PIXI, &[0, 0, 0, 1, 1, 8, 0xa0]);
+    let sequence = if let Some(pixels) = pixels {
+        child(FourCC::PIXI, pixels);
         &ALPHA[2..14]
     } else {
         child(FourCC::PIXI, &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80]);
@@ -174,6 +178,36 @@ fn paired_avm_samples_preserve_both_bindings_and_share_the_colour_vfr_clock() {
             }
         }
         assert!(Mp4Demuxer::open(Cursor::new(wire), Default::default()).is_err());
+    }
+}
+
+#[test]
+fn explicit_full_resolution_alpha_pairs_under_both_sample_entries() {
+    use mp4_adapter::track::validate_av2_paired_plane;
+    use mp4_formats::boxes::Av2AlphaRole::Auxiliary;
+
+    let alpha = parse_gray(ALPHA);
+    for kind in [Av02, Au02] {
+        let fixture = Fixture::new(Av02, kind);
+        // MPEG w25891 Table XX2 gives all six positions the same (0, 0)
+        // offset for type 0. Reserved combinations cannot establish a grid.
+        for grid in [0, 1, 2, 3, 4, 5, 6, 15, 0x10, 0x20, 0x40, 0xf0] {
+            let raw = [0, 0, 0, 1, 1, 8, 0xa2, grid];
+            let pixi = Av2PixelInformationBox::decode_exact(&raw[..]).unwrap();
+            assert_eq!(pixi.encode_to_vec().unwrap(), raw);
+            let plane = validate_av2_paired_plane(Some(&pixi), &alpha, Auxiliary);
+            let entry = Av2AlphaEntry::decode_exact(entry_with_alpha(kind, Some(&raw)), 4);
+            if grid <= 5 {
+                assert_eq!(plane.unwrap(), Some((64, 64)));
+                let entry = entry.unwrap();
+                let mut pair = fixture.sample(0, 40);
+                pair.alpha_entry = &entry;
+                Av2PairValidator::default().validate(pair).unwrap();
+            } else {
+                assert!(plane.is_err());
+                assert!(entry.is_err());
+            }
+        }
     }
 }
 
