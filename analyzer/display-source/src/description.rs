@@ -7,6 +7,7 @@ use analyzer_inputs::{
 
 use bytes::Bytes;
 use codec_prores::{Alpha, Chroma, Framing, ProResFrame};
+use wire_codec::cicp::CicpMatrixCoefficients;
 
 use super::ActiveParameters;
 
@@ -15,9 +16,43 @@ use super::ActiveParameters;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequiredOutput {
     Native,
+    /// Eight-bit full-range G and interleaved B, R at the coded sampling.
+    Gbr8([u16; 2]),
     Yuv422([u16; 2]),
     Yuv444([u16; 2]),
     Yuva444([u16; 2]),
+}
+
+impl RequiredOutput {
+    pub(super) fn resolve(
+        session: &AnalysisSession,
+        frame: &MediaFrame,
+        color: analyzer_playback::ColorConversion,
+        prores: Option<ProRes>,
+    ) -> Option<Self> {
+        let output = prores.map_or(Self::Native, |p| p.output);
+        if output.accepts_color(color) {
+            return Some(output);
+        }
+        if frame.codec != codecs::AVC {
+            return None;
+        }
+        let gbr = Self::Gbr8(super::h26x::avc_gbr8_size(session, frame.id)?);
+        gbr.accepts_color(color).then_some(gbr)
+    }
+
+    /// A sample entry or a backend pixel format alone cannot establish
+    /// the component order. Enforce the same rule at both boundaries.
+    pub fn accepts_color(self, color: analyzer_playback::ColorConversion) -> bool {
+        let identity = Some(u16::from(CicpMatrixCoefficients::Identity.as_u8()));
+        let coded = color.coded();
+        match self {
+            Self::Gbr8(_) => {
+                coded.matrix == identity && coded.full_range == Some(true) && !color.conflicting()
+            }
+            _ => coded.matrix != identity && color.container().is_none_or(|v| v.matrix != identity),
+        }
+    }
 }
 
 pub(super) const MAX_ENTRY: usize = 1 << 20;
