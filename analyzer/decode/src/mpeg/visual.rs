@@ -12,7 +12,9 @@ use codec_mpeg_video::{
         picture::{self, FutureReference, Picture, PictureContext},
     },
 };
-use wire_codec::{Graft, InspectFocus, InspectReport, SyntaxTree, WireDecodeWith, WireInspectWith};
+use wire_codec::{
+    Graft, InspectFocus, InspectReport, NodeId, SyntaxTree, WireDecodeWith, WireInspectWith,
+};
 
 pub(crate) fn inspect_unit(
     session: &AnalysisSession,
@@ -47,6 +49,12 @@ pub(crate) fn inspect_unit(
             if offset.is_some_and(|at| !range.contains(&at)) {
                 return Ok((tree, None));
             }
+            let Some(parent) = plane_node(&tree, &range) else {
+                if tree.output_budget_exhausted {
+                    return Ok((tree, None));
+                }
+                return Err("Missing indexed MPEG-4 Visual plane in the header tree".into());
+            };
 
             let future;
             let picture_context = if plan.plane().vop_coding_type == CodingType::Bidirectional {
@@ -78,7 +86,7 @@ pub(crate) fn inspect_unit(
                     .err()
                     .map(|error| super::issue(error).at(id, "mpeg4.macroblocks")),
             };
-            mount_plane(&mut tree, &detail.tree, range, || {
+            mount_plane(&mut tree, parent, &detail.tree, range.start as u32, || {
                 Headers::inspect_bytes_with(bytes.clone(), context).tree
             })?;
             Ok((tree, diagnostic))
@@ -114,26 +122,27 @@ fn read_future(
     .map_err(super::issue)
 }
 
+fn plane_node(tree: &SyntaxTree, range: &std::ops::Range<usize>) -> Option<NodeId> {
+    tree.nodes
+        .iter()
+        .find(|n| {
+            n.desc == Unit::F.video_object_plane.descriptor()
+                && n.parent.and_then(|id| tree.get(id)).is_some_and(|u| {
+                    u.desc == Headers::F.unit.descriptor() && u.span.byte_range() == *range
+                })
+        })
+        .map(|n| n.id)
+}
+
 // Keep the original unit prefix, its indexed path, and all siblings. Only
 // the body under video_object_plane changes from opaque texture to packets.
 fn mount_plane(
     tree: &mut SyntaxTree,
+    parent: NodeId,
     detail: &SyntaxTree,
-    range: std::ops::Range<usize>,
+    byte_shift: u32,
     reload: impl FnOnce() -> SyntaxTree,
 ) -> Result<(), VideoIssue> {
-    let parent = tree.nodes.iter().find(|n| {
-        n.desc == Unit::F.video_object_plane.descriptor()
-            && n.parent.and_then(|id| tree.get(id)).is_some_and(|u| {
-                u.desc == Headers::F.unit.descriptor() && u.span.byte_range() == range
-            })
-    });
-    let Some(parent) = parent else {
-        if tree.output_budget_exhausted {
-            return Ok(());
-        }
-        return Err("Missing indexed MPEG-4 Visual plane in the header tree".into());
-    };
     let plane = detail
         .nodes
         .iter()
@@ -145,13 +154,16 @@ fn mount_plane(
         .filter(|n| n.parent == Some(plane.id))
         .map(|n| n.id)
         .collect::<Vec<_>>();
+    // A failed body parse can mark the scope as well as a leaf. The
+    // budget fallback below restores the entire original header tree.
+    tree.nodes[parent.index()].status = plane.status;
     super::replace_branch(
         tree,
-        parent.id,
+        parent,
         Graft::Selected {
             tree: detail,
             roots: &roots,
-            byte_shift: range.start as u32,
+            byte_shift,
         },
         reload,
     )

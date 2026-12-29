@@ -1100,6 +1100,7 @@ fn h262_slice_selection_is_local_to_the_sample_and_retains_opaque_siblings() {
     assert_eq!(user_data["coverage"]["matched_nodes"], 0);
 }
 
+#[cfg(feature = "deep-analysis")]
 #[test]
 fn visual_inspection_uses_the_b_vop_byte_domain_and_keeps_the_group_prefix() {
     let file = "../decode/tests/visual-replay.mp4";
@@ -1137,7 +1138,6 @@ fn visual_inspection_uses_the_b_vop_byte_domain_and_keeps_the_group_prefix() {
     assert_eq!(gov["coverage"]["matched_nodes"], 0);
 }
 
-#[cfg(feature = "deep-analysis")]
 #[cfg(feature = "deep-analysis")]
 #[test]
 fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {

@@ -243,9 +243,17 @@ fn mpeg_blocks(codec: &[u8], samples: &[&[u8]], first: [u8; 3]) -> analyzer_core
     file.extend_from_slice(codec);
     file.extend_from_slice(b"\x1f\x43\xb6\x75\xff\xe7\x80");
     for (i, sample) in samples.iter().enumerate() {
-        assert!(sample.len() + 4 < 127);
+        let len = sample.len() + 4;
+        file.push(0xa3);
+        if len < 127 {
+            file.push(0x80 | len as u8);
+        } else {
+            // A four-octet EBML size for the inspection-budget fixture.
+            assert!(len < 0x0fff_ffff);
+            file.extend((0x1000_0000 | len as u32).to_be_bytes());
+        }
         // Even the orphan P and the metadata record carry the key flag.
-        file.extend([0xa3, 0x80 | (sample.len() + 4) as u8, 0x81]);
+        file.push(0x81);
         file.extend(if i == 0 { first } else { [0, i as u8, 0x80] });
         file.extend_from_slice(sample);
     }
@@ -783,7 +791,7 @@ fn visual_pages_keep_physical_bits_across_open_groups_and_container_layers() {
 
 #[test]
 fn visual_syntax_can_use_an_orphan_p_but_never_a_missing_or_damaged_reference() {
-    use wire_codec::InspectFocus;
+    use wire_codec::{InspectFocus, NodeStatus};
     let src = Inputs::from_bytes("sample.mp4", Bytes::from_static(VISUAL_MP4), None).unwrap();
     let raw = |i: usize| {
         src.source
@@ -825,6 +833,13 @@ fn visual_syntax_can_use_an_orphan_p_but_never_a_missing_or_damaged_reference() 
     let damaged = read(&bad, 0);
     assert!(damaged.error_message.is_some());
     assert!(!damaged.tree.diagnostics.is_empty());
+    let plane = damaged.tree.find_by_path("video_object_plane").unwrap();
+    let coded = damaged
+        .tree
+        .find_by_path("video_object_plane.coded")
+        .unwrap();
+    assert_ne!(plane.status, NodeStatus::Ok);
+    assert_eq!(plane.status, coded.status);
     let dependent = read(&bad, 1);
     assert!(
         dependent
@@ -902,4 +917,27 @@ fn visual_selection_replaces_only_the_selected_plane_body() {
             last.tree.find_by_path(path).unwrap().span
         );
     }
+}
+
+#[test]
+fn a_visual_header_budget_cut_does_not_probe_an_unreachable_reference() {
+    let src = Inputs::from_bytes("sample.mp4", Bytes::from_static(VISUAL_MP4), None).unwrap();
+    let raw = |i: usize| {
+        src.source
+            .slice(src.frames[i].payload_range.clone())
+            .unwrap()
+    };
+    let mut sample = raw(0).to_vec();
+    sample.extend(b"\0\0\x01\xb2x".repeat(32_768));
+    sample.extend_from_slice(raw(3));
+    let s = mpeg_matroska(b"V_MPEG4/ISO/ASP", &[&sample]);
+    let id = s.frames[0].sub_units[0];
+    let unit = s.sub_unit(id).unwrap();
+    let reader = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+    let page = reader(&s, unit, None, &mut || false).unwrap();
+    assert!(page.tree.output_budget_exhausted);
+    assert!(page.tree.find_by_path("video_object_plane").is_none());
+    // This standalone B-VOP has no reference. A missing-reference error
+    // would misleadingly describe a branch the header tree could not retain.
+    assert_eq!(page.error_message, None);
 }
