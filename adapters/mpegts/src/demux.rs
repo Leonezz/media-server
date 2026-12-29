@@ -27,8 +27,8 @@ use codec_h264::{
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 use codec_hevc::{
-    nalu::{HevcNalUnit, HevcNaluType},
-    params::{HevcPps, HevcSps, HevcVps},
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
+    params::{HevcPps, HevcSps, HevcSpsId, HevcVps, HevcVpsId},
 };
 use codec_mp3::{Mp3Frame, Mp3Header};
 use codec_opus::{
@@ -53,7 +53,7 @@ use crate::{
 };
 
 mod parameters;
-use parameters::{PublishedConfig, TableUpdate, VideoChanges};
+use parameters::{PublishedConfig, StoredNal, TableUpdate, VideoChanges};
 pub use parameters::{VideoPes, VideoPesOutput};
 mod vvc;
 pub use mpegts_formats::{PacketSliceRef, VvcAccessUnitSource, VvcNalSource, VvcPesSource};
@@ -599,10 +599,10 @@ struct VideoParamState {
     // Keep the reference boundary until this table emits its next record.
     pending_after_disc: bool,
     h264_sps: BTreeMap<u8, Bytes>,
-    h264_pps: BTreeMap<u8, Bytes>,
+    h264_pps: BTreeMap<u8, StoredNal<u8>>,
     hevc_vps: BTreeMap<u8, Bytes>,
-    hevc_sps: BTreeMap<u8, Bytes>,
-    hevc_pps: BTreeMap<u8, Bytes>,
+    hevc_sps: BTreeMap<u8, StoredNal<HevcVpsId>>,
+    hevc_pps: BTreeMap<u8, StoredNal<HevcSpsId>>,
 }
 
 /// Incremental Sans-I/O MPEG-2 TS stream demuxer.
@@ -1257,12 +1257,25 @@ impl MpegTsStreamDemuxEngine {
             }
         }
         if resource {
+            let video = self.stream_info.as_ref().and_then(|info| info.video_pid);
             let continuing = if boundary == Boundary::Part {
-                self.stream_info.as_ref().and_then(|info| info.video_pid)
+                video
             } else {
                 vvc_pid
             };
             self.check_strict_incomplete_state(continuing)?;
+            // A live reader can drop the truncated suffix of a complete
+            // segment. It cannot count that suffix as progress or join it
+            // to the next segment. This is not a continuity-counter loss.
+            if let Some(pid) = video
+                && Some(pid) != continuing
+                && self
+                    .pes_buffers
+                    .get(&pid.get())
+                    .is_some_and(PesBuffer::is_incomplete)
+            {
+                self.discard_pid_state(pid);
+            }
         }
         if let Some(stream) = &mut self.vvc
             && stream.can_finish(boundary)
@@ -1330,6 +1343,10 @@ impl MpegTsStreamDemuxEngine {
 
     fn discard_disrupted_pid(&mut self, pid: Pid) {
         self.cc_discontinuities += 1;
+        self.discard_pid_state(pid);
+    }
+
+    fn discard_pid_state(&mut self, pid: Pid) {
         self.discontinuity_pending = true;
         // Never emit a half-assembled PES spanning lost packets.
         self.pes_buffers.remove(&pid.get());
@@ -1953,7 +1970,7 @@ impl MpegTsStreamDemuxEngine {
                         changes.install(
                             &mut params.h264_pps,
                             ParameterKey::new(ParameterKind::Pps, id),
-                            slice,
+                            StoredNal::new(slice, pps.seq_parameter_set_id),
                             ordinal,
                             range,
                         );
@@ -2003,6 +2020,15 @@ impl MpegTsStreamDemuxEngine {
                     continue;
                 }
             };
+            // As in HevcParameterSets, other layers have separate ID spaces.
+            // Keep their physical NALs without changing the base-layer table.
+            if nal.header.layer_id != HevcLayerId::BASE
+                && let Some(kind) = nal.header.nal_unit_type.parameter_kind()
+            {
+                changes.ignore(ordinal, range, kind);
+                nal_units.push(nal);
+                continue;
+            }
             match nal.header.nal_unit_type {
                 HevcNaluType::VpsNut => {
                     if let Ok(vps) = HevcVps::try_from(&nal) {
@@ -2024,7 +2050,7 @@ impl MpegTsStreamDemuxEngine {
                         changes.install(
                             &mut params.hevc_sps,
                             ParameterKey::new(ParameterKind::Sps, id),
-                            slice,
+                            StoredNal::new(slice, sps.vps_id),
                             ordinal,
                             range,
                         );
@@ -2038,7 +2064,7 @@ impl MpegTsStreamDemuxEngine {
                         changes.install(
                             &mut params.hevc_pps,
                             ParameterKey::new(ParameterKind::Pps, id),
-                            slice,
+                            StoredNal::new(slice, pps.sps_id),
                             ordinal,
                             range,
                         );

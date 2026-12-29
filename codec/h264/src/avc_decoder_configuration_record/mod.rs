@@ -215,6 +215,11 @@ pub struct AvcDecoderConfigurationRecord {
 }
 
 impl AvcDecoderConfigurationRecord {
+    /// ISO/IEC 14496-15, 5.3.3.1. These are counts, unlike the inclusive
+    /// SPS and PPS identifiers carried by an H.264 bitstream.
+    pub const MAX_SEQUENCE_PARAMETER_SETS: usize = 31;
+    pub const MAX_PICTURE_PARAMETER_SETS: usize = u8::MAX as usize;
+
     /// The convenience SPS belongs to the first picture's dependency chain.
     pub fn primary_sps(&self) -> Option<&Sps> {
         let first = self.picture_parameter_sets.first();
@@ -227,15 +232,17 @@ impl AvcDecoderConfigurationRecord {
     }
 
     pub(crate) fn counts(sequences: usize, pictures: usize) -> H264CodecResult<(u8, u8)> {
-        let sps = u8::try_from(sequences).ok().filter(|n| *n <= 31).ok_or(
-            H264CodecError::ParameterField {
+        if sequences > Self::MAX_SEQUENCE_PARAMETER_SETS {
+            return Err(H264CodecError::ParameterField {
                 field: "num_of_sequence_parameter_sets",
-            },
-        )?;
-        let pps = u8::try_from(pictures).map_err(|_| H264CodecError::ParameterField {
-            field: "num_of_picture_parameter_sets",
-        })?;
-        Ok((sps, pps))
+            });
+        }
+        if pictures > Self::MAX_PICTURE_PARAMETER_SETS {
+            return Err(H264CodecError::ParameterField {
+                field: "num_of_picture_parameter_sets",
+            });
+        }
+        Ok((sequences as u8, pictures as u8))
     }
 
     /// Build a decoder record from the in-band tables. The first picture

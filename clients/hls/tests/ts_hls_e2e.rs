@@ -829,6 +829,37 @@ async fn ts_switch_after_playback_requires_target_config_and_preserves_prefix() 
 }
 
 #[tokio::test]
+async fn ts_switch_uses_the_selected_hevc_chain_while_another_pps_waits() {
+    use mpegts_formats::stream_type;
+    use vvc_fixture::{BASE, transport};
+    use wire_codec::nalu::find_annexb_nalu_ranges;
+
+    let sample = include_bytes!("../../../analyzer/decode/tests/translation.h265");
+    let (pic, _) = find_annexb_nalu_ranges(sample).nth(3).unwrap();
+    let low = transport(stream_type::HEVC, &[(&sample[..pic.end], Some(BASE), None)]);
+    let high_head = transport(stream_type::HEVC, &[(&sample[..pic.start], None, None)]);
+    let mut target = sample[..pic.start].to_vec();
+    // A second PPS announces SPS 1 before it arrives. The IDR still uses PPS 0.
+    target.extend([0, 0, 0, 1, 0x44, 0x01, 0x48, 0x17, 0x2b, 0x03, 0x49]);
+    target.extend_from_slice(&sample[pic]);
+    let tail = transport(stream_type::HEVC, &[(&target, Some(BASE + 3600), None)]);
+    for session in [SessionOptions::ordered(), SessionOptions::default()] {
+        let (report, frames) = switch_ts_after_head(low.clone(), &high_head, &tail, session).await;
+        assert_eq!(report.unwrap().segments_fetched, 2);
+        assert_eq!(frames.len(), 4);
+        let MediaFrame::VideoConfig { config, .. } = &frames[2].frame else {
+            panic!("missing target configuration");
+        };
+        config.validate_parameter_sets().unwrap();
+        let VideoConfig::Hevc(hevc) = config.as_ref() else {
+            panic!("expected HEVC");
+        };
+        assert_eq!(hevc.pps.as_ref().unwrap().pps_id.get(), 0);
+        assert!(frames[3].frame.is_video_key_frame());
+    }
+}
+
+#[tokio::test]
 async fn staged_ts_configuration_uses_the_picture_chain_across_parameter_orders() {
     use mpegts_formats::stream_type;
     use vvc_fixture::{BASE, second_pes, transport};
@@ -961,6 +992,20 @@ async fn ts_parameter_progress_belongs_to_the_part_completing_the_pes() {
         assert!(result.unwrap_err().is_truncated_segment());
         drop(sink);
         assert_eq!(rx.count().await, 0);
+
+        let (mut sink, rx) = frame_channel(8);
+        let report = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+            session: SessionOptions::default(),
+            low_latency: true,
+            ..Default::default()
+        })
+        .pull_into_sink(&url, &mut sink)
+        .await
+        .unwrap();
+        drop(sink);
+        assert_eq!(rx.count().await, 0);
+        assert_eq!(report.parts_skipped + report.segments_skipped, 1);
+        assert_eq!(report.parts_fetched + report.segments_fetched, 0);
     }
 }
 

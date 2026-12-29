@@ -10,6 +10,21 @@ use super::{
 use crate::errors::{HlsClientError, HlsClientResult};
 
 impl HlsPullEngine {
+    /// A trailing playlist can grow until it ends. A listed full segment
+    /// already closes its last part, even when other segments follow.
+    pub(crate) fn part_ends_segment(&self, role: HlsTrackRole, msn: u64, part: u32) -> bool {
+        let track = match role {
+            HlsTrackRole::Primary => &self.primary,
+            HlsTrackRole::Audio => self.audio.as_ref().expect("scheduled audio track"),
+        };
+        let Some((_, media)) = &track.last_media else {
+            return false;
+        };
+        (media.end_list || super::playlist::compute_trailing_msn(media) != msn)
+            && super::playlist::parts_at(media, msn)
+                .is_some_and(|parts| parts.len() == part.saturating_add(1) as usize)
+    }
+
     fn sync_ts_timelines(&mut self) {
         if let Some(audio) = &mut self.audio
             && self.primary.active_discontinuity_sequence.unwrap_or(0)

@@ -413,12 +413,14 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         ..
                     } => (role, url, byte_range, MediaRequest::Media(msn)),
                 };
-                let kind = match request {
-                    MediaRequest::Init => SegmentKind::Initialization,
-                    MediaRequest::Media(_) if matches!(action, HlsAction::FetchPart { .. }) => {
+                let kind = match action {
+                    HlsAction::FetchInit { .. } => SegmentKind::Initialization,
+                    HlsAction::FetchPart { msn, part, .. }
+                        if !engine.part_ends_segment(role, msn, part) =>
+                    {
                         SegmentKind::Part
                     }
-                    MediaRequest::Media(_) => SegmentKind::Media,
+                    _ => SegmentKind::Media,
                 };
                 let observe_media = observed.observer.is_some()
                     && matches!(kind, SegmentKind::Media | SegmentKind::Part);
