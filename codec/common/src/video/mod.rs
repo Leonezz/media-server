@@ -898,7 +898,7 @@ mod tests {
         assert!(report.frames()[0].location().file().ends_with("reader.rs"));
     }
 
-    fn avc_pair() -> (NalUnit, NalUnit) {
+    pub(super) fn avc_pair() -> (NalUnit, NalUnit) {
         let sps = NalUnit::decode_exact(Bytes::from_static(&[
             0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
             0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
@@ -1077,9 +1077,7 @@ mod tests {
         assert!(plain.observe(&base, &repeat).unwrap().is_none());
     }
 
-    #[test]
-    fn hevc_invalidation_and_delayed_recovery_follow_the_first_base_picture() {
-        use ParameterPhase::{Description, Prefix, Tail};
+    pub(super) fn hevc_recovery() -> (VideoConfig, VideoFrameUnit, VideoFrameUnit) {
         use codec_hevc::nalu::{HevcLayerId, HevcNalUnit};
         use std::num::NonZeroU32;
 
@@ -1106,6 +1104,17 @@ mod tests {
         let sample = VideoFrameUnit::Hevc {
             nal_units: vec![upper, unsupported, picture.clone(), pps],
         };
+        let next = VideoFrameUnit::Hevc {
+            nal_units: vec![picture],
+        };
+        (base, sample, next)
+    }
+
+    #[test]
+    fn hevc_invalidation_and_delayed_recovery_follow_the_first_base_picture() {
+        use ParameterPhase::{Description, Prefix, Tail};
+
+        let (base, sample, next) = hevc_recovery();
         let mut changes = Vec::new();
         let mut snapshots = Vec::new();
         let mut capture = |event: ParameterEvent<'_>| match event {
@@ -1129,9 +1138,6 @@ mod tests {
                 .is_none()
         );
         assert!(plain.observe(&base, &sample).unwrap().is_none());
-        let next = VideoFrameUnit::Hevc {
-            nal_units: vec![picture],
-        };
         let config = observed
             .observe_with(&base, &next, &mut capture)
             .unwrap()
