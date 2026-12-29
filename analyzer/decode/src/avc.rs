@@ -138,21 +138,13 @@ fn check_indexed(session: &AnalysisSession, frame: &MediaFrame) -> Result<bool, 
     if coded.is_empty() {
         return Err(DecodeError::Invalid("missing AVC slices").into());
     }
-    for unit in &coded {
-        match slice(unit).check_configuration() {
-            Ok(Some(_))
-                if !session
-                    .picture_references(frame.id)
-                    .is_some_and(|p| p.field_pair()) =>
-            {
-                return Ok(false);
-            }
-            Ok(_) => {}
-            Err(DecodeError::Unsupported(_)) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
+    // The picture index requires physical NAL identities. A projected
+    // access unit can still contain both complete fields without those IDs.
+    match decode::check_picture_configuration(coded.iter().map(slice)) {
+        Ok(complete) => Ok(complete),
+        Err(DecodeError::Unsupported(_)) => Ok(false),
+        Err(error) => Err(error.into()),
     }
-    Ok(true)
 }
 
 pub(super) fn accepts_configuration(session: &AnalysisSession, frame: &MediaFrame) -> bool {

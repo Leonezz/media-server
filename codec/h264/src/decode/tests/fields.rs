@@ -28,6 +28,7 @@ fn frame_slices_keep_full_height_crop_and_reordering_in_both_entropy_modes() {
         for (i, unit) in stream(Bytes::from_static(bytes)).iter().enumerate() {
             let slices = unit.slices();
             assert_eq!(slices.len(), 2);
+            assert!(check_picture_configuration(slices.iter().copied()).unwrap());
             for &slice in &slices {
                 let (h, s) = slice.parameters.parse_slice(slice.nal).unwrap();
                 assert!(!s.frame_mbs_only());
@@ -104,6 +105,7 @@ fn individual_field_headers_are_valid_but_incomplete_for_display() {
         assert_eq!(header.field_pic_flag, Some(true));
         assert_eq!(header.bottom_field_flag, Some(bottom));
         slice.check_configuration().unwrap();
+        assert!(!check_picture_configuration(std::iter::once(slice)).unwrap());
         let report = decoder.inspect(1, &[slice], 0, Capture::default(), || false);
         assert!(matches!(
             report.parsed,
@@ -206,6 +208,7 @@ fn complementary_fields_are_a_single_atomic_display_output() {
             let id = id as u32;
             let slices = frames.next().unwrap();
             assert_eq!(slices.len(), count);
+            assert!(check_picture_configuration(slices.iter().copied()).unwrap());
             let capture = Capture {
                 blocks: true,
                 point: Some((5, 63)),
@@ -238,6 +241,45 @@ fn complementary_fields_are_a_single_atomic_display_output() {
         assert_eq!(order.len(), counts.len());
         assert_eq!(visible_hashes(order, pictures), expected);
     }
+}
+
+#[test]
+fn field_preflight_distinguishes_incomplete_invalid_and_over_budget_submissions() {
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/paff-fields-cabac.264"
+    )));
+    let mut frames = display_slices(&units);
+    let key = frames.next().unwrap();
+    let next = frames.next().unwrap();
+    assert!(!check_picture_configuration([key[0], key[0]].into_iter()).unwrap());
+    for mixed in [&[key[0], next[1]][..], &[key[0], key[1], next[0]]] {
+        assert!(matches!(
+            check_picture_configuration(mixed.iter().copied()),
+            Err(DecodeError::MultiplePictures)
+        ));
+    }
+    let truncated = Slice {
+        nal: &key[1].nal[..1],
+        ..key[1]
+    };
+    assert!(matches!(
+        check_picture_configuration([key[0], truncated].into_iter()),
+        Err(DecodeError::Header(_))
+    ));
+    assert!(matches!(
+        check_picture_configuration(std::iter::repeat_n(key[0], MAX_SLICES + 1)),
+        Err(DecodeError::Limit("slice count"))
+    ));
+    let mut padded = key[0].nal.to_vec();
+    padded.resize(MAX_ACCESS_UNIT_BYTES / 64, 0);
+    let slice = Slice {
+        nal: &padded,
+        ..key[0]
+    };
+    assert!(matches!(
+        check_picture_configuration(std::iter::repeat_n(slice, 65)),
+        Err(DecodeError::Limit("access unit bytes"))
+    ));
 }
 
 #[test]

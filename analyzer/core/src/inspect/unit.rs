@@ -98,7 +98,12 @@ impl InspectView {
         let owner = |id| {
             session.frame(id)?.sub_units.iter().find_map(|&id| {
                 let unit = session.sub_unit(id)?;
-                (unit.kind == kind && unit.byte_range == range).then_some(id)
+                // A contiguous view must own the entire coded unit. The
+                // envelope of disjoint fragments also includes packet bytes.
+                (unit.kind == kind
+                    && unit.byte_range == range
+                    && session.unit_ranges(unit) == std::slice::from_ref(&range))
+                .then_some(id)
             })
         };
         let unit = self
