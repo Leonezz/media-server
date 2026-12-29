@@ -7,9 +7,9 @@ use analyzer_core::{
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::ingest::elementary::{
-    FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcDisplayState,
-    VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata, VvcPresentation, VvcProjection,
-    VvcRegionsState, VvcSeiSource, assemblies,
+    FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourVolumeStatus,
+    VvcDisplayState, VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata,
+    VvcPresentation, VvcProjection, VvcRegionsState, VvcSeiSource, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -375,7 +375,7 @@ impl Plan<'_> {
                 if s.frame(a.record)?.codec == analyzer_inputs::codecs::VVC
                     && let Some(index) = assemblies(s)
                     && let Some(frame) = index.for_action(a)
-                    && let FrameSyntax::Vvc { operating_point, poc, poc_lsb, ref metadata, .. } = frame.syntax
+                    && let FrameSyntax::Vvc { operating_point, poc, poc_lsb, layer, ref metadata, .. } = frame.syntax
                 {
                     row["vvc_operating_point"] = crate::output::vvc_operating_point(operating_point);
                     // An OPI with htid_plus1 == 0 has additional restrictions
@@ -384,7 +384,7 @@ impl Plan<'_> {
                     row["poc"] = json!(poc);
                     row["poc_lsb"] = json!(poc_lsb);
                     if let Some(metadata) = metadata {
-                        vvc_metadata_fields(s, &mut row, metadata, display.is_some());
+                        vvc_metadata_fields(s, &mut row, metadata, layer.temporal, display.is_some());
                     }
                 }
                 Some(row)
@@ -413,9 +413,9 @@ impl Plan<'_> {
                 crate::output::display_release(&mut row, s, d.id);
                 if let Some(producer) = producer
                 && let Some(frame) = assemblies(s).and_then(|index| index.for_action(producer))
-                && let FrameSyntax::Vvc { metadata: Some(metadata), .. } = &frame.syntax
+                && let FrameSyntax::Vvc { metadata: Some(metadata), layer, .. } = &frame.syntax
             {
-                vvc_metadata_fields(s, &mut row, metadata, true);
+                vvc_metadata_fields(s, &mut row, metadata, layer.temporal, true);
             }
             match s.mp4_av2_plane(d.id) {
                     Mp4Av2Plane::Independent => (),
@@ -494,6 +494,82 @@ fn vvc_output_state<T>(
     value
 }
 
+fn vvc_colour_and_timing(
+    s: &AnalysisSession,
+    row: &mut Value,
+    metadata: &VvcPictureMetadata,
+    temporal: u8,
+    released: bool,
+) {
+    let source = |src| vvc_sei_source(s, src);
+    if let Some(sequence) = &metadata.sequence {
+        if let Some(origin) = sequence.transfer_update {
+            row["vvc_alternative_transfer_update"] = source(origin);
+        }
+        if let Some(active) = &sequence.transfer {
+            row["vvc_alternative_transfer"] = json!({
+                "source":active.source.map(source),
+                "preferred_transfer_characteristics":u8::from(active.state.preferred_transfer_characteristics),
+            });
+        }
+        if let Some(origin) = sequence.shutter_update {
+            row["vvc_shutter_interval_update"] = source(origin);
+        }
+        if let Some(active) = &sequence.shutter {
+            row["vvc_shutter_interval"] = json!({
+                "source":active.source.map(source),
+                "time_scale":active.state.sii_time_scale,
+                "temporal_id":temporal, "ticks":active.state.ticks(temporal),
+            });
+        }
+    }
+    if let Some(origin) = metadata.local.content_colour_volume {
+        row["vvc_content_colour_volume_update"] = source(origin);
+    }
+    if let Some(status) = metadata.volume_status {
+        row["vvc_content_colour_volume_status"] = json!(match status {
+            VvcColourVolumeStatus::Applicable => "applicable",
+            VvcColourVolumeStatus::Ignored => "ignored",
+            VvcColourVolumeStatus::Unknown => "unknown",
+        });
+    }
+    if let Some(origin) = metadata.local.source_picture_timing {
+        row["vvc_source_picture_timing_update"] = source(origin);
+    }
+    if !released {
+        return;
+    }
+    if let Some(event) = &metadata.content_colour_volume {
+        row["vvc_content_colour_volume"] = vvc_output_state(s, event, |v| {
+            json!({"persistent":v.ccv_persistence_flag,
+                "primaries":v.primaries.as_ref().map(|p|p.iter().map(|c|[c.ccv_primaries_x,c.ccv_primaries_y]).collect::<Vec<_>>()),
+                "min_luminance":v.ccv_min_luminance_value,
+                "max_luminance":v.ccv_max_luminance_value,
+                "avg_luminance":v.ccv_avg_luminance_value})
+        });
+    }
+    if let Some(event) = &metadata.source_picture_timing {
+        row["vvc_source_picture_timing"] = vvc_output_state(s, event, |v| {
+            let mut value = json!({"persistent":v.spti_persistence_flag,"matches_output":v.intervals.is_none()});
+            if let Some(timing) = &v.intervals {
+                // H.274 (109). A signed product of two u32 codes may
+                // exceed i64. Preserve it exactly, including in JSON readers.
+                let layer = timing.sublayer(temporal);
+                value["interval"] = json!({
+                    "source_type":timing.spti_source_type, "effective_source_type":timing.effective_source_type(),
+                    "time_scale":timing.spti_time_scale,
+                    "elemental_ticks":timing.spti_num_units_in_elemental_interval,
+                    "direction":if timing.spti_direction_flag { "next" } else { "previous" },
+                    "temporal_id":temporal, "scale":layer.map(|l|l.spti_sublayer_interval_scale_factor),
+                    "synthesized":layer.map(|l|l.spti_sublayer_synthesized_picture_flag),
+                    "signed_ticks":timing.signed_ticks(temporal).map(|v|v.to_string()),
+                });
+            }
+            value
+        });
+    }
+}
+
 fn vvc_display_fields(
     s: &AnalysisSession,
     row: &mut Value,
@@ -548,9 +624,11 @@ fn vvc_metadata_fields(
     s: &AnalysisSession,
     row: &mut Value,
     metadata: &VvcPictureMetadata,
+    temporal: u8,
     released: bool,
 ) {
     vvc_display_fields(s, row, metadata, released);
+    vvc_colour_and_timing(s, row, metadata, temporal, released);
     let source = |origin| vvc_sei_source(s, origin);
     if let Some((origin, _)) = metadata.scalability {
         row["vvc_sdi"] = json!({

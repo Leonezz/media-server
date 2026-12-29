@@ -1131,6 +1131,13 @@ and preserves a missing or unverifiable dependency at the requested depth.
   state. A partial subpicture update leaves whole-picture results unknown.
   On SARI cancellation use the producer's active VUI. The query preserves
   the coded sample grid even when the bitstream declares a rotation.
+  Track preferred transfer and shutter interval in decoding order. Keep
+  the physical carrier separate from the selected copy, including nested
+  messages promoted during OLS extraction. Resolve the shutter interval
+  for the producer's temporal sublayer. Content colour volume and source
+  picture timing instead follow the order of pictures released for output.
+  Source reference direction and temporal reversal are independent. Neither
+  changes the presentation clock.
   A constrained RASL encoding indication (H.266 §D.10.2) must cover the
   first picture of the CVSS AU and persists through the CVS. Picture
   assembly checks DMVR and reference wraparound. Reference binding checks

@@ -28,13 +28,14 @@ mod av2_metadata;
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
+pub use codec_vvc::access::VvcColourVolumeStatus;
 pub use codec_vvc::output::{
     VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
     VvcRegionsState,
 };
 pub use vvc_metadata::{
     VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPictureMetadata,
-    VvcPresentation, VvcSeiSource, VvcVuiAspectRatio,
+    VvcPresentation, VvcSeiSource, VvcSequenceMetadata, VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -730,7 +731,7 @@ impl AssemblyIndex {
             .iter()
             .position(|(n, _)| n.header().nal_unit_type.is_vcl())
             .expect("assembled picture has a slice");
-        let (physical, local) = origins.sei.bind(au, slice, &origin);
+        let (physical, local) = origins.sei.bind(au, slice, &origin, &mut origins.sequence);
         *metadata = physical;
         let (prefix, rest) = au.units().split_at(slice);
         origins.observe(prefix, &origin);
@@ -819,6 +820,8 @@ impl AssemblyIndex {
                     alpha_channel: pu.alpha_channel_update().and_then(origin),
                     orientation: pu.display_orientation_update().and_then(origin),
                     aspect_ratio: pu.sample_aspect_ratio_update().and_then(origin),
+                    content_colour_volume: pu.content_colour_volume_update().and_then(origin),
+                    source_picture_timing: pu.source_picture_timing_update().and_then(origin),
                 },
             })
             .collect::<Vec<_>>();
@@ -867,6 +870,20 @@ impl AssemblyIndex {
                 source: event.source.id.local.alpha_channel,
                 state: event.state,
             });
+        }
+        for event in batch.source_picture_timing {
+            self.vvc_output_metadata(event.id).source_picture_timing =
+                Some(Box::new(VvcPresentation {
+                    source: event.source.id.local.source_picture_timing,
+                    state: event.state,
+                }));
+        }
+        for event in batch.content_colour_volume {
+            self.vvc_output_metadata(event.id).content_colour_volume =
+                Some(Box::new(VvcPresentation {
+                    source: event.source.id.local.content_colour_volume,
+                    state: event.state,
+                }));
         }
         for event in batch.display_orientation {
             self.vvc_output_metadata(event.id).orientation = Some(VvcPresentation {
@@ -1862,6 +1879,7 @@ fn vvc_sets(cfg: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VvcOrigins {
     sei: vvc_metadata::Sources,
+    sequence: vvc_metadata::SequenceHistory,
     position: Option<VvcAssemblyPosition>,
     references: VvcReferenceTracker,
     declared: Option<(FrameId, VvcConfig)>,

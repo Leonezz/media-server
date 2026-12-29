@@ -44,6 +44,8 @@ pub struct VvcAnnotationSources {
     pub alpha_channel: Option<VvcSeiSource>,
     pub orientation: Option<VvcSeiSource>,
     pub aspect_ratio: Option<VvcSeiSource>,
+    pub content_colour_volume: Option<VvcSeiSource>,
+    pub source_picture_timing: Option<VvcSeiSource>,
 }
 
 /// An output-order decision and the original input message it depends on.
@@ -65,7 +67,24 @@ pub struct VvcAlphaLifetime {
 /// Source evidence survives selection even when a message is removed.
 /// Output-order snapshots are attached only on actual picture release.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VvcSequenceMetadata {
+    /// Current carriers may cover only part of the picture. A recommendation
+    /// for the whole layer always points back to a full-scope declaration.
+    pub transfer_update: Option<VvcSeiSource>,
+    pub transfer: Option<VvcPresentation<codec_h26x::VvcAlternativeTransfer>>,
+    pub shutter_update: Option<VvcSeiSource>,
+    pub shutter: Option<VvcPresentation<codec_h26x::VvcShutterInterval>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VvcPictureMetadata {
+    pub sequence: Option<Box<VvcSequenceMetadata>>,
+    pub source_picture_timing:
+        Option<Box<VvcPresentation<VvcDisplayState<codec_h26x::VvcSourcePictureTiming>>>>,
+    /// Eligibility of the local message, independently of output order.
+    pub volume_status: Option<codec_vvc::access::VvcColourVolumeStatus>,
+    pub content_colour_volume:
+        Option<Box<VvcPresentation<VvcDisplayState<codec_h26x::VvcContentColourVolume>>>>,
     pub scalability: Option<(VvcSeiSource, VvcLayerRole)>,
     pub depth: Option<Arc<VvcDepth>>,
     pub local: VvcAnnotationSources,
@@ -200,6 +219,48 @@ pub(super) struct History {
     depths: HashMap<VvcLayerId, Arc<VvcDepth>>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SequenceOrigins {
+    transfer: Option<VvcSeiSource>,
+    shutter: Option<VvcSeiSource>,
+}
+
+/// Only the selected reader can identify which whole-picture messages
+/// survived extraction. H.274 §§8.12.2 and 8.27.2 advance in decoding order.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SequenceHistory(HashMap<VvcLayerId, SequenceOrigins>);
+
+impl SequenceHistory {
+    pub(super) fn attach(
+        &mut self,
+        layer: VvcLayerId,
+        metadata: &mut Option<Arc<VvcPictureMetadata>>,
+        transfer: Option<VvcPresentation<codec_h26x::VvcAlternativeTransfer>>,
+        shutter: Option<VvcPresentation<codec_h26x::VvcShutterInterval>>,
+    ) {
+        if transfer.is_none() && shutter.is_none() {
+            self.0.remove(&layer);
+            return;
+        }
+        let old = self.0.entry(layer).or_default();
+        let picture = Arc::make_mut(metadata.get_or_insert_with(Default::default));
+        let sequence = picture.sequence.get_or_insert_with(Default::default);
+        sequence.transfer = carry_source(transfer, &mut old.transfer);
+        sequence.shutter = carry_source(shutter, &mut old.shutter);
+    }
+}
+
+fn carry_source<T>(
+    mut active: Option<VvcPresentation<T>>,
+    prior: &mut Option<VvcSeiSource>,
+) -> Option<VvcPresentation<T>> {
+    if let Some(value) = &mut active {
+        value.source = value.source.or(*prior);
+    }
+    *prior = active.as_ref().and_then(|v| v.source);
+    active
+}
+
 impl History {
     fn update(
         &mut self,
@@ -227,28 +288,35 @@ impl History {
             }
         }
     }
-
     fn picture(
         &self,
         layer: VvcLayerId,
         role: VvcLayerRole,
         local: VvcAnnotationSources,
+        sequence: VvcSequenceMetadata,
+        volume_status: Option<codec_vvc::access::VvcColourVolumeStatus>,
     ) -> Option<Arc<VvcPictureMetadata>> {
         let scalability = self
             .sdi
             .filter(|_| role != VvcLayerRole::Unknown)
             .map(|s| (s, role));
         let depth = self.depths.get(&layer).cloned();
-        (scalability.is_some() || depth.is_some() || local != VvcAnnotationSources::default()).then(
-            || {
-                Arc::new(VvcPictureMetadata {
-                    scalability,
-                    depth,
-                    local,
-                    ..Default::default()
-                })
-            },
-        )
+        let sequence = (sequence.transfer_update.is_some() || sequence.shutter_update.is_some())
+            .then(|| Box::new(sequence));
+        (scalability.is_some()
+            || depth.is_some()
+            || sequence.is_some()
+            || local != VvcAnnotationSources::default())
+        .then(|| {
+            Arc::new(VvcPictureMetadata {
+                scalability,
+                depth,
+                sequence,
+                volume_status,
+                local,
+                ..Default::default()
+            })
+        })
     }
 
     /// Apply changes even for absent layers and for NALs removed by C.6.
@@ -292,7 +360,16 @@ impl History {
                         alpha_channel: au.alpha_channel_update(layer).map(origin),
                         orientation: au.display_orientation_update(layer).map(origin),
                         aspect_ratio: au.sample_aspect_ratio_update(layer).map(origin),
+                        content_colour_volume: au.content_colour_volume_update(layer).map(origin),
+                        source_picture_timing: au.source_picture_timing_update(layer).map(origin),
                     },
+                    VvcSequenceMetadata {
+                        transfer_update: au.alternative_transfer_source(layer).map(origin),
+                        shutter_update: au.shutter_interval_source(layer).map(origin),
+                        ..Default::default()
+                    },
+                    au.content_colour_volume_update(layer)
+                        .and_then(|_| au.content_colour_volume_status(layer)),
                 )
             {
                 records.insert(*unit, metadata);
@@ -316,7 +393,9 @@ impl VvcAnnotationSources {
             film_grain: au.film_grain_update().and_then(&origin),
             alpha_channel: au.alpha_channel_update().and_then(&origin),
             orientation: au.display_orientation_update().and_then(&origin),
-            aspect_ratio: au.sample_aspect_ratio_update().and_then(origin),
+            aspect_ratio: au.sample_aspect_ratio_update().and_then(&origin),
+            content_colour_volume: au.content_colour_volume_update().and_then(&origin),
+            source_picture_timing: au.source_picture_timing_update().and_then(origin),
         }
     }
 }
@@ -363,32 +442,56 @@ impl Sources {
         au: &VvcAccessUnit<T>,
         first_vcl: usize,
         unit: &impl Fn(usize) -> SubUnitId,
+        history: &mut SequenceHistory,
     ) -> (Option<Arc<VvcPictureMetadata>>, VvcAnnotationSources) {
-        match self {
+        let origin = |(i, rbsp_byte)| match &*self {
+            Self::Direct(_) => Some(VvcSeiSource {
+                unit: unit(i),
+                rbsp_byte,
+            }),
+            Self::Projected(pending) => pending.origin(unit(i), rbsp_byte),
+        };
+        let layer = au.layer_id();
+        let local = VvcAnnotationSources::in_au(au, origin);
+        let transfer = au.alternative_transfer().map(|state| VvcPresentation {
+            state,
+            source: au.alternative_transfer_update().and_then(origin),
+        });
+        let shutter = au.shutter_interval().map(|state| VvcPresentation {
+            state,
+            source: au.shutter_interval_update().and_then(origin),
+        });
+        let mut picture = match self {
             Self::Projected(pending) => {
-                let selected =
-                    VvcAnnotationSources::in_au(au, |(i, offset)| pending.origin(unit(i), offset));
                 let physical = pending.pictures.remove(&unit(first_vcl));
                 pending.retire(unit(au.units().len() - 1));
-                (physical, selected)
+                physical
             }
-            Self::Direct(history) => {
+            Self::Direct(physical) => {
                 let origin = |(i, rbsp_byte)| VvcSeiSource {
                     unit: unit(i),
                     rbsp_byte,
                 };
                 if let Some(sdi) = au.sdi_update() {
-                    history.sdi = Some(origin(sdi));
+                    physical.sdi = Some(origin(sdi));
                 }
-                let layer = au.layer_id();
-                history.update(
+                physical.update(
                     layer,
                     au.depth_representation(),
                     au.depth_update().map(origin),
                 );
-                let local = VvcAnnotationSources::in_au(au, |p| Some(origin(p)));
-                (history.picture(layer, au.layer_role(), local), local)
+                let sequence = VvcSequenceMetadata {
+                    transfer_update: au.alternative_transfer_source().map(origin),
+                    shutter_update: au.shutter_interval_source().map(origin),
+                    ..Default::default()
+                };
+                let volume = local
+                    .content_colour_volume
+                    .map(|_| au.content_colour_volume_status());
+                physical.picture(layer, au.layer_role(), local, sequence, volume)
             }
-        }
+        };
+        history.attach(layer, &mut picture, transfer, shutter);
+        (picture, local)
     }
 }

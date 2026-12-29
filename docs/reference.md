@@ -695,6 +695,9 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 **VVC 显示属性。** 用 `query pictures` 和 `query displays` 区分画面携带的更新与显示顺序中实际生效的声明。带 `_update` 后缀的字段指向原始消息。选层后生效的消息可能来自另一份副本，也可能由较早显示的画面持续生效。此时查对应对象的 `source`。只覆盖部分子图的声明不能代表整图，会标为 `unknown`。
 
 - `vvc_display_orientation` 给出逆时针旋转角度和旋转后是否水平镜像。`vvc_vui_aspect_ratio` 指向活动 SPS 或配置记录。`vvc_sample_aspect_ratio` 报告样本宽高比信息（SARI）。`vvc_sample_size` 是单个样本的宽高比 `[宽, 高]`，在 SARI 取消或缺席时使用 VUI。声明存在但无法确定比例时为 `null`。画面尚未输出或没有两类声明时，省略这个字段。查询和像素检查保留原画面坐标。
+- `vvc_alternative_transfer` 给出优选传递特性。查询按解码顺序跟踪该声明和 `vvc_shutter_interval`（快门时长）。快门时长为画面所属时间层的 `ticks / time_scale` 秒。被选层过滤的消息可保留原始位置，不能作为该层生效值的来源。
+- `vvc_content_colour_volume_status` 区分本地内容颜色体积声明适用（`applicable`）、应忽略（`ignored`）或范围不明（`unknown`）。`vvc_content_colour_volume` 按显示顺序给出原色坐标和亮度的规范整数值。解析时计入 H.274 §8.14.1 的两个保留位。
+- `vvc_source_picture_timing` 描述源画面之间的时间关系。`matches_output` 为真时沿用输出间隔。否则 `interval.direction` 指示相对上一幅或下一幅符合条件的输出画面，`signed_ticks` 则按时间反转标志确定符号，以十进制字符串保留完整乘积。除以 `time_scale` 可得秒数。查询不改写播放 PTS。
 - `vvc_film_grain` 报告胶片颗粒特征的声明、持续和取消状态。`vvc_alpha_channel` 给出透明度的用途、位深、透明与不透明端点以及递增和裁剪标志。在 SDI 关联的透明度层上，`vvc_alpha_samples` 列出关联主层及这批样本何时被替换、结束或仍在等待。检查这些元数据时不向 VVC 图像添加胶片颗粒，也不合成透明度。
 
 **对象标注。** `yams-probe query annotations input.vvc` 按产生画面的记录筛选、分页，列出有效的遮罩平面（`mask_plane`）、遮罩（`mask`）、标签编号（`label`）和对象（`object`）。标签定义、对象引用的标签和边界框可分别追溯到不同的消息。用 `source` 中的 `record`、`unit_id`、`rbsp_byte` 定位消息，`update` 是消息内从 0 起的更新序号。边界框保留原始值，横纵坐标和尺寸分别乘 `SubWidthC`、`SubHeightC` 可换算为亮度样本。可选的 `partial` 和 `confidence` 也保留码流值。查询不展开标签文本。

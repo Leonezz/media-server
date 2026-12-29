@@ -1,6 +1,202 @@
 use super::*;
 
 #[test]
+fn vvc_transfer_survives_only_when_its_carrier_reaches_the_selected_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("selected.vvc");
+    let path = file.to_str().unwrap();
+    let ols = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
+    // A nested all-layer declaration on the base layer. OLS 1 keeps only
+    // layer 3, which may repeat the same value in a separate SEI.
+    let nested = [
+        0, 0, 0, 1, 0, 0xb9, 208, 6, 5, 0, 0, 48, 16, 0, 133, 4, 0x30, 147, 1, 16, 0x80,
+    ];
+    let repeat = [0, 0, 0, 1, 3, 0xb9, 147, 1, 16, 0x80];
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    let physical = json!({"unit_id":7,"record":7,"rbsp_byte":13});
+    let selected = json!({"unit_id":14,"record":14,"rbsp_byte":2});
+    for copy in [&repeat[..], &[]] {
+        std::fs::write(
+            &file,
+            [
+                &ols[..210],
+                &nested,
+                &ols[210..569],
+                copy,
+                &ols[569..],
+                &eob,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        for point in ["1:0", "0:0"] {
+            let query = report(&["query", "pictures", path, "--vvc-operating-point", point]);
+            let rows = query["data"]["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0]["vvc_alternative_transfer_update"], physical);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.get("vvc_alternative_transfer_update").is_some(), i == 0);
+                if point == "0:0" {
+                    assert_eq!(row["vvc_alternative_transfer"]["source"], physical);
+                } else if copy.is_empty() {
+                    assert!(row.get("vvc_alternative_transfer").is_none());
+                } else {
+                    assert_eq!(row["vvc_alternative_transfer"]["source"], selected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vvc_transfer_and_colour_volume_keep_their_own_sources_and_applicability() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("colour.vvc");
+    let path = file.to_str().unwrap();
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-atc-ccv.vvc");
+    let transfer = json!({"unit_id":2, "record":2, "rbsp_byte":2});
+    let volume = json!({"unit_id":3, "record":3, "rbsp_byte":2});
+    let cancel = [0, 0, 0, 1, 0, 0xb9, 149, 1, 0xc0, 0x80];
+    // The unmodified VTM 24.0 payload omits the two reserved bits. Read its
+    // actual H.274 V4 values, even when they differ from the encoder settings.
+    let mut bytes = [&stream[..341], &cancel, &stream[341..]].concat();
+    for ignored in [false, true] {
+        if ignored {
+            // Nominal transfer 4 in the VUI excludes CCV even with ATC 16.
+            assert_eq!(bytes[119], 0x1c);
+            bytes[119] = 0x08;
+        }
+        std::fs::write(&file, &bytes).unwrap();
+        let pictures = report(&["query", "pictures", path]);
+        let displays = report(&["query", "displays", path]);
+        for result in [&pictures, &displays] {
+            let rows = result["data"]["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0]["vvc_alternative_transfer_update"], transfer);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    row["vvc_alternative_transfer"],
+                    json!({
+                        "preferred_transfer_characteristics":16,"source":transfer
+                    })
+                );
+                assert_eq!(row.get("vvc_alternative_transfer_update").is_some(), i == 0);
+            }
+            assert_eq!(rows[0]["vvc_content_colour_volume_update"], volume);
+            let cancellation = json!({"unit_id":7, "record":7, "rbsp_byte":2});
+            assert_eq!(rows[1]["vvc_content_colour_volume_update"], cancellation);
+            assert!(rows[2].get("vvc_content_colour_volume_update").is_none());
+            assert!(rows[2].get("vvc_content_colour_volume_status").is_none());
+            assert!(rows[2].get("vvc_content_colour_volume").is_none());
+            if ignored {
+                assert_eq!(rows[0]["vvc_content_colour_volume_status"], "ignored");
+                assert!(rows[0].get("vvc_content_colour_volume").is_none());
+            } else {
+                assert_eq!(rows[0]["vvc_content_colour_volume_status"], "applicable");
+                assert_eq!(
+                    rows[0]["vvc_content_colour_volume"],
+                    json!({
+                        "state":"signalled", "persistent":true,"source":volume,
+                        "primaries":[[60000,120000],[30000,12000],[128000,66000]],
+                        "min_luminance":0,"max_luminance":4000000,"avg_luminance":400002
+                    })
+                );
+                assert_eq!(
+                    rows[1]["vvc_content_colour_volume"],
+                    json!({
+                        "state":"cancelled","source":cancellation
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn vvc_source_timing_follows_output_order_and_shutter_uses_the_producer_sublayer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("timing.vvc");
+    let path = file.to_str().unwrap();
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    let shutter = json!({"unit_id":2, "record":2, "rbsp_byte":2});
+    let timing = json!({"unit_id":3,"record":3,"rbsp_byte":2});
+    std::fs::write(&file, stream).unwrap();
+    let pending = report(&["query", "pictures", path]);
+    let rows = pending["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["vvc_shutter_interval_update"], shutter);
+    assert_eq!(rows[0]["vvc_source_picture_timing_update"], timing);
+    for (row, (tid, ticks)) in rows.iter().zip([(0, 562500), (4, 375000), (5, 300000)]) {
+        assert_eq!(
+            row["vvc_shutter_interval"],
+            json!({
+                "source":shutter,"time_scale":27000000,"temporal_id":tid,"ticks":ticks
+            })
+        );
+        assert!(row.get("vvc_source_picture_timing").is_none());
+        assert!(row["display"].is_null());
+    }
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    // POC 1 (T5) is decoded last but released before POC 2 (T4).
+    let cancel = [0, 0, 0, 1, 0, 0xbe, 216, 1, 0xc0, 0x80];
+    for update in [&[][..], &cancel] {
+        std::fs::write(
+            &file,
+            [&stream[..607], update, &stream[607..], &eob].concat(),
+        )
+        .unwrap();
+        let pictures = report(&["query", "pictures", path]);
+        let displays = report(&["query", "displays", path]);
+        let output = displays["data"]["rows"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        for (i, (picture, tid, scale, signed)) in [
+            (0usize, 0, 32, "-32032"),
+            (2, 5, 1, "-1001"),
+            (1, 4, 2, "-2002"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = &output[i];
+            let producer = &pictures["data"]["rows"][picture];
+            assert_eq!(row["picture"], picture);
+            // The coded EOB is part of the final AU, whose record
+            // differs from the producer on both delayed pictures.
+            assert_eq!(row["record"], pictures["data"]["rows"][2]["record"]);
+            assert_eq!(row["origin_record"], producer["record"]);
+            assert_eq!(
+                row["vvc_shutter_interval"],
+                rows[picture]["vvc_shutter_interval"]
+            );
+            assert_eq!(
+                producer.get("vvc_source_picture_timing"),
+                row.get("vvc_source_picture_timing")
+            );
+            if update.is_empty() || i == 0 {
+                assert_eq!(
+                    row["vvc_source_picture_timing"],
+                    json!({
+                        "state":"signalled","persistent":true,"source":timing,"matches_output":false,
+                        "interval":{"source_type":17,"effective_source_type":17,"time_scale":24000,
+                        "elemental_ticks":1001,"direction":"next","temporal_id":tid,"scale":scale,
+                        "synthesized":false,"signed_ticks":signed}
+                    })
+                );
+            } else if i == 1 {
+                let origin = json!({"unit_id":10,"record":10,"rbsp_byte":2});
+                assert_eq!(row["vvc_source_picture_timing_update"], origin);
+                assert_eq!(
+                    row["vvc_source_picture_timing"],
+                    json!({"state":"cancelled","source":origin})
+                );
+            } else {
+                assert!(row.get("vvc_source_picture_timing").is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn vvc_depth_queries_follow_the_producer_and_replace_the_whole_declaration() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("depth.vvc");

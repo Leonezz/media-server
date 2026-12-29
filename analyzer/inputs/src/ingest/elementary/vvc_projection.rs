@@ -415,6 +415,21 @@ impl Layered {
                 return Err(invalid());
             };
             let mut metadata = pending.pictures.remove(&rest[0].1);
+            let origin = |(i, offset): (usize, u32)| pending.origin(au.units()[i].1, offset);
+            origins.sequence.attach(
+                pu.layer_id(),
+                &mut metadata,
+                pu.alternative_transfer()
+                    .map(|state| super::vvc_metadata::VvcPresentation {
+                        state,
+                        source: pu.alternative_transfer_update().and_then(origin),
+                    }),
+                pu.shutter_interval()
+                    .map(|state| super::vvc_metadata::VvcPresentation {
+                        state,
+                        source: pu.shutter_interval_update().and_then(origin),
+                    }),
+            );
             origins.attach_vui(pu.config(), &mut metadata);
             snapshots.push((metadata, origins.selected(pu.config()).ok_or_else(invalid)?));
             origins.observe(rest, |i| rest[i].1);
