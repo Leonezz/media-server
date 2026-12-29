@@ -1,10 +1,10 @@
 use std::ops::Range;
 
-use analyzer_core::{AnalysisSession, FrameId};
+use analyzer_core::AnalysisSession;
 use analyzer_playback::reconstruction::Component;
 use serde_json::{Value, json};
 
-use super::{Records, Sources};
+use super::{Pair, Sources};
 use crate::{
     ProbeError, audio,
     output::Report,
@@ -74,25 +74,17 @@ fn alpha_row(
     Ok(Some(row))
 }
 
-pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError> {
-    let frame = |source: &AnalysisSession, id: FrameId| {
-        let target = Target::resolve(
-            source,
-            Some(id.0),
-            None,
-            None,
-            None,
-            None,
-            Default::default(),
-        )?;
+pub(super) fn frames(s: &Sources<'_>, pair: &Pair) -> Result<Report, ProbeError> {
+    let (left, right, ids) = s.frame_pair(pair)?;
+    let frame = |source: &AnalysisSession, target: Target| {
         let (frame, damage) = decode::decode(source, target)?;
         if let Some(reason) = damage {
             return Err(ProbeError::Frame(reason));
         }
         Ok(frame)
     };
-    let a = frame(s.left, ids.left)?;
-    let b = frame(s.right, ids.right)?;
+    let a = frame(s.left, left)?;
+    let b = frame(s.right, right)?;
     if (a.width(), a.height(), a.layout(), a.matrix())
         != (b.width(), b.height(), b.layout(), b.matrix())
     {
@@ -126,7 +118,7 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
     if let Some(row) = alpha_row(&a, &b)? {
         rows.push(row);
     }
-    Ok(Report::new(
+    let mut report = Report::new(
         "compare.frames",
         Some(s.left),
         ids.selection(),
@@ -135,7 +127,17 @@ pub(super) fn frames(s: &Sources<'_>, ids: Records) -> Result<Report, ProbeError
         "left_bit_depth":da,"right_bit_depth":db,"rows":rows,
         "left_color":a.color.effective(),"right_color":b.color.effective(),
         "native_comparison":if da == db { "sample_codes" } else { "bit_depth_mismatch" }}),
-    ))
+    );
+    for (side, name, source, target, image) in [
+        ("left", "left_frame", s.left, left, &a),
+        ("right", "right_frame", s.right, right, &b),
+    ] {
+        let mut info = target.selection(source);
+        info["pts_us"] = json!(target.pts_us(source));
+        decode::report_picture_hash(&mut report, &mut info, source, target, image, Some(side));
+        report.data[name] = info;
+    }
+    Ok(report)
 }
 
 pub(super) fn audio(

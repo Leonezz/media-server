@@ -46,7 +46,7 @@ impl Alignment {
 
 #[derive(Args)]
 pub(super) struct Matching {
-    /// Default pts. Clock matches use the nearest record of the same media kind.
+    /// Default pts. Compare frames by display time, other clocks by record.
     #[arg(long, value_enum)]
     align: Option<Alignment>,
     /// Reject clock matches with an absolute offset greater than this duration.
@@ -133,18 +133,9 @@ impl Index {
         let s = sources.right;
         let mut rows = HashMap::new();
         for kind in kinds {
-            let tracks = s.tracks.iter().filter(|t| {
-                timing_kind(s, t) == *kind
-                    && s.indexed_samples(t.id) > 0
-                    && selection::matches_media_track(s, sources.filter.right_track, t.id)
-            });
+            let tracks = sources.right_tracks(*kind, axis)?;
             let mut ordered = Vec::new();
-            for (index, track) in tracks.enumerate() {
-                if index != 0 && axis != Alignment::Record {
-                    return Err(ProbeError::Usage(
-                        "select --right-track to disambiguate clock matches",
-                    ));
-                }
+            for track in tracks {
                 ordered.extend(s.track_frames(track.id).iter().filter_map(|id| {
                     let f = s.frame(*id)?;
                     media(f)?;
@@ -176,14 +167,17 @@ impl Index {
         else {
             return Hit::missing("no_matching_record");
         };
+        Hit::between(self.axis, self.tolerance, time, at, id)
+    }
+}
+
+impl Hit {
+    fn between(axis: Alignment, tolerance: Option<Time>, time: i64, at: i64, id: FrameId) -> Self {
         let delta = i128::from(at) - i128::from(time);
-        if self.axis == Alignment::Record && delta != 0 {
+        if axis == Alignment::Record && delta != 0 {
             return Hit::missing("no_matching_record");
         }
-        if self
-            .tolerance
-            .is_some_and(|limit| delta.abs() > i128::from(limit.0))
-        {
+        if tolerance.is_some_and(|limit| delta.abs() > i128::from(limit.0)) {
             return Hit {
                 delta: Some(delta),
                 ..Hit::missing("outside_tolerance")
@@ -195,9 +189,38 @@ impl Index {
             reason: None,
         }
     }
+
+    fn records(self, left: FrameId, axis: Alignment) -> Result<Records, ProbeError> {
+        Ok(Records {
+            left,
+            right: self.target.ok_or(ProbeError::Unavailable(
+                "no corresponding right record within the alignment constraints",
+            ))?,
+            alignment: self.describe(axis),
+        })
+    }
 }
 
 impl Sources<'_> {
+    fn right_tracks(
+        &self,
+        kind: TrackKind,
+        axis: Alignment,
+    ) -> Result<impl Iterator<Item = &MediaTrack>, ProbeError> {
+        let s = self.right;
+        let tracks = s.tracks.iter().filter(move |t| {
+            timing_kind(s, t) == kind
+                && s.indexed_samples(t.id) > 0
+                && selection::matches_media_track(s, self.filter.right_track, t.id)
+        });
+        if axis != Alignment::Record && tracks.clone().nth(1).is_some() {
+            return Err(ProbeError::Usage(
+                "select --right-track to disambiguate clock matches",
+            ));
+        }
+        Ok(tracks)
+    }
+
     pub(super) fn pair(&self, pair: &Pair) -> Result<Records, ProbeError> {
         let left = selection::record(self.left, pair.left_record, self.filter.left_track)?;
         if let Some(id) = pair.right_record {
@@ -212,14 +235,50 @@ impl Sources<'_> {
             "select an explicit --right-record for non-media records",
         ))?;
         let index = Index::new(self, &pair.matching, &[kind])?;
-        let hit = index.nearest(self.left, left);
-        Ok(Records {
-            left: left.id,
-            right: hit.target.ok_or(ProbeError::Unavailable(
-                "no corresponding right record within the alignment constraints",
-            ))?,
-            alignment: hit.describe(index.axis),
-        })
+        index.nearest(self.left, left).records(left.id, index.axis)
+    }
+
+    /// A trigger can release several pictures. Resolve the occurrences once
+    /// so the clock match and the decoder cannot pick different pictures.
+    #[cfg(feature = "deep-analysis")]
+    pub(super) fn frame_pair(
+        &self,
+        pair: &Pair,
+    ) -> Result<(crate::video::Target, crate::video::Target, Records), ProbeError> {
+        use crate::video::Target;
+        let record = |s: &AnalysisSession, id, track| {
+            Target::resolve(s, Some(id), None, None, track, None, Clock::Pts)
+        };
+        if pair.right_record.is_some() || pair.matching.axis() != Alignment::Pts {
+            let ids = self.pair(pair)?;
+            return Ok((
+                record(self.left, ids.left.0, self.filter.left_track)?,
+                record(self.right, ids.right.0, self.filter.right_track)?,
+                ids,
+            ));
+        }
+        let a = record(self.left, pair.left_record, self.filter.left_track)?;
+        let missing =
+            ProbeError::Unavailable("no presentation clock for the selected left picture");
+        let time = a.pts_us(self.left).ok_or(missing)?;
+        let track = self
+            .right_tracks(TrackKind::Video, Alignment::Pts)?
+            .next()
+            .ok_or(ProbeError::Unavailable("no matching video track"))?;
+        let b = Target::resolve(
+            self.right,
+            None,
+            None,
+            None,
+            Some(track.id.0),
+            Some(Time(time)),
+            Clock::Pts,
+        )?;
+        let at = b.pts_us(self.right).ok_or(ProbeError::Unavailable(
+            "no presentation clock for the matched right picture",
+        ))?;
+        let hit = Hit::between(Alignment::Pts, pair.matching.tolerance, time, at, b.record);
+        Ok((a, b, hit.records(a.record, Alignment::Pts)?))
     }
 
     pub(super) fn timing(

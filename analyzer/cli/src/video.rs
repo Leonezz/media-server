@@ -16,7 +16,7 @@ use analyzer_core::{
 };
 use clap::{Args, ValueEnum};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     InputArgs, ProbeError,
@@ -274,7 +274,7 @@ impl Target {
     }
 
     #[cfg(feature = "deep-analysis")]
-    fn pts_us(self, s: &AnalysisSession) -> Option<i64> {
+    pub(crate) fn pts_us(self, s: &AnalysisSession) -> Option<i64> {
         let event = match (self.display, self.picture) {
             (Some(event), _) => event,
             (None, Some(picture)) => s.presentation().reconstruction_display(picture)?.id,
@@ -286,7 +286,12 @@ impl Target {
         s.display_time(event)?.checked_micros()
     }
 
-    pub fn report(self, s: &AnalysisSession, command: &str) -> Report {
+    pub(crate) fn origin(self, s: &AnalysisSession) -> Option<FrameId> {
+        let graph = s.presentation();
+        Some(graph.action(graph.picture(self.picture?)?.producer)?.record)
+    }
+
+    pub(crate) fn selection(self, s: &AnalysisSession) -> Value {
         let mut selection = json!({
             "record":self.record, "track":s.frame(self.record).map(|f|f.track_id),
             "picture":self.picture.map(|v|v.0),"display":self.display.map(|v|v.0),
@@ -295,7 +300,14 @@ impl Target {
         if let Some(id) = self.display {
             crate::output::display_release(&mut selection, s, id);
         }
-        Report::new(command, Some(s), selection, json!({}))
+        if let Some(origin) = self.origin(s) {
+            selection["origin_record"] = json!(origin);
+        }
+        selection
+    }
+
+    pub fn report(self, s: &AnalysisSession, command: &str) -> Report {
+        Report::new(command, Some(s), self.selection(s), json!({}))
     }
 }
 

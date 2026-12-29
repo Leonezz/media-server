@@ -756,6 +756,38 @@ fn av2_redisplay_hash_belongs_only_to_the_requested_occurrence() {
             repeat["data"]["frame"]["picture_hash"]["status"],
             "mismatch"
         );
+        let note = &repeat["diagnostics"][0];
+        assert_eq!(note["record"], 2);
+        assert_eq!(note["origin_record"], 1);
+        assert_eq!(note["display"], explicit);
+        // These two displays have no individual timestamps. Do not borrow
+        // the IVF record's clock, even when comparing the file to itself.
+        probe(&["compare", "frames", file, file, "--left-record", "2"], 4);
+        // By record, both sides select the last occurrence and its own hash.
+        let check = json_status(
+            &[
+                "compare",
+                "frames",
+                file,
+                file,
+                "--left-record",
+                "2",
+                "--right-record",
+                "2",
+                "--require-complete",
+            ],
+            if explicit == 2 { 5 } else { 0 },
+        );
+        let expected = if explicit == 2 { &repeat } else { &ordinary };
+        for side in ["left_frame", "right_frame"] {
+            let selected = &check["data"][side];
+            assert_eq!(selected["display"], 2);
+            assert_eq!(selected["origin_record"], 1);
+            assert_eq!(
+                selected["picture_hash"],
+                expected["data"]["frame"]["picture_hash"]
+            );
+        }
         let doc = json_status(
             &[
                 "doctor",

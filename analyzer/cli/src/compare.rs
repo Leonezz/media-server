@@ -275,7 +275,7 @@ impl Compare {
                 fields::compare(&sources, ids, request, *changes_only, page)?
             }
             #[cfg(feature = "deep-analysis")]
-            Frames { pair, .. } => media::frames(&sources, sources.pair(pair)?)?,
+            Frames { pair, .. } => media::frames(&sources, pair)?,
             #[cfg(feature = "deep-analysis")]
             Audio {
                 from,

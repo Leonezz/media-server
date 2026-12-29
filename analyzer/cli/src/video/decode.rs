@@ -82,6 +82,45 @@ pub(crate) fn picture_hash(check: &PictureHashCheck) -> Value {
     }
 }
 
+/// A delayed display retains the producing picture's declaration. An
+/// explicit show-existing instruction can carry its own declaration.
+pub(crate) fn report_picture_hash(
+    report: &mut Report,
+    info: &mut Value,
+    session: &AnalysisSession,
+    target: Target,
+    frame: &DecodedVideoFrame,
+    side: Option<&str>,
+) {
+    let Some(check) = &frame.picture_hash else {
+        return;
+    };
+    info["picture_hash"] = picture_hash(check);
+    if check.is_verified() {
+        return;
+    }
+    let code = match check {
+        PictureHashCheck::Frame { .. } | PictureHashCheck::Compared { .. } => {
+            "picture_hash_mismatch"
+        }
+        PictureHashCheck::Unsupported { .. } => "picture_hash_unsupported",
+        PictureHashCheck::Invalid(_) => "picture_hash_invalid",
+        PictureHashCheck::Incomplete(_) => "picture_hash_incomplete",
+        PictureHashCheck::Limit(_) => "picture_hash_budget_exceeded",
+    };
+    let record = target
+        .display
+        .and_then(|id| session.display_clock_record(id))
+        .unwrap_or(target.record);
+    let mut detail = json!({"code":code, "record":record,
+        "origin_record":target.origin(session), "trigger_record":target.record,
+        "picture":target.picture.map(|id|id.0), "display":target.display.map(|id|id.0)});
+    if let Some(side) = side {
+        detail["side"] = side.into();
+    }
+    report.partial(detail);
+}
+
 pub(super) fn run(
     s: &AnalysisSession,
     target: Target,
@@ -111,21 +150,7 @@ pub(super) fn run(
         info["block_error"] = json!({"record":error.frame_id(),"stage":error.stage(),
             "reason":error.diagnostic().map(|reason|reason.code())});
     }
-    if let Some(check) = &frame.picture_hash {
-        info["picture_hash"] = picture_hash(check);
-        if !check.is_verified() {
-            let code = match check {
-                PictureHashCheck::Frame { .. } | PictureHashCheck::Compared { .. } => {
-                    "picture_hash_mismatch"
-                }
-                PictureHashCheck::Unsupported { .. } => "picture_hash_unsupported",
-                PictureHashCheck::Invalid(_) => "picture_hash_invalid",
-                PictureHashCheck::Incomplete(_) => "picture_hash_incomplete",
-                PictureHashCheck::Limit(_) => "picture_hash_budget_exceeded",
-            };
-            report.partial(json!({"code":code,"record":target.record}));
-        }
-    }
+    report_picture_hash(&mut report, &mut info, s, target, &frame, None);
     let allow_write = !strict
         || (damage.is_none()
             && frame

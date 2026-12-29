@@ -450,6 +450,98 @@ pub(crate) const HEVC_MISSING_REFERENCE: &[&[u8]] = &[
 #[cfg(any(test, feature = "test-support"))]
 pub use mp4_formats::boxes::Av2SampleEntryKind;
 
+/// A VVenC GOP whose final EOB releases six outputs together. The transport
+/// clock deliberately differs from the timestamps of the triggered outputs.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_reordered_vvc_ts(shift_ticks: u64, audio: bool) -> Bytes {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_vvc::{VvcAccessUnitAssembler, VvcAnnexB, VvcNalUnit, VvcNaluHeader, VvcNaluType};
+    use media_core::MediaFrame;
+    use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer, ticks_to_ns_u64};
+
+    let ns = |ticks: u64| ticks_to_ns_u64(i128::from(ticks)).unwrap();
+    let stream =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc")[..])
+            .unwrap();
+    let end = VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::EobNut), Bytes::new()).unwrap();
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut units = Vec::new();
+    for nal in stream
+        .units()
+        .iter()
+        .map(|entry| entry.nal.clone())
+        .chain([end])
+    {
+        units.extend(assembler.push(nal, ()).unwrap());
+    }
+    units.extend(assembler.finish().unwrap());
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig {
+        base_timestamp_ticks: 126_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut out = BytesMut::new();
+    let mut push = |frame| mux.push_frame(&frame, &mut out).unwrap();
+    if audio {
+        let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
+        push(MediaFrame::audio_config(0, AudioConfig::AAC(Box::new(asc))).unwrap());
+    }
+    push(MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(units[0].config().clone())),
+        layer_id: None,
+    });
+    // POC from the independent VVenC trace, in decoding order.
+    let order = [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10];
+    assert_eq!(units.len(), order.len());
+    let mut frames = Vec::new();
+    if audio {
+        for ticks in (351..60_000).step_by(1_920) {
+            frames.push(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ns(ticks),
+                ),
+                // FFmpeg AAC-LC stereo silence.
+                payload: Bytes::from_static(&[0x21, 0x10, 0, 0, 0, 0x1c]),
+            });
+        }
+    }
+    for (i, (unit, poc)) in units.into_iter().zip(order).enumerate() {
+        let dts = 3_000 * i as u64;
+        let pts = 24_123 + shift_ticks + 3_003 * poc;
+        frames.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VVC,
+                if unit.can_start_stream() {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::new(ns(pts), ns(dts)),
+            ),
+            payload: VideoFrameUnit::Vvc {
+                unit: Box::new(unit),
+            },
+        });
+    }
+    frames.sort_by_key(MediaFrame::get_decode_timestamp_ns);
+    for frame in frames {
+        push(frame);
+    }
+    out.freeze()
+}
+
 /// The first SVT-AV2 temporal unit followed by its full-picture MD5 suffix.
 #[cfg(any(test, feature = "test-support"))]
 pub fn build_hashed_av2() -> Bytes {

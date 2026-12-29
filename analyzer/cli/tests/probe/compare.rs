@@ -146,6 +146,171 @@ fn compare_conditional_syntax_uses_paths_with_independent_origins() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn vvc_frame_alignment_compares_the_selected_displays_not_the_trigger_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("original.ts");
+    let b = dir.path().join("shifted.ts");
+    for (path, shift) in [(&a, 0), (&b, 5 * 3_003)] {
+        std::fs::write(
+            path,
+            analyzer_inputs::demo::build_reordered_vvc_ts(shift, false),
+        )
+        .unwrap();
+    }
+    let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+    let args = |left, right, id, tolerance| {
+        [
+            "compare",
+            "frames",
+            left,
+            right,
+            "--left-record",
+            id,
+            "--align",
+            "pts",
+            "--tolerance",
+            tolerance,
+            "--require-complete",
+        ]
+    };
+    // A6 and B4 have identical PES PTS, but their displayed pictures are five frames apart.
+    probe(&args(a, b, "6", "0us"), 4);
+    probe(&args(a, b, "6", "166832us"), 4);
+    let r = report(&args(a, b, "6", "166833us"));
+    assert_eq!(r["selection"]["alignment"]["delta"], 166_833);
+    assert_eq!(r["data"]["left_frame"]["pts_us"], 268_033);
+    assert_eq!(r["data"]["right_frame"]["pts_us"], 434_866);
+    // The EOB on A12 emits six displays. Only one matches this clock, and it is
+    // not the last one, which a second lookup by record alone would pick.
+    let r = report(&args(b, a, "7", "0us"));
+    assert_eq!(r["selection"]["right_record"], 12);
+    for (key, display, picture, origin) in [("left_frame", 1, 2, 3), ("right_frame", 6, 7, 8)] {
+        let selected = &r["data"][key];
+        assert_eq!(selected["display"], display);
+        assert_eq!(selected["picture"], picture);
+        assert_eq!(selected["origin_record"], origin);
+        assert_eq!(selected["pts_us"], 468_233);
+    }
+    let r = report(&args(a, b, "12", "0us"));
+    assert_eq!(r["data"]["left_frame"]["display"], 11);
+    assert_eq!(r["data"]["right_frame"]["display"], 6);
+    assert_eq!(r["data"]["right_frame"]["pts_us"], 635_066);
+    for axis in ["record", "dts"] {
+        let r = report(&[
+            "compare",
+            "frames",
+            a,
+            b,
+            "--left-record",
+            "12",
+            "--align",
+            axis,
+        ]);
+        assert_eq!(r["selection"]["right_record"], 12);
+        assert_eq!(r["data"]["right_frame"]["display"], 11);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_frame_comparison_preserves_both_hash_results_even_for_identical_pixels() {
+    let original = "../../codec/vvc/tests/vtm-mono8-p.vvc";
+    let mut bytes = std::fs::read(original).unwrap();
+    assert_eq!(bytes[286], 0x80);
+    bytes[286] ^= 1;
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("bad.vvc");
+    std::fs::write(&bad, bytes).unwrap();
+    let bad = bad.to_str().unwrap();
+    for (a, b) in [(original, bad), (bad, original), (bad, bad)] {
+        let mut args = vec![
+            "compare",
+            "frames",
+            a,
+            b,
+            "--left-record",
+            "5",
+            "--right-record",
+            "5",
+        ];
+        let partial = report(&args);
+        args.push("--require-complete");
+        let r = json_status(&args, 5);
+        assert_eq!(r["data"], partial["data"]);
+        assert_eq!(r["data"]["rows"][0]["native_difference"]["changed"], 0);
+        let mut failed = Vec::new();
+        for (side, key, file) in [("left", "left_frame", a), ("right", "right_frame", b)] {
+            let expected = if file == bad {
+                failed.push(side);
+                "mismatch"
+            } else {
+                "verified"
+            };
+            assert_eq!(r["data"][key]["picture_hash"]["status"], expected);
+        }
+        let diagnostics = r["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), failed.len());
+        for (d, side) in diagnostics.iter().zip(failed) {
+            assert_eq!(d["code"], "picture_hash_mismatch");
+            assert_eq!(d["side"], side);
+            assert_eq!(d["record"], 5);
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_delayed_hash_failure_identifies_the_producer_and_the_release() {
+    let mut bytes = std::fs::read("../../codec/vvc/tests/vtm-ols.vvc").unwrap();
+    // Increase both reorder limits and corrupt only the first picture's DPH.
+    for offset in [48, 407] {
+        assert_eq!(bytes[offset], 0x5f);
+        bytes[offset] = 0xd7;
+    }
+    bytes[342] ^= 1;
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("delayed.vvc");
+    std::fs::write(&bad, bytes).unwrap();
+    let file = bad.to_str().unwrap();
+    for r in [
+        json_status(
+            &[
+                "video",
+                "frame",
+                file,
+                "--display",
+                "0",
+                "--require-complete",
+            ],
+            5,
+        ),
+        json_status(
+            &[
+                "compare",
+                "frames",
+                file,
+                file,
+                "--left-record",
+                "16",
+                "--right-record",
+                "16",
+                "--require-complete",
+            ],
+            5,
+        ),
+    ] {
+        let d = &r["diagnostics"][0];
+        assert_eq!(d["code"], "picture_hash_mismatch");
+        assert_eq!(d["record"], 7);
+        assert_eq!(d["origin_record"], 7);
+        assert_eq!(d["trigger_record"], 16);
+        assert_eq!(d["display"], 0);
+        assert_eq!(d["picture"], 0);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn native_comparisons_catch_low_bit_changes_and_decline_mixed_units() {
     let ten = "../decode/tests/vp9-10.ivf";
     let twelve = "../decode/tests/vp9-12.ivf";
