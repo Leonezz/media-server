@@ -2,6 +2,8 @@
 //! codec supplies its own alphabet, predictor and range rules.
 use crate::{VideoResult, codepoint::codebook};
 use std::borrow::Cow;
+#[cfg(feature = "decode")]
+use std::fmt;
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, VlcTable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +133,32 @@ const WORDS: [(&str, MotionCode); 65] = [
     ("0000000000100", MotionCode(32)),
     ("0000000000101", MotionCode(-32)),
 ];
+
+#[cfg(feature = "decode")]
+/// Relative to presentation order. In decoding order both references
+/// of a B picture precede the current picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Forward,
+    Backward,
+}
+
+#[cfg(feature = "decode")]
+impl Direction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Backward => "backward",
+        }
+    }
+}
+
+#[cfg(feature = "decode")]
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -25,16 +25,14 @@ pub enum VideoError {
     #[error("MPEG-2 picture coverage expected macroblock {expected}, found {actual}")]
     Coverage { expected: usize, actual: usize },
     #[cfg(feature = "decode")]
-    #[error("MPEG-2 motion component {value} outside [{low}, {high}]")]
+    #[error("MPEG video motion component {value} outside [{low}, {high}]")]
     MotionRange { value: i32, low: i32, high: i32 },
     #[cfg(feature = "decode")]
     #[error("MPEG-2 motion prediction at ({x}, {y}) exceeds the coded reference grid")]
     MotionBounds { x: i32, y: i32 },
     #[cfg(feature = "decode")]
-    #[error("missing MPEG-2 {direction} reference picture")]
-    MissingReference {
-        direction: crate::h262::decode::Direction,
-    },
+    #[error("missing MPEG video {direction} reference picture")]
+    MissingReference { direction: crate::motion::Direction },
     #[error("MPEG-2 intra DC {value} exceeds the range for intra_dc_precision {precision}")]
     DcPrediction { value: i16, precision: u8 },
     #[error("MPEG-4 Visual layer unavailable for macroblock parsing ({})", reason.as_str())]

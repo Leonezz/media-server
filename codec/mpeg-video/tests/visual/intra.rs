@@ -23,13 +23,13 @@ const AC_TOP: &[u8] = b"\0\0\x01\xb6\x11\x82\x58\xa4\x18\x20\x83\x21\x13\xb0\x60
         \xe0\xb2\x0d\xfb\xb6\x0f\x07\xfd\x38\x3c\x7f\xff\x20\x9a\xd8\
         \x3c\x1f\xf4\xe0\xf1\xff\xfc\x82\x6f\xbf";
 // Y = 40 + (x % 8) * 10 + (y % 2) * 70, -flags +ilme+ildct+aic -alternate_scan 1.
-const FIELD: &[u8] = b"\0\0\x01\xb6\x11\x84\x9c\x42\x50\x3c\x1f\xfa\xa0\xc0\x9a\
+pub(super) const FIELD: &[u8] = b"\0\0\x01\xb6\x11\x84\x9c\x42\x50\x3c\x1f\xfa\xa0\xc0\x9a\
         \xc1\xe0\xff\xd5\x06\x04\xd0\x63\x30\x78\x3f\xf5\x41\x81\x34\
         \x16\x41\xbe\xec\x1e\x0f\xfd\x50\x60\x4d\x60\xf0\x7f\xea\x83\
         \x02\x6b\x07\x83\xff\x54\x18\x13\x58\x3c\x1f\xfa\xa0\xc0\x9b\
         \xef";
 
-fn decoder(vol: &[u8]) -> Decoder {
+pub(super) fn decoder(vol: &[u8]) -> Decoder {
     let (cfg, _) = check(vol, Context::default());
     Decoder::try_from(layer(&cfg, 0)).unwrap()
 }
@@ -61,7 +61,7 @@ fn independent_flat_quadrants_are_exact_for_every_input_split() {
     let vol = rectangular_vol(25, 16, 16, false, false);
     let (cfg, _) = check(&vol, Context::default());
     let active = layer(&cfg, 0);
-    let d = Decoder::try_from(active).unwrap();
+    let mut d = Decoder::try_from(active).unwrap();
     let syntax = Picture::decode_with_exact(FLAT, Combined::try_from(active).unwrap()).unwrap();
     for split in 1..FLAT.len() {
         let decoded = d.decode(split_at(FLAT, split), || false).unwrap();
@@ -81,7 +81,7 @@ fn independent_flat_quadrants_are_exact_for_every_input_split() {
 #[test]
 fn prediction_is_reset_on_the_second_packet_and_odd_edges_are_cropped() {
     for (w, h) in [(32, 16), (31, 15), (17, 9)] {
-        let d = decoder(&rectangular_vol(8, w, h, false, true));
+        let mut d = decoder(&rectangular_vol(8, w, h, false, true));
         let frame = d.decode(PACKETS, || false).unwrap();
         assert_eq!(frame.dimensions(), (w, h));
         verify(&frame, |x, y| 40 + 60 * (x / 16) as u8 + 20 * (y / 8) as u8);
@@ -147,7 +147,7 @@ fn downloaded_matrix_is_reordered_from_zigzag_before_inverse_quantisation() {
 #[test]
 fn cancelled_truncated_or_overlong_vops_never_supply_a_partial_picture() {
     let vol = rectangular_vol(8, 32, 16, false, true);
-    let d = decoder(&vol);
+    let mut d = decoder(&vol);
     for stop in 1..=4 {
         let mut calls = 0;
         let r = d.decode(PACKETS, || {
@@ -196,14 +196,18 @@ fn known_syntax_does_not_bypass_the_pixel_budget_or_promise_references() {
             ..
         })
     ));
-    let d = decoder(VOL);
-    for data in [P, B] {
-        assert!(matches!(
-            d.decode(data, || false),
-            Err(VideoError::Unsupported {
-                field: "vop_coding_type",
-                ..
-            })
-        ));
-    }
+    let mut d = decoder(VOL);
+    assert!(matches!(
+        d.decode(P, || false),
+        Err(VideoError::MissingReference {
+            direction: codec_mpeg_video::visual::decode::Direction::Forward
+        })
+    ));
+    assert!(matches!(
+        d.decode(B, || false),
+        Err(VideoError::Unsupported {
+            field: "vop_coding_type",
+            ..
+        })
+    ));
 }

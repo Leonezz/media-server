@@ -5,7 +5,7 @@ use super::{
     motion::{Motion, Projection, Source},
     references::References,
 };
-use crate::raster::{Address, Grid, MB, MacroblockMut, Plane, Samples, Scan};
+use crate::raster::{Address, Grid, MB, MacroblockMut, Plane, Rounding, Samples, Scan};
 use crate::{VideoError, VideoResult};
 
 pub(super) fn predict(
@@ -168,22 +168,17 @@ impl<'a> Window<'a> {
         for (x, output) in row.iter_mut().enumerate() {
             let v = match (self.half_x, self.half_y) {
                 (false, false) => upper[x],
-                (true, false) => mean(upper[x], upper[x + 1]),
-                (false, true) => mean(upper[x], lower[x]),
+                (true, false) => Rounding::Up.mean(upper[x], upper[x + 1]),
+                (false, true) => Rounding::Up.mean(upper[x], lower[x]),
                 (true, true) => {
-                    ((u16::from(upper[x])
-                        + u16::from(upper[x + 1])
-                        + u16::from(lower[x])
-                        + u16::from(lower[x + 1])
-                        + 2)
-                        / 4) as u8
+                    Rounding::Up.diagonal(upper[x], upper[x + 1], lower[x], lower[x + 1])
                 }
             };
-            *output = if average { mean(*output, v) } else { v };
+            *output = if average {
+                Rounding::Up.mean(*output, v)
+            } else {
+                v
+            };
         }
     }
-}
-
-fn mean(left: u8, right: u8) -> u8 {
-    (u16::from(left) + u16::from(right)).div_ceil(2) as u8
 }

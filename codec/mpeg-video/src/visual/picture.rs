@@ -6,9 +6,9 @@ mod motion;
 mod packet;
 
 use super::{
-    CodedPlane, CodingType, Layer, Plane, StartCode, Tools,
+    CodedPlane, CodingType, Layer, Plane, StartCode,
     codes::ChromaFormat,
-    layer::{DIMENSION_BITS, QUANT_BITS},
+    layer::{DIMENSION_BITS, QUANT_BITS, Rectangular},
     plane,
 };
 use crate::{
@@ -50,7 +50,7 @@ impl TryFrom<&Layer> for Combined {
 }
 
 impl Combined {
-    pub(super) fn prepare(layer: &Layer) -> VideoResult<(Self, &Tools)> {
+    pub(super) fn prepare(layer: &Layer) -> VideoResult<(Self, Rectangular<'_>)> {
         let rect = layer
             .rectangular()
             .map_err(|reason| VideoError::DeferredLayer { reason })?;
@@ -91,7 +91,7 @@ impl Combined {
                 size: (width, height),
                 resync: !rect.resilience.resync_marker_disable,
             },
-            rect.tools,
+            rect,
         ))
     }
 
@@ -173,7 +173,7 @@ impl WireInspectWith<Combined> for Picture {
 /// A syntax inspection retains all packets. A pixel decoder consumes each
 /// macroblock immediately and commits only a complete, exact VOP.
 pub(super) trait Texture {
-    fn begin(&mut self, _kind: CodingType) -> VideoResult<()> {
+    fn begin(&mut self, _kind: CodingType, _coded: &CodedPlane) -> VideoResult<()> {
         Ok(())
     }
     fn macroblock(
@@ -207,7 +207,7 @@ impl Picture {
                 if prefix.coding == CodingType::Bidirectional {
                     return Err(unsupported("vop_coding_type", u8::from(prefix.coding)));
                 }
-                texture.begin(prefix.coding)?;
+                texture.begin(prefix.coding, coded)?;
                 packet::read(b, ctx, prefix, coded, texture)
             })
         })
