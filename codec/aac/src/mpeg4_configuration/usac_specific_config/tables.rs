@@ -1,7 +1,7 @@
 //! Code points that are shared by configuration, frame parsing and inspection.
 
 use super::super::audio_specific_config::sampling_frequency_index::{
-    Frequency24, KnownFrequencyIndex,
+    Frequency24, KnownFrequencyIndex, standard_sampling_frequencies,
 };
 use crate::errors::{AACCodecError, AACCodecResult};
 use wire_codec::{BitCursor, BitWrite, FieldSpec, InspectLabel};
@@ -9,9 +9,9 @@ use wire_codec::{BitCursor, BitWrite, FieldSpec, InspectLabel};
 // One assignment defines the decoder, encoder and inspection table. Closed
 // sets only. Extensible code spaces in extensions.rs retain unknown values.
 macro_rules! codes {
-    ($name:ident, $table:tt, $clause:tt, { $($variant:ident = $code:tt),+ $(,)? }) => {
+    ($name:ident, $table:tt, $clause:tt, { $($variant:ident = $code:tt),+ $(,)? } $(, reserved = $reserved:expr)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
-        #[inspect(table = $table, spec = media_standards::ISO_23003_3_2020, clause = $clause)]
+        #[inspect(table = $table, spec = media_standards::ISO_23003_3_2020, clause = $clause $(, reserved = $reserved)?)]
         #[repr(u8)]
         pub enum $name { $($variant = $code,)+ }
 
@@ -37,7 +37,7 @@ codes!(FrameLength, "aac.usac.core_sbr_frame_length_index", "Table 75", {
     Sbr8To3 = 2,
     Sbr2To1 = 3,
     Sbr4To1 = 4,
-});
+}, reserved = 5..=7);
 
 impl FrameLength {
     pub const fn core_samples(self) -> u32 {
@@ -97,7 +97,7 @@ codes!(LayoutIndex, "aac.usac.channel_configuration_index", "Table 73", {
     Explicit = 0, Mono = 1, Stereo = 2, ThreeFront = 3, ThreeFrontRearCenter = 4,
     Surround5 = 5, Surround51 = 6, Wide71 = 7, DualMono = 8, StereoRearCenter = 9,
     Quad = 10, Surround61 = 11, Surround71 = 12, Surround222 = 13,
-});
+}, reserved = 14..=31);
 
 codes!(Speaker, "aac.usac.output_channel_position", "Table 74", {
     FrontLeft = 0, FrontRight = 1, FrontCenter = 2, Lfe = 3,
@@ -112,7 +112,7 @@ codes!(Speaker, "aac.usac.output_channel_position", "Table 74", {
 
 codes!(MpsResolution, "aac.usac.mps_frequency_resolution", "6.1", {
     Bands28 = 1, Bands20 = 2, Bands14 = 3, Bands10 = 4, Bands7 = 5, Bands5 = 6, Bands4 = 7,
-});
+}, reserved = 0);
 
 impl MpsResolution {
     pub const fn bands(self) -> u8 {
@@ -144,7 +144,7 @@ codes!(TemporalShaping, "aac.usac.mps_temporal_shaping", "Table 106", {
 });
 codes!(Decorrelation, "aac.usac.mps_decorrelation", "Table 16", {
     Mode0 = 0, Mode1 = 1, Mode2 = 2,
-});
+}, reserved = 3);
 
 const INDEX_BITS: u32 = 5;
 const EXPLICIT_BITS: u32 = 24;
@@ -153,15 +153,14 @@ const EXPLICIT_CODE: u8 = 31;
 // 0..=12 uses the MPEG-4 Audio rates. The extended assignments are
 // specific to USAC. In particular code 15 is 57.6 kHz, not an escape.
 macro_rules! extended_rates {
-    ($($code:tt => $variant:ident, $hz:literal, $label:tt;)+) => {
+    ({$($code:tt => $variant:ident, $hz:literal, $label:tt;)+}
+        $($base:tt => $known:ident, $rate:literal, $description:tt;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
-        #[inspect(table = "aac.usac.sampling_frequency_index", spec = media_standards::ISO_23003_3_2020, clause = "Table 72")]
+        #[inspect(table = "aac.usac.sampling_frequency_index", spec = media_standards::ISO_23003_3_2020, clause = "Table 72",
+            reserved = 13..=14, reserved = 28..=30)]
         pub(super) enum FrequencyIndex {
-            #[inspect(range = 0..=12)]
-            Standard(u8),
+            $(#[inspect(value = $base, label = $description)] $known,)+
             $(#[inspect(value = $code, label = $label)] $variant,)+
-            #[inspect(range = 13..=14, range = 28..=30, status = reserved)]
-            Reserved(u8),
             #[inspect(value = 31)] Escape,
         }
 
@@ -176,11 +175,10 @@ macro_rules! extended_rates {
             type Error = AACCodecError;
             fn try_from(value: u8) -> AACCodecResult<Self> {
                 match value {
-                    0..=12 => Ok(Self::Standard(value)),
+                    $($base => Ok(Self::$known),)+
                     $($code => Ok(Self::$variant),)+
                     EXPLICIT_CODE => Ok(Self::Escape),
-                    13..=14 | 28..=30 => Ok(Self::Reserved(value)),
-                    _ => Err(AACCodecError::InvalidSyntax("invalid USAC sampling frequency index")),
+                    _ => Err(AACCodecError::InvalidSyntax("reserved USAC sampling frequency index")),
                 }
             }
         }
@@ -201,14 +199,9 @@ macro_rules! extended_rates {
                 }
             }
             pub(super) fn read(b: &mut impl BitCursor, index: FieldSpec, explicit: FieldSpec) -> AACCodecResult<Self> {
-                let indexed = b.try_map_bits(index, INDEX_BITS, |code| {
-                    match FrequencyIndex::try_from(code as u8)? {
-                        FrequencyIndex::Reserved(_) => Err(AACCodecError::InvalidSyntax("reserved USAC sampling frequency index")),
-                        valid => Ok(valid),
-                    }
-                })?;
+                let indexed = b.try_map_bits(index, INDEX_BITS, |code| FrequencyIndex::try_from(code as u8))?;
                 match indexed {
-                    FrequencyIndex::Standard(value) => Ok(Self::Standard(value.try_into()?)),
+                    $(FrequencyIndex::$known => Ok(Self::Standard(KnownFrequencyIndex::$known)),)+
                     $(FrequencyIndex::$variant => Ok(Self::$variant),)+
                     FrequencyIndex::Escape => {
                         let hz = b.try_map_bits(explicit, EXPLICIT_BITS, |v| {
@@ -219,14 +212,13 @@ macro_rules! extended_rates {
                         })?;
                         Ok(Self::Explicit(hz.try_into()?))
                     }
-                    FrequencyIndex::Reserved(_) => unreachable!("reserved index rejected at its field"),
                 }
             }
         }
     };
 }
 
-extended_rates! {
+standard_sampling_frequencies!(extended_rates {
     15 => F57600, 57_600, "57600 Hz";
     16 => F51200, 51_200, "51200 Hz";
     17 => F40000, 40_000, "40000 Hz";
@@ -240,7 +232,7 @@ extended_rates! {
     25 => F14400, 14_400, "14400 Hz";
     26 => F12800, 12_800, "12800 Hz";
     27 => F9600, 9_600, "9600 Hz";
-}
+});
 
 impl Frequency {
     pub(super) fn write(self, w: &mut (impl BitWrite + ?Sized)) -> AACCodecResult<()> {

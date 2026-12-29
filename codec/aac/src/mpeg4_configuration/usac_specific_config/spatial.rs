@@ -28,7 +28,8 @@ pub struct Mps212Config {
     pub bs_ott_bands_phase: Option<u8>,
     /// Only present for a two-channel core with MPS.
     pub residual: Option<Residual>,
-    /// Envelope quantization bit for GES.
+    /// Envelope quantization for GES. USAC conformance requires zero.
+    #[wire(reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.2.2.10", role = constraint))]
     pub bs_env_quant_mode: Option<bool>,
 }
 
@@ -82,7 +83,7 @@ impl Mps212Config {
                 b.try_map_bit(f.bs_env_quant_mode, |v| {
                     if v {
                         return Err(AACCodecError::InvalidSyntax(
-                            "invalid MPS envelope quantization mode",
+                            "USAC MPS envelope quantization mode must be zero",
                         ));
                     }
                     Ok(v)

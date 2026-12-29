@@ -158,9 +158,9 @@ impl Octets {
         } else {
             Vec::new()
         };
-        for i in 0..len {
-            data.push(b.scope_indexed(Self::F.octet, i as u32, |b| b.u8_bits(Self::F.data, 8))?);
-        }
+        b.extend_table(Self::F.octet, 0..len as u32, &mut data, |b, _| {
+            b.u8_bits(Self::F.data, 8)
+        })?;
         Ok(Self { data })
     }
 }

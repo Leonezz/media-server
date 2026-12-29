@@ -63,6 +63,8 @@ fn external_encoders_preserve_elements_and_disjoint_extension_types() {
         assert_eq!(config.layout().index(), LayoutIndex::Stereo);
         assert_eq!((config.core_channels(), config.element_channels()), (2, 2));
         field(&tree, "usac_sampling_frequency_index", 0, 5, 3);
+        let index = tree.find_by_path("usac_sampling_frequency_index").unwrap();
+        assert_eq!(index.value_info().unwrap().label, "48000 Hz");
         field(&tree, "channel_configuration_index", 8, 13, 2);
         field(&tree, "element[0].usac_element_type", 17, 19, 3);
         field(&tree, "usac_ext_element_type", 19, 23, 3);
@@ -148,6 +150,14 @@ fn mps_residual_and_single_core_have_distinct_channel_counts() {
     assert_eq!(mps.bs_ott_bands_phase, Some(5));
     assert_eq!(mps.phase_bands(), 12);
     assert_eq!(mps.bs_env_quant_mode, Some(false));
+    let mode = tree.find_by_path("bs_env_quant_mode").unwrap();
+    assert!(
+        mode.semantics()
+            .refs()
+            .any(|r| r.role == wire_codec::RefRole::Constraint
+                && r.spec.id == "ISO/IEC 23003-7"
+                && r.clause == Some("4.3.2.2.10"))
+    );
     assert!(mps.residual.unwrap().bs_pseudo_lr);
     let (mono, tree) = checked(MPS_MONO);
     assert_eq!((mono.core_channels(), mono.element_channels()), (1, 2));
@@ -260,6 +270,20 @@ fn invalid(source: &[u8], start: usize, width: usize, value: u32, path: &str) {
                 && report.tree.node_path(node.id).ends_with(path)
         })
         .unwrap_or_else(|| panic!("missing diagnostic for {path} at {start}: {plain}"));
+    if matches!(
+        path,
+        "usac_sampling_frequency_index"
+            | "core_sbr_frame_length_index"
+            | "channel_configuration_index"
+            | "bs_freq_res"
+            | "bs_decorr_config"
+    ) {
+        assert_eq!(
+            bad.value_info().map(|info| info.status),
+            Some(wire_codec::ValueStatus::Reserved),
+            "{path}"
+        );
+    }
     assert_eq!(report.tree.node_at_bit(pos(start)), BitHit::Node(bad.id));
     let mut bits = MsbBitReader::new(&bytes);
     assert_eq!(
@@ -378,6 +402,70 @@ fn full_layout_and_frame_length_tables_count_channels_and_ticks_independently() 
 }
 
 #[test]
+fn folded_unaligned_octets_allow_paging_and_preserve_the_following_channel() {
+    use wire_codec::{InspectOptions, TableSelection};
+    let mut w = MsbBitWriter::new();
+    // One private element of maximum length, one mono core and a stream ID.
+    w.write_bits(17, 0b00011_001_00001_0001).unwrap();
+    w.write_bits(2, 3).unwrap();
+    w.write_bits(12, 0xf71).unwrap();
+    w.write_bits(28, 0xfff_ffff).unwrap();
+    w.write_bits(2, 0).unwrap();
+    let start = w.bits_written();
+    let mut external = vec![0x5a; 65_805];
+    external[32_000] = 0x77;
+    w.write_bytes(&external).unwrap();
+    let core = w.bits_written();
+    w.write_bits(4, 0).unwrap();
+    w.write_bit(true);
+    w.write_bits(2, 0).unwrap();
+    w.write_bits(8, 0x72).unwrap();
+    w.write_bits(16, 0xa123).unwrap();
+    let bytes = w.into_bytes();
+    let plain = UsacConfig::decode_exact(bytes.as_ref()).unwrap();
+    assert_eq!(plain.encode_to_bytes().unwrap(), bytes);
+    let report = UsacConfig::inspect_slice(&bytes);
+    assert_eq!(report.parsed.unwrap(), plain);
+    assert!(!report.tree.output_budget_exhausted);
+    assert!(report.tree.has_omitted_ranges());
+    assert!(report.tree.diagnostics.is_empty());
+    field(
+        &report.tree,
+        "element[1].usac_element_type",
+        core,
+        core + 2,
+        0,
+    );
+    field(
+        &report.tree,
+        "stream_identifier",
+        core + 15,
+        core + 31,
+        0xa123,
+    );
+
+    let target = start + 32_000 * 8;
+    let page = UsacConfig::inspect_bytes_with_options(
+        bytes.clone(),
+        InspectOptions::default()
+            .with_table_selection(TableSelection::containing_byte(target / 8 + 1, 4)),
+    );
+    assert_eq!(page.parsed.unwrap(), plain);
+    field(&page.tree, "octet[32000].data", target, target + 8, 0x77);
+    let truncated = &bytes[..target / 8 + 1];
+    let report = UsacConfig::inspect_slice(truncated);
+    assert_eq!(
+        report.parsed.unwrap_err().to_string(),
+        UsacConfig::decode_exact(truncated).unwrap_err().to_string()
+    );
+    let bad = report.tree.find_by_path("octet[32000].data").unwrap();
+    assert_eq!(
+        (bad.status, bad.span.start),
+        (NodeStatus::Truncated, pos(target))
+    );
+}
+
+#[test]
 fn counts_and_aggregate_extension_budget_are_checked_before_payload_reads() {
     use wire_codec::MsbBitWriter;
     // Signalled 257 elements, or more speaker positions than the five-bit space.
@@ -426,5 +514,18 @@ fn counts_and_aggregate_extension_budget_are_checked_before_payload_reads() {
     );
     let report = UsacConfig::inspect_slice(&bytes);
     assert!(report.tree.is_partial());
+    assert!(!report.tree.output_budget_exhausted);
+    let length = report
+        .tree
+        .find_by_path("extension[14].usac_config_ext_length")
+        .unwrap();
+    assert_eq!(length.status, NodeStatus::Invalid);
+    assert!(
+        report
+            .tree
+            .diagnostics
+            .iter()
+            .any(|d| d.span == length.span)
+    );
     assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
 }

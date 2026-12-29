@@ -97,6 +97,8 @@ documents! {
         Some("https://www.iso.org/standard/73122.html")),
     (ISO_23003_3_2020, IsoIec, Specification, "ISO/IEC 23003-3", "2020", "MPEG audio technologies — Part 3: Unified speech and audio coding",
         Some("https://www.iso.org/standard/76385.html")),
+    (ISO_23003_7_2022, IsoIec, Specification, "ISO/IEC 23003-7", "2022", "MPEG audio technologies — Part 7: Unified speech and audio coding conformance testing",
+        Some("https://www.iso.org/standard/82532.html")),
     (ISO_23009_1_2022, IsoIec, Specification, "ISO/IEC 23009-1", "2022", "Dynamic adaptive streaming over HTTP — Part 1: Media presentation description and segment formats",
         Some("https://www.iso.org/standard/83314.html")),
     (ISO_23009_1_2026, IsoIec, Specification, "ISO/IEC 23009-1", "2026", "Dynamic adaptive streaming over HTTP — Part 1: Media presentation description and segment formats",
