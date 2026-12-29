@@ -26,7 +26,7 @@ fn plain(placement: VvcSei, ebsp: &[u8]) -> Result<VvcSeiMessages, SeiError> {
 
 fn inspect(placement: VvcSei, ebsp: &[u8]) -> InspectReport<VvcSeiMessages, SeiError> {
     let report = inspect_rbsp(Sei::<()>::SCHEMA.root, ebsp, |b| {
-        placement.read_rbsp(b, ebsp, None)
+        placement.read_rbsp(b, ebsp, None, None)
     });
     let decoded = plain(placement, ebsp);
     assert_eq!(
@@ -37,7 +37,14 @@ fn inspect(placement: VvcSei, ebsp: &[u8]) -> InspectReport<VvcSeiMessages, SeiE
 }
 
 fn valid(placement: VvcSei, ebsp: &[u8]) -> (VvcSeiMessages, SyntaxTree) {
-    let InspectReport { parsed, tree } = inspect(placement, ebsp);
+    valid_report(inspect(placement, ebsp), ebsp)
+}
+
+fn valid_report(
+    report: InspectReport<VvcSeiMessages, SeiError>,
+    ebsp: &[u8],
+) -> (VvcSeiMessages, SyntaxTree) {
+    let InspectReport { parsed, tree } = report;
     let values = parsed.unwrap();
     assert!(tree.diagnostics.is_empty(), "{tree}");
     assert!(!tree.output_budget_exhausted);
@@ -1221,6 +1228,7 @@ fn mounted_ebsp_offsets_and_diagnostics_include_the_enclosing_prefix_once() {
 
 mod buffering;
 mod nesting;
+mod picture_timing;
 mod subpicture;
 
 #[test]

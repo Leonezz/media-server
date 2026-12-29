@@ -27,7 +27,7 @@ fn in_layer(placement: VvcSei, layer: u8, ebsp: &[u8]) -> InspectReport<VvcSeiMe
     let decoded = placement.read_in_layer(&mut reader, Sei::<()>::F.payload_bytes, layer);
     assert!(reader.is_empty());
     let report = inspect_rbsp(Sei::<()>::SCHEMA.root, ebsp, |c| {
-        placement.read_rbsp(c, ebsp, Some(layer))
+        placement.read_rbsp(c, ebsp, Some(layer), None)
     });
     assert_eq!(
         decoded.as_ref().map_err(ToString::to_string),

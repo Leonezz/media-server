@@ -218,6 +218,7 @@ struct Selection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OlsSelection {
     bp: Option<Arc<VvcBufferingPeriod>>,
+    pt: Option<super::VvcPictureTimingPayload>,
     duis: Range<u32>,
     children: Range<u32>,
     timing: nesting::Timing,
@@ -257,6 +258,7 @@ impl Selections {
             });
             self.ols.push(OlsSelection {
                 bp,
+                pt: sn.nested.first_pt,
                 duis,
                 children,
                 timing: sn.nested.timing,
@@ -298,6 +300,9 @@ pub struct VvcSeiTimingGroup<'a> {
     /// First readable BP in this group, including omitted details.
     /// Compare all payloads for agreement before using these fields.
     pub buffering_period: Option<&'a VvcBufferingPeriod>,
+    /// First PT payload, including details past the retention budget.
+    /// Check D.2.2 byte agreement before interpreting it for the group.
+    pub picture_timing: Option<super::VvcPictureTimingPayload>,
     /// None for direct timing associated with the CVS by D.2.2.
     pub ols_indices: Option<&'a [u16]>,
     /// Empty indicates all subpictures of the targeted OLSs.
@@ -337,6 +342,7 @@ impl VvcSeiMessages {
     pub fn timing_groups(&self) -> impl Iterator<Item = VvcSeiTimingGroup<'_>> {
         let direct = self.timing.any().then_some(VvcSeiTimingGroup {
             buffering_period: self.buffering_period(),
+            picture_timing: self.first_pt,
             timing: self.timing,
             ols_indices: None,
             subpicture_ids: &[],
@@ -350,6 +356,7 @@ impl VvcSeiMessages {
             };
             Some(VvcSeiTimingGroup {
                 buffering_period: sn.nested.buffering_period(),
+                picture_timing: sn.nested.first_pt,
                 timing: sn.nested.timing,
                 ols_indices: Some(sn.ols_indices()?),
                 subpicture_ids: sn.subpicture_ids().unwrap_or_default(),
@@ -383,6 +390,7 @@ impl VvcSeiMessages {
                 let ids = &all[s.ids.start as usize..s.ids.end as usize];
                 VvcSeiTimingGroup {
                     buffering_period: s.bp.as_deref(),
+                    picture_timing: s.pt,
                     timing: s.timing,
                     ols_indices: Some(ids),
                     subpicture_ids: &all[s.subpictures.start as usize..s.subpictures.end as usize],

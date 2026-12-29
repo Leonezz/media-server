@@ -188,7 +188,7 @@ impl VvcSeiMessages {
                     if !omitted || header.kind != SCALABLE_NESTING {
                         return Ok(SeiRemainder::Opaque);
                     }
-                    let sn = VvcScalableNesting::decode(c, placement, Some(nal_layer_id))?;
+                    let sn = VvcScalableNesting::decode(c, placement, Some(nal_layer_id), None)?;
                     visit(&sn)?;
                     Ok(SeiRemainder::Extension)
                 })

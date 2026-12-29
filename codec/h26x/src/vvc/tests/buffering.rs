@@ -6,7 +6,7 @@ use wire_codec::{BitWrite, MsbBitWriter};
 // VTM 24.0, two CTUs and two DUs, 400000 bits/s, 400000-bit CPB.
 // The encoder leaves both alternative pairs zero. For the positive vector
 // set both to the default pair (45000, 45000), independently traced by VTM.
-const DU_BP: &[u8] = &[
+pub(super) const DU_BP: &[u8] = &[
     0xde, 0x84, 0x4c, 0xf0, 0, 0x0d, 0x7e, 0x45, 0x7e, 0x45, 0x7e, 0x45, 0x7e, 0x45, 0x7e, 0x45,
     0x7e, 0x45, 0x7e, 0x45, 0x7e, 0x42,
 ];
@@ -19,7 +19,7 @@ fn message(body: &[u8]) -> Vec<u8> {
     raw
 }
 
-fn positive(body: &[u8]) -> (Box<VvcBufferingPeriod>, SyntaxTree) {
+pub(super) fn positive(body: &[u8]) -> (Box<VvcBufferingPeriod>, SyntaxTree) {
     let mut rbsp = message(body);
     rbsp.push(0x80);
     let (sei, tree) = valid(Prefix, &rbsp_vec_to_ebsp_bytes(rbsp));

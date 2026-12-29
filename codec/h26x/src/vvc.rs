@@ -19,6 +19,11 @@ pub use manifest::{
     VvcSeiPrefixIndication,
 };
 mod nesting;
+mod picture_timing;
+pub use picture_timing::{
+    VvcPictureTiming, VvcPictureTimingLayout, VvcPictureTimingPayload, VvcPtAlternative,
+    VvcPtAlternativeCpb, VvcPtDecodingUnit, VvcPtDuCpb, VvcPtSublayer,
+};
 mod repetition;
 pub use nesting::{Timing as VvcSeiTiming, VvcScalableNesting};
 pub use repetition::VvcSeiTimingGroup;
@@ -64,19 +69,22 @@ pub struct VvcSeiMessages {
     omitted_declarations: Vec<(SeiPayload, u32, VvcSeiDeclaration)>,
     duis: dui::Index,
     first_bp: Option<repetition::Period>,
+    first_pt: Option<VvcPictureTimingPayload>,
     targeted_ids: usize,
     omitted_targets: Option<Box<repetition::Selections>>,
     fillers: [Option<(SeiPayload, u32)>; 2],
 }
 
-struct ReadState {
+struct ReadState<'a> {
+    timing: Option<picture_timing::Lookup<'a>>,
     budget: usize,
     prefixes: manifest::Composition,
 }
 
-impl ReadState {
-    fn new() -> Self {
+impl<'a> ReadState<'a> {
+    fn new(timing: Option<picture_timing::Lookup<'a>>) -> Self {
         Self {
+            timing,
             budget: MAX_SEI_DETAIL_HEAP_BYTES,
             prefixes: Default::default(),
         }
@@ -169,7 +177,7 @@ impl VvcSeiMessages {
         placement: VvcSei,
         nal_layer_id: Option<u8>,
         header: SeiPayload,
-        state: &mut ReadState,
+        state: &mut ReadState<'_>,
     ) -> WireCodecResult<()> {
         use nesting::{Contents, Timing};
         let timing = Timing::for_kind(header.kind);
@@ -179,10 +187,17 @@ impl VvcSeiMessages {
         self.direct_vcl |= nesting::vcl_associated(header.kind);
         let syntax = placement.syntax(header.kind);
         let start = c.logical_bits_read();
+        if matches!(syntax, VvcPayloadSyntax::PictureTiming) && self.first_pt.is_none() {
+            self.first_pt = Some(VvcPictureTimingPayload {
+                rbsp_offset: start / 8,
+                ebsp_offset: c.current_pos().byte,
+                size: header.size,
+            });
+        }
         let mut interpreted_bits = 0;
         let mut data = SeiData::Opaque;
         let result = payload(c, header, false, |b, h| {
-            let parsed = syntax.decode(b, h, nal_layer_id);
+            let parsed = syntax.decode(b, h, nal_layer_id, state.timing);
             interpreted_bits = b.logical_bits_read() - start;
             let (value, remainder) = parsed?;
             data = value;
@@ -271,6 +286,7 @@ impl VvcSeiMessages {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcSeiPayload {
     BufferingPeriod(Box<VvcBufferingPeriod>),
+    PictureTiming(Box<VvcPictureTiming>),
     SubpictureLevelInfo(VvcSubpictureLevelInfo),
     Manifest(VvcSeiManifest),
     PrefixIndication(VvcSeiPrefixIndication),
@@ -319,6 +335,7 @@ fn buffer_bytes<T>(values: &Vec<T>) -> usize {
 fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
     match data {
         SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => bp.heap_bytes(),
+        SeiData::Codec(VvcSeiPayload::PictureTiming(pt)) => pt.heap_bytes(),
         SeiData::Codec(VvcSeiPayload::SubpictureLevelInfo(sli)) => sli.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
@@ -381,7 +398,7 @@ impl VvcSei {
         c: &mut C,
         field: FieldSpec,
     ) -> Result<VvcSeiMessages, SeiError> {
-        self.read_with_layer(c, field, None)
+        self.read_with_layer(c, field, None, None)
     }
 
     /// Read an SEI NAL with its header's nuh_layer_id, validating explicit
@@ -393,7 +410,29 @@ impl VvcSei {
         nal_layer_id: u8,
     ) -> Result<VvcSeiMessages, SeiError> {
         nesting::check_layer(nal_layer_id)?;
-        self.read_with_layer(c, field, Some(nal_layer_id))
+        self.read_with_layer(c, field, Some(nal_layer_id), None)
+    }
+
+    /// Resolve each direct or nested PT by the logical start of its payload
+    /// in this NAL's RBSP. Leave it opaque if the BP is unknown or ambiguous.
+    pub fn read_in_layer_with_timing<C: ByteCursor>(
+        self,
+        c: &mut C,
+        field: FieldSpec,
+        nal_layer_id: u8,
+        temporal_id: u8,
+        resolve: impl Fn(u32) -> Option<VvcPictureTimingLayout>,
+    ) -> Result<VvcSeiMessages, SeiError> {
+        nesting::check_layer(nal_layer_id)?;
+        self.read_with_layer(
+            c,
+            field,
+            Some(nal_layer_id),
+            Some(picture_timing::Lookup {
+                temporal_id,
+                resolve: &resolve,
+            }),
+        )
     }
 
     fn read_with_layer<C: ByteCursor>(
@@ -401,11 +440,12 @@ impl VvcSei {
         c: &mut C,
         field: FieldSpec,
         nal_layer_id: Option<u8>,
+        timing: Option<picture_timing::Lookup<'_>>,
     ) -> Result<VvcSeiMessages, SeiError> {
         check_ebsp_len(c.remaining()).map_err(SeiError::Limit)?;
         let start = c.current_byte_offset() as u32;
         let ebsp = c.remaining_bytes(field);
-        let parse = |b: &mut SeiReader<'_>| self.read_rbsp(b, &ebsp, nal_layer_id);
+        let parse = |b: &mut SeiReader<'_>| self.read_rbsp(b, &ebsp, nal_layer_id, timing);
         if C::TRACING {
             let report = inspect_rbsp(Sei::<()>::SCHEMA.root, &ebsp, parse);
             c.mount_subtree_here(start, report.tree);
@@ -420,9 +460,10 @@ impl VvcSei {
         b: &mut SeiReader<'_>,
         ebsp: &[u8],
         nal_layer_id: Option<u8>,
+        timing: Option<picture_timing::Lookup<'_>>,
     ) -> Result<VvcSeiMessages, SeiError> {
         let mut messages = VvcSeiMessages::default();
-        let mut state = ReadState::new();
+        let mut state = ReadState::new(timing);
         read_sei(b, ebsp, &[], SeiMode::Vvc(self), |c, header| {
             messages.read_message(c, self, nal_layer_id, header, &mut state)
         })?;
@@ -444,7 +485,7 @@ impl VvcSei {
         }
         VvcPayloadSyntax::Other(match (self, kind) {
             (Prefix, nesting::BUFFERING_PERIOD) => return VvcPayloadSyntax::BufferingPeriod,
-            (Prefix, 1) => "pic_timing",
+            (Prefix, nesting::PICTURE_TIMING) => return VvcPayloadSyntax::PictureTiming,
             (_, 3) => return VvcPayloadSyntax::Filler,
             (_, 4) => return VvcPayloadSyntax::Registered,
             (_, 5) => return VvcPayloadSyntax::Unregistered,
@@ -502,6 +543,7 @@ enum VvcPayloadSyntax {
     MasteringDisplay,
     ContentLight,
     BufferingPeriod,
+    PictureTiming,
     DecodingUnitInfo,
     DecodedPictureHash,
     ScalableNesting(VvcSei),
@@ -521,6 +563,7 @@ impl VvcPayloadSyntax {
             Self::MasteringDisplay => "mastering_display_colour_volume",
             Self::ContentLight => "content_light_level_info",
             Self::BufferingPeriod => VvcBufferingPeriod::SCHEMA.name(),
+            Self::PictureTiming => VvcPictureTiming::SCHEMA.name(),
             Self::DecodingUnitInfo => VvcDecodingUnitInfo::SCHEMA.name(),
             Self::DecodedPictureHash => VvcDecodedPictureHash::SCHEMA.name(),
             Self::ScalableNesting(_) => VvcScalableNesting::SCHEMA.name(),
@@ -533,6 +576,7 @@ impl VvcPayloadSyntax {
         c: &mut SeiReader<'_>,
         header: SeiPayload,
         nal_layer_id: Option<u8>,
+        timing: Option<picture_timing::Lookup<'_>>,
     ) -> WireCodecResult<(SeiData<VvcSeiPayload>, SeiRemainder)> {
         use SeiRemainder::{Extension, Opaque};
         Ok(match self {
@@ -591,6 +635,19 @@ impl VvcPayloadSyntax {
                     Extension,
                 )
             }
+            Self::PictureTiming => {
+                if let Some(timing) = timing
+                    && let Some(layout) = (timing.resolve)(c.logical_bits_read() / 8)
+                {
+                    let value = VvcPictureTiming::read(c, layout, timing.temporal_id)?;
+                    (
+                        SeiData::Codec(VvcSeiPayload::PictureTiming(Box::new(value))),
+                        Extension,
+                    )
+                } else {
+                    (SeiData::Opaque, Opaque)
+                }
+            }
             Self::DecodingUnitInfo => {
                 let info = c.scope(
                     VvcDecodingUnitInfo::SCHEMA.root,
@@ -616,7 +673,7 @@ impl VvcPayloadSyntax {
             }
             Self::ScalableNesting(placement) => {
                 let nesting = c.scope(VvcScalableNesting::SCHEMA.root, |c| {
-                    VvcScalableNesting::decode(c, placement, nal_layer_id)
+                    VvcScalableNesting::decode(c, placement, nal_layer_id, timing)
                 })?;
                 (
                     SeiData::Codec(VvcSeiPayload::ScalableNesting(Box::new(nesting))),

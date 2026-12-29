@@ -14,7 +14,7 @@ use crate::{Sei, SeiPayload, SeiReader, extended_value};
 pub(super) const SCALABLE_NESTING: u32 = 133;
 pub(super) const DECODED_PICTURE_HASH: u32 = 132;
 pub(super) const BUFFERING_PERIOD: u32 = 0;
-const PICTURE_TIMING: u32 = 1;
+pub(super) const PICTURE_TIMING: u32 = 1;
 pub(super) const DECODING_UNIT_INFO: u32 = 130;
 pub(super) const SUBPICTURE_LEVEL_INFO: u32 = 203;
 pub(super) const MAX_LAYER_ID: u8 = 55; // §7.4.2.2
@@ -327,11 +327,12 @@ impl VvcScalableNesting {
         c: &mut SeiReader<'_>,
         placement: VvcSei,
         nal_layer_id: Option<u8>,
+        timing: Option<super::picture_timing::Lookup<'_>>,
     ) -> WireCodecResult<Self> {
         let (targets, subpictures, count) = Self::header(c, nal_layer_id)?;
         let start = c.logical_bits_read() / 8;
         let mut nested = VvcSeiMessages::default();
-        let mut state = ReadState::new();
+        let mut state = ReadState::new(timing);
         let rules = NestingRules {
             placement,
             ols: matches!(targets, Targets::Olss(_)),

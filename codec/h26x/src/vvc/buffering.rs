@@ -5,8 +5,8 @@
 use super::buffer_bytes;
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
-const MAX_DELTAS: u64 = 16;
-const MAX_SCHEDULES: u64 = 32;
+pub(super) const MAX_DELTAS: u64 = 16;
+pub(super) const MAX_SCHEDULES: u64 = 32;
 
 /// Present only when the BP carries decoding-unit HRD parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
