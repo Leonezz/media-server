@@ -214,6 +214,9 @@ struct Unit {
     // Summarize frame-bearing layers so orphan padding is diagnosed at
     // the padding OBU itself, even when it precedes the sequence header.
     frame_layers: u32,
+    // A validated extraction can leave just the base declarations of
+    // an otherwise empty X, even before another X in the same TU.
+    extracted: bool,
     waiting_xlayers: u32,
     waiting_frame: Option<Av2ObuHeader>,
     // §7.3.9.1. Keys not available at the instant of the reference,
@@ -239,7 +242,7 @@ impl Unit {
         if self.prefix.layer.is_some() {
             return Err(Problem::ObuOrder);
         }
-        if self.waiting_frame.is_some() {
+        if self.waiting_frame.is_some() || self.extracted && self.first_kind.is_none() {
             return Ok(());
         }
         if self.first_kind.is_none()
@@ -625,7 +628,11 @@ impl Unit {
             return Ok(());
         }
         if !global {
-            if kind == Kind::Padding && !waiting && self.frame_layers & (1 << x) == 0 {
+            if kind == Kind::Padding
+                && !waiting
+                && !self.extracted
+                && self.frame_layers & (1 << x) == 0
+            {
                 return Err(err(Problem::LayerDependency));
             }
             self.enter(x).map_err(err)?;
@@ -785,6 +792,7 @@ fn classify(
         }
     }
     let mut non_closed = 0u32;
+    let mut present = 0u32;
     let mut complete = signalled;
     for group in frames.chunk_by_mut(|a, b| a.header.xlayer_id() == b.header.xlayer_id()) {
         let first = &group[0];
@@ -794,6 +802,7 @@ fn classify(
         }
         let x = first.header.xlayer_id();
         let bit = 1 << x;
+        present |= bit;
         let layer = parameters.layer(x);
         if signalled
             && group.iter().any(|frame| {
@@ -842,7 +851,11 @@ fn classify(
         }
         complete &= ready && restart;
     }
-    if complete && parameters.routing.all_active_streams_restart(non_closed) {
+    if complete
+        && parameters
+            .routing
+            .all_active_streams_restart(non_closed, present)
+    {
         let access = if non_closed == 0 {
             Av2RandomAccess::Closed
         } else {
@@ -878,19 +891,10 @@ pub(super) fn assemble(
     // §7.4.1 includes RAS preceded by a non-output frame. Resolve HLS
     // before accepting this TU's parameters, independently per extended
     // layer because access points need not be aligned (§7.4.6).
-    // Even an otherwise empty extracted TU can carry leading-only
-    // declarations. Use its original leading namespace, but never let
-    // an excluded access frame reset the selected reference state.
-    let boundaries = extraction
-        .filter(|view| {
-            !obus.iter().any(|r| r.obu.starts_frame())
-                && view
-                    .original
-                    .frames()
-                    .iter()
-                    .any(|f| leading(f.header.obu_type))
-        })
-        .map_or(obus.as_slice(), |view| view.original.obus());
+    // An MSDO can be reassigned at an access point in an omitted X
+    // (§7.3.2). The original TU controls routing and leading-only
+    // namespaces. Only retained frames can start local reconstruction.
+    let boundaries = extraction.map_or(obus.as_slice(), |view| view.original.obus());
     let renamed = parameters.routing.prepare_temporal_unit(boundaries)?;
     let ends_previous_multistream = parameters.routing.ends_multistream();
     if ends_previous_multistream {
@@ -900,12 +904,13 @@ pub(super) fn assemble(
     }
     let active = random_entry.then(|| parameters.started_layers());
     let mut unit = Unit {
+        extracted: extraction.is_some(),
         waiting_xlayers: parameters.routing.enter_temporal_unit(active),
         ..Unit::default()
     };
     let mut started = [false; GLOBAL_XLAYER_ID as usize];
     let mut has_leading = false;
-    for record in boundaries.iter().filter(|r| r.obu.starts_frame()) {
+    for record in obus.iter().filter(|r| r.obu.starts_frame()) {
         let h = record.obu.header();
         let x = h.xlayer_id();
         if unit.waiting_xlayers & (1 << x) != 0 {
@@ -921,6 +926,25 @@ pub(super) fn assemble(
             parameters.random_access(x, h.obu_type)?;
         }
     }
+    // Even an empty projection can retain global or base declarations.
+    // Preserve their original availability and leading-only lifetime.
+    // Omitted accesses do not reset selected references or mark an
+    // absent layer as present for metadata or output.
+    if let Some(view) = extraction {
+        for group in view.original.extended_layers() {
+            let h = group[0].header;
+            let x = h.xlayer_id();
+            has_leading |= leading(h.obu_type);
+            if unit.frame_layers & (1 << x) == 0 {
+                parameters.layer(x).begin_temporal_unit(leading(h.obu_type));
+            }
+            if !started[usize::from(x)]
+                && group.iter().any(|f| random_access_kind(f.header.obu_type))
+            {
+                parameters.operating_points.random_access(x);
+            }
+        }
+    }
     parameters.operating_points.begin_temporal_unit(has_leading);
     let explicit = obus
         .first()
@@ -933,10 +957,8 @@ pub(super) fn assemble(
     }
     // A full input TU always requires an output. Annex F.3.2 can remove
     // every frame, leaving only the original delimiter and retained HLS.
-    if extraction.is_none() || !unit.frames.is_empty() || unit.prefix.layer.is_some() {
-        unit.close_layer()
-            .map_err(|problem| problem.at(obus.last().expect("delimiter or prefix").offset))?;
-    }
+    unit.close_layer()
+        .map_err(|problem| problem.at(obus.last().expect("delimiter or prefix").offset))?;
     unit.finish_frame(&obus, parameters)?;
     // Each extended layer has a single active sequence. Validate its
     // dependencies only once, after the complete key-layer set is known.

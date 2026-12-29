@@ -293,15 +293,12 @@ impl Av2OpsMlayerInfo {
         self.tlayer_map(m).is_some_and(|mask| mask & (1 << t) != 0)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.ops_tlayer_map.iter().all(|&row| row == 0)
-    }
-
-    pub(crate) fn is_subset_of(&self, other: &Self) -> bool {
+    /// One bit per (M,T) pair, in the same order as the TU scope.
+    pub(crate) fn mask(&self) -> u32 {
         self.ops_tlayer_map
             .iter()
-            .zip(other.ops_tlayer_map)
-            .all(|(&row, previous)| row & !previous == 0)
+            .rev()
+            .fold(0, |mask, &row| (mask << MAX_NUM_TLAYERS) | u32::from(row))
     }
 
     /// A selected layer may explicitly retain zero temporal layers.

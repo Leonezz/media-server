@@ -133,23 +133,54 @@ struct ActiveSet {
     external_syntax: Option<Arc<Av2OperatingPointSet>>,
 }
 
+/// Selection bound at OPS activation (§6.10.2). Physical X identifiers
+/// are resolved before using the MSDO to find each logical decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Av2OperatingPointLayerMap {
+    /// Bit X selects physical X. A local point has exactly one bit set.
+    pub xlayer_map: u32,
+    maps: Arc<[Av2ResolvedLayerMap]>,
+}
+
+impl Av2OperatingPointLayerMap {
+    /// One explicit or inherited map per selected X, in increasing X
+    /// order. No maps means all M/T pairs in each selected X.
+    pub fn layers(&self) -> &[Av2ResolvedLayerMap] {
+        &self.maps
+    }
+
+    /// The signalled map for this X, if present. A present map can
+    /// select no M/T pairs, distinct from an absent map.
+    pub fn layer(&self, x: u8) -> Option<&Av2ResolvedLayerMap> {
+        let index = self.maps.binary_search_by_key(&x, |m| m.xlayer_id).ok()?;
+        self.maps.get(index)
+    }
+
+    pub(crate) fn includes(&self, h: Av2ObuHeader) -> bool {
+        let x = h.xlayer_id();
+        self.xlayer_map & (1 << x) != 0
+            && self
+                .layer(x)
+                .is_none_or(|m| m.info.includes(h.mlayer_id(), h.tlayer_id()))
+    }
+
+    pub(crate) fn mask(&self, x: u8) -> u32 {
+        if self.xlayer_map & (1 << x) == 0 {
+            0
+        } else {
+            self.layer(x).map_or(u32::MAX, |m| m.info.mask())
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ActivePoint {
-    // Global points can select X layers without any map, PTL or colour.
-    xlayer_map: u32,
-    maps: Box<[Av2ResolvedLayerMap]>,
+    layers: Av2OperatingPointLayerMap,
     // Only the selection map is inherited. A global point can signal
     // requirements even when ops_mlayer_info_idc is zero.
     profiles: Box<[(u8, Av2OpsProfileTierLevel)]>,
     configuration: Option<Av2LcrConfiguration>,
     color: Option<Av2OperatingPointColor>,
-}
-
-impl ActivePoint {
-    fn layer(&self, x: u8) -> Option<&Av2ResolvedLayerMap> {
-        let index = self.maps.binary_search_by_key(&x, |m| m.xlayer_id).ok()?;
-        self.maps.get(index)
-    }
 }
 
 /// Active operating points intersected with the frame units of one TU.
@@ -213,19 +244,11 @@ impl<'a> Av2OperatingPointScope<'a> {
         };
         let mut mask = 0;
         for (i, point) in set.points.iter().enumerate() {
-            let selected = if point.maps.is_empty() {
-                // A global point without embedded maps keeps every M/T of
-                // its selected X layers. An explicit empty map keeps none.
-                self.frames
-                    .iter()
-                    .enumerate()
-                    .any(|(x, &pairs)| pairs != 0 && point.xlayer_map & (1 << x) != 0)
-            } else {
-                point.maps.iter().any(|map| {
-                    self.pairs(map.xlayer_id)
-                        .any(|(m, t)| map.info.includes(m, t))
-                })
-            };
+            let selected = self
+                .frames
+                .iter()
+                .enumerate()
+                .any(|(x, &pairs)| pairs != 0 && point.layers.mask(x as u8) & pairs != 0);
             if selected {
                 mask |= 1 << i;
             }
@@ -258,7 +281,7 @@ fn inherit(
     };
     let inherited = points
         .get(usize::from(index))
-        .and_then(|point| point.layer(x))
+        .and_then(|point| point.layers.layer(x))
         .ok_or_else(|| Av2CodecError::invalid("ops_embedded_op_index", index))?;
     Ok(Av2ResolvedLayerMap {
         inherited_from: Some(Av2OperatingPointSource {
@@ -342,9 +365,11 @@ impl ActiveSet {
                 },
             });
             points.push(ActivePoint {
-                xlayer_map,
+                layers: Av2OperatingPointLayerMap {
+                    xlayer_map,
+                    maps: maps.into(),
+                },
                 color,
-                maps: maps.into_boxed_slice(),
                 profiles: profiles.into_boxed_slice(),
                 configuration,
             });
@@ -359,7 +384,11 @@ impl ActiveSet {
                 .filter(|old| {
                     old.points.iter().zip(&points).all(|(a, b)| {
                         let identity = |m: &Av2ResolvedLayerMap| (m.xlayer_id, m.info);
-                        a.maps.iter().map(identity).eq(b.maps.iter().map(identity))
+                        a.layers
+                            .maps
+                            .iter()
+                            .map(identity)
+                            .eq(b.layers.maps.iter().map(identity))
                     })
                 })
                 .and_then(|old| old.external_syntax.clone())
@@ -387,7 +416,8 @@ impl ActiveSet {
                 .points
                 .iter()
                 .map(|point| {
-                    size_of_val(point.maps.as_ref())
+                    ARC_HEADER
+                        + size_of_val(point.layers.maps.as_ref())
                         + size_of_val(point.profiles.as_ref())
                         + point
                             .color
@@ -674,10 +704,36 @@ impl Av2OperatingPointContext {
     /// The unfiltered decoder view need not be a declared operating
     /// point (§6.4.1). Recognize a distinct selection of this frame
     /// before allowing unused reference candidates from that view.
-    pub(crate) fn has_other_map(&self, header: Av2ObuHeader, selected: &Av2OpsMlayerInfo) -> bool {
-        self.maps(header.xlayer_id()).any(|(_, map)| {
-            map.info != *selected && map.info.includes(header.mlayer_id(), header.tlayer_id())
+    pub(crate) fn has_other_map(
+        &self,
+        header: Av2ObuHeader,
+        selected: &Av2OperatingPointLayerMap,
+    ) -> bool {
+        let x = header.xlayer_id();
+        let mask = selected.mask(x);
+        self.points(x).any(|(_, point)| {
+            let other = point.layers.mask(x);
+            other != mask && other & layer_bit(header) != 0
         })
+    }
+
+    /// The declaring point can differ from the source of an inherited
+    /// map. A global point can also be active with no signalled M/T maps.
+    pub(crate) fn selection(
+        &self,
+        x: u8,
+        ops_id: u8,
+        op_index: u8,
+    ) -> Option<(Av2OperatingPointSource, &Av2OperatingPointLayerMap)> {
+        let set = lookup(&self.active, (x, ops_id))?;
+        let point = set.points.get(usize::from(op_index))?;
+        Some((
+            Av2OperatingPointSource {
+                set: set.source,
+                op_index,
+            },
+            &point.layers,
+        ))
     }
 
     /// Resolve the retained map of a specific point, including its original
@@ -689,9 +745,8 @@ impl Av2OperatingPointContext {
         op_index: u8,
         xlayer_id: u8,
     ) -> Option<&Av2ResolvedLayerMap> {
-        lookup(&self.active, (set_xlayer_id, ops_id))?
-            .points
-            .get(usize::from(op_index))?
+        self.selection(set_xlayer_id, ops_id, op_index)?
+            .1
             .layer(xlayer_id)
     }
 
@@ -715,7 +770,7 @@ impl Av2OperatingPointContext {
 
     fn maps(&self, x: u8) -> impl Iterator<Item = (Av2OperatingPointSource, &Av2ResolvedLayerMap)> {
         self.points(x)
-            .filter_map(move |(source, point)| point.layer(x).map(|map| (source, map)))
+            .filter_map(move |(source, point)| point.layers.layer(x).map(|map| (source, map)))
     }
 
     /// Check the selected sub-bitstream against its own declarations
@@ -738,7 +793,7 @@ impl Av2OperatingPointContext {
                 .profiles
                 .binary_search_by_key(&x, |&(id, _)| id)
                 .ok()?;
-            if let Some(map) = point.layer(x)
+            if let Some(map) = point.layers.layer(x)
                 && !map.info.includes(header.mlayer_id(), header.tlayer_id())
             {
                 return None;
@@ -857,7 +912,7 @@ impl Av2OperatingPointContext {
                 std::iter::once(s.source.offset).chain(
                     s.points
                         .iter()
-                        .flat_map(|p| p.maps.iter())
+                        .flat_map(|p| p.layers.maps.iter())
                         .filter_map(|m| {
                             m.inherited_from
                                 .map(|binding| [binding.set.offset, m.origin.set.offset])

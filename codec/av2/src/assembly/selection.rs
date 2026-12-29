@@ -1,23 +1,95 @@
-//! Select one fixed local operating point without changing the original TU.
+//! A fixed local or global operating point, distinct from the original TU.
 //! AV2 §§6.4.1, 6.10, 7.3.6 and Annex F.3.
+
+use std::collections::BTreeMap;
 
 use super::{
     Av2AssemblyError as Problem, Av2AssemblyPosition, Av2CodedFrame, Av2DecodeStep,
-    Av2LocalOperatingPoint, Av2TemporalAssembler, Av2TemporalUnit,
+    Av2GlobalOperatingPoint, Av2LocalOperatingPoint, Av2OperatingPointLayerMap,
+    Av2TemporalAssembler, Av2TemporalUnit,
 };
 use crate::{
     errors::Av2CodecResult,
-    frame::{Av2FrameSources, Av2ReferenceSources, leading},
+    frame::{Av2FrameSources, Av2ReferenceSnapshot, Av2ReferenceSources, leading},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
-    ops::{Av2OperatingPointSource, Av2OpsMlayerInfo, Av2ResolvedLayerMap},
+    ops::Av2OperatingPointSource,
 };
+
+/// An explicit selection in one OPS namespace (§6.10.1). The point
+/// payload itself is available from [crate::ops::Av2OperatingPoint].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Av2OperatingPoint {
+    Local(Av2LocalOperatingPoint),
+    Global(Av2GlobalOperatingPoint),
+}
+
+impl From<Av2LocalOperatingPoint> for Av2OperatingPoint {
+    fn from(choice: Av2LocalOperatingPoint) -> Self {
+        Self::Local(choice)
+    }
+}
+
+impl From<Av2GlobalOperatingPoint> for Av2OperatingPoint {
+    fn from(choice: Av2GlobalOperatingPoint) -> Self {
+        Self::Global(choice)
+    }
+}
+
+impl std::fmt::Display for Av2OperatingPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}",
+            self.xlayer_id(),
+            self.ops_id(),
+            self.op_index()
+        )
+    }
+}
+
+impl Av2OperatingPoint {
+    /// A global selection uses the global namespace, never physical X31.
+    pub fn try_new(x: u8, id: u8, index: u8) -> Av2CodecResult<Self> {
+        if x == GLOBAL_XLAYER_ID {
+            Av2GlobalOperatingPoint::try_new(id, index).map(Self::Global)
+        } else {
+            Av2LocalOperatingPoint::try_new(x, id, index).map(Self::Local)
+        }
+    }
+
+    /// The OPS namespace, not a selected stream identifier.
+    pub const fn xlayer_id(self) -> u8 {
+        match self {
+            Self::Local(p) => p.xlayer_id(),
+            Self::Global(_) => GLOBAL_XLAYER_ID,
+        }
+    }
+
+    pub const fn ops_id(self) -> u8 {
+        match self {
+            Self::Local(p) => p.ops_id(),
+            Self::Global(p) => p.ops_id(),
+        }
+    }
+
+    pub const fn op_index(self) -> u8 {
+        match self {
+            Self::Local(p) => p.op_index(),
+            Self::Global(p) => p.op_index(),
+        }
+    }
+}
 
 /// Physical origins of an extracted TU. Indices are zero-based in the
 /// original TU passed to [Av2OperatingPointAssembler::select].
 #[derive(Debug, Clone)]
 pub struct Av2OperatingPointSelection {
+    /// The selected declaration, independent of any inherited maps.
     pub source: Av2OperatingPointSource,
-    pub layer_map: Av2ResolvedLayerMap,
+    pub layer_map: Av2OperatingPointLayerMap,
+    /// Every original instruction's syntax context before reference
+    /// refresh, including those not retained by the selected point.
+    pub original_snapshots: Vec<Av2ReferenceSnapshot>,
     /// Retained OBUs, including a delimiter or declarations in a TU
     /// without any selected frame. No OBUs migrate between TUs.
     pub obu_indices: Vec<usize>,
@@ -37,31 +109,57 @@ pub(super) struct Extraction<'a> {
 
 type Picture = (Av2AssemblyPosition, usize);
 
-/// A separate assembly history for one fixed local choice. Full assembly
-/// must still process every input OBU, including the layers omitted here.
+/// One history for each logical decoder, even if an MSDO later
+/// reassigns the physical X. Keep producer identities, not the TUs.
+#[derive(Debug, Clone, Default)]
+struct Stream {
+    original: Av2ReferenceSources<Picture>,
+    selected: Av2ReferenceSources<Picture>,
+    mask: Option<u32>,
+    before_leading: Option<u32>,
+}
+
+impl Stream {
+    // §6.10.1 allows changes. Dropped layers cannot be added back
+    // mid-CVS without proof of independent reconstruction. If a stream
+    // is absent, defer this test until its first retained instruction.
+    fn needs_restart(&mut self, mask: u32, leading: bool, present: bool) -> bool {
+        let Some(mut previous) = self.mask.replace(mask) else {
+            return false;
+        };
+        if leading {
+            self.before_leading.get_or_insert(previous);
+        } else if let Some(regular) = self.before_leading.take() {
+            previous = regular;
+        }
+        if !present {
+            self.mask = Some(previous & mask);
+        }
+        present && mask & !previous != 0
+    }
+}
+
+/// A separate assembly history for a fixed choice. Full assembly must
+/// process every input OBU, including the layers omitted here.
 #[derive(Debug, Clone)]
 pub struct Av2OperatingPointAssembler {
-    choice: Av2LocalOperatingPoint,
+    choice: Av2OperatingPoint,
     selected: Av2TemporalAssembler,
-    previous: Option<(Av2AssemblyPosition, Av2OpsMlayerInfo)>,
-    before_leading: Option<Av2OpsMlayerInfo>,
-    original_refs: Av2ReferenceSources<Picture>,
-    selected_refs: Av2ReferenceSources<Picture>,
+    previous: Option<Av2AssemblyPosition>,
+    streams: BTreeMap<u8, Box<Stream>>,
 }
 
 impl Av2OperatingPointAssembler {
-    pub fn new(choice: Av2LocalOperatingPoint) -> Self {
+    pub fn new(choice: impl Into<Av2OperatingPoint>) -> Self {
         Self {
-            choice,
+            choice: choice.into(),
             selected: Av2TemporalAssembler::default(),
             previous: None,
-            before_leading: None,
-            original_refs: Av2ReferenceSources::default(),
-            selected_refs: Av2ReferenceSources::default(),
+            streams: BTreeMap::new(),
         }
     }
 
-    pub const fn choice(&self) -> Av2LocalOperatingPoint {
+    pub const fn choice(&self) -> Av2OperatingPoint {
         self.choice
     }
 
@@ -93,9 +191,7 @@ impl Av2OperatingPointAssembler {
         if result.is_err() {
             self.selected.discard_history();
             self.previous = None;
-            self.before_leading = None;
-            self.original_refs.reset();
-            self.selected_refs.reset();
+            self.streams.clear();
         }
         result
     }
@@ -125,94 +221,150 @@ impl Av2OperatingPointAssembler {
             || self
                 .previous
                 .as_ref()
-                .is_some_and(|(position, _)| !unit.follows(position))
+                .is_some_and(|position| !unit.follows(position))
             || self.previous.is_none() && unit.decode_step() != Av2DecodeStep::Restart
         {
             return Err(Problem::OperatingPointHistory.at(start));
         }
-        if unit.has_multistream_declaration() || unit.waiting_xlayers() != 0 {
+        if unit.waiting_xlayers() != 0 {
             return Err(Problem::OperatingPointLayers.at(start));
         }
-        if let Some(other) = unit.obus().iter().find(|r| {
-            let h = r.obu.header();
-            h.obu_type != Kind::TemporalDelimiter
-                && h.xlayer_id() != x
-                && !(h.xlayer_id() == GLOBAL_XLAYER_ID
-                    && matches!(h.obu_type, Kind::Padding | Kind::Reserved(_)))
-        }) {
-            return Err(Problem::OperatingPointLayers.at(other.offset));
-        }
-        let Some(&layer_map) = full.parameters.operating_points.layer_map(x, id, index, x) else {
+        let msdo = match self.choice {
+            Av2OperatingPoint::Local(_) => {
+                if unit.has_multistream_declaration() {
+                    return Err(Problem::OperatingPointLayers.at(start));
+                }
+                if let Some(other) = unit.obus().iter().find(|r| {
+                    let h = r.obu.header();
+                    h.obu_type != Kind::TemporalDelimiter
+                        && h.xlayer_id() != x
+                        && !(h.xlayer_id() == GLOBAL_XLAYER_ID
+                            && matches!(h.obu_type, Kind::Padding | Kind::Reserved(_)))
+                }) {
+                    return Err(Problem::OperatingPointLayers.at(other.offset));
+                }
+                None
+            }
+            Av2OperatingPoint::Global(_) => {
+                let Some(msdo) = unit.frames()[0]
+                    .layer_selection()
+                    .and_then(|s| s.msdo())
+                    .and_then(|r| r.obu().msdo())
+                else {
+                    return Err(Problem::OperatingPointLayers.at(start));
+                };
+                Some(msdo)
+            }
+        };
+        let Some((source, layer_map)) = full.parameters.operating_points.selection(x, id, index)
+        else {
             let offset = unit
                 .obus()
                 .iter()
                 .rev()
                 .find(|r| {
-                    r.obu
-                        .operating_point_set()
-                        .is_some_and(|s| s.ops_reset_flag || s.ops_id == id)
+                    let ns = r.obu.header().xlayer_id();
+                    r.obu.operating_point_set().is_some_and(|s| {
+                        ns == x && (s.ops_reset_flag || s.ops_id == id)
+                            || ns == GLOBAL_XLAYER_ID && s.ops_reset_flag
+                    })
                 })
                 .map_or(start, |r| r.offset);
             return Err(Problem::MissingOperatingPoint { x, id, index }.at(offset));
         };
-        // §6.10.1 allows declarations to change. A fixed choice cannot
-        // add discarded history mid-CVS. A leading-only replacement has
-        // its own lifetime (§7.3.8.1), matching the OPS context.
-        let map = layer_map.info;
-        if let Some(&(_, mut previous)) = self.previous.as_ref() {
-            if leading(unit.frames()[0].header().obu_type) {
-                self.before_leading.get_or_insert(previous);
-            } else if let Some(regular) = self.before_leading.take() {
-                previous = regular;
-            }
-            if !map.is_subset_of(&previous) && !unit.is_closed_random_access() {
-                return Err(Problem::OperatingPointHistory.at(layer_map.origin.set.offset));
-            }
-        }
         let obu_indices: Vec<_> = unit
             .obus()
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| retain(&layer_map, r.obu.header()).then_some(i))
+            .filter_map(|(i, r)| retain(layer_map, r.obu.header(), msdo.is_some()).then_some(i))
             .collect();
         let frame_indices: Vec<_> = unit
             .frames()
             .iter()
             .enumerate()
-            .filter_map(|(i, frame)| retain(&layer_map, frame.header()).then_some(i))
+            .filter_map(|(i, frame)| retain(layer_map, frame.header(), msdo.is_some()).then_some(i))
             .collect();
+        if unit.ends_previous_multistream() {
+            // No output event could deliver the previous CMVS's pending
+            // pictures and mandatory reset on an empty selection (§7.3.2).
+            if frame_indices.is_empty() && self.selected.last.is_some() {
+                return Err(Problem::OperatingPointHistory.at(start));
+            }
+            self.streams.clear();
+        }
+        let leading = unit.frames().iter().any(|f| leading(f.header().obu_type));
+        let mut restarts = 0u32;
+        let mut check = |stream: u8, physical: u8| {
+            let first = frame_indices
+                .iter()
+                .map(|&i| &unit.frames()[i])
+                .find(|f| f.stream_id() == stream);
+            let state = self.streams.entry(stream).or_default();
+            if state.needs_restart(layer_map.mask(physical), leading, first.is_some())
+                && let Some(frame) = first
+            {
+                // Do not try parsing a dependent header with stale slots.
+                // A reassignment can require a new key even without a new OPS.
+                if frame.header().obu_type != Kind::ClosedLoopKey {
+                    let offset = if !source.set.external
+                        && unit.obus().iter().any(|o| {
+                            o.offset == source.set.offset && o.obu.operating_point_set().is_some()
+                        }) {
+                        source.set.offset
+                    } else {
+                        unit.obus()[frame.obu_range().start].offset
+                    };
+                    return Err(Problem::OperatingPointHistory.at(offset));
+                }
+                restarts |= 1 << stream;
+            }
+            Ok(())
+        };
+        if let Some(msdo) = msdo {
+            for (stream, sub) in msdo.sub_streams.iter().enumerate() {
+                check(stream as u8, sub.sub_xlayer_id)?;
+            }
+        } else {
+            check(x, x)?;
+        }
         let records: Vec<_> = obu_indices
             .iter()
             .map(|&i| unit.obus()[i].clone())
             .collect();
         let bytes = records.iter().map(|r| r.obu.encoded_len()).sum();
         // The complete input has already bounded each OBU and their sum.
-        // Preserve offsets across holes, including the delimiter and any
-        // HLS that belongs to this TU rather than the next selected one.
+        // Preserve offsets across holes. No HLS migrates between TUs.
         let selected = self.selected.assemble(
             records,
             bytes,
             Some(Extraction {
                 original: unit,
-                source: layer_map.origin,
+                source,
             }),
         )?;
-        if !map.is_empty()
+        if (msdo.is_some() || layer_map.mask(x) != 0)
             && self
                 .selected
                 .parameters
                 .operating_points
-                .layer_map(x, id, index, x)
-                != Some(&layer_map)
+                .selection(x, id, index)
+                != Some((source, layer_map))
         {
-            return Err(Problem::OperatingPointHistory.at(layer_map.origin.set.offset));
+            return Err(Problem::OperatingPointHistory.at(source.set.offset));
         }
-        self.check_sources(unit, &selected, &obu_indices, &frame_indices, &map)?;
+        if selected.extended_layers().any(|group| {
+            restarts & (1 << group[0].stream_id()) != 0 && !group[0].starts_reconstruction()
+        }) {
+            return Err(Problem::OperatingPointHistory.at(source.set.offset));
+        }
+        let original_snapshots =
+            self.check_sources(unit, &selected, &obu_indices, &frame_indices, layer_map)?;
         let selected = self.selected.commit(Ok(selected))?;
-        self.previous = Some((unit.position(), map));
+        self.previous = Some(unit.position());
         Ok(Av2OperatingPointSelection {
-            source: layer_map.origin,
-            layer_map,
+            source,
+            layer_map: layer_map.clone(),
+            original_snapshots,
             obu_indices,
             frame_indices,
             unit: (!selected.frames().is_empty()).then_some(selected),
@@ -229,22 +381,41 @@ impl Av2OperatingPointAssembler {
         selected: &Av2TemporalUnit,
         obus: &[usize],
         frames: &[usize],
-        map: &Av2OpsMlayerInfo,
-    ) -> Av2CodecResult<()> {
+        map: &Av2OperatingPointLayerMap,
+    ) -> Av2CodecResult<Vec<Av2ReferenceSnapshot>> {
         if selected.frames().len() != frames.len()
-            || self.previous.is_none() && selected.decode_step() != Av2DecodeStep::Restart
+            || self.selected.last.is_none()
+                && !frames.is_empty()
+                && selected.decode_step() != Av2DecodeStep::Restart
         {
             return Err(Problem::OperatingPointHistory.at(original.obus()[0].offset));
         }
+        let mut snapshots = Vec::with_capacity(original.frames().len());
         let mut at = 0;
+        let mut previous = None;
+        let mut previous_selected = None;
         for (i, frame) in original.frames().iter().enumerate() {
+            let stream = frame.stream_id();
+            let Some(state) = self.streams.get_mut(&stream) else {
+                return Err(Problem::OperatingPointLayers
+                    .at(original.obus()[frame.obu_range().start].offset));
+            };
             let key = (original.position(), i);
-            let refs = self.original_refs.observe(frame, i == 0, key.clone());
+            snapshots.push(state.original.snapshot_for(frame));
+            let refs = state.original.observe(
+                frame,
+                previous.replace(stream) != Some(stream),
+                key.clone(),
+            );
             if frames.get(at) != Some(&i) {
                 continue;
             }
             let retained = &selected.frames()[at];
-            let other = self.selected_refs.observe(retained, at == 0, key);
+            let other = state.selected.observe(
+                retained,
+                previous_selected.replace(stream) != Some(stream),
+                key,
+            );
             let resolved = match &other {
                 None => retained.is_discarded(),
                 Some(Av2FrameSources::ShowExisting(_)) => true,
@@ -253,6 +424,7 @@ impl Av2OperatingPointAssembler {
             let same_refs = refs == other
                 && frame.info().reference_slots() == retained.info().reference_slots();
             if obus[retained.obu_range().start] != frame.obu_range().start
+                || stream != retained.stream_id()
                 || !resolved
                 || !same_picture(frame, retained)
                 || !same_refs
@@ -268,7 +440,7 @@ impl Av2OperatingPointAssembler {
             }
             at += 1;
         }
-        Ok(())
+        Ok(snapshots)
     }
 }
 
@@ -348,18 +520,24 @@ fn extra_candidates(
             })
 }
 
-fn retain(map: &Av2ResolvedLayerMap, h: Av2ObuHeader) -> bool {
-    h.obu_type == Kind::TemporalDelimiter
-        || h.xlayer_id() == map.xlayer_id
-            && (map.info.includes(h.mlayer_id(), h.tlayer_id())
-                || !map.info.is_empty()
-                    && h.mlayer_id() == 0
-                    && h.tlayer_id() == 0
-                    && matches!(
-                        h.obu_type,
-                        Kind::SequenceHeader
-                            | Kind::LayerConfigurationRecord
-                            | Kind::AtlasSegment
-                            | Kind::OperatingPointSet
-                    ))
+// F.3.1 Step 2 reserves [GLOBAL][0][0] for multistream structure.
+// F.3.2 preserves these four base declarations in a selected X.
+fn retain(map: &Av2OperatingPointLayerMap, h: Av2ObuHeader, global: bool) -> bool {
+    if h.obu_type == Kind::TemporalDelimiter {
+        return true;
+    }
+    let base = h.mlayer_id() == 0 && h.tlayer_id() == 0;
+    if h.xlayer_id() == GLOBAL_XLAYER_ID {
+        return global && base;
+    }
+    map.includes(h)
+        || base
+            && map.mask(h.xlayer_id()) != 0
+            && matches!(
+                h.obu_type,
+                Kind::SequenceHeader
+                    | Kind::LayerConfigurationRecord
+                    | Kind::AtlasSegment
+                    | Kind::OperatingPointSet
+            )
 }

@@ -513,16 +513,16 @@ impl Av2LayerContext {
 
     /// §7.4.6. A stream absent from this TU keeps its references. A
     /// declared stream which has not started yet has no history to lose.
-    pub(crate) fn all_active_streams_restart(&self, non_closed: u32) -> bool {
-        let restart = self.unit.closed | non_closed;
-        self.unit.present == restart
+    pub(crate) fn all_active_streams_restart(&self, non_closed: u32, present: u32) -> bool {
+        let restart = (self.unit.closed & present) | non_closed;
+        present == restart
             && self
                 .unit
                 .embedded
                 .iter()
                 .enumerate()
                 .all(|(x, &count)| count == 0 || restart & (1 << x) != 0)
-            && (self.unit.present.count_ones() == 1
+            && (present.count_ones() == 1
                 || self.live.msdo().is_some()
                 || self.unit.first.as_ref().is_some_and(|f| f.global.is_some()))
     }
@@ -930,6 +930,10 @@ impl Av2LayerContext {
                 }
             }
             self.multistream = config;
+        }
+        // The MSDO may have remapped an absent stream even when no
+        // selected frame was reconstructed in this TU.
+        if self.unit.first.is_some() || self.multistream.is_some() {
             self.embedded = self.unit.embedded;
         }
         if let Some(pending) = self.unit.pending_external.take() {

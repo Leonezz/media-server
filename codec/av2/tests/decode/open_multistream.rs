@@ -48,6 +48,16 @@ fn verify_units(
     new_sequence_at: Option<usize>,
     expected: [Oracle; 2],
 ) {
+    verify_output(units, discard_leading, new_sequence_at, &[], expected);
+}
+
+fn verify_output(
+    units: &[Av2TemporalUnit],
+    discard_leading: bool,
+    new_sequence_at: Option<usize>,
+    extra_restarts: &[usize],
+    expected: [Oracle; 2],
+) {
     let mut history = None;
     let mut order = Av2OutputOrder::default();
     let mut sources: [Av2ReferenceSources<_>; 2] = Default::default();
@@ -77,7 +87,7 @@ fn verify_units(
         let skip = frames.iter().all(|f| f.is_discarded());
         let step = if skip {
             Step::DiscardLeading
-        } else if index == 0 || boundary {
+        } else if index == 0 || boundary || extra_restarts.contains(&index) {
             Step::Restart
         } else {
             Step::Continue
@@ -427,6 +437,262 @@ fn a_swapped_external_sequence_must_match_the_active_stream() {
             (
                 &[0, 2, 1, 3],
                 "24479ffe91063a0701733a2f5feef484001c77d6b4df81604f06f7456bff1d55",
+            ),
+        ],
+    );
+}
+
+// Set the aggregate MSDO profile to Configurable (Table A.1) at both
+// access points. AVM checks the interoperability point after filtering
+// and sees just one X when only one stream is selected.
+fn global_stream(data: &[u8], next_msdo: usize, mask: u8) -> Vec<u8> {
+    let mut input = data.to_vec();
+    for offset in [2, next_msdo] {
+        assert_eq!(input[offset..offset + 3], [8, 0x50, 4]);
+        input[offset + 2] = 31;
+    }
+    input.splice(
+        11..11,
+        [
+            12,
+            0xc8,
+            31,
+            9,
+            0,
+            0,
+            5,
+            0,
+            0,
+            0,
+            mask >> 1,
+            mask << 7,
+            0x40,
+        ],
+    );
+    input
+}
+
+fn global_units(
+    data: &[u8],
+    mask: u8,
+) -> Result<Vec<Av2TemporalUnit>, codec_av2::errors::Av2CodecError> {
+    use codec_av2::{
+        assembly::{Av2GlobalOperatingPoint, Av2OperatingPointAssembler},
+        frame::{Av2FrameContext, Av2FrameInfo},
+    };
+    use wire_codec::WireInspectWith;
+    let mut full = Av2TemporalAssembler::default();
+    let choice = Av2GlobalOperatingPoint::try_new(1, 0).unwrap();
+    let mut selector = Av2OperatingPointAssembler::new(choice);
+    let mut selected = Vec::new();
+    let mut project = |full: &Av2TemporalAssembler,
+                       unit: Av2TemporalUnit|
+     -> Result<(), codec_av2::errors::Av2CodecError> {
+        let p = selector.select(full, &unit)?;
+        assert_eq!(p.source.set.offset, 11);
+        assert_eq!(p.layer_map.xlayer_map, u32::from(mask));
+        let retained: Vec<_> = unit
+            .frames()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let h = f.header();
+                (mask & (1 << h.xlayer_id()) != 0
+                    && p.layer_map.layer(h.xlayer_id()).is_none_or(|m| {
+                        m.info
+                            .tlayer_map(h.mlayer_id())
+                            .is_some_and(|t| t & (1 << h.tlayer_id()) != 0)
+                    }))
+                .then_some(i)
+            })
+            .collect();
+        assert_eq!(p.frame_indices, retained);
+        assert_eq!(p.original_snapshots.len(), unit.frames().len());
+        for (i, (frame, snap)) in unit.frames().iter().zip(&p.original_snapshots).enumerate() {
+            let state = snap.restore();
+            let report = Av2FrameInfo::inspect_bytes_with(
+                unit.obus()[frame.obu_range().start].obu.payload().clone(),
+                Av2FrameContext {
+                    header: frame.header(),
+                    sequence: frame.config().sequence(),
+                    multi_frame: frame.config().multi_frame(),
+                    references: Some(&state),
+                    first_picture_in_tu: i == 0
+                        || unit.frames()[i - 1].stream_id() != frame.stream_id(),
+                },
+            );
+            assert_eq!(report.parsed.as_ref().unwrap(), frame.info());
+            assert!(report.tree.diagnostics.is_empty());
+        }
+        assert_eq!(p.obu_indices[0], 0);
+        if let Some(view) = p.unit {
+            assert_eq!(view.obus().len(), p.obu_indices.len());
+            for (retained, i) in view.obus().iter().zip(p.obu_indices) {
+                assert_eq!(retained.offset, unit.obus()[i].offset);
+                assert_eq!(retained.obu, unit.obus()[i].obu);
+            }
+            for (frame, i) in view.frames().iter().zip(p.frame_indices) {
+                assert_ne!(mask & (1 << frame.header().xlayer_id()), 0);
+                assert_eq!(frame.stream_id(), unit.frames()[i].stream_id());
+            }
+            selected.push(view);
+        } else {
+            assert!(p.frame_indices.is_empty());
+            assert!(
+                p.obu_indices
+                    .iter()
+                    .all(|&i| unit.obus()[i].obu.header().xlayer_id() == 31)
+            );
+        }
+        Ok(())
+    };
+    let mut offset = 0;
+    for obu in Av2ObuStream::decode_exact(data).unwrap().obus {
+        let len = obu.encoded_len();
+        if let Some(unit) = full.push(offset, obu).unwrap() {
+            project(&full, unit)?;
+        }
+        offset += len;
+    }
+    let unit = full.finish().unwrap().unwrap();
+    project(&full, unit)?;
+    full.finish_bitstream().unwrap();
+    selector.finish_bitstream()?;
+    Ok(selected)
+}
+
+#[test]
+fn global_point_filters_independent_schedules_without_losing_an_absent_stream() {
+    // AVM 1.0.0 --num-streams=2 --select-ops=1,0 --all-layers --rawvideo.
+    const EMPTY: Oracle = (
+        &[],
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+    const FIRST: Oracle = (
+        &[0, 1, 2, 4, 3],
+        "038487df30918cc2723a53ecdcad1b4462b8fb5c3238e90c752661b5965020e7",
+    );
+    const SECOND: Oracle = (
+        &[0, 1, 2],
+        "955ba8195c7a1b358f7f2cdad48346d20fb6bdc72882487b64943ffeb3356a20",
+    );
+    for (mask, expected, count) in [
+        (1, [FIRST, EMPTY], 5),
+        (2, [EMPTY, SECOND], 3),
+        (3, [FIRST, SECOND], 6),
+    ] {
+        let units = global_units(&global_stream(INPUT, 546, mask), mask).unwrap();
+        assert_eq!(units.len(), count);
+        verify_output(
+            &units,
+            false,
+            None,
+            if mask == 1 { &[2] } else { &[] },
+            expected,
+        );
+    }
+}
+
+#[test]
+fn global_point_tracks_physical_x_and_logical_sources_after_a_swap() {
+    let input = include_bytes!("../data/avm-x-swap.obu");
+    for (mask, expected) in [
+        (
+            3,
+            [
+                (
+                    &[0, 1, 2, 3][..],
+                    "6b6dbe1beacae05e6952bff3ec0a56f1c5446e2ea6427170529fc8416c1054ad",
+                ),
+                (
+                    &[0, 1, 2][..],
+                    "1dc777eeb6bb3b7d1176b694e99494c0f6a42c5cbf912b0674e514a2caeb0fb7",
+                ),
+            ],
+        ),
+        (
+            2,
+            [
+                (
+                    &[0, 1][..],
+                    "be2ea2cfad73fceaf9cc16841d9cc5ccf27d39c90f72f6af5fd07200ab3763df",
+                ),
+                (
+                    &[0, 1][..],
+                    "2ea71f6d6081c875150cd59c000c2647509c1dafdb94f75177e62565f378b20c",
+                ),
+            ],
+        ),
+    ] {
+        let units = global_units(&global_stream(input, 121, mask), mask).unwrap();
+        verify_units(&units, false, None, expected);
+    }
+    // In mask 1, post-swap X0 is stream 1. AVM rejects its first P,
+    // even though the selected pre-swap X0 filled the same slot.
+    let err = global_units(&global_stream(input, 121, 1), 1).unwrap_err();
+    assert_eq!(err.assembly_offset(), Some(189), "{err:?}");
+}
+
+#[test]
+fn global_point_applies_distinct_embedded_maps_to_independent_tip_references() {
+    // Two copies of avm-mlayer-tip.obu, omitting its local OPS. Extend
+    // the second copy's OBU headers with X1. MSDO allocates two streams
+    // and global 1:0 selects X0/M0, X1/M0+M1, all at T0. AVM 1.0.0
+    // --num-streams=2 --select-ops=1,0 --all-layers --rawvideo.
+    let input = include_bytes!("../data/avm-global-ops.obu");
+    let units = global_units(input, 3).unwrap();
+    assert_eq!(units.len(), 3);
+    verify_units(
+        &units,
+        false,
+        None,
+        [
+            (
+                &[0, 1, 2],
+                "b0840e080d857f89a74c6edbc51b5d8052d38283db9a71bf68640ebe29e6d212",
+            ),
+            (
+                &[0, 1, 2, 3, 4, 5],
+                "ed235f40160ee4c64618bbe92c5d9e23251b167895471bf71b011fe5abe8b6a5",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn global_point_filters_leading_temporal_layers_independently() {
+    // The same OLK and leading frames in both Xs. Keep only T0 in
+    // stream 0 and T0..T3 in stream 1. MSDO repeats on each access TU.
+    let data = include_bytes!("../data/avm-leading-t3.obu");
+    let ops = &[
+        15, 0xc8, 31, 9, 0, 1, 8, 0, 0, 0, 1, 0x80, 0x88, 0x0f, 0x80, 0x40,
+    ];
+    let mut stream = Vec::new();
+    for w in [0, 77, 208, 255, 260, 269, 274, 307, 312, 327, 350, 366, 383].windows(2) {
+        let part = &data[w[0] + 2..w[1]];
+        stream.extend_from_slice(TD);
+        if w[0] <= 77 {
+            stream.extend_from_slice(MSDO);
+        }
+        if w[0] == 0 {
+            stream.extend_from_slice(ops);
+        }
+        stream.extend_from_slice(part);
+        stream.extend(upper(part));
+    }
+    let units = global_units(&stream, 3).unwrap();
+    verify_units(
+        &units,
+        false,
+        None,
+        [
+            (
+                &[1, 3],
+                "b11d50f8c95ddee4466cf06f012480fb1f2702b9673c584a79f5fc9a4552a0a5",
+            ),
+            (
+                &[1, 6, 5, 8, 4, 11, 10, 13, 3, 15, 16, 14],
+                "25fc3177d9387f6317926611e3097c17d4d81846ecc5599df58733e542babfcb",
             ),
         ],
     );

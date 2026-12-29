@@ -13,7 +13,7 @@ mod selection;
 mod unit;
 
 pub use crate::frame::Av2Output;
-pub use crate::ops::Av2LocalOperatingPoint;
+pub use crate::ops::{Av2GlobalOperatingPoint, Av2LocalOperatingPoint, Av2OperatingPointLayerMap};
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{Av2Continuation, Av2FrameInfo},
@@ -24,7 +24,7 @@ use crate::{
 pub use config::Av2FrameConfig;
 pub use metadata::Av2MetadataSource;
 pub use output::{Av2ImplicitOutputs, Av2OutputOrder};
-pub use selection::{Av2OperatingPointAssembler, Av2OperatingPointSelection};
+pub use selection::{Av2OperatingPoint, Av2OperatingPointAssembler, Av2OperatingPointSelection};
 use std::{ops::Range, sync::Arc};
 use thiserror::Error;
 
@@ -115,13 +115,13 @@ pub enum Av2AssemblyError {
         "operating point {index} in set {id} violates a layer, key-frame or profile/level constraint"
     )]
     OperatingPoint { id: u8, index: u8 },
-    #[error("local operating point {index} in set {id} for X{x} is not active")]
+    #[error("operating point {index} in set {id} for X{x} is not active")]
     MissingOperatingPoint { x: u8, id: u8, index: u8 },
     #[error("operating point extraction requires consecutive source units and a decodable entry")]
     OperatingPointHistory,
     #[error("operating point extraction changed references or display hints")]
     OperatingPointDependency,
-    #[error("local operating point extraction requires a single extended layer")]
+    #[error("operating point extraction requires a matching layer declaration")]
     OperatingPointLayers,
     #[error("invalid or inconsistent display crop")]
     InvalidCrop,

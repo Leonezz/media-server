@@ -10,8 +10,9 @@ use parameters::AggregateLayers;
 use wire_codec::{BitCursor, BitRead, ByteCursor, InspectLabel, WireSchema};
 
 pub use context::{
-    Av2OperatingPointColor, Av2OperatingPointContext, Av2OperatingPointScope,
-    Av2OperatingPointSetSource, Av2OperatingPointSource, Av2ResolvedLayerMap,
+    Av2OperatingPointColor, Av2OperatingPointContext, Av2OperatingPointLayerMap,
+    Av2OperatingPointScope, Av2OperatingPointSetSource, Av2OperatingPointSource,
+    Av2ResolvedLayerMap,
 };
 pub use parameters::{
     Av2OpsAggregateInfo, Av2OpsColorInfo, Av2OpsDecoderModelInfo, Av2OpsExplicitColor,
@@ -45,12 +46,7 @@ impl Av2LocalOperatingPoint {
         if xlayer_id >= GLOBAL_XLAYER_ID {
             return Err(Av2CodecError::invalid("obu_xlayer_id", xlayer_id));
         }
-        if ops_id >= 1 << OPS_ID_BITS {
-            return Err(Av2CodecError::invalid("ops_id", ops_id));
-        }
-        if op_index >= MAX_POINTS {
-            return Err(Av2CodecError::invalid("op_index", op_index));
-        }
+        check_point(ops_id, op_index)?;
         Ok(Self {
             xlayer_id,
             ops_id,
@@ -69,6 +65,38 @@ impl Av2LocalOperatingPoint {
     pub const fn op_index(self) -> u8 {
         self.op_index
     }
+}
+
+/// An explicit choice in the global OPS namespace (§6.10.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Av2GlobalOperatingPoint {
+    ops_id: u8,
+    op_index: u8,
+}
+
+impl Av2GlobalOperatingPoint {
+    pub fn try_new(ops_id: u8, op_index: u8) -> Av2CodecResult<Self> {
+        check_point(ops_id, op_index)?;
+        Ok(Self { ops_id, op_index })
+    }
+
+    pub const fn ops_id(self) -> u8 {
+        self.ops_id
+    }
+
+    pub const fn op_index(self) -> u8 {
+        self.op_index
+    }
+}
+
+fn check_point(ops_id: u8, op_index: u8) -> Av2CodecResult<()> {
+    if ops_id >= 1 << OPS_ID_BITS {
+        return Err(Av2CodecError::invalid("ops_id", ops_id));
+    }
+    if op_index >= MAX_POINTS {
+        return Err(Av2CodecError::invalid("op_index", op_index));
+    }
+    Ok(())
 }
 
 // §5.11 has no extension within an individual point. Both aggregate and
