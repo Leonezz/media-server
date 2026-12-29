@@ -12,6 +12,7 @@ codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 codec-opus = { workspace = true }
 codec-vvc = { workspace = true }
+stream-types = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

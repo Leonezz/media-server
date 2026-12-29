@@ -205,10 +205,32 @@ async fn live_header_replay_keeps_frame_identity_and_starts_a_new_submission() {
     for expected in [41, 41, 44] {
         assert_eq!(received.try_recv().unwrap().frame_seq, expected);
     }
-    let receipts: Vec<_> = shared
-        .lock()
-        .unwrap()
-        .snapshot()
+    use media_core::delivery::{
+        LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+    };
+    let observed = shared.lock().unwrap().snapshot();
+    let decisions: Vec<_> = observed
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::LiveQueue(decision)) => Some(*decision),
+            _ => None,
+        })
+        .collect();
+    let selected = |frame, action| LiveQueueDecision {
+        trigger: QueueTrigger::Offer { frame_seq: 44 },
+        effect: QueueEffect::Frame { frame, action },
+    };
+    let cause = RecoveryCause::FrameLimit;
+    assert_eq!(
+        decisions,
+        [
+            selected(42, QueueFrameAction::Trimmed { cause }),
+            selected(43, QueueFrameAction::Trimmed { cause }),
+            selected(41, QueueFrameAction::HeaderScheduled),
+            selected(44, QueueFrameAction::RecoveryPoint { cause }),
+        ]
+    );
+    let receipts: Vec<_> = observed
         .into_iter()
         .filter_map(|(_, event)| match event {
             TapEvent::Qos(TapQosEvent::FrameDelivery {

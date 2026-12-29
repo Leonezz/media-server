@@ -3,7 +3,9 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     tap::{NoopTap, TapDeliveryStep, TapEvent, TapQosEvent, WireTap},
 };
-use media_core::delivery::{DeliveryError, DeliveryPolicy, LiveBacklog, Offer};
+use media_core::delivery::{
+    DeliveryError, DeliveryPolicy, LiveBacklog, LiveQueueDecision, Offer, QueueEffect, QueueTrigger,
+};
 use std::{
     collections::VecDeque,
     future::poll_fn,
@@ -141,6 +143,25 @@ struct DeliveryTrace<T: WireTap> {
 
 impl<T: WireTap> DeliveryTrace<T> {
     fn emit(&self, frame_seq: u64, submission: Option<u64>, step: TapDeliveryStep) {
+        self.emit_qos(|| TapQosEvent::FrameDelivery {
+            frame_seq,
+            submission,
+            step,
+        });
+    }
+
+    fn queue(&self, trigger: QueueTrigger) -> impl FnMut(QueueEffect<&SequencedMediaFrame>) + '_ {
+        move |effect| {
+            self.emit_qos(|| {
+                TapQosEvent::LiveQueue(LiveQueueDecision {
+                    trigger,
+                    effect: effect.map(|item| item.frame_seq),
+                })
+            })
+        }
+    }
+
+    fn emit_qos(&self, event: impl FnOnce() -> TapQosEvent) {
         if !T::ENABLED {
             return;
         }
@@ -151,11 +172,7 @@ impl<T: WireTap> DeliveryTrace<T> {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             guard.on_event(
                 tokio::time::Instant::now().into_std(),
-                TapEvent::Qos(TapQosEvent::FrameDelivery {
-                    frame_seq,
-                    submission,
-                    step,
-                }),
+                TapEvent::Qos(event()),
             );
         }));
     }
@@ -291,14 +308,26 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
     pub fn set_video_track(&mut self, active: bool) {
         if let Queue::Live(q) = &mut self.queue {
             let waiting = q.waiting_for_keyframe();
-            q.set_video_track(active, tokio::time::Instant::now().into_std());
+            let trigger = if active {
+                QueueTrigger::VideoSelected
+            } else {
+                QueueTrigger::VideoWithdrawn
+            };
+            q.set_video_track_with(
+                active,
+                tokio::time::Instant::now().into_std(),
+                self.trace.queue(trigger),
+            );
             self.feedback = q.waiting_for_keyframe() && (!waiting || self.feedback);
         }
     }
     pub fn require_video_keyframe(&mut self) {
         if let Queue::Live(q) = &mut self.queue {
             let waiting = q.waiting_for_keyframe();
-            q.require_video_keyframe(tokio::time::Instant::now().into_std());
+            q.require_video_keyframe_with(
+                tokio::time::Instant::now().into_std(),
+                self.trace.queue(QueueTrigger::KeyframeRequired),
+            );
             self.feedback = q.waiting_for_keyframe() && (!waiting || self.feedback);
         }
     }
@@ -315,7 +344,10 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
     /// Re-arm one request without extending an existing recovery deadline.
     pub fn on_video_source_changed(&mut self) {
         if let Queue::Live(q) = &mut self.queue {
-            q.require_video_keyframe(tokio::time::Instant::now().into_std());
+            q.require_video_keyframe_with(
+                tokio::time::Instant::now().into_std(),
+                self.trace.queue(QueueTrigger::SourceChanged),
+            );
             self.feedback = q.waiting_for_keyframe();
         }
     }
@@ -345,7 +377,10 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
                 // A decoder restart requests one keyframe. Deltas received
                 // while waiting must not each generate fresh RTCP feedback.
                 let waiting = q.waiting_for_keyframe();
-                if let Err(error) = q.offer(item, now) {
+                let trigger = QueueTrigger::Offer {
+                    frame_seq: item.frame_seq,
+                };
+                if let Err(error) = q.offer_with(item, now, self.trace.queue(trigger)) {
                     // Expiry is terminal whichever of offer and progress sees
                     // it first. A rejected batch still allows a prefix drain.
                     self.terminated = error == DeliveryError::RecoveryTimeout;
@@ -497,7 +532,10 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
         }
         if self.deadline().is_some_and(|due| due <= now) {
             match &mut self.queue {
-                Queue::Live(q) => self.feedback |= q.expire(now)? == Offer::WaitingForKeyframe,
+                Queue::Live(q) => {
+                    self.feedback |= q.expire_with(now, self.trace.queue(QueueTrigger::Deadline))?
+                        == Offer::WaitingForKeyframe
+                }
                 Queue::Ordered { .. } => return Poll::Ready(Err(DeliveryError::Overloaded.into())),
             }
         }
@@ -784,6 +822,60 @@ mod tests {
         ));
         assert!(driver.is_terminated());
         driver.drain(false).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keyframe_timeout_belongs_to_the_expiring_operation() {
+        use media_core::delivery::QueueEffect::*;
+        for on_offer in [true, false] {
+            let recovery_timeout = Duration::from_secs(3);
+            let policy = DeliveryPolicy::Live {
+                limits: QueueLimits::new(1, 4096, Duration::from_secs(1)).unwrap(),
+                recovery_timeout,
+            };
+            let (sink, _receiver) = crate::sink::frame_channel(1);
+            let (mut driver, tap) = traced(sink, policy);
+            driver.set_video_track(true);
+            driver.set_video_track(true);
+            assert_eq!(
+                driver.progress().await.unwrap(),
+                DeliveryProgress::RequestKeyframe
+            );
+            tokio::time::advance(recovery_timeout).await;
+            let trigger = if on_offer {
+                driver.offer(frame(7)).unwrap_err();
+                QueueTrigger::Offer { frame_seq: 7 }
+            } else {
+                driver.progress().await.unwrap_err();
+                QueueTrigger::Deadline
+            };
+            assert!(driver.is_terminated());
+            assert_eq!(
+                driver.progress().await.unwrap(),
+                DeliveryProgress::ConsumerClosed
+            );
+            let log: Vec<_> = tap
+                .snapshot()
+                .into_iter()
+                .filter_map(|(_, event)| match event {
+                    TapEvent::Qos(TapQosEvent::LiveQueue(decision)) => Some(decision),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                log,
+                [
+                    LiveQueueDecision {
+                        trigger: QueueTrigger::VideoSelected,
+                        effect: WaitingForKeyframe
+                    },
+                    LiveQueueDecision {
+                        trigger,
+                        effect: RecoveryTimedOut
+                    },
+                ]
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

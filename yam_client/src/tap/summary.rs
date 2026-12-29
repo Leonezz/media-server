@@ -189,6 +189,7 @@ pub(super) enum Summary {
         rtx_seq: u16,
         reason: &'static str,
     },
+    LiveQueue(media_core::delivery::LiveQueueDecision),
     FrameDelivery {
         frame_seq: u64,
         submission: Option<u64>,
@@ -472,6 +473,7 @@ impl From<TapEvent> for Summary {
                         TapRtxSkip::PaddingProbe => "padding_probe",
                     },
                 },
+                Qos::LiveQueue(decision) => Self::LiveQueue(decision),
                 Qos::FrameDelivery {
                     frame_seq,
                     submission,

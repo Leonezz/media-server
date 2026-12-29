@@ -96,6 +96,7 @@ async fn test_rtsp_tcp_interleaved_fua_lineage_e2e() {
         })
         .expect("received fragmented AVC keyframe");
     let events = play_tap.snapshot();
+    use media_core::delivery::{LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger};
     let lineage = events
         .iter()
         .position(|(_, event)| {
@@ -105,6 +106,22 @@ async fn test_rtsp_tcp_interleaved_fua_lineage_e2e() {
             )
         })
         .expect("lineage of the received keyframe");
+    assert!(events[..lineage].iter().any(|(_, event)| matches!(
+        event,
+        TapEvent::Qos(TapQosEvent::LiveQueue(LiveQueueDecision {
+            trigger: QueueTrigger::VideoSelected,
+            effect: QueueEffect::WaitingForKeyframe,
+        }))
+    )));
+    let resumed = events[lineage + 1..].iter().filter(|(_, event)| {
+        matches!(event,
+            TapEvent::Qos(TapQosEvent::LiveQueue(LiveQueueDecision {
+                trigger: QueueTrigger::Offer { frame_seq },
+                effect: QueueEffect::Frame { frame, action: QueueFrameAction::KeyframeResumed },
+            })) if *frame_seq == video.frame_seq && frame == frame_seq
+        )
+    });
+    assert_eq!(resumed.count(), 1);
     let receipts: Vec<_> = events[lineage + 1..]
         .iter()
         .filter_map(|(_, event)| match event {

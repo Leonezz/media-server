@@ -9,6 +9,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+pub use stream_types::delivery::{
+    LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+    VideoConfigChange,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("queue limits and deadlines must be positive and representable")]
@@ -169,6 +173,15 @@ struct Entry<T> {
     generation: u64,
 }
 
+impl<T> Entry<T> {
+    fn effect(&self, action: QueueFrameAction) -> QueueEffect<&T> {
+        QueueEffect::Frame {
+            frame: &self.item,
+            action,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveBacklog<T = MediaFrame> {
     limits: QueueLimits,
@@ -246,19 +259,39 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     /// A server offer can be narrowed by the answer. Remove rejected tracks
     /// from both queued media and decoder state before further recovery.
     pub fn restrict_tracks(&mut self, audio: bool, video: bool) {
+        self.restrict_tracks_with(audio, video, |_| {});
+    }
+
+    fn restrict_tracks_with(
+        &mut self,
+        audio: bool,
+        video: bool,
+        mut emit: impl FnMut(QueueEffect<&T>),
+    ) {
         self.queue.retain(|entry| {
             let frame = entry.item.as_ref().as_ref();
-            (!frame.is_audio() || audio) && (!frame.is_video() || video)
+            let keep = (!frame.is_audio() || audio) && (!frame.is_video() || video);
+            if !keep {
+                emit(entry.effect(QueueFrameAction::TrackRemoved));
+            }
+            keep
         });
         if !audio {
             self.headers[1] = None;
         }
         if !video {
+            if self.pending_video_config
+                && let Some(header) = &self.headers[2]
+            {
+                emit(header.effect(QueueFrameAction::TrackRemoved));
+            }
             self.headers[2] = None;
             self.dependencies = VideoDependencies::default();
             self.pending_video_config = false;
             self.video = false;
-            self.waiting_until = None;
+            if self.waiting_until.take().is_some() {
+                emit(QueueEffect::WaitCancelled);
+            }
             self.decodable = false;
         }
         self.bytes = self.header_bytes()
@@ -273,29 +306,47 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     /// A negotiated video track may be silent before its first config or AU.
     /// Withdrawing it also invalidates decoder state for a future rendition.
     pub fn set_video_track(&mut self, active: bool, now: Instant) {
+        self.set_video_track_with(active, now, |_| {});
+    }
+
+    /// Report only actual transitions, including queue removals on withdrawal.
+    pub fn set_video_track_with(
+        &mut self,
+        active: bool,
+        now: Instant,
+        emit: impl FnMut(QueueEffect<&T>),
+    ) {
         if active {
             self.video = true;
-            self.wait_for_keyframe(now);
+            self.begin_wait(now, emit);
         } else {
-            self.restrict_tracks(true, false);
+            self.restrict_tracks_with(true, false, emit);
         }
     }
 
     /// A gap or stream restart invalidates inter-frame dependencies even
     /// when the next decoder configuration compares equal to the old one.
     pub fn require_video_keyframe(&mut self, now: Instant) {
+        self.require_video_keyframe_with(now, |_| {});
+    }
+
+    pub fn require_video_keyframe_with(&mut self, now: Instant, emit: impl FnMut(QueueEffect<&T>)) {
         self.dependencies = VideoDependencies::default();
         if self.video && self.decodable {
             self.generation += 1;
             self.decodable = false;
         }
-        self.wait_for_keyframe(now);
+        self.begin_wait(now, emit);
     }
 
     pub fn wait_for_keyframe(&mut self, now: Instant) {
-        if self.video && !self.decodable {
-            self.waiting_until
-                .get_or_insert(now + self.recovery_timeout);
+        self.begin_wait(now, |_| {});
+    }
+
+    fn begin_wait(&mut self, now: Instant, mut emit: impl FnMut(QueueEffect<&T>)) {
+        if self.video && !self.decodable && self.waiting_until.is_none() {
+            self.waiting_until = Some(now + self.recovery_timeout);
+            emit(QueueEffect::WaitingForKeyframe);
         }
     }
 
@@ -320,6 +371,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         &mut self,
         item: T,
         at: Instant,
+        mut emit: impl FnMut(QueueEffect<&T>),
     ) -> Result<(Entry<T>, Option<usize>), DeliveryError> {
         let frame = item.as_ref();
         let bytes = frame.retained_bytes();
@@ -338,11 +390,6 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         if kept_frames >= self.limits.max_frames() || bytes > self.limits.max_bytes() - kept_bytes {
             return Err(DeliveryError::FrameTooLarge);
         }
-        enum ConfigChange {
-            Unchanged,
-            InBand,
-            Restart,
-        }
         let change = if let MediaFrame::VideoConfig {
             config, layer_id, ..
         } = frame
@@ -358,35 +405,44 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                     _ => None,
                 });
             match prior {
-                Some(old) if old.same_decoder_config(config) => ConfigChange::Unchanged,
-                Some(old) if old.is_inband_update(config) => ConfigChange::InBand,
-                _ => ConfigChange::Restart,
+                Some(old) if old.same_decoder_config(config) => None,
+                Some(old) if old.is_inband_update(config) => Some(VideoConfigChange::InBand),
+                _ => Some(VideoConfigChange::Restart),
             }
         } else {
-            ConfigChange::Unchanged
+            None
         };
         // Restart releases the old history. Every other replacement must leave
         // room for it alongside the retained headers, including during seed.
         if header.is_some()
-            && !matches!(change, ConfigChange::Restart)
+            && change != Some(VideoConfigChange::Restart)
             && self.dependencies.retained_bytes() > self.limits.max_bytes() - kept_bytes - bytes
         {
             return Err(DeliveryError::FrameTooLarge);
         }
-        if !matches!(change, ConfigChange::Unchanged) {
+        if let Some(change) = change {
             // Recovery only retains the latest header. In-order delivery can
             // keep the current GOP across an in-band update.
             self.generation += 1;
-            if matches!(change, ConfigChange::Restart) {
+            emit(QueueEffect::Frame {
+                frame: &item,
+                action: QueueFrameAction::Configuration { change },
+            });
+            if change == VideoConfigChange::Restart {
                 self.dependencies = VideoDependencies::default();
                 self.pending_video_config = self.headers[2].is_some() || self.decodable;
                 self.decodable = false;
-                self.wait_for_keyframe(at);
+                self.begin_wait(at, &mut emit);
             }
         }
         if frame.is_video_key_frame() {
             self.decodable = true;
-            self.waiting_until = None;
+            if self.waiting_until.take().is_some() {
+                emit(QueueEffect::Frame {
+                    frame: &item,
+                    action: QueueFrameAction::KeyframeResumed,
+                });
+            }
         }
         let entry = Entry {
             item: Arc::new(item),
@@ -418,15 +474,20 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                 self.decodable = true;
                 self.waiting_until = None;
             }
-        } else if let (entry, Some(slot)) = self.observe(item, at)? {
+        } else if let (entry, Some(slot)) = self.observe(item, at, |_| {})? {
             self.replace_header(slot, entry);
         }
         Ok(())
     }
 
-    fn over(&self) -> bool {
-        self.queue.len() + usize::from(self.pending_video_config) > self.limits.max_frames()
-            || self.retained_bytes() > self.limits.max_bytes()
+    fn over_budget(&self) -> Option<RecoveryCause> {
+        if self.queue.len() + usize::from(self.pending_video_config) > self.limits.max_frames() {
+            Some(RecoveryCause::FrameLimit)
+        } else if self.retained_bytes() > self.limits.max_bytes() {
+            Some(RecoveryCause::ByteLimit)
+        } else {
+            None
+        }
     }
 
     fn next_dependencies(
@@ -447,25 +508,42 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     }
 
     pub fn offer(&mut self, item: T, now: Instant) -> Result<Offer, DeliveryError> {
+        self.offer_with(item, now, |_| {})
+    }
+
+    /// Emit committed decisions at the policy branch that made them.
+    /// Observers borrow items only for the duration of a callback.
+    pub fn offer_with(
+        &mut self,
+        item: T,
+        now: Instant,
+        mut emit: impl FnMut(QueueEffect<&T>),
+    ) -> Result<Offer, DeliveryError> {
         if self.waiting_until.is_some_and(|t| t <= now) {
+            emit(QueueEffect::RecoveryTimedOut);
             return Err(DeliveryError::RecoveryTimeout);
         }
         let frame = item.as_ref();
+        let skipped = |action| QueueEffect::Frame {
+            frame: &item,
+            action,
+        };
         if self.video && matches!(frame, MediaFrame::Video { .. }) {
             if let Some(config) = &self.headers[2]
                 && (config.item.as_ref().as_ref().video_layer() != frame.video_layer()
                     || config.item.as_ref().as_ref().get_codec_name() != frame.get_codec_name())
             {
+                emit(skipped(QueueFrameAction::SkippedIncompatibleVideo));
                 return if self.waiting_for_keyframe() {
-                    self.recover(now)
+                    self.recover(now, RecoveryCause::IncompatibleVideo, emit)
                 } else {
                     Ok(Offer::Accepted)
                 };
             }
             if !frame.is_video_key_frame() && !self.decodable {
-                self.waiting_until
-                    .get_or_insert(now + self.recovery_timeout);
-                return self.recover(now);
+                self.begin_wait(now, &mut emit);
+                emit(skipped(QueueFrameAction::SkippedWaitingForKeyframe));
+                return self.recover(now, RecoveryCause::WaitingForKeyframe, emit);
             }
         }
         // Recovery invalidates the separate replay prefix, including its
@@ -474,6 +552,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
             && self.waiting_for_keyframe()
             && matches!(frame, MediaFrame::Audio { .. })
         {
+            emit(skipped(QueueFrameAction::SkippedWaitingForKeyframe));
             return Ok(Offer::WaitingForKeyframe);
         }
         let restore = self.restore_headers
@@ -485,15 +564,17 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
             match self.next_dependencies(frame, frame.retained_bytes()) {
                 Ok(next) => Some(next),
                 Err(DeliveryError::MissingVideoDependency) if self.video => {
-                    self.require_video_keyframe(now);
-                    return self.recover(now);
+                    self.require_video_keyframe_with(now, &mut emit);
+                    emit(skipped(QueueFrameAction::SkippedMissingDependency));
+                    return self.recover(now, RecoveryCause::MissingDependency, emit);
                 }
                 Err(error) => return Err(error),
             }
         } else {
             None
         };
-        let (entry, header) = self.observe(item, now)?;
+        let replacing_pending = self.pending_video_config;
+        let (entry, header) = self.observe(item, now, &mut emit)?;
         if let Some(next) = next {
             self.dependencies = next;
         }
@@ -502,8 +583,12 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         if video_config && self.pending_video_config {
             // Preserve already queued media of the preceding generation.
             // The new header becomes readable atomically with its keyframe.
-            return if self.over() {
-                self.recover(now)
+            if replacing_pending && let Some(previous) = previous_header {
+                emit(previous.effect(QueueFrameAction::PendingHeaderReplaced));
+            }
+            emit(entry.effect(QueueFrameAction::HeaderDeferred));
+            return if let Some(cause) = self.over_budget() {
+                self.recover(now, cause, emit)
             } else {
                 Ok(Offer::Accepted)
             };
@@ -517,19 +602,23 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                 at: now,
                 ..header.clone()
             });
+            emit(header.effect(QueueFrameAction::HeaderScheduled));
         }
         if header.is_none() {
             self.bytes += entry.bytes;
         }
         self.queue.push_back(entry);
-        if self.over()
-            || self
-                .queue
-                .front()
-                .is_some_and(|e| now.saturating_duration_since(e.at) >= self.limits.max_age())
-            || restore
-        {
-            return self.recover(now).inspect_err(|_| {
+        let cause = self
+            .over_budget()
+            .or_else(|| {
+                self.queue
+                    .front()
+                    .is_some_and(|e| now.saturating_duration_since(e.at) >= self.limits.max_age())
+                    .then_some(RecoveryCause::AgeLimit)
+            })
+            .or(restore.then_some(RecoveryCause::RestoreHeaders));
+        if let Some(cause) = cause {
+            return self.recover(now, cause, emit).inspect_err(|_| {
                 // Recovery rejected the new header with an earlier keyframe.
                 // A new generation has no earlier candidate, and an incoming
                 // keyframe was already checked against all retained headers.
@@ -544,17 +633,31 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     }
 
     pub fn expire(&mut self, now: Instant) -> Result<Offer, DeliveryError> {
+        self.expire_with(now, |_| {})
+    }
+
+    pub fn expire_with(
+        &mut self,
+        now: Instant,
+        mut emit: impl FnMut(QueueEffect<&T>),
+    ) -> Result<Offer, DeliveryError> {
         if self.waiting_until.is_some_and(|t| t <= now) {
+            emit(QueueEffect::RecoveryTimedOut);
             return Err(DeliveryError::RecoveryTimeout);
         }
         if self.deadline().is_some_and(|t| t <= now) {
-            self.recover(now)
+            self.recover(now, RecoveryCause::AgeLimit, emit)
         } else {
             Ok(Offer::Accepted)
         }
     }
 
-    fn recover(&mut self, now: Instant) -> Result<Offer, DeliveryError> {
+    fn recover(
+        &mut self,
+        now: Instant,
+        cause: RecoveryCause,
+        mut emit: impl FnMut(QueueEffect<&T>),
+    ) -> Result<Offer, DeliveryError> {
         // Validate the recovery point before discarding any accepted prefix.
         let header_bytes = self.header_bytes();
         let n_headers = self.headers.iter().flatten().count();
@@ -563,6 +666,8 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         let video = self.video
             && (self.decodable || self.headers[2].is_some() || self.waiting_until.is_some());
         let mut dependencies = VideoDependencies::default();
+        let mut trimmed =
+            |entry: &Entry<T>| emit(entry.effect(QueueFrameAction::Trimmed { cause }));
         if video {
             let candidate = self.queue.iter().rposition(|e| {
                 e.generation == self.generation
@@ -578,16 +683,24 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                 {
                     return Err(DeliveryError::FrameTooLarge);
                 }
-                self.queue.drain(..i);
+                for entry in self.queue.drain(..i) {
+                    trimmed(&entry);
+                }
             } else {
-                self.queue.clear()
+                for entry in self.queue.drain(..) {
+                    trimmed(&entry);
+                }
             }
         }
         let mut queue = std::mem::take(&mut self.queue);
         self.bytes = header_bytes;
         queue.retain(|e| {
             let frame = e.item.as_ref().as_ref();
-            is_recent(e) && !frame.is_sequence_header() && !frame.is_metadata()
+            let keep = is_recent(e) && !frame.is_sequence_header() && !frame.is_metadata();
+            if !keep {
+                trimmed(e);
+            }
+            keep
         });
         // The previous history may include suffixes from a discarded GOP or
         // a separately budgeted replay cursor. Validate only the kept prefix.
@@ -599,7 +712,9 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                     .is_err()
             })
         {
-            queue.clear();
+            for entry in queue.drain(..) {
+                trimmed(&entry);
+            }
         }
         self.bytes += queue.iter().map(|e| e.bytes).sum::<usize>();
         while !queue.is_empty()
@@ -607,9 +722,12 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                 || self.retained_bytes() > self.limits.max_bytes())
         {
             if video {
-                queue.clear();
+                for entry in queue.drain(..) {
+                    trimmed(&entry);
+                }
                 self.bytes = header_bytes;
             } else if let Some(old) = queue.pop_front() {
+                trimmed(&old);
                 self.bytes -= old.bytes;
             }
         }
@@ -617,8 +735,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         if queue.is_empty() && video {
             self.dependencies = VideoDependencies::default();
             self.decodable = false;
-            self.waiting_until
-                .get_or_insert(now + self.recovery_timeout);
+            self.begin_wait(now, emit);
             return Ok(Offer::WaitingForKeyframe);
         }
         if !queue.is_empty() {
@@ -627,7 +744,9 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                     at: queue[0].at,
                     ..header.clone()
                 });
+                emit(header.effect(QueueFrameAction::HeaderScheduled));
             }
+            emit(queue[0].effect(QueueFrameAction::RecoveryPoint { cause }));
             self.queue.append(&mut queue);
         }
         Ok(Offer::Recovered)
@@ -754,6 +873,173 @@ mod tests {
         )
         .unwrap()
     }
+
+    #[test]
+    fn rolling_audio_reports_the_evicted_entry_and_the_retained_boundary() {
+        use QueueFrameAction::{RecoveryPoint, Trimmed};
+        let now = Instant::now();
+        let age = Duration::from_secs(2);
+        let bytes = audio(1).retained_bytes();
+        for (frames, budget, interval, cause) in [
+            (1, 2 * bytes, Duration::ZERO, RecoveryCause::FrameLimit),
+            (2, bytes, Duration::ZERO, RecoveryCause::ByteLimit),
+            (2, 2 * bytes, age, RecoveryCause::AgeLimit),
+        ] {
+            let limits = QueueLimits::new(frames, budget, age).unwrap();
+            let mut q = LiveBacklog::new(limits, age, false).unwrap();
+            q.offer(audio(10), now).unwrap();
+            let mut plain = q.clone();
+            let mut observed = Vec::new();
+            let result = q.offer_with(audio(20), now + interval, |effect| {
+                observed.push(effect.map(MediaFrame::get_decode_timestamp_ms));
+            });
+            assert_eq!(plain.offer(audio(20), now + interval), result);
+            assert_eq!(result, Ok(Offer::Recovered));
+            assert_eq!(
+                observed,
+                [
+                    QueueEffect::Frame {
+                        frame: 10,
+                        action: Trimmed { cause }
+                    },
+                    QueueEffect::Frame {
+                        frame: 20,
+                        action: RecoveryPoint { cause }
+                    },
+                ]
+            );
+            assert_eq!(plain.deadline(), q.deadline());
+            assert_eq!(plain.retained_bytes(), q.retained_bytes());
+            assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 20);
+            assert!(q.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_pending_header_is_replaced_before_its_successor_is_scheduled() {
+        use QueueFrameAction::*;
+        let mut q = queue(8, true);
+        let now = Instant::now();
+        q.offer(header(320, "a"), now).unwrap();
+        q.offer(video(1, true, "a"), now).unwrap();
+        let mut observed = vec![];
+        let mut emit = |effect: QueueEffect<&MediaFrame>| {
+            observed.push(effect.map(MediaFrame::get_decode_timestamp_ms));
+        };
+        for (seq, layer) in [(2, "b"), (3, "c")] {
+            let mut config = header(640, layer);
+            config.set_decode_timestamp_ms(seq);
+            q.offer_with(config, now, &mut emit).unwrap();
+        }
+        q.offer_with(video(4, true, "b"), now, &mut emit).unwrap();
+        q.offer_with(video(5, true, "c"), now, &mut emit).unwrap();
+        let at = |frame, action| QueueEffect::Frame { frame, action };
+        let restart = Configuration {
+            change: VideoConfigChange::Restart,
+        };
+        let cause = RecoveryCause::IncompatibleVideo;
+        assert_eq!(
+            observed,
+            [
+                at(2, restart),
+                QueueEffect::WaitingForKeyframe,
+                at(2, HeaderDeferred),
+                at(3, restart),
+                at(2, PendingHeaderReplaced),
+                at(3, HeaderDeferred),
+                at(4, SkippedIncompatibleVideo),
+                at(0, Trimmed { cause }),
+                at(1, Trimmed { cause }),
+                at(5, KeyframeResumed),
+                at(3, HeaderScheduled),
+                at(
+                    5,
+                    RecoveryPoint {
+                        cause: RecoveryCause::RestoreHeaders
+                    }
+                ),
+            ]
+        );
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 3);
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 5);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_pending_header_can_leave_and_reenter_the_queue_during_one_offer() {
+        use QueueFrameAction::*;
+        let mut q = queue(3, true);
+        let now = Instant::now();
+        let mut next = header(640, "b");
+        next.set_decode_timestamp_ms(2);
+        for frame in [header(320, "a"), video(1, true, "a"), next] {
+            q.offer(frame, now).unwrap();
+        }
+        let mut effects = Vec::new();
+        let outcome = q.offer_with(video(3, true, "b"), now, |effect| {
+            effects.push(effect.map(MediaFrame::get_decode_timestamp_ms));
+        });
+        assert_eq!(outcome, Ok(Offer::Recovered));
+        let at = |frame, action| QueueEffect::Frame { frame, action };
+        let cause = RecoveryCause::FrameLimit;
+        assert_eq!(
+            effects,
+            [
+                at(3, KeyframeResumed),
+                at(2, HeaderScheduled),
+                at(0, Trimmed { cause }),
+                at(1, Trimmed { cause }),
+                at(2, Trimmed { cause }),
+                at(2, HeaderScheduled),
+                at(3, RecoveryPoint { cause }),
+            ]
+        );
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 2);
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 3);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn quiet_expiry_and_withdrawal_report_real_wait_transitions_once() {
+        let mut q = queue(4, true);
+        let now = Instant::now();
+        q.offer(video(1, true, "a"), now).unwrap();
+        let at = q.deadline().unwrap();
+        let mut log = Vec::new();
+        let mut emit = |event: QueueEffect<&MediaFrame>| {
+            log.push(event.map(MediaFrame::get_decode_timestamp_ms));
+        };
+        assert_eq!(q.expire_with(at, &mut emit), Ok(Offer::WaitingForKeyframe));
+        let deadline = q.deadline();
+        q.offer_with(video(2, false, "a"), at, &mut emit).unwrap();
+        q.offer_with(audio(3), at, &mut emit).unwrap();
+        q.require_video_keyframe_with(at, &mut emit);
+        assert_eq!(q.deadline(), deadline);
+        q.set_video_track_with(false, at, &mut emit);
+        q.set_video_track_with(false, at, &mut emit);
+        assert_eq!(q.deadline(), None);
+        assert_eq!(
+            log,
+            [
+                QueueEffect::Frame {
+                    frame: 1,
+                    action: QueueFrameAction::Trimmed {
+                        cause: RecoveryCause::AgeLimit
+                    }
+                },
+                QueueEffect::WaitingForKeyframe,
+                QueueEffect::Frame {
+                    frame: 2,
+                    action: QueueFrameAction::SkippedWaitingForKeyframe
+                },
+                QueueEffect::Frame {
+                    frame: 3,
+                    action: QueueFrameAction::SkippedWaitingForKeyframe
+                },
+                QueueEffect::WaitCancelled,
+            ]
+        );
+    }
     #[test]
     fn ordered_limits_follow_the_validated_stall_timeout() {
         let timeout = Duration::from_secs(12);
@@ -826,9 +1112,15 @@ mod tests {
                 q.offer(key.clone(), key_at).unwrap();
                 let generation = q.generation;
                 let deadline = q.deadline();
+                let mut effects = Vec::new();
                 assert_eq!(
-                    q.offer(extra.clone(), key_at),
+                    q.offer_with(extra.clone(), key_at, |event| effects
+                        .push(event.map(|_| ()))),
                     Err(DeliveryError::FrameTooLarge)
+                );
+                assert!(
+                    effects.is_empty(),
+                    "a rolled back header cannot trim the prefix"
                 );
                 assert_eq!(q.retained_bytes(), prefix_bytes);
                 assert_eq!(q.generation, generation);
