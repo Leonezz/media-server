@@ -7,10 +7,45 @@ use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluHeader, VvcNaluType,
     annexb::MAX_ANNEX_B_UNITS,
 };
-use std::collections::HashMap;
+use codec_h26x::{VvcDecodingUnitLayout, VvcDecodingUnitPrefix};
+use std::collections::{HashMap, HashSet};
 
 const LAYERS: usize = VvcLayerId::MAX_ASSIGNED as usize + 1;
 const _: () = assert!(MAX_ANNEX_B_UNITS <= u16::MAX as usize);
+
+/// Compact references into the RBSP already checked for D.2.2. One per
+/// physical DUI, independent of the number of target operation points.
+pub(super) struct Pending {
+    pub(super) offset: u32,
+    pub(super) size: u32,
+    pub(super) value: usize,
+    pub(super) prefix: VvcDecodingUnitPrefix,
+}
+
+#[derive(Default)]
+pub(super) struct Decoder {
+    // Content::intern compares all original payload bytes. An exact
+    // duplicate in this AU never needs a second reading of the same layout.
+    parsed: HashSet<(usize, u8, VvcDecodingUnitLayout)>,
+}
+
+impl Decoder {
+    pub(super) fn check(
+        &mut self,
+        du: &Pending,
+        rbsp: &[u8],
+        layout: VvcDecodingUnitLayout,
+        tid: u8,
+    ) -> VvcCodecResult<()> {
+        if self.parsed.insert((du.value, tid, layout)) {
+            let start = du.offset as usize;
+            // The range was validated by payload() before interning.
+            du.prefix
+                .decode_delays(&rbsp[start..start + du.size as usize], layout, tid)?;
+        }
+        Ok(())
+    }
+}
 
 /// Count the physical prefix once. Every VCL in an AU has the same
 /// TemporalId. C.6 steps 3 and 4 can leave different prefixes per OLS.

@@ -3,6 +3,7 @@
 use super::*;
 
 mod buffering;
+mod decoding_unit;
 mod picture_timing;
 mod subpicture;
 

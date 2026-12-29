@@ -14,11 +14,11 @@ pub(in crate::access) use subpicture::SliLayer;
 use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluHeader,
-    access::{VvcPictureTimingContext, VvcVideoParameters, inspection::PtBindings},
+    access::{VvcTimingContext, VvcVideoParameters, inspection::TimingBindings},
     params::MAX_TEMPORAL_ID,
 };
 use bytes::Bytes;
-use codec_h26x::{VvcPictureTimingLayout, VvcSeiMessages, VvcSeiTiming};
+use codec_h26x::{VvcSeiMessages, VvcSeiTiming};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +220,7 @@ pub(super) struct AuTiming<'a> {
     single: u64,
     prefix: du::Prefix,
     pt: picture::Decoder,
+    dui: du::Decoder,
     limits: Option<BpLimits>,
     cvs: Option<&'a mut CvsBuffering>,
     pub(super) pictures: Option<BpPictures<'a>>,
@@ -238,6 +239,7 @@ impl<'a> AuTiming<'a> {
             single,
             prefix: du::Prefix::new(),
             pt: picture::Decoder::default(),
+            dui: du::Decoder::default(),
             limits: map.video,
             cvs: None,
             pictures: None,
@@ -283,8 +285,9 @@ impl<'a> AuTiming<'a> {
         same_timing: bool,
         content: &mut Content,
         bytes: &mut Option<Bytes>,
-    ) -> VvcCodecResult<Option<VvcPictureTimingContext>> {
-        let mut bindings = PtBindings::default();
+    ) -> VvcCodecResult<Option<VvcTimingContext>> {
+        let mut bindings = TimingBindings::default();
+        let mut pending = Vec::new();
         messages.validate_ols_count(self.map.count())?;
         for group in messages.timing_groups() {
             let ids = if let Some(ids) = group.ols_indices {
@@ -338,7 +341,24 @@ impl<'a> AuTiming<'a> {
                     group.subpicture_ids
                 }
             };
-            let work = ids.iter().map(|&id| parts(id).len().max(1)).sum();
+            // Singleton overlap proves ordering above, but a partial BP
+            // must not replace other subpictures in a multi-layer OLS.
+            let targets = |id| {
+                if self
+                    .map
+                    .layers(id)
+                    .or(self.layers)
+                    .is_some_and(|mask| mask & !self.single == 0)
+                {
+                    &[][..]
+                } else {
+                    group.subpicture_ids
+                }
+            };
+            let work = ids
+                .iter()
+                .map(|&id| parts(id).len().max(targets(id).len()).max(1))
+                .sum();
             content.charge(work)?;
             for &id in ids {
                 self.order
@@ -348,14 +368,15 @@ impl<'a> AuTiming<'a> {
             }
             // Charge the first association above even for a DUI-only
             // wrapper. Check each extra child before expanding its targets.
+            pending.clear();
             let regular = group.payloads().map(|(h, offset)| Ok((h, offset, None)));
             let duis = group
                 .decoding_units()
-                .map(|r| r.map(|(h, offset, info)| (h, offset, Some(info.dui_decoding_unit_idx))));
+                .map(|r| r.map(|(h, offset, info)| (h, offset, Some(info))));
             let mut pt = None;
             let mut sli = None;
             for (i, record) in regular.chain(duis).enumerate() {
-                let (header, offset, index) = record?;
+                let (header, offset, prefix) = record?;
                 if i != 0 {
                     content.charge(work)?;
                 }
@@ -374,12 +395,23 @@ impl<'a> AuTiming<'a> {
                 // Interned keys include payloadType and the complete logical
                 // bytes. Include every matching copy in this wrapper.
                 if self.cvs.is_some() && pt.is_some_and(|(_, v)| v == value) {
-                    bindings.record(offset);
+                    bindings.record_picture(offset);
+                }
+                if self.cvs.is_some()
+                    && let Some(prefix) = prefix
+                {
+                    pending.push(du::Pending {
+                        prefix,
+                        offset,
+                        size: header.size,
+                        value,
+                    });
                 }
                 for &id in ids {
                     let class = self.map.class(id);
                     let ids = parts(id);
-                    let scope = if let Some(index) = index {
+                    let scope = if let Some(prefix) = prefix {
+                        let index = prefix.dui_decoding_unit_idx;
                         let ols = self
                             .map
                             .entries
@@ -465,11 +497,11 @@ impl<'a> AuTiming<'a> {
                 }
             }
             if let (Some(cvs), Some(layers)) = (self.cvs.as_deref_mut(), self.layers)
-                && (group.timing.has_buffering_period() || pt.is_some())
+                && (group.timing.has_buffering_period() || pt.is_some() || !pending.is_empty())
             {
                 let layout = group
                     .buffering_period
-                    .map(VvcPictureTimingLayout::try_from)
+                    .map(picture::Layout::try_from)
                     .transpose()?;
                 for &id in ids {
                     let Some(limits) =
@@ -478,30 +510,36 @@ impl<'a> AuTiming<'a> {
                     else {
                         continue;
                     };
-                    // A singleton layer proves overlap for ordering above,
-                    // but cannot widen a partial BP in another layer.
-                    let subpics = if self.map.layers(id).unwrap_or(layers) & !self.single == 0 {
-                        &[][..]
-                    } else {
-                        group.subpicture_ids
-                    };
+                    let subpics = targets(id);
                     if group.timing.has_buffering_period() {
-                        // A malformed BP is local. Never decode a later PT
-                        // using this target's stale layout in its place.
-                        cvs.pt.set(id, subpics, layout)?;
+                        // A malformed BP invalidates only these targets.
+                        cvs.timing.set(id, subpics, layout)?;
                     }
-                    if let Some((source, value)) = pt {
-                        cvs.pt.visit(id, subpics, content, |current| {
-                            bindings.consider(current);
+                    let reads = usize::from(pt.is_some()) + pending.len();
+                    if reads > 0 {
+                        cvs.timing.visit(id, subpics, content, reads, |current| {
+                            bindings.consider(
+                                current.map(|c| c.picture),
+                                current.and_then(|c| c.decoding_unit),
+                            );
                             if let Some(layout) = current {
-                                self.pt.check(nal, source, value, layout, limits)?;
+                                if let Some((source, value)) = pt {
+                                    self.pt.check(nal, source, value, layout.picture, limits)?;
+                                }
+                                if let Some(dui) = layout.decoding_unit
+                                    && let Some(raw) = bytes.as_deref()
+                                {
+                                    for du in &pending {
+                                        self.dui.check(du, raw, dui, nal.header().temporal_id())?;
+                                    }
+                                }
                             }
                             Ok(())
                         })?;
                     }
                 }
             }
-            bindings.end_group();
+            bindings.end_group(pending.iter().map(|du| du.offset));
         }
         Ok(bindings.finish())
     }

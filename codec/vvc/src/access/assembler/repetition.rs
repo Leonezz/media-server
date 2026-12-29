@@ -6,9 +6,7 @@ mod timing;
 pub(in crate::access) use declarations::CvsDeclarations;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
-use crate::{
-    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax, access::VvcPictureTimingContext,
-};
+use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax, access::VvcTimingContext};
 use bytes::Bytes;
 use codec_h26x::{SeiPayload, VvcSeiMessages};
 use std::{borrow::Cow, collections::HashMap};
@@ -158,7 +156,7 @@ struct Content {
 
 impl Content {
     fn charge(&mut self, work: usize) -> VvcCodecResult<()> {
-        self.work += work;
+        self.work = self.work.saturating_add(work);
         if self.work > MAX_AU_TARGETS {
             return Err(WireCodecError::LengthOverflow {
                 value: self.work,
@@ -295,7 +293,7 @@ impl<'a> AuSei<'a> {
     pub(in crate::access) fn observe(
         &mut self,
         nal: &'a VvcNalUnit,
-    ) -> VvcCodecResult<Option<VvcPictureTimingContext>> {
+    ) -> VvcCodecResult<Option<VvcTimingContext>> {
         let VvcSyntax::Sei(messages) = nal.syntax() else {
             return Ok(None);
         };

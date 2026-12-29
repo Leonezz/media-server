@@ -924,7 +924,8 @@ fn vvc_picture_timing_follows_the_logical_nal_across_pes_boundaries() {
         stream_type::VVC,
         &[
             (&head[..], Some(BASE), None),
-            (&DU[214..336], None, None),
+            (&DU[214..227], None, None),
+            (&DU[227..336], None, None),
             (&tail[..], Some(BASE + 3_000), None),
         ],
     );
@@ -948,6 +949,15 @@ fn vvc_picture_timing_follows_the_logical_nal_across_pes_boundaries() {
         assert_eq!(
             whole.tree.find_by_path(path).unwrap().span,
             pt.span.shifted_bytes(offset)
+        );
+        let dui = inspect_lineage_node(&s, &stack.slots[3].siblings[i + 1]).unwrap();
+        assert_eq!(dui.raw_bytes.as_ref(), &DU[222..231]);
+        let path = "dui_du_cpb_removal_delay_increment";
+        let delay = dui.tree.find_by_path(path).unwrap();
+        assert_eq!(delay.span.effective_bits, 7);
+        assert_eq!(
+            whole.tree.find_by_path(path).unwrap().span,
+            delay.span.shifted_bytes(offset + 14)
         );
     }
 }

@@ -14,7 +14,7 @@ use codec_av2::{
 };
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcApsType, VvcAssemblyPosition, VvcConfig,
-    VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax, access::VvcPictureTimingContext,
+    VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax, access::VvcTimingContext,
     output::VvcPictureOutput,
 };
 use wire_codec::{
@@ -185,7 +185,7 @@ pub struct AssemblyIndex {
     // Only changed or excluded physical units need a selection decision.
     // Rewrites keep the recipe, never a second copy of the media.
     vvc_projection: imbl::HashMap<SubUnitId, VvcProjection>,
-    vvc_timing: imbl::HashMap<SubUnitId, VvcPictureTimingContext>,
+    vvc_timing: imbl::HashMap<SubUnitId, VvcTimingContext>,
     requested_vvc_operating_point: Option<crate::VvcOperatingPoint>,
     // A malformed AU start has no committed FrameAssembly to recover later.
     vvc_missing_zero: imbl::HashSet<FrameId>,
@@ -319,7 +319,7 @@ impl AssemblyIndex {
         self.vvc_projection.get(&unit).copied().unwrap_or_default()
     }
 
-    pub(crate) fn vvc_picture_timing(&self, unit: SubUnitId) -> Option<&VvcPictureTimingContext> {
+    pub(crate) fn vvc_timing(&self, unit: SubUnitId) -> Option<&VvcTimingContext> {
         self.vvc_timing.get(&unit)
     }
 
@@ -328,7 +328,7 @@ impl AssemblyIndex {
     pub(crate) fn bind_vvc_timing<'a>(
         &mut self,
         units: impl Iterator<Item = SubUnitId>,
-        context: impl Fn(usize) -> Option<&'a VvcPictureTimingContext>,
+        context: impl Fn(usize) -> Option<&'a VvcTimingContext>,
     ) {
         self.vvc_timing.extend(
             units
@@ -1691,7 +1691,7 @@ fn commit_vvc(draft: &mut IngestDraft, au: VvcAccessUnit<SubUnitId>, origins: &m
     draft
         .container_configs
         .video_assembly
-        .bind_vvc_timing(units.iter().map(|u| u.1), |i| au.picture_timing(i));
+        .bind_vvc_timing(units.iter().map(|u| u.1), |i| au.timing(i));
     commit_vvc_group(draft, au, group, origins);
 }
 

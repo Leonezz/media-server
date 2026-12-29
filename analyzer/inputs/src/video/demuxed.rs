@@ -357,7 +357,7 @@ impl DemuxedVideo {
                 let mut origins = previous
                     .map(|history| history.into_origins(unit))
                     .unwrap_or_default();
-                assembly.bind_vvc_timing(units.iter().copied(), |i| unit.picture_timing(i));
+                assembly.bind_vvc_timing(units.iter().copied(), |i| unit.timing(i));
                 assembly.bind_vvc_origins(&mut origins, unit, |i| units[i]);
                 self.vvc = Some(VvcHistory {
                     origins,

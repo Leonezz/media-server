@@ -209,7 +209,7 @@ impl Sums {
 pub(in crate::access) struct CvsBuffering {
     widths: Option<[u8; 5]>,
     schedules: Option<Arc<Sums>>,
-    pub(super) pt: super::picture::History,
+    pub(super) timing: super::picture::History,
     pub(super) sli: super::subpicture::History,
 }
 

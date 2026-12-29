@@ -8,7 +8,7 @@ use super::{
         pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
-    inspection::{PtIndex, VvcPictureTimingContext},
+    inspection::{TimingIndex, VvcTimingContext},
     layers::{LayerRules, bit},
     operating_point::{OperatingInfo, opi_unit},
     picture::OrderSyntax,
@@ -72,7 +72,7 @@ pub(super) struct PhysicalPu {
 /// one actually referenced by its first picture, even if the following
 /// picture has already replaced a slot in the splitter.
 pub struct VvcPhysicalAccessUnit<T> {
-    pub(super) timing: PtIndex,
+    pub(super) timing: TimingIndex,
     pub(super) units: Vec<(VvcNalUnit, T)>,
     pub(super) video: PhysicalVideo,
     pub(super) pictures: Vec<PhysicalPu>,
@@ -91,7 +91,7 @@ impl<T> VvcPhysicalAccessUnit<T> {
     }
 
     /// Timing evidence for an original NAL before OLS extraction or rewriting.
-    pub fn picture_timing(&self, index: usize) -> Option<&VvcPictureTimingContext> {
+    pub fn timing(&self, index: usize) -> Option<&VvcTimingContext> {
         self.timing.get(index)
     }
 
@@ -233,7 +233,7 @@ impl SourceSequence {
             .iter()
             .filter(|pu| pu.timing.sli.count == 1)
             .fold(absent, |m, pu| m | bit(pu.layer));
-        let mut timing = PtIndex::default();
+        let mut timing = TimingIndex::default();
         let mut contents = AuSei::new(
             if starts_cvs { layers } else { self.layers },
             single,

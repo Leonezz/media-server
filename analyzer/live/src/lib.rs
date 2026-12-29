@@ -923,6 +923,21 @@ mod tests {
             assert_eq!(node.span.byte_range(), 5..8);
             assert_eq!(node.span.effective_bits, 9);
             assert_eq!(view.tree.ebsp_escapes, [6]);
+            for (delta, bytes) in [(1, 222..231), (4, 257..264)] {
+                let id = frame.sub_units[offset + delta];
+                let lineage = s.resolve_lineage(EntityAnchor::SubUnit(id));
+                let dui = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
+                assert_eq!(dui.raw_bytes.as_ref(), &DU[bytes]);
+                let delay = dui
+                    .tree
+                    .find_by_path("dui_du_cpb_removal_delay_increment")
+                    .unwrap();
+                assert_eq!(delay.span.effective_bits, 7);
+                assert_eq!(
+                    delay.span.start,
+                    wire_codec::BitPos::new(4, if delta == 1 { 1 } else { 3 })
+                );
+            }
         }
     }
 

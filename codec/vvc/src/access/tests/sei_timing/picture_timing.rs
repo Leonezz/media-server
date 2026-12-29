@@ -186,16 +186,16 @@ fn all_rasl_constraint_uses_the_projected_ols_not_the_layer_carrying_pt() {
     }
 }
 
-fn trace_pt(
+pub(super) fn trace_pt(
     nal: &VvcNalUnit,
-    context: &VvcPictureTimingContext,
+    context: &VvcTimingContext,
 ) -> (
     std::sync::Arc<codec_h26x::VvcSeiMessages>,
     wire_codec::SyntaxTree,
 ) {
     use wire_codec::WireEncode;
     let bytes = nal.encode_to_bytes().unwrap();
-    let context = VvcNalContext::PictureTiming(context);
+    let context = VvcNalContext::Timing(context);
     let report = VvcInspectedNal::inspect_bytes_with(bytes.clone(), context);
     let ordinary =
         VvcInspectedNal::decode_wire_with(&mut ByteReader::from_bytes(bytes.clone()), context)
@@ -232,15 +232,15 @@ fn committed_pt_preserves_ebsp_in_both_readers_and_survives_detaching_tags() {
             .unwrap();
         assert_eq!(au.units(), physical.units());
         for index in 0..=picture.len() {
-            let context = au.picture_timing(index);
-            assert_eq!(context, physical.picture_timing(index));
-            assert_eq!(context.is_some(), index == pt);
+            let context = au.timing(index);
+            assert_eq!(context, physical.timing(index));
+            assert_eq!(context.is_some(), [pt, pt + 1, pt + 4].contains(&index));
         }
-        let context = au.picture_timing(pt).unwrap().clone();
+        let context = au.timing(pt).unwrap().clone();
         assert_eq!(retained.get_or_insert_with(|| context.clone()), &context);
         let heap = au.retained_heap_bytes();
         let detached = au.without_sources();
-        assert_eq!(detached.picture_timing(pt), Some(&context));
+        assert_eq!(detached.timing(pt), Some(&context));
         assert!(heap > context.retained_heap_bytes());
         let VvcSyntax::Sei(original) = detached.units()[pt].0.syntax() else {
             panic!()
@@ -272,7 +272,7 @@ fn committed_pt_preserves_ebsp_in_both_readers_and_survives_detaching_tags() {
         assert!(reader.push(n.clone(), i).unwrap().is_none());
     }
     let reset = reader.finish_access_unit().unwrap().unwrap();
-    assert!(reset.picture_timing(1).is_none());
+    assert!(reset.timing(1).is_none());
     assert_eq!(reset.units()[1].0, later[1]);
 }
 
@@ -286,7 +286,7 @@ fn projection_rebinds_promoted_payloads_in_their_own_coordinate_space() {
     let survey: VvcLayerSurvey = units.iter().map(VvcNalUnit::header).collect();
     let point = VvcOperatingPoint::try_new(0, 0).unwrap();
     let plan = survey.select(&source, Some(point), None).unwrap();
-    let (original, tree) = trace_pt(&units[7], source.picture_timing(7).unwrap());
+    let (original, tree) = trace_pt(&units[7], source.timing(7).unwrap());
     let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = &original.messages[0].data else {
         panic!()
     };
@@ -309,7 +309,7 @@ fn projection_rebinds_promoted_payloads_in_their_own_coordinate_space() {
         .enumerate()
         .find(|(_, (_, tag))| *tag == VvcExtractionSource::Rewritten(7))
         .unwrap();
-    let (sei, tree) = trace_pt(promoted, projected.picture_timing(at).unwrap());
+    let (sei, tree) = trace_pt(promoted, projected.timing(at).unwrap());
     assert_eq!(sei.messages[0].data, sn.nested.messages[0].data);
     assert_eq!(sei.messages[0].rbsp_offset, 2);
     assert_eq!(first_bit(&tree), BitPos::new(4, 0));
@@ -325,7 +325,7 @@ fn later_pu_uses_its_actual_array_index_after_discarded_nals() {
     let VvcOlsSelection::Layered(plan) = survey.select_ols(&source, None, None).unwrap() else {
         panic!()
     };
-    let original = source.picture_timing(12).unwrap().clone();
+    let original = source.timing(12).unwrap().clone();
     let mut reader = plan.assembler().unwrap();
     for (n, t) in plan.extract_au(source).unwrap() {
         if *t.original() == 12 {
@@ -346,11 +346,11 @@ fn later_pu_uses_its_actual_array_index_after_discarded_nals() {
     for (i, (n, t)) in projected.units().iter().enumerate() {
         assert_ne!(*t.original(), 99);
         if *t.original() == 12 {
-            assert_eq!(projected.picture_timing(i), Some(&original));
+            assert_eq!(projected.timing(i), Some(&original));
             assert_eq!(trace_pt(n, &original).0.messages[0].interpreted_bits, 10);
             found = true;
         } else {
-            assert!(projected.picture_timing(i).is_none());
+            assert!(projected.timing(i).is_none());
         }
     }
     assert!(found);
@@ -368,7 +368,7 @@ fn sparse_nested_offsets_never_assign_a_siblings_missing_layout() {
         .collect();
     units.insert(7, prefix(0, wrappers));
     let source = physical(units.clone()).unwrap();
-    let (sei, _) = trace_pt(&units[7], source.picture_timing(7).unwrap());
+    let (sei, _) = trace_pt(&units[7], source.timing(7).unwrap());
     assert_eq!(sei.messages.len(), 3);
     for (i, m) in sei.messages.iter().enumerate() {
         let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = &m.data else {
@@ -381,7 +381,7 @@ fn sparse_nested_offsets_never_assign_a_siblings_missing_layout() {
     }
 }
 
-fn grouped_context() -> (assembler::TimingOls, assembler::BpLimits) {
+pub(super) fn grouped_context() -> (assembler::TimingOls, assembler::BpLimits) {
     let stream = first(GROUPED, 4);
     let video =
         VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(stream[2].payload().clone()))
@@ -426,10 +426,7 @@ fn sparse_au_keeps_the_single_subpicture_scope_of_absent_layers() {
                 .unwrap()
                 .unwrap();
             if index == 1 {
-                assert_eq!(
-                    au.picture_timing(1 + usize::from(replace)).is_some(),
-                    !replace
-                );
+                assert_eq!(au.timing(1 + usize::from(replace)).is_some(), !replace);
             }
         }
     }

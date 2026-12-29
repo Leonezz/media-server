@@ -1,14 +1,33 @@
-//! H.266 D.4.1–D.4.2. A BP selects syntax only in its own OLS. Unlike
+//! H.266 D.4 and D.5. A BP selects syntax only in its own OLS. Unlike
 //! the D.2.2 payload agreement class this is an actual operation point.
 
 use super::super::{Content, MAX_AU_TARGETS};
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, access::VvcAccessUnitAssembler};
-use codec_h26x::{VvcPictureTiming, VvcPictureTimingLayout as Layout, VvcPictureTimingPayload};
+use codec_h26x::{
+    VvcBufferingPeriod, VvcDecodingUnitLayout, VvcPictureTiming, VvcPictureTimingLayout,
+    VvcPictureTimingPayload,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 use wire_codec::WireCodecError;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Layout {
+    pub(super) picture: VvcPictureTimingLayout,
+    pub(super) decoding_unit: Option<VvcDecodingUnitLayout>,
+}
+
+impl TryFrom<&VvcBufferingPeriod> for Layout {
+    type Error = WireCodecError;
+    fn try_from(bp: &VvcBufferingPeriod) -> Result<Self, Self::Error> {
+        Ok(Self {
+            picture: VvcPictureTimingLayout::try_from(bp)?,
+            decoding_unit: VvcDecodingUnitLayout::from_buffering_period(bp)?,
+        })
+    }
+}
 
 #[derive(Clone, Default)]
 struct Selection {
@@ -81,6 +100,7 @@ impl History {
         id: u16,
         parts: &[u16],
         content: &mut Content,
+        messages: usize,
         mut check: impl FnMut(Option<Layout>) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<()> {
         let Some(sel) = self.0.as_ref().and_then(|state| state.targets.get(&id)) else {
@@ -88,7 +108,9 @@ impl History {
             return check(None);
         };
         if parts.is_empty() {
-            content.charge(sel.parts.len())?;
+            // The direct targets were already charged. Also bound the
+            // Cartesian product with active local BP overrides.
+            content.charge(sel.parts.len().saturating_mul(messages))?;
             check(sel.whole)?;
             for &layout in sel.parts.values() {
                 check(layout)?;
@@ -172,7 +194,7 @@ impl Facts {
 pub(super) struct Decoder {
     // Content::intern has already checked byte equality, including EPBs
     // removed for comparison. Never repeat a large decode per OLS or DU.
-    parsed: HashMap<(usize, u8, Layout), Facts>,
+    parsed: HashMap<(usize, u8, VvcPictureTimingLayout), Facts>,
     bytes: usize,
 }
 
@@ -182,7 +204,7 @@ impl Decoder {
         nal: &VvcNalUnit,
         payload: VvcPictureTimingPayload,
         value: usize,
-        layout: Layout,
+        layout: VvcPictureTimingLayout,
         limits: Limits,
     ) -> VvcCodecResult<()> {
         use std::collections::hash_map::Entry;

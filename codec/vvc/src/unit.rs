@@ -247,7 +247,7 @@ impl VvcNalUnit {
     pub(crate) fn payload_syntax<C: ByteCursor>(
         c: &mut C,
         header: VvcNaluHeader,
-        timing: impl Fn(u32) -> Option<codec_h26x::VvcPictureTimingLayout>,
+        timing: impl Fn(u32) -> Option<codec_h26x::VvcTimingLayout>,
     ) -> VvcCodecResult<(VvcSyntax, u32)> {
         let f = &Self::F;
         let len = c.remaining();
@@ -292,7 +292,7 @@ impl VvcNalUnit {
                     f.payload,
                     header.nuh_layer_id.get(),
                     header.temporal_id(),
-                    |at| timing(at).map(codec_h26x::VvcTimingLayout::Picture),
+                    timing,
                 )?;
                 Ok((VvcSyntax::Sei(messages.into()), 0))
             }

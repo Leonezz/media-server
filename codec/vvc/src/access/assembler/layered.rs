@@ -8,7 +8,7 @@ use super::{
 use crate::access::{
     VvcAccessUnitSplitter, VvcDirectReference, VvcDpbParameters, VvcExtractionSource, VvcOlsPlan,
     VvcPhysicalAccessUnit,
-    inspection::{PtIndex, VvcPictureTimingContext},
+    inspection::{TimingIndex, VvcTimingContext},
 };
 use std::ops::Range;
 
@@ -27,7 +27,7 @@ struct Entry {
 /// and each PU has a half-open range within the ordered NAL array.
 #[derive(Clone, Debug)]
 pub struct VvcLayeredAccessUnit<T = ()> {
-    timing: PtIndex,
+    timing: TimingIndex,
     units: Vec<(VvcNalUnit, T)>,
     entries: Vec<Entry>,
     point: VvcOperatingPoint,
@@ -42,7 +42,7 @@ impl<T> VvcLayeredAccessUnit<T> {
         &self.units
     }
     /// Timing for a projected NAL in this AU's units() array.
-    pub fn picture_timing(&self, index: usize) -> Option<&VvcPictureTimingContext> {
+    pub fn timing(&self, index: usize) -> Option<&VvcTimingContext> {
         self.timing.get(index)
     }
 
@@ -308,7 +308,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         let mut prior = None;
         let mut units = Vec::with_capacity(au.units.len());
         let mut entries = Vec::with_capacity(au.pictures.len());
-        let mut timing = PtIndex::default();
+        let mut timing = TimingIndex::default();
         let mut input = au.units.into_iter().enumerate();
         for (i, pu) in au.pictures.iter().enumerate() {
             if self.ended || !self.plan.keep_picture(pu) {

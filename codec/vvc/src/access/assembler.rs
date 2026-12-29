@@ -3,7 +3,7 @@
 use super::{
     VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
     config::{ParameterSets, allocation, nal_bytes, same_vps_content},
-    inspection::{PtIndex, VvcPictureTimingContext},
+    inspection::{TimingIndex, VvcTimingContext},
     operating_point::{ExternalSelection, OperatingState},
 };
 use crate::{
@@ -342,7 +342,7 @@ pub struct VvcAssemblyPosition(Arc<()>);
 /// source tags. Only the assembler can construct an access unit.
 #[derive(Clone, Debug)]
 pub struct VvcAccessUnit<T = ()> {
-    timing: PtIndex,
+    timing: TimingIndex,
     units: Vec<(VvcNalUnit, T)>,
     picture: Picture,
     operating_point: VvcOperatingPoint,
@@ -393,7 +393,7 @@ impl<T> VvcAccessUnit<T> {
         self.units.into_iter().map(|(nal, _)| nal).collect()
     }
     /// Use the index in this AU's units(), not a source tag or a PU index.
-    pub fn picture_timing(&self, index: usize) -> Option<&VvcPictureTimingContext> {
+    pub fn timing(&self, index: usize) -> Option<&VvcTimingContext> {
         self.timing.get(index)
     }
 
@@ -851,7 +851,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         let kind = picture.header.nal_unit_type;
         let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
             || (!picture.mixed() && kind.is_idr());
-        let mut timing = PtIndex::default();
+        let mut timing = TimingIndex::default();
         if !self.layered {
             let layer = super::layers::bit(picture.header.nuh_layer_id);
             let multi = picture

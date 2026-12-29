@@ -151,6 +151,23 @@ fn vvc_picture_timing_uses_the_buffering_period_of_its_own_au_or_predecessor() {
             let nested = packet.tree.find_by_path(path).unwrap();
             assert_eq!(nested.span, direct.span.shifted_bytes(4));
         }
+        for (i, bit, value) in [(4, 1, 50), (7, 3, 0), (11, 1, 50), (14, 3, 0)] {
+            let unit = view(&s, EntityAnchor::SubUnit(SubUnitId(i)));
+            let packet = view(&s, EntityAnchor::Packet(PacketId(i)));
+            let path = "dui_du_cpb_removal_delay_increment";
+            let delay = unit.tree.find_by_path(path).unwrap();
+            assert_eq!(delay.value, SyntaxValue::UInt(value));
+            assert_eq!(delay.span.start, BitPos::new(4, bit));
+            assert_eq!(delay.span.effective_bits, 7);
+            assert_eq!(
+                unit.tree.node_at_bit(delay.span.start),
+                BitHit::Node(delay.id)
+            );
+            assert_eq!(
+                packet.tree.find_by_path(path).unwrap().span,
+                delay.span.shifted_bytes(4)
+            );
+        }
     }
 
     // The same payload after an unreadable replacement BP cannot borrow the
@@ -186,6 +203,16 @@ fn vvc_picture_timing_uses_the_buffering_period_of_its_own_au_or_predecessor() {
         let raw = view(&s, EntityAnchor::SubUnit(SubUnitId(i)));
         assert_eq!(raw.raw_bytes.as_ref(), &DU[208..218]);
         assert_eq!(raw.tree.find_by_path(path).is_some(), known);
+    }
+    for (i, known) in [(4, true), (7, true), (12, false), (15, false)] {
+        let unit = view(&s, EntityAnchor::SubUnit(SubUnitId(i)));
+        assert!(unit.tree.find_by_path("dui_decoding_unit_idx").is_some());
+        assert_eq!(
+            unit.tree
+                .find_by_path("dui_du_cpb_removal_delay_increment")
+                .is_some(),
+            known
+        );
     }
 }
 

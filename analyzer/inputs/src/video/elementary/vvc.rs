@@ -186,8 +186,8 @@ fn timing_context<'a>(session: &'a AnalysisSession, unit: &SubUnit) -> Option<Vv
         return None;
     }
     assemblies(session)?
-        .vvc_picture_timing(unit.id)
-        .map(VvcNalContext::PictureTiming)
+        .vvc_timing(unit.id)
+        .map(VvcNalContext::Timing)
 }
 
 pub(super) fn trace_indexed(raw: Bytes, ctx: IndexedUnit<'_>) -> Trace {

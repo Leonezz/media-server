@@ -11,7 +11,7 @@ mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};
 mod inspection;
 pub use inspection::{
-    VvcInspectedNal, VvcInspectedSyntax, VvcMissingContext, VvcNalContext, VvcPictureTimingContext,
+    VvcInspectedNal, VvcInspectedSyntax, VvcMissingContext, VvcNalContext, VvcTimingContext,
 };
 mod config;
 pub use config::VvcConfig;

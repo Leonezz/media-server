@@ -116,7 +116,7 @@ fn widths_and_each_delay_plus_offset_are_stable_only_within_the_cvs() {
     let stream = first(DU, 17);
     let (idr, p) = stream.split_at(10);
     assert_eq!(idr[2], period(WIDTHS, VALUES));
-    let check = |bp: VvcNalUnit, fail: bool, wider_pt: bool| {
+    let check = |bp: VvcNalUnit, fail: bool, wider: Option<usize>| {
         let mut next = p.to_vec();
         next.insert(0, bp.clone());
         let mut readers = Readers::default();
@@ -126,11 +126,21 @@ fn widths_and_each_delay_plus_offset_are_stable_only_within_the_cvs() {
         // A confirmed IDR starts a fresh CVS, also after a failed AU.
         let mut fresh = idr.to_vec();
         fresh[2] = bp;
-        if wider_pt {
+        if matches!(wider, Some(1 | 2)) {
             // The original PT still carries a 9 + 9 + 8 bit body. A
             // wider BP consumes its alignment bit as a display bit.
             readers.picture(&fresh, Some(3));
             fresh[3] = prefix(0, vec![1, 4, 0, 0, 0, 0x10]);
+        } else if wider == Some(3) {
+            // An 8-bit increment consumes the second DUI's presence
+            // flag. Its marker would then start a 16-bit output delay.
+            readers.picture(&fresh, Some(7));
+            fresh[4] = prefix(0, vec![130, 4, 0x99, 0x40, 0, 0x20]);
+            fresh[7] = prefix(0, vec![130, 2, 0x40, 8]);
+        } else if wider == Some(4) {
+            // A 17-bit output delay consumes the first DUI's marker.
+            readers.picture(&fresh, Some(4));
+            fresh[4] = prefix(0, vec![130, 4, 0xb2, 0x80, 0, 0x20]);
         }
         readers.picture(&fresh, None);
         // An independently retained checkpoint still has the original sums.
@@ -139,7 +149,7 @@ fn widths_and_each_delay_plus_offset_are_stable_only_within_the_cvs() {
         }
         assert_eq!(checkpoint.finish_access_unit().is_err(), fail);
     };
-    check(idr[2].clone(), false, false);
+    check(idr[2].clone(), false, None);
     // A new CVS can change a sum even without a preceding error or EOS.
     let mut updated = VALUES;
     updated[0] += 1;
@@ -151,14 +161,14 @@ fn widths_and_each_delay_plus_offset_are_stable_only_within_the_cvs() {
     for i in 0..WIDTHS.len() {
         let mut widths = WIDTHS;
         widths[i] += 1;
-        check(period(widths, VALUES), true, matches!(i, 1 | 2));
+        check(period(widths, VALUES), true, Some(i));
     }
     for i in (0..8).step_by(2) {
         let mut values = VALUES;
         values[i] += 1;
-        check(period(WIDTHS, values), true, false);
+        check(period(WIDTHS, values), true, None);
         values[i + 1] -= 1;
-        check(period(WIDTHS, values), false, false);
+        check(period(WIDTHS, values), false, None);
     }
 }
 
