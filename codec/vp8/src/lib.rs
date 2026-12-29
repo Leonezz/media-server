@@ -303,6 +303,165 @@ mod tests {
     }
 
     #[test]
+    fn vpcc_keeps_declared_cicp_codes_through_fallback_rejection_and_truncation() {
+        use wire_codec::{BitHit, NodeStatus, SyntaxValue, ValueStatus, WireInspect};
+        let input = [0, 31, 0x82, 0, 0, 1, 0, 0];
+        let plain = VpCodecConfigurationRecord::decode_exact(&input[..]).unwrap();
+        let report = VpCodecConfigurationRecord::inspect_slice(&input);
+        assert_eq!(report.parsed.unwrap(), plain);
+        assert_eq!(plain.colour_primaries, CicpColorPrimaries::Unspecified);
+        assert_eq!(
+            plain.transfer_characteristics,
+            CicpTransferCharacteristics::Unspecified
+        );
+        for (i, name) in [
+            "colourPrimaries",
+            "transferCharacteristics",
+            "matrixCoefficients",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let index = 3 + i;
+            let node = report.tree.find_by_path(name).unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(input[index].into()));
+            assert_eq!(
+                node.meaning.as_deref(),
+                Some(node.value_info().unwrap().label)
+            );
+            if i < 2 {
+                assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+            }
+
+            let mut rejected = input;
+            rejected[index] = 3;
+            let plain_err = VpCodecConfigurationRecord::decode_exact(&rejected[..]).unwrap_err();
+            let report = VpCodecConfigurationRecord::inspect_slice(&rejected);
+            assert_eq!(
+                report.parsed.unwrap_err().to_string(),
+                plain_err.to_string()
+            );
+            let invalid = report.tree.find_by_path(name).unwrap();
+            assert_eq!(invalid.span.byte_range(), index..index + 1);
+            assert_eq!(invalid.status, NodeStatus::Invalid);
+            assert_eq!(invalid.value, SyntaxValue::UInt(3));
+            assert_eq!(invalid.value_info().unwrap().status, ValueStatus::Reserved);
+            assert_eq!(report.tree.diagnostics[0].node_id, invalid.id);
+            assert_eq!(
+                report.tree.node_at_bit(invalid.span.start),
+                BitHit::Node(invalid.id)
+            );
+
+            let report = VpCodecConfigurationRecord::inspect_slice(&rejected[..index]);
+            assert!(report.parsed.is_err());
+            let cut = report.tree.find_by_path(name).unwrap();
+            assert_eq!(cut.status, NodeStatus::Truncated);
+            assert!(cut.value_info().is_none());
+        }
+    }
+
+    #[test]
+    fn vp_levels_publish_only_assignments_common_to_both_editions() {
+        use crate::vpcc::VpLevelPolicy::{AllowV1_0Undefined, StrictV1_1};
+        use wire_codec::{InspectLabel, InspectValues, RefRole, ValueKey, ValueStatus};
+
+        let codes = [10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62];
+        let table = VpLevel::TABLE;
+        assert_eq!(table.entries().len(), codes.len());
+        assert_eq!(VpLevel::default(), VpLevel::L1_0);
+        assert_eq!(VpLevel::Undefined.label(), "Undefined (VP-ISOBMFF 1.0)");
+        assert!(VpLevel::Undefined.value_info().is_none());
+        for spec in [
+            &media_standards::VP_ISOBMFF_1_0,
+            &media_standards::VP_ISOBMFF_1_1,
+        ] {
+            assert!(
+                table
+                    .refs
+                    .iter()
+                    .any(|r| r.spec == spec && r.role == RefRole::ValueTable)
+            );
+        }
+        for code in 0..=u8::MAX {
+            let common = codes.contains(&code);
+            let row = table.lookup(code.into());
+            assert_eq!(row.is_some(), common);
+            assert_eq!(VpLevel::try_from(code).is_ok(), common);
+            assert_eq!(StrictV1_1.parse(code).is_ok(), common);
+            assert_eq!(AllowV1_0Undefined.parse(code).is_ok(), common || code == 0);
+            if let Some(row) = row {
+                let level = VpLevel::try_from(code).unwrap();
+                assert_eq!(u8::from(level), code);
+                assert_eq!(row.key, ValueKey::Exact(code.into()));
+                assert_eq!(row.status, ValueStatus::Assigned);
+                assert_eq!(row.label, format!("{}.{}", code / 10, code % 10));
+                assert_eq!(row.label, level.label());
+                assert!(std::ptr::eq(row, level.value_info().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn vpcc_level_uses_the_same_table_in_bare_records_and_full_boxes() {
+        use crate::vpcc::VpLevelPolicy::{AllowV1_0Undefined, StrictV1_1};
+        use wire_codec::{
+            BitHit, BitSpan, InspectValues, NodeStatus, SyntaxValue, WireDecodeWith,
+            WireInspectWith,
+        };
+
+        for policy in [StrictV1_1, AllowV1_0Undefined] {
+            for code in [0, 9, 31, 255] {
+                let full = Bytes::from(vec![1, 0, 0, 0, 0, code, 0x82, 1, 1, 1, 0, 0]);
+                let bare = full.slice(4..);
+                let record = VpCodecConfigurationRecord::inspect_bytes_with(bare.clone(), policy);
+                let boxed = VpcCFullBox::inspect_bytes_with(full.clone(), policy);
+                let expected = policy.parse(code).map_err(|e| e.to_string());
+                let regular = VpCodecConfigurationRecord::decode_with_exact(bare, policy);
+                let wrapped = VpcCFullBox::decode_with_exact(full, policy);
+                for result in [
+                    regular.map(|r| r.level),
+                    wrapped.map(|b| b.record.level),
+                    record.parsed.map(|r| r.level),
+                    boxed.parsed.map(|b| b.record.level),
+                ] {
+                    assert_eq!(result.map_err(|e| e.to_string()), expected);
+                }
+                let expected = expected.ok();
+                for (tree, path, start) in
+                    [(&record.tree, "level", 1), (&boxed.tree, "record.level", 5)]
+                {
+                    let node = tree.find_by_path(path).unwrap();
+                    assert_eq!(node.span, BitSpan::from_byte_range(start, start + 1));
+                    assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+                    assert_eq!(node.value, SyntaxValue::UInt(code.into()));
+                    assert_eq!(node.meaning.as_deref(), expected.map(VpLevel::label));
+                    assert!(std::ptr::eq(
+                        node.desc.semantics.values.unwrap(),
+                        VpLevel::TABLE
+                    ));
+                    assert_eq!(node.value_info(), VpLevel::TABLE.lookup(code.into()));
+                    if expected.is_some() {
+                        assert_eq!(node.status, NodeStatus::Ok);
+                    } else {
+                        assert_eq!(node.status, NodeStatus::Invalid);
+                        assert_eq!(tree.diagnostics[0].node_id, node.id);
+                    }
+                }
+            }
+            let missing = Bytes::from_static(&[1, 0, 0, 0, 0]);
+            let record = VpCodecConfigurationRecord::inspect_bytes_with(missing.slice(4..), policy);
+            let boxed = VpcCFullBox::inspect_bytes_with(missing, policy);
+            assert!(record.parsed.is_err() && boxed.parsed.is_err());
+            for (tree, start) in [(&record.tree, 1), (&boxed.tree, 5)] {
+                let node = tree.find_by_path("level").unwrap();
+                assert_eq!(node.status, NodeStatus::Truncated);
+                assert_eq!(node.span, BitSpan::from_byte_range(start, start));
+                assert!(node.value_info().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn undefined_level_is_lossless_only_with_the_v1_0_policy() {
         use crate::vpcc::VpLevelPolicy;
         use bytes::BytesMut;

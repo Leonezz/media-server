@@ -648,6 +648,37 @@ mod tests {
                 "av01.0.13H.10.0.112.09.16.09.0"
             ))
         );
+        // The sample entry embeds a sequence header, the codec string spells
+        // the same codes in decimal. They must use the very same table rows.
+        let text = <Av01CodecStringParams as wire_codec::TextInspect>::inspect_text(
+            "av01.0.13H.10.0.112.09.16.09.0",
+        );
+        for (field, code, expected) in [
+            ("color_primaries", 9, "BT.2020"),
+            ("transfer_characteristics", 16, "PQ (SMPTE 2084)"),
+            ("matrix_coefficients", 9, "BT.2020 NCL"),
+        ] {
+            let path = format!(
+                "config_obus.av1_obu_stream.obu[0].sequence_header_obu.seq_bits.color_config.{field}"
+            );
+            let bits = report.tree.find_by_path(&path).unwrap();
+            let decimal = text.tree.find_by_path(field).unwrap();
+            assert_eq!(bits.value, wire_codec::SyntaxValue::UInt(code));
+            assert_eq!(bits.value, decimal.value);
+            assert_eq!(bits.span.effective_bits, 8);
+            assert_eq!(
+                report.tree.node_at_bit(bits.span.start),
+                BitHit::Node(bits.id)
+            );
+            let row = bits.value_info().unwrap();
+            assert_eq!(row.label, expected);
+            assert!(std::ptr::eq(row, decimal.value_info().unwrap()));
+            assert!(
+                bits.semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::H273_V1)
+            );
+        }
         let decoded_av1c = Av1CodecConfigurationRecord::decode_exact(av1c_bytes).unwrap();
         assert_eq!(decoded_av1c, av1c);
         assert_eq!(

@@ -49,6 +49,10 @@ mod tests {
             }
             assert_eq!(get(spec.publisher, spec.id, spec.edition), Some(spec));
         }
+        for spec in [&H273_V1, &H273_V4] {
+            let indexed = get(Publisher::ItuT, "ITU-T H.273", spec.edition).unwrap();
+            assert!(std::ptr::eq(indexed, spec));
+        }
         assert_eq!(editions(Publisher::ItuT, "ITU-T H.265").count(), 2);
         assert_eq!(get(Publisher::ItuT, "ITU-T H.265", "latest"), None);
         assert_eq!(get(Publisher::Ietf, "ITU-T H.265", H265_V10.edition), None);

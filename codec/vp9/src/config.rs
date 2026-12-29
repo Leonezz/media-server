@@ -151,6 +151,7 @@ pub struct Vp09CodecStringParams {
     pub profile: Vp9Profile,
     /// Two-digit decimal VP9 level code from the VP codec level table.
     #[wire(
+        values = VpLevel,
         reference(spec = media_standards::VP_ISOBMFF_1_0, role = value_table),
         note = "00 denotes Undefined only in the v1.0 binding."
     )]
@@ -162,14 +163,14 @@ pub struct Vp09CodecStringParams {
     #[wire(values = VpChromaSubsampling)]
     pub chroma_subsampling: VpChromaSubsampling,
     /// Two-digit decimal CICP colour primaries code point (defaults to 01 = BT.709 when omitted).
-    #[wire(reference(spec = media_standards::H273_V4, clause = "8.1", role = value_table))]
+    #[wire(values = CicpColorPrimaries)]
     pub colour_primaries: CicpColorPrimaries,
     /// Two-digit decimal CICP transfer characteristics code point (defaults to 01 = BT.709 when omitted).
-    #[wire(reference(spec = media_standards::H273_V4, clause = "8.2", role = value_table))]
+    #[wire(values = CicpTransferCharacteristics)]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// Two-digit decimal CICP matrix coefficients code point (defaults to 01 = BT.709 when omitted).
     #[wire(
-        reference(spec = media_standards::H273_V4, clause = "8.3", role = value_table),
+        values = CicpMatrixCoefficients,
         note = "Identity matrix (00) requires 4:4:4 chroma subsampling (03)."
     )]
     pub matrix_coefficients: CicpMatrixCoefficients,

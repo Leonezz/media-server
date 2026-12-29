@@ -52,6 +52,68 @@ mod tests {
     }
 
     #[test]
+    fn vp09_levels_resolve_numeric_pairs_and_keep_rejected_text_literal() {
+        use crate::config::{
+            VpLevel,
+            VpLevelPolicy::{AllowV1_0Undefined, StrictV1_1},
+        };
+        use wire_codec::{
+            BitHit, BitSpan, InspectValues, NodeStatus, SyntaxValue, TextInspectWith,
+        };
+
+        for policy in [StrictV1_1, AllowV1_0Undefined] {
+            for prefix in ["", "vp09."] {
+                for token in ["31", "00", "09", "0", "000", "031", "+0", ""] {
+                    let text = format!("{prefix}00.{token}.08");
+                    let plain = Vp09CodecStringParams::parse_text_with(&text, policy);
+                    let report = Vp09CodecStringParams::inspect_text_with(&text, policy);
+                    let node = report.tree.find_by_path("level").unwrap();
+                    assert!(std::ptr::eq(
+                        node.desc.semantics.values.unwrap(),
+                        VpLevel::TABLE
+                    ));
+                    let start = prefix.len() + 3;
+                    assert_eq!(
+                        node.span,
+                        BitSpan::from_byte_range(start, start + token.len())
+                    );
+                    assert_eq!(&text[node.span.byte_range()], token);
+                    if !token.is_empty() {
+                        assert_eq!(
+                            report.tree.node_at_bit(node.span.start),
+                            BitHit::Node(node.id)
+                        );
+                    }
+                    let expected = match (token, policy) {
+                        ("31", _) => Some(VpLevel::L3_1),
+                        ("00", AllowV1_0Undefined) => Some(VpLevel::Undefined),
+                        _ => None,
+                    };
+                    if let Some(level) = expected {
+                        let params = report.parsed.unwrap();
+                        assert_eq!(params, plain.unwrap());
+                        assert_eq!(params.level, level);
+                        let raw = u64::from(level.as_u8());
+                        assert_eq!(node.value, SyntaxValue::UInt(raw));
+                        assert_eq!(node.status, NodeStatus::Ok);
+                        assert_eq!(node.meaning.as_deref(), Some(level.label()));
+                        assert_eq!(node.value_info(), VpLevel::TABLE.lookup(raw));
+                    } else {
+                        assert_eq!(
+                            report.parsed.unwrap_err().to_string(),
+                            plain.unwrap_err().to_string()
+                        );
+                        assert_eq!(node.status, NodeStatus::Invalid);
+                        assert_eq!(node.value, SyntaxValue::Text(token.into()));
+                        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+                        assert!(node.value_info().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vp09_fields_preserve_declared_levels_and_distinguish_invalid_values() {
         use wire_codec::{BitHit, NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};
@@ -114,6 +176,49 @@ mod tests {
                 );
                 assert!(!format!("{err} {err:?}").contains("PRIVATE"));
             }
+        }
+    }
+
+    #[test]
+    fn vp09_and_vpcc_refer_to_the_same_colour_assignments() {
+        use crate::config::VpCodecConfigurationRecord;
+        use wire_codec::{SyntaxValue, TextInspect, ValueStatus, WireInspect};
+
+        let input = "vp09.00.31.08.01.22.18.15.00";
+        let text = Vp09CodecStringParams::inspect_text(input);
+        let bytes = VpCodecConfigurationRecord::inspect_slice(&[0, 31, 0x82, 22, 18, 15, 0, 0]);
+        let params = text.parsed.unwrap();
+        assert_eq!(params, input.parse().unwrap());
+        assert_eq!(params, bytes.parsed.unwrap().into());
+        for (field, wire, code, status) in [
+            (
+                "colour_primaries",
+                "colourPrimaries",
+                22,
+                ValueStatus::Assigned,
+            ),
+            (
+                "transfer_characteristics",
+                "transferCharacteristics",
+                18,
+                ValueStatus::Assigned,
+            ),
+            (
+                "matrix_coefficients",
+                "matrixCoefficients",
+                15,
+                ValueStatus::Reserved,
+            ),
+        ] {
+            let a = text.tree.find_by_path(field).unwrap();
+            let b = bytes.tree.find_by_path(wire).unwrap();
+            assert_eq!(a.value, SyntaxValue::UInt(code));
+            assert_eq!(a.value, b.value);
+            assert_eq!(a.value_info().unwrap().status, status);
+            assert!(std::ptr::eq(
+                a.value_info().unwrap(),
+                b.value_info().unwrap()
+            ));
         }
     }
 

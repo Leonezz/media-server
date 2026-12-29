@@ -17,9 +17,10 @@
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectReport, StructSchema,
-    WireDecode, WireDecodeWith, WireEncode, WireEncodeWith, WireInspect, WireInspectWith,
-    WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, FieldSpec, InspectLabel, InspectReport,
+    InspectValues, RefRole, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable,
+    WireCodecError, WireCodecResult, WireDecode, WireDecodeWith, WireEncode, WireEncodeWith,
+    WireInspect, WireInspectWith, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -99,50 +100,77 @@ impl VpLevelPolicy {
     }
 }
 
-/// VP Codec ISO Media File Format Binding level table. Plain conversions
-/// use v1.1. An explicit policy is required for the v1.0 undefined code.
-#[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VpLevel {
-    Undefined = 0,
+// The binding edition is not signalled in the box or codec string. Publish
+// only the common assignments. A compatible reader can still label an accepted
+// v1.0 zero without giving that meaning to a rejected v1.1 zero.
+macro_rules! vp_levels {
+    ($($(#[$attr:meta])* $level:ident = $code:literal => $label:literal,)+) => {
+        /// VP-ISOBMFF coding level. Plain conversions use v1.1.
+        /// An explicit policy is required for the v1.0 undefined code.
+        #[repr(u8)]
+        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum VpLevel {
+            Undefined = 0,
+            $($(#[$attr])* $level = $code,)+
+        }
+
+        impl VpLevel {
+            pub fn try_from_u8(val: u8) -> Vp8CodecResult<Self> {
+                match val {
+                    $($code => Ok(Self::$level),)+
+                    other => Err(Vp8CodecError::InvalidVpccLevel(other)),
+                }
+            }
+
+            pub const fn label(self) -> &'static str {
+                match self {
+                    Self::Undefined => "Undefined (VP-ISOBMFF 1.0)",
+                    $(Self::$level => $label,)+
+                }
+            }
+        }
+
+        impl InspectValues for VpLevel {
+            const TABLE: &'static ValueTable = {
+                static TABLE: ValueTable = ValueTable::new(
+                    "vpcc.level.common",
+                    &[
+                        media_standards::VP_ISOBMFF_1_0.reference(RefRole::ValueTable, None),
+                        media_standards::VP_ISOBMFF_1_1.reference(RefRole::ValueTable, None),
+                    ],
+                    &[$(ValueInfo {
+                        key: ValueKey::Exact(VpLevel::$level as u64),
+                        label: VpLevel::$level.label(),
+                        summary: Some(concat!("Declared VP level ", $label, " for all samples.")),
+                        status: ValueStatus::Assigned,
+                        refs: &[],
+                    },)+],
+                );
+                &TABLE
+            };
+        }
+    };
+}
+
+vp_levels! {
     #[default]
-    L1_0 = 10,
-    L1_1 = 11,
-    L2_0 = 20,
-    L2_1 = 21,
-    L3_0 = 30,
-    L3_1 = 31,
-    L4_0 = 40,
-    L4_1 = 41,
-    L5_0 = 50,
-    L5_1 = 51,
-    L5_2 = 52,
-    L6_0 = 60,
-    L6_1 = 61,
-    L6_2 = 62,
+    L1_0 = 10 => "1.0",
+    L1_1 = 11 => "1.1",
+    L2_0 = 20 => "2.0",
+    L2_1 = 21 => "2.1",
+    L3_0 = 30 => "3.0",
+    L3_1 = 31 => "3.1",
+    L4_0 = 40 => "4.0",
+    L4_1 = 41 => "4.1",
+    L5_0 = 50 => "5.0",
+    L5_1 = 51 => "5.1",
+    L5_2 = 52 => "5.2",
+    L6_0 = 60 => "6.0",
+    L6_1 = 61 => "6.1",
+    L6_2 = 62 => "6.2",
 }
 
 impl VpLevel {
-    pub fn try_from_u8(val: u8) -> Vp8CodecResult<Self> {
-        match val {
-            10 => Ok(Self::L1_0),
-            11 => Ok(Self::L1_1),
-            20 => Ok(Self::L2_0),
-            21 => Ok(Self::L2_1),
-            30 => Ok(Self::L3_0),
-            31 => Ok(Self::L3_1),
-            40 => Ok(Self::L4_0),
-            41 => Ok(Self::L4_1),
-            50 => Ok(Self::L5_0),
-            51 => Ok(Self::L5_1),
-            52 => Ok(Self::L5_2),
-            60 => Ok(Self::L6_0),
-            61 => Ok(Self::L6_1),
-            62 => Ok(Self::L6_2),
-            other => Err(Vp8CodecError::InvalidVpccLevel(other)),
-        }
-    }
-
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
@@ -164,29 +192,13 @@ impl VpLevel {
             _ => Self::L6_0,
         }
     }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Undefined => "Undefined (VP-ISOBMFF 1.0)",
-            Self::L1_0 => "1.0",
-            Self::L1_1 => "1.1",
-            Self::L2_0 => "2.0",
-            Self::L2_1 => "2.1",
-            Self::L3_0 => "3.0",
-            Self::L3_1 => "3.1",
-            Self::L4_0 => "4.0",
-            Self::L4_1 => "4.1",
-            Self::L5_0 => "5.0",
-            Self::L5_1 => "5.1",
-            Self::L5_2 => "5.2",
-            Self::L6_0 => "6.0",
-            Self::L6_1 => "6.1",
-            Self::L6_2 => "6.2",
-        }
-    }
 }
 
 impl InspectLabel for VpLevel {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(self.as_u8().into())
+    }
+
     fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
         Some(std::borrow::Cow::Borrowed(self.label()))
     }
@@ -332,6 +344,7 @@ pub struct VpCodecConfigurationRecord {
     pub profile: VpProfile,
     /// Level in tenths, or the explicit undefined code from VP-ISOBMFF 1.0.
     #[wire(
+        values = VpLevel,
         reference(spec = media_standards::VP_ISOBMFF_1_0, role = value_table),
         note = "Level 0 is Undefined in v1.0 and absent from v1.1."
     )]
@@ -360,19 +373,19 @@ pub struct VpCodecConfigurationRecord {
     /// CICP colour primaries code point specifying source chromaticity coordinates.
     #[wire(
         rename = "colourPrimaries",
-        reference(spec = media_standards::H273_V4, clause = "8.1", role = value_table)
+        values = CicpColorPrimaries
     )]
     pub colour_primaries: CicpColorPrimaries,
     /// CICP opto-electronic transfer characteristics code point.
     #[wire(
         rename = "transferCharacteristics",
-        reference(spec = media_standards::H273_V4, clause = "8.2", role = value_table)
+        values = CicpTransferCharacteristics
     )]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// CICP matrix coefficients code point for luma and chroma derivation.
     #[wire(
         rename = "matrixCoefficients",
-        reference(spec = media_standards::H273_V4, clause = "8.3", role = value_table),
+        values = CicpMatrixCoefficients,
         note = "Identity matrix (0) requires 4:4:4 chroma subsampling."
     )]
     pub matrix_coefficients: CicpMatrixCoefficients,
@@ -534,6 +547,31 @@ impl WireInspect for VpCodecConfigurationRecord {
     }
 }
 
+// A legacy zero in either primaries or transfer is interpreted as unspecified
+// by this reader. Keep that fallback separate from the declaration seen by
+// the cursor. Matrix zero is identity and does not use this rule.
+struct ColourDeclaration<T>(Option<T>);
+
+impl<T: InspectValues + InspectLabel> InspectLabel for ColourDeclaration<T> {
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        match &self.0 {
+            Some(typed) => typed.inspect_label(),
+            None => T::TABLE.lookup(0).map(|entry| entry.label.into()),
+        }
+    }
+}
+
+fn colour_with_zero_fallback<T>(c: &mut impl ByteCursor, field: FieldSpec) -> WireCodecResult<T>
+where
+    T: InspectValues + InspectLabel + TryFrom<u8, Error = WireCodecError> + Default,
+{
+    let declared = c.try_map_u8(field, |code| match code {
+        0 => Ok(ColourDeclaration(None)),
+        _ => T::try_from(code).map(|value| ColourDeclaration(Some(value))),
+    })?;
+    Ok(declared.0.unwrap_or_default())
+}
+
 impl WireInspectWith<VpLevelPolicy> for VpCodecConfigurationRecord {
     type Error = Vp8CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -555,23 +593,10 @@ impl WireInspectWith<VpLevelPolicy> for VpCodecConfigurationRecord {
                 let video_full_range_flag = b.bit(f.video_full_range_flag)?;
                 Ok((bit_depth, chroma_subsampling, video_full_range_flag))
             })?;
-        let colour_primaries = c.try_map_u8(f.colour_primaries, |cp_raw| {
-            if cp_raw == 0 {
-                Ok(CicpColorPrimaries::Unspecified)
-            } else {
-                CicpColorPrimaries::try_from_u8(cp_raw)
-            }
-        })?;
-        let transfer_characteristics = c.try_map_u8(f.transfer_characteristics, |tc_raw| {
-            if tc_raw == 0 {
-                Ok(CicpTransferCharacteristics::Unspecified)
-            } else {
-                CicpTransferCharacteristics::try_from_u8(tc_raw)
-            }
-        })?;
-        let matrix_coefficients = c.try_map_u8(f.matrix_coefficients, |v| {
-            CicpMatrixCoefficients::try_from_u8(v)
-        })?;
+        let colour_primaries = colour_with_zero_fallback(c, f.colour_primaries)?;
+        let transfer_characteristics = colour_with_zero_fallback(c, f.transfer_characteristics)?;
+        let matrix_coefficients =
+            c.try_map_u8(f.matrix_coefficients, CicpMatrixCoefficients::try_from_u8)?;
         let _init_data_size = c.try_map_u16_be(f.codec_initialization_data_size, |sz| {
             if sz != 0 {
                 return Err(Vp8CodecError::NonEmptyVpccCodecInitData(sz));
