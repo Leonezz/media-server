@@ -240,7 +240,7 @@ impl Target {
             let id = FrameId(record.ok_or(ProbeError::Usage(
                 "select --record, --picture, --display or --time",
             ))?);
-            let picture = match graph.displays_for_record(id).last() {
+            let picture = match graph.default_display(id) {
                 Some(event) => event.target.ok(),
                 None => graph.sole_reconstruction(id),
             };
@@ -267,7 +267,7 @@ impl Target {
             display: display.map(DisplayEventId).or_else(|| {
                 action
                     .is_none()
-                    .then(|| graph.displays_for_record(id).last().map(|e| e.id))
+                    .then(|| graph.default_display(id).map(|e| e.id))
                     .flatten()
             }),
         })
@@ -298,6 +298,11 @@ impl Target {
         });
         if let Some(id) = self.display {
             crate::output::display_release(&mut selection, s, id);
+            if let Some(record) = s.display_clock_record(id) {
+                crate::output::visual_fields(&mut selection, s, record);
+            }
+        } else {
+            crate::output::visual_fields(&mut selection, s, self.record);
         }
         if let Some(origin) = self.origin(s) {
             selection["origin_record"] = json!(origin);

@@ -902,6 +902,7 @@ fn matching_clocks_cannot_override_a_monotonic_sequence() {
 #[path = "edited_pair.rs"]
 mod pair;
 use pair::edited_pair;
+pub(super) use pair::pair_with_aspect_mismatch;
 
 #[test]
 fn complete_av2_pairs_final_colour_with_its_mask_before_applying_edits() {

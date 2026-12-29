@@ -86,6 +86,33 @@ fn visual_properties_follow_each_member_of_a_pair_and_its_sample_number() {
 }
 
 #[test]
+fn reordered_pair_preview_checks_the_last_display_instead_of_the_trigger() {
+    for delayed in [false, true] {
+        let bytes = av2_alpha::pair_with_aspect_mismatch(delayed);
+        let s = Inputs::from_bytes("paired.mp4", bytes, None).unwrap();
+        let graph = s.presentation();
+        let trigger = graph
+            .displays()
+            .iter()
+            .filter_map(|e| graph.action(e.trigger))
+            .rfind(|a| a.track == TrackId(0))
+            .unwrap()
+            .record;
+        let events: Vec<_> = graph.displays_for_record(trigger).collect();
+        assert_eq!(events.len(), 2);
+        let owner = s.display_clock_record(events[1].id).unwrap();
+        assert_ne!(trigger, owner);
+        assert_eq!(s.display_clock_record(events[0].id), Some(trigger));
+        assert_eq!(s.mp4_av2_preview_alpha(trigger).is_some(), delayed);
+        assert_eq!(s.mp4_av2_preview_alpha(owner).is_some(), !delayed);
+        assert_eq!(
+            record_preview_compatible(&s, s.frame(trigger).unwrap()),
+            !delayed
+        );
+    }
+}
+
+#[test]
 fn grouped_overlay_preserves_equivalent_fractions_on_the_displayed_mask_after_clipping() {
     use mp4_formats::boxes::{CleanApertureBox, PixelAspectRatioBox, SampleGroupDescriptionEntry};
 
@@ -152,9 +179,11 @@ fn grouped_overlay_preserves_equivalent_fractions_on_the_displayed_mask_after_cl
                 s.mp4_av2_preview_alpha(id),
                 (i != 1 || aligned).then_some(mask)
             );
+            // Both the second producer and the last record preview the
+            // second picture, whose matching mask is the final sample.
             assert_eq!(
                 record_preview_compatible(&s, s.frame(id).unwrap()),
-                i != 1 || aligned
+                !matches!(i, 1 | 11) || aligned
             );
         }
         for (id, scale) in [(colour[1], 1), (masks[11], 2)] {

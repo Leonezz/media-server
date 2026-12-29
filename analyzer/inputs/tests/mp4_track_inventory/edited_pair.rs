@@ -42,6 +42,44 @@ pub(super) fn pair_with_tail(edit: Option<i64>) -> Bytes {
     })
 }
 
+// The final record shows its own 40 ms picture, then releases the
+// preceding 80 ms one. Only one of the two has a non-square pixel ratio.
+pub(crate) fn pair_with_aspect_mismatch(delayed: bool) -> Bytes {
+    use mp4_formats::boxes::{
+        PixelAspectRatioBox, SampleGroupDescriptionBox, SampleGroupMapping, SampleToGroupBox,
+        SampleToGroupEntry,
+    };
+    pair_file(|movie| {
+        let table = &mut movie.tracks[0].mdia.minf.stbl;
+        table.sgpd.push(SampleGroupDescriptionBox {
+            full_header: FullBoxHeader::new(1, 0),
+            grouping_type: FourCC::PASR,
+            default_length: Some(8),
+            default_sample_description_index: None,
+            entries: vec![
+                PixelAspectRatioBox {
+                    h_spacing: 4,
+                    v_spacing: 3,
+                }
+                .try_into()
+                .unwrap(),
+            ],
+        });
+        table.sbgp.push(SampleGroupMapping::Runs(SampleToGroupBox {
+            full_header: FullBoxHeader::new(0, 0),
+            grouping_type: FourCC::PASR,
+            grouping_type_parameter: None,
+            entries: [false, delayed, !delayed]
+                .into_iter()
+                .map(|mismatch| SampleToGroupEntry {
+                    sample_count: 1,
+                    group_description_index: u32::from(mismatch),
+                })
+                .collect(),
+        }));
+    })
+}
+
 fn edit_list(segment_duration: u64, media_time: i64) -> EditBox {
     EditBox {
         elst: Some(EditListBox {

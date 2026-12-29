@@ -27,7 +27,7 @@ pub fn record_preview_compatible(
             && session.track_capabilities(frame.track_id).is_none_or(|c| {
                 c.indexed
                     && c.preview_compatible
-                    && (c.demux_supported || session.mp4_av2_preview_alpha(frame.id).is_some())
+                    && (c.demux_supported || session.mp4_av2_default_alpha(frame.id).is_some())
             })
             && (if frame.codec == crate::codecs::VVC {
                 session
@@ -88,7 +88,7 @@ fn embedded_preview(
         return None;
     }
     let graph = session.presentation();
-    let Some(event) = graph.displays_for_record(record).last() else {
+    let Some(event) = graph.default_display(record) else {
         return ((auxiliary || mp4.embedded_alpha.contains_key(&record))
             && graph.sole_reconstruction(record).is_none())
         .then_some(false);

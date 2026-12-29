@@ -106,7 +106,7 @@ impl VideoSelection {
                     _ => graph.display(action.display?)?,
                 }
             }
-            Self::Default => match graph.displays_for_record(record).last() {
+            Self::Default => match graph.default_display(record) {
                 Some(display) => display,
                 None => {
                     return graph

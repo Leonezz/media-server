@@ -135,7 +135,7 @@ impl VideoStep {
             selection
         };
         let event = match selection {
-            VideoSelection::Default => graph.displays_for_record(id).last(),
+            VideoSelection::Default => graph.default_display(id),
             VideoSelection::Display(event) => graph.display(event),
             VideoSelection::Picture(picture) => graph.reconstruction_display(picture),
             VideoSelection::Action(action) => {

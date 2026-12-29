@@ -77,6 +77,9 @@ pub trait MovieInventory {
     /// Match the displayed colour sample to its opacity plane only when
     /// both samples' visual properties can be applied by the preview.
     fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId>;
+    /// Mask for the default preview of a visible record, or for the
+    /// reconstruction itself when it has no local release.
+    fn mp4_av2_default_alpha(&self, record: FrameId) -> Option<FrameId>;
     fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition>;
     fn mp4_descriptions(&self, id: TrackId) -> &[Mp4Description];
     fn mp4_description(&self, id: FrameId) -> Option<&Mp4Description>;
@@ -208,6 +211,22 @@ impl MovieInventory for AnalysisSession {
                 && self.mp4_visual_group_conflict(track).is_none()
         };
         (supported(track, colour) && supported(auxiliary, mask)).then_some(mask)
+    }
+
+    fn mp4_av2_default_alpha(&self, record: FrameId) -> Option<FrameId> {
+        // Only an explicit display selection can start on a decode-only
+        // sample outside an edit and use a visible picture it released.
+        if self
+            .mp4_video_projection(record)
+            .is_some_and(|edit| !edit.has_visible_interval())
+        {
+            return None;
+        }
+        let colour = match self.presentation().default_display(record) {
+            Some(event) => self.display_clock_record(event.id)?,
+            None => record,
+        };
+        self.mp4_av2_preview_alpha(colour)
     }
 
     fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack> {

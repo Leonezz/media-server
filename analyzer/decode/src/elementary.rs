@@ -1206,13 +1206,18 @@ impl PictureDecoder for Av2Decoder {
         frame: &MediaFrame,
         purpose: DecodePurpose,
     ) -> bool {
-        // A decode-only instruction outside an edit may release a visible
-        // picture. Only that explicit occurrence can use its owner's mask.
-        let clock = match purpose {
-            DecodePurpose::Display(id) => s.display_clock_record(id),
-            _ => Some(frame.id),
-        };
-        clock.and_then(|id| s.mp4_av2_preview_alpha(id)).is_some()
+        match purpose {
+            DecodePurpose::Display(id) => s
+                .display_clock_record(id)
+                .and_then(|clock| s.mp4_av2_preview_alpha(clock)),
+            DecodePurpose::Picture(_) | DecodePurpose::Preview(Some(_)) => {
+                s.mp4_av2_preview_alpha(frame.id)
+            }
+            DecodePurpose::Preview(None) | DecodePurpose::Thumbnail | DecodePurpose::Analysis => {
+                s.mp4_av2_default_alpha(frame.id)
+            }
+        }
+        .is_some()
     }
 
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {

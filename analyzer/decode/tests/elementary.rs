@@ -1549,6 +1549,84 @@ fn av2_an_excluded_instruction_can_release_a_visible_colour_and_opacity_pair() {
 }
 
 #[test]
+fn av2_default_alpha_checks_the_selected_display_for_reordered_aspect_ratios() {
+    use analyzer_inputs::TrackId;
+    for delayed_mismatch in [true, false] {
+        let s = open(
+            "mismatch.mp4",
+            pair::pair_with_aspect_mismatch(delayed_mismatch),
+        );
+        let graph = s.presentation();
+        let trigger = graph
+            .displays()
+            .iter()
+            .filter_map(|e| graph.action(e.trigger))
+            .rfind(|a| a.track == TrackId(0))
+            .unwrap()
+            .record;
+        let displays: Vec<_> = graph.displays_for_record(trigger).collect();
+        let [direct, released] = displays[..] else {
+            panic!("Expected two displays")
+        };
+        let owner = s.display_clock_record(released.id).unwrap();
+        assert_ne!(owner, trigger);
+        let mut video = playback().video();
+        // The primary action and both picture requests stay on their own
+        // samples. Only the default and thumbnail select the last release.
+        for (id, selection, available) in [
+            (
+                trigger,
+                VideoSelection::Display(direct.id),
+                delayed_mismatch,
+            ),
+            (
+                trigger,
+                VideoSelection::Action(direct.trigger),
+                delayed_mismatch,
+            ),
+            (
+                trigger,
+                VideoSelection::Picture(direct.target.unwrap()),
+                delayed_mismatch,
+            ),
+            (
+                owner,
+                VideoSelection::Picture(released.target.unwrap()),
+                !delayed_mismatch,
+            ),
+        ] {
+            let state = video.decode_selection(&s, id, selection, || false);
+            if available {
+                let image = ready(state);
+                assert!(image.planes.alpha().is_some());
+                assert_eq!(image.pts_ms, s.frame(id).unwrap().pts_ms);
+            } else {
+                assert!(matches!(state, DecodeState::Undecodable { .. }));
+            }
+        }
+        let explicit =
+            video.decode_selection(&s, trigger, VideoSelection::Display(released.id), || false);
+        let preview = video.decode_cancellable(&s, trigger, || false);
+        let thumb = video.decode_thumbnail(&s, trigger, || false);
+        let (scan, _) = video.decode_for_scan(&s, trigger, || false);
+        if delayed_mismatch {
+            for state in [explicit, preview, thumb, scan] {
+                assert!(matches!(state, DecodeState::Undecodable { .. }));
+            }
+        } else {
+            let expected = ready(explicit);
+            assert!(expected.planes.alpha().is_some());
+            for image in [ready(preview), ready(thumb), ready(scan)] {
+                assert_eq!(image.pts_ms, 80);
+                assert!(image.planes.as_u8() == expected.planes.as_u8());
+                assert!(image.planes.alpha() == expected.planes.alpha());
+            }
+        }
+        assert_eq!(video.supports_thumbnail(&s, trigger), !delayed_mismatch);
+    }
+}
+
+#[test]
 fn av2_complete_mp4_replays_the_terminal_pair_on_the_edited_colour_clock() {
     use analyzer_inputs::{
         ByteSource, InputOptions, MovieInventory, formats, presentation::DisplayRelease,

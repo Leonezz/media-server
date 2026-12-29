@@ -148,7 +148,7 @@ impl PictureTarget {
                     .ok_or("The selected action does not belong to this record")?;
                 action.display.and_then(|event| graph.display(event))
             }
-            _ => graph.displays_for_record(id).last(),
+            _ => graph.default_display(id),
         }
         .ok_or("No display for this selection. Hidden pictures only update decoder state")?;
         let mut target = Self::reconstruction(s, event.target?)?;

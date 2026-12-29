@@ -375,6 +375,12 @@ impl PresentationIndex {
             .filter(|event| !self.is_auxiliary_display(event.id))
     }
 
+    /// The last independent occurrence released here. Its clock and visual
+    /// properties can belong to an earlier sample, even for a single release.
+    pub fn default_display(&self, record: FrameId) -> Option<&DisplayEvent> {
+        self.displays_for_record(record).last()
+    }
+
     /// Bind the auxiliary role to the instruction's first unit before indexing it.
     pub fn mark_auxiliary(&mut self, first: SubUnitId, plane: AuxiliaryPlane) {
         self.auxiliary.insert(first, plane);

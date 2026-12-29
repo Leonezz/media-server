@@ -24,7 +24,9 @@ pub(crate) enum VideoIssue {
     Corrupted,
     #[error("Error propagated from a damaged reference in GOP #{0}")]
     Propagated(u32),
-    #[error("Preview requires a separate alpha bitstream. Bitstream inspection is available.")]
+    #[error(
+        "Preview requires a compatible alpha sample for the selected picture. Bitstream inspection is available."
+    )]
     SeparateAlpha,
     #[error("No picture decoder for {codec} {kind}. Bitstream inspection is available.")]
     Unsupported { codec: String, kind: &'static str },

@@ -113,6 +113,15 @@ fn mp4_visual_groups_follow_the_display_instruction_not_the_releasing_record() {
             "{text}"
         );
     }
+    #[cfg(feature = "deep-analysis")]
+    for (selector, id) in [
+        ("--record", trigger.to_string()),
+        ("--picture", delayed["picture"].to_string()),
+        ("--display", delayed["display"].to_string()),
+    ] {
+        let pixel = report(&["video", "pixel", path, selector, &id, "--xy", "0,0"]);
+        assert_eq!(pixel["selection"]["mp4_visual_groups"], expected);
+    }
     let released = report(&["inspect", path, "--record", &trigger.to_string()]);
     assert!(released["selection"].get("mp4_visual_groups").is_none());
 }
