@@ -184,6 +184,24 @@ pub struct TnsFilter {
     pub coefficients: Vec<f32>,
 }
 
+impl TnsFilter {
+    // ISO/IEC 14496-3 §4.6.9.4. The largest supported order also
+    // bounds the LPC conversion and the synthesis delay line.
+    const MAIN_LONG_ORDER: usize = 20;
+    const OTHER_LONG_ORDER: usize = 12;
+    const SHORT_ORDER: usize = 7;
+
+    fn max_order(config: AacCoreConfig, short: bool) -> usize {
+        if short {
+            Self::SHORT_ORDER
+        } else if config.is_main() {
+            Self::MAIN_LONG_ORDER
+        } else {
+            Self::OTHER_LONG_ORDER
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct ChannelEvidence {
     /// Output index after rearranging elements into interleaved speaker order.

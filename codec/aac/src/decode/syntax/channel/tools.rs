@@ -75,7 +75,7 @@ use crate::decode::TnsFilter;
     order,
     clause = "4.6.9",
     constraint = "4.6.9",
-    note = "3 bits for EIGHT_SHORT, 5 bits for long windows; max 12 for AAC-LC.",
+    note = "3 bits for EIGHT_SHORT. Long windows use 5 bits, up to order 20 for Main or 12 otherwise.",
     doc = "LPC filter order (number of reflection coefficients) for this TNS filter."
 )]
 #[wire_transient(
@@ -205,7 +205,7 @@ pub(super) fn tns(
                     let lines = line(bottom)..line(top);
                     let offset = input.pos;
                     let order = input.read(b, f.order, if short { 3 } else { 5 })?;
-                    if order > 12 {
+                    if usize::from(order) > TnsFilter::max_order(input.config, short) {
                         return Err(input.invalid(b, f.order, offset, order));
                     }
                     let (reverse, coefficients) = if order == 0 {
@@ -244,7 +244,7 @@ fn lpc(
 ) -> Result<Vec<f32>, DecodeError> {
     let f = &Fields::F;
     let width = resolution - u32::from(compress);
-    let mut coefficients = [0.; 12];
+    let mut coefficients = [0.; TnsFilter::MAIN_LONG_ORDER];
     for i in 0..usize::from(order) {
         let k = b.scope_indexed(f.coefficient, i as u32, |b| {
             let value = b.signed_bits(f.coef, width)?;
