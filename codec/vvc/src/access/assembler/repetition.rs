@@ -1,12 +1,14 @@
 //! H.266 V4 D.2.2. Repetitions are limited per physical PU. Content
 //! agreement is checked per target over the complete multi-layer AU.
 
+mod alpha;
 mod declarations;
 mod depth;
 mod masks;
 mod regions;
 mod targets;
 mod timing;
+pub(in crate::access) use alpha::ActivePictures;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
 pub(in crate::access) use masks::MaskPicture;
@@ -752,6 +754,9 @@ impl<'a> AuSei<'a> {
                     check_grain(pictures, whole, depths)?;
                 }
                 self.targets.grain.insert(layers, whole, source, grain);
+            }
+            if let Some(update) = messages.alpha_channel_at(header, offset) {
+                self.targets.alpha.insert(layers, whole, source, update);
             }
             if let Some(info) = messages.annotated_regions_at(header, offset) {
                 if let Some(summary) = info.summary() {

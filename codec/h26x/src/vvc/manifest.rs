@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{VvcAlphaUse, VvcScalabilityDimensionInfo, VvcSeiMessages, repetition};
+use super::{VvcAlphaSignal, VvcScalabilityDimensionInfo, VvcSeiMessages, repetition};
 use super::{VvcPayloadSyntax, VvcSei, VvcSeiPayload};
 use crate::{SeiData, SeiPayload, SeiReader, content_light, mastering_display};
 use wire_codec::{
@@ -427,6 +427,7 @@ pub enum VvcSeiDeclaration {
     /// layer is implicit in the scalable nesting syntax.
     AlphaChannel {
         additional_layers: u64,
+        update: VvcAlphaSignal,
     },
 }
 
@@ -434,7 +435,9 @@ impl VvcSeiDeclaration {
     /// Target layers of ACI, DRI or OMI, including the containing NAL layer.
     pub fn auxiliary_layers(&self, nal_layer_id: u8) -> Option<u64> {
         match *self {
-            Self::AlphaChannel { additional_layers }
+            Self::AlphaChannel {
+                additional_layers, ..
+            }
             | Self::ObjectMaskInfo {
                 additional_layers, ..
             }
@@ -476,14 +479,10 @@ fn direct(h: SeiPayload, offset: u32, data: &SeiData<VvcSeiPayload>) -> Option<R
             additional_layers: 0,
             update: value.as_ref().map(super::VvcObjectMaskInfo::summary),
         },
-        SeiData::Codec(VvcSeiPayload::AlphaChannel(aci))
-            if !aci
-                .is_some_and(|a| matches!(a.alpha_channel_use_idc, VvcAlphaUse::Reserved(_))) =>
-        {
-            VvcSeiDeclaration::AlphaChannel {
-                additional_layers: 0,
-            }
-        }
+        SeiData::Codec(VvcSeiPayload::AlphaChannel(aci)) => VvcSeiDeclaration::AlphaChannel {
+            additional_layers: 0,
+            update: VvcAlphaSignal::from_message(*aci)?,
+        },
         _ => return None,
     };
     Some((h, offset, value))
@@ -509,7 +508,9 @@ fn declarations(
                 .filter_map(|m| direct(m.header, m.rbsp_offset, &m.data))
                 .chain(inner.omitted_declarations.iter().cloned())
                 .map(move |(h, offset, mut item)| {
-                    if let VvcSeiDeclaration::AlphaChannel { additional_layers }
+                    if let VvcSeiDeclaration::AlphaChannel {
+                        additional_layers, ..
+                    }
                     | VvcSeiDeclaration::ObjectMaskInfo {
                         additional_layers, ..
                     }

@@ -3,10 +3,10 @@
 use super::{
     VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
-        BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-        DrapTargets, MaskPicture, PictureTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit,
-        check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
-        pic_size_in_ctbs,
+        ActivePictures, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting,
+        DepthBindings, DrapTargets, MaskPicture, PictureTargets, PuSei, SdiBinding, SliLayer,
+        TimingOls, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
+        check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
@@ -136,6 +136,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// A source alone does not establish whole-picture applicability.
     pub fn film_grain_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.grain.source(layer, true)
+    }
+    /// ACI carrier and its RBSP payload offset before filtering or
+    /// rewriting the AU. Includes cancellation and partial coverage.
+    pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.alpha.source(layer, true)
     }
 
     /// Effective whole-picture DRI for this source layer in decoding order.
@@ -412,10 +417,13 @@ impl SourceSequence {
         }
         let previous_error = starts_cvs.then(|| self.finish_cvs().err()).flatten();
         let selected = video.vps.as_ref().filter(|_| self.selected.is_some());
-        if let Err((i, error)) =
-            self.declarations
-                .check(&units, starts_cvs, layers, selected, &mut pictures)
-        {
+        if let Err((i, error)) = self.declarations.check(
+            &units,
+            starts_cvs,
+            layers,
+            selected,
+            ActivePictures::Physical(&mut pictures),
+        ) {
             at(&units[i].1);
             return Err(error);
         }

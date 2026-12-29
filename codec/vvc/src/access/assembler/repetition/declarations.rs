@@ -2,15 +2,15 @@
 //! A declaration belongs to the whole source CVS,
 //! including SEI messages in NAL units that layer extraction can discard.
 
-use super::{Source, masks::MaskState, payload, rbsp};
+use super::{ActivePictures, Source, masks::MaskState, payload, rbsp};
 use crate::{
     VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType, VvcSyntax,
     access::{layers::bit, splitter::PhysicalPu},
 };
 use bytes::Bytes;
 use codec_h26x::{
-    VvcAuxiliaryId, VvcLayerRole, VvcManifestDescription, VvcScalabilityDimensionInfo,
-    VvcSeiDeclaration,
+    VvcAlphaSignal, VvcAuxiliaryId, VvcLayerRole, VvcManifestDescription,
+    VvcScalabilityDimensionInfo, VvcSeiDeclaration,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -216,15 +216,15 @@ impl CvsDeclarations {
         start: bool,
         layers: u64,
         selected_vps: Option<&VvcNalUnit>,
-        pictures: &mut [PhysicalPu],
+        mut pictures: ActivePictures<'_>,
     ) -> Result<(), (usize, VvcCodecError)> {
         if start {
-            *self = Self::from_au(units, true, layers, selected_vps, pictures)?;
+            *self = Self::from_au(units, true, layers, selected_vps, &mut pictures)?;
         } else {
-            for pu in pictures.iter().filter(|pu| pu.clvss) {
+            for pu in pictures.physical().iter().filter(|pu| pu.clvss) {
                 self.masks.restart(bit(pu.layer));
             }
-            self.visit(units, Pass::Following, layers, pictures)?;
+            self.visit(units, Pass::Following, layers, &mut pictures)?;
         }
         if selected_vps.is_none()
             && self
@@ -233,7 +233,7 @@ impl CvsDeclarations {
                 .as_ref()
                 .is_some_and(|s| s.auxiliary_layers(VvcAuxiliaryId::ObjectMask) != 0)
         {
-            self.masks.observe_depths(pictures);
+            self.masks.observe_depths(pictures.physical());
         }
         Ok(())
     }
@@ -246,7 +246,7 @@ impl CvsDeclarations {
         first: bool,
         layers: u64,
         selected_vps: Option<&VvcNalUnit>,
-        pictures: &mut [PhysicalPu],
+        pictures: &mut ActivePictures<'_>,
     ) -> Result<Self, (usize, VvcCodecError)> {
         let mut current = Self::default();
         // §7.4.2.4.2 requires the CVSS AU to carry every layer of the
@@ -281,12 +281,13 @@ impl CvsDeclarations {
         units: &[(VvcNalUnit, T)],
         pass: Pass,
         layers: u64,
-        pictures: &mut [PhysicalPu],
+        pictures: &mut ActivePictures<'_>,
     ) -> Result<(), (usize, VvcCodecError)> {
         let start = pass != Pass::Following;
         let mut targets = 0;
         let mut dependent_views = false;
         let mut alpha = false;
+        let mut alpha_depths = None;
         let mut depth = false;
         let mut masks = false;
         let mut discarded = 0;
@@ -363,8 +364,31 @@ impl CvsDeclarations {
                             0,
                         )
                     };
-                self.observe((index, item), &data, start, aux_layers, layers, pictures)
-                    .map_err(|e| (index, e))?;
+                // Check each declaration, including updates for individual
+                // subpictures which need not carry equivalent contents.
+                if let VvcSeiDeclaration::AlphaChannel {
+                    update: VvcAlphaSignal::Signalled(info),
+                    ..
+                } = &item
+                    && let Some(sdi) = &self.sdi.value
+                    && alpha_depths
+                        .get_or_insert_with(|| pictures.alpha_depths(sdi))
+                        .contradicts(aux_layers, info.alpha_channel_bit_depth_minus8)
+                {
+                    return Err((
+                        index,
+                        VvcCodecError::picture("ACI bit depth differs from an associated picture"),
+                    ));
+                }
+                self.observe(
+                    (index, item),
+                    &data,
+                    start,
+                    aux_layers,
+                    layers,
+                    pictures.physical(),
+                )
+                .map_err(|e| (index, e))?;
             }
         }
         self.crei.check(units, start, targets)
@@ -539,7 +563,9 @@ mod tests {
             branch.prefixes.as_ref().unwrap(),
             history.prefixes.as_ref().unwrap()
         ));
-        branch.check::<()>(&[], true, 0, None, &mut []).unwrap();
+        branch
+            .check::<()>(&[], true, 0, None, ActivePictures::Unbound)
+            .unwrap();
         assert_eq!(branch.retained, 0);
         assert!(branch.prefixes.is_none());
         assert_eq!(

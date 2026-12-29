@@ -2,7 +2,9 @@
 //! A record is always relative to the target picture's entire AU.
 use super::{MaskInput, SdiBinding, Source, bit};
 use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
-use codec_h26x::{SeiPayload, VvcAnnotatedRegionsRef, VvcFilmGrainSignal, VvcSeiMessages};
+use codec_h26x::{
+    SeiPayload, VvcAlphaSignal, VvcAnnotatedRegionsRef, VvcFilmGrainSignal, VvcSeiMessages,
+};
 
 /// A missing update differs from a present one of uncertain scope.
 #[derive(Clone, Copy, Default)]
@@ -15,6 +17,7 @@ pub(crate) struct OutputSignals<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(in crate::access) alpha: Targets<VvcAlphaSignal>,
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) masks: Targets,
     pub(in crate::access) regions: Targets,
@@ -29,6 +32,7 @@ impl Default for PictureTargets {
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            alpha: Targets::new(present),
             grain: Targets::new(present),
             masks: Targets::new(present),
             regions: Targets::new(present),
@@ -36,7 +40,8 @@ impl PictureTargets {
     }
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
-        self.grain.retained_heap_bytes()
+        self.alpha.retained_heap_bytes()
+            + self.grain.retained_heap_bytes()
             + self.masks.retained_heap_bytes()
             + self.regions.retained_heap_bytes()
     }

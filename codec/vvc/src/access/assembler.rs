@@ -17,8 +17,9 @@ mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
-    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-    DrapTargets, MaskPicture, PictureTargets, PuSei, SdiBinding, SliLayer, TimingOls,
+    ActivePictures, AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting,
+    DepthBindings, DrapTargets, MaskPicture, PictureTargets, PuSei, SdiBinding, SliLayer,
+    TimingOls,
 };
 pub(crate) use repetition::{MaskGeometry, MaskInput, OutputSignals};
 
@@ -458,6 +459,13 @@ impl<T> VvcAccessUnit<T> {
     pub fn film_grain_update(&self) -> Option<(usize, u32)> {
         self.targets
             .grain
+            .source(self.picture.header.nuh_layer_id, false)
+    }
+    /// Local ACI in units() and its logical RBSP payload byte offset.
+    /// Includes cancellation and partial coverage, not earlier updates.
+    pub fn alpha_channel_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .alpha
             .source(self.picture.header.nuh_layer_id, false)
     }
     pub(crate) fn output_signals(&self) -> OutputSignals<'_> {
@@ -1047,10 +1055,13 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .config
                 .vps()
                 .filter(|_| matches!(self.operating.external, ExternalSelection::Exact(_)));
-            if let Err((i, error)) =
-                self.declarations
-                    .check(&self.units, start, layer, selected, &mut [])
-            {
+            if let Err((i, error)) = self.declarations.check(
+                &self.units,
+                start,
+                layer,
+                selected,
+                ActivePictures::Single(&picture.config),
+            ) {
                 at(&self.units[i].1);
                 return Err(error);
             }

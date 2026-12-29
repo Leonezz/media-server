@@ -74,6 +74,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn film_grain_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.grain.source(layer, false)
     }
+    /// Local ACI for this layer. The index addresses the entire AU, and
+    /// the offset the logical RBSP payload, even for a partial target.
+    pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.alpha.source(layer, false)
+    }
     pub(crate) fn mask_geometry(&self) -> super::MaskGeometry {
         super::MaskGeometry::new(&self.sdi, self.pictures().map(|pu| pu.config()))
     }
@@ -231,6 +236,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// A source alone does not establish whole-picture applicability.
     pub fn film_grain_update(&self) -> Option<(usize, u32)> {
         self.targets.grain.source(self.layer_id(), false)
+    }
+    /// Index in the entire AU and RBSP payload offset of a local ACI,
+    /// including cancellation and partial coverage.
+    pub fn alpha_channel_update(&self) -> Option<(usize, u32)> {
+        self.targets.alpha.source(self.layer_id(), false)
     }
     pub fn config(&self) -> &'a VvcConfig {
         &self.entry.picture.config

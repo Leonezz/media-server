@@ -5,7 +5,8 @@ use super::{
     VvcAccessUnitAssembler, VvcConfig, VvcOperatingPoint, VvcPhysicalAccessUnit,
     VvcVideoParameters,
     assembler::{
-        AuSei, CvsDeclarations, PuSei, TimingOls, aud_nal, check_au_size, check_non_vcl_header,
+        ActivePictures, AuSei, CvsDeclarations, PuSei, TimingOls, aud_nal, check_au_size,
+        check_non_vcl_header,
     },
     config::check_budget,
     layers::{SourceProfiles, bit},
@@ -578,8 +579,14 @@ impl VvcIndependentSubBitstream {
         contents.drap.check_whole().map_err(|(_, error)| error)?;
         // This stand-alone entry has one source AU. Check its declarations
         // before dropping any NAL. The splitter owns the cross-AU history.
-        CvsDeclarations::from_au(units, all_idr, actual_layers, None, &mut [])
-            .map_err(|(_, e)| e)?;
+        CvsDeclarations::from_au(
+            units,
+            all_idr,
+            actual_layers,
+            None,
+            &mut ActivePictures::Unbound,
+        )
+        .map_err(|(_, e)| e)?;
         Ok(refresh)
     }
 }

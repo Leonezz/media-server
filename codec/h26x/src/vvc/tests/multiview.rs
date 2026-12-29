@@ -16,10 +16,31 @@ fn alpha_declarations_keep_only_effective_targets_after_detail_omission() {
         let mut raw = [42, 1, 0x59].repeat(skip);
         raw.extend([165, 1, 0xc0]);
         raw.extend([133, 5, 0x08, 0x58, 165, 1, 0xc0]);
-        raw.extend([133, 4, 0x30, 165, 1, 0xc0]);
+        raw.extend([133, 7, 0x30, 165, 4, 4, 0, 32, 5]);
         raw.extend([165, 4, 0x70, 0, 0x7f, 0xd0]);
         raw.extend([165, 0, 0x80]);
         let sei = plain(Prefix, &raw).unwrap();
+        let signals = sei
+            .layer_payloads(2)
+            .filter_map(|(h, off, _, _)| Some((off, sei.alpha_channel_at(h, off)?)))
+            .collect::<Vec<_>>();
+        let base = 3 * skip as u32;
+        let ten = VvcAlphaSignal::Signalled(VvcAlphaChannel {
+            alpha_channel_use_idc: VvcAlphaUse::Straight,
+            alpha_channel_bit_depth_minus8: 2,
+            alpha_transparent_value: 0,
+            alpha_opaque_value: 1024,
+            alpha_channel_incr_flag: true,
+            alpha_channel_clip_type_flag: None,
+        });
+        assert_eq!(
+            signals,
+            [
+                (base + 2, VvcAlphaSignal::Cancelled),
+                (base + 9, VvcAlphaSignal::Cancelled),
+                (base + 15, ten),
+            ]
+        );
         assert_eq!(
             sei.declarations()
                 .filter_map(|(_, _, d)| d.auxiliary_layers(2))

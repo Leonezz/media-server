@@ -815,6 +815,23 @@ pub struct VvcAlphaChannel {
     pub alpha_channel_clip_type_flag: Option<bool>,
 }
 
+/// H.274 §8.23.2. An effective update, excluding reserved uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcAlphaSignal {
+    Cancelled,
+    Signalled(VvcAlphaChannel),
+}
+
+impl VvcAlphaSignal {
+    pub(super) fn from_message(value: Option<VvcAlphaChannel>) -> Option<Self> {
+        match value {
+            Some(v) if matches!(v.alpha_channel_use_idc, VvcAlphaUse::Reserved(_)) => None,
+            Some(v) => Some(Self::Signalled(v)),
+            None => Some(Self::Cancelled),
+        }
+    }
+}
+
 impl VvcAlphaChannel {
     pub(super) fn decode(b: &mut impl BitCursor) -> WireCodecResult<Option<Self>> {
         let f = Self::F;

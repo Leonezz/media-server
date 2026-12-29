@@ -31,7 +31,7 @@ pub use vvc::object_mask::{
     VvcObjectMasks,
 };
 pub use vvc::prefix::{
-    VvcAlphaChannel, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
+    VvcAlphaChannel, VvcAlphaSignal, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
     VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation, VvcDisplayTransform,
     VvcEquirectangularProjection, VvcExtendedDrap, VvcExtendedSar, VvcFieldInfo, VvcFrameFieldInfo,
     VvcFrameInfo, VvcFramePacking, VvcGuardBand, VvcGuardBandType, VvcPackingGrid, VvcPackingId,

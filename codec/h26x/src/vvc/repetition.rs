@@ -255,6 +255,40 @@ impl VvcSeiMessages {
         )
     }
 
+    fn omitted_declaration(&self, offset: u32) -> Option<&super::VvcSeiDeclaration> {
+        let n = self.omitted_declarations.partition_point(|m| m.1 < offset);
+        let (_, off, declaration) = self.omitted_declarations.get(n)?;
+        (*off == offset).then_some(declaration)
+    }
+
+    /// ACI at a logical RBSP payload offset, including explicit cancellation.
+    /// Ignore a reserved use (§8.23.2) even when the message is retained.
+    pub fn alpha_channel_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<super::VvcAlphaSignal> {
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::Prefix(PrefixSyntax::AlphaChannel)
+        ) {
+            return None;
+        }
+        self.signal_at(
+            offset,
+            |list| match list.omitted_declaration(offset)? {
+                super::VvcSeiDeclaration::AlphaChannel { update, .. } => Some(*update),
+                _ => None,
+            },
+            |data| match data {
+                SeiData::Codec(VvcSeiPayload::AlphaChannel(info)) => {
+                    super::VvcAlphaSignal::from_message(*info)
+                }
+                _ => None,
+            },
+        )
+    }
+
     /// Valid OMI at an offset returned by [`Self::layer_payloads`]. A missing
     /// record and an explicit cancellation carry different semantics.
     pub fn object_mask_at(
@@ -272,13 +306,12 @@ impl VvcSeiMessages {
         self.signal_at(
             offset,
             |list| {
-                let n = list.omitted_declarations.partition_point(|m| m.1 < offset);
-                let (_, off, super::manifest::VvcSeiDeclaration::ObjectMaskInfo { update, .. }) =
-                    list.omitted_declarations.get(n)?
+                let super::VvcSeiDeclaration::ObjectMaskInfo { update, .. } =
+                    list.omitted_declaration(offset)?
                 else {
                     return None;
                 };
-                (*off == offset).then_some(update.as_ref().map_or(Cancelled, Summary))
+                Some(update.as_ref().map_or(Cancelled, Summary))
             },
             |data| match data {
                 SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(info)) => {

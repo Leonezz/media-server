@@ -2,6 +2,7 @@
 use super::*;
 use codec_h26x::{VvcAuxiliaryId, VvcLayerRole};
 
+mod alpha;
 mod film_grain;
 mod masks;
 mod regions;
@@ -592,7 +593,7 @@ fn multiview_order_and_alpha_dependencies_survive_detail_omission() {
     // Layer 0 carries AUX_ALPHA for primary layer 1.
     let alpha = [208, 6, 5, 0, 4, 0, 0x41, 0];
     let cancel = [165, 1, 0xc0];
-    let value = [165, 4, 0, 0, 0x80, 0x78];
+    let value = [165, 4, 4, 0, 0x20, 5]; // ten-bit ACI, like the VTM SPS
     let reserved = [165, 4, 0x70, 0, 0x7f, 0xd0];
     for skip in [0, 4096] {
         let mut reader = VvcAccessUnitAssembler::default();
