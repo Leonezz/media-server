@@ -229,8 +229,12 @@ impl<T> Av2OutputOrder<T> {
             let first = frames.first()?;
             let stream = first.stream_id();
             let start = result.len();
+            if first.is_discarded() {
+                result.resize_with(start + frames.len(), Av2ImplicitOutputs::empty);
+                continue;
+            }
             let mut released = Vec::new();
-            if starts_interval(unit, first) {
+            if starts_interval(first) {
                 let state = self
                     .layers
                     .entry(stream)
@@ -277,11 +281,10 @@ impl<T> Av2OutputOrder<T> {
 
 // §5.18.2 resets OrderHint and makes all old slots of dependent layers
 // ineligible. With an independent M layer there may still be prior outputs.
-fn starts_interval(unit: &Av2TemporalUnit, frame: &Av2CodedFrame) -> bool {
+fn starts_interval(frame: &Av2CodedFrame) -> bool {
     let header = frame.header();
     let seq = frame.config().syntax();
-    unit.decode_step() == super::Av2DecodeStep::Restart
-        || header.obu_type == Kind::ClosedLoopKey
+    frame.starts_reconstruction()
         || (frame.info().restricted_prediction_switch == Some(true)
             && (0..=seq.prefix.max_mlayer_id).all(|m| seq.layer_present(m, header.mlayer_id())))
 }
@@ -311,8 +314,11 @@ pub(super) fn validate(
     // timecode validation until it is known, before publishing any frame.
     for frames in unit.extended_layers() {
         let first = &frames[0];
+        if first.is_discarded() {
+            continue;
+        }
         let layer = parameters.layer(first.header().xlayer_id());
-        if layer.output.is_none() && starts_interval(unit, first) {
+        if layer.output.is_none() && starts_interval(first) {
             layer.output = Some(Box::default());
         }
         for (index, frame) in frames.iter().enumerate() {

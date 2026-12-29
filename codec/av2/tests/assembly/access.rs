@@ -580,15 +580,12 @@ fn first_regular_after_open_access_discards_unknown_and_leading_slots() {
     let mut sources = Av2ReferenceSources::<u32>::default();
     let mut expected = Av2ReferenceState::default();
     for (unit, id, refs) in [
-        (&open, 44, vec![]),
-        (&before, 12, vec![]),
-        (&next, 60, vec![Some(44)]),
+        (&open, 44, Some(References(vec![]))),
+        (&before, 12, None),
+        (&next, 60, Some(References(vec![Some(44)]))),
     ] {
         assert_eq!(sources.snapshot().restore(), expected);
-        assert_eq!(
-            sources.observe(&unit.frames()[0], true, id),
-            Some(References(refs))
-        );
+        assert_eq!(sources.observe(&unit.frames()[0], true, id), refs);
         expected.observe(&unit.frames()[0], true);
     }
     assert_eq!(sources.snapshot().restore(), expected);

@@ -781,7 +781,14 @@ impl Av2 {
                 .map_err(av2::DecodeError::from)?
                 .ok_or("Missing complete AV2 temporal unit")?
         };
-        if unit.decode_step() != step {
+        // The first instruction can be leading even when a peer in the
+        // same temporal unit is active. Check its own reconstruction step.
+        let first = if unit.frames()[0].is_discarded() {
+            codec_av2::assembly::Av2DecodeStep::DiscardLeading
+        } else {
+            unit.decode_step()
+        };
+        if first != step {
             return Err(av2::DecodeError::MissingReference.into());
         }
         Ok(unit)

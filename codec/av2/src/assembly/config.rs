@@ -431,8 +431,19 @@ pub(super) struct Parameters {
     external: BTreeMap<u8, Layer>,
 }
 
+/// §§7.4.4, 7.4.6. This state follows the logical stream through MSDO
+/// permutations, including temporal units in which the stream is absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Entry {
+    #[default]
+    Fresh,
+    OpenStart,
+    Sequential,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Layer {
+    pub(super) entry: Entry,
     pub(super) references: crate::frame::Av2ReferenceState,
     pub(super) output: Option<Box<super::output::LayerOutput<metadata::OutputTimes>>>,
     pub(super) last_timecode: Option<crate::metadata::Av2ResolvedTimecode>,
@@ -945,6 +956,7 @@ impl Parameters {
         self.validate_pending_outputs()?;
         self.operating_points.begin_sequence(GLOBAL_XLAYER_ID);
         for layer in self.layers.values_mut() {
+            layer.entry = Entry::Fresh;
             layer.references = Default::default();
             layer.output = None;
             layer.last_timecode = None;
@@ -973,6 +985,7 @@ impl Parameters {
         if kind != Av2ObuType::ClosedLoopKey
             && let Some(layer) = self.layers.get_mut(&x)
         {
+            available.entry = layer.entry;
             available.references = std::mem::take(&mut layer.references);
             available.output = layer.output.take();
             available.last_timecode = layer.last_timecode.take();

@@ -85,13 +85,17 @@ impl<T: Clone> Av2ReferenceSources<T> {
     /// Observe once in decoding order. The first picture flag is per extended
     /// layer within the TU. Resolve before refresh, including when the current
     /// picture overwrites one of its own references. None means the selected
-    /// SEF source or the entire implicit reference list is unavailable.
+    /// SEF source or the entire implicit reference list is unavailable,
+    /// or the assembler discarded this leading picture.
     pub fn observe(
         &mut self,
         frame: &Av2CodedFrame,
         first_picture_in_tu: bool,
         producer: T,
     ) -> Option<Av2FrameSources<T>> {
+        if frame.is_discarded() {
+            return None;
+        }
         let before = self.snapshot.as_ref().map(|_| self.state.clone());
         self.state.prepare_frame(frame, first_picture_in_tu);
         let resolve = |slot: u8| {
@@ -323,8 +327,10 @@ impl Av2ReferenceState {
     /// Track a completed assembler frame for a subsequent contextual inspection.
     /// Use one state per `frame.stream_id()`. Discard it on discontinuity.
     pub fn observe(&mut self, frame: &Av2CodedFrame, first_picture_in_tu: bool) {
-        self.prepare_frame(frame, first_picture_in_tu);
-        self.commit_frame(frame, first_picture_in_tu);
+        if !frame.is_discarded() {
+            self.prepare_frame(frame, first_picture_in_tu);
+            self.commit_frame(frame, first_picture_in_tu);
+        }
     }
 
     /// Keep pre-switch releases separate from §7.23 overwrites. Both must be

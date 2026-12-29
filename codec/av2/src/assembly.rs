@@ -142,6 +142,7 @@ impl Av2LocatedObu {
 /// decoded picture and must not be counted as a new decode.
 #[derive(Debug, Clone)]
 pub struct Av2CodedFrame {
+    step: Av2DecodeStep,
     header: Av2ObuHeader,
     indices: Range<usize>,
     info: Av2FrameInfo,
@@ -170,6 +171,16 @@ pub struct Av2RemovalTimeBinding {
 }
 
 impl Av2CodedFrame {
+    /// §7.4.4. This leading picture is retained for inspection only.
+    /// Other streams in the same temporal unit can still produce pictures.
+    pub const fn is_discarded(&self) -> bool {
+        matches!(self.step, Av2DecodeStep::DiscardLeading)
+    }
+
+    pub(crate) const fn starts_reconstruction(&self) -> bool {
+        matches!(self.step, Av2DecodeStep::Restart)
+    }
+
     /// Layer declarations selected at the active sequence header, with their original sources.
     pub fn layer_selection(&self) -> Option<&crate::lcr::Av2LayerSelection> {
         self.layer_selection.as_ref()
@@ -331,6 +342,8 @@ impl Av2TemporalUnit {
         self.random_access
     }
     /// The action at this boundary for a decoder following the assembler.
+    /// Mixed units use `Continue`. Check [Av2CodedFrame::is_discarded]
+    /// when processing individual streams.
     pub const fn decode_step(&self) -> Av2DecodeStep {
         self.decode_step
     }
@@ -353,7 +366,7 @@ impl Av2TemporalUnit {
         let mut output = self
             .frames
             .iter()
-            .filter(|f| f.output() != Av2Output::NotOutput);
+            .filter(|f| !f.is_discarded() && f.output() != Av2Output::NotOutput);
         let first = output.next()?.display_size()?;
         output
             .all(|f| f.display_size() == Some(first))
@@ -415,7 +428,6 @@ impl AssemblyBudget {
 #[derive(Debug, Clone, Default)]
 pub struct Av2TemporalAssembler {
     last: Option<Av2AssemblyPosition>,
-    discard_leading: Option<u8>,
     pending: Vec<Av2LocatedObu>,
     encoded_len: usize,
     budget: AssemblyBudget,
@@ -489,33 +501,7 @@ impl Av2TemporalAssembler {
         obus: Vec<Av2LocatedObu>,
         bytes: usize,
     ) -> Av2CodecResult<Av2TemporalUnit> {
-        // §7.4.4 skips reconstruction, not syntax. The same per-layer HLS
-        // bank as sequential decoding isolates updates between leading TUs.
-        let discard = self.discard_leading.is_some_and(|x| {
-            obus.iter().filter(|r| r.obu.starts_frame()).all(|r| {
-                let h = r.obu.header();
-                h.xlayer_id() == x && crate::frame::leading(h.obu_type)
-            })
-        });
-        if discard {
-            return unit::assemble(obus, bytes, &mut self.parameters, true);
-        }
-        let mut unit = unit::assemble(obus, bytes, &mut self.parameters, false)?;
-        let first = &unit.frames[0];
-        let open = self.last.is_none()
-            && !unit.has_multistream_declaration()
-            && unit.random_access == Av2RandomAccess::OpenOrSwitch
-            && first.header().obu_type == Av2ObuType::OpenLoopKey
-            && unit.frames.iter().all(|f| {
-                let info = f.info();
-                info.ref_long_term_id.is_empty()
-                    && info.header_bits().is_some()
-                    && !info.missing_reference_history()
-            });
-        self.discard_leading = open.then(|| first.header().xlayer_id());
-        if open || unit.is_closed_random_access() {
-            unit.decode_step = Av2DecodeStep::Restart;
-        }
+        let unit = unit::assemble(obus, bytes, &mut self.parameters)?;
         output::validate(&mut self.parameters, &unit)?;
         Ok(unit)
     }
@@ -534,7 +520,6 @@ impl Av2TemporalAssembler {
             }
             Err(error) => {
                 self.last = None;
-                self.discard_leading = None;
                 self.parameters.discard_in_band();
                 Err(error)
             }
@@ -650,7 +635,6 @@ impl Av2TemporalAssembler {
         };
         let len = bounds.inspect_err(|_| {
             self.last = None;
-            self.discard_leading = None;
             self.pending.clear();
             self.encoded_len = 0;
             self.budget = AssemblyBudget::default();

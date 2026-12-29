@@ -84,7 +84,7 @@ pub struct ReconstructionHistory {
 fn restarting_layers(unit: &Av2TemporalUnit) -> u32 {
     unit.extended_layers()
         .map(|layer| &layer[0])
-        .filter(|f| f.header().obu_type == Av2ObuType::ClosedLoopKey)
+        .filter(|f| f.starts_reconstruction())
         .fold(0, |mask, f| mask | (1 << f.stream_id()))
 }
 
@@ -110,12 +110,6 @@ impl ReconstructionHistory {
         require_start: bool,
     ) -> Result<Self, DecodeError> {
         let mut reservations = previous.map(|h| h.reservations).unwrap_or_default();
-        if unit.decode_step() == Av2DecodeStep::DiscardLeading {
-            return Ok(Self {
-                position: unit.position(),
-                reservations,
-            });
-        }
         if unit.ends_previous_multistream() {
             reservations.fill(0);
         }
@@ -133,12 +127,11 @@ impl ReconstructionHistory {
         for layer in unit.extended_layers() {
             let first = &layer[0];
             let x = usize::from(first.stream_id());
-            if require_start
-                && reservations[x] == 0
-                && first.header().obu_type != Av2ObuType::ClosedLoopKey
-                && unit.decode_step() != Av2DecodeStep::Restart
-            {
+            if require_start && reservations[x] == 0 && !first.starts_reconstruction() {
                 return Err(DecodeError::MissingReference);
+            }
+            if first.is_discarded() {
+                continue;
             }
             let other = reservations.iter().sum::<u64>() - reservations[x];
             for frame in layer {
@@ -735,9 +728,6 @@ impl Decoder {
         {
             return Err(DecodeError::MissingReference);
         }
-        if unit.decode_step() == Av2DecodeStep::DiscardLeading {
-            return Ok(None);
-        }
         if index == 0 {
             if unit.ends_previous_multistream() {
                 self.layers.clear();
@@ -745,6 +735,9 @@ impl Decoder {
                 let restart = restarting_layers(unit);
                 self.layers.retain(|&x, _| restart & (1 << x) == 0);
             }
+        }
+        if frame.is_discarded() {
+            return Ok(None);
         }
         let x = frame.stream_id();
         self.layers
@@ -772,9 +765,7 @@ impl LayerDecoder {
         capture: Option<&mut Capture>,
     ) -> Result<Option<Picture>, DecodeError> {
         if self.active.is_none() {
-            if frame.header().obu_type != Av2ObuType::ClosedLoopKey
-                && unit.decode_step() != Av2DecodeStep::Restart
-            {
+            if !frame.starts_reconstruction() {
                 return Err(DecodeError::MissingReference);
             }
             let settings = Settings {

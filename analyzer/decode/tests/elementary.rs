@@ -494,6 +494,84 @@ fn an_ivf_record_can_contain_a_delimiter_and_the_previous_units_padding() {
         verify(&s, 3, 8, AV2_HASH);
     }
 }
+#[path = "../../../codec/av2/tests/support/open_multistream.rs"]
+mod open_multistream;
+
+#[test]
+fn av2_cold_open_preserves_each_streams_history_when_the_other_discards_leading_pictures() {
+    // Compute each digest from AVM v1.0.0 raw output in trigger order. In the
+    // late-join case the first stream keeps its two pending inter pictures.
+    for (name, raw, count, expected, digest) in [
+        (
+            "mixed.obu",
+            open_multistream::mixed(),
+            7,
+            &[3, 1, 5, 6, 4][..],
+            "6985c95ae1c94ec85d0773dee1f5e50f8569b3822461bf5e0e33b92dab8e528c",
+        ),
+        (
+            "swapped.obu",
+            open_multistream::swapped(),
+            9,
+            &[3, 5, 1, 7, 8, 6],
+            "319ad4354163740e0b8804bd71737a5c40526374af330a8603113ac07ffaeb64",
+        ),
+        (
+            "join.obu",
+            open_multistream::join_inter(),
+            8,
+            &[0, 2, 4, 5, 3, 7, 6],
+            "ad4cc51a741d8649f9039a2b9986f3bcc0d78b4ac0c8e258078f7aa334ad6519",
+        ),
+    ] {
+        use analyzer_inputs::{AnalyzerError, ByteSource, InputOptions, formats};
+        let raw = Bytes::from(raw);
+        let s = open(name, raw.clone());
+        // A late OLK remains a cut even when the first stream started at a CLK.
+        assert!(
+            matches!(
+                InputOptions::default()
+                    .with_av2_complete_stream()
+                    .open_source(ByteSource::from_bytes(name, raw), formats::AV2_OBU),
+                Err(AnalyzerError::InvalidRange(_))
+            ),
+            "{name}"
+        );
+        let graph = s.presentation();
+        let first = graph.action(graph.pictures()[0].producer).unwrap().record;
+        let mut cursor = playback().video();
+        let mut hash = Sha256::new();
+        let mut displayed = Vec::new();
+        for event in graph.displays() {
+            let trigger = graph.action(event.trigger).unwrap().record;
+            assert_eq!(s.nearest_restart_before(trigger), Some(first), "{name}");
+            let selected = VideoSelection::Display(event.id);
+            let hot = ready(cursor.decode_selection(&s, trigger, selected, || false));
+            let cold = ready(
+                playback()
+                    .video()
+                    .decode_selection(&s, trigger, selected, || false),
+            );
+            assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+            displayed.push(event.target.unwrap().0);
+            for plane in hot.planes.as_u8().unwrap() {
+                hash.update(plane);
+            }
+        }
+        assert_eq!(displayed, expected, "{name}");
+        assert_eq!(format!("{:x}", hash.finalize()), digest, "{name}");
+        let mut scanner = playback().video();
+        for picture in graph.pictures().iter().rev() {
+            let record = graph.action(picture.producer).unwrap().record;
+            let uses = scanner
+                .scan_pictures(&s, record, || false)
+                .unwrap()
+                .unwrap();
+            assert!(uses.iter().any(|usage| usage.picture == picture.id));
+        }
+        assert_eq!(graph.pictures().len(), count);
+    }
+}
 
 #[test]
 fn av2_extended_layers_keep_separate_producers_through_local_restart_and_seek() {

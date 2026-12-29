@@ -1,9 +1,9 @@
 //! Ordering and resolution of one delimited TU (AV2 §§7.3.3–7.3.8).
 
 use super::{
-    Av2AssemblyError as Problem, Av2CodedFrame, Av2FrameConfig, Av2LocatedObu, Av2Output,
-    Av2RandomAccess, Av2TemporalUnit,
-    config::{Parameter, Parameters},
+    Av2AssemblyError as Problem, Av2CodedFrame, Av2DecodeStep, Av2FrameConfig, Av2LocatedObu,
+    Av2Output, Av2RandomAccess, Av2TemporalUnit,
+    config::{Entry, Parameter, Parameters},
     metadata,
 };
 use crate::{
@@ -211,7 +211,6 @@ impl FrameBudget {
 
 #[derive(Default)]
 struct Unit {
-    discard_leading: bool,
     // Summarize frame-bearing layers so orphan padding is diagnosed at
     // the padding OBU itself, even when it precedes the sequence header.
     frame_layers: u32,
@@ -353,7 +352,7 @@ impl Unit {
         // The outer OBU parser already validated is_first_tile_group == 0.
         // Without the old DPB or MFH, §7.4.4 cannot recover a tile grid.
         // Keep the bytes with their actual frame, never synthesize a range.
-        if self.discard_leading && last.info.missing_reference_history() && last.tile_grid.is_none()
+        if last.is_discarded() && last.info.missing_reference_history() && last.tile_grid.is_none()
         {
             last.continuations.push((index, None));
             last.indices.end = index + 1;
@@ -413,7 +412,7 @@ impl Unit {
             .observe_frame(frame, obus[frame.indices.start].offset)?;
         // §7.4.4. A discarded leading picture has neither an output
         // transition nor a reference update, even in this temporary view.
-        if self.discard_leading {
+        if frame.is_discarded() {
             return Ok(());
         }
         let layer = parameters.layer(x);
@@ -443,7 +442,8 @@ impl Unit {
         }
         let layer = parameters.layer(h.xlayer_id());
         let content = self.prefix.content.map(|i| &obus[i]);
-        let config = layer.activate(record, content, self.key_layers, self.discard_leading)?;
+        let discard_leading = leading(kind) && layer.entry == Entry::OpenStart;
+        let config = layer.activate(record, content, self.key_layers, discard_leading)?;
         // §6.4.1 limits a still CVS to one coded frame, even if a second
         // embedded layer could otherwise carry another immediate CLK.
         if self.first_kind.is_some() && config.syntax().prefix.still_picture {
@@ -491,7 +491,7 @@ impl Unit {
             Err(Av2CodecError::Assembly {
                 problem: Problem::MissingFilmGrain(_),
                 ..
-            }) if self.discard_leading => None,
+            }) if discard_leading => None,
             other => other?,
         };
         let quantization_matrices = match parameters.bind_matrices(
@@ -503,7 +503,7 @@ impl Unit {
             Err(Av2CodecError::Assembly {
                 problem: Problem::MissingQuantizationMatrix(_),
                 ..
-            }) if self.discard_leading => crate::quantizer::Bindings::unresolved(),
+            }) if discard_leading => crate::quantizer::Bindings::unresolved(),
             other => other?,
         };
         let layer_selection = parameters
@@ -531,6 +531,11 @@ impl Unit {
         let timings = prefix.timings;
         self.suffix = false;
         let frame = Av2CodedFrame {
+            step: if discard_leading {
+                Av2DecodeStep::DiscardLeading
+            } else {
+                Av2DecodeStep::Continue
+            },
             header: h,
             indices: index..index + 1,
             config,
@@ -677,82 +682,117 @@ fn random_access_kind(kind: Kind) -> bool {
     )
 }
 
+/// §7.4.6 applies the leading-picture rule independently to each stream.
+/// Keep stream-local restart decisions even if other streams retain history.
 fn classify(
+    parameters: &mut Parameters,
     obus: &[Av2LocatedObu],
-    frames: &[Av2CodedFrame],
-    all_streams_restart: bool,
-) -> Av2RandomAccess {
-    let first = &frames[0];
-    if !frames
-        .iter()
-        .any(|frame| random_access_kind(frame.header.obu_type))
-    {
-        return Av2RandomAccess::NotSignalled;
+    frames: &mut [Av2CodedFrame],
+) -> (Av2RandomAccess, Av2DecodeStep) {
+    if frames.iter().all(Av2CodedFrame::is_discarded) {
+        return (Av2RandomAccess::NotSignalled, Av2DecodeStep::DiscardLeading);
     }
+    let signalled = frames.iter().any(|f| random_access_kind(f.header.obu_type));
     // A RAS can keep the current CI in sequential decoding. A cold start
     // cannot obtain an earlier in-band declaration from this TU (§7.3.8.1).
     let mut local_content = [0u8; GLOBAL_XLAYER_ID as usize];
-    // Unresolved high-level dependencies still prevent an independent start.
-    if obus.iter().any(|o| {
-        let header = o.obu.header();
-        if header.obu_type == Kind::ContentInterpretation {
-            local_content[usize::from(header.xlayer_id())] |= 1 << header.mlayer_id();
+    let mut prior = 0u32;
+    if signalled {
+        for o in obus {
+            let h = o.obu.header();
+            if h.obu_type == Kind::ContentInterpretation {
+                local_content[usize::from(h.xlayer_id())] |= 1 << h.mlayer_id();
+            }
+            if metadata::unresolved(&o.obu) {
+                prior |= if h.xlayer_id() == GLOBAL_XLAYER_ID {
+                    u32::MAX
+                } else {
+                    1 << h.xlayer_id()
+                };
+            }
         }
-        metadata::unresolved(&o.obu)
-    }) || frames.iter().any(|frame| {
-        frame.quantization_matrices.requires_prior
-            || frame.metadata.requires_prior
-            || !frame.config.content_is_external()
-                && frame.config.content_obu().is_some_and(|ci| {
-                    let h = ci.header();
-                    local_content[usize::from(h.xlayer_id())] & (1 << h.mlayer_id()) == 0
-                })
-    }) {
-        return Av2RandomAccess::RequiresContext;
     }
-    match first.header.obu_type {
-        Kind::ClosedLoopKey
-            if all_streams_restart
-                && frames
-                    .chunk_by(|a, b| a.header.xlayer_id() == b.header.xlayer_id())
-                    .all(|layer| {
-                        layer[0].header.obu_type == Kind::ClosedLoopKey
-                            && layer[0].info.has_all_tiles()
-                            && layer.iter().all(|frame| {
-                                frame.info.header_bits().is_some()
-                                    && !frame.info.missing_reference_history()
-                            })
-                    }) =>
+    let mut opened = 0u32;
+    let mut complete = signalled;
+    for group in frames.chunk_by_mut(|a, b| a.header.xlayer_id() == b.header.xlayer_id()) {
+        let first = &group[0];
+        if first.is_discarded() {
+            complete = false;
+            continue;
+        }
+        let x = first.header.xlayer_id();
+        let bit = 1 << x;
+        let layer = parameters.layer(x);
+        if signalled
+            && group.iter().any(|frame| {
+                frame.quantization_matrices.requires_prior
+                    || frame.metadata.requires_prior
+                    || !frame.config.content_is_external()
+                        && frame.config.content_obu().is_some_and(|ci| {
+                            let h = ci.header();
+                            local_content[usize::from(h.xlayer_id())] & (1 << h.mlayer_id()) == 0
+                        })
+            })
         {
+            prior |= bit;
+        }
+        let ready = signalled
+            && prior & bit == 0
+            && first.info.has_all_tiles()
+            && group
+                .iter()
+                .all(|f| f.info.header_bits().is_some() && !f.info.missing_reference_history());
+        let open = ready
+            && first.header.obu_type == Kind::OpenLoopKey
+            && layer.entry == Entry::Fresh
+            && group.iter().all(|f| f.info.ref_long_term_id.is_empty());
+        let restart = open || first.header.obu_type == Kind::ClosedLoopKey;
+        layer.entry = if open {
+            opened |= bit;
+            Entry::OpenStart
+        } else {
+            Entry::Sequential
+        };
+        if restart {
+            group[0].step = Av2DecodeStep::Restart;
+        }
+        complete &= ready && restart;
+    }
+    if complete && parameters.routing.all_active_streams_restart(opened) {
+        let access = if opened == 0 {
             Av2RandomAccess::Closed
-        }
-        _ if frames
-            .iter()
-            .all(|frame| frame.header.xlayer_id() == first.header.xlayer_id())
-            && frames.iter().any(|frame| {
-                matches!(frame.header.obu_type, Kind::OpenLoopKey | Kind::RasFrame)
-            }) =>
-        {
+        } else {
             Av2RandomAccess::OpenOrSwitch
-        }
-        _ => Av2RandomAccess::RequiresContext,
+        };
+        return (access, Av2DecodeStep::Restart);
     }
+    let first = &frames[0];
+    let access = if !signalled {
+        Av2RandomAccess::NotSignalled
+    } else if prior == 0
+        && frames
+            .iter()
+            .all(|f| f.header.xlayer_id() == first.header.xlayer_id())
+        && frames
+            .iter()
+            .any(|f| matches!(f.header.obu_type, Kind::OpenLoopKey | Kind::RasFrame))
+    {
+        Av2RandomAccess::OpenOrSwitch
+    } else {
+        Av2RandomAccess::RequiresContext
+    };
+    (access, Av2DecodeStep::Continue)
 }
 
 pub(super) fn assemble(
     obus: Vec<Av2LocatedObu>,
     encoded_len: usize,
     parameters: &mut Parameters,
-    discard_leading: bool,
 ) -> Av2CodecResult<Av2TemporalUnit> {
     // §7.4.1 includes RAS preceded by a non-output frame. Resolve HLS
     // before accepting this TU's parameters, independently per extended
     // layer because access points need not be aligned (§7.4.6).
-    let previous = parameters.routing.multistream_config();
-    let mut unit = Unit {
-        discard_leading,
-        ..Default::default()
-    };
+    let mut unit = Unit::default();
     let renamed = parameters.routing.begin_temporal_unit(&obus)?;
     let ends_previous_multistream = parameters.routing.ends_multistream();
     if ends_previous_multistream {
@@ -810,7 +850,7 @@ pub(super) fn assemble(
     parameters
         .operating_points
         .activate_external_models(checked)?;
-    let all_streams_restart = parameters.routing.all_active_streams_restart();
+    let (random_access, decode_step) = classify(parameters, &obus, &mut unit.frames);
     parameters.routing.finish_temporal_unit()?;
     parameters.finish_metadata(unit.frame_layers, &unit.global_metadata, metadata_updates)?;
     // Each OPS header precedes the pictures it governs. Snapshot the
@@ -823,25 +863,11 @@ pub(super) fn assemble(
         colors.push(color);
     }
     let frames = unit.frames;
-    let random_access = classify(&obus, &frames, all_streams_restart);
     Ok(Av2TemporalUnit {
         previous: None,
-        decode_step: if discard_leading {
-            super::Av2DecodeStep::DiscardLeading
-        } else {
-            super::Av2DecodeStep::Continue
-        },
-        // A discarded unit advances the physical cursor only. Its layer
-        // declarations cannot release pictures or remap live references.
-        ends_previous_multistream: !discard_leading && ends_previous_multistream,
-        position: super::Av2AssemblyPosition(
-            if discard_leading {
-                previous
-            } else {
-                parameters.routing.multistream_config()
-            }
-            .into(),
-        ),
+        decode_step,
+        ends_previous_multistream,
+        position: super::Av2AssemblyPosition(parameters.routing.multistream_config().into()),
         obus,
         frames,
         operating_point_colors: colors.into_boxed_slice(),

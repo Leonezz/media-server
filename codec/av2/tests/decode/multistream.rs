@@ -240,3 +240,6 @@ fn a_reused_x_id_does_not_make_a_partial_restart_seekable() {
     }
     assert_eq!(pixels, [16, 191, 62, 16, 63, 16, 64]);
 }
+
+#[path = "open_multistream.rs"]
+mod open;

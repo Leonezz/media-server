@@ -746,7 +746,6 @@ impl AssemblyIndex {
             codec_av2::decode::ReconstructionHistory::advance(history.reconstruction.as_ref(), tu)
                 .ok();
         let begin = self.frames.len();
-        let discard = tu.decode_step() == Av2DecodeStep::DiscardLeading;
         let mut bindings = Vec::new();
         let mut metadata = Vec::new();
         for frame in tu.frames() {
@@ -832,7 +831,7 @@ impl AssemblyIndex {
             })();
             if multi_frame.is_some() != config.multi_frame().is_some()
                 || content.is_some() != config.content_obu().is_some()
-                || !discard && film_grain.is_some() != frame.info().fgm_id.is_some()
+                || !frame.is_discarded() && film_grain.is_some() != frame.info().fgm_id.is_some()
                 || resolved.is_none()
                 || self.frames.last().is_some_and(|f| f.record > record)
             {
@@ -849,14 +848,15 @@ impl AssemblyIndex {
                 group: group.clone(),
                 coded,
                 display_size: frame.display_size(),
-                reconstruction_supported: reconstruction.is_some() && !discard,
+                reconstruction_supported: reconstruction.is_some() && !frame.is_discarded(),
                 syntax: FrameSyntax::Av2 {
                     access: tu.random_access(),
-                    step: match tu.decode_step() {
-                        Av2DecodeStep::Restart if self.frames.len() != begin => {
-                            Av2DecodeStep::Continue
-                        }
-                        step => step,
+                    step: if frame.is_discarded() {
+                        Av2DecodeStep::DiscardLeading
+                    } else if self.frames.len() == begin {
+                        tu.decode_step()
+                    } else {
+                        Av2DecodeStep::Continue
                     },
                     previous,
                     header: frame.header(),
@@ -893,11 +893,6 @@ impl AssemblyIndex {
             let state = history.sources.entry(stream).or_default();
             self.av2_snapshots
                 .insert(producer, state.snapshot_for(frame));
-            if discard {
-                // Inspect against the same open-key slots without
-                // publishing a producer or mutating their identities.
-                continue;
-            }
             let mask = 1u32 << stream;
             if let Some(sources) = state.observe(frame, layers & mask == 0, producer) {
                 self.av2_sources.insert(producer, sources);

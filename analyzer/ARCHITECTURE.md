@@ -1099,9 +1099,12 @@ and preserves a missing or unverifiable dependency at the requested depth.
   reference-distance rules. Open-loop keys retain leading references for
   tile groups, TIP and explicit redisplays across temporal and embedded
   layers. The first regular unit retires references not refreshed or
-  imported by the open key. A single-stream cut can start at an open key
+  imported by the open key. Each stream can enter at an open key
   with all required headers and no earlier long-term references (§7.4.4).
-  The assembler records the restart decision. Leading instructions still
+  The assembler tracks entry per logical stream across X identifier changes.
+  A new stream can skip its leading pictures while an existing stream uses
+  its references. A shared restart requires every active stream to restart
+  in the same temporal unit (§7.4.6). Discarded leading instructions still
   advance the physical cursor and retain available syntax and sources, but
   produce no pictures, prediction edges or display events. A cold start
   does not certify a closed entry for remuxing or complete input.
