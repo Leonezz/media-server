@@ -306,7 +306,7 @@ impl<'a> Sampler<'a> {
                     .iter()
                     .flatten()
                     .any(|r| r.active && r.scale.is_none_or(|s| s.constraints_active))
-                && (!self.single_resampled_ilrp(walker, info, refs)
+                && (!self.resampled_direct_prediction(walker, info, refs)
                     // The walker's Planar predictor stores samples in i16.
                     || walker.sps().bit_depth_y() >= i16::BITS))
         {

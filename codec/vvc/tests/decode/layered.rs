@@ -1461,11 +1461,25 @@ fn check_prof_disabled(data: &'static [u8], poc: usize, expected_bit: usize, exp
 
 #[test]
 fn each_direct_ilrp_must_match_its_own_layer_picture_and_scaling_window() {
-    check_direct_ilrp_bindings(&projected(CHAIN_MULTI));
-    check_direct_ilrp_bindings(&without_suffix_sei(&gpm::native_dual_ciip_upper()));
+    let native = [1 << 14; 2];
+    check_direct_ilrp_bindings(&projected(CHAIN_MULTI), [native; 2]);
+    check_direct_ilrp_bindings(
+        &without_suffix_sei(&gpm::native_dual_ciip_upper()),
+        [native; 2],
+    );
+    // Q14, rounded once. The upper layer's width is 62 in the first
+    // case and 64 in the second. Only layer 0 has a shorter window.
+    check_direct_ilrp_bindings(
+        &without_suffix_sei(&gpm::scaled_dual_ciip_upper()),
+        [[16913, 15872], [16913, 16384]],
+    );
+    check_direct_ilrp_bindings(
+        &without_suffix_sei(&gpm::mixed_dual_ciip_upper(true)),
+        [[15872, 16384], native],
+    );
 }
 
-fn check_direct_ilrp_bindings(aus: &[VvcLayeredAccessUnit]) {
+fn check_direct_ilrp_bindings(aus: &[VvcLayeredAccessUnit], ratios: [[u32; 2]; 2]) {
     let mut order = VvcLayeredOutputOrder::default();
     let ids = [41, 98, 7];
     let first = order.observe_au(&aus[0], &ids).unwrap();
@@ -1492,8 +1506,10 @@ fn check_direct_ilrp_bindings(aus: &[VvcLayeredAccessUnit]) {
                 }
             );
             let scale = binding.scale.unwrap();
-            assert!(!scale.constraints_active);
-            assert_eq!(scale.translation, Some([0, 0]));
+            assert_eq!([scale.x, scale.y], ratios[slot]);
+            let native = ratios[slot] == [1 << 14; 2];
+            assert_eq!(scale.constraints_active, !native);
+            assert_eq!(scale.translation, native.then_some([0, 0]));
 
             let mut wrong = first.clone();
             wrong[2].batch.references[0].lists[l][slot].source = list[1 - slot].source;
@@ -1502,11 +1518,15 @@ fn check_direct_ilrp_bindings(aus: &[VvcLayeredAccessUnit]) {
                 DecodeError::MissingReference
             ));
             let mut wrong = first.clone();
-            wrong[2].batch.references[0].lists[l][slot]
+            let changed = wrong[2].batch.references[0].lists[l][slot]
                 .scale
                 .as_mut()
-                .unwrap()
-                .translation = Some([2, 0]);
+                .unwrap();
+            if native {
+                changed.translation = Some([2, 0]);
+            } else {
+                changed.y += 1;
+            }
             assert!(matches!(
                 failure(support.advance(&aus[0], &wrong), Some(2)),
                 DecodeError::InconsistentPicture
@@ -1570,6 +1590,17 @@ fn multi_ilrp_scaling_windows_must_match_even_at_unit_ratios() {
         }
         shift(&mut equal, offset);
     }
+    // A real scale in layer 2 must not admit a shifted layer 0.
+    let mut mixed = CHAIN_DBF.to_vec();
+    mixed.splice(446..454, DBF_LEFT);
+    shift(&mut mixed, 139);
+    assert!(matches!(
+        failure(
+            decoder.decode_without_block_maps(&without_suffix_sei(&mixed)[0]),
+            Some(2)
+        ),
+        DecodeError::Unsupported("multiple inter-layer prediction tools")
+    ));
     // Moving all three windows together preserves the original VTM DPH.
     verified(
         decoder
@@ -1635,6 +1666,9 @@ fn deblocking_distinguishes_the_two_direct_layers_even_with_identical_motion() {
     }
 }
 
+// VTM 24.0, CHAIN_DBF PPS with a left scaling offset of +1.
+const DBF_LEFT: [u8; 9] = [0x0a, 0xba, 0xe0, 0x14, 0x7b, 0x21, 0x65, 0x96, 0x20];
+
 // VTM 24.0 CIIP CABAC for CHAIN_DBF, including a 4×16 luma CU.
 const NARROW_CIIP: &[u8] = &[
     0xfa, 0x91, 0xa7, 0x84, 0xa6, 0xb6, 0x37, 0x58, 0x25, 0xd1, 0x49, 0x13, 0x13, 0x2a, 0x4f, 0x76,
@@ -1650,6 +1684,11 @@ fn multi_ilrp_ciip_preserves_merge_slots_and_neighbour_motion() {
     let mut geo = ciip.clone();
     geo[867..871].copy_from_slice(&[0xeb, 0xb1, 0x88, 0x10]); // enable GPM too
     geo[898..900].copy_from_slice(&[0x75, 0xd2]); // L1 in reverse order
+    let mut scaled = geo.clone();
+    scaled.splice(881..889, DBF_LEFT);
+    let partitions = &[
+        0xf9, 0xca, 0x17, 0xc5, 0xff, 0x0e, 0xd9, 0x5c, 0xbb, 0xf3, 0x68, 0x50,
+    ];
     let mv = Some(Translation {
         ref_idx: 1,
         reference: VvcReferenceSource::Picture { id: (), poc: 0 },
@@ -1677,12 +1716,18 @@ fn multi_ilrp_ciip_preserves_merge_slots_and_neighbour_motion() {
         // geometric CU takes motion from the CIIP and its left neighbour.
         (
             &geo,
-            &[
-                0xf9, 0xca, 0x17, 0xc5, 0xff, 0x0e, 0xd9, 0x5c, 0xbb, 0xf3, 0x68, 0x50,
-            ],
+            partitions,
             &[(32, 0)],
             mv,
             "5daa88955f40e4ffd2804f1b2076633a038a4adf6f0f61f111bcf75ebd76dba9",
+        ),
+        // The same two direct layers with no weight table and both scaled.
+        (
+            &scaled,
+            partitions,
+            &[(32, 0)],
+            mv,
+            "2603248ef893582ecc74073cdcf57473b7a358478e990f1e37b53345dbb4be63",
         ),
     ] {
         let aus = without_suffix_sei(&[header.as_slice(), cabac].concat());
@@ -1704,9 +1749,14 @@ fn multi_ilrp_ciip_preserves_merge_slots_and_neighbour_motion() {
             assert_eq!(cu.hpel_if_idx, None);
             assert_eq!(cu.motion, InterMotion::Translational([mv, l1]));
         }
-        if header == &geo {
+        if header == &geo || header == &scaled {
             assert_eq!(map.at(32, 32).unwrap().motion, InterMotion::Geometric);
-            assert_eq!(top.rows(1).next().unwrap()[15..17], [380, 385]);
+            let edge = if header == &geo {
+                [380, 385]
+            } else {
+                [381, 386]
+            };
+            assert_eq!(top.rows(1).next().unwrap()[15..17], edge);
         }
     }
 }
@@ -3299,10 +3349,7 @@ fn resampled_ciip_keeps_two_sample_chroma_inter_and_repeated_slots() {
     data[867] |= 0x40;
     data.extend([0xea, 0x9d, 0x55, 0x20, 0xfc]);
     data.extend_from_slice(NARROW_CIIP);
-    data.splice(
-        881..889,
-        [0x0a, 0xba, 0xe0, 0x14, 0x7b, 0x21, 0x65, 0x96, 0x20],
-    );
+    data.splice(881..889, DBF_LEFT);
     let aus = without_suffix_sei(&data);
     let pictures = LayeredDecoder::with_block_maps(1 << 20)
         .decode(&aus[0])
@@ -3406,6 +3453,88 @@ fn ciip_and_the_next_affine_merge_keep_bcw_and_the_original_weight_slots() {
 }
 
 #[test]
+fn resampled_ciip_and_gpm_use_distinct_windows_at_the_same_poc() {
+    // VTM 24.0, OLS 2, Y/Cb/Cr across all three POCs, no DPH. The
+    // four weights stay in list order. The GPM partitions use the
+    // same two slots as CIIP, with no explicit weighting (§8.5.7).
+    let both = "f9058312964f18881ba1370204f174dc22c9acc12ad686906b21051be1cf2277";
+    for (data, gpm, samples, hashes) in [
+        (
+            gpm::scaled_dual_ciip_upper(),
+            false,
+            [611, 271, 773],
+            [
+                both,
+                "856166566908a4d6812a7efc4479591ca46ab47e2a550637abc69befd30dbb3e",
+            ],
+        ),
+        (
+            gpm::scaled_dual_gpm_upper(),
+            true,
+            [425, 518, 521],
+            [
+                both,
+                "8f0182ce876689bb4ced52776d01a8cd96fea58cfb5d80937c5ae87570df2ea3",
+            ],
+        ),
+        (
+            gpm::mixed_dual_ciip_upper(true),
+            false,
+            [539, 270, 774],
+            [
+                "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c",
+                "aac7001651dab195c0980ad46c8fcb416898d6e6862ded81ed805237425b29ca",
+            ],
+        ),
+    ] {
+        let aus = without_suffix_sei(&data);
+        let pictures = LayeredDecoder::default()
+            .decode_without_block_maps(&aus[0])
+            .unwrap();
+        let upper = pictures[2].as_ref().unwrap();
+        assert_eq!(
+            [
+                upper.rows(0).nth(18).unwrap()[27],
+                upper.rows(1).nth(9).unwrap()[13],
+                upper.rows(2).nth(9).unwrap()[13]
+            ],
+            samples
+        );
+        check_resampled_outputs(&aus, hashes, |i, _, top| {
+            if i != 0 {
+                return;
+            }
+            let pair = [
+                Some(Translation {
+                    ref_idx: 1,
+                    ..direct_vector(0)(16, 0).unwrap()
+                }),
+                direct_vector(0)(0, 0),
+            ];
+            assert_eq!(
+                top.at(20, 0).unwrap().motion,
+                InterMotion::Translational(pair)
+            );
+            let cu = top.at(24, 0).unwrap();
+            assert!(cu.merge && !cu.skip && cu.hpel_if_idx.is_none());
+            assert_eq!(
+                cu.motion,
+                if gpm {
+                    InterMotion::Geometric
+                } else {
+                    InterMotion::Translational(pair)
+                }
+            );
+            assert_eq!(top.subblock_at(32, 0), Some(pair));
+            assert_eq!(
+                top.at(0, 40).unwrap().motion,
+                InterMotion::Translational([direct_vector(0)(0, 0); 2])
+            );
+        });
+    }
+}
+
+#[test]
 fn weighted_dual_ilrp_still_rejects_a_temporal_candidate_and_can_restart() {
     let good = without_suffix_sei(&gpm::native_dual_ciip_upper());
     let bad = without_suffix_sei(&gpm::temporal_dual_ciip_upper());
@@ -3449,15 +3578,15 @@ fn weighted_dual_ilrp_still_rejects_a_temporal_candidate_and_can_restart() {
 }
 
 #[test]
-fn resampled_ciip_from_two_layers_cannot_publish_a_partial_chain() {
-    let data = gpm::multi_layer_ciip_upper();
+fn mixed_dual_ilrp_with_prof_cannot_publish_a_partial_chain() {
+    let data = gpm::mixed_dual_ciip_upper(false);
     let bad = without_suffix_sei(&data);
     let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     let check = |result| {
         assert!(matches!(
             failure(result, Some(2)),
-            DecodeError::Unsupported("multiple inter-layer prediction tools")
+            DecodeError::Unsupported("mixed or subpicture RPR")
         ));
     };
     check(decoder.decode_without_block_maps(&bad[0]));

@@ -25,7 +25,7 @@ pub(in crate::decode) use geometric::Geometric;
 const MIXED_PRECISION: &str = "mixed inter-layer temporal MVP precision";
 
 impl Sampler<'_> {
-    pub(super) fn single_resampled_ilrp<R>(
+    pub(super) fn resampled_direct_prediction<R>(
         &self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
@@ -51,7 +51,7 @@ impl Sampler<'_> {
                 && (merge.gpm_flag
                     || ((merge.merge_subblock_flag || info.inter.non_merge.inter_affine_flag)
                         && walker.sps().tool_flags.affine_enabled_flag))
-                && self.single_resampled_ilrp(walker, info, refs)
+                && self.resampled_direct_prediction(walker, info, refs)
             {
                 if merge.gpm_flag {
                     // §8.5.1 step 4 sends GPM directly to §8.5.7. Blend

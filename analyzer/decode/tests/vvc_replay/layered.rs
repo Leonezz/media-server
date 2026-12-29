@@ -843,11 +843,30 @@ fn resampled_ciip_replays_the_original_merge_and_inherited_affine_source() {
 }
 
 #[test]
-fn native_weighted_ciip_keeps_two_distinct_sources_at_the_same_poc() {
-    replay_weighted_upper(
-        &gpm::native_dual_ciip_upper(),
-        "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
-        |i, [base, middle], units| {
+fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
+    for (data, gpm, hash) in [
+        (
+            gpm::native_dual_ciip_upper(),
+            false,
+            "6f71812a6520bf6d9d408ef2909a80afac6afd273398dc098410ff95819419c2",
+        ),
+        (
+            gpm::scaled_dual_ciip_upper(),
+            false,
+            "856166566908a4d6812a7efc4479591ca46ab47e2a550637abc69befd30dbb3e",
+        ),
+        (
+            gpm::scaled_dual_gpm_upper(),
+            true,
+            "8f0182ce876689bb4ced52776d01a8cd96fea58cfb5d80937c5ae87570df2ea3",
+        ),
+        (
+            gpm::mixed_dual_ciip_upper(true),
+            false,
+            "aac7001651dab195c0980ad46c8fcb416898d6e6862ded81ed805237425b29ca",
+        ),
+    ] {
+        replay_weighted_upper(&data, hash, |i, [base, middle], units| {
             if i != 2 {
                 return;
             }
@@ -861,15 +880,23 @@ fn native_weighted_ciip_keeps_two_distinct_sources_at_the_same_poc() {
                 })
             });
             assert_ne!(base, middle);
-            for x in [12, 20, 24] {
+            for x in [12, 20] {
                 assert_eq!(
                     units.at(x, 0).unwrap().motion,
                     SpatialMotion::Translational(pair)
                 );
             }
+            assert_eq!(
+                units.at(24, 0).unwrap().motion,
+                if gpm {
+                    SpatialMotion::Geometric
+                } else {
+                    SpatialMotion::Translational(pair)
+                }
+            );
             assert_eq!(units.subblock_at(32, 0).unwrap().vectors, pair);
-        },
-    );
+        });
+    }
 }
 
 #[test]
@@ -884,12 +911,15 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let mut scaled = scaled_affine_pairs();
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
-    let unsupported = without_hashes(&gpm::multi_layer_ciip_upper());
+    let mixed = without_hashes(&gpm::mixed_dual_ciip_upper(false));
     let temporal = without_hashes(&gpm::temporal_dual_ciip_upper());
-    let prediction = Some("multiple inter-layer prediction tools");
     for (bad, failed, reason) in [
-        (unsupported.as_slice(), 2, prediction),
-        (temporal.as_slice(), 2, prediction),
+        (mixed.as_slice(), 2, Some("mixed or subpicture RPR")),
+        (
+            temporal.as_slice(),
+            2,
+            Some("multiple inter-layer prediction tools"),
+        ),
         (truncated.as_slice(), 1, None),
         (damaged.as_slice(), 2, None),
     ] {

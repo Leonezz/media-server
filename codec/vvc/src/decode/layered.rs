@@ -273,24 +273,42 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     }
     let temporal = pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true);
     let multiple = selected.len() > 1;
-    // Multiple direct layers share a POC. The native walker preserves
-    // their slots, while adjusted planes would be keyed by POC alone.
+    let pair = selected.len() == 2 && !temporal;
+    // §§7.4.8 and 8.3.3. Both lists can select different pictures at
+    // the same POC. The walker and the sampler keep each original slot.
     let config = pu.config();
     let seq = config.sequence();
-    let native = !local
+    let direct = !local
         && pu.slices().len() == 1
         && config.picture().tile_count() == 1
         && seq.subpictures.is_none()
         && seq.prefix.sps_chroma_format_idc == crate::VvcChromaFormat::Yuv420
         && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
         && !config.picture().pps_ref_wraparound_enabled_flag
-        // §§7.4.8 and 8.5.6.6. Without TMVP the two native ILRPs
-        // keep their original list slots, including each slot's weights.
-        && (!config.picture().pps_weighted_bipred_flag || (selected.len() == 2 && !temporal))
         && !seq.sps_ibc_enabled_flag
-        && !seq.sps_smvd_enabled_flag
-        && decode.sampling.unshifted();
-    if multiple && !native {
+        && !seq.sps_smvd_enabled_flag;
+    let native = direct
+        && decode.sampling.unshifted()
+        && (!config.picture().pps_weighted_bipred_flag || pair);
+    // §8.5.6.3.1. Per-sample prediction resolves each source by layer
+    // and POC. Never share adjusted planes keyed only by POC, or admit
+    // a shifted unit-ratio slot alongside a scaled one.
+    let resampled = direct
+        && pair
+        && matches!(
+            decode.sampling,
+            super::Sampling::PerSample(super::RowSyntax::Walker)
+        )
+        && batch.references[0]
+            .lists
+            .iter()
+            .flatten()
+            .filter(|r| r.active)
+            .all(|r| {
+                r.scale
+                    .is_some_and(|s| !s.constraints_active || s.translation.is_none())
+            });
+    if multiple && !native && !resampled {
         return Err(DecodeError::Unsupported(
             "multiple inter-layer prediction tools",
         ));

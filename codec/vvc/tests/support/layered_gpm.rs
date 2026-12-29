@@ -1,13 +1,12 @@
 //! Shared changes to the VTM 24.0 three-layer OLS. All ranges are in bytes.
 pub const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 
+const BASE_LEFT: [u8; 9] = [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88];
+
 pub fn scaled_gpm_chain() -> Vec<u8> {
     // Change only the base PPS left scaling offset to +1 (62×64).
     let mut data = CHAIN_COL.to_vec();
-    data.splice(
-        152..160,
-        [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
-    );
+    data.splice(152..160, BASE_LEFT);
     data
 }
 
@@ -60,21 +59,6 @@ pub fn weighted_ciip_upper(explicit: bool) -> Vec<u8> {
     data
 }
 
-// VTM 24.0. Make the base a second direct reference of layer 3.
-// At POC 0 L0 names layer 2 and L1 names layer 0, both resampled.
-pub fn multi_layer_ciip_upper() -> Vec<u8> {
-    let mut data = weighted_ciip_upper(true);
-    data[25] = 0x67;
-    data.splice(
-        583..600,
-        [
-            0x68, 0x91, 0x52, 0xcd, 0xec, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x90, 0x3e, 0xc0, 0xca,
-            0x80, 0xe4, 0x3f, 0xc0,
-        ],
-    );
-    data
-}
-
 // Restore the 64×64 window, keeping pps_weighted_bipred_flag.
 pub fn native_upper_window(data: &mut Vec<u8>) {
     data.splice(549..558, [0x08, 0xb9, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62]);
@@ -83,7 +67,7 @@ pub fn native_upper_window(data: &mut Vec<u8>) {
 // VTM 24.0, B slice, QP 35. Both lists name layers [0, 2] at POC 0.
 // Four different weight entries. (12,0) selects L0[1] and L1[0],
 // inherited by the CIIP at (24,0) and the affine merge at (32,0).
-pub fn native_dual_ciip_upper() -> Vec<u8> {
+fn dual_ciip_upper() -> Vec<u8> {
     let mut data = weighted_gpm_upper(false);
     data[25] = 0x67;
     data.splice(
@@ -96,7 +80,46 @@ pub fn native_dual_ciip_upper() -> Vec<u8> {
             0xc8, 0xff, 0x72, 0xaa, 0x0c, 0xcf, 0xa7, 0x1f, 0x31, 0x70,
         ],
     );
+    data
+}
+
+pub fn native_dual_ciip_upper() -> Vec<u8> {
+    let mut data = dual_ciip_upper();
     native_upper_window(&mut data);
+    data
+}
+
+// Layer 0 has a 64×62 window, layer 2 has 64×64, layer 3 has 62×64.
+// Both active references are scaled, with different vertical ratios.
+pub fn scaled_dual_ciip_upper() -> Vec<u8> {
+    let mut data = dual_ciip_upper();
+    data.splice(
+        152..160,
+        [0x0b, 0xaa, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
+    );
+    data
+}
+
+pub fn mixed_dual_ciip_upper(disable_prof: bool) -> Vec<u8> {
+    let mut data = native_dual_ciip_upper();
+    if disable_prof {
+        data[583] |= 0x40; // ph_prof_disabled_flag at POC 0
+    }
+    data.splice(152..160, BASE_LEFT);
+    data
+}
+
+pub fn scaled_dual_gpm_upper() -> Vec<u8> {
+    // VTM 24.0 BinEncoder_Std, B slice, QP 35. Replace CIIP at
+    // (24,0) with GPM, split 36, merge candidates 0 and 3.
+    let mut data = scaled_dual_ciip_upper();
+    data.splice(
+        626..650,
+        [
+            0x40, 0x29, 0xc7, 0x15, 0xdc, 0x9b, 0xd2, 0x80, 0x53, 0x0e, 0xd5, 0x78, 0xf5, 0x1d,
+            0x9e, 0x5f, 0x90, 0x90, 0xa4, 0x00, 0x4b, 0x93, 0xbf, 0x34, 0x8c,
+        ],
+    );
     data
 }
 

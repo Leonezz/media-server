@@ -334,7 +334,9 @@ impl Capture {
             subblock?;
             return Ok(walker.arith_bits_consumed());
         }
-        if multiple_ilrps {
+        if multiple_ilrps
+            && (sampler.is_none() || rows.is_some() || placement.is_some() || self.large_intra)
+        {
             return Err(DecodeError::InconsistentPicture);
         }
 
@@ -452,6 +454,9 @@ impl Capture {
                 return Err(DecodeError::InconsistentPicture);
             }
         }
+        // The sampled path must also validate every selected subblock
+        // even when no block map will be returned.
+        subblock?;
         let consumed = self.finish_slice(walker, rows.as_mut(), references, placement)?;
         self.subblocks
             .filter(walker, frame, sampler.as_deref(), references)?;

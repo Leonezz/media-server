@@ -417,11 +417,11 @@ impl Recovery {
                     walker.mark_long_term_reference(poc);
                 }
             }
-            // §8.3.3. In a native all-ILRP picture every active slot
-            // names a long-term picture at this AU's POC. Record it
-            // before temporal prediction and export it with the field.
+            // §8.3.3. Native and two-source direct prediction both
+            // preserve the original motion grid. All ILRPs are long-term
+            // at this AU's POC, including when only one is resampled.
             if !inter_layer.is_empty()
-                && sampling.unshifted()
+                && (sampling.unshifted() || inter_layer.len() > 1)
                 && let [refs] = batch.references.as_slice()
                 && refs
                     .lists

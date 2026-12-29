@@ -70,7 +70,8 @@ fn indices(candidates: &[MvField], parts: [Partition; 2]) -> Option<(u32, u32)> 
     matching(parts[0]).find_map(|a| matching(parts[1]).find(|&b| b != a).map(|b| (a, b)))
 }
 
-// The layered plan checks each binding's physical PU and geometry.
+// The layered plan checked each slot's exact PU and geometry. At least
+// one reference is scaled. A second direct layer may be native.
 pub(super) fn resampled_ilrp<R>(refs: &VvcSliceReferences<R>) -> bool {
     let Some(first) = refs.lists[0].first() else {
         return false;
@@ -78,13 +79,17 @@ pub(super) fn resampled_ilrp<R>(refs: &VvcSliceReferences<R>) -> bool {
     let VvcReferenceTarget::InterLayer { poc, .. } = first.target else {
         return false;
     };
+    let active = || refs.lists.iter().flatten().filter(|r| r.active);
     refs.collocated.is_none()
-        && refs.lists.iter().all(|list| {
-            list.first().is_some_and(|r| r.active) && list.iter().filter(|r| r.active).all(|r| {
-                r.target == first.target
-                    && matches!(r.source, VvcReferenceSource::Picture { poc: p, .. } if p == poc)
-                    && r.scale.is_some_and(|s| s.constraints_active)
-            })
+        && refs
+            .lists
+            .iter()
+            .all(|list| list.first().is_some_and(|r| r.active))
+        && active().any(|r| r.scale.is_some_and(|s| s.constraints_active))
+        && active().all(|r| {
+            matches!(r.target, VvcReferenceTarget::InterLayer { poc: p, .. } if p == poc)
+                && matches!(r.source, VvcReferenceSource::Picture { poc: p, .. } if p == poc)
+                && r.scale.is_some()
         })
 }
 
@@ -193,7 +198,7 @@ fn stored([a, b]: [Partition; 2], kind: u8, cu_skip_flag: bool) -> MvField {
 }
 
 #[test]
-fn resampled_gpm_needs_a_single_direct_picture_and_no_temporal_candidate() {
+fn resampled_gpm_needs_direct_pictures_at_the_same_poc_and_no_temporal_candidate() {
     use crate::{VvcLayerId, access::VvcReferenceScale, output::VvcReferenceBinding};
     let direct = VvcReferenceBinding {
         target: VvcReferenceTarget::InterLayer {
@@ -217,12 +222,26 @@ fn resampled_gpm_needs_a_single_direct_picture_and_no_temporal_candidate() {
     refs.collocated = Some(direct.source);
     assert!(!resampled_ilrp(&refs));
     refs.collocated = None;
+    let layer_id = VvcLayerId::try_from(2).unwrap();
+    refs.lists[1][0].target = VvcReferenceTarget::InterLayer { layer_id, poc: 1 };
+    assert!(resampled_ilrp(&refs));
+    let native = Some(VvcReferenceScale {
+        x: 1 << 14,
+        y: 1 << 14,
+        constraints_active: false,
+        translation: Some([0, 0]),
+    });
+    refs.lists[1][0].scale = native;
+    assert!(resampled_ilrp(&refs));
+    refs.lists[0][0].scale = native;
+    assert!(!resampled_ilrp(&refs));
+    refs.lists[0][0] = direct;
+    refs.lists[1][0].source = VvcReferenceSource::Missing;
+    assert!(!resampled_ilrp(&refs));
+    refs.lists[1][0].source = direct.source;
     for target in [
         VvcReferenceTarget::ShortTerm(0),
-        VvcReferenceTarget::InterLayer {
-            layer_id: VvcLayerId::try_from(2).unwrap(),
-            poc: 1,
-        },
+        VvcReferenceTarget::InterLayer { layer_id, poc: 2 },
     ] {
         refs.lists[1].push(VvcReferenceBinding { target, ..direct });
         assert!(!resampled_ilrp(&refs));
