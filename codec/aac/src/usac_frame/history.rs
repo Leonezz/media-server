@@ -1,7 +1,7 @@
 //! Access-unit continuity is checked before looking up a channel.
 //! Never substitute the first channel for an unresolved second one.
 use super::{
-    ChannelPrefix, CoreElement, Division, Element, Extension, FdChannel, SecondChannel,
+    ChannelPrefix, CoreElement, CoreMode, Division, Element, Extension, FdChannel, SecondChannel,
     SpectralWindow, Spectrum, UsacConfig, UsacFramePrefix, extension::PreRoll,
 };
 
@@ -71,7 +71,8 @@ impl<'a> FrameContext<'a> {
                 }),
                 Side::Second,
             ) => match second {
-                SecondChannel::Pending(_) => Previous::Unknown,
+                SecondChannel::Pending(CoreMode::FrequencyDomain) => Previous::Fd(None),
+                SecondChannel::Pending(CoreMode::LinearPrediction) => Previous::Unknown,
                 SecondChannel::Stereo(fd) => self.fd(fd),
                 SecondChannel::Separate(ch) => self.channel(ch),
             },
@@ -115,6 +116,9 @@ impl<'a> FrameContext<'a> {
 
 impl UsacFramePrefix {
     fn compatible_core(&self, config: &UsacConfig) -> Option<&CoreElement> {
+        if self.core_frame_length != config.frame_length() {
+            return None;
+        }
         match Extension::pre_roll(&self.extensions) {
             PreRoll::Fragment => return None,
             PreRoll::Complete(roll) if roll.config.as_ref().is_some_and(|c| &c.value != config) => {

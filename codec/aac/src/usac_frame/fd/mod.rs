@@ -215,6 +215,12 @@ impl FdChannel {
         let fac_data = if matches!(ac_spectral_data.spectrum, Spectrum::Decoded(_))
             && b.bit(f.fac_data_present)?
         {
+            if lfe {
+                return Err(b.field_error(
+                    f.fac_data_present,
+                    AACCodecError::InvalidSyntax("unexpected FAC in USAC LFE channel"),
+                ));
+            }
             if !previous.permits_fac() {
                 return Err(b.field_error(
                     f.fac_data_present,

@@ -22,7 +22,9 @@ use wire_codec::{
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
     errors::{AACCodecError, AACCodecResult},
-    mpeg4_configuration::usac_specific_config::{CoreConfig, Element, StereoConfig, UsacConfig},
+    mpeg4_configuration::usac_specific_config::{
+        CoreConfig, Element, FrameLength, StereoConfig, UsacConfig,
+    },
 };
 pub use avq::{AvqIndex, CodebookNumber, FacData};
 pub use extension::{Extension, ExtensionData, Fragment, LengthCoding, Payload};
@@ -283,6 +285,9 @@ pub struct UsacFramePrefix {
     pub usac_independency_flag: bool,
     /// Configured extensions preceding the first core, including absent ones.
     pub extensions: Vec<Extension>,
+    /// Active configuration after any in-band pre-roll change.
+    #[wire(skip)]
+    core_frame_length: FrameLength,
     /// First single, pair or LFE element.
     pub core: CorePrefix,
 }
@@ -301,7 +306,7 @@ impl UsacFramePrefix {
         let f = &Self::F;
         let usac_independency_flag = b.bit(f.usac_independency_flag)?;
         let mut extensions = Vec::new();
-        let core = loop {
+        let (core, core_frame_length) = loop {
             // A leading AudioPreRoll can switch configurations. Apply it
             // locally to this AU without mutating the caller's description.
             let active = context.after_extensions(&extensions);
@@ -310,7 +315,7 @@ impl UsacFramePrefix {
                 return Err(AACCodecError::InvalidSyntax("missing USAC core element"));
             };
             let Element::Extension(ext) = element else {
-                break b.scope(f.core, |b| {
+                let core = b.scope(f.core, |b| {
                     CorePrefix::read(
                         b,
                         element,
@@ -320,6 +325,7 @@ impl UsacFramePrefix {
                         bits.end,
                     )
                 })?;
+                break (core, active.config.frame_length());
             };
             let value = b.scope_indexed(f.extensions, index as u32, |b| {
                 Extension::read(b, ext, active.config, bits.end, placement, index)
@@ -330,6 +336,7 @@ impl UsacFramePrefix {
             bits,
             usac_independency_flag,
             extensions,
+            core_frame_length,
             core,
         })
     }
