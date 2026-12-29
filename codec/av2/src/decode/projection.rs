@@ -382,9 +382,7 @@ pub(super) fn annex_b(
     };
     // rav2d has one sequence slot. Feeding a declaration before activation
     // would clear the active references. Bind MFH and FGM at use, even if
-    // their definitions precede the restart. rav2d checks FGM layout eagerly,
-    // but §6.17.10.1 only constrains the selected model. CI belongs to the
-    // display conversion.
+    // their definitions precede the restart. CI belongs to display conversion.
     let restart = first.is_some() && frame.header().obu_type == Av2ObuType::ClosedLoopKey;
     let projected = if restart {
         backend_sequence(frame)?
@@ -415,11 +413,28 @@ pub(super) fn annex_b(
         .then_some(o)
     });
     let binding = mfh::binding(frame)?;
+    // §§7.4.6, 7.6. An MSDO permutation moves the slot with its logical
+    // stream. Only the backend copy needs the new X ID. Keep the defining
+    // T and M layers for §6.17.10.1 and leave the source OBU intact.
+    let remapped;
+    let grain = match frame.film_grain_obu() {
+        Some(obu) if obu.header().xlayer_id() != frame.header().xlayer_id() => {
+            let h = obu.header();
+            let header = Av2ObuHeader::try_new(
+                h.obu_type,
+                h.tlayer_id(),
+                Some((h.mlayer_id(), frame.header().xlayer_id())),
+            )?;
+            remapped = Av2Obu::try_new(header, obu.payload().clone())?;
+            Some(&remapped)
+        }
+        original => original,
+    };
     let records = first
         .into_iter()
         .chain(sequence)
         .chain(binding.as_ref())
-        .chain(frame.film_grain_obu())
+        .chain(grain)
         .chain(obus);
     let size = records
         .clone()

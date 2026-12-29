@@ -1073,6 +1073,11 @@ and preserves a missing or unverifiable dependency at the requested depth.
   4:2:2, 4:4:4 and scaled embedded pictures the decoder checks any active
   raw MD5 declaration against all components before applying film grain.
   An explicit redisplay can supply the first declaration for a producer.
+  A grain slot belongs to its logical stream. On an MSDO permutation the
+  [decoder input](../codec/av2/src/decode/projection.rs) carries the new X ID
+  and the original temporal and embedded layer IDs. The indexed OBU keeps
+  its original bytes. The backend checks the selected slot against the
+  consuming header and commits slot updates after the complete frame.
   The backend decodes Switch and RAS headers with their own refresh and
   reference-distance rules. Open-loop keys retain leading references for
   tile groups, TIP and explicit redisplays across temporal and embedded

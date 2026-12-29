@@ -168,7 +168,7 @@ openh264-sys2 = "0.9.10"
 # VVC conformance fixes on top of OxideAV/oxideav-h266 c416294.
 oxideav-h266 = { git = "https://github.com/Leonezz/oxideav-h266.git", rev = "327b7442bdbb9186c4aa8e77b0f8fae75fff3c93" }
 # AV2 conformance fixes on top of stukenov/rav2d 88a632e.
-rav2d = { git = "https://github.com/Leonezz/rav2d.git", rev = "89048ee16190015d0e8749dbc3ab6ff7857eaaef" }
+rav2d = { git = "https://github.com/Leonezz/rav2d.git", rev = "d3b445047664c745612b4f509f22295726e67b9d" }
 symphonia-core = "0.6.1"
 opus = "0.4.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }

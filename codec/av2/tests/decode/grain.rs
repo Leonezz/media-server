@@ -338,6 +338,118 @@ fn odd_visible_crops_keep_the_final_chroma_column_and_row() {
     );
 }
 
+// AVM 1.0.0 --num-streams=2 --rawvideo. After the MSDO permutation,
+// two P pictures share one TU. Only one logical stream uses grain.
+#[test]
+fn a_grain_model_follows_its_stream_across_an_msdo_swap() {
+    use codec_av2::{assembly::Av2AssemblyError, errors::Av2CodecError, obu::Av2ObuHeader};
+    let mut data = *include_bytes!("../data/avm-x-swap.obu");
+    for pos in [33, 75, 153] {
+        data[pos] |= 0x20; // film_grain_params_present in each SH
+    }
+    let reheader = |source: &[u8], x: u8| {
+        let o = obu(source);
+        let h = Av2ObuHeader::try_new(o.header().obu_type, 0, (x != 0).then_some((0, x))).unwrap();
+        Av2Obu::try_new(h, o.payload().clone())
+            .unwrap()
+            .encode_to_vec()
+            .unwrap()
+    };
+    let model = reheader(MONO_GRAIN, 1);
+    let key = reheader(&data[81..96], 0);
+    let grained = |source: &[u8]| {
+        producer(source, 43, Some((0, 0x1234)))
+            .encode_to_vec()
+            .unwrap()
+    };
+    let x0 = grained(&data[98..108]);
+    let x1 = grained(&data[108..119]);
+    let forward = [&data[..81], &model, &data[81..96], &data[119..176]].concat();
+    let reverse = [
+        &data[..38],
+        MONO_GRAIN,
+        &key,
+        &data[52..96],
+        &data[119..130],
+        &data[11..52],
+        &data[174..176],
+        &data[98..108],
+    ]
+    .concat();
+    let empty = [5, 0x5c, 1, 0x40, 0, 0x20];
+    let display = "120ee5698d176730ac88f00258c200b68970eac6b5496731735b31a9009c5fbc";
+    let raw = "ea444da760b97200de03e444647d101bde3ca2d8e535798725bedb61d2a95c74";
+    for (stream, index, offset, original, expected) in [
+        (
+            [&forward[..], &x0, &data[188..]].concat(),
+            0,
+            81,
+            &model[..],
+            display,
+        ),
+        ([&reverse[..], &x1].concat(), 1, 38, MONO_GRAIN, display),
+        // A local update in the consuming TU supersedes the old slot.
+        (
+            [&forward[..], &empty, &x0, &data[188..]].concat(),
+            0,
+            forward.len(),
+            &empty[..],
+            raw,
+        ),
+    ] {
+        let units = assemble(&stream, &[(0, stream.len())]);
+        let frame = &units[2].frames()[index];
+        assert_eq!(
+            (frame.stream_id(), frame.header().xlayer_id()),
+            (1 - index as u8, index as u8)
+        );
+        let coded = decode(&units);
+        let shown = decode_mode(&units, OutputMode::Display);
+        assert_eq!(coded.len(), 5);
+        assert_eq!(shown.len(), 5);
+        for (i, (a, b)) in coded.iter().zip(&shown).enumerate() {
+            if i == 3 + index {
+                assert_eq!(format!("{:x}", Sha256::digest(visible_bytes(a))), raw);
+                assert_eq!(format!("{:x}", Sha256::digest(visible_bytes(b))), expected);
+            } else {
+                assert_eq!(visible_bytes(a), visible_bytes(b));
+            }
+        }
+        assert_eq!(frame.film_grain_offset(), Some(offset));
+        assert_eq!(
+            frame.film_grain_obu().unwrap().encode_to_vec().unwrap(),
+            original
+        );
+        assert_eq!(&stream[offset..offset + original.len()], original);
+    }
+
+    // The physical X=0 slot belonged to the other stream before the swap.
+    // Without a definition for stream 1 it cannot satisfy the new X=0 frame.
+    let missing = [
+        &data[..38],
+        MONO_GRAIN,
+        &data[38..96],
+        &data[119..176],
+        &x0,
+        &data[188..],
+    ]
+    .concat();
+    let mut parser = Av2TemporalAssembler::default();
+    let mut offset = 0;
+    for obu in Av2ObuStream::decode_exact(missing.as_slice()).unwrap().obus {
+        let len = obu.encoded_len();
+        parser.push(offset, obu).unwrap();
+        offset += len;
+    }
+    assert!(matches!(
+        parser.finish(),
+        Err(Av2CodecError::Assembly {
+            offset: 200,
+            problem: Av2AssemblyError::MissingFilmGrain(0),
+        })
+    ));
+}
+
 #[test]
 fn monochrome_auto_regression_matches_avm_without_chroma_planes() {
     verify_key(
