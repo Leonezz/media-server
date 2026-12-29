@@ -294,12 +294,15 @@ pub struct Rectangle {
     pub tools: Section<Tools>,
 }
 
+pub(super) const DIMENSION_BITS: u32 = 13;
+pub(super) const QUANT_BITS: u8 = 5;
+
 fn dimension(
     b: &mut impl BitCursor,
     field: FieldSpec,
     name: &'static str,
 ) -> VideoResult<NonZeroU16> {
-    b.try_map_bits(field, 13, |v| {
+    b.try_map_bits(field, DIMENSION_BITS, |v| {
         NonZeroU16::new(v as u16).ok_or_else(|| invalid(name, v))
     })
 }
@@ -429,6 +432,27 @@ pub struct Layer {
     #[wire(skip)]
     pub body: Section<VideoLayer>,
 }
+impl LayerType {
+    fn deferred(self) -> Option<DeferredReason> {
+        match self {
+            Self::SimpleStudio | Self::CoreStudio => Some(DeferredReason::Studio),
+            Self::Reserved(_) => Some(DeferredReason::UnknownLayer),
+            Self::FineGranularityScalable => Some(DeferredReason::Scalability),
+            _ => None,
+        }
+    }
+}
+
+impl LayerVersion {
+    fn deferred(self) -> Option<DeferredReason> {
+        match self {
+            Self::Studio => Some(DeferredReason::Studio),
+            Self::Reserved(_) => Some(DeferredReason::UnknownLayer),
+            Self::One | Self::Two | Self::Five => None,
+        }
+    }
+}
+
 impl Layer {
     pub(super) fn read(b: &mut impl BitCursor, context: Context, end: usize) -> VideoResult<Self> {
         let f = Self::F;
@@ -437,12 +461,10 @@ impl Layer {
             b.try_map_bits(f.video_object_type_indication, LayerType::BITS, |v| {
                 LayerType::try_from(v as u8)
             })?;
-        let early = match video_object_type_indication {
-            LayerType::SimpleStudio | LayerType::CoreStudio => Some(DeferredReason::Studio),
-            _ if context.studio_sequence() => Some(DeferredReason::Studio),
-            LayerType::Reserved(_) => Some(DeferredReason::UnknownLayer),
-            LayerType::FineGranularityScalable => Some(DeferredReason::Scalability),
-            _ => None,
+        let early = if context.studio_sequence() {
+            Some(DeferredReason::Studio)
+        } else {
+            video_object_type_indication.deferred()
         };
         let (identifier, body) = if let Some(reason) = early {
             (None, Section::defer(b, end, reason)?)
@@ -455,12 +477,10 @@ impl Layer {
                 Some(id) => id.video_object_layer_verid,
                 None => LayerVersion::try_from(u8::from(context.object_version))?,
             };
-            let body = match version {
-                LayerVersion::Studio => Section::defer(b, end, DeferredReason::Studio)?,
-                LayerVersion::Reserved(_) => Section::defer(b, end, DeferredReason::UnknownLayer)?,
-                LayerVersion::One | LayerVersion::Two | LayerVersion::Five => {
-                    Section::Parsed(b.scope(f.video_layer, |b| VideoLayer::read(b, version, end))?)
-                }
+            let body = if let Some(reason) = version.deferred() {
+                Section::defer(b, end, reason)?
+            } else {
+                Section::Parsed(b.scope(f.video_layer, |b| VideoLayer::read(b, version, end))?)
             };
             (identifier, body)
         };
@@ -472,20 +492,64 @@ impl Layer {
         })
     }
 
-    pub(super) fn layout(&self) -> Result<Layout, DeferredReason> {
+    pub(super) fn rectangular(&self) -> Result<Rectangular<'_>, DeferredReason> {
         let layer = self.body.available()?;
+        // Public syntax values may also have been assembled by a caller.
+        if let Some(reason) = self.video_object_type_indication.deferred().or_else(|| {
+            self.identifier
+                .and_then(|id| id.video_object_layer_verid.deferred())
+        }) {
+            return Err(reason);
+        }
+        if layer.video_object_layer_shape != Shape::Rectangular {
+            return Err(DeferredReason::NonRectangular);
+        }
         let rectangle = layer.rectangle.available()?;
+        if rectangle.sprite_enable != Sprite::None {
+            return Err(DeferredReason::Sprite);
+        }
         let tools = rectangle.tools.available()?;
         let resilience = tools.resilience.available()?;
         if let Some(tail) = &resilience.scalable_layer {
             return Err(tail.reason);
         }
-        Ok(Layout {
+        Ok(Rectangular {
+            layer,
+            rectangle,
+            tools,
+            resilience,
+        })
+    }
+
+    pub(super) fn layout(&self) -> Result<Layout, DeferredReason> {
+        self.rectangular().map(|v| v.layout())
+    }
+}
+
+/// Validated references to the active non-scalable VOL. Header inspection
+/// and texture parsing select exactly the same branch of the layer syntax.
+pub(super) struct Rectangular<'a> {
+    pub layer: &'a VideoLayer,
+    pub rectangle: &'a Rectangle,
+    pub tools: &'a Tools,
+    pub resilience: &'a Resilience,
+}
+impl Rectangular<'_> {
+    pub(super) fn layout(&self) -> Layout {
+        let Self {
+            layer,
+            rectangle,
+            tools,
+            resilience,
+        } = self;
+        Layout {
             resolution: layer.timing.vop_time_increment_resolution,
             interlaced: rectangle.interlaced,
-            quant_bits: tools.precision.map_or(5, |p| p.quant_precision.get()),
+            quant_bits: tools
+                .precision
+                .map_or(QUANT_BITS, |p| p.quant_precision.get()),
             new_prediction: resilience.new_prediction.is_some(),
             reduced_resolution: resilience.reduced_resolution_vop_enable == Some(true),
-        })
+        }
     }
 }

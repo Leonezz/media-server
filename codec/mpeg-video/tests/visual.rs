@@ -1,3 +1,5 @@
+#[path = "visual/pictures.rs"]
+mod pictures;
 mod support;
 
 use bytes::Bytes;
@@ -229,6 +231,10 @@ fn syntax(code: u8, pairs: &[(u32, u64)]) -> Vec<u8> {
 }
 
 fn simple_clock(rate: u16) -> Vec<u8> {
+    rectangular_vol(rate, 96, 64, false, false)
+}
+
+fn rectangular_vol(rate: u16, width: u16, height: u16, interlaced: bool, resync: bool) -> Vec<u8> {
     syntax(
         0x20,
         &[
@@ -243,17 +249,17 @@ fn simple_clock(rate: u16) -> Vec<u8> {
             (1, 1),
             (1, 0),
             (1, 1),
-            (13, 96),
+            (13, width.into()),
             (1, 1),
-            (13, 64),
+            (13, height.into()),
+            (1, 1),
+            (1, interlaced.into()),
             (1, 1),
             (1, 0),
-            (1, 1),
-            (1, 0),
             (1, 0),
             (1, 0),
             (1, 1),
-            (1, 1),
+            (1, (!resync).into()),
             (1, 0),
             (1, 0),
         ],

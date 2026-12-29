@@ -5,11 +5,12 @@ pub mod block;
 pub mod codes;
 mod layer;
 mod object;
+pub mod picture;
 mod plane;
 mod quant;
 mod timing;
 
-pub use codes::{CodingType, ProfileLevel, StartCode};
+pub use codes::{CodingType, DcThreshold, ProfileLevel, StartCode};
 pub use layer::{
     BufferModel, Control, Layer, LayerIdentifier, NewPrediction, PixelAspect, Rectangle,
     Resilience, Tools, VideoLayer,
@@ -31,13 +32,18 @@ fn marker(b: &mut impl BitCursor, field: FieldSpec) -> VideoResult<()> {
     start::literal(b, field, 1, 1, "marker_bit")
 }
 
-fn stuffing(b: &mut impl BitCursor) -> VideoResult<()> {
-    // next_start_code() contributes a zero and then ones to the next
-    // byte boundary. This is not H.262's run of zero bits.
+fn align(b: &mut impl BitCursor) -> VideoResult<()> {
+    // next_start_code() and next_resync_marker() contribute a zero and
+    // then ones to the next byte boundary (ISO/IEC 14496-2, 5.2.4–5).
     start::literal(b, Unit::F.zero_bit, 1, 0, "zero_bit")?;
     while !b.is_byte_aligned() {
         start::literal(b, Unit::F.one_bit, 1, 1, "one_bit")?;
     }
+    Ok(())
+}
+
+fn stuffing(b: &mut impl BitCursor) -> VideoResult<()> {
+    align(b)?;
     if b.has_bits(1) {
         return Err(invalid(
             "stuffing_bytes",
@@ -53,13 +59,17 @@ fn remaining_bits(
     end: usize,
     name: &'static str,
 ) -> VideoResult<Range<usize>> {
-    let count = b.available_bits_up_to(end);
-    if count == 0 {
+    let range = remaining_range(b, end);
+    if range.is_empty() {
         return Err(VideoError::Missing { syntax: name });
     }
+    b.bit_range(field, range.len() as u32)?;
+    Ok(range)
+}
+
+fn remaining_range(b: &impl BitRead, end: usize) -> Range<usize> {
     // 'end' is relative to the caller's bounded (at most 64 MiB) sample.
-    b.bit_range(field, count as u32)?;
-    Ok(end - count..end)
+    end - b.available_bits_up_to(end)..end
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +81,20 @@ pub enum DeferredReason {
     Sprite,
     ComplexityEstimation,
     Scalability,
+}
+
+impl DeferredReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingLayer => "missing layer",
+            Self::UnknownLayer => "unknown layer",
+            Self::Studio => "studio profile",
+            Self::NonRectangular => "non-rectangular shape",
+            Self::Sprite => "sprite coding",
+            Self::ComplexityEstimation => "complexity estimation",
+            Self::Scalability => "scalability",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -198,8 +222,11 @@ pub enum Header {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(id="visual_unit",spec=media_standards::ISO_14496_2_2004,syntax="6.2.1",semantics="6.3")]
 #[wire_transient(start_code_prefix, doc = "Fixed three-octet prefix 00 00 01.")]
-#[wire_transient(zero_bit, doc = "Start of next_start_code alignment.")]
-#[wire_transient(one_bit, doc = "Fill bit completing the next_start_code alignment.")]
+#[wire_transient(
+    zero_bit,
+    doc = "Start of alignment before a start code or resynchronisation marker."
+)]
+#[wire_transient(one_bit, doc = "Fill bit completing byte alignment.")]
 #[wire_scope(visual_object_sequence, doc = "Profile and level information.")]
 #[wire_scope(
     visual_object,

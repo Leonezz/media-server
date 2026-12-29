@@ -13,7 +13,7 @@ pub enum VideoError {
     #[error("MPEG video start-code unit")]
     Unit,
     #[context]
-    #[error("MPEG-2 video macroblock")]
+    #[error("MPEG video macroblock")]
     Macroblock,
     #[context]
     #[error("MPEG-2 video block reconstruction")]
@@ -37,6 +37,10 @@ pub enum VideoError {
     },
     #[error("MPEG-2 intra DC {value} exceeds the range for intra_dc_precision {precision}")]
     DcPrediction { value: i16, precision: u8 },
+    #[error("MPEG-4 Visual layer unavailable for macroblock parsing ({})", reason.as_str())]
+    DeferredLayer {
+        reason: crate::visual::DeferredReason,
+    },
     #[error("unsupported MPEG video {field} value {value}")]
     Unsupported { field: &'static str, value: u64 },
     #[error("invalid MPEG video {field} value {value}")]
@@ -83,6 +87,9 @@ impl Diagnostic for VideoError {
                 value = *value,
                 precision = *precision
             ),
+            Self::DeferredLayer { reason: why } => {
+                reason!("mpeg_video.deferred_layer", reason = why.as_str())
+            }
             Self::Unsupported { field, value } => {
                 reason!("mpeg_video.unsupported", field = *field, value = *value)
             }
