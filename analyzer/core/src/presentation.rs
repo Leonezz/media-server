@@ -769,12 +769,9 @@ impl PresentationIndex {
         };
         let mut seen = std::collections::HashSet::with_capacity(pictures.len());
         for &picture in &pictures {
-            let producer = self.pictures[picture.0 as usize].producer;
-            let clock = self.actions[producer.0 as usize].record;
-            if !seen.insert(picture)
-                || self.reconstruction_display(picture).is_some()
-                || self.records[clock.0 as usize].excluded_clock
-            {
+            // Apply the movie edit at append_display, exactly as for an
+            // in-band release. An excluded producer is still a valid ID.
+            if !seen.insert(picture) || self.reconstruction_display(picture).is_some() {
                 return false;
             }
         }

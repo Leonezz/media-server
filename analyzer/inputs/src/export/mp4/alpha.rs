@@ -135,7 +135,13 @@ pub(super) fn pair<'a>(
 ) -> AnalyzerResult<Av2PairSample<'a>> {
     let (slot, _, video) = video_sample(session, c)?;
     let (aux, _, mask) = video_sample(session, a)?;
+    // The same two physical records are supplied to preflight and mux.
+    // Reaching the end of the selected range alone cannot release a DPB.
+    let end_of_bitstream = crate::ingest::elementary::assemblies(session).is_some_and(|index| {
+        index.av2_end_outputs(c).is_some() && index.av2_end_outputs(a).is_some()
+    });
     Ok(Av2PairSample {
+        end_of_bitstream,
         colour_entry: colour.get(&slot).ok_or_else(missing)?,
         colour_config: session.mp4_config(c).ok_or_else(missing)?,
         colour: video,

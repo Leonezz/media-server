@@ -45,6 +45,9 @@ pub struct Av2PairSample<'a> {
     pub colour: RemuxSample,
     pub alpha_entry: &'a Av2AlphaEntry,
     pub alpha: RemuxSample,
+    /// Both source tracks end at this pair and have been explicitly
+    /// declared complete (§7.1). An ordinary clip boundary is insufficient.
+    pub end_of_bitstream: bool,
 }
 
 /// Preflight the same state transitions used by the seekable file muxer,
@@ -89,6 +92,9 @@ impl Output {
             self.references.reset();
         }
         let batches = if changed {
+            if !self.order.accepts_reconfiguration(unit) {
+                return Err(missing());
+            }
             self.order.observe_reconfigured_unit(unit, |_| id)
         } else {
             self.order.observe_unit(unit, |_| id)
@@ -131,6 +137,7 @@ struct Clock {
     pts: i64,
     alpha_pts: i64,
     source: SampleClock,
+    end_of_bitstream: bool,
     display: Option<(CompositionPoint, CompositionPoint)>,
     // Next source CTS if every display still matches the constant DTS grid.
     next_cts: Option<i128>,
@@ -145,6 +152,11 @@ impl Clock {
                     .into(),
             )
         };
+        if previous.is_some_and(|p| p.end_of_bitstream) {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "AV2 sample after declared end of bitstream".into(),
+            ));
+        }
         if c.presentation.is_some() || a.presentation.is_some() {
             return Err(mismatch());
         }
@@ -160,6 +172,7 @@ impl Clock {
             pts: timing::video_composition_tick(origin_ns, c.pts_ns),
             alpha_pts: timing::video_composition_tick(origin_ns, a.pts_ns),
             source: c.clock,
+            end_of_bitstream: pair.end_of_bitstream,
             display: previous.and_then(|p| p.display),
             next_cts,
         })
@@ -252,6 +265,24 @@ pub(in crate::mux) struct PreparedTrack {
     file_clock: Av2FileClock,
     time: Av2PlaneTime<u64>,
     released: Vec<u64>,
+}
+
+impl PreparedTrack {
+    // This step may still fail. Consume only the staged state so both
+    // tracks can retry the same input, even after one queue was drained.
+    fn end_bitstream(&mut self) -> Mp4AdapterResult<()> {
+        if std::mem::take(&mut self.assembler)
+            .finish_bitstream()?
+            .is_some()
+        {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "incomplete AV2 sample boundary".into(),
+            ));
+        }
+        self.released
+            .extend(std::mem::take(&mut self.output.order).finish());
+        Ok(())
+    }
 }
 
 impl Track {
@@ -411,18 +442,22 @@ impl Av2PairValidator {
         pair: &Av2PairSample<'_>,
     ) -> Mp4AdapterResult<PreparedPair> {
         let mut clock = Clock::next(self.clock, pair)?;
-        let colour = self.colour.prepare(
+        let mut colour = self.colour.prepare(
             pair.colour_entry,
             &pair.colour,
             Some(pair.colour_config),
             (clock.dts, clock.pts),
         )?;
-        let alpha = self.alpha.prepare(
+        let mut alpha = self.alpha.prepare(
             &pair.alpha_entry.0,
             &pair.alpha,
             None,
             (clock.dts, clock.alpha_pts),
         )?;
+        if pair.end_of_bitstream {
+            colour.end_bitstream()?;
+            alpha.end_bitstream()?;
+        }
         let mut timeline = self.timeline.clone();
         timeline.advance(
             colour.time,
@@ -431,6 +466,9 @@ impl Av2PairValidator {
             alpha.released.iter().copied(),
             |c, _| clock.present(c),
         )?;
+        if pair.end_of_bitstream {
+            timeline.finish()?;
+        }
         let MediaFrame::VideoConfig { layer_id, .. } = pair.colour_config else {
             unreachable!("checked colour configuration")
         };

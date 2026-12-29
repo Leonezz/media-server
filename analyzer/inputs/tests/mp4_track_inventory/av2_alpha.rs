@@ -77,7 +77,9 @@ pub(super) fn file_with_samples(movie: &MovieBox, samples: &[&[u8]]) -> Bytes {
     let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
     let mut offset = ftyp.len() + mdat.len() - payload.len();
     for (track, sample) in movie.tracks.iter_mut().zip(samples) {
-        track.mdia.minf.stbl.stco.offsets = vec![offset as u64];
+        if !sample.is_empty() {
+            track.mdia.minf.stbl.stco.offsets = vec![offset as u64];
+        }
         offset += sample.len();
     }
     let moov = encode_box(FourCC::MOOV, &movie).unwrap();
@@ -900,6 +902,97 @@ fn matching_clocks_cannot_override_a_monotonic_sequence() {
 #[path = "edited_pair.rs"]
 mod pair;
 use pair::edited_pair;
+
+#[test]
+fn complete_av2_pairs_final_colour_with_its_mask_before_applying_edits() {
+    use analyzer_inputs::presentation::DisplayRelease;
+    for (edit, expected) in [(Some(0), &[0][..]), (Some(3600), &[1]), (None, &[0, 1])] {
+        let bytes = pair::pair_with_tail(edit);
+        let cut = Inputs::from_bytes("pair.mp4", bytes.clone(), None).unwrap();
+        assert!(!cut.is_paired_auxiliary(TrackId(1)));
+        let whole = super::av2_export::complete_av2(bytes).unwrap();
+        assert!(whole.is_paired_auxiliary(TrackId(1)), "{edit:?}");
+        let planes = |track| {
+            whole
+                .frames
+                .iter()
+                .filter(|f| f.track_id == TrackId(track) && f.kind != FrameKind::Config)
+                .map(|f| f.id)
+                .collect::<Vec<_>>()
+        };
+        let (colour, alpha) = (planes(0), planes(1));
+        let graph = whole.presentation();
+        let mut displays = graph
+            .displays()
+            .iter()
+            .filter(|e| graph.action(e.trigger).unwrap().track == TrackId(0));
+        assert_eq!(
+            whole
+                .mp4_av2_alpha(TrackId(0))
+                .unwrap()
+                .auxiliary_sample(colour[1]),
+            Some(alpha[1])
+        );
+        for &index in expected {
+            let event = displays.next().unwrap();
+            assert_eq!(whole.display_clock_record(event.id), Some(colour[index]));
+            assert_eq!(
+                whole.mp4_av2_preview_alpha(colour[index]),
+                Some(alpha[index])
+            );
+            assert_eq!(event.release == DisplayRelease::EndOfBitstream, index == 1);
+        }
+        assert!(displays.next().is_none());
+    }
+}
+
+#[test]
+fn complete_av2_export_validates_both_tails_only_at_the_physical_end() {
+    use analyzer_inputs::export_sample_bytes;
+    let open = |data| super::av2_export::complete_av2(data).unwrap();
+    let colour = |s: &analyzer_inputs::AnalysisSession| {
+        s.frames
+            .iter()
+            .filter(|f| {
+                f.track_id == TrackId(0)
+                    && matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+            })
+            .map(|f| f.index)
+            .collect::<Vec<_>>()
+    };
+    let range = |indices: &[usize]| ExportRange {
+        start_frame: indices[0],
+        end_frame: indices[1],
+        snap_to_gop_idr: false,
+    };
+    let longer = open(Bytes::from_static(include_bytes!("../av2-alpha-svt.mp4")));
+    let prefix = range(&colour(&longer));
+    assert!(longer.export_plan(prefix).is_err());
+    assert!(export_sample_bytes(&longer, prefix).is_err());
+    for edit in [None, Some(3600)] {
+        let s = open(pair::pair_with_tail(edit));
+        let selected = range(&colour(&s));
+        s.export_plan(selected).unwrap();
+        let copied = open(export_sample_bytes(&s, selected).unwrap());
+        assert!(copied.is_paired_auxiliary(TrackId(1)));
+        for track in [TrackId(0), TrackId(1)] {
+            let samples = |session: &analyzer_inputs::AnalysisSession| {
+                session
+                    .frames
+                    .iter()
+                    .filter(|f| f.track_id == track && f.kind != FrameKind::Config)
+                    .map(|f| {
+                        (
+                            session.source.slice_bytes(f.payload_range.clone()).unwrap(),
+                            session.frame_time(f.id).map(|t| t.elapsed_ticks),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(samples(&copied), samples(&s));
+        }
+    }
+}
 
 #[test]
 fn a_paired_edit_keeps_excluded_preroll_and_trailing_samples_off_the_display_clock() {

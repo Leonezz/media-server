@@ -107,6 +107,7 @@ impl Fixture {
             colour: raw(self.colour, 1),
             alpha_entry: &self.alpha_entry,
             alpha: raw(self.alpha, 90),
+            end_of_bitstream: false,
         }
     }
 }

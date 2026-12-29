@@ -417,6 +417,10 @@ fn plane(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Optio
         }
         reconstructible &= instruction.reconstruction_supported;
     }
+    // Pair the physical presentations before applying each track's edit.
+    for &unit in assembly.av2_end_outputs(id).unwrap_or_default() {
+        released.push(draft.sub_units.get(unit.0 as usize)?.frame_id);
+    }
     let entry = configs
         .mp4
         .descriptions

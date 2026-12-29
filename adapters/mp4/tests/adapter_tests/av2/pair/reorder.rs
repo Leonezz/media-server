@@ -115,6 +115,7 @@ impl Source {
             colour_config: &self.header,
             colour: sample(c, composition, 40),
             alpha: sample(a, i, 3600),
+            end_of_bitstream: false,
         }
     }
 
@@ -370,6 +371,41 @@ fn incomplete_implicit_tail_is_never_flushed_at_a_clip_boundary() {
     assert!(!wire.windows(4).any(|b| b == b"moov"));
     preview.validate(f.pair(2)).unwrap();
     preview.finish_with_presentation(None).unwrap();
+}
+
+#[test]
+fn only_a_declared_bitstream_end_can_pair_the_implicit_tail() {
+    let f = Source::svt();
+    let mut preview = Av2PairValidator::default();
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    preview.validate(f.pair(0)).unwrap();
+    mux.write_av2_pair(f.pair(0)).unwrap();
+    let last = |aligned| {
+        let mut p = f.pair(1);
+        p.end_of_bitstream = true;
+        if aligned {
+            p.colour.clock.composition_offset = 0;
+            p.colour.pts_ns = STEP;
+        }
+        p
+    };
+    // In the original three-sample recording the deferred colour is
+    // presented at 80 ms, so it cannot pair with the mask at 40 ms.
+    assert!(preview.validate(last(false)).is_err());
+    assert!(mux.write_av2_pair(last(false)).is_err());
+    preview.validate(last(true)).unwrap();
+    mux.write_av2_pair(last(true)).unwrap();
+    assert!(preview.validate(f.pair(2)).is_err());
+    assert!(mux.write_av2_pair(f.pair(2)).is_err());
+    preview.finish_with_presentation(None).unwrap();
+    mux.finish().unwrap();
+    let movie = init(&out.into_inner()).1;
+    for track in &movie.tracks {
+        let samples = index_track_samples(track, movie.mvhd.timescale).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[1].clock.pts(), 3600);
+    }
 }
 
 #[test]
