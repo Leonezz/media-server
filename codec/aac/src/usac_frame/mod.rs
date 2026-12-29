@@ -14,19 +14,20 @@ mod spectral;
 mod tests;
 
 use bytes::Buf;
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 use wire_codec::{
     BitRead, ByteCursor, ByteReader, MsbBitCursor, StructSchema, WireCodecError, WireDecodeWith,
     WireInspectWith, WireSchema,
 };
 
-pub use crate::sbr::{DifferentialCoding, EnvelopeGrid, FrameClass};
+pub use crate::mpeg4_configuration::sbr_header::SbrFrequencies;
+pub use crate::sbr::{
+    DifferentialCoding, EnvelopeGrid, FrameClass, InverseFilterMode, InverseFiltering,
+};
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
     errors::{AACCodecError, AACCodecResult},
-    mpeg4_configuration::usac_specific_config::{
-        Channel, ChannelPair, Element, FrameLength, UsacConfig,
-    },
+    mpeg4_configuration::usac_specific_config::{Channel, ChannelPair, Element, UsacConfig},
 };
 pub use avq::{AvqIndex, CodebookNumber, FacData};
 pub use core::{ChannelPrefix, CoreElement, CoreMode, CorePrefix, SecondChannel};
@@ -45,7 +46,8 @@ pub use lpd::{
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use sbr::{
     HarmonicPatching, HeaderSource, Patching, PvcGrid, PvcLength, PvcMode, SbrChannels, SbrGrid,
-    SbrHeader, SbrInfo, SbrParameters, SbrPrefix, SbrTiming, SbrUpdate,
+    SbrHeader, SbrInfo, SbrParameters, SbrPrefix, SbrProgress, SbrSpectralData, SbrTiming,
+    SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
 
@@ -69,7 +71,7 @@ enum ChannelSlot<'a> {
 pub enum FrameElement {
     Channel {
         core: CorePrefix,
-        sbr: Option<SbrPrefix>,
+        sbr: Option<Box<SbrPrefix>>,
     },
     Extension(Extension),
 }
@@ -92,6 +94,7 @@ pub enum FrameEnd {
     Aligned,
     NeedsPreviousWindow,
     NeedsPreviousSbrInfo,
+    NeedsPreviousSbrHeader,
     Sbr,
 }
 
@@ -121,9 +124,9 @@ pub struct UsacFrame {
     /// Successfully located entries in UsacDecoderConfig order.
     #[wire(rename = "element")]
     pub elements: Vec<FrameElement>,
-    /// Active transform length after any in-band pre-roll change.
+    /// Complete effective slot layout, including any unread suffix.
     #[wire(skip)]
-    core_frame_length: FrameLength,
+    layout: Arc<history::FrameLayout>,
     /// Reason the element walk ended.
     #[wire(skip)]
     pub end: FrameEnd,
@@ -152,15 +155,14 @@ impl UsacFrame {
         let f = &Self::F;
         let usac_independency_flag = b.bit(f.usac_independency_flag)?;
         let mut elements = Vec::new();
-        let (end, core_frame_length) = loop {
+        let end = loop {
             // Only the first extension can change the active configuration.
             // The nested AU belongs to that same configuration.
             let active = context.after_first(elements.first());
             let index = elements.len();
-            let length = active.config.frame_length();
             let Some(slot) = active.config.elements().get(index) else {
                 b.align_byte(f.byte_alignment);
-                break (FrameEnd::Aligned, length);
+                break FrameEnd::Aligned;
             };
             let entry = b.scope_indexed(f.elements, index as u32, |b| {
                 let slot = match slot {
@@ -190,10 +192,12 @@ impl UsacFrame {
                         SbrPrefix::read(
                             b,
                             config,
+                            active.config,
                             usac_independency_flag,
                             active.sbr(index),
                             bits.end,
                         )
+                        .map(Box::new)
                     })?)
                 } else {
                     None
@@ -205,10 +209,10 @@ impl UsacFrame {
                     Some((FrameEnd::NeedsPreviousWindow, f.coded_data))
                 }
                 FrameElement::Channel { sbr: Some(sbr), .. } => {
-                    let reason = if sbr.timing.is_none() {
-                        FrameEnd::NeedsPreviousSbrInfo
-                    } else {
-                        FrameEnd::Sbr
+                    let reason = match &sbr.progress {
+                        SbrProgress::NeedsPreviousInfo => FrameEnd::NeedsPreviousSbrInfo,
+                        SbrProgress::NeedsPreviousHeader(_) => FrameEnd::NeedsPreviousSbrHeader,
+                        SbrProgress::Spectral(_) => FrameEnd::Sbr,
                     };
                     Some((reason, f.sbr_data))
                 }
@@ -218,14 +222,15 @@ impl UsacFrame {
             if let Some((reason, field)) = stop {
                 let remaining = b.available_bits_up_to(bits.end);
                 b.bit_range(field, remaining.max(1) as u32)?;
-                break (reason, length);
+                break reason;
             }
         };
+        let layout = context.after_first(elements.first()).layout();
         Ok(Self {
             bits,
             usac_independency_flag,
             elements,
-            core_frame_length,
+            layout,
             end,
         })
     }

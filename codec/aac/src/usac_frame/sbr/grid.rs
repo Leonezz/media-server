@@ -1,36 +1,10 @@
 //! The number of grids and the number of differential flag sets differ
 //! in a coupled pair. Do not duplicate its shared grid in the syntax tree.
-use super::{AACCodecError, AACCodecResult, PvcMode, SbrChannels, SbrPrefix, SbrSlot, SbrUpdate};
-use crate::sbr::{
-    DifferentialCoding, DifferentialLayout, EnvelopeGrid, GridFormat, SbrInput, USAC_SLOTS,
+use super::{
+    AACCodecError, AACCodecResult, PvcMode, SbrChannels, SbrPrefix, SbrSlot, SbrUpdate, Usac,
 };
-use wire_codec::{BitCursor, FieldSpec, InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
-
-struct Usac;
-impl SbrInput for Usac {
-    type Error = AACCodecError;
-    fn number(
-        &mut self,
-        b: &mut impl BitCursor,
-        field: FieldSpec,
-        width: u32,
-    ) -> AACCodecResult<u8> {
-        Ok(b.u8_bits(field, width)?)
-    }
-    fn flag(&mut self, b: &mut impl BitCursor, field: FieldSpec) -> AACCodecResult<bool> {
-        Ok(b.bit(field)?)
-    }
-    fn invalid(
-        &self,
-        b: &mut impl BitCursor,
-        field: FieldSpec,
-        _width: u32,
-        _value: u8,
-        reason: &'static str,
-    ) -> Self::Error {
-        b.field_error(field, AACCodecError::InvalidSyntax(reason))
-    }
-}
+use crate::sbr::{DifferentialCoding, DifferentialLayout, EnvelopeGrid, GridFormat, USAC_SLOTS};
+use wire_codec::{InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 #[inspect(table = "aac.usac.bs_var_len_hf", spec = media_standards::ISO_23003_3_2020, clause = "Table 102", reserved = 7)]
@@ -209,7 +183,7 @@ impl SbrTiming {
             grids.push(b.scope_indexed(f.grids, i as u32, |b| {
                 if pvc {
                     let start = previous
-                        .and_then(|p| p.timing.as_ref())
+                        .and_then(SbrPrefix::timing)
                         .and_then(|t| t.grids.first())
                         .map(SbrGrid::overhang);
                     PvcGrid::read(b, start).map(SbrGrid::Pvc)

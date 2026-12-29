@@ -126,7 +126,7 @@ fn mode_bits_follow_the_core_count_not_the_output_layout() {
         }
     ));
     assert!(!single.usac_independency_flag);
-    assert_eq!(single.end, FrameEnd::Sbr);
+    assert_eq!(single.end, FrameEnd::NeedsPreviousSbrHeader);
     span(&tree, "sbr_info_present", 47, 48);
     span(&tree, "sbr_grid[0].bs_frame_class", 48, 50);
     span(&tree, "sbr_data", 55, 64);

@@ -11,6 +11,7 @@ mod tables;
 use std::ops::Range;
 
 use crate::mpeg4_configuration::sbr_header::{SbrBands, SbrHeader};
+use crate::sbr::InverseFilterMode;
 
 use super::{DecodeError, qmf, syntax::Input};
 use grid::Grid;
@@ -75,7 +76,7 @@ pub struct SbrEvidence {
     pub low_bands: Vec<u8>,
     pub noise_bands: Vec<u8>,
     pub envelopes: Vec<Envelope>,
-    pub inverse_filter: Vec<u8>,
+    pub inverse_filter: Vec<InverseFilterMode>,
     pub harmonic: Vec<bool>,
     pub ps: Option<PsEvidence>,
 }
@@ -89,7 +90,7 @@ pub(super) struct Packet {
     settings: SbrHeader,
     bands: SbrBands,
     grid: Grid,
-    invf: Vec<u8>,
+    invf: Vec<InverseFilterMode>,
     harmonics: Vec<bool>,
     // Quantized values remain available as temporal predictors even after
     // a coupled level/balance pair has been converted to left and right.
@@ -108,10 +109,10 @@ impl Packet {
             header: self.header,
             coupled: self.coupled,
             low_delay_grid: self.grid.ld,
-            kx: self.bands.grid(true)[0],
-            high_bands: self.bands.grid(true).to_vec(),
-            low_bands: self.bands.grid(false).to_vec(),
-            noise_bands: self.bands.noise_borders().to_vec(),
+            kx: self.bands.frequencies().grid(true)[0],
+            high_bands: self.bands.frequencies().grid(true).to_vec(),
+            low_bands: self.bands.frequencies().grid(false).to_vec(),
+            noise_bands: self.bands.frequencies().noise_borders().to_vec(),
             envelopes: self
                 .energy
                 .iter()

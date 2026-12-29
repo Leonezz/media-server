@@ -1,11 +1,15 @@
 //! USAC SBR signalling. A dependent frame can reuse the last complete
 //! header, change only its info, or replace both. A cold read never
 //! assumes that the configuration defaults were selected.
-use super::{AACCodecError, AACCodecResult};
+use super::{AACCodecError, AACCodecResult, SbrPrefix};
 use crate::mpeg4_configuration::{
-    sbr_header::{BsHeaderExtra1, BsHeaderExtra2, reader::read_header_extras},
-    usac_specific_config::SbrConfig,
+    sbr_header::{
+        BandError, BandMode, BandParameters, BsHeaderExtra1, BsHeaderExtra2, SbrFrequencies,
+        reader::read_header_extras,
+    },
+    usac_specific_config::{FrameLength, SbrConfig, UsacConfig},
 };
+use std::sync::Arc;
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
@@ -107,10 +111,14 @@ pub enum HeaderSource {
     InBand(SbrHeader),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 44", semantics = "6.2.12")]
 pub struct SbrParameters {
+    /// SBR control parameters.
+    #[wire(rename = "sbr_info")]
     pub info: SbrInfo,
     /// Unknown after a cold info-only update.
+    #[wire(rename = "sbr_header")]
     pub header: Option<HeaderSource>,
 }
 
@@ -143,5 +151,149 @@ impl SbrUpdate {
                 header: Some(header),
             }),
         }
+    }
+}
+
+impl HeaderSource {
+    fn resolve(self, config: SbrConfig) -> SbrHeader {
+        match self {
+            Self::InBand(header) => header,
+            Self::Configured => {
+                let h = config.sbr_dflt_header;
+                SbrHeader {
+                    bs_start_freq: h.dflt_start_freq,
+                    bs_stop_freq: h.dflt_stop_freq,
+                    extra1: h.extra1,
+                    extra2: h.extra2,
+                }
+            }
+        }
+    }
+}
+
+impl SbrHeader {
+    fn frequencies(
+        self,
+        config: &UsacConfig,
+        info: SbrInfo,
+    ) -> Result<Arc<SbrFrequencies>, BandError> {
+        let mode = match config.frame_length() {
+            FrameLength::Sbr2To1 | FrameLength::Sbr8To3 => BandMode::Usac,
+            FrameLength::Sbr4To1 => BandMode::Usac4To1,
+            FrameLength::Core768 | FrameLength::Core1024 => return Err(BandError::Range),
+        };
+        mode.derive(
+            config.frequency().hz(),
+            BandParameters {
+                start: self.bs_start_freq,
+                stop: self.bs_stop_freq,
+                crossover: info.bs_xover_band,
+                extra1: self.extra1,
+            },
+        )
+        .map(Arc::new)
+    }
+}
+
+fn invalid_bands(err: BandError) -> AACCodecError {
+    AACCodecError::InvalidSyntax(match err {
+        BandError::Start => "invalid USAC SBR start frequency",
+        BandError::Range => "invalid USAC SBR frequency range",
+        BandError::Master => "invalid USAC SBR master frequency table",
+        BandError::Crossover => "invalid USAC SBR crossover band",
+        BandError::Noise => "invalid USAC SBR noise frequency table",
+    })
+}
+
+impl SbrPrefix {
+    /// Resolve the selected fields without inventing default-header bits.
+    pub fn effective_header(&self) -> Option<SbrHeader> {
+        Some(
+            self.update
+                .parameters()?
+                .header?
+                .resolve(self.slot.config()),
+        )
+    }
+
+    pub(super) fn update(
+        b: &mut impl BitCursor,
+        config: &UsacConfig,
+        sbr: SbrConfig,
+        independent: bool,
+        previous: Option<&Self>,
+    ) -> AACCodecResult<(SbrUpdate, Option<Arc<SbrFrequencies>>)> {
+        let f = &Self::F;
+        let prior = previous.and_then(|p| p.update.parameters());
+        let inherited = previous.and_then(Self::spectrum).map(|s| &s.frequencies);
+        if !independent && !b.bit(f.sbr_info_present)? {
+            return Ok((SbrUpdate::Reuse(prior), inherited.cloned()));
+        }
+        // Both presence bits precede the info. Independent AUs imply both.
+        let replace = independent || b.bit(f.sbr_header_present)?;
+        let previous_header = prior.and_then(|p| p.header);
+        let (info, bands) = b.scope(SbrParameters::F.info, |b| {
+            let info = SbrInfo::read(b, sbr)?;
+            // For info-only updates the crossover is the only field
+            // that can change the inherited grid.
+            let bands = match (replace, previous_header) {
+                (false, Some(_))
+                    if prior.is_some_and(|p| p.info.bs_xover_band == info.bs_xover_band) =>
+                {
+                    inherited.cloned()
+                }
+                (false, Some(header)) => Some(
+                    header
+                        .resolve(sbr)
+                        .frequencies(config, info)
+                        .map_err(|e| b.field_error(SbrInfo::F.bs_xover_band, invalid_bands(e)))?,
+                ),
+                _ => None,
+            };
+            Ok::<_, AACCodecError>((info, bands))
+        })?;
+        if !replace {
+            return Ok((
+                SbrUpdate::Info {
+                    info,
+                    previous_header,
+                },
+                bands,
+            ));
+        }
+        let (header, bands) = if b.bit(f.sbr_use_dflt_header)? {
+            let h = HeaderSource::Configured;
+            (h, h.resolve(sbr).frequencies(config, info))
+        } else {
+            b.scope(SbrParameters::F.header, |b| {
+                let h = SbrHeader::read(b)?;
+                let bands = h.frequencies(config, info);
+                if let Err(e) = bands
+                    && e != BandError::Crossover
+                {
+                    let f = &SbrHeader::F;
+                    let field = match e {
+                        BandError::Start => f.bs_start_freq,
+                        BandError::Range => f.bs_stop_freq,
+                        // Only extra1 can change the grid, never the limiter fields.
+                        _ if h.extra1.is_some() => f.extra1,
+                        _ => f.bs_header_extra_1,
+                    };
+                    return Err(b.field_error(field, invalid_bands(e)));
+                }
+                Ok::<_, AACCodecError>((HeaderSource::InBand(h), bands))
+            })?
+        };
+        // The crossover belongs to the preceding sbr_info, regardless
+        // of which header supplied its master table.
+        let bands = bands.map_err(|e| {
+            let field = if e == BandError::Crossover {
+                SbrParameters::F.info
+            } else {
+                f.sbr_use_dflt_header
+            };
+            b.field_error(field, invalid_bands(e))
+        })?;
+        Ok((SbrUpdate::Both { info, header }, Some(bands)))
     }
 }
