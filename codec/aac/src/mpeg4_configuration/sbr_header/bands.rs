@@ -114,6 +114,7 @@ pub(crate) enum BandMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BandError {
+    Start,
     Range,
     Master,
     Crossover,
@@ -215,6 +216,10 @@ impl BandMode {
         p: BandParameters,
     ) -> Result<SbrFrequencies, BandError> {
         let (k0, k2) = self.range(output_rate, &p)?;
+        // No choice of crossover can undo an excessive lower border.
+        if k0 > self.max_crossover() {
+            return Err(BandError::Start);
+        }
         let scale = p.extra1.map_or(2, |s| s.bs_freq_scale);
         if scale > 3 {
             return Err(BandError::Master);
@@ -442,6 +447,7 @@ mod tests {
     #[test]
     fn quad_rate_checks_the_selected_crossover_and_the_largest_step() {
         let quad = BandMode::Usac4To1;
+        assert_eq!(quad.derive(48_000, params(15, 14)), Err(BandError::Start));
         let mut p = params(10, 11);
         p.extra1 = Some(BsHeaderExtra1 {
             bs_freq_scale: 3,

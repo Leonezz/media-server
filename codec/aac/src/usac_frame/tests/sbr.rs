@@ -4,7 +4,7 @@ const PVC: &[u8] = &[0x1b, 0x08, 0x05, 0x59, 0x00];
 const FIRST: &[u8] = &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x1c];
 
 fn controls(frame: &UsacFrame) -> &SbrPrefix {
-    let FrameElement::Channel { sbr: Some(sbr), .. } = &frame.elements[0] else {
+    let FrameElement::Channel { sbr: Some(sbr), .. } = frame.elements.last().unwrap() else {
         panic!("missing SBR controls")
     };
     sbr
@@ -74,6 +74,15 @@ fn table_errors_belong_to_the_active_header_or_its_update() {
         assert_eq!(t.diagnostics[0].node_id, node.id);
         assert!(t.find_by_path("sbr_grid[0]").is_none());
     };
+    // Quad rate cannot start at subband 24, even with zero crossover.
+    let (_, tree) = rejected(&[0x1c, 8, 0, 0x59, 0], &[0x80, 0, 0x04, 0x0f, 0xe0]);
+    invalid(tree, "sbr_header.bs_start_freq");
+    // The four-bit crossover exceeds this master table, regardless of
+    // whether the frequency header was read here or supplied by the ASC.
+    let (_, tree) = rejected(ENVELOPE, &[0x80, 0, 0x07, 0xcf, 0xc0]);
+    invalid(tree, "sbr_info");
+    let (_, tree) = rejected(&[0x1b, 8, 0, 0xfc, 0], &[0x80, 0, 0x07, 0xd0]);
+    invalid(tree, "sbr_info");
     let (_, tree) = rejected(ENVELOPE, &[0x80, 0x00, 0x04, 0x00, 0xd0, 0x00, 0x7c]);
     invalid(tree, "sbr_header.bs_stop_freq");
     let (_, tree) = rejected(&[0x1b, 0x08, 0x05, 0x0d, 0x00], FIRST);
@@ -154,6 +163,11 @@ fn dependent_updates_preserve_only_known_fields() {
     assert!(tree.find_by_path("sbr_invf[0]").is_none());
 
     let (first, _) = checked(PVC, FIRST);
+    let (amp, _) = after(PVC, &first, &[0, 0, 2, 0x19, 0x80, 0]);
+    assert!(std::sync::Arc::ptr_eq(
+        &controls(&first).spectrum().unwrap().frequencies,
+        &controls(&amp).spectrum().unwrap().frequencies
+    ));
     let (edited, _) = after(PVC, &first, CHANGE);
     let params = controls(&edited).update.parameters().unwrap();
     assert_eq!(params.info.bs_pvc_mode, Some(PvcMode::Mode1));
@@ -297,6 +311,69 @@ fn residual_pairs_use_their_sbr_layout_even_with_two_core_channels() {
     assert!(matches!(controls(&two).channels, SbrChannels::Coupled(_)));
     span(&t, "bs_coupling", 48, 49);
     span(&t, "patching[0].sbr_patching_mode", 49, 50);
+}
+
+#[test]
+fn pre_roll_replaces_the_active_slot_binding_and_shares_its_tables() {
+    // 44.1 -> 48 kHz. The first child has an independent header.
+    // The second child and the outer SCE reuse it.
+    let old = &[0x23, 0x08, 0xe6, 0x00, 0x55, 0x90];
+    let new = &[0x1b, 0x08, 0xe6, 0x00, 0x55, 0x90];
+    let reuse = &[0x00, 0x00, 0x00, 0x80, 0x00];
+    let (outer, tree) = checked(
+        old,
+        &[
+            0x42, 0xec, 0x36, 0x11, 0xcc, 0x00, 0xab, 0x20, 0x40, 0x00, 0xf0, 0x00, 0x00, 0x4f,
+            0x59, 0xaa, 0x61, 0xc0, 0x00, 0xa0, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x40,
+            0x00, 0x00,
+        ],
+    );
+    let [first, second] = pre_roll(&outer).access_units.as_slice() else {
+        panic!()
+    };
+    span(
+        &tree,
+        "frame[0].access_unit.element[1].usac_sbr_data.sbr_invf[0].band[0].bs_invf_mode",
+        130,
+        132,
+    );
+    let (continued, _) = after(new, &outer, reuse);
+    let tables = &controls(first).spectrum().unwrap().frequencies;
+    for frame in [second, &outer, &continued] {
+        assert!(std::sync::Arc::ptr_eq(
+            tables,
+            &controls(frame).spectrum().unwrap().frequencies
+        ));
+    }
+    let (stale, _) = after(old, &outer, reuse);
+    assert_eq!(stale.end, FrameEnd::NeedsPreviousSbrInfo);
+    // An explicit replacement with no children cannot inherit an old header.
+    let (before, _) = checked(old, &[0x80, 0x00, 0x02, 0x7a, 0xcd, 0x53, 0x0e]);
+    let (cold, _) = after(
+        old,
+        &before,
+        &[
+            0x40, 0xec, 0x36, 0x11, 0xcc, 0x00, 0xab, 0x20, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
+        ],
+    );
+    assert_eq!(cold.end, FrameEnd::NeedsPreviousSbrInfo);
+}
+
+#[test]
+fn a_partial_frame_cannot_hide_a_changed_slot_or_core_tool() {
+    // The first SCE stops at SBR. The fill slot was never visited.
+    let with_fill = &[0x1b, 0x08, 0x85, 0x59, 0x30, 0x00];
+    let (short, _) = checked(PVC, FIRST);
+    let (long, _) = checked(with_fill, FIRST);
+    assert_eq!(short.elements.len(), long.elements.len());
+    for (config, previous) in [(with_fill.as_slice(), &short), (PVC, &long)] {
+        let (next, tree) = after(config, previous, REUSE);
+        assert_eq!(next.end, FrameEnd::NeedsPreviousSbrInfo);
+        assert!(tree.find_by_path("sbr_invf[0]").is_none());
+    }
+    // Only the core noise filling flag changed. It adds eight zero bits.
+    let (new_tool, _) = after(&[0x1b, 0x08, 0x0d, 0x59, 0], &short, &[0, 0, 0, 1, 0, 0]);
+    assert_eq!(new_tool.end, FrameEnd::NeedsPreviousSbrInfo);
 }
 
 #[test]

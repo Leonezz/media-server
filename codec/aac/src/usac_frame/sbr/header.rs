@@ -111,10 +111,14 @@ pub enum HeaderSource {
     InBand(SbrHeader),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 44", semantics = "6.2.12")]
 pub struct SbrParameters {
+    /// SBR control parameters.
+    #[wire(rename = "sbr_info")]
     pub info: SbrInfo,
     /// Unknown after a cold info-only update.
+    #[wire(rename = "sbr_header")]
     pub header: Option<HeaderSource>,
 }
 
@@ -193,6 +197,7 @@ impl SbrHeader {
 
 fn invalid_bands(err: BandError) -> AACCodecError {
     AACCodecError::InvalidSyntax(match err {
+        BandError::Start => "invalid USAC SBR start frequency",
         BandError::Range => "invalid USAC SBR frequency range",
         BandError::Master => "invalid USAC SBR master frequency table",
         BandError::Crossover => "invalid USAC SBR crossover band",
@@ -220,30 +225,33 @@ impl SbrPrefix {
     ) -> AACCodecResult<(SbrUpdate, Option<Arc<SbrFrequencies>>)> {
         let f = &Self::F;
         let prior = previous.and_then(|p| p.update.parameters());
+        let inherited = previous.and_then(Self::spectrum).map(|s| &s.frequencies);
         if !independent && !b.bit(f.sbr_info_present)? {
-            let bands = previous
-                .and_then(Self::spectrum)
-                .map(|s| Arc::clone(&s.frequencies));
-            return Ok((SbrUpdate::Reuse(prior), bands));
+            return Ok((SbrUpdate::Reuse(prior), inherited.cloned()));
         }
         // Both presence bits precede the info. Independent AUs imply both.
         let replace = independent || b.bit(f.sbr_header_present)?;
         let previous_header = prior.and_then(|p| p.header);
-        let (info, bands) =
-            b.scope(f.sbr_info, |b| {
-                let info = SbrInfo::read(b, sbr)?;
-                // For info-only updates the crossover is the only field
-                // that can change the inherited grid.
-                let bands =
-                    if !replace && let Some(header) = previous_header {
-                        Some(header.resolve(sbr).frequencies(config, info).map_err(|e| {
-                            b.field_error(SbrInfo::F.bs_xover_band, invalid_bands(e))
-                        })?)
-                    } else {
-                        None
-                    };
-                Ok::<_, AACCodecError>((info, bands))
-            })?;
+        let (info, bands) = b.scope(SbrParameters::F.info, |b| {
+            let info = SbrInfo::read(b, sbr)?;
+            // For info-only updates the crossover is the only field
+            // that can change the inherited grid.
+            let bands = match (replace, previous_header) {
+                (false, Some(_))
+                    if prior.is_some_and(|p| p.info.bs_xover_band == info.bs_xover_band) =>
+                {
+                    inherited.cloned()
+                }
+                (false, Some(header)) => Some(
+                    header
+                        .resolve(sbr)
+                        .frequencies(config, info)
+                        .map_err(|e| b.field_error(SbrInfo::F.bs_xover_band, invalid_bands(e)))?,
+                ),
+                _ => None,
+            };
+            Ok::<_, AACCodecError>((info, bands))
+        })?;
         if !replace {
             return Ok((
                 SbrUpdate::Info {
@@ -255,28 +263,37 @@ impl SbrPrefix {
         }
         let (header, bands) = if b.bit(f.sbr_use_dflt_header)? {
             let h = HeaderSource::Configured;
-            let bands = h
-                .resolve(sbr)
-                .frequencies(config, info)
-                .map_err(|e| b.field_error(f.sbr_use_dflt_header, invalid_bands(e)))?;
-            (h, bands)
+            (h, h.resolve(sbr).frequencies(config, info))
         } else {
-            b.scope(f.sbr_header, |b| {
+            b.scope(SbrParameters::F.header, |b| {
                 let h = SbrHeader::read(b)?;
-                let bands = h.frequencies(config, info).map_err(|e| {
+                let bands = h.frequencies(config, info);
+                if let Err(e) = bands
+                    && e != BandError::Crossover
+                {
                     let f = &SbrHeader::F;
                     let field = match e {
+                        BandError::Start => f.bs_start_freq,
                         BandError::Range => f.bs_stop_freq,
-                        // Only the selected frequency parameters (extra1)
-                        // can change the grid, never the limiter fields.
+                        // Only extra1 can change the grid, never the limiter fields.
                         _ if h.extra1.is_some() => f.extra1,
                         _ => f.bs_header_extra_1,
                     };
-                    b.field_error(field, invalid_bands(e))
-                })?;
+                    return Err(b.field_error(field, invalid_bands(e)));
+                }
                 Ok::<_, AACCodecError>((HeaderSource::InBand(h), bands))
             })?
         };
+        // The crossover belongs to the preceding sbr_info, regardless
+        // of which header supplied its master table.
+        let bands = bands.map_err(|e| {
+            let field = if e == BandError::Crossover {
+                SbrParameters::F.info
+            } else {
+                f.sbr_use_dflt_header
+            };
+            b.field_error(field, invalid_bands(e))
+        })?;
         Ok((SbrUpdate::Both { info, header }, Some(bands)))
     }
 }

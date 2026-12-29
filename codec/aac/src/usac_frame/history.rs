@@ -6,6 +6,11 @@ use super::{
     UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
 };
 
+use crate::mpeg4_configuration::usac_specific_config::{
+    Channel, ChannelPair, ExtensionType, FrameLength, Layout,
+};
+use std::{num::NonZeroU32, sync::Arc};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Side {
     First,
@@ -60,25 +65,76 @@ impl<'a> Previous<'a> {
     }
 }
 
+/// The full decoder layout remains known even when the element walk
+/// stops early. Keep the bounded channel settings and extension framing,
+/// never the extension payloads or a chain of previous frames.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FrameLayout {
+    frame_length: FrameLength,
+    output_rate: u32,
+    speakers: Layout,
+    slots: Box<[Slot]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Single(Channel),
+    Pair(ChannelPair),
+    Lfe,
+    Extension {
+        kind: ExtensionType,
+        default_length: Option<NonZeroU32>,
+        fragmented: bool,
+    },
+}
+
+impl From<&Element> for Slot {
+    fn from(element: &Element) -> Self {
+        match element {
+            Element::Single(c) => Self::Single(*c),
+            Element::Pair(c) => Self::Pair(*c),
+            Element::Lfe => Self::Lfe,
+            Element::Extension(e) => Self::Extension {
+                kind: e.usac_ext_element_type,
+                default_length: e.usac_ext_element_default_length,
+                fragmented: e.usac_ext_element_payload_frag,
+            },
+        }
+    }
+}
+
+impl FrameLayout {
+    fn matches(&self, config: &UsacConfig) -> bool {
+        self.frame_length == config.frame_length()
+            && self.output_rate == config.frequency().hz()
+            && &self.speakers == config.layout()
+            && self
+                .slots
+                .iter()
+                .copied()
+                .eq(config.elements().iter().map(Slot::from))
+    }
+}
+
 /// The caller owns track, configuration and sequence continuity. Only
 /// supply the immediately preceding successful AU. Discontinuities start cold.
 #[derive(Clone, Copy)]
 pub struct FrameContext<'a> {
     pub(super) config: &'a UsacConfig,
-    previous: &'a [FrameElement],
+    previous: Option<&'a UsacFrame>,
 }
 
 impl<'a> FrameContext<'a> {
     pub fn new(config: &'a UsacConfig) -> Self {
         Self {
             config,
-            previous: &[],
+            previous: None,
         }
     }
 
     /// Never use the history of a displaced channel or a different transform.
     pub fn with_previous(mut self, frame: &'a UsacFrame) -> Self {
-        self.previous = frame.compatible_slots(self.config);
+        self.previous = frame.compatible_with(self.config).then_some(frame);
         self
     }
 
@@ -93,7 +149,7 @@ impl<'a> FrameContext<'a> {
                 match roll.access_units.last() {
                     Some(last) => Self {
                         config: active.config,
-                        previous: &last.elements,
+                        previous: Some(last),
                     },
                     None => active,
                 }
@@ -101,15 +157,31 @@ impl<'a> FrameContext<'a> {
         }
     }
 
+    pub(super) fn layout(self) -> Arc<FrameLayout> {
+        if let Some(previous) = self.previous {
+            return Arc::clone(&previous.layout);
+        }
+        Arc::new(FrameLayout {
+            frame_length: self.config.frame_length(),
+            output_rate: self.config.frequency().hz(),
+            speakers: self.config.layout().clone(),
+            slots: self.config.elements().iter().map(Slot::from).collect(),
+        })
+    }
+
+    fn prior_slot(self, index: usize) -> Option<&'a FrameElement> {
+        self.previous?.elements.get(index)
+    }
+
     pub(super) fn sbr(self, index: usize) -> Option<&'a super::SbrPrefix> {
-        let FrameElement::Channel { sbr: Some(sbr), .. } = self.previous.get(index)? else {
+        let FrameElement::Channel { sbr: Some(sbr), .. } = self.prior_slot(index)? else {
             return None;
         };
         Some(sbr)
     }
 
     pub(super) fn core(self, index: usize) -> CoreContext<'a> {
-        let previous = match self.previous.get(index) {
+        let previous = match self.prior_slot(index) {
             Some(FrameElement::Channel { core, .. }) => Some(&core.element),
             _ => None,
         };
@@ -218,31 +290,28 @@ impl FrameElement {
 }
 
 impl UsacFrame {
-    fn compatible_slots(&self, config: &UsacConfig) -> &[FrameElement] {
-        if self.core_frame_length != config.frame_length()
-            || self.output_rate != config.frequency().hz()
-        {
-            return &[];
+    fn compatible_with(&self, config: &UsacConfig) -> bool {
+        if !self.layout.matches(config) {
+            return false;
         }
         match Extension::pre_roll(self.elements.first()) {
-            PreRoll::Fragment => return &[],
+            PreRoll::Fragment => return false,
             PreRoll::Complete(roll) if roll.config.as_ref().is_some_and(|c| &c.value != config) => {
-                return &[];
+                return false;
             }
             _ => {}
         }
-        // A partial read can supply a prefix. A single contradictory slot
-        // anywhere in that prefix breaks continuity for the entire AU.
+        // Frame elements are public. Verify the supplied prefix also
+        // agrees with the private binding before indexing it.
         let slots = config.elements();
         if self.elements.len() > slots.len()
             || (self.end == FrameEnd::Aligned && self.elements.len() != slots.len())
         {
-            return &[];
+            return false;
         }
-        let compatible = slots
+        slots
             .iter()
             .zip(&self.elements)
-            .all(|(slot, entry)| entry.matches_slot(slot));
-        if compatible { &self.elements } else { &[] }
+            .all(|(slot, entry)| entry.matches_slot(slot))
     }
 }

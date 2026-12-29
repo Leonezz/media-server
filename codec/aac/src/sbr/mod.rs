@@ -137,7 +137,7 @@ impl From<InverseFilterMode> for u8 {
 /// Inverse filtering is transmitted once per noise band, not once per
 /// noise envelope. A coupled pair shares all of these modes.
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
-#[wire(name="sbr_invf",spec = media_standards::ISO_14496_3_2019, syntax="4.4.2.8",semantics="4.6.18.6")]
+#[wire(name="sbr_invf",spec = media_standards::ISO_14496_3_2019, syntax="4.4.2.8",semantics="4.6.18.6", reference(spec=media_standards::ISO_23003_3_2020,clause="Table 55", role=syntax))]
 #[wire_scope(band, doc = "One noise band.")]
 pub struct InverseFiltering {
     /// Inverse filtering strength in ascending frequency order.

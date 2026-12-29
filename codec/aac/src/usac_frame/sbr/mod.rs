@@ -108,8 +108,6 @@ pub enum SbrChannels {
 #[wire_transient(sbr_info_present, doc = "New SBR control parameters follow.")]
 #[wire_transient(sbr_header_present, doc = "The header is selected again.")]
 #[wire_transient(sbr_use_dflt_header, doc = "Select the default header in SbrConfig.")]
-#[wire_scope(sbr_info, doc = "New SBR control parameters.")]
-#[wire_scope(sbr_header, doc = "An explicit replacement header.")]
 #[wire_transient(
     bs_coupling,
     syntax = "Table 49",

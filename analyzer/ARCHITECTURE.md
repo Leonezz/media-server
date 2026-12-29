@@ -1331,8 +1331,9 @@ carry distinct band counts. Each stream has its own arithmetic state and
 transition flag. FAC gain and AVQ indices follow a completed spectrum.
 The second stream begins only at a known first-stream boundary. Pre-roll records can
 supply this history within their AU. The caller owns track and configuration
-continuity. A conflicting slot, a known layout length mismatch or a different
-transform invalidates all histories. A compatible partial frame can still
+continuity. The entire effective layout, including unread slots, core tools,
+output rate and speaker assignments, must match before reusing any history.
+Compatible frames share that binding. A partial frame can still
 supply its known channels. An unresolved pre-roll fragment also breaks
 history in both directions.
 Standalone MP4 reads start cold and mark missing history before the
