@@ -2,8 +2,8 @@
 //! Never substitute the first channel for an unresolved second one.
 use super::{
     ChannelPrefix, CoreElement, CoreMode, Division, Element, Extension, FdChannel, FdTools,
-    FrameElement, IcsInfo, LpdPrefix, SecondChannel, SpectralWindow, Spectrum, UsacConfig,
-    UsacFrame, extension::PreRoll, spectral::Model,
+    FrameElement, FrameEnd, IcsInfo, LpdPrefix, SecondChannel, SpectralWindow, Spectrum,
+    UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,27 +198,32 @@ impl UsacFrame {
             }
             _ => {}
         }
-        // A partial read supplies only the known prefix of slots. Do not
-        // shift subsequent histories around absent or intervening extensions.
-        let count = config
-            .elements()
-            .iter()
-            .zip(&self.elements)
-            .take_while(|(slot, entry)| match (slot, entry) {
-                (Element::Extension(e), FrameElement::Extension(v)) => {
-                    e.usac_ext_element_type == v.kind
-                }
-                (_, FrameElement::Core(v)) => match (slot, &v.element) {
-                    (Element::Single(_), CoreElement::Single(_))
-                    | (Element::Lfe, CoreElement::Lfe(_)) => true,
-                    (Element::Pair(_), CoreElement::Pair { second, .. }) => {
-                        (slot.core_channels() == 2) == second.is_some()
+        // A partial read can supply a prefix. A single contradictory slot
+        // anywhere in that prefix breaks continuity for the entire AU.
+        let slots = config.elements();
+        if self.elements.len() > slots.len()
+            || (self.end == FrameEnd::Aligned && self.elements.len() != slots.len())
+        {
+            return &[];
+        }
+        let compatible =
+            slots
+                .iter()
+                .zip(&self.elements)
+                .all(|(slot, entry)| match (slot, entry) {
+                    (Element::Extension(e), FrameElement::Extension(v)) => {
+                        e.usac_ext_element_type == v.kind
                     }
+                    (_, FrameElement::Core(v)) => match (slot, &v.element) {
+                        (Element::Single(_), CoreElement::Single(_))
+                        | (Element::Lfe, CoreElement::Lfe(_)) => true,
+                        (Element::Pair(_), CoreElement::Pair { second, .. }) => {
+                            (slot.core_channels() == 2) == second.is_some()
+                        }
+                        _ => false,
+                    },
                     _ => false,
-                },
-                _ => false,
-            })
-            .count();
-        &self.elements[..count]
+                });
+        if compatible { &self.elements } else { &[] }
     }
 }

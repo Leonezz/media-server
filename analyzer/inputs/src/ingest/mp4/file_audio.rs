@@ -261,7 +261,7 @@ impl Track {
             },
         };
         record.audio_samples = match &checked {
-            // The prefix validates syntax only. Embedded pre-roll AUs
+            // The frame reader validates syntax only. Embedded pre-roll AUs
             // neither extend this sample nor advance its container clock.
             Ok(Packet::Usac) => super::clip_samples(
                 clock,

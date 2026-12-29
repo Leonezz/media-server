@@ -183,8 +183,9 @@ impl CorePrefix {
                 let second = (element.core_channels() == 2)
                     .then(|| Self::mode(b, 1))
                     .transpose()?;
-                let stereo = (second == Some(CoreMode::FrequencyDomain))
-                    .then_some(pair.stereo_config_index.unwrap_or(StereoConfig::Regular));
+                let stereo = (mode == CoreMode::FrequencyDomain
+                    && second == Some(CoreMode::FrequencyDomain))
+                .then_some(pair.stereo_config_index.unwrap_or(StereoConfig::Regular));
                 let core = pair.channel.usac_core_config;
                 let first =
                     Self::channel(b, mode, Side::First, context, core, stereo, independent)?;

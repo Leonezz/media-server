@@ -95,15 +95,28 @@ fn missing_history_stops_at_the_first_unresolved_slot() {
     assert_eq!(coefficients(&next, 0), [0, 1, -3, 0]);
     span(&tree, "coded_data", 59, 104);
     assert!(tree.find_by_path("element[3]").is_none());
+}
 
-    // A prior layout with adjacent SCEs cannot seed the displaced SCE.
-    let (other, _) = checked(
+#[test]
+fn an_incompatible_layout_invalidates_even_matching_leading_slots() {
+    // The same first SCE appears in each layout. Changes at the end
+    // disprove continuity even when slot 0 alone would decode cleanly.
+    let (adjacent, _) = checked(
         &[0x19, 0x40, 0x80, 0x00],
         &[0x8c, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x2b, 0x80, 0x6b, 0x00],
     );
-    let (next, _) = after(INTERLEAVED, &other, NEXT);
-    assert_eq!(next.end, FrameEnd::NeedsPreviousWindow);
-    assert_eq!(next.tail(), 59..104);
+    let fill = &[0x19, 0x08, 0x86, 0x00, 0x00];
+    let (mono, _) = checked(MONO, &[0x8c, 0x80, 0x10, 0x49, 0xe3, 0x6c]);
+    for (config, prior, input) in [
+        (fill.as_slice(), &adjacent, &NEXT[..5]),
+        (MONO, &adjacent, &NEXT[..5]),
+        (INTERLEAVED, &mono, NEXT),
+        (INTERLEAVED, &adjacent, NEXT),
+    ] {
+        let (next, tree) = after(config, prior, input);
+        assert_eq!(next.end, FrameEnd::NeedsPreviousWindow);
+        span(&tree, "coded_data", 21, input.len() * 8);
+    }
 }
 
 #[test]

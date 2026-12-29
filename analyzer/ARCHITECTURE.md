@@ -1331,8 +1331,10 @@ carry distinct band counts. Each stream has its own arithmetic state and
 transition flag. FAC gain and AVQ indices follow a completed spectrum.
 The second stream begins only at a known first-stream boundary. Pre-roll records can
 supply this history within their AU. The caller owns track and configuration
-continuity. Incompatible core slots and transform lengths cannot seed the next
-window. An unresolved pre-roll fragment also breaks history in both directions.
+continuity. A conflicting slot, a known layout length mismatch or a different
+transform invalidates all histories. A compatible partial frame can still
+supply its known channels. An unresolved pre-roll fragment also breaks
+history in both directions.
 Standalone MP4 reads start cold and mark missing history before the
 unresolved payload. The LPD reader follows all four divisions, including
 transitions, ACELP subframes, TCX spectra and LPC filter parameters.
