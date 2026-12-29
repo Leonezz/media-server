@@ -7,16 +7,58 @@ use crate::{
 };
 use codec_h26x::{SeiPayload, VvcOmnidirectionalKind as Kind, VvcRegionWisePacking, VvcSeiPayload};
 
-/// Local NAL index within the entire AU and logical RBSP payload byte
-/// offset. A source may indicate cancellation or only partial coverage.
-/// Persistence across pictures is determined separately in output order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VvcOmnidirectionalSources {
-    pub equirectangular_projection: Option<(usize, u32)>,
-    pub generalized_cubemap_projection: Option<(usize, u32)>,
-    pub sphere_rotation: Option<(usize, u32)>,
-    pub regionwise_packing: Option<(usize, u32)>,
-    pub omni_viewport: Option<(usize, u32)>,
+/// Sources of H.274 §8.15 updates. The default coordinates are the
+/// NAL index in the whole AU and logical RBSP payload byte. A source can
+/// indicate cancellation or partial coverage. Persistence is resolved
+/// separately in output order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcOmnidirectionalSources<T = (usize, u32)> {
+    pub equirectangular_projection: Option<T>,
+    pub generalized_cubemap_projection: Option<T>,
+    pub sphere_rotation: Option<T>,
+    pub regionwise_packing: Option<T>,
+    pub omni_viewport: Option<T>,
+}
+
+impl<T> Default for VvcOmnidirectionalSources<T> {
+    fn default() -> Self {
+        Self {
+            equirectangular_projection: None,
+            generalized_cubemap_projection: None,
+            sphere_rotation: None,
+            regionwise_packing: None,
+            omni_viewport: None,
+        }
+    }
+}
+
+impl<T> VvcOmnidirectionalSources<T> {
+    pub fn get(&self, kind: Kind) -> Option<&T> {
+        match kind {
+            Kind::EquirectangularProjection => self.equirectangular_projection.as_ref(),
+            Kind::GeneralizedCubemapProjection => self.generalized_cubemap_projection.as_ref(),
+            Kind::SphereRotation => self.sphere_rotation.as_ref(),
+            Kind::RegionWisePacking => self.regionwise_packing.as_ref(),
+            Kind::OmniViewport => self.omni_viewport.as_ref(),
+        }
+    }
+
+    /// Map a selected payload back to its original carrier. Some inputs,
+    /// such as parameter-only configurations, have no corresponding NAL.
+    pub fn filter_map<U>(
+        self,
+        mut origin: impl FnMut(T) -> Option<U>,
+    ) -> VvcOmnidirectionalSources<U> {
+        VvcOmnidirectionalSources {
+            equirectangular_projection: self.equirectangular_projection.and_then(&mut origin),
+            generalized_cubemap_projection: self
+                .generalized_cubemap_projection
+                .and_then(&mut origin),
+            sphere_rotation: self.sphere_rotation.and_then(&mut origin),
+            regionwise_packing: self.regionwise_packing.and_then(&mut origin),
+            omni_viewport: self.omni_viewport.and_then(origin),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,7 +205,7 @@ impl PictureTargets {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Grid {
+pub(crate) struct Grid {
     pub(super) size: (u32, u32),
     pub(super) chroma: VvcChromaFormat,
 }
@@ -178,7 +220,7 @@ impl From<&VvcConfig> for Grid {
 }
 
 impl Grid {
-    fn check(self, payload: &VvcSeiPayload) -> Result<(), &'static str> {
+    pub(crate) fn check(self, payload: &VvcSeiPayload) -> Result<(), &'static str> {
         let (step, _) = self.chroma.units();
         match payload {
             VvcSeiPayload::EquirectangularProjection(Some(info)) => {
@@ -198,6 +240,35 @@ impl Grid {
             }
             VvcSeiPayload::RegionWisePacking(Some(info)) => self.check_regions(info)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    // §8.15.5.2. The copied constituent has the same dimensions
+    // and guards. Its translated packed origin must also be aligned
+    // on the cropped target's sample grid.
+    pub(crate) fn check_layout(
+        self,
+        p: &VvcRegionWisePacking,
+        layout: Option<codec_h26x::VvcPackingType>,
+    ) -> Result<(), &'static str> {
+        use codec_h26x::VvcPackingType::{SideBySide, TopBottom};
+        if !p.supports_layout(layout) {
+            return Err("RWP regions or guard bands conflict with active frame packing");
+        }
+        self.check_regions(p)?;
+        if p.rwp_constituent_picture_matching_flag {
+            let (sx, sy) = self.chroma.units();
+            let (width, height) = self.size;
+            let w = u32::from(p.rwp_packed_picture_width);
+            let h = u32::from(p.rwp_packed_picture_height);
+            if match layout {
+                Some(SideBySide) => !(w / 2).is_multiple_of(sx * (w / width)),
+                Some(TopBottom) => !(h / 2).is_multiple_of(sy * (h / height)),
+                _ => false,
+            } {
+                return Err("RWP second constituent is not aligned with the cropped picture");
+            }
         }
         Ok(())
     }

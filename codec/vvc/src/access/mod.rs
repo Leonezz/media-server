@@ -3,7 +3,8 @@ mod aps;
 pub use aps::{VvcAdaptationParameters, VvcAlfData, VvcApsData, VvcLmcsData, VvcScalingList};
 mod assembler;
 pub(crate) use assembler::{
-    CodedPicture, MaskGeometry, MaskInput, OutputSignals, RapBinding, subpicture_groups,
+    CodedPicture, MaskGeometry, MaskInput, OmniGrid, OmniInput, OutputSignals, RapBinding,
+    subpicture_groups,
 };
 pub use assembler::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcLayeredAccessUnit,

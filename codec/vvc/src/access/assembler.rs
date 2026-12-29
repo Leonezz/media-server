@@ -21,7 +21,7 @@ pub(super) use repetition::{
     DepthBindings, DrapTargets, MaskPicture, PictureTargets, PuSei, SdiBinding, SliLayer,
     TimingOls,
 };
-pub(crate) use repetition::{MaskGeometry, MaskInput, OutputSignals};
+pub(crate) use repetition::{MaskGeometry, MaskInput, OmniGrid, OmniInput, OutputSignals};
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.

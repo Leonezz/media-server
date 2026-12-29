@@ -1,9 +1,9 @@
-//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.32.2 and 8.33.2.
+//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.32.2 and 8.33.2.
 //! Field pairs, display metadata and object identities share a CLVS.
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
     VvcFilmGrainOutput, VvcFilmGrainState, VvcFramePackingOutput, VvcOrderSignal, VvcOutputBatch,
-    VvcSeiSource, masks,
+    VvcSeiSource, masks, omni,
 };
 use crate::{VvcLayerId, access::VvcColourVolumeStatus};
 use codec_h26x::{
@@ -82,17 +82,17 @@ impl<T: Copy> Previous<T> {
 /// even when the new value itself lasts for only one picture. A partial
 /// update precludes a whole-picture claim until a complete replacement.
 #[derive(Clone, Debug)]
-struct Persistent<T, S>(Option<(VvcSeiSource<T>, S)>);
+pub(super) struct Persistent<T, S>(pub(super) Option<(VvcSeiSource<T>, S)>);
 
-impl<T: Copy, S: Copy> Persistent<T, S> {
-    fn release(
+impl<T: Copy, S: Clone> Persistent<T, S> {
+    pub(super) fn release(
         &mut self,
         id: T,
         local: Option<(usize, u32, S)>,
-        persists: impl FnOnce(S) -> bool,
+        persists: impl FnOnce(&S) -> bool,
     ) -> Option<(VvcSeiSource<T>, S)> {
         let Some((nal, rbsp_offset, state)) = local else {
-            return self.0;
+            return self.0.clone();
         };
         let value = (
             VvcSeiSource {
@@ -102,7 +102,7 @@ impl<T: Copy, S: Copy> Persistent<T, S> {
             },
             state,
         );
-        self.0 = persists(state).then_some(value);
+        self.0 = persists(&value.1).then(|| value.clone());
         Some(value)
     }
 }
@@ -205,6 +205,7 @@ struct Clvs<T> {
     queued: usize,
     previous: Previous<T>,
     packing: Packing<T>,
+    omni: Option<Box<omni::History<T>>>,
     grain: Persistent<T, VvcFilmGrainState>,
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
@@ -219,6 +220,7 @@ pub(super) struct Queued {
     slot: usize,
     signal: Signal,
     packing: Option<(usize, u32, Option<VvcFramePacking>)>,
+    omni: omni::Queued,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     volume_status: VvcColourVolumeStatus,
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
@@ -236,6 +238,7 @@ pub(super) struct Queued {
 #[derive(Clone, Debug)]
 pub(super) struct Histories<T> {
     slots: Vec<Option<Clvs<T>>>,
+    omni_ordinal: u64,
     budget: masks::Budget,
 }
 
@@ -243,6 +246,7 @@ impl<T> Default for Histories<T> {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
+            omni_ordinal: 0,
             budget: masks::Budget::default(),
         }
     }
@@ -279,6 +283,7 @@ impl<T: Copy> Histories<T> {
                     ended: false,
                     queued: 0,
                     previous: Previous::Closed,
+                    omni: None,
                     packing: Packing {
                         active: Persistent(None),
                         previous: None,
@@ -299,6 +304,7 @@ impl<T: Copy> Histories<T> {
             slot,
             signal,
             packing: input.packing,
+            omni: omni::Queued::capture(input.omni, &mut self.omni_ordinal),
             grain: VvcFilmGrainState::capture(input),
             volume_status: input.volume_status,
             volume: input.volume.map(VvcDisplayState::capture),
@@ -319,6 +325,7 @@ impl<T: Copy> Histories<T> {
             slot,
             signal,
             packing,
+            omni,
             grain,
             volume_status,
             volume,
@@ -340,12 +347,12 @@ impl<T: Copy> Histories<T> {
             &mut self.budget,
             &mut batch.object_masks,
         )?;
-        if let Some((source, state)) = clvs.grain.release(id, grain, VvcFilmGrainState::persists) {
+        if let Some((source, state)) = clvs.grain.release(id, grain, |v| v.persists()) {
             batch
                 .film_grain
                 .push(VvcFilmGrainOutput { id, source, state });
         }
-        if let Some((source, state)) = clvs.alpha.release(id, alpha, VvcAlphaState::persists) {
+        if let Some((source, state)) = clvs.alpha.release(id, alpha, |v| v.persists()) {
             if let VvcAlphaState::Signalled(info) = state
                 && alpha_conflicts & (1 << info.alpha_channel_bit_depth_minus8) != 0
             {
@@ -383,9 +390,9 @@ impl<T: Copy> Histories<T> {
                 }
             }
         }
-        batch
-            .frame_packing
-            .extend(clvs.packing.release(id, signal, packing));
+        let packing = clvs.packing.release(id, signal, packing);
+        batch.frame_packing.extend(packing);
+        omni.release(id, packing, &mut clvs.omni, &mut batch.omnidirectional)?;
         // An FFI duplicate is still output. Apply the update at this
         // point but withhold the interval only for this picture.
         if let Some((source, state)) = clvs.source_timing.release(id, source_timing, |state| {

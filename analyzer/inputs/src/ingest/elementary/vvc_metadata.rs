@@ -10,9 +10,9 @@ use codec_h26x::{
     VvcSampleAspectRatio, vui::AspectRatioIdc,
 };
 use codec_vvc::output::{
-    VvcAlphaSampleEnd, VvcAlphaSamples, VvcAlphaState, VvcDisplayState, VvcFilmGrainState,
-    VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState, VvcRegionSource,
-    VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
+    VvcAlphaSampleEnd, VvcAlphaSamples, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
+    VvcFilmGrainState, VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState,
+    VvcOmnidirectionalOutput, VvcRegionSource, VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
 };
 use codec_vvc::{
     VvcLayerId,
@@ -47,6 +47,7 @@ pub struct VvcAnnotationSources {
     pub film_grain: Option<VvcSeiSource>,
     pub alpha_channel: Option<VvcSeiSource>,
     pub frame_packing: Option<VvcSeiSource>,
+    pub omnidirectional: codec_vvc::access::VvcOmnidirectionalSources<VvcSeiSource>,
     pub orientation: Option<VvcSeiSource>,
     pub aspect_ratio: Option<VvcSeiSource>,
     pub content_colour_volume: Option<VvcSeiSource>,
@@ -59,6 +60,52 @@ pub struct VvcAnnotationSources {
 pub struct VvcPresentation<S> {
     pub source: Option<VvcSeiSource>,
     pub state: S,
+}
+
+/// H.274 §8.15 in output order. Retain each declaration's original
+/// carrier even when another projection was updated on this picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VvcOmnidirectionalPresentation {
+    pub equirectangular_projection:
+        Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcEquirectangularProjection>>>,
+    pub generalized_cubemap_projection:
+        Option<VvcPresentation<VvcDisplayState<Arc<codec_h26x::VvcGeneralizedCubemapProjection>>>>,
+    pub sphere_rotation: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcSphereRotation>>>,
+    pub regionwise_packing:
+        Option<VvcPresentation<VvcDisplayState<Arc<codec_h26x::VvcRegionWisePacking>>>>,
+    pub omni_viewport: Option<VvcPresentation<VvcDisplayState<Arc<codec_h26x::VvcOmniViewport>>>>,
+}
+
+impl VvcOmnidirectionalPresentation {
+    pub(super) fn bind(event: VvcOmnidirectionalOutput<VvcPictureId>) -> Self {
+        use codec_h26x::VvcOmnidirectionalKind as Kind;
+        fn bind<S>(
+            event: VvcDisplayOutput<VvcPictureId, S>,
+            kind: Kind,
+        ) -> VvcPresentation<VvcDisplayState<S>> {
+            VvcPresentation {
+                source: event.source.id.local.omnidirectional.get(kind).copied(),
+                state: event.state,
+            }
+        }
+        Self {
+            equirectangular_projection: event
+                .equirectangular_projection
+                .map(|value| bind(value, Kind::EquirectangularProjection)),
+            generalized_cubemap_projection: event
+                .generalized_cubemap_projection
+                .map(|value| bind(value, Kind::GeneralizedCubemapProjection)),
+            sphere_rotation: event
+                .sphere_rotation
+                .map(|value| bind(value, Kind::SphereRotation)),
+            regionwise_packing: event
+                .regionwise_packing
+                .map(|value| bind(value, Kind::RegionWisePacking)),
+            omni_viewport: event
+                .omni_viewport
+                .map(|value| bind(value, Kind::OmniViewport)),
+        }
+    }
 }
 
 /// Temporal packing is resolved at output. The source's signalled phase
@@ -131,6 +178,7 @@ pub struct VvcPictureMetadata {
     pub alpha_channel: Option<VvcPresentation<VvcAlphaState>>,
     pub alpha_samples: Option<Box<VvcAlphaLifetime>>,
     pub frame_packing: Option<Box<VvcPacking>>,
+    pub omnidirectional: Option<Box<VvcOmnidirectionalPresentation>>,
     pub orientation: Option<VvcPresentation<VvcDisplayState<VvcDisplayOrientation>>>,
     pub aspect_ratio: Option<VvcPresentation<VvcDisplayState<VvcSampleAspectRatio>>>,
     pub vui_aspect_ratio: Option<VvcVuiAspectRatio>,
@@ -485,6 +533,9 @@ impl History {
                         film_grain: au.film_grain_update(layer).map(origin),
                         alpha_channel: au.alpha_channel_update(layer).map(origin),
                         frame_packing: au.frame_packing_update(layer).map(origin),
+                        omnidirectional: au
+                            .omnidirectional(layer)
+                            .filter_map(|at| Some(origin(at))),
                         orientation: au.display_orientation_update(layer).map(origin),
                         aspect_ratio: au.sample_aspect_ratio_update(layer).map(origin),
                         content_colour_volume: au.content_colour_volume_update(layer).map(origin),
@@ -519,6 +570,7 @@ impl VvcAnnotationSources {
             film_grain: au.film_grain_update().and_then(&origin),
             alpha_channel: au.alpha_channel_update().and_then(&origin),
             frame_packing: au.frame_packing_update().and_then(&origin),
+            omnidirectional: au.omnidirectional().filter_map(&origin),
             orientation: au.display_orientation_update().and_then(&origin),
             aspect_ratio: au.sample_aspect_ratio_update().and_then(&origin),
             content_colour_volume: au.content_colour_volume_update().and_then(&origin),

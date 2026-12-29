@@ -646,6 +646,99 @@ fn vvc_colour_and_timing(
     }
 }
 
+fn vvc_omnidirectional_fields(
+    s: &AnalysisSession,
+    row: &mut Value,
+    metadata: &VvcPictureMetadata,
+    released: bool,
+) {
+    let local = &metadata.local.omnidirectional;
+    for (field, origin) in [
+        (
+            "vvc_equirectangular_projection_update",
+            local.equirectangular_projection,
+        ),
+        (
+            "vvc_generalized_cubemap_projection_update",
+            local.generalized_cubemap_projection,
+        ),
+        ("vvc_sphere_rotation_update", local.sphere_rotation),
+        ("vvc_regionwise_packing_update", local.regionwise_packing),
+        ("vvc_omni_viewport_update", local.omni_viewport),
+    ] {
+        if let Some(origin) = origin {
+            row[field] = vvc_sei_source(s, origin);
+        }
+    }
+    let Some(state) = metadata.omnidirectional.as_deref().filter(|_| released) else {
+        return;
+    };
+    if let Some(event) = &state.equirectangular_projection {
+        row["vvc_equirectangular_projection"] = vvc_output_state(s, event, |v| {
+            json!({
+                "persistent":v.erp_persistence_flag,
+                "guard_band":v.guard_band.map(|g| json!({
+                    "type":u8::from(g.erp_guard_band_type),
+                    "left_width":g.erp_left_guard_band_width,
+                    "right_width":g.erp_right_guard_band_width,
+                })),
+            })
+        });
+    }
+    if let Some(event) = &state.generalized_cubemap_projection {
+        row["vvc_generalized_cubemap_projection"] = vvc_output_state(s, event, |v| {
+            json!({
+                "persistent":v.gcmp_persistence_flag,
+                "packing_type":u8::from(v.gcmp_packing_type),
+                "mapping_function_type":u8::from(v.gcmp_mapping_function_type),
+                "faces":v.faces.iter().map(|f| json!({
+                    "index":u8::from(f.gcmp_face_index), "rotation":u8::from(f.gcmp_face_rotation)
+                })).collect::<Vec<_>>(),
+                "guard_band":v.guard_band.map(|g| json!({
+                    "type":u8::from(g.gcmp_guard_band_type),
+                    "exterior":g.gcmp_guard_band_boundary_exterior_flag,
+                    "samples":u16::from(g.gcmp_guard_band_samples_minus1) + 1,
+                })),
+            })
+        });
+    }
+    if let Some(event) = &state.sphere_rotation {
+        row["vvc_sphere_rotation"] = vvc_output_state(s, event, |v| {
+            json!({
+                "persistent":v.sphere_rotation_persistence_flag,
+                "yaw_degrees_q16":v.yaw_rotation,
+                "pitch_degrees_q16":v.pitch_rotation,
+                "roll_degrees_q16":v.roll_rotation,
+            })
+        });
+    }
+    if let Some(event) = &state.regionwise_packing {
+        row["vvc_regionwise_packing"] = vvc_output_state(s, event, |v| {
+            json!({
+                "persistent":v.rwp_persistence_flag,
+                "constituent_picture_matching":v.rwp_constituent_picture_matching_flag,
+                "projected_width":v.rwp_proj_picture_width,"projected_height":v.rwp_proj_picture_height,
+                "packed_width":v.rwp_packed_picture_width,"packed_height":v.rwp_packed_picture_height,
+                "region_count":v.regions.len(),
+            })
+        });
+    }
+    if let Some(event) = &state.omni_viewport {
+        row["vvc_omni_viewport"] = vvc_output_state(s, event, |v| {
+            json!({
+                "persistent":v.omni_viewport_persistence_flag, "id":u16::from(v.omni_viewport_id),
+                "viewports":v.viewports.iter().map(|region| json!({
+                    "azimuth_degrees_q16":region.omni_viewport_azimuth_centre,
+                    "elevation_degrees_q16":region.omni_viewport_elevation_centre,
+                    "tilt_degrees_q16":region.omni_viewport_tilt_centre,
+                    "horizontal_degrees_q16":region.omni_viewport_hor_range,
+                    "vertical_degrees_q16":region.omni_viewport_ver_range,
+                })).collect::<Vec<_>>(),
+            })
+        });
+    }
+}
+
 fn vvc_packing_fields(
     s: &AnalysisSession,
     row: &mut Value,
@@ -749,6 +842,7 @@ fn vvc_metadata_fields(
 ) {
     vvc_display_fields(s, row, metadata, released);
     vvc_packing_fields(s, row, metadata, released);
+    vvc_omnidirectional_fields(s, row, metadata, released);
     vvc_colour_and_timing(s, row, metadata, temporal, released);
     let source = |origin| vvc_sei_source(s, origin);
     if let Some((origin, _)) = metadata.scalability {

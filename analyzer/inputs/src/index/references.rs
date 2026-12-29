@@ -321,6 +321,20 @@ impl VvcReferenceIndex {
                     nal_index = nal
                 ),
             )
+        } else if let Some((id, VvcOrderSignal::Omnidirectional(nal, kind))) = signal
+            && let Some(message) = id.local.omnidirectional.get(kind)
+        {
+            source = Some(message.unit);
+            (
+                "Inconsistent VVC omnidirectional metadata in output order",
+                yams_diagnostics::frame!(
+                    "references.vvc_omnidirectional",
+                    frame_id = id.frame.0,
+                    unit_id = message.unit.0,
+                    rbsp_byte = message.rbsp_byte,
+                    nal_index = nal
+                ),
+            )
         } else if let [id] = ids {
             (
                 "Missing or inconsistent VVC picture references",

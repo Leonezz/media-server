@@ -700,6 +700,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 - `vvc_content_colour_volume_status` 只判定选层后保留下来的内容颜色体积声明，区分适用（`applicable`）、应忽略（`ignored`）或范围不明（`unknown`）。`vvc_content_colour_volume` 按显示顺序给出原色坐标和亮度的规范整数值。解析时计入 H.274 §8.14.1 的两个保留位。
 - `vvc_source_picture_timing` 描述源画面之间的时间关系。`matches_output` 为真时沿用输出间隔。否则 `interval.direction` 指示相对上一幅或下一幅符合条件的输出画面，`signed_ticks` 则按时间反转标志确定符号，以十进制字符串保留完整乘积。除以 `time_scale` 可得秒数。查询不改写播放 PTS。
 - `vvc_frame_packing` 报告帧打包方式、视图解释、自包含标志和采样网格。空间打包时，`grid_position_16ths` 用十六分之一个采样间距表示两幅子画面的有效位置。时序交替时，`signalled_constituent` 保留声明的初始相位，`constituent` 按本层实际输出顺序推进。只有形成完整的一对时，`paired_with_previous` 才指向前一幅图的图片编号、记录和来源单元。取消、未知或未输出的图像不会产生配对。
+- VVC 全景视频按 H.274 §8.15 分别报告等距柱状投影（`vvc_equirectangular_projection`）、广义立方体投影（`vvc_generalized_cubemap_projection`）、球面旋转（`vvc_sphere_rotation`）、区域打包（`vvc_regionwise_packing`）和视口（`vvc_omni_viewport`）。带 `_update` 的字段指向本图声明；有效状态在图像输出时按层、帧打包方式和投影条件确定，`source` 指向实际生效的 NAL 与 RBSP 载荷位置。角度字段 `*_degrees_q16` 除以 65536 得到度数。可用 `inspect` 查看各区域的完整几何和保护带。预览保留原始平面图像，不执行全景重投影。
 - `vvc_film_grain` 报告胶片颗粒特征的声明、持续和取消状态。`vvc_alpha_channel` 给出透明度的用途、位深、透明与不透明端点以及递增和裁剪标志。在 SDI 关联的透明度层上，`vvc_alpha_samples` 列出关联主层及这批样本何时被替换、结束或仍在等待。检查这些元数据时不向 VVC 图像添加胶片颗粒，也不合成透明度。
 
 **对象标注。** `yams-probe query annotations input.vvc` 按产生画面的记录筛选、分页，列出有效的遮罩平面（`mask_plane`）、遮罩（`mask`）、标签编号（`label`）和对象（`object`）。标签定义、对象引用的标签和边界框可分别追溯到不同的消息。用 `source` 中的 `record`、`unit_id`、`rbsp_byte` 定位消息，`update` 是消息内从 0 起的更新序号。边界框保留原始值，横纵坐标和尺寸分别乘 `SubWidthC`、`SubHeightC` 可换算为亮度样本。可选的 `partial` 和 `confidence` 也保留码流值。查询不展开标签文本。

@@ -1161,6 +1161,11 @@ and preserves a missing or unverifiable dependency at the requested depth.
   interleaving, keep the signalled phase and the effective constituent
   separate. Pair the second constituent with the previous output unit in
   that layer, even when both pictures are released by a later EOB.
+  Resolve H.274 §8.15 projection, rotation, region packing and viewport
+  changes against that same layer's released packing and cropped grid.
+  Keep the physical update separate from the effective message after OLS
+  extraction. The picture query reports source coordinates and fixed-point
+  angles. Preview leaves the coded projection intact.
   A constrained RASL encoding indication (H.266 §D.10.2) must cover the
   first picture of the CVSS AU and persists through the CVS. Picture
   assembly checks DMVR and reference wraparound. Reference binding checks

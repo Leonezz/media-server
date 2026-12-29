@@ -13,6 +13,7 @@ mod fields;
 mod film_grain;
 mod layered;
 mod masks;
+mod omni;
 mod packing;
 mod regions;
 mod source_timing;

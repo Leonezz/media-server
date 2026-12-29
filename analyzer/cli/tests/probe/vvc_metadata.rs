@@ -1,6 +1,97 @@
 use super::*;
 
 #[test]
+fn vvc_projection_updates_retain_their_own_carrier_through_delayed_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("projection.vvc");
+    let path = file.to_str().unwrap();
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    // Repack VTM 24.0 messages in one prefix. Rotation and both viewports
+    // precede the cubemap. Escaping changes file positions, not RBSP offsets.
+    let rotation = [154, 13, 64, 0, 1, 0, 0, 255, 255, 0, 0, 0, 2, 0, 0];
+    let viewport = [
+        156, 42, 0, 81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 90, 0, 0, 0, 45, 0, 0, 0, 1, 0, 0,
+        255, 255, 0, 0, 255, 255, 0, 0, 0, 180, 0, 0, 0, 90, 0, 0,
+    ];
+    let cube = [153, 5, 81, 64, 65, 132, 66];
+    let erp = [150, 1, 68];
+    let side = [45, 6, 129, 129, 0, 0, 0, 2];
+    let regions = [
+        155, 45, 96, 1, 0, 0, 0, 128, 0, 0, 0, 96, 0, 128, 0, 96, 1, 0, 0, 0, 64, 0, 0, 0, 96, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 60, 0, 92, 0, 2, 0, 2, 2, 2, 2, 2, 146, 72,
+    ];
+    let carrier = |rbsp_byte: u32| json!({"unit_id":3,"record":3,"rbsp_byte":rbsp_byte});
+    let write = |messages: &[&[u8]], finish: bool| {
+        let mut payload = messages.concat();
+        payload.push(0x80);
+        let ebsp = wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(payload);
+        let eob = [0, 0, 0, 1, 0, 0xb1];
+        let end = if finish { &eob[..] } else { &[] };
+        std::fs::write(
+            &file,
+            [
+                &stream[..315],
+                &[0, 0, 0, 1, 0, 0xb9],
+                &ebsp,
+                &stream[315..],
+                end,
+            ]
+            .concat(),
+        )
+        .unwrap();
+    };
+    let messages: &[&[u8]] = &[&rotation, &viewport, &cube];
+    write(messages, false);
+    let pending = report(&["query", "pictures", path]);
+    let first = &pending["data"]["rows"][0];
+    assert_eq!(first["vvc_sphere_rotation_update"], carrier(2));
+    assert_eq!(first["vvc_omni_viewport_update"], carrier(17));
+    assert_eq!(
+        first["vvc_generalized_cubemap_projection_update"],
+        carrier(61)
+    );
+    assert!(first.get("vvc_sphere_rotation").is_none());
+    write(messages, true);
+    let pictures = report(&["query", "pictures", path]);
+    let displays = report(&["query", "displays", path]);
+    for (index, picture) in [0, 2, 1].into_iter().enumerate() {
+        let row = &displays["data"]["rows"][index];
+        assert_eq!(row["picture"], picture);
+        let sphere = &row["vvc_sphere_rotation"];
+        assert_eq!(
+            sphere,
+            &pictures["data"]["rows"][picture]["vvc_sphere_rotation"]
+        );
+        assert_eq!(sphere["state"], "signalled");
+        assert_eq!(sphere["source"], carrier(2));
+        assert_eq!(sphere["yaw_degrees_q16"], 65536);
+        assert_eq!(sphere["pitch_degrees_q16"], -65536);
+        assert_eq!(sphere["roll_degrees_q16"], 131072);
+        assert_eq!(row.get("vvc_sphere_rotation_update").is_some(), index == 0);
+        let view = &row["vvc_omni_viewport"];
+        assert_eq!(view["source"], carrier(17));
+        assert_eq!(view["id"], 1);
+        assert_eq!(view["viewports"][1]["horizontal_degrees_q16"], 180 * 65536);
+        let projection = &row["vvc_generalized_cubemap_projection"];
+        assert_eq!(projection["source"], carrier(61));
+        assert_eq!(projection["faces"].as_array().unwrap().len(), 6);
+    }
+    write(&[&side, &erp, &regions], true);
+    let paired = report(&["query", "displays", path]);
+    let last = &paired["data"]["rows"][2];
+    assert_eq!(
+        last["vvc_equirectangular_projection"]["source"],
+        carrier(10)
+    );
+    let packed = &last["vvc_regionwise_packing"];
+    assert_eq!(packed["source"], carrier(13));
+    assert_eq!(packed["constituent_picture_matching"], true);
+    assert_eq!(packed["projected_width"], 128);
+    assert_eq!(packed["packed_height"], 96);
+    assert_eq!(packed["region_count"], 1);
+}
+
+#[test]
 fn vvc_temporal_frame_packing_pairs_output_neighbours_without_changing_the_signalled_phase() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("packing.vvc");

@@ -38,8 +38,9 @@ pub use codec_vvc::output::{
     VvcRegionsState,
 };
 pub use vvc_metadata::{
-    VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPacking,
-    VvcPictureMetadata, VvcPresentation, VvcSeiSource, VvcSequenceMetadata, VvcVuiAspectRatio,
+    VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcDepth,
+    VvcOmnidirectionalPresentation, VvcPacking, VvcPictureMetadata, VvcPresentation, VvcSeiSource,
+    VvcSequenceMetadata, VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -834,6 +835,7 @@ impl AssemblyIndex {
                     film_grain: pu.film_grain_update().and_then(origin),
                     alpha_channel: pu.alpha_channel_update().and_then(origin),
                     frame_packing: pu.frame_packing_update().and_then(origin),
+                    omnidirectional: pu.omnidirectional().filter_map(origin),
                     orientation: pu.display_orientation_update().and_then(origin),
                     aspect_ratio: pu.sample_aspect_ratio_update().and_then(origin),
                     content_colour_volume: pu.content_colour_volume_update().and_then(origin),
@@ -910,6 +912,11 @@ impl AssemblyIndex {
                 constituent: event.constituent,
                 paired_with_previous: event.paired_with_previous.map(|mate| mate.unit),
             }));
+        }
+        for event in batch.omnidirectional {
+            let id = event.id;
+            self.vvc_output_metadata(id).omnidirectional =
+                Some(Box::new(VvcOmnidirectionalPresentation::bind(event)));
         }
         for event in batch.display_orientation {
             self.vvc_output_metadata(event.id).orientation = Some(VvcPresentation {

@@ -9,6 +9,7 @@ mod fields;
 mod film_grain;
 mod layered;
 mod masks;
+mod omni;
 mod references;
 mod refresh;
 mod regions;
@@ -25,6 +26,7 @@ use dpb::Dpb;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
 pub use masks::{VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState};
+pub use omni::VvcOmnidirectionalOutput;
 pub use references::{
     VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences,
 };
@@ -60,6 +62,8 @@ pub enum VvcOrderSignal {
     AnnotatedRegions(usize),
     /// A persistent ACI incompatible with a released picture's association.
     AlphaChannel(usize),
+    /// A projection or region whose active layout conflicts at release.
+    Omnidirectional(usize, codec_h26x::VvcOmnidirectionalKind),
 }
 
 /// A bump can diagnose an earlier AU. Carry its exact identity only as
@@ -140,6 +144,9 @@ pub struct VvcOutputBatch<T> {
     /// cancellation, inheritance and uncertain subpicture coverage.
     /// Does not change output timing or combine the constituent views.
     pub frame_packing: Vec<VvcFramePackingOutput<T>>,
+    /// H.274 §8.15. Includes inherited declarations, partial coverage
+    /// and cancellations. Empty when no released picture carries any.
+    pub omnidirectional: Vec<VvcOmnidirectionalOutput<T>>,
     /// H.274 §8.25.2. Orientation of the cropped picture, in release
     /// order. Rotation precedes horizontal mirroring. Includes inherited
     /// declarations, partial coverage and cancellations.
@@ -189,6 +196,7 @@ impl<T> VvcOutputBatch<T> {
             alpha_samples: Vec::new(),
             film_grain: Vec::new(),
             frame_packing: Vec::new(),
+            omnidirectional: Vec::new(),
             display_orientation: Vec::new(),
             sample_aspect_ratio: Vec::new(),
             content_colour_volume: Vec::new(),

@@ -19,8 +19,9 @@ use lighting::Declaration;
 pub use lighting::{VvcLighting, VvcLightingSignal};
 pub(in crate::access) use masks::MaskPicture;
 pub(crate) use masks::{MaskGeometry, MaskInput};
-pub(crate) use targets::OutputSignals;
+pub(crate) use omni::Grid as OmniGrid;
 pub(in crate::access) use targets::PictureTargets;
+pub(crate) use targets::{OmniInput, OutputSignals};
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
 use crate::{

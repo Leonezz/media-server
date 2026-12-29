@@ -5,14 +5,26 @@ use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
 use codec_h26x::{
     SeiPayload, VvcAlphaSignal, VvcAlternativeTransfer, VvcAnnotatedRegionsRef,
     VvcDisplayOrientation, VvcDisplayUpdate, VvcFilmGrainSignal, VvcSampleAspectRatio,
-    VvcSeiMessages, VvcShutterInterval, VvcSourcePictureTiming,
+    VvcSeiMessages, VvcSeiPayload, VvcShutterInterval, VvcSourcePictureTiming,
 };
 
 /// A missing update differs from a present one of uncertain scope.
 type Local<S> = Option<(usize, u32, Option<S>)>;
 
 #[derive(Clone, Copy, Default)]
+pub(crate) struct OmniInput<'a> {
+    // Even if no message is local, the target grid can change.
+    pub grid: Option<super::OmniGrid>,
+    pub erp: Local<&'a VvcSeiPayload>,
+    pub cubemap: Local<&'a VvcSeiPayload>,
+    pub rotation: Local<&'a VvcSeiPayload>,
+    pub regions: Local<&'a VvcSeiPayload>,
+    pub viewport: Local<&'a VvcSeiPayload>,
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
+    pub omni: OmniInput<'a>,
     pub packing: Local<codec_h26x::VvcFramePacking>,
     pub source_timing: Local<VvcDisplayUpdate<VvcSourcePictureTiming>>,
     pub source_timing_excluded: bool,
@@ -124,7 +136,20 @@ impl PictureTargets {
         sdi: &'a SdiBinding,
     ) -> OutputSignals<'a> {
         let layer = config.layer_id();
+        let mut omni = OmniInput {
+            grid: Some(super::OmniGrid::from(config)),
+            ..Default::default()
+        };
+        if let Some(t) = &self.omni {
+            let at = |s: &Targets| s.signal(layer, units, |m, h, o| m.omnidirectional_at(h, o)?.1);
+            omni.erp = at(&t.erp);
+            omni.cubemap = at(&t.cubemap);
+            omni.rotation = at(&t.rotation);
+            omni.regions = at(&t.regions);
+            omni.viewport = at(&t.viewport);
+        }
         OutputSignals {
+            omni,
             packing: self.packing.local(layer),
             source_timing: self.source_timing.local(layer),
             source_timing_excluded: self.ffi_present & !self.ffi_unique & bit(layer) != 0,
