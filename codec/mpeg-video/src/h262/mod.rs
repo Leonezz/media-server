@@ -294,14 +294,6 @@ impl WireInspect for Headers {
     }
 }
 
-// Normative Annex B tables are checked at constant evaluation.
-const fn codebook<T: Copy, const N: usize>(codes: &[(&str, T)]) -> wire_codec::VlcTable<T, N> {
-    match wire_codec::VlcTable::try_new(codes) {
-        Ok(book) => book,
-        Err(_) => panic!("invalid H.262 codebook"),
-    }
-}
-
 // Picture and slice headers use the same flag-delimited extra octets.
 fn extra_information(
     b: &mut impl BitCursor,

@@ -6,7 +6,7 @@ use super::macroblock::{
     Pattern,
 };
 use super::motion::{Differential, MotionCode};
-use crate::h262::codebook;
+use crate::codepoint::codebook;
 use wire_codec::VlcTable;
 
 // Table B.1. Seven leading zeroes uniquely select the escape branch.

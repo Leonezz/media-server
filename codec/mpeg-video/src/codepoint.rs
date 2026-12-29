@@ -67,3 +67,13 @@ macro_rules! codes {
 }
 
 pub(crate) use codes;
+
+// Normative Annex B tables are checked at constant evaluation.
+pub(crate) const fn codebook<T: Copy, const N: usize>(
+    codes: &[(&str, T)],
+) -> wire_codec::VlcTable<T, N> {
+    match wire_codec::VlcTable::try_new(codes) {
+        Ok(book) => book,
+        Err(_) => panic!("invalid MPEG video codebook"),
+    }
+}
