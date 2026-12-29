@@ -6,10 +6,7 @@ pub(crate) mod video;
 use crate::{
     AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
     RecordPolicy,
-    ingest::{
-        ContainerConfigs, IngestDraft,
-        elementary::{FrameAssembly, FrameSyntax},
-    },
+    ingest::{ContainerConfigs, IngestDraft},
     presentation::AuxiliaryPlane,
 };
 use imbl::HashMap;
@@ -29,22 +26,6 @@ pub(crate) trait BuiltinSession {
 impl BuiltinSession for AnalysisSession {
     fn builtin(&self) -> Option<&SessionIndex> {
         (self.queries() as &dyn std::any::Any).downcast_ref()
-    }
-}
-
-// AV2-ISOBMFF §3.5.4. For av02 the demuxer verifies that removing all
-// optional copies gives the same selected av2C declarations. For au02
-// only the in-band records selected by this instruction can supply a role.
-// Alpha has its own pairing and output rules in §3.5.1.2.
-fn auxiliary_plane(frame: &FrameAssembly) -> Option<AuxiliaryPlane> {
-    use codec_av2::lcr::Av2LcrAuxiliaryType;
-    let FrameSyntax::Av2 { auxiliary_type, .. } = frame.syntax else {
-        return None;
-    };
-    match auxiliary_type? {
-        Av2LcrAuxiliaryType::Depth => Some(AuxiliaryPlane::Depth),
-        Av2LcrAuxiliaryType::Segmentation => Some(AuxiliaryPlane::Segmentation),
-        _ => None,
     }
 }
 
@@ -109,22 +90,17 @@ impl SessionIndex {
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
                 if let Some(association) = configs.mp4.embedded_alpha.get(&frame.id) {
-                    // A sparse TU can have just one pending instruction. It
-                    // must not fall back to an uncomposited default picture.
-                    // A real colour release below takes precedence.
-                    presentation.no_display(frame.id);
+                    // Sparse alpha must not expose its unpaired producer
+                    // by default, or hide a timestamp owned by another view.
+                    if association.binding().is_none_or(|binding| {
+                        !binding.has_other_output
+                            && (binding.colour.is_empty() || binding.opacity.is_empty())
+                    }) {
+                        presentation.no_display(frame.id);
+                    }
                     if let Some(binding) = association.binding() {
                         for &unit in &binding.opacity {
                             presentation.mark_auxiliary(unit, AuxiliaryPlane::Alpha);
-                        }
-                    }
-                }
-                if frame.codec == crate::codecs::AV2 && configs.mp4.frames.contains_key(&frame.id) {
-                    for instruction in configs.video_assembly.for_record(frame.id) {
-                        if let Some(plane) = auxiliary_plane(instruction) {
-                            presentation.no_display(frame.id);
-                            presentation
-                                .mark_auxiliary(record.units[instruction.coded.start].id, plane);
                         }
                     }
                 }

@@ -1156,7 +1156,7 @@ fn opacity<'a>(
                     .at(clock, "av2.alpha"),
             );
         }
-        Some(Mp4Av2Plane::Opacity | Mp4Av2Plane::Depth | Mp4Av2Plane::Segmentation) => {
+        Some(Mp4Av2Plane::Auxiliary(_)) => {
             return Ok(None);
         }
         _ if s.mp4_av2_alpha(colour.record.track_id).is_some() => {

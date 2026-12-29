@@ -10,7 +10,7 @@ use codec_av2::{
     content::Av2Color,
     errors::Av2CodecError,
     frame::{Av2FrameSources, Av2ReferenceSnapshot, Av2ReferenceSources},
-    lcr::{Av2LcrAuxiliaryType, Av2LcrLayerType, Av2LcrXLayerInfo},
+    lcr::{Av2LcrAuxiliaryType, Av2LcrXLayerInfo},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
 };
 use codec_vvc::{
@@ -42,8 +42,8 @@ use crate::{
         references::{VvcOrderFailure, VvcPictureId, VvcReferenceIndex, VvcReferenceTracker},
     },
     presentation::{
-        ActionKind, Configuration, ConfigurationCause, ConfigurationId, MissingDependency,
-        PictureLayer, PictureOutput, PresentationIndex,
+        ActionKind, AuxiliaryPlane, Configuration, ConfigurationCause, ConfigurationId,
+        MissingDependency, PictureLayer, PictureOutput, PresentationIndex,
     },
     targets, video,
 };
@@ -89,8 +89,8 @@ pub enum FrameSyntax {
         /// First coded OBU of the preceding TU on this uninterrupted assembly branch.
         previous: Option<SubUnitId>,
         header: Av2ObuHeader,
-        /// Only a role agreed on by all selected LCRs describing this layer.
-        auxiliary_type: Option<Av2LcrAuxiliaryType>,
+        /// The effective LCR role at this instruction, including ambiguity.
+        auxiliary_plane: Option<AuxiliaryPlane>,
         output: Av2Output,
         order_hint: Option<u16>,
         existing_slot: Option<u8>,
@@ -282,22 +282,22 @@ fn av2_layers(frame: &Av2CodedFrame) -> impl Iterator<Item = &Av2LcrXLayerInfo> 
         .filter_map(move |source| source.xlayer_info(frame.header().xlayer_id()))
 }
 
-// §6.8.9. A missing map contributes no evidence. A conflicting declaration
-// (including a texture declaration) cannot establish an auxiliary role.
-fn av2_auxiliary_type(frame: &Av2CodedFrame) -> Option<Av2LcrAuxiliaryType> {
-    let mut declarations = av2_layers(frame).filter_map(|x| {
-        x.lcr_embedded_layer_info
-            .as_ref()?
-            .layer(frame.header().mlayer_id())
-    });
-    let first = declarations.next()?;
-    let role = first.lcr_auxiliary_type?;
-    (first.lcr_layer_type == Av2LcrLayerType::Auxiliary
-        && declarations.all(|layer| {
-            layer.lcr_layer_type == Av2LcrLayerType::Auxiliary
-                && layer.lcr_auxiliary_type == Some(role)
-        }))
-    .then_some(role)
+// AV2 §6.8.9. Keep unknown types and disagreements identifiable for
+// inspection, without treating them as independent pictures.
+fn av2_auxiliary_plane(frame: &Av2CodedFrame) -> Option<AuxiliaryPlane> {
+    use Av2LcrAuxiliaryType as Role;
+    match frame.layer_selection()?.auxiliary_type(frame.header()) {
+        Ok(None) => None,
+        Ok(Some(role)) => Some(match role {
+            Role::Alpha => AuxiliaryPlane::Alpha,
+            Role::Depth => AuxiliaryPlane::Depth,
+            Role::Segmentation => AuxiliaryPlane::Segmentation,
+            Role::GainMap => AuxiliaryPlane::GainMap,
+            Role::Unspecified(_) => AuxiliaryPlane::Unspecified(role.as_u8()),
+            Role::Reserved(_) => AuxiliaryPlane::Reserved(role.as_u8()),
+        }),
+        Err(_) => Some(AuxiliaryPlane::Conflicting),
+    }
 }
 
 // AV2 §§6.8.10, 6.10.1 and 6.10.6. A full-stream probe selects no
@@ -952,7 +952,7 @@ impl AssemblyIndex {
                     },
                     previous,
                     header: frame.header(),
-                    auxiliary_type: av2_auxiliary_type(frame),
+                    auxiliary_plane: av2_auxiliary_plane(frame),
                     output: frame.output(),
                     order_hint: frame.info().order_hint.or(frame.info().sef_order_hint),
                     existing_slot: frame.info().frame_to_show_map_idx,
@@ -1124,7 +1124,19 @@ impl AssemblyIndex {
                     (layer, Some(config), output, existing_slot)
                 }
             };
-            *all_hidden.get_or_insert(true) &= output == PictureOutput::Hidden;
+            // A pending texture still owns a presentation timestamp. Only
+            // suppress this record if none of its instructions can present
+            // an independent picture, irrespective of their order.
+            if let FrameSyntax::Av2 {
+                auxiliary_plane: Some(plane),
+                ..
+            } = assembled.syntax
+            {
+                graph.mark_auxiliary(trigger, plane);
+                all_hidden.get_or_insert(true);
+            } else {
+                *all_hidden.get_or_insert(true) &= output == PictureOutput::Hidden;
+            }
             let units = record
                 .units
                 .range(assembled.coded.clone())

@@ -111,6 +111,19 @@ pub fn project_presentation(
             label,
         })
     };
+    let label_plane = |name: &mut String, role: Option<AuxiliaryPlane>| {
+        let Some(role) = role else { return };
+        let suffix = match role {
+            AuxiliaryPlane::Alpha => t!("presentation_alpha"),
+            AuxiliaryPlane::Depth => t!("presentation_depth"),
+            AuxiliaryPlane::Segmentation => t!("presentation_segmentation"),
+            AuxiliaryPlane::GainMap => t!("presentation_gain_map"),
+            AuxiliaryPlane::Unspecified(code) => t!("presentation_unspecified_plane", code = code),
+            AuxiliaryPlane::Reserved(code) => t!("presentation_reserved_plane", code = code),
+            AuxiliaryPlane::Conflicting => t!("presentation_conflicting_planes"),
+        };
+        name.push_str(&suffix);
+    };
     let picture = |id: PictureId| {
         let picture = graph.picture(id)?;
         let producer = graph.action(picture.producer)?;
@@ -127,6 +140,7 @@ pub fn project_presentation(
                 name.push_str(&format!(" · T{} S{}", layer.temporal, layer.spatial));
             }
         }
+        label_plane(&mut name, graph.picture_plane(id));
         link(AnalysisEntity::Picture(id), name)
     };
     let display = |event: &DisplayEvent| {
@@ -144,14 +158,7 @@ pub fn project_presentation(
             ),
         }
         .into_owned();
-        if let Some(plane) = graph.auxiliary_plane(event.id) {
-            let suffix = match plane {
-                AuxiliaryPlane::Alpha => t!("presentation_alpha"),
-                AuxiliaryPlane::Depth => t!("presentation_depth"),
-                AuxiliaryPlane::Segmentation => t!("presentation_segmentation"),
-            };
-            label.push_str(&suffix);
-        }
+        label_plane(&mut label, graph.auxiliary_plane(event.id));
         link(AnalysisEntity::Display(event.id), label)
     };
     let mut rows = Vec::new();
@@ -293,6 +300,15 @@ mod tests {
         for (plane, suffix) in [
             (AuxiliaryPlane::Alpha, t!("presentation_alpha")),
             (AuxiliaryPlane::Depth, t!("presentation_depth")),
+            (AuxiliaryPlane::GainMap, t!("presentation_gain_map")),
+            (
+                AuxiliaryPlane::Unspecified(137),
+                t!("presentation_unspecified_plane", code = 137),
+            ),
+            (
+                AuxiliaryPlane::Reserved(203),
+                t!("presentation_reserved_plane", code = 203),
+            ),
             (
                 AuxiliaryPlane::Segmentation,
                 t!("presentation_segmentation"),
@@ -305,6 +321,14 @@ mod tests {
             )
             .unwrap();
             let panel = project_presentation(&s, FrameId(2)).unwrap();
+            let pictures: Vec<_> = panel
+                .rows
+                .iter()
+                .filter_map(|r| r.picture.as_ref())
+                .collect();
+            assert_eq!(pictures.len(), 2);
+            assert!(pictures[1].label.ends_with(suffix.as_ref()));
+            assert!(!pictures[0].label.ends_with(suffix.as_ref()));
             let displays: Vec<_> = panel
                 .rows
                 .iter()

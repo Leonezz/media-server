@@ -447,12 +447,14 @@ configuration. A citation alone says nothing about which checks ran.
   independently and attaches the matching opacity plane. MP4 export keeps both
   sample sequences, their separate composition offsets and the shared edit.
   A broken link or a missing match cannot silently turn the picture opaque.
-- **AV2 auxiliary displays.** The graph keys each in-track MP4 auxiliary
-  plane by the first unit of its display instruction. In particular, a
-  show-existing instruction and the pictures it releases can have different
-  roles. Depth and segmentation displays (AV2-ISOBMFF §3.5.4) remain
-  inspectable by display and picture ID. They neither supply opacity nor
-  add playback steps alongside the texture.
+- **AV2 auxiliary displays.** For raw OBU, IVF and MP4 input, the graph
+  indexes the role selected by each frame instruction at its first unit.
+  Picture queries follow the producer. Display queries follow the explicit
+  show instruction or the producer of an implicitly released picture.
+  Auxiliary pictures, including unknown or conflicting roles, stay
+  addressable by ID without adding playback steps. A pending texture in
+  the same record keeps its own clock. Only an independently validated
+  MP4 alpha association can supply opacity.
 - **OBU stream recovery.**
   For length-prefixed OBUs, advance past a terminated zero length by its exact
   encoded width. On an incomplete length or payload keep the remaining bytes

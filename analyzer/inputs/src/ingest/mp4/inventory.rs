@@ -120,20 +120,21 @@ impl MovieInventory for AnalysisSession {
         use super::Mp4Av2Plane::*;
         use analyzer_core::presentation::AuxiliaryPlane;
         let graph = self.presentation();
-        if let Some(role) = graph.auxiliary_plane(display) {
-            return match role {
-                AuxiliaryPlane::Alpha => Opacity,
-                AuxiliaryPlane::Depth => Depth,
-                AuxiliaryPlane::Segmentation => Segmentation,
-            };
-        }
         let Some(action) = graph.display_instruction(display) else {
             return Independent;
         };
-        let Some(association) = self
+        let association = self
             .builtin()
-            .and_then(|s| s.container_configs.mp4.embedded_alpha.get(&action.record))
-        else {
+            .and_then(|s| s.container_configs.mp4.embedded_alpha.get(&action.record));
+        if let Some(role) = graph.auxiliary_plane(display) {
+            if role == AuxiliaryPlane::Alpha
+                && association.is_some_and(|link| link.binding().is_none())
+            {
+                return MissingOrAmbiguousOpacity;
+            }
+            return Auxiliary(role);
+        }
+        let Some(association) = association else {
             return Independent;
         };
         let Some(binding) = association.binding() else {

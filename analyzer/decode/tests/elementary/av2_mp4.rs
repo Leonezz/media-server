@@ -543,7 +543,7 @@ fn embedded_alpha_uses_each_display_instruction_and_preserves_raw_layers() {
 
 #[test]
 fn embedded_alpha_resolves_sparse_outputs_without_guessing_between_two_masks() {
-    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
+    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane, presentation::AuxiliaryPlane};
     use analyzer_playback::DecodeState;
     use mp4_formats::boxes::Av2PixelInformationBox;
     // Three independent streams in one MSDO. AVM 1.0.0 --num-streams=3
@@ -604,7 +604,10 @@ fn embedded_alpha_resolves_sparse_outputs_without_guessing_between_two_masks() {
             Mp4Av2Plane::MissingOrAmbiguousOpacity
         );
         for mask in [&d[1], &d[2]] {
-            assert_eq!(s.mp4_av2_plane(mask.id), Mp4Av2Plane::Opacity);
+            assert_eq!(
+                s.mp4_av2_plane(mask.id),
+                Mp4Av2Plane::Auxiliary(AuxiliaryPlane::Alpha)
+            );
         }
         let mut decoder = playback().video();
         assert!(matches!(

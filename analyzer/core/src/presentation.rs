@@ -145,13 +145,18 @@ pub enum DisplayRelease {
     EndOfBitstream,
 }
 
-/// Container role of an auxiliary output. Each occurrence remains in
-/// the display list, even when ordinary playback uses only the texture.
+/// Role of a coded auxiliary plane. An occurrence stays inspectable even
+/// when ordinary playback only presents the texture. Unrecognized and
+/// conflicting declarations must not turn a mask into a colour picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuxiliaryPlane {
     Alpha,
     Depth,
     Segmentation,
+    GainMap,
+    Unspecified(u8),
+    Reserved(u8),
+    Conflicting,
 }
 
 /// One presentation occurrence in trigger order. An implicit output keeps
@@ -402,6 +407,12 @@ impl PresentationIndex {
             return None;
         }
         self.instruction_plane(self.display_instruction(id)?)
+    }
+
+    /// A reconstruction keeps its own role even when a later instruction
+    /// presents it under another declaration or it is never displayed.
+    pub fn picture_plane(&self, id: PictureId) -> Option<AuxiliaryPlane> {
+        self.instruction_plane(self.action(self.picture(id)?.producer)?)
     }
 
     pub fn is_auxiliary_display(&self, id: DisplayEventId) -> bool {
@@ -821,13 +832,14 @@ impl PresentationIndex {
                 self.repeats.entry(picture).or_default().push(id);
             }
         }
-        if !self.auxiliary.is_empty()
-            && self
+        // An auxiliary occurrence says nothing about the other instructions
+        // in this record. Only the owner of the complete record can exclude
+        // it from the presentation-time index.
+        if self.auxiliary.is_empty()
+            || self
                 .instruction_plane(&self.actions[clock.0 as usize])
-                .is_some()
+                .is_none()
         {
-            self.no_display(record);
-        } else {
             self.records[record.0 as usize].has_display = Some(true);
         }
         self.displays.push(DisplayEvent {

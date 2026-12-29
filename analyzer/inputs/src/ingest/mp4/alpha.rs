@@ -29,9 +29,7 @@ pub enum Mp4Av2Plane {
     Independent,
     Colour { opacity: DisplayEventId },
     MissingOrAmbiguousOpacity,
-    Opacity,
-    Depth,
-    Segmentation,
+    Auxiliary(analyzer_core::presentation::AuxiliaryPlane),
 }
 
 /// Absence from the map means no alpha association. An invalid declaration
@@ -60,6 +58,9 @@ pub struct Mp4Av2EmbeddedAlpha {
     pub colour: Box<[SubUnitId]>,
     pub opacity: Box<[SubUnitId]>,
     pub(super) aligned_raster: bool,
+    // Other views can carry a presentation time even in a sparse sample
+    // with no colour or opacity for this particular pair.
+    pub(crate) has_other_output: bool,
 }
 
 impl Mp4Av2EmbeddedAlpha {
@@ -72,6 +73,7 @@ impl Mp4Av2EmbeddedAlpha {
         let texture = pairs[0].texture;
         let mut colour = Vec::new();
         let mut opacity = Vec::new();
+        let mut has_other_output = false;
         for frame in unit
             .frames()
             .iter()
@@ -83,12 +85,15 @@ impl Mp4Av2EmbeddedAlpha {
                 colour.push(id);
             } else if pairs.iter().any(|pair| pair.alpha.matches(frame)) {
                 opacity.push(id);
+            } else {
+                has_other_output = true;
             }
         }
         Self {
             pairs,
             colour: colour.into(),
             opacity: opacity.into(),
+            has_other_output,
             aligned_raster,
         }
     }

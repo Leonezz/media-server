@@ -335,6 +335,9 @@ impl Plan<'_> {
                     "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
                     "display":display.map(|v| v.0),"output":p.output,"temporal":p.layer.map(|l|l.temporal),
                     "spatial":p.layer.map(|l|l.spatial)});
+                if let Some(role) = graph.picture_plane(p.id) {
+                    auxiliary_fields(&mut row, role);
+                }
                 if let Some(x) = p.layer.and_then(|l| l.extended) {
                     row["extended"] = json!(x);
                 }
@@ -375,9 +378,7 @@ impl Plan<'_> {
                 crate::output::display_release(&mut row, s, d.id);
                 match s.mp4_av2_plane(d.id) {
                     Mp4Av2Plane::Independent => (),
-                    Mp4Av2Plane::Opacity => row["auxiliary"] = json!("alpha"),
-                    Mp4Av2Plane::Depth => row["auxiliary"] = json!("depth"),
-                    Mp4Av2Plane::Segmentation => row["auxiliary"] = json!("segmentation"),
+                    Mp4Av2Plane::Auxiliary(role) => auxiliary_fields(&mut row, role),
                     Mp4Av2Plane::Colour { opacity } => row["alpha_display"] = json!(opacity.0),
                     Mp4Av2Plane::MissingOrAmbiguousOpacity => row["alpha_display"] = Value::Null,
                 }
@@ -391,6 +392,22 @@ impl Plan<'_> {
                     "packet":d.packet_id,"timestamp_ms":d.timestamp_ms,"measured_ms":d.measured_ms,
                     "threshold_ms":d.threshold_ms,"evidence":d.evidence}))),
         })
+    }
+}
+
+fn auxiliary_fields(row: &mut Value, role: analyzer_core::presentation::AuxiliaryPlane) {
+    use analyzer_core::presentation::AuxiliaryPlane::*;
+    row["auxiliary"] = json!(match role {
+        Alpha => "alpha",
+        Depth => "depth",
+        Segmentation => "segmentation",
+        GainMap => "gain_map",
+        Unspecified(_) => "unspecified",
+        Reserved(_) => "reserved",
+        Conflicting => "conflicting",
+    });
+    if let Unspecified(code) | Reserved(code) = role {
+        row["auxiliary_type"] = json!(code);
     }
 }
 

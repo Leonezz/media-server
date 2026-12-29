@@ -2,6 +2,7 @@
 //! must remain available when the result is opened on its own.
 
 use super::*;
+use analyzer_inputs::presentation::AuxiliaryPlane;
 use analyzer_inputs::{ExportRange, FrameId, Inputs, export_sample_bytes};
 use codec_av2::lcr::Av2LcrAuxiliaryType as Auxiliary;
 use mp4_formats::boxes::{
@@ -591,7 +592,10 @@ fn embedded_alpha_distinguishes_an_implicit_release_from_the_same_triggers_redis
                 opacity: d[mask].id
             }
         );
-        assert_eq!(s.mp4_av2_plane(d[mask].id), Mp4Av2Plane::Opacity);
+        assert_eq!(
+            s.mp4_av2_plane(d[mask].id),
+            Mp4Av2Plane::Auxiliary(AuxiliaryPlane::Alpha)
+        );
         for id in [d[colour].id, d[mask].id] {
             let owner = g.display_instruction(id).unwrap();
             assert_eq!(owner.record, ids[clock]);
@@ -620,7 +624,10 @@ fn av2_auxiliary_lcr_keeps_delayed_and_explicit_redisplays_attached_to_their_ins
     assert!(!g.is_explicit_redisplay(d[4].id));
     assert!(g.is_explicit_redisplay(d[5].id));
     for index in [1, 4, 5] {
-        assert_eq!(s.mp4_av2_plane(d[index].id), Mp4Av2Plane::Segmentation);
+        assert_eq!(
+            s.mp4_av2_plane(d[index].id),
+            Mp4Av2Plane::Auxiliary(AuxiliaryPlane::Segmentation)
+        );
     }
 }
 
@@ -654,6 +661,52 @@ fn embedded_alpha_needs_matching_rasters_and_never_previews_an_unpaired_pending_
         let graph = s.presentation();
         assert_eq!(graph.has_display(id), Some(false));
         assert_eq!(graph.sole_reconstruction(id), None);
+    }
+}
+
+#[test]
+fn sparse_alpha_does_not_hide_a_pending_independent_view() {
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
+    // Extend the two-stream announcement with an independent X2.
+    // Only X0 / X1 carry the texture / alpha declarations.
+    let msdo = [10, 0x50, 0x24, 0x24, 0x40, 0, 2, 0x42, 0x44, 0x42, 0x70];
+    let [pair, pending, _, _] = layer_pair_samples(Auxiliary::Alpha);
+    let x2 = &RENUMBER[555..797];
+    let key = [&msdo[..], &pair[9..], x2].concat();
+    let restart = [&msdo[..], x2].concat();
+    for alpha in [&[][..], &pending[IVF[300..530].len()..]] {
+        let delta = [alpha, &RENUMBER[817..1048]].concat();
+        let file = layered_file(
+            layered_entry(None, true, Some((2, false))),
+            &[&key, &delta, &restart],
+            &[1],
+        );
+        let ids = sample_ids(&file);
+        let graph = file.presentation();
+        let pending = file.frame(ids[1]).unwrap();
+        let view = graph
+            .displays()
+            .iter()
+            .find(|event| {
+                file.display_clock_record(event.id) == Some(ids[1])
+                    && file.mp4_av2_plane(event.id) == Mp4Av2Plane::Independent
+            })
+            .unwrap_or_else(|| panic!("{:?} {:?}", file.diagnostics, graph.displays()));
+        assert_eq!(graph.action(view.trigger).unwrap().record, ids[2]);
+        assert!(file.mp4_av2_embedded_alpha(ids[1]).is_some());
+        assert_eq!(
+            graph.sole_reconstruction(ids[1]).is_some(),
+            alpha.is_empty()
+        );
+        assert_eq!(
+            analyzer_inputs::record_preview_compatible(&file, pending),
+            alpha.is_empty()
+        );
+        assert_ne!(graph.has_display(ids[1]), Some(false));
+        assert_eq!(
+            file.presentation_at_or_after(pending.track_id, pending.pts_ms),
+            Some(ids[1])
+        );
     }
 }
 
@@ -712,7 +765,10 @@ fn embedded_alpha_correspondence_follows_composition_instructions_across_sparse_
                 opacity: event(3).id
             }
         );
-        assert_eq!(s.mp4_av2_plane(event(3).id), Mp4Av2Plane::Opacity);
+        assert_eq!(
+            s.mp4_av2_plane(event(3).id),
+            Mp4Av2Plane::Auxiliary(AuxiliaryPlane::Alpha)
+        );
         // The new colour has no opacity instruction in its own sample.
         // A fresh au02 has no local declaration from the absent stream.
         // The old pair above still belongs to the previous description.
@@ -746,22 +802,32 @@ fn in_band_masks_survive_a_file_copy_even_when_their_display_is_ambiguous() {
 // Replace only the first LCR of the AVM scalable example. Its M1
 // auxiliary type starts at the low nibble of byte 10.
 fn auxiliary_lcr(role: Auxiliary) -> [u8; 14] {
-    let aux = role.as_u8() << 4;
+    let code = role.as_u8();
     [
-        13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, aux, 0x1c, 0x40,
+        13,
+        0x40,
+        4,
+        0,
+        0x10,
+        3,
+        0x10,
+        0,
+        0x18,
+        0x10,
+        0x10 | (code >> 4),
+        code << 4,
+        0x1c,
+        0x40,
     ]
 }
 
 #[test]
 fn av2_auxiliary_lcr_keeps_all_layers_but_only_presents_the_texture() {
-    use analyzer_inputs::{ingest::mp4::Mp4Av2Plane as Plane, presentation::AuxiliaryPlane};
-    for (role, plane, expected) in [
-        (Auxiliary::Depth, AuxiliaryPlane::Depth, Plane::Depth),
-        (
-            Auxiliary::Segmentation,
-            AuxiliaryPlane::Segmentation,
-            Plane::Segmentation,
-        ),
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane as Plane;
+    for (role, plane) in [
+        (Auxiliary::Depth, AuxiliaryPlane::Depth),
+        (Auxiliary::Segmentation, AuxiliaryPlane::Segmentation),
+        (Auxiliary::GainMap, AuxiliaryPlane::GainMap),
     ] {
         let lcr = &auxiliary_lcr(role);
         let in_band = [lcr, &TIP[8..86]].concat();
@@ -785,7 +851,7 @@ fn av2_auxiliary_lcr_keeps_all_layers_but_only_presents_the_texture() {
                     let record = g.action(texture.trigger).unwrap().record;
                     assert_eq!(g.displays_for_record(record).collect::<Vec<_>>(), [texture]);
                     assert_eq!(g.auxiliary_plane(auxiliary.id), Some(plane));
-                    assert_eq!(file.mp4_av2_plane(auxiliary.id), expected);
+                    assert_eq!(file.mp4_av2_plane(auxiliary.id), Plane::Auxiliary(plane));
                     assert_eq!(file.mp4_av2_plane(texture.id), Plane::Independent);
                     assert!(file.mp4_av2_embedded_alpha(record).is_none());
                     assert!(analyzer_inputs::record_preview_compatible(
@@ -815,18 +881,122 @@ fn av2_auxiliary_lcr_follows_the_original_instruction_through_sparse_replacement
     let graph = s.presentation();
     assert_eq!(graph.displays().len(), 6, "{:?}", s.diagnostics);
     let event = |p| graph.reconstruction_display(PictureId(p)).unwrap();
-    assert_eq!(s.mp4_av2_plane(event(1).id), Plane::Depth);
-    assert_eq!(s.mp4_av2_plane(event(3).id), Plane::Depth);
+    assert_eq!(
+        s.mp4_av2_plane(event(1).id),
+        Plane::Auxiliary(AuxiliaryPlane::Depth)
+    );
+    assert_eq!(
+        s.mp4_av2_plane(event(3).id),
+        Plane::Auxiliary(AuxiliaryPlane::Depth)
+    );
     assert_eq!(s.mp4_av2_plane(event(4).id), Plane::Independent);
-    assert_eq!(s.mp4_av2_plane(event(5).id), Plane::Segmentation);
+    assert_eq!(
+        s.mp4_av2_plane(event(5).id),
+        Plane::Auxiliary(AuxiliaryPlane::Segmentation)
+    );
     assert_eq!(graph.action(event(3).trigger).unwrap().record, ids[3]);
     assert_eq!(s.display_clock_record(event(3).id), Some(ids[1]));
     assert_eq!(graph.displays_for_record(ids[3]).count(), 0);
     assert_eq!(graph.has_display(ids[3]), Some(false));
+    let pending = s.frame(ids[1]).unwrap();
+    assert_eq!(s.display_clock_record(event(2).id), Some(ids[1]));
+    assert_ne!(graph.has_display(ids[1]), Some(false));
+    assert_eq!(
+        s.presentation_at_or_after(pending.track_id, pending.pts_ms),
+        Some(ids[1])
+    );
     assert!(!analyzer_inputs::record_preview_compatible(
         &s,
         s.frame(ids[3]).unwrap()
     ));
+}
+
+fn ivf_with_units(size: [u8; 4], records: &[&[u8]]) -> Vec<u8> {
+    let mut ivf = IVF[..32].to_vec();
+    ivf[12..16].copy_from_slice(&size);
+    ivf[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (i, unit) in records.iter().enumerate() {
+        ivf.extend_from_slice(&(unit.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&(i as u64).to_le_bytes());
+        ivf.extend_from_slice(unit);
+    }
+    ivf
+}
+
+#[test]
+fn an_ivf_auxiliary_does_not_suppress_an_unassembled_tail_clock() {
+    let [_, _, _, auxiliary] = layer_pair_samples(Auxiliary::Depth);
+    // Only X1 has an SH. The final X0 delta cannot be assembled.
+    let td = &IVF[44..46];
+    let key = [td, &auxiliary].concat();
+    for tail in [&[][..], &IVF[298..530]] {
+        let data = ivf_with_units([128, 0, 96, 0], &[&[&key[..], tail].concat()]);
+        let file = Inputs::from_bytes("view.ivf", data.into(), None).unwrap();
+        let graph = file.presentation();
+        assert_eq!(graph.displays().len(), 1, "{:?}", file.diagnostics);
+        let aux = graph.displays()[0];
+        assert_eq!(graph.auxiliary_plane(aux.id), Some(AuxiliaryPlane::Depth));
+        let id = graph.display_instruction(aux.id).unwrap().record;
+        assert_eq!(
+            graph.has_display(id),
+            tail.is_empty().then_some(false),
+            "{:?}",
+            file.diagnostics
+        );
+    }
+}
+
+#[test]
+fn av2_auxiliary_roles_follow_the_selected_frame_in_obu_and_ivf() {
+    use std::path::Path;
+
+    for (code, plane) in [
+        (0, AuxiliaryPlane::Alpha),
+        (1, AuxiliaryPlane::Depth),
+        (2, AuxiliaryPlane::Segmentation),
+        (3, AuxiliaryPlane::GainMap),
+        (137, AuxiliaryPlane::Unspecified(137)),
+        (203, AuxiliaryPlane::Reserved(203)),
+        (2, AuxiliaryPlane::Conflicting),
+    ] {
+        let mut local = auxiliary_lcr(code.into());
+        let mut key = TIP[..2].to_vec();
+        if plane == AuxiliaryPlane::Conflicting {
+            // Global record 1 declares depth. The referencing local record
+            // gives M1 a different role. Both are visible in the bitstream.
+            local[2] = 0x24;
+            key.extend_from_slice(&[20, 0xc0, 31, 0x20, 0, 0, 0, 0x48, 2, 0, 9]);
+            key.extend_from_slice(&auxiliary_lcr(Auxiliary::Depth)[4..]);
+        }
+        key.extend_from_slice(&local);
+        key.extend_from_slice(&TIP[8..86]);
+        let units = [&key[..], &TIP[86..113], &TIP[113..]];
+        let ivf = ivf_with_units([64, 0, 64, 0], &units);
+        for (name, data) in [("layers.av2", units.concat()), ("layers.ivf", ivf)] {
+            let file = Inputs::from_bytes(name, data.into(), Some(Path::new(name))).unwrap();
+            let graph = file.presentation();
+            assert_eq!(
+                graph.displays().len(),
+                6,
+                "{name} {plane:?} {:?}",
+                file.diagnostics
+            );
+            for i in [0, 2, 4] {
+                let texture = &graph.displays()[i];
+                let aux = &graph.displays()[i + 1];
+                assert_eq!(graph.auxiliary_plane(texture.id), None);
+                assert_eq!(graph.picture_plane(texture.target.unwrap()), None);
+                assert_eq!(graph.auxiliary_plane(aux.id), Some(plane), "{name}");
+                assert_eq!(
+                    graph.picture_plane(aux.target.unwrap()),
+                    Some(plane),
+                    "{name}"
+                );
+                let record = graph.display_instruction(aux.id).unwrap().record;
+                assert!(!graph.displays_for_record(record).any(|e| e.id == aux.id));
+            }
+        }
+    }
 }
 
 #[test]
@@ -847,7 +1017,10 @@ fn av2_auxiliary_lcr_uses_the_global_record_alone_or_with_a_matching_local_recor
         let g = s.presentation();
         assert_eq!(g.displays().len(), 6, "{:?}", s.diagnostics);
         for i in [1, 3, 5] {
-            assert_eq!(s.mp4_av2_plane(g.displays()[i].id), Mp4Av2Plane::Depth);
+            assert_eq!(
+                s.mp4_av2_plane(g.displays()[i].id),
+                Mp4Av2Plane::Auxiliary(AuxiliaryPlane::Depth)
+            );
         }
     }
 }
@@ -912,9 +1085,15 @@ fn av2_auxiliary_lcr_tracks_a_stream_across_physical_x_reassignment() {
     let g = s.presentation();
     let d = g.displays();
     assert_eq!(d.len(), 4, "{:?}", s.diagnostics);
-    assert_eq!(s.mp4_av2_plane(d[1].id), Mp4Av2Plane::Depth);
+    assert_eq!(
+        s.mp4_av2_plane(d[1].id),
+        Mp4Av2Plane::Auxiliary(AuxiliaryPlane::Depth)
+    );
     assert_eq!(s.mp4_av2_plane(d[2].id), Mp4Av2Plane::Independent);
-    assert_eq!(s.mp4_av2_plane(d[3].id), Mp4Av2Plane::Depth);
+    assert_eq!(
+        s.mp4_av2_plane(d[3].id),
+        Mp4Av2Plane::Auxiliary(AuxiliaryPlane::Depth)
+    );
     assert_eq!(g.displays_for_record(ids[1]).count(), 1);
     assert_eq!(g.displays_for_record(ids[2]).count(), 0);
 }

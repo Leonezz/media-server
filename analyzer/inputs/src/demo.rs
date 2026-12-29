@@ -581,11 +581,15 @@ pub fn build_av2_auxiliary_mp4(plane: analyzer_core::presentation::AuxiliaryPlan
         AuxiliaryPlane::Alpha => Av2LcrAuxiliaryType::Alpha,
         AuxiliaryPlane::Depth => Av2LcrAuxiliaryType::Depth,
         AuxiliaryPlane::Segmentation => Av2LcrAuxiliaryType::Segmentation,
+        AuxiliaryPlane::GainMap => Av2LcrAuxiliaryType::GainMap,
+        AuxiliaryPlane::Unspecified(code) | AuxiliaryPlane::Reserved(code) => code.into(),
+        AuxiliaryPlane::Conflicting => panic!("one LCR cannot declare two roles"),
     };
     let mut file = include_bytes!("../tests/av2-alpha-embedded.mp4").to_vec();
     // lcr_auxiliary_type for X1 starts in the high nibble of this av2C byte.
     const ROLE: usize = 620;
     assert_eq!(&file[ROLE - 3..=ROLE], &[0x18, 0x10, 0x10, 0]);
+    file[ROLE - 1] |= role.as_u8() >> 4;
     file[ROLE] = role.as_u8() << 4;
     file.into()
 }

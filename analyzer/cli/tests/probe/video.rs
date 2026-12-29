@@ -72,10 +72,23 @@ fn av2_depth_and_segmentation_displays_are_explicit_only() {
     for (plane, label) in [
         (AuxiliaryPlane::Depth, "depth"),
         (AuxiliaryPlane::Segmentation, "segmentation"),
+        (AuxiliaryPlane::GainMap, "gain_map"),
+        (AuxiliaryPlane::Unspecified(137), "unspecified"),
+        (AuxiliaryPlane::Reserved(203), "reserved"),
     ] {
         let path = dir.path().join(format!("{label}.mp4"));
         std::fs::write(&path, analyzer_inputs::demo::build_av2_auxiliary_mp4(plane)).unwrap();
         let file = path.to_str().unwrap();
+        let pictures = report(&["query", "pictures", file]);
+        let pictures = pictures["data"]["rows"].as_array().unwrap();
+        assert_eq!(pictures.len(), 6);
+        for [colour, mask] in pictures.as_chunks::<2>().0 {
+            assert!(colour.get("auxiliary").is_none());
+            assert_eq!(mask["auxiliary"], label);
+            if let AuxiliaryPlane::Unspecified(code) | AuxiliaryPlane::Reserved(code) = plane {
+                assert_eq!(mask["auxiliary_type"], code);
+            }
+        }
         let query = report(&["query", "displays", file]);
         let rows = query["data"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 6);
