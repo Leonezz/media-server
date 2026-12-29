@@ -591,6 +591,9 @@ impl DecoderParameters for AnalysisSession {
         use crate::CaptureEnd;
         let index = self.builtin();
         let mut coverage = ParameterCoverage {
+            unobserved_parameter_records: index.map_or(0, |index| {
+                index.container_configs.mpegts.pending_video_records
+            }),
             uninterpreted_samples: index.map_or(0, |index| {
                 index.container_configs.mp4.uninterpreted_parameter_samples
             }),

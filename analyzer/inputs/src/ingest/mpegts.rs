@@ -68,6 +68,7 @@ pub struct MpegTsFrameRecord {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MpegTsRecords {
     pub(crate) frames: imbl::HashMap<FrameId, MpegTsFrameRecord>,
+    pub(crate) pending_video_records: usize,
     pub(crate) parameters: crate::index::parameters::mpegts::TsParameters,
     parameter_units: imbl::HashMap<FrameId, Vec<MpegUnitSpec>>,
     pub(crate) vvc: imbl::HashMap<FrameId, VvcRecord>,
@@ -1433,6 +1434,12 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Ensure `MpegTsRecords` hooks are installed on a draft upgraded from another format (e.g. HLS).
 pub fn install_live_mpegts(draft: &mut IngestDraft) {
     MpegTsRecords::install(draft);
+}
+
+/// Delivered AVC/HEVC records awaiting their wire sources have no FrameId
+/// yet. Replace this snapshot-local count as the sink and tap catch up.
+pub fn set_pending_video_records(draft: &mut IngestDraft, count: usize) {
+    draft.container_configs.mpegts.pending_video_records = count;
 }
 
 /// Retain a reassembled multi-packet PAT/PMT PSI section for inspector backing.

@@ -23,10 +23,10 @@ pub struct ParameterCoverage {
     /// including a blocked track when all its descriptions are AVC or HEVC.
     /// A rejected transaction on a usable description is separate.
     pub uninterpreted_samples: u64,
-    /// Records that exposed a gap in the observed parameter history.
+    /// Records that exposed a gap or are awaiting their wire sources.
     /// A recorded rejection is a known decision and does not count as a gap.
     pub unobserved_parameter_records: usize,
-    /// Smallest affected record ID. The number of missing changes is unknown.
+    /// Smallest assigned affected ID. Pending deliveries may not have one yet.
     pub first_unobserved_record: Option<FrameId>,
     /// Parameter observations not retained by the change history budget.
     pub omitted_changes: usize,
