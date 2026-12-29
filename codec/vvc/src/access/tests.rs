@@ -14,9 +14,28 @@ mod extraction;
 mod headers;
 mod inspection;
 mod layered;
+mod sei_declarations;
 mod sei_timing;
 mod sequence;
 mod video;
+
+fn prefix(layer: u8, mut body: Vec<u8>) -> VvcNalUnit {
+    body.push(0x80);
+    let mut header = VvcNaluHeader::new(VvcNaluType::PrefixSeiNut);
+    header.nuh_layer_id = VvcLayerId::try_from(layer).unwrap();
+    VvcNalUnit::try_new(header, wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(body)).unwrap()
+}
+
+fn physical(units: Vec<VvcNalUnit>) -> Result<VvcPhysicalAccessUnit<usize>, usize> {
+    let mut reader = VvcAccessUnitSplitter::default();
+    let mut at = None;
+    for (i, nal) in units.into_iter().enumerate() {
+        let seen = reader.push_tracked(nal, i, |&id| at = Some(id), Err, |_| {});
+        assert!(seen.map_err(|_| at.unwrap_or(i))?.is_none());
+    }
+    let result = reader.finish_tracked(|&id| at = Some(id), Err, |_| {});
+    Ok(result.map_err(|_| at.unwrap())?.unwrap())
+}
 
 fn vtm() -> Vec<VvcNalUnit> {
     VvcAnnexB::decode_exact(Bytes::from_static(VTM))

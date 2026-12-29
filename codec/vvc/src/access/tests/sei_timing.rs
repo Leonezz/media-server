@@ -1,7 +1,6 @@
 //! H.266 D.2.2 order and content checks, independent of HRD syntax
 //! interpretation. The short payloads stand for opaque RBSP content.
 use super::*;
-use crate::VvcNaluType::PrefixSeiNut;
 
 mod buffering;
 
@@ -16,24 +15,6 @@ fn first(data: &'static [u8], count: usize) -> Vec<VvcNalUnit> {
         .map(|u| u.nal.clone())
         .collect()
 }
-fn prefix(layer: u8, mut body: Vec<u8>) -> VvcNalUnit {
-    body.push(0x80);
-    let mut header = VvcNaluHeader::new(PrefixSeiNut);
-    header.nuh_layer_id = VvcLayerId::try_from(layer).unwrap();
-    VvcNalUnit::try_new(header, wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(body)).unwrap()
-}
-
-fn physical(units: Vec<VvcNalUnit>) -> Result<VvcPhysicalAccessUnit<usize>, usize> {
-    let mut reader = VvcAccessUnitSplitter::default();
-    let mut at = None;
-    for (i, nal) in units.into_iter().enumerate() {
-        let seen = reader.push_tracked(nal, i, |&id| at = Some(id), Err, |_| {});
-        assert!(seen.map_err(|_| at.unwrap_or(i))?.is_none());
-    }
-    let result = reader.finish_tracked(|&id| at = Some(id), Err, |_| {});
-    Ok(result.map_err(|_| at.unwrap())?.unwrap())
-}
-
 #[test]
 fn direct_timing_order_and_content_use_all_nals_in_the_au() {
     let check = |a, b| {

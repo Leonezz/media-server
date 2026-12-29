@@ -3,8 +3,8 @@
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
     assembler::{
-        AuSei, BpLimits, CvsBuffering, PuSei, TimingOls, aud_unit, check_after_ph, check_au_size,
-        check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
+        AuSei, BpLimits, CvsBuffering, CvsDeclarations, PuSei, TimingOls, aud_unit, check_after_ph,
+        check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
@@ -133,6 +133,7 @@ struct SourceSequence {
     info: OperatingInfo,
     sps_in_cvs: u16,
     buffering: CvsBuffering,
+    declarations: CvsDeclarations,
     layers: u64,
     require_clvss: u64,
     vps: Option<VvcNalUnit>,
@@ -243,6 +244,10 @@ impl SourceSequence {
                     contents.observe(n).inspect_err(|_| at(tag))?;
                 }
             }
+        }
+        if let Err((i, error)) = self.declarations.check(&units, starts_cvs) {
+            at(&units[i].1);
+            return Err(error);
         }
         let previous = self.info.declared_ols();
         let checked = if starts_cvs {

@@ -64,6 +64,14 @@ pub struct VvcSeiManifest {
 }
 
 impl VvcSeiManifest {
+    /// Index the unique payload types for NAL and CVS declaration checks.
+    pub fn descriptions(&self) -> BTreeMap<u16, VvcManifestDescription> {
+        self.entries
+            .iter()
+            .map(|e| (e.manifest_sei_payload_type, e.manifest_sei_description))
+            .collect()
+    }
+
     pub(super) fn detail_bytes(&self) -> usize {
         size_of_val(self.entries.as_ref()) + 2 * size_of::<usize>()
     }
@@ -465,12 +473,7 @@ impl Composition {
                 if self.descriptions.is_some() || !self.targets.is_empty() {
                     return false;
                 }
-                self.descriptions = Some(
-                    m.entries
-                        .iter()
-                        .map(|e| (e.manifest_sei_payload_type, e.manifest_sei_description))
-                        .collect(),
-                );
+                self.descriptions = Some(m.descriptions());
                 true
             }
             SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => {

@@ -14,7 +14,7 @@ use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspect
 mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
-pub(super) use repetition::{AuSei, BpLimits, CvsBuffering, PuSei, TimingOls};
+pub(super) use repetition::{AuSei, BpLimits, CvsBuffering, CvsDeclarations, PuSei, TimingOls};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,6 +617,7 @@ pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
     sps_in_cvs: u16,
     buffering: CvsBuffering,
+    declarations: CvsDeclarations,
     same_timing: bool,
     last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
@@ -636,6 +637,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
             sets: ParameterSets::default(),
             sps_in_cvs: 0,
             buffering: CvsBuffering::default(),
+            declarations: CvsDeclarations::default(),
             same_timing: false,
             last: None,
             sequence: Sequence::Start,
@@ -876,6 +878,10 @@ impl<T> VvcAccessUnitAssembler<T> {
                     at(tag);
                     return Err(error);
                 }
+            }
+            if let Err((i, error)) = self.declarations.check(&self.units, start) {
+                at(&self.units[i].1);
+                return Err(error);
             }
         }
         if start {

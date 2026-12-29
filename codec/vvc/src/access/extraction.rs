@@ -4,7 +4,9 @@
 use super::{
     VvcAccessUnitAssembler, VvcConfig, VvcOperatingPoint, VvcPhysicalAccessUnit,
     VvcVideoParameters,
-    assembler::{AuSei, PuSei, TimingOls, aud_nal, check_au_size, check_non_vcl_header},
+    assembler::{
+        AuSei, CvsDeclarations, PuSei, TimingOls, aud_nal, check_au_size, check_non_vcl_header,
+    },
     config::check_budget,
     layers::bit,
 };
@@ -529,6 +531,11 @@ impl VvcIndependentSubBitstream {
         if previous.is_none() || pending_ph.is_some() || pending_prefix.is_some() {
             return Err(VvcCodecError::picture("incomplete input AU"));
         }
+        // This stand-alone entry has one source AU. Check its declarations
+        // before dropping any NAL. The splitter owns the cross-AU history.
+        CvsDeclarations::default()
+            .check(units, true)
+            .map_err(|(_, e)| e)?;
         Ok(refresh)
     }
 }

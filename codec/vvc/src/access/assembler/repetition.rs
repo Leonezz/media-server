@@ -1,7 +1,9 @@
 //! H.266 V4 D.2.2. Repetitions are limited per physical PU. Content
 //! agreement is checked per target over the complete multi-layer AU.
 
+mod declarations;
 mod timing;
+pub(in crate::access) use declarations::CvsDeclarations;
 pub(in crate::access) use timing::{BpLimits, CvsBuffering, TimingOls};
 
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax};
