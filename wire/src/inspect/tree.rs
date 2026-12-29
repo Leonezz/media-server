@@ -152,10 +152,11 @@ impl SyntaxNode {
     }
 
     /// Opaque content can be stored, transient or declared with `wire_opaque`.
-    /// An empty extension or a failed read with no available bits owns no range.
+    /// An incomplete read can mark a diagnostic span without owning its bytes.
     #[inline]
     pub const fn is_opaque(&self) -> bool {
         self.span.effective_bits > 0
+            && !matches!(self.value, SyntaxValue::Incomplete)
             && (matches!(self.role(), FieldRole::Opaque)
                 || matches!(self.desc.semantics.domain, Some(crate::ValueDomain::Opaque)))
     }

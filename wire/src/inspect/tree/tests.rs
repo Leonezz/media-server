@@ -360,4 +360,28 @@ fn an_empty_or_failed_opaque_read_owns_no_bits() {
     assert!(!coverage.root_ok);
     assert_eq!(coverage.opaque_ranges, 0);
     assert!(!report.tree.is_partial());
+
+    // A short read keeps the available byte as diagnostic context. It did
+    // not transfer that byte to either kind of opaque field.
+    for field in [Record::F.extension, Record::F.tail] {
+        let raw = Bytes::from_static(&[0xaa]);
+        let mut plain = crate::ByteReader::new(raw.clone());
+        let mut traced = InspectByteReader::new_root(Record::SCHEMA.root, raw);
+        assert!(ByteCursor::bytes(&mut plain, field, 2).is_err());
+        let result = traced.bytes(field, 2);
+        assert_eq!(ByteCursor::remaining(&plain), 1);
+        assert_eq!(traced.remaining(), 1);
+        let report = traced.finish(result);
+        assert!(matches!(
+            report.parsed,
+            Err(WireCodecError::UnexpectedEof { .. })
+        ));
+        let node = &report.tree.nodes[1];
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert_eq!(node.value, SyntaxValue::Incomplete);
+        assert_eq!(node.span, BitSpan::from_byte_range(0, 1));
+        assert!(!node.is_opaque());
+        assert_eq!(report.tree.coverage().opaque_ranges, 0);
+        assert!(!report.tree.is_partial());
+    }
 }
