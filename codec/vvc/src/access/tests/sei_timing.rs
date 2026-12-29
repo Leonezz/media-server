@@ -180,6 +180,91 @@ fn selected_plan_checks_the_source_cvs_before_dropping_disallowed_layers() {
 }
 
 #[test]
+fn vtm_du_bp_is_identical_before_and_after_binding_the_picture() {
+    use codec_h26x::{SeiData, VvcSeiPayload};
+    // VTM 24.0 low-delay P, 128x64, two one-CTU slices, rate control
+    // enabled with 400000 bits/s and a 400000-bit CPB at level 4.
+    // Supply PT and DUI per D.4/D.5 and correct the encoder's zero
+    // alternative pairs to the two signalled default pairs (D.3.2).
+    // Both pictures retain the encoder's original DPH.
+    let bytes = Bytes::from_static(include_bytes!("../../../tests/vtm-du.vvc"));
+    let stream = VvcAnnexB::decode_exact(bytes.clone()).unwrap();
+    let raw = &stream.units()[2];
+    let VvcSyntax::Sei(sei) = raw.nal.syntax() else {
+        panic!()
+    };
+    let SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) = &sei.messages[0].data else {
+        panic!()
+    };
+    assert_eq!(
+        bp.sublayers[0][0].bp_vcl_initial_alt_cpb_removal_delay,
+        Some(45000)
+    );
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut aus = Vec::new();
+    for unit in stream.units() {
+        aus.extend(
+            assembler
+                .push(unit.nal.clone(), unit.nal_range.clone())
+                .unwrap(),
+        );
+    }
+    aus.extend(assembler.finish().unwrap());
+    assert_eq!(aus.len(), 2);
+    assert_eq!(aus[0].units()[2], (raw.nal.clone(), raw.nal_range.clone()));
+    for (i, au) in aus.iter().enumerate() {
+        assert_eq!(au.slices().len(), 2);
+        assert_eq!(au.picture_header().ph_pic_order_cnt_lsb, i as u16);
+        let bp_count = au
+            .units()
+            .iter()
+            .filter(|(n, _)| {
+                let VvcSyntax::Sei(sei) = n.syntax() else {
+                    return false;
+                };
+                sei.messages
+                    .iter()
+                    .any(|m| matches!(m.data, SeiData::Codec(VvcSeiPayload::BufferingPeriod(_))))
+            })
+            .count();
+        assert_eq!(bp_count, usize::from(i == 0));
+    }
+    let config = aus[0].config();
+    let hrd = config.sequence().timing_hrd.as_ref().unwrap();
+    assert_eq!(hrd.general.tick_divisor_minus2, Some(98));
+    assert_eq!(hrd.sublayers[0].nal_schedules.len(), bp.sublayers[0].len());
+    assert_eq!(hrd.sublayers[0].vcl_schedules.len(), bp.sublayers[0].len());
+    let full = VvcNalContext::Picture {
+        config,
+        picture_header: Some(aus[0].picture_header()),
+    };
+    for ctx in [VvcNalContext::Unresolved, full] {
+        let input = bytes.slice(raw.nal_range.clone());
+        let report = VvcInspectedNal::inspect_bytes_with(input.clone(), ctx);
+        let plain =
+            VvcInspectedNal::decode_wire_with(&mut ByteReader::from_bytes(input), ctx).unwrap();
+        assert_eq!(report.parsed.unwrap(), plain);
+        assert!(
+            matches!(&plain.syntax,VvcInspectedSyntax::Basic{ syntax,missing:None,.. } if syntax==raw.nal.syntax())
+        );
+        assert!(report.tree.diagnostics.is_empty());
+        let field = report
+            .tree
+            .find_by_path(
+                "buffering_period.sublayer[0].vcl[0].bp_vcl_initial_alt_cpb_removal_delay",
+            )
+            .unwrap();
+        assert_eq!(field.span.start.to_wire_bits(), 32 + 141);
+        assert_eq!(field.span.effective_bits, 16);
+        assert_eq!(field.value, SyntaxValue::UInt(45000));
+        assert_eq!(
+            report.tree.node_at_bit(field.span.start),
+            BitHit::Node(field.id)
+        );
+    }
+}
+
+#[test]
 fn expanded_work_is_charged_once_per_payload_and_ols_across_nals() {
     use codec_h26x::VvcSeiMessages;
     use wire_codec::WireCodecError;

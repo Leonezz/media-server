@@ -17,10 +17,10 @@ pub use vvc::prefix::{
     VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
 pub use vvc::{
-    VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitInfo, VvcManifestDescription,
-    VvcManifestEntry, VvcPictureHash, VvcPictureHashes, VvcScalableNesting, VvcSei,
-    VvcSeiDeclaration, VvcSeiIssue, VvcSeiManifest, VvcSeiMessages, VvcSeiPayload, VvcSeiPrefix,
-    VvcSeiPrefixIndication, VvcSeiTiming, VvcSeiTimingGroup,
+    VvcBufferingPeriod, VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitInfo, VvcDuHrd,
+    VvcInitialCpb, VvcManifestDescription, VvcManifestEntry, VvcPictureHash, VvcPictureHashes,
+    VvcScalableNesting, VvcSei, VvcSeiDeclaration, VvcSeiIssue, VvcSeiManifest, VvcSeiMessages,
+    VvcSeiPayload, VvcSeiPrefix, VvcSeiPrefixIndication, VvcSeiTiming, VvcSeiTimingGroup,
 };
 
 use std::{borrow::Cow, ops::Range};

@@ -262,6 +262,7 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
         VvcPayloadSyntax::Prefix(s) => s.decode(&mut b).map(drop),
         VvcPayloadSyntax::MasteringDisplay => mastering_display(&mut b).map(drop),
         VvcPayloadSyntax::ContentLight => content_light(&mut b).map(drop),
+        VvcPayloadSyntax::BufferingPeriod => super::VvcBufferingPeriod::decode(&mut b).map(drop),
         VvcPayloadSyntax::DecodedPictureHash => {
             super::VvcDecodedPictureHash::decode(&mut b).map(drop)
         }

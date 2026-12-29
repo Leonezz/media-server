@@ -13,7 +13,7 @@ use crate::{Sei, SeiPayload, SeiReader, extended_value};
 
 pub(super) const SCALABLE_NESTING: u32 = 133;
 pub(super) const DECODED_PICTURE_HASH: u32 = 132;
-const BUFFERING_PERIOD: u32 = 0;
+pub(super) const BUFFERING_PERIOD: u32 = 0;
 const PICTURE_TIMING: u32 = 1;
 pub(super) const DECODING_UNIT_INFO: u32 = 130;
 const SUBPICTURE_LEVEL_INFO: u32 = 203;

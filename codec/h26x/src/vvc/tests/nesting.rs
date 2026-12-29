@@ -3,6 +3,14 @@ use std::borrow::Cow;
 
 use super::*;
 
+// NAL HRD alone, single-bit fields, one schedule and initial delay 1.
+const BP: &[u8] = &[0, 4, 0x80, 0, 0, 0xc8];
+const NESTED_BP: &[u8] = &[133, 7, 0xb8, 0, 4, 0x80, 0, 0, 0xc8];
+// A 16-bit CPB delta straddles an emulation-prevention byte.
+const BP_PT: &[u8] = &[
+    133, 13, 0x95, 0x20, 0, 6, 0x80, 0xf0, 0, 0, 3, 1, 0x90, 1, 1, 0xe0,
+];
+
 fn nesting(sei: &VvcSeiMessages, index: usize) -> &VvcScalableNesting {
     let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = &sei.messages[index].data else {
         panic!(
@@ -30,8 +38,8 @@ fn in_layer(placement: VvcSei, layer: u8, ebsp: &[u8]) -> InspectReport<VvcSeiMe
 #[test]
 fn nested_ols_deltas_and_child_offsets_share_the_original_ebsp() {
     // 10 010 1 010 010 0000 selects OLSs 0 and 2 and two SEI messages.
-    // The first child's four-byte payload spans five physical bytes.
-    let ebsp = [133, 11, 0x95, 0x20, 0, 4, 0, 0, 3, 1, 2, 1, 1, 0xe0, 0x80];
+    // The first child's six-byte payload spans seven physical bytes.
+    let ebsp = [BP_PT, &[0x80]].concat();
     let (sei, tree) = valid(Prefix, &ebsp);
     let sn = nesting(&sei, 0);
     assert_eq!(sn.ols_indices(), Some(&[0, 2][..]));
@@ -42,11 +50,11 @@ fn nested_ols_deltas_and_child_offsets_share_the_original_ebsp() {
     assert!(sn.validate_ols_count(2).is_err());
     assert!(!sei.has_ols_timing() && sn.nested.has_ols_timing());
     assert!(!sei.has_vcl_associated() && !sn.nested.has_vcl_associated());
-    assert_eq!(sei.messages[0].interpreted_bits, 88);
+    assert_eq!(sei.messages[0].interpreted_bits, 104);
     assert_eq!(sn.nested.messages[0].rbsp_offset, 6);
-    assert_eq!(sn.nested.messages[1].rbsp_offset, 12);
+    assert_eq!(sn.nested.messages[1].rbsp_offset, 14);
     assert_eq!(sn.nested.messages[1].data, SeiData::Opaque);
-    assert_eq!(tree.ebsp_escapes, [8]);
+    assert_eq!(tree.ebsp_escapes, [10]);
     let delta = node(&tree, "scalable_nesting.ols[1].sn_ols_idx_delta_minus1");
     assert_eq!(delta.value, SyntaxValue::UInt(1));
     assert_eq!(
@@ -69,13 +77,16 @@ fn nested_ols_deltas_and_child_offsets_share_the_original_ebsp() {
             .start,
         BitPos::new(3, 7)
     );
-    let body = node(&tree, "scalable_nesting.message[0].payload.payload_bytes");
-    assert_eq!(body.span.byte_range(), 6..11);
-    assert_eq!(body.span.effective_bits, 32);
+    let body = node(
+        &tree,
+        "scalable_nesting.message[0].payload.buffering_period.bp_cpb_removal_delay_delta_minus1",
+    );
+    assert_eq!(body.span.byte_range(), 8..12);
+    assert_eq!(body.span.effective_bits, 16);
     assert_eq!(
-        tree.node_at_bit(BitPos::new(8, 0)),
+        tree.node_at_bit(BitPos::new(10, 0)),
         BitHit::EmulationPreventionByte {
-            byte: 8,
+            byte: 10,
             enclosing_node: Some(body.id)
         }
     );
@@ -87,7 +98,7 @@ fn nested_ols_deltas_and_child_offsets_share_the_original_ebsp() {
     );
     assert_eq!(
         node(&tree, "rbsp_stop_one_bit").span.start,
-        BitPos::new(14, 0)
+        BitPos::new(16, 0)
     );
 
     // Step 8 is unconditional. Step 9c requires removal of an input VCL layer.
@@ -106,7 +117,7 @@ fn nested_ols_deltas_and_child_offsets_share_the_original_ebsp() {
         .unwrap()
         .unwrap();
     assert!(matches!(promoted, Cow::Owned(_)));
-    assert_eq!(promoted.as_ref(), [0, 4, 0, 0, 3, 1, 2, 1, 1, 0xe0, 0x80]);
+    assert_eq!(promoted.as_ref(), &ebsp[4..]);
     let (unwrapped, _) = valid(Prefix, &promoted);
     assert!(unwrapped.has_ols_timing());
     assert_eq!(unwrapped.messages.len(), 2);
@@ -373,15 +384,17 @@ fn nesting_rejects_recursion_forbidden_types_wrong_targets_and_timing_order() {
     invalid_wrapper(Suffix, &[0xf9, 0x1e, 132, 0], first);
     invalid_wrapper(Prefix, &[0xf9, 0x1e, 203, 0], first);
     for (a, b) in [(0, 42), (42, 1), (0, 203), (1, 0), (130, 0), (130, 1)] {
+        let first = [a, 1, 0x59];
+        let first = if a == 0 { BP } else { &first };
         invalid_wrapper(
             Prefix,
-            &[0xb4, a, 1, 0x59, b, 0],
+            &[&[0xb4], first, &[b, 0]].concat(),
             "scalable_nesting.message[1].payload_type",
         );
     }
     // An SLI must precede BP. BP must precede PT and DUI. PT precedes DUI.
     let raw = [
-        133, 14, 0xb2, 0, 203, 1, 0x55, 0, 1, 0x55, 1, 1, 0x55, 130, 1, 0x55, 0x80,
+        133, 17, 0xb2, 0, 203, 1, 0x55, 0, 4, 0x80, 0, 0, 0xc8, 1, 1, 0x55, 130, 1, 0x55, 0x80,
     ];
     let (sei, _) = valid(Prefix, &raw);
     assert!(nesting(&sei, 0).nested.has_ols_timing());
@@ -536,8 +549,11 @@ fn nested_allocations_are_capped_and_promotion_replays_only_omitted_wrappers() {
 #[test]
 fn late_direct_timing_controls_layer_exemption_and_reduction_independently() {
     for kind in [0, 1, 130, 203] {
+        let opaque = [kind, 1, 0x59];
+        let record = if kind == 0 { BP } else { &opaque };
         let mut raw = [42, 1, 0x5a].repeat(MAX_SEI_MESSAGES);
-        raw.extend([kind, 1, 0x59, 0x80]);
+        raw.extend_from_slice(record);
+        raw.push(0x80);
         let sei = plain(Prefix, &raw).unwrap();
         assert!(sei.has_ols_timing());
         // A reserved message cannot accompany direct timing, even when
@@ -548,7 +564,10 @@ fn late_direct_timing_controls_layer_exemption_and_reduction_independently() {
                 if index as usize == MAX_SEI_MESSAGES && code == u32::from(kind)
         ));
         // Isolate composition and C.6 from the independent PU copy limit.
-        let mut raw = [kind, 1, 0x59].repeat(MAX_SEI_MESSAGES + 1);
+        let one = plain(Prefix, &[record, &[0x80]].concat()).unwrap();
+        let cost = detail_bytes(&one.messages[0].data);
+        let kept = MAX_SEI_MESSAGES.min(MAX_SEI_DETAIL_HEAP_BYTES / cost.max(1));
+        let mut raw = record.repeat(kept + 1);
         raw.push(0x80);
         let sei = plain(Prefix, &raw).unwrap();
         assert_eq!(sei.omitted_messages, 1);
@@ -601,14 +620,14 @@ fn subpicture_extraction_distinguishes_no_partial_and_complete_matches() {
 #[test]
 fn incompatible_siblings_are_diagnosed_before_promoting_any_children() {
     let ordinary = [133, 4, 0x18, 42, 1, 0x55];
-    let bp = [133, 4, 0xb8, 0, 1, 0x55];
+    let bp = NESTED_BP;
     let pt = [133, 4, 0xb8, 1, 1, 0x55];
     for (a, b) in [
-        (&ordinary[..], &bp[..]),
+        (&ordinary[..], bp),
         (&ordinary, &[1, 1, 0x55]),
         (&ordinary, &[3, 1, 0xff]),
-        (&bp, &[42, 1, 0x55]),
-        (&bp, &[0, 1, 0x55]),
+        (bp, &[42, 1, 0x55]),
+        (bp, BP),
     ] {
         for pair in [[a, b], [b, a]] {
             let raw = [pair[0], pair[1], &[0x80]].concat();
@@ -626,16 +645,16 @@ fn incompatible_siblings_are_diagnosed_before_promoting_any_children() {
             assert!(sei.extract_ols(&raw, 0, 0, &[0], true, false).is_err());
         }
     }
-    let ordered = [&bp[..], &pt, &[0x80]].concat();
+    let ordered = [bp, &pt, &[0x80]].concat();
     let (sei, _) = valid(Prefix, &ordered);
     assert_eq!(
         sei.extract_ols(&ordered, 0, 0, &[0], true, false)
             .unwrap()
             .unwrap()
             .as_ref(),
-        [0, 1, 0x55, 1, 1, 0x55, 0x80]
+        [BP, &[1, 1, 0x55, 0x80]].concat()
     );
-    let reversed = [&pt[..], &bp, &[0x80]].concat();
+    let reversed = [&pt[..], bp, &[0x80]].concat();
     let sei = plain(Prefix, &reversed).unwrap();
     assert!(matches!(
         sei.extract_ols(&reversed, 0, 0, &[0], true, false),
@@ -712,9 +731,9 @@ fn direct_composition_preserves_the_invalid_message_and_its_wire_boundary() {
 #[test]
 fn common_picture_timing_checks_the_full_nal_before_reduction() {
     let pt = &[1, 1, 0x59][..];
-    let bp = &[0, 1, 0x59][..];
+    let bp = BP;
     let dui = &[130, 1, 0x59][..];
-    let nested_bp = &[133, 4, 0xb8, 0, 1, 0x59][..];
+    let nested_bp = NESTED_BP;
     let nested_pt = &[133, 4, 0xb8, 1, 1, 0x59][..];
     for (earlier, last) in [(bp, pt), (pt, dui), (nested_bp, nested_pt)] {
         for before in [1, MAX_SEI_MESSAGES] {
@@ -742,14 +761,19 @@ fn common_picture_timing_checks_the_full_nal_before_reduction() {
 #[test]
 fn direct_timing_checks_the_partial_order_at_the_offending_message() {
     for (a, b) in [(203, 0), (0, 1), (0, 130), (1, 130)] {
-        let good = [a, 1, 0x59, b, 1, 0x58, 0x80];
+        let first = [a, 1, 0x59];
+        let second = [b, 1, 0x58];
+        let first = if a == 0 { BP } else { &first };
+        let second = if b == 0 { BP } else { &second };
+        let good = [first, second, &[0x80]].concat();
         valid(Prefix, &good).0.validate_composition(false).unwrap();
-        let bad = [b, 1, 0x58, a, 1, 0x59, 0x80];
+        let bad = [second, first, &[0x80]].concat();
+        let start = second.len() + 2;
         let report = inspect(Prefix, &bad);
         let messages = report.parsed.unwrap();
         let second = node(&report.tree, "message[1].payload");
         assert_eq!(report.tree.diagnostics[0].node_id, second.id);
-        assert_eq!(second.span.byte_range(), 5..6);
+        assert_eq!(second.span.byte_range(), start..bad.len() - 1);
         assert!(matches!(
             messages.validate_composition(false),
             Err(SeiError::Message { index: 1, kind, .. }) if kind == u32::from(a)
@@ -768,7 +792,7 @@ fn late_ols_timing_uses_original_logical_offsets_and_keeps_dui_separate() {
     let mut ebsp = [133, 4, 0xb8, 130, 1, 0x80].repeat(MAX_SEI_MESSAGES);
     let start = ebsp.len() as u32;
     // OLS 0 and 2, BP and PT, one emulation prevention byte in the BP.
-    ebsp.extend([133, 11, 0x95, 0x20, 0, 4, 0, 0, 3, 1, 2, 1, 1, 0xe0]);
+    ebsp.extend(BP_PT);
     ebsp.extend([133, 4, 0xaa, 203, 1, 0x59, 0x80]);
     let messages = plain(Prefix, &ebsp).unwrap();
     assert!(messages.omitted_messages >= 2);
@@ -789,7 +813,7 @@ fn late_ols_timing_uses_original_logical_offsets_and_keeps_dui_separate() {
         group
             .payloads()
             .map(|(h, off)| (h.kind, off - start))
-            .eq([(0, 6), (1, 12)])
+            .eq([(0, 6), (1, 14)])
     );
     let group = groups.next().unwrap();
     assert_eq!(group.ols_indices.unwrap(), [1]);
@@ -797,7 +821,7 @@ fn late_ols_timing_uses_original_logical_offsets_and_keeps_dui_separate() {
         group
             .payloads()
             .map(|(h, off)| (h.kind, off - start))
-            .eq([(203, 18)])
+            .eq([(203, 20)])
     );
     assert!(groups.next().is_none());
 }

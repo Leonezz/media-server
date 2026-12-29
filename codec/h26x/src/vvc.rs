@@ -2,6 +2,8 @@
 //! A malformed optional interpretation is recoverable only at a known
 //! payload boundary. The shared SEI reader still validates the entire EBSP.
 
+mod buffering;
+pub use buffering::{VvcBufferingPeriod, VvcDuHrd, VvcInitialCpb};
 mod dui;
 pub use dui::VvcDecodingUnitInfo;
 mod extract;
@@ -258,6 +260,7 @@ impl VvcSeiMessages {
 /// SeiData variants. Unknown and context-dependent syntax stays opaque.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcSeiPayload {
+    BufferingPeriod(Box<VvcBufferingPeriod>),
     Manifest(VvcSeiManifest),
     PrefixIndication(VvcSeiPrefixIndication),
     /// A run of 0xff octets of the length specified in the message header.
@@ -304,6 +307,7 @@ fn buffer_bytes<T>(values: &Vec<T>) -> usize {
 
 fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
     match data {
+        SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => bp.heap_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
@@ -427,7 +431,7 @@ impl VvcSei {
             return VvcPayloadSyntax::Prefix(prefix);
         }
         VvcPayloadSyntax::Other(match (self, kind) {
-            (Prefix, 0) => "buffering_period",
+            (Prefix, nesting::BUFFERING_PERIOD) => return VvcPayloadSyntax::BufferingPeriod,
             (Prefix, 1) => "pic_timing",
             (_, 3) => return VvcPayloadSyntax::Filler,
             (_, 4) => return VvcPayloadSyntax::Registered,
@@ -486,6 +490,7 @@ enum VvcPayloadSyntax {
     Unregistered,
     MasteringDisplay,
     ContentLight,
+    BufferingPeriod,
     DecodingUnitInfo,
     DecodedPictureHash,
     ScalableNesting(VvcSei),
@@ -504,6 +509,7 @@ impl VvcPayloadSyntax {
             Self::Unregistered => "user_data_unregistered",
             Self::MasteringDisplay => "mastering_display_colour_volume",
             Self::ContentLight => "content_light_level_info",
+            Self::BufferingPeriod => VvcBufferingPeriod::SCHEMA.name(),
             Self::DecodingUnitInfo => VvcDecodingUnitInfo::SCHEMA.name(),
             Self::DecodedPictureHash => VvcDecodedPictureHash::SCHEMA.name(),
             Self::ScalableNesting(_) => VvcScalableNesting::SCHEMA.name(),
@@ -567,6 +573,13 @@ impl VvcPayloadSyntax {
             ),
             Self::MasteringDisplay => (SeiData::MasteringDisplay(mastering_display(c)?), Extension),
             Self::ContentLight => (SeiData::ContentLight(content_light(c)?), Extension),
+            Self::BufferingPeriod => {
+                let bp = c.scope(VvcBufferingPeriod::SCHEMA.root, VvcBufferingPeriod::decode)?;
+                (
+                    SeiData::Codec(VvcSeiPayload::BufferingPeriod(Box::new(bp))),
+                    Extension,
+                )
+            }
             Self::DecodingUnitInfo => {
                 let info = c.scope(
                     VvcDecodingUnitInfo::SCHEMA.root,
