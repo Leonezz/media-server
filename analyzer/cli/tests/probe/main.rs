@@ -9,6 +9,16 @@ const VP9: &str = "../decode/tests/vp9-refs.ivf";
 const HEVC: &str = "../decode/tests/translation.h265";
 const RAW: &str = "../decode/tests/changing.h264";
 
+fn reordered_vvc_ols() -> Vec<u8> {
+    let mut bytes = std::fs::read("../../codec/vvc/tests/vtm-ols.vvc").unwrap();
+    // Increase both reorder limits to delay the first display.
+    for offset in [48, 407] {
+        assert_eq!(bytes[offset], 0x5f);
+        bytes[offset] = 0xd7;
+    }
+    bytes
+}
+
 fn probe(args: &[&str], status: i32) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_yams-probe"))
         .args(args)

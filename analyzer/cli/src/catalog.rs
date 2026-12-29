@@ -394,18 +394,65 @@ fn installed_codecs(filter: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
+/// A producer's own scan and the last display it releases may use
+/// different decoder histories, even on opposite sides of a restart.
+fn preview_status(
+    s: &AnalysisSession,
+    target: crate::video::Target,
+    decode: Availability,
+) -> Availability {
+    if target.display.is_none() {
+        return if s.presentation().has_display(target.record) == Some(false) {
+            Availability::NotApplicable
+        } else {
+            decode
+        };
+    }
+    if target.picture.is_none() {
+        return Availability::MissingPrerequisite;
+    }
+    #[cfg(feature = "deep-analysis")]
+    if analyzer_decode::playback()
+        .video()
+        .supports_thumbnail(s, target.record)
+    {
+        Availability::Available
+    } else {
+        Availability::UnsupportedConfiguration
+    }
+    #[cfg(not(feature = "deep-analysis"))]
+    Availability::NotBuilt
+}
+
 fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
+    let decode = decode_status(s, f);
     let deep = record_status(s, f, Operation::DeepSyntax);
     let mut record = json!({
         "record": f.id, "kind": f.kind.filter_name(), "track": f.track_id,
         "codec": codec_name(&f.codec), "corrupted": f.is_corrupted,
         "error_propagated": f.is_error_propagated,
-        "decode": decode_status(s, f), "deep_syntax": deep,
+        "decode": decode, "deep_syntax": deep,
         "units": f.sub_units.len(), "packets": f.packet_ids.len(),
         "pictures": s.presentation().actions_for_record(f.id).filter(|a|
             matches!(a.kind, analyzer_core::presentation::ActionKind::Reconstruct(_))).count(),
         "displays": s.presentation().displays_for_record(f.id).count()
     });
+    if (f.codec == codecs::VVC || f.codec == codecs::AV2)
+        && let Ok(target) = crate::video::Target::resolve(
+            s,
+            Some(f.id.0),
+            None,
+            None,
+            None,
+            None,
+            selection::Clock::default(),
+        )
+    {
+        let mut preview = target.selection(s);
+        preview["pts_us"] = json!(target.pts_us(s));
+        preview["status"] = json!(preview_status(s, target, decode));
+        record["preview"] = preview;
+    }
     #[cfg(feature = "deep-analysis")]
     {
         let playback = analyzer_decode::playback();

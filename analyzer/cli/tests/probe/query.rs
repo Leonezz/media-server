@@ -88,6 +88,47 @@ fn info_exposes_opaque_ogg_packets_and_their_logical_stream() {
 }
 
 #[test]
+fn picture_queries_need_an_index_on_a_track_in_the_record_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interleaved.ts");
+    std::fs::write(
+        &path,
+        analyzer_inputs::demo::build_reordered_vvc_ts(0, true),
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    let records = report(&["query", "records", path]);
+    let rows = records["data"]["rows"].as_array().unwrap();
+    let pair = rows
+        .windows(2)
+        .find(|w| w[0]["type"] == "audio" && w[1]["codec"] == "vvc")
+        .unwrap();
+    let audio = pair[0]["record"].as_u64().unwrap();
+    let end = audio + 1;
+    for entity in ["pictures", "displays"] {
+        for (flag, range) in [
+            ("--record", audio.to_string()),
+            ("--records", format!("{audio}..{end}")),
+        ] {
+            probe(
+                &["query", entity, path, flag, &range, "--require-complete"],
+                4,
+            );
+        }
+        // Including the neighbouring video record enables the index even
+        // if reordering leaves this particular record without a display.
+        report(&[
+            "query",
+            entity,
+            path,
+            "--records",
+            &format!("{audio}..{}", end + 1),
+            "--require-complete",
+        ]);
+    }
+}
+
+#[test]
 fn opaque_vvc_tracks_expose_records_without_claiming_picture_or_display_indexes() {
     use analyzer_inputs::demo::{Av2SampleEntryKind, build_av2_mp4};
 

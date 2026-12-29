@@ -198,6 +198,107 @@ fn vvc_operating_point_rejects_bad_syntax_unavailable_layers_and_unrelated_input
 }
 
 #[test]
+fn vvc_capabilities_distinguish_the_producer_from_the_default_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("switch.vvc");
+    let path = file.to_str().unwrap();
+    let read = |name: &str| std::fs::read(format!("../../codec/vvc/tests/vtm-{name}.vvc")).unwrap();
+    let cases = [
+        // A valid producer releases five displays. The last belongs to an unreplayable group.
+        (
+            [read("spatial"), read("grouped")].concat(),
+            "40",
+            4,
+            3,
+            17,
+            true,
+        ),
+        // The hidden producer releases a valid picture from the previous sequence.
+        (
+            [reordered_vvc_ols(), read("ilrp")].concat(),
+            "31",
+            2,
+            2,
+            21,
+            false,
+        ),
+    ];
+    for (bytes, id, display, picture, origin, own) in cases {
+        std::fs::write(&file, bytes).unwrap();
+        let caps = report(&["capabilities", path, "--record", id]);
+        let record = &caps["data"]["record"];
+        let preview = &record["preview"];
+        assert_eq!(preview["display"], display);
+        assert_eq!(preview["picture"], picture);
+        assert_eq!(preview["origin_record"], origin);
+        assert_eq!(preview["record"], record["record"]);
+        assert!(preview["pts_us"].is_null());
+        let status = |supported| {
+            if !cfg!(feature = "deep-analysis") {
+                "not_built"
+            } else if supported {
+                "available"
+            } else {
+                "unsupported_configuration"
+            }
+        };
+        assert_eq!(record["decode"], status(own));
+        assert_eq!(preview["status"], status(!own));
+        #[cfg(feature = "deep-analysis")]
+        if own {
+            probe(&["video", "frame", path, "--record", id], 4);
+            let doc = report(&[
+                "doctor",
+                path,
+                "--record",
+                id,
+                "--decode",
+                "--require-complete",
+            ]);
+            assert_eq!(doc["coverage"]["decode"]["checked"], 1);
+        } else {
+            let r = report(&["video", "frame", path, "--record", id, "--require-complete"]);
+            assert_eq!(r["selection"]["origin_record"], origin);
+            assert_eq!(r["data"]["frame"]["picture_hash"]["status"], "verified");
+        }
+    }
+}
+
+#[test]
+fn vvc_default_preview_reports_the_last_display_clock_instead_of_the_release_pts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reordered.ts");
+    std::fs::write(
+        &path,
+        analyzer_inputs::demo::build_reordered_vvc_ts(0, false),
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    let r = report(&["capabilities", path, "--record", "12"]);
+    let record = &r["data"]["record"];
+    assert_eq!(record["displays"], 6);
+    let preview = &record["preview"];
+    assert_eq!(preview["display"], 11);
+    assert_eq!(preview["picture"], 8);
+    assert_eq!(preview["origin_record"], 9);
+    assert_eq!(preview["pts_us"], 635_066);
+    #[cfg(feature = "deep-analysis")]
+    {
+        let frame = report(&[
+            "video",
+            "frame",
+            path,
+            "--record",
+            "12",
+            "--require-complete",
+        ]);
+        for key in ["record", "track", "picture", "display", "origin_record"] {
+            assert_eq!(preview[key], frame["selection"][key]);
+        }
+    }
+}
+
+#[test]
 fn vvc_and_av2_expose_source_fields_picture_boundaries_and_linked_preview_status() {
     for (file, codec, count, units, samples, displays, record, field, value, bits, document) in [
         (
@@ -384,6 +485,19 @@ fn av2_redisplay_does_not_steal_the_implicit_output_link_of_the_same_picture() {
         std::fs::write(&path, analyzer_inputs::demo::build_av2_repeat_ivf(hint)).unwrap();
         let pictures = report(&["query", "pictures", file]);
         assert_eq!(pictures["data"]["rows"][1]["display"], implicit);
+        let caps = report(&["capabilities", file, "--record", "2"]);
+        let preview = &caps["data"]["record"]["preview"];
+        assert_eq!(preview["display"], 2);
+        assert_eq!(preview["origin_record"], 1);
+        assert!(preview["pts_us"].is_null());
+        assert_eq!(
+            preview["status"],
+            if cfg!(feature = "deep-analysis") {
+                "available"
+            } else {
+                "not_built"
+            }
+        );
         let events = report(&["query", "displays", file, "--record", "2"]);
         let rows = events["data"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 2);

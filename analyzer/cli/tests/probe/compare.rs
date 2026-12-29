@@ -261,12 +261,8 @@ fn vvc_frame_comparison_preserves_both_hash_results_even_for_identical_pixels() 
 #[cfg(feature = "deep-analysis")]
 #[test]
 fn vvc_delayed_hash_failure_identifies_the_producer_and_the_release() {
-    let mut bytes = std::fs::read("../../codec/vvc/tests/vtm-ols.vvc").unwrap();
-    // Increase both reorder limits and corrupt only the first picture's DPH.
-    for offset in [48, 407] {
-        assert_eq!(bytes[offset], 0x5f);
-        bytes[offset] = 0xd7;
-    }
+    let mut bytes = reordered_vvc_ols();
+    // Corrupt only the first picture's DPH.
     bytes[342] ^= 1;
     let dir = tempfile::tempdir().unwrap();
     let bad = dir.path().join("delayed.vvc");

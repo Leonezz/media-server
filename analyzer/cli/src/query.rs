@@ -193,6 +193,13 @@ impl Plan<'_> {
                 });
                 if !s.tracks.iter().any(|t| {
                     track.is_none_or(|id| t.id.0 == id)
+                        && q.selection.records.as_ref().is_none_or(|range| {
+                            // A display may be timed by a different producer. Restrict
+                            // index discovery by physical range, leaving time to rows.
+                            let ids = s.track_frames(t.id);
+                            ids.get(ids.partition_point(|id| id.0 < range.start))
+                                .is_some_and(|id| id.0 < range.end)
+                        })
                         && crate::catalog::presentation_available(s, t)
                 }) {
                     return Err(ProbeError::Unavailable(

@@ -273,7 +273,6 @@ impl Target {
         })
     }
 
-    #[cfg(feature = "deep-analysis")]
     pub(crate) fn pts_us(self, s: &AnalysisSession) -> Option<i64> {
         let event = match (self.display, self.picture) {
             (Some(event), _) => event,

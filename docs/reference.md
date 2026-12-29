@@ -422,7 +422,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 #### 从命令行查询索引
 
-先用 `capabilities` 查看当前构建的文件读取器、本地清单、直播协议和编码分析器。加文件名可以检查具体轨道的索引、预览限制和选中记录。`info` 的统计范围是整份输入，`--track` 只筛选轨道列表。轨道和记录编号从 0 开始，`--record`（也接受 `--frame`）使用全局记录号，`--sub-unit` 是记录内序号。`source_track_id` 仅表示容器里的编号。
+先用 `capabilities` 查看当前构建的文件读取器、本地清单、直播协议和编码分析器。加文件名可以检查具体轨道的索引、预览限制和选中记录。对 VVC 和 AV2，`capabilities --record` 的 `decode` 表示能否启动该记录的解码检查，`preview` 给出 `video frame --record` 默认选择的画面、来源和显示时间。记录可能释放其他记录的画面，二者的可用性可能不同。`preview.status` 只做预检，实际像素与哈希以解码结果为准。`info` 的统计范围是整份输入，`--track` 只筛选轨道列表。轨道和记录编号从 0 开始，`--record`（也接受 `--frame`）使用全局记录号，`--sub-unit` 是记录内序号。`source_track_id` 仅表示容器里的编号。
 
 ```bash
 ./yams-probe capabilities --format json
