@@ -4,6 +4,7 @@ pub mod decode;
 pub mod errors;
 pub mod mpeg4_configuration;
 pub mod raw_data_block;
+pub mod usac_frame;
 
 #[cfg(test)]
 mod tests {
