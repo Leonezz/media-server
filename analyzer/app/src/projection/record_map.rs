@@ -424,7 +424,7 @@ impl SessionState {
 
     fn coded_parts(&self, f: &MediaFrame, mut parts: Vec<RecordPart>) -> Vec<RecordPart> {
         let format = self.session.format;
-        let annex = format.uses_start_codes();
+        let annex = format.uses_start_codes() && f.kind != FrameKind::Audio;
         let prefixed = format.layout() == analyzer_core::RecordLayout::Elementary
             && f.kind == FrameKind::Audio
             && f.payload_range.start > f.byte_range.start;
@@ -487,12 +487,12 @@ impl SessionState {
         } else {
             RecordPartKind::Payload
         };
-        // Prefixes can straddle PES packets too. Only fill gaps within the
-        // sample, never the intervening packet headers or another stream.
-        let spans = self
-            .session
-            .queries()
-            .sample_fragments(f.id)
+        // A shared packet can contain other samples even when this one is
+        // contiguous. Bound prefix gaps to its physical extents first.
+        let queries = self.session.queries();
+        let spans = queries
+            .frame_fragments(f.id)
+            .or_else(|| queries.sample_fragments(f.id))
             .unwrap_or_else(|| std::slice::from_ref(data));
         let gap_parts = |kind, gap: Range<usize>| {
             let first = spans.partition_point(|span| span.end <= gap.start);
@@ -703,6 +703,58 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn ps_codec_parts(bytes: Vec<u8>, frame: FrameId) -> Vec<(RecordPartKind, Range<usize>)> {
+        let source = analyzer_inputs::Inputs::from_source(
+            ByteSource::from_bytes("one-pes.ps", bytes.into()),
+            analyzer_inputs::formats::MPEG_PS,
+        )
+        .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("single".into(), None, source)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::Frame(frame),
+        });
+        let map = engine.active_tab().record_map().unwrap();
+        map.lanes
+            .iter()
+            .find(|lane| lane.layer == SyntaxLayer::Codec)
+            .unwrap()
+            .parts
+            .iter()
+            .map(|part| (part.kind, part.range.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn single_pes_video_prefix_excludes_the_pes_header() {
+        // PSM, then E0 with one H.264 IDR and its three-byte prefix.
+        let bytes = vec![
+            0, 0, 1, 0xbc, 0, 18, 0xe0, 0xff, 0, 0, 0, 8, 0x1b, 0xe0, 0, 0, 0x1b, 0xe1, 0, 0, 0xfb,
+            0x69, 0x9a, 0xc9, 0, 0, 1, 0xe0, 0, 14, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1, 0, 0, 1, 0x65,
+            0x88, 0x84,
+        ];
+        assert_eq!(
+            ps_codec_parts(bytes, FrameId(0)),
+            [
+                (RecordPartKind::StartCode, 38..41),
+                (RecordPartKind::Nalu, 41..44),
+            ]
+        );
+    }
+
+    #[test]
+    fn single_pes_audio_excludes_the_adts_header_and_neighboring_sample() {
+        // Derived ASC, then two identical two-byte samples in a shared PES.
+        let mut bytes = vec![0, 0, 1, 0xc0, 0, 26, 0x80, 0x80, 5, 0x21, 0, 1, 0, 1];
+        bytes.extend([0xff, 0xf1, 0x4c, 0x80, 1, 0x3f, 0xfc, 0xaa, 0xbb].repeat(2));
+        for (frame, expected) in [(FrameId(1), 21..23), (FrameId(2), 30..32)] {
+            assert_eq!(
+                ps_codec_parts(bytes.clone(), frame),
+                [(RecordPartKind::Payload, expected)]
+            );
         }
     }
 
