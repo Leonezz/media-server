@@ -356,3 +356,49 @@ fn a_partial_predictive_stuffing_word_is_distinct_from_a_long_mcbpc() {
     assert_eq!(n.status, NodeStatus::Invalid);
     assert_eq!(n.span, t.diagnostics[0].span);
 }
+
+#[test]
+fn truncated_marker_and_trailing_zero_take_precedence_over_partial_stuffing() {
+    for skips in 1..=8 {
+        let mut bits = prefix(1, false);
+        bits.push((skips, (1 << skips) - 1));
+        let padding = 8 - (21 + skips) % 8;
+        bits.push((padding, (1 << (padding - 1)) - 1));
+        let byte = (32 + 21 + skips + padding) as usize / 8;
+        let address_bits = u32::BITS - skips.leading_zeros();
+        bits.extend([
+            (17, 1),
+            (address_bits, skips.into()),
+            (5, 7),
+            (1, 0),
+            (1, 1),
+        ]);
+        let raw = syntax(0xb6, &bits);
+        let ctx = layout(8, 16 * (skips as u16 + 1), false, true);
+        picture(&raw, ctx);
+        for extra in [1, 2] {
+            let t = failure(&raw[..byte + extra], ctx);
+            let marker = t
+                .find_by_path(&format!("{HEADER}.resync_marker"))
+                .unwrap_or_else(|| panic!("{skips}: {t}"));
+            assert_eq!(marker.status, NodeStatus::Truncated);
+            assert_eq!(marker.span.start, BitPos::from_byte(byte));
+            assert_eq!(marker.span.end, BitPos::from_byte(byte + extra));
+            assert_eq!(marker.span, t.diagnostics[0].span);
+        }
+    }
+    let ctx = layout(8, 32, false, false);
+    let mut bits = prefix(1, false);
+    bits.push((2, 3));
+    let mut raw = syntax(0xb6, &bits);
+    picture(&raw, ctx);
+    raw.push(0);
+    assert!(matches!(
+        Picture::decode_with_exact(raw.as_slice(), ctx),
+        Err(codec_mpeg_video::VideoError::Invalid {
+            field: "stuffing_bytes",
+            value: 1
+        })
+    ));
+    failure(&raw, ctx);
+}

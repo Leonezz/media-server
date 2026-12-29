@@ -233,27 +233,40 @@ struct Progress {
 
 impl Progress {
     fn skip_stuffing(&mut self, b: &mut impl MsbLookahead, ctx: PacketContext) -> VideoResult<()> {
-        let (bits, min_prefix) = ctx.stuffing();
-        while b.has_bits(min_prefix as usize) {
-            let width = b.available_bits_up_to(bits as usize) as u32;
-            let prefix = u64::from(width == bits);
-            if b.peek_bits(width)? != prefix {
-                break;
-            }
+        let (bits, _) = ctx.stuffing();
+        while b.has_bits(bits as usize) && b.peek_bits(bits)? == 1 {
             if self.stuffing == MAX_STUFFING {
                 return Err(VideoError::Limit {
                     resource: "macroblock stuffing codes",
                     limit: MAX_STUFFING,
                 });
             }
-            start::literal(
-                b,
-                VideoPacket::F.macroblock_stuffing,
-                bits,
-                1,
-                "macroblock_stuffing",
-            )?;
+            Self::stuffing_word(b, bits)?;
             self.stuffing += 1;
+        }
+        Ok(())
+    }
+
+    fn stuffing_word(b: &mut impl BitCursor, bits: u32) -> VideoResult<()> {
+        start::literal(
+            b,
+            VideoPacket::F.macroblock_stuffing,
+            bits,
+            1,
+            "macroblock_stuffing",
+        )
+    }
+
+    // A single alignment zero and a zero byte also look like the first
+    // nine bits of P stuffing. Only classify a partial word once we know
+    // another macroblock must follow in this same packet.
+    fn check_prefix(b: &mut impl MsbLookahead, ctx: PacketContext) -> VideoResult<()> {
+        let (bits, min_prefix) = ctx.stuffing();
+        if !b.has_bits(bits as usize) {
+            let width = b.available_bits_up_to(bits as usize) as u32;
+            if width >= min_prefix && b.peek_bits(width)? == 0 {
+                Self::stuffing_word(b, bits)?;
+            }
         }
         Ok(())
     }
@@ -279,6 +292,7 @@ impl Progress {
         let packet_start = self.next;
         self.skip_stuffing(b, ctx)?;
         loop {
+            Self::check_prefix(b, ctx)?;
             let index = self.next;
             let mb = b
                 .scope_indexed(f.macroblock, index, |b| {
