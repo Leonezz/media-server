@@ -1,5 +1,5 @@
 //! MPEG Surround frequency pairing and one-dimensional differences.
-use super::{Quantizer, SpatialInput};
+use super::{Kind, Quantizer, SpatialInput};
 use crate::codebook::ordered::{Book, lookup};
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, SyntaxValue, WireSchema};
 
@@ -41,7 +41,7 @@ impl Scheme {
 /// A frequency vector starts with an absolute symbol. A time vector consists
 /// entirely of differences from the preceding parameter set.
 #[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
-#[wire(id="ld_mps_vector",spec=media_standards::ISO_23003_1_2007, syntax="5.2",semantics="6.1")]
+#[wire(id="ld_mps_vector",spec=media_standards::ISO_23003_1_2007, syntax="5.2",reference(spec=media_standards::ISO_23003_3_2020,clause="Table 65",role=syntax),reference(spec=media_standards::ISO_23003_3_2020,clause="Table 66",role=syntax),semantics="6.1")]
 #[wire_scope(escape_group, doc = "Group of radix-packed escape symbols.")]
 #[wire_computed(
     escape_delta,
@@ -73,12 +73,12 @@ pub struct Vector {
 
 /// Sign and magnitude of a one-dimensional delta.
 #[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
-#[wire(id="ld_mps_single",spec=media_standards::ISO_23003_1_2007, syntax="Annex A.1",semantics="6.1")]
+#[wire(id="ld_mps_single",spec=media_standards::ISO_23003_1_2007, syntax="Annex A.1",reference(spec=media_standards::ISO_23003_3_2020,clause="Annex A.3",role=syntax),semantics="6.1")]
 #[wire_computed(delta, doc = "Signed differential value.")]
 pub struct Single {
     /// Unsigned magnitude from the selected Huffman table.
     pub huff_1d: u8,
-    /// Sign bit, absent for zero magnitude.
+    /// Sign bit, absent for zero magnitude and IPD.
     pub sign: Option<bool>,
 }
 
@@ -98,7 +98,7 @@ pub enum PairSymbol {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
-#[wire(id="ld_mps_pair",spec=media_standards::ISO_23003_1_2007, syntax="Annex A.1",semantics="6.1")]
+#[wire(id="ld_mps_pair",spec=media_standards::ISO_23003_1_2007, syntax="Annex A.1",reference(spec=media_standards::ISO_23003_3_2020,clause="Table 68",role=syntax),reference(spec=media_standards::ISO_23003_3_2020,clause="Annex A.3",role=syntax),semantics="6.1")]
 #[wire_computed(delta_0, doc = "First signed difference after symmetry restoration.")]
 #[wire_computed(delta_1, doc = "Second signed difference after symmetry restoration.")]
 #[wire_computed(
@@ -108,7 +108,7 @@ pub enum PairSymbol {
 pub struct Pair {
     /// Signed pair before the optional symmetry operations, or escape.
     pub huff_2d: PairSymbol,
-    /// Negate both differences when their sum is non-zero.
+    /// Negate CLD/ICC differences when their sum is non-zero. Absent for IPD.
     pub negate: Option<bool>,
     /// Exchange the two restored differences when they differ.
     pub swap: Option<bool>,
@@ -166,7 +166,7 @@ impl Vector {
         let huff_part0 = if diff_type == Direction::Frequency {
             let at = r.mark();
             let initial = symbol(b, r, f.huff_part0, codes.absolute)?;
-            if initial >= quantizer.levels() {
+            if initial >= quantizer.huffman_levels() {
                 return Err(r.invalid(
                     b,
                     f.huff_part0,
@@ -189,7 +189,9 @@ impl Vector {
             let book = codes.pairs[diff_type as usize][index as usize];
             let mut escapes = 0;
             for i in 0..remaining / 2 {
-                let pair = b.scope_indexed(f.pairs, i as u32, |b| Pair::read(b, r, book))?;
+                let pair = b.scope_indexed(f.pairs, i as u32, |b| {
+                    Pair::read(b, r, book, quantizer.kind)
+                })?;
                 escapes += usize::from(pair.huff_2d == PairSymbol::Escape);
                 pairs.push(pair);
             }
@@ -203,7 +205,9 @@ impl Vector {
             singles.push(b.scope_indexed(f.singles, i as u32, |b| {
                 let f = &Single::F;
                 let huff_1d = symbol(b, r, f.huff_1d, codes.single[diff_type as usize])?;
-                let sign = (huff_1d != 0).then(|| r.flag(b, f.sign)).transpose()?;
+                let sign = (huff_1d != 0 && quantizer.kind != Kind::Ipd)
+                    .then(|| r.flag(b, f.sign))
+                    .transpose()?;
                 let delta = Single { huff_1d, sign };
                 b.computed(f.delta, || (SyntaxValue::Int(delta.delta().into()), None));
                 Ok::<_, R::Error>(delta)
@@ -224,12 +228,15 @@ impl Pair {
         b: &mut B,
         r: &mut R,
         book: Book<PairSymbol>,
+        kind: Kind,
     ) -> Result<Self, R::Error> {
         let f = &Self::F;
         let huff_2d = symbol(b, r, f.huff_2d, book)?;
         let (negate, swap) = match huff_2d {
             PairSymbol::Values(x, y) => (
-                (x + y != 0).then(|| r.flag(b, f.negate)).transpose()?,
+                (x + y != 0 && kind != Kind::Ipd)
+                    .then(|| r.flag(b, f.negate))
+                    .transpose()?,
                 (x != y).then(|| r.flag(b, f.swap)).transpose()?,
             ),
             PairSymbol::Escape => (None, None),
@@ -265,7 +272,7 @@ fn read_escapes<B: BitCursor, R: SpatialInput<B>>(
         11 => 2,
         15 => 1,
         19 => 4,
-        _ => unreachable!("MPEG Surround CLD/ICC alphabet"),
+        _ => unreachable!("MPEG Surround escape alphabet"),
     };
     let mut output = vec![[0; 2]; pairs];
     for (i, digits) in output.as_flattened_mut().chunks_mut(group).enumerate() {

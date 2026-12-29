@@ -50,8 +50,8 @@ pub use lpd::{
     LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,
 };
 pub use mps::{
-    Mps212Data, MpsCoding, MpsGroup, MpsHuffman, MpsParameterData, MpsTemporal, TsdData, TsdPhase,
-    TsdTransient,
+    Mps212Data, MpsCoding, MpsGroup, MpsHuffman, MpsParameterData, MpsPhase, MpsTemporal, TsdData,
+    TsdPhase, TsdTransient,
 };
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use sbr::{

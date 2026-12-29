@@ -6,6 +6,7 @@ use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireSchema};
 pub(crate) enum Kind {
     Cld,
     Icc,
+    Ipd,
 }
 
 /// The quantizer selects both the entropy alphabet and the absolute index range.
@@ -20,21 +21,35 @@ impl Quantizer {
         match self.kind {
             Kind::Cld => &books::CLD,
             Kind::Icc => &books::ICC,
+            Kind::Ipd => &books::IPD,
         }
     }
     pub(super) fn lav(self, index: u8) -> u8 {
-        let base = match self.kind {
-            Kind::Cld => 3,
-            Kind::Icc => 1,
-        };
-        base + 2 * index
+        // ISO/IEC 23003-3:2020 Table 113. IPD puts LAV 7 first.
+        match self.kind {
+            Kind::Cld => 3 + 2 * index,
+            Kind::Icc => 1 + 2 * index,
+            Kind::Ipd => [7, 1, 3, 5][usize::from(index)],
+        }
     }
+    pub(crate) fn has_lsb(self) -> bool {
+        self.kind == Kind::Ipd && !self.coarse
+    }
+
+    /// Table 69 separates the low bit only on the Huffman path.
+    pub(super) fn huffman_levels(self) -> u8 {
+        self.levels() >> u8::from(self.has_lsb())
+    }
+
+    /// Table 112. Direct indices include the low bit of a fine IPD value.
     pub(crate) fn levels(self) -> u8 {
         match (self.kind, self.coarse) {
             (Kind::Cld, false) => 31,
             (Kind::Cld, true) => 15,
             (Kind::Icc, false) => 8,
             (Kind::Icc, true) => 4,
+            (Kind::Ipd, false) => 16,
+            (Kind::Ipd, true) => 8,
         }
     }
 }
@@ -98,7 +113,7 @@ impl Stride {
 
 /// Directly coded quantizer indices, deinterleaved into parameter sets.
 #[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
-#[wire(id="ld_mps_pcm",spec=media_standards::ISO_23003_1_2007,syntax="5.2",semantics="6.1")]
+#[wire(id="ld_mps_pcm",spec=media_standards::ISO_23003_1_2007,syntax="5.2",reference(spec=media_standards::ISO_23003_3_2020,clause="Table 112",role=semantics),semantics="6.1")]
 #[wire_scope(band, doc = "One frequency group.")]
 #[wire_scope(set, doc = "Index in the first or second vector of the group.")]
 pub struct Pcm {

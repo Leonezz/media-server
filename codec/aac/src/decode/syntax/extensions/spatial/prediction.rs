@@ -102,7 +102,7 @@ impl Quantizer {
     fn offset(self) -> i8 {
         match self.kind {
             Kind::Cld => (self.levels() / 2) as i8,
-            Kind::Icc => 0,
+            Kind::Icc | Kind::Ipd => 0,
         }
     }
 

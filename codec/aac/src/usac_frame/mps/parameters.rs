@@ -40,12 +40,21 @@ pub enum MpsCoding {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="diff_huff_data",spec=media_standards::ISO_23003_3_2020,syntax="Table 64",semantics="6.2.13.2")]
+#[wire_scope(
+    direction,
+    doc = "Explicit differential direction for one transmitted vector."
+)]
+#[wire_scope(lsb_set, doc = "One fine phase vector.")]
+#[wire_scope(lsb_band, doc = "One phase band after frequency grouping.")]
 pub struct MpsHuffman {
     /// One-dimensional codes or pairs of differences.
     #[wire(values=Scheme)]
     pub bs_coding_scheme: Scheme,
     /// Frequency or time differences in bitstream order.
     pub vectors: Vec<Vector>,
+    /// Fine IPD only. Low bits follow all Huffman vectors in set order.
+    #[wire(reference(spec=media_standards::ISO_23003_3_2020,clause="Table 69",role=syntax))]
+    pub bs_lsb: Vec<Vec<bool>>,
 }
 
 impl MpsParameterData {
@@ -59,6 +68,12 @@ impl MpsParameterData {
         let f = &Self::F;
         let mode = b.scope_indexed(f.set_mode, 0, |b| {
             let mode = DataMode::read(b, &mut Usac, f.bs_data_mode)?;
+            if mode == New && bands == 0 {
+                return Err(b.field_error(
+                    f.bs_data_mode,
+                    AACCodecError::InvalidSyntax("new MPEG Surround data without parameter bands"),
+                ));
+            }
             if mode == Interpolate || (independent && mode == Keep) {
                 return Err(b.field_error(
                     f.bs_data_mode,
@@ -110,15 +125,26 @@ impl MpsGroup {
             let direction = if independent {
                 Direction::Frequency
             } else {
-                Direction::read(b, &mut Usac)?
+                b.scope_indexed(f.direction, 0, |b| Direction::read(b, &mut Usac))?
             };
             let bs_coding_scheme = Scheme::read(b, &mut Usac, f.bs_coding_scheme)?;
             let vector = b.scope_indexed(f.vectors, 0, |b| {
                 Vector::read(b, &mut Usac, q, n, direction, bs_coding_scheme)
             })?;
+            let mut bs_lsb = Vec::new();
+            if q.has_lsb() {
+                bs_lsb.push(b.scope_indexed(f.lsb_set, 0, |b| {
+                    let mut bits = Vec::with_capacity(n);
+                    for i in 0..n {
+                        bits.push(b.scope_indexed(f.lsb_band, i as u32, |b| b.bit(f.bs_lsb))?);
+                    }
+                    Ok::<_, AACCodecError>(bits)
+                })?);
+            }
             MpsCoding::Huffman(MpsHuffman {
                 bs_coding_scheme,
                 vectors: vec![vector],
+                bs_lsb,
             })
         };
         Ok(Self {
