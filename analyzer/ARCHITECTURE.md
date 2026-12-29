@@ -1369,8 +1369,11 @@ at the first bit after the harmonics. Low-rate CLD and ICC share the LD-MPS
 quantizers, Huffman vectors, direct indices and STP/GES syntax. Keep LD
 alignment, predictor reconstruction and rendering in the decoder. The USAC
 reader exposes coded values and resumes at the next bit without aligning.
-High-rate framing, phase coding or TSD leave the whole spatial suffix
-unresolved, including any later elements.
+With transient steering (TSD), retain the original position codeword and
+associate each phase with its selected time slot. The slot combinations
+are decoded in reverse order, while phases arrive in increasing time order.
+High-rate framing and phase coding still leave the spatial suffix unresolved,
+including any later elements.
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.

@@ -1,6 +1,8 @@
-//! ISO/IEC 23003-3:2020 Tables 56–60. The MPEG Surround payload starts at
+//! ISO/IEC 23003-3:2020 Tables 56–61. The MPEG Surround payload starts at
 //! the next bit after eSBR. It has no separate length or byte alignment.
 mod parameters;
+mod tsd;
+pub use tsd::{TsdData, TsdPhase, TsdTransient};
 
 use super::{AACCodecError, AACCodecResult, position};
 use crate::{
@@ -15,6 +17,9 @@ use wire_codec::{FieldSpec, InspectLabel, MsbBitCursor, WireSchema};
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="mps212_data",spec=media_standards::ISO_23003_3_2020,syntax="Table 56",reference(spec=media_standards::ISO_23003_3_2020, clause="Table 58", role=syntax),reference(spec=media_standards::ISO_23003_3_2020,clause="Table 60",role=syntax),semantics="6.2.13.2")]
 #[wire_transient(bs_temp_shape_enable, doc = "Presence of the two channel enables.")]
+#[wire_transient(bs_tsd_enable, doc = "Presence of transient steering data.")]
+#[wire_scope(temporal, doc = "STP or guided envelopes.")]
+#[wire_scope(tsd_data, doc = "Transient steering positions and phases.")]
 pub struct Mps212Data {
     /// The spatial payload only, in the enclosing AU's bit coordinates.
     #[wire(skip)]
@@ -25,15 +30,22 @@ pub struct Mps212Data {
     pub cld: MpsParameterData,
     /// Interchannel correlation.
     pub icc: MpsParameterData,
-    /// Enabled STP or guided envelope data.
-    pub temporal: Option<TemporalData>,
+    /// A frame can signal either temporal shaping or transient steering.
+    #[wire(skip)]
+    pub temporal: Option<MpsTemporal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MpsTemporal {
+    Shaping(TemporalData),
+    TransientSteering(TsdData),
 }
 
 /// Prepare the whole layout before consuming a single spatial bit.
 pub(super) struct Layout {
     bands: usize,
     slots: u8,
-    shape: Option<ShapeData>,
+    shape: TemporalShaping,
 }
 
 impl Layout {
@@ -41,16 +53,10 @@ impl Layout {
         if config.bs_high_rate_mode || config.bs_phase_coding {
             return None;
         }
-        let shape = match config.bs_temp_shape_config {
-            TemporalShaping::Off => None,
-            TemporalShaping::Stp => Some(ShapeData::Flags),
-            TemporalShaping::Ges => Some(ShapeData::GuidedEnvelope),
-            TemporalShaping::Tsd => return None,
-        };
         Some(Self {
             bands: config.bs_freq_res.bands().into(),
             slots: length.mps_slots()?,
-            shape,
+            shape: config.bs_temp_shape_config,
         })
     }
 
@@ -76,14 +82,30 @@ impl Layout {
         };
         let cld = data(f.cld, Kind::Cld)?;
         let icc = data(f.icc, Kind::Icc)?;
-        let temporal = if let Some(shape) = shape
-            && b.bit(f.bs_temp_shape_enable)?
-        {
-            Some(b.scope(f.temporal, |b| {
-                TemporalData::read(b, &mut Usac, shape, slots.into())
-            })?)
-        } else {
-            None
+        let temporal = match shape {
+            TemporalShaping::Off => None,
+            TemporalShaping::Tsd => b
+                .bit(f.bs_tsd_enable)?
+                .then(|| {
+                    b.scope(f.tsd_data, |b| TsdData::read(b, slots))
+                        .map(MpsTemporal::TransientSteering)
+                })
+                .transpose()?,
+            TemporalShaping::Stp | TemporalShaping::Ges => {
+                let mode = if shape == TemporalShaping::Ges {
+                    ShapeData::GuidedEnvelope
+                } else {
+                    ShapeData::Flags
+                };
+                b.bit(f.bs_temp_shape_enable)?
+                    .then(|| {
+                        b.scope(f.temporal, |b| {
+                            TemporalData::read(b, &mut Usac, mode, slots.into())
+                        })
+                        .map(MpsTemporal::Shaping)
+                    })
+                    .transpose()?
+            }
         };
         Ok(Mps212Data {
             bits: start..position(b, end),

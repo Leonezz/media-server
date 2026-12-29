@@ -1,5 +1,7 @@
 //! Independent two-channel FD core, residual mono eSBR and 28 spatial bands.
 //! The first MPS bit is bit 95, with no intervening byte alignment.
+mod tsd;
+
 use super::*;
 
 const MPS: &[u8] = &[0x1b, 0x10, 0x24, 0x59, 0x22, 0, 4];
@@ -93,7 +95,9 @@ fn temporal_enables_precede_the_guided_runs() {
             0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
         ],
     );
-    let stp = spatial(&frame).temporal.as_ref().unwrap();
+    let Some(MpsTemporal::Shaping(stp)) = &spatial(&frame).temporal else {
+        panic!()
+    };
     assert_eq!(stp.bs_temp_shape_enable_channel, [true, false]);
     assert!(stp.runs.iter().all(Vec::is_empty));
     span(&t, "channel_flag[1].bs_temp_shape_enable_channel", 101, 102);
@@ -104,7 +108,9 @@ fn temporal_enables_precede_the_guided_runs() {
             0xf7, 0x80,
         ],
     );
-    let ges = spatial(&frame).temporal.as_ref().unwrap();
+    let Some(MpsTemporal::Shaping(ges)) = &spatial(&frame).temporal else {
+        panic!()
+    };
     assert_eq!(ges.bs_temp_shape_enable_channel, [false, true]);
     assert!(ges.runs[0].is_empty());
     assert_eq!(ges.runs[1].len(), 4);
@@ -161,8 +167,8 @@ fn a_following_fill_starts_at_the_next_bit_and_unknown_modes_leave_it_in_the_tai
     );
     span(&tree, "usac_ext_element_present", 99, 100);
     span(&tree, "fill_byte", 109, 117);
-    // High rate, phase coding and transient separation use different syntax.
-    for mode in [0x02, 0x01, 0x30] {
+    // High rate and phase coding use different syntax.
+    for mode in [0x02, 0x01] {
         config[5] = mode;
         let (frame, tree) = checked(&config, bytes);
         assert_eq!(frame.end, FrameEnd::Mps);
