@@ -10,7 +10,8 @@ use analyzer_inputs::ingest::elementary::{
     FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourTransform,
     VvcColourTransformState, VvcColourVolumeStatus, VvcConstituentFrame, VvcDisplayState,
     VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata, VvcPresentation, VvcProjection,
-    VvcRegionsState, VvcSeiSource, VvcSequenceMetadata, assemblies,
+    VvcRegionsState, VvcSeiSource, VvcSequenceMetadata, VvcTextDescriptionState, VvcTextOperation,
+    VvcTextPurpose, VvcTextRelease, VvcTextUpdate, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -40,6 +41,9 @@ pub enum Entity {
     Displays,
     /// Effective VVC mask identities, region labels and objects by producer picture.
     Annotations,
+    /// VVC text declarations and effective text IDs by producer picture.
+    #[serde(rename = "text-descriptions")]
+    TextDescriptions,
     Gops,
     Timing,
     Issues,
@@ -193,7 +197,10 @@ impl Plan<'_> {
             q.selection.check(s)?;
             if matches!(
                 q.entity,
-                Entity::Pictures | Entity::Displays | Entity::Annotations
+                Entity::Pictures
+                    | Entity::Displays
+                    | Entity::Annotations
+                    | Entity::TextDescriptions
             ) {
                 let track = q.selection.track.or_else(|| {
                     q.selection
@@ -335,7 +342,7 @@ impl Plan<'_> {
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
             })),
-            Entity::Annotations => {
+            Entity::Annotations | Entity::TextDescriptions => {
                 let index = assemblies(s);
                 // Filter by the producer, even for an implicit release. Only
                 // expand the selected page into owned JSON values.
@@ -343,16 +350,25 @@ impl Plan<'_> {
                     let a = graph.action(p.producer)?;
                     if !accept(a.record) {return None;}
                     let FrameSyntax::Vvc{ metadata:Some(metadata),.. } = &index?.for_action(a)?.syntax else { return None; };
-                    Some((p,a,metadata))
-                }).flat_map(|(p,a,metadata)| metadata.annotations().map(move |item| (p,a,item)));
-                page.collect_with(rows, |(p,a,item)| {
-                    let mut row = annotation_row(s,item);
+                    Some((p,a,metadata.as_ref()))
+                });
+                let identify = |mut row: Value, p: &analyzer_core::presentation::Picture, a: &analyzer_core::presentation::DecodeAction| {
                     row["picture"] = p.id.0.into();
                     row["record"] = json!(a.record);
                     row["track"] = json!(a.track);
                     row["spatial"] = json!(p.layer.map(|l|l.spatial));
                     row
-                })
+                };
+                if q.entity == Entity::Annotations {
+                    let items = rows.flat_map(|(p,a,m)| m.annotations().map(move |item| (p,a,item)));
+                    page.collect_with(items, |(p,a,item)| identify(annotation_row(s,item), p, a))
+                } else {
+                    let groups = rows.map(|(p,a,m)| {
+                        let (count, items) = text_rows(m);
+                        (count, items.map(move |item|(p,a,m,item)))
+                    });
+                    page.collect_grouped(groups, |(p,a,m,item)| identify(text_row(s,m,item), p, a))
+                }
             }
             Entity::Pictures => page.collect(graph.pictures().iter().filter_map(|p| {
                 let a = graph.action(p.producer)?;
@@ -853,6 +869,88 @@ fn vvc_transform_rows(s: &AnalysisSession, updates: &[VvcColourTransform]) -> Va
     )
 }
 
+// H.274 §8.35. One picture can inherit thousands of text IDs. Expand only
+// the requested page, never the Cartesian product of IDs and display events.
+enum TextRow<'a> {
+    Update(&'a VvcTextUpdate),
+    Effective(VvcTextPurpose, u16),
+    Omitted(usize),
+}
+
+fn text_rows(m: &VvcPictureMetadata) -> (usize, impl Iterator<Item = TextRow<'_>>) {
+    let (view, omitted) = match m.text_descriptions() {
+        Some(VvcTextRelease::Available(view)) => (Some(view), None),
+        Some(VvcTextRelease::Omitted { count }) => (None, Some(TextRow::Omitted(*count))),
+        None => (None, None),
+    };
+    let updates = m.text_description_updates();
+    let len = updates.len() + view.map_or(usize::from(omitted.is_some()), |v| v.len());
+    let rows = updates
+        .iter()
+        .map(TextRow::Update)
+        .chain(
+            view.into_iter()
+                .flat_map(|v| v.entries())
+                .map(|e| TextRow::Effective(e.purpose, e.id)),
+        )
+        .chain(omitted);
+    (len, rows)
+}
+
+fn text_row(s: &AnalysisSession, m: &VvcPictureMetadata, item: TextRow<'_>) -> Value {
+    match item {
+        TextRow::Update(update) => {
+            let declaration = update.declaration;
+            let signal = declaration.signal;
+            let mut row = match signal.operation {
+                VvcTextOperation::Cancelled => json!({"state":"cancelled"}),
+                VvcTextOperation::Signalled {
+                    persistent,
+                    count,
+                    omitted,
+                } => text_signal(persistent, count, omitted),
+            };
+            row["kind"] = "update".into();
+            row["purpose"] = u8::from(signal.purpose).into();
+            row["text_id"] = json!(signal.id);
+            row["whole_picture"] = declaration.whole.into();
+            row["source"] = json!(update.source.map(|src| vvc_sei_source(s, src)));
+            if signal.ignored() {
+                row["ignored"] = true.into();
+            }
+            row
+        }
+        TextRow::Effective(purpose, id) => {
+            let Some(VvcTextRelease::Available(view)) = m.text_descriptions() else {
+                unreachable!("text key came from this view");
+            };
+            let entry = view.get(purpose, id).expect("key in immutable view");
+            let mut row = match entry.state {
+                VvcTextDescriptionState::Unknown => json!({"state":"unknown"}),
+                VvcTextDescriptionState::Signalled {
+                    persistent,
+                    count,
+                    omitted,
+                } => text_signal(persistent, count, omitted),
+            };
+            row["kind"] = "effective".into();
+            row["purpose"] = u8::from(purpose).into();
+            row["text_id"] = id.into();
+            row["source"] = json!(
+                assemblies(s)
+                    .and_then(|i| i.vvc_text_source(&entry))
+                    .map(|src| vvc_sei_source(s, src))
+            );
+            row
+        }
+        TextRow::Omitted(count) => json!({"kind":"history","state":"omitted","count":count}),
+    }
+}
+
+fn text_signal(persistent: bool, count: u16, omitted: bool) -> Value {
+    json!({"state":"signalled","persistent":persistent,"strings":count,"omitted":omitted})
+}
+
 fn vvc_imaging_fields(
     s: &AnalysisSession,
     row: &mut Value,
@@ -865,6 +963,8 @@ fn vvc_imaging_fields(
             metadata.local.phase_indication,
         ),
         ("vvc_modality_update", metadata.local.modality),
+        ("vvc_image_format_update", metadata.local.image_format),
+        ("vvc_ai_usage_update", metadata.local.ai_usage),
         (
             "vvc_encoder_optimization_update",
             metadata.local.encoder_optimization,
@@ -874,12 +974,36 @@ fn vvc_imaging_fields(
             row[name] = vvc_sei_source(s, source);
         }
     }
+    let updates = metadata.text_description_updates();
+    if !updates.is_empty() {
+        row["vvc_text_updates"] = updates.len().into();
+    }
     if !metadata.colour_transform_updates().is_empty() {
         row["vvc_colour_transform_updates"] =
             vvc_transform_rows(s, metadata.colour_transform_updates());
     }
     if !released {
         return;
+    }
+    if let Some(text) = metadata.text_descriptions() {
+        row["vvc_text_descriptions"] = match text {
+            VvcTextRelease::Available(view) => json!({"count":view.len(),"omitted":false}),
+            VvcTextRelease::Omitted { count } => json!({"count":count,"omitted":true}),
+        };
+    }
+    if let Some(event) = &metadata.image_format {
+        row["vvc_image_format"] = vvc_output_state(s, event, |v| {
+            json!({
+                "persistent":v.persistent, "count":v.count, "reserved":v.reserved, "omitted":v.omitted,
+            })
+        });
+    }
+    if let Some(event) = &metadata.ai_usage {
+        row["vvc_ai_usage"] = vvc_output_state(s, event, |v| {
+            json!({
+                "persistent":v.persistent, "count":v.count, "has_reserved":v.has_reserved, "omitted":v.omitted,
+            })
+        });
     }
     if !metadata.colour_transforms().is_empty() {
         row["vvc_colour_transforms"] = vvc_transform_rows(s, metadata.colour_transforms());

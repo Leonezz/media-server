@@ -1345,3 +1345,119 @@ fn vvc_omi_update_is_visible_before_eob_but_inherited_identity_requires_release(
     assert_eq!(rows[1]["origin"], source);
     assert_eq!(rows[5]["origin"]["unit_id"], 28);
 }
+
+#[test]
+fn vvc_text_descriptions_keep_physical_keys_separate_from_the_released_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("descriptions.vvc");
+    let path = file.to_str().unwrap();
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    // Prefixes from VTM 24.0. The TDI purpose is comment and its ID is 91.
+    let text = b"\xdb\x0c\x03\x01\x6d\0en\0Blue\0";
+    let image = b"\xe3\x1e\x65\x80urn:example:blue%20sky#view\0";
+    let request = [225, 7, 0x5a, 0x80, 2, 0x9a, 0x68, 0, 0x46];
+    let rbsp = [&text[..], &image[..], &request, &[0x80]].concat();
+    let prefix = wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(rbsp);
+    let write = |at: usize, tid: u8, suffix: &[u8]| {
+        let cancel = [
+            0, 0, 0, 1, 0, tid, 219, 3, 3, 1, 0x6f, 227, 1, 0xc0, 225, 1, 0xc0, 0x80,
+        ];
+        std::fs::write(
+            &file,
+            [
+                &stream[..315],
+                &[0, 0, 0, 1, 0, 0xb9],
+                &prefix,
+                &stream[315..at],
+                &cancel,
+                &stream[at..],
+                suffix,
+            ]
+            .concat(),
+        )
+        .unwrap();
+    };
+    let carrier = |rbsp_byte: u32| json!({"unit_id":3,"record":3,"rbsp_byte":rbsp_byte});
+    // The cancellation in POC 2 is decoded before POC 1 but released last.
+    write(515, 0xbd, &[]);
+    let pending = report(&["query", "pictures", path]);
+    let first = &pending["data"]["rows"][0];
+    assert_eq!(first["vvc_text_updates"], 1);
+    assert_eq!(first["vvc_image_format_update"], carrier(16));
+    assert_eq!(first["vvc_ai_usage_update"], carrier(48));
+    assert!(first.get("vvc_text_descriptions").is_none());
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    write(515, 0xbd, &eob);
+    let pictures = report(&["query", "pictures", path]);
+    let displays = report(&["query", "displays", path]);
+    let rows = &displays["data"]["rows"];
+    for (i, p) in [0, 2, 1].into_iter().enumerate() {
+        assert_eq!(rows[i]["picture"], p);
+        for key in ["vvc_text_descriptions", "vvc_image_format", "vvc_ai_usage"] {
+            assert_eq!(rows[i][key], pictures["data"]["rows"][p][key]);
+        }
+        if i < 2 {
+            assert_eq!(
+                rows[i]["vvc_text_descriptions"],
+                json!({"count":1,"omitted":false})
+            );
+            assert_eq!(rows[i]["vvc_image_format"]["source"], carrier(16));
+            assert_eq!(rows[i]["vvc_image_format"]["count"], 1);
+            assert_eq!(rows[i]["vvc_ai_usage"]["source"], carrier(48));
+            assert_eq!(rows[i]["vvc_ai_usage"]["count"], 3);
+            assert_eq!(rows[i]["vvc_ai_usage"]["has_reserved"], false);
+        } else {
+            assert_eq!(
+                rows[i]["vvc_text_descriptions"],
+                json!({"count":0,"omitted":false})
+            );
+            assert_eq!(rows[i]["vvc_image_format"]["state"], "cancelled");
+            assert_eq!(rows[i]["vvc_ai_usage"]["state"], "cancelled");
+        }
+    }
+    let page = |cursor: &str| {
+        report(&[
+            "query",
+            "text-descriptions",
+            path,
+            "--limit",
+            "2",
+            "--cursor",
+            cursor,
+        ])
+    };
+    let head = page("0");
+    assert_eq!(head["data"]["next_cursor"], 2);
+    let first = &head["data"]["rows"][0];
+    assert_eq!(first["kind"], "update");
+    assert_eq!(first["whole_picture"], true);
+    assert_eq!(first["source"], carrier(2));
+    assert_eq!(head["data"]["rows"][1]["kind"], "effective");
+    let tail = page("2");
+    assert_eq!(tail["data"]["next_cursor"], Value::Null);
+    assert_eq!(tail["data"]["rows"][0]["picture"], 1);
+    assert_eq!(tail["data"]["rows"][0]["state"], "cancelled");
+    let inherited = &tail["data"]["rows"][1];
+    assert_eq!(inherited["picture"], 2);
+    assert_eq!(inherited["purpose"], 3);
+    assert_eq!(inherited["text_id"], 91);
+    assert_eq!(inherited["strings"], 1);
+    assert_eq!(inherited["source"], carrier(2));
+    assert_eq!(
+        page("1")["data"]["rows"],
+        json!([head["data"]["rows"][1], tail["data"]["rows"][0]])
+    );
+    assert_eq!(page("3")["data"]["rows"], json!([inherited]));
+    let beyond = page(&usize::MAX.to_string());
+    assert_eq!(beyond["data"]["rows"], json!([]));
+    assert_eq!(beyond["data"]["next_cursor"], Value::Null);
+    let record = inherited["record"].to_string();
+    let by_record = report(&["query", "text-descriptions", path, "--record", &record]);
+    assert_eq!(by_record["data"]["rows"], json!([inherited]));
+    // Cancelling in POC 1 instead must remove the later effective entry.
+    write(607, 0xbe, &eob);
+    let tail = page("2");
+    assert_eq!(tail["data"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["data"]["rows"][0]["picture"], 2);
+    assert_eq!(tail["data"]["rows"][0]["state"], "cancelled");
+}

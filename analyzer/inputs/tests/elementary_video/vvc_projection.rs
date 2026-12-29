@@ -1054,3 +1054,64 @@ fn vtm_spatial_ols_preserves_sparse_temporal_layer_selection_and_full_au_ranges(
             .is_err()
     );
 }
+
+#[test]
+fn vvc_text_history_resolves_the_selected_source_after_promotion_and_repetition() {
+    use analyzer_inputs::ingest::elementary::{VvcSeiSource, VvcTextPurpose, VvcTextRelease};
+    let text = b"\xdb\x0c\x03\x01\x6d\0en\0Blue\0";
+    let image = b"\xe3\x1e\x65\x80urn:example:blue%20sky#view\0";
+    let request = [225, 7, 0x5a, 0x80, 2, 0x9a, 0x68, 0, 0x46];
+    // sn_all_layers_flag = 1 and sn_num_seis_minus1 = 2.
+    let nested = prefix_sei(&[&[133, 56, 0x2c], text, image, &request]);
+    let mut direct = prefix_sei(&[text, image, &request]);
+    direct[4] = 3;
+    let raw = [
+        &BOTH[..210],
+        &nested,
+        &BOTH[210..569],
+        &direct,
+        &BOTH[569..],
+        &[0, 0, 0, 1, 0, 0xb1],
+    ]
+    .concat();
+    // Both layers see the nested source physically. Only layer 0 keeps
+    // that declaration after C.6. Layer 3 must use its own direct copy.
+    for (point, unit, origin) in [("0:0", 7, 5_u32), ("1:0", 14, 2)] {
+        let s = selected(point)
+            .open_source(
+                ByteSource::from_bytes("text.vvc", raw.clone().into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 3);
+        let source = |delta| {
+            Some(VvcSeiSource {
+                unit: SubUnitId(unit),
+                rbsp_byte: origin + delta,
+            })
+        };
+        let first = metadata(&s, 0);
+        assert_eq!(
+            first.text_description_updates()[0].source,
+            Some(VvcSeiSource {
+                unit: SubUnitId(7),
+                rbsp_byte: 5
+            })
+        );
+        let selected = first.selected_text_updates();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].source, source(0));
+        assert_eq!(selected[0].declaration.rbsp_offset, 2);
+        for i in 0..3 {
+            let m = metadata(&s, i);
+            let Some(VvcTextRelease::Available(text)) = m.text_descriptions() else {
+                panic!("missing view for {point} picture {i}");
+            };
+            let e = text.get(VvcTextPurpose::Comment, 91).unwrap();
+            assert_eq!(index.vvc_text_source(&e), source(0));
+            assert_eq!(m.image_format.unwrap().source, source(14));
+            assert_eq!(m.ai_usage.unwrap().source, source(46));
+        }
+    }
+}

@@ -1,6 +1,10 @@
 //! Physical SEI evidence for a VVC picture. An OLS extraction can replace a
 //! whole SEI NAL and promote its nested messages, changing all RBSP offsets.
 
+pub(super) mod text;
+use text::TextGroups;
+pub use text::{VvcTextRelease, VvcTextUpdate};
+
 use super::{
     AuxiliaryPlane, FrameAssembly, FrameSyntax, SnapshotVec, SubUnitId, VvcAccessUnit, VvcOrigin,
     VvcOrigins, VvcParameter, VvcPictureId,
@@ -54,6 +58,8 @@ pub struct VvcAnnotationSources {
     pub source_picture_timing: Option<VvcSeiSource>,
     pub phase_indication: Option<VvcSeiSource>,
     pub modality: Option<VvcSeiSource>,
+    pub image_format: Option<VvcSeiSource>,
+    pub ai_usage: Option<VvcSeiSource>,
     pub encoder_optimization: Option<VvcSeiSource>,
 }
 
@@ -268,9 +274,12 @@ pub struct VvcPictureMetadata {
     pub sequence: Option<Box<VvcSequenceMetadata>>,
     pub phase_indication: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcPhaseIndication>>>,
     pub modality: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcModalityInfo>>>,
+    pub image_format: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcImageFormatSummary>>>,
+    pub ai_usage: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcAiUsageSummary>>>,
     pub(super) pending_ignore_vui_colour: bool,
     pub encoder_optimization: Option<Box<VvcOptimization>>,
     pub(super) transforms: Option<Box<TransformGroups>>,
+    text: Option<Box<TextGroups>>,
     pub source_picture_timing:
         Option<Box<VvcPresentation<VvcDisplayState<codec_h26x::VvcSourcePictureTiming>>>>,
     /// Eligibility of the local message, refined when the picture is released.
@@ -598,6 +607,7 @@ impl History {
         local: VvcAnnotationSources,
         sequence: VvcSequenceMetadata,
         transforms: Option<Box<TransformGroups>>,
+        text: Option<Box<TextGroups>>,
     ) -> Option<Arc<VvcPictureMetadata>> {
         let scalability = self
             .sdi
@@ -609,6 +619,7 @@ impl History {
             || depth.is_some()
             || sequence.is_some()
             || transforms.is_some()
+            || text.is_some()
             || local != VvcAnnotationSources::default())
         .then(|| {
             Arc::new(VvcPictureMetadata {
@@ -616,6 +627,7 @@ impl History {
                 depth,
                 sequence,
                 transforms,
+                text,
                 local,
                 ..Default::default()
             })
@@ -671,6 +683,8 @@ impl History {
                         source_picture_timing: au.source_picture_timing_update(layer).map(origin),
                         phase_indication: au.phase_indication_update(layer).map(origin),
                         modality: au.modality_update(layer).map(origin),
+                        image_format: au.image_format_update(layer).map(origin),
+                        ai_usage: au.ai_usage_update(layer).map(origin),
                         encoder_optimization: au.encoder_optimization_update(layer).map(origin),
                     },
                     VvcSequenceMetadata::physical(
@@ -680,6 +694,7 @@ impl History {
                         origin,
                     ),
                     TransformGroups::physical(au.colour_transforms(layer), origin),
+                    TextGroups::physical(au.text_description_updates(layer), origin),
                 )
             {
                 records.insert(*unit, metadata);
@@ -710,6 +725,8 @@ impl VvcAnnotationSources {
             source_picture_timing: au.source_picture_timing_update().and_then(&origin),
             phase_indication: au.phase_indication_update().and_then(&origin),
             modality: au.modality_update().and_then(&origin),
+            image_format: au.image_format_update().and_then(&origin),
+            ai_usage: au.ai_usage_update().and_then(&origin),
             encoder_optimization: au.encoder_optimization_update().and_then(origin),
         }
     }
@@ -786,9 +803,9 @@ impl Sources {
         let picture = match self {
             Self::Projected(pending) => {
                 let mut physical = pending.pictures.remove(&unit(first_vcl));
-                TransformGroups::select(&mut physical, au.colour_transforms(), |(i, offset)| {
-                    pending.origin(unit(i), offset)
-                });
+                let source = |(i, offset)| pending.origin(unit(i), offset);
+                TransformGroups::select(&mut physical, au.colour_transforms(), source);
+                TextGroups::select(&mut physical, au.text_description_updates(), source);
                 pending.retire(unit(au.units().len() - 1));
                 physical
             }
@@ -817,6 +834,7 @@ impl Sources {
                     local,
                     sequence,
                     TransformGroups::physical(au.colour_transforms(), origin),
+                    TextGroups::physical(au.text_description_updates(), origin),
                 )
             }
         };

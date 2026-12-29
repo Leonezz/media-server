@@ -32,16 +32,17 @@ pub(super) use av2_projection::{Av2Group, Av2PointCursor};
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
-pub use codec_h26x::VvcConstituentFrame;
+pub use codec_h26x::{VvcConstituentFrame, VvcTextOperation, VvcTextPurpose};
 pub use codec_vvc::access::{VvcColourTransformState, VvcColourVolumeStatus};
 pub use codec_vvc::output::{
     VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
-    VvcRegionsState,
+    VvcRegionsState, VvcTextDescriptionState,
 };
 pub use vvc_metadata::{
     VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcColourTransform, VvcDepth,
     VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking, VvcPictureMetadata,
-    VvcPresentation, VvcSeiSource, VvcSequenceMetadata, VvcVuiAspectRatio,
+    VvcPresentation, VvcSeiSource, VvcSequenceMetadata, VvcTextRelease, VvcTextUpdate,
+    VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -206,6 +207,7 @@ pub struct AssemblyIndex {
     // An earlier POC arriving later may change a pending reconstruction's
     // colour conversion without adding a link to any published packet.
     first_vvc_colour_change: Option<FrameId>,
+    vvc_text: Option<Box<vvc_metadata::text::TextHistory>>,
     // Physical VCL/PH-shaped NALs discarded by §7.4.2.2 are still inspectable.
     vvc_discarded: imbl::HashSet<SubUnitId>,
     // Only changed or excluded physical units need a selection decision.
@@ -854,6 +856,8 @@ impl AssemblyIndex {
                     source_picture_timing: pu.source_picture_timing_update().and_then(origin),
                     phase_indication: pu.phase_indication_update().and_then(origin),
                     modality: pu.modality_update().and_then(origin),
+                    image_format: pu.image_format_update().and_then(origin),
+                    ai_usage: pu.ai_usage_update().and_then(origin),
                     encoder_optimization: pu.encoder_optimization_update().and_then(origin),
                 },
             })
@@ -874,6 +878,10 @@ impl AssemblyIndex {
     // A bump may refer to a different AU or a different PU in the same
     // record. Never attach persistent state to the picture triggering it.
     fn vvc_output_metadata(&mut self, id: VvcPictureId) -> &mut VvcPictureMetadata {
+        self.vvc_metadata_at(self.vvc_frame_index(id))
+    }
+
+    fn vvc_frame_index(&self, id: VvcPictureId) -> usize {
         let first = self.frames.partition_point(|f| f.record < id.frame);
         let offset = self
             .frames
@@ -881,7 +889,11 @@ impl AssemblyIndex {
             .take_while(|f| f.record == id.frame)
             .position(|f| f.coded.start == id.unit.0 as usize)
             .expect("released VVC picture belongs to this index");
-        let FrameSyntax::Vvc { metadata, .. } = &mut self.frames[first + offset].syntax else {
+        first + offset
+    }
+
+    fn vvc_metadata_at(&mut self, frame: usize) -> &mut VvcPictureMetadata {
+        let FrameSyntax::Vvc { metadata, .. } = &mut self.frames[frame].syntax else {
             unreachable!("attached VVC picture")
         };
         Arc::make_mut(metadata.get_or_insert_with(Default::default))
@@ -960,6 +972,9 @@ impl AssemblyIndex {
                 .get_or_insert_with(Default::default)
                 .released = group;
         }
+        for view in batch.text_descriptions {
+            self.release_text(view);
+        }
         for change in batch.vui_colour_changes {
             self.update_vvc_modality(change.id, |m| m.pending_ignore_vui_colour = change.ignore);
         }
@@ -972,6 +987,18 @@ impl AssemblyIndex {
                 if let Some(status) = &mut metadata.volume_status {
                     *status = event.state.colour_volume_status(*status);
                 }
+            });
+        }
+        for event in batch.image_format_metadata {
+            self.vvc_output_metadata(event.id).image_format = Some(VvcPresentation {
+                source: event.source.id.local.image_format,
+                state: event.state,
+            });
+        }
+        for event in batch.ai_usage_restrictions {
+            self.vvc_output_metadata(event.id).ai_usage = Some(VvcPresentation {
+                source: event.source.id.local.ai_usage,
+                state: event.state,
             });
         }
         for event in batch.phase_indication {

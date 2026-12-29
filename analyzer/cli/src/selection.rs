@@ -310,7 +310,36 @@ impl Page {
         rows: impl IntoIterator<Item = T>,
         project: impl FnMut(T) -> Value,
     ) -> Value {
-        let mut iter = rows.into_iter().skip(self.cursor);
+        self.project(rows.into_iter().skip(self.cursor), project)
+    }
+
+    /// Each group carries its exact length. Skip entire groups before
+    /// enumerating rows, even when many groups share the same backing data.
+    pub fn collect_grouped<T, I: Iterator<Item = T>>(
+        &self,
+        groups: impl IntoIterator<Item = (usize, I)>,
+        project: impl FnMut(T) -> Value,
+    ) -> Value {
+        let mut skip = self.cursor;
+        let rows = groups
+            .into_iter()
+            .filter_map(move |(count, rows)| {
+                if skip >= count {
+                    skip -= count;
+                    None
+                } else {
+                    Some(rows.skip(std::mem::take(&mut skip)))
+                }
+            })
+            .flatten();
+        self.project(rows, project)
+    }
+
+    fn project<T>(
+        &self,
+        mut iter: impl Iterator<Item = T>,
+        project: impl FnMut(T) -> Value,
+    ) -> Value {
         let rows = iter
             .by_ref()
             .take(self.limit as usize)

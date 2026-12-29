@@ -537,6 +537,15 @@ configuration. A citation alone says nothing about which checks ran.
   even if a later unit or end-of-stream triggered output. The paginated
   `query annotations` view follows separate origins for a label definition,
   an object's label assignment and its bounding box.
+- **VVC text and image metadata.** `query text-descriptions` lists local
+  updates and effective (purpose, ID) pairs by producer. The selected
+  declaration resolves back to its original NAL and RBSP offset, including
+  nested messages promoted by C.6. Release snapshots share unchanged pages
+  per layer. The index caps distinct snapshot storage at 64 MiB and emits
+  an omission marker with the count when a new view does not fit. Text and
+  translations remain in the original syntax. The same output order governs
+  image format metadata and AI usage restriction requests. The analyzer
+  neither opens external URIs nor infers permission from a request.
 - **AV2 auxiliary displays.** For raw OBU, IVF and MP4 input, the graph
   indexes the role selected by each frame instruction at its first unit.
   Picture queries follow the producer. Display queries follow the explicit
@@ -1267,6 +1276,8 @@ and preserves a missing or unverifiable dependency at the requested depth.
   4:2:2, 4:4:4 and scaled embedded pictures the decoder checks any active
   raw MD5 declaration against all components before applying film grain.
   An explicit redisplay can supply the first declaration for a producer.
+  Reserved hash types remain unverified even alongside a valid MD5.
+  A known mismatch takes precedence over an unknown algorithm.
   A grain slot belongs to its logical stream. On an MSDO permutation the
   [decoder input](../codec/av2/src/decode/projection.rs) carries the new X ID
   and the original temporal and embedded layer IDs. The indexed OBU keeps

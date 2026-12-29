@@ -421,6 +421,11 @@ impl Layered {
                 pu.colour_transforms(),
                 origin,
             );
+            super::vvc_metadata::text::TextGroups::select(
+                &mut metadata,
+                pu.text_description_updates(),
+                origin,
+            );
             let selected = super::vvc_metadata::SelectedSequence::new(
                 pu.alternative_transfer()
                     .map(|state| super::vvc_metadata::VvcPresentation {
