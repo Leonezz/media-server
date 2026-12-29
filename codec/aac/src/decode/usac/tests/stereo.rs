@@ -42,6 +42,74 @@ fn real_and_complex_prediction_reconstruct_both_directions() {
 }
 
 #[test]
+fn full_band_mdst_reflects_the_highest_bin_for_current_and_previous_windows() {
+    // 48 kHz, all 49 bands. In the first pair only line 1023 of the
+    // downmix is nonzero. The second pair has zero spectra but refers
+    // to that previous window. Values from independent FDK AAC decoding.
+    let mut d = decoder(PAIR);
+    let now = decode(
+        &mut d,
+        &[
+            0x88, 0xc7, 0x80, 0x00, 0x00, 0x2b, 0x54, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x02, 0xea, 0x40, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x80,
+        ],
+    );
+    let prior = decode(
+        &mut d,
+        &[
+            0x08, 0xc7, 0x80, 0x00, 0x00, 0x2c, 0xd5, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+            0x6a, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xc0,
+        ],
+    );
+    for (i, a, b) in [
+        (512, [606, 606], [-188, 187]),
+        (682, [688, 746], [-233, 12]),
+        (896, [569, 828], [-129, -56]),
+        (1023, [-425, -788], [20, -19]),
+    ] {
+        sample(&now, i, a);
+        sample(&prior, i, b);
+    }
+}
+
+#[test]
+fn continuous_prediction_uses_the_live_window_instead_of_an_embedded_child() {
+    use crate::usac_frame::UsacFrame;
+    use wire_codec::{NodeStatus, WireInspectWith};
+
+    let cfg = &[0x19, 0x10, 0xe6, 2, 0];
+    let short = &[0x86, 7, 0xf8, 0, 0, 0];
+    let roll = &[
+        0x41, 0x00, 0x20, 0x00, 0xb0, 0x80, 0x20, 0x00, 0x00, 0x02, 0x01, 0xf7, 0x97, 0x49, 0x04,
+        0x9e, 0x36, 0xd4, 0x9a, 0xc0,
+    ];
+    // The long child can prime the long outer pair on cold entry.
+    let mut d = decoder(cfg);
+    let cold = decode(&mut d, roll);
+    d.reset();
+    decode(&mut d, short);
+    let error = d.decode_pcm(Bytes::copy_from_slice(roll)).unwrap_err();
+    assert!(matches!(
+        error,
+        DecodeError::Syntax(AACCodecError::InvalidSyntax(_))
+    ));
+    let ctx = FrameContext::new(d.config()).with_previous(&d.history.as_ref().unwrap().frame);
+    let report = UsacFrame::inspect_slice_with(roll, ctx);
+    assert!(matches!(
+        report.parsed,
+        Err(AACCodecError::InvalidSyntax(_))
+    ));
+    let field = report.tree.find_by_path("use_prev_frame").unwrap();
+    assert_eq!(field.span.start.to_wire_bits(), 94);
+    assert_eq!(field.status, NodeStatus::Invalid);
+    assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+    d.reset();
+    assert_eq!(decode(&mut d, roll), cold);
+}
+
+#[test]
 fn an_unselected_band_still_contributes_to_the_adjacent_mdst() {
     // Only the odd final band is predicted. The left impulse on line
     // seven stays unchanged. Its half-amplitude downmix induces a

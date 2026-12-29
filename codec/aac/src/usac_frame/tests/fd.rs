@@ -237,6 +237,31 @@ fn mdst_reference_requires_matching_transform_lengths_when_known() {
 }
 
 #[test]
+fn mdst_reference_rejects_either_previous_lpd_channel_even_when_pending() {
+    let cfg = UsacConfig::decode_exact(PAIR).unwrap();
+    let packet = [
+        0x08, 0x07, 0xde, 0x5d, 0x24, 0x12, 0x78, 0xdb, 0x52, 0x6b, 0,
+    ];
+    let mut off = packet;
+    off[2] &= !0x08; // use_prev_frame at bit 20
+    for previous in [
+        MIXED,
+        &[0xc3, 0x28, 0, 0x18, 7, 0xec, 0, 0, 0],
+        &[0x26, 0x40, 0x08], // left spectrum unresolved, right mode known
+    ] {
+        let (frame, _) = checked(PAIR, previous);
+        let ctx = FrameContext::new(&cfg).with_previous(&frame);
+        let (err, tree) = rejected_with(ctx, &packet);
+        assert!(matches!(err, AACCodecError::InvalidSyntax(_)));
+        let field = tree.find_by_path("use_prev_frame").unwrap();
+        assert_eq!(tree.diagnostics[0].node_id, field.id);
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.start.to_wire_bits(), 20);
+        assert_eq!(after(PAIR, &frame, &off).0.end, FrameEnd::Aligned);
+    }
+}
+
+#[test]
 fn odd_band_prediction_respects_selection_and_reverses_the_huffman_sign() {
     let (frame, tree) = checked(PAIR, &[0x09, 0x17, 0xaf, 0x45, 0x44, 0x90, 0x60]);
     let pred = prediction(&frame);

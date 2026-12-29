@@ -1330,7 +1330,10 @@ window or the preceding window of the same channel. A shared window can
 carry distinct band counts. Each stream has its own arithmetic state and
 transition flag. FAC gain and AVQ indices follow a completed spectrum.
 The second stream begins only at a known first-stream boundary. Pre-roll records can
-supply this history within their AU. The caller owns track and configuration
+supply this history on cold entry. An uninterrupted run with the same
+configuration uses the actual preceding AU for both syntax and synthesis.
+A previous LPD channel or an incompatible transform length rules out an
+MDST reference at the use_prev_frame bit. The caller owns track and configuration
 continuity. The entire effective layout, including unread slots, core tools,
 output rate and speaker assignments, must match before reusing any history.
 Compatible frames share that binding. A partial frame can still

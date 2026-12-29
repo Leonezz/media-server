@@ -39,6 +39,7 @@ pub struct ComplexPrediction {
     /// Real and imaginary components are coded when set.
     pub complex_coef: bool,
     /// MDST estimation across frames, signalled only for dependent complex coding.
+    #[wire(reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.4.2.8", role = constraint))]
     pub use_prev_frame: Option<bool>,
     /// A set bit selects temporal differential coding, omitted on independent frames.
     pub delta_code_time: Option<bool>,
@@ -108,21 +109,13 @@ impl ComplexPrediction {
         let use_prev_frame = (complex_coef && !independent)
             .then(|| {
                 b.try_map_bit(f.use_prev_frame, |use_previous| {
-                    // §7.7.2.3.1. Only a known change proves the
-                    // reference illegal. Cold inspection has no such fact.
-                    if use_previous
-                        && [Side::First, Side::Second].into_iter().any(|side| {
-                            context
-                                .history(side)
-                                .short_window()
-                                .is_some_and(|short| short != info.is_short())
-                        })
-                    {
-                        return Err(AACCodecError::InvalidSyntax(
-                            "USAC use_prev_frame across a transform length change",
-                        ));
+                    // Cold inspection cannot infer the preceding mode or window.
+                    if use_previous {
+                        for side in [Side::First, Side::Second] {
+                            context.history(side).check_mdst_reference(info)?;
+                        }
                     }
-                    Ok(use_previous)
+                    Ok::<_, AACCodecError>(use_previous)
                 })
             })
             .transpose()?;

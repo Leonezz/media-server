@@ -297,7 +297,7 @@ const ROLL_FIRST: &[u8] = &[0x86, 0x40, 0x08, 0x24, 0xf1, 0xb6];
 const ROLL_NEXT: &[u8] = &[0x06, 0x40, 0x0b, 0xe8, 0xb8];
 
 #[test]
-fn pre_roll_starts_cold_and_only_its_last_completed_window_can_seed_the_outer_au() {
+fn pre_roll_starts_cold_without_replacing_a_continuous_history() {
     let (frame, _) = checked(
         ROLL_MONO,
         &[
@@ -309,29 +309,32 @@ fn pre_roll_starts_cold_and_only_its_last_completed_window_can_seed_the_outer_au
     assert!(window(&frame).coefficients().take(4).eq([0, 1, -3, 0]));
 
     let (first, _) = checked(ROLL_MONO, ROLL_FIRST);
-    let (cold, _) = after(
-        ROLL_MONO,
-        &first,
-        &[
-            0x41, 0x00, 0x20, 0x00, 0xa0, 0xc8, 0x01, 0x7d, 0x17, 0x03, 0x20, 0x05, 0xf4, 0x5c,
-        ],
-    );
-    assert_eq!(
-        spectrum(&pre_roll(&cold).access_units[0]),
-        &Spectrum::NeedsPreviousWindow
-    );
-    assert_eq!(spectrum(&cold), &Spectrum::NeedsPreviousWindow);
-    // A replacement without children, and a final TCX child missing history.
+    // A dependent child, an identical declaration without children,
+    // and a final TCX child missing history. None may seed a cold entry.
     for bytes in [
         &[
-            0x40, 0xca, 0x32, 0x11, 0xcc, 0x00, 0x00, 0x03, 0x20, 0x05, 0xf4, 0x5c,
+            0x41, 0x00, 0x20, 0x00, 0xa0, 0xc8, 0x01, 0x7d, 0x17, 0x03, 0x20, 0x05, 0xf4, 0x5c,
         ][..],
         &[
-            0x40, 0xe0, 0x20, 0x00, 0x84, 0x65, 0x00, 0x06, 0x63, 0x20, 0x05, 0xf4, 0x5c, 0x00,
-        ][..],
+            0x40, 0xca, 0x32, 0x11, 0xcc, 0x00, 0x00, 0x03, 0x20, 0x05, 0xf4, 0x5c,
+        ],
+        &[
+            0x40, 0xe0, 0x20, 0x00, 0x84, 0x65, 0x00, 0x06, 0x63, 0x20, 0x05, 0xf4, 0x5c,
+        ],
     ] {
-        let (frame, _) = after(ROLL_MONO, &first, bytes);
-        assert_eq!(spectrum(&frame), &Spectrum::NeedsPreviousWindow);
+        let (cold, _) = checked(ROLL_MONO, bytes);
+        assert_eq!(spectrum(&cold), &Spectrum::NeedsPreviousWindow);
+        let (warm, _) = after(ROLL_MONO, &first, bytes);
+        assert_eq!(pre_roll(&cold), pre_roll(&warm));
+        assert!(window(&warm).coefficients().take(4).eq([0, 1, -3, 0]));
+        let config = UsacConfig::decode_exact(ROLL_MONO).unwrap();
+        let ctx = FrameContext::new(&config).with_previous(&first);
+        let mut trailing = bytes.to_vec();
+        trailing.push(0);
+        assert!(matches!(
+            UsacFrame::decode_with_exact(trailing.as_slice(), ctx),
+            Err(AACCodecError::Wire(WireCodecError::TrailingBytes(1)))
+        ));
     }
 }
 

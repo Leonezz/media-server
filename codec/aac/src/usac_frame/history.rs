@@ -1,9 +1,10 @@
 //! Access-unit continuity is checked before looking up a channel.
 //! Never substitute the first channel for an unresolved second one.
 use super::{
-    ChannelPrefix, ChannelSlot, CoreElement, CoreMode, Division, Element, Extension, FdChannel,
-    FdTools, FrameElement, FrameEnd, IcsInfo, LpdPrefix, SecondChannel, SpectralWindow, Spectrum,
-    UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
+    AACCodecError, AACCodecResult, ChannelPrefix, ChannelSlot, CoreElement, CoreMode, Division,
+    Element, Extension, FdChannel, FdTools, FrameElement, FrameEnd, IcsInfo, LpdPrefix,
+    SecondChannel, SpectralWindow, Spectrum, UsacConfig, UsacFrame, extension::PreRoll,
+    spectral::Model,
 };
 
 use crate::mpeg4_configuration::usac_specific_config::{
@@ -52,6 +53,25 @@ impl<'a> Previous<'a> {
             Self::Fd { info, .. } => Some(info.is_short()),
             _ => None,
         }
+    }
+
+    // ISO/IEC 23003-7:2022 §4.3.4.2.8. Both mode bits precede
+    // the spectra, so a stalled second channel can still rule out MDST.
+    pub(super) fn check_mdst_reference(self, current: IcsInfo) -> AACCodecResult<()> {
+        if self.mode() == Some(CoreMode::LinearPrediction) {
+            return Err(AACCodecError::InvalidSyntax(
+                "USAC use_prev_frame after linear prediction",
+            ));
+        }
+        if self
+            .short_window()
+            .is_some_and(|short| short != current.is_short())
+        {
+            return Err(AACCodecError::InvalidSyntax(
+                "USAC use_prev_frame across a transform length change",
+            ));
+        }
+        Ok(())
     }
 
     // ISO/IEC 23003-7:2022 §4.3.4.2.1. Missing history alone
@@ -143,6 +163,15 @@ impl<'a> FrameContext<'a> {
             PreRoll::Absent => self,
             PreRoll::Fragment => Self::new(self.config),
             PreRoll::Complete(roll) => {
+                // With an uninterrupted stream and unchanged configuration,
+                // the embedded children prime random access only (§7.18).
+                // They are still parsed on their own cold history.
+                if self.previous.is_some_and(|p| p.end == FrameEnd::Aligned)
+                    && !roll.apply_crossfade
+                    && roll.config.as_ref().is_none_or(|c| &c.value == self.config)
+                {
+                    return self;
+                }
                 let active = roll.config.as_ref().map_or(self, |c| Self::new(&c.value));
                 // Children have already been parsed with this configuration.
                 // A child cannot carry a second, recursive pre-roll.

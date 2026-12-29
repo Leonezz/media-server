@@ -47,8 +47,9 @@ fn preceding(sequence: Windowing, left: TransformShape) -> [f32; 4] {
     }
 }
 
-/// Reflect at the transform endpoints, repeating the edge sample. The
-/// boundary is the full window, even if the last coded band ends earlier.
+/// §7.7.2.3.1 filterAndAdd repeats the edge sample with the same sign
+/// at both ends. The boundary is the full window, even if the last
+/// coded band ends earlier.
 fn neighbours(i: usize, distance: usize, len: usize) -> (usize, usize) {
     let lo = if i >= distance {
         i - distance
