@@ -2214,6 +2214,31 @@ fn dci_constrains_all_temporal_descriptors_and_must_not_change_between_idrs() {
             }
         }
     }
+    for discarded in [false, true] {
+        let mut conflict = with_dci(first.clone(), 67);
+        if discarded {
+            let parsed = VvcAnnexB::decode_exact(conflict.as_slice()).unwrap();
+            let header = parsed.units()[1].packet.end - parsed.units()[1].nal.encoded_len();
+            conflict[header] |= 0x40; // nuh_reserved_zero_bit
+        }
+        let raw = [
+            start(implicit_pair()),
+            pes(PID, &mut 3, Some(BASE), None, &conflict),
+        ]
+        .concat();
+        let result = trace(&raw, 23, Default::default());
+        if discarded {
+            assert_eq!(videos(&result.unwrap()).len(), 1);
+        } else {
+            assert!(matches!(
+                result,
+                Err(MpegTsAdapterError::UnsupportedVvc {
+                    pid: PID,
+                    reason: "VVC DCI changed within a bitstream"
+                })
+            ));
+        }
+    }
     for level in [64, 67] {
         let mut cc = 3;
         let raw = [
@@ -2234,7 +2259,10 @@ fn dci_constrains_all_temporal_descriptors_and_must_not_change_between_idrs() {
         } else {
             assert!(matches!(
                 result,
-                Err(MpegTsAdapterError::UnsupportedVvc { pid: PID, .. })
+                Err(MpegTsAdapterError::UnsupportedVvc {
+                    pid: PID,
+                    reason: "VVC DCI changed within a bitstream"
+                })
             ));
         }
     }

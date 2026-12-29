@@ -1327,12 +1327,16 @@ impl VvcStream {
             skip => skip?,
         };
         let units = &stream.units()[skip..];
+        // Transport errors identify the physical PID. Check its DCI while
+        // staging this AU, before the codec enforces the bitstream rule.
+        // A speculative PCR probe borrows the bytes and commits nothing.
+        let mut dci = self.dci.as_ref().map(|(payload, value)| (payload, value));
         let unit = if proof != Proof::Ordered {
             // An earlier AU could still supply a required parameter set
             // under low-delay HRD. Probe a transactional assembler clone
             // before committing either an error or a new picture.
             let mut probe = self.assembler.clone();
-            match e.assemble(&mut probe, units, seq) {
+            match e.assemble(&mut probe, units, seq, &mut dci) {
                 Ok(unit) if pcr_proves_order(unit.config()) => {
                     self.assembler = probe;
                     unit
@@ -1340,7 +1344,7 @@ impl VvcStream {
                 _ => return Ok(Some(raw)),
             }
         } else {
-            e.assemble(&mut self.assembler, units, seq)?
+            e.assemble(&mut self.assembler, units, seq, &mut dci)?
         };
         if self.recovering && !unit.can_start_stream() {
             self.assembler.reset();
@@ -1358,24 +1362,12 @@ impl VvcStream {
             .find(|stream| stream.elementary_pid == physical_pid)
             .expect("unchanged temporal PID mapping");
         e.check_declaration(&unit, declaration)?;
-        for (nal, ()) in unit.units() {
-            let VvcSyntax::Dci(dci) = nal.syntax() else {
-                continue;
-            };
-            if let Some((previous, _)) = &self.dci {
-                if previous != nal.payload() {
-                    return Err(e.unsupported("VVC DCI changed within a bitstream"));
-                }
-                continue;
-            }
-            if nal.encoded_len() > VvcConfig::MAX_PARAMETER_BYTES {
-                return Err(e.unsupported("VVC DCI exceeds the parameter-set budget"));
-            }
-            self.dci = Some((Bytes::copy_from_slice(nal.payload()), dci.clone()));
-        }
-        if let Some((_, dci)) = &self.dci {
+        if let Some((payload, dci)) = dci {
             for member in declarations.iter() {
                 check_dci(member, dci)?;
+            }
+            if self.dci.is_none() {
+                self.dci = Some((Bytes::copy_from_slice(payload), dci.clone()));
             }
         }
         if self.elements.len() > 1 {
@@ -1627,14 +1619,29 @@ impl Elementary {
         Ok(())
     }
 
-    fn assemble(
+    fn assemble<'a>(
         &self,
         assembler: &mut VvcAccessUnitAssembler,
-        units: &[VvcAnnexBUnit],
+        units: &'a [VvcAnnexBUnit],
         seq: u64,
+        dci: &mut Option<(&'a Bytes, &'a VvcDci)>,
     ) -> Result<VvcAccessUnit> {
         let pid = self.pid().get();
         for u in units {
+            if !u.nal.must_discard()
+                && let VvcSyntax::Dci(value) = u.nal.syntax()
+            {
+                match *dci {
+                    Some((previous, _)) if previous != u.nal.payload() => {
+                        return Err(self.unsupported("VVC DCI changed within a bitstream"));
+                    }
+                    None if u.nal.encoded_len() > VvcConfig::MAX_PARAMETER_BYTES => {
+                        return Err(self.unsupported("VVC DCI exceeds the parameter-set budget"));
+                    }
+                    None => *dci = Some((u.nal.payload(), value)),
+                    Some(_) => {}
+                }
+            }
             if assembler
                 .push(u.nal.clone(), ())
                 .ctx(Error::DecodeVideoAccessUnit, |e| {
