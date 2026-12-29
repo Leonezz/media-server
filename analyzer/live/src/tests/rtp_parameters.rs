@@ -5,10 +5,10 @@ use analyzer_inputs::{
     ParameterDeclaration, RtpParameterSource, RtpRecordKind,
 };
 use client_utils::{
-    sink::SequencedMediaFrame,
+    sink::{SequencedMediaFrame, SessionOptions},
     tap::{
-        RtpWireTransport, TapDir, TapEvent, TapFrameSource, TapQosEvent, TapRtpParameter,
-        TapRtpVideoRecord, TapRtpVideoSource, TapTransportKind, TapUnitId,
+        MemoryTap, RtpWireTransport, TapDir, TapEvent, TapFrameSource, TapQosEvent,
+        TapRtpParameter, TapRtpVideoRecord, TapRtpVideoSource, TapTransportKind, TapUnitId,
     },
 };
 use tokio_util::bytes::Bytes;
@@ -604,30 +604,41 @@ fn rtsp_ordered_capture_stops_at_the_first_gap_even_with_later_tap_events() {
     );
 }
 
+async fn receive_rtp(
+    session: SessionOptions,
+    send_packets: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+) -> (MemoryTap, Vec<SequencedMediaFrame>) {
+    use client_utils::sink::frame_channel;
+    use futures::StreamExt;
+    use rtsp_client::client::{RtspClient, RtspClientConfig};
+
+    let (url, peer) = super::interleaved_peer(AVC, 1, send_packets);
+    let tap = MemoryTap::new();
+    let (mut sink, frames) = frame_channel(16);
+    RtspClient::new(RtspClientConfig {
+        session,
+        ..Default::default()
+    })
+    .with_tap(tap.clone())
+    .pull_into_sink(&url, &mut sink)
+    .await
+    .unwrap();
+    drop(sink);
+    peer.join().unwrap();
+    (tap, frames.collect().await)
+}
+
 async fn live_session(
     mut acc: LiveSessionAccumulator,
     send_packets: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
     mut observe: impl FnMut(&mut TapEvent),
 ) -> AnalysisSession {
-    use client_utils::{sink::frame_channel, tap::MemoryTap};
-    use futures::StreamExt;
-    use rtsp_client::client::RtspClient;
-
-    let (url, peer) = super::interleaved_peer(AVC, 1, send_packets);
-    let tap = MemoryTap::new();
-    let (mut sink, mut frames) = frame_channel(16);
-    RtspClient::default()
-        .with_tap(tap.clone())
-        .pull_into_sink(&url, &mut sink)
-        .await
-        .unwrap();
-    drop(sink);
-    peer.join().unwrap();
+    let (tap, frames) = receive_rtp(Default::default(), send_packets).await;
     for (now, mut event) in tap.snapshot() {
         observe(&mut event);
         acc.push_tap_event(now, event);
     }
-    while let Some(frame) = frames.next().await {
+    for frame in frames {
         acc.push_media_frame(frame);
     }
     acc.snapshot().unwrap()
@@ -1111,4 +1122,273 @@ fn generated_prefix_keeps_decoder_fallback_if_the_configuration_was_filtered_out
         Some(FrameId(1))
     );
     assert!(!session.frames[2].is_corrupted);
+}
+
+fn send_pps_tail(socket: &mut std::net::TcpStream, restore: bool) {
+    use codec_h264::{nalu::NalUnit, pps::Pps, sps::chroma_format_idc::ChromaFormatIdc};
+    use wire_codec::{WireDecode, WireEncode};
+
+    let nals = split_annexb_nalus(Bytes::from_static(include_bytes!(
+        "../../../decode/tests/split.h264"
+    )));
+    let [sps, a, idr, first, last] = nals.as_slice() else {
+        panic!("unexpected AVC fixture")
+    };
+    let mut initial = sps.to_vec();
+    initial[3] += 1;
+    let mut b = Pps::try_from((
+        ChromaFormatIdc::Chroma420,
+        &NalUnit::decode_exact(a.clone()).unwrap(),
+    ))
+    .unwrap();
+    b.chroma_qp_index_offset += 1;
+    let b = b.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+    // The initial SPS change forces a separate publication before
+    // the first P picture. Its tail B is pending until the next AU.
+    send(socket, 7, 1, 100, true, &stap(&[&initial, a, idr]));
+    send(socket, 7, 2, 200, true, sps);
+    send(socket, 7, 3, 300, true, &stap(&[first, &b]));
+    if restore {
+        send(socket, 7, 4, 400, true, a);
+        send(socket, 7, 5, 500, true, last);
+    } else {
+        send(socket, 7, 4, 400, true, last);
+    }
+}
+
+fn decoder_pps(session: &AnalysisSession, id: FrameId) -> &[u8] {
+    session
+        .avc_decoder_parameters(id)
+        .unwrap()
+        .decoder_ebsp(0)
+        .unwrap()
+        .1
+}
+
+#[tokio::test]
+async fn rtsp_lost_observations_never_promote_a_tail_or_hide_a_delivered_publication() {
+    use analyzer_decode::{DecodeState, VideoDecoder};
+
+    for restore in [false, true] {
+        let (tap, frames) = receive_rtp(SessionOptions::ordered(), move |socket| {
+            send_pps_tail(socket, restore)
+        })
+        .await;
+        // Replay the very same delivery. A missing observer callback and
+        // a configuration filtered out of media delivery are independent.
+        let replay = |missing: &[u64], skipped: Option<u64>| {
+            let mut acc = LiveSessionAccumulator::new("rtsp", analyzer_inputs::formats::RTSP);
+            for (now, event) in tap.snapshot() {
+                if let TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, .. }) = &event
+                    && missing.contains(frame_seq)
+                {
+                    continue;
+                }
+                acc.push_tap_event(now, event);
+            }
+            for frame in &frames {
+                if Some(frame.frame_seq) != skipped {
+                    acc.push_media_frame(frame.clone());
+                }
+            }
+            acc.snapshot().unwrap()
+        };
+        let complete = replay(&[], None);
+        assert!(complete.parameter_coverage().is_complete());
+        let last = if restore { 4 } else { 5 };
+        assert_eq!(complete.frames.len(), last + 1);
+        let id = complete.frames[last].id;
+        let original = activation(&complete, last).pps.unwrap();
+        let packets = rtp_packets(&complete);
+        let (packet_nal, packet) = if restore {
+            // The standalone restoration is a decision, not a media link.
+            assert!(original.unit.is_none());
+            (0, packets[3])
+        } else {
+            (1, packets[2])
+        };
+        assert_eq!(
+            complete.rtp_parameter_source(original),
+            Some(&RtpParameterSource::Packets {
+                packet_nal,
+                packets: vec![packet],
+                incomplete: false,
+            })
+        );
+        let decode = |session: &AnalysisSession| {
+            let DecodeState::Ready(frame) = analyzer_decode::playback()
+                .video()
+                .decode_frame(session, id)
+            else {
+                panic!("missing last P picture")
+            };
+            frame.planes
+        };
+        let expected = decode(&complete);
+        let pps = decoder_pps(&complete, id);
+        let first = decoder_pps(&complete, FrameId(3));
+        assert_eq!(pps == first, restore);
+        let all = &[0, 1, 2, 3, 4, 5][..=last];
+        for missing in [&[2][..], &[4], &[0, 1, 2], &[2, 3, 4], all] {
+            let session = replay(missing, None);
+            assert!(!session.parameter_coverage().is_complete());
+            assert_eq!(decoder_pps(&session, id), pps);
+            assert!(decode(&session).as_u8().unwrap() == expected.as_u8().unwrap());
+            let owner = activation(&session, last).pps;
+            if !missing.contains(&4) {
+                assert_eq!(owner, Some(original));
+                assert_eq!(
+                    session.rtp_parameter_source(original),
+                    complete.rtp_parameter_source(original)
+                );
+            } else {
+                assert!(owner.is_none_or(|owner| session.rtp_parameter_source(owner)
+                    == Some(&RtpParameterSource::NotCaptured)));
+            }
+        }
+        if !restore {
+            // With neither the new configuration nor its revision in
+            // evidence, the last delivered bytes are only a fallback.
+            let uncertain = replay(&[2, 3, 4, 5], Some(4));
+            assert_eq!(decoder_pps(&uncertain, FrameId(4)), first);
+            assert!(activation(&uncertain, 4).pps.is_none());
+            assert!(!uncertain.parameter_coverage().is_complete());
+
+            // The observer missed earlier publications, but the final
+            // revision now proves that one actual publication is absent.
+            for missing in [&[2, 4][..], &[2, 3, 4]] {
+                let session = replay(missing, Some(4));
+                let picture = FrameId(4);
+                assert!(session.avc_decoder_parameters(picture).is_none());
+                assert!(
+                    session
+                        .presentation()
+                        .sample_for_record(picture)
+                        .unwrap()
+                        .configuration
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn rtsp_replayed_configuration_keeps_its_original_revision_and_owners() {
+    use analyzer_decode::{DecodeState, VideoDecoder};
+    let (tap, frames) = receive_rtp(SessionOptions::ordered(), |socket| {
+        send_pps_tail(socket, true)
+    })
+    .await;
+    for delayed in [false, true] {
+        let mut acc = LiveSessionAccumulator::new("rtsp", analyzer_inputs::formats::RTSP);
+        let mut late = None;
+        for (now, event) in tap.snapshot() {
+            if delayed
+                && matches!(
+                    &event,
+                    TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq: 2, .. })
+                )
+            {
+                late = Some((now, event));
+            } else {
+                acc.push_tap_event(now, event);
+            }
+        }
+        for frame in &frames {
+            acc.push_media_frame(frame.clone());
+            if frame.frame_seq == 2 {
+                // Live recovery can replay its cached header without producing
+                // another publication or another observation in the receiver.
+                acc.push_media_frame(frame.clone());
+            }
+        }
+        if let Some((now, event)) = late {
+            let before = acc.snapshot().unwrap();
+            assert!(before.rtp_parameter_record(FrameId(2)).is_none());
+            assert!(before.rtp_parameter_record(FrameId(3)).is_none());
+            assert!(before.avc_decoder_parameters(FrameId(4)).is_some());
+            assert!(!before.parameter_coverage().is_complete());
+            acc.push_tap_event(now, event);
+        }
+        let session = acc.snapshot().unwrap();
+        assert_eq!(session.frames.len(), 6);
+        let original = session.rtp_parameter_record(FrameId(2)).unwrap();
+        assert_eq!(session.rtp_parameter_record(FrameId(3)), Some(original));
+        let first = FrameId(4);
+        let observed = session.rtp_parameter_record(first).unwrap();
+        assert!(matches!(
+            observed.kind,
+            RtpRecordKind::Picture {
+                inserted_prefix: 0,
+                ..
+            }
+        ));
+        assert!(session.avc_decoder_parameters(first).is_some());
+        assert!(
+            session
+                .presentation()
+                .sample_for_record(first)
+                .unwrap()
+                .configuration
+                .is_some()
+        );
+        assert!(matches!(
+            analyzer_decode::playback()
+                .video()
+                .decode_frame(&session, first),
+            DecodeState::Ready(_)
+        ));
+        // The second unit is the pending PPS, not a slice.
+        let selected = session
+            .parameter_activation(session.frames[4].sub_units[0])
+            .unwrap();
+        assert_eq!(selected.sps.unwrap().frame, FrameId(2));
+        assert_eq!(selected.pps.unwrap().frame, FrameId(0));
+        assert!(session.parameter_changes(FrameId(3)).is_empty());
+        assert!(session.parameter_coverage().is_complete());
+    }
+}
+
+#[tokio::test]
+async fn rtsp_replay_cannot_account_for_a_different_missing_publication() {
+    let (tap, frames) = receive_rtp(SessionOptions::ordered(), |socket| {
+        send_pps_tail(socket, false)
+    })
+    .await;
+    let mut acc = LiveSessionAccumulator::new("rtsp", analyzer_inputs::formats::RTSP);
+    for (now, event) in tap.snapshot() {
+        if !matches!(
+            &event,
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                frame_seq: 2..=4,
+                ..
+            })
+        ) {
+            acc.push_tap_event(now, event);
+        }
+    }
+    for frame in frames {
+        match frame.frame_seq {
+            2 => {
+                // One publication delivered twice.
+                acc.push_media_frame(frame.clone());
+                acc.push_media_frame(frame);
+            }
+            4 => {} // A second publication never delivered.
+            _ => acc.push_media_frame(frame),
+        }
+    }
+    let session = acc.snapshot().unwrap();
+    let last = FrameId(5);
+    assert_eq!(session.rtp_parameter_record(last).unwrap().revision, 3);
+    assert!(session.avc_decoder_parameters(last).is_none());
+    assert!(
+        session
+            .presentation()
+            .sample_for_record(last)
+            .unwrap()
+            .configuration
+            .is_none()
+    );
 }

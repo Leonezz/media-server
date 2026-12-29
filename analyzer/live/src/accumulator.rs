@@ -462,6 +462,14 @@ impl HttpProgress {
     }
 }
 
+#[derive(Default)]
+struct VideoState {
+    demuxed: DemuxedVideo,
+    // LiveBacklog only retains the latest header. The sequence identifies
+    // the original delivery even when another publication has identical bytes.
+    rtp_configuration: Option<(u64, FrameId)>,
+}
+
 /// Incrementally index a single capture. The client supplies actual FLV tags for
 /// HTTP-FLV. Other transports retain packets and reconstructed media separately.
 pub struct LiveSessionAccumulator {
@@ -495,7 +503,7 @@ pub struct LiveSessionAccumulator {
     lineage: Lineage,
     video_track_idx: Option<usize>,
     rtsp_video_tracks: HashMap<String, TrackId>,
-    video_states: HashMap<TrackId, DemuxedVideo>,
+    video_states: HashMap<TrackId, VideoState>,
     audio_track_idx: Option<usize>,
     audio: analyzer_inputs::DemuxedAudio,
     sig_track_idx: Option<usize>,
@@ -2858,10 +2866,13 @@ impl LiveSessionAccumulator {
             },
         );
 
+        let mut replay = None;
         match item.frame {
             video @ (StreamMediaFrame::VideoConfig { .. } | StreamMediaFrame::Video { .. }) => {
                 let input = VideoInput::from_frame(&video).expect("matched video");
                 let codec = input.codec(&self.draft);
+                let tid = self.video_track(&codec, video.video_layer().map(str::to_owned));
+                let state = self.video_states.entry(tid).or_default();
                 if matches!(
                     codec,
                     analyzer_inputs::codecs::AVC | analyzer_inputs::codecs::HEVC
@@ -2872,18 +2883,27 @@ impl LiveSessionAccumulator {
                         .as_ref()
                         .is_some_and(|source| source.protocol == analyzer_inputs::protocols::WHEP))
                 {
-                    // Missing tap data is not proof of an SDP configuration.
-                    self.draft
-                        .container_configs
-                        .record_rtp_parameters(frame_id, None);
+                    if matches!(video, StreamMediaFrame::VideoConfig { .. }) {
+                        if let Some((seq, original)) = state.rtp_configuration
+                            && seq == item.frame_seq
+                        {
+                            replay = Some(original);
+                        } else {
+                            state.rtp_configuration = Some((item.frame_seq, frame_id));
+                        }
+                    }
+                    let configs = &mut self.draft.container_configs;
+                    if let Some(original) = replay {
+                        configs.record_rtp_replay(frame_id, original);
+                    } else {
+                        configs.record_rtp_parameters(frame_id, None);
+                    }
                 }
-                let tid = self.video_track(&codec, video.video_layer().map(str::to_owned));
-                let record = self.video_states.entry(tid).or_default().index(
-                    &mut self.draft,
-                    frame_id,
-                    input,
-                    |bytes| self.wire_buf.append(bytes),
-                );
+                let record = state
+                    .demuxed
+                    .index(&mut self.draft, frame_id, input, |bytes| {
+                        self.wire_buf.append(bytes)
+                    });
                 let track = &mut self.draft.tracks[tid.0 as usize];
                 if let Some(configuration) = record.configuration {
                     track.decoder_config = Some(configuration);
@@ -2967,8 +2987,10 @@ impl LiveSessionAccumulator {
             }
         }
         self.lineage.accepted = Some((item.frame_seq, frame_id));
-        self.lineage.frames.entry(item.frame_seq).or_default().frame = Some(frame_id);
-        self.resolve_frame(item.frame_seq);
+        if replay.is_none() {
+            self.lineage.frames.entry(item.frame_seq).or_default().frame = Some(frame_id);
+            self.resolve_frame(item.frame_seq);
+        }
     }
 
     pub(crate) fn finish_recording(

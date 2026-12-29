@@ -98,19 +98,40 @@ impl RtpParameterRecord {
     }
 }
 
-/// None within the map is an RTP delivery awaiting its FrameLineage event.
+/// A replay is a second delivery of the same receiver output. Its sole
+/// FrameLineage can arrive before or after either delivery.
+#[derive(Clone, Debug)]
+enum Delivery {
+    Awaiting,
+    Observed(Arc<RtpParameterRecord>),
+    Replay(FrameId),
+}
+
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RtpRecords(imbl::HashMap<FrameId, Option<Arc<RtpParameterRecord>>>);
+pub(crate) struct RtpRecords(imbl::HashMap<FrameId, Delivery>);
 
 impl ContainerConfigs {
     pub fn record_rtp_parameters(&mut self, id: FrameId, record: Option<RtpParameterRecord>) {
-        self.rtp_parameters.0.insert(id, record.map(Arc::new));
+        let delivery = record.map_or(Delivery::Awaiting, |r| Delivery::Observed(Arc::new(r)));
+        self.rtp_parameters.0.insert(id, delivery);
+    }
+
+    /// The sink redelivered the original configuration with the same producer sequence.
+    pub fn record_rtp_replay(&mut self, id: FrameId, original: FrameId) {
+        self.rtp_parameters.0.insert(id, Delivery::Replay(original));
     }
 }
 
 impl RtpRecords {
     pub(crate) fn record(&self, frame: FrameId) -> Option<&RtpParameterRecord> {
-        self.0.get(&frame)?.as_deref()
+        let original = match self.0.get(&frame)? {
+            Delivery::Replay(id) => self.0.get(id)?,
+            delivery => delivery,
+        };
+        match original {
+            Delivery::Observed(record) => Some(record),
+            _ => None,
+        }
     }
 
     pub(crate) fn contains(&self, id: FrameId) -> bool {
@@ -133,7 +154,7 @@ impl RtpRecords {
         frame: &MediaFrame,
         declaration: ParameterDeclaration,
     ) -> Option<&RtpParameterSource> {
-        let Some(record) = self.0.get(&frame.id)? else {
+        let Delivery::Observed(record) = self.0.get(&frame.id)? else {
             return Some(&RtpParameterSource::NotCaptured);
         };
         if record.publication() || declaration.unit.is_none() {
@@ -175,6 +196,9 @@ pub(crate) enum Boundary {
 #[derive(Debug, Clone, Default)]
 pub(super) struct RtpTrack {
     last: Option<FrameId>,
+    /// Complete configuration frames delivered since the last observed revision.
+    /// Their bytes are usable even when their individual numbers are unknown.
+    unobserved_publications: u64,
     candidate: ParameterSnapshot,
     active: Option<ParameterSnapshot>,
 }
@@ -222,21 +246,54 @@ impl ParameterTimeline {
         self.rtp = Some(track);
         boundary
     }
+}
 
-    fn observe_delivered(&mut self, input: RecordContext<'_>) {
+impl RtpTrack {
+    /// SDP and unobserved publications both supply a complete decoder record.
+    /// Only the former has an established origin for its declarations.
+    fn delivered_configuration(
+        &mut self,
+        timeline: &mut ParameterTimeline,
+        input: RecordContext<'_>,
+        update: ConfigurationUpdate,
+    ) {
+        let frame = input.frame;
+        if let Some(unit) = input.children().find(|unit| is_parameter_unit(&unit.kind)) {
+            timeline.observe(update, input.source, unit);
+            self.active = timeline
+                .snapshot(frame.id, frame.payload_range.start)
+                .cloned();
+        } else {
+            timeline.discontinuity(frame.id);
+            self.active = None;
+        }
+        self.candidate = self.active.clone().unwrap_or_default();
+    }
+
+    fn unobserved(&mut self, timeline: &mut ParameterTimeline, input: RecordContext<'_>) {
+        let frame = input.frame;
+        timeline.awaiting_sources.insert(frame.id);
+        self.detach(|_| false);
+        if frame.kind == crate::FrameKind::Config {
+            self.unobserved_publications += 1;
+            self.delivered_configuration(timeline, input, ConfigurationUpdate::Replace);
+            return;
+        }
+        // The last boundary in the timeline can be a pending tail. Without
+        // a selection, only the last delivered decoder bytes are established.
+        timeline.record_frame(frame.id, 0, self.visible().clone());
         for unit in input
             .children()
             .filter(|unit| is_parameter_unit(&unit.kind))
         {
-            self.observe(ConfigurationUpdate::Merge, input.source, unit);
-            if input.frame.kind == crate::FrameKind::Config {
-                break;
-            }
+            timeline.observe(ConfigurationUpdate::Merge, input.source, unit);
         }
+        self.candidate = timeline
+            .snapshot(frame.id, frame.payload_range.end)
+            .cloned()
+            .unwrap_or_default();
     }
-}
 
-impl RtpTrack {
     fn observe(
         &mut self,
         timeline: &mut ParameterTimeline,
@@ -244,25 +301,19 @@ impl RtpTrack {
         records: &RtpRecords,
     ) -> Boundary {
         let frame = input.frame;
-        let Some(record) = records.record(frame.id) else {
-            // Loss of an observation cannot interrupt the media stream or
-            // erase the table identity needed to detect a later replacement.
-            timeline.awaiting_sources.insert(frame.id);
-            self.detach(|_| false);
-            if let Some(mut next) = timeline.snapshot(frame.id, 0).cloned() {
-                next.slots.clear();
-                timeline.record_frame(frame.id, 0, next);
+        let record = match records.0.get(&frame.id) {
+            Some(Delivery::Observed(record)) => record.as_ref(),
+            Some(Delivery::Replay(_)) => {
+                // Expose the decoder snapshot without installing the header
+                // or applying the producer's decisions a second time.
+                timeline.record_frame(frame.id, 0, self.visible().clone());
+                return Boundary::Continuous;
             }
-            timeline.observe_delivered(input);
-            self.candidate = timeline
-                .snapshot(frame.id, frame.payload_range.end)
-                .cloned()
-                .unwrap_or_default();
-            if frame.kind == crate::FrameKind::Config {
-                // These bytes are usable but have no known publication number.
-                self.active = None;
+            _ => {
+                // Preserve the table identity to detect a later replacement.
+                self.unobserved(timeline, input);
+                return Boundary::Continuous;
             }
-            return Boundary::Continuous;
         };
         let previous = self.last.and_then(|id| records.record(id));
         let mut boundary = match previous {
@@ -273,8 +324,9 @@ impl RtpTrack {
         };
         let previous = previous.filter(|_| boundary != Boundary::Reset);
         let revision = previous.map_or(0, |p| p.revision);
-        let missing_publication =
-            revision.checked_add(u64::from(record.publication())) != Some(record.revision);
+        let delivered =
+            std::mem::take(&mut self.unobserved_publications) + u64::from(record.publication());
+        let missing_publication = revision.checked_add(delivered) != Some(record.revision);
         let missed = missing_publication
             || previous.map_or(0, |p| p.commits.end) != record.commits.start
             || (record.selected_after.is_none()
@@ -290,7 +342,7 @@ impl RtpTrack {
                 .changes
                 .iter()
                 .any(|change| !change.source.is_complete());
-        if missing_publication && self.active.is_some() {
+        if missing_publication {
             boundary = Boundary::Reset;
         }
         if boundary == Boundary::Reset {
@@ -302,12 +354,9 @@ impl RtpTrack {
         }
         self.last = Some(frame.id);
         if record.publication() && record.commits.end == 0 && !record.omitted {
-            // SDP seeds the initial table without an in-band installation.
-            timeline.observe_delivered(input);
-            self.active = timeline
-                .snapshot(frame.id, frame.payload_range.start)
-                .cloned();
-            self.candidate = self.active.clone().unwrap_or_default();
+            // The first emitted decoder record can repeat the SDP seed.
+            // Preserve its owners when no in-band installation intervened.
+            self.delivered_configuration(timeline, input, ConfigurationUpdate::Merge);
         } else {
             incomplete |= !self.project(timeline, input, record);
         }
