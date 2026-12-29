@@ -3,9 +3,9 @@
 use super::{
     VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
-        BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, PuSei, SliLayer,
-        TimingOls, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
-        check_pu_order, pic_size_in_ctbs,
+        BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DrapTargets, PuSei,
+        SliLayer, TimingOls, aud_unit, check_after_ph, check_au_size, check_aud,
+        check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
@@ -77,6 +77,7 @@ pub(super) struct PhysicalPu {
 /// one actually referenced by its first picture, even if the following
 /// picture has already replaced a slot in the splitter.
 pub struct VvcPhysicalAccessUnit<T> {
+    pub(super) drap: DrapTargets,
     pub(super) crei_active: bool,
     pub(super) timing: TimingIndex,
     pub(super) units: Vec<(VvcNalUnit, T)>,
@@ -302,7 +303,7 @@ impl SourceSequence {
                     timing.push(
                         pu.start + index,
                         contents
-                            .observe_fields(n, |whole, info| {
+                            .observe_fields(n, pu.start + index - discarded, |whole, info| {
                                 // One retained source per layer, even for nested
                                 // messages addressing PUs other than their owner.
                                 let fresh = whole & layers & !bound;
@@ -316,7 +317,7 @@ impl SourceSequence {
                 }
             }
         }
-        let nesting = contents.finish(&units).map_err(|(tag, error)| {
+        let (nesting, drap) = contents.finish(&units).map_err(|(tag, error)| {
             at(tag);
             error
         })?;
@@ -401,6 +402,7 @@ impl SourceSequence {
             index(pu.unwrap_or(&pictures[0]).layer)
         });
         Ok(VvcPhysicalAccessUnit {
+            drap,
             crei_active: self.declarations.crei_active(),
             timing,
             units,

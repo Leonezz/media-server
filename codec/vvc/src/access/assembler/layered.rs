@@ -399,6 +399,12 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 output: self.plan.is_output_layer(pu.layer),
             });
         }
+        for entry in &entries {
+            if let Err((index, error)) = au.drap.check_slices(&entry.picture) {
+                at(&units[index].1);
+                return Err(error);
+            }
+        }
         let position = VvcAssemblyPosition(Arc::new(()));
         Ok(VvcLayeredAccessUnit {
             timing,

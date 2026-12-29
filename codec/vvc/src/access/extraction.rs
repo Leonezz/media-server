@@ -496,7 +496,7 @@ impl VvcIndependentSubBitstream {
                 }
                 // §§3.10, D.2.2 apply before §C.6 can remove either side.
                 if matches!(nal.syntax(), VvcSyntax::Sei(_)) {
-                    contents.observe(nal)?;
+                    contents.observe_fields(nal, index, |_, _| {})?;
                     if h.nal_unit_type.requires_preceding_vcl() {
                         let vcl = previous.ok_or_else(|| {
                             VvcCodecError::picture("suffix SEI without preceding VCL")
@@ -573,6 +573,7 @@ impl VvcIndependentSubBitstream {
         if let (Some(dci), Some(h)) = (first_dci, previous) {
             check_non_vcl_header(dci, h.nuh_layer_id, h.temporal_id())?;
         }
+        contents.drap.check_whole().map_err(|(_, error)| error)?;
         // This stand-alone entry has one source AU. Check its declarations
         // before dropping any NAL. The splitter owns the cross-AU history.
         CvsDeclarations::from_au(units, all_idr).map_err(|(_, e)| e)?;

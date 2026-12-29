@@ -1233,6 +1233,52 @@ mod picture_timing;
 mod subpicture;
 
 #[test]
+fn dependent_rap_lookup_keeps_the_original_offsets_and_placement() {
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(skip);
+        raw.extend([42, 4, 0, 0, 1, 2]); // one EPB before the nested signals
+        let start = raw.len() as u32;
+        raw.extend([133, 3, 0x30, 145, 0]); // zero bytes at the wrapper end
+        raw.extend([133, 9, 0x18, 206, 6, 0xff, 0xff, 0x80, 0, 0, 0, 0x80]);
+        let report = inspect(Prefix, &rbsp_vec_to_ebsp_bytes(raw));
+        let sei = report.parsed.unwrap();
+        let mut signals = sei.layer_payloads(2).map(|(h, offset, layers, _)| {
+            (
+                offset - start,
+                layers & 0xf,
+                sei.dependent_rap_at(h, offset).unwrap(),
+            )
+        });
+        assert_eq!(signals.next(), Some((5, 12, VvcDependentRap::Drap)));
+        let Some((10, 4, VvcDependentRap::Extended(info))) = signals.next() else {
+            panic!("expected the second wrapper's EDRAP")
+        };
+        assert_eq!(info.edrap_rap_id_minus1, u16::MAX);
+        assert!(info.edrap_leading_pictures_decodable_flag);
+        assert_eq!(info.reference_ids(), [0]);
+        assert_eq!(signals.next(), None);
+        if skip == 0 {
+            assert!(sei.omitted_picture_signals.is_empty());
+            let id = node(&report.tree, "edrap_rap_id_minus1");
+            assert_eq!(id.span.start, BitPos::new(start + 11, 0));
+            assert_eq!(id.span.effective_bits, 16);
+            assert_eq!(report.tree.node_at_bit(id.span.start), BitHit::Node(id.id));
+        } else {
+            assert_eq!(sei.omitted_picture_signals.len(), 2);
+        }
+    }
+    for (placement, raw) in [
+        (Suffix, &[145, 0, 0x80][..]),
+        (Suffix, &[206, 6, 1, 1, 1, 1, 1, 1, 0x80]),
+        (Prefix, &[206, 1, 0x80, 0x80]),
+    ] {
+        let sei = inspect(placement, raw).parsed.unwrap();
+        let m = &sei.messages[0];
+        assert!(sei.dependent_rap_at(m.header, m.rbsp_offset).is_none());
+    }
+}
+
+#[test]
 fn frame_field_lookup_uses_typed_prefix_values_at_the_original_logical_offsets() {
     for skip in [0, MAX_SEI_MESSAGES] {
         let mut raw = [42, 1, 0x55].repeat(skip);
@@ -1254,7 +1300,7 @@ fn frame_field_lookup_uses_typed_prefix_values_at_the_original_logical_offsets()
             (9, 4, VvcSourceScanType::Unspecified)
         ]));
         if skip == 0 {
-            assert!(sei.omitted_frame_fields.is_empty());
+            assert!(sei.omitted_picture_signals.is_empty());
             let scan = node(&report.tree, "ffi_source_scan_type");
             assert_eq!(scan.span.start, BitPos::new(start + 7, 2));
             assert_eq!(scan.span.effective_bits, 2);
@@ -1263,12 +1309,12 @@ fn frame_field_lookup_uses_typed_prefix_values_at_the_original_logical_offsets()
                 BitHit::Node(scan.id)
             );
         } else {
-            assert_eq!(sei.omitted_frame_fields.len(), 2);
+            assert_eq!(sei.omitted_picture_signals.len(), 2);
             assert_eq!(
                 sei.retained_heap_bytes(),
                 buffer_bytes(&sei.messages)
                     + buffer_bytes(&sei.omitted_pu_payloads)
-                    + buffer_bytes(&sei.omitted_frame_fields)
+                    + buffer_bytes(&sei.omitted_picture_signals)
                     + sei.omitted_targets.as_ref().unwrap().heap_bytes()
             );
         }

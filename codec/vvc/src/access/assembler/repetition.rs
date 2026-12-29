@@ -7,7 +7,8 @@ pub(in crate::access) use declarations::CvsDeclarations;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcTimingContext,
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSyntax,
+    access::{VvcTimingContext, layers::bit},
 };
 use bytes::Bytes;
 use codec_h26x::{
@@ -328,6 +329,69 @@ impl CvsNesting {
     }
 }
 
+/// H.266 D.12.4 and D.12.8. Physical headers suffice for whole-picture
+/// indications. A partial target requires the actual SH, which is only
+/// available in the independent or layered PU assembler.
+#[derive(Default)]
+pub(in crate::access) struct DrapTargets {
+    ineligible: u64,
+    sources: HashMap<(u8, Option<u16>), usize>,
+}
+
+impl DrapTargets {
+    fn insert(&mut self, mut layers: u64, whole: u64, ids: &[u16], index: usize) {
+        // The same expansion as Content::add. Duplicates share one source.
+        while layers != 0 {
+            let layer = layers.trailing_zeros() as u8;
+            layers &= layers - 1;
+            if whole & (1u64 << layer) != 0 {
+                self.sources.entry((layer, None)).or_insert(index);
+            } else {
+                for &id in ids {
+                    self.sources.entry((layer, Some(id))).or_insert(index);
+                }
+            }
+        }
+    }
+
+    pub(in crate::access) fn check_whole(&self) -> Result<(), (usize, VvcCodecError)> {
+        if let Some(source) = self
+            .sources
+            .iter()
+            .filter_map(|(&(layer, id), &index)| {
+                (id.is_none() && self.ineligible & (1u64 << layer) != 0).then_some(index)
+            })
+            .min()
+        {
+            return Err((source, Self::error()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_slices(
+        &self,
+        picture: &super::Picture,
+    ) -> Result<(), (usize, VvcCodecError)> {
+        let header = picture.header;
+        if self.sources.is_empty() || self.ineligible & bit(header.nuh_layer_id) == 0 {
+            return Ok(());
+        }
+        for slice in &picture.slices {
+            if (slice.nal_unit_type != VvcNaluType::TrailNut || header.temporal_id() != 0)
+                && let Some(id) = slice.sh_subpic_id
+                && let Some(&index) = self.sources.get(&(header.nuh_layer_id.get(), Some(id)))
+            {
+                return Err((index, Self::error()));
+            }
+        }
+        Ok(())
+    }
+
+    fn error() -> VvcCodecError {
+        VvcCodecError::picture("DRAP or EDRAP requires TRAIL at temporal ID zero")
+    }
+}
+
 pub(in crate::access) struct AuSei<'a> {
     nesting: CvsNesting,
     same_timing: bool,
@@ -336,6 +400,7 @@ pub(in crate::access) struct AuSei<'a> {
     single: u64,
     pending: Option<Pending<'a>>,
     content: Content,
+    pub(in crate::access) drap: DrapTargets,
 }
 
 impl<'a> AuSei<'a> {
@@ -367,6 +432,7 @@ impl<'a> AuSei<'a> {
             single,
             pending: None,
             content: Content::default(),
+            drap: DrapTargets::default(),
         }
     }
 
@@ -398,7 +464,17 @@ impl<'a> AuSei<'a> {
     pub(in crate::access) fn finish<T>(
         self,
         units: &[(VvcNalUnit, T)],
-    ) -> Result<CvsNesting, (&T, VvcCodecError)> {
+    ) -> Result<(CvsNesting, DrapTargets), (&T, VvcCodecError)> {
+        if let Err((i, error)) = self.drap.check_whole() {
+            // Sources address the committed order. On failure map back
+            // through discarded NALs to the actual physical SEI.
+            let (_, tag) = units
+                .iter()
+                .filter(|(n, _)| !n.must_discard())
+                .nth(i)
+                .expect("SEI source in AU");
+            return Err((tag, error));
+        }
         if let Some(pictures) = &self.timing.pictures
             && let Err((nal, error)) = pictures.check_display()
         {
@@ -421,18 +497,22 @@ impl<'a> AuSei<'a> {
                 .expect("picture has VCL");
             (tag, error)
         })?;
-        Ok(self.nesting)
+        Ok((self.nesting, self.drap))
     }
 
     pub(in crate::access) fn observe_vcl(&mut self, h: crate::VvcNaluHeader, delayed_gdr: bool) {
+        if h.nal_unit_type != VvcNaluType::TrailNut || h.temporal_id() != 0 {
+            self.drap.ineligible |= bit(h.nuh_layer_id);
+        }
         self.timing.vcl(h, delayed_gdr);
     }
 
+    #[cfg(test)]
     pub(in crate::access) fn observe(
         &mut self,
         nal: &'a VvcNalUnit,
     ) -> VvcCodecResult<Option<VvcTimingContext>> {
-        self.observe_fields(nal, |_, _| {})
+        self.observe_fields(nal, 0, |_, _| {})
     }
 
     /// Only whole-picture signals can establish an output-order pair.
@@ -440,6 +520,7 @@ impl<'a> AuSei<'a> {
     pub(in crate::access) fn observe_fields(
         &mut self,
         nal: &'a VvcNalUnit,
+        index: usize,
         mut field: impl FnMut(u64, VvcFieldInfo),
     ) -> VvcCodecResult<Option<VvcTimingContext>> {
         let VvcSyntax::Sei(messages) = nal.syntax() else {
@@ -467,14 +548,14 @@ impl<'a> AuSei<'a> {
             if layers == 0 {
                 continue;
             }
+            let whole = if ids.is_empty() {
+                layers
+            } else {
+                layers & self.single
+            };
             if let Some(info) = messages.frame_field_at(header, offset)
                 && let Some(pictures) = &mut self.timing.pictures
             {
-                let whole = if ids.is_empty() {
-                    layers
-                } else {
-                    layers & self.single
-                };
                 pictures.frame_field(layers, whole, info, nal)?;
                 if whole != 0
                     && let VvcPictureStructure::Field(info) = info.structure
@@ -502,11 +583,17 @@ impl<'a> AuSei<'a> {
                     layers,
                     ids,
                 });
-                continue;
             }
-            let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
-            self.content
-                .add(header.kind, data, layers, self.single, ids)?;
+            if self.pending.is_none() {
+                let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
+                self.content
+                    .add(header.kind, data, layers, self.single, ids)?;
+            }
+            // Content::add has bounded expansion. A lone pending message
+            // has at most 56 assigned layers and 1000 subpicture IDs.
+            if messages.dependent_rap_at(header, offset).is_some() {
+                self.drap.insert(layers, whole, ids, index);
+            }
         }
         Ok(timing)
     }

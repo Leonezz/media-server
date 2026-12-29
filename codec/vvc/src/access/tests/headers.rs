@@ -228,6 +228,16 @@ fn mixed_subpictures_never_promote_a_partial_idr_to_random_access() {
     inspect(&au);
     assert_eq!(au.slices()[0].nal_unit_type, IdrNLp);
     assert_eq!(au.slices()[1].nal_unit_type, TrailNut);
+    // D.6.2: only subpicture 1 is TRAIL. The first VCL is an IDR
+    // belonging to subpicture 3, outside that indication's scope.
+    for (id, accepted) in [(1, true), (3, false)] {
+        let mut scoped = nals.clone();
+        scoped.insert(4, prefix(0, vec![133, 4, 0x5a, (id << 6) | 0x20, 145, 0]));
+        assert_eq!(VvcAccessUnit::try_new(None, scoped).is_ok(), accepted);
+    }
+    let mut whole = nals.clone();
+    whole.insert(4, prefix(0, vec![145, 0]));
+    assert!(VvcAccessUnit::try_new(None, whole).is_err());
     assert_eq!(au.random_access(), VvcRandomAccess::None);
     assert!(!au.can_start_stream());
     assert!(

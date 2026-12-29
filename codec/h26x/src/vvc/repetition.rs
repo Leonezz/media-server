@@ -3,8 +3,8 @@
 
 use super::{
     MAX_SEI_DETAIL_HEAP_BYTES, PrefixSyntax, VvcBufferingPeriod, VvcDecodingUnitPrefix,
-    VvcFrameFieldInfo, VvcScalableNesting, VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui,
-    nesting,
+    VvcExtendedDrap, VvcFrameFieldInfo, VvcPayloadSyntax, VvcScalableNesting, VvcSei,
+    VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui, nesting,
 };
 use crate::{SeiData, SeiPayload};
 use std::{ops::Range, sync::Arc};
@@ -62,6 +62,35 @@ impl Period {
     }
 }
 
+/// H.274 §§8.11 and 8.24. Both indications describe a dependent picture.
+/// Neither establishes an independently decodable entry point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcDependentRap {
+    Drap,
+    Extended(VvcExtendedDrap),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PictureSignal {
+    Field(VvcFrameFieldInfo),
+    Rap(VvcDependentRap),
+}
+
+impl PictureSignal {
+    fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
+        match data {
+            SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
+            SeiData::Codec(VvcSeiPayload::DependentRapIndication) => {
+                Some(Self::Rap(VvcDependentRap::Drap))
+            }
+            SeiData::Codec(VvcSeiPayload::ExtendedDrap(info)) => {
+                Some(Self::Rap(VvcDependentRap::Extended(*info)))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl VvcSeiMessages {
     fn buffering_period(&self) -> Option<&VvcBufferingPeriod> {
         match self.first_bp.as_ref()? {
@@ -105,20 +134,44 @@ impl VvcSeiMessages {
         ) {
             return None;
         }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Field(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// A complete dependent RAP message at the logical offset supplied
+    /// by [`Self::layer_payloads`]. A suffix with the same type code is
+    /// reserved, and an incomplete message cannot signal a RAP.
+    pub fn dependent_rap_at(&self, header: SeiPayload, offset: u32) -> Option<VvcDependentRap> {
+        let syntax = VvcSei::Prefix.syntax(header.kind);
+        if !matches!(
+            syntax,
+            VvcPayloadSyntax::DependentRap | VvcPayloadSyntax::Prefix(PrefixSyntax::ExtendedDrap)
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Rap(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    fn picture_signal_at(&self, offset: u32) -> Option<PictureSignal> {
         // Each wrapper starts before its children. Both levels record
         // offsets in the same RBSP. D.6.2 forbids recursive nesting.
         let mut list = self;
         for _ in 0..=1 {
             if let Ok(i) = list
-                .omitted_frame_fields
+                .omitted_picture_signals
                 .binary_search_by_key(&offset, |entry| entry.0)
             {
-                return Some(list.omitted_frame_fields[i].1);
+                return Some(list.omitted_picture_signals[i].1);
             }
             let end = list.messages.partition_point(|m| m.rbsp_offset <= offset);
             let m = list.messages[..end].last()?;
-            if let SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) = &m.data {
-                return (m.rbsp_offset == offset).then_some(*info);
+            if m.rbsp_offset == offset {
+                return PictureSignal::from_data(&m.data);
             }
             list = nested(&m.data)?;
         }
@@ -207,22 +260,15 @@ impl VvcSeiMessages {
             self.keep_declarations(header, offset, data);
             // Keep the parsed fields only when dropping their owning
             // message. Every entry is charged to MAX_PU_PAYLOADS above.
-            match data {
-                SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => {
-                    self.omitted_frame_fields.push((offset, *info));
-                }
-                SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
-                    self.omitted_frame_fields
-                        .extend(sn.nested.messages.iter().filter_map(|m| match &m.data {
-                            SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => {
-                                Some((m.rbsp_offset, *info))
-                            }
-                            _ => None,
-                        }));
-                    self.omitted_frame_fields
-                        .extend_from_slice(&sn.nested.omitted_frame_fields);
-                }
-                _ => {}
+            if let Some(info) = PictureSignal::from_data(data) {
+                self.omitted_picture_signals.push((offset, info));
+            } else if let Some(inner) = nested(data) {
+                self.omitted_picture_signals
+                    .extend(inner.messages.iter().filter_map(|m| {
+                        PictureSignal::from_data(&m.data).map(|info| (m.rbsp_offset, info))
+                    }));
+                self.omitted_picture_signals
+                    .extend_from_slice(&inner.omitted_picture_signals);
             }
             for entry in records(header, offset, data) {
                 self.omitted_pu_payloads.push(entry);

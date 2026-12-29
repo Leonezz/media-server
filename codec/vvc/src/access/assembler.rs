@@ -17,8 +17,8 @@ mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
-    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, PuSei, SliLayer,
-    TimingOls,
+    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DrapTargets, PuSei,
+    SliLayer, TimingOls,
 };
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
@@ -932,7 +932,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 if vcl {
                     contents.observe_vcl(nal.header(), delayed_gdr);
                 } else {
-                    match contents.observe_fields(nal, |_, info| {
+                    match contents.observe_fields(nal, index, |_, info| {
                         field.get_or_insert((index, info));
                     }) {
                         Ok(context) => timing.push(index, context),
@@ -944,7 +944,13 @@ impl<T> VvcAccessUnitAssembler<T> {
                 }
             }
             self.nesting = match contents.finish(&self.units) {
-                Ok(state) => state,
+                Ok((state, drap)) => {
+                    if let Err((i, error)) = drap.check_slices(&picture) {
+                        at(&self.units[i].1);
+                        return Err(error);
+                    }
+                    state
+                }
                 Err((tag, error)) => {
                     at(tag);
                     return Err(error);
