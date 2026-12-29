@@ -66,6 +66,9 @@ fn two_b_pictures_share_both_anchors_and_do_not_replace_them() {
 #[test]
 fn missing_corrupt_and_cancelled_samples_cannot_advance_a_reference_pair() {
     let mut d = decoder(&rectangular_vol(8, 32, 16, false, false));
+    // Keep the B instant strictly earlier than the single future image.
+    let mut only_future = FIRST.to_vec();
+    only_future[4] |= 2 << 1;
     for direction in [Direction::Backward, Direction::Forward] {
         let e = d.decode(EARLY, || false).unwrap_err();
         assert!(matches!(e, VideoError::MissingReference{direction:v} if v==direction));
@@ -73,16 +76,11 @@ fn missing_corrupt_and_cancelled_samples_cannot_advance_a_reference_pair() {
             e.diagnostic().unwrap().code(),
             "mpeg_video.missing_reference"
         );
-        d.decode(
-            if direction == Direction::Backward {
-                FIRST
-            } else {
-                FUTURE
-            },
-            || false,
-        )
-        .unwrap();
+        if direction == Direction::Backward {
+            d.decode(&only_future[..], || false).unwrap();
+        }
     }
+    let mut d = anchors();
     for raw in [EARLY, FIRST, &copy_previous()[..]] {
         for cut in 0..raw.len() {
             assert!(d.decode(&raw[..cut], || false).is_err());

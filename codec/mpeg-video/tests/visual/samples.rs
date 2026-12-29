@@ -150,7 +150,8 @@ fn invalid_or_cancelled_layer_change_preserves_both_references() {
         d.decode(sample(&[&changed, FIRST, END, USER]), || false)
             .is_err()
     );
-    let replacement = sample(&[&changed, FIRST]);
+    // Tick 2 is a valid future instant for the leading B at tick 1.
+    let replacement = sample(&[&changed, &intra(2)]);
     for stop in 1..=5 {
         let mut checks = 0;
         assert!(matches!(
@@ -191,6 +192,140 @@ fn intra(tick: u8) -> Vec<u8> {
     let mut first = FIRST.to_vec();
     first[4] |= tick << 1;
     first
+}
+
+#[test]
+fn a_leading_b_can_predict_only_from_the_future_frame_or_fields() {
+    // FFmpeg, 32x16 Advanced Simple with low_delay=0. A distinct black
+    // frame precedes a closed GOV. The backward B shifts the bar left by
+    // one pixel, or swaps the fields (distinguishable in both chroma planes).
+    // A seek to the I must reproduce that B without the black frame.
+    for (layer, black, step, backward) in [
+        (
+            &b"\0\0\x01\x20\x08\x86\x84\0\x22\x80\x82\x01\x0a\x31"[..],
+            &b"\0\0\x01\xb6\x11\x81\xc6\x08\xf6\xdf\xc6\xdb\x7e"[..],
+            FIRST,
+            &b"\0\0\x01\xb6\x93\x81\x92\x92\xa7\x7f"[..],
+        ),
+        (
+            &b"\0\0\x01\x20\x08\x86\x84\0\x22\x80\x82\x01\x0e\x31"[..],
+            &b"\0\0\x01\xb6\x11\x80\x71\x81\x1e\xdb\xf8\xcd\xb7\xef"[..],
+            FIELD_STEP,
+            &b"\0\0\x01\xb6\x93\x88\x64\xa7\x7a\x77\xbf"[..],
+        ),
+    ] {
+        let mut future = step.to_vec();
+        future[4] |= 2 << 1;
+        for (closed, broken) in [(true, false), (false, true), (false, false)] {
+            let mut d = SampleDecoder::from_config(Bytes::copy_from_slice(layer)).unwrap();
+            let mut timeline = Timeline::from(d.configuration().unwrap().clone());
+            let past = d.decode(sample(&[black]), || false).unwrap();
+            timeline
+                .advance(&check(black, timeline.context()).0)
+                .unwrap();
+            let mut cold = SampleDecoder::from_timeline(timeline).unwrap();
+            let mut first = SampleDecoder::from_config(Bytes::copy_from_slice(layer)).unwrap();
+            let entry = sample(&[&group(0, 0, 0, closed, broken), &future]);
+            for decoder in [&mut d, &mut cold, &mut first] {
+                let anchor = decoder.decode(entry.clone(), || false).unwrap();
+                assert!(!anchor.visible_rows(Luma).eq(past.visible_rows(Luma)));
+                let picture = decoder.decode(sample(&[backward]), || false).unwrap();
+                if step == FIRST {
+                    bar(&anchor, 8);
+                    bar(&picture, 7);
+                } else {
+                    assert!(!picture.visible_rows(Cb).eq(anchor.visible_rows(Cb)));
+                    for component in [Luma, Cb, Cr] {
+                        let rows: Vec<_> = anchor.visible_rows(component).collect();
+                        for (y, row) in picture.visible_rows(component).enumerate() {
+                            assert_eq!(row, rows[y ^ 1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_missing_past_rejects_the_first_dependent_block_without_committing_the_sample() {
+    let mut d = SampleDecoder::from_config(vol().into()).unwrap();
+    d.advance_references(sample(&[&intra(2)]), || false)
+        .unwrap();
+    let mut backward = prefix(1, 1, false, 3);
+    backward.extend([(2, 1), (3, 1), (2, 3)]);
+    for second in [
+        &[(1, 1)][..],
+        &[(2, 1), (1, 1), (1, 1), (3, 2)], // direct with delta (0,+1)
+        &[(2, 1), (4, 1), (2, 3)],
+        &[(2, 1), (2, 1), (4, 15)],
+    ] {
+        let mut bits = backward.clone();
+        bits.extend_from_slice(second);
+        assert!(matches!(
+            d.decode(sample(&[&syntax(0xb6, &bits), END]), || false),
+            Err(VideoError::MissingReference {
+                direction: Direction::Forward
+            })
+        ));
+    }
+    backward.extend([(2, 1), (3, 1), (2, 3)]);
+    for tick in [2, 3] {
+        let mut invalid = backward.clone();
+        invalid[3] = (3, tick);
+        let error = d
+            .decode(sample(&[&syntax(0xb6, &invalid), END]), || false)
+            .unwrap_err();
+        assert_eq!(
+            yams_diagnostics::Diagnostic::diagnostic(&error)
+                .unwrap()
+                .code(),
+            "mpeg_video.invalid"
+        );
+    }
+    let b = syntax(0xb6, &backward);
+    let mut calls = 0;
+    assert!(matches!(
+        d.decode(sample(&[&b, END]), || {
+            calls += 1;
+            calls == 4
+        }),
+        Err(VideoError::Cancelled)
+    ));
+    bar(&d.decode(sample(&[&b]), || false).unwrap(), 8);
+    bar(&d.decode(sample(&[FUTURE]), || false).unwrap(), 2);
+}
+
+#[test]
+fn the_forward_direction_of_field_prediction_still_needs_a_past_image() {
+    let layer = Bytes::from(rectangular_vol(8, 32, 16, true, true));
+    let mut d = SampleDecoder::from_config(layer.clone()).unwrap();
+    let mut future = FIELD_STEP.to_vec();
+    future[4] |= 2 << 1;
+    d.advance_references(sample(&[&future]), || false).unwrap();
+    for fields in [
+        &[(2, 1), (4, 1), (1, 1), (2, 1), (4, 15)][..], // forward
+        &[(2, 1), (2, 1), (1, 1), (4, 5), (8, 255)],    // interpolated
+    ] {
+        let mut bits = prefix(1, 1, true, 3);
+        for _ in 0..2 {
+            bits.extend_from_slice(fields);
+        }
+        let coded = syntax(0xb6, &bits);
+        assert!(matches!(
+            d.decode(sample(&[&coded]), || false),
+            Err(VideoError::MissingReference {
+                direction: Direction::Forward
+            })
+        ));
+        // With a genuine pair of reference images, the same fields must parse.
+        let mut warm = SampleDecoder::from_config(layer.clone()).unwrap();
+        warm.advance_references(sample(&[FIELD_STEP]), || false)
+            .unwrap();
+        warm.advance_references(sample(&[&future]), || false)
+            .unwrap();
+        warm.decode(sample(&[&coded]), || false).unwrap();
+    }
 }
 
 #[test]
