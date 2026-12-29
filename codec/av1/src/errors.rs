@@ -17,6 +17,8 @@ pub enum Av1CodecError {
     InvalidObuSizeOverflow(u64),
     #[error("AV1 metadata_type {0} exceeds 32-bit conformance limit")]
     InvalidMetadataType(u64),
+    #[error("invalid AV1 metadata value {value} for {field}")]
+    InvalidMetadataField { field: &'static str, value: u64 },
     #[error("truncated AV1 OBU: declared {declared_len} bytes, only {remaining} remaining")]
     TruncatedObu {
         declared_len: usize,
@@ -94,6 +96,9 @@ impl Diagnostic for Av1CodecError {
             Self::InvalidObuType(value) => reason!("av1.obu_type", value),
             Self::InvalidObuSizeOverflow(bytes) => reason!("av1.obu_size", bytes),
             Self::InvalidMetadataType(value) => reason!("av1.metadata_type", value),
+            Self::InvalidMetadataField { field, value } => {
+                reason!("av1.metadata_field", field, value)
+            }
             Self::TruncatedObu {
                 declared_len,
                 remaining,
