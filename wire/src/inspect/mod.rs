@@ -463,6 +463,62 @@ mod tests {
     struct DemoRbspSchema;
 
     #[test]
+    fn unary_ones_requires_a_terminator_and_leaves_the_next_word_untouched() {
+        use crate::{BitRead, LsbBitReader, MsbBitReader};
+        let f = DemoRbspSchema::F;
+        let parse = |b: &mut InspectBitReader<OwnedRbspBitReader<&[u8]>>| {
+            b.bits(f.field_a, 23)?;
+            b.unary_ones(f.field_b, 5)
+        };
+        let input = [0, 0, 3, 1, 0xf5];
+        let (r, mut rest) = inspect_rbsp_prefix(DemoRbspSchema::SCHEMA.root, &input, parse);
+        assert_eq!(decode_rbsp(&input, parse).unwrap(), 5);
+        assert_eq!(r.parsed.unwrap(), 5);
+        assert_eq!(r.tree.ebsp_escapes, [2]);
+        let word = r.tree.find_by_path("field_b").unwrap();
+        assert_eq!(word.coding, BitCoding::UnaryOnes);
+        assert_eq!(word.value, SyntaxValue::UInt(5));
+        assert_eq!(word.span.start, BitPos::new(3, 7));
+        assert_eq!(word.span.end, BitPos::new(4, 5));
+        assert_eq!(word.span.effective_bits, 6);
+        assert_eq!(rest.read_bits(3).unwrap(), 5);
+
+        for (raw, status, width) in [
+            (&input[..4], NodeStatus::Truncated, 1),
+            (&[0, 0, 3, 1, 0xfc][..], NodeStatus::Invalid, 6),
+        ] {
+            let (r, mut rest) = inspect_rbsp_prefix(DemoRbspSchema::SCHEMA.root, raw, parse);
+            let error = decode_rbsp(raw, parse).unwrap_err();
+            assert_eq!(r.parsed.unwrap_err().to_string(), error.to_string());
+            let bad = r.tree.find_by_path("field_b").unwrap();
+            assert_eq!(bad.status, status);
+            assert_eq!(bad.span.wire_bits(), width);
+            assert_eq!(r.tree.diagnostics[0].span, bad.span);
+            if status == NodeStatus::Invalid {
+                assert_eq!(rest.read_bits(3).unwrap(), 4);
+            }
+        }
+        let mut msb = MsbBitReader::new(&[0b0110_1111]);
+        let mut lsb = LsbBitReader::new(&[0b1111_0110]);
+        fn check(b: &mut impl BitCursor) {
+            let f = DemoRbspSchema::F;
+            assert_eq!(b.unary_ones(f.field_a, 0).unwrap(), 0);
+            assert_eq!(b.unary_ones(f.field_b, 2).unwrap(), 2);
+            assert!(matches!(
+                b.unary_ones(f.field_b, 0),
+                Err(WireCodecError::ValueOutOfRange {
+                    value: 1,
+                    max: 0,
+                    ..
+                })
+            ));
+            assert!(b.has_bits(3) && !b.has_bits(4));
+        }
+        check(&mut msb);
+        check(&mut lsb);
+    }
+
+    #[test]
     fn vlc_tracks_an_unaligned_word_across_an_escape_and_preserves_failures() {
         let table = crate::VlcTable::<_, 11>::try_new(&[("00000000001", 42u8), ("1", 9)]).unwrap();
         let f = DemoRbspSchema::F;

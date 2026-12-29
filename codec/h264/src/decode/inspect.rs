@@ -338,6 +338,13 @@ impl BitCursor for Paged<'_> {
         .map(|word| word.symbol)
     }
 
+    fn unary_ones(&mut self, field: FieldSpec, max: u32) -> WireCodecResult<u32> {
+        let v = self.source.read_unary_ones(max);
+        self.field(field, BitCoding::UnaryOnes, v, |&v| {
+            SyntaxValue::UInt(v.into())
+        })
+    }
+
     fn ue(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
         let v = self.source.read_ue();
         self.field(field, BitCoding::Ue, v, |&v| SyntaxValue::UInt(v))

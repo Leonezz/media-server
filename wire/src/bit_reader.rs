@@ -118,6 +118,24 @@ pub trait BitRead {
         Ok(())
     }
 
+    /// Count consecutive ones and consume the mandatory terminating zero.
+    /// At the limit the terminator is still required. An additional one
+    /// proves overflow without consuming anything after that bit.
+    fn read_unary_ones(&mut self, max: u32) -> WireCodecResult<u32> {
+        let mut count = 0;
+        while self.read_bit()? {
+            if count == max {
+                return Err(WireCodecError::ValueOutOfRange {
+                    value: u64::from(max) + 1,
+                    min: 0,
+                    max: u64::from(max),
+                });
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// ITU-T H.264 / H.265 unsigned Exp-Golomb `ue(v)` (`0..=u64::MAX - 1`).
     fn read_ue(&mut self) -> WireCodecResult<u64> {
         let mut leading_zeros = 0u32;

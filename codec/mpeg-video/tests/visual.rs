@@ -180,6 +180,7 @@ fn configuration_and_decode_order_have_independent_physical_coordinates() {
         let start = (unit.range.start + 4) * 8;
         assert_eq!(c.macroblocks, start + bits..unit.range.end * 8);
         let path = format!("unit[{index}].video_object_plane");
+        field(&tree, &format!("{path}.modulo_time_base"), start + 2, 1, 0);
         field(
             &tree,
             &format!("{path}.vop_time_increment"),
@@ -309,6 +310,67 @@ fn layer_updates_and_reset_boundaries_never_guess_a_plane_layout() {
     let (back, tree) = check(&[VOL, I].concat(), updated.context());
     assert_eq!(back.context(), ctx);
     assert_eq!(tree.coverage().opaque_ranges, 1);
+}
+
+#[test]
+fn modulo_time_base_has_one_integer_field_including_the_zero_terminator() {
+    let ctx = check(&simple_clock(8), Context::default()).0.context();
+    let path = "unit[0].video_object_plane.modulo_time_base";
+    for n in [0u16, 2, 19, u16::MAX] {
+        let mut vop = vec![(2, 0)];
+        vop.extend(std::iter::repeat_n((1, 1), usize::from(n)));
+        vop.extend([(1, 0), (1, 1), (3, 7), (1, 1), (1, 0)]);
+        let raw = syntax(0xb6, &vop);
+        let (headers, t) = check(&raw, ctx);
+        assert_eq!(plane(&headers, 0).available().unwrap().modulo_time_base, n);
+        field(&t, path, 34, u64::from(n) + 1, n.into());
+        let word = t.find_by_path(path).unwrap();
+        assert_eq!(
+            t.node_at_bit(BitPos::from_total_bits(0, 34 + usize::from(n))),
+            BitHit::Node(word.id)
+        );
+        assert_eq!(
+            t.nodes
+                .iter()
+                .filter(|node| node.name() == "modulo_time_base")
+                .count(),
+            1
+        );
+        field(
+            &t,
+            "unit[0].video_object_plane.vop_time_increment",
+            36 + usize::from(n),
+            3,
+            7,
+        );
+        let mut split = ByteReader::new(split_at(&raw, 5));
+        assert_eq!(Headers::decode_with(&mut split, ctx).unwrap(), headers);
+        assert_eq!(split.remaining(), 0);
+    }
+}
+
+#[test]
+fn unterminated_and_overlong_modulo_time_base_stop_at_the_first_decisive_bit() {
+    let ctx = check(&simple_clock(8), Context::default()).0.context();
+    let mut raw = vec![0, 0, 1, 0xb6, 0x3f];
+    for (extra, status, width) in [
+        (0, NodeStatus::Truncated, 6),
+        (8192, NodeStatus::Invalid, u64::from(u16::MAX) + 1),
+    ] {
+        raw.extend(std::iter::repeat_n(0xff, extra));
+        let t = rejected(&raw, ctx);
+        let node = t
+            .find_by_path("unit[0].video_object_plane.modulo_time_base")
+            .unwrap();
+        assert_eq!(node.status, status);
+        assert_eq!(node.span.start, BitPos::new(4, 2));
+        assert_eq!(node.span.wire_bits(), width);
+        assert!(t.diagnostics.iter().any(|d| d.span == node.span));
+        if status == NodeStatus::Invalid {
+            let e = Headers::decode_with_exact(raw.as_slice(), ctx).unwrap_err();
+            assert_eq!(e.diagnostic().unwrap().code(), "mpeg_video.limit");
+        }
+    }
 }
 
 #[test]
