@@ -12,8 +12,9 @@ pub use vvc::acquisition::{
     VvcIntrinsicParameters, VvcIntrinsicView, VvcMultiviewAcquisitionInfo, VvcRotationElement,
 };
 pub use vvc::annotated_regions::{
-    VvcAnnotatedRegions, VvcAnnotatedRegionsRef, VvcRegionBox, VvcRegionBoxUpdate, VvcRegionFormat,
-    VvcRegionLabel, VvcRegionLabels, VvcRegionObject, VvcRegionSummary, VvcRegionUpdate,
+    VvcAnnotatedRegions, VvcAnnotatedRegionsRef, VvcRegionBox, VvcRegionBoxUpdate,
+    VvcRegionChanges, VvcRegionFormat, VvcRegionLabel, VvcRegionLabels, VvcRegionObject,
+    VvcRegionSummary, VvcRegionUpdate,
 };
 pub use vvc::depth::{
     VvcDepthElement, VvcDepthExponent, VvcDepthParameter, VvcDepthRepresentationInfo,

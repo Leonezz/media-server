@@ -194,7 +194,10 @@ impl VvcSeiMessages {
         self.signal_at(
             offset,
             |list| match list.omitted_signal(offset)? {
-                PictureSignal::Regions(v) => Some(v.map_or(Cancelled, Summary)),
+                PictureSignal::Regions(v) => Some(v.map_or(Cancelled, |summary| Summary {
+                    summary,
+                    changes: list.omitted_regions.as_ref().and_then(|r| r.get(offset)),
+                })),
                 _ => None,
             },
             |data| match data {
@@ -300,7 +303,7 @@ impl VvcSeiMessages {
         &mut self,
         header: SeiPayload,
         offset: u32,
-        data: &SeiData<VvcSeiPayload>,
+        data: &mut SeiData<VvcSeiPayload>,
         omitted: bool,
     ) {
         // D.2.1 and H.274 §8.41.2: a suffix message with the same
@@ -382,6 +385,7 @@ impl VvcSeiMessages {
                 .get_or_insert_with(Default::default)
                 .push(sn, duis);
         }
+        self.keep_regions(offset, data, omitted);
         if omitted {
             self.keep_declarations(header, offset, data);
             // Keep the parsed fields only when dropping their owning

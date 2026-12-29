@@ -7,7 +7,7 @@ use crate::{
     access::{MAX_DPB_PICTURES, OutputSignals},
 };
 use codec_h26x::{
-    VvcAnnotatedRegionsRef, VvcRegionBox, VvcRegionBoxUpdate, VvcRegionFormat, VvcRegionObject,
+    VvcAnnotatedRegionsRef, VvcRegionBox, VvcRegionBoxUpdate, VvcRegionChanges, VvcRegionFormat,
     VvcSeiMessages,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -59,7 +59,7 @@ impl<T> VvcRegions<T> {
 pub enum VvcRegionsState<T> {
     Applied(Arc<VvcRegions<T>>),
     Cancelled,
-    /// Subpicture scope or omitted detail breaks whole-picture knowledge.
+    /// Partial scope or unavailable updates break whole-picture knowledge.
     /// Only an explicit full cancellation or a CVS boundary re-establishes
     /// a known empty table.
     Unknown,
@@ -87,18 +87,11 @@ const _: () = {
     );
 };
 
-#[derive(Debug)]
-struct Changes {
-    format: VvcRegionFormat,
-    labels: Box<[(u8, bool)]>,
-    objects: Box<[VvcRegionObject]>,
-}
-
 #[derive(Clone, Debug)]
 enum Action {
     Cancel,
     Unknown,
-    Update(Arc<Changes>),
+    Update(Arc<VvcRegionChanges>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -111,18 +104,15 @@ impl Queued {
     pub(super) fn capture(signals: OutputSignals<'_>) -> Self {
         let local = signals.regions.map(|(nal, offset, info)| {
             let action = match info {
-                None | Some(VvcAnnotatedRegionsRef::Summary(_)) => Action::Unknown,
+                None | Some(VvcAnnotatedRegionsRef::Summary { changes: None, .. }) => {
+                    Action::Unknown
+                }
                 Some(VvcAnnotatedRegionsRef::Cancelled) => Action::Cancel,
-                Some(VvcAnnotatedRegionsRef::Detail(info)) => Action::Update(Arc::new(Changes {
-                    format: info.summary().format,
-                    labels: info
-                        .labels
-                        .iter()
-                        .flat_map(|l| l.updates.iter())
-                        .map(|u| (u.ar_label_idx, u.ar_label.is_some()))
-                        .collect(),
-                    objects: info.objects.clone(),
-                })),
+                Some(VvcAnnotatedRegionsRef::Detail(info)) => Action::Update(Arc::new(info.into())),
+                Some(VvcAnnotatedRegionsRef::Summary {
+                    changes: Some(changes),
+                    ..
+                }) => Action::Update(Arc::clone(changes)),
             };
             (nal, offset, action)
         });
@@ -134,7 +124,7 @@ impl Queued {
 }
 
 impl<T: Copy> VvcRegions<T> {
-    fn apply(&mut self, message: VvcSeiSource<T>, changes: &Changes) {
+    fn apply(&mut self, message: VvcSeiSource<T>, changes: &VvcRegionChanges) {
         // Each list has at most 255 entries (§8.18.2).
         let source = |i| VvcRegionSource {
             message,

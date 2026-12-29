@@ -95,6 +95,7 @@ pub struct VvcSeiMessages {
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
     omitted_picture_signals: Vec<(u32, repetition::PictureSignal)>,
     omitted_depth: Option<Box<depth::Omitted>>,
+    omitted_regions: Option<Box<annotated_regions::Omitted>>,
     omitted_declarations: Vec<(SeiPayload, u32, VvcSeiDeclaration)>,
     duis: dui::Index,
     first_bp: Option<repetition::Period>,
@@ -191,6 +192,7 @@ impl VvcSeiMessages {
             + buffer_bytes(&self.omitted_pu_payloads)
             + buffer_bytes(&self.omitted_picture_signals)
             + self.omitted_depth.as_ref().map_or(0, |d| d.heap_bytes())
+            + self.omitted_regions.as_ref().map_or(0, |r| r.heap_bytes())
             + self.declaration_bytes()
             + self.duis.heap_bytes()
             + self
@@ -300,7 +302,7 @@ impl VvcSeiMessages {
         let remaining = (self.omitted_messages == 0 && self.messages.len() < MAX_SEI_MESSAGES)
             .then(|| state.budget.checked_sub(detail_bytes(&data)))
             .flatten();
-        self.record_pu_payloads(header, start / 8, &data, remaining.is_none());
+        self.record_pu_payloads(header, start / 8, &mut data, remaining.is_none());
         if let Some(left) = remaining {
             state.budget = left;
             self.messages.push(SeiMessage {

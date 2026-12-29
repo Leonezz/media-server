@@ -17,6 +17,8 @@ const BOX_CANCEL: &[u8] = &[202, 3, 27, 233, 56];
 const LABEL_CANCEL: &[u8] = &[202, 3, 31, 228, 78];
 const EMPTY: &[u8] = &[202, 2, 27, 248];
 const CANCEL: &[u8] = &[202, 1, 0xc0];
+const RPR: &[u8] = include_bytes!("../../../tests/vtm-rpr-p.vvc");
+const LARGE: &[u8] = &[202, 13, 27, 233, 32, 0, 0, 3, 0, 0, 0, 0, 30, 0, 4];
 const GROUPED: &[u8] = include_bytes!("../../../tests/vtm-grouped.vvc");
 
 fn applied(event: &VvcRegionsOutput<usize>) -> &Arc<VvcRegions<usize>> {
@@ -145,8 +147,6 @@ fn assignments_follow_bump_order_and_keep_each_original_update_ordinal() {
 fn inherited_extent_uses_current_pps_and_reports_the_original_sei() {
     // 192x128 -> 96x64 -> 192x128 (4:2:0). Even a zero-width box at
     // x=48 is outside the second picture. Its neighbour (47,31) fits.
-    const RPR: &[u8] = include_bytes!("../../../tests/vtm-rpr-p.vvc");
-    const LARGE: &[u8] = &[202, 13, 27, 233, 32, 0, 0, 3, 0, 0, 0, 0, 30, 0, 4];
     const TINY: &[u8] = &[202, 13, 27, 233, 32, 1, 240, 2, 240, 0, 16, 0, 30, 0, 4];
     let mut order = VvcOutputOrder::default();
     for next in [&[][..], EMPTY, RESTORE] {
@@ -237,7 +237,26 @@ fn nested_sources_address_the_entire_au_and_layers_have_separate_tables() {
 }
 
 #[test]
-fn only_whole_cancellation_or_a_new_cvs_clears_omitted_history() {
+fn omitted_nested_box_still_constrains_the_following_smaller_picture() {
+    // Identical direct and nested updates in the same NAL after the
+    // message limit. The first whole-picture source is the nested one.
+    let mut omitted = [42, 1, 55].repeat(4096);
+    omitted.extend([133, 1 + LARGE.len() as u8, 0x30]);
+    omitted.extend(LARGE);
+    omitted.extend(LARGE);
+    let aus = stream(RPR, &[&omitted], true);
+    let (nal, offset) = aus[0].annotated_regions_update().unwrap();
+    assert_eq!(offset, 4096 * 3 + 5);
+    let mut order = VvcOutputOrder::default();
+    order.observe(&aus[0], 93).unwrap();
+    let mut at = None;
+    let result = order.observe_tracked(&aus[1], 94, |id, signal| at = Some((id, signal)));
+    assert!(result.is_err());
+    assert_eq!(at, Some((93, VvcOrderSignal::AnnotatedRegions(nal))));
+}
+
+#[test]
+fn omitted_identities_keep_sharing_and_sources_without_promoting_subpicture_updates() {
     let mut omitted = [42, 1, 55].repeat(4096);
     let mut nested = vec![133, 1 + FIRST.len() as u8, 0x30];
     nested.extend(FIRST);
@@ -248,14 +267,39 @@ fn only_whole_cancellation_or_a_new_cvs_clears_omitted_history() {
         true,
     );
     assert_eq!(aus[3].annotated_regions_update().unwrap().1, 4096 * 3 + 5);
+    let signals = aus[3].output_signals();
+    let Some((
+        _,
+        _,
+        Some(codec_h26x::VvcAnnotatedRegionsRef::Summary {
+            changes: Some(changes),
+            ..
+        }),
+    )) = signals.regions
+    else {
+        panic!("missing numeric AR changes")
+    };
+    let owners = Arc::strong_count(changes);
+    let queued = crate::output::regions::Queued::capture(signals);
+    assert_eq!(Arc::strong_count(changes), owners + 1);
+    drop(queued);
+    assert_eq!(Arc::strong_count(changes), owners);
     let events = release(&aus);
-    assert!(
-        events[..3]
-            .iter()
-            .all(|e| e.state == VvcRegionsState::Unknown)
+    let first = applied(&events[0]);
+    assert_eq!(first.labels[&3].update, 2);
+    assert_eq!(first.labels[&3].message, events[0].source);
+    assert_eq!(first.labels[&255].update, 1);
+    assert!(first.object(1).unwrap().bounding_box.is_some());
+    // RESTORE updates the tracking source at POC 1, keeping the old
+    // box and label. POC 2 inherits that entire snapshot.
+    assert_eq!(
+        applied(&events[1]).object(1).unwrap().bounding_box,
+        first.object(1).unwrap().bounding_box
     );
+    assert!(Arc::ptr_eq(applied(&events[1]), applied(&events[2])));
     assert_eq!(events[3].state, VvcRegionsState::Cancelled);
-    assert!(applied(&events[4]).object(1).is_some());
+    assert_eq!(applied(&events[4]).labels[&3].message.id, 6);
+    assert_eq!(Arc::strong_count(changes), owners);
     let mut multi = nals(include_bytes!("../../../tests/vtm-subpic-id31.vvc"));
     // A single subpicture ID does not establish whole-picture coverage.
     multi.insert(2, prefix(0, vec![133, 5, 0x5a, 0xe0, 202, 1, 1]));

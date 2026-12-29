@@ -1,7 +1,13 @@
 //! H.274 §8.18 annotated regions. The wire records updates in order.
 //! Inference from prior output and the cropped picture bounds of H.266
 //! §D.12.7 require context outside this payload.
-use super::text::{Text, TextCursor};
+use super::{
+    VvcSeiMessages, VvcSeiPayload, buffer_bytes,
+    repetition::additional,
+    text::{Text, TextCursor},
+};
+use crate::SeiData;
+use std::sync::Arc;
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
 /// H.274 §8.18.2. Only these properties must agree across a CVS.
@@ -25,7 +31,12 @@ pub struct VvcRegionSummary {
 pub enum VvcAnnotatedRegionsRef<'a> {
     Cancelled,
     Detail(&'a VvcAnnotatedRegions),
-    Summary(VvcRegionSummary),
+    /// After detail omission, retain the first numeric delta needed by
+    /// each target. Later repetitions still supply the fixed summary.
+    Summary {
+        summary: VvcRegionSummary,
+        changes: Option<&'a Arc<VvcRegionChanges>>,
+    },
 }
 
 impl VvcAnnotatedRegionsRef<'_> {
@@ -33,7 +44,7 @@ impl VvcAnnotatedRegionsRef<'_> {
         match self {
             Self::Cancelled => None,
             Self::Detail(v) => Some(v.summary()),
-            Self::Summary(s) => Some(s),
+            Self::Summary { summary, .. } => Some(summary),
         }
     }
 }
@@ -147,6 +158,14 @@ fn code(b: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<u8> {
 }
 
 impl VvcAnnotatedRegions {
+    fn format(&self) -> VvcRegionFormat {
+        VvcRegionFormat {
+            occluded: self.ar_occluded_object_flag,
+            partial_present: self.ar_partial_object_flag_present_flag,
+            confidence_bits: self.ar_object_confidence_length_minus1.map(|n| n + 1),
+        }
+    }
+
     pub fn summary(&self) -> VvcRegionSummary {
         let mut minimum_size = (0u32, 0u32);
         for object in &self.objects {
@@ -157,11 +176,7 @@ impl VvcAnnotatedRegions {
             }
         }
         VvcRegionSummary {
-            format: VvcRegionFormat {
-                occluded: self.ar_occluded_object_flag,
-                partial_present: self.ar_partial_object_flag_present_flag,
-                confidence_bits: self.ar_object_confidence_length_minus1.map(|n| n + 1),
-            },
+            format: self.format(),
             minimum_size,
         }
     }
@@ -333,5 +348,136 @@ impl VvcRegionLabel {
             ar_label_idx,
             ar_label,
         })
+    }
+}
+
+/// Numeric delta for H.274 §8.18.2 in syntax order. Applying it never
+/// requires retaining the label strings or reading the RBSP a second time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VvcRegionChanges {
+    pub format: VvcRegionFormat,
+    /// (label ID, assigned), distinguishing an empty label from a deletion.
+    pub labels: Box<[(u8, bool)]>,
+    pub objects: Box<[VvcRegionObject]>,
+}
+
+impl From<&VvcAnnotatedRegions> for VvcRegionChanges {
+    fn from(info: &VvcAnnotatedRegions) -> Self {
+        Self {
+            format: info.format(),
+            labels: info
+                .labels
+                .iter()
+                .flat_map(|l| l.updates.iter())
+                .map(|u| (u.ar_label_idx, u.ar_label.is_some()))
+                .collect(),
+            objects: info.objects.clone(),
+        }
+    }
+}
+
+// A single NAL budget includes the omitted children of retained and
+// omitted wrappers. Each scope can claim each layer only once, and
+// §8.18.2 caps each of the two update lists at 255 entries.
+const LAYERS: u32 = super::nesting::MAX_LAYER_ID as u32 + 1;
+const _: () = {
+    // Include the child list currently being read. Nesting is one level deep.
+    let tables = 2 * LAYERS as usize + 1;
+    assert!(tables * (2 * u8::MAX as usize) <= VvcSeiMessages::MAX_LAYER_TARGETS);
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Omitted {
+    covered: [u64; 2],
+    updates: Vec<(u32, Arc<VvcRegionChanges>)>,
+}
+
+impl Omitted {
+    pub(super) fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + buffer_bytes(&self.updates)
+            + self
+                .updates
+                .iter()
+                .map(|(_, d)| {
+                    2 * size_of::<usize>()
+                        + size_of::<VvcRegionChanges>()
+                        + size_of_val(&*d.labels)
+                        + size_of_val(&*d.objects)
+                })
+                .sum::<usize>()
+    }
+
+    pub(super) fn get(&self, offset: u32) -> Option<&Arc<VvcRegionChanges>> {
+        let i = self.updates.binary_search_by_key(&offset, |e| e.0).ok()?;
+        Some(&self.updates[i].1)
+    }
+}
+
+impl VvcSeiMessages {
+    // D.2.2 requires agreement on intersecting targets. D.6.2 implicitly
+    // applies a subpicture list to a singleton layer, but a multi-subpicture
+    // layer needs a separate whole-picture source. As in the DRI index,
+    // bit zero denotes the containing layer even for an unbound NAL.
+    fn claim_regions(&mut self, additional: u64, scoped: bool) -> Option<&mut Omitted> {
+        let index = self.omitted_regions.get_or_insert_with(Default::default);
+        let covered = &mut index.covered[usize::from(scoped)];
+        // The all-layers sentinel also sets the reserved high bits.
+        let targets = (additional | 1) & ((1u64 << LAYERS) - 1);
+        let fresh = targets & !*covered;
+        *covered |= targets;
+        (fresh != 0).then_some(index)
+    }
+
+    pub(super) fn keep_regions(
+        &mut self,
+        offset: u32,
+        data: &mut SeiData<VvcSeiPayload>,
+        omitted: bool,
+    ) {
+        match data {
+            SeiData::Codec(VvcSeiPayload::AnnotatedRegions(Some(info))) if omitted => {
+                if let Some(index) = self.claim_regions(0, false) {
+                    index
+                        .updates
+                        .push((offset, Arc::new(VvcRegionChanges::from(&*info))));
+                }
+            }
+            SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
+                if !omitted && sn.nested.omitted_regions.is_none() {
+                    return;
+                }
+                let scoped = sn.subpicture_ids().is_some();
+                let targets = additional(sn);
+                if omitted
+                    && let Some((offset, info)) =
+                        sn.nested.messages.iter().find_map(|m| match &m.data {
+                            SeiData::Codec(VvcSeiPayload::AnnotatedRegions(Some(info))) => {
+                                Some((m.rbsp_offset, info))
+                            }
+                            _ => None,
+                        })
+                {
+                    if let Some(index) = self.claim_regions(targets, scoped) {
+                        index.updates.push((offset, Arc::new(info.into())));
+                    }
+                    return;
+                }
+                // D.6.2 forbids recursion. A child list therefore has at
+                // most one numeric delta. Move its Arc when dropping the
+                // wrapper, otherwise charge it only under its own owner.
+                if let Some(local) = sn.nested.omitted_regions.take()
+                    && let Some(index) = self.claim_regions(targets, scoped)
+                {
+                    if omitted {
+                        index.updates.extend(local.updates);
+                    } else {
+                        sn.nested.omitted_regions = Some(local);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }

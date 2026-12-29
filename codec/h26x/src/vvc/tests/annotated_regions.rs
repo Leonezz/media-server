@@ -379,8 +379,7 @@ fn annotated_regions_zero_extents_and_all_confidence_widths_are_exact() {
     }
 }
 
-#[test]
-fn annotated_region_detail_omission_keeps_late_invalid_text_in_the_wire_tree() {
+fn long_labels() -> Vec<u8> {
     // Long labels exhaust the heap allowance before the descriptor count.
     let mut b = MsbBitWriter::new();
     b.write_bits(8, 4).unwrap();
@@ -395,9 +394,14 @@ fn annotated_region_detail_omission_keeps_late_invalid_text_in_the_wire_tree() {
         b.write_bits(8, 0).unwrap();
     }
     b.write_ue(0).unwrap();
+    payload(b)
+}
+
+#[test]
+fn annotated_region_detail_omission_keeps_late_invalid_text_in_the_wire_tree() {
     let cost = 255 * (size_of::<crate::VvcRegionLabel>() + 255);
     let limit = MAX_SEI_DETAIL_HEAP_BYTES / cost;
-    let msg = frame_then_transfer(202, &payload(b));
+    let msg = frame_then_transfer(202, &long_labels());
     let mut bytes = msg[..msg.len() - 4].repeat(limit + 1);
     let mut invalid = FULL.to_vec();
     invalid[12] = 0xff;
@@ -443,7 +447,16 @@ fn annotated_regions_summary_tracks_exact_logical_offsets_through_omitted_wrappe
         if n == 0 {
             assert!(matches!(local, Detail(_)))
         } else {
-            assert_eq!(local, Summary(expected))
+            let Summary {
+                changes: Some(changes),
+                ..
+            } = local
+            else {
+                panic!("{local:?}")
+            };
+            assert_eq!(changes.format, expected.format);
+            assert_eq!(&*changes.labels, &[(3, true), (255, true), (7, false)]);
+            assert_eq!(changes.objects, info(&plain(Prefix, FULL).unwrap()).objects);
         }
         assert!(values.annotated_regions_at(h, offset + 1).is_none());
         let (h, offset, _, _) = payloads.next().unwrap();
@@ -455,4 +468,170 @@ fn annotated_regions_summary_tracks_exact_logical_offsets_through_omitted_wrappe
         let m = &sei.messages[0];
         assert!(sei.annotated_regions_at(m.header, m.rbsp_offset).is_none());
     }
+}
+
+#[test]
+fn omitted_updates_claim_each_layer_once_across_direct_and_nested_sources() {
+    use crate::{VvcAnnotatedRegionsRef::Summary, VvcRegionChanges};
+    let direct = wire_codec::ebsp::unescape_ebsp_to_rbsp(&FULL[..FULL.len() - 1]);
+    let mut raw = [42, 1, 0x59].repeat(MAX_SEI_MESSAGES);
+    raw.extend([202, 1, 0x7f]); // Invalid prefix cannot claim a layer.
+    raw.extend(&*direct);
+    raw.extend(&*direct);
+    // Pair of identical children on layers 0 and 3.
+    raw.extend([133, 74, 8, 0x34]);
+    raw.extend(&*direct);
+    raw.extend(&*direct);
+    // Subpicture IDs on layer zero share a distinct coverage class.
+    for id in [0xe0, 0x60] {
+        raw.extend([133, 38, 0x5a, id]);
+        raw.extend(&*direct);
+    }
+    for _ in 0..2 {
+        raw.extend([133, 37, 0x30]); // All layers.
+        raw.extend(&*direct);
+    }
+    raw.push(0x80);
+    let bytes = rbsp_vec_to_ebsp_bytes(raw);
+    let mut messages = plain(Prefix, &bytes).unwrap();
+    assert_eq!(messages, inspect(Prefix, &bytes).parsed.unwrap());
+    let mut table_bytes = 0;
+    let mut retained = Vec::new();
+    for (h, offset, _, _) in messages.layer_payloads(0) {
+        if let Some(Summary { changes, .. }) = messages.annotated_regions_at(h, offset) {
+            retained.push(changes.is_some());
+            if let Some(change) = changes {
+                table_bytes += size_of::<VvcRegionChanges>()
+                    + 2 * size_of::<usize>()
+                    + size_of_val(&*change.labels)
+                    + size_of_val(&*change.objects);
+            }
+        }
+    }
+    assert_eq!(
+        retained,
+        [true, false, true, false, true, false, true, false]
+    );
+    let bytes = messages.retained_heap_bytes();
+    let index = messages.omitted_regions.take().unwrap();
+    assert_eq!(bytes, messages.retained_heap_bytes() + index.heap_bytes());
+    assert!(index.heap_bytes() >= table_bytes);
+}
+
+fn record(kind: u8, body: &[u8]) -> Vec<u8> {
+    let b = frame_then_transfer(kind, body);
+    wire_codec::ebsp::unescape_ebsp_to_rbsp(&b[..b.len() - 4]).into_owned()
+}
+
+#[test]
+fn nested_heap_omission_shares_the_nal_budget_across_retained_and_omitted_wrappers() {
+    // Leave about 32 KiB for the next child, less than its 255 long
+    // labels. The wrapper still fits if only the numeric delta remains.
+    let n = (MAX_SEI_DETAIL_HEAP_BYTES - 32 * 1024) / size_of::<crate::VvcObjectMask>();
+    let mut b = MsbBitWriter::new();
+    b.write_bits(2, 0).unwrap();
+    b.write_ue(0).unwrap();
+    b.write_ue(15).unwrap();
+    b.write_ue(24).unwrap();
+    b.write_bits(4, 0).unwrap();
+    b.write_bit(true);
+    b.write_ue(n as u64).unwrap();
+    for id in 0..n as u64 {
+        b.write_bits(16, id).unwrap();
+        b.write_bit(true);
+        b.write_bits(32, id).unwrap();
+        b.write_bit(false);
+    }
+    let mut wrapper = vec![0x28]; // all layers and two children
+    wrapper.extend(record(217, &payload(b)));
+    wrapper.extend(record(202, &long_labels()));
+    let pair = record(133, &wrapper).repeat(2);
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x59].repeat(skip);
+        raw.extend(&pair);
+        raw.push(0x80);
+        let values = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+        assert_eq!(values.omitted_messages, if skip == 0 { 1 } else { 2 });
+        let mut ar = values
+            .layer_payloads(0)
+            .filter_map(|(h, offset, _, _)| values.annotated_regions_at(h, offset));
+        let Some(crate::VvcAnnotatedRegionsRef::Summary {
+            changes: Some(c), ..
+        }) = ar.next()
+        else {
+            panic!("lost first numeric delta")
+        };
+        assert_eq!(c.labels.len(), 255);
+        assert!(c.objects.is_empty());
+        assert!(matches!(
+            ar.next(),
+            Some(crate::VvcAnnotatedRegionsRef::Summary { changes: None, .. })
+        ));
+        assert!(ar.next().is_none());
+    }
+}
+
+#[test]
+fn every_assigned_layer_can_claim_both_scope_classes_but_not_reserved_bits() {
+    // This probes the NAL storage bound before the distinct PU-level
+    // repetition checks. Use both maximum-length numeric update lists.
+    let mut body = MsbBitWriter::new();
+    body.write_bits(8, 4).unwrap();
+    for _ in 0..2 {
+        body.write_ue(255).unwrap();
+        for i in 0..255 {
+            body.write_ue(i).unwrap();
+            body.write_bit(true);
+        }
+    }
+    let message = record(202, &payload(body));
+    let mut raw = [42, 1, 0x59].repeat(MAX_SEI_MESSAGES);
+    for scoped in [false, true] {
+        for layer in (0..=crate::vvc::nesting::MAX_LAYER_ID)
+            .map(Some)
+            .chain([None])
+        {
+            let mut b = MsbBitWriter::new();
+            b.write_bit(false);
+            b.write_bit(scoped);
+            b.write_bit(layer.is_none());
+            if let Some(layer) = layer {
+                b.write_ue(u64::from(layer != 0)).unwrap();
+                if layer != 0 {
+                    b.write_bits(6, layer.into()).unwrap();
+                }
+            }
+            if scoped {
+                b.write_ue(0).unwrap();
+                b.write_ue(0).unwrap();
+                b.write_bit(false);
+            }
+            b.write_ue(0).unwrap();
+            let mut wrapper = b.into_vec();
+            wrapper.extend(&message);
+            raw.extend(record(133, &wrapper));
+        }
+    }
+    raw.push(0x80);
+    let values = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+    let mut retained = 0;
+    let mut repeated = 0;
+    for (h, offset, _, _) in values.layer_payloads(0) {
+        let Some(crate::VvcAnnotatedRegionsRef::Summary { changes, .. }) =
+            values.annotated_regions_at(h, offset)
+        else {
+            panic!("expected omitted AR")
+        };
+        if let Some(c) = changes {
+            assert_eq!((c.labels.len(), c.objects.len()), (255, 255));
+            retained += 1;
+        } else {
+            repeated += 1;
+        }
+    }
+    assert_eq!(
+        retained,
+        2 * (usize::from(crate::vvc::nesting::MAX_LAYER_ID) + 1)
+    );
+    assert_eq!(repeated, 2); // all layers adds no assigned target
 }
