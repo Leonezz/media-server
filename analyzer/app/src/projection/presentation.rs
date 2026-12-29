@@ -614,12 +614,7 @@ impl SessionState {
     pub fn alignment_origin(&self) -> Option<(FrameId, i64)> {
         let id = self.aligned_from?;
         let entry = self.navigation.history.previous_frame(id)?;
-        let selection = match entry.analysis.map(|key| key.entity) {
-            Some(AnalysisEntity::Display(id)) => VideoSelection::Display(id),
-            Some(AnalysisEntity::Picture(id)) => VideoSelection::Picture(id),
-            Some(AnalysisEntity::Action(id)) => VideoSelection::Action(id),
-            _ => VideoSelection::Default,
-        };
+        let selection = Self::video_selection(&self.session, entry.analysis, entry.anchor, id);
         Some((
             id,
             VideoStep::at_selection(&self.session, id, selection).at?,
@@ -771,6 +766,54 @@ mod tests {
                 engine.active_tab().video_focus.comparison,
                 Some(crate::VideoComparison::Pinned(from))
             );
+        }
+    }
+
+    #[test]
+    fn alignment_origin_preserves_the_reordered_picture_selected_by_its_slice() {
+        use analyzer_core::EntityAnchor;
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "reordered.ts",
+            demo::build_reordered_vvc_ts(0, true),
+            None,
+        )
+        .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("reordered".into(), None, session)]);
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Video));
+        let session = &engine.active_tab().session;
+        let graph = session.presentation();
+        let trigger = graph
+            .action(graph.display(DisplayEventId(0)).unwrap().trigger)
+            .unwrap()
+            .record;
+        let slice = session.picture_references(trigger).unwrap().slices[0].sub_unit_id;
+        let display = engine.active_tab().video_location("display:0").unwrap().0;
+        let cases = [
+            (
+                AppCommand::SelectAnchor(EntityAnchor::SubUnit(slice)),
+                434_866,
+            ),
+            (
+                AppCommand::SelectAnchor(EntityAnchor::Frame(trigger)),
+                268_033,
+            ),
+            (AppCommand::Locate(display), 268_033),
+        ];
+        for (command, pts) in cases {
+            engine.reduce(command);
+            let position = engine.active_tab().presentation_position().unwrap();
+            assert_eq!(position.1, pts);
+            engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Audio));
+            let tab = engine.active_tab();
+            assert_eq!(tab.analysis_view, AnalysisView::Audio);
+            assert_eq!(tab.alignment_origin(), Some((trigger, pts)));
+            let audio = tab.presentation_position().unwrap();
+            assert_ne!(audio.0, position.0);
+            if pts == 434_866 {
+                assert_eq!(audio.1 - pts, -4_300);
+            }
+            engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Video));
+            assert_eq!(engine.active_tab().presentation_position(), Some(position));
         }
     }
 

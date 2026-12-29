@@ -292,7 +292,8 @@ impl SessionState {
         // picture may have been reconstructed in a different GOP.
         if let StageDataKind::Video { frame_id, meta } = &mut stage
             && let Some(source) =
-                Self::video_selection(session, selection, *frame_id).producer(session, *frame_id)
+                Self::video_selection(session, selection.analysis, selection.anchor, *frame_id)
+                    .producer(session, *frame_id)
             && source.record != *frame_id
             && let Some(frame) = session.frame(source.record)
         {
@@ -316,9 +317,12 @@ impl SessionState {
             .or(self.decoded_audio_frame)
             .or_else(|| self.decode_summary.as_ref().map(|s| s.frame_id));
         let selection = match self.stage_data {
-            StageDataKind::Video { frame_id, .. } => {
-                Self::video_selection(&self.session, &self.selection, frame_id)
-            }
+            StageDataKind::Video { frame_id, .. } => Self::video_selection(
+                &self.session,
+                self.selection.analysis,
+                self.selection.anchor,
+                frame_id,
+            ),
             _ => VideoSelection::Default,
         };
         if target == requested && selection == self.decode_selection {
@@ -340,19 +344,20 @@ impl SessionState {
         }]
     }
 
-    fn video_selection(
+    pub(crate) fn video_selection(
         session: &AnalysisSession,
-        selection: &SelectionState,
+        analysis: Option<analyzer_core::AnalysisKey>,
+        anchor: EntityAnchor,
         frame: FrameId,
     ) -> VideoSelection {
         let graph = session.presentation();
         // The byte anchor of several display events can be the same unit.
         // Only a deliberate unit selection may use its owning action.
-        let action = match selection.analysis.map(|key| key.entity) {
+        let action = match analysis.map(|key| key.entity) {
             Some(AnalysisEntity::Picture(id)) => return VideoSelection::Picture(id),
             Some(AnalysisEntity::Display(id)) => return VideoSelection::Display(id),
             Some(AnalysisEntity::Action(id)) => graph.action(id),
-            _ => match selection.anchor {
+            _ => match anchor {
                 EntityAnchor::SubUnit(id) => graph.action_for_unit(id).filter(|owner| {
                     owner.record == frame
                         && !matches!(owner.kind, ActionKind::Configure(_))
