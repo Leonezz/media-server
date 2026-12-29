@@ -6,6 +6,7 @@ mod traced;
 use std::{borrow::Cow, fmt};
 
 use crate::{
+    EscapedValueWidths,
     bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader},
     errors::{WireCodecError, WireCodecResult},
     inspect::tree::{
@@ -68,6 +69,15 @@ pub trait BitCursor: BitRead {
     #[inline]
     fn truncated_unary(&mut self, _field: FieldSpec, max: u32) -> WireCodecResult<u32> {
         self.read_truncated_unary(max)
+    }
+
+    #[inline]
+    fn escaped_value(
+        &mut self,
+        _field: FieldSpec,
+        widths: EscapedValueWidths,
+    ) -> WireCodecResult<u32> {
+        self.read_escaped_value(widths)
     }
 
     #[inline]

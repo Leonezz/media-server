@@ -1,12 +1,13 @@
 use bytes::Bytes;
 
 use crate::{
+    EscapedValueWidths,
     ebsp::rbsp_vec_to_ebsp_bytes,
     errors::{WireCodecError, WireCodecResult},
 };
 
-/// Endian-agnostic bit-level write contract with built-in ITU-T / AV1 / VPx variable-length
-/// coding primitives (`ue(v)`, `se(v)`, `te(v)`, `uvlc()`, `ns(n)`, `su(n)`).
+/// Endian-agnostic bit-level write contract with ITU-T, MPEG, AV1 and VPx
+/// variable-length coding primitives.
 pub trait BitWrite {
     fn write_bit(&mut self, bit: bool);
 
@@ -115,6 +116,35 @@ pub trait BitWrite {
         } else {
             self.write_ue(value)
         }
+    }
+
+    /// ISO/IEC 23003-3:2020, Table 19. Check the entire value before
+    /// writing even the first escape into an unaligned stream.
+    fn write_escaped_value(
+        &mut self,
+        widths: EscapedValueWidths,
+        mut value: u32,
+    ) -> WireCodecResult<()> {
+        let max = widths.max_value();
+        if value > max {
+            return Err(WireCodecError::ValueOutOfRange {
+                value: value.into(),
+                min: 0,
+                max: max.into(),
+            });
+        }
+        for bits in widths.widths() {
+            if bits == 0 {
+                break;
+            }
+            let escape = (1u32 << bits) - 1;
+            self.write_bits(bits.into(), value.min(escape).into())?;
+            if value < escape {
+                break;
+            }
+            value -= escape;
+        }
+        Ok(())
     }
 
     /// AV1 §4.10.3 `uvlc()` variable-length unsigned 32-bit integer.

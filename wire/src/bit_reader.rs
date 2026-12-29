@@ -1,7 +1,44 @@
 use crate::errors::{WireCodecError, WireCodecResult};
 
-/// Endian-agnostic bit-level read contract with built-in ITU-T / AV1 / VPx variable-length
-/// coding primitives (`ue(v)`, `se(v)`, `te(v)`, `uvlc()`, `ns(n)`, `su(n)`).
+/// Field widths of the MPEG audio `escapedValue(nBits1,nBits2,nBits3)`
+/// code (ISO/IEC 23003-3:2020, Table 19). A zero third width omits the
+/// last increment. The complete value must fit in a u32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EscapedValueWidths([u8; 3]);
+
+impl EscapedValueWidths {
+    pub const fn try_new(first: u8, second: u8, third: u8) -> Option<Self> {
+        if first == 0
+            || second == 0
+            || first >= u32::BITS as u8
+            || second >= u32::BITS as u8
+            || third >= u32::BITS as u8
+        {
+            return None;
+        }
+        let widths = Self([first, second, third]);
+        if widths.capacity() > u32::MAX as u64 {
+            return None;
+        }
+        Some(widths)
+    }
+
+    pub const fn widths(self) -> [u8; 3] {
+        self.0
+    }
+
+    const fn capacity(self) -> u64 {
+        let [a, b, c] = self.0;
+        ((1u64 << a) - 1) + ((1u64 << b) - 1) + ((1u64 << c) - 1)
+    }
+
+    pub const fn max_value(self) -> u32 {
+        self.capacity() as u32
+    }
+}
+
+/// Endian-agnostic bit-level read contract with ITU-T, MPEG, AV1 and VPx
+/// variable-length coding primitives.
 pub trait BitRead {
     fn read_bit(&mut self) -> WireCodecResult<bool>;
 
@@ -124,6 +161,22 @@ pub trait BitRead {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Each all-ones group escapes to the next increment, if present.
+    fn read_escaped_value(&mut self, widths: EscapedValueWidths) -> WireCodecResult<u32> {
+        let mut value = 0;
+        for bits in widths.widths() {
+            if bits == 0 {
+                break;
+            }
+            let part = self.read_u32(bits.into())?;
+            value += part;
+            if part < (1u32 << bits) - 1 {
+                break;
+            }
+        }
+        Ok(value)
     }
 
     /// Signed 32-bit Rice code with an unsigned unary quotient and a

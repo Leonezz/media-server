@@ -957,6 +957,97 @@ mod tests {
     }
 
     #[test]
+    fn escaped_values_keep_every_increment_in_one_codeword() {
+        use crate::{BitWrite, EscapedValueWidths, MsbBitWriter};
+        const WIDTHS: EscapedValueWidths = EscapedValueWidths::try_new(4, 8, 16).unwrap();
+        const VALUES: [u32; 5] = [14, 15, 269, 270, 65_805];
+        // E | F00 | FFE | FFF0000 | FFFFFFF | A
+        let bytes = Bytes::from_static(&[
+            0xef, 0x00, 0xff, 0xef, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xfa,
+        ]);
+        let mut writer = MsbBitWriter::new();
+        for value in VALUES {
+            writer.write_escaped_value(WIDTHS, value).unwrap();
+        }
+        assert!(matches!(
+            writer.write_escaped_value(WIDTHS, 65_806),
+            Err(WireCodecError::ValueOutOfRange { .. })
+        ));
+        writer.write_bits(4, 10).unwrap();
+        assert_eq!(writer.into_bytes(), bytes);
+        fn read(b: &mut impl BitCursor) -> crate::WireCodecResult<u8> {
+            for value in VALUES {
+                assert_eq!(b.escaped_value(IntegerCodes::F.quotient, WIDTHS)?, value);
+            }
+            b.u8_bits(IntegerCodes::F.residual, 4)
+        }
+        let mut plain = OwnedMsbBitReader::new(bytes.clone());
+        assert_eq!(read(&mut plain).unwrap(), 10);
+        assert_eq!(plain.remaining_bits(), 0);
+        let mut c = InspectByteReader::new_root(IntegerCodes::SCHEMA.root, bytes);
+        let parsed = c.msb_fields::<11, _, _, WireCodecError, _>(IntegerCodes::F.codes, read);
+        let report = c.finish(parsed);
+        assert_eq!(report.parsed.unwrap(), 10);
+        let words: Vec<_> = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.coding == BitCoding::EscapedValue(WIDTHS))
+            .collect();
+        assert_eq!(words.len(), VALUES.len());
+        let mut start = 0;
+        for ((node, value), width) in words.iter().zip(VALUES).zip([4, 12, 12, 28, 28]) {
+            assert_eq!(node.span.start.to_wire_bits(), start);
+            assert_eq!(node.span.effective_bits, width);
+            assert_eq!(node.value, SyntaxValue::UInt(value.into()));
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            start = node.span.end.to_wire_bits();
+        }
+        assert_eq!(start, 84);
+    }
+
+    #[test]
+    fn escaped_values_distinguish_a_zero_width_tail_from_a_missing_increment() {
+        use crate::{BitRead, BitWrite, EscapedValueWidths, MsbBitWriter};
+        for (a, b, c) in [(0, 1, 1), (1, 0, 1), (1, 1, 32), (31, 31, 2)] {
+            assert!(EscapedValueWidths::try_new(a, b, c).is_none());
+        }
+        let widths = EscapedValueWidths::try_new(2, 4, 0).unwrap();
+        let mut plain = OwnedMsbBitReader::new([0xfd]);
+        assert_eq!(plain.read_escaped_value(widths).unwrap(), 18);
+        assert_eq!(plain.read_bits(2).unwrap(), 1);
+        let mut writer = MsbBitWriter::new();
+        writer.write_escaped_value(widths, 18).unwrap();
+        assert_eq!(writer.bits_written(), 6);
+        assert_eq!(writer.into_vec(), [0xfc]);
+
+        let widths = EscapedValueWidths::try_new(4, 8, 16).unwrap();
+        for len in 1..4 {
+            let bytes = Bytes::from_static(&[0xff, 0xff, 0xff]).slice(..len);
+            let mut plain = OwnedMsbBitReader::new(bytes.clone());
+            let error = plain.read_escaped_value(widths).unwrap_err();
+            let mut traced = InspectByteReader::new_root(IntegerCodes::SCHEMA.root, bytes);
+            let parsed = traced.msb_bits(IntegerCodes::F.codes, len, |b| {
+                let result = b.escaped_value(IntegerCodes::F.quotient, widths);
+                assert_eq!(
+                    b.logical_bits_read() as usize,
+                    len * 8 - plain.remaining_bits()
+                );
+                result
+            });
+            let report = traced.finish(parsed);
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let node = report.tree.find_by_path("codes.quotient").unwrap();
+            assert_eq!(node.status, NodeStatus::Truncated);
+            assert_eq!(node.span.byte_range(), 0..len);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        }
+    }
+
+    #[test]
     fn truncated_unary_has_no_terminator_at_the_maximum() {
         // 0 | 10 | 110 | nine ones | 1
         let bytes = Bytes::from_static(&[0x5b, 0xff]);
