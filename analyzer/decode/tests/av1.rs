@@ -707,12 +707,12 @@ fn native_monochrome_and_identity_keep_their_actual_planes_across_configuration_
     }
     let rgb = ready(c.decode_frame(&s, FrameId(1)));
     assert_eq!(
-        (rgb.layout(), rgb.matrix()),
+        (rgb.layout(), rgb.matrix().unwrap()),
         (PlaneLayout::Yuv444, YuvMatrix::Identity)
     );
     assert_eq!(rgb.yuv_at(15, 15), Some([81, 90, 240]));
     let pixel = rgb.probe_pixel(15, 15).unwrap();
-    assert_eq!((pixel.r, pixel.g, pixel.b), (240, 81, 90));
+    assert_eq!(pixel.rgb.unwrap(), [240, 81, 90]);
 }
 
 #[test]

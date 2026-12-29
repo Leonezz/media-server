@@ -5,32 +5,24 @@ use rust_i18n::t;
 pub(super) fn sample_values(
     frame: &DecodedVideoFrame,
     pixel: &analyzer_playback::PixelSample,
-) -> (&'static str, String) {
-    if let Some(a) = pixel.alpha {
-        let values = format!(
-            "{}   {}   {}   {} ({}b)",
-            pixel.luma_y, pixel.chroma_u, pixel.chroma_v, a.value, a.bit_depth
-        );
-        match (frame.layout(), frame.matrix().is_identity()) {
-            (PlaneLayout::Monochrome, _) => (
-                "Y, A",
-                format!("{}   {} ({}b)", pixel.luma_y, a.value, a.bit_depth),
-            ),
-            (_, true) => ("G, B, R, A", values),
-            _ => ("Y, Cb, Cr, A", values),
-        }
-    } else if frame.layout() == PlaneLayout::Monochrome {
-        ("Y", pixel.luma_y.to_string())
+) -> (String, String) {
+    let mut names = frame
+        .layout()
+        .components()
+        .iter()
+        .map(|&component| frame.component_name(component))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut values = if frame.layout() == PlaneLayout::Monochrome {
+        pixel.luma_y.to_string()
     } else {
-        (
-            if frame.matrix().is_identity() {
-                "G, B, R"
-            } else {
-                "Y, Cb, Cr"
-            },
-            format!("{}   {}   {}", pixel.luma_y, pixel.chroma_u, pixel.chroma_v),
-        )
+        format!("{}   {}   {}", pixel.luma_y, pixel.chroma_u, pixel.chroma_v)
+    };
+    if let Some(a) = pixel.alpha {
+        names.push_str(", A");
+        values.push_str(&format!("   {} ({}b)", a.value, a.bit_depth));
     }
+    (names, values)
 }
 
 pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElement {
@@ -79,14 +71,14 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                 .whitespace_nowrap()
                 .text_size(m.small)
                 .when_some(sample, |el, (frame, pixel)| {
-                    let swatch = u32::from_be_bytes([0, pixel.r, pixel.g, pixel.b]);
                     let (planes, samples) = sample_values(frame, &pixel);
                     let depth = frame.source_bit_depth();
-                    let values = format!(
-                        "#{swatch:06X} · {planes} ({depth} bit) {samples} · RGB8 ≈ {} {} {}",
-                        pixel.r, pixel.g, pixel.b
-                    );
-                    el.child(
+                    let swatch = pixel.rgb.map(|[r,g,b]|u32::from_be_bytes([0,r,g,b]));
+                    let values = match pixel.rgb {
+                        Some([r,g,b]) => format!("#{r:02X}{g:02X}{b:02X} · {planes} ({depth} bit) {samples} · RGB8 ≈ {r} {g} {b}"),
+                        None => format!("{planes} ({depth} bit) {samples}"),
+                    };
+                    el.when_some(swatch, |el,swatch| el.child(
                         div()
                             .size(px(14.))
                             .flex_none()
@@ -94,7 +86,7 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                             .border_1()
                             .border_color(colors::border_bright())
                             .bg(rgb(swatch)),
-                    )
+                    ))
                     .child(
                         div()
                             .flex_none()

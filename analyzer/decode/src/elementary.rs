@@ -122,6 +122,17 @@ impl<'a> Selection<'a> {
         })
     }
 
+    fn av2_allows_preview(self, s: &AnalysisSession) -> bool {
+        let graph = s.presentation();
+        let action = match self.target.event {
+            Some(event) => graph.display_instruction(event),
+            None => graph.action(self.target.producer),
+        };
+        action
+            .and_then(|a| assemblies(s)?.for_action(a))
+            .is_some_and(|f| analyzer_inputs::ingest::av2_allows_colour_preview(s, f))
+    }
+
     fn supports_thumbnail(self, s: &AnalysisSession) -> bool {
         let p = self.target;
         s.nearest_restart_before(p.record).is_some()
@@ -1029,15 +1040,18 @@ impl Av2 {
             Some(planes) => planes,
             None => av2_planes(&pic, layout, stop)?,
         };
+        let signal = color.map(analyzer_inputs::av2_signal).unwrap_or_default();
+        let conversion =
+            if analyzer_inputs::ingest::av2_allows_colour_preview(input.session, output) {
+                ColorConversion::new(signal, DefaultMatrix::Bt709)
+            } else {
+                ColorConversion::components_only(signal)
+            };
         Ok(Some(Image {
             planes,
             hash: if verify { hash } else { None },
             blocks,
-            color: ColorConversion::new(
-                color.map(analyzer_inputs::av2_signal).unwrap_or_default(),
-                DefaultMatrix::Bt709,
-            )
-            .with_container(analyzer_inputs::ingest::av2_container_color(
+            color: conversion.with_container(analyzer_inputs::ingest::av2_container_color(
                 input.session,
                 output,
             )),
@@ -1222,7 +1236,9 @@ impl PictureDecoder for Av2Decoder {
 
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
         let supported = |selection: Selection<'_>| {
-            selection.supports_thumbnail(s) && Av2Render::resolve(s, selection.target).is_ok()
+            selection.supports_thumbnail(s)
+                && Av2Render::resolve(s, selection.target).is_ok()
+                && selection.av2_allows_preview(s)
         };
         s.frame(id).is_some_and(|f| {
             Selection::new(s, f, DecodePurpose::Thumbnail)
@@ -1240,8 +1256,14 @@ impl PictureDecoder for Av2Decoder {
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
         let colour = Selection::new(s, frame, purpose)?;
-        let alpha = opacity(s, colour)?;
         let thumbnail = matches!(purpose, DecodePurpose::Thumbnail);
+        if thumbnail && !colour.av2_allows_preview(s) {
+            return Err(VideoIssue::Invalid(
+                "AV2 pixel channel declarations do not define an RGB image",
+            )
+            .at(frame.id, "av2.pixi"));
+        }
+        let alpha = opacity(s, colour)?;
         let mut image = av2_replay(
             s,
             colour,

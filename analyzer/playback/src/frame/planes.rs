@@ -563,14 +563,15 @@ mod tests {
             );
             assert!(frame.probe_pixel(3, 0).is_none());
             for bytes in [
-                frame.to_rgba(ChannelView::Rgb),
-                frame.to_bgra(ChannelView::Rgb),
+                frame.to_rgba(ChannelView::Rgb).unwrap(),
+                frame.to_bgra(ChannelView::Rgb).unwrap(),
             ] {
                 assert_eq!([bytes[3], bytes[7], bytes[11]], [0, 128, 255]);
             }
             assert!(
                 frame
                     .to_bgra(ChannelView::LumaY)
+                    .unwrap()
                     .as_chunks::<4>()
                     .0
                     .iter()

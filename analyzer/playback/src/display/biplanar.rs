@@ -85,7 +85,8 @@ impl<'a> BiPlanar420<'a> {
         bounds: DisplayBounds,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Option<DisplaySurface> {
-        let display = color.for_planes(PlaneLayout::Yuv420, self.format.depth(), self.full_range);
+        let display =
+            color.for_planes(PlaneLayout::Yuv420, self.format.depth(), self.full_range)?;
         if cancelled()
             // Neither NV12 nor P010 can retain three full-resolution planes.
             || display.matrix.is_identity()
@@ -160,6 +161,7 @@ mod tests {
         ] {
             let (r, g, b) = color()
                 .for_planes(PlaneLayout::Yuv420, 8, None)
+                .unwrap()
                 .renderer()
                 .rgb(v);
             expected.extend([b, g, r, 255]);
@@ -186,7 +188,10 @@ mod tests {
                 .render(ID, hdr, DisplayBounds::new(2, 2), &mut || false)
                 .unwrap()
                 .into_bgra();
-            let renderer = hdr.for_planes(PlaneLayout::Yuv420, 10, None).renderer();
+            let renderer = hdr
+                .for_planes(PlaneLayout::Yuv420, 10, None)
+                .unwrap()
+                .renderer();
             for (pixel, luma) in bytes.as_chunks::<4>().0.iter().zip([64, 132, 640, 940]) {
                 let (r, g, b) = renderer.rgb([luma, 550, 482]);
                 assert_eq!(pixel, &[b, g, r, 255]);

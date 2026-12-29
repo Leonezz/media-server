@@ -204,6 +204,8 @@ Desktop Analyzer and `yams-probe` with `deep-analysis` use native Rust decoders 
 
 Use `yams-probe query annotations input.vvc` to trace object masks and bounding boxes to their source messages. Use `yams-probe query displays input.vvc` to check rotation, mirroring and sample aspect ratio in display order. For AV2 in MP4, `query displays` shows per-sample pixel aspect ratios and clean apertures in `mp4_visual_groups`. Export as MP4 to keep those groups. To extract a clear AV2 video track with one sample entry, no linked alpha and no required visual groups, use the desktop export dialog or [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b).
 
+For AV2 in MP4, `video pixel` reports native samples with `preview.rgb` set to `null` when the declared channels have no RGB mapping.
+
 [Explore endpoints](https://yams.zhuwenq.cc/en/#protocols) · [Codec and protocol matrix (中文)](docs/reference.md#跨协议实时互转支持矩阵) · [Analyzer inputs and examples (中文)](docs/reference.md#vvc-av2)
 
 ## How it fits together

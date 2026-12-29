@@ -321,14 +321,18 @@ impl Video {
             area.height -= 1;
         }
         if area.height >= 3 {
+            let conversion = match (image.matrix(), image.mapping()) {
+                (Some(matrix), Some(mapping)) => {
+                    format!("{} · {}", matrix.label(), mapping.label())
+                }
+                _ => "RGB —".to_owned(),
+            };
             let meta = format!(
-                "{}×{} · {} · {} bit · {} · {}{}",
+                "{}×{} · {} · {} bit · {conversion}{}",
                 image.width(),
                 image.height(),
                 image.layout().label(),
                 image.source_bit_depth(),
-                image.matrix().label(),
-                image.mapping().label(),
                 if image.color.conflicting() {
                     " · color tags disagree"
                 } else {

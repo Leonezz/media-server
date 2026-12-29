@@ -123,7 +123,7 @@ pub(super) fn frames(s: &Sources<'_>, pair: &Pair) -> Result<Report, ProbeError>
         Some(s.left),
         ids.selection(),
         json!({
-        "measurement":"preview_u8","layout":a.layout(),"matrix":format!("{:?}",a.matrix()),
+        "measurement":"preview_u8","layout":a.layout(),"matrix":a.matrix().map(|m|format!("{m:?}")),
         "left_bit_depth":da,"right_bit_depth":db,"rows":rows,
         "left_color":a.color.effective(),"right_color":b.color.effective(),
         "native_comparison":if da == db { "sample_codes" } else { "bit_depth_mismatch" }}),

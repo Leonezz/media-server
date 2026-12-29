@@ -48,10 +48,10 @@ pub fn requires_separate_alpha(session: &crate::AnalysisSession, id: crate::Trac
 /// AV2-ISOBMFF §3.2.3 applies sample-entry properties to the direct
 /// layer. Resolve its physical X/M numbers in the presentation sample,
 /// which may predate both a renumbering and the sample that released it.
-pub fn av2_container_color(
-    session: &crate::AnalysisSession,
+fn av2_direct_description<'a>(
+    session: &'a crate::AnalysisSession,
     output: &elementary::FrameAssembly,
-) -> Option<crate::VideoColor> {
+) -> Option<&'a mp4::Mp4Description> {
     use self::mp4::MovieInventory;
     let elementary::FrameSyntax::Av2 { header, .. } = output.syntax else {
         return None;
@@ -60,7 +60,38 @@ pub fn av2_container_color(
     if (header.xlayer_id(), header.mlayer_id()) != direct {
         return None;
     }
-    session.mp4_description(output.record)?.color
+    session.mp4_description(output.record)
+}
+
+pub fn av2_container_color(
+    session: &crate::AnalysisSession,
+    output: &elementary::FrameAssembly,
+) -> Option<crate::VideoColor> {
+    av2_direct_description(session, output)?.color
+}
+
+/// Keep raw components available when the direct declaration cannot
+/// supply an RGB image. A verified, single-channel auxiliary picture
+/// can be inspected explicitly as monochrome.
+pub fn av2_allows_colour_preview(
+    session: &crate::AnalysisSession,
+    output: &elementary::FrameAssembly,
+) -> bool {
+    use analyzer_core::presentation::AuxiliaryPlane;
+    let elementary::FrameSyntax::Av2 {
+        auxiliary_plane, ..
+    } = output.syntax
+    else {
+        return false;
+    };
+    if auxiliary_plane == Some(AuxiliaryPlane::Conflicting) {
+        return false;
+    }
+    let pixi = av2_direct_description(session, output).and_then(mp4::Mp4Description::av2_pixels);
+    mp4_adapter::track::av2_allows_colour_preview(pixi)
+        || pixi
+            .and_then(mp4::direct_auxiliary)
+            .is_some_and(|plane| Some(plane) == auxiliary_plane)
 }
 
 /// Colour information belongs to the sample's actual description, even

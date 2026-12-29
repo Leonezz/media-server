@@ -111,11 +111,8 @@ impl Probe {
             format!("{}b  {}", frame.source_bit_depth(), values.join("  ")),
             ACCENT,
         ));
-        if let Some(pixel) = frame.probe_pixel(x, y) {
-            self.lines.push(Line::from(format!(
-                "RGB  {} {} {}",
-                pixel.r, pixel.g, pixel.b
-            )));
+        if let Some([r, g, b]) = frame.probe_pixel(x, y).and_then(|p| p.rgb) {
+            self.lines.push(Line::from(format!("RGB  {r} {g} {b}")));
         }
         if let Some((cx, cy)) = frame.layout().point(self.component, (x, y)) {
             self.lines.push(Line::styled(

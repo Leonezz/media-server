@@ -140,7 +140,7 @@ pub(super) fn run(
     };
     let mut report = target.report(s, command);
     let mut info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
-        "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix()),
+        "preview_bit_depth":8,"layout":frame.layout(),"matrix":frame.matrix().map(|m|format!("{m:?}")),
         "color":{"coded":frame.color.coded(),"container":frame.color.container(),
             "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.mapping()},
         "pts_us":target.pts_us(s),
@@ -173,6 +173,11 @@ pub(super) fn run(
     match q.operation {
         Operation::Frame => {
             if q.output.is_some() {
+                if frame.matrix().is_none() {
+                    return Err(ProbeError::Unavailable(
+                        "pixel channel declarations do not define an RGB image",
+                    ));
+                }
                 report.data["written"] = false.into();
             }
             if let Some(path) = &q.output
@@ -180,7 +185,11 @@ pub(super) fn run(
             {
                 let mut png = Vec::new();
                 PngEncoder::new(&mut png).write_image(
-                    &frame.to_rgba(ChannelView::Rgb),
+                    &frame
+                        .to_rgba(ChannelView::Rgb)
+                        .ok_or(ProbeError::Unavailable(
+                            "pixel channel declarations do not define an RGB image",
+                        ))?,
                     frame.width(),
                     frame.height(),
                     ExtendedColorType::Rgba8,

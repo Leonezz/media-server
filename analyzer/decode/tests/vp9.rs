@@ -290,7 +290,7 @@ fn reference_compatibility_excludes_range_and_redisplay_uses_each_picture_metada
         (2, Bt601),
     ] {
         let frame = ready(c.decode_frame(&s, FrameId(id)));
-        assert_eq!(frame.matrix(), color);
+        assert_eq!(frame.matrix().unwrap(), color);
         assert_eq!(
             analyzer_inputs::indexed_video_color(&s, FrameId(id)),
             Some(frame.color.coded())
@@ -926,7 +926,7 @@ fn asymmetric_chroma_and_gbr_use_native_probe_coordinates_after_a_seek() {
             assert!(cursor.supports_thumbnail(&s, id));
             let f = ready(cursor.decode_frame(&s, id));
             assert_eq!(
-                (f.layout(), f.source_bit_depth(), f.matrix()),
+                (f.layout(), f.source_bit_depth(), f.matrix().unwrap()),
                 (layout, depth, matrix)
             );
             assert_eq!((f.width(), f.height()), (35, 29));
@@ -939,10 +939,7 @@ fn asymmetric_chroma_and_gbr_use_native_probe_coordinates_after_a_seek() {
                 let pixel = f.probe_pixel(34, 28).unwrap();
                 let preview = expected
                     .map(|v| (f64::from(v) * 255. / f64::from((1 << depth) - 1)).round() as u8);
-                assert_eq!(
-                    [pixel.r, pixel.g, pixel.b],
-                    [preview[2], preview[0], preview[1]]
-                );
+                assert_eq!(pixel.rgb.unwrap(), [preview[2], preview[0], preview[1]]);
             }
             for component in Component::ALL {
                 let (w, h) = layout.dimensions(component, (35, 29)).unwrap();

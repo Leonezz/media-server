@@ -150,7 +150,9 @@ impl PreviewCursor {
             .fit(w, h)
             .ok_or(PreviewError::Surface)?;
         let image = if size == (w, h) {
-            RgbaImage::from_raw(w, h, frame.to_bgra(ChannelView::Rgb))
+            frame
+                .to_bgra(ChannelView::Rgb)
+                .and_then(|data| RgbaImage::from_raw(w, h, data))
         } else {
             super::thumbnails::sample_picture(&frame, size.0, size.1, &stopped)
         };
@@ -212,7 +214,7 @@ mod tests {
             let state = reference.decode_thumbnail(&session, FrameId(id as u32), || false);
             assert_eq!(
                 image.as_raw(),
-                &state.frame().unwrap().to_bgra(ChannelView::Rgb)
+                &state.frame().unwrap().to_bgra(ChannelView::Rgb).unwrap()
             );
         }
         stop.store(true, Ordering::Relaxed);
@@ -260,7 +262,7 @@ mod tests {
             let state = reference.decode_selection(&tab.session, step.id, step.selection, || false);
             let frame = state.frame().unwrap();
             assert_eq!(frame.probe_pixel(0, 0).unwrap().luma_y, expected);
-            assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb));
+            assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb).unwrap());
         }
         let foreign = VideoStep {
             selection: steps[0].selection,

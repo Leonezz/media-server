@@ -143,7 +143,7 @@ impl<'a> Request<'a> {
             .with_container(analyzer_inputs::ingest::video_color(session, target));
         // Neither backend can reproduce an approximate transform. Decline
         // before starting the device or marking the configuration as failed.
-        (color.mapping() != DisplayMapping::Approximate).then_some(color)
+        (color.mapping()? != DisplayMapping::Approximate).then_some(color)
     }
 
     pub fn new(session: &'a AnalysisSession, target: FrameId) -> Option<Self> {

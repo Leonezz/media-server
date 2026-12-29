@@ -325,7 +325,7 @@ fn device_main10_uses_the_coded_hlg_signal() {
     let color = request.color();
     assert!(color.conflicting());
     assert_eq!(
-        color.mapping(),
+        color.mapping().unwrap(),
         analyzer_playback::DisplayMapping::Bt2020Hlg
     );
     let bounds = DisplayBounds::new(size[0], size[1]);

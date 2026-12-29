@@ -204,6 +204,8 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 
 用 `yams-probe query annotations input.vvc` 追溯对象遮罩和边界框的来源。用 `yams-probe query displays input.vvc` 按显示顺序检查旋转、镜像和样本宽高比。对于 MP4 中的 AV2，`query displays` 会在 `mp4_visual_groups` 中列出逐样本的像素宽高比和净孔径。要保留这些分组，请选 MP4 导出。如果片段只使用一个样本项、未加密、没有关联透明度轨且无需保留画幅分组，可用桌面导出对话框或 [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b) 提取 AV2 裸流。
 
+检查 MP4 中的 AV2 画面时，若声明的通道无法映射到 RGB，`video pixel` 仍会报告原始采样值，`preview.rgb` 为 `null`。
+
 [查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵) · [Analyzer 输入与示例](docs/reference.md#vvc-av2)
 
 ## 模块如何协作

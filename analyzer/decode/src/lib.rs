@@ -319,15 +319,15 @@ mod tests {
         };
 
         let sample = frame.probe_pixel(10, 10).unwrap();
-        assert!(sample.r > 150 && sample.g > 150 && sample.b > 150);
+        assert!(sample.rgb.unwrap().into_iter().all(|v| v > 150));
 
-        let rgba = frame.to_rgba(ChannelView::LumaY);
-        let bgra = frame.to_bgra(ChannelView::Rgb);
+        let rgba = frame.to_rgba(ChannelView::LumaY).unwrap();
+        let bgra = frame.to_bgra(ChannelView::Rgb).unwrap();
         assert_eq!(rgba.len(), (frame.width() * frame.height() * 4) as usize);
         assert_eq!(bgra.len(), rgba.len());
 
-        let rgba_rgb = frame.to_rgba(ChannelView::ChromaV);
-        let bgra_v = frame.to_bgra(ChannelView::ChromaV);
+        let rgba_rgb = frame.to_rgba(ChannelView::ChromaV).unwrap();
+        let bgra_v = frame.to_bgra(ChannelView::ChromaV).unwrap();
         assert_eq!(rgba_rgb[0], bgra_v[2]);
         assert_eq!(rgba_rgb[2], bgra_v[0]);
 

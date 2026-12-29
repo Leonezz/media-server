@@ -5,6 +5,7 @@ use crate::index::BuiltinSession;
 use yams_diagnostics::ResultExt;
 mod alpha;
 mod av2;
+pub(super) use av2::direct_auxiliary;
 mod description;
 mod edits;
 mod enhanced;

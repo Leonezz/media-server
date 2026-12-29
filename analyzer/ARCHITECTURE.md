@@ -464,6 +464,17 @@ configuration. A citation alone says nothing about which checks ran.
   coded sample. Keep the physical alpha link available even if the pair cannot
   be composited. [Flat MP4 export](../adapters/mp4/src/mux/visual.rs) rebuilds
   the runs and description indices for the selected range.
+- **AV2 component inspection.** The [direct-layer lookup](inputs/src/ingest/mod.rs)
+  binds the sample entry's colour and channel declarations to the physical X
+  and M layers of the output instruction. Preserve unrelated layers, coded
+  colour tags and raw sample values. Unused, auxiliary or fourth-colour
+  components in a colour image disallow RGB conversion even when a matrix
+  coefficient is available. [Pixel probes](playback/src/frame.rs) expose an
+  optional RGB value. Interactive views fall back to plane P0 and identify
+  channels by plane index. RGB exports and thumbnails require a mapping.
+  A verified
+  monochrome alpha or depth image can be selected separately. An invalid
+  track association still blocks decoding.
 - **Embedded AV2 opacity.** The [layer resolver](../adapters/mp4/src/av2/embedded.rs)
   follows the direct colour layer and matching auxiliary layers through stream
   renumbering. Each sample binds its output instructions to physical OBU IDs.

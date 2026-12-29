@@ -342,7 +342,9 @@ impl DecodeJob {
                 let _convert = tracing::trace_span!(target: "analyzer::perf", "BGRA conversion",
                     width = frame.width(), height = frame.height())
                 .entered();
-                RgbaImage::from_raw(frame.width(), frame.height(), frame.to_bgra(channel))
+                frame
+                    .to_bgra(frame.effective_channel(channel))
+                    .and_then(|data| RgbaImage::from_raw(frame.width(), frame.height(), data))
             } else if !self.reference_only
                 && key.selection.is_record_preview(&session, key.frame_id)
                 && channel == ChannelView::Rgb
@@ -609,7 +611,7 @@ mod tests {
         let frame = verified.picture.state.frame().unwrap();
         assert_eq!(
             verified.bgra.unwrap().into_raw(),
-            frame.to_bgra(ChannelView::Rgb)
+            frame.to_bgra(ChannelView::Rgb).unwrap()
         );
         assert!(verified.picture.histogram.is_some());
         let mut queue = DecodeQueue::new(display(Playback::default()));

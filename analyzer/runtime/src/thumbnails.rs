@@ -155,12 +155,8 @@ pub(super) fn sample_picture(
         for (x, sample) in row.enumerate() {
             let x = (2 * x as u32 + 1) * frame.width() / (2 * sw);
             let pixel = frame.probe_pixel(x, y)?;
-            *sample = Rgba([
-                pixel.b,
-                pixel.g,
-                pixel.r,
-                pixel.alpha.map_or(255, |v| v.to_u8()),
-            ]);
+            let [r, g, b] = pixel.rgb?;
+            *sample = Rgba([b, g, r, pixel.alpha.map_or(255, |v| v.to_u8())]);
         }
     }
     Some(src)
@@ -204,7 +200,7 @@ mod tests {
             .unwrap(),
         };
         let image = sample_picture(&frame, 3, 1, || false).unwrap();
-        assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb));
+        assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb).unwrap());
         assert_eq!(
             sample_picture(&frame, 1, 1, || false)
                 .unwrap()
@@ -463,7 +459,7 @@ mod tests {
         let playback = analyzer_decode::playback();
         let target = FrameId(2);
         let preview = playback.video().decode_frame(&s, target);
-        let bgra = preview.frame().unwrap().to_bgra(ChannelView::Rgb);
+        let bgra = preview.frame().unwrap().to_bgra(ChannelView::Rgb).unwrap();
         let requests = [
             ThumbnailRequest::Timeline,
             ThumbnailRequest::Card,
@@ -548,7 +544,7 @@ mod tests {
             );
             assert_eq!(
                 images[index].1.as_ref().unwrap().as_raw(),
-                &preview.frame().unwrap().to_bgra(ChannelView::Rgb)
+                &preview.frame().unwrap().to_bgra(ChannelView::Rgb).unwrap()
             );
         }
         assert_ne!(images[0].1, images[1].1);
@@ -583,7 +579,7 @@ mod tests {
         let preview = playback.video().decode_frame(&s, FrameId(trigger));
         assert_eq!(
             images[6].1.as_ref().unwrap().as_raw(),
-            &preview.frame().unwrap().to_bgra(ChannelView::Rgb)
+            &preview.frame().unwrap().to_bgra(ChannelView::Rgb).unwrap()
         );
     }
 

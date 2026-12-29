@@ -115,11 +115,25 @@ fn embedded_preview(
             }
         )
     });
+    let graph = session.presentation();
+    let event = graph.default_display(record);
+    let instruction = match event {
+        Some(event) => graph.display_instruction(event.id),
+        None => graph
+            .sole_reconstruction(record)
+            .and_then(|id| graph.picture(id))
+            .and_then(|p| graph.action(p.producer)),
+    };
+    if instruction
+        .and_then(|action| index.for_action(action))
+        .is_some_and(|f| !crate::ingest::av2_allows_colour_preview(session, f))
+    {
+        return Some(false);
+    }
     if mp4.embedded_alpha.is_empty() && !auxiliary {
         return None;
     }
-    let graph = session.presentation();
-    let Some(event) = graph.default_display(record) else {
+    let Some(event) = event else {
         return ((auxiliary || mp4.embedded_alpha.contains_key(&record))
             && graph.sole_reconstruction(record).is_none())
         .then_some(false);

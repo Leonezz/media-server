@@ -96,7 +96,11 @@ pub(super) fn render(
                 Some((channel, state, picture)) => {
                     warning |= matches!(state, DecodeState::CorruptedBestEffort { .. });
                     details.push_str(" · ");
-                    details.push_str(channel.label());
+                    details.push_str(
+                        state
+                            .frame()
+                            .map_or_else(|| channel.label(), |f| f.channel_label(channel)),
+                    );
                     image = picture;
                     t!("preview_no_picture").into_owned()
                 }

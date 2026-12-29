@@ -109,8 +109,8 @@ fn independent_records_keep_exact_native_samples_and_signal() {
         let thumb = cursor.decode_thumbnail(&session, id, || false);
         assert!(thumb.frame().unwrap().blocks.is_none());
         assert_eq!(
-            thumb.frame().unwrap().to_rgba(ChannelView::Rgb),
-            p.to_rgba(ChannelView::Rgb)
+            thumb.frame().unwrap().to_rgba(ChannelView::Rgb).unwrap(),
+            p.to_rgba(ChannelView::Rgb).unwrap()
         );
         let error = cursor.decode_frame(&session, FrameId(1));
         assert!(error.frame().is_none());
@@ -118,7 +118,10 @@ fn independent_records_keep_exact_native_samples_and_signal() {
     let state = cursor.decode_frame(&session, FrameId(3));
     let last = state.frame().unwrap();
     assert_eq!(last.color.coded(), VideoColor::default());
-    assert_ne!(last.matrix(), analyzer_playback::YuvMatrix::Identity);
+    assert_ne!(
+        last.matrix().unwrap(),
+        analyzer_playback::YuvMatrix::Identity
+    );
 }
 
 #[test]

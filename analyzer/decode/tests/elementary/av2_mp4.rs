@@ -712,7 +712,7 @@ fn direct_nclx_does_not_recolour_the_other_extended_layer() {
                 );
             } else {
                 let p = image.probe_pixel(0, 0).unwrap();
-                assert_eq!((p.luma_y, p.r, p.g, p.b), (191, 204, 204, 204));
+                assert_eq!((p.luma_y, p.rgb.unwrap()), (191, [204; 3]));
                 assert_eq!(image.color.container(), None);
             }
         }
@@ -761,6 +761,94 @@ fn a_sparse_sample_with_only_x1_has_no_direct_layer_colour() {
 }
 
 #[test]
+fn a_special_channel_follows_its_direct_picture_across_a_description_switch() {
+    use analyzer_inputs::{record_actions_compatible, record_preview_compatible};
+    use analyzer_playback::{ChannelView, DecodeState};
+    use mp4_formats::boxes::Av2PixelInformationBox;
+
+    let key = &IVF[46..286];
+    for (last, rgb) in [
+        (0, false),
+        (0x20, true),
+        (0x80, true),
+        (0xa0, false),
+        (0xc0, false),
+        (0xe0, false),
+    ] {
+        let session = movie_with([key, &IVF[300..530], key], true, |entry| {
+            let SampleEntry::Av2 { pixi, .. } = entry else {
+                unreachable!()
+            };
+            *pixi = Some(
+                Av2PixelInformationBox::decode_exact(Bytes::from(vec![
+                    0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, last,
+                ]))
+                .unwrap(),
+            );
+        });
+        let graph = session.presentation();
+        let events = graph.displays();
+        assert_eq!(
+            events.len(),
+            3,
+            "channel {last:x}: {:?}",
+            session.diagnostics
+        );
+        assert_eq!(events[1].trigger, events[2].trigger);
+        let mut cursor = playback().video();
+        if last == 0xa0 {
+            // A colour track claiming an alpha channel is already an
+            // inconsistent track-level declaration. Component inspection
+            // must not silently detach the track from its association.
+            let event = &events[0];
+            let id = graph.action(event.trigger).unwrap().record;
+            assert!(!record_preview_compatible(
+                &session,
+                session.frame(id).unwrap()
+            ));
+            assert!(matches!(
+                cursor.decode_selection(
+                    &session,
+                    id,
+                    VideoSelection::Picture(event.target.unwrap()),
+                    || false
+                ),
+                DecodeState::Undecodable { .. }
+            ));
+            continue;
+        }
+        for i in [1, 2, 0, 2, 1] {
+            let event = &events[i];
+            let id = graph.action(event.trigger).unwrap().record;
+            let frame = session.frame(id).unwrap();
+            let mapped = rgb || i == 2;
+            let image = ready(cursor.decode_selection(
+                &session,
+                id,
+                VideoSelection::Display(event.id),
+                || false,
+            ));
+            assert_eq!(image.matrix().is_some(), mapped);
+            assert_eq!(image.probe_pixel(0, 0).unwrap().rgb.is_some(), mapped);
+            assert_eq!(image.to_rgba(ChannelView::Rgb).is_some(), mapped);
+            assert!(image.to_bgra(ChannelView::ChromaV).is_some());
+            assert!(record_actions_compatible(&session, frame));
+            // The second display is released by a record whose own last
+            // display already uses the new sample entry.
+            let default_mapped = rgb || i != 0;
+            assert_eq!(record_preview_compatible(&session, frame), default_mapped);
+            assert_eq!(cursor.supports_thumbnail(&session, id), default_mapped);
+            let thumb = cursor.decode_thumbnail(&session, id, || false);
+            if default_mapped {
+                assert!(ready(thumb).matrix().is_some());
+            } else {
+                assert!(matches!(thumb, DecodeState::Undecodable { .. }));
+            }
+        }
+    }
+}
+
+#[test]
 fn implicit_release_uses_its_own_sample_entry_after_a_switch() {
     let key = &IVF[46..286];
     let session = movie([key, &IVF[300..530], key], true);
@@ -784,7 +872,7 @@ fn implicit_release_uses_its_own_sample_entry_after_a_switch() {
         };
         if i == 1 {
             let p = image.probe_pixel(0, 0).unwrap();
-            assert_eq!([p.r, p.g, p.b], [105, 70, 0]);
+            assert_eq!(p.rgb.unwrap(), [105, 70, 0]);
         }
         assert_eq!(image.color.container(), Some(expected));
     }

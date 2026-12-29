@@ -171,7 +171,7 @@ impl Surface {
         let (w, h) = bounds
             .fit(width as u32, height as u32)
             .ok_or(Failure::Dimensions)?;
-        let mapping = match color.mapping() {
+        let mapping = match color.mapping().ok_or(Failure::Color)? {
             DisplayMapping::Matrix => 0,
             DisplayMapping::Bt2020Pq => 1,
             DisplayMapping::Bt2020Hlg => 2,
@@ -179,7 +179,9 @@ impl Surface {
             DisplayMapping::DisplayP3 => 4,
             DisplayMapping::Approximate => return Err(Failure::Color),
         };
-        let matrix = color.matrix_with_default_range(f.full);
+        let matrix = color
+            .matrix_with_default_range(f.full)
+            .ok_or(Failure::Color)?;
         if color
             .effective()
             .full_range

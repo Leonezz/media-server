@@ -139,13 +139,23 @@ fn channels(
 ) -> impl IntoElement {
     let svc = services.clone();
     let selected = frame.map_or(selected, |f| f.effective_channel(selected));
-    let mut choices = vec![(ChannelView::Rgb, "RGB", t!("canvas_rgb"))];
-    if frame.is_some_and(|f| f.matrix().is_identity()) {
-        choices.extend([
-            (ChannelView::LumaY, "G", "G".into()),
-            (ChannelView::ChromaU, "B", "B".into()),
-            (ChannelView::ChromaV, "R", "R".into()),
-        ]);
+    let mut choices = Vec::new();
+    if frame.is_none_or(|f| f.matrix().is_some()) {
+        choices.push((ChannelView::Rgb, "RGB", t!("canvas_rgb")));
+    }
+    if let Some(f) = frame
+        && f.matrix().is_none_or(|m| m.is_identity())
+    {
+        for channel in [
+            ChannelView::LumaY,
+            ChannelView::ChromaU,
+            ChannelView::ChromaV,
+        ] {
+            if f.effective_channel(channel) == channel {
+                let name = f.channel_label(channel);
+                choices.push((channel, name, name.into()));
+            }
+        }
     } else {
         choices.push((ChannelView::LumaY, "Y", t!("canvas_luma")));
         if !frame.is_some_and(|f| f.layout() == PlaneLayout::Monochrome) {
@@ -158,7 +168,7 @@ fn channels(
     let label = choices
         .iter()
         .find(|(id, ..)| *id == selected)
-        .map_or("RGB", |c| c.1);
+        .map_or("—", |c| c.1);
     tool("picture-channel")
         .label(label)
         .dropdown_caret(true)

@@ -1296,7 +1296,7 @@ fn color_interpretation_drives_conversion_but_preserves_coded_samples() {
             assert_eq!(frame.color.effective(), signal);
         }
         let p = frame.probe_pixel(0, 0).unwrap();
-        pixels.push((p.luma_y, p.r, p.g, p.b));
+        pixels.push((p.luma_y, p.rgb.unwrap()));
     }
     assert_eq!(
         format!("{:x}", hash.finalize()),
@@ -1472,7 +1472,7 @@ fn av2_auxiliary_opacity_follows_the_picture_for_preview_seek_and_thumbnail() {
         assert_eq!((image.width(), image.height()), (64, 64));
         let (depth, values) = image.planes.alpha().unwrap();
         assert_eq!(depth, 8);
-        let rgb = image.to_bgra(ChannelView::Rgb);
+        let rgb = image.to_bgra(ChannelView::Rgb).unwrap();
         let y = &image.planes.as_u8().unwrap()[0];
         for i in 0..4096 {
             let band = (i % 64 / 16) as u8;
@@ -1483,6 +1483,7 @@ fn av2_auxiliary_opacity_follows_the_picture_for_preview_seek_and_thumbnail() {
         assert!(
             image
                 .to_bgra(ChannelView::LumaY)
+                .unwrap()
                 .as_chunks::<4>()
                 .0
                 .iter()

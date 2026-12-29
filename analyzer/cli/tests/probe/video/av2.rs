@@ -1861,6 +1861,82 @@ fn embedded_bridge_displays_sample_their_own_visible_plane_edges() {
 }
 
 #[test]
+fn a_fourth_colour_channel_keeps_component_access_without_false_rgb_or_png() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fourth.mp4");
+    let mut data = std::fs::read("../inputs/tests/av2-alpha-embedded.mp4").unwrap();
+    // The direct layer switches from channels 2/3/4 to 2/3/7. The
+    // independently decoded opacity layer keeps its own colour mapping.
+    assert_eq!(
+        &data[661..676],
+        b"pixi\0\0\0\x01\x03\x08\x08\x08\x40\x60\x80"
+    );
+    data[675] = 0xe0;
+    std::fs::write(&path, data).unwrap();
+    let file = path.to_str().unwrap();
+    for (selector, id) in [
+        ("--display", "2"),
+        ("--picture", "2"),
+        ("--record", "2"),
+        ("--display", "3"),
+    ] {
+        let pixel = report(&[
+            "video",
+            "pixel",
+            file,
+            selector,
+            id,
+            "--xy",
+            "50,32",
+            "--require-complete",
+        ]);
+        let d = &pixel["data"];
+        let mapped = id == "3";
+        assert_eq!(d["samples"]["y"], if mapped { 166 } else { 168 });
+        assert_eq!(d["frame"]["matrix"].is_string(), mapped);
+        assert_eq!(d["frame"]["color"]["mapping"].is_string(), mapped);
+        assert_eq!(d["preview"]["rgb"].is_array(), mapped);
+        if !mapped {
+            assert_eq!(d["preview"].get("rgb"), Some(&serde_json::Value::Null));
+            assert_eq!(d["samples"]["cr"], 80);
+        }
+    }
+    let compared = report(&[
+        "compare",
+        "frames",
+        file,
+        file,
+        "--left-record",
+        "2",
+        "--right-record",
+        "2",
+        "--require-complete",
+    ]);
+    assert!(compared["data"]["matrix"].is_null());
+    let rows = compared["data"]["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["plane"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["P0", "P1", "P2", "A"]
+    );
+    let png = dir.path().join("colour.png");
+    probe(
+        &[
+            "video",
+            "frame",
+            file,
+            "--display",
+            "2",
+            "--output",
+            png.to_str().unwrap(),
+        ],
+        4,
+    );
+    assert!(!png.exists());
+}
+
+#[test]
 fn studio_srgb_and_full_srgb_keep_the_same_verified_av2_samples() {
     // AV2 §§6.10.6, 6.14. Insert a CI OBU after the sequence header.
     // AVM 1.0.0 yields identical 10-bit planes and the embedded raw MD5

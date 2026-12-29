@@ -106,7 +106,7 @@ pub(super) struct Description {
 
 // AV2-ISOBMFF §3.2.3.2 permits these channels without an embedded-layer
 // declaration. Only a single channel can establish the whole plane's role.
-fn direct_auxiliary(pixi: &Av2PixelInformationBox) -> Option<AuxiliaryPlane> {
+pub(crate) fn direct_auxiliary(pixi: &Av2PixelInformationBox) -> Option<AuxiliaryPlane> {
     let [channel] = pixi.channels() else {
         return None;
     };
