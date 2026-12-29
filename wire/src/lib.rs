@@ -19,7 +19,7 @@ pub mod vorbis;
 #[cfg(feature = "xml")]
 pub mod xml;
 
-pub use bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
+pub use bit_reader::{BitRead, EscapedValueWidths, LsbBitReader, MsbBitReader, RbspBitReader};
 pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
 pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len, vi64_len};
 pub use byte_writer::ByteWriter;

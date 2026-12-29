@@ -3,6 +3,7 @@ use crate::inspect::InspectOptions;
 use std::{borrow::Cow, fmt, sync::Arc};
 
 use crate::{
+    EscapedValueWidths,
     bit_reader::BitRead,
     errors::{WireCodecError, WireCodecResult},
     inspect::tree::{
@@ -480,6 +481,19 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
             BitCoding::TruncatedUnary(max),
             |v| SyntaxValue::UInt(u64::from(v)),
             |s| s.read_truncated_unary(max),
+        )
+    }
+
+    fn escaped_value(
+        &mut self,
+        field: FieldSpec,
+        widths: EscapedValueWidths,
+    ) -> WireCodecResult<u32> {
+        self.trace_primitive(
+            field,
+            BitCoding::EscapedValue(widths),
+            |value| SyntaxValue::UInt(value.into()),
+            |source| source.read_escaped_value(widths),
         )
     }
 
