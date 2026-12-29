@@ -190,17 +190,22 @@ impl TsParameters {
                 .cloned()
                 .unwrap_or_default();
             timeline.apply(&mut next, at, ParameterPhase::InBand, change.effect);
-            if let ParameterEffect::Installed(key) = change.effect {
-                track.pending.insert(key, unit.unit);
-                if let Ok(bytes) = read_ranges(&unit.ranges, read) {
-                    track.install(&mut next, frame.codec == codecs::AVC, key, bytes);
-                } else {
-                    unobserved = true;
-                    track.clear();
-                    next = ParameterSnapshot::default();
+            let key = match change.effect {
+                ParameterEffect::Installed(key) => {
+                    track.pending.insert(key, unit.unit);
+                    key
                 }
-                timeline.record_frame(at.frame, at.after, next);
+                ParameterEffect::Unchanged(key) if track.needs_reparse(&next.sets, key) => key,
+                _ => continue,
+            };
+            if let Ok(bytes) = read_ranges(&unit.ranges, read) {
+                track.install(&mut next, frame.codec == codecs::AVC, key, bytes);
+            } else {
+                unobserved = true;
+                track.clear();
+                next = ParameterSnapshot::default();
             }
+            timeline.record_frame(at.frame, at.after, next);
         }
         if unobserved {
             timeline.unobserved(frame.id);
@@ -280,6 +285,18 @@ impl Track {
         self.waiting.clear();
     }
 
+    // An SPS can evict a parsed AVC PPS without changing the demuxer's
+    // bytes. A retransmission can restore it under the current SPS without
+    // claiming a new declaration. Deferred PPSs already retry on SPS arrival.
+    fn needs_reparse(&self, current: &VideoParameters, key: ParameterKey) -> bool {
+        let VideoParameters::Avc(sets) = current else {
+            return false;
+        };
+        key.kind == ParameterKind::Pps
+            && !self.waiting.contains_key(&key.id)
+            && sets.decoder_ebsp(key.id).is_none()
+    }
+
     // The demuxer owns declarations. The codec separately decides if enough
     // syntax is available for parsing a slice. Do not let a failed parse use
     // an older version of the replaced slot.
@@ -299,20 +316,23 @@ impl Track {
             self.install_avc(&mut sets, key, nal);
             next.sets = VideoParameters::Avc(Arc::new(sets));
         } else {
-            let mut sets = next.sets.hevc().clone();
-            let Ok(nal) = HevcNalUnit::decode_exact(bytes) else {
-                next.sets = VideoParameters::Missing;
-                return;
-            };
-            let mut usable = false;
-            sets.observe_with(&nal, |effect| {
-                usable = matches!(effect, ParameterEffect::Installed(k) | ParameterEffect::Unchanged(k) if k == key);
-            });
-            next.sets = if usable {
-                VideoParameters::Hevc(Arc::new(sets))
-            } else {
-                VideoParameters::Missing
-            };
+            let previous = next.sets.hevc();
+            let mut sets = previous.clone();
+            let mut applied = false;
+            if let Ok(nal) = HevcNalUnit::decode_exact(bytes) {
+                sets.observe_with(&nal, |effect| {
+                    applied = matches!(effect, ParameterEffect::Installed(k)
+                        | ParameterEffect::Unchanged(k)
+                        | ParameterEffect::Invalidated(k) if k == key);
+                });
+            }
+            if !applied {
+                // An ignored layer or unparseable replacement must not
+                // inherit the previous base-layer slot or erase other IDs.
+                sets = previous.clone();
+                sets.invalidate_slot(key);
+            }
+            next.sets = VideoParameters::Hevc(Arc::new(sets));
         }
     }
 

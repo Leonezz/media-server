@@ -66,7 +66,7 @@ fn invalidate<T: Clone, const N: usize>(
 ) -> ParameterEffect {
     let slot = usize::from(key.id);
     if let Some(entries) = table
-        && entries[slot].is_some()
+        && entries.get(slot).is_some_and(Option::is_some)
     {
         Arc::make_mut(entries)[slot] = None;
         ParameterEffect::Invalidated(key)
@@ -340,6 +340,16 @@ impl HevcParameterSets {
         self.observe_with(nalu, |_| {})
     }
 
+    /// An external parameter table replaced this slot with a declaration
+    /// unavailable to the base-layer decoder. Leave every other ID intact.
+    pub fn invalidate_slot(&mut self, key: ParameterKey) -> ParameterEffect {
+        match key.kind {
+            ParameterKind::Vps => invalidate(&mut self.vps, key),
+            ParameterKind::Sps => invalidate(&mut self.sps, key),
+            ParameterKind::Pps => invalidate(&mut self.pps, key),
+        }
+    }
+
     /// Report the selected layer's actual decision. Unsupported tools can
     /// invalidate a known slot without installing the incoming parameter set.
     pub fn observe_with(
@@ -376,7 +386,7 @@ impl HevcParameterSets {
                 });
                 match result {
                     Ok(s) => update(&mut self.sps, key(s.sps.sps_id.get()), s, nalu),
-                    Err(_) => prefix.map_or(rejected, |key| invalidate(&mut self.sps, key)),
+                    Err(_) => prefix.map_or(rejected, |key| self.invalidate_slot(key)),
                 }
             }
             ParameterKind::Pps => {
@@ -385,7 +395,7 @@ impl HevcParameterSets {
                 });
                 match result {
                     Ok(p) => update(&mut self.pps, key(p.pps.pps_id.get()), p, nalu),
-                    Err(_) => prefix.map_or(rejected, |key| invalidate(&mut self.pps, key)),
+                    Err(_) => prefix.map_or(rejected, |key| self.invalidate_slot(key)),
                 }
             }
         }
@@ -531,6 +541,37 @@ mod tests {
         assert!(!params.single_layer_configuration);
         assert_eq!(cfg.first_raw_of_type(HevcNaluType::PpsNut), Some(&other));
         assert_eq!(sets.decoder_record(&cfg).unwrap().as_ref(), Some(&cfg));
+    }
+
+    #[test]
+    fn slot_invalidation_is_checked_and_leaves_the_previous_snapshot_intact() {
+        let record = config();
+        let initial = HevcParameterSets::from_hvcc(&record);
+        for ty in [
+            HevcNaluType::VpsNut,
+            HevcNaluType::SpsNut,
+            HevcNaluType::PpsNut,
+        ] {
+            let mut current = initial.clone();
+            let kind = ty.parameter_kind().unwrap();
+            let outside = ParameterKey::new(kind, u8::MAX);
+            assert_eq!(
+                current.invalidate_slot(outside),
+                ParameterEffect::Rejected {
+                    kind,
+                    id: Some(outside.id)
+                }
+            );
+            assert_eq!(current, initial);
+            let slot = ParameterKey::new(kind, 0);
+            assert_eq!(
+                current.invalidate_slot(slot),
+                ParameterEffect::Invalidated(slot)
+            );
+            assert_ne!(current, initial);
+            assert!(current.observe_bytes(record.first_raw_of_type(ty).unwrap().clone()));
+            assert_eq!(current, initial);
+        }
     }
 
     #[test]

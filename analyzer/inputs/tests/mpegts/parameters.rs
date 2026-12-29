@@ -207,6 +207,167 @@ fn check_replacement(kind: u8) {
 }
 
 #[test]
+fn avc_repeated_pps_restores_slice_context_without_moving_its_declaration() {
+    use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
+
+    let units = first_picture(stream_type::AVC);
+    // The same SPS 0 as avc_cavlc.h264 with High profile's explicit 8-bit
+    // 4:2:0 format. Both IDRs decode to the same pixels in FFmpeg.
+    let high = Bytes::from_static(&[
+        0x67, 0x64, 0x00, 0x0a, 0xac, 0xb4, 0x21, 0x34, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00,
+        0x00, 0x06, 0x41, 0xe2, 0x44, 0xd4,
+    ]);
+    let first = annex_b(&units);
+    let update = annex_b(std::slice::from_ref(&high));
+    let repeat = annex_b(&units[1..2]);
+    let idr = annex_b(&units[2..]);
+    // Also force a genuine change of sampling format before returning to
+    // 4:2:0. The PPS must be revalidated even inside one PES.
+    let mut other = Sps::from_complete_ebsp(&high[NalUnit::HEADER_LEN..]).unwrap();
+    const HIGH_422: u8 = 122;
+    other.profile_idc = HIGH_422;
+    other
+        .profile_idc_related
+        .as_mut()
+        .unwrap()
+        .chroma_format_idc = ChromaFormatIdc::Chroma422;
+    let together = annex_b(&[
+        other.try_to_nalu().unwrap().encode_to_bytes().unwrap(),
+        high.clone(),
+        units[1].clone(),
+        units[2].clone(),
+    ]);
+    let first = (first.as_slice(), Some(BASE), None);
+    let pts = Some(BASE + 3600);
+    for parts in [
+        vec![
+            first,
+            (&update, None, None),
+            (&repeat, None, None),
+            (&idr, pts, None),
+        ],
+        vec![first, (&together, pts, None)],
+    ] {
+        let wire = transport(stream_type::AVC, &parts);
+        let session = Inputs::from_bytes("profile.ts", wire.into(), None).unwrap();
+        let coverage = session.parameter_coverage();
+        assert!(coverage.is_complete(), "{coverage:?}");
+        let pictures: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::VideoKey)
+            .map(|frame| session.picture_references(frame.id).unwrap().slices[0].sub_unit_id)
+            .collect();
+        let &[a, b] = pictures.as_slice() else {
+            panic!("expected two IDRs")
+        };
+        let before = session.parameter_activation(a).unwrap();
+        let after = session.parameter_activation(b).unwrap();
+        check_owner(&session, before.sps.unwrap(), &units[0], &[a]);
+        check_owner(&session, after.sps.unwrap(), &high, &[b]);
+        assert_eq!(before.pps, after.pps);
+        check_owner(&session, after.pps.unwrap(), &units[1], &[a, b]);
+        let change = session
+            .frames
+            .iter()
+            .flat_map(|frame| session.parameter_changes(frame.id))
+            .next_back()
+            .unwrap();
+        assert_eq!(change.outcome, ParameterOutcome::Unchanged);
+        assert_ne!(change.unit, after.pps.unwrap().unit);
+        assert_eq!(
+            session.presentation().configurations()[1].units,
+            [after.sps.unwrap().unit.unwrap()]
+        );
+    }
+}
+
+#[test]
+fn hevc_unusable_pps_only_blocks_its_own_slot_until_replaced() {
+    use codec_hevc::{
+        nalu::HevcLayerId,
+        params::{HevcPps, HevcPpsId},
+    };
+
+    let units = first_picture(stream_type::HEVC);
+    let first = annex_b(&units);
+    let restore = annex_b(&units[2..]);
+    // The same unsupported POC reset extension with PPS ID 0 or 1.
+    for (id, poc_reset) in [
+        (
+            0,
+            Bytes::from_static(&[0x44, 1, 0xc5, 0xf5, 0x81, 0x15, 2, 0xa0]),
+        ),
+        (
+            1,
+            Bytes::from_static(&[0x44, 1, 0x51, 0x7d, 0x60, 0x45, 0x40, 0xa8]),
+        ),
+    ] {
+        let mut pps = HevcPps {
+            pps_id: HevcPpsId::try_new(id).unwrap(),
+            ..Default::default()
+        }
+        .to_nalu();
+        let encoded = pps.encode_to_bytes().unwrap();
+        // The demuxer reads the IDs and flags. The slice decoder needs the
+        // rest of the PPS and only supports base-layer parameter sets.
+        let truncated = encoded.slice(..4);
+        pps.header.layer_id = HevcLayerId::try_new(1).unwrap();
+        for unusable in [truncated, pps.encode_to_bytes().unwrap(), poc_reset] {
+            let update = annex_b(&[unusable, units[3].clone()]);
+            let wire = transport(
+                stream_type::HEVC,
+                &[
+                    (&first, Some(BASE), None),
+                    (&update, Some(BASE + 3600), None),
+                    (&restore, Some(BASE + 7200), None),
+                ],
+            );
+            let session = Inputs::from_bytes("slot.ts", wire.into(), None).unwrap();
+            let pictures: Vec<_> = session
+                .frames
+                .iter()
+                .filter(|frame| frame.kind == FrameKind::VideoKey)
+                .collect();
+            let &[a, b, c] = pictures.as_slice() else {
+                panic!("expected three IDRs")
+            };
+            let [change] = session.parameter_changes(b.id) else {
+                panic!("expected one PPS")
+            };
+            assert_eq!(
+                (change.id, change.outcome),
+                (Some(id), ParameterOutcome::Installed)
+            );
+            let first_slice = session.picture_references(a.id).unwrap().slices[0].sub_unit_id;
+            let restored = session.picture_references(c.id).unwrap().slices[0].sub_unit_id;
+            let before = session.parameter_activation(first_slice).unwrap();
+            let after = session.parameter_activation(restored).unwrap();
+            assert_eq!(before.sps, after.sps);
+            assert_eq!(before.vps, after.vps);
+            if id == 0 {
+                assert!(session.picture_references(b.id).is_none());
+                assert_eq!(session.parameter_coverage().failed_pictures, 1);
+                check_owner(&session, before.pps.unwrap(), &units[2], &[first_slice]);
+                check_owner(&session, after.pps.unwrap(), &units[2], &[restored]);
+                assert_eq!(after.pps.unwrap().frame, c.id);
+            } else {
+                let middle = session.picture_references(b.id).unwrap().slices[0].sub_unit_id;
+                assert_eq!(session.parameter_activation(middle), Some(before));
+                assert_eq!(before, after);
+                check_owner(
+                    &session,
+                    before.pps.unwrap(),
+                    &units[2],
+                    &[first_slice, middle, restored],
+                );
+                assert!(session.parameter_coverage().is_complete());
+            }
+        }
+    }
+}
+
+#[test]
 fn avc_individual_parameter_pes_and_identical_repeats() {
     check_individual_parameters(stream_type::AVC);
 }
