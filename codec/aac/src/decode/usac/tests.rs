@@ -251,6 +251,126 @@ fn compressed_tns_filters_the_signalled_side_of_the_stereo_matrix() {
 }
 
 #[test]
+fn asymmetric_bands_keep_each_channels_own_tns_limit() {
+    // An impulse on line 4 of the wider channel, no side information
+    // above band 0 of the narrower one. Both share an order-2 filter.
+    // libxaac 1.41 for both placements, FDK AAC 2.0.3 for post-M/S.
+    for (au, expected) in [
+        (
+            &[
+                0x98, 0x08, 0x0d, 0x2c, 0x49, 0x6a, 0xc6, 0x85, 0x75, 0x66, 0x00,
+            ],
+            [[86, 86], [-96, -96], [5, 5], [-51, -51]],
+        ),
+        (
+            &[
+                0x98, 0x08, 0x0d, 0xac, 0x49, 0x6a, 0xc6, 0x85, 0x75, 0x66, 0x00,
+            ],
+            [[86, 102], [-96, -157], [5, 205], [-51, -179]],
+        ),
+        (
+            &[
+                0x98, 0x04, 0x15, 0x2c, 0x49, 0x6a, 0xcc, 0xac, 0x68, 0x57, 0x00,
+            ],
+            [[86, -86], [-96, 96], [5, -5], [-51, 51]],
+        ),
+        (
+            &[
+                0x98, 0x04, 0x15, 0xac, 0x49, 0x6a, 0xcc, 0xac, 0x68, 0x57, 0x00,
+            ],
+            [[102, -86], [-157, 96], [205, -5], [-179, 51]],
+        ),
+    ] {
+        let pcm = decode(&mut decoder(PAIR), au);
+        for (i, [l, r]) in [349, 682, 897, 1023].into_iter().zip(expected) {
+            check(pcm[2 * i], l);
+            check(pcm[2 * i + 1], r);
+        }
+    }
+}
+
+#[test]
+fn short_window_filters_and_grouped_scalefactors_use_different_indices() {
+    // Two groups of four windows. Only window zero has TNS in the
+    // second packet. The second group codes a scalefactor delta of -1.
+    for (au, expected) in [
+        (
+            &[
+                0x12, 0x90, 0x7b, 0xc0, 0xcc, 0xe4, 0x0f, 0x21, 0x49, 0x50, 0x95, 0xb9, 0xd9, 0xcf,
+                0x06, 0x33, 0x54,
+            ][..],
+            [1300, 1356, 384, -376, -478, -243, -233, -367, -27, 53],
+        ),
+        (
+            &[
+                0x32, 0x90, 0x7b, 0xcb, 0x92, 0xc0, 0x03, 0x33, 0x90, 0x3c, 0x85, 0x25, 0x42, 0x56,
+                0xe7, 0x67, 0x3c, 0x18, 0xcd, 0x50,
+            ],
+            [1298, 1423, 9, -71, -506, -243, -233, -367, -27, 53],
+        ),
+    ] {
+        let mut d = decoder(MONO);
+        decode(&mut d, &[0x94, 0x88, 0x10, 0x49, 0xe3, 0x6c]);
+        let pcm = decode(&mut d, au);
+        for (i, v) in [448, 478, 530, 576, 686, 795, 922, 956, 987, 1023]
+            .into_iter()
+            .zip(expected)
+        {
+            check(pcm[i], v);
+        }
+    }
+}
+
+#[test]
+fn grouped_short_window_noise_uses_the_transform_specific_start_line() {
+    // All six bands are zero before filling. The same payload crosses
+    // a different fill threshold in 96- and 128-point windows.
+    for (cfg, expected) in [
+        (&[0x18, 8, 8], [84, -172, -127, 5, 74, -250, 81, 61, 68]),
+        (&[0x19, 8, 8], [48, -205, -21, 88, -102, 145, -94, 151, 97]),
+    ] {
+        let mut d = decoder(cfg);
+        decode(&mut d, &[0x94, 2, 8, 0]);
+        let pcm = decode(
+            &mut d,
+            &[
+                0x94, 0x12, 0x91, 0xbb, 0x80, 1, 0x81, 2, 4, 8, 0x10, 0x20, 0x40,
+            ],
+        );
+        for (i, v) in (7..16).zip(expected) {
+            check(pcm[pcm.len() * i / 16 + 25], v);
+        }
+    }
+}
+
+#[test]
+fn rejected_outer_frame_does_not_commit_a_partially_primed_decoder() {
+    // Two independent FD children followed by a TCX transition.
+    let mut d = decoder(ROLL);
+    let err = d
+        .decode_pcm(Bytes::from_static(&[
+            0xc1, 0xc0, 0x40, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0x70, 0, 0, 0x11, 0x90, 0,
+            0x0c, 3, 0xf6, 0xfe, 0xc0,
+        ]))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DecodeError::Unsupported {
+                bit: 123,
+                tool: Tool::Lpd
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(d.history.is_none());
+    assert!(matches!(
+        d.decode_pcm(Bytes::from_static(&[6, 0x40, 0x0b, 0xe8, 0xb8])),
+        Err(DecodeError::MissingHistory { .. })
+    ));
+}
+
+#[test]
 fn pre_roll_primes_once_never_emits_a_child_and_restarts_after_reset() {
     let mut d = decoder(ROLL);
     let first = &[0x86, 0x40, 0x08, 0x24, 0xf1, 0xb6];
@@ -283,6 +403,11 @@ fn pre_roll_primes_once_never_emits_a_child_and_restarts_after_reset() {
 fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
     for (cfg, au, tool) in [
         (MONO, &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..], Tool::Lpd),
+        (
+            PAIR,
+            &[0x88, 0x07, 0xcb, 0xa4, 0x04, 0x9e, 0x36, 0xd4, 0x95, 0x80],
+            Tool::ComplexPrediction,
+        ),
         (MONO, &[0x8c, 0x80, 0x0c, 0x50, 0, 0], Tool::Fac),
         (
             ROLL,
@@ -310,6 +435,13 @@ fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
         );
         assert!(d.history.is_none());
     }
+    let cfg = UsacConfig::decode_exact(&[0x19, 0, 0, 0][..]).unwrap();
+    assert!(matches!(Decoder::try_new(&cfg), Err(DecodeError::Layout)));
+    let cfg = UsacConfig::decode_exact(&[0x19, 8, 0x86, 0x82, 0, 0][..]).unwrap();
+    assert!(matches!(
+        Decoder::try_new(&cfg),
+        Err(DecodeError::Extension(ExtensionType::UniDrc))
+    ));
     let cfg = UsacConfig::decode_exact(&[0x1b, 8, 5, 0x59, 0][..]).unwrap();
     assert!(matches!(
         Decoder::try_new(&cfg),
