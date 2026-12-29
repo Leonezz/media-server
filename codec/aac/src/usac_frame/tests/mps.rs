@@ -1,5 +1,6 @@
 //! Independent two-channel FD core, residual mono eSBR and 28 spatial bands.
 //! The first MPS bit is bit 95, with no intervening byte alignment.
+mod high_rate;
 mod phase;
 mod tsd;
 
@@ -36,19 +37,23 @@ fn huffman_data_uses_the_cld_and_icc_alphabets_at_the_exact_sbr_boundary() {
     let MpsCoding::Huffman(cld) = &m.cld.groups[0].coding else {
         panic!()
     };
-    assert_eq!(cld.bs_coding_scheme, Scheme::OneDimensional);
-    assert_eq!(cld.vectors[0].diff_type, Direction::Frequency);
-    assert_eq!(cld.vectors[0].huff_part0, Some(21));
-    assert_eq!(cld.vectors[0].singles.len(), 27);
-    assert_eq!(cld.vectors[0].singles[0].delta(), -6);
+    let MpsDifferences::Singles(singles) = &cld.differences else {
+        panic!()
+    };
+    assert_eq!(singles[0].diff_type, Direction::Frequency);
+    assert_eq!(singles[0].huff_part0, Some(21));
+    assert_eq!(singles[0].singles.len(), 27);
+    assert_eq!(singles[0].singles[0].delta(), -6);
     let MpsCoding::Huffman(icc) = &m.icc.groups[0].coding else {
         panic!()
     };
-    let v = &icc.vectors[0];
-    assert_eq!(icc.bs_coding_scheme, Scheme::TwoDimensional);
+    let MpsDifferences::FrequencyPairs(vectors) = &icc.differences else {
+        panic!()
+    };
+    let v = &vectors[0];
     assert_eq!(v.huff_part0, Some(4));
-    assert_eq!(v.pairs.len(), 13);
-    assert_eq!(v.pairs[0].deltas(), Some([1, -4]));
+    assert_eq!(v.paired.pairs.len(), 13);
+    assert_eq!(v.paired.pairs[0].deltas(), Some([1, -4]));
     assert_eq!(v.singles[0].delta(), 0);
     span(&tree, "cld.set_mode[0].bs_data_mode", 95, 97);
     span(&tree, "cld.groups[0].bs_coding_scheme", 102, 103);
@@ -156,12 +161,15 @@ fn only_the_offending_spatial_field_is_invalid() {
 }
 
 #[test]
-fn a_following_fill_starts_at_the_next_bit_and_unknown_modes_leave_it_in_the_tail() {
+fn a_following_fill_starts_at_the_next_bit_for_both_rate_modes() {
     // Residual mono SBR and a Fill extension, without padding between elements.
     let mut config = [0x1b, 0x10, 0xa4, 0x59, 0x22, 0, 5, 0x80, 0];
     let bytes = &[0x80, 0, 0, 0, 0, 1, 0xa0, 0, 0, 0, 0, 0, 0x10, 0x0d, 0x28];
     let (frame, tree) = checked(&config, bytes);
     assert_eq!(spatial(&frame).bits, 95..99);
+    assert_eq!(spatial(&frame).framing.bs_param_slot, [31]);
+    assert!(spatial(&frame).smoothing.is_empty());
+    assert!(tree.find_by_path("bs_framing_type").is_none());
     assert_eq!(
         extension_at(&frame, 1).data.as_ref().unwrap().payload,
         Payload::Fill(109..117)
@@ -170,12 +178,23 @@ fn a_following_fill_starts_at_the_next_bit_and_unknown_modes_leave_it_in_the_tai
     span(&tree, "fill_byte", 109, 117);
     // High rate uses explicit framing.
     config[5] = 0x02;
-    let (frame, tree) = checked(&config, bytes);
-    assert_eq!(frame.end, FrameEnd::Mps);
-    assert_eq!(frame.elements.len(), 1);
-    assert_eq!(frame.tail(), 95..120);
-    span(&tree, "mps_data", 95, 120);
-    assert!(tree.find_by_path("usac_ext_element_present").is_none());
+    let (frame, tree) = checked(
+        &config,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00,
+            0x04, 0x03, 0x4a,
+        ],
+    );
+    let data = spatial(&frame);
+    assert_eq!(data.bits, 95..117);
+    assert_eq!(data.framing.bs_framing_type, Framing::Fixed);
+    assert_eq!(data.framing.bs_param_slot, [10, 21, 31]);
+    assert_eq!(data.smoothing.len(), 3);
+    span(&tree, "bs_framing_type", 95, 96);
+    span(&tree, "bs_num_param_sets", 96, 99);
+    span(&tree, "smoothing[2].bs_smooth_mode", 115, 117);
+    span(&tree, "usac_ext_element_present", 117, 118);
+    span(&tree, "fill_byte", 127, 135);
 }
 
 #[test]

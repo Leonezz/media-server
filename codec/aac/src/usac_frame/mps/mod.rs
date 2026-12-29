@@ -8,9 +8,12 @@ use super::{AACCodecError, AACCodecResult, position};
 use crate::{
     codebook,
     mpeg4_configuration::usac_specific_config::{FrameLength, Mps212Config, TemporalShaping},
-    spatial::{Kind, ShapeData, SpatialInput, TemporalData},
+    spatial::{Framing, Kind, ShapeData, Smoothing, SpatialInput, TemporalData},
 };
-pub use parameters::{MpsCoding, MpsGroup, MpsHuffman, MpsParameterData};
+use parameters::ParameterLayout;
+pub use parameters::{
+    MpsCoding, MpsDifferences, MpsGroup, MpsHuffman, MpsParameterData, TimeReference,
+};
 use std::ops::Range;
 use wire_codec::{FieldSpec, InspectLabel, MsbBitCursor, WireSchema};
 
@@ -28,6 +31,8 @@ pub struct Mps212Data {
     /// The spatial payload only, in the enclosing AU's bit coordinates.
     #[wire(skip)]
     pub bits: Range<usize>,
+    /// Explicit or inferred parameter set locations.
+    pub framing: MpsFraming,
     /// Implied true for an independent USAC frame.
     pub bs_independency_flag: bool,
     /// Channel level differences.
@@ -36,6 +41,8 @@ pub struct Mps212Data {
     pub icc: MpsParameterData,
     /// Interchannel phase differences, when enabled for this frame.
     pub phase: Option<MpsPhase>,
+    /// One smoothing choice per high-rate set. Low-rate smoothing is implicitly off.
+    pub smoothing: Vec<Smoothing>,
     /// A frame can signal either temporal shaping or transient steering.
     #[wire(skip)]
     pub temporal: Option<MpsTemporal>,
@@ -56,58 +63,94 @@ pub enum MpsTemporal {
     TransientSteering(TsdData),
 }
 
-/// Prepare the whole layout before consuming a single spatial bit.
-pub(super) struct Layout {
-    bands: usize,
-    phase_bands: Option<usize>,
-    slots: u8,
-    shape: TemporalShaping,
+/// Absolute parameter-set end slots. Only variable high-rate framing
+/// transmits the positions. The low-rate frame has one implicit set.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name="framing_info",spec=media_standards::ISO_23003_3_2020,syntax="Table 57",reference(spec=media_standards::ISO_23003_7_2022,clause="4.3.10.2.2",role=constraint),semantics="6.2.13.2")]
+#[wire_transient(bs_num_param_sets, doc = "Number of entries minus one.")]
+#[wire_scope(parameter_set, doc = "One explicitly timed parameter set.")]
+pub struct MpsFraming {
+    /// Fixed spacing or explicit positions.
+    #[wire(values=Framing)]
+    pub bs_framing_type: Framing,
+    /// Strictly increasing slot numbers in the 32- or 64-slot frame.
+    pub bs_param_slot: Vec<u8>,
 }
 
-impl Layout {
-    pub(super) fn for_frame(config: &Mps212Config, length: FrameLength) -> Option<Self> {
-        if config.bs_high_rate_mode {
-            return None;
+impl MpsFraming {
+    fn read(b: &mut impl MsbBitCursor, slots: u8) -> AACCodecResult<Self> {
+        let f = &Self::F;
+        let bs_framing_type = Usac.labeled(
+            b,
+            f.bs_framing_type,
+            1,
+            &[Framing::Fixed, Framing::Variable],
+        )?;
+        // Three bits cover one to eight sets. Even the shorter 32-slot
+        // frame permits all eight (ISO/IEC 23003-7, 4.3.10.2.2).
+        let count = u32::from(b.u8_bits(f.bs_num_param_sets, 3)?) + 1;
+        let mut bs_param_slot = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let slot = match bs_framing_type {
+                Framing::Fixed => ((u32::from(slots) * (i + 1)).div_ceil(count) - 1) as u8,
+                Framing::Variable => b.scope_indexed(f.parameter_set, i, |b| {
+                    let slot = b.u8_bits(f.bs_param_slot, slots.ilog2())?;
+                    if bs_param_slot.last().is_some_and(|prev| *prev >= slot) {
+                        return Err(b.field_error(
+                            f.bs_param_slot,
+                            AACCodecError::InvalidSyntax("MPEG Surround slots must increase"),
+                        ));
+                    }
+                    Ok(slot)
+                })?,
+            };
+            bs_param_slot.push(slot);
         }
-        Some(Self {
-            bands: config.bs_freq_res.bands().into(),
-            phase_bands: config.bs_phase_coding.then(|| config.phase_bands().into()),
-            slots: length.mps_slots()?,
-            shape: config.bs_temp_shape_config,
+        Ok(Self {
+            bs_framing_type,
+            bs_param_slot,
         })
     }
+}
 
+impl Mps212Data {
     pub(super) fn read(
-        self,
         b: &mut impl MsbBitCursor,
+        config: &Mps212Config,
+        length: FrameLength,
         independent: bool,
         end: usize,
-    ) -> AACCodecResult<Mps212Data> {
-        let f = &Mps212Data::F;
+    ) -> AACCodecResult<Self> {
+        let f = &Self::F;
         let start = position(b, end);
-        // A low-rate frame has one implicit parameter set at the last slot.
-        let bs_independency_flag = independent || b.bit(f.bs_independency_flag)?;
-        let Self {
-            bands,
-            phase_bands,
-            shape,
-            slots,
-        } = self;
-        let mut data = |field, kind| {
-            b.scope(field, |b| {
-                MpsParameterData::read(b, kind, bands, bs_independency_flag)
-            })
+        let slots = length.mps_slots().ok_or(AACCodecError::InvalidSyntax(
+            "MPEG Surround requires an SBR frame",
+        ))?;
+        let bands = usize::from(config.bs_freq_res.bands());
+        let framing = if config.bs_high_rate_mode {
+            b.scope(f.framing, |b| MpsFraming::read(b, slots))?
+        } else {
+            MpsFraming {
+                bs_framing_type: Framing::Fixed,
+                bs_param_slot: vec![slots - 1],
+            }
         };
+        let bs_independency_flag = independent || b.bit(f.bs_independency_flag)?;
+        let layout = ParameterLayout {
+            count: framing.bs_param_slot.len(),
+            independent: bs_independency_flag,
+            residual: config.residual.is_some(),
+        };
+        let mut data =
+            |field, kind| b.scope(field, |b| MpsParameterData::read(b, kind, bands, layout));
         let cld = data(f.cld, Kind::Cld)?;
         let icc = data(f.icc, Kind::Icc)?;
-        let phase = if let Some(n) = phase_bands
-            && b.bit(f.bs_phase_mode)?
-        {
+        let phase = if config.bs_phase_coding && b.bit(f.bs_phase_mode)? {
             Some(b.scope(f.phase, |b| {
                 let f = &MpsPhase::F;
                 let bs_opd_smoothing_mode = b.bit(f.bs_opd_smoothing_mode)?;
                 let ipd = b.scope(f.ipd, |b| {
-                    MpsParameterData::read(b, Kind::Ipd, n, bs_independency_flag)
+                    MpsParameterData::read(b, Kind::Ipd, config.phase_bands().into(), layout)
                 })?;
                 Ok::<_, AACCodecError>(MpsPhase {
                     bs_opd_smoothing_mode,
@@ -117,6 +160,16 @@ impl Layout {
         } else {
             None
         };
+        let mut smoothing = Vec::new();
+        if config.bs_high_rate_mode {
+            smoothing.reserve(layout.count);
+            for i in 0..layout.count {
+                smoothing.push(b.scope_indexed(f.smoothing, i as u32, |b| {
+                    Smoothing::read(b, &mut Usac, bands)
+                })?);
+            }
+        }
+        let shape = config.bs_temp_shape_config;
         let temporal = match shape {
             TemporalShaping::Off => None,
             TemporalShaping::Tsd => b
@@ -144,10 +197,12 @@ impl Layout {
         };
         Ok(Mps212Data {
             bits: start..position(b, end),
+            framing,
             bs_independency_flag,
             cld,
             icc,
             phase,
+            smoothing,
             temporal,
         })
     }

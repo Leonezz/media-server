@@ -2,6 +2,14 @@
 use super::{SpatialInput, books};
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireSchema};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, InspectLabel)]
+#[inspect(table = "aac.ld_mps.framing", spec = media_standards::ISO_23003_2_2018, clause = "Annex B")]
+#[repr(u8)]
+pub enum Framing {
+    Fixed = 0,
+    Variable = 1,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Kind {
     Cld,

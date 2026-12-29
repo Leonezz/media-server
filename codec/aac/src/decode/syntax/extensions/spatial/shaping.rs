@@ -1,11 +1,11 @@
 //! Smoothing, optional temporal shaping and downmix gain follow both OTT
 //! vectors. Their alignment anchor is the first bit of the spatial frame.
 use super::{
-    BandIndices, DecodeError, Input, Kind, ParameterData, Spatial, Stride, TemporalData,
+    BandIndices, DecodeError, Input, Kind, ParameterData, Smoothing, Spatial, TemporalData,
     parameters::Layout,
 };
 use crate::{mpeg4_configuration::eld_specific_config::TemporalShaping, spatial::ShapeData};
-use wire_codec::{BitCursor, InspectLabel, WireSchema};
+use wire_codec::{BitCursor, WireSchema};
 
 /// Remainder of a spatial frame with the active stereo configuration.
 #[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
@@ -94,59 +94,6 @@ impl FrameTail {
             smoothing,
             temporal,
             arbitrary_downmix,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, InspectLabel)]
-#[inspect(table="aac.ld_mps.smoothing",spec=media_standards::ISO_23003_1_2007,clause="5.2")]
-#[repr(u8)]
-pub enum SmoothMode {
-    Off = 0,
-    Previous = 1,
-    All = 2,
-    Selected = 3,
-}
-
-/// Parameter smoothing for one set. A selected-band mask has its own stride.
-#[derive(Clone, Debug, Eq, PartialEq, WireSchema)]
-#[wire(id="ld_mps_smoothing",spec=media_standards::ISO_23003_1_2007,syntax="5.2",semantics="6.1")]
-#[wire_scope(smooth_group, doc = "One smoothing group.")]
-pub struct Smoothing {
-    /// Whether and how to smooth this parameter set.
-    #[wire(values=SmoothMode)]
-    pub bs_smooth_mode: SmoothMode,
-    /// Smoothing time index.
-    pub bs_smooth_time: Option<u8>,
-    /// Group width for a transmitted smoothing mask.
-    #[wire(values=Stride)]
-    pub bs_freq_res_stride_smg: Option<Stride>,
-    /// Enabled frequency groups, in ascending order.
-    pub bs_smg_data: Vec<bool>,
-}
-impl Smoothing {
-    fn read(b: &mut impl BitCursor, r: &mut Input<'_>, bands: usize) -> Result<Self, DecodeError> {
-        let f = &Self::F;
-        use SmoothMode::*;
-        let bs_smooth_mode = r.labeled(b, f.bs_smooth_mode, 2, &[Off, Previous, All, Selected])?;
-        let bs_smooth_time = matches!(bs_smooth_mode, All | Selected)
-            .then(|| r.read(b, f.bs_smooth_time, 2))
-            .transpose()?;
-        let bs_freq_res_stride_smg = (bs_smooth_mode == Selected)
-            .then(|| Stride::read(b, r, f.bs_freq_res_stride_smg))
-            .transpose()?;
-        let mut bs_smg_data = Vec::new();
-        if let Some(stride) = bs_freq_res_stride_smg {
-            for i in 0..stride.groups(bands) {
-                bs_smg_data
-                    .push(b.scope_indexed(f.smooth_group, i as u32, |b| r.flag(b, f.bs_smg_data))?);
-            }
-        }
-        Ok(Self {
-            bs_smooth_mode,
-            bs_smooth_time,
-            bs_freq_res_stride_smg,
-            bs_smg_data,
         })
     }
 }

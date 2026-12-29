@@ -1365,7 +1365,7 @@ indices and signed deltas before prediction, along with inter-TES modes
 and harmonic flags. A PVC vector replaces the ordinary envelopes. Its
 leading IDs remain unknown when their predecessor is unavailable.
 When the stereo configuration requires MPEG Surround, start Mps212Data
-at the first bit after the harmonics. Low-rate CLD and ICC share the LD-MPS
+at the first bit after the harmonics. CLD and ICC share the LD-MPS
 quantizers, Huffman vectors, direct indices and STP/GES syntax. Keep LD
 alignment, predictor reconstruction and rendering in the decoder. The USAC
 reader exposes coded values and resumes at the next bit without aligning.
@@ -1376,7 +1376,12 @@ IPD shares the parameter reader. Apply the residual band floor before stride
 selection. Its Huffman alphabet uses unsigned single differences and only the
 exchange symmetry for pairs. Fine Huffman data separates the low bits from the
 vectors. Direct indices already include them.
-High-rate framing still leaves the spatial suffix and later elements unresolved.
+Low-rate frames have one implicit set. High-rate frames carry up to eight
+sets. Keep framing positions separate from the sequence of coded sets.
+Only new sets can be paired, even across omitted values. Frequency pairs
+use separate vectors. Time pairs share one codebook and, when either set
+uses frequency differences, two starting indices. Read the time reference
+before the low bits, then smoothing for every set before temporal shaping.
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.

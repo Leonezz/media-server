@@ -27,8 +27,9 @@ pub use crate::sbr::{
     InverseFilterMode, InverseFiltering, NoiseBalance, NoiseLevel, SbrScaleFactors, SbrStart,
 };
 pub use crate::spatial::{
-    DataMode, Direction, Pair as MpsPair, PairSymbol, Pcm as MpsPcm, Scheme, ShapeRun,
-    Single as MpsSingle, Stride, TemporalData, Vector as MpsVector,
+    DataMode, Direction, Framing, Pair as MpsPair, PairSequence, PairSymbol, Pcm as MpsPcm, Scheme,
+    ShapeRun, Single as MpsSingle, SmoothMode, Smoothing, Stride, TemporalData, TimePairs,
+    Vector as MpsVector,
 };
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
@@ -50,8 +51,8 @@ pub use lpd::{
     LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,
 };
 pub use mps::{
-    Mps212Data, MpsCoding, MpsGroup, MpsHuffman, MpsParameterData, MpsPhase, MpsTemporal, TsdData,
-    TsdPhase, TsdTransient,
+    Mps212Data, MpsCoding, MpsDifferences, MpsFraming, MpsGroup, MpsHuffman, MpsParameterData,
+    MpsPhase, MpsTemporal, TimeReference, TsdData, TsdPhase, TsdTransient,
 };
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use sbr::{
@@ -112,7 +113,6 @@ pub enum FrameEnd {
     NeedsPreviousWindow,
     NeedsPreviousSbrInfo,
     NeedsPreviousSbrHeader,
-    Mps,
 }
 
 /// All bit ranges, including pre-roll children, are in outer AU coordinates.
@@ -133,7 +133,6 @@ pub enum FrameEnd {
     doc = "Unresolved arithmetic data and the rest of the access unit."
 )]
 #[wire_opaque(sbr_data, doc = "Unresolved SBR payload and subsequent elements.")]
-#[wire_opaque(mps_data, doc = "MPEG Surround payload and subsequent elements.")]
 pub struct UsacFrame {
     /// The entire bounded access unit.
     #[wire(skip)]
@@ -224,13 +223,16 @@ impl UsacFrame {
                 let mps = if sbr.as_ref().and_then(|p| p.spectrum()).is_some()
                     && let ChannelSlot::Pair(pair) = slot
                     && let Some(config) = &pair.mps212_config
-                    && let Some(layout) =
-                        mps::Layout::for_frame(config, active.config.frame_length())
                 {
                     Some(b.scope(f.mps212_data, |b| {
-                        layout
-                            .read(b, usac_independency_flag, bits.end)
-                            .map(Box::new)
+                        Mps212Data::read(
+                            b,
+                            config,
+                            active.config.frame_length(),
+                            usac_independency_flag,
+                            bits.end,
+                        )
+                        .map(Box::new)
                     })?)
                 } else {
                     None
@@ -241,19 +243,12 @@ impl UsacFrame {
                 FrameElement::Channel { core, .. } if !core.element.is_complete() => {
                     Some((FrameEnd::NeedsPreviousWindow, f.coded_data))
                 }
-                FrameElement::Channel {
-                    sbr: Some(sbr),
-                    mps,
-                    ..
-                } => match &sbr.progress {
+                FrameElement::Channel { sbr: Some(sbr), .. } => match &sbr.progress {
                     SbrProgress::NeedsPreviousInfo => {
                         Some((FrameEnd::NeedsPreviousSbrInfo, f.sbr_data))
                     }
                     SbrProgress::NeedsPreviousHeader(_) => {
                         Some((FrameEnd::NeedsPreviousSbrHeader, f.sbr_data))
-                    }
-                    SbrProgress::Spectral(_) if mps.is_none() && sbr.slot.has_mps() => {
-                        Some((FrameEnd::Mps, f.mps_data))
                     }
                     SbrProgress::Spectral(_) => None,
                 },
