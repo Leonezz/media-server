@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use bytes::{Buf, Bytes};
-use smallvec::SmallVec;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, LengthPrefix, MsbBitReader, StructSchema, WireDecode,
     WireDecodeWith, WireInspect, WireInspectWith,
@@ -16,8 +15,8 @@ use crate::{
 };
 
 use super::ex_video_header::{
-    ExVideoTagHeader, VideoFourCC, VideoModEx, VideoPacketModExType, VideoPacketType,
-    VideoTrackInfo,
+    ExVideoTagHeader, VideoFourCC, VideoModEx, VideoModifiers, VideoPacketModExType,
+    VideoPacketType, VideoTrackInfo,
 };
 
 impl ExVideoTagHeader {
@@ -31,7 +30,16 @@ impl ExVideoTagHeader {
         Ok((frame, packet))
     }
 
-    fn read_mod_ex(c: &mut impl ByteCursor) -> Result<(VideoModEx, VideoPacketType), FLVError> {
+    fn read_modifier_type(bits: &mut impl BitCursor) -> Result<VideoPacketModExType, FLVError> {
+        bits.try_map_bits(VideoModEx::F.mod_ex_type, 4, |v| {
+            VideoPacketModExType::try_from(v as u8)
+        })
+    }
+
+    fn read_mod_ex(
+        c: &mut impl ByteCursor,
+        modifiers: &mut VideoModifiers,
+    ) -> Result<VideoPacketType, FLVError> {
         let f = &VideoModEx::F;
         let size = c.u8(f.mod_ex_data_size)?;
         let extended_size = size == u8::MAX;
@@ -43,28 +51,38 @@ impl ExVideoTagHeader {
         } else {
             (usize::from(size) + 1, f.mod_ex_data_size)
         };
-        // TimestampOffsetNano is the only supported modifier. Never read its
-        // UI24 across the declared boundary into the following flag byte.
-        let Some(extra_len) = len.checked_sub(VideoModEx::TIMESTAMP_BYTES) else {
-            return Err(c.field_error(size_field, FLVError::InvalidVideoTimestampOffsetSize(len)));
-        };
-        let timestamp_nano = c.u24_be(f.timestamp_nano)?;
-        let extra = if extra_len == 0 {
-            Bytes::new()
+        // The discriminator follows the data. Look ahead for dispatch only;
+        // consume and validate it at its actual position, even on failure.
+        let mut flags = [0];
+        let timestamp = if c.peek_at(len, &mut flags) == 1
+            && let Ok(VideoPacketModExType::TimestampOffsetNano) =
+                Self::read_modifier_type(&mut MsbBitReader::new(&flags))
+            && let Some(extra_len) = len.checked_sub(VideoModEx::TIMESTAMP_BYTES)
+        {
+            let nano = c.u24_be(f.timestamp_nano)?;
+            let extra = if extra_len == 0 {
+                Bytes::new()
+            } else {
+                c.bytes(f.extension, extra_len)?
+            };
+            Some((nano, extra))
         } else {
-            c.bytes(f.extension, extra_len)?
+            c.bytes(f.mod_ex_data, len)?;
+            None
         };
         let next = c.msb_fields::<1, _, _, FLVError, _>(f.flags, |b| {
-            b.try_map_bits(f.mod_ex_type, 4, |v| {
-                VideoPacketModExType::try_from(v as u8)
-            })?;
+            Self::read_modifier_type(b)?;
             b.try_map_bits(Self::F.packet_type, 4, |v| {
                 VideoPacketType::try_from(v as u8)
             })
         })?;
-        let modifier = VideoModEx::from_wire(timestamp_nano, extended_size, extra)
+        let (nano, extra) = timestamp.ok_or_else(|| {
+            c.field_error(size_field, FLVError::InvalidVideoTimestampOffsetSize(len))
+        })?;
+        modifiers
+            .push(nano, extended_size, &extra)
             .map_err(|e| c.field_error(f.timestamp_nano, e))?;
-        Ok((modifier, next))
+        Ok(next)
     }
 
     fn read_multitrack(
@@ -103,12 +121,11 @@ impl ExVideoTagHeader {
         mut packet_type: VideoPacketType,
     ) -> Result<Self, FLVError> {
         let f = &Self::F;
-        let mut packet_mod_ex = SmallVec::new();
+        let mut packet_mod_ex = VideoModifiers::default();
         while packet_type == VideoPacketType::ModEx {
-            let (modifier, next) =
-                c.scope_indexed(f.mod_ex, packet_mod_ex.len() as u32, Self::read_mod_ex)?;
-            packet_mod_ex.push(modifier);
-            packet_type = next;
+            packet_type = c.scope_indexed(f.mod_ex, packet_mod_ex.entries().len() as u32, |c| {
+                Self::read_mod_ex(c, &mut packet_mod_ex)
+            })?;
         }
 
         let mut tracks = HashMap::new();

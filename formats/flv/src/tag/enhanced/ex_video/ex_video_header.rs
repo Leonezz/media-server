@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
 use bytes::Bytes;
 use smallvec::SmallVec;
@@ -222,6 +222,10 @@ impl TryFrom<u32> for VideoFourCC {
     doc = "16-bit modifier payload byte length minus one following the 255 escape."
 )]
 #[wire_opaque(
+    mod_ex_data,
+    doc = "Length-delimited modifier data whose syntax is selected by the following modifier type."
+)]
+#[wire_opaque(
     extension,
     doc = "Additional modifier data after the 24-bit timestamp offset."
 )]
@@ -242,37 +246,18 @@ pub struct VideoModEx {
     #[wire(skip)]
     pub(super) extended_size: bool,
     #[wire(skip)]
-    pub(super) extra: Bytes,
+    extra_len: u16,
 }
 
 impl VideoModEx {
     pub(super) const TIMESTAMP_BYTES: usize = 3;
-
-    pub fn try_new(timestamp_nano: u32) -> Result<Self, FLVError> {
-        Self::from_wire(timestamp_nano, false, Bytes::new())
-    }
-
-    pub(super) fn from_wire(
-        timestamp_nano: u32,
-        extended_size: bool,
-        extra: Bytes,
-    ) -> Result<Self, FLVError> {
-        if timestamp_nano >= 1_000_000 {
-            return Err(FLVError::InvalidVideoTimestampOffset(timestamp_nano));
-        }
-        Ok(Self {
-            timestamp_nano,
-            extended_size,
-            extra,
-        })
-    }
 
     pub fn timestamp_nano(&self) -> u32 {
         self.timestamp_nano
     }
 
     pub(super) fn data_len(&self) -> usize {
-        Self::TIMESTAMP_BYTES + self.extra.len()
+        Self::TIMESTAMP_BYTES + usize::from(self.extra_len)
     }
 
     fn encoded_len(&self) -> usize {
@@ -281,8 +266,88 @@ impl VideoModEx {
     }
 }
 
+/// Ordered modifiers. Keep the common single offset inline and pool extension
+/// bytes so a chain of short records never retains one Bytes handle per entry.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct VideoModifiers {
+    entries: SmallVec<[VideoModEx; 1]>,
+    extensions: Vec<u8>,
+}
+
+impl fmt::Debug for VideoModifiers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoModifiers")
+            .field("count", &self.entries.len())
+            .field("extension_bytes", &self.extensions.len())
+            .finish()
+    }
+}
+
+impl VideoModifiers {
+    /// Construct one timestamp modifier using its shortest length form.
+    pub fn try_new(timestamp_nano: u32) -> Result<Self, FLVError> {
+        let mut modifiers = Self::default();
+        modifiers.push(timestamp_nano, false, &[])?;
+        Ok(modifiers)
+    }
+
+    pub(super) fn push(
+        &mut self,
+        timestamp_nano: u32,
+        extended_size: bool,
+        extra: &[u8],
+    ) -> Result<(), FLVError> {
+        if timestamp_nano >= 1_000_000 {
+            return Err(FLVError::InvalidVideoTimestampOffset(timestamp_nano));
+        }
+        // The declared payload (at most UI16 + 1) already includes the UI24.
+        let max_len = if extended_size {
+            usize::from(u16::MAX) + 1
+        } else {
+            usize::from(u8::MAX)
+        };
+        if extra.len() > max_len - VideoModEx::TIMESTAMP_BYTES {
+            return Err(FLVError::InconsistentHeader(
+                "Video modifier exceeds its length field".to_owned(),
+            ));
+        }
+        self.entries.push(VideoModEx {
+            timestamp_nano,
+            extended_size,
+            extra_len: extra.len() as u16,
+        });
+        self.extensions.extend_from_slice(extra);
+        Ok(())
+    }
+
+    pub fn entries(&self) -> &[VideoModEx] {
+        &self.entries
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
+        let records = if self.entries.spilled() {
+            self.entries.capacity() * size_of::<VideoModEx>()
+        } else {
+            0
+        };
+        records + self.extensions.capacity()
+    }
+
+    /// Yields each modifier paired with just its own extension bytes.
+    pub fn iter(&self) -> impl Iterator<Item = (&VideoModEx, &[u8])> {
+        self.entries
+            .iter()
+            .scan(self.extensions.as_slice(), |rest, modifier| {
+                let (extra, tail) = rest.split_at(usize::from(modifier.extra_len));
+                *rest = tail;
+                Some((modifier, extra))
+            })
+    }
+}
+
 /// Video track parameters and data carried by an enhanced video message.
-#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(
     name = "video_track_info",
     reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
@@ -306,6 +371,16 @@ pub struct VideoTrackInfo {
     /// `None` in non-multitrack and `OneTrack` modes where the payload resides in `FLVTagBody::Video.body`.
     #[wire(skip)]
     pub payload: Option<Bytes>,
+}
+
+impl fmt::Debug for VideoTrackInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoTrackInfo")
+            .field("codec", &self.codec)
+            .field("composition_time", &self.composition_time)
+            .field("payload_len", &self.payload.as_ref().map(Bytes::len))
+            .finish()
+    }
 }
 
 /// Enhanced RTMP extended video tag header (`ExVideoTagHeader`).
@@ -364,7 +439,7 @@ pub struct ExVideoTagHeader {
     pub frame_type: FrameTypeFLV,
     /// Ordered modifier envelopes represented by the indexed mod_ex scopes.
     #[wire(skip)]
-    pub packet_mod_ex: SmallVec<[VideoModEx; 1]>,
+    pub packet_mod_ex: VideoModifiers,
     /// 4-bit multitrack framing mode preceding the shared packet type.
     #[wire(rename = "multi_track_type", values = AvMultiTrackType)]
     pub track_type: Option<AvMultiTrackType>,
@@ -385,7 +460,10 @@ impl ExVideoTagHeader {
 
     /// The last timestamp modifier supplies the effective offset, including an explicit zero.
     pub fn timestamp_nano(&self) -> Option<u32> {
-        self.packet_mod_ex.last().map(VideoModEx::timestamp_nano)
+        self.packet_mod_ex
+            .entries()
+            .last()
+            .map(VideoModEx::timestamp_nano)
     }
 
     /// Construct a single-track Enhanced FLV video header (`track_id = 0`) with optional `ModEx`
@@ -398,7 +476,10 @@ impl ExVideoTagHeader {
         timestamp_nano: Option<u32>,
     ) -> Result<Self, FLVError> {
         packet_type.for_track()?;
-        let modifier = timestamp_nano.map(VideoModEx::try_new).transpose()?;
+        let packet_mod_ex = timestamp_nano
+            .map(VideoModifiers::try_new)
+            .transpose()?
+            .unwrap_or_default();
         let mut tracks = HashMap::with_capacity(1);
         tracks.insert(
             0,
@@ -411,7 +492,7 @@ impl ExVideoTagHeader {
         Ok(Self {
             packet_type,
             frame_type,
-            packet_mod_ex: modifier.into_iter().collect(),
+            packet_mod_ex,
             track_type: None,
             video_command: None,
             tracks,
@@ -442,6 +523,7 @@ impl ExVideoTagHeader {
         self.outer_packet_type()?;
         let mut len = 1 + self
             .packet_mod_ex
+            .entries()
             .iter()
             .map(VideoModEx::encoded_len)
             .sum::<usize>();

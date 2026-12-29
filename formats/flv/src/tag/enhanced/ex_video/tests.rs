@@ -15,10 +15,11 @@ use crate::{
         enhanced::{AvMultiTrackType, coverage},
         flv_tag_body::FLVTagBody,
         video_tag_header::{FrameTypeFLV, VideoCommand, VideoTagHeader},
+        video_tag_header_info::VideoTagHeaderWithoutMultiTrack,
     },
 };
 
-use super::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoModEx, VideoPacketType};
+use super::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoModifiers, VideoPacketType};
 
 const ONE_TRACK: &[u8] = b"\x97\x02\0\0\x05\x06\x03avc1\x07";
 
@@ -222,8 +223,8 @@ fn supplied_first_byte_is_validated_but_never_mapped_onto_the_suffix() {
 fn repeated_modifiers_keep_nonminimal_lengths_extra_bytes_and_explicit_zero() {
     let raw = b"\x97\x03\x0f\x42\x3fZ\x07\xff\0\x02\0\0\0\x03hvc1";
     let (header, tree) = round_trip(raw);
-    assert_eq!(header.packet_mod_ex.len(), 2);
-    assert_eq!(header.packet_mod_ex[0].timestamp_nano(), 999_999);
+    assert_eq!(header.packet_mod_ex.entries().len(), 2);
+    assert_eq!(header.packet_mod_ex.entries()[0].timestamp_nano(), 999_999);
     assert_eq!(header.timestamp_nano(), Some(0));
     assert_eq!(
         field(&tree, "mod_ex[0].timestamp_nano").span.byte_range(),
@@ -269,6 +270,21 @@ fn repeated_modifiers_keep_nonminimal_lengths_extra_bytes_and_explicit_zero() {
     assert_eq!(metadata.video_command, None);
     assert_eq!(metadata.packet_type, VideoPacketType::Metadata);
     assert_eq!(metadata.timestamp_nano(), None);
+}
+
+#[test]
+fn pooled_modifier_extensions_keep_their_own_boundaries() {
+    let raw = b"\x97\x03\0\0\x01A\x07\x02\0\0\x02\x07\xff\0\x04\0\0\x03BC\x03avc1";
+    let (header, _) = round_trip(raw);
+    let modifiers = &header.packet_mod_ex;
+    assert_eq!(
+        modifiers
+            .iter()
+            .map(|(item, extra)| (item.timestamp_nano(), extra))
+            .collect::<Vec<_>>(),
+        [(1, &b"A"[..]), (2, b""), (3, b"BC")]
+    );
+    assert_eq!(modifiers.iter().nth(2).unwrap().1, b"BC");
 }
 
 #[test]
@@ -358,8 +374,7 @@ fn truncated_fields_cover_only_the_available_prefix_without_committing_it() {
         (0, 1, "flags"),
         (1, 2, "mod_ex[0].mod_ex_data_size"),
         (2, 4, "mod_ex[0].mod_ex_data_size_extended"),
-        (4, 7, "mod_ex[0].timestamp_nano"),
-        (7, 9, "mod_ex[0].extension"),
+        (4, 9, "mod_ex[0].mod_ex_data"),
         (9, 10, "mod_ex[0].flags"),
         (10, 11, "multitrack_flags"),
         (11, 15, "four_cc"),
@@ -377,11 +392,13 @@ fn truncated_fields_cover_only_the_available_prefix_without_committing_it() {
             assert_eq!(node.span, BitSpan::from_byte_range(start, end_of_input));
             assert_eq!(node.value, SyntaxValue::Incomplete);
             assert!(node.value_info().is_none());
-            if start >= 7 {
+            if start >= 10 {
                 assert_eq!(
                     field(&tree, "mod_ex[0].timestamp_nano").value,
                     SyntaxValue::UInt(0x010203)
                 );
+            } else {
+                assert!(tree.find_by_path("timestamp_nano").is_none());
             }
             if start > 0 {
                 let tail = &input[1..];
@@ -515,6 +532,83 @@ fn invalid_discriminators_pin_the_rejected_bits_and_keep_their_raw_code() {
 }
 
 #[test]
+fn modifier_data_is_opaque_without_a_known_trailing_type() {
+    for (data, start) in [
+        (&b"\x97\0A\x13avc1"[..], 2),
+        (b"\x97\xff\0\x01AB\x13avc1", 4),
+        (b"\x97\x03\xff\xff\xffX\x13avc1", 2),
+    ] {
+        let end = data.len() - 5;
+        let (error, tree) = failure(
+            data,
+            end + 1,
+            "mod_ex[0].flags.mod_ex_type",
+            NodeStatus::Invalid,
+        );
+        assert!(matches!(error, FLVError::UnknownVideoPacketModExType(1)));
+        let payload = field(&tree, "mod_ex[0].mod_ex_data");
+        assert!(payload.is_opaque());
+        assert_eq!(payload.span.byte_range(), start..end);
+        assert!(tree.find_by_path("timestamp_nano").is_none());
+        let kind = field(&tree, "mod_ex[0].flags.mod_ex_type");
+        assert_eq!(kind.span.start, BitPos::new(end as u32, 0));
+        assert_eq!(kind.span.end, BitPos::new(end as u32, 4));
+        assert_eq!(tree.node_at_bit(kind.span.start), BitHit::Node(kind.id));
+
+        let (_, truncated) = failure(&data[..end], end, "mod_ex[0].flags", NodeStatus::Truncated);
+        assert!(truncated.find_by_path("timestamp_nano").is_none());
+        assert_eq!(
+            field(&truncated, "mod_ex[0].mod_ex_data").span.byte_range(),
+            start..end
+        );
+    }
+}
+
+#[test]
+fn modifier_lookahead_cannot_borrow_the_next_record_as_a_type() {
+    let input = Bytes::from_static(b"\x09\0\0\x05\0\0\0\0\0\0\0\x97\x02\0\0\x05\x03avc1");
+    let mut plain = ByteReader::new(input.clone());
+    let (report, rest) = FLVTag::inspect_prefix(input);
+    for result in [FLVTag::decode(&mut plain), report.parsed] {
+        assert!(matches!(
+            result,
+            Err(FLVError::Wire(WireCodecError::UnexpectedEof { .. }))
+        ));
+    }
+    assert_eq!(plain.into_inner(), rest);
+    assert_eq!(rest.as_ref(), b"\x03avc1");
+    assert_eq!(
+        field(&report.tree, "mod_ex[0].flags").status,
+        NodeStatus::Truncated
+    );
+    assert_eq!(
+        field(&report.tree, "mod_ex[0].mod_ex_data")
+            .span
+            .byte_range(),
+        13..16
+    );
+    assert!(report.tree.find_by_path("timestamp_nano").is_none());
+}
+
+#[test]
+fn debug_and_header_conversion_errors_do_not_include_extension_or_track_bytes() {
+    let raw = b"\x97\x08\0\0\x05SECRET\x06\x13avc1\x07\0\0\x05FRAME\x09\0\0\x01X";
+    let (header, _) = round_trip(raw);
+    let error = VideoTagHeaderWithoutMultiTrack::try_from(&header).unwrap_err();
+    assert!(matches!(error, FLVError::InconsistentHeader(_)));
+    for text in [
+        format!("{header:?}"),
+        format!("{:?}", header.packet_mod_ex),
+        format!("{:?}", header.tracks[&7]),
+        format!("{error:?}"),
+        error.to_string(),
+    ] {
+        assert!(!text.contains("SECRET"));
+        assert!(!text.contains("FRAME"));
+    }
+}
+
+#[test]
 fn malformed_offsets_fail_on_the_size_or_timestamp_and_writes_roll_back() {
     for (raw, start, end) in [
         (&b"\x97\x01AB\x03avc1"[..], 1, 2),
@@ -525,7 +619,7 @@ fn malformed_offsets_fail_on_the_size_or_timestamp_and_writes_roll_back() {
         } else {
             "mod_ex[0].mod_ex_data_size_extended"
         };
-        let (error, tree) = failure(raw, end, path, NodeStatus::Invalid);
+        let (error, tree) = failure(raw, end + 3, path, NodeStatus::Invalid);
         assert!(matches!(
             error,
             FLVError::InvalidVideoTimestampOffsetSize(2)
@@ -548,7 +642,7 @@ fn malformed_offsets_fail_on_the_size_or_timestamp_and_writes_roll_back() {
     );
 
     assert!(matches!(
-        VideoModEx::try_new(1_000_000),
+        VideoModifiers::try_new(1_000_000),
         Err(FLVError::InvalidVideoTimestampOffset(1_000_000))
     ));
     assert!(matches!(
@@ -706,6 +800,9 @@ fn inspection_budget_does_not_cut_off_modifier_decoding() {
     let parsed = report.parsed.unwrap();
     assert_eq!(parsed, ExVideoTagHeader::decode_exact(&bytes[..]).unwrap());
     assert_eq!(parsed.timestamp_nano(), Some(6));
-    assert_eq!(parsed.packet_mod_ex.len(), count + 1);
+    assert_eq!(parsed.packet_mod_ex.entries().len(), count + 1);
+    assert_eq!(VideoModifiers::try_new(0).unwrap().heap_bytes(), 0);
+    // Count spare capacity too. A handle per entry would cost ~12x at this size.
+    assert!(parsed.packet_mod_ex.heap_bytes() <= bytes.len() * 4);
     assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), bytes);
 }

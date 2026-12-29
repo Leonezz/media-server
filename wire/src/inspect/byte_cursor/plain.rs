@@ -30,34 +30,17 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline]
-    fn peek_up_to(&self, dst: &mut [u8]) -> usize {
-        let n = self.remaining().min(dst.len());
+    fn peek_at(&self, offset: usize, dst: &mut [u8]) -> usize {
+        let n = self.remaining().saturating_sub(offset).min(dst.len());
         if n == 0 {
             return 0;
         }
         let chunk = self.inner().chunk();
-        if chunk.len() >= n {
-            dst[..n].copy_from_slice(&chunk[..n]);
+        if chunk.len() >= offset + n {
+            dst[..n].copy_from_slice(&chunk[offset..offset + n]);
         } else {
             let mut forked = self.inner().clone();
-            forked.copy_to_slice(&mut dst[..n]);
-        }
-        n
-    }
-
-    #[inline]
-    fn peek_tail(&self, dst: &mut [u8]) -> usize {
-        let rem = self.remaining();
-        let n = rem.min(dst.len());
-        if n == 0 {
-            return 0;
-        }
-        let chunk = self.inner().chunk();
-        if chunk.len() >= rem {
-            dst[..n].copy_from_slice(&chunk[rem - n..rem]);
-        } else {
-            let mut forked = self.inner().clone();
-            forked.advance(rem - n);
+            forked.advance(offset);
             forked.copy_to_slice(&mut dst[..n]);
         }
         n

@@ -40,7 +40,7 @@ impl ExVideoTagHeader {
 
         // Each following discriminator shares its byte with the preceding modifier type.
         let mut high = Self::IS_EX_HEADER_BIT | frame_bits;
-        for modifier in &self.packet_mod_ex {
+        for (modifier, extra) in self.packet_mod_ex.iter() {
             writer.write_u8(high | u8::from(VideoPacketType::ModEx));
             // Only the decoder can supply extra data and its matching size form.
             let size_minus_one = modifier.data_len() - 1;
@@ -51,7 +51,7 @@ impl ExVideoTagHeader {
                 writer.write_u8(size_minus_one as u8);
             }
             writer.write_u24_be(modifier.timestamp_nano())?;
-            writer.write_slice(&modifier.extra);
+            writer.write_slice(extra);
             high = u8::from(VideoPacketModExType::TimestampOffsetNano) << 4;
         }
         writer.write_u8(high | u8::from(base_packet_type));

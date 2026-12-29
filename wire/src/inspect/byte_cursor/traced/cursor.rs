@@ -34,16 +34,13 @@ impl ByteCursor for InspectByteReader {
     }
 
     #[inline]
-    fn peek_up_to(&self, dst: &mut [u8]) -> usize {
-        let n = self.remaining().min(dst.len());
-        dst[..n].copy_from_slice(&self.root[self.pos..self.pos + n]);
-        n
-    }
-
-    #[inline]
-    fn peek_tail(&self, dst: &mut [u8]) -> usize {
-        let n = self.remaining().min(dst.len());
-        dst[..n].copy_from_slice(&self.root[self.limit - n..self.limit]);
+    fn peek_at(&self, offset: usize, dst: &mut [u8]) -> usize {
+        let bytes = &self.root[self.pos..self.limit];
+        let Some(suffix) = bytes.get(offset..) else {
+            return 0;
+        };
+        let n = suffix.len().min(dst.len());
+        dst[..n].copy_from_slice(&suffix[..n]);
         n
     }
 

@@ -176,8 +176,8 @@ impl TryFrom<&ExVideoTagHeader> for VideoTagHeaderWithoutMultiTrack {
             })
             .ok_or_else(|| {
                 FLVError::InconsistentHeader(format!(
-                    "expect a valid single-track ExVideoHeader, got {:?} instead",
-                    value
+                    "expected track 0 or a single video track, got {} tracks without track 0",
+                    value.tracks.len()
                 ))
             })?;
         Ok(Self {
