@@ -1336,6 +1336,70 @@ mod tests {
     struct SubScopeTest;
 
     #[test]
+    fn msb_lookahead_is_bounded_and_only_field_reads_make_nodes() {
+        use crate::{BitRead, MsbBitReader};
+
+        let data =
+            Bytes::from_static(&[0xb3, 0x48, 0xe1, 0xff, 0x03, 0x97, 0xe5, 0x58, 0xac, 0xd5]);
+        let f = SubScopeTest::F;
+        fn read(
+            b: &mut impl MsbBitCursor,
+            prefix: u32,
+            expected: u64,
+        ) -> crate::WireCodecResult<u64> {
+            let f = SubScopeTest::F;
+            if prefix != 0 {
+                b.bit_range(f.field, prefix)?;
+            }
+            let value = b.sub_bits(f.sub, 64, |b| {
+                assert!(matches!(
+                    b.peek_bits(65),
+                    Err(WireCodecError::InvalidBitCount { count: 65, max: 64 })
+                ));
+                assert_eq!(b.peek_bits(0)?, 0);
+                for width in 1..=64 {
+                    assert_eq!(b.peek_bits(width)?, expected >> (64 - width));
+                }
+                let value = b.bits(IntegerCodes::F.residual, 64)?;
+                assert_eq!(b.peek_bits(0)?, 0);
+                assert!(matches!(
+                    b.peek_bits(1),
+                    Err(WireCodecError::UnexpectedEof {
+                        needed: 1,
+                        remaining: 0,
+                        ..
+                    })
+                ));
+                Ok::<_, WireCodecError>(value)
+            })?;
+            let tail = b.peek_bits(16 - prefix)?;
+            assert_eq!(b.bits(RawIdentPkt::F.tail, 16 - prefix)?, tail);
+            Ok(value)
+        }
+        for prefix in 0..8 {
+            let mut reference = MsbBitReader::new(&data);
+            reference.skip_bits(prefix).unwrap();
+            let expected = reference.read_bits(64).unwrap();
+            let mut plain = OwnedMsbBitReader::new(&data);
+            assert_eq!(read(&mut plain, prefix, expected).unwrap(), expected);
+            assert_eq!(plain.remaining_bits(), 0);
+            let mut c = InspectByteReader::new_root(SubScopeTest::SCHEMA.root, data.clone());
+            let parsed = c.msb_bits(f.bits, data.len(), |b| read(b, prefix, expected));
+            let report = c.finish(parsed);
+            assert_eq!(report.parsed.unwrap(), expected);
+            assert!(report.tree.diagnostics.is_empty());
+            let field = report.tree.find_by_path("bits.sub.residual").unwrap();
+            assert_eq!(field.span.start.to_wire_bits(), u64::from(prefix));
+            assert_eq!(field.span.end.to_wire_bits(), u64::from(prefix) + 64);
+            assert_eq!(
+                report.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+            assert_eq!(report.tree.nodes.len(), 5 + usize::from(prefix != 0));
+        }
+    }
+
+    #[test]
     fn sub_bits_aligns_locally_and_keeps_physical_spans() {
         use crate::BitRead;
         // 101 | 11001 000 10100110 | 10101
@@ -1484,6 +1548,15 @@ mod tests {
             b.sub_bits(f.outer, 16, |b| {
                 b.sub_bits(f.sub, 6, |b| {
                     b.bit_range(IntegerCodes::F.quotient, 2)?;
+                    assert!(matches!(
+                        b.peek_bits(5),
+                        Err(WireCodecError::UnexpectedEof {
+                            needed: 5,
+                            remaining: 4,
+                            ..
+                        })
+                    ));
+                    assert_eq!(b.available_bits_up_to(8), 4);
                     b.u8_bits(IntegerCodes::F.residual, 5)
                 })
             })

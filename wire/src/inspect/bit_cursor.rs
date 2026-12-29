@@ -279,6 +279,12 @@ pub trait BitCursor: BitRead {
 /// MSB-first syntax with length-delimited child records, including records
 /// that start between physical bytes.
 pub trait MsbBitCursor: BitCursor {
+    /// Read up to 64 bits without advancing or producing evidence, within
+    /// the current subrecord. As with `read_bits`, a short prefix is an
+    /// error. Use a field read to commit the selected codeword and to
+    /// report any truncation at that field.
+    fn peek_bits(&self, count: u32) -> WireCodecResult<u64>;
+
     /// Parse exactly `bit_len` bits without copying them. Byte alignment is
     /// relative to the child's first bit. Wire positions stay in the parent.
     /// A short input fails before calling `read`. Otherwise only consumed bits

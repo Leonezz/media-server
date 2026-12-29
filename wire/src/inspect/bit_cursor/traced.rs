@@ -770,6 +770,11 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
 }
 
 impl<B: AsRef<[u8]> + Clone> MsbBitCursor for InspectBitReader<OwnedMsbBitReader<B>> {
+    #[inline]
+    fn peek_bits(&self, count: u32) -> WireCodecResult<u64> {
+        self.source.peek_bits(count)
+    }
+
     fn sub_bits<Sc, T, E, F>(&mut self, scope: Sc, bit_len: usize, read: F) -> Result<T, E>
     where
         Sc: ScopeTarget,
