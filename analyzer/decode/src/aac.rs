@@ -2657,6 +2657,34 @@ mod tests {
         let current = [1537..1692, 1696..1880, 1884..2068, 2122..2256];
         assert_eq!(session.sample_ranges(frames[0]), previous);
         assert_eq!(session.sample_ranges(frames[1]), current);
+        for (frame, ranges) in [
+            (frames[0], previous.as_slice()),
+            (frames[1], current.as_slice()),
+        ] {
+            let mut children = frame
+                .sub_units
+                .iter()
+                .filter_map(|&id| session.sub_unit(id));
+            let header = children.next().unwrap();
+            assert_eq!(header.kind, units::MPEGTS_PES_HEADER);
+            assert!(
+                crate::playback()
+                    .unit_inspector(&session, header.id)
+                    .is_none()
+            );
+            let raw = children.next().unwrap();
+            assert_eq!(raw.kind, units::AAC_RAW_DATA_BLOCK);
+            assert!(children.next().is_none());
+            assert_eq!(session.unit_ranges(raw), ranges);
+            let view = audio::expanded_unit(&session, frame.id);
+            assert_eq!(
+                view.raw_bytes,
+                session.sample_bytes(frame, MAX_PACKET_BYTES).unwrap()
+            );
+            assert!(
+                matches!(&view.backing,analyzer_core::ByteBacking::Reassembled{source_ranges,..} if source_ranges==ranges)
+            );
+        }
         let chunk = decode(&session, frames[1].id);
         let plain = decode(&adts(), FrameId(1));
         assert_seek_matches(&chunk, &plain);

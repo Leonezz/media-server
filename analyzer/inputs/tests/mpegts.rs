@@ -282,6 +282,21 @@ fn ingest_h264_aac_ts_indexes_psi_pes_multi_packet_nalu_and_audio_reassembly() {
     let sample = session.sample_bytes(audio, 4096).unwrap();
     assert_eq!(sample.len(), 322);
     assert_eq!(&sample[..2], &[0x21, 0x1A]);
+    let unit = audio
+        .sub_units
+        .iter()
+        .filter_map(|&id| session.sub_unit(id))
+        .find(|u| u.inspect_target == targets::AAC_RAW_DATA_BLOCK)
+        .unwrap();
+    let ranges = session.unit_ranges(unit);
+    assert_eq!(ranges, session.sample_ranges(audio));
+    assert!(ranges.len() > 1);
+    assert_eq!(session.source.gather_bytes(ranges, 322).unwrap(), sample);
+    let lineage = session.resolve_lineage(EntityAnchor::SubUnit(unit.id));
+    let active = lineage.active_node().unwrap();
+    assert!(
+        matches!(&active.backing,ByteBacking::Reassembled{bytes,source_ranges} if *bytes==sample && source_ranges==ranges)
+    );
 
     // Inspect a TS packet node directly.
     let pkt_stack = session.resolve_lineage(EntityAnchor::Packet(key.packet_ids[0]));
@@ -479,8 +494,11 @@ fn p1_6_p2_3_p2_5_p3_1_ts204_multipacket_psi_config_link_and_opus_scope() {
 #[test]
 fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoch() {
     use analyzer_inputs::{
-        DemuxedAudio, FrameId, PacketId, PacketRecord, TrackId, TrackKind,
-        ingest::{IngestDraft, mpegts::index_delivered_ts_frame},
+        FrameId, PacketId, PacketRecord, TrackId, TrackKind,
+        ingest::{
+            IngestDraft,
+            mpegts::{AudioIndex, AudioTransport, index_delivered_ts_video},
+        },
         units,
     };
     use codec_common::{
@@ -491,7 +509,8 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
     use codec_h264::nalu::NalUnit;
     use media_core::MediaFrame;
     use mpegts_formats::{
-        OpusAudioHeader, PatProgram, PatSection, Pid, PmtSection, PmtStream, stream_type,
+        OpusAudioHeader, PacketSliceRef, PatProgram, PatSection, Pid, PmtSection, PmtStream,
+        stream_type,
     };
     use wire_codec::WireEncode;
 
@@ -514,30 +533,16 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
         id
     };
 
-    // 1. Read errors propagate explicitly from `index_delivered_ts_frame`.
+    // 1. Read errors propagate before any sample, track or header is committed.
     let mut err_draft = IngestDraft::default();
     let mut err_buf = Vec::new();
     let pkt0 = push_raw_pkt(&mut err_draft, &mut err_buf, &[0x47u8; TS_PACKET_LEN]);
-    err_draft.tracks.push(analyzer_inputs::MediaTrack {
-        id: TrackId(0),
-        kind: TrackKind::Audio,
-        codec: analyzer_inputs::codecs::AAC,
-        label: "A".to_owned(),
-        timescale: 90_000,
-        decoder_config: None,
-        width: None,
-        height: None,
-        sample_rate: None,
-        channels: None,
-        source_track_id: None,
-        init_packet: None,
-        container_info: None,
-    });
-    let mut audio_state = DemuxedAudio::default();
-    let mut audio_cursor = None;
-    let res = index_delivered_ts_frame(
+    let raw = [PacketSliceRef {
+        packet_seq: 0,
+        byte_range: TS_PACKET_LEN - 3..TS_PACKET_LEN,
+    }];
+    let res = AudioIndex::default().index(
         &mut err_draft,
-        FrameId(0),
         MediaFrame::Audio {
             frame_info: AudioFrameInfo::new(
                 AudioCodecCommon::AAC,
@@ -549,20 +554,61 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
             ),
             payload: Bytes::from_static(&[1, 2, 3]),
         },
-        vec![pkt0],
-        |_| Err(analyzer_inputs::AnalyzerError::InvalidMagic("disk")),
-        &mut audio_state,
-        TrackId(0),
-        0,
-        0,
-        None,
-        None,
-        &mut audio_cursor,
+        AudioTransport {
+            pid: 0x101,
+            discontinuity_sequence: None,
+            after_discontinuity: false,
+            pts_ticks_rel: 0,
+            packet_ids: vec![pkt0],
+            packet_seqs: &[0],
+            pes_header: None,
+            framed_slices: &raw,
+            payload_slices: &raw,
+        },
+        &|_| Err(analyzer_inputs::AnalyzerError::InvalidMagic("disk")),
     );
     assert!(matches!(
         res,
         Err(analyzer_inputs::AnalyzerError::InvalidMagic("disk"))
     ));
+    assert!(
+        err_draft.frames.is_empty()
+            && err_draft.tracks.is_empty()
+            && err_draft.sub_units.is_empty()
+    );
+
+    // Derived configurations have no payload slices. Their contributing
+    // packets must still exist and have a recognized transport stride.
+    let short = push_raw_pkt(&mut err_draft, &mut err_buf, &[0x47; 17]);
+    for bad in [PacketId(999), short] {
+        let asc = AudioSpecificConfig::parse(&[0x12, 0x10]).unwrap();
+        let res = AudioIndex::default().index(
+            &mut err_draft,
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: AudioFormat::try_from(&asc).unwrap(),
+                config: Box::new(AudioConfig::AAC(Box::new(asc))),
+            },
+            AudioTransport {
+                pid: 0x101,
+                discontinuity_sequence: None,
+                after_discontinuity: false,
+                pts_ticks_rel: 0,
+                packet_ids: vec![pkt0, bad],
+                packet_seqs: &[0, 1],
+                pes_header: None,
+                framed_slices: &[],
+                payload_slices: &[],
+            },
+            &|_| panic!("synthesized configuration must not read media bytes"),
+        );
+        assert!(matches!(
+            res,
+            Err(analyzer_inputs::AnalyzerError::InvalidRange(_))
+        ));
+        assert!(err_draft.frames.is_empty() && err_draft.tracks.is_empty());
+        assert!(err_draft.packets[0].frame_id.is_none());
+    }
 
     // 2. Extended PES header spanning 2 TS packets never leaks header bytes into payload_range.
     let mut pes_hdr = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x80, 200];
@@ -603,11 +649,9 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
         init_packet: None,
         container_info: None,
     });
-    let mut audio_state = DemuxedAudio::default();
-    let mut audio_cursor = None;
     let idr_nal = NalUnit::decode_exact(Bytes::copy_from_slice(&idr_annexb[4..])).unwrap();
     let vid_bytes = Bytes::from(vid_buf);
-    index_delivered_ts_frame(
+    index_delivered_ts_video(
         &mut vid_draft,
         FrameId(0),
         MediaFrame::Video {
@@ -622,13 +666,10 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
         },
         vid_pkt_ids,
         |r| Ok(vid_bytes.slice(r)),
-        &mut audio_state,
         TrackId(0),
         0,
         0,
         None,
-        None,
-        &mut audio_cursor,
     )
     .unwrap();
     assert_eq!(
@@ -671,47 +712,44 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
         .iter()
         .map(|p| push_raw_pkt(&mut opus_draft, &mut opus_buf, p))
         .collect();
-    opus_draft.tracks.push(analyzer_inputs::MediaTrack {
-        id: TrackId(0),
-        kind: TrackKind::Audio,
-        codec: analyzer_inputs::codecs::OPUS,
-        label: "Opus".to_owned(),
-        timescale: 90_000,
-        decoder_config: None,
-        width: None,
-        height: None,
-        sample_rate: Some(48_000),
-        channels: Some(2),
-        source_track_id: None,
-        init_packet: None,
-        container_info: None,
-    });
     let opus_bytes = Bytes::from(opus_buf);
-    index_delivered_ts_frame(
-        &mut opus_draft,
-        FrameId(0),
-        MediaFrame::Audio {
-            frame_info: AudioFrameInfo::new(
-                AudioCodecCommon::OPUS,
-                FrameType::CodedFrames,
-                SampleRate::Hz48000,
-                SampleFormat::S16,
-                ChannelLayout::Stereo,
-                0,
-            ),
-            payload: Bytes::copy_from_slice(&opus_au),
-        },
-        opus_pkt_ids,
-        |r| Ok(opus_bytes.slice(r)),
-        &mut audio_state,
-        TrackId(0),
-        0,
-        0,
-        None,
-        None,
-        &mut audio_cursor,
-    )
-    .unwrap();
+    assert_eq!(opus_pkt_ids.len(), 1);
+    let payload_start = TS_PACKET_LEN - opus_au.len();
+    let framed_start = payload_start - opus_hdr_buf.len();
+    AudioIndex::default()
+        .index(
+            &mut opus_draft,
+            MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::CodedFrames,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    0,
+                ),
+                payload: Bytes::copy_from_slice(&opus_au),
+            },
+            AudioTransport {
+                pid: 0x101,
+                discontinuity_sequence: None,
+                after_discontinuity: false,
+                pts_ticks_rel: 0,
+                packet_ids: opus_pkt_ids,
+                packet_seqs: &[0],
+                pes_header: None,
+                framed_slices: &[PacketSliceRef {
+                    packet_seq: 0,
+                    byte_range: framed_start..TS_PACKET_LEN,
+                }],
+                payload_slices: &[PacketSliceRef {
+                    packet_seq: 0,
+                    byte_range: payload_start..TS_PACKET_LEN,
+                }],
+            },
+            &|r| Ok(opus_bytes.slice(r)),
+        )
+        .unwrap();
     let opus_sub = opus_draft
         .sub_units
         .iter()

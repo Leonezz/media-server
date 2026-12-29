@@ -2,14 +2,13 @@
 //! packets. In particular a PES can straddle the boundary between two AUs.
 use std::ops::Range;
 
+use super::source::{Continuity, PacketMap};
 use codec_common::video::{VideoCodecCommon, VideoFrameUnit};
 use media_core::MediaFrame as StreamMediaFrame;
 use mpegts_adapter::{
     PacketSliceRef, VvcAccessUnitSource, VvcNalSource, VvcPesSource, sub_slices_in_payload,
 };
-use mpegts_formats::{
-    M2TS_PACKET_LEN, PesHeader, TS_204_PACKET_LEN, TS_PACKET_LEN, TsPacketStride,
-};
+use mpegts_formats::PesHeader;
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 
@@ -87,58 +86,11 @@ pub(super) fn register_track(draft: &mut IngestDraft, track: TrackId) {
 /// A published session needs just the resulting physical sub-unit IDs.
 #[derive(Default)]
 pub struct VvcIndex {
-    scope: Option<(TrackId, u16, Option<u64>)>,
-    epoch: u64,
+    continuity: Continuity,
     origins: VvcOrigins,
 }
 
-struct PacketMap<'a> {
-    seqs: &'a [u64],
-    ids: &'a [PacketId],
-}
-
 impl PacketMap<'_> {
-    fn packet(&self, slice: &PacketSliceRef) -> AnalyzerResult<PacketId> {
-        self.seqs
-            .binary_search(&slice.packet_seq)
-            .ok()
-            .and_then(|index| self.ids.get(index))
-            .copied()
-            .ok_or_else(invalid_source)
-    }
-
-    fn ranges(
-        &self,
-        draft: &IngestDraft,
-        slices: &[PacketSliceRef],
-    ) -> AnalyzerResult<Vec<Range<usize>>> {
-        let mut ranges = Vec::with_capacity(slices.len());
-        let mut end = 0;
-        for slice in slices {
-            let id = self.packet(slice)?;
-            let packet = draft
-                .packets
-                .get(id.0 as usize)
-                .ok_or_else(invalid_source)?;
-            let shift = match packet.byte_range.len() {
-                TS_PACKET_LEN | TS_204_PACKET_LEN => 0,
-                M2TS_PACKET_LEN => TsPacketStride::M2ts192.ts_offset(),
-                _ => return Err(invalid_source()),
-            };
-            if slice.byte_range.is_empty() || slice.byte_range.end > TS_PACKET_LEN {
-                return Err(invalid_source());
-            }
-            let base = packet.byte_range.start + shift;
-            let range = base + slice.byte_range.start..base + slice.byte_range.end;
-            if range.start < end {
-                return Err(invalid_source());
-            }
-            end = range.end;
-            ranges.push(range);
-        }
-        Ok(ranges)
-    }
-
     fn pes(
         &self,
         draft: &IngestDraft,
@@ -201,17 +153,8 @@ impl VvcIndex {
         sequence: Option<u64>,
         after_discontinuity: bool,
     ) -> u64 {
-        let Some(scope) = self.scope else {
-            return sequence.unwrap_or(u64::from(after_discontinuity));
-        };
-        if scope == (track, pid, sequence) && !after_discontinuity {
-            return self.epoch;
-        }
-        // A prior CC recovery may already have consumed the next manifest
-        // number. Keep the local generation unique even in that case.
-        self.epoch
-            .saturating_add(1)
-            .max(sequence.unwrap_or_default())
+        self.continuity
+            .epoch_for(track, pid, sequence, after_discontinuity)
     }
 
     fn commit_epoch(
@@ -221,13 +164,12 @@ impl VvcIndex {
         sequence: Option<u64>,
         after_discontinuity: bool,
     ) -> u64 {
-        let epoch = self.epoch_for(track, pid, sequence, after_discontinuity);
-        let scope = (track, pid, sequence);
-        if self.scope != Some(scope) || after_discontinuity {
+        let (epoch, changed) = self
+            .continuity
+            .commit(track, pid, sequence, after_discontinuity);
+        if changed {
             self.discard_origins();
-            self.scope = Some(scope);
         }
-        self.epoch = epoch;
         epoch
     }
 
@@ -266,8 +208,6 @@ impl VvcIndex {
             source,
         } = origin;
         if frame_info.codec_id != VideoCodecCommon::VVC
-            || packet_seqs.len() != packets.len()
-            || !packet_seqs.windows(2).all(|s| s[0] < s[1])
             || draft
                 .tracks
                 .get(track.0 as usize)
@@ -275,10 +215,7 @@ impl VvcIndex {
         {
             return Err(invalid_source());
         }
-        let map = PacketMap {
-            seqs: packet_seqs,
-            ids: &packets,
-        };
+        let map = PacketMap::try_new(draft, packet_seqs, &packets)?;
         let frame_id = FrameId(draft.frames.len() as u32);
         let payload = map.ranges(draft, framed_slices)?;
         let size = payload.iter().map(Range::len).sum::<usize>();
@@ -457,7 +394,7 @@ impl VvcIndex {
                 config,
                 is_config: false,
                 projected_units,
-                audio_fragments: None,
+                audio_payload: None,
             },
         );
         draft.container_configs.mpegts.vvc.insert(

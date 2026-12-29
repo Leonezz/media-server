@@ -1248,6 +1248,13 @@ Each sample uses the demuxer's clock and its own bytes inside the PES packet.
 A derived configuration has no physical payload. Playback and inspection
 resolve the configuration active when that sample arrived.
 
+The [Transport Stream audio index](inputs/src/ingest/mpegts/audio.rs) receives
+the committed packet numbers and byte ranges from the demuxer for both files
+and live captures. Audio configuration and continuity belong to each PID.
+The sample and the expanded codec unit use the same ordered fragments.
+PES and Opus control headers remain container units. Missing or mismatched
+fragments fail before a sample or any of its child units can be published.
+
 For ER AAC-LD, the channel configuration supplies the order of elements. The
 shallow inspection reads the first tag and the optional pair window flag at
 their actual bit positions. The decoder shares the checked core configuration

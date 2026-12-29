@@ -399,9 +399,7 @@ pub struct LiveSessionAccumulator {
     ts_pmt_asm: LivePsiAssembler,
     ts_media: HashMap<u64, StreamMediaFrame>,
     ts_video_cfg: HashMap<TrackId, FrameId>,
-    ts_audio_cfg: HashMap<TrackId, FrameId>,
-    ts_audio_tracks: HashMap<CodecKind, TrackId>,
-    ts_audio_cursors: HashMap<TrackId, Option<(PacketId, usize)>>,
+    ts_audio: analyzer_inputs::ingest::mpegts::AudioIndex,
     http: HttpProgress,
     lineage: Lineage,
     video_track_idx: Option<usize>,
@@ -480,9 +478,7 @@ impl LiveSessionAccumulator {
             ts_pmt_asm: LivePsiAssembler::default(),
             ts_media: HashMap::new(),
             ts_video_cfg: HashMap::new(),
-            ts_audio_cfg: HashMap::new(),
-            ts_audio_tracks: HashMap::new(),
-            ts_audio_cursors: HashMap::new(),
+            ts_audio: analyzer_inputs::ingest::mpegts::AudioIndex::default(),
             flv_failures: FailureCount::default(),
             mp4_failures: SampleFailures::Live(FailureCount::default()),
             http: HttpProgress::default(),
@@ -686,6 +682,80 @@ impl LiveSessionAccumulator {
             .expect("pending TS frame")
             .source;
         let media = self.ts_media.remove(&seq).expect("checked");
+        if media.is_metadata() {
+            return;
+        }
+        let links_published_packets = packets
+            .iter()
+            .any(|id| (id.0 as usize) < self.published_packets);
+        let result = self.index_ts_media(media, packets, origin, missing_fragments);
+        match result {
+            Ok(_) => {
+                if links_published_packets {
+                    self.builder.mark_prefix_changed();
+                }
+                self.ts_delivered += 1;
+            }
+            Err(error) => match &mut self.mp4_failures {
+                SampleFailures::Live(failures) => {
+                    if let Some(count) = failures.record() {
+                        log_failure!(
+                            WARN,
+                            "analyzer.index_mpegts",
+                            &error,
+                            error.diagnostic_or("mpegts.sample"),
+                            "Skipped MPEG-TS frame with invalid source",
+                            count = count,
+                            frame_seq = seq,
+                        );
+                    }
+                }
+                SampleFailures::Recording(first) => {
+                    first.get_or_insert(error);
+                }
+            },
+        }
+    }
+
+    fn index_ts_media(
+        &mut self,
+        media: StreamMediaFrame,
+        packets: Vec<PacketId>,
+        origin: Option<TapFrameSource>,
+        missing_fragments: u16,
+    ) -> analyzer_core::AnalyzerResult<FrameKind> {
+        let source = self.wire_buf.snapshot("");
+        if media.is_audio() {
+            let is_config = media.is_sequence_header();
+            let Some(TapFrameSource::MpegTsAudio(audio)) = origin else {
+                self.ts_audio.discard(None, is_config);
+                return Err(AnalyzerError::InvalidRange(
+                    "MPEG-TS audio without a packet source".into(),
+                ));
+            };
+            let transport = analyzer_inputs::ingest::mpegts::AudioTransport {
+                pid: audio.pid,
+                discontinuity_sequence: audio.discontinuity_sequence,
+                after_discontinuity: audio.after_discontinuity || missing_fragments > 0,
+                pts_ticks_rel: audio.pts_ticks_rel,
+                packet_ids: packets,
+                packet_seqs: &audio.packet_seqs,
+                pes_header: audio.pes_header.as_ref(),
+                framed_slices: &audio.framed_slices,
+                payload_slices: &audio.payload_slices,
+            };
+            return self
+                .ts_audio
+                .index(&mut self.draft, media, transport, &|range| {
+                    source.slice_bytes(range)
+                })
+                .inspect_err(|_| self.ts_audio.discard(Some(audio.pid), is_config));
+        }
+        if matches!(origin, Some(TapFrameSource::MpegTsAudio(_))) {
+            return Err(AnalyzerError::InvalidRange(
+                "MPEG-TS video with an audio source".into(),
+            ));
+        }
         let source_pid = match &origin {
             Some(TapFrameSource::MpegTsVvc(vvc)) => Some(vvc.pid),
             Some(TapFrameSource::MpegTsVvcConfig { pid, .. }) => Some(*pid),
@@ -710,52 +780,15 @@ impl LiveSessionAccumulator {
                 };
                 self.ts_video_track(&codec, source_pid)
             }
-            StreamMediaFrame::AudioConfig { config, .. } => {
-                let codec = analyzer_inputs::ingest::mpegts::audio_codec_from_config(config);
-                *self
-                    .ts_audio_tracks
-                    .entry(codec.clone())
-                    .or_insert_with(|| {
-                        Self::add_track(
-                            &mut self.draft.tracks,
-                            TrackKind::Audio,
-                            codec.clone(),
-                            format!("Live Audio ({})", codec.short_name()),
-                        )
-                    })
+            _ => {
+                return Err(AnalyzerError::InvalidRange(
+                    "MPEG-TS media without matching source".into(),
+                ));
             }
-            StreamMediaFrame::Audio { frame_info, .. } => {
-                let codec = match frame_info.codec_id {
-                    codec_common::audio::AudioCodecCommon::AAC => analyzer_inputs::codecs::AAC,
-                    codec_common::audio::AudioCodecCommon::OPUS => analyzer_inputs::codecs::OPUS,
-                    codec_common::audio::AudioCodecCommon::MP3 => analyzer_inputs::codecs::MP3,
-                    codec_common::audio::AudioCodecCommon::AC3 => analyzer_inputs::codecs::AC3,
-                    other => CodecKind::Unknown(format!("{other:?}")),
-                };
-                *self
-                    .ts_audio_tracks
-                    .entry(codec.clone())
-                    .or_insert_with(|| {
-                        Self::add_track(
-                            &mut self.draft.tracks,
-                            TrackKind::Audio,
-                            codec.clone(),
-                            format!("Live Audio ({})", codec.short_name()),
-                        )
-                    })
-            }
-            StreamMediaFrame::Metadata { .. } => return,
         };
         let frame_id = FrameId(self.draft.frames.len() as u32);
         let is_video_cfg = matches!(media, StreamMediaFrame::VideoConfig { .. });
-        let is_audio_cfg = matches!(media, StreamMediaFrame::AudioConfig { .. });
         let vcfg = self.ts_video_cfg.get(&track_id).copied();
-        let acfg = self.ts_audio_cfg.get(&track_id).copied();
-        let audio_cursor = self.ts_audio_cursors.entry(track_id).or_default();
-        let source = self.wire_buf.snapshot("");
-        let links_published_packets = packets
-            .iter()
-            .any(|id| (id.0 as usize) < self.published_packets);
         let result = if let Some(TapFrameSource::MpegTsVvc(origin)) = origin {
             let origin = *origin;
             let transport = analyzer_inputs::ingest::mpegts::VvcTransport {
@@ -788,19 +821,16 @@ impl LiveSessionAccumulator {
                 ),
                 _ => self.ts_epoch,
             };
-            analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
+            analyzer_inputs::ingest::mpegts::index_delivered_ts_video(
                 &mut self.draft,
                 frame_id,
                 media,
                 packets,
                 |r| source.slice_bytes(r),
-                &mut self.audio,
                 track_id,
                 epoch,
                 missing_fragments,
                 vcfg,
-                acfg,
-                audio_cursor,
             )
         };
         if result.is_err()
@@ -810,37 +840,10 @@ impl LiveSessionAccumulator {
             // attribute later pictures to the previous physical occurrence.
             self.ts_vvc.discard_origins();
         }
-        match result {
-            Ok(_) => {
-                if links_published_packets {
-                    self.builder.mark_prefix_changed();
-                }
-                self.ts_delivered += 1;
-                if is_video_cfg {
-                    self.ts_video_cfg.insert(track_id, frame_id);
-                } else if is_audio_cfg {
-                    self.ts_audio_cfg.insert(track_id, frame_id);
-                }
-            }
-            Err(error) => match &mut self.mp4_failures {
-                SampleFailures::Live(failures) => {
-                    if let Some(count) = failures.record() {
-                        log_failure!(
-                            WARN,
-                            "analyzer.index_mpegts",
-                            &error,
-                            error.diagnostic_or("mpegts.sample"),
-                            "Skipped MPEG-TS frame with invalid source",
-                            count = count,
-                            frame_seq = seq,
-                        );
-                    }
-                }
-                SampleFailures::Recording(first) => {
-                    first.get_or_insert(error);
-                }
-            },
+        if result.is_ok() && is_video_cfg {
+            self.ts_video_cfg.insert(track_id, frame_id);
         }
+        result
     }
 
     fn resolve_frame(&mut self, seq: u64) {

@@ -69,7 +69,9 @@ pub(super) fn project(specs: &[MpegUnitSpec], input: UnitInput<'_>) -> Projectio
         specs
             .iter()
             .map(|spec| {
-                let outer = if input.frame.codec == crate::codecs::VVC {
+                let outer = if input.frame.codec == crate::codecs::VVC
+                    || spec.target == crate::targets::MPEGTS_PES_HEADER
+                {
                     spec.packet
                         .and_then(|p| input.packets.get(p.0 as usize))
                         .map(|p| p.byte_range.clone())

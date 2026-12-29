@@ -342,6 +342,8 @@ pub struct TapSampleSource {
 pub enum TapFrameSource {
     IsoBmff(TapSampleSource),
     #[cfg(feature = "mpegts-lineage")]
+    MpegTsAudio(Box<TapTsAudioSource>),
+    #[cfg(feature = "mpegts-lineage")]
     MpegTsVvc(Box<TapVvcSource>),
     /// The adapter synthesized a configuration immediately before the AU.
     /// It shares the track identity and epoch, but owns no physical bytes.
@@ -351,6 +353,42 @@ pub enum TapFrameSource {
         discontinuity_sequence: Option<u64>,
         after_discontinuity: bool,
     },
+}
+
+/// Exact transport spans at audio delivery. Configuration announcements
+/// retain the contributing packet identities but have no elementary bytes.
+#[cfg(feature = "mpegts-lineage")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct TapTsAudioSource {
+    pub pid: u16,
+    pub discontinuity_sequence: Option<u64>,
+    pub after_discontinuity: bool,
+    pub pts_ticks_rel: u64,
+    pub packet_seqs: Vec<u64>,
+    pub pes_header: Option<mpegts_formats::PacketSliceRef>,
+    pub framed_slices: Vec<mpegts_formats::PacketSliceRef>,
+    pub payload_slices: Vec<mpegts_formats::PacketSliceRef>,
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl std::fmt::Debug for TapTsAudioSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TapTsAudioSource")
+            .field("pid", &self.pid)
+            .field("packets", &self.packet_seqs.len())
+            .field("fragments", &self.payload_slices.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl TapTsAudioSource {
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.packet_seqs.capacity() * size_of::<u64>()
+            + (self.framed_slices.capacity() + self.payload_slices.capacity())
+                * size_of::<mpegts_formats::PacketSliceRef>()
+    }
 }
 
 /// Original demux packet numbers correspond one-to-one with FrameLineage::units.
@@ -709,10 +747,14 @@ impl TapEvent {
                     };
                     let bytes = slots * size_of::<TapUnitId>();
                     #[cfg(feature = "mpegts-lineage")]
-                    let bytes = if let Some(TapFrameSource::MpegTsVvc(vvc)) = source {
-                        bytes.saturating_add(vvc.retained_bytes())
-                    } else {
-                        bytes
+                    let bytes = match source {
+                        Some(TapFrameSource::MpegTsAudio(audio)) => {
+                            bytes.saturating_add(audio.retained_bytes())
+                        }
+                        Some(TapFrameSource::MpegTsVvc(vvc)) => {
+                            bytes.saturating_add(vvc.retained_bytes())
+                        }
+                        _ => bytes,
                     };
                     bytes
                 }

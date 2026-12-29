@@ -310,6 +310,13 @@ impl Playback {
         let frame = s.frame(unit.frame_id)?;
         let codec = frame.codec.id()?;
         if frame.kind == analyzer_core::FrameKind::Audio {
+            // PES and Opus transport headers can share a record with the
+            // coded audio. Their inspectors belong to the container.
+            if s.syntax_profile(unit.inspect_target).scope
+                != analyzer_core::inspect::SyntaxScope::Codec
+            {
+                return None;
+            }
             return self.audio_provider(codec)?.inspect_unit;
         }
         let inspect = self.video_provider(codec)?.inspect_unit?;

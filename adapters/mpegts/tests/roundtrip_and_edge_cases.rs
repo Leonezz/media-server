@@ -1297,6 +1297,44 @@ const ADTS_PROGRAM: &[u8] = &[
 const ADTS_CONTINUATION: &[u8] = &[0xff, 0xf1, 0x8c, 0, 1, 0x7f, 0xfc, 1, 0x68, 0x20, 7];
 
 #[test]
+fn adts_crossing_a_pes_keeps_the_header_of_its_first_packet() {
+    use mpegts_adapter::DemuxTraceEvent;
+    // Two consecutive frames cross into the next PES. The second starts
+    // just after the tail of the first, in the packet containing PTS 2.
+    let mut ts = adts_program_transport();
+    let mut cc = 0;
+    let middle = [&ADTS_PROGRAM[8..], &ADTS_CONTINUATION[..5]].concat();
+    for (pts, body) in [
+        (0, &ADTS_PROGRAM[..8]),
+        (1920, middle.as_slice()),
+        (3840, &ADTS_CONTINUATION[5..]),
+    ] {
+        ts.extend_from_slice(&encode_audio_pes_packets(0x101, &mut cc, pts, body));
+    }
+    let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+    let mut samples = Vec::new();
+    let mut collect = |event: DemuxTraceEvent<'_>| {
+        if let DemuxTraceEvent::Frame(df) = event
+            && matches!(df.frame, MediaFrame::Audio { .. })
+        {
+            samples.push(df);
+        }
+    };
+    for chunk in ts.chunks(13) {
+        demux.push_bytes_traced(chunk, &mut collect).unwrap();
+    }
+    demux.finish_eof_traced(collect).unwrap();
+    assert_eq!(samples.len(), 2);
+    for (sample, offset) in samples.iter().zip([0, ADTS_PROGRAM.len() - 8]) {
+        assert_eq!(sample.packet_seqs.len(), 2);
+        let header = sample.pes_header_ref.as_ref().unwrap();
+        let first = &sample.framed_slices[0];
+        assert_eq!(header.packet_seq, first.packet_seq);
+        assert_eq!(header.byte_range.end + offset, first.byte_range.start);
+    }
+}
+
+#[test]
 fn adts_uses_the_program_for_each_block_and_times_rate_changes_at_their_boundary() {
     let stereo = &[0xff, 0xf1, 0x50, 0x80, 1, 0x1f, 0xfc, 0x21][..];
     let body = [

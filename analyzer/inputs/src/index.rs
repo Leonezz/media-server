@@ -229,11 +229,7 @@ impl crate::SessionQueries for SessionIndex {
             .mpegps
             .get(&unit.frame_id)
             .and_then(|record| record.unit(unit.id))
-            .or_else(|| {
-                self.container_configs
-                    .mpegts
-                    .vvc_unit(unit.frame_id, unit.id)
-            })
+            .or_else(|| self.container_configs.mpegts.unit(unit.frame_id, unit.id))
             .map(|spec| spec.ranges.as_slice())
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {

@@ -2,7 +2,7 @@
 //! CC loss tracking, multi-frame audio PES framing, and packet-to-frame lineage slices.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     num::NonZeroU8,
     ops::Range,
 };
@@ -504,6 +504,9 @@ impl TrackedSliceMap {
 struct AudioStreamState {
     buf: BytesMut,
     map: TrackedSliceMap,
+    /// Only complete headers sharing a packet with buffered audio can
+    /// be represented by DemuxedFrame::pes_header_ref.
+    headers: VecDeque<PacketSliceRef>,
     pes_pts_abs: Option<i128>,
     /// Samples at the native rate, or COMMON_AUDIO_TIMESCALE ticks for
     /// ADTS so a rate change cannot reinterpret the preceding blocks.
@@ -522,6 +525,7 @@ impl AudioStreamState {
     fn clear(&mut self) {
         self.buf.clear();
         self.map.clear();
+        self.headers.clear();
         self.pts_markers.clear();
         self.pes_pts_abs = None;
         self.pes_audio_ticks = 0;
@@ -541,6 +545,17 @@ impl AudioStreamState {
         }
         let _ = self.buf.split_to(count);
         self.map.drain_prefix(count);
+        if let Some((_, _, first)) = self.map.spans.first() {
+            while self
+                .headers
+                .front()
+                .is_some_and(|h| h.packet_seq < first.packet_seq)
+            {
+                self.headers.pop_front();
+            }
+        } else {
+            self.headers.clear();
+        }
         let mut next = Vec::with_capacity(self.pts_markers.len());
         for (off, abs) in self.pts_markers.drain(..) {
             if off >= count {
@@ -674,6 +689,20 @@ impl MpegTsStreamDemuxEngine {
                 .pending_packet_seqs()
                 .chain(pes.into_iter().flat_map(|p| p.packet_seqs.iter().copied()))
         })
+    }
+
+    /// Keep the transport packets behind both open audio PES packets and
+    /// partial audio frames which have already left their PES buffers.
+    pub fn pending_audio_packet_seqs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pes_buffers
+            .iter()
+            .filter(|(pid, _)| self.streams.get(pid).is_some_and(|codec| !codec.is_video()))
+            .flat_map(|(_, pes)| pes.packet_seqs.iter().copied())
+            .chain(
+                self.audio_states
+                    .values()
+                    .flat_map(|state| state.map.spans.iter().map(|(_, _, slice)| slice.packet_seq)),
+            )
     }
 
     pub fn total_buffered_bytes(&self) -> usize {
@@ -2145,6 +2174,11 @@ impl MpegTsStreamDemuxEngine {
             }
         }
         state.buf.extend_from_slice(&raw);
+        if let ([header], Some(first)) = (pes.header_slices.as_slice(), pes.payload_slices.first())
+            && header.packet_seq == first.packet_seq
+        {
+            state.headers.push_back(header.clone());
+        }
         for slice in pes.payload_slices {
             state.map.push(slice);
         }
@@ -2165,6 +2199,18 @@ impl MpegTsStreamDemuxEngine {
             let Some(anchor_pts) = state.pes_pts_abs.or(pes_pts_abs) else {
                 break;
             };
+            // The PES completing a frame need not be the one that started it.
+            let pes_header_ref = state
+                .headers
+                .front()
+                .filter(|h| {
+                    state
+                        .map
+                        .spans
+                        .first()
+                        .is_some_and(|(_, _, first)| h.packet_seq == first.packet_seq)
+                })
+                .cloned();
             match codec {
                 StreamCodec::Aac => {
                     let Some(skip) = find_adts_sync(&state.buf) else {
@@ -2294,7 +2340,7 @@ impl MpegTsStreamDemuxEngine {
                             dts_ticks_rel: ticks_rel,
                             is_inband_config: true,
                             packet_seqs: packet_seqs.clone(),
-                            pes_header_ref: pes.header_slices.first().cloned(),
+                            pes_header_ref: None,
                             payload_slices: Vec::new(),
                             framed_slices: Vec::new(),
                             after_discontinuity: after_disc,
@@ -2320,7 +2366,7 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
                         packet_seqs,
-                        pes_header_ref: pes.header_slices.first().cloned(),
+                        pes_header_ref,
                         payload_slices,
                         framed_slices,
                         after_discontinuity: after_disc,
@@ -2383,7 +2429,7 @@ impl MpegTsStreamDemuxEngine {
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
-                                pes_header_ref: pes.header_slices.first().cloned(),
+                                pes_header_ref: None,
                                 payload_slices: Vec::new(),
                                 framed_slices: Vec::new(),
                                 after_discontinuity: after_disc,
@@ -2410,7 +2456,7 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
                         packet_seqs,
-                        pes_header_ref: pes.header_slices.first().cloned(),
+                        pes_header_ref,
                         payload_slices: payload_slices.clone(),
                         framed_slices: payload_slices,
                         after_discontinuity: after_disc,
@@ -2474,7 +2520,7 @@ impl MpegTsStreamDemuxEngine {
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
-                                pes_header_ref: pes.header_slices.first().cloned(),
+                                pes_header_ref: None,
                                 payload_slices: Vec::new(),
                                 framed_slices: Vec::new(),
                                 after_discontinuity: after_disc,
@@ -2501,7 +2547,7 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
                         packet_seqs,
-                        pes_header_ref: pes.header_slices.first().cloned(),
+                        pes_header_ref,
                         payload_slices: payload_slices.clone(),
                         framed_slices: payload_slices,
                         after_discontinuity: after_disc,
@@ -2573,7 +2619,7 @@ impl MpegTsStreamDemuxEngine {
                                 dts_ticks_rel: ticks_rel,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
-                                pes_header_ref: pes.header_slices.first().cloned(),
+                                pes_header_ref: None,
                                 payload_slices: Vec::new(),
                                 framed_slices: Vec::new(),
                                 after_discontinuity: after_disc,
@@ -2600,7 +2646,7 @@ impl MpegTsStreamDemuxEngine {
                         dts_ticks_rel: ticks_rel,
                         is_inband_config: false,
                         packet_seqs,
-                        pes_header_ref: pes.header_slices.first().cloned(),
+                        pes_header_ref,
                         payload_slices,
                         framed_slices,
                         after_discontinuity: after_disc,
