@@ -159,7 +159,7 @@ impl Residual<'_> {
             transform::weighted(
                 self.quantised[pos],
                 self.weights[pos],
-                self.scale,
+                transform::MatrixScale::Div32(self.scale),
                 self.dc_multiplier.is_some(),
             )
         })

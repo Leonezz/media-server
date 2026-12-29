@@ -207,17 +207,16 @@ impl Plane {
             )?;
             Ok(())
         })
-        .map(|(plane, _)| plane)
     }
 
     /// The fast path keeps the texture opaque. A detailed reader starts
     /// on the very next bit in the same bounded cursor.
-    pub(super) fn read_with<B: MsbLookahead, T>(
+    pub(super) fn read_with<B: MsbLookahead>(
         b: &mut B,
         layout: Layout,
         end: usize,
-        texture: impl FnOnce(&mut B, Prefix, &CodedPlane) -> VideoResult<T>,
-    ) -> VideoResult<(Self, Option<T>)> {
+        texture: impl FnOnce(&mut B, Prefix, &CodedPlane) -> VideoResult<()>,
+    ) -> VideoResult<Self> {
         let f = Self::F;
         let vop_coding_type = b.try_map_bits(f.vop_coding_type, 2, |v| {
             let coding = CodingType::try_from(v as u8)?;
@@ -243,7 +242,7 @@ impl Plane {
         };
         if !b.bit(f.vop_coded)? {
             stuffing(b)?;
-            return Ok((plane(None), None));
+            return Ok(plane(None));
         }
         b.scope(f.coded, |b| {
             let coded = CodedPlane::read(b, layout, vop_coding_type, end)?;
@@ -252,8 +251,8 @@ impl Plane {
                 seconds: modulo_time_base,
                 increment: vop_time_increment,
             };
-            let data = texture(b, prefix, &coded)?;
-            Ok((plane(Some(coded)), Some(data)))
+            texture(b, prefix, &coded)?;
+            Ok(plane(Some(coded)))
         })
     }
 }

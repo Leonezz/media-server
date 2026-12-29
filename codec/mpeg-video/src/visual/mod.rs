@@ -1,8 +1,10 @@
-//! MPEG-4 Visual (Part 2) sequence, layer, GOV and VOP inspection.
+//! MPEG-4 Visual (Part 2) inspection and optional picture reconstruction.
 //! A container supplies the exact configuration or sample boundary. The
 //! input context is a value and never commits a partial layer on error.
 pub mod block;
 pub mod codes;
+#[cfg(feature = "decode")]
+pub mod decode;
 mod layer;
 mod object;
 pub mod picture;

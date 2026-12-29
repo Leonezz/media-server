@@ -8,7 +8,7 @@ use wire_codec::SyntaxValue;
 
 // FFmpeg, 16x16 at 25 Hz, -c:v mpeg4 -q:v 3 -threads 1.
 // Y quadrants 130, 126, 0, 255, Cb 128, Cr 64.
-const FLAT: &[u8] = b"\0\0\x01\xb6\x10\x60\x71\xd2\x60\x5f\x40\xff\xe0\x5f\xbf";
+pub(super) const FLAT: &[u8] = b"\0\0\x01\xb6\x10\x60\x71\xd2\x60\x5f\x40\xff\xe0\x5f\xbf";
 const DC: (u32, u64) = (16, 0x6dbf); // 011 x 4, 11 x 2
 const INTRA: (u32, u64) = (6, 0b10_0011); // INTRA, no AC prediction, zero CBPY
 const FIRST: &str = "video_object_plane.coded.video_packet[0].macroblock[0]";
