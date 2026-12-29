@@ -82,13 +82,15 @@ pub struct AccessUnit<'a> {
     plane: &'a Plane,
     index: usize,
     range: &'a Range<usize>,
-    reset: bool,
+    starts_layer: bool,
+    configuration_changed: bool,
     ended: bool,
 }
 
 impl<'a> AccessUnit<'a> {
     pub fn plan(headers: &'a Headers, current: Option<&Configuration>) -> VideoResult<Self> {
         let (mut input, configuration) = Input::bind(headers, current)?;
+        let starts_layer = input.index != 0;
         let group = if let Some(Header::Group(group)) = input.peek() {
             input.advance_with_user_data();
             Some(available(group)?)
@@ -131,15 +133,15 @@ impl<'a> AccessUnit<'a> {
         input.finish()?;
         // Repeated, identical in-band headers are common on open groups.
         // Their leading B pictures can still use the preceding reference.
-        let reset =
-            current != Some(&configuration) || group.is_some_and(|g| g.closed_gov || g.broken_link);
+        let configuration_changed = current != Some(&configuration);
         Ok(Self {
             configuration,
             group,
             plane,
             index,
             range: &unit.range,
-            reset,
+            starts_layer,
+            configuration_changed,
             ended,
         })
     }
@@ -161,8 +163,16 @@ impl<'a> AccessUnit<'a> {
     pub fn plane_range(&self) -> Range<usize> {
         self.range.clone()
     }
+    /// A VOL was transmitted, even if its parameters are unchanged.
+    pub fn starts_layer(&self) -> bool {
+        self.starts_layer
+    }
+    /// Only a different configuration needs a replacement decoder.
+    pub fn configuration_changed(&self) -> bool {
+        self.configuration_changed
+    }
     pub fn resets_references(&self) -> bool {
-        self.reset
+        self.configuration_changed || self.group.is_some_and(|g| g.closed_gov || g.broken_link)
     }
     /// Apply only if the entire sample was accepted.
     pub fn next_configuration(&self) -> Option<&Configuration> {

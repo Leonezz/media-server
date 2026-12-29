@@ -7,10 +7,12 @@ mod history;
 mod motion;
 mod prediction;
 mod quant;
+mod sample;
 mod texture;
 
 use super::{
     CodedPlane, CodingType, Layer, Plane,
+    access::Configuration,
     picture::{Combined, Macroblock, MacroblockType, Picture, Texture},
     plane::Prefix,
 };
@@ -22,7 +24,7 @@ use crate::{
 use bidirectional::Bidirectional;
 use bytes::Buf;
 use compensation::Prediction;
-use history::{Colocated, History, Update, Vectors};
+use history::{Colocated, History, Origin, Update, Vectors};
 use motion::LumaPrecision;
 use prediction::Predictors;
 use quant::Quantiser;
@@ -31,6 +33,7 @@ use wire_codec::{ByteReader, WireDecodeWith};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 pub use crate::{motion::Direction, raster::Plane as ComponentPlane};
+pub use sample::SampleDecoder;
 
 /// Prepared syntax, allocation limits and quantisation for one active VOL.
 pub struct Decoder {
@@ -71,11 +74,17 @@ impl TryFrom<&Layer> for Decoder {
     }
 }
 
+#[derive(Clone)]
+enum FrameSource {
+    Bare { dimensions: (u16, u16) },
+    Sample(Configuration),
+}
+
 /// A complete, display-cropped 8-bit Y/Cb/Cr 4:2:0 picture.
 #[derive(Clone)]
 pub struct DecodedFrame {
     header: Plane,
-    size: (u16, u16),
+    source: FrameSource,
     image: Arc<Image>,
 }
 
@@ -83,7 +92,7 @@ impl fmt::Debug for DecodedFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodedFrame")
             .field("header", &self.header)
-            .field("size", &self.size)
+            .field("size", &self.dimensions())
             .finish_non_exhaustive()
     }
 }
@@ -93,7 +102,18 @@ impl DecodedFrame {
         &self.header
     }
     pub fn dimensions(&self) -> (u16, u16) {
-        self.size
+        match &self.source {
+            FrameSource::Bare { dimensions } => *dimensions,
+            FrameSource::Sample(config) => config.combined().dimensions(),
+        }
+    }
+    /// The effective configuration of this framed sample, including
+    /// when it ends the sequence. Bare VOP decoding has only a layer.
+    pub fn configuration(&self) -> Option<&Configuration> {
+        match &self.source {
+            FrameSource::Bare { .. } => None,
+            FrameSource::Sample(config) => Some(config),
+        }
     }
     pub fn visible_rows(&self, plane: ComponentPlane) -> impl ExactSizeIterator<Item = &[u8]> {
         self.image.visible_rows(plane)
@@ -108,12 +128,21 @@ impl Decoder {
     pub fn decode(
         &mut self,
         raw: impl Buf + Clone,
+        cancelled: impl FnMut() -> bool,
+    ) -> VideoResult<DecodedFrame> {
+        self.decode_at(raw, Origin::default(), cancelled)
+    }
+
+    fn decode_at(
+        &mut self,
+        raw: impl Buf + Clone,
+        origin: Origin,
         mut cancelled: impl FnMut() -> bool,
     ) -> VideoResult<DecodedFrame> {
         if cancelled() {
             return Err(VideoError::Cancelled);
         }
-        let draft = Draft::new(self, cancelled);
+        let draft = Draft::new(self, origin, cancelled);
         let Prepared { frame, update } = Prepared::decode_with_exact(raw, draft)?;
         self.history.commit(update, &frame.image);
         Ok(frame)
@@ -184,15 +213,17 @@ fn target(image: &mut Image, row: usize, column: usize) -> VideoResult<Macrobloc
 /// Only a complete transmitted macroblock warrants pixel and predictor storage.
 struct Draft<'a, F> {
     decoder: &'a Decoder,
+    origin: Origin,
     cancelled: F,
     reconstruction: Reconstruction<'a>,
     pixels: Option<Pixels>,
 }
 
 impl<'a, F> Draft<'a, F> {
-    fn new(decoder: &'a Decoder, cancelled: F) -> Self {
+    fn new(decoder: &'a Decoder, origin: Origin, cancelled: F) -> Self {
         Self {
             decoder,
+            origin,
             cancelled,
             pixels: None,
             reconstruction: Reconstruction::Intra,
@@ -205,7 +236,7 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
         match prefix.coding {
             CodingType::Intra => return Ok(()),
             CodingType::Bidirectional => {
-                let pair = self.decoder.history.between(prefix)?;
+                let pair = self.decoder.history.between(prefix, self.origin)?;
                 self.reconstruction = Reconstruction::Bidirectional(Bidirectional::new(
                     pair,
                     coded,
@@ -364,16 +395,20 @@ impl<F: FnMut() -> bool> WireDecodeWith<Draft<'_, F>> for Prepared {
         }
         let history = &draft.decoder.history;
         let update = match draft.reconstruction {
-            Reconstruction::Intra => history.reference(&header, Vectors::Intra)?,
-            Reconstruction::Forward { colocated, .. } => {
-                history.reference(&header, Vectors::Predictive(colocated.into_boxed_slice()))?
-            }
+            Reconstruction::Intra => history.reference(&header, draft.origin, Vectors::Intra)?,
+            Reconstruction::Forward { colocated, .. } => history.reference(
+                &header,
+                draft.origin,
+                Vectors::Predictive(colocated.into_boxed_slice()),
+            )?,
             Reconstruction::Bidirectional(b) => b.finish(),
         };
         Ok(Self {
             frame: DecodedFrame {
                 header,
-                size: context.dimensions(),
+                source: FrameSource::Bare {
+                    dimensions: context.dimensions(),
+                },
                 image,
             },
             update,
@@ -393,16 +428,18 @@ mod tests {
         let Header::Layer(layer) = &headers.units()[0].header else {
             panic!()
         };
-        for (future, bad) in [
+        for (future, bad, reason) in [
             // Skip, coded. The second macroblock has an invalid +32 delta.
             (
                 &b"\0\0\x01\xb6\x55\xb9\x4d\xf7"[..],
                 &b"\0\0\x01\xb6\x93\x81\x92\xc0\x09\x7f"[..],
+                "mpeg_video.motion_range",
             ),
             // Both implicit. The alignment is followed by a surplus byte.
             (
                 &b"\0\0\x01\xb6\x55\xb9\x4e"[..],
                 &b"\0\0\x01\xb6\x93\x81\x92\x00"[..],
+                "mpeg_video.invalid",
             ),
         ] {
             let mut d = Decoder::try_from(layer).unwrap();
@@ -412,9 +449,19 @@ mod tests {
             )
             .unwrap();
             d.decode(future, || false).unwrap();
-            let mut draft = Draft::new(&d, || false);
+            let mut draft = Draft::new(&d, Origin::default(), || false);
             let mut reader = ByteReader::from_slice(bad);
-            assert!(Picture::read_into(&mut reader, d.context, &mut draft).is_err());
+            let error = Picture::read_into(&mut reader, d.context, &mut draft).unwrap_err();
+            assert_eq!(error.diagnostic().unwrap().code(), reason);
+            if reason == "mpeg_video.invalid" {
+                assert!(matches!(
+                    error,
+                    VideoError::Invalid {
+                        field: "stuffing_bytes",
+                        value: 1
+                    }
+                ));
+            }
             assert!(matches!(
                 draft.reconstruction,
                 Reconstruction::Bidirectional(_)

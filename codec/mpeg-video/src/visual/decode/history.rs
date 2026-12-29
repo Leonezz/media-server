@@ -1,6 +1,6 @@
-//! ISO/IEC 14496-2 §§7.6–7.7. A B-VOP is timed from the past
-//! reference's whole second, not from the last picture in decode order.
-//! Retain co-located vectors only for the most recent reference.
+//! ISO/IEC 14496-2 §§7.6–7.7. The latest reference and the B-VOPs
+//! leading up to it share the same whole-second origin. A GOV can move
+//! that origin across a second or midnight without invalidating pictures.
 use super::{
     Direction,
     motion::{Motion, Vector},
@@ -9,7 +9,7 @@ use crate::{
     VideoError, VideoResult,
     error::invalid,
     raster::{Image, Parity},
-    visual::{Plane, Resolution, plane::Prefix},
+    visual::{Group, Plane, Resolution, access::AccessUnit, plane::Prefix},
 };
 use std::{num::NonZeroU64, sync::Arc};
 
@@ -36,6 +36,23 @@ impl Vectors {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Origin {
+    group: Option<Group>,
+    starts_layer: bool,
+    reset_references: bool,
+}
+
+impl From<&AccessUnit<'_>> for Origin {
+    fn from(unit: &AccessUnit<'_>) -> Self {
+        Self {
+            group: unit.group().copied(),
+            starts_layer: unit.starts_layer(),
+            reset_references: unit.resets_references(),
+        }
+    }
+}
+
 struct Anchor {
     image: Arc<Image>,
     ticks: u64,
@@ -44,6 +61,7 @@ struct Anchor {
 struct Window {
     past: Option<Anchor>,
     latest: Anchor,
+    base: u64,
     vectors: Vectors,
 }
 
@@ -55,7 +73,13 @@ pub(super) struct History {
 }
 
 pub(super) enum Update {
-    Reference { ticks: u64, vectors: Vectors },
+    Reference {
+        base: u64,
+        ticks: u64,
+        reset_references: bool,
+        vectors: Vectors,
+        period: Option<NonZeroU64>,
+    },
     Between(NonZeroU64),
 }
 
@@ -68,11 +92,29 @@ impl History {
         }
     }
 
+    fn base(&self, group: Option<Group>) -> VideoResult<u64> {
+        const DAY: u64 = 24 * 60 * 60;
+        let rate = u64::from(self.rate.ticks_per_second());
+        let latest = self.window.as_ref().map_or(0, |w| w.latest.ticks);
+        let whole = latest / rate;
+        let Some(group) = group else {
+            return Ok(whole * rate);
+        };
+        let seconds = (u64::from(group.time_code_hours) * 60 + u64::from(group.time_code_minutes))
+            * 60
+            + u64::from(group.time_code_seconds);
+        // Group time codes carry no day count. Interpret a smaller
+        // second of day as a rollover on this continuous timeline.
+        let advance = (seconds + DAY - whole % DAY) % DAY;
+        (whole * rate)
+            .checked_add(advance * rate)
+            .ok_or_else(|| invalid("time_code", seconds))
+    }
+
     fn timestamp(&self, base: u64, seconds: u16, increment: u16) -> VideoResult<u64> {
         let rate = u64::from(self.rate.ticks_per_second());
         let within = u64::from(seconds) * rate + u64::from(increment);
-        (base - base % rate)
-            .checked_add(within)
+        base.checked_add(within)
             .ok_or_else(|| invalid("modulo_time_base", seconds))
     }
 
@@ -85,21 +127,65 @@ impl History {
             })
     }
 
-    pub(super) fn reference(&self, header: &Plane, vectors: Vectors) -> VideoResult<Update> {
-        let base = self.window.as_ref().map_or(0, |w| w.latest.ticks);
-        let ticks = self.timestamp(base, header.modulo_time_base, header.vop_time_increment)?;
-        Ok(Update::Reference { ticks, vectors })
+    fn period(&self, origin: Origin) -> Option<NonZeroU64> {
+        if origin.starts_layer {
+            None
+        } else {
+            self.period
+        }
     }
 
-    pub(super) fn between(&self, prefix: Prefix) -> VideoResult<Between<'_>> {
-        let window = self.window.as_ref().ok_or(VideoError::MissingReference {
+    pub(super) fn reference(
+        &self,
+        header: &Plane,
+        origin: Origin,
+        vectors: Vectors,
+    ) -> VideoResult<Update> {
+        let base = self.base(origin.group)?;
+        let ticks = self.timestamp(base, header.modulo_time_base, header.vop_time_increment)?;
+        Ok(Update::Reference {
+            base,
+            ticks,
+            reset_references: origin.reset_references,
+            vectors,
+            period: self.period(origin),
+        })
+    }
+
+    fn backward(&self) -> VideoResult<&Window> {
+        self.window.as_ref().ok_or(VideoError::MissingReference {
             direction: Direction::Backward,
-        })?;
+        })
+    }
+
+    // A seek starting at an open group's I picture may skip leading
+    // B-VOPs without the previous group's last anchor. It still needs I.
+    pub(super) fn advance_b(&mut self, plane: &Plane, origin: Origin) -> VideoResult<()> {
+        self.period = if self.backward()?.past.is_some() {
+            let prefix = Prefix {
+                coding: plane.vop_coding_type,
+                seconds: plane.modulo_time_base,
+                increment: plane.vop_time_increment,
+            };
+            Some(self.between(prefix, origin)?.time.period)
+        } else {
+            self.period(origin)
+        };
+        Ok(())
+    }
+
+    pub(super) fn between(&self, prefix: Prefix, origin: Origin) -> VideoResult<Between<'_>> {
+        let window = self.backward()?;
         let past = window.past.as_ref().ok_or(VideoError::MissingReference {
             direction: Direction::Forward,
         })?;
-        let current = self.timestamp(past.ticks, prefix.seconds, prefix.increment)?;
-        let time = Times::new(past.ticks, current, window.latest.ticks, self.period)?;
+        let current = self.timestamp(window.base, prefix.seconds, prefix.increment)?;
+        let time = Times::new(
+            past.ticks,
+            current,
+            window.latest.ticks,
+            self.period(origin),
+        )?;
         Ok(Between {
             past: &past.image,
             future: &window.latest.image,
@@ -111,13 +197,25 @@ impl History {
     // Only after decode_with_exact accepts the entire bounded sample.
     pub(super) fn commit(&mut self, update: Update, image: &Arc<Image>) {
         match update {
-            Update::Reference { ticks, vectors } => {
+            Update::Reference {
+                base,
+                ticks,
+                reset_references,
+                vectors,
+                period,
+            } => {
+                self.period = period;
                 self.window = Some(Window {
-                    past: self.window.take().map(|w| w.latest),
+                    past: self
+                        .window
+                        .take()
+                        .filter(|_| !reset_references)
+                        .map(|w| w.latest),
                     latest: Anchor {
                         image: Arc::clone(image),
                         ticks,
                     },
+                    base,
                     vectors,
                 });
             }
@@ -144,7 +242,7 @@ impl Between<'_> {
 }
 
 /// Temporal distances in ticks (frame prediction) or field periods.
-/// Adjacent anchor distances are bounded by the two 16-bit clock fields,
+/// The clock fields and at most one extra day bound adjacent distances,
 /// so even a doubled distance times a decoded vector fits in i64.
 #[derive(Clone, Copy)]
 pub(super) struct Distances {

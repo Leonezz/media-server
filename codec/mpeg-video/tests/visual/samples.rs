@@ -1,0 +1,339 @@
+use super::{
+    END, GOV, USER,
+    b_frames::{EARLY, FUTURE, LATE, bar},
+    bidirectional::prefix,
+    check,
+    inter::{FIELD_STEP, FIRST, copy_previous},
+    plane, predictive, rectangular_vol, syntax,
+};
+use bytes::Bytes;
+use codec_mpeg_video::{
+    VideoError,
+    visual::{
+        Context,
+        decode::{ComponentPlane::Luma, Direction, SampleDecoder},
+    },
+};
+
+fn sample(parts: &[&[u8]]) -> Bytes {
+    Bytes::from(parts.concat())
+}
+
+fn vol() -> Vec<u8> {
+    rectangular_vol(8, 32, 16, false, false)
+}
+
+#[test]
+fn headers_keep_sample_coordinates_and_only_successful_sequence_end_deactivates() {
+    let init = sample(&[&vol(), USER]);
+    let raw = sample(&[&[0, 0], &init, GOV, USER, FIRST, USER]);
+    let mut d = SampleDecoder::default();
+    let first = d.decode(raw.clone(), || false).unwrap();
+    let headers = check(&raw, Context::default()).0;
+    assert_eq!(first.header(), plane(&headers, 4).available().unwrap());
+    let config = d.configuration().unwrap().clone();
+    assert_eq!(first.configuration(), Some(&config));
+    let from_init = SampleDecoder::from_config(init).unwrap();
+    assert_eq!(from_init.configuration(), Some(&config));
+    assert!(SampleDecoder::from_config(raw).is_err());
+    let mut fresh = SampleDecoder::from_configuration(config.clone()).unwrap();
+    assert!(matches!(
+        fresh.decode(Bytes::from_static(FUTURE), || false),
+        Err(VideoError::MissingReference {
+            direction: Direction::Forward
+        })
+    ));
+    assert!(
+        d.decode(sample(&[&FUTURE[..FUTURE.len() - 1], END]), || false)
+            .is_err()
+    );
+    assert_eq!(d.configuration(), Some(&config));
+    d.advance_references(sample(&[FUTURE]), || false).unwrap();
+    let last = d.decode(sample(&[EARLY, USER, END]), || false).unwrap();
+    bar(&last, 6);
+    assert_eq!(last.configuration(), Some(&config));
+    assert_eq!(d.configuration(), None);
+    assert!(matches!(
+        d.decode(sample(&[FIRST]), || false),
+        Err(VideoError::Missing {
+            syntax: "video_object_layer"
+        })
+    ));
+    d.advance_references(sample(&[&vol(), FIRST, END]), || false)
+        .unwrap();
+    assert_eq!(d.configuration(), None);
+    bar(&first, 8);
+}
+
+#[test]
+fn invalid_or_cancelled_layer_change_preserves_both_references() {
+    let mut d = SampleDecoder::from_config(vol().into()).unwrap();
+    d.advance_references(sample(&[FIRST]), || false).unwrap();
+    d.advance_references(sample(&[FUTURE]), || false).unwrap();
+    let old = d.configuration().unwrap().clone();
+    let mut changed = vol();
+    changed[3] += 1;
+    assert!(matches!(
+        d.decode(sample(&[&changed, FUTURE]), || false),
+        Err(VideoError::MissingReference {
+            direction: Direction::Forward
+        })
+    ));
+
+    assert!(
+        d.decode(sample(&[&changed, FIRST, END, USER]), || false)
+            .is_err()
+    );
+    let replacement = sample(&[&changed, FIRST]);
+    for stop in 1..=5 {
+        let mut checks = 0;
+        assert!(matches!(
+            d.decode(replacement.clone(), || {
+                checks += 1;
+                checks == stop
+            }),
+            Err(VideoError::Cancelled)
+        ));
+        assert_eq!(d.configuration(), Some(&old));
+        bar(&d.decode(sample(&[LATE]), || false).unwrap(), 4);
+    }
+    bar(&d.decode(replacement, || false).unwrap(), 8);
+    assert_ne!(d.configuration(), Some(&old));
+    assert!(matches!(
+        d.decode(sample(&[EARLY]), || false),
+        Err(VideoError::MissingReference {
+            direction: Direction::Forward
+        })
+    ));
+}
+
+fn group(h: u64, m: u64, s: u64, closed: bool, broken: bool) -> Vec<u8> {
+    syntax(
+        0xb3,
+        &[
+            (5, h),
+            (6, m),
+            (1, 1),
+            (6, s),
+            (1, closed.into()),
+            (1, broken.into()),
+        ],
+    )
+}
+
+fn intra(tick: u8) -> Vec<u8> {
+    let mut first = FIRST.to_vec();
+    first[4] |= tick << 1;
+    first
+}
+
+#[test]
+fn leading_b_uses_the_new_group_second_including_at_midnight() {
+    let mut bits = prefix(1, 1, false, 3);
+    bits[3] = (3, 0);
+    bits.extend([(1, 1), (1, 1)]);
+    let b = syntax(0xb6, &bits);
+    for (h, m, s, next) in [(0, 0, 0, 1), (23, 59, 59, 0)] {
+        for (closed, broken) in [(false, false), (true, false), (false, true)] {
+            let mut d = SampleDecoder::default();
+            d.advance_references(
+                sample(&[&vol(), &group(h, m, s, false, false), &intra(7)]),
+                || false,
+            )
+            .unwrap();
+            let entry = sample(&[&vol(), &group(0, 0, next, closed, broken), &intra(2)]);
+            d.advance_references(entry.clone(), || false).unwrap();
+            let frame = d.decode(sample(&[&b]), || false);
+            if closed || broken {
+                assert!(matches!(
+                    frame,
+                    Err(VideoError::MissingReference {
+                        direction: Direction::Forward
+                    })
+                ));
+            } else {
+                bar(&frame.unwrap(), 8);
+            }
+            // A seek to the I can bypass a leading B even with no past.
+            let mut cold = SampleDecoder::default();
+            cold.advance_references(entry, || false).unwrap();
+            cold.advance_references(sample(&[&b]), || false).unwrap();
+            bar(&cold.decode(sample(&[FUTURE]), || false).unwrap(), 2);
+        }
+    }
+}
+
+#[test]
+fn skipping_a_non_reference_checks_its_header_and_never_claims_its_texture() {
+    let mut d = SampleDecoder::from_config(vol().into()).unwrap();
+    d.advance_references(sample(&[FIRST]), || false).unwrap();
+    d.advance_references(sample(&[FUTURE]), || false).unwrap();
+    let uncoded = syntax(0xb6, &[(2, 2), (1, 0), (1, 1), (3, 1), (1, 1), (1, 0)]);
+    for result in [
+        d.advance_references(sample(&[&uncoded]), || false),
+        d.decode(sample(&[&uncoded]), || false).map(drop),
+    ] {
+        assert!(matches!(
+            result,
+            Err(VideoError::Unsupported {
+                field: "vop_coded",
+                value: 0
+            })
+        ));
+    }
+    let bad = sample(&[EARLY, &[0xff]]);
+    assert!(d.decode(bad.clone(), || false).is_err());
+    d.advance_references(bad, || false).unwrap();
+    let mut checks = 0;
+    assert!(matches!(
+        d.advance_references(sample(&[LATE, END]), || {
+            checks += 1;
+            checks == 2
+        }),
+        Err(VideoError::Cancelled)
+    ));
+    bar(&d.decode(sample(&[LATE]), || false).unwrap(), 4);
+    bar(&d.decode(sample(&[&copy_previous()]), || false).unwrap(), 2);
+}
+
+#[test]
+fn replayed_b_header_establishes_the_same_field_period_as_a_decoded_b() {
+    let mut p = predictive::prefix(1, true);
+    p[3] = (3, 3);
+    p.extend([(4, 7), (1, 1), (2, 2), (5, 0b10011), (5, 0b10011), (1, 1)]);
+    let mut b = prefix(1, 1, true, 3);
+    b.push((1, 1));
+    let first = syntax(0xb6, &b);
+    b[3] = (3, 2);
+    let second = syntax(0xb6, &b);
+    let layer = rectangular_vol(8, 32, 16, true, false);
+    let replay = |skip| {
+        let mut d = SampleDecoder::from_config(layer.clone().into()).unwrap();
+        d.advance_references(sample(&[FIELD_STEP]), || false)
+            .unwrap();
+        d.advance_references(sample(&[&syntax(0xb6, &p)]), || false)
+            .unwrap();
+        if skip {
+            d.advance_references(sample(&[&first]), || false).unwrap();
+        } else {
+            d.decode(sample(&[&first]), || false).unwrap();
+        }
+        let frame = d.decode(sample(&[&second]), || false).unwrap();
+        let pixels = frame
+            .visible_rows(Luma)
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        (d, pixels)
+    };
+    let (mut d, expected) = replay(false);
+    assert_eq!(replay(true).1, expected);
+    // Identical VOL re-establishes Tframe on the first B after it.
+    let reset = d.decode(sample(&[&layer, &second]), || false).unwrap();
+    assert_ne!(
+        reset
+            .visible_rows(Luma)
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn a_skipped_b_still_requires_the_future_reference_and_cannot_replace_the_layer() {
+    let mut d = SampleDecoder::default();
+    let missing = |result| {
+        assert!(matches!(
+            result,
+            Err(VideoError::MissingReference {
+                direction: Direction::Backward
+            })
+        ))
+    };
+    missing(d.advance_references(sample(&[&vol(), EARLY]), || false));
+    assert!(d.configuration().is_none());
+    d = SampleDecoder::from_config(vol().into()).unwrap();
+    let config = d.configuration().unwrap().clone();
+    missing(d.advance_references(sample(&[EARLY, END]), || false));
+    assert_eq!(d.configuration(), Some(&config));
+    d.advance_references(sample(&[FIRST]), || false).unwrap();
+    d.advance_references(sample(&[FUTURE]), || false).unwrap();
+    let mut changed = vol();
+    changed[3] += 1;
+    for suffix in [&[][..], END] {
+        missing(d.advance_references(sample(&[&changed, EARLY, suffix]), || false));
+        let mut too_late = EARLY.to_vec();
+        too_late[4] = 0x97;
+        let error = d
+            .advance_references(sample(&[&vol(), &too_late, suffix]), || false)
+            .unwrap_err();
+        assert_eq!(
+            yams_diagnostics::Diagnostic::diagnostic(&error)
+                .unwrap()
+                .code(),
+            "mpeg_video.invalid"
+        );
+        assert_eq!(d.configuration(), Some(&config));
+        bar(&d.decode(sample(&[LATE]), || false).unwrap(), 4);
+    }
+}
+
+#[test]
+fn group_only_restart_keeps_the_period_until_a_vol_is_sent() {
+    let layer = rectangular_vol(8, 32, 16, true, false);
+    let mut p = predictive::prefix(1, true);
+    p[3] = (3, 3);
+    p.extend([(4, 7), (1, 1), (2, 2), (5, 0b10011), (5, 0b10011), (1, 1)]);
+    let mut b = prefix(1, 1, true, 3);
+    b.push((1, 1));
+    let first = [
+        sample(&[FIELD_STEP]),
+        Bytes::from(syntax(0xb6, &p)),
+        Bytes::from(syntax(0xb6, &b)),
+    ];
+    let mut i = FIELD_STEP.to_vec();
+    i[4] |= 5 << 1;
+    p[1] = (2, 2);
+    p[3] = (3, 0);
+    b[3] = (3, 7);
+    for (closed, broken) in [(true, false), (false, true)] {
+        let mut d = SampleDecoder::from_config(layer.clone().into()).unwrap();
+        for raw in &first {
+            d.advance_references(raw.clone(), || false).unwrap();
+        }
+        let gov = group(0, 0, 0, closed, broken);
+        d.advance_references(sample(&[&gov, &i]), || false).unwrap();
+        d.advance_references(syntax(0xb6, &p).into(), || false)
+            .unwrap();
+        // Recomputing Tframe at B7 would collapse B7 and P8 after rounding.
+        d.decode(syntax(0xb6, &b).into(), || false).unwrap();
+        let err = d
+            .decode(sample(&[&layer, &syntax(0xb6, &b)]), || false)
+            .unwrap_err();
+        assert_eq!(
+            yams_diagnostics::Diagnostic::diagnostic(&err)
+                .unwrap()
+                .code(),
+            "mpeg_video.invalid"
+        );
+    }
+}
+
+#[test]
+fn reconstruction_errors_keep_the_original_sample_unit_and_reason() {
+    let prefix = sample(&[&vol(), USER, GOV]);
+    let bad = sample(&[&prefix, FIRST, &[0xff]]);
+    let e = SampleDecoder::default().decode(bad, || false).unwrap_err();
+    let report = yams_diagnostics::DiagnosticReport::capture(&e);
+    assert_eq!(
+        report.frames().first().map(|f| f.operation()),
+        Some("mpeg_video.unit")
+    );
+    assert!(
+        report
+            .to_string()
+            .contains(&format!("index=3 offset={}", prefix.len()))
+    );
+    assert_eq!(report.code(), "mpeg_video.invalid");
+}
