@@ -1,4 +1,4 @@
-//! Local bindings for metadata whose persistence advances at DPB output.
+//! Local bindings for picture metadata, including display-order updates.
 //! A record is always relative to the target picture's entire AU.
 use super::{MaskInput, SdiBinding, Source, bit};
 use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
@@ -25,6 +25,8 @@ pub(crate) struct OutputSignals<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(in crate::access) transfer: Targets,
+    pub(in crate::access) preferred: super::transfer::Active,
     pub(in crate::access) alpha: Targets<VvcAlphaSignal>,
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) orientation: Targets<VvcDisplayUpdate<VvcDisplayOrientation>>,
@@ -42,6 +44,8 @@ impl Default for PictureTargets {
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            transfer: Targets::new(present),
+            preferred: super::transfer::Active::default(),
             alpha: Targets::new(present),
             grain: Targets::new(present),
             orientation: Targets::new(present),
@@ -52,7 +56,9 @@ impl PictureTargets {
     }
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
-        self.alpha.retained_heap_bytes()
+        self.transfer.retained_heap_bytes()
+            + self.preferred.heap_bytes()
+            + self.alpha.retained_heap_bytes()
             + self.grain.retained_heap_bytes()
             + self.orientation.retained_heap_bytes()
             + self.aspect_ratio.retained_heap_bytes()
@@ -94,7 +100,7 @@ impl PictureTargets {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct Targets<S = SeiPayload> {
-    layers: u64,
+    pub(super) layers: u64,
     seen: u64,
     whole: u64,
     records: Vec<(u64, Source, S)>,

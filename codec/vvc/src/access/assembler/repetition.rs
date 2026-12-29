@@ -8,6 +8,7 @@ mod masks;
 mod regions;
 mod targets;
 mod timing;
+mod transfer;
 pub(in crate::access) use alpha::ActivePictures;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
@@ -253,6 +254,7 @@ struct Pending<'a> {
 #[derive(Clone, Default)]
 pub(in crate::access) struct CvsNesting {
     pub(in crate::access) depth: DepthBindings,
+    transfer: transfer::History,
     region_format: Option<codec_h26x::VvcRegionFormat>,
     ended_layers: u64,
     id_bits: Option<u8>,
@@ -263,24 +265,29 @@ impl CvsNesting {
     pub(in crate::access) fn end_clvs(&mut self, layers: u64) {
         self.ended_layers |= layers;
         self.depth.end(layers);
+        self.transfer.end(layers);
     }
 
     pub(in crate::access) fn begin<'a>(
         &self,
         start: bool,
         layers: u64,
-        pictures: impl IntoIterator<Item = (VvcLayerId, u16, bool)>,
+        pictures: impl IntoIterator<Item = (VvcLayerId, u16, bool, bool)>,
         same_timing: bool,
         map: &'a TimingOls,
     ) -> AuSei<'a> {
         let mut current = if start { Self::default() } else { self.clone() };
         current.depth.advance();
         let mut present = 0;
-        for (layer, count, clvss) in pictures {
+        let mut starts = 0;
+        let mut first_irap = 0;
+        for (layer, count, clvss, immediate) in pictures {
             present |= bit(layer);
             if clvss {
-                current.ended_layers &= !bit(layer);
-                current.depth.end(bit(layer));
+                starts |= bit(layer);
+                if immediate {
+                    first_irap |= bit(layer);
+                }
             }
             let i = usize::from(layer.get());
             if count != current.counts.as_ref().map_or(1, |counts| counts[i]) {
@@ -290,6 +297,9 @@ impl CvsNesting {
                 Arc::make_mut(counts)[i] = count;
             }
         }
+        current.ended_layers &= !starts;
+        current.depth.end(starts);
+        current.transfer.end(starts);
         let mut single = layers;
         if let Some(counts) = current.counts.as_ref() {
             for (i, &count) in counts.iter().enumerate() {
@@ -300,6 +310,7 @@ impl CvsNesting {
         }
         let mut au = AuSei::new(layers, single, same_timing, map);
         au.nesting = current;
+        au.first_irap = first_irap;
         // Nested signalling can target a whole CVS. Only an actual PU
         // in this AU has a picture subject to an output decision.
         au.targets = PictureTargets::new(present);
@@ -491,6 +502,7 @@ impl DrapTargets {
 
 pub(in crate::access) struct AuSei<'a> {
     nesting: CvsNesting,
+    first_irap: u64,
     targets: PictureTargets,
     regions: regions::RegionBounds,
     depth: depth::Updates,
@@ -562,6 +574,7 @@ impl<'a> AuSei<'a> {
         Self {
             same_timing,
             nesting: CvsNesting::default(),
+            first_irap: 0,
             targets: PictureTargets::default(),
             regions: regions::RegionBounds::default(),
             depth: depth::Updates::default(),
@@ -600,7 +613,7 @@ impl<'a> AuSei<'a> {
     }
 
     pub(in crate::access) fn finish<T>(
-        self,
+        mut self,
         units: &[(VvcNalUnit, T)],
     ) -> Result<CheckedSei, (&T, VvcCodecError)> {
         if let Err((i, error)) = self.drap.check_whole() {
@@ -635,6 +648,8 @@ impl<'a> AuSei<'a> {
                 .expect("picture has VCL");
             (tag, error)
         })?;
+        self.nesting.transfer.finish(self.first_irap);
+        self.targets.preferred = self.nesting.transfer.active.clone();
         Ok(CheckedSei {
             nesting: self.nesting,
             drap: self.drap,
@@ -706,6 +721,10 @@ impl<'a> AuSei<'a> {
                     field(whole, info);
                 }
             }
+            // The normal ATC payload is exactly u(8). With extensions
+            // we need these bytes for CLVS agreement even when alone.
+            let alternative = messages.alternative_transfer_at(header, offset);
+            let extended = alternative.is_some() && header.size > 1;
             if let Some(first) = self.pending.take() {
                 let first_rbsp = rbsp(first.nal);
                 self.content.add(
@@ -718,7 +737,7 @@ impl<'a> AuSei<'a> {
                 if std::ptr::eq(first.nal, nal) {
                     bytes = Some(first_rbsp);
                 }
-            } else if self.content.targets.is_empty() {
+            } else if self.content.targets.is_empty() && !extended {
                 self.pending = Some(Pending {
                     nal,
                     header,
@@ -742,6 +761,19 @@ impl<'a> AuSei<'a> {
                 kept: index,
                 offset,
             };
+            if let Some(info) = alternative {
+                let raw = extended
+                    .then(|| payload(bytes.as_ref().expect("extended ATC"), header, offset))
+                    .transpose()?;
+                self.nesting.transfer.observe(
+                    layers & self.targets.transfer.layers,
+                    whole,
+                    ids,
+                    info,
+                    raw,
+                )?;
+                self.targets.transfer.insert(layers, whole, source, header);
+            }
             if let Some(pictures) = &self.timing.pictures
                 && let Some(grain) = messages.film_grain_at(header, offset)
                 && grain != VvcFilmGrainSignal::Ignored

@@ -2,10 +2,10 @@
 //! extension bits. A PU can span several NAL units of either SEI kind.
 
 use super::{
-    MAX_SEI_DETAIL_HEAP_BYTES, PrefixSyntax, VvcBufferingPeriod, VvcDecodingUnitPrefix,
-    VvcDisplayOrientation, VvcExtendedDrap, VvcFrameFieldInfo, VvcPayloadSyntax,
-    VvcSampleAspectRatio, VvcScalableNesting, VvcSei, VvcSeiMessages, VvcSeiPayload, buffer_bytes,
-    dui, film_grain::VvcFilmGrainSignal, nesting,
+    MAX_SEI_DETAIL_HEAP_BYTES, PrefixSyntax, VvcAlternativeTransfer, VvcBufferingPeriod,
+    VvcDecodingUnitPrefix, VvcDisplayOrientation, VvcExtendedDrap, VvcFrameFieldInfo,
+    VvcPayloadSyntax, VvcSampleAspectRatio, VvcScalableNesting, VvcSei, VvcSeiMessages,
+    VvcSeiPayload, buffer_bytes, dui, film_grain::VvcFilmGrainSignal, nesting,
 };
 use crate::{SeiData, SeiPayload};
 use std::{ops::Range, sync::Arc};
@@ -87,6 +87,7 @@ impl<S: Copy> VvcDisplayUpdate<S> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PictureSignal {
+    Transfer(VvcAlternativeTransfer),
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
     Orientation(VvcDisplayUpdate<VvcDisplayOrientation>),
@@ -98,6 +99,7 @@ pub(super) enum PictureSignal {
 impl PictureSignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
+            SeiData::Codec(VvcSeiPayload::AlternativeTransfer(info)) => Some(Self::Transfer(*info)),
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
             SeiData::Codec(VvcSeiPayload::DisplayOrientation(info)) => {
                 Some(Self::Orientation(VvcDisplayUpdate::decoded(*info)))
@@ -185,6 +187,25 @@ impl VvcSeiMessages {
         }
         match self.picture_signal_at(offset)? {
             PictureSignal::Grain(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// A complete H.274 §8.12 prefix declaration, including nested and
+    /// detail-omitted messages. The offset comes from [`Self::layer_payloads`].
+    pub fn alternative_transfer_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<VvcAlternativeTransfer> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::AlternativeTransfer)
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Transfer(update) => Some(update),
             _ => None,
         }
     }

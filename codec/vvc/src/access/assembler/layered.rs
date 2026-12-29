@@ -91,6 +91,24 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, false)
     }
+    /// Whole-picture ATC recommendation in decoding order (H.274 §8.12.2).
+    /// May be inherited. Does not modify the signalled VUI transfer code.
+    pub fn alternative_transfer(
+        &self,
+        layer: VvcLayerId,
+    ) -> Option<codec_h26x::VvcAlternativeTransfer> {
+        self.targets.preferred.get(layer)
+    }
+    /// Whole-picture ATC declared in this entire AU. Returns the
+    /// NAL index and the logical RBSP payload byte offset, never a prior AU's.
+    pub fn alternative_transfer_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.transfer.update(layer, false)
+    }
+    /// Local ATC carrier in this entire AU and logical RBSP payload
+    /// offset. Includes partial scope, which cannot replace a whole-picture source.
+    pub fn alternative_transfer_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.transfer.source(layer, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -274,6 +292,21 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// including cancellation and partial coverage.
     pub fn alpha_channel_update(&self) -> Option<(usize, u32)> {
         self.targets.alpha.source(self.layer_id(), false)
+    }
+    /// Whole-picture ATC recommendation in decoding order (H.274 §8.12.2).
+    /// May be inherited. Does not modify the signalled VUI transfer code.
+    pub fn alternative_transfer(&self) -> Option<codec_h26x::VvcAlternativeTransfer> {
+        self.targets.preferred.get(self.layer_id())
+    }
+    /// Whole-picture ATC declared in this entire AU. Returns the
+    /// NAL index and the logical RBSP payload byte offset, never a prior AU's.
+    pub fn alternative_transfer_update(&self) -> Option<(usize, u32)> {
+        self.targets.transfer.update(self.layer_id(), false)
+    }
+    /// Local ATC carrier in this entire AU and logical RBSP payload
+    /// offset. Includes partial scope, which cannot replace a whole-picture source.
+    pub fn alternative_transfer_source(&self) -> Option<(usize, u32)> {
+        self.targets.transfer.source(self.layer_id(), false)
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.

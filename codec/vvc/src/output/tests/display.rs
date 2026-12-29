@@ -432,3 +432,22 @@ fn a_fresh_clvs_with_a_new_sps_releases_or_discards_old_declarations() {
         }
     }
 }
+
+#[test]
+fn only_an_immediate_gdr_requires_atc_on_the_initial_picture() {
+    // H.266 D.12.1 applies the H.274 IRAP definition without
+    // reclassifying the GDR for random access.
+    for count in 0..=2 {
+        let mut units = nals(&refresh_fixture::intra_gdr(count));
+        units.truncate(10);
+        units.insert(8, prefix(0, vec![147, 1, 16]));
+        let mut single = VvcAccessUnitAssembler::default();
+        let mut physical = VvcAccessUnitSplitter::default();
+        for (i, unit) in units.into_iter().enumerate() {
+            single.push(unit.clone(), i).unwrap();
+            physical.push(unit, i).unwrap();
+        }
+        assert_eq!(single.finish().is_ok(), count != 0);
+        assert_eq!(physical.finish().is_ok(), count != 0);
+    }
+}

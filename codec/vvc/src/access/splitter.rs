@@ -154,6 +154,24 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, true)
     }
+    /// Whole-picture ATC recommendation in decoding order (H.274 §8.12.2).
+    /// May be inherited. Does not modify the signalled VUI transfer code.
+    pub fn alternative_transfer(
+        &self,
+        layer: VvcLayerId,
+    ) -> Option<codec_h26x::VvcAlternativeTransfer> {
+        self.targets.preferred.get(layer)
+    }
+    /// Whole-picture ATC declared in this physical AU before extraction. Returns the
+    /// NAL index and the logical RBSP payload byte offset, never a prior AU's.
+    pub fn alternative_transfer_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.transfer.update(layer, true)
+    }
+    /// Local ATC carrier in this physical AU before extraction and logical RBSP payload
+    /// offset. Includes partial scope, which cannot replace a whole-picture source.
+    pub fn alternative_transfer_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.transfer.source(layer, true)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -345,7 +363,7 @@ impl SourceSequence {
                 if starts_cvs { layers } else { self.layers },
                 pictures
                     .iter()
-                    .map(|pu| (pu.layer, pu.timing.sli.count, pu.clvss)),
+                    .map(|pu| (pu.layer, pu.timing.sli.count, pu.clvss, pu.immediate)),
                 video.same_timing,
                 &video.timing_ols,
             )

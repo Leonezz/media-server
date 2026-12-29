@@ -9,6 +9,7 @@ mod drap;
 mod frame_field;
 mod picture_timing;
 mod subpicture;
+mod transfer;
 
 const GROUPED: &[u8] = include_bytes!("../../../tests/vtm-grouped.vvc");
 const SEPARATE: &[u8] = include_bytes!("../../../tests/vtm-ols.vvc");

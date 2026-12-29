@@ -588,6 +588,45 @@ fn prefix_colour_fields_are_typed_cited_and_never_dispatched_in_suffix_nals() {
 }
 
 #[test]
+fn atc_binding_preserves_prefix_meaning_and_rbsp_offsets_after_omission() {
+    // An EPB precedes the scalable nesting wrapper. All offsets below
+    // address the logical RBSP even though the field's span skips the EPB.
+    for skip in [0, 4096] {
+        let mut rbsp = [42, 1, 0x59].repeat(skip);
+        rbsp.extend([42, 3, 0, 0, 1, 133, 4, 0x30, 147, 1, 253, 0x80]);
+        let encoded = rbsp_vec_to_ebsp_bytes(rbsp);
+        let report = inspect(Prefix, &encoded);
+        let messages = report.parsed.unwrap();
+        let (h, offset, ..) = messages
+            .layer_payloads(0)
+            .find(|(h, ..)| h.kind == 147)
+            .unwrap();
+        assert_eq!(offset, (3 * skip + 10) as u32);
+        assert_eq!(
+            messages
+                .alternative_transfer_at(h, offset)
+                .unwrap()
+                .preferred_transfer_characteristics
+                .as_u8(),
+            253
+        );
+        if skip == 0 {
+            let field = node(&report.tree, "preferred_transfer_characteristics");
+            assert_eq!(field.span.byte_range(), 11..12);
+            assert_eq!(
+                report.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+        }
+    }
+    for (placement, raw) in [(Suffix, &[147, 1, 16, 0x80][..]), (Prefix, &[147, 0, 0x80])] {
+        let messages = inspect(placement, raw).parsed.unwrap();
+        let (h, offset, ..) = messages.layer_payloads(0).next().unwrap();
+        assert!(messages.alternative_transfer_at(h, offset).is_none());
+    }
+}
+
+#[test]
 fn content_colour_volume_retains_signed_coordinates_and_optional_luminances() {
     let mut rbsp = vec![149, 37, 0x7e];
     for coordinate in [-5_000_000i32, 5_000_000, -1, 1, 0, 0] {
@@ -1480,6 +1519,18 @@ fn layer_content_uses_original_masks_and_ranges_past_the_detail_budget() {
         assert!(
             messages
                 .layer_payloads(2)
+                .map(|(header, offset, ..)| {
+                    messages
+                        .alternative_transfer_at(header, offset)
+                        .unwrap()
+                        .preferred_transfer_characteristics
+                        .as_u8()
+                })
+                .eq([18, 16, 9, 14])
+        );
+        assert!(
+            messages
+                .layer_payloads(2)
                 .map(|(h, offset, layers, ids)| (h.kind, offset - start, layers & 0x3f, ids))
                 .eq([
                     (147, 6, 4, &[3, 1][..]),
@@ -1494,6 +1545,7 @@ fn layer_content_uses_original_masks_and_ranges_past_the_detail_budget() {
                 messages.retained_heap_bytes(),
                 buffer_bytes(&messages.messages)
                     + buffer_bytes(&messages.omitted_pu_payloads)
+                    + buffer_bytes(&messages.omitted_picture_signals)
                     + targets.heap_bytes()
             );
         }

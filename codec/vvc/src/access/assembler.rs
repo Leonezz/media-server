@@ -482,6 +482,25 @@ impl<T> VvcAccessUnit<T> {
             .alpha
             .source(self.picture.header.nuh_layer_id, false)
     }
+    /// Whole-picture ATC recommendation in decoding order (H.274 §8.12.2).
+    /// May be inherited. Does not modify the signalled VUI transfer code.
+    pub fn alternative_transfer(&self) -> Option<codec_h26x::VvcAlternativeTransfer> {
+        self.targets.preferred.get(self.picture.header.nuh_layer_id)
+    }
+    /// Whole-picture ATC declared in this entire AU. Returns the
+    /// NAL index and the logical RBSP payload byte offset, never a prior AU's.
+    pub fn alternative_transfer_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .transfer
+            .update(self.picture.header.nuh_layer_id, false)
+    }
+    /// Local ATC carrier in this entire AU and logical RBSP payload
+    /// offset. Includes partial scope, which cannot replace a whole-picture source.
+    pub fn alternative_transfer_source(&self) -> Option<(usize, u32)> {
+        self.targets
+            .transfer
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self) -> Option<(usize, u32)> {
@@ -1011,7 +1030,16 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .begin(
                     start,
                     layer,
-                    [(picture.header.nuh_layer_id, count, start)],
+                    [(
+                        picture.header.nuh_layer_id,
+                        count,
+                        start,
+                        super::layers::immediate_refresh(
+                            kind,
+                            picture.mixed(),
+                            picture.picture_header().ph_recovery_poc_cnt,
+                        ),
+                    )],
                     self.same_timing,
                     picture.config.operating_points().timing_ols(),
                 )
