@@ -482,10 +482,18 @@ fn native_sbcol_replay_preserves_both_lists_and_each_subblock() {
 }
 
 #[test]
-fn a_translated_base_replays_sbcol_then_affine_merge_from_the_middle_record() {
+fn a_resampled_base_replays_sbcol_then_affine_merge_from_the_middle_record() {
     let mut shifted = AFFINE_PROJECTED.to_vec();
     shifted.splice(152..=152, [0x0a, 0x9e]);
-    let s = open("translated.vvc", ended(&without_hashes(&shifted)));
+    let mut scaled = AFFINE_PROJECTED.to_vec();
+    scaled[152..160].copy_from_slice(&[0x0a, 0xba, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
+    for data in [shifted, scaled] {
+        replay_resampled_colpic(&data);
+    }
+}
+
+fn replay_resampled_colpic(data: &[u8]) {
+    let s = open("resampled.vvc", ended(&without_hashes(data)));
     let frames = assemblies(&s).unwrap().frames();
     let mut cursor = playback().video();
     let last = ready(&mut cursor, &s, 8);
@@ -512,7 +520,7 @@ fn a_translated_base_replays_sbcol_then_affine_merge_from_the_middle_record() {
 }
 
 #[test]
-fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain() {
+fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
     let first = ready(&mut cursor, &baseline, 1);
@@ -520,11 +528,15 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
     // Remove only CABAC bytes from the top VCL at POC 0. All three
     // pictures and both direct reference slots are still indexed.
     let damaged = [&CHAIN_MULTI[..592], &CHAIN_MULTI[607..]].concat();
-    // A 62×64 window on the hidden base still requires projection.
-    let mut scaled = AFFINE_PROJECTED.to_vec();
-    scaled[152..160].copy_from_slice(&[0x0a, 0xba, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
-    let projected = without_hashes(&scaled);
-    for bad in [projected.as_slice(), damaged.as_slice()] {
+    // A 62×64 window on the base requires resampling the middle
+    // layer's affine merge. The upper PU names it as ColPic.
+    let mut scaled = AFFINE_PAIRS.to_vec();
+    scaled.splice(
+        152..160,
+        [0x0a, 0xba, 0xe0, 0x31, 0xec, 0x85, 0x96, 0x58, 0x80],
+    );
+    let unsupported = without_hashes(&scaled);
+    for (bad, failed) in [(unsupported.as_slice(), 1), (damaged.as_slice(), 2)] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
         let frames = assemblies(&session).unwrap().frames();
         for i in [1, 2, 8] {
@@ -532,15 +544,15 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
             else {
                 panic!("leaked a partial output at PU {i}")
             };
-            assert_eq!(missing_prereq.frame_id(), frames[2].record);
+            assert_eq!(missing_prereq.frame_id(), frames[failed].record);
             assert_eq!(missing_prereq.stage(), "picture.decode");
             let cause =
                 yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq);
-            if bad == projected.as_slice() {
+            if failed == 1 {
                 assert!(matches!(
                     cause,
                     Some(codec_vvc::decode::DecodeError::Unsupported(
-                        "projected SbTMVP in affine inheritance"
+                        "RPR subblock, geometric or combined prediction"
                     ))
                 ));
             } else {
@@ -560,7 +572,7 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
         assert!(matches!(
             cursor.decode_selection(&session, trigger, VideoSelection::Display(event.id), || false),
             DecodeState::Undecodable { missing_prereq, .. }
-                if missing_prereq.frame_id() == frames[2].record
+                if missing_prereq.frame_id() == frames[failed].record
         ));
         assert_eq!(ready(&mut cursor, &session, 10), first);
         assert_eq!(ready(&mut cursor, &session, 17), last);

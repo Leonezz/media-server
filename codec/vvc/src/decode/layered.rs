@@ -215,10 +215,11 @@ pub(super) fn active_ilrp_poc<T>(refs: &crate::output::VvcSliceReferences<T>) ->
     })
 }
 
-// §§7.4.3.5 and 8.5.2.12. Translating the reference samples leaves
-// ColPic's motion in its own grid. The geometry check for translation
-// requires identical coded extents and exact window sizes.
-pub(super) fn translated_ilrp_field<S, T>(
+// §§8.5.2.12 and 8.5.6.3.1. The resampler maps sample positions
+// into the base picture. ColPic exports its own 4×4 grid. With no
+// temporal candidate or local reference the sampler cannot project
+// motion. It checks every scaled inter CU before rewriting samples.
+pub(super) fn resampled_ilrp_field<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &[crate::output::VvcSliceReferences<T>],
 ) -> bool {
@@ -231,9 +232,7 @@ pub(super) fn translated_ilrp_field<S, T>(
         && active().all(|r| {
             matches!(r.target, VvcReferenceTarget::InterLayer { .. })
                 && matches!(r.source, VvcReferenceSource::Picture { .. })
-                && r.scale.is_some_and(|s| {
-                    s.constraints_active && s.translation.is_some_and(|xy| xy != [0, 0])
-                })
+                && r.scale.is_some_and(|s| s.constraints_active)
         })
 }
 
@@ -356,7 +355,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                                     && r.scale.is_some_and(|s| !s.constraints_active)
                             });
                         if unshifted
-                            || (!multiple && translated_ilrp_field(&picture.coded_picture(), lower))
+                            || (!multiple
+                                && plans[source.index].1.len() == 1
+                                && resampled_ilrp_field(&picture.coded_picture(), lower))
                         {
                             source.temporal = ColMotion::Native;
                             continue;

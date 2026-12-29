@@ -2346,34 +2346,98 @@ fn a_translated_base_preserves_the_colpic_grid_for_sbcol_and_affine_merge() {
             batches[2].batch.references[0].collocated,
             Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
         );
-        for budget in [0, 1 << 20] {
-            let mut decoder = LayeredDecoder::with_block_maps(budget);
-            let mut hashes = [Sha256::new(), Sha256::new()];
-            for (i, au) in aus.iter().enumerate() {
-                let pictures = decoder.decode(au).unwrap();
-                for (pic, hash) in pictures[1..].iter().zip(&mut hashes) {
-                    let pic = pic.as_ref().unwrap();
-                    assert!(pic.hash_checks().next().is_none());
-                    hash_samples(hash, pic);
-                }
-                if i == 0 && budget != 0 {
-                    check_sbcol_before_affine(pictures[2].as_ref().unwrap().block_map().unwrap());
-                }
+        check_resampled_colpic(&aus, expected);
+    }
+}
+
+fn check_resampled_colpic(aus: &[VvcLayeredAccessUnit], expected: [&str; 2]) {
+    for budget in [0, 1 << 20] {
+        let mut decoder = LayeredDecoder::with_block_maps(budget);
+        let mut hashes = [Sha256::new(), Sha256::new()];
+        for (i, au) in aus.iter().enumerate() {
+            let pictures = decoder.decode(au).unwrap();
+            for (pic, hash) in pictures[1..].iter().zip(&mut hashes) {
+                let pic = pic.as_ref().unwrap();
+                assert!(pic.hash_checks().next().is_none());
+                hash_samples(hash, pic);
             }
-            assert_eq!(hashes.map(|h| format!("{:x}", h.finalize())), expected);
+            if i == 0 && budget != 0 {
+                check_sbcol_before_affine(pictures[2].as_ref().unwrap().block_map().unwrap());
+            }
         }
+        assert_eq!(hashes.map(|h| format!("{:x}", h.finalize())), expected);
     }
 }
 
 #[test]
-fn projected_affine_candidates_discard_the_au_when_the_colpic_uses_a_scaled_base() {
+fn a_scaled_base_preserves_the_colpic_grid_and_the_filtered_sbcol_edge() {
+    // Recode only the base PPS. VTM 24.0, POC 0, D_REC_CB_LUMA_LF.
+    // Across y=48 the SbCol/affine boundary changes from 348/355 at
+    // x=32 or 347/353 at x=33. The postfilters preserve these samples.
+    for ([a, b], size, x, pair, expected) in [
+        (
+            [0x0a, 0xba],
+            [62, 64],
+            32,
+            [351, 354],
+            [
+                "f9e7a9e0e15580a26eb68d852320978be5e6ad2807352a7e3dd8341beb7c1f7e",
+                "158e83daf5d68f7e1db0998d275a96564d68a6dacc16adb542a34622f6989867",
+            ],
+        ),
+        (
+            [0x0b, 0xba],
+            [64, 66],
+            33,
+            [349, 352],
+            [
+                "f8b513f5be77903044b5cf589656f59751277be97308f69e57f7220d718f77b6",
+                "c4b11db441353eb3ac9e7c5ee3bb163835e5a72bea44c5b6be8eba3be1a16797",
+            ],
+        ),
+    ] {
+        let mut scaled = AFFINE_PROJECTED.to_vec();
+        scaled[152..160].copy_from_slice(&[a, b, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
+        let aus = without_suffix_sei(&scaled);
+        let batches = VvcLayeredOutputOrder::default()
+            .observe_au(&aus[0], &[0, 1, 2])
+            .unwrap();
+        for list in &batches[1].batch.references[0].lists {
+            let scale = list[0].scale.unwrap();
+            assert_eq!([scale.x, scale.y], size.map(|n| n << 8));
+            assert_eq!(scale.translation, None);
+        }
+        let refs = &batches[2].batch.references[0];
+        assert_eq!(
+            refs.collocated,
+            Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
+        );
+        assert!(
+            refs.lists
+                .iter()
+                .all(|list| !list[0].scale.unwrap().constraints_active)
+        );
+        check_resampled_colpic(&aus, expected);
+        let pictures = LayeredDecoder::default()
+            .decode_without_block_maps(&aus[0])
+            .unwrap();
+        let top = pictures[2].as_ref().unwrap();
+        assert_eq!([47, 48].map(|y| top.rows(0).nth(y).unwrap()[x]), pair);
+    }
+}
+
+#[test]
+fn a_scaled_affine_colpic_fails_in_the_middle_layer_and_discards_the_au() {
     let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    // Keep the upper and middle windows aligned. Change just the base
-    // PPS left offset to +1, making its window 62×64.
-    let mut scaled = AFFINE_PROJECTED.to_vec();
-    scaled[152..160].copy_from_slice(&[0x0a, 0xba, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
-    let reason = "projected SbTMVP in affine inheritance";
+    // The same 62×64 base window, but now layer 2 uses affine merge.
+    // VTM POC 0, (16,0) 8×32, merge index 1.
+    let mut scaled = AFFINE_PAIRS.to_vec();
+    scaled.splice(
+        152..160,
+        [0x0a, 0xba, 0xe0, 0x31, 0xec, 0x85, 0x96, 0x58, 0x80],
+    );
+    let reason = "RPR subblock, geometric or combined prediction";
     let bad = without_suffix_sei(&scaled);
     let mut order = VvcLayeredOutputOrder::default();
     let batches = order.observe_au(&bad[0], &[0, 1, 2]).unwrap();
@@ -2381,14 +2445,11 @@ fn projected_affine_candidates_discard_the_au_when_the_colpic_uses_a_scaled_base
     assert_eq!([scale.x, scale.y], [62 << 8, 1 << 14]);
     assert_eq!(scale.translation, None);
     let refs = &batches[2].batch.references[0];
-    // VTM POC 0. The 8×16 affine merge at (32,48) uses
-    // index 1. B1 (39,47) belongs to the projected SbCol
-    // at (32,32). Its synthetic CPMVs cannot occupy a slot.
     LayeredDecodeSupport::default()
         .advance(&bad[0], &batches)
         .unwrap();
     assert!(matches!(
-        failure(decoder.decode_without_block_maps(&bad[0]), Some(2)),
+        failure(decoder.decode_without_block_maps(&bad[0]), Some(1)),
         DecodeError::Unsupported(why) if why == reason
     ));
     assert_eq!(
@@ -2400,13 +2461,13 @@ fn projected_affine_candidates_discard_the_au_when_the_colpic_uses_a_scaled_base
         LayeredDecoder::with_block_maps(0),
     ] {
         assert!(matches!(
-            failure(cold.decode(&bad[0]), Some(2)),
+            failure(cold.decode(&bad[0]), Some(1)),
             DecodeError::Unsupported(why) if why == reason
         ));
     }
     verified(decoder.decode(&good[0]).unwrap());
     assert!(matches!(
-        failure(decoder.decode(&bad[0]), Some(2)),
+        failure(decoder.decode(&bad[0]), Some(1)),
         DecodeError::Unsupported(why) if why == reason
     ));
     for next in [&bad[1], &good[1]] {

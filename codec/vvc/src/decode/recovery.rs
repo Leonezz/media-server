@@ -745,11 +745,11 @@ impl Recovery {
         let picture = Picture::checked(decoded, au, batch.poc)?;
         if retain {
             let field = temporal.unwrap_or_else(|| {
-                // §8.3.3. The translated sampler has finished the current
+                // §8.3.3. The resampler has finished the current
                 // picture. Mark its ILRP only for subsequent TMVP queries.
-                if !inter_layer.is_empty()
+                if inter_layer.len() == 1
                     && !sampling.unshifted()
-                    && super::layered::translated_ilrp_field(au, &batch.references)
+                    && super::layered::resampled_ilrp_field(au, &batch.references)
                 {
                     walker.mark_long_term_reference(batch.poc);
                 }
