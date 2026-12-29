@@ -7,6 +7,10 @@ mod user_data;
 pub use user_data::UserData;
 pub mod vui;
 mod vvc;
+pub use vvc::acquisition::{
+    VvcCameraExponent, VvcExtrinsicParameters, VvcExtrinsicRow, VvcExtrinsicView,
+    VvcIntrinsicParameters, VvcIntrinsicView, VvcMultiviewAcquisitionInfo, VvcRotationElement,
+};
 pub use vvc::prefix::{
     VvcAlphaChannel, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
     VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation, VvcDisplayTransform,
@@ -16,6 +20,7 @@ pub use vvc::prefix::{
     VvcPictureStructure, VvcSampleAspectRatio, VvcShutterDuration, VvcShutterInterval,
     VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
+pub use vvc::{VvcAuxiliaryId, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo, VvcSdiLayer};
 pub use vvc::{
     VvcBufferingPeriod, VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitDelays,
     VvcDecodingUnitInfo, VvcDecodingUnitLayout, VvcDecodingUnitPrefix, VvcDependentRap, VvcDuHrd,

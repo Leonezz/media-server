@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::VvcSeiMessages;
+use super::{VvcAlphaUse, VvcAuxiliaryId, VvcSeiMessages, repetition};
 use super::{VvcPayloadSyntax, VvcSei, VvcSeiPayload};
 use crate::{SeiData, SeiPayload, SeiReader, content_light, mastering_display};
 use wire_codec::{
@@ -382,13 +382,41 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     }
 }
 
-/// H.266 D.8.2 and D.9.2. A prefix identifies its subject, not a
-/// second message of that type. The caller compares full RBSP payloads,
-/// including extension data, at the corresponding logical offsets.
+/// H.266 D.8.2–D.9.2 and H.274 §§8.19–8.21 and 8.23. A prefix
+/// identifies its subject without instantiating it. Persistent declarations
+/// compare full RBSP payloads, including extensions, at the logical offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcSeiDeclaration {
     Manifest(VvcSeiManifest),
     PrefixIndication(u16),
+    ScalabilityDimensionInfo {
+        max_layers: u8,
+        num_views: u8,
+        alpha: bool,
+    },
+    MultiviewAcquisitionInfo {
+        num_views: u8,
+    },
+    MultiviewViewPosition {
+        num_views: u8,
+    },
+    /// Both activation and cancellation require an alpha layer. The NAL
+    /// layer is implicit in the scalable nesting syntax.
+    AlphaChannel {
+        additional_layers: u64,
+    },
+}
+
+impl VvcSeiDeclaration {
+    /// Target layers of a non-reserved ACI message, including its NAL layer.
+    pub fn alpha_channel_layers(&self, nal_layer_id: u8) -> Option<u64> {
+        match *self {
+            Self::AlphaChannel { additional_layers } => {
+                Some(repetition::layer_mask(nal_layer_id, additional_layers))
+            }
+            _ => None,
+        }
+    }
 }
 
 type Record = (SeiPayload, u32, VvcSeiDeclaration);
@@ -398,6 +426,34 @@ fn direct(h: SeiPayload, offset: u32, data: &SeiData<VvcSeiPayload>) -> Option<R
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => VvcSeiDeclaration::Manifest(m.clone()),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => {
             VvcSeiDeclaration::PrefixIndication(p.prefix_sei_payload_type)
+        }
+        SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => {
+            VvcSeiDeclaration::ScalabilityDimensionInfo {
+                max_layers: sdi.sdi_max_layers_minus1 + 1,
+                num_views: sdi.num_views() as u8,
+                alpha: sdi
+                    .layers
+                    .iter()
+                    .any(|l| l.auxiliary_id() == VvcAuxiliaryId::Alpha),
+            }
+        }
+        SeiData::Codec(VvcSeiPayload::MultiviewAcquisitionInfo(mai)) => {
+            VvcSeiDeclaration::MultiviewAcquisitionInfo {
+                num_views: mai.num_views_minus1 + 1,
+            }
+        }
+        SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => {
+            VvcSeiDeclaration::MultiviewViewPosition {
+                num_views: mvp.view_position.len() as u8,
+            }
+        }
+        SeiData::Codec(VvcSeiPayload::AlphaChannel(aci))
+            if !aci
+                .is_some_and(|a| matches!(a.alpha_channel_use_idc, VvcAlphaUse::Reserved(_))) =>
+        {
+            VvcSeiDeclaration::AlphaChannel {
+                additional_layers: 0,
+            }
         }
         _ => return None,
     };
@@ -410,17 +466,25 @@ fn declarations(
     data: &SeiData<VvcSeiPayload>,
 ) -> impl Iterator<Item = Record> + '_ {
     let nested = match data {
-        SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => Some(&sn.nested),
+        SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => Some(sn),
         _ => None,
     };
     direct(h, offset, data)
         .into_iter()
-        .chain(nested.into_iter().flat_map(|inner| {
+        .chain(nested.into_iter().flat_map(|sn| {
+            let inner = &sn.nested;
+            let more = repetition::additional(sn);
             inner
                 .messages
                 .iter()
                 .filter_map(|m| direct(m.header, m.rbsp_offset, &m.data))
                 .chain(inner.omitted_declarations.iter().cloned())
+                .map(move |(h, offset, mut item)| {
+                    if let VvcSeiDeclaration::AlphaChannel { additional_layers } = &mut item {
+                        *additional_layers = more;
+                    }
+                    (h, offset, item)
+                })
         }))
 }
 
@@ -451,7 +515,7 @@ impl VvcSeiMessages {
                 .iter()
                 .map(|(_, _, item)| match item {
                     VvcSeiDeclaration::Manifest(m) => m.detail_bytes(),
-                    VvcSeiDeclaration::PrefixIndication(_) => 0,
+                    _ => 0,
                 })
                 .sum::<usize>()
     }

@@ -439,6 +439,7 @@ impl VvcIndependentSubBitstream {
         let mut size = 0;
         let mut previous: Option<VvcNaluHeader> = None;
         let mut all_idr = true;
+        let mut actual_layers = 0;
         let mut pending_ph = None;
         let mut pending_prefix = None;
         let mut refresh = None;
@@ -513,6 +514,7 @@ impl VvcIndependentSubBitstream {
             all_idr &= h.nal_unit_type.is_idr();
             contents.observe_vcl(h, false);
             let layer = h.nuh_layer_id;
+            actual_layers |= bit(layer);
             if self.observed[usize::from(layer.get())] & (1 << h.temporal_id()) == 0 {
                 return Err(VvcCodecError::picture(
                     "VCL header not covered by input index",
@@ -576,7 +578,7 @@ impl VvcIndependentSubBitstream {
         contents.drap.check_whole().map_err(|(_, error)| error)?;
         // This stand-alone entry has one source AU. Check its declarations
         // before dropping any NAL. The splitter owns the cross-AU history.
-        CvsDeclarations::from_au(units, all_idr).map_err(|(_, e)| e)?;
+        CvsDeclarations::from_au(units, all_idr, actual_layers, None).map_err(|(_, e)| e)?;
         Ok(refresh)
     }
 }

@@ -1,4 +1,5 @@
-//! H.266 D.8.2–D.10.2. A declaration belongs to the whole source CVS,
+//! H.266 D.8.2–D.10.2 and H.274 §§8.19–8.21, 8.23.
+//! A declaration belongs to the whole source CVS,
 //! including SEI messages in NAL units that layer extraction can discard.
 
 use super::{payload, rbsp};
@@ -73,9 +74,71 @@ impl Crei {
     }
 }
 
+// SDI can travel in a different layer than the views it describes. Only
+// the physical first AU can prove its absence. A cold or projected reader
+// can still compare the declarations it does receive, in either AU order.
+#[derive(Clone, Default)]
+struct Views {
+    first_observed: bool,
+    visible_layers: u8,
+    dimensions: Option<Bytes>,
+    acquisition: Option<Bytes>,
+    positions: Option<Bytes>,
+    num_views: Option<u8>,
+    alpha: Option<bool>,
+}
+
+impl Views {
+    fn bind_count(&mut self, count: u8) -> VvcCodecResult<()> {
+        if *self.num_views.get_or_insert(count) != count {
+            return Err(VvcCodecError::picture("multiview count differs from SDI"));
+        }
+        Ok(())
+    }
+
+    fn require_sdi(&self) -> VvcCodecResult<()> {
+        if self.first_observed && self.dimensions.is_none() {
+            return Err(VvcCodecError::picture(
+                "missing scalability dimension information",
+            ));
+        }
+        Ok(())
+    }
+
+    fn declare(
+        previous: &mut Option<Bytes>,
+        retained: &mut usize,
+        data: &[u8],
+        first_absent: bool,
+    ) -> VvcCodecResult<()> {
+        if let Some(previous) = previous {
+            if previous != data {
+                return Err(VvcCodecError::picture(
+                    "different multiview declarations in one CVS",
+                ));
+            }
+        } else if first_absent {
+            return Err(VvcCodecError::picture(
+                "multiview declaration missing in first AU",
+            ));
+        } else {
+            *previous = Some(CvsDeclarations::retain(retained, data)?);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    First,
+    Prefixes,
+    Following,
+}
+
 #[derive(Clone, Default)]
 pub(in crate::access) struct CvsDeclarations {
     crei: Crei,
+    views: Views,
     manifest: Option<Arc<Manifest>>,
     // Some(empty) remembers that the first AU included a prefix whose
     // description is reserved. Its contents never take part in comparisons.
@@ -92,12 +155,14 @@ impl CvsDeclarations {
         &mut self,
         units: &[(VvcNalUnit, T)],
         start: bool,
+        layers: u64,
+        selected_vps: Option<&VvcNalUnit>,
     ) -> Result<(), (usize, VvcCodecError)> {
         if start {
-            *self = Self::from_au(units, true)?;
+            *self = Self::from_au(units, true, layers, selected_vps)?;
             Ok(())
         } else {
-            self.visit(units, false, false)
+            self.visit(units, Pass::Following, layers)
         }
     }
 
@@ -107,8 +172,14 @@ impl CvsDeclarations {
     pub(in crate::access) fn from_au<T>(
         units: &[(VvcNalUnit, T)],
         first: bool,
+        layers: u64,
+        selected_vps: Option<&VvcNalUnit>,
     ) -> Result<Self, (usize, VvcCodecError)> {
         let mut current = Self::default();
+        // §7.4.2.4.2 requires the CVSS AU to carry every layer of the
+        // CVS. Even a projected or isolated AU proves this lower bound.
+        let visible = layers.count_ones() as u8;
+        current.views.visible_layers = visible;
         // The independent reader can also be given a cold non-refresh AU.
         // Its unobserved CVSS cannot prove the absence of a declaration.
         if first
@@ -118,10 +189,14 @@ impl CvsDeclarations {
             })
         {
             current.crei = Crei::Absent;
+            current.views.first_observed = !matches!(
+                selected_vps.map(VvcNalUnit::syntax),
+                Some(VvcSyntax::Vps(v)) if visible <= v.vps_max_layers_minus1
+            );
         }
-        current.visit(units, true, true)?;
+        current.visit(units, Pass::First, layers)?;
         if first || current.manifest.is_some() {
-            current.visit(units, true, false)?;
+            current.visit(units, Pass::Prefixes, layers)?;
         }
         Ok(current)
     }
@@ -129,10 +204,13 @@ impl CvsDeclarations {
     fn visit<T>(
         &mut self,
         units: &[(VvcNalUnit, T)],
-        start: bool,
-        manifests_only: bool,
+        pass: Pass,
+        layers: u64,
     ) -> Result<(), (usize, VvcCodecError)> {
+        let start = pass != Pass::Following;
         let mut targets = 0;
+        let mut dependent_views = false;
+        let mut alpha = false;
         for (index, (nal, _)) in units.iter().enumerate() {
             let VvcSyntax::Sei(messages) = nal.syntax() else {
                 continue;
@@ -140,16 +218,48 @@ impl CvsDeclarations {
             if nal.must_discard() {
                 continue;
             }
-            if !start || manifests_only {
+            if pass != Pass::Prefixes {
                 targets |= messages.constrained_rasl_layers(nal.header().nuh_layer_id.get());
             }
             let mut bytes = None;
             for (header, offset, item) in messages.declarations() {
-                if start && manifests_only != matches!(item, VvcSeiDeclaration::Manifest(_)) {
+                // Resolve D.9 prefixes in a separate pass. Visit all other
+                // declarations once, in the original NAL and message order.
+                if start
+                    && (pass == Pass::Prefixes)
+                        != matches!(item, VvcSeiDeclaration::PrefixIndication(_))
+                {
                     continue;
                 }
-                let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)
-                    .map_err(|e| (index, e))?;
+                if let VvcSeiDeclaration::ScalabilityDimensionInfo {
+                    alpha: has_alpha, ..
+                } = item
+                    && (dependent_views || has_alpha && alpha)
+                {
+                    return Err((
+                        index,
+                        VvcCodecError::picture("SDI follows a dependent SEI in the same AU"),
+                    ));
+                }
+                dependent_views |= matches!(
+                    item,
+                    VvcSeiDeclaration::MultiviewViewPosition { .. }
+                        | VvcSeiDeclaration::MultiviewAcquisitionInfo { .. }
+                );
+                let data = if let Some(mask) =
+                    item.alpha_channel_layers(nal.header().nuh_layer_id.get())
+                {
+                    // §8.23.2 distinguishes presence in the AU (ordering)
+                    // from association with an actual picture (dependency).
+                    alpha = true;
+                    if layers & mask == 0 {
+                        continue;
+                    }
+                    Bytes::new()
+                } else {
+                    payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)
+                        .map_err(|e| (index, e))?
+                };
                 self.observe(item, &data, start).map_err(|e| (index, e))?;
             }
         }
@@ -158,6 +268,51 @@ impl CvsDeclarations {
 
     fn observe(&mut self, item: VvcSeiDeclaration, data: &[u8], start: bool) -> VvcCodecResult<()> {
         match item {
+            VvcSeiDeclaration::ScalabilityDimensionInfo {
+                max_layers,
+                num_views,
+                alpha,
+            } => {
+                let v = &mut self.views;
+                if max_layers < v.visible_layers {
+                    return Err(VvcCodecError::picture(
+                        "more VCL layers than declared in SDI",
+                    ));
+                }
+                Views::declare(
+                    &mut v.dimensions,
+                    &mut self.retained,
+                    data,
+                    !start && v.first_observed,
+                )?;
+                v.bind_count(num_views)?;
+                if *v.alpha.get_or_insert(alpha) != alpha {
+                    return Err(VvcCodecError::picture("SDI lacks a required alpha layer"));
+                }
+            }
+            VvcSeiDeclaration::MultiviewViewPosition { num_views }
+            | VvcSeiDeclaration::MultiviewAcquisitionInfo { num_views } => {
+                let v = &mut self.views;
+                v.require_sdi()?;
+                let previous = if matches!(item, VvcSeiDeclaration::MultiviewViewPosition { .. }) {
+                    &mut v.positions
+                } else {
+                    &mut v.acquisition
+                };
+                Views::declare(
+                    previous,
+                    &mut self.retained,
+                    data,
+                    !start && v.first_observed,
+                )?;
+                v.bind_count(num_views)?;
+            }
+            VvcSeiDeclaration::AlphaChannel { .. } => {
+                self.views.require_sdi()?;
+                if !*self.views.alpha.get_or_insert(true) {
+                    return Err(VvcCodecError::picture("ACI requires an alpha layer in SDI"));
+                }
+            }
             VvcSeiDeclaration::Manifest(m) => {
                 if let Some(previous) = &self.manifest {
                     if previous.data != data {
@@ -245,7 +400,7 @@ mod tests {
             branch.prefixes.as_ref().unwrap(),
             history.prefixes.as_ref().unwrap()
         ));
-        branch.check::<()>(&[], true).unwrap();
+        branch.check::<()>(&[], true, 0, None).unwrap();
         assert_eq!(branch.retained, 0);
         assert!(branch.prefixes.is_none());
         assert_eq!(

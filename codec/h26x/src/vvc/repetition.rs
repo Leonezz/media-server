@@ -311,7 +311,7 @@ fn layer_content(kind: u32) -> bool {
 }
 
 // Additional target layers only. D.6.2 also includes the NAL layer itself.
-fn additional(sn: &VvcScalableNesting) -> u64 {
+pub(super) fn additional(sn: &VvcScalableNesting) -> u64 {
     if sn.all_layers() {
         u64::MAX
     } else {
@@ -471,7 +471,7 @@ fn scoped(sn: &VvcScalableNesting) -> bool {
     sn.ols_indices().is_some() || sn.subpicture_id_bits().is_some() || additional(sn) != 0
 }
 
-fn layer_mask(nal_layer_id: u8, additional: u64) -> u64 {
+pub(super) fn layer_mask(nal_layer_id: u8, additional: u64) -> u64 {
     if additional == u64::MAX {
         additional
             .checked_shl(nal_layer_id.into())

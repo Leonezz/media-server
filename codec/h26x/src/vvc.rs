@@ -12,6 +12,8 @@ pub enum VvcTimingLayout {
 const MAX_SUBLAYERS: usize = 7; // §7.4.3.3 vps_max_sublayers_minus1
 const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
+pub(super) mod acquisition;
+use acquisition::VvcMultiviewAcquisitionInfo;
 mod subpicture;
 pub use subpicture::{
     VvcLevelIdc, VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary,
@@ -28,6 +30,10 @@ mod manifest;
 pub use manifest::{
     VvcManifestDescription, VvcManifestEntry, VvcSeiDeclaration, VvcSeiManifest, VvcSeiPrefix,
     VvcSeiPrefixIndication,
+};
+mod multiview;
+pub use multiview::{
+    VvcAuxiliaryId, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo, VvcSdiLayer,
 };
 mod nesting;
 mod picture_timing;
@@ -339,10 +345,13 @@ pub enum VvcSeiPayload {
     /// None cancels the previous alpha channel information.
     AlphaChannel(Option<VvcAlphaChannel>),
     FrameFieldInfo(VvcFrameFieldInfo),
+    MultiviewAcquisitionInfo(VvcMultiviewAcquisitionInfo),
+    MultiviewViewPosition(VvcMultiviewViewPosition),
     /// None cancels the prior sample aspect ratio.
     SampleAspectRatio(Option<VvcSampleAspectRatio>),
     ShutterInterval(VvcShutterInterval),
     ExtendedDrap(VvcExtendedDrap),
+    ScalabilityDimensionInfo(VvcScalabilityDimensionInfo),
     PhaseIndication(VvcPhaseIndication),
     DecodingUnitInfo(VvcDecodingUnitInfo),
     DecodedPictureHash(VvcDecodedPictureHash),
@@ -370,6 +379,9 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
             size_of::<VvcDecodingUnitDelays>()
         }
         SeiData::Codec(VvcSeiPayload::SubpictureLevelInfo(sli)) => sli.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => sdi.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::MultiviewAcquisitionInfo(mai)) => mai.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => mvp.view_position.len(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
@@ -536,12 +548,9 @@ impl VvcSei {
             (Prefix, 155) => "regionwise_packing",
             (Prefix, 156) => "omni_viewport",
             (Prefix, 177) => "depth_representation_info",
-            (Prefix, 179) => "multiview_acquisition_info",
-            (Prefix, 180) => "multiview_view_position",
             (Prefix, manifest::PREFIX_INDICATION) => return VvcPayloadSyntax::PrefixIndication,
             (Prefix, 202) => "annotated_regions",
             (Prefix, 207) => return VvcPayloadSyntax::ConstrainedRasl,
-            (Prefix, 208) => "scalability_dimension_info",
             (Prefix, 209) => "vdi_sei_envelope",
             (_, 210) => "nn_post_filter_characteristics",
             (_, 211) => "nn_post_filter_activation",
@@ -766,9 +775,12 @@ prefix_syntax! {
     SphereRotation = 154 => VvcSphereRotation;
     AlphaChannel = 165 => VvcAlphaChannel;
     FrameFieldInfo = 168 => VvcFrameFieldInfo;
+    MultiviewAcquisitionInfo = 179 => VvcMultiviewAcquisitionInfo;
+    MultiviewViewPosition = 180 => VvcMultiviewViewPosition;
     SampleAspectRatio = 204 => VvcSampleAspectRatio;
     ShutterInterval = 205 => VvcShutterInterval;
     ExtendedDrap = 206 => VvcExtendedDrap;
+    ScalabilityDimensionInfo = 208 => VvcScalabilityDimensionInfo;
     PhaseIndication = 212 => VvcPhaseIndication;
 }
 

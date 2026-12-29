@@ -46,6 +46,184 @@ pub(super) fn single(
 
 const CREI: &[u8] = &[207, 0];
 
+// SDI has explicit view IDs [1, 0] on layers 0 and 3. The CVS is
+// allowed to carry only a subset of the views in the declaration.
+const VIEWS: &[u8] = &[208, 4, 6, 0, 0x21, 0xa0];
+const POSITIONS: &[u8] = &[180, 1, 0x4b]; // ue(v): 1, 1, 0
+const ONE_VIEW: &[u8] = &[180, 1, 0xe0];
+
+#[test]
+fn vtm_24_acquisition_message_precedes_the_first_vcl() {
+    // Insert this prefix SEI at byte 187 of vtm.vvc. DecoderApp
+    // --OutputDecodedSEIMessagesFilename reports the 31-bit skew
+    // mantissa 1879048193 and three unchanged decoded picture hashes.
+    let camera = [
+        179, 12, 0x95, 0x82, 9, 0xfe, 0, 0x0c, 0x1b, 0xee, 0, 0, 0, 0x30,
+    ];
+    let mut reader = VvcAccessUnitAssembler::default();
+    let body = [VIEWS, &camera, POSITIONS].concat();
+    single(&mut reader, &picture(0, &[&body])).unwrap();
+    single(&mut reader, &picture(1, &[])).unwrap();
+    single(&mut reader, &picture(2, &[])).unwrap();
+    assert_eq!(physical(picture(0, &[&camera])).err(), Some(5));
+    single(&mut reader, &picture(0, &[VIEWS])).unwrap();
+    assert_eq!(single(&mut reader, &picture(1, &[&camera])), Err(1));
+}
+
+#[test]
+fn acquisition_shares_the_view_count_but_has_its_own_cvs_declaration() {
+    let cameras = [179, 1, 0x14]; // Both parameter sets absent, two views.
+    let one = [179, 1, 0x30];
+    let mut reader = VvcAccessUnitAssembler::default();
+    for skip in [0, 4096] {
+        let mut late = [42, 1, 0x59].repeat(skip);
+        late.extend(cameras);
+        assert_eq!(single(&mut reader, &picture(0, &[&late])), Err(5));
+        assert_eq!(single(&mut reader, &picture(0, &[VIEWS, &one])), Err(6));
+        single(&mut reader, &picture(0, &[VIEWS, POSITIONS])).unwrap();
+        assert_eq!(single(&mut reader, &picture(1, &[&late])), Err(1));
+        single(&mut reader, &picture(0, &[VIEWS, &late, POSITIONS])).unwrap();
+        single(&mut reader, &picture(1, &[POSITIONS, &cameras])).unwrap();
+        assert_eq!(
+            single(&mut reader.clone(), &picture(2, &[&late, VIEWS])),
+            Err(2)
+        );
+        // Same view count, different extension.
+        assert_eq!(single(&mut reader, &picture(2, &[&[179, 1, 0x16]])), Err(1));
+        single(&mut reader, &picture(0, &[&[208, 1, 0], &one])).unwrap();
+    }
+}
+
+#[test]
+fn multiview_declarations_persist_in_the_source_cvs() {
+    let mut reader = VvcAccessUnitAssembler::default();
+    for messages in [&[POSITIONS][..], &[POSITIONS, VIEWS], &[VIEWS, ONE_VIEW]] {
+        let invalid = picture(0, messages);
+        let expected = Some(if messages[0] == VIEWS { 6 } else { 5 });
+        assert_eq!(single(&mut reader, &invalid).err(), expected);
+        assert_eq!(physical(invalid).err(), expected);
+    }
+    single(&mut reader, &picture(0, &[])).unwrap();
+    assert_eq!(single(&mut reader, &picture(1, &[VIEWS])), Err(1));
+    single(&mut reader, &picture(0, &[VIEWS])).unwrap();
+    assert_eq!(single(&mut reader, &picture(1, &[POSITIONS])), Err(1));
+    single(&mut reader, &picture(0, &[VIEWS, POSITIONS])).unwrap();
+    for bad in [&[180, 1, 0x55][..], &[208, 4, 6, 0, 0x20, 0xa0]] {
+        assert_eq!(single(&mut reader.clone(), &picture(1, &[bad])), Err(1));
+    }
+    assert_eq!(
+        single(&mut reader.clone(), &picture(1, &[POSITIONS, VIEWS])),
+        Err(2)
+    );
+    single(&mut reader, &picture(1, &[POSITIONS])).unwrap();
+    single(&mut reader, &picture(2, &[VIEWS, POSITIONS])).unwrap();
+    // The same typed fields do not imply identical SEI payload bytes.
+    let extended = |tail| [208, 2, 0, tail];
+    single(&mut reader, &picture(0, &[&extended(0x60), ONE_VIEW])).unwrap();
+    assert_eq!(single(&mut reader, &picture(1, &[&extended(0x70)])), Err(1));
+    // No initial AU is available from an isolated parameter snapshot.
+    let first = VvcAccessUnit::try_new(None, picture(0, &[])).unwrap();
+    let mut cold = VvcAccessUnitAssembler::with_config(first.config().clone());
+    single(&mut cold, &picture(1, &[POSITIONS])).unwrap();
+    assert_eq!(single(&mut cold, &picture(2, &[&[208, 1, 0]])), Err(1));
+}
+
+#[test]
+fn multiview_order_and_alpha_dependencies_survive_detail_omission() {
+    // Layer 0 carries AUX_ALPHA for primary layer 1.
+    let alpha = [208, 6, 5, 0, 4, 0, 0x41, 0];
+    let cancel = [165, 1, 0xc0];
+    let value = [165, 4, 0, 0, 0x80, 0x78];
+    let reserved = [165, 4, 0x70, 0, 0x7f, 0xd0];
+    for skip in [0, 4096] {
+        let mut reader = VvcAccessUnitAssembler::default();
+        let lead = [42, 1, 0x59].repeat(skip);
+        let together = |a: &[u8], b: &[u8]| [lead.as_slice(), a, b].concat();
+        single(&mut reader, &picture(0, &[&together(VIEWS, POSITIONS)])).unwrap();
+        assert_eq!(
+            single(&mut reader, &picture(1, &[&together(POSITIONS, VIEWS)])),
+            Err(1)
+        );
+        for aci in [cancel.as_slice(), &value, &nested(&cancel), &nested(&value)] {
+            single(&mut reader, &picture(0, &[&together(&alpha, aci)])).unwrap();
+            single(&mut reader, &picture(1, &[aci])).unwrap();
+            assert_eq!(single(&mut reader, &picture(2, &[aci, &alpha])), Err(2));
+            assert_eq!(
+                single(&mut reader, &picture(0, &[&together(VIEWS, aci)])),
+                Err(5)
+            );
+            assert_eq!(
+                single(&mut reader, &picture(0, &[&together(aci, &alpha)])),
+                Err(5)
+            );
+        }
+        single(&mut reader, &picture(0, &[&together(&reserved, VIEWS)])).unwrap();
+    }
+}
+
+#[test]
+fn multiview_source_checks_precede_discard_of_either_carrier_layer() {
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../../tests/vtm-ols.vvc"
+    )))
+    .unwrap();
+    let mut idr: Vec<_> = stream.units()[..15].iter().map(|n| n.nal.clone()).collect();
+    idr.insert(13, prefix(3, POSITIONS.to_vec()));
+    idr.insert(7, prefix(0, VIEWS.to_vec()));
+    let survey: VvcLayerSurvey = idr.iter().map(VvcNalUnit::header).collect();
+    let group = physical(idr.clone()).unwrap();
+    let mut too_many_layers = idr.clone();
+    too_many_layers[7] = prefix(0, vec![208, 1, 0]);
+    too_many_layers[14] = prefix(3, ONE_VIEW.to_vec());
+    assert_eq!(physical(too_many_layers.clone()).err(), Some(7));
+    let mut conflict = idr.clone();
+    conflict[14] = prefix(3, ONE_VIEW.to_vec());
+    assert_eq!(physical(conflict.clone()).err(), Some(14));
+    for index in [0, 1] {
+        let target = VvcOperatingPoint::try_new(index, 0).unwrap();
+        let plan = survey.select(&group, Some(target), None).unwrap();
+        assert!(
+            plan.extract_au(too_many_layers.clone().into_iter().zip(0..).collect())
+                .is_err()
+        );
+        assert!(
+            plan.extract_au(conflict.clone().into_iter().zip(0..).collect())
+                .is_err()
+        );
+        let mut reader = plan.assembler().unwrap();
+        for (n, tag) in plan.extract_au(group.units().to_vec()).unwrap() {
+            assert!(reader.push(n, tag).unwrap().is_none());
+        }
+        let au = reader.finish_access_unit().unwrap().unwrap();
+        let present = |i| au.units().iter().any(|(n, _)| *n == idr[i]);
+        assert_eq!(present(7), index == 0);
+        assert_eq!(present(14), index == 1);
+    }
+}
+
+#[test]
+fn a_nested_aci_only_needs_an_alpha_layer_if_a_target_picture_is_present() {
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../../tests/vtm-ols.vvc"
+    )))
+    .unwrap();
+    let units = stream.units();
+    let cancel = prefix(3, nested(&[165, 1, 0xc0]));
+    let mut first: Vec<_> = units[..15].iter().map(|n| n.nal.clone()).collect();
+    first.insert(7, cancel.clone());
+    assert_eq!(physical(first).err(), Some(7));
+    // A second AU consisting of layer 0 alone has no picture in layer 3.
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (i, u) in units[..16].iter().enumerate() {
+        splitter.push(u.nal.clone(), i).unwrap();
+    }
+    splitter.push(cancel, 16).unwrap();
+    for (i, u) in units[16..18].iter().enumerate() {
+        splitter.push(u.nal.clone(), i + 17).unwrap();
+    }
+    assert!(splitter.finish().unwrap().is_some());
+}
+
 fn crei_stream() -> Vec<VvcNalUnit> {
     VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
         "../../../tests/vtm-crei.vvc"

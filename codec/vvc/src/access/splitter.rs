@@ -328,7 +328,11 @@ impl SourceSequence {
                 });
             }
         }
-        if let Err((i, error)) = self.declarations.check(&units, starts_cvs) {
+        let selected = video.vps.as_ref().filter(|_| self.selected.is_some());
+        if let Err((i, error)) = self
+            .declarations
+            .check(&units, starts_cvs, layers, selected)
+        {
             at(&units[i].1);
             return Err(error);
         }

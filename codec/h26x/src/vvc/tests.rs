@@ -1,4 +1,6 @@
+mod acquisition;
 mod indications;
+mod multiview;
 
 use std::collections::VecDeque;
 

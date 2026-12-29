@@ -980,7 +980,12 @@ impl<T> VvcAccessUnitAssembler<T> {
                 }
             };
             picture.field = field;
-            if let Err((i, error)) = self.declarations.check(&self.units, start) {
+            // A selected OLS may have dropped the SDI carrier layer.
+            let selected = picture
+                .config
+                .vps()
+                .filter(|_| matches!(self.operating.external, ExternalSelection::Exact(_)));
+            if let Err((i, error)) = self.declarations.check(&self.units, start, layer, selected) {
                 at(&self.units[i].1);
                 return Err(error);
             }
