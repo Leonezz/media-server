@@ -3,15 +3,21 @@
 use std::time::Instant;
 
 use rtp_adapter::{
-    engine::{RtpAdmission, RtpIngestFrame, RtpIngestOutput, RtpIngestTrackEngine},
+    engine::{
+        RtpAdmission, RtpIngestFrame, RtpIngestOutput, RtpIngestTrackEngine, RtpParameterRecord,
+        RtpParameterTrace,
+    },
     errors::RtpAdapterResult,
 };
 use rtp_formats::packet::{
     RtpTrivialPacket,
-    sequencer::{PacketOrigins, ReorderDecision},
+    sequencer::{PacketOrigins, ParameterOrigin, ReorderDecision},
 };
 
-use crate::tap::{TapEvent, TapQosEvent, TapRtpAdmission, TapRtpSource, TapUnitId, WireTap};
+use crate::tap::{
+    TapEvent, TapFrameSource, TapQosEvent, TapRtpAdmission, TapRtpParameter, TapRtpSource,
+    TapRtpVideoRecord, TapRtpVideoSource, TapUnitId, WireTap,
+};
 
 /// Media sequence identity of a single observed input. The original wire
 /// unit is absent for repairs that require more than one datagram.
@@ -28,9 +34,20 @@ impl RtpInput {
     pub fn tag(unit: Option<TapUnitId>, packet: &mut RtpTrivialPacket) -> Self {
         packet.header.origins = unit
             .map(|id| PacketOrigins::single(id.0))
-            .unwrap_or_default();
+            .unwrap_or_else(PacketOrigins::unmapped);
         Self {
             unit,
+            ssrc: packet.header.ssrc,
+            seq: packet.header.sequence_number,
+        }
+    }
+
+    /// An FEC reconstruction can precede the first primary. Its triggering
+    /// datagram identifies this receive operation only, never the NAL bytes.
+    pub fn recovered_by(trigger: TapUnitId, packet: &mut RtpTrivialPacket) -> Self {
+        packet.header.origins = PacketOrigins::recovered_by(trigger.0);
+        Self {
+            unit: None,
             ssrc: packet.header.ssrc,
             seq: packet.header.sequence_number,
         }
@@ -207,23 +224,118 @@ impl RtpReceiveTap {
     }
 }
 
+fn parameter_source(trace: &RtpParameterTrace, media: &PacketOrigins) -> TapRtpVideoSource {
+    let (record, inputs) = match &trace.record {
+        RtpParameterRecord::Negotiated => (TapRtpVideoRecord::Negotiated, None),
+        RtpParameterRecord::Configuration(inputs) => {
+            (TapRtpVideoRecord::Configuration, Some(inputs))
+        }
+        RtpParameterRecord::Picture {
+            inserted_prefix,
+            nals,
+        } => (
+            TapRtpVideoRecord::Picture {
+                inserted_prefix: *inserted_prefix,
+                incomplete: media.units().is_empty(),
+            },
+            Some(nals),
+        ),
+    };
+    let origin = |input: &ParameterOrigin| match input {
+        ParameterOrigin::Negotiated => TapRtpParameter::Negotiated,
+        ParameterOrigin::Unavailable => TapRtpParameter::NotCaptured,
+        ParameterOrigin::Packets { epoch, .. } if *epoch != trace.scope.epoch => {
+            TapRtpParameter::BeforeGap
+        }
+        ParameterOrigin::Packets { packets, .. } if packets.known_units().is_empty() => {
+            TapRtpParameter::NoUniquePacket
+        }
+        ParameterOrigin::Packets {
+            packet_nal,
+            packets,
+            ..
+        } => TapRtpParameter::Packets {
+            packet_nal: *packet_nal,
+            units: packets
+                .known_units()
+                .iter()
+                .copied()
+                .map(TapUnitId)
+                .collect(),
+            incomplete: packets.units().is_empty(),
+        },
+    };
+    let mut source = TapRtpVideoSource {
+        table: TapUnitId(trace.scope.table),
+        epoch: trace.scope.epoch,
+        revision: trace.scope.revision,
+        binding: trace.binding,
+        commits: trace.commits.clone(),
+        selected_after: trace.changes.selected_after(),
+        changes: trace
+            .changes
+            .entries()
+            .iter()
+            .map(|change| change.map_source(origin))
+            .collect(),
+        record,
+        parameters: Vec::new(),
+        omitted: trace.changes.omitted(),
+    };
+    if let Some(inputs) = inputs {
+        source.omitted |= inputs.omitted()
+            || (record == TapRtpVideoRecord::Configuration && inputs.entries().is_empty());
+        source.parameters = inputs
+            .entries()
+            .iter()
+            .map(|(ordinal, input)| (*ordinal, origin(input)))
+            .collect();
+    }
+    source
+}
+
 /// No lookup by timestamp or sequence number. Unknown contributors are
 /// distinct from confirmed loss and never mark a decoded frame as corrupt.
 #[inline]
 pub fn frame_lineage<T: WireTap>(now: Instant, frame_seq: u64, item: &RtpIngestFrame, tap: &mut T) {
     if T::ENABLED {
+        let source = item
+            .parameters
+            .as_ref()
+            .map(|trace| parameter_source(trace, &item.origins));
+        let contributors = if source.is_some() {
+            item.origins.known_units()
+        } else {
+            item.origins.units()
+        };
+        let media = contributors.iter().copied().map(TapUnitId);
+        let units = if let Some(source) = &source
+            && !source.parameters.is_empty()
+        {
+            // A declaration can come from an earlier input even when the
+            // first record carrying it is an IRAP. Link each AP only once.
+            let mut seen = std::collections::HashSet::new();
+            let parameters = source
+                .parameters
+                .iter()
+                .flat_map(|(_, origin)| match origin {
+                    TapRtpParameter::Packets { units, .. } => units.as_slice(),
+                    _ => &[],
+                })
+                .copied();
+            media
+                .chain(parameters)
+                .filter(|id| seen.insert(*id))
+                .collect()
+        } else {
+            media.collect()
+        };
         tap.on_event(
             now,
             TapEvent::Qos(TapQosEvent::FrameLineage {
-                source: None,
+                source: source.map(|s| TapFrameSource::RtpVideo(Box::new(s))),
                 frame_seq,
-                units: item
-                    .origins
-                    .units()
-                    .iter()
-                    .copied()
-                    .map(TapUnitId)
-                    .collect(),
+                units,
                 missing_fragments: 0,
                 is_keyframe: item.frame.is_video_key_frame(),
             }),

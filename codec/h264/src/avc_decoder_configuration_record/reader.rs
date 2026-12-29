@@ -174,11 +174,7 @@ impl WireInspect for AvcDecoderConfigurationRecord {
                             .iter()
                             .rev()
                             .find(|s| s.parameter_set.seq_parameter_set_id == id)?;
-                        Some(
-                            sps.parameter_set
-                                .get_chroma_format_idc()
-                                .unwrap_or(ChromaFormatIdc::Chroma420),
-                        )
+                        Some(sps.parameter_set.effective_chroma_format())
                     };
                     let nalu = ec.sub_bytes(f.nalu_bytes, len as usize, |c| {
                         NalUnit::read_with_chroma(c, None, chroma_for)

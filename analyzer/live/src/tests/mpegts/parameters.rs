@@ -175,6 +175,119 @@ fn pictures(session: &AnalysisSession) -> [&analyzer_inputs::MediaFrame; 2] {
 }
 
 #[test]
+fn avc_slice_inspection_and_prediction_skip_intervening_ts_headers() {
+    use analyzer_core::{ByteBacking, EntityAnchor, inspect_lineage_node};
+    use analyzer_decode::{DecodeState, VideoDecoder};
+    use mpegts_formats::Timestamp33;
+    use wire_codec::InspectFocus;
+
+    let (units, _) = avc_with_replacement();
+    let idr = &units[2];
+    let config = annex_b(&units[..2]);
+    let mut reference = None;
+    for cut in [1, idr.len() / 2] {
+        // The first split leaves just the NAL header in this packet. Reading
+        // the transport header as slice data would select a different PPS.
+        let mut picture = annex_b(&units[2..3]);
+        let pes = PesHeader::with_timestamps(
+            stream_id::VIDEO_MIN,
+            picture.len(),
+            Some(Timestamp33::new_masked(BASE)),
+            None,
+            false,
+        )
+        .unwrap();
+        let prefix = picture.len() - idr.len();
+        let padding = TS_MAX_PAYLOAD_LEN - pes.encoded_len() - prefix - cut;
+        picture.splice(..0, std::iter::repeat_n(0, padding));
+        let wire = transport(
+            stream_type::AVC,
+            &[(&config, None, None), (&picture, Some(BASE), None)],
+        );
+        let (events, frames) = demux(&wire);
+        let mut acc = LiveSessionAccumulator::new("slice.ts", formats::MPEG_TS);
+        for (at, event) in events {
+            acc.push_tap_event(at, event);
+        }
+        for frame in frames {
+            acc.push_media_frame(frame);
+        }
+        let file = analyzer_inputs::Inputs::from_bytes("slice.ts", wire.into(), None).unwrap();
+        let live = acc.snapshot_final().unwrap();
+        for session in [&file, &live] {
+            let frame = session
+                .frames
+                .iter()
+                .find(|f| f.kind == FrameKind::VideoKey)
+                .unwrap();
+            let playback = analyzer_decode::playback();
+            let mut decoder = playback.video();
+            assert!(decoder.supports_thumbnail(session, frame.id));
+            let DecodeState::Ready(decoded) = decoder.decode_frame(session, frame.id) else {
+                panic!("missing AVC picture at split {cut}");
+            };
+            assert_eq!(
+                reference.get_or_insert_with(|| decoded.planes.clone()),
+                &decoded.planes
+            );
+            let trace = decoder
+                .trace_prediction(session, frame.id, &decoded, (0, 0), || false)
+                .unwrap();
+            let mut origin = trace.origin.unwrap();
+            let unit = origin.resolve(session).unwrap();
+            let [first, last] = session.unit_ranges(unit) else {
+                panic!("expected two physical slice fragments");
+            };
+            assert_eq!(first.len(), cut);
+            assert!(first.end < last.start);
+            let chain = session.resolve_lineage(EntityAnchor::SubUnit(unit.id));
+            let view = inspect_lineage_node(session, chain.active_node().unwrap()).unwrap();
+            let region = view.region_for_unit(session, unit.id).unwrap();
+            let inspect = playback.unit_inspector(session, unit.id).unwrap();
+            let detail =
+                inspect(session, unit, Some(InspectFocus::Byte(cut)), &mut || false).unwrap();
+            assert_eq!(detail.error_message, None);
+            assert_eq!(&detail.raw_bytes, idr);
+            assert_eq!(detail.backing, view.backing);
+            assert_eq!(detail.backing.local_byte(first.end), None);
+            assert_eq!(detail.backing.local_byte(last.start), Some(cut));
+            let mut unrelated = detail.clone();
+            let ByteBacking::Reassembled { source_ranges, .. } = &mut unrelated.backing else {
+                panic!("expected a reassembled slice");
+            };
+            source_ranges.reverse();
+            let mut wrong_owner = view.clone();
+            wrong_owner.backing = unrelated.backing.clone();
+            assert!(wrong_owner.region_for_unit(session, unit.id).is_none());
+            assert!(view.with_unit_page(session, region, unrelated).is_err());
+            let enriched = view.with_unit_page(session, region, detail).unwrap();
+            let node = enriched
+                .tree
+                .find_by_path("body.symbols.macroblock[0]")
+                .unwrap();
+            assert_eq!(
+                node.span.start.to_wire_bits()..node.span.end.to_wire_bits(),
+                origin.bits
+            );
+            assert!(
+                inspect(
+                    session,
+                    unit,
+                    Some(InspectFocus::Byte(idr.len())),
+                    &mut || false
+                )
+                .is_err()
+            );
+            let end = idr.len() as u64 * 8;
+            origin.bits = end - 1..end;
+            assert!(origin.resolve(session).is_some());
+            origin.bits = end..end + 1;
+            assert!(origin.resolve(session).is_none());
+        }
+    }
+}
+
+#[test]
 fn overlapping_hls_picture_preserves_its_parameter_sources_without_becoming_a_sample() {
     for standalone in [true, false] {
         let (wire, replacement) = overlapping_avc(standalone);
@@ -355,6 +468,127 @@ fn lost_video_continuation_breaks_file_and_live_picture_references() {
             assert!(!session.parameter_coverage().is_complete());
         }
     }
+}
+
+#[test]
+fn hls_parameter_only_head_preserves_active_nals_and_their_original_files() {
+    // The AVC SPS crosses two transport packets, with the PPS in the next
+    // segment. HEVC completes the whole configuration before the first IDR.
+    let (avc, [sps, pps, _]) = split_avc();
+    let hevc = split_annexb_nalus(Bytes::from_static(include_bytes!(
+        "../../../../decode/tests/translation.h265"
+    )));
+    let bytes = transport(
+        stream_type::HEVC,
+        &[
+            (&annex_b(&hevc[..3]), None, None),
+            (&annex_b(&hevc[3..4]), Some(BASE), None),
+        ],
+    );
+    for (wire, expected, samples) in [(avc, vec![sps, pps], 2), (bytes, hevc[..3].to_vec(), 1)] {
+        check_ts_sources(&wire, second_pes(&wire), |session, epoch| {
+            let coverage = session.parameter_coverage();
+            assert!(coverage.is_complete(), "{coverage:?}");
+            let graph = session.presentation();
+            assert_eq!(graph.samples().len(), samples);
+            let first = &graph.samples()[0];
+            let frame = session.frame(first.record).unwrap();
+            assert_eq!(frame.kind, FrameKind::VideoKey);
+            assert_eq!(session.sample_binding(frame).discontinuity, Some(epoch));
+            // The first timed picture establishes the AVC/HEVC clock origin.
+            assert_eq!(session.frame_time(frame.id).unwrap().ticks, 0);
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            let active = session.parameter_activation(slice).unwrap();
+            let owners = [active.vps, active.sps, active.pps];
+            assert_eq!(owners.iter().flatten().count(), expected.len());
+            for (owner, nal) in owners.into_iter().flatten().zip(&expected) {
+                let id = owner.unit.unwrap();
+                let unit = session.sub_unit(id).unwrap();
+                let ranges = session.unit_ranges(unit);
+                assert_eq!(
+                    session.source.gather_bytes(ranges, nal.len()).unwrap(),
+                    *nal
+                );
+                assert!(
+                    session
+                        .parameter_users(owner)
+                        .unwrap()
+                        .iter()
+                        .any(|&user| user == slice)
+                );
+                let files: &[&str] = match (active.vps, owner.kind) {
+                    (None, ParameterKind::Sps) => &["head.ts", "head.ts"],
+                    (None, ParameterKind::Pps) => &["tail.ts"],
+                    _ => &["head.ts"],
+                };
+                check_fragments(session, id, files);
+            }
+            let ranges = session.unit_ranges(session.sub_unit(slice).unwrap());
+            check_fragments(session, slice, &vec!["tail.ts"; ranges.len()]);
+            let config = graph.configuration(first.configuration.unwrap()).unwrap();
+            assert_eq!(
+                session.sample_binding(frame).configuration,
+                Some(config.record)
+            );
+        });
+    }
+}
+
+#[test]
+fn hls_first_picture_uses_the_replacement_of_a_staged_configuration() {
+    let (units, replacement) = avc_with_replacement();
+    let wire = transport(
+        stream_type::AVC,
+        &[
+            (&annex_b(&units[..2]), None, None),
+            (&annex_b(std::slice::from_ref(&replacement)), None, None),
+            (&annex_b(&units[2..3]), Some(BASE), None),
+        ],
+    );
+    check_ts_sources(&wire, second_pes(&wire), |session, _| {
+        assert!(session.parameter_coverage().is_complete());
+        let graph = session.presentation();
+        assert_eq!(graph.samples().len(), 1);
+        let first = &graph.samples()[0];
+        let slice = session.picture_references(first.record).unwrap().slices[0].sub_unit_id;
+        let active = session.parameter_activation(slice).unwrap();
+        let sps = active.sps.unwrap().unit.unwrap();
+        check_fragments(session, active.pps.unwrap().unit.unwrap(), &["head.ts"]);
+        check_fragments(session, sps, &["tail.ts"]);
+        let ranges = session.unit_ranges(session.sub_unit(sps).unwrap());
+        assert_eq!(
+            session
+                .source
+                .gather_bytes(ranges, replacement.len())
+                .unwrap(),
+            replacement
+        );
+        assert!(
+            graph
+                .configuration(first.configuration.unwrap())
+                .unwrap()
+                .units
+                .contains(&sps)
+        );
+    });
+}
+
+#[test]
+fn parameter_only_recording_without_a_picture_is_still_empty_at_eof() {
+    let (units, _) = avc_with_replacement();
+    let bytes = transport(stream_type::AVC, &[(&annex_b(&units[..2]), None, None)]);
+    let dir = tempfile::tempdir().unwrap();
+    let playlist = dir.path().join("index.m3u8");
+    std::fs::write(
+        &playlist,
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.04,\nhead.ts\n#EXT-X-ENDLIST\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("head.ts"), bytes).unwrap();
+    assert!(matches!(
+        super::open_recording(&playlist),
+        Err(analyzer_core::AnalyzerError::UnsupportedFormat(message)) if message.contains("no MPEG-TS media samples")
+    ));
 }
 
 #[test]

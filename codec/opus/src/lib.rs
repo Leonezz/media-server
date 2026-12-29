@@ -205,8 +205,40 @@ mod tests {
 
     #[test]
     fn test_toc_all_32_configs_and_256_bytes_roundtrip() {
+        use wire_codec::{BitPos, InspectLabel, InspectValues, ValueKey, ValueStatus};
+
+        assert_eq!(OpusTocConfig::TABLE.entries().len(), 32);
+        assert!(OpusTocConfig::TABLE.lookup(32).is_none());
+        assert_eq!(
+            OpusTocConfig::TABLE.lookup(16).unwrap().summary,
+            Some("CELT-only, narrowband, 2.5 ms frames.")
+        );
+        assert_eq!(OpusTocConfig::TABLE.refs[0].citation(), "RFC 6716 Table 2");
         for raw in 0u8..=255 {
             let toc = OpusToc::from(raw);
+            let report = OpusToc::inspect_slice(&[raw]);
+            assert_eq!(report.parsed.unwrap(), toc);
+            for (path, start, end, code, typed) in [
+                ("bits.config", 0, 5, raw >> 3, toc.config.value_info()),
+                (
+                    "bits.s",
+                    5,
+                    6,
+                    (raw >> 2) & 1,
+                    toc.channel_mode.value_info(),
+                ),
+                ("bits.c", 6, 8, raw & 3, toc.frame_count_code.value_info()),
+            ] {
+                let field = report.tree.find_by_path(path).unwrap();
+                let item = field.value_info().unwrap();
+                assert_eq!(Some(item), typed);
+                assert_eq!(item.key, ValueKey::Exact(u64::from(code)));
+                assert_eq!(item.status, ValueStatus::Assigned);
+                assert!(item.summary.is_some());
+                assert_eq!(field.meaning.as_deref(), Some(item.label));
+                assert_eq!(field.span.start, BitPos::from_total_bits(0, start));
+                assert_eq!(field.span.end, BitPos::from_total_bits(0, end));
+            }
             assert_eq!(u8::from(toc), raw);
             let params: (OpusMode, OpusBandwidth, OpusFrameDuration) = toc.config.into();
             assert_eq!(OpusTocConfig::try_from(params).unwrap(), toc.config);

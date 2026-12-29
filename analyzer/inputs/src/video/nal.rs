@@ -35,11 +35,14 @@ pub(crate) fn length_width_field(codec: VideoCodecCommon) -> Option<FieldSpec> {
 }
 
 /// An AVC NAL with the parameter sets used to interpret that unit.
-/// A reconstructed NAL has no contiguous indexed unit to navigate to.
+/// A packet projection may own several physical fragments or, for a
+/// synthesized header such as FU-A, have no indexed unit at all.
 pub struct AvcUnit<'a> {
     pub frame_id: crate::FrameId,
     pub unit: Option<SubUnitId>,
     pub bytes: Bytes,
+    /// Original coordinates for exactly the bytes given to the decoder.
+    pub backing: crate::ByteBacking,
     pub parameters: &'a codec_h264::slice::AvcParameterSets,
 }
 
@@ -117,7 +120,11 @@ pub fn avc_units(
         .into_iter()
         .flatten()
         .filter_map(|&id| {
-            let unit = session.sub_unit(id)?;
+            let Some(unit) = session.sub_unit(id).filter(|u| u.frame_id == frame.id) else {
+                return Some(Err(crate::AnalyzerError::InvalidRange(
+                    "Missing indexed AVC unit".into(),
+                )));
+            };
             matches!(
                 unit.kind,
                 SubUnitKind::Tagged {
@@ -126,30 +133,33 @@ pub fn avc_units(
                 }
             )
             .then(|| {
-                (
+                Ok((
                     Some(id),
                     session.unit_parameters(unit),
-                    session.source.slice_bytes(unit.byte_range.clone()),
-                )
+                    crate::ByteBacking::StreamSlice {
+                        outer_range: unit.byte_range.clone(),
+                        layer_range: unit.byte_range.clone(),
+                    },
+                ))
             })
         });
     let assembled = projection.into_iter().flatten().map(move |unit| {
-        (
+        Ok((
             unit.unit,
             session.video_parameters(Some(frame.id), unit.before),
-            unit.backing.bytes(session),
-        )
+            unit.backing,
+        ))
     });
-    Ok(indexed
-        .chain(assembled)
-        .map(move |(unit, parameters, bytes)| {
-            Ok(AvcUnit {
-                frame_id: frame.id,
-                unit,
-                bytes: bytes?,
-                parameters: parameters.avc(),
-            })
-        }))
+    Ok(indexed.chain(assembled).map(move |entry| {
+        let (unit, parameters, backing) = entry?;
+        Ok(AvcUnit {
+            frame_id: frame.id,
+            unit,
+            bytes: backing.bytes(session)?,
+            backing,
+            parameters: parameters.avc(),
+        })
+    }))
 }
 
 pub(crate) const NAL_WATCHES: &[&str] = &[

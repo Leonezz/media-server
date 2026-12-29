@@ -6,6 +6,7 @@ use codec_vvc::VvcSuffixHistory;
 use std::{
     collections::VecDeque,
     num::NonZeroUsize,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -182,6 +183,44 @@ impl<T> Entry<T> {
     }
 }
 
+// The callback borrows items that can be discarded before the operation
+// finishes. Defer only its panic, without retaining frames or buffering events.
+struct QueueObserver<F> {
+    emit: F,
+    status: std::thread::Result<()>,
+}
+
+impl<F> QueueObserver<F> {
+    fn run<R>(emit: F, operation: impl FnOnce(&mut Self) -> R) -> R {
+        let mut observer = Self {
+            emit,
+            status: Ok(()),
+        };
+        let result = operation(&mut observer);
+        if let Err(payload) = observer.status {
+            resume_unwind(payload);
+        }
+        result
+    }
+
+    fn callback<T>(&mut self) -> impl FnMut(QueueEffect<&T>)
+    where
+        F: FnMut(QueueEffect<&T>),
+    {
+        move |effect| {
+            if self.status.is_ok() {
+                // The observer is never re-entered after an unwind.
+                self.status = catch_unwind(AssertUnwindSafe(|| (self.emit)(effect)));
+            }
+        }
+    }
+}
+
+/// Live delivery backlog for one publication and video layer.
+///
+/// If an observer passed to a `*_with` method unwinds, further notifications
+/// for this call stop. The queue finishes the operation before resuming the
+/// original panic. Catching that panic does not roll the operation back.
 #[derive(Debug, Clone)]
 pub struct LiveBacklog<T = MediaFrame> {
     limits: QueueLimits,
@@ -306,11 +345,22 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     /// A negotiated video track may be silent before its first config or AU.
     /// Withdrawing it also invalidates decoder state for a future rendition.
     pub fn set_video_track(&mut self, active: bool, now: Instant) {
-        self.set_video_track_with(active, now, |_| {});
+        self.update_video_track(active, now, |_| {});
     }
 
     /// Report only actual transitions, including queue removals on withdrawal.
     pub fn set_video_track_with(
+        &mut self,
+        active: bool,
+        now: Instant,
+        emit: impl FnMut(QueueEffect<&T>),
+    ) {
+        QueueObserver::run(emit, |observer| {
+            self.update_video_track(active, now, observer.callback())
+        });
+    }
+
+    fn update_video_track(
         &mut self,
         active: bool,
         now: Instant,
@@ -327,10 +377,16 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     /// A gap or stream restart invalidates inter-frame dependencies even
     /// when the next decoder configuration compares equal to the old one.
     pub fn require_video_keyframe(&mut self, now: Instant) {
-        self.require_video_keyframe_with(now, |_| {});
+        self.invalidate_video(now, |_| {});
     }
 
     pub fn require_video_keyframe_with(&mut self, now: Instant, emit: impl FnMut(QueueEffect<&T>)) {
+        QueueObserver::run(emit, |observer| {
+            self.invalidate_video(now, observer.callback())
+        });
+    }
+
+    fn invalidate_video(&mut self, now: Instant, emit: impl FnMut(QueueEffect<&T>)) {
         self.dependencies = VideoDependencies::default();
         if self.video && self.decodable {
             self.generation += 1;
@@ -508,12 +564,23 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     }
 
     pub fn offer(&mut self, item: T, now: Instant) -> Result<Offer, DeliveryError> {
-        self.offer_with(item, now, |_| {})
+        self.offer_inner(item, now, |_| {})
     }
 
     /// Emit committed decisions at the policy branch that made them.
     /// Observers borrow items only for the duration of a callback.
     pub fn offer_with(
+        &mut self,
+        item: T,
+        now: Instant,
+        emit: impl FnMut(QueueEffect<&T>),
+    ) -> Result<Offer, DeliveryError> {
+        QueueObserver::run(emit, |observer| {
+            self.offer_inner(item, now, observer.callback())
+        })
+    }
+
+    fn offer_inner(
         &mut self,
         item: T,
         now: Instant,
@@ -564,7 +631,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
             match self.next_dependencies(frame, frame.retained_bytes()) {
                 Ok(next) => Some(next),
                 Err(DeliveryError::MissingVideoDependency) if self.video => {
-                    self.require_video_keyframe_with(now, &mut emit);
+                    self.invalidate_video(now, &mut emit);
                     emit(skipped(QueueFrameAction::SkippedMissingDependency));
                     return self.recover(now, RecoveryCause::MissingDependency, emit);
                 }
@@ -633,10 +700,18 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     }
 
     pub fn expire(&mut self, now: Instant) -> Result<Offer, DeliveryError> {
-        self.expire_with(now, |_| {})
+        self.expire_inner(now, |_| {})
     }
 
     pub fn expire_with(
+        &mut self,
+        now: Instant,
+        emit: impl FnMut(QueueEffect<&T>),
+    ) -> Result<Offer, DeliveryError> {
+        QueueObserver::run(emit, |observer| self.expire_inner(now, observer.callback()))
+    }
+
+    fn expire_inner(
         &mut self,
         now: Instant,
         mut emit: impl FnMut(QueueEffect<&T>),
@@ -913,6 +988,86 @@ mod tests {
             assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 20);
             assert!(q.is_empty());
         }
+    }
+
+    #[test]
+    fn observer_unwind_finishes_audio_recovery_before_propagating() {
+        use std::panic::panic_any;
+
+        let now = Instant::now();
+        let mut q = queue(1, false);
+        q.offer(audio(10), now).unwrap();
+        let mut calls = 0;
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            q.offer_with(audio(20), now, |effect| {
+                calls += 1;
+                panic_any(effect.map(MediaFrame::get_decode_timestamp_ms));
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(
+            *panic.downcast::<QueueEffect<u64>>().unwrap(),
+            QueueEffect::Frame {
+                frame: 10,
+                action: QueueFrameAction::Trimmed {
+                    cause: RecoveryCause::FrameLimit,
+                },
+            }
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(q.retained_bytes(), audio(20).retained_bytes());
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 20);
+        assert!(q.is_empty());
+        assert_eq!(q.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn observer_unwind_finishes_expiry_and_track_withdrawal() {
+        let now = Instant::now();
+        let mut q = queue(4, true);
+        q.offer(header(320, "a"), now).unwrap();
+        q.offer(video(1, true, "a"), now).unwrap();
+        let at = q.deadline().unwrap();
+        let expired = catch_unwind(AssertUnwindSafe(|| q.expire_with(at, |_| panic!("expiry"))));
+        assert!(expired.is_err());
+        assert!(q.is_empty());
+        assert!(q.waiting_for_keyframe());
+        assert_eq!(q.retained_bytes(), header(320, "a").retained_bytes());
+        assert_eq!(q.deadline(), Some(at + q.recovery_timeout));
+
+        q.offer(video(2, true, "a"), at).unwrap();
+        q.offer(audio(3), at).unwrap();
+        let removed = catch_unwind(AssertUnwindSafe(|| {
+            q.set_video_track_with(false, at, |_| panic!("withdrawal"));
+        }));
+        assert!(removed.is_err());
+        assert_eq!(q.active_video_layer(), None);
+        assert_eq!(q.retained_bytes(), audio(3).retained_bytes());
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 3);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn observer_unwind_keeps_the_new_configuration_and_keyframe_deadline() {
+        let now = Instant::now();
+        let mut q = queue(4, true);
+        q.offer(header(320, "a"), now).unwrap();
+        q.offer(video(1, true, "a"), now).unwrap();
+        let changed = catch_unwind(AssertUnwindSafe(|| {
+            q.offer_with(header(640, "b"), now, |_| panic!("configuration"))
+        }));
+        assert!(changed.is_err());
+        assert_eq!(q.active_video_layer(), Some("b"));
+        assert!(q.waiting_for_keyframe());
+        assert_eq!(q.offer(video(2, true, "b"), now), Ok(Offer::Accepted));
+        assert!(!q.waiting_for_keyframe());
+
+        let required = catch_unwind(AssertUnwindSafe(|| {
+            q.require_video_keyframe_with(now, |_| panic!("keyframe"));
+        }));
+        assert!(required.is_err());
+        assert!(q.waiting_for_keyframe());
+        assert_eq!(q.waiting_until, Some(now + q.recovery_timeout));
     }
 
     #[test]

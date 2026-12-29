@@ -119,13 +119,22 @@ fn connect_whep<T: WireTap>(mtu: usize, enable_trickle: bool, tap: T) -> WhepPai
         enable_trickle,
         true,
         false,
+        RtpVideoCodec::Vp8,
         OfferExtensions::default(),
         tap,
     )
 }
 
 fn connect_whep_av<T: WireTap>(tap: T) -> WhepPair<T> {
-    connect_whep_with_options(1200, false, true, true, OfferExtensions::default(), tap)
+    connect_whep_with_options(
+        1200,
+        false,
+        true,
+        true,
+        RtpVideoCodec::Vp8,
+        OfferExtensions::default(),
+        tap,
+    )
 }
 
 fn connect_whep_with_options<T: WireTap>(
@@ -133,6 +142,7 @@ fn connect_whep_with_options<T: WireTap>(
     enable_trickle: bool,
     rtcp_rsize: bool,
     audio: bool,
+    video_codec: RtpVideoCodec,
     extensions: OfferExtensions<'_>,
     tap: T,
 ) -> WhepPair<T> {
@@ -164,7 +174,7 @@ fn connect_whep_with_options<T: WireTap>(
             local_candidates: &cli_cands,
             want_video: true,
             want_audio: audio,
-            preferred_video_codec: Some(RtpVideoCodec::Vp8),
+            preferred_video_codec: Some(video_codec),
             enable_trickle,
         },
         extensions,
@@ -191,7 +201,7 @@ fn connect_whep_with_options<T: WireTap>(
         has_video: true,
         has_audio: audio,
         whep_msid: WhepMsidConfig {
-            preferred_video_codec: Some(VideoCodecCommon::VP8),
+            preferred_video_codec: Some(video_codec.into()),
             ..Default::default()
         },
     })
@@ -1434,6 +1444,7 @@ fn whep_rr_counts_late_original_after_watchdog_and_settles_only_its_nack() {
         false,
         true,
         false,
+        RtpVideoCodec::Vp8,
         OfferExtensions {
             video_fec: true,
             ..Default::default()
@@ -1719,13 +1730,18 @@ fn whep_red_parity_consumes_a_sequence_number_but_is_not_a_video_fragment() {
 }
 
 fn whep_red_receiver(tap: MemoryTap) -> (WebRtcClientEngine<MemoryTap>, Instant, u8, u32) {
-    use webrtc_proto::negotiate::NegotiatedVideoFec;
-
     let WhepPair {
         mut cli_engine,
         now,
         ..
     } = connect_whep(1200, false, tap);
+    let (pt, ssrc) = enable_whep_red(&mut cli_engine);
+    (cli_engine, now, pt, ssrc)
+}
+
+fn enable_whep_red(cli_engine: &mut WebRtcClientEngine<MemoryTap>) -> (u8, u32) {
+    use webrtc_proto::negotiate::NegotiatedVideoFec;
+
     let video = cli_engine.negotiated.video.as_ref().unwrap();
     let (pt, ssrc) = (video.payload_type, video.remote_ssrc.unwrap());
     let fec = Some(NegotiatedVideoFec::RedUlpFec {
@@ -1738,7 +1754,7 @@ fn whep_red_receiver(tap: MemoryTap) -> (WebRtcClientEngine<MemoryTap>, Instant,
         .extmap
         .video_fec_receiver(fec, Some(ssrc), pt);
     cli_engine.media.receive_track(true).unwrap().fec_rx = receiver;
-    (cli_engine, now, pt, ssrc)
+    (pt, ssrc)
 }
 
 fn whep_fec_receiver(flex: bool) -> (WebRtcClientEngine<MemoryTap>, Instant, u8, u32) {
@@ -3147,7 +3163,7 @@ fn decrypted_rtp(
     }
 }
 
-fn vp8_fragment(
+fn video_fragment(
     pt: u8,
     ssrc: u32,
     seq: u16,
@@ -3166,7 +3182,7 @@ fn whep_reordered_padding_and_media_do_not_leave_phantom_missing_fragments() {
     let (mut engine, now) = whep_rtx_receiver(Some(43));
     let video = engine.negotiated().video.as_ref().unwrap();
     let (pt, ssrc) = (video.payload_type, video.remote_ssrc.unwrap());
-    let fragment = |seq, end, payload: &[u8]| vp8_fragment(pt, ssrc, seq, 100, end, payload);
+    let fragment = |seq, end, payload: &[u8]| video_fragment(pt, ssrc, seq, 100, end, payload);
     for packet in [
         fragment(10, false, &[0x10, 0x10, 0, 0, 0x9d, 1, 0x2a]),
         fragment(13, false, &[0, 0x42]),
@@ -3221,7 +3237,7 @@ fn lineage_distinguishes_inband_config_and_consumes_repaired_frame_once() {
     let video = engine.negotiated().video.as_ref().unwrap();
     let (pt, ssrc) = (video.payload_type, video.remote_ssrc.unwrap());
     let rtx_pt = PayloadType::try_from(video.rtx.unwrap().payload_type).unwrap();
-    let fragment = |seq, end, payload: &[u8]| vp8_fragment(pt, ssrc, seq, 20, end, payload);
+    let fragment = |seq, end, payload: &[u8]| video_fragment(pt, ssrc, seq, 20, end, payload);
     let middle = fragment(0, false, &[0, 0x40, 1, 0xf0, 0]);
     for packet in [
         fragment(u16::MAX, false, &[0x10, 0x10, 0, 0, 0x9d, 1, 0x2a]),
@@ -3279,6 +3295,251 @@ fn lineage_distinguishes_inband_config_and_consumes_repaired_frame_once() {
 }
 
 #[test]
+fn whep_keeps_picture_origin_completeness_separate_from_repaired_media() {
+    use client_utils::tap::{TapFrameSource, TapRtpVideoRecord};
+
+    for repair in [false, true] {
+        let tap = MemoryTap::new();
+        let WhepPair {
+            mut cli_engine,
+            now,
+            ..
+        } = connect_whep_with_options(
+            1200,
+            false,
+            true,
+            false,
+            RtpVideoCodec::H264,
+            OfferExtensions::default(),
+            tap.clone(),
+        );
+        let (pt, ssrc) = enable_whep_red(&mut cli_engine);
+        let mut receive = |packet, unit| {
+            cli_engine
+                .handle_incoming_whep_rtp(now, packet, false, TapUnitId(unit))
+                .unwrap();
+        };
+        let fragment = |seq, marker, data: &[u8]| video_fragment(pt, ssrc, seq, 300, marker, data);
+        receive(
+            video_fragment(
+                pt,
+                ssrc,
+                10,
+                100,
+                true,
+                &[0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4],
+            ),
+            1,
+        );
+        receive(
+            video_fragment(pt, ssrc, 11, 200, true, &[0x68, 0xce, 0x3c, 0x80]),
+            2,
+        );
+        receive(fragment(12, false, &[0x7c, 0x85, 0xb8]), 3);
+        if repair {
+            let middle = fragment(13, false, &[0x7c, 0x05, 0x4a]);
+            receive(fragment(14, true, &[0x7c, 0x45, 0x80]), 5);
+            receive(whep_parity(false, 15, &[&middle]), 6);
+        } else {
+            receive(fragment(13, true, &[0x7c, 0x45, 0x4a, 0x80]), 5);
+        }
+        let result = tap.snapshot().into_iter().find_map(|(_, event)| {
+            if let TapEvent::Qos(TapQosEvent::FrameLineage {
+                source: Some(TapFrameSource::RtpVideo(source)),
+                units,
+                missing_fragments,
+                ..
+            }) = event
+                && let TapRtpVideoRecord::Picture { incomplete, .. } = source.record
+            {
+                Some((units, missing_fragments, incomplete))
+            } else {
+                None
+            }
+        });
+        let (units, missing, incomplete) = result.expect("complete IDR");
+        assert_eq!(units.as_slice(), &[TapUnitId(3), TapUnitId(5)]);
+        assert_eq!(missing, 0);
+        assert_eq!(incomplete, repair);
+    }
+}
+
+#[test]
+fn whep_parameter_origins_never_assign_recovered_sps_bytes_to_the_parity_packet() {
+    use client_utils::tap::{TapFrameSource, TapRtpParameter, TapRtpVideoRecord};
+
+    for fragmented in [false, true] {
+        let tap = MemoryTap::new();
+        let WhepPair {
+            mut cli_engine,
+            now,
+            ..
+        } = connect_whep_with_options(
+            1200,
+            false,
+            true,
+            false,
+            RtpVideoCodec::H264,
+            OfferExtensions::default(),
+            tap.clone(),
+        );
+        let (pt, ssrc) = enable_whep_red(&mut cli_engine);
+        let sps = |seq, marker, body: &[u8]| video_fragment(pt, ssrc, seq, 100, marker, body);
+        let mut receive = |packet, unit| {
+            cli_engine
+                .handle_incoming_whep_rtp(now, packet, false, TapUnitId(unit))
+                .unwrap();
+        };
+        let next = if fragmented {
+            receive(sps(10, false, &[0x7c, 0x87, 0x42, 0]), 40);
+            let middle = sps(11, false, &[0x7c, 7, 0x1e, 0xda, 5]);
+            receive(sps(12, true, &[0x7c, 0x47, 7, 0xe4]), 41);
+            receive(whep_parity(false, 13, &[&middle]), 42);
+            14
+        } else {
+            let first = sps(10, true, &[0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4]);
+            receive(whep_parity(false, 11, &[&first]), 42);
+            12
+        };
+        receive(
+            video_fragment(pt, ssrc, next, 200, true, &[0x68, 0xce, 0x3c, 0x80]),
+            43,
+        );
+        receive(
+            video_fragment(pt, ssrc, next + 1, 300, true, &[0x65, 0xb8, 0x4a, 0x80]),
+            44,
+        );
+        let (units, source) = tap
+            .snapshot()
+            .into_iter()
+            .find_map(|(_, event)| match event {
+                TapEvent::Qos(TapQosEvent::FrameLineage {
+                    source: Some(TapFrameSource::RtpVideo(source)),
+                    units,
+                    missing_fragments: 0,
+                    ..
+                }) if source.record == TapRtpVideoRecord::Configuration => Some((units, source)),
+                _ => None,
+            })
+            .expect("the repaired configuration was released");
+        assert_eq!(source.table, TapUnitId(if fragmented { 40 } else { 42 }));
+        assert!(!units.contains(&TapUnitId(42)));
+        if fragmented {
+            assert_eq!(
+                units.as_slice(),
+                [TapUnitId(40), TapUnitId(41), TapUnitId(43)]
+            );
+            assert!(matches!(&source.parameters[0].1,
+                TapRtpParameter::Packets { units, incomplete: true, .. }
+                    if units.as_slice() == [TapUnitId(40), TapUnitId(41)]));
+        } else {
+            assert_eq!(units.as_slice(), [TapUnitId(43)]);
+            assert_eq!(source.parameters[0].1, TapRtpParameter::NoUniquePacket);
+        }
+    }
+}
+
+#[test]
+fn whep_parameter_origins_use_only_the_admitted_rtx_fragment() {
+    use client_utils::tap::{
+        TapDir, TapFrameSource, TapRtpParameter, TapRtpVideoRecord, TapTransportKind,
+    };
+    use rtp_formats::codec::rtx::wrap_rtx_packet;
+
+    let tap = MemoryTap::new();
+    let WhepPair {
+        mut cli_engine,
+        now,
+        srv_addr,
+        ..
+    } = connect_whep_with_options(
+        1200,
+        false,
+        true,
+        false,
+        RtpVideoCodec::H264,
+        OfferExtensions::default(),
+        tap.clone(),
+    );
+    let video = cli_engine.negotiated().video.as_ref().unwrap();
+    let (pt, ssrc) = (video.payload_type, video.remote_ssrc.unwrap());
+    let rtx = video.rtx.unwrap();
+    let fragment =
+        |seq, marker, payload: &[u8]| video_fragment(pt, ssrc, seq, 100, marker, payload);
+    let repair = |packet: &RtpTrivialPacket, seq| {
+        wrap_rtx_packet(
+            packet,
+            rtx.payload_type.try_into().unwrap(),
+            rtx.remote_ssrc.unwrap_or_else(|| ssrc.wrapping_add(1)),
+            seq,
+        )
+    };
+    // One SPS in FU-A, an already buffered repair, a successful repair
+    // and a late repeat with an identical payload and original sequence.
+    let start = fragment(10, false, &[0x7c, 0x87, 0x42, 0]);
+    let middle = fragment(11, false, &[0x7c, 7, 0x1e, 0xda, 5]);
+    let end = fragment(12, true, &[0x7c, 0x47, 7, 0xe4]);
+    for packet in [
+        start,
+        end.clone(),
+        repair(&end, 50),
+        repair(&middle, 51),
+        repair(&middle, 52),
+        video_fragment(pt, ssrc, 13, 200, true, &[0x68, 0xce, 0x3c, 0x80]),
+        video_fragment(pt, ssrc, 14, 300, true, &[0x65, 0xb8, 0x4a, 0x80]),
+    ] {
+        cli_engine
+            .handle_media(now, decrypted_rtp(srv_addr, &packet))
+            .unwrap();
+    }
+    let events = tap.snapshot();
+    let received: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::TransportUnit {
+                id,
+                direction: TapDir::Rx,
+                kind: TapTransportKind::Rtp { .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let [first, last, _, repaired, _, pps, idr] = received.as_slice() else {
+        panic!("expected seven wire datagrams")
+    };
+    let frames: Vec<_> = events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                source: Some(TapFrameSource::RtpVideo(source)),
+                missing_fragments: 0,
+                ..
+            }) => Some((units.as_slice(), source.as_ref())),
+            _ => None,
+        })
+        .collect();
+    let [(config, source), (picture, picture_source)] = frames.as_slice() else {
+        panic!("expected a configuration and picture, got {frames:?}")
+    };
+    assert_eq!(source.record, TapRtpVideoRecord::Configuration);
+    assert_eq!(*config, [*first, *repaired, *last, *pps]);
+    assert_eq!(*picture, [*idr]);
+    assert_eq!(
+        picture_source.record,
+        TapRtpVideoRecord::Picture {
+            inserted_prefix: 2,
+            incomplete: false
+        }
+    );
+    assert!(matches!(source.parameters.as_slice(),
+        [(0, TapRtpParameter::Packets { units: s, packet_nal: 0, incomplete: false }),
+         (1, TapRtpParameter::Packets { units: p, packet_nal: 0, incomplete: false })]
+        if s.as_slice() == [*first, *repaired, *last] && p.as_slice() == [*pps]));
+}
+
+#[test]
 fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
     use client_utils::tap::{TapDir, TapRtpAdmission, TapRtxSkip, TapTransportKind};
     use rtp_formats::codec::rtx::wrap_rtx_packet;
@@ -3298,7 +3559,7 @@ fn whep_separates_rtx_decapsulation_admission_and_frame_contributors() {
     );
     let rtx = video.rtx.unwrap();
     let packet = |seq, timestamp, marker, payload: &[u8]| {
-        vp8_fragment(pt, ssrc, seq, timestamp, marker, payload)
+        video_fragment(pt, ssrc, seq, timestamp, marker, payload)
     };
     let repair = |packet: &RtpTrivialPacket, seq| {
         wrap_rtx_packet(
@@ -3547,6 +3808,7 @@ fn whep_audio_red_attributes_both_blocks_to_one_received_datagram() {
         true,
         true,
         true,
+        RtpVideoCodec::Vp8,
         OfferExtensions {
             audio_red: true,
             ..Default::default()
@@ -3820,6 +4082,7 @@ fn client_without_rtcp_rsize_wraps_feedback_in_minimal_compound_and_drops_standa
         false,
         false,
         false,
+        RtpVideoCodec::Vp8,
         OfferExtensions::default(),
         MemoryTap::new(),
     );

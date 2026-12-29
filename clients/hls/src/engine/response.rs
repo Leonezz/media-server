@@ -10,6 +10,21 @@ use super::{
 use crate::errors::{HlsClientError, HlsClientResult};
 
 impl HlsPullEngine {
+    /// A trailing playlist can grow until it ends. A listed full segment
+    /// already closes its last part, even when other segments follow.
+    pub(crate) fn part_ends_segment(&self, role: HlsTrackRole, msn: u64, part: u32) -> bool {
+        let track = match role {
+            HlsTrackRole::Primary => &self.primary,
+            HlsTrackRole::Audio => self.audio.as_ref().expect("scheduled audio track"),
+        };
+        let Some((_, media)) = &track.last_media else {
+            return false;
+        };
+        (media.end_list || super::playlist::compute_trailing_msn(media) != msn)
+            && super::playlist::parts_at(media, msn)
+                .is_some_and(|parts| parts.len() == part.saturating_add(1) as usize)
+    }
+
     fn sync_ts_timelines(&mut self) {
         if let Some(audio) = &mut self.audio
             && self.primary.active_discontinuity_sequence.unwrap_or(0)
@@ -107,22 +122,47 @@ impl HlsPullEngine {
         msn: u64,
         part: Option<u32>,
     ) -> HlsClientResult<()> {
+        let Some(track) = self.track_mut(role) else {
+            return Ok(());
+        };
+        let attempts = match part {
+            Some(part) => track.missing_part_attempts.entry((msn, part)).or_default(),
+            None => track.missing_segment_attempts.entry(msn).or_default(),
+        };
+        *attempts = attempts.saturating_add(1);
+        if *attempts >= 2 {
+            return self.finish_media_gap(role, msn, part);
+        }
+        track.response_progress = None;
+        track.pending_reload = None;
+        let media_base = track.media_url.clone();
+        self.queue.retain(|a| a.role() != Some(role));
+        if let Some(base) = media_base {
+            self.enqueue_front(HlsAction::WaitThenReload {
+                role,
+                delay: MISSING_RETRY_DELAY,
+                url: strip_hls_query(&base),
+            });
+        }
+        Ok(())
+    }
+
+    /// A missing response exhausted its retry, or the decoder already
+    /// consumed its transport packets. Both leave the same delivery gap.
+    pub(crate) fn finish_media_gap(
+        &mut self,
+        role: HlsTrackRole,
+        msn: u64,
+        part: Option<u32>,
+    ) -> HlsClientResult<()> {
         let require_complete = self.require_complete;
-        let (attempts, end_list_seen, backoff_delay, media_base, saved_media) = {
+        let (end_list_seen, backoff_delay, media_base, saved_media) = {
             let Some(track) = self.track_mut(role) else {
                 return Ok(());
             };
             track.response_progress = None;
             track.pending_reload = None;
-            let attempts = {
-                let slot = match part {
-                    Some(part) => track.missing_part_attempts.entry((msn, part)).or_default(),
-                    None => track.missing_segment_attempts.entry(msn).or_default(),
-                };
-                *slot = slot.saturating_add(1);
-                *slot
-            };
-            if attempts >= 2 && !require_complete {
+            if !require_complete {
                 if let Some(part) = part {
                     track.missing_part_attempts.remove(&(msn, part));
                     track.mark_part_consumed(msn, part);
@@ -133,25 +173,12 @@ impl HlsPullEngine {
                 track.skip_media();
             }
             (
-                attempts,
                 track.end_list_seen,
                 track.unchanged_backoff_delay(),
                 track.media_url.clone(),
                 track.last_media.clone(),
             )
         };
-
-        if attempts < 2 {
-            self.queue.retain(|a| a.role() != Some(role));
-            if let Some(base) = media_base {
-                self.enqueue_front(HlsAction::WaitThenReload {
-                    role,
-                    delay: MISSING_RETRY_DELAY,
-                    url: strip_hls_query(&base),
-                });
-            }
-            return Ok(());
-        }
 
         if require_complete {
             self.queue.retain(|a| a.role() != Some(role));
@@ -206,7 +233,9 @@ impl HlsPullEngine {
         };
         let disc_seq = track.active_discontinuity_sequence.unwrap_or(0);
         let continuation = match request {
-            MediaRequest::Init => SegmentContinuation::default(),
+            MediaRequest::Init => {
+                SegmentContinuation::default().with_mpegts_tail(&mut track.ts_tail)
+            }
             MediaRequest::Media(msn) => {
                 let fallback_iv = track
                     .segment_keys

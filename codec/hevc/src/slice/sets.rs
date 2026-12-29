@@ -9,7 +9,7 @@ use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
 use wire_codec::{RbspBitReader, WireDecode, WireEncode};
 
 use crate::{
-    errors::HevcCodecResult,
+    errors::{HevcCodecError, HevcCodecResult},
     hvcc::{HevcDecoderConfigurationRecord, HevcParameterSetArray, HevcTemporalLayerCount},
     nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
     params::{HevcChromaFormatIdc, HevcPps, HevcPpsId, HevcSps, HevcSpsId, HevcVps},
@@ -31,7 +31,25 @@ pub struct HevcParameterSets {
 
 // Sharing individual sets keeps an in-band update from duplicating the RPS
 // tables of every other SPS in the same snapshot.
-type SetTable<T, const N: usize> = Option<Arc<[Option<StoredSet<T>>; N]>>;
+type SetTable<T, const N: usize> = Option<Arc<[Slot<T>; N]>>;
+
+// An absent decoder entry can be an extension we never installed or a
+// previously active ID that must stay out of every merge with the old hvcC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Slot<T> {
+    Unmanaged,
+    Active(StoredSet<T>),
+    Invalidated,
+}
+
+impl<T> Slot<T> {
+    fn as_ref(&self) -> Option<&StoredSet<T>> {
+        match self {
+            Self::Active(set) => Some(set),
+            Self::Unmanaged | Self::Invalidated => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StoredSet<T> {
@@ -46,12 +64,12 @@ fn update<T: Clone, const N: usize>(
     value: T,
     nalu: &HevcNalUnit,
 ) -> ParameterEffect {
-    let table = table.get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
+    let table = table.get_or_insert_with(|| Arc::new([const { Slot::Unmanaged }; N]));
     let i = usize::from(key.id);
     if table[i].as_ref().is_some_and(|old| old.nalu == *nalu) {
         return ParameterEffect::Unchanged(key);
     }
-    Arc::make_mut(table)[i] = Some(StoredSet {
+    Arc::make_mut(table)[i] = Slot::Active(StoredSet {
         parsed: Arc::new(value),
         nalu: HevcNalUnit::new(nalu.header, Bytes::copy_from_slice(&nalu.payload)),
     });
@@ -66,14 +84,111 @@ fn invalidate<T: Clone, const N: usize>(
 ) -> ParameterEffect {
     let slot = usize::from(key.id);
     if let Some(entries) = table
-        && entries.get(slot).is_some_and(Option::is_some)
+        && matches!(entries.get(slot), Some(Slot::Active(_)))
     {
-        Arc::make_mut(entries)[slot] = None;
+        Arc::make_mut(entries)[slot] = Slot::Invalidated;
         ParameterEffect::Invalidated(key)
     } else {
         ParameterEffect::Rejected {
             kind: key.kind,
             id: Some(key.id),
+        }
+    }
+}
+
+// Resolve each base NAL once and report the prefix actually retained at its
+// output position. An installed replacement may reference a different parent
+// than the original. New IDs append to the first array of their kind, which
+// can precede a previously visited entry in another array.
+fn merge<T, P, const N: usize>(
+    record: &mut HevcDecoderConfigurationRecord,
+    kind: HevcNaluType,
+    table: &SetTable<T, N>,
+    decode: impl Fn(&HevcNalUnit) -> HevcCodecResult<P>,
+    id: impl Fn(&P) -> u8,
+    prefix: impl Fn(&T) -> &P,
+    mut retain: impl FnMut((usize, usize), &P),
+) -> HevcCodecResult<[bool; N]> {
+    let mut seen = [false; N];
+    let mut first_array = None;
+    for (index, array) in record.arrays.iter_mut().enumerate() {
+        if array.nal_unit_type != kind {
+            continue;
+        }
+        first_array.get_or_insert(index);
+        let mut kept = 0;
+        for src in 0..array.nalus.len() {
+            let raw = &mut array.nalus[src];
+            let unit = HevcNalUnit::decode_exact(raw.clone())?;
+            if unit.header.nal_unit_type != kind {
+                return Err(HevcCodecError::UnexpectedNaluType {
+                    expected: kind,
+                    actual: unit.header.nal_unit_type,
+                });
+            }
+            if unit.header.layer_id == HevcLayerId::BASE {
+                let original = decode(&unit)?;
+                let i = usize::from(id(&original));
+                let retained = match table.as_ref().map(|t| &t[i]) {
+                    Some(Slot::Invalidated) => continue,
+                    Some(Slot::Active(entry)) => {
+                        if entry.nalu != unit {
+                            *raw = entry.nalu.encode_to_bytes()?;
+                        }
+                        prefix(&entry.parsed)
+                    }
+                    Some(Slot::Unmanaged) | None => &original,
+                };
+                seen[i] = true;
+                retain((index, kept), retained);
+            }
+            array.nalus.swap(kept, src);
+            kept += 1;
+        }
+        array.nalus.truncate(kept);
+    }
+    if let Some(table) = table {
+        for (i, slot) in table.iter().enumerate() {
+            if let Slot::Active(entry) = slot
+                && !seen[i]
+            {
+                let index = *first_array.get_or_insert_with(|| {
+                    record.arrays.push(HevcParameterSetArray {
+                        array_completeness: false,
+                        nal_unit_type: kind,
+                        nalus: Vec::new(),
+                    });
+                    record.arrays.len() - 1
+                });
+                let nalus = &mut record.arrays[index].nalus;
+                retain((index, nalus.len()), prefix(&entry.parsed));
+                nalus.push(entry.nalu.encode_to_bytes()?);
+                seen[i] = true;
+            }
+        }
+    }
+    Ok(seen)
+}
+
+// Move one PPS to the front of the base layer without changing any array's
+// length (the first can already contain u16::MAX entries). The intervening
+// PPSs keep their relative order, and no NAL needs to be decoded again.
+fn promote_pps(
+    arrays: &mut [HevcParameterSetArray],
+    first: (usize, usize),
+    selected: (usize, usize),
+) {
+    let mut next = std::mem::take(&mut arrays[selected.0].nalus[selected.1]);
+    for (index, array) in arrays.iter_mut().enumerate().skip(first.0) {
+        if array.nal_unit_type != HevcNaluType::PpsNut {
+            continue;
+        }
+        let start = if index == first.0 { first.1 } else { 0 };
+        for (slot, raw) in array.nalus.iter_mut().enumerate().skip(start) {
+            std::mem::swap(raw, &mut next);
+            if (index, slot) == selected {
+                return;
+            }
         }
     }
 }
@@ -238,7 +353,8 @@ impl HevcParameterSets {
     pub(crate) fn sequences(&self) -> impl Iterator<Item = &SliceSps> {
         self.sps
             .iter()
-            .flat_map(|table| table.iter().flatten().map(|set| set.parsed.as_ref()))
+            .flat_map(|table| table.iter().filter_map(Slot::as_ref))
+            .map(|set| set.parsed.as_ref())
     }
 
     /// Observe a complete NAL (including its two-byte header, without framing).
@@ -247,84 +363,83 @@ impl HevcParameterSets {
         HevcNalUnit::decode_exact(raw).is_ok_and(|nalu| self.observe(&nalu))
     }
 
-    /// Update only the base-layer entries we parsed. Keep SEI, extension
-    /// arrays, original array ordering, framing and non-base-layer NALs.
+    /// Replace active base-layer entries and remove explicitly invalidated
+    /// IDs. Keep unmanaged extensions, SEI, array order, framing and other layers.
+    /// Defer until every retained reference resolves and every installed PPS
+    /// has an installed sequence. Local reconstruction support is independent.
     pub fn decoder_record(
         &self,
         base: &HevcDecoderConfigurationRecord,
     ) -> HevcCodecResult<Option<HevcDecoderConfigurationRecord>> {
-        fn merge<T, const N: usize>(
-            record: &mut HevcDecoderConfigurationRecord,
-            kind: HevcNaluType,
-            table: &SetTable<T, N>,
-            id: impl Fn(&HevcNalUnit) -> HevcCodecResult<u8>,
-        ) -> HevcCodecResult<()> {
-            let Some(table) = table else { return Ok(()) };
-            let mut seen = [false; N];
-            for array in record.arrays.iter_mut().filter(|a| a.nal_unit_type == kind) {
-                for bytes in &mut array.nalus {
-                    let unit = HevcNalUnit::decode_exact(bytes.clone())?;
-                    if unit.header.layer_id != HevcLayerId::BASE {
-                        continue;
-                    }
-                    let i = usize::from(id(&unit)?);
-                    if let Some(replacement) = &table[i] {
-                        *bytes = replacement.nalu.encode_to_bytes()?;
-                        seen[i] = true;
-                    }
-                }
-            }
-            for (i, entry) in table.iter().enumerate() {
-                if let Some(entry) = entry
-                    && !seen[i]
-                {
-                    let bytes = entry.nalu.encode_to_bytes()?;
-                    if let Some(array) = record.arrays.iter_mut().find(|a| a.nal_unit_type == kind)
-                    {
-                        array.nalus.push(bytes);
-                    } else {
-                        record.arrays.push(HevcParameterSetArray {
-                            array_completeness: false,
-                            nal_unit_type: kind,
-                            nalus: vec![bytes],
-                        });
-                    }
-                }
-            }
-            Ok(())
-        }
-        // A new PPS (or SPS) may precede its dependency in an earlier AU.
-        // Keep that update pending without publishing an invalid hvcC.
-        if self
-            .pps
-            .iter()
-            .flat_map(|t| t.iter().flatten())
-            .any(|p| self.decoder_parameters(p.parsed.pps.pps_id.get()).is_none())
-            || self.vps.as_ref().is_some_and(|v| {
-                self.sequences()
-                    .any(|s| v[usize::from(s.sps.vps_id.get())].is_none())
-            })
-        {
-            return Ok(None);
-        }
         let mut record = base.clone();
-        merge(&mut record, HevcNaluType::VpsNut, &self.vps, |n| {
-            HevcVps::from_nalu(n).map(|p| p.vps_id.get())
-        })?;
-        merge(&mut record, HevcNaluType::SpsNut, &self.sps, |n| {
-            HevcSps::from_nalu(n).map(|p| p.sps_id.get())
-        })?;
-        merge(&mut record, HevcNaluType::PpsNut, &self.pps, |n| {
-            HevcPps::from_nalu(n).map(|p| p.pps_id.get())
-        })?;
-        let Some(pps) = record.first_base_nalu_of_type(HevcNaluType::PpsNut)? else {
+        let vps = merge(
+            &mut record,
+            HevcNaluType::VpsNut,
+            &self.vps,
+            HevcVps::from_nalu,
+            |v| v.vps_id.get(),
+            |v| v,
+            |_, _| {},
+        )?;
+        // A standalone SPS/PPS capture may have no VPS. Removing the last
+        // declared VPS must not turn a previously required dependency optional.
+        let declared_vps = self.vps.is_some() || vps.contains(&true);
+        let mut complete = true;
+        let sps = merge(
+            &mut record,
+            HevcNaluType::SpsNut,
+            &self.sps,
+            HevcSps::from_nalu,
+            |s| s.sps_id.get(),
+            |s| &s.sps,
+            |_, s| {
+                // An SPS can require a VPS before any PPS references it.
+                let required = declared_vps
+                    || self
+                        .sequence(s.sps_id)
+                        .is_some_and(|seq| seq.sps_multilayer_extension_flag);
+                complete &= !required || vps[usize::from(s.vps_id.get())];
+            },
+        )?;
+        let mut first = None;
+        let mut primary = None;
+        merge(
+            &mut record,
+            HevcNaluType::PpsNut,
+            &self.pps,
+            HevcPps::from_nalu,
+            |p| p.pps_id.get(),
+            |p| &p.pps,
+            |position, p| {
+                complete &= sps[usize::from(p.sps_id.get())];
+                if first.is_none_or(|old| position < old) {
+                    first = Some(position);
+                }
+                // An unmanaged prefix may be carried through, but it cannot
+                // supply the dependency of an installed picture parameter set.
+                let Some(picture) = self.picture(p.pps_id) else {
+                    return;
+                };
+                let Some(sequence) = self.sequence(p.sps_id) else {
+                    complete = false;
+                    return;
+                };
+                complete &= self.base_layer(sequence, picture) != BaseLayer::MissingVps;
+                if primary.is_none_or(|(old, _)| position < old) {
+                    primary = Some((position, &sequence.sps));
+                }
+            },
+        )?;
+        // Every retained prefix needs its dependency, including extensions
+        // the slice parser cannot install. Keep incomplete updates pending.
+        let Some((first, (selected, s))) = first.zip(primary).filter(|_| complete) else {
             return Ok(None);
         };
-        let pps = HevcPps::from_nalu(&pps)?;
-        let Some(active) = self.decoder_parameters(pps.pps_id.get()) else {
-            return Ok(None);
-        };
-        let s = active.sequence;
+        // Record readers follow the first base PPS. Give them the same chain
+        // used to derive the header, even when an extension came first.
+        if selected != first {
+            promote_pps(&mut record.arrays, first, selected);
+        }
         record.profile_tier_level = s.profile_tier_level.general;
         record.chroma_format = s.chroma_format_idc;
         record.bit_depth_luma = s.bit_depth_luma;
@@ -406,25 +521,28 @@ impl HevcParameterSets {
 impl HevcParameterSets {
     // Override parsed syntax for slice-header tests without manufacturing a new NAL.
     pub(super) fn override_sequence(&mut self, sps: SliceSps) {
-        Arc::make_mut(self.sps.as_mut().unwrap())[0]
-            .as_mut()
-            .unwrap()
-            .parsed = Arc::new(sps);
+        let Slot::Active(set) = &mut Arc::make_mut(self.sps.as_mut().unwrap())[0] else {
+            panic!("missing test SPS")
+        };
+        set.parsed = Arc::new(sps);
     }
 
     pub(super) fn override_picture(&mut self, pps: SlicePps) {
-        Arc::make_mut(self.pps.as_mut().unwrap())[0]
-            .as_mut()
-            .unwrap()
-            .parsed = Arc::new(pps);
+        let Slot::Active(set) = &mut Arc::make_mut(self.pps.as_mut().unwrap())[0] else {
+            panic!("missing test PPS")
+        };
+        set.parsed = Arc::new(pps);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{errors::HevcCodecError, nalu::HevcNaluHeader, slice::tests::config};
+    use crate::{nalu::HevcNaluHeader, slice::tests::config};
     use wire_codec::{BitPos, NodeStatus, WireInspectWith};
+
+    // PPS 1 references SPS 0 and declares an unsupported POC reset.
+    const EXTENSION_PPS: Bytes = Bytes::from_static(&[0x44, 1, 0x51, 0x7d, 0x60, 0x45, 0x40, 0xa8]);
 
     #[test]
     fn broken_first_entry_is_distinct_from_absence_and_does_not_replace_a_snapshot() {
@@ -451,6 +569,15 @@ mod tests {
         assert!(matches!(
             sets.decoder_record(&base),
             Err(HevcCodecError::InvalidTemporalIdPlus1(0))
+        ));
+        // Filtering layers must not hide a different NAL type in this array.
+        base.arrays[2].nalus[0] = Bytes::from_static(&[0x42, 9, 0x80]);
+        assert!(matches!(
+            sets.decoder_record(&base),
+            Err(HevcCodecError::UnexpectedNaluType {
+                expected: HevcNaluType::PpsNut,
+                actual: HevcNaluType::SpsNut,
+            })
         ));
         assert_eq!(sets.decoder_record(&original).unwrap().unwrap(), original);
     }
@@ -541,6 +668,268 @@ mod tests {
         assert!(!params.single_layer_configuration);
         assert_eq!(cfg.first_raw_of_type(HevcNaluType::PpsNut), Some(&other));
         assert_eq!(sets.decoder_record(&cfg).unwrap().as_ref(), Some(&cfg));
+    }
+
+    #[test]
+    fn invalidation_removes_every_copy_but_keeps_unmanaged_entries_in_wire_order() {
+        use crate::hvcc::HevcNaluLengthSize;
+
+        let mut base = config();
+        base.length_size = HevcNaluLengthSize::TwoBytes;
+        base.avg_frame_rate = 123;
+        let pps = &mut base.arrays[2];
+        let original = pps.nalus[0].clone();
+        let mut upper = HevcPps::default().to_nalu();
+        upper.header.layer_id = HevcLayerId::try_new(1).unwrap();
+        let upper = upper.encode_to_bytes().unwrap();
+        let active = HevcPps {
+            pps_id: HevcPpsId::try_new(63).unwrap(),
+            ..Default::default()
+        }
+        .to_nalu()
+        .encode_to_bytes()
+        .unwrap();
+        // PPS 1 declares an unsupported POC reset. It was never installed,
+        // so it must not be mistaken for the explicitly invalidated PPS 0.
+        let extension = EXTENSION_PPS;
+        pps.nalus
+            .extend([upper.clone(), active.clone(), original.clone()]);
+        base.arrays.push(HevcParameterSetArray {
+            array_completeness: false,
+            nal_unit_type: HevcNaluType::PrefixSeiNut,
+            nalus: vec![Bytes::from_static(&[0x4e, 1, 0x80])],
+        });
+        base.arrays.push(HevcParameterSetArray {
+            array_completeness: false,
+            nal_unit_type: HevcNaluType::PpsNut,
+            nalus: vec![original.clone(), extension.clone()],
+        });
+        let initial = HevcParameterSets::from_hvcc(&base);
+        let mut current = initial.clone();
+        let key = ParameterKey::new(ParameterKind::Pps, 0);
+        assert_eq!(
+            current.invalidate_slot(key),
+            ParameterEffect::Invalidated(key)
+        );
+        let mut expected = base.clone();
+        expected.arrays[2].nalus = vec![upper, active];
+        expected.arrays[4].nalus = vec![extension];
+        // A later bad entry must still fail the entire merge after filtering.
+        let mut broken = base.clone();
+        broken.arrays[4].nalus.push(Bytes::from_static(&[0x44, 0]));
+        assert!(matches!(
+            current.decoder_record(&broken),
+            Err(HevcCodecError::InvalidTemporalIdPlus1(0))
+        ));
+        let record = current.decoder_record(&base).unwrap().unwrap();
+        assert_eq!(record, expected);
+        let bytes = record.encode_to_bytes().unwrap();
+        let rebuilt = HevcParameterSets::from_hvcc(
+            &HevcDecoderConfigurationRecord::decode_exact(bytes).unwrap(),
+        );
+        assert!(rebuilt.decoder_parameters(0).is_none());
+        assert!(rebuilt.decoder_parameters(1).is_none());
+        assert_eq!(
+            rebuilt.decoder_parameters(63).unwrap().pps,
+            current.decoder_parameters(63).unwrap().pps
+        );
+        assert_eq!(initial.decoder_record(&base).unwrap().as_ref(), Some(&base));
+        assert!(current.observe_bytes(original));
+        assert_eq!(current, initial);
+        assert_eq!(current.decoder_record(&base).unwrap().as_ref(), Some(&base));
+        // Also restore against the already published record, where the
+        // recovered ID needs to be appended rather than replaced.
+        let restored = current.decoder_record(&record).unwrap().unwrap();
+        assert_eq!(HevcParameterSets::from_hvcc(&restored), initial);
+    }
+
+    #[test]
+    fn primary_is_chosen_in_output_order_across_pps_arrays_and_new_slots() {
+        let mut base = config();
+        let upper = Bytes::from_static(&[0x44, 9, 0x80]);
+        base.arrays[2].nalus = vec![upper.clone(), EXTENSION_PPS];
+        let mut sets = HevcParameterSets::from_hvcc(&base);
+        assert!(sets.decoder_record(&base).unwrap().is_none());
+
+        let active = HevcPps::default().to_nalu();
+        let mut later = base.arrays[2].clone();
+        later.nalus = vec![active.encode_to_bytes().unwrap()];
+        base.arrays.push(later);
+        assert!(sets.observe(&active));
+        let merged = sets.decoder_record(&base).unwrap().unwrap();
+        assert_eq!(merged.first_raw_of_type(HevcNaluType::PpsNut), Some(&upper));
+        assert_eq!(
+            merged
+                .first_base_nalu_of_type(HevcNaluType::PpsNut)
+                .unwrap(),
+            Some(active.clone())
+        );
+        assert_eq!(merged.arrays[2].nalus.len(), base.arrays[2].nalus.len());
+        assert_eq!(merged.arrays[3].nalus, [EXTENSION_PPS]);
+
+        // A newly installed ID appends to the earlier array. It becomes
+        // primary before PPS 0 even though it is processed last.
+        let new = HevcPps {
+            pps_id: HevcPpsId::try_new(63).unwrap(),
+            ..Default::default()
+        }
+        .to_nalu();
+        assert!(sets.observe(&new));
+        let merged = sets.decoder_record(&base).unwrap().unwrap();
+        assert_eq!(
+            merged.arrays[2].nalus,
+            [upper, new.encode_to_bytes().unwrap(), EXTENSION_PPS]
+        );
+        assert_eq!(merged.arrays[3], base.arrays[3]);
+        assert_eq!(HevcParameterSets::from_hvcc(&merged), sets);
+    }
+
+    #[test]
+    fn retained_prefixes_need_their_own_dependencies_even_outside_the_decoder_table() {
+        use crate::params::HevcVpsId;
+
+        let mut base = config();
+        let vps = HevcVps {
+            vps_id: HevcVpsId::try_new(1).unwrap(),
+            ..Default::default()
+        };
+        let mut sps = HevcSps::from_nalu(
+            &base
+                .first_base_nalu_of_type(HevcNaluType::SpsNut)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        sps.sps_id = HevcSpsId::try_new(1).unwrap();
+        sps.vps_id = vps.vps_id;
+        let pps = HevcPps {
+            sps_id: sps.sps_id,
+            ..Default::default()
+        };
+        base.arrays[0]
+            .nalus
+            .push(vps.to_nalu().encode_to_bytes().unwrap());
+        base.arrays[1]
+            .nalus
+            .push(sps.to_nalu().encode_to_bytes().unwrap());
+        base.arrays[2].nalus = vec![pps.to_nalu().encode_to_bytes().unwrap(), EXTENSION_PPS];
+
+        // PPS 0 -> SPS 1 -> VPS 1 stays active. Only an unmanaged prefix
+        // still needs the slot being removed, first PPS 1, then SPS 0.
+        for (kind, array) in [(ParameterKind::Sps, 1), (ParameterKind::Vps, 0)] {
+            let mut record = base.clone();
+            if kind == ParameterKind::Vps {
+                record.arrays[2].nalus.pop();
+                let raw = &mut record.arrays[1].nalus[0];
+                raw.truncate(raw.len() - 1);
+                assert!(
+                    HevcSps::from_nalu(&HevcNalUnit::decode_exact(raw.clone()).unwrap()).is_ok()
+                );
+            }
+            let mut sets = HevcParameterSets::from_hvcc(&record);
+            assert!(sets.decoder_parameters(1).is_none());
+            assert_eq!(
+                sets.sequence(HevcSpsId::ZERO).is_some(),
+                kind == ParameterKind::Sps
+            );
+            assert_eq!(
+                sets.decoder_record(&record).unwrap().as_ref(),
+                Some(&record)
+            );
+            let key = ParameterKey::new(kind, 0);
+            assert_eq!(sets.invalidate_slot(key), ParameterEffect::Invalidated(key));
+            assert_eq!(sets.decoder_parameters(0).unwrap().sequence, &sps);
+            assert!(sets.decoder_record(&record).unwrap().is_none());
+            assert!(sets.observe_bytes(record.arrays[array].nalus[0].clone()));
+            assert_eq!(
+                sets.decoder_record(&record).unwrap().as_ref(),
+                Some(&record)
+            );
+        }
+    }
+
+    #[test]
+    fn an_installed_pps_needs_an_installed_sps_even_with_another_complete_chain() {
+        let mut base = config();
+        let mut sps = HevcSps::from_nalu(
+            &base
+                .first_base_nalu_of_type(HevcNaluType::SpsNut)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        sps.sps_id = HevcSpsId::try_new(1).unwrap();
+        let mut prefix = sps.to_nalu().encode_to_bytes().unwrap();
+        prefix.truncate(prefix.len() - 1);
+        assert_eq!(
+            HevcSps::from_nalu(&HevcNalUnit::decode_exact(prefix.clone()).unwrap()).unwrap(),
+            sps
+        );
+        base.arrays[1].nalus.push(prefix);
+        let mut sets = HevcParameterSets::from_hvcc(&base);
+        assert!(sets.sequence(sps.sps_id).is_none());
+        assert_eq!(sets.decoder_record(&base).unwrap().as_ref(), Some(&base));
+
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            sps_id: sps.sps_id,
+            ..Default::default()
+        };
+        assert!(sets.observe(&pps.to_nalu()));
+        assert!(sets.decoder_parameters(0).is_some());
+        assert!(sets.decoder_parameters(1).is_none());
+        assert!(sets.decoder_record(&base).unwrap().is_none());
+
+        assert!(sets.observe(&sps.to_nalu()));
+        let published = sets.decoder_record(&base).unwrap().unwrap();
+        assert_eq!(HevcParameterSets::from_hvcc(&published), sets);
+    }
+
+    #[test]
+    fn missing_dependencies_defer_publication_without_reviving_the_old_chain() {
+        use crate::params::HevcVpsId;
+
+        let base = config();
+        let mut sets = HevcParameterSets::from_hvcc(&base);
+        let vps = HevcVps {
+            vps_id: HevcVpsId::try_new(15).unwrap(),
+            ..Default::default()
+        };
+        let mut sps = sets.decoder_parameters(0).unwrap().sequence.clone();
+        sps.sps_id = HevcSpsId::try_new(15).unwrap();
+        sps.vps_id = vps.vps_id;
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(63).unwrap(),
+            sps_id: sps.sps_id,
+            ..Default::default()
+        };
+        assert!(sets.observe(&pps.to_nalu()));
+        assert!(sets.decoder_record(&base).unwrap().is_none());
+        assert!(sets.observe(&sps.to_nalu()));
+        assert!(sets.decoder_record(&base).unwrap().is_none());
+        assert!(sets.observe(&vps.to_nalu()));
+        assert!(sets.decoder_record(&base).unwrap().is_some());
+
+        for kind in [ParameterKind::Vps, ParameterKind::Sps, ParameterKind::Pps] {
+            let key = ParameterKey::new(kind, 0);
+            assert_eq!(sets.invalidate_slot(key), ParameterEffect::Invalidated(key));
+            if kind != ParameterKind::Pps {
+                assert!(sets.decoder_record(&base).unwrap().is_none());
+            }
+        }
+        let record = sets.decoder_record(&base).unwrap().unwrap();
+        assert_eq!(record.arrays.len(), 3);
+        for (array, active) in
+            record
+                .arrays
+                .iter()
+                .zip([vps.to_nalu(), sps.to_nalu(), pps.to_nalu()])
+        {
+            assert_eq!(array.nalus, [active.encode_to_bytes().unwrap()]);
+        }
+        let rebuilt = HevcParameterSets::from_hvcc(&record);
+        assert!(rebuilt.decoder_parameters(0).is_none());
+        assert_eq!(rebuilt.decoder_parameters(63).unwrap().sequence, &sps);
     }
 
     #[test]
@@ -649,11 +1038,9 @@ mod tests {
         assert_eq!(newer, sets);
     }
 
-    #[test]
-    fn only_an_embedded_base_layer_can_supply_multilayer_pictures() {
+    fn layered_prefix_without_vps(sets: &mut HevcParameterSets) -> (Bytes, Bytes) {
         let stream =
             Bytes::from_static(include_bytes!("../../tests/fixtures/layered-spatial.h265"));
-        let mut sets = HevcParameterSets::default();
         let mut vps = None;
         let mut first = None;
         for (_, range) in wire_codec::nalu::find_annexb_nalu_ranges(&stream) {
@@ -674,8 +1061,67 @@ mod tests {
                 }
             }
         }
-        let first = first.unwrap();
-        let vps = vps.unwrap();
+        (vps.unwrap(), first.unwrap())
+    }
+
+    #[test]
+    fn each_multilayer_extension_requires_a_vps_even_with_a_complete_sibling() {
+        let mut layered = HevcParameterSets::default();
+        let (vps, _) = layered_prefix_without_vps(&mut layered);
+        let params = layered.decoder_parameters(0).unwrap();
+
+        // PPS 1 -> SPS 1 stays complete. SPS 0 is not yet referenced, and
+        // a new PPS 0 would reference a standalone, single-layer SPS 0.
+        let mut base = config();
+        base.arrays.remove(0);
+        let mut sps = HevcParameterSets::from_hvcc(&base)
+            .decoder_parameters(0)
+            .unwrap()
+            .sequence
+            .clone();
+        sps.sps_id = HevcSpsId::try_new(1).unwrap();
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            sps_id: sps.sps_id,
+            ..Default::default()
+        };
+        base.arrays[0]
+            .nalus
+            .push(sps.to_nalu().encode_to_bytes().unwrap());
+        base.arrays[1].nalus = vec![pps.to_nalu().encode_to_bytes().unwrap()];
+        for unit in [params.sps, params.pps] {
+            let mut sets = HevcParameterSets::from_hvcc(&base);
+            assert!(sets.observe(unit));
+            assert_eq!(
+                sets.decoder_parameters(1).unwrap().base_layer,
+                BaseLayer::SingleLayer
+            );
+            assert!(sets.decoder_record(&base).unwrap().is_none());
+            assert!(sets.observe_bytes(vps.clone()));
+            assert!(sets.decoder_record(&base).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn only_an_embedded_base_layer_can_supply_multilayer_pictures() {
+        let size = std::num::NonZeroU32::new(64).unwrap();
+        let sps = HevcSps::minimal_main(size, size, Default::default());
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            ..Default::default()
+        };
+        let base = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+            vec![],
+            vec![sps.to_nalu().encode_to_bytes().unwrap()],
+            vec![pps.to_nalu().encode_to_bytes().unwrap()],
+            &sps,
+        )
+        .unwrap();
+        let mut sets = HevcParameterSets::from_hvcc(&base);
+        assert_eq!(sets.decoder_record(&base).unwrap().as_ref(), Some(&base));
+        assert!(sets.observe_bytes(EXTENSION_PPS));
+        assert!(sets.decoder_parameters(1).is_none());
+        let (vps, first) = layered_prefix_without_vps(&mut sets);
         let check = |sets: &HevcParameterSets, expected| {
             let params = sets.decoder_parameters(0).unwrap();
             let segment = sets.parse_slice(&first).unwrap();
@@ -685,6 +1131,15 @@ mod tests {
                 params.supports_reconstruction,
                 expected == BaseLayer::Embedded
             );
+            // A signaled external or unavailable base is still a complete
+            // declaration. A missing mandatory VPS is a pending dependency.
+            let published = sets.decoder_record(&base).unwrap();
+            assert_eq!(published.is_some(), expected != BaseLayer::MissingVps);
+            if let Some(record) = published {
+                let rebuilt = HevcParameterSets::from_hvcc(&record);
+                assert_eq!(rebuilt.decoder_parameters(0).unwrap().base_layer, expected);
+                assert!(rebuilt.decoder_parameters(1).is_none());
+            }
         };
         check(&sets, BaseLayer::MissingVps);
         for (mask, expected) in [

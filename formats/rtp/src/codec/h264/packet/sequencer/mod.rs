@@ -17,7 +17,9 @@ use crate::{
     },
     errors::RtpError,
     header::RtpHeader,
-    packet::sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer},
+    packet::sequencer::{
+        ParameterBinding, ParameterChanges, RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer,
+    },
 };
 use codec_common::video::VideoConfig;
 use codec_h264::{nalu::NalUnit, nalu_type::NALUType};
@@ -28,12 +30,14 @@ use std::{collections::VecDeque, sync::Arc};
 use utils::traits::buffer::{GenericFragmentComposer, GenericSequencer};
 pub mod de_interleaving;
 pub mod fragments;
+mod origins;
 mod timestamp_grouper;
 
 #[derive(Debug, Clone)]
 pub struct RtpH264BufferItem {
     pub nal_units: Vec<NalUnit>,
     config: Option<Arc<AvcSnapshot>>,
+    pub parameters: ParameterBinding,
     pub rtp_header: RtpHeader,
     pub decode_order_number: Option<u16>,
     pub timestamp_offset: Option<u32>,
@@ -49,6 +53,7 @@ impl RtpH264BufferItem {
         Self {
             nal_units,
             config: None,
+            parameters: ParameterBinding::default(),
             rtp_header,
             decode_order_number,
             timestamp_offset,
@@ -66,6 +71,9 @@ impl RtpH264BufferItem {
     }
 
     fn merge(&mut self, other: Self) {
+        self.parameters
+            .sample
+            .append(self.nal_units.len(), other.parameters.sample);
         self.rtp_header.origins.append(&other.rtp_header.origins);
         self.nal_units.extend(other.nal_units);
     }
@@ -79,12 +87,14 @@ pub struct RtpH264Sequencer {
     budget: crate::packet::sequencer::ReassemblyBudget,
     buffer_capacity: usize,
     evictions: FailureCount,
+    evicted_changes: ParameterChanges,
     packetization_mode: PacketizationMode,
     decoder_buffer: VecDeque<RtpH264BufferItem>,
     de_interleaving_buffer: Option<DeInterleavingBuffer>,
     fragments_buffer: RtpH264FragmentsBuffer,
     timestamp_grouper: TimestampGrouper,
     parameters: AvcParameters,
+    origins: origins::AvcOrigins,
     declared_pps: Vec<NalUnit>,
 }
 
@@ -151,6 +161,7 @@ impl RtpH264Sequencer {
             budget: Default::default(),
             buffer_capacity: DEFAULT_BUFFER_CAPACITY,
             evictions: FailureCount::default(),
+            evicted_changes: ParameterChanges::default(),
             fragments_buffer: RtpH264FragmentsBuffer::new(DEFAULT_FRAGMENT_BUFFER_CAPACITY),
 
             packetization_mode,
@@ -163,11 +174,12 @@ impl RtpH264Sequencer {
             },
             timestamp_grouper: TimestampGrouper::default(),
             parameters: AvcParameters::default(),
+            origins: origins::AvcOrigins::default(),
             declared_pps: Vec::new(),
         }
     }
 
-    fn update_parameters(&mut self, item: &RtpH264BufferItem) -> RtpH264Result<()> {
+    fn update_parameters(&mut self, item: &RtpH264BufferItem) -> RtpH264Result<ParameterBinding> {
         let mut seeded;
         let units = if !self.declared_pps.is_empty()
             && item
@@ -181,9 +193,9 @@ impl RtpH264Sequencer {
         } else {
             &item.nal_units
         };
-        self.parameters
-            .update(units)
-            .ctx(RtpH264Error::ParameterUpdate, |e| {
+        let updates = self.origins.update(&mut self.parameters, units, item).ctx(
+            RtpH264Error::ParameterUpdate,
+            |e| {
                 frame!(
                     "rtp.h264_parameters",
                     ssrc = item.rtp_header.ssrc,
@@ -193,11 +205,12 @@ impl RtpH264Sequencer {
                     nalus = item.nal_units.len()
                 )
                 .with_reason(e.diagnostic())
-            })?;
+            },
+        )?;
         if self.parameters.active.is_some() {
             self.declared_pps.clear();
         }
-        Ok(())
+        Ok(updates)
     }
 
     fn enqueue_decoder_buffer(&mut self, item: RtpH264BufferItem) -> RtpH264Result<()> {
@@ -205,13 +218,15 @@ impl RtpH264Sequencer {
         // A new timestamp may expose a missing marker. Consume only complete
         // parameters from that group. Still process the new packet on failure.
         let previous = match grouped.incomplete {
-            Some(incomplete) => self.update_parameters(&incomplete),
+            Some(incomplete) => self
+                .update_parameters(&incomplete)
+                .map(|updates| self.origins.defer(updates)),
             None => Ok(()),
         };
         let Some(mut item) = grouped.complete else {
             return previous;
         };
-        self.update_parameters(&item)?;
+        let mut updates = self.update_parameters(&item)?;
         // An interleaved suffix may be released on its own at EOF.
         // Apply parameter updates, but never turn filler into a picture.
         if item
@@ -222,6 +237,7 @@ impl RtpH264Sequencer {
                 _ => matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS),
             })
         {
+            self.origins.defer(updates);
             return previous;
         }
         if item.is_random_access()
@@ -230,11 +246,17 @@ impl RtpH264Sequencer {
             item.nal_units
                 .retain(|n| !matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS));
             item.nal_units.splice(..0, active.prefix.iter().cloned());
+            updates.inserted_prefix = active.prefix.len();
+        } else {
+            updates.sample = std::mem::take(&mut item.parameters.sample);
         }
         item.config = self.parameters.active.clone();
+        item.parameters = self.origins.finish(updates);
 
         if self.decoder_buffer.len() >= self.buffer_capacity {
-            self.decoder_buffer.pop_front();
+            if let Some(evicted) = self.decoder_buffer.pop_front() {
+                self.evicted_changes.defer(evicted.parameters);
+            }
             if let Some(count) = self.evictions.record() {
                 tracing::warn!(
                     operation = "rtp.h264_sequence",
@@ -250,7 +272,11 @@ impl RtpH264Sequencer {
         previous
     }
 
-    fn enqueue_de_interleaving_buffer(&mut self, item: RtpH264BufferItem) -> RtpH264Result<()> {
+    fn enqueue_nals(&mut self, mut item: RtpH264BufferItem, first: usize) -> RtpH264Result<()> {
+        self.origins.capture(&mut item, first);
+        if item.decode_order_number.is_none() {
+            return self.enqueue_decoder_buffer(item);
+        }
         if let Some(de_interleaving) = &mut self.de_interleaving_buffer {
             de_interleaving.enqueue(item)?;
             de_interleaving
@@ -270,54 +296,60 @@ impl RtpH264Sequencer {
         match packet.payload {
             AggregatedPayload::StapA(stap_a_packet) => {
                 let item = RtpH264BufferItem::new(stap_a_packet.nal_units, rtp_header, None, None);
-                self.enqueue_decoder_buffer(item)?;
+                self.enqueue_nals(item, 0)?;
             }
             AggregatedPayload::StapB(stap_b_packet) => {
                 // STAP-B carries the first DON. Each subsequent NAL advances
                 // it modulo 2^16, even if every NAL shares the RTP timestamp.
                 let mut don = stap_b_packet.decode_order_number;
-                let mut nalus = stap_b_packet.nal_units.into_iter().peekable();
-                while let Some(nal) = nalus.next() {
+                let mut nalus = stap_b_packet.nal_units.into_iter().enumerate().peekable();
+                while let Some((ordinal, nal)) = nalus.next() {
                     let mut header = rtp_header.clone();
                     header.marker &= nalus.peek().is_none();
-                    self.enqueue_de_interleaving_buffer(RtpH264BufferItem::new(
-                        vec![nal],
-                        header,
-                        Some(don),
-                        None,
-                    ))?;
+                    self.enqueue_nals(
+                        RtpH264BufferItem::new(vec![nal], header, Some(don), None),
+                        ordinal,
+                    )?;
                     don = don.wrapping_add(1);
                 }
             }
             AggregatedPayload::Mtap16(mtap16_packet) => {
-                mtap16_packet.nal_units.into_iter().try_for_each(|item| {
-                    let item = RtpH264BufferItem::new(
-                        vec![item.nal_unit],
-                        rtp_header.clone(),
-                        Some(
-                            mtap16_packet
-                                .decode_order_number_base
-                                .wrapping_add(item.decode_order_number_diff as u16),
-                        ),
-                        Some(item.timestamp_offset as u32),
-                    );
-                    self.enqueue_de_interleaving_buffer(item)
-                })?;
+                mtap16_packet
+                    .nal_units
+                    .into_iter()
+                    .enumerate()
+                    .try_for_each(|(ordinal, item)| {
+                        let item = RtpH264BufferItem::new(
+                            vec![item.nal_unit],
+                            rtp_header.clone(),
+                            Some(
+                                mtap16_packet
+                                    .decode_order_number_base
+                                    .wrapping_add(item.decode_order_number_diff as u16),
+                            ),
+                            Some(item.timestamp_offset as u32),
+                        );
+                        self.enqueue_nals(item, ordinal)
+                    })?;
             }
             AggregatedPayload::Mtap24(mtap24_packet) => {
-                mtap24_packet.nal_units.into_iter().try_for_each(|item| {
-                    let item = RtpH264BufferItem::new(
-                        vec![item.nal_unit],
-                        rtp_header.clone(),
-                        Some(
-                            mtap24_packet
-                                .decode_order_number_base
-                                .wrapping_add(item.decode_order_number_diff as u16),
-                        ),
-                        Some(item.timestamp_offset),
-                    );
-                    self.enqueue_de_interleaving_buffer(item)
-                })?;
+                mtap24_packet
+                    .nal_units
+                    .into_iter()
+                    .enumerate()
+                    .try_for_each(|(ordinal, item)| {
+                        let item = RtpH264BufferItem::new(
+                            vec![item.nal_unit],
+                            rtp_header.clone(),
+                            Some(
+                                mtap24_packet
+                                    .decode_order_number_base
+                                    .wrapping_add(item.decode_order_number_diff as u16),
+                            ),
+                            Some(item.timestamp_offset),
+                        );
+                        self.enqueue_nals(item, ordinal)
+                    })?;
             }
         }
         Ok(())
@@ -346,11 +378,7 @@ impl RtpH264Sequencer {
             .enqueue(fragment_item)
             .inspect_err(|_| self.reject_access_unit(sequence))?;
         if let Some(packet) = complete {
-            if packet.decode_order_number.is_some() {
-                self.enqueue_de_interleaving_buffer(packet)?;
-            } else {
-                self.enqueue_decoder_buffer(packet)?;
-            }
+            self.enqueue_nals(packet, 0)?;
         }
 
         Ok(())
@@ -387,7 +415,7 @@ impl RtpH264Sequencer {
         match packet.payload {
             RtpH264NalUnit::SingleNalu(SingleNalUnit(nalu)) => {
                 let item = RtpH264BufferItem::new(vec![nalu], rtp_header, None, None);
-                self.enqueue_decoder_buffer(item)?;
+                self.enqueue_nals(item, 0)?;
             }
             RtpH264NalUnit::Aggregated(aggregation) => {
                 self.on_aggregated_packet(rtp_header, aggregation)?;
@@ -401,6 +429,13 @@ impl RtpH264Sequencer {
     }
 
     pub fn try_dump_packets(&mut self) -> Vec<RtpH264BufferItem> {
+        // Evicting a picture does not roll back its parameter installations.
+        // Join the retained prefix once per drain, even after many evictions.
+        if let Some(first) = self.decoder_buffer.front_mut() {
+            self.evicted_changes
+                .append(std::mem::take(&mut first.parameters.prefix));
+            first.parameters.prefix = std::mem::take(&mut self.evicted_changes);
+        }
         let mut result: Vec<RtpH264BufferItem> = Vec::with_capacity(self.decoder_buffer.len());
         while let Some(item) = self.decoder_buffer.pop_front() {
             result.push(item);
@@ -410,6 +445,10 @@ impl RtpH264Sequencer {
 }
 
 impl RtpBufferedSequencer for RtpH264Sequencer {
+    fn begin_parameter_epoch(&mut self, epoch: u64) {
+        self.origins.begin_epoch(epoch, &self.parameters);
+    }
+
     fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
         if self.budget.account_non_media(ssrc, sequence) {
             self.fragments_buffer.account_non_media(ssrc, sequence);
@@ -667,6 +706,58 @@ mod interleaved_tests {
             picture(&seq.try_dump(), 90, first);
             picture(&seq.finish(), 180, next);
             assert!(seq.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn stap_b_keeps_packet_positions_across_don_wrap_and_eof_reordering() {
+        use crate::packet::sequencer::{PacketOrigins, ParameterOrigin};
+
+        let mut seq = sequencer(4);
+        seq.begin_parameter_epoch(7);
+        let mut vcl = header(10, 90, true);
+        vcl.origins = PacketOrigins::single(120);
+        seq.enqueue(stap_b(vcl, 1, &slices())).unwrap();
+        let mut sets = header(11, 90, false);
+        sets.origins = PacketOrigins::single(121);
+        seq.enqueue(stap_b(sets, u16::MAX, &[&SAMPLE[30..36], &SAMPLE[4..26]]))
+            .unwrap();
+        let batch = seq.finish();
+        let frame = picture(&batch, 90, u16::MAX);
+        assert_eq!(frame.rtp_header.origins.units(), &[121, 120]);
+        let origins = frame.parameters.config.entries();
+        assert_eq!(origins.len(), 2);
+        for (index, expected) in [1, 0].into_iter().enumerate() {
+            assert!(matches!(&origins[index],
+                (ordinal, ParameterOrigin::Packets { epoch: 7, packet_nal, packets })
+                    if *ordinal == index && *packet_nal == expected && packets.units() == [121]));
+        }
+    }
+
+    #[test]
+    fn dropping_a_buffered_picture_preserves_its_committed_parameters() {
+        use crate::packet::sequencer::{PacketOrigins, ParameterOrigin};
+        let [a, b] = slices();
+        let mut seq = sequencer(0);
+        seq.buffer_capacity = 1;
+        seq.begin_parameter_epoch(0);
+        let mut initial = header(1, 90, true);
+        initial.origins = PacketOrigins::single(111);
+        seq.enqueue(stap_b(initial, 0, &[&SAMPLE[4..26], &SAMPLE[30..36], a, b]))
+            .unwrap();
+        let mut next = header(2, 180, true);
+        next.origins = PacketOrigins::single(112);
+        seq.enqueue(stap_b(next, 4, &[a, b])).unwrap();
+        let batch = seq.try_dump();
+        let frame = picture(&batch, 180, 4);
+        assert_eq!(frame.rtp_header.origins.units(), &[112]);
+        assert_eq!(frame.parameters.version, 2);
+        assert_eq!(frame.parameters.prefix.entries().len(), 2);
+        for change in frame.parameters.prefix.entries() {
+            assert!(change.sample_ordinal.is_none());
+            assert!(
+                matches!(&change.source, ParameterOrigin::Packets { packets, .. } if packets.units() == [111])
+            );
         }
     }
 

@@ -75,8 +75,8 @@ impl Picture {
                     },
                     planar_depth: (sps.frame_mbs_only()
                         && luma == chroma
-                        && sps.get_chroma_format_idc().map_or(1, u8::from) == 1)
-                        .then_some(depth),
+                        && sps.effective_chroma_format().subsampling() == Some((1, 1)))
+                    .then_some(depth),
                 })
             }
             codecs::HEVC_ID => {

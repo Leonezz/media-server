@@ -54,6 +54,7 @@ impl Algorithm for NalConfig {
 
 #[derive(Debug, Clone, Default)]
 struct Lists {
+    rtp: Option<parameters::rtp::RtpRecords>,
     parameters: HashMap<TrackId, parameters::ParameterTimeline>,
     // A container owns the transitions only for its interpreted tracks.
     // Other tracks keep their own incremental NAL history on every append.
@@ -117,7 +118,10 @@ impl Lists {
                 return None;
             }
             projected_units = Some(units);
-        } else if committed.is_none() && !record.description.is_some_and(|d| d.inspection_only) {
+        } else if committed.is_none()
+            && !self.rtp.as_ref().is_some_and(|r| r.contains(frame.id))
+            && !record.description.is_some_and(|d| d.inspection_only)
+        {
             // A rejected sample can still expose an intact parameter NAL for
             // inspection. Only the interpreter knows whether it committed.
             for unit in record.children() {
@@ -160,6 +164,10 @@ impl Lists {
 }
 
 impl NalVideo {
+    pub(super) fn bind_rtp(&mut self, records: parameters::rtp::RtpRecords) {
+        self.lists.rtp = Some(records);
+    }
+
     pub(super) fn bind_container(
         &mut self,
         timelines: HashMap<TrackId, parameters::ParameterTimeline>,
@@ -290,6 +298,19 @@ impl VideoAnalyzer for NalVideo {
         record: RecordContext<'_>,
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
+        if let Some(records) = &self.lists.rtp
+            && records.contains(record.frame.id)
+        {
+            let track = record.frame.track_id;
+            let timeline = self.lists.parameters.entry(track).or_default();
+            let boundary = timeline.observe_rtp(record, records);
+            if boundary != parameters::rtp::Boundary::Continuous {
+                self.lists.references.interrupt(track);
+            }
+            if boundary == parameters::rtp::Boundary::Reset {
+                self.configs.reset_track(track, graph);
+            }
+        }
         let update = self.publications.get(&record.frame.id);
         self.configs.record_with_update(graph, record, update)?;
         let recovered = self.lists.observe(record, graph);

@@ -41,7 +41,7 @@ impl WireEncode for AvcDecoderConfigurationRecord {
         }
         let sps_cnt = u8::try_from(self.sequence_parameter_sets.len())
             .ok()
-            .filter(|&c| c <= 31)
+            .filter(|&c| usize::from(c) <= Self::MAX_SEQUENCE_PARAMETER_SETS)
             .ok_or_else(|| H264CodecError::SyntaxError("too many SPS in AvcC".into()))?;
         let pps_cnt = u8::try_from(self.picture_parameter_sets.len())
             .map_err(|_| H264CodecError::SyntaxError("too many PPS in AvcC".into()))?;

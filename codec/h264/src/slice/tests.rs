@@ -475,7 +475,7 @@ fn decoder_configuration_replays_every_parameter_set_in_dependency_order() {
 }
 
 #[test]
-fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
+fn in_band_config_suspends_incompatible_pps_until_their_parsing_context_returns() {
     let mut active = sets();
     let initial = active.clone();
     let (mut s, mut p) = params();
@@ -494,7 +494,7 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
         9
     );
 
-    // A new SPS chroma format changes how scaling lists in the PPS are read.
+    // Changing chroma suspends the old parse. Only PPS 9 is transmitted again.
     s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;
     let mut effects = Vec::new();
     active.update_from_avcc_with(&avcc(&s, &p), |ordinal, effect| {
@@ -506,8 +506,8 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
     assert_eq!(
         effects,
         [
-            (0, ParameterEffect::Invalidated(pps0)),
-            (0, ParameterEffect::Invalidated(pps9)),
+            (0, ParameterEffect::Suspended(pps0)),
+            (0, ParameterEffect::Suspended(pps9)),
             (0, ParameterEffect::Installed(sps0)),
             (1, ParameterEffect::Installed(pps9)),
         ]
@@ -515,6 +515,424 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
     assert!(active.decoder_ebsp(0).is_none());
     assert!(active.decoder_ebsp(9).is_some());
     assert!(initial.decoder_ebsp(0).is_some());
+
+    // PPS 0 is still bound to the original parse. The repeated PPS 9
+    // now belongs to the new chroma context despite identical bytes.
+    let (s, _) = params();
+    assert_eq!(
+        observe_effects(&mut active, &NalUnit::from(&s)),
+        [
+            ParameterEffect::Resumed(pps0),
+            ParameterEffect::Suspended(pps9),
+            ParameterEffect::Installed(sps0),
+        ]
+    );
+    assert_eq!(active.decoder_ebsp(0), initial.decoder_ebsp(0));
+    assert!(active.decoder_ebsp(9).is_none());
+}
+
+const CAVLC: &[u8] = include_bytes!("../../../../analyzer/decode/tests/avc_cavlc.h264");
+const CABAC: &[u8] = include_bytes!("../../../../analyzer/decode/tests/avc_cabac.h264");
+// #890: High, SPS 0, explicit 8-bit 4:2:0, same 64×64 map as CAVLC.
+const HIGH_420: &[u8] = &[
+    0x67, 0x64, 0x00, 0x0a, 0xac, 0xb4, 0x21, 0x34, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00,
+    0x06, 0x41, 0xe2, 0x44, 0xd4,
+];
+
+fn first_nals<const N: usize>(data: &[u8]) -> [&[u8]; N] {
+    let mut ranges = wire_codec::nalu::find_annexb_nalu_ranges(data);
+    std::array::from_fn(|_| &data[ranges.next().unwrap().1])
+}
+
+fn observe_effects(sets: &mut AvcParameterSets, nal: &NalUnit) -> Vec<ParameterEffect> {
+    let mut effects = Vec::new();
+    let changed = sets.try_observe_with(nal, |e| effects.push(e)).unwrap();
+    assert_eq!(changed, effects.iter().any(|e| e.changed()));
+    effects
+}
+
+const INSTALLED_SPS_0: ParameterEffect =
+    ParameterEffect::Installed(ParameterKey::new(ParameterKind::Sps, 0));
+const PPS_0: ParameterKey = ParameterKey::new(ParameterKind::Pps, 0);
+const SUSPENDED_PPS_0: ParameterEffect = ParameterEffect::Suspended(PPS_0);
+
+#[test]
+fn sps_replacement_preserves_the_original_pps_across_implicit_and_explicit_420() {
+    let [baseline, pps, idr] = first_nals(CAVLC);
+    let pps = NalUnit::decode_exact(pps).unwrap();
+    for (first, next) in [(baseline, HIGH_420), (HIGH_420, baseline)] {
+        let mut sets = AvcParameterSets::default();
+        assert_eq!(
+            observe_effects(&mut sets, &NalUnit::decode_exact(first).unwrap()),
+            [INSTALLED_SPS_0]
+        );
+        assert_eq!(
+            observe_effects(&mut sets, &pps),
+            [ParameterEffect::Installed(PPS_0)]
+        );
+        let original = sets.clone();
+        let (slice, old) = original.parse_slice(idr).unwrap();
+        assert_eq!(slice.idr_pic_id, Some(0));
+
+        let replacement = NalUnit::decode_exact(next).unwrap();
+        assert_eq!(observe_effects(&mut sets, &replacement), [INSTALLED_SPS_0]);
+        assert!(Arc::ptr_eq(&original.pictures, &sets.pictures));
+        assert_eq!(
+            original.decoder_ebsp(0),
+            Some((&first[1..], pps.body.as_ref()))
+        );
+        assert_eq!(sets.decoder_ebsp(0), Some((&next[1..], pps.body.as_ref())));
+        let (second, new) = sets.parse_slice(idr).unwrap();
+        assert_eq!(slice, second);
+        assert_ne!(old.get_chroma_format_idc(), new.get_chroma_format_idc());
+        assert_eq!(old.effective_chroma_format(), new.effective_chroma_format());
+        assert_eq!(sets.pps_chroma(&pps.body), Some(ChromaFormatIdc::Chroma420));
+        let report = NalUnit::inspect_slice_with(idr, &sets);
+        assert!(report.tree.diagnostics.is_empty());
+        assert_eq!(report.parsed.unwrap(), NalUnit::decode_exact(idr).unwrap());
+        assert_eq!(
+            sets.decoder_record(None)
+                .unwrap()
+                .unwrap()
+                .avc_profile_indication,
+            next[1]
+        );
+
+        // An incremental avcC with just the new SPS has the same effect.
+        let update = AvcDecoderConfigurationRecord::try_from_parameter_sets(
+            next[1..4].try_into().unwrap(),
+            std::slice::from_ref(new),
+            &[],
+        )
+        .unwrap();
+        let mut from_record = original.clone();
+        let mut effects = Vec::new();
+        from_record.update_from_avcc_with(&update, |i, e| effects.push((i, e)));
+        assert_eq!(effects, [(0, INSTALLED_SPS_0)]);
+        assert!(Arc::ptr_eq(&original.pictures, &from_record.pictures));
+        assert_eq!(from_record.decoder_ebsp(0), sets.decoder_ebsp(0));
+
+        // Only a physical PPS repeat is an unchanged declaration.
+        assert_eq!(
+            observe_effects(&mut sets, &pps),
+            [ParameterEffect::Unchanged(PPS_0)]
+        );
+    }
+}
+
+#[test]
+fn sps_replacement_checks_the_referenced_profile_and_leaves_other_ids_alone() {
+    let [baseline, cavlc] = first_nals(CAVLC);
+    let [main, cabac] = first_nals(CABAC);
+    let [high_422] = first_nals(include_bytes!("../../tests/fixtures/422-cavlc.264"));
+    let (mut other_sps, mut other_pps) = params();
+    other_sps.seq_parameter_set_id = 1;
+    other_pps.seq_parameter_set_id = 1;
+    other_pps.pic_parameter_set_id = 9;
+    let other = AvcParameterSets::from_avcc(&avcc(&other_sps, &other_pps));
+    for (pps, next, keep) in [
+        (cabac, main, true),
+        (cabac, baseline, false),
+        (PPS, main, false), // Main allows CABAC but forbids the PPS extension.
+        (cavlc, high_422, false),
+    ] {
+        let mut sets = other.clone();
+        assert!(sets.observe_bytes(Bytes::from_static(HIGH_420)));
+        assert!(sets.observe_bytes(Bytes::from_static(pps)));
+        let effects = observe_effects(&mut sets, &NalUnit::decode_exact(next).unwrap());
+        if keep {
+            assert_eq!(effects, [INSTALLED_SPS_0]);
+            assert_eq!(sets.decoder_ebsp(0), Some((&next[1..], &pps[1..])));
+        } else {
+            assert_eq!(effects, [SUSPENDED_PPS_0, INSTALLED_SPS_0]);
+            assert!(sets.decoder_ebsp(0).is_none());
+        }
+        assert_eq!(sets.decoder_ebsp(9), other.decoder_ebsp(9));
+    }
+}
+
+#[test]
+fn a_suspended_pps_has_one_owner_until_replaced_or_removed() {
+    let [main, cabac, idr] = first_nals(CABAC);
+    let [baseline, cavlc] = first_nals(CAVLC);
+    let mut sets = AvcParameterSets::default();
+    assert!(sets.observe_bytes(Bytes::from_static(main)));
+    assert!(sets.observe_bytes(Bytes::from_static(cabac)));
+    let original = sets.clone();
+    let mut effects = Vec::new();
+    let update = |nal: &'static [u8]| {
+        let sps = Sps::from_complete_ebsp(&nal[1..]).unwrap();
+        AvcDecoderConfigurationRecord::try_from_parameter_sets(
+            nal[1..4].try_into().unwrap(),
+            &[sps],
+            &[],
+        )
+        .unwrap()
+    };
+    sets.update_from_avcc_with(&update(baseline), |i, e| effects.push((i, e)));
+    assert_eq!(effects, [(0, SUSPENDED_PPS_0), (0, INSTALLED_SPS_0)]);
+    assert!(sets.decoder_ebsp(0).is_none());
+    assert!(sets.decoder_record(None).unwrap().is_none());
+    assert_eq!(sets.annex_b(), [&[0, 0, 0, 1][..], baseline].concat());
+    assert!(matches!(
+        sets.parse_slice(idr),
+        Err(H264CodecError::IncompatiblePps { id: 0, sps_id: 0 })
+    ));
+    let traced = SliceHeader::inspect_ebsp(
+        NaluHeader::try_from(idr[0]).unwrap(),
+        &idr[1..],
+        Some(&sets),
+    );
+    assert!(matches!(
+        traced.parsed,
+        Err(H264CodecError::IncompatiblePps { id: 0, sps_id: 0 })
+    ));
+    assert!(traced.tree.find_by_path("pic_parameter_set_id").is_some());
+    assert!(traced.tree.find_by_path("frame_num").is_none());
+
+    // The repeat has the same syntax context. It cannot make CABAC usable
+    // under Baseline or transfer ownership from the earlier declaration.
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::decode_exact(cabac).unwrap()),
+        [ParameterEffect::Unchanged(PPS_0)]
+    );
+    assert!(sets.decoder_ebsp(0).is_none());
+    let suspended = sets.clone();
+    effects.clear();
+    sets.update_from_avcc_with(&update(main), |i, e| effects.push((i, e)));
+    assert_eq!(
+        effects,
+        [(0, ParameterEffect::Resumed(PPS_0)), (0, INSTALLED_SPS_0)]
+    );
+    assert!(Arc::ptr_eq(&sets.pictures, &original.pictures));
+    assert_eq!(sets.decoder_ebsp(0), original.decoder_ebsp(0));
+    assert_eq!(sets.annex_b(), original.annex_b());
+    assert_eq!(
+        sets.parse_slice(idr).unwrap().0,
+        original.parse_slice(idr).unwrap().0
+    );
+    assert!(suspended.decoder_ebsp(0).is_none());
+
+    let main = NalUnit::decode_exact(main).unwrap();
+    let mut replaced = suspended.clone();
+    assert_eq!(
+        observe_effects(&mut replaced, &NalUnit::decode_exact(cavlc).unwrap()),
+        [ParameterEffect::Installed(PPS_0)]
+    );
+    assert_eq!(observe_effects(&mut replaced, &main), [INSTALLED_SPS_0]);
+    assert_eq!(replaced.decoder_ebsp(0).unwrap().1, &cavlc[1..]);
+    let mut removed = suspended;
+    removed.remove_picture(0);
+    assert_eq!(observe_effects(&mut removed, &main), [INSTALLED_SPS_0]);
+    assert!(removed.decoder_ebsp(0).is_none());
+    assert!(matches!(
+        removed.parse_slice(idr),
+        Err(H264CodecError::MissingPps { id: 0 })
+    ));
+}
+
+#[test]
+fn sps_replacement_rechecks_luma_qp_at_the_new_bit_depth() {
+    let [high10] = first_nals(include_bytes!("../../tests/fixtures/high10-cavlc.264"));
+    let mut sets = AvcParameterSets::default();
+    assert!(sets.observe_bytes(Bytes::from_static(high10)));
+    let (_, mut pps) = params();
+    // §7.4.2.2: both fit at 10 bits, only -26 still fits at 8 bits.
+    for (id, qp) in [(0, -27), (1, -26)] {
+        pps.pic_parameter_set_id = id;
+        pps.pic_init_qp_minus26 = qp;
+        assert!(sets.try_observe(&NalUnit::from(&pps)).unwrap());
+    }
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::decode_exact(HIGH_420).unwrap()),
+        [SUSPENDED_PPS_0, INSTALLED_SPS_0]
+    );
+    assert!(sets.decoder_ebsp(0).is_none());
+    assert!(sets.decoder_ebsp(1).is_some());
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::decode_exact(high10).unwrap()),
+        [ParameterEffect::Resumed(PPS_0), INSTALLED_SPS_0]
+    );
+    assert!(sets.decoder_ebsp(0).is_some());
+}
+
+#[test]
+fn sps_replacement_rechecks_fmo_against_the_map_grid_and_profile() {
+    // JM 19 Baseline 4×4 map units. Type 6 only needs the same count.
+    // Type 2's second rectangle spans addresses 5..=11: columns 1..=3
+    // at width 4, but invalid columns 5..=3 at width 8 (§7.4.2.2).
+    let [sps, map] = first_nals(include_bytes!("../../tests/fixtures/fmo-6.264"));
+    let [_, rects] = first_nals(include_bytes!("../../tests/fixtures/fmo-2.264"));
+    let mut sets = AvcParameterSets::default();
+    assert!(sets.observe_bytes(Bytes::from_static(sps)));
+    assert!(sets.observe_bytes(Bytes::from_static(map)));
+    let [constrained_baseline] = first_nals(CAVLC);
+    for next in [constrained_baseline, HIGH_420] {
+        assert_eq!(
+            observe_effects(&mut sets.clone(), &NalUnit::decode_exact(next).unwrap()),
+            [SUSPENDED_PPS_0, INSTALLED_SPS_0]
+        );
+    }
+
+    let mut rectangles = Pps::try_from((
+        ChromaFormatIdc::Chroma420,
+        &NalUnit::decode_exact(rects).unwrap(),
+    ))
+    .unwrap();
+    rectangles.pic_parameter_set_id = 1;
+    assert!(sets.try_observe(&NalUnit::from(&rectangles)).unwrap());
+    let mut resized = Sps::from_complete_ebsp(&sps[1..]).unwrap();
+    resized.pic_width_in_mbs_minus1 = 7;
+    resized.pic_height_in_map_units_minus1 = 1;
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::from(&resized)),
+        [
+            ParameterEffect::Suspended(ParameterKey::new(ParameterKind::Pps, 1)),
+            INSTALLED_SPS_0
+        ]
+    );
+    assert_eq!(sets.decoder_ebsp(0).unwrap().1, &map[1..]);
+    resized.pic_height_in_map_units_minus1 = 2;
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::from(&resized)),
+        [SUSPENDED_PPS_0, INSTALLED_SPS_0]
+    );
+    assert!(sets.decoder_record(None).unwrap().is_none());
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::decode_exact(sps).unwrap()),
+        [
+            ParameterEffect::Resumed(PPS_0),
+            ParameterEffect::Resumed(ParameterKey::new(ParameterKind::Pps, 1)),
+            INSTALLED_SPS_0
+        ]
+    );
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn preflight_decode_and_inspection_distinguish_incompatible_and_missing_pps() {
+    use crate::decode::{Capture, DecodeError, Decoder, Slice};
+
+    let [main, cabac, idr] = first_nals(CABAC);
+    let [baseline] = first_nals(CAVLC);
+    let mut sets = AvcParameterSets::default();
+    for nal in [main, cabac, baseline] {
+        assert!(sets.observe_bytes(Bytes::from_static(nal)));
+    }
+    let failures = |parameters: &AvcParameterSets| {
+        let slice = Slice {
+            nal: idr,
+            parameters,
+        };
+        let mut decoder = Decoder::default();
+        [
+            slice.check_configuration().unwrap_err(),
+            decoder
+                .decode(0, &[slice], Capture::default(), || false)
+                .unwrap_err(),
+            decoder
+                .inspect(0, &[slice], 0, Capture::default(), || false)
+                .parsed
+                .unwrap_err(),
+        ]
+    };
+    for error in failures(&sets) {
+        assert!(error.is_unsupported());
+        assert!(matches!(
+            error,
+            DecodeError::Header(H264CodecError::IncompatiblePps { id: 0, sps_id: 0 })
+        ));
+    }
+    assert!(sets.observe_bytes(Bytes::from_static(main)));
+    let restored = Slice {
+        nal: idr,
+        parameters: &sets,
+    };
+    assert_eq!(restored.check_configuration().unwrap(), None);
+    sets.remove_picture(0);
+    for error in failures(&sets) {
+        assert!(!error.is_unsupported());
+        assert!(matches!(
+            error,
+            DecodeError::Header(H264CodecError::MissingPps { id: 0 })
+        ));
+    }
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn returning_to_main_decodes_the_original_cabac_pps_without_retransmission() {
+    use crate::decode::{Capture, Decoder, Slice};
+    use crate::nalu_type::NALUType;
+
+    let [main, cabac, idr, predicted, b] = first_nals(CABAC);
+    let [baseline] = first_nals(CAVLC);
+    // libx264 64×64 gray, Baseline, QP 24. PPS 1 and both slices use
+    // pic_parameter_set_id = 1. The intervening SPS still replaces SPS 0.
+    let cavlc = &[0x68, 0x53, 0x82, 0xcb, 0x20][..];
+    let gray = &[
+        0x65, 0x88, 0x41, 0x0e, 0x89, 0x8a, 0x03, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x80,
+    ][..];
+    let repeat = &[0x41, 0x99, 0x08, 0xa0, 0x8c][..];
+    for middle in [&[baseline][..], &[baseline, cavlc, gray, repeat]] {
+        let mut sets = AvcParameterSets::default();
+        let mut decoder = Decoder::default();
+        let mut pictures = Vec::new();
+        for nal in [main, cabac, idr, predicted, b]
+            .into_iter()
+            .chain(middle.iter().copied())
+            .chain([main, idr, predicted, b])
+        {
+            if NALUType::from_header_byte(nal[0])
+                .parameter_kind()
+                .is_some()
+            {
+                assert!(sets.observe_bytes(Bytes::from_static(nal)));
+            } else {
+                let input = Slice {
+                    nal,
+                    parameters: &sets,
+                };
+                let picture = decoder
+                    .decode(pictures.len() as u32, &[input], Capture::default(), || {
+                        false
+                    })
+                    .unwrap();
+                pictures.push(picture.pixels);
+            }
+        }
+        assert_eq!(pictures[..3], pictures[pictures.len() - 3..]);
+    }
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn sps_replacement_decodes_the_next_idr_without_repeating_the_pps() {
+    use crate::decode::{Capture, Decoder, Slice};
+
+    // §7.4.3: separate the two identical IDRs in #890 by the source P
+    // picture, since consecutive IDR access units must differ in idr_pic_id.
+    let [baseline, pps, idr, predicted] = first_nals(CAVLC);
+    for (first, next) in [(baseline, HIGH_420), (HIGH_420, baseline)] {
+        let mut sets = AvcParameterSets::default();
+        let mut decoder = Decoder::default();
+        let mut decode = |id, nal, parameters| {
+            decoder
+                .decode(id, &[Slice { nal, parameters }], Capture::default(), || {
+                    false
+                })
+                .unwrap()
+                .pixels
+        };
+        assert!(sets.observe_bytes(Bytes::from_static(first)));
+        assert!(sets.observe_bytes(Bytes::from_static(pps)));
+        let original = sets.clone();
+        let pixels = decode(0, idr, &original);
+        assert_ne!(pixels, decode(1, predicted, &original));
+        assert!(sets.observe_bytes(Bytes::from_static(next)));
+        assert_eq!(pixels, decode(2, idr, &sets));
+    }
 }
 
 #[test]
