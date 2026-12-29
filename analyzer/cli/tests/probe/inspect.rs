@@ -1008,7 +1008,7 @@ fn contextual_reads_follow_all_registered_backends_and_reuse_the_page() {
 }
 
 #[test]
-fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial() {
+fn usac_alignment_is_complete_but_unresolved_spectra_stay_partial_without_a_decoder() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("usac.m4a");
     for (first, id) in [(true, "1"), (false, "4")] {
@@ -1023,7 +1023,7 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
             .unwrap()
             * 8;
         std::fs::write(&file, &source).unwrap();
-        let read = || {
+        let read = |code| {
             json_status(
                 &[
                     "inspect",
@@ -1034,16 +1034,22 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
                     "unit",
                     "--require-complete",
                 ],
-                5,
+                code,
             )
         };
-        let result = read();
-        assert_eq!(result["coverage"]["complete"], false);
-        assert_eq!(result["diagnostics"][0]["code"], "opaque_payload");
+        let result = read(0);
+        assert_eq!(result["coverage"]["complete"], true);
+        assert!(result["diagnostics"].as_array().unwrap().is_empty());
         let tree = &result["data"]["trees"][0];
         assert_eq!(tree["root_ok"], true);
-        assert_eq!(tree["opaque_ranges"], 2);
+        assert_eq!(tree["opaque_ranges"], 0);
         let rows = result["data"]["rows"].as_array().unwrap();
+        let alignment: Vec<_> = rows
+            .iter()
+            .filter(|r| r["name"] == "byte_alignment")
+            .map(|r| &r["span"]["bits"])
+            .collect();
+        assert_eq!(alignment, [&json!([127, 131]), &json!([213, 216])]);
         let count = rows
             .iter()
             .find(|r| r["name"] == "num_pre_roll_frames")
@@ -1105,7 +1111,7 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
         sample.fill(0);
         sample[..10].copy_from_slice(&[0x01, 0x90, 0x00, 0x02, 0xfa, 0x2e, 0x32, 0x80, 0x00, 0x00]);
         std::fs::write(&file, cold).unwrap();
-        let result = read();
+        let result = read(5);
         assert_eq!(result["data"]["trees"][0]["root_ok"], true);
         assert_eq!(result["diagnostics"][0]["code"], "opaque_payload");
         let rows = result["data"]["rows"].as_array().unwrap();
@@ -1126,7 +1132,7 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
         let mut broken = source.to_vec();
         broken[at / 8] |= 0x1f;
         std::fs::write(&file, &broken).unwrap();
-        let result = read();
+        let result = read(5);
         let diagnostics = result["diagnostics"].as_array().unwrap();
         for code in ["parse_error", "syntax_diagnostic"] {
             assert!(diagnostics.iter().any(|d| d["code"] == code), "{result}");

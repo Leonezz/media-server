@@ -548,7 +548,7 @@ pub fn build_switching_audio_mp4(usac_first: bool) -> Bytes {
     use std::num::NonZeroU32;
     let mut track = demo_mp4_audio_track(1, 3);
     let table = &mut track.mdia.minf.stbl;
-    // exhale, 48 kHz stereo. Only the leading USAC bits are inspected.
+    // exhale stereo configuration, 48 kHz. The USAC sample includes pre-roll.
     let usac = SampleEntry::Mp4a {
         audio: AudioSampleEntryHeader::new(2, 48_000),
         esds: EsdsBox::from_aac_audio_specific_config(

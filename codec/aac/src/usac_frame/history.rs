@@ -2,8 +2,8 @@
 //! Never substitute the first channel for an unresolved second one.
 use super::{
     ChannelPrefix, CoreElement, CoreMode, Division, Element, Extension, FdChannel, FdTools,
-    IcsInfo, LpdPrefix, SecondChannel, SpectralWindow, Spectrum, UsacConfig, UsacFramePrefix,
-    extension::PreRoll, spectral::Model,
+    FrameElement, FrameEnd, IcsInfo, LpdPrefix, SecondChannel, SpectralWindow, Spectrum,
+    UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,31 +60,66 @@ impl<'a> Previous<'a> {
     }
 }
 
-/// Context for the first core of one access unit. A new
-/// configuration, track switch, discontinuity or failure starts cold.
+/// The caller owns track, configuration and sequence continuity. Only
+/// supply the immediately preceding successful AU. Discontinuities start cold.
 #[derive(Clone, Copy)]
 pub struct FrameContext<'a> {
     pub(super) config: &'a UsacConfig,
-    previous: Option<&'a CoreElement>,
+    previous: &'a [FrameElement],
 }
 
 impl<'a> FrameContext<'a> {
     pub fn new(config: &'a UsacConfig) -> Self {
         Self {
             config,
-            previous: None,
+            previous: &[],
         }
     }
 
-    /// The caller owns track, configuration and sequence continuity.
-    /// Supply only the immediately preceding successful AU. Reject
-    /// incompatible element slots, transforms and replacement configs
-    /// even if the caller mistakenly carries a frame across a boundary.
-    pub fn with_previous(mut self, frame: &'a UsacFramePrefix) -> Self {
-        self.previous = frame.compatible_core(self.config);
+    /// Never use the history of a displaced channel or a different transform.
+    pub fn with_previous(mut self, frame: &'a UsacFrame) -> Self {
+        self.previous = frame.compatible_slots(self.config);
         self
     }
 
+    pub(super) fn after_first(self, first: Option<&'a FrameElement>) -> Self {
+        match Extension::pre_roll(first) {
+            PreRoll::Absent => self,
+            PreRoll::Fragment => Self::new(self.config),
+            PreRoll::Complete(roll) => {
+                let active = roll.config.as_ref().map_or(self, |c| Self::new(&c.value));
+                // Children have already been parsed with this configuration.
+                // A child cannot carry a second, recursive pre-roll.
+                match roll.access_units.last() {
+                    Some(last) => Self {
+                        config: active.config,
+                        previous: &last.elements,
+                    },
+                    None => active,
+                }
+            }
+        }
+    }
+
+    pub(super) fn core(self, index: usize) -> CoreContext<'a> {
+        let previous = match self.previous.get(index) {
+            Some(FrameElement::Core(c)) => Some(&c.element),
+            _ => None,
+        };
+        CoreContext {
+            config: self.config,
+            previous,
+        }
+    }
+}
+
+/// Slot selection is complete before inspecting either channel.
+#[derive(Clone, Copy)]
+pub(super) struct CoreContext<'a> {
+    pub(super) config: &'a UsacConfig,
+    previous: Option<&'a CoreElement>,
+}
+impl<'a> CoreContext<'a> {
     pub(super) fn history(self, side: Side) -> Previous<'a> {
         match (self.previous, side) {
             (Some(CoreElement::Single(ch) | CoreElement::Pair { first: ch, .. }), Side::First) => {
@@ -138,19 +173,6 @@ impl<'a> FrameContext<'a> {
             _ => Previous::Unknown,
         }
     }
-
-    pub(super) fn after_extensions(self, extensions: &'a [Extension]) -> Self {
-        match Extension::pre_roll(extensions) {
-            PreRoll::Absent => self,
-            PreRoll::Fragment => Self::new(self.config),
-            PreRoll::Complete(roll) => {
-                let active = roll.config.as_ref().map_or(self, |c| Self::new(&c.value));
-                roll.access_units
-                    .last()
-                    .map_or(active, |last| active.with_previous(last))
-            }
-        }
-    }
 }
 
 impl ChannelPrefix {
@@ -164,36 +186,44 @@ impl ChannelPrefix {
     }
 }
 
-impl UsacFramePrefix {
-    fn compatible_core(&self, config: &UsacConfig) -> Option<&CoreElement> {
+impl UsacFrame {
+    fn compatible_slots(&self, config: &UsacConfig) -> &[FrameElement] {
         if self.core_frame_length != config.frame_length() {
-            return None;
+            return &[];
         }
-        match Extension::pre_roll(&self.extensions) {
-            PreRoll::Fragment => return None,
+        match Extension::pre_roll(self.elements.first()) {
+            PreRoll::Fragment => return &[],
             PreRoll::Complete(roll) if roll.config.as_ref().is_some_and(|c| &c.value != config) => {
-                return None;
+                return &[];
             }
             _ => {}
         }
-        let index = self.extensions.len();
-        let (prefix, element) = config.elements().split_at_checked(index)?;
-        if !prefix.iter().zip(&self.extensions).all(|(slot, ext)| {
-            matches!(slot, Element::Extension(e) if e.usac_ext_element_type == ext.kind)
-        }) {
-            return None;
+        // A partial read can supply a prefix. A single contradictory slot
+        // anywhere in that prefix breaks continuity for the entire AU.
+        let slots = config.elements();
+        if self.elements.len() > slots.len()
+            || (self.end == FrameEnd::Aligned && self.elements.len() != slots.len())
+        {
+            return &[];
         }
-        let slot = element.first()?;
-        match (slot, &self.core.element) {
-            (Element::Single(_), CoreElement::Single(_)) | (Element::Lfe, CoreElement::Lfe(_)) => {
-                Some(&self.core.element)
-            }
-            (Element::Pair(_), CoreElement::Pair { second, .. })
-                if (slot.core_channels() == 2) == second.is_some() =>
-            {
-                Some(&self.core.element)
-            }
-            _ => None,
-        }
+        let compatible =
+            slots
+                .iter()
+                .zip(&self.elements)
+                .all(|(slot, entry)| match (slot, entry) {
+                    (Element::Extension(e), FrameElement::Extension(v)) => {
+                        e.usac_ext_element_type == v.kind
+                    }
+                    (_, FrameElement::Core(v)) => match (slot, &v.element) {
+                        (Element::Single(_), CoreElement::Single(_))
+                        | (Element::Lfe, CoreElement::Lfe(_)) => true,
+                        (Element::Pair(_), CoreElement::Pair { second, .. }) => {
+                            (slot.core_channels() == 2) == second.is_some()
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                });
+        if compatible { &self.elements } else { &[] }
     }
 }

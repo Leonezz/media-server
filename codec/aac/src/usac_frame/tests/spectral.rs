@@ -3,8 +3,8 @@ use super::*;
 const FIRST: &[u8] = &[0x8c, 0x80, 0x10, 0x49, 0xe3, 0x6c];
 const NEXT: &[u8] = &[0x0c, 0x80, 0x17, 0xd1, 0x70];
 
-fn spectrum(frame: &UsacFramePrefix) -> &Spectrum {
-    let channel = match &frame.core.element {
+fn spectrum(frame: &UsacFrame) -> &Spectrum {
+    let channel = match leading_core(frame) {
         CoreElement::Single(ChannelPrefix::FrequencyDomain(fd))
         | CoreElement::Pair {
             first: ChannelPrefix::FrequencyDomain(fd),
@@ -15,7 +15,7 @@ fn spectrum(frame: &UsacFramePrefix) -> &Spectrum {
     &channel.ac_spectral_data.spectrum
 }
 
-fn window(frame: &UsacFramePrefix) -> &SpectralWindow {
+fn window(frame: &UsacFrame) -> &SpectralWindow {
     let Spectrum::Decoded(windows) = spectrum(frame) else {
         panic!("missing spectrum")
     };
@@ -47,7 +47,7 @@ fn escapes_refinements_finish_and_signs_have_disjoint_bit_ownership() {
     span(&tree, "coefficient[1].s", 44, 45);
     assert!(tree.find_by_path("coefficient[2].s").is_none());
     span(&tree, "coefficient[3].s", 45, 46);
-    span(&tree, "core.coded_data", 47, 48);
+    span(&tree, "byte_alignment", 47, 48);
     let signed = tree.find_by_path("coefficient[0].x_ac_dec").unwrap();
     assert_eq!(signed.value, wire_codec::SyntaxValue::Int(-13));
     assert_eq!(signed.span.effective_bits, 0);
@@ -62,7 +62,7 @@ fn stop_signals_and_zero_shift_symbols_do_not_consume_lookahead() {
     assert!(w.coefficients().skip(1).all(|x| x == 0));
     span(&tree, "arith_finish", 32, 34);
     span(&tree, "coefficient[0].s", 34, 35);
-    span(&tree, "core.coded_data", 36, 40);
+    span(&tree, "byte_alignment", 36, 40);
     // Neither symbol is nonzero. The final bit of the AU is the FAC flag.
     let (frame, tree) = checked(MONO, &[0x8c, 0x80, 0x1c]);
     let w = window(&frame);
@@ -73,8 +73,8 @@ fn stop_signals_and_zero_shift_symbols_do_not_consume_lookahead() {
     span(&tree, "pair[1].msb[0].acod_m", 20, 21);
     span(&tree, "arith_finish", 21, 23);
     span(&tree, "fac_data_present", 23, 24);
-    assert!(tree.find_by_path("core.coded_data").is_none());
-    assert_eq!(frame.core.coded_data, 24..24);
+    assert!(tree.find_by_path("byte_alignment").is_none());
+    assert_eq!(frame.tail(), 24..24);
     let (_, tree) = rejected(MONO, &[0x8c, 0x80, 0x1d]);
     assert_eq!(
         tree.find_by_path("fac_gain").unwrap().status,
@@ -92,7 +92,7 @@ fn the_model_saturates_after_seven_escapes_but_all_planes_are_decoded() {
     assert_eq!(w.pairs()[0].escapes(), 9);
     assert_eq!(w.pairs()[0].coefficients(), [1189, -1130]);
     span(&tree, "pair[0].msb[9].acod_m", 44, 48);
-    span(&tree, "core.coded_data", 78, 80);
+    span(&tree, "byte_alignment", 78, 80);
     let (err, tree) = rejected(
         MONO,
         &[
@@ -117,19 +117,19 @@ fn cold_dependent_data_waits_for_history_and_explicit_reset_ignores_it() {
     assert!(matches!(spectrum(&cold), Spectrum::NeedsPreviousWindow));
     assert!(tree.find_by_path("previous_window_missing").is_some());
     assert!(tree.find_by_path("arith_data[0]").is_none());
-    span(&tree, "core.coded_data", 21, 40);
+    span(&tree, "coded_data", 21, 40);
     let config = UsacConfig::decode_exact(MONO).unwrap();
     let ctx = FrameContext::new(&config).with_previous(&first);
     for (bytes, expected, end) in [
         (NEXT, [0, 1, -3, 0], 38),
         (&[0x0c, 0x80, 0x18, 0x24, 0xf1, 0xb6], [-13, 5, 0, 2], 48),
     ] {
-        let report = UsacFramePrefix::inspect_slice_with(bytes, ctx);
-        let frame = UsacFramePrefix::decode_with_exact(bytes, ctx).unwrap();
+        let report = UsacFrame::inspect_slice_with(bytes, ctx);
+        let frame = UsacFrame::decode_with_exact(bytes, ctx).unwrap();
         assert_eq!(report.parsed.unwrap(), frame);
         let w = window(&frame);
         assert!(w.coefficients().take(4).eq(expected));
-        assert_eq!(frame.core.coded_data.start, end);
+        assert_eq!(frame.tail().start, end);
         assert!(
             report
                 .tree
@@ -139,7 +139,7 @@ fn cold_dependent_data_waits_for_history_and_explicit_reset_ignores_it() {
     }
     // A missing predecessor cannot seed an unrelated following packet.
     let ctx = FrameContext::new(&config).with_previous(&cold);
-    let frame = UsacFramePrefix::decode_with_exact(NEXT, ctx).unwrap();
+    let frame = UsacFrame::decode_with_exact(NEXT, ctx).unwrap();
     assert!(matches!(spectrum(&frame), Spectrum::NeedsPreviousWindow));
 }
 
@@ -149,13 +149,12 @@ fn zero_active_bands_establish_history_without_reading_a_tag() {
     assert!(window(&first).arith_finish.is_none());
     assert!(window(&first).coefficients().all(|x| x == 0));
     assert!(tree.find_by_path("previous_window_missing").is_none());
-    span(&tree, "core.coded_data", 22, 24);
+    span(&tree, "byte_alignment", 22, 24);
     let config = UsacConfig::decode_exact(MONO).unwrap();
     let ctx = FrameContext::new(&config).with_previous(&first);
-    let frame =
-        UsacFramePrefix::decode_with_exact([0x0c, 0x80, 0x10, 0x10].as_slice(), ctx).unwrap();
+    let frame = UsacFrame::decode_with_exact([0x0c, 0x80, 0x10, 0x10].as_slice(), ctx).unwrap();
     assert!(window(&frame).pairs()[0].is_stop());
-    assert_eq!(frame.core.coded_data, 29..32);
+    assert_eq!(frame.tail(), 29..32);
 }
 
 #[test]
@@ -183,10 +182,10 @@ fn nested_access_units_chain_only_their_own_completed_windows() {
             .take(4)
             .eq([0, 1, -3, 0])
     );
-    assert_eq!(children[1].core.coded_data, 138..139);
+    assert_eq!(children[1].tail(), 138..139);
     span(
         &tree,
-        "frame[1].access_unit.core.fd_channel_stream.ac_spectral_data.arith_data[0].arith_finish",
+        "frame[1].access_unit.element[1].core.fd_channel_stream.ac_spectral_data.arith_data[0].arith_finish",
         133,
         135,
     );
@@ -226,7 +225,7 @@ fn lfe_restricts_nonzero_lines_without_shortening_the_coded_spectrum() {
     // Seven bands span 28 lines. The last permitted value is -1 on line 23.
     let config = &[0x19, 0x00, 0x46, 0x10];
     let (frame, tree) = checked(config, &[0xb2, 0x01, 0xc0, 0xfc, 0x92, 0x80]);
-    let CoreElement::Lfe(channel) = frame.core.element else {
+    let CoreElement::Lfe(channel) = leading_core(&frame) else {
         panic!()
     };
     let Spectrum::Decoded(windows) = &channel.ac_spectral_data.spectrum else {
@@ -376,7 +375,7 @@ fn acelp_preserves_a_supplied_model_but_does_not_create_one_on_random_access() {
     let (tcx, _) = checked(MONO, TCX);
     let (next, tree) = after(MONO, &tcx, &[0x46, 0x50, 0x00, 0x02, 0x01, 0xfb, 0x00]);
     assert!(lpd::lpd(&next).is_complete());
-    assert_eq!(next.core.coded_data.start, 49);
+    assert_eq!(next.tail().start, 49);
     span(&tree, "tcx_coding[0].arith_reset_flag", 23, 24);
 }
 

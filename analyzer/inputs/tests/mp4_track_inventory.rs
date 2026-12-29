@@ -2650,10 +2650,15 @@ const USAC_SURROUND: &[u8] = &[
     0x2e, 0x00, 0x00,
 ];
 
+// Independent SCE, two CPEs and LFE. The final FAC flag ends at bit 160.
+const USAC_SURROUND_FRAME: &[u8] = &[
+    0x86, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 #[test]
 fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
     use analyzer_inputs::codecs::USAC;
-    let raw = &[0x86, 0x40, 0x00, 0x01];
+    let raw = USAC_SURROUND_FRAME;
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
         &[(raw, 480), (raw, 960)],
@@ -2728,8 +2733,16 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
                 .unwrap();
             assert_eq!(gain.span.start.to_wire_bits(), 4);
             assert_eq!(gain.span.end.to_wire_bits(), 12);
-            let coded = view.tree.find_by_path("core.coded_data").unwrap();
-            assert_eq!(coded.span.end.to_wire_bits(), 32);
+            for (idx, start, end) in [(1, 2, 30), (2, 30, 86), (3, 86, 142), (4, 142, 160)] {
+                let core = view
+                    .tree
+                    .find_by_path(&format!("element[{idx}].core"))
+                    .unwrap();
+                assert_eq!(core.span.start.to_wire_bits(), start);
+                assert_eq!(core.span.end.to_wire_bits(), end);
+            }
+            assert!(view.tree.find_by_path("coded_data").is_none());
+            assert!(view.tree.find_by_path("byte_alignment").is_none());
         }
         assert!(!analyzer_inputs::record_preview_compatible(&s, f));
     }
@@ -2739,10 +2752,12 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
 fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
     use analyzer_inputs::inspect::Expansion;
     use wire_codec::{BitHit, BitPos};
-    // 5.1 starts with a single core channel. One six-octet TCX child at bit 35.
+    // The 23-byte 5.1 child at bit 35 begins with TCX. Both it and
+    // the enclosing frame include two pairs of FD channels and an LFE.
     let raw = &[
-        0xc1, 0x20, 0x20, 0x00, 0xd4, 0x65, 0x00, 0x03, 0x00, 0xfd, 0x83, 0x20, 0x00, 0x04, 0x12,
-        0x78, 0xdb, 0x00,
+        0xc3, 0x40, 0x20, 0x02, 0xf4, 0x65, 0, 0x03, 0, 0xfd, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0x03, 0x20, 0, 0x04, 0x12, 0x78, 0xdb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
     ];
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
@@ -2784,22 +2799,25 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
             .iter()
             .filter(|n| n.name() == "core_mode")
             .collect();
-        assert_eq!(modes.len(), 2);
+        assert_eq!(modes.len(), 10);
         let sign = view
             .tree
             .find_by_path("arith_data[0].coefficient[0].s")
             .unwrap();
         let flag = view
             .tree
-            .find_by_path("bits.core.fd_channel_stream.fac_data_present")
+            .find_by_path("bits.element[1].core.fd_channel_stream.fac_data_present")
             .unwrap();
-        let fac = BitPos::from_total_bits(0, start + 136);
+        let fac = BitPos::from_total_bits(0, start + 272);
         assert_eq!(flag.span.start, fac);
         assert_eq!(view.tree.node_at_bit(fac), BitHit::Node(flag.id));
-        let first = BitPos::from_total_bits(0, start + 133);
+        let first = BitPos::from_total_bits(0, start + 269);
         assert_eq!(sign.span.start, first);
         assert_eq!(view.tree.node_at_bit(first), BitHit::Node(sign.id));
-        for (n, bit) in modes.iter().zip([37, 83]) {
+        for (n, bit) in modes
+            .iter()
+            .zip([37, 82, 83, 138, 139, 219, 273, 274, 329, 330])
+        {
             let pos = BitPos::from_total_bits(0, start + bit);
             assert_eq!(n.span.start, pos);
             assert_eq!(view.tree.node_at_bit(pos), BitHit::Node(n.id));
@@ -2832,7 +2850,7 @@ fn a_cold_dependent_usac_sample_retains_its_clock_and_undecoded_spectrum() {
         let missing = view.tree.find_by_path("previous_window_missing").unwrap();
         assert_eq!(missing.value, wire_codec::SyntaxValue::Bool(true));
         assert!(view.tree.find_by_path("arith_data[0]").is_none());
-        let tail = view.tree.find_by_path("core.coded_data").unwrap();
+        let tail = view.tree.find_by_path("coded_data").unwrap();
         assert_eq!(tail.span.start.to_wire_bits(), 30);
         assert_eq!(tail.span.end.to_wire_bits(), 48);
     }
@@ -2842,7 +2860,7 @@ fn a_cold_dependent_usac_sample_retains_its_clock_and_undecoded_spectrum() {
 fn a_truncated_usac_extension_does_not_poison_the_next_sample() {
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
-        &[(&[0xc0], 480), (&[0x86, 0x40, 0, 1], 960)],
+        &[(&[0xc0], 480), (USAC_SURROUND_FRAME, 960)],
         |_| {},
     );
     let s = analyzer_inputs::Inputs::from_bytes("damaged.m4a", bytes, None).unwrap();
@@ -3021,7 +3039,7 @@ fn usac_and_aac_switches_keep_distinct_slot_bindings_and_preview_capabilities() 
 fn usac_unknown_duration_keeps_the_open_end_in_every_output_clock() {
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
-        &[(&[0x80, 0, 0, 1], 0)],
+        &[(USAC_SURROUND_FRAME, 0)],
         |_| {},
     );
     let s = analyzer_inputs::Inputs::from_bytes("open.mp4", bytes, None).unwrap();
@@ -3042,7 +3060,7 @@ fn usac_edits_use_original_ticks_when_the_output_clock_changes() {
     use mp4_formats::boxes::{EditBox, EditListBox, EditListEntry};
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
-        &[(&[0x80, 0, 0, 1][..], 480); 2],
+        &[(USAC_SURROUND_FRAME, 480); 2],
         |m| {
             m.mvhd.timescale = m.tracks[0].mdia.mdhd.timescale;
             m.tracks[0].edts = Some(EditBox {

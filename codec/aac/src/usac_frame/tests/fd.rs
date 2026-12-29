@@ -1,7 +1,7 @@
 use super::*;
 
-fn fd(frame: &UsacFramePrefix) -> &FdPrefix {
-    match &frame.core.element {
+fn fd(frame: &UsacFrame) -> &FdPrefix {
+    match leading_core(frame) {
         CoreElement::Single(ChannelPrefix::FrequencyDomain(prefix))
         | CoreElement::Pair {
             first: ChannelPrefix::FrequencyDomain(prefix),
@@ -11,7 +11,7 @@ fn fd(frame: &UsacFramePrefix) -> &FdPrefix {
     }
 }
 
-fn stereo(frame: &UsacFramePrefix) -> &StereoTools {
+fn stereo(frame: &UsacFrame) -> &StereoTools {
     let FdTools::Stereo(tools) = &fd(frame).tools else {
         panic!("expected stereo tools")
     };
@@ -49,7 +49,7 @@ fn local_noise_and_warp_precede_band_differences_and_arithmetic_reset() {
     span(&tree, "tw_data.node[15].tw_ratio", 74, 77);
     span(&tree, "group[0].sfb[1].hcod_sf", 77, 80);
     span(&tree, "ac_spectral_data.arith_reset_flag", 85, 86);
-    span(&tree, "core.coded_data", 92, 96);
+    span(&tree, "byte_alignment", 92, 96);
     for end in 0..bytes.len() {
         let (_, tree) = rejected(config, &bytes[..end]);
         assert_eq!(
@@ -90,7 +90,7 @@ fn short_window_grouping_only_changes_scalefactor_loops() {
     span(&tree, "group[1].sfb[0].hcod_sf", 26, 29);
     span(&tree, "window[0].filter[0].tap[1].coef", 46, 48);
     span(&tree, "window[7].n_filt", 54, 55);
-    span(&tree, "core.coded_data", 110, 112);
+    span(&tree, "byte_alignment", 110, 112);
 }
 
 #[test]
@@ -153,7 +153,7 @@ fn shared_stereo_tools_use_the_wider_mask_and_per_channel_scalefactors() {
     let CoreElement::Pair {
         second: Some(SecondChannel::Stereo(right)),
         ..
-    } = &frame.core.element
+    } = leading_core(&frame)
     else {
         panic!()
     };
@@ -165,7 +165,7 @@ fn shared_stereo_tools_use_the_wider_mask_and_per_channel_scalefactors() {
         66,
         74,
     );
-    span(&tree, "core.coded_data", 82, 88);
+    span(&tree, "byte_alignment", 82, 88);
 }
 
 #[test]
@@ -192,16 +192,16 @@ fn separate_windows_do_not_signal_common_tns() {
         let CoreElement::Pair {
             second: Some(SecondChannel::Stereo(right)),
             ..
-        } = &frame.core.element
+        } = leading_core(&frame)
         else {
             panic!()
         };
         assert_eq!(right.tns_data.is_some(), placement == TnsPlacement::Right);
-        assert_eq!(frame.core.coded_data.start, start);
+        assert_eq!(frame.tail().start, start);
     }
 }
 
-fn prediction(frame: &UsacFramePrefix) -> &ComplexPrediction {
+fn prediction(frame: &UsacFrame) -> &ComplexPrediction {
     let mask = &stereo(frame).window.as_ref().unwrap().mask;
     let StereoMask::Complex(Some(pred)) = mask else {
         panic!()
@@ -303,7 +303,7 @@ fn huffman_lookahead_cannot_commit_bits_beyond_the_access_unit() {
         [-47]
     );
     span(&tree, "group[0].sfb[1].hcod_sf", 20, 39);
-    span(&tree, "core.coded_data", 45, 48);
+    span(&tree, "byte_alignment", 45, 48);
     for (bytes, path) in [
         (&[0x8c, 0x80, 0x2f], "hcod_sf"),
         (&[0x0c, 0x80, 0x50], "arith_reset_flag"),
