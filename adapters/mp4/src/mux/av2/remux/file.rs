@@ -12,12 +12,12 @@ use codec_av2::{
 };
 use codec_common::MediaFrameTimestamp;
 use media_core::{MediaFrame, sample::SampleClock};
-use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, PixelChannelId, SampleEntry};
+use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, PixelChannelId};
 
 use super::{Av2RemuxClock, Av2RemuxEntry, projection};
 use crate::{
     av2,
-    demux::Av2DirectLayer,
+    demux::Av2DirectBinding,
     errors::{Mp4AdapterError, Mp4AdapterResult},
     mux::{
         MuxVideoConfig, RemuxSample, timing,
@@ -67,20 +67,13 @@ impl Av2FileRemuxEntry {
 
     fn direct(
         &self,
-        previous: Option<Av2DirectLayer>,
+        mut binding: Av2DirectBinding,
         unit: &Av2TemporalUnit,
         grouped: bool,
-    ) -> Mp4AdapterResult<Option<Av2DirectLayer>> {
+    ) -> Mp4AdapterResult<Av2DirectBinding> {
         let entry = &self.0;
-        let SampleEntry::Av2 { visual_ext, .. } = entry.source.entry() else {
-            unreachable!("AV2 source entry")
-        };
-        let has_properties = grouped
-            || entry.pixels().is_some()
-            || entry.content.is_some()
-            || !visual_ext.is_empty();
-        let direct = Av2DirectLayer::for_file(previous, unit, has_properties)?;
-        if let Some(layer) = direct {
+        let has_properties = grouped || Av2DirectBinding::required_by_entry(entry.source.entry());
+        if let Some(layer) = binding.for_file(unit, has_properties)? {
             layer.validate_properties(unit, entry.pixels(), entry.content, entry.has_nclx)?;
             // Table 3.1: this declaration describes one coded plane. Check
             // only the direct layer, including after physical X-ID changes.
@@ -96,7 +89,7 @@ impl Av2FileRemuxEntry {
                 ));
             }
         }
-        Ok(direct)
+        Ok(binding)
     }
 }
 
@@ -108,7 +101,7 @@ enum Evidence {
 struct Active {
     index: NonZeroU32,
     assembler: Av2TemporalAssembler,
-    direct: Option<Av2DirectLayer>,
+    direct: Av2DirectBinding,
     evidence: Evidence,
     references: References,
     source: SampleClock,
@@ -307,7 +300,7 @@ impl Av2FileValidator {
             .visual
             .prepare(entry.0.source.entry(), sample.visual_groups.as_deref())?;
         let direct = entry.direct(
-            previous.and_then(|p| p.direct),
+            previous.map(|p| p.direct).unwrap_or_default(),
             &unit,
             sample.visual_groups.is_some(),
         )?;

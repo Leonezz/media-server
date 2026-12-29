@@ -861,6 +861,42 @@ fn the_first_msdo_cannot_turn_an_old_physical_label_into_a_different_property_ta
 }
 
 #[test]
+fn the_first_msdo_cannot_redirect_a_later_visual_group_after_an_ungrouped_sample() {
+    use super::av2_groups::{description, runs};
+    let mut second = CLOSED[114..123].to_vec();
+    second[6] = 0x40; // X1 moves to stream 0, new X0 is stream 1.
+    second.extend_from_slice(&CLOSED[11..49]);
+    let samples = [&CLOSED[123..163], second.as_slice(), &CLOSED[91..101]];
+    for kind in [FourCC::PASR, FourCC::CASG] {
+        for first in [0, 1] {
+            let s = layered_file_with(layered_entry(None, false, None), &samples, &[1], |table| {
+                table.sgpd.push(description(kind, 0));
+                table.sbgp.push(runs(kind, &[(1, first), (1, 0), (1, 1)]));
+            });
+            let ids = sample_ids(&s);
+            assert_eq!(s.presentation().displays().len(), 3, "{:?}", s.diagnostics);
+            assert_eq!(s.mp4_record(ids[0]).unwrap().av2_direct_layer, Some((1, 0)));
+            assert_eq!(s.mp4_record(ids[2]).unwrap().av2_direct_layer, None);
+            let invalid: Vec<_> = s
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "MP4_AV2_INVALID")
+                .map(|d| d.frame_id)
+                .collect();
+            assert_eq!(invalid, [Some(ids[2])], "{:?}", s.diagnostics);
+            assert!(
+                s.export_plan(ExportRange {
+                    start_frame: 0,
+                    end_frame: s.frames.len() - 1,
+                    snap_to_gop_idr: true,
+                })
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn complete_av2_preserves_the_file_timeline_when_transport_properties_conflict() {
     let first = [FULL_709, &IVF[46..286]].concat();
     let mut pixels = layered_entry(None, true, Some((1, true)));

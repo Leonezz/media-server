@@ -16,7 +16,7 @@ use mp4_adapter::{
         decode_av2_file_sample,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    inventory::SampleSapGroups,
+    fragment::TrackSample,
     timeline::IndexedSample,
     track::{
         Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, validate_av2_sample_clock,
@@ -102,6 +102,7 @@ pub(super) struct Description {
     pub config: Av2CodecConfiguration,
     pub pixi: Option<Av2PixelInformationBox>,
     pub aligned_raster: bool,
+    pub has_direct_properties: bool,
     pub pasp: Option<mp4_formats::boxes::PixelAspectRatioBox>,
     pub width: u16,
     pub height: u16,
@@ -356,13 +357,14 @@ impl Track {
         mut sample: Captured,
         (location, desc, color): (SourceSpan, &Description, Option<crate::VideoColor>),
         previous: Option<Box<State>>,
-        (reader, indexed, span, sap): (
+        (reader, indexed, span, item): (
             &mut SampleInterpreter,
             IndexedSample,
             SourceSpan,
-            Option<&SampleSapGroups>,
+            &TrackSample,
         ),
     ) -> AnalyzerResult<FrameId> {
+        let sap = item.sap.as_ref();
         let packet = *sample.packets.last().expect("sample belongs to mdat");
         let track_id = record.source.track_id;
         let complete = draft.container_configs.video_assembly.av2_complete_stream();
@@ -565,7 +567,7 @@ impl Track {
                 }
                 Some(layer)
             }
-            Err(error) if desc.pixi.is_some() || desc.pasp.is_some() || color.is_some() => {
+            Err(error) if desc.has_direct_properties || item.visual_group.is_some() => {
                 property_error = Some(error);
                 None
             }

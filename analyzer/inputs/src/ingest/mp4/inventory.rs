@@ -1498,7 +1498,7 @@ impl Mp4Stream {
                         },
                         (location, &desc, color),
                         previous_av2,
-                        (reader, sample, span, item.sap.as_ref()),
+                        (reader, sample, span, &item),
                     )?;
                     check_sample(draft, reader, packet, frame_id, item);
                 }

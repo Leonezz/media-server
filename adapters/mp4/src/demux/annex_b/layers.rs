@@ -49,6 +49,39 @@ pub enum Av2DirectBinding {
 }
 
 impl Av2DirectBinding {
+    /// AV2-ISOBMFF §3.2.3. Visual properties on the entry need the
+    /// same direct layer even on samples without a visual group.
+    pub fn required_by_entry(entry: &SampleEntry) -> bool {
+        let entry = match entry {
+            SampleEntry::PreservedAv2(source) => source.entry(),
+            other => other,
+        };
+        matches!(entry, SampleEntry::Av2 { pixi, pasp, visual_ext, additional_colr, .. }
+            if pixi.is_some() || pasp.is_some() || !visual_ext.is_empty() || !additional_colr.is_empty())
+    }
+
+    pub(crate) fn for_file(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        has_properties: bool,
+    ) -> Mp4AdapterResult<Option<Av2DirectLayer>> {
+        // §7.3.1. Assembly can retain evidence from a partial join,
+        // but a complete multistream TU needs a common declaration.
+        if unit.extended_layers().nth(1).is_some() && !unit.has_multistream_declaration() {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 multistream output requires an active MSDO or global LCR".into(),
+            ));
+        }
+        // A per-sample visual group may be absent between two assignments.
+        // Keep following the logical stream even on ungrouped samples.
+        let direct = self.observe(unit);
+        if has_properties {
+            direct.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Observe each assembled TU in decoding order. For a transactional
     /// export, observe on a copy until the entire sample has been accepted.
     pub fn observe(&mut self, unit: &Av2TemporalUnit) -> Mp4AdapterResult<Av2DirectLayer> {
@@ -189,27 +222,6 @@ impl Av2DirectLayer {
             .map(Av2CodedFrame::header)
     }
 
-    pub(crate) fn for_file(
-        previous: Option<Self>,
-        unit: &Av2TemporalUnit,
-        has_properties: bool,
-    ) -> Mp4AdapterResult<Option<Self>> {
-        // §7.3.1. Assembly can retain evidence from a partial join,
-        // but a complete multistream TU needs a common declaration.
-        if unit.extended_layers().nth(1).is_some() && !unit.has_multistream_declaration() {
-            return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 multistream output requires an active MSDO or global LCR".into(),
-            ));
-        }
-        has_properties
-            .then(|| {
-                previous
-                    .map_or(Av2DirectBinding::Pending, Av2DirectBinding::Bound)
-                    .observe(unit)
-            })
-            .transpose()
-    }
-
     pub(crate) fn validate_properties(
         self,
         unit: &Av2TemporalUnit,
@@ -231,16 +243,12 @@ impl Av2DirectLayer {
 }
 
 impl Av2AnnexBExtractor {
-    pub(super) fn check_layers(
-        &self,
-        unit: &Av2TemporalUnit,
-    ) -> Mp4AdapterResult<Option<Av2DirectLayer>> {
-        let has_properties = self.pixi.is_some()
+    pub(super) fn has_direct_properties(&self) -> bool {
+        self.pixi.is_some()
             || self.has_nclx
             || self.content.is_some()
             || self.clli.is_some()
-            || self.mdcv.is_some();
-        Av2DirectLayer::for_file(self.direct, unit, has_properties)
+            || self.mdcv.is_some()
     }
 
     pub(super) fn verify_properties(

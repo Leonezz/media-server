@@ -506,6 +506,38 @@ fn the_first_msdo_moves_an_absent_streams_reference_history_to_its_new_index() {
 }
 
 #[test]
+fn a_gap_in_visual_groups_does_not_reassign_the_direct_layer() {
+    const CLOSED: &[u8] = include_bytes!("../../../../../../codec/av2/tests/data/avm-x-closed.obu");
+    let entry =
+        Av2FileRemuxEntry::decode_exact(declaration(Au02, AU2C, (128, 96), None), 1).unwrap();
+    let mut msdo = CLOSED[114..123].to_vec();
+    msdo[6] = 0x40; // X1 becomes stream 0 while the new X0 becomes stream 1.
+    msdo.extend_from_slice(&CLOSED[11..49]);
+    for kind in [FourCC::PASR, FourCC::CASG] {
+        let group = super::super::visual::group(kind);
+        for first_group in [None, Some(group.clone())] {
+            let mut validator = Av2FileValidator::default();
+            let mut first = sample(&CLOSED[123..163], 0, true);
+            first.visual_groups = first_group;
+            validator.validate(&entry, None, 100, &first).unwrap();
+            validator
+                .validate(&entry, None, 200, &sample(&msdo, 1, false))
+                .unwrap();
+            let mut last = sample(&CLOSED[91..101], 2, false);
+            last.visual_groups = Some(group.clone());
+            let err = validator.validate(&entry, None, 300, &last).unwrap_err();
+            assert!(
+                matches!(&err,Mp4AdapterError::UnsupportedCodec(reason) if reason.contains("direct")),
+                "{err:?}"
+            );
+            last.visual_groups = None;
+            validator.validate(&entry, None, 300, &last).unwrap();
+            validator.finish().unwrap();
+        }
+    }
+}
+
+#[test]
 fn direct_colour_stays_on_the_same_logical_stream_across_sparse_units() {
     const MOVED: &[u8] =
         include_bytes!("../../../../../../codec/av2/tests/data/avm-x-renumber.obu");

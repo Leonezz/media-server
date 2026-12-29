@@ -250,14 +250,16 @@ pub(super) fn classify(
                 return (codec, Admission::File(result));
             }
         }
-        Some(SampleEntry::Av2 {
-            visual,
-            config,
-            pixi,
-            visual_ext,
-            pasp,
-            ..
-        }) if video.get(&codec).is_some() => {
+        Some(
+            entry @ SampleEntry::Av2 {
+                visual,
+                config,
+                pixi,
+                visual_ext,
+                pasp,
+                ..
+            },
+        ) if video.get(&codec).is_some() => {
             let expected = if handler == Some(HandlerType::AuxiliaryVideo) {
                 HandlerType::AuxiliaryVideo
             } else {
@@ -267,6 +269,9 @@ pub(super) fn classify(
                 Local::Av2(Arc::new(super::av2::Description {
                     config: config.clone(),
                     pixi: pixi.clone(),
+                    has_direct_properties: mp4_adapter::demux::Av2DirectBinding::required_by_entry(
+                        entry,
+                    ),
                     aligned_raster: visual_ext.clap.is_none() && visual_ext.fiel.is_none(),
                     pasp: *pasp,
                     width: visual.width,

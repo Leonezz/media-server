@@ -42,7 +42,7 @@ pub struct Av2AnnexBExtractor {
     clli: Option<Av2HdrCll>,
     mdcv: Option<Av2HdrMdcv>,
     dimensions: (u16, u16),
-    direct: Option<Av2DirectLayer>,
+    direct: Av2DirectBinding,
     source: Av2TemporalAssembler,
     elementary: Av2TemporalAssembler,
     transport: Transport,
@@ -127,7 +127,7 @@ impl Av2AnnexBExtractor {
         };
         Ok(Self {
             transport,
-            direct: None,
+            direct: Av2DirectBinding::default(),
             source: av2::bind(&config, 0)?,
             binding: config,
             pixi,
@@ -231,7 +231,8 @@ impl Av2AnnexBExtractor {
             ));
         }
 
-        let direct = self.check_layers(&input)?;
+        let mut binding = self.direct;
+        let direct = binding.for_file(&input, self.has_direct_properties())?;
         let mut transport = None;
         let input = if let Some(expected) = expected {
             let input = av2::apply_content(input, self.content, self.has_nclx)?;
@@ -275,7 +276,7 @@ impl Av2AnnexBExtractor {
             Ok::<_, Mp4AdapterError>(())
         })?;
         self.written += bytes.len(); // checked per OBU during reconstruction
-        self.direct = direct;
+        self.direct = binding;
         if let Some(transport) = transport {
             self.transport = transport;
         } else if expected.is_none()
