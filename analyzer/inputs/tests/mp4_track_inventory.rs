@@ -2653,7 +2653,7 @@ const USAC_SURROUND: &[u8] = &[
 #[test]
 fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
     use analyzer_inputs::codecs::USAC;
-    let raw = &[0x81, 0xe0, 0x11, 0x22];
+    let raw = &[0x86, 0x40, 0x00, 0x01];
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
         &[(raw, 480), (raw, 960)],
@@ -2722,6 +2722,12 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
             let mode = view.tree.find_by_path("core.channel[0].core_mode").unwrap();
             assert_eq!(mode.span.start.to_wire_bits(), 2);
             assert_eq!(mode.value_info().unwrap().label, "FD");
+            let gain = view
+                .tree
+                .find_by_path("core.fd_channel_stream.global_gain")
+                .unwrap();
+            assert_eq!(gain.span.start.to_wire_bits(), 4);
+            assert_eq!(gain.span.end.to_wire_bits(), 12);
             let coded = view.tree.find_by_path("core.coded_data").unwrap();
             assert_eq!(coded.span.end.to_wire_bits(), 32);
         }
@@ -2734,7 +2740,7 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
     use analyzer_inputs::inspect::Expansion;
     use wire_codec::{BitHit, BitPos};
     // 5.1 starts with a single core channel. One two-octet child at bit 35.
-    let raw = &[0xc0, 0xa0, 0x20, 0x00, 0x50, 0x0a, 0x41, 0xff];
+    let raw = &[0xc0, 0xa0, 0x20, 0x00, 0x54, 0x01, 0xc0, 0, 0, 0, 1];
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
         &[(raw, 1024), (raw, 1024)],
@@ -2788,7 +2794,7 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
 fn a_truncated_usac_extension_does_not_poison_the_next_sample() {
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
-        &[(&[0xc0], 480), (&[0x80, 0x11, 0x55, 0x00], 960)],
+        &[(&[0xc0], 480), (&[0x86, 0x40, 0, 1], 960)],
         |_| {},
     );
     let s = analyzer_inputs::Inputs::from_bytes("damaged.m4a", bytes, None).unwrap();
@@ -2965,7 +2971,11 @@ fn usac_and_aac_switches_keep_distinct_slot_bindings_and_preview_capabilities() 
 
 #[test]
 fn usac_unknown_duration_keeps_the_open_end_in_every_output_clock() {
-    let bytes = audio_file(aac_entry(2, USAC_SURROUND), &[(&[0x80], 0)], |_| {});
+    let bytes = audio_file(
+        aac_entry(2, USAC_SURROUND),
+        &[(&[0x80, 0, 0, 1], 0)],
+        |_| {},
+    );
     let s = analyzer_inputs::Inputs::from_bytes("open.mp4", bytes, None).unwrap();
     let id = s.track_frames(TrackId(0))[1];
     let container = s.queries().container().unwrap();
@@ -2982,20 +2992,24 @@ fn usac_unknown_duration_keeps_the_open_end_in_every_output_clock() {
 #[test]
 fn usac_edits_use_original_ticks_when_the_output_clock_changes() {
     use mp4_formats::boxes::{EditBox, EditListBox, EditListEntry};
-    let bytes = audio_file(aac_entry(2, USAC_SURROUND), &[(&[0x80][..], 480); 2], |m| {
-        m.mvhd.timescale = m.tracks[0].mdia.mdhd.timescale;
-        m.tracks[0].edts = Some(EditBox {
-            elst: Some(EditListBox {
-                full_header: FullBoxHeader::new(0, 0),
-                entries: vec![EditListEntry {
-                    segment_duration: 600,
-                    media_time: 7,
-                    media_rate_integer: 1,
-                    media_rate_fraction: 0,
-                }],
-            }),
-        });
-    });
+    let bytes = audio_file(
+        aac_entry(2, USAC_SURROUND),
+        &[(&[0x80, 0, 0, 1][..], 480); 2],
+        |m| {
+            m.mvhd.timescale = m.tracks[0].mdia.mdhd.timescale;
+            m.tracks[0].edts = Some(EditBox {
+                elst: Some(EditListBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    entries: vec![EditListEntry {
+                        segment_duration: 600,
+                        media_time: 7,
+                        media_rate_integer: 1,
+                        media_rate_fraction: 0,
+                    }],
+                }),
+            });
+        },
+    );
     let s = analyzer_inputs::Inputs::from_bytes("edit.mp4", bytes, None).unwrap();
     let ids = s.track_frames(TrackId(0));
     let container = s.queries().container().unwrap();

@@ -3,6 +3,7 @@
 //! data has no element length, so stop at the first core without guessing
 //! where later elements start.
 mod extension;
+mod fd;
 mod lpd;
 mod pre_roll;
 #[cfg(test)]
@@ -15,11 +16,18 @@ use wire_codec::{
     WireDecodeWith, WireInspectWith, WireSchema,
 };
 
+pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
     errors::{AACCodecError, AACCodecResult},
-    mpeg4_configuration::usac_specific_config::{Element, FrameLength, UsacConfig},
+    mpeg4_configuration::usac_specific_config::{CoreConfig, Element, StereoConfig, UsacConfig},
 };
 pub use extension::{Extension, ExtensionData, Fragment, LengthCoding, Payload};
+pub use fd::{
+    CommonWindow, ComplexPrediction, FdChannel, FdPrefix, FdTools, IcsInfo, MidSideGroup,
+    NoiseFilling, PredictionDelta, PredictionDirection, PredictionUsage, ScaleFactorGroup,
+    ScaleFactors, StereoMask, StereoTns, StereoTools, TimeWarp, TnsCoefficients, TnsData,
+    TnsFilter, TnsPlacement, TnsWindow,
+};
 pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, LpdData, LpdMode, LpdPrefix, PitchIndex,
     TcxHeader,
@@ -50,14 +58,14 @@ impl From<bool> for CoreMode {
 /// Locating a second channel's data requires consuming the first one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelPrefix {
-    FrequencyDomain,
+    FrequencyDomain(Box<FdPrefix>),
     LinearPrediction(LpdPrefix),
 }
 
 impl ChannelPrefix {
     pub fn mode(&self) -> CoreMode {
         match self {
-            Self::FrequencyDomain => CoreMode::FrequencyDomain,
+            Self::FrequencyDomain(_) => CoreMode::FrequencyDomain,
             Self::LinearPrediction(_) => CoreMode::LinearPrediction,
         }
     }
@@ -71,7 +79,7 @@ pub enum CoreElement {
         first: ChannelPrefix,
         second: Option<CoreMode>,
     },
-    Lfe,
+    Lfe(Box<FdChannel>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -99,16 +107,20 @@ impl CorePrefix {
     }
 
     fn channel(
-        b: &mut impl BitCursor,
+        b: &mut impl MsbBitCursor,
         mode: CoreMode,
-        frame: FrameLength,
+        config: &UsacConfig,
+        core: CoreConfig,
+        stereo: Option<StereoConfig>,
         independent: bool,
     ) -> AACCodecResult<ChannelPrefix> {
         match mode {
-            CoreMode::FrequencyDomain => Ok(ChannelPrefix::FrequencyDomain),
+            CoreMode::FrequencyDomain => FdPrefix::read(b, config, core, stereo, independent)
+                .map(Box::new)
+                .map(ChannelPrefix::FrequencyDomain),
             CoreMode::LinearPrediction => b
                 .scope(Self::F.lpd_channel_stream, |b| {
-                    LpdPrefix::read(b, frame, independent)
+                    LpdPrefix::read(b, config.frame_length(), independent)
                 })
                 .map(ChannelPrefix::LinearPrediction),
         }
@@ -117,26 +129,46 @@ impl CorePrefix {
     fn read(
         b: &mut impl MsbBitCursor,
         element: &Element,
-        frame: FrameLength,
+        config: &UsacConfig,
         independent: bool,
         end: usize,
     ) -> AACCodecResult<Self> {
         let element = match element {
-            Element::Single(_) => {
+            Element::Single(channel) => {
                 let mode = Self::mode(b, 0)?;
-                CoreElement::Single(Self::channel(b, mode, frame, independent)?)
+                CoreElement::Single(Self::channel(
+                    b,
+                    mode,
+                    config,
+                    channel.usac_core_config,
+                    None,
+                    independent,
+                )?)
             }
-            Element::Pair(_) => {
+            Element::Pair(pair) => {
                 let mode = Self::mode(b, 0)?;
                 let second = (element.core_channels() == 2)
                     .then(|| Self::mode(b, 1))
                     .transpose()?;
+                let stereo = (second == Some(CoreMode::FrequencyDomain))
+                    .then_some(pair.stereo_config_index.unwrap_or(StereoConfig::Regular));
                 CoreElement::Pair {
-                    first: Self::channel(b, mode, frame, independent)?,
+                    first: Self::channel(
+                        b,
+                        mode,
+                        config,
+                        pair.channel.usac_core_config,
+                        stereo,
+                        independent,
+                    )?,
                     second,
                 }
             }
-            Element::Lfe => CoreElement::Lfe,
+            Element::Lfe => {
+                CoreElement::Lfe(Box::new(b.scope(FdPrefix::F.fd_channel_stream, |b| {
+                    FdChannel::lfe(b, config, independent)
+                })?))
+            }
             Element::Extension(_) => {
                 return Err(AACCodecError::InvalidSyntax("expected USAC core element"));
             }
@@ -202,13 +234,7 @@ impl UsacFramePrefix {
             };
             let Element::Extension(ext) = element else {
                 break b.scope(f.core, |b| {
-                    CorePrefix::read(
-                        b,
-                        element,
-                        active.frame_length(),
-                        usac_independency_flag,
-                        bits.end,
-                    )
+                    CorePrefix::read(b, element, active, usac_independency_flag, bits.end)
                 })?;
             };
             let value = b.scope_indexed(f.extensions, index as u32, |b| {

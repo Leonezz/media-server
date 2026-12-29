@@ -1317,7 +1317,11 @@ and never becomes an AAC MediaFrame. Timeline edits and durations use the
 container clock. The USAC frame prefix reader uses the sample's own description
 for ingestion, unit inspection and the sample subtree in mdat. Pre-roll frames
 stay within the containing access unit and keep their original bit positions.
-The reader exposes the first core's mode signals. For a leading LPD channel
+The first core's mode signals determine the prefix grammar. For a leading
+FD channel, the reader follows the stereo tools, window, noise parameters,
+time warp, scalefactors and TNS through the arithmetic reset signal when present.
+Band limits use the configured core length and SBR ratio. LFE uses its implicit
+FD syntax. For a leading LPD channel
 it also reads the four-division plan and the initial ACELP divisions or
 the first TCX header. It stops before a leading or intervening FAC, LPC data
 or arithmetic payload. The unresolved suffix makes coverage partial.

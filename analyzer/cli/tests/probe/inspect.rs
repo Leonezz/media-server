@@ -1013,7 +1013,9 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
     let file = dir.path().join("usac.m4a");
     for (first, id) in [(true, "1"), (false, "4")] {
         let source = analyzer_inputs::demo::build_switching_audio_mp4(first);
-        let prefix = [0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc1, 0xff];
+        let prefix = [
+            0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc0, 0xc8, 0x00, 0x00, 0x94,
+        ];
         let at = source
             .windows(prefix.len())
             .position(|w| w == prefix)
@@ -1052,6 +1054,10 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
             assert_eq!(row["span"]["bits"], json!([bit, bit + 1]));
             assert_eq!(row["span"]["media_bits"], json!([at + bit, at + bit + 1]));
         }
+        let gain = rows.iter().find(|r| r["name"] == "global_gain").unwrap();
+        assert_eq!(gain["value"], 100);
+        assert_eq!(gain["span"]["bits"], json!([55, 63]));
+        assert_eq!(gain["span"]["media_bits"], json!([at + 55, at + 63]));
         for (field, start, end) in [
             ("acelp_core_mode", 39, 42),
             ("lpd_mode", 42, 47),

@@ -3,7 +3,8 @@
 
 use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 
-use super::{DecodeError, books::BOOKS, syntax::Input};
+use super::{DecodeError, books::SPECTRAL, syntax::Input};
+use crate::codebook::{Book, SCALE_FACTOR};
 
 /// Huffman-coded spectral tuple, sign bits, and codebook-11 escape sequence elements.
 #[derive(WireSchema)]
@@ -81,11 +82,11 @@ fn symbol(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
     field: FieldSpec,
-    codebook: u8,
+    codebook: &Book,
 ) -> Result<u16, DecodeError> {
     // Only probe to determine the width. The cursor must accept that many
     // real bits before the symbol can be used, even at the end of a packet.
-    let (index, width) = BOOKS[usize::from(codebook)].lookup(input.lookahead());
+    let (index, width) = codebook.lookup(input.lookahead());
     input.bits(b, field, width)?;
     Ok(index)
 }
@@ -95,7 +96,9 @@ pub(super) fn delta(
     input: &mut Input<'_>,
     field: FieldSpec,
 ) -> Result<i16, DecodeError> {
-    Ok(symbol(b, input, field, 0)? as i16 - 60)
+    let (delta, width) = SCALE_FACTOR.centered(input.lookahead());
+    input.bits(b, field, width)?;
+    Ok(delta)
 }
 
 fn escape(b: &mut impl BitCursor, input: &mut Input<'_>) -> Result<i16, DecodeError> {
@@ -129,12 +132,13 @@ pub(super) fn spectral(
         11 => (2, 17, 0),
         _ => unreachable!("section uses a pseudo-codebook"),
     };
+    let book = &SPECTRAL[usize::from(codebook - 1)];
     let f = &Symbols::F;
     let signs = [f.sign_w, f.sign_x, f.sign_y, f.sign_z];
     let values = [f.w, f.x, f.y, f.z];
     for (i, tuple) in lines.chunks_exact_mut(width).enumerate() {
         b.scope_indexed(f.tuple, i as u32, |b| {
-            let mut index = symbol(b, input, f.codeword, codebook)?;
+            let mut index = symbol(b, input, f.codeword, book)?;
             for line in tuple.iter_mut().rev() {
                 *line = (index % radix) as i16 - bias;
                 index /= radix;

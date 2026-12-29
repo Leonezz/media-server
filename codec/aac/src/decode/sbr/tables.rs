@@ -1,7 +1,7 @@
 //! ISO/IEC 14496-3:2009 Annex 4.A.6. Derive each Huffman book from
 //! its code length histogram and the symbol order in Tables 4.A.79–88.
 
-use super::super::books::Book;
+use crate::codebook::Book;
 
 #[rustfmt::skip]
 pub(super) static DELTAS: [Book; 10] = [
