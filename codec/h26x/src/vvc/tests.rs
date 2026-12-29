@@ -3,6 +3,7 @@ mod annotated_regions;
 mod depth;
 mod film_grain;
 mod indications;
+mod luminance;
 mod multiview;
 mod object_mask;
 mod source_timing;

@@ -7,7 +7,7 @@ use std::{
 
 use super::{VvcAlphaSignal, VvcScalabilityDimensionInfo, VvcSeiMessages, repetition};
 use super::{VvcPayloadSyntax, VvcSei, VvcSeiPayload};
-use crate::{SeiData, SeiPayload, SeiReader, content_light, mastering_display};
+use crate::{SeiData, SeiPayload, SeiReader, content_light};
 use wire_codec::{
     BitCursor, BitRead, InspectLabel, MsbBitReader, WireCodecError, WireCodecResult, WireSchema,
 };
@@ -366,7 +366,7 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
             Ok(value) if value.ignores_remainder() => return Ok(()),
             parsed => parsed.map(drop),
         },
-        VvcPayloadSyntax::MasteringDisplay => mastering_display(&mut b).map(drop),
+        VvcPayloadSyntax::MasteringDisplay => super::prefix::mastering_display(&mut b).map(drop),
         VvcPayloadSyntax::ContentLight => content_light(&mut b).map(drop),
         VvcPayloadSyntax::BufferingPeriod => super::VvcBufferingPeriod::decode(&mut b).map(drop),
         VvcPayloadSyntax::DecodedPictureHash => {

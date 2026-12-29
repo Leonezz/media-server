@@ -322,7 +322,7 @@ pub enum SeiSyntax<T> {
 pub struct DisplayPrimary {
     #[wire(unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of mastering display primary c.",
-    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    note = "H.274 specifies x only for code values 5..=37000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -333,7 +333,7 @@ pub struct DisplayPrimary {
     pub display_primaries_x: u16,
     #[wire(unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of mastering display primary c.",
-    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    note = "H.274 specifies y only for code values 5..=42000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -358,7 +358,7 @@ pub struct MasteringDisplay {
     pub display_primaries: [DisplayPrimary; 3],
     #[wire(unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of the mastering display white point.",
-    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    note = "H.274 specifies x only for code values 5..=37000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -369,7 +369,7 @@ pub struct MasteringDisplay {
     pub white_point_x: u16,
     #[wire(unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of the mastering display white point.",
-    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    note = "H.274 specifies y only for code values 5..=42000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -380,7 +380,7 @@ pub struct MasteringDisplay {
     pub white_point_y: u16,
     #[wire(unit = "0.0001 cd/m^2",
     doc = "Nominal maximum luminance of the mastering display.",
-    note = "32-bit unsigned value in units of 0.0001 cd/m^2; must exceed min_display_mastering_luminance.",
+    note = "H.274 specifies the maximum only for code values 50000..=100000000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -391,7 +391,7 @@ pub struct MasteringDisplay {
     pub max_display_mastering_luminance: u32,
     #[wire(unit = "0.0001 cd/m^2",
     doc = "Nominal minimum luminance of the mastering display.",
-    note = "32-bit unsigned value in units of 0.0001 cd/m^2; must be less than max_display_mastering_luminance.",
+    note = "H.274 specifies the minimum only for codes 1..=50000. Both bounds cannot be 50000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -427,6 +427,47 @@ pub struct ContentLight {
     reference(spec = media_standards::H274_V4, clause = "8.10.2", role = semantics)
 )]
     pub max_pic_average_light_level: u16,
+}
+
+fn h274_xy(x: u16, y: u16) -> (Option<u16>, Option<u16>) {
+    (
+        (5..=37_000).contains(&x).then_some(x),
+        (5..=42_000).contains(&y).then_some(y),
+    )
+}
+
+impl DisplayPrimary {
+    /// H.274 §8.9.2 CIE 1931 (x, y) in units of 1/50000, independently specified.
+    pub fn h274_xy(&self) -> (Option<u16>, Option<u16>) {
+        h274_xy(self.display_primaries_x, self.display_primaries_y)
+    }
+}
+
+impl MasteringDisplay {
+    /// H.274 §8.9.2 white point (x, y) in units of 1/50000.
+    pub fn h274_white_point(&self) -> (Option<u16>, Option<u16>) {
+        h274_xy(self.white_point_x, self.white_point_y)
+    }
+
+    /// H.274 §8.9.2 (minimum, maximum) in units of 1/10000 cd/m².
+    /// Each absent bound is unspecified by this message.
+    pub fn h274_luminance(&self) -> (Option<u32>, Option<u32>) {
+        let min = self.min_display_mastering_luminance;
+        let max = self.max_display_mastering_luminance;
+        (
+            (1..=50_000).contains(&min).then_some(min),
+            (50_000..=100_000_000).contains(&max).then_some(max),
+        )
+    }
+}
+
+impl ContentLight {
+    /// H.274 §8.10.2 (MaxCLL, MaxFALL) bounds in cd/m². Zero omits only that bound.
+    pub fn upper_bounds(&self) -> (Option<u16>, Option<u16>) {
+        let max = self.max_content_light_level;
+        let average = self.max_pic_average_light_level;
+        ((max != 0).then_some(max), (average != 0).then_some(average))
+    }
 }
 
 #[derive(WireSchema)]

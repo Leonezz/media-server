@@ -10,6 +10,23 @@ use wire_codec::{
 use super::MAX_SUBLAYERS;
 use crate::vui::AspectRatioIdc;
 
+// H.274 §8.9.2 forbids just the common endpoint of the two specified
+// ranges. Out-of-range values individually mean unspecified.
+pub(super) fn mastering_display(
+    b: &mut impl BitCursor,
+) -> WireCodecResult<crate::MasteringDisplay> {
+    let display = crate::mastering_display(b)?;
+    if display.max_display_mastering_luminance == 50_000
+        && display.min_display_mastering_luminance == 50_000
+    {
+        return Err(b.field_error(
+            crate::MasteringDisplay::F.min_display_mastering_luminance,
+            WireCodecError::InvalidData("both mastering display luminance bounds equal 50000"),
+        ));
+    }
+    Ok(display)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "parameter_sets_inclusion_indication", spec = media_standards::H274_V4, syntax = "8.7.1", semantics = "8.7.2")]
 pub struct VvcParameterSetsInclusion {

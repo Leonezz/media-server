@@ -71,7 +71,7 @@ use wire_codec::{
 
 use super::{
     MAX_SEI_MESSAGES, Sei, SeiData, SeiError, SeiMessage, SeiMode, SeiPayload, SeiReader,
-    SeiRemainder, check_ebsp_len, content_light, mastering_display, payload, read_sei, user_data,
+    SeiRemainder, check_ebsp_len, content_light, payload, read_sei, user_data,
 };
 
 /// Detail retention is independent of the grammar and the Wire tree budget.
@@ -767,7 +767,10 @@ impl VvcPayloadSyntax {
                 SeiData::Unregistered(user_data::unregistered(c, header.size)?),
                 Opaque,
             ),
-            Self::MasteringDisplay => (SeiData::MasteringDisplay(mastering_display(c)?), Extension),
+            Self::MasteringDisplay => (
+                SeiData::MasteringDisplay(prefix::mastering_display(c)?),
+                Extension,
+            ),
             Self::ContentLight => (SeiData::ContentLight(content_light(c)?), Extension),
             Self::BufferingPeriod => {
                 let bp = c.scope(VvcBufferingPeriod::SCHEMA.root, VvcBufferingPeriod::decode)?;

@@ -134,6 +134,7 @@ fn boundaries_do_not_consume_the_next_message_or_use_padding_as_syntax() {
         assert!(!report.tree.diagnostics.is_empty(), "{bad:?}");
     }
     for good in [
+        message(137, 160, &[0; 20]), // ends before min_display_mastering_luminance
         message(132, 32, &[0x91, 0, 0x76, 0]), // reserved hash type
         message(201, 16, &[0, 4]),
         message(201, 41, &[0, 4, 0, 0, 7, 0x7f]),
@@ -150,6 +151,20 @@ fn boundaries_do_not_consume_the_next_message_or_use_padding_as_syntax() {
     ] {
         valid(Prefix, &nal(&[&good]));
     }
+}
+
+#[test]
+fn full_mastering_display_prefix_obeys_the_same_luminance_constraint() {
+    let mut display = [0; 24];
+    display[16..].copy_from_slice(&50_000_u32.to_be_bytes().repeat(2));
+    let bad = inspect(Prefix, &nal(&[&message(137, 192, &display)]));
+    assert!(matches!(
+        codec(&bad.parsed.unwrap(), 0),
+        VvcSeiPayload::Invalid(_)
+    ));
+    assert!(!bad.tree.diagnostics.is_empty());
+    display[23] -= 1;
+    valid(Prefix, &nal(&[&message(137, 192, &display)]));
 }
 
 #[test]

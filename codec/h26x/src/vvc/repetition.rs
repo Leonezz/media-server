@@ -87,6 +87,7 @@ impl<S: Copy> VvcDisplayUpdate<S> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ArraySignal {
+    MasteringDisplay(crate::MasteringDisplay),
     Packing(super::VvcFramePacking),
     Volume(VvcDisplayUpdate<super::VvcContentColourVolume>),
     Shutter(super::VvcShutterInterval),
@@ -96,6 +97,7 @@ pub(super) enum ArraySignal {
 impl ArraySignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
+            SeiData::MasteringDisplay(value) => Some(Self::MasteringDisplay(*value)),
             SeiData::Codec(VvcSeiPayload::FramePacking(value)) => Some(Self::Packing(*value)),
             SeiData::Codec(VvcSeiPayload::ContentColourVolume(value)) => {
                 Some(Self::Volume(VvcDisplayUpdate::decoded(*value)))
@@ -111,6 +113,8 @@ impl ArraySignal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PictureSignal {
+    AmbientViewing(super::VvcAmbientViewing),
+    ContentLight(crate::ContentLight),
     Transfer(VvcAlternativeTransfer),
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
@@ -123,6 +127,10 @@ pub(super) enum PictureSignal {
 impl PictureSignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
+            SeiData::Codec(VvcSeiPayload::AmbientViewing(value)) => {
+                Some(Self::AmbientViewing(*value))
+            }
+            SeiData::ContentLight(value) => Some(Self::ContentLight(*value)),
             SeiData::Codec(VvcSeiPayload::AlternativeTransfer(info)) => Some(Self::Transfer(*info)),
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
             SeiData::Codec(VvcSeiPayload::DisplayOrientation(info)) => {
@@ -211,6 +219,56 @@ impl VvcSeiMessages {
         }
         match self.picture_signal_at(offset)? {
             PictureSignal::Grain(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// H.274 §8.9 display colour volume, including nested and detail-omitted messages.
+    pub fn mastering_display_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<crate::MasteringDisplay> {
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::MasteringDisplay
+        ) {
+            return None;
+        }
+        match self.array_signal_at(offset)? {
+            ArraySignal::MasteringDisplay(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// H.274 §8.10 light level bounds, including nested and detail-omitted messages.
+    pub fn content_light_at(&self, header: SeiPayload, offset: u32) -> Option<crate::ContentLight> {
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::ContentLight
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::ContentLight(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// H.274 §8.13 viewing environment, including nested and detail-omitted messages.
+    pub fn ambient_viewing_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<super::VvcAmbientViewing> {
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::Prefix(PrefixSyntax::AmbientViewing)
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::AmbientViewing(value) => Some(value),
             _ => None,
         }
     }
