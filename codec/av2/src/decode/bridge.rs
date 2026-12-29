@@ -52,11 +52,11 @@ impl Reconstruction {
 }
 
 impl References {
-    // Apply §7.4.4 releases even on SEF so a stale identity cannot be
-    // used after the reference becomes unavailable.
+    // Apply §7.4.4 releases even on SEF. A switch may have restricted
+    // a live picture for output while its samples still serve prediction.
     pub(super) fn prepare(&mut self, transition: OutputTransition) {
         for (i, position) in self.slots.iter_mut().enumerate() {
-            if transition.available() & (1 << i) == 0 {
+            if transition.occupied & (1 << i) == 0 {
                 *position = None;
             }
         }
@@ -152,7 +152,8 @@ impl References {
             .ok_or(DecodeError::MissingReference)?;
         if frame.display_size() != Some((crop.2, crop.3))
             || (original.width as u32, original.height as u32) != source.size
-            || Some(original.display_order_hint) != info.display_order_hint()
+            || (info.restricted_references == 0
+                && Some(original.display_order_hint) != info.display_order_hint())
             || mask == 0
             || transition.stored != mask
         {
@@ -176,7 +177,8 @@ impl References {
             || raw.p.layout != layout
             || raw.p.bpc != i32::from(seq.prefix.bit_depth())
             || header.frame_offset != original.frame_offset
-            || header.display_order_hint != original.display_order_hint
+            || Some(header.display_order_hint) != info.display_order_hint()
+            || header.restricted_references != info.restricted_references
             || (header.tlayer_id, header.mlayer_id, header.xlayer_id) != layers
             || header.n_ref_frames != 1
             || header.refidx[0] != slot as i8

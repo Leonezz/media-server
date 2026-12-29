@@ -998,6 +998,138 @@ fn restricted_sources_supply_samples_without_motion_history() {
     }
 }
 
+// Keep the key in slot 0. RAS imports it by long-term ID, whereas the
+// ordinary switch explicitly refreshes only slot 1. The last inter frame
+// selects slot 0 with explicit dimensions and no primary reference.
+fn bridged_switch(
+    kind: Av2ObuType,
+    restricted: bool,
+    bridges: &[u8],
+    replacement: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let stream = after_restricted(kind, true, false);
+    for record in stream.iter().flat_map(Av2TemporalUnit::obus) {
+        let mut raw = record.obu.encode_to_vec().unwrap();
+        match record.obu.header().obu_type {
+            Av2ObuType::Switch | Av2ObuType::RasFrame => {
+                if kind == Av2ObuType::Switch {
+                    raw[3..5].copy_from_slice(&[0x10, 0x22]);
+                }
+                if !restricted {
+                    raw[2] &= !0x10;
+                }
+            }
+            Av2ObuType::RegularTileGroup => {
+                bytes.extend_from_slice(bridges);
+                bytes.extend_from_slice(replacement.unwrap_or(&raw));
+                continue;
+            }
+            _ => {}
+        }
+        bytes.extend(raw);
+    }
+    bytes
+}
+
+// AVM v1.0.0: 64 -> 48 -> 32 in slots 0 -> 2 -> 0, then a 64x64 inter.
+const SCALED_SWITCH: &str = "100611c1e3bdc00030c62f0d38451bba5285c53fb775491408955c1c7a49cb3d";
+
+fn scaled_switch(kind: Av2ObuType, restricted: bool) -> Vec<Av2TemporalUnit> {
+    let bridges: &[u8] = match kind {
+        Av2ObuType::Switch => &[4, 0x4c, 0x8d, 0x5f, 0x7c, 4, 0x4c, 0xac, 0x3e, 0xfc],
+        Av2ObuType::RasFrame => &[
+            5, 0x4c, 0x88, 0x25, 0xf7, 0xc0, 5, 0x4c, 0xa8, 0x0b, 0xef, 0xc0,
+        ],
+        _ => unreachable!(),
+    };
+    bridge::assemble(&bridged_switch(kind, restricted, bridges, None)).unwrap()
+}
+
+#[test]
+fn restricted_switch_sources_still_supply_samples_through_a_bridge_chain() {
+    use codec_av2::frame::Av2FrameSources::References;
+
+    for kind in [Av2ObuType::Switch, Av2ObuType::RasFrame] {
+        for restricted in [true, false] {
+            let units = scaled_switch(kind, restricted);
+            let mut sources = Av2ReferenceSources::default();
+            for (i, unit) in units.iter().enumerate() {
+                check_unit(unit).unwrap();
+                if i < 2 {
+                    sources.observe(&unit.frames()[0], true, i).unwrap();
+                }
+            }
+            let [first, second, last] = units[2].frames() else {
+                panic!()
+            };
+            for (frame, id, from, mask) in [(first, 2, 0, 4), (second, 3, 2, 1)] {
+                assert_eq!(
+                    frame.info().display_order_hint(),
+                    Some(if restricted { -1 } else { 0 })
+                );
+                assert_eq!(frame.info().refresh_mask(), Some(mask));
+                assert_eq!(
+                    sources.observe(frame, id == 2, id),
+                    Some(References(vec![Some(from)]))
+                );
+            }
+            assert_eq!(
+                sources.observe(last, false, 4),
+                Some(References(vec![Some(3)]))
+            );
+            for mode in [OutputMode::Display, OutputMode::Reconstruction] {
+                let (shown, samples) = mlayer::rendered(&units, mode);
+                assert_eq!(shown, [0, 1, 4]);
+                assert_eq!(format!("{:x}", Sha256::digest(samples)), SCALED_SWITCH);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_restricted_bridge_is_unavailable_for_context_size_and_redisplay() {
+    use codec_av2::errors::Av2CodecError;
+
+    for (tail, expected_field) in [
+        (
+            &[
+                12, 0x1c, 0xfc, 0x14, 0x22, 0x43, 0xff, 0xc4, 0x20, 3, 0xc0, 4, 0x81,
+            ][..],
+            "primary_ref_frame",
+        ),
+        (
+            &[
+                11, 0x1c, 0xfc, 0x15, 0xe2, 0x44, 0x42, 0, 0x3c, 0, 0x40, 0x81,
+            ],
+            "found_ref",
+        ),
+        (&[3, 0x30, 0xc0, 0x14], "frame_to_show_map_idx"),
+    ] {
+        for restricted in [true, false] {
+            let raw = bridged_switch(
+                Av2ObuType::Switch,
+                restricted,
+                &[4, 0x4c, 0x87, 0xff, 0xc0],
+                Some(tail),
+            );
+            let result = bridge::assemble(&raw);
+            if restricted {
+                assert!(
+                    matches!(result, Err(Av2CodecError::FrameHeader { offset: 136, source })
+                    if matches!(*source, Av2CodecError::InvalidField {field, ..} if field == expected_field))
+                );
+            } else {
+                let (_, samples) = mlayer::rendered(&result.unwrap(), OutputMode::Display);
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(samples)),
+                    expected(Av2ObuType::Switch, false)
+                );
+            }
+        }
+    }
+}
+
 // AVM v1.0.0 --enable-sframe=1, 8-bit I420 ramps and moving patterns.
 // The first three use distance 2, lag 0 and QP 116. The last uses distance
 // 4, lag 10 and QP 96. Repeat the identical SH before each RAS (§7.3.8.1).
@@ -1056,6 +1188,17 @@ fn compare_avm(units: &[Av2TemporalUnit], expected: &str) {
 #[test]
 #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
 fn switch_and_ras_predictions_match_the_reference_digests() {
+    for kind in [Av2ObuType::Switch, Av2ObuType::RasFrame] {
+        for restricted in [true, false] {
+            let units = scaled_switch(kind, restricted);
+            let reference = grain::avm_output(&units, OutputMode::Reconstruction);
+            assert_eq!(format!("{:x}", Sha256::digest(&reference)), SCALED_SWITCH);
+            assert_eq!(
+                mlayer::rendered(&units, OutputMode::Reconstruction).1,
+                reference
+            );
+        }
+    }
     for &(bytes, _, digest) in NATIVE_SWITCHES {
         let units = assemble(bytes, &[(0, bytes.len())]);
         let reference = grain::avm_output(&units, OutputMode::Reconstruction);
