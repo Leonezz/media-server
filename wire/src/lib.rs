@@ -17,6 +17,7 @@ pub mod language;
 pub mod nalu;
 pub mod rfc4571;
 pub mod traits;
+pub mod uri;
 #[cfg(feature = "xml")]
 pub mod xml;
 
