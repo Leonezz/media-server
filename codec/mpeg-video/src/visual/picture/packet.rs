@@ -1,5 +1,6 @@
 //! A resynchronisation marker starts a fresh packet. It never licenses
 //! skipping, overwriting or synthesising missing macroblocks.
+mod window;
 use super::{Combined, FutureReference, Macroblock, Mode, Picture, QUANT_BITS, Texture};
 use crate::{
     VideoError, VideoResult,
@@ -12,6 +13,7 @@ use crate::{
     },
 };
 use std::{fmt, num::NonZeroU8};
+pub(in crate::visual) use window::Window;
 use wire_codec::{BitCursor, FieldSpec, MsbLookahead, WireSchema};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -297,7 +299,7 @@ impl Texture for Collector<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Progress {
     next: u32,
     stuffing: usize,
@@ -376,6 +378,50 @@ impl Progress {
         align(b)
     }
 
+    fn read_block(
+        &mut self,
+        b: &mut impl MsbLookahead,
+        ctx: PacketContext<'_>,
+        texture: &mut impl Texture,
+        packet_start: u32,
+        running: NonZeroU8,
+    ) -> VideoResult<NonZeroU8> {
+        let f = VideoPacket::F;
+        Self::check_prefix(b, ctx)?;
+        let index = self.next;
+        let mb = b
+            .scope_indexed(f.macroblock, index, |b| {
+                let mb = Macroblock::read(
+                    b,
+                    running,
+                    ctx.coded.intra_dc_vlc_thr,
+                    ctx.layer.layout.interlaced,
+                    ctx.mode(texture, index)?,
+                )?;
+                for block in mb.blocks().iter().flatten() {
+                    self.coefficients += block.coefficients().len();
+                    if self.coefficients > MAX_COEFFICIENTS {
+                        return Err(VideoError::Limit {
+                            resource: "VOP texture coefficients",
+                            limit: MAX_COEFFICIENTS,
+                        });
+                    }
+                }
+                Ok(mb)
+            })
+            .ctx(VideoError::Macroblock, |e| {
+                frame!("mpeg_video.macroblock", index).with_reason(e.diagnostic())
+            })?;
+        if index == packet_start && mb.kind() == super::MacroblockType::CoLocatedSkip {
+            Self::check_implicit_tail(b, texture, index + 1..ctx.layer.count())?;
+        }
+        let quant = mb.quant();
+        texture.macroblock(ctx.coded, packet_start, index, mb)?;
+        self.next += 1;
+        self.skip_stuffing(b, ctx)?;
+        Ok(quant)
+    }
+
     fn read_packet(
         &mut self,
         b: &mut impl MsbLookahead,
@@ -397,38 +443,17 @@ impl Progress {
         let packet_start = self.next;
         self.skip_stuffing(b, ctx)?;
         loop {
-            Self::check_prefix(b, ctx)?;
-            let index = self.next;
-            let mb = b
-                .scope_indexed(f.macroblock, index, |b| {
-                    let mb = Macroblock::read(
-                        b,
-                        running,
-                        ctx.coded.intra_dc_vlc_thr,
-                        ctx.layer.layout.interlaced,
-                        ctx.mode(texture, index)?,
-                    )?;
-                    for block in mb.blocks().iter().flatten() {
-                        self.coefficients += block.coefficients().len();
-                        if self.coefficients > MAX_COEFFICIENTS {
-                            return Err(VideoError::Limit {
-                                resource: "VOP texture coefficients",
-                                limit: MAX_COEFFICIENTS,
-                            });
-                        }
-                    }
-                    Ok(mb)
-                })
-                .ctx(VideoError::Macroblock, |e| {
-                    frame!("mpeg_video.macroblock", index).with_reason(e.diagnostic())
-                })?;
-            if index == packet_start && mb.kind() == super::MacroblockType::CoLocatedSkip {
-                Self::check_implicit_tail(b, texture, index + 1..ctx.layer.count())?;
+            if let Some(window) = texture.window()
+                && let Some((after, quant)) = window.block(b, ctx, self.next)?
+            {
+                *self = after;
+                running = quant;
+            } else {
+                running = self.read_block(b, ctx, texture, packet_start, running)?;
+                if let Some(window) = texture.window() {
+                    window.end_block(b, ctx, packet_start, *self, running);
+                }
             }
-            running = mb.quant();
-            texture.macroblock(coded, packet_start, index, mb)?;
-            self.next += 1;
-            self.skip_stuffing(b, ctx)?;
             if self.next == ctx.layer.count() {
                 stuffing(b)?;
                 break;
@@ -510,9 +535,20 @@ pub(super) fn read(
     let mut progress = Progress::default();
     let mut packet = 0;
     while progress.next < layer.count() {
+        if let Some(window) = texture.window()
+            && let Some((after, next)) = window.packet(b, ctx, packet)?
+        {
+            progress = after;
+            packet = next;
+            continue;
+        }
+        let start = progress.next;
         b.scope_indexed(Picture::F.video_packet, packet, |b| {
             progress.read_packet(b, ctx, texture)
         })?;
+        if let Some(window) = texture.window() {
+            window.end_packet(b, ctx, packet, start, progress);
+        }
         packet += 1;
     }
     Ok(())
