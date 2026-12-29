@@ -556,6 +556,37 @@ mod tests {
     }
 
     #[test]
+    fn unaligned_blob_records_physical_escapes_and_exact_logical_length() {
+        let ebsp = [0, 0, 3, 1, 0x7f];
+        let fields = DemoRbspSchema::F;
+        let parse = |b: &mut InspectBitReader<OwnedRbspBitReader<&[u8]>>| {
+            b.bits(fields.field_a, 3)?;
+            let value = b.bit_field(fields.field_b, |raw| raw.bits(fields.field_b, 22))?;
+            Ok::<_, WireCodecError>((value, b.logical_bits_read()))
+        };
+        let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &ebsp, parse);
+        assert_eq!(report.parsed.as_ref().unwrap(), &(2, 25));
+        assert_eq!(decode_rbsp(&ebsp, parse).unwrap(), (2, 25));
+        let span = report.tree.find_by_path("field_b").unwrap().span;
+        assert_eq!(
+            (span.start, span.end),
+            (BitPos::new(0, 3), BitPos::new(4, 1))
+        );
+        assert_eq!(span.effective_bits, 22);
+        assert_eq!(report.tree.ebsp_escapes, [2]);
+        let short = &ebsp[..4];
+        let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, short, parse);
+        assert_eq!(
+            report.parsed.unwrap_err().to_string(),
+            decode_rbsp(short, parse).unwrap_err().to_string()
+        );
+        assert_eq!(
+            report.tree.find_by_path("field_b").unwrap().status,
+            NodeStatus::Truncated
+        );
+    }
+
+    #[test]
     fn rbsp_remainder_keeps_terminal_prevention_byte_in_the_physical_range() {
         let ebsp = [0x80, 0, 0, 3];
         let fields = &DemoRbspSchema::F;

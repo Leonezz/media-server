@@ -157,6 +157,17 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         Ok(value)
     }
 
+    /// Read a single, possibly unaligned bit string. The inner reader handles
+    /// the field value, while the outer cursor records its full physical span
+    /// and logical length, including any RBSP escapes along the way.
+    pub fn bit_field<T>(
+        &mut self,
+        field: FieldSpec,
+        read: impl FnOnce(&mut BitReadCursor<'_, S>) -> WireCodecResult<T>,
+    ) -> WireCodecResult<T> {
+        self.trace_bit_range(field, |s| read(&mut BitReadCursor::new(s)))
+    }
+
     fn trace_bit_range<T>(
         &mut self,
         field: FieldSpec,
