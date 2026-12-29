@@ -95,8 +95,7 @@ fn expand(
     let selected = |component: Component| offset.is_some_and(|at| component.range().contains(&at));
     let f = Slice::F;
     if let Some(alpha) = slice.alpha.filter(|&part| selected(part)) {
-        let rows = (picture.height - slice.mb_y * 16).min(16);
-        let layout = AlphaLayout::slice(frame.header.alpha, slice.width_in_mb, rows as u8)?;
+        let layout = AlphaLayout::for_slice(frame.header.alpha, slice, picture.height.into())?;
         let detail = AlphaSamples::inspect_bytes_with(bytes.slice(alpha.range()), layout);
         return join(tree, alpha, f.alpha, detail);
     }

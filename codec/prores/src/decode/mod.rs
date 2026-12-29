@@ -14,10 +14,14 @@ use crate::{
 };
 use transform::Transform;
 
-pub use alpha::{AlphaLayout, AlphaSamples};
+pub use alpha::{
+    AlphaDifference, AlphaLayout, AlphaRun, AlphaSamples, AlphaTrace, LongRun, ModuloDifference,
+    ShortDifference, ShortRun,
+};
 pub use coefficients::{BlockLayout, Coefficients};
 pub use probe::{BlockTrace, ColorPlane, SliceAt};
 
+const MB: usize = 16;
 const MAX_PIXELS: usize = 8192 * 4320;
 
 #[derive(Debug)]
@@ -148,8 +152,8 @@ impl Plane {
     fn origin(self, slice: &Slice, i: usize) -> (usize, usize) {
         let (bx, by) = self.position(i);
         (
-            usize::from(slice.mb_x) * 16 / self.step_x() + bx * 8,
-            usize::from(slice.mb_y) * 16 + by * 8,
+            usize::from(slice.mb_x) * MB / self.step_x() + bx * 8,
+            usize::from(slice.mb_y) * MB + by * 8,
         )
     }
 
@@ -222,13 +226,12 @@ impl Region<'_> {
         width: usize,
         depth: Alpha,
     ) -> Result<(), ProResError> {
-        let left = usize::from(self.slice.mb_x) * 16;
-        let top = usize::from(self.slice.mb_y) * 16;
-        let stride = usize::from(self.slice.width_in_mb) * 16;
-        let rows = (self.height - top).min(16) as u8;
+        let left = usize::from(self.slice.mb_x) * MB;
+        let top = usize::from(self.slice.mb_y) * MB;
+        let stride = usize::from(self.slice.width_in_mb) * MB;
         let data = AlphaSamples::decode_with_exact(
             self.raw.slice(part.range()),
-            AlphaLayout::slice(depth, self.slice.width_in_mb, rows)?,
+            AlphaLayout::for_slice(depth, self.slice, self.height)?,
         )
         .map_err(|e| partition(part, e))?;
         let count = stride.min(width - left);
