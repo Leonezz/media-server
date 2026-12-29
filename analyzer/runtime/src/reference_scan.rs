@@ -709,26 +709,38 @@ mod tests {
 
     #[test]
     fn av2_a_failed_sibling_discards_the_entire_records_provisional_edges() {
-        // Collect all four AVM temporal units under one IVF timestamp. The
-        // first four pictures have maps, but the fifth is synthesized TIP.
-        let payload = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-edge.obu");
+        // All six reconstructions share one timestamp. Corrupt only the
+        // last enhancement picture's declared raw hash, after its siblings
+        // have already contributed provisional reference edges.
+        let data = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
         let mut file = include_bytes!("../../inputs/tests/svt-av2.ivf")[..32].to_vec();
         file[24..28].copy_from_slice(&1u32.to_le_bytes());
-        file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
         file.extend_from_slice(&0u64.to_le_bytes());
-        file.extend_from_slice(payload);
-        let s = analyzer_inputs::Inputs::from_bytes("one.ivf", file.into(), None).unwrap();
-        assert_eq!(s.presentation().pictures().len(), 8);
-        let scan = scan_references(analyzer_decode::playback(), &s, FrameId(0), None, || false);
-        assert_eq!(
-            scan.frame(FrameId(0)).unwrap().status,
-            ScanStatus::Unavailable
-        );
-        assert!(scan.picture_users.is_empty() && scan.users.is_empty());
+        file.extend_from_slice(data);
+        for corrupt in [false, true] {
+            if corrupt {
+                let offset = file.len() - 2;
+                file[offset] ^= 1;
+            }
+            let s =
+                analyzer_inputs::Inputs::from_bytes("one.ivf", file.clone().into(), None).unwrap();
+            assert_eq!(s.presentation().pictures().len(), 6);
+            let scan = scan_references(analyzer_decode::playback(), &s, FrameId(0), None, || false);
+            let status = scan.frame(FrameId(0)).unwrap().status;
+            if corrupt {
+                assert_eq!(status, ScanStatus::Unavailable);
+                assert!(scan.picture_users.is_empty() && scan.users.is_empty());
+            } else {
+                assert_eq!(status, ScanStatus::Verified);
+                assert!(!scan.picture_users(PictureId(0)).is_empty());
+                assert!(scan.users(FrameId(0)).is_empty());
+            }
+        }
     }
 
     #[test]
-    fn av2_tip_observation_failure_keeps_the_next_layers_reference_history() {
+    fn av2_tip_uses_both_inputs_and_keeps_the_next_layers_reference_history() {
         let s = stream(
             include_bytes!("../../../codec/av2/tests/data/avm-mlayer-edge.obu"),
             analyzer_inputs::formats::AV2_OBU,
@@ -736,20 +748,23 @@ mod tests {
         let graph = s.presentation();
         let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
         let scan = scan_references(analyzer_decode::playback(), &s, producer(0), None, || false);
-        for i in [4, 6] {
+        for i in 1..8 {
             assert_eq!(
                 scan.frame(producer(i)).unwrap().status,
-                ScanStatus::Unavailable
-            );
-            assert_eq!(
-                scan.frame(producer(i + 1)).unwrap().status,
                 ScanStatus::Verified
             );
-            // A verified user can refer to a decoded picture whose own
-            // prediction sources were unavailable.
+        }
+        // Full-picture interpolation consumes two earlier reconstructions
+        // even though it doesn't carry its own coding-block traversal.
+        for (picture, users) in [
+            (0, &[1, 2, 4][..]),
+            (2, &[3, 4, 6]),
+            (4, &[5, 6]),
+            (6, &[7]),
+        ] {
             assert_eq!(
-                scan.picture_users(PictureId(i as u32)),
-                [PictureId(i as u32 + 1)]
+                scan.picture_users(PictureId(picture)),
+                users.iter().copied().map(PictureId).collect::<Vec<_>>()
             );
         }
     }

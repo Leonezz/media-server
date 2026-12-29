@@ -1678,18 +1678,32 @@ fn used_references_keep_picture_identity_and_never_imply_sample_coverage() {
     assert_eq!(used("--picture", "0", "inputs")["data"]["rows"], json!([]));
 }
 
+fn assert_used_inputs(file: &str, picture: &str, expected: &[u64]) {
+    let scan = report(&[
+        "video",
+        "refs",
+        file,
+        "--mode",
+        "used",
+        "--picture",
+        picture,
+        "--require-complete",
+    ]);
+    assert_eq!(scan["status"], "ok");
+    assert_eq!(scan["coverage"]["scan"]["selected"], "Verified");
+    let references: Vec<_> = scan["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["reference_picture"].as_u64().unwrap())
+        .collect();
+    assert_eq!(references, expected);
+}
+
 #[test]
-fn synthesized_av2_prediction_is_unverified_and_does_not_hide_later_users() {
+fn synthesized_av2_prediction_resolves_both_inputs_and_later_users() {
     let file = "../../codec/av2/tests/data/avm-mlayer-edge.obu";
-    let args = ["video", "refs", file, "--mode", "used", "--picture", "4"];
-    let scan = report(&args);
-    assert_eq!(scan["status"], "partial");
-    assert_eq!(scan["coverage"]["scan"]["selected"], "Unavailable");
-    assert_eq!(scan["diagnostics"][0]["code"], "unverified_reference_usage");
-    assert_eq!(scan["data"]["rows"], json!([]));
-    let mut strict = args.to_vec();
-    strict.push("--require-complete");
-    probe(&strict, 5);
+    assert_used_inputs(file, "4", &[0, 2]);
     let users = report(&[
         "video",
         "refs",
@@ -1700,10 +1714,16 @@ fn synthesized_av2_prediction_is_unverified_and_does_not_hide_later_users() {
         "4",
         "--direction",
         "users",
+        "--require-complete",
     ]);
-    assert_eq!(users["status"], "partial");
-    assert_eq!(users["data"]["rows"][0]["picture"], 5);
-    assert_eq!(users["data"]["rows"][0]["reference_picture"], 4);
+    assert_eq!(users["status"], "ok");
+    assert_eq!(users["coverage"]["scan"]["selected"], "Verified");
+    let rows = users["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, id) in rows.iter().zip([5, 6]) {
+        assert_eq!(row["picture"], id);
+        assert_eq!(row["reference_picture"], 4);
+    }
 }
 
 #[test]
@@ -2132,28 +2152,27 @@ fn no_local_vector_is_distinct_from_no_block_map() {
     );
     assert_eq!(tip["data"]["rows"][0]["prediction"], "TIP");
     assert_eq!(tip["data"]["rows"][0]["references"], json!([null, null]));
-    let unresolved = json_status(
-        &[
-            "video",
-            "refs",
-            file,
-            "--mode",
-            "used",
-            "--picture",
-            "2",
-            "--require-complete",
-        ],
-        5,
-    );
-    assert_eq!(unresolved["coverage"]["scan"]["selected"], "Unavailable");
-    assert_eq!(unresolved["data"]["rows"], json!([]));
+    // The leaf has no ordinary motion vectors. Its synthesized reference
+    // still consumes both source pictures selected by the TIP process.
+    assert_used_inputs(file, "2", &[0, 1]);
 
     // A full TIP output or an entirely inactive update can have usable
     // samples without a coding-block traversal of its own.
-    for (file, id, y) in [
-        ("../../codec/av2/tests/data/avm-mlayer-tip.obu", "4", 40),
-        ("../../codec/av2/tests/data/avm-bru-inactive.obu", "3", 73),
+    for (file, id, y, inputs) in [
+        (
+            "../../codec/av2/tests/data/avm-mlayer-tip.obu",
+            "4",
+            40,
+            &[0, 2][..],
+        ),
+        (
+            "../../codec/av2/tests/data/avm-bru-inactive.obu",
+            "3",
+            73,
+            &[1][..],
+        ),
     ] {
+        assert_used_inputs(file, id, inputs);
         let pixel = report(&[
             "video",
             "pixel",

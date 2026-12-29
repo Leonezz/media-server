@@ -1110,10 +1110,12 @@ and preserves a missing or unverifiable dependency at the requested depth.
   [Block inspection](decode/src/elementary/av2_blocks.rs) binds each luma
   leaf to its coded tile group, including continuations, and resolves ranked
   references through the pre-refresh map to the originating unit. Translations
-  use eighths of a luma sample before scaling. A TIP output contributes its
-  selected pair of source pictures. For a TIP reference, only actual use
-  by a leaf contributes the pair. A model without a uniform
+  use eighths of a luma sample before scaling. A model without a uniform
   translation retains its known references. Redisplays inspect the producer.
+  [Reference scans](decode/src/elementary/av2_references.rs) for
+  `video refs --mode used` include both sources of a synthesized TIP
+  picture and the copied source of an inactive update even without a block
+  map. When TIP is a reference, a leaf must select it for the pair to count.
   Map capture has a separate byte budget and can fail without losing pixels.
   Multi-frame
   headers can change the coded dimensions, segmentation table or tile grid.
