@@ -154,6 +154,74 @@ mod tests {
     }
 
     #[test]
+    fn gre_vsf_packet_class_requires_both_header_words() {
+        use wire_codec::{BitHit, BitPos};
+
+        // TR-06-2:2023 §5.2. RV=010, no optional GRE words. The same
+        // payload follows every header so it cannot select the format.
+        for (ty, sub, keepalive, reduced) in [
+            (0u16, 0x8001u16, false, false),
+            (0, 0x8002, false, false),
+            (0, 0xffff, false, false),
+            (1, 0x8000, false, false),
+            (1, 0, false, false),
+            (0, 1, false, false),
+            (0, 0x7fff, false, false),
+            (0, 0x8000, true, false),
+            (0, 0, false, true),
+        ] {
+            let mut raw = [
+                0, 0x10, 0xcc, 0xe0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20,
+            ];
+            raw[4..6].copy_from_slice(&ty.to_be_bytes());
+            raw[6..8].copy_from_slice(&sub.to_be_bytes());
+            let packet = GrePacket::decode_exact(&raw[..]).unwrap();
+            let report = GrePacket::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), packet);
+            assert_contiguous(&report.tree, raw.len());
+            assert_eq!((packet.vsf_type, packet.vsf_subtype), (Some(ty), Some(sub)));
+            assert_eq!(packet.is_keepalive(), keepalive, "{ty:#06x}/{sub:#06x}");
+            assert_eq!(packet.split_reduced_overhead().is_some(), reduced);
+            let offset = if reduced { 12 } else { 8 };
+            assert_eq!(packet.payload.as_ref(), &raw[offset..]);
+            for (path, range) in [
+                ("vsf_header.vsf_type", 4..6),
+                ("vsf_header.vsf_subtype", 6..8),
+                ("payload", offset..raw.len()),
+            ] {
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.span.byte_range(), range);
+                assert_eq!(
+                    report.tree.node_at_bit(BitPos::from_byte(range.start)),
+                    BitHit::Node(node.id)
+                );
+            }
+            let encoded = packet.encode_to_bytes().unwrap();
+            assert_eq!(GrePacket::decode_exact(encoded).unwrap(), packet);
+        }
+    }
+
+    #[test]
+    fn gre_ports_require_a_reduced_overhead_header() {
+        let mut packet = GrePacket::reduced_overhead(5000, 1968, b"inner");
+        packet.protocol_type = GRE_PROTO_VSF;
+        packet.vsf_type = Some(0);
+        packet.vsf_subtype = Some(0x8001);
+        assert!(packet.split_reduced_overhead().is_none());
+        let mut buf = BytesMut::from(&b"prefix"[..]);
+        assert!(packet.encode(&mut ByteWriter::new(&mut buf)).is_err());
+        assert_eq!(buf.as_ref(), b"prefix");
+
+        let header = [0, 0x10, 0xcc, 0xe0, 0, 0, 0, 0, 0x13, 0x88, 7, 0xb0];
+        for cut in 0..header.len() {
+            let prefix = &header[..cut];
+            let err = GrePacket::decode_exact(prefix).unwrap_err();
+            let traced = GrePacket::inspect_slice(prefix).parsed.unwrap_err();
+            assert_eq!(err.to_string(), traced.to_string());
+        }
+    }
+
+    #[test]
     fn rist_range_nack_standard_single_range_vector() {
         // VSF TR-06-1:2020 §5.3.2.2, including footnote 1. The APP SSRC
         // belongs to the media source. There is no second SSRC after RIST.

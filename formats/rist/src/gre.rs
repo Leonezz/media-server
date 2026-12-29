@@ -12,7 +12,42 @@ pub const GRE_PROTO_KEEPALIVE: u16 = 0x88B5;
 pub const GRE_PROTO_REDUCED_OVERHEAD: u16 = 0x88B6;
 pub const GRE_PROTO_VSF: u16 = 0xCCE0;
 pub const GRE_PROTO_IPV4: u16 = 0x0800;
+pub const VSF_TYPE_RIST: u16 = 0x0000;
+pub const VSF_RIST_SUBTYPE_REDUCED_OVERHEAD: u16 = 0x0000;
+pub const VSF_RIST_SUBTYPE_KEEPALIVE: u16 = 0x8000;
+pub const VSF_RIST_SUBTYPE_FUTURE_NONCE_ANNOUNCEMENT: u16 = 0x8001;
 pub const DEFAULT_KEEPALIVE_BODY: &[u8; 8] = &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x25, 0x20];
+
+/// TR-06-2:2023 §5.2 assigns the high bit to the control range. Only
+/// the complete VSF type/subtype pair identifies the packet format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PayloadKind {
+    ReducedOverhead,
+    KeepAlive,
+    FutureNonceAnnouncement,
+    Other,
+}
+
+impl PayloadKind {
+    fn classify(protocol: u16, vsf_type: Option<u16>, vsf_subtype: Option<u16>) -> Self {
+        match (protocol, vsf_type, vsf_subtype) {
+            (GRE_PROTO_REDUCED_OVERHEAD, None, None)
+            | (GRE_PROTO_VSF, Some(VSF_TYPE_RIST), Some(VSF_RIST_SUBTYPE_REDUCED_OVERHEAD)) => {
+                Self::ReducedOverhead
+            }
+            (GRE_PROTO_KEEPALIVE, None, None)
+            | (GRE_PROTO_VSF, Some(VSF_TYPE_RIST), Some(VSF_RIST_SUBTYPE_KEEPALIVE)) => {
+                Self::KeepAlive
+            }
+            (
+                GRE_PROTO_VSF,
+                Some(VSF_TYPE_RIST),
+                Some(VSF_RIST_SUBTYPE_FUTURE_NONCE_ANNOUNCEMENT),
+            ) => Self::FutureNonceAnnouncement,
+            _ => Self::Other,
+        }
+    }
+}
 
 /// GRE-over-UDP encapsulation packet for RIST Main Profile.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -108,21 +143,21 @@ impl GrePacket {
         }
     }
 
-    /// Return `true` for legacy `0x88B5` keepalives and VSF `0xCCE0` subtype `0x8000` keepalives.
-    pub fn is_keepalive(&self) -> bool {
-        if self.protocol_type == GRE_PROTO_KEEPALIVE {
-            return true;
-        }
-        self.protocol_type == GRE_PROTO_VSF && self.vsf_subtype.is_some_and(|st| (st & 0x8000) != 0)
+    fn payload_kind(&self) -> PayloadKind {
+        PayloadKind::classify(self.protocol_type, self.vsf_type, self.vsf_subtype)
     }
 
-    /// For `0x88B6` reduced-overhead and `0xCCE0` VSF subtype `0x0000` frames,
-    /// return `(src_port, dst_port, inner_rtp_or_rtcp)`.
+    /// Recognize the two Keep-Alive encapsulations in TR-06-2:2023 §5.6.3.
+    pub fn is_keepalive(&self) -> bool {
+        self.payload_kind() == PayloadKind::KeepAlive
+    }
+
+    /// Extract the inner UDP payload only for the two §5.3.2 encapsulations.
     pub fn split_reduced_overhead(&self) -> Option<(u16, u16, Bytes)> {
-        if let (Some(src_port), Some(dst_port)) = (self.src_port, self.dst_port) {
-            return Some((src_port, dst_port, self.payload.clone()));
+        if self.payload_kind() != PayloadKind::ReducedOverhead {
+            return None;
         }
-        None
+        Some((self.src_port?, self.dst_port?, self.payload.clone()))
     }
 
     pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> RistFormatResult<Self> {
@@ -160,51 +195,36 @@ impl GrePacket {
         } else {
             None
         };
-        let (vsf_type, vsf_subtype, src_port, dst_port) = match protocol_type {
-            GRE_PROTO_REDUCED_OVERHEAD => {
-                if cursor.remaining() < 4 {
-                    return Err(RistFormatError::InvalidGre(
-                        "reduced-overhead GRE packet missing port header",
-                    ));
-                }
-                let (s, d) = cursor.scope(Self::F.reduced_overhead, |c| {
-                    Ok::<_, RistFormatError>((
-                        c.u16_be(Self::F.src_port)?,
-                        c.u16_be(Self::F.dst_port)?,
-                    ))
-                })?;
-                (None, None, Some(s), Some(d))
+        let (vsf_type, vsf_subtype) = if protocol_type == GRE_PROTO_VSF {
+            if cursor.remaining() < 4 {
+                return Err(RistFormatError::InvalidGre(
+                    "VSF GRE packet missing subheader",
+                ));
             }
-            GRE_PROTO_VSF => {
-                if cursor.remaining() < 4 {
-                    return Err(RistFormatError::InvalidGre(
-                        "VSF GRE packet missing subheader",
-                    ));
-                }
-                let (vt, vs) = cursor.scope(Self::F.vsf_header, |c| {
-                    Ok::<_, RistFormatError>((
-                        c.u16_be(Self::F.vsf_type)?,
-                        c.u16_be(Self::F.vsf_subtype)?,
-                    ))
-                })?;
-                if vt == 0 && vs == 0 {
-                    if cursor.remaining() < 4 {
-                        return Err(RistFormatError::InvalidGre(
-                            "VSF reduced-overhead GRE packet missing port header",
-                        ));
-                    }
-                    let (s, d) = cursor.scope(Self::F.reduced_overhead, |c| {
-                        Ok::<_, RistFormatError>((
-                            c.u16_be(Self::F.src_port)?,
-                            c.u16_be(Self::F.dst_port)?,
-                        ))
-                    })?;
-                    (Some(vt), Some(vs), Some(s), Some(d))
-                } else {
-                    (Some(vt), Some(vs), None, None)
-                }
+            cursor.scope(Self::F.vsf_header, |c| {
+                Ok::<_, RistFormatError>((
+                    Some(c.u16_be(Self::F.vsf_type)?),
+                    Some(c.u16_be(Self::F.vsf_subtype)?),
+                ))
+            })?
+        } else {
+            (None, None)
+        };
+        let kind = PayloadKind::classify(protocol_type, vsf_type, vsf_subtype);
+        let (src_port, dst_port) = if kind == PayloadKind::ReducedOverhead {
+            if cursor.remaining() < 4 {
+                return Err(RistFormatError::InvalidGre(
+                    "reduced-overhead GRE packet missing port header",
+                ));
             }
-            _ => (None, None, None, None),
+            cursor.scope(Self::F.reduced_overhead, |c| {
+                Ok::<_, RistFormatError>((
+                    Some(c.u16_be(Self::F.src_port)?),
+                    Some(c.u16_be(Self::F.dst_port)?),
+                ))
+            })?
+        } else {
+            (None, None)
         };
         let len = cursor.remaining();
         let payload = cursor.bytes(Self::F.payload, len)?;
@@ -260,35 +280,29 @@ impl WireEncode for GrePacket {
             if let Some(value) = self.sequence_number {
                 w.write_u32_be(value);
             }
-            match self.protocol_type {
-                GRE_PROTO_REDUCED_OVERHEAD => {
-                    let (Some(src), Some(dst)) = (self.src_port, self.dst_port) else {
-                        return Err(RistFormatError::InvalidGre(
-                            "reduced-overhead GRE packet requires src_port and dst_port",
-                        ));
-                    };
-                    w.write_u16_be(src);
-                    w.write_u16_be(dst);
-                }
-                GRE_PROTO_VSF => {
-                    let (Some(vt), Some(vs)) = (self.vsf_type, self.vsf_subtype) else {
-                        return Err(RistFormatError::InvalidGre(
-                            "VSF GRE packet requires vsf_type and vsf_subtype",
-                        ));
-                    };
-                    w.write_u16_be(vt);
-                    w.write_u16_be(vs);
-                    if vt == 0 && vs == 0 {
-                        let (Some(src), Some(dst)) = (self.src_port, self.dst_port) else {
-                            return Err(RistFormatError::InvalidGre(
-                                "VSF reduced-overhead GRE packet requires src_port and dst_port",
-                            ));
-                        };
-                        w.write_u16_be(src);
-                        w.write_u16_be(dst);
-                    }
-                }
-                _ => {}
+            if self.protocol_type == GRE_PROTO_VSF {
+                let (Some(vt), Some(vs)) = (self.vsf_type, self.vsf_subtype) else {
+                    return Err(RistFormatError::InvalidGre(
+                        "VSF GRE packet requires vsf_type and vsf_subtype",
+                    ));
+                };
+                w.write_u16_be(vt);
+                w.write_u16_be(vs);
+            } else if self.vsf_type.is_some() || self.vsf_subtype.is_some() {
+                return Err(RistFormatError::InvalidGre("unexpected VSF subheader"));
+            }
+            if self.payload_kind() == PayloadKind::ReducedOverhead {
+                let (Some(src), Some(dst)) = (self.src_port, self.dst_port) else {
+                    return Err(RistFormatError::InvalidGre(
+                        "reduced-overhead GRE packet requires src_port and dst_port",
+                    ));
+                };
+                w.write_u16_be(src);
+                w.write_u16_be(dst);
+            } else if self.src_port.is_some() || self.dst_port.is_some() {
+                return Err(RistFormatError::InvalidGre(
+                    "unexpected reduced-overhead ports",
+                ));
             }
             w.write_slice(&self.payload);
             Ok(())

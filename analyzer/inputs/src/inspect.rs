@@ -462,7 +462,11 @@ fn inspect_rist_gre(slice: &Bytes) -> (Bytes, SyntaxTree, Option<String>) {
     {
         let parent = node.id;
         let shift = node.span.start.byte;
-        let (child, err) = if inner.len() >= 2 && matches!(inner[1], 200..=207) {
+        let (child, err) = if inner
+            .get(1)
+            .copied()
+            .is_some_and(iana_formats::rtp_parameters::is_rfc5761_rtcp_packet_type)
+        {
             trace(RtcpCompoundPacket::inspect_bytes_with(
                 inner,
                 RtcpValidationMode::ReducedSize,
@@ -1091,6 +1095,50 @@ mod tests {
         assert_eq!(mpd_view.error_message, None);
         assert_eq!(mpd_view.payload_kind, PayloadKind::TextUtf8);
         assert!(mpd_view.tree.nodes.len() > 3);
+    }
+
+    #[test]
+    fn rist_inspection_only_demultiplexes_reduced_overhead_payloads() {
+        // RV=010 and RIST reduced-overhead encapsulation. The first
+        // two and last two second-octet values straddle the mux boundaries.
+        for (octet, root, malformed) in [
+            (191, "rtp_trivial_packet", false),
+            (192, "rtcp_compound_packet", true),
+            (223, "rtcp_compound_packet", true),
+            (224, "rtp_trivial_packet", false),
+        ] {
+            let raw = Bytes::from(vec![
+                0, 0x10, 0xcc, 0xe0, 0, 0, 0, 0, 0x13, 0x88, 7, 0xb0, 0x80, octet, 0, 1, 0, 0, 0,
+                1, 0, 0, 0, 2, 0x47,
+            ]);
+            let (_, tree, error) = inspect_rist_gre(&raw);
+            let payload = tree.find_by_path("payload").unwrap();
+            let inner = tree
+                .nodes
+                .iter()
+                .find(|n| n.parent == Some(payload.id))
+                .unwrap();
+            assert_eq!(inner.name(), root, "second octet {octet}");
+            assert_eq!(inner.span.start.byte, 12);
+            assert_eq!(error.is_some(), malformed, "second octet {octet}");
+        }
+
+        // The same valid RR is opaque behind a Future Nonce Announcement
+        // or a reserved VSF protocol, even with plausible UDP ports.
+        for (ty, subtype, reduced) in [(0, 0u16, true), (0, 0x8001, false), (1, 0, false)] {
+            let mut raw = vec![
+                0, 0x10, 0xcc, 0xe0, 0, ty, 0, 0, 0x13, 0x89, 7, 0xb1, 0x80, 201, 0, 1, 0, 0, 0, 2,
+            ];
+            raw[6..8].copy_from_slice(&subtype.to_be_bytes());
+            let (_, tree, error) = inspect_rist_gre(&Bytes::from(raw));
+            assert_eq!(error, None);
+            let payload = tree.find_by_path("payload").unwrap();
+            let inner = tree.nodes.iter().find(|n| n.parent == Some(payload.id));
+            assert_eq!(
+                inner.map(|n| n.name()),
+                reduced.then_some("rtcp_compound_packet")
+            );
+        }
     }
 
     #[test]
