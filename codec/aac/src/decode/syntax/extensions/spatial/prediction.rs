@@ -4,8 +4,8 @@
 use super::{
     DecodeError, Direction, Encoding, ExtensionPayload, Group, ParameterData, Single, Stride,
     Vector,
-    parameters::{Kind, Quantizer},
 };
+use crate::spatial::{Kind, Quantizer};
 use wire_codec::{BitCursor, SyntaxValue};
 
 /// Fine-scale indices in increasing parameter-band order. CLD and downmix

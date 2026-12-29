@@ -7,6 +7,7 @@ mod extension;
 mod fd;
 mod history;
 mod lpd;
+mod mps;
 mod pre_roll;
 mod sbr;
 mod spectral;
@@ -24,6 +25,10 @@ pub use crate::mpeg4_configuration::sbr_header::SbrFrequencies;
 pub use crate::sbr::{
     DifferentialCoding, EnvelopeBalance, EnvelopeGrid, EnvelopeLevel, FrameClass, Harmonics,
     InverseFilterMode, InverseFiltering, NoiseBalance, NoiseLevel, SbrScaleFactors, SbrStart,
+};
+pub use crate::spatial::{
+    DataMode, Direction, Pair as MpsPair, PairSymbol, Pcm as MpsPcm, Scheme, ShapeRun,
+    Single as MpsSingle, Stride, TemporalData, Vector as MpsVector,
 };
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
@@ -44,6 +49,7 @@ pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, FdTransition, LpcFilter, LpcMode, LpcSet,
     LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,
 };
+pub use mps::{Mps212Data, MpsCoding, MpsGroup, MpsHuffman, MpsParameterData};
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use sbr::{
     EnvelopeData, HarmonicPatching, HeaderSource, InterTesMode, Patching, PvcDivision, PvcEnvelope,
@@ -74,6 +80,7 @@ pub enum FrameElement {
     Channel {
         core: CorePrefix,
         sbr: Option<Box<SbrPrefix>>,
+        mps: Option<Box<Mps212Data>>,
     },
     Extension(Extension),
 }
@@ -81,8 +88,13 @@ pub enum FrameElement {
 impl FrameElement {
     pub fn bits(&self) -> Range<usize> {
         match self {
-            Self::Channel { core, sbr } => {
-                core.bits.start..sbr.as_ref().map_or(core.bits.end, |p| p.bits.end)
+            Self::Channel { core, sbr, mps } => {
+                let end = mps
+                    .as_ref()
+                    .map(|p| p.bits.end)
+                    .or_else(|| sbr.as_ref().map(|p| p.bits.end))
+                    .unwrap_or(core.bits.end);
+                core.bits.start..end
             }
             Self::Extension(ext) => ext.bits.clone(),
         }
@@ -106,6 +118,7 @@ pub enum FrameEnd {
 #[wire_scope(bits, local, doc = "One bounded USAC access unit.")]
 #[wire_scope(core, doc = "Core channel data in this element.")]
 #[wire_scope(usac_sbr_data, doc = "SBR channel data after this core.")]
+#[wire_scope(mps212_data, doc = "MPEG Surround parameters after SBR.")]
 #[wire_scope(extension, doc = "Configured extension, including its presence flag.")]
 #[wire_transient(
     byte_alignment,
@@ -205,20 +218,38 @@ impl UsacFrame {
                 } else {
                     None
                 };
-                Ok(FrameElement::Channel { core, sbr })
+                let mps = if sbr.as_ref().and_then(|p| p.spectrum()).is_some()
+                    && let ChannelSlot::Pair(pair) = slot
+                    && let Some(config) = &pair.mps212_config
+                    && let Some(layout) =
+                        mps::Layout::for_frame(config, active.config.frame_length())
+                {
+                    Some(b.scope(f.mps212_data, |b| {
+                        layout
+                            .read(b, usac_independency_flag, bits.end)
+                            .map(Box::new)
+                    })?)
+                } else {
+                    None
+                };
+                Ok(FrameElement::Channel { core, sbr, mps })
             })?;
             let stop = match &entry {
                 FrameElement::Channel { core, .. } if !core.element.is_complete() => {
                     Some((FrameEnd::NeedsPreviousWindow, f.coded_data))
                 }
-                FrameElement::Channel { sbr: Some(sbr), .. } => match &sbr.progress {
+                FrameElement::Channel {
+                    sbr: Some(sbr),
+                    mps,
+                    ..
+                } => match &sbr.progress {
                     SbrProgress::NeedsPreviousInfo => {
                         Some((FrameEnd::NeedsPreviousSbrInfo, f.sbr_data))
                     }
                     SbrProgress::NeedsPreviousHeader(_) => {
                         Some((FrameEnd::NeedsPreviousSbrHeader, f.sbr_data))
                     }
-                    SbrProgress::Spectral(_) if sbr.slot.has_mps() => {
+                    SbrProgress::Spectral(_) if mps.is_none() && sbr.slot.has_mps() => {
                         Some((FrameEnd::Mps, f.mps_data))
                     }
                     SbrProgress::Spectral(_) => None,

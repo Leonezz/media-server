@@ -314,14 +314,11 @@ fn residual_pairs_use_their_sbr_layout_even_with_two_core_channels() {
     // stereo config 3 carries two. Bit 48 changes meaning with the layout.
     let mono = &[0x1b, 0x10, 0x24, 0x59, 0x22, 0x00, 0x04];
     let stereo = &[0x1b, 0x10, 0x24, 0x59, 0x32, 0x00, 0x04];
-    let (one, t) = checked(
-        mono,
-        &[
-            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40,
-        ],
-    );
-    assert_eq!(one.end, FrameEnd::Mps);
-    span(&t, "mps_data", 95, 104);
+    let (one, t) = checked(mono, &zero_levels::<13>(&[0x80, 0, 0, 0, 0, 0x01, 0xa0]));
+    assert_eq!(one.end, FrameEnd::Aligned);
+    span(&t, "cld.set_mode[0].bs_data_mode", 95, 97);
+    span(&t, "icc.set_mode[0].bs_data_mode", 97, 99);
+    assert_eq!(one.elements[0].bits(), 1..99);
 
     assert_eq!(
         controls(&one).channels,
@@ -329,15 +326,11 @@ fn residual_pairs_use_their_sbr_layout_even_with_two_core_channels() {
     );
     span(&t, "patching[0].sbr_patching_mode", 48, 49);
     assert!(t.find_by_path("bs_coupling").is_none());
-    let (two, t) = checked(
-        stereo,
-        &[
-            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x05,
-        ],
-    );
-    assert_eq!(two.end, FrameEnd::Mps);
-    span(&t, "mps_data", 117, 120);
+    let (two, t) = checked(stereo, &zero_levels::<16>(&[0x80, 0, 0, 0, 0, 0x01, 0xa0]));
+    assert_eq!(two.end, FrameEnd::Aligned);
+    span(&t, "cld.set_mode[0].bs_data_mode", 117, 119);
+    span(&t, "icc.set_mode[0].bs_data_mode", 119, 121);
+    assert_eq!(two.elements[0].bits(), 1..121);
     assert!(matches!(controls(&two).channels, SbrChannels::Coupled(_)));
     span(&t, "bs_coupling", 48, 49);
     span(&t, "patching[0].sbr_patching_mode", 49, 50);

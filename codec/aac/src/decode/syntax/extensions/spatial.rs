@@ -1,23 +1,60 @@
 //! EXT_LDSAC_DATA in an ER raw_data_block(). Offsets stay relative to the
 //! original AAC sample even when the data starts in the middle of an octet.
-mod books;
 mod entropy;
 mod parameters;
 mod prediction;
 mod shaping;
 
-pub use shaping::{FrameTail, ShapeRun, SmoothMode, Smoothing, TemporalData};
-
-pub use entropy::{Differential, Direction, Pair, PairSymbol, Scheme, Single, Vector};
-pub use parameters::{DataMode, Encoding, Group, ParameterData, Pcm, Stride};
-
 use super::{DecodeError, ExtensionPayload, Input};
 use crate::raw_data_block::low_delay::Spatial;
-use parameters::Kind;
+pub use crate::spatial::{
+    DataMode, Direction, Pair, PairSymbol, Pcm, Scheme, ShapeRun, Single, Stride, TemporalData,
+    Vector,
+};
+use crate::spatial::{Kind, SpatialInput};
+pub use entropy::Differential;
+pub use parameters::{Encoding, Group, ParameterData};
 pub use prediction::BandIndices;
 pub(in crate::decode) use prediction::History;
+pub use shaping::{FrameTail, SmoothMode, Smoothing};
 use std::ops::Range;
-use wire_codec::{BitCursor, InspectLabel, WireSchema};
+use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireSchema};
+
+impl<B: BitCursor> SpatialInput<B> for Input<'_> {
+    type Error = DecodeError;
+    type Mark = usize;
+    fn mark(&self) -> usize {
+        self.pos
+    }
+    fn lookahead(&self, _: &B) -> Result<u32, DecodeError> {
+        Ok(self.lookahead())
+    }
+    fn bits(&mut self, b: &mut B, field: FieldSpec, width: u32) -> Result<u64, DecodeError> {
+        self.bits(b, field, width)
+    }
+    fn flag(&mut self, b: &mut B, field: FieldSpec) -> Result<bool, DecodeError> {
+        self.flag(b, field)
+    }
+    fn labeled<T: InspectLabel + Copy>(
+        &mut self,
+        b: &mut B,
+        field: FieldSpec,
+        width: u32,
+        labels: &[T],
+    ) -> Result<T, DecodeError> {
+        self.labeled(b, field, width, labels)
+    }
+    fn invalid(
+        &self,
+        b: &mut B,
+        field: FieldSpec,
+        at: usize,
+        value: impl Into<i64>,
+        _: &'static str,
+    ) -> DecodeError {
+        self.invalid(b, field, at, value)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, InspectLabel)]
 #[inspect(table = "aac.ld_mps.anc_type", spec = media_standards::ISO_23003_2_2018, clause = "Annex B")]

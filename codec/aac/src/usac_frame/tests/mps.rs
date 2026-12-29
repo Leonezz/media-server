@@ -1,0 +1,174 @@
+//! Independent two-channel FD core, residual mono eSBR and 28 spatial bands.
+//! The first MPS bit is bit 95, with no intervening byte alignment.
+use super::*;
+
+const MPS: &[u8] = &[0x1b, 0x10, 0x24, 0x59, 0x22, 0, 4];
+
+fn spatial(frame: &UsacFrame) -> &Mps212Data {
+    assert_eq!(frame.end, FrameEnd::Aligned);
+    let FrameElement::Channel {
+        mps: Some(data), ..
+    } = &frame.elements[0]
+    else {
+        panic!("missing MPS data")
+    };
+    assert_eq!(frame.elements[0].bits().end, data.bits.end);
+    data
+}
+
+#[test]
+fn huffman_data_uses_the_cld_and_icc_alphabets_at_the_exact_sbr_boundary() {
+    // Two independently delimited libxaac parameter vectors following the
+    // minimal core and SBR. CLD uses single differences, ICC uses pairs.
+    let bytes = &[
+        0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x81, 0xaf, 0xde,
+        0x90, 0x84, 0x00, 0x00, 0xc1, 0xd6, 0x98, 0xe7, 0xba, 0x2a, 0x09, 0x58, 0x90,
+    ];
+    let (frame, tree) = checked(MPS, bytes);
+    let m = spatial(&frame);
+    assert_eq!(m.bits, 95..221);
+    assert!(m.bs_independency_flag);
+    assert!(tree.find_by_path("bs_independency_flag").is_none());
+    assert_eq!(m.cld.bs_data_mode, [DataMode::New]);
+    let MpsCoding::Huffman(cld) = &m.cld.groups[0].coding else {
+        panic!()
+    };
+    assert_eq!(cld.bs_coding_scheme, Scheme::OneDimensional);
+    assert_eq!(cld.vectors[0].diff_type, Direction::Frequency);
+    assert_eq!(cld.vectors[0].huff_part0, Some(21));
+    assert_eq!(cld.vectors[0].singles.len(), 27);
+    assert_eq!(cld.vectors[0].singles[0].delta(), -6);
+    let MpsCoding::Huffman(icc) = &m.icc.groups[0].coding else {
+        panic!()
+    };
+    let v = &icc.vectors[0];
+    assert_eq!(icc.bs_coding_scheme, Scheme::TwoDimensional);
+    assert_eq!(v.huff_part0, Some(4));
+    assert_eq!(v.pairs.len(), 13);
+    assert_eq!(v.pairs[0].deltas(), Some([1, -4]));
+    assert_eq!(v.singles[0].delta(), 0);
+    span(&tree, "cld.set_mode[0].bs_data_mode", 95, 97);
+    span(&tree, "cld.groups[0].bs_coding_scheme", 102, 103);
+    span(&tree, "icc.set_mode[0].bs_data_mode", 152, 154);
+    span(&tree, "icc.groups[0].bs_coding_scheme", 159, 160);
+    for n in 12..bytes.len() {
+        let (_, tree) = rejected(MPS, &bytes[..n]);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|node| node.status == NodeStatus::Truncated)
+        );
+    }
+}
+
+#[test]
+fn direct_indices_use_the_signalled_quantizer_and_stride() {
+    let (frame, t) = checked(
+        MPS,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x9f, 0xdb,
+            0xf0,
+        ],
+    );
+    let m = spatial(&frame);
+    assert_eq!(m.bits, 95..116);
+    for (p, coarse, value) in [(&m.cld, false, 30), (&m.icc, true, 3)] {
+        let g = &p.groups[0];
+        assert_eq!(g.bs_quant_coarse, coarse);
+        assert_eq!(g.bs_freq_res_stride, Stride::All);
+        let MpsCoding::Pcm(pcm) = &g.coding else {
+            panic!()
+        };
+        assert_eq!(pcm.pcm_value, [vec![value]]);
+    }
+    span(&t, "cld.groups[0].band[0].set[0].pcm_value", 102, 107);
+    span(&t, "icc.groups[0].band[0].set[0].pcm_value", 114, 116);
+}
+
+#[test]
+fn temporal_enables_precede_the_guided_runs() {
+    let (frame, t) = checked(
+        &[0x1b, 0x10, 0x24, 0x59, 0x22, 0x10, 4],
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
+        ],
+    );
+    let stp = spatial(&frame).temporal.as_ref().unwrap();
+    assert_eq!(stp.bs_temp_shape_enable_channel, [true, false]);
+    assert!(stp.runs.iter().all(Vec::is_empty));
+    span(&t, "channel_flag[1].bs_temp_shape_enable_channel", 101, 102);
+    let (frame, t) = checked(
+        &[0x1b, 0x10, 0x24, 0x59, 0x22, 0x20, 4, 0],
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0xde,
+            0xf7, 0x80,
+        ],
+    );
+    let ges = spatial(&frame).temporal.as_ref().unwrap();
+    assert_eq!(ges.bs_temp_shape_enable_channel, [false, true]);
+    assert!(ges.runs[0].is_empty());
+    assert_eq!(ges.runs[1].len(), 4);
+    assert!(ges.runs[1].iter().all(|v| v.bs_env_shape_data == (2, 8)));
+    span(&t, "runs[3].bs_env_shape_data", 117, 122);
+}
+
+#[test]
+fn only_the_offending_spatial_field_is_invalid() {
+    for (bytes, path) in [
+        (
+            [
+                0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            ]
+            .as_slice(),
+            "cld.set_mode[0].bs_data_mode",
+        ),
+        (
+            &[
+                0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+            ],
+            "icc.set_mode[0].bs_data_mode",
+        ),
+        (
+            &[
+                0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x01, 0xc0,
+            ],
+            "cld.groups[0].bs_data_pair",
+        ),
+        (
+            &[
+                0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x9f, 0xe0,
+            ],
+            "cld.groups[0].band[0].set[0].pcm_value",
+        ),
+    ] {
+        let (_, t) = rejected(MPS, bytes);
+        let n = t.find_by_path(path).unwrap();
+        assert_eq!(n.status, NodeStatus::Invalid);
+        assert_eq!(t.diagnostics[0].node_id, n.id);
+    }
+}
+
+#[test]
+fn a_following_fill_starts_at_the_next_bit_and_unknown_modes_leave_it_in_the_tail() {
+    // Residual mono SBR and a Fill extension, without padding between elements.
+    let mut config = [0x1b, 0x10, 0xa4, 0x59, 0x22, 0, 5, 0x80, 0];
+    let bytes = &[0x80, 0, 0, 0, 0, 1, 0xa0, 0, 0, 0, 0, 0, 0x10, 0x0d, 0x28];
+    let (frame, tree) = checked(&config, bytes);
+    assert_eq!(spatial(&frame).bits, 95..99);
+    assert_eq!(
+        extension_at(&frame, 1).data.as_ref().unwrap().payload,
+        Payload::Fill(109..117)
+    );
+    span(&tree, "usac_ext_element_present", 99, 100);
+    span(&tree, "fill_byte", 109, 117);
+    // High rate, phase coding and transient separation use different syntax.
+    for mode in [0x02, 0x01, 0x30] {
+        config[5] = mode;
+        let (frame, tree) = checked(&config, bytes);
+        assert_eq!(frame.end, FrameEnd::Mps);
+        assert_eq!(frame.elements.len(), 1);
+        assert_eq!(frame.tail(), 95..120);
+        span(&tree, "mps_data", 95, 120);
+        assert!(tree.find_by_path("usac_ext_element_present").is_none());
+    }
+}

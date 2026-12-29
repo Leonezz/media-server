@@ -2,7 +2,7 @@
 //! some shorter codewords here start with one. Store the depth and
 //! decoded value at each leaf in bitwise traversal order.
 
-use crate::decode::books::ordered::{Book, intervals, lookup};
+use crate::codebook::ordered::{Book, intervals, lookup};
 
 pub(super) fn symbol(book: usize, word: u32) -> (i8, u32) {
     let code = lookup(BOOKS[book], word);

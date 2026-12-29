@@ -1364,8 +1364,13 @@ ordering for envelope and noise levels. Inspection retains transmitted
 indices and signed deltas before prediction, along with inter-TES modes
 and harmonic flags. A PVC vector replaces the ordinary envelopes. Its
 leading IDs remain unknown when their predecessor is unavailable.
-After the harmonic data the reader resumes at the next element, except
-when the stereo configuration introduces an unresolved MPS payload.
+When the stereo configuration requires MPEG Surround, start Mps212Data
+at the first bit after the harmonics. Low-rate CLD and ICC share the LD-MPS
+quantizers, Huffman vectors, direct indices and STP/GES syntax. Keep LD
+alignment, predictor reconstruction and rendering in the decoder. The USAC
+reader exposes coded values and resumes at the next bit without aligning.
+High-rate framing, phase coding or TSD leave the whole spatial suffix
+unresolved, including any later elements.
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.
