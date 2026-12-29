@@ -78,8 +78,9 @@ pub fn index_parameter_pes(
     let missing = units.len() != pes.changes.len();
     if missing {
         packets.truncate(committed_packets);
-        pes.omitted = pes.omitted.saturating_add(pes.changes.len() - units.len());
-        pes.changes.truncate(units.len());
+        for change in pes.changes.drain(units.len()..) {
+            pes.omitted.record(change.ordinal);
+        }
     }
     let range = match (units.first(), units.last()) {
         (Some(first), Some(last)) => first.span.start..last.span.end,

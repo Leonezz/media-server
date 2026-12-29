@@ -3,7 +3,7 @@
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use codec_common::video::VideoConfig;
-use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind, ParameterNal};
+use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind, ParameterNal, ParameterOmissions};
 use codec_h264::{errors::H264CodecError, nalu::NalUnit, slice::AvcParameterSets};
 use codec_hevc::nalu::HevcNalUnit;
 use imbl::HashMap;
@@ -33,7 +33,7 @@ pub struct ParameterPes {
     pub after_discontinuity: bool,
     pub previous_update: Option<u64>,
     pub changes: Vec<ParameterNal>,
-    pub omitted: usize,
+    pub omitted: ParameterOmissions,
     pub omitted_prefix: usize,
     pub missing_prefix: bool,
     pub publication: Option<ParameterPublication>,
@@ -80,7 +80,7 @@ impl ParameterPes {
             after_discontinuity: false,
             previous_update: None,
             changes: Vec::new(),
-            omitted: 0,
+            omitted: ParameterOmissions::default(),
             omitted_prefix: 0,
             missing_prefix: true,
             publication: None,
@@ -157,7 +157,7 @@ impl TsParameters {
             timeline.discontinuity(frame.id);
             track.last_update = pes.previous_update;
         }
-        if !pes.changes.is_empty() || pes.omitted > 0 {
+        if !pes.changes.is_empty() || pes.omitted.count() > 0 {
             track.last_update = Some(pes.packet_seq);
         }
         let mut end = 0;
@@ -210,9 +210,17 @@ impl TsParameters {
         if unobserved {
             timeline.unobserved(frame.id);
         }
-        if pes.omitted > 0 {
-            timeline.omit(frame.id, pes.omitted);
-            timeline.record_frame(frame.id, end, ParameterSnapshot::default());
+        if let Some(ordinal) = pes.omitted.first_ordinal() {
+            // A slice between the last retained decision and the first
+            // omitted one still used the earlier snapshot. Standalone
+            // records contain only the retained parameter NALs.
+            let cutoff = if frame.kind == crate::FrameKind::Unit {
+                end
+            } else {
+                units.get(ordinal).map_or(end, |unit| unit.span.start)
+            };
+            timeline.omit(frame.id, pes.omitted.count());
+            timeline.record_frame(frame.id, cutoff, ParameterSnapshot::default());
             track.clear();
         }
         if let Some(publication) = pes.publication {

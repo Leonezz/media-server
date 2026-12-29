@@ -834,6 +834,7 @@ impl LiveSessionAccumulator {
     }
 
     fn try_resolve_ts(&mut self, seq: u64, stage: TsStage) -> bool {
+        self.lineage.inherit_ts_parameters(seq, &self.ts_media);
         let Some(pending) = self.lineage.frames.get(&seq) else {
             return false;
         };

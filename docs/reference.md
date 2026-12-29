@@ -502,12 +502,12 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 独立带内 NAL 的头部损坏时，如果仍可识别为 SPS、PPS 或 VPS，`parameter-changes` 保留原单元和 `rejected`，无法确认的参数编号为 `null`。MP4 按整个样本提交。样本被拒绝时保留可检查的语法和诊断，丢弃该样本的试算变更。
 
-在 MPEG-TS 中，AVC 和 HEVC 的参数集可以独占一个 PES。本地文件中的独立参数有自己的记录，可以从 `query parameter-changes` 追溯到原始包，不计作带时间戳的图像。合成配置只关联实际进入该配置的参数。直播采集在下一张图像交付时带回之前的独立参数，采集结束前尚未等到图像的尾部更新可能没有进入快照。
+在 MPEG-TS 中，AVC 和 HEVC 的参数集可以独占一个 PES。本地文件中的独立参数有自己的记录，可以从 `query parameter-changes` 追溯到原始包，不计作带时间戳的图像。合成配置只关联实际进入该配置的参数。直播采集在下一张图像交付时带回之前的独立参数。HLS 跳过重叠的图像时，已生效的参数更新仍能追溯到原分段，跳过的图像不计入样本数。采集结束前尚未等到图像的尾部更新可能没有进入快照。
 
 `coverage.parameters` 统计整份快照的缺口，独立于分页。
 
 - `uninterpreted_samples` 统计实际选用了无法解释的 AVC 或 HEVC 描述的 MP4 样本，例如原始格式为 `avc1` 的加密样本。未使用的描述不计入。如果不支持的必需样本组阻止了整轨或后续分片的样本定位，只有该轨的所有描述都明确属于 AVC 或 HEVC 时，才计入受阻的样本数。该值大于零时，`parameters`、`parameter-changes`、`units` 和 `configs` 都会报告覆盖不完整。
-- `unobserved_parameter_records` 统计发现参数变更历史有缺口的记录数，`first_unobserved_record` 标出最早受影响的记录。例如，直播采集在后续 MPEG-TS 记录上发现此前漏掉了参数更新，此时无法确定缺失的变更次数。已记录的 `rejected` 不计入缺口。
+- `unobserved_parameter_records` 统计参数历史有缺口或仍在等待来源的记录数。直播中已交付的图像和配置可能尚未分配记录 ID，此时计数会增加，`first_unobserved_record` 只标出已有 ID 的最早受影响记录，可能为 `null`。来源补齐后，新快照的等待计数相应减少。已记录的 `rejected` 不计入缺口。
 - `omitted_changes` 和 `omitted_selections` 是因预算省略的观察次数，`first_omitted_change` 和 `first_omitted_selection` 分别标出最早受影响的记录和单元。
 - `parameters --declared-by` 始终保留已确认的使用者。从首次发现缺口或省略变更的记录起，即便未查到声明，查询也会返回部分结果。超出快照范围的记录编号仍会报参数错误。
 - 采集不完整、缺少参数来源或图像重建关系不完整时，`parameters` 的 `users` 为 `null`，`known_users` 只计已确认的切片。查询变更和配置来源仅要求变更历史完整。可用 `--require-complete` 让证据不完整的查询返回退出码 5。

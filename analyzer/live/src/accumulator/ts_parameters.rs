@@ -11,7 +11,58 @@ use analyzer_inputs::{
         mpegts::{ParameterPes, ParameterPublication, index_parameter_pes},
     },
 };
-use client_utils::tap::{TapFrameSource, TapUnitId, TapVideoPes, TapVideoSource};
+use client_utils::tap::{
+    TapFrameSource, TapUnitId, TapVideoPes, TapVideoSource, inherit_skipped_video_pes,
+};
+
+use super::{Lineage, TsDeliveries};
+
+impl Lineage {
+    /// The delivery queue only calls this for the head of its PID. A previous
+    /// picture still held solely by the tap was filtered before reaching the
+    /// sink. Its parameter updates still belong to the demux table.
+    pub(super) fn inherit_ts_parameters(&mut self, seq: u64, delivered: &TsDeliveries) {
+        let Some(TapFrameSource::MpegTsVideo(current)) = self
+            .frames
+            .get(&seq)
+            .and_then(|pending| pending.source.as_ref())
+        else {
+            return;
+        };
+        if !current
+            .previous_picture
+            .is_some_and(|prev| self.frames.contains_key(&prev))
+        {
+            return;
+        }
+        let mut pending = self.frames.remove(&seq).expect("current TS lineage");
+        let Some(TapFrameSource::MpegTsVideo(video)) = &mut pending.source else {
+            unreachable!()
+        };
+        let (table, pid) = (video.table_unit, video.pid);
+        let added = inherit_skipped_video_pes(video, |prev| {
+            if prev >= seq || delivered.frames.contains_key(&prev) {
+                return None;
+            }
+            let TapFrameSource::MpegTsVideo(old) = self.frames.get(&prev)?.source.as_ref()? else {
+                return None;
+            };
+            if old.table_unit != table || old.pid != pid || old.sample.is_none() {
+                return None;
+            }
+            match self.frames.remove(&prev)?.source? {
+                TapFrameSource::MpegTsVideo(old) => Some(old),
+                _ => unreachable!(),
+            }
+        });
+        for (_, id) in video.pending[..added].iter().flat_map(|pes| &pes.packets) {
+            if !self.packets.contains_key(id) {
+                self.waiting.entry(*id).or_default().push(seq);
+            }
+        }
+        self.frames.insert(seq, pending);
+    }
+}
 
 pub(super) fn standalone_packets(
     source: &Option<TapFrameSource>,
@@ -71,7 +122,7 @@ impl VideoSources {
         let mut record = |pes: &mut TapVideoPes| ParameterPes {
             table: table.map_or(origin.first_packet, |id| id.0),
             packet_seq: pes.packet_seq,
-            discontinuity_sequence: origin.discontinuity_sequence,
+            discontinuity_sequence: pes.discontinuity_sequence,
             after_discontinuity: pes.after_discontinuity,
             previous_update: pes.previous_update,
             changes: std::mem::take(&mut pes.changes),
@@ -104,8 +155,9 @@ impl VideoSources {
         };
         if origin.missing_packets > 0 {
             result.missing_prefix = true;
-            result.omitted = result.omitted.saturating_add(result.changes.len());
-            result.changes.clear();
+            for change in result.changes.drain(..) {
+                result.omitted.record(change.ordinal);
+            }
         }
         // A frame can wait for a late packet while another configuration
         // arrives. Expire only the unmatched prefix of this track.

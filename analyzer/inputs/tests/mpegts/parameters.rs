@@ -620,6 +620,61 @@ fn avc_deferred_pps_belongs_only_to_the_first_configuration_that_includes_it() {
 }
 
 #[test]
+fn omitted_update_invalidates_only_slices_at_or_after_its_nal() {
+    let units = first_picture(stream_type::AVC);
+    let first = annex_b(&units);
+    let idr = annex_b(&units[2..]);
+    let update = annex_b(&[change_level(stream_type::AVC, &units[0])]);
+    for picture_first in [true, false] {
+        let mut limited = annex_b(&units[1..2]).repeat(4096);
+        for next in if picture_first {
+            [&idr, &update]
+        } else {
+            [&update, &idr]
+        } {
+            limited.extend(next);
+        }
+        let wire = transport(
+            stream_type::AVC,
+            &[
+                (&first, Some(BASE), None),
+                (&limited, Some(BASE + 3600), None),
+                (&idr, Some(BASE + 7200), None),
+            ],
+        );
+        let session = Inputs::from_bytes("nal-cutoff.ts", wire.into(), None).unwrap();
+        let pictures = session
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::VideoKey)
+            .map(|f| f.id)
+            .collect::<Vec<_>>();
+        assert_eq!(pictures.len(), 3);
+        let slice = |id| {
+            session
+                .picture_references(id)
+                .map(|refs| refs.slices[0].sub_unit_id)
+        };
+        let a = slice(pictures[0]).unwrap();
+        let owner = session.parameter_activation(a).unwrap().sps.unwrap();
+        let mut users = vec![a];
+        if picture_first {
+            let b = slice(pictures[1]).unwrap();
+            assert_eq!(session.parameter_activation(b).unwrap().sps, Some(owner));
+            users.push(b);
+        } else {
+            assert!(slice(pictures[1]).is_none());
+        }
+        assert!(slice(pictures[2]).is_none());
+        check_owner(&session, owner, &units[0], &users);
+        let coverage = session.parameter_coverage();
+        assert_eq!(coverage.omitted_changes, 1);
+        assert_eq!(coverage.first_omitted_change, Some(pictures[1]));
+        assert_eq!(coverage.failed_pictures, 3 - users.len());
+    }
+}
+
+#[test]
 fn exhausted_pes_history_does_not_assign_prior_parameters_to_a_later_picture() {
     let units = first_picture(stream_type::AVC);
     let first = annex_b(&units);
