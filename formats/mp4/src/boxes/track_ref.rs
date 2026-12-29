@@ -13,6 +13,24 @@ use crate::{
     header::{decode_list_at, encode_box},
 };
 
+// A UUID box is identified by its full user type, outside the FourCC namespace
+// used to detect duplicate reference relations.
+enum ChildKind {
+    Reference(FourCC),
+    FreeSpace,
+    Extension,
+}
+
+impl From<FourCC> for ChildKind {
+    fn from(t: FourCC) -> Self {
+        match t {
+            FourCC::FREE | FourCC::SKIP => Self::FreeSpace,
+            FourCC::UUID => Self::Extension,
+            _ => Self::Reference(t),
+        }
+    }
+}
+
 /// Single reference child inside `TrackReferenceBox` (`tref`), e.g. `cdsc`, `sync`, `dpnd`, `subt`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "tref_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.3.2")]
@@ -31,14 +49,16 @@ pub struct TrackReferenceTypeBox {
 
 impl TrackReferenceTypeBox {
     fn check_type(reference_type: FourCC) -> Result<(), Mp4FormatError> {
-        if TrackReferenceBox::is_free_space(reference_type) {
-            return Err(Mp4FormatError::InvalidField {
-                box_type: FourCC::TREF,
-                field: "reference_type",
-                reason: format!("{reference_type} is reserved for free space"),
-            });
-        }
-        Ok(())
+        let reason = match ChildKind::from(reference_type) {
+            ChildKind::Reference(_) => return Ok(()),
+            ChildKind::FreeSpace => format!("{reference_type} is reserved for free space"),
+            ChildKind::Extension => format!("{reference_type} identifies a user type extension"),
+        };
+        Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::TREF,
+            field: "reference_type",
+            reason,
+        })
     }
 
     fn record_id(
@@ -112,11 +132,11 @@ impl WireEncode for TrackReferenceTypeBox {
 #[wire(name = "tref", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.3.2")]
 #[wire_scope(
     child_box,
-    doc = "Physical child index within tref, including free space boxes."
+    doc = "Physical child index within tref, including free space and UUID extensions."
 )]
 #[wire_scope(
     box_header,
-    doc = "Header naming the reference relation or a free space box."
+    doc = "Header naming a reference relation, free space box, or UUID extension."
 )]
 #[wire_transient(
     box_type,
@@ -132,6 +152,12 @@ impl WireEncode for TrackReferenceTypeBox {
     semantics = "8.1.2.3",
     doc = "Ignored free or skip box, excluded from reference indexing."
 )]
+#[wire_opaque(
+    uuid_payload,
+    syntax = "4.2.2",
+    semantics = "4.2.3",
+    doc = "Extension payload whose layout is defined by the enclosing user type."
+)]
 pub struct TrackReferenceBox {
     /// Indexed parsed track reference boxes linking this track to other track IDs.
     #[wire(domain = Structure)]
@@ -139,10 +165,6 @@ pub struct TrackReferenceBox {
 }
 
 impl TrackReferenceBox {
-    fn is_free_space(box_type: FourCC) -> bool {
-        matches!(box_type, FourCC::FREE | FourCC::SKIP)
-    }
-
     fn record_type(
         seen: &mut HashSet<FourCC>,
         reference_type: FourCC,
@@ -173,20 +195,24 @@ impl WireInspect for TrackReferenceBox {
             None,
             f.box_type,
             |t| {
-                if !Self::is_free_space(t) {
+                if let ChildKind::Reference(t) = ChildKind::from(t) {
                     Self::record_type(&mut seen, t)?;
                 }
                 Ok(())
             },
             |hdr, sub, _| {
-                if Self::is_free_space(hdr.box_type) {
-                    sub.scope(f.free_space, FreeSpaceBox::decode_wire)?;
-                } else {
-                    let idx = references.len() as u32;
-                    let entry = sub.scope_indexed(f.references, idx, |sc| {
-                        TrackReferenceTypeBox::decode_wire_with(sc, hdr.box_type)
-                    })?;
-                    references.push(entry);
+                match ChildKind::from(hdr.box_type) {
+                    ChildKind::FreeSpace => {
+                        sub.scope(f.free_space, FreeSpaceBox::decode_wire)?;
+                    }
+                    ChildKind::Extension => sub.advance(f.uuid_payload, sub.remaining())?,
+                    ChildKind::Reference(t) => {
+                        let idx = references.len() as u32;
+                        let entry = sub.scope_indexed(f.references, idx, |sc| {
+                            TrackReferenceTypeBox::decode_wire_with(sc, t)
+                        })?;
+                        references.push(entry);
+                    }
                 }
                 Ok(())
             },
@@ -210,6 +236,7 @@ impl WireEncode for TrackReferenceBox {
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let mut seen = HashSet::new();
         for entry in &self.references {
+            TrackReferenceTypeBox::check_type(entry.reference_type)?;
             Self::record_type(&mut seen, entry.reference_type)?;
         }
         writer.transaction(|w| {
@@ -323,9 +350,105 @@ mod tests {
         }
     }
 
+    const UUID_A: &[u8] = b"\0\0\0\x1cuuid0123456789abcdef\0\0\0\x09";
+    const UUID_B: &[u8] = b"\0\0\0\x01uuid\0\0\0\0\0\0\0\x23fedcba9876543210abc";
+
     #[test]
-    fn tref_keeps_padding_out_of_typed_references() {
-        for reference_type in [FourCC::FREE, FourCC::SKIP] {
+    fn tref_uuid_payload_need_not_be_an_array_of_track_ids() {
+        for raw in [UUID_A, UUID_B] {
+            let report = TrackReferenceBox::inspect_slice(raw);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(parsed, TrackReferenceBox::decode_exact(raw).unwrap());
+            assert!(parsed.references.is_empty());
+            assert!(report.tree.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn tref_uuid_extensions_do_not_share_the_reference_namespace() {
+        let refs = b"\0\0\0\x0ccdsc\0\0\0\x01\0\0\0\x0czzzz\0\0\0\x02";
+        let raw = [UUID_A, UUID_B, refs].concat();
+        let report = TrackReferenceBox::inspect_slice(&raw);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(
+            parsed,
+            TrackReferenceBox::decode_exact(raw.as_slice()).unwrap()
+        );
+        assert_eq!(parsed.references.len(), 2);
+        assert_eq!(parsed.references[0].reference_type, FourCC::CDSC);
+        assert_eq!(parsed.references[0].track_ids, [1]);
+        assert_eq!(parsed.references[1].reference_type, FourCC::new(*b"zzzz"));
+        assert_eq!(parsed.references[1].track_ids, [2]);
+        assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), refs);
+        assert!(report.tree.diagnostics.is_empty());
+        for (i, head, user_type, payload) in
+            [(0, 0..24, 8..24, 24..28), (1, 28..60, 44..60, 60..63)]
+        {
+            let node = |path: &str| {
+                report
+                    .tree
+                    .find_by_path(&format!("child_box[{i}].{path}"))
+                    .unwrap()
+            };
+            assert_eq!(node("box_header").span.byte_range(), head);
+            assert_eq!(node("box_header.user_type").span.byte_range(), user_type);
+            let body = node("box_payload.uuid_payload");
+            assert_eq!(body.span.byte_range(), payload.clone());
+            assert_eq!(
+                body.value,
+                SyntaxValue::BytesRange {
+                    start: payload.start as u32,
+                    len: payload.len() as u32
+                }
+            );
+            assert!(body.is_opaque());
+            for byte in payload {
+                assert_eq!(
+                    report.tree.node_at_bit(BitPos::from_byte(byte)),
+                    BitHit::Node(body.id)
+                );
+            }
+        }
+        let id = report
+            .tree
+            .find_by_path("child_box[2].box_payload.references[0].track_ids[0]")
+            .unwrap();
+        assert_eq!(id.span.byte_range(), 71..75);
+    }
+
+    #[test]
+    fn tref_uuid_truncation_keeps_the_header_and_uncommitted_payload() {
+        let raw = Bytes::from_static(&UUID_B[..UUID_B.len() - 1]);
+        let mut plain = ByteReader::new(raw.clone());
+        let (report, suffix) = TrackReferenceBox::inspect_prefix(raw);
+        for result in [report.parsed, TrackReferenceBox::decode(&mut plain)] {
+            assert!(matches!(
+                result,
+                Err(Mp4FormatError::BoxTruncated {
+                    box_type: FourCC::UUID,
+                    expected: 3,
+                    actual: 2
+                })
+            ));
+        }
+        assert_eq!(suffix.as_ref(), b"ab");
+        assert_eq!(plain.read_remaining_bytes(), suffix);
+        let user = report
+            .tree
+            .find_by_path("child_box[0].box_header.user_type")
+            .unwrap();
+        assert_eq!(user.span.byte_range(), 16..32);
+        assert!(
+            report
+                .tree
+                .find_by_path("child_box[0].box_payload")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tref_keeps_structural_types_out_of_typed_references() {
+        for reference_type in [FourCC::FREE, FourCC::SKIP, FourCC::UUID] {
             let tref = TrackReferenceBox {
                 references: vec![
                     TrackReferenceTypeBox {
@@ -349,14 +472,17 @@ mod tests {
                 TrackReferenceTypeBox::decode_wire_with(&mut plain, reference_type).map(|_| ()),
                 report.parsed.map(|_| ()),
             ] {
-                assert!(matches!(
-                    result,
-                    Err(Mp4FormatError::InvalidField {
-                        box_type: FourCC::TREF,
-                        field: "reference_type",
-                        ..
-                    })
-                ));
+                assert!(
+                    matches!(
+                        result,
+                        Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::TREF,
+                            field: "reference_type",
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
             }
             assert_eq!(out.as_ref(), b"prefix");
             assert_eq!(suffix, input);
@@ -367,12 +493,14 @@ mod tests {
 
     #[test]
     fn tref_repeated_type_marks_the_second_header_before_the_payload() {
-        for second in [
-            b"\0\0\0\x0ccdsc".as_slice(),
-            b"\0\0\0\x01cdsc\0\0\0\0\0\0\0\x14",
+        let compact = b"\0\0\0\x0ccdsc".as_slice();
+        for (extension, second, index) in [
+            (b"".as_slice(), compact, 1),
+            (b"".as_slice(), b"\0\0\0\x01cdsc\0\0\0\0\0\0\0\x14", 1),
+            (UUID_B, compact, 2),
         ] {
             let tail = b"\0\0\0\x02\0\0\0\x0csync\0\0\0\x03";
-            let raw = Bytes::from([b"\0\0\0\x0ccdsc\0\0\0\x01", second, tail].concat());
+            let raw = Bytes::from([b"\0\0\0\x0ccdsc\0\0\0\x01", extension, second, tail].concat());
             let mut plain = ByteReader::new(raw.clone());
             let (report, suffix) = TrackReferenceBox::inspect_prefix(raw.clone());
             for result in [report.parsed, TrackReferenceBox::decode(&mut plain)] {
@@ -391,14 +519,15 @@ mod tests {
                 .unwrap();
             assert_eq!(first.status, NodeStatus::Ok);
             let node = tree
-                .find_by_path("child_box[1].box_header.box_type")
+                .find_by_path(&format!("child_box[{index}].box_header.box_type"))
                 .unwrap();
             assert_eq!(node.status, NodeStatus::Invalid);
             assert_eq!(
                 node.value,
                 SyntaxValue::UInt(FourCC::CDSC.to_be_u32().into())
             );
-            assert_eq!(node.span, BitSpan::from_byte_range(16, 20));
+            let start = 16 + extension.len();
+            assert_eq!(node.span, BitSpan::from_byte_range(start, start + 4));
             assert_eq!(&raw[node.span.byte_range()], b"cdsc");
             assert_eq!(node.value_info().unwrap().label, "cdsc");
             assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
