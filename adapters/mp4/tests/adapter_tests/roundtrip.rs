@@ -734,6 +734,94 @@ fn rfc6381_codec_strings_cover_supported_sample_entries() {
 }
 
 #[test]
+fn av1_codec_string_uses_nclx_then_sequence_color_and_keeps_sampling() {
+    use codec_av1::{
+        av1c::Av1CodecConfigurationRecord,
+        seq::{Av1ColorConfig, Av1SequenceHeader},
+    };
+    use mp4_formats::boxes::{ColourInformationBox, ColourType};
+
+    let codec = |av1c: &[u8], colour_type: Option<ColourType>| {
+        rfc6381_codec_string(&SampleEntry::Av1 {
+            visual: VisualSampleEntryHeader::new(1, 1),
+            av1c: Bytes::copy_from_slice(av1c),
+            pasp: None,
+            btrt: None,
+            visual_ext: VisualSampleExtensions {
+                colr: colour_type.map(|colour_type| ColourInformationBox { colour_type }),
+                ..Default::default()
+            },
+        })
+    };
+    let nclx = |[cp, tc, mc]: [u16; 3], full_range_flag| {
+        Some(ColourType::Nclx {
+            colour_primaries: cp,
+            transfer_characteristics: tc,
+            matrix_coefficients: mc,
+            full_range_flag,
+        })
+    };
+
+    // Explicitly signalled unspecified colour is distinct from an absent description.
+    let mut seq = Av1SequenceHeader::parse_payload(&[0x18, 0, 0, 0x11]).unwrap();
+    seq.color_config = Av1ColorConfig {
+        color_description_present: true,
+        ..Default::default()
+    };
+    let config = Av1CodecConfigurationRecord::try_from(&seq)
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+    for colour_type in [
+        None,
+        Some(ColourType::Nclc {
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 1,
+        }),
+        Some(ColourType::RestrictedIcc(Bytes::new())),
+    ] {
+        assert_eq!(
+            codec(&config, colour_type).as_deref(),
+            Some("av01.0.00M.08.0.110.02.02.02.0")
+        );
+    }
+    assert_eq!(
+        codec(&config, nclx([1, 1, 1], false)).as_deref(),
+        Some("av01.0.00M.08")
+    );
+    assert_eq!(
+        codec(&config[..4], nclx([2, 2, 2], false)).as_deref(),
+        Some("av01.0.00M.08.0.110.02.02.02.0")
+    );
+    let high_444 = [0x81, 0x28, 0x00, 0x00];
+    assert_eq!(
+        codec(&high_444, nclx([1, 1, 1], false)).as_deref(),
+        Some("av01.1.08M.08.0.000.01.01.01.0")
+    );
+    assert_eq!(
+        codec(&high_444, nclx([9, 16, 9], true)).as_deref(),
+        Some("av01.1.08M.08.0.000.09.16.09.1")
+    );
+
+    for values in [
+        [0, 1, 1],
+        [100, 1, 1],
+        [257, 1, 1],
+        [1, 257, 1],
+        [1, 1, 257],
+    ] {
+        assert_eq!(codec(&config, nclx(values, false)), None);
+    }
+    // A colour override cannot make a malformed record or a truncated OBU valid.
+    let main_444 = [0x81, 0x08, 0, 0];
+    for damaged in [&config[..3], &config[..config.len() - 1], &main_444] {
+        assert_eq!(codec(damaged, nclx([1, 1, 1], false)), None);
+        assert_eq!(codec(damaged, None), None);
+    }
+}
+
+#[test]
 fn cmaf_segmenter_parts_and_segments_demux_roundtrip() {
     let base = build_h264_and_opus_test_frames();
     let vcfg = base[0].clone();
