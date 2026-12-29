@@ -129,11 +129,19 @@ impl Target {
 // can select many layers and subpictures for every one of its children.
 const MAX_AU_TARGETS: usize = VvcSeiMessages::MAX_LAYER_TARGETS;
 
+// A DU index is local to this AU and is interpreted in its OLS.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Scope {
+    Layer(u32),
+    Ols(u16),
+    Du { class: u16, index: u32 },
+}
+
 #[derive(Default)]
 struct Content {
     work: usize,
     values: HashMap<(u32, Bytes), usize>,
-    targets: HashMap<(u32, u32), Target>,
+    targets: HashMap<(u32, Scope), Target>,
 }
 
 impl Content {
@@ -156,9 +164,7 @@ impl Content {
         *self.values.entry((kind, bytes)).or_insert(next)
     }
 
-    // Timing and layer payload types are disjoint. The second key
-    // identifies an OLS equivalence class or a nuh_layer_id respectively.
-    fn agrees(&mut self, kind: u32, scope: u32, ids: &[u16], value: usize) -> bool {
+    fn agrees(&mut self, kind: u32, scope: Scope, ids: &[u16], value: usize) -> bool {
         self.targets
             .entry((kind, scope))
             .or_insert_with(|| Target::Parts(HashMap::new()))
@@ -186,7 +192,7 @@ impl Content {
             } else {
                 ids
             };
-            if !self.agrees(kind, layer, ids, value) {
+            if !self.agrees(kind, Scope::Layer(layer), ids, value) {
                 return Err(VvcCodecError::picture(
                     "different SEI payloads for the same AU target",
                 ));

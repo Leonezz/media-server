@@ -2,6 +2,8 @@
 //! A malformed optional interpretation is recoverable only at a known
 //! payload boundary. The shared SEI reader still validates the entire EBSP.
 
+mod dui;
+pub use dui::VvcDecodingUnitInfo;
 mod extract;
 mod hash;
 mod nesting;
@@ -47,6 +49,7 @@ pub struct VvcSeiMessages {
     // D.2.2 applies even after optional detail retention has stopped.
     pu_payload_count: usize,
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
+    duis: dui::Index,
     targeted_ids: usize,
     omitted_targets: Option<Box<repetition::Selections>>,
     fillers: [Option<(SeiPayload, u32)>; 2],
@@ -115,6 +118,7 @@ impl VvcSeiMessages {
     pub fn retained_heap_bytes(&self) -> usize {
         buffer_bytes(&self.messages)
             + buffer_bytes(&self.omitted_pu_payloads)
+            + self.duis.heap_bytes()
             + self
                 .omitted_targets
                 .as_ref()
@@ -252,6 +256,7 @@ pub enum VvcSeiPayload {
     ShutterInterval(VvcShutterInterval),
     ExtendedDrap(VvcExtendedDrap),
     PhaseIndication(VvcPhaseIndication),
+    DecodingUnitInfo(VvcDecodingUnitInfo),
     DecodedPictureHash(VvcDecodedPictureHash),
     ScalableNesting(Box<VvcScalableNesting>),
     Invalid(VvcSeiIssue),
@@ -399,7 +404,7 @@ impl VvcSei {
             (_, 5) => return VvcPayloadSyntax::Unregistered,
             (Prefix, 19) => "film_grain_characteristics",
             (Prefix, 56) => "green_metadata",
-            (Prefix, 130) => "decoding_unit_info",
+            (Prefix, nesting::DECODING_UNIT_INFO) => return VvcPayloadSyntax::DecodingUnitInfo,
             (Suffix, 132) => return VvcPayloadSyntax::DecodedPictureHash,
             (_, nesting::SCALABLE_NESTING) => return VvcPayloadSyntax::ScalableNesting(self),
             (Prefix, 137) => return VvcPayloadSyntax::MasteringDisplay,
@@ -451,6 +456,7 @@ enum VvcPayloadSyntax {
     Unregistered,
     MasteringDisplay,
     ContentLight,
+    DecodingUnitInfo,
     DecodedPictureHash,
     ScalableNesting(VvcSei),
     Other(&'static str),
@@ -467,6 +473,7 @@ impl VvcPayloadSyntax {
             Self::Unregistered => "user_data_unregistered",
             Self::MasteringDisplay => "mastering_display_colour_volume",
             Self::ContentLight => "content_light_level_info",
+            Self::DecodingUnitInfo => VvcDecodingUnitInfo::SCHEMA.name(),
             Self::DecodedPictureHash => VvcDecodedPictureHash::SCHEMA.name(),
             Self::ScalableNesting(_) => VvcScalableNesting::SCHEMA.name(),
             Self::Other(name) => name,
@@ -522,6 +529,16 @@ impl VvcPayloadSyntax {
             ),
             Self::MasteringDisplay => (SeiData::MasteringDisplay(mastering_display(c)?), Extension),
             Self::ContentLight => (SeiData::ContentLight(content_light(c)?), Extension),
+            Self::DecodingUnitInfo => {
+                let info = c.scope(
+                    VvcDecodingUnitInfo::SCHEMA.root,
+                    VvcDecodingUnitInfo::decode,
+                )?;
+                (
+                    SeiData::Codec(VvcSeiPayload::DecodingUnitInfo(info)),
+                    Opaque,
+                )
+            }
             Self::DecodedPictureHash => {
                 let value =
                     c.scope(VvcDecodedPictureHash::F.hash, VvcDecodedPictureHash::decode)?;

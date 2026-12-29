@@ -60,8 +60,8 @@ fn direct_timing_order_and_content_use_all_nals_in_the_au() {
             vec![kind, 4, 0, 0, 1, 0x59]
         ));
     }
-    // DUI payload equality depends on DU membership, not only the AU.
-    assert!(check(vec![130, 1, 0x80], vec![130, 1, 0x40]));
+    // Both ue(v) prefixes identify DU 0. The remaining RBSP bits differ.
+    assert!(!check(vec![130, 1, 0x80], vec![130, 1, 0xc0]));
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn content_class_compares_sublayer_counts_but_order_is_per_ols() {
     let b = |kind, x| prefix(0, vec![133, 5, 0x95, 0xc0, kind, 1, x]);
     for equivalent in [false, true] {
         let map = explicit(equivalent);
-        for kind in [203, 0, 1] {
+        for kind in [203, 0, 1, 130] {
             assert!(compare(&map, false, &a(kind, 0x59), &b(kind, 0x59)).is_ok());
             assert_eq!(
                 compare(&map, false, &a(kind, 0x58), &b(kind, 0x59)).is_err(),
@@ -192,11 +192,19 @@ fn expanded_work_is_charged_once_per_payload_and_ols_across_nals() {
     let extra = prefix(0, vec![133, 4, 0xb8, 1, 1, 0x58]);
     let mut au = assembler::AuSei::new(1, 1, false, &map);
     let limit = VvcSeiMessages::MAX_LAYER_TARGETS;
-    for _ in 0..limit / (2 * 64) {
+    for _ in 0..limit / (2 * 64) - 1 {
         au.observe(&batch).unwrap();
     }
+    for _ in 0..126 {
+        au.observe(&extra).unwrap();
+    }
+    // Both children have their own association, even with a shared
+    // wrapper and identical payload bytes. No extra charge per wrapper.
+    let last = prefix(0, vec![133, 7, 0xb4, 130, 1, 0x80, 130, 1, 0x80]);
+    au.observe(&last).unwrap();
+    let overflow = prefix(0, vec![133, 4, 0xb8, 130, 1, 0x80]);
     assert!(matches!(
-        au.observe(&extra),
+        au.observe(&overflow),
         Err(VvcCodecError::Wire(WireCodecError::LengthOverflow { value, max }))
             if max == limit && value == max + 1
     ));
@@ -242,4 +250,141 @@ fn ols_order_and_content_require_an_intersection_of_subpicture_targets() {
     let both = sub(0xf49e, 1, 0x59); // OLS 0, IDs 1 and 3
     assert!(check(0, &first, &both).is_err());
     assert!(check(0, &second, &both).is_ok());
+}
+
+#[test]
+fn dui_budget_and_content_follow_a_decoding_unit_across_slices() {
+    // A single-sublayer D.5.1 layout with a 7-bit CPB increment and a
+    // 16-bit output delay. Index 0 and index 1 have independent budgets.
+    let first = [130, 4, 0xb2, 0x80, 0, 0x40];
+    let second = [130, 2, 0x40, 0x10];
+    let repeated = [130, 4, 0x80, 0x80, 0, 0x40];
+    let check = |before: Vec<u8>, after: Vec<u8>, error: Option<usize>| {
+        let mut units = two_slices();
+        let plan = VvcIndependentSubBitstream::for_config(
+            VvcAccessUnit::try_new(None, units.clone())
+                .unwrap()
+                .config(),
+            VvcOperatingPoint::try_new(0, 0).unwrap(),
+            units.iter().map(VvcNalUnit::header),
+        )
+        .unwrap();
+        units.insert(4, prefix(0, after));
+        units.insert(2, prefix(0, before));
+        assert_eq!(physical(units.clone()).err(), error);
+        assert_eq!(
+            VvcAccessUnit::try_new(None, units.clone()).is_err(),
+            error.is_some()
+        );
+        assert_eq!(
+            plan.extract_au(units.into_iter().zip(0..).collect())
+                .is_err(),
+            error.is_some()
+        );
+    };
+    check(first.repeat(4), second.repeat(4), None);
+    check(first.repeat(5), second.repeat(4), Some(2));
+    check(first.repeat(4), second.repeat(5), Some(5));
+    check(repeated.repeat(2), repeated.repeat(2), None);
+    check(repeated.repeat(2), repeated.repeat(3), Some(5));
+    check(repeated.to_vec(), first.to_vec(), Some(5));
+    check(repeated.to_vec(), vec![130, 1, 0], Some(5));
+}
+
+#[test]
+fn dui_associations_are_checked_before_layer_extraction() {
+    let source = first(GROUPED, 13);
+    let survey: VvcLayerSurvey = source.iter().map(VvcNalUnit::header).collect();
+    let intact = physical(source.clone()).unwrap();
+    let plan = survey
+        .select(
+            &intact,
+            Some(VvcOperatingPoint::try_new(0, 0).unwrap()),
+            None,
+        )
+        .unwrap();
+    let wrapped = [133, 4, 0x97, 130, 1, 0xc0]; // OLSs 0 and 1
+    let direct = [130, 1, 0xc0]; // only OLS 1
+    for (copies, tail, expected) in [
+        (3, direct, None),
+        (4, direct, Some(12)),
+        (1, [130, 1, 0xe0], Some(12)),
+    ] {
+        let mut units = source.clone();
+        units.insert(11, prefix(1, tail.to_vec()));
+        units.insert(6, prefix(0, wrapped.repeat(copies)));
+        assert_eq!(physical(units.clone()).err(), expected);
+        assert_eq!(
+            plan.extract_au(units.into_iter().zip(0..).collect())
+                .is_err(),
+            expected.is_some()
+        );
+    }
+}
+
+#[test]
+fn dui_copies_use_actual_ols_and_intersecting_subpictures() {
+    let map = explicit(true);
+    let layers = 1 | 1 << 3 | 1 << 5;
+    let group = |selector: u16, times| {
+        let [a, b] = selector.to_be_bytes();
+        prefix(0, [133, 5, a, b, 130, 1, 0xc0].repeat(times))
+    };
+    // Equivalent OLSs 2 and 3 agree on DU content but have separate
+    // decoding units. A wrapper applying to 0 and 3 contributes once to each.
+    let ols2 = prefix(0, [133, 4, 0xae, 130, 1, 0xc0].repeat(4));
+    let both = group(0x95c0, 4);
+    let extra = prefix(0, vec![130, 1, 0xc0]);
+    let mut au = assembler::AuSei::new(layers, layers, false, &map);
+    au.observe(&ols2).unwrap();
+    au.observe(&both).unwrap();
+    assert!(au.observe(&extra).is_err());
+
+    let one = group(0xfa60, 3); // OLS 0, ID 1
+    let three = group(0xfae0, 3); // OLS 0, ID 3
+    let repeated = group(0xf496, 1); // OLS 0, IDs 1 and 1
+    let whole = prefix(0, vec![133, 4, 0xb8, 130, 1, 0xc0]);
+    let mut au = assembler::AuSei::new(layers, 0, false, &map);
+    au.observe(&one).unwrap();
+    au.observe(&three).unwrap();
+    au.observe(&repeated).unwrap();
+    assert!(au.observe(&whole).is_err());
+    let mut au = assembler::AuSei::new(layers, 0, false, &map);
+    au.observe(&whole).unwrap();
+    au.observe(&one).unwrap();
+    au.observe(&three).unwrap();
+    assert!(au.observe(&repeated).is_err());
+    let mut au = assembler::AuSei::new(layers, 1, false, &map);
+    au.observe(&one).unwrap();
+    assert!(au.observe(&three).is_err());
+}
+
+#[test]
+fn omitted_duis_still_check_counts_and_exact_rbsp_bytes() {
+    let map = explicit(false);
+    for nested in [false, true] {
+        let msg = |kind, value| {
+            let mut record = vec![kind, 4, 0xc0, 0, 0, value];
+            if nested {
+                record.splice(..0, [133, 7, 0xb8]);
+            }
+            record
+        };
+        let mut lead = msg(1, 1).repeat(4096);
+        lead.extend(msg(130, 1).repeat(4));
+        let first = prefix(0, lead);
+        for (value, expected) in [
+            (
+                1,
+                "more than four identical DUI payloads in a decoding unit",
+            ),
+            (2, "different timing payloads for equivalent OLSs in one AU"),
+        ] {
+            let later = prefix(0, msg(130, value));
+            let mut au = assembler::AuSei::new(1, 1, false, &map);
+            au.observe(&first).unwrap();
+            assert!(matches!(au.observe(&later),
+                Err(VvcCodecError::InvalidPicture { reason }) if reason == expected));
+        }
+    }
 }

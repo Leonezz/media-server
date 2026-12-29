@@ -15,7 +15,7 @@ pub(super) const SCALABLE_NESTING: u32 = 133;
 pub(super) const DECODED_PICTURE_HASH: u32 = 132;
 const BUFFERING_PERIOD: u32 = 0;
 const PICTURE_TIMING: u32 = 1;
-const DECODING_UNIT_INFO: u32 = 130;
+pub(super) const DECODING_UNIT_INFO: u32 = 130;
 const SUBPICTURE_LEVEL_INFO: u32 = 203;
 pub(super) const MAX_LAYER_ID: u8 = 55; // §7.4.2.2
 pub(super) const MAX_OLSS: usize = 257; // vps_num_output_layer_sets_minus2 is u(8), Eq. (31)
@@ -426,7 +426,7 @@ impl Contents {
 pub struct Timing {
     bp: bool,
     pub(super) pt: bool,
-    dui: bool,
+    pub(super) dui: bool,
     sli: bool,
 }
 

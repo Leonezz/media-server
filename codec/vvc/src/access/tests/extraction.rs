@@ -891,9 +891,7 @@ fn sei_repetition_counts_wrappers_and_children_even_after_detail_omission() {
         raw.extend(nested);
         assert!(check(checked_prefix(raw)).is_err());
     }
-    for code in [130, 228] {
-        assert!(check(checked_prefix([code, 1, 0x55].repeat(5))).is_ok());
-    }
+    assert!(check(checked_prefix([228, 1, 0x55].repeat(5))).is_ok());
 }
 
 #[test]
@@ -1332,7 +1330,7 @@ fn au_content_uses_complete_rbsp_bytes_and_resets_at_au_boundaries() {
         VvcAccessUnit::try_new(None, input)
     };
     for code in [
-        142, 201, 210, 211, 213, 214, 219, 220, 221, 222, 223, 224, 228, 130,
+        142, 201, 210, 211, 213, 214, 219, 220, 221, 222, 223, 224, 228,
     ] {
         assert!(check(vec![code, 1, 18, code, 1, 16]).is_ok());
     }

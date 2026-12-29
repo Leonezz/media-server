@@ -1,7 +1,7 @@
 //! H.266 D.2.2. Ordering is per OLS index. Content agreement is also
 //! required between OLSs with the same layers and sublayer counts.
 
-use super::{Content, payload, rbsp};
+use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, access::VvcVideoParameters};
 use bytes::Bytes;
 use codec_h26x::{VvcSeiMessages, VvcSeiTiming};
@@ -112,12 +112,50 @@ impl Order {
     }
 }
 
+// D.2.2 applies the copy limit to the actual DU of an operation point.
+// Keep counts per OLS, independently of OLS equivalence for content.
+// Identical payload bytes necessarily include the same ue(v) DU index.
+#[derive(Default)]
+struct DuCopies {
+    whole: u8,
+    max_part: u8,
+    declaration: u32,
+    parts: HashMap<u16, (u32, u8)>,
+}
+
+impl DuCopies {
+    fn observe(&mut self, ids: &[u16]) -> VvcCodecResult<()> {
+        if ids.is_empty() {
+            self.whole += 1;
+        } else {
+            self.declaration += 1;
+            for &id in ids {
+                let (last, count) = self.parts.entry(id).or_default();
+                // Repeating an ID within one wrapper does not repeat its
+                // payload. DU associations are capped by MAX_AU_TARGETS.
+                if *last != self.declaration {
+                    *last = self.declaration;
+                    *count += 1;
+                    self.max_part = self.max_part.max(*count);
+                }
+            }
+        }
+        if usize::from(self.whole + self.max_part) > MAX_IDENTICAL {
+            return Err(VvcCodecError::picture(
+                "more than four identical DUI payloads in a decoding unit",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct AuTiming<'a> {
     map: &'a TimingOls,
     layers: Option<u64>,
     direct: Option<Vec<u16>>,
     common: Option<Vec<u16>>,
     order: HashMap<u16, Order>,
+    copies: HashMap<(u16, usize), DuCopies>,
     single: u64,
 }
 
@@ -129,6 +167,7 @@ impl<'a> AuTiming<'a> {
             direct: None,
             common: None,
             order: HashMap::new(),
+            copies: HashMap::new(),
             single,
         }
     }
@@ -204,14 +243,27 @@ impl<'a> AuTiming<'a> {
             }
             // Charge the first association above even for a DUI-only
             // wrapper. Check each extra child before expanding its targets.
-            for (i, (header, offset)) in group.payloads().enumerate() {
+            let regular = group.payloads().map(|(h, offset)| Ok((h, offset, None)));
+            let duis = group
+                .decoding_units()
+                .map(|r| r.map(|(h, offset, info)| (h, offset, Some(info.dui_decoding_unit_idx))));
+            for (i, record) in regular.chain(duis).enumerate() {
+                let (header, offset, index) = record?;
                 if i != 0 {
                     content.charge(work)?;
                 }
                 let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
                 let value = content.intern(header.kind, data);
                 for &id in ids {
-                    if !content.agrees(header.kind, self.map.class(id).into(), parts(id), value) {
+                    let class = self.map.class(id);
+                    let ids = parts(id);
+                    let scope = if let Some(index) = index {
+                        self.copies.entry((id, value)).or_default().observe(ids)?;
+                        Scope::Du { class, index }
+                    } else {
+                        Scope::Ols(class)
+                    };
+                    if !content.agrees(header.kind, scope, ids, value) {
                         return Err(VvcCodecError::picture(
                             "different timing payloads for equivalent OLSs in one AU",
                         ));

@@ -17,8 +17,9 @@ pub use vvc::prefix::{
     VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
 pub use vvc::{
-    VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes, VvcScalableNesting,
-    VvcSei, VvcSeiIssue, VvcSeiMessages, VvcSeiPayload, VvcSeiTiming, VvcSeiTimingGroup,
+    VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitInfo, VvcPictureHash, VvcPictureHashes,
+    VvcScalableNesting, VvcSei, VvcSeiIssue, VvcSeiMessages, VvcSeiPayload, VvcSeiTiming,
+    VvcSeiTimingGroup,
 };
 
 use std::{borrow::Cow, ops::Range};

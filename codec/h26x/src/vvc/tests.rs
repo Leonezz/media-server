@@ -391,6 +391,10 @@ fn repetition_index_is_bounded_independently_of_du_and_user_messages() {
     assert_eq!(sei.pu_payload_count(), n);
     assert_eq!(sei.pu_payloads().count(), n);
     assert!(buffer_bytes(&sei.omitted_pu_payloads) <= 384 * 1024);
+    assert_eq!(
+        sei.timing_groups().next().unwrap().decoding_units().count(),
+        5
+    );
     raw.pop();
     raw.extend([203, 1, 0x55, 0x80]);
     assert!(matches!(inspect(Prefix, &raw).parsed,

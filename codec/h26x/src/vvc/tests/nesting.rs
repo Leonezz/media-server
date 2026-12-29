@@ -881,3 +881,134 @@ fn omitted_wrappers_own_a_final_empty_payload_but_no_following_message() {
     );
     assert!(last.next().is_none());
 }
+
+#[test]
+fn dui_wire_prefix_preserves_the_context_dependent_tail() {
+    // ue(v) with 22 leading zeroes spans an EPB. The last three bits
+    // and next byte are uninterpreted without an applicable BP.
+    let raw = [130, 7, 0, 0, 3, 2, 0, 0, 5, 0xee, 130, 1, 0x40, 0x80];
+    let (sei, tree) = valid(Prefix, &raw);
+    let field = node(
+        &tree,
+        "message[0].payload.decoding_unit_info.dui_decoding_unit_idx",
+    );
+    assert_eq!(field.value, SyntaxValue::UInt((1 << 22) - 1));
+    assert_eq!(field.span.start, BitPos::new(2, 0));
+    assert_eq!(field.span.end, BitPos::new(8, 5));
+    assert_eq!(field.span.effective_bits, 45);
+    assert_eq!(tree.node_at_bit(field.span.start), BitHit::Node(field.id));
+    assert_eq!(tree.ebsp_escapes, [4]);
+    assert_eq!(
+        node(&tree, "message[0].payload.payload_bits").span.start,
+        field.span.end
+    );
+    assert_eq!(
+        node(&tree, "message[0].payload.payload_bytes")
+            .span
+            .byte_range(),
+        9..10
+    );
+    assert_eq!(sei.messages[0].interpreted_bits, 45);
+    assert_eq!(sei.messages[1].interpreted_bits, 3);
+    assert_eq!(sei.messages[1].rbsp_offset, 11);
+    assert!(matches!(
+        sei.messages[1].data,
+        SeiData::Codec(VvcSeiPayload::DecodingUnitInfo(VvcDecodingUnitInfo {
+            dui_decoding_unit_idx: 1
+        }))
+    ));
+    let group = sei.timing_groups().next().unwrap();
+    assert!(
+        group
+            .decoding_units()
+            .map(|r| {
+                let (h, off, d) = r.unwrap();
+                (h.size, off, d.dui_decoding_unit_idx)
+            })
+            .eq([(7, 2, (1 << 22) - 1), (1, 11, 1)])
+    );
+    let (suffix, _) = valid(Suffix, &raw);
+    assert_eq!(suffix.messages[0].data, SeiData::Opaque);
+    assert_eq!(
+        suffix
+            .timing_groups()
+            .next()
+            .unwrap()
+            .decoding_units()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn dui_truncation_does_not_borrow_the_next_message() {
+    let report = inspect(Prefix, &[130, 1, 0, 130, 1, 0x80, 0x80]);
+    let sei = report.parsed.unwrap();
+    let field = node(
+        &report.tree,
+        "message[0].payload.decoding_unit_info.dui_decoding_unit_idx",
+    );
+    assert_eq!(field.span.byte_range(), 2..3);
+    assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+    assert_eq!(
+        sei.messages[0].data,
+        SeiData::Codec(VvcSeiPayload::Invalid(VvcSeiIssue::Truncated))
+    );
+    let group = sei.timing_groups().next().unwrap();
+    let mut duis = group.decoding_units();
+    assert!(duis.next().unwrap().is_err());
+    assert_eq!(duis.next().unwrap().unwrap().2.dui_decoding_unit_idx, 0);
+    assert!(duis.next().is_none());
+}
+
+#[test]
+fn duis_in_omitted_wrappers_are_kept_separate_across_zero_length_records() {
+    let mut raw = [133, 4, 0xb8, 130, 1, 0x80].repeat(MAX_SEI_MESSAGES);
+    let start = raw.len() as u32;
+    raw.extend([
+        133, 6, 0xb4, 130, 1, 0x40, 130, 0, // OLS 0, indices 1 and malformed
+        133, 4, 0xaa, 130, 1, 0x60, // OLS 1, index 2
+        0x80,
+    ]);
+    let sei = plain(Prefix, &raw).unwrap();
+    assert!(sei.omitted_messages >= 2);
+    let mut groups = sei.timing_groups().skip(MAX_SEI_MESSAGES);
+    let first = groups.next().unwrap();
+    assert_eq!(first.ols_indices.unwrap(), [0]);
+    let mut duis = first.decoding_units();
+    let (_, pos, info) = duis.next().unwrap().unwrap();
+    assert_eq!((pos - start, info.dui_decoding_unit_idx), (5, 1));
+    assert!(duis.next().unwrap().is_err());
+    assert!(duis.next().is_none());
+    let second = groups.next().unwrap();
+    assert_eq!(second.ols_indices.unwrap(), [1]);
+    let mut duis = second.decoding_units();
+    let (_, pos, info) = duis.next().unwrap().unwrap();
+    assert_eq!((pos - start, info.dui_decoding_unit_idx), (13, 2));
+    assert!(duis.next().is_none());
+    assert!(groups.next().is_none());
+}
+
+#[test]
+fn dui_index_budget_is_inclusive_and_independent_of_the_pu_limit() {
+    let n = VvcSeiMessages::MAX_LAYER_TARGETS;
+    let mut raw = [130, 1, 0x80].repeat(n);
+    raw.push(0x80);
+    let sei = plain(Prefix, &raw).unwrap();
+    assert_eq!(sei.pu_payload_count(), 0);
+    assert_eq!(
+        sei.timing_groups().next().unwrap().decoding_units().count(),
+        n
+    );
+    assert_eq!(
+        sei.retained_heap_bytes(),
+        buffer_bytes(&sei.messages) + sei.duis.heap_bytes()
+    );
+    raw.pop();
+    raw.extend([130, 1, 0x80, 0x80]);
+    assert!(matches!(
+        plain(Prefix, &raw),
+        Err(SeiError::Framing(WireCodecError::LengthOverflow { value, max }))
+            if max == n && value == n + 1
+    ));
+}

@@ -1,7 +1,10 @@
 //! H.266 V4 D.2.2. Index the complete sei_payload() syntax, including
 //! extension bits. A PU can span several NAL units of either SEI kind.
 
-use super::{VvcScalableNesting, VvcSeiMessages, VvcSeiPayload, buffer_bytes, nesting};
+use super::{
+    VvcDecodingUnitInfo, VvcScalableNesting, VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui,
+    nesting,
+};
 use crate::{SeiData, SeiPayload};
 use std::ops::Range;
 use wire_codec::{WireCodecError, WireCodecResult};
@@ -81,6 +84,7 @@ impl VvcSeiMessages {
                 self.fillers[0] = Some((header, offset));
             }
         }
+        let duis = self.duis.record(header, offset, data, omitted);
         // The only container, scalable nesting (133), is itself in the list.
         if !constrained(header.kind) {
             return;
@@ -98,7 +102,7 @@ impl VvcSeiMessages {
             if omitted && self.targeted_ids <= Self::MAX_LAYER_TARGETS {
                 self.omitted_targets
                     .get_or_insert_with(Default::default)
-                    .push(sn);
+                    .push(sn, duis);
             }
         }
         if omitted {
@@ -115,6 +119,7 @@ impl VvcSeiMessages {
                 max: Self::MAX_PU_PAYLOADS,
             });
         }
+        self.duis.check_budget()?;
         if self.targeted_ids > Self::MAX_LAYER_TARGETS {
             return Err(WireCodecError::LengthOverflow {
                 value: self.targeted_ids,
@@ -166,6 +171,7 @@ struct Selection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OlsSelection {
+    duis: Range<u32>,
     children: Range<u32>,
     timing: nesting::Timing,
     ids: Range<u32>,
@@ -180,13 +186,14 @@ pub(super) struct Selections {
 }
 
 impl Selections {
-    fn push(&mut self, sn: &VvcScalableNesting) {
+    fn push(&mut self, sn: &VvcScalableNesting, duis: Range<u32>) {
         let children = sn.record_range();
         let children = children.start as u32..children.end as u32;
         if let Some(ids) = sn.ols_indices() {
             let ids = self.extend(ids);
             let subpictures = self.extend(sn.subpicture_ids().unwrap_or_default());
             self.ols.push(OlsSelection {
+                duis,
                 children,
                 timing: sn.nested.timing,
                 ids,
@@ -229,12 +236,23 @@ pub struct VvcSeiTimingGroup<'a> {
     pub subpicture_ids: &'a [u16],
     kept: &'a [crate::SeiMessage<VvcSeiPayload>],
     omitted: &'a [(SeiPayload, u32)],
+    duis: &'a [dui::Record],
 }
 
 impl VvcSeiTimingGroup<'_> {
+    /// D.5.1 prefixes including those omitted from optional detail. The
+    /// byte offset is logical within the original NAL's RBSP. A bounded
+    /// but malformed index remains an error for DU association.
+    pub fn decoding_units(
+        &self,
+    ) -> impl Iterator<Item = WireCodecResult<(SeiPayload, u32, VvcDecodingUnitInfo)>> + '_ {
+        let kept = if self.timing.dui { self.kept } else { &[] };
+        dui::records(kept, self.duis).map(dui::Record::payload)
+    }
+
     /// Original headers and logical RBSP payload offsets for AU agreement.
-    /// DUI contributes to ordering only. Its content and copy limits are
-    /// per decoding unit, so this iterator excludes it.
+    /// DUI is returned separately by decoding_units() because its
+    /// payload agreement and repetition limits apply per decoding unit.
     pub fn payloads(&self) -> impl Iterator<Item = (SeiPayload, u32)> + '_ {
         self.kept
             .iter()
@@ -255,6 +273,7 @@ impl VvcSeiMessages {
             subpicture_ids: &[],
             kept: &self.messages,
             omitted: &self.omitted_pu_payloads,
+            duis: &self.duis.omitted,
         });
         let retained = self.messages.iter().filter_map(|m| {
             let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = &m.data else {
@@ -266,6 +285,7 @@ impl VvcSeiMessages {
                 subpicture_ids: sn.subpicture_ids().unwrap_or_default(),
                 kept: &sn.nested.messages,
                 omitted: &sn.nested.omitted_pu_payloads,
+                duis: &sn.nested.duis.omitted,
             })
         });
         // Children of omitted wrappers already have logical offsets in
@@ -297,6 +317,7 @@ impl VvcSeiMessages {
                     subpicture_ids: &all[s.subpictures.start as usize..s.subpictures.end as usize],
                     kept: &[],
                     omitted: &records[first..i],
+                    duis: &self.duis.omitted[s.duis.start as usize..s.duis.end as usize],
                 }
             });
         direct.into_iter().chain(retained).chain(omitted)
