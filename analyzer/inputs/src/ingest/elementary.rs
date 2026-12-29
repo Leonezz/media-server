@@ -100,7 +100,7 @@ pub enum FrameSyntax {
         /// First coded OBU of the preceding TU on this uninterrupted assembly branch.
         previous: Option<SubUnitId>,
         header: Av2ObuHeader,
-        /// The effective LCR role at this instruction, including ambiguity.
+        /// The effective LCR or container role at this instruction, including ambiguity.
         auxiliary_plane: Option<AuxiliaryPlane>,
         output: Av2Output,
         order_hint: Option<u16>,
@@ -1186,6 +1186,22 @@ impl AssemblyIndex {
             }
         }
         Some(begin..self.frames.len())
+    }
+
+    /// Bind a matching sample-entry plane to a just-attached AV2 instruction.
+    /// The LCR remains authoritative if there was no direct declaration.
+    pub(super) fn bind_av2_plane(&mut self, index: usize, plane: AuxiliaryPlane) {
+        let FrameSyntax::Av2 {
+            auxiliary_plane, ..
+        } = &mut self.frames[index].syntax
+        else {
+            unreachable!("index returned by attach_av2")
+        };
+        *auxiliary_plane = Some(if auxiliary_plane.is_some_and(|role| role != plane) {
+            AuxiliaryPlane::Conflicting
+        } else {
+            plane
+        });
     }
 
     pub(crate) fn project(

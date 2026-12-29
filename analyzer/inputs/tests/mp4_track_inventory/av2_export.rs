@@ -839,6 +839,109 @@ fn complete_av2_distinguishes_a_missing_property_target_from_a_missing_picture()
     );
 }
 
+fn direct_pixels(payload: &[u8], color: Option<(u16, bool)>) -> SampleEntry {
+    let mut entry = layered_entry(None, false, color);
+    let SampleEntry::Av2 { pixi, .. } = &mut entry else {
+        unreachable!()
+    };
+    *pixi = Some(mp4_formats::boxes::Av2PixelInformationBox::decode_exact(payload).unwrap());
+    entry
+}
+
+#[test]
+fn direct_depth_follows_the_selected_stream_through_renumbering_and_sparse_redisplay() {
+    let entry = direct_pixels(&[0, 0, 0, 1, 1, 8, 0xc0], None);
+    // Omit the X0 delta in the middle sample. Its only instruction is
+    // X1, which becomes the direct layer only after the next MSDO.
+    let samples = [&CLOSED[2..89], &CLOSED[101..112], &CLOSED[114..203]];
+    let s = layered_file(entry.clone(), &samples, &[1, 3]);
+    let ids = sample_ids(&s);
+    let graph = s.presentation();
+    assert_eq!(graph.displays().len(), 5, "{:?}", s.diagnostics);
+    let direct: Vec<_> = ids
+        .iter()
+        .map(|&id| s.mp4_record(id).unwrap().av2_direct_layer)
+        .collect();
+    assert_eq!(direct, [Some((0, 0)), None, Some((1, 0))]);
+    for (event, is_depth) in graph
+        .displays()
+        .iter()
+        .zip([true, false, false, true, false])
+    {
+        let role = is_depth.then_some(AuxiliaryPlane::Depth);
+        assert_eq!(graph.auxiliary_plane(event.id), role);
+        assert_eq!(graph.picture_plane(event.target.unwrap()), role);
+    }
+    for (id, primary) in ids.into_iter().zip([1, 2, 4]) {
+        assert_eq!(
+            graph.default_display(id).unwrap().id,
+            graph.displays()[primary].id
+        );
+    }
+    // X0 explicitly shows its preceding picture again, with no X1 frame
+    // present. Use the original layer numbering throughout this sequence.
+    let s = layered_file(entry, &[&SEF[2..87], &SEF[89..110], &SEF[162..166]], &[1]);
+    let graph = s.presentation();
+    assert_eq!(graph.displays().len(), 5, "{:?}", s.diagnostics);
+    let shown = &graph.displays()[4];
+    assert!(graph.is_explicit_redisplay(shown.id));
+    assert_eq!(shown.target, graph.displays()[2].target);
+    assert_eq!(graph.auxiliary_plane(shown.id), Some(AuxiliaryPlane::Depth));
+    assert!(graph.default_display(sample_ids(&s)[2]).is_none());
+}
+
+#[test]
+fn only_a_matching_full_resolution_channel_describes_the_direct_embedded_layer() {
+    // Both M0 and M1 are monochrome. Omit CI from the AVM sample for MP4.
+    let raw = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-mono-edge.obu");
+    let key = [&raw[2..8], &raw[17..116]].concat();
+    for (bits, position, role) in [
+        (8, 5, Some(AuxiliaryPlane::Depth)),
+        (8, 6, None),  // reserved FULL position
+        (10, 0, None), // the active sequence is 8-bit
+    ] {
+        let mut entry = direct_pixels(&[0, 0, 0, 1, 1, bits, 0xc2, position], None);
+        let SampleEntry::Av2 { visual, .. } = &mut entry else {
+            unreachable!()
+        };
+        *visual = VisualSampleEntryHeader::new(52, 68);
+        let s = layered_file(entry, &[&key, &raw[118..188]], &[1]);
+        let graph = s.presentation();
+        assert_eq!(graph.displays().len(), 4, "{:?}", s.diagnostics);
+        for (i, event) in graph.displays().iter().enumerate() {
+            let expected = if i % 2 == 0 { role } else { None };
+            assert_eq!(graph.auxiliary_plane(event.id), expected);
+            assert_eq!(graph.picture_plane(event.target.unwrap()), expected);
+        }
+        assert_eq!(
+            s.diagnostics
+                .iter()
+                .any(|issue| issue.code == "MP4_AV2_PIXI"),
+            bits != 8
+        );
+    }
+}
+
+#[test]
+fn a_partial_or_multichannel_pixi_cannot_identify_an_auxiliary_plane() {
+    // X0 is 4:2:0. Its direct declaration cannot identify a role for
+    // that entire image or for the monochrome X1 beside it.
+    for payload in [
+        &[0, 0, 0, 1, 1, 8, 0xc0][..],
+        &[0, 0, 0, 1, 3, 8, 8, 8, 0xc0, 0xc0, 0xc0],
+        &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0xc0],
+    ] {
+        let entry = direct_pixels(payload, Some((1, true)));
+        let s = layered_file(entry, &[&RESTART[2..291]], &[1]);
+        let graph = s.presentation();
+        assert_eq!(graph.displays().len(), 2, "{:?}", s.diagnostics);
+        for event in graph.displays() {
+            assert_eq!(graph.auxiliary_plane(event.id), None);
+            assert_eq!(graph.picture_plane(event.target.unwrap()), None);
+        }
+    }
+}
+
 #[test]
 fn sparse_monochrome_x1_does_not_receive_x0_pixel_properties() {
     let s = layered_file(

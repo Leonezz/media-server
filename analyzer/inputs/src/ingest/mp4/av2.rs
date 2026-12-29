@@ -2,10 +2,12 @@
 //! bytes have no temporal delimiter, and any external OBUs live in stsd.
 use std::{collections::HashMap, ops::Range};
 
+use analyzer_core::presentation::AuxiliaryPlane;
 use codec_av2::{
     assembly::{Av2LocatedObu, Av2TemporalAssembler, Av2TemporalUnit},
     content::Av2Color,
     obu::Av2Obu,
+    seq::Av2ChromaFormat,
 };
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
@@ -19,7 +21,9 @@ use mp4_adapter::{
     },
 };
 use mp4_formats::{
-    boxes::{Av2CodecConfiguration, Av2PixelInformationBox, FileTypeBox, SampleEntry},
+    boxes::{
+        Av2CodecConfiguration, Av2PixelInformationBox, FileTypeBox, PixelChannelId, SampleEntry,
+    },
     fourcc::FourCC,
 };
 use wire_codec::WireDecode;
@@ -98,6 +102,25 @@ pub(super) struct Description {
     pub pasp: Option<mp4_formats::boxes::PixelAspectRatioBox>,
     pub width: u16,
     pub height: u16,
+}
+
+// AV2-ISOBMFF §3.2.3.2 permits these channels without an embedded-layer
+// declaration. Only a single channel can establish the whole plane's role.
+fn direct_auxiliary(pixi: &Av2PixelInformationBox) -> Option<AuxiliaryPlane> {
+    let [channel] = pixi.channels() else {
+        return None;
+    };
+    if channel
+        .subsampling
+        .is_some_and(|grid| !grid.is_full_resolution())
+    {
+        return None;
+    }
+    match channel.channel_idc {
+        PixelChannelId::Alpha => Some(AuxiliaryPlane::Alpha),
+        PixelChannelId::Depth => Some(AuxiliaryPlane::Depth),
+        _ => None,
+    }
 }
 
 pub(super) struct State {
@@ -601,6 +624,8 @@ impl Track {
                 )
                 .is_ok();
         }
+        let direct_pixels = record.av2_direct_layer.zip(desc.pixi.as_ref());
+        let valid_pixels = pixel_error.is_none();
         let id =
             self.index_record_with_units(draft, record, sample, Some(Units::Sample(tu.obus())));
         let units = &draft.frames[id.0 as usize].sub_units;
@@ -694,6 +719,35 @@ impl Track {
                     init: record.init.0,
                 }
             })?;
+        if let Some((physical, pixi)) = direct_pixels
+            && let Some(plane) = direct_auxiliary(pixi)
+        {
+            // Keep sparse or renumbered streams separate. A depth or opacity
+            // component in a multi-plane image cannot classify the whole image.
+            for (index, frame) in added.clone().zip(tu.frames()) {
+                let header = frame.header();
+                let sequence = &frame.config().syntax().prefix;
+                if (header.xlayer_id(), header.mlayer_id()) != physical {
+                    continue;
+                }
+                let role = if !valid_pixels && pixi.validate_layer(frame).is_err() {
+                    // A grid or precision mismatch proves no role. A valid
+                    // channel contradicting a signalled LCR is ambiguous.
+                    if pixi.validate_sequence(sequence).is_err() {
+                        continue;
+                    }
+                    AuxiliaryPlane::Conflicting
+                } else if sequence.chroma_format_idc == Av2ChromaFormat::Monochrome {
+                    plane
+                } else {
+                    continue;
+                };
+                draft
+                    .container_configs
+                    .video_assembly
+                    .bind_av2_plane(index, role);
+            }
+        }
         // The creation of the physical sample above precedes this commit.
         // Only a complete, supported and independently decodable TU can
         // promote the track, irrespective of stss and sample flags.

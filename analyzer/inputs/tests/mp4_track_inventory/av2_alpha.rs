@@ -2,6 +2,7 @@
 //! for the composition even if each sample can be read independently.
 
 use super::*;
+use analyzer_inputs::presentation::AuxiliaryPlane;
 use analyzer_inputs::{ExportRange, Inputs, record_preview_compatible};
 use mp4_adapter::{
     demux::{Mp4DemuxConfig, Mp4Demuxer},
@@ -436,6 +437,17 @@ fn the_active_lcr_must_identify_alpha_if_it_declares_an_embedded_layer() {
         assert_eq!(has_issue(&s, "MP4_AV2_PIXI"), !valid, "{:?}", s.diagnostics);
         assert_eq!(s.mp4_av2_alpha(TrackId(1)).unwrap().valid, valid);
         assert_eq!(s.mp4_av2_alpha(TrackId(0)).unwrap().valid, valid);
+        let graph = s.presentation();
+        let role = if valid {
+            AuxiliaryPlane::Alpha
+        } else {
+            AuxiliaryPlane::Conflicting
+        };
+        assert_eq!(graph.auxiliary_plane(graph.displays()[1].id), Some(role));
+        assert_eq!(
+            graph.picture_plane(graph.displays()[1].target.unwrap()),
+            Some(role)
+        );
         let status = s.mp4_record(pictures[1].record).unwrap().status;
         assert_eq!(
             status,
@@ -521,6 +533,22 @@ fn synchronous_alpha_follows_the_colour_track_even_outside_the_selected_records(
         .unwrap()
         .auxiliary_sample(sample.id)
         .unwrap();
+    let graph = original.presentation();
+    assert_eq!(original.mp4_av2_preview_alpha(sample.id), Some(mask));
+    let colour_display = graph.default_display(sample.id).unwrap();
+    assert_eq!(graph.auxiliary_plane(colour_display.id), None);
+    assert!(graph.default_display(mask).is_none());
+    // Just as the compositor does, use the explicit mask instruction.
+    let alpha = graph
+        .actions_for_record(mask)
+        .find_map(|a| graph.instruction_display(a.id))
+        .unwrap();
+    assert_eq!(original.display_clock_record(alpha.id), Some(mask));
+    assert_eq!(graph.auxiliary_plane(alpha.id), Some(AuxiliaryPlane::Alpha));
+    assert_eq!(
+        graph.picture_plane(alpha.target.unwrap()),
+        Some(AuxiliaryPlane::Alpha)
+    );
     assert!(record_preview_compatible(&original, sample));
     assert!(!record_preview_compatible(
         &original,
