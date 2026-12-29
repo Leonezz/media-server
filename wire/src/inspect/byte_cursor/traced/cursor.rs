@@ -338,6 +338,18 @@ impl ByteCursor for InspectByteReader {
         self.try_map_quic_varint(field, Ok)
     }
 
+    fn utf8_uint(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
+        self.try_map_utf8_uint(field, Ok)
+    }
+    fn try_map_utf8_uint<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u64) -> Result<T, E>,
+    {
+        self.read_mapped_varint(field, BitCoding::Utf8Uint, |r| r.read_utf8_uint(), map)
+    }
+
     fn vi64(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
         self.try_map_vi64(field, Ok)
     }

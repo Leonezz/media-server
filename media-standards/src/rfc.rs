@@ -211,6 +211,7 @@ rfcs! {
     (RFC9605, 9605, "2024-08", "Secure Frame (SFrame): Lightweight Authenticated Encryption for Real-Time Media"),
     (RFC9626, 9626, "2025-03", "Video Frame Marking RTP Header Extension"),
     (RFC9628, 9628, "2025-03", "RTP Payload Format for VP9 Video"),
+    (RFC9639, 9639, "2024-12", "Free Lossless Audio Codec (FLAC)"),
     (RFC9695, 9695, "2025-03", "The 'haptics' Top-Level Media Type"),
     (RFC9725, 9725, "2025-03", "WebRTC-HTTP Ingestion Protocol (WHIP)"),
     (RFC9751, 9751, "2025-03", "Closing the RTP Payload Format Media Types Registry"),

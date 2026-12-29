@@ -124,6 +124,8 @@ pub trait ByteCursor {
     fn uleb128_bounded(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64>;
     fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
     fn vi64(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
+    /// An integer in the 36-bit extended UTF-8 code of RFC 9639 §9.1.5.
+    fn utf8_uint(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
 
     /// Keep the encoded value and field span when a narrower domain rejects it.
     fn try_map_uleb128_bounded<T, E, F>(
@@ -138,6 +140,15 @@ pub trait ByteCursor {
         F: FnOnce(u64) -> Result<T, E>,
     {
         map(self.uleb128_bounded(field, max_bytes)?)
+    }
+
+    fn try_map_utf8_uint<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(u64) -> Result<T, E>,
+    {
+        map(self.utf8_uint(field)?)
     }
 
     fn try_map_vi64<T, E, F>(&mut self, field: FieldSpec, map: F) -> Result<T, E>

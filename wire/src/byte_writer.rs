@@ -202,6 +202,22 @@ impl<'a> ByteWriter<'a> {
         }
     }
 
+    /// Encode an unsigned number in the shortest extended UTF-8 form
+    /// (RFC 9639 §9.1.5). Reject values wider than 36 bits before writing.
+    pub fn write_utf8_uint(&mut self, value: u64) -> WireCodecResult<()> {
+        let width = crate::byte_reader::utf8_uint_len(value)?;
+        if width == 1 {
+            self.write_u8(value as u8);
+        } else {
+            let prefix = u8::MAX << (8 - width);
+            self.write_u8(prefix | (value >> (6 * (width - 1))) as u8);
+            for index in (0..width - 1).rev() {
+                self.write_u8(0x80 | ((value >> (6 * index)) as u8 & 0x3f));
+            }
+        }
+        Ok(())
+    }
+
     /// Encode a MOQT vi64 in its shortest form, including the nine-octet escape.
     pub fn write_vi64(&mut self, value: u64) {
         self.buf.put_slice(vi64_bytes(value, &mut [0; 9]));
