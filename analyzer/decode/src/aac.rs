@@ -1473,6 +1473,40 @@ mod tests {
     }
 
     #[test]
+    fn ssr_gain_locations_refer_to_the_raw_packet_even_when_truncated() {
+        use wire_codec::{BitHit, NodeStatus, SyntaxValue};
+        let long = &[0x01, 0x68, 0x00, 0x84, 0x22, 0xa0, 0x07, 0xfe, 0x1c][..];
+        let s = configured_flv(&[0x19, 0x88], [long, &long[..7]]);
+        for (id, path, start, end, status) in [
+            (1, "adjustments[1].aloccode", 57, 62, NodeStatus::Ok),
+            (2, "adjustments[1].alevcode", 53, 56, NodeStatus::Truncated),
+        ] {
+            let frame = s.frame(FrameId(id)).unwrap();
+            let unit = s.sub_unit(frame.sub_units[0]).unwrap();
+            let view = inspect_unit(&s, unit, None, &mut || false).unwrap();
+            let field = view.tree.find_by_path(path).unwrap();
+            assert_eq!(field.status, status);
+            assert_eq!(field.span.start.to_wire_bits(), start);
+            assert_eq!(field.span.end.to_wire_bits(), end);
+            assert_eq!(
+                view.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+            assert_eq!(
+                view.error_message.is_some(),
+                status == NodeStatus::Truncated
+            );
+            if status == NodeStatus::Ok {
+                assert_eq!(field.value, SyntaxValue::UInt(31));
+                let expanded = audio::expanded_unit(&s, frame.id);
+                let original = expanded.tree.find_by_path(path).unwrap();
+                assert_eq!(original.span, field.span);
+                assert_eq!(original.value, field.value);
+            }
+        }
+    }
+
+    #[test]
     fn ltp_control_inspection_is_available_without_a_renderer() {
         use wire_codec::{BitHit, NodeStatus, SyntaxValue};
         let pair = &[

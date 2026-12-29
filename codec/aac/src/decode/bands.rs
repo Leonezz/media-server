@@ -1,4 +1,4 @@
-//! ISO/IEC 14496-3 Tables 4.73–4.85 and 4.103. Band starts are in
+//! ISO/IEC 14496-3 Tables 4.73–4.85, 4.103 and 4.157. Band starts are in
 //! spectral lines. A shortened transform ends at line 960 or 120.
 
 use crate::raw_data_block::AacCoreConfig;
@@ -34,17 +34,20 @@ impl Bands {
                 tns_limit,
             };
         }
-        let (long_starts, short_starts, tns_long, tns_short) = match config.sample_rate() {
-            96000 | 88200 => (LONG_96, SHORT_96, 31, 9),
-            64000 => (LONG_64, SHORT_96, 34, 10),
-            48000 => (LONG_48, SHORT_48, 40, 14),
-            44100 => (LONG_48, SHORT_48, 42, 14),
-            32000 => (LONG_32, SHORT_48, 51, 14),
-            24000 | 22050 => (LONG_24, SHORT_24, 46, 14),
-            16000 | 12000 | 11025 => (LONG_16, SHORT_16, 42, 14),
-            8000 | 7350 => (LONG_8, SHORT_8, 39, 14),
+        // Table 4.157. The scale factors are shared. Each TNS pair
+        // gives the limits for long and short windows, respectively.
+        let (long_starts, short_starts, normal, ssr) = match config.sample_rate() {
+            96000 | 88200 => (LONG_96, SHORT_96, (31, 9), (28, 7)),
+            64000 => (LONG_64, SHORT_96, (34, 10), (27, 7)),
+            48000 => (LONG_48, SHORT_48, (40, 14), (26, 6)),
+            44100 => (LONG_48, SHORT_48, (42, 14), (26, 6)),
+            32000 => (LONG_32, SHORT_48, (51, 14), (26, 6)),
+            24000 | 22050 => (LONG_24, SHORT_24, (46, 14), (29, 7)),
+            16000 | 12000 | 11025 => (LONG_16, SHORT_16, (42, 14), (23, 8)),
+            8000 | 7350 => (LONG_8, SHORT_8, (39, 14), (19, 7)),
             _ => unreachable!("validated general audio configuration"),
         };
+        let (tns_long, tns_short) = if config.is_ssr() { ssr } else { normal };
         let (starts, lines, tns_limit) = if short {
             (short_starts, config.samples_per_frame() / 8, tns_short)
         } else {

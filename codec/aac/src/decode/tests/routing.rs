@@ -257,8 +257,8 @@ fn in_band_program_is_realigned_for_asc_and_routes_by_tag_across_blocks() {
 }
 
 #[test]
-fn predictive_profiles_require_matching_program_types_in_the_asc_and_raw_block() {
-    for profile in [ObjectType::AACMain, ObjectType::AACLTP] {
+fn non_lc_profiles_require_matching_program_types_in_the_asc_and_raw_block() {
+    for profile in [ObjectType::AACMain, ObjectType::AACSSR, ObjectType::AACLTP] {
         check_program_profile(profile);
     }
 }
@@ -359,8 +359,8 @@ fn reject_unroutable_or_repeated_program_channels() {
 }
 
 #[test]
-fn an_lfe_rejects_main_and_long_term_prediction_at_the_presence_bit() {
-    for profile in [0x09, 0x21] {
+fn an_lfe_rejects_prediction_at_the_presence_bit() {
+    for profile in [0x09, 0x19, 0x21] {
         check_lfe_prediction(profile);
     }
 }

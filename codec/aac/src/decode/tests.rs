@@ -5,6 +5,7 @@ mod ld_sbr;
 mod prediction;
 mod routing;
 mod spatial;
+mod ssr;
 
 use std::{collections::VecDeque, f64::consts::PI};
 
@@ -19,6 +20,27 @@ use crate::raw_data_block::RawDataBlockUnit;
 // Table 4.A.2, tuple index 67 (10000) is (+1, 0, 0, 0). A single
 // long sine window, global gain 180, one band, no tools or deltas.
 const SINGLE: &[u8] = &[0x01, 0x68, 0x00, 0x84, 0x21, 0x0e];
+
+fn reader(header: &[u8]) -> RawInspector {
+    RawInspector::try_new(&AudioSpecificConfig::parse(header).unwrap()).unwrap()
+}
+
+fn parse(inspector: &RawInspector, data: Bytes) -> Result<RawDataBlock, DecodeError> {
+    let mut source = ByteReader::from_bytes(data);
+    let block = RawDataBlock::decode_wire_with(&mut source, inspector)?;
+    assert_eq!(source.remaining(), 0);
+    Ok(block)
+}
+
+fn check_raw(inspector: &RawInspector, data: &'static [u8]) -> RawDataBlock {
+    let bytes = Bytes::from_static(data);
+    let plain = parse(inspector, bytes.clone()).unwrap();
+    let report = inspector.inspect(bytes);
+    check_tree(&report.tree, data.len());
+    let block = report.parsed.unwrap();
+    assert_eq!(plain.channels, block.channels);
+    block
+}
 
 fn config(layout: u8, small: bool) -> AacCoreConfig {
     let asc =

@@ -37,6 +37,7 @@ pub struct AacCoreConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoreProfile {
     Main,
+    Ssr,
     Ltp,
     Lc {
         output_rate: Option<u32>,
@@ -55,6 +56,7 @@ impl CoreProfile {
         match self {
             Self::Main => Some(ObjectType::AACMain),
             Self::Lc { .. } => Some(ObjectType::AACLC),
+            Self::Ssr => Some(ObjectType::AACSSR),
             Self::Ltp => Some(ObjectType::AACLTP),
             Self::Ld | Self::Eld { .. } => None,
         }
@@ -108,6 +110,10 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
     type Error = AacCoreConfigError;
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
+        // The gain controls can be inspected without an SSR filterbank.
+        if asc.audio_object_type == AudioObjectType::AACSSR {
+            return Err(AacCoreConfigError::Profile);
+        }
         let core = Self::grammar(asc)?;
         if let Some(spatial) = core.spatial() {
             spatial.check_render(core)?;
@@ -119,31 +125,28 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 impl AacCoreConfig {
     /// Shared entry for the syntax reader and the synthesis capability check.
     pub(crate) fn grammar(asc: &AudioSpecificConfig) -> Result<Self, AacCoreConfigError> {
-        if !matches!(
-            asc.audio_object_type,
-            AudioObjectType::AACMain | AudioObjectType::AACLC | AudioObjectType::AACLTP
-        ) {
+        let kind = asc.audio_object_type;
+        if !RawDataBlockPrefix::matches_config(asc) {
             return Self::ordered(low_delay::layout(asc)?);
         }
         let SpecificConfig::Ga(ga) = &asc.specific_config else {
             return Err(AacCoreConfigError::Profile);
         };
+        asc.check_ssr().map_err(|_| AacCoreConfigError::Profile)?;
         if ga.depends_on_core_coder {
             return Err(AacCoreConfigError::CoreCoder);
         }
         let sample_rate = Self::indexed_core_rate(asc)?;
         let layout = asc.channel_configuration;
-        let profile = if asc.audio_object_type == AudioObjectType::AACLC {
-            Self::lc_profile(asc, sample_rate)?
-        } else {
-            if asc.signals_outer_extension() || asc.ep_config.is_some() {
+        let profile = match kind {
+            AudioObjectType::AACLC => Self::lc_profile(asc, sample_rate)?,
+            _ if asc.signals_outer_extension() || asc.ep_config.is_some() => {
                 return Err(AacCoreConfigError::Profile);
             }
-            if asc.audio_object_type == AudioObjectType::AACMain {
-                CoreProfile::Main
-            } else {
-                CoreProfile::Ltp
-            }
+            AudioObjectType::AACMain => CoreProfile::Main,
+            AudioObjectType::AACSSR => CoreProfile::Ssr,
+            AudioObjectType::AACLTP => CoreProfile::Ltp,
+            _ => return Err(AacCoreConfigError::Profile),
         };
         let routing = if layout == 0 {
             let pce = ga
@@ -195,6 +198,12 @@ impl AacCoreConfig {
     /// AAC Main updates its frequency predictors even when a mask is absent.
     pub const fn is_main(self) -> bool {
         matches!(self.profile, CoreProfile::Main)
+    }
+
+    /// SSR uses four PQF subbands and a separate gain control syntax.
+    #[cfg(feature = "decode")]
+    pub(crate) const fn is_ssr(self) -> bool {
+        matches!(self.profile, CoreProfile::Ssr)
     }
 
     /// AAC LTP uses an independent time-domain history per channel.
@@ -259,7 +268,9 @@ impl AacCoreConfig {
         match self.profile {
             CoreProfile::Ld => Some(LowDelayProfile::Ld),
             CoreProfile::Eld { .. } => Some(LowDelayProfile::Eld),
-            CoreProfile::Main | CoreProfile::Ltp | CoreProfile::Lc { .. } => None,
+            CoreProfile::Main | CoreProfile::Ssr | CoreProfile::Ltp | CoreProfile::Lc { .. } => {
+                None
+            }
         }
     }
 

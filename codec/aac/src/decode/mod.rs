@@ -42,7 +42,8 @@ pub use sbr::{
 pub use syntax::{
     CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType,
     LongTermPrediction, LtpCoefficient, LtpLag, MainPrediction, Prediction, PredictorResetGroup,
-    RawDataBlock, RawInspector, spatial,
+    RawDataBlock, RawInspector, SsrAdjustment, SsrGainBand, SsrGainControl, SsrGainWindow,
+    SsrLevel, SsrLocation, spatial,
 };
 
 /// Which extension state a cold parser could not recover from this block.
@@ -252,6 +253,9 @@ pub struct ChannelEvidence {
     pub prediction: Prediction,
     pub window_groups: Vec<u8>,
     pub tns_filters: Vec<TnsFilter>,
+    /// Per-channel SSR gain changes. A transmitted zero-band control is
+    /// distinct from an absent gain_control_data_present flag.
+    pub gain_control: Option<SsrGainControl>,
     pub pulses: u8,
     /// One entry per window and scalefactor band, in transmission order.
     pub bands: Vec<BandEvidence>,

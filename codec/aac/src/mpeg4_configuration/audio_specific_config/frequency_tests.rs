@@ -313,3 +313,34 @@ fn outer_and_nested_extension_selectors_are_checked_before_output() {
     invalid.extension_channel_configuration = None;
     reject_before_write(invalid);
 }
+
+#[test]
+fn ssr_only_allows_the_full_frame_and_checks_typed_changes_before_writing() {
+    let invalid = [0x19, 0x8c];
+    let report = AudioSpecificConfig::inspect_slice(&invalid);
+    let field = report.tree.find_by_path("frame_length_flag").unwrap();
+    assert_eq!(field.span.start.to_wire_bits(), 13);
+    assert_eq!(field.span.end.to_wire_bits(), 14);
+    assert_eq!(field.status, NodeStatus::Invalid);
+    assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+    for error in [
+        AudioSpecificConfig::parse(&invalid).unwrap_err(),
+        report.parsed.unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            AACCodecError::InvalidSyntax("AAC SSR requires frameLengthFlag = 0")
+        ));
+    }
+    let mut asc = AudioSpecificConfig::parse(&[0x19, 0x88]).unwrap();
+    assert_eq!(asc.output_samples_per_frame(), Some(1024));
+    assert_eq!(&asc.to_bytes().unwrap()[..], &[0x19, 0x88]);
+    let SpecificConfig::Ga(ga) = &mut asc.specific_config else {
+        unreachable!()
+    };
+    ga.frame_length_flag = true;
+    assert_eq!(asc.output_samples_per_frame(), None);
+    assert_eq!(asc.output_channels(), None);
+    assert!(AacCoreConfig::grammar(&asc).is_err());
+    reject_before_write(asc);
+}

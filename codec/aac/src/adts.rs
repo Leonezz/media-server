@@ -295,6 +295,7 @@ impl AdtsHeader {
                 "ADTS only supports AAC audio object types 1..=4",
             ));
         }
+        asc.check_ssr()?;
         asc.sbr_frequency()?;
         let sfi = asc.sampling_frequency.as_indexed().ok_or_else(|| {
             if let SamplingFrequency::Reserved(_) = asc.sampling_frequency {
