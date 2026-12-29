@@ -1,7 +1,7 @@
 //! H.266 V4 §§7.4.2.4 and 8.3.1. Assemble a projected OLS in decoding
 //! order. Parameter slots are shared, but CLVS and POC history are per layer.
 use super::{
-    Arc, DepthBindings, MaskInput, MaskTargets, Picture, SdiBinding, Sequence,
+    Arc, DepthBindings, OutputSignals, Picture, PictureTargets, SdiBinding, Sequence,
     VvcAccessUnitAssembler, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, VvcConfig,
     VvcLayerId, VvcNalUnit, VvcNaluType, VvcOperatingPoint, VvcPictureHeader, VvcSliceHeader,
     VvcSliceType, aud_unit, check_aud_slice, same_vps_content,
@@ -29,7 +29,7 @@ struct Entry {
 #[derive(Clone, Debug)]
 pub struct VvcLayeredAccessUnit<T = ()> {
     sdi: SdiBinding,
-    masks: MaskTargets,
+    targets: PictureTargets,
     depth: DepthBindings,
     timing: TimingIndex,
     units: Vec<(VvcNalUnit, T)>,
@@ -61,18 +61,23 @@ impl<T> VvcLayeredAccessUnit<T> {
     /// Local whole-picture OMI in this projected AU's units() array and
     /// the logical RBSP payload byte offset in the carrier NAL.
     pub fn object_mask_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
-        self.masks.update(layer, false)
+        self.targets.masks.update(layer, false)
+    }
+    /// Whole-picture AR update in this projected AU only. Returns the
+    /// complete AU's NAL index and the logical RBSP payload byte offset.
+    pub fn annotated_regions_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.regions.update(layer, false)
     }
     pub(crate) fn mask_geometry(&self) -> super::MaskGeometry {
         super::MaskGeometry::new(&self.sdi, self.pictures().map(|pu| pu.config()))
     }
-    pub(crate) fn mask_input<'a>(
+    pub(crate) fn output_signals<'a>(
         &'a self,
-        layer: VvcLayerId,
+        config: &VvcConfig,
         geometry: &'a super::MaskGeometry,
-    ) -> MaskInput<'a> {
-        let mut input = self.masks.input(layer, &self.units, &self.sdi);
-        input.geometry = Some(geometry);
+    ) -> OutputSignals<'a> {
+        let mut input = self.targets.signals(config, &self.units, &self.sdi);
+        input.masks.geometry = Some(geometry);
         input
     }
     /// Whole-picture DRI effective for this layer in the selected stream.
@@ -95,7 +100,7 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn pictures(&self) -> impl ExactSizeIterator<Item = VvcPictureUnit<'_, T>> {
         self.entries.iter().map(|entry| VvcPictureUnit {
             sdi: &self.sdi,
-            masks: &self.masks,
+            targets: &self.targets,
             depth: &self.depth,
             units: &self.units[entry.range.clone()],
             entry,
@@ -158,7 +163,7 @@ impl<T> VvcLayeredAccessUnit<T> {
 #[derive(Debug)]
 pub struct VvcPictureUnit<'a, T = ()> {
     sdi: &'a SdiBinding,
-    masks: &'a MaskTargets,
+    targets: &'a PictureTargets,
     depth: &'a DepthBindings,
     units: &'a [(VvcNalUnit, T)],
     entry: &'a Entry,
@@ -208,7 +213,12 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// projected AU, even when another PU carries the nested declaration.
     /// The byte offset is relative to the carrier NAL's logical RBSP.
     pub fn object_mask_update(&self) -> Option<(usize, u32)> {
-        self.masks.update(self.layer_id(), false)
+        self.targets.masks.update(self.layer_id(), false)
+    }
+    /// Local whole-picture AR only. The NAL index addresses the entire
+    /// projected AU. The offset addresses its carrier NAL's logical RBSP.
+    pub fn annotated_regions_update(&self) -> Option<(usize, u32)> {
+        self.targets.regions.update(self.layer_id(), false)
     }
     pub fn config(&self) -> &'a VvcConfig {
         &self.entry.picture.config
@@ -480,7 +490,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         let position = VvcAssemblyPosition(Arc::new(()));
         Ok(VvcLayeredAccessUnit {
             sdi: au.sdi,
-            masks: au.masks,
+            targets: au.targets,
             depth: au.depth,
             timing,
             units,

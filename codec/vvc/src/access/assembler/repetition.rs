@@ -5,11 +5,14 @@ mod declarations;
 mod depth;
 mod masks;
 mod regions;
+mod targets;
 mod timing;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
+pub(in crate::access) use masks::MaskPicture;
 pub(crate) use masks::{MaskGeometry, MaskInput};
-pub(in crate::access) use masks::{MaskPicture, MaskTargets};
+pub(crate) use targets::OutputSignals;
+pub(in crate::access) use targets::PictureTargets;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
 use crate::{
@@ -296,8 +299,8 @@ impl CvsNesting {
         let mut au = AuSei::new(layers, single, same_timing, map);
         au.nesting = current;
         // Nested signalling can target a whole CVS. Only an actual PU
-        // in this AU supplies a primary or auxiliary mask picture.
-        au.masks = MaskTargets::new(present);
+        // in this AU has a picture subject to an output decision.
+        au.targets = PictureTargets::new(present);
         au
     }
 
@@ -486,7 +489,7 @@ impl DrapTargets {
 
 pub(in crate::access) struct AuSei<'a> {
     nesting: CvsNesting,
-    masks: MaskTargets,
+    targets: PictureTargets,
     regions: regions::RegionBounds,
     depth: depth::Updates,
     same_timing: bool,
@@ -501,7 +504,7 @@ pub(in crate::access) struct AuSei<'a> {
 pub(in crate::access) struct CheckedSei {
     pub nesting: CvsNesting,
     pub drap: DrapTargets,
-    pub masks: MaskTargets,
+    pub targets: PictureTargets,
     pub regions: regions::RegionBounds,
 }
 
@@ -529,7 +532,7 @@ impl<'a> AuSei<'a> {
         Self {
             same_timing,
             nesting: CvsNesting::default(),
-            masks: MaskTargets::default(),
+            targets: PictureTargets::default(),
             regions: regions::RegionBounds::default(),
             depth: depth::Updates::default(),
             timing: timing::AuTiming::new(map, cvs_layers, single),
@@ -605,7 +608,7 @@ impl<'a> AuSei<'a> {
         Ok(CheckedSei {
             nesting: self.nesting,
             drap: self.drap,
-            masks: self.masks,
+            targets: self.targets,
             regions: self.regions,
         })
     }
@@ -704,23 +707,20 @@ impl<'a> AuSei<'a> {
             if let Some(info) = messages.dependent_rap_at(header, offset) {
                 self.drap.insert(layers, whole, ids, index, info);
             }
-            if let Some(info) = messages.annotated_regions_at(header, offset)
-                && let Some(summary) = info.summary()
-            {
-                self.regions
-                    .observe(&mut self.nesting.region_format, summary, whole, raw)?;
+            let source = Source {
+                raw,
+                kept: index,
+                offset,
+            };
+            if let Some(info) = messages.annotated_regions_at(header, offset) {
+                if let Some(summary) = info.summary() {
+                    self.regions
+                        .observe(&mut self.nesting.region_format, summary, whole, raw)?;
+                }
+                self.targets.regions.insert(layers, whole, source, header);
             }
             if messages.object_mask_at(header, offset).is_some() {
-                self.masks.insert(
-                    layers,
-                    whole,
-                    Source {
-                        raw,
-                        kept: index,
-                        offset,
-                    },
-                    header,
-                );
+                self.targets.masks.insert(layers, whole, source, header);
             }
             // An externally delimited, unbound AU supplies no CLVS
             // history or active subpicture counts to carry forward.

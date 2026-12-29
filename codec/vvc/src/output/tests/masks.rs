@@ -383,7 +383,7 @@ fn removing_the_sdi_carrier_does_not_prove_a_missing_primary_association() {
     assert!(au.sdi_update().is_none());
     let mut budget = Budget::default();
     let mut events = Vec::new();
-    Queued::capture(au.mask_input(), layer, &mut budget)
+    Queued::capture(au.output_signals().masks, layer, &mut budget)
         .release(9, &mut None, &mut budget, &mut events)
         .unwrap();
     assert_eq!(events[0].state, VvcMaskState::Unknown);
@@ -440,7 +440,9 @@ fn persisted_mask_checks_the_current_au_geometry_and_ignores_missing_auxiliary_p
     let mut events = Vec::new();
     let base = VvcLayerId::BASE;
     let geo = aus[0].mask_geometry();
-    let input = aus[0].mask_input(base, &geo);
+    let input = aus[0]
+        .output_signals(aus[0].pictures().next().unwrap().config(), &geo)
+        .masks;
     Queued::capture(input, base, &mut budget)
         .release(7, &mut state, &mut budget, &mut events)
         .unwrap();
@@ -449,14 +451,18 @@ fn persisted_mask_checks_the_current_au_geometry_and_ignores_missing_auxiliary_p
     // Cross-check with the actual VTM spatial dimensions. With primary
     // and auxiliary roles reversed the auxiliary picture is larger.
     let larger = spatial[0].mask_geometry();
-    let mut following = aus[1].mask_input(base, &larger);
+    let mut following = aus[1]
+        .output_signals(aus[1].pictures().next().unwrap().config(), &larger)
+        .masks;
     following.layers = 1;
     Queued::capture(following, base, &mut budget)
         .release(8, &mut state, &mut budget, &mut events)
         .unwrap();
     assert_eq!(events[1].state, VvcMaskState::Ignored);
     assert_eq!(events[1].source, source);
-    let restored = aus[2].mask_input(base, &geo);
+    let restored = aus[2]
+        .output_signals(aus[2].pictures().next().unwrap().config(), &geo)
+        .masks;
     Queued::capture(restored, base, &mut budget)
         .release(9, &mut state, &mut budget, &mut events)
         .unwrap();

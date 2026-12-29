@@ -4,7 +4,7 @@ use super::{
     VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
         BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-        DrapTargets, MaskPicture, MaskTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit,
+        DrapTargets, MaskPicture, PictureTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit,
         check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
         pic_size_in_ctbs,
     },
@@ -81,7 +81,7 @@ pub(super) struct PhysicalPu {
 /// picture has already replaced a slot in the splitter.
 pub struct VvcPhysicalAccessUnit<T> {
     pub(super) sdi: SdiBinding,
-    pub(super) masks: MaskTargets,
+    pub(super) targets: PictureTargets,
     pub(super) depth: DepthBindings,
     pub(super) drap: DrapTargets,
     pub(super) crei_active: bool,
@@ -122,7 +122,13 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// Local whole-picture OMI before any discard or rewrite. The NAL
     /// index addresses the entire source AU, followed by its RBSP payload byte offset.
     pub fn object_mask_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
-        self.masks.update(layer, true)
+        self.targets.masks.update(layer, true)
+    }
+
+    /// Whole-picture AR update before extraction or rewriting. Returns
+    /// an index in units() and a logical RBSP payload byte offset.
+    pub fn annotated_regions_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.regions.update(layer, true)
     }
 
     /// Effective whole-picture DRI for this source layer in decoding order.
@@ -483,7 +489,7 @@ impl SourceSequence {
         });
         Ok(VvcPhysicalAccessUnit {
             sdi: self.declarations.sdi.clone(),
-            masks: checked_sei.masks,
+            targets: checked_sei.targets,
             depth,
             drap: checked_sei.drap,
             crei_active: self.declarations.crei_active(),

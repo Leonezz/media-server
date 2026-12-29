@@ -81,7 +81,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
     }
 
     /// As [Self::observe_au], with the picture ID and the original
-    /// SEI for a field pairing or dependent RAP failure. A nested SEI
+    /// SEI for an output-order failure. A nested SEI
     /// can be carried by a different PU in that AU.
     pub fn observe_au_tracked<S>(
         &mut self,
@@ -156,7 +156,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
             let raps = pu.coded_picture().dependent_raps();
             let input = Input {
                 layer,
-                masks: au.mask_input(layer, &geometry),
+                signals: au.output_signals(pu.config(), &geometry),
                 constrained_rasl: pu.coded_picture().constrained_rasl(),
                 field: pu.coded_picture().field(),
                 raps,

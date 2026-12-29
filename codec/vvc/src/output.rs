@@ -8,6 +8,7 @@ mod layered;
 mod masks;
 mod references;
 mod refresh;
+mod regions;
 mod sequence;
 
 use crate::{
@@ -15,12 +16,27 @@ use crate::{
 };
 use dpb::Dpb;
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
-pub use masks::{VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskSource, VvcMaskState};
+pub use masks::{VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState};
 pub use references::{
     VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences,
 };
+pub use regions::{
+    VvcRegionSource, VvcRegions, VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
+};
 pub(crate) use sequence::derive_poc;
 use sequence::{Boundary, Input, Order, Picture, Sequence};
+
+/// Source of a picture declaration, in the stream observed by the DPB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcSeiSource<T> {
+    /// Original target picture, even for an inherited or delayed declaration.
+    pub id: T,
+    /// Index in that picture's entire AU, not the PU. A different layer
+    /// can carry the scalable nesting message.
+    pub nal: usize,
+    /// Logical payload byte offset within that NAL's RBSP.
+    pub rbsp_offset: u32,
+}
 
 /// The SEI responsible for a picture-order failure. Each index is relative
 /// to the complete `units()` of the picture's original access unit.
@@ -32,6 +48,8 @@ pub enum VvcOrderSignal {
     DependentRap(usize),
     /// An OMI whose output-order constraint failed at an actual bump.
     ObjectMask(usize),
+    /// An inherited box outside the cropped area of a released picture.
+    AnnotatedRegions(usize),
 }
 
 /// A bump can diagnose an earlier AU. Carry its exact identity only as
@@ -100,6 +118,10 @@ pub struct VvcOutputBatch<T> {
     /// across before, the current picture and after. Includes continuing
     /// persistence even without a new OMI. Discarded pictures never appear.
     pub object_masks: Vec<VvcMaskOutput<T>>,
+    /// Effective AR declarations in release order, including inherited
+    /// annotations and explicit cancellations. Hidden and discarded PUs
+    /// do not advance the table and never appear here.
+    pub annotated_regions: Vec<VvcRegionsOutput<T>>,
     /// One pair of reference lists per slice, in coded order.
     pub references: Vec<VvcSliceReferences<T>>,
     /// True at the start of a coded layer video sequence.
@@ -121,6 +143,7 @@ impl<T> VvcOutputBatch<T> {
             after: Vec::new(),
             discarded: Vec::new(),
             object_masks: Vec::new(),
+            annotated_regions: Vec::new(),
             references: Vec::with_capacity(slices),
             reset: picture.clvss,
             skipped_rasl: picture.role.recovery == refresh::Recovery::SkippedRasl,
@@ -192,7 +215,7 @@ impl<T: Copy> VvcOutputOrder<T> {
         self.observe_tracked(au, id, |_, _| {})
     }
 
-    /// As [Self::observe], reporting a proven field pairing or dependent RAP
+    /// As [Self::observe], reporting a proven SEI
     /// violation at its original picture ID and SEI. Other failures do not
     /// invent a source or invoke the callback.
     pub fn observe_tracked<S>(
@@ -296,7 +319,7 @@ fn advance<T: Copy>(
     let following = drap::check(sequence, input, &picture, &batch.references, id)?;
     sequence.commit(&picture, &marking)?;
     dpb.mark(&picture, &marking);
-    dpb.store(&picture, id, &mut batch, following, input.masks)?;
+    dpb.store(&picture, id, &mut batch, following, input.signals)?;
     if input.boundary == Boundary::EndOfBitstream {
         dpb.end_bitstream(picture.layer, &mut batch)?;
     }

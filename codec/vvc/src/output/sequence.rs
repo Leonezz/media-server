@@ -49,7 +49,7 @@ pub(super) enum Order {
 }
 
 pub(super) struct Input<'a> {
-    pub masks: crate::access::MaskInput<'a>,
+    pub signals: crate::access::OutputSignals<'a>,
     pub layer: VvcLayerId,
     pub constrained_rasl: bool,
     pub field: Option<(usize, codec_h26x::VvcFieldInfo)>,
@@ -66,7 +66,7 @@ pub(super) struct Input<'a> {
 impl<'a> Input<'a> {
     pub fn single<S>(au: &'a VvcAccessUnit<S>) -> Self {
         Self {
-            masks: au.mask_input(),
+            signals: au.output_signals(),
             layer: au.layer_id(),
             constrained_rasl: au.coded_picture().constrained_rasl(),
             field: au.coded_picture().field(),

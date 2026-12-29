@@ -1,7 +1,7 @@
 //! H.274 §8.33.2. An OMI's persistence, last explicit per-picture update
 //! and first occurrence of an object have three distinct lifetimes. Only
 //! actual output advances these histories. No NAL or label is retained.
-use super::{OutputError, OutputResult, VvcOrderSignal};
+use super::{OutputError, OutputResult, VvcOrderSignal, VvcSeiSource};
 use crate::{
     VvcLayerId,
     access::{MaskGeometry, MaskInput},
@@ -12,20 +12,8 @@ use codec_h26x::{
 };
 use std::{collections::HashMap, sync::Arc};
 
-/// Source of a whole-picture declaration, in the stream observed by the DPB.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VvcMaskSource<T> {
-    /// Original target picture, even for an inherited or delayed declaration.
-    pub id: T,
-    /// Index in that picture's entire AU, not the PU. A different layer
-    /// can carry the scalable nesting message.
-    pub nal: usize,
-    /// Logical payload byte offset within that NAL's RBSP.
-    pub rbsp_offset: u32,
-}
-
-impl<T> VvcMaskSource<T> {
-    fn conflict(self, reason: &'static str) -> OutputError<T> {
+impl<T> VvcSeiSource<T> {
+    fn mask_conflict(self, reason: &'static str) -> OutputError<T> {
         OutputError::Signal {
             id: self.id,
             signal: VvcOrderSignal::ObjectMask(self.nal),
@@ -39,7 +27,7 @@ pub struct VvcMaskOutput<T> {
     /// Picture actually released. May differ from source.id.
     pub id: T,
     /// Local OMI or the persistent declaration effective at this release.
-    pub source: VvcMaskSource<T>,
+    pub source: VvcSeiSource<T>,
     pub state: VvcMaskState<T>,
 }
 
@@ -60,7 +48,7 @@ pub struct VvcMaskPicture<T> {
     pub layer_id: VvcLayerId,
     /// Last explicit update for this auxiliary index, if known. Independent
     /// of whether that OMI persisted to the current picture.
-    pub update: Option<VvcMaskSource<T>>,
+    pub update: Option<VvcSeiSource<T>>,
     /// Some(empty) is an explicit empty mask list. None means unavailable
     /// history or omitted identity detail, never an inferred empty update.
     pub objects: Option<Arc<[VvcMaskIdentity<T>]>>,
@@ -72,7 +60,7 @@ pub struct VvcMaskIdentity<T> {
     pub mask_id: u32,
     /// Proven start of this object. A cancellation or missing history
     /// breaks the proof even if the same numeric identifier recurs.
-    pub origin: Option<VvcMaskSource<T>>,
+    pub origin: Option<VvcSeiSource<T>>,
 }
 
 // One quota for queued IDs and sparse history across all layers, including
@@ -237,7 +225,7 @@ impl Queued {
         events: &mut Vec<VvcMaskOutput<T>>,
     ) -> OutputResult<T, ()> {
         let (source, state) = if let Some((nal, rbsp_offset, action)) = self.local {
-            let source = VvcMaskSource {
+            let source = VvcSeiSource {
                 id,
                 nal,
                 rbsp_offset,
@@ -303,7 +291,7 @@ impl Queued {
 #[derive(Clone, Debug)]
 struct Origin<T> {
     epoch: Arc<()>,
-    source: Option<VvcMaskSource<T>>,
+    source: Option<VvcSeiSource<T>>,
 }
 
 #[derive(Clone, Debug)]
@@ -320,14 +308,14 @@ impl<T: Copy> PlaneHistory<T> {
 
     fn replace(
         &mut self,
-        source: VvcMaskSource<T>,
+        source: VvcSeiSource<T>,
         epoch: &Arc<()>,
         update: &Objects,
         budget: &mut Budget,
     ) -> OutputResult<T, Option<Arc<[VvcMaskIdentity<T>]>>> {
         self.bounds = Some(update.bounds);
         if !self.incomplete && self.len() == 0 && update.bounds.has_continuation {
-            return Err(source.conflict("first object mask in output order is not new"));
+            return Err(source.mask_conflict("first object mask in output order is not new"));
         }
         let Some(ids) = &update.ids else {
             if update.bounds.count == 0 {
@@ -344,7 +332,7 @@ impl<T: Copy> PlaneHistory<T> {
         for &(mask_id, new) in ids {
             let prior = self.ids.as_ref().and_then(|ids| ids.get(&mask_id));
             if !new && !self.incomplete && prior.is_none() {
-                return Err(source.conflict("first object mask in output order is not new"));
+                return Err(source.mask_conflict("first object mask in output order is not new"));
             }
             let origin = if new {
                 Some(source)
@@ -374,8 +362,8 @@ impl<T: Copy> PlaneHistory<T> {
 
 #[derive(Clone, Copy, Debug)]
 enum Persistent<T> {
-    Applied(VvcMaskSource<T>),
-    Unbound(VvcMaskSource<T>, u64),
+    Applied(VvcSeiSource<T>),
+    Unbound(VvcSeiSource<T>, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -410,12 +398,14 @@ impl<T: Copy> History<T> {
 
     fn apply(
         &mut self,
-        source: VvcMaskSource<T>,
+        source: VvcSeiSource<T>,
         updates: &[Plane],
         budget: &mut Budget,
     ) -> OutputResult<T, ()> {
         if !self.signalled && updates.iter().any(|u| u.update.is_none()) {
-            return Err(source.conflict("first OMI in output order inherits an auxiliary mask"));
+            return Err(
+                source.mask_conflict("first OMI in output order inherits an auxiliary mask")
+            );
         }
         if self.planes.is_empty() {
             self.pictures = updates
@@ -438,7 +428,7 @@ impl<T: Copy> History<T> {
             .ne(updates.iter().map(|update| update.layer_id))
         {
             // A public output tracker can receive AUs from separate assemblers.
-            return Err(source.conflict("OMI auxiliary layers changed within a CLVS"));
+            return Err(source.mask_conflict("OMI auxiliary layers changed within a CLVS"));
         }
         // The assembler validated a single SDI mapping and format for
         // this CLVS. Copy descriptors only if a previous output owns them.
@@ -472,7 +462,7 @@ impl<T: Copy> History<T> {
         primary: VvcLayerId,
         present: u64,
         geometry: &MaskGeometry,
-        source: VvcMaskSource<T>,
+        source: VvcSeiSource<T>,
     ) -> OutputResult<T, VvcMaskState<T>> {
         if !self
             .pictures
@@ -484,7 +474,7 @@ impl<T: Copy> History<T> {
         for (pic, plane) in self.pictures.iter().zip(&self.planes) {
             geometry
                 .check(primary, pic.layer_id, plane.bounds)
-                .map_err(|reason| pic.update.unwrap_or(source).conflict(reason))?;
+                .map_err(|reason| pic.update.unwrap_or(source).mask_conflict(reason))?;
         }
         Ok(VvcMaskState::Applied(self.pictures.clone()))
     }
@@ -498,7 +488,7 @@ mod tests {
     fn mask_history_cannot_be_rebound_to_different_auxiliary_layers() {
         let mut history = History::default();
         let mut budget = Budget::default();
-        let source = VvcMaskSource {
+        let source = VvcSeiSource {
             id: 1u8,
             nal: 2,
             rbsp_offset: 3,
@@ -522,7 +512,7 @@ mod tests {
         let max = VvcSeiMessages::MAX_LAYER_TARGETS;
         let mut budget = Budget::default();
         assert!(budget.reserve(max - 1));
-        let source = VvcMaskSource {
+        let source = VvcSeiSource {
             id: 3,
             nal: 5,
             rbsp_offset: 2,

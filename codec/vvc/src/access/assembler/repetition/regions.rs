@@ -7,6 +7,11 @@ use crate::{
 };
 use codec_h26x::{VvcRegionFormat, VvcRegionSummary};
 
+pub(super) fn cropped_grid(config: &VvcConfig) -> (u32, u32) {
+    let (x, y) = config.sequence().prefix.sps_chroma_format_idc.units();
+    (config.width() / x, config.height() / y)
+}
+
 /// D.2.2 already requires identical contents for overlapping targets.
 /// Store at most one bound per whole-layer target, in source order.
 #[derive(Default)]
@@ -54,8 +59,7 @@ impl RegionBounds {
         if self.bounds.is_empty() {
             return Ok(());
         }
-        let (x, y) = config.sequence().prefix.sps_chroma_format_idc.units();
-        let grid = (config.width() / x, config.height() / y);
+        let grid = cropped_grid(config);
         self.check(|layer| Ok((bit(config.layer_id()) == 1u64 << layer).then_some(grid)))
     }
 

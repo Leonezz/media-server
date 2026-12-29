@@ -10,6 +10,7 @@ mod drap;
 mod fields;
 mod layered;
 mod masks;
+mod regions;
 mod subpictures;
 
 #[allow(dead_code)]

@@ -4,6 +4,7 @@ use super::{
     fields::{Histories, Queued},
     references::{Mark, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
     refresh::{Kind, Region, Role},
+    regions,
     sequence::Picture,
 };
 use crate::{
@@ -91,6 +92,7 @@ struct Entry<T> {
     // Some(PicLatencyCount) iff marked "needed for output".
     latency: Option<u64>,
     signals: Option<Queued>,
+    regions: regions::Queued,
     // No state for generated pictures or output left from an older CLVS.
     rap: Option<drap::Slot>,
     origin: Origin,
@@ -115,6 +117,7 @@ impl<T: Copy> Entry<T> {
             marking,
             latency: (id.is_some() && picture.output).then_some(0),
             signals: None,
+            regions: regions::Queued::default(),
             rap: None,
             origin: Origin::new(picture.role.kind),
             geometry: picture.geometry,
@@ -216,6 +219,7 @@ pub(super) struct Dpb<T> {
     entries: Vec<Entry<T>>,
     last_output: Option<(i32, u8)>,
     histories: Histories<T>,
+    regions: regions::Histories<T>,
 }
 
 impl<T> Default for Dpb<T> {
@@ -224,6 +228,7 @@ impl<T> Default for Dpb<T> {
             entries: Vec::new(),
             last_output: None,
             histories: Histories::default(),
+            regions: regions::Histories::default(),
         }
     }
 }
@@ -449,10 +454,11 @@ impl<T: Copy> Dpb<T> {
             );
         } else {
             while self.pending() != 0 {
-                self.bump(&mut batch.object_masks, |_, id| batch.before.push(id))?;
+                self.bump(batch, |batch, _, id| batch.before.push(id))?;
             }
         }
         self.histories.finish(discard)?;
+        self.regions.clear();
         self.entries.clear();
         self.last_output = None;
         Ok(())
@@ -464,7 +470,7 @@ impl<T: Copy> Dpb<T> {
         id: T,
         batch: &mut VvcOutputBatch<T>,
         following: drap::Following,
-        masks: crate::access::MaskInput<'_>,
+        signals: crate::access::OutputSignals<'_>,
     ) -> OutputResult<T, ()> {
         if self
             .entries
@@ -476,7 +482,7 @@ impl<T: Copy> Dpb<T> {
         // C.5.2.2: making room may output multiple still-referenced pictures
         // before an unused buffer is finally freed.
         while self.entries.len() >= picture.limits.capacity {
-            self.bump(&mut batch.object_masks, |_, id| batch.before.push(id))?;
+            self.bump(batch, |batch, _, id| batch.before.push(id))?;
         }
         let mut current = drap::Slot::new(&following);
         if picture.output {
@@ -510,7 +516,11 @@ impl<T: Copy> Dpb<T> {
         let mut entry = Entry::new(picture, Some(id), picture.poc, Marking::Short);
         entry.rap = Some(current);
         if entry.latency.is_some() {
-            entry.signals = self.histories.queue(picture.layer, picture.field, masks);
+            entry.signals = self
+                .histories
+                .queue(picture.layer, picture.field, signals.masks);
+            // A later decoded declaration can precede this picture at output.
+            entry.regions = regions::Queued::capture(signals);
         }
         self.entries.push(entry);
         while self.pending() > picture.limits.reorder
@@ -534,6 +544,7 @@ impl<T: Copy> Dpb<T> {
             self.release(layer, batch)?;
         }
         self.histories.finish(false)?;
+        self.regions.clear();
         self.entries.clear();
         Ok(())
     }
@@ -546,7 +557,7 @@ impl<T: Copy> Dpb<T> {
     }
 
     fn release(&mut self, layer: VvcLayerId, batch: &mut VvcOutputBatch<T>) -> OutputResult<T, ()> {
-        self.bump(&mut batch.object_masks, |key, id| {
+        self.bump(batch, |batch, key, id| {
             if key == (batch.poc, layer.get()) {
                 batch.output = VvcPictureOutput::Immediate;
             } else if batch.output == VvcPictureOutput::Immediate {
@@ -561,8 +572,8 @@ impl<T: Copy> Dpb<T> {
     // POC, in layer order, even if the first alone would satisfy a limit.
     fn bump(
         &mut self,
-        masks: &mut Vec<super::VvcMaskOutput<T>>,
-        mut output: impl FnMut((i32, u8), T),
+        batch: &mut VvcOutputBatch<T>,
+        mut output: impl FnMut(&mut VvcOutputBatch<T>, (i32, u8), T),
     ) -> OutputResult<T, ()> {
         let poc = self
             .entries
@@ -585,11 +596,18 @@ impl<T: Copy> Dpb<T> {
                 .id
                 .ok_or_else(|| VvcCodecError::picture("unavailable output picture"))?;
             if let Some(signals) = entry.signals.take() {
-                self.histories.release(id, signals, masks)?;
+                self.histories
+                    .release(id, signals, &mut batch.object_masks)?;
             }
+            self.regions.release(
+                entry.layer,
+                id,
+                std::mem::take(&mut entry.regions),
+                &mut batch.annotated_regions,
+            )?;
             self.last_output = Some(key);
             entry.latency = None;
-            output(key, id);
+            output(batch, key, id);
         }
         self.remove_unused();
         Ok(())
