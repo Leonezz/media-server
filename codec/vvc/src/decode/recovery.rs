@@ -259,8 +259,8 @@ impl Recovery {
         let first = &slices[0];
         let sampling = &plan.sampling;
         let shifts = sampling.shifts();
-        let require_tiles = sampling.per_cu()
-            && (au.config().picture().tile_count() > 1 || plan.filters == FilterPlan::Strips);
+        let require_tiles =
+            sampling.per_cu() && (au.config().picture().tile_count() > 1 || slices.len() > 1);
         // Native prediction (including optical flow) also consumes
         // each tile's terminating bin. If independent tile traversal
         // fits the same limits, map requests cannot select that reader.

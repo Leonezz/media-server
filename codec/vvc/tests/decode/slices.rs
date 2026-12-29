@@ -1,7 +1,7 @@
 use super::{
     BlockMapError, DecodeError, DecodeSupport, Decoder, HashCheck, HashMethod, VvcAccessUnit,
     VvcOutputOrder, assemble,
-    blocks::{alongside, trace_digest},
+    blocks::{alongside, check_rows, trace_digest, without_suffix_sei_from},
     deblocking::verify,
 };
 use codec_vvc::{access::VvcPictureParameters, decode::CodingUnit};
@@ -282,6 +282,94 @@ fn each_slice_checks_its_own_last_cabac_byte_before_committing_any_region() {
             edit,
             &format!("VVC slice {index}, CABAC end in slice data RBSP byte {byte}"),
             field,
+        );
+    }
+}
+
+// VTM 24.0, CTU32 with WPP, two 64x64 pictures and two 32x32 pictures
+// in alternating order. POC 2 mixes the scaled POC 1 and native POC 0
+// in both lists. POC 3 predicts from POC 2 through both active slots.
+// The 4:2:0 stream splits one tile into strips. In 4:4:4 each slice
+// covers a complete tile column with its own pair of WPP subsets.
+const RPR_STRIPS: &[u8] = include_bytes!("../vtm-rpr-wpp-strips.vvc");
+const RPR_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-wpp-slices.vvc");
+
+#[test]
+fn wavefront_slices_keep_their_reference_scales_and_cabac_origins() {
+    for (stream, offsets, act, trace, digests) in [
+        (
+            RPR_STRIPS,
+            [None, None],
+            false,
+            "1e754cd41b8a958d38cc14c23e1b3841f20d9888cb6cd62a574beb8fae7773f9",
+            [
+                "500f4756f2d3bfceefa01dec6d4074d9adb4e48d83adaaf1faf71c7dbb158222",
+                "54b1cb99db6ff568cbcef3b2f0f21dd319562dc369d9210508affe1880a40797",
+                "b93e98a77a58c6275108b08d6572cfa7df7197680e6c9f874ba5ce47871c8c7f",
+                "be5e207f110c31759a7ad19af6a68ebfa304dbe22753da37d206e676f75a40b4",
+            ],
+        ),
+        (
+            RPR_COLUMNS,
+            [Some(15), Some(2)],
+            true,
+            "c462b19c78dcbc9c3278f6d3f0f31edc64ee9c1111ae4f8516a162455d9ec683",
+            [
+                "7c51de247f0943bcdb61765f04119ce5c176435256d2a7dda30ea505815c383e",
+                "b2cc3a632dbb8d86d7db489df9539c3e4870f81d7bd7daf0d7c6c38a8b8d2729",
+                "75ba77bcecbd14725d10dca7abfc83d31fe79348404a45ead3a2dd3813c329d0",
+                "313030c718f9bc2fe25e4a78a8910cbab71320047993376de60b20ff1d5c0753",
+            ],
+        ),
+    ] {
+        let pictures = check_rows(stream, &[], trace, digests);
+        let stripped = without_suffix_sei_from(stream, 0);
+        let slices = stripped[2].slices();
+        assert_eq!(slices.len(), 2);
+        for (slice, offset) in slices.iter().zip(offsets) {
+            assert_eq!(
+                slice.controls.sh_entry_point_offset_minus1,
+                offset.as_slice()
+            );
+        }
+        let map = pictures[2].block_map().unwrap();
+        assert!(map.units().iter().all(|cu| cu.cu_act_enabled_flag == act));
+        let mut decoder = Decoder::with_block_maps(256 * 1024);
+        for (i, au) in stripped.iter().enumerate() {
+            let pic = if i == 3 {
+                let pic = decoder.decode(au).unwrap().unwrap();
+                assert_eq!(pic.block_map(), pictures[i].block_map());
+                pic
+            } else {
+                decoder.decode_without_block_map(au).unwrap().unwrap()
+            };
+            assert_eq!(pic.hash_checks().count(), 0);
+            assert_eq!(super::native_sha256(&pic), digests[i]);
+        }
+    }
+}
+
+#[test]
+fn a_bad_resampled_slice_cannot_supply_the_next_picture() {
+    // VTM rejects each edited byte in BinDecoder::finish.
+    for (slice, edit) in [(0, 304), (1, 320)] {
+        check_termination(
+            RPR_COLUMNS,
+            2,
+            edit,
+            &format!(
+                "VVC slice {slice}, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0"
+            ),
+            "byte_alignment_bit_equal_to_zero",
+        );
+    }
+    for (stream, edit, end) in [(RPR_COLUMNS, 322, 4), (RPR_STRIPS, 330, 12)] {
+        check_termination(
+            stream,
+            2,
+            edit,
+            &format!("VVC slice 1, CABAC end in slice data RBSP byte {end}"),
+            "rbsp_alignment_zero_bit",
         );
     }
 }

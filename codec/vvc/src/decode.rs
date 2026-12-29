@@ -475,17 +475,20 @@ fn subset_layout(config: &VvcConfig) -> bool {
     let seq = config.sequence();
     match seq.prefix.sps_chroma_format_idc {
         VvcChromaFormat::Yuv420 => true,
-        VvcChromaFormat::Yuv444 => {
-            seq.prefix.sps_log2_ctu_size_minus5 <= 1
-                && seq.sps_max_luma_transform_size_64_flag != Some(true)
-                && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)
-                && seq
-                    .prefix
-                    .sample_format
-                    .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
-        }
+        VvcChromaFormat::Yuv444 => single_tree_wavefront(config),
         _ => false,
     }
+}
+
+fn single_tree_wavefront(config: &VvcConfig) -> bool {
+    let seq = config.sequence();
+    seq.prefix.sps_log2_ctu_size_minus5 <= 1
+        && seq.sps_max_luma_transform_size_64_flag != Some(true)
+        && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)
+        && seq
+            .prefix
+            .sample_format
+            .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
 }
 
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
@@ -565,12 +568,15 @@ impl DecodePath {
                 .iter()
                 .flat_map(|s| s.lists.iter().flatten())
         };
-        let tiles =
-            if !batch.skipped_rasl && (batch.reset || previous == Some(Self::REQUIRED_WALKER)) {
-                native_tile_plan(au, batch)?
-            } else {
-                None
-            };
+        let plan_partitions =
+            !batch.skipped_rasl && (batch.reset || previous == Some(Self::REQUIRED_WALKER));
+        let slice_regions =
+            plan_partitions && au.slices().len() > 1 && supports_slice_regions(au, batch);
+        let tiles = if plan_partitions {
+            native_tile_plan(au, batch, slice_regions)?
+        } else {
+            None
+        };
         let rpr = au
             .config()
             .sequence()
@@ -692,6 +698,11 @@ impl DecodePath {
             }
             if let Sampling::Uniform(shifts) = &sampling {
                 check_buffers(au.config(), shifts, filters)?;
+            } else if slice_regions {
+                // The native fallback for a surface or work limit cannot
+                // interpolate a scaled reference (§8.5.6.3).
+                filters = tiles.ok_or(DecodeError::Limit)?;
+                sampling = Sampling::PerSample(RowSyntax::Subsets);
             } else {
                 filters = check_resampling(au, sampling.rows())?;
             }
@@ -820,6 +831,81 @@ fn check_inter_traversal<S>(
     Ok(())
 }
 
+// §§6.5.1, 7.3.11.1 and 9.3.2.1. Each slice owns a complete tile
+// in tile order, or a full-width strip in a single tile. Even adjacent
+// rows of the same tile restart their contexts at a slice boundary.
+fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) -> bool {
+    let config = au.config();
+    let Some(grid) = &config.picture().grid else {
+        return false;
+    };
+    let slices = au.slices();
+    let count = config.picture().tile_count() as usize;
+    let kind = slices[0].slice_type();
+    if !matches!(
+        config.sequence().prefix.sps_chroma_format_idc,
+        VvcChromaFormat::Yuv420 | VvcChromaFormat::Yuv444
+    ) || !single_tree_wavefront(config)
+        || walker_sequence(config).is_err()
+        || !native_row_tools(config)
+        || !supports_local_filters(au)
+        || (kind != crate::access::VvcSliceType::I
+            && (!native_inter_tools(au) || !bdof_and_dmvr_disabled(au)))
+        || (count != 1 && count != slices.len())
+        || grid.rectangular_slices().len() != slices.len()
+        || batch.references.len() != slices.len()
+    {
+        return false;
+    }
+    for (i, ((slice, rect), refs)) in slices
+        .iter()
+        .zip(grid.rectangular_slices())
+        .zip(&batch.references)
+        .enumerate()
+    {
+        if slice.picture_address() != i as u32
+            || (count > 1 && rect.first_tile != i as u32)
+            || rect.width_in_tiles != 1
+            || rect.height_in_tiles != 1
+            || slice.slice_type() != kind
+            || slice_lmcs(au, slice)
+            || slice_sao(au, slice)
+            || slice_alf(au, slice)
+            || deblocking::effective(au, slice).is_some()
+            || slice.collocated_reference(au.picture_header()).is_some()
+            || !local_references(slice, refs, batch.poc, true)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// §8.3.2. Each slice binds its own active slots and scale factors.
+fn local_references<T>(
+    slice: &crate::access::VvcSliceHeader,
+    refs: &crate::output::VvcSliceReferences<T>,
+    poc: i32,
+    allow_scaled: bool,
+) -> bool {
+    refs.collocated.is_none()
+        && refs
+            .lists
+            .iter()
+            .zip(slice.active_counts())
+            .all(|(list, count)| {
+                active_bindings(list, count).is_ok_and(|active| {
+                    active.iter().all(|entry| {
+                        matches!(entry.source, VvcReferenceSource::Picture { .. })
+                            && entry
+                                .scale
+                                .is_some_and(|s| allow_scaled || !s.constraints_active)
+                            && short_term_poc(poc, entry).is_ok()
+                    })
+                })
+            })
+}
+
 fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
     let ph = au.picture_header();
     !au.config().sequence().virtual_boundaries_present()
@@ -833,12 +919,14 @@ fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
 fn native_tile_plan<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
+    slice_regions: bool,
 ) -> Result<Option<FilterPlan>, DecodeError> {
     let config = au.config();
     let seq = config.sequence();
-    if config.picture().tile_count() == 1
-        || walker_sequence(config).is_err()
-        || !native_row_tools(config)
+    if !slice_regions
+        && (config.picture().tile_count() == 1
+            || walker_sequence(config).is_err()
+            || !native_row_tools(config))
     {
         return Ok(None);
     }
@@ -859,6 +947,8 @@ fn native_tile_plan<S, T>(
             return Ok(None);
         }
         FilterPlan::Separate
+    } else if slice_regions {
+        FilterPlan::Separate
     } else if let Some(plan) = native_slice_tiles(au, batch, joint)? {
         plan
     } else {
@@ -874,7 +964,7 @@ fn native_tile_plan<S, T>(
         ) {
         check_buffers(config, &[], plan)
     } else {
-        separate_tiles(config).map(|_| ())
+        separate_regions(au).map(|_| ())
     };
     let needs_intra_transforms =
         (intra && tiled_transforms(config)) || (joint && (intra || au.slices().len() > 1));
@@ -940,23 +1030,11 @@ fn native_slice_tiles<S, T>(
             || slice.picture_address() != rect.first_tile
             || slice.slice_type() != first.slice_type()
             || slice.collocated_reference(ph).is_some()
-            || refs.collocated.is_some()
+            || !local_references(slice, refs, batch.poc, false)
             || (!joint && (slice_sao(au, slice) || slice_alf(au, slice)))
             || deblocking::effective(au, slice) != filter
         {
             return Ok(None);
-        }
-        for (list, count) in refs.lists.iter().zip(slice.active_counts()) {
-            let Ok(active) = active_bindings(list, count) else {
-                return Ok(None);
-            };
-            if active.iter().any(|entry| {
-                !matches!(entry.source, VvcReferenceSource::Picture { .. })
-                    || entry.scale.is_none_or(|s| s.constraints_active)
-                    || short_term_poc(batch.poc, entry).is_err()
-            }) {
-                return Ok(None);
-            }
         }
     }
     // The native reconstruction path cannot carry intra predictors
@@ -1068,14 +1146,17 @@ fn check_resampling<S>(
     if !supports_tile_filters(au) {
         return Err(DecodeError::Unsupported("RPR tile filters or layout"));
     }
-    separate_tiles(config)
+    separate_regions(au)
 }
 
-// One syntax walker per tile and one full-picture scratch surface.
+// One syntax walker per local region and one full-picture scratch surface.
 // The cross-tile DBF case additionally requires a per-edge proof
 // from the reconstructed motion and coded flags (§8.8.3.5).
-fn separate_tiles(config: &VvcConfig) -> Result<FilterPlan, DecodeError> {
-    let count = config.picture().tile_count() as usize;
+fn separate_regions<S>(au: &CodedPicture<'_, S>) -> Result<FilterPlan, DecodeError> {
+    let config = au.config();
+    // A single slice can contain several tiles. Conversely, one tile
+    // may contain several full-width slices (§6.5.1).
+    let count = (config.picture().tile_count() as usize).max(au.slices().len());
     if !deblocking::within_work_limit(config.reference_geometry().coded_size(), count) {
         return Err(DecodeError::Limit);
     }

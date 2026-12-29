@@ -2695,7 +2695,7 @@ fn cabac_rows_preserve_local_dual_trees_and_merge_sao_before_reference_reuse() {
     }
 }
 
-fn check_rows<const N: usize>(
+pub(super) fn check_rows<const N: usize>(
     stream: &[u8],
     offsets: &[u32],
     trace: &str,
