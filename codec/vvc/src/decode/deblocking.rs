@@ -542,7 +542,8 @@ pub(super) fn plan<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
     tiles: Option<FilterPlan>,
-    resampled_regions: bool,
+    slice_regions: bool,
+    sampling: &super::Sampling,
 ) -> Result<FilterPlan, DecodeError> {
     if au.slices().len() < 2 {
         return Ok(FilterPlan::Picture);
@@ -550,17 +551,26 @@ pub(super) fn plan<S, T>(
     let first = &au.slices()[0];
     let common = effective(au, first);
     let local_aps = tiles.is_some_and(|plan| plan.local_aps(au));
-    let native = tiles.is_none() && native_slice_filters(au);
+    // §§7.3.11.3, 8.8.4. The native subset reader starts a fresh
+    // SAO grid per tile. Disabled components contribute NotApplied CTBs
+    // even when edge offsets can use samples from a neighbouring tile.
+    // Region and RPR fallbacks keep their shared-filter constraints.
+    let projected = tiles.is_some()
+        && !slice_regions
+        && sampling.unshifted()
+        && au.config().is_independent_layer();
+    let by_id = native_slice_filters(au) && (tiles.is_none() || projected);
     let mut reason = None;
     for slice in &au.slices()[1..] {
-        if (!native && !same_alf(first, slice)) || !same_picture_tools(first, slice, local_aps) {
+        if (!by_id && !same_alf(first, slice)) || !same_picture_tools(first, slice, local_aps) {
             return Err(DecodeError::Unsupported("per-slice loop-filter parameters"));
         }
         let (x, y) = (&first.controls, &slice.controls);
         if common != effective(au, slice) {
             reason = Some("per-slice deblocking overrides");
-        } else if x.sh_sao_luma_used_flag != y.sh_sao_luma_used_flag
-            || x.sh_sao_chroma_used_flag != y.sh_sao_chroma_used_flag
+        } else if !projected
+            && (x.sh_sao_luma_used_flag != y.sh_sao_luma_used_flag
+                || x.sh_sao_chroma_used_flag != y.sh_sao_chroma_used_flag)
         {
             reason.get_or_insert("per-slice loop-filter parameters");
         }
@@ -573,7 +583,8 @@ pub(super) fn plan<S, T>(
     // each slice's own lists before the next walker opens. SAO uses
     // reconstructed samples, independent of the reference lists.
     if reason.is_none()
-        && resampled_regions
+        && slice_regions
+        && sampling.resamples()
         && tiles == Some(FilterPlan::Separate)
         && !independent(au)
     {
@@ -584,10 +595,12 @@ pub(super) fn plan<S, T>(
     let Some(reason) = reason else {
         return Ok(FilterPlan::Picture);
     };
-    if native {
+    if by_id && tiles.is_none() {
         return Ok(FilterPlan::Picture);
     }
-    if super::slice_alf(au, first) || super::multiple_subpictures(au.config()) {
+    if au.slices().iter().any(|slice| super::slice_alf(au, slice))
+        || super::multiple_subpictures(au.config())
+    {
         return Err(DecodeError::Unsupported(reason));
     }
     if !within_work_limit(

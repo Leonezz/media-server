@@ -1038,10 +1038,10 @@ fn ph_filters_clip_at_either_a_slice_or_a_tile_boundary() {
 }
 
 #[test]
-fn column_filters_cannot_silently_borrow_another_slices_aps() {
+fn column_filters_allow_independent_component_aliases() {
     // Repeat APS 7 under ID 6. Redirect just one luma, chroma or
     // cross-component reference in the middle slice. VTM decodes all
-    // four streams identically, but the shared filter requires one binding.
+    // four streams identically. Each selection belongs to its own SH.
     let mut aps = CCALF_P[137..245].to_vec();
     assert_eq!(aps[6], 7);
     aps[6] = 6;
@@ -1049,10 +1049,129 @@ fn column_filters_cannot_silently_borrow_another_slices_aps() {
         let mut bytes = CCALF_P[..4691].to_vec();
         bytes[byte] ^= mask;
         bytes.splice(245..245, aps.iter().copied());
-        let frames = assemble(&bytes);
-        assert_eq!(frames.len(), 1);
-        super::super::unsupported(&frames[0], "per-slice loop-filter parameters");
+        let pictures = alongside(&bytes, BUDGET);
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(native_sha256(&pictures[0]), CCALF_I_HASH);
     }
+}
+
+// Synthetic VTM 24.0 streams. The ID variants copy ALF APS 7 to
+// slot 6 with inverted coefficient signs. Regenerated each DPH from
+// DecoderApp's raw output and checked it with a second decode.
+const COLUMN_APS: &[u8] = include_bytes!("../../../vtm-slices-joint128-aps.vvc");
+const COLUMN_WPP_APS: &[u8] = include_bytes!("../../../vtm-slices-joint128-wpp-aps.vvc");
+
+#[test]
+fn column_filters_use_each_aps_before_replacement_and_reference_use() {
+    // Derived from CCALF_P. Only the middle I slice switches all four
+    // IDs. The two P pictures replace slot 7 and then slot 6.
+    for (au, ids) in assemble(COLUMN_APS).iter().zip([[7, 6, 7], [7; 3], [6; 3]]) {
+        assert_eq!(au.slices().len(), ids.len());
+        for (sh, id) in au.slices().iter().zip(ids) {
+            assert_eq!(sh.sh_alf_aps_id_luma, [id]);
+            assert_eq!(sh.sh_alf_aps_id_chroma, Some(id));
+            assert_eq!(sh.sh_alf_cc_cb_aps_id, Some(id));
+            assert_eq!(sh.sh_alf_cc_cr_aps_id, Some(id));
+        }
+    }
+    super::super::check_picture_filters(
+        COLUMN_APS,
+        3,
+        "19e1a6f2fb3863d59232ba06ee66872b132d447d07f6537763bac4e2372922b6",
+        |ctu| ctu % 3,
+    );
+}
+
+#[test]
+fn column_filters_keep_ordered_lists_through_wpp_restarts() {
+    // vtm-wpp-slices-joint128-lmcs-filters, four 128x384 columns.
+    // Insert one bypass bit after each alf_use_aps_flag. All four
+    // columns select list entries 0,1,0 in consecutive WPP subsets.
+    let au = &assemble(COLUMN_WPP_APS)[0];
+    assert_eq!(au.slices().len(), 4);
+    for (i, sh) in au.slices().iter().enumerate() {
+        assert_eq!(
+            sh.sh_alf_aps_id_luma,
+            if i % 2 == 0 { [7, 6] } else { [6, 7] }
+        );
+        assert_eq!(sh.controls.sh_entry_point_offset_minus1.len(), 2);
+    }
+    super::super::check_picture_filters(
+        COLUMN_WPP_APS,
+        1,
+        "cadd1e7eaea664068ada54aec7a906db29df5e41f34510e12fdb4427b06e9322",
+        |ctu| ctu % 4,
+    );
+}
+
+#[test]
+fn column_filters_run_even_with_both_outer_slices_disabled() {
+    // lowdelay_P + lossless_mixed, CTU128, 384x128 8-bit 4:2:0,
+    // QP 28, no DBF or SAO. Swap the first two independent VCLs
+    // and their addresses so only the middle slice uses ALF.
+    let stream = include_bytes!("../../../vtm-slices-joint128-gated.vvc");
+    let au = &assemble(stream)[0];
+    assert_eq!(au.slices().len(), 3);
+    for (i, sh) in au.slices().iter().enumerate() {
+        assert_eq!(sh.sh_alf_enabled_flag, Some(i == 1));
+    }
+    super::super::check_picture_filters(
+        stream,
+        1,
+        "959cb2c0d744c768435ea11761066c5f3aba6392c2f25e40d9db51dfd3e8a7a9",
+        |ctu| ctu,
+    );
+}
+
+#[test]
+fn column_filters_keep_sao_merges_inside_each_slice() {
+    // VTM 24.0, lowdelay_P + lossless_mixed, 384x256 YUV420p8,
+    // CTU128, QP 28, WPP, SliceLosslessArray=2, DBF off. Both seams
+    // are open for filtering. In the two lossy columns the first CTB
+    // signals its own SAO types and the next row merges up in every AU.
+    let stream = include_bytes!("../../../vtm-wpp-slices-joint128-local-sao.vvc");
+    for au in assemble(stream) {
+        assert_eq!(au.slices().len(), 3);
+        for (i, sh) in au.slices().iter().enumerate() {
+            assert_eq!(sh.controls.sh_entry_point_offset_minus1.len(), 1);
+            assert_eq!(sh.controls.sh_sao_luma_used_flag, Some(i != 2));
+            assert_eq!(sh.controls.sh_sao_chroma_used_flag, Some(i != 2));
+            assert_eq!(sh.sh_alf_enabled_flag, Some(i != 2));
+        }
+    }
+    super::super::check_picture_filters(
+        stream,
+        3,
+        "6b5b6b4e8a46518f9c2e82dac90044d9c9b78ae4193ad0adff4aa8c45f84edd3",
+        |ctu| ctu % 3,
+    );
+    // A bad final alignment bit in the lossless P slice must discard
+    // both completed columns and leave the next P without its reference.
+    check_termination(
+        stream,
+        1,
+        5641,
+        "VVC slice 2, CABAC end in slice data RBSP byte 4",
+        "rbsp_alignment_zero_bit",
+    );
+}
+
+#[test]
+fn column_filters_discard_unfinished_aps_grids_and_restart_at_idr() {
+    check_termination(
+        COLUMN_APS,
+        0,
+        4740,
+        "VVC slice 2, CABAC end in slice data RBSP byte 1475",
+        "rbsp_stop_one_bit",
+    );
+    check_termination(
+        COLUMN_WPP_APS,
+        0,
+        520,
+        "VVC slice 3, CABAC end in slice data RBSP byte 65",
+        "rbsp_alignment_zero_bit",
+    );
 }
 
 #[test]

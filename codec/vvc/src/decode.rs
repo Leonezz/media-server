@@ -239,6 +239,10 @@ impl Sampling {
                     .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
     }
 
+    fn unshifted(&self) -> bool {
+        matches!(self, Self::Uniform(shifts) if shifts.is_empty())
+    }
+
     fn resamples(&self) -> bool {
         matches!(self, Self::PerSample(_))
     }
@@ -566,9 +570,9 @@ impl DecodePlan {
                     }
                 }
             }
-            filters = deblocking::plan(au, batch, tiles, slice_regions && sampling.resamples())?;
+            filters = deblocking::plan(au, batch, tiles, slice_regions, &sampling)?;
         }
-        if !matches!(&sampling, Sampling::Uniform(shifts) if shifts.is_empty()) {
+        if !sampling.unshifted() {
             // The walker's wraparound and optical-flow gates apply to
             // all active references. Never suppress a native entry's tools.
             if au.config().sequence().subpictures.is_some()
@@ -784,16 +788,22 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
     {
         return false;
     }
+    // §8.8.5. The projected ALF pass uses tile edges to clip samples
+    // when filtering across slices is disabled. Strips within one tile
+    // have no such edges. The filter plan still checks shared settings.
+    let alf = slices.iter().any(|slice| slice_alf(au, slice));
+    if alf && count == 1 {
+        return false;
+    }
     let crossing = !deblocking::independent(au);
     let offsets = deblocking::effective(au, &slices[0]);
     let sao = slice_sao_components(au, &slices[0]);
-    // Only actual resampling needs the region path for TMVP or a
-    // picture-wide deblocking/SAO pass (§§8.8.3–4). The PH and shared
-    // slice type determine use of TMVP. Each slice owns its selector.
+    // Only actual resampling selects the subset reader here for ALF,
+    // TMVP or picture-wide deblocking/SAO (§§8.5.6.3, 8.8.3–5).
     let temporal = slices[0]
         .collocated_reference(au.picture_header())
         .is_some();
-    if (temporal || (crossing && (offsets.is_some() || sao.contains(&true))))
+    if (alf || temporal || (crossing && (offsets.is_some() || sao.contains(&true))))
         && !batch.references.iter().any(|refs| {
             refs.lists.iter().flatten().any(|entry| {
                 entry.active
@@ -818,7 +828,6 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
             || rect.height_in_tiles != 1
             || slice.slice_type() != kind
             || slice_lmcs(au, slice)
-            || slice_alf(au, slice)
             || (crossing
                 && (deblocking::effective(au, slice) != offsets
                     || slice_sao_components(au, slice) != sao))
@@ -926,7 +935,7 @@ fn native_tile_plan<S, T>(
 // §§6.5.1, 7.3.11.1. In tile raster order, each slice owns exactly
 // one complete one-CTU-wide tile. Without WPP its CTU rows all
 // share one arithmetic stream. WPP restarts only inside the tile.
-// Do not project multiple slice-specific filters onto one picture.
+// The post-SAO ALF pass retains the original rectangular CTB owners.
 fn native_slice_tiles<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,

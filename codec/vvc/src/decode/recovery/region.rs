@@ -2,11 +2,7 @@
 //! inter prediction in full-picture coordinates. Only the reconstructed
 //! region of each slice and its refined temporal motion leave its walker.
 use oxideav_h266::{
-    alf::{AlfApsBinding, AlfConfig, AlfPicture, apply_alf_clipped},
-    ctu::{CtuLayout, CtuWalker},
-    inter::MotionField,
-    reconstruct::PictureBuffer,
-    tile_scan::TileScan,
+    ctu::CtuLayout, inter::MotionField, reconstruct::PictureBuffer, tile_scan::TileScan,
 };
 
 use super::{DecodeError, Rect, Result, SliceType, StatefulSliceHeader};
@@ -28,31 +24,6 @@ pub(super) fn filter_bounds(layout: &CtuLayout, scan: &TileScan) -> (Vec<u32>, V
         positions(&scan.tile_col_bd_val, layout.pic_width_luma),
         positions(&scan.tile_row_bd_val, layout.pic_height_luma),
     )
-}
-
-// §8.8.5.1. Apply the selected filters once after the entire deblocked
-// picture has passed through SAO. The ALF primitive retains that input
-// Y plane for CC-ALF, which updates the filtered Cb and Cr planes.
-pub(super) fn filter_alf(
-    frame: &mut PictureBuffer,
-    picture: &AlfPicture,
-    walker: &CtuWalker<'_, '_>,
-    filters: &AlfApsBinding<'_>,
-    bounds: Option<(&[u32], &[u32])>,
-) {
-    let layout = walker.layout();
-    let sh = walker.slice_header();
-    let cfg = AlfConfig {
-        alf_enabled: sh.sh_alf_enabled_flag,
-        cb_enabled: sh.sh_alf_cb_enabled_flag,
-        cr_enabled: sh.sh_alf_cr_enabled_flag,
-        cc_cb_enabled: sh.sh_alf_cc_cb_enabled_flag,
-        cc_cr_enabled: sh.sh_alf_cc_cr_enabled_flag,
-        bit_depth: walker.sps().bit_depth_y(),
-        ctb_log2_size_y: layout.ctb_log2_size_y,
-        chroma_format_idc: u32::from(walker.sps().sps_chroma_format_idc),
-    };
-    apply_alf_clipped(frame, picture, &cfg, filters, bounds);
 }
 
 pub(super) struct Local {

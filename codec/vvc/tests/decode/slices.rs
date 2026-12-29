@@ -820,6 +820,46 @@ fn slices_keep_their_reference_scales_and_cabac_origins() {
     }
 }
 
+// VTM 24.0 lowdelay_P, 128x128 and 64x64 YUV420p8, QP 28, CTU64,
+// WPP, DBF and SAO. Each full-resolution slice occupies a complete
+// tile. POC 2 mixes scaled POC 1 with native POC 0 and replaces APS 7.
+const RPR_ALF_COLUMNS: &[u8] = include_bytes!("../vtm-rpr-wpp-slice-alf.vvc");
+
+#[test]
+fn resampled_tiles_apply_alf_before_the_next_picture_uses_them() {
+    check_picture_filters(
+        RPR_ALF_COLUMNS,
+        4,
+        "393d19a0f5269c697e3dab6469f92ad7178212029dfe91c1c93168f2385b4f5b",
+        |ctu| ctu % 2,
+    );
+
+    // Repeat PPS 0 just before POC 2, opening only the slice boundary.
+    // With unchanged VCLs DecoderApp changes 1070 samples on POC 2
+    // and 296 on the single-slice POC 3. Drop the original DPH.
+    let mut pps = RPR_ALF_COLUMNS[114..134].to_vec();
+    assert_eq!(pps[13], 0x2d);
+    pps[13] |= 0x02;
+    let mut bytes = RPR_ALF_COLUMNS.to_vec();
+    bytes.splice(3098..3098, pps);
+    let frames = without_suffix_sei_from(&bytes, 0);
+    let grid = frames[2].config().picture().grid.as_ref().unwrap();
+    assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(true));
+    assert_eq!(frames[2].slices().len(), 2);
+    for (sh, offset) in frames[2].slices().iter().zip([5, 260]) {
+        assert_eq!(sh.sh_alf_aps_id_luma, [7]);
+        assert_eq!(sh.sh_alf_aps_id_chroma, Some(7));
+        assert_eq!(sh.controls.sh_entry_point_offset_minus1, [offset]);
+    }
+    let pics = check_crossing_references(
+        &frames,
+        "2b192a0e657f2ce1f1c76d7f74966488a8abd38122f5fa92b105c7ebe8d2606f",
+    );
+    super::assert_motion(&pics[2], (0, 0), 0, 1, [0, 0]);
+    super::assert_motion(&pics[2], (64, 0), 1, 0, [-592, 448]);
+    super::assert_motion(&pics[2], (92, 16), 0, 1, [12, 1268]);
+}
+
 #[test]
 fn resampling_never_clips_a_filter_at_an_open_slice_boundary() {
     // VTM 24.0 decodes these same VCLs with the PPS crossing flags set
@@ -1570,6 +1610,7 @@ fn a_bad_resampled_slice_cannot_supply_the_next_picture() {
         (RPR_UNEVEN_STRIPS, 360, 1, 14, stop),
         (RPR_FILTERED_STRIPS, 1833, 1, 348, zero),
         (RPR_FILTERED_COLUMNS, 2136, 2, 101, zero),
+        (RPR_ALF_COLUMNS, 3662, 1, 489, zero),
     ] {
         check_termination(
             stream,

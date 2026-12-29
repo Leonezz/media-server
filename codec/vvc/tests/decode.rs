@@ -48,8 +48,8 @@ fn assemble(bytes: &[u8]) -> Vec<VvcAccessUnit> {
     units
 }
 
-// DecoderApp output in POC order, one byte per sample. Compare the
-// original per-picture DPH on each plane as well as the raw sequence.
+// DecoderApp output in POC order, one byte for 8-bit samples and
+// little-endian u16 above 8 bits. Compare the per-plane DPH too.
 fn reference_output(bytes: &[u8], count: usize, expected: &str) -> Vec<Picture> {
     let mut pictures = blocks::alongside(bytes, 512 * 1024);
     assert_eq!(pictures.len(), count);
@@ -67,7 +67,11 @@ fn reference_output(bytes: &[u8], count: usize, expected: &str) -> Vec<Picture> 
         );
         for component in 0..3 {
             for &value in pic.rows(component).flatten() {
-                sum.update([u8::try_from(value).unwrap()]);
+                if pic.bit_depth() == 8 {
+                    sum.update([u8::try_from(value).unwrap()]);
+                } else {
+                    sum.update(value.to_le_bytes());
+                }
             }
         }
     }

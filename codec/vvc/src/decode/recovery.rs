@@ -7,7 +7,7 @@ mod tiles;
 use std::sync::Arc;
 
 use oxideav_h266::{
-    alf::{AlfApsBinding, AlfPicture},
+    alf::{AlfApsBinding, AlfPicture, RectangularAlf},
     alf_syntax::AlfSyntaxConfig,
     aps::{AdaptationParameterSet, AlfApsData, parse_aps},
     ctu::{CtuCu, CtuLayout, CtuPos, CtuWalker},
@@ -450,8 +450,22 @@ impl Recovery {
         // §7.4.3.6. Native CTUs use their owning slice's
         // ordered APS IDs for both CABAC and filtering. The activated
         // snapshot already excludes the current picture's suffix sets.
+        // A projected tile has only a local CABAC neighbourhood. Write
+        // its CTB choices at original picture positions and resolve each
+        // ordered APS list against the same scan after picture-wide SAO.
+        let mut tiled_alf =
+            if subsets && steps > 1 && slices.iter().any(|sh| sh.sh_alf_enabled_flag) {
+                Some((
+                    RectangularAlf::try_new(&sps, &scan, &slices, &aps).map_err(backend)?,
+                    AlfPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y),
+                ))
+            } else {
+                None
+            };
         let luma;
-        let filters = if !separate && deblocking::native_slice_filters(au) {
+        let filters = if tiled_alf.is_some() {
+            None
+        } else if !separate && deblocking::native_slice_filters(au) {
             walker.set_slice_alf_aps(&aps).map_err(backend)?;
             None
         } else {
@@ -475,13 +489,15 @@ impl Recovery {
                     .transpose()?,
             })
         };
-        let shared = || filters.as_ref().ok_or(DecodeError::InconsistentPicture);
-        // §§7.3.11.2, 8.8.5. One rectangular slice covering all tiles
-        // or one slice per tile with matching effective ALF parameters.
-        // Collect CTU decisions at picture coordinates. Empty local grids
-        // keep scratch DBF/SAO from applying ALF before the picture pass.
-        let mut tiled_alf = (subsets && steps > 1 && first.sh_alf_enabled_flag)
-            .then(|| AlfPicture::empty(layout.pic_width_in_ctbs_y, layout.pic_height_in_ctbs_y));
+        // The scratch grid stays empty for projected ALF. Only DBF
+        // and SAO may run on it before the final picture pass.
+        let filter = |walker: &mut CtuWalker<'_, '_>, work: &mut PictureBuffer| {
+            match &filters {
+                Some(f) => walker.apply_in_loop_filters_with_alf(work, f),
+                None => walker.apply_in_loop_filters(work),
+            }
+            .map_err(backend)
+        };
         let mut frame = surface.allocate(0);
         let retain = !au.picture_header().prefix.ph_non_ref_pic_flag;
         let mut temporal = None;
@@ -516,9 +532,12 @@ impl Recovery {
             let [l0, l1] = &batch.references[i].lists;
             let col = au.slices()[i].collocated_reference(au.picture_header());
             let weights = prediction_weights(&pps, &ph, sh)?;
-            let alf = filters
-                .as_ref()
-                .and_then(|f| alf_syntax(sps.sps_chroma_format_idc, sh, f));
+            let alf = match &tiled_alf {
+                Some((binding, _)) => binding.syntax(i).map_err(backend)?,
+                None => filters
+                    .as_ref()
+                    .and_then(|f| alf_syntax(sps.sps_chroma_format_idc, sh, f)),
+            };
             let qp_subdiv = QpSubdivisions::for_slice(au.picture_header(), &pps, sh)?;
             for walker in std::iter::once(&mut walker).chain(syntax.iter_mut()) {
                 qp_subdiv.configure(walker);
@@ -543,7 +562,7 @@ impl Recovery {
                         layout,
                         tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,
                         alf,
-                        tiled_alf.as_mut().zip(placement),
+                        tiled_alf.as_mut().map(|(_, grid)| grid).zip(placement),
                         qp_subdiv,
                     )?)),
                 };
@@ -616,9 +635,7 @@ impl Recovery {
                         .inverse_luma(&mut work.luma, rect);
                 } else if !local_aps && !capture.deferred_deblocking() {
                     filter_boundaries(&mut walker, &sps, &ph, Some(rect));
-                    walker
-                        .apply_in_loop_filters_with_alf(work, shared()?)
-                        .map_err(backend)?;
+                    filter(&mut walker, work)?;
                 }
                 region::samples(rect, surface.chroma, work, &mut frame)?;
                 if matches!(plan.filters, FilterPlan::Columns(_) | FilterPlan::Strips) {
@@ -630,11 +647,7 @@ impl Recovery {
             }
         }
         if !separate && !capture.deferred_deblocking() {
-            match &filters {
-                Some(f) => walker.apply_in_loop_filters_with_alf(&mut frame, f),
-                None => walker.apply_in_loop_filters(&mut frame),
-            }
-            .map_err(backend)?;
+            filter(&mut walker, &mut frame)?;
         }
         // Each independent column is also a full tile. Use the same
         // sample bounds to gate SAO neighbours, ALF and CC-ALF.
@@ -643,8 +656,10 @@ impl Recovery {
         .then(|| region::filter_bounds(&layout, &scan));
         let bounds = edges.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice()));
         let blocks = capture.finish(&walker, &mut frame, bounds)?;
-        if let Some(picture) = tiled_alf {
-            region::filter_alf(&mut frame, &picture, &walker, shared()?, bounds);
+        if let Some((binding, picture)) = tiled_alf {
+            binding
+                .apply_clipped(&mut frame, &picture, bounds)
+                .map_err(backend)?;
         }
         let decoded = Reconstruction {
             poc: batch.poc,
