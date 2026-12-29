@@ -6,8 +6,9 @@ use crate::SampleFraming;
 use crate::index::parameters::SampleContext;
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
+use mp4_adapter::cenc::CencScheme;
 use mp4_formats::{
-    boxes::{SampleDescriptionBox, TrackBox},
+    boxes::{SampleDescriptionBox, TrackBox, cenc::SchemeTypeBox},
     errors::Mp4FormatError,
     fourcc::FourCC,
     header::BoxHeader,
@@ -16,9 +17,9 @@ use mp4_formats::{
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{
-    BitCoding, BitSpan, ByteCursor, ByteReader, FieldSpec, NodeId, NodeStatus, ScopeTarget,
-    StructSchema, SyntaxNode, SyntaxTree, SyntaxValue, WireCodecError, WireDecode, WireInspect,
-    WireInspectWith, WireSchema,
+    BitCoding, BitSpan, ByteCursor, ByteReader, FieldSpec, InspectValues, NodeId, NodeStatus,
+    RefRole, ScopeTarget, StructSchema, SyntaxNode, SyntaxTree, SyntaxValue, ValueInfo, ValueKey,
+    ValueTable, WireCodecError, WireDecode, WireInspect, WireInspectWith, WireSchema,
 };
 
 use yams_diagnostics::{Diagnostic, Reason, reason};
@@ -35,8 +36,14 @@ use crate::{
     local,
     doc = "Byte-indexed view of samples within a media data box."
 )]
-#[wire_transient(sample, spec = media_standards::ISO_14496_12_2026, semantics = "8.1.1.3", semantics = "8.5.1.1",
-    doc = "Media bytes of one sample located by its track's sample table or fragment run.")]
+#[wire_transient(
+    sample,
+    domain = Structure,
+    spec = media_standards::ISO_14496_12_2026,
+    semantics = "8.1.1.3",
+    semantics = "8.5.1.1",
+    doc = "Media bytes of one sample located by its track's sample table or fragment run."
+)]
 #[wire_transient(
     sample_group,
     local,
@@ -49,6 +56,7 @@ struct Samples;
 #[wire(name = "mp4_sample", spec = media_standards::ISO_14496_12_2026, semantics = "8.5.1.1")]
 #[wire_computed(
     track_id,
+    domain = Identifier,
     direct_only,
     semantics = "8.3.2.3",
     semantics = "8.8.7.3",
@@ -56,6 +64,7 @@ struct Samples;
 )]
 #[wire_computed(
     sample_description_index,
+    domain = Numeric,
     direct_only,
     semantics = "8.7.4.3",
     semantics = "8.8.7.3",
@@ -69,10 +78,11 @@ struct Samples;
 )]
 #[wire_computed(
     container_sync,
+    domain = Flag,
     direct_only,
     semantics = "8.6.2.1",
     semantics = "8.8.3.1",
-    doc = "Sync sample status indicated by the sync sample table or fragment sample flags and their defaults."
+    doc = "True for a sync sample according to the container's sync table or fragment flags and defaults."
 )]
 #[wire_computed(
     sync_explicit,
@@ -84,10 +94,17 @@ struct Samples;
     local,
     doc = "Whether delivery of this sample has been observed."
 )]
-#[wire_computed(discontinuity_sequence, direct_only, spec = media_standards::RFC8216, semantics = "6.2.1",
-    doc = "HLS discontinuity sequence number of the media segment containing the sample.")]
+#[wire_computed(
+    discontinuity_sequence,
+    domain = Numeric,
+    direct_only,
+    spec = media_standards::RFC8216,
+    semantics = "6.2.1",
+    doc = "HLS discontinuity sequence number of the media segment containing the sample."
+)]
 #[wire_computed(
     timescale,
+    domain = Numeric,
     unit = "ticks/s",
     direct_only,
     semantics = "8.4.2.3",
@@ -95,6 +112,7 @@ struct Samples;
 )]
 #[wire_computed(
     source_dts,
+    domain = Numeric,
     unit = "ticks",
     direct_only,
     semantics = "8.6.1.2.3",
@@ -104,6 +122,7 @@ struct Samples;
 )]
 #[wire_computed(
     composition_offset,
+    domain = Numeric,
     unit = "ticks",
     direct_only,
     semantics = "8.6.1.3.3",
@@ -112,6 +131,7 @@ struct Samples;
 )]
 #[wire_computed(
     sample_duration,
+    domain = Numeric,
     unit = "ticks",
     direct_only,
     semantics = "8.6.1.2.3",
@@ -134,9 +154,10 @@ struct Samples;
 )]
 #[wire_transient(
     sample_data,
+    domain = Contextual,
     direct_only,
     semantics = "8.1.1.3",
-    doc = "Contiguous media data belonging to this sample, excluding the enclosing box header."
+    doc = "Sample bytes interpreted using the selected sample description and its protection scheme, excluding the box header."
 )]
 struct Sample;
 
@@ -189,12 +210,64 @@ impl WireInspectWith<&Mp4Record> for Sample {
     }
 }
 
+// The computed scheme is a string, whereas schm carries an integer FourCC.
+// Project the Clause 10 subset of the container registry once at compile time.
+struct ProtectionScheme;
+
+impl InspectValues for ProtectionScheme {
+    const TABLE: &'static ValueTable = {
+        const fn entry(code: &'static FourCC) -> ValueInfo {
+            let Some(table) = SchemeTypeBox::F.scheme_type.descriptor().semantics.values else {
+                panic!("missing scheme_type registry")
+            };
+            let Ok(name) = str::from_utf8(code.as_bytes()) else {
+                panic!("non-UTF-8 protection scheme")
+            };
+            let rows = table.entries();
+            let mut i = 0;
+            while i < rows.len() {
+                if let ValueKey::Exact(raw) = rows[i].key
+                    && raw == code.to_be_u32() as u64
+                {
+                    return ValueInfo {
+                        key: ValueKey::Text(name),
+                        ..rows[i]
+                    };
+                }
+                i += 1;
+            }
+            panic!("CENC scheme missing from scheme_type registry")
+        }
+        const SVE1: FourCC = FourCC(*b"sve1");
+        static ENTRIES: [ValueInfo; 5] = [
+            entry(&FourCC::CBC1),
+            entry(&CencScheme::Cbcs.fourcc()),
+            entry(&CencScheme::Cenc.fourcc()),
+            entry(&FourCC::CENS),
+            entry(&SVE1),
+        ];
+        static TABLE: ValueTable = ValueTable::new(
+            "mp4.cenc.scheme",
+            &[media_standards::ISO_23001_7_2023.reference(RefRole::ValueTable, Some("10"))],
+            &ENTRIES,
+        );
+        &TABLE
+    };
+}
+
 #[derive(WireSchema)]
 #[wire(name = "cenc_sample_layout", spec = media_standards::ISO_23001_7_2023, semantics = "7.2")]
-#[wire_computed(scheme, direct_only, spec = media_standards::ISO_14496_12_2026, semantics = "13.4.6.3",
-    doc = "Four-character identifier of the protection scheme applied to the sample entry.")]
+#[wire_computed(
+    scheme,
+    values = ProtectionScheme,
+    direct_only,
+    spec = media_standards::ISO_14496_12_2026,
+    semantics = "13.4.6.3",
+    doc = "Four-character identifier of the protection scheme applied to the sample entry."
+)]
 #[wire_computed(
     iv,
+    domain = Bytes,
     semantics = "8.2",
     doc = "Initialization vector for this sample, supplied per sample or as a constant for the track."
 )]
@@ -202,9 +275,10 @@ impl WireInspectWith<&Mp4Record> for Sample {
     subsamples,
     doc = "One pair of clear and protected regions in sample byte order."
 )]
-#[wire_transient(clear_bytes, doc = "Bytes left clear at the start of this subsample.")]
+#[wire_transient(clear_bytes, domain = Opaque, doc = "Bytes left clear at the start of this subsample.")]
 #[wire_transient(
     protected_bytes,
+    domain = Opaque,
     doc = "Region subject to the protection scheme, including any blocks skipped by its encryption pattern."
 )]
 struct CencSampleLayout;

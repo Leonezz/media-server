@@ -41,9 +41,54 @@ use mp4_formats::{
     mp4_box::Mp4Box,
 };
 use wire_codec::{
-    ByteReader, ByteWriter, DisplayHint, NodeStatus, SyntaxValue, WireDecode, WireEncode,
-    WireInspect,
+    ByteReader, ByteWriter, DisplayHint, NodeStatus, SyntaxValue, ValueDomain, WireDecode,
+    WireEncode, WireInspect,
 };
+
+#[test]
+fn fourcc_tables_distinguish_brands_sample_formats_and_box_types() {
+    let report = FileTypeBox::inspect_slice(b"qt  \0\0\0\x01av02au02zz?!emsgcwvtsaie");
+    assert!(report.is_ok());
+    for (path, label) in [
+        ("major_brand", Some("qt  ")),
+        ("compatible_brands[0]", Some("av02")),
+        ("compatible_brands[1]", None),
+        ("compatible_brands[2]", None),
+        ("compatible_brands[3]", Some("emsg")),
+        ("compatible_brands[4]", Some("cwvt")),
+        ("compatible_brands[5]", Some("saie")),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.value_info().map(|v| v.label), label, "{path}");
+    }
+    let version = report.tree.find_by_path("minor_version").unwrap();
+    assert_eq!(version.desc.semantics.domain, Some(ValueDomain::Contextual));
+
+    // Both av02 and au02 sample entries use the av02 file brand.
+    for (code, label, format) in [
+        (b"au02", Some("au02"), Some("au02")),
+        (b"moov", Some("moov"), None),
+        (b"emsg", Some("emsg"), None),
+        (b"zz?!", None, None),
+    ] {
+        let header = BoxHeader::inspect_slice(&[b"\0\0\0\x08".as_slice(), code].concat());
+        assert!(header.is_ok());
+        let node = header.tree.find_by_path("box_type").unwrap();
+        assert_eq!(
+            node.value,
+            SyntaxValue::UInt(u32::from_be_bytes(*code).into())
+        );
+        assert_eq!(node.value_info().map(|v| v.label), label);
+        let original = OriginalFormatBox::inspect_slice(code);
+        assert!(original.is_ok());
+        let node = original.tree.find_by_path("data_format").unwrap();
+        assert_eq!(node.value_info().map(|v| v.label), format);
+    }
+    let short = BoxHeader::inspect_slice(b"\0\0\0\x08moo");
+    let node = short.tree.find_by_path("box_type").unwrap();
+    assert_eq!(node.status, NodeStatus::Truncated);
+    assert!(node.value_info().is_none());
+}
 
 #[test]
 fn track_dimensions_distinguish_fixed_point_storage_from_derived_pixels() {
@@ -1516,6 +1561,7 @@ fn inspect_esds_descriptors_and_labels() {
         .find(|n| n.name() == "object_type_indication")
         .unwrap();
     assert_eq!(oti_node.meaning.as_deref(), Some("Mpeg4Audio"));
+    assert_eq!(oti_node.value_info().unwrap().label, "Mpeg4Audio");
 
     let st_node = rep
         .tree
@@ -1524,6 +1570,7 @@ fn inspect_esds_descriptors_and_labels() {
         .find(|n| n.name() == "stream_type")
         .unwrap();
     assert_eq!(st_node.meaning.as_deref(), Some("AudioStream"));
+    assert_eq!(st_node.value_info().unwrap().label, "AudioStream");
 
     let dsi_node = rep
         .tree
@@ -4343,9 +4390,25 @@ fn fiel_box_localizes_fields_and_cites_quicktime_extension() {
                     .refs()
                     .map(|r| (r.spec, r.clause, r.role))
                     .collect::<Vec<_>>(),
-                vec![(&media_standards::QUICKTIME, None, RefRole::Syntax)]
+                vec![
+                    (&media_standards::QUICKTIME, None, RefRole::ValueTable),
+                    (&media_standards::QUICKTIME, None, RefRole::Syntax),
+                ]
             );
         }
+    }
+    for (fields, detail, label) in [
+        (1, 0, Some("Progressive")),
+        (2, 1, Some("SequentialTopFirst")),
+        (2, 6, Some("SequentialBottomFirst")),
+        (2, 9, Some("InterleavedTopFirst")),
+        (2, 14, Some("InterleavedBottomFirst")),
+        (2, 2, None),
+    ] {
+        let report = FieldHandlingBox::inspect_slice(&[fields, detail]);
+        assert_eq!(report.parsed.unwrap().field_ordering, detail);
+        let node = report.tree.find_by_path("field_ordering").unwrap();
+        assert_eq!(node.value_info().map(|v| v.label), label);
     }
 }
 
@@ -4483,6 +4546,14 @@ fn subtitle_sample_entries_webvtt_sample_cenc_wrap_and_senc_inspect() {
     let senc_rep = SampleEncryptionBox::inspect_bytes_with(senc_bytes, 8);
     assert!(senc_rep.is_ok(), "tree:\n{}", senc_rep.tree);
     assert_eq!(senc_rep.parsed.unwrap(), senc);
+    for (path, domain) in [
+        ("payload", ValueDomain::Contextual),
+        ("payload.entries[0].iv", ValueDomain::Bytes),
+        ("payload.entries[0].subsample_count", ValueDomain::Numeric),
+    ] {
+        let node = senc_rep.tree.find_by_path(path).unwrap();
+        assert_eq!(node.desc.semantics.domain, Some(domain), "{path}");
+    }
     assert_eq!(
         senc_rep
             .tree

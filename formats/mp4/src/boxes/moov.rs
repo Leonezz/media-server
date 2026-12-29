@@ -34,9 +34,10 @@ use crate::{
     box_payload,
     doc = "Bounded payload bytes of the current child box within edts."
 )]
-#[wire_transient(unknown_box, doc = "Payload of an extension box within edts.")]
+#[wire_transient(unknown_box, domain = Opaque, doc = "Payload of an extension box within edts.")]
 pub struct EditBox {
     /// Optional edit list mapping track media time to the movie timeline.
+    #[wire(domain = Structure)]
     pub elst: Option<EditListBox>,
 }
 
@@ -106,38 +107,48 @@ impl WireEncode for EditBox {
 )]
 #[wire_transient(
     unknown_box,
+    domain = Opaque,
     doc = "Skipped payload bytes of an unrecognized or duplicate child box within stbl."
 )]
 pub struct SampleTableBox {
     /// Required 'stsd' child box describing sample entry formats and codec initialization data.
+    #[wire(domain = Structure)]
     pub stsd: SampleDescriptionBox,
     /// Required 'stts' child box mapping sample indices to decoding time deltas.
+    #[wire(domain = Structure)]
     pub stts: TimeToSampleBox,
     /// Optional 'ctts' child box supplying composition time offsets between decode and presentation order.
+    #[wire(domain = Structure)]
     pub ctts: Option<CompositionOffsetBox>,
     /// Required 'stsc' child box mapping sample runs to media chunks and sample description indices.
+    #[wire(domain = Structure)]
     pub stsc: SampleToChunkBox,
     /// Required sample size table populated from the first 'stsz' or compact 'stz2' child box.
+    #[wire(domain = Structure)]
     pub stsz: SampleSizeBox,
     /// Required chunk byte-offset table populated from the first 32-bit 'stco' or 64-bit 'co64' child box.
+    #[wire(domain = Structure)]
     pub stco: ChunkOffsetBox,
     /// Optional 'stss' child box listing 1-based random-access sync sample numbers.
+    #[wire(domain = Structure)]
     pub stss: Option<SyncSampleBox>,
     /// Optional 'sdtp' child box declaring per-sample coding dependency and redundancy flags.
+    #[wire(domain = Structure)]
     pub sdtp: Option<SampleDependencyTypeBox>,
     /// Indexed 'sbgp' child boxes assigning runs of samples to sample group descriptions.
+    #[wire(domain = Structure)]
     pub sbgp: Vec<SampleToGroupBox>,
     /// Indexed 'sgpd' child boxes defining payload descriptions for sample groups.
-    #[wire(constraint = "10.12.1")]
+    #[wire(domain = Structure, constraint = "10.12.1")]
     pub sgpd: Vec<SampleGroupDescriptionBox>,
     /// Sample auxiliary information size tables ('saiz') within this sample table.
-    #[wire(syntax = "8.7.8.2")]
+    #[wire(domain = Structure, syntax = "8.7.8.2")]
     pub saiz: Vec<SampleAuxiliaryInformationSizesBox>,
     /// Sample auxiliary information offset tables ('saio') within this sample table.
-    #[wire(syntax = "8.7.9.2")]
+    #[wire(domain = Structure, syntax = "8.7.9.2")]
     pub saio: Vec<SampleAuxiliaryInformationOffsetsBox>,
     /// Optional sample encryption box ('senc') carrying per-sample IVs and subsample maps.
-    #[wire(direct_only, spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
+    #[wire(domain = Structure, direct_only, spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
     pub senc: Option<SampleEncryptionBox>,
 }
 
@@ -382,14 +393,18 @@ impl WireEncode for SampleTableBox {
 )]
 #[wire_transient(
     unknown_box,
+    domain = Opaque,
     doc = "Skipped payload bytes of an unrecognized or duplicate child box within minf."
 )]
 pub struct MediaInformationBox {
     /// Media header selected by the track handler.
+    #[wire(domain = Structure)]
     pub media_header: Option<MediaHeaderVariant>,
     /// Data reference locations for this track's media.
+    #[wire(domain = Structure)]
     pub dinf: Option<DataInformationBox>,
     /// Required 'stbl' child box indexing sample timing, sizes, descriptions, and byte offsets.
+    #[wire(domain = Structure)]
     pub stbl: SampleTableBox,
 }
 
@@ -519,14 +534,18 @@ impl MediaInformationBox {
 )]
 #[wire_transient(
     unknown_box,
+    domain = Opaque,
     doc = "Skipped payload bytes of an unrecognized or duplicate child box within mdia."
 )]
 pub struct MediaBox {
     /// Required 'mdhd' child box declaring media timescale, duration, timestamps, and language.
+    #[wire(domain = Structure)]
     pub mdhd: MediaHeaderBox,
     /// Required 'hdlr' child box declaring the track media handler type and name.
+    #[wire(domain = Structure)]
     pub hdlr: HandlerBox,
     /// Required 'minf' child box containing the media header, data references, and sample table.
+    #[wire(domain = Structure)]
     pub minf: MediaInformationBox,
 }
 
@@ -633,20 +652,27 @@ impl WireEncode for MediaBox {
 )]
 #[wire_transient(
     unknown_box,
+    domain = Opaque,
     doc = "Skipped payload bytes of an unrecognized or duplicate child box within trak."
 )]
 pub struct TrackBox {
     /// Required 'tkhd' child box declaring track ID, flags, presentation duration, and display geometry.
+    #[wire(domain = Structure)]
     pub tkhd: TrackHeaderBox,
     /// Optional 'tref' child box declaring typed references from this track to other tracks.
+    #[wire(domain = Structure)]
     pub tref: Option<TrackReferenceBox>,
     /// Optional 'edts' child box holding the track's edit list.
+    #[wire(domain = Structure)]
     pub edts: Option<EditBox>,
     /// Required 'mdia' child box containing the track's media header, handler, and sample table.
+    #[wire(domain = Structure)]
     pub mdia: MediaBox,
     /// Optional 'udta' child box carrying track-level user-defined metadata.
+    #[wire(domain = Structure)]
     pub udta: Option<UserDataBox>,
     /// Optional 'meta' child box carrying track-level structured metadata.
+    #[wire(domain = Structure)]
     pub meta: Option<MetaBox>,
 }
 
@@ -785,20 +811,27 @@ impl WireEncode for TrackBox {
 )]
 #[wire_transient(
     unknown_box,
+    domain = Opaque,
     doc = "Skipped payload bytes of an unrecognized, duplicate, or failed-inventory track child box within moov."
 )]
 pub struct MovieBox {
     /// Required 'mvhd' child box declaring overall movie timescale, duration, rate, volume, and next_track_id.
+    #[wire(domain = Structure)]
     pub mvhd: MovieHeaderBox,
     /// Indexed 'trak' child boxes defining each media, hint, or metadata track in encounter order.
+    #[wire(domain = Structure)]
     pub tracks: Vec<TrackBox>,
     /// Strongly-typed `mvex` (`MovieExtendsBox`) when present (fragmented MP4 / CMAF).
+    #[wire(domain = Structure)]
     pub mvex: Option<MovieExtendsBox>,
     /// Optional 'udta' child box carrying movie-level user-defined metadata.
+    #[wire(domain = Structure)]
     pub udta: Option<UserDataBox>,
     /// Optional 'meta' child box carrying movie-level structured metadata.
+    #[wire(domain = Structure)]
     pub meta: Option<MetaBox>,
     /// Indexed 'pssh' child boxes carrying movie-level DRM protection system initialization headers.
+    #[wire(domain = Structure)]
     pub pssh: Vec<ProtectionSystemSpecificHeaderBox>,
 }
 

@@ -20,6 +20,7 @@ pub struct FreeSpaceBox {
     #[wire(skip)]
     pub box_type: FourCC,
     /// Arbitrary ignored padding bytes spanning the remainder of the free or skip box.
+    #[wire(domain = Reserved)]
     pub data: Bytes,
 }
 
@@ -76,6 +77,7 @@ impl WireEncode for FreeSpaceBox {
 #[wire(name = "mdat", spec = media_standards::ISO_14496_12_2026, syntax = "8.1.1.2")]
 pub struct MediaDataBox {
     /// Opaque media sample bytes spanning the remainder of the box, addressed by chunk and run offsets.
+    #[wire(domain = Opaque)]
     pub data: Bytes,
 }
 
@@ -113,8 +115,10 @@ impl WireEncode for MediaDataBox {
 #[wire(name = "pdin_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.1.3.2")]
 pub struct ProgressiveDownloadInfoEntry {
     /// Download rate in bytes per second to which initial_delay applies.
+    #[wire(domain = Numeric)]
     pub rate: u32,
     /// Suggested playback startup delay in milliseconds when downloading at rate.
+    #[wire(domain = Numeric)]
     pub initial_delay: u32,
 }
 
@@ -136,8 +140,10 @@ impl WireInspect for ProgressiveDownloadInfoEntry {
 #[wire(name = "pdin", spec = media_standards::ISO_14496_12_2026, syntax = "8.1.3.2")]
 pub struct ProgressiveDownloadInfoBox {
     /// Version and flags before the download rate and initial delay pairs. The version is 0.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Sequential 8-byte (rate, initial_delay) entries (indexed from 0) spanning the remainder of the box.
+    #[wire(domain = Structure)]
     pub entries: Vec<ProgressiveDownloadInfoEntry>,
 }
 
@@ -206,12 +212,13 @@ impl WireEncode for ProgressiveDownloadInfoBox {
     box_payload,
     doc = "Bounded payload bytes of the current child box within udta."
 )]
-#[wire_transient(terminator, direct_only, spec = media_standards::QTFF, doc = "Optional four-byte zero marking the end of the QuickTime user data atom list.")]
+#[wire_transient(terminator, domain = Fixed, direct_only, spec = media_standards::QTFF, doc = "Optional four-byte zero marking the end of the QuickTime user data atom list.")]
 pub struct UserDataBox {
     /// A QuickTime list can include one final 32-bit zero size.
     #[wire(skip)]
     pub terminated: bool,
     /// Raw payload bytes of each child box preserved in encounter order.
+    #[wire(domain = Opaque)]
     pub children: Vec<RawBox>,
 }
 
@@ -284,10 +291,13 @@ impl WireEncode for UserDataBox {
 )]
 pub struct MetaBox {
     /// ISO version and flags, absent when a QuickTime handler starts at the first payload byte.
+    #[wire(domain = Structure)]
     pub full_header: Option<FullBoxHeader>,
     /// QuickTime starts with the handler. ISO permits omission for primary items or entity groups.
+    #[wire(domain = Structure)]
     pub hdlr: Option<HandlerBox>,
     /// Raw payload bytes of all remaining child boxes in encounter order.
+    #[wire(domain = Opaque)]
     pub children: Vec<RawBox>,
 }
 

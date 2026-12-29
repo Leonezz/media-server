@@ -118,18 +118,20 @@ fn write_obus(
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2C", spec = media_standards::AV2_ISOBMFF_20261221, syntax = "3.2.2.3", semantics = "3.2.2.4", constraint = "3.2.2.2")]
 #[wire_scope(header, doc = "Configuration version and four reserved bits.")]
-#[wire_transient(version, doc = "Only version zero is defined by the working draft.")]
+#[wire_transient(version, domain = Fixed, doc = "Only version zero is defined by the working draft.")]
 #[wire_transient(
     unused,
+    domain = Reserved,
     doc = "Readers ignore these bits and writers set them to zero."
 )]
 #[wire_transient(
     config_obus_count_minus1,
+    domain = Numeric,
     doc = "Number of configuration OBUs minus one."
 )]
 pub struct OutOfBandAv2CodecConfigurationBox {
     /// One to 256 Annex B records in temporal-unit header order.
-    #[wire(rename = "config_obu")]
+    #[wire(domain = Structure, rename = "config_obu")]
     obus: Vec<Av2Obu>,
 }
 
@@ -206,8 +208,8 @@ impl WireEncode for OutOfBandAv2CodecConfigurationBox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "au2C", spec = media_standards::AV2_ISOBMFF_20261221, syntax = "3.2.2.3", semantics = "3.2.2.4")]
 #[wire_scope(fields, doc = "Packed in-band decoder capability limits.")]
-#[wire_transient(version, doc = "Only version zero is defined by the working draft.")]
-#[wire_transient(unused, doc = "Readers ignore this bit and writers set it to zero.")]
+#[wire_transient(version, domain = Fixed, doc = "Only version zero is defined by the working draft.")]
+#[wire_transient(unused, domain = Reserved, doc = "Readers ignore this bit and writers set it to zero.")]
 pub struct InBandAv2CodecConfigurationBox {
     /// Highest advertised AV2 profile, including preserved reserved code points.
     #[wire(values = Av2Profile)]
@@ -215,7 +217,8 @@ pub struct InBandAv2CodecConfigurationBox {
     /// Highest advertised AV2 level.
     #[wire(values = Av2Level)]
     pub max_level_idx: Av2Level,
-    /// False limits the track to Main tier.
+    /// When set, High tier is permitted. When clear, the track is limited to Main tier.
+    #[wire(domain = Flag)]
     pub max_tier: bool,
 }
 

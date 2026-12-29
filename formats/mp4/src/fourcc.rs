@@ -1,6 +1,24 @@
 use std::{borrow::Cow, fmt};
 
-use wire_codec::InspectLabel;
+use wire_codec::{InspectLabel, ValueInfo, ValueKey, ValueStatus};
+
+// FourCCs arrive on the wire as big-endian integers. Build the lookup
+// index at compile time without coupling catalog order to numeric order.
+macro_rules! fourcc_table {
+    ($ty:ident, $name:literal, [$(($spec:path, $clause:expr)),+ $(,)?], [$($entry:expr),+ $(,)?]) => {
+        impl wire_codec::InspectValues for $ty {
+            const TABLE: &'static wire_codec::ValueTable = {
+                static TABLE: wire_codec::ValueTable = wire_codec::ValueTable::new(
+                    $name,
+                    &[$($spec.reference(wire_codec::RefRole::ValueTable, $clause)),+],
+                    &wire_codec::ValueTable::sorted([$($entry),+]),
+                );
+                &TABLE
+            };
+        }
+    };
+}
+pub(crate) use fourcc_table;
 
 /// ISO BMFF 4-byte box / brand / handler identifier (`uint(32)` big-endian).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -21,6 +39,26 @@ impl FourCC {
 
     pub const fn as_bytes(&self) -> &[u8; 4] {
         &self.0
+    }
+
+    // FourCC fields are read as big-endian integers. Only the display label
+    // uses the printable spelling, including significant trailing spaces.
+    pub(crate) const fn value(&'static self, summary: &'static str) -> ValueInfo {
+        Self::registered(&self.0, summary)
+    }
+
+    // Registered codes without a dedicated decoder or public constant.
+    pub(crate) const fn registered(code: &'static [u8; 4], summary: &'static str) -> ValueInfo {
+        let Ok(label) = std::str::from_utf8(code) else {
+            panic!("non-UTF-8 FourCC in a static code table")
+        };
+        ValueInfo {
+            key: ValueKey::Exact(Self(*code).to_be_u32() as u64),
+            label,
+            summary: Some(summary),
+            status: ValueStatus::Assigned,
+            refs: &[],
+        }
     }
 
     // Top-level & container boxes
