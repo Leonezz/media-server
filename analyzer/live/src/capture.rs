@@ -281,6 +281,11 @@ impl Input {
             }
             Self::Tap(_, TapEvent::Qos(TapQosEvent::FrameLineage { units, source, .. })) => {
                 let extra = match source {
+                    Some(TapFrameSource::MpegTsAudio(audio)) => {
+                        audio.framed_slices.len()
+                            + audio.payload_slices.len()
+                            + usize::from(audio.pes_header.is_some())
+                    }
                     Some(TapFrameSource::MpegTsVvc(vvc)) => {
                         vvc.framed_slices.len()
                             + vvc.source.nals.len()

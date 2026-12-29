@@ -365,9 +365,14 @@ where
 #[cfg(test)]
 pub(super) fn expanded_unit(session: &AnalysisSession, id: analyzer_core::FrameId) -> InspectView {
     use analyzer_core::{EntityAnchor, inspect_lineage_node};
-    let unit_id = session.frame(id).unwrap().sub_units[0];
+    let (unit_id, inspect) = session
+        .frame(id)
+        .unwrap()
+        .sub_units
+        .iter()
+        .find_map(|&id| Some((id, crate::playback().unit_inspector(session, id)?)))
+        .expect("audio codec unit");
     let unit = session.sub_unit(unit_id).unwrap();
-    let inspect = crate::playback().unit_inspector(session, unit_id).unwrap();
     assert!(inspect(session, unit, None, &mut || true).is_err());
     let stack = session.resolve_lineage(EntityAnchor::SubUnit(unit_id));
     let initial = inspect_lineage_node(session, stack.active_node().unwrap()).unwrap();

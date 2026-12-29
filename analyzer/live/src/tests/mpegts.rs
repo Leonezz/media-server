@@ -458,49 +458,49 @@ fn live_ts_unknown_video_codec_does_not_default_to_avc() {
     );
 }
 
-#[test]
-fn p1_6_live_ts_trims_psi_stuffing_and_tracks_duplicate_aac_ranges() {
-    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-    use codec_common::{
-        FrameType,
-        audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo},
-    };
-    use media_core::MediaFrame;
-    use wire_codec::WireDecode;
-
-    // Emit 3 identical silent AAC frames packed into the same PES/packets.
+fn audio_transport(rates: &[[u8; 2]], payload: Bytes) -> Vec<u8> {
     let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
-    let mut out = tokio_util::bytes::BytesMut::new();
-    let asc = AudioSpecificConfig::parse(&[0x12, 0x10]).unwrap();
-    let fmt = AudioFormat::try_from(&asc).unwrap();
-    mux.push_frame(
-        &MediaFrame::AudioConfig {
-            timestamp_nano: 0,
-            audio_format: fmt,
-            config: Box::new(AudioConfig::AAC(Box::new(asc))),
-        },
-        &mut out,
-    )
-    .unwrap();
-    let silence = tokio_util::bytes::Bytes::from_static(&[0x21, 0x1A, 0x00, 0x00, 0x00, 0x00]);
-    for i in 0..3u64 {
+    let mut out = BytesMut::new();
+    for (i, config) in rates.iter().enumerate() {
+        let asc = AudioSpecificConfig::parse(config).unwrap();
+        let fmt = AudioFormat::try_from(&asc).unwrap();
+        let timestamp = i as u64 * 24_000_000;
+        if i == 0 || config != &rates[i - 1] {
+            mux.push_frame(
+                &MediaFrame::AudioConfig {
+                    timestamp_nano: timestamp,
+                    audio_format: fmt,
+                    config: Box::new(AudioConfig::AAC(Box::new(asc))),
+                },
+                &mut out,
+            )
+            .unwrap();
+        }
         mux.push_frame(
             &MediaFrame::Audio {
                 frame_info: AudioFrameInfo::new(
                     AudioCodecCommon::AAC,
-                    FrameType::KeyFrame,
+                    FrameType::CodedFrames,
                     fmt.sample_rate,
                     fmt.sample_format,
                     fmt.channels,
-                    i * 21_333_333,
+                    timestamp,
                 ),
-                payload: silence.clone(),
+                payload: payload.clone(),
             },
             &mut out,
         )
         .unwrap();
     }
-    let ts_bytes = out.to_vec();
+    out.to_vec()
+}
+
+#[test]
+fn p1_6_live_ts_trims_psi_stuffing_and_tracks_duplicate_aac_ranges() {
+    // The same two bytes appear inside every ADTS header and as each
+    // artificial payload. Searching for the first match selects the header.
+    let repeated = Bytes::from_static(&[0x50, 0x80]);
+    let ts_bytes = audio_transport(&[[0x12, 0x10]; 3], repeated.clone());
     let base = spawn_http_server(vec![("/dup.ts".to_owned(), "video/mp2t", ts_bytes, false)]);
     let handle = LiveCaptureHandle::start_with_options(
         format!("{base}/dup.ts"),
@@ -531,16 +531,233 @@ fn p1_6_live_ts_trims_psi_stuffing_and_tracks_duplicate_aac_ranges() {
         .unwrap();
     assert!(mpegts_formats::PatSection::decode_exact(pat_bytes).is_ok());
 
-    // Duplicate AAC frames must advance progressively (distinct byte ranges).
     let audio_ranges: Vec<_> = session
         .frames
         .iter()
         .filter(|f| f.kind == FrameKind::Audio)
-        .map(|f| f.payload_range.clone())
+        .map(|f| {
+            let packet = session.packet(*f.packet_ids.last().unwrap()).unwrap();
+            let end = packet.byte_range.end;
+            let raw = f
+                .sub_units
+                .iter()
+                .filter_map(|&id| session.sub_unit(id))
+                .find(|u| u.inspect_target == targets::AAC_RAW_DATA_BLOCK)
+                .unwrap();
+            assert_eq!(
+                session.unit_ranges(raw),
+                std::slice::from_ref(&(end - 2..end))
+            );
+            assert_eq!(session.sample_bytes(f, 2).unwrap(), repeated);
+            assert_eq!(
+                session.source.slice_bytes(end - 7..end - 5).unwrap(),
+                repeated
+            );
+            f.payload_range.clone()
+        })
         .collect();
     assert_eq!(audio_ranges.len(), 3);
     assert_ne!(audio_ranges[0], audio_ranges[1]);
     assert_ne!(audio_ranges[1], audio_ranges[2]);
+}
+
+#[test]
+fn ts_audio_rejects_missing_or_mismatched_fragments_before_publishing_units() {
+    use crate::accumulator::LiveSessionAccumulator;
+    use client_utils::tap::{
+        BoundedTap, MemoryTap, TapEvent, TapFrameSource, TapQosEvent, WireTap,
+    };
+    let now = std::time::Instant::now();
+    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut frames = Vec::new();
+    engine
+        .push_bytes(&mux_segment(0), now, &mut tap, &mut frames)
+        .unwrap();
+    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    let seq = frames
+        .iter()
+        .find(|f| matches!(f.frame, MediaFrame::Audio { .. }))
+        .unwrap()
+        .frame_seq;
+    for fault in ["none", "omit", "missing packet", "range", "mismatch"] {
+        let mut acc = LiveSessionAccumulator::new("audio.ts", formats::MPEG_TS);
+        for (at, mut event) in tap.snapshot() {
+            if let TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                source,
+                frame_seq,
+                ..
+            }) = &mut event
+                && *frame_seq == seq
+            {
+                let Some(TapFrameSource::MpegTsAudio(audio)) = source else {
+                    panic!("missing TS audio source")
+                };
+                assert_eq!(units.len(), audio.packet_seqs.len());
+                assert_eq!(audio.payload_slices.len(), 1);
+                match fault {
+                    "omit" => *source = None,
+                    "missing packet" => units.clear(),
+                    "range" => audio.payload_slices[0].byte_range.end = TS_PACKET_LEN + 1,
+                    "mismatch" => {
+                        // Keep both slices in bounds and aligned to the same
+                        // logical suffix. Only the byte comparison can fail.
+                        audio.framed_slices[0].byte_range.end -= 1;
+                        audio.payload_slices[0].byte_range.start -= 1;
+                        audio.payload_slices[0].byte_range.end -= 1;
+                    }
+                    _ => {
+                        let (mut tap, rx) = BoundedTap::capture(
+                            std::num::NonZeroUsize::MIN,
+                            audio.retained_bytes() - 1,
+                        );
+                        tap.on_event(at, event.clone());
+                        assert!(rx.truncated());
+                    }
+                }
+            }
+            acc.push_tap_event(at, event);
+        }
+        for frame in frames.iter().cloned() {
+            acc.push_media_frame(frame);
+        }
+        let session = acc.snapshot_final().unwrap();
+        let expected = usize::from(fault == "none");
+        assert_eq!(
+            session
+                .frames
+                .iter()
+                .filter(|f| f.kind == FrameKind::Audio)
+                .count(),
+            expected,
+            "{fault}"
+        );
+        assert_eq!(
+            session
+                .sub_units
+                .iter()
+                .filter(|u| u.inspect_target == targets::AAC_RAW_DATA_BLOCK)
+                .count(),
+            expected,
+            "{fault}"
+        );
+        assert!(
+            session
+                .sub_units
+                .iter()
+                .all(|u| session.frame(u.frame_id).is_some())
+        );
+    }
+}
+
+fn capture_audio_gap(
+    configs: [[u8; 2]; 3],
+    mut edit: impl FnMut(usize, &mut client_utils::tap::TapQosEvent),
+) -> analyzer_inputs::AnalysisSession {
+    use crate::accumulator::LiveSessionAccumulator;
+    use client_utils::tap::{MemoryTap, TapEvent, TapQosEvent};
+    let now = std::time::Instant::now();
+    let bytes = audio_transport(&configs, Bytes::from_static(AAC_RDB));
+    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut frames = Vec::new();
+    engine
+        .push_bytes(&bytes, now, &mut tap, &mut frames)
+        .unwrap();
+    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    let mut acc = LiveSessionAccumulator::new("gap.ts", formats::MPEG_TS);
+    for (at, mut event) in tap.snapshot() {
+        if let TapEvent::Qos(qos) = &mut event
+            && let TapQosEvent::FrameLineage { frame_seq, .. } = qos
+        {
+            let i = frames
+                .iter()
+                .position(|f| f.frame_seq == *frame_seq)
+                .unwrap();
+            edit(i, qos);
+        }
+        acc.push_tap_event(at, event);
+    }
+    for frame in frames {
+        acc.push_media_frame(frame);
+    }
+    acc.snapshot_final().unwrap()
+}
+
+const ASC_44100: [u8; 2] = [0x12, 0x10];
+const ASC_48000: [u8; 2] = [0x11, 0x90];
+
+#[test]
+fn ts_audio_skipped_sample_breaks_history_but_keeps_the_configuration() {
+    use client_utils::tap::TapQosEvent;
+    let session = capture_audio_gap([ASC_44100; 3], |i, qos| {
+        if i == 2
+            && let TapQosEvent::FrameLineage { units, .. } = qos
+        {
+            units.clear();
+        }
+    });
+    assert_eq!(session.frames.len(), 3);
+    let before = session.sample_binding(&session.frames[1]);
+    let after = session.sample_binding(&session.frames[2]);
+    assert_eq!(before.configuration, Some(session.frames[0].id));
+    assert_eq!(after.configuration, before.configuration);
+    assert_eq!(
+        (before.discontinuity, after.discontinuity),
+        (Some(0), Some(1))
+    );
+}
+
+#[test]
+fn ts_audio_rejected_configuration_cannot_leave_a_stale_binding() {
+    use client_utils::tap::TapQosEvent;
+    for unidentified in [false, true] {
+        let session = capture_audio_gap([ASC_44100, ASC_48000, ASC_48000], |i, qos| {
+            if i == 2
+                && let TapQosEvent::FrameLineage { units, source, .. } = qos
+            {
+                if unidentified {
+                    *source = None;
+                } else {
+                    units.clear();
+                }
+            }
+        });
+        assert_eq!(session.frames.len(), 4);
+        assert!(analyzer_inputs::effective_audio_config(&session, session.frames[1].id).is_some());
+        for frame in session.frames.iter().skip(2) {
+            let binding = session.sample_binding(frame);
+            assert_eq!(binding.configuration, None);
+            assert_eq!(binding.discontinuity, Some(1));
+            assert!(analyzer_inputs::effective_audio_config(&session, frame.id).is_none());
+        }
+    }
+}
+
+#[test]
+fn ts_audio_rejected_first_sample_cannot_undo_an_announced_epoch() {
+    use client_utils::tap::{TapFrameSource, TapQosEvent};
+    let session = capture_audio_gap([ASC_44100, ASC_48000, ASC_48000], |i, qos| {
+        if let TapQosEvent::FrameLineage {
+            units,
+            source: Some(TapFrameSource::MpegTsAudio(audio)),
+            ..
+        } = qos
+        {
+            audio.after_discontinuity = matches!(i, 2 | 3);
+            if i == 3 {
+                units.clear();
+            }
+        }
+    });
+    assert_eq!(session.frames.len(), 4);
+    let header = &session.frames[2];
+    assert_eq!(header.kind, FrameKind::Config);
+    assert_eq!(session.sample_binding(header).discontinuity, Some(1));
+    let recovered = session.sample_binding(&session.frames[3]);
+    assert_eq!(recovered.configuration, Some(header.id));
+    assert_eq!(recovered.discontinuity, Some(1));
 }
 
 fn assert_vvc_capture(session: &analyzer_inputs::AnalysisSession) {

@@ -9,7 +9,6 @@ use std::{
 
 use codec_common::{
     FrameType,
-    audio::AudioConfig,
     video::{VideoCodecCommon, VideoFrameUnit},
 };
 use media_core::MediaFrame as StreamMediaFrame;
@@ -18,8 +17,8 @@ use mpegts_adapter::{
     sub_slices_in_payload,
 };
 use mpegts_formats::{
-    M2TS_PACKET_LEN, M2tsPacket, OPUS_CONTROL_SYNCWORD, OpusAudioHeader, PesHeader,
-    TS_204_PACKET_LEN, TS_PACKET_LEN, Ts204Packet, TsPacket, TsPacketStride,
+    M2TS_PACKET_LEN, M2tsPacket, PesHeader, TS_204_PACKET_LEN, TS_PACKET_LEN, Ts204Packet,
+    TsPacket, TsPacketStride,
 };
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireDecode;
@@ -29,7 +28,6 @@ use crate::{
     ClockDomain, CodecKind, FrameId, FrameKind, FrameTime, IndexObserver, IndexPhase, MediaFrame,
     MediaTrack, PacketId, PacketRecord, SignalingEvent, SignalingId, SubUnit, SubUnitId, TrackId,
     TrackKind,
-    audio::DemuxedAudio,
     errors::{AnalyzerError, AnalyzerResult},
     ingest::{ContainerConfigs, IngestDraft, RecordMetadata},
     source::ByteSource,
@@ -37,6 +35,9 @@ use crate::{
 
 use super::mpeg::{self, MpegUnitSpec, read_ranges, span_of};
 
+mod audio;
+mod source;
+pub use audio::{AudioIndex, AudioTransport};
 mod vvc;
 pub use vvc::{VvcIndex, VvcPesRecord, VvcRecord, VvcTransport, vvc_source};
 
@@ -49,7 +50,7 @@ pub struct MpegTsFrameRecord {
     pub config: Option<FrameId>,
     pub is_config: bool,
     pub projected_units: Vec<MpegUnitSpec>,
-    pub audio_fragments: Option<Vec<Range<usize>>>,
+    audio_payload: Option<audio::AudioPayload>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,24 +70,27 @@ impl MpegTsRecords {
     }
 
     pub(crate) fn sample_fragments(&self, id: FrameId) -> Option<&[Range<usize>]> {
-        self.frames
-            .get(&id)?
-            .audio_fragments
-            .as_deref()
-            .or_else(|| self.vvc.get(&id).map(|au| au.payload.as_slice()))
+        if let Some(au) = self.vvc.get(&id) {
+            return Some(&au.payload);
+        }
+        let record = self.frames.get(&id)?;
+        let ranges = match record.audio_payload.as_ref()? {
+            audio::AudioPayload::Unit(unit) => &self.unit(id, *unit)?.ranges,
+            audio::AudioPayload::Opaque(ranges) => ranges,
+        };
+        (ranges.len() > 1).then_some(ranges.as_slice())
     }
 
-    pub(crate) fn vvc_unit(&self, frame: FrameId, unit: SubUnitId) -> Option<&MpegUnitSpec> {
-        let au = self.vvc.get(&frame)?;
-        let offset = unit.0.checked_sub(au.pes.first()?.header.unit.0)? as usize;
-        if let Some(pes) = au.pes.get(offset) {
-            return Some(&pes.header);
+    pub(crate) fn unit(&self, frame: FrameId, unit: SubUnitId) -> Option<&MpegUnitSpec> {
+        if let Some(au) = self.vvc.get(&frame) {
+            let offset = unit.0.checked_sub(au.pes.first()?.header.unit.0)? as usize;
+            if let Some(pes) = au.pes.get(offset) {
+                return Some(&pes.header);
+            }
         }
-        self.frames
-            .get(&frame)?
-            .projected_units
-            .get(offset - au.pes.len())
-            .filter(|spec| spec.unit == unit)
+        let units = &self.frames.get(&frame)?.projected_units;
+        let offset = unit.0.checked_sub(units.first()?.unit.0)? as usize;
+        units.get(offset).filter(|spec| spec.unit == unit)
     }
 }
 
@@ -172,6 +176,18 @@ fn ensure_ts_track(
         }
         return tid;
     }
+    let tid = append_track(draft, kind, key_id, codec, label);
+    tracks.insert((kind, key_id), tid);
+    tid
+}
+
+fn append_track(
+    draft: &mut IngestDraft,
+    kind: TrackKind,
+    key_id: u16,
+    codec: CodecKind,
+    label: String,
+) -> TrackId {
     let tid = TrackId(draft.tracks.len() as u32);
     draft.tracks.push(MediaTrack {
         id: tid,
@@ -188,7 +204,6 @@ fn ensure_ts_track(
         init_packet: None,
         container_info: None,
     });
-    tracks.insert((kind, key_id), tid);
     tid
 }
 
@@ -359,8 +374,7 @@ pub(crate) fn ingest_observed(
     let mut pkt_map: HashMap<u64, PacketId> = HashMap::new();
     let mut tracks: HashMap<(TrackKind, u16), TrackId> = HashMap::new();
     let mut latest_video_cfg: HashMap<TrackId, FrameId> = HashMap::new();
-    let mut latest_audio_cfg: HashMap<TrackId, FrameId> = HashMap::new();
-    let mut audio_state = DemuxedAudio::default();
+    let mut audio = AudioIndex::default();
     let mut vvc = VvcIndex::default();
     let mut epoch = 0u64;
     let mut pid_disc_pending: HashSet<u16> = HashSet::new();
@@ -438,7 +452,6 @@ pub(crate) fn ingest_observed(
 
                 let mut sub_ids = Vec::new();
                 let mut projected = Vec::new();
-                let mut audio_fragments = None;
 
                 if let Some(source) = df.vvc_source {
                     let tid = ensure_ts_track(
@@ -538,7 +551,7 @@ pub(crate) fn ingest_observed(
                                 config: None,
                                 is_config: true,
                                 projected_units: Vec::new(),
-                                audio_fragments: None,
+                                audio_payload: None,
                             },
                         );
                         super::link_packets(&mut draft, frame_id, packet_ids);
@@ -632,171 +645,27 @@ pub(crate) fn ingest_observed(
                                 config,
                                 is_config: false,
                                 projected_units: projected,
-                                audio_fragments: None,
+                                audio_payload: None,
                             },
                         );
                         super::link_packets(&mut draft, frame_id, packet_ids);
                     }
-                    StreamMediaFrame::AudioConfig {
-                        audio_format,
-                        config,
-                        ..
-                    } => {
-                        let rec =
-                            audio_state.configure(&mut draft, frame_id, audio_format, *config);
-                        let tid = ensure_ts_track(
-                            &mut draft,
-                            &mut tracks,
-                            TrackKind::Audio,
-                            df.pid.get(),
-                            rec.codec.clone(),
-                            format!(
-                                "Audio ({}, PID 0x{:04x})",
-                                rec.codec.short_name(),
-                                df.pid.get()
-                            ),
-                        );
-                        {
-                            let track = &mut draft.tracks[tid.0 as usize];
-                            track.sample_rate = Some(rec.rate);
-                            track.channels = Some(rec.channels);
-                        }
-                        latest_audio_cfg.insert(tid, frame_id);
-                        draft
-                            .frame_times
-                            .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
-                        draft.frames.push(MediaFrame {
-                            id: frame_id,
-                            track_id: tid,
-                            index: draft.frames.len(),
-                            kind: FrameKind::Config,
-                            codec: rec.codec,
-                            dts_ms,
-                            pts_ms,
-                            cts_ms: 0,
-                            duration_ms: None,
-                            byte_range: 0..0,
-                            payload_range: 0..0,
-                            gop_index: 0,
-                            sub_units: Vec::new(),
-                            packet_ids: Vec::new(),
-                            is_corrupted: false,
-                            is_error_propagated: false,
-                            summary: format!("Audio Config (PID 0x{:04x})", df.pid.get()),
-                        });
-                        draft.container_configs.mpegts.frames.insert(
-                            frame_id,
-                            MpegTsFrameRecord {
-                                dts_ns,
-                                pts_ns,
-                                epoch,
-                                config: None,
-                                is_config: true,
-                                projected_units: Vec::new(),
-                                audio_fragments: None,
-                            },
-                        );
-                        super::link_packets(&mut draft, frame_id, packet_ids);
-                    }
-                    StreamMediaFrame::Audio {
-                        frame_info,
-                        payload,
-                    } => {
-                        let rec = audio_state.sample(&draft, &frame_info, &payload);
-                        let tid = ensure_ts_track(
-                            &mut draft,
-                            &mut tracks,
-                            TrackKind::Audio,
-                            df.pid.get(),
-                            rec.codec.clone(),
-                            format!(
-                                "Audio ({}, PID 0x{:04x})",
-                                rec.codec.short_name(),
-                                df.pid.get()
-                            ),
-                        );
-                        {
-                            let track = &mut draft.tracks[tid.0 as usize];
-                            if !rec.damaged {
-                                track.sample_rate = Some(rec.rate);
-                                track.channels = Some(rec.channels);
-                            }
-                        }
-                        push_pes_header_subunit(
-                            &mut draft,
-                            frame_id,
-                            &pkt_origins,
-                            df.pes_header_ref.as_ref(),
-                            &mut sub_ids,
-                        );
-                        let payload_ranges = abs_ranges(&pkt_origins, &df.payload_slices);
-                        let framed_ranges = abs_ranges(&pkt_origins, &df.framed_slices);
-                        let payload_range = span_of(&payload_ranges);
-                        let byte_range = if framed_ranges.is_empty() {
-                            payload_range.clone()
-                        } else {
-                            span_of(&framed_ranges)
+                    media @ (StreamMediaFrame::AudioConfig { .. }
+                    | StreamMediaFrame::Audio { .. }) => {
+                        let transport = AudioTransport {
+                            pid: df.pid.get(),
+                            discontinuity_sequence: None,
+                            after_discontinuity: df.after_discontinuity,
+                            pts_ticks_rel: df.pts_ticks_rel,
+                            packet_ids,
+                            packet_seqs: &df.packet_seqs,
+                            pes_header: df.pes_header_ref.as_ref(),
+                            framed_slices: &df.framed_slices,
+                            payload_slices: &df.payload_slices,
                         };
-                        if rec.codec == crate::codecs::OPUS
-                            && let (Some(f0), Some(p0)) =
-                                (framed_ranges.first(), payload_ranges.first())
-                            && f0.start < p0.start
-                            && p0.start - f0.start <= 128
-                            && let Ok(hdr_bytes) = read(f0.start..p0.start)
-                            && hdr_bytes.len() >= 2
-                            && u16::from_be_bytes([hdr_bytes[0], hdr_bytes[1]]) >> 5
-                                == OPUS_CONTROL_SYNCWORD
-                        {
-                            let id = SubUnitId(draft.sub_units.len() as u32);
-                            draft.sub_units.push(SubUnit {
-                                id,
-                                frame_id,
-                                kind: crate::units::MPEGTS_OPUS_HEADER,
-                                label: format!("Opus TS Header ({}B)", p0.start - f0.start),
-                                byte_range: f0.start..p0.start,
-                                inspect_target: crate::targets::MPEGTS_OPUS_HEADER,
-                            });
-                            sub_ids.push(id);
+                        if let Err(error) = audio.index(&mut draft, media, transport, &read) {
+                            fatal = Some(error);
                         }
-                        if payload_ranges.len() > 1 {
-                            audio_fragments = Some(payload_ranges);
-                        }
-                        let config = latest_audio_cfg.get(&tid).copied();
-                        draft
-                            .frame_times
-                            .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
-                        draft.frames.push(MediaFrame {
-                            id: frame_id,
-                            track_id: tid,
-                            index: draft.frames.len(),
-                            kind: rec.kind,
-                            codec: rec.codec,
-                            dts_ms,
-                            pts_ms,
-                            cts_ms: 0,
-                            duration_ms: rec.duration_ms,
-                            byte_range,
-                            payload_range,
-                            gop_index: 0,
-                            sub_units: sub_ids,
-                            packet_ids: Vec::new(),
-                            is_corrupted: rec.damaged || df.after_discontinuity,
-                            is_error_propagated: false,
-                            summary: rec.summary,
-                        });
-                        draft.container_configs.mpegts.frames.insert(
-                            frame_id,
-                            MpegTsFrameRecord {
-                                dts_ns,
-                                pts_ns,
-                                epoch,
-                                config,
-                                is_config: false,
-                                projected_units: Vec::new(),
-                                audio_fragments,
-                            },
-                        );
-                        super::link_packets(&mut draft, frame_id, packet_ids);
                     }
                     StreamMediaFrame::Metadata { .. } => {}
                 }
@@ -839,27 +708,27 @@ fn codec_common_label(c: VideoCodecCommon) -> &'static str {
     }
 }
 
-/// Index a delivered `media_core::MediaFrame` from a live HTTP-TS, `.ts` HLS, or local `.m3u8`
+/// Index a delivered video frame from a live HTTP-TS, `.ts` HLS, or local `.m3u8`
 /// capture directly against the already-retained TS packets in `draft.packets`, writing zero
 /// extra bytes into the capture buffer.
 #[allow(clippy::too_many_arguments)]
-pub fn index_delivered_ts_frame<F>(
+pub fn index_delivered_ts_video<F>(
     draft: &mut IngestDraft,
     frame_id: FrameId,
     media: StreamMediaFrame,
     packet_ids: Vec<PacketId>,
     read: F,
-    audio_state: &mut DemuxedAudio,
     track_id: TrackId,
     epoch: u64,
     missing_fragments: u16,
     video_config: Option<FrameId>,
-    audio_config: Option<FrameId>,
-    audio_cursor: &mut Option<(PacketId, usize)>,
 ) -> AnalyzerResult<FrameKind>
 where
     F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
 {
+    if media.is_audio() {
+        return Err(audio::invalid_source());
+    }
     if let StreamMediaFrame::Video {
         frame_info,
         payload,
@@ -975,7 +844,6 @@ where
 
     let mut sub_ids = Vec::new();
     let mut projected = Vec::new();
-    let mut audio_fragments = None;
     if vvc_config {
         vvc::register_track(draft, track_id);
     } else {
@@ -1022,7 +890,7 @@ where
                     config: None,
                     is_config: true,
                     projected_units: Vec::new(),
-                    audio_fragments: None,
+                    audio_payload: None,
                 },
             );
             FrameKind::Config
@@ -1094,181 +962,13 @@ where
                     config: video_config,
                     is_config: false,
                     projected_units: projected,
-                    audio_fragments: None,
+                    audio_payload: None,
                 },
             );
             kind
         }
-        StreamMediaFrame::AudioConfig {
-            audio_format,
-            config,
-            ..
-        } => {
-            let rec = audio_state.configure(draft, frame_id, audio_format, *config);
-            if let Some(track) = draft.tracks.get_mut(track_id.0 as usize) {
-                track.sample_rate = Some(rec.rate);
-                track.channels = Some(rec.channels);
-            }
-            draft.frames.push(MediaFrame {
-                id: frame_id,
-                track_id,
-                index: draft.frames.len(),
-                kind: FrameKind::Config,
-                codec: rec.codec,
-                dts_ms,
-                pts_ms,
-                cts_ms: 0,
-                duration_ms: None,
-                byte_range: 0..0,
-                payload_range: 0..0,
-                gop_index: 0,
-                sub_units: Vec::new(),
-                packet_ids: Vec::new(),
-                is_corrupted: false,
-                is_error_propagated: false,
-                summary: "Live Audio Config".to_owned(),
-            });
-            draft.container_configs.mpegts.frames.insert(
-                frame_id,
-                MpegTsFrameRecord {
-                    dts_ns,
-                    pts_ns,
-                    epoch,
-                    config: None,
-                    is_config: true,
-                    projected_units: Vec::new(),
-                    audio_fragments: None,
-                },
-            );
-            FrameKind::Config
-        }
-        StreamMediaFrame::Audio {
-            frame_info,
-            payload,
-        } => {
-            let rec = audio_state.sample(draft, &frame_info, &payload);
-            if let Some(track) = draft.tracks.get_mut(track_id.0 as usize)
-                && !rec.damaged
-            {
-                track.sample_rate = Some(rec.rate);
-                track.channels = Some(rec.channels);
-            }
-            push_pes_header_subunit(
-                draft,
-                frame_id,
-                &pkt_origins,
-                pes_header_ref.as_ref(),
-                &mut sub_ids,
-            );
-            let search_offset = if let Some((cursor_pkt, cursor_end)) = *audio_cursor {
-                let mut skip = 0usize;
-                let mut matched = false;
-                for slice in &payload_slices {
-                    if slice.packet_seq == u64::from(cursor_pkt.0) {
-                        if cursor_end > slice.byte_range.start {
-                            skip += cursor_end
-                                .min(slice.byte_range.end)
-                                .saturating_sub(slice.byte_range.start);
-                        }
-                        matched = true;
-                        break;
-                    }
-                    skip += slice.byte_range.len();
-                }
-                if matched { skip } else { 0 }
-            } else {
-                0
-            };
-            let all_ranges = abs_ranges(&pkt_origins, &payload_slices);
-            let pes_payload = if all_ranges.is_empty() {
-                Bytes::new()
-            } else {
-                read_ranges(&all_ranges, &read)?
-            };
-            let (elem_slices, matched_opus_hdr) = if !payload.is_empty()
-                && search_offset < pes_payload.len()
-                && let Some(rel) = find_subslice(&pes_payload[search_offset..], &payload)
-            {
-                let start = search_offset + rel;
-                let matched = sub_slices_in_payload(&payload_slices, start..start + payload.len());
-                if let Some(last) = matched.last() {
-                    *audio_cursor = Some((PacketId(last.packet_seq as u32), last.byte_range.end));
-                }
-                let opus_hdr = (rec.codec == crate::codecs::OPUS)
-                    .then(|| {
-                        find_opus_header_start(&pes_payload, search_offset, start, payload.len())
-                    })
-                    .flatten()
-                    .map(|hdr_start| sub_slices_in_payload(&payload_slices, hdr_start..start));
-                (matched, opus_hdr)
-            } else if !payload.is_empty()
-                && let Some(pos) = find_subslice(&pes_payload, &payload)
-            {
-                let matched = sub_slices_in_payload(&payload_slices, pos..pos + payload.len());
-                if let Some(last) = matched.last() {
-                    *audio_cursor = Some((PacketId(last.packet_seq as u32), last.byte_range.end));
-                }
-                let opus_hdr = (rec.codec == crate::codecs::OPUS)
-                    .then(|| find_opus_header_start(&pes_payload, 0, pos, payload.len()))
-                    .flatten()
-                    .map(|hdr_start| sub_slices_in_payload(&payload_slices, hdr_start..pos));
-                (matched, opus_hdr)
-            } else {
-                (payload_slices, None)
-            };
-            if let Some(hdr_slices) = matched_opus_hdr {
-                let hdr_ranges = abs_ranges(&pkt_origins, &hdr_slices);
-                let hdr_len: usize = hdr_ranges.iter().map(Range::len).sum();
-                if hdr_len > 0 {
-                    let id = SubUnitId(draft.sub_units.len() as u32);
-                    draft.sub_units.push(SubUnit {
-                        id,
-                        frame_id,
-                        kind: crate::units::MPEGTS_OPUS_HEADER,
-                        label: format!("Opus TS Header ({hdr_len}B)"),
-                        byte_range: span_of(&hdr_ranges),
-                        inspect_target: crate::targets::MPEGTS_OPUS_HEADER,
-                    });
-                    sub_ids.push(id);
-                }
-            }
-            let elem_ranges = abs_ranges(&pkt_origins, &elem_slices);
-            let payload_range = span_of(&elem_ranges);
-            if elem_ranges.len() > 1 {
-                audio_fragments = Some(elem_ranges);
-            }
-            draft.frames.push(MediaFrame {
-                id: frame_id,
-                track_id,
-                index: draft.frames.len(),
-                kind: rec.kind,
-                codec: rec.codec,
-                dts_ms,
-                pts_ms,
-                cts_ms: 0,
-                duration_ms: rec.duration_ms,
-                byte_range: payload_range.clone(),
-                payload_range,
-                gop_index: 0,
-                sub_units: sub_ids,
-                packet_ids: Vec::new(),
-                is_corrupted: rec.damaged || missing_fragments > 0,
-                is_error_propagated: false,
-                summary: rec.summary,
-            });
-            draft.container_configs.mpegts.frames.insert(
-                frame_id,
-                MpegTsFrameRecord {
-                    dts_ns,
-                    pts_ns,
-                    epoch,
-                    config: audio_config,
-                    is_config: false,
-                    projected_units: Vec::new(),
-                    audio_fragments,
-                },
-            );
-            rec.kind
+        StreamMediaFrame::AudioConfig { .. } | StreamMediaFrame::Audio { .. } => {
+            return Err(audio::invalid_source());
         }
         StreamMediaFrame::Metadata { .. } => {
             draft.frames.push(MediaFrame {
@@ -1298,39 +998,6 @@ where
     Ok(kind)
 }
 
-fn find_opus_header_start(
-    pes_payload: &[u8],
-    hint: usize,
-    au_start: usize,
-    au_len: usize,
-) -> Option<usize> {
-    let matches_at = |pos: usize| -> bool {
-        if pos + 2 > au_start {
-            return false;
-        }
-        if (u16::from_be_bytes([pes_payload[pos], pes_payload[pos + 1]]) >> 5)
-            != OPUS_CONTROL_SYNCWORD
-        {
-            return false;
-        }
-        let mut reader = wire_codec::ByteReader::from_slice(&pes_payload[pos..au_start]);
-        OpusAudioHeader::decode(&mut reader)
-            .is_ok_and(|hdr| reader.remaining() == 0 && hdr.au_size == au_len)
-    };
-    if hint < au_start && matches_at(hint) {
-        return Some(hint);
-    }
-    let lower = au_start.saturating_sub(270);
-    (lower..au_start).rev().find(|&pos| matches_at(pos))
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 /// Ensure `MpegTsRecords` hooks are installed on a draft upgraded from another format (e.g. HLS).
 pub fn install_live_mpegts(draft: &mut IngestDraft) {
     MpegTsRecords::install(draft);
@@ -1348,9 +1015,4 @@ pub fn record_live_psi(
         .mpegts
         .signaling_psi
         .insert(sig_id, (bytes, ranges));
-}
-
-/// Convenience helper for `AudioConfig` codec lookup when callers only have `media_core`.
-pub fn audio_codec_from_config(config: &AudioConfig) -> CodecKind {
-    crate::audio::identify(config.into())
 }

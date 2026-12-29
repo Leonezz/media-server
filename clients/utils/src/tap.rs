@@ -4,7 +4,8 @@ pub use yams_net::tap::*;
 
 /// Per-demuxer association between transport packet numbers and capture IDs.
 /// Keep the normal rolling history plus only the older packets that still
-/// belong to an uncommitted VVC picture. The demuxer's own budgets bound those.
+/// belong to an uncommitted VVC picture or audio sample. The demuxer
+/// bounds these packets by its PES and elementary buffer limits.
 #[cfg(feature = "mpegts-tap")]
 #[derive(Default)]
 pub struct TapMpegTsPackets {
@@ -24,7 +25,12 @@ impl TapMpegTsPackets {
     }
 
     pub fn trim(&mut self, demux: &mpegts_adapter::MpegTsStreamDemuxEngine) {
-        self.trim_at(demux.packet_seq(), demux.pending_vvc_packet_seqs());
+        self.trim_at(
+            demux.packet_seq(),
+            demux
+                .pending_vvc_packet_seqs()
+                .chain(demux.pending_audio_packet_seqs()),
+        );
     }
 
     fn trim_at(&mut self, next: u64, pending: impl Iterator<Item = u64>) {
@@ -72,6 +78,20 @@ impl TapMpegTsPackets {
                 discontinuity_sequence: self.discontinuity_sequence,
                 after_discontinuity: df.after_discontinuity,
             })
+        } else if df.frame.is_audio() {
+            // Preserve the original list even when a tap unit is missing.
+            // The consumer must reject a mismatch before mapping any bytes.
+
+            Some(TapFrameSource::MpegTsAudio(Box::new(TapTsAudioSource {
+                pid: df.pid.get(),
+                discontinuity_sequence: self.discontinuity_sequence,
+                after_discontinuity: df.after_discontinuity,
+                pts_ticks_rel: df.pts_ticks_rel,
+                packet_seqs: std::mem::take(&mut df.packet_seqs).into_vec(),
+                pes_header: df.pes_header_ref.take(),
+                framed_slices: std::mem::take(&mut df.framed_slices),
+                payload_slices: std::mem::take(&mut df.payload_slices),
+            })))
         } else {
             None
         };
