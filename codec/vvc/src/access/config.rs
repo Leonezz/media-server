@@ -506,14 +506,11 @@ impl VvcConfig {
             &mut ByteReader::from_bytes(pps.payload().clone()),
             &sequence,
         )?;
-        let width = p.pps_pic_width_in_luma_samples;
-        let height = p.pps_pic_height_in_luma_samples;
         if pps.header().temporal_id() > s.sps_max_sublayers_minus1 {
             return Err(VvcCodecError::picture("PPS exceeds SPS temporal limit"));
         }
-        let [l, r, t, b] = picture.conformance_offsets(s);
-        let (x, y) = s.sps_chroma_format_idc.units();
-        let (width, height) = (width - x * (l + r), height - y * (t + b));
+        let (width, height) =
+            p.cropped_size(s.sps_chroma_format_idc, picture.conformance_offsets(s));
         Ok(Self(Arc::new(Snapshot {
             layer,
             vps,

@@ -18,7 +18,7 @@ mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
     AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-    DrapTargets, PuSei, SdiBinding, SliLayer, TimingOls,
+    DrapTargets, MaskPicture, PuSei, SdiBinding, SliLayer, TimingOls,
 };
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
@@ -1011,7 +1011,10 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .config
                 .vps()
                 .filter(|_| matches!(self.operating.external, ExternalSelection::Exact(_)));
-            if let Err((i, error)) = self.declarations.check(&self.units, start, layer, selected) {
+            if let Err((i, error)) =
+                self.declarations
+                    .check(&self.units, start, layer, selected, &mut [])
+            {
                 at(&self.units[i].1);
                 return Err(error);
             }

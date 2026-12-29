@@ -3,9 +3,11 @@
 
 mod declarations;
 mod depth;
+mod masks;
 mod timing;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
+pub(in crate::access) use masks::MaskPicture;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
 use crate::{

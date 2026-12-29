@@ -17,7 +17,7 @@ pub use vvc::depth::{
 };
 pub use vvc::object_mask::{
     VvcObjectMask, VvcObjectMaskBounds, VvcObjectMaskInfo, VvcObjectMaskLabels,
-    VvcObjectMaskPicture, VvcObjectMaskRect, VvcObjectMasks,
+    VvcObjectMaskPicture, VvcObjectMaskRect, VvcObjectMaskSummary, VvcObjectMasks,
 };
 pub use vvc::prefix::{
     VvcAlphaChannel, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,

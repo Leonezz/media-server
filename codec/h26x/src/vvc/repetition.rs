@@ -107,7 +107,7 @@ impl VvcSeiMessages {
     /// per NAL, including children of omitted scalable nesting messages.
     pub const MAX_PU_PAYLOADS: usize = 32 * 1024;
 
-    /// Bound explicit OLS, subpicture and SDI layer targets in one NAL and expanded
+    /// Bound explicit OLS, subpicture, SDI and OMI targets in one NAL and expanded
     /// associations in one AU, independently of detail retention.
     pub const MAX_LAYER_TARGETS: usize = 64 * 1024;
 
@@ -294,6 +294,7 @@ impl VvcSeiMessages {
                     + sn.subpicture_ids().map_or(0, <[u16]>::len)
                     + sn.nested.targeted_ids
             }
+            SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(Some(info))) => info.pictures.len(),
             SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => sdi
                 .layers
                 .iter()

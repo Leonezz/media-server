@@ -221,6 +221,21 @@ impl VvcScalabilityDimensionInfo {
         self.view_ids().count().max(1)
     }
 
+    /// H.274 Eq. (110). Preserve SDI order and every matching association.
+    pub fn object_mask_layers(&self, primary: u8) -> impl Iterator<Item = u8> + '_ {
+        self.layers
+            .iter()
+            .filter(|a| a.auxiliary_id() == VvcAuxiliaryId::ObjectMask)
+            .flat_map(move |a| {
+                a.sdi_associated_primary_layer_idx
+                    .iter()
+                    .filter_map(move |&i| {
+                        let layer = self.layers.get(usize::from(i))?;
+                        (layer.sdi_layer_id == primary).then_some(a.sdi_layer_id)
+                    })
+            })
+    }
+
     /// Layer table and association storage, shared by CVS snapshots.
     pub fn retained_heap_bytes(&self) -> usize {
         2 * size_of::<usize>()

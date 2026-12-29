@@ -1,0 +1,335 @@
+//! H.274 §8.33.2 and H.266 D.12.16. Only facts available in decoding
+//! order belong here. In particular an inherited picture is not an empty
+//! update and a cancellation does not start a new CLVS.
+use crate::{
+    VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcPpsPrefix,
+    VvcSampleFormat, VvcSpsPrefix,
+    access::{VvcPictureParameters, splitter::PhysicalPu},
+};
+use bytes::Bytes;
+use codec_h26x::{
+    VvcAuxiliaryId, VvcLayerRole, VvcObjectMaskBounds, VvcObjectMaskSummary,
+    VvcScalabilityDimensionInfo,
+};
+use std::sync::Arc;
+use wire_codec::{BitRead, inspect::OwnedRbspBitReader};
+
+const LAYERS: usize = VvcLayerId::MAX_ASSIGNED as usize + 1;
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    size: (u32, u32),
+    chroma: VvcChromaFormat,
+    depth: u8,
+}
+
+/// A following PU can replace a PPS before the current AU is delimited.
+/// Keep the active bytes only for a size change and only until AU close.
+pub(in crate::access) struct MaskPicture {
+    geometry: Geometry,
+    pending: Option<(VvcPpsPrefix, Bytes)>,
+}
+
+impl MaskPicture {
+    pub(in crate::access) fn new(
+        nal: &VvcNalUnit,
+        pps: &VvcPpsPrefix,
+        sps: &VvcSpsPrefix,
+        depth: u8,
+    ) -> Self {
+        let chroma = sps.sps_chroma_format_idc;
+        Self {
+            geometry: Geometry {
+                size: pps.cropped_size(chroma, pps.inferred_offsets(sps)),
+                chroma,
+                depth,
+            },
+            pending: (!pps.full_size(sps)).then(|| (*pps, nal.payload().clone())),
+        }
+    }
+
+    pub(in crate::access) fn release_pps(&mut self) {
+        self.pending = None;
+    }
+
+    fn resolve(&mut self) -> VvcCodecResult<Geometry> {
+        if let Some((prefix, bytes)) = self.pending.take() {
+            let mut b = OwnedRbspBitReader::new(bytes);
+            b.skip_bits(prefix.prefix_bits)?;
+            let chroma = self.geometry.chroma;
+            if let Some(window) = VvcPictureParameters::read_window(&mut b, &prefix, chroma, false)?
+            {
+                self.geometry.size = prefix.cropped_size(chroma, window.offsets());
+            }
+        }
+        Ok(self.geometry)
+    }
+}
+
+fn geometry(pictures: &mut [PhysicalPu], layer: u8) -> VvcCodecResult<Option<Geometry>> {
+    // The splitter starts a new AU at every non-increasing layer ID.
+    // An isolated AU supplied for extraction has no activation history.
+    pictures
+        .binary_search_by_key(&layer, |p| p.layer.get())
+        .ok()
+        .map(|i| pictures[i].mask.resolve())
+        .transpose()
+}
+
+impl Geometry {
+    fn check(self, aux: Self, bounds: Option<VvcObjectMaskBounds>) -> VvcCodecResult<()> {
+        let (width, height) = aux.size;
+        if width > self.size.0 || height > self.size.1 {
+            return Err(VvcCodecError::picture(
+                "object mask exceeds the cropped primary picture",
+            ));
+        }
+        if let Some(bounds) = bounds {
+            if bounds.max_sample >= 1 << aux.depth {
+                return Err(VvcCodecError::picture(
+                    "OMI sample exceeds the auxiliary SPS bit depth",
+                ));
+            }
+            let (x, y) = self.chroma.units();
+            if bounds.right > width / x || bounds.bottom > height / y {
+                return Err(VvcCodecError::picture(
+                    "OMI box exceeds the cropped auxiliary picture",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Format {
+    id_bits: u8,
+    sample_bits: u8,
+    tolerance: bool,
+    confidence_bits: Option<u8>,
+    depth_bits: Option<u8>,
+}
+
+#[derive(Clone)]
+struct Binding {
+    // In SDI association order (Eq. 110), even when layer IDs are sparse.
+    auxiliary: Arc<[u8]>,
+    format: Option<Format>,
+}
+
+impl Binding {
+    fn validate(
+        &self,
+        id: u8,
+        first: bool,
+        update: &VvcObjectMaskSummary,
+        pictures: &mut [PhysicalPu],
+    ) -> VvcCodecResult<Format> {
+        if self.auxiliary.len() != update.pictures.len() {
+            return Err(VvcCodecError::picture(
+                "OMI auxiliary count differs from SDI",
+            ));
+        }
+        // A later SPS in the CVS could still raise the observed maximum.
+        if update.sample_bits > VvcSampleFormat::MAX_BIT_DEPTH {
+            return Err(VvcCodecError::picture(
+                "OMI sample width exceeds the VVC bit-depth limit",
+            ));
+        }
+        let format = Format {
+            id_bits: update.id_bits,
+            sample_bits: update.sample_bits,
+            tolerance: update.tolerance_present,
+            confidence_bits: update.confidence_bits,
+            depth_bits: update.depth_bits,
+        };
+        if self.format.is_some_and(|f| f != format) {
+            return Err(VvcCodecError::picture("different OMI formats in one CLVS"));
+        }
+        if first && update.pictures.iter().any(Option::is_none) {
+            return Err(VvcCodecError::picture(
+                "first OMI inherits an auxiliary mask",
+            ));
+        }
+        if let Some(primary) = geometry(pictures, id)? {
+            for (&layer, &bounds) in self.auxiliary.iter().zip(update.pictures.iter()) {
+                if let Some(aux) = geometry(pictures, layer)? {
+                    primary.check(aux, bounds)?;
+                }
+            }
+        }
+        Ok(format)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct MaskState {
+    starts: u64,
+    signalled: u64,
+    layers: Option<Arc<[Option<Binding>; LAYERS]>>,
+}
+
+impl MaskState {
+    pub(super) fn restart(&mut self, layers: u64) {
+        self.starts |= layers;
+        self.signalled &= !layers;
+        if let Some(bindings) = &mut self.layers {
+            for (i, binding) in Arc::make_mut(bindings).iter_mut().enumerate() {
+                if layers & (1 << i) != 0
+                    && let Some(b) = binding
+                {
+                    b.format = None;
+                }
+            }
+        }
+    }
+
+    pub(super) fn check(
+        &mut self,
+        sdi: Option<&VvcScalabilityDimensionInfo>,
+        mut targets: u64,
+        present: u64,
+        update: Option<&VvcObjectMaskSummary>,
+        pictures: &mut [PhysicalPu],
+    ) -> VvcCodecResult<()> {
+        let first = targets & self.starts & !self.signalled;
+        self.signalled |= targets;
+        let Some(sdi) = sdi.filter(|s| s.auxiliary_layers(VvcAuxiliaryId::ObjectMask) != 0) else {
+            return Ok(());
+        };
+        while targets != 0 {
+            let id = targets.trailing_zeros() as u8;
+            let bit = 1u64 << id;
+            targets &= !bit;
+            let index = usize::from(id);
+            let layers = self
+                .layers
+                .get_or_insert_with(|| Arc::new(std::array::from_fn(|_| None)));
+            if layers[index].is_none() {
+                match sdi.layer_role(id) {
+                    VvcLayerRole::Unknown | VvcLayerRole::Conflicting => continue,
+                    VvcLayerRole::Known(VvcAuxiliaryId::Primary) => (),
+                    VvcLayerRole::Known(_) => {
+                        return Err(VvcCodecError::picture("OMI outside a primary layer"));
+                    }
+                }
+                Arc::make_mut(layers)[index] = Some(Binding {
+                    auxiliary: sdi.object_mask_layers(id).collect(),
+                    format: None,
+                });
+            }
+            let b = layers[index].as_ref().expect("known primary");
+            let Some(update) = update else { continue };
+            // Ignore an absent mask picture group. Never use another layer
+            // or an old picture as evidence for a missing auxiliary image.
+            if !b.auxiliary.iter().any(|&i| present & (1 << i) != 0) {
+                continue;
+            }
+            let format = b.validate(id, first & bit != 0, update, pictures)?;
+            if b.format.is_none() {
+                Arc::make_mut(layers)[index]
+                    .as_mut()
+                    .expect("known primary")
+                    .format = Some(format);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        VvcAnnexB, VvcNaluHeader, VvcNaluType, VvcSpsWindow, VvcSyntax, tests::assert_coverage,
+    };
+    use wire_codec::{BitHit, BitPos, BitWrite, MsbBitWriter, WireDecode, WireEncode, WireInspect};
+
+    #[test]
+    fn mask_window_resumes_after_an_escape_and_reuses_the_bound_picture() {
+        // Only the PPS prefix and window are needed. Eleven header zeros
+        // and ue(8192) force an EPB before the first nonzero octet.
+        let mut bits = MsbBitWriter::new();
+        bits.write_bits(11, 0).unwrap();
+        bits.write_ue(8192).unwrap();
+        bits.write_ue(64).unwrap();
+        bits.write_bit(true);
+        for offset in [2, 3, 1, 2] {
+            bits.write_ue(offset).unwrap();
+        }
+        bits.write_rbsp_trailing_bits();
+        let nal = VvcNalUnit::try_new(
+            VvcNaluHeader::new(VvcNaluType::PpsNut),
+            bits.into_ebsp_bytes(),
+        )
+        .unwrap();
+        let bytes = nal.encode_to_bytes().unwrap();
+        let report = VvcNalUnit::inspect_bytes(bytes.clone());
+        assert_eq!(report.parsed.unwrap(), nal);
+        assert_coverage(&report.tree, bytes.len());
+        assert_eq!(report.tree.ebsp_escapes, [4]);
+        let tail = report
+            .tree
+            .find_by_path("ebsp_payload.rbsp.unparsed_rbsp_bits")
+            .unwrap();
+        assert_eq!(tail.span.start, BitPos::new(9, 3));
+        assert_eq!(
+            report.tree.node_at_bit(tail.span.start),
+            BitHit::Node(tail.id)
+        );
+        let VvcSyntax::Pps(pps) = nal.syntax() else {
+            panic!()
+        };
+        assert_eq!(pps.prefix_bits, 51);
+
+        let stream =
+            VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-grouped.vvc").as_slice())
+                .unwrap();
+        let VvcSyntax::Sps(sps) = stream.units()[3].nal.syntax() else {
+            panic!()
+        };
+        let mut sps = sps.clone();
+        sps.sps_pic_width_max_in_luma_samples = 8200;
+        let mut picture = MaskPicture::new(&nal, pps, &sps, 10);
+        let aux = picture.resolve().unwrap();
+        assert_eq!(aux.size, (8182, 58));
+        assert!(picture.pending.is_none());
+        assert_eq!(picture.resolve().unwrap().size, aux.size);
+        let edge = VvcObjectMaskBounds {
+            right: 4091,
+            bottom: 29,
+            ..Default::default()
+        };
+        aux.check(aux, Some(edge)).unwrap();
+        assert!(
+            aux.check(aux, Some(VvcObjectMaskBounds { bottom: 30, ..edge }))
+                .is_err()
+        );
+
+        let VvcSyntax::Pps(primary) = stream.units()[4].nal.syntax() else {
+            panic!()
+        };
+        sps.sps_pic_width_max_in_luma_samples = 64;
+        sps.conformance_window = Some(VvcSpsWindow {
+            sps_conf_win_left_offset: 1,
+            sps_conf_win_right_offset: 1,
+            sps_conf_win_top_offset: 1,
+            sps_conf_win_bottom_offset: 0,
+        });
+        let mut full = MaskPicture::new(&stream.units()[4].nal, primary, &sps, 10);
+        assert!(full.pending.is_none());
+        let cropped = full.resolve().unwrap();
+        assert_eq!(cropped.size, (60, 62));
+        assert!(
+            cropped
+                .check(
+                    Geometry {
+                        size: (62, 62),
+                        ..cropped
+                    },
+                    None
+                )
+                .is_err()
+        );
+    }
+}

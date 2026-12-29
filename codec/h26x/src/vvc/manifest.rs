@@ -392,7 +392,7 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     }
 }
 
-/// H.266 D.8.2–D.9.2 and H.274 §§8.19–8.23. A prefix
+/// H.266 D.8.2–D.9.2 and H.274 §§8.19–8.23, 8.33. A prefix
 /// identifies its subject without instantiating it. Persistent declarations
 /// compare full RBSP payloads, including extensions, at the logical offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,6 +410,11 @@ pub enum VvcSeiDeclaration {
     DepthRepresentationInfo {
         additional_layers: u64,
     },
+    /// The target is a primary layer. None is a cancellation in output order.
+    ObjectMaskInfo {
+        additional_layers: u64,
+        update: Option<super::object_mask::VvcObjectMaskSummary>,
+    },
     /// Both activation and cancellation require an alpha layer. The NAL
     /// layer is implicit in the scalable nesting syntax.
     AlphaChannel {
@@ -418,10 +423,13 @@ pub enum VvcSeiDeclaration {
 }
 
 impl VvcSeiDeclaration {
-    /// Target layers of an ACI or DRI, including the containing NAL layer.
+    /// Target layers of ACI, DRI or OMI, including the containing NAL layer.
     pub fn auxiliary_layers(&self, nal_layer_id: u8) -> Option<u64> {
         match *self {
             Self::AlphaChannel { additional_layers }
+            | Self::ObjectMaskInfo {
+                additional_layers, ..
+            }
             | Self::DepthRepresentationInfo { additional_layers } => {
                 Some(repetition::layer_mask(nal_layer_id, additional_layers))
             }
@@ -456,6 +464,10 @@ fn direct(h: SeiPayload, offset: u32, data: &SeiData<VvcSeiPayload>) -> Option<R
                 additional_layers: 0,
             }
         }
+        SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(value)) => VvcSeiDeclaration::ObjectMaskInfo {
+            additional_layers: 0,
+            update: value.as_ref().map(super::VvcObjectMaskInfo::summary),
+        },
         SeiData::Codec(VvcSeiPayload::AlphaChannel(aci))
             if !aci
                 .is_some_and(|a| matches!(a.alpha_channel_use_idc, VvcAlphaUse::Reserved(_))) =>
@@ -490,6 +502,9 @@ fn declarations(
                 .chain(inner.omitted_declarations.iter().cloned())
                 .map(move |(h, offset, mut item)| {
                     if let VvcSeiDeclaration::AlphaChannel { additional_layers }
+                    | VvcSeiDeclaration::ObjectMaskInfo {
+                        additional_layers, ..
+                    }
                     | VvcSeiDeclaration::DepthRepresentationInfo { additional_layers } =
                         &mut item
                     {
@@ -534,6 +549,9 @@ impl VvcSeiMessages {
                 .map(|(_, _, item)| match item {
                     VvcSeiDeclaration::Manifest(m) => m.detail_bytes(),
                     VvcSeiDeclaration::ScalabilityDimensionInfo(sdi) => sdi.retained_heap_bytes(),
+                    VvcSeiDeclaration::ObjectMaskInfo {
+                        update: Some(u), ..
+                    } => u.detail_bytes(),
                     _ => 0,
                 })
                 .sum::<usize>()

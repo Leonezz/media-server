@@ -287,6 +287,81 @@ fn object_mask_prefixes_cannot_split_a_label_or_a_language_tag() {
     }
 }
 
+#[test]
+fn object_mask_declarations_keep_association_order_and_omitted_bounds() {
+    // Primary layers 7, 2. Auxiliary 19 maps to 7 twice and auxiliary 9
+    // to 2 then 7. Eq. (110) iterates associations, not a set of layer IDs.
+    let mut b = MsbBitWriter::new();
+    b.write_bits(8, 13).unwrap();
+    for id in [7, 2, 19, 9] {
+        b.write_bits(6, id).unwrap();
+        b.write_bits(8, if id > 7 { 3 } else { 0 }).unwrap();
+        if id > 7 {
+            b.write_bits(6, 1).unwrap();
+            b.write_bits(6, u64::from(id == 9)).unwrap();
+            b.write_bits(6, 0).unwrap();
+        }
+    }
+    let sdi = finish(b);
+    let body = wire_codec::ebsp::unescape_ebsp_to_rbsp(&FULL[..FULL.len() - 1]);
+    for n in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x59].repeat(n);
+        raw.extend([208, sdi.len() as u8]);
+        raw.extend(&sdi);
+        raw.extend([133, 30, 0x30]);
+        raw.extend(&*body);
+        raw.push(0x80);
+        let values = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+        let mut declarations = values.declarations();
+        let VvcSeiDeclaration::ScalabilityDimensionInfo(info) = declarations.next().unwrap().2
+        else {
+            panic!()
+        };
+        assert!(info.object_mask_layers(7).eq([19, 19, 9]));
+        assert!(info.object_mask_layers(2).eq([9]));
+        assert_eq!(info.object_mask_layers(0).count(), 0);
+        let (_, offset, entry) = declarations.next().unwrap();
+        assert_eq!(offset, (n * 3 + 2 + sdi.len() + 5) as u32);
+        assert_eq!(entry.auxiliary_layers(2), Some(u64::MAX << 2));
+        let VvcSeiDeclaration::ObjectMaskInfo {
+            update: Some(summary),
+            ..
+        } = entry
+        else {
+            panic!()
+        };
+        assert_eq!(summary.pictures[0].unwrap().max_sample, 3);
+        assert_eq!(summary.pictures[1], None);
+        assert_eq!(summary.pictures[2], Some(VvcObjectMaskBounds::default()));
+        assert_eq!((summary.id_bits, summary.sample_bits), (2, 8));
+        assert_eq!(
+            (summary.confidence_bits, summary.depth_bits),
+            (Some(3), Some(4))
+        );
+        assert!(declarations.next().is_none());
+    }
+}
+
+#[test]
+fn object_mask_targets_are_bounded_across_nested_and_omitted_messages() {
+    let mut b = head(1023, 0, 0);
+    b.write_bits(4, 0).unwrap();
+    for _ in 0..1024 {
+        b.write_bit(false);
+    }
+    let payload = finish(b);
+    let mut msg = vec![133, payload.len() as u8 + 3, 0x30, 217, payload.len() as u8];
+    msg.extend(payload);
+    let n = VvcSeiMessages::MAX_LAYER_TARGETS / 1024;
+    let mut raw = msg.repeat(n);
+    raw.push(0x80);
+    let values = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw.clone())).unwrap();
+    assert!(values.omitted_messages > 0);
+    assert_eq!(values.declarations().count(), n);
+    raw.splice(0..0, msg);
+    assert!(plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).is_err());
+}
+
 fn finish(mut b: MsbBitWriter) -> Vec<u8> {
     if !b.is_byte_aligned() {
         b.write_bit(true);

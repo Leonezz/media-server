@@ -1,7 +1,7 @@
 //! H.266 V4 §§7.4.3.4–5, 7.4.8 and 8.3.2. Geometry retained in the DPB
 //! is independent of pixel buffers and of subsequent parameter-set replacement.
-use super::{VvcConfig, VvcPictureParameters};
-use crate::{VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcSpsPrefix};
+use super::{VvcConfig, VvcPictureParameters, VvcPpsWindow};
+use crate::{VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcPpsPrefix, VvcSpsPrefix};
 
 /// Coded dimensions and inferred scaling offsets of one decoded picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,18 +32,26 @@ pub struct VvcReferenceScale {
     pub translation: Option<[i32; 2]>,
 }
 
-impl VvcPictureParameters {
-    pub(crate) fn conformance_offsets(&self, sps: &VvcSpsPrefix) -> [u32; 4] {
-        if let Some(w) = self.conformance_window {
-            [
-                w.pps_conf_win_left_offset,
-                w.pps_conf_win_right_offset,
-                w.pps_conf_win_top_offset,
-                w.pps_conf_win_bottom_offset,
-            ]
-        } else if let Some(w) = sps.conformance_window
-            && self.prefix.pps_pic_width_in_luma_samples == sps.sps_pic_width_max_in_luma_samples
-            && self.prefix.pps_pic_height_in_luma_samples == sps.sps_pic_height_max_in_luma_samples
+impl VvcPpsWindow {
+    pub(super) fn offsets(self) -> [u32; 4] {
+        [
+            self.pps_conf_win_left_offset,
+            self.pps_conf_win_right_offset,
+            self.pps_conf_win_top_offset,
+            self.pps_conf_win_bottom_offset,
+        ]
+    }
+}
+
+impl VvcPpsPrefix {
+    pub(super) fn full_size(&self, sps: &VvcSpsPrefix) -> bool {
+        self.pps_pic_width_in_luma_samples == sps.sps_pic_width_max_in_luma_samples
+            && self.pps_pic_height_in_luma_samples == sps.sps_pic_height_max_in_luma_samples
+    }
+
+    pub(super) fn inferred_offsets(&self, sps: &VvcSpsPrefix) -> [u32; 4] {
+        if let Some(w) = sps.conformance_window
+            && self.full_size(sps)
         {
             [
                 w.sps_conf_win_left_offset,
@@ -54,6 +62,25 @@ impl VvcPictureParameters {
         } else {
             [0; 4]
         }
+    }
+
+    pub(super) fn cropped_size(
+        &self,
+        chroma: VvcChromaFormat,
+        [l, r, t, b]: [u32; 4],
+    ) -> (u32, u32) {
+        let (x, y) = chroma.units();
+        (
+            self.pps_pic_width_in_luma_samples - x * (l + r),
+            self.pps_pic_height_in_luma_samples - y * (t + b),
+        )
+    }
+}
+
+impl VvcPictureParameters {
+    pub(crate) fn conformance_offsets(&self, sps: &VvcSpsPrefix) -> [u32; 4] {
+        self.conformance_window
+            .map_or_else(|| self.prefix.inferred_offsets(sps), VvcPpsWindow::offsets)
     }
 }
 

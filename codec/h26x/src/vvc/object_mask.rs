@@ -112,6 +112,24 @@ pub enum VvcObjectMasks {
     Omitted(VvcObjectMaskBounds),
 }
 
+/// H.274 §8.33.2 constraints which can be checked without reconstructing
+/// object identities in output order. Inherited entries have no local bounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VvcObjectMaskSummary {
+    pub id_bits: u8,
+    pub sample_bits: u8,
+    pub tolerance_present: bool,
+    pub confidence_bits: Option<u8>,
+    pub depth_bits: Option<u8>,
+    pub pictures: std::sync::Arc<[Option<VvcObjectMaskBounds>]>,
+}
+
+impl VvcObjectMaskSummary {
+    pub(super) fn detail_bytes(&self) -> usize {
+        2 * size_of::<usize>() + size_of_val(&*self.pictures)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VvcObjectMaskBounds {
     pub count: u32,
@@ -178,6 +196,21 @@ fn align(
 }
 
 impl VvcObjectMaskInfo {
+    pub(super) fn summary(&self) -> VvcObjectMaskSummary {
+        VvcObjectMaskSummary {
+            id_bits: self.omi_mask_id_length_minus1 + 1,
+            sample_bits: self.omi_mask_sample_value_length_minus8 + 8,
+            tolerance_present: self.omi_tolerance_present_flag,
+            confidence_bits: self.omi_mask_confidence_length_minus1.map(|n| n + 1),
+            depth_bits: self.omi_mask_depth_length_minus1.map(|n| n + 1),
+            pictures: self
+                .pictures
+                .iter()
+                .map(|p| p.as_ref().map(|p| p.masks.bounds()))
+                .collect(),
+        }
+    }
+
     pub(super) fn decode(b: &mut impl MaskCursor) -> WireCodecResult<Option<Self>> {
         let f = Self::F;
         if b.bit(f.omi_cancel_flag)? {

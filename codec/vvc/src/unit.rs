@@ -149,7 +149,7 @@ impl VvcNalUnit {
     }
 
     fn read_rbsp(
-        b: &mut impl RbspBitCursor,
+        b: &mut impl wire_codec::RbspByteCursor,
         kind: VvcNaluType,
     ) -> VvcCodecResult<(VvcSyntax, u32)> {
         use VvcNaluType::*;

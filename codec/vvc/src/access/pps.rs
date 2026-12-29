@@ -1,7 +1,7 @@
 //! PPS layout and picture/slice syntax switches (§§7.3.2.5 and 7.4.3.5).
 use super::{VvcSequenceHeader, VvcSubpictureLayout, extension_bits, permitted, se_range, ue_max};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcPpsPrefix, VvcSpsPrefix,
+    VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcPpsPrefix, VvcSpsPrefix,
     params::{bounded_bits, bounded_ue, conformance_offsets},
     syntax::trailing_bits,
 };
@@ -464,7 +464,7 @@ impl VvcPpsWindow {
     fn decode(
         b: &mut impl BitCursor,
         pps: &VvcPpsPrefix,
-        sps: &VvcSpsPrefix,
+        chroma: VvcChromaFormat,
     ) -> VvcCodecResult<Self> {
         let f = &Self::F;
         let [left, right, top, bottom] = conformance_offsets(
@@ -475,7 +475,7 @@ impl VvcPpsWindow {
                 f.pps_conf_win_top_offset,
                 f.pps_conf_win_bottom_offset,
             ],
-            sps.sps_chroma_format_idc,
+            chroma,
             pps.pps_pic_width_in_luma_samples,
             pps.pps_pic_height_in_luma_samples,
         )?;
@@ -747,6 +747,27 @@ impl VvcPictureParameters {
             .contains(&Some(true))
     }
 
+    pub(super) fn read_window(
+        b: &mut impl BitCursor,
+        prefix: &VvcPpsPrefix,
+        chroma: VvcChromaFormat,
+        full_size: bool,
+    ) -> VvcCodecResult<Option<VvcPpsWindow>> {
+        let flag = Self::F.pps_conformance_window_flag;
+        b.try_map_bit(flag, |present| {
+            if present && full_size {
+                return Err(VvcCodecError::invalid(flag, present));
+            }
+            Ok(present)
+        })?
+        .then(|| {
+            b.scope(VvcPpsWindow::SCHEMA.root, |b| {
+                VvcPpsWindow::decode(b, prefix, chroma)
+            })
+        })
+        .transpose()
+    }
+
     fn decode(b: &mut impl RbspByteCursor, sequence: &VvcSequenceHeader) -> VvcCodecResult<Self> {
         let sps = &sequence.prefix;
         let f = &Self::F;
@@ -796,26 +817,8 @@ impl VvcPictureParameters {
                 VvcCodecError::invalid(field, prefix.pps_pic_width_in_luma_samples),
             ));
         }
-        let conformance_window = b
-            .try_map_bit(f.pps_conformance_window_flag, |present| {
-                if present
-                    && prefix.pps_pic_width_in_luma_samples == sps.sps_pic_width_max_in_luma_samples
-                    && prefix.pps_pic_height_in_luma_samples
-                        == sps.sps_pic_height_max_in_luma_samples
-                {
-                    return Err(VvcCodecError::invalid(
-                        f.pps_conformance_window_flag,
-                        present,
-                    ));
-                }
-                Ok(present)
-            })?
-            .then(|| {
-                b.scope(VvcPpsWindow::SCHEMA.root, |b| {
-                    VvcPpsWindow::decode(b, &prefix, sps)
-                })
-            })
-            .transpose()?;
+        let conformance_window =
+            Self::read_window(b, &prefix, sps.sps_chroma_format_idc, prefix.full_size(sps))?;
         let pps_scaling_window_explicit_signalling_flag = permitted(
             b,
             f.pps_scaling_window_explicit_signalling_flag,

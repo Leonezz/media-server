@@ -2,6 +2,8 @@
 use super::*;
 use codec_h26x::{VvcAuxiliaryId, VvcLayerRole};
 
+mod masks;
+
 fn manifest(entries: &[(u16, u8)]) -> Vec<u8> {
     let mut m = vec![200, (2 + 3 * entries.len()) as u8];
     m.extend((entries.len() as u16).to_be_bytes());

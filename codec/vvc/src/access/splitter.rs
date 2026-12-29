@@ -4,7 +4,7 @@ use super::{
     VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
         BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-        DrapTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit, check_after_ph,
+        DrapTargets, MaskPicture, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit, check_after_ph,
         check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
@@ -41,6 +41,7 @@ struct Picture {
 
 #[derive(Clone)]
 pub(super) struct SpsTiming {
+    bit_depth: u8,
     pub sli: SliLayer,
     pub hrd: Option<Arc<VvcTimingHrd>>,
     pub field_seq: bool,
@@ -56,6 +57,7 @@ struct SpsSyntax {
 
 pub(super) struct PhysicalPu {
     pub timing: SpsTiming,
+    pub mask: MaskPicture,
     /// Source in the layered AU after removing must_discard NALs.
     pub field: Option<(usize, codec_h26x::VvcFieldInfo)>,
     pub max_tid: u8,
@@ -369,12 +371,15 @@ impl SourceSequence {
             }
         }
         let selected = video.vps.as_ref().filter(|_| self.selected.is_some());
-        if let Err((i, error)) = self
-            .declarations
-            .check(&units, starts_cvs, layers, selected)
+        if let Err((i, error)) =
+            self.declarations
+                .check(&units, starts_cvs, layers, selected, &mut pictures)
         {
             at(&units[i].1);
             return Err(error);
+        }
+        for pu in &mut pictures {
+            pu.mask.release_pps();
         }
         let previous = self.info.declared_ols();
         let checked = if starts_cvs {
@@ -748,7 +753,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     return Err(VvcCodecError::picture("duplicate picture header"));
                 }
                 if standalone.is_some() || nal.picture_header().is_some() {
-                    let (picture, video, timing) = self.picture(&nal, standalone)?;
+                    let (picture, video, timing, mask) = self.picture(&nal, standalone)?;
                     if let Some(prev) = self.delimited_after.take()
                         && !picture.starts_au_after(prev)
                     {
@@ -769,6 +774,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
                         timing,
+                        mask,
                         field: None,
                         max_tid: video.max_tid,
                         not_discardable: false,
@@ -892,20 +898,20 @@ impl<T> VvcAccessUnitSplitter<T> {
         &mut self,
         vcl: &VvcNalUnit,
         standalone: Option<usize>,
-    ) -> VvcCodecResult<(Picture, PhysicalVideo, SpsTiming)> {
+    ) -> VvcCodecResult<(Picture, PhysicalVideo, SpsTiming, MaskPicture)> {
         let nal = standalone.map_or(vcl, |i| &self.pending[i].0);
         let ph = nal.picture_header().expect("PH or embedded PH");
         let header = vcl.header();
         let layer = header.nuh_layer_id;
-        let (pps, sps) = self.sets.picture_sets(ph.ph_pic_parameter_set_id)?;
+        let (pps_nal, sps) = self.sets.picture_sets(ph.ph_pic_parameter_set_id)?;
         if nal.header().nuh_layer_id != layer || nal.header().temporal_id() != header.temporal_id()
         {
             return Err(VvcCodecError::picture(
                 "PH and picture layer or temporal ID differ",
             ));
         }
-        let pps_layer = pps.header().nuh_layer_id;
-        let VvcSyntax::Pps(pps) = pps.syntax() else {
+        let pps_layer = pps_nal.header().nuh_layer_id;
+        let VvcSyntax::Pps(pps) = pps_nal.syntax() else {
             unreachable!()
         };
         let VvcSyntax::Sps(prefix) = sps.syntax() else {
@@ -955,6 +961,12 @@ impl<T> VvcAccessUnitSplitter<T> {
                     order: OrderSyntax::new(&sequence),
                     limits: BpLimits::sequence(&sequence),
                     timing: SpsTiming {
+                        bit_depth: sequence
+                            .prefix
+                            .sample_format
+                            .expect("bound SPS")
+                            .sps_bitdepth_minus8
+                            + 8,
                         sli: SliLayer::sequence(&sequence),
                         field_seq: sequence.sps_field_seq_flag,
                         scan: sequence.vui.as_ref().map(|v| v.source_scan()),
@@ -1043,6 +1055,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 same_timing: self.same_timing,
             },
             bound.timing.clone(),
+            MaskPicture::new(pps_nal, pps, prefix, bound.timing.bit_depth),
         ))
     }
 }

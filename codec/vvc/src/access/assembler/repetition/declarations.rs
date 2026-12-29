@@ -1,11 +1,11 @@
-//! H.266 D.8.2–D.10.2 and H.274 §§8.19–8.23.
+//! H.266 D.8.2–D.10.2 and H.274 §§8.19–8.23 and 8.33.
 //! A declaration belongs to the whole source CVS,
 //! including SEI messages in NAL units that layer extraction can discard.
 
-use super::{Source, payload, rbsp};
+use super::{Source, masks::MaskState, payload, rbsp};
 use crate::{
     VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType, VvcSyntax,
-    access::layers::bit,
+    access::{layers::bit, splitter::PhysicalPu},
 };
 use bytes::Bytes;
 use codec_h26x::{
@@ -178,6 +178,7 @@ enum Pass {
 #[derive(Clone, Default)]
 pub(in crate::access) struct CvsDeclarations {
     pub(in crate::access) sdi: SdiBinding,
+    masks: MaskState,
     crei: Crei,
     views: Views,
     manifest: Option<Arc<Manifest>>,
@@ -198,12 +199,16 @@ impl CvsDeclarations {
         start: bool,
         layers: u64,
         selected_vps: Option<&VvcNalUnit>,
+        pictures: &mut [PhysicalPu],
     ) -> Result<(), (usize, VvcCodecError)> {
         if start {
-            *self = Self::from_au(units, true, layers, selected_vps)?;
+            *self = Self::from_au(units, true, layers, selected_vps, pictures)?;
             Ok(())
         } else {
-            self.visit(units, Pass::Following, layers)
+            for pu in pictures.iter().filter(|pu| pu.clvss) {
+                self.masks.restart(bit(pu.layer));
+            }
+            self.visit(units, Pass::Following, layers, pictures)
         }
     }
 
@@ -215,6 +220,7 @@ impl CvsDeclarations {
         first: bool,
         layers: u64,
         selected_vps: Option<&VvcNalUnit>,
+        pictures: &mut [PhysicalPu],
     ) -> Result<Self, (usize, VvcCodecError)> {
         let mut current = Self::default();
         // §7.4.2.4.2 requires the CVSS AU to carry every layer of the
@@ -230,14 +236,15 @@ impl CvsDeclarations {
             })
         {
             current.crei = Crei::Absent;
+            current.masks.restart(layers);
             current.views.first_observed = !matches!(
                 selected_vps.map(VvcNalUnit::syntax),
                 Some(VvcSyntax::Vps(v)) if visible <= v.vps_max_layers_minus1
             );
         }
-        current.visit(units, Pass::First, layers)?;
+        current.visit(units, Pass::First, layers, pictures)?;
         if first || current.manifest.is_some() {
-            current.visit(units, Pass::Prefixes, layers)?;
+            current.visit(units, Pass::Prefixes, layers, pictures)?;
         }
         Ok(current)
     }
@@ -247,12 +254,14 @@ impl CvsDeclarations {
         units: &[(VvcNalUnit, T)],
         pass: Pass,
         layers: u64,
+        pictures: &mut [PhysicalPu],
     ) -> Result<(), (usize, VvcCodecError)> {
         let start = pass != Pass::Following;
         let mut targets = 0;
         let mut dependent_views = false;
         let mut alpha = false;
         let mut depth = false;
+        let mut masks = false;
         let mut discarded = 0;
         if pass != Pass::Prefixes {
             self.sdi.source = None;
@@ -282,6 +291,7 @@ impl CvsDeclarations {
                     if dependent_views
                         || alpha && sdi.auxiliary_layers(VvcAuxiliaryId::Alpha) != 0
                         || depth && sdi.auxiliary_layers(VvcAuxiliaryId::Depth) != 0
+                        || masks && sdi.auxiliary_layers(VvcAuxiliaryId::ObjectMask) != 0
                     {
                         return Err((
                             index,
@@ -308,6 +318,9 @@ impl CvsDeclarations {
                             if matches!(item, VvcSeiDeclaration::DepthRepresentationInfo { .. }) {
                                 depth = true;
                                 layers | self.views.visible_layers
+                            } else if matches!(item, VvcSeiDeclaration::ObjectMaskInfo { .. }) {
+                                masks = true;
+                                layers
                             } else {
                                 alpha = true;
                                 layers
@@ -323,7 +336,7 @@ impl CvsDeclarations {
                             0,
                         )
                     };
-                self.observe(item, &data, start, aux_layers)
+                self.observe(item, &data, start, aux_layers, layers, pictures)
                     .map_err(|e| (index, e))?;
             }
         }
@@ -336,6 +349,8 @@ impl CvsDeclarations {
         data: &[u8],
         start: bool,
         aux_layers: u64,
+        layers: u64,
+        pictures: &mut [PhysicalPu],
     ) -> VvcCodecResult<()> {
         match item {
             VvcSeiDeclaration::ScalabilityDimensionInfo(sdi) => {
@@ -389,6 +404,15 @@ impl CvsDeclarations {
                         "DRI targets a layer not marked AUX_DEPTH in SDI",
                     ));
                 }
+            }
+            VvcSeiDeclaration::ObjectMaskInfo { update, .. } => {
+                self.masks.check(
+                    self.sdi.value.as_ref(),
+                    aux_layers,
+                    layers,
+                    update.as_ref(),
+                    pictures,
+                )?;
             }
             VvcSeiDeclaration::AlphaChannel { .. } => {
                 self.views.require_sdi()?;
@@ -470,12 +494,16 @@ mod tests {
             retained: VvcAccessUnitAssembler::<()>::MAX_UNIT_BYTES - 1,
             ..CvsDeclarations::default()
         };
-        history.observe(PrefixIndication(0), &[9], true, 0).unwrap();
+        history
+            .observe(PrefixIndication(0), &[9], true, 0, 0, &mut [])
+            .unwrap();
         let mut branch = history.clone();
-        branch.observe(PrefixIndication(0), &[9], false, 0).unwrap();
+        branch
+            .observe(PrefixIndication(0), &[9], false, 0, 0, &mut [])
+            .unwrap();
         assert!(
             branch
-                .observe(PrefixIndication(u16::MAX), &[9], false, 0)
+                .observe(PrefixIndication(u16::MAX), &[9], false, 0, 0, &mut [])
                 .is_err()
         );
         assert_eq!(branch.prefixes.as_ref().unwrap().len(), 1);
@@ -483,7 +511,7 @@ mod tests {
             branch.prefixes.as_ref().unwrap(),
             history.prefixes.as_ref().unwrap()
         ));
-        branch.check::<()>(&[], true, 0, None).unwrap();
+        branch.check::<()>(&[], true, 0, None, &mut []).unwrap();
         assert_eq!(branch.retained, 0);
         assert!(branch.prefixes.is_none());
         assert_eq!(

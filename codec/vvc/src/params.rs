@@ -228,10 +228,12 @@ pub struct VvcSampleFormat {
 }
 
 impl VvcSampleFormat {
+    pub(crate) const MAX_BIT_DEPTH: u8 = 16;
+
     pub(crate) fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
         let f = &Self::F;
         Ok(Self {
-            sps_bitdepth_minus8: bounded_ue(b, f.sps_bitdepth_minus8, 8)?,
+            sps_bitdepth_minus8: bounded_ue(b, f.sps_bitdepth_minus8, Self::MAX_BIT_DEPTH - 8)?,
             sps_entropy_coding_sync_enabled_flag: b.bit(f.sps_entropy_coding_sync_enabled_flag)?,
             sps_entry_point_offsets_present_flag: b.bit(f.sps_entry_point_offsets_present_flag)?,
             sps_log2_max_pic_order_cnt_lsb_minus4: bounded_bits(
@@ -376,10 +378,15 @@ pub struct VvcPpsPrefix {
     pub pps_pic_width_in_luma_samples: u32,
     /// Coded height in luma samples of pictures using this PPS.
     pub pps_pic_height_in_luma_samples: u32,
+    // End of the prefix relative to its RBSP origin. Both dimensions use
+    // canonical ue(v), so equal prefixes have the same length even with EPBs.
+    #[wire(skip)]
+    pub(crate) prefix_bits: u32,
 }
 
 impl VvcPpsPrefix {
-    pub(crate) fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
+    pub(crate) fn decode(b: &mut impl wire_codec::RbspByteCursor) -> VvcCodecResult<Self> {
+        let start = b.rbsp_position();
         let f = &Self::F;
         Ok(Self {
             pps_pic_parameter_set_id: b.u8_bits(f.pps_pic_parameter_set_id, PPS_ID_BITS)?,
@@ -387,6 +394,7 @@ impl VvcPpsPrefix {
             pps_mixed_nalu_types_in_pic_flag: b.bit(f.pps_mixed_nalu_types_in_pic_flag)?,
             pps_pic_width_in_luma_samples: dimension(b, f.pps_pic_width_in_luma_samples)?,
             pps_pic_height_in_luma_samples: dimension(b, f.pps_pic_height_in_luma_samples)?,
+            prefix_bits: b.rbsp_position() - start,
         })
     }
 }
