@@ -49,6 +49,8 @@ pub enum AnalyzerError {
     },
     #[error("missing or inconsistent source record for track {track_id}")]
     InvalidSampleSource { track_id: u32, init: u32 },
+    #[error("no selected elementary stream for PID {pid:#06x}")]
+    UnboundElementaryStream { pid: u16 },
     #[error("sample codec differs from track {track_id}")]
     SampleCodecMismatch { track_id: u32, init: u32 },
 
@@ -130,6 +132,9 @@ impl Diagnostic for AnalyzerError {
             ),
             Self::InvalidSampleSource { track_id, init } => {
                 reason!("mp4.sample_source", track_id = *track_id, init = *init)
+            }
+            Self::UnboundElementaryStream { pid } => {
+                reason!("analyzer.unbound_elementary_stream", pid = *pid)
             }
             Self::SampleCodecMismatch { track_id, init } => {
                 reason!("mp4.sample_codec", track_id = *track_id, init = *init)

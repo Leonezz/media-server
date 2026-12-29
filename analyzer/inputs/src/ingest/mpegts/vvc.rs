@@ -76,11 +76,15 @@ pub(super) fn invalid_source() -> AnalyzerError {
 
 pub(super) fn register_track(draft: &mut IngestDraft, track: TrackId) {
     draft.tracks[track.0 as usize].timescale = mpegts_formats::TIMESCALE as u32;
-    draft
-        .container_configs
-        .mpeg_tracks
-        .entry(track)
-        .or_insert_with(|| *elementary::capabilities(&codecs::VVC));
+    // Local PMT discovery can precede the first complete access unit.
+    // Refresh only that placeholder, never an already indexed track.
+    let tracks = &mut draft.container_configs.mpeg_tracks;
+    if tracks
+        .get(&track)
+        .is_none_or(|caps| caps.reason == Some(crate::TrackCapabilityReason::EmptyTrack))
+    {
+        tracks.insert(track, *elementary::capabilities(&codecs::VVC));
+    }
 }
 
 /// Only the currently selected video PID has live parameter-set state.

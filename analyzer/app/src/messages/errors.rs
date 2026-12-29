@@ -38,6 +38,9 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
         E::InvalidSampleSource { track_id, .. } => {
             t!("failure_sample_source", locale = locale, track = track_id)
         }
+        E::UnboundElementaryStream { pid } => {
+            t!("failure_mpegts_pid", locale = locale, pid = pid)
+        }
         E::SampleCodecMismatch { track_id, .. } => {
             t!("failure_sample_codec", locale = locale, track = track_id)
         }
@@ -116,6 +119,15 @@ pub fn analyzer_error(error: &AnalyzerError, locale: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unbound_transport_stream_identifies_the_pid_in_both_languages() {
+        let error = AnalyzerError::UnboundElementaryStream { pid: 257 };
+        for (locale, detail) in [("en", "selected"), ("zh-CN", "选中")] {
+            let text = analyzer_error(&error, locale);
+            assert!(text.contains("PID 257") && text.contains(detail));
+        }
+    }
 
     #[test]
     fn mp4_selection_errors_identify_the_conflicting_tracks_in_both_languages() {
