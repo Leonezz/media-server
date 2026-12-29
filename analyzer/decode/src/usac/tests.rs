@@ -580,6 +580,51 @@ fn complete_pre_roll_recovers_after_damage_but_never_replaces_continuous_overlap
 }
 
 #[test]
+fn analysis_distinguishes_embedded_overlap_from_an_actual_predecessor() {
+    let s = file(&[(PRE_ROLL, &[IPF, IPF])]);
+    let mut decoder = UsacDecoder::default();
+    let first = decoder.decode_audio(&s, FrameId(1)).unwrap();
+    let from_child = first.analysis().region_page(Some(0), Some(318), 0, 1);
+    let child = from_child.window.unwrap();
+    let source = &child.previous.as_ref().unwrap().sources[0];
+    let start = |id| (s.frame(FrameId(id)).unwrap().payload_range.start * 8) as u64;
+    assert_eq!(source.frame_id, FrameId(1));
+    // The child starts at bit 35. Independence and extension presence
+    // occupy the first two bits. Its core ends before the outer core.
+    assert_eq!(source.bits, start(1) + 37..start(1) + 83);
+    // The outer zero-band core consumes 20 bits. The final alignment
+    // bit has no contribution to the transform.
+    let inspected = crate::audio::expanded_unit(&s, FrameId(1));
+    let alignment = inspected.tree.find_by_path("byte_alignment").unwrap();
+    assert_eq!(alignment.span.start.to_wire_bits(), 103);
+    assert_eq!(child.current.sources[0].bits, start(1) + 83..start(1) + 103);
+    assert_eq!(child.previous.unwrap().value as f32, first.samples[318]);
+
+    // Neither monitoring nor verification captures an analysis. Both
+    // preserve the live first transform for the next selection.
+    for purpose in [AudioPurpose::Pcm, AudioPurpose::Verify] {
+        let mut cursor = UsacDecoder::default();
+        let plain = cursor
+            .decode_request(&s, FrameId(1), purpose, &mut || false)
+            .unwrap();
+        assert!(plain.probe.is_none());
+        assert_eq!(plain.samples, first.samples);
+        let second = cursor.decode_audio(&s, FrameId(2)).unwrap();
+        let selected = second.analysis().region_page(Some(0), Some(318), 0, 1);
+        let window = selected.window.unwrap();
+        assert_eq!(window.current.sources[0].frame_id, FrameId(2));
+        assert_eq!(
+            window.current.sources[0].bits,
+            start(2) + 83..start(2) + 103
+        );
+        let preceding = window.previous.unwrap();
+        assert_eq!(preceding.value, 0.);
+        assert_eq!(preceding.sources, child.current.sources);
+        assert_eq!(second.samples[318], 0.);
+    }
+}
+
+#[test]
 fn missing_arithmetic_history_does_not_hide_a_later_complete_pre_roll() {
     let s = file(&[(PRE_ROLL, &[ROLL_MISSING, IPF, EMPTY])]);
     assert!(!s.frame(FrameId(1)).unwrap().is_corrupted);

@@ -1421,6 +1421,14 @@ target uses real overlap. Random access can still start a new noise
 sequence. Pre-roll children never emit extra samples. Verification, playback
 and float WAV export keep the original element order. WAVE uses a zero
 channel mask when the layout cannot be represented in speaker-bit order.
+Only a selected analysis captures the quantized lines, reconstructed
+spectrum, inverse transform and windowed samples. The overlap owner stays
+with each channel's tail, even across a PCM-only request. Its element
+range refers to the preceding physical sample during continuous playback
+or to the last embedded child on cold entry. Short tails end at the
+synthesis ramp. The AAC and USAC providers project the same WindowSpan
+contract through the sample index. The reported sum is measured at the
+selected sample, with attribution at coded element granularity.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized
 unsupported coding tool blocks that packet. Missing or damaged media stays

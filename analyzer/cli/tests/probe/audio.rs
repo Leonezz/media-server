@@ -1108,6 +1108,76 @@ fn enhanced_audio_comparison_and_errors_respect_each_programme_request() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn usac_sample_attributes_overlap_to_the_active_transform_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usac-analysis.m4a");
+    let file = path.to_str().unwrap();
+    let asc = &[0xf9, 0x46, 0x23, 0x21, 0, 0];
+    let first = &[0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c][..];
+    let next = &[0x14, 0x80, 0x17, 0xd1, 0x70][..];
+    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, next])], None);
+    let position = |packet: &[u8]| {
+        source
+            .windows(packet.len())
+            .position(|w| w == packet)
+            .unwrap()
+            * 8
+    };
+    let (a, b) = (position(first), position(next));
+    std::fs::write(file, source).unwrap();
+    let read = |id| {
+        report(&[
+            "audio", "sample", file, "--record", id, "--sample", "318", "--series",
+        ])
+    };
+    let cold = read("1");
+    let warm = read("2");
+    assert_eq!(warm["status"], "partial");
+    let p = &warm["data"]["probe"];
+    assert_eq!(p["title"], "USAC");
+    let overlap = &p["synthesis"]["overlap"];
+    assert_eq!(overlap["kind"], "overlap_add");
+    assert!(cold["data"]["probe"]["synthesis"]["overlap"]["previous"].is_null());
+    let value = |term: &str| overlap[term]["value"].as_f64().unwrap() as f32;
+    assert_eq!(
+        value("current") + value("previous"),
+        warm["data"]["value"].as_f64().unwrap() as f32
+    );
+    for (term, id, start, end) in [
+        ("current", 2, b + 1, b + 38),
+        ("previous", 1, a + 1, a + 47),
+    ] {
+        let input = &overlap[term]["sources"][0];
+        assert_eq!(input["record"], id);
+        assert_eq!(input["media_bits"]["start"], start);
+        assert_eq!(input["media_bits"]["end"], end);
+    }
+    let row = &warm["data"]["rows"][0];
+    let series = |label| {
+        row["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["label"] == label)
+            .unwrap()["values"]
+            .as_array()
+            .unwrap()
+    };
+    assert_eq!(series("Quantized coefficients")[..4], [0., 1., -3., 0.]);
+    assert_eq!(series("Reconstructed spectrum").len(), 1024);
+    assert_eq!(series("Inverse MDCT").len(), 2048);
+    assert_eq!(
+        series("Windowed block")[318].as_f64().unwrap() as f32,
+        value("current")
+    );
+    assert_eq!(
+        series("Prior overlap")[318].as_f64().unwrap() as f32,
+        value("previous")
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn usac_wav_keeps_element_order_and_applies_the_edit_once() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("ordered.m4a");
@@ -1180,6 +1250,26 @@ fn usac_wav_keeps_element_order_and_applies_the_edit_once() {
         for channel in 0..channels {
             let offset = 80 + (240 * channels + channel) * 4;
             let sample = f32::from_le_bytes(wav[offset..offset + 4].try_into().unwrap());
+            let point = report(&[
+                "audio",
+                "sample",
+                file.to_str().unwrap(),
+                "--record",
+                "1",
+                "--channel",
+                &channel.to_string(),
+                "--sample",
+                "318",
+            ]);
+            let row = &point["data"]["rows"][0];
+            assert_eq!(row["channels"]["outputs"], json!([channel]));
+            let measured = &point["data"]["probe"]["synthesis"]["overlap"];
+            assert_eq!(measured["current"]["sources"], row["sources"]);
+            assert!(measured["previous"].is_null());
+            assert_eq!(
+                measured["current"]["value"].as_f64().unwrap() as f32,
+                sample
+            );
             let expected = -0.016308485 / (1 << channel) as f32;
             assert!(
                 (sample - expected).abs() < 1e-7,

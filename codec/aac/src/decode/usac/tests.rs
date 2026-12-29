@@ -83,6 +83,71 @@ fn a_failed_au_never_publishes_arithmetic_or_overlap_history() {
 }
 
 #[test]
+fn selected_measurements_match_pcm_across_window_switches_and_failures() {
+    let start = &[0x94, 0x8c, 0x10, 0x49, 0xe3, 0x6c][..];
+    let short = &[0x94, 0x94, 0x3f, 0x80][..];
+    let stop = &[0x94, 0x98, 0x10, 0x49, 0xe3, 0x6c][..];
+    for (config, n) in [(MONO, 1024), (&[0x18, 8, 0][..], 768)] {
+        let mut plain = decoder(config);
+        let mut analyzed = decoder(config);
+        let mut prior = Vec::new();
+        for (i, packet) in [FIRST, NEXT, start, start, short, stop, FIRST]
+            .into_iter()
+            .enumerate()
+        {
+            if i == 1 {
+                assert!(analyzed.decode(Bytes::from_static(&NEXT[..4])).is_err());
+            }
+            let output = analyzed.decode(Bytes::copy_from_slice(packet)).unwrap();
+            assert_eq!(output.pcm, decode(&mut plain, packet));
+            let [ch] = output.channels.as_slice() else {
+                panic!("expected one channel")
+            };
+            assert_eq!(ch.overlap, prior);
+            assert_eq!(ch.spectrum.len(), n);
+            assert_eq!(ch.quantized.len(), n);
+            assert_eq!(ch.imdct.len(), 2 * n);
+            assert_eq!(ch.windowed.len(), 2 * n);
+            let support = match i {
+                0 => 0,
+                3..=5 => n * 9 / 16,
+                _ => n,
+            };
+            let mut offset = 0;
+            for span in &ch.windows {
+                assert_eq!(span.samples.start, offset);
+                assert_eq!(span.current[0].bits, ch.bits);
+                assert_eq!(span.current[0].inputs_back, 0);
+                for j in span.samples.clone() {
+                    assert_eq!(!span.previous.is_empty(), j < support);
+                    let tail = if j < support {
+                        assert_eq!(span.previous[0].inputs_back, 1);
+                        prior[j]
+                    } else {
+                        0.
+                    };
+                    assert_eq!(ch.windowed[j] + tail, output.pcm[j]);
+                }
+                offset = span.samples.end;
+            }
+            assert_eq!(offset, n);
+            if i == 1 {
+                assert_eq!(ch.quantized[..4], [0, 1, -3, 0]);
+                assert_eq!(ch.bits, 1..38);
+                assert_eq!(ch.windows[0].previous[0].bits, 1..47);
+                for j in 0..n {
+                    let a = long(n, j, power([0, 1, -3, 0]));
+                    let b = long(n, n + j, power([-13, 5, 0, 2]));
+                    assert!((f64::from(ch.windowed[j]) - a).abs() < 1e-7);
+                    assert!((f64::from(ch.overlap[j]) - b).abs() < 1e-7);
+                }
+            }
+            prior = ch.windowed[n..].to_vec();
+        }
+    }
+}
+
+#[test]
 fn a_late_lpd_channel_cannot_commit_the_first_channels_overlap() {
     let mut d = decoder(&[0x19, 0x40, 0x80, 0]);
     let mut mono = decoder(MONO);

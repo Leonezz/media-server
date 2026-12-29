@@ -345,6 +345,21 @@ pub(super) enum Windowing {
     StopStart,
 }
 
+impl Windowing {
+    fn short_right(self) -> bool {
+        matches!(
+            self,
+            Self::StopStart
+                | Self::Standard(WindowSequence::LongStart | WindowSequence::EightShort)
+        )
+    }
+
+    /// Support of the outgoing symmetric half, before zero padding.
+    pub(super) fn short_tail_len(self, n: usize) -> Option<usize> {
+        self.short_right().then(|| switched_ramp(n).end)
+    }
+}
+
 pub(super) fn symmetric(
     spectrum: &[f32],
     windowing: Windowing,
@@ -407,10 +422,7 @@ fn window_long(
         windowing,
         Windowing::StopStart | Windowing::Standard(WindowSequence::LongStop)
     );
-    let start = matches!(
-        windowing,
-        Windowing::StopStart | Windowing::Standard(WindowSequence::LongStart)
-    );
+    let start = windowing.short_right();
     for i in 0..n {
         out[i] = signal(i) * rising(i, previous_shape, stop);
         let j = 2 * n - 1 - i;

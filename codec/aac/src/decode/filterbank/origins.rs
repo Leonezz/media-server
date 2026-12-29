@@ -5,7 +5,8 @@
 use std::{ops::Range, sync::Arc};
 
 use super::{
-    ChannelEvidence, Context, Overlap, WindowSequence, WindowShape, low_overlap_ramp, switched_ramp,
+    ChannelEvidence, Context, Overlap, WindowSequence, WindowShape, Windowing, low_overlap_ramp,
+    switched_ramp,
 };
 use crate::decode::{CouplingEvidence, PayloadBlock};
 
@@ -64,11 +65,12 @@ impl Overlap {
         for r in &mut ranges {
             *r = offset + r.start..offset + r.end;
         }
-        let remaining = match (ch.window_sequence, ch.window_shape) {
-            (WindowSequence::EightShort | WindowSequence::LongStart, _) => switched_ramp(n).end,
-            (_, WindowShape::LowOverlap) => low_overlap_ramp(n).end,
-            _ => self.samples.len(),
-        };
+        let remaining = Windowing::Standard(ch.window_sequence)
+            .short_tail_len(n)
+            .unwrap_or_else(|| match ch.window_shape {
+                WindowShape::LowOverlap => low_overlap_ramp(n).end,
+                _ => self.samples.len(),
+            });
         if analyze && final_sum && (previous.is_none() || prior.is_some()) {
             let left = super::left_shape(ch, previous, initial);
             ch.windows = spans(ch, &ranges, prior, left, offset, step);

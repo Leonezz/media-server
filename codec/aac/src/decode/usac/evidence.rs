@@ -1,0 +1,117 @@
+//! Measurements from the same inverse transforms that produce the PCM.
+//! Ranges identify whole coded elements. A stereo pair has one shared
+//! source even when its two reconstructed spectra differ.
+use std::ops::Range;
+
+use bytes::Bytes;
+
+use super::{Channel, DecodeError, Decoder, IcsInfo, Overlap};
+use crate::decode::{WindowInput, WindowSpan, filterbank::Windowing};
+
+/// One outer access unit. Embedded pre-roll never emits a second frame.
+pub struct DecodedFrame {
+    /// Interleaved in configured element order, with no presentation edits.
+    pub pcm: Vec<f32>,
+    /// One entry per output channel, in the same order as the PCM.
+    pub channels: Vec<ChannelEvidence>,
+}
+
+pub struct ChannelEvidence {
+    /// Entire core element, relative to the selected access unit.
+    pub bits: Range<usize>,
+    pub info: IcsInfo,
+    pub global_gain: u8,
+    /// All spectral lines in natural order within each transform.
+    pub quantized: Vec<i32>,
+    /// Final input to the inverse transform after stereo reconstruction and TNS.
+    pub spectrum: Vec<f32>,
+    /// Unwindowed samples, concatenated in transform order.
+    pub imdct: Vec<f32>,
+    /// Full 2N windowed block, including the internal short-window overlaps.
+    pub windowed: Vec<f32>,
+    /// Incoming N-sample tail. Empty at startup without pre-roll.
+    pub overlap: Vec<f32>,
+    /// Coded transform owners of each interval in the final overlap-add.
+    /// Earlier predictors, noise and window selectors can also affect a
+    /// term. The ranges are not a transitive bit dependency graph.
+    pub windows: Vec<WindowSpan>,
+}
+
+impl Decoder {
+    /// Advance exactly as for [Self::decode_pcm], keeping measurements for
+    /// the outer frame only. A failure discards all partial measurements.
+    pub fn decode(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
+        let mut capture = Capture {
+            channels: Vec::with_capacity(self.config.core_channels()),
+            // Without committed state, any measured tail can only come
+            // from a child of this very same physical access unit.
+            inputs_back: usize::from(self.history.is_some()),
+        };
+        let pcm = self.decode_inner(bytes, Some(&mut capture))?;
+        Ok(DecodedFrame {
+            pcm,
+            channels: capture.channels,
+        })
+    }
+}
+
+pub(super) struct Capture {
+    channels: Vec<ChannelEvidence>,
+    inputs_back: usize,
+}
+
+impl Capture {
+    pub(super) fn record(
+        &mut self,
+        channel: &Channel<'_>,
+        previous: Option<&Overlap>,
+        bits: &Range<usize>,
+        imdct: Vec<f32>,
+        block: &[f32],
+    ) {
+        let n = channel.values.len();
+        let current = WindowInput {
+            inputs_back: 0,
+            bits: bits.clone(),
+        };
+        let mut windows = Vec::new();
+        let mut start = 0;
+        if let Some(prior) = previous {
+            // A short right ramp leaves a zero-padded suffix. Attribute
+            // only the supported part to the preceding transform.
+            start = Windowing::Standard(prior.info.window_sequence)
+                .short_tail_len(n)
+                .unwrap_or(n);
+            windows.push(WindowSpan {
+                samples: 0..start,
+                current: vec![current.clone()],
+                previous: vec![WindowInput {
+                    inputs_back: self.inputs_back,
+                    bits: prior.bits.clone(),
+                }],
+            });
+        }
+        if start < n {
+            windows.push(WindowSpan {
+                samples: start..n,
+                current: vec![current],
+                previous: Vec::new(),
+            });
+        }
+        self.channels.push(ChannelEvidence {
+            bits: bits.clone(),
+            info: channel.info,
+            global_gain: channel.global_gain,
+            quantized: channel
+                .quantized
+                .iter()
+                .flat_map(|w| w.coefficients())
+                .collect(),
+            spectrum: channel.values.clone(),
+            imdct,
+            windowed: block.to_vec(),
+            overlap: previous.map_or_else(Vec::new, |p| p.tail.clone()),
+            windows,
+        });
+    }
+}
