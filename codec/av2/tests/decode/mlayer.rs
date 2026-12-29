@@ -361,6 +361,48 @@ fn explicit_and_derived_empty_inter_lists_allow_an_all_intra_tile() {
 }
 
 #[test]
+fn empty_references_with_global_motion_keep_the_identity_base() {
+    // The regular inter header signals an explicit empty list and shares
+    // its flat intra tile with the control above.
+    let mut inter = SWITCH_INTRA[..201].to_vec();
+    inter[17] |= 1;
+    inter.extend([
+        0x0c, 0x9c, 0x20, 0xf8, 0x09, 0xf1, 0x19, 0xdc, 0x3c, 0x00, 0xc0, 0x00, 0x70,
+    ]);
+    for (mut data, flag, digest) in [
+        (
+            inter,
+            211,
+            "d0983ea76e21d7f14420039acfe8844c85fe44f733e2e0e60cb06f38dc489efc",
+        ),
+        (
+            SWITCH_INTRA.to_vec(),
+            212,
+            "6fff5b5cb8788a817c3dac5f892a272f2f9e4396eb0da821a8c3514e1aece872",
+        ),
+    ] {
+        data[21] |= 4; // enable_global_motion
+        for present in [false, true] {
+            if present {
+                data[flag] |= 8; // use_global_motion
+            }
+            let stream = units(&data);
+            let info = stream[1].frames()[0].info();
+            assert_eq!(info.reference_slots(), Some(&[][..]));
+            assert_eq!(info.global_motion.is_some(), present);
+            if let Some(gm) = &info.global_motion {
+                assert_eq!(gm.our_ref, 0);
+                assert_eq!(gm.their_ref, None);
+                assert!(gm.models.is_empty());
+            }
+            let (shown, pixels) = rendered(&stream, OutputMode::Reconstruction);
+            assert_eq!(shown, [0, 1, 2]);
+            assert_eq!(format!("{:x}", Sha256::digest(pixels)), digest);
+        }
+    }
+}
+
+#[test]
 fn empty_lists_reject_single_and_compound_block_references() {
     // M1 uses slot 3. Repack the header without the index, preserving
     // the compressed tile so the first block still needs a reference.
