@@ -677,7 +677,7 @@ pub(crate) static BUILTINS: &[Binding] = &[
                 },
             );
         },
-        limit: |_| Some(TrackCapabilityReason::NoPreviewDecoder { codec: USAC }),
+        limit: |_| None,
     },
     Binding {
         codec: AAC,

@@ -183,6 +183,7 @@ fn configuration_limit(
 pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
     flac_samples: imbl::HashMap<FrameId, FlacSample>,
+    usac_pre_roll: imbl::HashSet<FrameId>,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
@@ -304,8 +305,8 @@ impl Mp4Records {
                 return Some(indexed);
             }
             if let FileAudio::Usac(_) = config {
-                // No decoded extent. Use the original ticks once, preserving
-                // an open edit even when the output clock is different.
+                // Re-evaluate the source ticks once on the requested clock.
+                // The PCM consumer applies the resulting open or clipped edit.
                 return self.container_audio_samples(sample, output_rate);
             }
             let rate = NonZeroU32::new(config.sample_rate())?;
@@ -383,6 +384,8 @@ pub trait Movie {
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
     /// Available only for an intact FLAC sample whose native extent was verified.
     fn mp4_flac_sample(&self, id: FrameId) -> Option<&FlacSample>;
+    /// A complete independent FD entry with usable embedded warm-up audio.
+    fn mp4_usac_pre_roll(&self, id: FrameId) -> bool;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8>;
@@ -425,6 +428,11 @@ impl Movie for AnalysisSession {
 
     fn mp4_flac_sample(&self, id: FrameId) -> Option<&FlacSample> {
         self.builtin()?.container_configs.mp4.flac_samples.get(&id)
+    }
+
+    fn mp4_usac_pre_roll(&self, id: FrameId) -> bool {
+        self.builtin()
+            .is_some_and(|s| s.container_configs.mp4.usac_pre_roll.contains(&id))
     }
 
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {
@@ -561,6 +569,7 @@ struct Track {
     presentation: Option<AudioPresentation>,
     seen_audio: bool,
     flac: flac::Sequence,
+    usac: Option<codec_aac::usac_frame::FdHistory>,
 }
 
 impl Track {
@@ -572,6 +581,7 @@ impl Track {
         self.av2 = None;
         self.presentation = None;
         self.flac.interrupt();
+        self.usac = None;
         self.video.invalidate();
     }
 
@@ -585,6 +595,7 @@ impl Track {
             presentation: None,
             seen_audio: false,
             flac: flac::Sequence::default(),
+            usac: None,
         }
     }
 }
@@ -822,6 +833,7 @@ impl Mp4Indexer {
         if frame_kind == FrameKind::Config {
             state.config = Some((source.generation, id));
             state.video = video::Track::default();
+            state.usac = None;
             track.decoder_config = (!raw.is_empty()).then(|| raw.clone());
         }
         let dts_ns = frame.get_decode_timestamp_ns();

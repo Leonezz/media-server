@@ -178,15 +178,8 @@ fn audio_discovery_and_verification_use_the_selected_mp4_description() {
             }
             continue;
         }
-        assert_eq!(
-            whole["tracks"][0]["decode"],
-            if usac_first {
-                "not_implemented"
-            } else {
-                "unsupported_configuration"
-            }
-        );
-        assert_eq!(whole["record"]["decode"], "not_implemented");
+        assert_eq!(whole["tracks"][0]["decode"], "unsupported_configuration");
+        assert_eq!(whole["record"]["decode"], "unsupported_configuration");
         for id in [valid, damaged] {
             assert_eq!(caps(id)["record"]["decode"], "available", "{id}");
         }
@@ -203,7 +196,7 @@ fn audio_discovery_and_verification_use_the_selected_mp4_description() {
                 .unwrap()
         };
         assert_eq!(exception(damaged)["status"], "failed");
-        assert_eq!(exception(usac)["reason"], "not_implemented");
+        assert_eq!(exception(usac)["reason"], "unsupported_configuration");
     }
 }
 

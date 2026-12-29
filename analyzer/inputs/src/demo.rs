@@ -532,10 +532,32 @@ fn demo_mp4_audio_track(track_id: u32, samples: u32) -> mp4_formats::boxes::Trac
     }
 }
 
-/// Two active mp4a descriptions. Only the AAC-LC chunk has a decoder.
-/// It contains silence followed by a missing packet in the same configuration.
+/// Two active mp4a descriptions. The USAC packet needs LPD pre-roll.
+/// The AAC-LC chunk contains silence followed by a missing packet.
 #[cfg(feature = "test-support")]
 pub fn build_switching_audio_mp4(usac_first: bool) -> Bytes {
+    let usac_asc: &[u8] = &[
+        0xf9, 0x46, 0x43, 0x22, 0x1c, 0xc0, 0x58, 0x52, 0x00, 0x20, 0x00, 0xa4, 0x58, 0x44, 0x00,
+        0xb8, 0x00,
+    ];
+    let aac: &[&[u8]] = &[&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c], &[]];
+    // Both pre-roll channels carry long TCX transforms with a stop symbol.
+    // The outer pair codes [-13, 5, 0, 2] on the left and no active bands on the right.
+    let usac: &[&[u8]] = &[&[
+        0xc1, 0xe0, 0x20, 0x01, 0x96, 0x32, 0x80, 0x01, 0x80, 0x7e, 0xc3, 0x28, 0x00, 0x18, 0x07,
+        0xec, 0x00, 0xc8, 0x00, 0x01, 0x04, 0x9e, 0x36, 0xcb, 0x60, 0x00, 0x00,
+    ]];
+    let mut chunks = [(usac_asc, usac), (&[0x11, 0x90][..], aac)];
+    if !usac_first {
+        chunks.reverse();
+    }
+    build_mp4a_chunks(&chunks)
+}
+
+/// Each chunk has a fresh stsd slot. Use 1024 ticks per packet on a
+/// 48 kHz media clock, independently of the mp4a header's placeholders.
+#[cfg(feature = "test-support")]
+pub fn build_mp4a_chunks(chunks: &[(&[u8], &[&[u8]])]) -> Bytes {
     use mp4_formats::{
         boxes::{
             AudioSampleEntryHeader, FileTypeBox, MovieBox, MovieHeaderBox, SampleEntry,
@@ -546,23 +568,10 @@ pub fn build_switching_audio_mp4(usac_first: bool) -> Bytes {
         header::{encode_box, encode_raw_box},
     };
     use std::num::NonZeroU32;
-    let mut track = demo_mp4_audio_track(1, 3);
+    let samples = chunks.iter().map(|(_, packets)| packets.len() as u32).sum();
+    let mut track = demo_mp4_audio_track(1, samples);
     let table = &mut track.mdia.minf.stbl;
-    // exhale stereo configuration, 48 kHz. The USAC sample includes pre-roll.
-    let usac = SampleEntry::Mp4a {
-        audio: AudioSampleEntryHeader::new(2, 48_000),
-        esds: EsdsBox::from_aac_audio_specific_config(
-            1,
-            Bytes::from_static(&[
-                0xf9, 0x46, 0x43, 0x22, 0x1c, 0xc0, 0x58, 0x52, 0x00, 0x20, 0x00, 0xa4, 0x58, 0x44,
-                0x00, 0xb8, 0x00,
-            ]),
-            128_000,
-        ),
-        btrt: None,
-        chnl: None,
-    };
-    table.stsd.entries.insert(usize::from(!usac_first), usac);
+    table.stsd.entries.clear();
     let ftyp = encode_box(
         FourCC::FTYP,
         &FileTypeBox {
@@ -574,17 +583,15 @@ pub fn build_switching_audio_mp4(usac_first: bool) -> Bytes {
     .unwrap();
     let mut payload = Vec::new();
     let mut sizes = Vec::new();
-    let aac: &[&[u8]] = &[&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c], &[]];
-    // Both pre-roll channels carry long TCX transforms with a stop symbol.
-    // The outer pair codes [-13, 5, 0, 2] on the left and no active bands on the right.
-    let usac: &[&[u8]] = &[&[
-        0xc1, 0xe0, 0x20, 0x01, 0x96, 0x32, 0x80, 0x01, 0x80, 0x7e, 0xc3, 0x28, 0x00, 0x18, 0x07,
-        0xec, 0x00, 0xc8, 0x00, 0x01, 0x04, 0x9e, 0x36, 0xcb, 0x60, 0x00, 0x00,
-    ]];
-    let chunks = if usac_first { [usac, aac] } else { [aac, usac] };
     table.stsc.entries.clear();
     table.stco.offsets.clear();
-    for (i, chunk) in chunks.into_iter().enumerate() {
+    for (i, &(asc, chunk)) in chunks.iter().enumerate() {
+        table.stsd.entries.push(SampleEntry::Mp4a {
+            audio: AudioSampleEntryHeader::new(2, 48_000),
+            esds: EsdsBox::from_aac_audio_specific_config(1, Bytes::copy_from_slice(asc), 128_000),
+            btrt: None,
+            chnl: None,
+        });
         let slot = NonZeroU32::new(i as u32 + 1).unwrap();
         table.stsc.entries.push(StscEntry {
             first_chunk: slot,

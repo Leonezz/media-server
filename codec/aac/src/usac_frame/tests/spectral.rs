@@ -513,6 +513,7 @@ fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
         assert!(
             matches!(frame.fd_priming(FrameContext::new(&input)),Err(SynthesisLimit::Unsupported {tool: actual, ..}) if actual == tool)
         );
+        assert!(!frame.has_fd_pre_roll(&input));
     }
 }
 
@@ -542,6 +543,8 @@ fn only_contributing_pre_roll_children_restrict_fd_synthesis() {
             0xc1, 0x20, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
         ],
     );
+    assert!(frame.has_fd_pre_roll(&config));
+    assert!(!first.has_fd_pre_roll(&config));
     assert_eq!(
         frame.fd_priming(cold).unwrap(),
         pre_roll(&frame).access_units

@@ -2,7 +2,7 @@
 //! path. Syntax inspection can use these without linking the filterbank.
 use super::{
     ChannelPrefix, CoreElement, CoreMode, Extension, FdChannel, FrameContext, FrameElement,
-    SecondChannel, UsacConfig, UsacFrame, extension::PreRoll,
+    FrameEnd, SecondChannel, UsacConfig, UsacFrame, extension::PreRoll,
 };
 use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, FrameLength};
 use thiserror::Error;
@@ -131,6 +131,21 @@ impl UsacFrame {
         }
         self.check_fd_tools()?;
         Ok(children)
+    }
+
+    /// A cold decoder can enter here with real overlap from a preceding
+    /// transform. Independence alone resets entropy, not the filterbank.
+    pub fn has_fd_pre_roll(&self, config: &UsacConfig) -> bool {
+        self.usac_independency_flag
+            && self.end == FrameEnd::Aligned
+            && self
+                .fd_priming(FrameContext::new(config))
+                .is_ok_and(|children| {
+                    children
+                        .first()
+                        .is_some_and(|first| first.usac_independency_flag)
+                        && children.iter().all(|child| child.end == FrameEnd::Aligned)
+                })
     }
 
     fn check_fd_tools(&self) -> Result<(), SynthesisLimit> {

@@ -8,9 +8,10 @@ use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind, codecs,
     ingest::IngestDraft,
 };
+use analyzer_core::{Key, model::PreviewLimit};
 use codec_aac::{
     mpeg4_configuration::usac_specific_config::UsacConfig,
-    usac_frame::{FrameContext, UsacFrame},
+    usac_frame::{FrameContext, SynthesisLimit, UsacFrame},
 };
 use codec_ac3::Eac3Config;
 use media_core::sample::{SamplePayload, SourceSpan};
@@ -44,12 +45,17 @@ impl FileAudio {
     }
 
     pub(super) fn preview_limit(&self) -> Option<crate::TrackCapabilityReason> {
-        match self {
-            Self::Usac(_) => Some(crate::TrackCapabilityReason::NoPreviewDecoder {
-                codec: self.codec(),
-            }),
-            _ => codecs::audio_context_limit(self.sample_rate()),
+        if let Self::Usac(config) = self
+            && let Err(limit) = config.check_fd_synthesis()
+        {
+            return Some(crate::TrackCapabilityReason::PreviewLimit(
+                PreviewLimit::new(
+                    Key::literal("unsupported_usac_configuration"),
+                    inventory::reason(&limit),
+                ),
+            ));
         }
+        codecs::audio_context_limit(self.sample_rate())
     }
 
     pub(super) fn codec(&self) -> CodecKind {
@@ -72,7 +78,10 @@ enum Packet {
         samples: u32,
         exceeded_limit: Option<u32>,
     },
-    Usac,
+    Usac {
+        primed: bool,
+    },
+    UnsupportedUsac(SynthesisLimit),
     UnsupportedAlac(AlacSampleError),
     UnconfirmedFlac,
 }
@@ -82,7 +91,10 @@ impl Packet {
         match self {
             Self::Eac3 { samples, .. } | Self::Alac { samples, .. } => Some(u64::from(*samples)),
             Self::Flac(frame) => Some(frame.count()),
-            Self::UnconfirmedFlac | Self::UnsupportedAlac(_) | Self::Usac => None,
+            Self::UnconfirmedFlac
+            | Self::UnsupportedAlac(_)
+            | Self::Usac { .. }
+            | Self::UnsupportedUsac(_) => None,
         }
     }
 
@@ -102,6 +114,10 @@ impl Packet {
                 format!(
                     "Track {track_id}, {blocks} blocks in an E-AC-3 sample, expected {GROUP_BLOCKS}"
                 ),
+            ),
+            Self::UnsupportedUsac(e) => emit(
+                "MP4_UNSUPPORTED_USAC_SAMPLE",
+                format!("Track {track_id}, byte {offset}. {}", inventory::reason(e)),
             ),
             Self::UnsupportedAlac(e) => emit(
                 "MP4_UNSUPPORTED_ALAC_SAMPLE",
@@ -171,6 +187,7 @@ impl Track {
         sample.source.generation = generation;
         self.presentation = None;
         self.flac.interrupt();
+        self.usac = None;
         let track = &mut draft.tracks[self.id.0 as usize];
         track.decoder_config = Some(raw.clone());
         track.sample_rate = Some(config.sample_rate());
@@ -197,6 +214,35 @@ impl Track {
             },
         );
         Ok(())
+    }
+
+    fn usac_packet(
+        &mut self,
+        raw: tokio_util::bytes::Bytes,
+        config: &UsacConfig,
+    ) -> Result<Packet, String> {
+        // A failed parse, unresolved window or unsupported transition cannot
+        // donate arithmetic state to the next indexed access unit.
+        let previous = self.usac.take();
+        let context = FrameContext::new(config);
+        let context = previous
+            .as_ref()
+            .map_or(context, |history| context.with_fd_history(history));
+        let frame =
+            UsacFrame::decode_with_exact(raw, context).map_err(|e| inventory::reason(&e))?;
+        match frame.fd_priming(context) {
+            Ok(_) => {}
+            Err(limit @ SynthesisLimit::Unsupported { .. }) => {
+                return Ok(Packet::UnsupportedUsac(limit));
+            }
+            // The description owns static restrictions. Keep the sample
+            // clock without emitting the same warning for every packet.
+            Err(_) => return Ok(Packet::Usac { primed: false }),
+        }
+        self.usac = frame.fd_history(config);
+        Ok(Packet::Usac {
+            primed: frame.has_fd_pre_roll(config),
+        })
     }
 
     pub(super) fn index_file_audio(
@@ -231,11 +277,7 @@ impl Track {
         self.bind_file_audio(draft, bytes, &mut record, location, &config)?;
         self.seen_audio = true;
         let checked = match &config {
-            FileAudio::Usac(c) => {
-                UsacFrame::decode_with_exact(sample.raw.clone(), FrameContext::new(c))
-                    .map(|_| Packet::Usac)
-                    .map_err(|e| inventory::reason(&e))
-            }
+            FileAudio::Usac(c) => self.usac_packet(sample.raw.clone(), c),
             FileAudio::Eac3(c) => crate::audio::eac3::packet(sample.raw.clone(), Some(c))
                 .map(|p| Packet::Eac3 {
                     samples: p.samples_per_channel(),
@@ -261,16 +303,18 @@ impl Track {
             },
         };
         record.audio_samples = match &checked {
-            // The frame reader validates syntax only. Embedded pre-roll AUs
-            // neither extend this sample nor advance its container clock.
-            Ok(Packet::Usac) => super::clip_samples(
+            // Embedded pre-roll neither extends the sample nor advances its clock.
+            // Bound to the actual PCM length when applying the presentation edit.
+            Ok(Packet::Usac { .. }) => super::clip_samples(
                 clock,
                 rate,
                 edit.map_or(0..u128::MAX, |e| e.audio_interval(rate)),
             )
             .map(Mp4AudioSamples::Indexed)
             .unwrap_or_default(),
-            Ok(Packet::UnsupportedAlac(_)) => Mp4AudioSamples::Unsupported,
+            Ok(Packet::UnsupportedAlac(_) | Packet::UnsupportedUsac(_)) => {
+                Mp4AudioSamples::Unsupported
+            }
             Ok(p) => match p.samples() {
                 Some(count) => {
                     let start = to_pcm(clock, rate, clock.dts.into());
@@ -301,21 +345,34 @@ impl Track {
             Ok(Packet::Flac(frame)) => {
                 draft.container_configs.mp4.flac_samples.insert(id, frame);
             }
+            Ok(Packet::Usac { primed: true }) => {
+                draft.container_configs.mp4.usac_pre_roll.insert(id);
+            }
+            Ok(Packet::UnsupportedUsac(error)) => {
+                self.restrict_sample(
+                    draft,
+                    Key::literal("unsupported_usac_sample"),
+                    inventory::reason(&error),
+                );
+            }
             Ok(Packet::UnsupportedAlac(error)) => {
-                if let Some(info) = &mut draft.tracks[self.id.0 as usize].container_info {
-                    info.capabilities.preview_compatible = false;
-                    info.capabilities.reason.get_or_insert_with(|| {
-                        crate::TrackCapabilityReason::PreviewLimit(
-                            analyzer_core::model::PreviewLimit::new(
-                                analyzer_core::Key::literal("unsupported_alac_sample"),
-                                inventory::reason(&error),
-                            ),
-                        )
-                    });
-                }
+                self.restrict_sample(
+                    draft,
+                    Key::literal("unsupported_alac_sample"),
+                    inventory::reason(&error),
+                );
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn restrict_sample(&self, draft: &mut IngestDraft, key: Key, detail: String) {
+        if let Some(info) = &mut draft.tracks[self.id.0 as usize].container_info {
+            info.capabilities.preview_compatible = false;
+            info.capabilities.reason.get_or_insert_with(|| {
+                crate::TrackCapabilityReason::PreviewLimit(PreviewLimit::new(key, detail))
+            });
+        }
     }
 }
