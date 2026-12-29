@@ -100,7 +100,7 @@ impl HevcTier {
     }
 }
 
-/// Validated non-named 5-bit ITU-T H.265 `general_profile_idc` (`0` or `12..=31`).
+/// Five-bit ITU-T H.265 `general_profile_idc` not assigned in V10 (`0` or `14..=31`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcOtherProfileIdc(u8);
 
@@ -118,32 +118,24 @@ impl From<HevcOtherProfileIdc> for u8 {
     }
 }
 
-/// Closed 5-bit ITU-T H.265 Annex A `general_profile_idc` (`0..=31`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+/// Five-bit ITU-T H.265 `general_profile_idc`. A code alone does not establish
+/// profile conformance, which may also depend on the layer and constraint flags.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HevcProfileIdc {
     #[default]
     Main,
-    #[inspect(label = "Main 10")]
     Main10,
-    #[inspect(label = "Main Still Picture")]
     MainStillPicture,
-    #[inspect(label = "Format Range Extensions")]
     FormatRangeExtensions,
-    #[inspect(label = "High Throughput")]
     HighThroughput,
-    #[inspect(label = "Multiview Main")]
     MultiviewMain,
-    #[inspect(label = "Scalable Main")]
     ScalableMain,
-    #[inspect(label = "3D Main")]
     Main3d,
-    #[inspect(label = "Screen Content Coding")]
     ScreenContentCoding,
-    #[inspect(label = "Scalable Format Range Extensions")]
     ScalableFormatRangeExtensions,
-    #[inspect(label = "High Throughput Screen Content Coding")]
     HighThroughputScreenContentCoding,
-    #[inspect(label = "Other")]
+    MultiviewExtended,
+    MultiviewExtended10,
     Other(HevcOtherProfileIdc),
 }
 
@@ -162,6 +154,8 @@ impl HevcProfileIdc {
             9 => Self::ScreenContentCoding,
             10 => Self::ScalableFormatRangeExtensions,
             11 => Self::HighThroughputScreenContentCoding,
+            12 => Self::MultiviewExtended,
+            13 => Self::MultiviewExtended10,
             other => Self::Other(HevcOtherProfileIdc(other)),
         }
     }
@@ -190,6 +184,8 @@ impl HevcProfileIdc {
             Self::ScreenContentCoding => 9,
             Self::ScalableFormatRangeExtensions => 10,
             Self::HighThroughputScreenContentCoding => 11,
+            Self::MultiviewExtended => 12,
+            Self::MultiviewExtended10 => 13,
             Self::Other(o) => o.0,
         }
     }
@@ -208,8 +204,16 @@ impl HevcProfileIdc {
             Self::ScreenContentCoding => "Screen Content Coding",
             Self::ScalableFormatRangeExtensions => "Scalable Format Range Extensions",
             Self::HighThroughputScreenContentCoding => "High Throughput Screen Content Coding",
+            Self::MultiviewExtended => "Multiview Extended",
+            Self::MultiviewExtended10 => "Multiview Extended 10",
             Self::Other(_) => "Other",
         }
+    }
+}
+
+impl InspectLabel for HevcProfileIdc {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        Some(Cow::Borrowed(self.name()))
     }
 }
 
@@ -872,6 +876,90 @@ mod tests {
         inspect_rbsp(HevcVps::F.vps_rbsp, bytes, |b| {
             HevcRbspProfileTierLevel::decode_rbsp(b, HevcSubLayerCountMinus1::try_new(4)?)
         })
+    }
+
+    #[test]
+    fn extended_multiview_codes_survive_ptl_and_codec_strings() {
+        use crate::hvcc::HevcDecoderConfigurationRecord;
+        use HevcProfileIdc::{MultiviewExtended, MultiviewExtended10};
+
+        for (idc, profile, name) in [
+            (12, MultiviewExtended, "Multiview Extended"),
+            (13, MultiviewExtended10, "Multiview Extended 10"),
+        ] {
+            let mut bytes = PTL.to_vec();
+            bytes[0] = idc;
+            bytes[14] = idc;
+            let mut reader = MsbBitReader::new(&bytes);
+            let ptl = HevcRbspProfileTierLevel::parse_rbsp(
+                &mut reader,
+                HevcSubLayerCountMinus1::try_new(4).unwrap(),
+            )
+            .unwrap();
+            let report = inspect(&bytes);
+            assert_eq!(report.parsed.unwrap(), ptl);
+            assert_eq!(reader.position_bits(), bytes.len() * 8);
+            assert_eq!(ptl.general.profile_name(), name);
+            assert_eq!(ptl.general.general_profile_idc, profile);
+            assert_eq!(profile.as_u8(), idc);
+            assert_eq!(
+                ptl.sub_layers()[0].profile.unwrap().sub_layer_profile_idc,
+                profile
+            );
+            for (path, byte) in [
+                ("general_profile_idc", 0),
+                ("sub_layer_ptl[0].sub_layer_profile_idc", 14),
+            ] {
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.value, wire_codec::SyntaxValue::UInt(idc.into()));
+                assert_eq!(node.meaning.as_deref(), Some(name));
+                assert_eq!(node.span.start, BitPos::new(byte, 3));
+                assert_eq!(node.span.effective_bits, 5);
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+            }
+            let mut writer = MsbBitWriter::new();
+            ptl.write_rbsp(&mut writer);
+            assert_eq!(writer.into_vec(), bytes);
+
+            let suffix = format!("{idc}.6.L120.B0");
+            let text = format!("hvc1.{suffix}");
+            let parsed = text.parse::<HevcProfileTierLevel>().unwrap();
+            assert_eq!(parsed.general_profile_idc, profile);
+            assert_eq!(parsed.to_string(), suffix);
+            assert_eq!(
+                HevcProfileTierLevel::inspect_text(&text).parsed.unwrap(),
+                parsed
+            );
+            let size = std::num::NonZeroU32::new(64).unwrap();
+            let sps = HevcSps::minimal_main(size, size, parsed);
+            let record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+                vec![],
+                vec![sps.to_nalu().encode_to_bytes().unwrap()],
+                vec![],
+                &sps,
+            )
+            .unwrap();
+            let hvcc = record.encode_to_bytes().unwrap();
+            assert_eq!(hvcc[1], idc);
+            assert_eq!(
+                HevcDecoderConfigurationRecord::inspect_bytes(hvcc)
+                    .parsed
+                    .unwrap(),
+                record
+            );
+        }
+        for idc in 0..=31 {
+            let id = HevcProfileIdc::try_from(idc).unwrap();
+            assert_eq!(id.as_u8(), idc);
+            assert_eq!(
+                matches!(id, HevcProfileIdc::Other(_)),
+                matches!(idc, 0 | 14..=31)
+            );
+        }
+        assert!(HevcProfileIdc::try_from(32).is_err());
     }
 
     #[test]
