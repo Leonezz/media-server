@@ -78,13 +78,13 @@ pub enum SbrChannels {
 #[wire_scope(sbr_header, doc = "An explicit replacement header.")]
 #[wire_transient(
     bs_coupling,
-    clause = "Table 49",
+    syntax = "Table 49",
     doc = "Use one grid for both SBR channels."
 )]
-#[wire_scope(patching, doc = "Patching choice for one channel or a coupled pair.")]
+#[wire_scope(patching, syntax = "Table 48", reference(spec = media_standards::ISO_23003_3_2020, clause = "Table 49", role = syntax), doc = "Patching choice for one channel or a coupled pair.")]
 #[wire_transient(
     sbr_patching_mode,
-    clause = "Table 48", reference(spec = media_standards::ISO_23003_3_2020, clause = "Table 49", role = syntax),
+    syntax = "Table 48", reference(spec = media_standards::ISO_23003_3_2020, clause = "Table 49", role = syntax),
     doc = "Select ordinary or harmonic patching."
 )]
 pub struct SbrPrefix {

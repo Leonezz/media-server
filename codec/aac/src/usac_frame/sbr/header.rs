@@ -65,7 +65,7 @@ impl SbrInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 46", semantics = "6.2.12.2")]
+#[wire(id = "usac_sbr_header", spec = media_standards::ISO_23003_3_2020, syntax = "Table 46", semantics = "6.2.12.2")]
 #[wire_transient(bs_header_extra_1, doc = "Frequency-scale and noise overrides follow.")]
 #[wire_transient(bs_header_extra_2, doc = "Limiter and smoothing overrides follow.")]
 pub struct SbrHeader {
