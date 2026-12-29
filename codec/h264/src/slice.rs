@@ -477,11 +477,11 @@ impl SliceHeader {
             requires_uniform_type: requires_uniform_slice_type,
         } = c.try_map_ue(f.slice_type, SliceTypeCode::try_from)?;
         let pic_parameter_set_id = ue(c, f.pic_parameter_set_id, 255)? as u8;
-        let (_, p) = sets
-            .and_then(|s| s.pictures.get(&pic_parameter_set_id))
-            .ok_or(H264CodecError::MissingPps {
+        let p = sets.and_then(|s| s.picture(pic_parameter_set_id)).ok_or(
+            H264CodecError::MissingPps {
                 id: pic_parameter_set_id,
-            })?;
+            },
+        )?;
         let (_, s) = sets
             .and_then(|sets| sets.sequences.get(&p.seq_parameter_set_id))
             .ok_or(H264CodecError::MissingSps {
@@ -578,8 +578,8 @@ impl SliceHeader {
             if (p.weighted_pred_flag && matches!(slice_type, P | SP))
                 || (p.weighted_bipred_idc == 1 && slice_type == B)
             {
-                let chroma = !separate_planes
-                    && s.get_chroma_format_idc() != Some(ChromaFormatIdc::Monochrome);
+                let chroma =
+                    !separate_planes && s.effective_chroma_format() != ChromaFormatIdc::Monochrome;
                 prediction_weights =
                     Some(c.scope(f.pred_weight_table, |c| Self::weights(c, lists, chroma))?);
             }

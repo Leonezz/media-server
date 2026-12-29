@@ -575,8 +575,7 @@ fn avc_deferred_pps_belongs_only_to_the_first_configuration_that_includes_it() {
     let units = first_picture(stream_type::AVC);
     let mut sps = Sps::try_from(&NalUnit::decode_exact(units[0].clone()).unwrap()).unwrap();
     let mut pps = codec_h264::pps::Pps::try_from((
-        sps.get_chroma_format_idc()
-            .unwrap_or(codec_h264::sps::chroma_format_idc::ChromaFormatIdc::Chroma420),
+        sps.effective_chroma_format(),
         &NalUnit::decode_exact(units[1].clone()).unwrap(),
     ))
     .unwrap();

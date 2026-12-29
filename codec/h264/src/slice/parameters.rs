@@ -27,7 +27,25 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct AvcParameterSets {
     pub(super) sequences: Arc<BTreeMap<u8, (Bytes, Arc<Sps>)>>,
-    pub(super) pictures: Arc<BTreeMap<u8, (Bytes, Arc<Pps>)>>,
+    pub(super) pictures: Arc<BTreeMap<u8, Arc<PictureDeclaration>>>,
+}
+
+/// A PPS belongs to its declaration, not to the lifetime of a particular SPS.
+/// Keep the chroma context used to parse its scaling lists. A real PPS repeat
+/// under another chroma format is a new parse, even for identical EBSP bytes.
+#[derive(Debug)]
+pub(super) struct PictureDeclaration {
+    body: Bytes,
+    parsed: Pps,
+    chroma: ChromaFormatIdc,
+}
+
+impl PictureDeclaration {
+    fn usable_with(&self, sps: &Sps) -> bool {
+        self.chroma == sps.effective_chroma_format()
+            && valid_pps(&self.parsed, sps)
+            && sps.allows_pps_tools(&self.parsed)
+    }
 }
 
 /// Read the SPS ID used to decode this PPS, excluding the NAL header.
@@ -112,15 +130,8 @@ fn parameter_reader(body: &[u8]) -> H264CodecResult<OwnedRbspBitReader<&[u8]>> {
 }
 
 impl Sps {
-    // H.264 §7.4.2.1.1. Keep absence observable on the SPS itself, but
-    // interpret an omitted chroma_format_idc as 1 everywhere a PPS uses it.
-    fn pps_chroma_format(&self) -> ChromaFormatIdc {
-        self.get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420)
-    }
-
     // Annex A.2 constrains activated parameter sets. Check only the tools
-    // signalled by this PPS when carrying it into another AVC profile.
+    // signalled by this PPS when selecting the current SPS/PPS pair.
     // This does not validate the sequence or activate a picture on receipt.
     fn allows_pps_tools(&self, p: &Pps) -> bool {
         const BASELINE: u8 = 66;
@@ -180,9 +191,9 @@ impl AvcParameterSets {
             bytes.extend_from_slice(&[0, 0, 0, 1, 0x67]);
             bytes.extend_from_slice(body);
         }
-        for (body, _) in self.pictures.values() {
+        for picture in self.usable_pictures() {
             bytes.extend_from_slice(&[0, 0, 0, 1, 0x68]);
-            bytes.extend_from_slice(body);
+            bytes.extend_from_slice(&picture.body);
         }
         bytes
     }
@@ -204,7 +215,7 @@ impl AvcParameterSets {
     }
 
     /// The ordinal counts the original SPS list followed by the PPS list.
-    /// Cascading invalidations share the ordinal of the replacing SPS.
+    /// Changes to dependent slots share the ordinal of the replacing SPS.
     pub fn update_from_avcc_with(
         &mut self,
         avcc: &AvcDecoderConfigurationRecord,
@@ -230,7 +241,12 @@ impl AvcParameterSets {
                 && valid_pps(p, s)
                 && let Some(body) = encoded(p)
             {
-                self.store_pps(p.pic_parameter_set_id, body, |body| (body, p.clone()))
+                self.store_pps(
+                    p.pic_parameter_set_id,
+                    s.effective_chroma_format(),
+                    body,
+                    |body| (body, p.clone()),
+                )
             } else {
                 ParameterEffect::Rejected {
                     kind: ParameterKind::Pps,
@@ -253,31 +269,19 @@ impl AvcParameterSets {
             if bytes.as_ref() == body {
                 return ParameterEffect::Unchanged(key);
             }
-            // §7.4.1.2.1: replacing an SPS is not a new PPS declaration.
-            // Keep the cached parse only for the same effective chroma, and
-            // recheck the map units and luma QP range against the new SPS.
-            let same_chroma = previous.pps_chroma_format() == sps.pps_chroma_format();
-            let profile_changed = previous.profile_idc != sps.profile_idc
-                || previous.constraint_set0_flag != sps.constraint_set0_flag
-                || previous.constraint_set1_flag != sps.constraint_set1_flag
-                || previous.constraint_set2_flag != sps.constraint_set2_flag;
-            let compatible = |p: &Pps| {
-                p.seq_parameter_set_id != id
-                    || (same_chroma
-                        && valid_pps(p, &sps)
-                        && (!profile_changed || sps.allows_pps_tools(p)))
-            };
-            if self.pictures.values().any(|(_, p)| !compatible(p)) {
-                Arc::make_mut(&mut self.pictures).retain(|&pps_id, (_, p)| {
-                    let keep = compatible(p);
-                    if !keep {
-                        emit(ParameterEffect::Invalidated(ParameterKey::new(
-                            ParameterKind::Pps,
-                            pps_id,
-                        )));
-                    }
-                    keep
-                });
+            // §7.4.1.2.1: replacing an SPS can change PPS usability but
+            // cannot replace its declaration. Derive both the notifications
+            // and the effective view from the same dependency check.
+            for (&pps_id, p) in self.pictures.iter() {
+                if p.parsed.seq_parameter_set_id != id {
+                    continue;
+                }
+                let pps = ParameterKey::new(ParameterKind::Pps, pps_id);
+                match (p.usable_with(previous), p.usable_with(&sps)) {
+                    (true, false) => emit(ParameterEffect::Suspended(pps)),
+                    (false, true) => emit(ParameterEffect::Resumed(pps)),
+                    _ => {}
+                }
             }
         }
         Arc::make_mut(&mut self.sequences)
@@ -290,6 +294,7 @@ impl AvcParameterSets {
     fn store_pps<B: AsRef<[u8]>>(
         &mut self,
         id: u8,
+        chroma: ChromaFormatIdc,
         body: B,
         stored: impl FnOnce(B) -> (Bytes, Pps),
     ) -> ParameterEffect {
@@ -297,13 +302,33 @@ impl AvcParameterSets {
         if self
             .pictures
             .get(&id)
-            .is_some_and(|(old, _)| old.as_ref() == body.as_ref())
+            .is_some_and(|old| old.chroma == chroma && old.body.as_ref() == body.as_ref())
         {
             return ParameterEffect::Unchanged(key);
         }
-        let (body, pps) = stored(body);
-        Arc::make_mut(&mut self.pictures).insert(id, (body, Arc::new(pps)));
+        let (body, parsed) = stored(body);
+        Arc::make_mut(&mut self.pictures).insert(
+            id,
+            Arc::new(PictureDeclaration {
+                body,
+                parsed,
+                chroma,
+            }),
+        );
         ParameterEffect::Installed(key)
+    }
+
+    fn usable(&self, picture: &PictureDeclaration) -> bool {
+        self.sequences
+            .get(&picture.parsed.seq_parameter_set_id)
+            .is_some_and(|(_, sps)| picture.usable_with(sps))
+    }
+
+    fn usable_pictures(&self) -> impl Iterator<Item = &PictureDeclaration> {
+        self.pictures
+            .values()
+            .map(Arc::as_ref)
+            .filter(|p| self.usable(p))
     }
 
     /// Inspect a PPS EBSP using the chroma format of its referenced SPS.
@@ -315,20 +340,20 @@ impl AvcParameterSets {
     /// EBSP payloads active at a particular slice. Reusing an ID later must
     /// not change the SPS or PPS used to decode this picture.
     pub fn decoder_ebsp(&self, pps_id: u8) -> Option<(&[u8], &[u8])> {
-        let (pps, picture) = self.pictures.get(&pps_id)?;
-        let (sps, _) = self.sequences.get(&picture.seq_parameter_set_id)?;
-        Some((sps, pps))
+        let picture = self.pictures.get(&pps_id)?;
+        let (body, sps) = self.sequences.get(&picture.parsed.seq_parameter_set_id)?;
+        picture.usable_with(sps).then_some((body, &picture.body))
     }
 
-    #[cfg(feature = "decode")]
     pub(crate) fn picture(&self, id: u8) -> Option<&Pps> {
-        self.pictures.get(&id).map(|(_, pps)| pps.as_ref())
+        let picture = self.pictures.get(&id)?;
+        self.usable(picture).then_some(&picture.parsed)
     }
 
     /// Look up the SPS referenced by a PPS EBSP, excluding its NAL header.
     pub(crate) fn pps_chroma(&self, body: &[u8]) -> Option<ChromaFormatIdc> {
         let (_, s) = self.sequences.get(&pps_sps_id(body).ok()?)?;
-        Some(s.pps_chroma_format())
+        Some(s.effective_chroma_format())
     }
 
     /// Observe one complete NAL including its one-byte header. No Annex B
@@ -351,7 +376,7 @@ impl AvcParameterSets {
         &self,
         base: Option<&AvcDecoderConfigurationRecord>,
     ) -> H264CodecResult<Option<AvcDecoderConfigurationRecord>> {
-        let mut pictures: Vec<_> = self.pictures.values().map(|(_, p)| p.as_ref()).collect();
+        let mut pictures: Vec<_> = self.usable_pictures().map(|p| &p.parsed).collect();
         let mut sequences: Vec<_> = self.sequences().collect();
         if let Some(base) = base {
             pictures.sort_by_key(|p| {
@@ -427,8 +452,8 @@ impl AvcParameterSets {
         self.try_observe_with(n, |_| {})
     }
 
-    /// Report the table's decisions, including invalidations caused by an
-    /// incompatible SPS. An error never transfers ownership of a slot.
+    /// Report the table's decisions, including PPS suspension and resumption.
+    /// An error never transfers ownership of a slot.
     pub fn try_observe_with(
         &mut self,
         n: &NalUnit,
@@ -471,13 +496,16 @@ impl AvcParameterSets {
             .sequences
             .get(&sps_id)
             .ok_or(H264CodecError::MissingSps { id: sps_id })?;
-        let p = Pps::decode_bits_with_cursor(sps.pps_chroma_format(), &mut c)?;
+        let chroma = sps.effective_chroma_format();
+        let p = Pps::decode_bits_with_cursor(chroma, &mut c)?;
         check_trailing_bits(&mut c)?;
         if !valid_pps(&p, sps) {
             return Err(H264CodecError::ParameterField { field: "pps" });
         }
-        Ok(self.store_pps(p.pic_parameter_set_id, &n.body, |body| {
-            (Bytes::copy_from_slice(body), p)
-        }))
+        Ok(
+            self.store_pps(p.pic_parameter_set_id, chroma, &n.body, |body| {
+                (Bytes::copy_from_slice(body), p)
+            }),
+        )
     }
 }
