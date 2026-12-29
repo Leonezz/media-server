@@ -38,8 +38,8 @@ pub use sbr::{
     SbrStartup,
 };
 pub use syntax::{
-    CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType, RawDataBlock,
-    RawInspector, spatial,
+    CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType,
+    MainPrediction, PredictorResetGroup, RawDataBlock, RawInspector, spatial,
 };
 
 /// Which extension state a cold parser could not recover from this block.
@@ -184,6 +184,24 @@ pub struct TnsFilter {
     pub coefficients: Vec<f32>,
 }
 
+impl TnsFilter {
+    // ISO/IEC 14496-3 §4.6.9.4. The largest supported order also
+    // bounds the LPC conversion and the synthesis delay line.
+    const MAIN_LONG_ORDER: usize = 20;
+    const OTHER_LONG_ORDER: usize = 12;
+    const SHORT_ORDER: usize = 7;
+
+    fn max_order(config: AacCoreConfig, short: bool) -> usize {
+        if short {
+            Self::SHORT_ORDER
+        } else if config.is_main() {
+            Self::MAIN_LONG_ORDER
+        } else {
+            Self::OTHER_LONG_ORDER
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct ChannelEvidence {
     /// Output index after rearranging elements into interleaved speaker order.
@@ -205,6 +223,8 @@ pub struct ChannelEvidence {
     /// Peer ICS actually read by a stereo transform for this output.
     stereo_peer: Option<Range<usize>>,
     pub max_sfb: u8,
+    /// AAC Main controls in this channel's own or shared ics_info().
+    pub prediction: Option<MainPrediction>,
     pub window_groups: Vec<u8>,
     pub tns_filters: Vec<TnsFilter>,
     pub pulses: u8,

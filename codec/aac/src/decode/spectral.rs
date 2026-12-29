@@ -277,7 +277,7 @@ fn stereo(left: &mut ChannelEvidence, right: &mut ChannelEvidence) {
 }
 
 fn tns(lines: &mut [f32], filter: &TnsFilter) {
-    let mut delay = [0f64; 12];
+    let mut delay = [0f64; TnsFilter::MAIN_LONG_ORDER];
     let coef = &filter.coefficients;
     if coef.is_empty() {
         return;

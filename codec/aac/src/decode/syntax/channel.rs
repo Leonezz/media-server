@@ -1,12 +1,15 @@
 //! ISO/IEC 14496-3 individual_channel_stream(), Tables 4.6 and 4.44–4.48.
 
+mod prediction;
 mod tools;
+
+pub use prediction::{MainPrediction, PredictorResetGroup};
 
 use std::ops::Range;
 
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
-use super::{AacCoreConfig, DecodeError, Element, Input};
+use super::{DecodeError, Element, Input, Kind};
 use crate::decode::{
     BandEvidence, ChannelEvidence, StereoBand, WindowSequence, WindowShape, bands::Bands, huffman,
 };
@@ -82,7 +85,12 @@ struct LowDelayWindow {
     predictor_data_present,
     constraint = "4.5.2",
     note = "Must be 0 for AAC-LC. AAC-LD long-term prediction is unsupported.",
-    doc = "1-bit flag indicating frequency-domain prediction data follows in non-LC profiles."
+    doc = "Presence of the long-window prediction controls for this profile."
+)]
+#[wire_scope(
+    predictor_data,
+    clause = "4.6.6",
+    doc = "AAC Main reset and prediction mask."
 )]
 #[wire_transient(
     ms_mask_present,
@@ -251,6 +259,7 @@ pub(super) struct WindowInfo {
     window_bits: Option<Range<usize>>,
     bands: Bands,
     max_sfb: usize,
+    prediction: Option<MainPrediction>,
     groups: Vec<u8>,
     ms_mode: MsMask,
     mask: Vec<bool>,
@@ -260,9 +269,10 @@ impl WindowInfo {
     fn read(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        config: AacCoreConfig,
+        kind: Kind,
     ) -> Result<Self, DecodeError> {
         use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
+        let config = input.config;
         let f = &Fields::F;
         b.scope(f.ics_info, |b| {
             let (sequence, shape, window_bits) = if config.low_delay() == Some(LowDelayProfile::Eld)
@@ -317,6 +327,7 @@ impl WindowInfo {
                 return Err(input.invalid(b, f.max_sfb, start, max_sfb));
             }
             let mut groups = vec![1];
+            let mut prediction = None;
             if short {
                 let mask = input.read(b, f.scale_factor_grouping, 7)?;
                 for shift in (0..7).rev() {
@@ -329,7 +340,12 @@ impl WindowInfo {
             } else if config.low_delay() != Some(LowDelayProfile::Eld)
                 && input.flag(b, f.predictor_data_present)?
             {
-                if config.low_delay() == Some(LowDelayProfile::Ld) {
+                // §4.5.2.1.3 prohibits prediction in an LFE, even in Main.
+                if config.is_main() && kind != Kind::LowFrequency {
+                    prediction = Some(b.scope(f.predictor_data, |b| {
+                        MainPrediction::read(b, input, usize::from(max_sfb))
+                    })?);
+                } else if config.low_delay() == Some(LowDelayProfile::Ld) {
                     return Err(b.field_error(
                         f.predictor_data_present,
                         DecodeError::Unsupported {
@@ -337,8 +353,9 @@ impl WindowInfo {
                             bit: input.pos - 1,
                         },
                     ));
+                } else {
+                    return Err(input.invalid(b, f.predictor_data_present, input.pos - 1, 1));
                 }
-                return Err(input.invalid(b, f.predictor_data_present, input.pos - 1, 1));
             }
             Ok(Self {
                 sequence,
@@ -346,6 +363,7 @@ impl WindowInfo {
                 window_bits,
                 bands,
                 max_sfb: usize::from(max_sfb),
+                prediction,
                 groups,
                 ms_mode: MsMask::None,
                 mask: Vec::new(),
@@ -356,9 +374,8 @@ impl WindowInfo {
     pub(super) fn read_shared(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        config: AacCoreConfig,
     ) -> Result<Self, DecodeError> {
-        let mut info = Self::read(b, input, config)?;
+        let mut info = Self::read(b, input, Kind::Pair)?;
         let f = &Fields::F;
         input.reserve(b, f.ms_mask_present, 2)?;
         info.ms_mode = b.try_map_bits(f.ms_mask_present, 2, |value| {
@@ -568,11 +585,11 @@ fn scalefactors(
 pub(super) fn decode(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
-    config: AacCoreConfig,
     element: &Element,
     channel: u8,
     right: bool,
 ) -> Result<ChannelEvidence, DecodeError> {
+    let config = input.config;
     let f = &Fields::F;
     let start = input.pos;
     let global_gain = input.read(b, f.global_gain, 8)?;
@@ -580,7 +597,7 @@ pub(super) fn decode(
     let info = if let Some(shared) = &element.shared {
         shared
     } else {
-        own = WindowInfo::read(b, input, config)?;
+        own = WindowInfo::read(b, input, element.kind)?;
         &own
     };
     let mut scales = b.scope(f.section_data, |b| {
@@ -636,6 +653,7 @@ pub(super) fn decode(
         window_bits: info.window_bits.clone(),
         stereo_peer: None,
         max_sfb: info.max_sfb as u8,
+        prediction: info.prediction.clone(),
         window_groups: info.groups.clone(),
         tns_filters,
         pulses: pulses.len() as u8,

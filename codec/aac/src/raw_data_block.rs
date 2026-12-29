@@ -35,6 +35,7 @@ pub struct AacCoreConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoreProfile {
+    Main,
     Lc {
         output_rate: Option<u32>,
         ps: Option<bool>,
@@ -93,12 +94,26 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
     type Error = AacCoreConfigError;
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
-        if asc.audio_object_type != AudioObjectType::AACLC {
-            let core = Self::ordered(low_delay::layout(asc)?)?;
-            if let Some(spatial) = core.spatial() {
-                spatial.check_render(core)?;
-            }
-            return Ok(core);
+        // A known grammar alone is insufficient for PCM synthesis.
+        if asc.audio_object_type == AudioObjectType::AACMain {
+            return Err(AacCoreConfigError::Profile);
+        }
+        let core = Self::grammar(asc)?;
+        if let Some(spatial) = core.spatial() {
+            spatial.check_render(core)?;
+        }
+        Ok(core)
+    }
+}
+
+impl AacCoreConfig {
+    /// Shared entry for the syntax reader and the synthesis capability check.
+    pub(crate) fn grammar(asc: &AudioSpecificConfig) -> Result<Self, AacCoreConfigError> {
+        if !matches!(
+            asc.audio_object_type,
+            AudioObjectType::AACMain | AudioObjectType::AACLC
+        ) {
+            return Self::ordered(low_delay::layout(asc)?);
         }
         let SpecificConfig::Ga(ga) = &asc.specific_config else {
             return Err(AacCoreConfigError::Profile);
@@ -108,15 +123,40 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
         }
         let sample_rate = Self::indexed_core_rate(asc)?;
         let layout = asc.channel_configuration;
+        let profile = if asc.audio_object_type == AudioObjectType::AACMain {
+            if asc.signals_outer_extension() || asc.ep_config.is_some() {
+                return Err(AacCoreConfigError::Profile);
+            }
+            CoreProfile::Main
+        } else {
+            Self::lc_profile(asc, sample_rate)?
+        };
         let routing = if layout == 0 {
             let pce = ga
                 .program_config_element
                 .as_ref()
                 .ok_or(AacCoreConfigError::Channels(0))?;
-            Routing::from_pce(pce, sample_rate)?
+            Routing::from_pce(pce, sample_rate, profile)?
         } else {
             Routing::indexed(layout)?
         };
+        let config = Self {
+            sample_rate,
+            layout,
+            routing,
+            samples_per_frame: ga.aac_core_samples() as usize,
+            profile,
+        };
+        if config.has_ps() && (!config.has_sbr() || !config.has_mono_core()) {
+            return Err(AacCoreConfigError::Profile);
+        }
+        Ok(config)
+    }
+
+    fn lc_profile(
+        asc: &AudioSpecificConfig,
+        sample_rate: u32,
+    ) -> Result<CoreProfile, AacCoreConfigError> {
         let ps = asc.signals_ps();
         let sbr = asc
             .sbr_frequency()
@@ -135,23 +175,15 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
         } else {
             None
         };
-        let config = Self {
-            sample_rate,
-            layout,
-            routing,
-            samples_per_frame: ga.aac_core_samples() as usize,
-            profile: CoreProfile::Lc { output_rate, ps },
-        };
-        if config.has_ps() && (!sbr || !config.has_mono_core()) {
-            return Err(AacCoreConfigError::Profile);
-        }
-        Ok(config)
+        Ok(CoreProfile::Lc { output_rate, ps })
     }
-}
 
-impl AacCoreConfig {
-    // Both LC and low-delay cores have a band table at every indexed
-    // rate. An explicit clock must match a table exactly.
+    #[cfg(feature = "decode")]
+    pub(crate) const fn is_main(self) -> bool {
+        matches!(self.profile, CoreProfile::Main)
+    }
+
+    // Every accepted clock must identify a band table exactly.
     fn indexed_core_rate(asc: &AudioSpecificConfig) -> Result<u32, AacCoreConfigError> {
         asc.sampling_frequency
             .as_indexed()
@@ -161,7 +193,7 @@ impl AacCoreConfig {
 
     /// Syntax inspection also accepts spatial layouts whose parameters
     /// are known but whose output cannot yet be synthesized.
-    pub(crate) fn ordered(framing: low_delay::Layout<'_>) -> Result<Self, AacCoreConfigError> {
+    fn ordered(framing: low_delay::Layout<'_>) -> Result<Self, AacCoreConfigError> {
         let asc = framing.asc;
         let layout = asc.channel_configuration;
         let sample_rate = Self::indexed_core_rate(asc)?;
@@ -203,7 +235,7 @@ impl AacCoreConfig {
         match self.profile {
             CoreProfile::Ld => Some(LowDelayProfile::Ld),
             CoreProfile::Eld { .. } => Some(LowDelayProfile::Eld),
-            CoreProfile::Lc { .. } => None,
+            CoreProfile::Main | CoreProfile::Lc { .. } => None,
         }
     }
 
@@ -270,7 +302,7 @@ impl AacCoreConfig {
         &self,
         pce: &crate::mpeg4_configuration::program_config_element::ProgramConfigElement,
     ) -> Result<(), AacCoreConfigError> {
-        let program = Routing::from_pce(pce, self.sample_rate)?;
+        let program = Routing::from_pce(pce, self.sample_rate, self.profile)?;
         if program.speakers() != self.speakers() || (self.layout == 0 && program != self.routing) {
             return Err(AacCoreConfigError::Channels(self.layout));
         }
