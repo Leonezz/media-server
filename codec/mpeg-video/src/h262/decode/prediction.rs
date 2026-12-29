@@ -1,17 +1,15 @@
 //! H.262 §§7.6.3.7–7.6.8. Interpolate once at half-sample precision
 //! before averaging the directions. A scratch macroblock also permits
 //! reads from the other field of the current frame without aliasing writes.
-use super::super::{
+use super::{
     motion::{Motion, Projection, Source},
     references::References,
 };
-use super::{Address, Grid, Image, Layout, MB, Scan};
+use crate::raster::{Address, Grid, Image, Layout, MB, Plane, Samples, Scan};
 use crate::{VideoError, VideoResult};
 
-type Samples = [[u8; MB]; MB];
-
 impl Image {
-    pub(in crate::h262::decode) fn predict(
+    pub(super) fn predict(
         &mut self,
         address: Address,
         refs: References<'_>,
@@ -22,21 +20,15 @@ impl Image {
             Motion::Single(first) => (first, None),
             Motion::Average(first, other) => (first, Some(other)),
         };
-        for component in 0..self.0.len() {
-            let l = self.0[component].layout;
+        for component in [Plane::Luma, Plane::Cb, Plane::Cr] {
+            let l = self.grid(component).layout;
             let mut pixels = [[0; MB]; MB];
-            let read = |source| Ok::<_, VideoError>(&refs.resolve(self, source)?.0[component]);
+            let read = |source| Ok::<_, VideoError>(refs.resolve(self, source)?.grid(component));
             project(&mut pixels, l, address, first, read, false)?;
             if let Some(other) = other {
                 project(&mut pixels, l, address, other, read, true)?;
             }
-            let x = address.column * l.mb_width;
-            for (i, row) in pixels[..l.mb_height].iter().enumerate() {
-                let (y, _) = address.scan.position(address.row * l.mb_height + i, 1);
-                let offset = y * l.stride + x;
-                self.0[component].data[offset..offset + l.mb_width]
-                    .copy_from_slice(&row[..l.mb_width]);
-            }
+            self.predict_plane(component, address, &pixels);
         }
         Ok(())
     }
@@ -158,7 +150,7 @@ impl<'a> Window<'a> {
         }
         let (row, step) = source.scan.position(y as usize, 1);
         Ok(Self {
-            data: &grid.data[row * l.stride + x as usize..],
+            data: &grid.samples()[row * l.stride + x as usize..],
             stride: step * l.stride,
             half_x,
             half_y,

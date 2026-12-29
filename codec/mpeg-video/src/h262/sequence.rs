@@ -7,7 +7,6 @@ use crate::{VideoResult, error::invalid, start::literal};
 use std::num::NonZeroU16;
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
-pub(super) const MB_SIDE: u16 = 16;
 const MATRIX_LEN: usize = 64;
 const INTRA_DC: u8 = 8;
 const SIZE_BITS: u32 = 12;
@@ -353,13 +352,7 @@ impl<'a> Sequence<'a> {
 
     /// §6.3.3 rounds an interlaced sequence to complete field pairs.
     pub(super) fn macroblock_dimensions(self) -> (u16, u16) {
-        let (width, height) = self.dimensions();
-        let rows = if self.extension.progressive_sequence {
-            height.div_ceil(MB_SIDE)
-        } else {
-            height.div_ceil(2 * MB_SIDE) * 2
-        };
-        (width.div_ceil(MB_SIDE), rows)
+        self.row_alignment().macroblocks(self.dimensions())
     }
 
     pub fn bit_rate(self) -> u64 {

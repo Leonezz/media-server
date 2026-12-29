@@ -13,6 +13,7 @@ use super::{
 use crate::{
     VideoError, VideoResult,
     error::{invalid, unsupported},
+    raster::RowAlignment,
     start,
 };
 use bytes::Buf;
@@ -24,7 +25,6 @@ use wire_codec::{
 pub use macroblock::{Dquant, Macroblock, MacroblockType};
 pub use packet::{HeaderExtension, PacketHeader, VideoPacket};
 
-const MACROBLOCK_SIDE: u16 = 16;
 const MAX_DIMENSION: u16 = (1 << DIMENSION_BITS) - 1;
 const SAMPLE_BITS: u8 = 8;
 
@@ -33,8 +33,7 @@ const SAMPLE_BITS: u8 = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Combined {
     layout: plane::Layout,
-    columns: u16,
-    rows: u16,
+    size: (u16, u16),
     resync: bool,
 }
 
@@ -77,22 +76,25 @@ impl TryFrom<&Layer> for Combined {
         }
         Ok(Self {
             layout,
-            columns: width.div_ceil(MACROBLOCK_SIDE),
-            rows: height.div_ceil(MACROBLOCK_SIDE),
+            size: (width, height),
             resync: !rect.resilience.resync_marker_disable,
         })
     }
 }
 impl Combined {
+    pub fn dimensions(self) -> (u16, u16) {
+        self.size
+    }
+
     pub fn columns(self) -> u16 {
-        self.columns
+        RowAlignment::Macroblock.macroblocks(self.size).0
     }
     pub fn rows(self) -> u16 {
-        self.rows
+        RowAlignment::Macroblock.macroblocks(self.size).1
     }
 
     fn count(self) -> u32 {
-        u32::from(self.columns) * u32::from(self.rows)
+        u32::from(self.columns()) * u32::from(self.rows())
     }
 }
 

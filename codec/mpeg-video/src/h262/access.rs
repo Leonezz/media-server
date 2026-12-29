@@ -3,11 +3,7 @@
 //! and committing a successfully reconstructed frame belong to the consumer.
 use std::{fmt, sync::Arc};
 
-use super::{
-    PictureCoding,
-    layout::{FrameLayout, Scan},
-    matrices::Downloads,
-};
+use super::{PictureCoding, matrices::Downloads};
 use crate::{
     VideoError, VideoResult,
     error::{invalid, unsupported},
@@ -17,6 +13,7 @@ use crate::{
         codes::{ChromaFormat, EscapeProfileLevel, PictureType, Profile},
         slice::NonScalable,
     },
+    raster::{FrameLayout, Scan},
 };
 
 #[derive(PartialEq, Eq)]
@@ -319,7 +316,7 @@ impl<'a> Input<'a> {
             Ok(())
         })?;
         let params = Arc::new(Parameters {
-            layout: FrameLayout::try_new(Sequence { header, extension })?,
+            layout: FrameLayout::try_from(Sequence { header, extension })?,
             header: header.clone(),
             extension: *extension,
             display,
@@ -352,7 +349,7 @@ impl<'a> Input<'a> {
         self.next += 1;
         let sequence = active.params.sequence();
         let context = NonScalable::try_new(sequence, header, coding)?;
-        let scan = Scan::new(coding.picture_structure)?;
+        let scan = Scan::try_from(coding.picture_structure)?;
         let field = matches!(scan, Scan::Field(_));
         if coding.top_field_first
             && (field || sequence.extension().progressive_sequence && !coding.repeat_first_field)

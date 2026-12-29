@@ -8,7 +8,6 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{
     Plane, Quantisers, ResidualSlice,
-    grid::{Address, Image},
     motion::Predictors,
     references::{History, References},
 };
@@ -19,6 +18,7 @@ use crate::{
         access::{AccessUnit, Configuration, Parameters, Picture},
         codes::PictureType,
     },
+    raster::{Address, Image},
 };
 
 /// One picture's coding flags and display-order reference. Low-delay
@@ -285,7 +285,14 @@ impl Picture<'_> {
                     .ctx(VideoError::Macroblock, |e| {
                         frame!("mpeg_video.prediction", row, column).with_reason(e.diagnostic())
                     })?;
-                image.write(address, mb.dct_type.unwrap_or(false), blocks);
+                for block in blocks {
+                    image.add_block(
+                        address,
+                        mb.dct_type.unwrap_or(false),
+                        block.index(),
+                        block.samples(),
+                    );
+                }
                 next = current + 1;
             }
         }

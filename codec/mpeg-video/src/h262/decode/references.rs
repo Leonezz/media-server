@@ -3,13 +3,11 @@
 //! frame is addressable by its complementary P field only.
 use std::sync::Arc;
 
-use super::{
-    grid::{Image, Parity, Scan},
-    motion::{Direction, Source},
-};
+use super::motion::{Direction, Source};
 use crate::{
     VideoError, VideoResult,
     h262::{access::Picture, codes::PictureType},
+    raster::{Image, Parity, Scan},
 };
 
 #[derive(Clone, Default)]

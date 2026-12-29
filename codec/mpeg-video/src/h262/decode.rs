@@ -2,8 +2,8 @@
 //! DC and scale state. ResidualSlice exposes signed blocks, while
 //! Decoder returns complete visible component planes.
 mod frame;
-mod grid;
 mod motion;
+mod prediction;
 mod quant;
 mod references;
 mod residual;
