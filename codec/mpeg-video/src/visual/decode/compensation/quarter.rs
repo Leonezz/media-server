@@ -14,6 +14,7 @@ fn line(
     read: impl Fn(usize) -> u8,
     mut write: impl FnMut(usize, u8),
 ) {
+    debug_assert!((BORDER..=MB).contains(&len));
     if phase == 0 {
         for i in 0..len {
             write(i, read(i));
@@ -93,6 +94,26 @@ mod tests {
             first: 0,
             step: 1,
         };
+        // Both ends reflect inside the local support even with valid
+        // neighbouring samples outside it. Half phase in both axes.
+        for (origin, size, sample, expected) in
+            [((4, 4), (8, 8), (0, 0), 121), ((0, 1), (16, 8), (0, 7), 78)]
+        {
+            let mut corner = None;
+            predict(
+                &source,
+                origin,
+                size,
+                Vector { x: 2, y: 2 },
+                Rounding::Up,
+                |x, y, value| {
+                    if (x, y) == sample {
+                        corner = Some(value);
+                    }
+                },
+            );
+            assert_eq!(corner, Some(expected));
+        }
         // Direct eight-coefficient sums, horizontal phase fastest.
         // Beyond sample 8 the support reflects even though the source
         // contains real pixels at those locations.
