@@ -3,6 +3,7 @@
 
 mod selections;
 
+pub use super::parameters::rtp::{RtpParameterRecord, RtpParameterSource, RtpRecordKind};
 pub use super::parameters::{ParameterActivation, ParameterDeclaration, ParameterKind};
 use super::parameters::{ParameterChange, ParameterSnapshot, ParameterTimeline, VideoParameters};
 use crate::index::{BuiltinSession, parameters::ParameterQuery};
@@ -551,6 +552,15 @@ pub trait DecoderParameters {
     fn parameter_coverage(&self) -> ParameterCoverage;
     /// Successfully installed parameter sets, in commit order within a record.
     fn parameter_declarations(&self, frame: FrameId) -> Option<&SnapshotVec<ParameterDeclaration>>;
+    /// Producer evidence in the order of the delivered decoder record or
+    /// picture, including unchanged entries that installed no declaration.
+    fn rtp_parameter_record(&self, frame: FrameId) -> Option<&RtpParameterRecord>;
+    /// Packet-level evidence for this exact installed version, if the reader
+    /// provides it. A generated decoder record owns no RTP byte ranges.
+    fn rtp_parameter_source(
+        &self,
+        declaration: ParameterDeclaration,
+    ) -> Option<&RtpParameterSource>;
     /// Successfully parsed slice headers, including those from incomplete pictures.
     /// Use `parameter_activation` to require a completed picture.
     fn parameter_selection(&self, unit: SubUnitId) -> Option<&ParameterActivation>;
@@ -632,6 +642,28 @@ impl DecoderParameters for AnalysisSession {
             .video(frame.codec.id()?)?
             .parameters(frame.track_id)?
             .declarations(id)
+    }
+
+    fn rtp_parameter_record(&self, id: FrameId) -> Option<&RtpParameterRecord> {
+        self.builtin()?.container_configs.rtp_parameters.record(id)
+    }
+
+    fn rtp_parameter_source(
+        &self,
+        declaration: ParameterDeclaration,
+    ) -> Option<&RtpParameterSource> {
+        let frame = self.frame(declaration.frame)?;
+        if !self
+            .parameter_declarations(frame.id)?
+            .iter()
+            .any(|d| *d == declaration)
+        {
+            return None;
+        }
+        self.builtin()?
+            .container_configs
+            .rtp_parameters
+            .source(frame, declaration)
     }
 
     fn parameter_selection(&self, unit: SubUnitId) -> Option<&ParameterActivation> {

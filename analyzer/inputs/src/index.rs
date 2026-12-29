@@ -62,6 +62,10 @@ impl SessionIndex {
             .parameters
             .committed
             .bind(&mut index.analyzers);
+        draft
+            .container_configs
+            .rtp_parameters
+            .bind(&mut index.analyzers);
         index.navigation = Navigation::link(
             has_packet_arrivals,
             draft,

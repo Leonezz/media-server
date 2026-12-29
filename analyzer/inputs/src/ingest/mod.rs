@@ -83,6 +83,7 @@ pub struct ContainerConfigs {
     pub(crate) matroska: matroska::Records,
     pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
     pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
+    pub(crate) rtp_parameters: crate::index::parameters::rtp::RtpRecords,
     pub(crate) deliveries: imbl::HashMap<crate::TransportId, crate::DeliveryEvidence>,
     pub(crate) delivery_events: imbl::HashMap<FrameId, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) ogg: ogg::Records,
