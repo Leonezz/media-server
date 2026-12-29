@@ -89,7 +89,7 @@ impl MpegTsTapDemuxEngine {
 
     pub fn reset_timeline(&mut self) {
         self.demux.reset_timeline();
-        self.pkt_units.clear();
+        self.pkt_units.discard_in_flight();
     }
 
     pub fn push_bytes<T: WireTap>(
@@ -146,6 +146,7 @@ impl MpegTsTapDemuxEngine {
     ) -> MpegTsClientResult<()> {
         self.raw_inband.clear();
         self.raw_after_discontinuity.clear();
+        self.demux.set_parameter_tracing(T::ENABLED);
         let record = |ev: DemuxTraceEvent<'_>| {
             record_trace_event(
                 ev,
@@ -168,7 +169,7 @@ impl MpegTsTapDemuxEngine {
             }
             DemuxInput::Discontinuity => {
                 self.demux.notify_discontinuity_traced(record)?;
-                self.pkt_units.clear();
+                self.pkt_units.discard_in_flight();
             }
             DemuxInput::SegmentEnd => self.demux.finish_segment_traced(record)?,
             DemuxInput::Eof => {
@@ -233,6 +234,11 @@ pub(crate) fn record_trace_event<T: WireTap>(
                         payload: dp.raw.clone(),
                     },
                 );
+            }
+        }
+        DemuxTraceEvent::VideoPes(pes) => {
+            if T::ENABLED {
+                pkt_units.video_pes(pes);
             }
         }
         DemuxTraceEvent::Psi(_) => {}

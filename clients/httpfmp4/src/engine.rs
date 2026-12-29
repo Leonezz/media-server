@@ -218,7 +218,7 @@ impl HttpFmp4DemuxEngine {
         } = &mut self.backend
         {
             demux.reset_transport();
-            pkt_units.clear();
+            pkt_units.discard_in_flight();
             *segment_stream_origin = demux.input_offset();
         }
     }
@@ -284,7 +284,7 @@ impl HttpFmp4DemuxEngine {
                 ..
             } => {
                 demux.reset_timeline();
-                pkt_units.clear();
+                pkt_units.discard_in_flight();
                 *segment_stream_origin = demux.input_offset();
             }
             DemuxBackend::AutoPending { pending, .. } => pending.clear(),
@@ -679,6 +679,7 @@ impl HttpFmp4DemuxEngine {
         let raw_in_mdat = &mut self.raw_in_mdat;
         let raw_after_discontinuity = &mut self.raw_after_discontinuity;
         let origin = *segment_stream_origin;
+        demux.set_parameter_tracing(T::ENABLED);
 
         let mut record = |ev: mpegts_adapter::DemuxTraceEvent<'_>| {
             record_mpegts_event(
@@ -865,6 +866,11 @@ fn record_mpegts_event<T: WireTap>(
                         payload: dp.raw.clone(),
                     },
                 );
+            }
+        }
+        mpegts_adapter::DemuxTraceEvent::VideoPes(pes) => {
+            if T::ENABLED {
+                pkt_units.video_pes(pes);
             }
         }
         mpegts_adapter::DemuxTraceEvent::Psi(_) => {}
@@ -1248,6 +1254,22 @@ mod tests {
                 })
                 .collect()
         };
+        let video_table = |events: &[TapEvent]| {
+            events
+                .iter()
+                .find_map(|event| match event {
+                    TapEvent::Qos(TapQosEvent::FrameLineage {
+                        source: Some(TapFrameSource::MpegTsVideo(video)),
+                        ..
+                    }) if video.sample.is_some() => Some((
+                        video.first_packet,
+                        video.table_unit,
+                        video.discontinuity_sequence,
+                    )),
+                    _ => None,
+                })
+                .expect("TS sample provenance")
+        };
 
         engine
             .push_bytes_with_sequencer(&seg0, now, &mut seq, None, &mut tap, &mut out)
@@ -1265,6 +1287,8 @@ mod tests {
         let off0 = ts_offsets(&tap.0);
         assert_eq!(off0.first(), Some(&0));
         assert_eq!(off0.len(), seg0.len() / TS_PACKET_LEN);
+        let initial = video_table(&tap.0);
+        assert!(initial.1.is_some());
 
         tap.0.clear();
         engine
@@ -1281,6 +1305,7 @@ mod tests {
             )
             .unwrap();
         let off1 = ts_offsets(&tap.0);
+        assert_eq!(video_table(&tap.0), initial);
         assert_eq!(
             off1.first(),
             Some(&13),
@@ -1311,6 +1336,33 @@ mod tests {
         let off2 = ts_offsets(&tap.0);
         assert_eq!(off2.first(), Some(&0));
         assert_eq!(off2.len(), seg2.len() / TS_PACKET_LEN);
+        assert_eq!(video_table(&tap.0), initial);
+
+        // An HLS candidate can reuse the same local packet numbers. Its table
+        // belongs to a different transport unit in the shared session.
+        engine.reset_timeline();
+        let mut candidate = HttpFmp4DemuxEngine::new_hls_auto(Default::default(), false);
+        for (demux, fresh) in [(&mut engine, false), (&mut candidate, true)] {
+            tap.0.clear();
+            demux
+                .push_bytes_with_sequencer(&seg0, now, &mut seq, Some(1), &mut tap, &mut out)
+                .unwrap();
+            demux
+                .finish_mpegts_with_sequencer(
+                    MpegTsBoundary::Segment,
+                    Some(1),
+                    now,
+                    &mut seq,
+                    &mut tap,
+                    &mut out,
+                )
+                .unwrap();
+            let (first, table, epoch) = video_table(&tap.0);
+            assert_eq!(first, initial.0);
+            assert_eq!(epoch, Some(1));
+            assert!(table.is_some());
+            assert_eq!(table != initial.1, fresh);
+        }
     }
 
     #[test]

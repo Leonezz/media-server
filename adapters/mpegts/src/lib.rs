@@ -8,8 +8,8 @@ pub mod mux;
 pub use clock::{PCR_TIMESCALE, TsClockUnwrapper, ns_to_pcr, ticks_to_ns_u64};
 pub use demux::{
     CcDiscontinuityPolicy, DemuxTraceEvent, DemuxedFrame, DemuxedTsPacket, MpegTsDemuxConfig,
-    MpegTsStreamDemuxEngine, MpegTsStreamInfo, PacketSliceRef, PsiEvent, StreamCodec,
-    VvcAccessUnitSource, VvcNalSource, VvcPesSource, sub_slices_in_payload,
+    MpegTsStreamDemuxEngine, MpegTsStreamInfo, PacketSliceRef, PsiEvent, StreamCodec, VideoPes,
+    VideoPesOutput, VvcAccessUnitSource, VvcNalSource, VvcPesSource, sub_slices_in_payload,
 };
 pub use errors::{MpegTsAdapterError, MpegTsAdapterResult};
 pub use mpeg2_formats::ns_to_ticks_mod33;
