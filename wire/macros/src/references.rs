@@ -415,7 +415,7 @@ impl Metadata {
     pub fn definition_problems(
         &self,
         doc: Option<&str>,
-        owner: Option<&Self>,
+        owner: Option<(&Self, ItemRole)>,
     ) -> impl Iterator<Item = &'static str> {
         // Keep the check narrow. Normative text may discuss receiver behaviour.
         fn implementation_detail(text: &str) -> bool {
@@ -435,8 +435,8 @@ impl Metadata {
         }
 
         let standard = !self.is_local();
-        let source = match owner {
-            Some(owner) => (
+        let (missing_source, source_message) = match owner {
+            Some((owner, _)) => (
                 self.field_source(owner).is_none(),
                 "requires a direct or inherited source, or an explicit local definition",
             ),
@@ -445,6 +445,10 @@ impl Metadata {
                 "requires a source or an explicit local definition",
             ),
         };
+        // Classify the field at the declaration that knows its role. Scopes
+        // group children and a local owner may still contain sourced fields.
+        let standard_value =
+            standard && !missing_source && owner.is_some_and(|(_, role)| role != ItemRole::Scope);
         [
             (
                 doc.map_or(owner.is_some(), |s| s.trim().is_empty()),
@@ -462,7 +466,15 @@ impl Metadata {
                 standard && self.note.as_deref().is_some_and(implementation_detail),
                 "describes implementation behavior in its note",
             ),
-            source,
+            (missing_source, source_message),
+            (
+                standard_value && self.domain.is_none(),
+                "requires a value domain: declare `domain = ...`, `values = T` or `quantity = Q`",
+            ),
+            (
+                standard_value && self.domain == Some(Domain::Code) && !self.has_table(),
+                "declares `domain = Code` without a value table: bind `values = T`, a table citation alone is insufficient",
+            ),
         ]
         .into_iter()
         .filter_map(|(invalid, message)| invalid.then_some(message))

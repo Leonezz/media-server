@@ -23,7 +23,7 @@
 //!     ($field:ident) => {
 //!         #[derive(wire_codec::WireSchema)]
 //!         #[wire(local, doc = "Grouped events.")]
-//!         #[wire_transient($field, doc = "Event index.")]
+//!         #[wire_transient($field, domain = Numeric, doc = "Event index.")]
 //!         struct Event;
 //!     };
 //! }
@@ -41,11 +41,44 @@
 //!     ($field:ident) => {
 //!         #[derive(wire_codec::WireSchema)]
 //!         #[wire(spec = EXAMPLE, syntax = "3", doc = "An event.")]
-//!         #[wire_transient($field)]
+//!         #[wire_transient($field, domain = Numeric)]
 //!         struct Event;
 //!     };
 //! }
 //! record!(index);
+//! ```
+//!
+//! A generated field needs a domain even when it cites a table.
+//!
+//! ```compile_fail
+//! # static EXAMPLE: wire_codec::Spec = wire_codec::Spec {
+//! #     publisher: wire_codec::Publisher::Other("Test"), id: "Codes", edition: "1",
+//! #     title: "Example codes", url: None, kind: wire_codec::DocumentKind::Specification,
+//! # };
+//! macro_rules! record {
+//!     ($field:ident) => {
+//!         #[derive(wire_codec::WireSchema)]
+//!         #[wire(spec = EXAMPLE)]
+//!         struct Record {
+//!             #[wire(table = "Table 4", doc = "Format code.")]
+//!             $field: u8,
+//!         }
+//!     };
+//! }
+//! record!(format);
+//! ```
+//!
+//! The same rule applies to conditional declarations. A Code requires a lookup.
+//!
+//! ```compile_fail
+//! # static EXAMPLE: wire_codec::Spec = wire_codec::Spec {
+//! #     publisher: wire_codec::Publisher::Other("Test"), id: "Codes", edition: "1",
+//! #     title: "Example codes", url: None, kind: wire_codec::DocumentKind::Specification,
+//! # };
+//! #[derive(wire_codec::WireSchema)]
+//! #[wire(spec = EXAMPLE)]
+//! #[cfg_attr(all(), wire_transient(mode, domain = Code, doc = "Mode code."))]
+//! struct Header;
 //! ```
 //!
 //! A field's value source must actually supply a table.
@@ -597,8 +630,8 @@ pub enum FieldQuantity {
 /// format and whether a table lookup succeeded for a particular input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueDomain {
-    /// A code space defined by a specification or registry. Its lookup
-    /// table can be absent or cover only part of the code space.
+    /// A code space defined by a specification or registry. A standard
+    /// field must bind a lookup table, which may cover only part of the space.
     Code,
     /// A session or profile binding can supply or override the meaning.
     /// A static table, if present, describes assignments before negotiation.
@@ -635,7 +668,7 @@ pub struct Semantics {
     pub note: Option<&'static str>,
     pub citation_policy: CitationPolicy,
     pub refs: &'static [SpecRef],
-    /// None for structural scopes and fields with no declared domain.
+    /// None for schema roots, scopes and unclassified local definitions.
     pub domain: Option<ValueDomain>,
     pub values: Option<&'static ValueTable>,
     /// Tables the syntax owner may select. Only `values` applies to a concrete node.
@@ -894,10 +927,12 @@ mod tests {
                 #[derive(WireSchema)]
                 #[wire(spec = FIRST)]
                 #[wire_transient(lookup, domain = $binding, values = Tag, doc = "Binding with defaults.")]
-                #[wire_transient(kind, domain = Code, doc = "Record type code.")]
+                #[wire_transient(kind, domain = Code, values = Tag, doc = "Record type code.")]
+                #[cfg_attr(all(), wire_transient(channel, domain = Negotiated, doc = "Session channel."))]
                 #[wire_transient(count, quantity = PayloadBytes, doc = "Payload byte count.")]
                 #[wire_opaque(bytes, doc = "Uninterpreted payload.")]
-                #[wire_computed(extra, doc = "Derived value.")]
+                #[wire_computed(extra, domain = Numeric, doc = "Derived length.")]
+                #[wire_computed(diagnostic, local, doc = "Diagnostic for this record.")]
                 struct Entry;
             }
         }
@@ -913,7 +948,13 @@ mod tests {
             Entry::F.kind.descriptor().semantics.domain,
             Some(ValueDomain::Code)
         );
-        assert!(Entry::F.kind.descriptor().semantics.values.is_none());
+        assert_eq!(
+            Entry::F.kind.descriptor().semantics.values,
+            Some(Tag::TABLE)
+        );
+        let channel = Entry::F.channel.descriptor().semantics;
+        assert_eq!(channel.domain, Some(ValueDomain::Negotiated));
+        assert!(channel.values.is_none());
         assert_eq!(
             Entry::F.count.descriptor().semantics.domain,
             Some(ValueDomain::Numeric)
@@ -922,7 +963,11 @@ mod tests {
             Entry::F.bytes.descriptor().semantics.domain,
             Some(ValueDomain::Opaque)
         );
-        assert_eq!(Entry::F.extra.descriptor().semantics.domain, None);
+        assert_eq!(
+            Entry::F.extra.descriptor().semantics.domain,
+            Some(ValueDomain::Numeric)
+        );
+        assert_eq!(Entry::F.diagnostic.descriptor().semantics.domain, None);
         assert_eq!(Entry::SCHEMA.root.descriptor().semantics.domain, None);
     }
 
@@ -1046,8 +1091,8 @@ mod tests {
         };
         #[derive(WireSchema)]
         #[wire(spec = FIRST, syntax = "3", semantics = "3")]
-        #[wire_transient(code, spec = NEXT, syntax = "3", doc = "Versioned code.")]
-        #[wire_transient(extension, direct_only, spec = NEXT, syntax = "4", doc = "Second-edition extension.")]
+        #[wire_transient(code, domain = Identifier, spec = NEXT, syntax = "3", doc = "Versioned identifier.")]
+        #[wire_transient(extension, domain = Bytes, direct_only, spec = NEXT, syntax = "4", doc = "Second-edition extension.")]
         #[wire_computed(missing, local, doc = "Reports an unavailable decoder input.")]
         struct Versioned;
         let facts = Versioned::F.code.descriptor().resolve(None);

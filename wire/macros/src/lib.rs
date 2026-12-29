@@ -57,6 +57,11 @@ impl SchemaItem {
         self.id.as_deref().unwrap_or(&self.wire_name)
     }
 
+    fn definition_problems(&self, owner: &Metadata) -> impl Iterator<Item = &'static str> {
+        self.metadata
+            .definition_problems(self.doc.as_deref(), Some((owner, self.role)))
+    }
+
     fn role_tokens(&self) -> TokenStream2 {
         match self.role {
             ItemRole::Stored => quote!(::wire_codec::FieldRole::Stored),
@@ -384,11 +389,12 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///     and fields sharing a display name in one definition with explicit `id` values.
 ///   - `#[wire(spec = path::SPEC, syntax = "5.1", semantics = "5.2")]`
 ///   - Fields and roots may declare `clause`, `constraint` or `note`.
-///     Roots and structural scopes have no value domain. Scalar fields may bind
-///     either a code table (`values = MyEnum`) or a measure (`quantity = PayloadBytes`).
+///     Roots and structural scopes have no value domain. Every other field with
+///     a standard source must declare a domain or a binding that supplies one.
 ///     `values = T`, `quantity = Q` and `wire_opaque` imply Code, Numeric and Opaque.
-///     Use `domain = Negotiated` for a session binding, even with a static table,
-///     or declare `domain = Code`, `Numeric` or `Opaque` without a redundant table.
+///     Code requires `values = T`. A citation such as `table = "Table 2"` does
+///     not supply a lookup. Use `domain = Negotiated` for a session binding,
+///     with or without a static table, or `domain = Numeric` for a scalar.
 ///     Use `reference(spec = path::OTHER, clause = "4", role = semantics)`
 ///     for another document. A bare spec cites the complete document.
 ///   - Every field requires a nonblank first doc line or `doc = "..."` and
@@ -440,10 +446,7 @@ impl ParsedSchema {
             ));
         }
         for item in &self.items {
-            for problem in item
-                .metadata
-                .definition_problems(item.doc.as_deref(), Some(&self.root_metadata))
-            {
+            for problem in item.definition_problems(&self.root_metadata) {
                 errors.push(Error::new_spanned(
                     &item.rust_ident,
                     format!("wire field {ident}.{} {problem}", item.key()),
@@ -817,7 +820,7 @@ mod tests {
         let summary = forwarded(quote!(#doc));
         let input = parse_quote! {
             #[wire(spec = #spec, version = #version)]
-            #[wire_transient(code, semantics = #clause, doc = #summary)]
+            #[wire_transient(code, domain = Identifier, semantics = #clause, doc = #summary)]
             struct Record;
         };
         let schema = parse_schema(&input).unwrap();
@@ -838,7 +841,7 @@ mod tests {
         ] {
             let input = parse_quote! {
                 #[wire(spec = #spec)]
-                #[wire_transient(code, doc = #bad)]
+                #[wire_transient(code, domain = Identifier, doc = #bad)]
                 struct Record;
             };
             let error = expand_wire_schema(&input).unwrap_err();
@@ -969,7 +972,7 @@ mod tests {
         }
         let valid = parse_quote! {
             #[wire(spec = A, semantics = "3")]
-            #[wire_transient(flag, doc = "Presence of a length prefix.")]
+            #[wire_transient(flag, domain = Flag, doc = "Presence of a length prefix.")]
             #[wire_computed(size, local, doc = "Measured record length.")]
             struct Packet { #[wire(skip)] cache: usize }
         };
@@ -1117,16 +1120,17 @@ mod tests {
             ),
             parse_quote!(
                 #[wire(spec = A)]
-                #[wire_computed(derived, id = "raw", doc = "Normalized value.")]
+                #[wire_computed(derived, id = "raw", domain = Numeric, doc = "Normalized value.")]
                 struct S {
                     /// Encoded value.
+                    #[wire(domain = Numeric)]
                     raw: u8,
                 }
             ),
             parse_quote!(
                 #[wire(spec = A)]
                 #[wire_scope(group, doc = "Record group.")]
-                #[wire_transient(flag, rename = "group", doc = "Presence of a group.")]
+                #[wire_transient(flag, rename = "group", domain = Flag, doc = "Presence of a group.")]
                 struct S;
             ),
         ] {
@@ -1134,8 +1138,8 @@ mod tests {
         }
         let alias = parse_quote! {
             #[wire(name = "a/b", id = "header", spec = A)]
-            #[wire_computed(derived, rename = "raw", id = "normalized", doc = "Normalized value.")]
-            struct S { #[wire(doc = "Encoded value.")] raw: u8 }
+            #[wire_computed(derived, rename = "raw", id = "normalized", domain = Numeric, doc = "Normalized value.")]
+            struct S { #[wire(domain = Numeric, doc = "Encoded value.")] raw: u8 }
         };
         expand_wire_schema(&alias).unwrap();
     }
