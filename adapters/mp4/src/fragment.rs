@@ -2,6 +2,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
     num::NonZeroU32,
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -15,7 +16,9 @@ use wire_codec::WireDecode;
 
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    inventory::{SampleSapGroups, VisualGroupDefaults, unsupported_essential_group},
+    inventory::{
+        SampleSapGroups, SampleVisualGroups, VisualGroupDefaults, unsupported_essential_group,
+    },
     timeline::{IndexedSample, ticks_to_ns, u_ticks_to_ns},
 };
 
@@ -261,8 +264,8 @@ pub struct TrackSample {
     pub flags_explicit: bool,
     /// First readable sample after a lost row or an overlapping decode interval.
     pub after_gap: bool,
-    /// First unsupported visual mapping in an inventory with group bindings.
-    pub visual_group: Option<FourCC>,
+    /// Visual properties bound to the original row before filtering or sorting.
+    pub visual_group: Option<Arc<SampleVisualGroups>>,
     /// 'sap ' mappings in the sample's original traf order. Neither group
     /// membership nor SAP type overrides sample flags or codec evidence.
     pub sap: Option<SampleSapGroups>,

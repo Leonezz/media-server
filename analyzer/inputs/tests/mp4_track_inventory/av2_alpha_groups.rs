@@ -43,7 +43,7 @@ fn check(s: &AnalysisSession, grouped: TrackId, expected: &[Option<FourCC>]) {
         let mask = link.auxiliary_sample(frame.id).unwrap();
         let id = if grouped == alpha { mask } else { frame.id };
         assert_eq!(
-            s.mp4_unsupported_visual_group(grouped, id, id),
+            s.mp4_required_visual_group(grouped, id, id),
             kind.map(|k| (id, k))
         );
         assert_eq!(

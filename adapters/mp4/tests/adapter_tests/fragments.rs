@@ -765,9 +765,24 @@ fn fragment_group_bindings_precede_row_filtering_and_dts_order() {
         index
             .samples
             .iter()
-            .map(|row| (row.sample.file_offset, row.visual_group))
+            .map(|row| (
+                row.sample.file_offset,
+                row.visual_group.as_ref().map(|g| g.first_kind())
+            ))
             .collect::<Vec<_>>(),
         [(99, None), (64, None), (67, Some(FourCC::PASR))]
+    );
+    let group = index.samples[2].visual_group.as_ref().unwrap();
+    assert_eq!((group.unsupported, group.clean_aperture), (None, None));
+    let ratio = group.pixel_aspect_ratio.unwrap();
+    assert_eq!(
+        (
+            ratio.fragment_local,
+            ratio.index,
+            ratio.entry.h_spacing,
+            ratio.entry.v_spacing
+        ),
+        (true, 1, 4, 3)
     );
     assert!(index.samples[2].after_gap);
 }

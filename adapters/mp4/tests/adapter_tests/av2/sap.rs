@@ -10,12 +10,12 @@ use mp4_formats::boxes::{
     SampleToGroupEntry, SapGroupParameter, SapType,
 };
 
-fn table(kind: Av2SampleEntryKind) -> SampleTableBox {
+pub(super) fn table(kind: Av2SampleEntryKind) -> SampleTableBox {
     let wire = encoded(kind, false, &av2_frames());
     init(&wire).1.tracks.remove(0).mdia.minf.stbl
 }
 
-fn fragment() -> TrackFragmentBox {
+pub(super) fn fragment() -> TrackFragmentBox {
     let wire = encoded(Au02, true, &av2_frames());
     let mut fragments = extract_top_level_boxes(&wire)
         .into_iter()
@@ -34,7 +34,7 @@ fn fragment() -> TrackFragmentBox {
     traf
 }
 
-fn descriptions(default: u32) -> SampleGroupDescriptionBox {
+pub(super) fn descriptions(default: u32) -> SampleGroupDescriptionBox {
     let mut table = SampleGroupDescriptionBox::decode_exact(
         &b"\x02\0\0\0sap \0\0\0\x01\0\0\0\0\0\0\0\x02\x01\x84"[..],
     )
@@ -43,7 +43,7 @@ fn descriptions(default: u32) -> SampleGroupDescriptionBox {
     table
 }
 
-fn runs(parameter: Option<u32>, runs: &[(u32, u32)]) -> SampleGroupMapping {
+pub(super) fn runs(parameter: Option<u32>, runs: &[(u32, u32)]) -> SampleGroupMapping {
     SampleGroupMapping::Runs(SampleToGroupBox {
         full_header: FullBoxHeader::new(u8::from(parameter.is_some()), 0),
         grouping_type: FourCC::SAP,
@@ -60,7 +60,7 @@ fn runs(parameter: Option<u32>, runs: &[(u32, u32)]) -> SampleGroupMapping {
     })
 }
 
-fn compact(raw: &[u8]) -> SampleGroupMapping {
+pub(super) fn compact(raw: &[u8]) -> SampleGroupMapping {
     SampleGroupMapping::Compact(CompactSampleToGroupBox::decode_exact(raw).unwrap())
 }
 
@@ -131,7 +131,10 @@ fn flat_mappings_keep_zero_targets_and_reorder_without_the_source_tables() {
             assert_eq!(groups.sap_error(), None);
             assert!(groups.sample_sap().is_none());
             let first = row(&mut groups);
-            assert_eq!(groups.next_sample(), Some(FourCC::ILCE));
+            assert_eq!(
+                groups.next_sample().unwrap().unsupported,
+                Some(FourCC::ILCE)
+            );
             let second = groups.sample_sap().unwrap();
             let third = row(&mut groups);
             groups.next_sample();
@@ -396,7 +399,10 @@ fn sap_visits_share_the_visual_limit_without_allocating_for_repetitions() {
     stbl.sbgp = vec![runs(Some(1), &[(count, 2)])];
     let mut groups = defaults.samples(&stbl);
     assert_eq!(groups.sap_error(), None);
-    assert_eq!(groups.next_sample(), Some(FourCC::ILCE));
+    assert_eq!(
+        groups.next_sample().unwrap().unsupported,
+        Some(FourCC::ILCE)
+    );
     assert_eq!(
         key(groups.sample_sap().unwrap().iter().next().unwrap().unwrap()),
         Some((false, 2))
@@ -417,7 +423,10 @@ fn sap_visits_share_the_visual_limit_without_allocating_for_repetitions() {
     }];
     let mut groups = VisualGroupDefaults::new(&stbl).samples(&stbl);
     assert_eq!(groups.sap_error(), None);
-    assert_eq!(groups.next_sample(), Some(FourCC::ILCE));
+    assert_eq!(
+        groups.next_sample().unwrap().unsupported,
+        Some(FourCC::ILCE)
+    );
     assert!(groups.sample_sap().is_none());
 }
 

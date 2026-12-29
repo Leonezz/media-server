@@ -1,10 +1,12 @@
 //! ISO/IEC 14496-12 §§8.9 and 10.6. Bind declarations in sample order.
 //! The consumer interprets the parameter using the active sample entry.
 
-use super::{Descriptions, FRAGMENT_BASE, FourCC, Group, MAX_VISUAL_GROUP_VISITS, Members};
+use super::{
+    Descriptions, FRAGMENT_BASE, FourCC, Group, Location, MAX_TABLE_BYTES, MAX_VISUAL_GROUP_VISITS,
+    Members, invalid_selector,
+};
 use mp4_formats::boxes::{
     SampleGroupDescriptionBox, SampleGroupMapping, SapEntry, SapGroupParameter,
-    sample_group::CompactGroupIndex,
 };
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
@@ -109,10 +111,6 @@ struct DescriptionsTable {
     entries: Arc<[SapEntry]>,
 }
 
-// Account for compressed indices as well as the mapping headers. A table
-// with many zero-length runs must not bypass the per-sample visit limit.
-const MAX_TABLE_BYTES: usize = 64 * 1024 * 1024;
-
 impl DescriptionsTable {
     fn load(
         boxes: &[SampleGroupDescriptionBox],
@@ -184,23 +182,12 @@ impl Tables<'_> {
         let Some(table) = self.local.or(self.track) else {
             return Ok(None);
         };
-        let index = table.info.default;
-        if matches!(index, 0 | FRAGMENT_BASE) {
+        let Some(slot) = Location::fallback(table.info.default, self.local.is_some()) else {
             return Ok(None);
-        }
-        self.run(index)
+        };
+        self.lookup(slot.local, slot.index)
             .map(Some)
             .ok_or_else(|| error(table.origin, "invalid SAP default index"))
-    }
-
-    // §8.9.4 applies the numerical offset only to sbgp and the fragment
-    // default. A csgp has its own selector, independent of the index width.
-    fn run(&self, index: u32) -> Option<SampleSapDescription> {
-        if self.local.is_some() && index >= FRAGMENT_BASE {
-            self.lookup(true, index - FRAGMENT_BASE)
-        } else {
-            self.lookup(false, index)
-        }
     }
 }
 
@@ -212,17 +199,11 @@ enum Assignment {
 }
 
 impl Assignment {
-    fn resolve(index: CompactGroupIndex, compact: bool, tables: &Tables<'_>) -> Self {
-        let raw = index.sample_group_description_index;
-        if raw == 0 {
-            return Self::None;
-        }
-        let entry = if compact {
-            tables.lookup(index.fragment_local, raw)
-        } else {
-            tables.run(raw)
-        };
-        entry.map_or(Self::Invalid, Self::Entry)
+    fn resolve(slot: Option<Location>, tables: &Tables<'_>) -> Self {
+        let Some(slot) = slot else { return Self::None };
+        tables
+            .lookup(slot.local, slot.index)
+            .map_or(Self::Invalid, Self::Entry)
     }
 }
 
@@ -257,7 +238,7 @@ impl Mapping {
             };
             for i in 0..n {
                 let value =
-                    Assignment::resolve(members.at(i as u32), origin.0 == FourCC::CSGP, tables);
+                    Assignment::resolve(members.at(i as u32, tables.local.is_some()), tables);
                 // No sample can carry a diagnostic for a zero-count sbgp run.
                 // Its index must still be in the range defined by §8.9.2.3.
                 if length == 0 && value == Assignment::Invalid {
@@ -435,11 +416,7 @@ impl Defaults {
                 continue;
             }
             if let SampleGroupMapping::Compact(table) = mapping
-                && (if table.index_msb_indicates_fragment_local_description {
-                    fragment.is_none()
-                } else {
-                    table.indices.iter().any(|v| v.fragment_local)
-                })
+                && invalid_selector(table, fragment.is_some())
             {
                 maps.push(Err(error(origin, "invalid fragment-local SAP selector")));
                 continue;

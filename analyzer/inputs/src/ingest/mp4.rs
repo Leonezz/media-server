@@ -33,7 +33,7 @@ use media_core::{
     MediaFrame as Encoded,
     sample::{SampleClock, SamplePayload, SampleSource, SourceSpan},
 };
-use mp4_adapter::fragment::TrackSample;
+use mp4_adapter::{fragment::TrackSample, inventory::SampleVisualGroups};
 use mp4_formats::fourcc::FourCC;
 use tokio_util::bytes::Bytes;
 
@@ -172,7 +172,7 @@ pub(crate) struct Mp4Records {
     av2_declarations: imbl::HashMap<FrameId, FrameId>,
     // Only the original sample records have a group assignment. Keep
     // selection independent of sample-description and decoder changes.
-    visual_groups: imbl::OrdMap<(TrackId, FrameId), FourCC>,
+    visual_groups: imbl::OrdMap<(TrackId, FrameId), Arc<SampleVisualGroups>>,
     // ISO/IEC 14496-12 §§10.9.1, 10.10.1 apply to the complete track.
     visual_group_conflicts: imbl::HashMap<TrackId, FourCC>,
     // Track IDs are local to an initialization segment. Edits remain in
@@ -337,8 +337,12 @@ pub trait Movie {
     fn mp4_audio_start(&self, id: FrameId) -> Option<(FrameId, u64)>;
     /// The stored av2C/au2C record for this sample's active generation.
     fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId>;
-    /// First unsupported visual sample grouping in the inclusive record range.
-    fn mp4_unsupported_visual_group(
+    /// Resolved group properties in this sample, including the source table and slot.
+    fn mp4_visual_groups(&self, id: FrameId) -> Option<&Arc<SampleVisualGroups>>;
+    /// A static sample entry conflicts with a group anywhere on this track.
+    fn mp4_visual_group_conflict(&self, track: TrackId) -> Option<FourCC>;
+    /// First property that cannot be represented by a sample entry alone.
+    fn mp4_required_visual_group(
         &self,
         track: TrackId,
         first: FrameId,
@@ -441,7 +445,25 @@ impl Movie for AnalysisSession {
         })
     }
 
-    fn mp4_unsupported_visual_group(
+    fn mp4_visual_groups(&self, id: FrameId) -> Option<&Arc<SampleVisualGroups>> {
+        let track = self.frame(id)?.track_id;
+        self.builtin()?
+            .container_configs
+            .mp4
+            .visual_groups
+            .get(&(track, id))
+    }
+
+    fn mp4_visual_group_conflict(&self, track: TrackId) -> Option<FourCC> {
+        self.builtin()?
+            .container_configs
+            .mp4
+            .visual_group_conflicts
+            .get(&track)
+            .copied()
+    }
+
+    fn mp4_required_visual_group(
         &self,
         track: TrackId,
         first: FrameId,
@@ -464,7 +486,7 @@ impl Movie for AnalysisSession {
         mp4.visual_groups
             .range((track, first)..=(track, last))
             .next()
-            .map(|(&(_, id), &kind)| (id, kind))
+            .map(|(&(_, id), groups)| (id, groups.first_kind()))
     }
 
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {

@@ -18,6 +18,8 @@ mod parameters;
 mod remux;
 #[path = "av2/sap.rs"]
 mod sap;
+#[path = "av2/visual.rs"]
+mod visual;
 
 use super::*;
 use codec_av2::{

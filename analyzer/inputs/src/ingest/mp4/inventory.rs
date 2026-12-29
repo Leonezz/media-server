@@ -153,7 +153,7 @@ impl MovieInventory for AnalysisSession {
             || binding.colour.len() != 1
             || self.mp4_av2_alpha(action.track).is_some()
             || self
-                .mp4_unsupported_visual_group(action.track, action.record, action.record)
+                .mp4_required_visual_group(action.track, action.record, action.record)
                 .is_some()
             || self
                 .mp4_video_projection(action.record)
@@ -187,7 +187,7 @@ impl MovieInventory for AnalysisSession {
         let supported = |track, id| {
             self.mp4_video_projection(id)
                 .is_none_or(super::Mp4VideoProjection::has_visible_interval)
-                && self.mp4_unsupported_visual_group(track, id, id).is_none()
+                && self.mp4_required_visual_group(track, id, id).is_none()
         };
         (supported(track, colour) && supported(auxiliary, mask)).then_some(mask)
     }
@@ -1616,12 +1616,12 @@ fn check_sample(
     let track_id = item.track_id;
     let file_offset = item.sample.file_offset;
     let frame = &draft.frames[frame_id.0 as usize];
-    if let Some(kind) = item.visual_group {
+    if let Some(groups) = item.visual_group {
         draft
             .container_configs
             .mp4
             .visual_groups
-            .insert((frame.track_id, frame_id), kind);
+            .insert((frame.track_id, frame_id), groups);
     }
     if frame.is_corrupted {
         reader.invalidate();

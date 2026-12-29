@@ -87,10 +87,7 @@ fn check_selection(
     group: Option<(FrameId, FourCC)>,
 ) {
     let track = session.frame(first).unwrap().track_id;
-    assert_eq!(
-        session.mp4_unsupported_visual_group(track, first, last),
-        group
-    );
+    assert_eq!(session.mp4_required_visual_group(track, first, last), group);
     let range = ExportRange {
         start_frame: first.0 as usize,
         end_frame: last.0 as usize,
@@ -148,11 +145,11 @@ fn only_referenced_entries_block_both_exports_in_the_selected_range() {
         check_selection(&session, ids[2], ids[2], None);
         check_selection(&session, ids[2], ids[3], Some((ids[3], kind)));
         assert_eq!(
-            session.mp4_unsupported_visual_group(TrackId(1), ids[0], ids[3]),
+            session.mp4_required_visual_group(TrackId(1), ids[0], ids[3]),
             None
         );
         assert_eq!(
-            session.mp4_unsupported_visual_group(TrackId(0), ids[3], ids[1]),
+            session.mp4_required_visual_group(TrackId(0), ids[3], ids[1]),
             None
         );
     }

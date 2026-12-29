@@ -53,7 +53,7 @@ fn check_av2_range(
             track.0
         )));
     }
-    if let Some((id, group)) = session.mp4_unsupported_visual_group(track, first, last) {
+    if let Some((id, group)) = session.mp4_required_visual_group(track, first, last) {
         return Err(AnalyzerError::InvalidRange(format!(
             "AV2 sample #{} requires visual sample group {group}",
             id.0

@@ -2,8 +2,8 @@
 
 mod visual;
 pub use visual::{
-    SampleSapDescription, SampleSapGroup, SampleSapGroups, SapGroupError, VisualGroupDefaults,
-    VisualSampleGroups,
+    SampleSapDescription, SampleSapGroup, SampleSapGroups, SampleVisualGroups, SapGroupError,
+    VisualDescription, VisualGroupDefaults, VisualSampleGroups,
 };
 
 use std::ops::Range;
