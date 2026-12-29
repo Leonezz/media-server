@@ -110,5 +110,8 @@ mod tests {
         assert_eq!(parsed.filter_name, long_name);
         assert_eq!(parsed.length, 16);
         assert!(report.tree.find_by_path("amf_filter_name").is_some());
+        let name = report.tree.find_by_path("filter_name").unwrap();
+        assert_eq!(name.value, SyntaxValue::Text(long_name.into()));
+        assert!(name.value_info().is_none());
     }
 }

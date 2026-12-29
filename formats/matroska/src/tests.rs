@@ -61,6 +61,28 @@ fn header_keeps_id_marker_size_sentinel_and_prefix_boundary() {
     assert_eq!(&left[..], &[0x42]);
     assert!(ElementHeader::decode_exact(raw.clone()).is_err());
     coverage(&r.tree, 12);
+    // Element IDs include their marker. Reusing the shared VINT suffix as a
+    // code would give the same element assignment to unrelated data sizes.
+    let ids = ElementHeader::F.id.descriptor().semantics.values.unwrap();
+    assert_eq!(ids.lookup(u64::from(expected.id)).unwrap().label, "Segment");
+    assert_eq!(ids.lookup(0x80).unwrap().label, "ChapterDisplay");
+    assert_eq!(ids.lookup(0x4282).unwrap().label, "DocType");
+    assert_eq!(
+        ids.lookup(0xff).unwrap().status,
+        wire_codec::ValueStatus::Reserved
+    );
+    assert_eq!(
+        ids.lookup(0x8e).unwrap().status,
+        wire_codec::ValueStatus::Deprecated
+    );
+    assert!(ids.lookup(0x4142).is_none());
+    assert!(
+        r.tree
+            .find_by_path("element_id.data")
+            .unwrap()
+            .value_info()
+            .is_none()
+    );
     let marker = r.tree.find_by_path("element_id.marker").unwrap();
     assert_eq!(marker.span.start, BitPos::new(0, 3));
     assert_eq!(marker.span.end, BitPos::new(0, 4));
@@ -149,6 +171,15 @@ fn block_flags_and_signed_time_keep_physical_positions() {
     );
     assert_eq!(block.frames.as_slice(), std::slice::from_ref(&(5..7)));
     assert_eq!(block.lacing, Lacing::None);
+    assert_eq!(
+        r.tree
+            .find_by_path("flags.lacing")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "None"
+    );
     for (path, bit) in [
         ("keyframe", 0),
         ("reserved", 1),
@@ -197,6 +228,15 @@ fn all_laces_expose_each_frame_instead_of_one_opaque_block() {
         let r = Block::inspect_bytes_with(raw.clone(), BlockKind::Grouped);
         let b = r.parsed.unwrap();
         assert_eq!(b.lacing, lacing);
+        let node = r.tree.find_by_path("flags.lacing").unwrap();
+        assert_eq!(
+            node.value_info(),
+            wire_codec::InspectLabel::value_info(&lacing)
+        );
+        assert_eq!(
+            node.value_info().unwrap().key,
+            wire_codec::ValueKey::Exact(u64::from(flags >> 1))
+        );
         assert_eq!(b.track_number, 127);
         assert_eq!(b.keyframe, None);
         assert_eq!(b.frames.len(), 3);

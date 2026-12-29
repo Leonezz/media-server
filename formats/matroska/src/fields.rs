@@ -18,19 +18,22 @@ use crate::{ElementHeader, MatroskaError as Error, Result};
 )]
 #[wire_transient(
     void,
+    domain = Reserved,
     semantics = "11.3.2",
     doc = "Padding bytes occupying space that readers can ignore."
 )]
 pub struct ExtraElement {
     #[wire(
+        domain = Structure,
         syntax = "5",
         syntax = "6",
         doc = "Element ID and encoded byte length of the child."
     )]
     pub header: ElementHeader,
-    #[wire(doc = "Child element data bounded by its declared size.")]
+    #[wire(domain = Structure, doc = "Child content selected by its element ID and bounded by the declared size.")]
     pub value: Range<usize>,
     #[wire(
+        domain = Bytes,
         semantics = "11.3.1",
         doc = "CRC-32 of parent data excluding the checksum element."
     )]

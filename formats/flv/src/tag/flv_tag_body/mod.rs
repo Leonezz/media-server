@@ -22,10 +22,10 @@ pub mod writer;
 )]
 pub struct Filter {
     /// Filter count, filter name, and byte length of the following filter parameters.
-    #[wire(syntax = "Annex F.3.1")]
+    #[wire(domain = Structure, syntax = "Annex F.3.1")]
     encryption_header: EncryptionTagHeader,
     /// Cipher-specific parameters such as AES-CBC initialization vectors.
-    #[wire(syntax = "Annex F.3.2")]
+    #[wire(domain = Structure, syntax = "Annex F.3.2")]
     filter_params: FilterParams,
 }
 
@@ -72,6 +72,7 @@ impl fmt::Debug for FLVTagBody {
 )]
 #[wire_transient(
     payload,
+    domain = Opaque,
     doc = "Coded audio or video payload bytes following the media tag header."
 )]
 #[wire_scope(
@@ -94,8 +95,9 @@ impl fmt::Debug for FLVTagBody {
 )]
 pub struct FLVTagBodyWithFilter {
     /// Optional encryption header and filter parameters present when the tag Filter bit is set.
-    #[wire(syntax = "Annex E.4.1", semantics = "Annex F.3")]
+    #[wire(domain = Structure, syntax = "Annex E.4.1", semantics = "Annex F.3")]
     pub filter: Option<Filter>,
     /// Tag data bounded by the 24-bit DataSize field in the FLV tag header.
+    #[wire(domain = Structure)]
     pub body: FLVTagBody,
 }

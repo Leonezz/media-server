@@ -8,6 +8,21 @@ use wire_codec::{
 
 use errors::{AmfError, AmfResult};
 
+// Keep the byte constants used by both codecs and the inspection table on
+// one list. A marker need not correspond one-to-one to a decoded Value.
+macro_rules! amf_markers {
+    ($name:literal, $spec:path, $clause:literal, [
+        $(($constant:ident = $byte:literal, $status:ident, $label:literal, $summary:literal)),+ $(,)?
+    ]) => {
+        $(pub(super) const $constant: u8 = $byte;)+
+
+        wire_codec::value_table! {
+            pub(super) Marker, $name, $spec, $clause,
+            [ $((Exact($constant as u64), $status, $label, $summary)),+ ]
+        }
+    };
+}
+
 pub mod amf0;
 pub mod amf3;
 pub mod errors;
@@ -505,9 +520,101 @@ impl AmfComplexObject for HashMap<String, Value> {
 
 #[cfg(test)]
 mod tests {
-    use wire_codec::{BitHit, BitPos, CitationPolicy, RefRole, SyntaxValue};
+    use wire_codec::{
+        BitHit, BitPos, CitationPolicy, NodeStatus, RefRole, SyntaxValue, ValueDomain, ValueStatus,
+        WireDecode,
+    };
 
     use super::*;
+
+    #[test]
+    fn avmplus_switches_marker_tables_at_the_nested_value() {
+        // The very same byte selects AVM+ in AMF 0 and Dictionary in AMF 3.
+        let raw = b"\x11\x11\x01\x00";
+        let report = amf0::Value::inspect_slice(raw);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, amf0::Value::decode_exact(raw.as_slice()).unwrap());
+        assert_eq!(parsed.encode_to_vec().unwrap(), raw);
+        for (path, offset, label, spec, clause) in [
+            ("marker", 0, "AVM+ object", &media_standards::AMF0, "2.1"),
+            (
+                "avmplus.marker",
+                1,
+                "Dictionary",
+                &media_standards::AMF3,
+                "3.1",
+            ),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(0x11));
+            assert_eq!(node.span.byte_range(), offset..offset + 1);
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::from_byte(offset)),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(node.value_info().unwrap().label, label);
+            let table = node.desc.semantics.values.unwrap();
+            assert_eq!(
+                table.refs,
+                &[spec.reference(RefRole::ValueTable, Some(clause))]
+            );
+            assert_eq!(table.entries().len(), 18);
+            assert!(table.lookup(0x12).is_none());
+        }
+        for (path, domain) in [
+            ("avmplus.u29", ValueDomain::Contextual),
+            ("avmplus.is_weak", ValueDomain::Flag),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.desc.semantics.domain, Some(domain));
+        }
+        let short = amf0::Value::inspect_slice(&raw[..1]);
+        assert!(short.parsed.is_err());
+        let missing = short.tree.find_by_path("avmplus.marker").unwrap();
+        assert_eq!(missing.status, NodeStatus::Truncated);
+        assert!(missing.value_info().is_none());
+    }
+
+    #[test]
+    fn amf3_inline_byte_array_is_a_value_even_when_it_contains_marker_bytes() {
+        let raw = b"\x0c\x05\x11\xff";
+        let report = amf3::Value::inspect_slice(raw);
+        let value = report.parsed.unwrap();
+        assert_eq!(value, amf3::Value::ByteArray(vec![0x11, 0xff]));
+        assert_eq!(value.encode_to_vec().unwrap(), raw);
+        let bytes = report.tree.find_by_path("byte_array").unwrap();
+        assert_eq!(bytes.span.byte_range(), 2..4);
+        assert_eq!(bytes.desc.semantics.domain, Some(ValueDomain::Bytes));
+        assert_eq!(report.tree.coverage().opaque_ranges, 0);
+        let unknown = amf3::Value::inspect_slice(&raw[3..]);
+        assert!(matches!(
+            unknown.parsed,
+            Err(AmfError::Unknown { marker: 0xff })
+        ));
+        let marker = unknown.tree.find_by_path("marker").unwrap();
+        assert_eq!(marker.value, SyntaxValue::UInt(0xff));
+        assert!(marker.value_info().is_none());
+    }
+
+    #[test]
+    fn amf0_rejection_does_not_decide_marker_assignment() {
+        for (byte, label, expected) in [
+            (0x04, "Movie clip", Some(ValueStatus::Reserved)),
+            (0x0d, "Unsupported", Some(ValueStatus::Assigned)),
+            (0x0e, "Record set", Some(ValueStatus::Reserved)),
+            (0xff, "Unknown", None),
+        ] {
+            let report = amf0::Value::inspect_slice(&[byte]);
+            match (expected, report.parsed.unwrap_err()) {
+                (Some(_), AmfError::Unsupported { marker })
+                | (None, AmfError::Unknown { marker }) => assert_eq!(marker, byte),
+                (_, error) => panic!("unexpected marker error: {error:?}"),
+            }
+            let node = report.tree.find_by_path("marker").unwrap();
+            assert_eq!(node.value_info().map(|entry| entry.status), expected);
+            assert_eq!(node.meaning.as_deref(), Some(label));
+        }
+    }
 
     #[test]
     fn union_value_preserves_branch_citations_without_cross_inheritance() {

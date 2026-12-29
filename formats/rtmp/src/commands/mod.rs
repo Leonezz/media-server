@@ -397,12 +397,16 @@ impl From<ConnectCommandRequestObject> for HashMap<String, amf_formats::Value> {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.1")]
 pub struct ConnectCommandRequest {
     /// AMF string command name identifying a NetConnection connect request ("connect").
+    #[wire(domain = Fixed)]
     pub command_name: String, // "connect"
-    /// AMF numeric transaction ID correlating the connect request (1 per RTMP convention, decoded as u8).
+    /// AMF numeric transaction ID for the connect request, fixed at 1.
+    #[wire(domain = Fixed)]
     pub transaction_id: u8, // always 1
     /// AMF object carrying client connection properties such as app, tcUrl, flashVer, codec masks, objectEncoding, and E-RTMP capabilities.
+    #[wire(domain = Structure)]
     pub command_object: ConnectCommandRequestObject,
     /// Optional trailing AMF object containing application-specific user arguments for connect.
+    #[wire(domain = Structure)]
     pub optional_user_arguments: Option<HashMap<String, amf_formats::Value>>,
 }
 
@@ -422,12 +426,16 @@ impl ConnectCommandRequest {
 pub struct ConnectCommandResponse {
     // command_name: String, // "_result" or "_error"
     /// Outcome derived from the AMF response command name ("_result" for true, "_error" for false).
+    #[wire(domain = Flag)]
     pub success: bool,
-    /// AMF numeric transaction ID echoing the client's connect request (typically 1, decoded as u8).
+    /// Transaction ID of the client's connect request, specified as 1 by RTMP.
+    #[wire(domain = Fixed)]
     pub transaction_id: u8, // always 1
     /// Optional AMF object conveying server properties such as fmsVer and capabilities.
+    #[wire(domain = Structure)]
     pub properties: Option<HashMap<String, amf_formats::Value>>,
     /// Optional AMF object or value conveying connection status details such as level, code, and description.
+    #[wire(domain = Structure)]
     pub information: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
 }
 
@@ -455,25 +463,42 @@ impl ConnectCommandResponse {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.2")]
 pub struct CallCommandRequest {
     /// AMF string name of the remote procedure invoked on the peer (e.g., releaseStream, FCPublish, or custom RPC).
+    #[wire(domain = Text)]
     pub procedure_name: String,
     /// AMF numeric transaction identifier correlating an RPC request with its response, or 0 when no reply is expected.
+    #[wire(domain = Identifier)]
     pub transaction_id: f64,
     /// Optional AMF object carrying command-level metadata for the remote call, or null if omitted.
+    #[wire(domain = Structure)]
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
     /// Optional trailing AMF value or object supplying procedure-specific call arguments.
+    #[wire(domain = Structure)]
     pub optional_arguments: Option<Either<amf_formats::Value, HashMap<String, amf_formats::Value>>>,
+}
+
+// Other response strings name application methods and remain open-ended.
+wire_codec::value_table! {
+    CallResponseName, "rtmp.call_response_name", media_standards::ADOBE_RTMP, "7.2",
+    [
+        (Text(consts::s2c_command_names::ERROR), Assigned, "Error", "The call failed."),
+        (Text(consts::s2c_command_names::RESULT), Assigned, "Result", "The call succeeded."),
+    ]
 }
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.2")]
 pub struct CallCommandResponse {
     /// AMF string response command name (typically "_result", "_error", or a server-invoked callback name).
+    #[wire(values = CallResponseName)]
     pub command_name: String,
     /// AMF numeric transaction identifier echoing the corresponding call request.
+    #[wire(domain = Identifier)]
     pub transaction_id: f64,
     /// Optional AMF object carrying command-level response properties, or null if omitted.
+    #[wire(domain = Structure)]
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
     /// Optional AMF object carrying the return payload or error details of the remote procedure call.
+    #[wire(domain = Structure)]
     pub response: Option<HashMap<String, amf_formats::Value>>,
 }
 
@@ -481,10 +506,13 @@ pub struct CallCommandResponse {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.1.3")]
 pub struct CreateStreamCommandRequest {
     /// AMF string command name requesting allocation of a logical message stream ("createStream").
+    #[wire(domain = Fixed)]
     pub command_name: String, // "createStream"
     /// AMF numeric transaction identifier used to match the server's createStream response.
+    #[wire(domain = Identifier)]
     pub transaction_id: f64,
     /// Optional AMF object with command properties, or null when unused.
+    #[wire(domain = Structure)]
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
 }
 
@@ -503,12 +531,16 @@ impl CreateStreamCommandRequest {
 pub struct CreateStreamCommandResponse {
     // command_name: String, // "_result" or "_error"
     /// Outcome derived from the AMF response command name ("_result" for true, "_error" for false).
+    #[wire(domain = Flag)]
     pub success: bool,
     /// AMF numeric transaction identifier echoing the client's createStream request.
+    #[wire(domain = Identifier)]
     pub transaction_id: f64,
     /// Optional AMF object carrying command response metadata, or null if omitted.
+    #[wire(domain = Structure)]
     pub command_object: Option<HashMap<String, amf_formats::Value>>,
     /// AMF numeric message stream ID allocated by the server on _result, or 0 when omitted on _error.
+    #[wire(domain = Identifier)]
     pub stream_id: f64,
 }
 
@@ -516,11 +548,14 @@ pub struct CreateStreamCommandResponse {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2")]
 pub struct OnStatusCommand {
     /// AMF string command name for asynchronous server status notifications ("onStatus").
+    #[wire(domain = Fixed)]
     pub command_name: String, // "onStatus"
     /// AMF numeric transaction identifier for onStatus notifications (always 0).
+    #[wire(domain = Fixed)]
     pub transaction_id: u8, // 0
     // command_object is null
     /// AMF object describing the status event, required to contain at least level ("warning", "status", or "error") and code.
+    #[wire(domain = Structure)]
     pub info_object: HashMap<String, amf_formats::Value>, // at least: level, code, description
 }
 
@@ -528,17 +563,23 @@ pub struct OnStatusCommand {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.1")]
 pub struct PlayCommand {
     /// AMF string command name initiating stream playback ("play").
+    #[wire(domain = Fixed)]
     _command_name: String, // "play"
     /// AMF numeric transaction identifier for play commands (0, as no RPC response is sent).
+    #[wire(domain = Fixed)]
     _transaction_id: u8, // 0
     // command_object is null
     /// AMF string identifying the live or recorded stream to play.
+    #[wire(domain = Text)]
     pub stream_name: String,
     /// AMF numeric playback start position in seconds (-2 tries live then recorded, -1 live only, >= 0 recorded offset).
+    #[wire(domain = Numeric, unit = "s")]
     pub start: i64, // default to -2
-    /// Requested playback duration in seconds. An omitted duration defaults to -1 for playback through the end of the stream.
+    /// Duration in seconds. Negative values (default -1) play to the end. Zero requests one recorded frame at a nonnegative start.
+    #[wire(domain = Numeric, unit = "s")]
     pub duration: i64, // default to -1
-    /// Optional Boolean or numeric flag. A true value clears the previous playlist before playback.
+    /// True clears the playlist before playback. False appends the stream to the playlist.
+    #[wire(domain = Flag)]
     pub reset: Option<bool>,
 }
 
@@ -559,11 +600,14 @@ impl PlayCommand {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.2")]
 pub struct Play2Command {
     /// AMF string command name requesting adaptive bitrate stream switching ("play2").
+    #[wire(domain = Fixed)]
     _command_name: String, // "play2"
     /// AMF numeric transaction identifier for play2 commands (0).
+    #[wire(domain = Fixed)]
     _transaction_id: u8, // 0
     // command_object is null
     /// AMF object containing NetStreamPlayOptions parameters such as streamName, oldStreamName, start, len, and transition.
+    #[wire(domain = Structure)]
     pub parameters: HashMap<String, amf_formats::Value>,
 }
 
@@ -581,11 +625,14 @@ impl Play2Command {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.3")]
 pub struct DeleteStreamCommand {
     /// AMF string command name requesting destruction of a logical NetStream ("deleteStream").
+    #[wire(domain = Fixed)]
     _command_name: String, // "deleteStream"
     /// AMF numeric transaction identifier for deleteStream commands (0).
+    #[wire(domain = Fixed)]
     _transaction_id: u8, // 0
     // command_object is null
     /// AMF numeric message stream ID of the NetStream to delete.
+    #[wire(domain = Identifier)]
     pub stream_id: f64,
 }
 
@@ -603,11 +650,14 @@ impl DeleteStreamCommand {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.4")]
 pub struct ReceiveAudioCommand {
     /// AMF string command name toggling audio delivery on a NetStream ("receiveAudio").
+    #[wire(domain = Fixed)]
     _command_name: String, // "receiveAudio"
     /// AMF numeric transaction identifier for receiveAudio commands (0).
+    #[wire(domain = Fixed)]
     _transaction_id: u8, // 0
     // command_object is null
     /// AMF boolean requesting the server to send audio packets (true) or suppress them (false).
+    #[wire(domain = Flag)]
     pub bool_flag: bool,
 }
 
@@ -625,11 +675,14 @@ impl ReceiveAudioCommand {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.5")]
 pub struct ReceiveVideoCommand {
     /// AMF string command name toggling video delivery on a NetStream ("receiveVideo").
+    #[wire(domain = Fixed)]
     _command_name: String, // "receiveVideo"
     /// AMF numeric transaction identifier for receiveVideo commands (0).
+    #[wire(domain = Fixed)]
     _transaction_id: u8, // 0
     // command_object is null
     /// AMF boolean requesting the server to send video packets (true) or suppress them (false).
+    #[wire(domain = Flag)]
     pub bool_flag: bool,
 }
 
@@ -643,21 +696,38 @@ impl ReceiveVideoCommand {
     }
 }
 
+wire_codec::value_table! {
+    PublishingType, "rtmp.publishing_type", media_standards::ADOBE_RTMP, "7.2.2.6",
+    [
+        (Text(PublishCommand::APPEND), Assigned, "Append", "Append to the recording, creating it if absent."),
+        (Text(PublishCommand::LIVE), Assigned, "Live", "Publish without recording the stream."),
+        (Text(PublishCommand::RECORD), Assigned, "Record", "Record the stream, replacing an existing recording."),
+    ]
+}
+
 #[derive(Debug, WireSchema)]
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.6")]
 pub struct PublishCommand {
     /// AMF string command name registering a client-to-server media stream ("publish").
+    #[wire(domain = Fixed)]
     _command_name: String, // "publish"
     /// AMF numeric transaction identifier for publish commands (0).
+    #[wire(domain = Fixed)]
     _transaction_id: u8, // 0
     // command_object is null
     /// AMF string stream key under which the client publishes media.
+    #[wire(domain = Text)]
     pub publishing_name: String, // stream name
     /// AMF string publish mode specifying how the server handles the stream ("live", "record", or "append").
+    #[wire(values = PublishingType)]
     pub publishing_type: String, // "live", "record", "append"
 }
 
 impl PublishCommand {
+    const APPEND: &'static str = "append";
+    const LIVE: &'static str = "live";
+    const RECORD: &'static str = "record";
+
     pub fn new(publishing_name: impl Into<String>, publishing_type: impl Into<String>) -> Self {
         Self {
             _command_name: consts::c2s_command_names::PUBLISH.to_owned(),
@@ -672,11 +742,14 @@ impl PublishCommand {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.7")]
 pub struct SeekCommand {
     /// AMF string command name repositioning playback within a stream ("seek").
+    #[wire(domain = Fixed)]
     _command_name: String, // "seek"
     /// AMF numeric transaction identifier for seek commands (0).
+    #[wire(domain = Fixed)]
     _transaction_id: u8, // 0
     // command_object is null
     /// AMF numeric target playback offset from the start of the stream in milliseconds.
+    #[wire(domain = Numeric, unit = "ms")]
     pub milliseconds: u64,
 }
 
@@ -694,13 +767,17 @@ impl SeekCommand {
 #[wire(spec = media_standards::ADOBE_RTMP, syntax = "7.2.2.8")]
 pub struct PauseCommand {
     /// AMF string command name pausing or resuming stream playback ("pause").
+    #[wire(domain = Fixed)]
     _command_name: String, // "pause"
     /// AMF numeric transaction identifier for pause commands (0).
+    #[wire(domain = Fixed)]
     _transaction_id: u8, // 0
     // command_object is null
     /// AMF boolean selecting pause (true) or resume (false).
+    #[wire(domain = Flag)]
     pub pause_flag: bool, // pause or unpause
     /// AMF numeric stream timestamp in milliseconds at which playback is paused or resumed.
+    #[wire(domain = Numeric, unit = "ms")]
     pub milliseconds: u64,
 }
 

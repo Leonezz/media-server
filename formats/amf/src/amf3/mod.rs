@@ -13,26 +13,30 @@ use crate::errors::AmfResult;
 
 pub use self::reader::Amf3DecodeContext;
 
-/// @see: 3.1 Overview
 mod amf3_marker {
-    pub const UNDEFINED: u8 = 0x00;
-    pub const NULL: u8 = 0x01;
-    pub const FALSE: u8 = 0x02;
-    pub const TRUE: u8 = 0x03;
-    pub const INTEGER: u8 = 0x04;
-    pub const DOUBLE: u8 = 0x05;
-    pub const STRING: u8 = 0x06;
-    pub const XML_DOCUMENT: u8 = 0x07;
-    pub const DATE: u8 = 0x08;
-    pub const ARRAY: u8 = 0x09;
-    pub const OBJECT: u8 = 0x0A;
-    pub const XML: u8 = 0x0B;
-    pub const BYTE_ARRAY: u8 = 0x0C;
-    pub const VECTOR_INT: u8 = 0x0D;
-    pub const VECTOR_UINT: u8 = 0x0E;
-    pub const VECTOR_DOUBLE: u8 = 0x0F;
-    pub const VECTOR_OBJECT: u8 = 0x10;
-    pub const DICTIONARY: u8 = 0x11;
+    amf_markers! {
+        "amf3.marker", media_standards::AMF3, "3.1",
+        [
+            (UNDEFINED = 0x00, Assigned, "Undefined", "The undefined value with no payload."),
+            (NULL = 0x01, Assigned, "Null", "The null value with no payload."),
+            (FALSE = 0x02, Assigned, "False", "Boolean false with no payload."),
+            (TRUE = 0x03, Assigned, "True", "Boolean true with no payload."),
+            (INTEGER = 0x04, Assigned, "Integer", "A signed 29-bit integer encoded as U29."),
+            (DOUBLE = 0x05, Assigned, "Double", "An IEEE 754 double-precision number."),
+            (STRING = 0x06, Assigned, "String", "Inline UTF-8 text or a string reference."),
+            (XML_DOCUMENT = 0x07, Assigned, "XML document", "A legacy XMLDocument value or object reference."),
+            (DATE = 0x08, Assigned, "Date", "UTC milliseconds or an object reference."),
+            (ARRAY = 0x09, Assigned, "Array", "Associative and dense entries or an object reference."),
+            (OBJECT = 0x0a, Assigned, "Object", "An object with inline or referenced traits, or an object reference."),
+            (XML = 0x0b, Assigned, "XML", "An ActionScript XML value or object reference."),
+            (BYTE_ARRAY = 0x0c, Assigned, "ByteArray", "A sequence of bytes or an object reference."),
+            (VECTOR_INT = 0x0d, Assigned, "Vector<int>", "A vector of signed 32-bit integers or an object reference."),
+            (VECTOR_UINT = 0x0e, Assigned, "Vector<uint>", "A vector of unsigned 32-bit integers or an object reference."),
+            (VECTOR_DOUBLE = 0x0f, Assigned, "Vector<double>", "A vector of double-precision numbers or an object reference."),
+            (VECTOR_OBJECT = 0x10, Assigned, "Vector<object>", "A vector with a declared element type or an object reference."),
+            (DICTIONARY = 0x11, Assigned, "Dictionary", "Key and value pairs with optional weak keys, or an object reference."),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
@@ -40,39 +44,49 @@ mod amf3_marker {
 #[wire_transient(
     marker,
     hex,
+    values = amf3_marker::Marker,
     doc = "Leading AMF 3 type marker byte (0x00..=0x11) selecting the value representation that follows."
 )]
 #[wire_transient(
     u29,
-    doc = "AMF 3 variable-length 1-to-4-byte U29 integer encoding signed 29-bit integers or inline-vs-reference headers (low bit 0 = reference, 1 = inline)."
+    domain = Contextual,
+    doc = "A byte of a 1-to-4-byte U29. The value marker and position select a signed integer or a header encoding a reference, inline length, count or object traits."
 )]
 #[wire_transient(
     double,
+    domain = Numeric,
     doc = "IEEE 754 big-endian 64-bit floating-point payload for an AMF 3 Double value."
 )]
 #[wire_transient(
     string,
+    domain = Text,
     doc = "UTF-8 bytes of an inline AMF 3 String, XML, XMLDocument, trait class name, or property key whose byte length comes from its U29 header."
 )]
 #[wire_transient(
     date_timestamp,
+    domain = Numeric,
+    unit = "ms",
     doc = "IEEE 754 big-endian 64-bit float milliseconds since the Unix epoch for an inline AMF 3 Date value."
 )]
 #[wire_transient(
     byte_array,
+    domain = Bytes,
     doc = "Raw binary payload bytes of an inline AMF 3 ByteArray whose length is encoded in its U29 header."
 )]
 #[wire_transient(
     is_fixed,
-    doc = "1-byte flag in an AMF 3 Vector header indicating whether the vector has fixed length (nonzero) or variable length (0)."
+    domain = Flag,
+    doc = "AMF 3 Vector length flag (1 = fixed, 0 = variable)."
 )]
 #[wire_transient(
     is_weak,
+    domain = Flag,
     doc = "1-byte flag in an AMF 3 Dictionary header indicating weak-key references (1) versus strong keys (0)."
 )]
 #[wire_transient(
     entry_val,
-    doc = "Fixed-width big-endian numeric element (i32, u32, or f64) within an AMF 3 typed Vector."
+    domain = Numeric,
+    doc = "Big-endian numeric element encoded as i32, u32 or f64 according to the AMF 3 Vector marker."
 )]
 #[wire_scope(
     entry,

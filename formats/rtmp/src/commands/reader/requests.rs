@@ -226,7 +226,10 @@ impl WireInspectWith<Version> for PublishCommand {
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
         let publishing_type =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
-        if publishing_type != "live" && publishing_type != "record" && publishing_type != "append" {
+        if !matches!(
+            publishing_type.as_str(),
+            Self::LIVE | Self::RECORD | Self::APPEND
+        ) {
             return Err(unexpected("publish type must be live, record or append"));
         }
 

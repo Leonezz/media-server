@@ -56,18 +56,22 @@ pub mod writer;
 )]
 #[wire_transient(
     metadata,
+    domain = Opaque,
     doc = "Raw AMF0 or AMF3 data message payload bytes carrying stream metadata or cue points."
 )]
 #[wire_transient(
     audio,
+    domain = Opaque,
     doc = "Raw audio message payload bytes carrying FLV-formatted audio data."
 )]
 #[wire_transient(
     video,
+    domain = Opaque,
     doc = "Raw video message payload bytes carrying FLV-formatted video data."
 )]
 #[wire_transient(
     aggregate,
+    domain = Opaque,
     doc = "Raw aggregate message payload bytes bundling multiple timestamped sub-messages."
 )]
 pub enum RtmpUserMessageBody {
@@ -137,5 +141,55 @@ impl TryFrom<u8> for RtmpMessageType {
             22 => Ok(RtmpMessageType::Aggregate),
             _ => Err(ChunkMessageError::UnknownMessageType { type_id: value }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::{ChunkBasicHeader, ChunkMessageCommonHeader};
+    use amf_formats::Version;
+    use wire_codec::{WireEncodeWith, WireInspectWith};
+
+    #[test]
+    fn only_uninterpreted_message_bodies_count_as_opaque() {
+        // AMF 0 string "createStream", transaction number 2, null command object.
+        let raw = b"\x02\0\x0ccreateStream\0\x40\0\0\0\0\0\0\0\x05";
+        let mut header = ChunkMessageCommonHeader {
+            basic_header: ChunkBasicHeader::new(0, 3).unwrap(),
+            timestamp: 0,
+            message_type_id: RtmpMessageType::AMF0Command.into(),
+            message_length: raw.len() as u32,
+            message_stream_id: 0,
+            extended_timestamp_enabled: false,
+        };
+        let command = RtmpUserMessageBody::inspect_slice_with(raw, (Version::Amf0, true, &header));
+        assert!(matches!(
+            command.parsed,
+            Ok(RtmpUserMessageBody::C2SCommand(
+                RtmpC2SCommands::CreateStream(_)
+            ))
+        ));
+        assert_eq!(command.tree.coverage().opaque_ranges, 0);
+        let marker = command
+            .tree
+            .find_by_path("payload.command.amf0.marker")
+            .unwrap();
+        assert_eq!(marker.value_info().unwrap().label, "String");
+
+        header.message_type_id = RtmpMessageType::AMF0Data.into();
+        let data = RtmpUserMessageBody::inspect_slice_with(raw, (Version::Amf0, true, &header));
+        assert_eq!(
+            data.parsed
+                .unwrap()
+                .encode_with_to_bytes(Version::Amf0)
+                .unwrap()
+                .as_ref(),
+            raw
+        );
+        assert_eq!(data.tree.coverage().opaque_ranges, 1);
+        let payload = data.tree.find_by_path("payload.metadata").unwrap();
+        assert!(payload.is_opaque());
+        assert_eq!(payload.span.byte_range(), 0..raw.len());
     }
 }

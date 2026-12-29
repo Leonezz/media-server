@@ -8,18 +8,21 @@ use crate::{MatroskaError, Result};
 #[wire(spec = media_standards::RFC8794, syntax = "4", name = "ebml_vint")]
 #[wire_transient(
     marker,
+    domain = Fixed,
     semantics = "4.2",
-    doc = "One bit terminating the width prefix before the payload."
+    doc = "A single one bit terminates the width prefix before the payload."
 )]
 pub(super) struct Vint {
     #[wire(
+        domain = Numeric,
         semantics = "4.1",
         doc = "Leading zero bits. Their count is the encoded length in octets minus one."
     )]
     width: u32,
     #[wire(
+        domain = Contextual,
         semantics = "4.3",
-        doc = "Value bits interpreted according to the enclosing EBML field."
+        doc = "The enclosing field selects an element ID suffix, data size, track number, lace length or biased lace delta."
     )]
     pub data: u64,
 }

@@ -47,18 +47,22 @@ pub enum SoundFormat {
     NellyMoser8KHZ = 5,
     /// Nellymoser audio.
     NellyMoser = 6,
-    /// G.711 A-law logarithmic PCM (reserved for internal Flash Player use).
+    /// G.711 A-law logarithmic PCM, reserved in FLV 10.1.
+    #[inspect(status = reserved)]
     G711ALawLogarithmicPCM = 7,
-    /// G.711 mu-law logarithmic PCM (reserved for internal Flash Player use).
+    /// G.711 mu-law logarithmic PCM, reserved in FLV 10.1.
+    #[inspect(status = reserved)]
     G711MULawLogarithmicPCM = 8,
     /// Advanced Audio Coding (AAC); requires an AACPacketType byte.
     #[default]
     AAC = 10,
     /// Speex speech audio.
     Speex = 11,
-    /// MP3 at 8 kHz (reserved for internal Flash Player use).
+    /// MP3 at 8 kHz, reserved in FLV 10.1.
+    #[inspect(status = reserved)]
     MP38KHZ = 14,
-    /// Device-specific sound (reserved for internal Flash Player use).
+    /// Device-specific sound, reserved in FLV 10.1.
+    #[inspect(status = reserved)]
     DeviceSpecific = 15,
 }
 
@@ -291,16 +295,16 @@ impl From<u8> for AACPacketType {
     doc = "Packed audio descriptor byte carrying SoundFormat, SoundRate, SoundSize, and SoundType."
 )]
 pub struct LegacyAudioTagHeader {
-    /// 4-bit legacy audio codec identifier; value 9 is reserved for Enhanced RTMP v2 ExAudioTagHeader.
+    /// 4-bit legacy audio codec identifier. FLV 10.1 reserves code 9.
     #[wire(values = SoundFormat)]
     pub sound_format: SoundFormat,
-    /// 2-bit nominal sampling rate code (always 3 / 44 kHz for AAC).
+    /// Nominal sampling rate code. AAC should signal 3 (44 kHz) and carries the actual rate in its bitstream.
     #[wire(values = SoundRate)]
     pub sound_rate: SoundRate,
     /// 1-bit uncompressed sample bit depth indicator (0 = 8-bit, 1 = 16-bit).
     #[wire(values = SoundSize)]
     pub sound_size: SoundSize,
-    /// 1-bit channel count indicator (0 = mono, 1 = stereo; always 1 for AAC).
+    /// Mono (0) or stereo (1). AAC should signal 1 and carries the actual channel count in its bitstream.
     #[wire(values = SoundType)]
     pub sound_type: SoundType,
     /// AAC packet subtype present only when SoundFormat is 10 (AAC).
@@ -406,6 +410,7 @@ impl LegacyAudioTagHeader {
 )]
 #[wire_transient(
     enhanced,
+    domain = Structure,
     direct_only,
     doc = "Enhanced RTMP v2 extended audio tag header entered when SoundFormat equals 9.",
     reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)

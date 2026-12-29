@@ -371,6 +371,76 @@ mod tests {
     }
 
     #[test]
+    fn text_code_tables_resolve_the_original_amf_command_values() {
+        use wire_codec::{SyntaxValue, ValueDomain};
+
+        // The AMF cursor owns each string span. Resolve its value in the RTMP field's code space.
+        let publish = PublishCommand::F.publishing_type.descriptor();
+        assert_eq!(publish.semantics.domain, Some(ValueDomain::Code));
+        for (mode, label) in [
+            ("live", Some("Live")),
+            ("record", Some("Record")),
+            ("append", Some("Append")),
+            ("Live", None),
+        ] {
+            let mut raw = b"\x02\0\x07publish\0\0\0\0\0\0\0\0\0\x05\x02\0\x01x\x02\0".to_vec();
+            raw.push(mode.len() as u8);
+            let offset = raw.len();
+            raw.extend_from_slice(mode.as_bytes());
+            let report = RtmpC2SCommands::inspect_slice_with(&raw, Version::Amf0);
+            let text = report
+                .tree
+                .nodes
+                .iter()
+                .find(|node| node.span.byte_range() == (offset..raw.len()))
+                .unwrap();
+            assert_eq!(text.value, SyntaxValue::Text(mode.into()));
+            assert_eq!(
+                publish
+                    .resolve(Some(&text.value))
+                    .value
+                    .map(|info| info.label),
+                label
+            );
+            for parsed in [
+                report.parsed,
+                RtmpC2SCommands::decode_with_exact(&raw[..], Version::Amf0),
+            ] {
+                match label {
+                    Some(_) => assert!(
+                        matches!(parsed, Ok(RtmpC2SCommands::Publish(p)) if p.publishing_type == mode)
+                    ),
+                    None => assert!(matches!(
+                        parsed,
+                        Err(ChunkMessageError::UnexpectedAmfType { .. })
+                    )),
+                }
+            }
+        }
+        let response = CallCommandResponse::F.command_name.descriptor();
+        for (name, label) in [
+            ("_result", Some("Result")),
+            ("_error", Some("Error")),
+            ("verifyClient", None),
+        ] {
+            let mut raw = BytesMut::new();
+            let mut writer = ByteWriter::new(&mut raw);
+            Value::write_str(name, &mut writer, Version::Amf0).unwrap();
+            Value::write_number(2, &mut writer, Version::Amf0).unwrap();
+            let report = CallCommandResponse::inspect_slice_with(&raw, Version::Amf0);
+            assert_eq!(report.parsed.unwrap().command_name, name);
+            let text = report.tree.find_by_path("string").unwrap();
+            assert_eq!(
+                response
+                    .resolve(Some(&text.value))
+                    .value
+                    .map(|info| info.label),
+                label
+            );
+        }
+    }
+
+    #[test]
     fn command_errors_never_reflect_remote_names_or_publish_modes() {
         let version = Version::Amf0;
         let mut buf = BytesMut::new();
