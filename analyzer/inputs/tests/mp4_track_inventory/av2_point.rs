@@ -3,7 +3,8 @@
 use super::av2_export::{layered_bytes, sample_ids};
 use super::*;
 use analyzer_inputs::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, InputOptions, SubUnitId, formats,
+    AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, ExportCapability, ExportRange,
+    InputOptions, SubUnitId, export_sample_bytes, formats,
     ingest::elementary::{FrameSyntax, assemblies},
     presentation::DisplayRelease,
 };
@@ -274,6 +275,17 @@ fn ten_filtered_samples_do_not_move_or_erase_the_last_implicit_output() {
     }
 }
 
+pub(super) fn narrow_global_key() -> Vec<u8> {
+    // Same global OPS id, but select only M0 in both streams.
+    let mut key = DUAL[2..180].to_vec();
+    key[22..24].copy_from_slice(&[8, 0x80]);
+    key
+}
+
+pub(super) fn missing_global_point() -> Vec<u8> {
+    [&DUAL[2..11], &DUAL[27..180]].concat()
+}
+
 fn switched(first: SampleEntry, key: &[u8], middle: &[u8]) -> Bytes {
     layered_bytes(first, &[key, middle, key], &[1, 2, 3], |table| {
         table.stsd.entries.push(av2_entry(Au02, vec![7, 255]));
@@ -293,9 +305,7 @@ fn switched(first: SampleEntry, key: &[u8], middle: &[u8]) -> Bytes {
 #[test]
 fn returning_to_an_entry_rebinds_the_declared_bank_and_restarts_at_the_actual_sample() {
     let key = [&DUAL[58..102], &DUAL[135..180]].concat();
-    // Same OPS id, but the middle entry selects only M0 in both streams.
-    let mut narrow = DUAL[2..180].to_vec();
-    narrow[22..24].copy_from_slice(&[8, 0x80]);
+    let narrow = narrow_global_key();
     for (entry, first, external) in [
         (global_config(), &key[..], true),
         (av2_entry(Au02, vec![7, 255]), &DUAL[2..180], false),
@@ -332,7 +342,7 @@ fn returning_to_an_entry_rebinds_the_declared_bank_and_restarts_at_the_actual_sa
 
 #[test]
 fn a_new_slot_cannot_inherit_an_undeclared_point_even_with_identical_au2c() {
-    let missing = [&DUAL[2..11], &DUAL[27..180]].concat();
+    let missing = missing_global_point();
     let data = switched(av2_entry(Au02, vec![7, 255]), &DUAL[2..180], &missing);
     for complete in [false, true] {
         let all = open(&data, None, complete).unwrap();
@@ -360,5 +370,55 @@ fn explicit_selection_requires_an_av2_track() {
             open(&avc, Some("0:0:0"), complete),
             Err(AnalyzerError::UnsupportedFormat(_))
         ));
+    }
+}
+
+pub(super) fn check_source_copy(s: &AnalysisSession, bytes: &[u8]) -> ExportRange {
+    use analyzer_inputs::{ExportTarget, ExportTracks};
+    let range = |start_frame, end_frame, snap_to_gop_idr| ExportRange {
+        start_frame,
+        end_frame,
+        snap_to_gop_idr,
+    };
+    let end = s.frames.len() - 1;
+    let whole = range(0, end, false);
+    let video = s.mp4_av2_tracks().next().unwrap().id;
+    for request in [
+        range(1, end, false).into(),
+        range(1, end, true).into(),
+        range(0, end - 1, false).into(),
+        whole.with_tracks(ExportTracks {
+            video: Some(video),
+            audio: None,
+        }),
+        whole.av2_annex_b(video),
+    ] {
+        assert!(
+            matches!(s.export_plan(request), Err(AnalyzerError::InvalidRange(_))),
+            "{request:?}"
+        );
+        assert!(export_sample_bytes(s, request).is_err(), "{request:?}");
+    }
+    assert_eq!(s.export_capability(), ExportCapability::Original);
+    for request in [whole, range(0, end, true)] {
+        let plan = s.export_plan(request).unwrap();
+        assert_eq!(plan.target, ExportTarget::Source);
+        assert_eq!(plan.output, whole);
+        assert_eq!(plan.total_bytes, bytes.len());
+        assert_eq!(export_sample_bytes(s, request).unwrap().as_ref(), bytes);
+    }
+    whole
+}
+
+#[test]
+fn selected_point_preserves_the_original_movie_including_filtered_samples_and_trailing_moov() {
+    let bytes = reordered();
+    let normal = open(&bytes, None, false).unwrap();
+    assert_eq!(normal.export_capability(), ExportCapability::Remux);
+    for complete in [false, true] {
+        let selected = open(&bytes, Some("0:1:0"), complete).unwrap();
+        let whole = check_source_copy(&selected, &bytes);
+        assert!(normal.export_plan(whole).unwrap().is_remux());
+        assert!(export_sample_bytes(&normal, whole.av2_annex_b(TrackId(0))).is_ok());
     }
 }

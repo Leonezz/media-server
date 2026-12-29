@@ -75,7 +75,15 @@ impl ExportIndex {
         draft: &crate::ingest::IngestDraft,
         graph: &crate::presentation::PresentationIndex,
     ) {
-        if format == crate::formats::MP4 {
+        // A selected AV2 view has a physical-source plan, including in MP4.
+        // Build the usual damage and picture summaries instead of per-track remux indexes.
+        if format == crate::formats::MP4
+            && draft
+                .container_configs
+                .video_assembly
+                .requested_av2_operating_point()
+                .is_none()
+        {
             if frame.kind != FrameKind::Config {
                 self.mp4
                     .entry(frame.track_id)
@@ -86,7 +94,8 @@ impl ExportIndex {
         }
         if !matches!(
             format,
-            crate::formats::FLV
+            crate::formats::MP4
+                | crate::formats::FLV
                 | crate::formats::IVF
                 | crate::formats::ADTS
                 | crate::formats::MP3
@@ -198,17 +207,32 @@ pub(super) enum Layout {
         header: tokio_util::bytes::Bytes,
     },
     Raw,
+    Original,
 }
 
 use super::{ExportPlan, ExportTarget, PreparedExport};
 pub(super) fn prepare(
-    index: &ExportIndex,
+    owner: &super::SessionIndex,
     session: &AnalysisSession,
     request: ExportRequest,
     checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<PreparedExport> {
     let ExportRequest { range, target } = request;
-    if session.format == crate::formats::MP4 {
+    let index = &owner.export;
+    let projected = owner.selected_av2_point();
+    // An operating point filters the presentation, not the physical source.
+    // Neither a cut nor a remux may silently remove layers or their dependencies.
+    if projected
+        && (target != ExportTarget::Source
+            || range.start_frame != 0
+            || range.end_frame + 1 != session.frames.len())
+    {
+        return Err(AnalyzerError::InvalidRange(
+            "AV2 operating point selection supports only a full source export with all layers"
+                .into(),
+        ));
+    }
+    if session.format == crate::formats::MP4 && !projected {
         return mp4::plan(index, session, range, target, checkpoint);
     }
     if target != ExportTarget::Source {
@@ -224,24 +248,17 @@ pub(super) fn prepare(
 
     let end = range.end_frame;
     index.validate(snapped_start, end)?;
-    // A filtered stream may still declare points whose required keyframes
-    // have been removed. Only a complete physical copy preserves them.
-    if crate::ingest::elementary::assemblies(session)
-        .and_then(|a| a.requested_av2_operating_point())
-        .is_some()
-        && (snapped_start != 0 || end + 1 != session.frames.len())
-    {
-        return Err(AnalyzerError::InvalidRange(
-            "AV2 operating point selection supports only a full source export with all layers"
-                .into(),
-        ));
-    }
+
     let a = index.before(session, snapped_start);
     let b = index.before(session, end + 1);
     let mut total_bytes = b.bytes - a.bytes;
     let mut config_count = 0;
     let mut prefix_units = 0;
     let layout = match session.format {
+        _ if projected => {
+            total_bytes = session.source.len();
+            Layout::Original
+        }
         crate::formats::FLV => {
             // A tap can expose several access units in one physical FLV tag.
             // Byte-preserving export cannot cut at an interior sample boundary.

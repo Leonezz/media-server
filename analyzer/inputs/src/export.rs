@@ -8,14 +8,24 @@ use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, FrameKind, SessionOrigin, index::SessionIndex,
 };
 
+impl SessionIndex {
+    fn selected_av2_point(&self) -> bool {
+        self.container_configs
+            .video_assembly
+            .requested_av2_operating_point()
+            .is_some()
+    }
+}
+
 impl ClipExporter for SessionIndex {
     fn supports_keyframe_alignment(&self) -> bool {
         // A bare VVC/AV2 key marks the first coded NAL/OBU. Rewinding to
         // that unit would omit its delimiter and preceding parameters.
-        !matches!(
-            self.format,
-            crate::formats::VVC_ANNEX_B | crate::formats::AV2_OBU
-        )
+        !self.selected_av2_point()
+            && !matches!(
+                self.format,
+                crate::formats::VVC_ANNEX_B | crate::formats::AV2_OBU
+            )
     }
 
     fn capability(&self, session: &AnalysisSession) -> ExportCapability {
@@ -35,6 +45,9 @@ impl ClipExporter for SessionIndex {
                 | crate::formats::AC3
                 | crate::formats::EAC3,
             ) => Original,
+            (SessionOrigin::Recording, crate::formats::MP4) if self.selected_av2_point() => {
+                Original
+            }
             (SessionOrigin::Reconstructed, crate::formats::FLV) => Reconstructed,
             (_, crate::formats::MP4) if self.container_configs.mp4.has_samples() => Remux,
             _ => Unavailable,
@@ -46,7 +59,7 @@ impl ClipExporter for SessionIndex {
         request: ExportRequest,
         checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<PreparedExport> {
-        plan::prepare(&self.export, session, request, checkpoint)
+        plan::prepare(self, session, request, checkpoint)
     }
 }
 impl ClipWriter for Layout {
@@ -66,6 +79,9 @@ impl ClipWriter for Layout {
                 Ok(())
             };
         match self {
+            Layout::Original => {
+                std::io::copy(&mut source.reader(), &mut output)?;
+            }
             Layout::Mp4(movie) => return mp4::emit(session, plan.output, movie, &mut output),
             Layout::Av2AnnexB(stream) => {
                 return stream.emit(session, plan.output, output, &mut || Ok(()));
