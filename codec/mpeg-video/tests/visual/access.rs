@@ -131,6 +131,18 @@ fn binding_retains_source_colour_and_object_version_across_a_bare_layer() {
     assert_eq!(headers.context(), next.context());
     assert!(next.layer().identifier.is_none());
     assert_eq!(next.combined().dimensions(), (160, 96));
+    for prefix in [SEQUENCE, VISUAL] {
+        let raw = [prefix, VOL, I].concat();
+        let headers = check(&raw, cfg.context()).0;
+        let plan = AccessUnit::plan(&headers, Some(&cfg)).unwrap();
+        assert!(plan.resets_references());
+        assert!(plan.configuration().signal().is_none());
+        assert_eq!(plan.configuration().context(), headers.context());
+        assert_eq!(
+            plan.configuration().context().profile(),
+            cfg.context().profile()
+        );
+    }
 }
 
 #[test]
@@ -171,7 +183,6 @@ fn header_inspection_accepts_more_than_a_single_picture_plan() {
     for raw in [
         [VOL, GOV].concat(),
         [VOL, END].concat(),
-        [VOL, I].concat(),
         [VOL, VOL].concat(),
         SEQUENCE.to_vec(),
         I.to_vec(),
@@ -180,8 +191,7 @@ fn header_inspection_accepts_more_than_a_single_picture_plan() {
         assert!(Configuration::from_headers(&headers).is_err());
     }
     for raw in [
-        [I, P].concat(),
-        [I, END, P].concat(),
+        [I, END, USER].concat(),
         [I, VOL].concat(),
         [I, GOV].concat(),
         [I, END, END].concat(),
@@ -199,4 +209,113 @@ fn header_inspection_accepts_more_than_a_single_picture_plan() {
     let headers = check(I, Context::default()).0;
     assert!(AccessUnit::plan(&headers, None).is_err());
     assert!(AccessUnit::plan(&headers, Some(&cfg)).is_err());
+}
+
+#[test]
+fn distinguish_packed_vops_from_a_picture_in_a_description_or_after_the_end() {
+    let cfg = configuration(VOL);
+    let config = check(&[VOL, I].concat(), Context::default()).0;
+    let after_end = check(&[I, END, P].concat(), cfg.context()).0;
+    let packed = check(&[I, P].concat(), cfg.context()).0;
+    for error in [
+        Configuration::from_headers(&config).unwrap_err(),
+        AccessUnit::plan(&after_end, Some(&cfg)).err().unwrap(),
+    ] {
+        assert!(matches!(
+            error,
+            VideoError::Invalid {
+                field: "visual start_code",
+                value: 0xb6
+            }
+        ));
+    }
+    assert!(matches!(
+        AccessUnit::plan(&packed, Some(&cfg)),
+        Err(VideoError::Unsupported {
+            field: "additional vop_start_code",
+            value: 0xb6
+        })
+    ));
+    for plane in [I, P, B] {
+        let headers = check(&[plane, USER, END].concat(), cfg.context()).0;
+        let plan = AccessUnit::plan(&headers, Some(&cfg)).unwrap();
+        assert!(!plan.resets_references());
+        assert!(plan.next_configuration().is_none());
+    }
+}
+
+#[test]
+fn uncoded_vops_are_not_group_access_points() {
+    let cfg = configuration(VOL);
+    let vop = syntax(0xb6, &[(2, 0), (1, 0), (1, 1), (4, 0), (1, 1), (1, 0)]);
+    for flags in 0..4 {
+        let mut group = GOV.to_vec();
+        group[6] |= flags << 4;
+        let raw = [&group[..], &vop].concat();
+        let headers = check(&raw, cfg.context()).0;
+        assert!(plane(&headers, 1).available().unwrap().coded.is_none());
+        assert!(matches!(
+            AccessUnit::plan(&headers, Some(&cfg)),
+            Err(VideoError::Unsupported {
+                field: "first GOV vop_coded",
+                value: 0
+            })
+        ));
+    }
+}
+
+#[test]
+fn configuration_is_self_contained_and_preflights_pixel_limits() {
+    let cfg = configuration(VOL);
+    let borrowed = check(VOL, cfg.context()).0;
+    assert!(matches!(
+        Configuration::from_headers(&borrowed),
+        Err(VideoError::Missing {
+            syntax: "matching visual header context"
+        })
+    ));
+    let fresh = check(&[SEQUENCE, VOL].concat(), cfg.context()).0;
+    assert!(Configuration::from_headers(&fresh).is_ok());
+    let large = rectangular_vol(12, 8191, 8191, false, false);
+    let headers = check(&large, Context::default()).0;
+    assert!(codec_mpeg_video::visual::picture::Combined::try_from(layer(&headers, 0)).is_ok());
+    assert!(matches!(
+        Configuration::from_headers(&headers),
+        Err(VideoError::Limit {
+            resource: "image pixels",
+            ..
+        })
+    ));
+    let sample = check(&[&large[..], I].concat(), cfg.context()).0;
+    assert!(matches!(
+        AccessUnit::plan(&sample, Some(&cfg)),
+        Err(VideoError::Limit {
+            resource: "image pixels",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_readable_but_partitioned_vol_never_reuses_the_old_combined_layer() {
+    // FFmpeg -data_partitioning 1. This VOL has a four-bit clock too.
+    let partitioned = b"\0\0\x01\x20\x00\xc4\x8d\x88\x00\x85\x03\x04\x08\x14\x71";
+    let cfg = configuration(VOL);
+    let headers = check(&[&partitioned[..], I].concat(), cfg.context()).0;
+    assert!(plane(&headers, 1).available().is_ok());
+    assert!(matches!(
+        AccessUnit::plan(&headers, Some(&cfg)),
+        Err(VideoError::Unsupported {
+            field: "data_partitioned",
+            value: 1
+        })
+    ));
+    let raw = [&b"\0\0\x01\xb0\xe1"[..], VISUAL, OBJECT, VOL, I].concat();
+    let studio = check(&raw, cfg.context()).0;
+    assert!(matches!(
+        AccessUnit::plan(&studio, Some(&cfg)),
+        Err(VideoError::DeferredLayer {
+            reason: DeferredReason::Studio
+        })
+    ));
 }

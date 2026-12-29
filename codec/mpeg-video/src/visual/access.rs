@@ -28,7 +28,8 @@ struct Parameters {
     combined: Combined,
 }
 
-/// An immutable, checked layer. No sample bytes, pixels or parser cursor.
+/// A checked layer within the decoder's pixel budget. No sample bytes,
+/// allocated pixels or parser cursor.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Configuration(Arc<Parameters>);
 
@@ -111,7 +112,18 @@ impl<'a> AccessUnit<'a> {
                 u8::from(plane.vop_coding_type),
             ));
         }
+        if group.is_some() && plane.coded.is_none() {
+            return Err(unsupported("first GOV vop_coded", 0u8));
+        }
         input.advance_with_user_data();
+        // A packed VOP is a distinct framing tool. A picture in an
+        // initialization segment or past sequence_end is malformed.
+        if matches!(input.peek(), Some(Header::Plane(_))) {
+            return Err(unsupported(
+                "additional vop_start_code",
+                u8::from(StartCode::Plane),
+            ));
+        }
         let ended = matches!(input.peek(), Some(Header::SequenceEnd));
         if ended {
             input.index += 1;
@@ -168,7 +180,6 @@ fn unexpected(unit: &Unit) -> VideoError {
     let code = u8::from(unit.start_code);
     match unit.header {
         Header::Other(_) => unsupported("visual start_code", code),
-        Header::Plane(_) => unsupported("additional vop_start_code", code),
         _ => invalid("visual start_code", code),
     }
 }
@@ -249,11 +260,13 @@ impl<'a> Input<'a> {
                 header: Header::Layer(layer),
                 ..
             }) => {
+                let combined = Combined::try_from(layer)?;
+                combined.frame_layout()?;
                 self.advance_with_user_data();
                 Ok(Configuration(Arc::new(Parameters {
                     object,
                     id: *id,
-                    combined: Combined::try_from(layer)?,
+                    combined,
                     layer: layer.clone(),
                 })))
             }
