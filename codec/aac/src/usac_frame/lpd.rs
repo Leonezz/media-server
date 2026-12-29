@@ -309,9 +309,10 @@ impl LpdPrefix {
         };
         let mut blocks = Vec::with_capacity(divisions.len());
         let tail = plan.read_blocks(b, previous, &mut blocks)?;
-        // Pure ACELP does not overwrite the arithmetic model. Across
-        // an independent boundary no earlier model can be assumed.
-        let carried = if !independent && divisions == [Division::Acelp; 4] {
+        // Independence resets the first transform (Table 41). Pure
+        // ACELP has none. Keep an available model, including one from
+        // pre-roll, without manufacturing history on random access.
+        let carried = if divisions == [Division::Acelp; 4] {
             previous.window().map(Model::carry)
         } else {
             None

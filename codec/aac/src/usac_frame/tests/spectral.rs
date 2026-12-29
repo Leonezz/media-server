@@ -284,8 +284,13 @@ fn a_long_window_can_seed_eight_short_windows_and_the_last_can_seed_a_long_one()
         assert_eq!(w.pairs()[0].coefficients(), [i as i32 + 1, i as i32 - 8]);
     }
     span(&tree, "arith_data[7].coefficient[2].s", 130, 131);
-    let (next, _) = after(MONO, &short, &[0x0c, 0x80, 0x17, 0x6b, 0xe0]);
-    assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
+    // Mapping the final short window to the long one must give the
+    // same model even if an ACELP superframe separates the transforms.
+    let (carried, _) = after(MONO, &short, &lpd::acelp_after_fd(true));
+    for previous in [&short, &carried] {
+        let (next, _) = after(MONO, previous, &[0x0c, 0x80, 0x17, 0x6b, 0xe0]);
+        assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
+    }
 }
 
 const ROLL_MONO: &[u8] = &[0x19, 0x08, 0xe6, 0x00, 0x00];
@@ -354,15 +359,18 @@ fn opaque_pre_roll_fragments_break_continuity_in_both_directions() {
 }
 
 #[test]
-fn dependent_acelp_keeps_the_model_until_a_new_independent_boundary() {
+fn acelp_preserves_a_supplied_model_but_does_not_create_one_on_random_access() {
     let (first, _) = checked(MONO, FIRST);
     let mut data = lpd::acelp_after_fd(false);
     let (carried, _) = after(MONO, &first, &data);
     let (next, _) = after(MONO, &carried, NEXT);
     assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
     data[0] |= 0x80;
-    let (reset, _) = after(MONO, &first, &data);
-    let (cold, _) = after(MONO, &reset, NEXT);
+    let (carried, _) = after(MONO, &first, &data);
+    let (next, _) = after(MONO, &carried, NEXT);
+    assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
+    let (start, _) = checked(MONO, &data);
+    let (cold, _) = after(MONO, &start, NEXT);
     assert_eq!(spectrum(&cold), &Spectrum::NeedsPreviousWindow);
     // A TCX model can also cross a superframe boundary without a reset.
     let (tcx, _) = checked(MONO, TCX);
@@ -404,4 +412,34 @@ fn the_window_sequence_constrains_fac_even_before_the_spectrum_is_decodable() {
         assert_eq!(field.id, tree.diagnostics[0].node_id);
         assert!(tree.find_by_path("fac_gain").is_none());
     }
+}
+
+#[test]
+fn independent_acelp_carries_the_last_pre_roll_window_through_another_acelp_frame() {
+    // Embedded ROLL_MONO and ROLL_FIRST. The two ACELP frames have
+    // zero subframe indices. The following FD coefficients were also
+    // checked against libxaac in continuous decoding order.
+    let mut ipf = [0; 98];
+    ipf[..17].copy_from_slice(&[
+        0xc1, 0xca, 0x32, 0x11, 0xcc, 0, 0, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xd0, 0x0a,
+    ]);
+    ipf[89..96].copy_from_slice(&[1, 0xfb, 0x7f, 0x6f, 0xed, 0x84, 0x50]);
+    let (outer, _) = checked(ROLL_MONO, &ipf);
+    assert!(outer.usac_independency_flag);
+    let child = &pre_roll(&outer).access_units[0];
+    assert_eq!(child.bits, 75..123);
+    assert!(window(child).coefficients().take(4).eq([-13, 5, 0, 2]));
+    // Part 7 §4.3.5.2.1 permits signalled leading FAC here. The
+    // ACELP/TCX change rule for subsequent divisions does not apply.
+    let mut acelp = [0; 80];
+    acelp[..2].copy_from_slice(&[0x20, 0x1c]);
+    acelp[76..].copy_from_slice(&[3, 0xf6, 0xfe, 0xd8]);
+    let (middle, tree) = after(ROLL_MONO, &outer, &acelp);
+    assert_eq!(
+        lpd::lpd(&middle).blocks[0].fac_data.as_ref().unwrap().len(),
+        16
+    );
+    span(&tree, "fac_data_present", 13, 14);
+    let (next, _) = after(ROLL_MONO, &middle, ROLL_NEXT);
+    assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
 }

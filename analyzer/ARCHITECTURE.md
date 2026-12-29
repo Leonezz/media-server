@@ -1334,8 +1334,9 @@ Standalone MP4 reads start cold and mark missing history before the
 unresolved payload. The LPD reader follows all four divisions, including
 transitions, ACELP subframes, TCX spectra and LPC filter parameters.
 TCX shares the arithmetic decoder with FD. Within a superframe the next
-transform uses the preceding transform's model. A dependent ACELP-only
-superframe carries forward the last available model of that channel.
+transform uses the preceding transform's model. An ACELP-only
+superframe carries forward the last available model of that channel,
+including a model from pre-roll. Random access still starts cold.
 The previous coding mode and window sequence can constrain a transition
 even when the arithmetic model is missing. The reader stops before any
 unresolved spectrum, SBR, MPS or subsequent element and retains the suffix.

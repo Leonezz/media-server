@@ -309,6 +309,14 @@ fn a_previous_tcx_cannot_signal_a_leading_fac_before_another_tcx() {
     assert_eq!(node.status, NodeStatus::Invalid);
     assert_eq!(node.id, tree.diagnostics[0].node_id);
     assert!(tree.find_by_path("fac_data[0]").is_none());
+
+    // Transitions in both directions can carry a leading FAC vector.
+    let (acelp, _) = schedule(0, b"AAAA", 1024);
+    let (middle, _) = after(MONO, &tcx, &acelp);
+    let (last, _) = after(MONO, &middle, &bytes);
+    for frame in [middle, last] {
+        assert_eq!(lpd(&frame).blocks[0].fac_data.as_ref().unwrap().len(), 16);
+    }
 }
 
 #[test]

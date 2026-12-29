@@ -321,3 +321,36 @@ fn a_completed_left_tcx_locates_the_fd_stream_but_a_cold_one_does_not() {
         assert_eq!(tree.diagnostics[0].node_id, node.id);
     }
 }
+
+#[test]
+fn stalled_right_tcx_preserves_only_the_completed_left_model() {
+    // A reset FD spectrum followed by a TCX with arith_reset_flag=0.
+    let (cold, tree) = checked(
+        PAIR,
+        &[
+            0x26, 0x40, 0x0c, 0x12, 0x78, 0xdb, 0x0c, 0xa0, 0, 4, 3, 0xf6,
+        ],
+    );
+    let CoreElement::Pair {
+        first: ChannelPrefix::FrequencyDomain(left),
+        second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(right))),
+    } = &cold.core.element
+    else {
+        panic!()
+    };
+    assert_eq!(coefficients(&left.fd_channel_stream), [-13, 5, 0, 2]);
+    assert!(matches!(right.tail, LpdTail::NeedsPreviousWindow { .. }));
+    assert!(!cold.core.element.is_complete());
+    span(&tree, "core.coded_data", 71, 96);
+    let (next, _) = after(
+        PAIR,
+        &cold,
+        &[0x08, 0x06, 0x32, 0x3e, 0x8b, 0x8a, 0xe0, 0x04, 0xea, 0x00],
+    );
+    let (left, right) = stereo_channels(&next);
+    assert_eq!(coefficients(left), [0, 1, -3, 0]);
+    assert_eq!(
+        right.ac_spectral_data.spectrum,
+        Spectrum::NeedsPreviousWindow
+    );
+}
