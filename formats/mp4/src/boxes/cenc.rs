@@ -1308,6 +1308,20 @@ mod tests {
         assert!(auxiliary.is_ok());
         let aux = auxiliary.tree.find_by_path("aux_info_type").unwrap();
         assert_eq!(aux.value_info().unwrap().label, "stai");
+        let raw = b"\0\0\0\x01cenc\0\0\0\0\0\0\0\x01\0\0\0\x20";
+        let report = SampleAuxiliaryInformationOffsetsBox::inspect_slice(raw);
+        let offsets = report.parsed.unwrap();
+        assert_eq!(
+            offsets,
+            SampleAuxiliaryInformationOffsetsBox::decode_exact(raw.as_slice()).unwrap()
+        );
+        assert_eq!(offsets.aux_info_type, Some(FourCC::CENC));
+        assert_eq!(offsets.aux_info_type_parameter, Some(0));
+        assert_eq!(offsets.offsets, [32]);
+        let offset_type = report.tree.find_by_path("aux_info_type").unwrap();
+        assert_eq!(offset_type.span.byte_range(), 4..8);
+        assert_eq!(offset_type.value_info().unwrap().label, "cenc");
+
         let scheme = SchemeTypeBox::inspect_slice(b"\0\0\0\0cenc\0\x01\0\0");
         assert!(scheme.is_ok());
         let kind = scheme.tree.find_by_path("scheme_type").unwrap();
@@ -1319,8 +1333,7 @@ mod tests {
                 .is_none()
         );
         let types = aux.desc.semantics.values.unwrap();
-        let cenc = types.lookup(u32::from_be_bytes(*b"cenc").into()).unwrap();
-        assert_eq!(cenc.label, "cenc");
+        assert_eq!(offset_type.desc.semantics.values, Some(types));
         assert_ne!(types.name, schemes.name);
     }
 

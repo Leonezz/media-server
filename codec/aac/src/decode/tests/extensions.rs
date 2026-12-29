@@ -378,6 +378,48 @@ fn parametric_stereo_requires_a_mono_core_in_indexed_and_program_layouts() {
 }
 
 #[test]
+fn sbr_limiter_and_ps_extension_codes_stay_in_the_nested_fill_budget() {
+    // PS[0] with bs_header_extra_2, three bytes of SBR extension data
+    // and one PS extension byte. The FIL count now uses its escape byte.
+    use wire_codec::ValueStatus;
+
+    for (extension, label, status) in [
+        (0, "IPD/OPD", ValueStatus::Assigned),
+        (0xc0, "Reserved", ValueStatus::Reserved),
+    ] {
+        let packet = Bytes::from(vec![
+            0x00, 0xd0, 0x40, 0x06, 0xf0, 0x1d, 0xf6, 0xc1, 0xbd, 0xb0, 0x40, 0x00, 0x00, 0x00,
+            0x00, 0x03, 0x82, 0x74, 0x91, extension, 0x0e,
+        ]);
+        let asc = explicit(29, 1, 6, 3);
+        let pcm = Decoder::try_new(&asc)
+            .unwrap()
+            .decode_pcm(packet.clone())
+            .unwrap();
+        let frame = Decoder::try_new(&asc)
+            .unwrap()
+            .decode_inspected(packet.clone())
+            .unwrap();
+        assert_eq!(frame.pcm, pcm);
+        let tree = frame.tree.unwrap();
+        check_tree(&tree, packet.len());
+        for (field, schema, expected) in [
+            ("bs_limiter_bands", "bs_header_extra2", "1.2 bands/octave"),
+            ("bs_limiter_gains", "bs_header_extra2", "+3 dB"),
+            ("ps_extension_id", "parametric_stereo", label),
+        ] {
+            let node = tree.find_by_path(field).unwrap();
+            assert_eq!(node.desc.key, format!("codec-aac/{schema}@1.{field}"));
+            assert_eq!(node.value_info().unwrap().label, expected);
+        }
+        let id = tree.find_by_path("ps_extension_id").unwrap();
+        assert_eq!(id.value, SyntaxValue::UInt(u64::from(extension >> 6)));
+        assert_eq!(id.value_info().unwrap().status, status);
+        assert_eq!(tree.find_by_path("enable_ipdopd").is_some(), extension == 0);
+    }
+}
+
+#[test]
 fn explicit_and_implicit_parametric_stereo_have_the_same_pcm_and_source_ranges() {
     let mut configured = Decoder::try_new(&explicit(29, 1, 6, 3)).unwrap();
     let mut implicit =

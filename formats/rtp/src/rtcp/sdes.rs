@@ -561,20 +561,28 @@ impl RtcpSourceDescriptionPacketBuilder {
 
 #[test]
 fn sdes_item_codes_include_the_chunk_terminator_but_do_not_infer_it_on_short_reads() {
-    let report = SDESChunk::inspect_bytes(b"\0\0\0\x01\x01\x01x\0".as_slice().into());
+    let chunk = b"\0\0\0\x01\x01\x01x\0";
+    let item = SDESItem::inspect_slice(&chunk[4..7]);
+    let parsed = item.parsed.unwrap();
+    assert_eq!(parsed.item_type, SDESItemType::CNAME);
+    assert_eq!(parsed.item_body.value, "x");
+    let kind = item.tree.find_by_path("item_type").unwrap();
+    assert_eq!(kind.span.byte_range(), 0..1);
+    assert_eq!(kind.value_info().unwrap().label, "CNAME");
+
+    // The chunk reads each type itself, including END, and delegates only the body.
+    let report = SDESChunk::inspect_slice(chunk);
     assert_eq!(report.parsed.unwrap().items.len(), 1);
-    for (path, label) in [("item_type[0]", "CNAME"), ("item_type[1]", "END")] {
-        assert_eq!(
-            report
-                .tree
-                .find_by_path(path)
-                .unwrap()
-                .value_info()
-                .unwrap()
-                .label,
-            label
-        );
+    for (path, span, label) in [
+        ("item_type[0]", 4..5, "CNAME"),
+        ("item_type[1]", 7..8, "END"),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.span.byte_range(), span);
+        assert_eq!(node.value_info().unwrap().label, label);
     }
+    let body = report.tree.find_by_path("item_body[0]").unwrap();
+    assert_eq!(body.span.byte_range(), 5..7);
     for bytes in [b"\0\0\0\x01".as_slice(), b"\0\0\0\x01\xff"] {
         let report = SDESChunk::inspect_bytes(bytes.into());
         assert!(report.parsed.is_err());

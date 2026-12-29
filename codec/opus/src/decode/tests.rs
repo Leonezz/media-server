@@ -20,6 +20,25 @@ fn mono() -> Decoder {
 }
 
 #[test]
+fn short_celt_bands_report_the_signed_unit_coefficients() {
+    // First 2.5 ms of a 440 Hz tone at 48 kHz, encoded by FFmpeg libopus
+    // with -application lowdelay -frame_duration 2.5 -b:a 64k -vbr off.
+    let packet = Bytes::from_static(&[
+        0xe0, 0x73, 0xf6, 0x70, 0x46, 0x04, 0xc8, 0x84, 0xa4, 0x74, 0x6d, 0x82, 0x10, 0x93, 0xea,
+        0xb1, 0x61, 0x9e, 0x3a, 0x81,
+    ]);
+    let report = mono().inspect(packet.clone(), InspectOptions::default());
+    assert_eq!(report.parsed.unwrap(), mono().decode(packet).unwrap());
+    for (band, code, label) in [(0, 1, "Negative"), (1, 0, "Positive")] {
+        let path = format!("raw_bits.spectral_shape[{band}].sign");
+        let node = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(node.desc.key, "codec-opus/celt_symbols@1.sign");
+        assert_eq!(node.value, wire_codec::SyntaxValue::UInt(code));
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
+}
+
+#[test]
 fn missing_and_present_frames_share_one_packet_clock() {
     for (bytes, missing, real) in [
         (&[0xfa, 0, 0xff, 0xfe][..], 0, 1),

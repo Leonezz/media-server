@@ -185,6 +185,73 @@ fn independent_and_converted_use_actual_block_count_and_all_snr_modes() {
 }
 
 #[test]
+fn frame_and_block_exponent_codes_describe_the_same_coupled_audio() {
+    // FFmpeg -f lavfi -i anullsrc=cl=2.1:r=48000 -c:a eac3 -b:a 20k.
+    // Only the first syncframe. All three coupled strategies use index 0.
+    const FRAME: &[u8] = &[
+        0x0b, 0x77, 0x00, 0x27, 0x35, 0x87, 0xc0, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0xaa, 0x00,
+        0x00, 0x10, 0x10, 0x10, 0x04, 0x04, 0x04, 0x06, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f,
+        0x3e, 0x7c, 0xf9, 0xf7, 0xfc, 0xea, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf1,
+        0xff, 0x3a, 0xbe, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0x7f, 0xce, 0xa0, 0x1b,
+        0x5b, 0x00, 0xda, 0xd8, 0x06, 0xd6, 0xc0, 0x36, 0xb6, 0x01, 0xb5, 0xb0, 0x0d, 0xad, 0x80,
+        0x00, 0x00, 0x00, 0x14, 0x33,
+    ];
+    // Same audio blocks, repacked with expstre=1 (D15, then five reuses)
+    // and a left-channel SPX attenuation code of 4. Frame size and CRC
+    // updated. Independently verified to produce identical PCM with FFmpeg.
+    const BLOCKS: &[u8] = &[
+        0x0b, 0x77, 0x00, 0x2b, 0x35, 0x87, 0xc2, 0x00, 0x60, 0x54, 0x00, 0x00, 0x00, 0x08, 0x00,
+        0x05, 0x52, 0x40, 0x00, 0x01, 0x01, 0x01, 0x00, 0x40, 0x40, 0x40, 0x63, 0xe7, 0xcf, 0x9f,
+        0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xcf, 0x9f, 0x7f, 0xce, 0xaf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3,
+        0xe7, 0xcf, 0x9f, 0x1f, 0xf3, 0xab, 0xe7, 0xcf, 0x9f, 0x3e, 0x7c, 0xf9, 0xf3, 0xe7, 0xc7,
+        0xfc, 0xea, 0x01, 0xb5, 0xb0, 0x0d, 0xad, 0x80, 0x6d, 0x6c, 0x03, 0x6b, 0x60, 0x1b, 0x5b,
+        0x00, 0xda, 0xd8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa4, 0xf9,
+    ];
+    let check = |data: &'static [u8], fields: &[(&str, &str)]| {
+        let r = Decoder::new().inspect_eac3(Bytes::from_static(data));
+        let decoded = r.parsed.unwrap();
+        assert_eq!(decoded, Decoder::new().decode_eac3(data).unwrap());
+        coverage(&r.tree, data.len());
+        for &(path, expected) in fields {
+            let node = r.tree.find_by_path(&format!("audfrm.{path}")).unwrap();
+            let field = path.rsplit('.').next().unwrap();
+            assert_eq!(
+                node.desc.key,
+                format!("codec-ac3/enhanced_audio_frame@1.{field}")
+            );
+            assert_eq!(node.value_info().unwrap().label, expected);
+        }
+        decoded.blocks
+    };
+    let frame = check(
+        FRAME,
+        &[
+            ("frmcplexpstr", "D15 R R R R R"),
+            ("lfe[0].lfeexpstr", "D15"),
+            ("lfe[1].lfeexpstr", "Reuse"),
+        ],
+    );
+    let blocks = check(
+        BLOCKS,
+        &[
+            ("exponents[0].cplexpstr", "D15"),
+            ("exponents[1].cplexpstr", "Reuse"),
+            (
+                "attenuation[0].spxattencod",
+                "0.793700526, 0.629960525, 0.500000000",
+            ),
+        ],
+    );
+    // CRC2 seeds the decoder's dither noise and changes with the packing.
+    // Compare the effective strategies and allocations across encodings.
+    assert_eq!(blocks.len(), frame.len());
+    for (a, b) in blocks.iter().zip(&frame) {
+        assert_eq!(a.coupling, b.coupling);
+        assert_eq!(a.channels, b.channels);
+    }
+}
+
+#[test]
 fn six_block_strategy_and_allocation_codes_use_the_decoder_tables() {
     let r = Decoder::new().inspect_eac3(Bytes::from(silent_frame(0, 3, 0)));
     assert_eq!(r.parsed.unwrap().blocks.len(), 6);

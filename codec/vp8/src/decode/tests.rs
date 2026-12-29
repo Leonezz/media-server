@@ -28,6 +28,50 @@ fn request<'a, 'b>(
 }
 
 #[test]
+fn segmentation_and_intra_subblocks_use_the_coded_modes() {
+    // cwebp -s 32 16 -q 35 -m 6, VP8 chunk only. Y is 16 in the left
+    // macroblock and a horizontal ramp (16 + 15*x) in the right. U/V 128.
+    let data = &[
+        0x50, 0x03, 0x00, 0x9d, 0x01, 0x2a, 0x20, 0x00, 0x10, 0x00, 0x3f, 0x01, 0x72, 0xb0, 0x50,
+        0x2b, 0x27, 0x24, 0xa2, 0xb0, 0x08, 0x01, 0x60, 0x20, 0x09, 0x69, 0x00, 0x01, 0x1e, 0xeb,
+        0x36, 0xca, 0xb3, 0x7a, 0xc0, 0x00, 0xfe, 0xfd, 0x99, 0x8c, 0xe4, 0x9d, 0xa4, 0xde, 0x37,
+        0x27, 0x7c, 0x68, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let plain = Decoded::decode_with_exact(
+        data.as_slice(),
+        request(&mut Decoder::new(), 0, &mut || false),
+    )
+    .unwrap();
+    let report = Decoded::inspect_slice_with(data, request(&mut Decoder::new(), 0, &mut || false));
+    let frame = report.parsed.unwrap();
+    assert_eq!(frame.header, plain.header);
+    let a = plain.picture.unwrap();
+    let b = frame.picture.unwrap();
+    for component in [Component::Y, Component::U, Component::V] {
+        assert_eq!(a.plane(component).samples(), b.plane(component).samples());
+    }
+    let mode = report
+        .tree
+        .find_by_path("segmentation.segment_feature_mode")
+        .unwrap();
+    assert_eq!(
+        mode.desc.key,
+        "codec-vp8/vp8_frame_syntax@1.segment_feature_mode"
+    );
+    assert_eq!(mode.value, SyntaxValue::Bool(true));
+    assert_eq!(mode.value_info().unwrap().label, "Absolute");
+    for (i, label) in [(0, "B_DC_PRED"), (1, "B_TM_PRED")] {
+        let node = report
+            .tree
+            .find_by_path(&format!("macroblock[0].b_mode[{i}]"))
+            .unwrap();
+        assert_eq!(node.desc.key, "codec-vp8/vp8_frame_syntax@1.b_mode");
+        assert_eq!(node.value, SyntaxValue::UInt(i));
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
+}
+
+#[test]
 fn traced_key_and_inter_are_the_same_decode_including_references() {
     let mut normal = Decoder::new();
     let mut traced = Decoder::new();

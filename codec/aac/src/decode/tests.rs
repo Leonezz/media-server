@@ -388,6 +388,39 @@ fn pair(cb_left: u64, cb_right: u64, mask: u64) -> Bytes {
 }
 
 #[test]
+fn only_the_second_noise_band_uses_the_huffman_delta() {
+    let mut b = MsbBitWriter::new();
+    put(&mut b, 7, 0); // SCE, tag 0
+    put(&mut b, 8, 180);
+    put(&mut b, 11, 4); // two long-window bands, no prediction
+    put(&mut b, 4, 13); // NOISE_HCB
+    put(&mut b, 5, 2);
+    put(&mut b, 9, 256); // first PNS band, zero PCM delta
+    put(&mut b, 1, 0); // second PNS band, Huffman delta zero
+    put(&mut b, 3, 0); // no pulse, TNS or gain control
+    let bytes = finish(b);
+    let plain = Decoder::new(config(1, false))
+        .decode(bytes.clone())
+        .unwrap();
+    let traced = Decoder::new(config(1, false))
+        .decode_inspected(bytes.clone())
+        .unwrap();
+    assert_eq!(plain.pcm, traced.pcm);
+    assert_eq!(plain.channels, traced.channels);
+    let tree = traced.tree.unwrap();
+    check_tree(&tree, bytes.len());
+    let first = tree.find_by_path("sfb[0].dpcm_noise_nrg").unwrap();
+    let second = tree.find_by_path("sfb[1].hcod_noise_nrg").unwrap();
+    assert_eq!(first.span.end, second.span.start);
+    assert_eq!(second.span.wire_bits(), 1);
+    assert_eq!(
+        second.desc.key,
+        "codec-aac/individual_channel@1.hcod_noise_nrg"
+    );
+    assert_eq!(second.value_info().unwrap().label, "0");
+}
+
+#[test]
 fn same_stereo_mask_drives_three_distinct_reconstruction_tools() {
     for (left, right, expected) in [(1, 1, [1.5, 0.5]), (1, 14, [1., 1.]), (1, 15, [1., -1.])] {
         let bytes = pair(left, right, 1);

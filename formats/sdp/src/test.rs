@@ -377,6 +377,32 @@ mod tests {
     }
 
     #[test]
+    fn session_bandwidth_resolves_the_modifier_separately_from_the_limit() {
+        use crate::session::SDPBandwidthType;
+        use wire_codec::{TextInspect, ValueKey};
+
+        let text = concat!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\n",
+            "b=AS:128\r\nb=X-AS:64\r\nt=0 0\r\n",
+        );
+        let report = Sdp::inspect_text(text);
+        let session = report.parsed.unwrap();
+        assert_eq!(session.to_string(), Sdp::parse(text).unwrap().to_string());
+        let limit = &session.bandwidth_information[0];
+        assert!(matches!(limit.bw_type, SDPBandwidthType::AS));
+        assert_eq!(limit.bandwidth, 128);
+        let node = |path| report.tree.find_by_path(path).unwrap();
+        let modifier = node("bandwidth_information[0].bw_type");
+        assert_eq!(&text[modifier.span.byte_range()], "AS");
+        assert_eq!(modifier.value_info().unwrap().key, ValueKey::Text("AS"));
+        let amount = node("bandwidth_information[0].bandwidth");
+        assert_eq!(&text[amount.span.byte_range()], "128");
+        let other = node("bandwidth_information[1].bw_type");
+        assert_eq!(&text[other.span.byte_range()], "X-AS");
+        assert!(other.value_info().is_none());
+    }
+
+    #[test]
     fn attribute_names_distinguish_deprecated_and_registered_extensions() {
         use wire_codec::{TextInspect, ValueStatus};
 

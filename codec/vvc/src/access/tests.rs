@@ -119,6 +119,26 @@ fn vtm_access_units_keep_original_nal_ranges_and_commit_only_complete_pictures()
         );
         for (n, range) in au.units() {
             assert_eq!(VvcNalUnit::decode_exact(&VTM[range.clone()]).unwrap(), *n);
+            if n.header().nal_unit_type.is_vcl() {
+                let ctx = VvcSliceContext {
+                    config: au.config(),
+                    picture_header: None,
+                    kind: n.header().nal_unit_type,
+                    temporal_id: au.temporal_id(),
+                };
+                let slice = VvcSliceHeader::inspect_bytes_with(n.payload().clone(), ctx);
+                assert_eq!(slice.parsed.unwrap(), au.slices()[0]);
+                assert_coverage(&slice.tree, n.payload().len());
+                let code = slice.tree.find_by_path("ebsp.rbsp.sh_slice_type");
+                if i == 0 {
+                    assert!(code.is_none()); // I is inferred for the initial IDR.
+                } else {
+                    let code = code.unwrap();
+                    assert_eq!(code.desc.key, "codec-vvc/slice_layer_rbsp@1.sh_slice_type");
+                    assert_eq!(code.value, SyntaxValue::UInt(1));
+                    assert_eq!(code.value_info().unwrap().label, "P");
+                }
+            }
         }
     }
     let all: Vec<_> = pictures

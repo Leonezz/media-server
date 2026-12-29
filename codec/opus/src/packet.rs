@@ -924,6 +924,14 @@ mod tests {
             assert_eq!(summary.frame_count.get(), 2);
             assert_eq!(summary.packing, plain.packing);
 
+            for (field, label) in [("config", "SilkNb10Ms"), ("s", "Mono")] {
+                let node = report
+                    .tree
+                    .find_by_path(&format!("toc.bits.{field}"))
+                    .unwrap();
+                assert_eq!(node.desc.key, format!("codec-opus/opus_toc@1.{field}"));
+                assert_eq!(node.value_info().unwrap().label, label);
+            }
             let code = report.tree.find_by_path("toc.bits.c").unwrap();
             assert_eq!(code.value, SyntaxValue::UInt(2));
             let info = code.value_info().unwrap();
