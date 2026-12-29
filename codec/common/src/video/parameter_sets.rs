@@ -940,6 +940,229 @@ mod tests {
     }
 
     #[test]
+    fn hevc_record_matches_the_picture_snapshot_in_both_pps_orders() {
+        use codec_hevc::params::HevcPpsId;
+
+        // This sample invalidates PPS 0 before the first base picture and
+        // restores it afterwards. PPS 1 must survive both operations.
+        let (VideoConfig::Hevc(config), sample, picture) = hevc_recovery() else {
+            unreachable!()
+        };
+        let other = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            ..Default::default()
+        };
+        let bytes = other.to_nalu().encode_to_bytes().unwrap();
+        for position in [0, 1] {
+            let mut record = config.hvcc.clone().unwrap();
+            let array = record
+                .arrays
+                .iter_mut()
+                .find(|a| a.nal_unit_type == HevcNaluType::PpsNut)
+                .unwrap();
+            array.nalus.insert(position, bytes.clone());
+            let base = VideoConfig::try_from(record).unwrap();
+            let mut plain = InbandParameterSets::from_config(&base).unwrap();
+            let mut observed = plain.clone();
+            let mut snapshots = Vec::new();
+            let updated = observed
+                .observe_with(&base, &sample, |event| {
+                    if let ParameterEvent::Snapshot {
+                        phase,
+                        sets: ParameterSetsRef::Hevc(sets),
+                    } = event
+                    {
+                        snapshots.push((phase, sets.clone()));
+                    }
+                })
+                .unwrap()
+                .expect("PPS 1 is still active");
+            assert!(updated.same_decoder_config(&plain.observe(&base, &sample).unwrap().unwrap()));
+            assert_state(&observed, &plain);
+            let [(Prefix, current), (Tail, deferred)] = snapshots.as_slice() else {
+                panic!("expected one snapshot on each side of the picture")
+            };
+            assert!(current.decoder_parameters(0).is_none());
+            assert!(deferred.decoder_parameters(0).is_some());
+            let VideoConfig::Hevc(config) = updated else {
+                unreachable!()
+            };
+            let rebuilt = HevcParameterSets::from_hvcc(config.hvcc.as_ref().unwrap());
+            assert!(rebuilt.decoder_parameters(0).is_none());
+            assert_eq!(
+                rebuilt.decoder_parameters(1).unwrap().pps,
+                current.decoder_parameters(1).unwrap().pps
+            );
+            assert_eq!(config.pps, Some(other));
+
+            let recovered = observed
+                .observe_with(&base, &picture, |_| {})
+                .unwrap()
+                .unwrap();
+            assert!(recovered.same_decoder_config(&base));
+            assert!(
+                recovered.same_decoder_config(&plain.observe(&base, &picture).unwrap().unwrap())
+            );
+            assert_state(&observed, &plain);
+        }
+    }
+
+    #[test]
+    fn hevc_unmanaged_pps_defers_missing_sps_across_both_picture_boundaries() {
+        use codec_hevc::params::HevcSpsId;
+
+        let (VideoConfig::Hevc(config), _, VideoFrameUnit::Hevc { mut nal_units }) =
+            hevc_recovery()
+        else {
+            unreachable!()
+        };
+        let picture = nal_units.pop().unwrap();
+        let mut sequence = config.sps.unwrap();
+        let original = sequence.to_nalu();
+        let mut truncated = original.clone();
+        truncated.payload.truncate(truncated.payload.len() - 1);
+        assert_eq!(HevcSps::from_nalu(&truncated).unwrap(), sequence);
+        sequence.sps_id = HevcSpsId::try_new(1).unwrap();
+        let primary = HevcPps {
+            sps_id: sequence.sps_id,
+            ..Default::default()
+        };
+        let mut record = config.hvcc.unwrap();
+        record.arrays[0]
+            .nalus
+            .push(sequence.to_nalu().encode_to_bytes().unwrap());
+        record.arrays[1].nalus = vec![primary.to_nalu().encode_to_bytes().unwrap(), EXTENSION_PPS];
+        let base = VideoConfig::try_from(record).unwrap();
+        let mut plain = InbandParameterSets::from_config(&base).unwrap();
+        let mut observed = plain.clone();
+        let slot = ParameterKey::new(ParameterKind::Sps, 0);
+        use ParameterEffect::{Installed, Invalidated};
+        // A missing dependency must commit the invalidation. A tail becomes
+        // visible at the following prefix even without a new declaration.
+        for (nal_units, publish, change, boundaries) in [
+            (
+                vec![truncated.clone(), picture.clone()],
+                false,
+                Some((Prefix, 0, Invalidated(slot))),
+                vec![Prefix],
+            ),
+            (
+                vec![picture.clone(), original.clone()],
+                false,
+                Some((Tail, 1, Installed(slot))),
+                vec![Tail],
+            ),
+            (
+                vec![picture.clone(), truncated],
+                true,
+                Some((Tail, 1, Invalidated(slot))),
+                vec![Prefix, Tail],
+            ),
+            (vec![picture.clone()], false, None, vec![Prefix]),
+            (
+                vec![original, picture.clone()],
+                true,
+                Some((Prefix, 0, Installed(slot))),
+                vec![Prefix],
+            ),
+            (vec![picture], false, None, vec![]),
+        ] {
+            let sample = VideoFrameUnit::Hevc { nal_units };
+            let mut changes = Vec::new();
+            let mut snapshots = Vec::new();
+            let actual = observed
+                .observe_with(&base, &sample, |event| match event {
+                    ParameterEvent::Change {
+                        phase,
+                        ordinal,
+                        effect,
+                    } => changes.push((phase, ordinal, effect)),
+                    ParameterEvent::Snapshot {
+                        phase,
+                        sets: ParameterSetsRef::Hevc(sets),
+                    } => {
+                        assert_eq!(sets.decoder_parameters(0).unwrap().sequence, &sequence);
+                        assert!(sets.decoder_parameters(1).is_none());
+                        snapshots.push(phase);
+                    }
+                    _ => unreachable!(),
+                })
+                .unwrap();
+            let unobserved = plain.observe(&base, &sample).unwrap();
+            assert_state(&observed, &plain);
+            assert_eq!(changes, change.as_slice());
+            assert_eq!(snapshots, boundaries);
+            for outcome in [actual, unobserved] {
+                assert_eq!(outcome.is_some(), publish);
+                if let Some(updated) = outcome {
+                    assert!(updated.same_decoder_config(&base));
+                }
+            }
+        }
+    }
+
+    // PPS 1 -> SPS 0 with a POC reset extension that the slice decoder cannot install.
+    const EXTENSION_PPS: Bytes = Bytes::from_static(&[0x44, 1, 0x51, 0x7d, 0x60, 0x45, 0x40, 0xa8]);
+
+    #[test]
+    fn hevc_unmanaged_pps_cannot_hide_an_active_primary_or_select_its_own_sps() {
+        use codec_hevc::{
+            params::{HevcPpsId, HevcSpsId},
+            ptl::HevcLevel,
+        };
+
+        let (VideoConfig::Hevc(config), sample, picture) = hevc_recovery() else {
+            unreachable!()
+        };
+        let mut sequence = config.sps.unwrap();
+        sequence.sps_id = HevcSpsId::try_new(1).unwrap();
+        sequence.profile_tier_level.general.general_level_idc = HevcLevel::L5_0;
+        let active = HevcPps {
+            pps_id: HevcPpsId::try_new(63).unwrap(),
+            sps_id: sequence.sps_id,
+            ..Default::default()
+        };
+        let active_raw = active.to_nalu().encode_to_bytes().unwrap();
+        for position in [1, 2] {
+            let mut record = config.hvcc.clone().unwrap();
+            record.arrays[0]
+                .nalus
+                .push(sequence.to_nalu().encode_to_bytes().unwrap());
+            record.arrays[1].nalus.push(active_raw.clone());
+            record.arrays[1].nalus.insert(position, EXTENSION_PPS);
+            let base = VideoConfig::try_from(record).unwrap();
+            let mut plain = InbandParameterSets::from_config(&base).unwrap();
+            let mut observed = plain.clone();
+            let updated = observed
+                .observe_with(&base, &sample, |_| {})
+                .unwrap()
+                .expect("active PPS 63");
+            assert!(updated.same_decoder_config(&plain.observe(&base, &sample).unwrap().unwrap()));
+            assert_state(&plain, &observed);
+            let VideoConfig::Hevc(next) = &updated else {
+                unreachable!()
+            };
+            let hvcc = next.hvcc.as_ref().unwrap();
+            assert_eq!(next.pps, Some(active));
+            assert_eq!(next.sps.as_ref(), Some(&sequence));
+            assert_eq!(hvcc.profile_tier_level, sequence.profile_tier_level.general);
+            assert_eq!(hvcc.arrays[1].nalus, [active_raw.clone(), EXTENSION_PPS]);
+            assert!(
+                VideoConfig::try_from(hvcc.clone())
+                    .unwrap()
+                    .same_decoder_config(&updated)
+            );
+            assert!(
+                observed
+                    .observe(&base, &picture)
+                    .unwrap()
+                    .unwrap()
+                    .same_decoder_config(&base)
+            );
+        }
+    }
+
+    #[test]
     fn missing_hvcc_preserves_the_delayed_recovery_for_retry() {
         let (base, recovery, picture) = hevc_recovery();
         let mut state = InbandParameterSets::from_config(&base).unwrap();
