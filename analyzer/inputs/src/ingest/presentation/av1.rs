@@ -15,10 +15,11 @@ use codec_av1::{
         read_tile_group, validate_header_copy,
     },
     obu::{Av1Obu, Av1ObuType},
-    seq::Av1SequenceHeader,
+    seq::{Av1OperatingPointIdc, Av1OperatingPointIndex, Av1SequenceHeader},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireCodecError, WireDecode, WireDecodeWith};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 #[derive(Debug, Clone, Copy)]
 struct Reference {
     picture: PictureId,
@@ -77,10 +78,17 @@ fn group_end(
     )
 }
 
+#[derive(Debug, Clone)]
+struct ActiveSequence {
+    header: Arc<Av1SequenceHeader>,
+    layers: Av1OperatingPointIdc,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Av1 {
+    operating_point: Option<Av1OperatingPointIndex>,
     sequences: HashMap<ConfigurationId, Arc<Av1SequenceHeader>>,
-    sequence: Option<Arc<Av1SequenceHeader>>,
+    sequence: Option<ActiveSequence>,
     slots: [Option<Slot>; 8],
     previous_frame_id: Option<u16>,
     open: Option<OpenPicture>,
@@ -144,6 +152,30 @@ impl Av1 {
 }
 
 impl Producers<Av1> {
+    pub(crate) fn new(selection: Option<(TrackId, Av1OperatingPointIndex)>) -> Self {
+        let mut result = Self::default();
+        if let Some((track, index)) = selection {
+            result
+                .tracks
+                .entry(track)
+                .or_default()
+                .algorithm
+                .operating_point = Some(index);
+        }
+        result
+    }
+
+    pub(crate) fn selected_operating_point(
+        &self,
+        track: TrackId,
+    ) -> Option<Av1OperatingPointIndex> {
+        let state = &self.tracks.get(&track)?.algorithm;
+        if state.sequences.is_empty() {
+            return None;
+        }
+        state.operating_point
+    }
+
     pub(crate) fn sequence(
         &self,
         track: TrackId,
@@ -213,7 +245,7 @@ impl Algorithm for Av1 {
         if let Some(unit) = units().find(|unit| unit.kind == crate::units::AV1_SEQUENCE_HEADER) {
             let raw = source.slice_bytes(unit.byte_range.clone())?;
             if let Ok(sequence) = Av1SequenceHeader::parse_payload(&raw) {
-                p.install(id, sequence);
+                p.install(id, sequence)?;
             }
         } else if let Some(unit) =
             units().find(|unit| unit.kind == crate::units::AV1_DECODER_CONFIG)
@@ -222,15 +254,25 @@ impl Algorithm for Av1 {
             if let Ok(Some(sequence)) = Av1CodecConfigurationRecord::decode_exact(raw)
                 .and_then(|record| record.parse_sequence_header())
             {
-                p.install(id, sequence);
+                p.install(id, sequence)?;
             }
         }
 
         Ok(())
     }
     fn process(p: &mut RecordProducer<'_, Self>, record: RecordContext<'_>) -> AnalyzerResult<()> {
-        if record.frame.kind == FrameKind::Unit {
+        if record.frame.kind == FrameKind::Unit || p.state.operating_point.is_some() {
             p.graph.no_display(record.frame.id);
+        }
+        // A container sync flag may describe an excluded layer. Only the
+        // first retained picture can establish a restart for this record.
+        if p.state.operating_point.is_some()
+            && matches!(
+                p.graph.restart(record.frame.id),
+                Restart::Candidate | Restart::Dependent
+            )
+        {
+            p.graph.set_restart(record.frame.id, Restart::Filtered);
         }
         for unit in record.children().filter(|u| is_obu(u)) {
             p.av1(unit)?;
@@ -250,10 +292,27 @@ fn is_obu(u: &SubUnit) -> bool {
 }
 
 impl RecordProducer<'_, Av1> {
-    fn install(&mut self, id: ConfigurationId, sequence: Av1SequenceHeader) {
-        let sequence = Arc::new(sequence);
-        self.state.sequences.insert(id, sequence.clone());
-        self.state.sequence = Some(sequence);
+    fn install(&mut self, id: ConfigurationId, sequence: Av1SequenceHeader) -> AnalyzerResult<()> {
+        let layers = match self.state.operating_point {
+            Some(index) => {
+                sequence
+                    .select_operating_point(index)
+                    .ctx(crate::AnalyzerError::VideoSelection, |error| {
+                        frame!(
+                            "av1.select_operating_point",
+                            track = self.frame.track_id.0,
+                            record = self.frame.id.0
+                        )
+                        .with_reason(error.diagnostic())
+                    })?
+                    .idc
+            }
+            None => Av1OperatingPointIdc::ALL,
+        };
+        let header = Arc::new(sequence);
+        self.state.sequences.insert(id, header.clone());
+        self.state.sequence = Some(ActiveSequence { header, layers });
+        Ok(())
     }
 
     fn existing(&mut self, unit: SubUnitId, slot: u8, display_id: Option<u16>) {
@@ -287,14 +346,28 @@ impl RecordProducer<'_, Av1> {
             self.damage(vec![unit.id]);
             return Ok(());
         };
+        // AV1 §5.3.1 drops excluded OBUs before they can close an open
+        // frame, consume a reference, or refresh decoder state. Physical
+        // sub-units are still available through the recording index.
+        if self
+            .state
+            .sequence
+            .as_ref()
+            .is_some_and(|s| !s.layers.includes_obu(&obu.header))
+        {
+            return Ok(());
+        }
         match obu.header.obu_type {
             Av1ObuType::SequenceHeader => {
                 self.state.end_picture(self.graph);
                 match Av1SequenceHeader::from_obu(&obu) {
-                    Ok(sequence) if self.state.sequence.as_deref() != Some(&sequence) => {
+                    Ok(sequence)
+                        if self.state.sequence.as_ref().map(|s| s.header.as_ref())
+                            != Some(&sequence) =>
+                    {
                         self.state.reset_references(self.graph);
                         let id = self.configure(ConfigurationCause::SequenceHeader, vec![unit.id]);
-                        self.install(id, sequence);
+                        self.install(id, sequence)?;
                     }
                     Ok(_) => {}
                     Err(_) => self.damage(vec![unit.id]),
@@ -370,7 +443,10 @@ impl RecordProducer<'_, Av1> {
 
     fn av1_frame(&mut self, obu: &Av1Obu, unit: SubUnitId) {
         self.state.end_picture(self.graph);
-        let Some(sequence) = self.state.sequence.as_deref() else {
+        if self.graph.restart(self.frame.id) == Restart::Filtered {
+            self.graph.set_restart(self.frame.id, Restart::Dependent);
+        }
+        let Some(sequence) = self.state.sequence.as_ref().map(|s| s.header.as_ref()) else {
             self.graph
                 .set_restart(self.frame.id, Restart::MissingConfiguration);
             self.push(
@@ -465,6 +541,16 @@ impl RecordProducer<'_, Av1> {
                 }
             }
         };
+        if self.state.operating_point.is_some()
+            && picture.key
+            && picture.show
+            && self
+                .graph
+                .actions_for_record(self.frame.id)
+                .all(|a| matches!(a.kind, ActionKind::Configure(_)))
+        {
+            self.graph.set_restart(self.frame.id, Restart::Candidate);
+        }
         let original = if obu.header.obu_type == Av1ObuType::FrameHeader {
             // Keep the clock on the sample, but do not navigate to an
             // incomplete picture. A completed show action sets it to true.

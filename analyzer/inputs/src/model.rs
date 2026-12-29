@@ -32,8 +32,7 @@ impl Inputs {
     }
 
     pub fn from_source(source: ByteSource, format: InputFormat) -> AnalyzerResult<AnalysisSession> {
-        let draft = ingest::ingest_source(&source, format)?;
-        SessionBuilder::new(format, SessionOrigin::Recording).finish(source, draft)
+        RecordingOptions::default().index_source(source, format)
     }
 
     /// Construct a complete [`AnalysisSession`] from pre-assembled tracks, frames, packets, and
@@ -61,6 +60,68 @@ impl Inputs {
                 ..Default::default()
             },
         )
+    }
+}
+
+/// Immutable choices for a new recording index. The physical recording,
+/// its record IDs and OBU ranges are independent of the selected layer set.
+/// Each build owns a fresh source identity and new codec state.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RecordingOptions {
+    pub(crate) av1: Option<(TrackId, codec_av1::seq::Av1OperatingPointIndex)>,
+}
+
+impl RecordingOptions {
+    /// Apply this index to every sequence of the selected AV1 track.
+    /// Other tracks and unselected recordings retain their complete graph.
+    pub fn with_av1_operating_point(
+        self,
+        track: TrackId,
+        index: codec_av1::seq::Av1OperatingPointIndex,
+    ) -> Self {
+        Self {
+            av1: Some((track, index)),
+        }
+    }
+
+    pub fn index_source(
+        self,
+        source: ByteSource,
+        format: InputFormat,
+    ) -> AnalyzerResult<AnalysisSession> {
+        let draft = ingest::ingest_source(&source, format)?;
+        self.finish(source, format, draft, &mut ())
+    }
+
+    pub(crate) fn builder(self, format: InputFormat) -> SessionBuilder {
+        SessionBuilder::with_analyzers(
+            format,
+            SessionOrigin::Recording,
+            crate::index::analyzers_for(self),
+        )
+    }
+
+    /// Index records already demuxed by the host, including local playlists.
+    pub fn finish(
+        self,
+        source: ByteSource,
+        format: InputFormat,
+        draft: ingest::IngestDraft,
+        observer: &mut dyn crate::IndexObserver,
+    ) -> AnalyzerResult<AnalysisSession> {
+        let session = self
+            .builder(format)
+            .finish_observed(source, draft, observer)?;
+        self.checked(session)
+    }
+
+    pub(crate) fn checked(self, session: AnalysisSession) -> AnalyzerResult<AnalysisSession> {
+        if let Some((track, _)) = self.av1
+            && ingest::av1::selected_operating_point(&session, track).is_none()
+        {
+            return Err(crate::AnalyzerError::MissingVideoConfiguration { track: track.0 });
+        }
+        Ok(session)
     }
 }
 

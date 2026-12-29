@@ -1,7 +1,7 @@
 use codec_av1::{
     errors::Av1CodecResult,
     obu::{Av1Obu, Av1ObuStream, Av1ObuType},
-    seq::Av1SequenceState,
+    seq::{Av1OperatingPointIndex, Av1SequenceState},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode};
@@ -18,18 +18,30 @@ use crate::{
     source::ByteSource,
 };
 
+use super::presentation::{Av1, Producers};
+
+fn producer(session: &crate::AnalysisSession) -> Option<&Producers<Av1>> {
+    let analyzer = session.builtin()?.analyzers.video(crate::codecs::AV1_ID)?;
+    (analyzer as &dyn std::any::Any).downcast_ref()
+}
+
+/// A track's explicit selection, validated at each sequence change.
+/// The mask belongs to the sequence at the requested configuration.
+pub fn selected_operating_point(
+    session: &crate::AnalysisSession,
+    track: TrackId,
+) -> Option<Av1OperatingPointIndex> {
+    producer(session)?.selected_operating_point(track)
+}
+
 /// The validated sequence active at this configuration, even if the
 /// track switched sequences later or began with an av1C record.
 pub fn sequence(
     session: &crate::AnalysisSession,
     id: ConfigurationId,
 ) -> Option<&codec_av1::seq::Av1SequenceHeader> {
-    use super::presentation::{Av1, Producers};
     let track = session.presentation().configuration(id)?.track;
-    let analyzer = session.builtin()?.analyzers.video(crate::codecs::AV1_ID)?;
-    (analyzer as &dyn std::any::Any)
-        .downcast_ref::<Producers<Av1>>()?
-        .sequence(track, id)
+    producer(session)?.sequence(track, id)
 }
 
 // Preserve the original public entry point for downstream callers.

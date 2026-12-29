@@ -651,6 +651,8 @@
   "failure_unterminated": "Missing closing quote",
   "failure_uri": "Invalid local file URI",
   "failure_value": "Expected a comparison value",
+  "failure_video_configuration": "Track #%{track} has no validated configuration for the selected video codec.",
+  "failure_video_selection": "The selected video layers are unavailable in this sequence.",
   "failure_write": "Cannot write the export file",
   "file_number": "File %{number}",
   "filter_after": " → SAO %{value} (%{delta}) · Net %{net}",

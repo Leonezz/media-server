@@ -104,7 +104,8 @@ pub(crate) struct Binding {
     pub codec: CodecKind,
     /// Only codecs carried by the streaming adapters have a common ID.
     pub common: Option<VideoCodecCommon>,
-    install: fn(&mut TrackAnalyzers, CodecId) -> Result<(), RegistrationError>,
+    install:
+        fn(&mut TrackAnalyzers, CodecId, crate::RecordingOptions) -> Result<(), RegistrationError>,
     create: fn() -> Box<dyn AccessUnits>,
     // None means no decoder exists, even if the container has no transport config.
     limit: Option<PreviewCheck>,
@@ -120,6 +121,7 @@ pub(crate) struct Binding {
 fn install<T: VideoAnalyzer + Default + Clone>(
     analyzers: &mut TrackAnalyzers,
     id: CodecId,
+    _options: crate::RecordingOptions,
 ) -> Result<(), RegistrationError> {
     analyzers.register_video(id, T::default())
 }
@@ -178,12 +180,16 @@ impl Bindings {
         self.0.iter().map(|b| &b.codec)
     }
 
-    pub fn install(self, into: &mut TrackAnalyzers) -> Result<(), RegistrationError> {
+    pub fn install(
+        self,
+        into: &mut TrackAnalyzers,
+        options: crate::RecordingOptions,
+    ) -> Result<(), RegistrationError> {
         // Only publish the complete set. A collision must not leave a
         // partly installed source, even when another provider precedes it.
         let mut candidate = into.clone();
         for (index, b) in self.0.iter().enumerate() {
-            (b.install)(&mut candidate, b.id())?;
+            (b.install)(&mut candidate, b.id(), options)?;
             if let Some(prior) = self.0[..index]
                 .iter()
                 .find(|other| b.common.is_some() && other.common == b.common)
