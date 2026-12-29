@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use codec_h26x::ParameterEffect;
+use codec_h26x::{ParameterEffect, ParameterPhase};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord, errors::H264CodecError,
     nalu::NalUnit, nalu_type::NALUType, slice::AvcParameterSets,
@@ -507,17 +507,6 @@ fn read_hevc_parameters<'a>(
     })
 }
 
-/// The boundary at which a parameter group is visible.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ParameterPhase {
-    /// Seeded from the selected decoder record.
-    Description,
-    /// Visible to the current picture, including a prior delayed update.
-    Prefix,
-    /// Follows the first picture NAL and applies to a later picture.
-    Tail,
-}
-
 /// Borrowed decoder tables. Clone the copy-on-write snapshot only if retained.
 #[derive(Clone, Copy)]
 pub enum ParameterSetsRef<'a> {
@@ -583,7 +572,12 @@ impl InbandAvcParameterSets {
         self.observe_with(base, nal_units, |_| {}, Ok)
     }
 
-    fn observe_with<T>(
+    /// Report candidate changes in application order, retaining the original
+    /// NAL ordinal across prefix and tail. A pending tail can publish a prefix
+    /// without a new change. Commit the observations only after this call and
+    /// the caller's enclosing transaction succeed, even when no record is
+    /// produced. A failed `finish_record` also rolls back both parameter groups.
+    pub fn observe_with<T>(
         &mut self,
         base: Option<&AvcDecoderConfigurationRecord>,
         nal_units: &[NalUnit],

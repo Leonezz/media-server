@@ -70,6 +70,47 @@ pub struct ParameterNal {
     pub effect: ParameterEffect,
 }
 
+/// The boundary at which a parameter group is visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParameterPhase {
+    /// Seeded from the selected decoder record.
+    Description,
+    /// Visible to the current picture, including a prior delayed update.
+    Prefix,
+    /// Follows the first picture NAL and applies to a later picture.
+    Tail,
+}
+
+/// One committed decision in application order. Each layer supplies its own
+/// source identity while preserving the codec decision and its positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterCommit<S> {
+    pub effect: ParameterEffect,
+    pub phase: ParameterPhase,
+    /// Receiver-local installation counter after this decision. Only
+    /// `Installed` advances it. Zero precedes all observed installations.
+    pub version: u64,
+    pub source: S,
+    /// NAL position only if the original input survives in this sample.
+    pub sample_ordinal: Option<usize>,
+    /// Flattened decoder record position of a surviving installation.
+    /// The record may have been published earlier with the same bytes.
+    pub config_ordinal: Option<usize>,
+}
+
+impl<S> ParameterCommit<S> {
+    pub fn map_source<T>(&self, f: impl FnOnce(&S) -> T) -> ParameterCommit<T> {
+        ParameterCommit {
+            effect: self.effect,
+            phase: self.phase,
+            version: self.version,
+            source: f(&self.source),
+            sample_ordinal: self.sample_ordinal,
+            config_ordinal: self.config_ordinal,
+        }
+    }
+}
+
 /// A partial parameter journal still covers every NAL preceding its first
 /// missing decision. The count refers to decisions, not intervening slices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
