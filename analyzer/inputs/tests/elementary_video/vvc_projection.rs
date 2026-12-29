@@ -218,6 +218,36 @@ fn a_malformed_following_picture_does_not_erase_an_already_delimited_physical_au
 }
 
 #[test]
+fn a_manifest_missing_from_the_first_selected_au_points_to_the_late_declaration() {
+    // A valid physical manifest first on layer 1, then repeated on layer 0. Extraction
+    // removes the first one, so only the selected stream violates D.8.2.
+    let manifest = |layer| [0, 0, 0, 1, layer, 0xb9, 200, 5, 0, 1, 0, 4, 1, 0x80];
+    let offsets: Vec<_> = wire_codec::nalu::find_annexb_nalu_ranges(GROUPED)
+        .map(|(range, _)| range.start)
+        .collect();
+    for end in [offsets[18], GROUPED.len()] {
+        let mut input = GROUPED[..end].to_vec();
+        input.splice(offsets[14]..offsets[14], manifest(0));
+        input.splice(offsets[11]..offsets[11], manifest(1));
+        let session = selected("0:0")
+            .open_source(
+                ByteSource::from_bytes("manifest.vvc", Bytes::from(input)),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let issue = session
+            .diagnostics
+            .iter()
+            .find(|e| e.code == "VVC_ASSEMBLY_INVALID")
+            .expect("late manifest in the selected layer");
+        assert_eq!(issue.frame_id, Some(FrameId(15)), "{issue:?}");
+        assert_eq!(issue.packet_id, Some(PacketId(15)));
+        assert!(session.sub_units[15].label.contains("assembly:"));
+        assert!(!session.sub_units[19].label.contains("assembly:"));
+    }
+}
+
+#[test]
 fn late_ilrp_failure_points_to_the_enhancement_vcl_across_both_flush_paths() {
     let end = wire_codec::nalu::find_annexb_nalu_ranges(ILRP)
         .nth(13)

@@ -389,6 +389,8 @@ impl VvcIndependentSubBitstream {
     /// Extract from one externally delimited input AU. Pass every returned
     /// NAL, in order, to the same assembler. Do not flush at removed pictures:
     /// §C.6 step 5 preserves surviving parameter sets for later pictures.
+    /// Use the physical splitter to check persistent declarations across
+    /// source AUs, including those removed from the selected OLS.
     pub fn extract_au<T>(
         &self,
         units: Vec<(VvcNalUnit, T)>,
@@ -424,6 +426,7 @@ impl VvcIndependentSubBitstream {
         check_au_size(units.len(), 0)?;
         let mut size = 0;
         let mut previous: Option<VvcNaluHeader> = None;
+        let mut all_idr = true;
         let mut pending_ph = None;
         let mut pending_prefix = None;
         let mut refresh = None;
@@ -483,6 +486,7 @@ impl VvcIndependentSubBitstream {
                 continue;
             }
             // Header-only input cannot prove a delayed GDR.
+            all_idr &= h.nal_unit_type.is_idr();
             contents.observe_vcl(h, false);
             let layer = h.nuh_layer_id;
             if self.observed[usize::from(layer.get())] & (1 << h.temporal_id()) == 0 {
@@ -533,9 +537,7 @@ impl VvcIndependentSubBitstream {
         }
         // This stand-alone entry has one source AU. Check its declarations
         // before dropping any NAL. The splitter owns the cross-AU history.
-        CvsDeclarations::default()
-            .check(units, true)
-            .map_err(|(_, e)| e)?;
+        CvsDeclarations::from_au(units, all_idr).map_err(|(_, e)| e)?;
         Ok(refresh)
     }
 }

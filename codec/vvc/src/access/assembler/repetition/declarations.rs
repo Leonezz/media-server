@@ -32,12 +32,26 @@ impl CvsDeclarations {
         start: bool,
     ) -> Result<(), (usize, VvcCodecError)> {
         if start {
-            *self = Self::default();
-            // Only the order within one NAL is constrained. Resolve the
-            // first AU's manifest before checking even its earliest prefix.
-            self.visit(units, true, true)?;
+            *self = Self::from_au(units, true)?;
+            Ok(())
+        } else {
+            self.visit(units, false, false)
         }
-        self.visit(units, start, false)
+    }
+
+    /// Resolve the manifest before even the first prefix in a different NAL.
+    /// An isolated non-IDR AU may omit a persistent manifest that requires
+    /// ignoring the prefix (D.8.2). Leave such comparisons to the CVS reader.
+    pub(in crate::access) fn from_au<T>(
+        units: &[(VvcNalUnit, T)],
+        first: bool,
+    ) -> Result<Self, (usize, VvcCodecError)> {
+        let mut current = Self::default();
+        current.visit(units, true, true)?;
+        if first || current.manifest.is_some() {
+            current.visit(units, true, false)?;
+        }
+        Ok(current)
     }
 
     fn visit<T>(

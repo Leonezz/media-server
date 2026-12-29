@@ -600,11 +600,12 @@ impl Selected {
     ) -> VvcCodecResult<()> {
         match &mut self.reader {
             Reader::Independent { reader, pending } => {
-                if let Some(au) = reader.finish_before(next).inspect_err(|_| {
-                    if let Some(previous) = pending {
-                        *at = SubUnitId((previous.end - 1) as u32);
-                    }
-                })? {
+                if let Some(previous) = pending {
+                    *at = SubUnitId((previous.end - 1) as u32);
+                }
+                if let Some(au) =
+                    reader.finish_before_tracked(next, |&source| *at = source, Err, |_| {})?
+                {
                     let previous = pending.take().expect("projected AU origin");
                     commit_vvc_group(draft, au, previous, &mut self.origins);
                 }
@@ -700,11 +701,17 @@ impl Selected {
         match &mut self.reader {
             Reader::Independent { reader, pending } => {
                 let group = pending.take()?;
-                match reader.finish() {
+                let mut at = SubUnitId((group.end - 1) as u32);
+                let mut terminal = None;
+                match reader.finish_tracked(
+                    |&source| at = source,
+                    Err,
+                    |source| terminal = source.copied(),
+                ) {
                     Ok(Some(au)) => commit_vvc_group(draft, au, group, &mut self.origins),
                     Ok(None) => return None,
                     Err(error) => {
-                        unresolved(draft, SubUnitId((group.end - 1) as u32), &error);
+                        unresolved(draft, terminal.unwrap_or(at), &error);
                         return None;
                     }
                 }

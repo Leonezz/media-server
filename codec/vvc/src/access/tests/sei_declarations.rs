@@ -104,6 +104,50 @@ fn manifest_checks_are_order_independent_and_respect_reserved_descriptions() {
 }
 
 #[test]
+fn independent_extraction_keeps_the_manifest_scope_of_the_checked_stream() {
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../../tests/vtm-grouped.vvc"
+    )))
+    .unwrap();
+    let mut units: Vec<_> = stream.units()[..18].iter().map(|n| n.nal.clone()).collect();
+    // The first AU suppresses all indications for payload type 4 (D.8.2).
+    // AU 1 has no repeated manifest and two different indications.
+    units.splice(
+        14..14,
+        [
+            prefix(0, indication(4, 0x26)),
+            prefix(0, indication(4, 0x27)),
+        ],
+    );
+    units.insert(6, prefix(0, manifest(&[(4, 4)])));
+    let survey: VvcLayerSurvey = units.iter().map(VvcNalUnit::header).collect();
+    let mut splitter = VvcAccessUnitSplitter::default();
+    let mut groups = vec![];
+    for (slot, unit) in units.into_iter().enumerate() {
+        if let Some(group) = splitter.push(unit, slot).unwrap() {
+            groups.push(group);
+        }
+    }
+    let last = splitter.finish().unwrap().unwrap();
+    assert_eq!(groups.len(), 1);
+    let first = groups.pop().unwrap();
+    let plan = survey
+        .select(
+            &first,
+            Some(VvcOperatingPoint::try_new(0, 0).unwrap()),
+            None,
+        )
+        .unwrap();
+    let mut reader = plan.assembler().unwrap();
+    for au in [first, last] {
+        for (nal, source) in plan.extract_au(au.into_units()).unwrap() {
+            assert!(reader.push(nal, source).unwrap().is_none());
+        }
+        assert!(reader.finish_access_unit().unwrap().is_some());
+    }
+}
+
+#[test]
 fn repeated_declarations_cross_nal_and_nesting_boundaries_before_selection() {
     let m = manifest(&[(4, 1)]);
     let a = indication(4, 0x26);
