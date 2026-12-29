@@ -3663,6 +3663,85 @@ fn resampled_gpm_uses_the_temporal_merge_list_before_sbcol() {
 }
 
 #[test]
+fn resampled_const6_follows_only_an_available_sbcol() {
+    // VTM 24.0, OLS 2. The signalled ColPic and affine syntax stay
+    // the same except for the index of Const6 in (685).
+    for (sbcol, hash) in [
+        (
+            true,
+            "a4df873369d02f31ae7b88946b2bf1d5b127d1dbf45811287c53fe1ab4e0fb8e",
+        ),
+        (
+            false,
+            "81ac6e384f24e5bea58e6fff4a5618dd289a02e6604b3d85769d857f002c7064",
+        ),
+    ] {
+        let aus = without_suffix_sei(&gpm::temporal_affine_upper(sbcol));
+        check_resampled_outputs(
+            &aus,
+            [
+                "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c",
+                hash,
+            ],
+            |i, middle, top| {
+                if i != 0 {
+                    return;
+                }
+                let (x, y) = if sbcol { (40, 16) } else { (48, 24) };
+                let centre = middle.block_map().unwrap().at(x, y).unwrap();
+                assert_eq!(centre.motion != InterMotion::NotInter, sbcol);
+                let vector = direct_vector(0);
+                let selected = if sbcol {
+                    [
+                        Some(Translation {
+                            ref_idx: 1,
+                            ..vector(-16, 0).unwrap()
+                        }),
+                        vector(16, 0),
+                    ]
+                } else {
+                    [vector(16, 128); 2]
+                };
+                assert_eq!(
+                    top.at(24, 0).unwrap().motion,
+                    InterMotion::Translational(selected)
+                );
+                for y in (0..32).step_by(4) {
+                    for x in (32..64).step_by(4) {
+                        assert_eq!(top.subblock_at(x, y), Some(selected));
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn resampled_const3_uses_the_bottom_right_corner_and_the_scaled_base() {
+    let aus = without_suffix_sei(&gpm::temporal_const3_upper(CHAIN_SBCOL));
+    check_resampled_outputs(
+        &aus,
+        [
+            "4bd6a13cc23c497272a95c9ae319a4d434be7b43276f1c18401a54fecbcc7f06",
+            "086a40a7c2454bd58737bbdc23e87c4099d0f65032b2a2ea9ee81b310b9f0a34",
+        ],
+        |_, _, top| {
+            let vector = direct_vector(0);
+            for y in (0..32).step_by(4) {
+                for (x, dx) in [(12, 28), (16, 20)] {
+                    assert_eq!(top.subblock_at(x, y), Some([vector(dx, 0), None]));
+                }
+            }
+            assert_eq!(top.subblock_at(32, 0), Some([vector(-12, 0); 2]));
+            assert_eq!(
+                top.at(0, 40).unwrap().motion,
+                InterMotion::Translational([vector(20, 0), None])
+            );
+        },
+    );
+}
+
+#[test]
 fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restart() {
     let good = without_suffix_sei(&gpm::mixed_temporal_dual_ciip_upper(true));
     let bad = without_suffix_sei(&gpm::shifted_temporal_dual_ciip_upper(true));

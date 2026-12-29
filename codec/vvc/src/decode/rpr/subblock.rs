@@ -273,7 +273,7 @@ pub(super) fn resampled_affine<R>(
     {
         return Err(DecodeError::InconsistentPicture);
     }
-    let affine = affine::resampled(walker, info, refs, prior)?;
+    let affine = affine::resampled(walker, info, refs, prior, false, None)?;
     Ok(Projection::Leaf(*info, Expected::ResampledAffine(affine)))
 }
 
@@ -346,6 +346,18 @@ pub(super) fn prepare<R: Copy>(
     if walker.sps().tool_flags.affine_enabled_flag
         && (central.is_none() || info.inter.merge_data.merge_subblock_idx != 0)
     {
+        if i.current_ref_long_term {
+            // §§8.5.5.2, 8.5.5.6. The direct lists already have their
+            // original LT marking. The bottom-right corner is independent
+            // of the centre used for SbCol. Keep the coded merge index.
+            let [_, fourth] = super::temporal::affine_corners(&i);
+            let prediction =
+                affine::resampled(walker, info, refs, projected, central.is_some(), fourth)?;
+            return Ok(Projection::Leaf(
+                *info,
+                Expected::ResampledAffine(prediction),
+            ));
+        }
         let (view, prediction) = affine::prepare(
             walker,
             refs,

@@ -139,14 +139,16 @@ impl Spatial {
     }
 }
 
-// No TMVP means neither SbCol nor the temporal fourth corner can
-// enter the list. Count both inherited slots before selecting the
-// spatial model. Identical CPMVs do not identify the candidate kind.
+// §8.5.5.2 (685). Count the available SbCol, inherited and constructed
+// candidates in order, including temporal models before spatial pairs.
+// Identical CPMVs do not identify the candidate kind.
 pub(super) fn resampled<R>(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,
     refs: &VvcSliceReferences<R>,
     prior: &ProjectedSbCol,
+    sb_col_available: bool,
+    fourth: Option<MvField>,
 ) -> Result<Affine> {
     if info.inter.non_merge.inter_affine_flag {
         return Affine::spatial_amvp(walker, refs, info);
@@ -154,29 +156,38 @@ pub(super) fn resampled<R>(
     let list = candidates(
         info,
         Spatial::read(walker, info, prior)?,
-        false,
-        None,
+        sb_col_available,
+        fourth,
         walker.sps().tool_flags.six_param_affine_enabled_flag,
         walker.cu_tool_flags().max_num_subblock_merge_cand,
     );
-    let (_, selected) = spatial_candidate(&list, info.inter.merge_data.merge_subblock_idx)?;
+    let (_, selected) = affine_candidate(
+        &list,
+        info.inter.merge_data.merge_subblock_idx,
+        fourth.is_some(),
+    )?;
     Affine::merge(walker, refs, selected)
 }
 
 // §§8.5.5.2, 8.5.5.5 and 8.5.5.6. RPR changes the sampling
 // grid, not the inherited control points. Preserve the neighbour's
 // full list identity, model and BCW just as for a native reference.
-fn spatial_candidate(
+fn affine_candidate(
     list: &SubblockMergeList,
     index: u32,
+    native_fourth: bool,
 ) -> Result<(SubblockMergeCandidateKind, AffineMergeCandidate)> {
     let (kind, selected) = list.pick(index).ok_or(DecodeError::InconsistentPicture)?;
-    if !matches!(kind, InheritedA | InheritedB | Const(1 | 5 | 6) | Zero) {
-        return Err(DecodeError::Unsupported(
-            "inter-layer temporal affine candidate",
-        ));
+    // (793–799). Const3 uses corners 0, 2 and 3. A projected list
+    // cannot substitute a different temporal corner at the same index.
+    if matches!(kind, InheritedA | InheritedB | Const(1 | 5 | 6) | Zero)
+        || (native_fourth && kind == Const(3))
+    {
+        return Ok((kind, selected));
     }
-    Ok((kind, selected))
+    Err(DecodeError::Unsupported(
+        "inter-layer temporal affine candidate",
+    ))
 }
 
 pub(super) fn prepare<R>(
@@ -279,7 +290,7 @@ fn dispatch(
     let coded = candidates(info, spatial, coded_sb, coded_br, six, max);
     let index = info.inter.merge_data.merge_subblock_idx;
     // Never exchange candidate kinds merely because their grids coincide.
-    let (kind, selected) = spatial_candidate(&coded, index)?;
+    let (kind, selected) = affine_candidate(&coded, index, false)?;
     let native = candidates(info, spatial, native_sb, native_br, six, max);
     let mut view = *info;
     if native.kinds[index as usize] != kind {
@@ -565,12 +576,56 @@ mod tests {
             assert_eq!(cand.cpmvs_l1.cpmvs, zero.cpmvs_l1.cpmvs);
         }
         for (i, kind) in [InheritedA, Const(5), Zero].into_iter().enumerate() {
-            assert_eq!(spatial_candidate(&list, i as u32).unwrap().0, kind);
+            assert_eq!(affine_candidate(&list, i as u32, false).unwrap().0, kind);
         }
         assert!(matches!(
-            spatial_candidate(&list, 5),
+            affine_candidate(&list, 5, false),
             Err(DecodeError::InconsistentPicture)
         ));
+    }
+
+    #[test]
+    fn a_native_temporal_corner_can_supply_const3_even_without_sbcol() {
+        let point = corner(Some(vector(32)));
+        let missing = corner(None);
+        for (corners, kind) in [
+            ([point, point, missing], Const(2)),
+            ([point, missing, point], Const(3)),
+            ([missing, point, point], Const(4)),
+        ] {
+            for sbcol in [false, true] {
+                let index = u32::from(sbcol);
+                let list = candidates(
+                    &cu(index),
+                    spatial(corners),
+                    sbcol,
+                    Some(vector(16)),
+                    true,
+                    5,
+                );
+                assert_eq!(list.pick(index).unwrap().0, kind);
+                assert!(matches!(
+                    affine_candidate(&list, index, false),
+                    Err(DecodeError::Unsupported(
+                        "inter-layer temporal affine candidate"
+                    ))
+                ));
+                let native = affine_candidate(&list, index, true);
+                if kind == Const(3) {
+                    let (_, selected) = native.unwrap();
+                    assert_eq!(selected.motion_model, Affine6Param);
+                    assert_eq!(selected.cpmvs_l0.cpmvs.map(|v| v.y), [32, 16, 32]);
+                    assert_eq!(list.pick(index + 1).unwrap().0, Const(6));
+                } else {
+                    assert!(matches!(
+                        native,
+                        Err(DecodeError::Unsupported(
+                            "inter-layer temporal affine candidate"
+                        ))
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

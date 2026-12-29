@@ -763,9 +763,11 @@ fn replay_weighted_upper(
     let s = open("weighted.vvc", ended(&without_hashes(data)));
     let frames = assemblies(&s).unwrap().frames();
     let mut cursor = playback().video();
-    let last = ready(&mut cursor, &s, 8);
+    assert!(matches!(frames.len(), 3 | 9));
+    let last_index = frames.len() - 1;
+    let last = ready(&mut cursor, &s, last_index);
     let mut hash = Sha256::new();
-    for i in [2, 5, 8] {
+    for i in (2..=last_index).step_by(3) {
         let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
             panic!("missing weighted upper PU {i}")
         };
@@ -780,7 +782,7 @@ fn replay_weighted_upper(
         check(i, [frames[i - 2].record, frames[i - 1].record], units);
     }
     assert_eq!(format!("{:x}", hash.finalize()), expected);
-    assert_eq!(ready(&mut cursor, &s, 8), last);
+    assert_eq!(ready(&mut cursor, &s, last_index), last);
 }
 
 #[test]
@@ -963,6 +965,74 @@ fn weighted_colpic_preserves_both_base_slots_for_sbcol_after_ciip_or_gpm() {
             );
         });
     }
+}
+
+#[test]
+fn temporal_affine_candidates_keep_their_actual_reference_layers() {
+    for (sbcol, hash) in [
+        (
+            true,
+            "a4df873369d02f31ae7b88946b2bf1d5b127d1dbf45811287c53fe1ab4e0fb8e",
+        ),
+        (
+            false,
+            "81ac6e384f24e5bea58e6fff4a5618dd289a02e6604b3d85769d857f002c7064",
+        ),
+    ] {
+        replay_weighted_upper(
+            &gpm::temporal_affine_upper(sbcol),
+            hash,
+            |i, [base, middle], units| {
+                if i != 2 {
+                    return;
+                }
+                let slots = if sbcol {
+                    [(middle, 1, -16, 0), (base, 0, 16, 0)]
+                } else {
+                    [(base, 0, 16, 128); 2]
+                };
+                let pair = slots.map(|(record, slot, dx_16, dy_16)| {
+                    Some(SpatialTranslation {
+                        source: ReferenceSource::Coded(record),
+                        poc: 0,
+                        slot,
+                        dx_16,
+                        dy_16,
+                    })
+                });
+                assert_eq!(
+                    units.at(24, 0).unwrap().motion,
+                    SpatialMotion::Translational(pair)
+                );
+                assert_eq!(units.subblock_at(32, 0).unwrap().vectors, pair);
+            },
+        );
+    }
+    replay_weighted_upper(
+        &gpm::temporal_const3_upper(CHAIN_SBCOL),
+        "086a40a7c2454bd58737bbdc23e87c4099d0f65032b2a2ea9ee81b310b9f0a34",
+        |_, [base, middle], units| {
+            let mv = |id, dx_16| {
+                Some(SpatialTranslation {
+                    source: ReferenceSource::Coded(id),
+                    poc: 0,
+                    slot: 0,
+                    dx_16,
+                    dy_16: 0,
+                })
+            };
+            for (x, dx) in [(12, 28), (16, 20)] {
+                assert_eq!(
+                    units.subblock_at(x, 0).unwrap().vectors,
+                    [mv(base, dx), None]
+                );
+            }
+            assert_eq!(
+                units.subblock_at(32, 0).unwrap().vectors,
+                [mv(base, -12), mv(middle, -12)]
+            );
+        },
+    );
 }
 
 #[test]

@@ -166,7 +166,10 @@ impl Sampler<'_> {
             let candidate = temporal_merge(t.motion(0, 0)?[0], t.motion(1, 0)?[0]);
             return Geometric::resampled(walker, info, refs, candidate);
         }
-        if tools.sbtmvp_enabled_flag && merge.merge_subblock_flag && merge.merge_subblock_idx == 0 {
+        if tools.sbtmvp_enabled_flag
+            && merge.merge_subblock_flag
+            && (merge.merge_subblock_idx == 0 || tools.affine_enabled_flag)
+        {
             return subblock::prepare(walker, refs, info, t.input, &self.projected_sbcol);
         }
         Err(DecodeError::Unsupported(
