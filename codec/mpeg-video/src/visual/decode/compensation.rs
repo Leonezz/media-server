@@ -5,7 +5,7 @@
 mod quarter;
 
 use super::motion::{LumaPrecision, Motion, Vector};
-use crate::raster::{Grid, Image, MB, MacroblockMut, Parity, Plane, Rounding, Samples, Scan};
+use crate::raster::{Address, Grid, Image, MB, MacroblockMut, Plane, Rounding, Samples, Scan};
 use codec_dct::SIDE;
 
 struct Reference<'a> {
@@ -93,25 +93,83 @@ impl Filter {
     }
 }
 
-pub(super) fn predict(
-    target: &mut MacroblockMut<'_>,
-    image: &Image,
-    motion: Motion,
-    precision: LumaPrecision,
-    rounding: Rounding,
-) {
-    let at = target.address();
-    let chroma = motion.chroma(precision);
-    for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+pub(super) enum Prediction<'a> {
+    Single(&'a Image, Motion, Rounding),
+    Interpolated {
+        past: &'a Image,
+        forward: Motion,
+        future: &'a Image,
+        backward: Motion,
+    },
+}
+
+impl Prediction<'_> {
+    pub(super) fn apply(self, target: &mut MacroblockMut<'_>, precision: LumaPrecision) {
+        let at = target.address();
+        let (first, second, rounding) = match self {
+            Self::Single(image, motion, rounding) => {
+                (Source::new(image, motion, precision), None, rounding)
+            }
+            Self::Interpolated {
+                past,
+                forward,
+                future,
+                backward,
+            } => (
+                Source::new(past, forward, precision),
+                Some(Source::new(future, backward, precision)),
+                Rounding::Up,
+            ),
+        };
+        for plane in [Plane::Luma, Plane::Cb, Plane::Cr] {
+            let mut pixels = first.plane(at, plane, precision, rounding);
+            if let Some(second) = &second {
+                // Average only the two completed predictions. Texture
+                // residuals are applied once, after this step.
+                let other = second.plane(at, plane, precision, rounding);
+                let (w, h) = first.image.grid(plane).macroblock_size();
+                for y in 0..h {
+                    for x in 0..w {
+                        pixels[y][x] = Rounding::Up.mean(pixels[y][x], other[y][x]);
+                    }
+                }
+            }
+            target.predict_plane(plane, &pixels);
+        }
+    }
+}
+
+struct Source<'a> {
+    image: &'a Image,
+    luma: Motion,
+    chroma: Motion,
+}
+
+impl<'a> Source<'a> {
+    fn new(image: &'a Image, luma: Motion, precision: LumaPrecision) -> Self {
+        Self {
+            image,
+            luma,
+            chroma: luma.chroma(precision),
+        }
+    }
+
+    fn plane(
+        &self,
+        at: Address,
+        plane: Plane,
+        precision: LumaPrecision,
+        rounding: Rounding,
+    ) -> Samples {
         let (motion, precision) = match plane {
-            Plane::Luma => (motion, precision),
-            Plane::Cb | Plane::Cr => (chroma, LumaPrecision::Half),
+            Plane::Luma => (self.luma, precision),
+            Plane::Cb | Plane::Cr => (self.chroma, LumaPrecision::Half),
         };
         let filter = Filter {
             precision,
             rounding,
         };
-        let grid = image.grid(plane);
+        let grid = self.image.grid(plane);
         let (w, h) = grid.macroblock_size();
         let x = at.column * w;
         let y = at.row * h;
@@ -121,12 +179,7 @@ pub(super) fn predict(
                 references,
                 vectors,
             } => {
-                let fields = [
-                    references.forward_top_field_reference,
-                    references.forward_bottom_field_reference,
-                ];
-                for (i, bottom) in fields.into_iter().enumerate() {
-                    let parity = if bottom { Parity::Bottom } else { Parity::Top };
+                for (i, parity) in references.into_iter().enumerate() {
                     let source = Reference::new(grid, Scan::Field(parity));
                     filter.block(&source, (x, y / 2), (w, h / 2), vectors[i], |k, j, v| {
                         pixels[2 * j + i][k] = v
@@ -151,14 +204,14 @@ pub(super) fn predict(
                 }
             }
         }
-        target.predict_plane(plane, &pixels);
+        pixels
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raster::{Address, FrameLayout, RowAlignment, Sampling};
+    use crate::raster::{FrameLayout, Parity, RowAlignment, Sampling};
 
     #[test]
     fn half_sample_rounds_once_and_clips_in_frame_coordinates() {

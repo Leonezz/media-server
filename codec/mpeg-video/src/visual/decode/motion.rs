@@ -3,7 +3,8 @@
 //! is measured in that field's grid until the two fields are combined.
 use crate::{
     VideoError, VideoResult,
-    visual::picture::{FieldReferences, ForwardMotion, MotionVector},
+    raster::Parity,
+    visual::picture::{BackwardReferences, FieldReferences, ForwardMotion, MotionVector},
 };
 use std::num::NonZeroU8;
 
@@ -24,19 +25,43 @@ pub(super) enum Motion {
     Frame(Vector),
     Four([Vector; 4]),
     Fields {
-        references: FieldReferences,
+        references: [Parity; 2],
         vectors: [Vector; 2],
     },
 }
 
+fn select(bottom: bool) -> Parity {
+    if bottom { Parity::Bottom } else { Parity::Top }
+}
+
+impl FieldReferences {
+    pub(super) fn parities(self) -> [Parity; 2] {
+        [
+            self.forward_top_field_reference,
+            self.forward_bottom_field_reference,
+        ]
+        .map(select)
+    }
+}
+
+impl BackwardReferences {
+    pub(super) fn parities(self) -> [Parity; 2] {
+        [
+            self.backward_top_field_reference,
+            self.backward_bottom_field_reference,
+        ]
+        .map(select)
+    }
+}
+
 impl Vector {
-    const ZERO: Self = Self { x: 0, y: 0 };
+    pub(super) const ZERO: Self = Self { x: 0, y: 0 };
 
     fn wrap(value: i32, half: i32) -> i32 {
         (value + half).rem_euclid(half * 2) - half
     }
 
-    fn decode(self, coded: MotionVector, fcode: NonZeroU8) -> VideoResult<Self> {
+    pub(super) fn decode(self, coded: MotionVector, fcode: NonZeroU8) -> VideoResult<Self> {
         let width = u32::from(fcode.get() - 1);
         let half = 32 << width;
         let dx = coded
@@ -62,7 +87,7 @@ impl Vector {
 
     // Cor.1 §7.6.3 halves only the reconstructed vertical range.
     // The differential keeps its full width, including at the seam.
-    fn decode_field(self, coded: MotionVector, fcode: NonZeroU8) -> VideoResult<Self> {
+    pub(super) fn decode_field(self, coded: MotionVector, fcode: NonZeroU8) -> VideoResult<Self> {
         let v = self.decode(coded, fcode)?;
         let half = 16 << (fcode.get() - 1);
         Ok(Self {
@@ -221,7 +246,7 @@ impl Row {
                         y: first.y / 2,
                     };
                     Motion::Fields {
-                        references,
+                        references: references.parities(),
                         vectors: [
                             field.decode_field(top, fcode)?,
                             field.decode_field(bottom, fcode)?,
@@ -273,10 +298,7 @@ mod tests {
                 Motion::Frame(Vector::ZERO)
             );
         }
-        let references = FieldReferences {
-            forward_top_field_reference: false,
-            forward_bottom_field_reference: true,
-        };
+        let references = [Parity::Top, Parity::Bottom];
         let fields = Motion::Fields {
             references,
             vectors: [v(1), v(-1)],
@@ -292,10 +314,7 @@ mod tests {
 
     #[test]
     fn vertical_quarter_field_offsets_keep_the_field_phase_before_rounding() {
-        let references = FieldReferences {
-            forward_top_field_reference: true,
-            forward_bottom_field_reference: false,
-        };
+        let references = [Parity::Bottom, Parity::Top];
         // One chroma field line spans eight quarter luma field steps.
         // The reference model's frame-line rounding followed by field
         // addressing gives these half-chroma offsets within each period.
@@ -331,10 +350,7 @@ mod tests {
             assert_eq!(Vector::chroma_four([v(sum), v(0), v(0), v(0)]), v(half));
         }
         let m = Motion::Fields {
-            references: FieldReferences {
-                forward_top_field_reference: false,
-                forward_bottom_field_reference: true,
-            },
+            references: [Parity::Top, Parity::Bottom],
             vectors: [v(-4), v(1)],
         };
         assert_eq!(m.neighbours(), [Vector { x: -1, y: 3 }; 4]);

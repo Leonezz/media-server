@@ -1,7 +1,9 @@
-//! Reconstruct combined rectangular I/P-VOPs in decoding order.
+//! Reconstruct combined rectangular I/P/B-VOPs in decoding order.
 //! Configuration comes from the active VOL. No container boundaries,
 //! guessed timestamps or application-owned buffers enter prediction.
+mod bidirectional;
 mod compensation;
+mod history;
 mod motion;
 mod prediction;
 mod quant;
@@ -10,13 +12,17 @@ mod texture;
 use super::{
     CodedPlane, CodingType, Layer, Plane,
     picture::{Combined, Macroblock, MacroblockType, Picture, Texture},
+    plane::Prefix,
 };
 use crate::{
     VideoError, VideoResult,
     error::unsupported,
     raster::{Address, FrameLayout, Image, Rounding, RowAlignment, Sampling, Scan},
 };
+use bidirectional::Bidirectional;
 use bytes::Buf;
+use compensation::Prediction;
+use history::{Colocated, History, Update, Vectors};
 use motion::LumaPrecision;
 use prediction::Predictors;
 use quant::Quantiser;
@@ -33,7 +39,7 @@ pub struct Decoder {
     quantiser: Quantiser,
     obmc_disable: bool,
     precision: LumaPrecision,
-    previous: Option<Arc<Image>>,
+    history: History,
 }
 
 impl fmt::Debug for Decoder {
@@ -64,7 +70,7 @@ impl TryFrom<&Layer> for Decoder {
             } else {
                 LumaPrecision::Half
             },
-            previous: None,
+            history: History::new(rect.layer.timing.vop_time_increment_resolution),
         })
     }
 }
@@ -100,7 +106,9 @@ impl DecodedFrame {
 
 impl Decoder {
     /// Decode one exact, coded VOP. A predictive picture uses the most
-    /// recent successful reference of this layer. Start a fresh decoder
+    /// recent successful reference of this layer. Bidirectional pictures
+    /// need both anchors in decoding order and never replace them.
+    /// Start a fresh decoder
     /// when activating a new VOL or seeking to a random access point.
     pub fn decode(
         &mut self,
@@ -114,56 +122,66 @@ impl Decoder {
             decoder: self,
             cancelled,
             pixels: None,
-            prediction: Prediction::Intra,
+            reconstruction: Reconstruction::Intra,
         };
-        let frame = DecodedFrame::decode_with_exact(raw, draft)?;
-        // No fallible work after advancing reference history.
-        self.previous = Some(Arc::clone(&frame.image));
+        let Prepared { frame, update } = Prepared::decode_with_exact(raw, draft)?;
+        self.history.commit(update, &frame.image);
         Ok(frame)
     }
 }
 
-enum Prediction<'a> {
+struct Prepared {
+    frame: DecodedFrame,
+    update: Update,
+}
+
+enum Reconstruction<'a> {
     Intra,
     Forward {
         source: &'a Image,
         vectors: motion::Row,
+        colocated: Vec<Colocated>,
         fcode: NonZeroU8,
         rounding: Rounding,
     },
+    Bidirectional(Bidirectional<'a>),
 }
 
 struct Pixels {
     image: Image,
-    edges: Predictors,
+    edges: Option<Predictors>,
 }
 
 /// Only a complete first macroblock warrants pixel and predictor storage.
 struct Draft<'a, F> {
     decoder: &'a Decoder,
     cancelled: F,
-    prediction: Prediction<'a>,
+    reconstruction: Reconstruction<'a>,
     pixels: Option<Pixels>,
 }
 
 impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
-    fn begin(&mut self, kind: CodingType, coded: &CodedPlane) -> VideoResult<()> {
-        if kind == CodingType::Intra {
-            return Ok(());
-        }
-        if kind != CodingType::Predictive {
-            return Err(unsupported("vop_coding_type", u8::from(kind)));
+    fn begin(&mut self, prefix: Prefix, coded: &CodedPlane) -> VideoResult<()> {
+        match prefix.coding {
+            CodingType::Intra => return Ok(()),
+            CodingType::Bidirectional => {
+                let pair = self.decoder.history.between(prefix)?;
+                self.reconstruction = Reconstruction::Bidirectional(Bidirectional::new(
+                    pair,
+                    coded,
+                    self.decoder.precision,
+                )?);
+                return Ok(());
+            }
+            CodingType::Sprite => {
+                return Err(unsupported("vop_coding_type", u8::from(prefix.coding)));
+            }
+            CodingType::Predictive => {}
         }
         if !self.decoder.obmc_disable {
             return Err(unsupported("obmc_disable", 0u8));
         }
-        let source = self
-            .decoder
-            .previous
-            .as_deref()
-            .ok_or(VideoError::MissingReference {
-                direction: Direction::Forward,
-            })?;
+        let source = self.decoder.history.forward()?;
         let fcode = coded.vop_fcode_forward.ok_or(VideoError::Missing {
             syntax: "vop_fcode_forward",
         })?;
@@ -176,13 +194,23 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
                 });
             }
         };
-        self.prediction = Prediction::Forward {
+        self.reconstruction = Reconstruction::Forward {
+            colocated: Vec::new(),
             source,
             vectors: motion::Row::new(self.decoder.context.columns()),
             fcode,
             rounding,
         };
         Ok(())
+    }
+
+    fn co_located_not_coded(&self, index: u32) -> VideoResult<bool> {
+        let Reconstruction::Bidirectional(b) = &self.reconstruction else {
+            return Err(VideoError::Missing {
+                syntax: "co_located_not_coded",
+            });
+        };
+        b.skipped(index)
     }
 
     fn macroblock(
@@ -204,11 +232,16 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
         let context = |e: &VideoError| {
             frame!("mpeg_video.macroblock", row, column).with_reason(e.diagnostic())
         };
-        let inter = match &mut self.prediction {
-            Prediction::Intra => None,
-            Prediction::Forward {
+        let inter = match &mut self.reconstruction {
+            Reconstruction::Intra => None,
+            Reconstruction::Bidirectional(b) => Some(
+                b.restore(index, column == 0 || index == packet_start, &mb)
+                    .ctx(VideoError::Macroblock, context)?,
+            ),
+            Reconstruction::Forward {
                 source,
                 vectors,
+                colocated,
                 fcode,
                 rounding,
             } => {
@@ -221,12 +254,17 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
                     mb.kind(),
                     MacroblockType::Intra | MacroblockType::IntraQuant
                 );
-                (!intra).then_some((*source, motion, *rounding))
+                colocated.push(if mb.kind() == MacroblockType::Skipped {
+                    Colocated::Skipped
+                } else {
+                    Colocated::Coded(motion)
+                });
+                (!intra).then_some(Prediction::Single(source, motion, *rounding))
             }
         };
         let pixels = self.pixels.get_or_insert_with(|| Pixels {
             image: self.decoder.layout.allocate(),
-            edges: Predictors::new(self.decoder.context.columns()),
+            edges: None,
         });
         let mut target = pixels
             .image
@@ -237,25 +275,23 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
             })
             .ctx(VideoError::Macroblock, context)?;
         let quant = &self.decoder.quantiser;
-        if let Some((source, motion, rounding)) = inter {
-            // A skipped macroblock also invalidates the intra DC/AC edges.
-            pixels.edges.clear(index as usize);
-            compensation::predict(
-                &mut target,
-                source,
-                motion,
-                self.decoder.precision,
-                rounding,
-            );
+        if let Some(prediction) = inter {
+            // A B-VOP never has intra edges. Start the P-VOP row only
+            // on the first intra macroblock and invalidate it on skips.
+            if let Some(edges) = &mut pixels.edges {
+                edges.clear(index as usize);
+            }
+            prediction.apply(&mut target, self.decoder.precision);
             return texture::inter(&mut target, &mb, vertical, quant);
         }
         pixels
             .edges
+            .get_or_insert_with(|| Predictors::new(self.decoder.context.columns()))
             .reconstruct(&mut target, &mb, packet_start, vertical, quant)
     }
 }
 
-impl<F: FnMut() -> bool> WireDecodeWith<Draft<'_, F>> for DecodedFrame {
+impl<F: FnMut() -> bool> WireDecodeWith<Draft<'_, F>> for Prepared {
     type Error = VideoError;
     fn decode_with<B: Buf + Clone>(
         reader: &mut ByteReader<B>,
@@ -267,10 +303,21 @@ impl<F: FnMut() -> bool> WireDecodeWith<Draft<'_, F>> for DecodedFrame {
         if (draft.cancelled)() {
             return Err(VideoError::Cancelled);
         }
+        let history = &draft.decoder.history;
+        let update = match draft.reconstruction {
+            Reconstruction::Intra => history.reference(&header, Vectors::Intra)?,
+            Reconstruction::Forward { colocated, .. } => {
+                history.reference(&header, Vectors::Predictive(colocated.into_boxed_slice()))?
+            }
+            Reconstruction::Bidirectional(b) => b.finish(),
+        };
         Ok(Self {
-            header,
-            size: context.dimensions(),
-            image: Arc::new(pixels.image),
+            frame: DecodedFrame {
+                header,
+                size: context.dimensions(),
+                image: Arc::new(pixels.image),
+            },
+            update,
         })
     }
 }
