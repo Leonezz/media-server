@@ -637,6 +637,11 @@ impl<S: FrameSink, T: WireTap> DeliveryDriver<S, T> {
                     }
                 }
                 if let Err(error) = self.offer(item) {
+                    // Once an offer terminates the driver, progress would report
+                    // ConsumerClosed and hide the failure observed by this drain.
+                    if self.terminated {
+                        return Err(error);
+                    }
                     accepted = Err(error);
                     break;
                 }
@@ -941,6 +946,59 @@ mod tests {
             driver.offer(frame(3)),
             Err(ClientUtilsError::SinkClosed)
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_recovery_timeout_during_drain_survives_queued_and_unflushed_work() {
+        for submitted in [false, true] {
+            let (sink, _rx) = crate::sink::frame_channel(1);
+            let recovery_timeout = Duration::from_millis(20);
+            let policy = DeliveryPolicy::Live {
+                limits: QueueLimits::new(2, 4096, Duration::from_secs(3)).unwrap(),
+                recovery_timeout,
+            };
+            let mut driver = DeliveryDriver::new(sink, policy, true).unwrap();
+            driver.set_video_track(true);
+            driver.offer(frame(1)).unwrap();
+            if submitted {
+                assert_eq!(
+                    driver.progress().await.unwrap(),
+                    DeliveryProgress::RequestKeyframe
+                );
+                assert_eq!(driver.progress().await.unwrap(), DeliveryProgress::Advanced);
+            }
+            assert!(!driver.is_idle());
+            tokio::time::advance(recovery_timeout).await;
+            let result = driver
+                .drain_with_prefix(false, VecDeque::from([frame(2)]))
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ClientUtilsError::Delivery(DeliveryError::RecoveryTimeout))
+                ),
+                "{result:?}"
+            );
+            assert!(driver.is_terminated());
+            driver.drain(false).await.unwrap();
+            assert_eq!(
+                (driver.submitted(), driver.delivered()),
+                (u64::from(submitted), 0)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prefix_drain_still_treats_consumer_close_as_clean() {
+        let (sink, rx) = crate::sink::frame_channel(1);
+        let mut driver = DeliveryDriver::new(sink, DeliveryPolicy::live(), false).unwrap();
+        drop(rx);
+        driver
+            .drain_with_prefix(false, VecDeque::from([frame(1)]))
+            .await
+            .unwrap();
+        assert!(driver.is_terminated());
+        assert_eq!(driver.submitted(), 0);
     }
 
     #[tokio::test]
