@@ -253,44 +253,63 @@ fn malformed_late_blocks_and_bad_boundaries_do_not_advance_the_decoder() {
 }
 
 #[test]
-fn main_predictors_advance_per_block_and_commit_per_adts_frame() {
+fn prediction_history_advances_per_block_and_commits_per_adts_frame() {
     use super::prediction::PREDICT;
-    let asc = AudioSpecificConfig::parse(&[0x09, 0x88]).unwrap();
-    let main = |parts: &[&[u8]]| {
-        let mut bytes = unprotected(parts, 3, 1).to_vec();
-        bytes[2] &= 0x3f; // ADTS profile 0, AAC Main
-        Bytes::from(bytes)
-    };
-    let mut cursor = Decoder::try_new(&asc).unwrap();
-    let mut reference = Decoder::try_new(&asc).unwrap();
-    let raw = [SINGLE, SINGLE, PREDICT];
-    let frame = main(&raw);
-    let blocks = cursor.decode_adts(frame.clone()).unwrap();
-    assert_eq!(blocks.len(), 3);
-    for (i, (block, bytes)) in blocks.iter().zip(raw).enumerate() {
-        assert_eq!(block.samples, 1024 * i..1024 * (i + 1));
+    for (header, profile, prediction) in [
+        (0x09, 0, PREDICT),
+        (
+            0x21,
+            3,
+            &[0x01, 0x68, 0x00, 0xf0, 0x01, 0xc0, 0x23, 0x80][..],
+        ),
+    ] {
+        let asc = AudioSpecificConfig::parse(&[header, 0x88]).unwrap();
+        let adts = |parts: &[&[u8]]| {
+            let mut bytes = unprotected(parts, 3, 1).to_vec();
+            bytes[2] = (bytes[2] & 0x3f) | (profile << 6);
+            Bytes::from(bytes)
+        };
+        let mut cursor = Decoder::try_new(&asc).unwrap();
+        let mut reference = Decoder::try_new(&asc).unwrap();
+        let raw = [SINGLE, SINGLE, prediction];
+        let frame = adts(&raw);
+        let blocks = cursor.decode_adts(frame.clone()).unwrap();
+        assert_eq!(blocks.len(), 3);
+        for (i, (block, bytes)) in blocks.iter().zip(raw).enumerate() {
+            assert_eq!(block.samples, 1024 * i..1024 * (i + 1));
+            assert_eq!(
+                block.frame.pcm,
+                reference.decode_pcm(Bytes::from_static(bytes)).unwrap()
+            );
+        }
+        let first = blocks[2].frame.channels[0].spectrum[0];
+        if profile == 0 {
+            assert_eq!(first, 647168.);
+        } else {
+            assert!(first.abs() > 1.);
+        }
+        let mut other = SINGLE.to_vec();
+        other[0] ^= 2;
+        let malformed = adts(&[SINGLE, &other]);
+        assert!(matches!(
+            cursor.decode_adts_pcm(malformed),
+            Err(DecodeError::Layout { .. })
+        ));
+        assert_eq!(cursor.frame_index, 3);
+        let expected = reference
+            .decode_pcm(Bytes::from_static(prediction))
+            .unwrap();
         assert_eq!(
-            block.frame.pcm,
-            reference.decode_pcm(Bytes::from_static(bytes)).unwrap()
+            cursor.decode_adts_pcm(adts(&[prediction])).unwrap(),
+            expected
         );
+        cursor.reset();
+        cursor.preroll_adts(frame.clone()).unwrap();
+        assert_eq!(
+            cursor.decode_pcm(Bytes::from_static(prediction)).unwrap(),
+            expected
+        );
+        assert!(cursor.decode_adts(unprotected(&[SINGLE], 3, 1)).is_err());
+        assert!(Decoder::new(config(1, false)).decode_adts(frame).is_err());
     }
-    assert_eq!(blocks[2].frame.channels[0].spectrum[0], 647168.);
-    let mut other = SINGLE.to_vec();
-    other[0] ^= 2;
-    let malformed = main(&[SINGLE, &other]);
-    assert!(matches!(
-        cursor.decode_adts_pcm(malformed),
-        Err(DecodeError::Layout { .. })
-    ));
-    assert_eq!(cursor.frame_index, 3);
-    let expected = reference.decode_pcm(Bytes::from_static(PREDICT)).unwrap();
-    assert_eq!(cursor.decode_adts_pcm(main(&[PREDICT])).unwrap(), expected);
-    cursor.reset();
-    cursor.preroll_adts(frame.clone()).unwrap();
-    assert_eq!(
-        cursor.decode_pcm(Bytes::from_static(PREDICT)).unwrap(),
-        expected
-    );
-    assert!(cursor.decode_adts(unprotected(&[SINGLE], 3, 1)).is_err());
-    assert!(Decoder::new(config(1, false)).decode_adts(frame).is_err());
 }

@@ -71,7 +71,7 @@ pub(crate) fn audio_context_limit(rate: u32) -> Option<TrackCapabilityReason> {
 pub(crate) fn aac_profile() -> TrackCapabilityReason {
     TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
         Key::literal("unsupported_aac_profile"),
-        "Preview supports AAC Main, AAC-LC, HE-AAC, HE-AACv2, AAC-LD and AAC-ELD (including LD-SBR)",
+        "Preview supports AAC Main, AAC LTP, AAC-LC, HE-AAC, HE-AACv2, AAC-LD and AAC-ELD (including LD-SBR)",
     ))
 }
 pub(crate) fn aac_channels(configuration: u8) -> TrackCapabilityReason {

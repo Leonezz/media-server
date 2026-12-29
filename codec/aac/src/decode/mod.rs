@@ -34,6 +34,7 @@ pub use adts::AdtsBlock;
 use filterbank::Overlap;
 pub use filterbank::origins::{WindowInput, WindowSpan};
 pub use ld_mps::{SpatialError, SpatialReconstruction};
+pub use prediction::PredictionSource;
 pub use sbr::{
     Envelope, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrHeaderSource,
     SbrStartup,
@@ -83,9 +84,14 @@ pub enum DecodeError {
     Unsupported { tool: &'static str, bit: usize },
     #[error("AAC extension at bit {bit} needs an earlier header or differential reference")]
     MissingHeader { bit: usize, reference: SbrReference },
-    #[error("AAC Main channel {channel} needs earlier prediction state at line {line}")]
-    MissingPrediction { channel: u8, line: usize },
-    #[error("AAC Main needs the previous block's overlap after a discontinuity")]
+    #[error("AAC Main {owner} needs earlier prediction state at line {line}")]
+    MissingPrediction {
+        owner: PredictionSource,
+        line: usize,
+    },
+    #[error("AAC LTP {owner} needs earlier samples for lag {lag}")]
+    MissingLtp { owner: PredictionSource, lag: u16 },
+    #[error("AAC needs the previous block's overlap after a discontinuity")]
     MissingOverlap,
     #[error("AAC element at bit {bit} does not fit the {channels}-channel layout")]
     Layout { bit: usize, channels: usize },
@@ -109,9 +115,18 @@ impl Diagnostic for DecodeError {
             Self::Invalid { field, bit, value } => reason!("aac.invalid_field", field, bit, value),
             Self::Unsupported { bit, .. } => reason!("aac.unsupported_tool", bit),
             Self::MissingHeader { bit, .. } => reason!("aac.missing_header", bit),
-            Self::MissingPrediction { channel, line } => {
-                reason!("aac.missing_prediction", channel, line)
-            }
+            Self::MissingPrediction { owner, line } => match owner {
+                PredictionSource::Output(channel) => {
+                    reason!("aac.missing_prediction", channel, line)
+                }
+                PredictionSource::Coupling(tag) => {
+                    reason!("aac.missing_coupling_prediction", tag, line)
+                }
+            },
+            Self::MissingLtp { owner, lag } => match owner {
+                PredictionSource::Output(channel) => reason!("aac.missing_ltp", channel, lag),
+                PredictionSource::Coupling(tag) => reason!("aac.missing_coupling_ltp", tag, lag),
+            },
             Self::MissingOverlap => reason!("aac.missing_overlap"),
             Self::Layout { bit, channels } => reason!("aac.channel_layout", bit, channels),
             Self::NonFinite { channel } => reason!("aac.non_finite", channel),
@@ -270,6 +285,7 @@ pub struct CoreInputs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputProfile {
     Main,
+    Ltp,
     Lc,
     Ld,
     Eld,
@@ -335,7 +351,7 @@ impl Decoder {
             config,
             history: Vec::new(),
             coupling_history: Vec::new(),
-            predictors: prediction::History::default(),
+            predictors: prediction::History::new(config, prediction::Origin::StreamStart),
             sbr: Vec::new(),
             spatial: None,
             sbr_startup: SbrStartup::UseCore,
@@ -361,21 +377,22 @@ impl Decoder {
     }
 
     pub fn reset(&mut self) {
+        self.restart(prediction::Origin::StreamStart);
+    }
+
+    /// Break the run at a lost block or an exhausted seek budget. Prior
+    /// registers and time samples are unknown until rebuilt by preroll.
+    pub fn reset_after_loss(&mut self) {
+        self.restart(prediction::Origin::AfterLoss);
+    }
+
+    fn restart(&mut self, origin: prediction::Origin) {
         self.history.clear();
         self.coupling_history.clear();
-        self.predictors = prediction::History::default();
+        self.predictors = prediction::History::new(self.config, origin);
         self.sbr.clear();
         self.spatial = None;
         self.frame_index = 0;
-    }
-
-    /// Break the run at a lost block or an exhausted seek budget. Unlike
-    /// reset at a stream start, Main predictors now need an observed reset.
-    pub fn reset_after_loss(&mut self) {
-        self.reset();
-        if self.config.is_main() {
-            self.predictors = prediction::History::after_loss();
-        }
     }
 
     /// An excerpt cut midstream may start without the preceding window.
@@ -438,9 +455,10 @@ impl Decoder {
     /// decoding the target block. Restart at any discontinuity.
     pub fn preroll(&mut self, bytes: Bytes, distance: usize) -> Result<(), DecodeError> {
         let block = RawDataBlock::decode_wire_with(&mut ByteReader::from_bytes(bytes), &*self)?;
-        // Main predictors and spatial smoothing can depend on the entire
-        // bounded replay run. Only extension headers can use the fast path.
+        // Prediction and spatial smoothing can depend on the entire bounded
+        // replay run. Only extension headers can use the fast path.
         if self.config.is_main()
+            || self.config.is_ltp()
             || self.config.has_ld_mps()
             || !self.config.needs_ordered_replay()
             || distance <= Self::SBR_WARMUP
@@ -521,12 +539,8 @@ impl Decoder {
         // cannot change either the overlap or the next noise vector.
         let first_element = raw.first_element;
         let mut noise = spectral::Noise::new(self.frame_index);
-        let mut prediction = prediction::Update::new(self.config, &self.predictors);
-        raw.spectra(&mut noise, evidence, prediction.as_mut())?;
-        let predictors = prediction
-            .map(|step| step.finish(mode))
-            .transpose()?
-            .unwrap_or_default();
+        let mut prediction = prediction::Update::new(self, mode);
+        raw.spectra(&mut noise, evidence, &mut prediction)?;
         let spatial = self
             .config
             .spatial()
@@ -583,6 +597,7 @@ impl Decoder {
                 coupling_history.push(state);
             }
         }
+        let predictors = prediction.finish(mode, &channels, &coupling)?;
         let mut sbr = Vec::new();
         let mut extension_history = Vec::new();
         let mut next_spatial = None;
@@ -640,6 +655,8 @@ impl Decoder {
             }
         } else if state.config.is_main() {
             OutputProfile::Main
+        } else if state.config.is_ltp() {
+            OutputProfile::Ltp
         } else if state.sbr.first().is_some_and(sbr::Channel::has_ps) {
             OutputProfile::HeV2
         } else if !state.sbr.is_empty() {

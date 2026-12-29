@@ -14,7 +14,7 @@ use crate::{
             KnownFrequencyIndex, SamplingFrequency, SamplingFrequencyIndex,
         },
     },
-    mpeg4_configuration::program_config_element::ProgramConfigElement,
+    mpeg4_configuration::program_config_element::{ObjectType, ProgramConfigElement},
     raw_data_block::RawDataBlockPrefix,
 };
 
@@ -113,16 +113,30 @@ impl AdtsHeader {
         matches!(bytes, [0xff, next, ..] if next & 0xf6 == 0xf0)
     }
 
+    // ISO/IEC 14496-3 Table 1.A.11. The last value is LTP only for
+    // MPEG-4. A reserved MPEG-2 profile cannot select that decoder.
+    fn checked_profile(id: bool, profile: u8) -> AACCodecResult<ObjectType> {
+        let object = ObjectType::try_from(profile)?;
+        if id && object == ObjectType::AACLTP {
+            return Err(AACCodecError::InvalidSyntax("reserved MPEG-2 AAC profile"));
+        }
+        Ok(object)
+    }
+
     /// Decoder configuration with default GA flags. A program config element
     /// would require more than the two bytes derivable from the ADTS header.
     pub fn audio_specific_config(self) -> Option<[u8; 2]> {
+        self.indexed_config(Self::checked_profile(self.id, self.profile).ok()?)
+    }
+
+    fn indexed_config(self, profile: ObjectType) -> Option<[u8; 2]> {
         let rate = u8::from(self.sampling_frequency_index);
         let channels = self.channel_configuration;
-        if self.profile > 3 || !(1..=7).contains(&channels) {
+        if !(1..=7).contains(&channels) {
             return None;
         }
         Some([
-            ((self.profile + 1) << 3) | (rate >> 1),
+            ((u8::from(profile) + 1) << 3) | (rate >> 1),
             (rate << 7) | (channels << 3),
         ])
     }
@@ -135,15 +149,16 @@ impl AdtsHeader {
         self,
         raw_data_block: &[u8],
     ) -> AACCodecResult<Option<Vec<u8>>> {
+        let profile = Self::checked_profile(self.id, self.profile)?;
         if self.channel_configuration != 0 {
-            return Ok(self.audio_specific_config().map(Vec::from));
+            return Ok(self.indexed_config(profile).map(Vec::from));
         }
         let mut b = MsbBitReader::new(raw_data_block);
         if b.u8_bits(RawDataBlockPrefix::F.id_syn_ele, 3)? != 5 {
             return Ok(None);
         }
         let pce = ProgramConfigElement::decode_bits_cursor(&mut b)?;
-        if u8::from(pce.object_type) != self.profile
+        if pce.object_type != profile
             || pce.sampling_frequency_index != self.sampling_frequency_index.index()
         {
             return Err(AACCodecError::InvalidSyntax(
@@ -151,7 +166,7 @@ impl AdtsHeader {
             ));
         }
         let mut writer = MsbBitWriter::with_capacity(16);
-        writer.write_bits(5, u64::from(self.profile) + 1)?;
+        writer.write_bits(5, u64::from(u8::from(profile)) + 1)?;
         writer.write_bits(4, u64::from(u8::from(self.sampling_frequency_index)))?;
         // channelConfiguration 0 followed by three default GA flags.
         writer.write_bits(7, 0)?;
@@ -197,7 +212,7 @@ impl AdtsHeader {
             Ok((
                 id,
                 b.bit(f.protection_absent)?,
-                b.u8_bits(f.profile, 2)?,
+                u8::from(b.try_map_bits(f.profile, 2, |v| Self::checked_profile(id, v as u8))?),
                 b.try_map_bits(f.sampling_frequency_index, 4, |index| {
                     KnownFrequencyIndex::try_from(index as u8)
                 })?,
@@ -320,9 +335,7 @@ impl AdtsHeader {
 
     /// Encode this 7-byte header into a fixed array after range validation.
     pub fn to_bytes(self) -> AACCodecResult<[u8; Self::LEN]> {
-        if self.profile > 3 {
-            return Err(AACCodecError::InvalidSyntax("ADTS profile exceeds 2 bits"));
-        }
+        Self::checked_profile(self.id, self.profile)?;
         if self.channel_configuration > 7 {
             return Err(AACCodecError::InvalidSyntax(
                 "ADTS channel configuration exceeds 3-bit range",
@@ -781,6 +794,54 @@ mod tests {
             assert_eq!(report.tree.diagnostics[0].span, field.span);
             assert_eq!(field.span.start.to_wire_bits(), 30);
             assert_eq!(field.span.effective_bits, 13);
+        }
+    }
+
+    #[test]
+    fn only_mpeg4_can_signal_long_term_prediction_in_adts() {
+        for mpeg2 in [false, true] {
+            for profile in 0..=3 {
+                let mut raw = SINGLE;
+                raw[1] |= u8::from(mpeg2) << 3;
+                raw[2] = (raw[2] & 0x3f) | (profile << 6);
+                let header = AdtsHeader {
+                    id: mpeg2,
+                    profile,
+                    ..AdtsHeader::parse(&SINGLE).unwrap()
+                };
+                let report = AdtsFrame::inspect_slice(&raw);
+                let field = report.tree.find_by_path("profile").unwrap();
+                assert_eq!(field.value, SyntaxValue::UInt(profile.into()));
+                assert_eq!(field.span.start.to_wire_bits(), 16);
+                assert_eq!(field.span.end.to_wire_bits(), 18);
+                if mpeg2 && profile == 3 {
+                    for error in [
+                        AdtsHeader::parse(&raw).unwrap_err(),
+                        report.parsed.unwrap_err(),
+                        header.to_bytes().unwrap_err(),
+                        header.audio_specific_config_with_pce(&[]).unwrap_err(),
+                        AdtsHeader {
+                            channel_configuration: 0,
+                            ..header
+                        }
+                        .audio_specific_config_with_pce(&[])
+                        .unwrap_err(),
+                    ] {
+                        assert!(matches!(
+                            error,
+                            AACCodecError::InvalidSyntax("reserved MPEG-2 AAC profile")
+                        ));
+                    }
+                    assert_eq!(field.status, NodeStatus::Invalid);
+                    assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+                    assert!(header.audio_specific_config().is_none());
+                } else {
+                    assert_eq!(AdtsHeader::parse(&raw).unwrap(), header);
+                    assert_eq!(report.parsed.unwrap().header, header);
+                    assert_eq!(header.to_bytes().unwrap(), &raw[..AdtsHeader::LEN]);
+                    assert_eq!(header.audio_specific_config().unwrap()[0] >> 3, profile + 1);
+                }
+            }
         }
     }
 

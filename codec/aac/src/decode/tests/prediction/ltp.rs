@@ -268,3 +268,241 @@ fn dependent_coupling_is_forbidden_even_without_a_prediction_mask() {
     assert_eq!(field.span.start.to_wire_bits(), 7);
     assert_eq!(report.tree.diagnostics[0].span, field.span);
 }
+
+fn ltp(config: u8) -> Decoder {
+    Decoder::try_new(&AudioSpecificConfig::parse(&[0x21, config]).unwrap()).unwrap()
+}
+
+fn predict(lag: u16, gain: u8) -> Bytes {
+    let mut b = MsbBitWriter::new();
+    put(&mut b, 7, 0);
+    put(&mut b, 8, 180);
+    put(&mut b, 10, 1); // ONLY_LONG, sine, one band
+    put(&mut b, 2, 3); // prediction and ltp_data present
+    put(&mut b, 11, lag.into());
+    put(&mut b, 3, gain.into());
+    put(&mut b, 1, 1);
+    put(&mut b, 4, 0);
+    put(&mut b, 5, 1);
+    put(&mut b, 3, 0);
+    finish(b)
+}
+
+#[test]
+fn lags_address_complete_samples_then_the_window_tail_and_silence() {
+    // Independent direct cosine sum for the four lines of band zero.
+    // Three blocks also exercise the part of an 11-bit delay above 2*960.
+    for (config, n) in [(0x88, 1024), (0x8c, 960)] {
+        let mut d = ltp(config);
+        let gains = [
+            0.570829, 0.696616, 0.813004, 0.911304, 0.984900, 1.067894, 1.194601, 1.369533,
+        ];
+        for (index, lag) in [0, 1, 959, 1024, 1377, 1919, 1920, 2047]
+            .into_iter()
+            .enumerate()
+        {
+            d.reset();
+            let mut reference = Vec::new();
+            for i in 0..3 {
+                let frame = d.decode(Bytes::from_static(SINGLE)).unwrap();
+                reference.extend_from_slice(&frame.pcm);
+                if i == 2 {
+                    reference.extend_from_slice(&frame.channels[0].windowed[n..]);
+                    reference.resize(5 * n, 0.);
+                }
+            }
+            let frame = d.decode(predict(lag, index as u8)).unwrap();
+            let ch = &frame.channels[0];
+            assert_eq!(frame.profile, OutputProfile::Ltp);
+            let start = 3 * n - usize::from(lag);
+            let samples = &reference[start..start + 2 * n];
+            for (line, &actual) in ch.spectrum[..4].iter().enumerate() {
+                let mut sum = 0.;
+                for (i, &sample) in samples.iter().enumerate() {
+                    let t = (i as f64 + 0.5) / n as f64;
+                    let window = (PI * 0.5 * t).sin();
+                    let cosine = (PI * (t + 0.5) * (line as f64 + 0.5)).cos();
+                    sum += f64::from(sample) * window * cosine;
+                }
+                let expected = 2. * 32768. * gains[index] * sum;
+                assert!(
+                    (f64::from(actual) - expected).abs() < 0.25,
+                    "n {n}, lag {lag}, line {line}: {actual} vs {expected}"
+                );
+            }
+            assert!(ch.spectrum[4..].iter().all(|&v| v == 0.));
+        }
+    }
+}
+
+#[test]
+fn an_independent_right_window_uses_its_own_presence_bit_and_history() {
+    let train = Bytes::from_static(&[0x21, 0x00, 0x45, 0xa0, 0x84, 0x21, 0x5c, 0x21, 0x08, 0x70]);
+    let paired = |data: &'static [u8]| {
+        let mut d = ltp(0x90);
+        d.preroll(train.clone(), 100).unwrap();
+        d.preroll(train.clone(), 99).unwrap();
+        d.decode(Bytes::from_static(data)).unwrap()
+    };
+    // The same right-only prediction with two independent headers and a
+    // shared header. The left ICS does not signal any prediction data.
+    let separate = paired(&[
+        0x20, 0xb4, 0x00, 0x40, 0x11, 0x5c, 0x00, 0xef, 0xd1, 0x40, 0x23, 0x80,
+    ]);
+    let shared = paired(&[
+        0x21, 0x00, 0x6b, 0xf4, 0x52, 0xd0, 0x02, 0x2b, 0x80, 0x23, 0x80,
+    ]);
+    assert_eq!(separate.pcm, shared.pcm);
+    assert!(separate.channels[0].spectrum.iter().all(|&v| v == 0.));
+    assert!(separate.channels[1].spectrum[0].abs() > 1.);
+    // Decode the right signal in isolation at its own global gain, 174.
+    let mut mono = ltp(0x88);
+    let right = &[0x01, 0x5c, 0x00, 0x84, 0x21, 0x0e];
+    for _ in 0..2 {
+        mono.decode_pcm(Bytes::from_static(right)).unwrap();
+    }
+    let out = mono.decode(predict(1012, 2)).unwrap();
+    assert_eq!(separate.channels[1].spectrum, out.channels[0].spectrum);
+    assert!(separate.pcm.iter().skip(1).step_by(2).eq(&out.pcm));
+}
+
+#[test]
+fn loss_rebuilds_the_overlap_before_complete_history_and_respects_unused_flags() {
+    let train = Bytes::from_static(SINGLE);
+    let mut d = ltp(0x88);
+    d.reset_after_loss();
+    assert!(matches!(
+        d.decode_pcm(train.clone()),
+        Err(DecodeError::MissingOverlap)
+    ));
+    d.preroll(predict(0, 0), 5).unwrap();
+    assert!(matches!(
+        d.decode_pcm(train.clone()),
+        Err(DecodeError::MissingOverlap)
+    ));
+    d.preroll(train.clone(), 4).unwrap();
+    assert!(matches!(
+        d.decode_pcm(predict(1, 0)),
+        Err(DecodeError::MissingLtp {
+            owner: PredictionSource::Output(0),
+            lag: 1
+        })
+    ));
+    d.preroll(train.clone(), 3).unwrap();
+    assert!(matches!(
+        d.decode_pcm(predict(1025, 0)),
+        Err(DecodeError::MissingLtp { lag: 1025, .. })
+    ));
+    d.preroll(train, 2).unwrap();
+    assert!(d.decode_pcm(predict(2047, 7)).is_ok());
+    for (on, off) in [
+        (
+            &[0x01, 0x68, 0x00, 0xff, 0xff, 0x80, 0x23, 0x80][..],
+            &[0x01, 0x68, 0x00, 0x80, 0x23, 0x80][..],
+        ),
+        (
+            &[0x01, 0x68, 0x00, 0xff, 0xff, 0xf4, 0x2d, 0x01, 0xc0][..],
+            &[0x01, 0x68, 0x00, 0xb4, 0x2d, 0x01, 0xc0][..],
+        ),
+    ] {
+        let play = |raw: &'static [u8]| {
+            let mut d = ltp(0x8c);
+            d.reset_after_loss();
+            d.preroll(Bytes::from_static(SINGLE), 1).unwrap();
+            d.decode_pcm(Bytes::from_static(raw)).unwrap()
+        };
+        assert_eq!(play(on), play(off));
+    }
+}
+
+#[test]
+fn predicted_spectrum_follows_tns_and_both_window_shapes() {
+    // Final PCM values independently decoded by FFmpeg. The first run
+    // crosses from KBD to sine. The second crosses a short-window block.
+    // The last carries two non-zero reflection coefficients.
+    let kbd: &[u8] = &[0x01, 0x68, 0x20, 0x84, 0x21, 0x0e];
+    let runs: &[&[(&[u8], f32)]] = &[
+        &[
+            (kbd, -0.022080125),
+            (kbd, -0.022086602),
+            (
+                &[0x01, 0x68, 0x00, 0xef, 0x66, 0x40, 0x23, 0x80],
+                -0.023045942,
+            ),
+            (
+                &[0x01, 0x68, 0x20, 0xfa, 0x21, 0x44, 0x21, 0x0e],
+                -0.041717187,
+            ),
+        ],
+        &[
+            (SINGLE, -0.022080125),
+            (
+                &[0x01, 0x68, 0x40, 0xe7, 0xd2, 0xc4, 0x21, 0x0e],
+                -0.045413245,
+            ),
+            (&[0x01, 0x68, 0x81, 0xfc, 0x70], 0.),
+            (
+                &[0x01, 0x68, 0xc0, 0xfc, 0x52, 0xc0, 0x23, 0x80],
+                -0.03968629,
+            ),
+        ],
+        &[
+            (SINGLE, -0.022080125),
+            (SINGLE, -0.022097087),
+            (
+                &[0x01, 0x68, 0x00, 0xf0, 0x01, 0xc0, 0x2a, 0xc4, 0x41, 0xee],
+                -0.020138666,
+            ),
+            (
+                &[0x01, 0x68, 0x00, 0xf4, 0xd5, 0x40, 0x2a, 0xc4, 0x41, 0xee],
+                -0.017016277,
+            ),
+        ],
+    ];
+    for run in runs {
+        let mut decoder = ltp(0x88).with_initial_sine_window();
+        for &(data, expected) in *run {
+            let out = decoder.decode_pcm(Bytes::copy_from_slice(data)).unwrap();
+            assert!((out[1023] - expected).abs() < 1e-7);
+        }
+    }
+}
+
+#[test]
+fn the_independent_coupling_mix_does_not_feed_the_output_predictor() {
+    // Silent SCE 0 plus independent CCE 0 at unity gain. Both then
+    // request the same estimate, which only the CCE should produce.
+    let train = Bytes::from_static(&[
+        0x01, 0x68, 0x00, 0x80, 0x21, 0x04, 0x00, 0x2d, 0x00, 0x10, 0x84, 0x21, 0xc0,
+    ]);
+    let both = Bytes::from_static(&[
+        0x01, 0x68, 0x00, 0xf0, 0x01, 0xc0, 0x21, 0x04, 0x00, 0x2d, 0x00, 0x1e, 0x00, 0x38, 0x04,
+        0x70,
+    ]);
+    let mut mixed = ltp(0x88);
+    let mut mono = ltp(0x88);
+    for _ in 0..2 {
+        assert_eq!(
+            mixed.decode_pcm(train.clone()).unwrap(),
+            mono.decode_pcm(Bytes::from_static(SINGLE)).unwrap()
+        );
+    }
+    let decoded = mixed.decode_inspected(both.clone()).unwrap();
+    check_tree(decoded.tree.as_ref().unwrap(), both.len());
+    let reference = mono.decode(predict(1024, 3)).unwrap();
+    assert!(decoded.channels[0].spectrum.iter().all(|&v| v == 0.));
+    assert!(reference.channels[0].spectrum[0].abs() > 1.);
+    assert_eq!(
+        decoded.coupling[0].source.spectrum,
+        reference.channels[0].spectrum
+    );
+    assert_eq!(decoded.pcm, reference.pcm);
+    mixed.reset_after_loss();
+    assert!(matches!(
+        mixed.decode_pcm(both),
+        Err(DecodeError::MissingLtp {
+            owner: PredictionSource::Coupling(0),
+            lag: 1024
+        })
+    ));
+}

@@ -10,6 +10,8 @@ use num::complex::Complex64;
 
 use super::{ChannelEvidence, WindowSequence, WindowShape};
 
+const PCM_SCALE: f64 = 32768.0;
+
 pub(super) struct Overlap {
     pub tag: Option<u8>,
     pub samples: Vec<f32>,
@@ -117,14 +119,22 @@ impl Transform {
         });
     }
 
+    fn dct_iv(&self, spectrum: &[f32], scratch: &mut [Complex64], emit: impl FnMut(usize, f32)) {
+        // 2 / (2n) is the ISO synthesis factor. Convert signed 16-bit
+        // sample units to normalized floats without clipping or AGC.
+        let scale = 1. / (spectrum.len() as f64 * PCM_SCALE);
+        self.scaled_dct_iv(spectrum, scratch, scale, emit);
+    }
+
     /// Fold the cosine transform into n/2 complex bins. Pairing input
     /// coefficient 2j with n-1-2j turns the second cosine into a sine.
     /// The same rotations then yield DCT-IV outputs 2k and n-1-2k as
     /// the real and imaginary components. Each filterbank unfolds its own shift.
-    fn dct_iv(
+    fn scaled_dct_iv(
         &self,
         spectrum: &[f32],
         scratch: &mut [Complex64],
+        scale: f64,
         mut emit: impl FnMut(usize, f32),
     ) {
         let n = spectrum.len();
@@ -136,9 +146,6 @@ impl Transform {
             *value = Complex64::new(even.into(), -f64::from(odd)) * self.rotations[j];
         }
         self.fft.run(input, bins);
-        // 2 / (2n) is the ISO synthesis factor. Convert signed 16-bit
-        // sample units to normalized floats without clipping or AGC.
-        let scale = 1. / (n as f64 * 32768.);
         for (j, &bin) in bins.iter().enumerate() {
             let pair = bin * self.rotations[j] * scale;
             emit(2 * j, pair.re as f32);
@@ -304,32 +311,73 @@ fn symmetric(
     } else {
         let plan = Transform::for_size(n);
         plan.inverse(&ch.spectrum, &mut imdct, &mut vec![Complex64::default(); n]);
-        let rising = |i: usize, shape, switched| {
-            if !switched {
-                plan.window(shape)[i]
-            } else if i < inset {
-                0.
-            } else if i < inset + short {
-                Transform::for_size(short).window(shape)[i - inset]
-            } else {
-                1.
-            }
-        };
-        for i in 0..n {
-            windowed[i] = imdct[i]
-                * rising(
-                    i,
-                    previous_shape,
-                    ch.window_sequence == WindowSequence::LongStop,
-                );
-            let j = 2 * n - 1 - i;
-            windowed[j] = imdct[j]
-                * rising(
-                    i,
-                    ch.window_shape,
-                    ch.window_sequence == WindowSequence::LongStart,
-                );
-        }
+        window_long(ch, previous_shape, &mut windowed, |i| imdct[i]);
     }
     (imdct, windowed)
+}
+
+fn window_long(
+    ch: &ChannelEvidence,
+    previous_shape: WindowShape,
+    out: &mut [f32],
+    signal: impl Fn(usize) -> f32,
+) {
+    let n = ch.spectrum.len();
+    let ramp = switched_ramp(n);
+    let short = ramp.len();
+    let inset = ramp.start;
+    let plan = Transform::for_size(n);
+    let rising = |i: usize, shape, switched| {
+        if !switched {
+            plan.window(shape)[i]
+        } else if i < inset {
+            0.
+        } else if i < inset + short {
+            Transform::for_size(short).window(shape)[i - inset]
+        } else {
+            1.
+        }
+    };
+    for i in 0..n {
+        out[i] = signal(i)
+            * rising(
+                i,
+                previous_shape,
+                ch.window_sequence == WindowSequence::LongStop,
+            );
+        let j = 2 * n - 1 - i;
+        out[j] = signal(j)
+            * rising(
+                i,
+                ch.window_shape,
+                ch.window_sequence == WindowSequence::LongStart,
+            );
+    }
+}
+
+/// The LTP analysis transform uses the current synthesis windows. Folding
+/// transposes the two assignments in Transform::inverse. The forward
+/// transform uses twice the unscaled cosine sum in signed sample units.
+pub(super) fn analyze_prediction(
+    ch: &ChannelEvidence,
+    previous: &Overlap,
+    signal: impl Fn(usize) -> f32,
+) -> Vec<f32> {
+    let n = ch.spectrum.len();
+    let h = n / 2;
+    let mut time = vec![0.; 2 * n];
+    window_long(ch, previous.shape, &mut time, signal);
+    let mut folded = Vec::with_capacity(n);
+    for k in 0..n {
+        let shifted = if k < h { -time[3 * h + k] } else { time[k - h] };
+        folded.push(shifted - time[3 * h - 1 - k]);
+    }
+    time.truncate(n);
+    Transform::for_size(n).scaled_dct_iv(
+        &folded,
+        &mut vec![Complex64::default(); n],
+        2. * PCM_SCALE,
+        |k, v| time[k] = v,
+    );
+    time
 }

@@ -251,10 +251,9 @@ fn short_windows_and_other_profiles_do_not_consume_a_main_mask() {
     ));
     let ltp = AudioSpecificConfig::parse(&[0x21, 0x88]).unwrap();
     assert!(RawInspector::try_new(&ltp).is_ok());
-    assert!(matches!(
-        AacCoreConfig::try_from(&ltp),
-        Err(AacCoreConfigError::Profile)
-    ));
+    let core = AacCoreConfig::try_from(&ltp).unwrap();
+    assert!(core.is_ltp());
+    assert!(core.needs_ordered_replay());
 }
 
 #[test]
@@ -490,7 +489,7 @@ fn missing_estimates_and_incomplete_overlap_recover_independently() {
         let mut block = RESET.to_vec();
         block[3] = 0xe0 | group;
         assert!(matches!(d.decode_complete_pcm(target.clone()),
-            Err(DecodeError::MissingPrediction { channel: 0, line }) if line == usize::from(group-1)));
+            Err(DecodeError::MissingPrediction { owner: PredictionSource::Output(0), line }) if line == usize::from(group-1)));
         d.preroll(Bytes::from(block), usize::from(6 - group))
             .unwrap();
     }
@@ -569,7 +568,7 @@ fn a_missing_left_estimate_invalidates_the_right_intensity_history() {
     assert!(matches!(
         d.decode_pcm(right),
         Err(DecodeError::MissingPrediction {
-            channel: 1,
+            owner: PredictionSource::Output(1),
             line: 0
         })
     ));
