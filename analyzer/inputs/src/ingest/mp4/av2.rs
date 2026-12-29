@@ -13,7 +13,7 @@ use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{
         Av2DirectBinding, Av2DirectLayer, Av2SampleProjection, SampleInterpreter,
-        decode_av2_file_sample,
+        bind_av2_file_sample, decode_av2_file_sample,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::TrackSample,
@@ -33,6 +33,7 @@ use wire_codec::WireDecode;
 use yams_diagnostics::ResultExt;
 
 use super::{Captured, Mp4Record, Track, inventory, span_in};
+use crate::ingest::elementary::{Av2Group, Av2History, Av2PointCursor};
 use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, FrameId, FrameKind, MediaFrame, PacketId,
     SnapshotVec, SubUnit, SubUnitId, SubUnitKind, codecs, ingest::IngestDraft, targets, units,
@@ -136,7 +137,11 @@ pub(super) struct State {
     file_only: bool,
     direct: Av2DirectBinding,
     embedded: Option<Av2EmbeddedAlpha>,
-    order: crate::ingest::elementary::Av2History,
+    order: Av2History,
+    selector: Option<Box<Av2PointCursor>>,
+    // The first samples of a new entry can all be excluded. Hand off
+    // pending displays only at the first retained instruction.
+    deferred: Option<Box<Av2History>>,
     // Only the origins of still-addressable parameter sets cross samples.
     origins: HashMap<usize, SubUnitId>,
     declaration: FrameId,
@@ -189,10 +194,13 @@ pub(super) fn finish_file(
         if state.samples != declared {
             return Err(incomplete());
         }
-        draft
-            .container_configs
-            .video_assembly
-            .finish_av2(state.close()?)?;
+        let index = &mut draft.container_configs.video_assembly;
+        let history = state.close(index.av2_complete_stream())?;
+        if index.av2_complete_stream() {
+            index.finish_av2(history)?;
+        } else if !history.has_frames() {
+            return Err(AnalyzerError::EmptyInput("AV2 operating point"));
+        }
         found = true;
     }
     if !found {
@@ -206,18 +214,39 @@ pub(super) fn finish_file(
 impl State {
     // Each MP4 sample is already delimited and committed. Validate the
     // previous parameter bank before moving its output queue to a new slot.
-    fn close(self) -> AnalyzerResult<crate::ingest::elementary::Av2History> {
-        if self
-            .assembler
-            .finish_bitstream()
-            .diagnose(AnalyzerError::InvalidRecord)?
-            .is_some()
-        {
-            return Err(AnalyzerError::InvalidRange(
-                "Incomplete AV2 sample boundary".into(),
-            ));
+    fn close(self, complete: bool) -> AnalyzerResult<Av2History> {
+        if complete {
+            if self
+                .assembler
+                .finish_bitstream()
+                .diagnose(AnalyzerError::InvalidRecord)?
+                .is_some()
+            {
+                return Err(AnalyzerError::InvalidRange(
+                    "Incomplete AV2 sample boundary".into(),
+                ));
+            }
+            if let Some(cursor) = self.selector {
+                cursor
+                    .selector
+                    .finish_bitstream()
+                    .diagnose(AnalyzerError::InvalidRecord)?;
+            }
         }
-        Ok(self.order)
+        Ok(self.deferred.map_or(self.order, |pending| *pending))
+    }
+
+    fn retain_origins(&mut self) {
+        self.origins = self
+            .assembler
+            .parameter_offsets()
+            .chain(
+                self.selector
+                    .iter()
+                    .flat_map(|cursor| cursor.selector.parameter_offsets()),
+            )
+            .filter_map(|offset| self.origins.get(&offset).map(|&sub| (offset, sub)))
+            .collect();
     }
 
     fn embedded_pairs(
@@ -368,7 +397,12 @@ impl Track {
         let packet = *sample.packets.last().expect("sample belongs to mdat");
         let track_id = record.source.track_id;
         let complete = draft.container_configs.video_assembly.av2_complete_stream();
-        if complete && self.pending_gap {
+        let point = draft
+            .container_configs
+            .video_assembly
+            .requested_av2_operating_point();
+        let strict = complete || point.is_some();
+        if strict && self.pending_gap {
             return Err(AnalyzerError::InvalidSampleSource {
                 track_id,
                 init: record.init.0,
@@ -376,18 +410,19 @@ impl Track {
         }
         // Bind the bank once. The first sample can also activate an external
         // configuration, so assign the physical record's generation afterwards.
-        let mut initial = if self.av2.is_none() {
-            let range = span_in(&draft.packets[record.init.0 as usize], location)?;
-            let first = range.start + desc.config.first_obu_offset().unwrap_or_default();
-            Some((first, Box::<Av2TemporalAssembler>::default()))
+        let initial = if self.av2.is_none() {
+            Some(span_in(&draft.packets[record.init.0 as usize], location)?.start)
         } else {
             None
         };
         let file_only = self.av2.as_ref().is_some_and(|state| state.file_only);
+        let mut bound = None;
         let mut decode = || -> Mp4AdapterResult<_> {
-            let assembler = if let Some((first, assembler)) = &mut initial {
-                assembler.install_external_parameters(*first, desc.config.obus())?;
-                &mut **assembler
+            let assembler = if let Some(offset) = initial {
+                let (full, selector) = bind_av2_file_sample(&desc.config, offset as u64, point)?;
+                &mut bound
+                    .insert((Box::new(full), selector.map(Av2PointCursor::new)))
+                    .0
             } else {
                 &mut self.av2.as_mut().expect("bound AV2 description").assembler
             };
@@ -411,29 +446,33 @@ impl Track {
         } else if initial.is_some() {
             record.source.generation = draft.frames.len() as u64 + 1;
         }
-        if let Some((_, assembler)) = initial {
+        if initial.is_some() {
             let id = self.av2_declaration(draft, &record, location, &desc.config)?;
-            let origins = draft.frames[id.0 as usize]
-                .sub_units
-                .iter()
-                .map(|&sub| (draft.sub_units[sub.0 as usize].byte_range.start, sub))
-                .collect();
-            self.av2 = Some(Box::new(State {
-                assembler: *assembler,
-                samples: previous.as_ref().map_or(0, |old| old.samples),
-                file_only: false,
-                direct: Av2DirectBinding::default(),
-                embedded: None,
-                order: Default::default(),
-                origins,
-                declaration: id,
-            }));
+            if let Some((assembler, selector)) = bound {
+                let origins = draft.frames[id.0 as usize]
+                    .sub_units
+                    .iter()
+                    .map(|&sub| (draft.sub_units[sub.0 as usize].byte_range.start, sub))
+                    .collect();
+                self.av2 = Some(Box::new(State {
+                    assembler: *assembler,
+                    selector,
+                    deferred: None,
+                    samples: previous.as_ref().map_or(0, |old| old.samples),
+                    file_only: false,
+                    direct: Av2DirectBinding::default(),
+                    embedded: None,
+                    order: Default::default(),
+                    origins,
+                    declaration: id,
+                }));
+            }
             self.config = Some((record.source.generation, id));
             record.config = Some(id);
         }
         let (tu, activation) = match decoded {
             Ok(parsed) => parsed,
-            Err(error) if complete => return Err(error).diagnose(AnalyzerError::InvalidRecord),
+            Err(error) if strict => return Err(error).diagnose(AnalyzerError::InvalidRecord),
             Err(error) => {
                 let damaged = !crate::ingest::elementary::av2_unresolved(&error);
                 sample.damaged = damaged;
@@ -614,7 +653,7 @@ impl Track {
         {
             // The explicit end concerns coded history and its clock.
             // Keep container diagnostics visible without losing pictures.
-            if complete && let Some(error) = clock_error {
+            if strict && let Some(error) = clock_error {
                 return Err(error).diagnose(AnalyzerError::InvalidRecord);
             }
             record.status = super::Mp4DescriptionStatus::Invalid;
@@ -700,10 +739,33 @@ impl Track {
         for (&sub, obu) in draft.frames[id.0 as usize].sub_units.iter().zip(tu.obus()) {
             state.origins.insert(obu.offset, sub);
         }
-        let replaced = match previous {
-            Some(old) if complete => Some(old.close()?.into_output()),
-            Some(old) => Some(old.order.into_output()),
-            None => None,
+        if let Some(old) = previous {
+            state.deferred = Some(Box::new(old.close(complete)?));
+        }
+        let origin = |offset| state.origins.get(&offset).copied();
+        let choice = state
+            .selector
+            .as_mut()
+            .map(|cursor| {
+                cursor
+                    .select(
+                        &mut draft.container_configs.video_assembly,
+                        &draft.sub_units,
+                        &state.assembler,
+                        &tu,
+                        origin,
+                    )
+                    .map(|(_, selected)| selected)
+            })
+            .transpose()?;
+        let group = Av2Group {
+            full: &tu,
+            selected: choice.as_ref(),
+        };
+        state.samples += 1;
+        let Some(projected) = group.unit() else {
+            state.retain_origins();
+            return Ok(id);
         };
         let added = draft
             .container_configs
@@ -711,10 +773,10 @@ impl Track {
             .attach_av2(
                 &draft.sub_units,
                 first,
-                (&tu).into(),
+                group,
                 &mut state.order,
-                replaced,
-                |offset| state.origins.get(&offset).copied(),
+                state.deferred.take().map(|old| old.into_output()),
+                origin,
             )
             .ok_or_else(|| {
                 let record = &draft.container_configs.mp4.frames[&id];
@@ -728,7 +790,7 @@ impl Track {
         {
             // Keep sparse or renumbered streams separate. A depth or opacity
             // component in a multi-plane image cannot classify the whole image.
-            for (index, frame) in added.clone().zip(tu.frames()) {
+            for (index, frame) in added.clone().zip(projected.frames()) {
                 let header = frame.header();
                 let sequence = &frame.config().syntax().prefix;
                 if (header.xlayer_id(), header.mlayer_id()) != physical {
@@ -755,8 +817,7 @@ impl Track {
         // The creation of the physical sample above precedes this commit.
         // Only a complete, supported and independently decodable TU can
         // promote the track, irrespective of stss and sample flags.
-        state.samples += 1;
-        if tu.decode_step() == codec_av2::assembly::Av2DecodeStep::Restart
+        if projected.decode_step() == codec_av2::assembly::Av2DecodeStep::Restart
             && !draft.frames[id.0 as usize].is_corrupted
             && draft.container_configs.video_assembly.frames()[added.start].reconstruction_supported
             && let Some(info) = &mut draft.tracks[self.id.0 as usize].container_info
@@ -764,12 +825,7 @@ impl Track {
             let caps = &mut info.capabilities;
             caps.preview_compatible = caps.demux_supported && caps.indexed && caps.reason.is_none();
         }
-        let origin = |offset| state.origins.get(&offset).map(|&sub| (offset, sub));
-        state.origins = state
-            .assembler
-            .parameter_offsets()
-            .filter_map(origin)
-            .collect();
+        state.retain_origins();
         Ok(id)
     }
 }

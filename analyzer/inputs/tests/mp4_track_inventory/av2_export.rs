@@ -304,7 +304,7 @@ fn layered_file_with(
     .unwrap()
 }
 
-fn layered_bytes(
+pub(super) fn layered_bytes(
     entry: SampleEntry,
     samples: &[&[u8]],
     sync: &[u32],
@@ -532,7 +532,7 @@ fn complete_av2_does_not_recover_past_bad_samples_or_an_undeclared_stream() {
     }
 }
 
-fn sample_ids(s: &analyzer_inputs::AnalysisSession) -> Vec<FrameId> {
+pub(super) fn sample_ids(s: &analyzer_inputs::AnalysisSession) -> Vec<FrameId> {
     s.frames
         .iter()
         .filter(|f| f.kind != FrameKind::Config)

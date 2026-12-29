@@ -620,27 +620,30 @@ fn av2_operating_point_replays_omitted_temporal_units_and_keeps_the_original_sou
         let session = options
             .open_source(ByteSource::from_bytes("ops", input), formats::AV2_OBU)
             .unwrap();
-        let graph = session.presentation();
-        assert_eq!(graph.displays().len(), count);
-        let mut cursor = playback().video();
-        let mut hash = Sha256::new();
-        for event in graph.displays() {
-            let trigger = graph.action(event.trigger).unwrap().record;
-            let selection = VideoSelection::Display(event.id);
-            let hot = ready(cursor.decode_selection(&session, trigger, selection, || false));
-            let cold = ready(playback().video().decode_selection(
-                &session,
-                trigger,
-                selection,
-                || false,
-            ));
-            assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
-            for plane in hot.planes.as_u8().unwrap() {
-                hash.update(plane);
-            }
-        }
-        assert_eq!(format!("{:x}", hash.finalize()), sha, "{op}");
+        verify_av2_point(&session, count, sha);
     }
+}
+
+fn verify_av2_point(session: &AnalysisSession, count: usize, sha: &str) {
+    let graph = session.presentation();
+    assert_eq!(graph.displays().len(), count);
+    let mut cursor = playback().video();
+    let mut hash = Sha256::new();
+    for event in graph.displays() {
+        let trigger = graph.action(event.trigger).unwrap().record;
+        let selection = VideoSelection::Display(event.id);
+        let hot = ready(cursor.decode_selection(session, trigger, selection, || false));
+        let cold = ready(
+            playback()
+                .video()
+                .decode_selection(session, trigger, selection, || false),
+        );
+        assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+        for plane in hot.planes.as_u8().unwrap() {
+            hash.update(plane);
+        }
+    }
+    assert_eq!(format!("{:x}", hash.finalize()), sha);
 }
 
 #[test]

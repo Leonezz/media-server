@@ -399,7 +399,7 @@ configuration. A citation alone says nothing about which checks ran.
   inference. Only a proven sequence boundary can release outstanding pictures
   at a transition. End of input alone does not flush the queue.
 - **AV2 operating points.** `--av2-operating-point X:OPS:INDEX` selects an
-  explicit point in an AV2 Annex B or AV02 IVF recording. X=31 addresses the
+  explicit point in AV2 Annex B, AV02 IVF or a self-contained AV2 MP4 recording. X=31 addresses the
   global set. The [selector](../codec/av2/src/assembly/selection.rs) follows
   the active OPS declarations and maintains its own reference history.
   [Indexing](inputs/src/ingest/elementary/av2_projection.rs) keeps physical
@@ -407,6 +407,12 @@ configuration. A citation alone says nothing about which checks ran.
   skipped for playback. Each selected group identifies the declaring OBU
   and the source boundary needed for replay. A cold seek processes intervening
   parameter updates even if an entire temporal unit supplied no selected frame.
+  MP4 binds separate histories for each track and sample description. External
+  parameter sets retain their physical configuration offsets. Every sample
+  advances the original history before filtering, including samples that supply
+  no pictures to the operating point. A change of entry hands off pending
+  displays at the first retained instruction without carrying parameters or
+  reference pictures into the new entry.
   The presentation graph and decoder consume the same selected instructions.
   Only a full copy of the original recording is available for export.
 - **Complete AV2 recordings.** For AV2 Annex B, AV02 IVF or a self-contained MP4,

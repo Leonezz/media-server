@@ -127,6 +127,41 @@ fn av2_depth_and_segmentation_displays_are_explicit_only() {
 }
 
 #[test]
+fn av2_mp4_point_exposes_original_units_and_never_substitutes_an_excluded_mask() {
+    let file = "../inputs/tests/av2-alpha-embedded.mp4";
+    let options = ["--av2-operating-point", "0:0:0", "--av2-complete-stream"];
+    let chosen = |args: &[&str]| report(&[args, &options].concat());
+    let pictures = chosen(&["query", "pictures", file]);
+    assert_eq!(pictures["source"]["av2_complete_stream"], true);
+    let rows = pictures["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["record"], i + 1);
+        assert_eq!(row["unit_ids"], serde_json::json!([3 + 2 * i]));
+        assert_eq!(
+            row["av2_operating_point_set"],
+            serde_json::json!({"record":0,"unit_id":1})
+        );
+    }
+    for id in ["0", "3"] {
+        let args = ["inspect", file, "--record", id];
+        assert_eq!(chosen(&args)["data"], report(&args)["data"]);
+    }
+    probe(&["info", file, "--av2-operating-point", "0:1:0"], 1);
+    #[cfg(feature = "deep-analysis")]
+    {
+        let texture = chosen(&["video", "pixel", file, "--picture", "1", "--xy", "50,32"]);
+        assert_eq!(texture["data"]["samples"]["y"], 168);
+        assert!(texture["data"]["samples"]["alpha"].is_null());
+        // The container still requires opacity for composed display.
+        probe(
+            &[&["video", "frame", file, "--display", "1"][..], &options].concat(),
+            4,
+        );
+    }
+}
+
+#[test]
 fn av2_embedded_alpha_keeps_masks_queryable_but_only_times_colour_presentations() {
     // Three 64×64 AVM texture/opacity pairs in one av02 sample entry. Each
     // physical sample has two coded pictures with the same composition time.

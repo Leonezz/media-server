@@ -109,11 +109,11 @@ struct Inputs {
     #[arg(long, value_name = "OLS:HTID", requires = "right", conflicts_with = "right_init",
         value_parser = analyzer_inputs::InputOptions::parse_vvc_operating_point)]
     right_vvc_operating_point: Option<analyzer_inputs::VvcOperatingPoint>,
-    /// Select an AV2 operating point for LEFT (OBU or AV02 IVF).
+    /// Select an AV2 operating point for LEFT (OBU, AV02 IVF or self-contained AV2 MP4).
     #[arg(long, value_name = "X:OPS:INDEX", conflicts_with_all = ["left_init", "left_vvc_operating_point"],
         value_parser = analyzer_inputs::InputOptions::parse_av2_operating_point)]
     left_av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,
-    /// Select an AV2 operating point for RIGHT (OBU or AV02 IVF).
+    /// Select an AV2 operating point for RIGHT (OBU, AV02 IVF or self-contained AV2 MP4).
     #[arg(long, value_name = "X:OPS:INDEX", requires = "right", conflicts_with_all = ["right_init", "right_vvc_operating_point"],
         value_parser = analyzer_inputs::InputOptions::parse_av2_operating_point)]
     right_av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,

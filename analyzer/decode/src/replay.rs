@@ -471,6 +471,16 @@ impl Seek<'_> {
                         "Reference crosses a track, configuration or discontinuity boundary".into(),
                     );
                 }
+                // An excluded MP4 sample is still a physical key or delta.
+                // Charge it to the replay window and enforce continuity above.
+                // The next selected picture replays its syntax, without pixels.
+                if id != target.id
+                    && record.codec == analyzer_inputs::codecs::AV2
+                    && analyzer_inputs::ingest::elementary::assemblies(session)
+                        .is_some_and(|i| i.excluded_av2_sample(session.format, record))
+                {
+                    return Ok(true);
+                }
                 if id == target.id
                     && let Some(fork) = fork
                 {

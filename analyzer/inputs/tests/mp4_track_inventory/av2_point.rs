@@ -1,0 +1,355 @@
+//! Annex F selection keeps AV2-ISOBMFF sample positions, syntax context and clocks.
+
+use super::av2_export::{layered_bytes, sample_ids};
+use super::*;
+use analyzer_inputs::{
+    AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, InputOptions, SubUnitId, formats,
+    ingest::elementary::{FrameSyntax, assemblies},
+    presentation::DisplayRelease,
+};
+use codec_av2::{assembly::Av2AssemblyError, errors::Av2CodecError};
+use mp4_formats::boxes::{
+    Av2SampleEntryKind::{Au02, Av02},
+    CompositionOffsetBox, CttsEntries, CttsEntryV1, SyncSampleBox,
+};
+
+const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+const DUAL: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
+const LONG: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-leading-t3.obu");
+
+fn open(bytes: &Bytes, point: Option<&str>, complete: bool) -> AnalyzerResult<AnalysisSession> {
+    let mut options = InputOptions::default();
+    if let Some(id) = point {
+        options = options.with_av2_operating_point(InputOptions::parse_av2_operating_point(id)?);
+    }
+    if complete {
+        options = options.with_av2_complete_stream();
+    }
+    options.open_source(
+        ByteSource::from_bytes("layers.mp4", bytes.clone()),
+        formats::MP4,
+    )
+}
+
+fn tail(entry: SampleEntry, samples: &[&[u8]], edit: impl FnOnce(&mut SampleTableBox)) -> Bytes {
+    let mut movie = video_movie(entry, samples);
+    let stbl = &mut movie.tracks[0].mdia.minf.stbl;
+    stbl.stss = Some(SyncSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_numbers: vec![NonZeroU32::new(1).unwrap()],
+    });
+    edit(stbl);
+    super::av2_alpha::file_with_samples(&movie, &[&samples.concat()])
+}
+
+fn global_config() -> SampleEntry {
+    av2_entry(Av02, [&[0, 5][..], &DUAL[2..58], &DUAL[102..135]].concat())
+}
+
+fn reordered() -> Bytes {
+    // Local OPS 1, point 0 retains only M0/T0. The SH repeats on the
+    // open key. Bind it once in av2C and keep the original coded tiles.
+    let ops = [8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
+    let config = av2_entry(Av02, [&[0, 1][..], &ops, &LONG[2..26]].concat());
+    let mut samples = vec![&LONG[26..77], &LONG[103..208]];
+    for w in [208, 255, 260, 269, 274, 307, 312, 327, 350, 366, 383].windows(2) {
+        samples.push(&LONG[w[0] + 2..w[1]]);
+    }
+    tail(config, &samples, |stbl| {
+        stbl.ctts = Some(CompositionOffsetBox {
+            full_header: FullBoxHeader::new(1, 0),
+            entries: CttsEntries::V1(
+                [0, 280, -40, -40, -40, -40, -40, -40, -40, 80, -40, -40]
+                    .map(|sample_offset| CttsEntryV1 {
+                        sample_count: 1,
+                        sample_offset,
+                    })
+                    .into(),
+            ),
+        });
+    })
+}
+
+fn unselected_wire(
+    all: &AnalysisSession,
+    selected: &AnalysisSession,
+    frame: usize,
+    fields: &[(&str, SyntaxValue)],
+) {
+    let physical = &assemblies(all).unwrap().frames()[frame];
+    let id = SubUnitId(physical.coded.start as u32);
+    assert!(
+        !assemblies(selected)
+            .unwrap()
+            .frames()
+            .iter()
+            .any(|f| f.coded == physical.coded)
+    );
+    let inspect = |s: &AnalysisSession| {
+        let lineage = s.resolve_lineage(EntityAnchor::SubUnit(id));
+        inspect_lineage_node(s, lineage.active_node().unwrap()).unwrap()
+    };
+    let view = inspect(selected);
+    assert!(view.error_message.is_none() && view.tree.diagnostics.is_empty());
+    assert_eq!(view.tree.nodes, inspect(all).tree.nodes);
+    for (field, value) in fields {
+        assert_eq!(&view.tree.find_by_path(field).unwrap().value, value);
+    }
+}
+
+#[test]
+fn local_and_global_points_keep_original_obus_clocks_and_configuration_sources() {
+    let keys = [&DUAL[58..102], &DUAL[135..180]].concat();
+    for (point, entry, bare, key, delta, tip, ops, keep) in [
+        (
+            "0:0:0",
+            av2_entry(Av02, [&[0, 2][..], &TIP[2..42]].concat()),
+            &TIP[42..86],
+            &TIP[2..86],
+            &TIP[88..113],
+            &TIP[115..],
+            &TIP[8..17],
+            &[0][..],
+        ),
+        (
+            "31:1:0",
+            global_config(),
+            &keys[..],
+            &DUAL[2..180],
+            &DUAL[182..233],
+            &DUAL[235..],
+            &DUAL[11..27],
+            &[0, 2, 3][..],
+        ),
+    ] {
+        // av02 may omit or repeat an exact av2C header. au02 carries
+        // every declaration in-band. The same OPS is active in all TUs.
+        for (description, first, external) in [
+            (entry.clone(), bare, true),
+            (entry, key, false),
+            (av2_entry(Au02, vec![7, 255]), key, false),
+        ] {
+            let bytes = tail(description, &[first, delta, tip], |_| {});
+            let all = open(&bytes, None, false).unwrap();
+            let original = assemblies(&all).unwrap();
+            assert_eq!(original.requested_av2_operating_point(), None);
+            assert_eq!(original.frames().len(), 3 * (keep.len() + 1));
+            assert_eq!(all.presentation().displays().len(), original.frames().len());
+            for complete in [false, true] {
+                let s = open(&bytes, Some(point), complete).unwrap();
+                assert!(all.frames.iter().eq(s.frames.iter()));
+                assert!(all.sub_units.iter().eq(s.sub_units.iter()));
+                let index = assemblies(&s).unwrap();
+                assert_eq!(
+                    index.requested_av2_operating_point().unwrap().to_string(),
+                    point
+                );
+                assert_eq!(index.av2_complete_stream(), complete);
+                let ids = sample_ids(&s);
+                let first = s.frame(ids[0]).unwrap();
+                let declaration = s.mp4_av2_declaration(first.id).unwrap();
+                assert!(
+                    s.frame(declaration).unwrap().payload_range.start
+                        > s.frame(ids[2]).unwrap().payload_range.end
+                );
+                for (i, &id) in ids.iter().enumerate() {
+                    let record = s.frame(id).unwrap();
+                    assert_eq!(
+                        s.mp4_record(id).unwrap().status,
+                        Mp4DescriptionStatus::Supported
+                    );
+                    let binding = index.av2_point_binding(record.sub_units[0]).unwrap();
+                    let source = s.sub_unit(binding.source).unwrap();
+                    assert_eq!(
+                        source.frame_id,
+                        if external { declaration } else { first.id }
+                    );
+                    assert_eq!(s.source.slice(source.byte_range.clone()).unwrap(), ops);
+                    assert_eq!(binding.replay_start, first.sub_units[0]);
+                    let original: Vec<_> = original.for_record(id).collect();
+                    assert_eq!(index.for_record(id).count(), keep.len());
+                    for (retained, &n) in index.for_record(id).zip(keep) {
+                        let source = original[n];
+                        assert_eq!(retained.coded, source.coded);
+                        assert_eq!(retained.group, source.group);
+                        let FrameSyntax::Av2 { sequence, .. } = retained.syntax else {
+                            panic!()
+                        };
+                        assert_eq!(
+                            s.sub_unit(sequence).unwrap().frame_id,
+                            if external { declaration } else { first.id }
+                        );
+                    }
+                    assert_eq!(record.pts_ms, 40 * i as i64);
+                }
+                let graph = s.presentation();
+                assert_eq!(graph.displays().len(), 3 * keep.len());
+                for (i, event) in graph.displays().iter().enumerate() {
+                    assert_eq!(s.display_clock_record(event.id), Some(ids[i / keep.len()]));
+                    assert_eq!(
+                        s.display_time(event.id).unwrap().checked_micros().unwrap(),
+                        (i / keep.len()) as i64 * 40_000
+                    );
+                }
+                // The omitted X0/M1 inter picture must still use its original reference slots.
+                unselected_wire(
+                    &all,
+                    &s,
+                    keep.len() + 2,
+                    &[
+                        ("obu_mlayer_id", SyntaxValue::UInt(1)),
+                        ("resolved_order_hint", SyntaxValue::Int(1)),
+                    ],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ten_filtered_samples_do_not_move_or_erase_the_last_implicit_output() {
+    let bytes = reordered();
+    let all = open(&bytes, None, true).unwrap();
+    assert_eq!(assemblies(&all).unwrap().frames().len(), 17);
+    assert_eq!(all.presentation().displays().len(), 12);
+    for complete in [false, true] {
+        let s = open(&bytes, Some("0:1:0"), complete).unwrap();
+        assert!(s.frames.iter().eq(all.frames.iter()));
+        assert!(s.sub_units.iter().eq(all.sub_units.iter()));
+        let index = assemblies(&s).unwrap();
+        let ids = sample_ids(&s);
+        assert_eq!(ids.len(), 12);
+        let start = s.frame(ids[0]).unwrap().sub_units[0];
+        let binding = index.av2_point_binding(start).unwrap();
+        let graph = s.presentation();
+        assert_eq!(graph.pictures().len(), 4);
+        for &id in &ids[2..] {
+            let first = s.frame(id).unwrap().sub_units[0];
+            assert_eq!(
+                s.mp4_record(id).unwrap().status,
+                Mp4DescriptionStatus::Supported
+            );
+            assert_eq!(index.av2_point_binding(first), Some(binding));
+            assert_eq!(index.for_record(id).count(), 0);
+            assert!(index.excluded_av2_sample(s.format, s.frame(id).unwrap()));
+            assert_eq!(graph.has_display(id), Some(false));
+            assert_eq!(
+                graph.restart(id),
+                analyzer_inputs::presentation::Restart::Unknown
+            );
+            assert_eq!(graph.displays_for_record(id).count(), 0);
+        }
+        // A filtered leading SEF names a slot refreshed only by filtered pictures.
+        unselected_wire(
+            &all,
+            &s,
+            7,
+            &[
+                ("frame_to_show_map_idx", SyntaxValue::UInt(3)),
+                ("resolved_order_hint", SyntaxValue::Int(2)),
+            ],
+        );
+        assert_eq!(graph.displays().len(), 1 + usize::from(complete));
+        assert_eq!(graph.displays()[0].target.unwrap().0, 1);
+        if complete {
+            let end = &graph.displays()[1];
+            assert_eq!(end.target.unwrap().0, 3);
+            assert_eq!(end.release, DisplayRelease::EndOfBitstream);
+            assert_eq!(graph.action(end.trigger).unwrap().record, ids[1]);
+            assert_eq!(s.display_clock_record(end.id), Some(ids[1]));
+            assert_eq!(
+                s.display_time(end.id).unwrap().checked_micros(),
+                Some(320_000)
+            );
+        }
+    }
+}
+
+fn switched(first: SampleEntry, key: &[u8], middle: &[u8]) -> Bytes {
+    layered_bytes(first, &[key, middle, key], &[1, 2, 3], |table| {
+        table.stsd.entries.push(av2_entry(Au02, vec![7, 255]));
+        table.stsc.entries = [1, 2, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| StscEntry {
+                first_chunk: NonZeroU32::new(i as u32 + 1).unwrap(),
+                samples_per_chunk: 1,
+                sample_description_index: NonZeroU32::new(slot).unwrap(),
+            })
+            .collect();
+        table.stco.offsets = vec![0, key.len() as u64, (key.len() + middle.len()) as u64];
+    })
+}
+
+#[test]
+fn returning_to_an_entry_rebinds_the_declared_bank_and_restarts_at_the_actual_sample() {
+    let key = [&DUAL[58..102], &DUAL[135..180]].concat();
+    // Same OPS id, but the middle entry selects only M0 in both streams.
+    let mut narrow = DUAL[2..180].to_vec();
+    narrow[22..24].copy_from_slice(&[8, 0x80]);
+    for (entry, first, external) in [
+        (global_config(), &key[..], true),
+        (av2_entry(Au02, vec![7, 255]), &DUAL[2..180], false),
+    ] {
+        let data = switched(entry, first, &narrow);
+        for complete in [false, true] {
+            let s = open(&data, Some("31:1:0"), complete).unwrap();
+            let index = assemblies(&s).unwrap();
+            let ids = sample_ids(&s);
+            assert_eq!(s.presentation().displays().len(), 8);
+            for (i, id) in ids.into_iter().enumerate() {
+                assert_eq!(s.mp4_description(id).unwrap().index, [1, 2, 1][i]);
+                assert_eq!(index.for_record(id).count(), [3, 2, 3][i]);
+                let first = s.frame(id).unwrap().sub_units[0];
+                let binding = index.av2_point_binding(first).unwrap();
+                assert_eq!(binding.replay_start, first);
+                let owner = if external && i != 1 {
+                    s.mp4_av2_declaration(id).unwrap()
+                } else {
+                    id
+                };
+                let source = s.sub_unit(binding.source).unwrap();
+                assert_eq!(source.frame_id, owner);
+                let ops = if i == 1 {
+                    &narrow[9..25]
+                } else {
+                    &DUAL[11..27]
+                };
+                assert_eq!(s.source.slice(source.byte_range.clone()).unwrap(), ops);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_slot_cannot_inherit_an_undeclared_point_even_with_identical_au2c() {
+    let missing = [&DUAL[2..11], &DUAL[27..180]].concat();
+    let data = switched(av2_entry(Au02, vec![7, 255]), &DUAL[2..180], &missing);
+    for complete in [false, true] {
+        let all = open(&data, None, complete).unwrap();
+        assert_eq!(all.presentation().displays().len(), 12);
+        let middle = all.frame(sample_ids(&all)[1]).unwrap();
+        let err = open(&data, Some("31:1:0"), complete).unwrap_err();
+        assert!(matches!(err, AnalyzerError::InvalidRecord(_)));
+        assert!(matches!(
+            yams_diagnostics::find_source::<Av2CodecError>(&err),
+            Some(Av2CodecError::Assembly {
+                offset,
+                problem: Av2AssemblyError::MissingOperatingPoint { x: 31, id: 1, index: 0 },
+            }) if *offset == middle.payload_range.start
+        ));
+    }
+}
+
+#[test]
+fn explicit_selection_requires_an_av2_track() {
+    let avc = video_bytes(avc_entry(), &[&len_prefixed_idr()], |_| {});
+    let all = open(&avc, None, false).unwrap();
+    assert_eq!(sample_ids(&all).len(), 1);
+    for complete in [false, true] {
+        assert!(matches!(
+            open(&avc, Some("0:0:0"), complete),
+            Err(AnalyzerError::UnsupportedFormat(_))
+        ));
+    }
+}

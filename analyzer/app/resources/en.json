@@ -622,7 +622,7 @@
   "failure_format": "Unrecognized or unsupported format",
   "failure_vvc_operating_point_format": "VVC layer selection requires an Annex B VVC recording",
   "av2_complete_stream": "AV2 complete stream",
-  "failure_av2_operating_point_format": "AV2 layer selection requires an AV2 Annex B or AV02 IVF recording",
+  "failure_av2_operating_point_format": "AV2 layer selection requires an AV2 Annex B, AV02 IVF or self-contained AV2 MP4 recording",
   "failure_av2_complete_stream_format": "AV2 complete stream requires AV2 Annex B, AV02 IVF or a self-contained AV2 MP4 file",
   "failure_graph": "Could not export the dependency graph",
   "failure_header": "Invalid %{format} header",

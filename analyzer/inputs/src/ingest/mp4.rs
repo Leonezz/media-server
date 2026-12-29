@@ -541,20 +541,20 @@ pub(super) fn ingest_observed(
     bytes: &ByteSource,
     observer: &mut dyn crate::IndexObserver,
 ) -> AnalyzerResult<IngestDraft> {
-    ingest_at(bytes, observer, super::elementary::Av2End::Recording)
+    ingest_at(bytes, observer, crate::InputOptions::default())
 }
 
 pub(crate) fn ingest_at(
     bytes: &ByteSource,
     observer: &mut dyn crate::IndexObserver,
-    end: super::elementary::Av2End,
+    options: crate::InputOptions,
 ) -> AnalyzerResult<IngestDraft> {
     use mp4_adapter::{demux::Mp4File, errors::Mp4AdapterError};
     use mp4_formats::fourcc::FourCC;
 
     let file = Mp4File::scan(bytes.reader()).diagnose(crate::AnalyzerError::Container)?;
     let mut draft = IngestDraft::default();
-    draft.container_configs.video_assembly.begin_av2(end);
+    draft.container_configs.video_assembly.begin_av2(options);
     let mut init = None;
     let mut first_media = None;
     for (index, loc) in file.boxes().iter().enumerate() {

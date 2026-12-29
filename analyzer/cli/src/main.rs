@@ -172,7 +172,7 @@ struct InputArgs {
         value_parser = InputOptions::parse_vvc_operating_point
     )]
     vvc_operating_point: Option<VvcOperatingPoint>,
-    /// Select an AV2 operating point in OBU or AV02 IVF. X=31 selects a global set. INDEX is zero-based.
+    /// Select an AV2 operating point in OBU, AV02 IVF or self-contained AV2 MP4. X=31 selects a global set. INDEX is zero-based.
     #[arg(long, value_name = "X:OPS:INDEX", requires = "file", conflicts_with_all = ["demo", "init", "vvc_operating_point"],
         value_parser = InputOptions::parse_av2_operating_point)]
     av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,

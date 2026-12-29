@@ -1369,7 +1369,10 @@ impl Mp4Stream {
             .sample_description_index
             .checked_sub(1)
             .and_then(|slot| draft.container_configs.mp4.descriptions[&id].get(slot as usize));
-        if draft.container_configs.video_assembly.av2_complete_stream()
+        if draft
+            .container_configs
+            .video_assembly
+            .requires_av2_history()
             && desc.is_some_and(|d| d.codec != crate::codecs::AV2)
         {
             track.non_av2_samples += 1;
@@ -1695,11 +1698,15 @@ pub(super) fn index_file(
 ) -> AnalyzerResult<()> {
     // The first physical box identifies the stream, even when we need
     // a trailing moov to interpret the samples in an earlier mdat.
-    let complete = draft.container_configs.video_assembly.av2_complete_stream();
+    let require_history = draft
+        .container_configs
+        .video_assembly
+        .requires_av2_history();
     let multiple_inits = boxes.iter().filter(|b| b.box_type == FourCC::MOOV).count() > 1;
-    if complete && (multiple_inits || first_init.is_none()) {
+    if require_history && (multiple_inits || first_init.is_none()) {
         return Err(crate::AnalyzerError::InvalidRange(
-            "Complete AV2 requires exactly one movie initialization".into(),
+            "An AV2 operating point or complete stream requires exactly one movie initialization"
+                .into(),
         ));
     }
     let stream = PacketId(0);
@@ -1726,7 +1733,7 @@ pub(super) fn index_file(
             .position(|b| b.box_type == FourCC::MOOF)
     });
     if let Some(i) = first_orphan {
-        if complete {
+        if require_history {
             return Err(crate::AnalyzerError::InvalidRange(
                 "An AV2 movie fragment precedes its initialization".into(),
             ));
@@ -1770,7 +1777,7 @@ pub(super) fn index_file(
         }
     }
     input.finish(draft, bytes, observer)?;
-    if complete {
+    if require_history {
         super::av2::finish_file(draft, input.indexer)?;
     }
     if boxes.iter().any(|b| b.box_type == FourCC::MOOF) || multiple_inits {

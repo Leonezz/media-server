@@ -2,10 +2,13 @@
 //! table. Wire inspection must still parse a skipped picture in the original
 //! reference context, even if a selected frame reuses the same slot.
 use super::{
-    AssemblyIndex, Av2ObuHeader, Av2ObuType, Av2ReferenceSnapshot, Av2TemporalUnit, FrameSyntax,
-    Range, SnapshotVec, SubUnit, SubUnitId, av2_kind, unit_at,
+    AssemblyIndex, Av2ObuHeader, Av2ObuType, Av2OperatingPointAssembler, Av2ReferenceSnapshot,
+    Av2TemporalAssembler, Av2TemporalUnit, FrameSyntax, Range, SnapshotVec, SubUnit, SubUnitId,
+    av2_kind,
 };
+use crate::{AnalyzerError, AnalyzerResult};
 use codec_av2::assembly::{Av2DecodeStep, Av2OperatingPointSelection};
+use yams_diagnostics::ResultExt;
 
 /// Original OPS carrier and first physical OBU needed to replay the choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +22,6 @@ pub(super) struct Av2PointView {
     pub(super) point: crate::Av2OperatingPoint,
     originals: SnapshotVec<OriginalFrame>,
     bindings: imbl::HashMap<SubUnitId, Av2PointBinding>,
-    restart: Option<SubUnitId>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +51,24 @@ impl AssemblyIndex {
     /// The delimiter is the start of a physical temporal unit in the index.
     pub fn av2_point_binding(&self, delimiter: SubUnitId) -> Option<Av2PointBinding> {
         self.av2_point.as_ref()?.bindings.get(&delimiter).copied()
+    }
+
+    /// Each MP4 sample owns exactly one TU. A committed operating point with
+    /// no retained instructions still has a physical sample and original OBUs.
+    /// Other inputs can split one TU or combine several in a record.
+    pub fn excluded_av2_sample(
+        &self,
+        format: analyzer_core::InputFormat,
+        frame: &analyzer_core::MediaFrame,
+    ) -> bool {
+        self.av2_point.is_some()
+            && format == crate::formats::MP4
+            && frame
+                .sub_units
+                .first()
+                .and_then(|&id| self.av2_point_binding(id))
+                .is_some()
+            && self.for_record(frame.id).next().is_none()
     }
 
     pub(crate) fn av2_wire_context(&self, position: usize) -> Option<Av2WireContext<'_>> {
@@ -102,24 +122,24 @@ impl Av2PointView {
             point,
             originals: SnapshotVec::default(),
             bindings: imbl::HashMap::new(),
-            restart: None,
         }
     }
 
-    pub(super) fn record(
+    fn record(
         &mut self,
         units: &SnapshotVec<SubUnit>,
-        mut parameters: impl Iterator<Item = usize>,
+        cursor: &mut Av2PointCursor,
+        assembler: &Av2TemporalAssembler,
+        origin: impl Fn(usize) -> Option<SubUnitId>,
         original: &Av2TemporalUnit,
         selection: &mut Av2OperatingPointSelection,
     ) -> Option<SubUnitId> {
         let offset = original.obus().first()?.offset;
-        let first = unit_at(units, offset)?;
+        let first = origin(offset)?;
         let start = first.0 as usize;
         let set = selection.source.set;
-        let source = unit_at(units, set.offset)?;
-        if set.external
-            || units[source.0 as usize].kind != av2_kind(Av2ObuType::OperatingPointSet)
+        let source = origin(set.offset)?;
+        if units.get(source.0 as usize)?.kind != av2_kind(Av2ObuType::OperatingPointSet)
             || selection.original_snapshots.len() != original.frames().len()
         {
             return None;
@@ -127,16 +147,19 @@ impl Av2PointView {
         // Even a closed key can inherit an OPS or other parameter. Both
         // the original and extracted streams must be restartable here.
         if original.decode_step() == Av2DecodeStep::Restart
-            && set.offset >= offset
+            && (set.external || source.0 >= first.0)
             && selection
                 .unit
                 .as_ref()
                 .is_some_and(|tu| tu.decode_step() == Av2DecodeStep::Restart)
-            && parameters.all(|p| p >= offset)
+            // A moov may follow the mdat. Physical file offsets do not
+            // define decode order, but index entries are appended in order.
+            && assembler.parameter_offsets().chain(cursor.selector.parameter_offsets())
+                .all(|p| origin(p).is_some_and(|id| id.0 >= first.0))
         {
-            self.restart = Some(first);
+            cursor.restart = Some(first);
         }
-        let replay_start = *self.restart.get_or_insert(first);
+        let replay_start = *cursor.restart.get_or_insert(first);
         self.bindings.insert(
             first,
             Av2PointBinding {
@@ -156,9 +179,9 @@ impl Av2PointView {
             self.originals.push(OriginalFrame {
                 coded: start.checked_add(range.start)?..start.checked_add(range.end)?,
                 header,
-                sequence: unit_at(units, config.sequence_offset())?,
+                sequence: origin(config.sequence_offset())?,
                 multi_frame: match config.multi_frame_offset() {
-                    Some(p) => Some(unit_at(units, p)?),
+                    Some(p) => Some(origin(p)?),
                     None => None,
                 },
                 first: previous != Some(header.xlayer_id()),
@@ -170,11 +193,52 @@ impl Av2PointView {
     }
 }
 
+/// Keep the replay anchor with one physical stream. A second track or
+/// sample description can use the same OPS numbers with different meanings.
+pub(in crate::ingest) struct Av2PointCursor {
+    pub(in crate::ingest) selector: Av2OperatingPointAssembler,
+    restart: Option<SubUnitId>,
+}
+
+impl Av2PointCursor {
+    pub(in crate::ingest) fn new(selector: Av2OperatingPointAssembler) -> Box<Self> {
+        Box::new(Self {
+            selector,
+            restart: None,
+        })
+    }
+
+    pub(in crate::ingest) fn select(
+        &mut self,
+        index: &mut AssemblyIndex,
+        units: &SnapshotVec<SubUnit>,
+        assembler: &Av2TemporalAssembler,
+        tu: &Av2TemporalUnit,
+        origin: impl Fn(usize) -> Option<SubUnitId>,
+    ) -> AnalyzerResult<(SubUnitId, Av2OperatingPointSelection)> {
+        let mut selection = self
+            .selector
+            .select(assembler, tu)
+            .diagnose(AnalyzerError::InvalidRecord)?;
+        let first = index
+            .av2_point
+            .as_deref_mut()
+            .and_then(|view| view.record(units, self, assembler, origin, tu, &mut selection))
+            .ok_or_else(|| {
+                AnalyzerError::InvalidRange(format!(
+                    "Invalid AV2 operating point source at byte {}",
+                    tu.obus()[0].offset
+                ))
+            })?;
+        Ok((first, selection))
+    }
+}
+
 /// Relate the selected syntax to original physical ranges without rebasing
 /// the session's unit identifiers or assigning excluded bytes to a frame.
 pub(in crate::ingest) struct Av2Group<'a> {
-    pub(super) full: &'a Av2TemporalUnit,
-    pub(super) selected: Option<&'a Av2OperatingPointSelection>,
+    pub(in crate::ingest) full: &'a Av2TemporalUnit,
+    pub(in crate::ingest) selected: Option<&'a Av2OperatingPointSelection>,
 }
 
 impl<'a> From<&'a Av2TemporalUnit> for Av2Group<'a> {
@@ -187,7 +251,7 @@ impl<'a> From<&'a Av2TemporalUnit> for Av2Group<'a> {
 }
 
 impl<'a> Av2Group<'a> {
-    pub(super) fn unit(&self) -> Option<&'a Av2TemporalUnit> {
+    pub(in crate::ingest) fn unit(&self) -> Option<&'a Av2TemporalUnit> {
         match self.selected {
             Some(sel) => sel.unit.as_ref(),
             None => Some(self.full),

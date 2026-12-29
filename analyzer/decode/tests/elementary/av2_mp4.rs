@@ -77,7 +77,11 @@ fn template() -> (Bytes, MovieBox) {
     (input, movie)
 }
 
-fn sample_file(input: Bytes, mut movie: MovieBox, tracks: &[&[&[u8]]]) -> AnalysisSession {
+fn sample_file(input: Bytes, movie: MovieBox, tracks: &[&[&[u8]]]) -> AnalysisSession {
+    open("color.mp4", sample_bytes(input, movie, tracks))
+}
+
+fn sample_bytes(input: Bytes, mut movie: MovieBox, tracks: &[&[&[u8]]]) -> Vec<u8> {
     assert_eq!(tracks.len(), movie.tracks.len());
     let offset = movie.tracks[0].mdia.minf.stbl.stco.offsets[0];
     let ftyp = input.slice(..offset as usize - 8);
@@ -97,7 +101,108 @@ fn sample_file(input: Bytes, mut movie: MovieBox, tracks: &[&[&[u8]]]) -> Analys
     }
     let mdat = encode_raw_box(FourCC::MDAT, &data).unwrap();
     let moov = encode_box(FourCC::MOOV, &movie).unwrap();
-    open("color.mp4", [ftyp.as_ref(), &mdat, &moov].concat())
+    [ftyp.as_ref(), &mdat, &moov].concat()
+}
+
+#[test]
+fn av2_mp4_point_replays_across_an_excluded_sample_and_rebinds_on_slot_changes() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    use mp4_formats::boxes::{Av2PixelInformationBox, TrackHeaderBox, VisualSampleEntryHeader};
+    const SCALED: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
+    const DUAL: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
+
+    let key = [&DUAL[58..102], &DUAL[135..180]].concat();
+    let mut narrow = DUAL[2..180].to_vec();
+    narrow[22..24].copy_from_slice(&[8, 0x80]);
+
+    // AVM 1.0.0 --all-layers --rawvideo, concatenating independent
+    // decodes at sample entry changes. Both descriptions use OPS id 1.
+    for (point, samples, switch, count, sha) in [
+        (
+            "0:0:0",
+            [&SCALED[2..168], &SCALED[170..278], &SCALED[280..]],
+            false,
+            2,
+            "cd48bd0c77971288dbe7c5f5a06e41105e43a6845d02f6ccc2cc77d96c92bf97",
+        ),
+        (
+            "31:1:0",
+            [&key[..], &narrow, &key],
+            true,
+            8,
+            "fca460e5455d726b180795f9305696058d4f6812442e5c0088dbc1048dd499da",
+        ),
+    ] {
+        let (input, mut movie) = template();
+        let track = &mut movie.tracks[0];
+        track.tkhd = TrackHeaderBox::default_video(1, 64, 64, 120);
+        let table = &mut track.mdia.minf.stbl;
+        let entry = |kind, bytes| SampleEntry::Av2 {
+            visual: VisualSampleEntryHeader::new(64, 64),
+            config: Av2CodecConfiguration::decode_with_exact(bytes, kind).unwrap(),
+            pixi: (kind == Av2SampleEntryKind::Av02).then(|| {
+                Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0x20][..]).unwrap()
+            }),
+            visual_ext: Default::default(),
+            additional_colr: Vec::new(),
+            pasp: None,
+            btrt: None,
+        };
+        table.stsd.entries = vec![entry(
+            Av2SampleEntryKind::Au02,
+            Bytes::from_static(&[7, 255]),
+        )];
+        table.stsc.entries[0].samples_per_chunk = 1;
+        if switch {
+            table.stsd.entries.insert(
+                0,
+                entry(
+                    Av2SampleEntryKind::Av02,
+                    Bytes::from([&[0, 5][..], &DUAL[2..58], &DUAL[102..135]].concat()),
+                ),
+            );
+            table.stss = None;
+            table
+                .stsc
+                .entries
+                .extend([(2, 2), (3, 1)].map(|(chunk, slot)| StscEntry {
+                    first_chunk: NonZeroU32::new(chunk).unwrap(),
+                    samples_per_chunk: 1,
+                    sample_description_index: NonZeroU32::new(slot).unwrap(),
+                }));
+        }
+        let bytes = sample_bytes(input, movie, &[&samples]);
+        let session = InputOptions::default()
+            .with_av2_operating_point(InputOptions::parse_av2_operating_point(point).unwrap())
+            .with_av2_complete_stream()
+            .open_source(
+                ByteSource::from_bytes("point.mp4", bytes.into()),
+                formats::MP4,
+            )
+            .unwrap();
+        super::verify_av2_point(&session, count, sha);
+        if !switch {
+            // T0 → T1 → T0. The second selected picture uses only the
+            // first, including on a new analysis cursor.
+            let graph = session.presentation();
+            let target = &graph.pictures()[1];
+            let record = graph.action(target.producer).unwrap().record;
+            let uses = playback()
+                .video()
+                .scan_pictures(&session, record, || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(uses.len(), 1);
+            assert_eq!(uses[0].picture, target.id);
+            assert!(
+                uses[0]
+                    .references
+                    .iter()
+                    .copied()
+                    .eq([graph.pictures()[0].id])
+            );
+        }
+    }
 }
 
 fn open_gop(

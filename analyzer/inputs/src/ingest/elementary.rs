@@ -27,7 +27,8 @@ use yams_diagnostics::{Diagnostic, ResultExt};
 mod av2_metadata;
 mod av2_projection;
 pub use av2_projection::Av2PointBinding;
-use av2_projection::{Av2Group, Av2PointView};
+use av2_projection::Av2PointView;
+pub(super) use av2_projection::{Av2Group, Av2PointCursor};
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
@@ -259,6 +260,10 @@ impl Av2History {
         })
     }
 
+    pub(super) fn has_frames(&self) -> bool {
+        self.last.is_some()
+    }
+
     pub(super) fn into_output(self) -> Av2OutputOrder<SubUnitId> {
         self.order
     }
@@ -348,8 +353,15 @@ fn av2_layer_color(
 }
 
 impl AssemblyIndex {
-    pub(super) fn begin_av2(&mut self, end: Av2End) {
-        self.av2_end = (end == Av2End::Bitstream).then(imbl::HashMap::new);
+    pub(super) fn begin_av2(&mut self, options: crate::InputOptions) {
+        self.av2_end = options.av2_complete_stream().then(imbl::HashMap::new);
+        self.av2_point = options
+            .av2_operating_point()
+            .map(|point| Box::new(Av2PointView::new(point)));
+    }
+
+    pub(super) fn requires_av2_history(&self) -> bool {
+        self.av2_complete_stream() || self.av2_point.is_some()
     }
 
     // AV2 §§7.1 and 7.21.5. A delimiter, a sample count or the end of
@@ -1268,6 +1280,11 @@ impl AssemblyIndex {
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<()> {
         let frame = record.frame;
+        if self.excluded_av2_sample(record.format, frame) {
+            graph.set_restart(frame.id, crate::presentation::Restart::Unknown);
+            graph.no_display(frame.id);
+            return Ok(());
+        }
         if self.frames.is_empty()
             || (frame.codec != codecs::VVC && frame.codec != codecs::AV2)
             || frame.is_corrupted
@@ -2088,22 +2105,18 @@ pub(crate) enum Av2End {
 /// record boundary is not a flush. Only the codec delimiter or EOF can commit.
 pub(super) struct Av2Index {
     assembler: Av2TemporalAssembler,
-    selector: Option<Box<Av2OperatingPointAssembler>>,
+    selector: Option<Box<Av2PointCursor>>,
     order: Av2History,
 }
 
 impl Av2Index {
     pub(super) fn new(draft: &mut IngestDraft, options: crate::InputOptions) -> Self {
         let end = options.av2_end();
-        let binding = &mut draft.container_configs.video_assembly;
-        binding.begin_av2(end);
-        binding.av2_point = options
-            .av2_operating_point()
-            .map(|point| Box::new(Av2PointView::new(point)));
+        draft.container_configs.video_assembly.begin_av2(options);
         Self {
             selector: options
                 .av2_operating_point()
-                .map(|p| Box::new(Av2OperatingPointAssembler::new(p))),
+                .map(|p| Av2PointCursor::new(Av2OperatingPointAssembler::new(p))),
             assembler: match end {
                 Av2End::Recording => Av2TemporalAssembler::for_random_access(),
                 Av2End::Bitstream => Av2TemporalAssembler::default(),
@@ -2192,6 +2205,7 @@ impl Av2Index {
                 .diagnose(AnalyzerError::InvalidRecord)?;
             if let Some(choice) = self.selector {
                 choice
+                    .selector
                     .finish_bitstream()
                     .diagnose(AnalyzerError::InvalidRecord)?;
             }
@@ -2212,37 +2226,14 @@ impl Av2Index {
     ) -> AnalyzerResult<()> {
         match result {
             Ok(Some(tu)) => {
-                let mut selected = self
-                    .selector
-                    .as_mut()
-                    .map(|selector| {
-                        selector
-                            .select(&self.assembler, &tu)
-                            .diagnose(AnalyzerError::InvalidRecord)
-                    })
-                    .transpose()?;
-                if let Some(choice) = &mut selected {
-                    let first = draft
-                        .container_configs
-                        .video_assembly
-                        .av2_point
-                        .as_deref_mut()
-                        .and_then(|view| {
-                            view.record(
-                                &draft.sub_units,
-                                self.assembler.parameter_offsets().chain(
-                                    self.selector.iter().flat_map(|s| s.parameter_offsets()),
-                                ),
-                                &tu,
-                                choice,
-                            )
-                        })
-                        .ok_or_else(|| {
-                            AnalyzerError::InvalidRange(format!(
-                                "Invalid AV2 operating point source at byte {}",
-                                tu.obus()[0].offset
-                            ))
-                        })?;
+                let selected = if let Some(cursor) = &mut self.selector {
+                    let (first, choice) = cursor.select(
+                        &mut draft.container_configs.video_assembly,
+                        &draft.sub_units,
+                        &self.assembler,
+                        &tu,
+                        |offset| unit_at(&draft.sub_units, offset),
+                    )?;
                     if choice.unit.is_none() {
                         // A whole IVF record may have no retained instruction.
                         // Keep its validated coverage until the next selected
@@ -2250,7 +2241,10 @@ impl Av2Index {
                         self.order.recording_start.get_or_insert(first);
                         return Ok(());
                     }
-                }
+                    Some(choice)
+                } else {
+                    None
+                };
                 commit_av2(
                     draft,
                     Av2Group {

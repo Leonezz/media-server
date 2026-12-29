@@ -100,7 +100,6 @@ impl InputOptions {
         observer.checkpoint(IndexPhase::Reading { offset: 0, bytes })?;
         let mut builder = SessionBuilder::new(format, SessionOrigin::Recording);
         let draft = if self.av2_complete_stream() || self.av2_operating_point().is_some() {
-            use ingest::elementary::Av2End;
             if self.vvc_operating_point().is_some() {
                 return Err(crate::AnalyzerError::InvalidRange(
                     "An AV2 stream cannot select a VVC operating point".into(),
@@ -114,13 +113,11 @@ impl InputOptions {
                     crate::video::Bindings::default(),
                     self,
                 )?,
+                crate::formats::MP4 => ingest::mp4::ingest_at(&source, observer, self)?,
                 _ if self.av2_operating_point().is_some() => {
                     return Err(crate::AnalyzerError::UnsupportedFormat(
-                        "AV2 operating point requires an AV2 OBU or AV02 IVF recording".into(),
+                        "AV2 operating point requires AV2 OBU, AV02 IVF or a self-contained AV2 MP4".into(),
                     ));
-                }
-                crate::formats::MP4 => {
-                    ingest::mp4::ingest_at(&source, observer, Av2End::Bitstream)?
                 }
                 _ => {
                     return Err(crate::AnalyzerError::UnsupportedFormat(

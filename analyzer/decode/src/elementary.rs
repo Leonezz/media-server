@@ -730,6 +730,64 @@ impl<'a> Av2Render<'a> {
 }
 
 impl Av2 {
+    fn read_group(
+        assembler: &mut Av2TemporalAssembler,
+        record: &Record<'_>,
+        group: std::ops::Range<usize>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Av2TemporalUnit, VideoIssue> {
+        let external = record
+            .session
+            .mp4_av2_declaration(record.assembly.record)
+            .is_some();
+        let mut remaining = Av2TemporalAssembler::MAX_UNIT_BYTES;
+        let mut obus = Vec::new();
+        let mut sample = None;
+        for i in group.clone() {
+            if stop() {
+                return Err(VideoIssue::Cancelled);
+            }
+            let id = SubUnitId(i as u32);
+            let bytes = record.bytes(id, &mut remaining)?;
+            let obu = Av2Obu::decode_exact(bytes).map_err(av2::DecodeError::from)?;
+            let offset = record
+                .session
+                .sub_unit(id)
+                .ok_or("Missing AV2 OBU")?
+                .byte_range
+                .start;
+            if i == group.start
+                && (external
+                    || obu.header().obu_type != codec_av2::obu::Av2ObuType::TemporalDelimiter)
+            {
+                sample = Some(offset);
+            }
+            if sample.is_some() {
+                obus.push(obu);
+            } else if assembler
+                .push(offset, obu)
+                .map_err(av2::DecodeError::from)?
+                .is_some()
+            {
+                return Err("Multiple temporal units in an AV2 group".into());
+            }
+        }
+        let unit = if let Some(offset) = sample {
+            assembler
+                .assemble_external_unit(offset, obus)
+                .map_err(av2::DecodeError::from)?
+        } else {
+            assembler
+                .finish()
+                .map_err(av2::DecodeError::from)?
+                .ok_or("Missing complete AV2 temporal unit")?
+        };
+        if group.len() != unit.obus().len() {
+            return Err(av2::DecodeError::MissingReference.into());
+        }
+        Ok(unit)
+    }
+
     fn preceding_units(
         assembler: &mut Av2TemporalAssembler,
         record: &Record<'_>,
@@ -746,6 +804,45 @@ impl Av2 {
         }
         // Replay the original global OBUs, including their physical offsets.
         // The assembler bounds each TU separately and checks every delimiter.
+        // A sample boundary is authoritative, including when the entire
+        // TU was filtered. Do not feed interleaved audio, configuration
+        // records or another track into this description's assembler.
+        if let Some(declaration) = record.session.mp4_av2_declaration(record.assembly.record) {
+            let mut next = start;
+            while next < end {
+                if stop() {
+                    return Err(VideoIssue::Cancelled);
+                }
+                let id = SubUnitId(next as u32);
+                let unit = record
+                    .session
+                    .sub_unit(id)
+                    .ok_or("Missing AV2 sample input")?;
+                let sample = record
+                    .session
+                    .frame(unit.frame_id)
+                    .ok_or("Missing AV2 sample")?;
+                if record.index.av2_point_binding(id).is_none()
+                    || record.session.mp4_av2_declaration(sample.id) != Some(declaration)
+                {
+                    next += 1;
+                    continue;
+                }
+                let limit = next
+                    .checked_add(sample.sub_units.len())
+                    .filter(|&n| n <= end)
+                    .ok_or("AV2 sample exceeds the replay interval")?;
+                if sample.sub_units.first() != Some(&id)
+                    || sample.sub_units.last().map(|i| i.0 as usize) != limit.checked_sub(1)
+                {
+                    return Err("Disjoint AV2 sample input".into());
+                }
+                let tu = Self::read_group(assembler, record, next..limit, stop)?;
+                check(assembler, tu)?;
+                next = limit;
+            }
+            return Ok(());
+        }
         for i in start..end {
             if stop() {
                 return Err(VideoIssue::Cancelled);
@@ -808,7 +905,9 @@ impl Av2 {
                     next_input: binding.replay_start.0 as usize,
                 }));
             }
-            let mut assembler = if !record.index.av2_complete_stream()
+            let declaration = record.session.mp4_av2_declaration(frame.record);
+            let mut assembler = if declaration.is_none()
+                && !record.index.av2_complete_stream()
                 && (recording_start.is_some() || point.is_some())
             {
                 Av2TemporalAssembler::for_random_access()
@@ -818,7 +917,7 @@ impl Av2 {
             // Replay the declaration as a whole. A parameter unselected at
             // the key can be activated by a later producer. Its provenance
             // belongs to the sample description, even in a moov after mdat.
-            if let Some(config) = record.session.mp4_av2_declaration(frame.record) {
+            if let Some(config) = declaration {
                 let declaration = record
                     .session
                     .frame(config)
@@ -849,6 +948,12 @@ impl Av2 {
                     assembler
                         .install_external_parameters(offset, &external)
                         .map_err(av2::DecodeError::from)?;
+                    if let Some(point) = &mut self.operating_point {
+                        point
+                            .selection
+                            .install_external_parameters(offset, &external)
+                            .map_err(av2::DecodeError::from)?;
+                    }
                 }
             }
             self.assembler = Some(assembler);
@@ -884,50 +989,7 @@ impl Av2 {
                 stop,
             )?;
         }
-        let mut remaining = Av2TemporalAssembler::MAX_UNIT_BYTES;
-        let mut obus = Vec::new();
-        let mut sample = None;
-        for i in frame.group.clone() {
-            if stop() {
-                return Err(VideoIssue::Cancelled);
-            }
-            let id = SubUnitId(i as u32);
-            let bytes = record.bytes(id, &mut remaining)?;
-            let obu = Av2Obu::decode_exact(bytes).map_err(av2::DecodeError::from)?;
-            let offset = record
-                .session
-                .sub_unit(id)
-                .ok_or("Missing AV2 OBU")?
-                .byte_range
-                .start;
-            if i == frame.group.start
-                && obu.header().obu_type != codec_av2::obu::Av2ObuType::TemporalDelimiter
-            {
-                sample = Some(offset);
-            }
-            if sample.is_some() {
-                obus.push(obu);
-            } else if assembler
-                .push(offset, obu)
-                .map_err(av2::DecodeError::from)?
-                .is_some()
-            {
-                return Err("Multiple temporal units in an AV2 group".into());
-            }
-        }
-        let unit = if let Some(offset) = sample {
-            assembler
-                .assemble_external_unit(offset, obus)
-                .map_err(av2::DecodeError::from)?
-        } else {
-            assembler
-                .finish()
-                .map_err(av2::DecodeError::from)?
-                .ok_or("Missing complete AV2 temporal unit")?
-        };
-        if frame.group.len() != unit.obus().len() {
-            return Err(av2::DecodeError::MissingReference.into());
-        }
+        let unit = Self::read_group(assembler, record, frame.group.clone(), stop)?;
         let (unit, selected) = if let Some(point) = &mut self.operating_point {
             let selection = point
                 .selection

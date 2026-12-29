@@ -42,6 +42,8 @@ mod av2_export;
 mod av2_fragments;
 #[path = "mp4_track_inventory/av2_groups.rs"]
 mod av2_groups;
+#[path = "mp4_track_inventory/av2_point.rs"]
+mod av2_point;
 
 const TEST_SPS_NALU: &[u8] = &[
     0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00,
@@ -293,14 +295,9 @@ fn video_file(
         .unwrap()
 }
 
-fn video_bytes(
-    entry: SampleEntry,
-    samples: &[&[u8]],
-    edit: impl FnOnce(&mut SampleTableBox),
-) -> Bytes {
+fn video_movie(entry: SampleEntry, samples: &[&[u8]]) -> MovieBox {
     let duration = samples.len() as u64 * 40;
-    let payload = samples.concat();
-    let mut movie = MovieBox {
+    MovieBox {
         mvhd: MovieHeaderBox {
             next_track_id: 2,
             ..Default::default()
@@ -323,7 +320,16 @@ fn video_bytes(
         udta: None,
         meta: None,
         pssh: Vec::new(),
-    };
+    }
+}
+
+fn video_bytes(
+    entry: SampleEntry,
+    samples: &[&[u8]],
+    edit: impl FnOnce(&mut SampleTableBox),
+) -> Bytes {
+    let payload = samples.concat();
+    let mut movie = video_movie(entry, samples);
     edit(&mut movie.tracks[0].mdia.minf.stbl);
     let offset = build_mp4(&movie, &payload).len() - payload.len();
     for pos in &mut movie.tracks[0].mdia.minf.stbl.stco.offsets {
