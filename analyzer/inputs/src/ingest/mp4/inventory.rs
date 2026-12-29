@@ -152,9 +152,15 @@ impl MovieInventory for AnalysisSession {
                 .is_none_or(|r| r.status != Mp4DescriptionStatus::Supported)
             || binding.colour.len() != 1
             || self.mp4_av2_alpha(action.track).is_some()
+            || matches!(
+                self.track_capabilities(action.track)
+                    .and_then(|c| c.reason.as_ref()),
+                Some(TrackCapabilityReason::UnsupportedEssentialGroup { .. })
+            )
+            || self.mp4_visual_group_conflict(action.track).is_some()
             || self
-                .mp4_required_visual_group(action.track, action.record, action.record)
-                .is_some()
+                .mp4_visual_groups(action.record)
+                .is_some_and(|g| g.unsupported.is_some())
             || self
                 .mp4_video_projection(action.record)
                 .is_some_and(|edit| !edit.has_visible_interval())
@@ -166,8 +172,16 @@ impl MovieInventory for AnalysisSession {
         let [alpha] = &*binding.opacity else {
             return MissingOrAmbiguousOpacity;
         };
+        // ISO/IEC 14496-12 §§10.9–10.10 assign pasr and casg to the
+        // sample. A differently sized mask cannot be aligned by changing
+        // the aspect ratio or cropping the composed picture.
+        let assembly = crate::ingest::elementary::assemblies(self);
+        let size = |a| assembly?.for_action(a)?.display_size;
         graph
             .action_for_unit(*alpha)
+            .filter(|mask| {
+                mask.record == action.record && size(action).is_some_and(|s| size(mask) == Some(s))
+            })
             .and_then(|a| graph.instruction_display(a.id))
             .filter(|e| {
                 graph.auxiliary_plane(e.id) == Some(AuxiliaryPlane::Alpha)

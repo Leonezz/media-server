@@ -317,6 +317,10 @@ fn any_entry_with_pasp_conflicts_with_an_active_pasr_in_the_same_track() {
 fn init(default: u32) -> Vec<u8> {
     let mut stbl = single_stbl(entry(), vec![], 40, 0);
     stbl.sgpd.push(description(FourCC::PASR, default));
+    init_with_table(stbl)
+}
+
+pub(super) fn init_with_table(stbl: SampleTableBox) -> Vec<u8> {
     let movie = MovieBox {
         mvhd: MovieHeaderBox {
             next_track_id: 2,
@@ -451,17 +455,21 @@ fn clipping_rebases_local_defaults_and_deduplicates_only_equal_payloads() {
     );
 }
 
+pub(super) fn essential_group() -> SampleGroupDescriptionBox {
+    let mut group = SampleGroupDescriptionBox::decode_exact(
+        &b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd"[..],
+    )
+    .unwrap();
+    group.default_sample_description_index = Some(0x10001);
+    group
+}
+
 #[test]
 fn a_late_essential_group_cannot_turn_a_partial_index_into_a_complete_export() {
     let mut wire = init(0);
     fragment(&mut wire, 1, |_| {});
     fragment(&mut wire, 2, |traf| {
-        let mut group = SampleGroupDescriptionBox::decode_exact(
-            &b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01stsd"[..],
-        )
-        .unwrap();
-        group.default_sample_description_index = Some(0x10001);
-        traf.sgpd.push(group);
+        traf.sgpd.push(essential_group());
     });
     let s = analyzer_inputs::Inputs::from_bytes("late-essential.mp4", wire.into(), None).unwrap();
     let ids = samples(&s);

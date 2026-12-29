@@ -1034,6 +1034,203 @@ fn embedded_alpha_distinguishes_an_implicit_release_from_the_same_triggers_redis
 }
 
 #[test]
+fn embedded_alpha_uses_visual_groups_on_the_composition_sample() {
+    use super::av2_groups::{description, runs};
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane::{Colour, MissingOrAmbiguousOpacity};
+    let [key, pending, ..] = layer_pair_samples(Auxiliary::Alpha);
+    let entry = layered_entry(None, true, Some((2, false)));
+    let build = |blocked: Option<u32>| {
+        layered_file_with(entry.clone(), &[&key, &pending, SHOW_PAIR], &[1], |table| {
+            table.sgpd.push(description(FourCC::PASR, 0));
+            table.sbgp.push(runs(FourCC::PASR, &[(2, 1), (1, 0)]));
+            table.sgpd.push(description(FourCC::CASG, 0));
+            table.sbgp.push(runs(FourCC::CASG, &[(1, 0), (2, 1)]));
+            if let Some(skip) = blocked {
+                table.sgpd.push(description(FourCC::ILCE, 0));
+                table.sbgp.push(runs(FourCC::ILCE, &[(skip, 0), (1, 1)]));
+            }
+        })
+    };
+    let source = build(None);
+    let replay = remux_all_layers(&source);
+    for s in [&source, &replay] {
+        let ids = sample_ids(s);
+        let d = s.presentation().displays();
+        assert_eq!(d.len(), 6, "{:?}", s.diagnostics);
+        for (i, (colour, mask)) in [(0, 1), (2, 4), (3, 5)].into_iter().enumerate() {
+            let groups = s.mp4_visual_groups(ids[i]).unwrap();
+            assert_eq!(
+                groups
+                    .pixel_aspect_ratio
+                    .map(|p| (p.entry.h_spacing, p.entry.v_spacing)),
+                (i != 2).then_some((4, 3))
+            );
+            assert_eq!(
+                groups
+                    .clean_aperture
+                    .map(|p| p.entry.clean_aperture_width_n),
+                (i != 0).then_some(60)
+            );
+            assert_eq!(
+                s.mp4_av2_plane(d[colour].id),
+                Colour {
+                    opacity: d[mask].id
+                }
+            );
+        }
+        assert!(analyzer_inputs::record_preview_compatible(
+            s,
+            s.frame(ids[0]).unwrap()
+        ));
+    }
+    // One SEF triggers both the pending display and its own redisplay.
+    // An unsupported group on one instruction must not hide the other.
+    for (skip, blocked, allowed, opacity) in [(1, 2, 3, 5), (2, 3, 2, 4)] {
+        let s = build(Some(skip));
+        let d = s.presentation().displays();
+        assert_eq!(d[2].trigger, d[3].trigger);
+        assert_eq!(s.mp4_av2_plane(d[blocked].id), MissingOrAmbiguousOpacity);
+        assert_eq!(
+            s.mp4_av2_plane(d[allowed].id),
+            Colour {
+                opacity: d[opacity].id
+            }
+        );
+    }
+}
+
+#[test]
+fn embedded_alpha_rejects_a_late_essential_group_without_losing_the_binding() {
+    use super::av2_groups::{essential_group, init_with_table};
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
+    let [key, ..] = layer_pair_samples(Auxiliary::Alpha);
+    let entry = layered_entry(None, true, Some((2, false)));
+    let mut wire = init_with_table(single_stbl(entry, Vec::new(), 40, 0));
+    wire[16..20].copy_from_slice(b"av02");
+    for seq in 1..=2 {
+        let mut moof = super::av2_fragments::fragment(seq, 1, None, &[(&key, 40)]);
+        if seq == 2 {
+            moof.trafs[0].sgpd.push(essential_group());
+        }
+        let offset = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
+        moof.trafs[0].truns[0].data_offset = Some(offset as i32);
+        wire.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+        wire.extend(encode_raw_box(FourCC::MDAT, &key).unwrap());
+        let s = Inputs::from_bytes("late.mp4", Bytes::copy_from_slice(&wire), None).unwrap();
+        let ids = sample_ids(&s);
+        assert_eq!(ids.len(), 1, "{:?}", s.diagnostics);
+        assert!(s.mp4_av2_embedded_alpha(ids[0]).is_some());
+        let info = s.tracks[0].container_info.as_ref().unwrap();
+        assert_eq!(info.declared_sample_count, Some(seq.into()));
+        assert_eq!(
+            matches!(
+                info.capabilities.reason,
+                Some(TrackCapabilityReason::UnsupportedEssentialGroup { .. })
+            ),
+            seq == 2
+        );
+        let d = s.presentation().displays();
+        assert_eq!(
+            s.mp4_av2_plane(d[0].id),
+            if seq == 1 {
+                Mp4Av2Plane::Colour { opacity: d[1].id }
+            } else {
+                Mp4Av2Plane::MissingOrAmbiguousOpacity
+            }
+        );
+        assert_eq!(
+            analyzer_inputs::record_preview_compatible(&s, s.frame(ids[0]).unwrap()),
+            seq == 1
+        );
+    }
+}
+
+#[test]
+fn embedded_alpha_cannot_use_a_group_to_align_different_rasters() {
+    use super::av2_groups::description;
+    use analyzer_inputs::ingest::{elementary::assemblies, mp4::Mp4Av2Plane};
+    use codec_av2::obu::{Av2Obu, Av2ObuHeader, Av2ObuStream};
+
+    // Keep the X1 alpha declaration but supply a 64x64 key instead of 128x96.
+    let [mut key, ..] = layer_pair_samples(Auxiliary::Alpha);
+    key.truncate(key.len() - x1_key_and_delta().0.len());
+    let mut small = include_bytes!("../../../../codec/av2/tests/data/gray.obu")[2..].to_vec();
+    small[4] |= 0x20; // seq_lcr_id = 1
+    for obu in Av2ObuStream::decode_exact(&small[..]).unwrap().obus {
+        let header = Av2ObuHeader::try_new(obu.header().obu_type, 0, Some((0, 1))).unwrap();
+        let layered = Av2Obu::try_new(header, obu.payload().clone()).unwrap();
+        key.extend(layered.encode_to_vec().unwrap());
+    }
+    for grouped in [false, true] {
+        let s = layered_file_with(
+            layered_entry(None, true, Some((2, false))),
+            &[&key],
+            &[1],
+            |table| {
+                if grouped {
+                    table.sgpd.push(description(FourCC::PASR, 1));
+                }
+            },
+        );
+        let id = sample_ids(&s)[0];
+        assert!(s.mp4_av2_embedded_alpha(id).is_some());
+        assert_eq!(
+            assemblies(&s)
+                .unwrap()
+                .for_record(id)
+                .map(|f| f.display_size)
+                .collect::<Vec<_>>(),
+            [Some((128, 96)), Some((64, 64))]
+        );
+        assert_eq!(
+            s.mp4_av2_plane(s.presentation().displays()[0].id),
+            Mp4Av2Plane::MissingOrAmbiguousOpacity
+        );
+        assert!(!analyzer_inputs::record_preview_compatible(
+            &s,
+            s.frame(id).unwrap()
+        ));
+    }
+}
+
+#[test]
+fn embedded_alpha_in_av02_still_honours_track_wide_group_conflicts() {
+    use super::av2_groups::description;
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane::{Colour, MissingOrAmbiguousOpacity};
+    let lcr = &auxiliary_lcr(Auxiliary::Alpha);
+    let config = [&[0, 2][..], lcr, &TIP[8..42]].concat();
+    let entry = layered_entry(Some(config), true, Some((2, false)));
+    for conflict in [false, true] {
+        let s = layered_file_with(entry.clone(), &[&TIP[42..86]], &[1], |table| {
+            table.sgpd.push(description(FourCC::PASR, 1));
+            if conflict {
+                // Even an unused entry with an equivalent ratio conflicts.
+                let mut alternate = entry.clone();
+                let SampleEntry::Av2 { pasp, .. } = &mut alternate else {
+                    unreachable!()
+                };
+                *pasp = Some(mp4_formats::boxes::PixelAspectRatioBox {
+                    h_spacing: 4,
+                    v_spacing: 3,
+                });
+                table.stsd.entries.push(alternate);
+            }
+        });
+        let d = s.presentation().displays();
+        assert_eq!(
+            s.mp4_visual_group_conflict(TrackId(0)),
+            conflict.then_some(FourCC::PASR)
+        );
+        let expected = if conflict {
+            MissingOrAmbiguousOpacity
+        } else {
+            Colour { opacity: d[1].id }
+        };
+        assert_eq!(s.mp4_av2_plane(d[0].id), expected);
+    }
+}
+
+#[test]
 fn av2_auxiliary_lcr_keeps_delayed_and_explicit_redisplays_attached_to_their_instructions() {
     use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
     let [key, pending, ..] = layer_pair_samples(Auxiliary::Segmentation);
