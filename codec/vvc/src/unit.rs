@@ -292,7 +292,7 @@ impl VvcNalUnit {
                     f.payload,
                     header.nuh_layer_id.get(),
                     header.temporal_id(),
-                    timing,
+                    |at| timing(at).map(codec_h26x::VvcTimingLayout::Picture),
                 )?;
                 Ok((VvcSyntax::Sei(messages.into()), 0))
             }

@@ -944,7 +944,9 @@ fn dui_wire_prefix_preserves_the_context_dependent_tail() {
     assert!(matches!(
         sei.messages[1].data,
         SeiData::Codec(VvcSeiPayload::DecodingUnitInfo(VvcDecodingUnitInfo {
-            dui_decoding_unit_idx: 1
+            dui_decoding_unit_idx: 1,
+            delays: None,
+            ..
         }))
     ));
     let group = sei.timing_groups().next().unwrap();

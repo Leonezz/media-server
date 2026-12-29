@@ -7,6 +7,14 @@ fn inspect_pt(
     tid: u8,
     resolve: impl Fn(u32) -> Option<VvcPictureTimingLayout>,
 ) -> InspectReport<VvcSeiMessages, SeiError> {
+    inspect_timing(ebsp, tid, |at| resolve(at).map(VvcTimingLayout::Picture))
+}
+
+pub(super) fn inspect_timing(
+    ebsp: &[u8],
+    tid: u8,
+    resolve: impl Fn(u32) -> Option<VvcTimingLayout>,
+) -> InspectReport<VvcSeiMessages, SeiError> {
     let mut c = ByteReader::from_slice(ebsp);
     let ordinary =
         Prefix.read_in_layer_with_timing(&mut c, Sei::<()>::F.payload_bytes, 0, tid, &resolve);
@@ -376,7 +384,7 @@ fn du_counts_require_both_payload_bits_and_the_inclusive_detail_budget() {
         let mut reader = ByteReader::from_slice(&ebsp);
         let parsed = Prefix
             .read_in_layer_with_timing(&mut reader, Sei::<()>::F.payload_bytes, 0, 1, |_| {
-                Some(layout)
+                Some(VvcTimingLayout::Picture(layout))
             })
             .unwrap();
         if count == cap {

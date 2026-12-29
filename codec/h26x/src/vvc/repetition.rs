@@ -2,7 +2,7 @@
 //! extension bits. A PU can span several NAL units of either SEI kind.
 
 use super::{
-    MAX_SEI_DETAIL_HEAP_BYTES, VvcBufferingPeriod, VvcDecodingUnitInfo, VvcScalableNesting,
+    MAX_SEI_DETAIL_HEAP_BYTES, VvcBufferingPeriod, VvcDecodingUnitPrefix, VvcScalableNesting,
     VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui, nesting,
 };
 use crate::{SeiData, SeiPayload};
@@ -331,7 +331,7 @@ impl VvcSeiTimingGroup<'_> {
     /// but malformed index remains an error for DU association.
     pub fn decoding_units(
         &self,
-    ) -> impl Iterator<Item = WireCodecResult<(SeiPayload, u32, VvcDecodingUnitInfo)>> + '_ {
+    ) -> impl Iterator<Item = WireCodecResult<(SeiPayload, u32, VvcDecodingUnitPrefix)>> + '_ {
         let kept = if self.timing.dui { self.kept } else { &[] };
         dui::records(kept, self.duis).map(dui::Record::payload)
     }

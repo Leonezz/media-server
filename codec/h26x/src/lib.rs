@@ -17,13 +17,14 @@ pub use vvc::prefix::{
     VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
 pub use vvc::{
-    VvcBufferingPeriod, VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitInfo, VvcDuHrd,
-    VvcInitialCpb, VvcLevelIdc, VvcManifestDescription, VvcManifestEntry, VvcPictureHash,
-    VvcPictureHashes, VvcPictureTiming, VvcPictureTimingLayout, VvcPictureTimingPayload,
-    VvcPtAlternative, VvcPtAlternativeCpb, VvcPtDecodingUnit, VvcPtDuCpb, VvcPtSublayer,
-    VvcScalableNesting, VvcSei, VvcSeiDeclaration, VvcSeiIssue, VvcSeiManifest, VvcSeiMessages,
-    VvcSeiPayload, VvcSeiPrefix, VvcSeiPrefixIndication, VvcSeiTiming, VvcSeiTimingGroup,
-    VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary,
+    VvcBufferingPeriod, VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitDelays,
+    VvcDecodingUnitInfo, VvcDecodingUnitLayout, VvcDecodingUnitPrefix, VvcDuHrd, VvcInitialCpb,
+    VvcLevelIdc, VvcManifestDescription, VvcManifestEntry, VvcPictureHash, VvcPictureHashes,
+    VvcPictureTiming, VvcPictureTimingLayout, VvcPictureTimingPayload, VvcPtAlternative,
+    VvcPtAlternativeCpb, VvcPtDecodingUnit, VvcPtDuCpb, VvcPtSublayer, VvcScalableNesting, VvcSei,
+    VvcSeiDeclaration, VvcSeiIssue, VvcSeiManifest, VvcSeiMessages, VvcSeiPayload, VvcSeiPrefix,
+    VvcSeiPrefixIndication, VvcSeiTiming, VvcSeiTimingGroup, VvcSubpictureLevel,
+    VvcSubpictureLevelInfo, VvcSubpictureLevelSummary, VvcTimingLayout,
 };
 
 use std::{borrow::Cow, ops::Range};

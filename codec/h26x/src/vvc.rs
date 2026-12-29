@@ -2,6 +2,13 @@
 //! A malformed optional interpretation is recoverable only at a known
 //! payload boundary. The shared SEI reader still validates the entire EBSP.
 
+/// Message-specific syntax selected by the applicable buffering period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VvcTimingLayout {
+    Picture(VvcPictureTimingLayout),
+    DecodingUnit(VvcDecodingUnitLayout),
+}
+
 const MAX_SUBLAYERS: usize = 7; // §7.4.3.3 vps_max_sublayers_minus1
 const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
@@ -12,7 +19,9 @@ pub use subpicture::{
 mod buffering;
 pub use buffering::{VvcBufferingPeriod, VvcDuHrd, VvcInitialCpb};
 mod dui;
-pub use dui::VvcDecodingUnitInfo;
+pub use dui::{
+    VvcDecodingUnitDelays, VvcDecodingUnitInfo, VvcDecodingUnitLayout, VvcDecodingUnitPrefix,
+};
 mod extract;
 mod hash;
 mod manifest;
@@ -339,6 +348,9 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
     match data {
         SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => bp.heap_bytes(),
         SeiData::Codec(VvcSeiPayload::PictureTiming(pt)) => pt.heap_bytes(),
+        SeiData::Codec(VvcSeiPayload::DecodingUnitInfo(dui)) if dui.delays.is_some() => {
+            size_of::<VvcDecodingUnitDelays>()
+        }
         SeiData::Codec(VvcSeiPayload::SubpictureLevelInfo(sli)) => sli.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
@@ -416,15 +428,16 @@ impl VvcSei {
         self.read_with_layer(c, field, Some(nal_layer_id), None)
     }
 
-    /// Resolve each direct or nested PT by the logical start of its payload
-    /// in this NAL's RBSP. Leave it opaque if the BP is unknown or ambiguous.
+    /// Resolve each direct or nested PT or DUI by the logical start of its
+    /// payload in this NAL's RBSP. Preserve the self-contained DUI index
+    /// even if the applicable BP is unknown or ambiguous.
     pub fn read_in_layer_with_timing<C: ByteCursor>(
         self,
         c: &mut C,
         field: FieldSpec,
         nal_layer_id: u8,
         temporal_id: u8,
-        resolve: impl Fn(u32) -> Option<VvcPictureTimingLayout>,
+        resolve: impl Fn(u32) -> Option<VvcTimingLayout>,
     ) -> Result<VvcSeiMessages, SeiError> {
         nesting::check_layer(nal_layer_id)?;
         self.read_with_layer(
@@ -640,7 +653,8 @@ impl VvcPayloadSyntax {
             }
             Self::PictureTiming => {
                 if let Some(timing) = timing
-                    && let Some(layout) = (timing.resolve)(c.logical_bits_read() / 8)
+                    && let Some(VvcTimingLayout::Picture(layout)) =
+                        (timing.resolve)(c.logical_bits_read() / 8)
                 {
                     let value = VvcPictureTiming::read(c, layout, timing.temporal_id)?;
                     (
@@ -652,13 +666,16 @@ impl VvcPayloadSyntax {
                 }
             }
             Self::DecodingUnitInfo => {
-                let info = c.scope(
-                    VvcDecodingUnitInfo::SCHEMA.root,
-                    VvcDecodingUnitInfo::decode,
-                )?;
+                let layout = timing.and_then(|t| match (t.resolve)(c.logical_bits_read() / 8) {
+                    Some(VvcTimingLayout::DecodingUnit(layout)) => Some((layout, t.temporal_id)),
+                    _ => None,
+                });
+                let info = c.scope(VvcDecodingUnitInfo::SCHEMA.root, |c| {
+                    VvcDecodingUnitInfo::read(c, layout)
+                })?;
                 (
                     SeiData::Codec(VvcSeiPayload::DecodingUnitInfo(info)),
-                    Opaque,
+                    if layout.is_some() { Extension } else { Opaque },
                 )
             }
             Self::DecodedPictureHash => {

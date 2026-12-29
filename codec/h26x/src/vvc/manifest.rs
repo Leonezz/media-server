@@ -339,7 +339,7 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     let result = match placement.syntax(kind) {
         VvcPayloadSyntax::PrefixIndication => indication_prefix(&mut b),
         VvcPayloadSyntax::ScalableNesting(_) => nesting_prefix(&mut b, data),
-        VvcPayloadSyntax::DecodingUnitInfo => match super::VvcDecodingUnitInfo::decode(&mut b) {
+        VvcPayloadSyntax::DecodingUnitInfo => match super::VvcDecodingUnitInfo::index(&mut b) {
             Ok(_) => return Ok(()), // The remaining syntax depends on the active BP.
             Err(e) => Err(e),
         },

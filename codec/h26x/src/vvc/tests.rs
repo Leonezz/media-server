@@ -1227,6 +1227,7 @@ fn mounted_ebsp_offsets_and_diagnostics_include_the_enclosing_prefix_once() {
 }
 
 mod buffering;
+mod dui;
 mod nesting;
 mod picture_timing;
 mod subpicture;
