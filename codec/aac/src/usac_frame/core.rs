@@ -1,7 +1,7 @@
 //! Core coder data for one configured slot. AU ordering, extensions and
 //! enhancement payloads belong to the enclosing frame reader.
 use super::{
-    AACCodecError, AACCodecResult, Element, FdChannel, FdPrefix, LpdPrefix,
+    AACCodecResult, ChannelSlot, FdChannel, FdPrefix, LpdPrefix,
     history::{CoreContext, Side},
     position,
 };
@@ -159,14 +159,14 @@ impl CorePrefix {
 
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
-        element: &Element,
+        element: ChannelSlot<'_>,
         context: CoreContext<'_>,
         independent: bool,
         end: usize,
     ) -> AACCodecResult<Self> {
         let start = position(b, end);
         let element = match element {
-            Element::Single(channel) => {
+            ChannelSlot::Single(channel) => {
                 let mode = Self::mode(b, 0)?;
                 CoreElement::Single(Self::channel(
                     b,
@@ -178,14 +178,15 @@ impl CorePrefix {
                     independent,
                 )?)
             }
-            Element::Pair(pair) => {
+            ChannelSlot::Pair(pair) => {
+                let layout = pair.stereo_config_index.unwrap_or(StereoConfig::Regular);
                 let mode = Self::mode(b, 0)?;
-                let second = (element.core_channels() == 2)
+                let second = (layout.core_channels() == 2)
                     .then(|| Self::mode(b, 1))
                     .transpose()?;
                 let stereo = (mode == CoreMode::FrequencyDomain
                     && second == Some(CoreMode::FrequencyDomain))
-                .then_some(pair.stereo_config_index.unwrap_or(StereoConfig::Regular));
+                .then_some(layout);
                 let core = pair.channel.usac_core_config;
                 let first =
                     Self::channel(b, mode, Side::First, context, core, stereo, independent)?;
@@ -210,13 +211,10 @@ impl CorePrefix {
                     .transpose()?;
                 CoreElement::Pair { first, second }
             }
-            Element::Lfe => {
+            ChannelSlot::Lfe => {
                 CoreElement::Lfe(Box::new(b.scope(Self::F.fd_channel_stream, |b| {
                     FdChannel::lfe(b, context, independent)
                 })?))
-            }
-            Element::Extension(_) => {
-                return Err(AACCodecError::InvalidSyntax("expected USAC core element"));
             }
         };
         Ok(Self {

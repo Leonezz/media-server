@@ -8,6 +8,7 @@ mod fd;
 mod history;
 mod lpd;
 mod pre_roll;
+mod sbr;
 mod spectral;
 #[cfg(test)]
 mod tests;
@@ -22,7 +23,9 @@ use wire_codec::{
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
     errors::{AACCodecError, AACCodecResult},
-    mpeg4_configuration::usac_specific_config::{Element, FrameLength, UsacConfig},
+    mpeg4_configuration::usac_specific_config::{
+        Channel, ChannelPair, Element, FrameLength, UsacConfig,
+    },
 };
 pub use avq::{AvqIndex, CodebookNumber, FacData};
 pub use core::{ChannelPrefix, CoreElement, CoreMode, CorePrefix, SecondChannel};
@@ -39,6 +42,10 @@ pub use lpd::{
     LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,
 };
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
+pub use sbr::{
+    HarmonicPatching, HeaderSource, Patching, PvcMode, SbrChannels, SbrHeader, SbrInfo,
+    SbrParameters, SbrPrefix, SbrUpdate,
+};
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,19 +54,32 @@ enum Placement {
     PreRoll,
 }
 
+/// Only core-bearing slots can reach the core reader.
+#[derive(Clone, Copy)]
+enum ChannelSlot<'a> {
+    Single(&'a Channel),
+    Pair(&'a ChannelPair),
+    Lfe,
+}
+
 /// Each entry is the syntax available at this exact configuration index.
 /// The last core can be partial when its arithmetic history is missing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameElement {
-    Core(CorePrefix),
+    Channel {
+        core: CorePrefix,
+        sbr: Option<SbrPrefix>,
+    },
     Extension(Extension),
 }
 
 impl FrameElement {
-    pub fn bits(&self) -> &Range<usize> {
+    pub fn bits(&self) -> Range<usize> {
         match self {
-            Self::Core(core) => &core.bits,
-            Self::Extension(ext) => &ext.bits,
+            Self::Channel { core, sbr } => {
+                core.bits.start..sbr.as_ref().map_or(core.bits.end, |p| p.bits.end)
+            }
+            Self::Extension(ext) => ext.bits.clone(),
         }
     }
 }
@@ -78,6 +98,7 @@ pub enum FrameEnd {
 #[wire(name = "usac_frame", spec = media_standards::ISO_23003_3_2020, syntax = "Table 21", semantics = "6.2.2")]
 #[wire_scope(bits, local, doc = "One bounded USAC access unit.")]
 #[wire_scope(core, doc = "Core channel data in this element.")]
+#[wire_scope(usac_sbr_data, doc = "In-band SBR controls after this core.")]
 #[wire_scope(extension, doc = "Configured extension, including its presence flag.")]
 #[wire_transient(
     byte_alignment,
@@ -88,7 +109,7 @@ pub enum FrameEnd {
     coded_data,
     doc = "Unresolved arithmetic data and the rest of the access unit."
 )]
-#[wire_opaque(sbr_data, doc = "SBR and the remaining data in this access unit.")]
+#[wire_opaque(sbr_data, doc = "Unresolved SBR payload and subsequent elements.")]
 pub struct UsacFrame {
     /// The entire bounded access unit.
     #[wire(skip)]
@@ -139,12 +160,19 @@ impl UsacFrame {
                 b.align_byte(f.byte_alignment);
                 break (FrameEnd::Aligned, length);
             };
-            let entry = b.scope_indexed(f.elements, index as u32, |b| match slot {
-                Element::Extension(ext) => b.scope(f.extension, |b| {
-                    Extension::read(b, ext, active.config, bits.end, placement, index)
-                        .map(FrameElement::Extension)
-                }),
-                _ => b.scope(f.core, |b| {
+            let entry = b.scope_indexed(f.elements, index as u32, |b| {
+                let slot = match slot {
+                    Element::Extension(ext) => {
+                        return b.scope(f.extension, |b| {
+                            Extension::read(b, ext, active.config, bits.end, placement, index)
+                                .map(FrameElement::Extension)
+                        });
+                    }
+                    Element::Single(ch) => ChannelSlot::Single(ch),
+                    Element::Pair(pair) => ChannelSlot::Pair(pair),
+                    Element::Lfe => ChannelSlot::Lfe,
+                };
+                let core = b.scope(f.core, |b| {
                     CorePrefix::read(
                         b,
                         slot,
@@ -152,18 +180,29 @@ impl UsacFrame {
                         usac_independency_flag,
                         bits.end,
                     )
-                    .map(FrameElement::Core)
-                }),
+                })?;
+                let sbr = if core.element.is_complete()
+                    && let Some(config) = slot.sbr()
+                {
+                    Some(b.scope(f.usac_sbr_data, |b| {
+                        SbrPrefix::read(
+                            b,
+                            config,
+                            usac_independency_flag,
+                            active.sbr(index),
+                            bits.end,
+                        )
+                    })?)
+                } else {
+                    None
+                };
+                Ok(FrameElement::Channel { core, sbr })
             })?;
             let stop = match &entry {
-                FrameElement::Core(c) if !c.element.is_complete() => {
+                FrameElement::Channel { core, .. } if !core.element.is_complete() => {
                     Some((FrameEnd::NeedsPreviousWindow, f.coded_data))
                 }
-                FrameElement::Core(c)
-                    if length.has_sbr() && !matches!(c.element, CoreElement::Lfe(_)) =>
-                {
-                    Some((FrameEnd::Sbr, f.sbr_data))
-                }
+                FrameElement::Channel { sbr: Some(_), .. } => Some((FrameEnd::Sbr, f.sbr_data)),
                 _ => None,
             };
             elements.push(entry);

@@ -3,6 +3,7 @@ mod fd;
 mod lpc;
 mod lpd;
 mod pair;
+mod sbr;
 mod spectral;
 
 use super::*;
@@ -20,7 +21,7 @@ fn leading_core(frame: &UsacFrame) -> &CoreElement {
         .elements
         .iter()
         .find_map(|element| match element {
-            FrameElement::Core(core) => Some(&core.element),
+            FrameElement::Channel { core, .. } => Some(&core.element),
             FrameElement::Extension(_) => None,
         })
         .expect("missing core element")
@@ -116,7 +117,7 @@ fn mode_bits_follow_the_core_count_not_the_output_layout() {
     );
     span(&tree, "byte_alignment", 66, 72);
     let mps = &[0x1b, 0x10, 0x2a, 0x4a, 0x14, 0x74, 0x00];
-    let (single, tree) = checked(mps, &[0x46, 0x50, 0x01, 0x18, 0x07, 0xec]);
+    let (single, tree) = checked(mps, &[0x46, 0x50, 0x01, 0x18, 0x07, 0xec, 0xff]);
     assert!(matches!(
         leading_core(&single),
         CoreElement::Pair {
@@ -126,7 +127,8 @@ fn mode_bits_follow_the_core_count_not_the_output_layout() {
     ));
     assert!(!single.usac_independency_flag);
     assert_eq!(single.end, FrameEnd::Sbr);
-    span(&tree, "sbr_data", 47, 48);
+    span(&tree, "sbr_info_present", 47, 48);
+    span(&tree, "sbr_data", 48, 56);
     let (roll, tree) = checked(
         ROLL,
         &[0x90, 0x00, 0x00, 0x32, 0x80, 0x01, 0x80, 0x7e, 0xc0],

@@ -10,10 +10,14 @@ const NEXT: &[u8] = &[
 ];
 
 fn coefficients(frame: &UsacFrame, index: usize) -> [i32; 4] {
-    let FrameElement::Core(CorePrefix {
-        element: CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)),
+    let FrameElement::Channel {
+        core:
+            CorePrefix {
+                element: CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)),
+                ..
+            },
         ..
-    }) = &frame.elements[index]
+    } = &frame.elements[index]
     else {
         panic!("expected an SCE")
     };
@@ -31,10 +35,10 @@ fn extension_presence_does_not_move_channel_histories() {
     assert_eq!(first.elements.len(), 4);
     assert_eq!(coefficients(&first, 0), [-13, 5, 0, 2]);
     assert_eq!(coefficients(&first, 2), [0, 0, 1, 0]);
-    assert_eq!(*first.elements[0].bits(), 1..47);
-    assert_eq!(*first.elements[1].bits(), 47..73);
-    assert_eq!(*first.elements[2].bits(), 73..99);
-    assert_eq!(*first.elements[3].bits(), 99..100);
+    assert_eq!(first.elements[0].bits(), 1..47);
+    assert_eq!(first.elements[1].bits(), 47..73);
+    assert_eq!(first.elements[2].bits(), 73..99);
+    assert_eq!(first.elements[3].bits(), 99..100);
     // One recommended fill octet (A5) and one zero octet.
     let data = extension_at(&first, 1).data.as_ref().unwrap();
     assert_eq!(data.payload, Payload::Fill(57..73));

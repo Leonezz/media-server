@@ -1343,9 +1343,15 @@ transform uses the preceding transform's model. An ACELP-only
 superframe carries forward the last available model of that channel,
 including a model from pre-roll. Random access still starts cold.
 The previous coding mode and window sequence can constrain a transition
-even when the arithmetic model is missing. The reader stops at an unresolved
-spectrum or SBR payload and retains that suffix, including any MPS data and
-later slots. Other extension families keep their declared payload spans.
+even when the arithmetic model is missing. An unresolved spectrum stops
+the read before the first unknown bit.
+After a complete core, eSBR selects its own channel count from the configured
+stereo mode. The reader follows the info and header updates, coupling and
+harmonic patching fields. Configured defaults require an explicit selection.
+A cold read can retain new info while the prior header remains unknown.
+A different SBR tool configuration breaks continuity. The SBR grid and
+remaining payload, including any MPS data and later slots, stay opaque.
+Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.
 USAC has no AAC raw-block syntax or PCM provider.
