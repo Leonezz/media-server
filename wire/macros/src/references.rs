@@ -2,7 +2,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 use syn::{Error, Expr, LitStr, Meta, Path, Token, punctuated::Punctuated};
 
-use super::{extract_str_lit, ungroup};
+use super::{ItemRole, extract_str_lit, ungroup};
 
 fn path(expr: &Expr) -> syn::Result<Path> {
     match ungroup(expr) {
@@ -158,6 +158,15 @@ impl References {
             || self.additional.iter().any(|(_, role, _)| inherited(role))
     }
 
+    #[cfg(test)]
+    pub fn cites_table(&self) -> bool {
+        self.direct
+            .iter()
+            .map(|(role, _)| role)
+            .chain(self.additional.iter().map(|(_, role, _)| role))
+            .any(|role| role.as_ref().is_some_and(|id| id == "ValueTable"))
+    }
+
     fn clause_spec<'a>(&'a self, parent: Option<&'a Path>, loc: &LitStr) -> syn::Result<&'a Path> {
         self.spec
             .as_ref()
@@ -206,6 +215,29 @@ pub(super) enum FieldSource {
     Inherited,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Domain {
+    Code,
+    Negotiated,
+    Numeric,
+    Opaque,
+}
+
+impl Domain {
+    fn parse(expr: &Expr) -> syn::Result<Self> {
+        match path(expr)?.require_ident()?.to_string().as_str() {
+            "Code" => Ok(Self::Code),
+            "Negotiated" => Ok(Self::Negotiated),
+            "Numeric" => Ok(Self::Numeric),
+            "Opaque" => Ok(Self::Opaque),
+            _ => Err(Error::new_spanned(
+                expr,
+                "expected Code, Negotiated, Numeric or Opaque",
+            )),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Metadata {
     pub refs: References,
@@ -213,6 +245,7 @@ pub(super) struct Metadata {
     note: Option<String>,
     values: Option<Path>,
     quantity: Option<Ident>,
+    domain: Option<Domain>,
 }
 
 impl Metadata {
@@ -226,6 +259,9 @@ impl Metadata {
             }
             Meta::NameValue(nv) if nv.path.is_ident("values") => {
                 set(&mut self.values, path(&nv.value)?, meta)?;
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("domain") => {
+                set(&mut self.domain, Domain::parse(&nv.value)?, meta)?;
             }
             Meta::NameValue(nv) if nv.path.is_ident("quantity") => {
                 set(
@@ -241,6 +277,51 @@ impl Metadata {
 
     pub fn is_local(&self) -> bool {
         self.policy.as_ref().is_some_and(|p| p == "local")
+    }
+
+    #[cfg(test)]
+    pub fn has_table(&self) -> bool {
+        self.values.is_some()
+    }
+
+    /// Resolve once, before both token generation and the source inventory.
+    /// A unit, a citation or the Rust storage type alone cannot determine a domain.
+    pub fn resolve_domain(&mut self, role: ItemRole, ident: &Ident) -> syn::Result<()> {
+        self.domain = match (role, self.domain) {
+            (ItemRole::Scope, Some(_)) => {
+                return Err(Error::new_spanned(ident, "a scope has no value domain"));
+            }
+            (ItemRole::Scope, None) => None,
+            (ItemRole::Opaque, _) if self.domain.is_some_and(|d| d != Domain::Opaque) => {
+                return Err(Error::new_spanned(
+                    ident,
+                    "an opaque field cannot declare an interpreted domain",
+                ));
+            }
+            (ItemRole::Opaque, _) => Some(Domain::Opaque),
+            (_, Some(domain)) => Some(domain),
+            (_, None) if self.quantity.is_some() => Some(Domain::Numeric),
+            (_, None) if self.values.is_some() => Some(Domain::Code),
+            (_, None) => None,
+        };
+        if self.domain == Some(Domain::Opaque) && self.values.is_some() {
+            return Err(Error::new_spanned(
+                ident,
+                "opaque values cannot bind a value table",
+            ));
+        }
+        if self.quantity.is_some() && self.domain != Some(Domain::Numeric) {
+            return Err(Error::new_spanned(
+                ident,
+                "a quantity requires a numeric domain",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn domain(&self) -> Option<Domain> {
+        self.domain
     }
 
     /// A value table describes code points, not the field itself. Only
@@ -362,6 +443,12 @@ impl Metadata {
         };
         let summary = option(doc);
         let note = option(self.note.as_ref());
+        let domain = option(self.domain.map(|domain| match domain {
+            Domain::Code => quote!(::wire_codec::ValueDomain::Code),
+            Domain::Negotiated => quote!(::wire_codec::ValueDomain::Negotiated),
+            Domain::Numeric => quote!(::wire_codec::ValueDomain::Numeric),
+            Domain::Opaque => quote!(::wire_codec::ValueDomain::Opaque),
+        }));
         let quantity = option(
             self.quantity
                 .as_ref()
@@ -376,7 +463,8 @@ impl Metadata {
         Ok(quote! {
             &::wire_codec::Semantics {
                 citation_policy: ::wire_codec::CitationPolicy::#policy,
-                summary: #summary, note: #note, refs: #refs, values: #values, quantity: #quantity,
+                summary: #summary, note: #note, refs: #refs, domain: #domain,
+                values: #values, quantity: #quantity,
             }
         })
     }

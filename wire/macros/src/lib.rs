@@ -360,6 +360,9 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///   - `#[wire(spec = path::SPEC, syntax = "5.1", semantics = "5.2")]`
 ///   - Fields and roots may declare `clause`, `constraint`, `note` or `values = MyEnum`.
 ///     A scalar field may declare a shared measure such as `quantity = PayloadBytes`.
+///     `values = T`, `quantity = Q` and `wire_opaque` imply Code, Numeric and Opaque.
+///     Use `domain = Negotiated` for a session binding, even with a static table,
+///     or declare `domain = Code`, `Numeric` or `Opaque` without a redundant table.
 ///     Use `reference(spec = path::OTHER, clause = "4", role = semantics)`
 ///     for another document. A bare spec cites the complete document.
 ///   - Every field requires a nonblank first doc line or `doc = "..."` and
@@ -582,10 +585,12 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
 
     items.extend(extra_items);
     root_metadata.validate(root_doc.as_deref(), None)?;
+    root_metadata.resolve_domain(ItemRole::Scope, struct_ident)?;
     let mut keys = std::collections::HashSet::new();
-    for item in &items {
+    for item in &mut items {
         item.metadata
             .validate(item.doc.as_deref(), Some(&root_metadata))?;
+        item.metadata.resolve_domain(item.role, &item.rust_ident)?;
         if !valid_id(item.key()) {
             return Err(Error::new_spanned(
                 &item.rust_ident,
@@ -1007,6 +1012,48 @@ mod tests {
             ),
         ] {
             assert!(expand_wire_schema(&input).is_err());
+        }
+    }
+
+    #[test]
+    fn value_domains_reject_contradictory_or_unknown_declarations() {
+        for input in [
+            parse_quote!(
+                #[wire(spec = A, domain = Code)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_scope(x, domain = Numeric, doc = "Group.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_opaque(x, domain = Code, doc = "Payload.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_opaque(x, values = V, doc = "Payload.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, domain = Opaque, quantity = PayloadBytes, doc = "Payload.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, domain = Unrecognized, doc = "Field.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, domain = Code, domain = Numeric, doc = "Field.")]
+                struct S;
+            ),
+        ] {
+            assert!(parse_schema(&input).is_err());
         }
     }
 

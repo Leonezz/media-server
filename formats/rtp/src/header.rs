@@ -83,19 +83,21 @@ impl CsrcList {
 )]
 #[wire_transient(
     csrc_count,
+    domain = Numeric,
     doc = "Number of contributing sources listed in this header."
 )]
 pub struct RtpHeader {
     /// Profile-specific marker. Its interpretation depends on the payload format.
     pub marker: bool,
     /// Seven-bit code. The static RTP/AVP assignments may be superseded by session bindings.
-    #[wire(values = iana_formats::rtp_parameters::StaticRtpPayloadTypeInfo,
+    #[wire(domain = Negotiated, values = iana_formats::rtp_parameters::StaticRtpPayloadTypeInfo,
         reference(spec = media_standards::RFC3551, role = semantics, clause = "6"))]
     payload_type: PayloadType,
     /// Per-source packet sequence number, incremented modulo 65536.
+    #[wire(domain = Numeric)]
     pub sequence_number: u16,
     /// Sampling instant of the first payload octet in the payload format's clock.
-    #[wire(unit = "clock ticks")]
+    #[wire(unit = "clock ticks", domain = Numeric)]
     pub timestamp: u32,
     /// Synchronization source identifier within this RTP session.
     #[wire(hex)]
@@ -123,19 +125,23 @@ pub const TWO_BYTE_EXTENSION_PROFILE: u16 = 0x1000;
 )]
 #[wire_transient(
     len_minus_1,
+    domain = Numeric,
     syntax = "4.2",
     doc = "One-byte form. Element data length minus one."
 )]
 #[wire_transient(
     length,
     unit = "bytes",
+    domain = Numeric,
     syntax = "4.3",
     doc = "Two-byte form. Element data length."
 )]
 pub struct RtpHeaderExtensionEntry {
     /// Local identifier bound to an extension URI by signaling.
+    #[wire(domain = Negotiated)]
     pub id: u8,
     /// Extension element data bytes (1..=16 bytes in one-byte form, 0..=255 bytes in two-byte form).
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -145,6 +151,7 @@ pub struct RtpHeaderExtensionEntry {
 #[wire_transient(
     length,
     unit = "words",
+    domain = Numeric,
     doc = "Number of 32-bit words following the extension header."
 )]
 #[wire_scope(
@@ -170,11 +177,12 @@ pub struct RtpHeaderExtensionEntry {
 )]
 #[wire_transient(
     opaque_bytes,
+    domain = Opaque,
     doc = "Unparsed extension bytes for unknown profile identifiers or a truncated element tail."
 )]
 pub struct RtpHeaderExtension {
     /// Profile identifier selecting the extension format.
-    #[wire(hex)]
+    #[wire(hex, domain = Code)]
     profile_defined: u16,
     /// Raw 32-bit-aligned extension payload bytes (length * 4 bytes) following the 4-byte extension header.
     bytes: Bytes,
@@ -957,6 +965,21 @@ mod tests {
 
     #[test]
     fn raw_pt_uses_the_profile_registry_without_requiring_a_mapped_read() {
+        use wire_codec::ValueDomain;
+        let entry = &RtpHeaderExtensionEntry::F;
+        assert_eq!(
+            entry.id.descriptor().semantics.domain,
+            Some(ValueDomain::Negotiated)
+        );
+        assert!(entry.id.descriptor().semantics.values.is_none());
+        assert_eq!(
+            entry.payload.descriptor().semantics.domain,
+            Some(ValueDomain::Opaque)
+        );
+        assert_eq!(
+            RtpHeader::F.timestamp.descriptor().semantics.domain,
+            Some(ValueDomain::Numeric)
+        );
         let mut raw = [0x80, 0x80, 0, 1, 0, 0, 0, 7, 0, 0, 0, 9];
         for code in 0..=127 {
             raw[1] = 0x80 | code;
@@ -964,6 +987,7 @@ mod tests {
             let report = RtpHeader::inspect_slice(&raw);
             assert_eq!(report.parsed.unwrap().payload_type, plain.payload_type);
             let pt = report.tree.find_by_path("flags.payload_type").unwrap();
+            assert_eq!(pt.desc.semantics.domain, Some(ValueDomain::Negotiated));
             assert_eq!(pt.value, wire_codec::SyntaxValue::UInt(u64::from(code)));
             let info = pt.value_info().unwrap();
             if code == 0 {
