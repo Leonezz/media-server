@@ -459,6 +459,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `parameters` | 已安装的参数集及使用次数。`--declared-by 记录编号` 按声明列出使用它的完整图像中的切片，另加 `--record` 可限定使用者。`query units` 的 `activation` 给出成功成图的切片依赖。仅完成局部解析时给出 `selection`，不会计入反查 |
 | `framing` | FLV、Matroska 和 MP4 中 AVC、HEVC 样本的长度字段宽度、配置来源和读取结果。用 `--declared-by` 反查配置记录的使用者，或用 `--description 包编号,轨道编号,条目序号` 反查 MP4 样本描述。条目序号从 1 开始 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
+| `signaling` 中的 `rtp_negotiation` | RTSP、WHEP 接收方收到的远端 SDP 的协商编号。描述中的候选项未必会安装。发送的本地 SDP 和局部更新不会冒充该描述 |
+| `transport` 中的 `rtp_track` 和 `rtp_binding` | 接收轨安装后才有 `rtp_track`。它记录媒体段、主 PT、实际编码、时钟率和可选 RTX 映射。媒体段、格式项及属性位置从 0 开始，静态映射没有 `rtpmap` 属性位置。用 `--negotiation N` 查该次协商的配置与接收决策，可再加 `--track-key K` 限定接收轨。轨道键可为 0，与分析器轨道编号、SSRC、窗口代次独立。查询计划中对应参数为 `negotiation`、`track_key`，不能同时按队列帧号查询 |
 | `transport` 中的 `rtp` | RTSP、WHEP 采集按输入单元 `unit` 记录序号跳跃、RTX 解封装和重排窗口的接纳结果。`packet_id` 指向原始输入包。RTSP 在同一次拉流中从 UDP 回退到 TCP 时继续分配输入编号，重新建立轨道和接收窗口。WebRTC 直连 UDP 的本地端口按接收或选定发送的套接字记录，通配绑定保留未指定的 IP。发送方向的采集事件不能代替底层写入确认。`retired_source` 表示旧来源，`auxiliary_rejected` 表示填充、修复或电话事件包不符合当前接收窗口的条件。`ingest_failed` 表示接收处理出错，未得到接纳结果。`repaired_gap` 只表示缺口检测器的结果，实际参与组帧的记录见 `records` |
 | `transport` 中的 `live_queue` | RTSP、WHEP 的 Live 交付记录触发操作 `trigger` 和实际效果 `effect`。例如帧 22 触发帧数上限时，`trigger.frame_seq` 为 22，受影响的 `effect.frame` 可为 11。若在接收新帧时发现恢复超时，`offer` 保留该帧号。定时器触发的 `deadline` 没有输入帧。`header_scheduled` 与 `trimmed` 记录队列槽位变化，同一配置头可在一次操作内移除后重新排入，不能据此统计实际丢帧或重播次数。配置重放沿用原帧号，提交编号单独分配。使用 Live 策略的 `yam_client --tap-out` 记录对应的 `LiveQueue` 事件。分析器内置采集默认使用 Ordered，未采集到决定时无法判定裁剪原因 |
 | `transport` 中的 `delivery` | RTSP、WHEP 拉流以 `frame_seq` 关联帧来源和交付。每次 `submitted` 有独立 `submission`，与对应的 `flushed`、`flush_failed`、`flush_timed_out` 或 `flush_cancelled` 共用编号。`records` 的 `delivery_events` 可反查采集端实际接收的提交和刷新。仅 `offered` 不能证明已发送，仅 `submitted` 不能证明已刷新，`flushed` 只确认本地接收端 |
@@ -472,6 +474,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 `info`、`capabilities` 和 `query` 接受 `--format text|json|ndjson`。JSON 包含版本化的 `schema`、`status`、`source`、`selection`、`data`、`coverage` 和 `diagnostics`。分页 NDJSON 每项一个 `row` 事件，以 `end` 事件结束。字段缺失、有歧义或文本受保护时，按行返回 `field_status` 和部分结果。分页本身不算缺失。
 
 默认成功退出码为 0，输入读取或分析失败为 1，参数错误为 2。`doctor --fail-on warning|error` 写完原格式报告后，命中阈值返回 3。请求的能力不可用返回 4，`--require-complete` 遇到部分结果时写完报告返回 5。
+
+要核对动态 PT，先在同一份采集的查询计划里读取 `query.signaling` 和 `query.transport`。每条已知协商编号的接收决策都可通过 `rtp_binding.configuration` 追到配置的传输事件，通过 `rtp_binding.remote_sdp` 追到信令。仅当 `state` 为 `unique` 时才有唯一的 `id`。`missing` 表示快照中没有定义，`conflict` 表示同一身份有多个声明。决策缺少协商编号时整个绑定为 `null`。不同采集中的编号不能拼接使用。
 
 `inspect --path` 只筛选显示的字段，完整性仍按所选语法树判断。例如，Enhanced FLV 多轨视频的 `track[i].track_data.composition_time` 保留各轨自己的 24 位偏移。只要树中还有未展开的非空轨道载荷，报告就会包含 `opaque_payload`，即使所选偏移已完整读取。未选定轨道时，这些偏移不会绑定到整条记录的时钟。
 
@@ -673,6 +677,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 | `--frame-seq N` | 查看客户端帧号对应的 `FrameLineage`、`FrameDelivery` 和 `LiveQueue`。从 `unit_ids` 选取要反查的传输单元。帧号和单元号都可能为 0。重放沿用帧号，用 `submission` 区分各次提交，`delivery_peer` 指向配对的提交或刷新结果 |
 | `--unit N` | 查看原始传输事件及引用它的行。`unit_role` 区分帧的实际来源、接收决策的输入和重排窗口的起始单元。仅有接收决策不能证明某一帧使用了这个包 |
 | `--event N` | 按全文件从 1 开始的 `event_seq` 定位一行，并核对所属会话。编号表示入队顺序。顺序相邻不代表因果关系 |
+| `--negotiation N` | 在同一会话内定位远端 SDP 的脱敏摘要、接收轨配置和决策。加 `--track-key K` 可只看一条接收轨的配置和决策。归档中的 `rtp_binding` 使用事件序号，缺失配置时显示 `unknown`。归档只保留音频或视频类别，不能从 PT 猜出编码 |
 
 **如何看缺口。** `unit_status` 为 `recorded` 表示已保留采集点提供的来源列表，`partial` 表示已知有缺口，`unknown` 表示来源未知。`budget_exceeded` 只保留前 4,096 项，`units` 仍为原始数量。用 `missing_unit_ids` 检查引用的单元是否缺少对应事件。即使提交和刷新都成功，缺少来源事件时 `frame_sources` 中对应项的 `status` 仍为 `unknown`。缺少回执也不能据此认定丢包。
 
