@@ -151,9 +151,6 @@ impl Row {
         forward: Option<&ForwardMotion>,
         fcode: NonZeroU8,
     ) -> VideoResult<Motion> {
-        if self.slots.is_empty() {
-            self.slots.resize(self.columns, [Vector::ZERO; 4]);
-        }
         let x = index % self.columns;
         let vectors = if let Some(&forward) = forward {
             let distance = index - start;
@@ -192,6 +189,11 @@ impl Row {
             // Both intra and skipped macroblocks contribute available zero vectors.
             Motion::Frame(Vector::ZERO)
         };
+        // The first macroblock has no available neighbours. Defer its
+        // row allocation until all motion components are valid.
+        if self.slots.is_empty() {
+            self.slots.resize(self.columns, [Vector::ZERO; 4]);
+        }
         self.slots[x] = vectors.neighbours();
         Ok(vectors)
     }

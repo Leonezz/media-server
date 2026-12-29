@@ -193,10 +193,6 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
         if (self.cancelled)() {
             return Err(VideoError::Cancelled);
         }
-        let pixels = self.pixels.get_or_insert_with(|| Pixels {
-            image: self.decoder.layout.allocate(),
-            edges: Predictors::new(self.decoder.context.columns()),
-        });
         let columns = usize::from(self.decoder.context.columns());
         let row = index as usize / columns;
         let column = index as usize % columns;
@@ -206,6 +202,30 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
         let context = |e: &VideoError| {
             frame!("mpeg_video.macroblock", row, column).with_reason(e.diagnostic())
         };
+        let inter = match &mut self.prediction {
+            Prediction::Intra => None,
+            Prediction::Forward {
+                source,
+                vectors,
+                fcode,
+                rounding,
+            } => {
+                // Intra and skipped neighbours both contribute zero vectors.
+                // Check the differential before reserving a full frame.
+                let motion = vectors
+                    .restore(index as usize, packet_start as usize, mb.forward(), *fcode)
+                    .ctx(VideoError::Macroblock, context)?;
+                let intra = matches!(
+                    mb.kind(),
+                    MacroblockType::Intra | MacroblockType::IntraQuant
+                );
+                (!intra).then_some((*source, motion, *rounding))
+            }
+        };
+        let pixels = self.pixels.get_or_insert_with(|| Pixels {
+            image: self.decoder.layout.allocate(),
+            edges: Predictors::new(self.decoder.context.columns()),
+        });
         let mut target = pixels
             .image
             .macroblock(Address {
@@ -215,26 +235,11 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
             })
             .ctx(VideoError::Macroblock, context)?;
         let quant = &self.decoder.quantiser;
-        if let Prediction::Forward {
-            source,
-            vectors,
-            fcode,
-            rounding,
-        } = &mut self.prediction
-        {
-            // Intra neighbours contribute zero vectors. Inter neighbours
-            // invalidate the DC/AC edges, even for a skipped macroblock.
-            let motion = vectors
-                .restore(index as usize, packet_start as usize, mb.forward(), *fcode)
-                .ctx(VideoError::Macroblock, context)?;
-            if !matches!(
-                mb.kind(),
-                MacroblockType::Intra | MacroblockType::IntraQuant
-            ) {
-                pixels.edges.clear(index as usize);
-                compensation::predict(&mut target, source, motion, *rounding);
-                return texture::inter(&mut target, &mb, vertical, quant);
-            }
+        if let Some((source, motion, rounding)) = inter {
+            // A skipped macroblock also invalidates the intra DC/AC edges.
+            pixels.edges.clear(index as usize);
+            compensation::predict(&mut target, source, motion, rounding);
+            return texture::inter(&mut target, &mb, vertical, quant);
         }
         pixels
             .edges
