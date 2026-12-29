@@ -1305,7 +1305,9 @@ and any declared speaker layout before reading decoder elements. Zero in
 the outer channel field delegates the mapping to UsacConfig. Preserve the
 distinction between coded, rendered and assigned channels. An explicit
 mapping can leave elements unassigned (§6.1.4). Preserve those elements
-and withhold the program's output count until their use is known. The AAC raw
+and withhold the program's output count until their use is known. External
+MPEG Surround and SAOC require a separate rendering configuration. Their
+downmix counts do not determine the rendered count. The AAC raw
 block reader and transport plans require an AAC core even when the ASC
 can be inspected and its output properties are known.
 

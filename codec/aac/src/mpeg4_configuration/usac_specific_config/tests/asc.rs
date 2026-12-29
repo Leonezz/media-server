@@ -120,6 +120,26 @@ fn equivalent_rates_and_speaker_positions_can_use_different_encodings() {
 }
 
 #[test]
+fn usac_external_spatial_renderers_keep_the_downmix_separate() {
+    // One SCE and a length-delimited extension. The USAC grammar can
+    // bound those bytes but cannot interpret the external configuration.
+    for (extension, output) in [(0xc4, None), (0xc8, None), (0xd0, Some(1))] {
+        let (asc, _) = checked(&[0xf9, 0x46, 0x23, 0x21, 0x10, extension, 0x40, 0x00]);
+        let SpecificConfig::Usac(config) = &asc.specific_config else {
+            unreachable!()
+        };
+        assert_eq!(asc.core_channels(), Some(1));
+        assert_eq!(
+            (config.layout().channels(), config.element_channels()),
+            (1, 1)
+        );
+        assert_eq!(asc.output_channels(), output);
+        assert_eq!(asc.output_sample_rate(), Some(48_000));
+        assert_eq!(asc.output_samples_per_frame(), Some(1024));
+    }
+}
+
+#[test]
 fn usac_partial_mapping_keeps_extra_elements_without_guessing_their_output() {
     // §6.1.4 leaves unassigned channels to the application. Either ASC
     // declares the same FL/FR output or delegates it to UsacChannelConfig.

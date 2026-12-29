@@ -103,7 +103,15 @@ impl UsacConfig {
     /// Output count when the complete program is determined. ISO/IEC
     /// 23003-3 §6.1.4 leaves the handling of unassigned channels to
     /// higher layers. Keep the mapping and element total separately.
+    /// External MPEG Surround and SAOC signal their own rendering
+    /// configuration (Table 17). The local channels are the downmix.
     pub fn output_channels(&self) -> Option<u8> {
+        if self.elements().iter().any(|element| {
+            matches!(element, Element::Extension(ext)
+                if matches!(ext.usac_ext_element_type, ExtensionType::MpegSurround | ExtensionType::Saoc))
+        }) {
+            return None;
+        }
         let assigned = self.layout().channels();
         (assigned != 0 && usize::from(assigned) == self.element_channels()).then_some(assigned)
     }
