@@ -2,7 +2,7 @@
 //! H.262 Tables 7-9–7-14 and §§7.6.3, 7.6.6.
 mod vector;
 
-use std::fmt;
+pub use crate::motion::Direction;
 
 use crate::raster::{Parity, Scan};
 use crate::{
@@ -15,29 +15,6 @@ use crate::{
     },
 };
 pub(super) use vector::Vector;
-
-/// Relative to presentation order. In decoding order both references
-/// of a B picture precede the current picture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Forward,
-    Backward,
-}
-
-impl Direction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Forward => "forward",
-            Self::Backward => "backward",
-        }
-    }
-}
-
-impl fmt::Display for Direction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Source {

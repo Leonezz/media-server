@@ -7,6 +7,7 @@ use super::{
 use codec_mpeg_video::visual::picture::{Dquant, ForwardMotion, MacroblockType, Picture};
 use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireDecodeWith};
 
+pub(super) const THIRD: &[u8] = b"\0\0\x01\xb6\x55\x80\xcb\x86\xbe";
 const FIRST: &str = "video_object_plane.coded.video_packet[0].macroblock[0]";
 const HEADER: &str = "video_object_plane.coded.video_packet[1].header";
 
@@ -21,7 +22,7 @@ fn flag(t: &SyntaxTree, path: &str, offset: usize, value: bool) {
 }
 
 // P-VOP, tick 2/8, rounding type 0, no separate intra DC, quant 5.
-fn prefix(fcode: u64, interlaced: bool) -> Vec<(u32, u64)> {
+pub(super) fn prefix(fcode: u64, interlaced: bool) -> Vec<(u32, u64)> {
     let mut bits = vec![
         (2, 1),
         (1, 0),
@@ -43,7 +44,7 @@ fn prefix(fcode: u64, interlaced: bool) -> Vec<(u32, u64)> {
 fn independent_motion_words_survive_every_buffer_split() {
     // FFmpeg, 32x16, 8 Hz, -c:v mpeg4 -q:v 3 -bf 0 -flags +mv4.
     // Third VOP, a vertical bar moving two pixels to the left.
-    let raw = b"\0\0\x01\xb6\x55\x80\xcb\x86\xbe";
+    let raw = THIRD;
     let ctx = layout(8, 32, false, false);
     let (pic, t) = picture(raw, ctx);
     let mbs = pic.packets()[0].macroblocks();

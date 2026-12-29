@@ -6,6 +6,31 @@ use codec_dct::SIDE;
 
 pub(crate) type Samples = [[u8; MB]; MB];
 
+/// Rounding for a half-sample displacement. H.262 always rounds ties
+/// up. Visual can instead round ties down, as signalled by the VOP.
+#[derive(Clone, Copy)]
+pub(crate) enum Rounding {
+    Up,
+    Down,
+}
+
+impl Rounding {
+    pub(crate) fn mean(self, a: u8, b: u8) -> u8 {
+        ((u16::from(a) + u16::from(b) + self.bias()) / 2) as u8
+    }
+
+    pub(crate) fn diagonal(self, a: u8, b: u8, c: u8, d: u8) -> u8 {
+        ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 1 + self.bias()) / 4) as u8
+    }
+
+    fn bias(self) -> u16 {
+        match self {
+            Self::Up => 1,
+            Self::Down => 0,
+        }
+    }
+}
+
 pub(crate) struct Grid {
     layout: Layout,
     data: Vec<u8>,

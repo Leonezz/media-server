@@ -1,32 +1,38 @@
-//! Reconstruct a single combined, rectangular, intra-coded VOP.
+//! Reconstruct combined rectangular I/P-VOPs in decoding order.
 //! Configuration comes from the active VOL. No container boundaries,
 //! guessed timestamps or application-owned buffers enter prediction.
+mod compensation;
+mod motion;
 mod prediction;
 mod quant;
+mod texture;
 
 use super::{
     CodedPlane, CodingType, Layer, Plane,
-    picture::{Combined, Macroblock, Picture, Texture},
+    picture::{Combined, Macroblock, MacroblockType, Picture, Texture},
 };
 use crate::{
     VideoError, VideoResult,
     error::unsupported,
-    raster::{Address, FrameLayout, Image, RowAlignment, Sampling, Scan},
+    raster::{Address, FrameLayout, Image, Rounding, RowAlignment, Sampling, Scan},
 };
 use bytes::Buf;
 use prediction::Predictors;
 use quant::Quantiser;
-use std::{fmt, sync::Arc};
+use std::{fmt, num::NonZeroU8, sync::Arc};
 use wire_codec::{ByteReader, WireDecodeWith};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-pub use crate::raster::Plane as ComponentPlane;
+pub use crate::{motion::Direction, raster::Plane as ComponentPlane};
 
 /// Prepared syntax, allocation limits and quantisation for one active VOL.
 pub struct Decoder {
     context: Combined,
     layout: FrameLayout,
     quantiser: Quantiser,
+    obmc_disable: bool,
+    quarter_sample: bool,
+    previous: Option<Arc<Image>>,
 }
 
 impl fmt::Debug for Decoder {
@@ -41,7 +47,7 @@ impl TryFrom<&Layer> for Decoder {
     type Error = VideoError;
 
     fn try_from(layer: &Layer) -> VideoResult<Self> {
-        let (context, tools) = Combined::prepare(layer)?;
+        let (context, rect) = Combined::prepare(layer)?;
         let layout = FrameLayout::try_new(
             context.dimensions(),
             RowAlignment::Macroblock,
@@ -50,7 +56,10 @@ impl TryFrom<&Layer> for Decoder {
         Ok(Self {
             context,
             layout,
-            quantiser: Quantiser::prepare(tools.matrices.as_ref()),
+            quantiser: Quantiser::prepare(rect.tools.matrices.as_ref()),
+            obmc_disable: rect.rectangle.obmc_disable,
+            quarter_sample: rect.tools.quarter_sample.unwrap_or(false),
+            previous: None,
         })
     }
 }
@@ -85,10 +94,11 @@ impl DecodedFrame {
 }
 
 impl Decoder {
-    /// Decode exactly one VOP, starting at its start code. An uncoded
-    /// VOP has no independent picture and cannot produce a frame here.
+    /// Decode one exact, coded VOP. A predictive picture uses the most
+    /// recent successful reference of this layer. Start a fresh decoder
+    /// when activating a new VOL or seeking to a random access point.
     pub fn decode(
-        &self,
+        &mut self,
         raw: impl Buf + Clone,
         mut cancelled: impl FnMut() -> bool,
     ) -> VideoResult<DecodedFrame> {
@@ -98,27 +108,78 @@ impl Decoder {
         let draft = Draft {
             decoder: self,
             cancelled,
-            image: None,
-            predictors: Predictors::new(self.context.columns()),
+            pixels: None,
+            prediction: Prediction::Intra,
         };
-        DecodedFrame::decode_with_exact(raw, draft)
+        let frame = DecodedFrame::decode_with_exact(raw, draft)?;
+        // No fallible work after advancing reference history.
+        self.previous = Some(Arc::clone(&frame.image));
+        Ok(frame)
     }
 }
 
-/// This owner never outlives one decode attempt. Wait for the first
-/// complete macroblock before allocating a potentially large image.
+enum Prediction<'a> {
+    Intra,
+    Forward {
+        source: &'a Image,
+        vectors: motion::Row,
+        fcode: NonZeroU8,
+        rounding: Rounding,
+    },
+}
+
+struct Pixels {
+    image: Image,
+    edges: Predictors,
+}
+
+/// Only a complete first macroblock warrants pixel and predictor storage.
 struct Draft<'a, F> {
     decoder: &'a Decoder,
     cancelled: F,
-    image: Option<Image>,
-    predictors: Predictors,
+    prediction: Prediction<'a>,
+    pixels: Option<Pixels>,
 }
 
 impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
-    fn begin(&mut self, kind: CodingType) -> VideoResult<()> {
-        if kind != CodingType::Intra {
+    fn begin(&mut self, kind: CodingType, coded: &CodedPlane) -> VideoResult<()> {
+        if kind == CodingType::Intra {
+            return Ok(());
+        }
+        if kind != CodingType::Predictive {
             return Err(unsupported("vop_coding_type", u8::from(kind)));
         }
+        if !self.decoder.obmc_disable {
+            return Err(unsupported("obmc_disable", 0u8));
+        }
+        if self.decoder.quarter_sample {
+            return Err(unsupported("quarter_sample", 1u8));
+        }
+        let source = self
+            .decoder
+            .previous
+            .as_deref()
+            .ok_or(VideoError::MissingReference {
+                direction: Direction::Forward,
+            })?;
+        let fcode = coded.vop_fcode_forward.ok_or(VideoError::Missing {
+            syntax: "vop_fcode_forward",
+        })?;
+        let rounding = match coded.vop_rounding_type {
+            Some(false) => Rounding::Up,
+            Some(true) => Rounding::Down,
+            None => {
+                return Err(VideoError::Missing {
+                    syntax: "vop_rounding_type",
+                });
+            }
+        };
+        self.prediction = Prediction::Forward {
+            source,
+            vectors: motion::Row::new(self.decoder.context.columns()),
+            fcode,
+            rounding,
+        };
         Ok(())
     }
 
@@ -132,31 +193,52 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
         if (self.cancelled)() {
             return Err(VideoError::Cancelled);
         }
-        let image = self
-            .image
-            .get_or_insert_with(|| self.decoder.layout.allocate());
+        let pixels = self.pixels.get_or_insert_with(|| Pixels {
+            image: self.decoder.layout.allocate(),
+            edges: Predictors::new(self.decoder.context.columns()),
+        });
         let columns = usize::from(self.decoder.context.columns());
         let row = index as usize / columns;
         let column = index as usize % columns;
         let vertical = coded
             .interlace
             .is_some_and(|flags| flags.alternate_vertical_scan_flag);
-        let mut target = image
+        let context = |e: &VideoError| {
+            frame!("mpeg_video.macroblock", row, column).with_reason(e.diagnostic())
+        };
+        let mut target = pixels
+            .image
             .macroblock(Address {
                 scan: Scan::Frame,
                 row,
                 column,
             })
-            .ctx(VideoError::Macroblock, |e| {
-                frame!("mpeg_video.macroblock", row, column).with_reason(e.diagnostic())
-            })?;
-        self.predictors.reconstruct(
-            &mut target,
-            &mb,
-            packet_start,
-            vertical,
-            &self.decoder.quantiser,
-        )
+            .ctx(VideoError::Macroblock, context)?;
+        let quant = &self.decoder.quantiser;
+        if let Prediction::Forward {
+            source,
+            vectors,
+            fcode,
+            rounding,
+        } = &mut self.prediction
+        {
+            // Intra neighbours contribute zero vectors. Inter neighbours
+            // invalidate the DC/AC edges, even for a skipped macroblock.
+            let motion = vectors
+                .restore(index as usize, packet_start as usize, mb.forward(), *fcode)
+                .ctx(VideoError::Macroblock, context)?;
+            if !matches!(
+                mb.kind(),
+                MacroblockType::Intra | MacroblockType::IntraQuant
+            ) {
+                pixels.edges.clear(index as usize);
+                compensation::predict(&mut target, source, motion, *rounding);
+                return texture::inter(&mut target, &mb, vertical, quant);
+            }
+        }
+        pixels
+            .edges
+            .reconstruct(&mut target, &mb, packet_start, vertical, quant)
     }
 }
 
@@ -168,14 +250,14 @@ impl<F: FnMut() -> bool> WireDecodeWith<Draft<'_, F>> for DecodedFrame {
     ) -> VideoResult<Self> {
         let context = draft.decoder.context;
         let header = Picture::read_into(reader, context, &mut draft)?;
-        let image = draft.image.ok_or_else(|| unsupported("vop_coded", 0u8))?;
+        let pixels = draft.pixels.ok_or_else(|| unsupported("vop_coded", 0u8))?;
         if (draft.cancelled)() {
             return Err(VideoError::Cancelled);
         }
         Ok(Self {
             header,
             size: context.dimensions(),
-            image: Arc::new(image),
+            image: Arc::new(pixels.image),
         })
     }
 }

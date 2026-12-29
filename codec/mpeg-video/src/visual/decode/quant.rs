@@ -3,7 +3,7 @@
 use super::ComponentPlane;
 use crate::{
     transform::{self, MatrixScale},
-    visual::Matrices,
+    visual::{Matrices, Matrix},
 };
 use codec_dct::{AREA, ZIG_ZAG};
 use std::num::NonZeroU8;
@@ -21,45 +21,80 @@ const INTRA: [u8; AREA] = [
     27, 28, 30, 32, 35, 38, 41, 45,
 ];
 
+// ISO/IEC 14496-2 §7.4.4.1, default non-intra weights in raster order.
+#[rustfmt::skip]
+const INTER:[u8;AREA]=[
+    16,17,18,19,20,21,22,23,
+    17,18,19,20,21,22,23,24,
+    18,19,20,21,22,23,24,25,
+    19,20,21,22,23,24,26,27,
+    20,21,22,23,25,26,27,28,
+    21,22,23,24,26,27,28,30,
+    22,23,24,26,27,28,30,31,
+    23,24,25,27,28,30,31,33,
+];
+
 pub(super) enum Quantiser {
     Scalar,
-    Matrix([u8; AREA]),
+    Matrix {
+        intra: [u8; AREA],
+        inter: [u8; AREA],
+    },
+}
+
+fn raster(matrix: &Matrix) -> [u8; AREA] {
+    let mut weights = [0; AREA];
+    for (pos, weight) in ZIG_ZAG.into_iter().zip(matrix.in_scan_order()) {
+        weights[pos] = weight;
+    }
+    weights
 }
 
 impl Quantiser {
     pub(super) fn prepare(matrices: Option<&Matrices>) -> Self {
-        let Some(tables) = matrices else {
-            return Self::Scalar;
-        };
-        let Some(matrix) = &tables.intra_quant_mat else {
-            return Self::Matrix(INTRA);
-        };
-        let mut weights = [0; AREA];
-        for (pos, weight) in ZIG_ZAG.into_iter().zip(matrix.in_scan_order()) {
-            weights[pos] = weight;
+        match matrices {
+            None => Self::Scalar,
+            Some(t) => Self::Matrix {
+                intra: t.intra_quant_mat.as_ref().map_or(INTRA, raster),
+                inter: t.nonintra_quant_mat.as_ref().map_or(INTER, raster),
+            },
         }
-        Self::Matrix(weights)
     }
 
-    /// Apply mismatch control only for the first inverse quantisation method.
+    /// Only intra blocks have a separately scaled DC. Inter DC follows
+    /// the same rules as AC, including the matrix's signed level offset.
     pub(super) fn intra(&self, dc: i16, levels: &[i16; AREA], quant: NonZeroU8) -> [i16; AREA] {
+        self.inverse(Some(dc), levels, quant)
+    }
+    pub(super) fn inter(&self, levels: &[i16; AREA], quant: NonZeroU8) -> [i16; AREA] {
+        self.inverse(None, levels, quant)
+    }
+
+    fn inverse(&self, dc: Option<i16>, levels: &[i16; AREA], quant: NonZeroU8) -> [i16; AREA] {
         let mut out = [0; AREA];
-        out[0] = dc;
+        if let Some(value) = dc {
+            out[0] = value;
+        }
+        let weights = match self {
+            Self::Scalar => None,
+            Self::Matrix { intra, inter } => Some(if dc.is_some() { intra } else { inter }),
+        };
         let q = quant.get();
-        for pos in 1..AREA {
+        for pos in usize::from(dc.is_some())..AREA {
             let value = levels[pos];
             if value != 0 {
-                out[pos] = match self {
-                    Self::Scalar => scalar(value, q),
-                    Self::Matrix(weights) => {
-                        transform::weighted(value, weights[pos], MatrixScale::Div16(q), true)
+                out[pos] = match weights {
+                    None => scalar(value, q),
+                    Some(table) => {
+                        transform::weighted(value, table[pos], MatrixScale::Div16(q), dc.is_some())
                     }
                 };
             }
         }
-        match self {
-            Self::Scalar => out,
-            Self::Matrix(_) => transform::mismatch(out),
+        if weights.is_some() {
+            transform::mismatch(out)
+        } else {
+            out
         }
     }
 }
@@ -86,6 +121,24 @@ pub(super) fn dc_scale(component: ComponentPlane, quant: NonZeroU8) -> i32 {
 mod tests {
     use super::*;
     use crate::raster::{Address, FrameLayout, RowAlignment, Sampling, Scan};
+
+    #[test]
+    fn inter_dc_uses_signed_matrix_weights_and_mismatch_control() {
+        let mut levels = [0; AREA];
+        levels[0] = -1;
+        levels[1] = 1;
+        levels[2] = 2;
+        let q = NonZeroU8::new(4).unwrap();
+        let scalar = Quantiser::Scalar.inter(&levels, q);
+        assert_eq!(&scalar[..3], &[-11, 11, 19]);
+        let matrix = Quantiser::prepare(Some(&Matrices {
+            intra_quant_mat: None,
+            nonintra_quant_mat: None,
+        }));
+        let weighted = matrix.inter(&levels, q);
+        assert_eq!(&weighted[..3], &[-12, 12, 22]);
+        assert_eq!(weighted[63], 1);
+    }
 
     #[test]
     fn nonlinear_dc_scaling_at_each_breakpoint() {

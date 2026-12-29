@@ -3,19 +3,16 @@
 use super::{
     ComponentPlane,
     quant::{Quantiser, dc_scale},
+    texture,
 };
 use crate::{
-    VideoError, VideoResult,
+    VideoResult,
     raster::MacroblockMut,
     transform::{self, ALTERNATE_VERTICAL},
-    visual::{
-        block::Block,
-        picture::{BLOCKS, Macroblock, SAMPLE_BITS},
-    },
+    visual::picture::{BLOCKS, Macroblock, SAMPLE_BITS},
 };
 use codec_dct::{AREA, SIDE, ZIG_ZAG};
 use std::num::NonZeroU8;
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 // Scan position to raster index. The shared vertical scan is also used
 // when the picture's alternate_vertical_scan_flag overrides AC prediction.
@@ -120,24 +117,6 @@ fn rounded(n: i32, d: i32) -> i32 {
     (n + n.signum() * (d / 2)) / d
 }
 
-fn unpack(block: Option<&Block>, scan: &[usize; AREA]) -> [i16; AREA] {
-    let mut levels = [0; AREA];
-    if let Some(block) = block {
-        let mut pos = 0;
-        if let Some(dc) = block.dc() {
-            levels[0] = dc.delta();
-            pos = 1;
-        }
-        // Block construction has already checked each run against AREA.
-        for event in block.coefficients() {
-            pos += usize::from(event.run());
-            levels[scan[pos]] = event.level().get();
-            pos += 1;
-        }
-    }
-    levels
-}
-
 type Edges = [Edge; BLOCKS];
 
 pub(super) struct Predictors {
@@ -154,6 +133,12 @@ impl Predictors {
             columns,
             previous: vec![[Edge::UNAVAILABLE; BLOCKS]; columns + 1],
         }
+    }
+
+    /// Inter and skipped macroblocks invalidate all six predictor edges.
+    pub(super) fn clear(&mut self, index: usize) {
+        let slot = index % self.previous.len();
+        self.previous[slot] = [Edge::UNAVAILABLE; BLOCKS];
     }
 
     fn neighbour(&self, index: usize, start: usize, distance: usize) -> &Edges {
@@ -196,7 +181,7 @@ impl Predictors {
             };
             // An absent block carries zero *differences*. It can still
             // reconstruct nonzero DC and AC from its selected neighbour.
-            let mut levels = unpack(block.as_ref(), prediction.scan(ac, vertical));
+            let mut levels = texture::unpack(block.as_ref(), prediction.scan(ac, vertical));
             let dc = prediction.recover(
                 &mut levels,
                 ComponentPlane::for_block(i as u8),
@@ -205,21 +190,7 @@ impl Predictors {
             );
             current[i] = Edge::new(dc, mb.quant(), &levels);
             let input = quantiser.intra(dc, &levels, mb.quant());
-            target
-                .add_block(
-                    mb.dct_type().unwrap_or(false),
-                    i as u8,
-                    transform::inverse(&input),
-                )
-                .ctx(VideoError::Block, |e| {
-                    frame!(
-                        "mpeg_video.block",
-                        row = at.row,
-                        column = at.column,
-                        index = i
-                    )
-                    .with_reason(e.diagnostic())
-                })?;
+            texture::add(target, mb, i, &input)?;
         }
         let slot = index % self.previous.len();
         self.previous[slot] = current;

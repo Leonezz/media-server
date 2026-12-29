@@ -3,7 +3,7 @@
 #[cfg(feature = "decode")]
 mod image;
 #[cfg(feature = "decode")]
-pub(crate) use image::{Address, Grid, Image, MacroblockMut, Samples};
+pub(crate) use image::{Address, Grid, Image, MacroblockMut, Rounding, Samples};
 
 use crate::{VideoError, VideoResult, dc::Component, error::invalid};
 
