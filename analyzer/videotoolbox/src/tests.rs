@@ -234,3 +234,74 @@ fn hardware_prores_keeps_independent_alpha_on_seek_and_resize() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Metal, hardware AVC and hardware HEVC Main 10"]
+fn in_band_changes_reopen_at_the_active_pps_and_seek_to_exact_surfaces() {
+    use analyzer_playback::display::DisplayBackend;
+    let mut renderer = super::Renderer::default();
+    for bytes in [
+        include_bytes!("../../display-source/tests/support/avc3-changes.mp4").as_slice(),
+        include_bytes!("../../display-source/tests/support/hev1-changes.mp4").as_slice(),
+    ] {
+        let session = Inputs::from_bytes("changes.mp4", bytes.into(), None).unwrap();
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(ids.len(), 6);
+        for limit in [256, 48] {
+            let bounds = DisplayBounds::new(limit, limit);
+            let mut pictures = Vec::new();
+            for (index, &id) in ids.iter().enumerate() {
+                let (w, h, pixels) = renderer
+                    .render(&session, id, bounds, &mut || false)
+                    .expect("confirmed hardware surface")
+                    .into_bgra();
+                if limit == 256 {
+                    assert_eq!((w, h), if index < 4 { (96, 64) } else { (128, 80) });
+                }
+                // RGB source sequence is red, blue, green. Verify a visible
+                // colour change even when only the PPS has changed.
+                let channel = [2, 0, 1][index / 2];
+                assert!(pixels.as_chunks::<4>().0.iter().all(|p| {
+                    p[3] == 255 && p[channel] > 90 && (0..3).all(|c| c == channel || p[c] < 40)
+                }));
+                pictures.push((w, h, pixels));
+            }
+            // Cancel after the first sample has already been submitted.
+            // Its partial decode state must never become a resume point.
+            let request = Request::for_active_parameters(&session, ids[3]).unwrap();
+            let plan = request.plan(None, &mut || false).unwrap();
+            assert_eq!(plan.samples.len(), 2);
+            let mut checks = 0;
+            let result = renderer.replay(
+                &request,
+                plan,
+                bounds,
+                super::Instant::now() + super::REPLAY_TIMEOUT,
+                &mut || {
+                    checks += 1;
+                    checks == 2
+                },
+            );
+            assert!(matches!(result, Err(super::Failure::Cancelled)));
+            assert!(renderer.active.is_none());
+            for index in [3, 0, 5, 2, 1, 4] {
+                let id = ids[index];
+                assert!(
+                    renderer
+                        .render(&session, id, bounds, &mut || true)
+                        .is_none()
+                );
+                let actual = renderer
+                    .render(&session, id, bounds, &mut || false)
+                    .expect("hardware seek")
+                    .into_bgra();
+                assert_eq!(actual, pictures[index]);
+            }
+        }
+    }
+}

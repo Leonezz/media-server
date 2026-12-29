@@ -545,6 +545,9 @@ fn slice_index(session: &AnalysisSession, unit: SubUnitId) -> Option<&Selections
 }
 
 pub trait DecoderParameters {
+    /// Parameter snapshot at the first indexed slice, before later NALs in
+    /// the picture. This may change independently of the sample description.
+    fn parameter_revision(&self, id: FrameId) -> Option<crate::ParameterRevision>;
     /// Change attempts and their codec-owned outcomes in observation order.
     fn parameter_changes(&self, frame: FrameId) -> &[ParameterChange];
     /// Gaps across the snapshot, independent of the current page or filter.
@@ -578,6 +581,20 @@ pub trait DecoderParameters {
 }
 
 impl DecoderParameters for AnalysisSession {
+    fn parameter_revision(&self, id: FrameId) -> Option<crate::ParameterRevision> {
+        // The decoder snapshot survives truncation of optional declaration
+        // and activation evidence. Use the same boundary as the first VCL.
+        let first = self.picture_references(id)?.slices.first()?.sub_unit_id;
+        let unit = self.sub_unit(first)?;
+        let frame = self.frame(unit.frame_id)?;
+        let timeline = self
+            .builtin()?
+            .video(frame.codec.id()?)?
+            .parameters(frame.track_id)?;
+        let (revision, snapshot) = timeline.revision_at(frame.id, unit.byte_range.start)?;
+        (!matches!(snapshot.sets, VideoParameters::Missing)).then_some(revision)
+    }
+
     fn parameter_changes(&self, id: FrameId) -> &[ParameterChange] {
         let timeline = self.frame(id).and_then(|frame| {
             self.builtin()?

@@ -67,6 +67,12 @@ pub(crate) fn is_parameter_unit(kind: &SubUnitKind) -> bool {
     }
 }
 
+/// Opaque, track-local identity of a decoder parameter snapshot. Compare only
+/// within one source revision. An update inside an AU can precede its first
+/// slice even if no complete container configuration was published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParameterRevision(FrameId, usize);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParameterKind {
@@ -237,10 +243,17 @@ impl ParameterTimeline {
 
     // Byte position alone cannot order a file with mdat before moov, or
     // two changes that select the same sample description again.
+    pub(super) fn revision_at(
+        &self,
+        frame: FrameId,
+        start: usize,
+    ) -> Option<(ParameterRevision, &ParameterSnapshot)> {
+        let (&(id, offset), boundary) = self.changes.get_prev(&(frame, start))?;
+        Some((ParameterRevision(id, offset), &boundary.snapshot))
+    }
+
     pub(super) fn snapshot(&self, frame: FrameId, start: usize) -> Option<&ParameterSnapshot> {
-        self.changes
-            .get_prev(&(frame, start))
-            .map(|(_, boundary)| &boundary.snapshot)
+        self.revision_at(frame, start).map(|(_, snapshot)| snapshot)
     }
 
     pub(crate) fn at_frame(&self, frame: FrameId, start: usize) -> &VideoParameters {
