@@ -7,7 +7,10 @@ use super::{
     DecodeError, Grid, Input, Packet, Payload, PendingSbr, SbrHeader, SbrHeaderSource, SbrStartup,
     tables::DELTAS,
 };
-use crate::decode::SbrReference;
+use crate::{
+    decode::SbrReference,
+    sbr::{DifferentialCoding, DifferentialLayout},
+};
 
 /// Syntax elements of sbr_extension_data() and nested SBR channel, envelope, noise, sinusoidal, and extension blocks.
 #[derive(WireSchema)]
@@ -66,22 +69,8 @@ use crate::decode::SbrReference;
     sbr_dtdf,
     doc = "Time/frequency differential coding direction flags (sbr_dtdf()) for one SBR channel."
 )]
-#[wire_scope(
-    envelope,
-    doc = "One SBR time envelope within sbr_dtdf or sbr_envelope."
-)]
-#[wire_scope(
-    noise,
-    doc = "One SBR noise-floor time segment within sbr_dtdf or sbr_noise."
-)]
-#[wire_transient(
-    bs_df_env,
-    doc = "1-bit differential coding direction for an SBR envelope: 0 for frequency-differential, 1 for time-differential."
-)]
-#[wire_transient(
-    bs_df_noise,
-    doc = "1-bit differential coding direction for an SBR noise floor: 0 for frequency-differential, 1 for time-differential."
-)]
+#[wire_scope(envelope, doc = "One SBR time envelope within sbr_envelope.")]
+#[wire_scope(noise, doc = "One SBR noise-floor time segment within sbr_noise.")]
 #[wire_scope(
     sbr_invf,
     clause = "4.6.18.6",
@@ -338,15 +327,12 @@ fn read_payload(
     let mut flags = Vec::with_capacity(count);
     for (i, ch) in channels.iter().enumerate() {
         flags.push(b.scope_indexed(f.sbr_dtdf, i as u32, |b| {
-            let n = ch.grid.high.len();
-            let mut dt = Vec::with_capacity(n + 2);
-            for j in 0..n {
-                dt.push(b.scope_indexed(f.envelope, j as u32, |b| r.flag(b, f.bs_df_env))?);
-            }
-            for j in 0..n.min(2) {
-                dt.push(b.scope_indexed(f.noise, j as u32, |b| r.flag(b, f.bs_df_noise))?);
-            }
-            Ok::<_, DecodeError>(dt)
+            DifferentialCoding::read(
+                b,
+                r,
+                DifferentialLayout::Envelopes(ch.grid.high.len()),
+                false,
+            )
         })?);
     }
     for i in 0..count {
@@ -372,8 +358,7 @@ fn read_payload(
         b.scope_indexed(scope, index as u32, |b| {
             let packet = &mut channels[index];
             let dt = &flags[index];
-            let n = packet.grid.high.len();
-            let flags = if noise { &dt[n..] } else { &dt[..n] };
+            let flags = if noise { dt.noise() } else { dt.envelope() };
             let coding = Coding::new(packet.grid.coarse, coupled && index == 1, noise);
             let rows = coding.read(b, r, flags, packet, previous(index))?;
             if noise {

@@ -20,6 +20,7 @@ use wire_codec::{
     WireInspectWith, WireSchema,
 };
 
+pub use crate::sbr::{DifferentialCoding, EnvelopeGrid, FrameClass};
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
     errors::{AACCodecError, AACCodecResult},
@@ -43,8 +44,8 @@ pub use lpd::{
 };
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use sbr::{
-    HarmonicPatching, HeaderSource, Patching, PvcMode, SbrChannels, SbrHeader, SbrInfo,
-    SbrParameters, SbrPrefix, SbrUpdate,
+    HarmonicPatching, HeaderSource, Patching, PvcGrid, PvcLength, PvcMode, SbrChannels, SbrGrid,
+    SbrHeader, SbrInfo, SbrParameters, SbrPrefix, SbrTiming, SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
 
@@ -90,6 +91,7 @@ impl FrameElement {
 pub enum FrameEnd {
     Aligned,
     NeedsPreviousWindow,
+    NeedsPreviousSbrInfo,
     Sbr,
 }
 
@@ -202,7 +204,14 @@ impl UsacFrame {
                 FrameElement::Channel { core, .. } if !core.element.is_complete() => {
                     Some((FrameEnd::NeedsPreviousWindow, f.coded_data))
                 }
-                FrameElement::Channel { sbr: Some(_), .. } => Some((FrameEnd::Sbr, f.sbr_data)),
+                FrameElement::Channel { sbr: Some(sbr), .. } => {
+                    let reason = if sbr.timing.is_none() {
+                        FrameEnd::NeedsPreviousSbrInfo
+                    } else {
+                        FrameEnd::Sbr
+                    };
+                    Some((reason, f.sbr_data))
+                }
                 _ => None,
             };
             elements.push(entry);
