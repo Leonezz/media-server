@@ -134,6 +134,11 @@ mod tests {
         assert_eq!(info("key_spec_bits.key_spec").label, "Both");
         assert_eq!(info("key_spec_bits.key_spec").status, ValueStatus::Assigned);
         assert_eq!(info("klen_div4").key, ValueKey::Exact(4));
+        let key_len = report.tree.find_by_path("key_len").unwrap();
+        assert_eq!(key_len.coding, wire_codec::BitCoding::Computed);
+        assert_eq!(key_len.role(), wire_codec::FieldRole::Stored);
+        assert_eq!(key_len.span.wire_bits(), 0);
+        assert_eq!(info("key_len").key, ValueKey::Exact(16));
         assert_eq!(
             message.key_len.value_info().unwrap().key,
             ValueKey::Exact(16)
@@ -142,6 +147,9 @@ mod tests {
         assert_eq!(info("se").label, "MPEG-TS/SRT");
         assert_eq!(info("keki").label, "Default");
 
+        let short = KmMessage::inspect_slice(&km[..15]);
+        assert!(short.parsed.is_err());
+        assert!(short.tree.find_by_path("key_len").is_none());
         km[3] = 0;
         let no_keys = KmMessage::inspect_slice(&km);
         assert!(no_keys.parsed.is_err());

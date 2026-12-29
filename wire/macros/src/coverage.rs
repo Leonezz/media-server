@@ -235,7 +235,7 @@ impl Inventory {
                     None => {} // Reported by definition_errors.
                 }
                 match field.role {
-                    ItemRole::Stored => self.stored += 1,
+                    ItemRole::Stored | ItemRole::Derived => self.stored += 1,
                     ItemRole::Transient => self.transient += 1,
                     ItemRole::Opaque => self.opaque += 1,
                     ItemRole::Scope => self.scopes += 1,

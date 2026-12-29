@@ -7,8 +7,8 @@ use std::{borrow::Cow, fmt};
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue,
+    WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -291,7 +291,7 @@ pub struct KmMessage {
     #[wire(values = KmAuth)]
     pub auth: KmAuth,
     /// Stream encryption key length (16, 24, or 32 bytes).
-    #[wire(values = KmKeyLen)]
+    #[wire(derived, values = KmKeyLen, unit = "bytes")]
     pub key_len: KmKeyLen,
     /// Random salt bytes used to derive the KEK (redacted in inspect labels).
     #[wire(domain = Bytes)]
@@ -367,6 +367,9 @@ impl KmMessage {
         let key_len = cursor.try_map_u8(Self::F.klen_div4, |v| {
             KmKeyLen::from_bytes(usize::from(v) * 4)
         })?;
+        cursor.computed(Self::F.key_len, || {
+            (SyntaxValue::UInt(key_len.as_bytes() as u64), None)
+        });
         let salt_bytes = cursor.try_map_bytes(Self::F.salt, KM_SALT_LEN, |b| {
             let mut arr = [0u8; KM_SALT_LEN];
             arr.copy_from_slice(&b);

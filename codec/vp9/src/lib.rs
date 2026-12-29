@@ -455,6 +455,26 @@ mod tests {
         let raw2 = kf2.encode_prefix_with_tail(&[0x55]).unwrap();
         assert_eq!(Vp9FrameHeader::inspect(&raw2).unwrap(), kf2);
         let trace = <Vp9FrameHeader as wire_codec::WireInspect>::inspect_slice(&raw2);
+        let profile = trace.tree.find_by_path("header_bits.profile").unwrap();
+        assert_eq!(profile.role(), wire_codec::FieldRole::Stored);
+        assert_eq!(profile.coding, wire_codec::BitCoding::Computed);
+        assert_eq!(profile.span.wire_bits(), 0);
+        assert_eq!(
+            profile.value_info().unwrap().key,
+            wire_codec::ValueKey::Exact(2)
+        );
+        for (part, bit) in [("profile_low_bit", 2), ("profile_high_bit", 3)] {
+            let child = trace
+                .tree
+                .find_by_path(&format!("header_bits.{part}"))
+                .unwrap();
+            let start = wire_codec::BitPos::new(0, bit);
+            assert_eq!(child.span.start, start);
+            assert_eq!(
+                trace.tree.node_at_bit(start),
+                wire_codec::BitHit::Node(child.id)
+            );
+        }
         let selector = trace
             .tree
             .find_by_path("header_bits.color_config.ten_or_twelve_bit")
