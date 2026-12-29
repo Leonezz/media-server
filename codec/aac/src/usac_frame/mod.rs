@@ -49,7 +49,10 @@ pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, FdTransition, LpcFilter, LpcMode, LpcSet,
     LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,
 };
-pub use mps::{Mps212Data, MpsCoding, MpsGroup, MpsHuffman, MpsParameterData};
+pub use mps::{
+    Mps212Data, MpsCoding, MpsGroup, MpsHuffman, MpsParameterData, MpsTemporal, TsdData, TsdPhase,
+    TsdTransient,
+};
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use sbr::{
     EnvelopeData, HarmonicPatching, HeaderSource, InterTesMode, Patching, PvcDivision, PvcEnvelope,
