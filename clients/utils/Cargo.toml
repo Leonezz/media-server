@@ -16,7 +16,7 @@ dtls = ["yams-net/dtls"]
 media-sink = ["dep:media-core", "dep:tracing", "yams-net/media-lineage"]
 mpegts-tap = ["media-sink", "dep:mpegts-adapter", "yams-net/mpegts-lineage"]
 rtp-playout = ["media-sink", "dep:rtp-formats", "dep:rtp-session"]
-rtp-lineage = ["media-sink", "dep:rtp-adapter", "dep:rtp-formats"]
+rtp-lineage = ["media-sink", "dep:rtp-adapter", "dep:rtp-formats", "yams-net/rtp-lineage"]
 ws-client = ["dep:ws-formats", "media-sink"]
 hyper-client = [
     "dep:http",

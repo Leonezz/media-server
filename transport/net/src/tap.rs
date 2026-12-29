@@ -412,6 +412,7 @@ pub enum TapFrameSource {
     IsoBmff(TapSampleSource),
     /// Parameter bindings in a delivered AVC/HEVC record. Packet identity
     /// is independent of the RTP timestamp and the media sequence number.
+    #[cfg(feature = "rtp-lineage")]
     RtpVideo(Box<TapRtpVideoSource>),
     /// AVC/HEVC parameter decisions from the demuxer's actual table.
     #[cfg(feature = "mpegts-lineage")]
@@ -428,7 +429,7 @@ pub enum TapFrameSource {
     },
 }
 
-#[cfg(feature = "media-lineage")]
+#[cfg(feature = "rtp-lineage")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TapRtpVideoSource {
     /// The receive operation that started this reader. It need not have
@@ -438,13 +439,21 @@ pub struct TapRtpVideoSource {
     pub epoch: u64,
     /// Number of configurations published before or at this record.
     pub revision: u64,
+    /// Last installation selected for this picture, before any tail changes.
+    pub binding: u64,
+    /// Half-open interval of producer decisions, including omitted entries.
+    pub commits: std::ops::Range<u64>,
+    /// Number of decisions preceding the last newly selected decoder snapshot.
+    /// Zero promotes the previous tail, while None keeps the current binding.
+    pub selected_after: Option<u64>,
     pub record: TapRtpVideoRecord,
+    pub changes: Vec<codec_h26x::ParameterCommit<TapRtpParameter>>,
     /// Flattened decoder record ordinals, or original sample NAL ordinals.
     pub parameters: Vec<(usize, TapRtpParameter)>,
     pub omitted: bool,
 }
 
-#[cfg(feature = "media-lineage")]
+#[cfg(feature = "rtp-lineage")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TapRtpVideoRecord {
     Negotiated,
@@ -452,10 +461,12 @@ pub enum TapRtpVideoRecord {
     /// Number of leading NALs copied from a published decoder configuration.
     Picture {
         inserted_prefix: usize,
+        /// A recovered picture may be intact while some packet identities are unknown.
+        incomplete: bool,
     },
 }
 
-#[cfg(feature = "media-lineage")]
+#[cfg(feature = "rtp-lineage")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TapRtpParameter {
     Negotiated,
@@ -470,14 +481,21 @@ pub enum TapRtpParameter {
     },
 }
 
-#[cfg(feature = "media-lineage")]
+#[cfg(feature = "rtp-lineage")]
 impl TapRtpVideoSource {
+    fn sources(&self) -> impl Iterator<Item = &TapRtpParameter> {
+        self.parameters
+            .iter()
+            .map(|(_, p)| p)
+            .chain(self.changes.iter().map(|change| &change.source))
+    }
+
     pub fn retained_records(&self) -> usize {
         self.parameters.len()
+            + self.changes.len()
             + self
-                .parameters
-                .iter()
-                .map(|(_, source)| match source {
+                .sources()
+                .map(|source| match source {
                     TapRtpParameter::Packets { units, .. } => units.len(),
                     _ => 0,
                 })
@@ -487,10 +505,10 @@ impl TapRtpVideoSource {
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
             + self.parameters.capacity() * size_of::<(usize, TapRtpParameter)>()
+            + self.changes.capacity() * size_of::<codec_h26x::ParameterCommit<TapRtpParameter>>()
             + self
-                .parameters
-                .iter()
-                .map(|(_, source)| match source {
+                .sources()
+                .map(|source| match source {
                     TapRtpParameter::Packets { units, .. } if units.spilled() => {
                         units.capacity() * size_of::<TapUnitId>()
                     }
@@ -1026,6 +1044,7 @@ impl TapEvent {
                     let bytes = slots * size_of::<TapUnitId>();
                     #[cfg(feature = "media-lineage")]
                     let bytes = match source {
+                        #[cfg(feature = "rtp-lineage")]
                         Some(TapFrameSource::RtpVideo(video)) => {
                             bytes.saturating_add(video.retained_bytes())
                         }
@@ -1168,17 +1187,36 @@ fn bounded_capture_charges_spilled_lineage_even_for_synthesized_configs() {
     }
 }
 
-#[cfg(all(test, feature = "media-lineage"))]
+#[cfg(all(test, feature = "rtp-lineage"))]
 #[test]
 fn bounded_capture_charges_rtp_parameter_fragments_and_record_capacity() {
+    use codec_h26x::{
+        ParameterCommit, ParameterEffect, ParameterKey, ParameterKind, ParameterPhase,
+    };
     for accepted in [false, true] {
         let mut units = SmallVec::with_capacity(5);
         units.extend([TapUnitId(5), TapUnitId(8), TapUnitId(7)]);
         let mut parameters = Vec::with_capacity(6);
+        let mut changes = Vec::with_capacity(3);
+        let mut prior = SmallVec::with_capacity(4);
+        prior.extend([TapUnitId(1), TapUnitId(2)]);
         let cost = size_of::<(Instant, TapEvent)>()
             + size_of::<TapRtpVideoSource>()
             + parameters.capacity() * size_of::<(usize, TapRtpParameter)>()
-            + units.capacity() * size_of::<TapUnitId>();
+            + changes.capacity() * size_of::<ParameterCommit<TapRtpParameter>>()
+            + (units.capacity() + prior.capacity()) * size_of::<TapUnitId>();
+        changes.push(ParameterCommit {
+            effect: ParameterEffect::Installed(ParameterKey::new(ParameterKind::Sps, 0)),
+            phase: ParameterPhase::Prefix,
+            version: 1,
+            source: TapRtpParameter::Packets {
+                packet_nal: 0,
+                units: prior,
+                incomplete: false,
+            },
+            sample_ordinal: None,
+            config_ordinal: None,
+        });
         parameters.push((
             0,
             TapRtpParameter::Packets {
@@ -1191,11 +1229,15 @@ fn bounded_capture_charges_rtp_parameter_fragments_and_record_capacity() {
             table: TapUnitId(5),
             epoch: 0,
             revision: 1,
+            binding: 0,
+            commits: 0..1,
+            selected_after: None,
+            changes,
             record: TapRtpVideoRecord::Configuration,
             parameters,
             omitted: false,
         };
-        assert_eq!(source.retained_records(), 4);
+        assert_eq!(source.retained_records(), 7);
         let event = TapEvent::Qos(TapQosEvent::FrameLineage {
             frame_seq: 1,
             source: Some(TapFrameSource::RtpVideo(Box::new(source))),

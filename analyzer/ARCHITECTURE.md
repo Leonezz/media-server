@@ -1063,14 +1063,21 @@ own failure status even when some records were indexed successfully.
   unit or original ordinal, kind and ID. Repetitions leave the owner intact.
   Invalidations clear only the affected slots.
 - For live AVC and HEVC, [RTP parameter records](inputs/src/index/parameters/rtp.rs)
-  follow the receiver's table, continuity interval and published configuration
-  revision. `rtp_parameter_record` exposes the delivered order, including
-  repeated entries. `rtp_parameter_source` follows a specific installation back
-  to SDP or the contributing packets and the NAL position in an aggregate.
-  A decoder-inserted prefix does not transfer ownership to the picture's
-  packets. Loss can leave bytes usable while breaking the link to an in-band
-  declaration. Missing capture events, a repair without a unique packet and
-  clipped evidence remain explicit. Late links affect only the next snapshot.
+  follow the receiver's table and continuity interval. `rtp_parameter_record`
+  separates the ordered decisions in `commits`, the selected installation
+  version in `binding` and the decoder publication count in `revision`.
+  The candidate table receives every committed effect. At `selected_after`
+  the index freezes its owners for the picture, even when identical decoder
+  bytes suppressed a new publication. Later decisions remain pending. A zero
+  cut selects the previous tail and an absent cut keeps the earlier owners.
+  A new table clears the previous track's presentation configuration.
+  `rtp_parameter_source` follows a specific installation back to SDP or
+  packets and the NAL position in an aggregate. A superseded installation
+  can have a source without contributing bytes to the delivered picture.
+  A copied decoder prefix can restore lost configuration bytes without
+  claiming a packet origin. A successful repair can leave the packet list
+  incomplete while the media remains intact. Gaps, clipped evidence and
+  missing capture events stay explicit. Late links affect only new snapshots.
 - The [MP4 index](inputs/src/index/parameters/mp4.rs) consumes the interpreter's
   committed AVC3 and HEV1 batches during ingest. It binds persistent tables to
   the installed video provider before linking records. The prefix snapshot is

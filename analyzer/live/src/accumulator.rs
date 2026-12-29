@@ -1099,7 +1099,7 @@ impl LiveSessionAccumulator {
             return;
         };
         let rtp_video = if let Some(TapFrameSource::RtpVideo(source)) = source {
-            let record = rtp_parameters::resolve(source, |unit| {
+            let record = rtp_parameters::resolve(source, units, |unit| {
                 self.lineage.packets.get(unit).copied().filter(|packet| {
                     self.draft.packets[packet.0 as usize].inspect_target
                         == analyzer_inputs::targets::RTP_PACKET
@@ -1130,7 +1130,8 @@ impl LiveSessionAccumulator {
         let old_links =
             (frame.index < self.published_frames).then(|| std::mem::take(&mut frame.packet_ids));
         frame.packet_ids.clear();
-        let mut complete = true;
+        let mut complete = rtp_parameters::change_packets(source)
+            .all(|unit| self.lineage.packets.contains_key(unit));
         for unit in units {
             let Some(&packet_id) = self.lineage.packets.get(unit) else {
                 complete = false;
@@ -1597,13 +1598,13 @@ impl LiveSessionAccumulator {
                     .iter()
                     .chain(init)
                     .chain(ts_parameters::standalone_packets(&source))
+                    .chain(rtp_parameters::change_packets(&source))
                 {
                     if !self.lineage.packets.contains_key(&unit) {
-                        self.lineage
-                            .waiting
-                            .entry(unit)
-                            .or_default()
-                            .push(frame_seq);
+                        let waiting = self.lineage.waiting.entry(unit).or_default();
+                        if waiting.last() != Some(&frame_seq) {
+                            waiting.push(frame_seq);
+                        }
                     }
                 }
                 let pending = self.lineage.frames.entry(frame_seq).or_default();

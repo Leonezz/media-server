@@ -3295,6 +3295,76 @@ fn lineage_distinguishes_inband_config_and_consumes_repaired_frame_once() {
 }
 
 #[test]
+fn whep_keeps_picture_origin_completeness_separate_from_repaired_media() {
+    use client_utils::tap::{TapFrameSource, TapRtpVideoRecord};
+
+    for repair in [false, true] {
+        let tap = MemoryTap::new();
+        let WhepPair {
+            mut cli_engine,
+            now,
+            ..
+        } = connect_whep_with_options(
+            1200,
+            false,
+            true,
+            false,
+            RtpVideoCodec::H264,
+            OfferExtensions::default(),
+            tap.clone(),
+        );
+        let (pt, ssrc) = enable_whep_red(&mut cli_engine);
+        let mut receive = |packet, unit| {
+            cli_engine
+                .handle_incoming_whep_rtp(now, packet, false, TapUnitId(unit))
+                .unwrap();
+        };
+        let fragment = |seq, marker, data: &[u8]| video_fragment(pt, ssrc, seq, 300, marker, data);
+        receive(
+            video_fragment(
+                pt,
+                ssrc,
+                10,
+                100,
+                true,
+                &[0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4],
+            ),
+            1,
+        );
+        receive(
+            video_fragment(pt, ssrc, 11, 200, true, &[0x68, 0xce, 0x3c, 0x80]),
+            2,
+        );
+        receive(fragment(12, false, &[0x7c, 0x85, 0xb8]), 3);
+        if repair {
+            let middle = fragment(13, false, &[0x7c, 0x05, 0x4a]);
+            receive(fragment(14, true, &[0x7c, 0x45, 0x80]), 5);
+            receive(whep_parity(false, 15, &[&middle]), 6);
+        } else {
+            receive(fragment(13, true, &[0x7c, 0x45, 0x4a, 0x80]), 5);
+        }
+        let result = tap.snapshot().into_iter().find_map(|(_, event)| {
+            if let TapEvent::Qos(TapQosEvent::FrameLineage {
+                source: Some(TapFrameSource::RtpVideo(source)),
+                units,
+                missing_fragments,
+                ..
+            }) = event
+                && let TapRtpVideoRecord::Picture { incomplete, .. } = source.record
+            {
+                Some((units, missing_fragments, incomplete))
+            } else {
+                None
+            }
+        });
+        let (units, missing, incomplete) = result.expect("complete IDR");
+        assert_eq!(units.as_slice(), &[TapUnitId(3), TapUnitId(5)]);
+        assert_eq!(missing, 0);
+        assert_eq!(incomplete, repair);
+    }
+}
+
+#[test]
 fn whep_parameter_origins_never_assign_recovered_sps_bytes_to_the_parity_packet() {
     use client_utils::tap::{TapFrameSource, TapRtpParameter, TapRtpVideoRecord};
 
@@ -3458,7 +3528,10 @@ fn whep_parameter_origins_use_only_the_admitted_rtx_fragment() {
     assert_eq!(*picture, [*idr]);
     assert_eq!(
         picture_source.record,
-        TapRtpVideoRecord::Picture { inserted_prefix: 2 }
+        TapRtpVideoRecord::Picture {
+            inserted_prefix: 2,
+            incomplete: false
+        }
     );
     assert!(matches!(source.parameters.as_slice(),
         [(0, TapRtpParameter::Packets { units: s, packet_nal: 0, incomplete: false }),

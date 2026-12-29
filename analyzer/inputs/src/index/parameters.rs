@@ -72,6 +72,31 @@ pub(crate) enum VideoParameters {
 }
 
 impl VideoParameters {
+    /// Materialize the delivered decoder record. A transport that has the
+    /// original commits can consume them separately from these byte-level effects.
+    fn configuration(
+        &self,
+        kind: SubUnitKind,
+        bytes: Bytes,
+        emit: impl FnMut(usize, ParameterEffect),
+    ) -> Option<Self> {
+        match kind {
+            crate::units::AVC_DECODER_CONFIG => {
+                let cfg = AvcDecoderConfigurationRecord::decode_exact(bytes).ok()?;
+                let mut sets = self.avc().clone();
+                sets.update_from_avcc_with(&cfg, emit);
+                Some(Self::Avc(Arc::new(sets)))
+            }
+            crate::units::HEVC_DECODER_CONFIG => {
+                let cfg = HevcDecoderConfigurationRecord::decode_exact(bytes).ok()?;
+                let mut sets = self.hevc().clone();
+                sets.update_from_hvcc_with(&cfg, emit);
+                Some(Self::Hevc(Arc::new(sets)))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn avc(&self) -> &AvcParameterSets {
         static EMPTY: LazyLock<AvcParameterSets> = LazyLock::new(AvcParameterSets::default);
         match self {
@@ -169,6 +194,7 @@ pub struct ParameterDeclaration {
     pub id: u8,
     /// Zero for an individual NAL, otherwise its original position in the
     /// sample, projected list or configuration (SPS then PPS for avcC).
+    /// A transport-only decision without a unit uses its commit-list index.
     pub ordinal: usize,
 }
 
@@ -228,7 +254,7 @@ struct ParameterBoundary {
 /// One entry per change, shared by recording, packet and HTTP inspection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParameterTimeline {
-    last_rtp: Option<FrameId>,
+    rtp: Option<Box<rtp::RtpTrack>>,
     changes: imbl::OrdMap<(FrameId, usize), ParameterBoundary>,
     declarations: imbl::HashMap<FrameId, SnapshotVec<ParameterDeclaration>>,
     attempts: imbl::HashMap<FrameId, Arc<Vec<ParameterChange>>>,
@@ -555,41 +581,21 @@ impl ParameterTimeline {
                 .unwrap_or_default(),
             ConfigurationUpdate::Replace => ParameterSnapshot::default(),
         };
-        match unit.kind {
-            crate::units::AVC_DECODER_CONFIG => {
-                if let Ok(cfg) = AvcDecoderConfigurationRecord::decode_exact(bytes) {
-                    let mut sets = next.sets.avc().clone();
-                    sets.update_from_avcc_with(&cfg, |ordinal, effect| {
-                        self.apply(
-                            &mut next,
-                            Position { ordinal, ..at },
-                            ParameterPhase::Configuration,
-                            effect,
-                        );
-                    });
-                    next.sets = VideoParameters::Avc(Arc::new(sets));
-                } else {
-                    next = ParameterSnapshot::default();
-                }
+        let previous = std::mem::take(&mut next.sets);
+        next.sets = match previous.configuration(unit.kind, bytes, |ordinal, effect| {
+            self.apply(
+                &mut next,
+                Position { ordinal, ..at },
+                ParameterPhase::Configuration,
+                effect,
+            );
+        }) {
+            Some(sets) => sets,
+            None => {
+                next.slots.clear();
+                VideoParameters::Missing
             }
-            crate::units::HEVC_DECODER_CONFIG => {
-                if let Ok(cfg) = HevcDecoderConfigurationRecord::decode_exact(bytes) {
-                    let mut sets = next.sets.hevc().clone();
-                    sets.update_from_hvcc_with(&cfg, |ordinal, effect| {
-                        self.apply(
-                            &mut next,
-                            Position { ordinal, ..at },
-                            ParameterPhase::Configuration,
-                            effect,
-                        );
-                    });
-                    next.sets = VideoParameters::Hevc(Arc::new(sets));
-                } else {
-                    next = ParameterSnapshot::default();
-                }
-            }
-            _ => return,
-        }
+        };
         // Nested PPS inspection must see the SPS of its own configuration.
         self.record_frame(at.frame, at.before, next);
     }

@@ -76,17 +76,6 @@ impl Lists {
             ..
         } = record;
         let committed = self.committed.get(&frame.track_id);
-        let mut generated_prefix = 0;
-        if let Some(rtp) = &self.rtp
-            && rtp.contains(frame.id)
-        {
-            let timeline = self.parameters.entry(frame.track_id).or_default();
-            let (interrupted, copied) = timeline.begin_rtp_record(frame, rtp);
-            if interrupted {
-                self.references.interrupt(frame.track_id);
-            }
-            generated_prefix = copied;
-        }
         let mut projected_units = None;
         if let Some(projection) = record.projected {
             if let Some(epoch) = record.epoch
@@ -129,10 +118,13 @@ impl Lists {
                 return None;
             }
             projected_units = Some(units);
-        } else if committed.is_none() && !record.description.is_some_and(|d| d.inspection_only) {
+        } else if committed.is_none()
+            && !self.rtp.as_ref().is_some_and(|r| r.contains(frame.id))
+            && !record.description.is_some_and(|d| d.inspection_only)
+        {
             // A rejected sample can still expose an intact parameter NAL for
             // inspection. Only the interpreter knows whether it committed.
-            for unit in record.children().skip(generated_prefix) {
+            for unit in record.children() {
                 if parameters::is_parameter_unit(&unit.kind) {
                     self.parameters.entry(frame.track_id).or_default().observe(
                         format.profile.configuration_update,
@@ -306,6 +298,19 @@ impl VideoAnalyzer for NalVideo {
         record: RecordContext<'_>,
         graph: &mut PresentationIndex,
     ) -> AnalyzerResult<Option<FrameId>> {
+        if let Some(records) = &self.lists.rtp
+            && records.contains(record.frame.id)
+        {
+            let track = record.frame.track_id;
+            let timeline = self.lists.parameters.entry(track).or_default();
+            let boundary = timeline.observe_rtp(record, records);
+            if boundary != parameters::rtp::Boundary::Continuous {
+                self.lists.references.interrupt(track);
+            }
+            if boundary == parameters::rtp::Boundary::Reset {
+                self.configs.reset_track(track, graph);
+            }
+        }
         let update = self.publications.get(&record.frame.id);
         self.configs.record_with_update(graph, record, update)?;
         let recovered = self.lists.observe(record, graph);

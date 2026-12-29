@@ -129,6 +129,33 @@ fn rtsp_avc_parameter_packets_do_not_follow_the_trigger_or_the_replaced_ssrc() {
 }
 
 #[test]
+fn an_unconfigured_replacement_ssrc_cannot_use_the_previous_readers_configuration() {
+    let session = capture_interleaved(AVC, 1, |socket| {
+        send(socket, 7, 1, 100, true, SPS);
+        send(socket, 7, 2, 200, true, PPS);
+        send(socket, 7, 3, 300, true, IDR);
+        send(socket, 8, 3, 300, true, IDR);
+    });
+    assert_eq!(session.frames.len(), 3);
+    let first = session
+        .presentation()
+        .sample_for_record(FrameId(1))
+        .unwrap();
+    let next = session
+        .presentation()
+        .sample_for_record(FrameId(2))
+        .unwrap();
+    assert!(first.configuration.is_some());
+    assert!(next.configuration.is_none());
+    assert!(session.avc_decoder_parameters(next.record).is_none());
+    assert!(
+        session
+            .parameter_activation(session.frames[2].sub_units[0])
+            .is_none()
+    );
+}
+
+#[test]
 fn rtsp_avc_tail_changes_the_next_picture_and_keeps_its_original_aggregate_position() {
     let session = capture_interleaved(AVC, 1, |socket| {
         use codec_h264::{nalu::NalUnit, pps::Pps, sps::chroma_format_idc::ChromaFormatIdc};
@@ -177,6 +204,237 @@ fn rtsp_avc_tail_changes_the_next_picture_and_keeps_its_original_aggregate_posit
     );
 }
 
+fn stap(nals: &[&[u8]]) -> Vec<u8> {
+    let mut packet = vec![0x78];
+    for nal in nals {
+        packet.extend_from_slice(&u16::try_from(nal.len()).unwrap().to_be_bytes());
+        packet.extend_from_slice(nal);
+    }
+    packet
+}
+
+#[test]
+fn rtsp_distinguishes_reinstallation_from_repetition_with_or_without_publication() {
+    for history in [false, true] {
+        for publish in [false, true] {
+            let session = capture_interleaved(AVC, 1, move |socket| {
+                send(socket, 7, 1, 100, true, SPS);
+                send(socket, 7, 2, 200, true, PPS);
+                send(socket, 7, 3, 300, true, IDR);
+                let mut intermediate = SPS.to_vec();
+                if history {
+                    intermediate[3] += 1;
+                }
+                let mut nals = vec![intermediate.as_slice(), SPS];
+                if publish {
+                    nals.push(&[0x68, 0xce, 0x0d, 0xc8]);
+                }
+                nals.push(IDR);
+                send(socket, 7, 4, 400, true, &stap(&nals));
+            });
+            assert_eq!(session.frames.len(), 3 + usize::from(publish));
+            let first = activation(&session, 1).sps.unwrap();
+            let last = activation(&session, session.frames.len() - 1).sps.unwrap();
+            let batch = session.rtp_parameter_record(FrameId(2)).unwrap();
+            assert_eq!(batch.commits.start, 2);
+            assert_eq!(batch.commits.end, 4 + u64::from(publish));
+            assert_eq!(
+                batch.binding,
+                2 + 2 * u64::from(history) + u64::from(publish)
+            );
+            let installations = session
+                .parameter_declarations(FrameId(2))
+                .map_or(0, |v| v.len());
+            assert_eq!(
+                installations,
+                2 * usize::from(history) + usize::from(publish)
+            );
+            assert_eq!(first != last, history);
+            assert_eq!(
+                session.parameter_users(first).unwrap().len(),
+                if history { 1 } else { 2 }
+            );
+            if history {
+                check_source(&session, last, 1, &[4]);
+            } else {
+                check_source(&session, last, 0, &[1]);
+            }
+            assert!(session.parameter_coverage().is_complete());
+        }
+    }
+}
+
+#[test]
+fn rtsp_processes_a_reverse_order_tail_without_rebinding_the_current_picture() {
+    use codec_h264::{
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
+    use wire_codec::{WireDecode, WireEncode};
+
+    let session = capture_interleaved(AVC, 1, |socket| {
+        let avc = split_annexb_nalus(Bytes::from_static(include_bytes!(
+            "../../../decode/tests/avc_cavlc.h264"
+        )));
+        let mut sps = Sps::try_from(&NalUnit::decode_exact(avc[0].clone()).unwrap()).unwrap();
+        let mut pps = Pps::try_from((
+            ChromaFormatIdc::Chroma420,
+            &NalUnit::decode_exact(avc[1].clone()).unwrap(),
+        ))
+        .unwrap();
+        sps.seq_parameter_set_id = 1;
+        pps.seq_parameter_set_id = 1;
+        let other_sps = sps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        let other_pps = pps.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+        send(socket, 7, 1, 100, true, &stap(&[&avc[0], &avc[1], &avc[2]]));
+        send(
+            socket,
+            7,
+            2,
+            200,
+            true,
+            &stap(&[&avc[3], &other_pps, &other_sps]),
+        );
+        send(socket, 7, 3, 300, true, &avc[2]);
+    });
+    assert_eq!(session.frames.len(), 5);
+    let before = activation(&session, 1);
+    let tail = &session.frames[2];
+    assert_eq!(
+        session.parameter_activation(tail.sub_units[0]),
+        Some(&before)
+    );
+    let after = activation(&session, 4);
+    assert_eq!(after.sps.unwrap().id, 1);
+    assert_eq!(after.sps.unwrap().unit, Some(tail.sub_units[2]));
+    assert_eq!(after.pps.unwrap().unit, Some(tail.sub_units[1]));
+    check_source(&session, after.sps.unwrap(), 2, &[2]);
+    check_source(&session, after.pps.unwrap(), 1, &[2]);
+    assert_eq!(
+        session
+            .rtp_parameter_record(FrameId(3))
+            .unwrap()
+            .selected_after,
+        Some(0)
+    );
+    assert!(session.parameter_coverage().is_complete());
+}
+
+#[test]
+fn rtsp_identical_idr_bytes_decode_identically_after_a_transient_pps() {
+    use analyzer_decode::{DecodeState, VideoDecoder};
+    use codec_h264::{nalu::NalUnit, pps::Pps, sps::chroma_format_idc::ChromaFormatIdc};
+    use wire_codec::{WireDecode, WireEncode};
+
+    let decode = |replace: bool| {
+        let session = capture_interleaved(AVC, 1, move |socket| {
+            let units = split_annexb_nalus(Bytes::from_static(include_bytes!(
+                "../../../decode/tests/avc_cavlc.h264"
+            )));
+            let [sps, pps, idr, p, sps2, pps2, a, b] = units.as_slice() else {
+                panic!("unexpected AVC fixture")
+            };
+            assert_eq!((sps, pps), (sps2, pps2));
+            let mut tail = Pps::try_from((
+                ChromaFormatIdc::Chroma420,
+                &NalUnit::decode_exact(pps.clone()).unwrap(),
+            ))
+            .unwrap();
+            if replace {
+                tail.pic_init_qp_minus26 += 6;
+            }
+            let tail = tail.try_to_nalu().unwrap().encode_to_bytes().unwrap();
+            send(socket, 7, 1, 100, true, sps);
+            send(socket, 7, 2, 200, true, pps);
+            send(socket, 7, 3, 300, true, idr);
+            send(socket, 7, 4, 400, true, &stap(&[p, &tail]));
+            send(socket, 7, 5, 500, true, pps);
+            send(socket, 7, 6, 600, true, &stap(&[a, b]));
+        });
+        assert_eq!(session.frames.len(), 4);
+        let id = FrameId(3);
+        let units: Vec<_> = analyzer_inputs::avc_units(&session, id)
+            .unwrap()
+            .map(|n| n.unwrap().bytes)
+            .collect();
+        let selected = session
+            .avc_decoder_parameters(id)
+            .unwrap()
+            .decoder_ebsp(0)
+            .unwrap();
+        assert_eq!(selected.1, &units[1][1..]);
+        let owner = activation(&session, 3).pps.unwrap();
+        let Some(RtpParameterSource::Packets { packets, .. }) = session.rtp_parameter_source(owner)
+        else {
+            panic!("missing PPS source")
+        };
+        assert_eq!(
+            packets,
+            &[rtp_packets(&session)[if replace { 4 } else { 1 }]]
+        );
+        let DecodeState::Ready(frame) = analyzer_decode::playback()
+            .video()
+            .decode_frame(&session, id)
+        else {
+            panic!("keyframe did not decode")
+        };
+        (units, frame.planes)
+    };
+    let (before, original) = decode(false);
+    let (after, restored) = decode(true);
+    assert_eq!(before, after);
+    let (original, restored) = (original.as_u8().unwrap(), restored.as_u8().unwrap());
+    assert_eq!(original.len(), restored.len());
+    assert_eq!(
+        original
+            .iter()
+            .zip(restored)
+            .filter(|(a, b)| a != b)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn rtsp_picture_uses_the_last_accepted_prefix_despite_a_newer_incompatible_sps() {
+    for separate in [false, true] {
+        let session = capture_interleaved(AVC, 1, move |socket| {
+            let avc = split_annexb_nalus(Bytes::from_static(include_bytes!(
+                "../../../decode/tests/avc_cavlc.h264"
+            )));
+            let other = split_annexb_nalus(Bytes::from_static(include_bytes!(
+                "../../../../codec/h264/tests/fixtures/422-cavlc.264"
+            )));
+            let (a, pps, idr) = (&avc[0], &avc[1], &avc[2]);
+            let mut b = a.to_vec();
+            b[3] += 1;
+            send(socket, 7, 1, 100, true, &stap(&[a, pps, idr]));
+            if separate {
+                // B formed a complete decoder record before C arrived.
+                send(socket, 7, 2, 200, true, &b);
+                send(socket, 7, 3, 300, true, &stap(&[&other[0], idr]));
+            } else {
+                // B never became active. C cannot use the existing 4:2:0 PPS.
+                send(socket, 7, 2, 200, true, &stap(&[&b, &other[0], idr]));
+            }
+        });
+        let first = activation(&session, 1);
+        let id = session.frames.len() - 1;
+        let picture = activation(&session, id);
+        assert_eq!(picture.pps, first.pps);
+        assert_eq!(picture.sps == first.sps, !separate);
+        let active = picture.sps.unwrap();
+        assert_eq!(active.frame, if separate { FrameId(2) } else { FrameId(0) });
+        check_source(&session, active, 0, &[if separate { 2 } else { 1 }]);
+        let record = session.rtp_parameter_record(FrameId(2)).unwrap();
+        assert_eq!(record.binding, if separate { 3 } else { 2 });
+        assert_eq!(record.selected_after, separate.then_some(1));
+        assert_eq!(record.changes.last().unwrap().version, 4);
+        assert!(session.parameter_coverage().is_complete());
+    }
+}
+
 #[test]
 fn rtsp_hevc_configuration_joins_standalone_fu_and_aggregate_sources() {
     let units = split_annexb_nalus(Bytes::from_static(include_bytes!(
@@ -219,7 +477,10 @@ fn rtsp_hevc_configuration_joins_standalone_fu_and_aggregate_sources() {
     assert_eq!(session.frames[1].packet_ids, [rtp_packets(&session)[3]]);
     assert_eq!(
         session.rtp_parameter_record(FrameId(1)).unwrap().kind,
-        RtpRecordKind::Picture { inserted_prefix: 3 }
+        RtpRecordKind::Picture {
+            inserted_prefix: 3,
+            incomplete: false
+        }
     );
     assert!(
         session.parameter_coverage().is_complete(),
@@ -343,13 +604,16 @@ fn rtsp_ordered_capture_stops_at_the_first_gap_even_with_later_tap_events() {
     );
 }
 
-#[tokio::test]
-async fn rtsp_live_loss_detaches_inband_owners_without_disabling_decoder_recovery() {
+async fn live_session(
+    mut acc: LiveSessionAccumulator,
+    send_packets: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    mut observe: impl FnMut(&mut TapEvent),
+) -> AnalysisSession {
     use client_utils::{sink::frame_channel, tap::MemoryTap};
     use futures::StreamExt;
     use rtsp_client::client::RtspClient;
 
-    let (url, peer) = super::interleaved_peer(AVC, 1, gap);
+    let (url, peer) = super::interleaved_peer(AVC, 1, send_packets);
     let tap = MemoryTap::new();
     let (mut sink, mut frames) = frame_channel(16);
     RtspClient::default()
@@ -359,14 +623,118 @@ async fn rtsp_live_loss_detaches_inband_owners_without_disabling_decoder_recover
         .unwrap();
     drop(sink);
     peer.join().unwrap();
-    let mut acc = LiveSessionAccumulator::new("live", analyzer_inputs::formats::RTSP);
-    for (now, event) in tap.snapshot() {
+    for (now, mut event) in tap.snapshot() {
+        observe(&mut event);
         acc.push_tap_event(now, event);
     }
     while let Some(frame) = frames.next().await {
         acc.push_media_frame(frame);
     }
-    let session = acc.snapshot().unwrap();
+    acc.snapshot().unwrap()
+}
+
+#[tokio::test]
+async fn rtp_publication_keeps_an_unchanged_sps_owner_in_both_capture_profiles() {
+    // Feed the same receiver decisions to both indexers. A changed PPS
+    // republishes the SPS bytes but never reinstalls that declaration.
+    for acc in [
+        LiveSessionAccumulator::new("rtsp", analyzer_inputs::formats::RTSP),
+        LiveSessionAccumulator::for_capture(
+            "whep",
+            analyzer_inputs::protocols::WHEP,
+            analyzer_core::CaptureTransport::WebRtc,
+        ),
+    ] {
+        let session = live_session(
+            acc,
+            |socket| {
+                send(socket, 7, 1, 100, true, &stap(&[SPS, PPS, IDR]));
+                send(
+                    socket,
+                    7,
+                    2,
+                    200,
+                    true,
+                    &stap(&[SPS, &[0x68, 0xce, 0x0d, 0xc8], IDR]),
+                );
+            },
+            |_| {},
+        )
+        .await;
+        assert_eq!(session.frames.len(), 4);
+        let first = activation(&session, 1);
+        let next = activation(&session, 3);
+        assert_eq!(next.sps, first.sps);
+        assert_ne!(next.pps, first.pps);
+        check_source(&session, next.sps.unwrap(), 0, &[1]);
+        check_source(&session, next.pps.unwrap(), 1, &[2]);
+        assert_eq!(
+            session.parameter_users(first.sps.unwrap()).unwrap().len(),
+            2
+        );
+        assert!(session.parameter_coverage().is_complete());
+    }
+}
+
+#[tokio::test]
+async fn rtsp_clipped_selection_loses_only_the_unproven_owners() {
+    let session = live_session(
+        LiveSessionAccumulator::new("live", analyzer_inputs::formats::RTSP),
+        |socket| {
+            send(socket, 7, 1, 100, true, &stap(&[SPS, PPS, IDR]));
+            let mut b = SPS.to_vec();
+            b[3] += 1;
+            send(socket, 7, 2, 200, true, &stap(&[&b, SPS, IDR]));
+        },
+        |event| {
+            if let TapEvent::Qos(TapQosEvent::FrameLineage {
+                source: Some(TapFrameSource::RtpVideo(source)),
+                ..
+            }) = event
+                && source.commits == (2..4)
+            {
+                // Exercise the receiver's prefix clipping contract with a small log.
+                source.changes.truncate(1);
+                source.omitted = true;
+            }
+        },
+    )
+    .await;
+    let id = FrameId(2);
+    let last = session.rtp_parameter_record(id).unwrap();
+    assert_eq!(last.selected_after, Some(2));
+    assert_eq!(last.changes.len(), 1);
+    let installed = session.parameter_declarations(id).unwrap()[0];
+    assert!(installed.unit.is_none());
+    assert!(
+        session
+            .rtp_parameter_source(installed)
+            .unwrap()
+            .is_complete()
+    );
+    let chain = activation(&session, 2);
+    assert!(chain.sps.is_none() && chain.pps.is_none());
+    let bytes = session
+        .avc_decoder_parameters(id)
+        .unwrap()
+        .decoder_ebsp(0)
+        .unwrap();
+    assert_eq!(bytes, (&SPS[1..], &PPS[1..]));
+    assert_eq!(
+        session.parameter_coverage().first_unobserved_record,
+        Some(id)
+    );
+    assert!(!session.frames[2].is_corrupted);
+}
+
+#[tokio::test]
+async fn rtsp_live_loss_detaches_inband_owners_without_disabling_decoder_recovery() {
+    let session = live_session(
+        LiveSessionAccumulator::new("live", analyzer_inputs::formats::RTSP),
+        gap,
+        |_| {},
+    )
+    .await;
     assert_eq!(session.frames.len(), 5);
     let first = activation(&session, 1);
     let recovered = activation(&session, 2);
@@ -407,6 +775,10 @@ fn negotiated() -> TapRtpVideoSource {
         table: TapUnitId(40),
         epoch: 0,
         revision: 1,
+        binding: 0,
+        commits: 0..0,
+        selected_after: None,
+        changes: Vec::new(),
         record: TapRtpVideoRecord::Negotiated,
         parameters: Vec::new(),
         omitted: false,
@@ -415,6 +787,9 @@ fn negotiated() -> TapRtpVideoSource {
 
 #[test]
 fn whep_late_fragment_completes_only_the_new_snapshot_and_never_borrows_a_duplicate() {
+    use codec_common::video::ParameterCommit;
+    use codec_common::video::{ParameterEffect, ParameterKey, ParameterKind, ParameterPhase};
+
     let now = Instant::now();
     let mut acc = LiveSessionAccumulator::for_capture(
         "rtp",
@@ -452,17 +827,31 @@ fn whep_late_fragment_completes_only_the_new_snapshot_and_never_borrows_a_duplic
     acc.push_tap_event(now, packet(40, 10, false));
     acc.push_tap_event(now, packet(41, 12, false));
     acc.push_tap_event(now, packet(43, 51, true));
+    let installed = |version, kind, source, config_ordinal| ParameterCommit {
+        effect: ParameterEffect::Installed(ParameterKey::new(kind, 0)),
+        phase: ParameterPhase::Prefix,
+        version,
+        source,
+        sample_ordinal: None,
+        config_ordinal,
+    };
+    let packets = |units: &[u64]| TapRtpParameter::Packets {
+        packet_nal: 0,
+        units: units.iter().copied().map(TapUnitId).collect(),
+        incomplete: false,
+    };
     let source = TapRtpVideoSource {
         record: TapRtpVideoRecord::Configuration,
+        binding: 3,
+        commits: 0..3,
+        selected_after: Some(3),
+        changes: vec![
+            installed(1, ParameterKind::Sps, packets(&[39]), None),
+            installed(2, ParameterKind::Sps, packets(&[40, 42, 41]), Some(0)),
+            installed(3, ParameterKind::Pps, TapRtpParameter::Negotiated, Some(1)),
+        ],
         parameters: vec![
-            (
-                0,
-                TapRtpParameter::Packets {
-                    packet_nal: 0,
-                    units: [40, 42, 41].into_iter().map(TapUnitId).collect(),
-                    incomplete: false,
-                },
-            ),
+            (0, packets(&[40, 42, 41])),
             (1, TapRtpParameter::Negotiated),
         ],
         ..negotiated()
@@ -487,7 +876,25 @@ fn whep_late_fragment_completes_only_the_new_snapshot_and_never_borrows_a_duplic
     );
     assert!(!partial.frames[0].is_corrupted);
     acc.push_tap_event(now, packet(42, 51, true));
+    let delivered = acc.snapshot().unwrap();
+    let prior = delivered.parameter_declarations(id).unwrap()[0];
+    assert!(prior.unit.is_none());
+    check_source(&delivered, sps, 0, &[10, 51, 12]);
+    assert!(!delivered.parameter_coverage().is_complete());
+    // This earlier SPS was replaced before publication. Its source is
+    // part of the history only, not a contributor to the emitted bytes.
+    acc.push_tap_event(now, packet(39, 9, false));
     let complete = acc.snapshot().unwrap();
+    assert_eq!(
+        complete.rtp_parameter_source(prior),
+        Some(&RtpParameterSource::Packets {
+            packet_nal: 0,
+            packets: vec![PacketId(4)],
+            incomplete: false,
+        })
+    );
+    assert!(complete.packets[4].frame_id.is_none());
+    assert!(!delivered.rtp_parameter_source(prior).unwrap().is_complete());
     check_source(&complete, sps, 0, &[10, 51, 12]);
     assert_eq!(
         complete.frames[0].packet_ids,
@@ -505,6 +912,77 @@ fn whep_late_fragment_completes_only_the_new_snapshot_and_never_borrows_a_duplic
             .is_some_and(|s| !s.is_complete())
     );
     assert!(missing.rtp_parameter_record(id).is_none());
+}
+
+#[test]
+fn a_lost_lineage_event_preserves_decoder_bytes_and_the_last_known_receiver_identity() {
+    for missing in [0, 1] {
+        for replaced in [false, true] {
+            let now = Instant::now();
+            let mut acc = LiveSessionAccumulator::new("rtsp", analyzer_inputs::formats::RTSP);
+            for frame_seq in 0..3 {
+                if frame_seq != missing {
+                    let mut source = negotiated();
+                    if frame_seq != 0 {
+                        source.record = TapRtpVideoRecord::Picture {
+                            inserted_prefix: 0,
+                            incomplete: false,
+                        };
+                    }
+                    if frame_seq == 2 && replaced {
+                        source.table = TapUnitId(90);
+                        source.revision = 0;
+                    }
+                    acc.push_tap_event(now, lineage(frame_seq, source, &[]));
+                }
+                let (config, picture) = h264_config_and_idr();
+                acc.push_media_frame(SequencedMediaFrame {
+                    frame_seq,
+                    received_at: now,
+                    frame: if frame_seq == 0 { config } else { picture },
+                });
+            }
+            let session = acc.snapshot().unwrap();
+            let last = FrameId(2);
+            assert_eq!(session.avc_decoder_parameters(last).is_some(), !replaced);
+            assert_eq!(
+                session
+                    .presentation()
+                    .sample_for_record(last)
+                    .unwrap()
+                    .configuration
+                    .is_some(),
+                !replaced
+            );
+            assert!(!session.frames[2].is_corrupted);
+            assert!(!session.parameter_coverage().is_complete());
+        }
+    }
+}
+
+#[test]
+fn first_observed_table_does_not_reuse_an_unidentified_installation() {
+    let now = Instant::now();
+    let mut acc = LiveSessionAccumulator::new("rtsp", analyzer_inputs::formats::RTSP);
+    for frame_seq in 0..2 {
+        if frame_seq == 1 {
+            acc.push_tap_event(now, lineage(frame_seq, negotiated(), &[]));
+        }
+        acc.push_media_frame(SequencedMediaFrame {
+            frame_seq,
+            received_at: now,
+            frame: h264_config_and_idr().0,
+        });
+    }
+    let session = acc.snapshot().unwrap();
+    let owners = session.parameter_declarations(FrameId(1)).unwrap();
+    assert_eq!(owners.len(), 2);
+    for owner in owners.iter() {
+        assert_eq!(
+            session.rtp_parameter_source(*owner),
+            Some(&RtpParameterSource::Negotiated)
+        );
+    }
 }
 
 #[test]
@@ -555,6 +1033,28 @@ fn generated_prefix_keeps_decoder_fallback_if_the_configuration_was_filtered_out
 
     let now = Instant::now();
     let mut acc = LiveSessionAccumulator::new("rtsp", analyzer_inputs::formats::RTSP);
+    acc.push_tap_event(now, lineage(0, negotiated(), &[]));
+    acc.push_media_frame(SequencedMediaFrame {
+        frame_seq: 0,
+        received_at: now,
+        frame: h264_config_and_idr().0,
+    });
+    // The second publication was lost. Seeing its revision on a picture
+    // without a prefix does not mean we received the decoder bytes.
+    let unavailable = TapRtpVideoSource {
+        revision: 2,
+        record: TapRtpVideoRecord::Picture {
+            inserted_prefix: 0,
+            incomplete: false,
+        },
+        ..negotiated()
+    };
+    acc.push_tap_event(now, lineage(1, unavailable, &[]));
+    acc.push_media_frame(SequencedMediaFrame {
+        frame_seq: 1,
+        received_at: now,
+        frame: h264_config_and_idr().1,
+    });
     let (_, mut frame) = h264_config_and_idr();
     let media_core::MediaFrame::Video { payload, .. } = &mut frame else {
         unreachable!()
@@ -566,17 +1066,40 @@ fn generated_prefix_keeps_decoder_fallback_if_the_configuration_was_filtered_out
             .collect(),
     };
     let picture = TapRtpVideoSource {
-        record: TapRtpVideoRecord::Picture { inserted_prefix: 2 },
+        revision: 2,
+        record: TapRtpVideoRecord::Picture {
+            inserted_prefix: 2,
+            incomplete: false,
+        },
         ..negotiated()
     };
-    acc.push_tap_event(now, lineage(1, picture, &[]));
+    acc.push_tap_event(now, lineage(2, picture, &[]));
     acc.push_media_frame(SequencedMediaFrame {
-        frame_seq: 1,
+        frame_seq: 2,
         received_at: now,
         frame,
     });
     let session = acc.snapshot().unwrap();
-    let selected = activation(&session, 0);
+    let selected = activation(&session, 2);
+    assert!(session.avc_decoder_parameters(FrameId(1)).is_none());
+    for id in [FrameId(1), FrameId(2)] {
+        assert_eq!(
+            session
+                .presentation()
+                .sample_for_record(id)
+                .unwrap()
+                .configuration,
+            None,
+            "a skipped publication cannot inherit the previous decoder record"
+        );
+    }
+    let params = session
+        .avc_decoder_parameters(FrameId(2))
+        .unwrap()
+        .decoder_ebsp(0)
+        .unwrap();
+    assert_eq!(params.0, &SPS[1..]);
+    assert_eq!(params.1, &PPS[1..]);
     for owner in [selected.sps.unwrap(), selected.pps.unwrap()] {
         assert_eq!(
             session.rtp_parameter_source(owner),
@@ -585,7 +1108,7 @@ fn generated_prefix_keeps_decoder_fallback_if_the_configuration_was_filtered_out
     }
     assert_eq!(
         session.parameter_coverage().first_unobserved_record,
-        Some(FrameId(0))
+        Some(FrameId(1))
     );
-    assert!(!session.frames[0].is_corrupted);
+    assert!(!session.frames[2].is_corrupted);
 }

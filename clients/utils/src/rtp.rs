@@ -224,7 +224,7 @@ impl RtpReceiveTap {
     }
 }
 
-fn parameter_source(trace: &RtpParameterTrace) -> TapRtpVideoSource {
+fn parameter_source(trace: &RtpParameterTrace, media: &PacketOrigins) -> TapRtpVideoSource {
     let (record, inputs) = match &trace.record {
         RtpParameterRecord::Negotiated => (TapRtpVideoRecord::Negotiated, None),
         RtpParameterRecord::Configuration(inputs) => {
@@ -236,53 +236,59 @@ fn parameter_source(trace: &RtpParameterTrace) -> TapRtpVideoSource {
         } => (
             TapRtpVideoRecord::Picture {
                 inserted_prefix: *inserted_prefix,
+                incomplete: media.units().is_empty(),
             },
             Some(nals),
         ),
+    };
+    let origin = |input: &ParameterOrigin| match input {
+        ParameterOrigin::Negotiated => TapRtpParameter::Negotiated,
+        ParameterOrigin::Unavailable => TapRtpParameter::NotCaptured,
+        ParameterOrigin::Packets { epoch, .. } if *epoch != trace.scope.epoch => {
+            TapRtpParameter::BeforeGap
+        }
+        ParameterOrigin::Packets { packets, .. } if packets.known_units().is_empty() => {
+            TapRtpParameter::NoUniquePacket
+        }
+        ParameterOrigin::Packets {
+            packet_nal,
+            packets,
+            ..
+        } => TapRtpParameter::Packets {
+            packet_nal: *packet_nal,
+            units: packets
+                .known_units()
+                .iter()
+                .copied()
+                .map(TapUnitId)
+                .collect(),
+            incomplete: packets.units().is_empty(),
+        },
     };
     let mut source = TapRtpVideoSource {
         table: TapUnitId(trace.scope.table),
         epoch: trace.scope.epoch,
         revision: trace.scope.revision,
+        binding: trace.binding,
+        commits: trace.commits.clone(),
+        selected_after: trace.changes.selected_after(),
+        changes: trace
+            .changes
+            .entries()
+            .iter()
+            .map(|change| change.map_source(origin))
+            .collect(),
         record,
         parameters: Vec::new(),
-        omitted: false,
+        omitted: trace.changes.omitted(),
     };
     if let Some(inputs) = inputs {
-        source.omitted = inputs.omitted()
+        source.omitted |= inputs.omitted()
             || (record == TapRtpVideoRecord::Configuration && inputs.entries().is_empty());
         source.parameters = inputs
             .entries()
             .iter()
-            .map(|(ordinal, input)| {
-                let origin = match input {
-                    ParameterOrigin::Negotiated => TapRtpParameter::Negotiated,
-                    ParameterOrigin::Unavailable => TapRtpParameter::NotCaptured,
-                    ParameterOrigin::Packets { epoch, .. } if *epoch != trace.scope.epoch => {
-                        TapRtpParameter::BeforeGap
-                    }
-                    ParameterOrigin::Packets { packets, .. }
-                        if packets.known_units().is_empty() =>
-                    {
-                        TapRtpParameter::NoUniquePacket
-                    }
-                    ParameterOrigin::Packets {
-                        packet_nal,
-                        packets,
-                        ..
-                    } => TapRtpParameter::Packets {
-                        packet_nal: *packet_nal,
-                        units: packets
-                            .known_units()
-                            .iter()
-                            .copied()
-                            .map(TapUnitId)
-                            .collect(),
-                        incomplete: packets.units().is_empty(),
-                    },
-                };
-                (*ordinal, origin)
-            })
+            .map(|(ordinal, input)| (*ordinal, origin(input)))
             .collect();
     }
     source
@@ -293,7 +299,10 @@ fn parameter_source(trace: &RtpParameterTrace) -> TapRtpVideoSource {
 #[inline]
 pub fn frame_lineage<T: WireTap>(now: Instant, frame_seq: u64, item: &RtpIngestFrame, tap: &mut T) {
     if T::ENABLED {
-        let source = item.parameters.as_ref().map(parameter_source);
+        let source = item
+            .parameters
+            .as_ref()
+            .map(|trace| parameter_source(trace, &item.origins));
         let contributors = if source.is_some() {
             item.origins.known_units()
         } else {

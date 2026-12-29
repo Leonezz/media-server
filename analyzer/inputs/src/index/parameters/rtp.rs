@@ -2,14 +2,25 @@
 //! decoder still reads the reconstructed record in its own byte domain.
 use std::sync::Arc;
 
-use super::{ParameterDeclaration, ParameterTimeline};
+use super::{
+    BoundaryKind, ParameterDeclaration, ParameterEffect, ParameterPhase, ParameterSnapshot,
+    ParameterTimeline, Position, VideoParameters, is_parameter_unit,
+};
+use crate::{ConfigurationUpdate, RecordContext, SubUnit, SubUnitKind};
 use crate::{FrameId, MediaFrame, PacketId, TrackAnalyzers, ingest::ContainerConfigs};
+use codec_common::video::ParameterPhase as Phase;
+use codec_h264::nalu::NalUnit;
+use codec_hevc::nalu::HevcNalUnit;
+use wire_codec::WireDecode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RtpRecordKind {
     Negotiated,
     Configuration,
-    Picture { inserted_prefix: usize },
+    Picture {
+        inserted_prefix: usize,
+        incomplete: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +62,13 @@ pub struct RtpParameterRecord {
     pub table: u64,
     pub epoch: u64,
     pub revision: u64,
+    pub binding: u64,
+    /// Half-open interval of producer decisions, including omitted entries.
+    pub commits: std::ops::Range<u64>,
+    /// Number of decisions preceding the last newly selected decoder snapshot.
+    /// Zero promotes the previous tail, while None keeps the current binding.
+    pub selected_after: Option<u64>,
+    pub changes: Vec<codec_h26x::ParameterCommit<RtpParameterSource>>,
     pub kind: RtpRecordKind,
     /// Decoder record order or original AU order, independent of offsets.
     pub parameters: Vec<(usize, RtpParameterSource)>,
@@ -58,6 +76,18 @@ pub struct RtpParameterRecord {
 }
 
 impl RtpParameterRecord {
+    fn declaration_source(&self, declaration: ParameterDeclaration) -> Option<&RtpParameterSource> {
+        // A stripped or superseded installation has no physical unit. Its
+        // ordinal indexes the journal, even when reported on a publication.
+        if declaration.unit.is_none() {
+            return self
+                .changes
+                .get(declaration.ordinal)
+                .map(|change| &change.source);
+        }
+        self.publication().then(|| self.source(declaration.ordinal))
+    }
+
     fn source(&self, ordinal: usize) -> &RtpParameterSource {
         if self.kind == RtpRecordKind::Negotiated {
             return &RtpParameterSource::Negotiated;
@@ -106,101 +136,390 @@ impl RtpRecords {
         let Some(record) = self.0.get(&frame.id)? else {
             return Some(&RtpParameterSource::NotCaptured);
         };
-        let ordinal = match record.kind {
-            RtpRecordKind::Picture { inserted_prefix } => {
-                // DemuxedVideo indexes one child per successfully encoded NAL.
-                // A failed serialization can shift the rest of the list.
-                let Some(index) = declaration
-                    .unit
-                    .and_then(|unit| frame.sub_units.iter().position(|id| *id == unit))
-                else {
-                    return Some(&RtpParameterSource::NotCaptured);
-                };
-                if frame.is_corrupted || index < inserted_prefix {
-                    return Some(&RtpParameterSource::NotCaptured);
-                }
-                index
-            }
-            _ => declaration.ordinal,
+        if record.publication() || declaration.unit.is_none() {
+            return record.declaration_source(declaration);
+        }
+        // A failed serialization can shift all following NAL ordinals.
+        let Some(index) = declaration
+            .unit
+            .and_then(|unit| frame.sub_units.iter().position(|id| *id == unit))
+        else {
+            return Some(&RtpParameterSource::NotCaptured);
         };
-        Some(record.source(ordinal))
+        if frame.is_corrupted
+            || matches!(record.kind, RtpRecordKind::Picture { inserted_prefix, .. } if index < inserted_prefix)
+        {
+            return Some(&RtpParameterSource::NotCaptured);
+        }
+        Some(record.source(index))
     }
 
     fn negotiated(&self, declaration: ParameterDeclaration) -> bool {
-        self.record(declaration.frame).is_some_and(|record| {
-            !matches!(record.kind, RtpRecordKind::Picture { .. })
-                && record.source(declaration.ordinal) == &RtpParameterSource::Negotiated
-        })
+        self.record(declaration.frame)
+            .and_then(|record| record.declaration_source(declaration))
+            == Some(&RtpParameterSource::Negotiated)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Boundary {
+    Continuous,
+    Gap,
+    /// The previous publication no longer describes the delivered media.
+    Reset,
+}
+
+/// The receiver may keep accepting individual declarations while decoding
+/// with an older complete prefix. Only a producer selection freezes a new
+/// set of owners. Publications independently supply the actual decoder bytes.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RtpTrack {
+    last: Option<FrameId>,
+    candidate: ParameterSnapshot,
+    active: Option<ParameterSnapshot>,
+}
+
+impl RtpParameterRecord {
+    fn publication(&self) -> bool {
+        !matches!(self.kind, RtpRecordKind::Picture { .. })
+    }
+
+    fn clipped(&self) -> bool {
+        self.commits.start.checked_add(self.changes.len() as u64) != Some(self.commits.end)
+    }
+}
+
+impl RtpTrack {
+    fn detach(&mut self, keep: impl Fn(ParameterDeclaration) -> bool) -> bool {
+        let mut detached = false;
+        for snapshot in std::iter::once(&mut self.candidate).chain(self.active.as_mut()) {
+            let before = snapshot.slots.len();
+            snapshot.slots.retain(|_, owner| keep(*owner));
+            detached |= snapshot.slots.len() != before;
+        }
+        detached
+    }
+
+    fn select(&mut self) {
+        if let Some(active) = &mut self.active {
+            // The selected bytes match the publication even if an intervening
+            // tail temporarily held a different value under the same ID.
+            self.candidate.sets = active.sets.clone();
+            active.slots = self.candidate.slots.clone();
+        }
     }
 }
 
 impl ParameterTimeline {
-    /// The receiver rebuilds its codec on a source change. A confirmed gap
-    /// instead breaks picture continuity while retaining usable decoder sets.
-    pub(crate) fn begin_rtp_record(
+    pub(crate) fn observe_rtp(
         &mut self,
-        frame: &MediaFrame,
+        input: RecordContext<'_>,
         records: &RtpRecords,
-    ) -> (bool, usize) {
-        let previous = self.last_rtp.and_then(|id| records.record(id));
-        let record = records.record(frame.id);
-        // An absent event cannot erase the identity needed to recognize
-        // a later source switch, or prove that the next picture is current.
-        if record.is_some() {
-            self.last_rtp = Some(frame.id);
+    ) -> Boundary {
+        // Only RTP timelines need a candidate table separate from the decoder.
+        let mut track = self.rtp.take().unwrap_or_default();
+        let boundary = track.observe(self, input, records);
+        self.rtp = Some(track);
+        boundary
+    }
+
+    fn observe_delivered(&mut self, input: RecordContext<'_>) {
+        for unit in input
+            .children()
+            .filter(|unit| is_parameter_unit(&unit.kind))
+        {
+            self.observe(ConfigurationUpdate::Merge, input.source, unit);
+            if input.frame.kind == crate::FrameKind::Config {
+                break;
+            }
         }
-        let changed = previous
-            .zip(record)
-            .is_some_and(|(a, b)| a.table != b.table);
-        let gap = previous
-            .zip(record)
-            .is_some_and(|(a, b)| !changed && a.epoch != b.epoch);
-        let revision = previous.filter(|_| !changed).map_or(0, |r| r.revision);
-        let missed = record.is_none_or(|r| {
-            let config = !matches!(r.kind, RtpRecordKind::Picture { .. });
-            revision.checked_add(u64::from(config)) != Some(r.revision)
-        });
+    }
+}
+
+impl RtpTrack {
+    fn observe(
+        &mut self,
+        timeline: &mut ParameterTimeline,
+        input: RecordContext<'_>,
+        records: &RtpRecords,
+    ) -> Boundary {
+        let frame = input.frame;
+        let Some(record) = records.record(frame.id) else {
+            // Loss of an observation cannot interrupt the media stream or
+            // erase the table identity needed to detect a later replacement.
+            timeline.awaiting_sources.insert(frame.id);
+            self.detach(|_| false);
+            if let Some(mut next) = timeline.snapshot(frame.id, 0).cloned() {
+                next.slots.clear();
+                timeline.record_frame(frame.id, 0, next);
+            }
+            timeline.observe_delivered(input);
+            self.candidate = timeline
+                .snapshot(frame.id, frame.payload_range.end)
+                .cloned()
+                .unwrap_or_default();
+            if frame.kind == crate::FrameKind::Config {
+                // These bytes are usable but have no known publication number.
+                self.active = None;
+            }
+            return Boundary::Continuous;
+        };
+        let previous = self.last.and_then(|id| records.record(id));
+        let mut boundary = match previous {
+            Some(last) if last.table != record.table => Boundary::Reset,
+            Some(last) if last.epoch != record.epoch => Boundary::Gap,
+            None if record.publication() => Boundary::Reset,
+            _ => Boundary::Continuous,
+        };
+        let previous = previous.filter(|_| boundary != Boundary::Reset);
+        let revision = previous.map_or(0, |p| p.revision);
+        let missing_publication =
+            revision.checked_add(u64::from(record.publication())) != Some(record.revision);
+        let missed = missing_publication
+            || previous.map_or(0, |p| p.commits.end) != record.commits.start
+            || (record.selected_after.is_none()
+                && previous.map_or(0, |p| p.binding) != record.binding);
         let mut incomplete = missed
-            || record.is_some_and(|r| {
-                r.omitted
-                    || (frame.is_corrupted
-                        && matches!(r.kind, RtpRecordKind::Picture { .. })
-                        && !r.parameters.is_empty())
-                    || r.parameters.iter().any(|(_, source)| !source.is_complete())
-            });
-        if changed {
-            self.discontinuity(frame.id);
-        } else if (gap || missed)
-            && let Some(mut next) = self.snapshot(frame.id, 0).cloned()
-        {
-            let before = next.slots.len();
-            next.slots
-                .retain(|_, owner| !missed && records.negotiated(*owner));
-            if next.slots.len() != before {
-                incomplete = true;
-                self.record_frame(frame.id, 0, next);
-            }
+            || record.omitted
+            || record.clipped()
+            || record
+                .parameters
+                .iter()
+                .any(|(_, source)| !source.is_complete())
+            || record
+                .changes
+                .iter()
+                .any(|change| !change.source.is_complete());
+        if missing_publication && self.active.is_some() {
+            boundary = Boundary::Reset;
         }
-        // A copied prefix is already in the delivered configuration. If that
-        // configuration was filtered out, keep ordinary decoder fallback,
-        // but never use the IDR packet as the origin of its inserted NALs.
-        let mut copied = 0;
-        if let Some(RtpRecordKind::Picture { inserted_prefix }) = record.map(|r| r.kind)
-            && inserted_prefix != 0
-        {
-            if !missed
-                && revision != 0
-                && !frame.is_corrupted
-                && !matches!(self.at_frame(frame.id, 0), super::VideoParameters::Missing)
-            {
-                copied = inserted_prefix;
-            } else {
-                incomplete = true;
-            }
+        if boundary == Boundary::Reset {
+            // A picture cannot vouch for the bytes of a skipped publication.
+            *self = Self::default();
+            timeline.discontinuity(frame.id);
+        } else if missed || boundary == Boundary::Gap {
+            incomplete |= self.detach(|owner| !missed && records.negotiated(owner));
+        }
+        self.last = Some(frame.id);
+        if record.publication() && record.commits.end == 0 && !record.omitted {
+            // SDP seeds the initial table without an in-band installation.
+            timeline.observe_delivered(input);
+            self.active = timeline
+                .snapshot(frame.id, frame.payload_range.start)
+                .cloned();
+            self.candidate = self.active.clone().unwrap_or_default();
+        } else {
+            incomplete |= !self.project(timeline, input, record);
         }
         if incomplete {
-            self.awaiting_sources.insert(frame.id);
+            timeline.awaiting_sources.insert(frame.id);
         }
-        (changed || gap, copied)
+        boundary
+    }
+
+    /// A full publication replaces the decoder record. Re-encoding it
+    /// cannot establish a second set of declarations.
+    fn decoder(
+        &mut self,
+        timeline: &mut ParameterTimeline,
+        input: RecordContext<'_>,
+        record: &RtpParameterRecord,
+    ) -> bool {
+        match record.kind {
+            RtpRecordKind::Configuration | RtpRecordKind::Negotiated => {
+                let Some(sets) = input.children().next().and_then(|unit| {
+                    let bytes = input.source.slice_bytes(unit.byte_range.clone()).ok()?;
+                    VideoParameters::Missing.configuration(unit.kind, bytes, |_, _| {})
+                }) else {
+                    self.active = None;
+                    self.candidate.sets = VideoParameters::Missing;
+                    return false;
+                };
+                self.candidate.sets = sets.clone();
+                self.active = Some(ParameterSnapshot {
+                    sets,
+                    ..Default::default()
+                });
+            }
+            RtpRecordKind::Picture {
+                inserted_prefix, ..
+            } if self.active.is_none() && inserted_prefix != 0 => {
+                // A copied prefix restores bytes after a missing publication.
+                // Materialize the entire prefix before publishing a boundary.
+                // A captured selection supplies its own installation history.
+                if input.frame.is_corrupted || inserted_prefix > input.frame.sub_units.len() {
+                    return false;
+                }
+                let mut decoded = ParameterSnapshot::default();
+                let mut sets = VideoParameters::Missing;
+                for unit in input.children().take(inserted_prefix) {
+                    let at = Position {
+                        frame: input.frame.id,
+                        unit: Some(unit.id),
+                        ordinal: 0,
+                        before: unit.byte_range.start,
+                        after: unit.byte_range.end,
+                    };
+                    if !sets.install_sample(input, unit, |effect| {
+                        if record.selected_after.is_none() {
+                            timeline.apply(&mut decoded, at, ParameterPhase::Prefix, effect);
+                        }
+                    }) {
+                        return false;
+                    }
+                }
+                self.candidate.sets = sets.clone();
+                decoded.sets = sets;
+                self.active = Some(decoded);
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn visible(&self) -> &ParameterSnapshot {
+        self.active.as_ref().unwrap_or(&self.candidate)
+    }
+
+    fn project(
+        &mut self,
+        timeline: &mut ParameterTimeline,
+        input: RecordContext<'_>,
+        record: &RtpParameterRecord,
+    ) -> bool {
+        let frame = input.frame;
+        let start = frame.payload_range.start;
+        let end = frame.payload_range.end;
+        let mut complete = self.decoder(timeline, input, record) && !frame.is_corrupted;
+        let mut tail = None;
+        if record.selected_after == Some(0) {
+            self.select();
+        }
+        for (index, change) in record.changes.iter().enumerate() {
+            let phase = match change.phase {
+                Phase::Description => ParameterPhase::Description,
+                Phase::Prefix => ParameterPhase::Prefix,
+                Phase::Tail => ParameterPhase::Tail,
+            };
+            if phase == ParameterPhase::Tail {
+                if tail.is_none() {
+                    timeline.record_boundary(
+                        frame.id,
+                        start,
+                        self.visible().clone(),
+                        BoundaryKind::Picture,
+                    );
+                }
+                // The codec can process SPS before a physically earlier PPS.
+                let ordinal = change.sample_ordinal.unwrap_or(frame.sub_units.len());
+                tail = Some(tail.map_or(ordinal, |first: usize| first.min(ordinal)));
+            }
+            let position = if record.publication() {
+                change
+                    .config_ordinal
+                    .map(|ordinal| (frame.sub_units.first().copied(), ordinal))
+            } else {
+                change
+                    .sample_ordinal
+                    .map(|ordinal| (frame.sub_units.get(ordinal).copied(), ordinal))
+            };
+            let (unit, ordinal) = position.unwrap_or((None, index));
+            let at = Position {
+                frame: frame.id,
+                unit,
+                ordinal,
+                before: start,
+                after: end,
+            };
+            timeline.apply(&mut self.candidate, at, phase, change.effect);
+            if record.selected_after == Some(index as u64 + 1) {
+                self.select();
+            }
+            if !record.publication()
+                && (self.active.is_none() || phase == ParameterPhase::Tail)
+                && matches!(change.effect, ParameterEffect::Installed(_))
+                && let Some(id) = unit
+            {
+                // Only partial records and tail inspection need sample bytes.
+                // The journal has already supplied their original decisions.
+                if !input
+                    .units
+                    .get(id.0 as usize)
+                    .is_some_and(|unit| self.candidate.sets.install_sample(input, unit, |_| {}))
+                {
+                    complete = false;
+                }
+            }
+        }
+        if record.clipped() {
+            self.candidate.slots.clear();
+            if record
+                .selected_after
+                .is_some_and(|cut| cut > record.changes.len() as u64)
+            {
+                self.select();
+            }
+        }
+        if let Some(first) = tail {
+            timeline.record_boundary(
+                frame.id,
+                end,
+                self.candidate.clone(),
+                BoundaryKind::Tail(first),
+            );
+        } else {
+            timeline.record_boundary(
+                frame.id,
+                start,
+                self.visible().clone(),
+                BoundaryKind::Picture,
+            );
+        }
+        complete
+    }
+}
+
+impl VideoParameters {
+    fn install_sample(
+        &mut self,
+        input: RecordContext<'_>,
+        unit: &SubUnit,
+        emit: impl FnMut(ParameterEffect),
+    ) -> bool {
+        let Ok(bytes) = input.source.slice_bytes(unit.byte_range.clone()) else {
+            return false;
+        };
+        if !is_parameter_unit(&unit.kind) {
+            return false;
+        }
+        match unit.kind {
+            SubUnitKind::Tagged {
+                schema: crate::units::H264_NALU,
+                ..
+            } => {
+                let Ok(nal) = NalUnit::decode_exact(bytes) else {
+                    return false;
+                };
+                let mut sets = self.avc().clone();
+                if sets.try_observe_with(&nal, emit).is_err() {
+                    return false;
+                }
+                *self = Self::Avc(Arc::new(sets));
+            }
+            SubUnitKind::Tagged {
+                schema: crate::units::HEVC_NALU,
+                ..
+            } => {
+                let Ok(nal) = HevcNalUnit::decode_exact(bytes) else {
+                    return false;
+                };
+                let mut sets = self.hevc().clone();
+                sets.observe_with(&nal, emit);
+                *self = Self::Hevc(Arc::new(sets));
+            }
+            _ => return false,
+        }
+        true
     }
 }
