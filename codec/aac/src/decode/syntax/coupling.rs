@@ -231,7 +231,7 @@ pub(super) fn read(
         shared: None,
     };
     let source = b.scope_indexed(RawDataBlock::F.individual_channel_stream, 0, |b| {
-        channel::decode(b, input, input.config, &element, tag, false)
+        channel::decode(b, input, &element, tag, false)
     })?;
     for (idx, target) in targets.iter_mut().enumerate() {
         let offset = input.pos;

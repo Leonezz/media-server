@@ -554,7 +554,7 @@ impl RawDataBlock {
         }
         // The ELD pair always starts with shared ICS information.
         let shared = if kind == Pair && (eld || input.flag(b, f.common_window)?) {
-            Some(WindowInfo::read_shared(b, input, config)?)
+            Some(WindowInfo::read_shared(b, input)?)
         } else {
             None
         };
@@ -566,7 +566,7 @@ impl RawDataBlock {
         };
         for n in 0..=u8::from(kind == Pair) {
             let ch = b.scope_indexed(f.individual_channel_stream, n.into(), |b| {
-                channel::decode(b, input, config, &element, first + n, n == 1)
+                channel::decode(b, input, &element, first + n, n == 1)
             })?;
             self.channels.push(ch);
         }

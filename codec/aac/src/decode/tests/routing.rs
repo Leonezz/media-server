@@ -351,3 +351,48 @@ fn reject_unroutable_or_repeated_program_channels() {
         Err(DecodeError::Layout { channels: 2, .. })
     ));
 }
+
+#[test]
+fn a_main_lfe_rejects_prediction_at_the_presence_bit() {
+    let config = AudioSpecificConfig::parse(&[0x09, 0xb0]).unwrap();
+    let mut reader = RawInspector::try_new(&config).unwrap();
+    for predicted in [false, true] {
+        let mut b = MsbBitWriter::new();
+        element(&mut b, 0, 0, 2);
+        element(&mut b, 1, 0, 0);
+        element(&mut b, 1, 1, 4);
+        // 44 + 82 + 82 bits to the LFE. A silent long window with no bands.
+        put(&mut b, 3, 3);
+        put(&mut b, 4, 0);
+        put(&mut b, 8, 100);
+        put(&mut b, 10, 0);
+        put(&mut b, 1, u64::from(predicted));
+        if predicted {
+            put(&mut b, 1, 0);
+        }
+        put(&mut b, 3, 0);
+        let data = finish(b);
+        let report = reader.inspect(data.clone());
+        if predicted {
+            for err in [
+                report.parsed.unwrap_err(),
+                reader.advance(data).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    err,
+                    DecodeError::Invalid {
+                        field: "predictor_data_present",
+                        bit: 233,
+                        value: 1
+                    }
+                ));
+            }
+            assert_eq!(report.tree.diagnostics[0].span.start.to_wire_bits(), 233);
+            assert_eq!(report.tree.diagnostics[0].span.wire_bits(), 1);
+        } else {
+            check_tree(&report.tree, data.len());
+            reader.advance(data).unwrap();
+            assert_eq!(report.parsed.unwrap().channels.len(), 6);
+        }
+    }
+}

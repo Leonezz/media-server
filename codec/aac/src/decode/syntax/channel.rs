@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
-use super::{AacCoreConfig, DecodeError, Element, Input};
+use super::{DecodeError, Element, Input, Kind};
 use crate::decode::{
     BandEvidence, ChannelEvidence, StereoBand, WindowSequence, WindowShape, bands::Bands, huffman,
 };
@@ -269,9 +269,10 @@ impl WindowInfo {
     fn read(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        config: AacCoreConfig,
+        kind: Kind,
     ) -> Result<Self, DecodeError> {
         use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
+        let config = input.config;
         let f = &Fields::F;
         b.scope(f.ics_info, |b| {
             let (sequence, shape, window_bits) = if config.low_delay() == Some(LowDelayProfile::Eld)
@@ -339,7 +340,8 @@ impl WindowInfo {
             } else if config.low_delay() != Some(LowDelayProfile::Eld)
                 && input.flag(b, f.predictor_data_present)?
             {
-                if config.is_main() {
+                // §4.5.2.1.3 prohibits prediction in an LFE, even in Main.
+                if config.is_main() && kind != Kind::LowFrequency {
                     prediction = Some(b.scope(f.predictor_data, |b| {
                         MainPrediction::read(b, input, usize::from(max_sfb))
                     })?);
@@ -372,9 +374,8 @@ impl WindowInfo {
     pub(super) fn read_shared(
         b: &mut impl BitCursor,
         input: &mut Input<'_>,
-        config: AacCoreConfig,
     ) -> Result<Self, DecodeError> {
-        let mut info = Self::read(b, input, config)?;
+        let mut info = Self::read(b, input, Kind::Pair)?;
         let f = &Fields::F;
         input.reserve(b, f.ms_mask_present, 2)?;
         info.ms_mode = b.try_map_bits(f.ms_mask_present, 2, |value| {
@@ -584,11 +585,11 @@ fn scalefactors(
 pub(super) fn decode(
     b: &mut impl BitCursor,
     input: &mut Input<'_>,
-    config: AacCoreConfig,
     element: &Element,
     channel: u8,
     right: bool,
 ) -> Result<ChannelEvidence, DecodeError> {
+    let config = input.config;
     let f = &Fields::F;
     let start = input.pos;
     let global_gain = input.read(b, f.global_gain, 8)?;
@@ -596,7 +597,7 @@ pub(super) fn decode(
     let info = if let Some(shared) = &element.shared {
         shared
     } else {
-        own = WindowInfo::read(b, input, config)?;
+        own = WindowInfo::read(b, input, element.kind)?;
         &own
     };
     let mut scales = b.scope(f.section_data, |b| {
