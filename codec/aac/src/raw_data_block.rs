@@ -657,11 +657,15 @@ impl RawDataBlockPrefix {
         self.id_syn_ele == ElementKind::End
     }
 
+    pub(crate) fn read_kind(bits: &mut impl BitCursor) -> AACCodecResult<ElementKind> {
+        bits.try_map_bits(Self::F.id_syn_ele, Self::ID_BITS, |v| {
+            Ok(ElementKind::ALL[v as usize])
+        })
+    }
+
     fn first_byte<B: BitCursor>(bits: &mut B) -> AACCodecResult<Self> {
         let f = &Self::F;
-        let id = bits.try_map_bits(f.id_syn_ele, Self::ID_BITS, |v| {
-            Ok::<_, AACCodecError>(ElementKind::ALL[v as usize])
-        })?;
+        let id = Self::read_kind(bits)?;
         let tag = match id {
             ElementKind::End => {
                 bits.u8_bits(f.byte_alignment, 5)?;

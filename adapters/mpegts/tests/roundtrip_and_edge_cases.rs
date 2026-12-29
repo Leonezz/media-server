@@ -99,6 +99,32 @@ fn aac_frame(ts_ns: u64, fill: u8) -> MediaFrame {
 }
 
 #[test]
+fn adts_rejects_unrepresentable_configs_before_psi_or_sample_emission() {
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let mut control = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let mut actual = BytesMut::from(&b"prefix"[..]);
+    let mut expected = actual.clone();
+    for raw in [[0x09, 0x94], [0x11, 0x94], [0x21, 0x94]] {
+        let asc = AudioSpecificConfig::parse(&raw).unwrap();
+        let short = MediaFrame::audio_config(0, AudioConfig::AAC(Box::new(asc))).unwrap();
+        assert!(matches!(
+            mux.push_frame(&short, &mut actual),
+            Err(MpegTsAdapterError::EncodeAudioAccessUnit(_))
+        ));
+        assert_eq!(actual, expected);
+        for frame in [aac_config(), aac_frame(0, 0x55)] {
+            mux.push_frame(&frame, &mut actual).unwrap();
+            control.push_frame(&frame, &mut expected).unwrap();
+        }
+        assert!(mux.push_frame(&short, &mut actual).is_err());
+        let audio = aac_frame(21_333_333, 0x77);
+        mux.push_frame(&audio, &mut actual).unwrap();
+        control.push_frame(&audio, &mut expected).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn h264_and_aac_mux_demux_roundtrip_even_with_one_byte_chunks() {
     let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
     let mut out = BytesMut::new();

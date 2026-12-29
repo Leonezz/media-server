@@ -430,7 +430,7 @@ enum SamplingFrequency {
 
 - `Indexed` 只接收已有频率映射的索引。`Explicit` 在转义索引后要求完整的 24 位值，写回时由变体派生转义码。即使频率相等，`SamplingFrequency::explicit(48_000)?` 与 `Indexed(KnownFrequencyIndex::F48000)` 仍能按各自形式回写。`Reserved` 只能保留该语法允许的原始码。
 - 主配置用 `sampling_frequency`，分层扩展由 `HierarchicalExtension` 携带频率，同步扩展用 `Option<SamplingFrequency>` 表达是否声明。查看声明用 `declared_hz()`，显式零得到 `Some(0)`，保留码得到 `None`。取得输出时钟用 `AudioSpecificConfig::output_sample_rate()`，缺乏有效扩展频率时不能拿核心频率顶替已声明的扩展。
-- [ADTS](../../codec/aac/src/adts.rs) 的头部只接受 `KnownFrequencyIndex`。从 ASC 转换时用 `as_indexed()` 精确匹配已有频率，不取最近值。目标无法表示的声明在写出前拒绝。
+- [ADTS](../../codec/aac/src/adts.rs) 的头部只接受 `KnownFrequencyIndex`。从 ASC 转换时用 `as_indexed()` 精确匹配已有频率，不取最近值。目标无法表示的声明在写出前拒绝。 MPEG-TS 与 MPEG-PS 在切换音轨前准备同一份 [AdtsConfig](../../codec/aac/src/adts/output.rs)。头部不能表达 960 采样帧和核心编码器依赖。声道索引为 0 时，按 `ID_PCE` 后的位偏移重编码程序配置，并将其计入 13 位帧长。
 
 **怎样选抽象。** 固定码点优先用现有枚举与值表。若要引入 `WireCode`，应由一份定义同时约束正反转换、未知码策略和表项。成组语法可用局部 `FieldGroup` 绑定不同职责的强类型句柄。普通读取直接返回值，跨操作确需保留来源时才考虑 `ReadValue<T, M>`，其中 `T` 为业务值，`M` 为可省略的来源标记。上述名称均为可选设计。先在不同语法上验证共同的失败语义与成本，禁止要求协议作者手写一份与解析流程平行的关系描述程序。
 

@@ -1,7 +1,7 @@
 //! MPEG-2 Program Stream (`PS`) muxer converting [`MediaFrame`]s into PS Packs.
 
-use bytes::Bytes;
-use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use bytes::{Bytes, BytesMut};
+use codec_aac::adts::AdtsConfig;
 use codec_common::{
     FrameType,
     audio::{AudioCodecCommon, AudioConfig, G711Law},
@@ -12,7 +12,7 @@ use mpegps_formats::{
     ProgramStreamMap, PsPackHeader, PsPesPacket, PsStreamBound, PsSystemHeader, ScrClock,
     stream_id, stream_type,
 };
-use wire_codec::WireEncode;
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::{
     errors::{MpegPsAdapterError, MpegPsAdapterResult},
@@ -31,7 +31,7 @@ pub struct MpegPsMuxer {
     audio_stream_type: Option<u8>,
     h264_param_sets: Vec<Vec<u8>>,
     hevc_param_sets: Vec<Vec<u8>>,
-    aac_asc: Option<AudioSpecificConfig>,
+    adts: Option<AdtsConfig>,
     psm_version: u8,
     config_dirty: bool,
     base_ticks: u64,
@@ -50,7 +50,7 @@ impl MpegPsMuxer {
             audio_stream_type: None,
             h264_param_sets: Vec::new(),
             hevc_param_sets: Vec::new(),
-            aac_asc: None,
+            adts: None,
             psm_version: 0,
             config_dirty: false,
             base_ticks: 0,
@@ -129,24 +129,21 @@ impl MpegPsMuxer {
                 frame_info,
                 payload,
             } => {
+                let mut framed = BytesMut::new();
                 let (stype, data) = match frame_info.codec_id {
                     AudioCodecCommon::AAC => {
-                        let asc = self
-                            .aac_asc
+                        let config = self
+                            .adts
                             .as_ref()
                             .ok_or(MpegPsAdapterError::MissingConfig { codec: "AAC" })?;
-                        let header = codec_aac::adts::AdtsHeader::from_asc(asc, payload.len())?
-                            .to_bytes()?;
-                        let mut framed = Vec::with_capacity(header.len() + payload.len());
-                        framed.extend_from_slice(&header);
-                        framed.extend_from_slice(payload);
-                        (stream_type::AAC_ADTS, framed)
+                        config.encode_access_unit(payload, &mut ByteWriter::new(&mut framed))?;
+                        (stream_type::AAC_ADTS, framed.as_ref())
                     }
                     AudioCodecCommon::G711ALawLogarithmicPCM => {
-                        (stream_type::G711A, payload.to_vec())
+                        (stream_type::G711A, payload.as_ref())
                     }
                     AudioCodecCommon::G711MULawLogarithmicPCM => {
-                        (stream_type::G711U, payload.to_vec())
+                        (stream_type::G711U, payload.as_ref())
                     }
                     _ => return Err(MpegPsAdapterError::UnsupportedCodec),
                 };
@@ -161,7 +158,7 @@ impl MpegPsMuxer {
                     DEFAULT_AUDIO_STREAM_ID,
                     Some(pts),
                     None,
-                    &data,
+                    data,
                 )
             }
             MediaFrame::Metadata { .. } => Ok(Bytes::new()),
@@ -228,15 +225,14 @@ impl MpegPsMuxer {
     fn cache_audio_config(&mut self, config: &AudioConfig) -> MpegPsAdapterResult<()> {
         match config {
             AudioConfig::AAC(asc) => {
-                codec_aac::adts::AdtsHeader::from_asc(asc, 0)?;
-                self.aac_asc = Some(asc.as_ref().clone());
+                self.adts = Some(AdtsConfig::try_from(asc.as_ref())?);
                 if self.audio_stream_type != Some(stream_type::AAC_ADTS) {
                     self.audio_stream_type = Some(stream_type::AAC_ADTS);
                     self.config_dirty = true;
                 }
             }
             AudioConfig::G711(cfg) => {
-                self.aac_asc = None;
+                self.adts = None;
                 let stype = match cfg.law() {
                     G711Law::ALaw => stream_type::G711A,
                     G711Law::MuLaw => stream_type::G711U,
@@ -332,7 +328,9 @@ impl MpegPsMuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codec_aac::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequency;
+    use codec_aac::mpeg4_configuration::audio_specific_config::{
+        AudioSpecificConfig, sampling_frequency_index::SamplingFrequency,
+    };
     use codec_common::audio::{
         AudioFrameInfo, ChannelLayout, G711Config, SampleFormat, SampleRate,
     };
@@ -360,6 +358,14 @@ mod tests {
             muxer.mux_frame(&audio(8185)),
             Err(MpegPsAdapterError::Aac(_))
         ));
+        for raw in [[0x09, 0x94], [0x11, 0x94], [0x21, 0x94]] {
+            let short = AudioSpecificConfig::parse(&raw).unwrap();
+            let frame = MediaFrame::audio_config(0, AudioConfig::AAC(Box::new(short))).unwrap();
+            assert!(matches!(
+                muxer.mux_frame(&frame),
+                Err(MpegPsAdapterError::Aac(_))
+            ));
+        }
         asc.sampling_frequency = SamplingFrequency::explicit(47_999).unwrap();
         assert!(matches!(
             muxer.cache_audio_config(&AudioConfig::AAC(Box::new(asc))),
