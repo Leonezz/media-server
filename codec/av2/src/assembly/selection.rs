@@ -236,10 +236,14 @@ impl Av2OperatingPointAssembler {
                 }
                 if let Some(other) = unit.obus().iter().find(|r| {
                     let h = r.obu.header();
+                    // §§6.16.3, 7.3.7. A targeted global prefix is not
+                    // another stream. Require the same resolved scope as
+                    // an externally supplied copy of this declaration.
                     h.obu_type != Kind::TemporalDelimiter
                         && h.xlayer_id() != x
                         && !(h.xlayer_id() == GLOBAL_XLAYER_ID
                             && matches!(h.obu_type, Kind::Padding | Kind::Reserved(_)))
+                        && !super::metadata::external(&r.obu)
                 }) {
                     return Err(Problem::OperatingPointLayers.at(other.offset));
                 }
@@ -528,7 +532,10 @@ fn retain(map: &Av2OperatingPointLayerMap, h: Av2ObuHeader, global: bool) -> boo
     }
     let base = h.mlayer_id() == 0 && h.tlayer_id() == 0;
     if h.xlayer_id() == GLOBAL_XLAYER_ID {
-        return global && base;
+        // Keep admitted global metadata intact even for a local point.
+        // Reassembly applies each unit only to its selected targets and
+        // tracks updates and cancellations across empty projections.
+        return base && (global || matches!(h.obu_type, Kind::MetadataShort | Kind::MetadataGroup));
     }
     map.includes(h)
         || base

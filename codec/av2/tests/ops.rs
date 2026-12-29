@@ -2708,6 +2708,175 @@ fn local_point_preserves_native_offsets_across_jumps_and_dropped_obus() {
     }
 }
 
+// §6.16.3. ITU-T T.35, LAYER_GLOBAL, NO_PERSISTENCE on physical X31.
+const GLOBAL_ONCE: &[u8] = &[7, 0xa0, G, 0x12, 3, 0x41, 7, 0x80];
+
+#[test]
+fn local_point_targets_global_prefix_units_without_rewriting_the_group() {
+    // §7.3.7. Two one-picture declarations in one group target X0/M1,
+    // then X0/M0. A separate group targets only X1, absent here.
+    let group = [
+        29, 0xa4, G, 0, 1, 3, 16, 2, 0x68, 0, 0, 0, 0, 1, 2, 0x41, 9, 3, 16, 2, 0x68, 0, 0, 0, 0,
+        1, 1, 0x41, 7, 0x80,
+    ];
+    let other = [
+        17, 0xa4, G, 0, 0, 3, 16, 2, 0x68, 0, 0, 0, 0, 2, 1, 0x41, 4, 0x80,
+    ];
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    let mut a = Av2TemporalAssembler::default();
+    let mut offset = 500;
+    for obu in sample(&[&data[..2], &group, &other, &data[2..86]].concat()) {
+        let len = obu.encoded_len();
+        assert!(a.push(offset, obu).unwrap().is_none());
+        offset += len;
+    }
+    let original = a.finish().unwrap().unwrap();
+    assert_eq!(original.frames()[1].metadata()[0].unit_index(), 0);
+    let result = selection(0, 0, 0).select(&a, &original).unwrap();
+    assert_eq!(result.obu_indices, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(result.frame_indices, [0]);
+    let selected = result.unit.unwrap();
+    assert_eq!(selected.obus()[1..3], original.obus()[1..3]);
+    let kept = &selected.frames()[0];
+    assert!(kept.same_metadata(&original.frames()[0]));
+    assert_eq!(kept.metadata_updates().len(), 1);
+    let [m] = kept.metadata() else { panic!() };
+    assert_eq!((m.offset(), m.unit_index()), (502, 1));
+    assert_eq!(m.payload_range(), Some(529..531));
+    assert!(matches!(
+        selection(1, 0, 0).select(&a, &original),
+        Err(Av2CodecError::Assembly {
+            offset: 550,
+            problem: Av2AssemblyError::OperatingPointLayers,
+        })
+    ));
+}
+
+#[test]
+fn local_point_matches_external_omitted_and_repeated_global_metadata() {
+    // AV2-ISOBMFF §§3.2.2, 3.3.2. An av02 configuration can follow
+    // the media. An optional copy is a distinct, real in-band origin.
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    for (external, in_band) in [(false, true), (true, false), (true, true)] {
+        let mut a = Av2TemporalAssembler::default();
+        let mut point = selection(0, 0, 0);
+        let mut records = if external {
+            let bank = sample(&[GLOBAL_ONCE, &data[2..42]].concat());
+            a.install_external_parameters(800, &bank).unwrap();
+            point.install_external_parameters(800, &bank).unwrap();
+            sample(&data[42..86])
+        } else {
+            sample(&data[2..86])
+        };
+        if in_band {
+            records.insert(0, obu(GLOBAL_ONCE));
+        }
+        let original = a.assemble_external_unit(28, records).unwrap();
+        let selected = point.select(&a, &original).unwrap().unit.unwrap();
+        let kept = &selected.frames()[0];
+        assert!(kept.same_metadata(&original.frames()[0]));
+        let [m] = kept.metadata() else { panic!() };
+        let start = if in_band { 28 } else { 800 };
+        assert_eq!((m.is_external(), m.offset()), (!in_band, start));
+        assert_eq!(m.payload_range(), Some(start + 5..start + 7));
+        let next = a
+            .assemble_external_unit(200, sample(&data[88..113]))
+            .unwrap();
+        let next = point.select(&a, &next).unwrap().unit.unwrap();
+        assert!(next.frames()[0].metadata().is_empty());
+    }
+}
+
+#[test]
+fn a_filtered_temporal_unit_applies_only_persistent_global_metadata_to_the_next_picture() {
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    let mut basic = GLOBAL_ONCE.to_vec();
+    basic[3] = 0x11; // BASIC_PERSISTENCE
+    let basic = basic.as_slice();
+    let cancel = &[5, 0xa0, G, 8, 3, 0x80][..];
+    // The filtered TU can also cancel a value established before it.
+    for (prior, prefix, next_prefix, effective) in [
+        (None, GLOBAL_ONCE, None, None),
+        (None, basic, None, Some(100)),
+        (None, basic, Some(cancel), None),
+        (Some(basic), cancel, None, None),
+    ] {
+        let mut a = Av2TemporalAssembler::default();
+        let mut point = selection(0, 0, 0);
+        let mut first = sample(&data[2..74]);
+        if let Some(value) = prior {
+            first.insert(0, obu(value));
+        }
+        let start = a.assemble_external_unit(2, first).unwrap();
+        let start = point.select(&a, &start).unwrap().unit.unwrap();
+        assert_eq!(
+            start.frames()[0].metadata().first().map(|m| m.offset()),
+            prior.map(|_| 2)
+        );
+        // Only M1 is present in this TU. Its global prefix still has a
+        // physical origin and a lifetime independent of the omitted key.
+        let missed = a
+            .assemble_external_unit(100, vec![obu(prefix), obu(&data[74..86])])
+            .unwrap();
+        let empty = point.select(&a, &missed).unwrap();
+        assert!(empty.unit.is_none());
+        assert_eq!(empty.obu_indices, [0]);
+        let mut records = sample(&data[88..113]);
+        if let Some(value) = next_prefix {
+            records.insert(0, obu(value));
+        }
+        let next = a.assemble_external_unit(200, records).unwrap();
+        let selected = point.select(&a, &next).unwrap().unit.unwrap();
+        let current = &selected.frames()[0];
+        assert!(current.same_metadata(&next.frames()[0]));
+        assert_eq!(current.metadata().first().map(|m| m.offset()), effective);
+        assert_eq!(
+            current.metadata_updates().first().map(|m| m.offset()),
+            next_prefix.map(|_| 200)
+        );
+        assert_eq!(
+            point.parameter_offsets().any(|o| o == 100),
+            effective.is_some()
+        );
+    }
+}
+
+#[test]
+fn local_point_requires_resolved_global_targets_and_prefix_order() {
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    // Unspecified layers require external information, and X31 is not a
+    // current coded layer. Test a warm point so the entry check cannot
+    // mask the exact offending OBU.
+    for flags in [0x02, 0x22] {
+        let mut a = Av2TemporalAssembler::default();
+        let mut point = selection(0, 0, 0);
+        let start = a.assemble_external_unit(2, sample(&data[2..86])).unwrap();
+        point.select(&a, &start).unwrap();
+        let mut prefix = GLOBAL_ONCE.to_vec();
+        prefix[3] = flags;
+        let next = a
+            .assemble_external_unit(100, sample(&[&prefix[..], &data[88..113]].concat()))
+            .unwrap();
+        assert!(matches!(
+            point.select(&a, &next),
+            Err(Av2CodecError::Assembly {
+                offset: 100,
+                problem: Av2AssemblyError::OperatingPointLayers,
+            })
+        ));
+    }
+    let mut suffix = GLOBAL_ONCE.to_vec();
+    suffix[3] |= 0x80;
+    let mut a = Av2TemporalAssembler::default();
+    assert!(matches!(
+        a.assemble_external_unit(80, vec![obu(&suffix), sequence(), key()]),
+        Err(Av2CodecError::Assembly {
+            offset: 80,
+            problem: Av2AssemblyError::ObuOrder,
+        })
+    ));
+}
+
 #[test]
 fn local_point_commits_header_only_tus_without_advancing_pictures() {
     let data = include_bytes!("data/avm-mlayer-tip.obu");
