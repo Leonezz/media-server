@@ -644,7 +644,32 @@ fn decoded_block_semantics_cite_verified_etsi_clauses_and_tables() {
             );
         }
     }
+    let group = surround
+        .tree
+        .find_by_path("audblk[0].mantissas[0].bin[4].group_code")
+        .unwrap();
+    assert_eq!(
+        group.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Contextual)
+    );
+    assert!(group.value_info().is_none());
+    let lfe = surround
+        .tree
+        .find_by_path("audblk[0].exponents.lfeexpstr")
+        .unwrap();
+    assert_eq!(lfe.value_info().unwrap().label, "D15");
+    let lfe_values = lfe.desc.semantics.values.unwrap();
+    assert_eq!(lfe_values.lookup(0).unwrap().label, "Reuse");
+    assert!(lfe_values.lookup(2).is_none());
+    let coupling = surround
+        .tree
+        .find_by_path("audblk[0].exponents.cplexpstr")
+        .unwrap();
+    let coupling_values = coupling.desc.semantics.values.unwrap();
+    assert_eq!(coupling_values.lookup(2).unwrap().label, "D25");
+    assert_eq!(coupling_values.lookup(3).unwrap().label, "D45");
     for (path, clause) in [
+        ("audblk[0].exponents.lfeexpstr", "Table 6.5"),
         ("audblk[0].coupling.cplbegf", "6.4.2"),
         (
             "audblk[0].coupling.coordinates[0].band[0].cplcoexp",

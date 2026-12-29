@@ -7,6 +7,14 @@ use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 use super::{DecodeError, Input, WindowInfo, WindowSequence};
 use crate::decode::TnsFilter;
 
+wire_codec::value_table! {
+    TnsResolution, "aac.tns.coef_res", media_standards::ISO_14496_3_2019, "4.6.9",
+    [
+        (Exact(0), Assigned, "3 bits", "Quantize reflection coefficients with three bits before compression."),
+        (Exact(1), Assigned, "4 bits", "Quantize reflection coefficients with four bits before compression."),
+    ]
+}
+
 /// Syntax elements of pulse_data() and tns_data() channel tools.
 #[derive(WireSchema)]
 #[wire(
@@ -17,12 +25,14 @@ use crate::decode::TnsFilter;
 )]
 #[wire_transient(
     number_pulse,
+    domain = Numeric,
     clause = "4.6.3",
     note = "Actual pulse count is value + 1 (1 to 4 pulses).",
     doc = "2-bit number of pulse escape corrections minus 1."
 )]
 #[wire_transient(
     pulse_start_sfb,
+    domain = Numeric,
     clause = "4.6.3",
     constraint = "4.6.3",
     note = "Must be strictly less than max_sfb.",
@@ -31,17 +41,20 @@ use crate::decode::TnsFilter;
 #[wire_scope(pulse, clause = "4.6.3", doc = "One pulse offset and amplitude pair.")]
 #[wire_transient(
     pulse_offset,
+    domain = Numeric,
     clause = "4.6.3",
     unit = "lines",
-    doc = "5-bit positive spectral-line offset added cumulatively from the prior pulse position."
+    doc = "5-bit nonnegative spectral-line offset added cumulatively from the prior pulse position."
 )]
 #[wire_transient(
     pulse_amp,
+    domain = Numeric,
     clause = "4.6.3",
     doc = "4-bit magnitude added to (or subtracted from when negative) the quantized spectral line at the pulse index."
 )]
 #[wire_computed(
     line,
+    domain = Numeric,
     clause = "4.6.3",
     unit = "lines",
     doc = "Target spectral line index for this pulse, initialized at swb_offset[pulse_start_sfb] and accumulated by adding each pulse_offset."
@@ -53,12 +66,14 @@ use crate::decode::TnsFilter;
 )]
 #[wire_transient(
     n_filt,
+    domain = Numeric,
     clause = "4.6.9",
     note = "1 bit for EIGHT_SHORT, 2 bits for long windows.",
     doc = "Number of TNS prediction filters applied to this transform window."
 )]
 #[wire_transient(
     coef_res,
+    values = TnsResolution,
     clause = "4.6.9",
     note = "0 selects 3-bit resolution, 1 selects 4-bit resolution.",
     doc = "1-bit TNS reflection-coefficient quantization resolution selector."
@@ -66,6 +81,7 @@ use crate::decode::TnsFilter;
 #[wire_scope(filter, clause = "4.6.9", doc = "One TNS filter specification.")]
 #[wire_transient(
     length,
+    domain = Numeric,
     clause = "4.6.9",
     unit = "bands",
     note = "4 bits for EIGHT_SHORT, 6 bits for long windows.",
@@ -73,6 +89,7 @@ use crate::decode::TnsFilter;
 )]
 #[wire_transient(
     order,
+    domain = Numeric,
     clause = "4.6.9",
     constraint = "4.6.9",
     note = "3 bits for EIGHT_SHORT, 5 bits for long windows; max 12 for AAC-LC.",
@@ -80,11 +97,13 @@ use crate::decode::TnsFilter;
 )]
 #[wire_transient(
     direction,
+    domain = Flag,
     clause = "4.6.9",
     doc = "1-bit TNS filtering direction: 0 filters upward in frequency, 1 filters downward."
 )]
 #[wire_transient(
     coef_compress,
+    domain = Flag,
     clause = "4.6.9",
     doc = "1-bit flag reducing each transmitted TNS coefficient width by 1 bit (resolution - coef_compress)."
 )]
@@ -95,22 +114,26 @@ use crate::decode::TnsFilter;
 )]
 #[wire_transient(
     coef,
+    domain = Numeric,
     clause = "4.6.9",
     doc = "Signed (resolution - coef_compress)-bit quantized index of a TNS reflection coefficient."
 )]
 #[wire_computed(
     reflection,
+    domain = Numeric,
     clause = "4.6.9",
     doc = "Dequantized TNS reflection coefficient k_i = sin(pi * coef / (2^resolution + sign_adj)), where sign_adj is +1 for coef < 0 and -1 otherwise, before Levinson-Durbin conversion to LPC taps."
 )]
 #[wire_computed(
     start_line,
+    domain = Numeric,
     clause = "4.6.9",
     unit = "lines",
     doc = "Inclusive starting spectral line index of this TNS filter region in the channel buffer, derived from window base plus clamped bottom band offset."
 )]
 #[wire_computed(
     end_line,
+    domain = Numeric,
     clause = "4.6.9",
     unit = "lines",
     doc = "Exclusive ending spectral line index of this TNS filter region in the channel buffer, derived from window base plus clamped top band offset."

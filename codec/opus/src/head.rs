@@ -39,12 +39,12 @@ pub const OPUS_HEAD_MAGIC: &[u8; 8] = b"OpusHead";
 /// Default algorithmic encoder lookahead pre-skip at 48 kHz (`312` samples = `6.5 ms`).
 pub const DEFAULT_OPUS_PRE_SKIP: u16 = 312;
 
-/// RFC 7845 §5.1.1 Identification Header version byte (`high nibble` = major `0`, `low nibble` = minor).
+/// RFC 7845 §5.1 Identification Header version byte (`high nibble` = major `0`, `low nibble` = minor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpusHeadVersion(u8);
 
 impl OpusHeadVersion {
-    /// Canonical RFC 7845 §5.1.1 version (`1`: major `0`, minor `1`).
+    /// Canonical RFC 7845 §5.1 version (`1`: major `0`, minor `1`).
     pub const V1: Self = Self(1);
 
     pub const fn try_from_byte(raw: u8) -> OpusCodecResult<Self> {
@@ -94,6 +94,16 @@ impl From<OpusHeadVersion> for u8 {
 }
 
 impl InspectLabel for OpusHeadVersion {}
+
+wire_codec::value_table! {
+    HeadVersion, "opus.head.version", media_standards::RFC7845, "5.1",
+    [
+        (Exact(0), Unassigned, "Compatible major", "Version zero has the recognized major nibble. This specification requires writers to use 1."),
+        (Exact(OpusHeadVersion::V1.raw() as u64), Assigned, "OpusHead v1", "Major version zero, minor version one."),
+        (Range(2, 15), Unassigned, "Compatible minor", "The high nibble is zero. Readers should accept these minor revisions."),
+        (Range(16, 255), Unassigned, "Unknown major", "A nonzero high nibble indicates an incompatible major version."),
+    ]
+}
 
 /// Signed Q7.8 fixed-point decibel gain (`1/256 dB` resolution, RFC 7845 §5.1.1 & §5.2.1).
 ///
@@ -158,12 +168,15 @@ impl InspectLabel for Q7_8Db {
 }
 
 /// Entry in an RFC 7845 §5.1.1 multistream `Channel Mapping Table`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "opus.mapping_entry", spec = media_standards::RFC7845, clause = "5.1.1")]
 pub enum ChannelMapEntry {
-    /// `0..=254`: Route output channel from decoded stream channel index `index`
-    /// (`0..2*M` for coupled stereo streams, `2*M..(N+M)` for uncoupled mono streams).
+    /// Route one decoded channel with an index below N + M.
+    /// `0..2*M` covers stereo streams and `2*M..(N+M)` covers mono streams.
+    #[inspect(range = 0..=254, label = "Decoded channel")]
     DecodedChannel(u8),
-    /// `255` (`0xFF`): Output channel carries pure digital silence.
+    /// Output digital silence for this channel.
+    #[inspect(value = 255)]
     Silence,
 }
 
@@ -352,14 +365,17 @@ impl AmbisonicsLayout {
 #[wire(name = "channel_mapping_table")]
 #[wire_transient(
     stream_count,
+    domain = Numeric,
     doc = "Total number of coded Opus streams (N, 1..=255) in each multistream packet when mapping family is nonzero."
 )]
 #[wire_transient(
     coupled_count,
+    domain = Numeric,
     doc = "Number M of stereo pairs among the N coded streams. M cannot exceed N, and N + M cannot exceed 255."
 )]
 #[wire_transient(
     mapping_entry,
+    values = ChannelMapEntry,
     doc = "Output routing for mapping families 1, 2 and 255. Each byte selects a decoded channel below N + M or uses 255 for silence."
 )]
 #[wire_scope(
@@ -372,10 +388,12 @@ impl AmbisonicsLayout {
 )]
 #[wire_transient(
     demixing_matrix_q15,
+    domain = Numeric,
     doc = "Signed 16-bit little-endian Q15 demixing matrix coefficient for family 3 projection Ambisonics."
 )]
 #[wire_transient(
     raw_mapping,
+    domain = Opaque,
     doc = "Remaining unparsed mapping table bytes preserved verbatim for unrecognized mapping families (4..=254)."
 )]
 pub enum OpusChannelMapping {
@@ -409,7 +427,7 @@ pub enum OpusChannelMapping {
         coupled_count: u8,
         mapping: Vec<ChannelMapEntry>,
     },
-    /// Unrecognized reserved mapping family (`4..=254`, RFC 7845 §5.1.1.4).
+    /// Unrecognized mapping family, including experimental values (RFC 8486 §§5–6).
     Unknown {
         family: u8,
         stream_count: NonZeroU8,
@@ -418,15 +436,34 @@ pub enum OpusChannelMapping {
     },
 }
 
+wire_codec::value_table! {
+    pub(crate) MappingFamily, "opus.mapping_family", media_standards::RFC8486, "8",
+    [
+        (Exact(OpusChannelMapping::MONO_STEREO as u64), Assigned, "Mono or stereo", "One stream with no channel mapping table."),
+        (Exact(OpusChannelMapping::VORBIS as u64), Assigned, "Vorbis surround", "One to eight output channels in Vorbis speaker order."),
+        (Exact(OpusChannelMapping::AMBISONICS as u64), Assigned, "Ambisonics", "Map ACN-ordered SN3D channels using explicit channel indices."),
+        (Exact(OpusChannelMapping::PROJECTION as u64), Assigned, "Projection Ambisonics", "Reconstruct the output channels with a column-major Q15 demixing matrix."),
+        (Range(4, 239), Reserved, "Reserved", "These RFCs define no channel layout or table format for this family."),
+        (Range(240, 254), Reserved, "Experimental", "Reserved for experiments. The number does not imply a standardized layout."),
+        (Exact(OpusChannelMapping::DISCRETE as u64), Assigned, "Discrete", "Explicit routing with no predefined speaker assignments."),
+    ]
+}
+
 impl OpusChannelMapping {
+    const MONO_STEREO: u8 = 0;
+    const VORBIS: u8 = 1;
+    const AMBISONICS: u8 = 2;
+    const PROJECTION: u8 = 3;
+    const DISCRETE: u8 = 255;
+
     #[inline]
     pub const fn family(&self) -> u8 {
         match self {
-            Self::Family0 => 0,
-            Self::Family1Vorbis { .. } => 1,
-            Self::Family2Ambisonics { .. } => 2,
-            Self::Family3ProjectionAmbisonics { .. } => 3,
-            Self::Family255Discrete { .. } => 255,
+            Self::Family0 => Self::MONO_STEREO,
+            Self::Family1Vorbis { .. } => Self::VORBIS,
+            Self::Family2Ambisonics { .. } => Self::AMBISONICS,
+            Self::Family3ProjectionAmbisonics { .. } => Self::PROJECTION,
+            Self::Family255Discrete { .. } => Self::DISCRETE,
             Self::Unknown { family, .. } => *family,
         }
     }
@@ -437,7 +474,7 @@ impl OpusChannelMapping {
             Self::Family0 => {
                 if c > 2 {
                     return Err(OpusCodecError::InvalidChannelMapping {
-                        family: 0,
+                        family: Self::MONO_STEREO,
                         reason: format!(
                             "channel mapping family 0 allows only 1 or 2 channels, got {c}"
                         ),
@@ -453,7 +490,7 @@ impl OpusChannelMapping {
             } => {
                 if layout.channel_count() != output_channel_count {
                     return Err(OpusCodecError::InvalidChannelMapping {
-                        family: 1,
+                        family: Self::VORBIS,
                         reason: format!(
                             "Vorbis layout {layout:?} expects {} channels, header has {c}",
                             layout.channel_count()
@@ -461,7 +498,7 @@ impl OpusChannelMapping {
                     });
                 }
                 validate_mapping_entries(
-                    1,
+                    Self::VORBIS,
                     output_channel_count,
                     *stream_count,
                     *coupled_count,
@@ -476,14 +513,14 @@ impl OpusChannelMapping {
             } => {
                 if layout.channel_count() != Some(output_channel_count) {
                     return Err(OpusCodecError::InvalidChannelMapping {
-                        family: 2,
+                        family: Self::AMBISONICS,
                         reason: format!(
                             "Ambisonics layout {layout:?} does not match output_channel_count {c}"
                         ),
                     });
                 }
                 validate_mapping_entries(
-                    2,
+                    Self::AMBISONICS,
                     output_channel_count,
                     *stream_count,
                     *coupled_count,
@@ -498,18 +535,19 @@ impl OpusChannelMapping {
             } => {
                 if layout.channel_count() != Some(output_channel_count) {
                     return Err(OpusCodecError::InvalidChannelMapping {
-                        family: 3,
+                        family: Self::PROJECTION,
                         reason: format!(
                             "Ambisonics layout {layout:?} does not match output_channel_count {c}"
                         ),
                     });
                 }
                 let total_decoded =
-                    validate_stream_counts(3, *stream_count, *coupled_count)? as usize;
+                    validate_stream_counts(Self::PROJECTION, *stream_count, *coupled_count)?
+                        as usize;
                 let expected_coeffs = (c as usize) * total_decoded;
                 if demixing_matrix_q15.len() != expected_coeffs {
                     return Err(OpusCodecError::InvalidChannelMapping {
-                        family: 3,
+                        family: Self::PROJECTION,
                         reason: format!(
                             "Family 3 demixing matrix has {} Q15 entries, expected C*(N+M) = {expected_coeffs}",
                             demixing_matrix_q15.len()
@@ -523,7 +561,7 @@ impl OpusChannelMapping {
                 coupled_count,
                 mapping,
             } => validate_mapping_entries(
-                255,
+                Self::DISCRETE,
                 output_channel_count,
                 *stream_count,
                 *coupled_count,
@@ -535,7 +573,14 @@ impl OpusChannelMapping {
                 coupled_count,
                 ..
             } => {
-                if matches!(*family, 0..=3 | 255) {
+                if matches!(
+                    *family,
+                    Self::MONO_STEREO
+                        | Self::VORBIS
+                        | Self::AMBISONICS
+                        | Self::PROJECTION
+                        | Self::DISCRETE
+                ) {
                     return Err(OpusCodecError::InvalidChannelMapping {
                         family: *family,
                         reason:
@@ -558,7 +603,7 @@ impl OpusChannelMapping {
     ) -> OpusCodecResult<Self> {
         let mf = &Self::F;
         let ch = output_channel_count.get();
-        if family == 0 {
+        if family == Self::MONO_STEREO {
             let m = Self::Family0;
             m.validate(output_channel_count)?;
             return Ok(m);
@@ -574,10 +619,10 @@ impl OpusChannelMapping {
         let total_decoded = validate_stream_counts(family, stream_count, coupled_count)? as usize;
 
         let parsed = match family {
-            1 => {
+            Self::VORBIS => {
                 let layout = VorbisSurroundLayout::from_channel_count(ch).ok_or_else(|| {
                     OpusCodecError::InvalidChannelMapping {
-                        family: 1,
+                        family: Self::VORBIS,
                         reason: format!(
                             "Vorbis channel mapping family 1 requires 1..=8 channels, got {ch}"
                         ),
@@ -591,10 +636,10 @@ impl OpusChannelMapping {
                     mapping,
                 }
             }
-            2 => {
+            Self::AMBISONICS => {
                 let layout = AmbisonicsLayout::from_channel_count(output_channel_count)
                     .ok_or_else(|| OpusCodecError::InvalidChannelMapping {
-                        family: 2,
+                        family: Self::AMBISONICS,
                         reason: format!(
                             "RFC 8486 Family 2 requires (K+1)^2 or (K+1)^2+2 channels, got {ch}"
                         ),
@@ -607,10 +652,10 @@ impl OpusChannelMapping {
                     mapping,
                 }
             }
-            3 => {
+            Self::PROJECTION => {
                 let layout = AmbisonicsLayout::from_channel_count(output_channel_count)
                     .ok_or_else(|| OpusCodecError::InvalidChannelMapping {
-                        family: 3,
+                        family: Self::PROJECTION,
                         reason: format!(
                             "RFC 8486 Family 3 requires (K+1)^2 or (K+1)^2+2 channels, got {ch}"
                         ),
@@ -634,7 +679,7 @@ impl OpusChannelMapping {
                     demixing_matrix_q15,
                 }
             }
-            255 => {
+            Self::DISCRETE => {
                 let mapping = read_mapping_entries_wire(c, ch as usize)?;
                 Self::Family255Discrete {
                     stream_count,
@@ -794,28 +839,37 @@ fn validate_mapping_entries(
 #[wire(name = "opus_head", spec = media_standards::RFC7845, syntax = "5.1")]
 #[wire_transient(
     magic_signature,
+    domain = Fixed,
     doc = "Identification header signature.",
     note = "Must be OpusHead.",
     constraint = "5.1"
 )]
 #[wire_transient(
     mapping_family,
-    doc = "Channel mapping family code selecting speaker layout and table format (0 single-stream with no table, 1 Vorbis, 2-3 Ambisonics, 255 discrete, 4..=254 unrecognized)."
+    values = MappingFamily,
+    doc = "Selects the speaker layout and the syntax of the optional channel mapping table.",
+    semantics = "5.1.1",
+    reference(spec = media_standards::RFC8486, clause = "3", role = semantics),
+    reference(spec = media_standards::RFC8486, clause = "6", role = semantics)
 )]
 pub struct OpusHead {
     /// Identification header version split into a major and minor nibble. Version 1 has major 0 and minor 1.
+    #[wire(values = HeadVersion)]
     pub version: OpusHeadVersion,
     /// Number of output audio channels (1..=255), constraining valid mapping families and mapping table size.
+    #[wire(domain = Numeric)]
     pub output_channel_count: NonZeroU8,
     /// Number of samples (at 48 kHz) to discard from decoder output at startup.
-    #[wire(unit = "samples")]
+    #[wire(domain = Numeric, unit = "samples")]
     pub pre_skip: u16,
     /// Original input sample rate. Zero denotes an unspecified rate.
-    #[wire(unit = "Hz", semantics = "5.1")]
+    #[wire(domain = Numeric, unit = "Hz", semantics = "5.1")]
     pub input_sample_rate: Option<NonZeroU32>,
     /// Output gain in Q7.8 dB ([`Q7_8Db::UNITY`] for `0 dB`).
+    #[wire(domain = Numeric)]
     pub output_gain: Q7_8Db,
     /// Channel mapping family and optional multistream mapping table.
+    #[wire(domain = Structure)]
     pub channel_mapping: OpusChannelMapping,
 }
 

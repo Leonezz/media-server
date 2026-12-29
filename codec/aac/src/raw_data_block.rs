@@ -7,8 +7,8 @@ pub use routing::Speaker;
 
 use bytes::Buf;
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, StructSchema, SyntaxNode, WireDecode, WireInspect,
-    WireSchema,
+    BitCursor, ByteCursor, ByteReader, InspectLabel, StructSchema, SyntaxNode, WireDecode,
+    WireInspect, WireSchema,
 };
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
@@ -233,6 +233,66 @@ impl WireDecode for RawDataBlockUnit {
     }
 }
 
+/// 3-bit syntactic element identifier (id_syn_ele) in raw_data_block().
+#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
+#[inspect(
+    table = "aac.id_syn_ele",
+    spec = media_standards::ISO_14496_3_2019,
+    clause = "4.4.2.1"
+)]
+pub(crate) enum ElementKind {
+    /// Single channel element (ID_SCE).
+    #[inspect(value = 0, label = "SCE")]
+    Single,
+    /// Channel pair element (ID_CPE).
+    #[inspect(value = 1, label = "CPE")]
+    Pair,
+    /// Coupling channel element (ID_CCE).
+    #[inspect(value = 2, label = "CCE")]
+    Coupling,
+    /// Low-frequency enhancement channel element (ID_LFE).
+    #[inspect(value = 3, label = "LFE")]
+    LowFrequency,
+    /// Data stream element (ID_DSE).
+    #[inspect(value = 4, label = "DSE")]
+    Data,
+    /// Program config element (ID_PCE).
+    #[inspect(value = 5, label = "PCE")]
+    ProgramConfig,
+    /// Fill element (ID_FIL).
+    #[inspect(value = 6, label = "FIL")]
+    Fill,
+    /// Raw data block terminator (ID_END).
+    #[inspect(value = 7, label = "END")]
+    End,
+}
+
+impl ElementKind {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Single,
+        Self::Pair,
+        Self::Coupling,
+        Self::LowFrequency,
+        Self::Data,
+        Self::ProgramConfig,
+        Self::Fill,
+        Self::End,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Single => "SCE",
+            Self::Pair => "CPE",
+            Self::LowFrequency => "LFE",
+            Self::Coupling => "CCE",
+            Self::Data => "DSE",
+            Self::ProgramConfig => "PCE",
+            Self::Fill => "FIL",
+            Self::End => "END",
+        }
+    }
+}
+
 /// Leading syntax of an externally delimited AAC raw_data_block().
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -250,19 +310,23 @@ impl WireDecode for RawDataBlockUnit {
 )]
 #[wire_transient(
     common_window,
+    domain = Flag,
     doc = "1-bit CPE flag indicating that both channels share one ics_info() and optional M/S stereo mask."
 )]
 #[wire_transient(
     ind_sw_cce_flag,
+    domain = Flag,
     clause = "4.6.8.3",
     doc = "1-bit CCE flag indicating an independently switched (time-domain) coupling channel."
 )]
 #[wire_transient(
     data_byte_align_flag,
+    domain = Flag,
     doc = "1-bit DSE flag indicating byte alignment before ancillary data bytes."
 )]
 #[wire_transient(
     count,
+    domain = Numeric,
     unit = "bytes",
     doc = "4-bit FIL byte count (15 signals an 8-bit esc_count extension)."
 )]
@@ -273,6 +337,7 @@ impl WireDecode for RawDataBlockUnit {
 )]
 #[wire_transient(
     byte_alignment,
+    domain = Reserved,
     doc = "5 alignment bits following a leading ID_END (7) element in the first byte."
 )]
 #[wire_transient(
@@ -287,9 +352,10 @@ impl WireDecode for RawDataBlockUnit {
 )]
 pub struct RawDataBlockPrefix {
     /// 3-bit syntactic element identifier selecting the leading element type.
-    #[wire(note = "0=SCE, 1=CPE, 2=CCE, 3=LFE, 4=DSE, 5=PCE, 6=FIL, 7=END.")]
+    #[wire(values = ElementKind, note = "0=SCE, 1=CPE, 2=CCE, 3=LFE, 4=DSE, 5=PCE, 6=FIL, 7=END.")]
     id_syn_ele: u8,
     /// 4-bit instance tag identifying this channel, data, or program-config element within its type.
+    #[wire(domain = Identifier)]
     pub element_instance_tag: Option<u8>,
 }
 
@@ -308,7 +374,7 @@ impl RawDataBlockPrefix {
     }
 
     pub fn element_name(self) -> &'static str {
-        ["SCE", "CPE", "CCE", "LFE", "DSE", "PCE", "FIL", "END"][usize::from(self.id_syn_ele)]
+        ElementKind::ALL[usize::from(self.id_syn_ele)].name()
     }
 
     pub fn starts_with_end(self) -> bool {
@@ -406,6 +472,7 @@ mod tests {
             let id = tree.find_by_path("first_element.id_syn_ele").unwrap();
             assert_eq!(id.value, SyntaxValue::UInt(u64::from(first >> 5)));
             assert_eq!(id.span.wire_bits(), 3);
+            assert_eq!(id.value_info().unwrap().label, label);
             let tail = tree.find_by_path(last).unwrap();
             assert_eq!(tail.span.end, BitPos::new(1, 0));
             assert_eq!(tree.node_at_bit(BitPos::new(0, 7)), BitHit::Node(tail.id));

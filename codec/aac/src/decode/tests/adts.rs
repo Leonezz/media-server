@@ -50,7 +50,9 @@ fn protected_blocks_share_transport_scopes_and_preserve_sample_and_wire_offsets(
         let report = decoder.inspect_adts(packet.clone());
         let preview = AdtsFrame::inspect_bytes(packet.clone());
         assert_eq!(report.parsed.unwrap(), preview.parsed.unwrap());
-        check_tree(&report.tree, packet.len());
+        // TWO contains one uninterpreted DSE byte. All transport and audio
+        // fields still have exact spans and a successful parse.
+        check_tree_with_opaque(&report.tree, packet.len(), usize::from(bytes == TWO));
         let decoded = decoder.decode_adts(packet.clone()).unwrap();
         let all = Decoder::new(cfg).decode_adts_pcm(packet.clone()).unwrap();
         let mut raw = Decoder::new(cfg);
@@ -90,6 +92,7 @@ fn protected_blocks_share_transport_scopes_and_preserve_sample_and_wire_offsets(
                 .tree
                 .find_by_path("data[0].data_stream_byte")
                 .unwrap();
+            assert!(dse.is_opaque());
             assert_eq!(dse.value, SyntaxValue::UInt(0xaa));
             assert_eq!(dse.span.byte_range(), 27..28);
         }

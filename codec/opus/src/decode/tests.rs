@@ -319,11 +319,18 @@ fn decode_trace_nodes_expose_silk_celt_range_and_switch_semantics() {
             .unwrap_or_else(|| panic!("missing {path} in hybrid tree"));
         let sem = node.semantics();
         assert!(sem.field.semantics.summary.is_some(), "{path}");
-        assert_eq!(
-            sem.refs().next().unwrap().citation(),
-            expected_citation,
-            "{path}"
-        );
+        let mut refs = sem.refs();
+        let table = match path {
+            "silk_frame[0].frame_type" => Some("RFC 6716 Table 10"),
+            "silk_frame[0].rate_level" => Some("RFC 6716 Table 46"),
+            "celt_allocation[0].spread" => Some("RFC 6716 Table 59"),
+            _ => None,
+        };
+        if let Some(table) = table {
+            assert_eq!(refs.next().unwrap().citation(), table, "{path}");
+            assert!(node.value_info().is_some(), "{path}");
+        }
+        assert_eq!(refs.next().unwrap().citation(), expected_citation, "{path}");
     }
     assert_eq!(
         hybrid_report
@@ -353,6 +360,23 @@ fn decode_trace_nodes_expose_silk_celt_range_and_switch_semantics() {
     low.extend([0; 20]);
     let switch_report = mono().inspect(Bytes::from(low), InspectOptions::default());
     assert!(switch_report.parsed.is_ok());
+    let position = switch_report
+        .tree
+        .find_by_path("transition[0].redundancy_position")
+        .unwrap();
+    assert_eq!(position.value, wire_codec::SyntaxValue::Bool(false));
+    assert_eq!(position.value_info().unwrap().label, "End");
+    assert_eq!(
+        position
+            .desc
+            .semantics
+            .values
+            .unwrap()
+            .lookup(1)
+            .unwrap()
+            .label,
+        "Beginning"
+    );
     for path in ["transition[0].redundancy_position", "redundant_celt"] {
         let node = switch_report
             .tree

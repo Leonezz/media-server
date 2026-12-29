@@ -470,6 +470,17 @@ fn escape_bits_precede_each_sign_and_count1_never_consumes_the_next_channel() {
     let d = Decoder::new().decode_inspected(&frame).unwrap();
     let tree = d.tree.unwrap();
     check_coverage(&tree, 6);
+    let active = tree.find_by_path("channel[0].pair[0].table").unwrap();
+    assert_eq!(active.value_info().unwrap().label, "Table 31");
+    assert!(std::ptr::eq(
+        active.desc.semantics.values.unwrap(),
+        crate::GranuleChannel::F
+            .index
+            .descriptor()
+            .semantics
+            .values
+            .unwrap()
+    ));
     let a = &d.channels[0];
     assert_eq!(
         (a.huffman_bits, a.stuffing_bits, a.nonzero_lines),
@@ -559,6 +570,15 @@ fn main_data_semantics_cover_all_computed_scalefactor_and_huffman_fields() {
             node.desc.key
         );
     }
+
+    let band = tree
+        .find_by_path("granule[0].channel[0].scalefactor[0].sfb")
+        .unwrap();
+    assert_eq!(
+        band.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Numeric)
+    );
+    assert!(band.value_info().is_none());
 
     for (path, expected, clause) in [
         (

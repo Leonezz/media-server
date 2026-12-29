@@ -34,12 +34,15 @@ const MAX_COMMENT_COUNT: usize = 4_096;
 #[wire(name = "comment", spec = media_standards::RFC7845, syntax = "5.2")]
 #[wire_transient(
     delimiter,
+    domain = Fixed,
     doc = "Literal '=' separator byte dividing the ASCII field name from the UTF-8 comment value."
 )]
 pub struct OpusCommentTag {
     /// Case-insensitive tag key made of printable ASCII bytes (0x20..=0x7D) excluding '='.
+    #[wire(domain = Text)]
     pub field: String,
     /// UTF-8 comment value following the first '=' delimiter.
+    #[wire(domain = Text)]
     pub value: String,
 }
 
@@ -124,29 +127,35 @@ impl fmt::Display for OpusCommentTag {
 /// Comment Header (`OpusTags`).
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "opus_tags", spec = media_standards::RFC7845, syntax = "5.2")]
-#[wire_transient(magic_signature, doc = "MUST be b\"OpusTags\"")]
+#[wire_transient(magic_signature, domain = Fixed, doc = "MUST be b\"OpusTags\"")]
 #[wire_transient(
     vendor_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Unsigned 32-bit little-endian byte length of the following UTF-8 vendor string."
 )]
 #[wire_transient(
     user_comment_list_length,
+    domain = Numeric,
     doc = "Unsigned 32-bit little-endian count of length-prefixed user comment entries that follow."
 )]
 #[wire_transient(
     comment_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Unsigned 32-bit little-endian byte length of the following UTF-8 FIELD=VALUE comment string."
 )]
 #[wire_transient(
     comment_data,
+    domain = Structure,
     doc = "Length-bounded UTF-8 FIELD=VALUE text decoded into an individual OpusCommentTag."
 )]
 pub struct OpusTags {
     /// UTF-8 encoder or muxer vendor string whose byte length is given by vendor_length.
+    #[wire(domain = Text)]
     pub vendor: String,
     /// User comment list entries indexed by position (0..user_comment_list_length), each scoping a comment_length and UTF-8 comment_data tag.
+    #[wire(domain = Structure)]
     pub comments: Vec<OpusCommentTag>,
 }
 
@@ -330,10 +339,12 @@ impl WireDecode for OpusTags {
 )]
 #[wire_transient(
     data_bits,
+    domain = Opaque,
     doc = "Seven upper bits of the first extension octet, available for extension data."
 )]
 #[wire_transient(
     data,
+    domain = Opaque,
     doc = "Remaining bytes of optional data following the preservation flag."
 )]
 pub struct OpusTagsPacket {
@@ -342,6 +353,7 @@ pub struct OpusTagsPacket {
     #[wire(skip)]
     pub suffix: Bytes,
     /// A set low bit asks editors to preserve the trailing data when updating the comments.
+    #[wire(domain = Flag)]
     pub preserve_suffix: bool,
 }
 

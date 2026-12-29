@@ -9,6 +9,15 @@ use std::{
 
 use super::{CeltPostFilter, Geometry};
 
+decoder_table! {
+    TapSet, "opus.celt.tapset", "4.3.7.1", TAPS: [[f32; 3]; 3],
+    [
+        (0, [1256.0, 889.0, 531.0], "Symmetric post-filter coefficients g0, g1 and g2 in Q12."),
+        (1, [1900.0, 1098.0, 0.0], "Symmetric post-filter coefficients g0, g1 and g2 in Q12."),
+        (2, [3276.0, 410.0, 0.0], "Symmetric post-filter coefficients g0, g1 and g2 in Q12."),
+    ]
+}
+
 #[derive(Clone, Copy, Default)]
 struct Complex(f32, f32);
 
@@ -138,8 +147,6 @@ impl Channel {
     }
 
     fn feedback(&self, config: Option<CeltPostFilter>) -> f32 {
-        // Table of symmetric coefficients in Q12, §4.3.7.1.
-        const TAPS: [[f32; 3]; 3] = [[1256., 889., 531.], [1900., 1098., 0.], [3276., 410., 0.]];
         let Some(p) = config else {
             return 0.;
         };

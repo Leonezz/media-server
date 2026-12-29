@@ -9,6 +9,16 @@ use super::{
 };
 use crate::{Ac3Error, Eac3Feature};
 
+wire_codec::value_table! {
+    MasterCoordinate, "ac3.mstrcplco", media_standards::ETSI_TS_102_366_V141, "Table 4.9",
+    [
+        (Exact(0), Assigned, "1", "Leave the coupling coordinates unscaled."),
+        (Exact(1), Assigned, "1/8", "Scale all coordinates for the channel by 2^-3."),
+        (Exact(2), Assigned, "1/64", "Scale all coordinates for the channel by 2^-6."),
+        (Exact(3), Assigned, "1/512", "Scale all coordinates for the channel by 2^-9."),
+    ]
+}
+
 /// AC-3 audio block channel coupling strategy, band structure, coupling coordinates, and phase flags.
 #[derive(WireSchema)]
 #[wire(
@@ -20,18 +30,21 @@ use crate::{Ac3Error, Eac3Feature};
 )]
 #[wire_transient(
     cplstre,
+    domain = Flag,
     doc = "Coupling strategy exists flag; required in block 0.",
     constraint = "4.4.3",
     note = "Must be 1 in audblk[0]."
 )]
 #[wire_transient(
     cplinu,
+    domain = Flag,
     doc = "Coupling in use flag enabling high-frequency channel coupling.",
     constraint = "6.4.2",
     note = "When 1, at least two full-bandwidth channels must have chincpl set."
 )]
 #[wire_transient(
     ecplinu,
+    domain = Flag,
     direct_only,
     syntax = "Annex E.1.2.4",
     semantics = "Annex E.1.3.3.14",
@@ -39,6 +52,7 @@ use crate::{Ac3Error, Eac3Feature};
 )]
 #[wire_transient(
     cplbndstrce,
+    domain = Flag,
     direct_only,
     syntax = "Annex E.1.2.4",
     semantics = "Annex E.1.3.3.15",
@@ -50,19 +64,23 @@ use crate::{Ac3Error, Eac3Feature};
 )]
 #[wire_transient(
     chincpl,
+    domain = Flag,
     doc = "Channel in coupling flag indicating this full-bandwidth channel shares coupled high-frequency mantissas."
 )]
 #[wire_transient(
     phsflginu,
+    domain = Flag,
     doc = "Phase flags in use indicator, present only in 2/0 stereo mode (acmod == 2) when coupling is active."
 )]
 #[wire_transient(
     cplbegf,
+    domain = Numeric,
     doc = "Four-bit coupling begin frequency code; coupling starts at transform bin 37 + 12 * cplbegf.",
     semantics = "6.4.2"
 )]
 #[wire_transient(
     cplendf,
+    domain = Numeric,
     doc = "Four-bit coupling end frequency code; coupling ends at exclusive bin 37 + 12 * (cplendf + 3).",
     semantics = "6.4.2",
     constraint = "6.4.2",
@@ -75,6 +93,7 @@ use crate::{Ac3Error, Eac3Feature};
 )]
 #[wire_transient(
     cplbndstrc,
+    domain = Flag,
     doc = "Coupling band structure bit; 1 merges this 12-bin subband with the preceding coupling band, 0 starts a new band.",
     semantics = "6.4.2"
 )]
@@ -85,12 +104,14 @@ use crate::{Ac3Error, Eac3Feature};
 )]
 #[wire_transient(
     cplcoe,
+    domain = Flag,
     doc = "Coupling coordinates exist flag for this channel; required when the channel newly enters coupling or band count increases.",
     constraint = "4.4.3",
     note = "Must be 1 when the channel was not coupled in the previous block or new coupling bands were added."
 )]
 #[wire_transient(
     mstrcplco,
+    values = MasterCoordinate,
     doc = "Two-bit master coupling coordinate scaling exponent shifting all band coordinates for this channel by 3 * mstrcplco bits.",
     semantics = "6.4.3"
 )]
@@ -101,12 +122,14 @@ use crate::{Ac3Error, Eac3Feature};
 )]
 #[wire_transient(
     cplcoexp,
+    domain = Numeric,
     doc = "Four-bit coupling coordinate exponent; value 15 uses denormalized mantissa scaling without an implicit leading bit.",
     semantics = "6.4.3"
 )]
 #[wire_transient(
     cplcomant,
-    doc = "Four-bit coupling coordinate mantissa combined with cplcoexp and mstrcplco to scale coupled coefficients.",
+    domain = Contextual,
+    doc = "Coordinate fraction with an implicit leading bit unless cplcoexp is 15. mstrcplco sets the channel scale.",
     semantics = "6.4.3"
 )]
 #[wire_scope(
@@ -116,6 +139,7 @@ use crate::{Ac3Error, Eac3Feature};
 )]
 #[wire_transient(
     phsflg,
+    domain = Flag,
     doc = "Phase flag inverting the sign of the right channel (channel 1) coupled coefficients in this band when set.",
     semantics = "6.4.2"
 )]

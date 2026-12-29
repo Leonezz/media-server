@@ -22,8 +22,9 @@ use crate::{
 )]
 #[wire_transient(
     syncword,
+    domain = Fixed,
     hex,
-    doc = "16-bit AC-3 sync frame start word.",
+    doc = "Fixed AC-3 sync frame start word 0x0B77.",
     constraint = "4.4.1",
     note = "Must be 0x0b77."
 )]
@@ -34,10 +35,11 @@ use crate::{
 )]
 pub(crate) struct Header {
     /// 16-bit CRC covering the first 5/8 of the sync frame (rounded in 16-bit words), excluding syncword.
-    #[wire(hex, semantics = "4.4.1", constraint = "6.10.1")]
+    #[wire(domain = Bytes, hex, semantics = "4.4.1", constraint = "6.10.1")]
     pub(crate) crc1: u16,
     /// Sample rate code (0 = 48 kHz, 1 = 44.1 kHz, 2 = 32 kHz; 3 is reserved).
     #[wire(
+        values = crate::config::SampleRate,
         table = "Table 4.1",
         constraint = "4.4.1",
         note = "Values 0 through 2 select the sampling frequency. Value 3 is reserved in AC-3."
@@ -45,6 +47,7 @@ pub(crate) struct Header {
     fscod: u8,
     /// Frame size code indexing nominal bit rate (frmsizecod / 2, 32..=640 kbit/s) and frame size in 16-bit words; low bit selects the +1 word length at 44.1 kHz.
     #[wire(
+        values = crate::config::FrameSizeCode,
         table = "Table 4.13",
         constraint = "4.4.1",
         note = "Valid values are 0..=37."
@@ -52,6 +55,7 @@ pub(crate) struct Header {
     frmsizecod: u8,
     /// Bit stream identification version code.
     #[wire(
+        values = crate::config::BitstreamId,
         direct_only,
         syntax = "4.3.2",
         semantics = "4.4.2",
@@ -59,8 +63,8 @@ pub(crate) struct Header {
         note = "Value 6 selects the Annex D alternate bit stream syntax. Value 8 identifies the AC-3 syntax and 16 identifies E-AC-3."
     )]
     pub(crate) bsid: u8,
-    /// Bit stream mode identifying the audio service type.
-    #[wire(direct_only, syntax = "4.3.2", semantics = "4.4.2")]
+    /// Service type, with mode 7 distinguished by acmod (1 for voice-over, 2 through 7 for karaoke).
+    #[wire(values = crate::config::ServiceMode, direct_only, syntax = "4.3.2", semantics = "4.4.2")]
     bsmod: u8,
 }
 
@@ -157,35 +161,40 @@ impl Header {
 )]
 #[wire_transient(
     auxdatae,
+    domain = Flag,
     doc = "Auxiliary data exists flag indicating whether the preceding 14 bits encode auxdatal.",
     syntax = "4.3.4",
     semantics = "4.4.4"
 )]
 #[wire_transient(
     crcrsv,
+    domain = Reserved,
     doc = "CRC reserved bit immediately preceding crc2.",
     syntax = "4.3.5",
     semantics = "4.4.5"
 )]
 #[wire_computed(
     crc1_valid,
+    domain = Flag,
     doc = "Whether CRC-1 over the first 5/8 of the sync frame (rounded in 16-bit words, excluding syncword) yields a zero residue with polynomial x^16 + x^15 + x^2 + 1.",
     semantics = "6.10.1"
 )]
 #[wire_computed(
     crc2_valid,
+    domain = Flag,
     doc = "Whether CRC-2 over the full sync frame (excluding syncword) yields a zero residue with polynomial x^16 + x^15 + x^2 + 1.",
     semantics = "6.10.1"
 )]
 pub struct Ac3Frame {
     /// Syncinfo fields and the fixed-width leading byte of BSI (bsid and bsmod).
-    #[wire(syntax = "4.3.1", semantics = "4.4.1")]
+    #[wire(domain = Structure, syntax = "4.3.1", semantics = "4.4.1")]
     header: Header,
     /// Remaining bit stream information fields following bsmod.
-    #[wire(syntax = "4.3.2", semantics = "4.4.2")]
+    #[wire(domain = Structure, syntax = "4.3.2", semantics = "4.4.2")]
     bsi: BitStreamInfo,
     /// Length of user auxiliary data in bits, stored immediately before auxdatae when auxdatae is set.
     #[wire(
+        domain = Numeric,
         unit = "bits",
         syntax = "4.3.4",
         semantics = "4.4.4",
@@ -194,7 +203,7 @@ pub struct Ac3Frame {
     )]
     auxdatal: Option<u16>,
     /// 16-bit CRC covering the entire sync frame excluding syncword.
-    #[wire(hex, syntax = "4.3.5", semantics = "4.4.5", constraint = "6.10.1")]
+    #[wire(domain = Bytes, hex, syntax = "4.3.5", semantics = "4.4.5", constraint = "6.10.1")]
     crc2: u16,
     #[wire(skip)]
     config: Ac3Config,

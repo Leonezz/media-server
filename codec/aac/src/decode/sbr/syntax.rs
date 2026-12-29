@@ -8,6 +8,25 @@ use super::{
     tables::DELTAS,
 };
 
+wire_codec::value_table! {
+    InverseFiltering, "aac.sbr.bs_invf_mode", media_standards::ISO_14496_3_2019, "4.6.18.6",
+    [
+        (Exact(0), Assigned, "Off", "Disable inverse filtering in this noise band."),
+        (Exact(1), Assigned, "Low", "Apply low-strength inverse filtering."),
+        (Exact(2), Assigned, "Mid", "Apply medium-strength inverse filtering."),
+        (Exact(3), Assigned, "High", "Apply high-strength inverse filtering."),
+    ]
+}
+
+wire_codec::value_table! {
+    SbrExtension, "aac.sbr.bs_extension_id", media_standards::ISO_14496_3_2019, "Annex 8.A",
+    [
+        (Range(0, 1), Reserved, "Reserved", "Reserved SBR extension identifiers."),
+        (Exact(2), Assigned, "EXTENSION_ID_PS", "Parametric stereo data."),
+        (Exact(3), Assigned, "EXTENSION_ID_ESBR", "Enhanced spectral band replication data."),
+    ]
+}
+
 /// Syntax elements of sbr_extension_data() and nested SBR channel, envelope, noise, sinusoidal, and extension blocks.
 #[derive(WireSchema)]
 #[wire(
@@ -18,12 +37,14 @@ use super::{
 )]
 #[wire_transient(
     bs_sbr_crc_bits,
+    domain = Bytes,
     hex,
     note = "10-bit CRC covering bs_header_flag through bs_fill_bits when extension_type is EXT_SBR_DATA_CRC (14).",
     doc = "10-bit SBR payload CRC checksum."
 )]
 #[wire_transient(
     bs_header_flag,
+    domain = Flag,
     doc = "1-bit flag indicating a new sbr_header() is transmitted in this SBR frame."
 )]
 #[wire_scope(
@@ -43,6 +64,7 @@ use super::{
 )]
 #[wire_transient(
     bs_data_extra,
+    domain = Flag,
     doc = "1-bit flag indicating 4 reserved bits per channel follow."
 )]
 #[wire_scope(
@@ -51,10 +73,12 @@ use super::{
 )]
 #[wire_transient(
     bs_reserved,
+    domain = Reserved,
     doc = "4-bit reserved per-channel field present when bs_data_extra is 1."
 )]
 #[wire_transient(
     bs_coupling,
+    domain = Flag,
     doc = "1-bit CPE flag enabling channel-coupled SBR coding (channel 0 carries level, channel 1 carries balance)."
 )]
 #[wire_scope(
@@ -75,10 +99,12 @@ use super::{
 )]
 #[wire_transient(
     bs_df_env,
+    domain = Flag,
     doc = "1-bit differential coding direction for an SBR envelope: 0 for frequency-differential, 1 for time-differential."
 )]
 #[wire_transient(
     bs_df_noise,
+    domain = Flag,
     doc = "1-bit differential coding direction for an SBR noise floor: 0 for frequency-differential, 1 for time-differential."
 )]
 #[wire_scope(
@@ -92,6 +118,7 @@ use super::{
 )]
 #[wire_transient(
     bs_invf_mode,
+    values = InverseFiltering,
     clause = "4.6.18.6",
     note = "0=OFF, 1=LOW, 2=MID, 3=HIGH inverse filtering strength.",
     doc = "2-bit inverse filtering level selector for a noise-floor band."
@@ -106,32 +133,39 @@ use super::{
 )]
 #[wire_transient(
     bs_env_start_value_level,
+    domain = Numeric,
     doc = "6-bit (3 dB) or 7-bit (1.5 dB) initial absolute envelope level for frequency-differential band 0."
 )]
 #[wire_transient(
     bs_env_start_value_balance,
+    domain = Numeric,
     doc = "5-bit (3 dB) or 6-bit (1.5 dB) initial absolute coupled-channel envelope balance (scaled by 2) for band 0."
 )]
 #[wire_transient(
     bs_noise_start_value_level,
+    domain = Numeric,
     doc = "5-bit initial absolute noise-floor level for frequency-differential band 0."
 )]
 #[wire_transient(
     bs_noise_start_value_balance,
+    domain = Numeric,
     doc = "5-bit initial absolute coupled-channel noise-floor balance (scaled by 2) for band 0."
 )]
 #[wire_transient(
     bs_codeword,
+    domain = Contextual,
     binary,
-    doc = "Huffman codeword from the selected SBR time/frequency level/balance table encoding a centered signed delta."
+    doc = "The envelope or noise type, amplitude resolution, coupling channel and differential direction select the Huffman table for this codeword."
 )]
 #[wire_computed(
     delta,
+    domain = Numeric,
     clause = "4.6.18",
     doc = "Signed Huffman-decoded differential step (centered around 0) from bs_codeword before applying the balance multiplier (2x for coupled balance, 1x for level)."
 )]
 #[wire_computed(
     scalefactor,
+    domain = Numeric,
     clause = "4.6.18",
     doc = "Reconstructed quantized SBR envelope or noise-floor index: initial start value * multiplier for frequency-coded band 0, or predictor + multiplier * delta mapped from the prior envelope/band grid."
 )]
@@ -141,23 +175,28 @@ use super::{
 )]
 #[wire_transient(
     bs_add_harmonic_flag,
+    domain = Flag,
     doc = "1-bit flag indicating per-band additional sinusoidal flags follow."
 )]
 #[wire_transient(
     bs_add_harmonic,
+    domain = Flag,
     doc = "1-bit flag enabling an additional synthesized sine component in this high-resolution SBR band."
 )]
 #[wire_transient(
     bs_extended_data,
+    domain = Flag,
     doc = "1-bit flag indicating an SBR extension container (such as Parametric Stereo) follows."
 )]
 #[wire_transient(
     bs_extension_size,
+    domain = Numeric,
     unit = "bytes",
     doc = "4-bit byte length of the SBR extension container (15 adds an 8-bit bs_esc_count)."
 )]
 #[wire_transient(
     bs_esc_count,
+    domain = Numeric,
     unit = "bytes",
     doc = "8-bit escape length added to bs_extension_size when bs_extension_size equals 15."
 )]
@@ -167,7 +206,8 @@ use super::{
 )]
 #[wire_transient(
     bs_extension_id,
-    note = "2 identifies EXTENSION_ID_PS (Parametric Stereo).",
+    values = SbrExtension,
+    note = "2 identifies parametric stereo and 3 identifies enhanced spectral band replication.",
     doc = "2-bit SBR extension type identifier."
 )]
 #[wire_scope(
@@ -178,11 +218,13 @@ use super::{
 )]
 #[wire_transient(
     reserved_extension,
+    domain = Opaque,
     binary,
-    doc = "Unrecognized or reserved SBR extension bits skipped to the end of the extension byte budget."
+    doc = "Unparsed payload of an SBR extension other than parametric stereo, through the end of the extension byte budget."
 )]
 #[wire_transient(
     bs_fill_bits,
+    domain = Reserved,
     binary,
     doc = "Trailing alignment bits padding the SBR extension container or sbr_extension_data() to a byte boundary."
 )]

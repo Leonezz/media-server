@@ -236,6 +236,28 @@ fn metadata_frame(
 }
 
 #[test]
+fn premix_compression_preserves_the_gap_in_table_e_1_6() {
+    for (code, label) in [(5, Some("83.3%")), (6, None), (7, Some("100%"))] {
+        let raw = metadata_frame(0, 0, 3, 2, |b| {
+            b.write_bit(true); // mixmdate
+            b.write_bits(2, 0).unwrap(); // no programme scales
+            b.write_bits(2, 1).unwrap(); // five premix control bits
+            b.write_bits(2, 0).unwrap();
+            b.write_bits(3, code).unwrap();
+            b.write_bits(3, 0).unwrap(); // no block, informational or additional metadata
+        });
+        let report = codec_ac3::Eac3Frame::inspect_slice(&raw);
+        report.parsed.unwrap().validate_crc().unwrap();
+        let scale = report
+            .tree
+            .find_by_path("body.bits.bsi.mixing.premixcmpscl")
+            .unwrap();
+        assert_eq!(scale.value, SyntaxValue::UInt(code));
+        assert_eq!(scale.value_info().map(|info| info.label), label);
+    }
+}
+
+#[test]
 fn short_syncframes_dual_mono_and_extension_have_independent_boundaries() {
     use codec_ac3::{Eac3Frame, Eac3StreamType};
     for (code, count) in [(0, 1), (1, 2), (2, 3), (3, 6)] {

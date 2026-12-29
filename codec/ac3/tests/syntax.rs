@@ -143,6 +143,58 @@ fn dac3_exact_bits_derived_layout_and_rejections() {
 }
 
 #[test]
+fn dac3_codes_are_resolved_only_from_complete_raw_bits() {
+    use wire_codec::{ValueDomain, ValueStatus};
+
+    let report = Ac3Config::inspect_slice(&[0x10, 0x3d, 0xa0]);
+    assert!(report.parsed.is_ok());
+    for (path, expected) in [
+        ("fscod", "48 kHz"),
+        ("bsid", "AC-3"),
+        ("bsmod", "Complete main"),
+        ("acmod", "3/2"),
+        ("bit_rate_code", "320 kbit/s"),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.value_info().unwrap().label, expected, "{path}");
+    }
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("reserved")
+            .unwrap()
+            .desc
+            .semantics
+            .domain,
+        Some(ValueDomain::Reserved)
+    );
+
+    // Table 4.2 assigns the same service code differently for mono and stereo.
+    for (second, acmod) in [(0xc9, 1), (0xd1, 2)] {
+        let service = Ac3Config::inspect_slice(&[0x11, second, 0xa0]);
+        assert_eq!(service.parsed.unwrap().acmod(), acmod);
+        let mode = service.tree.find_by_path("bsmod").unwrap();
+        assert_eq!(mode.value, SyntaxValue::UInt(7));
+        let info = mode.value_info().unwrap();
+        assert_eq!(info.label, "Voice-over or karaoke");
+        assert!(info.summary.unwrap().contains("acmod"));
+    }
+
+    let invalid = Ac3Config::inspect_slice(&[0xd0, 0x3d, 0xa0]);
+    assert!(invalid.parsed.is_err());
+    let fs = invalid.tree.find_by_path("fscod").unwrap();
+    assert_eq!(fs.status, NodeStatus::Invalid);
+    assert_eq!(fs.value_info().unwrap().status, ValueStatus::Reserved);
+
+    let short = Ac3Config::inspect_slice(&[0x10, 0x3d]);
+    assert!(short.parsed.is_err());
+    let rate = short.tree.find_by_path("bit_rate_code").unwrap();
+    assert_eq!(rate.status, NodeStatus::Truncated);
+    assert!(rate.value_info().is_none());
+    assert!(rate.desc.semantics.values.unwrap().lookup(19).is_none());
+}
+
+#[test]
 fn configuration_identity_excludes_bitrate_and_service_but_preserves_layout() {
     for (acmod, count) in [2, 1, 2, 3, 3, 4, 4, 5].into_iter().enumerate() {
         let cfg = Ac3Config::try_new(1, 8, 0, acmod as u8, false, 12).unwrap();
@@ -361,6 +413,14 @@ fn all_frame_size_codes_include_both_44100_word_counts() {
     ];
     for code in 0..38 {
         let idx = code / 2;
+        let label = format!("{} kbit/s", kbps[idx]);
+        let rate = Ac3Config::F
+            .bit_rate_code
+            .descriptor()
+            .semantics
+            .values
+            .unwrap();
+        assert_eq!(rate.lookup(idx as u64).unwrap().label, label);
         for (fs, bytes) in [
             (0, kbps[idx] * 4),
             (1, 2 * (short_words[idx] + code % 2)),
@@ -369,6 +429,13 @@ fn all_frame_size_codes_include_both_44100_word_counts() {
             let mut data = vec![0; bytes];
             data[..6].copy_from_slice(&[0x0b, 0x77, 0, 0, fs << 6 | code as u8, 0x40]);
             assert_eq!(Ac3Frame::peek_frame_len(&data).unwrap(), Some(bytes));
+            let report = Ac3Frame::inspect_slice(&data);
+            assert_eq!(report.parsed.unwrap().frame_size(), bytes);
+            let size = report.tree.find_by_path("frmsizecod").unwrap();
+            let info = size.value_info().unwrap();
+            assert_eq!(info.key, wire_codec::ValueKey::Exact(code as u64));
+            assert_eq!(info.label, label);
+            assert!(size.desc.semantics.values.unwrap().lookup(38).is_none());
             assert_eq!(
                 Ac3Frame::decode_exact(&data[..]).unwrap().frame_size(),
                 bytes
@@ -392,6 +459,15 @@ fn surround_and_stereo_have_distinct_conditional_bsi_fields() {
     coverage(&report.tree, data.len());
     field(&report.tree, "cmixlev", 51, 2, SyntaxValue::UInt(1));
     field(&report.tree, "surmixlev", 53, 2, SyntaxValue::UInt(1));
+    for (path, level) in [("cmixlev", "-4.5 dB"), ("surmixlev", "-6 dB")] {
+        let gain = report.tree.find_by_path(path).unwrap();
+        assert_eq!(gain.value_info().unwrap().label, level);
+        let codes = gain.desc.semantics.values.unwrap();
+        assert_eq!(
+            codes.lookup(3).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+    }
     field(&report.tree, "lfeon", 55, 1, SyntaxValue::Bool(true));
     assert!(report.tree.find_by_path("dsurmod").is_none());
 

@@ -97,6 +97,21 @@ fn sbr_uses_the_same_header_and_predictors_for_inspection_and_pcm() {
             assert_eq!(frame.sbr[0].bits, 50..154);
             let node = tree.find_by_path("sbr_header.bs_start_freq").unwrap();
             assert_eq!(node.value, SyntaxValue::UInt(13));
+            assert_eq!(
+                node.desc.semantics.domain,
+                Some(wire_codec::ValueDomain::Contextual)
+            );
+            assert!(node.value_info().is_none());
+            for (path, label) in [
+                ("extension_type", "EXT_SBR_DATA"),
+                ("sbr_header.bs_amp_res", "3 dB"),
+                ("sbr_grid[0].bs_frame_class", "FIXFIX"),
+                ("sbr_grid[0].bs_freq_res", "High"),
+                ("sbr_invf[0].band[0].bs_invf_mode", "Off"),
+            ] {
+                let field = tree.find_by_path(path).unwrap_or_else(|| panic!("{path}"));
+                assert_eq!(field.value_info().unwrap().label, label, "{path}");
+            }
             assert_eq!(node.span.start, BitPos::new(7, 0));
             assert_eq!(node.span.end, BitPos::new(7, 4));
             assert_eq!(tree.node_at_bit(BitPos::new(7, 2)), BitHit::Node(node.id));
@@ -396,7 +411,29 @@ fn explicit_and_implicit_parametric_stereo_have_the_same_pcm_and_source_ranges()
             assert_eq!(flag.span.start, BitPos::new(15, 7));
             assert_eq!(flag.value, SyntaxValue::Bool(true));
         }
+        if n == 1 {
+            assert!(ps.header);
+            let extension = tree.find_by_path("bs_extension_id").unwrap();
+            assert_eq!(extension.value_info().unwrap().label, "EXTENSION_ID_PS");
+            for (path, label) in [
+                ("ps_data.iid_mode", "Coarse, 20 bands"),
+                ("ps_data.icc_mode", "Mode A, 20 bands"),
+            ] {
+                let field = tree.find_by_path(path).unwrap();
+                assert_eq!(field.value_info().unwrap().label, label);
+                let table = field.desc.semantics.values.unwrap();
+                assert_eq!(
+                    table.lookup(6).unwrap().status,
+                    wire_codec::ValueStatus::Reserved
+                );
+                assert!(table.lookup(8).is_none());
+            }
+        }
         if n == 2 {
+            // The modes are inherited, so this frame has no new mode bits.
+            assert!(!ps.header);
+            assert!(tree.find_by_path("ps_data.iid_mode").is_none());
+            assert!(tree.find_by_path("ps_data.icc_mode").is_none());
             assert_eq!(ps.bits, 904..1013);
             assert_eq!(ps.iid_mode, Some(1));
             assert_eq!(ps.icc_mode, Some(1));

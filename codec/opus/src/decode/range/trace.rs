@@ -30,6 +30,7 @@ use wire_codec::{ArithmeticTrace, FieldSpec, ScopeSpec, SyntaxValue, WireSchema}
 )]
 #[wire_transient(
     termination_and_padding,
+    domain = Reserved,
     doc = "Remaining unused bits between the final normalized range-coded symbol and the raw-bit tail.",
     note = "May contain range-coder termination bits or trailing zero padding.",
     semantics = "4.1.2"
