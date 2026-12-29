@@ -59,9 +59,7 @@ fn replay_consumes_leading_b_updates_without_requiring_the_retired_gop() {
         .unwrap();
     assert!(matches!(
         decoder.decode(p, || false),
-        Err(VideoError::Missing {
-            syntax: "active sequence"
-        })
+        Err(VideoError::MissingSequence)
     ));
 }
 

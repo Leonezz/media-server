@@ -19,21 +19,34 @@ struct Auxiliary {
     fields: Option<ChromaRows>,
 }
 
-/// Chroma may be subsampled in the frame or separately in each field.
-/// Retain the sampling choice per coding region, without a motion map.
+/// A picture may interleave chroma throughout, or make the choice
+/// between frame and field sampling independently per coding region.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ChromaRows {
-    origin: (usize, usize),
-    tile: (usize, usize),
-    stride: usize,
-    mask: Vec<bool>,
+enum ChromaRows {
+    Interleaved,
+    Regions {
+        origin: (usize, usize),
+        tile: (usize, usize),
+        stride: usize,
+        mask: Vec<bool>,
+    },
 }
 
 impl ChromaRows {
     fn field(&self, x: usize, y: usize) -> bool {
-        let col = (x + self.origin.0) / self.tile.0;
-        let row = (y + self.origin.1) / self.tile.1;
-        self.mask[row * self.stride + col]
+        match self {
+            Self::Interleaved => true,
+            Self::Regions {
+                origin,
+                tile,
+                stride,
+                mask,
+            } => {
+                let col = (x + origin.0) / tile.0;
+                let row = (y + origin.1) / tile.1;
+                mask[row * stride + col]
+            }
+        }
     }
 }
 
@@ -264,6 +277,17 @@ impl VideoPlanes {
         })
     }
 
+    /// Whole-picture field sampling, starting at the top field. Each
+    /// field must have at least one visible chroma row. Unlike a cropped
+    /// region map, this layout needs no coding grid or padding.
+    pub fn with_interleaved_chroma(mut self) -> Result<Self, PlaneError> {
+        if self.layout != PlaneLayout::Yuv420 || self.height.div_ceil(2) < 2 {
+            return Err(PlaneError::ChromaRows);
+        }
+        self.auxiliary.get_or_insert_default().fields = Some(ChromaRows::Interleaved);
+        Ok(self)
+    }
+
     /// Associate alternate 4:2:0 rows with the corresponding field.
     /// The mask covers whole coding regions, including cropped padding.
     pub fn with_field_chroma(
@@ -292,7 +316,7 @@ impl VideoPlanes {
         {
             return Err(PlaneError::ChromaRows);
         }
-        self.auxiliary.get_or_insert_default().fields = Some(ChromaRows {
+        self.auxiliary.get_or_insert_default().fields = Some(ChromaRows::Regions {
             origin: (crop.x as usize, crop.y as usize),
             tile: (tw as usize, th as usize),
             stride: (w / tw) as usize,
@@ -312,7 +336,15 @@ impl VideoPlanes {
     #[inline]
     pub(super) fn chroma_row(&self, x: usize, y: usize, regular: usize) -> usize {
         if self.field_at(x, y) {
-            (regular & !1) + (y & 1)
+            let row = (regular & !1) + (y & 1);
+            // A 4k+2-line visible frame ends with a lone top-field chroma
+            // row. Extend the last visible bottom-field row at that edge.
+            // Never read coded padding or take chroma from the other field.
+            if row < self.height.div_ceil(2) as usize {
+                row
+            } else {
+                row - 2
+            }
         } else {
             regular
         }
@@ -433,6 +465,43 @@ mod tests {
                 assert_eq!(planes.chroma_row(x, y, y / 2), row);
                 let luma = planes.luma_row(x as u32, (row * 2) as u32) as usize;
                 assert_eq!(planes.chroma_row(x, luma, luma / 2), row);
+            }
+        }
+    }
+
+    #[test]
+    fn whole_field_chroma_round_trips_partial_bottom_groups_without_crossing_fields() {
+        for height in 1..=102u32 {
+            let h = height as usize;
+            let rows = h.div_ceil(2);
+            let result = VideoPlanes::try_from_wide(
+                (2, height),
+                PlaneLayout::Yuv420,
+                10,
+                [vec![0; 2 * h], vec![1; rows], vec![2; rows]],
+                || false,
+            )
+            .unwrap()
+            .with_interleaved_chroma();
+            if rows < 2 {
+                assert!(matches!(result, Err(PlaneError::ChromaRows)));
+                continue;
+            }
+            let p = result.unwrap();
+            for y in 0..h {
+                let row = p.chroma_row(1, y, y / 2);
+                assert!(row < rows);
+                assert_eq!(row % 2, y % 2);
+                let same_field = (0..rows)
+                    .filter(|r| r % 2 == y % 2)
+                    .nth(y / 4)
+                    .unwrap_or(rows - 2);
+                assert_eq!(row, same_field);
+            }
+            for row in 0..rows {
+                let y = p.luma_row(0, (2 * row) as u32) as usize;
+                assert!(y < h);
+                assert_eq!(p.chroma_row(0, y, y / 2), row);
             }
         }
     }

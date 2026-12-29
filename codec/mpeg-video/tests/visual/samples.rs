@@ -54,6 +54,42 @@ fn a_sequence_end_preserves_the_last_pictures_signal() {
 }
 
 #[test]
+fn recovery_replays_the_new_layer_with_its_inherited_object_only() {
+    let visual = syntax(0xb5, &[(1, 0), (4, 1), (1, 1), (3, 5), (1, 1), (1, 0)]);
+    let initial = sample(&[SEQUENCE, &visual, OBJECT, &vol()]);
+    let cfg = SampleDecoder::from_config(initial)
+        .unwrap()
+        .configuration()
+        .unwrap()
+        .clone();
+    let mut timeline = Timeline::after_gap(cfg.context());
+    let mut decoder = SampleDecoder::from_timeline(timeline.clone()).unwrap();
+    assert!(matches!(
+        decoder.decode(Bytes::from_static(FIRST), || false),
+        Err(VideoError::Missing {
+            syntax: "video_object_layer"
+        })
+    ));
+    assert!(decoder.configuration().is_none());
+    let raw = sample(&[&vol(), FIRST]);
+    let headers = check(&raw, timeline.context()).0;
+    let plan = timeline.advance(&headers).unwrap();
+    assert!(plan.resets_references());
+    assert_eq!(plan.configuration(), &cfg);
+    let picture = decoder.decode(raw, || false).unwrap();
+    assert_eq!(picture.configuration(), Some(&cfg));
+    assert_eq!(decoder.configuration(), timeline.configuration());
+    assert!(
+        picture
+            .configuration()
+            .unwrap()
+            .signal()
+            .unwrap()
+            .video_range
+    );
+}
+
+#[test]
 fn headers_keep_sample_coordinates_and_only_successful_sequence_end_deactivates() {
     let init = sample(&[&vol(), USER]);
     let raw = sample(&[&[0, 0], &init, GOV, USER, FIRST, USER]);

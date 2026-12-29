@@ -1664,12 +1664,104 @@ const H262_SEQUENCE: &[u8] =
 const VISUAL_VOL: &[u8] = b"\0\0\x01\x20\x08\xd4\x8d\x08\0\x65\x05\x04\x0c\x14\x18\x3f";
 const VISUAL_P: &[u8] = b"\0\0\x01\xb6\x53\xe0\xa4\x29";
 
+#[test]
+fn mp4v_h262_description_changes_never_reuse_references_or_an_unselected_sequence() {
+    use analyzer_inputs::indexed_h262_sample;
+    use mp4_formats::descriptors::ObjectTypeIndication::Mpeg2VisualMain;
+    const SEQUENCE: &[u8] =
+        b"\0\0\x01\xb3\x01\0\x10\x13\xff\xff\xe0\x18\0\0\x01\xb5\x14\x8a\0\x01\0\0";
+    const INTRA:&[u8]=b"\0\0\x01\0\0\x0f\xff\xf8\0\0\x01\xb5\x8f\xff\xf3\x41\x80\0\0\x01\x01\x1b\xf8\xfd\xf4\x0b\xcf\xdf\x40\xbe\x66\xfa\x88";
+    const PREDICTED:&[u8]=b"\0\0\x01\0\0\xd7\xff\xfb\x80\0\0\x01\xb5\x81\x1f\xf3\x41\x80\0\0\x01\x01\x1a\x98\0\x45\0\x11\x40\x04\x50\x01\x14\x02\x08\x01\xcc";
+    let entry = |config| {
+        let mut slot = mp4v_entry(Mpeg2VisualMain, config);
+        if let SampleEntry::Mp4v { visual, .. } = &mut slot {
+            *visual = VisualSampleEntryHeader::new(16, 16);
+        }
+        slot
+    };
+    for initialized in [false, true] {
+        let s = video_file(entry(Some(SEQUENCE)), &[INTRA, PREDICTED, INTRA], |stbl| {
+            alternate_slots(stbl, entry(initialized.then_some(SEQUENCE)))
+        });
+        let pictures = s
+            .frames
+            .iter()
+            .filter(|f| f.kind != FrameKind::Config)
+            .collect::<Vec<_>>();
+        let [a, b, c] = pictures.as_slice() else {
+            panic!()
+        };
+        for f in [a, c] {
+            let input = indexed_h262_sample(&s, f.id).unwrap();
+            assert_eq!(input.replay_anchor(), Some(f.id));
+            assert!(input.configuration().is_some());
+            let selected = s.mp4_record(f.id).unwrap().config.unwrap();
+            assert_eq!(
+                s.presentation()
+                    .sample_for_record(f.id)
+                    .unwrap()
+                    .configuration
+                    .map(|id| s.presentation().configuration(id).unwrap().record),
+                Some(selected)
+            );
+        }
+        assert_ne!(
+            s.mp4_record(a.id).unwrap().config,
+            s.mp4_record(c.id).unwrap().config
+        );
+        assert!(!b.is_corrupted, "{}", b.summary);
+        if initialized {
+            assert_eq!(b.kind, FrameKind::VideoDelta);
+            assert!(
+                indexed_h262_sample(&s, b.id)
+                    .unwrap()
+                    .replay_anchor()
+                    .is_none()
+            );
+        } else {
+            assert_eq!(b.kind, FrameKind::Unit);
+            assert!(indexed_h262_sample(&s, b.id).is_none());
+            assert!(
+                s.presentation()
+                    .sample_for_record(b.id)
+                    .unwrap()
+                    .configuration
+                    .is_none()
+            );
+        }
+    }
+}
+
 fn assert_vop_context(
     s: &analyzer_inputs::AnalysisSession,
     f: &analyzer_inputs::MediaFrame,
     active: bool,
 ) {
-    assert_eq!(f.kind, FrameKind::Unit);
+    assert_eq!(
+        f.kind,
+        if active {
+            FrameKind::VideoDelta
+        } else {
+            FrameKind::Unit
+        }
+    );
+    assert_eq!(
+        s.presentation().displays_for_record(f.id).count(),
+        usize::from(active)
+    );
+    if active {
+        let input = analyzer_inputs::indexed_visual_sample(s, f.id).unwrap();
+        assert!(input.replay_anchor().is_none());
+        assert_eq!(
+            input
+                .timeline()
+                .configuration()
+                .unwrap()
+                .combined()
+                .dimensions(),
+            (160, 96)
+        );
+    }
     assert_eq!(f.sub_units.len(), 1);
     let unit = s.sub_units_of(f.id)[0];
     assert_eq!(unit.byte_range, f.payload_range);
@@ -1750,7 +1842,14 @@ fn mp4v_reinspection_replays_the_selected_input_not_the_latest_layer() {
         assert!(!f.is_corrupted);
         assert_vop_context(&s, f, i != 4);
     }
-    assert!(s.presentation().actions().is_empty());
+    assert_eq!(s.presentation().pictures().len(), 3);
+    assert!(
+        s.presentation()
+            .sample_for_record(s.frames[6].id)
+            .unwrap()
+            .configuration
+            .is_none()
+    );
 }
 
 #[test]
@@ -1813,8 +1912,24 @@ fn mp4v_empty_sample_keeps_sample_metadata_and_diagnosis_at_both_anchors() {
 }
 
 #[test]
-fn mp4v_cannot_overwrite_an_earlier_preview_restriction() {
-    use analyzer_inputs::codecs::{AV2, MPEG2_VIDEO};
+fn mp4v_h262_repeated_description_headers_report_the_actual_picture_limit() {
+    let entry = mp4v_entry(ObjectTypeIndication::Mpeg2VisualMain, None);
+    let s = video_file(entry.clone(), &[H262_SEQUENCE, H262_SEQUENCE], |table| {
+        alternate_slots(table, entry)
+    });
+    let caps = s.track_capabilities(s.tracks[0].id).unwrap();
+    assert!(caps.demux_supported && caps.syntax_inspectable);
+    assert!(!caps.indexed && !caps.preview_compatible);
+    assert!(
+        matches!(&caps.reason,Some(TrackCapabilityReason::PreviewLimit(limit)) if limit.kind().as_str()=="h262_no_picture"),
+        "{:?}",
+        caps.reason
+    );
+}
+
+#[test]
+fn mp4v_preserves_hard_limits_but_replaces_a_provisional_header_only_status() {
+    use analyzer_inputs::codecs::{AV2, MPEG4_VISUAL};
     use mp4_formats::boxes::Av2SampleEntryKind::Au02;
     use mp4_formats::descriptors::ObjectTypeIndication::{Mpeg2VisualMain, Mpeg4Visual};
     let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
@@ -1823,7 +1938,7 @@ fn mp4v_cannot_overwrite_an_earlier_preview_restriction() {
         (
             mp4v_entry(Mpeg2VisualMain, None),
             H262_SEQUENCE,
-            MPEG2_VIDEO,
+            MPEG4_VISUAL,
         ),
     ] {
         let b = mp4v_entry(Mpeg4Visual, Some(VISUAL_VOL));
@@ -1832,18 +1947,22 @@ fn mp4v_cannot_overwrite_an_earlier_preview_restriction() {
         });
         let t = s.tracks[0].id;
         let caps = s.track_capabilities(t).unwrap();
-        assert_eq!(s.indexed_samples(t), usize::from(codec == AV2));
-        assert!(!caps.preview_compatible);
-        assert_eq!(
-            caps.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder { codec })
-        );
+        assert_eq!(s.indexed_samples(t), 1 + usize::from(codec == AV2));
+        if codec == AV2 {
+            assert!(!caps.preview_compatible);
+            assert_eq!(
+                caps.reason,
+                Some(TrackCapabilityReason::NoPreviewDecoder { codec })
+            );
+        } else {
+            assert!(caps.preview_compatible);
+            assert!(caps.reason.is_none());
+        }
     }
 }
 
 #[test]
 fn mp4v_descriptions_remain_inspectable_without_media() {
-    use analyzer_inputs::codecs::MPEG4_VISUAL;
     use mp4_formats::descriptors::ObjectTypeIndication::Mpeg4Visual;
     for declared in [false, true] {
         let samples = [VISUAL_P];
@@ -1862,14 +1981,13 @@ fn mp4v_descriptions_remain_inspectable_without_media() {
                 && !caps.preview_compatible,
             "{caps:?}"
         );
-        let reason = if declared {
-            TrackCapabilityReason::NoPreviewDecoder {
-                codec: MPEG4_VISUAL,
-            }
+        if declared {
+            assert!(
+                matches!(&caps.reason,Some(TrackCapabilityReason::PreviewLimit(limit)) if limit.kind().as_str()=="mpeg4_no_picture")
+            );
         } else {
-            TrackCapabilityReason::EmptyTrack
-        };
-        assert_eq!(caps.reason, Some(reason));
+            assert_eq!(caps.reason, Some(TrackCapabilityReason::EmptyTrack));
+        }
     }
 }
 
@@ -1895,7 +2013,7 @@ fn mp4v_an_in_band_vol_cannot_cross_a_no_dsi_slot_or_its_reselection() {
 }
 
 #[test]
-fn mp4v_header_only_slots_restrict_preview_in_either_order() {
+fn mp4v_picture_slots_keep_independent_preview_and_reference_contexts() {
     use mp4_formats::descriptors::ObjectTypeIndication::Mpeg4Visual;
     let idr = len_prefixed_idr();
     for first in [true, false] {
@@ -1909,19 +2027,15 @@ fn mp4v_header_only_slots_restrict_preview_in_either_order() {
         let t = s.tracks[0].id;
         let caps = s.track_capabilities(t).unwrap();
         assert!(
-            caps.indexed && !caps.preview_compatible && caps.syntax_inspectable,
+            caps.indexed && caps.preview_compatible && caps.syntax_inspectable,
             "{caps:?}"
         );
-        assert_eq!(
-            caps.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder {
-                codec: analyzer_inputs::codecs::MPEG4_VISUAL
-            })
-        );
-        assert_eq!(s.indexed_samples(t), if first { 1 } else { 2 });
-        for f in s.frames.iter().filter(|f| f.kind == FrameKind::Unit) {
+        assert!(caps.reason.is_none());
+        assert_eq!(s.indexed_samples(t), 3);
+        for f in s.frames.iter().filter(|f| {
+            f.codec == analyzer_inputs::codecs::MPEG4_VISUAL && f.kind != FrameKind::Config
+        }) {
             assert_vop_context(&s, f, true);
-            assert_eq!(s.presentation().displays_for_record(f.id).count(), 0);
         }
     }
 }
@@ -1957,10 +2071,15 @@ fn mp4v_keeps_family_and_initialization_per_selected_slot() {
                 && !caps.preview_compatible,
             "{caps:?}"
         );
-        assert!(matches!(
-            caps.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder { .. })
-        ));
+        let expected_limit = if swap {
+            "mpeg4_no_picture"
+        } else {
+            "h262_no_picture"
+        };
+        assert!(
+            matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit)) if limit.kind().as_str()==expected_limit),
+            "{caps:?}"
+        );
         assert_eq!(s.indexed_samples(t.id), 0);
         let desc = s.mp4_descriptions(t.id);
         assert_eq!(desc.len(), 2);
@@ -1978,7 +2097,11 @@ fn mp4v_keeps_family_and_initialization_per_selected_slot() {
         assert!(m4.range.start <= range.start && m4.range.end >= range.end);
         assert_eq!(s.source.slice(range.clone()).unwrap(), dsi);
         assert_eq!(s.frames.len(), if swap { 5 } else { 4 });
-        assert!(s.presentation().actions().is_empty());
+        assert_eq!(s.presentation().actions().len(), if swap { 2 } else { 1 });
+        assert!(s.presentation().actions().iter().all(|a| matches!(
+            a.kind,
+            analyzer_inputs::presentation::ActionKind::Configure(_)
+        )));
         assert!(s.presentation().pictures().is_empty());
         assert!(s.presentation().displays().is_empty());
         let samples: Vec<_> = s

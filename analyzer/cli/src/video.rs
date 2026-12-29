@@ -264,13 +264,30 @@ impl Request {
             self.clock.unwrap_or_default(),
         )?;
         #[cfg(feature = "deep-analysis")]
-        if matches!(self.operation, Operation::Motion | Operation::Refs)
-            && analyzer_decode::playback().video_probes(s, target.record)
-                == Some(analyzer_playback::VideoProbes::Intra)
         {
-            return Err(ProbeError::Unavailable(
-                "independently coded pictures have no motion or reference pictures",
-            ));
+            use analyzer_playback::VideoProbes;
+            match (
+                analyzer_decode::playback().video_probes(s, target.record),
+                self.operation,
+                self.mode.unwrap_or_default(),
+            ) {
+                (Some(VideoProbes::Intra), Operation::Motion | Operation::Refs, _) => {
+                    return Err(ProbeError::Unavailable(
+                        "independently coded pictures have no motion or reference pictures",
+                    ));
+                }
+                (
+                    Some(VideoProbes::PreviewOnly),
+                    Operation::Motion | Operation::Blocks | Operation::Trace,
+                    _,
+                )
+                | (Some(VideoProbes::PreviewOnly), Operation::Refs, Mode::Used) => {
+                    return Err(ProbeError::Unavailable(
+                        "the installed decoder does not provide prediction evidence",
+                    ));
+                }
+                _ => {}
+            }
         }
         if self.operation == Operation::Refs {
             return references::run(s, target, self);

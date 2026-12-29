@@ -218,10 +218,26 @@ flowchart TD
    its exact CodecID. The [MPEG header readers](inputs/src/video/mpeg.rs)
    inspect one bounded configuration, sample or lace at a time. A new
    description starts a new generation even without initialization bytes.
-   Part 2 records the incoming object and layer context in the parameter
-   timeline when it changes. A failed record keeps its input for inspection
-   and invalidates the next record's context. Header readers produce no
-   pictures, decoder actions or preview claims.
+   A failed record keeps its entry context for inspection. The
+   [Part 2 reader](inputs/src/video/mpeg/vop.rs) distinguishes header
+   context from a replayable layer. It records a pixel-free clock snapshot
+   before each coded VOP. Seeking restores the field rounding phase even
+   when the first B after the latest I has a different temporal distance.
+   The [H.262 reader](inputs/src/video/mpeg/picture.rs) saves the incoming
+   sequence and matrix state for a frame or complementary pair. Both
+   readers derive replay anchors from coded picture types. An orphan P
+   can expose syntax without supplying a restart. Header-only records
+   retain their byte ranges without creating pictures. The presentation index
+   uses the container clock and suppresses invisible output. A leading
+   B picture in an open group may require the previous group's anchor.
+   The [native provider](decode/src/mpeg.rs) uses bounded replay to
+   reconstruct the necessary I/P references and the selected picture.
+   Reference planes belong to the decoder and never enter the index.
+   [H.262 slice inspection](decode/src/mpeg/h262.rs) uses the same incoming
+   parameters without replaying pixels. It replaces one complete start-code
+   unit at a time, including the prefix. Other slices keep their opaque byte
+   ranges. The syntax binding distinguishes them from application data and
+   lets the workbench request another page by byte.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.

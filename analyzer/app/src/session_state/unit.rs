@@ -144,6 +144,15 @@ impl SessionState {
         let node = view.tree.get(id)?;
         let region = match node.value {
             SyntaxValue::OmittedRange { .. } => self.containing_unit(view, id)?,
+            // A new byte focus may open a separate, still opaque payload
+            // in the same unit. Other raw fields remain ordinary leaves.
+            SyntaxValue::BytesRange { .. }
+                if view.has_unit_pages() && view.unit_region(&self.session, id).is_none() =>
+            {
+                let region = self.containing_unit(view, id)?;
+                view.page_payload(&self.session, region.unit, id)
+                    .then_some(region)?
+            }
             // Some readers can only identify a bounded byte range until
             // its reference state is available. Require the same exact
             // indexed unit and registered provider as for a parsed group.
@@ -263,15 +272,19 @@ impl SessionState {
         }
         let node = &view.tree.nodes[hit.index()];
         let loaded = view.unit_loaded(region.unit);
-        if loaded
-            && !matches!(node.value, SyntaxValue::OmittedRange { .. })
-            && !(view.tree.output_budget_exhausted
-                && matches!(
-                    node.value,
-                    SyntaxValue::Group | SyntaxValue::BytesRange { .. }
-                ))
-        {
-            return false;
+        if loaded {
+            let reopen = match node.value {
+                SyntaxValue::OmittedRange { .. } => true,
+                SyntaxValue::BytesRange { .. } => {
+                    view.tree.output_budget_exhausted
+                        || view.page_payload(&self.session, region.unit, hit)
+                }
+                SyntaxValue::Group => view.tree.output_budget_exhausted,
+                _ => false,
+            };
+            if !reopen {
+                return false;
+            }
         }
         let reveal = restore.map_or(Reveal::Bit(pos), |f| Reveal::Restore(f.clone()));
         self.request_unit(region, if loaded { hit } else { region.branch }, reveal)

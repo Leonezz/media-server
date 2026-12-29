@@ -32,6 +32,8 @@ pub(crate) enum VideoParameters {
     Missing,
     Avc(Arc<AvcParameterSets>),
     Hevc(Arc<HevcParameterSets>),
+    H262(crate::video::H262Sample),
+    Vop(Arc<crate::video::VisualSample>),
     Visual(codec_mpeg_video::visual::Context),
 }
 
@@ -39,6 +41,7 @@ impl VideoParameters {
     pub(crate) fn visual(&self) -> codec_mpeg_video::visual::Context {
         match self {
             Self::Visual(layout) => *layout,
+            Self::Vop(input) => input.context(),
             _ => Default::default(),
         }
     }
@@ -69,6 +72,20 @@ pub(crate) struct SampleParameters(
 );
 
 impl SampleParameters {
+    /// Link a frozen parameter history to its matching picture producer.
+    /// This shares the exact context used at ingest, including sequence ends.
+    pub(crate) fn bind(&self, analyzers: &mut crate::TrackAnalyzers) {
+        use crate::ingest::presentation::{MpegVideo, Producers};
+        for (&(track, codec), timeline) in &self.0 {
+            if let Some(producer) = analyzers
+                .video_mut(codec)
+                .and_then(|p| (p as &mut dyn std::any::Any).downcast_mut::<Producers<MpegVideo>>())
+            {
+                producer.bind_parameters(track, timeline.clone());
+            }
+        }
+    }
+
     pub(crate) fn record(
         &mut self,
         track: crate::TrackId,
@@ -326,7 +343,9 @@ impl ParameterTimeline {
             (VideoParameters::Missing, VideoParameters::Missing) => true,
             (VideoParameters::Avc(a), VideoParameters::Avc(b)) => Arc::ptr_eq(a, b),
             (VideoParameters::Hevc(a), VideoParameters::Hevc(b)) => Arc::ptr_eq(a, b),
+            (VideoParameters::H262(a), VideoParameters::H262(b)) => a == b,
             (VideoParameters::Visual(a), VideoParameters::Visual(b)) => a == b,
+            (VideoParameters::Vop(a), VideoParameters::Vop(b)) => a == b,
             _ => false,
         };
         if !unchanged {
@@ -755,7 +774,10 @@ mod tests {
             [0, 1].map(|id| match params {
                 VideoParameters::Avc(sets) => sets.decoder_ebsp(id).is_some(),
                 VideoParameters::Hevc(sets) => sets.decoder_parameters(id).is_some(),
-                VideoParameters::Missing | VideoParameters::Visual(_) => false,
+                VideoParameters::H262(_)
+                | VideoParameters::Missing
+                | VideoParameters::Vop(_)
+                | VideoParameters::Visual(_) => false,
             })
         };
         for (kind, inspect_target, records) in [

@@ -17,7 +17,7 @@ use wire_codec::{InspectFocus, InspectReport};
 use crate::{
     errors::VideoIssue,
     intra,
-    video::{DecodePurpose, PictureDecoder},
+    video::{DecodePurpose, PictureDecoder, inspect_sample},
 };
 
 const SIDE: u32 = codec_jpeg::decode::BlockTrace::SIDE as u32;
@@ -141,7 +141,7 @@ pub(super) fn inspect_unit(
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InspectView, FrameError> {
-    intra::inspect(
+    inspect_sample(
         session,
         unit,
         focus,

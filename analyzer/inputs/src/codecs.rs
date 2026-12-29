@@ -89,6 +89,38 @@ pub(crate) fn avc_format() -> TrackCapabilityReason {
         "Native H.264 analysis requires 8–14 bits per sample with matching depths for jointly coded components",
     ))
 }
+const H262_HEADER_ONLY: Key = Key::literal("h262_no_picture");
+const VISUAL_HEADER_ONLY: Key = Key::literal("mpeg4_no_picture");
+
+pub(crate) fn mpeg_picture_required(codec: &CodecKind) -> Option<TrackCapabilityReason> {
+    let limit = match codec.id()? {
+        MPEG2_VIDEO_ID => PreviewLimit::new(
+            H262_HEADER_ONLY,
+            "No framed H.262 picture with an active sequence",
+        ),
+        MPEG4_VISUAL_ID => PreviewLimit::new(
+            VISUAL_HEADER_ONLY,
+            "No framed coded MPEG-4 Visual picture with an active layer",
+        ),
+        _ => return None,
+    };
+    Some(TrackCapabilityReason::PreviewLimit(limit))
+}
+
+pub(crate) fn mpeg_header_only(caps: &mut crate::TrackCapabilities, codec: &CodecKind) {
+    if !caps.indexed
+        && caps.demux_supported
+        && let Some(reason) = mpeg_picture_required(codec)
+    {
+        caps.reason = Some(reason);
+        caps.preview_compatible = false;
+    }
+}
+
+pub(crate) fn pending_mpeg_picture(reason: Option<&TrackCapabilityReason>) -> bool {
+    matches!(reason,Some(TrackCapabilityReason::PreviewLimit(limit)) if matches!(limit.kind(),H262_HEADER_ONLY|VISUAL_HEADER_ONLY))
+}
+
 const HEVC_BASE_LAYER: Key = Key::literal("unsupported_hevc_base_layer");
 const HEVC_FORMAT: Key = Key::literal("unsupported_hevc_format");
 

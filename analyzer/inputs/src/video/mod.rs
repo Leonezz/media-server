@@ -4,7 +4,8 @@
 mod av1;
 mod color;
 pub use color::{
-    av1_signal, h26x_signal, indexed_video_color, jpeg_signal, prores_signal, vp9_signal,
+    av1_signal, h26x_signal, h262_signal, indexed_video_color, jpeg_signal, prores_signal,
+    visual_signal, vp9_signal,
 };
 pub use mjpeg::{indexed_jpeg_image, indexed_jpeg_unit};
 pub use prores::{indexed_prores_header, prores_framing};
@@ -16,6 +17,7 @@ pub(crate) use elementary::av2_unit_len;
 mod mjpeg;
 mod mpeg;
 pub(crate) use mpeg::mpeg_headers;
+pub use mpeg::{H262Sample, VisualSample, indexed_h262_sample, indexed_visual_sample};
 mod nal;
 mod prores;
 pub use nal::{AvcUnit, avc_units, hevc_unit_bytes, supports_avc_preview_format};
@@ -69,6 +71,7 @@ pub(crate) struct Syntax {
     pub trace: fn(Bytes, &VideoParameters) -> Trace,
     // A shared configuration may be inspected without any track context.
     pub standalone: Option<fn(Bytes) -> Trace>,
+    pub contextual_payload: fn(&SyntaxNode, &SyntaxNode) -> bool,
 }
 
 impl Syntax {
@@ -88,6 +91,7 @@ impl Syntax {
             prefix: 0,
             trace,
             standalone: None,
+            contextual_payload: |_, _| false,
         }
     }
     pub fn profile(&self) -> SyntaxProfile {

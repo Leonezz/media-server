@@ -9,7 +9,7 @@ use codec_prores::{
 use tokio_util::bytes::Bytes;
 use wire_codec::{FieldSpec, Graft, InspectFocus, InspectReport, SyntaxTree, WireInspectWith};
 
-use crate::{errors::VideoIssue, intra};
+use crate::{errors::VideoIssue, video::inspect_sample};
 
 pub(crate) fn inspect_unit(
     session: &AnalysisSession,
@@ -17,7 +17,7 @@ pub(crate) fn inspect_unit(
     focus: Option<InspectFocus>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<InspectView, FrameError> {
-    intra::inspect(
+    inspect_sample(
         session,
         unit,
         focus,

@@ -67,6 +67,9 @@ pub(crate) enum VideoIssue {
     JpegInk(codec_jpeg::ColorInterpretation),
     #[error("JPEG sampling is not representable by native preview planes")]
     JpegSampling,
+    #[context(from = codec_mpeg_video::VideoError, diagnostic)]
+    #[error("Could not reconstruct MPEG video picture")]
+    MpegVideo,
     #[context(from = codec_prores::ProResError, diagnostic)]
     #[error("Could not reconstruct ProRes frame")]
     ProRes,
@@ -203,6 +206,7 @@ impl Diagnostic for VideoIssue {
             Self::JpegColor => reason!("jpeg.ambiguous_color"),
             Self::JpegInk(_) => reason!("jpeg.unsupported_color"),
             Self::JpegSampling => reason!("jpeg.unsupported_sampling"),
+            Self::MpegVideo(source) => source.diagnostic_or("mpeg_video.decoder"),
             Self::ProRes(source) => source.diagnostic_or("prores.decoder"),
         })
     }

@@ -135,6 +135,26 @@ fn binding_retains_source_colour_and_object_version_across_a_bare_layer() {
     assert_eq!(headers.context(), next.context());
     assert!(next.layer().identifier.is_none());
     assert_eq!(next.combined().dimensions(), (160, 96));
+    let standalone = check(&[INHERITED, USER].concat(), cfg.context()).0;
+    assert_eq!(
+        Configuration::in_band(&standalone).unwrap().as_ref(),
+        Some(next)
+    );
+    assert!(Configuration::from_headers(&standalone).is_err());
+    // A reader with header context but no replay layer must bind a new
+    // VOL, even when the old layout still describes the following VOP.
+    let mut restart = Timeline::after_gap(cfg.context());
+    let old = check(I, cfg.context()).0;
+    assert!(matches!(
+        restart.advance(&old),
+        Err(VideoError::Missing {
+            syntax: "video_object_layer"
+        })
+    ));
+    assert!(restart.configuration().is_none());
+    let bound = restart.advance(&headers).unwrap();
+    assert!(bound.resets_references());
+    assert_eq!(bound.configuration(), next);
     for prefix in [SEQUENCE, VISUAL] {
         let raw = [prefix, VOL, I].concat();
         let headers = check(&raw, cfg.context()).0;
@@ -193,6 +213,7 @@ fn header_inspection_accepts_more_than_a_single_picture_plan() {
     ] {
         let headers = check(&raw, Context::default()).0;
         assert!(Configuration::from_headers(&headers).is_err());
+        assert_eq!(Configuration::in_band(&headers).unwrap(), None);
     }
     for raw in [
         [I, END, USER].concat(),

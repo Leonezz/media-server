@@ -1,9 +1,61 @@
 use crate::{errors::VideoIssue, prediction::Capture};
-use analyzer_core::{AnalysisSession, FrameId, FrameKind, MediaFrame, TrackKind};
+use analyzer_core::{
+    AnalysisSession, ByteBacking, FrameId, FrameKind, InspectView, MediaFrame, SubUnit, TrackKind,
+};
 pub(crate) use analyzer_playback::DecodePurpose;
 use analyzer_playback::{
     ColorConversion, DecodeState, DecodedVideoFrame, DefaultMatrix, FrameError, PredictionError,
 };
+use tokio_util::bytes::Bytes;
+use wire_codec::{InspectFocus, SyntaxTree};
+
+/// A complete picture owns exactly its indexed payload. A codec may
+/// refine the tree and annotate a damaged picture, but cannot substitute
+/// another byte domain or extend the record to complete a truncated field.
+pub(super) fn inspect_sample(
+    session: &AnalysisSession,
+    unit: &SubUnit,
+    focus: Option<InspectFocus>,
+    cancelled: &mut dyn FnMut() -> bool,
+    expand: impl FnOnce(
+        &Bytes,
+        Option<usize>,
+        &mut dyn FnMut() -> bool,
+    ) -> Result<(SyntaxTree, Option<FrameError>), VideoIssue>,
+) -> Result<InspectView, VideoIssue> {
+    if cancelled() {
+        return Err(VideoIssue::Cancelled);
+    }
+    let owner = session.frame(unit.frame_id).ok_or("Missing picture")?;
+    if session.sub_unit(unit.id) != Some(unit)
+        || !owner.sub_units.contains(&unit.id)
+        || unit.byte_range != owner.payload_range
+    {
+        return Err("Mismatched picture unit".into());
+    }
+    let offset = match focus {
+        None => None,
+        Some(InspectFocus::Byte(n)) if n < unit.byte_range.len() => Some(n),
+        _ => return Err("Invalid picture byte focus".into()),
+    };
+    let bytes = session.source.slice_bytes(unit.byte_range.clone())?;
+    let (tree, diagnostic) = expand(&bytes, offset, cancelled)?;
+    if cancelled() {
+        return Err(VideoIssue::Cancelled);
+    }
+    Ok(InspectView::new(
+        session,
+        unit.inspect_target,
+        &unit.label,
+        ByteBacking::StreamSlice {
+            layer_range: unit.byte_range.clone(),
+            outer_range: owner.byte_range.clone(),
+        },
+        bytes,
+        tree,
+        diagnostic.map(|error| error.summary().to_owned()),
+    ))
+}
 
 pub(super) fn h26x_color(signal: Option<codec_h26x::VideoSignal>) -> ColorConversion {
     ColorConversion::new(

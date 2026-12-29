@@ -178,6 +178,38 @@ mod tests {
     }
 
     #[test]
+    fn h262_reopens_another_slice_without_treating_user_data_as_coded_video() {
+        use wire_codec::BitPos;
+        let bytes = include_bytes!("../../../decode/tests/h262-slices.mkv");
+        let session = Inputs::from_bytes("slices.mkv", bytes.to_vec().into(), None).unwrap();
+        let id = session.frames[1].sub_units[0];
+        let mut engine = WorkspaceEngine::new(vec![("slices".into(), None, session)])
+            .0
+            .with_playback(analyzer_decode::playback());
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::SubUnit(id),
+        });
+        let mut worker = UnitWorker::default();
+        // A new arena replaces the same page on every change of slice.
+        for byte in [59, 85, 72] {
+            let pos = BitPos::new(byte, 2);
+            engine.reduce(AppCommand::SelectBit(pos));
+            assert!(engine.active_tab().unit_job().is_some(), "byte {byte}");
+            assert!(worker.poll(&mut engine).unwrap());
+            finish(&mut worker, &mut engine);
+            let tab = engine.active_tab();
+            assert_eq!(tab.selection.selected_bit(), Some(pos));
+            let view = tab.inspect_view.as_ref().unwrap();
+            let scale = view.tree.find_by_path("data.quantiser_scale_code").unwrap();
+            assert_eq!(scale.span.start, BitPos::new(byte, 0));
+            assert_eq!(tab.selection.selected_node_id, Some(scale.id));
+            engine.reduce(AppCommand::SelectBit(BitPos::new(26, 0)));
+            assert!(engine.active_tab().unit_job().is_none());
+        }
+    }
+
+    #[test]
     fn exact_bit_survives_a_new_arena_and_enter_cancels_from_bytes() {
         use crossterm::event::KeyCode::Enter;
         let mut engine = open();

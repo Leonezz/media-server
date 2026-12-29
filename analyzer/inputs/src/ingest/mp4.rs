@@ -965,15 +965,6 @@ struct Captured {
     damaged: bool,
 }
 
-// The inventory may describe an unused first slot. Once a sample has
-// established a restriction, even a header-only unit must retain it.
-fn has_selected_media(caps: &crate::TrackCapabilities) -> bool {
-    caps.indexed
-        || matches!(
-            &caps.reason, Some(crate::TrackCapabilityReason::NoPreviewDecoder { codec }) if video::mpeg_headers(codec)
-        )
-}
-
 impl Track {
     fn index_record(
         &mut self,
@@ -1053,7 +1044,7 @@ impl Track {
             // interpreted media sample establishes the track's usable capabilities.
             capabilities.demux_supported = true;
             capabilities.syntax_inspectable = true;
-            if capabilities.reason.is_none() || !has_selected_media(capabilities) {
+            if capabilities.reason.is_none() || !capabilities.indexed {
                 // Only configurations actually used by media constrain preview.
                 let config = record
                     .config
@@ -1075,16 +1066,8 @@ impl Track {
         {
             if indexed.codec == crate::codecs::HEVC {
                 super::note_hevc_auxiliary(&mut info.capabilities);
-            } else if video::mpeg_headers(&indexed.codec) {
-                let caps = &mut info.capabilities;
-                if !has_selected_media(caps)
-                    || crate::codecs::hevc_provisional(caps.reason.as_ref())
-                {
-                    caps.reason = Some(crate::TrackCapabilityReason::NoPreviewDecoder {
-                        codec: indexed.codec.clone(),
-                    });
-                }
-                caps.preview_compatible = false;
+            } else {
+                crate::codecs::mpeg_header_only(&mut info.capabilities, &indexed.codec);
             }
         }
         if indexed.kind == FrameKind::VideoKey {

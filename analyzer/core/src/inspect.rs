@@ -83,6 +83,16 @@ pub trait Inspector {
     ) -> Option<crate::SubUnitKind> {
         None
     }
+    /// A bounded payload inside a contextual page that the unit reader can
+    /// open by byte. Unlike an omitted group, it has not been validated yet.
+    fn contextual_payload(
+        &self,
+        _target: InspectTarget,
+        _parent: &wire_codec::SyntaxNode,
+        _field: &wire_codec::SyntaxNode,
+    ) -> bool {
+        false
+    }
     fn unit(&self, _kind: crate::SubUnitKind) -> UnitProfile {
         UnitProfile::default()
     }
