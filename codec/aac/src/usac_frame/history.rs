@@ -101,11 +101,11 @@ impl<'a> FrameContext<'a> {
         }
     }
 
-    pub(super) fn sbr(self, index: usize) -> Option<super::SbrParameters> {
+    pub(super) fn sbr(self, index: usize) -> Option<&'a super::SbrPrefix> {
         let FrameElement::Channel { sbr: Some(sbr), .. } = self.previous.get(index)? else {
             return None;
         };
-        sbr.update.parameters()
+        Some(sbr)
     }
 
     pub(super) fn core(self, index: usize) -> CoreContext<'a> {

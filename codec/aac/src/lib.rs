@@ -5,6 +5,7 @@ pub mod decode;
 pub mod errors;
 pub mod mpeg4_configuration;
 pub mod raw_data_block;
+mod sbr;
 mod transform;
 pub mod usac_frame;
 

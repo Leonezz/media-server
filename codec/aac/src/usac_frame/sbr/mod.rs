@@ -1,7 +1,9 @@
 //! USAC eSBR control syntax, immediately after the core of an SCE or CPE.
 //! SBR channel count depends on the configured MPS mode, independently
 //! of the number of core channels and the final speaker layout.
+mod grid;
 mod header;
+pub use grid::{PvcGrid, PvcLength, SbrGrid, SbrTiming};
 pub use header::{HeaderSource, PvcMode, SbrHeader, SbrInfo, SbrParameters, SbrUpdate};
 
 use super::{AACCodecError, AACCodecResult, ChannelSlot, position};
@@ -98,6 +100,9 @@ pub struct SbrPrefix {
     pub update: SbrUpdate,
     #[wire(skip)]
     pub channels: SbrChannels,
+    /// None only when an omitted PVC mode prevents locating the grid.
+    #[wire(skip)]
+    pub timing: Option<SbrTiming>,
 }
 
 impl SbrPrefix {
@@ -168,12 +173,17 @@ impl SbrPrefix {
         b: &mut impl MsbBitCursor,
         slot: SbrSlot,
         independent: bool,
-        previous: Option<SbrParameters>,
+        previous: Option<&Self>,
         end: usize,
     ) -> AACCodecResult<Self> {
         let start = position(b, end);
         let config = slot.config();
-        let update = Self::update(b, config, independent, previous)?;
+        let update = Self::update(
+            b,
+            config,
+            independent,
+            previous.and_then(|p| p.update.parameters()),
+        )?;
         let channels = if !slot.stereo() {
             SbrChannels::Single(Self::patching(b, config, 0)?)
         } else if b.bit(Self::F.bs_coupling)? {
@@ -181,7 +191,9 @@ impl SbrPrefix {
         } else {
             SbrChannels::Separate([Self::patching(b, config, 0)?, Self::patching(b, config, 1)?])
         };
+        let timing = SbrTiming::read(b, slot, update, channels, independent, previous)?;
         Ok(Self {
+            timing,
             bits: start..position(b, end),
             slot,
             update,

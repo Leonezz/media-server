@@ -14,7 +14,7 @@ fn controls(frame: &UsacFrame) -> &SbrPrefix {
 fn independent_pvc_uses_the_configured_header_and_explicit_pitch() {
     let (u, t) = checked(PVC, FIRST);
     let s = controls(&u);
-    assert_eq!(s.bits, 21..40);
+    assert_eq!(s.bits, 21..46);
     let h = s.effective_header().unwrap();
     assert_eq!((h.bs_start_freq, h.bs_stop_freq), (5, 9));
     assert!(h.extra1.is_none() && h.extra2.is_none());
@@ -39,20 +39,20 @@ fn independent_pvc_uses_the_configured_header_and_explicit_pitch() {
         }))
     );
     assert_eq!(u.end, FrameEnd::Sbr);
-    assert_eq!(u.elements[0].bits(), 1..40);
-    assert_eq!(u.tail(), 40..48);
+    assert_eq!(u.elements[0].bits(), 1..46);
+    assert_eq!(u.tail(), 46..48);
     assert!(t.find_by_path("sbr_info_present").is_none());
     span(&t, "sbr_info.bs_xover_band", 22, 26);
     span(&t, "sbr_info.bs_pvc_mode", 27, 29);
     span(&t, "sbr_use_dflt_header", 29, 30);
     span(&t, "patching[0].sbr_pitch_in_bins", 33, 40);
-    span(&t, "sbr_data", 40, 48);
+    span(&t, "sbr_data", 46, 48);
 }
 
 const STEREO: &[u8] = &[0x1b, 0x10, 0x24, 0x59, 0x00];
-const REUSE: &[u8] = &[0x00, 0x00, 0x01, 0x51];
-const CHANGE: &[u8] = &[0x00, 0x00, 0x02, 0x11, 0xa8, 0x80];
-const FULL: &[u8] = &[0x00, 0x00, 0x03, 0x90, 0x53, 0xf9, 0x6c, 0x28, 0x80];
+const REUSE: &[u8] = &[0x00, 0x00, 0x01, 0x00, 0x00];
+const CHANGE: &[u8] = &[0x00, 0x00, 0x02, 0x11, 0x80, 0x00];
+const FULL: &[u8] = &[0x00, 0x00, 0x03, 0x90, 0x53, 0xf9, 0x6c, 0x00, 0x00];
 
 #[test]
 fn dependent_updates_preserve_only_known_fields() {
@@ -137,7 +137,7 @@ fn explicit_replacement_carries_both_groups_until_another_header() {
 fn coupling_selects_one_patching_record_instead_of_two() {
     let (separate, t) = checked(
         STEREO,
-        &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x05, 0x10],
+        &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x00, 0x00, 0x00],
     );
     assert_eq!(
         controls(&separate).channels,
@@ -153,7 +153,10 @@ fn coupling_selects_one_patching_record_instead_of_two() {
     span(&t, "bs_coupling", 48, 49);
     span(&t, "patching[0].sbr_patching_mode", 49, 50);
     span(&t, "patching[1].sbr_pitch_in_bins", 53, 60);
-    let (coupled, t) = checked(STEREO, &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa5, 0x10]);
+    let (coupled, t) = checked(
+        STEREO,
+        &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00],
+    );
     assert_eq!(
         controls(&coupled).channels,
         SbrChannels::Coupled(Patching::Harmonic(HarmonicPatching {
@@ -162,7 +165,7 @@ fn coupling_selects_one_patching_record_instead_of_two() {
         }))
     );
     assert!(t.find_by_path("patching[1]").is_none());
-    span(&t, "sbr_data", 52, 64);
+    span(&t, "sbr_data", 57, 72);
 }
 
 #[test]
@@ -171,7 +174,7 @@ fn residual_pairs_use_their_sbr_layout_even_with_two_core_channels() {
     // stereo config 3 carries two. Bit 48 changes meaning with the layout.
     let mono = &[0x1b, 0x10, 0x24, 0x59, 0x22, 0x00, 0x04];
     let stereo = &[0x1b, 0x10, 0x24, 0x59, 0x32, 0x00, 0x04];
-    let data = &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa5, 0x10];
+    let data = &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00];
     let (one, t) = checked(mono, data);
     assert_eq!(
         controls(&one).channels,
@@ -207,7 +210,7 @@ fn the_decisive_sbr_field_reports_reserved_pvc_or_truncation() {
     for (bytes, field) in [
         (&FIRST[..3], "sbr_info.bs_xover_band"),
         (&FIRST[..4], "patching[0].sbr_pitch_in_bins_flag"),
-        (&FIRST[..5], "sbr_data"),
+        (&FIRST[..5], "sbr_grid[0].bs_noise_position"),
         (&FULL[..4], "sbr_use_dflt_header"),
         (&FULL[..5], "sbr_header.bs_stop_freq"),
         (&FULL[..6], "extra2.bs_limiter_bands"),
@@ -220,5 +223,230 @@ fn the_decisive_sbr_field_reports_reserved_pvc_or_truncation() {
         assert_eq!(node.status, NodeStatus::Truncated);
         assert_eq!(node.span.end, BitPos::from_byte(bytes.len()));
         assert_eq!(t.diagnostics[0].node_id, node.id);
+    }
+}
+
+const ENVELOPE: &[u8] = &[0x1b, 0x08, 0x00, 0x59, 0x00];
+
+fn timing(frame: &UsacFrame) -> &SbrTiming {
+    controls(frame).timing.as_ref().unwrap()
+}
+
+fn envelope(frame: &UsacFrame) -> &EnvelopeGrid {
+    let SbrGrid::Envelope(grid) = &timing(frame).grids[0] else {
+        panic!()
+    };
+    grid
+}
+
+#[test]
+fn eight_fixed_envelopes_share_one_resolution_and_infer_the_first_flags() {
+    // Independent FD core, default SBR header, then FIXFIX 11 1 and 1010101 1.
+    let (frame, t) = checked(ENVELOPE, &[0x80, 0x00, 0x04, 0x13, 0xd5, 0x80, 0x00]);
+    let grid = envelope(&frame);
+    assert_eq!(grid.frame_class(), FrameClass::FixFix);
+    assert_eq!(grid.fixed_exponent(), Some(3));
+    assert_eq!(grid.high_resolution(), &[true; 8]);
+    assert_eq!(grid.borders(), [0, 2, 4, 6, 8, 10, 12, 14, 16]);
+    assert_eq!((grid.middle(), grid.attack()), (4, None));
+    let dt = &timing(&frame).coding[0];
+    assert_eq!(
+        dt.envelope(),
+        &[false, true, false, true, false, true, false, true]
+    );
+    assert_eq!(dt.noise(), &[false, true]);
+    span(&t, "sbr_grid[0].bs_num_env", 30, 32);
+    span(&t, "sbr_grid[0].bs_freq_res", 32, 33);
+    assert!(t.find_by_path("sbr_dtdf[0].envelope[0]").is_none());
+    span(&t, "sbr_dtdf[0].envelope[1].bs_df_env", 33, 34);
+    span(&t, "sbr_dtdf[0].noise[1].bs_df_noise", 40, 41);
+    assert_eq!(frame.tail(), 41..56);
+}
+
+#[test]
+fn variable_grids_keep_wire_order_for_steps_and_time_order_for_resolution() {
+    let (frame, t) = checked(ENVELOPE, &[0x80, 0x00, 0x04, 0x16, 0x8a, 0xd4, 0x00]);
+    let g = envelope(&frame);
+    assert_eq!(g.frame_class(), FrameClass::FixVar);
+    assert_eq!(g.leading(), None);
+    assert_eq!(g.trailing(), Some((2, &[0, 2][..])));
+    assert_eq!(g.borders(), [0, 10, 16, 18]);
+    assert_eq!((g.pointer(), g.attack(), g.middle()), (Some(2), Some(2), 2));
+    assert_eq!(g.high_resolution(), &[false, true, true]);
+    span(&t, "sbr_grid[0].relative[1].bs_rel_bord_1", 36, 38);
+    span(&t, "sbr_grid[0].resolution[2].bs_freq_res", 40, 41);
+    span(&t, "sbr_grid[0].resolution[0].bs_freq_res", 42, 43);
+
+    let (frame, t) = checked(ENVELOPE, &[0x80, 0x00, 0x04, 0x1b, 0x84, 0x50, 0x00]);
+    let g = envelope(&frame);
+    assert_eq!(g.frame_class(), FrameClass::VarFix);
+    assert_eq!(g.leading(), Some((3, &[0, 1][..])));
+    assert_eq!(g.trailing(), None);
+    assert_eq!(g.borders(), [3, 5, 9, 16]);
+    assert_eq!((g.pointer(), g.attack(), g.middle()), (Some(0), None, 1));
+    span(&t, "sbr_grid[0].resolution[0].bs_freq_res", 40, 41);
+
+    let (frame, t) = checked(ENVELOPE, &[0x80, 0x00, 0x04, 0x1d, 0x99, 0x18, 0xac, 0x00]);
+    let g = envelope(&frame);
+    assert_eq!(g.frame_class(), FrameClass::VarVar);
+    assert_eq!(g.leading(), Some((1, &[1][..])));
+    assert_eq!(g.trailing(), Some((2, &[0, 1][..])));
+    assert_eq!(g.borders(), [1, 5, 12, 16, 18]);
+    assert_eq!((g.pointer(), g.attack(), g.middle()), (Some(4), Some(1), 1));
+    span(&t, "sbr_grid[0].relative[0].bs_rel_bord_0", 38, 40);
+    span(&t, "sbr_grid[0].relative[1].bs_rel_bord_1", 40, 42);
+    span(&t, "sbr_grid[0].bs_pointer", 44, 47);
+    assert_eq!(frame.tail(), 55..64);
+}
+
+#[test]
+fn a_coupled_pair_shares_the_grid_but_signals_both_sets_of_directions() {
+    let (frame, t) = checked(
+        STEREO,
+        &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa1, 0xc8, 0x00],
+    );
+    let s = timing(&frame);
+    assert_eq!(s.grids.len(), 1);
+    assert_eq!(s.coding.len(), 2);
+    assert_eq!(s.coding[0].envelope(), &[false, true]);
+    assert_eq!(s.coding[0].noise(), &[false, false]);
+    assert_eq!(s.coding[1].envelope(), &[false, false]);
+    assert_eq!(s.coding[1].noise(), &[false, true]);
+    assert!(t.find_by_path("sbr_grid[1]").is_none());
+    span(&t, "sbr_dtdf[1].envelope[1].bs_df_env", 59, 60);
+    span(&t, "sbr_dtdf[1].noise[1].bs_df_noise", 60, 61);
+
+    let (frame, t) = checked(
+        STEREO,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x00, 0x16, 0xc0, 0x00,
+        ],
+    );
+    let s = timing(&frame);
+    assert_eq!(s.grids.len(), 2);
+    assert_eq!(s.coding[0].envelope(), &[false]);
+    assert_eq!(s.coding[1].envelope(), &[false, true, false, true]);
+    span(&t, "sbr_grid[1].bs_frame_class", 65, 67);
+    span(&t, "sbr_dtdf[1].envelope[1].bs_df_env", 70, 71);
+}
+
+#[test]
+fn pvc_trailing_codes_are_self_delimiting_and_limit_the_next_split() {
+    for (last, code, end, width) in [
+        (0, PvcLength::Zero, 16, 1),
+        (8, PvcLength::One, 17, 3),
+        (10, PvcLength::Two, 18, 3),
+        (12, PvcLength::Three, 19, 3),
+    ] {
+        let mut bytes = FIRST.to_vec();
+        bytes[5] = last;
+        let (frame, t) = checked(PVC, &bytes);
+        let SbrGrid::Pvc(grid) = &timing(&frame).grids[0] else {
+            panic!()
+        };
+        assert_eq!((grid.bs_var_len_hf, grid.end()), (code, end));
+        span(&t, "sbr_grid[0].bs_var_len_hf", 44, 44 + width);
+        assert_eq!(timing(&frame).coding[0].noise(), &[false]);
+        assert_eq!(frame.tail(), 44 + width..48);
+    }
+
+    let (previous, _) = checked(PVC, &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0x0c, 0x00]);
+    let (frame, t) = after(PVC, &previous, &[0x00, 0x00, 0x01, 0x4b, 0x80, 0x00]);
+    let SbrGrid::Pvc(grid) = &timing(&frame).grids[0] else {
+        panic!()
+    };
+    assert_eq!(
+        (grid.start, grid.bs_noise_position, grid.end()),
+        (Some(3), 4, 18)
+    );
+    assert!(timing(&frame).coding[0].envelope().is_empty());
+    assert_eq!(timing(&frame).coding[0].noise(), &[true, true]);
+    span(&t, "sbr_dtdf[0].noise[0].bs_df_noise", 31, 32);
+    let cfg = UsacConfig::decode_exact(PVC).unwrap();
+    let (_, t) = rejected_with(
+        FrameContext::new(&cfg).with_previous(&previous),
+        &[0x00, 0x00, 0x01, 0x20, 0x00],
+    );
+    let split = t.find_by_path("sbr_grid[0].bs_noise_position").unwrap();
+    assert_eq!(split.status, NodeStatus::Invalid);
+    assert_eq!(t.diagnostics[0].node_id, split.id);
+}
+
+#[test]
+fn only_a_missing_pvc_choice_stops_before_the_grid() {
+    let (frame, t) = checked(PVC, REUSE);
+    assert_eq!(frame.end, FrameEnd::NeedsPreviousSbrInfo);
+    assert!(controls(&frame).timing.is_none());
+    assert!(t.find_by_path("previous_sbr_info_missing").is_some());
+    assert!(t.find_by_path("sbr_grid[0]").is_none());
+    span(&t, "sbr_data", 24, 40);
+    let (frame, t) = checked(&[0x1b, 0x08, 0x04, 0x59, 0x00], REUSE);
+    assert_eq!(frame.end, FrameEnd::Sbr);
+    assert!(t.find_by_path("previous_sbr_info_missing").is_none());
+    span(&t, "sbr_grid[0].bs_frame_class", 24, 26);
+    span(&t, "sbr_dtdf[0].envelope[0].bs_df_env", 29, 30);
+}
+
+#[test]
+fn invalid_counts_pointers_crossings_and_truncation_stop_on_the_decisive_field() {
+    for (cfg, data, path, status) in [
+        (
+            ENVELOPE,
+            [0x80, 0x00, 0x04, 0x18, 0x4c].as_slice(),
+            "bs_pointer",
+            NodeStatus::Invalid,
+        ),
+        (
+            ENVELOPE,
+            &[0x80, 0x00, 0x04, 0x1c, 0x38],
+            "bs_num_rel_1",
+            NodeStatus::Invalid,
+        ),
+        (
+            ENVELOPE,
+            &[0x80, 0x00, 0x04, 0x1c, 0x17, 0xc0],
+            "relative[1].bs_rel_bord_1",
+            NodeStatus::Invalid,
+        ),
+        (
+            ENVELOPE,
+            &[0x80, 0x00, 0x04, 0x13],
+            "bs_freq_res",
+            NodeStatus::Truncated,
+        ),
+        (
+            ENVELOPE,
+            &[0x80, 0x00, 0x04, 0x13, 0xd5],
+            "noise[1].bs_df_noise",
+            NodeStatus::Truncated,
+        ),
+        (
+            PVC,
+            &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0x0e],
+            "bs_var_len_hf",
+            NodeStatus::Invalid,
+        ),
+        (
+            PVC,
+            &[0x00, 0x00, 0x02, 0x01, 0x41],
+            "bs_var_len_hf",
+            NodeStatus::Truncated,
+        ),
+        (
+            PVC,
+            &[0x80, 0x00, 0x04, 0x15, 0x04],
+            "sbr_data",
+            NodeStatus::Truncated,
+        ),
+    ] {
+        let (_, t) = rejected(cfg, data);
+        let node = t
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(node.status, status, "{path}");
+        assert_eq!(t.diagnostics[0].node_id, node.id, "{path}");
+        if status == NodeStatus::Truncated {
+            assert_eq!(node.span.end, BitPos::from_byte(data.len()), "{path}");
+        }
     }
 }

@@ -1349,8 +1349,13 @@ After a complete core, eSBR selects its own channel count from the configured
 stereo mode. The reader follows the info and header updates, coupling and
 harmonic patching fields. Configured defaults require an explicit selection.
 A cold read can retain new info while the prior header remains unknown.
-A different SBR tool configuration breaks continuity. The SBR grid and
-remaining payload, including any MPS data and later slots, stay opaque.
+A different SBR tool configuration breaks continuity. AAC and USAC share
+the envelope grid and differential flag reader. Only USAC accepts eight
+fixed envelopes. A coupled pair has one grid and two flag sets. Single-channel
+PVC reads noise borders and the variable-length trailing offset. If the
+prior PVC mode is unknown and determines the grid syntax, inspection stops
+before the grid. Otherwise the unresolved range starts at inverse filtering
+and includes any MPS data and later slots.
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.

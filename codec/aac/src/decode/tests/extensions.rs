@@ -333,6 +333,42 @@ fn pending_mono_sbr_reserves_stereo_without_claiming_ps_data() {
 }
 
 #[test]
+fn usac_eight_envelope_extension_does_not_relax_he_aac_grids() {
+    let mut decoder = high_efficiency();
+    let mut block = HE[0].to_vec();
+    block[9] |= 0x18; // FIXFIX exponent at bits 75..77.
+    let bytes = Bytes::from(block);
+    let err = decoder.decode_pcm(bytes.clone()).unwrap_err();
+    assert!(matches!(
+        err,
+        DecodeError::Invalid {
+            field: "bs_num_env",
+            bit: 75,
+            value: 3
+        }
+    ));
+    let report = decoder.inspect(bytes);
+    assert_eq!(report.parsed.unwrap_err().to_string(), err.to_string());
+    let node = report.tree.find_by_path("sbr_grid[0].bs_num_env").unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+    assert_eq!(decoder.frame_index, 0);
+
+    let report = decoder.inspect(Bytes::from_static(HE[0]));
+    report.parsed.unwrap();
+    let flag = report
+        .tree
+        .find_by_path("sbr_dtdf[0].envelope[0].bs_df_env")
+        .unwrap();
+    assert_eq!(flag.role(), FieldRole::Stored);
+    assert_eq!(flag.span.start, BitPos::new(9, 6));
+    assert_eq!(
+        report.tree.node_at_bit(flag.span.start),
+        BitHit::Node(flag.id)
+    );
+}
+
+#[test]
 fn declared_sbr_still_requires_differential_history_and_complete_input() {
     let mut decoder = Decoder::try_new(&explicit(5, 2, 7, 4)).unwrap();
     let mut differential = HE[0].to_vec();
