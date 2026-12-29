@@ -31,6 +31,10 @@ pub(super) const H262: Binding = Binding {
             "picture_structure",
             "progressive_sequence",
         ],
+        contextual_payload: |parent, field| {
+            parent.desc == h262::Unit::F.slice.descriptor()
+                && field.desc == h262::Payload::F.range.descriptor()
+        },
         ..Syntax::new(t::MPEG2_HEADERS, "H.262", RecordRole::Video, h262_trace)
     }],
     unit: |kind| {
@@ -41,7 +45,11 @@ pub(super) const H262: Binding = Binding {
     },
     roots: &["sample_data", "headers"],
     sample: |raw, _, ctx| h262_trace(raw, ctx.current()),
-    contextual: |_, _, _| None,
+    contextual: |root, node, _| {
+        (root.desc == h262::Headers::SCHEMA.root.descriptor()
+            && node.desc == h262::Headers::F.bitstream.descriptor())
+        .then_some(u::MPEG2_HEADERS)
+    },
     mount: None,
 };
 

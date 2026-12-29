@@ -99,7 +99,7 @@ pub fn playback() -> analyzer_playback::Playback {
         },
         VideoProvider {
             probes: analyzer_playback::VideoProbes::PreviewOnly,
-            inspect_unit: None,
+            inspect_unit: Some(mpeg2::inspect_unit),
             accepts_configuration: None,
             codec: MPEG2_VIDEO_ID,
             create: || Box::<video::Decoder<mpeg2::Mpeg2Decoder>>::default(),
