@@ -24,7 +24,7 @@ pub(super) use repetition::{
 pub(crate) use repetition::{
     MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals, TransformGroup,
 };
-pub use repetition::{VvcColourTransformState, VvcColourTransformUpdate};
+pub use repetition::{VvcColourTransformState, VvcColourTransformUpdate, VvcTextDescriptionUpdate};
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
@@ -491,6 +491,14 @@ impl<T> VvcAccessUnit<T> {
     pub fn omnidirectional(&self) -> crate::access::VvcOmnidirectionalSources {
         self.targets
             .omni_sources(self.picture.header.nuh_layer_id, false)
+    }
+    /// H.274 §8.35 local updates, including cancellations and subpicture scope.
+    /// Sources are relative to this entire AU.
+    pub fn text_description_updates(
+        &self,
+    ) -> impl ExactSizeIterator<Item = VvcTextDescriptionUpdate> + '_ {
+        self.targets
+            .text_description_updates(self.picture.header.nuh_layer_id, false)
     }
     /// Local CTI declarations by ID in this entire AU. A partial source
     /// is returned for tracing even when its whole-picture effect is unknown.

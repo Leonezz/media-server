@@ -1,4 +1,4 @@
-//! H.274 §§8.6, 8.9, 8.10, 8.12, 8.13, 8.15 and 8.27. One CLVS budget
+//! H.274 §§8.6, 8.9, 8.10, 8.12, 8.13, 8.15, 8.27 and 8.35. One CLVS budget
 //! covers intersecting targets. Compare complete payloads except when
 //! the CLVS invariant is only the frame packing self-containment flags
 //! or the projection type, including across cancellation.
@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcLayerId};
 use bytes::Bytes;
-use codec_h26x::{VvcAlternativeTransfer, VvcShutterInterval};
+use codec_h26x::{VvcAlternativeTransfer, VvcShutterInterval, VvcTextPurpose};
 use std::{collections::HashMap, sync::Arc};
 use wire_codec::WireCodecError;
 
@@ -80,6 +80,7 @@ impl<T: Copy> Active<T> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
+    Text(VvcTextPurpose, u16),
     Transfer,
     Shutter,
     Mastering,
@@ -90,6 +91,7 @@ enum Kind {
 }
 
 pub(super) enum Update {
+    Text(VvcTextPurpose, u16, Bytes),
     Transfer(VvcAlternativeTransfer, Option<Bytes>),
     Shutter(VvcShutterInterval, Bytes),
     Light(Declaration, Bytes),
@@ -171,6 +173,8 @@ pub(super) struct History {
     pub(super) lighting: Lighting,
     packing: u64,
     projection: Presence,
+    text: u64,
+    text_initial_known: u64,
     table: Option<Arc<Table>>,
     pub(super) active: Active<VvcAlternativeTransfer>,
     pub(super) shutter: Active<VvcShutterInterval>,
@@ -178,6 +182,7 @@ pub(super) struct History {
 
 impl History {
     pub(super) fn finish(&mut self, first_irap: u64, first_picture: u64) {
+        self.text_initial_known |= first_picture;
         self.atc.blocked |= first_irap & !self.atc.seen;
         self.projection.blocked |= first_picture & !self.projection.seen;
         self.sii.blocked |= first_picture & !self.sii.seen;
@@ -187,7 +192,8 @@ impl History {
     }
 
     fn seen(&self) -> u64 {
-        self.atc.seen
+        self.text
+            | self.atc.seen
             | self.sii.seen
             | self.mdcv.seen
             | self.ave.seen
@@ -198,6 +204,8 @@ impl History {
 
     pub(super) fn end(&mut self, layers: u64) {
         let affected = self.seen() & layers;
+        self.text &= !layers;
+        self.text_initial_known &= !layers;
         self.packing &= !layers;
         self.projection.blocked &= !layers;
         self.projection.seen &= !layers;
@@ -244,6 +252,30 @@ impl History {
             return Ok(());
         }
         let (kind, seen_layers, conflict) = match update {
+            Update::Text(purpose, id, _) => {
+                // §8.35.2 requires the same key on an identified first PU,
+                // independently of whether an earlier update was cancelled.
+                let kind = Kind::Text(purpose, id);
+                let mut check = layers & self.text_initial_known;
+                while check != 0 {
+                    let layer = check.trailing_zeros() as u8;
+                    check &= check - 1;
+                    if !self
+                        .table
+                        .as_ref()
+                        .is_some_and(|t| t.scopes.contains_key(&(kind, layer)))
+                    {
+                        return Err(VvcCodecError::picture(
+                            "text description ID missing on initial CLVS picture",
+                        ));
+                    }
+                }
+                (
+                    kind,
+                    &mut self.text,
+                    "different text descriptions for the same CLVS identifier",
+                )
+            }
             Update::Transfer(..) => (
                 Kind::Transfer,
                 self.atc.check(
@@ -298,7 +330,8 @@ impl History {
                 Update::Projection(kind) => Some(Identity::Projection(*kind)),
                 Update::Packing(flags) => Some(Identity::Packing(*flags)),
                 Update::Transfer(info, None) => Some(Identity::Transfer(*info)),
-                Update::Transfer(_, Some(raw))
+                Update::Text(_, _, raw)
+                | Update::Transfer(_, Some(raw))
                 | Update::Shutter(_, raw)
                 | Update::Light(_, raw) => table
                     .payloads
@@ -325,9 +358,10 @@ impl History {
             Update::Projection(kind) => Identity::Projection(*kind),
             Update::Packing(flags) => Identity::Packing(*flags),
             Update::Transfer(info, None) => Identity::Transfer(*info),
-            Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) | Update::Light(_, raw) => {
-                Identity::Payload(table.intern(raw.clone(), layers)?)
-            }
+            Update::Text(_, _, raw)
+            | Update::Transfer(_, Some(raw))
+            | Update::Shutter(_, raw)
+            | Update::Light(_, raw) => Identity::Payload(table.intern(raw.clone(), layers)?),
         };
         *seen_layers |= layers;
         while layers != 0 {
@@ -362,7 +396,7 @@ impl History {
                 Update::Light(Declaration::Ambient(value), _) => {
                     self.lighting.ambient.set(layer, whole, value)
                 }
-                Update::Packing(_) | Update::Projection(_) => {} // display persistence follows output order
+                Update::Text(..) | Update::Packing(_) | Update::Projection(_) => {} // display persistence follows output order
             }
         }
         Ok(())

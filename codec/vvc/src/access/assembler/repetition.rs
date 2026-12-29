@@ -11,6 +11,7 @@ mod optimization;
 pub use omni::VvcOmnidirectionalSources;
 mod regions;
 mod targets;
+mod text;
 mod timing;
 mod transfer;
 mod transforms;
@@ -25,6 +26,7 @@ pub(crate) use omni::Grid as OmniGrid;
 pub(crate) use optimization::OptimizationInput;
 pub(in crate::access) use targets::PictureTargets;
 pub(crate) use targets::{OmniInput, OutputSignals};
+pub use text::VvcTextDescriptionUpdate;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 pub(crate) use transforms::TransformGroup;
 pub use transforms::{VvcColourTransformState, VvcColourTransformUpdate};
@@ -219,6 +221,13 @@ impl Content {
             .accepts(ids, value)
     }
 
+    fn charge_layers(&mut self, layers: u64, single: u64, ids: &[u16]) -> VvcCodecResult<()> {
+        self.charge(
+            (layers & single).count_ones() as usize
+                + (layers & !single).count_ones() as usize * ids.len().max(1),
+        )
+    }
+
     fn add(
         &mut self,
         kind: u32,
@@ -228,10 +237,7 @@ impl Content {
         ids: &[u16],
         transform_id: Option<u32>,
     ) -> VvcCodecResult<()> {
-        self.charge(
-            (layers & single).count_ones() as usize
-                + (layers & !single).count_ones() as usize * ids.len().max(1),
-        )?;
+        self.charge_layers(layers, single, ids)?;
         let value = self.intern(kind, bytes);
         while layers != 0 {
             let layer = layers.trailing_zeros();
@@ -528,6 +534,7 @@ pub(in crate::access) struct AuSei<'a> {
     layers: u64,
     single: u64,
     pending: Option<Pending<'a>>,
+    text: text::Pending,
     transforms: transforms::Pending,
     content: Content,
     pub(in crate::access) drap: DrapTargets,
@@ -600,6 +607,7 @@ impl<'a> AuSei<'a> {
             layers,
             single,
             pending: None,
+            text: text::Pending::default(),
             transforms: transforms::Pending::default(),
             content: Content::default(),
             drap: DrapTargets::default(),
@@ -673,6 +681,7 @@ impl<'a> AuSei<'a> {
         self.targets.lighting.active = self.nesting.transfer.lighting.clone();
         self.targets.exposure = self.nesting.transfer.shutter.clone();
         self.targets.preferred = self.nesting.transfer.active.clone();
+        self.targets.text = self.text.finish();
         self.targets.transforms = self.transforms.finish();
         Ok(CheckedSei {
             nesting: self.nesting,
@@ -740,6 +749,21 @@ impl<'a> AuSei<'a> {
             } else {
                 None
             };
+            // D.2.2 permits different descriptions on the same target.
+            // §8.35.2 only compares specific purpose/ID pairs across a CLVS.
+            let text = if header.kind == codec_h26x::VvcTextDescriptionInfo::PAYLOAD_TYPE {
+                layers &= self.targets.packing.layers;
+                let Some(signal) = messages
+                    .text_description_at(header, offset)
+                    .map(|d| d.signal())
+                    .filter(|s| !s.ignored())
+                else {
+                    continue;
+                };
+                Some(signal)
+            } else {
+                None
+            };
             let transform_id = transform.map(|(id, _)| id);
             if layers == 0 {
                 continue;
@@ -779,7 +803,8 @@ impl<'a> AuSei<'a> {
                         .ambient_viewing_at(header, offset)
                         .map(Declaration::Ambient)
                 });
-            let needs_identity = extended || shutter.is_some() || lighting.is_some();
+            let needs_identity =
+                extended || shutter.is_some() || lighting.is_some() || text.is_some();
             if let Some(first) = self.pending.take() {
                 let first_rbsp = rbsp(first.nal);
                 self.content.add(
@@ -803,6 +828,27 @@ impl<'a> AuSei<'a> {
                     transform_id,
                 });
             }
+            let source = Source {
+                raw,
+                kept: index,
+                offset,
+            };
+            if let Some(signal) = text {
+                use codec_h26x::VvcTextPurpose::{Encoder, TagUri};
+                self.content.charge_layers(layers, self.single, ids)?;
+                let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
+                if let (purpose @ (TagUri | Encoder), Some(id)) = (signal.purpose, signal.id) {
+                    self.nesting.transfer.observe(
+                        layers,
+                        whole,
+                        ids,
+                        transfer::Update::Text(purpose, id, data.clone()),
+                    )?;
+                }
+                let identity = self.content.intern(header.kind, data);
+                self.text.insert(layers, whole, source, signal, identity);
+                continue;
+            }
             if self.pending.is_none() {
                 let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
                 self.content
@@ -813,11 +859,6 @@ impl<'a> AuSei<'a> {
             if let Some(info) = messages.dependent_rap_at(header, offset) {
                 self.drap.insert(layers, whole, ids, index, info);
             }
-            let source = Source {
-                raw,
-                kept: index,
-                offset,
-            };
             if let Some(update) = transform {
                 self.transforms.insert(layers, whole, source, update);
                 continue;

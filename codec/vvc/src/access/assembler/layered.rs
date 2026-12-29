@@ -96,6 +96,14 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn omnidirectional(&self, layer: VvcLayerId) -> crate::access::VvcOmnidirectionalSources {
         self.targets.omni_sources(layer, false)
     }
+    /// H.274 §8.35 local updates, including cancellations and subpicture scope.
+    /// Sources are relative to this entire AU.
+    pub fn text_description_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
+        self.targets.text_description_updates(layer, false)
+    }
     /// Local CTI declarations by ID for this layer in the selected AU.
     pub fn colour_transforms(
         &self,
@@ -372,6 +380,14 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// coverage. Persistence and applicability depend on output order.
     pub fn omnidirectional(&self) -> crate::access::VvcOmnidirectionalSources {
         self.targets.omni_sources(self.layer_id(), false)
+    }
+    /// H.274 §8.35 local updates, including cancellations and subpicture scope.
+    /// Sources are relative to this entire AU.
+    pub fn text_description_updates(
+        &self,
+    ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
+        self.targets
+            .text_description_updates(self.layer_id(), false)
     }
     /// Local CTI sources by ID, relative to the complete AU containing this PU.
     pub fn colour_transforms(

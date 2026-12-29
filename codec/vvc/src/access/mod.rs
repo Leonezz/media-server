@@ -10,7 +10,7 @@ pub use assembler::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcColourTransformState,
     VvcColourTransformUpdate, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcLighting,
     VvcLightingSignal, VvcOmnidirectionalSources, VvcPictureUnit, VvcRandomAccess,
-    VvcSuffixHistory,
+    VvcSuffixHistory, VvcTextDescriptionUpdate,
 };
 mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};

@@ -108,11 +108,87 @@ pub struct VvcDescriptionString {
     pub tdi_descr_string: Box<str>,
 }
 
+/// A compact operation used when text or its enclosing message was omitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcTextOperation {
+    /// Cancels previous information for a purpose, or just one ID if present.
+    Cancelled,
+    Signalled {
+        persistent: bool,
+        count: u16,
+        omitted: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcTextDescriptionSignal {
+    pub purpose: VvcTextPurpose,
+    /// None denotes a purpose-wide cancellation.
+    pub id: Option<u16>,
+    pub operation: VvcTextOperation,
+}
+
+impl VvcTextDescriptionSignal {
+    pub fn ignored(self) -> bool {
+        reserved(self.purpose, self.id)
+    }
+
+    pub(super) fn omit(mut self) -> Self {
+        if let VvcTextOperation::Signalled { omitted, .. } = &mut self.operation {
+            *omitted = true;
+        }
+        self
+    }
+}
+
+/// The declaration at a logical RBSP payload offset. A retained message
+/// can itself have omitted strings when its details exceed the text budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcTextDescriptionRef<'a> {
+    Detail(&'a VvcTextDescriptionInfo),
+    Omitted(VvcTextDescriptionSignal),
+}
+
+impl VvcTextDescriptionRef<'_> {
+    pub fn signal(self) -> VvcTextDescriptionSignal {
+        match self {
+            Self::Detail(info) => info.signal(),
+            Self::Omitted(signal) => signal,
+        }
+    }
+}
+
+fn reserved(purpose: VvcTextPurpose, id: Option<u16>) -> bool {
+    matches!(purpose, VvcTextPurpose::Reserved(_)) || matches!(id, Some(0 | 8064..))
+}
+
 impl VvcTextDescriptionInfo {
+    pub const PAYLOAD_TYPE: u32 = 219;
+
+    pub fn signal(&self) -> VvcTextDescriptionSignal {
+        let operation = if let Some(content) = &self.content {
+            let (count, omitted) = match &content.strings {
+                VvcTextStrings::Retained(strings) => (strings.len() as u16, false),
+                VvcTextStrings::Omitted { count } => (*count, true),
+            };
+            VvcTextOperation::Signalled {
+                persistent: content.tdi_persistence_flag,
+                count,
+                omitted,
+            }
+        } else {
+            VvcTextOperation::Cancelled
+        };
+        VvcTextDescriptionSignal {
+            purpose: self.tdi_descr_purpose,
+            id: self.tdi_descr_id,
+            operation,
+        }
+    }
+
     /// Reserved purposes and identifiers do not update or cancel any state.
     pub fn ignored(&self) -> bool {
-        matches!(self.tdi_descr_purpose, VvcTextPurpose::Reserved(_))
-            || matches!(self.tdi_descr_id, Some(0 | 8064..))
+        reserved(self.tdi_descr_purpose, self.tdi_descr_id)
     }
 
     pub(super) fn decode(b: &mut impl TextCursor, budget: usize) -> WireCodecResult<Self> {

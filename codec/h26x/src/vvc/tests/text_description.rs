@@ -214,3 +214,39 @@ fn text_descriptions_share_one_detail_budget_and_validate_late_fields() {
     body.extend(b"en\0\xff\0");
     malformed_field(219, &body, "content.strings[1].tdi_descr_string", false);
 }
+
+#[test]
+fn text_description_summaries_retain_nested_offsets_and_omission() {
+    use crate::{VvcTextDescriptionRef, VvcTextOperation};
+    for n in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(n);
+        let start = raw.len() as u32;
+        raw.extend([133, 15, 0x30]);
+        raw.extend(&COMMENT[..14]);
+        raw.extend([219, 2, 3, 0xc0, 128]);
+        let m = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+        let u: Vec<_> = m
+            .layer_payloads(0)
+            .filter_map(|(h, o, mask, _)| Some((o, mask, m.text_description_at(h, o)?)))
+            .collect();
+        assert_eq!(u.len(), 2);
+        assert_eq!(u[0].0, start + 5);
+        assert_eq!(u[0].1, u64::MAX);
+        assert_eq!(u[1].0, start + 19);
+        assert_eq!(u[1].1, 1);
+        assert_eq!(matches!(u[0].2, VvcTextDescriptionRef::Omitted(_)), n > 0);
+        assert_eq!(
+            u[0].2.signal().operation,
+            VvcTextOperation::Signalled {
+                persistent: true,
+                count: 1,
+                omitted: n > 0
+            }
+        );
+        assert_eq!(u[1].2.signal().operation, VvcTextOperation::Cancelled);
+        assert_eq!(u[1].2.signal().id, None);
+    }
+    let s = plain(Suffix, COMMENT).unwrap();
+    let (header, offset, ..) = s.layer_payloads(0).next().unwrap();
+    assert_eq!(s.text_description_at(header, offset), None);
+}

@@ -161,6 +161,14 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn omnidirectional(&self, layer: VvcLayerId) -> crate::access::VvcOmnidirectionalSources {
         self.targets.omni_sources(layer, true)
     }
+    /// H.274 §8.35 local updates, including cancellations and subpicture scope.
+    /// Sources are relative to this entire AU.
+    pub fn text_description_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
+        self.targets.text_description_updates(layer, true)
+    }
     /// Local CTI declarations by ID for this target in the physical AU,
     /// including partial coverage. Resolve the original payload before OLS
     /// extraction or any rewriting of its scalable nesting carrier.

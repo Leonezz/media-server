@@ -6,6 +6,7 @@ mod alpha;
 mod film_grain;
 mod masks;
 mod regions;
+mod text;
 
 fn manifest(entries: &[(u16, u8)]) -> Vec<u8> {
     let mut m = vec![200, (2 + 3 * entries.len()) as u8];

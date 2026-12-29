@@ -57,6 +57,7 @@ impl OutputSignals<'_> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(super) text: super::text::Groups,
     pub(super) transforms: super::transforms::Groups,
     pub(super) omni: Option<Box<super::omni::OmniTargets>>,
     pub(in crate::access) lighting: super::lighting::Lighting,
@@ -92,6 +93,7 @@ impl Default for PictureTargets {
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            text: super::text::Groups::default(),
             transforms: super::transforms::Groups::default(),
             omni: None,
             lighting: super::lighting::Lighting::new(present),
@@ -131,6 +133,7 @@ impl PictureTargets {
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
         self.lighting.heap_bytes()
+            + self.text.heap_bytes()
             + self.transforms.heap_bytes()
             + self.omni.as_ref().map_or(0, |signals| signals.heap_bytes())
             + self.packing.retained_heap_bytes()

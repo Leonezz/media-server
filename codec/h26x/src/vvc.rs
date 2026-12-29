@@ -637,7 +637,9 @@ impl VvcSei {
             (_, 215) => return VvcPayloadSyntax::EncoderOptimizationInfo,
             (Prefix, 216) => return VvcPayloadSyntax::SourcePictureTimingInfo,
             (_, 217) => return VvcPayloadSyntax::ObjectMaskInfo,
-            (Prefix, 219) => return VvcPayloadSyntax::TextDescriptionInfo,
+            (Prefix, VvcTextDescriptionInfo::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::TextDescriptionInfo;
+            }
             (Prefix, 220) => "digitally_signed_content_initialization",
             (_, 221) => "digitally_signed_content_selection",
             (Suffix, 222) => "digitally_signed_content_verification",

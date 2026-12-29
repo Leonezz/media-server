@@ -123,6 +123,7 @@ pub(super) enum PictureSignal {
     Transfer(VvcAlternativeTransfer),
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
+    Text(crate::VvcTextDescriptionSignal),
     Modality(VvcDisplayUpdate<super::VvcModalityInfo>),
     Orientation(VvcDisplayUpdate<VvcDisplayOrientation>),
     Phase(super::VvcPhaseIndication),
@@ -150,6 +151,9 @@ impl PictureSignal {
             SeiData::ContentLight(value) => Some(Self::ContentLight(*value)),
             SeiData::Codec(VvcSeiPayload::AlternativeTransfer(info)) => Some(Self::Transfer(*info)),
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
+            SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(info)) => {
+                Some(Self::Text(info.signal().omit()))
+            }
             SeiData::Codec(VvcSeiPayload::ModalityInfo(info)) => {
                 Some(Self::Modality(VvcDisplayUpdate::decoded(*info)))
             }
@@ -450,6 +454,30 @@ impl VvcSeiMessages {
             PictureSignal::Phase(info) => Some(info),
             _ => None,
         }
+    }
+
+    /// H.274 §8.35. A text description at an offset from
+    /// [`Self::layer_payloads`], including nested and omitted declarations.
+    pub fn text_description_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<crate::VvcTextDescriptionRef<'_>> {
+        use crate::VvcTextDescriptionRef::{Detail, Omitted};
+        if header.kind != super::VvcTextDescriptionInfo::PAYLOAD_TYPE {
+            return None;
+        }
+        self.signal_at(
+            offset,
+            |list| match list.omitted_signal(offset)? {
+                PictureSignal::Text(signal) => Some(Omitted(signal)),
+                _ => None,
+            },
+            |data| match data {
+                SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(info)) => Some(Detail(info)),
+                _ => None,
+            },
+        )
     }
 
     /// H.274 §8.34 update at a logical offset returned by [`Self::layer_payloads`].
@@ -838,10 +866,11 @@ impl VvcSeiMessages {
 
 // D.2.2 compares layer-targeted content within an AU, independently of
 // the PU repetition limit. CTI (142) instead compares only equal IDs
-// under H.274 §8.26.2. 211 has a separate rule keyed by nnpfa_target_id.
+// under H.274 §8.26.2. TDI (219) has separate CLVS rules per purpose
+// and ID (§8.35.2). 211 has a separate rule keyed by nnpfa_target_id.
 // OLS timing and DU messages need different association information.
 fn layer_content(kind: u32) -> bool {
-    nesting::vcl_associated(kind) && !matches!(kind, 132 | 201 | 210 | 211 | 213 | 214 | 219..=224)
+    nesting::vcl_associated(kind) && !matches!(kind, 132 | 201 | 210 | 211 | 213 | 214 | 220..=224)
 }
 
 // Additional target layers only. D.6.2 also includes the NAL layer itself.
@@ -1140,8 +1169,8 @@ impl VvcSeiMessages {
         direct.into_iter().chain(retained).chain(omitted)
     }
 
-    /// Layer-associated payloads subject to content equality (D.2.2, or
-    /// only within the same CTI ID for H.274 §8.26.2). The
+    /// Layer-associated payloads subject to D.2.2 or a separate CTI or
+    /// TDI check by purpose and identifier (H.274 §§8.26.2 and 8.35.2). The
     /// tuple gives the header, logical RBSP byte offset, candidate layer
     /// mask (intersect with the active layers), and targeted subpicture IDs.
     /// An empty ID list covers the layer. D.6.2 makes every list cover a
