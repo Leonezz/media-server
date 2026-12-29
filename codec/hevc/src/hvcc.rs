@@ -664,13 +664,14 @@ impl WireInspect for HevcParameterSetArray {
         let mut nalus = Vec::with_capacity(num_nalus);
         for idx in 0..num_nalus {
             nalus.push(c.scope_indexed(f.nalus, idx as u32, |nc| {
-                let nalu_len = nc.u16_be(f.nal_unit_length)? as usize;
-                let start = nc.current_byte_offset();
-                let bytes = nc.bytes(f.nal_unit, nalu_len)?;
+                let bytes =
+                    nc.length_prefixed_bytes(f.nal_unit_length, LengthPrefix::U16Be, f.nal_unit)?;
                 if C::TRACING {
                     // An invalid inner NAL must not hide the following array entries.
-                    let report = HevcNalUnit::inspect_bytes(bytes.clone());
-                    nc.mount_subtree_here(start as u32, report.tree);
+                    let start = nc.current_byte_offset() - bytes.len();
+                    nc.mount_subtree_with(start as u32, || {
+                        HevcNalUnit::inspect_bytes(bytes.clone()).tree
+                    });
                 }
                 Ok::<_, WireCodecError>(bytes)
             })?);
@@ -1124,6 +1125,79 @@ mod tests {
                 report.tree.node_at_bit(node.span.start),
                 BitHit::Node(node.id)
             );
+        }
+    }
+
+    #[test]
+    fn configuration_bounds_preserve_raw_nals_across_optional_inner_failures() {
+        use wire_codec::PayloadProgress;
+
+        let mut data = HEADER.to_vec();
+        data[22] = 1;
+        // Three NALs, with an invalid temporal_id_plus1 in the first and an
+        // empty final NAL. Their framing remains readable independently.
+        data.extend_from_slice(&[0xa1, 0, 3, 0, 2, 0x42, 0, 0, 2, 0x42, 1, 0, 0]);
+        let data = Bytes::from(data);
+        for end in 26..=data.len() {
+            let input = data.slice(..end);
+            let mut plain = ByteReader::new(input.clone());
+            let decoded = HevcDecoderConfigurationRecord::decode(&mut plain);
+            let (report, tail) = HevcDecoderConfigurationRecord::inspect_prefix(input.clone());
+            assert_eq!(tail, plain.into_inner());
+            let tree = report.tree;
+            let ranges = [28..30, 32..34, 36..36];
+            assert_eq!(
+                tree.length_bounds.len(),
+                ranges.iter().filter(|r| r.start <= end).count()
+            );
+            for (bound, range) in tree.length_bounds.iter().zip(ranges) {
+                let prefix = tree.get(bound.prefix).unwrap();
+                let payload = tree.get(bound.payload).unwrap();
+                assert_eq!(prefix.span.byte_range(), range.start - 2..range.start);
+                assert_eq!(prefix.value, SyntaxValue::UInt(range.len() as u64));
+                assert_eq!(payload.span.byte_range(), range.start..range.end.min(end));
+                assert_eq!(tree.length_bound(payload.id), Some(bound));
+                if end < range.end {
+                    assert_eq!(
+                        bound.progress,
+                        PayloadProgress::ShortBy((range.end - end) as u32)
+                    );
+                    assert_eq!(payload.status, NodeStatus::Truncated);
+                    assert_eq!(tail, input.slice(range.start..));
+                } else {
+                    assert_eq!(
+                        bound.progress,
+                        PayloadProgress::Consumed(range.len() as u32)
+                    );
+                    assert_eq!(
+                        payload.value,
+                        SyntaxValue::BytesRange {
+                            start: range.start as u32,
+                            len: range.len() as u32
+                        }
+                    );
+                    assert_eq!(payload.status, NodeStatus::Ok);
+                }
+            }
+            if end == data.len() {
+                let record = decoded.unwrap();
+                assert_eq!(report.parsed.unwrap(), record);
+                assert_eq!(record.arrays[0].nalus[1], data.slice(32..34));
+                assert!(record.arrays[0].nalus[2].is_empty());
+                assert!(
+                    tree.diagnostics
+                        .iter()
+                        .any(|d| d.span.byte_range() == (29..30))
+                );
+                assert!(tail.is_empty());
+            } else {
+                let error = decoded.unwrap_err();
+                assert!(matches!(
+                    error,
+                    HevcCodecError::Wire(WireCodecError::UnexpectedEof { .. })
+                ));
+                assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            }
         }
     }
 

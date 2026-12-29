@@ -349,7 +349,10 @@ impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use wire_codec::{NodeStatus, WireCodecError, WireDecode, WireEncode, WireInspect};
+    use wire_codec::{
+        ByteReader, NodeStatus, PayloadProgress, SyntaxValue, WireCodecError, WireDecode,
+        WireEncode, WireInspect,
+    };
 
     use super::*;
     use crate::nalu_type::NALUType;
@@ -408,6 +411,27 @@ mod tests {
             assert_eq!(&encoded[..3], &[0xff, 0xff, 0xfe]);
             assert_eq!(usize::from(encoded[3]), count);
             let decoded = SpsExtRelated::decode_exact(encoded.clone()).unwrap();
+            let report = SpsExtRelated::inspect_bytes(encoded.clone());
+            assert_eq!(report.parsed.unwrap().extensions().len(), count);
+            assert_eq!(report.tree.length_bounds.len(), count);
+            for bound in &report.tree.length_bounds {
+                let prefix = report.tree.get(bound.prefix).unwrap();
+                let payload = report.tree.get(bound.payload).unwrap();
+                let range = payload.span.byte_range();
+                assert_eq!(prefix.span.byte_range().end, range.start);
+                assert_eq!(prefix.value, SyntaxValue::UInt(range.len() as u64));
+                assert_eq!(
+                    bound.progress,
+                    PayloadProgress::Consumed(range.len() as u32)
+                );
+                assert_eq!(
+                    payload.value,
+                    SyntaxValue::BytesRange {
+                        start: range.start as u32,
+                        len: range.len() as u32,
+                    }
+                );
+            }
             assert_eq!(decoded.bit_depth_luma_minus8(), 7);
             assert_eq!(decoded.bit_depth_chroma_minus8(), 6);
             assert_eq!(decoded.extensions().len(), count);
@@ -470,6 +494,20 @@ mod tests {
             lengths,
             [6..8, (entries[1].2.start - 2)..entries[1].2.start]
         );
+        assert_eq!(report.tree.length_bounds.len(), entries.len());
+        for (bound, (_, _, range)) in report.tree.length_bounds.iter().zip(&entries) {
+            let prefix = report.tree.get(bound.prefix).unwrap();
+            let nalu = report.tree.get(bound.payload).unwrap();
+            assert_eq!(prefix.span.byte_range(), range.start - 2..range.start);
+            assert_eq!(prefix.value, SyntaxValue::UInt(range.len() as u64));
+            assert_eq!(nalu.span.byte_range(), *range);
+            assert_eq!(nalu.status, NodeStatus::Ok);
+            assert_eq!(report.tree.length_bound(nalu.id), Some(bound));
+            assert_eq!(
+                bound.progress,
+                PayloadProgress::Consumed(range.len() as u32)
+            );
+        }
         assert_eq!(decoded.avc_profile_indication, 100);
         assert_eq!(decoded.sequence_parameter_sets.len(), 1);
         assert_eq!(decoded.picture_parameter_sets.len(), 1);
@@ -554,6 +592,64 @@ mod tests {
                         == media_standards::H264_V15
                             .reference(RefRole::ValueTable, Some("Table 6-1"))
             }));
+        }
+    }
+
+    #[test]
+    fn configuration_bounds_distinguish_short_payloads_from_rejected_nal_headers() {
+        // The ordinary arrays decode a bounded child. An SPS extension consumes
+        // the raw field first and validates its NAL separately.
+        let sps = &[1u8, 66, 0, 31, 0xff, 0xe1][..];
+        let pps = &[1u8, 66, 0, 31, 0xff, 0xe0, 1][..];
+        let ext = &[1u8, 100, 0, 31, 0xff, 0xe0, 0, 0xfd, 0xf8, 0xf8, 1][..];
+        for header in [sps, pps, ext] {
+            let data = Bytes::from([header, &[0, 2, 0x80, 0xab, 0xcd]].concat());
+            let start = header.len() + 2;
+            for end in header.len()..=data.len() {
+                let input = data.slice(..end);
+                let mut plain = ByteReader::new(input.clone());
+                let error = AvcDecoderConfigurationRecord::decode(&mut plain).unwrap_err();
+                let (report, tail) = AvcDecoderConfigurationRecord::inspect_prefix(input.clone());
+                let traced = report.parsed.unwrap_err();
+                assert_eq!(error.to_string(), traced.to_string());
+                assert_eq!(tail, plain.into_inner());
+                if end < start {
+                    assert!(report.tree.length_bounds.is_empty());
+                    assert_eq!(tail, input.slice(header.len()..));
+                    continue;
+                }
+                let [bound] = report.tree.length_bounds.as_slice() else {
+                    panic!("a complete length must identify exactly one payload");
+                };
+                let prefix = report.tree.get(bound.prefix).unwrap();
+                let payload = report.tree.get(bound.payload).unwrap();
+                assert_eq!(prefix.span.byte_range(), header.len()..start);
+                assert_eq!(payload.name(), "nalu_bytes");
+                if end < start + 2 {
+                    assert!(matches!(
+                        error,
+                        H264CodecError::Wire(WireCodecError::UnexpectedEof { .. })
+                    ));
+                    assert_eq!(tail, input.slice(start..));
+                    assert_eq!(payload.status, NodeStatus::Truncated);
+                    assert_eq!(payload.span.byte_range(), start..end);
+                    assert_eq!(
+                        bound.progress,
+                        PayloadProgress::ShortBy((start + 2 - end) as u32)
+                    );
+                } else {
+                    assert!(matches!(error, H264CodecError::ForbiddenZeroBitSet(0x80)));
+                    assert_eq!(tail, input.slice(start + 2..));
+                    if header == ext {
+                        assert_eq!(payload.status, NodeStatus::Ok);
+                        assert_eq!(payload.span.byte_range(), start..start + 2);
+                        assert_eq!(bound.progress, PayloadProgress::Consumed(2));
+                    } else {
+                        assert_eq!(payload.status, NodeStatus::Invalid);
+                        assert_eq!(bound.progress, PayloadProgress::Consumed(1));
+                    }
+                }
+            }
         }
     }
 

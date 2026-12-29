@@ -401,6 +401,20 @@ pub trait ByteCursor {
         self.sub_bytes(scope, len, f)
     }
 
+    /// Read a length-prefixed byte field without creating a child scope.
+    /// The bound describes the raw read, independent of any later interpretation
+    /// of the bytes. Short input commits only the complete prefix.
+    #[inline]
+    fn length_prefixed_bytes(
+        &mut self,
+        field: FieldSpec,
+        prefix: LengthPrefix,
+        payload: FieldSpec,
+    ) -> WireCodecResult<Bytes> {
+        let len = prefix.read::<WireCodecError>(self, field, |_| Ok(()))?;
+        self.bytes(payload, len)
+    }
+
     /// Like [Self::sub_bytes], also return the entire original bounded slice.
     /// A wire object can retain its encoded bytes while the child cursor
     /// describes their structure. This never reads the parent twice.
@@ -637,6 +651,82 @@ mod tests {
     }
 
     #[test]
+    fn length_prefixed_bytes_bind_one_raw_field_across_splits() {
+        use crate::{BitCoding, NodeStatus};
+
+        fn parse(c: &mut impl ByteCursor, prefix: LengthPrefix) -> WireCodecResult<Bytes> {
+            c.length_prefixed_bytes(Packet::F.byte, prefix, Packet::F.other)
+        }
+
+        for (width, prefix) in [
+            (1, LengthPrefix::U8),
+            (2, LengthPrefix::U16Be),
+            (3, LengthPrefix::U24Be),
+            (4, LengthPrefix::U32Be),
+        ] {
+            let sample = Bytes::from_static(&[0, 0, 0, 2, 0xab, 0xcd, 0xff]).slice(4 - width..);
+            for end in 0..=sample.len() {
+                let data = sample.slice(..end);
+                let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, data.clone());
+                let result = parse(&mut c, prefix);
+                let (report, tail) = c.finish_prefix(result);
+                let tree = report.tree;
+                if end < width {
+                    assert!(tree.length_bounds.is_empty());
+                    assert!(tree.find_by_path("other").is_none());
+                    assert_eq!(tail, data);
+                } else {
+                    let length = tree.find_by_path("byte").unwrap();
+                    let blob = tree.find_by_path("other").unwrap();
+                    let bound = tree.length_bound(length.id).unwrap();
+                    assert_eq!(tree.nodes.len(), 3);
+                    assert_eq!(length.coding, BitCoding::BytesBe(width as u8));
+                    assert_eq!(blob.coding, BitCoding::Blob);
+                    assert_eq!(bound.payload, blob.id);
+                    assert_eq!(tree.length_bound(blob.id), Some(bound));
+                    assert_eq!(blob.span.byte_range(), width..end.min(width + 2));
+                    if end < width + 2 {
+                        assert_eq!(blob.status, NodeStatus::Truncated);
+                        assert_eq!(blob.value, SyntaxValue::Incomplete);
+                        assert_eq!(
+                            bound.progress,
+                            PayloadProgress::ShortBy((width + 2 - end) as u32)
+                        );
+                        assert_eq!(tail, data.slice(width..));
+                    } else {
+                        assert_eq!(
+                            blob.value,
+                            SyntaxValue::BytesRange {
+                                start: width as u32,
+                                len: 2
+                            }
+                        );
+                        assert_eq!(bound.progress, PayloadProgress::Consumed(2));
+                        let payload = data.slice(width..width + 2);
+                        assert_eq!(report.parsed.as_ref().unwrap().as_ptr(), payload.as_ptr());
+                        let mut plain = ByteReader::new(data.clone());
+                        assert_eq!(
+                            parse(&mut plain, prefix).unwrap().as_ptr(),
+                            payload.as_ptr()
+                        );
+                        assert_eq!(tail, data.slice(width + 2..));
+                    }
+                }
+                let expected = report.parsed.map_err(|e| e.to_string());
+                assert_eq!(expected.is_ok(), end >= width + 2);
+                for split in 0..=end {
+                    let mut plain = ByteReader::new(crate::tests::split_buffer(&data, split));
+                    assert_eq!(
+                        parse(&mut plain, prefix).map_err(|e| e.to_string()),
+                        expected
+                    );
+                    assert_eq!(plain.read_remaining_bytes(), tail);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn length_constraints_precede_payload_availability_and_preserve_the_invalid_field() {
         use crate::{NodeStatus, SyntaxValue};
 
@@ -836,24 +926,36 @@ mod tests {
     fn length_binding_never_reuses_an_id_when_only_the_prefix_fits_the_node_budget() {
         // One root plus two nodes per complete empty record leaves room for one prefix.
         let count = SyntaxTree::MAX_NODES / 2;
-        let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, Bytes::from(vec![0; count]));
-        for _ in 0..count {
-            c.length_prefixed(Packet::F.byte, LengthPrefix::U8, Packet::F.group, |child| {
-                assert!(!child.has_remaining());
-                Ok::<_, WireCodecError>(())
-            })
-            .unwrap();
+        let data = Bytes::from(vec![0; count]);
+        let f = &Packet::F;
+        for raw in [false, true] {
+            let mut c = InspectByteReader::new_root(Packet::SCHEMA.root, data.clone());
+            for _ in 0..count {
+                if raw {
+                    assert!(
+                        c.length_prefixed_bytes(f.byte, LengthPrefix::U8, f.other)
+                            .unwrap()
+                            .is_empty()
+                    );
+                } else {
+                    c.length_prefixed(f.byte, LengthPrefix::U8, f.group, |child| {
+                        assert!(!child.has_remaining());
+                        Ok::<_, WireCodecError>(())
+                    })
+                    .unwrap();
+                }
+            }
+            let (report, tail) = c.finish_prefix(Ok::<_, WireCodecError>(()));
+            assert!(report.parsed.is_ok());
+            assert!(tail.is_empty());
+            let tree = report.tree;
+            assert!(tree.output_budget_exhausted);
+            assert_eq!(tree.length_bounds.len(), count - 1);
+            let last = tree.nodes.last().unwrap();
+            assert_eq!(last.span.byte_range(), count - 1..count);
+            assert_eq!(last.value, SyntaxValue::UInt(0));
+            assert!(tree.length_bound(last.id).is_none());
         }
-        let (report, tail) = c.finish_prefix(Ok::<_, WireCodecError>(()));
-        assert!(report.parsed.is_ok());
-        assert!(tail.is_empty());
-        let tree = report.tree;
-        assert!(tree.output_budget_exhausted);
-        assert_eq!(tree.length_bounds.len(), count - 1);
-        let last = tree.nodes.last().unwrap();
-        assert_eq!(last.span.byte_range(), count - 1..count);
-        assert_eq!(last.value, SyntaxValue::UInt(0));
-        assert!(tree.length_bound(last.id).is_none());
     }
 
     #[test]

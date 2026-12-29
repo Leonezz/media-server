@@ -1,7 +1,9 @@
 use std::ops::Range;
 
 use bytes::Buf;
-use wire_codec::{BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, LengthPrefix, StructSchema, WireDecode, WireInspect,
+};
 
 use crate::{
     errors::H264CodecError,
@@ -45,8 +47,8 @@ impl WireInspect for SpsExtRelated {
             Vec::with_capacity(num_of_sequence_parameter_ext as usize);
         for idx in 0..num_of_sequence_parameter_ext {
             let entry = c.scope_indexed(f.sequence_parameter_set_ext, u32::from(idx), |ec| {
-                let len = ec.u16_be(f.nalu_length)?;
-                let nalu_bytes = ec.bytes(f.nalu_bytes, len as usize)?;
+                let nalu_bytes =
+                    ec.length_prefixed_bytes(f.nalu_length, LengthPrefix::U16Be, f.nalu_bytes)?;
                 let nalu = NalUnit::decode_exact(nalu_bytes)?;
                 SpsExt::try_from(&nalu)
             })?;
@@ -82,7 +84,9 @@ impl AvcDecoderConfigurationRecord {
             return ranges;
         };
         let mut cursor = ByteReader::new(arrays);
-        let _ = Self::visit_arrays(&mut cursor, |c, kind, idx, len| {
+        let _ = Self::visit_arrays(&mut cursor, |c, kind, idx| {
+            // Indexing a borrowed record must not copy each NAL into a sub-reader.
+            let len = c.u16_be(Self::F.nalu_length)?;
             if len == 0 {
                 return Err(H264CodecError::SyntaxError(
                     "empty avcC parameter set".into(),
@@ -96,11 +100,11 @@ impl AvcDecoderConfigurationRecord {
         ranges
     }
 
-    /// Visit each length-prefixed NAL at its first byte. The visitor consumes
-    /// exactly that NAL, either by skipping its bytes or by decoding it.
+    /// Visit each entry at its length prefix. The visitor skips or decodes
+    /// precisely one length-prefixed NAL.
     fn visit_arrays<C: ByteCursor>(
         c: &mut C,
-        mut visit: impl FnMut(&mut C, NALUType, usize, u16) -> Result<(), H264CodecError>,
+        mut visit: impl FnMut(&mut C, NALUType, usize) -> Result<(), H264CodecError>,
     ) -> Result<(u8, u8, u8), H264CodecError> {
         let f = &Self::F;
         let (reserved, sps_count) =
@@ -112,18 +116,28 @@ impl AvcDecoderConfigurationRecord {
             })?;
         for idx in 0..sps_count {
             c.scope_indexed(f.sequence_parameter_sets, u32::from(idx), |ec| {
-                let len = ec.u16_be(f.nalu_length)?;
-                visit(ec, NALUType::SPS, idx.into(), len)
+                visit(ec, NALUType::SPS, idx.into())
             })?;
         }
         let pps_count = c.u8(f.num_of_picture_parameter_sets)?;
         for idx in 0..pps_count {
             c.scope_indexed(f.picture_parameter_sets, u32::from(idx), |ec| {
-                let len = ec.u16_be(f.nalu_length)?;
-                visit(ec, NALUType::PPS, idx.into(), len)
+                visit(ec, NALUType::PPS, idx.into())
             })?;
         }
         Ok((reserved, sps_count, pps_count))
+    }
+
+    fn read_parameter_nal<C: ByteCursor>(
+        c: &mut C,
+        read: impl FnOnce(&mut C::Sub) -> Result<NalUnit, H264CodecError>,
+    ) -> Result<(NalUnit, u16), H264CodecError> {
+        let f = &Self::F;
+        c.length_prefixed(f.nalu_length, LengthPrefix::U16Be, f.nalu_bytes, |nal| {
+            // The child starts with exactly the u16-sized slice, including its header.
+            let len = nal.remaining() as u16;
+            Ok((read(nal)?, len))
+        })
     }
 }
 
@@ -159,9 +173,9 @@ impl WireInspect for AvcDecoderConfigurationRecord {
         let mut sequence_parameter_sets = Vec::new();
         let mut picture_parameter_sets = Vec::new();
         let (reserved_3_bits_1, num_of_sequence_parameter_sets, num_of_picture_parameter_sets) =
-            Self::visit_arrays(c, |ec, kind, _, len| {
+            Self::visit_arrays(c, |ec, kind, _| {
                 if kind == NALUType::SPS {
-                    let nalu = ec.sub_bytes(f.nalu_bytes, len as usize, NalUnit::decode_wire)?;
+                    let (nalu, len) = Self::read_parameter_nal(ec, NalUnit::decode_wire)?;
                     let sps = Sps::try_from(&nalu)?;
                     sequence_parameter_sets.push(ParameterSetInAvcDecoderConfigurationRecord {
                         sequence_parameter_set_length: len,
@@ -176,7 +190,7 @@ impl WireInspect for AvcDecoderConfigurationRecord {
                             .find(|s| s.parameter_set.seq_parameter_set_id == id)?;
                         Some(sps.parameter_set.effective_chroma_format())
                     };
-                    let nalu = ec.sub_bytes(f.nalu_bytes, len as usize, |c| {
+                    let (nalu, len) = Self::read_parameter_nal(ec, |c| {
                         NalUnit::read_with_chroma(c, None, chroma_for)
                     })?;
                     let chroma = chroma_for(&nalu.body).unwrap_or(ChromaFormatIdc::Chroma420);
