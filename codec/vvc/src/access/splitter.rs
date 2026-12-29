@@ -4,7 +4,7 @@ use super::{
     VvcSequenceHeader, VvcVideoParameters,
     assembler::{
         AuSei, PuSei, TimingOls, aud_unit, check_after_ph, check_au_size, check_aud,
-        check_non_vcl_header, check_pu_order,
+        check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
@@ -25,6 +25,7 @@ struct LayerOrder {
 
 #[derive(Clone, Copy)]
 struct Picture {
+    ctbs: u64,
     single_subpicture: bool,
     layer: VvcLayerId,
     lsb: u16,
@@ -37,6 +38,7 @@ struct Picture {
 
 #[derive(Clone, Copy)]
 pub(super) struct PhysicalPu {
+    ctbs: u64,
     single_subpicture: bool,
     pub start: usize,
     sps_updates: SpsUpdates,
@@ -201,7 +203,10 @@ impl SourceSequence {
             single,
             video.same_timing,
             &video.timing_ols,
-        );
+        )
+        // A DUI applies to an operation point, not the layer carrying
+        // the SEI NAL. Use a safe upper bound if picture sizes differ.
+        .with_max_ctbs(pictures.iter().map(|p| p.ctbs).max().expect("physical PU"));
         for (i, pu) in pictures.iter().enumerate() {
             let end = pictures.get(i + 1).map_or(units.len(), |next| next.start);
             let group = &units[pu.start..end];
@@ -214,6 +219,7 @@ impl SourceSequence {
                 }
                 let kind = n.header().nal_unit_type;
                 if kind.is_vcl() {
+                    contents.observe_vcl(n.header(), !pu.mixed && !pu.immediate);
                     if !pu.mixed && kind != pu.kind {
                         at(tag);
                         return Err(VvcCodecError::picture(
@@ -622,6 +628,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
+                        ctbs: picture.ctbs,
                         single_subpicture: picture.single_subpicture,
                         sps_updates: self.sets.sps_updates,
                         start: if self.pictures.is_some() {
@@ -842,6 +849,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 || (kind == VvcNaluType::GdrNut && order.ph_recovery_poc_cnt == Some(0)));
         Ok((
             Picture {
+                ctbs: pic_size_in_ctbs(prefix, pps),
                 single_subpicture,
                 layer,
                 lsb,

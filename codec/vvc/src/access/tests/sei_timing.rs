@@ -43,12 +43,12 @@ fn direct_timing_order_and_content_use_all_nals_in_the_au() {
         result.is_ok()
     };
     for (a, b) in [(203, 0), (0, 1), (0, 130), (1, 130)] {
-        assert!(check(vec![a, 1, 0x58], vec![b, 1, 0x59]));
-        assert!(!check(vec![b, 1, 0x59], vec![a, 1, 0x58]));
+        assert!(check(vec![a, 1, 0x58], vec![b, 1, 0xd9]));
+        assert!(!check(vec![b, 1, 0xd9], vec![a, 1, 0x58]));
     }
     // No ordering edge exists between SLI and PT or DUI without BP.
     for a in [1, 130] {
-        assert!(check(vec![a, 1, 0x59], vec![203, 1, 0x58]));
+        assert!(check(vec![a, 1, 0xd9], vec![203, 1, 0x58]));
     }
     for kind in [203, 0, 1] {
         assert!(check(
@@ -132,9 +132,9 @@ fn content_class_compares_sublayer_counts_but_order_is_per_ols() {
     for equivalent in [false, true] {
         let map = explicit(equivalent);
         for kind in [203, 0, 1, 130] {
-            assert!(compare(&map, false, &a(kind, 0x59), &b(kind, 0x59)).is_ok());
+            assert!(compare(&map, false, &a(kind, 0xd9), &b(kind, 0xd9)).is_ok());
             assert_eq!(
-                compare(&map, false, &a(kind, 0x58), &b(kind, 0x59)).is_err(),
+                compare(&map, false, &a(kind, 0xd8), &b(kind, 0xd9)).is_err(),
                 equivalent
             );
         }
@@ -282,7 +282,13 @@ fn dui_budget_and_content_follow_a_decoding_unit_across_slices() {
             error.is_some()
         );
     };
+    // D.5.2. A DUI in an external channel can fill a missing index,
+    // but it cannot supply an absent VCL NAL. No DU can be empty.
     check(first.repeat(4), second.repeat(4), None);
+    check(second.to_vec(), first.to_vec(), Some(2));
+    check([&first[..], &second].concat(), second.to_vec(), Some(2));
+    check(first.to_vec(), vec![130, 1, 0x70], Some(5));
+    check(first.to_vec(), [&second[..], &first].concat(), Some(5));
     check(first.repeat(5), second.repeat(4), Some(2));
     check(first.repeat(4), second.repeat(5), Some(5));
     check(repeated.repeat(2), repeated.repeat(2), None);
@@ -386,5 +392,135 @@ fn omitted_duis_still_check_counts_and_exact_rbsp_bytes() {
             assert!(matches!(au.observe(&later),
                 Err(VvcCodecError::InvalidPicture { reason }) if reason == expected));
         }
+    }
+}
+
+#[test]
+fn dui_distance_uses_possible_vcl_not_the_physical_nal_index() {
+    use VvcNaluType::*;
+    let map = explicit(false);
+    let layers = 1 | 1 << 3 | 1 << 5;
+    let zero = prefix(0, vec![133, 4, 0xb8, 130, 1, 0xc0]);
+    let one = prefix(0, vec![133, 4, 0xb8, 130, 1, 0x50]);
+    let two = prefix(0, vec![133, 4, 0xb8, 130, 1, 0x70]);
+    let vcl = VvcNaluHeader::new(TrailNut);
+    let mut other = vcl;
+    other.nuh_layer_id = VvcLayerId::try_from(3).unwrap();
+    let check = |first: Option<&VvcNalUnit>, headers: &[VvcNaluHeader], last: &VvcNalUnit| {
+        let mut au = assembler::AuSei::new(layers, 0, false, &map);
+        if let Some(n) = first {
+            au.observe(n).unwrap();
+        }
+        for &h in headers {
+            au.observe_vcl(h, false);
+        }
+        au.observe(last)
+    };
+    // A prior, externally supplied DUI could have identified DU 0.
+    assert!(check(None, &[vcl], &one).is_ok());
+    assert!(check(Some(&zero), &[vcl, vcl], &two).is_ok());
+    assert!(check(Some(&zero), &[vcl, other], &two).is_err());
+    assert!(check(Some(&zero), &[other], &one).is_err());
+    let mut au = assembler::AuSei::new(layers, 0, false, &map);
+    au.observe(&zero).unwrap();
+    au.observe_vcl(vcl, false);
+    au.observe(&zero).unwrap();
+    assert!(au.observe(&one).is_err());
+}
+
+#[test]
+fn dui_distance_respects_the_actual_ols_temporal_sublayers() {
+    let tid = VvcTemporalIdPlus1::try_from(3).unwrap();
+    let mut vcl = VvcNaluHeader::new(VvcNaluType::TrailNut);
+    vcl.nuh_layer_id = VvcLayerId::try_from(3).unwrap();
+    vcl.nuh_temporal_id_plus1 = tid;
+    let raw = prefix(0, vec![133, 4, 0xae, 130, 1, 0x50]); // OLS 2, DU 1
+    let mut header = raw.header();
+    header.nuh_temporal_id_plus1 = tid;
+    let next = VvcNalUnit::try_new(header, raw.payload().clone()).unwrap();
+    for included in [false, true] {
+        let map = explicit(included);
+        let mut au = assembler::AuSei::new(1 | 1 << 3 | 1 << 5, 0, false, &map);
+        // C.6 step 4 keeps layer 3 at TID 2 only when the active
+        // VPS increases NumSubLayersInLayerInOLS[2][1] to 3.
+        au.observe_vcl(vcl, false);
+        assert_eq!(au.observe(&next).is_ok(), included);
+    }
+}
+
+#[test]
+fn dui_whole_and_subpicture_targets_keep_their_latest_intersecting_anchor() {
+    let map = explicit(false);
+    let sub = |selector: u16, payload| {
+        let [a, b] = selector.to_be_bytes();
+        prefix(0, vec![133, 5, a, b, 130, 1, payload])
+    };
+    let one = sub(0xfa60, 0x50); // OLS 0, ID 1, DU 1
+    let other = sub(0xfae0, 0xc0); // OLS 0, ID 3, DU 0
+    let both = sub(0xf49e, 0xc0);
+    let all = prefix(0, vec![133, 4, 0xb8, 130, 1, 0xc0]);
+    let later = prefix(0, vec![133, 4, 0xb8, 130, 1, 0x50]);
+    let vcl = VvcNaluHeader::new(VvcNaluType::TrailNut);
+    let check = |a: &VvcNalUnit, b: &VvcNalUnit, single| {
+        let mut au = assembler::AuSei::new(1 | 1 << 3 | 1 << 5, single, false, &map);
+        au.observe_vcl(vcl, false);
+        au.observe(a).unwrap();
+        au.observe(b)
+    };
+    assert!(check(&one, &other, 0).is_ok());
+    assert!(check(&one, &other, 1).is_err());
+    assert!(check(&one, &both, 0).is_err());
+    assert!(check(&one, &all, 0).is_err());
+    assert!(check(&later, &other, 0).is_err());
+    assert!(check(&all, &one, 0).is_err());
+    assert!(check(&one, &later, 0).is_ok());
+}
+
+#[test]
+fn physical_dui_index_is_bounded_by_active_picture_dimensions() {
+    // The splitter leaves slice addressing to the selected assembler.
+    // Supply enough synthetic VCL prefixes for the boundary to depend
+    // specifically on the bound SPS/PPS (two by two 64-sample CTUs).
+    let mut units = two_slices();
+    let continuation = units[4].clone();
+    let cfg = VvcAccessUnit::try_new(None, units.clone()).unwrap();
+    assert_eq!(
+        assembler::pic_size_in_ctbs(
+            &cfg.config().sequence().prefix,
+            &cfg.config().picture().prefix
+        ),
+        4
+    );
+    units.extend([continuation.clone(), continuation.clone()]);
+    units.push(prefix(0, vec![130, 1, 0x24])); // ue(v) 3
+    units.push(continuation);
+    assert!(physical(units.clone()).is_ok());
+    units[7] = prefix(0, vec![130, 1, 0x2c]); // ue(v) 4
+    assert_eq!(physical(units).err(), Some(7));
+}
+
+#[test]
+fn zero_sublayers_keeps_only_irap_and_immediate_gdr_for_dui_order() {
+    use VvcNaluType::*;
+    let mut bytes = video::HIGHEST.to_vec();
+    bytes[(60 - 16) / 8] ^= 0x08; // vps_max_tid_il_ref_pics_plus1
+    let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(bytes.into())).unwrap();
+    assert_eq!(
+        video.output_layer_sets[2].sublayers,
+        [Some(0), Some(0), Some(3)]
+    );
+    let map = assembler::TimingOls::explicit(&video);
+    let next = prefix(0, vec![133, 5, 0x95, 0x40, 130, 1, 0x50]); // OLSs 0 and 2, DU 1
+    let layers = map.layers(2).unwrap();
+    for (kind, delayed, ok) in [
+        (IdrNLp, false, true),
+        (CraNut, false, true),
+        (GdrNut, false, true),
+        (GdrNut, true, false),
+        (TrailNut, false, false),
+    ] {
+        let mut au = assembler::AuSei::new(layers, 0, false, &map);
+        au.observe_vcl(VvcNaluHeader::new(kind), delayed);
+        assert_eq!(au.observe(&next).is_ok(), ok, "{kind:?}, delayed={delayed}");
     }
 }

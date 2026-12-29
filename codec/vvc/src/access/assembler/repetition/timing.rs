@@ -1,8 +1,13 @@
 //! H.266 D.2.2. Ordering is per OLS index. Content agreement is also
 //! required between OLSs with the same layers and sublayer counts.
 
+mod du;
+
 use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
-use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, access::VvcVideoParameters};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluHeader, access::VvcVideoParameters,
+    params::MAX_TEMPORAL_ID,
+};
 use bytes::Bytes;
 use codec_h26x::{VvcSeiMessages, VvcSeiTiming};
 use std::{collections::HashMap, sync::Arc};
@@ -10,11 +15,12 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ols {
     layers: u64,
+    ordinary: [u64; MAX_TEMPORAL_ID as usize + 1],
     class: u16,
 }
 
-/// Retain only two facts per OLS from the VPS already bound for this
-/// picture. Prior AUs may still use the previous VPS at the same ID.
+/// Retain membership, temporal selection and equivalence from the VPS
+/// bound for this picture. Prior AUs may use another VPS at the same ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct TimingOls(Option<Arc<[Ols]>>);
 
@@ -35,12 +41,21 @@ impl TimingOls {
                     .entry(ols.sublayers.as_slice())
                     .or_insert(index as u16);
                 let mut layers = 0;
+                let mut ordinary = [0; MAX_TEMPORAL_ID as usize + 1];
                 for (i, need) in ols.sublayers.iter().enumerate() {
-                    if need.is_some() {
-                        layers |= 1u64 << video.layer_id(i).expect("VPS layer index").get();
+                    if let Some(need) = need {
+                        let layer = 1u64 << video.layer_id(i).expect("VPS layer index").get();
+                        layers |= layer;
+                        for mask in &mut ordinary[..usize::from(*need)] {
+                            *mask |= layer;
+                        }
                     }
                 }
-                Ols { layers, class }
+                Ols {
+                    layers,
+                    ordinary,
+                    class,
+                }
             })
             .collect();
         Self(Some(entries))
@@ -90,6 +105,7 @@ impl TimingOls {
 // avoid rescanning the ID map on every whole-OLS message.
 #[derive(Default)]
 struct Order {
+    sequence: du::Sequence,
     all: VvcSeiTiming,
     whole: VvcSeiTiming,
     parts: HashMap<u16, VvcSeiTiming>,
@@ -157,6 +173,8 @@ pub(super) struct AuTiming<'a> {
     order: HashMap<u16, Order>,
     copies: HashMap<(u16, usize), DuCopies>,
     single: u64,
+    prefix: du::Prefix,
+    pub(super) max_ctbs: u64,
 }
 
 impl<'a> AuTiming<'a> {
@@ -169,7 +187,13 @@ impl<'a> AuTiming<'a> {
             order: HashMap::new(),
             copies: HashMap::new(),
             single,
+            prefix: du::Prefix::new(),
+            max_ctbs: u64::MAX,
         }
+    }
+
+    pub(super) fn vcl(&mut self, h: VvcNaluHeader, delayed_gdr: bool) {
+        self.prefix.vcl(h, delayed_gdr);
     }
 
     pub(super) fn observe(
@@ -258,6 +282,19 @@ impl<'a> AuTiming<'a> {
                     let class = self.map.class(id);
                     let ids = parts(id);
                     let scope = if let Some(index) = index {
+                        let ols = self.map.0.as_ref().and_then(|m| m.get(usize::from(id)));
+                        if let Some(before) = self.prefix.before(ols, nal.header().temporal_id()) {
+                            if u64::from(index) >= self.max_ctbs {
+                                return Err(VvcCodecError::picture(
+                                    "DUI index outside PicSizeInCtbsY",
+                                ));
+                            }
+                            self.order
+                                .entry(id)
+                                .or_default()
+                                .sequence
+                                .observe(ids, index, before)?;
+                        }
                         self.copies.entry((id, value)).or_default().observe(ids)?;
                         Scope::Du { class, index }
                     } else {

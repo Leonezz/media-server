@@ -480,6 +480,8 @@ impl VvcIndependentSubBitstream {
                 }
                 continue;
             }
+            // Header-only input cannot prove a delayed GDR.
+            contents.observe_vcl(h, false);
             let layer = h.nuh_layer_id;
             if self.observed[usize::from(layer.get())] & (1 << h.temporal_id()) == 0 {
                 return Err(VvcCodecError::picture(

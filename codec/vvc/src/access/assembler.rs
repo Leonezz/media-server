@@ -219,6 +219,13 @@ pub(super) fn check_aud(
     Ok(())
 }
 
+// §7.4.3.5, Eq. (66). The physical splitter already has both prefixes.
+pub(super) fn pic_size_in_ctbs(sps: &crate::VvcSpsPrefix, pps: &crate::VvcPpsPrefix) -> u64 {
+    let ctu = 1 << (sps.sps_log2_ctu_size_minus5 + 5);
+    u64::from(pps.pps_pic_width_in_luma_samples.div_ceil(ctu))
+        * u64::from(pps.pps_pic_height_in_luma_samples.div_ceil(ctu))
+}
+
 // §7.4.2.2. Match the containing PU even if a subsequent OLS selection
 // would remove this NAL. A parameter set can belong to another layer.
 pub(super) fn check_non_vcl_header(
@@ -841,11 +848,22 @@ impl<T> VvcAccessUnitAssembler<T> {
                 if multi { 0 } else { layer },
                 self.same_timing,
                 picture.config.operating_points().timing_ols(),
-            );
+            )
+            .with_max_ctbs(pic_size_in_ctbs(
+                &picture.config.sequence().prefix,
+                &picture.config.picture().prefix,
+            ));
+            let delayed_gdr = picture
+                .picture_header()
+                .ph_recovery_poc_cnt
+                .is_some_and(|n| n > 0);
             for (nal, tag) in &self.units {
-                if !nal.must_discard()
-                    && let Err(error) = contents.observe(nal)
-                {
+                if nal.must_discard() {
+                    continue;
+                }
+                if nal.header().nal_unit_type.is_vcl() {
+                    contents.observe_vcl(nal.header(), delayed_gdr);
+                } else if let Err(error) = contents.observe(nal) {
                     at(tag);
                     return Err(error);
                 }

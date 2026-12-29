@@ -252,6 +252,15 @@ impl<'a> AuSei<'a> {
         }
     }
 
+    pub(in crate::access) fn with_max_ctbs(mut self, max_ctbs: u64) -> Self {
+        self.timing.max_ctbs = max_ctbs;
+        self
+    }
+
+    pub(in crate::access) fn observe_vcl(&mut self, h: crate::VvcNaluHeader, delayed_gdr: bool) {
+        self.timing.vcl(h, delayed_gdr);
+    }
+
     pub(in crate::access) fn observe(&mut self, nal: &'a VvcNalUnit) -> VvcCodecResult<()> {
         let VvcSyntax::Sei(messages) = nal.syntax() else {
             return Ok(());
