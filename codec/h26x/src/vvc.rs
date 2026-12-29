@@ -29,6 +29,8 @@ pub use dui::{
     VvcDecodingUnitDelays, VvcDecodingUnitInfo, VvcDecodingUnitLayout, VvcDecodingUnitPrefix,
 };
 mod extract;
+pub(super) mod film_grain;
+use film_grain::VvcFilmGrainCharacteristics;
 mod hash;
 mod manifest;
 pub use manifest::{
@@ -333,6 +335,8 @@ impl VvcSeiMessages {
 /// SeiData variants. Unknown and context-dependent syntax stays opaque.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcSeiPayload {
+    /// None cancels the model in output order. Reserved codes do not cancel it.
+    FilmGrainCharacteristics(Option<VvcFilmGrainCharacteristics>),
     BufferingPeriod(Box<VvcBufferingPeriod>),
     PictureTiming(Box<VvcPictureTiming>),
     SubpictureLevelInfo(VvcSubpictureLevelInfo),
@@ -398,6 +402,7 @@ fn buffer_bytes<T>(values: &Vec<T>) -> usize {
 
 fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
     match data {
+        SeiData::Codec(VvcSeiPayload::FilmGrainCharacteristics(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => bp.heap_bytes(),
         SeiData::Codec(VvcSeiPayload::PictureTiming(pt)) => pt.heap_bytes(),
         SeiData::Codec(VvcSeiPayload::DecodingUnitInfo(dui)) if dui.delays.is_some() => {
@@ -565,7 +570,7 @@ impl VvcSei {
             (_, 3) => return VvcPayloadSyntax::Filler,
             (_, 4) => return VvcPayloadSyntax::Registered,
             (_, 5) => return VvcPayloadSyntax::Unregistered,
-            (Prefix, 19) => "film_grain_characteristics",
+            (Prefix, 19) => return VvcPayloadSyntax::FilmGrainCharacteristics,
             (Prefix, 56) => "green_metadata",
             (Prefix, nesting::DECODING_UNIT_INFO) => return VvcPayloadSyntax::DecodingUnitInfo,
             (Suffix, 132) => return VvcPayloadSyntax::DecodedPictureHash,
@@ -606,6 +611,7 @@ impl VvcSei {
 #[derive(Clone, Copy)]
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
+    FilmGrainCharacteristics,
     AnnotatedRegions,
     ObjectMaskInfo,
     PrefixIndication,
@@ -628,6 +634,7 @@ impl VvcPayloadSyntax {
     fn label(self) -> &'static str {
         match self {
             Self::Prefix(syntax) => syntax.label(),
+            Self::FilmGrainCharacteristics => VvcFilmGrainCharacteristics::SCHEMA.name(),
             Self::AnnotatedRegions => VvcAnnotatedRegions::SCHEMA.name(),
             Self::ObjectMaskInfo => VvcObjectMaskInfo::SCHEMA.name(),
             Self::PrefixIndication => VvcSeiPrefixIndication::SCHEMA.name(),
@@ -664,6 +671,23 @@ impl VvcPayloadSyntax {
                     Extension
                 };
                 (SeiData::Codec(value), tail)
+            }
+            Self::FilmGrainCharacteristics => {
+                let info = c.scope(VvcFilmGrainCharacteristics::SCHEMA.root, |b| {
+                    VvcFilmGrainCharacteristics::decode(
+                        b,
+                        wire_codec::RbspBitCursor::more_rbsp_data,
+                    )
+                })?;
+                // D.2.1 requires the marker after an extension even if the
+                // last new syntax element ended exactly at the byte limit.
+                if info.as_ref().is_some_and(|v| v.extension.is_some()) && !c.has_bits(1) {
+                    c.bit(Sei::<()>::F.payload_bit_equal_to_one)?;
+                }
+                (
+                    SeiData::Codec(VvcSeiPayload::FilmGrainCharacteristics(info)),
+                    Extension,
+                )
             }
             Self::AnnotatedRegions => (
                 SeiData::Codec(VvcSeiPayload::AnnotatedRegions(c.scope(

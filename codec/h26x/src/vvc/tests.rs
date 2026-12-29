@@ -1,6 +1,7 @@
 mod acquisition;
 mod annotated_regions;
 mod depth;
+mod film_grain;
 mod indications;
 mod multiview;
 mod object_mask;
