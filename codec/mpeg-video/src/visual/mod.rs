@@ -148,41 +148,48 @@ pub struct Sequence {
     pub profile_and_level_indication: ProfileLevel,
 }
 
-/// A small, immutable projection of the preceding layer for boundary-aware
+// A new layer inherits this object even after a non-replayable sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Object {
+    profile: Option<ProfileLevel>,
+    visual: Option<VisualObject>,
+    id: Option<codes::ObjectId>,
+}
+
+/// A small, immutable projection of the preceding headers for boundary-aware
 /// VOP parsing. This value never owns reference pictures or decoder state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Context {
-    profile: Option<ProfileLevel>,
-    object_version: codes::Version,
+    object: Object,
     layout: Result<plane::Layout, DeferredReason>,
 }
 impl Default for Context {
     fn default() -> Self {
         Self {
-            profile: None,
-            object_version: codes::Version::One,
+            object: Object::default(),
             layout: Err(DeferredReason::MissingLayer),
         }
     }
 }
 impl Context {
     pub fn profile(self) -> Option<ProfileLevel> {
-        self.profile
+        self.object.profile
     }
     pub fn resolution(self) -> Result<Resolution, DeferredReason> {
         self.layout.map(|l| l.resolution)
     }
-    fn version_of(object: Option<&VisualObject>) -> codes::Version {
-        object
+    fn object_version(self) -> codes::Version {
+        self.object
+            .visual
             .and_then(|o| o.identifier)
             .map_or(codes::Version::One, |id| id.visual_object_verid)
     }
     fn studio_sequence(self) -> bool {
-        self.profile.is_some_and(ProfileLevel::studio)
+        self.profile().is_some_and(ProfileLevel::studio)
     }
     fn reset_layer(&mut self) {
         self.layout = Err(
-            if self.studio_sequence() || self.object_version == codes::Version::Studio {
+            if self.studio_sequence() || self.object_version() == codes::Version::Studio {
                 DeferredReason::Studio
             } else {
                 DeferredReason::MissingLayer
@@ -192,16 +199,24 @@ impl Context {
     fn apply(&mut self, unit: &Unit) {
         match &unit.header {
             Header::Sequence(sequence) => {
-                self.profile = Some(sequence.profile_and_level_indication);
-                self.object_version = codes::Version::One;
+                self.object = Object {
+                    profile: Some(sequence.profile_and_level_indication),
+                    ..Object::default()
+                };
                 self.reset_layer();
             }
             Header::SequenceEnd | Header::SessionError => *self = Self::default(),
             Header::VisualObject(object) => {
-                self.object_version = Self::version_of(object.available().ok());
+                self.object.visual = object.available().ok().copied();
+                self.object.id = None;
                 self.reset_layer();
             }
-            Header::VideoObject => self.reset_layer(),
+            Header::VideoObject => {
+                if let StartCode::VideoObject(id) = unit.start_code {
+                    self.object.id = Some(id);
+                }
+                self.reset_layer();
+            }
             Header::Layer(layer) => self.layout = layer.layout(),
             _ => {}
         }

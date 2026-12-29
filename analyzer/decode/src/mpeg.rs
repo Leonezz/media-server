@@ -58,7 +58,11 @@ trait Stream: Default + Send {
 
 impl<D: Stream> PictureDecoder for FileDecoder<D> {
     fn supports_thumbnail(&self, s: &AnalysisSession, id: FrameId) -> bool {
-        D::anchor(s, id).is_some()
+        s.frame(id)
+            .is_some_and(|f| !f.is_corrupted && !f.is_error_propagated)
+            && D::anchor(s, id).is_some()
+            && PictureTarget::display(s, id, DecodePurpose::Thumbnail)
+                .is_ok_and(|display| display.record == id)
     }
 
     fn decode(

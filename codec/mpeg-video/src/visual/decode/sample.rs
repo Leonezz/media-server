@@ -6,7 +6,7 @@ use crate::{
     VideoError, VideoResult,
     visual::{
         CodingType, Context, Headers,
-        access::{AccessUnit, Configuration, Timeline},
+        access::{AccessUnit, Configuration, LayerState, Timeline},
         clock::Origin,
     },
 };
@@ -14,28 +14,12 @@ use bytes::Bytes;
 use wire_codec::WireDecodeWith;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-#[derive(Debug)]
-struct Active {
-    configuration: Configuration,
-    decoder: Decoder,
-}
-
-impl Active {
-    fn new(configuration: Configuration) -> VideoResult<Self> {
-        let decoder = Decoder::try_from(configuration.layer())?;
-        Ok(Self {
-            configuration,
-            decoder,
-        })
-    }
-}
-
 /// Decode complete, single-VOP samples in decoding order. Use the default
 /// state for an in-band VOL. Seeking requires a new decoder and replay
 /// from a suitable intra picture.
 #[derive(Debug, Default)]
 pub struct SampleDecoder {
-    active: Option<Active>,
+    state: LayerState<Decoder>,
 }
 
 impl SampleDecoder {
@@ -46,27 +30,32 @@ impl SampleDecoder {
 
     /// Initialize at the beginning of a layer, before any timing history.
     pub fn from_configuration(configuration: Configuration) -> VideoResult<Self> {
+        let decoder = Decoder::try_from(configuration.layer())?;
         Ok(Self {
-            active: Some(Active::new(configuration)?),
+            state: LayerState::Active(configuration, decoder),
         })
     }
 
     /// Resume from an indexed boundary. Reference times are available for
     /// field prediction, but reference pictures still require replay from I.
     pub fn from_timeline(timeline: Timeline) -> VideoResult<Self> {
-        let Some((configuration, clock)) = timeline.0 else {
-            return Ok(Self::default());
-        };
-        let mut active = Active::new(configuration)?;
-        active.decoder.history = History::from_clock(clock);
-        Ok(Self {
-            active: Some(active),
-        })
+        match timeline.0 {
+            LayerState::Headers(context) => Ok(Self {
+                state: LayerState::Headers(context),
+            }),
+            LayerState::Active(configuration, clock) => {
+                let mut decoder = Decoder::try_from(configuration.layer())?;
+                decoder.history = History::from_clock(clock);
+                Ok(Self {
+                    state: LayerState::Active(configuration, decoder),
+                })
+            }
+        }
     }
 
     /// The context for the next sample. Sequence end deactivates it.
     pub fn configuration(&self) -> Option<&Configuration> {
-        self.active.as_ref().map(|a| &a.configuration)
+        self.state.configuration()
     }
 
     /// Reconstruct one picture. Header bit ranges refer to the input
@@ -109,24 +98,19 @@ impl SampleDecoder {
         if cancelled() {
             return Err(VideoError::Cancelled);
         }
-        let context = self
-            .configuration()
-            .map(Configuration::context)
-            .unwrap_or_default();
-        let headers = Headers::decode_with_exact(raw.clone(), context)?;
-        let unit = AccessUnit::for_replay(&headers, self.configuration())?;
+        let headers = Headers::decode_with_exact(raw.clone(), self.state.context())?;
+        let unit = self.state.for_replay(&headers)?;
 
         let mut replacement = unit
             .configuration_changed()
-            .then(|| Active::new(unit.configuration().clone()))
+            .then(|| Self::from_configuration(unit.configuration().clone()))
             .transpose()?;
-        let active = replacement
-            .as_mut()
-            .or(self.active.as_mut())
-            .ok_or(VideoError::Missing {
+        let LayerState::Active(_, decoder) = &mut replacement.as_mut().unwrap_or(self).state else {
+            return Err(VideoError::Missing {
                 syntax: "video_object_layer",
-            })?;
-        let result = match apply(&mut active.decoder, &unit, cancelled) {
+            });
+        };
+        let result = match apply(decoder, &unit, cancelled) {
             Err(error @ (VideoError::Cancelled | VideoError::MissingReference { .. })) => {
                 return Err(error);
             }
@@ -137,9 +121,9 @@ impl SampleDecoder {
             })?,
         };
         if unit.next_configuration().is_none() {
-            self.active = None;
-        } else if replacement.is_some() {
-            self.active = replacement;
+            self.state = LayerState::default();
+        } else if let Some(next) = replacement {
+            *self = next;
         }
         Ok(result)
     }

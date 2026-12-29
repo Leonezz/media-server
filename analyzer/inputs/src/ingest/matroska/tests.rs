@@ -559,6 +559,16 @@ fn mpeg_video_context_is_track_local_and_recovers_inside_a_laced_block() {
         ]
         .concat(),
     );
+    let repeated = open_mkv(&[CLUSTER, b"\xe7\x80", &first, &pair, &table]);
+    let picture = repeated.frames.last().unwrap();
+    assert_eq!(picture.kind, FrameKind::VideoDelta);
+    assert!(
+        crate::indexed_visual_sample(&repeated, picture.id)
+            .unwrap()
+            .timeline()
+            .configuration()
+            .is_some()
+    );
     let s = open_mkv(&[
         CLUSTER,
         b"\xe7\x80",

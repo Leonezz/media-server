@@ -24,10 +24,7 @@ impl VisualSample {
         self.anchor
     }
     pub(crate) fn context(&self) -> Context {
-        self.before
-            .configuration()
-            .map(Configuration::context)
-            .unwrap_or_default()
+        self.before.context()
     }
     pub(crate) fn signal(&self) -> Option<VideoSignal> {
         self.signal
@@ -49,70 +46,31 @@ pub fn indexed_visual_sample(
     }
 }
 
-#[derive(Debug)]
-pub(super) enum Reader {
-    Headers(Context),
-    Pictures {
-        timeline: Timeline,
-        references: References,
-    },
-}
-impl Default for Reader {
-    fn default() -> Self {
-        Self::Headers(Context::default())
-    }
+#[derive(Debug, Default)]
+pub(super) struct Reader {
+    timeline: Timeline,
+    references: References,
 }
 
 impl Reader {
-    fn context(&self) -> Context {
-        match self {
-            Self::Headers(context) => *context,
-            Self::Pictures { timeline, .. } => timeline
-                .configuration()
-                .map(Configuration::context)
-                .unwrap_or_default(),
-        }
-    }
     fn index(&mut self, headers: &Headers, id: FrameId, kind: FrameKind) -> VideoResult<Outcome> {
-        let previous = std::mem::replace(self, Self::Headers(headers.context()));
-        let config = kind == FrameKind::Config;
-        if config
-            || !headers
-                .units()
-                .iter()
-                .any(|u| matches!(u.header, Header::Plane(_)))
-        {
-            // A complete standalone VOL can initialize a following picture,
-            // including the next lace. An excerpt keeps only its probe context.
-            if config
-                || headers
-                    .units()
-                    .iter()
-                    .any(|u| matches!(u.header, Header::Layer(_)))
-            {
-                let layer = Configuration::from_headers(headers)?;
-                *self = Self::Pictures {
-                    timeline: Timeline::from(layer),
-                    references: References::Empty,
-                };
-            }
-            return Ok(Outcome::new(
-                if config {
-                    FrameKind::Config
-                } else {
-                    FrameKind::Unit
-                },
-                false,
-            ));
+        let before = std::mem::replace(&mut self.timeline, Timeline::after_gap(headers.context()));
+        let mut references = std::mem::take(&mut self.references);
+        if kind == FrameKind::Config {
+            self.timeline = Timeline::from(Configuration::from_headers(headers)?);
+            return Ok(Outcome::new(FrameKind::Config, false));
         }
-        let (mut timeline, mut references) = match previous {
-            Self::Headers(_) => (Timeline::default(), References::Empty),
-            Self::Pictures {
-                timeline,
-                references,
-            } => (timeline, references),
-        };
-        let before = timeline.clone();
+        if !headers
+            .units()
+            .iter()
+            .any(|u| matches!(u.header, Header::Plane(_)))
+        {
+            if let Some(layer) = Configuration::in_band(headers)? {
+                self.timeline = Timeline::from(layer);
+            }
+            return Ok(Outcome::new(FrameKind::Unit, false));
+        }
+        let mut timeline = before.clone();
         let plan = timeline.advance(headers)?;
         if plan.resets_references() {
             references = References::Empty;
@@ -120,7 +78,15 @@ impl Reader {
         let (kind, anchor) = match plan.plane().vop_coding_type {
             CodingType::Intra => (FrameKind::VideoKey, Some(references.intra(id))),
             CodingType::Predictive => (FrameKind::VideoDelta, references.predictive()),
-            CodingType::Bidirectional => (FrameKind::VideoDelta, references.bidirectional()),
+            // The current Visual decoder needs both anchors. H.262 can
+            // also reconstruct backward-only pictures following a lone I.
+            CodingType::Bidirectional => (
+                FrameKind::VideoDelta,
+                match references {
+                    References::Intra { preceding, .. } => preceding,
+                    _ => references.bidirectional(),
+                },
+            ),
             CodingType::Sprite => {
                 return Err(VideoError::Unsupported {
                     field: "vop_coding_type",
@@ -136,10 +102,8 @@ impl Reader {
             signal: config.signal(),
         };
         if timeline.configuration().is_some() {
-            *self = Self::Pictures {
-                timeline,
-                references,
-            };
+            self.timeline = timeline;
+            self.references = references;
         }
         Ok(Outcome {
             dimensions: Some((w.into(), h.into())),
@@ -151,10 +115,13 @@ impl Reader {
 impl AccessUnits for Reader {
     fn read(&mut self, mut packet: Packet<'_>) -> Outcome {
         packet.append(u::MPEG4_HEADERS, t::MPEG4_HEADERS, "MPEG-4 Visual");
-        let before = self.context();
+        let before = self.timeline.context();
         let kind = packet.kind;
         let mut out = match Headers::decode_with_exact(packet.bytes, before) {
-            Err(error) => failure(kind, error),
+            Err(error) => {
+                self.invalidate();
+                failure(kind, error)
+            }
             Ok(headers) => match self.index(&headers, packet.id, kind) {
                 Ok(out) => out,
                 // A missing layer after successful header parsing only

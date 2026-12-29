@@ -475,7 +475,7 @@ impl Layer {
                 .transpose()?;
             let version = match identifier {
                 Some(id) => id.video_object_layer_verid,
-                None => LayerVersion::try_from(u8::from(context.object_version))?,
+                None => LayerVersion::try_from(u8::from(context.object_version()))?,
             };
             let body = if let Some(reason) = version.deferred() {
                 Section::defer(b, end, reason)?

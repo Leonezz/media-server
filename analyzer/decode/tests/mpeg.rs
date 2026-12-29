@@ -229,6 +229,10 @@ fn h262_matroska(sample: &[u8]) -> analyzer_core::AnalysisSession {
 }
 
 fn mpeg_matroska(codec: &[u8], samples: &[&[u8]]) -> analyzer_core::AnalysisSession {
+    mpeg_blocks(codec, samples, [0, 0, 0x80])
+}
+
+fn mpeg_blocks(codec: &[u8], samples: &[&[u8]], first: [u8; 3]) -> analyzer_core::AnalysisSession {
     let len = u8::try_from(codec.len()).unwrap();
     let mut file = b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff\
         \x16\x54\xae\x6b"
@@ -241,14 +245,8 @@ fn mpeg_matroska(codec: &[u8], samples: &[&[u8]]) -> analyzer_core::AnalysisSess
     for (i, sample) in samples.iter().enumerate() {
         assert!(sample.len() + 4 < 127);
         // Even the orphan P and the metadata record carry the key flag.
-        file.extend([
-            0xa3,
-            0x80 | (sample.len() + 4) as u8,
-            0x81,
-            0,
-            i as u8,
-            0x80,
-        ]);
+        file.extend([0xa3, 0x80 | (sample.len() + 4) as u8, 0x81]);
+        file.extend(if i == 0 { first } else { [0, i as u8, 0x80] });
         file.extend_from_slice(sample);
     }
     Inputs::from_bytes("one.mkv", file.into(), None).unwrap()
@@ -299,6 +297,133 @@ fn visual_replay_requires_an_intra_after_a_gap_and_an_active_vol_after_end() {
         );
         let decoded = player.decode_frame(&s, id(n));
         assert!(decoded.frame().is_some(), "{n} {decoded:?}");
+    }
+}
+
+#[test]
+fn visual_restarts_with_an_inherited_object_but_requires_an_explicit_layer() {
+    let src = Inputs::from_bytes("sample.mp4", Bytes::from_static(VISUAL_MP4), None).unwrap();
+    let raw = |i: usize| {
+        src.source
+            .slice(src.frames[i].payload_range.clone())
+            .unwrap()
+    };
+    let (cfg, i, p, b) = (raw(0), raw(1), raw(2), raw(3));
+    let bare = &cfg[cfg.windows(4).position(|u| u == b"\0\0\x01\x20").unwrap()..];
+    let first = [cfg, i].concat();
+    let restart = [bare, i].concat();
+    let packed = [p, b].concat();
+    let excerpt = [bare, &i[..7]].concat(); // VOL + GOV
+    let end = [bare, b"\0\0\x01\xb1"].concat();
+    let s = mpeg_matroska(
+        b"V_MPEG4/ISO/ASP",
+        &[
+            &first, bare, i, &packed, p, &restart, p, &excerpt, i, bare, i, &end, i,
+        ],
+    );
+    let id = |n: usize| s.frames[n].id;
+    let mut player = analyzer_decode::playback().video();
+    for n in [1, 3, 4, 7, 8, 9, 11, 12] {
+        let frame = &s.frames[n];
+        assert_eq!(frame.kind, FrameKind::Unit, "{n} {}", frame.summary);
+        assert!(!frame.is_corrupted, "{n} {}", frame.summary);
+        assert!(!player.supports_thumbnail(&s, id(n)));
+    }
+    for (n, start) in [(0, 0), (2, 2), (5, 5), (6, 5), (10, 10)] {
+        let input = indexed_visual_sample(&s, id(n)).unwrap();
+        assert_eq!(input.replay_anchor(), Some(id(start)));
+        assert_eq!(
+            input.timeline().configuration().is_some(),
+            matches!(n, 2 | 6 | 10)
+        );
+        if n > 0 {
+            assert_eq!(
+                input.timeline().context().profile().map(u8::from),
+                Some(0xf1)
+            );
+        }
+        assert!(player.decode_frame(&s, id(n)).frame().is_some());
+    }
+}
+
+#[test]
+fn hidden_mpeg_references_produce_pixels_only_for_the_next_visible_picture() {
+    for (codec, bytes) in [
+        (b"V_MPEG4/ISO/ASP".as_slice(), VISUAL_MP4),
+        (b"V_MPEG2", MP4),
+    ] {
+        let src = Inputs::from_bytes("sample.mp4", Bytes::from_static(bytes), None).unwrap();
+        let mut pictures = src
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+        let first = pictures.next().unwrap();
+        let init = src
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::Config)
+            .map(|f| src.source.slice(f.payload_range.clone()).unwrap())
+            .unwrap_or_default();
+        let intra = [init, src.source.slice(first.payload_range.clone()).unwrap()].concat();
+        let p = src
+            .source
+            .slice(pictures.next().unwrap().payload_range.clone())
+            .unwrap();
+        for header in [[0, 0, 0x88], [0xff, 0xff, 0x80]] {
+            let mut s = mpeg_blocks(codec, &[&intra, p], header);
+            let (hidden, visible) = (s.frames[0].id, s.frames[1].id);
+            let mut player = analyzer_decode::playback().video();
+            assert_eq!(s.presentation().has_display(hidden), Some(false));
+            assert!(!player.supports_thumbnail(&s, hidden));
+            assert!(player.supports_thumbnail(&s, visible));
+            assert!(player.decode_frame(&s, visible).frame().is_some());
+            s.frames[1].is_error_propagated = true;
+            assert!(!player.supports_thumbnail(&s, visible));
+        }
+    }
+}
+
+#[test]
+fn missing_mp4_sample_does_not_lend_old_references_to_a_leading_b_vop() {
+    let mut bytes = VISUAL_MP4.to_vec();
+    // Split the original mdat at sample 3 so only that sample crosses
+    // the new box header. The next group reuses the track description.
+    assert_eq!(&bytes[40..44], b"mdat");
+    bytes[36..40].copy_from_slice(&(105u32 - 36).to_be_bytes());
+    bytes[105..109].copy_from_slice(&(297u32 - 105).to_be_bytes());
+    bytes[109..113].copy_from_slice(b"mdat");
+    let s = Inputs::from_bytes("gap.mp4", bytes.into(), None).unwrap();
+    let id = |pos| {
+        s.frames
+            .iter()
+            .find(|f| f.payload_range.start == pos)
+            .unwrap()
+            .id
+    };
+    let (previous, intra, leading, delta) = (id(78), id(132), id(151), id(205));
+    assert_ne!(
+        s.mp4_record(previous).unwrap().config,
+        s.mp4_record(intra).unwrap().config
+    );
+    assert_eq!(
+        indexed_visual_sample(&s, intra).unwrap().replay_anchor(),
+        Some(intra)
+    );
+    assert!(
+        indexed_visual_sample(&s, leading)
+            .unwrap()
+            .replay_anchor()
+            .is_none()
+    );
+    for warm in [false, true] {
+        let mut player = analyzer_decode::playback().video();
+        if warm {
+            assert!(player.decode_frame(&s, previous).frame().is_some());
+            assert!(player.decode_frame(&s, intra).frame().is_some());
+        }
+        assert!(!player.supports_thumbnail(&s, leading));
+        assert!(player.decode_frame(&s, leading).frame().is_none());
+        assert!(player.decode_frame(&s, delta).frame().is_some());
     }
 }
 
