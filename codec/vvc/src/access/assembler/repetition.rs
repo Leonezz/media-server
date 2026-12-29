@@ -27,6 +27,7 @@ pub(crate) use optimization::OptimizationInput;
 pub(in crate::access) use targets::PictureTargets;
 pub(crate) use targets::{OmniInput, OutputSignals};
 pub use text::VvcTextDescriptionUpdate;
+pub(crate) use text::{TextGroup, TextRecord};
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 pub(crate) use transforms::TransformGroup;
 pub use transforms::{VvcColourTransformState, VvcColourTransformUpdate};

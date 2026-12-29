@@ -4,7 +4,7 @@ pub use aps::{VvcAdaptationParameters, VvcAlfData, VvcApsData, VvcLmcsData, VvcS
 mod assembler;
 pub(crate) use assembler::{
     CodedPicture, MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals,
-    RapBinding, TransformGroup, subpicture_groups,
+    RapBinding, TextGroup, TextRecord, TransformGroup, subpicture_groups,
 };
 pub use assembler::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcColourTransformState,

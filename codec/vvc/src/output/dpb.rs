@@ -534,7 +534,10 @@ impl<T: Copy> Dpb<T> {
         let mut entry = Entry::new(picture, Some(id), picture.poc, Marking::Short);
         entry.rap = Some(current);
         if entry.latency.is_some() {
-            entry.signals = Some(self.histories.queue(picture.layer, picture.field, signals));
+            entry.signals = Some(
+                self.histories
+                    .queue(picture.layer, picture.field, signals)?,
+            );
             entry.alpha = alpha::Queued::capture(signals);
             // A later decoded declaration can precede this picture at output.
             entry.regions = regions::Queued::capture(signals);

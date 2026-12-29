@@ -21,6 +21,7 @@ mod phase;
 mod regions;
 mod source_timing;
 mod subpictures;
+mod text;
 mod transforms;
 
 #[allow(dead_code)]

@@ -1,9 +1,9 @@
-//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.31.2, 8.32.2, 8.33.2 and 8.34.2.
+//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.31.2, 8.32.2, 8.33.2, 8.34.2 and 8.35.2.
 //! Field pairs, display metadata and object identities share a CLVS.
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
     VvcFilmGrainOutput, VvcFilmGrainState, VvcFramePackingOutput, VvcOrderSignal, VvcOutputBatch,
-    VvcSeiSource, masks, omni, phase,
+    VvcSeiSource, masks, omni, phase, text,
 };
 use crate::{
     VvcLayerId,
@@ -281,6 +281,7 @@ struct Clvs<T> {
     packing: Packing<T>,
     omni: Option<Box<omni::History<T>>>,
     transforms: Option<(T, TransformGroup)>,
+    text: Option<text::History<T>>,
     grain: Persistent<T, VvcFilmGrainState>,
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
@@ -300,6 +301,7 @@ pub(super) struct Queued {
     packing: Option<(usize, u32, Option<VvcFramePacking>)>,
     omni: omni::Queued,
     transforms: Option<TransformGroup>,
+    text: Option<crate::access::TextGroup>,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     volume_status: VvcColourVolumeStatus,
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
@@ -323,6 +325,7 @@ pub(super) struct Histories<T> {
     slots: Vec<Option<Clvs<T>>>,
     omni_ordinal: u64,
     phase_entries: usize,
+    text: text::Budget,
     budget: masks::Budget,
 }
 
@@ -332,6 +335,7 @@ impl<T> Default for Histories<T> {
             slots: Vec::new(),
             omni_ordinal: 0,
             phase_entries: 0,
+            text: text::Budget::default(),
             budget: masks::Budget::default(),
         }
     }
@@ -391,7 +395,8 @@ impl<T: Copy> Histories<T> {
         layer: VvcLayerId,
         signal: Signal,
         input: crate::access::OutputSignals<'_>,
-    ) -> Queued {
+    ) -> crate::VvcCodecResult<Queued> {
+        self.text.queue(input.text)?;
         // Even an unannotated frame can follow a later-decoded update
         // in output order. Pin its slot now, before a layer-only restart.
         let slot = match self.active(layer) {
@@ -412,6 +417,7 @@ impl<T: Copy> Histories<T> {
                     previous: Previous::Closed,
                     omni: None,
                     transforms: None,
+                    text: None,
                     packing: Packing {
                         active: Persistent(None),
                         previous: None,
@@ -431,10 +437,11 @@ impl<T: Copy> Histories<T> {
             }
         };
         self.slots[slot].as_mut().expect("active CLVS").queued += 1;
-        Queued {
+        Ok(Queued {
             slot,
             signal,
             packing: input.packing,
+            text: input.text.cloned(),
             omni: omni::Queued::capture(input.omni, &mut self.omni_ordinal),
             transforms: input.transforms.cloned(),
             grain: VvcFilmGrainState::capture(input),
@@ -451,7 +458,7 @@ impl<T: Copy> Histories<T> {
             alpha: VvcAlphaState::capture(input),
             alpha_conflicts: input.alpha_conflicts,
             masks: masks::Queued::capture(input.masks, layer, &mut self.budget),
-        }
+        })
     }
 
     pub(super) fn release(
@@ -463,6 +470,7 @@ impl<T: Copy> Histories<T> {
             packing,
             omni,
             transforms,
+            text,
             grain,
             volume_status,
             volume,
@@ -493,6 +501,8 @@ impl<T: Copy> Histories<T> {
                 .film_grain
                 .push(VvcFilmGrainOutput { id, source, state });
         }
+        self.text
+            .release(id, text, &mut clvs.text, &mut batch.text_descriptions)?;
         let group = if let Some(local) = transforms {
             clvs.transforms = local.persisted(clvs.transforms.is_some()).map(|g| (id, g));
             Some((id, local))
@@ -616,6 +626,7 @@ impl<T: Copy> Histories<T> {
     fn close(&mut self, slot: usize) -> OutputResult<T, ()> {
         let clvs = self.slots[slot].take().expect("active or queued CLVS");
         clvs.previous.close()?;
+        self.text.retire(clvs.text);
         if let Some(history) = clvs.phase {
             self.phase_entries -= history.len();
         }
@@ -634,6 +645,7 @@ impl<T: Copy> Histories<T> {
         }
         self.slots.clear();
         self.phase_entries = 0;
+        self.text = text::Budget::default();
         self.budget = masks::Budget::default();
         Ok(())
     }

@@ -19,7 +19,7 @@ pub struct VvcTextDescriptionUpdate {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Entry {
+pub(crate) struct TextRecord {
     offset: u32,
     raw: u16,
     kept: u16,
@@ -27,13 +27,17 @@ struct Entry {
     whole: bool,
     // Exact identity in this AU only, including extension bits. Used to
     // distinguish repetitions from conflicting replacements on one picture.
-    identity: u32,
+    pub(crate) identity: u32,
 }
 
 const _: () = assert!(crate::annexb::MAX_ANNEX_B_UNITS <= u16::MAX as usize);
-const _: () = assert!(size_of::<Entry>() <= 32);
+const _: () = assert!(size_of::<TextRecord>() <= 32);
 
-impl Entry {
+impl TextRecord {
+    pub(crate) fn local(self) -> VvcTextDescriptionUpdate {
+        self.update(false)
+    }
+
     fn update(self, physical: bool) -> VvcTextDescriptionUpdate {
         VvcTextDescriptionUpdate {
             nal: usize::from(if physical { self.raw } else { self.kept }),
@@ -45,7 +49,7 @@ impl Entry {
 }
 
 #[derive(Default)]
-pub(super) struct Pending(Vec<(u8, Entry)>);
+pub(super) struct Pending(Vec<(u8, TextRecord)>);
 
 impl Pending {
     // Content::charge_layers bounds expanded entries before this call.
@@ -62,7 +66,7 @@ impl Pending {
             layers &= layers - 1;
             self.0.push((
                 layer,
-                Entry {
+                TextRecord {
                     offset: source.offset,
                     raw: source.raw as u16,
                     kept: source.kept as u16,
@@ -96,7 +100,13 @@ impl Pending {
 
 /// No strings or raw payloads are copied into delayed pictures.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TextGroup(Arc<[Entry]>);
+pub(crate) struct TextGroup(Arc<[TextRecord]>);
+
+impl TextGroup {
+    pub(crate) fn records(&self) -> &[TextRecord] {
+        &self.0
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Groups(Box<[(u8, TextGroup)]>);

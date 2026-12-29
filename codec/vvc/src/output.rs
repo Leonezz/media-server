@@ -15,6 +15,7 @@ mod references;
 mod refresh;
 mod regions;
 mod sequence;
+mod text;
 
 use crate::{
     VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, access::VvcDirectReference,
@@ -39,6 +40,7 @@ pub use regions::{
 };
 pub(crate) use sequence::derive_poc;
 use sequence::{Boundary, Input, Order, Picture, Sequence};
+pub use text::{VvcTextDescriptionEntry, VvcTextDescriptionState, VvcTextDescriptionsOutput};
 
 /// Source of a picture declaration, in the stream observed by the DPB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +159,9 @@ pub struct VvcOutputBatch<T> {
     /// CTI groups in actual release order, with the originating picture.
     /// These declarations do not modify the nominal VUI or decoded samples.
     pub colour_transforms: Vec<VvcColourTransformsOutput<T>>,
+    /// H.274 §8.35.2. Effective text IDs and local updates in release order.
+    /// Hidden and discarded pictures do not advance this history.
+    pub text_descriptions: Vec<VvcTextDescriptionsOutput<T>>,
     /// H.274 §8.6.2. Frame packing in release order, including
     /// cancellation, inheritance and uncertain subpicture coverage.
     /// Does not change output timing or combine the constituent views.
@@ -225,6 +230,7 @@ impl<T> VvcOutputBatch<T> {
             alpha_samples: Vec::new(),
             film_grain: Vec::new(),
             colour_transforms: Vec::new(),
+            text_descriptions: Vec::new(),
             frame_packing: Vec::new(),
             omnidirectional: Vec::new(),
             modality: Vec::new(),

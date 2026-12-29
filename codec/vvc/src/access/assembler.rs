@@ -22,7 +22,8 @@ pub(super) use repetition::{
     TimingOls,
 };
 pub(crate) use repetition::{
-    MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals, TransformGroup,
+    MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals, TextGroup,
+    TextRecord, TransformGroup,
 };
 pub use repetition::{VvcColourTransformState, VvcColourTransformUpdate, VvcTextDescriptionUpdate};
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};

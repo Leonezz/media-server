@@ -26,6 +26,7 @@ pub(crate) struct OmniInput<'a> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
     pub transforms: Option<&'a super::TransformGroup>,
+    pub text: Option<&'a super::TextGroup>,
     pub omni: OmniInput<'a>,
     pub packing: Local<codec_h26x::VvcFramePacking>,
     pub source_timing: Local<VvcDisplayUpdate<VvcSourcePictureTiming>>,
@@ -237,6 +238,7 @@ impl PictureTargets {
         }
         OutputSignals {
             transforms: self.transforms.get(layer),
+            text: self.text.get(layer),
             omni,
             packing: self.packing.local(layer),
             source_timing: self.source_timing.local(layer),
