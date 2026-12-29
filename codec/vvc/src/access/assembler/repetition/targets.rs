@@ -31,6 +31,7 @@ pub(crate) struct OutputSignals<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(in crate::access) lighting: super::lighting::Lighting,
     pub(in crate::access) packing: Targets<codec_h26x::VvcFramePacking>,
     pub(in crate::access) source_timing: Targets<VvcDisplayUpdate<VvcSourcePictureTiming>>,
     ffi_present: u64,
@@ -57,6 +58,7 @@ impl Default for PictureTargets {
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            lighting: super::lighting::Lighting::new(present),
             packing: Targets::new(present),
             source_timing: Targets::new(present),
             ffi_present: 0,
@@ -86,7 +88,8 @@ impl PictureTargets {
     }
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
-        self.packing.retained_heap_bytes()
+        self.lighting.heap_bytes()
+            + self.packing.retained_heap_bytes()
             + self.source_timing.retained_heap_bytes()
             + self.volume.retained_heap_bytes()
             + self.transfer.retained_heap_bytes()
@@ -152,7 +155,7 @@ impl PictureTargets {
 pub(in crate::access) struct Targets<S = SeiPayload> {
     pub(super) layers: u64,
     seen: u64,
-    whole: u64,
+    pub(super) whole: u64,
     records: Vec<(u64, Source, S)>,
 }
 
@@ -209,7 +212,7 @@ impl<S: Copy> Targets<S> {
         ))
     }
 
-    fn retained_heap_bytes(&self) -> usize {
+    pub(super) fn retained_heap_bytes(&self) -> usize {
         self.records.capacity() * size_of::<(u64, Source, S)>()
     }
 }

@@ -91,6 +91,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, false)
     }
+    /// Static display metadata for a present layer in the selected OLS.
+    /// Local sources address the entire AU, including other carrier layers.
+    pub fn lighting(&self, layer: VvcLayerId) -> crate::access::VvcLighting {
+        self.targets.lighting.get(layer, false)
+    }
     /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
     /// May be inherited. Use the target picture’s temporal ID for ticks().
     pub fn shutter_interval(&self, layer: VvcLayerId) -> Option<codec_h26x::VvcShutterInterval> {
@@ -333,6 +338,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// including cancellation and partial coverage.
     pub fn alpha_channel_update(&self) -> Option<(usize, u32)> {
         self.targets.alpha.source(self.layer_id(), false)
+    }
+    /// Static display metadata for this picture in the selected OLS.
+    /// Local sources address the entire AU, including other carrier layers.
+    pub fn lighting(&self) -> crate::access::VvcLighting {
+        self.targets.lighting.get(self.layer_id(), false)
     }
     /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
     /// May be inherited. Use the target picture’s temporal ID for ticks().

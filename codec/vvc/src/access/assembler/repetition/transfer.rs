@@ -1,8 +1,11 @@
-//! H.274 §§8.6.2, 8.12.2 and 8.27.2. One CLVS budget covers
-//! intersecting targets. ATC and SII require identical payloads and
-//! impose first-picture rules. For frame packing only the two
-//! self-containment flags must be stable, even across cancellation.
-use super::{MAX_AU_TARGETS, Target};
+//! H.274 §§8.6, 8.9, 8.10, 8.12, 8.13 and 8.27. One CLVS budget
+//! covers intersecting targets. Compare complete payloads except for
+//! frame packing, where only the two self-containment flags must be
+//! stable, even across cancellation.
+use super::{
+    MAX_AU_TARGETS, Target,
+    lighting::{Declaration, Values as Lighting},
+};
 use crate::{VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcLayerId};
 use bytes::Bytes;
 use codec_h26x::{VvcAlternativeTransfer, VvcShutterInterval};
@@ -79,12 +82,16 @@ impl<T: Copy> Active<T> {
 enum Kind {
     Transfer,
     Shutter,
+    Mastering,
+    Content,
+    Ambient,
     Packing,
 }
 
 pub(super) enum Update {
     Transfer(VvcAlternativeTransfer, Option<Bytes>),
     Shutter(VvcShutterInterval, Bytes),
+    Light(Declaration, Bytes),
     Packing([bool; 2]),
 }
 
@@ -155,6 +162,10 @@ impl Presence {
 pub(super) struct History {
     atc: Presence,
     sii: Presence,
+    mdcv: Presence,
+    clli: Presence,
+    ave: Presence,
+    pub(super) lighting: Lighting,
     packing: u64,
     table: Option<Arc<Table>>,
     pub(super) active: Active<VvcAlternativeTransfer>,
@@ -165,17 +176,32 @@ impl History {
     pub(super) fn finish(&mut self, first_irap: u64, first_picture: u64) {
         self.atc.blocked |= first_irap & !self.atc.seen;
         self.sii.blocked |= first_picture & !self.sii.seen;
+        self.mdcv.blocked |= first_picture & !self.mdcv.seen;
+        self.ave.blocked |= first_irap & !self.ave.seen;
+        // §8.10.2 permits first CLLI at any point in the CLVS.
+    }
+
+    fn seen(&self) -> u64 {
+        self.atc.seen
+            | self.sii.seen
+            | self.mdcv.seen
+            | self.ave.seen
+            | self.clli.seen
+            | self.packing
     }
 
     pub(super) fn end(&mut self, layers: u64) {
-        let affected = (self.atc.seen | self.sii.seen | self.packing) & layers;
+        let affected = self.seen() & layers;
         self.packing &= !layers;
         self.atc.end(layers, &mut self.active);
         self.sii.end(layers, &mut self.shutter);
+        self.mdcv.end(layers, &mut self.lighting.mastering);
+        self.ave.end(layers, &mut self.lighting.ambient);
+        self.clli.end(layers, &mut self.lighting.content);
         if affected == 0 {
             return;
         }
-        if self.atc.seen | self.sii.seen | self.packing == 0 {
+        if self.seen() == 0 {
             self.table = None;
             return;
         }
@@ -224,6 +250,25 @@ impl History {
                     .check(layers, "shutter interval missing on initial picture")?,
                 "different shutter intervals for the same CLVS target",
             ),
+            Update::Light(Declaration::Mastering(_), _) => (
+                Kind::Mastering,
+                self.mdcv
+                    .check(layers, "mastering display missing on initial picture")?,
+                "different mastering displays for the same CLVS target",
+            ),
+            Update::Light(Declaration::Content(_), _) => (
+                Kind::Content,
+                &mut self.clli.seen,
+                "different content light levels for the same CLVS target",
+            ),
+            Update::Light(Declaration::Ambient(_), _) => (
+                Kind::Ambient,
+                self.ave.check(
+                    layers,
+                    "ambient viewing environment missing on initial IRAP",
+                )?,
+                "different ambient viewing environments for the same CLVS target",
+            ),
             Update::Packing(_) => (
                 Kind::Packing,
                 &mut self.packing,
@@ -238,7 +283,9 @@ impl History {
             let identity = match &update {
                 Update::Packing(flags) => Some(Identity::Packing(*flags)),
                 Update::Transfer(info, None) => Some(Identity::Transfer(*info)),
-                Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) => table
+                Update::Transfer(_, Some(raw))
+                | Update::Shutter(_, raw)
+                | Update::Light(_, raw) => table
                     .payloads
                     .get(raw)
                     .map(|&(index, _)| Identity::Payload(index)),
@@ -262,7 +309,7 @@ impl History {
         let identity = match &update {
             Update::Packing(flags) => Identity::Packing(*flags),
             Update::Transfer(info, None) => Identity::Transfer(*info),
-            Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) => {
+            Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) | Update::Light(_, raw) => {
                 Identity::Payload(table.intern(raw.clone(), layers)?)
             }
         };
@@ -290,6 +337,15 @@ impl History {
             match update {
                 Update::Transfer(value, _) => self.active.set(layer, whole, value),
                 Update::Shutter(value, _) => self.shutter.set(layer, whole, value),
+                Update::Light(Declaration::Mastering(value), _) => {
+                    self.lighting.mastering.set(layer, whole, value)
+                }
+                Update::Light(Declaration::Content(value), _) => {
+                    self.lighting.content.set(layer, whole, value)
+                }
+                Update::Light(Declaration::Ambient(value), _) => {
+                    self.lighting.ambient.set(layer, whole, value)
+                }
                 Update::Packing(_) => {} // display persistence follows output order
             }
         }
@@ -396,7 +452,17 @@ mod tests {
         history
             .observe(1, 0, &[0], Update::Transfer(PQ, None))
             .unwrap();
-        for update in [Update::Transfer(PQ, None), Update::Packing([false, true])] {
+        for update in [
+            Update::Transfer(PQ, None),
+            Update::Packing([false, true]),
+            Update::Light(
+                Declaration::Content(codec_h26x::ContentLight {
+                    max_content_light_level: 1000,
+                    max_pic_average_light_level: 400,
+                }),
+                Bytes::from_static(&[3, 0xe8, 1, 0x90]),
+            ),
+        ] {
             assert!(history.clone().observe(2, 2, &[], update).is_err());
         }
         history.end(1);

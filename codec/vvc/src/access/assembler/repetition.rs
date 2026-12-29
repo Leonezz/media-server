@@ -4,6 +4,7 @@
 mod alpha;
 mod declarations;
 mod depth;
+mod lighting;
 mod masks;
 mod regions;
 mod targets;
@@ -12,6 +13,8 @@ mod transfer;
 pub(in crate::access) use alpha::ActivePictures;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
+use lighting::Declaration;
+pub use lighting::{VvcLighting, VvcLightingSignal};
 pub(in crate::access) use masks::MaskPicture;
 pub(crate) use masks::{MaskGeometry, MaskInput};
 pub(crate) use targets::OutputSignals;
@@ -311,10 +314,10 @@ impl CvsNesting {
         let mut au = AuSei::new(layers, single, same_timing, map);
         au.nesting = current;
         au.first_irap = first_irap;
-        au.first_picture = starts;
         // Nested signalling can target a whole CVS. Only an actual PU
         // in this AU has a picture subject to an output decision.
         au.targets = PictureTargets::new(present);
+        au.targets.lighting.starts = starts;
         au
     }
 
@@ -504,7 +507,6 @@ impl DrapTargets {
 pub(in crate::access) struct AuSei<'a> {
     nesting: CvsNesting,
     first_irap: u64,
-    first_picture: u64,
     targets: PictureTargets,
     regions: regions::RegionBounds,
     depth: depth::Updates,
@@ -577,7 +579,6 @@ impl<'a> AuSei<'a> {
             same_timing,
             nesting: CvsNesting::default(),
             first_irap: 0,
-            first_picture: 0,
             targets: PictureTargets::default(),
             regions: regions::RegionBounds::default(),
             depth: depth::Updates::default(),
@@ -653,7 +654,8 @@ impl<'a> AuSei<'a> {
         })?;
         self.nesting
             .transfer
-            .finish(self.first_irap, self.first_picture);
+            .finish(self.first_irap, self.targets.lighting.starts);
+        self.targets.lighting.active = self.nesting.transfer.lighting.clone();
         self.targets.exposure = self.nesting.transfer.shutter.clone();
         self.targets.preferred = self.nesting.transfer.active.clone();
         Ok(CheckedSei {
@@ -729,12 +731,25 @@ impl<'a> AuSei<'a> {
                     field(whole, info);
                 }
             }
-            // Even a single SII or extended ATC needs a byte identity
-            // across AUs. Preserve the normal one-byte ATC fast path.
+            // Compare all logical payload bytes across AUs, including
+            // extensions. A one-byte ATC is already its own identity.
             let alternative = messages.alternative_transfer_at(header, offset);
             let shutter = messages.shutter_interval_at(header, offset);
             let extended = alternative.is_some() && header.size > 1;
-            let needs_identity = extended || shutter.is_some();
+            let lighting = messages
+                .mastering_display_at(header, offset)
+                .map(Declaration::Mastering)
+                .or_else(|| {
+                    messages
+                        .content_light_at(header, offset)
+                        .map(Declaration::Content)
+                })
+                .or_else(|| {
+                    messages
+                        .ambient_viewing_at(header, offset)
+                        .map(Declaration::Ambient)
+                });
+            let needs_identity = extended || shutter.is_some() || lighting.is_some();
             if let Some(first) = self.pending.take() {
                 let first_rbsp = rbsp(first.nal);
                 self.content.add(
@@ -811,6 +826,19 @@ impl<'a> AuSei<'a> {
                     transfer::Update::Transfer(info, raw),
                 )?;
                 self.targets.transfer.insert(layers, whole, source, header);
+            }
+            if let Some(info) = lighting {
+                let present = layers & self.targets.lighting.present;
+                if present != 0 {
+                    let data = payload(bytes.as_ref().expect("lighting payload"), header, offset)?;
+                    self.nesting.transfer.observe(
+                        present,
+                        whole,
+                        ids,
+                        transfer::Update::Light(info, data),
+                    )?;
+                    self.targets.lighting.insert(present, whole, source, info);
+                }
             }
             if let Some(info) = shutter {
                 let present = layers & self.targets.shutter.layers;

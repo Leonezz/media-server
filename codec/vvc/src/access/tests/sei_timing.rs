@@ -8,6 +8,7 @@ mod decoding_unit;
 mod display;
 mod drap;
 mod frame_field;
+mod lighting;
 mod packing;
 mod picture_timing;
 mod shutter;

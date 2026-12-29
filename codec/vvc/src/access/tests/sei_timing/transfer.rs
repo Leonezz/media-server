@@ -41,7 +41,10 @@ fn atc_requires_the_first_irap_and_preserves_exact_payload_identity() {
     }
 }
 
-fn push(r: &mut VvcAccessUnitAssembler<usize>, picture: &[VvcNalUnit]) -> VvcAccessUnit<usize> {
+pub(super) fn push(
+    r: &mut VvcAccessUnitAssembler<usize>,
+    picture: &[VvcNalUnit],
+) -> VvcAccessUnit<usize> {
     for (i, n) in picture.iter().enumerate() {
         assert!(r.push(n.clone(), i).unwrap().is_none());
     }

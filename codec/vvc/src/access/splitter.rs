@@ -156,6 +156,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, true)
     }
+    /// Static display metadata for a present layer before OLS extraction.
+    /// Local sources address the entire AU, including other carrier layers.
+    pub fn lighting(&self, layer: VvcLayerId) -> crate::access::VvcLighting {
+        self.targets.lighting.get(layer, true)
+    }
     /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
     /// May be inherited. Use the target picture’s temporal ID for ticks().
     pub fn shutter_interval(&self, layer: VvcLayerId) -> Option<codec_h26x::VvcShutterInterval> {

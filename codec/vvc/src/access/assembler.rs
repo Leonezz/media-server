@@ -22,6 +22,7 @@ pub(super) use repetition::{
     TimingOls,
 };
 pub(crate) use repetition::{MaskGeometry, MaskInput, OutputSignals};
+pub use repetition::{VvcLighting, VvcLightingSignal};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,6 +482,13 @@ impl<T> VvcAccessUnit<T> {
         self.targets
             .alpha
             .source(self.picture.header.nuh_layer_id, false)
+    }
+    /// Static display metadata for this picture.
+    /// Local sources address the entire AU, including other carrier layers.
+    pub fn lighting(&self) -> crate::access::VvcLighting {
+        self.targets
+            .lighting
+            .get(self.picture.header.nuh_layer_id, false)
     }
     /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
     /// May be inherited. Use the target picture’s temporal ID for ticks().
