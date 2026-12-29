@@ -116,16 +116,19 @@ impl Clock {
             seconds: plane.modulo_time_base,
             increment: plane.vop_time_increment,
         };
-        self.period = match self.between(prefix, origin)? {
-            Some(time) => Some(time.period),
-            None => self.period(origin),
-        };
-        Ok(())
+        self.advance_prefix(prefix, origin).map(|_| ())
     }
 
-    #[cfg(feature = "decode")]
-    pub(super) fn commit_b(&mut self, period: NonZeroU64) {
-        self.period = Some(period);
+    pub(super) fn advance_prefix(
+        &mut self,
+        prefix: Prefix,
+        origin: Origin,
+    ) -> VideoResult<Option<Times>> {
+        let time = self.between(prefix, origin)?;
+        // A leading B may use only the future I. It still has to precede
+        // that I, but it cannot establish a distance to the absent past.
+        self.period = time.map(|t| t.period).or_else(|| self.period(origin));
+        Ok(time)
     }
 }
 

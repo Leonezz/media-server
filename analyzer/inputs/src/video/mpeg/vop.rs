@@ -86,14 +86,12 @@ impl Reader {
         let (kind, anchor, future) = match plan.plane().vop_coding_type {
             CodingType::Intra => (FrameKind::VideoKey, Some(references.intra(id)), None),
             CodingType::Predictive => (FrameKind::VideoDelta, references.predictive(id), None),
-            // The current Visual decoder needs both anchors. H.262 can
-            // also reconstruct backward-only pictures following a lone I.
+            // A lone I is a valid starting point for backward-only B
+            // pictures. Only the macroblock parser can determine whether
+            // an additional, earlier reference is actually needed.
             CodingType::Bidirectional => (
                 FrameKind::VideoDelta,
-                match references {
-                    References::Intra { preceding, .. } => preceding,
-                    _ => references.bidirectional(),
-                },
+                references.bidirectional(),
                 references.future(),
             ),
             CodingType::Sprite => {

@@ -14,7 +14,7 @@ use crate::{
         plane::Prefix,
     },
 };
-use std::{num::NonZeroU64, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(super) enum Colocated {
@@ -52,7 +52,7 @@ pub(super) struct History {
 
 pub(super) enum Update {
     Reference { clock: Clock, vectors: Vectors },
-    Between(NonZeroU64),
+    Between(Clock),
 }
 
 impl History {
@@ -101,20 +101,18 @@ impl History {
 
     pub(super) fn between(&self, prefix: Prefix, origin: Origin) -> VideoResult<Between<'_>> {
         let window = self.backward()?;
-        let past = window.past.as_ref().ok_or(VideoError::MissingReference {
-            direction: Direction::Forward,
-        })?;
-        let time = self
-            .clock
-            .between(prefix, origin)?
-            .ok_or(VideoError::Missing {
-                syntax: "B-VOP reference times",
-            })?;
+        let mut clock = self.clock;
+        let time = clock.advance_prefix(prefix, origin)?;
         Ok(Between {
-            past,
+            // A seek may restore earlier timestamps without their pixels.
+            past: window
+                .past
+                .as_ref()
+                .zip(time)
+                .map(|(image, time)| Past { image, time }),
             future: &window.latest,
             vectors: &window.vectors,
-            time,
+            clock,
         })
     }
 
@@ -133,25 +131,36 @@ impl History {
                     vectors,
                 });
             }
-            Update::Between(period) => self.clock.commit_b(period),
+            Update::Between(clock) => self.clock = clock,
         }
     }
 }
 
-pub(super) struct Between<'a> {
-    pub(super) past: &'a Arc<Image>,
-    pub(super) future: &'a Image,
-    vectors: &'a Vectors,
+pub(super) struct Past<'a> {
+    pub(super) image: &'a Arc<Image>,
     pub(super) time: Times,
 }
 
-impl Between<'_> {
+pub(super) struct Between<'a> {
+    past: Option<Past<'a>>,
+    pub(super) future: &'a Image,
+    vectors: &'a Vectors,
+    clock: Clock,
+}
+
+impl<'a> Between<'a> {
+    pub(super) fn past(&self) -> VideoResult<&Past<'a>> {
+        self.past.as_ref().ok_or(VideoError::MissingReference {
+            direction: Direction::Forward,
+        })
+    }
+
     pub(super) fn colocated(&self, index: u32) -> VideoResult<Colocated> {
         self.vectors.at(index)
     }
 
     pub(super) fn finish(self) -> Update {
-        Update::Between(self.time.period)
+        Update::Between(self.clock)
     }
 }
 
@@ -222,6 +231,7 @@ impl Times {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU64;
 
     #[test]
     fn direct_uses_separate_backward_truncation_only_for_zero_delta_components() {

@@ -417,21 +417,80 @@ fn missing_mp4_sample_does_not_lend_old_references_to_a_leading_b_vop() {
         indexed_visual_sample(&s, intra).unwrap().replay_anchor(),
         Some(intra)
     );
-    assert!(
-        indexed_visual_sample(&s, leading)
-            .unwrap()
-            .replay_anchor()
-            .is_none()
-    );
+    let input = indexed_visual_sample(&s, leading).unwrap();
+    assert_eq!(input.replay_anchor(), Some(intra));
+    assert_eq!(input.future_reference(), Some(intra));
     for warm in [false, true] {
         let mut player = analyzer_decode::playback().video();
         if warm {
             assert!(player.decode_frame(&s, previous).frame().is_some());
             assert!(player.decode_frame(&s, intra).frame().is_some());
         }
-        assert!(!player.supports_thumbnail(&s, leading));
-        assert!(player.decode_frame(&s, leading).frame().is_none());
+        // The header permits an attempt from the I. This particular
+        // direct macroblock requires the missing previous group.
+        for state in [
+            player.decode_frame(&s, leading),
+            player.decode_thumbnail(&s, leading, || false),
+        ] {
+            let DecodeState::Undecodable { missing_prereq, .. } = state else {
+                panic!("unexpected leading picture {state:?}")
+            };
+            assert_eq!(
+                yams_diagnostics::Diagnostic::diagnostic(&missing_prereq)
+                    .unwrap()
+                    .code(),
+                "mpeg_video.missing_reference"
+            );
+        }
         assert!(player.decode_frame(&s, delta).frame().is_some());
+    }
+    // A direct macroblock needs both images for reconstruction but only
+    // the colocated I/P syntax to establish its own bit boundaries.
+    let id = s.frame(leading).unwrap().sub_units[0];
+    let inspect = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+    let page = inspect(&s, s.sub_unit(id).unwrap(), None, &mut || false).unwrap();
+    assert_eq!(page.error_message, None);
+    assert!(page.tree.find_by_path("macroblock[0].modb").is_some());
+}
+
+#[test]
+fn a_closed_visual_group_can_start_at_its_only_reference() {
+    // A black I precedes a closed group with a different I at tick 2.
+    // Both macroblocks of the B at tick 1 select that future image.
+    let first = b"\0\0\x01\x20\x08\x86\x84\0\x22\x80\x82\x01\x0a\x31\
+        \0\0\x01\xb6\x11\x81\xc6\x08\xf6\xdf\xc6\xdb\x7e";
+    let next = b"\0\0\x01\xb3\x00\x10\x27\0\0\x01\xb6\x15\x81\xc6\xc1\x3e\xdf\xc6\xdb\x7e";
+    let leading = b"\0\0\x01\xb6\x93\x81\x92\x9d\x3b";
+    let s = mpeg_matroska(b"V_MPEG4/ISO/ASP", &[first, next, leading]);
+    let (previous, intra, target) = (s.frames[0].id, s.frames[1].id, s.frames[2].id);
+    let sample = indexed_visual_sample(&s, target).unwrap();
+    assert_eq!(sample.replay_anchor(), Some(intra));
+    assert_eq!(sample.future_reference(), Some(intra));
+    for history in [&[][..], &[previous][..], &[previous, intra][..]] {
+        let mut player = analyzer_decode::playback().video();
+        for &id in history {
+            let state = player.decode_frame(&s, id);
+            let image = state.frame().unwrap();
+            if id == previous {
+                assert!(image.planes.samples(Component::Y).all(|p| p == 16));
+            }
+        }
+        assert!(player.supports_thumbnail(&s, target));
+        for state in [
+            player.decode_frame(&s, target),
+            player.decode_thumbnail(&s, target, || false),
+        ] {
+            let DecodeState::Ready(picture) = state else {
+                panic!("unexpected outcome {state:?}")
+            };
+            assert_eq!(picture.pts_ms, s.frames[2].pts_ms);
+            for (i, y) in picture.planes.samples(Component::Y).enumerate() {
+                assert_eq!(y, if i % 32 < 8 { 128 } else { 32 });
+            }
+            for c in [Component::Cb, Component::Cr] {
+                assert!(picture.planes.samples(c).all(|p| p == 128));
+            }
+        }
     }
 }
 

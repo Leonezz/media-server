@@ -230,6 +230,9 @@ flowchart TD
    retain their byte ranges without creating pictures. The presentation index
    uses the container clock and suppresses invisible output. A leading
    B picture in an open group may require the previous group's anchor.
+   A lone I allows the decoder to try backward-only prediction. Each
+   macroblock that uses a past image must still resolve that reference
+   before the decoder can publish a picture.
    The [native provider](decode/src/mpeg.rs) uses bounded replay to
    reconstruct the necessary I/P references and the selected picture.
    Reference planes belong to the decoder and never enter the index.

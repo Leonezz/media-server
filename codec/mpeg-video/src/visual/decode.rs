@@ -123,8 +123,8 @@ impl DecodedFrame {
 
 impl Decoder {
     /// Decode one exact, coded VOP. A predictive picture uses the most
-    /// recent successful reference of this layer. Bidirectional pictures
-    /// need both anchors in decoding order and never replace them.
+    /// recent successful reference of this layer. A B-VOP needs the future
+    /// I/P and any past image used by its macroblocks. It replaces neither.
     /// Start a fresh decoder on a new VOL or a random-access seek.
     pub fn decode(
         &mut self,
@@ -193,7 +193,7 @@ impl Pixels {
                 return Err(VideoError::Cancelled);
             }
             let mut block = target(&mut pixels.image, i / columns, i % columns)?;
-            b.repeat().apply(&mut block, decoder.precision);
+            b.repeat()?.apply(&mut block, decoder.precision);
         }
         Ok(pixels)
     }
@@ -307,9 +307,10 @@ impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
         let inter = match &mut self.reconstruction {
             Reconstruction::Intra => None,
             Reconstruction::Bidirectional(b) => {
-                let prediction = b
-                    .restore(index, column == 0 || index == packet_start, &mb)
-                    .ctx(VideoError::Macroblock, context)?;
+                let prediction = match b.restore(index, column == 0 || index == packet_start, &mb) {
+                    Err(error @ VideoError::MissingReference { .. }) => return Err(error),
+                    result => result.ctx(VideoError::Macroblock, context)?,
+                };
                 if self.pixels.is_none() {
                     // Leading skips consume no bits. Their count is exactly
                     // the index of the first transmitted macroblock, even
@@ -388,7 +389,7 @@ impl<F: FnMut() -> bool> WireDecodeWith<Draft<'_, F>> for Prepared {
         // succeeds. An uncoded VOP never enters bidirectional reconstruction.
         let image = match (draft.pixels, &draft.reconstruction) {
             (Some(pixels), _) => Arc::new(pixels.image),
-            (None, Reconstruction::Bidirectional(b)) => b.repeated_image(),
+            (None, Reconstruction::Bidirectional(b)) => b.repeated_image()?,
             (None, _) => return Err(unsupported("vop_coded", 0u8)),
         };
         if (draft.cancelled)() {

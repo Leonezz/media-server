@@ -79,12 +79,16 @@ impl<'a> Bidirectional<'a> {
         Ok(matches!(self.pair.colocated(index)?, Colocated::Skipped))
     }
 
-    pub(super) fn repeated_image(&self) -> Arc<Image> {
-        Arc::clone(self.pair.past)
+    pub(super) fn repeated_image(&self) -> VideoResult<Arc<Image>> {
+        Ok(Arc::clone(self.pair.past()?.image))
     }
 
-    pub(super) fn repeat(&self) -> Prediction<'a> {
-        Prediction::Single(self.pair.past, Motion::Frame(Vector::ZERO), Rounding::Up)
+    pub(super) fn repeat(&self) -> VideoResult<Prediction<'a>> {
+        Ok(Prediction::Single(
+            self.pair.past()?.image,
+            Motion::Frame(Vector::ZERO),
+            Rounding::Up,
+        ))
     }
 
     pub(super) fn finish(self) -> Update {
@@ -101,23 +105,14 @@ impl<'a> Bidirectional<'a> {
             self.forward.last = [Vector::ZERO; 2];
             self.backward.last = [Vector::ZERO; 2];
         }
-        let past = self.pair.past;
         let future = self.pair.future;
         if mb.kind() == MacroblockType::CoLocatedSkip {
-            return Ok(self.repeat());
+            return self.repeat();
         }
         let header = mb
             .bidirectional()
             .ok_or(VideoError::Missing { syntax: "modb" })?;
-        let interpolate = |forward, backward| Prediction::Interpolated {
-            past,
-            forward,
-            future,
-            backward,
-        };
-        let forward = |motion| Prediction::Single(past, motion, Rounding::Up);
-        let backward = |motion| Prediction::Single(future, motion, Rounding::Up);
-        Ok(match header.motion {
+        let motion = match header.motion {
             BMotion::Direct(diff) => {
                 let Colocated::Coded(motion) = self.pair.colocated(index)? else {
                     return Err(invalid("co_located_not_coded", 1u8));
@@ -126,34 +121,51 @@ impl<'a> Bidirectional<'a> {
                     None => Vector::ZERO,
                     Some(v) => Vector::ZERO.decode(v, NonZeroU8::MIN)?,
                 };
-                let (a, b) = direct(
+                let (forward, backward) = direct(
                     motion,
                     delta,
-                    self.pair.time,
+                    self.pair.past()?.time,
                     self.precision,
                     self.top_field_first,
                 )?;
-                interpolate(a, b)
+                Directions::Interpolated { forward, backward }
             }
-            BMotion::Frame(Directions::Forward(v)) => forward(self.forward.frame(v)?),
-            BMotion::Frame(Directions::Backward(v)) => backward(self.backward.frame(v)?),
-            BMotion::Frame(Directions::Interpolated {
-                forward: a,
-                backward: b,
-            }) => interpolate(self.forward.frame(a)?, self.backward.frame(b)?),
+            BMotion::Frame(Directions::Forward(v)) => Directions::Forward(self.forward.frame(v)?),
+            BMotion::Frame(Directions::Backward(v)) => {
+                Directions::Backward(self.backward.frame(v)?)
+            }
+            BMotion::Frame(Directions::Interpolated { forward, backward }) => {
+                Directions::Interpolated {
+                    forward: self.forward.frame(forward)?,
+                    backward: self.backward.frame(backward)?,
+                }
+            }
             BMotion::Fields(Directions::Forward(f)) => {
-                forward(self.forward.fields(f.references.parities(), f.vectors)?)
+                Directions::Forward(self.forward.fields(f.references.parities(), f.vectors)?)
             }
             BMotion::Fields(Directions::Backward(b)) => {
-                backward(self.backward.fields(b.references.parities(), b.vectors)?)
+                Directions::Backward(self.backward.fields(b.references.parities(), b.vectors)?)
             }
-            BMotion::Fields(Directions::Interpolated {
-                forward: a,
-                backward: b,
-            }) => interpolate(
-                self.forward.fields(a.references.parities(), a.vectors)?,
-                self.backward.fields(b.references.parities(), b.vectors)?,
-            ),
+            BMotion::Fields(Directions::Interpolated { forward, backward }) => {
+                Directions::Interpolated {
+                    forward: self
+                        .forward
+                        .fields(forward.references.parities(), forward.vectors)?,
+                    backward: self
+                        .backward
+                        .fields(backward.references.parities(), backward.vectors)?,
+                }
+            }
+        };
+        Ok(match motion {
+            Directions::Forward(v) => Prediction::Single(self.pair.past()?.image, v, Rounding::Up),
+            Directions::Backward(v) => Prediction::Single(future, v, Rounding::Up),
+            Directions::Interpolated { forward, backward } => Prediction::Interpolated {
+                past: self.pair.past()?.image,
+                forward,
+                future,
+                backward,
+            },
         })
     }
 }
