@@ -7,6 +7,12 @@ use crate::{
 };
 use std::num::NonZeroU8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LumaPrecision {
+    Half,
+    Quarter,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Vector {
     pub(super) x: i32,
@@ -71,14 +77,14 @@ impl Vector {
         (v >> 1) | (v & 1)
     }
 
-    pub(super) fn chroma(self) -> Self {
+    fn chroma(self) -> Self {
         Self {
             x: Self::div2_round(self.x),
             y: Self::div2_round(self.y),
         }
     }
 
-    pub(super) fn chroma_four(vectors: [Self; 4]) -> Self {
+    fn chroma_four(vectors: [Self; 4]) -> Self {
         // All four luma blocks are present for a rectangular VOP.
         // Table 7-10, in sixteenths of a chroma sample.
         fn round(sum: i32) -> i32 {
@@ -113,6 +119,44 @@ fn candidate(a: Option<Vector>, b: Option<Vector>, c: Option<Vector>) -> Vector 
 }
 
 impl Motion {
+    /// ISO/IEC 14496-2 §§7.6.5 and 7.7. Chroma always uses half-sample units.
+    /// Convert each quarter-sample displacement *before* summing four
+    /// vectors. Truncating the sum instead changes small signed offsets.
+    pub(super) fn chroma(self, precision: LumaPrecision) -> Self {
+        let half = |v: Vector| match precision {
+            LumaPrecision::Half => v,
+            LumaPrecision::Quarter => Vector {
+                x: v.x / 2,
+                y: v.y / 2,
+            },
+        };
+        match self {
+            Self::Frame(v) => Self::Frame(half(v).chroma()),
+            Self::Four(v) => Self::Frame(Vector::chroma_four(v.map(half))),
+            Self::Fields {
+                references,
+                vectors,
+            } => Self::Fields {
+                references,
+                vectors: vectors.map(|v| {
+                    // Field vectors here are in field lines. The reference
+                    // model scales y in frame lines and drops the low bit
+                    // when stepping by two rows (mvLookupUV, motionCompFieldUV).
+                    // In field units this floors before chroma rounding:
+                    // -1 quarter luma step gives -1 half chroma step, +1 gives 0.
+                    match precision {
+                        LumaPrecision::Half => v,
+                        LumaPrecision::Quarter => Vector {
+                            x: v.x / 2,
+                            y: v.y.div_euclid(2),
+                        },
+                    }
+                    .chroma()
+                }),
+            },
+        }
+    }
+
     fn neighbours(self) -> [Vector; 4] {
         match self {
             Self::Frame(vector) => [vector; 4],
@@ -211,6 +255,70 @@ mod tests {
         assert_eq!(candidate(None, Some(v), None), v);
         assert_eq!(candidate(Some(v), None, Some(w)), Vector { x: 2, y: -6 });
         assert_eq!(candidate(Some(v), Some(Vector::ZERO), None), Vector::ZERO);
+    }
+
+    #[test]
+    fn quarter_chroma_converts_signed_components_before_averaging() {
+        let quarter = LumaPrecision::Quarter;
+        let v = |x| Vector { x, y: -x };
+        // 3/2 + 1/2 + 1/2 + 1/2 = 1 before table lookup, not 3.
+        for sign in [1, -1] {
+            let vectors = [v(3 * sign), v(sign), v(sign), v(sign)];
+            assert_eq!(
+                Motion::Four(vectors).chroma(quarter),
+                Motion::Frame(Vector::ZERO)
+            );
+            assert_eq!(
+                Motion::Frame(v(sign)).chroma(quarter),
+                Motion::Frame(Vector::ZERO)
+            );
+        }
+        let references = FieldReferences {
+            forward_top_field_reference: false,
+            forward_bottom_field_reference: true,
+        };
+        let fields = Motion::Fields {
+            references,
+            vectors: [v(1), v(-1)],
+        };
+        assert_eq!(
+            fields.chroma(quarter),
+            Motion::Fields {
+                references,
+                vectors: [Vector { x: 0, y: -1 }, Vector::ZERO],
+            }
+        );
+    }
+
+    #[test]
+    fn vertical_quarter_field_offsets_keep_the_field_phase_before_rounding() {
+        let references = FieldReferences {
+            forward_top_field_reference: true,
+            forward_bottom_field_reference: false,
+        };
+        // One chroma field line spans eight quarter luma field steps.
+        // The reference model's frame-line rounding followed by field
+        // addressing gives these half-chroma offsets within each period.
+        let phase = [0, 0, 1, 1, 1, 1, 1, 1];
+        for y in -1024i32..1024 {
+            let offsets = [y, -1 - y];
+            let fields = Motion::Fields {
+                references,
+                vectors: offsets.map(|y| Vector { x: 0, y }),
+            };
+            let expected = offsets.map(|dy| Vector {
+                x: 0,
+                y: 2 * dy.div_euclid(8) + phase[dy.rem_euclid(8) as usize],
+            });
+            assert_eq!(
+                fields.chroma(LumaPrecision::Quarter),
+                Motion::Fields {
+                    references,
+                    vectors: expected
+                },
+                "dy={y}"
+            );
+        }
     }
 
     #[test]
