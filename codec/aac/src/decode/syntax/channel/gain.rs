@@ -54,7 +54,12 @@ pub struct SsrAdjustment {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_14496_3_2019, syntax = "4.4.2", semantics = "4.6.12.3.1")]
-#[wire_transient(adjust_num, doc = "Number of gain changes in this subband window.")]
+#[wire_transient(
+    adjust_num,
+    constraint = "4.6.12.3.1",
+    doc = "Number of gain changes in this subband window.",
+    note = "A short region has only four distinct positions, including the last region of a long start."
+)]
 pub struct SsrGainWindow {
     /// Gain changes in chronological order.
     pub adjustments: Vec<SsrAdjustment>,

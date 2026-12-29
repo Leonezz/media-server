@@ -340,5 +340,7 @@ fn ssr_only_allows_the_full_frame_and_checks_typed_changes_before_writing() {
     };
     ga.frame_length_flag = true;
     assert_eq!(asc.output_samples_per_frame(), None);
+    assert_eq!(asc.output_channels(), None);
+    assert!(AacCoreConfig::grammar(&asc).is_err());
     reject_before_write(asc);
 }
