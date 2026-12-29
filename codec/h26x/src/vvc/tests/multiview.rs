@@ -48,12 +48,21 @@ fn dimensions_and_positions_only_belong_in_prefix_messages() {
     assert_eq!(sdi.layers[0].auxiliary_id(), VvcAuxiliaryId::Alpha);
     assert_eq!(&*sdi.layers[0].sdi_associated_primary_layer_idx, &[2, 1]);
     assert_eq!(sdi.layers[3].auxiliary_id(), VvcAuxiliaryId::Reserved(250));
+    assert_eq!(
+        sdi.layer_role(3),
+        VvcLayerRole::Known(VvcAuxiliaryId::Alpha)
+    );
+    assert_eq!(
+        sdi.layer_role(28),
+        VvcLayerRole::Known(VvcAuxiliaryId::Reserved(250))
+    );
+    assert_eq!(sdi.layer_role(0), VvcLayerRole::Unknown);
     assert_eq!(&*mvp.view_position, &[2, 0, 1]);
     assert_eq!(sei.messages[0].interpreted_bits, 110);
     assert_eq!(sei.messages[1].interpreted_bits, 10);
     assert_eq!(
         sei.retained_heap_bytes(),
-        buffer_bytes(&sei.messages) + 4 * size_of::<VvcSdiLayer>() + 6
+        buffer_bytes(&sei.messages) + 2 * size_of::<usize>() + 4 * size_of::<VvcSdiLayer>() + 6
     );
     for (path, start, n, clause) in [
         (
@@ -114,6 +123,25 @@ fn inferred_values_and_full_width_view_ids_preserve_physical_coordinates() {
     assert_eq!(empty.sdi_max_layers_minus1, 63);
     assert!(empty.layers.is_empty() && empty.view_ids().next().is_none());
     assert_eq!(empty.num_views(), 1);
+    assert_eq!(
+        empty.layer_role(55),
+        VvcLayerRole::Known(VvcAuxiliaryId::Primary)
+    );
+    assert_eq!(empty.layer_role(64), VvcLayerRole::Unknown);
+}
+
+#[test]
+fn conflicting_sdi_layer_ids_do_not_establish_an_auxiliary_role() {
+    // The auxiliary declaration references a primary by index, with
+    // both entries claiming the same layer identifier.
+    let raw = [208, 6, 5, 0, 8, 0, 0x40, 0, 0x80];
+    let (sei, _) = valid(Prefix, &rbsp_vec_to_ebsp_bytes(raw.to_vec()));
+    let VvcSeiDeclaration::ScalabilityDimensionInfo(sdi) = sei.declarations().next().unwrap().2
+    else {
+        panic!()
+    };
+    assert_eq!(sdi.layer_role(0), VvcLayerRole::Conflicting);
+    assert_eq!(sdi.layer_role(1), VvcLayerRole::Unknown);
 }
 
 #[test]
@@ -161,7 +189,7 @@ fn maximum_primary_set_and_detail_limit_use_the_actual_allocations() {
     let data = b.into_vec();
     let mut msg = vec![208, u8::try_from(data.len()).unwrap()];
     msg.extend(data);
-    let size = 64 * size_of::<VvcSdiLayer>() + 63;
+    let size = 2 * size_of::<usize>() + 64 * size_of::<VvcSdiLayer>() + 63;
     let n = MAX_SEI_DETAIL_HEAP_BYTES / size;
     let mut raw = msg.repeat(n + 1);
     raw.push(0x80);
@@ -171,7 +199,7 @@ fn maximum_primary_set_and_detail_limit_use_the_actual_allocations() {
     assert_eq!(
         sei.retained_heap_bytes(),
         buffer_bytes(&sei.messages)
-            + n * size
+            + (n + 1) * size
             + buffer_bytes(&sei.omitted_pu_payloads)
             + buffer_bytes(&sei.omitted_declarations)
     );
@@ -181,6 +209,19 @@ fn maximum_primary_set_and_detail_limit_use_the_actual_allocations() {
         panic!()
     };
     assert_eq!(sdi.layers.len(), 64);
+    let VvcSeiDeclaration::ScalabilityDimensionInfo(first) = sei.declarations().next().unwrap().2
+    else {
+        panic!()
+    };
+    assert!(std::sync::Arc::ptr_eq(&sdi.layers, &first.layers));
+    let VvcSeiDeclaration::ScalabilityDimensionInfo(last) = sei.declarations().last().unwrap().2
+    else {
+        panic!()
+    };
+    assert_eq!(
+        last.layer_role(63),
+        VvcLayerRole::Known(VvcAuxiliaryId::Alpha)
+    );
     assert!(
         sdi.layers[63]
             .sdi_associated_primary_layer_idx

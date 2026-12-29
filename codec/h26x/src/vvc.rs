@@ -35,8 +35,11 @@ pub use manifest::{
 };
 mod multiview;
 pub use multiview::{
-    VvcAuxiliaryId, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo, VvcSdiLayer,
+    VvcAuxiliaryId, VvcLayerRole, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo,
+    VvcSdiLayer,
 };
+pub(super) mod object_mask;
+use object_mask::VvcObjectMaskInfo;
 mod nesting;
 mod picture_timing;
 pub use picture_timing::{
@@ -352,6 +355,8 @@ pub enum VvcSeiPayload {
     DepthRepresentationInfo(VvcDepthRepresentationInfo),
     MultiviewAcquisitionInfo(VvcMultiviewAcquisitionInfo),
     MultiviewViewPosition(VvcMultiviewViewPosition),
+    /// None cancels the previous object mask information in output order.
+    ObjectMaskInfo(Option<VvcObjectMaskInfo>),
     /// None cancels the prior sample aspect ratio.
     SampleAspectRatio(Option<VvcSampleAspectRatio>),
     ShutterInterval(VvcShutterInterval),
@@ -395,9 +400,10 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::DepthRepresentationInfo(dri)) => {
             size_of_val(&*dri.depth_nonlinear_representation_model)
         }
-        SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => sdi.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => sdi.retained_heap_bytes(),
         SeiData::Codec(VvcSeiPayload::MultiviewAcquisitionInfo(mai)) => mai.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => mvp.view_position.len(),
+        SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
@@ -573,7 +579,7 @@ impl VvcSei {
             (_, 214) => "processing_order_nesting",
             (_, 215) => "encoder_optimization_info",
             (Prefix, 216) => "source_picture_timing_info",
-            (_, 217) => "object_mask_info",
+            (_, 217) => return VvcPayloadSyntax::ObjectMaskInfo,
             (Prefix, 218) => "modality_info",
             (Prefix, 219) => "text_description",
             (Prefix, 220) => "digitally_signed_content_initialization",
@@ -592,6 +598,7 @@ impl VvcSei {
 #[derive(Clone, Copy)]
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
+    ObjectMaskInfo,
     PrefixIndication,
     Filler,
     DependentRap,
@@ -612,6 +619,7 @@ impl VvcPayloadSyntax {
     fn label(self) -> &'static str {
         match self {
             Self::Prefix(syntax) => syntax.label(),
+            Self::ObjectMaskInfo => VvcObjectMaskInfo::SCHEMA.name(),
             Self::PrefixIndication => VvcSeiPrefixIndication::SCHEMA.name(),
             Self::Filler => Filler::SCHEMA.name(),
             Self::DependentRap => "dependent_rap_indication",
@@ -647,6 +655,12 @@ impl VvcPayloadSyntax {
                 };
                 (SeiData::Codec(value), tail)
             }
+            Self::ObjectMaskInfo => (
+                SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(
+                    c.scope(VvcObjectMaskInfo::SCHEMA.root, VvcObjectMaskInfo::decode)?,
+                )),
+                Extension,
+            ),
             Self::PrefixIndication => (
                 SeiData::Codec(VvcSeiPayload::PrefixIndication(c.scope(
                     VvcSeiPrefixIndication::SCHEMA.root,

@@ -4,7 +4,7 @@
 mod declarations;
 mod depth;
 mod timing;
-pub(in crate::access) use declarations::CvsDeclarations;
+pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
@@ -22,6 +22,14 @@ use wire_codec::{WireCodecError, ebsp::unescape_ebsp_to_rbsp};
 
 const MAX_IDENTICAL: usize = 4;
 type Counts = HashMap<(u32, Bytes), u8>;
+
+/// A local source before and after removal of discarded NALs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Source {
+    raw: usize,
+    kept: usize,
+    offset: u32,
+}
 
 /// A PU with at most four constrained payloads needs neither an RBSP
 /// buffer nor a table. Remember only the relevant source NAL indices.

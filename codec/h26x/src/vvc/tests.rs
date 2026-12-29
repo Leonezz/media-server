@@ -2,6 +2,7 @@ mod acquisition;
 mod depth;
 mod indications;
 mod multiview;
+mod object_mask;
 
 use std::collections::VecDeque;
 

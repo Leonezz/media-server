@@ -2,13 +2,16 @@
 //! A declaration belongs to the whole source CVS,
 //! including SEI messages in NAL units that layer extraction can discard.
 
-use super::{payload, rbsp};
+use super::{Source, payload, rbsp};
 use crate::{
     VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType, VvcSyntax,
     access::layers::bit,
 };
 use bytes::Bytes;
-use codec_h26x::{VvcManifestDescription, VvcSeiDeclaration};
+use codec_h26x::{
+    VvcAuxiliaryId, VvcLayerRole, VvcManifestDescription, VvcScalabilityDimensionInfo,
+    VvcSeiDeclaration,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -18,6 +21,40 @@ use wire_codec::WireCodecError;
 struct Manifest {
     data: Bytes,
     descriptions: BTreeMap<u16, VvcManifestDescription>,
+}
+
+/// Keep one shared layer table across the CVS. A source index is valid
+/// only inside the AU that actually carries the declaration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::access) struct SdiBinding {
+    value: Option<VvcScalabilityDimensionInfo>,
+    source: Option<Source>,
+}
+
+impl SdiBinding {
+    pub(in crate::access) fn role(&self, layer: crate::VvcLayerId) -> VvcLayerRole {
+        self.value
+            .as_ref()
+            .map_or(VvcLayerRole::Unknown, |info| info.layer_role(layer.get()))
+    }
+
+    pub(in crate::access) fn update(&self) -> Option<(usize, u32)> {
+        self.source.map(|s| (s.kept, s.offset))
+    }
+
+    pub(in crate::access) fn physical_update(&self) -> Option<(usize, u32)> {
+        self.source.map(|s| (s.raw, s.offset))
+    }
+
+    pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
+        // A local declaration already owns this table in the SEI NAL.
+        if self.source.is_some() {
+            return 0;
+        }
+        self.value
+            .as_ref()
+            .map_or(0, VvcScalabilityDimensionInfo::retained_heap_bytes)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -140,6 +177,7 @@ enum Pass {
 
 #[derive(Clone, Default)]
 pub(in crate::access) struct CvsDeclarations {
+    pub(in crate::access) sdi: SdiBinding,
     crei: Crei,
     views: Views,
     manifest: Option<Arc<Manifest>>,
@@ -215,13 +253,18 @@ impl CvsDeclarations {
         let mut dependent_views = false;
         let mut alpha = false;
         let mut depth = false;
+        let mut discarded = 0;
+        if pass != Pass::Prefixes {
+            self.sdi.source = None;
+        }
         for (index, (nal, _)) in units.iter().enumerate() {
+            if nal.must_discard() {
+                discarded += 1;
+                continue;
+            }
             let VvcSyntax::Sei(messages) = nal.syntax() else {
                 continue;
             };
-            if nal.must_discard() {
-                continue;
-            }
             if pass != Pass::Prefixes {
                 targets |= messages.constrained_rasl_layers(nal.header().nuh_layer_id.get());
             }
@@ -235,17 +278,21 @@ impl CvsDeclarations {
                 {
                     continue;
                 }
-                if let VvcSeiDeclaration::ScalabilityDimensionInfo {
-                    alpha: has_alpha,
-                    depth_layers,
-                    ..
-                } = item
-                    && (dependent_views || has_alpha && alpha || depth_layers != 0 && depth)
-                {
-                    return Err((
-                        index,
-                        VvcCodecError::picture("SDI follows a dependent SEI in the same AU"),
-                    ));
+                if let VvcSeiDeclaration::ScalabilityDimensionInfo(sdi) = &item {
+                    if dependent_views
+                        || alpha && sdi.auxiliary_layers(VvcAuxiliaryId::Alpha) != 0
+                        || depth && sdi.auxiliary_layers(VvcAuxiliaryId::Depth) != 0
+                    {
+                        return Err((
+                            index,
+                            VvcCodecError::picture("SDI follows a dependent SEI in the same AU"),
+                        ));
+                    }
+                    self.sdi.source.get_or_insert(Source {
+                        raw: index,
+                        kept: index - discarded,
+                        offset,
+                    });
                 }
                 dependent_views |= matches!(
                     item,
@@ -291,14 +338,9 @@ impl CvsDeclarations {
         aux_layers: u64,
     ) -> VvcCodecResult<()> {
         match item {
-            VvcSeiDeclaration::ScalabilityDimensionInfo {
-                max_layers,
-                num_views,
-                alpha,
-                depth_layers,
-            } => {
+            VvcSeiDeclaration::ScalabilityDimensionInfo(sdi) => {
                 let v = &mut self.views;
-                if u32::from(max_layers) < v.visible_layers.count_ones() {
+                if u32::from(sdi.sdi_max_layers_minus1) + 1 < v.visible_layers.count_ones() {
                     return Err(VvcCodecError::picture(
                         "more VCL layers than declared in SDI",
                     ));
@@ -309,14 +351,17 @@ impl CvsDeclarations {
                     data,
                     !start && v.first_observed,
                 )?;
-                v.bind_count(num_views)?;
+                v.bind_count(sdi.num_views() as u8)?;
+                let alpha = sdi.auxiliary_layers(VvcAuxiliaryId::Alpha) != 0;
                 if *v.alpha.get_or_insert(alpha) != alpha {
                     return Err(VvcCodecError::picture("SDI lacks a required alpha layer"));
                 }
+                let depth_layers = sdi.auxiliary_layers(VvcAuxiliaryId::Depth);
                 if v.depth_layers & !depth_layers != 0 {
                     return Err(VvcCodecError::picture("SDI lacks a required depth layer"));
                 }
                 v.depth_layers = depth_layers;
+                self.sdi.value = Some(sdi);
             }
             VvcSeiDeclaration::MultiviewViewPosition { num_views }
             | VvcSeiDeclaration::MultiviewAcquisitionInfo { num_views } => {

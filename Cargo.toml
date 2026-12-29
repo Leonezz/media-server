@@ -121,6 +121,7 @@ itertools = "0.14.0"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures = "0.3.34"
 base64 = "0.22.1"
+oxilangtag = { version = "0.1.6", default-features = false }
 url = "2.5.9"
 tower = "0.5"
 percent-encoding = "2"

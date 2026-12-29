@@ -12,6 +12,8 @@ pub mod crc;
 pub mod ebsp;
 pub mod errors;
 pub mod inspect;
+#[cfg(feature = "language")]
+pub mod language;
 pub mod nalu;
 pub mod rfc4571;
 pub mod traits;

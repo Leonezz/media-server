@@ -18,7 +18,7 @@ mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
     AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-    DrapTargets, PuSei, SliLayer, TimingOls,
+    DrapTargets, PuSei, SdiBinding, SliLayer, TimingOls,
 };
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
@@ -374,6 +374,7 @@ pub struct VvcAssemblyPosition(Arc<()>);
 /// source tags. Only the assembler can construct an access unit.
 #[derive(Clone, Debug)]
 pub struct VvcAccessUnit<T = ()> {
+    sdi: SdiBinding,
     depth: DepthBindings,
     timing: TimingIndex,
     units: Vec<(VvcNalUnit, T)>,
@@ -388,6 +389,7 @@ pub struct VvcAccessUnit<T = ()> {
 impl<T: PartialEq> PartialEq for VvcAccessUnit<T> {
     fn eq(&self, other: &Self) -> bool {
         self.units == other.units
+            && self.sdi == other.sdi
             && self.depth == other.depth
             && self.timing == other.timing
             && self.picture == other.picture
@@ -425,6 +427,14 @@ impl<T> VvcAccessUnit<T> {
     pub fn field_info(&self) -> Option<(usize, codec_h26x::VvcFieldInfo)> {
         self.coded_picture().field()
     }
+    /// H.274 §8.19.2 role for this picture in the assembled CVS.
+    pub fn layer_role(&self) -> codec_h26x::VvcLayerRole {
+        self.sdi.role(self.picture.header.nuh_layer_id)
+    }
+    /// Local SDI only, as a units() index and logical RBSP payload byte offset.
+    pub fn sdi_update(&self) -> Option<(usize, u32)> {
+        self.sdi.update()
+    }
     /// Effective whole-picture H.274 §8.22.2 declaration, possibly
     /// inherited from a previous AU in the same CLVS.
     pub fn depth_representation(&self) -> Option<&codec_h26x::VvcDepthRepresentationInfo> {
@@ -448,6 +458,7 @@ impl<T> VvcAccessUnit<T> {
 
     pub fn without_sources(self) -> VvcAccessUnit<()> {
         VvcAccessUnit {
+            sdi: self.sdi,
             depth: self.depth,
             timing: self.timing,
             units: self.units.into_iter().map(|(n, _)| (n, ())).collect(),
@@ -588,6 +599,7 @@ impl<T> VvcAccessUnit<T> {
         // in full, as for the immutable configuration snapshot.
         (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>()
             + allocation(&self.units)
+            + self.sdi.retained_heap_bytes()
             + self.depth.retained_heap_bytes()
             + self.timing.retained_heap_bytes()
             + self
@@ -1037,6 +1049,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             self.nesting.depth = DepthBindings::default();
         }
         Ok(Some(VvcAccessUnit {
+            sdi: self.declarations.sdi.clone(),
             depth,
             timing,
             units,

@@ -107,7 +107,7 @@ impl VvcSeiMessages {
     /// per NAL, including children of omitted scalable nesting messages.
     pub const MAX_PU_PAYLOADS: usize = 32 * 1024;
 
-    /// Bound explicit OLS and subpicture targets in one NAL and expanded
+    /// Bound explicit OLS, subpicture and SDI layer targets in one NAL and expanded
     /// associations in one AU, independently of detail retention.
     pub const MAX_LAYER_TARGETS: usize = 64 * 1024;
 
@@ -287,14 +287,30 @@ impl VvcSeiMessages {
         if self.pu_payload_count > Self::MAX_PU_PAYLOADS {
             return;
         }
-        if let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = data {
-            self.targeted_ids += sn.ols_indices().map_or(0, <[u16]>::len)
-                + sn.subpicture_ids().map_or(0, <[u16]>::len);
-            if omitted && self.targeted_ids <= Self::MAX_LAYER_TARGETS && scoped(sn) {
-                self.omitted_targets
-                    .get_or_insert_with(Default::default)
-                    .push(sn, duis);
+        // Charge shared tables once, regardless of optional detail retention.
+        self.targeted_ids += match data {
+            SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
+                sn.ols_indices().map_or(0, <[u16]>::len)
+                    + sn.subpicture_ids().map_or(0, <[u16]>::len)
+                    + sn.nested.targeted_ids
             }
+            SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => sdi
+                .layers
+                .iter()
+                .map(|l| 1 + l.sdi_associated_primary_layer_idx.len())
+                .sum(),
+            _ => 0,
+        };
+        if self.targeted_ids > Self::MAX_LAYER_TARGETS {
+            return;
+        }
+        if let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = data
+            && omitted
+            && scoped(sn)
+        {
+            self.omitted_targets
+                .get_or_insert_with(Default::default)
+                .push(sn, duis);
         }
         if omitted {
             self.keep_declarations(header, offset, data);

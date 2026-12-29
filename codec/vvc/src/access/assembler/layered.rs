@@ -1,7 +1,7 @@
 //! H.266 V4 §§7.4.2.4 and 8.3.1. Assemble a projected OLS in decoding
 //! order. Parameter slots are shared, but CLVS and POC history are per layer.
 use super::{
-    Arc, DepthBindings, Picture, Sequence, VvcAccessUnitAssembler, VvcAssemblyPosition,
+    Arc, DepthBindings, Picture, SdiBinding, Sequence, VvcAccessUnitAssembler, VvcAssemblyPosition,
     VvcCodecError, VvcCodecResult, VvcConfig, VvcLayerId, VvcNalUnit, VvcNaluType,
     VvcOperatingPoint, VvcPictureHeader, VvcSliceHeader, VvcSliceType, aud_unit, check_aud_slice,
     same_vps_content,
@@ -28,6 +28,7 @@ struct Entry {
 /// and each PU has a half-open range within the ordered NAL array.
 #[derive(Clone, Debug)]
 pub struct VvcLayeredAccessUnit<T = ()> {
+    sdi: SdiBinding,
     depth: DepthBindings,
     timing: TimingIndex,
     units: Vec<(VvcNalUnit, T)>,
@@ -48,6 +49,14 @@ impl<T> VvcLayeredAccessUnit<T> {
         self.timing.get(index)
     }
 
+    /// H.274 §8.19.2 role in the selected CVS.
+    pub fn layer_role(&self, layer: VvcLayerId) -> codec_h26x::VvcLayerRole {
+        self.sdi.role(layer)
+    }
+    /// Local SDI only. Index in the projected AU and logical RBSP payload byte offset.
+    pub fn sdi_update(&self) -> Option<(usize, u32)> {
+        self.sdi.update()
+    }
     /// Whole-picture DRI effective for this layer in the selected stream.
     pub fn depth_representation(
         &self,
@@ -67,6 +76,7 @@ impl<T> VvcLayeredAccessUnit<T> {
     }
     pub fn pictures(&self) -> impl ExactSizeIterator<Item = VvcPictureUnit<'_, T>> {
         self.entries.iter().map(|entry| VvcPictureUnit {
+            sdi: &self.sdi,
             depth: &self.depth,
             units: &self.units[entry.range.clone()],
             entry,
@@ -128,6 +138,7 @@ impl<T> VvcLayeredAccessUnit<T> {
 /// A picture and its associated NALs within a shared access unit.
 #[derive(Debug)]
 pub struct VvcPictureUnit<'a, T = ()> {
+    sdi: &'a SdiBinding,
     depth: &'a DepthBindings,
     units: &'a [(VvcNalUnit, T)],
     entry: &'a Entry,
@@ -155,6 +166,14 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// projected AU: scalable nesting can bind an earlier PU's SEI here.
     pub fn field_info(&self) -> Option<(usize, codec_h26x::VvcFieldInfo)> {
         self.entry.picture.field
+    }
+    /// SDI role of this PU's layer.
+    pub fn layer_role(&self) -> codec_h26x::VvcLayerRole {
+        self.sdi.role(self.layer_id())
+    }
+    /// Local SDI only. The NAL index addresses the entire projected AU.
+    pub fn sdi_update(&self) -> Option<(usize, u32)> {
+        self.sdi.update()
     }
     /// Whole-picture DRI, including an inherited value in this CLVS.
     pub fn depth_representation(&self) -> Option<&'a codec_h26x::VvcDepthRepresentationInfo> {
@@ -434,6 +453,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         }
         let position = VvcAssemblyPosition(Arc::new(()));
         Ok(VvcLayeredAccessUnit {
+            sdi: au.sdi,
             depth: au.depth,
             timing,
             units,

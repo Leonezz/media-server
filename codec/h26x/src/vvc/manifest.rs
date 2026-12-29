@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{VvcAlphaUse, VvcAuxiliaryId, VvcSeiMessages, repetition};
+use super::{VvcAlphaUse, VvcScalabilityDimensionInfo, VvcSeiMessages, repetition};
 use super::{VvcPayloadSyntax, VvcSei, VvcSeiPayload};
 use crate::{SeiData, SeiPayload, SeiReader, content_light, mastering_display};
 use wire_codec::{
@@ -277,6 +277,12 @@ impl BitRead for PrefixReader<'_> {
 
 impl BitCursor for PrefixReader<'_> {}
 
+impl super::object_mask::MaskCursor for PrefixReader<'_> {
+    fn mask_text(&mut self, _: wire_codec::FieldSpec, language: bool) -> WireCodecResult<Box<str>> {
+        self.element(|b| super::object_mask::text(b, language))
+    }
+}
+
 fn consume(b: &mut PrefixReader<'_>, mut count: usize) -> WireCodecResult<()> {
     while count > 0 {
         let step = count.min(64);
@@ -337,6 +343,7 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     };
     let invalid = WireCodecError::InvalidData("SEI prefix does not end on a syntax element");
     let result = match placement.syntax(kind) {
+        VvcPayloadSyntax::ObjectMaskInfo => super::VvcObjectMaskInfo::decode(&mut b).map(drop),
         VvcPayloadSyntax::PrefixIndication => indication_prefix(&mut b),
         VvcPayloadSyntax::ScalableNesting(_) => nesting_prefix(&mut b, data),
         VvcPayloadSyntax::DecodingUnitInfo => match super::VvcDecodingUnitInfo::index(&mut b) {
@@ -392,13 +399,7 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
 pub enum VvcSeiDeclaration {
     Manifest(VvcSeiManifest),
     PrefixIndication(u16),
-    ScalabilityDimensionInfo {
-        max_layers: u8,
-        num_views: u8,
-        alpha: bool,
-        /// Layer IDs marked AUX_DEPTH by this SDI, regardless of layer order.
-        depth_layers: u64,
-    },
+    ScalabilityDimensionInfo(VvcScalabilityDimensionInfo),
     MultiviewAcquisitionInfo {
         num_views: u8,
     },
@@ -438,19 +439,7 @@ fn direct(h: SeiPayload, offset: u32, data: &SeiData<VvcSeiPayload>) -> Option<R
             VvcSeiDeclaration::PrefixIndication(p.prefix_sei_payload_type)
         }
         SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => {
-            VvcSeiDeclaration::ScalabilityDimensionInfo {
-                max_layers: sdi.sdi_max_layers_minus1 + 1,
-                num_views: sdi.num_views() as u8,
-                alpha: sdi
-                    .layers
-                    .iter()
-                    .any(|l| l.auxiliary_id() == VvcAuxiliaryId::Alpha),
-                depth_layers: sdi
-                    .layers
-                    .iter()
-                    .filter(|l| l.auxiliary_id() == VvcAuxiliaryId::Depth)
-                    .fold(0, |mask, l| mask | (1u64 << l.sdi_layer_id)),
-            }
+            VvcSeiDeclaration::ScalabilityDimensionInfo(sdi.clone())
         }
         SeiData::Codec(VvcSeiPayload::MultiviewAcquisitionInfo(mai)) => {
             VvcSeiDeclaration::MultiviewAcquisitionInfo {
@@ -544,6 +533,7 @@ impl VvcSeiMessages {
                 .iter()
                 .map(|(_, _, item)| match item {
                     VvcSeiDeclaration::Manifest(m) => m.detail_bytes(),
+                    VvcSeiDeclaration::ScalabilityDimensionInfo(sdi) => sdi.retained_heap_bytes(),
                     _ => 0,
                 })
                 .sum::<usize>()

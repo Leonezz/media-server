@@ -4,8 +4,8 @@ use super::{
     VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
         BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-        DrapTargets, PuSei, SliLayer, TimingOls, aud_unit, check_after_ph, check_au_size,
-        check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
+        DrapTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit, check_after_ph,
+        check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
@@ -77,6 +77,7 @@ pub(super) struct PhysicalPu {
 /// one actually referenced by its first picture, even if the following
 /// picture has already replaced a slot in the splitter.
 pub struct VvcPhysicalAccessUnit<T> {
+    pub(super) sdi: SdiBinding,
     pub(super) depth: DepthBindings,
     pub(super) drap: DrapTargets,
     pub(super) crei_active: bool,
@@ -101,6 +102,16 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// Timing evidence for an original NAL before OLS extraction or rewriting.
     pub fn timing(&self, index: usize) -> Option<&VvcTimingContext> {
         self.timing.get(index)
+    }
+
+    /// Layer role from this source CVS, even if the SDI is dropped by extraction.
+    pub fn layer_role(&self, layer: VvcLayerId) -> codec_h26x::VvcLayerRole {
+        self.sdi.role(layer)
+    }
+
+    /// Local SDI only, as an original NAL index and logical RBSP payload byte offset.
+    pub fn sdi_update(&self) -> Option<(usize, u32)> {
+        self.sdi.physical_update()
     }
 
     /// Effective whole-picture DRI for this source layer in decoding order.
@@ -431,6 +442,7 @@ impl SourceSequence {
             index(pu.unwrap_or(&pictures[0]).layer)
         });
         Ok(VvcPhysicalAccessUnit {
+            sdi: self.declarations.sdi.clone(),
             depth,
             drap,
             crei_active: self.declarations.crei_active(),

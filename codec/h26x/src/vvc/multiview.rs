@@ -1,6 +1,17 @@
 //! H.274 §§8.19 and 8.21. A view can be shared by several layers.
 //! The SDI and its ordering constraints apply to the CVS, not just a NAL.
+use std::sync::Arc;
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireCodecError, WireCodecResult, WireSchema};
+
+/// Layer role resolved from H.274 §8.19.2. An unobserved declaration
+/// and a contradictory mapping cannot establish a primary layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VvcLayerRole {
+    #[default]
+    Unknown,
+    Known(VvcAuxiliaryId),
+    Conflicting,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
 #[inspect(table = "h274.sdi_aux_id", spec = media_standards::H274_V4, clause = "Table 15")]
@@ -146,10 +157,42 @@ pub struct VvcScalabilityDimensionInfo {
     pub sdi_view_id_len_minus1: Option<u8>,
     /// Empty when neither multiview nor auxiliary information is present.
     #[wire(rename = "layer")]
-    pub layers: Box<[VvcSdiLayer]>,
+    pub layers: Arc<[VvcSdiLayer]>,
 }
 
 impl VvcScalabilityDimensionInfo {
+    /// Resolve by the actual layer identifier, not the SDI array index.
+    /// Even a dimensionless SDI rules out auxiliary layers (§8.19.2).
+    pub fn layer_role(&self, layer_id: u8) -> VvcLayerRole {
+        if layer_id >= 64 {
+            return VvcLayerRole::Unknown;
+        }
+        if self.layers.first().is_none_or(|l| l.sdi_aux_id.is_none()) {
+            return VvcLayerRole::Known(VvcAuxiliaryId::Primary);
+        }
+        let mut found = VvcLayerRole::Unknown;
+        for layer in self.layers.iter().filter(|l| l.sdi_layer_id == layer_id) {
+            let role = VvcLayerRole::Known(layer.auxiliary_id());
+            if found != VvcLayerRole::Unknown && found != role {
+                return VvcLayerRole::Conflicting;
+            }
+            found = role;
+        }
+        found
+    }
+
+    /// Layer mask for explicit auxiliary declarations.
+    pub fn auxiliary_layers(&self, id: VvcAuxiliaryId) -> u64 {
+        self.layers
+            .iter()
+            .filter(|l| l.auxiliary_id() == id)
+            .fold(0, |bits, layer| {
+                bits | 1u64
+                    .checked_shl(layer.sdi_layer_id.into())
+                    .unwrap_or_default()
+            })
+    }
+
     /// Eq. (51) lists explicit identifiers in order of first occurrence.
     pub fn view_ids(&self) -> impl Iterator<Item = u16> + '_ {
         self.layers.iter().enumerate().filter_map(|(i, layer)| {
@@ -166,8 +209,10 @@ impl VvcScalabilityDimensionInfo {
         self.view_ids().count().max(1)
     }
 
-    pub(super) fn detail_bytes(&self) -> usize {
-        size_of_val(&*self.layers)
+    /// Layer table and association storage, shared by CVS snapshots.
+    pub fn retained_heap_bytes(&self) -> usize {
+        2 * size_of::<usize>()
+            + size_of_val(&*self.layers)
             + self
                 .layers
                 .iter()
@@ -196,7 +241,7 @@ impl VvcScalabilityDimensionInfo {
         Ok(Self {
             sdi_max_layers_minus1: max,
             sdi_view_id_len_minus1: width,
-            layers: layers.into_boxed_slice(),
+            layers: layers.into(),
         })
     }
 }

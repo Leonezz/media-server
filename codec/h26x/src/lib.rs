@@ -15,6 +15,10 @@ pub use vvc::depth::{
     VvcDepthElement, VvcDepthExponent, VvcDepthParameter, VvcDepthRepresentationInfo,
     VvcDepthRepresentationType,
 };
+pub use vvc::object_mask::{
+    VvcObjectMask, VvcObjectMaskBounds, VvcObjectMaskInfo, VvcObjectMaskLabels,
+    VvcObjectMaskPicture, VvcObjectMaskRect, VvcObjectMasks,
+};
 pub use vvc::prefix::{
     VvcAlphaChannel, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
     VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation, VvcDisplayTransform,
@@ -24,7 +28,10 @@ pub use vvc::prefix::{
     VvcPictureStructure, VvcSampleAspectRatio, VvcShutterDuration, VvcShutterInterval,
     VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
-pub use vvc::{VvcAuxiliaryId, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo, VvcSdiLayer};
+pub use vvc::{
+    VvcAuxiliaryId, VvcLayerRole, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo,
+    VvcSdiLayer,
+};
 pub use vvc::{
     VvcBufferingPeriod, VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitDelays,
     VvcDecodingUnitInfo, VvcDecodingUnitLayout, VvcDecodingUnitPrefix, VvcDependentRap, VvcDuHrd,

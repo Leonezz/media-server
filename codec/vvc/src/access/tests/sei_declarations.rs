@@ -1,5 +1,6 @@
 //! H.266 D.8–D.10 apply to the CVS, before temporal and layer extraction.
 use super::*;
+use codec_h26x::{VvcAuxiliaryId, VvcLayerRole};
 
 fn manifest(entries: &[(u16, u8)]) -> Vec<u8> {
     let mut m = vec![200, (2 + 3 * entries.len()) as u8];
@@ -120,6 +121,11 @@ fn depth_target_checks_precede_ols_projection_and_include_nested_layers() {
     let survey: VvcLayerSurvey = idr.iter().map(VvcNalUnit::header).collect();
     let group = physical(idr.clone()).unwrap();
     let depth = VvcLayerId::try_from(3).unwrap();
+    assert_eq!(
+        group.layer_role(depth),
+        VvcLayerRole::Known(VvcAuxiliaryId::Depth)
+    );
+    assert_eq!(group.sdi_update(), Some((7, 2)));
     assert_eq!(group.depth_update(depth), Some((14, 2)));
     let mut wrong = idr.clone();
     wrong[7] = prefix(0, DEPTH_0.to_vec());
@@ -139,6 +145,15 @@ fn depth_target_checks_precede_ols_projection_and_include_nested_layers() {
         let present = |i| au.units().iter().any(|(n, _)| *n == idr[i]);
         assert_eq!(present(7), index == 0);
         assert_eq!(present(14), index == 1);
+        assert_eq!(
+            au.layer_role(),
+            if index == 0 {
+                VvcLayerRole::Known(VvcAuxiliaryId::Primary)
+            } else {
+                VvcLayerRole::Unknown
+            }
+        );
+        assert_eq!(au.sdi_update().is_some(), index == 0);
         assert_eq!(au.depth_representation().is_some(), index == 1);
         if index == 1 {
             let (i, offset) = au.depth_update().unwrap();
@@ -170,6 +185,11 @@ fn promoted_depth_has_a_new_rbsp_offset_but_keeps_the_physical_nal_tag() {
     let source = physical(units).unwrap();
     let layer = VvcLayerId::BASE;
     assert_eq!(source.depth_update(layer), Some((7, 17)));
+    assert_eq!(source.sdi_update(), Some((7, 2)));
+    assert_eq!(
+        source.layer_role(layer),
+        VvcLayerRole::Known(VvcAuxiliaryId::Depth)
+    );
     let point = VvcOperatingPoint::try_new(0, 0).unwrap();
     let plan = survey.select(&source, Some(point), None).unwrap();
     let mut reader = plan.assembler().unwrap();
@@ -177,6 +197,8 @@ fn promoted_depth_has_a_new_rbsp_offset_but_keeps_the_physical_nal_tag() {
         assert!(reader.push(nal, tag).unwrap().is_none());
     }
     let projected = reader.finish_access_unit().unwrap().unwrap();
+    assert_eq!(projected.sdi_update(), None);
+    assert_eq!(projected.layer_role(), VvcLayerRole::Unknown);
     assert_eq!(
         projected.depth_representation(),
         source.depth_representation(layer)
@@ -241,6 +263,11 @@ fn depth_value_persists_but_its_local_nal_index_does_not() {
         body.extend(DEPTH_0);
         body.extend(nested(DRI));
         let first = depth_picture(&mut r, picture(0, &[&body]));
+        assert_eq!(first.sdi_update(), Some((5, (skip * 3 + 2) as u32)));
+        assert_eq!(
+            first.layer_role(),
+            VvcLayerRole::Known(VvcAuxiliaryId::Depth)
+        );
         assert_eq!(first.depth_update(), Some((5, offset)));
         assert_eq!(first.units()[5].1, 75);
         let info = first.depth_representation().unwrap();
@@ -282,6 +309,8 @@ fn depth_value_persists_but_its_local_nal_index_does_not() {
             Kind::InverseZ
         );
         let next = depth_picture(&mut r, picture(2, &[])).without_sources();
+        assert_eq!(next.sdi_update(), None);
+        assert_eq!(next.layer_role(), first.layer_role());
         assert_eq!(next.depth_update(), None);
         assert_eq!(next.depth_representation(), replaced.depth_representation());
         assert_eq!(
@@ -291,11 +320,10 @@ fn depth_value_persists_but_its_local_nal_index_does_not() {
                 .depth_representation_type,
             Kind::NonlinearDisparity
         );
-        assert!(
-            depth_picture(&mut r, picture(0, &[]))
-                .depth_representation()
-                .is_none()
-        );
+        let reset = depth_picture(&mut r, picture(0, &[]));
+        assert!(reset.depth_representation().is_none());
+        assert_eq!(reset.layer_role(), VvcLayerRole::Unknown);
+        assert_eq!(reset.sdi_update(), None);
     }
 }
 
@@ -364,6 +392,8 @@ fn depth_layer_updates_keep_their_original_and_projected_sources_separate() {
     groups.extend(split.finish().unwrap());
     assert_eq!(groups.len(), 3);
     assert_eq!(groups[0].depth_update(zero), Some((7, 17)));
+    assert_eq!(groups[0].sdi_update(), Some((7, 2)));
+    assert_eq!(groups[1].sdi_update(), None);
     assert_eq!(groups[0].depth_update(one), Some((7, 17)));
     assert_eq!(groups[1].depth_update(zero), None);
     assert_eq!(groups[1].depth_update(one), Some((3, 2)));
@@ -398,8 +428,15 @@ fn depth_layer_updates_keep_their_original_and_projected_sources_separate() {
         }
         let au = reader.finish_access_unit().unwrap().unwrap();
         assert_eq!(au.pictures().len(), 2);
+        if let Some((index, offset)) = au.sdi_update() {
+            assert_eq!((i, *au.units()[index].1.original(), offset), (0, 7, 2));
+        }
+        assert_eq!(au.sdi_update().is_some(), i == 0);
         for pu in au.pictures() {
             let layer = pu.layer_id();
+            assert_eq!(pu.sdi_update(), au.sdi_update());
+            assert_eq!(pu.layer_role(), au.layer_role(layer));
+            assert_eq!(pu.layer_role(), VvcLayerRole::Known(VvcAuxiliaryId::Depth));
             let j = usize::from(layer.get());
             assert_eq!(pu.depth_representation(), expected[j].as_ref());
             assert_eq!(pu.depth_representation(), au.depth_representation(layer));

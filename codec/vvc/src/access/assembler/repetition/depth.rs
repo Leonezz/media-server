@@ -1,15 +1,9 @@
 //! H.274 §8.22.2. DRI applies in decoding order, independently for
 //! each target layer. Keep no reference to the AU that carried it.
+use super::Source;
 use crate::{VvcLayerId, access::layers::bit};
 use codec_h26x::VvcDepthRepresentationInfo;
 use std::sync::Arc;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Source {
-    raw: usize,
-    kept: usize,
-    offset: u32,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Binding {
