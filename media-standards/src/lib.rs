@@ -65,6 +65,7 @@ mod tests {
         for (old, current) in [
             (&VP_ISOBMFF_1_0, &VP_ISOBMFF_1_1),
             (&ISO_14496_12_2022, &ISO_14496_12_2026),
+            (&ISO_14496_15_2022, &ISO_14496_15_2024),
             (&ISO_23009_1_2022, &ISO_23009_1_2026),
             (&DASH_MPD_XSD_5, &DASH_MPD_XSD_6),
         ] {

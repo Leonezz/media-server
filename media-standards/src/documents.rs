@@ -87,6 +87,8 @@ documents! {
         Some("https://www.iso.org/standard/79110.html")),
     (ISO_14496_15_2022, IsoIec, Specification, "ISO/IEC 14496-15", "2022", "Carriage of network abstraction layer (NAL) unit structured video in the ISO base media file format",
         Some("https://www.iso.org/standard/83336.html")),
+    (ISO_14496_15_2024, IsoIec, Specification, "ISO/IEC 14496-15", "2024", "Carriage of network abstraction layer (NAL) unit structured video in the ISO base media file format",
+        Some("https://www.iso.org/standard/89118.html")),
     (ISO_14496_30_2018, IsoIec, Specification, "ISO/IEC 14496-30", "2018", "Coding of audio-visual objects — Part 30: Timed text and other visual overlays in ISO base media file format",
         None),
     (ISO_23001_7_2023, IsoIec, Specification, "ISO/IEC 23001-7", "2023", "Common encryption in ISO base media file format files",
