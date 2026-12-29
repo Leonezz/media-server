@@ -26,9 +26,7 @@ fn movie_with(
     customize: impl FnOnce(&mut SampleEntry),
 ) -> AnalysisSession {
     // Keep the original brands and 40 ms clock. Give each sample a chunk.
-    let input = analyzer_inputs::demo::build_edited_av2_mp4(&[], false);
-    let start = input.windows(4).position(|b| b == b"moov").unwrap();
-    let mut movie = MovieBox::decode_exact(input.slice(start + 4..)).unwrap();
+    let (input, mut movie) = template();
     let table = &mut movie.tracks[0].mdia.minf.stbl;
     let set_color = |mut entry: SampleEntry, code, full_range_flag| {
         let SampleEntry::Av2 {
@@ -68,20 +66,272 @@ fn movie_with(
             sample_numbers: [1, 3].map(|i| NonZeroU32::new(i).unwrap()).to_vec(),
         });
     }
-    let mut offset = table.stco.offsets[0];
+    sample_file(input, movie, &[&samples])
+}
+
+fn template() -> (Bytes, MovieBox) {
+    let input = analyzer_inputs::demo::build_edited_av2_mp4(&[], false);
+    let start = input.windows(4).position(|b| b == b"moov").unwrap();
+    let movie = MovieBox::decode_exact(input.slice(start + 4..)).unwrap();
+    (input, movie)
+}
+
+fn sample_file(input: Bytes, mut movie: MovieBox, tracks: &[&[&[u8]]]) -> AnalysisSession {
+    assert_eq!(tracks.len(), movie.tracks.len());
+    let offset = movie.tracks[0].mdia.minf.stbl.stco.offsets[0];
     let ftyp = input.slice(..offset as usize - 8);
-    table.stco.offsets = samples
-        .iter()
-        .map(|sample| {
-            let start = offset;
-            offset += sample.len() as u64;
-            start
-        })
-        .collect();
-    table.stsz.mode = SampleSizeMode::Variable(samples.iter().map(|s| s.len() as u32).collect());
-    let mdat = encode_raw_box(FourCC::MDAT, &samples.concat()).unwrap();
+    let mut data = Vec::new();
+    for (track, samples) in movie.tracks.iter_mut().zip(tracks) {
+        let table = &mut track.mdia.minf.stbl;
+        table.stco.offsets = samples
+            .iter()
+            .map(|sample| {
+                let start = offset + data.len() as u64;
+                data.extend_from_slice(sample);
+                start
+            })
+            .collect();
+        table.stsz.mode =
+            SampleSizeMode::Variable(samples.iter().map(|s| s.len() as u32).collect());
+    }
+    let mdat = encode_raw_box(FourCC::MDAT, &data).unwrap();
     let moov = encode_box(FourCC::MOOV, &movie).unwrap();
     open("color.mp4", [ftyp.as_ref(), &mdat, &moov].concat())
+}
+
+fn open_gop(
+    external: bool,
+    alpha: bool,
+    edit: impl FnOnce(&mut MovieBox, &mut [Vec<&'static [u8]>]),
+) -> AnalysisSession {
+    use mp4_formats::boxes::{
+        Av2PixelInformationBox, CompositionOffsetBox, CttsEntries, CttsEntryV1, HandlerType,
+        TrackHeaderBox, TrackReferenceBox, TrackReferenceTypeBox, VisualSampleEntryHeader,
+    };
+    const DATA: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-fwd.obu");
+    const MASK: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-fwd-mono.obu");
+    let (input, mut movie) = template();
+    movie.mvhd.duration = 440;
+    let track = &mut movie.tracks[0];
+    track.tkhd = TrackHeaderBox::default_video(1, 64, 64, 440);
+    track.mdia.mdhd.duration = 440;
+    let table = &mut track.mdia.minf.stbl;
+    // AV2-ISOBMFF §3.3.5. No closed key in this track. Seven leading
+    // samples have a CTS before the OLK. P19 is decoded before P17/18.
+    let times = [280, 120, 40, 0, 80, 200, 160, 240, 400, 320, 360];
+    table.stss = Some(SyncSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_numbers: vec![],
+    });
+    table.stsc.entries[0].samples_per_chunk = 1;
+    table.stts.entries[0].sample_count = times.len() as u32;
+    table.ctts = Some(CompositionOffsetBox {
+        full_header: FullBoxHeader::new(1, 0),
+        entries: CttsEntries::V1(
+            times
+                .iter()
+                .enumerate()
+                .map(|(i, t)| CttsEntryV1 {
+                    sample_count: 1,
+                    sample_offset: t - 40 * i as i32,
+                })
+                .collect(),
+        ),
+    });
+    if alpha {
+        let mut mask = track.clone();
+        mask.tkhd = TrackHeaderBox::default_video(2, 64, 64, 440);
+        mask.mdia.hdlr.handler_type = HandlerType::AuxiliaryVideo;
+        mask.tref = Some(TrackReferenceBox {
+            references: vec![TrackReferenceTypeBox {
+                reference_type: FourCC::CDSC,
+                track_ids: vec![1],
+            }],
+        });
+        movie.tracks.push(mask);
+        movie.mvhd.next_track_id = 3;
+    }
+    let mut runs = vec![];
+    for (track, (data, sh_end, starts)) in movie.tracks.iter_mut().zip([
+        (
+            DATA,
+            326,
+            [300, 463, 486, 506, 520, 536, 554, 569, 584, 626, 644, 651],
+        ),
+        (
+            MASK,
+            277,
+            [252, 410, 428, 445, 461, 470, 483, 496, 510, 535, 549, 556],
+        ),
+    ]) {
+        let SampleEntry::Av2 {
+            config,
+            visual,
+            visual_ext,
+            pixi,
+            ..
+        } = &mut track.mdia.minf.stbl.stsd.entries[0]
+        else {
+            unreachable!()
+        };
+        *visual = VisualSampleEntryHeader::new(64, 64);
+        if track.tref.is_some() {
+            *pixi =
+                Some(Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0xa0][..]).unwrap());
+            visual_ext.colr = None;
+        } else {
+            visual_ext.colr = Some(ColourInformationBox {
+                colour_type: ColourType::Nclx {
+                    colour_primaries: 2,
+                    transfer_characteristics: 2,
+                    matrix_coefficients: 2,
+                    full_range_flag: false,
+                },
+            });
+        }
+        let mut samples: Vec<_> = starts.windows(2).map(|w| &data[w[0] + 2..w[1]]).collect();
+        // Strip the TD for both entries and move the SH to av2C for av02.
+        *config = if external {
+            samples[0] = &data[sh_end..starts[1]];
+            Av2CodecConfiguration::decode_with_exact(
+                Bytes::from([&[0, 0][..], &data[starts[0] + 2..sh_end]].concat()),
+                Av2SampleEntryKind::Av02,
+            )
+            .unwrap()
+        } else {
+            Av2CodecConfiguration::decode_with_exact(
+                Bytes::from_static(&[7, 255]),
+                Av2SampleEntryKind::Au02,
+            )
+            .unwrap()
+        };
+        runs.push(samples);
+    }
+    edit(&mut movie, &mut runs);
+    sample_file(
+        input,
+        movie,
+        &runs.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn discarded_leading_samples_still_require_matching_planes_and_decode_times() {
+    use analyzer_inputs::{MovieInventory, TrackId};
+    use mp4_formats::boxes::{CttsEntries, SttsEntry};
+    // The unmodified movie aligns again after these two durations. A decoder
+    // checking only the visible suffix would associate the wrong samples.
+    let gap = open_gop(true, true, |movie, _| {
+        movie.tracks[1].mdia.minf.stbl.stts.entries = [(1, 40), (1, 41), (1, 39), (8, 40)]
+            .into_iter()
+            .map(|(sample_count, sample_delta)| SttsEntry {
+                sample_count,
+                sample_delta,
+            })
+            .collect();
+    });
+    let one_sided = open_gop(false, true, |_, runs| {
+        // The alpha stream reaches a regular TU one sample earlier.
+        runs[1][7] = runs[1][8];
+    });
+    let marker = open_gop(true, true, |movie, _| {
+        let offsets = &mut movie.tracks[0]
+            .mdia
+            .minf
+            .stbl
+            .ctts
+            .as_mut()
+            .unwrap()
+            .entries;
+        let CttsEntries::V1(entries) = offsets else {
+            unreachable!()
+        };
+        // A leading sample still signals output for sequential decoding.
+        entries[3].sample_offset = i32::MIN;
+    });
+    for s in [gap, one_sided, marker] {
+        let link = s.mp4_av2_alpha(TrackId(0)).unwrap();
+        assert!(link.valid);
+        for row in s.frames.iter().filter(|f| f.track_id == TrackId(0)) {
+            assert!(link.auxiliary_sample(row.id).is_none());
+            assert!(!analyzer_inputs::record_preview_compatible(&s, row));
+        }
+    }
+}
+
+#[test]
+fn open_key_with_leading_samples_replays_with_both_parameter_sources() {
+    use analyzer_inputs::{MovieInventory, TrackId};
+    use sha2::{Digest, Sha256};
+    for (external, paired) in [(false, false), (true, false), (true, true), (false, true)] {
+        let s = open_gop(external, paired, |_, _| {});
+        let records = s
+            .frames
+            .iter()
+            .filter(|f| f.track_id == TrackId(0))
+            .filter(|f| f.kind == analyzer_inputs::FrameKind::VideoDelta)
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 11);
+        for row in &records[1..8] {
+            assert!(!row.is_corrupted);
+            assert!(!analyzer_inputs::record_preview_compatible(&s, row));
+            assert!(s.mp4_av2_preview_alpha(row.id).is_none());
+        }
+        let graph = s.presentation();
+        let events: Vec<_> = graph
+            .displays()
+            .iter()
+            .filter(|e| graph.action(e.trigger).unwrap().track == TrackId(0))
+            .collect();
+        assert_eq!(events.len(), 4, "{external}/{paired} {:?}", s.diagnostics);
+        let first = s.display_clock_record(events[0].id).unwrap();
+        let mut hash = Sha256::new();
+        let mut opacity = Sha256::new();
+        for (display, pts) in events.iter().zip([280, 320, 360, 400]) {
+            let record = graph.action(display.trigger).unwrap().record;
+            assert_eq!(s.nearest_keyframe_before(record), None);
+            assert_eq!(s.nearest_restart_before(record), Some(first));
+            let owner = s.display_clock_record(display.id).unwrap();
+            assert_eq!(
+                s.mp4_av2_preview_alpha(owner).is_some(),
+                paired,
+                "owner={owner:?} ext={external} {:?}",
+                s.diagnostics
+            );
+            let decoded = ready(playback().video().decode_selection(
+                &s,
+                record,
+                VideoSelection::Display(display.id),
+                || false,
+            ));
+            assert_eq!(decoded.pts_ms, pts);
+            for plane in decoded.planes.as_u8().unwrap() {
+                hash.update(plane);
+            }
+            if paired {
+                let (depth, alpha) = decoded.planes.alpha().unwrap();
+                assert_eq!(depth, 8);
+                opacity.update(
+                    alpha
+                        .iter()
+                        .copied()
+                        .map(|v| u8::try_from(v).unwrap())
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        // avmdec --rawvideo, cold starts at the OLK in each stream.
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "cc7a266a812a4f02c5df8008680d5e23d72f374ffd9a4efdef76b46f5437adb6"
+        );
+        if paired {
+            assert_eq!(
+                format!("{:x}", opacity.finalize()),
+                "b07245fb9dd948482a28547c9e17726179ec1aec74bdbd007a88ce453aea82be"
+            );
+        }
+    }
 }
 
 // AVM 1.0.0 scalable_encoder with a replacement LCR. The Y planes of

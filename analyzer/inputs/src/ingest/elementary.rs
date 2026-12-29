@@ -4,8 +4,8 @@ use std::{ops::Range, sync::Arc};
 
 use codec_av2::{
     assembly::{
-        Av2AssemblyPosition, Av2CodedFrame, Av2Output, Av2OutputOrder, Av2RandomAccess,
-        Av2TemporalAssembler, Av2TemporalUnit,
+        Av2AssemblyPosition, Av2CodedFrame, Av2DecodeStep, Av2Output, Av2OutputOrder,
+        Av2RandomAccess, Av2TemporalAssembler, Av2TemporalUnit,
     },
     content::Av2Color,
     errors::Av2CodecError,
@@ -77,6 +77,9 @@ pub enum FrameSyntax {
     },
     Av2 {
         access: Av2RandomAccess,
+        /// Only the first coded record can restart replay. A leading
+        /// instruction discarded on open start still has a physical source.
+        step: Av2DecodeStep,
         /// First coded OBU of the preceding TU on this uninterrupted assembly branch.
         previous: Option<SubUnitId>,
         header: Av2ObuHeader,
@@ -110,6 +113,25 @@ pub struct FrameAssembly {
     /// Pixel validity is only known after decoding the actual picture.
     pub reconstruction_supported: bool,
     pub syntax: FrameSyntax,
+}
+
+impl FrameAssembly {
+    fn open_start(&self, record: &analyzer_core::MediaFrame, ivf: bool) -> bool {
+        self.reconstruction_supported
+            && matches!(
+                self.syntax,
+                FrameSyntax::Av2 {
+                    access: Av2RandomAccess::OpenOrSwitch,
+                    step: Av2DecodeStep::Restart,
+                    ..
+                }
+            )
+            && (!ivf
+                || record
+                    .sub_units
+                    .first()
+                    .is_some_and(|id| id.0 as usize == self.group.start))
+    }
 }
 
 /// Only identifiers and syntax decisions survive ingestion, except for
@@ -724,6 +746,7 @@ impl AssemblyIndex {
             codec_av2::decode::ReconstructionHistory::advance(history.reconstruction.as_ref(), tu)
                 .ok();
         let begin = self.frames.len();
+        let discard = tu.decode_step() == Av2DecodeStep::DiscardLeading;
         let mut bindings = Vec::new();
         let mut metadata = Vec::new();
         for frame in tu.frames() {
@@ -809,7 +832,7 @@ impl AssemblyIndex {
             })();
             if multi_frame.is_some() != config.multi_frame().is_some()
                 || content.is_some() != config.content_obu().is_some()
-                || film_grain.is_some() != frame.info().fgm_id.is_some()
+                || !discard && film_grain.is_some() != frame.info().fgm_id.is_some()
                 || resolved.is_none()
                 || self.frames.last().is_some_and(|f| f.record > record)
             {
@@ -826,9 +849,15 @@ impl AssemblyIndex {
                 group: group.clone(),
                 coded,
                 display_size: frame.display_size(),
-                reconstruction_supported: reconstruction.is_some(),
+                reconstruction_supported: reconstruction.is_some() && !discard,
                 syntax: FrameSyntax::Av2 {
                     access: tu.random_access(),
+                    step: match tu.decode_step() {
+                        Av2DecodeStep::Restart if self.frames.len() != begin => {
+                            Av2DecodeStep::Continue
+                        }
+                        step => step,
+                    },
                     previous,
                     header: frame.header(),
                     output: frame.output(),
@@ -864,6 +893,11 @@ impl AssemblyIndex {
             let state = history.sources.entry(stream).or_default();
             self.av2_snapshots
                 .insert(producer, state.snapshot_for(frame));
+            if discard {
+                // Inspect against the same open-key slots without
+                // publishing a producer or mutating their identities.
+                continue;
+            }
             let mask = 1u32 << stream;
             if let Some(sources) = state.observe(frame, layers & mask == 0, producer) {
                 self.av2_sources.insert(producer, sources);
@@ -955,6 +989,7 @@ impl AssemblyIndex {
                     (layer, config, output, None)
                 }
                 FrameSyntax::Av2 {
+                    step,
                     header,
                     sequence,
                     multi_frame,
@@ -968,6 +1003,13 @@ impl AssemblyIndex {
                     // multiple records or several TUs share that one tick.
                     if record.format == crate::formats::IVF {
                         graph.unbind_display_time(frame.id);
+                    }
+                    if step == Av2DecodeStep::DiscardLeading {
+                        all_hidden.get_or_insert(true);
+                        continue;
+                    }
+                    if assembled.open_start(frame, record.format == crate::formats::IVF) {
+                        graph.set_restart(frame.id, crate::presentation::Restart::Candidate);
                     }
                     let origins = std::iter::once(sequence)
                         .chain(content)
@@ -1851,7 +1893,9 @@ fn commit_av2(
             };
         }
     }
-    dimensions(draft, tu.display_size());
+    if tu.decode_step() != Av2DecodeStep::DiscardLeading {
+        dimensions(draft, tu.display_size());
+    }
     Ok(())
 }
 
@@ -1875,7 +1919,11 @@ fn finalize(draft: &mut IngestDraft) {
             .any(|f| {
                 f.reconstruction_supported
                     && (matches!(f.syntax, FrameSyntax::Vvc { .. })
-                        || draft.frames[f.record.0 as usize].kind == FrameKind::VideoKey)
+                        || draft.frames[f.record.0 as usize].kind == FrameKind::VideoKey
+                        || f.open_start(
+                            &draft.frames[f.record.0 as usize],
+                            draft.container_configs.ivf.header.is_some(),
+                        ))
             })
         {
             caps.preview_compatible = true;

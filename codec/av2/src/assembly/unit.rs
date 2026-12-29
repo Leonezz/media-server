@@ -211,6 +211,7 @@ impl FrameBudget {
 
 #[derive(Default)]
 struct Unit {
+    discard_leading: bool,
     // Summarize frame-bearing layers so orphan padding is diagnosed at
     // the padding OBU itself, even when it precedes the sequence header.
     frame_layers: u32,
@@ -349,6 +350,15 @@ impl Unit {
         {
             return Err(Problem::TileRange.at(offset));
         }
+        // The outer OBU parser already validated is_first_tile_group == 0.
+        // Without the old DPB or MFH, §7.4.4 cannot recover a tile grid.
+        // Keep the bytes with their actual frame, never synthesize a range.
+        if self.discard_leading && last.info.missing_reference_history() && last.tile_grid.is_none()
+        {
+            last.continuations.push((index, None));
+            last.indices.end = index + 1;
+            return Ok(());
+        }
         let first = &obus[last.indices.start].obu;
         let group = Av2TileGroup::decode_wire_with(
             &mut ByteReader::new(record.obu.payload().clone()),
@@ -401,18 +411,17 @@ impl Unit {
         parameters
             .routing
             .observe_frame(frame, obus[frame.indices.start].offset)?;
+        // §7.4.4. A discarded leading picture has neither an output
+        // transition nor a reference update, even in this temporary view.
+        if self.discard_leading {
+            return Ok(());
+        }
         let layer = parameters.layer(x);
         frame.output_transition = layer
             .references
             .output_transition(frame, first)
             .map_err(|e| e.at_frame(obus[frame.indices.start].offset))?;
-        super::output::validate(
-            &mut layer.output,
-            &mut layer.last_timecode,
-            frame,
-            first,
-            obus[frame.indices.start].offset,
-        )
+        Ok(())
     }
 
     fn start_frame(
@@ -434,7 +443,7 @@ impl Unit {
         }
         let layer = parameters.layer(h.xlayer_id());
         let content = self.prefix.content.map(|i| &obus[i]);
-        let config = layer.activate(record, content, self.key_layers)?;
+        let config = layer.activate(record, content, self.key_layers, self.discard_leading)?;
         // §6.4.1 limits a still CVS to one coded frame, even if a second
         // embedded layer could otherwise carry another immediate CLK.
         if self.first_kind.is_some() && config.syntax().prefix.still_picture {
@@ -472,12 +481,31 @@ impl Unit {
         {
             return Err(Problem::ObuOrder.at(obus[second.obu_index].offset));
         }
-        let film_grain = info
+        // §7.4.4 does not require pre-entry models for discarded pictures.
+        // Preserve every available binding and still check its layer and planes.
+        let film_grain = match info
             .fgm_id
             .map(|id| layer.bind_grain(record, config.syntax(), id))
-            .transpose()?;
-        let quantization_matrices =
-            parameters.bind_matrices(record, config.syntax(), &info, self.first_kind.is_none())?;
+            .transpose()
+        {
+            Err(Av2CodecError::Assembly {
+                problem: Problem::MissingFilmGrain(_),
+                ..
+            }) if self.discard_leading => None,
+            other => other?,
+        };
+        let quantization_matrices = match parameters.bind_matrices(
+            record,
+            config.syntax(),
+            &info,
+            self.first_kind.is_none(),
+        ) {
+            Err(Av2CodecError::Assembly {
+                problem: Problem::MissingQuantizationMatrix(_),
+                ..
+            }) if self.discard_leading => crate::quantizer::Bindings::unresolved(),
+            other => other?,
+        };
         let layer_selection = parameters
             .routing
             .activate(h, config.syntax(), record.offset)?;
@@ -715,11 +743,16 @@ pub(super) fn assemble(
     obus: Vec<Av2LocatedObu>,
     encoded_len: usize,
     parameters: &mut Parameters,
+    discard_leading: bool,
 ) -> Av2CodecResult<Av2TemporalUnit> {
     // §7.4.1 includes RAS preceded by a non-output frame. Resolve HLS
     // before accepting this TU's parameters, independently per extended
     // layer because access points need not be aligned (§7.4.6).
-    let mut unit = Unit::default();
+    let previous = parameters.routing.multistream_config();
+    let mut unit = Unit {
+        discard_leading,
+        ..Default::default()
+    };
     let renamed = parameters.routing.begin_temporal_unit(&obus)?;
     let ends_previous_multistream = parameters.routing.ends_multistream();
     if ends_previous_multistream {
@@ -793,8 +826,22 @@ pub(super) fn assemble(
     let random_access = classify(&obus, &frames, all_streams_restart);
     Ok(Av2TemporalUnit {
         previous: None,
-        ends_previous_multistream,
-        position: super::Av2AssemblyPosition(parameters.routing.multistream_config().into()),
+        decode_step: if discard_leading {
+            super::Av2DecodeStep::DiscardLeading
+        } else {
+            super::Av2DecodeStep::Continue
+        },
+        // A discarded unit advances the physical cursor only. Its layer
+        // declarations cannot release pictures or remap live references.
+        ends_previous_multistream: !discard_leading && ends_previous_multistream,
+        position: super::Av2AssemblyPosition(
+            if discard_leading {
+                previous
+            } else {
+                parameters.routing.multistream_config()
+            }
+            .into(),
+        ),
         obus,
         frames,
         operating_point_colors: colors.into_boxed_slice(),

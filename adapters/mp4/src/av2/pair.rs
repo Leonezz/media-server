@@ -101,20 +101,25 @@ fn unavailable() -> Mp4AdapterError {
 }
 
 impl<T: Copy + Eq> Plane<T> {
+    fn follows(&self, clock: SampleClock) -> bool {
+        self.previous.is_none_or(|p| {
+            p.timescale == clock.timescale
+                && p.dts.checked_add(u64::from(p.duration)) == Some(clock.dts)
+        })
+    }
+
     fn observe(
         &mut self,
         sample: Av2PlaneTime<T>,
         displayed: impl IntoIterator<Item = T>,
     ) -> Mp4AdapterResult<()> {
         let clock = sample.clock;
-        if self.previous.is_some_and(|p| {
-            p.timescale != clock.timescale
-                || p.dts.checked_add(u64::from(p.duration)) != Some(clock.dts)
-        }) || self
-            .pending
-            .iter()
-            .chain(&self.released)
-            .any(|s| s.id == sample.id)
+        if !self.follows(clock)
+            || self
+                .pending
+                .iter()
+                .chain(&self.released)
+                .any(|s| s.id == sample.id)
             || matches!(sample.dimensions, (0, _) | (_, 0))
             || matches!(sample.aspect, (0, _) | (_, 0))
         {
@@ -146,6 +151,26 @@ impl<T: Copy + Eq> Plane<T> {
 }
 
 impl<T: Copy + Eq> Av2PairTimeline<T> {
+    /// Advance the decode clocks of two leading samples discarded on an
+    /// open start (§7.4.4). Neither produces a display or releases the OLK.
+    pub fn discard_leading(
+        &mut self,
+        colour: SampleClock,
+        alpha: SampleClock,
+    ) -> Mp4AdapterResult<()> {
+        if self.colour.previous.is_none()
+            || self.alpha.previous.is_none()
+            || !matching_decode_clocks(colour, alpha)
+            || !self.colour.follows(colour)
+            || !self.alpha.follows(alpha)
+        {
+            return Err(unavailable());
+        }
+        self.colour.previous = Some(colour);
+        self.alpha.previous = Some(alpha);
+        Ok(())
+    }
+
     /// Submit the next sample in decoding order on each track. In frame
     /// order, supply implicit releases before the instruction, its own ID
     /// for an immediate display or SEF, then implicit releases after it.

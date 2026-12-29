@@ -188,7 +188,8 @@ impl<T> Av2OutputOrder<T> {
     /// released during a multi-slot update (§7.23).
     ///
     /// A gap invalidates the inference. Each extended layer starts a fresh
-    /// interval at its own CLK or a restricted switch affecting every M layer.
+    /// interval at its own CLK, a proven cold open entry, or a restricted
+    /// switch affecting every M layer.
     /// Missing history leaves that layer's batches
     /// empty without dropping another stream's proven releases. Returns None
     /// if no layer of the TU can be tracked and no prior release is known.
@@ -203,6 +204,10 @@ impl<T> Av2OutputOrder<T> {
     ) -> Option<Vec<Av2ImplicitOutputs<T>>> {
         if !self.position.as_ref().is_some_and(|p| unit.follows(p)) {
             self.reset();
+        }
+        if unit.decode_step() == super::Av2DecodeStep::DiscardLeading {
+            self.position = Some(unit.position());
+            return None;
         }
         let previous = if unit.ends_previous_multistream() {
             self.flush_streams()
@@ -225,7 +230,7 @@ impl<T> Av2OutputOrder<T> {
             let stream = first.stream_id();
             let start = result.len();
             let mut released = Vec::new();
-            if starts_interval(first) {
+            if starts_interval(unit, first) {
                 let state = self
                     .layers
                     .entry(stream)
@@ -272,10 +277,11 @@ impl<T> Av2OutputOrder<T> {
 
 // §5.18.2 resets OrderHint and makes all old slots of dependent layers
 // ineligible. With an independent M layer there may still be prior outputs.
-fn starts_interval(frame: &Av2CodedFrame) -> bool {
+fn starts_interval(unit: &Av2TemporalUnit, frame: &Av2CodedFrame) -> bool {
     let header = frame.header();
     let seq = frame.config().syntax();
-    header.obu_type == Kind::ClosedLoopKey
+    unit.decode_step() == super::Av2DecodeStep::Restart
+        || header.obu_type == Kind::ClosedLoopKey
         || (frame.info().restricted_prediction_switch == Some(true)
             && (0..=seq.prefix.max_mlayer_id).all(|m| seq.layer_present(m, header.mlayer_id())))
 }
@@ -298,15 +304,37 @@ pub(super) fn validate_pending(layer: &super::config::Layer) -> crate::errors::A
 /// timestamps and the same transitions later replayed by observe_unit.
 /// A partial join cannot establish the high bits of earlier display hints.
 pub(super) fn validate(
+    parameters: &mut super::config::Parameters,
+    unit: &Av2TemporalUnit,
+) -> crate::errors::Av2CodecResult<()> {
+    // Open entry eligibility depends on the entire unit. Delay output and
+    // timecode validation until it is known, before publishing any frame.
+    for frames in unit.extended_layers() {
+        let first = &frames[0];
+        let layer = parameters.layer(first.header().xlayer_id());
+        if layer.output.is_none() && starts_interval(unit, first) {
+            layer.output = Some(Box::default());
+        }
+        for (index, frame) in frames.iter().enumerate() {
+            validate_frame(
+                &mut layer.output,
+                &mut layer.last_timecode,
+                frame,
+                index == 0,
+                unit.obus[frame.indices.start].offset,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_frame(
     state: &mut Option<Box<LayerOutput<super::metadata::OutputTimes>>>,
     previous: &mut Option<crate::metadata::Av2ResolvedTimecode>,
     frame: &Av2CodedFrame,
     first: bool,
     offset: usize,
 ) -> crate::errors::Av2CodecResult<()> {
-    if state.is_none() && first && starts_interval(frame) {
-        *state = Some(Box::default());
-    }
     let times = frame.metadata.output;
     let batch = if let Some(order) = state {
         let Some(batch) = order

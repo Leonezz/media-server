@@ -383,7 +383,9 @@ pub(super) fn annex_b(
     // rav2d has one sequence slot. Feeding a declaration before activation
     // would clear the active references. Bind MFH and FGM at use, even if
     // their definitions precede the restart. CI belongs to display conversion.
-    let restart = first.is_some() && frame.header().obu_type == Av2ObuType::ClosedLoopKey;
+    let restart = first.is_some()
+        && (unit.decode_step() == crate::assembly::Av2DecodeStep::Restart
+            || frame.header().obu_type == Av2ObuType::ClosedLoopKey);
     let projected = if restart {
         backend_sequence(frame)?
     } else {

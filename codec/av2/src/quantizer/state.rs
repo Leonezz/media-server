@@ -24,6 +24,13 @@ pub(crate) struct Bindings {
 }
 
 impl Bindings {
+    pub(crate) fn unresolved() -> Self {
+        Self {
+            sources: Box::default(),
+            requires_prior: true,
+        }
+    }
+
     pub(crate) fn levels(&self) -> impl Iterator<Item = u8> + '_ {
         self.sources.iter().map(|(level, _)| *level)
     }

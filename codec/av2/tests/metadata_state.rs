@@ -904,3 +904,19 @@ fn temporal_dependencies_filter_prior_updates_and_preserve_lower_layers() {
         }
     }
 }
+
+#[test]
+fn cold_open_entry_checks_its_queued_timecode_at_end_of_stream() {
+    let mut a = assembler();
+    a.assemble_external_unit(100, vec![obu(CLOCK), timecode(Some(20), 0), open_key()])
+        .unwrap();
+    a.assemble_external_unit(
+        500,
+        vec![
+            timecode(Some(19), 0),
+            intra_with_output(Kind::RegularTileGroup, 5, 2, false),
+        ],
+    )
+    .unwrap();
+    assert_clock_regression(a.finish_bitstream().unwrap_err(), 500);
+}

@@ -2265,3 +2265,27 @@ fn external_global_metadata_cancellations_preserve_real_parameter_offsets() {
     }
     assert!(a.install_external_parameters(0, &[seq(), short]).is_err());
 }
+
+#[test]
+fn cold_open_entry_checks_the_first_regular_output_against_the_open_key() {
+    let mut a = Av2TemporalAssembler::default();
+    a.assemble_external_unit(300, vec![seq(), access::open_key_at(4)])
+        .unwrap();
+    assert!(matches!(
+        a.assemble_external_unit(
+            600,
+            vec![picture_at(
+                Kind::RegularTileGroup,
+                0,
+                Av2Output::Immediate,
+                None,
+                4,
+                5
+            )]
+        ),
+        Err(Av2CodecError::Assembly {
+            offset: 600,
+            problem: Problem::OutputOrder { mlayer: 0, hint: 4 }
+        })
+    ));
+}

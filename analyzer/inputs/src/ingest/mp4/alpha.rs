@@ -6,7 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 use analyzer_core::model::PreviewLimit;
 use analyzer_core::presentation::DisplayEventId;
 use codec_av2::{
-    assembly::{Av2Output, Av2TemporalUnit},
+    assembly::{Av2DecodeStep, Av2Output, Av2TemporalUnit},
     frame::Av2FrameSources,
 };
 use mp4_adapter::inventory::Mp4TrackInventory;
@@ -105,8 +105,8 @@ pub struct Mp4Av2Alpha {
     pub(crate) layout: Option<Av2PairLayout>,
     // Export always visits both tracks in decode order.
     samples: Arc<[(FrameId, FrameId)]>,
-    // Only allocate a permutation when the two decode orders differ.
-    presented: Option<Arc<[FrameId]>>,
+    // Allocate only for a reordering or samples discarded on open entry.
+    presented: Option<Arc<[Option<FrameId>]>>,
     // Half-open ranges of colour samples that cannot end a complete clip.
     // The right endpoint is the first subsequent complete pair prefix.
     pending_ranges: Arc<[(FrameId, FrameId)]>,
@@ -127,11 +127,9 @@ impl Mp4Av2Alpha {
     /// This retains decoder preroll even when excluded from the movie edit.
     pub fn auxiliary_sample(&self, colour: FrameId) -> Option<FrameId> {
         let i = self.samples.binary_search_by_key(&colour, |p| p.0).ok()?;
-        Some(
-            self.presented
-                .as_ref()
-                .map_or(self.samples[i].1, |ids| ids[i]),
-        )
+        self.presented
+            .as_ref()
+            .map_or(Some(self.samples[i].1), |ids| ids[i])
     }
 
     pub(crate) fn coded_auxiliary(&self, colour: FrameId) -> Option<FrameId> {
@@ -348,13 +346,18 @@ pub(super) fn invalidate(draft: &mut IngestDraft, track: TrackId) {
     }
 }
 
+enum PlaneSample {
+    Leading(super::SampleClock, u64),
+    Output(Picture),
+}
+
 struct Picture {
     time: Av2PlaneTime<FrameId>,
     reconstructible: bool,
     visible: bool,
 }
 
-fn picture(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Option<Picture> {
+fn plane(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Option<PlaneSample> {
     let configs = &draft.container_configs;
     let frame = &draft.frames[id.0 as usize];
     let record = configs.mp4.frames.get(&id)?;
@@ -369,12 +372,17 @@ fn picture(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Opt
         return None;
     }
     let assembly = &configs.video_assembly;
+
     let mut dimensions = None;
     let mut reconstructible = true;
     for instruction in assembly.for_record(id) {
-        let FrameSyntax::Av2 { output, .. } = instruction.syntax else {
+        let FrameSyntax::Av2 { output, step, .. } = instruction.syntax else {
             return None;
         };
+        if step == Av2DecodeStep::DiscardLeading {
+            // MP4 carries one whole TU per sample. The codec discards it as a unit.
+            return Some(PlaneSample::Leading(record.clock()?, record.dts_ns));
+        }
         let trigger = SubUnitId(instruction.coded.start as u32);
         let (before, after) = assembly.implicit_outputs(trigger);
         for &unit in before {
@@ -418,7 +426,7 @@ fn picture(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Opt
         Some(projection) if projection.has_visible_interval() => true,
         _ => return None,
     };
-    Some(Picture {
+    Some(PlaneSample::Output(Picture {
         time: Av2PlaneTime {
             id,
             clock: record.clock()?,
@@ -429,7 +437,7 @@ fn picture(draft: &IngestDraft, id: FrameId, released: &mut Vec<FrameId>) -> Opt
         },
         reconstructible,
         visible,
-    })
+    }))
 }
 
 /// Require one unambiguous pair at each composition instant. A shared
@@ -490,6 +498,7 @@ pub(super) fn pair_samples(
         let mut colour_outputs = Vec::new();
         let mut alpha_outputs = Vec::new();
         let mut presented = None;
+        let in_decode_order = || alpha.iter().copied().map(Some).collect::<Vec<_>>();
         let mut pending_ranges = Vec::new();
         let mut pending_start = None;
         let mp4 = &draft.container_configs.mp4;
@@ -498,11 +507,23 @@ pub(super) fn pair_samples(
             if i.is_multiple_of(128) {
                 checkpoint(observer)?;
             }
-            let Some((left, right)) =
-                picture(draft, c, &mut colour_outputs).zip(picture(draft, a, &mut alpha_outputs))
-            else {
-                continue 'track;
-            };
+            // Preserve the physical association even without a display.
+            pairs.push((c, a));
+            let (left, right) =
+                match plane(draft, c, &mut colour_outputs).zip(plane(draft, a, &mut alpha_outputs))
+                {
+                    Some((PlaneSample::Output(l), PlaneSample::Output(r))) => (l, r),
+                    Some((PlaneSample::Leading(l, ld), PlaneSample::Leading(r, rd)))
+                        if ld == rd =>
+                    {
+                        if timeline.discard_leading(l, r).is_err() {
+                            continue 'track;
+                        }
+                        presented.get_or_insert_with(in_decode_order)[i] = None;
+                        continue;
+                    }
+                    _ => continue 'track,
+                };
             let Ok(outputs) = timeline.push(
                 left.time,
                 right.time,
@@ -527,7 +548,7 @@ pub(super) fn pair_samples(
                     index
                 };
                 if alpha[index] != mask {
-                    presented.get_or_insert_with(|| alpha.clone())[index] = mask;
+                    presented.get_or_insert_with(in_decode_order)[index] = Some(mask);
                 }
             }
             if timeline.is_complete() {
@@ -539,7 +560,6 @@ pub(super) fn pair_samples(
             }
             reconstructible &= left.reconstructible && right.reconstructible;
             has_visible_picture |= left.visible;
-            pairs.push((c, a));
         }
         if !has_visible_picture || timeline.finish().is_err() {
             continue;

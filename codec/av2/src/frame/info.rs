@@ -25,6 +25,9 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 pub struct Av2FrameContext<'a> {
     pub header: Av2ObuHeader,
+    /// After an open key (§7.4.4), an unavailable pre-entry MFH on a
+    /// leading picture leaves the dependent fields unresolved. Keep the
+    /// OLK state to validate any independently signalled slot changes.
     pub references: Option<&'a Av2ReferenceState>,
     pub first_picture_in_tu: bool,
     pub sequence: &'a Av2Obu,
@@ -310,7 +313,12 @@ impl Av2FrameInfo {
                     Av2CodecError::invalid("is_first_tile_group", false),
                 ));
             }
-            if prefix.cur_mfh_id != Some(mfh.map_or(0, |h| h.mfh_id_minus_1 + 1))
+            let unavailable = super::leading(kind)
+                && mfh.is_none()
+                && ctx
+                    .references
+                    .is_some_and(|state| state.open_refresh.is_some());
+            if (!unavailable && prefix.cur_mfh_id != Some(mfh.map_or(0, |h| h.mfh_id_minus_1 + 1)))
                 || mfh.is_some_and(|h| {
                     h.mfh_seq_header_id != seq.prefix.seq_header_id
                         || h.frame_size.is_some_and(|s| {
@@ -504,6 +512,12 @@ impl Av2FrameInfo {
                 view.order_hint(low, restricted)
                     .map_err(|e| b.field_error(f.order_hint, e))?,
             );
+        }
+        // From here on the selected MFH can change which fields are
+        // present. Leave those bits in the original payload domain.
+        if prefix.cur_mfh_id.is_some_and(|id| id != 0) && mfh.is_none() {
+            info.missing_history = true;
+            return Ok(info);
         }
         let source = info
             .bridge_frame_ref_idx
@@ -818,6 +832,9 @@ impl Av2FrameInfo {
                     .as_ref()
                     .and_then(|p| p.frame_width_minus_1.zip(p.frame_height_minus_1))?;
                 (u32::from(w) + 1, u32::from(h) + 1)
+            }
+            Some(false) if self.prefix.cur_mfh_id.is_some_and(|id| id != 0) && mfh.is_none() => {
+                return None;
             }
             Some(false) => mfh.and_then(|h| h.frame_size).map_or((max_w, max_h), |s| {
                 (

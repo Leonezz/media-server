@@ -216,6 +216,13 @@ pub(super) fn rendered(stream: &[Av2TemporalUnit], mode: OutputMode) -> (Vec<usi
     let mut pictures = Vec::new();
     let mut shown = Vec::new();
     for unit in stream {
+        if unit.decode_step() == codec_av2::assembly::Av2DecodeStep::DiscardLeading {
+            assert!(order.observe_unit(unit, |_| unreachable!()).is_none());
+            for i in 0..unit.frames().len() {
+                assert!(decoder.decode_frame(unit, i).unwrap().is_none());
+            }
+            continue;
+        }
         let releases = order.observe_unit(unit, |i| pictures.len() + i).unwrap();
         for (i, (frame, release)) in unit.frames().iter().zip(releases).enumerate() {
             let id = pictures.len();

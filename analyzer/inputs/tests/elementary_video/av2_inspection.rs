@@ -444,3 +444,60 @@ fn av2_sef_uses_the_streams_own_reference_map_after_msdo_renumbering() {
     );
     assert_eq!(show.tree.coverage().opaque_ranges, 0);
 }
+
+#[test]
+fn av2_discarded_leading_headers_keep_their_original_mfh_and_slot_bits() {
+    // AVM forward key, entering without the previous MFH 1, now selected
+    // by the first leading SEF and the leading TIP.
+    let mut bytes =
+        include_bytes!("../../../../codec/av2/tests/data/avm-leading-tip-sef.obu")[76..].to_vec();
+    bytes[257 - 76] = 0x4f;
+    bytes[262 - 76..267 - 76].copy_from_slice(&[0x50, 0x36, 0xe8, 0x49, 0x40]);
+    let session =
+        Inputs::from_bytes("open.av2", bytes.into(), Some(Path::new("open.av2"))).unwrap();
+    let index = assemblies(&session).unwrap();
+    assert_eq!(session.presentation().displays().len(), 4);
+    let mut seen = 0;
+    for frame in index.frames() {
+        let FrameSyntax::Av2 {
+            step, multi_frame, ..
+        } = frame.syntax
+        else {
+            unreachable!()
+        };
+        if step != codec_av2::assembly::Av2DecodeStep::DiscardLeading {
+            continue;
+        }
+        let id = session.sub_units[frame.coded.start].id;
+        assert!(index.av2_sources(id).is_none());
+        assert!(index.av2_snapshot(id).is_some());
+        assert!(multi_frame.is_none());
+        let v = view(&session, EntityAnchor::SubUnit(id));
+        assert_eq!(v.error_message, None);
+        let field = v.tree.find_by_path("cur_mfh_id").unwrap();
+        if field.value != SyntaxValue::UInt(1) {
+            continue;
+        }
+        assert_eq!(field.span.start, BitPos::from_total_bits(0, 16));
+        assert_eq!(field.span.effective_bits, 3);
+        assert_eq!(v.tree.node_at_bit(field.span.start), BitHit::Node(field.id));
+        assert!(v.tree.find_by_path("base_q_idx").is_none());
+        if seen == 0 {
+            let slot = v.tree.find_by_path("frame_to_show_map_idx").unwrap();
+            assert_eq!(slot.value, SyntaxValue::UInt(3));
+            assert_eq!(slot.span.start, BitPos::from_total_bits(0, 19));
+            assert_eq!(slot.span.effective_bits, 3);
+            assert_eq!(v.tree.node_at_bit(slot.span.start), BitHit::Node(slot.id));
+        } else {
+            assert!(v.tree.find_by_path("order_hint").is_some());
+        }
+        assert!(
+            v.tree
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("reference history"))
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+}

@@ -196,4 +196,17 @@ fn synthesized_tip_retains_pixels_and_reports_only_the_unavailable_observation()
         );
     }
     leaves(&decode_picture(&s, 5));
+    // TIP has no coded blocks. Its ordered past and future producers
+    // are still known, including the earlier TIP at picture 4.
+    let mut cursor = playback().video();
+    for (i, pair) in [(4, [2, 0]), (6, [4, 2])] {
+        let record = g.action(g.pictures()[i].producer).unwrap().record;
+        let uses = cursor.scan_pictures(&s, record, || false).unwrap().unwrap();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].picture, g.pictures()[i].id);
+        assert_eq!(
+            uses[0].references,
+            pair.map(|id: usize| g.pictures()[id].id)
+        );
+    }
 }

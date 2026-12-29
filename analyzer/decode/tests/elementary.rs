@@ -293,6 +293,78 @@ fn reordered_vvenc_emits_delayed_b_pictures_only_at_observed_output_points() {
 }
 
 #[test]
+fn av2_an_open_start_is_a_replay_candidate_without_becoming_a_closed_key() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    let data = &include_bytes!("../../../codec/av2/tests/data/avm-fwd.obu")[300..];
+    let mut ivf = IVF[..32].to_vec();
+    ivf[12..16].copy_from_slice(&[64, 0, 64, 0]);
+    ivf[24..28].copy_from_slice(&1u32.to_le_bytes());
+    ivf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    ivf.extend_from_slice(&7u64.to_le_bytes());
+    ivf.extend_from_slice(data);
+    for (name, raw, format) in [
+        ("cold.obu", Bytes::from_static(data), formats::AV2_OBU),
+        ("cold.ivf", Bytes::from(ivf), formats::IVF),
+    ] {
+        let s = open(name, raw.clone());
+        let graph = s.presentation();
+        assert_eq!(graph.pictures().len(), 4, "{name}");
+        assert_eq!(graph.displays().len(), 4);
+        let first = graph.action(graph.pictures()[0].producer).unwrap().record;
+        let mut scanner = playback().video();
+        for picture in graph.pictures().iter().rev() {
+            let record = graph.action(picture.producer).unwrap().record;
+            let uses = scanner
+                .scan_pictures(&s, record, || false)
+                .unwrap()
+                .unwrap();
+            assert!(uses.iter().any(|usage| usage.picture == picture.id));
+            for used in uses {
+                let id = |i: usize| graph.pictures()[i].id;
+                if used.picture == id(3) {
+                    // The final TIP synthesizes P18 between P17 and P19.
+                    assert_eq!(used.references, [id(2), id(1)]);
+                } else {
+                    assert!(
+                        used.references
+                            .iter()
+                            .all(|id| graph.picture(*id).is_some())
+                    );
+                }
+            }
+        }
+        let mut cursor = playback().video();
+        let mut hash = Sha256::new();
+        for event in graph.displays() {
+            let trigger = graph.action(event.trigger).unwrap().record;
+            assert_eq!(s.nearest_keyframe_before(trigger), None);
+            assert_eq!(s.nearest_restart_before(trigger), Some(first));
+            let selection = VideoSelection::Display(event.id);
+            let hot = ready(cursor.decode_selection(&s, trigger, selection, || false));
+            let cold = ready(
+                playback()
+                    .video()
+                    .decode_selection(&s, trigger, selection, || false),
+            );
+            assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+            for plane in hot.planes.as_u8().unwrap() {
+                hash.update(plane);
+            }
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "cc7a266a812a4f02c5df8008680d5e23d72f374ffd9a4efdef76b46f5437adb6"
+        );
+        assert!(
+            InputOptions::default()
+                .with_av2_complete_stream()
+                .open_source(ByteSource::from_bytes(name, raw), format)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn complete_av2_replays_the_last_displays_in_avm_order() {
     // AVM 1.0.0 --rawvideo (retain native monochrome), including the drain. The resize
     // stream's last instruction releases two pictures before end of input.

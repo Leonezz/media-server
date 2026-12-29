@@ -354,7 +354,7 @@ configuration. A citation alone says nothing about which checks ran.
   binds prediction, quantization, segmentation, transform and filter parameters
   to a tile layout. Continuation tile groups retain their own byte ranges.
   A temporal unit can contain multiple coded pictures and a picture can refresh
-  multiple slots. From a closed-loop key, [`Av2OutputOrder`](../codec/av2/src/assembly/output.rs)
+  multiple slots. [`Av2OutputOrder`](../codec/av2/src/assembly/output.rs)
   keeps one queue per logical stream. MSDO can change the extended layer ID
   of a stream without moving its pending pictures to another stream.
   Temporal dependencies control which
@@ -1059,9 +1059,11 @@ and preserves a missing or unverifiable dependency at the requested depth.
   selects the region. When that region is treated as a picture, sample
   tracing clips each interpolation tap to its component bounds before
   reading the reference. The trace retains the requested coordinate as
-  `extended_from`. Filtering obeys separate boundary flags. With one
-  rectangular slice per subpicture and no ALF, each slice can use its own
-  deblocking offsets and SAO settings when all shared edges are closed.
+  `extended_from`. Filtering obeys separate boundary flags. In an independent
+  layer with one rectangular slice per subpicture, each slice can select
+  its own deblocking offsets, SAO settings and ALF enable flag. ALF and
+  cross-component ALF follow the owner of each coding tree block. All active
+  slices must agree on the ordered ALF parameter sets and component flags.
   The decoder keeps picture coordinates for prediction and applies the
   slice settings during filtering.
   [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
@@ -1077,8 +1079,8 @@ and preserves a missing or unverifiable dependency at the requested depth.
   The measured area describes reference selection before resampling and
   refinement. Geometric partitions remain unmeasured. An unavailable block
   map leaves decoded pixels accessible.
-- [AV2](../codec/av2/src/decode.rs) requires continuity from a closed-loop key
-  for each logical stream. Embedded layers share a reference map within
+- [AV2](../codec/av2/src/decode.rs) tracks continuity separately for each
+  logical stream. Embedded layers share a reference map within
   that stream. The workspace pins a [rav2d revision](../Cargo.toml) for
   8- and 10-bit monochrome, 4:2:0, 4:2:2 and 4:4:4 reconstruction. For
   4:2:2, 4:4:4 and scaled embedded pictures the decoder checks any active
@@ -1093,7 +1095,13 @@ and preserves a missing or unverifiable dependency at the requested depth.
   reference-distance rules. Open-loop keys retain leading references for
   tile groups, TIP and explicit redisplays across temporal and embedded
   layers. The first regular unit retires references not refreshed or
-  imported by the open key. Complete bitstream consumers can call
+  imported by the open key. A single-stream cut can start at an open key
+  with all required headers and no earlier long-term references (§7.4.4).
+  The assembler records the restart decision. Leading instructions still
+  advance the physical cursor and retain available syntax and sources, but
+  produce no pictures, prediction edges or display events. A cold start
+  does not certify a closed entry for remuxing or complete input.
+  Complete bitstream consumers can call
   `Av2OutputOrder::finish` to release the last pending pictures once per
   logical stream. A segment or a recording cut alone leaves their display
   status unresolved. The decoder joins complete tile groups without
@@ -1101,7 +1109,9 @@ and preserves a missing or unverifiable dependency at the requested depth.
   [Block inspection](decode/src/elementary/av2_blocks.rs) binds each luma
   leaf to its coded tile group, including continuations, and resolves ranked
   references through the pre-refresh map to the originating unit. Translations
-  use eighths of a luma sample before scaling. A model without a uniform
+  use eighths of a luma sample before scaling. A TIP output contributes its
+  selected pair of source pictures. For a TIP reference, only actual use
+  by a leaf contributes the pair. A model without a uniform
   translation retains its known references. Redisplays inspect the producer.
   Map capture has a separate byte budget and can fail without losing pixels.
   Multi-frame

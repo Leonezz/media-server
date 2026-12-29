@@ -1199,24 +1199,31 @@ impl Layer {
         record: &Av2LocatedObu,
         content: Option<&Av2LocatedObu>,
         key_layers: u8,
+        discard_leading: bool,
     ) -> Av2CodecResult<Av2FrameConfig> {
         let frame = record.obu.frame_header().expect("frame OBU");
         let (id, multi_frame) = if let Some(id) = frame.seq_header_id_in_frame_header {
             (id, None)
         } else {
             let id = frame.cur_mfh_id.expect("first group");
-            let multi = self
-                .multi
-                .get(&id)
-                .ok_or_else(|| Problem::MissingMultiFrame(id).at(record.offset))?;
-            (
-                multi
-                    .obu
-                    .multi_frame_header()
-                    .expect("multi-frame OBU")
-                    .mfh_seq_header_id,
-                Some(multi.clone()),
-            )
+            if let Some(multi) = self.multi.get(&id) {
+                let mfh = multi.obu.multi_frame_header().expect("multi-frame OBU");
+                (mfh.mfh_seq_header_id, Some(multi.clone()))
+            } else if discard_leading && let Some(active) = &self.active {
+                // §7.4.4. A missing pre-OLK MFH is not an input to open
+                // random access. Keep the active CVS sequence and the
+                // physical cur_mfh_id, without inventing an MFH binding.
+                (
+                    active
+                        .obu
+                        .sequence_header()
+                        .expect("active sequence")
+                        .seq_header_id,
+                    None,
+                )
+            } else {
+                return Err(Problem::MissingMultiFrame(id).at(record.offset));
+            }
         };
         if let Some(&offset) = self.conflicts.get(&id) {
             return Err(Problem::SequenceChange.at(offset));

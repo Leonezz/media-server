@@ -745,12 +745,13 @@ pub(crate) fn single_layer_config<'a>(
 
 /// AV2-ISOBMFF §3.5.1.1. Check an actual colour or alpha picture,
 /// including inherited layer declarations. A track association and
-/// matching presentation times must be established separately.
+/// matching presentation times must be established separately. A leading
+/// sample skipped at an open start has no output raster to pair.
 pub fn validate_av2_paired_plane(
     pixi: Option<&Av2PixelInformationBox>,
     unit: &Av2TemporalUnit,
     role: Av2AlphaRole,
-) -> Mp4AdapterResult<(u32, u32)> {
+) -> Mp4AdapterResult<Option<(u32, u32)>> {
     let config = single_layer_config(unit, pixi, role)?;
     single_layer_for(config.sequence(), role)?;
     if role == Av2AlphaRole::Auxiliary
@@ -766,11 +767,12 @@ pub fn validate_av2_paired_plane(
                 .into(),
         )
     };
+    let discarded = unit.decode_step() == codec_av2::assembly::Av2DecodeStep::DiscardLeading;
     let mut output = None;
     for frame in unit.frames() {
         if frame.header().xlayer_id() != 0
             || frame.header().mlayer_id() != 0
-            || frame.info().missing_reference_history()
+            || (!discarded && frame.info().missing_reference_history())
         {
             return Err(unsupported());
         }
@@ -788,14 +790,18 @@ pub fn validate_av2_paired_plane(
                 single_layer_for(source.obu(), role)?;
             }
         }
-        if frame.output() != Av2Output::NotOutput {
+        if !discarded && frame.output() != Av2Output::NotOutput {
             if output.is_some() {
                 return Err(unsupported());
             }
             output = Some(frame.display_size().ok_or_else(unsupported)?);
         }
     }
-    output.ok_or_else(unsupported)
+    if discarded || output.is_some() {
+        Ok(output)
+    } else {
+        Err(unsupported())
+    }
 }
 
 pub(crate) fn validate_pixels(

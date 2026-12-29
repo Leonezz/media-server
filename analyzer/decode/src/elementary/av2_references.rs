@@ -16,12 +16,29 @@ pub(super) struct InactiveCopy {
     pub source: SubUnitId,
 }
 
-/// AV2 §7.2 copies the entire stored picture when bru_inactive is set.
-/// There is no tile map. Only call after the backend has accepted this
-/// instruction and checked the BRU selection and reference slot mapping.
-pub(super) fn inactive_copy(input: &Record<'_>, frame: &Av2CodedFrame) -> Option<InactiveCopy> {
-    let prediction = frame.info().prediction.filter(|p| p.bru_inactive)?;
-    let ref_idx = prediction.bru_ref?;
+/// Bind whole-picture selections only after the decoder has checked the
+/// pre-refresh slot mapping and the ordered §7.9.1 pair against the bitstream.
+#[derive(Clone, Copy)]
+pub(super) enum Prediction {
+    Inactive(InactiveCopy),
+    TipOutput([SubUnitId; 2]),
+    TipReference([SubUnitId; 2]),
+}
+
+impl Prediction {
+    pub(super) fn inactive(self) -> Option<InactiveCopy> {
+        match self {
+            Self::Inactive(copy) => Some(copy),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn prediction(input: &Record<'_>, frame: &Av2CodedFrame) -> Option<Prediction> {
+    let p = frame.info().prediction?;
+    if !p.bru_inactive && p.tip_reference_pair.is_none() {
+        return None;
+    }
     let slots = frame.info().reference_slots()?;
     let unit = SubUnitId(u32::try_from(input.assembly.coded.start).ok()?);
     let Av2FrameSources::References(sources) = input.index.av2_sources(unit)? else {
@@ -30,11 +47,22 @@ pub(super) fn inactive_copy(input: &Record<'_>, frame: &Av2CodedFrame) -> Option
     if slots.len() != sources.len() {
         return None;
     }
-    let i = usize::from(ref_idx);
-    Some(InactiveCopy {
-        ref_idx,
-        slot: *slots.get(i)?,
-        source: (*sources.get(i)?)?,
+    let source = |i: u8| sources.get(usize::from(i)).copied().flatten();
+    if p.bru_inactive {
+        // AV2 §7.2 copies the entire stored picture without a tile payload.
+        let ref_idx = p.bru_ref?;
+        return Some(Prediction::Inactive(InactiveCopy {
+            ref_idx,
+            slot: *slots.get(usize::from(ref_idx))?,
+            source: source(ref_idx)?,
+        }));
+    }
+    let [left, right] = p.tip_reference_pair?;
+    let pair = [source(left)?, source(right)?];
+    Some(if frame.header().obu_type.is_tip_frame() {
+        Prediction::TipOutput(pair)
+    } else {
+        Prediction::TipReference(pair)
     })
 }
 
@@ -70,14 +98,20 @@ fn usage(
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<PictureUse, FrameError> {
     let invalid = |e: VideoIssue| e.at(user.record, "av2.references");
-    let sources = if let Some(copy) = decoded.copy {
-        vec![copy.source]
-    } else {
-        decoded
-            .blocks
-            .ok_or_else(|| invalid("Missing AV2 reference observation".into()))??
-            .selected_sources(stop)
-            .map_err(invalid)?
+    let sources = match decoded.prediction {
+        Some(Prediction::Inactive(copy)) => vec![copy.source],
+        Some(Prediction::TipOutput(pair)) => pair.to_vec(),
+        other => {
+            let tip = match other {
+                Some(Prediction::TipReference(pair)) => Some(pair),
+                _ => None,
+            };
+            decoded
+                .blocks
+                .ok_or_else(|| invalid("Missing AV2 reference observation".into()))??
+                .selected_sources(tip, stop)
+                .map_err(invalid)?
+        }
     };
     let references = sources
         .into_iter()
@@ -129,6 +163,24 @@ pub(super) fn scan(
                 if stop() {
                     return Err(VideoIssue::Cancelled);
                 }
+                let input = Record {
+                    session,
+                    index,
+                    assembly,
+                };
+                if matches!(
+                    assembly.syntax,
+                    super::FrameSyntax::Av2 {
+                        step: codec_av2::assembly::Av2DecodeStep::DiscardLeading,
+                        ..
+                    }
+                ) {
+                    // These instructions advance the coded order without a picture action.
+                    if decoder.advance(&input, false, stop)?.is_some() {
+                        return Err("Discarded AV2 leading frame produced a picture".into());
+                    }
+                    continue;
+                }
                 let first = SubUnitId(
                     u32::try_from(assembly.coded.start)
                         .map_err(|_| "Invalid AV2 coded unit index")?,
@@ -142,11 +194,6 @@ pub(super) fn scan(
                     ActionKind::ShowExisting { .. } => None,
                     ActionKind::Unresolved(reason) => return Err(reason.into()),
                     ActionKind::Configure(_) => unreachable!(),
-                };
-                let input = Record {
-                    session,
-                    index,
-                    assembly,
                 };
                 let observe = frame.id == target.id && picture.is_some() && result.is_ok();
                 let decoded = decoder.advance(&input, observe, stop)?;

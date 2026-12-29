@@ -236,6 +236,16 @@ pub enum Av2RandomAccess {
     NotSignalled,
 }
 
+/// Reconstruction at this assembly boundary. An open start is a local
+/// decoder decision, never a closed entry for remuxing or GOP delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Av2DecodeStep {
+    Restart,
+    Continue,
+    /// §7.4.4. These OBUs still belong to the physical bitstream.
+    DiscardLeading,
+}
+
 /// A stable identity for a committed unit. A clone of the assembler can
 /// branch here, without making later units on different branches adjacent.
 #[derive(Debug, Clone, Default)]
@@ -259,6 +269,7 @@ pub struct Av2TemporalUnit {
     operating_point_colors: Box<[Av2OperatingPointColor]>,
     encoded_len: usize,
     random_access: Av2RandomAccess,
+    decode_step: Av2DecodeStep,
 }
 
 impl Av2TemporalUnit {
@@ -319,7 +330,12 @@ impl Av2TemporalUnit {
     pub const fn random_access(&self) -> Av2RandomAccess {
         self.random_access
     }
-    /// Structural evidence for §7.4.3. Does not certify tile coverage or decodability.
+    /// The action at this boundary for a decoder following the assembler.
+    pub const fn decode_step(&self) -> Av2DecodeStep {
+        self.decode_step
+    }
+
+    /// Structural evidence for §7.4.3. Does not certify decodability.
     pub const fn is_closed_random_access(&self) -> bool {
         matches!(self.random_access, Av2RandomAccess::Closed)
     }
@@ -399,6 +415,7 @@ impl AssemblyBudget {
 #[derive(Debug, Clone, Default)]
 pub struct Av2TemporalAssembler {
     last: Option<Av2AssemblyPosition>,
+    discard_leading: Option<u8>,
     pending: Vec<Av2LocatedObu>,
     encoded_len: usize,
     budget: AssemblyBudget,
@@ -461,10 +478,46 @@ impl Av2TemporalAssembler {
                 if records.is_empty() {
                     return Err(Av2AssemblyError::MissingOutput.at(first_obu_offset));
                 }
-                unit::assemble(records, bytes, &mut self.parameters)
+                self.assemble(records, bytes)
             },
         );
         self.commit(result)
+    }
+
+    fn assemble(
+        &mut self,
+        obus: Vec<Av2LocatedObu>,
+        bytes: usize,
+    ) -> Av2CodecResult<Av2TemporalUnit> {
+        // §7.4.4 skips reconstruction, not syntax. The same per-layer HLS
+        // bank as sequential decoding isolates updates between leading TUs.
+        let discard = self.discard_leading.is_some_and(|x| {
+            obus.iter().filter(|r| r.obu.starts_frame()).all(|r| {
+                let h = r.obu.header();
+                h.xlayer_id() == x && crate::frame::leading(h.obu_type)
+            })
+        });
+        if discard {
+            return unit::assemble(obus, bytes, &mut self.parameters, true);
+        }
+        let mut unit = unit::assemble(obus, bytes, &mut self.parameters, false)?;
+        let first = &unit.frames[0];
+        let open = self.last.is_none()
+            && !unit.has_multistream_declaration()
+            && unit.random_access == Av2RandomAccess::OpenOrSwitch
+            && first.header().obu_type == Av2ObuType::OpenLoopKey
+            && unit.frames.iter().all(|f| {
+                let info = f.info();
+                info.ref_long_term_id.is_empty()
+                    && info.header_bits().is_some()
+                    && !info.missing_reference_history()
+            });
+        self.discard_leading = open.then(|| first.header().xlayer_id());
+        if open || unit.is_closed_random_access() {
+            unit.decode_step = Av2DecodeStep::Restart;
+        }
+        output::validate(&mut self.parameters, &unit)?;
+        Ok(unit)
     }
 
     fn commit(
@@ -481,6 +534,7 @@ impl Av2TemporalAssembler {
             }
             Err(error) => {
                 self.last = None;
+                self.discard_leading = None;
                 self.parameters.discard_in_band();
                 Err(error)
             }
@@ -596,6 +650,7 @@ impl Av2TemporalAssembler {
         };
         let len = bounds.inspect_err(|_| {
             self.last = None;
+            self.discard_leading = None;
             self.pending.clear();
             self.encoded_len = 0;
             self.budget = AssemblyBudget::default();
@@ -614,11 +669,9 @@ impl Av2TemporalAssembler {
             return Ok(None);
         }
         self.budget = AssemblyBudget::default();
-        let result = unit::assemble(
-            std::mem::take(&mut self.pending),
-            std::mem::take(&mut self.encoded_len),
-            &mut self.parameters,
-        );
+        let records = std::mem::take(&mut self.pending);
+        let bytes = std::mem::take(&mut self.encoded_len);
+        let result = self.assemble(records, bytes);
         self.commit(result).map(Some)
     }
 

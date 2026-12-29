@@ -163,10 +163,16 @@ impl Observation {
     /// presence of a translation nor a non-zero displacement is required.
     pub(super) fn selected_sources(
         &self,
+        tip: Option<[SubUnitId; 2]>,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<SubUnitId>, VideoIssue> {
         use native::Prediction::*;
         let mut selected = Vec::new();
+        let mut select = |source| {
+            if !selected.contains(&source) {
+                selected.push(source);
+            }
+        };
         for chunk in self.map.blocks().chunks(256) {
             if stop() {
                 return Err(VideoIssue::Cancelled);
@@ -177,17 +183,21 @@ impl Observation {
                     (Inter | Warp, [Some(_), _])
                     | (InterIntra | BruCopy, [Some(_), None])
                     | (Masked | Refined, [Some(_), Some(_)]) => {}
-                    // The derived TIP picture is not an ordinary local slot.
-                    (Tip, _) => return Err("Unresolved AV2 TIP prediction sources".into()),
+                    // TIP is a derived reference. Its pair is used only when
+                    // at least one block actually predicts from it.
+                    (Tip, [None, None]) => {
+                        for source in tip.ok_or("Unresolved AV2 TIP prediction sources")? {
+                            select(source);
+                        }
+                        continue;
+                    }
                     _ => return Err("Inconsistent AV2 block reference selection".into()),
                 }
                 for r in block.references.into_iter().flatten() {
                     // bind checked the local index and its pre-refresh slot.
                     let source = self.sources[usize::from(r.ref_idx)]
                         .ok_or("Missing AV2 prediction source")?;
-                    if !selected.contains(&source) {
-                        selected.push(source);
-                    }
+                    select(source);
                 }
             }
         }

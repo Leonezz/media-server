@@ -16,7 +16,7 @@ use {
 };
 
 use crate::{
-    assembly::{Av2AssemblyPosition, Av2CodedFrame, Av2TemporalUnit},
+    assembly::{Av2AssemblyPosition, Av2CodedFrame, Av2DecodeStep, Av2TemporalUnit},
     errors::Av2CodecError,
     obu::{Av2ObuType, GLOBAL_XLAYER_ID},
     seq::{Av2ChromaFormat, Av2Profile, Av2SequenceHeader},
@@ -90,9 +90,9 @@ fn restarting_layers(unit: &Av2TemporalUnit) -> u32 {
 
 impl ReconstructionHistory {
     /// Plan the next complete unit. On a discontinuity or an error discard
-    /// the old history and start again at a closed access point.
+    /// the old history and require a new assembler-proven restart.
     pub fn advance(previous: Option<&Self>, unit: &Av2TemporalUnit) -> Result<Self, DecodeError> {
-        let previous = if unit.is_closed_random_access() {
+        let previous = if unit.decode_step() == Av2DecodeStep::Restart {
             None
         } else {
             Some(
@@ -109,10 +109,16 @@ impl ReconstructionHistory {
         unit: &Av2TemporalUnit,
         require_start: bool,
     ) -> Result<Self, DecodeError> {
-        let mut reservations = previous
-            .filter(|_| !unit.ends_previous_multistream())
-            .map(|h| h.reservations)
-            .unwrap_or_default();
+        let mut reservations = previous.map(|h| h.reservations).unwrap_or_default();
+        if unit.decode_step() == Av2DecodeStep::DiscardLeading {
+            return Ok(Self {
+                position: unit.position(),
+                reservations,
+            });
+        }
+        if unit.ends_previous_multistream() {
+            reservations.fill(0);
+        }
         if unit.frames().is_empty() {
             return Err(DecodeError::InconsistentPicture);
         }
@@ -130,6 +136,7 @@ impl ReconstructionHistory {
             if require_start
                 && reservations[x] == 0
                 && first.header().obu_type != Av2ObuType::ClosedLoopKey
+                && unit.decode_step() != Av2DecodeStep::Restart
             {
                 return Err(DecodeError::MissingReference);
             }
@@ -648,7 +655,9 @@ impl Decoder {
     /// Consume exactly one frame instruction in decoding order. Use the
     /// index in `unit.frames()`. A show-existing instruction reuses a prior
     /// reconstruction and returns None in both modes. Its own grain selection
-    /// belongs to [`Picture::into_display`]. An error invalidates all references.
+    /// belongs to [`Picture::into_display`]. At open entry, consume each
+    /// discarded leading instruction in order. It returns None without
+    /// changing reference pixels. An error invalidates all references.
     pub fn decode_frame(
         &mut self,
         unit: &Av2TemporalUnit,
@@ -712,18 +721,12 @@ impl Decoder {
             .get(index)
             .ok_or(DecodeError::InconsistentPicture)?;
         if index == 0 {
-            if unit.is_closed_random_access() {
+            if unit.decode_step() == Av2DecodeStep::Restart {
                 self.reset();
             } else if self.next != 0 {
                 return Err(DecodeError::MissingReference);
             }
             self.history = Some(ReconstructionHistory::advance(self.history.as_ref(), unit)?);
-            if unit.ends_previous_multistream() {
-                self.layers.clear();
-            } else {
-                let restart = restarting_layers(unit);
-                self.layers.retain(|&x, _| restart & (1 << x) == 0);
-            }
         } else if self.next != index
             || self
                 .history
@@ -731,6 +734,17 @@ impl Decoder {
                 .is_none_or(|h| h.position != unit.position())
         {
             return Err(DecodeError::MissingReference);
+        }
+        if unit.decode_step() == Av2DecodeStep::DiscardLeading {
+            return Ok(None);
+        }
+        if index == 0 {
+            if unit.ends_previous_multistream() {
+                self.layers.clear();
+            } else {
+                let restart = restarting_layers(unit);
+                self.layers.retain(|&x, _| restart & (1 << x) == 0);
+            }
         }
         let x = frame.stream_id();
         self.layers
@@ -758,7 +772,9 @@ impl LayerDecoder {
         capture: Option<&mut Capture>,
     ) -> Result<Option<Picture>, DecodeError> {
         if self.active.is_none() {
-            if frame.header().obu_type != Av2ObuType::ClosedLoopKey {
+            if frame.header().obu_type != Av2ObuType::ClosedLoopKey
+                && unit.decode_step() != Av2DecodeStep::Restart
+            {
                 return Err(DecodeError::MissingReference);
             }
             let settings = Settings {

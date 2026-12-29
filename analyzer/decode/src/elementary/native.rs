@@ -175,7 +175,13 @@ fn av2_picture(
                         ..
                     }
                 );
-            metadata = Some((decoded.picture.visible_rect(), decoded.copy, grain));
+            metadata = Some((
+                decoded.picture.visible_rect(),
+                decoded
+                    .prediction
+                    .and_then(av2_references::Prediction::inactive),
+                grain,
+            ));
             Av2::render(input, Av2Render::Reconstruction, true, decoded, stop)
         },
     )

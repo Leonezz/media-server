@@ -638,7 +638,7 @@ struct PendingAv2 {
 struct Av2Reconstruction {
     picture: av2::Picture,
     blocks: Option<Result<av2_blocks::Observation, BlockError>>,
-    copy: Option<av2_references::InactiveCopy>,
+    prediction: Option<av2_references::Prediction>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -689,15 +689,12 @@ impl Av2 {
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Av2TemporalUnit, VideoIssue> {
         let frame = record.assembly;
-        let FrameSyntax::Av2 {
-            previous, access, ..
-        } = frame.syntax
-        else {
+        let FrameSyntax::Av2 { previous, step, .. } = frame.syntax else {
             return Err("Expected an AV2 temporal unit".into());
         };
         // Re-parsing the available OBUs creates a new, apparently continuous
         // assembler. Only the original index knows if a failed TU intervened.
-        if access == codec_av2::assembly::Av2RandomAccess::Closed {
+        if step == codec_av2::assembly::Av2DecodeStep::Restart {
             *self = Self::default();
         } else if previous.is_none() || previous != self.last {
             return Err(av2::DecodeError::MissingReference.into());
@@ -774,16 +771,20 @@ impl Av2 {
                 return Err("Multiple temporal units in an AV2 group".into());
             }
         }
-        if let Some(offset) = sample {
-            Ok(assembler
+        let unit = if let Some(offset) = sample {
+            assembler
                 .assemble_external_unit(offset, obus)
-                .map_err(av2::DecodeError::from)?)
+                .map_err(av2::DecodeError::from)?
         } else {
             assembler
                 .finish()
                 .map_err(av2::DecodeError::from)?
-                .ok_or_else(|| "Missing complete AV2 temporal unit".into())
+                .ok_or("Missing complete AV2 temporal unit")?
+        };
+        if unit.decode_step() != step {
+            return Err(av2::DecodeError::MissingReference.into());
         }
+        Ok(unit)
     }
 
     fn advance(
@@ -825,7 +826,7 @@ impl Av2 {
                         observed.blocks,
                     )),
                     picture: observed.picture,
-                    copy: av2_references::inactive_copy(input, frame),
+                    prediction: av2_references::prediction(input, frame),
                 })
         } else {
             self.decoder
@@ -833,7 +834,7 @@ impl Av2 {
                 .map(|picture| Av2Reconstruction {
                     picture,
                     blocks: None,
-                    copy: av2_references::inactive_copy(input, frame),
+                    prediction: av2_references::prediction(input, frame),
                 })
         };
         if index + 1 == tu.frames().len() {

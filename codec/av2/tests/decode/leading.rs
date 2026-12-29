@@ -300,3 +300,305 @@ fn leading_tip_and_redisplays_match_avm() {
         }
     }
 }
+
+// AVM 1.0.0, 64x64 I420, --enable-fwd-kf=1, key distance 16,
+// min/max GF interval 8. The OLK at hint 16 precedes hints 9..15.
+const FWD: &[u8] = include_bytes!("../data/avm-fwd.obu");
+const LONG_TERM: &[u8] = include_bytes!("../data/avm-fwd-lt.obu");
+// LEADING with film_grain_params_present, an FGM in the first TU
+// and slot 0 selected by the first leading output, seed 0x1234.
+const PRIOR_GRAIN: &[u8] = include_bytes!("../data/avm-leading-grain.obu");
+
+#[test]
+fn an_open_entry_preserves_the_wire_but_discards_leading_frames_only_on_start() {
+    use codec_av2::assembly::{Av2DecodeStep, Av2RandomAccess};
+    let warm = assemble(FWD, &[(0, FWD.len())]);
+    let olk = &warm[9];
+    assert_eq!(olk.obus()[0].offset, 300);
+    assert_eq!(olk.decode_step(), Av2DecodeStep::Continue);
+    assert!(matches!(
+        Decoder::default().decode_frame(olk, 0),
+        Err(DecodeError::MissingReference)
+    ));
+    let (_, full) = mlayer::rendered(&warm, OutputMode::Display);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&full)),
+        "56248f91af6279831da4ae8394e9677c0d69ffbc90f23d4565c56b708ff3be1c"
+    );
+
+    let cold = assemble(FWD, &[(300, FWD.len())]);
+    assert_eq!(cold.len(), 11);
+    assert_eq!(cold[0].random_access(), Av2RandomAccess::OpenOrSwitch);
+    assert!(!cold[0].is_closed_random_access());
+    assert_eq!(cold[0].decode_step(), Av2DecodeStep::Restart);
+    assert!(
+        cold[1..8]
+            .iter()
+            .all(|u| u.decode_step() == Av2DecodeStep::DiscardLeading)
+    );
+    assert!(
+        cold[8..]
+            .iter()
+            .all(|u| u.decode_step() == Av2DecodeStep::Continue)
+    );
+    for (u, original) in cold.iter().zip(&warm[9..]) {
+        assert_eq!(u.obus(), original.obus());
+    }
+    let trimmed = assemble(
+        FWD,
+        &[
+            (300, cold[1].obus()[0].offset),
+            (cold[8].obus()[0].offset, FWD.len()),
+        ],
+    );
+    for stream in [&cold, &trimmed] {
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (ids, samples) = mlayer::rendered(stream, mode);
+            assert_eq!(ids, [0, 2, 3, 1]);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&samples)),
+                "cc7a266a812a4f02c5df8008680d5e23d72f374ffd9a4efdef76b46f5437adb6"
+            );
+            assert_eq!(samples, &full[16 * 6144..]);
+        }
+    }
+    let mut decoder = Decoder::default();
+    for (j, unit) in cold.iter().enumerate() {
+        assert_eq!(
+            decoder
+                .decode_frame_with_blocks(unit, 0, 0)
+                .unwrap()
+                .is_none(),
+            (1..8).contains(&j)
+        );
+    }
+    // Dropping a physical unit from an already assembled chain still
+    // invalidates continuity, even when that unit produced no pixels.
+    assert!(decoder.decode_frame(&cold[0], 0).unwrap().is_some());
+    assert!(matches!(
+        decoder.decode_frame(&cold[2], 0),
+        Err(DecodeError::MissingReference)
+    ));
+    assert!(decoder.decode_frame(&cold[0], 0).unwrap().is_some());
+}
+
+#[test]
+fn an_open_start_cannot_invent_a_long_term_reference() {
+    use codec_av2::assembly::Av2DecodeStep;
+    let stream = assemble(LONG_TERM, &[(0, LONG_TERM.len())]);
+    let (_, samples) = mlayer::rendered(&stream, OutputMode::Display);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(samples)),
+        "f73367ed30c9f921d081d7324b18ab698bcb13e6d262d1e26ce0383705f99571"
+    );
+    let cold = assemble(LONG_TERM, &[(303, LONG_TERM.len())]);
+    assert_eq!(cold[0].frames()[0].info().ref_long_term_id, [0]);
+    assert_eq!(cold[0].decode_step(), Av2DecodeStep::Continue);
+    let mut decoder = Decoder::default();
+    for unit in &cold {
+        assert!(matches!(
+            decoder.decode_frame(unit, 0),
+            Err(DecodeError::MissingReference)
+        ));
+    }
+}
+
+#[test]
+fn discarded_leading_sef_tip_and_grain_do_not_mutate_open_references() {
+    for data in [LEADING, EXTRA_BRIDGE, TEMPORAL, EMBEDDED, PRIOR_GRAIN] {
+        let warm = assemble(data, &[(0, data.len())]);
+        let at = warm[1].obus()[0].offset;
+        let cold = assemble(data, &[(at, data.len())]);
+        assert_eq!(cold.len(), 11);
+        if data == PRIOR_GRAIN {
+            assert!(
+                warm[2]
+                    .frames()
+                    .iter()
+                    .any(|frame| frame.film_grain_offset() == Some(25))
+            );
+            assert_eq!(cold[1].obus(), warm[2].obus());
+            assert!(
+                cold[1]
+                    .frames()
+                    .iter()
+                    .all(|frame| frame.film_grain().is_none())
+            );
+        }
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (_, samples) = mlayer::rendered(&warm, mode);
+            let (_, start) = mlayer::rendered(&cold, mode);
+            assert_eq!(start.len(), 4 * 4096);
+            assert!(
+                start == samples[samples.len() - start.len()..],
+                "at={at} len={} mode={mode:?}",
+                samples.len()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires AVM 1.0.0 avmdec on PATH"]
+fn open_starts_match_avm_with_and_without_the_leading_units() {
+    for data in [without_previous_mfh(), replaced_mfh()] {
+        let units = assemble(&data, &[(0, data.len())]);
+        assert_eq!(
+            mlayer::rendered(&units, OutputMode::Display).1,
+            grain::avm_output(&units, OutputMode::Display)
+        );
+    }
+    for (data, at) in [
+        (MULTI_TILE, 2890),
+        (FWD, 300),
+        (PRIOR_GRAIN, 123),
+        (LEADING, 76),
+        (EXTRA_BRIDGE, 75),
+        (TEMPORAL, 77),
+        (EMBEDDED, 77),
+    ] {
+        let cold = assemble(data, &[(at, data.len())]);
+        let trimmed = assemble(
+            data,
+            &[
+                (at, cold[1].obus()[0].offset),
+                (cold[8].obus()[0].offset, data.len()),
+            ],
+        );
+        for stream in [&cold, &trimmed] {
+            let (_, samples) = mlayer::rendered(stream, OutputMode::Display);
+            assert!(samples == grain::avm_output(stream, OutputMode::Display));
+        }
+    }
+}
+
+// Both cur_mfh_id=1 headers select the pre-OLK MFH of sequence 0.
+// §7.4.4 does not require access to that source when joining here.
+fn without_previous_mfh() -> Vec<u8> {
+    let mut data = LEADING[76..].to_vec();
+    data[257 - 76] = 0x4f;
+    data[262 - 76..267 - 76].copy_from_slice(&[0x50, 0x36, 0xe8, 0x49, 0x40]);
+    data
+}
+
+#[test]
+fn missing_pre_open_multi_frame_header_keeps_the_discarded_wire_prefix() {
+    let data = without_previous_mfh();
+    let units = assemble(&data, &[(0, data.len())]);
+    let mut seen = 0;
+    for unit in &units {
+        for frame in unit.frames() {
+            let info = frame.info();
+            if info.prefix.cur_mfh_id != Some(1) {
+                continue;
+            }
+            assert_eq!(
+                unit.decode_step(),
+                codec_av2::assembly::Av2DecodeStep::DiscardLeading
+            );
+            assert!(frame.config().multi_frame().is_none());
+            assert!(info.missing_reference_history());
+            assert_eq!(info.frame_to_show_map_idx, (seen == 0).then_some(3));
+            assert_eq!(info.header_bits().is_some(), seen == 0);
+            assert_eq!(frame.display_size(), None);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 2);
+    let (_, output) = mlayer::rendered(&units, OutputMode::Display);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(output)),
+        "fd01774b798dbc4cdd19b4d11521e3a70a292621caa965021701440c5f4214aa"
+    );
+}
+
+// The open unit declares an additional, inactive SH 1 and MFH 1 → SH 1.
+// A leading unit replaces MFH 1 with one pointing at SH 0. The next
+// leading unit must see that replacement, even after a cold start.
+fn replaced_mfh() -> Vec<u8> {
+    let mut data = without_previous_mfh();
+    data.splice(208 - 76..208 - 76, MFH_ONE.iter().copied());
+    data.splice(
+        101 - 76..101 - 76,
+        [
+            0x17, 0x04, 0x40, 0x01, 0x20, 0x01, 0x57, 0xff, 0xc1, 0x98, 0, 0, 3, 0xee, 0xe6, 0x80,
+            0x9a, 0xbf, 0x3b, 0xbf, 0x8a, 0xca, 0xd2, 0x00, 0x03, 0x0c, 0x50, 0x80,
+        ],
+    );
+    data
+}
+
+#[test]
+fn cold_leading_units_share_their_own_parameter_history() {
+    let data = replaced_mfh();
+    let units = assemble(&data, &[(0, data.len())]);
+    let selected = units
+        .iter()
+        .flat_map(|u| u.frames())
+        .filter(|f| f.info().prefix.cur_mfh_id == Some(1))
+        .map(|f| f.config().multi_frame_offset())
+        .collect::<Vec<_>>();
+    assert_eq!(selected, [Some(160), Some(160)]);
+    let (_, output) = mlayer::rendered(&units, OutputMode::Display);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(output)),
+        "fd01774b798dbc4cdd19b4d11521e3a70a292621caa965021701440c5f4214aa"
+    );
+}
+
+// AVM 1.0.0, forward keys, 96×64, 64×64 superblocks, two tile
+// columns and two tile groups. The first leading group lacks its DPB.
+const MULTI_TILE: &[u8] = include_bytes!("../data/avm-fwd-tiles.obu");
+
+#[test]
+fn discarded_tiles_keep_their_physical_range_without_an_invented_grid() {
+    let units = assemble(MULTI_TILE, &[(2890, MULTI_TILE.len())]);
+    let unit = &units[1];
+    let frame = &unit.frames()[0];
+    assert_eq!(
+        unit.decode_step(),
+        codec_av2::assembly::Av2DecodeStep::DiscardLeading
+    );
+    let first = frame.obu_range().start;
+    assert_eq!(frame.obu_range(), first..first + 2);
+    assert_eq!(unit.obus()[first + 1].offset, 3777);
+    assert!(matches!(frame.continuations(),[(i,None)] if *i==first+1));
+    assert!(frame.info().missing_reference_history());
+    assert!(frame.info().tile_groups.is_empty());
+    // The missing grid only removes the check of tg_start and tg_end.
+    // The outer layer and OBU type must still match the first group.
+    let header = frame.header();
+    let tail = &unit.obus()[first + 1].obu;
+    use codec_av2::assembly::Av2AssemblyError as Problem;
+    for (kind, temporal, expected) in [
+        (
+            header.obu_type,
+            header.tlayer_id() ^ 1,
+            Problem::LayerDependency,
+        ),
+        (
+            Av2ObuType::RegularTileGroup,
+            header.tlayer_id(),
+            Problem::OrphanContinuation,
+        ),
+    ] {
+        let mut parser = Av2TemporalAssembler::default();
+        for record in units[0].obus().iter().chain(&unit.obus()[..=first]) {
+            parser.push(record.offset, record.obu.clone()).unwrap();
+        }
+        let other = codec_av2::obu::Av2ObuHeader::try_new(kind, temporal, None).unwrap();
+        let obu = Av2Obu::try_new(other, tail.payload().clone()).unwrap();
+        parser.push(3777, obu).unwrap();
+        let error = parser.finish().unwrap_err();
+        assert_eq!(error.assembly_offset(), Some(3777), "{error:?}");
+        assert!(matches!(
+            error,
+            codec_av2::errors::Av2CodecError::Assembly { problem, .. } if problem == expected
+        ));
+    }
+    let (_, output) = mlayer::rendered(&units, OutputMode::Display);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(output)),
+        "529c21a282e658c67ab2a3e9eab661d2ddb1a588996120eabc72cb83ac6e3314"
+    );
+}

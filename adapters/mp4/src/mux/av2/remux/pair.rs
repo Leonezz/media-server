@@ -317,7 +317,8 @@ impl Track {
             &unit,
             MediaFrameTimestamp::new(sample.pts_ns, sample.dts_ns),
         )?;
-        let dimensions = av2::validate_av2_paired_plane(source.pixels(), &unit, role)?;
+        let dimensions = av2::validate_av2_paired_plane(source.pixels(), &unit, role)?
+            .ok_or(Mp4AdapterError::Av2ConfigurationMismatch)?;
         let file_clock = self.file_clock.next(
             ticks.0,
             ticks.1,

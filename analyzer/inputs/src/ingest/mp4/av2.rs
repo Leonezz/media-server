@@ -562,7 +562,8 @@ impl Track {
         // The creation of the physical sample above precedes this commit.
         // Only a complete, supported and independently decodable TU can
         // promote the track, irrespective of stss and sample flags.
-        if tu.is_closed_random_access()
+        if tu.decode_step() == codec_av2::assembly::Av2DecodeStep::Restart
+            && !draft.frames[id.0 as usize].is_corrupted
             && draft.container_configs.video_assembly.frames()[added.start].reconstruction_supported
             && let Some(info) = &mut draft.tracks[self.id.0 as usize].container_info
         {
