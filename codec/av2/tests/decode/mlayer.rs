@@ -293,6 +293,160 @@ fn layered_switches_use_native_dependency_maps_and_preserve_delayed_output() {
 }
 
 #[test]
+fn explicit_and_derived_empty_inter_lists_allow_an_all_intra_tile() {
+    // Two CLKs and the next TD. M1 has no enabled dependency. The last
+    // tile is AVM 1.0.0's flat 64x64 grey picture in a regular inter frame.
+    for (explicit, tail) in [
+        (
+            false,
+            &[
+                0x0b, 0x9c, 0x20, 0xf8, 0x09, 0xf1, 0x9d, 0xc3, 0xc0, 0x0c, 0x00, 0x70,
+            ][..],
+        ),
+        (
+            true,
+            &[
+                0x0c, 0x9c, 0x20, 0xf8, 0x09, 0xf1, 0x19, 0xdc, 0x3c, 0x00, 0xc0, 0x00, 0x70,
+            ][..],
+        ),
+    ] {
+        let mut data = SWITCH_INTRA[..201].to_vec();
+        if explicit {
+            data[17] |= 1; // explicit_ref_frame_map
+        }
+        data.extend_from_slice(tail);
+        let stream = units(&data);
+        let info = stream[1].frames()[0].info();
+        assert_eq!(info.frame_is_inter, Some(true));
+        assert_eq!(info.reference_slots(), Some(&[][..]));
+        assert_eq!(
+            info.parameters.as_ref().unwrap().ref_frame_idx.is_some(),
+            explicit
+        );
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (order, pixels) = rendered(&stream, mode);
+            assert_eq!(order, [0, 1, 2]);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(pixels)),
+                "d0983ea76e21d7f14420039acfe8844c85fe44f733e2e0e60cb06f38dc489efc"
+            );
+        }
+        if !explicit {
+            // Without the keys the same frame has no known reference history.
+            let missing = units(&[&data[..27], tail].concat());
+            assert_eq!(missing[0].frames()[0].info().reference_slots(), None);
+            assert!(matches!(
+                check_unit(&missing[0]),
+                Err(DecodeError::MissingReference)
+            ));
+        }
+    }
+
+    // An empty list cannot supply the reference pair for a TIP output.
+    let tip = [
+        &explicit_slot()[..59],
+        &[0x01, 0x08, 0x07, 0x38, 0xe0, 0x4a, 0x8c, 0x34, 0xfd, 0x00],
+    ]
+    .concat();
+    let Err(Av2CodecError::FrameHeader { offset: 61, source }) = bridge::assemble(&tip) else {
+        panic!("expected rejected TIP")
+    };
+    assert!(matches!(
+        *source,
+        Av2CodecError::InvalidField {
+            field: "use_ref_frame_mvs",
+            value: 1,
+        }
+    ));
+}
+
+#[test]
+fn empty_lists_reject_single_and_compound_block_references() {
+    // M1 uses slot 3. Repack the header without the index, preserving
+    // the compressed tile so the first block still needs a reference.
+    let mut single = SWITCH_INTRA[..201].to_vec();
+    single[10] |= 0x18; // allow M1 prediction
+    single[17] |= 1;
+    let mut no_single = single.clone();
+    single.extend([
+        0x0f, 0x9c, 0x20, 0xf8, 0x09, 0xf2, 0xe2, 0x0e, 0xe1, 0xe0, 0x06, 0x00, 0x09, 0x52, 0x84,
+        0x80,
+    ]);
+    no_single.extend([
+        0x0e, 0x9c, 0x20, 0xf8, 0x09, 0xf1, 0x10, 0x77, 0x0f, 0x00, 0x30,
+    ]);
+    no_single.extend_from_slice(&single[213..]);
+
+    // AVM 1.0.0, 64x64 interpolated ramps, q100. The last coded
+    // picture is T1 and uses slots 0 and 1 without skip mode.
+    let compound = vec![
+        0x01, 0x08, 0x17, 0x04, 0x80, 0x0a, 0x04, 0x15, 0x7f, 0xfc, 0x0f, 0x30, 0x00, 0x00, 0x07,
+        0x37, 0x66, 0x93, 0x9a, 0x3c, 0xb9, 0xf5, 0x26, 0xe6, 0x2d, 0x20, 0x1d, 0x10, 0xe6, 0x00,
+        0xe3, 0x90, 0x00, 0xc5, 0x80, 0x2b, 0x56, 0x02, 0x03, 0x13, 0x90, 0x40, 0x01, 0xfb, 0x6b,
+        0x0d, 0x8e, 0x67, 0x65, 0xfc, 0xb6, 0xe6, 0x7c, 0x18, 0x09, 0xe0, 0x01, 0x08, 0x23, 0x1c,
+        0xf4, 0x11, 0x02, 0x90, 0xb2, 0x58, 0x00, 0xc0, 0xbe, 0xf9, 0x82, 0x22, 0xdf, 0x34, 0x0d,
+        0xed, 0xc4, 0x8d, 0x00, 0x09, 0x06, 0xe4, 0x07, 0x11, 0xdf, 0x77, 0xe0, 0x5d, 0xd6, 0xed,
+        0x58, 0x1d, 0x1c, 0x3c, 0x01, 0x08, 0x11, 0x1d, 0xf4, 0x09, 0x04, 0xa0, 0x46, 0x55, 0x00,
+        0x58, 0xfe, 0xf0, 0xdc, 0x79, 0xa2, 0x74, 0xdf, 0xb8,
+    ];
+    let mut no_compound = compound.clone();
+    no_compound[98..106].copy_from_slice(&[0xf4, 0x09, 0x04, 0x81, 0x95, 0x40, 0x16, 0x00]);
+
+    for (control, missing, expected, digest) in [
+        (
+            single,
+            no_single,
+            [Some(3), None],
+            "5f597c7ce54119ef0b7dec127ed974caf5a6be8b15948831bf130356271add16",
+        ),
+        (
+            compound,
+            no_compound,
+            [Some(0), Some(1)],
+            "32bcb48b6de6d6e31634391c1a90e616fed1248861ee5f4bf19ca1271356e0c2",
+        ),
+    ] {
+        let control = units(&control);
+        let missing = units(&missing);
+        let index = control.len() - 1;
+        let (_, pixels) = rendered(&control, OutputMode::Display);
+        assert_eq!(format!("{:x}", Sha256::digest(pixels)), digest);
+        let bad = &missing[index];
+        assert_eq!(bad.frames()[0].info().reference_slots(), Some(&[][..]));
+        check_unit(bad).unwrap();
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let prime = |stream: &[Av2TemporalUnit]| {
+                let mut decoder = Decoder::new(mode);
+                for unit in &stream[..index] {
+                    for i in 0..unit.frames().len() {
+                        decoder.decode_frame(unit, i).unwrap().unwrap();
+                    }
+                }
+                decoder
+            };
+            let picture = prime(&control)
+                .decode_frame_with_blocks(&control[index], 0, 1 << 20)
+                .unwrap()
+                .unwrap();
+            let map = picture.blocks.unwrap();
+            let first = &map.blocks()[0];
+            assert!(!first.skip_mode);
+            assert_eq!(first.references.map(|r| r.map(|r| r.slot)), expected);
+
+            let mut decoder = prime(&missing);
+            assert!(matches!(
+                decoder.decode_frame(bad, 0),
+                Err(DecodeError::Backend(rav2d::Rav2dError::InvalidData))
+            ));
+            assert!(matches!(
+                decoder.decode_frame(bad, 0),
+                Err(DecodeError::MissingReference)
+            ));
+        }
+    }
+}
+
+#[test]
 fn empty_switch_list_permits_intra_but_rejects_a_block_reading_a_reference() {
     // §6.19.7.11 read_single_ref requires NumTotalRefs > 0. The
     // compressed inter tile is unchanged from the one-reference control.

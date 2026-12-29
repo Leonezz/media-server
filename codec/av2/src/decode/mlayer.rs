@@ -24,19 +24,24 @@ pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
         return Ok(());
     }
     let kind = frame.header().obu_type;
+    let tip = kind.is_tip_frame();
     // §5.18.2. Only inter tiles and TIP can need projection of an
     // implicit list. Key, switch, bridge and redisplay instructions
     // carry their own refresh or slot selection.
     if !matches!(
         kind,
         Av2ObuType::RegularTileGroup | Av2ObuType::LeadingTileGroup
-    ) && !kind.is_tip_frame()
+    ) && !tip
     {
         return Ok(());
     }
     let info = frame.info();
-    if (info.frame_is_inter == Some(true) || kind.is_tip_frame())
-        && (info.reference_slots().is_none_or(<[u8]>::is_empty)
+    // §§6.17.2, 6.19.7.10–11. An inter picture with only intra blocks
+    // can have a resolved empty list. TIP still needs its reference pair.
+    if (info.frame_is_inter == Some(true) || tip)
+        && (info
+            .reference_slots()
+            .is_none_or(|slots| tip && slots.is_empty())
             || info
                 .parameters
                 .as_ref()
