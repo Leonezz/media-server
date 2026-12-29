@@ -215,7 +215,13 @@ fn field_pair_never_links_two_clvs_of_a_layer_with_queued_output() {
     };
     let mut batch = VvcOutputBatch::new(&second, 0);
     assert!(matches!(
-        dpb.store(&second, 1, &mut batch, Default::default()),
+        dpb.store(
+            &second,
+            1,
+            &mut batch,
+            Default::default(),
+            Default::default()
+        ),
         Err(OutputError::Signal {
             id: 0,
             signal: VvcOrderSignal::FieldPair(2),

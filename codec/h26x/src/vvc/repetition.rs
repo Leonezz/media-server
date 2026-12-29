@@ -195,6 +195,40 @@ impl VvcSeiMessages {
         )
     }
 
+    /// Valid OMI at an offset returned by [`Self::layer_payloads`]. A missing
+    /// record and an explicit cancellation carry different semantics.
+    pub fn object_mask_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<super::object_mask::VvcObjectMaskRef<'_>> {
+        use super::object_mask::VvcObjectMaskRef::{Cancelled, Detail, Summary};
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::ObjectMaskInfo
+        ) {
+            return None;
+        }
+        self.signal_at(
+            offset,
+            |list| {
+                let n = list.omitted_declarations.partition_point(|m| m.1 < offset);
+                let (_, off, super::manifest::VvcSeiDeclaration::ObjectMaskInfo { update, .. }) =
+                    list.omitted_declarations.get(n)?
+                else {
+                    return None;
+                };
+                (*off == offset).then_some(update.as_ref().map_or(Cancelled, Summary))
+            },
+            |data| match data {
+                SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(info)) => {
+                    Some(info.as_ref().map_or(Cancelled, Detail))
+                }
+                _ => None,
+            },
+        )
+    }
+
     fn signal_at<'a, T>(
         &'a self,
         offset: u32,

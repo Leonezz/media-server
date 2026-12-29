@@ -9,6 +9,7 @@ use wire_codec::WireDecode;
 mod drap;
 mod fields;
 mod layered;
+mod masks;
 mod subpictures;
 
 #[allow(dead_code)]
@@ -479,8 +480,14 @@ fn picture(poc: i32) -> Picture {
 
 fn store(dpb: &mut Dpb<i32>, pic: Picture) -> VvcCodecResult<VvcOutputBatch<i32>> {
     let mut batch = VvcOutputBatch::new(&pic, 1);
-    dpb.store(&pic, pic.poc, &mut batch, Default::default())
-        .map_err(|error| error.report(|_, _| {}))?;
+    dpb.store(
+        &pic,
+        pic.poc,
+        &mut batch,
+        Default::default(),
+        Default::default(),
+    )
+    .map_err(|error| error.report(|_, _| {}))?;
     Ok(batch)
 }
 

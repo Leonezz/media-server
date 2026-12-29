@@ -112,10 +112,19 @@ pub enum VvcObjectMasks {
     Omitted(VvcObjectMaskBounds),
 }
 
-/// H.274 §8.33.2 constraints which can be checked without reconstructing
-/// object identities in output order. Inherited entries have no local bounds.
+/// Valid OMI at a logical RBSP location, with or without retained details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcObjectMaskRef<'a> {
+    Cancelled,
+    Detail(&'a VvcObjectMaskInfo),
+    Summary(&'a VvcObjectMaskSummary),
+}
+
+/// H.274 §8.33.2 constraints available even when individual records were
+/// omitted. Inherited entries have no local bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VvcObjectMaskSummary {
+    pub persistence: bool,
     pub id_bits: u8,
     pub sample_bits: u8,
     pub tolerance_present: bool,
@@ -132,6 +141,8 @@ impl VvcObjectMaskSummary {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VvcObjectMaskBounds {
+    /// At least one mask asserts a prior occurrence in output order.
+    pub has_continuation: bool,
     pub count: u32,
     pub max_sample: u32,
     /// Exclusive extents of explicit boxes in SubWidthC and SubHeightC units.
@@ -198,6 +209,7 @@ fn align(
 impl VvcObjectMaskInfo {
     pub(super) fn summary(&self) -> VvcObjectMaskSummary {
         VvcObjectMaskSummary {
+            persistence: self.omi_persistence_flag,
             id_bits: self.omi_mask_id_length_minus1 + 1,
             sample_bits: self.omi_mask_sample_value_length_minus8 + 8,
             tolerance_present: self.omi_tolerance_present_flag,
@@ -472,6 +484,7 @@ impl VvcObjectMask {
 
 impl VvcObjectMaskBounds {
     fn include(&mut self, mask: &VvcObjectMask) {
+        self.has_continuation |= !mask.omi_mask_id_new_object_flag;
         self.count += 1;
         self.max_sample = self.max_sample.max(mask.omi_aux_sample_value);
         if let Some(rect) = mask.bounding_box {

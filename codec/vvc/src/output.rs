@@ -5,6 +5,7 @@ mod dpb;
 mod drap;
 mod fields;
 mod layered;
+mod masks;
 mod references;
 mod refresh;
 mod sequence;
@@ -14,6 +15,7 @@ use crate::{
 };
 use dpb::Dpb;
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
+pub use masks::{VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskSource, VvcMaskState};
 pub use references::{
     VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences,
 };
@@ -28,6 +30,8 @@ pub enum VvcOrderSignal {
     FieldPair(usize),
     /// A DRAP or EDRAP in the current access unit, possibly in another PU.
     DependentRap(usize),
+    /// An OMI whose output-order constraint failed at an actual bump.
+    ObjectMask(usize),
 }
 
 /// A bump can diagnose an earlier AU. Carry its exact identity only as
@@ -92,6 +96,10 @@ pub struct VvcOutputBatch<T> {
     pub after: Vec<T>,
     /// Earlier pending pictures suppressed by sh_no_output_of_prior_pics_flag.
     pub discarded: Vec<T>,
+    /// OMI evidence for pictures actually released, in presentation order
+    /// across before, the current picture and after. Includes continuing
+    /// persistence even without a new OMI. Discarded pictures never appear.
+    pub object_masks: Vec<VvcMaskOutput<T>>,
     /// One pair of reference lists per slice, in coded order.
     pub references: Vec<VvcSliceReferences<T>>,
     /// True at the start of a coded layer video sequence.
@@ -112,6 +120,7 @@ impl<T> VvcOutputBatch<T> {
             before: Vec::new(),
             after: Vec::new(),
             discarded: Vec::new(),
+            object_masks: Vec::new(),
             references: Vec::with_capacity(slices),
             reset: picture.clvss,
             skipped_rasl: picture.role.recovery == refresh::Recovery::SkippedRasl,
@@ -287,7 +296,7 @@ fn advance<T: Copy>(
     let following = drap::check(sequence, input, &picture, &batch.references, id)?;
     sequence.commit(&picture, &marking)?;
     dpb.mark(&picture, &marking);
-    dpb.store(&picture, id, &mut batch, following)?;
+    dpb.store(&picture, id, &mut batch, following, input.masks)?;
     if input.boundary == Boundary::EndOfBitstream {
         dpb.end_bitstream(picture.layer, &mut batch)?;
     }

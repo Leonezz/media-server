@@ -1,6 +1,6 @@
-//! H.274 §§3.47 and 8.16.2. Only actual DPB releases establish
-//! consecutive pictures in the output order of one CLVS.
-use super::{OutputError, OutputResult, VvcOrderSignal};
+//! H.274 §§3.47, 8.16.2 and 8.33.2. Field pairs and object identities
+//! share a CLVS lifetime and advance only at actual DPB releases.
+use super::{OutputError, OutputResult, VvcOrderSignal, masks};
 use crate::VvcLayerId;
 use codec_h26x::VvcFieldInfo;
 
@@ -77,89 +77,127 @@ struct Clvs<T> {
     ended: bool,
     queued: usize,
     previous: Previous<T>,
+    masks: Option<Box<masks::History<T>>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Queued {
     slot: usize,
     signal: Signal,
+    masks: masks::Queued,
 }
 
 /// At most one active slot per layer and one retired slot per pending
 /// DPB picture. A layer-only CLVSS can leave older pictures queued.
 #[derive(Clone, Debug)]
-pub(super) struct Pairs<T>(Vec<Option<Clvs<T>>>);
+pub(super) struct Histories<T> {
+    slots: Vec<Option<Clvs<T>>>,
+    budget: masks::Budget,
+}
 
-impl<T> Default for Pairs<T> {
+impl<T> Default for Histories<T> {
     fn default() -> Self {
-        Self(Vec::new())
+        Self {
+            slots: Vec::new(),
+            budget: masks::Budget::default(),
+        }
     }
 }
 
-impl<T: Copy> Pairs<T> {
+impl<T: Copy> Histories<T> {
     fn active(&self, layer: VvcLayerId) -> Option<usize> {
-        self.0
+        self.slots
             .iter()
             .position(|s| s.as_ref().is_some_and(|s| s.layer == layer && !s.ended))
     }
 
-    pub(super) fn queue(&mut self, layer: VvcLayerId, signal: Signal) -> Option<Queued> {
+    pub(super) fn queue(
+        &mut self,
+        layer: VvcLayerId,
+        signal: Signal,
+        input: crate::access::MaskInput<'_>,
+    ) -> Option<Queued> {
         let slot = match self.active(layer) {
             Some(slot) => slot,
-            None if matches!(signal, Signal::Frame) => return None,
+            // A picture already in the DPB can follow a later-decoded
+            // persistent update in output order.
+            None if matches!(signal, Signal::Frame) && !masks::tracks(input, layer) => return None,
             None => {
-                let i = self.0.iter().position(Option::is_none).unwrap_or_else(|| {
-                    self.0.push(None);
-                    self.0.len() - 1
-                });
-                self.0[i] = Some(Clvs {
+                let i = self
+                    .slots
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or_else(|| {
+                        self.slots.push(None);
+                        self.slots.len() - 1
+                    });
+                self.slots[i] = Some(Clvs {
                     layer,
                     ended: false,
                     queued: 0,
                     previous: Previous::Closed,
+                    masks: None,
                 });
                 i
             }
         };
-        self.0[slot].as_mut().expect("active CLVS").queued += 1;
-        Some(Queued { slot, signal })
+        self.slots[slot].as_mut().expect("active CLVS").queued += 1;
+        Some(Queued {
+            slot,
+            signal,
+            masks: masks::Queued::capture(input, layer, &mut self.budget),
+        })
     }
 
     pub(super) fn release(
         &mut self,
         id: T,
-        Queued { slot, signal }: Queued,
+        Queued {
+            slot,
+            signal,
+            masks,
+        }: Queued,
+        events: &mut Vec<super::VvcMaskOutput<T>>,
     ) -> OutputResult<T, ()> {
-        let clvs = self.0[slot].as_mut().expect("queued CLVS");
+        let clvs = self.slots[slot].as_mut().expect("queued CLVS");
         clvs.previous = clvs.previous.release(id, signal)?;
+        masks.release(id, &mut clvs.masks, &mut self.budget, events)?;
         clvs.queued -= 1;
         if clvs.ended && clvs.queued == 0 {
-            clvs.previous.close()?;
-            self.0[slot] = None;
+            self.close(slot)?;
         }
         Ok(())
     }
 
     pub(super) fn end_layer(&mut self, layer: VvcLayerId) -> OutputResult<T, ()> {
         if let Some(slot) = self.active(layer) {
-            let clvs = self.0[slot].as_mut().expect("active CLVS");
+            let clvs = self.slots[slot].as_mut().expect("active CLVS");
             clvs.ended = true;
             if clvs.queued == 0 {
-                clvs.previous.close()?;
-                self.0[slot] = None;
+                self.close(slot)?;
             }
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, slot: usize) -> OutputResult<T, ()> {
+        let clvs = self.slots[slot].take().expect("active or queued CLVS");
+        clvs.previous.close()?;
+        if let Some(history) = clvs.masks {
+            history.retire(&mut self.budget);
         }
         Ok(())
     }
 
     pub(super) fn finish(&mut self, discard: bool) -> OutputResult<T, ()> {
         if !discard {
-            for clvs in self.0.iter().flatten() {
+            for clvs in self.slots.iter().flatten() {
                 debug_assert_eq!(clvs.queued, 0);
                 clvs.previous.close()?;
             }
         }
-        self.0.clear();
+        self.slots.clear();
+        self.budget = masks::Budget::default();
         Ok(())
     }
 }

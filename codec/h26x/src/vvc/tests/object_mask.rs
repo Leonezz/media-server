@@ -40,6 +40,7 @@ fn object_mask_syntax_is_shared_by_prefix_suffix_and_nesting() {
     assert_eq!(
         first.masks.bounds(),
         VvcObjectMaskBounds {
+            has_continuation: true,
             count: 2,
             max_sample: 3,
             right: 1,
@@ -320,7 +321,7 @@ fn object_mask_declarations_keep_association_order_and_omitted_bounds() {
         assert!(info.object_mask_layers(7).eq([19, 19, 9]));
         assert!(info.object_mask_layers(2).eq([9]));
         assert_eq!(info.object_mask_layers(0).count(), 0);
-        let (_, offset, entry) = declarations.next().unwrap();
+        let (header, offset, entry) = declarations.next().unwrap();
         assert_eq!(offset, (n * 3 + 2 + sdi.len() + 5) as u32);
         assert_eq!(entry.auxiliary_layers(2), Some(u64::MAX << 2));
         let VvcSeiDeclaration::ObjectMaskInfo {
@@ -331,6 +332,14 @@ fn object_mask_declarations_keep_association_order_and_omitted_bounds() {
             panic!()
         };
         assert_eq!(summary.pictures[0].unwrap().max_sample, 3);
+        assert!(summary.persistence && summary.pictures[0].unwrap().has_continuation);
+        let local = values.object_mask_at(header, offset).unwrap();
+        if n == 0 {
+            assert!(matches!(local, crate::VvcObjectMaskRef::Detail(_)));
+        } else {
+            assert_eq!(local, crate::VvcObjectMaskRef::Summary(&summary));
+        }
+        assert!(values.object_mask_at(header, offset + 1).is_none());
         assert_eq!(summary.pictures[1], None);
         assert_eq!(summary.pictures[2], Some(VvcObjectMaskBounds::default()));
         assert_eq!((summary.id_bits, summary.sample_bits), (2, 8));
@@ -447,6 +456,7 @@ fn object_mask_code_limits_do_not_depend_on_retention_or_alignment() {
     assert_eq!(
         parsed.pictures[0].as_ref().unwrap().masks,
         VvcObjectMasks::Omitted(VvcObjectMaskBounds {
+            has_continuation: false,
             count: 65536,
             max_sample: 65535,
             right: 0,

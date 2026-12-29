@@ -4,8 +4,9 @@ use super::{
     VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
         BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-        DrapTargets, MaskPicture, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit, check_after_ph,
-        check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
+        DrapTargets, MaskPicture, MaskTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit,
+        check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
+        pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
@@ -80,6 +81,7 @@ pub(super) struct PhysicalPu {
 /// picture has already replaced a slot in the splitter.
 pub struct VvcPhysicalAccessUnit<T> {
     pub(super) sdi: SdiBinding,
+    pub(super) masks: MaskTargets,
     pub(super) depth: DepthBindings,
     pub(super) drap: DrapTargets,
     pub(super) crei_active: bool,
@@ -114,6 +116,12 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// Local SDI only, as an original NAL index and logical RBSP payload byte offset.
     pub fn sdi_update(&self) -> Option<(usize, u32)> {
         self.sdi.physical_update()
+    }
+
+    /// Local whole-picture OMI before any discard or rewrite. The NAL
+    /// index addresses the entire source AU, followed by its RBSP payload byte offset.
+    pub fn object_mask_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.masks.update(layer, true)
     }
 
     /// Effective whole-picture DRI for this source layer in decoding order.
@@ -359,7 +367,7 @@ impl SourceSequence {
                 }
             }
         }
-        let (nesting, drap) = contents.finish(&units).map_err(|(tag, error)| {
+        let (nesting, drap, masks) = contents.finish(&units).map_err(|(tag, error)| {
             at(tag);
             error
         })?;
@@ -454,6 +462,7 @@ impl SourceSequence {
         });
         Ok(VvcPhysicalAccessUnit {
             sdi: self.declarations.sdi.clone(),
+            masks,
             depth,
             drap,
             crei_active: self.declarations.crei_active(),

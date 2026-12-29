@@ -16,7 +16,163 @@ use wire_codec::{BitRead, inspect::OwnedRbspBitReader};
 
 const LAYERS: usize = VvcLayerId::MAX_ASSIGNED as usize + 1;
 
-#[derive(Clone, Copy)]
+/// Local updates refer to the parsed message even when the target PU is
+/// not the carrier. The DPB takes only compact identity data at admission.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MaskInput<'a> {
+    pub layers: u64,
+    pub geometry: Option<&'a MaskGeometry>,
+    pub sdi: Option<&'a VvcScalabilityDimensionInfo>,
+    pub known_absent: bool,
+    /// (AU NAL index, logical RBSP offset, whole-picture evidence).
+    pub signal: Option<(usize, u32, Option<codec_h26x::VvcObjectMaskRef<'a>>)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::access) struct MaskTargets {
+    layers: u64,
+    seen: u64,
+    whole: u64,
+    records: Vec<(u64, super::Source, codec_h26x::SeiPayload)>,
+}
+
+impl MaskTargets {
+    pub(super) fn new(layers: u64) -> Self {
+        Self {
+            layers,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        layers: u64,
+        whole: u64,
+        source: super::Source,
+        header: codec_h26x::SeiPayload,
+    ) {
+        let layers = layers & self.layers;
+        let whole = whole & self.layers;
+        let fresh = (whole & !self.whole) | (layers & !self.seen);
+        self.whole |= whole;
+        self.seen |= layers;
+        // D.2.2 also checks agreement. A first whole-picture declaration
+        // supersedes partial coverage. At most two records per VCL layer.
+        if fresh != 0 {
+            self.records.push((fresh, source, header));
+        }
+    }
+
+    fn record(&self, layer: VvcLayerId) -> Option<(super::Source, codec_h26x::SeiPayload)> {
+        let bit = crate::access::layers::bit(layer);
+        self.records
+            .iter()
+            .rev()
+            .find(|r| r.0 & bit != 0)
+            .map(|r| (r.1, r.2))
+    }
+
+    pub(in crate::access) fn update(
+        &self,
+        layer: VvcLayerId,
+        physical: bool,
+    ) -> Option<(usize, u32)> {
+        if self.whole & crate::access::layers::bit(layer) == 0 {
+            return None;
+        }
+        let (source, _) = self.record(layer)?;
+        Some((
+            if physical { source.raw } else { source.kept },
+            source.offset,
+        ))
+    }
+
+    pub(in crate::access) fn input<'a, T>(
+        &self,
+        layer: VvcLayerId,
+        units: &'a [(VvcNalUnit, T)],
+        sdi: &'a super::SdiBinding,
+    ) -> MaskInput<'a> {
+        let signal = self.record(layer).map(|(source, header)| {
+            let value = match units[source.kept].0.syntax() {
+                crate::VvcSyntax::Sei(messages)
+                    if self.whole & crate::access::layers::bit(layer) != 0 =>
+                {
+                    messages.object_mask_at(header, source.offset)
+                }
+                _ => None,
+            };
+            (source.kept, source.offset, value)
+        });
+        MaskInput {
+            layers: self.layers,
+            geometry: None,
+            sdi: sdi.value.as_ref(),
+            known_absent: sdi.known_absent,
+            signal,
+        }
+    }
+
+    pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
+        self.records.capacity() * size_of::<(u64, super::Source, codec_h26x::SeiPayload)>()
+    }
+}
+
+/// D.12.16 uses the active PPS of each picture in the AU to which the
+/// declaration applies, including a later picture reached by persistence.
+/// Share one row per PU across all queued primary pictures in this AU.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MaskGeometry(Option<Arc<[(VvcLayerId, Geometry)]>>);
+
+impl MaskGeometry {
+    pub(in crate::access) fn new<'a>(
+        sdi: &super::SdiBinding,
+        configs: impl Iterator<Item = &'a crate::access::VvcConfig>,
+    ) -> Self {
+        if !sdi
+            .value
+            .as_ref()
+            .is_some_and(|s| s.auxiliary_layers(VvcAuxiliaryId::ObjectMask) != 0)
+        {
+            return Self::default();
+        }
+        Self(Some(
+            configs
+                .map(|c| {
+                    let s = &c.sequence().prefix;
+                    (
+                        c.layer_id(),
+                        Geometry {
+                            size: (c.width(), c.height()),
+                            depth: s.sample_format.expect("bound SPS").sps_bitdepth_minus8 + 8,
+                            chroma: s.sps_chroma_format_idc,
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn check(
+        &self,
+        primary: VvcLayerId,
+        aux: VvcLayerId,
+        bounds: Option<VvcObjectMaskBounds>,
+    ) -> Result<(), &'static str> {
+        let Some(rows) = &self.0 else { return Ok(()) };
+        let get = |id: VvcLayerId| {
+            rows.binary_search_by_key(&id.get(), |r| r.0.get())
+                .ok()
+                .map(|i| rows[i].1)
+        };
+        if let (Some(p), Some(a)) = (get(primary), get(aux)) {
+            p.check(a, bounds)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Geometry {
     size: (u32, u32),
     chroma: VvcChromaFormat,
@@ -77,24 +233,18 @@ fn geometry(pictures: &mut [PhysicalPu], layer: u8) -> VvcCodecResult<Option<Geo
 }
 
 impl Geometry {
-    fn check(self, aux: Self, bounds: Option<VvcObjectMaskBounds>) -> VvcCodecResult<()> {
+    fn check(self, aux: Self, bounds: Option<VvcObjectMaskBounds>) -> Result<(), &'static str> {
         let (width, height) = aux.size;
         if width > self.size.0 || height > self.size.1 {
-            return Err(VvcCodecError::picture(
-                "object mask exceeds the cropped primary picture",
-            ));
+            return Err("object mask exceeds the cropped primary picture");
         }
         if let Some(bounds) = bounds {
             if bounds.max_sample >= 1 << aux.depth {
-                return Err(VvcCodecError::picture(
-                    "OMI sample exceeds the auxiliary SPS bit depth",
-                ));
+                return Err("OMI sample exceeds the auxiliary SPS bit depth");
             }
             let (x, y) = self.chroma.units();
             if bounds.right > width / x || bounds.bottom > height / y {
-                return Err(VvcCodecError::picture(
-                    "OMI box exceeds the cropped auxiliary picture",
-                ));
+                return Err("OMI box exceeds the cropped auxiliary picture");
             }
         }
         Ok(())
@@ -154,7 +304,7 @@ impl Binding {
         if let Some(primary) = geometry(pictures, id)? {
             for (&layer, &bounds) in self.auxiliary.iter().zip(update.pictures.iter()) {
                 if let Some(aux) = geometry(pictures, layer)? {
-                    primary.check(aux, bounds)?;
+                    primary.check(aux, bounds).map_err(VvcCodecError::picture)?;
                 }
             }
         }

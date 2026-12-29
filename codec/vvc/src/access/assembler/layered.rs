@@ -1,10 +1,10 @@
 //! H.266 V4 §§7.4.2.4 and 8.3.1. Assemble a projected OLS in decoding
 //! order. Parameter slots are shared, but CLVS and POC history are per layer.
 use super::{
-    Arc, DepthBindings, Picture, SdiBinding, Sequence, VvcAccessUnitAssembler, VvcAssemblyPosition,
-    VvcCodecError, VvcCodecResult, VvcConfig, VvcLayerId, VvcNalUnit, VvcNaluType,
-    VvcOperatingPoint, VvcPictureHeader, VvcSliceHeader, VvcSliceType, aud_unit, check_aud_slice,
-    same_vps_content,
+    Arc, DepthBindings, MaskInput, MaskTargets, Picture, SdiBinding, Sequence,
+    VvcAccessUnitAssembler, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, VvcConfig,
+    VvcLayerId, VvcNalUnit, VvcNaluType, VvcOperatingPoint, VvcPictureHeader, VvcSliceHeader,
+    VvcSliceType, aud_unit, check_aud_slice, same_vps_content,
 };
 use crate::access::{
     VvcAccessUnitSplitter, VvcDirectReference, VvcDpbParameters, VvcExtractionSource, VvcOlsPlan,
@@ -29,6 +29,7 @@ struct Entry {
 #[derive(Clone, Debug)]
 pub struct VvcLayeredAccessUnit<T = ()> {
     sdi: SdiBinding,
+    masks: MaskTargets,
     depth: DepthBindings,
     timing: TimingIndex,
     units: Vec<(VvcNalUnit, T)>,
@@ -57,6 +58,23 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn sdi_update(&self) -> Option<(usize, u32)> {
         self.sdi.update()
     }
+    /// Local whole-picture OMI in this projected AU's units() array and
+    /// the logical RBSP payload byte offset in the carrier NAL.
+    pub fn object_mask_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.masks.update(layer, false)
+    }
+    pub(crate) fn mask_geometry(&self) -> super::MaskGeometry {
+        super::MaskGeometry::new(&self.sdi, self.pictures().map(|pu| pu.config()))
+    }
+    pub(crate) fn mask_input<'a>(
+        &'a self,
+        layer: VvcLayerId,
+        geometry: &'a super::MaskGeometry,
+    ) -> MaskInput<'a> {
+        let mut input = self.masks.input(layer, &self.units, &self.sdi);
+        input.geometry = Some(geometry);
+        input
+    }
     /// Whole-picture DRI effective for this layer in the selected stream.
     pub fn depth_representation(
         &self,
@@ -77,6 +95,7 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn pictures(&self) -> impl ExactSizeIterator<Item = VvcPictureUnit<'_, T>> {
         self.entries.iter().map(|entry| VvcPictureUnit {
             sdi: &self.sdi,
+            masks: &self.masks,
             depth: &self.depth,
             units: &self.units[entry.range.clone()],
             entry,
@@ -139,6 +158,7 @@ impl<T> VvcLayeredAccessUnit<T> {
 #[derive(Debug)]
 pub struct VvcPictureUnit<'a, T = ()> {
     sdi: &'a SdiBinding,
+    masks: &'a MaskTargets,
     depth: &'a DepthBindings,
     units: &'a [(VvcNalUnit, T)],
     entry: &'a Entry,
@@ -183,6 +203,12 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// AU, not this PU's slice of it. The byte offset is in that NAL's RBSP.
     pub fn depth_update(&self) -> Option<(usize, u32)> {
         self.depth.update(self.layer_id())
+    }
+    /// Local whole-picture OMI only. The NAL index addresses the entire
+    /// projected AU, even when another PU carries the nested declaration.
+    /// The byte offset is relative to the carrier NAL's logical RBSP.
+    pub fn object_mask_update(&self) -> Option<(usize, u32)> {
+        self.masks.update(self.layer_id(), false)
     }
     pub fn config(&self) -> &'a VvcConfig {
         &self.entry.picture.config
@@ -454,6 +480,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         let position = VvcAssemblyPosition(Arc::new(()));
         Ok(VvcLayeredAccessUnit {
             sdi: au.sdi,
+            masks: au.masks,
             depth: au.depth,
             timing,
             units,

@@ -15,7 +15,7 @@ pub(super) fn projected(units: impl IntoIterator<Item = VvcNalUnit>) -> Vec<Au> 
     projected_at(units, None)
 }
 
-fn projected_at(
+pub(super) fn projected_at(
     units: impl IntoIterator<Item = VvcNalUnit>,
     point: Option<VvcOperatingPoint>,
 ) -> Vec<Au> {
@@ -330,7 +330,8 @@ fn layer(id: u8) -> VvcLayerId {
 
 fn enqueue(dpb: &mut Dpb<u8>, pic: &Picture, id: u8) -> VvcOutputBatch<u8> {
     let mut batch = VvcOutputBatch::new(pic, 1);
-    dpb.store(pic, id, &mut batch, Default::default()).unwrap();
+    dpb.store(pic, id, &mut batch, Default::default(), Default::default())
+        .unwrap();
     batch
 }
 

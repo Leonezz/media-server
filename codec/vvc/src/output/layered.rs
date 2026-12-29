@@ -128,6 +128,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
         }
 
         let limits = Limits::from(au.dpb_parameters());
+        let geometry = au.mask_geometry();
         let mut batches = Vec::with_capacity(ids.len());
         let mut seen = 0u64;
         let mut poc = None;
@@ -155,6 +156,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
             let raps = pu.coded_picture().dependent_raps();
             let input = Input {
                 layer,
+                masks: au.mask_input(layer, &geometry),
                 constrained_rasl: pu.coded_picture().constrained_rasl(),
                 field: pu.coded_picture().field(),
                 raps,

@@ -18,8 +18,9 @@ mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
     AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, DepthBindings,
-    DrapTargets, MaskPicture, PuSei, SdiBinding, SliLayer, TimingOls,
+    DrapTargets, MaskPicture, MaskTargets, PuSei, SdiBinding, SliLayer, TimingOls,
 };
+pub(crate) use repetition::{MaskGeometry, MaskInput};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,6 +376,7 @@ pub struct VvcAssemblyPosition(Arc<()>);
 #[derive(Clone, Debug)]
 pub struct VvcAccessUnit<T = ()> {
     sdi: SdiBinding,
+    masks: MaskTargets,
     depth: DepthBindings,
     timing: TimingIndex,
     units: Vec<(VvcNalUnit, T)>,
@@ -390,6 +392,7 @@ impl<T: PartialEq> PartialEq for VvcAccessUnit<T> {
     fn eq(&self, other: &Self) -> bool {
         self.units == other.units
             && self.sdi == other.sdi
+            && self.masks == other.masks
             && self.depth == other.depth
             && self.timing == other.timing
             && self.picture == other.picture
@@ -435,6 +438,15 @@ impl<T> VvcAccessUnit<T> {
     pub fn sdi_update(&self) -> Option<(usize, u32)> {
         self.sdi.update()
     }
+    /// Whole-picture OMI signalled here, including cancellation. Returns
+    /// the NAL index in units() and the logical RBSP payload byte offset.
+    pub fn object_mask_update(&self) -> Option<(usize, u32)> {
+        self.masks.update(self.picture.header.nuh_layer_id, false)
+    }
+    pub(crate) fn mask_input(&self) -> MaskInput<'_> {
+        self.masks
+            .input(self.picture.header.nuh_layer_id, &self.units, &self.sdi)
+    }
     /// Effective whole-picture H.274 §8.22.2 declaration, possibly
     /// inherited from a previous AU in the same CLVS.
     pub fn depth_representation(&self) -> Option<&codec_h26x::VvcDepthRepresentationInfo> {
@@ -459,6 +471,7 @@ impl<T> VvcAccessUnit<T> {
     pub fn without_sources(self) -> VvcAccessUnit<()> {
         VvcAccessUnit {
             sdi: self.sdi,
+            masks: self.masks,
             depth: self.depth,
             timing: self.timing,
             units: self.units.into_iter().map(|(n, _)| (n, ())).collect(),
@@ -600,6 +613,7 @@ impl<T> VvcAccessUnit<T> {
         (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>()
             + allocation(&self.units)
             + self.sdi.retained_heap_bytes()
+            + self.masks.retained_heap_bytes()
             + self.depth.retained_heap_bytes()
             + self.timing.retained_heap_bytes()
             + self
@@ -929,6 +943,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             previous,
         )?;
         let mut timing = TimingIndex::default();
+        let mut masks = MaskTargets::default();
         if !self.layered {
             let layer = super::layers::bit(picture.header.nuh_layer_id);
             let count = picture
@@ -993,7 +1008,8 @@ impl<T> VvcAccessUnitAssembler<T> {
                 }
             }
             self.nesting = match contents.finish(&self.units) {
-                Ok((state, drap)) => {
+                Ok((state, drap, markers)) => {
+                    masks = markers;
                     if let Err((i, error)) = drap.bind(&mut picture) {
                         at(&self.units[i].1);
                         return Err(error);
@@ -1053,6 +1069,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         }
         Ok(Some(VvcAccessUnit {
             sdi: self.declarations.sdi.clone(),
+            masks,
             depth,
             timing,
             units,

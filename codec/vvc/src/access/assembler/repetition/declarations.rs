@@ -25,10 +25,19 @@ struct Manifest {
 
 /// Keep one shared layer table across the CVS. A source index is valid
 /// only inside the AU that actually carries the declaration.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Eq)]
 pub(in crate::access) struct SdiBinding {
-    value: Option<VvcScalabilityDimensionInfo>,
+    pub(in crate::access) value: Option<VvcScalabilityDimensionInfo>,
+    pub(in crate::access) known_absent: bool,
     source: Option<Source>,
+}
+
+impl PartialEq for SdiBinding {
+    fn eq(&self, other: &Self) -> bool {
+        // Completeness of the reader's CVSS history is provenance, not
+        // part of the declaration carried by two otherwise identical AUs.
+        self.value == other.value && self.source == other.source
+    }
 }
 
 impl SdiBinding {
@@ -243,6 +252,7 @@ impl CvsDeclarations {
             );
         }
         current.visit(units, Pass::First, layers, pictures)?;
+        current.sdi.known_absent = current.views.first_observed && current.sdi.value.is_none();
         if first || current.manifest.is_some() {
             current.visit(units, Pass::Prefixes, layers, pictures)?;
         }

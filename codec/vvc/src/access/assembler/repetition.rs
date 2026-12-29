@@ -7,7 +7,8 @@ mod masks;
 mod timing;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
-pub(in crate::access) use masks::MaskPicture;
+pub(crate) use masks::{MaskGeometry, MaskInput};
+pub(in crate::access) use masks::{MaskPicture, MaskTargets};
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
 use crate::{
@@ -267,7 +268,9 @@ impl CvsNesting {
     ) -> AuSei<'a> {
         let mut current = if start { Self::default() } else { self.clone() };
         current.depth.advance();
+        let mut present = 0;
         for (layer, count, clvss) in pictures {
+            present |= bit(layer);
             if clvss {
                 current.ended_layers &= !bit(layer);
                 current.depth.end(bit(layer));
@@ -290,6 +293,9 @@ impl CvsNesting {
         }
         let mut au = AuSei::new(layers, single, same_timing, map);
         au.nesting = current;
+        // Nested signalling can target a whole CVS. Only an actual PU
+        // in this AU supplies a primary or auxiliary mask picture.
+        au.masks = MaskTargets::new(present);
         au
     }
 
@@ -478,6 +484,7 @@ impl DrapTargets {
 
 pub(in crate::access) struct AuSei<'a> {
     nesting: CvsNesting,
+    masks: MaskTargets,
     depth: depth::Updates,
     same_timing: bool,
     timing: timing::AuTiming<'a>,
@@ -512,6 +519,7 @@ impl<'a> AuSei<'a> {
         Self {
             same_timing,
             nesting: CvsNesting::default(),
+            masks: MaskTargets::default(),
             depth: depth::Updates::default(),
             timing: timing::AuTiming::new(map, cvs_layers, single),
             layers,
@@ -550,7 +558,7 @@ impl<'a> AuSei<'a> {
     pub(in crate::access) fn finish<T>(
         self,
         units: &[(VvcNalUnit, T)],
-    ) -> Result<(CvsNesting, DrapTargets), (&T, VvcCodecError)> {
+    ) -> Result<(CvsNesting, DrapTargets, MaskTargets), (&T, VvcCodecError)> {
         if let Err((i, error)) = self.drap.check_whole() {
             // Sources address the committed order. On failure map back
             // through discarded NALs to the actual physical SEI.
@@ -583,7 +591,7 @@ impl<'a> AuSei<'a> {
                 .expect("picture has VCL");
             (tag, error)
         })?;
-        Ok((self.nesting, self.drap))
+        Ok((self.nesting, self.drap, self.masks))
     }
 
     pub(in crate::access) fn observe_vcl(&mut self, h: crate::VvcNaluHeader, delayed_gdr: bool) {
@@ -679,6 +687,18 @@ impl<'a> AuSei<'a> {
             // has at most 56 assigned layers and 1000 subpicture IDs.
             if let Some(info) = messages.dependent_rap_at(header, offset) {
                 self.drap.insert(layers, whole, ids, index, info);
+            }
+            if messages.object_mask_at(header, offset).is_some() {
+                self.masks.insert(
+                    layers,
+                    whole,
+                    Source {
+                        raw,
+                        kept: index,
+                        offset,
+                    },
+                    header,
+                );
             }
             // An externally delimited, unbound AU supplies no CLVS
             // history or active subpicture counts to carry forward.
