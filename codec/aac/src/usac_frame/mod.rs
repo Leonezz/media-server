@@ -3,6 +3,7 @@
 //! data has no element length, so stop at the first core without guessing
 //! where later elements start.
 mod extension;
+mod lpd;
 mod pre_roll;
 #[cfg(test)]
 mod tests;
@@ -16,9 +17,13 @@ use wire_codec::{
 
 use crate::{
     errors::{AACCodecError, AACCodecResult},
-    mpeg4_configuration::usac_specific_config::{Element, UsacConfig},
+    mpeg4_configuration::usac_specific_config::{Element, FrameLength, UsacConfig},
 };
 pub use extension::{Extension, ExtensionData, Fragment, LengthCoding, Payload};
+pub use lpd::{
+    AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, LpdData, LpdMode, LpdPrefix, PitchIndex,
+    TcxHeader,
+};
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
@@ -41,12 +46,29 @@ impl From<bool> for CoreMode {
     }
 }
 
+/// The first channel can be inspected immediately after the mode bits.
+/// Locating a second channel's data requires consuming the first one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelPrefix {
+    FrequencyDomain,
+    LinearPrediction(LpdPrefix),
+}
+
+impl ChannelPrefix {
+    pub fn mode(&self) -> CoreMode {
+        match self {
+            Self::FrequencyDomain => CoreMode::FrequencyDomain,
+            Self::LinearPrediction(_) => CoreMode::LinearPrediction,
+        }
+    }
+}
+
 /// A CPE can signal only one core channel. LFE has no core_mode bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChannelModes {
-    Single(CoreMode),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreElement {
+    Single(ChannelPrefix),
     Pair {
-        first: CoreMode,
+        first: ChannelPrefix,
         second: Option<CoreMode>,
     },
     Lfe,
@@ -55,14 +77,15 @@ pub enum ChannelModes {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 27", semantics = "6.2.7")]
 #[wire_scope(channel, doc = "Channel in coding order.")]
+#[wire_scope(lpd_channel_stream, doc = "Leading linear prediction channel.")]
 #[wire_opaque(
     coded_data,
     doc = "Remaining core syntax and subsequent elements in this access unit."
 )]
 pub struct CorePrefix {
-    /// Coding domain per core channel. LFE has an implicit FD stream.
-    #[wire(values = CoreMode)]
-    pub core_mode: ChannelModes,
+    /// Coding domains in bitstream order and the first stream's prefix.
+    #[wire(rename = "core_mode", values = CoreMode)]
+    pub element: CoreElement,
     /// Bit range relative to the original input, also for pre-roll frames.
     #[wire(skip)]
     pub coded_data: Range<usize>,
@@ -71,30 +94,59 @@ pub struct CorePrefix {
 impl CorePrefix {
     fn mode(b: &mut impl BitCursor, index: u32) -> AACCodecResult<CoreMode> {
         b.scope_indexed(Self::F.channel, index, |b| {
-            b.try_map_bit(Self::F.core_mode, |bit| Ok(CoreMode::from(bit)))
+            b.try_map_bit(Self::F.element, |bit| Ok(CoreMode::from(bit)))
         })
     }
 
-    fn read(b: &mut impl MsbBitCursor, element: &Element, end: usize) -> AACCodecResult<Self> {
-        let core_mode = match element {
-            Element::Single(_) => ChannelModes::Single(Self::mode(b, 0)?),
-            Element::Pair(_) => ChannelModes::Pair {
-                first: Self::mode(b, 0)?,
-                second: (element.core_channels() == 2)
+    fn channel(
+        b: &mut impl BitCursor,
+        mode: CoreMode,
+        frame: FrameLength,
+        independent: bool,
+    ) -> AACCodecResult<ChannelPrefix> {
+        match mode {
+            CoreMode::FrequencyDomain => Ok(ChannelPrefix::FrequencyDomain),
+            CoreMode::LinearPrediction => b
+                .scope(Self::F.lpd_channel_stream, |b| {
+                    LpdPrefix::read(b, frame, independent)
+                })
+                .map(ChannelPrefix::LinearPrediction),
+        }
+    }
+
+    fn read(
+        b: &mut impl MsbBitCursor,
+        element: &Element,
+        frame: FrameLength,
+        independent: bool,
+        end: usize,
+    ) -> AACCodecResult<Self> {
+        let element = match element {
+            Element::Single(_) => {
+                let mode = Self::mode(b, 0)?;
+                CoreElement::Single(Self::channel(b, mode, frame, independent)?)
+            }
+            Element::Pair(_) => {
+                let mode = Self::mode(b, 0)?;
+                let second = (element.core_channels() == 2)
                     .then(|| Self::mode(b, 1))
-                    .transpose()?,
-            },
-            Element::Lfe => ChannelModes::Lfe,
+                    .transpose()?;
+                CoreElement::Pair {
+                    first: Self::channel(b, mode, frame, independent)?,
+                    second,
+                }
+            }
+            Element::Lfe => CoreElement::Lfe,
             Element::Extension(_) => {
                 return Err(AACCodecError::InvalidSyntax("expected USAC core element"));
             }
         };
         let start = position(b, end);
-        // At least some channel data has to follow the mode bits. A
+        // At least some channel data has to follow the prefix. A
         // successful prefix does not validate the entropy-coded suffix.
         b.bit_range(Self::F.coded_data, (end - start).max(1) as u32)?;
         Ok(Self {
-            core_mode,
+            element,
             coded_data: start..end,
         })
     }
@@ -106,7 +158,7 @@ enum Placement {
     PreRoll,
 }
 
-/// A bounded access unit through the first core's mode signals. Ranges
+/// A bounded access unit through the first core's known prefix. Ranges
 /// throughout the tree are measured in bits from the outer AU's first bit.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "usac_frame", spec = media_standards::ISO_23003_3_2020, syntax = "Table 21", semantics = "6.2.1")]
@@ -149,7 +201,15 @@ impl UsacFramePrefix {
                 return Err(AACCodecError::InvalidSyntax("missing USAC core element"));
             };
             let Element::Extension(ext) = element else {
-                break b.scope(f.core, |b| CorePrefix::read(b, element, bits.end))?;
+                break b.scope(f.core, |b| {
+                    CorePrefix::read(
+                        b,
+                        element,
+                        active.frame_length(),
+                        usac_independency_flag,
+                        bits.end,
+                    )
+                })?;
             };
             let value = b.scope_indexed(f.extensions, index as u32, |b| {
                 Extension::read(b, ext, active, bits.end, placement, index)
