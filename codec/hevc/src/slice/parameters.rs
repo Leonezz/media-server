@@ -957,10 +957,146 @@ impl SlicePps {
 
 #[cfg(test)]
 mod tests {
-    use wire_codec::{BitWrite, MsbBitWriter, NodeStatus, RbspBitReader, inspect_rbsp};
+    use bytes::Bytes;
+    use wire_codec::{
+        BitPos, BitWrite, ByteReader, InspectReport, MsbBitWriter, NodeStatus, RbspBitReader,
+        WireEncode, WireInspect, inspect_rbsp,
+    };
 
     use super::*;
-    use crate::ptl::HevcRbspProfileTierLevel;
+    use crate::{
+        nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
+        ptl::HevcRbspProfileTierLevel,
+    };
+
+    fn check_parameter_wire<T>(raw: Bytes) -> InspectReport<T, HevcCodecError>
+    where
+        T: WireInspect<Error = HevcCodecError> + PartialEq + std::fmt::Debug,
+    {
+        let mut reader = ByteReader::new(raw.clone());
+        let plain = T::decode_wire(&mut reader);
+        let (report, suffix) = T::inspect_prefix(raw.clone());
+        // An incomplete fixed-size header commits nothing. After that the
+        // bounded RBSP owns the rest of the NAL even on a field error.
+        let committed = if raw.len() < HevcNaluHeader::LEN {
+            0
+        } else {
+            raw.len()
+        };
+        assert_eq!(raw.len() - reader.remaining(), committed);
+        assert_eq!(suffix, reader.into_inner());
+        match (&plain, &report.parsed) {
+            (Ok(value), Ok(traced)) => {
+                assert_eq!(value, traced);
+                assert!(report.tree.diagnostics.is_empty());
+            }
+            (Err(error), Err(traced)) => {
+                assert_eq!(
+                    std::mem::discriminant(error),
+                    std::mem::discriminant(traced)
+                );
+                assert_eq!(error.to_string(), traced.to_string());
+                let diagnostic = &report.tree.diagnostics[0];
+                assert!(diagnostic.span.end <= BitPos::from_byte(raw.len()));
+                assert_ne!(
+                    report.tree.get(diagnostic.node_id).unwrap().status,
+                    NodeStatus::Ok
+                );
+            }
+            _ => panic!(
+                "{} bytes: plain {plain:?}, traced {:?}",
+                raw.len(),
+                report.parsed
+            ),
+        }
+        report
+    }
+
+    fn check_truncated_prefixes<T>(raw: &Bytes)
+    where
+        T: WireInspect<Error = HevcCodecError> + PartialEq + std::fmt::Debug,
+    {
+        for end in 0..raw.len() {
+            let report = check_parameter_wire::<T>(raw.slice(..end));
+            assert!(report.parsed.is_err(), "prefix of {end} bytes");
+            assert_eq!(report.tree.root().unwrap().status, NodeStatus::Truncated);
+            assert_eq!(report.tree.diagnostics[0].span.end, BitPos::from_byte(end));
+        }
+    }
+
+    #[test]
+    fn sps_wire_requires_complete_syntax_even_after_the_configuration_prefix() {
+        let sps = HevcSps::minimal_main(
+            640.try_into().unwrap(),
+            360.try_into().unwrap(),
+            Default::default(),
+        );
+        let mut nalu = sps.to_nalu();
+        let raw = nalu.encode_to_bytes().unwrap();
+        let full = check_parameter_wire::<HevcSps>(raw.clone());
+        assert_eq!(full.parsed.unwrap(), sps);
+        assert!(
+            full.tree
+                .find_by_path("sps_rbsp.rbsp_trailing_bits.rbsp_stop_one_bit")
+                .is_some()
+        );
+        nalu.payload.truncate(nalu.payload.len() - 1);
+        assert_eq!(HevcSps::from_nalu(&nalu).unwrap(), sps);
+        assert!(HevcSps::from_complete_ebsp(&nalu.payload).is_err());
+        check_truncated_prefixes::<HevcSps>(&raw);
+    }
+
+    #[test]
+    fn pps_wire_checks_extensions_while_the_nal_envelope_preserves_unknown_tools() {
+        for extensions in [0x80, 0xc0, 0xa0] {
+            let nalu = HevcNalUnit::new(
+                HevcNaluHeader::new(HevcNaluType::PpsNut),
+                extended_pps(1, extensions, 1).into(),
+            );
+            let summary = HevcPps::from_nalu(&nalu).unwrap();
+            let raw = nalu.encode_to_bytes().unwrap();
+            let report = check_parameter_wire::<HevcPps>(raw.clone());
+            let envelope = HevcNalUnit::inspect_bytes(raw.clone());
+            assert_eq!(envelope.parsed.unwrap(), nalu);
+            let end = report
+                .tree
+                .find_by_path("pps_rbsp.rbsp_trailing_bits.rbsp_stop_one_bit");
+            if extensions == 0x80 {
+                assert_eq!(report.parsed.unwrap(), summary);
+                assert!(end.is_some());
+                assert!(envelope.tree.diagnostics.is_empty());
+                check_truncated_prefixes::<HevcPps>(&raw);
+            } else {
+                assert!(report.parsed.is_err());
+                assert!(end.is_none());
+                assert!(
+                    report
+                        .tree
+                        .find_by_path("pps_rbsp.pps_range_extension.log2_sao_offset_scale_chroma")
+                        .is_some()
+                );
+                assert_eq!(report.tree.root().unwrap().status, NodeStatus::Invalid);
+                assert_eq!(
+                    report.tree.diagnostics[0].span,
+                    envelope.tree.diagnostics[0].span
+                );
+                assert_eq!(
+                    report.tree.diagnostics[0].message,
+                    envelope.tree.diagnostics[0].message
+                );
+                if extensions == 0xc0 {
+                    let field = report
+                        .tree
+                        .find_by_path(
+                            "pps_rbsp.pps_multilayer_extension.poc_reset_info_present_flag",
+                        )
+                        .unwrap();
+                    assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+                    assert_eq!(report.tree.diagnostics[0].span, field.span);
+                }
+            }
+        }
+    }
 
     fn write_scaling_list(w: &mut MsbBitWriter) {
         // 16 explicit deltas in the first matrix and 64 plus DC in the last.
