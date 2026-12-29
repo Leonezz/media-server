@@ -109,10 +109,10 @@ struct Inputs {
     #[arg(long, value_name = "OLS:HTID", requires = "right", conflicts_with = "right_init",
         value_parser = analyzer_inputs::InputOptions::parse_vvc_operating_point)]
     right_vvc_operating_point: Option<analyzer_inputs::VvcOperatingPoint>,
-    /// Declare LEFT a complete AV2 Annex B or AV02 IVF stream.
+    /// Declare LEFT a complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file.
     #[arg(long, conflicts_with_all = ["left_init", "left_vvc_operating_point"])]
     left_av2_complete_stream: bool,
-    /// Declare RIGHT a complete AV2 Annex B or AV02 IVF stream.
+    /// Declare RIGHT a complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file.
     #[arg(long, requires = "right", conflicts_with_all = ["right_init", "right_vvc_operating_point"])]
     right_av2_complete_stream: bool,
     #[arg(long, visible_alias = "track")]

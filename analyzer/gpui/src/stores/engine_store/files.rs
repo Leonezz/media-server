@@ -221,7 +221,10 @@ fn av2_launch_preserves_the_explicit_end_and_rejects_other_inputs() {
     let message = open_failure(TaskId(9), target, error, launch.options);
     for locale in ["en", "zh-CN"] {
         let text = message.text(locale);
-        assert!(text.contains("AV02 IVF"), "{text}");
+        assert!(
+            text.contains("AV02 IVF") && text.contains("AV2 MP4"),
+            "{text}"
+        );
         assert!(!text.contains(other));
     }
 }

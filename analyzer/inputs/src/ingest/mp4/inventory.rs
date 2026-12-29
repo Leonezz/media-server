@@ -1322,11 +1322,21 @@ impl Mp4Stream {
         let raw = bytes.slice_bytes(range.clone())?;
         let packets: Vec<_> = self.fragment.into_iter().chain([packet]).collect();
         let reader = self.readers.get_mut(&track_id).expect("resolved track");
-        let id = self.indexer.tracks[&(init, track_id)].id;
+        let track = self
+            .indexer
+            .tracks
+            .get_mut(&(init, track_id))
+            .expect("resolved track");
+        let id = track.id;
         let desc = sample
             .sample_description_index
             .checked_sub(1)
             .and_then(|slot| draft.container_configs.mp4.descriptions[&id].get(slot as usize));
+        if draft.container_configs.video_assembly.av2_complete_stream()
+            && desc.is_some_and(|d| d.codec != crate::codecs::AV2)
+        {
+            track.non_av2_samples += 1;
+        }
         let status = desc.map_or(Mp4DescriptionStatus::Invalid, |d| d.status);
         let sync = SampleSync::from(&item);
         let local = desc.and_then(|d| d.local.clone());
@@ -1648,6 +1658,13 @@ pub(super) fn index_file(
 ) -> AnalyzerResult<()> {
     // The first physical box identifies the stream, even when we need
     // a trailing moov to interpret the samples in an earlier mdat.
+    let complete = draft.container_configs.video_assembly.av2_complete_stream();
+    let multiple_inits = boxes.iter().filter(|b| b.box_type == FourCC::MOOV).count() > 1;
+    if complete && (multiple_inits || first_init.is_none()) {
+        return Err(crate::AnalyzerError::InvalidRange(
+            "Complete AV2 requires exactly one movie initialization".into(),
+        ));
+    }
     let stream = PacketId(0);
     let mut input = Mp4Stream {
         stream: Some(stream),
@@ -1672,6 +1689,11 @@ pub(super) fn index_file(
             .position(|b| b.box_type == FourCC::MOOF)
     });
     if let Some(i) = first_orphan {
+        if complete {
+            return Err(crate::AnalyzerError::InvalidRange(
+                "An AV2 movie fragment precedes its initialization".into(),
+            ));
+        }
         issue(
             draft,
             PacketId(i as u32),
@@ -1711,9 +1733,10 @@ pub(super) fn index_file(
         }
     }
     input.finish(draft, bytes, observer)?;
-    if boxes.iter().any(|b| b.box_type == FourCC::MOOF)
-        || boxes.iter().filter(|b| b.box_type == FourCC::MOOV).count() > 1
-    {
+    if complete {
+        super::av2::finish_file(draft, input.indexer)?;
+    }
+    if boxes.iter().any(|b| b.box_type == FourCC::MOOF) || multiple_inits {
         draft.container_configs.mp4.declared_duration_ns = None;
     }
     Ok(())

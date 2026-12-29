@@ -518,11 +518,20 @@ pub(super) fn ingest_observed(
     bytes: &ByteSource,
     observer: &mut dyn crate::IndexObserver,
 ) -> AnalyzerResult<IngestDraft> {
+    ingest_at(bytes, observer, super::elementary::Av2End::Recording)
+}
+
+pub(crate) fn ingest_at(
+    bytes: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+    end: super::elementary::Av2End,
+) -> AnalyzerResult<IngestDraft> {
     use mp4_adapter::{demux::Mp4File, errors::Mp4AdapterError};
     use mp4_formats::fourcc::FourCC;
 
     let file = Mp4File::scan(bytes.reader()).diagnose(crate::AnalyzerError::Container)?;
     let mut draft = IngestDraft::default();
+    draft.container_configs.video_assembly.begin_av2(end);
     let mut init = None;
     let mut first_media = None;
     for (index, loc) in file.boxes().iter().enumerate() {
@@ -599,6 +608,7 @@ struct Track {
     gop: u32,
     video: video::Track,
     av2: Option<Box<av2::State>>,
+    non_av2_samples: u64,
     pending_gap: bool,
     presentation: Option<AudioPresentation>,
     seen_audio: bool,
@@ -627,6 +637,7 @@ impl Track {
             gop: 0,
             video: video::Track::default(),
             av2: None,
+            non_av2_samples: 0,
             pending_gap: false,
             presentation: None,
             seen_audio: false,

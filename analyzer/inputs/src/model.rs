@@ -18,7 +18,8 @@ pub struct InputOptions {
 
 impl InputOptions {
     /// Declare that all OBUs of an AV2 bitstream are present (AV2 §7.1).
-    /// Only Annex B AV2 and AV02 IVF recordings can use this declaration.
+    /// Applies to Annex B AV2, AV02 IVF, or all AV2 tracks in one local
+    /// MP4 file with its own initialization and complete media data.
     /// Opening a recording without it leaves unreleased outputs pending.
     pub fn with_av2_complete_stream(mut self) -> Self {
         self.av2_complete_stream = true;

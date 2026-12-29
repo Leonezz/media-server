@@ -36,6 +36,12 @@ pub struct Av2OutputOrder<T> {
     layers: BTreeMap<u8, StreamOutput<T>>,
 }
 
+enum Reconfiguration {
+    EndSequence,
+    AwaitKeys,
+    Discontinuity,
+}
+
 #[derive(Debug, Clone)]
 enum StreamOutput<T> {
     Active(Box<LayerOutput<T>>),
@@ -133,6 +139,27 @@ impl<T> Av2OutputOrder<T> {
         *self = Self::default();
     }
 
+    fn reconfiguration(&self, unit: &Av2TemporalUnit) -> Reconfiguration {
+        if !unit.is_closed_random_access() {
+            return Reconfiguration::Discontinuity;
+        }
+        let old = self.position.as_ref().and_then(|p| *p.0);
+        let next = *unit.position.0;
+        if unit.ends_previous_multistream() || old.is_none_or(|c| c.ends_before(next)) {
+            Reconfiguration::EndSequence
+        } else if old == next {
+            Reconfiguration::AwaitKeys
+        } else {
+            Reconfiguration::Discontinuity
+        }
+    }
+
+    /// Whether changing assemblers preserves a continuous bitstream.
+    /// A new entry must not bypass the CMVS constraints of §§7.3.1–7.3.2.
+    pub fn accepts_reconfiguration(&self, unit: &Av2TemporalUnit) -> bool {
+        !matches!(self.reconfiguration(unit), Reconfiguration::Discontinuity)
+    }
+
     /// Observe the first committed TU from a replacement assembler on a
     /// continuous track. A closed sample can omit entire streams. Without
     /// a §7.3.2 boundary each stream releases its own IDs at its next CLK,
@@ -143,28 +170,24 @@ impl<T> Av2OutputOrder<T> {
         unit: &Av2TemporalUnit,
         id: impl FnMut(usize) -> T,
     ) -> Option<Vec<Av2ImplicitOutputs<T>>> {
-        if !unit.is_closed_random_access() {
-            self.reset();
-            return self.observe_unit(unit, id);
-        }
-        let old = self.position.as_ref().and_then(|p| *p.0);
-        let next = *unit.position.0;
-        let mut before = Vec::new();
-        if unit.ends_previous_multistream() || old.is_none_or(|c| c.ends_before(next)) {
-            before = self.flush_streams();
-        } else if old == next {
-            self.layers.retain(|_, state| {
-                let ids = state.take_pending();
-                if ids.is_empty() {
-                    return false;
-                }
-                *state = StreamOutput::AwaitingKey(ids);
-                true
-            });
-        } else {
-            // Incompatible declarations without a proven sequence boundary.
-            self.reset();
-        }
+        let before = match self.reconfiguration(unit) {
+            Reconfiguration::EndSequence => self.flush_streams(),
+            Reconfiguration::AwaitKeys => {
+                self.layers.retain(|_, state| {
+                    let ids = state.take_pending();
+                    if ids.is_empty() {
+                        return false;
+                    }
+                    *state = StreamOutput::AwaitingKey(ids);
+                    true
+                });
+                Vec::new()
+            }
+            Reconfiguration::Discontinuity => {
+                self.reset();
+                return self.observe_unit(unit, id);
+            }
+        };
         self.advance(unit, id, before)
     }
 

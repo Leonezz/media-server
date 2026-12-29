@@ -172,7 +172,7 @@ struct InputArgs {
         value_parser = InputOptions::parse_vvc_operating_point
     )]
     vvc_operating_point: Option<VvcOperatingPoint>,
-    /// Release pending pictures at the declared end of a complete AV2 Annex B or AV02 IVF stream.
+    /// Release pending pictures in a complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file.
     #[arg(long, requires = "file", conflicts_with_all = ["demo", "init", "vvc_operating_point"])]
     av2_complete_stream: bool,
     /// Load built-in self-contained demo FLV stream with intentional anomalies.

@@ -296,6 +296,20 @@ fn layered_file_with(
     sync: &[u32],
     edit: impl FnOnce(&mut SampleTableBox),
 ) -> analyzer_inputs::AnalysisSession {
+    Inputs::from_bytes(
+        "layers.mp4",
+        layered_bytes(entry, samples, sync, edit),
+        None,
+    )
+    .unwrap()
+}
+
+fn layered_bytes(
+    entry: SampleEntry,
+    samples: &[&[u8]],
+    sync: &[u32],
+    edit: impl FnOnce(&mut SampleTableBox),
+) -> Bytes {
     let mut bytes = video_bytes(entry, samples, |stbl| {
         stbl.stss = Some(mp4_formats::boxes::SyncSampleBox {
             full_header: FullBoxHeader::new(0, 0),
@@ -309,7 +323,213 @@ fn layered_file_with(
     })
     .to_vec();
     bytes[16..20].copy_from_slice(b"av02");
-    Inputs::from_bytes("layers.mp4", Bytes::from(bytes), None).unwrap()
+    Bytes::from(bytes)
+}
+
+pub(super) fn complete_av2(
+    bytes: Bytes,
+) -> analyzer_inputs::AnalyzerResult<analyzer_inputs::AnalysisSession> {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    InputOptions::default()
+        .with_av2_complete_stream()
+        .open_source(ByteSource::from_bytes("complete.mp4", bytes), formats::MP4)
+}
+
+#[test]
+fn complete_av2_files_release_only_the_remaining_outputs_at_the_final_instruction() {
+    use analyzer_inputs::{ingest::elementary::assemblies, presentation::DisplayRelease};
+
+    for (entry, samples, shown, tail) in [
+        (
+            entry(Av02, false),
+            vec![&IVF[68..286], &IVF[300..530]],
+            vec![0],
+            1,
+        ),
+        (
+            entry(Au02, false),
+            vec![&IVF[46..286], &IVF[300..530]],
+            vec![0],
+            1,
+        ),
+        (
+            layered_entry(None, false, None),
+            vec![&RESTART[2..291], &RESTART[293..523], &RESTART[525..544]],
+            vec![0, 1, 3],
+            2,
+        ),
+    ] {
+        let bytes = layered_bytes(entry, &samples, &[1], |_| {});
+        let cut = Inputs::from_bytes("complete.mp4", bytes.clone(), None).unwrap();
+        let whole = complete_av2(bytes).unwrap();
+        assert_eq!(cut.frames.len(), whole.frames.len());
+        assert_eq!(cut.sub_units.len(), whole.sub_units.len());
+        assert!(!assemblies(&cut).unwrap().av2_complete_stream());
+        assert!(assemblies(&whole).unwrap().av2_complete_stream());
+        let old = cut.presentation();
+        let graph = whole.presentation();
+        assert_eq!(old.actions().len(), graph.actions().len());
+        for (before, after) in old.actions().iter().zip(graph.actions()) {
+            // A picture released at its own instruction acquires a display ID.
+            let mut expected = before.clone();
+            if before.id == graph.pictures()[tail as usize].producer
+                && before.id == graph.displays().last().unwrap().trigger
+            {
+                assert!(before.display.is_none());
+                expected.display = Some(graph.displays().last().unwrap().id);
+            }
+            assert_eq!(after, &expected);
+        }
+        assert!(old.pictures().iter().eq(graph.pictures().iter()));
+        assert!(old.displays().iter().map(|d| d.target.unwrap().0).eq(shown));
+        assert!(
+            old.displays()
+                .iter()
+                .eq(graph.displays().iter().take(old.displays().len()))
+        );
+        assert_eq!(graph.displays().len(), old.displays().len() + 1);
+        let event = graph.displays().last().unwrap();
+        assert_eq!(event.release, DisplayRelease::EndOfBitstream);
+        assert_eq!(event.target.unwrap().0, tail);
+        assert_eq!(
+            graph.action(event.trigger).unwrap().record,
+            *sample_ids(&whole).last().unwrap()
+        );
+        let producer = sample_ids(&whole)[1];
+        assert_eq!(whole.display_clock_record(event.id), Some(producer));
+        assert_eq!(whole.display_time(event.id), whole.frame_time(producer));
+        assert_eq!(whole.frame(producer).unwrap().pts_ms, 40);
+        assert_eq!(annex_b(&cut), annex_b(&whole));
+    }
+}
+
+#[test]
+fn complete_av2_drains_each_track_at_its_own_last_sample() {
+    use analyzer_inputs::presentation::DisplayRelease;
+    let mut movie = super::av2_alpha::alpha_movie(9, 4);
+    let mut media = Vec::new();
+    for (i, track) in movie.tracks.iter_mut().enumerate() {
+        let kind = if i == 0 { Av02 } else { Au02 };
+        let key = if i == 0 { &IVF[68..286] } else { &IVF[46..286] };
+        let delta = &IVF[300..530];
+        track.tref = None;
+        track.mdia.hdlr.handler_type = HandlerType::Video;
+        track.mdia.minf.stbl = single_stbl(
+            entry(kind, false),
+            vec![key.len() as u32, delta.len() as u32],
+            40,
+            0,
+        );
+        track.mdia.minf.stbl.stss = Some(mp4_formats::boxes::SyncSampleBox {
+            full_header: FullBoxHeader::new(0, 0),
+            sample_numbers: vec![NonZeroU32::new(1).unwrap()],
+        });
+        media.push([key, delta].concat());
+    }
+    let bytes = super::av2_alpha::file_with_samples(&movie, &[&media[0], &media[1]]);
+    let whole = complete_av2(bytes).unwrap();
+    let graph = whole.presentation();
+    assert_eq!(graph.displays().len(), 4);
+    for track in &whole.tracks {
+        let expected = whole
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.track_id == track.id && f.kind != FrameKind::Config)
+            .unwrap()
+            .id;
+        let last = graph
+            .displays()
+            .iter()
+            .filter(|d| {
+                d.release == DisplayRelease::EndOfBitstream
+                    && graph.action(d.trigger).unwrap().track == track.id
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(last.len(), 1);
+        assert_eq!(graph.action(last[0].trigger).unwrap().record, expected);
+        assert_eq!(whole.display_clock_record(last[0].id), Some(expected));
+    }
+}
+
+#[test]
+fn complete_av2_ignores_unused_descriptions_and_empty_alternate_tracks() {
+    use super::av2_alpha::{alpha_movie, file_with_samples};
+    let mut movie = alpha_movie(9, 4);
+    let idr = len_prefixed_idr();
+    let key = &IVF[46..286];
+    movie.tracks[0].mdia.minf.stbl = single_stbl(entry(Au02, false), vec![key.len() as u32], 40, 0);
+    let other = &mut movie.tracks[1];
+    other.mdia.hdlr.handler_type = HandlerType::Video;
+    other.tref = None;
+    other.mdia.minf.stbl = single_stbl(avc_entry(), vec![idr.len() as u32], 40, 0);
+    other.mdia.minf.stbl.stsd.entries.push(entry(Av02, false));
+    let mixed = complete_av2(file_with_samples(&movie, &[key, &idr])).unwrap();
+    assert_eq!(mixed.tracks.len(), 2);
+    // An AVC sample has a container frame and sub-units. Only the AV2
+    // assembler contributes to this presentation graph.
+    let samples: Vec<_> = mixed
+        .frames
+        .iter()
+        .filter(|f| f.kind != FrameKind::Config)
+        .collect();
+    assert_eq!(samples.len(), 2);
+    assert!(
+        samples
+            .iter()
+            .all(|s| s.kind == FrameKind::VideoKey && !s.sub_units.is_empty())
+    );
+    assert!(
+        samples
+            .iter()
+            .any(|s| s.codec == analyzer_inputs::codecs::AVC)
+    );
+    assert_eq!(mixed.presentation().pictures().len(), 1);
+    let display = mixed.presentation().displays().first().unwrap();
+    assert_eq!(
+        mixed
+            .frame(mixed.display_clock_record(display.id).unwrap())
+            .unwrap()
+            .codec,
+        analyzer_inputs::codecs::AV2
+    );
+
+    let empty = &mut movie.tracks[1];
+    empty.tkhd.duration = 0;
+    empty.mdia.mdhd.duration = 0;
+    empty.mdia.minf.stbl = single_stbl(entry(Av02, false), Vec::new(), 40, 0);
+    empty.mdia.minf.stbl.stco.offsets.clear();
+    let spare = complete_av2(file_with_samples(&movie, &[key, &[]])).unwrap();
+    assert_eq!(spare.tracks.len(), 2);
+    assert_eq!(spare.presentation().pictures().len(), 1);
+}
+
+#[test]
+fn complete_av2_does_not_recover_past_bad_samples_or_an_undeclared_stream() {
+    let key = &IVF[46..286];
+    let delta = &IVF[300..530];
+    let good = layered_bytes(entry(Au02, false), &[key], &[1], |_| {});
+    let whole = complete_av2(good).unwrap();
+    let only_avc = video_bytes(avc_entry(), &[&len_prefixed_idr()], |_| {});
+    assert!(matches!(
+        complete_av2(only_avc),
+        Err(analyzer_inputs::AnalyzerError::UnsupportedFormat(_))
+    ));
+    assert!(
+        analyzer_inputs::ingest::elementary::assemblies(&whole)
+            .unwrap()
+            .av2_complete_stream()
+    );
+    assert_eq!(whole.presentation().displays().len(), 1);
+    for (samples, sync) in [
+        (vec![delta], vec![]),
+        (vec![key, &delta[..delta.len() - 1], key], vec![1, 3]),
+        (vec![&CLOSED[11..49], &CLOSED[11..89]], vec![1, 2]),
+    ] {
+        let bytes = layered_bytes(layered_entry(None, false, None), &samples, &sync, |_| {});
+        assert!(Inputs::from_bytes("cut.mp4", bytes.clone(), None).is_ok());
+        assert!(complete_av2(bytes).is_err());
+    }
 }
 
 fn sample_ids(s: &analyzer_inputs::AnalysisSession) -> Vec<FrameId> {
@@ -546,6 +766,77 @@ fn sparse_extended_layers_retain_their_references_across_a_partial_restart() {
         assert_eq!(annex_b(&s), raw);
         assert_eq!(annex_b(&remux_all_layers(&s)), raw);
     }
+}
+
+#[test]
+fn complete_av2_preserves_the_file_timeline_when_transport_properties_conflict() {
+    let first = [FULL_709, &IVF[46..286]].concat();
+    let mut pixels = layered_entry(None, true, Some((1, true)));
+    let SampleEntry::Av2 { pixi, .. } = &mut pixels else {
+        unreachable!()
+    };
+    *pixi = Some(
+        mp4_formats::boxes::Av2PixelInformationBox::decode_exact(
+            &[0, 0, 0, 1, 3, 10, 10, 10, 0x40, 0x60, 0x80][..],
+        )
+        .unwrap(),
+    );
+
+    for (entry, issue) in [
+        (
+            layered_entry(None, false, Some((6, false))),
+            "MP4_AV2_INVALID",
+        ),
+        (pixels, "MP4_AV2_PIXI"),
+    ] {
+        let bytes = layered_bytes(entry, &[&first, &IVF[300..530]], &[1], |_| {});
+        let s = complete_av2(bytes).unwrap();
+        let ids = sample_ids(&s);
+        assert_eq!(ids.len(), 2);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.code == issue && d.frame_id == Some(ids[0])),
+            "{:?}",
+            s.diagnostics
+        );
+        assert_eq!(
+            s.mp4_record(ids[0]).unwrap().status,
+            Mp4DescriptionStatus::Invalid
+        );
+        assert!(!s.frame(ids[0]).unwrap().is_corrupted);
+        assert_eq!(s.presentation().pictures().len(), 2);
+        assert_eq!(s.presentation().displays().len(), 2);
+        let range = ExportRange {
+            start_frame: 0,
+            end_frame: s.frames.len() - 1,
+            snap_to_gop_idr: true,
+        };
+        assert!(s.export_plan(range).is_err());
+        assert!(s.export_plan(range.av2_annex_b(s.tracks[0].id)).is_err());
+    }
+}
+
+#[test]
+fn complete_av2_distinguishes_a_missing_property_target_from_a_missing_picture() {
+    let first = [&RESTART[2..11], &RESTART[251..291]].concat();
+    let bytes = layered_bytes(
+        layered_entry(None, true, Some((1, true))),
+        &[&first, &RESTART[525..544]],
+        &[1],
+        |_| {},
+    );
+    let whole = complete_av2(bytes).unwrap();
+    let ids = sample_ids(&whole);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(whole.mp4_record(ids[0]).unwrap().av2_direct_layer, None);
+    assert_eq!(whole.presentation().displays().len(), 2);
+    assert!(
+        whole
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MP4_AV2_INVALID" && d.frame_id == Some(ids[0]))
+    );
 }
 
 #[test]
@@ -1316,6 +1607,43 @@ fn a_continuous_description_change_releases_both_streams_pending_displays() {
             producers
                 .into_iter()
                 .eq(ids.into_iter().flat_map(|id| [id, id]))
+        );
+    }
+}
+
+#[test]
+fn complete_av2_keeps_multistream_constraints_across_descriptions() {
+    let (a, b) = x1_key_and_delta();
+    let key = [&RESTART[2..11], &IVF[46..286], &a].concat();
+    let pending = [&IVF[300..530], &b].concat();
+    let mut changed = key.clone();
+    // Both sequence headers change monotonic_output_order_flag. The
+    // unchanged MSDO does not start a new coded multistream sequence.
+    for position in [9 + 5, 9 + (286 - 46) + 6] {
+        assert_eq!(changed[position], 0x19);
+        changed[position] |= 0x40;
+    }
+    for switched in [false, true] {
+        let movie = |last: &[u8]| {
+            layered_bytes(
+                layered_entry(None, false, None),
+                &[&key, &pending, last],
+                &[1, 3],
+                |stbl| {
+                    if switched {
+                        stbl.stsd
+                            .entries
+                            .push(layered_entry(None, false, Some((2, false))));
+                        third_in_new_description(stbl);
+                    }
+                },
+            )
+        };
+        let good = complete_av2(movie(&key)).unwrap();
+        assert_eq!(good.presentation().displays().len(), 6);
+        assert!(
+            complete_av2(movie(&changed)).is_err(),
+            "switched={switched}"
         );
     }
 }

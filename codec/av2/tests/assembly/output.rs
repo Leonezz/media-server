@@ -393,6 +393,26 @@ fn multistream_with_pending(a: &mut Av2TemporalAssembler, order: &mut Av2OutputO
 }
 
 #[test]
+fn a_change_within_the_same_cmvs_needs_compatible_output_order() {
+    let mut order = Av2OutputOrder::default();
+    multistream_with_pending(&mut Av2TemporalAssembler::default(), &mut order);
+    for monotonic in [false, true] {
+        let sequence = if monotonic {
+            enable_inter_flag("monotonic_output_order_flag")
+        } else {
+            seq()
+        };
+        let restart = assemble(
+            &mut Av2TemporalAssembler::default(),
+            vec![td(), operation(false), sequence, clk()],
+        )
+        .unwrap();
+        assert_eq!(order.accepts_reconfiguration(&restart), !monotonic);
+    }
+    assert_eq!(order.finish(), [2, 4, 12, 14]);
+}
+
+#[test]
 fn a_replacement_ending_the_cmvs_releases_all_old_streams_in_order() {
     let mut a = Av2TemporalAssembler::default();
     let mut order = Av2OutputOrder::default();
@@ -405,6 +425,7 @@ fn a_replacement_ending_the_cmvs_releases_all_old_streams_in_order() {
         let mut next = Av2TemporalAssembler::default();
         let restart = assemble(&mut next, records).unwrap();
         assert!(restart.is_closed_random_access());
+        assert!(order.accepts_reconfiguration(&restart));
         let batch = order
             .clone()
             .observe_reconfigured_unit(&restart, |i| i + 20)

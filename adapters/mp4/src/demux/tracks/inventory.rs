@@ -20,11 +20,16 @@ pub struct SampleInterpreter {
     track: SelectedTrack,
 }
 
-/// The transport projection of an already assembled file sample. This
-/// carries only the source and any newly activated configuration.
-pub struct Av2SampleActivation {
-    pub source: SampleSource,
-    pub configuration: Option<(SampleSource, MediaFrame)>,
+/// Delivery may need a single transport configuration even when the file
+/// carries a valid multi-layer TU. A disagreement with the sample entry
+/// is separate from both an unsupported projection and damaged OBU data.
+pub enum Av2SampleProjection {
+    File,
+    PropertyConflict(Box<Mp4AdapterError>),
+    Transport {
+        source: SampleSource,
+        configuration: Option<Box<(SampleSource, MediaFrame)>>,
+    },
 }
 
 pub struct InterpretedSample {
@@ -103,14 +108,14 @@ impl SampleInterpreter {
     /// Project an inspected clear AV2 TU without decoding it a second time.
     /// The caller owns the file assembler across all samples of this entry,
     /// including after a TU can no longer use a single transport configuration.
-    /// None preserves the original TU for file inspection. Only delivery via
-    /// the normal demuxer can publish a MediaFrame.
+    /// File and PropertyConflict preserve the original TU and do not
+    /// activate a transport configuration.
     pub fn project_av2(
         &mut self,
         unit: Av2TemporalUnit,
         sample: IndexedSample,
         span: SourceSpan,
-    ) -> Mp4AdapterResult<(Av2TemporalUnit, Option<Av2SampleActivation>)> {
+    ) -> Mp4AdapterResult<(Av2TemporalUnit, Av2SampleProjection)> {
         let slot = self
             .track
             .frag
@@ -122,7 +127,7 @@ impl SampleInterpreter {
             ..
         }) = self.description(sample.sample_description_index)
         else {
-            return Ok((unit, None));
+            return Ok((unit, Av2SampleProjection::File));
         };
         let project = || {
             for record in unit.obus() {
@@ -132,8 +137,12 @@ impl SampleInterpreter {
             crate::av2::resolved_content(&unit, *content, *has_nclx)
         };
         let unit = match project() {
-            Err(Mp4AdapterError::UnsupportedCodec(_)) => return Ok((unit, None)),
-            Err(error) => return Err(error),
+            Err(Mp4AdapterError::UnsupportedCodec(_)) => {
+                return Ok((unit, Av2SampleProjection::File));
+            }
+            Err(error) => {
+                return Ok((unit, Av2SampleProjection::PropertyConflict(Box::new(error))));
+            }
             Ok(Some(ci)) => unit.with_external_content(ci)?,
             Ok(None) => unit,
         };
@@ -152,10 +161,10 @@ impl SampleInterpreter {
         });
         Ok((
             unit,
-            Some(Av2SampleActivation {
+            Av2SampleProjection::Transport {
                 source,
-                configuration,
-            }),
+                configuration: configuration.map(Box::new),
+            },
         ))
     }
 

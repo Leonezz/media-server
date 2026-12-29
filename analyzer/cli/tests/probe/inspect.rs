@@ -57,6 +57,29 @@ fn av2_complete_stream_keeps_the_release_separate_from_the_anchor_record() {
 }
 
 #[test]
+fn complete_av2_mp4_preserves_already_released_displays_and_is_scoped_to_one_side() {
+    let file = "../inputs/tests/av2-alpha-svt.mp4";
+    let cut = report(&["query", "displays", file]);
+    let whole = report(&["query", "displays", file, "--av2-complete-stream"]);
+    assert_eq!(whole["source"]["av2_complete_stream"], true);
+    assert_eq!(whole["data"]["rows"], cut["data"]["rows"]);
+    let comparison = report(&[
+        "compare",
+        "timing",
+        file,
+        file,
+        "--right-av2-complete-stream",
+    ]);
+    assert!(
+        comparison["source"]["left"]
+            .get("av2_complete_stream")
+            .is_none()
+    );
+    assert_eq!(comparison["source"]["right"]["av2_complete_stream"], true);
+    assert_eq!(comparison["data"]["rows"].as_array().unwrap().len(), 3);
+}
+
+#[test]
 fn av2_pictures_retain_independent_extended_layers_with_the_same_embedded_id() {
     let file = "../../codec/av2/tests/data/avm-x-restart.obu";
     let pictures = report(&["query", "pictures", file]);

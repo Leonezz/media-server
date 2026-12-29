@@ -163,7 +163,7 @@ pub(crate) fn read_at(
         // only the selected and cropped codec dimensions for the track.
         draft.tracks[0].width = None;
         draft.tracks[0].height = None;
-        super::elementary::Av2Index::new(end)
+        super::elementary::Av2Index::new(&mut draft, end)
     });
     let mut gop_index = 0u32;
     let mut track = video::Track::default();

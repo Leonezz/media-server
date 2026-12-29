@@ -9,7 +9,7 @@ use codec_av2::{
 };
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
-    demux::{Av2DirectLayer, SampleInterpreter, decode_av2_file_sample},
+    demux::{Av2DirectLayer, Av2SampleProjection, SampleInterpreter, decode_av2_file_sample},
     errors::{Mp4AdapterError, Mp4AdapterResult},
     inventory::SampleSapGroups,
     timeline::IndexedSample,
@@ -23,6 +23,7 @@ use mp4_formats::{
     fourcc::FourCC,
 };
 use wire_codec::WireDecode;
+use yams_diagnostics::ResultExt;
 
 use super::{Captured, Mp4Record, Track, inventory, span_in};
 use crate::{
@@ -103,6 +104,8 @@ pub(super) struct State {
     // One physical description owns one decoding and display history.
     // A transport projection may stop being possible partway through it.
     assembler: Av2TemporalAssembler,
+    // Consecutive samples across description changes, never across a gap.
+    samples: u64,
     file_only: bool,
     direct: Option<Av2DirectLayer>,
     embedded: Option<Av2EmbeddedAlpha>,
@@ -112,7 +115,84 @@ pub(super) struct State {
     declaration: FrameId,
 }
 
+/// A complete file must account for every declared sample on each AV2
+/// track. An invalid or non-local sample, or a reset, cannot be repaired
+/// by a later key. Unrelated tracks do not acquire AV2 end semantics.
+pub(super) fn finish_file(
+    draft: &mut IngestDraft,
+    mut indexer: super::Mp4Indexer,
+) -> AnalyzerResult<()> {
+    let mut found = false;
+    for track in &draft.tracks {
+        if !draft.container_configs.mp4.descriptions[&track.id]
+            .iter()
+            .any(|d| d.codec == codecs::AV2)
+        {
+            continue;
+        }
+        let incomplete = || {
+            AnalyzerError::InvalidRange(format!(
+                "Incomplete AV2 history for MP4 track {}",
+                track.id.0
+            ))
+        };
+        let declared = track
+            .container_info
+            .as_ref()
+            .and_then(|i| i.declared_sample_count)
+            .ok_or_else(incomplete)?;
+        if declared == 0 {
+            continue;
+        }
+        let source = track
+            .init_packet
+            .zip(track.source_track_id)
+            .ok_or_else(incomplete)?;
+        let indexed = indexer
+            .tracks
+            .remove(&source)
+            .filter(|t| t.id == track.id)
+            .ok_or_else(incomplete)?;
+        // An unused AV2 entry does not turn e.g. an AVC track into an
+        // AV2 bitstream. Require positive evidence for every other sample.
+        if indexed.non_av2_samples == declared {
+            continue;
+        }
+        let state = indexed.av2.ok_or_else(incomplete)?;
+        if state.samples != declared {
+            return Err(incomplete());
+        }
+        draft
+            .container_configs
+            .video_assembly
+            .finish_av2(state.close()?)?;
+        found = true;
+    }
+    if !found {
+        return Err(AnalyzerError::UnsupportedFormat(
+            "No AV2 track in the MP4 file".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl State {
+    // Each MP4 sample is already delimited and committed. Validate the
+    // previous parameter bank before moving its output queue to a new slot.
+    fn close(self) -> AnalyzerResult<crate::ingest::elementary::Av2History> {
+        if self
+            .assembler
+            .finish_bitstream()
+            .diagnose(AnalyzerError::InvalidRecord)?
+            .is_some()
+        {
+            return Err(AnalyzerError::InvalidRange(
+                "Incomplete AV2 sample boundary".into(),
+            ));
+        }
+        Ok(self.order)
+    }
+
     fn embedded_pairs(
         &mut self,
         desc: &Description,
@@ -259,6 +339,13 @@ impl Track {
     ) -> AnalyzerResult<FrameId> {
         let packet = *sample.packets.last().expect("sample belongs to mdat");
         let track_id = record.source.track_id;
+        let complete = draft.container_configs.video_assembly.av2_complete_stream();
+        if complete && self.pending_gap {
+            return Err(AnalyzerError::InvalidSampleSource {
+                track_id,
+                init: record.init.0,
+            });
+        }
         // Bind the bank once. The first sample can also activate an external
         // configuration, so assign the physical record's generation afterwards.
         let mut initial = if self.av2.is_none() {
@@ -285,14 +372,14 @@ impl Track {
                 sample.raw.clone(),
             )?;
             if file_only {
-                Ok((unit, None))
+                Ok((unit, Av2SampleProjection::File))
             } else {
                 reader.project_av2(unit, indexed, span)
             }
         };
         let decoded = decode();
-        if let Ok((_, Some(activation))) = &decoded {
-            record.source = activation.source;
+        if let Ok((_, Av2SampleProjection::Transport { source, .. })) = &decoded {
+            record.source = *source;
         } else if initial.is_some() {
             record.source.generation = draft.frames.len() as u64 + 1;
         }
@@ -305,6 +392,7 @@ impl Track {
                 .collect();
             self.av2 = Some(Box::new(State {
                 assembler: *assembler,
+                samples: previous.as_ref().map_or(0, |old| old.samples),
                 file_only: false,
                 direct: None,
                 embedded: None,
@@ -317,6 +405,7 @@ impl Track {
         }
         let (tu, activation) = match decoded {
             Ok(parsed) => parsed,
+            Err(error) if complete => return Err(error).diagnose(AnalyzerError::InvalidRecord),
             Err(error) => {
                 let damaged = !crate::ingest::elementary::av2_unresolved(&error);
                 sample.damaged = damaged;
@@ -351,9 +440,10 @@ impl Track {
             .as_ref()
             .expect("bound AV2 description")
             .declaration;
-        let is_transport = activation.is_some();
-        if let Some(parsed) = activation {
-            if let Some((source, frame)) = parsed.configuration {
+        let mut conflict = None;
+        if let Av2SampleProjection::Transport { configuration, .. } = activation {
+            if let Some(config) = configuration {
+                let (source, frame) = *config;
                 let active = match source.payload {
                     SamplePayload::Description(span) if span == location => {
                         if draft.container_configs.mp4.frames[&declaration].source == source {
@@ -400,6 +490,9 @@ impl Track {
                 );
             }
         } else if !file_only {
+            if let Av2SampleProjection::PropertyConflict(error) = activation {
+                conflict = Some(*error);
+            }
             reader.invalidate();
             self.av2.as_mut().expect("bound AV2 description").file_only = true;
             // A new in-band activation is not a new physical av2C. Leave any
@@ -435,7 +528,9 @@ impl Track {
             Ok(layer) => {
                 state.direct = Some(layer);
                 record.av2_direct_layer = layer.physical(&tu);
-                if !is_transport && let Some(physical) = record.av2_direct_layer {
+                if state.file_only
+                    && let Some(physical) = record.av2_direct_layer
+                {
                     if let Some(pixi) = &desc.pixi {
                         pixel_error = pixi.validate_direct(&tu, physical).err();
                     }
@@ -451,6 +546,11 @@ impl Track {
             }
             Err(_) => None,
         };
+        // Prefer the more specific file diagnostic (notably MP4_AV2_PIXI).
+        // A filtered transport view may also disagree across temporal layers.
+        if pixel_error.is_none() && property_error.is_none() {
+            property_error = conflict;
+        }
         // An in-band declaration can change within one description. Never
         // pair the current pictures with evidence from a failed observation.
         let (binding, alpha_error) = match state.embedded_pairs(desc, &tu, direct) {
@@ -485,6 +585,11 @@ impl Track {
             || property_error.is_some()
             || sap_error.is_some()
         {
+            // The explicit end concerns coded history and its clock.
+            // Keep container diagnostics visible without losing pictures.
+            if complete && let Some(error) = clock_error {
+                return Err(error).diagnose(AnalyzerError::InvalidRecord);
+            }
             record.status = super::Mp4DescriptionStatus::Invalid;
         }
         if let Some(link) = draft.container_configs.mp4.av2_alpha.get_mut(&self.id) {
@@ -566,6 +671,11 @@ impl Track {
         for (&sub, obu) in draft.frames[id.0 as usize].sub_units.iter().zip(tu.obus()) {
             state.origins.insert(obu.offset, sub);
         }
+        let replaced = match previous {
+            Some(old) if complete => Some(old.close()?.into_output()),
+            Some(old) => Some(old.order.into_output()),
+            None => None,
+        };
         let added = draft
             .container_configs
             .video_assembly
@@ -574,7 +684,7 @@ impl Track {
                 first,
                 &tu,
                 &mut state.order,
-                previous.map(|old| old.order.into_output()),
+                replaced,
                 |offset| state.origins.get(&offset).copied(),
             )
             .ok_or_else(|| {
@@ -587,6 +697,7 @@ impl Track {
         // The creation of the physical sample above precedes this commit.
         // Only a complete, supported and independently decodable TU can
         // promote the track, irrespective of stss and sample flags.
+        state.samples += 1;
         if tu.decode_step() == codec_av2::assembly::Av2DecodeStep::Restart
             && !draft.frames[id.0 as usize].is_corrupted
             && draft.container_configs.video_assembly.frames()[added.start].reconstruction_supported

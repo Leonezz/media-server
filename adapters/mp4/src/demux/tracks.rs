@@ -1,6 +1,6 @@
 //! One selection and description state for indexed files and both streaming readers.
 mod inventory;
-pub use inventory::{Av2SampleActivation, InterpretedSample, SampleInterpreter};
+pub use inventory::{Av2SampleProjection, InterpretedSample, SampleInterpreter};
 
 use std::{
     collections::{HashMap, VecDeque},

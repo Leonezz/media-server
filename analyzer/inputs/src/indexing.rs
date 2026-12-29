@@ -116,9 +116,13 @@ impl InputOptions {
                     crate::video::Bindings::default(),
                     Av2End::Bitstream,
                 )?,
+                crate::formats::MP4 => {
+                    ingest::mp4::ingest_at(&source, observer, Av2End::Bitstream)?
+                }
                 _ => {
                     return Err(crate::AnalyzerError::UnsupportedFormat(
-                        "Complete AV2 requires an AV2 OBU or AV02 IVF recording".into(),
+                        "Complete AV2 requires AV2 OBU, AV02 IVF or a self-contained AV2 MP4"
+                            .into(),
                     ));
                 }
             }

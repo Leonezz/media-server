@@ -140,6 +140,53 @@ fn append(bytes: &mut Vec<u8>, seq: u32, slot: u32, tfdt: Option<u64>, samples: 
     }
 }
 
+#[test]
+fn complete_av2_waits_for_the_entire_file_across_fragments() {
+    use super::av2_export::complete_av2;
+    use analyzer_inputs::presentation::DisplayRelease;
+
+    let mut bytes = init();
+    assert!(complete_av2(bytes.clone().into()).is_err());
+    append(
+        &mut bytes,
+        1,
+        1,
+        Some(0),
+        &[(&IVF[68..286], STEP), (&IVF[300..530], STEP)],
+    );
+    let end = complete_av2(bytes.clone().into()).unwrap();
+    assert_eq!(end.presentation().displays().len(), 2);
+    assert_eq!(
+        end.presentation().displays()[1].release,
+        DisplayRelease::EndOfBitstream
+    );
+    for (seq, anchor) in [(2, 80), (2, 120), (2, 79), (3, 80)] {
+        let mut file = bytes.clone();
+        append(&mut file, seq, 2, Some(anchor), &[(&IVF[46..286], STEP)]);
+        let whole = complete_av2(file.into());
+        if anchor < 80 {
+            assert!(whole.is_err(), "{seq} {anchor}");
+        } else {
+            let whole = whole.unwrap();
+            let displays = whole.presentation().displays();
+            assert_eq!(displays.len(), 3);
+            assert!(
+                displays
+                    .iter()
+                    .all(|d| d.release == DisplayRelease::Instruction)
+            );
+            assert_eq!(displays[1].trigger, displays[2].trigger);
+        }
+    }
+    let mut duplicate = init();
+    duplicate.extend_from_slice(&bytes);
+    assert!(complete_av2(duplicate.into()).is_err());
+    let mut truncated = bytes;
+    append(&mut truncated, 2, 2, Some(80), &[(&IVF[46..286], STEP)]);
+    truncated.truncate(truncated.len() - 8 - (286 - 46));
+    assert!(complete_av2(truncated.into()).is_err());
+}
+
 fn recording(seq: u32, anchor: Option<u64>, empty: bool, last_duration: u32) -> AnalysisSession {
     let mut bytes = init();
     append(

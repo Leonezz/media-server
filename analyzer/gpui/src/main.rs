@@ -96,7 +96,7 @@ impl Launch {
             }
             if launch.paths.is_empty() {
                 return Err(
-                    "--av2-complete-stream requires an AV2 Annex B or AV02 IVF file".into(),
+                    "--av2-complete-stream requires an AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file".into(),
                 );
             }
         }
@@ -117,7 +117,7 @@ fn main() -> ExitCode {
         } else {
             writeln!(
                 io::stdout().lock(),
-                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID | --av2-complete-stream] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files.\nUse --av2-complete-stream to release pending pictures at the end of complete AV2 Annex B or AV02 IVF files."
+                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID | --av2-complete-stream] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files.\nUse --av2-complete-stream to release pending pictures at the end of complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 files."
             )
         };
         if let Err(error) = result {

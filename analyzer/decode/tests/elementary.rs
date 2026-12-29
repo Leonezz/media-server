@@ -1549,6 +1549,64 @@ fn av2_an_excluded_instruction_can_release_a_visible_colour_and_opacity_pair() {
 }
 
 #[test]
+fn av2_complete_mp4_replays_the_terminal_pair_on_the_edited_colour_clock() {
+    use analyzer_inputs::{
+        ByteSource, InputOptions, MovieInventory, formats, presentation::DisplayRelease,
+    };
+    let reference = open(
+        "full.mp4",
+        &include_bytes!("../../inputs/tests/av2-alpha-svt.mp4")[..],
+    );
+    let original = reference.presentation();
+    // The middle coded colour picture normally appears last, with the
+    // third opacity sample. Here it appears at EOF with the second mask.
+    let mut colours = original
+        .displays()
+        .iter()
+        .filter(|e| original.action(e.trigger).unwrap().track == analyzer_inputs::TrackId(0));
+    let source = |e: &analyzer_inputs::presentation::DisplayEvent| {
+        ready(playback().video().decode_selection(
+            &reference,
+            original.action(e.trigger).unwrap().record,
+            VideoSelection::Display(e.id),
+            || false,
+        ))
+    };
+    let mask = source(colours.nth(1).unwrap());
+    let colour = av2_digest(source(colours.next().unwrap()));
+    for (edit, pts) in [(None, 40), (Some(3600), 0)] {
+        let whole = InputOptions::default()
+            .with_av2_complete_stream()
+            .open_source(
+                ByteSource::from_bytes("complete.mp4", pair::pair_with_tail(edit)),
+                formats::MP4,
+            )
+            .unwrap();
+        let graph = whole.presentation();
+        let event = graph
+            .displays()
+            .iter()
+            .find(|e| e.release == DisplayRelease::EndOfBitstream)
+            .unwrap();
+        let trigger = graph.action(event.trigger).unwrap().record;
+        assert!(whole.mp4_av2_preview_alpha(trigger).is_some());
+        let mut video = playback().video();
+        for _ in 0..2 {
+            let frame = ready(video.decode_selection(
+                &whole,
+                trigger,
+                VideoSelection::Display(event.id),
+                || false,
+            ));
+            assert_eq!(frame.pts_ms, pts);
+            assert!(frame.planes.alpha().is_some());
+            assert_eq!(frame.planes.alpha(), mask.planes.alpha());
+            assert_eq!(av2_digest(frame), colour);
+        }
+    }
+}
+
+#[test]
 fn av2_auxiliary_tracks_the_display_clock_across_reordered_pictures() {
     use analyzer_inputs::{ExportRange, MovieInventory, TrackId, export_sample_bytes};
     for (file, count_expected, video_digest, mask_digest) in [
