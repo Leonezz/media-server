@@ -1,7 +1,10 @@
-//! Single-layer AV2-ISOBMFF §§3.2.2.2 and 3.3.2. The SVT sequence
+//! AV2-ISOBMFF §§3.2.2.2 and 3.3.2. The SVT sequence
 //! selects local LCR 1, global LCR 1, and a 128x96 global atlas.
 
 use super::*;
+use codec_av2::assembly::{Av2OperatingPoint, Av2Output, Av2OutputOrder};
+use mp4_adapter::demux::{bind_av2_file_sample, decode_av2_file_sample};
+use wire_codec::WireDecodeWith;
 
 const GLOBAL: &[u8] = &[10, 0xc0, 31, 0x20, 0, 0, 0, 0x42, 0, 0xa0, 0x40];
 const GLOBAL_ATLAS: &[u8] = &[7, 0xc4, 31, 0xac, 4, 0, 0x18, 8];
@@ -788,4 +791,177 @@ fn av02_optional_metadata_cannot_change_the_value_revealed_by_later_cancellation
     assert_eq!(source.obu(), &obu(CURRENT));
     assert!(!source.is_external());
     assert_eq!(&out.get_ref()[source.offset()..][..CURRENT.len()], CURRENT);
+}
+
+// AVM 1.0.0. Global OPS 1 selects X0/M0 and X1/M0+M1, including the TIPs.
+const DUAL: &[u8] = include_bytes!("../../../../../codec/av2/tests/data/avm-global-ops.obu");
+
+fn global_config() -> Av2CodecConfiguration {
+    // MSDO, OPS and two pairs of local LCR and SH, without the pictures.
+    let data = [&[0, 5][..], &DUAL[2..58], &DUAL[102..135]].concat();
+    Av2CodecConfiguration::decode_with_exact(data.as_slice(), Av02).unwrap()
+}
+
+#[test]
+fn file_selection_retains_physical_order_and_both_parameter_origins() {
+    let point = Av2OperatingPoint::try_new(31, 1, 0).unwrap();
+    let inline = Av2CodecConfiguration::decode_with_exact(&[7, 255][..], Au02).unwrap();
+    let config = global_config();
+    let media = [&DUAL[58..102], &DUAL[135..180]].concat();
+    // The av2C payload starts at 2000, after mdat. An actual in-band copy
+    // wins even if omitting every optional copy would decode the same TU.
+    for (entry, first, external) in [
+        (&config, media.as_slice(), true),
+        (&config, &DUAL[2..180], false),
+        (&inline, &DUAL[2..180], false),
+    ] {
+        let (mut full, selected) = bind_av2_file_sample(entry, 2000, Some(point)).unwrap();
+        let mut selected = selected.unwrap();
+        let (mut plain, none) = bind_av2_file_sample(entry, 2000, None).unwrap();
+        assert!(none.is_none());
+        let mut offset = 48;
+        for sample in [first, &DUAL[182..233], &DUAL[235..]] {
+            let payload = Bytes::copy_from_slice(sample);
+            let original =
+                decode_av2_file_sample(&mut full, entry, offset, payload.clone()).unwrap();
+            let unchanged = decode_av2_file_sample(&mut plain, entry, offset, payload).unwrap();
+            let result = selected.select(&full, &original).unwrap();
+            assert_eq!(original.obus(), unchanged.obus());
+            assert_eq!(original.frames().len(), 4);
+            assert_eq!(result.original_snapshots.len(), 4);
+            assert_eq!(result.frame_indices, [0, 2, 3]);
+            let ops = result.source.set;
+            assert_eq!(ops.external, external);
+            assert_eq!(ops.offset, if external { 2011 } else { 57 });
+            assert!(full.parameter_offsets().any(|o| o == ops.offset));
+            assert!(selected.parameter_offsets().any(|o| o == ops.offset));
+            let kept = result.unit.unwrap();
+            assert!(
+                kept.obus()
+                    .iter()
+                    .eq(result.obu_indices.iter().map(|&i| &original.obus()[i]))
+            );
+            assert_eq!(
+                kept.frames()[0].config().sequence_offset(),
+                if external { 2033 } else { 79 }
+            );
+            assert_eq!(
+                kept.frames()[1].config().sequence_offset(),
+                if external { 2065 } else { 155 }
+            );
+            offset += sample.len() as u64;
+        }
+        assert!(full.finish_bitstream().unwrap().is_none());
+        selected.finish_bitstream().unwrap();
+    }
+}
+
+#[test]
+fn empty_point_samples_advance_history_and_keep_the_last_pending_picture() {
+    let data = include_bytes!("../../../../../codec/av2/tests/data/avm-leading-t3.obu");
+    let config = OutOfBandAv2CodecConfigurationBox::try_new(vec![obu(OPS), obu(&data[2..26])])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let point = Av2OperatingPoint::try_new(0, 1, 0).unwrap();
+    let (mut full, selected) = bind_av2_file_sample(&config, 2000, Some(point)).unwrap();
+    let mut selected = selected.unwrap();
+    let mut order = Av2OutputOrder::default();
+    // A CLK and OLK are followed by two T3 samples. The OPS retains T0 only.
+    let mut offset = 48;
+    let mut prior = None;
+    for (i, bytes) in [
+        &data[26..77],
+        &data[103..208],
+        &data[210..255],
+        &data[257..260],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let original =
+            decode_av2_file_sample(&mut full, &config, offset, Bytes::copy_from_slice(bytes))
+                .unwrap();
+        let result = selected.select(&full, &original).unwrap();
+        assert_eq!(result.original_snapshots.len(), original.frames().len());
+        assert_eq!(result.source.set.offset, 2002);
+        if i < 2 {
+            let kept = result.unit.unwrap();
+            assert_eq!(kept.frames().len(), 2);
+            if i == 1 {
+                assert_eq!(kept.frames()[0].output(), Av2Output::NotOutput);
+                assert_eq!(kept.frames()[1].output(), Av2Output::Implicit);
+            }
+            order
+                .observe_unit(&kept, |k| {
+                    kept.obus()[kept.frames()[k].obu_range().start].offset
+                })
+                .unwrap();
+        } else {
+            assert!(result.frame_indices.is_empty() && result.unit.is_none());
+        }
+        if i == 1 {
+            prior = Some(selected.clone());
+        }
+        if i == 3 {
+            // Omitting even one empty TU is a discontinuity.
+            assert!(matches!(
+                prior.take().unwrap().select(&full, &original),
+                Err(Av2CodecError::Assembly {
+                    problem: Av2AssemblyError::OperatingPointHistory,
+                    ..
+                })
+            ));
+        }
+        offset += bytes.len() as u64;
+    }
+    assert!(full.finish_bitstream().unwrap().is_none());
+    selected.finish_bitstream().unwrap();
+    // The implicit P at 48 + 51 + 95, not its hidden OLK or the final sample.
+    assert_eq!(order.finish(), [194]);
+}
+
+#[test]
+fn changed_copies_and_missing_points_never_borrow_a_prior_description() {
+    let point = Av2OperatingPoint::try_new(31, 1, 0).unwrap();
+    let config = global_config();
+    assert!(matches!(
+        bind_av2_file_sample(&config, u64::MAX, Some(point)),
+        Err(Mp4AdapterError::InvalidSampleTable(_))
+    ));
+    let (mut full, _) = bind_av2_file_sample(&config, 2000, Some(point)).unwrap();
+    let mut different = DUAL[2..180].to_vec();
+    different[22..24].copy_from_slice(&[0x08, 0x80]); // Select only M0 in X1.
+    assert!(matches!(
+        decode_av2_file_sample(&mut full, &config, 48, different.clone().into()),
+        Err(Mp4AdapterError::Format(
+            mp4_formats::errors::Mp4FormatError::InvalidField {
+                box_type: FourCC::AV02,
+                field: "obu",
+                ..
+            }
+        ))
+    ));
+    let inline = Av2CodecConfiguration::decode_with_exact(&[7, 255][..], Au02).unwrap();
+    let (mut full, selected) = bind_av2_file_sample(&inline, 2500, Some(point)).unwrap();
+    let original = decode_av2_file_sample(&mut full, &inline, 400, different.into()).unwrap();
+    assert_eq!(
+        selected
+            .unwrap()
+            .select(&full, &original)
+            .unwrap()
+            .frame_indices,
+        [0, 2]
+    );
+    // A new stsd slot starts with no in-band OPS, even for the same au2C.
+    let (mut full, selected) = bind_av2_file_sample(&inline, 2700, Some(point)).unwrap();
+    let no_ops = [&DUAL[2..11], &DUAL[27..180]].concat();
+    let original = decode_av2_file_sample(&mut full, &inline, 700, no_ops.into()).unwrap();
+    assert!(matches!(
+        selected.unwrap().select(&full, &original),
+        Err(Av2CodecError::Assembly {
+            problem: Av2AssemblyError::MissingOperatingPoint { .. },
+            ..
+        })
+    ));
 }

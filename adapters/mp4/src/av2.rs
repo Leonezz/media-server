@@ -9,8 +9,8 @@ pub use pair::{Av2PairLayout, Av2PairTimeline, Av2PlaneMatch, Av2PlaneTime};
 use bytes::Bytes;
 use codec_av2::{
     assembly::{
-        Av2AssemblyError, Av2CodedFrame, Av2FrameConfig, Av2Output, Av2TemporalAssembler,
-        Av2TemporalUnit,
+        Av2AssemblyError, Av2CodedFrame, Av2FrameConfig, Av2OperatingPoint,
+        Av2OperatingPointAssembler, Av2Output, Av2TemporalAssembler, Av2TemporalUnit,
     },
     atlas::Av2AtlasLayout,
     content::{
@@ -581,7 +581,26 @@ pub(crate) fn bind(
     config: &Av2CodecConfiguration,
     record_offset: u64,
 ) -> Mp4AdapterResult<Av2TemporalAssembler> {
+    bind_file_sample(config, record_offset, None).map(|(full, _)| full)
+}
+
+/// Bind the complete sample history and, if requested, a separate operating
+/// point to one clear sample entry (AV2-ISOBMFF §§3.2.2, 3.3.2, AV2 Annex F).
+/// `record_offset` is the physical start of the av2C/au2C payload, which
+/// can follow the media. A new description or a gap requires a fresh pair.
+///
+/// Pass every sample to [crate::demux::decode_av2_file_sample] in decoding order.
+/// Check its clock, properties and SAP mappings on the original TU. Before
+/// decoding the next sample, call [Av2OperatingPointAssembler::select] even
+/// when the chosen point retains no pictures. Discard both histories on
+/// error and finish both when validating a complete stream.
+pub fn bind_file_sample(
+    config: &Av2CodecConfiguration,
+    record_offset: u64,
+    choice: Option<Av2OperatingPoint>,
+) -> Mp4AdapterResult<(Av2TemporalAssembler, Option<Av2OperatingPointAssembler>)> {
     let mut assembler = Av2TemporalAssembler::default();
+    let mut selector = choice.map(Av2OperatingPointAssembler::new);
     if let Some(prefix) = config.first_obu_offset() {
         let first = position(record_offset)?
             .checked_add(prefix)
@@ -589,8 +608,11 @@ pub(crate) fn bind(
                 Mp4AdapterError::InvalidSampleTable("AV2 configuration offset overflow".into())
             })?;
         assembler.install_external_parameters(first, config.obus())?;
+        if let Some(selected) = &mut selector {
+            selected.install_external_parameters(first, config.obus())?;
+        }
     }
-    Ok(assembler)
+    Ok((assembler, selector))
 }
 
 pub(crate) fn active(unit: &Av2TemporalUnit) -> Mp4AdapterResult<&Av2FrameConfig> {
