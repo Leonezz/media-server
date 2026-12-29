@@ -121,7 +121,7 @@ impl<'a> Sampler<'a> {
         if mixed_rpr_pair && let Some((list, index)) = col_slot {
             // §§8.3.3 and 8.5.2.12. The plan bound the native slot and
             // checked ColPic's field. Require the current ILRP marking
-            // and either ColPic's own ILRP marking or its verified STRP.
+            // and either ColPic's own ILRP marking or its verified STRP pair.
             let current =
                 super::layered::active_ilrp_poc(refs).ok_or(DecodeError::MissingReference)?;
             let target = refs.lists[list][index].target;
@@ -135,7 +135,7 @@ impl<'a> Sampler<'a> {
                 .as_deref()
                 .ok_or(DecodeError::MissingReference)?;
             mixed_rpr_pair = walker.motion_field().is_long_term(current)
-                && (field.is_long_term(past) || col.shared_strp.is_some());
+                && (field.is_long_term(past) || col.native_strps.is_some());
         }
         Ok(Self {
             pictures,

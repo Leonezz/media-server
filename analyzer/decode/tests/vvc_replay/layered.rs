@@ -758,7 +758,7 @@ fn scaled_affine_amvp_replays_l1_then_two_distinct_vectors_from_the_same_picture
 fn replay_weighted_upper(
     data: &[u8],
     expected: &str,
-    check: impl Fn(usize, [FrameId; 2], Option<FrameId>, &dyn analyzer_playback::CodingUnits),
+    mut check: impl FnMut(usize, [FrameId; 2], Option<FrameId>, &dyn analyzer_playback::CodingUnits),
 ) {
     let s = open("weighted.vvc", ended(&without_hashes(data)));
     let frames = assemblies(&s).unwrap().frames();
@@ -1032,6 +1032,42 @@ fn native_sbcol_replay_uses_the_immediate_source_at_each_hop() {
             }
         },
     );
+}
+
+#[test]
+fn native_sbcol_replay_retains_both_producing_frames_across_rewinds() {
+    for (from_l0, hash) in gpm::DISTINCT_TMVP_VTM {
+        let mut first = None;
+        replay_weighted_upper(
+            &gpm::distinct_tmvp_chain(from_l0),
+            hash,
+            |i, _, previous, units| {
+                if i == 5 {
+                    first = previous;
+                } else if i == 8 {
+                    let earlier = first.unwrap();
+                    let recent = previous.unwrap();
+                    let pair = if from_l0 {
+                        [
+                            spatial_vector(recent, 1, 0, 24, -28),
+                            spatial_vector(earlier, 0, 0, -48, 56),
+                        ]
+                    } else {
+                        [
+                            spatial_vector(earlier, 0, 0, 48, -56),
+                            spatial_vector(recent, 1, 0, -24, 28),
+                        ]
+                    };
+                    assert_eq!(units.subblock_at(32, 32).unwrap().vectors, pair);
+                } else if i == 11 {
+                    assert_eq!(
+                        units.subblock_at(28, 28).unwrap().vectors,
+                        [spatial_vector(previous.unwrap(), 2, 0, 21, -25), None]
+                    );
+                }
+            },
+        );
+    }
 }
 
 #[test]

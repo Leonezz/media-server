@@ -746,6 +746,32 @@ pub fn shared_tmvp_chain() -> Vec<u8> {
     data
 }
 
+// VTM 24.0, OLS 2. At POC 2 the signalled list selects POC 1
+// as ColPic. The other zero slot is POC 0. Only this header changes.
+pub const DISTINCT_TMVP_VTM: [(bool, &str); 2] = [
+    (
+        true,
+        "f387f60e29ca9cceb8c426af156288e979a6daeec10ed42e3933bd8fd5989abe",
+    ),
+    (
+        false,
+        "c2f4e6750b30d571315fc62b4102422c7fa8f94bb2b2f6757f2e2375851815cc",
+    ),
+];
+
+pub fn distinct_tmvp_chain(from_l0: bool) -> Vec<u8> {
+    let mut data = shared_tmvp_chain();
+    let [a, b] = if from_l0 { [0xd1, 0x56] } else { [0x54, 0xc6] };
+    data.splice(
+        1190..1205,
+        [
+            a, b, 0xf6, 0x12, 0x40, 0x66, 0x60, 0x5d, 0xc8, 0x1f, 0x60, 0x65, 0x40, 0x72, 0x37,
+            0x80,
+        ],
+    );
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();

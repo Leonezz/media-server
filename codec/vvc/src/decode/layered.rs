@@ -509,7 +509,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
 
 #[cfg(feature = "decode")]
 enum ColPicBindings<'a> {
-    SharedStrp(i32),
+    NativeStrps([i32; 2]),
     InterLayer(&'a crate::output::VvcSliceReferences<u64>, ColMotion),
 }
 
@@ -541,8 +541,8 @@ fn validate_temporal_field(
     {
         return Err(DecodeError::InconsistentPicture);
     }
-    if let Some(ColPicBindings::SharedStrp(past)) = refs
-        && (past >= col_poc || !field.long_term_pocs().is_empty())
+    if let Some(ColPicBindings::NativeStrps(pocs)) = refs
+        && (pocs.into_iter().any(|poc| poc >= col_poc) || !field.long_term_pocs().is_empty())
     {
         return Err(DecodeError::InconsistentPicture);
     }
@@ -565,8 +565,8 @@ fn validate_temporal_field(
                 diff_pic_order_cnt(col_poc, poc)?;
                 // The second list selection is the collocated block's own
                 // reference. Its slot was bound to an exact PU by the plan.
-                if let Some(ColPicBindings::SharedStrp(past)) = refs
-                    && (index != 0 || poc != past)
+                if let Some(ColPicBindings::NativeStrps(pocs)) = refs
+                    && (index != 0 || poc != pocs[list])
                 {
                     return Err(DecodeError::MissingReference);
                 }
@@ -661,7 +661,7 @@ fn an_inter_layer_field_must_resolve_the_blocks_own_list_and_slot() {
 
 #[cfg(all(test, feature = "decode"))]
 #[test]
-fn a_shared_strp_must_match_both_colpic_slots_and_resolved_pocs() {
+fn each_native_colpic_slot_must_match_its_own_short_term_poc() {
     use oxideav_h266::inter::MotionField;
 
     let mut field = MotionField::new(4, 4);
@@ -673,17 +673,36 @@ fn a_shared_strp_must_match_both_colpic_slots_and_resolved_pocs() {
     cell.ref_idx_l0 = 0;
     cell.ref_idx_l1 = 0;
     field.ref_pocs = vec![(1, 1)];
-    let check = |f: &MotionField| {
-        validate_temporal_field(f, 2, (4, 4), Some(ColPicBindings::SharedStrp(1)))
+    let check = |f: &MotionField, pocs| {
+        validate_temporal_field(f, 2, (4, 4), Some(ColPicBindings::NativeStrps(pocs)))
     };
-    check(&field).unwrap();
-    field.field[0].ref_idx_l1 = 1;
-    assert!(matches!(check(&field), Err(DecodeError::MissingReference)));
-    field.field[0].ref_idx_l1 = 0;
-    for pair in [(0, 1), (1, 2)] {
-        field.ref_pocs[0] = pair;
-        assert!(matches!(check(&field), Err(DecodeError::MissingReference)));
+    check(&field, [1, 1]).unwrap();
+    field.ref_pocs[0] = (0, 1);
+    check(&field, [0, 1]).unwrap();
+    for wrong in [[1, 0], [0, 0], [1, 1]] {
+        assert!(matches!(
+            check(&field, wrong),
+            Err(DecodeError::MissingReference)
+        ));
     }
+    for future in [[2, 1], [0, 2]] {
+        assert!(matches!(
+            check(&field, future),
+            Err(DecodeError::InconsistentPicture)
+        ));
+    }
+    for list in [0, 1] {
+        let cell = &mut field.field[0];
+        cell.ref_idx_l0 = i32::from(list == 0);
+        cell.ref_idx_l1 = i32::from(list == 1);
+        assert!(matches!(
+            check(&field, [0, 1]),
+            Err(DecodeError::MissingReference)
+        ));
+    }
+    field.field[0].pred_flag_l1 = false;
+    field.ref_pocs[0].1 = i32::MIN;
+    check(&field, [0, 1]).unwrap();
 }
 
 #[cfg(all(test, feature = "decode"))]
@@ -890,7 +909,7 @@ impl LayeredDecoder {
                     };
                     Ok::<_, DecodeError>(Stored {
                         layer_id: lower.layer_id(),
-                        shared_strp: None,
+                        native_strps: None,
                         origin: lower.config().reference_geometry().scaling_origin(),
                         picture: ReferencePicture {
                             poc: pic.poc(),
@@ -929,7 +948,7 @@ impl LayeredDecoder {
                     field,
                     poc,
                     pu.config().reference_geometry().coded_size(),
-                    col.shared_strp.map(ColPicBindings::SharedStrp),
+                    col.native_strps.map(ColPicBindings::NativeStrps),
                 )?;
             }
             let picture = recovery.decode(

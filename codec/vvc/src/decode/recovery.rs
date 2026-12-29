@@ -57,17 +57,17 @@ pub(super) struct Stored {
     pub(super) layer_id: VvcLayerId,
     pub(super) picture: ReferencePicture,
     pub(super) origin: [i64; 2],
-    // Original zero-slot binding of both lists, checked against the
+    // Original zero-slot POC of each list, checked against the
     // exported field before this local picture is used as ColPic.
-    pub(super) shared_strp: Option<i32>,
+    pub(super) native_strps: Option<[i32; 2]>,
 }
 
 // §§8.3.2 and 8.5.2.12. Record the producing slice's binding.
 // An absent long-term mark alone cannot identify an STRP.
-fn shared_native_strp<T, R: Copy + Eq>(
+fn native_strps<T, R: Copy + Eq>(
     au: &CodedPicture<'_, T>,
     batch: &VvcOutputBatch<R>,
-) -> Option<i32> {
+) -> Option<[i32; 2]> {
     if au.config().is_independent_layer() || !super::layered::direct_tools(au) {
         return None;
     }
@@ -77,24 +77,29 @@ fn shared_native_strp<T, R: Copy + Eq>(
     let [[a], [b]] = refs.lists.each_ref().map(Vec::as_slice) else {
         return None;
     };
-    let VvcReferenceTarget::ShortTerm(past) = a.target else {
-        return None;
-    };
-    // §7.4.8. The producing slice may itself use TMVP. Its ColPic
-    // must be the same native STRP bound to both zero slots. The
-    // exported vectors still name this slice's own references.
+    // §7.4.8. ColPic is selected by the producing slice. Its own
+    // two prediction slots can refer to different earlier pictures.
     let collocated = match au.slices()[0].collocated_reference(au.picture_header()) {
         None => None,
         Some((list, 0)) => Some(refs.lists[list][0].source),
         _ => return None,
     };
-    (past < batch.poc
-        && refs.collocated == collocated
-        && matches!(a.source, VvcReferenceSource::Picture { poc, .. } if poc == past)
-        && a == b
-        && a.active
-        && a.scale.is_some_and(|s| !s.constraints_active))
-    .then_some(past)
+    if refs.collocated != collocated {
+        return None;
+    }
+    let native = |r: &VvcReferenceBinding<R>| {
+        let VvcReferenceTarget::ShortTerm(past) = r.target else {
+            return None;
+        };
+        (r.active
+            && past < batch.poc
+            && matches!(r.source, VvcReferenceSource::Picture { poc, .. } if poc == past)
+            && r.scale.is_some_and(|s| !s.constraints_active))
+        .then_some(past)
+    };
+    let pocs = [native(a)?, native(b)?];
+    // Equal POCs in this layer must name the same bound picture.
+    (a == b || (pocs[0] != pocs[1] && a.source.id() != b.source.id())).then_some(pocs)
 }
 
 // Keep this AU's borrowed PUs out of the current layer's DPB.
@@ -802,7 +807,7 @@ impl Recovery {
             });
             self.pictures.push(Stored {
                 layer_id: config.layer_id(),
-                shared_strp: shared_native_strp(au, batch),
+                native_strps: native_strps(au, batch),
                 origin: config.reference_geometry().scaling_origin(),
                 picture: ReferencePicture {
                     poc: batch.poc,

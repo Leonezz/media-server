@@ -4575,6 +4575,76 @@ fn native_tmvp_exports_the_immediate_short_term_reference() {
 }
 
 #[test]
+fn native_colpic_uses_each_producing_lists_own_distance() {
+    for (from_l0, hash) in gpm::DISTINCT_TMVP_VTM {
+        let aus = without_suffix_sei(&gpm::distinct_tmvp_chain(from_l0));
+        let producer = aus[2].pictures().nth(2).unwrap();
+        assert_eq!(
+            producer.slices()[0].collocated_reference(producer.picture_header()),
+            Some((usize::from(!from_l0), 0))
+        );
+        let expected = [gpm::SHARED_TMVP_HASHES[0], hash];
+        check_resampled_outputs(&aus, expected, |i, _, top| {
+            if i == 2 {
+                let pair = if from_l0 {
+                    [direct_vector(1)(24, -28), direct_vector(0)(-48, 56)]
+                } else {
+                    [direct_vector(0)(48, -56), direct_vector(1)(-24, 28)]
+                };
+                assert_eq!(top.subblock_at(32, 32), Some(pair));
+            } else if i == 3 {
+                // §8.5.2.12. Const4 reads L0 from (32,32). The two
+                // distances give the same temporal corner (24,−28).
+                for (x, y, dx, dy) in [(16, 16, 3, -7), (28, 28, 21, -25)] {
+                    assert_eq!(
+                        top.subblock_at(x, y),
+                        Some([direct_vector(2)(dx, dy), None])
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn an_extra_active_strp_cannot_alias_a_single_slot_with_the_same_motion() {
+    // VTM 24.0. The same RPL, ColPic and vectors at (32,32).
+    // Only the last CU's ref_idx_l0 changes between the two streams.
+    for (slot, tail) in [(0, [0xa2, 0x69, 0x64]), (1, [0xa3, 0x2a, 0xad])] {
+        let mut data = gpm::shared_tmvp_chain();
+        data.splice(
+            1188..1208,
+            [
+                0xd4, 0x26, 0xca, 0x9d, 0x36, 0xe9, 0x84, 0x90, 0x19, 0x98, 0x17, 0x72, 0x07, 0xd8,
+                0x19, 0x50, 0x1c, 0x8d, 0xe0, 0xf5, 0x4d, 0x2f, 0x4e, 0xf5, 0x3f, 0x1a, 0xe4, 0xd3,
+                0x88,
+            ]
+            .into_iter()
+            .chain(tail),
+        );
+        let aus = without_suffix_sei(&data);
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        for au in &aus[..2] {
+            decoder.decode_without_block_maps(au).unwrap();
+        }
+        let pictures = decoder.decode(&aus[2]).unwrap();
+        let map = pictures[2].as_ref().unwrap().block_map().unwrap();
+        let mv = Translation {
+            ref_idx: slot,
+            ..direct_vector(usize::from(1 - slot))(48, -56).unwrap()
+        };
+        assert_eq!(
+            map.at(32, 32).unwrap().motion,
+            InterMotion::Translational([Some(mv), direct_vector(1)(-24, 28)])
+        );
+        assert!(matches!(
+            failure(decoder.decode(&aus[3]), Some(2)),
+            DecodeError::Unsupported("mixed inter-layer subblock merge")
+        ));
+    }
+}
+
+#[test]
 fn a_repeated_strp_in_the_producing_slice_cannot_alias_slot_zero() {
     let mut data = gpm::shared_tmvp_chain();
     let good = without_suffix_sei(&data);
