@@ -14,6 +14,8 @@ const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
 pub(super) mod acquisition;
 use acquisition::VvcMultiviewAcquisitionInfo;
+pub(super) mod annotated_regions;
+use annotated_regions::VvcAnnotatedRegions;
 pub(super) mod depth;
 use depth::{VvcDepthRepresentationInfo, VvcDepthRepresentationType};
 mod subpicture;
@@ -47,6 +49,7 @@ pub use picture_timing::{
     VvcPtAlternativeCpb, VvcPtDecodingUnit, VvcPtDuCpb, VvcPtSublayer,
 };
 mod repetition;
+mod text;
 pub use nesting::{Timing as VvcSeiTiming, VvcScalableNesting};
 pub use repetition::{VvcDependentRap, VvcNestingTargets, VvcSeiTimingGroup};
 pub(super) mod prefix;
@@ -355,6 +358,8 @@ pub enum VvcSeiPayload {
     DepthRepresentationInfo(VvcDepthRepresentationInfo),
     MultiviewAcquisitionInfo(VvcMultiviewAcquisitionInfo),
     MultiviewViewPosition(VvcMultiviewViewPosition),
+    /// None cancels the prior label assignments, tracked objects and bounding boxes.
+    AnnotatedRegions(Option<VvcAnnotatedRegions>),
     /// None cancels the previous object mask information in output order.
     ObjectMaskInfo(Option<VvcObjectMaskInfo>),
     /// None cancels the prior sample aspect ratio.
@@ -403,6 +408,7 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::ScalabilityDimensionInfo(sdi)) => sdi.retained_heap_bytes(),
         SeiData::Codec(VvcSeiPayload::MultiviewAcquisitionInfo(mai)) => mai.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => mvp.view_position.len(),
+        SeiData::Codec(VvcSeiPayload::AnnotatedRegions(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
@@ -570,7 +576,7 @@ impl VvcSei {
             (Prefix, 155) => "regionwise_packing",
             (Prefix, 156) => "omni_viewport",
             (Prefix, manifest::PREFIX_INDICATION) => return VvcPayloadSyntax::PrefixIndication,
-            (Prefix, 202) => "annotated_regions",
+            (Prefix, 202) => return VvcPayloadSyntax::AnnotatedRegions,
             (Prefix, 207) => return VvcPayloadSyntax::ConstrainedRasl,
             (Prefix, 209) => "vdi_sei_envelope",
             (_, 210) => "nn_post_filter_characteristics",
@@ -598,6 +604,7 @@ impl VvcSei {
 #[derive(Clone, Copy)]
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
+    AnnotatedRegions,
     ObjectMaskInfo,
     PrefixIndication,
     Filler,
@@ -619,6 +626,7 @@ impl VvcPayloadSyntax {
     fn label(self) -> &'static str {
         match self {
             Self::Prefix(syntax) => syntax.label(),
+            Self::AnnotatedRegions => VvcAnnotatedRegions::SCHEMA.name(),
             Self::ObjectMaskInfo => VvcObjectMaskInfo::SCHEMA.name(),
             Self::PrefixIndication => VvcSeiPrefixIndication::SCHEMA.name(),
             Self::Filler => Filler::SCHEMA.name(),
@@ -655,6 +663,13 @@ impl VvcPayloadSyntax {
                 };
                 (SeiData::Codec(value), tail)
             }
+            Self::AnnotatedRegions => (
+                SeiData::Codec(VvcSeiPayload::AnnotatedRegions(c.scope(
+                    VvcAnnotatedRegions::SCHEMA.root,
+                    VvcAnnotatedRegions::decode,
+                )?)),
+                Extension,
+            ),
             Self::ObjectMaskInfo => (
                 SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(
                     c.scope(VvcObjectMaskInfo::SCHEMA.root, VvcObjectMaskInfo::decode)?,

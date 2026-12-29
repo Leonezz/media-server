@@ -1,50 +1,14 @@
 //! H.274 §8.33. The association of each mask picture with an SDI layer
 //! requires the active CVS. Output-order inheritance is not part of parsing.
-use super::MAX_SEI_DETAIL_HEAP_BYTES;
-use crate::SeiReader;
-use wire_codec::{
-    BitCursor, BitRead, FieldSpec, SyntaxValue, WireCodecError, WireCodecResult, WireSchema,
+use super::{
+    MAX_SEI_DETAIL_HEAP_BYTES,
+    text::{Text, TextCursor},
 };
+use wire_codec::{BitCursor, WireCodecError, WireCodecResult, WireSchema};
 
 // Eq. (110) iterates associations, including repeated primary indices.
 // For P primary layers the SDI supplies at most P * (64 - P) entries.
 const MAX_MASK_PICTURES: usize = 32 * 32;
-const MAX_TEXT_BYTES: usize = 255;
-
-// st(v) is one syntax element, including the terminating zero. D.9 prefixes
-// use the same reader and may not stop in the middle of the string.
-pub(super) trait MaskCursor: BitCursor {
-    fn mask_text(&mut self, field: FieldSpec, language: bool) -> WireCodecResult<Box<str>>;
-}
-
-impl MaskCursor for SeiReader<'_> {
-    fn mask_text(&mut self, field: FieldSpec, language: bool) -> WireCodecResult<Box<str>> {
-        self.byte_field(
-            field,
-            |b| text(b, language),
-            |s, _| (SyntaxValue::Text(s.to_string().into()), None),
-        )
-    }
-}
-
-pub(super) fn text(b: &mut impl BitRead, language: bool) -> WireCodecResult<Box<str>> {
-    let mut bytes = [0; MAX_TEXT_BYTES];
-    for len in 0..=MAX_TEXT_BYTES {
-        let byte = b.read_u8(8)?;
-        if byte == 0 {
-            let text = std::str::from_utf8(&bytes[..len])
-                .map_err(|_| WireCodecError::InvalidData("invalid UTF-8 in OMI text"))?;
-            if language && !wire_codec::language::is_well_formed(text) {
-                return Err(WireCodecError::InvalidData("invalid OMI language tag"));
-            }
-            return Ok(text.into());
-        }
-        *bytes
-            .get_mut(len)
-            .ok_or(WireCodecError::InvalidData("OMI text exceeds 255 bytes"))? = byte;
-    }
-    unreachable!()
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcObjectMaskLabels {
@@ -188,24 +152,6 @@ pub struct VvcObjectMaskRect {
     pub omi_mask_height_minus1: u16,
 }
 
-fn align(
-    b: &mut impl BitCursor,
-    scope: wire_codec::ScopeSpec,
-    zero: FieldSpec,
-) -> WireCodecResult<()> {
-    let mut index = 0;
-    while !b.is_byte_aligned() {
-        b.scope_indexed(scope, index, |b| {
-            b.try_map_bit(zero, |v| {
-                (!v).then_some(())
-                    .ok_or(WireCodecError::InvalidData("nonzero OMI alignment bit"))
-            })
-        })?;
-        index += 1;
-    }
-    Ok(())
-}
-
 impl VvcObjectMaskInfo {
     pub(super) fn summary(&self) -> VvcObjectMaskSummary {
         VvcObjectMaskSummary {
@@ -223,7 +169,7 @@ impl VvcObjectMaskInfo {
         }
     }
 
-    pub(super) fn decode(b: &mut impl MaskCursor) -> WireCodecResult<Option<Self>> {
+    pub(super) fn decode(b: &mut impl TextCursor) -> WireCodecResult<Option<Self>> {
         let f = Self::F;
         if b.bit(f.omi_cancel_flag)? {
             return Ok(None);
@@ -258,8 +204,12 @@ impl VvcObjectMaskInfo {
         let omi_mask_label_language = if !b.bit(f.omi_mask_label_info_present_flag)? {
             VvcObjectMaskLabels::Absent
         } else if b.bit(f.omi_mask_label_language_present_flag)? {
-            align(b, f.language_alignment, f.omi_bit_equal_to_zero_a)?;
-            VvcObjectMaskLabels::Language(b.mask_text(f.omi_mask_label_language, true)?)
+            VvcObjectMaskLabels::Language(Text::MaskLanguage.aligned(
+                b,
+                f.language_alignment,
+                f.omi_bit_equal_to_zero_a,
+                f.omi_mask_label_language,
+            )?)
         } else {
             VvcObjectMaskLabels::UnspecifiedLanguage
         };
@@ -288,7 +238,7 @@ impl VvcObjectMaskInfo {
 
     fn read_picture(
         &self,
-        b: &mut impl MaskCursor,
+        b: &mut impl TextCursor,
         budget: &mut usize,
     ) -> WireCodecResult<Option<VvcObjectMaskPicture>> {
         let f = VvcObjectMaskPicture::F;
@@ -348,7 +298,7 @@ impl VvcObjectMaskInfo {
 
     fn read_mask(
         &self,
-        b: &mut impl MaskCursor,
+        b: &mut impl TextCursor,
         state: &mut MaskState,
     ) -> WireCodecResult<VvcObjectMask> {
         let f = VvcObjectMask::F;
@@ -400,8 +350,12 @@ impl VvcObjectMaskInfo {
         let omi_mask_label = if self.omi_mask_label_language == VvcObjectMaskLabels::Absent {
             None
         } else {
-            align(b, f.label_alignment, f.omi_bit_equal_to_zero_b)?;
-            Some(b.mask_text(f.omi_mask_label, false)?)
+            Some(Text::MaskLabel.aligned(
+                b,
+                f.label_alignment,
+                f.omi_bit_equal_to_zero_b,
+                f.omi_mask_label,
+            )?)
         };
         Ok(VvcObjectMask {
             omi_mask_id,

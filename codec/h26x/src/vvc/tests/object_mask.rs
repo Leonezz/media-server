@@ -146,37 +146,11 @@ fn object_mask_syntax_is_shared_by_prefix_suffix_and_nesting() {
 }
 
 fn frame(body: &[u8]) -> Vec<u8> {
-    let mut msg = vec![217];
-    msg.resize(1 + body.len() / 255, 255);
-    msg.push((body.len() % 255) as u8);
-    msg.extend(body);
-    msg.extend([147, 1, 18, 0x80]);
-    rbsp_vec_to_ebsp_bytes(msg).to_vec()
+    frame_then_transfer(217, body)
 }
 
 fn invalid(body: &[u8], path: &str, truncated: bool) {
-    let report = inspect(Prefix, &frame(body));
-    let values = report.parsed.unwrap();
-    assert!(
-        matches!(codec(&values, 0), VvcSeiPayload::Invalid(_)),
-        "{path}"
-    );
-    assert!(matches!(
-        codec(&values, 1),
-        VvcSeiPayload::AlternativeTransfer(_)
-    ));
-    let field = node(&report.tree, path);
-    assert_eq!(
-        field.status,
-        if truncated {
-            NodeStatus::Truncated
-        } else {
-            NodeStatus::Invalid
-        },
-        "{path}"
-    );
-    assert_eq!(report.tree.diagnostics[0].node_id, field.id);
-    assert_eq!(report.tree.diagnostics[0].span, field.span);
+    malformed_field(217, body, path, truncated)
 }
 
 #[test]
@@ -270,21 +244,7 @@ fn object_mask_prefixes_cannot_split_a_label_or_a_language_tag() {
         (211, true),
         (212, false),
     ] {
-        let n = u8::div_ceil(bits, 8);
-        let mut raw = vec![201, 5 + n, 0, 217, 0, 0, bits - 1];
-        raw.extend(&body[..usize::from(n)]);
-        if !bits.is_multiple_of(8) {
-            *raw.last_mut().unwrap() |= u8::MAX >> (bits % 8);
-        }
-        raw.push(0x80);
-        let values = inspect(Prefix, &rbsp_vec_to_ebsp_bytes(raw))
-            .parsed
-            .unwrap();
-        assert_eq!(
-            matches!(codec(&values, 0), VvcSeiPayload::PrefixIndication(_)),
-            expected,
-            "{bits}"
-        );
+        check_prefix(217, &body, bits, expected);
     }
 }
 

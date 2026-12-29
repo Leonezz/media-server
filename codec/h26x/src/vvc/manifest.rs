@@ -277,9 +277,13 @@ impl BitRead for PrefixReader<'_> {
 
 impl BitCursor for PrefixReader<'_> {}
 
-impl super::object_mask::MaskCursor for PrefixReader<'_> {
-    fn mask_text(&mut self, _: wire_codec::FieldSpec, language: bool) -> WireCodecResult<Box<str>> {
-        self.element(|b| super::object_mask::text(b, language))
+impl super::text::TextCursor for PrefixReader<'_> {
+    fn sei_text(
+        &mut self,
+        _: wire_codec::FieldSpec,
+        text: super::text::Text,
+    ) -> WireCodecResult<Box<str>> {
+        self.element(|b| text.read(b))
     }
 }
 
@@ -343,6 +347,7 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     };
     let invalid = WireCodecError::InvalidData("SEI prefix does not end on a syntax element");
     let result = match placement.syntax(kind) {
+        VvcPayloadSyntax::AnnotatedRegions => super::VvcAnnotatedRegions::decode(&mut b).map(drop),
         VvcPayloadSyntax::ObjectMaskInfo => super::VvcObjectMaskInfo::decode(&mut b).map(drop),
         VvcPayloadSyntax::PrefixIndication => indication_prefix(&mut b),
         VvcPayloadSyntax::ScalableNesting(_) => nesting_prefix(&mut b, data),

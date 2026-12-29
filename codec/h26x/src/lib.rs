@@ -11,6 +11,10 @@ pub use vvc::acquisition::{
     VvcCameraExponent, VvcExtrinsicParameters, VvcExtrinsicRow, VvcExtrinsicView,
     VvcIntrinsicParameters, VvcIntrinsicView, VvcMultiviewAcquisitionInfo, VvcRotationElement,
 };
+pub use vvc::annotated_regions::{
+    VvcAnnotatedRegions, VvcRegionBox, VvcRegionBoxUpdate, VvcRegionLabel, VvcRegionLabels,
+    VvcRegionObject, VvcRegionUpdate,
+};
 pub use vvc::depth::{
     VvcDepthElement, VvcDepthExponent, VvcDepthParameter, VvcDepthRepresentationInfo,
     VvcDepthRepresentationType,
