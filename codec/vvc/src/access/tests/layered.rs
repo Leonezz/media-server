@@ -6,6 +6,99 @@ const ILRP: &[u8] = include_bytes!("../../../tests/vtm-ilrp.vvc");
 const SPATIAL: &[u8] = include_bytes!("../../../tests/vtm-spatial.vvc");
 
 #[test]
+fn parameter_sets_must_precede_the_ph_and_first_vcl_even_before_projection() {
+    let nals = two_slices();
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for i in [3, 4] {
+        for (tag, n) in nals[..i].iter().enumerate() {
+            assert!(splitter.push(n.clone(), tag).unwrap().is_none());
+        }
+        let mut at = None;
+        let mut push = |n: &VvcNalUnit, tag| {
+            splitter.push_tracked(n.clone(), tag, |&t| at = Some(t), Err, |_| {})
+        };
+        let result = if i == 3 {
+            push(&nals[0], 10)
+        } else {
+            // This SEI might belong to this picture. Only the following
+            // slice proves that the SPS did not start a new PU.
+            push(&nal(VvcNaluType::PrefixSeiNut, &[1, 1, 0xe0, 0x80]), 9).unwrap();
+            push(&nals[0], 10).unwrap();
+            push(&nals[i], i)
+        };
+        assert!(matches!(result, Err(VvcCodecError::InvalidPicture { .. })));
+        assert_eq!(at, Some(10));
+    }
+    // A legal prefix SEI between slices survives in the same PU.
+    for (i, n) in nals.iter().enumerate() {
+        if i == 4 {
+            splitter
+                .push(nal(VvcNaluType::PrefixSeiNut, &[1, 1, 0xe0, 0x80]), 9)
+                .unwrap();
+        }
+        splitter.push(n.clone(), i).unwrap();
+    }
+    let au = splitter.finish().unwrap().unwrap();
+    assert_eq!(au.units()[4].1, 9);
+    assert_eq!(au.units().len(), nals.len() + 1);
+}
+
+#[test]
+fn all_layers_share_sps_ids_until_an_entire_au_starts_a_cvs() {
+    let stream = VvcAnnexB::decode_exact(GROUPED).unwrap();
+    let units = stream.units();
+    // Spare SPS 15 is never referenced by either layer. Use each layer's
+    // parameter set to exercise both the high ID and distinct layer headers.
+    let spare = |index: usize| edited(&units[index].nal, |v| v[0] |= 0xf0);
+    let first = spare(3);
+    let other = spare(8);
+    assert_ne!(first.payload(), other.payload());
+    for second_au in [false, true] {
+        for same in [true, false] {
+            let mut splitter = VvcAccessUnitSplitter::default();
+            // POC 0 has two IDRs. At POC 1 keep the base-layer TRAIL
+            // and issue an IDR only in the upper layer (PPS 1, 8-bit LSB).
+            let (insertion, end) = if second_au { (16, 17) } else { (8, 13) };
+            let mut original = None;
+            for (i, n) in units[..end].iter().enumerate() {
+                if i == 3 {
+                    splitter.push(first.clone(), 30).unwrap();
+                }
+                if i == insertion {
+                    splitter
+                        .push(if same { first.clone() } else { other.clone() }, 40)
+                        .unwrap();
+                }
+                let n = if i == 16 {
+                    edited(&units[11].nal, |payload| payload[1] = 1)
+                } else {
+                    n.nal.clone()
+                };
+                if let Some(au) = splitter.push(n, i).unwrap() {
+                    assert!(second_au && au.starts_cvs());
+                }
+            }
+            let result = splitter.finish_tracked(|&t| original = Some(t), Err, |_| {});
+            if same {
+                let au = result.unwrap().unwrap();
+                assert_eq!(au.starts_cvs(), !second_au);
+                assert_eq!(au.pictures.len(), 2);
+                assert_eq!(au.pictures[0].clvss, !second_au);
+                assert!(au.pictures[1].clvss);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(VvcCodecError::InvalidPicture {
+                        reason: "conflicting SPS in one CVS"
+                    })
+                ));
+                assert_eq!(original, Some(40));
+            }
+        }
+    }
+}
+
+#[test]
 fn physical_eob_commits_the_complete_au_and_rejects_every_trailing_nal() {
     let nals = vtm();
     let mut splitter = VvcAccessUnitSplitter::default();

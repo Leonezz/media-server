@@ -269,7 +269,7 @@ fn at_tid(bytes: Vec<u8>, tid: u8) -> AnalysisSession {
         .unwrap()
 }
 
-fn sole_opi_error(s: &AnalysisSession, record: usize, range: &str) {
+fn sole_assembly_error(s: &AnalysisSession, record: usize, range: &str) {
     assert_eq!(s.diagnostics.len(), 1, "{:?}", s.diagnostics);
     let issue = &s.diagnostics[0];
     assert_eq!(issue.code, "VVC_ASSEMBLY_INVALID");
@@ -277,6 +277,66 @@ fn sole_opi_error(s: &AnalysisSession, record: usize, range: &str) {
     assert_eq!(issue.packet_id, Some(s.packets[record].id));
     assert!(issue.detail.contains(range), "{}", issue.detail);
     assert!(s.sub_units[record].label.contains(" (assembly:"));
+}
+
+#[test]
+fn deferred_sps_conflict_keeps_its_physical_source_and_the_next_group() {
+    // The first SPS packet is 117 bytes. POC 0 ends at 1830. Both VTM
+    // pictures still use SPS 0. Insert unreferenced SPS 1 before the PPS,
+    // then repeat or redefine it between the P picture's AUD and PH.
+    let left = include_bytes!("../../../../codec/vvc/tests/vtm-subpic-half-left.vvc");
+    let right = include_bytes!("../../../../codec/vvc/tests/vtm-subpic-half-right.vvc");
+    let spare = |data: &[u8]| {
+        let mut sps = data[..117].to_vec();
+        sps[6] |= 0x10;
+        sps
+    };
+    let first = [&left[..117], &spare(left), &left[117..1830]].concat();
+    let aud = &[0, 0, 0, 1, 0, 0xa1, 0x18][..];
+    let idr = [&[0, 0, 0, 1, 0, 0xa1, 0x88][..], &left[..1830]].concat();
+    for conflict in [false, true] {
+        let sps = spare(if conflict { right } else { left });
+        for tail in [&[][..], &idr] {
+            let bytes = [first.as_slice(), aud, &sps, &left[1830..], tail].concat();
+            for s in [raw(bytes.clone()), at_tid(bytes, 0)] {
+                let frames = assemblies(&s).unwrap().frames();
+                assert_eq!(frames[0].group, 0..7);
+                assert_eq!(s.packets[8].byte_range, 1954..2071);
+                assert_eq!(s.sub_units[8].byte_range, 1958..2071);
+                if conflict {
+                    sole_assembly_error(&s, 8, "bytes 1958..2071");
+                    assert!(!s.sub_units[12].label.contains(" (assembly:"));
+                } else {
+                    assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
+                    assert_eq!(frames[1].group, 7..13);
+                }
+                assert_eq!(
+                    frames.len(),
+                    1 + usize::from(!conflict) + usize::from(!tail.is_empty())
+                );
+                if !tail.is_empty() {
+                    let last = frames.last().unwrap();
+                    assert_eq!(last.group, 13..20);
+                    assert_eq!(s.presentation().restart(last.record), Restart::Candidate);
+                }
+            }
+        }
+    }
+
+    // The RADL after a second IDR leaves a provisional inherited Htid
+    // conflict. That earlier source must not absorb the next CRA's SPS error.
+    let d = refresh::VVENC;
+    let bytes = [
+        inherited_stream(0).as_slice(),
+        &spare(left),
+        &d[..761],
+        &spare(right),
+        &d[refresh::CRA_START..3083],
+    ]
+    .concat();
+    for s in [raw(bytes.clone()), at_tid(bytes, 1)] {
+        sole_assembly_error(&s, 13, "bytes 1912..2025");
+    }
 }
 
 #[test]
@@ -299,7 +359,7 @@ fn only_a_late_opi_in_the_same_cvs_can_resolve_an_inherited_conflict() {
                 } else {
                     // No pending output, replay state or references from
                     // the broken CVS can be inherited by this new IDR.
-                    sole_opi_error(&s, 11, "bytes 1514..1791");
+                    sole_assembly_error(&s, 11, "bytes 1514..1791");
                     let graph = s.presentation();
                     assert_eq!(graph.restart(current), Restart::Candidate);
                     assert!(s.picture_references(current).unwrap().dpb.before.is_empty());
@@ -327,7 +387,7 @@ fn an_opi_error_preserves_validated_slots_but_a_damaged_nal_does_not() {
             let frames = assemblies(&s).unwrap().frames();
             let idr = s.frames[s.frames.len() - 2].id;
             if gap.is_empty() {
-                sole_opi_error(&s, 11, "bytes 1514..1791");
+                sole_assembly_error(&s, 11, "bytes 1514..1791");
                 let last = frames.last().unwrap();
                 assert_eq!(last.record, idr);
                 assert_eq!(s.presentation().restart(idr), Restart::Candidate);
@@ -368,7 +428,7 @@ fn terminal_conflicts_refer_to_the_first_radl_even_when_the_last_au_is_buffered(
                 );
             }
             for s in [raw(bytes.clone()), at_tid(bytes, tid)] {
-                sole_opi_error(&s, 11, "bytes 1514..1791");
+                sole_assembly_error(&s, 11, "bytes 1514..1791");
                 assert_eq!(assemblies(&s).unwrap().frames().len(), committed);
             }
         }
@@ -383,7 +443,7 @@ fn inherited_ols_failure_names_the_excluded_layer_vcl() {
     for bytes in [with_eob(&bytes), bytes] {
         let s = raw(bytes);
         assert_eq!(s.presentation().pictures().len(), 1);
-        sole_opi_error(&s, 21, "bytes 955..1071");
+        sole_assembly_error(&s, 21, "bytes 955..1071");
     }
 }
 

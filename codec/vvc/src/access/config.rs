@@ -93,10 +93,46 @@ impl Slot {
     }
 }
 
+// §7.4.3.4. All layers share the four-bit SPS ID space, including SPSs
+// never activated by a PH. Record the result of the existing slot comparison
+// before replacing its bytes. The following VCL may start a new CVS.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SpsUpdates {
+    received: u16,
+    changed: u16,
+}
+
+impl SpsUpdates {
+    pub(super) fn check<T>(
+        self,
+        seen_in_cvs: &mut u16,
+        units: &[(VvcNalUnit, T)],
+        at: impl FnOnce(&T),
+    ) -> VvcCodecResult<()> {
+        let conflicts = self.changed & *seen_in_cvs;
+        if conflicts != 0 {
+            // Only a failure has to revisit the source tags. Report the
+            // first offending NAL in delivery order, not the lowest ID.
+            let (_, tag) = units
+                .iter()
+                .find(|(n, _)| {
+                    matches!(n.syntax(), VvcSyntax::Sps(s)
+                        if conflicts & (1 << s.sps_seq_parameter_set_id) != 0)
+                })
+                .expect("SPS update belongs to this PU");
+            at(tag);
+            return Err(VvcCodecError::picture("conflicting SPS in one CVS"));
+        }
+        *seen_in_cvs |= self.received;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ParameterSets {
     slots: Vec<(Slot, VvcNalUnit)>,
     seen_in_picture: Vec<(Slot, VvcNaluType)>,
+    pub(super) sps_updates: SpsUpdates,
     bytes: usize,
     active: Option<VvcConfig>,
 }
@@ -121,6 +157,7 @@ impl ParameterSets {
 
     pub(super) fn next_picture(&mut self) {
         self.seen_in_picture.clear();
+        self.sps_updates = SpsUpdates::default();
     }
 
     pub(super) fn contains(&self, slot: Slot) -> bool {
@@ -136,6 +173,9 @@ impl ParameterSets {
         if !repeated {
             self.seen_in_picture.push(key);
         }
+        if let Slot::Sps(id) = slot {
+            self.sps_updates.received |= 1 << id;
+        }
         let prior = self.slots.iter_mut().find(|(key, _)| *key == slot);
         if let Some((_, existing)) = &prior {
             let vps = matches!(slot, Slot::Vps(_));
@@ -146,6 +186,9 @@ impl ParameterSets {
                 return Err(VvcCodecError::picture(
                     "conflicting parameter sets in one picture",
                 ));
+            }
+            if let Slot::Sps(id) = slot {
+                self.sps_updates.changed |= 1 << id;
             }
         }
         let bytes =

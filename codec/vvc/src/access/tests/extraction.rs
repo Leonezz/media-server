@@ -356,6 +356,7 @@ fn late_opi_replaces_an_inherited_limit_for_the_whole_cvs_but_not_the_decode_tar
 
 #[test]
 fn tracked_boundaries_keep_the_next_idr_and_report_only_terminal_opi_sources() {
+    let no_sps = |_: &usize| panic!("no SPS redefinition");
     let d = include_bytes!("../../../tests/vvenc-cra.vvc");
     let low = &[0, 0, 0, 1, 0, 0x61, 0x4a][..];
     let input = [&d[..480], low, &d[2540..3083], &d[..761]].concat();
@@ -376,9 +377,9 @@ fn tracked_boundaries_keep_the_next_idr_and_report_only_terminal_opi_sources() {
         let terminal = |tag: Option<&usize>| source = tag.copied();
         let result = if let Some(kind) = end {
             reader.push(nal(kind, &[]), following).unwrap();
-            reader.finish_before_tracked(&idr[0].nal, Err, terminal)
+            reader.finish_before_tracked(&idr[0].nal, no_sps, Err, terminal)
         } else {
-            reader.finish_tracked(Err, terminal)
+            reader.finish_tracked(no_sps, Err, terminal)
         };
         assert!(result.is_err());
         assert_eq!(source, Some(radl.packet.start));
@@ -393,7 +394,7 @@ fn tracked_boundaries_keep_the_next_idr_and_report_only_terminal_opi_sources() {
     let mut called = false;
     assert!(
         no_buffer
-            .finish_tracked(Err, |tag| {
+            .finish_tracked(no_sps, Err, |tag| {
                 assert!(tag.is_none());
                 called = true;
             })
@@ -424,9 +425,10 @@ fn tracked_boundaries_keep_the_next_idr_and_report_only_terminal_opi_sources() {
             Ok(())
         };
         let idr = if eof {
-            reader.finish_tracked(previous, |_| panic!("previous CVS only"))
+            reader.finish_tracked(no_sps, previous, |_| panic!("previous CVS only"))
         } else {
-            reader.finish_before_tracked(&radl.nal, previous, |_| panic!("previous CVS only"))
+            reader
+                .finish_before_tracked(&radl.nal, no_sps, previous, |_| panic!("previous CVS only"))
         };
         let idr = idr.unwrap().unwrap();
         assert_eq!(idr.random_access(), VvcRandomAccess::Idr);
@@ -438,7 +440,11 @@ fn tracked_boundaries_keep_the_next_idr_and_report_only_terminal_opi_sources() {
     incomplete.push(idr[0].nal.clone(), ()).unwrap();
     assert!(
         incomplete
-            .finish_tracked(Err, |_| panic!("missing picture"))
+            .finish_tracked(
+                |_| panic!("no SPS redefinition"),
+                Err,
+                |_| panic!("missing picture")
+            )
             .is_err()
     );
 }

@@ -2,8 +2,8 @@
 //! OLS projection. A dependent layer can inherit the complete AU POC.
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
-    assembler::check_au_size,
-    config::{ParameterSets, Slot, same_vps_content},
+    assembler::{check_after_ph, check_au_size},
+    config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
     operating_point::OperatingInfo,
     picture::OrderSyntax,
@@ -34,6 +34,7 @@ struct Picture {
 #[derive(Clone, Copy)]
 pub(super) struct PhysicalPu {
     pub start: usize,
+    sps_updates: SpsUpdates,
     pub layer: VvcLayerId,
     pub temporal_id: u8,
     pub kind: VvcNaluType,
@@ -122,6 +123,7 @@ struct PhysicalPictures {
 #[derive(Default)]
 struct SourceSequence {
     info: OperatingInfo,
+    sps_in_cvs: u16,
     layers: u64,
     require_clvss: u64,
     vps: Option<VvcNalUnit>,
@@ -174,6 +176,15 @@ impl SourceSequence {
         });
         if !starts_cvs && self.layers == 0 {
             return Err(VvcCodecError::picture("missing initial CVSS AU"));
+        }
+        // An individual layer's CLVSS does not reset other layers' SPSs.
+        // Check the physical PU order before an OLS can discard any of them.
+        if starts_cvs {
+            self.sps_in_cvs = 0;
+        }
+        for pu in &pictures {
+            pu.sps_updates
+                .check(&mut self.sps_in_cvs, &units[pu.start..], &mut *at)?;
         }
         let previous = self.info.declared_ols();
         let checked = if starts_cvs {
@@ -493,6 +504,9 @@ impl<T> VvcAccessUnitSplitter<T> {
                 self.candidate
                     .get_or_insert((self.pending.len(), self.bytes));
             }
+            if self.standalone.is_some() {
+                check_after_ph(kind)?;
+            }
             if matches!(kind, VpsNut | SpsNut | PpsNut) {
                 self.sets.insert(&nal)?;
                 if let VvcSyntax::Sps(s) = nal.syntax() {
@@ -551,6 +565,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
+                        sps_updates: self.sets.sps_updates,
                         start: if self.pictures.is_some() {
                             self.candidate
                                 .map_or(self.pending.len(), |(index, _)| index)
@@ -592,6 +607,15 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     self.previous = Some(picture);
                     self.sets.next_picture();
+                } else if let Some((start, _)) = self.candidate
+                    && let Some((_, source)) = self.pending[start..].iter().find(|(n, _)| {
+                        !n.must_discard() && n.header().nal_unit_type.is_au_prefix(false)
+                    })
+                {
+                    // A continuation slice rules out a new PU. Only prefix
+                    // SEI and UNSPEC_28/29 may also occur between slices.
+                    at(source);
+                    return Err(VvcCodecError::picture("picture prefix between slices"));
                 }
                 let picture = self
                     .previous

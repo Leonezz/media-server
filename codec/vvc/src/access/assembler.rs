@@ -483,6 +483,15 @@ pub(super) fn aud_nal(
     VvcNalUnit::try_new(header, writer.into_ebsp_bytes())
 }
 
+// §7.4.2.4.4. A standalone PH references the preceding parameter slots.
+pub(super) fn check_after_ph(kind: VvcNaluType) -> VvcCodecResult<()> {
+    use VvcNaluType::*;
+    if matches!(kind, DciNut | VpsNut | SpsNut | PpsNut) {
+        return Err(VvcCodecError::picture("parameter set or DCI after PH"));
+    }
+    Ok(())
+}
+
 pub(super) fn check_au_size(count: usize, bytes: usize) -> VvcCodecResult<()> {
     for (value, max) in [
         (count, MAX_ANNEX_B_UNITS),
@@ -515,6 +524,7 @@ enum Sequence {
 #[derive(Clone)]
 pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
+    sps_in_cvs: u16,
     last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
     operating: OperatingState,
@@ -530,6 +540,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
     fn default() -> Self {
         Self {
             sets: ParameterSets::default(),
+            sps_in_cvs: 0,
             last: None,
             sequence: Sequence::Start,
             operating: OperatingState::default(),
@@ -636,14 +647,15 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// valid prefix even if the following `push` fails on the new picture.
     /// Callers handling atomic samples can use `push` alone.
     pub fn finish_before(&mut self, next: &VvcNalUnit) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.finish_before_tracked(next, Err, |_| {})
+        self.finish_before_tracked(next, |_| {}, Err, |_| {})
     }
 
-    /// As [Self::finish_before], with separate attribution for a previous
-    /// CVS and for an EOS or EOB in the buffered AU. See [Self::finish_tracked].
+    /// As [Self::finish_before], with the source callbacks described in
+    /// [Self::finish_tracked]. The delimiter is never the deferred source.
     pub fn finish_before_tracked(
         &mut self,
         next: &VvcNalUnit,
+        at: impl FnOnce(&T),
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
         terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
@@ -654,7 +666,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     || (kind.is_vcl() && next.picture_header().is_some())
             });
         if boundary {
-            self.flush(false, previous, terminal)
+            self.flush(false, at, previous, terminal)
                 .inspect_err(|_| self.reset())
         } else {
             Ok(None)
@@ -664,9 +676,11 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// Finish the bitstream, including inherited OPI restrictions that
     /// could still have been replaced by a late OPI in the last CVS.
     pub fn finish(&mut self) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.finish_tracked(Err, |_| {})
+        self.finish_tracked(|_| {}, Err, |_| {})
     }
 
+    /// `at` identifies the exact buffered SPS if the CVS boundary confirms
+    /// a redefinition. Its source is independent of any pending OPI error.
     /// `previous` can report an earlier CVS conflict and accept a new
     /// CVS as in [Self::finish_access_unit_tracked]. Only a final OPI
     /// conflict in the current CVS calls `terminal`, then returns the
@@ -674,10 +688,11 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// Prefer the first source already retained for a pending conflict.
     pub fn finish_tracked(
         &mut self,
+        at: impl FnOnce(&T),
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
         terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.flush(true, previous, terminal)
+        self.flush(true, at, previous, terminal)
             .inspect_err(|_| self.reset())
     }
 
@@ -695,7 +710,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         &mut self,
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.flush(false, previous, |_| {})
+        self.flush(false, |_| {}, previous, |_| {})
             .inspect_err(|_| self.reset())
     }
 
@@ -708,6 +723,7 @@ impl<T> VvcAccessUnitAssembler<T> {
     fn flush(
         &mut self,
         end_of_input: bool,
+        at: impl FnOnce(&T),
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
         terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
@@ -723,6 +739,12 @@ impl<T> VvcAccessUnitAssembler<T> {
         let kind = picture.header.nal_unit_type;
         let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
             || (!picture.mixed() && kind.is_idr());
+        if start {
+            self.sps_in_cvs = 0;
+        }
+        self.sets
+            .sps_updates
+            .check(&mut self.sps_in_cvs, &self.units, at)?;
         let refresh = !picture.mixed() && (kind.is_irap() || kind == VvcNaluType::GdrNut);
         let operating_point = self.operating.select(
             &picture.config,
@@ -825,6 +847,9 @@ impl<T> VvcAccessUnitAssembler<T> {
         }
         self.bytes += nal.encoded_len();
         check_au_size(self.units.len() + 1, self.bytes)?;
+        if self.standalone.is_some() {
+            check_after_ph(kind)?;
+        }
         match kind {
             AudNut if !self.units.is_empty() => {
                 return Err(VvcCodecError::picture("AUD must be first"));
@@ -833,9 +858,6 @@ impl<T> VvcAccessUnitAssembler<T> {
                 return Err(VvcCodecError::picture(
                     "OPI must be first after optional AUD",
                 ));
-            }
-            DciNut | VpsNut | SpsNut | PpsNut if self.standalone.is_some() => {
-                return Err(VvcCodecError::picture("parameter set or DCI after PH"));
             }
             PhNut => {
                 if self.standalone.replace(self.units.len()).is_some() {

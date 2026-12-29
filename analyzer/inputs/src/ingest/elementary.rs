@@ -1300,11 +1300,15 @@ impl RawVvc {
             self.origins.references = VvcReferenceTracker::default();
             Ok(())
         };
+        let mut at = last;
+        let source = |&id: &SubUnitId| at = Some(id);
         let mut terminal = None;
         let locate = |source: Option<&SubUnitId>| terminal = Some(source.copied());
         let result = match next {
-            Some(nal) => self.assembler.finish_before_tracked(nal, previous, locate),
-            None => self.assembler.finish_tracked(previous, locate),
+            Some(nal) => self
+                .assembler
+                .finish_before_tracked(nal, source, previous, locate),
+            None => self.assembler.finish_tracked(source, previous, locate),
         };
         match result {
             Ok(Some(au)) => {
@@ -1315,7 +1319,7 @@ impl RawVvc {
             Err(error) => {
                 // A terminal OPI failure can belong to an earlier AU. All
                 // other errors stay on this AU, never its next delimiter.
-                if let Some(at) = terminal.and_then(|vcl| self.opi.0.or(vcl)).or(last) {
+                if let Some(at) = terminal.and_then(|vcl| self.opi.0.or(vcl)).or(at) {
                     unresolved(draft, at, &error);
                 }
                 *self = Self::default();

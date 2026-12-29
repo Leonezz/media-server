@@ -2,6 +2,121 @@ use super::*;
 use codec_h26x::{ColourDescription, VideoSignal, vui::AspectRatioIdc};
 use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader, WireCodecError};
 
+// Two VTM streams with opposite subpicture treatment. Keep both original
+// pictures on SPS 0 and signal variants of an unreferenced SPS 1.
+fn subpicture_stream() -> (Vec<VvcNalUnit>, VvcNalUnit, VvcNalUnit) {
+    let left =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../tests/vtm-subpic-half-left.vvc")[..])
+            .unwrap();
+    let right =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../tests/vtm-subpic-half-right.vvc")[..])
+            .unwrap();
+    let spare = |annex: &VvcAnnexB| edited(&annex.units()[0].nal, |v| v[0] |= 0x10);
+    (
+        left.units().iter().map(|unit| unit.nal.clone()).collect(),
+        spare(&left),
+        spare(&right),
+    )
+}
+
+fn assembled(
+    assembler: &mut VvcAccessUnitAssembler<usize>,
+    units: &[VvcNalUnit],
+) -> VvcCodecResult<VvcAccessUnit<usize>> {
+    for (i, n) in units.iter().enumerate() {
+        assert!(assembler.push(n.clone(), i)?.is_none());
+    }
+    Ok(assembler.finish_access_unit_tracked(Err)?.unwrap())
+}
+
+#[test]
+fn an_unused_sps_cannot_be_redefined_in_a_cvs() {
+    let (nals, old, new) = subpicture_stream();
+    // An SPS identical to the external slot still counts once it occurs
+    // in the bitstream. Cloned assemblers retain independent histories.
+    let mut assembler = VvcAccessUnitAssembler::try_with_parameter_sets([&old]).unwrap();
+    let mut idr = nals[..6].to_vec();
+    idr.insert(1, old.clone());
+    let first = assembled(&mut assembler, &idr).unwrap();
+    assert_eq!(first.config().sps(), &nals[0]);
+    let mut picture = nals[6..].to_vec();
+    picture.insert(0, old);
+    let repeat = assembled(&mut assembler.clone(), &picture).unwrap();
+    assert_eq!(repeat.units()[0], (picture[0].clone(), 0));
+    assert_eq!(repeat.config(), first.config());
+    picture[0] = new.clone();
+    assert!(matches!(
+        assembled(&mut assembler, &picture),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "conflicting SPS in one CVS"
+        })
+    ));
+    // On failure even the active PPS is gone. The next IDR can recover.
+    assert!(matches!(
+        assembled(&mut assembler, &nals[6..]),
+        Err(VvcCodecError::MissingParameterSet { kind: "PPS", .. })
+    ));
+    idr[1] = new;
+    assert!(assembled(&mut assembler, &idr).unwrap().is_random_access());
+}
+
+#[test]
+fn only_in_band_sps_units_in_the_current_cvs_participate() {
+    let (nals, old, new) = subpicture_stream();
+    let idr = &nals[..6];
+    let mut restart = idr.to_vec();
+    restart.insert(1, new.clone());
+    let mut picture = nals[6..].to_vec();
+    picture.insert(0, new);
+    // External transport declarations do not fabricate NALs in the CVS.
+    for before in [true, false] {
+        let mut state = if before {
+            VvcAccessUnitAssembler::try_with_parameter_sets([&old]).unwrap()
+        } else {
+            VvcAccessUnitAssembler::default()
+        };
+        assert_eq!(assembled(&mut state, idr).unwrap().units().len(), idr.len());
+        if !before {
+            state.supply_missing_parameters([&old]).unwrap();
+        }
+        let au = assembled(&mut state, &picture).unwrap();
+        assert_eq!(au.into_nals(), picture);
+    }
+    let mut initial = idr.to_vec();
+    initial.insert(1, old);
+    for next in [restart.as_slice(), idr] {
+        let mut state = VvcAccessUnitAssembler::default();
+        assembled(&mut state, &initial).unwrap();
+        // Recognise the new CVS even when its replacement arrives before
+        // the IDR, or the old slot survives until a later picture.
+        assembled(&mut state, next).unwrap();
+        assert_eq!(
+            assembled(&mut state, &picture).unwrap().into_nals(),
+            picture
+        );
+    }
+}
+
+#[test]
+fn a_physical_sps_conflict_reports_the_redefinition_before_ols_projection() {
+    let (mut nals, old, new) = subpicture_stream();
+    nals.insert(6, new);
+    nals.insert(1, old);
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (i, n) in nals.into_iter().enumerate() {
+        splitter.push(n, i).unwrap();
+    }
+    let mut source = None;
+    let result = splitter.finish_tracked(|&tag| source = Some(tag), Err, |_| {});
+    assert!(matches!(
+        result,
+        Err(VvcCodecError::InvalidPicture {
+            reason: "conflicting SPS in one CVS"
+        })
+    ));
+    assert_eq!(source, Some(7));
+}
+
 // Offsets are in the unescaped VTM SPS, as reported by trace_headers
 // including the two-byte NAL header.
 fn replace_tail(sps: &VvcNalUnit, at: usize, write: impl FnOnce(&mut MsbBitWriter)) -> Bytes {
