@@ -40,6 +40,103 @@ fn leaves(image: &DecodedVideoFrame) -> &dyn Av2Blocks {
     units
 }
 
+const GLOBAL_OPS: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
+
+fn global_point(
+    bytes: Bytes,
+    format: analyzer_core::InputFormat,
+    complete: bool,
+) -> AnalysisSession {
+    use analyzer_inputs::{ByteSource, InputOptions};
+    let options = InputOptions::default()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("31:1:0").unwrap());
+    let options = if complete {
+        options.with_av2_complete_stream()
+    } else {
+        options
+    };
+    options
+        .open_source(ByteSource::from_bytes("global", bytes), format)
+        .unwrap()
+}
+
+#[test]
+fn selected_blocks_are_bound_to_the_source_instruction_before_filtering() {
+    let s = global_point(
+        Bytes::from_static(GLOBAL_OPS),
+        analyzer_inputs::formats::AV2_OBU,
+        true,
+    );
+    // AVM global OPS 1 keeps M0 of stream 0 and both layers of stream 1.
+    // The removed M1 instruction precedes the other stream in every TU.
+    for (index, offset) in [58, 135, 168, 182, 207, 220, 235, 250, 258]
+        .into_iter()
+        .enumerate()
+    {
+        let frame = decode_picture(&s, index);
+        // The last TU synthesizes a TIP on each retained layer.
+        if index >= 6 {
+            assert!(frame.blocks.is_none());
+            let error = frame.block_error.unwrap();
+            assert_eq!(error.stage(), "av2.blocks");
+            let [id] = s.frame(error.frame_id()).unwrap().sub_units[..] else {
+                panic!("expected one physical OBU")
+            };
+            assert_eq!(s.sub_unit(id).unwrap().byte_range.start, offset);
+            continue;
+        }
+        let unit = leaves(&frame).at(0, 0).unwrap().unit_id;
+        assert_eq!(
+            s.sub_unit(unit).unwrap().byte_range.start,
+            offset,
+            "picture {index}"
+        );
+    }
+}
+
+#[test]
+fn an_entire_ivf_record_filtered_by_the_global_point_preserves_both_streams() {
+    // Move just stream 0's M1 into its own TU between the two active streams.
+    // Keep it as a real IVF record with a timestamp and a physical delimiter.
+    let raw = GLOBAL_OPS;
+    let skipped = [&raw[..2], &raw[194..207]].concat();
+    let peer = [&raw[..2], &raw[207..233]].concat();
+    let ivf = ivf64(&[&raw[..180], &raw[180..194], &skipped, &peer, &raw[233..]]);
+    for complete in [false, true] {
+        let s = global_point(ivf.clone(), analyzer_inputs::formats::IVF, complete);
+        let graph = s.presentation();
+        assert_eq!(graph.pictures().len(), 9);
+        assert_eq!(graph.displays().len(), 9);
+        assert_eq!(graph.actions_for_record(s.frames[2].id).count(), 0);
+        let mut cursor = playback().video();
+        let mut hashes = [Sha256::new(), Sha256::new()];
+        for event in graph.displays() {
+            let picture = graph.picture(event.target.unwrap()).unwrap();
+            let x = picture.layer.unwrap().extended.unwrap();
+            let trigger = graph.action(event.trigger).unwrap().record;
+            let selection = VideoSelection::Display(event.id);
+            let hot = ready(cursor.decode_selection(&s, trigger, selection, || false));
+            let cold = ready(
+                playback()
+                    .video()
+                    .decode_selection(&s, trigger, selection, || false),
+            );
+            assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+            for plane in hot.planes.as_u8().unwrap() {
+                hashes[usize::from(x)].update(plane);
+            }
+        }
+        // Independent AVM 1.0.0 global OPS 1, point 0 results per output stream.
+        assert_eq!(
+            hashes.map(|h| format!("{:x}", h.finalize())),
+            [
+                "b0840e080d857f89a74c6edbc51b5d8052d38283db9a71bf68640ebe29e6d212",
+                "ed235f40160ee4c64618bbe92c5d9e23251b167895471bf71b011fe5abe8b6a5",
+            ]
+        );
+    }
+}
+
 #[test]
 fn native_luma_decisions_retain_original_obu_and_pre_refresh_reference() {
     let s = open("svt.ivf", IVF);

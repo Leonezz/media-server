@@ -61,31 +61,53 @@ impl Launch {
                 launch.options = launch.options.with_av2_complete_stream();
                 continue;
             }
-            let value = if arg == "--vvc-operating-point" {
-                args.next()
-                    .ok_or("expected --vvc-operating-point OLS:HTID")?
-            } else if let Some(value) = arg
-                .to_str()
-                .and_then(|v| v.strip_prefix("--vvc-operating-point="))
-            {
-                OsString::from(value)
-            } else {
-                if arg.as_encoded_bytes().starts_with(b"--") {
-                    return Err("Unknown option. Use -- before a file name starting with --".into());
+            let name = arg.to_str().and_then(|s| s.split('=').next());
+            let (option, syntax) = match name {
+                Some("--vvc-operating-point") => ("--vvc-operating-point", "OLS:HTID"),
+                Some("--av2-operating-point") => ("--av2-operating-point", "X:OPS:INDEX"),
+                _ => {
+                    if arg.as_encoded_bytes().starts_with(b"--") {
+                        return Err(
+                            "Unknown option. Use -- before a file name starting with --".into()
+                        );
+                    }
+                    launch.paths.push(arg.into());
+                    continue;
                 }
-                launch.paths.push(arg.into());
-                continue;
             };
-            if launch.options.vvc_operating_point().is_some() {
-                return Err("--vvc-operating-point may only be specified once".into());
+            let value = if arg == option {
+                args.next().and_then(|v| v.into_string().ok())
+            } else {
+                arg.to_str()
+                    .and_then(|s| s.split_once('='))
+                    .map(|(_, v)| v.to_owned())
             }
-            let point = analyzer_inputs::InputOptions::parse_vvc_operating_point(
-                value
-                    .to_str()
-                    .ok_or("expected --vvc-operating-point OLS:HTID")?,
-            )
-            .map_err(|error| error.public_message())?;
-            launch.options = launch.options.with_vvc_operating_point(point);
+            .ok_or_else(|| format!("expected {option} {syntax}"))?;
+            if option == "--av2-operating-point" {
+                if launch.options.av2_operating_point().is_some() {
+                    return Err("--av2-operating-point may only be specified once".into());
+                }
+                let point = analyzer_inputs::InputOptions::parse_av2_operating_point(&value)
+                    .map_err(|error| error.public_message())?;
+                launch.options = launch.options.with_av2_operating_point(point);
+            } else {
+                if launch.options.vvc_operating_point().is_some() {
+                    return Err("--vvc-operating-point may only be specified once".into());
+                }
+                let point = analyzer_inputs::InputOptions::parse_vvc_operating_point(&value)
+                    .map_err(|error| error.public_message())?;
+                launch.options = launch.options.with_vvc_operating_point(point);
+            }
+        }
+        if launch.options.av2_operating_point().is_some() {
+            if launch.options.vvc_operating_point().is_some() {
+                return Err("--av2-operating-point conflicts with --vvc-operating-point".into());
+            }
+            if launch.paths.is_empty() {
+                return Err(
+                    "--av2-operating-point requires an AV2 Annex B or AV02 IVF file".into(),
+                );
+            }
         }
         if launch.options.vvc_operating_point().is_some() && launch.paths.is_empty() {
             return Err("--vvc-operating-point requires an Annex B VVC file".into());
@@ -117,7 +139,7 @@ fn main() -> ExitCode {
         } else {
             writeln!(
                 io::stdout().lock(),
-                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID | --av2-complete-stream] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files.\nUse --av2-complete-stream to release pending pictures at the end of complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 files."
+                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID] [--av2-operating-point X:OPS:INDEX] [--av2-complete-stream] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files.\nSelect one AV2 operating point for AV2 Annex B or AV02 IVF. X=31 selects a global set. AV2 and VVC options are mutually exclusive.\nUse --av2-complete-stream to release pending pictures at the end of complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 files."
             )
         };
         if let Err(error) = result {

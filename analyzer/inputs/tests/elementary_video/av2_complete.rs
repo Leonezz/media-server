@@ -369,3 +369,55 @@ fn first_msdo_retains_the_original_producer_for_a_late_redisplay() {
         }
     }
 }
+
+#[test]
+fn av2_operating_point_keeps_original_units_and_never_exports_an_undeclared_partial_layer() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+    let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let point = InputOptions::parse_av2_operating_point("0:0:0").unwrap();
+    let select = complete().with_av2_operating_point(point);
+    for (data, format) in [
+        (Bytes::from_static(bytes), formats::AV2_OBU),
+        (
+            ivf_records(&[(0, &bytes[..86]), (1, &bytes[86..113]), (2, &bytes[113..])]),
+            formats::IVF,
+        ),
+    ] {
+        let source = ByteSource::from_bytes("avm", data.clone());
+        let all = complete().open_source(source.clone(), format).unwrap();
+        let selected = select.open_source(source, format).unwrap();
+        assert_eq!(all.presentation().pictures().len(), 6);
+        assert_eq!(selected.presentation().pictures().len(), 3);
+        assert_eq!(selected.presentation().displays().len(), 3);
+        assert_eq!(all.frames.len(), selected.frames.len());
+        assert_eq!(all.sub_units.len(), selected.sub_units.len());
+        let index = assemblies(&selected).unwrap();
+        assert_eq!(index.requested_av2_operating_point(), Some(point));
+        for (a, b) in all.sub_units.iter().zip(selected.sub_units.iter()) {
+            assert_eq!((a.id, a.kind, &a.byte_range), (b.id, b.kind, &b.byte_range));
+        }
+        // Each retained picture has the original M0 index and owns only
+        // its original bytes. M1 stays in the surrounding physical group.
+        for (frame, n) in index.frames().iter().zip([4, 7, 10]) {
+            assert_eq!(frame.coded, n..n + 1);
+            assert!(frame.group.contains(&(n + 1)));
+            let set = index
+                .av2_point_binding(SubUnitId(frame.group.start as u32))
+                .unwrap();
+            assert_eq!(set.source, SubUnitId(2));
+            assert_eq!(set.replay_start, SubUnitId(0));
+        }
+        let whole = ExportRange {
+            start_frame: 0,
+            end_frame: selected.frames.len() - 1,
+            snap_to_gop_idr: false,
+        };
+        assert_eq!(export_sample_bytes(&selected, whole).unwrap(), data);
+        let cut = ExportRange {
+            start_frame: 1,
+            ..whole
+        };
+        assert!(selected.export_plan(cut).is_err());
+        assert!(export_sample_bytes(&selected, cut).is_err());
+    }
+}

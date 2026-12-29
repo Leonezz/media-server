@@ -24,6 +24,27 @@ pub(super) fn file_failure(
     })
 }
 
+fn recording_title(
+    mut title: String,
+    options: analyzer_inputs::InputOptions,
+    language: &str,
+) -> String {
+    if let Some(point) = options.vvc_operating_point() {
+        return format!(
+            "{title} · OLS {} / HTID {}",
+            point.ols_index(),
+            point.highest_tid()
+        );
+    }
+    if let Some(point) = options.av2_operating_point() {
+        title = format!("{title} · AV2 OPS {point}");
+    }
+    if options.av2_complete_stream() {
+        title = format!("{title} · {}", t!("av2_complete_stream", locale = language));
+    }
+    title
+}
+
 fn open_failure(
     task_id: TaskId,
     target: OpenTarget,
@@ -48,22 +69,12 @@ fn open_failure(
     let subject = |language: &str| match target {
         OpenTarget::File(index) => {
             let file = t!("file_number", locale = language, number = index + 1);
-            if let Some(point) = options.vvc_operating_point() {
-                format!(
-                    "{file} · OLS {} / HTID {}",
-                    point.ols_index(),
-                    point.highest_tid()
-                )
-            } else if options.av2_complete_stream() {
-                format!("{file} · {}", t!("av2_complete_stream", locale = language))
-            } else {
-                file.into_owned()
-            }
+            recording_title(file.into_owned(), options, language)
         }
         OpenTarget::Pair => t!("mp4_pair_failed", locale = language).into_owned(),
         OpenTarget::Example => t!("example_file", locale = language).into_owned(),
     };
-    if (options.vvc_operating_point().is_some() || options.av2_complete_stream())
+    if options != analyzer_inputs::InputOptions::default()
         && matches!(error, analyzer_core::AnalyzerError::UnsupportedFormat(_))
     {
         let report = DiagnosticReport::capture(&error);
@@ -71,7 +82,9 @@ fn open_failure(
             format!(
                 "{} · {} ({report})",
                 subject(language),
-                if options.av2_complete_stream() {
+                if options.av2_operating_point().is_some() {
+                    t!("failure_av2_operating_point_format", locale = language)
+                } else if options.av2_complete_stream() {
                     t!("failure_av2_complete_stream_format", locale = language)
                 } else {
                     t!("failure_vvc_operating_point_format", locale = language)
@@ -93,17 +106,9 @@ fn load_recordings(
     options: analyzer_inputs::InputOptions,
 ) -> analyzer_runtime::FileBatch {
     let mut batch = request.run(analyzer_live::Recordings::with_options(&options), paths);
-    if let Some(point) = options.vvc_operating_point() {
+    if options != analyzer_inputs::InputOptions::default() {
         for (title, _, _) in &mut batch.sessions {
-            *title = format!(
-                "{title} · OLS {} / HTID {}",
-                point.ols_index(),
-                point.highest_tid()
-            );
-        }
-    } else if options.av2_complete_stream() {
-        for (title, _, _) in &mut batch.sessions {
-            *title = format!("{title} · {}", t!("av2_complete_stream"));
+            *title = recording_title(std::mem::take(title), options, &rust_i18n::locale());
         }
     }
     batch

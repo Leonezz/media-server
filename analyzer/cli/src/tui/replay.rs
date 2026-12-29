@@ -154,7 +154,10 @@ fn source(input: &Replay<'_>) -> Result<Vec<String>> {
                 "--vvc-operating-point".into(),
                 format!("{}:{}", point.ols_index(), point.highest_tid()),
             ]);
-        } else if index.av2_complete_stream() {
+        } else if let Some(point) = index.requested_av2_operating_point() {
+            args.extend(["--av2-operating-point".into(), point.to_string()]);
+        }
+        if index.av2_complete_stream() {
             args.push("--av2-complete-stream".into());
         }
     }

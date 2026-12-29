@@ -711,7 +711,7 @@ impl Track {
             .attach_av2(
                 &draft.sub_units,
                 first,
-                &tu,
+                (&tu).into(),
                 &mut state.order,
                 replaced,
                 |offset| state.origins.get(&offset).copied(),

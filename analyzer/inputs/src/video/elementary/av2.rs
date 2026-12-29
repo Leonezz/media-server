@@ -4,10 +4,7 @@
 use super::{
     Av2Obu, Bytes, IndexedUnit, SubUnit, SubUnitId, SubUnitKind, Trace, codecs, t, trace, u,
 };
-use crate::{
-    AnalysisSession, MediaFrame,
-    ingest::elementary::{FrameSyntax, assemblies},
-};
+use crate::{AnalysisSession, MediaFrame, ingest::elementary::assemblies};
 use codec_av2::{
     assembly::Av2TemporalAssembler,
     frame::{
@@ -167,44 +164,22 @@ impl Picture {
     fn load(ctx: IndexedUnit<'_>) -> Result<Self, String> {
         let index = assemblies(ctx.session).ok_or(MISSING_ASSEMBLY)?;
         let position = ctx.unit.id.0 as usize;
-        // Frames in a TU are ordered by extended layer, with no interleaving.
-        // A direct search also bounds inspection of many hidden frames in one TU.
-        let frames = index.frames();
-        let at = frames.partition_point(|f| f.coded.end <= position);
-        let frame = frames
-            .get(at)
-            .filter(|f| f.coded.contains(&position))
-            .ok_or(MISSING_ASSEMBLY)?;
-        let FrameSyntax::Av2 {
-            header,
-            sequence,
-            multi_frame,
-            ..
-        } = frame.syntax
-        else {
-            return Err(MISSING_ASSEMBLY.to_owned());
-        };
+        let frame = index.av2_wire_context(position).ok_or(MISSING_ASSEMBLY)?;
         let first = ctx
             .session
             .sub_units
             .get(frame.coded.start)
             .ok_or(MISSING_ASSEMBLY)?;
-        let first_picture_in_tu = at == 0
-            || frames[at - 1].group != frame.group
-            || !matches!(frames[at - 1].syntax, FrameSyntax::Av2 { header: previous, .. }
-                if previous.xlayer_id() == header.xlayer_id());
         Ok(Self {
-            coded: frame.coded.clone(),
-            header,
-            sequence: parameter(ctx, first.id, sequence)?,
-            multi_frame: multi_frame
+            coded: frame.coded,
+            header: frame.header,
+            sequence: parameter(ctx, first.id, frame.sequence)?,
+            multi_frame: frame
+                .multi_frame
                 .map(|id| parameter(ctx, first.id, id))
                 .transpose()?,
-            references: index
-                .av2_snapshot(first.id)
-                .ok_or(MISSING_HISTORY)?
-                .restore(),
-            first_picture_in_tu,
+            references: frame.snapshot.restore(),
+            first_picture_in_tu: frame.first,
             replay: None,
         })
     }

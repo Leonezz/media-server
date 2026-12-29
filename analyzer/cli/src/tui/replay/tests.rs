@@ -117,6 +117,32 @@ fn vvc_operating_point_survives_direct_and_plan_replay() {
 }
 
 #[test]
+fn av2_operating_point_with_complete_stream_survives_direct_and_plan_replay() {
+    use analyzer_inputs::InputOptions;
+    let file = Path::new("../../codec/av2/tests/data/avm-mlayer-tip.obu").to_owned();
+    let session = InputOptions::default()
+        .with_av2_complete_stream()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap())
+        .open_file(&file)
+        .unwrap();
+    let mut engine = WorkspaceEngine::new(vec![("M0".into(), Some(file), session)]).0;
+    engine.reduce(AppCommand::OpenInView {
+        view: AnalysisView::Timing,
+        anchor: analyzer_core::EntityAnchor::Frame(FrameId(7)),
+    });
+    let (recipe, direct) = check(replay(engine.active_tab()));
+    for cmd in [recipe.command, recipe.run.unwrap()] {
+        assert!(cmd.contains("--av2-operating-point 0:0:0"), "{cmd}");
+        assert!(cmd.contains("--av2-complete-stream"), "{cmd}");
+    }
+    assert_eq!(
+        direct["source"]["av2_operating_point"],
+        json!({"xlayer_id":0,"ops_id":0,"op_index":0})
+    );
+    assert_eq!(direct["source"]["av2_complete_stream"], true);
+}
+
+#[test]
 fn complete_av2_survives_direct_and_plan_replay() {
     let file = Path::new("../../codec/av2/tests/data/avm-order-resize.obu").to_owned();
     let session = analyzer_inputs::InputOptions::default()

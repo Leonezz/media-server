@@ -224,6 +224,18 @@ pub(super) fn prepare(
 
     let end = range.end_frame;
     index.validate(snapped_start, end)?;
+    // A filtered stream may still declare points whose required keyframes
+    // have been removed. Only a complete physical copy preserves them.
+    if crate::ingest::elementary::assemblies(session)
+        .and_then(|a| a.requested_av2_operating_point())
+        .is_some()
+        && (snapped_start != 0 || end + 1 != session.frames.len())
+    {
+        return Err(AnalyzerError::InvalidRange(
+            "AV2 operating point selection supports only a full source export with all layers"
+                .into(),
+        ));
+    }
     let a = index.before(session, snapped_start);
     let b = index.before(session, end + 1);
     let mut total_bytes = b.bytes - a.bytes;

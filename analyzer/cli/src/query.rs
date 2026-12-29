@@ -371,6 +371,12 @@ impl Plan<'_> {
                 if let Some(x) = p.layer.and_then(|l| l.extended) {
                     row["extended"] = json!(x);
                 }
+                if let Some(index) = assemblies(s)
+                    && index.requested_av2_operating_point().is_some()
+                    && let Some(frame) = index.for_action(a)
+                {
+                    av2_point_source(s,&mut row,index,frame);
+                }
                 // The actual point may change at a CVS boundary even when
                 // the reader wasn't given an explicit override.
                 if s.frame(a.record)?.codec == analyzer_inputs::codecs::VVC
@@ -412,6 +418,13 @@ impl Plan<'_> {
                     crate::output::visual_fields(&mut row, s, record);
                 }
                 crate::output::display_release(&mut row, s, d.id);
+                if let Some(index) = assemblies(s)
+                    && index.requested_av2_operating_point().is_some()
+                    && let Some(origin) = if graph.is_explicit_redisplay(d.id) { Some(a) } else { producer }
+                    && let Some(frame) = index.for_action(origin)
+                {
+                    av2_point_source(s,&mut row,index,frame);
+                }
                 if let Some(producer) = producer
                 && let Some(frame) = assemblies(s).and_then(|index| index.for_action(producer))
                 && let FrameSyntax::Vvc { metadata: Some(metadata), layer, .. } = &frame.syntax
@@ -434,6 +447,22 @@ impl Plan<'_> {
                     "packet":d.packet_id,"timestamp_ms":d.timestamp_ms,"measured_ms":d.measured_ms,
                     "threshold_ms":d.threshold_ms,"evidence":d.evidence}))),
         })
+    }
+}
+
+fn av2_point_source(
+    s: &AnalysisSession,
+    row: &mut Value,
+    index: &analyzer_inputs::ingest::elementary::AssemblyIndex,
+    frame: &analyzer_inputs::ingest::elementary::FrameAssembly,
+) {
+    if let Some(binding) =
+        index.av2_point_binding(analyzer_core::SubUnitId(frame.group.start as u32))
+    {
+        row["av2_operating_point_set"] = json!({
+            "unit_id":binding.source,
+            "record":s.sub_unit(binding.source).map(|u| u.frame_id),
+        });
     }
 }
 

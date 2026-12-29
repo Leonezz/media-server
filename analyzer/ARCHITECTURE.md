@@ -398,6 +398,17 @@ configuration. A citation alone says nothing about which checks ran.
   Missing history, conflicting order or an unsupported dependency breaks
   inference. Only a proven sequence boundary can release outstanding pictures
   at a transition. End of input alone does not flush the queue.
+- **AV2 operating points.** `--av2-operating-point X:OPS:INDEX` selects an
+  explicit point in an AV2 Annex B or AV02 IVF recording. X=31 addresses the
+  global set. The [selector](../codec/av2/src/assembly/selection.rs) follows
+  the active OPS declarations and maintains its own reference history.
+  [Indexing](inputs/src/ingest/elementary/av2_projection.rs) keeps physical
+  OBU IDs and snapshots for inspecting every original frame, including those
+  skipped for playback. Each selected group identifies the declaring OBU
+  and the source boundary needed for replay. A cold seek processes intervening
+  parameter updates even if an entire temporal unit supplied no selected frame.
+  The presentation graph and decoder consume the same selected instructions.
+  Only a full copy of the original recording is available for export.
 - **Complete AV2 recordings.** For AV2 Annex B, AV02 IVF or a self-contained MP4,
   `--av2-complete-stream` selects [explicit finalization](inputs/src/ingest/elementary.rs).
   Validate the last temporal unit, reference history and pending timecodes

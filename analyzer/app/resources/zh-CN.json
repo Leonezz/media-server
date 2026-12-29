@@ -622,6 +622,7 @@
   "failure_format": "无法识别或暂不支持该格式",
   "failure_vvc_operating_point_format": "VVC 选层要求输入 Annex B VVC 码流",
   "av2_complete_stream": "AV2 完整码流",
+  "failure_av2_operating_point_format": "AV2 选层要求输入 AV2 Annex B 码流或 AV02 IVF 文件",
   "failure_av2_complete_stream_format": "AV2 完整码流选项要求输入 AV2 Annex B、AV02 IVF 或自带初始化信息和全部样本的 AV2 MP4 文件",
   "failure_graph": "无法导出依赖图",
   "failure_header": "%{format} 头部无效",

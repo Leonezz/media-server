@@ -99,6 +99,11 @@ impl Workspace {
                         "--vvc-operating-point cannot be used with --init",
                     ));
                 }
+                if init.is_some() && options.av2_operating_point().is_some() {
+                    return Err(Error::Invalid(
+                        "--av2-operating-point cannot be used with --init",
+                    ));
+                }
                 if init.is_some() && options.av2_complete_stream() {
                     return Err(Error::Invalid(
                         "--av2-complete-stream cannot be used with --init",

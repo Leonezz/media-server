@@ -167,7 +167,10 @@ impl Workspace {
                     format!(" OLS {} / HTID {} ", point.ols_index(), point.highest_tid()),
                     ACCENT,
                 ));
-            } else if index.av2_complete_stream() {
+            } else if let Some(point) = index.requested_av2_operating_point() {
+                header.push(Span::styled(format!(" AV2 {point} "), ACCENT));
+            }
+            if index.av2_complete_stream() {
                 header.push(Span::styled(" AV2 COMPLETE STREAM ", ACCENT));
             }
         }

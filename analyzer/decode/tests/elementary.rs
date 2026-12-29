@@ -451,6 +451,18 @@ fn av2_ras_preserves_the_output_from_the_lower_layer() {
     }
 }
 
+fn ivf64(records: &[&[u8]]) -> Bytes {
+    let mut ivf = IVF[..32].to_vec();
+    ivf[12..16].copy_from_slice(&[64, 0, 64, 0]);
+    ivf[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    for (i, record) in records.iter().enumerate() {
+        ivf.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        ivf.extend_from_slice(&(i as u64).to_le_bytes());
+        ivf.extend_from_slice(record);
+    }
+    ivf.into()
+}
+
 #[test]
 fn av2_ras_replays_the_hidden_intra_in_the_same_temporal_unit() {
     // The hidden intra refreshes slot 1. The displayed RAS replaces it
@@ -460,15 +472,7 @@ fn av2_ras_replays_the_hidden_intra_in_the_same_temporal_unit() {
     let (first, tail) = raw.split_at(raw.len() - local_ras::RAS_START[164..].len());
     verify_ras_replay(&open("hidden.obu", raw.clone()), 1);
     for records in [vec![raw.as_slice()], vec![first, tail]] {
-        let mut ivf = IVF[..32].to_vec();
-        ivf[12..16].copy_from_slice(&[64, 0, 64, 0]);
-        ivf[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
-        for (i, record) in records.into_iter().enumerate() {
-            ivf.extend_from_slice(&(record.len() as u32).to_le_bytes());
-            ivf.extend_from_slice(&(i as u64).to_le_bytes());
-            ivf.extend_from_slice(record);
-        }
-        verify_ras_replay(&open("hidden.ivf", ivf), 1);
+        verify_ras_replay(&open("hidden.ivf", ivf64(&records)), 1);
     }
 }
 
@@ -562,6 +566,80 @@ fn av2_an_open_start_is_a_replay_candidate_without_becoming_a_closed_key() {
                 .open_source(ByteSource::from_bytes(name, raw), format)
                 .is_err()
         );
+    }
+}
+
+#[test]
+fn av2_operating_point_replays_omitted_temporal_units_and_keeps_the_original_source() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    let tip = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let t3 = include_bytes!("../../../codec/av2/tests/data/avm-leading-t3.obu");
+    // Local OPS 1 has three operating points. Only the middle one retains T1..T3.
+    // Both the full stream and the open entry (OLK) start with a temporal delimiter.
+    let points = &[
+        0x0e, 0x48, 0x0b, 0, 0, 2, 0, 0x44, 2, 0, 0x7c, 2, 0, 0x44, 0x40,
+    ];
+    let insert =
+        |at: usize| Bytes::from([&t3[at..at + 2], points.as_slice(), &t3[at + 2..]].concat());
+    // AVM 1.0.0 --select-local-ops=X,OPS,INDEX --all-layers --rawvideo.
+    for (input, op, complete, count, sha) in [
+        (
+            Bytes::from_static(tip),
+            "0:0:0",
+            true,
+            3,
+            "b0840e080d857f89a74c6edbc51b5d8052d38283db9a71bf68640ebe29e6d212",
+        ),
+        (
+            insert(0),
+            "0:1:0",
+            true,
+            2,
+            "b11d50f8c95ddee4466cf06f012480fb1f2702b9673c584a79f5fc9a4552a0a5",
+        ),
+        (
+            insert(0),
+            "0:1:1",
+            true,
+            12,
+            "25fc3177d9387f6317926611e3097c17d4d81846ecc5599df58733e542babfcb",
+        ),
+        (
+            insert(77),
+            "0:1:1",
+            false,
+            4,
+            "fd01774b798dbc4cdd19b4d11521e3a70a292621caa965021701440c5f4214aa",
+        ),
+    ] {
+        let mut options = InputOptions::default()
+            .with_av2_operating_point(InputOptions::parse_av2_operating_point(op).unwrap());
+        if complete {
+            options = options.with_av2_complete_stream();
+        }
+        let session = options
+            .open_source(ByteSource::from_bytes("ops", input), formats::AV2_OBU)
+            .unwrap();
+        let graph = session.presentation();
+        assert_eq!(graph.displays().len(), count);
+        let mut cursor = playback().video();
+        let mut hash = Sha256::new();
+        for event in graph.displays() {
+            let trigger = graph.action(event.trigger).unwrap().record;
+            let selection = VideoSelection::Display(event.id);
+            let hot = ready(cursor.decode_selection(&session, trigger, selection, || false));
+            let cold = ready(playback().video().decode_selection(
+                &session,
+                trigger,
+                selection,
+                || false,
+            ));
+            assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+            for plane in hot.planes.as_u8().unwrap() {
+                hash.update(plane);
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), sha, "{op}");
     }
 }
 

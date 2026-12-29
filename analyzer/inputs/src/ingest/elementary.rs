@@ -4,8 +4,8 @@ use std::{ops::Range, sync::Arc};
 
 use codec_av2::{
     assembly::{
-        Av2AssemblyPosition, Av2CodedFrame, Av2DecodeStep, Av2Output, Av2OutputOrder,
-        Av2RandomAccess, Av2TemporalAssembler, Av2TemporalUnit,
+        Av2AssemblyPosition, Av2CodedFrame, Av2DecodeStep, Av2OperatingPointAssembler, Av2Output,
+        Av2OutputOrder, Av2RandomAccess, Av2TemporalAssembler, Av2TemporalUnit,
     },
     content::Av2Color,
     errors::Av2CodecError,
@@ -25,6 +25,9 @@ use wire_codec::{
 use yams_diagnostics::{Diagnostic, ResultExt};
 
 mod av2_metadata;
+mod av2_projection;
+pub use av2_projection::Av2PointBinding;
+use av2_projection::{Av2Group, Av2PointView};
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
@@ -92,9 +95,9 @@ pub enum FrameSyntax {
     },
     Av2 {
         access: Av2RandomAccess,
-        /// First OBU to feed the recording assembler. Earlier, waiting-only
-        /// units can update global declarations without producing pictures.
-        /// Complete streams and container samples use strict assembly.
+        /// First physical OBU in this replay step, including earlier waiting
+        /// or fully filtered temporal units. A complete stream still uses
+        /// strict assembly, even with a filtered prefix.
         recording_start: Option<SubUnitId>,
         /// Only the first coded record can restart replay. A leading
         /// instruction discarded on open start still has a physical source.
@@ -187,6 +190,7 @@ pub struct AssemblyIndex {
     frames: SnapshotVec<FrameAssembly>,
     // Only complete inputs have terminal batches. Each AV2 track contributes
     // one entry at its last instruction, even if its queue was empty.
+    av2_point: Option<Box<Av2PointView>>,
     av2_end: Option<imbl::HashMap<FrameId, Box<[SubUnitId]>>>,
     // First coded unit of the trigger -> first coded units of earlier pictures.
     implicit: imbl::HashMap<SubUnitId, ImplicitOutputs>,
@@ -975,11 +979,12 @@ impl AssemblyIndex {
         &mut self,
         units: &SnapshotVec<SubUnit>,
         first: SubUnitId,
-        tu: &Av2TemporalUnit,
+        input: Av2Group<'_>,
         history: &mut Av2History,
         replaced: Option<Av2OutputOrder<SubUnitId>>,
         origin: impl Fn(usize) -> Option<SubUnitId>,
     ) -> Option<Range<usize>> {
+        let tu = input.unit()?;
         let start = first.0 as usize;
         if self.av2_complete_stream()
             && (!history.accepts_complete(tu)
@@ -989,12 +994,12 @@ impl AssemblyIndex {
         {
             return None;
         }
-        let group = start..start.checked_add(tu.obus().len())?;
+        let group = start..start.checked_add(input.full.obus().len())?;
         if group.end > units.len()
             || self.frames.last().is_some_and(|f| f.group.end > start)
             || !units
                 .range(group.clone())
-                .zip(tu.obus())
+                .zip(input.full.obus())
                 .all(|(unit, obu)| {
                     unit.byte_range == obu.range()
                         && unit.kind == av2_kind(obu.obu.header().obu_type)
@@ -1020,8 +1025,8 @@ impl AssemblyIndex {
         let begin = self.frames.len();
         let mut bindings = Vec::new();
         let mut metadata = Vec::new();
-        for frame in tu.frames() {
-            let range = frame.obu_range();
+        for (i, frame) in tu.frames().iter().enumerate() {
+            let range = input.coded(i)?;
             let coded = start + range.start..start + range.end;
             let record = units[coded.start].frame_id;
             let config = frame.config();
@@ -1081,7 +1086,8 @@ impl AssemblyIndex {
                     .iter()
                     .filter_map(|t| t.operating_points);
                 let color_sets = points.clone().map(|binding| binding.source.set);
-                for set in timing_sets.chain(color_sets) {
+                let requested = input.selected.map(|choice| choice.source.set);
+                for set in requested.into_iter().chain(timing_sets).chain(color_sets) {
                     let id = origin(set.offset)?;
                     let unit = units.get(id.0 as usize)?;
                     if unit.byte_range.start != set.offset
@@ -1711,20 +1717,20 @@ pub(super) fn av2(
     source: &ByteSource,
     observer: &mut dyn IndexObserver,
 ) -> AnalyzerResult<IngestDraft> {
-    av2_at(source, observer, Av2End::Recording)
+    av2_at(source, observer, crate::InputOptions::default())
 }
 
 pub(crate) fn av2_at(
     source: &ByteSource,
     observer: &mut dyn IndexObserver,
-    end: Av2End,
+    options: crate::InputOptions,
 ) -> AnalyzerResult<IngestDraft> {
     let data = source.as_slice();
     if data.is_empty() {
         return Err(AnalyzerError::EmptyInput("AV2"));
     }
     let mut stream = Stream::new(source, codecs::AV2, "AV2 OBU", targets::AV2_OBU);
-    let mut assembler = Av2Index::new(&mut stream.draft, end);
+    let mut assembler = Av2Index::new(&mut stream.draft, options);
     let mut start = 0;
     while start < data.len() {
         let end = start + video::av2_unit_len(&data[start..]);
@@ -2075,13 +2081,22 @@ pub(crate) enum Av2End {
 /// record boundary is not a flush. Only the codec delimiter or EOF can commit.
 pub(super) struct Av2Index {
     assembler: Av2TemporalAssembler,
+    selector: Option<Box<Av2OperatingPointAssembler>>,
     order: Av2History,
 }
 
 impl Av2Index {
-    pub(super) fn new(draft: &mut IngestDraft, end: Av2End) -> Self {
-        draft.container_configs.video_assembly.begin_av2(end);
+    pub(super) fn new(draft: &mut IngestDraft, options: crate::InputOptions) -> Self {
+        let end = options.av2_end();
+        let binding = &mut draft.container_configs.video_assembly;
+        binding.begin_av2(end);
+        binding.av2_point = options
+            .av2_operating_point()
+            .map(|point| Box::new(Av2PointView::new(point)));
         Self {
+            selector: options
+                .av2_operating_point()
+                .map(|p| Box::new(Av2OperatingPointAssembler::new(p))),
             assembler: match end {
                 Av2End::Recording => Av2TemporalAssembler::for_random_access(),
                 Av2End::Bitstream => Av2TemporalAssembler::default(),
@@ -2102,8 +2117,9 @@ impl Av2Index {
     ) -> AnalyzerResult<()> {
         let frame = draft.frames.last().expect("indexed AV2 record");
         let damaged = frame.is_corrupted;
-        let complete = draft.container_configs.video_assembly.av2_complete_stream();
-        if complete && (damaged || frame.sub_units.is_empty()) {
+        let strict =
+            self.selector.is_some() || draft.container_configs.video_assembly.av2_complete_stream();
+        if strict && (damaged || frame.sub_units.is_empty()) {
             return Err(AnalyzerError::InvalidRange(format!(
                 "Damaged or empty AV2 record #{}",
                 frame.id.0
@@ -2120,7 +2136,7 @@ impl Av2Index {
                 }
             ) {
                 // The syntax reader retained a broken OBU or an unexamined tail.
-                if complete {
+                if strict {
                     return Err(AnalyzerError::InvalidRange(format!(
                         "Incomplete AV2 indexing at byte {}",
                         unit.byte_range.start
@@ -2134,7 +2150,7 @@ impl Av2Index {
             let bytes = source.slice_bytes(unit.byte_range.clone())?;
             let obu = match Av2Obu::decode_exact(bytes) {
                 Ok(obu) => obu,
-                Err(error) if complete => {
+                Err(error) if strict => {
                     return Err(error).diagnose(AnalyzerError::InvalidRecord);
                 }
                 Err(error) => {
@@ -2157,14 +2173,21 @@ impl Av2Index {
     pub(super) fn finish(mut self, draft: &mut IngestDraft) -> AnalyzerResult<()> {
         let complete = draft.container_configs.video_assembly.av2_complete_stream();
         if let Some(id) = draft.sub_units.last().map(|u| u.id) {
-            let result = if complete {
-                std::mem::take(&mut self.assembler).finish_bitstream()
-            } else {
-                self.assembler.finish()
-            };
+            let result = self.assembler.finish();
             self.result(draft, id, result)?;
         }
+        if self.selector.is_some() && self.order.last.is_none() {
+            return Err(AnalyzerError::EmptyInput("AV2 operating point"));
+        }
         if complete {
+            self.assembler
+                .finish_bitstream()
+                .diagnose(AnalyzerError::InvalidRecord)?;
+            if let Some(choice) = self.selector {
+                choice
+                    .finish_bitstream()
+                    .diagnose(AnalyzerError::InvalidRecord)?;
+            }
             draft
                 .container_configs
                 .video_assembly
@@ -2181,9 +2204,60 @@ impl Av2Index {
         result: Result<Option<Av2TemporalUnit>, Av2CodecError>,
     ) -> AnalyzerResult<()> {
         match result {
-            Ok(Some(tu)) => commit_av2(draft, tu, &mut self.order)?,
+            Ok(Some(tu)) => {
+                let mut selected = self
+                    .selector
+                    .as_mut()
+                    .map(|selector| {
+                        selector
+                            .select(&self.assembler, &tu)
+                            .diagnose(AnalyzerError::InvalidRecord)
+                    })
+                    .transpose()?;
+                if let Some(choice) = &mut selected {
+                    let first = draft
+                        .container_configs
+                        .video_assembly
+                        .av2_point
+                        .as_deref_mut()
+                        .and_then(|view| {
+                            view.record(
+                                &draft.sub_units,
+                                self.assembler.parameter_offsets().chain(
+                                    self.selector.iter().flat_map(|s| s.parameter_offsets()),
+                                ),
+                                &tu,
+                                choice,
+                            )
+                        })
+                        .ok_or_else(|| {
+                            AnalyzerError::InvalidRange(format!(
+                                "Invalid AV2 operating point source at byte {}",
+                                tu.obus()[0].offset
+                            ))
+                        })?;
+                    if choice.unit.is_none() {
+                        // A whole IVF record may have no retained instruction.
+                        // Keep its validated coverage until the next selected
+                        // frame, without creating a sample configuration.
+                        self.order.recording_start.get_or_insert(first);
+                        return Ok(());
+                    }
+                }
+                commit_av2(
+                    draft,
+                    Av2Group {
+                        full: &tu,
+                        selected: selected.as_ref(),
+                    },
+                    &mut self.order,
+                )?;
+            }
             Ok(None) => {}
-            Err(error) if draft.container_configs.video_assembly.av2_complete_stream() => {
+            Err(error)
+                if self.selector.is_some()
+                    || draft.container_configs.video_assembly.av2_complete_stream() =>
+            {
                 return Err(error).diagnose(AnalyzerError::InvalidRecord);
             }
             Err(error) => {
@@ -2202,9 +2276,12 @@ impl Av2Index {
 
 fn commit_av2(
     draft: &mut IngestDraft,
-    tu: Av2TemporalUnit,
+    input: Av2Group<'_>,
     order: &mut Av2History,
 ) -> AnalyzerResult<()> {
+    let tu = input
+        .unit()
+        .ok_or(AnalyzerError::EmptyInput("AV2 operating point"))?;
     let units = &draft.sub_units;
     let first = unit_at(units, tu.obus()[0].offset).expect("indexed delimiter");
     let complete = draft.container_configs.video_assembly.av2_complete_stream();
@@ -2222,7 +2299,7 @@ fn commit_av2(
             tu.obus()[0].offset
         ))
     };
-    let last = units[first.0 as usize + tu.obus().len() - 1].frame_id;
+    let last = units[first.0 as usize + input.full.obus().len() - 1].frame_id;
     if draft.frames[last.0 as usize].is_corrupted {
         order.reset();
         return Ok(());
@@ -2230,13 +2307,13 @@ fn commit_av2(
     let Some(added) = draft.container_configs.video_assembly.attach_av2(
         units,
         first,
-        &tu,
+        input,
         order,
         None,
         |offset| unit_at(units, offset),
     ) else {
         order.reset();
-        if complete {
+        if complete || draft.container_configs.video_assembly.av2_point.is_some() {
             return Err(incomplete());
         }
         return Ok(());
@@ -2491,18 +2568,20 @@ mod tests {
         let first = SubUnitId(1);
         assert!(
             index
-                .attach_av2(&units, first, &tu, &mut order, None, |_| None)
+                .attach_av2(&units, first, (&tu).into(), &mut order, None, |_| None)
                 .is_none()
         );
         assert!(
             index
-                .attach_av2(&units, first, &tu, &mut order, None, |_| Some(first))
+                .attach_av2(&units, first, (&tu).into(), &mut order, None, |_| Some(
+                    first
+                ))
                 .is_none()
         );
         assert!(index.frames().is_empty());
         let origin = |offset| (offset == 500).then_some(SubUnitId(0));
         assert_eq!(
-            index.attach_av2(&units, first, &tu, &mut order, None, origin),
+            index.attach_av2(&units, first, (&tu).into(), &mut order, None, origin),
             Some(0..1)
         );
         let assembled = &index.frames()[0];
@@ -2520,7 +2599,7 @@ mod tests {
         assert!(index.for_unit(SubUnitId(0)).next().is_none());
         assert!(
             index
-                .attach_av2(&units, first, &tu, &mut order, None, origin)
+                .attach_av2(&units, first, (&tu).into(), &mut order, None, origin)
                 .is_none()
         );
         assert_eq!(index.frames().len(), 1);

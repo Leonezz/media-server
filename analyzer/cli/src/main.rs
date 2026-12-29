@@ -172,6 +172,10 @@ struct InputArgs {
         value_parser = InputOptions::parse_vvc_operating_point
     )]
     vvc_operating_point: Option<VvcOperatingPoint>,
+    /// Select an AV2 operating point in OBU or AV02 IVF. X=31 selects a global set. INDEX is zero-based.
+    #[arg(long, value_name = "X:OPS:INDEX", requires = "file", conflicts_with_all = ["demo", "init", "vvc_operating_point"],
+        value_parser = InputOptions::parse_av2_operating_point)]
+    av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,
     /// Release pending pictures in a complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file.
     #[arg(long, requires = "file", conflicts_with_all = ["demo", "init", "vvc_operating_point"])]
     av2_complete_stream: bool,
@@ -189,9 +193,12 @@ enum ReportFormat {
 
 impl InputArgs {
     fn options(&self) -> InputOptions {
-        let options = InputOptions::default();
+        let mut options = InputOptions::default();
+        if let Some(point) = self.av2_operating_point {
+            options = options.with_av2_operating_point(point);
+        }
         if self.av2_complete_stream {
-            return options.with_av2_complete_stream();
+            options = options.with_av2_complete_stream();
         }
         self.vvc_operating_point
             .map_or(options, |point| options.with_vvc_operating_point(point))

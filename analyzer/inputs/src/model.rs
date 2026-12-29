@@ -5,6 +5,7 @@ use crate::{
 };
 pub use analyzer_core::model::*;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+pub use codec_av2::assembly::Av2OperatingPoint;
 pub use codec_vvc::access::VvcOperatingPoint;
 use tokio_util::bytes::Bytes;
 
@@ -13,10 +14,51 @@ use tokio_util::bytes::Bytes;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct InputOptions {
     vvc_operating_point: Option<VvcOperatingPoint>,
+    av2_operating_point: Option<Av2OperatingPoint>,
     av2_complete_stream: bool,
 }
 
 impl InputOptions {
+    /// Select one AV2 operating point without changing physical record identifiers.
+    pub fn with_av2_operating_point(mut self, point: Av2OperatingPoint) -> Self {
+        self.av2_operating_point = Some(point);
+        self
+    }
+
+    pub fn av2_operating_point(self) -> Option<Av2OperatingPoint> {
+        self.av2_operating_point
+    }
+
+    /// Parse three decimal identifiers. X=31 selects the global OPS namespace.
+    pub fn parse_av2_operating_point(text: &str) -> AnalyzerResult<Av2OperatingPoint> {
+        let invalid = || {
+            crate::AnalyzerError::InvalidRange(
+                "expected AV2 X:OPS:INDEX with X in 0..=31 (31 for global), OPS in 0..=15 and INDEX in 0..=6"
+                    .into(),
+            )
+        };
+        let mut ids = text.split(':');
+        let mut number = || {
+            ids.next()
+                .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<u8>().ok())
+                .ok_or_else(invalid)
+        };
+        let (x, set, index) = (number()?, number()?, number()?);
+        if ids.next().is_some() {
+            return Err(invalid());
+        }
+        Av2OperatingPoint::try_new(x, set, index).map_err(|_| invalid())
+    }
+
+    pub(crate) fn av2_end(self) -> ingest::elementary::Av2End {
+        if self.av2_complete_stream {
+            ingest::elementary::Av2End::Bitstream
+        } else {
+            ingest::elementary::Av2End::Recording
+        }
+    }
+
     /// Declare that all OBUs of an AV2 bitstream are present (AV2 §7.1).
     /// Applies to Annex B AV2, AV02 IVF, or all AV2 tracks in one local
     /// MP4 file with its own initialization and complete media data.

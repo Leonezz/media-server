@@ -1,6 +1,101 @@
 use super::*;
 
 #[test]
+fn av2_operating_point_exposes_its_carrier_without_rewriting_skipped_records() {
+    let file = "../../codec/av2/tests/data/avm-mlayer-tip.obu";
+    let flag = "--av2-operating-point";
+    let point = "0:0:0";
+    let source = serde_json::json!({"xlayer_id":0,"ops_id":0,"op_index":0});
+    for kind in ["pictures", "displays"] {
+        let q = report(&["query", kind, file, flag, point]);
+        assert_eq!(q["source"]["av2_operating_point"], source);
+        let rows = q["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, record) in rows.iter().zip([4, 7, 10]) {
+            assert_eq!(row["record"], record);
+            assert_eq!(
+                row["av2_operating_point_set"],
+                serde_json::json!({"unit_id":2,"record":2})
+            );
+        }
+    }
+    // M1 uses a different reference snapshot. Excluding it from decode must
+    // preserve its context when inspecting the original frame header.
+    for n in ["8", "11"] {
+        let all = report(&["inspect", file, "--record", n]);
+        let chosen = report(&["inspect", file, "--record", n, flag, point]);
+        assert_eq!(all["data"], chosen["data"]);
+        assert!(
+            chosen["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["path"]
+                    == "open_bitstream_unit.frame_header_info.resolved_order_hint")
+        );
+    }
+    for (opt, side, other) in [
+        ("--right-av2-operating-point", "right", "left"),
+        ("--left-av2-operating-point", "left", "right"),
+    ] {
+        let cmp = report(&["compare", "streams", file, file, opt, point]);
+        assert_eq!(cmp["source"][side]["av2_operating_point"], source);
+        assert!(cmp["source"][other].get("av2_operating_point").is_none());
+    }
+    #[cfg(feature = "deep-analysis")]
+    {
+        let pixel = |idx: &str, opts: &[&str]| {
+            report(
+                &[
+                    &["video", "pixel", file, "--display", idx, "--xy", "5,5"][..],
+                    opts,
+                ]
+                .concat(),
+            )
+        };
+        for (i, j) in [("0", "0"), ("1", "2"), ("2", "4")] {
+            assert_eq!(
+                pixel(i, &[flag, point])["data"]["samples"],
+                pixel(j, &[])["data"]["samples"]
+            );
+        }
+    }
+}
+
+#[test]
+fn av2_operating_point_distinguishes_bad_requests_from_missing_or_unavailable_points() {
+    let file = "../../codec/av2/tests/data/avm-mlayer-tip.obu";
+    let flag = "--av2-operating-point";
+    for value in [
+        "", "0:0", "0:0:", "0:+0:1", "32:1:0", "0:16:0", "0:0:7", "0:0:1:0",
+    ] {
+        probe(&["info", file, flag, value], 2);
+    }
+    for args in [
+        &["info", "--demo", flag, "0:0:0"][..],
+        &["info", file, flag, "0:0:0", flag, "0:0:0"],
+        &["info", file, "--init", file, flag, "0:0:0"],
+        &["info", file, flag, "0:0:0", "--vvc-operating-point", "0:0"],
+        &[
+            "compare",
+            "streams",
+            file,
+            "--right-av2-operating-point",
+            "0:0:0",
+        ],
+    ] {
+        probe(args, 2);
+    }
+    for point in ["0:0:1", "1:0:0", "0:1:0"] {
+        probe(&["info", file, flag, point], 1);
+    }
+    probe(
+        &["info", "../../codec/vvc/tests/vtm-ols.vvc", flag, "0:0:0"],
+        1,
+    );
+}
+
+#[test]
 fn av2_complete_stream_keeps_the_release_separate_from_the_anchor_record() {
     let file = "../../codec/av2/tests/data/avm-order-resize.obu";
     let flag = "--av2-complete-stream";

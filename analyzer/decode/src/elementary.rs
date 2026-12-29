@@ -18,7 +18,7 @@ use analyzer_playback::{
     PictureHashCheck, PictureHashMethod, PlaneLayout, VideoPlanes,
 };
 use codec_av2::{
-    assembly::{Av2TemporalAssembler, Av2TemporalUnit},
+    assembly::{Av2OperatingPointAssembler, Av2TemporalAssembler, Av2TemporalUnit},
     decode as av2,
     metadata::{Av2DecodedFrameHash, Av2HashType},
     obu::Av2Obu,
@@ -640,15 +640,46 @@ impl Vvc {
 #[derive(Default)]
 struct Av2 {
     assembler: Option<Av2TemporalAssembler>,
+    operating_point: Option<Box<Av2PointReplay>>,
     decoder: av2::Decoder,
     last: Option<SubUnitId>,
     pending: Option<PendingAv2>,
 }
 
+struct Av2PointReplay {
+    selection: Av2OperatingPointAssembler,
+    next_input: usize,
+}
+
+struct SelectedOrigins {
+    ranges: Vec<std::ops::Range<usize>>,
+    obus: Vec<usize>,
+}
+
 struct PendingAv2 {
-    start: usize,
+    physical: std::ops::Range<usize>,
+    selected: Option<SelectedOrigins>,
     unit: Av2TemporalUnit,
     next: usize,
+}
+
+impl PendingAv2 {
+    fn coded(&self, i: usize) -> Result<std::ops::Range<usize>, VideoIssue> {
+        let range = match &self.selected {
+            Some(source) => source
+                .ranges
+                .get(i)
+                .ok_or("Missing selected AV2 frame")?
+                .clone(),
+            None => self
+                .unit
+                .frames()
+                .get(i)
+                .ok_or("Missing AV2 frame")?
+                .obu_range(),
+        };
+        Ok(self.physical.start + range.start..self.physical.start + range.end)
+    }
 }
 
 struct Av2Reconstruction {
@@ -699,25 +730,22 @@ impl<'a> Av2Render<'a> {
 }
 
 impl Av2 {
-    fn waiting_units(
+    fn preceding_units(
         assembler: &mut Av2TemporalAssembler,
         record: &Record<'_>,
-        start: SubUnitId,
+        start: usize,
+        mut check: impl FnMut(&Av2TemporalAssembler, Av2TemporalUnit) -> Result<(), VideoIssue>,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<(), VideoIssue> {
         let end = record.assembly.group.start;
-        let start = start.0 as usize;
+        if start > end {
+            return Err(av2::DecodeError::MissingReference.into());
+        }
         if start == end {
             return Ok(());
         }
         // Replay the original global OBUs, including their physical offsets.
         // The assembler bounds each TU separately and checks every delimiter.
-        let check = |tu: Av2TemporalUnit| -> Result<(), VideoIssue> {
-            if !tu.frames().is_empty() || tu.waiting_xlayers() == 0 {
-                return Err("Unexpected AV2 picture in a waiting interval".into());
-            }
-            Ok(())
-        };
         for i in start..end {
             if stop() {
                 return Err(VideoIssue::Cancelled);
@@ -736,22 +764,21 @@ impl Av2 {
                 .push(offset, obu)
                 .map_err(av2::DecodeError::from)?
             {
-                check(tu)?;
+                check(assembler, tu)?;
             }
         }
-        check(
-            assembler
-                .finish()
-                .map_err(av2::DecodeError::from)?
-                .ok_or("Missing waiting AV2 temporal unit")?,
-        )
+        let last = assembler
+            .finish()
+            .map_err(av2::DecodeError::from)?
+            .ok_or("Missing waiting AV2 temporal unit")?;
+        check(assembler, last)
     }
 
     fn assemble(
         &mut self,
         record: &Record<'_>,
         stop: &mut dyn FnMut() -> bool,
-    ) -> Result<Av2TemporalUnit, VideoIssue> {
+    ) -> Result<PendingAv2, VideoIssue> {
         let frame = record.assembly;
         let FrameSyntax::Av2 {
             previous,
@@ -770,7 +797,20 @@ impl Av2 {
             return Err(av2::DecodeError::MissingReference.into());
         }
         if self.assembler.is_none() {
-            let mut assembler = if recording_start.is_some() {
+            let point = record.index.requested_av2_operating_point();
+            if let Some(choice) = point {
+                let binding = record
+                    .index
+                    .av2_point_binding(SubUnitId(frame.group.start as u32))
+                    .ok_or("Missing AV2 operating point binding")?;
+                self.operating_point = Some(Box::new(Av2PointReplay {
+                    selection: Av2OperatingPointAssembler::new(choice),
+                    next_input: binding.replay_start.0 as usize,
+                }));
+            }
+            let mut assembler = if !record.index.av2_complete_stream()
+                && (recording_start.is_some() || point.is_some())
+            {
                 Av2TemporalAssembler::for_random_access()
             } else {
                 Av2TemporalAssembler::default()
@@ -814,8 +854,35 @@ impl Av2 {
             self.assembler = Some(assembler);
         }
         let assembler = self.assembler.as_mut().ok_or("AV2 assembler unavailable")?;
-        if let Some(start) = recording_start {
-            Self::waiting_units(assembler, record, start, stop)?;
+        if let Some(point) = &mut self.operating_point {
+            // Even a filtered TU may carry changes for later pictures. Cold
+            // replay also restores inherited OPS declarations before a key.
+            Self::preceding_units(
+                assembler,
+                record,
+                point.next_input,
+                |full, tu| {
+                    point
+                        .selection
+                        .select(full, &tu)
+                        .map_err(av2::DecodeError::from)?;
+                    Ok(())
+                },
+                stop,
+            )?;
+        } else if let Some(start) = recording_start {
+            Self::preceding_units(
+                assembler,
+                record,
+                start.0 as usize,
+                |_, tu| {
+                    if !tu.frames().is_empty() || tu.waiting_xlayers() == 0 {
+                        return Err("Unexpected AV2 picture in a waiting interval".into());
+                    }
+                    Ok(())
+                },
+                stop,
+            )?;
         }
         let mut remaining = Av2TemporalAssembler::MAX_UNIT_BYTES;
         let mut obus = Vec::new();
@@ -858,6 +925,31 @@ impl Av2 {
                 .map_err(av2::DecodeError::from)?
                 .ok_or("Missing complete AV2 temporal unit")?
         };
+        if frame.group.len() != unit.obus().len() {
+            return Err(av2::DecodeError::MissingReference.into());
+        }
+        let (unit, selected) = if let Some(point) = &mut self.operating_point {
+            let selection = point
+                .selection
+                .select(assembler, &unit)
+                .map_err(av2::DecodeError::from)?;
+            let ranges = selection
+                .frame_indices
+                .iter()
+                .map(|&i| unit.frames()[i].obu_range())
+                .collect();
+            let extracted = selection.unit.ok_or("Missing AV2 operating point frame")?;
+            point.next_input = frame.group.end;
+            (
+                extracted,
+                Some(SelectedOrigins {
+                    ranges,
+                    obus: selection.obu_indices,
+                }),
+            )
+        } else {
+            (unit, None)
+        };
         // The first instruction can be leading even when a peer in the
         // same temporal unit is active. Check its own reconstruction step.
         let first = if unit
@@ -873,7 +965,12 @@ impl Av2 {
         if first != step {
             return Err(av2::DecodeError::MissingReference.into());
         }
-        Ok(unit)
+        Ok(PendingAv2 {
+            physical: frame.group.clone(),
+            selected,
+            unit,
+            next: 0,
+        })
     }
 
     fn advance(
@@ -885,22 +982,15 @@ impl Av2 {
         // Multiple producers may share an IVF/MP4 record or occupy separate
         // raw OBU records. Commit the assembler exactly once, and advance
         // the pixel decoder once for each physical instruction in that TU.
-        let start = input.assembly.group.start;
         let mut pending = match self.pending.take() {
             Some(pending) => pending,
-            None => PendingAv2 {
-                start,
-                unit: self.assemble(input, stop)?,
-                next: 0,
-            },
+            None => self.assemble(input, stop)?,
         };
         let tu = &pending.unit;
         let index = pending.next;
         let frame = tu.frames().get(index).ok_or("Missing AV2 instruction")?;
-        let coded = frame.obu_range();
-        if start != pending.start
-            || input.assembly.group.len() != tu.obus().len()
-            || input.assembly.coded != (start + coded.start..start + coded.end)
+        if input.assembly.group != pending.physical
+            || input.assembly.coded != pending.coded(index)?
         {
             return Err(av2::DecodeError::MissingReference.into());
         }
@@ -911,6 +1001,7 @@ impl Av2 {
                     blocks: Some(av2_blocks::capture(
                         input,
                         frame,
+                        pending.selected.as_ref().map(|s| s.obus.as_slice()),
                         &observed.picture,
                         observed.blocks,
                     )),
@@ -927,7 +1018,7 @@ impl Av2 {
                 })
         };
         if index + 1 == tu.frames().len() {
-            self.last = Some(SubUnitId((start + tu.frames()[0].obu_range().start) as u32));
+            self.last = Some(SubUnitId(pending.coded(0)?.start as u32));
         } else {
             pending.next += 1;
             self.pending = Some(pending);

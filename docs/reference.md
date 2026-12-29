@@ -732,6 +732,8 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 
 **AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)按逻辑流分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
 
+- 对 AV2 Annex B 或 `AV02` IVF 文件，`yams-probe` 和 `yams-analyzer` 可用 `--av2-operating-point X:OPS:INDEX` 选择[操作点](../codec/av2/src/assembly/selection.rs)。X 为 0 至 30 时指定本地操作点集所在的扩展层，31 表示全局操作点集。OPS 是 0 至 15 的集标识，INDEX 是从 0 开始的点序号，最高为 6。选择需要有效的声明和对应的参考链。指定的操作点缺失时会报告错误。比较两份文件时分别使用 `--left-av2-operating-point` 和 `--right-av2-operating-point`。
+- 选层后，`query pictures` 和 `query displays` 按所选画面编号，JSON 的 `source.av2_operating_point` 标明请求，行内 `av2_operating_point_set` 给出生效声明的单元号和记录号。可用 `inspect --record` 查看被跳过的原始帧头。选层会话只能按原样导出包含所有层的完整源文件。选层可与 `--av2-complete-stream` 合用。
 - 从多流录制片段开始预览时，各扩展层分别等待自己的随机访问点。已起播的流可以继续输出。等待期间的 OBU 仍可检查。即使等待和起播发生在同一条 IVF 记录内，也按时间单元顺序回放。单流片段可保留缺少历史的画面供诊断，这些画面不能充当后续流的起播依据。
 - 一条指令可触发多幅画面显示。显示已有帧（SEF）可再次显示参考槽中的画面，无需生成第二幅重建图像。遇到历史中断、顺序冲突或不支持的层依赖时停止推导。仅到达文件末尾不会强行输出等待中的画面。
 - [完整码流的最后一批显示](../analyzer/inputs/tests/elementary_video/av2_complete.rs)需要由调用者确认输入完整。对本地 AV2 裸流、`AV02` IVF 或[自带初始化信息和全部样本的 AV2 MP4](../analyzer/inputs/src/ingest/mp4/av2.rs)，给 `yams-probe` 或 `yams-analyzer` 加上 `--av2-complete-stream`。比较两个文件时用 `--left-av2-complete-stream`、`--right-av2-complete-stream` 分别声明。索引检查记录边界、引用历史和输出顺序，遇到截断或无法解析的依赖会中止。要校验实际像素，仍需运行解码检查。
@@ -748,6 +750,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 
 ```bash
 ./target/release/yams-probe query displays analyzer/inputs/tests/svt-av2.ivf --record 1 --format json
+./target/release/yams-probe query displays codec/av2/tests/data/avm-mlayer-tip.obu --av2-operating-point 0:0:0 --format json
 ./target/release/yams-probe query displays codec/av2/tests/data/avm-order-resize.obu --av2-complete-stream --format json
 ./target/release/yams-probe query pictures codec/vvc/tests/vtm-ols.vvc --vvc-operating-point 1:0 --format json
 ./target/release/yams-probe video refs codec/vvc/tests/vvenc-b.vvc --display 0 --mode candidates

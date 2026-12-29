@@ -39,11 +39,12 @@ impl Diagnostic for CaptureError {
 pub(super) fn capture(
     input: &Record<'_>,
     frame: &Av2CodedFrame,
+    selected: Option<&[usize]>,
     picture: &Picture,
     blocks: Result<native::BlockMap, BlockMapError>,
 ) -> Result<Observation, BlockError> {
     blocks
-        .and_then(|map| Observation::bind(input, frame, picture, map))
+        .and_then(|map| Observation::bind(input, frame, selected, picture, map))
         .map_err(|error| {
             let message = match error {
                 BlockMapError::Unsupported => "No coding blocks for this AV2 producer",
@@ -73,6 +74,7 @@ impl Observation {
     fn bind(
         input: &Record<'_>,
         frame: &Av2CodedFrame,
+        selected: Option<&[usize]>,
         picture: &Picture,
         map: native::BlockMap,
     ) -> Result<Self, BlockMapError> {
@@ -120,6 +122,12 @@ impl Observation {
             .chain(frame.continuations().iter().map(|&(i, _)| i));
         let mut tiles = Vec::with_capacity(count);
         for (group, index) in groups.iter().zip(indices) {
+            // Both the first tile group and continuation indices are in
+            // the extracted TU. Map each separately to the original carrier.
+            let index = match selected {
+                Some(indices) => *indices.get(index).ok_or(Inconsistent)?,
+                None => index,
+            };
             let physical = input
                 .assembly
                 .group

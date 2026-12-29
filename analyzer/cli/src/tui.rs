@@ -36,10 +36,11 @@ impl Request {
             if self.input.init.is_some()
                 || self.record.is_some()
                 || self.input.vvc_operating_point.is_some()
+                || self.input.av2_operating_point.is_some()
                 || self.input.av2_complete_stream
             {
                 return Err(ProbeError::Usage(
-                    "--init, --record, --vvc-operating-point and --av2-complete-stream require a recording",
+                    "--init, --record, --vvc-operating-point, --av2-operating-point and --av2-complete-stream require a recording",
                 ));
             }
             let mut options = self.connection.options();

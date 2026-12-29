@@ -93,6 +93,11 @@ pub fn source(s: &AnalysisSession) -> Value {
         if let Some(point) = index.requested_vvc_operating_point() {
             value["vvc_operating_point"] = vvc_operating_point(point);
         }
+        if let Some(point) = index.requested_av2_operating_point() {
+            value["av2_operating_point"] = json!({
+                "xlayer_id": point.xlayer_id(), "ops_id": point.ops_id(), "op_index": point.op_index()
+            });
+        }
         if index.av2_complete_stream() {
             value["av2_complete_stream"] = true.into();
         }
@@ -116,6 +121,19 @@ pub(super) fn display_release(
 
 fn source_label(value: &Value) -> Option<String> {
     let name = value["name"].as_str()?.escape_default();
+    let av2 = &value["av2_operating_point"];
+    if let (Some(x), Some(set), Some(index)) = (
+        av2["xlayer_id"].as_u64(),
+        av2["ops_id"].as_u64(),
+        av2["op_index"].as_u64(),
+    ) {
+        let end = if value["av2_complete_stream"] == true {
+            " complete stream"
+        } else {
+            ""
+        };
+        return Some(format!("{name} [AV2 {x}:{set}:{index}{end}]"));
+    }
     if value["av2_complete_stream"] == true {
         return Some(format!("{name} [AV2 complete stream]"));
     }

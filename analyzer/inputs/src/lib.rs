@@ -43,7 +43,7 @@ pub use ingest::matroska::{MatroskaSample, MatroskaSession};
 pub use ingest::mp4::{Movie, MovieInventory, Mp4VideoEdit, Mp4VideoProjection};
 pub use ingest::ogg::{OggSession, OggStream};
 pub use ingest::{SampleFraming, requires_separate_alpha};
-pub use model::{InputOptions, Inputs, VvcOperatingPoint};
+pub use model::{Av2OperatingPoint, InputOptions, Inputs, VvcOperatingPoint};
 
 #[cfg(test)]
 mod tests {
