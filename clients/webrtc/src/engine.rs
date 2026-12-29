@@ -12,10 +12,11 @@ use std::{
 };
 
 use client_utils::{
+    rtp::new_rtp_negotiation,
     sink::{RtpPlayout, RtpPlayoutTrack, SequencedMediaFrame},
     tap::{
-        NoopTap, RtpWireTransport, TapDir, TapEvent, TapHandshakeEvent, TapSequencer,
-        TapTransportKind, TapUnitId, WireTap,
+        NoopTap, RtpWireTransport, TapDir, TapEvent, TapHandshakeEvent, TapRtpNegotiationId,
+        TapSequencer, TapTransportKind, TapUnitId, WireTap,
     },
 };
 use rtp_formats::{packet::RtpTrivialPacket, rtcp::compound_packet::RtcpCompoundPacket};
@@ -197,11 +198,37 @@ impl<T: WireTap> WebRtcClientEngine<T> {
     pub fn new(
         now: Instant,
         clock_anchor: ClockAnchor,
-        mut ice: IceAgent,
+        ice: IceAgent,
         cert: WebRtcCertificate,
         negotiated: ClientNegotiatedSession,
         mtu: usize,
         tap: T,
+    ) -> WebRtcClientResult<Self> {
+        // A standalone engine has no captured signaling. Keep its installed
+        // receivers distinct even if the same tap observes a later engine.
+        let negotiation = match negotiated.role {
+            SessionRole::WhepPlay => new_rtp_negotiation::<T>(),
+            SessionRole::WhipPublish => None,
+        };
+        Self::with_negotiation(
+            now,
+            clock_anchor,
+            ice,
+            cert,
+            negotiated,
+            mtu,
+            (tap, negotiation),
+        )
+    }
+
+    pub(crate) fn with_negotiation(
+        now: Instant,
+        clock_anchor: ClockAnchor,
+        mut ice: IceAgent,
+        cert: WebRtcCertificate,
+        negotiated: ClientNegotiatedSession,
+        mtu: usize,
+        (tap, negotiation): (T, Option<TapRtpNegotiationId>),
     ) -> WebRtcClientResult<Self> {
         // Even on ICE-TCP, one RTP datagram must fit a 16-bit frame.
         let mtu = if mtu == 0 {
@@ -270,6 +297,12 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
         let candidates = engine.negotiated.remote_candidates.clone();
         engine.drive_transport(now, TransportInput::Start(&candidates))?;
+        if T::ENABLED
+            && let Some(negotiation) = negotiation
+            && let ClientMedia::Play(receiver) = &mut engine.media
+        {
+            receiver.observe_config(now, negotiation, &engine.negotiated, &mut engine.tap);
+        }
         Ok(engine)
     }
 

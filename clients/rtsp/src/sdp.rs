@@ -4,7 +4,7 @@
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use rtp_adapter::{
     errors::RtpAdapterError,
-    sdp::{RtpMediaParameters, RtpTrackSpec},
+    sdp::{RtpMediaParameters, RtpPayloadSource, RtpTrackSpec},
 };
 use rtp_session::srtp::SrtpProfile;
 use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
@@ -27,6 +27,9 @@ use crate::{
 
 #[derive(Clone)]
 pub struct RtspTrackDescriptor {
+    /// Original SDP location, before unsupported media sections are skipped.
+    pub media_index: usize,
+    pub source: RtpPayloadSource,
     pub media_type: SDPMediaType,
     pub setup_url: Url,
     pub control_raw: Option<String>,
@@ -134,11 +137,11 @@ pub fn parse_describe_presentation(
         ) {
             continue;
         }
-        let candidate = RtpTrackSpec::select(media);
+        let candidate = RtpTrackSpec::select_with_source(media);
         // A bad encoding can coexist with a playable sibling media section.
         // Conflicting attributes are ambiguous and must still fail immediately.
         let rejected_payload = matches!(candidate, Err(RtpAdapterError::InvalidPayload(_)));
-        let RtpTrackSpec { map: rtpmap, fmtp } = match candidate
+        let (RtpTrackSpec { map: rtpmap, fmtp }, source) = match candidate
             .ctx(RtspClientError::SelectTrack, |error| {
                 frame!("rtsp.select_track", media_index).with_reason(error.diagnostic())
             }) {
@@ -163,6 +166,8 @@ pub fn parse_describe_presentation(
             .flatten()
             .filter(|&(pt, _)| pt != rtpmap.payload_type);
         tracks.push(RtspTrackDescriptor {
+            media_index,
+            source,
             media_type: media.media_line.media_type.clone(),
             setup_url,
             control_raw,

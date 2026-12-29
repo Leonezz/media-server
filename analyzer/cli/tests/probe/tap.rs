@@ -143,6 +143,78 @@ fn tap_reports_distinct_gaps_without_guessing_delivery_or_packet_loss() {
 }
 
 #[test]
+fn tap_uses_exact_negotiation_and_track_keys_in_both_directions() {
+    let sdp = |n: u64| json!({"event":"Sdp","direction":"Rx","negotiation":n,"bytes":120});
+    let config = json!({"event":"RtpTrackConfigured","negotiation":u64::MAX,"track_key":0,
+        "media_index":3,"codec":"video","clock_rate":90000,"channels":null,
+        "initial_config":true,"rtx":null,
+        "primary":{"payload_type":96,"format_index":2,"rtpmap":{"kind":"attribute","index":5},"fmtp_index":8}});
+    let packet = |id| {
+        json!({"event":"TransportUnit","kind":"Rtp","direction":"Rx","id":id,
+        "bytes":12,"ssrc":7,"payload_type":96,"seq":42,"timestamp":9,"marker":true,"is_rtx":false})
+    };
+    let decision = |id, negotiation: Option<u64>| {
+        json!({"event":"RtpAdmission","unit":id,"negotiation":negotiation,
+        "track_key":0,"media_ssrc":7,"generation":id,"seq":42,"decision":"accepted"})
+    };
+    let dir = archive(&[
+        (1, sdp(u64::MAX)),
+        (1, config.clone()),
+        (2, sdp(u64::MAX)),
+        (2, config),
+        (1, packet(0)),
+        (1, decision(0, Some(u64::MAX))),
+        (1, packet(1)),
+        (1, decision(1, None)),
+        (1, sdp(0)),
+        (1, packet(2)),
+        (1, decision(2, Some(u64::MAX))),
+    ]);
+    let max = u64::MAX.to_string();
+    let read = |args: &[&str], status| {
+        let mut argv = vec!["tap", "tap.jsonl", "--require-complete", "--session", "1"];
+        argv.extend_from_slice(args);
+        json_in(Some(dir.path()), &argv, status)
+    };
+    let by_unit = read(&["--unit", "0"], 0);
+    assert_eq!(
+        by_unit["data"]["rows"][1]["rtp_binding"],
+        json!({
+            "status":"bound","remote_sdp_event_seq":1,"config_event_seq":2
+        })
+    );
+    let track = read(&["--negotiation", &max, "--track-key", "0"], 0);
+    let rows = track["data"]["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["event_seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [2, 6, 11]
+    );
+    assert_eq!(rows[0]["rtp_binding"]["recorded_decisions"], 2);
+    assert_eq!(rows[0]["primary"]["rtpmap"]["index"], 5);
+    let session = read(&["--negotiation", &max], 0);
+    assert_eq!(
+        session["data"]["rows"][0]["rtp_binding"]["recorded_configs"],
+        1
+    );
+    let unknown = read(&["--event", "8"], 5);
+    assert_eq!(
+        unknown["data"]["rows"][0]["rtp_binding"]["status"],
+        "unknown"
+    );
+    assert_eq!(
+        unknown["diagnostics"][0]["code"],
+        "tap.unknown_configuration"
+    );
+    let attempted = read(&["--negotiation", "0"], 5);
+    assert_eq!(
+        attempted["data"]["rows"][0]["rtp_binding"],
+        json!({"status":"description","recorded_configs":0})
+    );
+}
+
+#[test]
 fn tap_rejects_invalid_input_before_reporting_any_prefix_or_untrusted_values() {
     let dir = archive(&[
         (1, json!({"event":"QuicEstablished"})),
@@ -161,6 +233,13 @@ fn tap_rejects_invalid_input_before_reporting_any_prefix_or_untrusted_values() {
         &["--unit", "0"][..],
         &["--session", "0"],
         &["--session", "1", "--event", "0"],
+        &["--negotiation", "1"],
+        &["--negotiation", "1", "--track-key", "0"],
+        &["--session", "1", "--track-key", "1"],
+        &["--session", "1", "--event", "1", "--track-key", "0"],
+        &["--session", "1", "--unit", "1", "--track-key", "0"],
+        &["--session", "1", "--frame-seq", "1", "--track-key", "0"],
+        &["--session", "1", "--negotiation", "1", "--unit", "0"],
         &["--session", "1", "--frame-seq", "0", "--unit", "0"],
     ] {
         let mut argv = vec!["tap", "tap.jsonl"];

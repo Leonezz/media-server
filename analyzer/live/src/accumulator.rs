@@ -10,11 +10,12 @@ use std::{
 use analyzer_inputs::{
     AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DeliveryEvidence,
     DeliverySource, DeliveryStep, DemuxedVideo, FrameId, FrameKind, FrameTime, HttpPartKind,
-    InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, RtpAdmission,
-    RtpDecision, RtpEvidence, RtxSkip, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId,
-    TrackId, TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping, WireRecord,
+    InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, RtpCodec,
+    RtpDecision, RtpEvidence, RtpMediaKind, SessionBuilder, SessionOrigin, SignalingEvent,
+    SignalingId, TrackId, TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping,
+    WireRecord,
     ingest::{
-        IngestDraft, LocalDelivery,
+        IngestDraft, LocalDelivery, RtpConflict, RtpObservation, RtpUpdate,
         flv::FlvTagIndexer,
         moq::{self, MoqSignaling},
         mp4::{self, LocatedFrame, Mp4BoxPosition, Mp4Delivery, Mp4Stream},
@@ -26,8 +27,8 @@ use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
         HttpBodyKind, HttpResponseLane, ManifestKind, TapBoxPosition, TapDeliveryStep, TapDir,
-        TapEvent, TapFrameSource, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpAdmission,
-        TapRtpSource, TapRtxSkip, TapSignalingEvent, TapTransportKind, TapUnitId,
+        TapEvent, TapFrameSource, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpCodec,
+        TapRtpSource, TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
 use flv_formats::{file, header::FLVHeader, tag::flv_tag_header::FLVTagType};
@@ -475,6 +476,7 @@ struct VideoState {
 pub struct LiveSessionAccumulator {
     flv_failures: FailureCount,
     delivery_failures: FailureCount,
+    observation_failures: FailureCount,
     mp4_failures: SampleFailures,
     name: String,
     format: InputFormat,
@@ -607,6 +609,7 @@ impl LiveSessionAccumulator {
             ts_audio_cursors: HashMap::new(),
             flv_failures: FailureCount::default(),
             delivery_failures: FailureCount::default(),
+            observation_failures: FailureCount::default(),
             mp4_failures: SampleFailures::Live(FailureCount::default()),
             http: HttpProgress::default(),
             paired: HashMap::new(),
@@ -1635,6 +1638,28 @@ impl LiveSessionAccumulator {
             }) => {
                 self.record_delivery(ts_us, frame_seq, submission, step);
             }
+            TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)) => {
+                let config = config.map_codec(|codec| match codec {
+                    TapRtpCodec::Audio(name) => RtpCodec {
+                        media: RtpMediaKind::Audio,
+                        name,
+                    },
+                    TapRtpCodec::Video(name) => RtpCodec {
+                        media: RtpMediaKind::Video,
+                        name,
+                    },
+                });
+                let summary = format!(
+                    "RTP track {} configured at media {}",
+                    config.track_key, config.media_index
+                );
+                self.rtp_transport(
+                    ts_us,
+                    RtpObservation::Configured(config.into()),
+                    "RTP",
+                    summary,
+                );
+            }
             TapEvent::Qos(TapQosEvent::SequenceGap {
                 source,
                 expected_seq,
@@ -1671,10 +1696,6 @@ impl LiveSessionAccumulator {
                 rtx_seq,
                 reason,
             }) => {
-                let reason = match reason {
-                    TapRtxSkip::PaddingProbe => RtxSkip::PaddingProbe,
-                    TapRtxSkip::Malformed => RtxSkip::Malformed,
-                };
                 self.record_rtp(
                     ts_us,
                     source,
@@ -1690,17 +1711,14 @@ impl LiveSessionAccumulator {
                 seq,
                 decision,
             }) => {
-                let outcome = match decision {
-                    TapRtpAdmission::Accepted => RtpAdmission::Accepted,
-                    TapRtpAdmission::Resynchronized => RtpAdmission::Resynchronized,
-                    TapRtpAdmission::AlreadyBuffered => RtpAdmission::AlreadyBuffered,
-                    TapRtpAdmission::BehindWindow => RtpAdmission::BehindWindow,
-                    TapRtpAdmission::RetiredSource => RtpAdmission::RetiredSource,
-                    TapRtpAdmission::UnexpectedPayloadType => RtpAdmission::UnexpectedPayloadType,
-                    TapRtpAdmission::AuxiliaryRejected => RtpAdmission::AuxiliaryRejected,
-                    TapRtpAdmission::IngestFailed => RtpAdmission::IngestFailed,
-                };
-                self.record_rtp(ts_us, source, RtpDecision::Admission { seq, outcome });
+                self.record_rtp(
+                    ts_us,
+                    source,
+                    RtpDecision::Admission {
+                        seq,
+                        outcome: decision,
+                    },
+                );
             }
             TapEvent::Qos(_) => {}
         }
@@ -1713,16 +1731,6 @@ impl LiveSessionAccumulator {
         submission: Option<u64>,
         step: TapDeliveryStep,
     ) {
-        let step = match step {
-            TapDeliveryStep::Offered => DeliveryStep::Offered,
-            TapDeliveryStep::OfferRejected => DeliveryStep::OfferRejected,
-            TapDeliveryStep::SubmitFailed => DeliveryStep::SubmitFailed,
-            TapDeliveryStep::Submitted => DeliveryStep::Submitted,
-            TapDeliveryStep::Flushed => DeliveryStep::Flushed,
-            TapDeliveryStep::FlushFailed => DeliveryStep::FlushFailed,
-            TapDeliveryStep::FlushTimedOut => DeliveryStep::FlushTimedOut,
-            TapDeliveryStep::FlushCancelled => DeliveryStep::FlushCancelled,
-        };
         // Stage the binding alongside its receipt. A rejected event must not
         // consume the accepted frame or acknowledge the pending submission.
         let mut accepted = self.lineage.accepted;
@@ -1846,8 +1854,6 @@ impl LiveSessionAccumulator {
                 ("RTP", format!("RTP reorder seq={seq} {outcome:?}"))
             }
         };
-        let index = self.draft.transport.len();
-        let id = TransportId(index as u32);
         let packet_id = self
             .lineage
             .packets
@@ -1857,35 +1863,101 @@ impl LiveSessionAccumulator {
                 self.draft.packets[packet.0 as usize].inspect_target
                     == analyzer_inputs::targets::RTP_PACKET
             });
-        if packet_id.is_none() {
+        let id = self.rtp_transport(
+            timestamp_us,
+            RtpObservation::Decision(RtpEvidence {
+                unit: source.unit.0,
+                packet_id,
+                negotiation: source.negotiation,
+                track_key: source.track_key,
+                media_ssrc: source.media_ssrc,
+                generation: source.generation.map(|unit| unit.0),
+                decision,
+            }),
+            protocol,
+            summary,
+        );
+        if packet_id.is_none()
+            && let Some(id) = id
+        {
             self.lineage
                 .waiting_rtp
                 .entry(source.unit)
                 .or_default()
                 .push(id);
         }
-        self.draft.container_configs.record_rtp_evidence(
-            id,
-            RtpEvidence {
-                unit: source.unit.0,
-                packet_id,
-                track_key: source.track_key,
-                media_ssrc: source.media_ssrc,
-                generation: source.generation.map(|unit| unit.0),
-                decision,
-            },
-        );
+    }
+
+    fn rtp_transport(
+        &mut self,
+        timestamp_us: i64,
+        observation: RtpObservation,
+        protocol: &'static str,
+        summary: String,
+    ) -> Option<TransportId> {
+        let index = self.draft.transport.len();
+        let id = TransportId(self.observation_id(index)?);
+        let direction = match &observation {
+            RtpObservation::Configured(_) => "Local",
+            RtpObservation::Decision(_) => "Rx",
+        };
+        let update = self
+            .draft
+            .container_configs
+            .record_rtp_transport(id, observation);
+        if !self.accept_rtp_update(update) {
+            return None;
+        }
         self.draft.transport.push(TransportEvent {
             id,
             index,
             timestamp_us,
-            direction: "Rx".to_owned(),
+            direction: direction.to_owned(),
             protocol: protocol.to_owned(),
             summary,
             byte_range: 0..0,
             inspect_target: InspectTarget::RawBytes,
             wire: None,
         });
+        Some(id)
+    }
+
+    fn observation_id(&mut self, index: usize) -> Option<u32> {
+        u32::try_from(index)
+            .inspect_err(|error| {
+                self.reject_observation(error, "observation.id_exhausted");
+            })
+            .ok()
+    }
+
+    fn accept_rtp_update(&mut self, result: Result<RtpUpdate, RtpConflict>) -> bool {
+        match result {
+            Ok(RtpUpdate::Rebound) => self.builder.mark_prefix_changed(),
+            Ok(RtpUpdate::Stable) => {}
+            Err(error) => {
+                self.reject_observation(&error, "rtp.event_conflict");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reject_observation(
+        &mut self,
+        error: &(dyn std::error::Error + 'static),
+        code: &'static str,
+    ) {
+        if let Some(count) = self.observation_failures.record() {
+            log_failure!(
+                WARN,
+                "analyzer.index_observation",
+                error,
+                yams_diagnostics::reason!(code)
+                    .with_origin(yams_diagnostics::SourceLocation::caller()),
+                "Skipped a transport or signaling observation with an invalid identity",
+                count = count
+            );
+        }
     }
 
     fn handle_handshake(&mut self, ts_us: i64, hs: TapHandshakeEvent) {
@@ -2724,6 +2796,7 @@ impl LiveSessionAccumulator {
 
     fn handle_signaling(&mut self, ts_us: i64, sig: TapSignalingEvent) {
         use analyzer_core::SignalingEvidence;
+        let mut remote_sdp = None;
         let (protocol, direction, summary, bytes_opt, target, evidence) = match sig {
             TapSignalingEvent::SipControl {
                 direction,
@@ -2757,10 +2830,14 @@ impl LiveSessionAccumulator {
                 return self.record_http(ts_us, kind, summary, 0..0, raw_head);
             }
             TapSignalingEvent::Sdp {
+                negotiation,
                 kind,
                 direction,
                 sdp_text,
             } => {
+                if direction == TapDir::Rx {
+                    remote_sdp = negotiation;
+                }
                 let b = Bytes::copy_from_slice(sdp_text.as_bytes());
                 let is_frag = kind.contains("sdpfrag") || kind.contains("ice-restart");
                 let target = if is_frag {
@@ -2840,12 +2917,24 @@ impl LiveSessionAccumulator {
             }
         };
 
+        let Some(id) = self.observation_id(self.draft.signaling.len()) else {
+            return;
+        };
+        let sig_id = SignalingId(id);
+        if let Some(negotiation) = remote_sdp {
+            let update = self
+                .draft
+                .container_configs
+                .record_rtp_description(sig_id, negotiation);
+            if !self.accept_rtp_update(update) {
+                return;
+            }
+        }
         let range = bytes_opt
             .as_ref()
             .filter(|_| self.format != analyzer_inputs::formats::FLV)
             .map(|b| self.wire_buf.append(b))
             .unwrap_or(0..0);
-        let sig_id = SignalingId(self.draft.signaling.len() as u32);
         self.draft.signaling.push(SignalingEvent {
             id: sig_id,
             index: self.draft.signaling.len(),
@@ -3279,14 +3368,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn live_queue_event_identity_keeps_both_indexes_consistent_across_snapshots() {
+    fn trim(frame_seq: u64, frame: u64) -> analyzer_core::LiveQueueDecision {
         use analyzer_core::{
             LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
         };
-        use analyzer_inputs::ingest::DeliveryConflict;
-
-        let trim = |frame_seq, frame| LiveQueueDecision {
+        LiveQueueDecision {
             trigger: QueueTrigger::Offer { frame_seq },
             effect: QueueEffect::Frame {
                 frame,
@@ -3294,7 +3380,13 @@ mod tests {
                     cause: RecoveryCause::FrameLimit,
                 },
             },
-        };
+        }
+    }
+
+    #[test]
+    fn live_queue_event_identity_keeps_both_indexes_consistent_across_snapshots() {
+        use analyzer_inputs::ingest::DeliveryConflict;
+
         let mut live = LiveSessionAccumulator::new("queue", analyzer_inputs::formats::RTSP);
         let decision = trim(22, 11);
         let tap = || TapEvent::Qos(TapQosEvent::LiveQueue(decision));
@@ -3328,26 +3420,94 @@ mod tests {
     }
 
     #[test]
-    fn unbound_auxiliary_packets_are_distinct_from_ingest_failures() {
-        for (decision, outcome) in [
-            (
-                TapRtpAdmission::AuxiliaryRejected,
-                RtpAdmission::AuxiliaryRejected,
-            ),
-            (TapRtpAdmission::IngestFailed, RtpAdmission::IngestFailed),
+    fn rtp_registration_is_idempotent_and_rejects_reused_event_ids_before_publication() {
+        use crate::tests::rtp_negotiation::{description, receive, selected};
+        use analyzer_core::{RtpLookup, RtpNegotiationId};
+        use analyzer_inputs::ingest::DeliveryConflict;
+
+        let now = Instant::now();
+        let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+        let (id, other) = (RtpNegotiationId(1), RtpNegotiationId(2));
+        for event in [
+            description(Some(id), TapDir::Rx),
+            selected(id, 0),
+            receive(Some(id), 7),
         ] {
+            live.push_tap_event(now, event);
+        }
+        let first = live.snapshot().unwrap();
+        let q = first.queries();
+        let (commit, decision) = (TransportId(0), TransportId(1));
+        let config = RtpObservation::Configured((*q.rtp_track_config(commit).unwrap()).into());
+        let input = RtpObservation::Decision(*q.rtp_evidence(decision).unwrap());
+        let c = &mut live.draft.container_configs;
+        let signal = SignalingId(0);
+        assert_eq!(c.record_rtp_description(signal, id), Ok(RtpUpdate::Stable));
+        assert_eq!(
+            c.record_rtp_description(signal, other),
+            Err(RtpConflict::Signaling(signal))
+        );
+        for (event, observed, conflict) in [(commit, &config, &input), (decision, &input, &config)]
+        {
+            assert_eq!(
+                c.record_rtp_transport(event, observed.clone()),
+                Ok(RtpUpdate::Stable)
+            );
+            assert_eq!(
+                c.record_rtp_transport(event, conflict.clone()),
+                Err(RtpConflict::Transport(event))
+            );
+            assert_eq!(
+                c.record_local_delivery(event, LocalDelivery::Queue(trim(9, 7))),
+                Err(DeliveryConflict(event))
+            );
+        }
+        let next = TransportId(2);
+        c.record_local_delivery(next, LocalDelivery::Queue(trim(9, 7)))
+            .unwrap();
+        assert_eq!(
+            c.record_rtp_transport(next, input),
+            Err(RtpConflict::Transport(next))
+        );
+        live.push_tap_event(now, receive(Some(other), 22));
+        assert!(!live.lineage.waiting_rtp.contains_key(&TapUnitId(22)));
+        assert_eq!(live.draft.transport.len(), 2);
+        assert_eq!(live.observation_failures.total(), 1);
+        // Supply the genuine queue event and ensure rejected observations
+        // left neither a reverse link nor a phantom negotiation.
+        live.push_tap_event(now, TapEvent::Qos(TapQosEvent::LiveQueue(trim(9, 7))));
+        let session = live.snapshot().unwrap();
+        assert_eq!(session.transport.len(), 3);
+        let q = session.queries();
+        assert_eq!(q.rtp_remote_sdp(id), RtpLookup::Unique(signal));
+        assert_eq!(q.rtp_configuration(id, 0), RtpLookup::Unique(commit));
+        assert!(
+            q.rtp_track_events(id, Some(0))
+                .unwrap()
+                .iter()
+                .eq(&[commit, decision])
+        );
+        assert!(q.rtp_track_events(other, None).is_none());
+        assert!(q.live_queue_events(9).unwrap().iter().eq(&[next]));
+    }
+
+    #[test]
+    fn unbound_auxiliary_packets_are_distinct_from_ingest_failures() {
+        use analyzer_core::RtpAdmission;
+        for outcome in [RtpAdmission::AuxiliaryRejected, RtpAdmission::IngestFailed] {
             let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
             live.push_tap_event(
                 Instant::now(),
                 TapEvent::Qos(TapQosEvent::RtpAdmission {
                     source: TapRtpSource {
+                        negotiation: None,
                         unit: TapUnitId(8),
                         track_key: 1,
                         media_ssrc: None,
                         generation: None,
                     },
                     seq: 42,
-                    decision,
+                    decision: outcome,
                 }),
             );
             let session = live.snapshot().unwrap();

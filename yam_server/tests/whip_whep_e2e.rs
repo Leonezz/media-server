@@ -185,6 +185,7 @@ async fn test_whep_empty_post_server_offer_and_patch_sdp_answer_e2e() {
                 kind: "whep-server-offer",
                 direction: TapDir::Rx,
                 sdp_text,
+                negotiation: Some(_),
             }) if sdp_text.contains("a=setup:actpass") && sdp_text.contains("a=sendonly")
         )
     }));

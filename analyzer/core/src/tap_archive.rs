@@ -16,10 +16,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use stream_types::delivery::QueueFrameRole;
-use stream_types::tap_archive::MAX_LINE_BYTES;
+pub use stream_types::rtp::RtpNegotiationId;
 pub use stream_types::tap_archive::{
     DeliveryStep, SessionRole, TAP_VERSION, TapRecord, TapSummary, UnitStatus,
 };
+use stream_types::tap_archive::{Direction, MAX_LINE_BYTES, RtpSource};
 
 use crate::CaptureLimits;
 
@@ -29,8 +30,8 @@ pub struct TapLimits {
     pub max_bytes: usize,
     pub max_records: usize,
     pub max_sessions: usize,
-    /// Frame, submission and unit links. Repeated contributions cost one
-    /// each even when they share a single reverse lookup.
+    /// Frame, submission, unit, negotiation and receiver links. Repeated
+    /// contributions cost one each even when they share a reverse lookup.
     pub max_links: usize,
 }
 
@@ -81,6 +82,10 @@ pub enum TapArchiveError {
     DuplicateUnit { line: usize },
     #[error("conflicting tap submission in the same session at line {line}")]
     Submission { line: usize },
+    #[error("duplicate RTP track configuration in the same negotiation at line {line}")]
+    DuplicateTrack { line: usize },
+    #[error("invalid or duplicate remote SDP for an RTP negotiation at line {line}")]
+    RemoteDescription { line: usize },
 }
 
 /// Each lookup beyond the archive timeline requires an explicit session.
@@ -97,6 +102,33 @@ pub enum TapFocus {
     Frame(u64),
     Unit(u64),
     Event(NonZeroU64),
+    /// With a track key this returns only the configuration and decisions
+    /// carrying that exact key. An SDP has no selected track of its own.
+    Negotiation {
+        id: RtpNegotiationId,
+        track_key: Option<u64>,
+    },
+}
+
+/// Observed links within one session. Remote signaling can be absent on
+/// standalone receivers, and an SDP can precede a failed negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RtpBinding {
+    Description {
+        recorded_configs: usize,
+    },
+    Configured {
+        remote_sdp_event_seq: Option<NonZeroU64>,
+        recorded_decisions: usize,
+    },
+    Bound {
+        remote_sdp_event_seq: Option<NonZeroU64>,
+        config_event_seq: NonZeroU64,
+    },
+    Unknown {
+        remote_sdp_event_seq: Option<NonZeroU64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -150,6 +182,8 @@ pub struct TapEventRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit_role: Option<UnitRole>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtp_binding: Option<RtpBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_peer: Option<DeliveryPeer>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub frame_sources: Vec<FrameSource>,
@@ -160,7 +194,19 @@ pub struct TapEventRef<'a> {
 }
 
 impl TapEventRef<'_> {
-    /// Explicitly recorded coverage, including references off this page.
+    pub fn unknown_configuration(&self) -> bool {
+        matches!(
+            self.rtp_binding,
+            Some(
+                RtpBinding::Unknown { .. }
+                    | RtpBinding::Description {
+                        recorded_configs: 0
+                    }
+            )
+        )
+    }
+
+    /// Coverage of direct and referenced frame units, including off-page lineage.
     pub fn unit_statuses(&self) -> impl Iterator<Item = UnitStatus> {
         let direct = match &self.record.summary {
             TapSummary::FrameLineage { unit_status, .. } => Some(*unit_status),
@@ -176,6 +222,18 @@ impl TapEventRef<'_> {
 
     pub fn missing_event(&self) -> bool {
         !self.missing_unit_ids.is_empty()
+            || matches!(
+                self.rtp_binding,
+                Some(
+                    RtpBinding::Bound {
+                        remote_sdp_event_seq: None,
+                        ..
+                    } | RtpBinding::Configured {
+                        remote_sdp_event_seq: None,
+                        ..
+                    }
+                )
+            )
             || self.frame_sources.iter().any(|frame| {
                 matches!(
                     frame.origin,
@@ -205,6 +263,21 @@ struct SessionIndex {
     frames: HashMap<u64, FrameIndex>,
     units: HashMap<u64, UnitIndex>,
     submissions: HashMap<u64, Submission>,
+    negotiations: HashMap<RtpNegotiationId, NegotiationIndex>,
+}
+
+#[derive(Default)]
+struct NegotiationIndex {
+    remote_sdp: Option<NonZeroU64>,
+    recorded_configs: usize,
+    events: Vec<usize>,
+    tracks: HashMap<u64, TrackIndex>,
+}
+
+#[derive(Default)]
+struct TrackIndex {
+    configuration: Option<NonZeroU64>,
+    events: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -346,6 +419,7 @@ impl SessionIndex {
             frames: HashMap::new(),
             units: HashMap::new(),
             submissions: HashMap::new(),
+            negotiations: HashMap::new(),
         }
     }
 
@@ -385,6 +459,31 @@ impl SessionIndex {
         for seq in lineage.into_iter().chain(referenced_frames(&row.summary)) {
             charge()?;
             self.frames.entry(seq).or_default().events.push(pos);
+        }
+        if let Some((id, track_key)) = negotiation_key(&row.summary) {
+            charge()?;
+            let negotiation = self.negotiations.entry(id).or_default();
+            negotiation.events.push(pos);
+            if let Some(key) = track_key {
+                charge()?;
+                let track = negotiation.tracks.entry(key).or_default();
+                track.events.push(pos);
+                if matches!(row.summary, TapSummary::RtpTrackConfigured(_)) {
+                    if track.configuration.replace(row.event_seq).is_some() {
+                        return Err(TapArchiveError::DuplicateTrack { line });
+                    }
+                    negotiation.recorded_configs += 1;
+                }
+            } else if !matches!(
+                row.summary,
+                TapSummary::Sdp {
+                    direction: Direction::Rx,
+                    ..
+                }
+            ) || negotiation.remote_sdp.replace(row.event_seq).is_some()
+            {
+                return Err(TapArchiveError::RemoteDescription { line });
+            }
         }
         if let TapSummary::FrameDelivery {
             frame_seq,
@@ -456,7 +555,52 @@ impl SessionIndex {
                 .ok()
                 .and_then(|pos| self.timeline.binary_search(&pos).ok())
                 .map_or(&[], |i| slice::from_ref(&self.timeline[i])),
+            TapFocus::Negotiation { id, track_key } => {
+                let Some(negotiation) = self.negotiations.get(&id) else {
+                    return &[];
+                };
+                match track_key {
+                    None => &negotiation.events,
+                    Some(key) => negotiation
+                        .tracks
+                        .get(&key)
+                        .map_or(&[], |track| track.events.as_slice()),
+                }
+            }
         }
+    }
+
+    fn binding(&self, summary: &TapSummary) -> Option<RtpBinding> {
+        let Some((id, track_key)) = negotiation_key(summary) else {
+            // An unbound input stays unknown, even if there is only one
+            // track in the archive with its PT, SSRC or track key.
+            return rtp_source(summary).map(|_| RtpBinding::Unknown {
+                remote_sdp_event_seq: None,
+            });
+        };
+        let negotiation = &self.negotiations[&id];
+        let Some(key) = track_key else {
+            return Some(RtpBinding::Description {
+                recorded_configs: negotiation.recorded_configs,
+            });
+        };
+        let track = &negotiation.tracks[&key];
+        let remote_sdp_event_seq = negotiation.remote_sdp;
+        Some(match track.configuration {
+            None => RtpBinding::Unknown {
+                remote_sdp_event_seq,
+            },
+            Some(_) if matches!(summary, TapSummary::RtpTrackConfigured(_)) => {
+                RtpBinding::Configured {
+                    remote_sdp_event_seq,
+                    recorded_decisions: track.events.len() - 1,
+                }
+            }
+            Some(config_event_seq) => RtpBinding::Bound {
+                remote_sdp_event_seq,
+                config_event_seq,
+            },
+        })
     }
 
     fn view<'a>(&self, record: &'a TapRecord, focus: TapFocus) -> TapEventRef<'a> {
@@ -496,6 +640,7 @@ impl SessionIndex {
             record,
             queue_frame_role,
             unit_role,
+            rtp_binding: self.binding(&record.summary),
             delivery_peer,
             frame_sources: referenced_frames(&record.summary)
                 .map(|frame_seq| FrameSource {
@@ -504,6 +649,29 @@ impl SessionIndex {
                 })
                 .collect(),
             missing_unit_ids,
+        }
+    }
+}
+
+fn rtp_source(summary: &TapSummary) -> Option<&RtpSource> {
+    match summary {
+        TapSummary::SequenceGap { source, .. }
+        | TapSummary::RtpAdmission { source, .. }
+        | TapSummary::RtxRecovered { source, .. }
+        | TapSummary::RtxSkipped { source, .. } => Some(source),
+        _ => None,
+    }
+}
+
+fn negotiation_key(summary: &TapSummary) -> Option<(RtpNegotiationId, Option<u64>)> {
+    match summary {
+        TapSummary::Sdp { negotiation, .. } => negotiation.map(|id| (id, None)),
+        TapSummary::RtpTrackConfigured(config) => {
+            Some((config.negotiation, Some(config.track_key)))
+        }
+        _ => {
+            let source = rtp_source(summary)?;
+            Some((source.negotiation?, Some(source.track_key)))
         }
     }
 }
@@ -528,10 +696,7 @@ fn unit_links(summary: &TapSummary) -> impl Iterator<Item = (u64, UnitRole)> + '
         TapSummary::TransportUnit { id, .. } => (slice::from_ref(id), UnitRole::Transport, None),
         TapSummary::MoqObject { moq } => (slice::from_ref(&moq.unit_id), UnitRole::Transport, None),
         TapSummary::FrameLineage { unit_ids, .. } => (unit_ids, UnitRole::Contribution, None),
-        TapSummary::SequenceGap { source, .. }
-        | TapSummary::RtpAdmission { source, .. }
-        | TapSummary::RtxRecovered { source, .. }
-        | TapSummary::RtxSkipped { source, .. } => {
+        _ if let Some(source) = rtp_source(summary) => {
             let role = if source.generation == Some(source.unit) {
                 UnitRole::InputAndGeneration
             } else {

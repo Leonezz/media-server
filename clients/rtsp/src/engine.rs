@@ -13,7 +13,7 @@ use std::{
 use client_utils::{
     auth::ClientAuth,
     sink::{RtpPlayout, SequencedMediaFrame},
-    tap::{TapDir, TapEvent, TapSequencer, TapSignalingEvent, WireTap},
+    tap::{TapDir, TapEvent, TapRtpNegotiationId, TapSequencer, TapSignalingEvent, WireTap},
 };
 use rtp_session::clock::{ClockAnchor, SenderTimeline, local_cname};
 use rtsp_formats::{RtspMessage, RtspMessageFramed, consts::methods::RtspMethod};
@@ -289,6 +289,7 @@ pub struct RtspClientEngine {
     transactions: Transactions,
     server_methods: Vec<RtspMethod>,
     presentation: Option<RtspPresentationPlan>,
+    rtp_negotiation: Option<TapRtpNegotiationId>,
     staged_udp_ports: HashMap<usize, UdpOffer>,
     staged_srtp_requests: HashMap<usize, bool>,
     session_id: Option<String>,
@@ -453,6 +454,7 @@ impl RtspClientEngine {
             transactions: Transactions::new(auth),
             server_methods: Vec::new(),
             presentation,
+            rtp_negotiation: None,
             staged_udp_ports: HashMap::new(),
             staged_srtp_requests: HashMap::new(),
             session_id: None,

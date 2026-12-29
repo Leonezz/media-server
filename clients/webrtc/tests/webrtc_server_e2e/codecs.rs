@@ -1,6 +1,9 @@
 //! Media round trips, wire tap assertions and WHEP server-offer authorization.
 use ice_formats::IceMode;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use client_utils::{
     auth::ClientAuth,
@@ -8,7 +11,7 @@ use client_utils::{
     sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
         MemoryTap, NoopTap, TapDeliveryStep, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent,
-        TapSignalingEvent, TapTransportKind,
+        TapRtpCodec, TapSignalingEvent, TapTransportKind,
     },
 };
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
@@ -25,6 +28,37 @@ use super::{
     environment::{Player, Publisher, TestWebRtcEnv},
     media::build_video_opus_generator,
 };
+
+fn assert_whep_bindings(events: &[(Instant, TapEvent)], remote_kind: &str) {
+    let mut negotiation = None;
+    let mut tracks = Vec::new();
+    let mut received_video = false;
+    for (_, event) in events {
+        match event {
+            TapEvent::Signaling(TapSignalingEvent::Sdp {
+                kind,
+                direction: TapDir::Rx,
+                negotiation: Some(id),
+                ..
+            }) if *kind == remote_kind => assert!(negotiation.replace(*id).is_none()),
+            TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)) => {
+                assert_eq!(Some(config.negotiation), negotiation);
+                assert!(!tracks.iter().any(|(key, _)| *key == config.track_key));
+                tracks.push((config.track_key, config.codec));
+            }
+            TapEvent::Qos(TapQosEvent::RtpAdmission { source, .. }) => {
+                assert_eq!(source.negotiation, negotiation);
+                let (_, codec) = tracks
+                    .iter()
+                    .find(|(key, _)| *key == source.track_key)
+                    .expect("installed receiver must precede its first input");
+                received_video |= matches!(codec, TapRtpCodec::Video(_));
+            }
+            _ => {}
+        }
+    }
+    assert!(received_video);
+}
 
 pub(super) async fn run_multicodec_suite_on_backend<B: HttpClientBackend>(tag: &str) {
     let env = TestWebRtcEnv::start(IceMode::Lite, true, Vec::new(), None).await;
@@ -119,14 +153,12 @@ pub(super) async fn run_multicodec_suite_on_backend<B: HttpClientBackend>(tag: &
                 ..
             })
         )));
-        assert!(play_events.iter().any(|(_, ev)| matches!(
-            ev,
-            TapEvent::Signaling(TapSignalingEvent::Sdp {
-                kind: "whep-answer",
-                direction: TapDir::Rx,
-                ..
-            })
-        )));
+        assert_whep_bindings(&play_events, "whep-answer");
+        assert!(
+            !pub_events
+                .iter()
+                .any(|(_, ev)| matches!(ev, TapEvent::Qos(TapQosEvent::RtpTrackConfigured(_))))
+        );
         assert!(pub_events.iter().any(|(_, ev)| matches!(
             ev,
             TapEvent::Handshake(TapHandshakeEvent::DtlsEstablished {
@@ -303,19 +335,13 @@ pub(super) async fn server_offer_and_bearer_auth() {
     player.join().await;
 
     let events = play_tap.snapshot();
-    assert!(events.iter().any(|(_, ev)| matches!(
-        ev,
-        TapEvent::Signaling(TapSignalingEvent::Sdp {
-            kind: "whep-server-offer",
-            direction: TapDir::Rx,
-            ..
-        })
-    )));
+    assert_whep_bindings(&events, "whep-server-offer");
     assert!(events.iter().any(|(_, ev)| matches!(
         ev,
         TapEvent::Signaling(TapSignalingEvent::Sdp {
             kind: "whep-client-answer",
             direction: TapDir::Tx,
+            negotiation: None,
             ..
         })
     )));

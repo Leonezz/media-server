@@ -37,6 +37,7 @@ mod tests {
     mod mp4_http;
     mod mp4_inventory;
     mod mpegts;
+    pub(crate) mod rtp_negotiation;
     mod rtp_parameters;
     mod rtsp_fixture;
     use rtsp_fixture::interleaved_peer;
@@ -744,6 +745,30 @@ mod tests {
             }
         });
         assert_eq!(session.tracks.len(), 2);
+        // SETUP committed all three receivers, including silent audio.
+        // Both video media sections chose the same PT and sequence space.
+        let tracks = rtp_negotiation::bound_tracks(&session);
+        let [(audio, 0), (a, 4), (b, 4)] = tracks.as_slice() else {
+            panic!("unexpected RTSP track bindings {tracks:?}");
+        };
+        assert_eq!((audio.track_key, audio.media_index), (0, 0));
+        assert_eq!((audio.clock_rate, audio.channels), (48_000, Some(2)));
+        for (index, config) in [(1, a), (2, b)] {
+            assert_eq!(
+                (config.track_key, config.media_index),
+                (index as u64, index)
+            );
+            assert_eq!(config.primary.payload_type, 96);
+            assert_eq!(config.primary.format_index, 0);
+            assert_eq!(
+                config.primary.rtpmap,
+                client_utils::tap::TapRtpMapSource::Attribute(0)
+            );
+            assert_eq!(config.primary.fmtp_index, Some(1));
+            assert!(config.initial_config);
+            assert_eq!(config.codec.name, "H264");
+            assert!(config.rtx.is_none());
+        }
         let mut gops = Vec::new();
         let mut updated = None;
         for frame in &session.frames {
@@ -1744,6 +1769,7 @@ mod tests {
         let catalog = r#"{"name":"PRIVATE"}"#;
         for event in [
             TapSignalingEvent::Sdp {
+                negotiation: None,
                 kind: "answer",
                 direction: TapDir::Rx,
                 sdp_text: sdp.into(),

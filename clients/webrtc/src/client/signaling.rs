@@ -7,7 +7,7 @@ use std::{
 use client_utils::{
     auth::ClientAuth,
     http::{HttpClient, HttpClientBackend, HttpClientConnection, HttpMethod, HttpResponseHead},
-    tap::{TapDir, TapEvent, TapSignalingEvent, WireTap},
+    tap::{TapDir, TapEvent, TapRtpNegotiationId, TapSignalingEvent, WireTap},
 };
 use iana_formats::media_types::{MIME_APPLICATION_TRICKLE_ICE_SDPFRAG, mime_matches};
 use serde_json::json;
@@ -139,7 +139,13 @@ pub(super) struct Created<B: HttpClientBackend, T: WireTap> {
 }
 
 impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
-    pub(super) fn emit_sdp_tap(&self, kind: &'static str, direction: TapDir, sdp_text: &str) {
+    pub(super) fn emit_sdp_tap(
+        &self,
+        kind: &'static str,
+        direction: TapDir,
+        sdp_text: &str,
+        negotiation: Option<TapRtpNegotiationId>,
+    ) {
         if T::ENABLED
             && let Ok(mut guard) = self.tap.lock()
         {
@@ -148,6 +154,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 TapEvent::Signaling(TapSignalingEvent::Sdp {
                     kind,
                     direction,
+                    negotiation,
                     sdp_text: Arc::from(sdp_text),
                 }),
             );
@@ -329,7 +336,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         resource: &Resource<B, T>,
         sdpfrag: &str,
     ) -> WebRtcClientResult<()> {
-        self.emit_sdp_tap("trickle-ice-sdpfrag", TapDir::Tx, sdpfrag);
+        self.emit_sdp_tap("trickle-ice-sdpfrag", TapDir::Tx, sdpfrag, None);
         let (head, body) = self
             .patch_resource(
                 resource,
@@ -351,7 +358,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         resource: &mut Resource<B, T>,
         req_body: String,
     ) -> WebRtcClientResult<String> {
-        self.emit_sdp_tap("ice-restart-request", TapDir::Tx, &req_body);
+        self.emit_sdp_tap("ice-restart-request", TapDir::Tx, &req_body, None);
         let (head, body) = self
             .patch_resource(
                 resource,
@@ -384,7 +391,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             ));
         }
         resource.etag = Some(new_etag);
-        self.emit_sdp_tap(kind, TapDir::Rx, answer);
+        self.emit_sdp_tap(kind, TapDir::Rx, answer, None);
         Ok(answer.to_owned())
     }
 

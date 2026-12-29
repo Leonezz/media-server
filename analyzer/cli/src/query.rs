@@ -2,7 +2,7 @@
 //! a reconstructed picture and a display event are independent identities.
 use analyzer_core::{
     AnalysisSession, FieldRegistry, FieldValue, FilterExpr, FrameId, FrameKind, MediaFrame,
-    TrackKind,
+    RtpNegotiationId, TrackKind,
     presentation::{ActionKind, PictureOutput},
     schema::{SyntaxLookup, lookup_syntax},
 };
@@ -67,6 +67,12 @@ pub struct Query {
     /// Look up live queue decisions by driver input sequence, including undelivered inputs.
     #[arg(long, value_name = "SEQ")]
     pub queue_frame_seq: Option<u64>,
+    /// Select RTP configuration and receive events from one observed negotiation.
+    #[arg(long, value_name = "ID", conflicts_with = "queue_frame_seq")]
+    pub negotiation: Option<u64>,
+    /// Select one receiver in that negotiation. Zero is a valid track key.
+    #[arg(long, value_name = "KEY", requires = "negotiation")]
+    pub track_key: Option<u64>,
     /// Select consumers of this declaration record (query framing or parameters).
     #[arg(long, value_name = "RECORD")]
     pub declared_by: Option<u32>,
@@ -178,6 +184,11 @@ impl Query {
                 "--queue-frame-seq applies to query transport",
             ));
         }
+        if self.entity != Entity::Transport && self.negotiation.is_some() {
+            return Err(ProbeError::Usage(
+                "--negotiation applies to query transport",
+            ));
+        }
         if !matches!(self.entity, Entity::Framing | Entity::Parameters)
             && self.declared_by.is_some()
         {
@@ -269,6 +280,12 @@ impl Plan<'_> {
         if let Some(seq) = q.queue_frame_seq {
             selection["queue_frame_seq"] = seq.into();
         }
+        if let Some(negotiation) = q.negotiation {
+            selection["negotiation"] = negotiation.into();
+            if let Some(track) = q.track_key {
+                selection["track_key"] = track.into();
+            }
+        }
         if let Some(record) = q.declared_by {
             selection["declared_by"] = record.into();
         }
@@ -293,6 +310,7 @@ impl Plan<'_> {
         if matches!(
             q.entity,
             Entity::Transport
+                | Entity::Signaling
                 | Entity::Framing
                 | Entity::Durations
                 | Entity::Parameters
@@ -392,10 +410,16 @@ impl Plan<'_> {
                     "target":p.inspect_target}))),
             Entity::Transport => transport_rows(s, q),
             Entity::Signaling => page.collect(s.signaling.iter()
-                .filter(|e| !filter.constrained() || e.frame_id.is_some_and(accept)).map(|e| json!({
-                    "signaling":e.id,"protocol":e.protocol,"direction":e.direction,
-                    "timestamp_us":e.timestamp_us,"record":e.frame_id, "unavailable":e.no_bytes_reason(),
-                }))),
+                .filter(|e| !filter.constrained() || e.frame_id.is_some_and(accept)).map(|e| {
+                    let mut row = json!({
+                        "signaling":e.id,"protocol":e.protocol,"direction":e.direction,
+                        "timestamp_us":e.timestamp_us,"record":e.frame_id, "unavailable":e.no_bytes_reason(),
+                    });
+                    if let Some(id) = s.queries().rtp_negotiation(e.id) {
+                        row["rtp_negotiation"] = json!(id);
+                    }
+                    row
+                })),
             Entity::Units => page.collect(records().flat_map(|f| f.sub_units.iter().enumerate().filter_map(move |(i,id)| {
                 let unit = s.sub_unit(*id)?;
                 let ranges = s.unit_ranges(unit);
@@ -500,8 +524,23 @@ fn transport_rows(session: &AnalysisSession, query: &Query) -> Value {
             "transport":event.id, "protocol":event.protocol, "direction":event.direction,
             "timestamp_us":event.timestamp_us,"wire_len":event.wire_len(),"unavailable":event.no_bytes_reason(),
         });
+        let binding = |negotiation, track_key| {
+            json!({
+                "configuration": index.rtp_configuration(negotiation, track_key),
+                "remote_sdp": index.rtp_remote_sdp(negotiation),
+            })
+        };
+        if let Some(track) = index.rtp_track_config(event.id) {
+            row["rtp_track"] = json!(track);
+            row["rtp_binding"] = binding(track.negotiation, track.track_key);
+        }
         if let Some(evidence) = index.rtp_evidence(event.id) {
             row["rtp"] = json!(evidence);
+            // An absent negotiation carries no claim about a track, even
+            // if a neighboring packet happens to have the same SSRC or PT.
+            row["rtp_binding"] = evidence
+                .negotiation
+                .map_or(Value::Null, |id| binding(id, evidence.track_key));
             if let Some(packet) = evidence.packet_id.and_then(|id| session.packet(id)) {
                 row["records"] = json!(packet.all_frame_ids().collect::<Vec<_>>());
             }
@@ -521,20 +560,21 @@ fn transport_rows(session: &AnalysisSession, query: &Query) -> Value {
         }
         row
     };
-    if let Some(seq) = query.queue_frame_seq {
-        // Frame sequences belong to the driver. They can have no FrameId
-        // at all or several delivered records after replay.
-        query.page.collect(
-            index
-                .live_queue_events(seq)
-                .into_iter()
-                .flatten()
-                .filter_map(|&event| session.transport_event(event))
-                .map(row),
-        )
+    let selected = if let Some(seq) = query.queue_frame_seq {
+        // Driver frame sequences can have no FrameId or several after replay.
+        index.live_queue_events(seq)
+    } else if let Some(id) = query.negotiation {
+        index.rtp_track_events(RtpNegotiationId(id), query.track_key)
     } else {
-        query.page.collect(session.transport.iter().map(row))
-    }
+        return query.page.collect(session.transport.iter().map(row));
+    };
+    query.page.collect(
+        selected
+            .into_iter()
+            .flatten()
+            .filter_map(|&event| session.transport_event(event))
+            .map(row),
+    )
 }
 
 /// A synthetic configuration has no contiguous payload. Its original

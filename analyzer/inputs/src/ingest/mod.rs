@@ -32,6 +32,8 @@ pub mod mpegts;
 pub mod ogg;
 pub mod pcap;
 pub(crate) mod presentation;
+mod rtp;
+pub use rtp::{RtpConflict, RtpObservation, RtpUpdate};
 pub mod signaling;
 pub(crate) mod vp;
 
@@ -82,7 +84,7 @@ pub struct ContainerConfigs {
     pub(crate) audio_configs: imbl::HashMap<FrameId, crate::audio::IndexedAudioConfig>,
     pub(crate) matroska: matroska::Records,
     pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
-    pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
+    pub(crate) rtp: rtp::RtpIndex,
     pub(crate) rtp_parameters: crate::index::parameters::rtp::RtpRecords,
     pub(crate) local_delivery: imbl::HashMap<crate::TransportId, LocalDelivery>,
     pub(crate) live_queue_events: imbl::HashMap<u64, crate::SnapshotVec<crate::TransportId>>,
@@ -141,6 +143,9 @@ impl ContainerConfigs {
     ) -> Result<(), DeliveryConflict> {
         use imbl::hashmap::Entry;
 
+        if self.rtp.observations.contains_key(&event) {
+            return Err(DeliveryConflict(event));
+        }
         match self.local_delivery.entry(event) {
             Entry::Occupied(entry) if *entry.get() == evidence => Ok(()),
             Entry::Occupied(_) => Err(DeliveryConflict(event)),
@@ -159,29 +164,6 @@ impl ContainerConfigs {
                 }
                 Ok(())
             }
-        }
-    }
-
-    pub fn record_rtp_evidence(
-        &mut self,
-        record: crate::TransportId,
-        evidence: crate::RtpEvidence,
-    ) {
-        self.rtp_evidence.insert(record, evidence);
-    }
-
-    /// Resolve a late datagram only through the original capture unit.
-    pub fn link_rtp_packet(
-        &mut self,
-        record: crate::TransportId,
-        unit: u64,
-        packet: crate::PacketId,
-    ) {
-        if let Some(evidence) = self.rtp_evidence.get_mut(&record)
-            && evidence.unit == unit
-            && evidence.packet_id.is_none()
-        {
-            evidence.packet_id = Some(packet);
         }
     }
 

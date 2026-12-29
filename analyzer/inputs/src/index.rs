@@ -6,7 +6,7 @@ pub(crate) mod video;
 use crate::{
     AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
     RecordPolicy,
-    ingest::{ContainerConfigs, IngestDraft, LocalDelivery},
+    ingest::{ContainerConfigs, IngestDraft, LocalDelivery, RtpObservation},
 };
 use imbl::HashMap;
 
@@ -265,7 +265,48 @@ impl crate::SessionQueries for SessionIndex {
             .or_else(|| self.rtp_evidence(record)?.packet_id)
     }
     fn rtp_evidence(&self, record: crate::TransportId) -> Option<&crate::RtpEvidence> {
-        self.container_configs.rtp_evidence.get(&record)
+        match self.container_configs.rtp.observations.get(&record)? {
+            RtpObservation::Decision(evidence) => Some(evidence),
+            RtpObservation::Configured(_) => None,
+        }
+    }
+    fn rtp_track_config(
+        &self,
+        event: crate::TransportId,
+    ) -> Option<&crate::RtpTrackConfig<crate::RtpCodec>> {
+        match self.container_configs.rtp.observations.get(&event)? {
+            RtpObservation::Configured(config) => Some(config),
+            RtpObservation::Decision(_) => None,
+        }
+    }
+    fn rtp_negotiation(&self, description: crate::SignalingId) -> Option<crate::RtpNegotiationId> {
+        self.container_configs
+            .rtp
+            .descriptions
+            .get(&description)
+            .copied()
+    }
+    fn rtp_remote_sdp(
+        &self,
+        negotiation: crate::RtpNegotiationId,
+    ) -> crate::RtpLookup<crate::SignalingId> {
+        self.container_configs.rtp.remote_sdp(negotiation)
+    }
+    fn rtp_configuration(
+        &self,
+        negotiation: crate::RtpNegotiationId,
+        track_key: u64,
+    ) -> crate::RtpLookup<crate::TransportId> {
+        self.container_configs
+            .rtp
+            .configuration(negotiation, track_key)
+    }
+    fn rtp_track_events(
+        &self,
+        negotiation: crate::RtpNegotiationId,
+        track_key: Option<u64>,
+    ) -> Option<&crate::SnapshotVec<crate::TransportId>> {
+        self.container_configs.rtp.events(negotiation, track_key)
     }
     fn delivery_evidence(&self, event: crate::TransportId) -> Option<&crate::DeliveryEvidence> {
         match self.container_configs.local_delivery.get(&event)? {

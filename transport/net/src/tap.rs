@@ -15,6 +15,10 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures::channel::mpsc as futures_mpsc;
 use smallvec::SmallVec;
+pub use stream_types::rtp::{
+    RtpMapSource as TapRtpMapSource, RtpNegotiationId as TapRtpNegotiationId,
+    RtpPayload as TapRtpPayload, RtpRtx as TapRtpRtx,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Wire direction relative to the local client endpoint.
@@ -192,6 +196,9 @@ pub enum TapSignalingEvent {
         kind: &'static str,
         direction: TapDir,
         sdp_text: Arc<str>,
+        /// Identifies the remote description considered by a receiving client.
+        /// A description alone does not mean any track was configured.
+        negotiation: Option<TapRtpNegotiationId>,
     },
     RtspControl {
         direction: TapDir,
@@ -351,59 +358,33 @@ pub struct TapSampleSource {
     pub discontinuity_sequence: Option<u64>,
 }
 
+/// Canonical SDP names projected from the receiver's validated codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapRtpCodec {
+    Audio(&'static str),
+    Video(&'static str),
+}
+
+pub type TapRtpTrackConfig = stream_types::rtp::RtpTrackConfig<TapRtpCodec>;
+
 /// One observed RTP input. A generation starts at the first accepted unit
 /// of a track's reorder window. Retired sources and unbound RTX probes need
 /// not have an identifiable generation. No payload bytes are retained here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TapRtpSource {
     pub unit: TapUnitId,
+    /// A receiver may survive multiple reorder generations. Never resolve
+    /// a missing negotiation by looking up the last use of its track key.
+    pub negotiation: Option<TapRtpNegotiationId>,
     pub track_key: u64,
     pub media_ssrc: Option<u32>,
     pub generation: Option<TapUnitId>,
 }
 
-/// A decision at the shared receive window, before payload processing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TapRtpAdmission {
-    Accepted,
-    Resynchronized,
-    AlreadyBuffered,
-    BehindWindow,
-    RetiredSource,
-    UnexpectedPayloadType,
-    /// The auxiliary packet was not bound to the active source.
-    AuxiliaryRejected,
-    IngestFailed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TapRtxSkip {
-    PaddingProbe,
-    Malformed,
-}
-
-/// Local delivery observations. A successful flush is a receipt from the
-/// selected sink only. A driver can replay a retained configuration frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TapDeliveryStep {
-    /// The offer returned success. A live policy may have discarded the
-    /// frame or may trim it later. This does not establish queue residency.
-    Offered,
-    /// The delivery policy or a closed driver refused the offer.
-    OfferRejected,
-    /// The sink rejected start_send for this frame.
-    SubmitFailed,
-    /// The sink accepted start_send. The flush is still outstanding.
-    Submitted,
-    /// The sink completed poll_flush successfully.
-    Flushed,
-    /// The sink returned an error from poll_flush.
-    FlushFailed,
-    /// The driver's flush or drain deadline expired with a submission outstanding.
-    FlushTimedOut,
-    /// The driver was released before a flush result was observed.
-    FlushCancelled,
-}
+pub use stream_types::{
+    delivery::DeliveryStep as TapDeliveryStep,
+    rtp::{RtpAdmission as TapRtpAdmission, RtxSkip as TapRtxSkip},
+};
 
 /// Source facts only the demuxer can supply at the point it commits a frame.
 #[cfg(feature = "media-lineage")]
@@ -666,6 +647,8 @@ impl TapVvcSource {
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapQosEvent {
+    /// Published only after the receiving track has been installed.
+    RtpTrackConfigured(TapRtpTrackConfig),
     /// A forward jump between admitted inputs, not a claim of permanent loss.
     SequenceGap {
         source: TapRtpSource,

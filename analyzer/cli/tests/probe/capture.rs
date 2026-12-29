@@ -247,6 +247,11 @@ fn rtsp_plan(
             {"id":"units","command":"query.units"},
             {"id":"configs","command":"query.configs"},
             {"id":"queue","command":"query.transport","queue_frame_seq":1},
+            {"id":"transport","command":"query.transport"},
+            {"id":"signaling","command":"query.signaling"},
+            {"id":"selected","command":"query.transport","negotiation":1,"track_key":0},
+            {"id":"others","command":"query.transport","negotiation":1,"track_key":1},
+            {"id":"missing","command":"query.transport","negotiation":2},
             {"id":"packets","command":"query.packets"}
         ]})
         .to_string(),
@@ -292,6 +297,44 @@ fn rtsp_capture_plans_distinguish_negotiated_sources_from_datagrams() {
         "negotiated"
     );
     assert_eq!(results["queue"]["data"]["rows"], json!([]));
+    // This CLI subprocess opened exactly one session and installed its first track.
+    let descriptions = results["signaling"]["data"]["rows"].as_array().unwrap();
+    let remote = descriptions
+        .iter()
+        .find(|r| r["rtp_negotiation"] == 1)
+        .unwrap();
+    let rows = results["selected"]["data"]["rows"].as_array().unwrap();
+    let full = results["transport"]["data"]["rows"].as_array().unwrap();
+    let selected: Vec<_> = full
+        .iter()
+        .filter(|r| r.get("rtp_binding").is_some())
+        .collect();
+    assert_eq!(json!(selected), json!(rows));
+    assert_eq!(results["selected"]["selection"]["track_key"], 0);
+    assert_eq!(results["selected"]["selection"]["negotiation"], 1);
+    assert_eq!(results["others"]["data"]["rows"], json!([]));
+    assert_eq!(results["missing"]["data"]["rows"], json!([]));
+    let (commit, decisions) = rows.split_first().expect("configuration commit");
+    let track = &commit["rtp_track"];
+    assert_eq!(track["primary"]["payload_type"], 96);
+    assert_eq!(
+        track["primary"]["rtpmap"],
+        json!({"kind":"attribute","index":0})
+    );
+    assert_eq!(track["primary"]["fmtp_index"], 1);
+    assert_eq!(track["codec"]["name"], "H264");
+    assert_eq!(track["clock_rate"], 90_000);
+    assert_eq!(decisions.len(), 2);
+    for decision in decisions {
+        assert_eq!(decision["rtp"]["decision"]["kind"], "admission");
+        assert_eq!(
+            decision["rtp_binding"],
+            json!({
+                "configuration": {"state":"unique","id":commit["transport"]},
+                "remote_sdp": {"state":"unique","id":remote["signaling"]},
+            })
+        );
+    }
 }
 
 #[test]

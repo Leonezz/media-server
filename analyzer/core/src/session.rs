@@ -10,10 +10,12 @@ use std::{
     },
 };
 pub use stream_types::delivery::{
-    LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+    DeliveryStep, LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
     VideoConfigChange,
 };
-pub use stream_types::tap_archive::{DeliveryStep, RtpAdmission, RtxSkip};
+pub use stream_types::rtp::{
+    MediaKind as RtpMediaKind, RtpAdmission, RtpNegotiationId, RtpTrackConfig, RtxSkip,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionOrigin {
@@ -64,6 +66,25 @@ pub struct Records<C = ()> {
     pub signaling: crate::SnapshotVec<SignalingEvent>,
 }
 
+/// The receiver's validated codec, in canonical SDP spelling. The name is
+/// supplied by the codec owner and never borrowed from a remote description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct RtpCodec {
+    pub media: RtpMediaKind,
+    pub name: &'static str,
+}
+
+/// A negotiation or selected track can be referenced before its defining
+/// event arrives. Distinct claims on one identity remain ambiguous.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", content = "id", rename_all = "snake_case")]
+pub enum RtpLookup<T> {
+    #[default]
+    Missing,
+    Unique(T),
+    Conflict,
+}
+
 /// Receive-side evidence from one concrete RTP input, scoped to this
 /// session. The unit is a capture identity, independent of RTP sequence
 /// numbers. Its optional packet link refers to the observed datagram, never
@@ -72,6 +93,8 @@ pub struct Records<C = ()> {
 pub struct RtpEvidence {
     pub unit: u64,
     pub packet_id: Option<PacketId>,
+    /// None means this decision came without a negotiation identity.
+    pub negotiation: Option<RtpNegotiationId>,
     pub track_key: u64,
     pub media_ssrc: Option<u32>,
     /// First observed accepted unit of this reorder window, when known.
@@ -190,6 +213,34 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     /// Runtime observations are absent from recordings without a receive tap.
     /// A packet can have several independent records and zero or more frames.
     fn rtp_evidence(&self, _record: TransportId) -> Option<&RtpEvidence> {
+        None
+    }
+    /// The exact committed configuration, even if another event has claimed
+    /// the same track key within this negotiation.
+    fn rtp_track_config(&self, _event: TransportId) -> Option<&RtpTrackConfig<RtpCodec>> {
+        None
+    }
+    /// Only a remote SDP can supply the identity of a receive negotiation.
+    fn rtp_negotiation(&self, _description: SignalingId) -> Option<RtpNegotiationId> {
+        None
+    }
+    fn rtp_remote_sdp(&self, _negotiation: RtpNegotiationId) -> RtpLookup<SignalingId> {
+        RtpLookup::Missing
+    }
+    fn rtp_configuration(
+        &self,
+        _negotiation: RtpNegotiationId,
+        _track_key: u64,
+    ) -> RtpLookup<TransportId> {
+        RtpLookup::Missing
+    }
+    /// Configuration and receive events in capture order. None selects all
+    /// tracks in this negotiation. Some(0) selects exactly track zero.
+    fn rtp_track_events(
+        &self,
+        _negotiation: RtpNegotiationId,
+        _track_key: Option<u64>,
+    ) -> Option<&crate::SnapshotVec<TransportId>> {
         None
     }
     fn delivery_evidence(&self, _event: TransportId) -> Option<&DeliveryEvidence> {

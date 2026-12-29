@@ -336,6 +336,15 @@ impl Input {
                 };
                 (0, 1 + units.len() + extra)
             }
+            Self::Tap(
+                _,
+                TapEvent::Signaling(TapSignalingEvent::Sdp {
+                    direction: TapDir::Rx,
+                    negotiation: Some(_),
+                    sdp_text,
+                    ..
+                }),
+            ) => (sdp_text.len(), 2), // Signal and its negotiation link.
             Self::Tap(_, TapEvent::Signaling(sig)) => (
                 match sig {
                     TapSignalingEvent::SipControl { .. } => 0,
@@ -363,6 +372,18 @@ impl Input {
             Self::Tap(_, TapEvent::Qos(TapQosEvent::LiveQueue(decision))) => {
                 (0, 1 + decision.related_frames().count())
             }
+            // Charge both negotiation and track lookups before admission.
+            // A decision also owns an input link, even before the packet arrives.
+            Self::Tap(_, TapEvent::Qos(TapQosEvent::RtpTrackConfigured(_))) => (0, 3),
+            Self::Tap(
+                _,
+                TapEvent::Qos(
+                    TapQosEvent::SequenceGap { source, .. }
+                    | TapQosEvent::RtpAdmission { source, .. }
+                    | TapQosEvent::RtxRecovered { source, .. }
+                    | TapQosEvent::RtxSkipped { source, .. },
+                ),
+            ) => (0, 2 + 2 * usize::from(source.negotiation.is_some())),
             // One runtime decision and its explicit input link, including
             // a link waiting for the datagram to arrive.
             Self::Tap(_, TapEvent::Qos(_)) => (0, 2),
@@ -606,6 +627,7 @@ impl WireTap for CaptureWriter {
                     TapQosEvent::FrameLineage { .. }
                         | TapQosEvent::FrameDelivery { .. }
                         | TapQosEvent::LiveQueue(_)
+                        | TapQosEvent::RtpTrackConfigured(_)
                         | TapQosEvent::SequenceGap { .. }
                         | TapQosEvent::RtxRecovered { .. }
                         | TapQosEvent::RtxSkipped { .. }
@@ -1395,6 +1417,69 @@ mod tests {
     }
 
     #[test]
+    fn negotiation_links_are_charged_before_any_of_the_event_is_visible() {
+        use crate::tests::rtp_negotiation::{description, receive, selected};
+        use analyzer_core::{RtpLookup, RtpNegotiationId, SignalingId, TransportId};
+
+        let id = RtpNegotiationId(1);
+        let now = Instant::now();
+        let events = [
+            description(Some(id), TapDir::Rx),
+            selected(id, 0),
+            receive(Some(id), 1),
+        ];
+        // One SDP and its identity, a configuration with two indexes, and a
+        // decision with an input link plus the same two indexes.
+        for (records, accepted, used, rejected) in [
+            (1, 0, 0, Some(2)),
+            (4, 1, 2, Some(3)),
+            (8, 2, 5, Some(4)),
+            (9, 3, 9, None),
+        ] {
+            let limits = CaptureLimits {
+                max_records: records,
+                ..Default::default()
+            };
+            let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
+            let mut tap = CaptureWriter(feed.clone());
+            for event in &events {
+                tap.on_event(now, event.clone());
+            }
+            let mut inbox = feed.inbox.lock().unwrap();
+            assert_eq!((inbox.accepted_inputs, inbox.records), (accepted, used));
+            assert_eq!(inbox.first_rejected.and_then(|r| r.records), rejected);
+            let mut acc = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+            for input in std::mem::take(&mut inbox.pending) {
+                input.apply(&mut acc, None);
+            }
+            let session = acc.snapshot().unwrap();
+            let q = session.queries();
+            assert_eq!(
+                q.rtp_remote_sdp(id),
+                if accepted > 0 {
+                    RtpLookup::Unique(SignalingId(0))
+                } else {
+                    RtpLookup::Missing
+                }
+            );
+            assert_eq!(
+                q.rtp_configuration(id, 0),
+                if accepted > 1 {
+                    RtpLookup::Unique(TransportId(0))
+                } else {
+                    RtpLookup::Missing
+                }
+            );
+            assert_eq!(q.rtp_evidence(TransportId(1)).is_some(), accepted > 2);
+            assert_eq!(
+                q.rtp_track_events(id, Some(0))
+                    .map_or(0, |events| events.len()),
+                session.transport.len()
+            );
+        }
+    }
+
+    #[test]
     fn rtp_evidence_charges_each_input_link_before_admission_and_omits_feedback_text() {
         use client_utils::tap::{TapRtpAdmission, TapRtpSource};
 
@@ -1405,6 +1490,7 @@ mod tests {
         let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
         let mut tap = CaptureWriter(feed.clone());
         let source = TapRtpSource {
+            negotiation: None,
             unit: TapUnitId(9),
             track_key: 1,
             media_ssrc: Some(7),

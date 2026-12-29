@@ -712,10 +712,12 @@ impl<W: WireTap> WireTap for WhepCaptureTap<W> {
                 raw_head: redact_http_head(&raw_head),
             }),
             TapEvent::Signaling(TapSignalingEvent::Sdp {
+                negotiation,
                 kind,
                 direction,
                 sdp_text,
             }) => TapEvent::Signaling(TapSignalingEvent::Sdp {
+                negotiation,
                 kind,
                 direction,
                 sdp_text: redact_sdp_ice_pwd(&sdp_text),
@@ -1047,6 +1049,7 @@ mod tests {
             now,
             TapEvent::Qos(TapQosEvent::RtxRecovered {
                 source: client_utils::tap::TapRtpSource {
+                    negotiation: None,
                     unit: TapUnitId(22),
                     track_key: 2,
                     media_ssrc: Some(0x0102_0304),
@@ -1086,6 +1089,7 @@ mod tests {
         tap.on_event(
             now,
             TapEvent::Signaling(TapSignalingEvent::Sdp {
+                negotiation: None,
                 kind: "trickle-ice-sdpfrag",
                 direction: TapDir::Tx,
                 sdp_text: Arc::from(sdpfrag),

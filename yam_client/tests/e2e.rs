@@ -427,7 +427,7 @@ async fn rtsp_tap_scopes_standalone_pull_and_each_pipe_output() {
 
     use clap::Parser;
     use stream_types::tap_archive::{
-        DeliveryStep, Direction, PacketSummary, SessionRole, TapRecord, TapSummary,
+        DeliveryStep, Direction, MediaKind, PacketSummary, SessionRole, TapRecord, TapSummary,
     };
     use yam_client::cli::{ClientCli, Command};
 
@@ -496,6 +496,8 @@ async fn rtsp_tap_scopes_standalone_pull_and_each_pipe_output() {
             assert!(text.ends_with('\n'));
             assert!(!text.contains("tap_private"));
             assert!(!text.contains("rtsp://"));
+            assert!(!text.contains("a=rtpmap"));
+            assert!(!text.contains("a=fmtp"));
             let rows: Vec<_> = text
                 .lines()
                 .map(|line| serde_json::from_str::<TapRecord>(line).unwrap())
@@ -503,6 +505,9 @@ async fn rtsp_tap_scopes_standalone_pull_and_each_pipe_output() {
             let mut sessions = HashMap::new();
             let mut frames = HashMap::<u64, HashSet<_>>::new();
             let mut units = HashMap::new();
+            let mut received_sdp = HashSet::new();
+            let mut tracks = HashMap::new();
+            let mut admitted = false;
             let mut live = false;
             let mut flushed = false;
             for (index, row) in rows.iter().enumerate() {
@@ -513,13 +518,45 @@ async fn rtsp_tap_scopes_standalone_pull_and_each_pipe_output() {
                     row.session_role
                 );
                 match &row.summary {
+                    TapSummary::Sdp {
+                        negotiation,
+                        direction,
+                        ..
+                    } => match row.session_role {
+                        SessionRole::Pull => {
+                            assert_eq!(*direction, Direction::Rx);
+                            received_sdp.insert((session, negotiation.unwrap()));
+                        }
+                        SessionRole::Push => {
+                            assert_eq!(*direction, Direction::Tx);
+                            assert!(negotiation.is_none());
+                        }
+                    },
+                    TapSummary::RtpTrackConfigured(config) => {
+                        assert_eq!(row.session_role, SessionRole::Pull);
+                        assert!(received_sdp.contains(&(session, config.negotiation)));
+                        assert_eq!(config.codec, MediaKind::Video);
+                        assert_eq!(config.clock_rate, 90_000);
+                        let key = (session, config.negotiation, config.track_key);
+                        assert!(tracks.insert(key, config.primary.payload_type).is_none());
+                    }
+                    TapSummary::RtpAdmission { source, .. } => {
+                        let key = (session, source.negotiation.unwrap(), source.track_key);
+                        let pt = tracks[&key];
+                        assert_eq!(units[&(session, source.unit)], (Direction::Rx, pt));
+                        admitted = true;
+                    }
                     TapSummary::TransportUnit {
                         id,
-                        packet: PacketSummary::Rtp { .. },
+                        packet: PacketSummary::Rtp { payload_type, .. },
                         direction,
                         ..
                     } => {
-                        assert!(units.insert((session, *id), *direction).is_none());
+                        assert!(
+                            units
+                                .insert((session, *id), (*direction, *payload_type))
+                                .is_none()
+                        );
                     }
                     TapSummary::FrameLineage {
                         frame_seq,
@@ -542,7 +579,7 @@ async fn rtsp_tap_scopes_standalone_pull_and_each_pipe_output() {
                     _ => {}
                 }
             }
-            assert!(live && flushed);
+            assert!(live && flushed && admitted);
             assert_eq!(sessions.len(), outputs + 1);
             assert_eq!(
                 sessions
@@ -561,7 +598,7 @@ async fn rtsp_tap_scopes_standalone_pull_and_each_pipe_output() {
                         SessionRole::Push => Direction::Tx,
                     };
                     for id in unit_ids {
-                        assert_eq!(units.get(&(row.session_id, id)), Some(&expected));
+                        assert_eq!(units[&(row.session_id, id)].0, expected);
                     }
                 }
             }
@@ -2890,6 +2927,67 @@ async fn e2e_dash_pull_and_cross_protocol() {
     srv.shutdown().await;
 }
 
+fn assert_whep_track_archive(path: &std::path::Path) {
+    use stream_types::tap_archive::{
+        Direction, MediaKind, RtpMapSource, SessionRole, TapRecord, TapSummary,
+    };
+
+    let text = std::fs::read_to_string(path).unwrap();
+    for secret in ["a=ice-", "a=fingerprint", "a=fmtp", "a=rtpmap", "io_webrtc"] {
+        assert!(!text.contains(secret));
+    }
+    let rows: Vec<_> = text
+        .lines()
+        .map(|line| serde_json::from_str::<TapRecord>(line).unwrap())
+        .collect();
+    let session = rows[0].session_id;
+    let mut remote = None;
+    let mut tracks = Vec::new();
+    let mut admitted = std::collections::HashSet::new();
+    for row in rows {
+        assert_eq!(row.session_id, session);
+        assert_eq!(row.session_role, SessionRole::Pull);
+        match row.summary {
+            TapSummary::Sdp {
+                direction,
+                negotiation,
+                ..
+            } => match direction {
+                Direction::Rx => remote = Some(negotiation.unwrap()),
+                Direction::Tx => assert!(negotiation.is_none()),
+            },
+            TapSummary::RtpTrackConfigured(config) => {
+                assert_eq!(Some(config.negotiation), remote);
+                assert!(matches!(config.primary.rtpmap, RtpMapSource::Attribute(_)));
+                tracks.push(config);
+            }
+            TapSummary::RtpAdmission { source, .. } => {
+                admitted.insert((source.negotiation.unwrap(), source.track_key));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(tracks.len(), 2);
+    assert_ne!(tracks[0].media_index, tracks[1].media_index);
+    assert_ne!(tracks[0].track_key, tracks[1].track_key);
+    let track = |kind| {
+        let track = tracks.iter().find(|track| track.codec == kind).unwrap();
+        assert!(admitted.contains(&(track.negotiation, track.track_key)));
+        track
+    };
+    let audio = track(MediaKind::Audio);
+    assert_eq!((audio.clock_rate, audio.channels), (48_000, Some(2)));
+    assert!(audio.rtx.is_none());
+    let video = track(MediaKind::Video);
+    assert_eq!(video.clock_rate, 90_000);
+    let rtx = video
+        .rtx
+        .expect("WHEP offer and answer negotiate video RTX");
+    assert_eq!(rtx.apt, video.primary.payload_type);
+    assert_ne!(rtx.payload.format_index, video.primary.format_index);
+    assert!(rtx.payload.fmtp_index.is_some());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_input() {
     use yam_client::{
@@ -3160,10 +3258,15 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         srv.wait_stream_active(case.stream).await;
 
         // 2a. Bounded `--duration` pull via CLI execute.
+        let whep_tap =
+            (case.pull_proto == ProtocolKind::Whep).then(|| dir.path().join("whep.jsonl"));
         let bounded_pull = timeout(
             Duration::from_secs(8),
             commands::pull::execute(
-                global.clone(),
+                GlobalOpts {
+                    tap_out: whep_tap.clone(),
+                    ..global.clone()
+                },
                 PullArgs {
                     source: case.pull_url.clone(),
                     protocol: case.pull_choice,
@@ -3200,6 +3303,9 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         .await
         .unwrap()
         .unwrap();
+        if let Some(path) = &whep_tap {
+            assert_whep_track_archive(path);
+        }
         assert_eq!(bounded_pull.source.kind, case.pull_kind);
         assert!(bounded_pull.frames_forwarded >= 4);
         assert!(

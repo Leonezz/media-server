@@ -4,7 +4,10 @@ use std::{io::Cursor, num::NonZeroU64};
 use analyzer_core::tap_archive::*;
 use stream_types::{
     delivery::{LiveQueueDecision, QueueEffect, QueueFrameAction, QueueFrameRole, QueueTrigger},
-    tap_archive::{Direction, MAX_LINE_BYTES, MoqDelivery, MoqDirection, MoqObject, PacketSummary},
+    rtp::{MediaKind, RtpAdmission, RtpMapSource, RtpPayload, RtpTrackConfig},
+    tap_archive::{
+        Direction, MAX_LINE_BYTES, MoqDelivery, MoqDirection, MoqObject, PacketSummary, RtpSource,
+    },
 };
 
 fn id(n: u64) -> NonZeroU64 {
@@ -184,34 +187,35 @@ fn pairs_only_the_same_submission_and_rejects_conflicting_receipts() {
 
 #[test]
 fn neither_replay_nor_receipts_create_lineage_and_late_lineage_is_not_lost() {
+    let delivery = |submission, step| {
+        (
+            1,
+            TapSummary::FrameDelivery {
+                frame_seq: 0,
+                submission: Some(submission),
+                step,
+            },
+        )
+    };
     let rows = || {
         [
-            (
-                1,
-                TapSummary::FrameDelivery {
-                    frame_seq: 0,
-                    submission: Some(1),
-                    step: DeliveryStep::Submitted,
-                },
-            ),
-            (
-                1,
-                TapSummary::FrameDelivery {
-                    frame_seq: 0,
-                    submission: Some(1),
-                    step: DeliveryStep::Flushed,
-                },
-            ),
+            delivery(1, DeliveryStep::Submitted),
+            delivery(1, DeliveryStep::Flushed),
             (2, lineage()),
+            delivery(2, DeliveryStep::Submitted),
+            delivery(2, DeliveryStep::Flushed),
         ]
     };
     let frame = TapSelection::Session(id(1), TapFocus::Frame(0));
     let archive = parse(&encode(rows())).unwrap();
-    for view in archive.select(frame) {
-        assert!(matches!(
+    assert_eq!(archive.select(frame).len(), 4);
+    for (view, peer) in archive.select(frame).zip([2, 1, 5, 4]) {
+        assert_eq!(
             view.delivery_peer,
-            Some(DeliveryPeer::Recorded { .. })
-        ));
+            Some(DeliveryPeer::Recorded {
+                event_seq: id(peer)
+            })
+        );
         assert_eq!(view.frame_sources[0].origin, FrameOrigin::Unknown);
         assert_eq!(view.unit_statuses().next(), Some(UnitStatus::Unknown));
         assert!(view.missing_event());
@@ -226,7 +230,7 @@ fn neither_replay_nor_receipts_create_lineage_and_late_lineage_is_not_lost() {
     assert_eq!(
         view.frame_sources[0].origin,
         FrameOrigin::Observed {
-            event_seq: id(4),
+            event_seq: id(6),
             unit_status: UnitStatus::Recorded,
             missing_unit_refs: 0,
         }
@@ -240,6 +244,229 @@ fn neither_replay_nor_receipts_create_lineage_and_late_lineage_is_not_lost() {
         archive.select(frame).next().unwrap().frame_sources[0].origin,
         FrameOrigin::Ambiguous
     );
+}
+
+fn sdp(n: u64) -> TapSummary {
+    TapSummary::Sdp {
+        negotiation: Some(RtpNegotiationId(n)),
+        direction: Direction::Rx,
+        bytes: 144,
+    }
+}
+
+fn config(n: u64, track_key: u64, media_index: usize) -> TapSummary {
+    TapSummary::RtpTrackConfigured(RtpTrackConfig {
+        negotiation: RtpNegotiationId(n),
+        track_key,
+        media_index,
+        primary: RtpPayload {
+            payload_type: 96,
+            format_index: 0,
+            rtpmap: RtpMapSource::Attribute(1),
+            fmtp_index: Some(2),
+        },
+        codec: MediaKind::Video,
+        clock_rate: 90_000,
+        channels: None,
+        initial_config: true,
+        rtx: None,
+    })
+}
+
+fn decision(n: Option<u64>, track_key: u64, unit: u64) -> TapSummary {
+    TapSummary::RtpAdmission {
+        source: RtpSource {
+            unit,
+            negotiation: n.map(RtpNegotiationId),
+            track_key,
+            media_ssrc: Some(11),
+            generation: Some(unit),
+        },
+        seq: 17,
+        decision: RtpAdmission::Accepted,
+    }
+}
+
+#[test]
+fn negotiation_track_and_session_are_required_even_for_identical_rtp_headers() {
+    let data = encode([
+        (1, sdp(1)),
+        (2, sdp(1)),
+        (1, config(1, 0, 0)),
+        (2, config(1, 0, 1)),
+        (1, unit(0)),
+        (2, unit(0)),
+        (1, decision(Some(1), 0, 0)),
+        (2, decision(Some(1), 0, 0)),
+        (1, unit(1)),
+        (1, decision(Some(1), 0, 1)),
+        (1, config(1, 1, 2)),
+        (1, sdp(2)),
+        (1, config(2, 0, 3)),
+        (1, unit(2)),
+        (1, decision(Some(2), 0, 2)),
+    ]);
+    let archive = parse(&data).unwrap();
+    let select = |session, n, track_key| {
+        archive.select(TapSelection::Session(
+            id(session),
+            TapFocus::Negotiation {
+                id: RtpNegotiationId(n),
+                track_key,
+            },
+        ))
+    };
+    assert_eq!(
+        select(1, 1, None)
+            .map(|r| r.record.event_seq.get())
+            .collect::<Vec<_>>(),
+        [1, 3, 7, 10, 11]
+    );
+    let track = select(1, 1, Some(0)).collect::<Vec<_>>();
+    assert_eq!(track.len(), 3);
+    assert_eq!(
+        track[0].rtp_binding,
+        Some(RtpBinding::Configured {
+            remote_sdp_event_seq: Some(id(1)),
+            recorded_decisions: 2,
+        })
+    );
+    for view in &track[1..] {
+        assert_eq!(
+            view.rtp_binding,
+            Some(RtpBinding::Bound {
+                remote_sdp_event_seq: Some(id(1)),
+                config_event_seq: id(3),
+            })
+        );
+        assert!(!view.missing_event());
+        assert!(view.frame_sources.is_empty());
+    }
+    for (session, n, remote, config) in [(2, 1, 2, 4), (1, 2, 12, 13)] {
+        assert_eq!(
+            select(session, n, Some(0)).last().unwrap().rtp_binding,
+            Some(RtpBinding::Bound {
+                remote_sdp_event_seq: Some(id(remote)),
+                config_event_seq: id(config),
+            })
+        );
+    }
+}
+
+#[test]
+fn failed_negotiations_unbound_inputs_and_receivers_without_signaling_remain_distinct() {
+    let data = encode([
+        (1, sdp(1)),
+        (1, config(1, 0, 0)),
+        (1, sdp(2)),
+        (1, unit(0)),
+        (1, decision(Some(2), 0, 0)),
+        (1, unit(1)),
+        (1, decision(None, 0, 1)),
+        (1, unit(2)),
+        (1, decision(Some(1), 1, 2)),
+        (1, config(3, 0, 2)),
+        (1, unit(3)),
+        (1, decision(Some(3), 0, 3)),
+        (
+            1,
+            TapSummary::Sdp {
+                direction: Direction::Tx,
+                negotiation: None,
+                bytes: 35,
+            },
+        ),
+    ]);
+    let archive = parse(&data).unwrap();
+    let event = |seq| {
+        archive
+            .select(TapSelection::Session(id(1), TapFocus::Event(id(seq))))
+            .next()
+            .unwrap()
+    };
+    assert_eq!(
+        event(3).rtp_binding,
+        Some(RtpBinding::Description {
+            recorded_configs: 0
+        })
+    );
+    for (seq, remote) in [(5, Some(id(3))), (7, None), (9, Some(id(1)))] {
+        assert_eq!(
+            event(seq).rtp_binding,
+            Some(RtpBinding::Unknown {
+                remote_sdp_event_seq: remote
+            })
+        );
+        assert!(event(seq).unknown_configuration());
+    }
+    assert!(event(3).unknown_configuration());
+    assert_eq!(
+        event(12).rtp_binding,
+        Some(RtpBinding::Bound {
+            remote_sdp_event_seq: None,
+            config_event_seq: id(10),
+        })
+    );
+    assert!(event(12).missing_event());
+    assert!(!event(12).unknown_configuration());
+    assert!(event(13).rtp_binding.is_none());
+    assert_eq!(
+        archive
+            .select(TapSelection::Session(
+                id(1),
+                TapFocus::Negotiation {
+                    id: RtpNegotiationId(1),
+                    track_key: Some(0)
+                }
+            ))
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn duplicate_or_contradictory_negotiation_owners_are_rejected_and_indexes_charge_links() {
+    for duplicate in [config(1, 0, 0), config(1, 0, 1)] {
+        assert!(matches!(
+            parse(&encode([(1, config(1, 0, 0)), (1, duplicate)])),
+            Err(TapArchiveError::DuplicateTrack { line: 2 })
+        ));
+    }
+    let tx = TapSummary::Sdp {
+        direction: Direction::Tx,
+        negotiation: Some(RtpNegotiationId(1)),
+        bytes: 144,
+    };
+    for duplicate in [sdp(1), tx] {
+        assert!(matches!(
+            parse(&encode([(1, sdp(1)), (1, duplicate)])),
+            Err(TapArchiveError::RemoteDescription { line: 2 })
+        ));
+    }
+    let data = encode([
+        (1, sdp(0)),
+        (1, config(0, 0, 0)),
+        (1, decision(Some(0), 0, 0)),
+    ]);
+    // One description link, two configuration links, two decision links and one unit.
+    let limits = TapLimits {
+        max_links: 6,
+        ..TapLimits::default()
+    };
+    TapArchive::read(data.as_slice(), limits).unwrap();
+    assert!(matches!(
+        TapArchive::read(
+            data.as_slice(),
+            TapLimits {
+                max_links: 5,
+                ..limits
+            }
+        ),
+        Err(TapArchiveError::Limit {
+            line: 3,
+            limit: TapLimit::Links
+        })
+    ));
 }
 
 #[test]

@@ -74,6 +74,7 @@ fn check_wire(tap: &MemoryTap, dir: TapDir, cfg: &VvcConfig, expected_packets: u
                 kind,
                 direction,
                 sdp_text,
+                ..
             }) if *kind == sdp_kind && *direction == dir => Some(sdp_text),
             _ => None,
         })

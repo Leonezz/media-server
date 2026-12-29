@@ -3,6 +3,30 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Local delivery observations. A successful flush is a receipt from the
+/// selected sink only. A driver can replay a retained configuration frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStep {
+    /// The offer returned success. A live policy may have discarded the
+    /// frame or may trim it later. This does not establish queue residency.
+    Offered,
+    /// The delivery policy or a closed driver refused the offer.
+    OfferRejected,
+    /// The sink rejected start_send for this frame.
+    SubmitFailed,
+    /// The sink accepted start_send. The flush is still outstanding.
+    Submitted,
+    /// The sink completed poll_flush successfully.
+    Flushed,
+    /// The sink returned an error from poll_flush.
+    FlushFailed,
+    /// The driver's flush or drain deadline expired with a submission outstanding.
+    FlushTimedOut,
+    /// The driver was released before a flush result was observed.
+    FlushCancelled,
+}
+
 /// The operation which made the decision. A timer has no input frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

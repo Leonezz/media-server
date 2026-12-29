@@ -2,19 +2,17 @@
 //! free text, key material and entire packets. Never move those to the writer.
 
 use client_utils::tap::{
-    ManifestKind, TapDeliveryStep, TapDir, TapEvent, TapFrameSource,
-    TapHandshakeEvent as Handshake, TapMoqDelivery, TapQosEvent as Qos, TapRtpAdmission,
-    TapRtpParameter, TapRtpSource, TapRtpVideoRecord, TapRtxSkip, TapSignalingEvent as Signal,
-    TapTransportKind as Transport,
+    ManifestKind, TapDir, TapEvent, TapFrameSource, TapHandshakeEvent as Handshake, TapMoqDelivery,
+    TapQosEvent as Qos, TapRtpCodec, TapRtpParameter, TapRtpSource, TapRtpVideoRecord,
+    TapSignalingEvent as Signal, TapTransportKind as Transport,
 };
 use moq_formats::transport::{
     messages::{ControlStreamMessage, RequestStreamMessage},
     params::MessageParameter,
 };
 use stream_types::tap_archive::{
-    DeliveryStep, Direction, MAX_UNIT_IDS, MoqCatalog, MoqControl, MoqDelivery, MoqDirection,
-    MoqMessage, MoqObject, PacketSummary, RtpAdmission, RtpSource, RtxSkip, TapSummary as Summary,
-    UnitStatus,
+    Direction, MAX_UNIT_IDS, MediaKind, MoqCatalog, MoqControl, MoqDelivery, MoqDirection,
+    MoqMessage, MoqObject, PacketSummary, RtpSource, TapSummary as Summary, UnitStatus,
 };
 use wire_codec::WireDecode;
 
@@ -35,6 +33,7 @@ fn moq_direction(dir: TapDir) -> MoqDirection {
 fn rtp_source(source: TapRtpSource) -> RtpSource {
     RtpSource {
         unit: source.unit.0,
+        negotiation: source.negotiation,
         track_key: source.track_key,
         media_ssrc: source.media_ssrc,
         generation: source.generation.map(|unit| unit.0),
@@ -181,10 +180,12 @@ pub(super) fn summarize(event: TapEvent) -> Summary {
                 bytes: raw_head.len(),
             },
             Signal::Sdp {
+                negotiation,
                 direction,
                 sdp_text,
                 ..
             } => Summary::Sdp {
+                negotiation,
                 direction: packet_direction(direction),
                 bytes: sdp_text.len(),
             },
@@ -259,6 +260,12 @@ pub(super) fn summarize(event: TapEvent) -> Summary {
             payload,
         } => transport(id.0, direction, kind, payload.len()),
         TapEvent::Qos(qos) => match qos {
+            Qos::RtpTrackConfigured(config) => {
+                Summary::RtpTrackConfigured(config.map_codec(|codec| match codec {
+                    TapRtpCodec::Audio(_) => MediaKind::Audio,
+                    TapRtpCodec::Video(_) => MediaKind::Video,
+                }))
+            }
             Qos::SequenceGap {
                 source,
                 expected_seq,
@@ -278,16 +285,7 @@ pub(super) fn summarize(event: TapEvent) -> Summary {
             } => Summary::RtpAdmission {
                 source: rtp_source(source),
                 seq,
-                decision: match decision {
-                    TapRtpAdmission::Accepted => RtpAdmission::Accepted,
-                    TapRtpAdmission::Resynchronized => RtpAdmission::Resynchronized,
-                    TapRtpAdmission::AlreadyBuffered => RtpAdmission::AlreadyBuffered,
-                    TapRtpAdmission::BehindWindow => RtpAdmission::BehindWindow,
-                    TapRtpAdmission::RetiredSource => RtpAdmission::RetiredSource,
-                    TapRtpAdmission::AuxiliaryRejected => RtpAdmission::AuxiliaryRejected,
-                    TapRtpAdmission::UnexpectedPayloadType => RtpAdmission::UnexpectedPayloadType,
-                    TapRtpAdmission::IngestFailed => RtpAdmission::IngestFailed,
-                },
+                decision,
             },
             Qos::RtxRecovered {
                 source,
@@ -311,10 +309,7 @@ pub(super) fn summarize(event: TapEvent) -> Summary {
                 source: rtp_source(source),
                 rtx_ssrc,
                 rtx_seq,
-                reason: match reason {
-                    TapRtxSkip::Malformed => RtxSkip::Malformed,
-                    TapRtxSkip::PaddingProbe => RtxSkip::PaddingProbe,
-                },
+                reason,
             },
             Qos::LiveQueue(decision) => Summary::LiveQueue(decision),
             Qos::FrameDelivery {
@@ -324,16 +319,7 @@ pub(super) fn summarize(event: TapEvent) -> Summary {
             } => Summary::FrameDelivery {
                 frame_seq,
                 submission,
-                step: match step {
-                    TapDeliveryStep::Offered => DeliveryStep::Offered,
-                    TapDeliveryStep::OfferRejected => DeliveryStep::OfferRejected,
-                    TapDeliveryStep::SubmitFailed => DeliveryStep::SubmitFailed,
-                    TapDeliveryStep::Submitted => DeliveryStep::Submitted,
-                    TapDeliveryStep::Flushed => DeliveryStep::Flushed,
-                    TapDeliveryStep::FlushFailed => DeliveryStep::FlushFailed,
-                    TapDeliveryStep::FlushTimedOut => DeliveryStep::FlushTimedOut,
-                    TapDeliveryStep::FlushCancelled => DeliveryStep::FlushCancelled,
-                },
+                step,
             },
             Qos::FrameLineage {
                 frame_seq,
