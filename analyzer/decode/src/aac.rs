@@ -414,7 +414,8 @@ mod tests {
                 ],
                 false,
             ), // LD-MPS with arbitrary downmix gain
-            (&[0x09, 0x90], false),                        // AAC Main
+            (&[0x09, 0x90], true),                         // AAC Main
+            (&[0x19, 0x90], false),                        // AAC SSR
         ] {
             let asc = AudioSpecificConfig::parse(bytes).unwrap();
             assert_eq!(
@@ -1534,18 +1535,155 @@ mod tests {
                 .to_wire_bits(),
             36
         );
+        let mut cursor = AacDecoder::default();
+        let block = cursor.decode_audio(&s, FrameId(1)).unwrap();
+        assert_eq!(block.samples, vec![0.; 1024]);
+        let analysis = block.analysis();
+        let probe = analysis.probe.as_ref().unwrap();
+        assert!(probe.fields.contains(&("Object type", "AAC Main".into())));
+        let channel = probe
+            .regions
+            .iter()
+            .find(|r| r.fields.contains(&("Predictor reset group", "30".into())))
+            .unwrap();
+        let mask = channel
+            .series
+            .iter()
+            .find(|s| s.label == "Signalled prediction mask")
+            .unwrap();
+        assert_eq!(mask.values, [1., 0., 1.]);
+        let page = analysis.region_page(Some(0), Some(0), 0, 4);
+        assert!(page.partial && page.window.is_none());
+        use codec_aac::decode::DecodeError as AacError;
+        let bad = cursor.decode_audio(&s, FrameId(2)).unwrap_err();
         assert!(matches!(
-            AacDecoder::default().decode_audio(&s, FrameId(1)),
+            yams_diagnostics::find_source::<AacError>(&bad),
+            Some(AacError::Invalid {
+                field: "predictor_reset_group_number",
+                bit: 27,
+                value: 31
+            })
+        ));
+        let lost = cursor.decode_audio(&s, FrameId(3)).unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<AacError>(&lost),
+            Some(AacError::MissingPrediction {
+                channel: 0,
+                line: 0
+            })
+        ));
+        assert!(matches!(
+            cursor.decode_audio(&s, FrameId(4)),
             Err(DecodeError::UnsupportedTrack(_))
         ));
-        // ADTS inspection still uses the full decoder's CRC and block boundaries.
+        // The transport header shifts the physical syntax coordinates by 56 bits.
         let bytes = Bytes::from([&[0xff, 0xf1, 0x0c, 0x40, 1, 0xdf, 0xfc][..], &good].concat());
         let adts = analyzer_inputs::Inputs::from_bytes("main.aac", bytes, None).unwrap();
-        let unit = adts.sub_unit(adts.frames[0].sub_units[0]).unwrap();
-        let error = inspect_unit(&adts, unit, None, &mut || false).unwrap_err();
+        let view = audio::expanded_unit(&adts, FrameId(0));
+        let field = view
+            .tree
+            .find_by_path("predictor_reset_group_number")
+            .unwrap();
+        assert_eq!(field.span.start.to_wire_bits(), 56 + 27);
+        assert_eq!(field.value, SyntaxValue::UInt(30));
+        assert_eq!(decode(&adts, FrameId(0)).samples, block.samples);
+    }
+
+    #[test]
+    fn main_seeks_preserve_the_complete_run_or_require_a_real_reset() {
+        use codec_aac::decode::DecodeError as AacError;
+        let train = &[0x01, 0x68, 0x00, 0x84, 0x21, 0x0e][..];
+        let predict = &[0x01, 0x68, 0x00, 0xd0, 0x08, 0xe0][..];
+        // Silence through a long-start and eight short windows, then
+        // request the first band again on the long-stop transition.
+        let start = &[0x00, 0xc8, 0x40, 0x07][..];
+        let short = &[0x00, 0xc8, 0x81, 0xfc, 0x70][..];
+        let stop = &[0x01, 0x68, 0xc0, 0xd0, 0x08, 0xe0][..];
+        let session = configured_flv(
+            &[0x09, 0x88],
+            std::iter::repeat_n(train, MAX_ANALYSIS_RECORDS)
+                .chain([predict, predict, start, short, stop, train, train, predict]),
+        );
+        let limit = MAX_ANALYSIS_RECORDS as u32;
+        let mut player = AacDecoder::default();
+        let mut warm = Vec::new();
+        for i in 1..=limit + 8 {
+            let chunk = player
+                .decode_request(&session, FrameId(i), AudioPurpose::Pcm, &mut || false)
+                .unwrap();
+            if i > limit {
+                warm.push(chunk.samples);
+            }
+        }
+        assert!(warm[0].iter().any(|&v| v != 0.));
+        assert_eq!(decode(&session, FrameId(limit + 1)).samples, warm[0]);
+        let mut seek = AacDecoder::default();
+        let error = seek.decode_audio(&session, FrameId(limit + 2)).unwrap_err();
         assert!(matches!(
-            yams_diagnostics::find_source::<codec_aac::raw_data_block::AacCoreConfigError>(&error),
-            Some(codec_aac::raw_data_block::AacCoreConfigError::Profile)
+            yams_diagnostics::find_source::<AacError>(&error),
+            Some(AacError::MissingPrediction {
+                channel: 0,
+                line: 0
+            })
+        ));
+        // Missing synthesis history must not prevent raw control inspection.
+        let view = audio::expanded_unit(&session, FrameId(limit + 2));
+        assert!(view.tree.find_by_path("band[0].prediction_used").is_some());
+        let mut budget = 5;
+        let aborted = seek.decode_request(
+            &session,
+            FrameId(limit + 8),
+            AudioPurpose::Verify,
+            &mut || {
+                budget -= 1;
+                budget == 0
+            },
+        );
+        assert!(matches!(aborted, Err(DecodeError::Cancelled)));
+        assert_eq!(
+            seek.decode_audio(&session, FrameId(limit + 5))
+                .unwrap()
+                .samples,
+            warm[4]
+        );
+        assert_eq!(
+            seek.decode_audio(&session, FrameId(limit + 8))
+                .unwrap()
+                .samples,
+            warm[7]
+        );
+        assert!((warm[7][1023] + 0.013644539).abs() < 1e-7);
+    }
+
+    #[test]
+    fn main_seek_at_the_adts_replay_limit_recognizes_a_profile_change() {
+        // The AAC Main run starts at raw block 1, after one LC header.
+        let train = [
+            0xff, 0xf1, 0x0c, 0x40, 1, 0xbf, 0xfc, 0x01, 0x68, 0x00, 0x84, 0x21, 0x0e,
+        ];
+        let predict = [
+            0xff, 0xf1, 0x0c, 0x40, 1, 0xbf, 0xfc, 0x01, 0x68, 0x00, 0xd0, 0x08, 0xe0,
+        ];
+        let mut bytes = train.repeat(MAX_ANALYSIS_RECORDS + 1);
+        bytes[2] = 0x4c;
+        bytes.extend(predict);
+        bytes.extend(predict);
+        let s = analyzer_inputs::Inputs::from_bytes("switch.aac", bytes.into(), None).unwrap();
+        let target = MAX_ANALYSIS_RECORDS as u32 + 1;
+        let mut warm = AacDecoder::default();
+        for i in 0..target {
+            warm.decode_request(&s, FrameId(i), AudioPurpose::Pcm, &mut || false)
+                .unwrap();
+        }
+        let samples = warm.decode_audio(&s, FrameId(target)).unwrap().samples;
+        assert!(samples.iter().any(|v| *v != 0.));
+        assert_eq!(decode(&s, FrameId(target)).samples, samples);
+        let error = AacDecoder::default()
+            .decode_audio(&s, FrameId(target + 1))
+            .unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_aac::decode::DecodeError>(&error),
+            Some(codec_aac::decode::DecodeError::MissingPrediction { .. })
         ));
     }
 
@@ -2958,10 +3096,10 @@ mod tests {
         for mode in 0..4 {
             let mut bytes = DEMO_AAC_ADTS.to_vec();
             match mode {
-                0 => bytes.truncate(12), // truncated packet
-                1 => bytes[2] &= 0x3f,   // AAC Main
-                2 => bytes[6] |= 1,      // multiple raw data blocks
-                _ => bytes[7] = 0xe0,    // raw_data_block with no channels
+                0 => bytes.truncate(12),                  // truncated packet
+                1 => bytes[2] = (bytes[2] & 0x3f) | 0x80, // AAC SSR
+                2 => bytes[6] |= 1,                       // multiple raw data blocks
+                _ => bytes[7] = 0xe0,                     // raw_data_block with no channels
             }
             let damaged =
                 analyzer_inputs::Inputs::from_bytes("bad.aac", bytes.into(), None).unwrap();
@@ -2988,7 +3126,7 @@ mod tests {
         let mut changed = bytes.to_vec();
         // Place an incompatible config immediately before the second audio tag.
         let mut header = bytes[config.byte_range.start..config.byte_range.end + 4].to_vec();
-        header[config.payload_range.start - config.byte_range.start] = 0x09; // AAC Main
+        header[config.payload_range.start - config.byte_range.start] = 0x19; // AAC SSR
         changed.splice(next.byte_range.start..next.byte_range.start, header);
         let updated =
             analyzer_inputs::Inputs::from_bytes("updated.flv", changed.into(), None).unwrap();

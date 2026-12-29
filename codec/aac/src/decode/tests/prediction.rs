@@ -1,4 +1,4 @@
-//! ISO/IEC 14496-3 §4.6.6. Exercise raw syntax independently of synthesis.
+//! ISO/IEC 14496-3 §4.6.6. Raw controls, spectral prediction and seek recovery.
 use super::*;
 
 // SCE, gain 100, three zero bands. Reset group 30 and transmit 1,0,1.
@@ -221,10 +221,12 @@ fn short_windows_and_other_profiles_do_not_consume_a_main_mask() {
     let asc = AudioSpecificConfig::parse(&[0x09, 0x88]).unwrap();
     let inspector = RawInspector::try_new(&asc).unwrap();
     assert!(!inspector.needs_ordered_replay());
-    assert!(matches!(
-        Decoder::try_new(&asc),
-        Err(DecodeError::Config(AacCoreConfigError::Profile))
-    ));
+    assert!(
+        Decoder::try_new(&asc)
+            .unwrap()
+            .config()
+            .needs_ordered_replay()
+    );
     for data in [eight_short_windows(), Bytes::from_static(SINGLE)] {
         let report = inspector.inspect(data.clone());
         check_tree(&report.tree, data.len());
@@ -394,4 +396,173 @@ fn tns_order_depends_on_profile_but_main_and_lc_share_the_48_khz_band_limit() {
             );
         }
     }
+}
+
+// A single zero-codebook band with prediction enabled. The reset versions
+// also predict this block, then reset line 0 or 1 respectively.
+pub(super) const PREDICT: &[u8] = &[0x01, 0x68, 0x00, 0xd0, 0x08, 0xe0];
+const RESET: &[u8] = &[0x01, 0x68, 0x00, 0xe1, 0x80, 0x47];
+
+fn decoder() -> Decoder {
+    Decoder::try_new(&AudioSpecificConfig::parse(&[0x09, 0x88]).unwrap()).unwrap()
+}
+
+#[test]
+fn unpredicted_blocks_train_both_stages_and_resets_follow_reconstruction() {
+    let mut d = decoder();
+    let other = &[0x01, 0x68, 0x00, 0xe2, 0x80, 0x47][..];
+    // Hand-coded line 0. Final samples from FFmpeg float output, checked
+    // against FAAD2 after its one-block priming delay.
+    for (bytes, coefficient, sample) in [
+        (SINGLE, 1048576., -0.022080125),
+        (SINGLE, 1048576., -0.022097087),
+        (PREDICT, 647168., -0.013644539),
+        (PREDICT, 442368., -0.009325521),
+        (RESET, 311296., -0.006562193),
+        (PREDICT, 0., -0.00000503537),
+        (PREDICT, 0., 0.),
+        (SINGLE, 1048576., -0.022080125),
+        (SINGLE, 1048576., -0.022097087),
+        (other, 647168., -0.013644539),
+        (PREDICT, 442368., -0.009325521),
+    ] {
+        let frame = d.decode_inspected(Bytes::from_static(bytes)).unwrap();
+        assert_eq!(frame.profile, OutputProfile::Main);
+        assert_eq!(frame.channels[0].spectrum[0], coefficient);
+        assert!((frame.pcm[1023] - sample).abs() < 1e-7);
+    }
+    d.reset();
+    assert_eq!(
+        d.decode_pcm(Bytes::from_static(PREDICT)).unwrap(),
+        vec![0.; 1024]
+    );
+}
+
+#[test]
+fn all_lines_adapt_above_max_sfb_and_frequency_prediction_precedes_tns() {
+    // max_sfb = 0 still makes a zero-input update on every long-window line.
+    let empty = Bytes::from_static(&[0x00, 0xc8, 0x00, 0x07]);
+    let mut d = decoder();
+    for _ in 0..2 {
+        d.preroll(Bytes::from_static(SINGLE), 50).unwrap();
+    }
+    d.preroll(empty, 1).unwrap();
+    let frame = d.decode(Bytes::from_static(PREDICT)).unwrap();
+    assert_eq!(frame.channels[0].spectrum[0], -346112.);
+    assert!((frame.pcm[1023] - 0.0072881663).abs() < 1e-7);
+
+    // SINGLE with a 20th-order filter over the first band. The filtered
+    // coefficients must not enter the next frame's predictor registers.
+    let tns = Bytes::from_static(&[
+        0x01, 0x68, 0, 0x84, 0x25, 0x63, 0x40, 0xf0, 0, 0, 0, 0, 0, 0, 0x10, 0xe0,
+    ]);
+    d.reset();
+    for _ in 0..2 {
+        d.decode_pcm(Bytes::from_static(SINGLE)).unwrap();
+    }
+    let filtered = d.decode(tns).unwrap();
+    assert_eq!(filtered.channels[0].tns_filters[0].coefficients.len(), 20);
+    assert!((filtered.pcm[1023] + 0.014242121).abs() < 1e-7);
+    let frame = d.decode(Bytes::from_static(PREDICT)).unwrap();
+    assert_eq!(&frame.channels[0].spectrum[..4], &[851968., 0., 0., 0.]);
+    assert!((frame.pcm[1023] + 0.017951).abs() < 1e-7);
+}
+
+#[test]
+fn missing_estimates_and_incomplete_overlap_recover_independently() {
+    let mut d = decoder();
+    let coded = Bytes::from_static(SINGLE);
+    let target = Bytes::from_static(PREDICT);
+    d.reset_after_loss();
+    assert!(matches!(
+        d.decode_pcm(coded.clone()),
+        Err(DecodeError::MissingOverlap)
+    ));
+    for group in 1..=4 {
+        let mut block = RESET.to_vec();
+        block[3] = 0xe0 | group;
+        assert!(matches!(d.decode_complete_pcm(target.clone()),
+            Err(DecodeError::MissingPrediction { channel: 0, line }) if line == usize::from(group-1)));
+        d.preroll(Bytes::from(block), usize::from(6 - group))
+            .unwrap();
+    }
+    assert!(matches!(
+        d.decode(target.clone()),
+        Err(DecodeError::MissingOverlap)
+    ));
+    d.preroll(coded.clone(), 1).unwrap();
+    assert_eq!(
+        d.decode(target.clone()).unwrap().channels[0].spectrum[0],
+        0.
+    );
+
+    // A short window initializes every line. PNS resets just the coded
+    // band even with prediction_used set. Its realization cannot train it.
+    let pns = Bytes::from_static(&[0x01, 0x68, 0, 0xdd, 0x0c, 0, 0x70]);
+    for reset in [eight_short_windows(), pns] {
+        for gap in [false, true] {
+            d.reset();
+            d.decode_pcm(coded.clone()).unwrap();
+            d.decode_pcm(coded.clone()).unwrap();
+            if gap {
+                d.reset_after_loss()
+            }
+            d.preroll(reset.clone(), 1).unwrap();
+            let frame = d.decode(target.clone()).unwrap();
+            assert_eq!(&frame.channels[0].spectrum[..4], &[0.; 4]);
+            assert_eq!(d.decode_pcm(target.clone()).unwrap(), vec![0.; 1024]);
+        }
+    }
+}
+
+#[test]
+fn intensity_uses_the_predicted_left_value_and_trains_the_right_predictor() {
+    // One CPE band, INTENSITY_HCB at unity gain. Only a per-band M/S bit
+    // inverts the phase (§4.6.8.2). The all-bands selector does not.
+    let all = &[0x21, 0x00, 0x55, 0xa0, 0x84, 0x21, 0x69, 0xe1, 0x0e][..];
+    let invert = &[0x21, 0x00, 0x4e, 0xd0, 0x42, 0x10, 0xb4, 0xf0, 0x87][..];
+    let predict_all = &[0x21, 0x00, 0x6d, 0x68, 0x01, 0x16, 0x9e, 0x10, 0xe0][..];
+    let predict_invert = &[0x21, 0x00, 0x6b, 0xb4, 0x00, 0x8b, 0x4f, 0x08, 0x70][..];
+    let independent = Bytes::from_static(&[0x21, 0x00, 0x69, 0x68, 0x01, 0x16, 0x80, 0x11, 0xc0]);
+    for (train, predict, sign) in [(all, predict_all, 1.), (invert, predict_invert, -1.)] {
+        let asc = AudioSpecificConfig::parse(&[0x09, 0x90]).unwrap();
+        let mut d = Decoder::try_new(&asc).unwrap();
+        for _ in 0..2 {
+            d.decode_pcm(Bytes::from_static(train)).unwrap();
+        }
+        let stereo = d.decode(Bytes::from_static(predict)).unwrap();
+        assert_eq!(stereo.channels[1].bands[0].stereo, StereoBand::Intensity);
+        assert_eq!(stereo.channels[0].spectrum[0], 647168.);
+        assert_eq!(stereo.channels[1].spectrum[0], sign * 647168.);
+        let next = d.decode(independent.clone()).unwrap();
+        assert_eq!(next.channels[0].spectrum[0], 442368.);
+        assert_eq!(next.channels[1].spectrum[0], sign * 442368.);
+    }
+}
+
+#[test]
+fn a_missing_left_estimate_invalidates_the_right_intensity_history() {
+    let asc = AudioSpecificConfig::parse(&[0x09, 0x90]).unwrap();
+    // An independent right short window resets its predictor. The
+    // left side has a long window and no reset after the discontinuity.
+    let short = Bytes::from_static(&[0x20, 0xb4, 0, 0x40, 0x11, 0x68, 0x81, 0xfc, 0x70]);
+    let stop = Bytes::from_static(&[0x20, 0xb4, 0, 0x40, 0x11, 0x68, 0xc0, 0x80, 0x23, 0x80]);
+    let intensity = Bytes::from_static(&[0x21, 0, 0x6d, 0x68, 0x01, 0x16, 0x9e, 0x10, 0xe0]);
+    let right = Bytes::from_static(&[0x20, 0xb4, 0, 0x40, 0x11, 0x68, 0, 0xd0, 0x08, 0xe0]);
+    let mut d = Decoder::try_new(&asc).unwrap();
+    d.reset_after_loss();
+    d.preroll(short, 4).unwrap();
+    d.preroll(stop, 3).unwrap();
+    d.decode_pcm(right.clone()).unwrap();
+    d.preroll(intensity, 2).unwrap();
+    // Restore the overlap without resetting any predictors.
+    let long = Bytes::from_static(&[0x20, 0xb4, 0, 0x40, 0x11, 0x68, 0, 0x80, 0x23, 0x80]);
+    d.preroll(long, 1).unwrap();
+    assert!(matches!(
+        d.decode_pcm(right),
+        Err(DecodeError::MissingPrediction {
+            channel: 1,
+            line: 0
+        })
+    ));
 }

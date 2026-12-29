@@ -1,4 +1,4 @@
-//! Restore AAC extension predictors within a continuous coded run.
+//! Restore AAC core and extension predictors within a continuous coded run.
 //! The synthesis and syntax cursors share the search and stop conditions.
 //! ADTS retains its transport decoder and multi-block validation.
 
@@ -18,14 +18,14 @@ fn predecessor<'a>(
     asc: &Bytes,
     distance: usize,
 ) -> Result<Option<Access<'a>>, AudioIssue> {
-    let prior = match access.prior(distance) {
-        Ok(Some(previous)) => previous,
-        Ok(None) | Err(AudioIssue::History(_)) => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(prior) = access.prior(distance)? else {
+        return Ok(None);
     };
-    Ok(config(access.session, prior.frame)
-        .is_ok_and(|c| c == *asc)
-        .then_some(prior))
+    // A different valid configuration starts a new run. A damaged one
+    // cannot establish a clean starting point for frequency prediction.
+    let previous =
+        config(access.session, prior.frame).map_err(|_| AudioIssue::History(prior.frame.id.0))?;
+    Ok((previous == *asc).then_some(prior))
 }
 
 /// Syntax needs the last usable parameter set. PCM also needs a window
@@ -66,14 +66,22 @@ fn replay_depth(
     let mut depth = 0;
     for distance in 1..=MAX_ANALYSIS_RECORDS {
         check(stop)?;
-        let Some(prior) = predecessor(access, asc, distance)? else {
-            break;
+        let prior = match predecessor(access, asc, distance) {
+            Ok(Some(prior)) => prior,
+            Ok(None) => break,
+            Err(AudioIssue::History(_)) => {
+                if let Synthesis(decoder) = &mut probe {
+                    decoder.reset_after_loss();
+                }
+                break;
+            }
+            Err(error) => return Err(error),
         };
         if matches!(probe, Syntax(_)) && is_adts(access.session, prior.frame) {
             break;
         }
-        // Spatial deltas, ELD grid changes and staggered headers need one
-        // forward pass. A backwards trial could find only part of a set.
+        // Main prediction, spatial deltas, ELD grid changes and staggered
+        // headers need a forward pass. A trial can find only part of a set.
         if ordered || distance < warmup {
             depth = distance;
             continue;
@@ -131,13 +139,22 @@ pub(super) fn prime(
         check(stop)?;
         let prior = access.prior(distance)?.ok_or(AudioIssue::InvalidUnit)?;
         let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
+        // The PNS ordinal counts coded blocks, including blocks before
+        // in-band profile changes. Only an indexed run boundary establishes
+        // a fresh predictor without reading beyond the replay budget.
+        if distance == MAX_ANALYSIS_RECORDS
+            && !prior.starts_binding()
+            && !analyzer_inputs::ingest::adts::starts_configuration(access.session, prior.frame.id)
+        {
+            decoder.reset_after_loss();
+        }
         decoder.set_frame_index(ordinal(access.session, prior.frame));
         let result = match sample {
             Sample::Raw(bytes) => decoder.preroll(bytes, distance),
-            Sample::Adts(bytes) => decoder.decode_adts_pcm(bytes).map(drop),
+            Sample::Adts(bytes) => decoder.preroll_adts(bytes),
         };
         if result.is_err() {
-            decoder.reset();
+            decoder.reset_after_loss();
         }
     }
     check(stop)?;

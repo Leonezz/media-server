@@ -215,3 +215,89 @@ fn malformed_coupling_is_rejected_before_mutating_history() {
     let fresh = programmed(&good).decode_pcm(good.clone()).unwrap();
     assert_eq!(decoder.decode_pcm(good).unwrap(), fresh);
 }
+
+// Silent SCE 0, dependent CCE 0 targeting that SCE at unity gain.
+const TRAIN_CCE: &[u8] = &[
+    0x01, 0x68, 0x00, 0x80, 0x21, 0x00, 0x00, 0x2d, 0x00, 0x10, 0x84, 0x21, 0xc0,
+];
+const PREDICT_CCE: &[u8] = &[
+    0x01, 0x68, 0x00, 0x80, 0x21, 0x00, 0x00, 0x2d, 0x00, 0x1a, 0x21, 0x07,
+];
+
+#[test]
+fn a_main_coupling_predictor_does_not_alias_the_output_with_the_same_tag() {
+    // The first two CCEs train line 0. The third encodes a zero tuple
+    // with codebook 1, so frequency prediction alone feeds the mix.
+    let train = Bytes::from_static(TRAIN_CCE);
+    let predict = Bytes::from_static(PREDICT_CCE);
+    let asc = AudioSpecificConfig::parse(&[0x09, 0x88]).unwrap();
+    let mut decoder = Decoder::try_new(&asc).unwrap();
+    decoder.preroll(train.clone(), 2).unwrap();
+    decoder.preroll(train, 1).unwrap();
+    let traced = decoder.decode_inspected(predict.clone()).unwrap();
+    let tree = traced.tree.unwrap();
+    check_tree(&tree, predict.len());
+    let bit = tree.find_by_path("band[0].prediction_used").unwrap();
+    assert_eq!(bit.span.start.to_wire_bits(), 78);
+    assert_eq!(tree.node_at_bit(bit.span.start), BitHit::Node(bit.id));
+    let cc = &traced.coupling[0].source;
+    assert_eq!(cc.prediction.as_ref().unwrap().prediction_used, [true]);
+    assert_eq!(cc.spectrum[0], 647168.);
+    assert_eq!(traced.channels[0].spectrum[0], cc.spectrum[0]);
+    let next = decoder
+        .decode(Bytes::from_static(super::prediction::PREDICT))
+        .unwrap();
+    assert_eq!(next.channels[0].spectrum[0], 0.);
+}
+
+#[test]
+fn an_absent_cce_preserves_its_own_predictors_and_does_not_heal_a_gap() {
+    let asc = AudioSpecificConfig::parse(&[0x09, 0x88]).unwrap();
+    let mut decoder = Decoder::try_new(&asc).unwrap();
+    let absent = Bytes::from_static(&[0x01, 0x68, 0x00, 0x80, 0x23, 0x80]);
+    let predict = Bytes::from_static(PREDICT_CCE);
+    for _ in 0..2 {
+        decoder.decode_pcm(Bytes::from_static(TRAIN_CCE)).unwrap();
+    }
+    for _ in 0..5 {
+        assert!(decoder.decode(absent.clone()).unwrap().coupling.is_empty());
+    }
+    let frame = decoder.decode(predict.clone()).unwrap();
+    assert_eq!(frame.coupling[0].source.spectrum[0], 647168.);
+    // The silent preceding SCE contributes no overlap. Only the
+    // windowed inverse transform of the recovered line is audible.
+    assert!((frame.pcm[1023] + 0.013627578).abs() < 1e-7);
+
+    decoder.reset_after_loss();
+    decoder.preroll(absent.clone(), 1).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            decoder.decode(predict.clone()),
+            Err(DecodeError::MissingPrediction {
+                channel: 0,
+                line: 0
+            })
+        ));
+    }
+    // An explicit short CCE, unlike an absent CCE, recovers its bank.
+    let short = Bytes::from_static(&[
+        0x01, 0x68, 0x81, 0xfc, 0x20, 0, 0x05, 0xa2, 0x07, 0xf1, 0xc0,
+    ]);
+    let stop = Bytes::from_static(&[
+        0x01, 0x68, 0xc0, 0x80, 0x21, 0, 0, 0x2d, 0x18, 0x10, 0x04, 0x70,
+    ]);
+    decoder.preroll(short, 3).unwrap();
+    decoder.preroll(stop, 2).unwrap();
+    decoder.preroll(absent, 1).unwrap();
+    assert_eq!(
+        decoder.decode(predict.clone()).unwrap().coupling[0]
+            .source
+            .spectrum[0],
+        0.
+    );
+    decoder.reset();
+    assert_eq!(
+        decoder.decode(predict).unwrap().coupling[0].source.spectrum[0],
+        0.
+    );
+}

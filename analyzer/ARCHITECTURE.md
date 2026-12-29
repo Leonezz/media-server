@@ -1302,9 +1302,18 @@ downmix as playable audio.
 AAC Main raw blocks use the same individual channel stream parser as LC.
 A long window can signal a reset group and a rate-limited prediction mask.
 A common window signals both once for the pair. Short windows have neither.
-These controls can be inspected without spectral history. Keep the synthesis
-gate closed until a decoder can restore that history. ADTS deep inspection
-still requires a supported decoder for CRC and multi-block boundaries.
+These controls can be inspected without spectral history. The decoder owns
+a two-stage predictor for each retained spectral line, keyed by output
+channel or coupling tag. It commits registers and overlap together after
+a complete block, or after the last block and CRC of an ADTS record.
+
+Replay Main in coded order. A stream start has initialized registers. Loss
+and the replay limit leave unknown registers until a reset group, a short
+window or a PNS band restores them. Preroll can advance partially known
+state. A requested block must have every estimate it uses and a valid prior
+overlap. The probe shows the transmitted mask and reconstructed spectrum.
+Keep sample provenance partial because a mask does not identify the earlier
+blocks that trained each line.
 
 The raw AAC syntax reader keeps SBR predictors without allocating synthesis
 filters. On a seek, restore them in coded order inside the same configuration

@@ -71,6 +71,18 @@ fn plot(label: &str, axis: &'static str, unit: &'static str, values: Vec<f32>) -
     }
 }
 
+fn prediction_fields(ch: &ChannelEvidence, fields: &mut Vec<(&'static str, String)>) {
+    if let Some(p) = &ch.prediction {
+        fields.push((
+            "Prediction mask length",
+            p.prediction_used.len().to_string(),
+        ));
+        if let Some(group) = p.predictor_reset_group_number {
+            fields.push(("Predictor reset group", group.number().to_string()));
+        }
+    }
+}
+
 fn spectra(ch: &ChannelEvidence) -> Vec<AudioSeries> {
     let bands = &ch.bands;
     let band = |label: &str, unit, f: fn(&BandEvidence) -> f32| {
@@ -89,6 +101,18 @@ fn spectra(ch: &ChannelEvidence) -> Vec<AudioSeries> {
         band("First spectral line", "line", |b| b.lines.start as f32),
         band("Spectral lines", "lines", |b| b.lines.len() as f32),
     ];
+    if let Some(p) = &ch.prediction
+        && !p.prediction_used.is_empty()
+    {
+        // The transmitted flags are shared in a common window. Intensity
+        // and noise substitution can still suppress their application.
+        series.push(plot(
+            "Signalled prediction mask",
+            "Scalefactor band",
+            "flag",
+            p.prediction_used.iter().map(|&v| f32::from(v)).collect(),
+        ));
+    }
     if ch.window_sequence == WindowSequence::EightShort {
         series.push(band("Short window", "index", |b| b.window.into()));
     }
@@ -410,6 +434,31 @@ pub(super) fn build(
         let channel = usize::from(ch.channel);
         let mut sources = origins(ch.header_bits.clone())?;
         sources.extend(origins(ch.bits.clone())?);
+        let mut fields = vec![
+            ("Window sequence", format!("{:?}", ch.window_sequence)),
+            ("Window shape", format!("{:?}", ch.window_shape)),
+            ("Window groups", format!("{:?}", ch.window_groups)),
+            ("global_gain", ch.global_gain.to_string()),
+            ("max_sfb", ch.max_sfb.to_string()),
+            ("common_window", ch.common_window.to_string()),
+            ("ms_mask_present", (ch.ms_mask_present as u8).to_string()),
+            (
+                "PNS bands",
+                ch.bands.iter().filter(|b| b.noise).count().to_string(),
+            ),
+            (
+                "Intensity bands",
+                ch.bands
+                    .iter()
+                    .filter(|b| b.stereo == StereoBand::Intensity)
+                    .count()
+                    .to_string(),
+            ),
+            ("TNS filters", ch.tns_filters.len().to_string()),
+            ("Pulses", ch.pulses.to_string()),
+            ("Channel stream", format!("{} bits", ch.bits.len())),
+        ];
+        prediction_fields(&ch, &mut fields);
         let mut series = spectra(&ch);
         for span in ch.windows {
             let term = |values: &[f32], inputs: Vec<WindowInput>| {
@@ -464,30 +513,7 @@ pub(super) fn build(
             label: format!("{} · {speaker}", element_name(ch.element, ch.tag)),
             samples: 0..n,
             sources,
-            fields: vec![
-                ("Window sequence", format!("{:?}", ch.window_sequence)),
-                ("Window shape", format!("{:?}", ch.window_shape)),
-                ("Window groups", format!("{:?}", ch.window_groups)),
-                ("global_gain", ch.global_gain.to_string()),
-                ("max_sfb", ch.max_sfb.to_string()),
-                ("common_window", ch.common_window.to_string()),
-                ("ms_mask_present", (ch.ms_mask_present as u8).to_string()),
-                (
-                    "PNS bands",
-                    ch.bands.iter().filter(|b| b.noise).count().to_string(),
-                ),
-                (
-                    "Intensity bands",
-                    ch.bands
-                        .iter()
-                        .filter(|b| b.stereo == StereoBand::Intensity)
-                        .count()
-                        .to_string(),
-                ),
-                ("TNS filters", ch.tns_filters.len().to_string()),
-                ("Pulses", ch.pulses.to_string()),
-                ("Channel stream", format!("{} bits", ch.bits.len())),
-            ],
+            fields,
             series,
         });
         // TNS operates across spectral lines. It has no independent PCM
@@ -534,6 +560,12 @@ pub(super) fn build(
             CouplingPoint::AfterTns => "After TNS",
             CouplingPoint::TimeDomain => "After overlap-add",
         };
+        let mut fields = vec![
+            ("Coupling point", point.into()),
+            ("Gain lists", coupling.targets.len().to_string()),
+            ("global_gain", source.global_gain.to_string()),
+        ];
+        prediction_fields(&source, &mut fields);
         let mut series = spectra(&source);
         series.extend([
             plot(
@@ -574,11 +606,7 @@ pub(super) fn build(
             label: format!("CCE {tag} · Source"),
             samples: 0..n,
             sources: shared,
-            fields: vec![
-                ("Coupling point", point.into()),
-                ("Gain lists", coupling.targets.len().to_string()),
-                ("global_gain", source.global_gain.to_string()),
-            ],
+            fields,
             series,
         });
         for (index, target) in coupling.targets.into_iter().enumerate() {
@@ -892,6 +920,7 @@ pub(super) fn build(
         }
     }
     let profile = match decoded.profile {
+        OutputProfile::Main => "AAC Main",
         OutputProfile::Lc => "AAC-LC",
         OutputProfile::Ld => "AAC-LD",
         OutputProfile::Eld => "AAC-ELD",
@@ -907,7 +936,9 @@ pub(super) fn build(
         truncated: false,
         windows,
         synthesis: Some(AudioSynthesis {
-            transform: if matches!(decoded.profile, OutputProfile::EldMps(_)) {
+            transform: if decoded.profile == OutputProfile::Main {
+                "Frequency-domain prediction, inverse MDCT, window and overlap-add"
+            } else if matches!(decoded.profile, OutputProfile::EldMps(_)) {
                 "Inverse low-delay MDCT, asymmetric overlap-add, spatial mixing and stereo QMF synthesis"
             } else if decoded.profile == OutputProfile::EldSbr {
                 "Inverse low-delay MDCT, asymmetric window, overlap-add and low-delay QMF synthesis"
@@ -918,7 +949,9 @@ pub(super) fn build(
             } else {
                 "Inverse MDCT, window and overlap-add"
             },
-            history: if matches!(decoded.profile, OutputProfile::EldMps(_)) {
+            history: if decoded.profile == OutputProfile::Main {
+                "Earlier blocks supply the overlap and per-line predictor state. The mask describes this block only."
+            } else if matches!(decoded.profile, OutputProfile::EldMps(_)) {
                 "Earlier blocks contribute overlap, spatial predictors, matrix smoothing and decorrelation filter state."
             } else if decoded.profile == OutputProfile::EldSbr {
                 "The preceding three core blocks contribute overlap. Earlier SBR envelopes and filter state also affect the output."

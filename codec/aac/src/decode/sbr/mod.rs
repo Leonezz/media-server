@@ -313,7 +313,7 @@ pub(super) fn advance_predictors(
     config: super::AacCoreConfig,
     frame_index: u64,
 ) {
-    debug_assert!(config.needs_ordered_replay());
+    debug_assert!(config.needs_ordered_syntax());
     let slots = config.samples_per_frame() / 32;
     channels.resize_with(config.channels(), Channel::default);
     for (channel, packet) in channels

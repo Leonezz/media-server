@@ -94,10 +94,6 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
     type Error = AacCoreConfigError;
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
-        // A known grammar alone is insufficient for PCM synthesis.
-        if asc.audio_object_type == AudioObjectType::AACMain {
-            return Err(AacCoreConfigError::Profile);
-        }
         let core = Self::grammar(asc)?;
         if let Some(spatial) = core.spatial() {
             spatial.check_render(core)?;
@@ -178,8 +174,8 @@ impl AacCoreConfig {
         Ok(CoreProfile::Lc { output_rate, ps })
     }
 
-    #[cfg(feature = "decode")]
-    pub(crate) const fn is_main(self) -> bool {
+    /// AAC Main updates its frequency predictors even when a mask is absent.
+    pub const fn is_main(self) -> bool {
         matches!(self.profile, CoreProfile::Main)
     }
 
@@ -248,8 +244,8 @@ impl AacCoreConfig {
         all.iter().flatten()
     }
 
-    /// History required to reproduce the core at a random access boundary.
-    /// LC and LD first restore the prior window shape, then its overlap.
+    /// Filterbank warm-up only. A core with ordered replay can also need
+    /// older predictors. LC and LD first restore the window shape, then the overlap.
     pub const fn core_preroll(self) -> usize {
         match self.low_delay() {
             Some(LowDelayProfile::Eld) => 3,
@@ -331,12 +327,19 @@ impl AacCoreConfig {
         matches!(self.profile, CoreProfile::Eld { sbr: Some(_), .. })
     }
 
+    /// Synthesis must see Main prediction updates in stream order. Reading
+    /// the raw controls alone never requires those registers.
+    #[cfg(feature = "decode")]
+    pub fn needs_ordered_replay(&self) -> bool {
+        self.is_main() || self.needs_ordered_syntax()
+    }
+
     /// LD-SBR can replace an ASC grid in-band. In multi-element HE-AAC,
     /// distinct elements can receive their frequency headers in different
     /// blocks. LD-MPS also predicts across blocks without SBR. None of
     /// these cases can be primed from one candidate in isolation.
     #[cfg(feature = "decode")]
-    pub fn needs_ordered_replay(&self) -> bool {
+    pub(crate) fn needs_ordered_syntax(&self) -> bool {
         self.has_ld_mps()
             || self.has_ld_sbr()
             || (self.has_sbr() && self.ordered_element(1).is_some())
