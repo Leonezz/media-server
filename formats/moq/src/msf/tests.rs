@@ -8,6 +8,34 @@ fn delta(raw: &str) -> MsfCatalogDelta {
     MsfCatalogDelta::parse_text(raw).unwrap()
 }
 
+fn assert_member(
+    tree: &wire_codec::SyntaxTree,
+    raw: &str,
+    path: &str,
+    field: wire_codec::FieldSpec,
+    token: &str,
+) {
+    let node = tree.find_by_path(path).unwrap_or_else(|| panic!("{path}"));
+    let declared = field.descriptor();
+    assert_eq!(tree.node_path(node.id), path);
+    assert_eq!(node.desc.key, declared.key, "{path}");
+    assert_eq!(
+        node.desc.owner.unwrap().key,
+        declared.owner.unwrap().key,
+        "{path}"
+    );
+    assert_eq!(node.status, NodeStatus::Ok);
+    assert_eq!(&raw[node.span.byte_range()], token);
+    assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+    if token.starts_with('"') {
+        assert_eq!(
+            node.value,
+            wire_codec::SyntaxValue::Text("[redacted]".into())
+        );
+        assert!(node.meaning.is_none() && node.value_info().is_none());
+    }
+}
+
 #[test]
 fn track_and_patch_share_the_same_value_domains_and_registries() {
     use wire_codec::ValueDomain;
@@ -15,8 +43,18 @@ fn track_and_patch_share_the_same_value_domains_and_registries() {
     let snapshot = MsfTrack::SCHEMA.items;
     let patch = MsfTrackPatch::SCHEMA.items;
     assert_eq!((snapshot.len(), patch.len()), (42, 44));
-    for field in snapshot {
-        let other = patch.iter().find(|p| p.name == field.name).unwrap();
+    let shared = MsfTrackPatch::TRACK_FIELDS;
+    assert_eq!(shared.len(), snapshot.len());
+    for &field in snapshot {
+        let &other = patch.iter().find(|p| p.name == field.name).unwrap();
+        assert!(
+            shared.iter().any(
+                |(source, selected)| std::ptr::eq(source.descriptor(), field)
+                    && std::ptr::eq(selected.descriptor(), other)
+            ),
+            "missing declaration mapping for {}",
+            field.name
+        );
         assert!(field.semantics.domain.is_some(), "{}", field.name);
         assert_eq!(
             field.semantics.domain, other.semantics.domain,
@@ -60,7 +98,9 @@ fn track_and_patch_share_the_same_value_domains_and_registries() {
         assert!(table.lookup_text(raw).is_some(), "{raw}");
         assert!(table.lookup_text("org.example.custom").is_none());
     }
-    let raw = r#"{"version":"draft-02","tracks":[{"name":"s","packaging":"org.example.custom","isLive":false,"mimeType":"audio/opus"}]}"#;
+    let raw = r#"{"generatedAt":1,"version":"draft-02",
+        "tracks":[{"name":"s","packaging":"org.example.custom","isLive":false,"mimeType":"audio/opus"}],
+        "publishTracks":[{"name":"p","packaging":"loc","isLive":true}]}"#;
     let report = MsfCatalogDocument::inspect_text(raw);
     let MsfCatalogDocument::Snapshot(catalog) = report.parsed.unwrap() else {
         panic!()
@@ -69,6 +109,22 @@ fn track_and_patch_share_the_same_value_domains_and_registries() {
         catalog.tracks[0].packaging,
         MsfPackaging::Custom("org.example.custom".into())
     );
+    let track = MsfTrack::F;
+    for (path, field, token) in [
+        ("generatedAt", MsfCatalog::F.generated_at, "1"),
+        (
+            "tracks.item[0].mimeType",
+            track.mime_type,
+            r#""audio/opus""#,
+        ),
+        (
+            "publishTracks.item[0].packaging",
+            track.packaging,
+            r#""loc""#,
+        ),
+    ] {
+        assert_member(&report.tree, raw, path, field, token);
+    }
     let mime = report.tree.find_by_path("tracks.item[0].mimeType").unwrap();
     assert!(
         mime.desc
@@ -224,27 +280,52 @@ fn ordered_updates_reuse_prior_edits_and_reject_all_or_none() {
     let raw = r#"{"deltaUpdate":[
       {"tracks":[{"namespace":"live/room","name":"main","packaging":"loc","isLive":true,"width":1920}],"op":"add"},
       {"op":"clone","tracks":[{"parentName":"main","parentNamespace":"live/room","name":"low","width":320}]},
-      {"op":"update","tracks":[{"parentName":"low","parentNamespace":"live/room","height":240}]},
+      {"tracks":[{"parentName":"low","parentNamespace":"live/room","height":240,
+        "packaging":"loc","role":"video","codec":"vp8","mimeType":"video/VP8","framerate":30,"bitrate":700000,
+        "encryptionScheme":"moq-secure-objects","cipherSuite":"aes-128-gcm-sha256","keyId":"PRIVATE","trackBaseKey":"AQIDBA==",
+        "accessibility":[{"scheme":"urn:scte:dash:cc:cea-608:2015","value":"PRIVATE"}]}],"op":"update"},
       {"op":"remove","tracks":[{"name":"main","namespace":"live/room"}]}
     ],"generatedAt":3}"#;
     let report = MsfCatalogDocument::inspect_text(raw);
     let MsfCatalogDocument::Delta(update) = report.parsed.unwrap() else {
         panic!()
     };
-    for (path, expected) in [
-        ("deltaUpdate.item[0].tracks.item[0].isLive", "true"),
-        ("deltaUpdate.item[0].op", r#""add""#),
-        ("deltaUpdate.item[1].tracks.item[0].parentName", r#""main""#),
-        ("deltaUpdate.item[1].tracks.item[0].width", "320"),
-        ("deltaUpdate.item[3].tracks.item[0].name", r#""main""#),
-        ("generatedAt", "3"),
+    let check = |path: &str, field, token| assert_member(&report.tree, raw, path, field, token);
+    check("generatedAt", MsfCatalogDelta::F.generated_at, "3");
+    check("deltaUpdate.item[0].op", MsfOperation::F.op, r#""add""#);
+    let patch = MsfTrackPatch::F;
+    let remove = MsfTrackRemoveRef::F;
+    for (op, field, token) in [
+        (0, MsfTrack::F.is_live, "true"),
+        (0, MsfTrack::F.packaging, r#""loc""#),
+        (1, patch.parent_name, r#""main""#),
+        (1, patch.name, r#""low""#),
+        (1, patch.width, "320"),
+        (2, patch.height, "240"),
+        (2, patch.packaging, r#""loc""#),
+        (2, patch.role, r#""video""#),
+        (2, patch.codec, r#""vp8""#),
+        (2, patch.mime_type, r#""video/VP8""#),
+        (2, patch.encryption_scheme, r#""moq-secure-objects""#),
+        (2, patch.cipher_suite, r#""aes-128-gcm-sha256""#),
+        (2, patch.track_base_key, r#""AQIDBA==""#),
+        (3, remove.name, r#""main""#),
+        (3, remove.namespace, r#""live/room""#),
     ] {
-        let node = report
-            .tree
-            .find_by_path(path)
-            .unwrap_or_else(|| panic!("{path}"));
-        assert_eq!(&raw[node.span.byte_range()], expected);
+        let name = field.descriptor().name;
+        check(
+            &format!("deltaUpdate.item[{op}].tracks.item[0].{name}"),
+            field,
+            token,
+        );
     }
+    check(
+        "deltaUpdate.item[2].tracks.item[0].accessibility.item[0].scheme",
+        MsfAccessibility::F.scheme,
+        r#""urn:scte:dash:cc:cea-608:2015""#,
+    );
+    let debug = format!("{update:?}{:?}", report.tree);
+    assert!(!debug.contains("PRIVATE") && !debug.contains("AQIDBA=="));
     assert_eq!(delta(raw), update);
     assert_eq!(
         serde_json::from_str::<MsfCatalogDelta>(raw).unwrap(),
@@ -275,11 +356,19 @@ fn ordered_updates_reuse_prior_edits_and_reject_all_or_none() {
     assert_eq!(catalog.tracks[0].width, Some(320));
     assert_eq!(catalog.tracks[0].height, Some(240));
     let original = catalog.clone();
-    let update = delta(
-        r#"{"generatedAt":4,"deltaUpdate":[
+    let raw = r#"{"generatedAt":4,"deltaUpdate":[
         {"op":"update","tracks":[{"parentName":"low","parentNamespace":"live/room","width":800}]},
-        {"op":"remove","tracks":[{"name":"unknown"}]}]}"#,
+        {"op":"remove","tracks":[{"name":"unknown"}]}]}"#;
+    let report = MsfCatalogDelta::inspect_text(raw);
+    assert_member(
+        &report.tree,
+        raw,
+        "generatedAt",
+        MsfCatalogDelta::F.generated_at,
+        "4",
     );
+    let update = report.parsed.unwrap();
+    assert_eq!(delta(raw), update);
     assert!(catalog.apply_delta(&update).is_err());
     assert_eq!(catalog, original);
 }
