@@ -270,6 +270,12 @@ impl crate::SessionQueries for SessionIndex {
     fn delivery_evidence(&self, event: crate::TransportId) -> Option<&crate::DeliveryEvidence> {
         self.container_configs.deliveries.get(&event)
     }
+    fn live_queue_decision(&self, event: crate::TransportId) -> Option<&crate::LiveQueueDecision> {
+        self.container_configs.live_queue.get(&event)
+    }
+    fn live_queue_events(&self, frame_seq: u64) -> Option<&crate::SnapshotVec<crate::TransportId>> {
+        self.container_configs.live_queue_events.get(&frame_seq)
+    }
     fn delivery_events(&self, record: FrameId) -> Option<&crate::SnapshotVec<crate::TransportId>> {
         self.container_configs.delivery_events.get(&record)
     }

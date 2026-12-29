@@ -1068,6 +1068,65 @@ mod tests {
     use analyzer_core::{PacketId, TrackId};
 
     #[test]
+    fn transport_query_preserves_a_queue_decision_without_a_delivered_record() {
+        use analyzer_core::{
+            ByteSource, InspectTarget, LiveQueueDecision, QueueEffect, QueueFrameAction,
+            QueueTrigger, RecoveryCause, SessionOrigin, TransportEvent, TransportId,
+        };
+        use analyzer_inputs::{SessionBuilder, formats::RTSP, ingest::IngestDraft};
+
+        let mut draft = IngestDraft::default();
+        let id = TransportId(0);
+        draft.transport.push(TransportEvent {
+            id,
+            index: 0,
+            timestamp_us: 27,
+            direction: "Local".into(),
+            protocol: "Delivery".into(),
+            summary: String::new(),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::RawBytes,
+            wire: None,
+        });
+        let decision = LiveQueueDecision {
+            trigger: QueueTrigger::Offer { frame_seq: 22 },
+            effect: QueueEffect::Frame {
+                frame: 11,
+                action: QueueFrameAction::Trimmed {
+                    cause: RecoveryCause::ByteLimit,
+                },
+            },
+        };
+        draft
+            .container_configs
+            .record_live_queue(id, decision)
+            .unwrap();
+        let source = ByteSource::from_bytes("live", Default::default());
+        let session = SessionBuilder::new(RTSP, SessionOrigin::LiveTransport)
+            .finish(source, draft)
+            .unwrap();
+        let cli = Cli::try_parse_from(["yams-probe", "query", "transport"]).unwrap();
+        let Command::Query(q) = cli.command else {
+            unreachable!()
+        };
+        let report = q
+            .prepare_indexed()
+            .unwrap()
+            .execute(Some(&session))
+            .unwrap();
+        let row = &report.data["rows"][0];
+        assert_eq!(
+            row["live_queue"],
+            serde_json::json!({
+                "trigger": {"kind":"offer", "frame_seq":22},
+                "effect": {"kind":"frame", "frame":11, "action":{"kind":"trimmed", "cause":"byte_limit"}},
+            })
+        );
+        assert!(row.get("delivery").is_none());
+        assert!(row.get("records").is_none());
+    }
+
+    #[test]
     fn av2_display_query_filters_composition_time_but_keeps_trigger_identity() {
         use analyzer_inputs::{
             ByteSource, ClockDomain, Clocks, FormatProfile, FrameTime, InputFormat, SessionBuilder,

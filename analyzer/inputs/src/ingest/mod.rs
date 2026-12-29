@@ -85,6 +85,8 @@ pub struct ContainerConfigs {
     pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
     pub(crate) rtp_parameters: crate::index::parameters::rtp::RtpRecords,
     pub(crate) deliveries: imbl::HashMap<crate::TransportId, crate::DeliveryEvidence>,
+    pub(crate) live_queue: imbl::HashMap<crate::TransportId, crate::LiveQueueDecision>,
+    pub(crate) live_queue_events: imbl::HashMap<u64, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) delivery_events: imbl::HashMap<FrameId, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
@@ -118,7 +120,33 @@ impl RecordMetadata {
     }
 }
 
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+#[error("transport event {0:?} already has a different live queue decision")]
+pub struct LiveQueueConflict(pub crate::TransportId);
+
 impl ContainerConfigs {
+    /// Register each event once. Repeating the same decision is idempotent.
+    /// A conflicting decision leaves both directions of the index unchanged.
+    pub fn record_live_queue(
+        &mut self,
+        event: crate::TransportId,
+        decision: crate::LiveQueueDecision,
+    ) -> Result<(), LiveQueueConflict> {
+        use imbl::hashmap::Entry;
+
+        match self.live_queue.entry(event) {
+            Entry::Occupied(entry) if *entry.get() == decision => Ok(()),
+            Entry::Occupied(_) => Err(LiveQueueConflict(event)),
+            Entry::Vacant(entry) => {
+                entry.insert(decision);
+                for seq in decision.related_frames() {
+                    self.live_queue_events.entry(seq).or_default().push(event);
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn record_delivery(
         &mut self,
         event: crate::TransportId,
