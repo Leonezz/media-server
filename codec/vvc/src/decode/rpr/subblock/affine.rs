@@ -6,7 +6,10 @@ use super::{
     VvcSliceReferences, backend, mmvd,
 };
 use oxideav_h266::{
-    affine::{SubblockMvGrid, derive_subblock_mvs},
+    affine::{
+        DiffMvArray, SubblockMvGrid, cb_prof_flag_lx, derive_prof_diff_mv_array,
+        derive_subblock_mvs,
+    },
     affine_amvp::{AffineMvpCandidate, cumulate_affine_mvd_cp, derive_final_affine_cpmvs},
     affine_merge::{
         AffineCpRecord, AffineMergeCandidate, ConstructedAffineFlags, InheritedAffineCandidate,
@@ -454,6 +457,34 @@ impl Affine {
         Ok(verified)
     }
 
+    // §8.5.5.9 (880–887). The same 4×4 array applies to every luma
+    // subblock of one list. Its fallback depends on the actual CU and
+    // prediction direction, while RPR depends on the selected slot.
+    pub(in crate::decode::rpr) fn prof<R>(
+        &self,
+        refs: &VvcSliceReferences<R>,
+        r: Rect,
+        disabled: bool,
+    ) -> Result<[Option<DiffMvArray>; 2]> {
+        if disabled {
+            return Ok([None, None]);
+        }
+        let bi = self.lists.iter().all(Option::is_some);
+        let derive = |list: usize| {
+            let Some((index, cp)) = self.lists[list] else {
+                return Ok(None);
+            };
+            let scaled = mmvd::active(refs, list, index)
+                .and_then(|entry| entry.scale)
+                .ok_or(DecodeError::MissingReference)?
+                .constraints_active;
+            cb_prof_flag_lx(r.width, r.height, &cp, bi, disabled, scaled)
+                .then(|| derive_prof_diff_mv_array(r.width, r.height, &cp).map_err(backend))
+                .transpose()
+        };
+        Ok([derive(0)?, derive(1)?])
+    }
+
     fn grid(&self, r: Rect) -> Result<AffineGrid> {
         let bi = self.lists.iter().all(Option::is_some);
         let grid = |list: usize| {
@@ -615,6 +646,44 @@ mod tests {
                 assert_eq!(list.pick(index + 1).unwrap().0, next);
             }
         }
+    }
+
+    #[test]
+    fn prof_checks_each_selected_slot_and_its_fallback() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        let mut refs = mixed();
+        let native = refs.lists[0][1];
+        let mut scaled = native;
+        let scale = scaled.scale.as_mut().unwrap();
+        scale.x = 1 << 13;
+        scale.constraints_active = true;
+        scale.translation = None;
+        refs.lists = [vec![scaled, native], vec![native, scaled]];
+        let cp = |x| AffineCpmvs::new_4param(MotionVector::ZERO, MotionVector { x, y: 0 });
+        let mut affine = Affine {
+            lists: [Some((1, cp(95))), Some((0, cp(96)))],
+            bcw: 0,
+            history: Vec::new(),
+        };
+        let flags =
+            |a: &Affine, disabled| a.prof(&refs, rect, disabled).unwrap().map(|d| d.is_some());
+        assert_eq!(flags(&affine, true), [false; 2]);
+        // (862–867). Only L1 triggers the bi-prediction fallback.
+        assert_eq!(flags(&affine, false), [true, false]);
+        affine.lists = [Some((0, cp(95))), Some((0, cp(95)))];
+        assert_eq!(flags(&affine, false), [false, true]);
+        affine.lists = [Some((1, cp(0))), Some((1, cp(95)))];
+        assert_eq!(flags(&affine, false), [false; 2]);
+        refs.lists[1][1].active = false;
+        assert!(matches!(
+            affine.prof(&refs, rect, false),
+            Err(DecodeError::MissingReference)
+        ));
     }
 
     #[test]

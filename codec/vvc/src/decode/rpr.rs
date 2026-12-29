@@ -34,8 +34,8 @@ mod temporal;
 type Result<T> = std::result::Result<T, DecodeError>;
 
 // §8.5.5.9. Layered preflight bound the actual direct PU for each
-// slot. The walker has one PROF switch for the whole slice. Preserve
-// the PH for this 4:2:0 B path only when every active slot is native.
+// slot. The walker has one PROF switch for the whole slice. It can
+// apply the PH directly when every active slot is native.
 pub(super) fn native_ilrp_affine<R>(chroma_idc: u8, refs: &VvcSliceReferences<R>) -> bool {
     chroma_idc == VvcChromaFormat::Yuv420 as u8
         && matches!(refs.collocated, Some(VvcReferenceSource::Picture { .. }))
@@ -76,6 +76,7 @@ pub(super) struct Sampler<'a> {
     chroma: VvcChromaFormat,
     collocated: [bool; 2],
     mmvd_fullpel: bool,
+    prof_disabled: bool,
     col_slot: Option<(usize, usize)>,
     single_region: bool,
     chroma_qps: Vec<Vec<i32>>,
@@ -121,6 +122,7 @@ impl<'a> Sampler<'a> {
                 seq.sps_chroma_vertical_collocated_flag.unwrap_or(true),
             ],
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
+            prof_disabled: ph.ph_prof_disabled_flag,
             col_slot: slice.collocated_reference(au.picture_header()),
             single_region: au.slices().len() == 1
                 && config.picture().tile_count() == 1
@@ -173,6 +175,7 @@ impl<'a> Sampler<'a> {
             _ => return Err(DecodeError::MissingReference),
         };
         Ok(Reference {
+            prof: None,
             index,
             source,
             prediction: Prediction {
@@ -257,7 +260,8 @@ impl<'a> Sampler<'a> {
             Some(Expected::Affine(affine)) => return affine.verify(walker, rect).map(drop),
             Some(Expected::ResampledAffine(affine)) => {
                 let grid = affine.verify(walker, rect)?;
-                // §8.5.5.9 disables PROF for each RPR-constrained slot.
+                let prof = affine.prof(refs, rect, self.prof_disabled)?;
+                // §§8.5.5.9 and 8.5.6.4 refine only native luma predictions.
                 // §8.5.6.1 uses a 4×4 prediction block on every plane.
                 return self.reconstruct_samples(walker, leaf, frame, rect, |component, dst| {
                     let (sx, sy) = if component == 0 {
@@ -266,7 +270,14 @@ impl<'a> Sampler<'a> {
                         self.chroma.units()
                     };
                     grid.for_each_block(rect, [sx, sy], |block, mv| {
-                        let lists = self.selected(refs, mv, LumaFilter::Affine)?;
+                        let mut lists = self.selected(refs, mv, LumaFilter::Affine)?;
+                        if component == 0 {
+                            for (list, refinement) in lists.iter_mut().zip(&prof) {
+                                if let Some(input) = list {
+                                    input.prof = refinement.as_ref();
+                                }
+                            }
+                        }
                         predict::write(&lists, mv.bcw_idx, block, component, self.weights, dst)
                     })
                 });

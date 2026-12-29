@@ -3747,6 +3747,10 @@ fn resampled_temporal_affine_preserves_per_list_predictors_and_control_points() 
 
     let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
     for (case, hash) in TemporalAffine::VTM {
+        // The non-translational models select only the scaled base.
+        // Enabling PROF must therefore leave these samples unchanged.
+        let enabled = without_suffix_sei(&case.upper(false));
+        check_resampled_outputs(&enabled, [middle, hash], |_, _, _| {});
         let aus = without_suffix_sei(&case.upper(true));
         check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
             if i != 0 {
@@ -3764,17 +3768,7 @@ fn resampled_temporal_affine_preserves_per_list_predictors_and_control_points() 
                 }
                 Const4 => {
                     assert!(top.at(16, 16).unwrap().skip);
-                    // VTM MotionBufL0/L1. The unselected TL slot must not
-                    // replace the control point derived from TR + BL − BR.
-                    let diagonals = [-96, -64, -32, 0, 32, 64, 96];
-                    for (row, y) in (16..32).step_by(4).enumerate() {
-                        for (col, x) in (16..32).step_by(4).enumerate() {
-                            assert_eq!(
-                                top.subblock_at(x, y),
-                                Some([mv(16, diagonals[row + col]); 2])
-                            );
-                        }
-                    }
+                    check_const4_grid(top);
                 }
                 Amvp => {
                     assert!(!top.at(0, 0).unwrap().merge);
@@ -3793,6 +3787,75 @@ fn resampled_temporal_affine_preserves_per_list_predictors_and_control_points() 
                 }
             }
         });
+    }
+}
+
+fn check_const4_grid(top: &BlockMap) {
+    let mv = direct_vector(0);
+    // VTM MotionBufL0/L1. The unselected TL slot must not
+    // replace the control point derived from TR + BL − BR.
+    let diagonals = [-96, -64, -32, 0, 32, 64, 96];
+    for (row, y) in (16..32).step_by(4).enumerate() {
+        for (col, x) in (16..32).step_by(4).enumerate() {
+            assert_eq!(
+                top.subblock_at(x, y),
+                Some([mv(16, diagonals[row + col]); 2])
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_affine_prof_refines_only_native_luma_before_weighting() {
+    use gpm::MixedProf;
+
+    for (case, expected, changed) in MixedProf::VTM {
+        let [off, on] = [true, false].map(|disabled| {
+            let aus = without_suffix_sei(&case.upper(disabled));
+            let pu = aus[0].pictures().nth(2).unwrap();
+            assert_eq!(pu.picture_header().ph_prof_disabled_flag, Some(disabled));
+            let explicit = case != MixedProf::DefaultL1;
+            assert_eq!(pu.config().picture().pps_weighted_bipred_flag, explicit);
+            let weights = pu.slices()[0].controls.weights.as_ref();
+            assert_eq!(weights.is_some(), explicit);
+            if let Some(w) = weights {
+                assert!(w.delta_luma_weight_l0[0].is_some());
+                assert!(w.delta_luma_weight_l1[0].is_some());
+            }
+            let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+            let mut hash = Sha256::new();
+            let upper: Vec<_> = aus
+                .iter()
+                .map(|au| {
+                    let p = decoder.decode(au).unwrap().pop().unwrap().unwrap();
+                    assert!(p.hash_checks().next().is_none());
+                    hash_samples(&mut hash, &p);
+                    p
+                })
+                .collect();
+            assert_eq!(
+                format!("{:x}", hash.finalize()),
+                expected[usize::from(!disabled)]
+            );
+            upper
+        });
+        for (i, (a, b)) in off.iter().zip(&on).enumerate() {
+            assert_eq!(a.block_map().unwrap(), b.block_map().unwrap());
+            for c in 0..3 {
+                let differences = a
+                    .rows(c)
+                    .flatten()
+                    .zip(b.rows(c).flatten())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(differences, if i == 0 && c == 0 { changed } else { 0 });
+            }
+        }
+        let map = on[0].block_map().unwrap();
+        if case == MixedProf::CroppedL1 {
+            assert_eq!((map.crop.x, map.crop.y, on[0].size()), (2, 4, (60, 58)));
+        }
+        check_const4_grid(map);
     }
 }
 
@@ -3853,9 +3916,9 @@ fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restar
 }
 
 #[test]
-fn mixed_dual_ilrp_with_prof_cannot_publish_a_partial_chain() {
+fn mixed_prof_without_tmvp_cannot_publish_a_partial_chain() {
     reject_mixed_prof(&gpm::mixed_dual_ciip_upper(false));
-    reject_mixed_prof(&gpm::TemporalAffine::Amvp.upper(false));
+    reject_mixed_prof(&gpm::prof_amvp_without_tmvp());
 }
 
 fn reject_mixed_prof(data: &[u8]) {

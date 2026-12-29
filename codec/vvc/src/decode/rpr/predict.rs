@@ -5,7 +5,10 @@ use super::filters::*;
 use super::{DecodeError, Result, backend};
 use crate::{access::VvcReferenceScale, decode::Rect};
 use oxideav_h266::{
-    affine::AffineLumaFilterSet,
+    affine::{
+        AffineLumaFilterSet, DiffMvArray, apply_prof_to_subblock,
+        predict_luma_subblock_affine_high_precision,
+    },
     gpm::{GpmContext, blend_gpm_into_plane_hp, derive_gpm_partition},
     inter::{
         BCW_W_LUT, ExplicitWpTables, MotionVector, blend_bi_hp_into, explicit_weighted_sample_pred,
@@ -18,6 +21,7 @@ const FILTER_1_5: u32 = 20_480;
 const FILTER_2: u32 = 28_672;
 
 pub(super) struct Reference<'a> {
+    pub prof: Option<&'a DiffMvArray>,
     pub index: i32,
     pub source: &'a PictureBuffer,
     pub prediction: Prediction,
@@ -32,6 +36,27 @@ impl Reference<'_> {
         };
         if src.bit_depth != depth || src.width == 0 || src.height == 0 {
             return Err(DecodeError::InconsistentPicture);
+        }
+        if let Some(diff) = self.prof {
+            if component != 0
+                || self.prediction.filter != LumaFilter::Affine
+                || self.prediction.scale.constraints_active
+            {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            // §§8.5.6.3–4. Fetch the integer halo before refinement,
+            // keeping signed precision for §8.5.6.6.
+            let block = predict_luma_subblock_affine_high_precision(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                src,
+                self.prediction.motion,
+                AffineLumaFilterSet::Set0,
+            )
+            .map_err(backend)?;
+            return apply_prof_to_subblock(&block, diff, depth).map_err(backend);
         }
         Ok(self.prediction.plane(src, rect, component != 0))
     }
@@ -472,11 +497,13 @@ mod tests {
         assert_eq!(first.plane(&a.luma, rect, false)[0], -11 * 255);
         let refs = [
             Some(Reference {
+                prof: None,
                 index: 0,
                 source: &a,
                 prediction: first,
             }),
             Some(Reference {
+                prof: None,
                 index: 0,
                 source: &b,
                 prediction: prediction(16_384, 16_384),
@@ -515,6 +542,7 @@ mod tests {
         let mut lists = [
             None,
             Some(Reference {
+                prof: None,
                 index: 1,
                 source: &source,
                 prediction: prediction(16_384, 16_384),

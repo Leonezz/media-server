@@ -576,7 +576,7 @@ impl DecodePlan {
             // The walker's wraparound and optical-flow gates apply to
             // all active references. Never suppress a native entry's tools.
             if au.config().sequence().subpictures.is_some()
-                || (native && !mixed_references_supported(au))
+                || (native && !mixed_references_supported(au, batch, &sampling))
             {
                 return Err(DecodeError::Unsupported("mixed or subpicture RPR"));
             }
@@ -1115,8 +1115,35 @@ fn separate_regions<S>(au: &CodedPicture<'_, S>) -> Result<FilterPlan, DecodeErr
     Ok(FilterPlan::Separate)
 }
 
-fn mixed_references_supported<S>(au: &CodedPicture<'_, S>) -> bool {
-    wraparound_and_prof_disabled(au) && bdof_and_dmvr_disabled(au)
+fn mixed_references_supported<S, T>(
+    au: &CodedPicture<'_, S>,
+    batch: &VvcOutputBatch<T>,
+    sampling: &Sampling,
+) -> bool {
+    const MAX_PROF_BIT_DEPTH: u8 = 12;
+    if !bdof_and_dmvr_disabled(au) {
+        return false;
+    }
+    if wraparound_and_prof_disabled(au) {
+        return true;
+    }
+    // §8.5.5.9. The direct sampler applies PROF independently to
+    // each selected slot. Layered preflight still checks both source
+    // PUs, the signalled native ColPic and each scaling window.
+    let [refs] = batch.references.as_slice() else {
+        return false;
+    };
+    matches!(sampling, Sampling::PerSample(RowSyntax::Walker))
+        && layered::direct_tools(au)
+        && au.picture_header().ph_temporal_mvp_enabled_flag == Some(true)
+        // §8.5.6.3.3. The backend lifts the integer halo by 14 − BitDepth.
+        // The required minimum shift of 2 holds through 12 bits.
+        && au.config().sequence().prefix.sample_format
+            .is_some_and(|f| f.sps_bitdepth_minus8 <= MAX_PROF_BIT_DEPTH - 8)
+        && refs.lists.iter().flatten().filter(|r| r.active).all(|r| {
+            matches!(r.target, VvcReferenceTarget::InterLayer { .. })
+                && matches!(r.source, VvcReferenceSource::Picture { .. })
+        })
 }
 
 fn wraparound_and_prof_disabled<S>(au: &CodedPicture<'_, S>) -> bool {

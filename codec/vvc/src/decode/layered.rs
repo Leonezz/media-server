@@ -236,6 +236,19 @@ pub(super) fn resampled_ilrp_field<S, T>(
         })
 }
 
+pub(super) fn direct_tools<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
+    let config = pu.config();
+    let seq = config.sequence();
+    pu.slices().len() == 1
+        && config.picture().tile_count() == 1
+        && seq.subpictures.is_none()
+        && seq.prefix.sps_chroma_format_idc == crate::VvcChromaFormat::Yuv420
+        && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
+        && !config.picture().pps_ref_wraparound_enabled_flag
+        && !seq.sps_ibc_enabled_flag
+        && !seq.sps_smvd_enabled_flag
+}
+
 // §§8.3.2–3. Both lists may repeat an earlier PU or select different
 // ones at the same POC. Coalesce the borrowed surfaces by PU only.
 // The original lists retain their order, multiplicity and active slots.
@@ -278,15 +291,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     // the same POC. The walker and the sampler keep each original slot.
     let config = pu.config();
     let seq = config.sequence();
-    let direct = !local
-        && pu.slices().len() == 1
-        && config.picture().tile_count() == 1
-        && seq.subpictures.is_none()
-        && seq.prefix.sps_chroma_format_idc == crate::VvcChromaFormat::Yuv420
-        && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
-        && !config.picture().pps_ref_wraparound_enabled_flag
-        && !seq.sps_ibc_enabled_flag
-        && !seq.sps_smvd_enabled_flag;
+    let direct = !local && direct_tools(&pu.coded_picture());
     // §§8.3.6 and 8.5.6.6. Native prediction selects ColPic by
     // its signalled slot below. The weight tables remain indexed by
     // each CU's final slots, including after temporal derivation.
@@ -427,7 +432,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         // by DMVR or BDOF. The sampler checks actual affine and subblock
         // modes before dispatch. Never disable wraparound on a native PU.
         if pu.config().picture().pps_ref_wraparound_enabled_flag
-            || (local && !super::mixed_references_supported(&pu.coded_picture()))
+            || (local
+                && !super::mixed_references_supported(&pu.coded_picture(), batch, &decode.sampling))
         {
             return Err(DecodeError::Unsupported(
                 "mixed inter-layer prediction tools",

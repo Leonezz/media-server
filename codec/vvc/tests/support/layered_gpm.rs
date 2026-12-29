@@ -255,3 +255,106 @@ impl TemporalAffine {
         data
     }
 }
+
+// Keep the AMVP bins and use a PH and slice header without TMVP.
+pub fn prof_amvp_without_tmvp() -> Vec<u8> {
+    let mut data = TemporalAffine::Amvp.upper(false);
+    data[581..614].copy_from_slice(&mixed_dual_ciip_upper(false)[581..614]);
+    data
+}
+
+// The list in the name uses the native middle picture at slot 0.
+// The other list selects the base with a 62×64 scaling window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MixedProf {
+    WeightedL0,
+    WeightedL1,
+    DefaultL1,
+    CroppedL1,
+}
+
+impl MixedProf {
+    // VTM 24.0 DecoderApp -p 2. SHA-256 over all three upper pictures
+    // (PROF off, on) and the number of changed luma samples at POC 0.
+    pub const VTM: [(Self, [&str; 2], usize); 4] = [
+        (
+            Self::WeightedL0,
+            [
+                "de6cb1af1a6dff75c99360f05a3499e0dd2b9da66167d1fd75ed3a725e80bb3c",
+                "37283ad59257f9abd8ccf5d7717f5b8e9ce69a73b30d0a14d252ae5f869793f8",
+            ],
+            80,
+        ),
+        (
+            Self::WeightedL1,
+            [
+                "0fbb5ed2b505e0104c90ffc5995098c93ee120dc146811ca9c38ead7c1f7a25d",
+                "c7e9949f3dd6cf260d3b74b07e5d8b80606e185356d6efed7782626e47fc7369",
+            ],
+            103,
+        ),
+        (
+            Self::DefaultL1,
+            [
+                "668587485ecc807cdd472fbe0fe91f21d94044c5897b66538ffcbfb3776dd40a",
+                "ab0738ab7ade52d90359917d93d22c206d3db7fc0bd08221adc338ffabb4533f",
+            ],
+            100,
+        ),
+        (
+            Self::CroppedL1,
+            [
+                "f2aec234353256b4de50e3e885f57097c8b30a8b9ad4627104190b7d04f0f01e",
+                "d760eee743884d5ad130affd3f31355a6c7d8e8de322e90d49e1dfc59d796bc5",
+            ],
+            103,
+        ),
+    ];
+
+    pub fn upper(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = TemporalAffine::Const4.upper(disable_prof);
+        // Exchange the two reference entries in one list. Keep ColPic
+        // on layer 2 in slot 1 of the other list and preserve weight order.
+        if self == Self::WeightedL0 {
+            data[585] = 0xd6;
+        } else {
+            data[586] = 0xeb;
+            data[588] = 0xa6;
+        }
+        match self {
+            Self::DefaultL1 => {
+                // Clear pps_weighted_bipred_flag, remove the three weight
+                // tables and recode the POC 0 BCW bins with BinEncoder_Std.
+                data[551] = 0xb8;
+                for start in [1179, 888] {
+                    data.splice(start..start + 3, [0x6f]);
+                }
+                data.splice(
+                    588..625,
+                    [
+                        0xa1, 0xfe, 0xfa, 0xc5, 0x02, 0x0e, 0x04, 0x85, 0x2e, 0xb0, 0x65, 0x09,
+                        0x35,
+                    ],
+                );
+            }
+            Self::CroppedL1 => {
+                // Visible 60×58 at (2,4). Explicit zero scaling offsets
+                // preserve the native ColPic and the original coded grid.
+                data.splice(
+                    550..558,
+                    [0x0b, 0xeb, 0x90, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20],
+                );
+                data.splice(
+                    515..540,
+                    [
+                        0x0d, 0x26, 0x8d, 0x40, 0x2f, 0x44, 0x6e, 0x88, 0x46, 0x88, 0x52, 0x64,
+                        0x66, 0x13, 0x65, 0x63, 0x04, 0x08, 0x27, 0xaf, 0x71, 0xfd, 0xf5, 0xd8,
+                        0xc4, 0x08,
+                    ],
+                );
+            }
+            Self::WeightedL0 | Self::WeightedL1 => {}
+        }
+        data
+    }
+}

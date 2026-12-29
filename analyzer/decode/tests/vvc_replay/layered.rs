@@ -1074,6 +1074,42 @@ fn temporal_affine_replay_keeps_single_list_and_distinct_layer_sources() {
 }
 
 #[test]
+fn mixed_prof_replay_keeps_both_sources_in_coded_grid_order() {
+    use gpm::MixedProf;
+
+    for (case, [_, hash], _) in MixedProf::VTM {
+        replay_weighted_upper(&case.upper(false), hash, |i, [base, middle], units| {
+            if i != 2 {
+                return;
+            }
+            let sources = if case == MixedProf::WeightedL0 {
+                [middle, base]
+            } else {
+                [base, middle]
+            };
+            let (left, top) = if case == MixedProf::CroppedL1 {
+                (2, 4)
+            } else {
+                (0, 0)
+            };
+            for (pos, dy_16) in [(16, -96), (28, 96)] {
+                let sub = units.subblock_at(pos - left, pos - top).unwrap();
+                assert_eq!(
+                    sub.vectors,
+                    sources.map(|id| Some(SpatialTranslation {
+                        source: ReferenceSource::Coded(id),
+                        poc: 0,
+                        slot: 0,
+                        dx_16: 16,
+                        dy_16,
+                    }))
+                );
+            }
+        });
+    }
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -1086,7 +1122,7 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
     let mixed = without_hashes(&gpm::mixed_dual_ciip_upper(false));
-    let amvp = without_hashes(&gpm::TemporalAffine::Amvp.upper(false));
+    let amvp = without_hashes(&gpm::prof_amvp_without_tmvp());
     let temporal = without_hashes(&gpm::shifted_temporal_dual_ciip_upper(true));
     for (bad, failed, reason) in [
         (mixed.as_slice(), 2, Some("mixed or subpicture RPR")),
