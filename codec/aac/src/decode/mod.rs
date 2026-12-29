@@ -126,6 +126,16 @@ pub enum WindowShape {
     KaiserBessel,
 }
 
+/// Stereo reconstruction actually applied to a band. The transmitted
+/// ms_used flag also controls intensity phase and PNS correlation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StereoBand {
+    Independent,
+    MidSide,
+    Intensity,
+    CorrelatedNoise,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BandEvidence {
     pub window: u8,
@@ -139,8 +149,8 @@ pub struct BandEvidence {
     pub gain: f32,
     /// Sum of squared spectral values after stereo, PNS and TNS.
     pub energy: f32,
-    pub mid_side: bool,
-    pub intensity: bool,
+    pub ms_used: bool,
+    pub stereo: StereoBand,
     pub noise: bool,
     /// Codewords, signs and escapes. Empty when no coefficients were sent.
     pub bits: Range<usize>,

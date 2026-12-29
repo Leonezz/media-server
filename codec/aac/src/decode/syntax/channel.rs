@@ -8,7 +8,7 @@ use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
 use super::{DecodeError, Element, Input, LcConfig};
 use crate::decode::{
-    BandEvidence, ChannelEvidence, WindowSequence, WindowShape, bands::Bands, huffman,
+    BandEvidence, ChannelEvidence, StereoBand, WindowSequence, WindowShape, bands::Bands, huffman,
 };
 
 /// Syntax elements of individual_channel_stream(), ics_info(), section_data(), scale_factor_data(), and spectral_data().
@@ -414,8 +414,8 @@ impl WindowInfo {
                                 scalefactor: scale.value,
                                 gain: 0.,
                                 energy: 0.,
-                                mid_side: self.ms_used(index),
-                                intensity: scale.cb >= 14,
+                                ms_used: self.ms_used(index),
+                                stereo: StereoBand::Independent,
                                 noise: scale.cb == 13,
                                 bits: start..input.pos,
                                 scale_bits: scale.bits.clone(),
