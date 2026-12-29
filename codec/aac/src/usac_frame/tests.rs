@@ -72,6 +72,14 @@ fn after(config: &[u8], previous: &UsacFrame, data: &[u8]) -> (UsacFrame, Syntax
     let report = UsacFrame::inspect_slice_with(data, ctx);
     assert_eq!(report.parsed.unwrap(), frame);
     assert!(report.tree.diagnostics.is_empty());
+    if let Some(saved) = previous.fd_history(&config) {
+        let compact = FrameContext::new(&config).with_fd_history(&saved);
+        assert_eq!(UsacFrame::decode_with_exact(data, compact).unwrap(), frame);
+        let observed = UsacFrame::inspect_slice_with(data, compact);
+        assert_eq!(observed.parsed.unwrap(), frame);
+        assert_eq!(observed.tree.nodes, report.tree.nodes);
+        assert!(observed.tree.diagnostics.is_empty());
+    }
     (frame, report.tree)
 }
 

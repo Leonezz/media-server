@@ -139,9 +139,9 @@ impl SpectralWindow {
 }
 
 /// Arithmetic contexts are resampled between successive transforms (7.4.3).
-/// Most calls borrow the preceding spectrum directly. An ACELP-only
-/// superframe has no transform, so retain just its predecessor's four-bit
-/// contexts without holding the media or the rest of the frame.
+/// Within an AU, borrow the preceding spectrum directly. ACELP-only
+/// superframes and compact FD history keep just the four-bit contexts
+/// without holding the media or the rest of the frame.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CarriedModel(Box<[u8]>);
 

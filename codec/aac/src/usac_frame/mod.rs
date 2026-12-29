@@ -47,7 +47,7 @@ pub use fd::{
     ScaleFactorGroup, ScaleFactors, StereoMask, StereoTns, StereoTools, TimeWarp, TnsCoefficients,
     TnsData, TnsFilter, TnsPlacement, TnsWindow,
 };
-pub use history::FrameContext;
+pub use history::{FdHistory, FrameContext};
 pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, FdTransition, LpcFilter, LpcMode, LpcSet,
     LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,

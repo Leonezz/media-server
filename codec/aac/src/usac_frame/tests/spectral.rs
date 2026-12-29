@@ -249,6 +249,42 @@ fn lfe_restricts_nonzero_lines_without_shortening_the_coded_spectrum() {
 }
 
 #[test]
+fn compact_history_requires_complete_matching_fd_slots_and_owns_no_frame() {
+    let cfg = UsacConfig::decode_exact(MONO).unwrap();
+    let saved = checked(MONO, FIRST).0.fd_history(&cfg).unwrap();
+    let ctx = FrameContext::new(&cfg).with_fd_history(&saved);
+    let next = UsacFrame::decode_with_exact(NEXT, ctx).unwrap();
+    assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
+    let (full, _) = checked(MONO, FIRST);
+    for len in 0..NEXT.len() {
+        let prefix = &NEXT[..len];
+        let (a, original) = rejected_with(FrameContext::new(&cfg).with_previous(&full), prefix);
+        let (b, compact) = rejected_with(ctx, prefix);
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        assert_eq!(original.nodes, compact.nodes);
+        assert_eq!(
+            original.diagnostics[0].node_id,
+            compact.diagnostics[0].node_id
+        );
+    }
+    for config in [
+        &[0x18, 8, 0][..],
+        &[0x19, 8, 8],
+        &[0x21, 8, 0],
+        &[0x19, 0, 0x46, 0x10],
+    ] {
+        let other = UsacConfig::decode_exact(config).unwrap();
+        assert!(full.fd_history(&other).is_none());
+        let cold = FrameContext::new(&other);
+        let empty = cold.with_fd_history(&saved);
+        assert!(empty.core(0).history(history::Side::First).mode().is_none());
+    }
+    for bytes in [TCX, NEXT] {
+        assert!(checked(MONO, bytes).0.fd_history(&cfg).is_none());
+    }
+}
+
+#[test]
 fn incompatible_slots_frame_lengths_and_unresolved_tcx_do_not_seed_fd() {
     let (lpd, _) = checked(MONO, &[0x46, 0x50, 0x00, 0x66]);
     let (lfe, _) = checked(&[0x19, 0x00, 0x46, 0x10], &[0x80, 0, 1]);

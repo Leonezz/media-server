@@ -11,8 +11,9 @@ use crate::{
     errors::AACCodecError,
     mpeg4_configuration::usac_specific_config::{Element, ExtensionType, FrameLength, UsacConfig},
     usac_frame::{
-        BandTable, ChannelPrefix, CoreElement, Extension, FdTools, FrameContext, FrameElement,
-        FrameEnd, IcsInfo, PreRoll, SecondChannel, Side, TransformShape, UsacFrame, WindowSequence,
+        BandTable, ChannelPrefix, CoreElement, Extension, FdHistory, FdTools, FrameContext,
+        FrameElement, FrameEnd, IcsInfo, PreRoll, SecondChannel, Side, TransformShape, UsacFrame,
+        WindowSequence,
     },
 };
 use bytes::Bytes;
@@ -81,7 +82,7 @@ pub struct Decoder {
 }
 
 struct History {
-    frame: UsacFrame,
+    syntax: FdHistory,
     elements: Vec<ElementHistory>,
 }
 
@@ -150,7 +151,7 @@ impl Decoder {
         let ctx = self
             .history
             .as_ref()
-            .map_or(ctx, |h| ctx.with_previous(&h.frame));
+            .map_or(ctx, |h| ctx.with_fd_history(&h.syntax));
         let frame = UsacFrame::decode_with_exact(bytes, ctx)?;
         let previous = self
             .history
@@ -194,7 +195,7 @@ impl Decoder {
         // Publish both syntax and synthesis state only after the last
         // channel and every contributing child have succeeded.
         self.history = Some(History {
-            frame,
+            syntax: frame.fd_history(&self.config).ok_or(DecodeError::Layout)?,
             elements: output.elements,
         });
         Ok(output.pcm)

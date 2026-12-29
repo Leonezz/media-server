@@ -1389,8 +1389,10 @@ Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.
 The optional codec-aac USAC decoder consumes this same grammar. It owns
-one continuous stream and commits the last parsed frame, per-channel
-noise seeds, synthesis tails and per-pair prediction state together. A cold start uses embedded
+one continuous stream and commits the last window's arithmetic contexts,
+per-channel noise seeds, synthesis tails and per-pair prediction state
+together. The compact FD history preserves each slot and channel without
+retaining a parsed frame, pre-roll children or their spectral pairs. A cold start uses embedded
 pre-roll without emitting child audio. The FD path handles 768 or 1024
 samples per core channel with no SBR or time warping. TNS runs on the
 signalled side of M/S or complex stereo upmix. Each pair keeps its own
