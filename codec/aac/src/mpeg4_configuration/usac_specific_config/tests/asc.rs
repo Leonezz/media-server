@@ -120,6 +120,23 @@ fn equivalent_rates_and_speaker_positions_can_use_different_encodings() {
 }
 
 #[test]
+fn usac_partial_mapping_keeps_extra_elements_without_guessing_their_output() {
+    // §6.1.4 leaves unassigned channels to the application. Either ASC
+    // declares the same FL/FR output or delegates it to UsacChannelConfig.
+    for third in [0x03, 0x43] {
+        let (asc, _) = checked(&[0xf9, 0x46, third, 0x20, 0x10, 0x02, 0x28, 0x00]);
+        let SpecificConfig::Usac(config) = &asc.specific_config else {
+            unreachable!()
+        };
+        assert_eq!(config.layout().channels(), 2);
+        assert_eq!(config.element_channels(), 3);
+        assert_eq!(asc.core_channels(), Some(3));
+        assert_eq!(asc.output_channels(), None);
+        assert_eq!(asc.output_sample_rate(), Some(48_000));
+    }
+}
+
+#[test]
 fn mismatches_are_attached_to_the_decisive_field() {
     let mut rate = STEREO.to_vec();
     rate[2] = 0x44;

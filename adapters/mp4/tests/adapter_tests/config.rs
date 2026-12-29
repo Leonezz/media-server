@@ -101,6 +101,20 @@ fn fragment_mux_ignores_disabled_video_other_layers_and_supported_samples_awaiti
 }
 
 #[test]
+fn usac_without_speaker_mapping_fails_before_mp4_audio_format_conversion() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::audio::AudioConfig;
+    use mp4_adapter::{errors::Mp4AdapterError, track::encode_audio_sample_entry};
+
+    let asc = AudioSpecificConfig::parse(&[0xf9, 0x46, 0x03, 0x20, 0, 0]).unwrap();
+    assert_eq!(asc.output_channels(), None);
+    assert!(matches!(
+        encode_audio_sample_entry(1, &AudioConfig::from(asc)),
+        Err(Mp4AdapterError::UnsupportedAudioObjectType { aot: 42 })
+    ));
+}
+
+#[test]
 fn assigned_extended_audio_object_keeps_its_codec_identity_without_a_decoder() {
     use mp4_adapter::{
         errors::Mp4AdapterError,

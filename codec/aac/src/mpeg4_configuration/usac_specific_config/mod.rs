@@ -99,6 +99,15 @@ impl UsacConfig {
             .map(|e| usize::from(e.kind().channels()))
             .sum()
     }
+
+    /// Output count when the complete program is determined. ISO/IEC
+    /// 23003-3 §6.1.4 leaves the handling of unassigned channels to
+    /// higher layers. Keep the mapping and element total separately.
+    pub fn output_channels(&self) -> Option<u8> {
+        let assigned = self.layout().channels();
+        (assigned != 0 && usize::from(assigned) == self.element_channels()).then_some(assigned)
+    }
+
     pub fn retained_heap_bytes(&self) -> usize {
         self.usac_channel_config.retained_heap_bytes()
             + self.usac_decoder_config.retained_heap_bytes()
@@ -148,6 +157,8 @@ impl ExpectedOutput {
         Ok(())
     }
 
+    // The enclosing configuration describes the speaker assignment.
+    // §6.1.4 permits further elements outside that assignment.
     fn check_layout(self, actual: &Layout) -> AACCodecResult<()> {
         let matches = match self.layout {
             ExpectedLayout::FromConfig => true,

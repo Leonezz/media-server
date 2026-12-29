@@ -1303,7 +1303,9 @@ USAC (AOT 42) uses the ASC output clock. Its frame-length code determines
 both core and output samples. The USAC reader checks the enclosing rate
 and any declared speaker layout before reading decoder elements. Zero in
 the outer channel field delegates the mapping to UsacConfig. Preserve the
-distinction between coded, rendered and assigned channels. The AAC raw
+distinction between coded, rendered and assigned channels. An explicit
+mapping can leave elements unassigned (§6.1.4). Preserve those elements
+and withhold the program's output count until their use is known. The AAC raw
 block reader and transport plans require an AAC core even when the ASC
 can be inspected and its output properties are known.
 

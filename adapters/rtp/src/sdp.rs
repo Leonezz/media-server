@@ -58,12 +58,12 @@ impl RtpMediaParameters {
     pub fn from_audio_config(config: &AudioConfig) -> RtpAdapterResult<Self> {
         let (codec, clock_rate, channels, params) = match config {
             AudioConfig::AAC(asc) => {
+                let mut params = RtpMpeg4Fmtp::try_from(asc.as_ref())?;
                 let format = config.audio_format()?;
                 let hz = format.sample_rate.as_hz();
                 if hz == 0 {
                     return Err(RtpAdapterError::InvalidAacRate);
                 }
-                let mut params = RtpMpeg4Fmtp::try_from(asc.as_ref())?;
                 // Signal non-default steps so peers can time aggregated AUs.
                 params.constant_duration = asc
                     .output_samples_per_frame()

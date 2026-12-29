@@ -115,6 +115,24 @@ fn audio(output: RtpIngestOutput) -> Vec<(u8, u32, u32, u64)> {
 }
 
 #[test]
+fn usac_without_speaker_mapping_fails_before_rtp_audio_format_conversion() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::audio::AudioConfig;
+    use rtp_adapter::sdp::RtpMediaParameters;
+
+    let asc = AudioSpecificConfig::parse(&[0xf9, 0x46, 0x03, 0x20, 0, 0]).unwrap();
+    assert_eq!(asc.output_channels(), None);
+    let error = RtpMediaParameters::from_audio_config(&AudioConfig::from(asc)).unwrap_err();
+    assert!(
+        matches!(
+            find_source::<RtpMpeg4Error>(&error),
+            Some(RtpMpeg4Error::IncompatibleFmtp { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn usac_configuration_never_selects_an_aac_packetizer() {
     use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
     use codec_common::audio::AudioConfig;

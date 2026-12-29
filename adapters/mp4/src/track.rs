@@ -634,17 +634,19 @@ pub fn encode_audio_sample_entry(
 pub(crate) fn encode_audio_entry_with_layout(
     config: &AudioConfig,
 ) -> Mp4AdapterResult<(SampleEntry, NonZeroU32, Option<NonZeroU8>)> {
+    if let AudioConfig::AAC(asc) = config
+        && !asc.audio_object_type.is_aac_core()
+    {
+        return Err(Mp4AdapterError::UnsupportedAudioObjectType {
+            aot: asc.audio_object_type.into(),
+        });
+    }
     let fmt = config.audio_format()?;
     let channels = u16::from(fmt.channels.count());
     let sample_rate_hz = fmt.sample_rate.as_hz();
 
     match config {
         AudioConfig::AAC(asc) => {
-            if !asc.audio_object_type.is_aac_core() {
-                return Err(Mp4AdapterError::UnsupportedAudioObjectType {
-                    aot: asc.audio_object_type.into(),
-                });
-            }
             let timescale = NonZeroU32::new(sample_rate_hz).ok_or_else(|| {
                 Mp4AdapterError::UnsupportedCodec("AAC sample rate must be non-zero".into())
             })?;

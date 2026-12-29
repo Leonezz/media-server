@@ -414,13 +414,12 @@ impl AudioSpecificConfig {
         !matches!(self.sbr_frequency(), Ok(None)) || self.signals_ps() == Some(true)
     }
 
-    /// Signalled output channels, including spatial decoding. USAC can
-    /// carry additional channels without a speaker assignment.
+    /// Output channels, including spatial decoding. A partial USAC mapping
+    /// requires application-specific handling of the remaining channels.
     pub fn output_channels(&self) -> Option<u8> {
         self.check_ssr().ok()?;
         if let Some(usac) = self.checked_usac().ok()? {
-            let count = usac.layout().channels();
-            return (count != 0).then_some(count);
+            return usac.output_channels();
         }
         let core = self.core_channels()?;
         if let Some(eld) = self.checked_eld().ok()? {
