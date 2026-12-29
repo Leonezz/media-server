@@ -1,5 +1,6 @@
 //! Independent two-channel FD core, residual mono eSBR and 28 spatial bands.
 //! The first MPS bit is bit 95, with no intervening byte alignment.
+mod phase;
 mod tsd;
 
 use super::*;
@@ -167,14 +168,53 @@ fn a_following_fill_starts_at_the_next_bit_and_unknown_modes_leave_it_in_the_tai
     );
     span(&tree, "usac_ext_element_present", 99, 100);
     span(&tree, "fill_byte", 109, 117);
-    // High rate and phase coding use different syntax.
-    for mode in [0x02, 0x01] {
-        config[5] = mode;
-        let (frame, tree) = checked(&config, bytes);
-        assert_eq!(frame.end, FrameEnd::Mps);
-        assert_eq!(frame.elements.len(), 1);
-        assert_eq!(frame.tail(), 95..120);
-        span(&tree, "mps_data", 95, 120);
-        assert!(tree.find_by_path("usac_ext_element_present").is_none());
+    // High rate uses explicit framing.
+    config[5] = 0x02;
+    let (frame, tree) = checked(&config, bytes);
+    assert_eq!(frame.end, FrameEnd::Mps);
+    assert_eq!(frame.elements.len(), 1);
+    assert_eq!(frame.tail(), 95..120);
+    span(&tree, "mps_data", 95, 120);
+    assert!(tree.find_by_path("usac_ext_element_present").is_none());
+}
+
+#[test]
+fn disabled_shaping_consumes_only_the_enable_bit_and_runs_must_fit() {
+    const STP: &[u8] = &[0x1b, 0x10, 0x24, 0x59, 0x22, 0x10, 4];
+    const GES: &[u8] = &[0x1c, 0x10, 0x24, 0x59, 0x22, 0x20, 4, 0];
+    for cfg in [STP, GES] {
+        let (frame, t) = checked(
+            cfg,
+            &[
+                0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+        );
+        assert!(spatial(&frame).temporal.is_none());
+        assert_eq!(spatial(&frame).bits, 95..100);
+        span(&t, "bs_temp_shape_enable", 99, 100);
+        assert!(t.find_by_path("bs_temp_shape_enable_channel").is_none());
     }
+    let (frame, t) = checked(
+        GES,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0xde,
+            0xf7, 0xbd, 0xef, 0x78,
+        ],
+    );
+    let Some(MpsTemporal::Shaping(data)) = &spatial(&frame).temporal else {
+        panic!()
+    };
+    assert_eq!(data.runs[1].len(), 8);
+    span(&t, "runs[7].bs_env_shape_data", 137, 142);
+    // After seven eight-slot runs and one two-slot run only six slots remain.
+    let (_, t) = rejected(
+        GES,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0xde,
+            0xf7, 0xbd, 0xef, 0x0f, 0x00,
+        ],
+    );
+    let n = t.find_by_path("runs[8].bs_env_shape_data").unwrap();
+    assert_eq!(n.status, NodeStatus::Invalid);
+    assert_eq!(t.diagnostics[0].node_id, n.id);
 }

@@ -17,6 +17,10 @@ use wire_codec::{FieldSpec, InspectLabel, MsbBitCursor, WireSchema};
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="mps212_data",spec=media_standards::ISO_23003_3_2020,syntax="Table 56",reference(spec=media_standards::ISO_23003_3_2020, clause="Table 58", role=syntax),reference(spec=media_standards::ISO_23003_3_2020,clause="Table 60",role=syntax),semantics="6.2.13.2")]
 #[wire_transient(bs_temp_shape_enable, doc = "Presence of the two channel enables.")]
+#[wire_transient(
+    bs_phase_mode,
+    doc = "Presence of the OPD mode and interchannel phase differences."
+)]
 #[wire_transient(bs_tsd_enable, doc = "Presence of transient steering data.")]
 #[wire_scope(temporal, doc = "STP or guided envelopes.")]
 #[wire_scope(tsd_data, doc = "Transient steering positions and phases.")]
@@ -30,9 +34,20 @@ pub struct Mps212Data {
     pub cld: MpsParameterData,
     /// Interchannel correlation.
     pub icc: MpsParameterData,
+    /// Interchannel phase differences, when enabled for this frame.
+    pub phase: Option<MpsPhase>,
     /// A frame can signal either temporal shaping or transient steering.
     #[wire(skip)]
     pub temporal: Option<MpsTemporal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::ISO_23003_3_2020, syntax="Table 58",semantics="6.2.13.2")]
+pub struct MpsPhase {
+    /// Enable smoothing of overall phase differences.
+    pub bs_opd_smoothing_mode: bool,
+    /// The IPD band count comes from the active configuration, including residual bands.
+    pub ipd: MpsParameterData,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,17 +59,19 @@ pub enum MpsTemporal {
 /// Prepare the whole layout before consuming a single spatial bit.
 pub(super) struct Layout {
     bands: usize,
+    phase_bands: Option<usize>,
     slots: u8,
     shape: TemporalShaping,
 }
 
 impl Layout {
     pub(super) fn for_frame(config: &Mps212Config, length: FrameLength) -> Option<Self> {
-        if config.bs_high_rate_mode || config.bs_phase_coding {
+        if config.bs_high_rate_mode {
             return None;
         }
         Some(Self {
             bands: config.bs_freq_res.bands().into(),
+            phase_bands: config.bs_phase_coding.then(|| config.phase_bands().into()),
             slots: length.mps_slots()?,
             shape: config.bs_temp_shape_config,
         })
@@ -72,6 +89,7 @@ impl Layout {
         let bs_independency_flag = independent || b.bit(f.bs_independency_flag)?;
         let Self {
             bands,
+            phase_bands,
             shape,
             slots,
         } = self;
@@ -82,6 +100,23 @@ impl Layout {
         };
         let cld = data(f.cld, Kind::Cld)?;
         let icc = data(f.icc, Kind::Icc)?;
+        let phase = if let Some(n) = phase_bands
+            && b.bit(f.bs_phase_mode)?
+        {
+            Some(b.scope(f.phase, |b| {
+                let f = &MpsPhase::F;
+                let bs_opd_smoothing_mode = b.bit(f.bs_opd_smoothing_mode)?;
+                let ipd = b.scope(f.ipd, |b| {
+                    MpsParameterData::read(b, Kind::Ipd, n, bs_independency_flag)
+                })?;
+                Ok::<_, AACCodecError>(MpsPhase {
+                    bs_opd_smoothing_mode,
+                    ipd,
+                })
+            })?)
+        } else {
+            None
+        };
         let temporal = match shape {
             TemporalShaping::Off => None,
             TemporalShaping::Tsd => b
@@ -112,6 +147,7 @@ impl Layout {
             bs_independency_flag,
             cld,
             icc,
+            phase,
             temporal,
         })
     }

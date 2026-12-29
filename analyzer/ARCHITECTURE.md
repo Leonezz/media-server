@@ -1372,8 +1372,11 @@ reader exposes coded values and resumes at the next bit without aligning.
 With transient steering (TSD), retain the original position codeword and
 associate each phase with its selected time slot. The slot combinations
 are decoded in reverse order, while phases arrive in increasing time order.
-High-rate framing and phase coding still leave the spatial suffix unresolved,
-including any later elements.
+IPD shares the parameter reader. Apply the residual band floor before stride
+selection. Its Huffman alphabet uses unsigned single differences and only the
+exchange symmetry for pairs. Fine Huffman data separates the low bits from the
+vectors. Direct indices already include them.
+High-rate framing still leaves the spatial suffix and later elements unresolved.
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.
