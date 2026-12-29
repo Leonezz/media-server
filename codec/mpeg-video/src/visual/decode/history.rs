@@ -46,7 +46,7 @@ struct Window {
 }
 
 pub(super) struct History {
-    pub(super) clock: Clock,
+    clock: Clock,
     window: Option<Window>,
 }
 
@@ -57,8 +57,12 @@ pub(super) enum Update {
 
 impl History {
     pub(super) fn new(rate: Resolution) -> Self {
+        Self::from_clock(Clock::new(rate))
+    }
+
+    pub(super) fn from_clock(clock: Clock) -> Self {
         Self {
-            clock: Clock::new(rate),
+            clock,
             window: None,
         }
     }
@@ -221,7 +225,10 @@ mod tests {
 
     #[test]
     fn direct_uses_separate_backward_truncation_only_for_zero_delta_components() {
-        let distance = Times::new(0, 1, 3, None).unwrap().frame();
+        let distance = Times::between(Some(0), 1, 3, None)
+            .unwrap()
+            .unwrap()
+            .frame();
         assert_eq!(
             distance.scale(Vector { x: 5, y: -5 }, Vector { x: 0, y: 1 }),
             (Vector { x: 1, y: 0 }, Vector { x: -3, y: 5 })
@@ -230,7 +237,9 @@ mod tests {
 
     #[test]
     fn a_field_interval_can_collapse_after_rounding_absolute_timestamps() {
-        let time = Times::new(5, 6, 9, NonZeroU64::new(4)).unwrap();
+        let time = Times::between(Some(5), 6, 9, NonZeroU64::new(4))
+            .unwrap()
+            .unwrap();
         // 5/4, 6/4, 9/4 round to 1, 2, 2, even for opposite parities.
         assert!(matches!(
             time.field(Parity::Top, Parity::Bottom, true),
