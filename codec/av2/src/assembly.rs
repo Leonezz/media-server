@@ -16,7 +16,7 @@ use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     frame::{Av2Continuation, Av2FrameInfo},
     obu::{Av2Obu, Av2ObuBudget, Av2ObuHeader, Av2ObuStream, Av2ObuType},
-    ops::Av2OperatingPointColor,
+    ops::{Av2OperatingPointColor, Av2OperatingPointScope},
     seq::Av2TileGrid,
 };
 pub use config::Av2FrameConfig;
@@ -462,6 +462,8 @@ impl Input {
 pub struct Av2TemporalAssembler {
     input: Input,
     last: Option<Av2AssemblyPosition>,
+    // A waiting TU can change OPS without advancing the reconstruction position.
+    last_has_frames: bool,
     pending: Vec<Av2LocatedObu>,
     encoded_len: usize,
     budget: AssemblyBudget,
@@ -502,6 +504,26 @@ impl Av2TemporalAssembler {
     /// restored on a new coded sequence. Offsets need not be unique.
     pub fn parameter_offsets(&self) -> impl Iterator<Item = usize> + '_ {
         self.parameters.offsets()
+    }
+
+    /// Query the most recently committed non-empty TU before the next commit.
+    /// A different assembler history, failed input or a later waiting TU cannot
+    /// supply its declarations. This includes all assembled frame instructions,
+    /// even hidden or discarded leading frames, and excludes waiting streams.
+    pub fn operating_point_scope(
+        &self,
+        unit: &Av2TemporalUnit,
+    ) -> Option<Av2OperatingPointScope<'_>> {
+        if unit.frames.is_empty()
+            || !self.last_has_frames
+            || self.last.as_ref() != Some(&unit.position)
+        {
+            return None;
+        }
+        Some(Av2OperatingPointScope::new(
+            &self.parameters.operating_points,
+            unit.frames.iter().map(Av2CodedFrame::header),
+        ))
     }
 
     /// Replace the external high-level syntax, including quantizer matrices (§7.3.8).
@@ -573,6 +595,7 @@ impl Av2TemporalAssembler {
     fn discard_history(&mut self) {
         self.input = self.input.initial();
         self.last = None;
+        self.last_has_frames = false;
         self.parameters.discard_in_band();
     }
 
@@ -587,13 +610,12 @@ impl Av2TemporalAssembler {
                 self.parameters.commit_headers(&mut unit);
                 // Configuration-only progress must not split a decoder's
                 // reference chain or release an earlier implicit display.
-                if unit.frames.is_empty() {
-                    if let Some(last) = &self.last {
-                        unit.previous = Some(last.clone());
-                        unit.position = last.clone();
-                    }
-                } else {
+                self.last_has_frames = !unit.frames.is_empty();
+                if self.last_has_frames {
                     unit.previous = self.last.replace(unit.position());
+                } else if let Some(last) = &self.last {
+                    unit.previous = Some(last.clone());
+                    unit.position = last.clone();
                 }
                 Ok(unit)
             }

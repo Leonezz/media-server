@@ -2273,8 +2273,12 @@ fn operating_point_colors_survive_tu_and_sequence_boundaries_with_their_original
         new_cvs.operating_point_colors(),
         std::slice::from_ref(active)
     );
-    // The previous set still informs colour, but is unavailable for a
-    // new timing reference by a decoder starting at this access point.
+    assert_eq!(
+        a.operating_point_scope(&new_cvs).unwrap().point_mask(0, 1),
+        1
+    );
+    // The previous set still informs colour and selection, but is unavailable
+    // for a new timing reference by a decoder starting at this access point.
     invalid_at(
         a.clone()
             .assemble_external_unit(2000, vec![obu(BRT_ONE), regular()]),
@@ -2400,4 +2404,139 @@ fn failed_updates_and_skipped_leading_pictures_cannot_replace_external_colors() 
     );
     assert!(!a.parameter_offsets().any(|p| p == 20));
     assert!(first.operating_point_colors()[0].info.ops_full_range_flag);
+}
+
+fn sample(data: &[u8]) -> Vec<Av2Obu> {
+    Av2ObuStream::decode_exact(data).unwrap().obus
+}
+
+#[test]
+fn scope_counts_assembled_frames_not_declared_layers_or_colors() {
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    let mut a = Av2TemporalAssembler::default();
+    let first = a.assemble_external_unit(2, sample(&data[2..86])).unwrap();
+    assert!(first.operating_point_colors().is_empty());
+    let scope = a.operating_point_scope(&first).unwrap();
+    // AVM's local OPS selects only M0. M1 is also present in this TU.
+    assert_eq!(scope.mlayer_mask(0), 3);
+    assert_eq!(scope.mlayer_mask(G), 0);
+    assert_eq!(scope.mlayer_mask(u8::MAX), 0);
+    assert_eq!(scope.point_count(0, 0), 1);
+    assert_eq!(scope.point_mask(0, 0), 1);
+    assert_eq!(scope.point_mask(G, 0), 0);
+    assert_eq!(scope.point_count(0, 16), 0);
+    assert_eq!(scope.point_mask(u8::MAX, 0), 0);
+    // Streaming input commits on the following delimiter. Starting its
+    // pending record must not invalidate the just-returned unit.
+    let mut at = 86;
+    for record in sample(&data[86..113]) {
+        let len = record.encoded_len();
+        assert!(a.push(at, record).unwrap().is_none());
+        at += len;
+    }
+    let next = a.push(at, obu(&data[113..115])).unwrap().unwrap();
+    assert!(a.operating_point_scope(&first).is_none());
+    let scope = a.operating_point_scope(&next).unwrap();
+    assert_eq!(scope.mlayer_mask(0), 3);
+    assert_eq!(scope.point_mask(0, 0), 1);
+}
+
+#[test]
+fn scope_selects_physical_x_after_msdo_and_preserves_inherited_maps() {
+    // X0/X1 become X1/X2 without changing either logical stream ID.
+    // One map-less global point targets only X0. Global IDs 2 and 3
+    // retain X2/M0/T0, with ID 3 inheriting ID 2 before its cancellation.
+    let data = include_bytes!("data/avm-x-closed.obu");
+    let x0 = obu(&[12, 0xc8, G, 9, 0, 0, 5, 0, 0, 0, 0, 0x80, 0x40]);
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(1000, &[x0, obu(GLOBAL_2), obu(INHERIT_2), obu(SIMPLE)])
+        .unwrap();
+    for (start, end, x) in [(2, 89, 0), (91, 112, 0), (114, 203, 1), (205, 234, 1)] {
+        let mut data = sample(&data[start..end]);
+        let clear = start == 205;
+        if clear {
+            data.insert(0, obu(&[4, 0xc8, G, 0x10, 0x40]));
+        }
+        let unit = a.assemble_external_unit(start, data).unwrap();
+        assert!(unit.operating_point_colors().is_empty());
+        assert_eq!(unit.frames()[0].stream_id(), 0);
+        assert_eq!(unit.frames()[0].header().xlayer_id(), x);
+        let scope = a.operating_point_scope(&unit).unwrap();
+        assert_eq!(scope.mlayer_mask(0), 1 - x);
+        assert_eq!(scope.mlayer_mask(1), 1);
+        assert_eq!(scope.mlayer_mask(2), x);
+        assert_eq!(scope.point_mask(0, 1), 1 - x);
+        assert_eq!(scope.point_mask(1, 1), 0);
+        assert_eq!(scope.point_mask(G, 1), 1 - x);
+        assert_eq!(scope.point_count(G, 2), u8::from(!clear));
+        assert_eq!(scope.point_mask(G, 2), if clear { 0 } else { x });
+        assert_eq!(scope.point_count(G, 3), 1);
+        assert_eq!(scope.point_mask(G, 3), x);
+    }
+}
+
+#[test]
+fn scope_intersects_temporal_masks_and_replaced_sets_with_real_frames() {
+    // Of three points only the middle one additionally keeps T1..T3.
+    let data = include_bytes!("data/avm-leading-t3.obu");
+    let mut points = THREE.to_vec();
+    points[10] = 0x7c;
+    let mut a = Av2TemporalAssembler::default();
+    a.install_external_parameters(2000, &[obu(&points)])
+        .unwrap();
+    for (start, end, expected) in [(2, 77, 7), (79, 208, 7), (210, 255, 2)] {
+        let unit = a
+            .assemble_external_unit(start, sample(&data[start..end]))
+            .unwrap();
+        let scope = a.operating_point_scope(&unit).unwrap();
+        assert_eq!(scope.mlayer_mask(0), 1);
+        assert_eq!(scope.point_count(0, 1), 3);
+        assert_eq!(scope.point_mask(0, 1), expected);
+    }
+    let mut a = Av2TemporalAssembler::default();
+    let first = a
+        .assemble_external_unit(0, vec![obu(THREE), sequence(), key()])
+        .unwrap();
+    assert_eq!(a.operating_point_scope(&first).unwrap().point_mask(0, 1), 7);
+    for (raw, count) in [(EMPTY_MAP, 1), (CLEAR, 0)] {
+        let mut trial = a.clone();
+        let second = trial
+            .assemble_external_unit(500, vec![obu(raw), regular()])
+            .unwrap();
+        let scope = trial.operating_point_scope(&second).unwrap();
+        assert_eq!(scope.point_count(0, 1), count);
+        assert_eq!(scope.point_mask(0, 1), 0);
+        assert_eq!(scope.mlayer_mask(0), 1);
+        assert!(trial.operating_point_scope(&first).is_none());
+        assert!(a.operating_point_scope(&second).is_none());
+    }
+}
+
+#[test]
+fn scope_rejects_stale_unrelated_and_empty_units_even_at_the_same_position() {
+    let data = include_bytes!("data/avm-x-restart.obu");
+    let mut a = Av2TemporalAssembler::for_random_access();
+    let mut b = a.clone();
+    let first = a.assemble_external_unit(2, sample(&data[2..251])).unwrap();
+    assert!(b.operating_point_scope(&first).is_none());
+    let other = b.assemble_external_unit(2, sample(&data[2..251])).unwrap();
+    assert!(a.operating_point_scope(&other).is_none());
+    assert!(a.operating_point_scope(&first).is_some());
+    let original = a.clone();
+    let empty = a
+        .assemble_external_unit(525, vec![obu(NO_MAPS), obu(&data[525..544])])
+        .unwrap();
+    assert_eq!(empty.waiting_xlayers(), 2);
+    assert_eq!(empty.position(), first.position());
+    assert!(a.operating_point_scope(&first).is_none());
+    assert!(a.operating_point_scope(&empty).is_none());
+    assert!(original.operating_point_scope(&empty).is_none());
+    let next = a
+        .assemble_external_unit(800, sample(&data[293..523]))
+        .unwrap();
+    assert_eq!(a.operating_point_scope(&next).unwrap().point_mask(G, 2), 1);
+    assert!(a.assemble_external_unit(1500, vec![]).is_err());
+    assert!(a.operating_point_scope(&next).is_none());
+    b.reset();
+    assert!(b.operating_point_scope(&other).is_none());
 }

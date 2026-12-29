@@ -135,13 +135,13 @@ struct ActiveSet {
 
 #[derive(Debug)]
 struct ActivePoint {
+    // Global points can select X layers without any map, PTL or colour.
+    xlayer_map: u32,
     maps: Box<[Av2ResolvedLayerMap]>,
     // Only the selection map is inherited. A global point can signal
     // requirements even when ops_mlayer_info_idc is zero.
     profiles: Box<[(u8, Av2OpsProfileTierLevel)]>,
     configuration: Option<Av2LcrConfiguration>,
-    // Global points can signal colour and a target mask without any
-    // per-layer syntax. Neither the PTL nor the map list implies this mask.
     color: Option<Av2OperatingPointColor>,
 }
 
@@ -149,6 +149,88 @@ impl ActivePoint {
     fn layer(&self, x: u8) -> Option<&Av2ResolvedLayerMap> {
         let index = self.maps.binary_search_by_key(&x, |m| m.xlayer_id).ok()?;
         self.maps.get(index)
+    }
+}
+
+/// Active operating points intersected with the frame units of one TU.
+/// X values are the signalled identifiers, including after MSDO reassignments.
+/// The assembler owns the declarations. No point arrays are copied.
+pub struct Av2OperatingPointScope<'a> {
+    sets: &'a [ActiveSet],
+    // One bit per (M,T) pair in each physical extended layer.
+    frames: [u32; GLOBAL_XLAYER_ID as usize],
+}
+
+fn layer_bit(h: Av2ObuHeader) -> u32 {
+    1 << (u32::from(h.mlayer_id()) * MAX_NUM_TLAYERS + u32::from(h.tlayer_id()))
+}
+
+impl<'a> Av2OperatingPointScope<'a> {
+    pub(crate) fn new(
+        context: &'a Av2OperatingPointContext,
+        headers: impl Iterator<Item = Av2ObuHeader>,
+    ) -> Self {
+        let mut frames = [0; GLOBAL_XLAYER_ID as usize];
+        for h in headers {
+            frames[usize::from(h.xlayer_id())] |= layer_bit(h);
+        }
+        Self {
+            sets: &context.active,
+            frames,
+        }
+    }
+
+    fn pairs(&self, x: u8) -> impl Iterator<Item = (u8, u8)> {
+        let mut mask = self.frames.get(usize::from(x)).copied().unwrap_or(0);
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let p = mask.trailing_zeros();
+            mask &= mask - 1;
+            Some(((p / MAX_NUM_TLAYERS) as u8, (p % MAX_NUM_TLAYERS) as u8))
+        })
+    }
+
+    /// Bit M is set if this TU contains a frame in X/M at any temporal layer.
+    /// Global declarations do not count as frames.
+    pub fn mlayer_mask(&self, xlayer_id: u8) -> u8 {
+        self.pairs(xlayer_id).fold(0, |mask, (m, _)| mask | 1 << m)
+    }
+
+    /// Number of points in the exact (X, ID) namespace, zero if absent.
+    /// A global set and local sets with the same ID are independent (§6.10.1).
+    pub fn point_count(&self, set_xlayer_id: u8, ops_id: u8) -> u8 {
+        lookup(self.sets, (set_xlayer_id, ops_id)).map_or(0, |set| set.points.len() as u8)
+    }
+
+    /// Bit i is set if point i selects an actual frame in this TU (§§6.10.2,
+    /// 6.10.7). A declared point need not select any frames. New references
+    /// after random access still require an available declaration (§7.3.8.5).
+    pub fn point_mask(&self, set_xlayer_id: u8, ops_id: u8) -> u8 {
+        let Some(set) = lookup(self.sets, (set_xlayer_id, ops_id)) else {
+            return 0;
+        };
+        let mut mask = 0;
+        for (i, point) in set.points.iter().enumerate() {
+            let selected = if point.maps.is_empty() {
+                // A global point without embedded maps keeps every M/T of
+                // its selected X layers. An explicit empty map keeps none.
+                self.frames
+                    .iter()
+                    .enumerate()
+                    .any(|(x, &pairs)| pairs != 0 && point.xlayer_map & (1 << x) != 0)
+            } else {
+                point.maps.iter().any(|map| {
+                    self.pairs(map.xlayer_id)
+                        .any(|(m, t)| map.info.includes(m, t))
+                })
+            };
+            if selected {
+                mask |= 1 << i;
+            }
+        }
+        mask
     }
 }
 
@@ -260,6 +342,7 @@ impl ActiveSet {
                 },
             });
             points.push(ActivePoint {
+                xlayer_map,
                 color,
                 maps: maps.into_boxed_slice(),
                 profiles: profiles.into_boxed_slice(),
@@ -731,7 +814,7 @@ impl Av2OperatingPointContext {
         for h in frames.filter(|h| h.xlayer_id() == x) {
             let m = h.mlayer_id();
             let t = h.tlayer_id();
-            let flag = 1u32 << (u32::from(m) * MAX_NUM_TLAYERS + u32::from(t));
+            let flag = layer_bit(h);
             if seen & flag == 0 {
                 first[seen.count_ones() as usize] = (m, t, key(h));
                 seen |= flag;
