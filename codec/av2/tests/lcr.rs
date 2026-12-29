@@ -5,9 +5,9 @@ use codec_av2::{
     content::{Av2Color, Av2ColorDescriptionIdc},
     errors::Av2CodecError,
     lcr::{
-        Av2LayerConfigurationRecord as Record, Av2LayerContext, Av2LcrAuxiliaryType as Auxiliary,
-        Av2LcrConfiguration, Av2LcrInterop, Av2LcrLayerType, Av2LcrPurpose,
-        Av2LcrRenderingMethod as Rendering, Av2LcrViewType,
+        Av2LayerConfigurationRecord as Record, Av2LayerContext, Av2LayerRoleConflict,
+        Av2LcrAuxiliaryType as Auxiliary, Av2LcrConfiguration, Av2LcrInterop, Av2LcrLayerType,
+        Av2LcrPurpose, Av2LcrRenderingMethod as Rendering, Av2LcrViewType,
     },
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
     seq::{Av2BitDepth, Av2ChromaFormat, Av2CroppingWindow, Av2Level, Av2Profile},
@@ -147,6 +147,117 @@ fn real_avm_frames_retain_original_local_and_global_declarations() {
     assert!(asm.parameter_offsets().any(|o| o == 100));
     asm.reset();
     assert_eq!(asm.parameter_offsets().count(), 0);
+}
+
+// AVM's two-layer TIP sequence binds record 1. X0 has M0 texture
+// and M1 depth, both on T0. The local record below references global 1.
+const TIP: &[u8] = include_bytes!("data/avm-mlayer-tip.obu");
+const GLOBAL_DEPTH: &[u8] = &[
+    20, 0xc0, 31, 0x20, 0, 0, 0, 0x48, 2, 0, 9, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, 0x10, 0x1c,
+    0x40,
+];
+const LINKED_DEPTH: &[u8] = &[
+    13, 0x40, 0x24, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, 0x10, 0x1c, 0x40,
+];
+
+const LINKED_TEXTURES: &[u8] = &[
+    12, 0x40, 0x24, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0, 0x1c, 0x40,
+];
+
+fn tip_parameters() -> Vec<Av2Obu> {
+    // Skip the temporal delimiter and the original local LCR, keep OPS + SH.
+    obus(&[&TIP[8..17], &TIP[17..42]])
+}
+
+fn tip_frames() -> Vec<Av2Obu> {
+    obus(&[&TIP[42..74], &TIP[74..86]])
+}
+
+#[test]
+fn auxiliary_roles_follow_only_the_activated_descriptions_for_this_frame() {
+    let mut asm = Av2TemporalAssembler::default();
+    let mut reserved_layer = LINKED_TEXTURES.to_vec();
+    reserved_layer[10] = 0x20; // Table 6.8, layer type 2 is ignored.
+    let mut reserved_aux = LINKED_DEPTH.to_vec();
+    reserved_aux[11] = 0x40; // Table 6.9, auxiliary code 4.
+    let mut unspecified = LINKED_DEPTH.to_vec();
+    unspecified[10..12].copy_from_slice(&[0x18, 0]); // External interpretation, code 128.
+    for (records, expected) in [
+        (&[GLOBAL_DEPTH][..], Some(Auxiliary::Depth)),
+        (&[GLOBAL_DEPTH, AVM_LOCAL][..], Some(Auxiliary::Depth)),
+        (&[GLOBAL_DEPTH, LINKED_DEPTH][..], Some(Auxiliary::Depth)),
+        (&[GLOBAL, LINKED_DEPTH][..], Some(Auxiliary::Depth)),
+        (&[GLOBAL_DEPTH, &reserved_layer][..], Some(Auxiliary::Depth)),
+        (&[GLOBAL, &reserved_aux][..], Some(Auxiliary::from(4))),
+        (&[GLOBAL, &unspecified][..], Some(Auxiliary::from(128))),
+        // A same-ID global record is dormant when local 1 names no parent.
+        (&[GLOBAL_DEPTH, LOCAL][..], None),
+    ] {
+        asm.reset();
+        let mut external = obus(records);
+        external.extend(tip_parameters());
+        asm.install_external_parameters(100, &external).unwrap();
+        let unit = asm.assemble_external_unit(500, tip_frames()).unwrap();
+        let texture = &unit.frames()[0];
+        let frame = &unit.frames()[1];
+        let roles = frame.layer_selection().unwrap();
+        assert_eq!(roles.auxiliary_type(texture.header()), Ok(None));
+        assert_eq!(roles.auxiliary_type(frame.header()), Ok(expected));
+        for (m, t) in [(1, 1), (2, 0)] {
+            let header = Av2ObuHeader::try_new(Kind::RegularTileGroup, t, Some((m, 0))).unwrap();
+            assert_eq!(roles.auxiliary_type(header), Ok(None));
+        }
+    }
+}
+
+#[test]
+fn conflicting_roles_keep_both_sources_and_do_not_poison_later_bindings() {
+    let mut segmentation = LINKED_DEPTH.to_vec();
+    segmentation[11] = 0x20;
+    let mut asm = Av2TemporalAssembler::default();
+    for (local, role) in [
+        (segmentation.as_slice(), Some(Auxiliary::Segmentation)),
+        (LINKED_TEXTURES, None),
+    ] {
+        let assemble = |asm: &mut Av2TemporalAssembler, offset, records: &[&[u8]]| {
+            let mut raw = obus(records);
+            raw.extend(tip_parameters());
+            raw.extend(tip_frames());
+            asm.assemble_external_unit(offset, raw)
+        };
+        let unit = assemble(&mut asm, 100, &[GLOBAL_DEPTH, local]).unwrap();
+        let frame = &unit.frames()[1];
+        let roles = frame.layer_selection().unwrap();
+        let expected = Err(Av2LayerRoleConflict {
+            local: role,
+            global: Some(Auxiliary::Depth),
+        });
+        assert_eq!(roles.auxiliary_type(frame.header()), expected);
+        assert_eq!(roles.auxiliary_type(unit.frames()[0].header()), Ok(None));
+        assert_eq!(roles.local().unwrap().offset(), 100 + GLOBAL_DEPTH.len());
+        assert_eq!(roles.local().unwrap().obu().encode_to_vec().unwrap(), local);
+        assert_eq!(roles.global().unwrap().offset(), 100);
+        assert_eq!(
+            roles.global().unwrap().obu().encode_to_vec().unwrap(),
+            GLOBAL_DEPTH
+        );
+        assert!(matches!(
+            assemble(&mut asm, 500, &[LINKED_DEPTH]),
+            Err(Av2CodecError::Assembly {
+                offset: 500,
+                problem: Problem::UnresolvedLayerConfig(1)
+            })
+        ));
+        let recovered = assemble(&mut asm, 600, &[GLOBAL_DEPTH, LINKED_DEPTH]).unwrap();
+        let next = &recovered.frames()[1];
+        assert_eq!(
+            next.layer_selection()
+                .unwrap()
+                .auxiliary_type(next.header()),
+            Ok(Some(Auxiliary::Depth))
+        );
+        assert_eq!(roles.auxiliary_type(frame.header()), expected);
+    }
 }
 
 #[test]
@@ -671,13 +782,14 @@ fn a_moved_active_local_still_blocks_replacement_and_its_global_remains_shared()
 
 #[test]
 fn a_moved_local_retransmission_preserves_the_original_until_the_next_sequence_header() {
-    let mut ctx = active_context(&[MSDO, LOCAL, AVM_SEQUENCE, AVM_KEY]);
+    const DEPTH: &[u8] = &[10, 0x40, 4, 0, 0x10, 1, 0x10, 0x10, 0x10, 0x18, 0x40];
+    let mut ctx = active_context(&[MSDO, DEPTH, AVM_SEQUENCE, AVM_KEY]);
     let next = located(&[&swapped_msdo(), AVM_KEY]);
     ctx.begin_temporal_unit(&next).unwrap();
     ctx.define(&next[0], false).unwrap();
     let repeat = Av2LocatedObu {
         offset: 600,
-        obu: in_layer(1, LOCAL),
+        obu: in_layer(1, DEPTH),
     };
     ctx.define(&repeat, false).unwrap();
     let seq = Av2LocatedObu {
@@ -694,13 +806,16 @@ fn a_moved_local_retransmission_preserves_the_original_until_the_next_sequence_h
         .unwrap()
     };
     let original = activate(&mut ctx);
+    let frame = in_layer(1, AVM_INTER).header();
+    assert_eq!(original.auxiliary_type(frame), Ok(Some(Auxiliary::Depth)));
     let old = original.local().unwrap();
     assert_eq!(old.offset(), 10 + MSDO.len());
-    assert_eq!(old.obu().encode_to_vec().unwrap(), LOCAL);
+    assert_eq!(old.obu().encode_to_vec().unwrap(), DEPTH);
     ctx.define(&seq, false).unwrap();
     let current = activate(&mut ctx);
     assert_eq!(current.local().unwrap().offset(), repeat.offset);
     assert_eq!(current.local().unwrap().obu().header().xlayer_id(), 1);
+    assert_eq!(current.auxiliary_type(frame), Ok(Some(Auxiliary::Depth)));
     assert!(!original.same_parameters(&current));
     ctx.finish_temporal_unit().unwrap();
 
@@ -721,6 +836,10 @@ fn a_moved_local_retransmission_preserves_the_original_until_the_next_sequence_h
         .unwrap();
     assert_eq!(moved.local().unwrap().offset(), repeat.offset);
     assert_eq!(moved.local().unwrap().obu().header().xlayer_id(), 1);
+    assert_eq!(
+        moved.auxiliary_type(in_layer(2, AVM_INTER).header()),
+        Ok(Some(Auxiliary::Depth))
+    );
     let changed = Av2LocatedObu {
         offset: 1_300,
         obu: in_layer(2, &[5, 0x40, 4, 0, 0x23, 0x40]),

@@ -1,6 +1,9 @@
 //! Immutable AV2 §§6.6, 6.8 and 7.3.8 layer bindings at frame activation.
 
-use super::{Av2GlobalLcr, Av2LayerConfigurationRecord as Record, Av2LcrInterop, Av2LcrXLayerInfo};
+use super::{
+    Av2GlobalLcr, Av2LayerConfigurationRecord as Record, Av2LcrAuxiliaryType, Av2LcrEmbeddedLayer,
+    Av2LcrInterop, Av2LcrLayerType, Av2LcrXLayerInfo,
+};
 use crate::{
     assembly::{
         Av2LocatedObu,
@@ -9,7 +12,7 @@ use crate::{
     atlas::Av2AtlasSegment,
     errors::{Av2CodecError, Av2CodecResult},
     msdo::Av2Msdo,
-    obu::{Av2Obu, GLOBAL_XLAYER_ID},
+    obu::{Av2Obu, Av2ObuHeader, GLOBAL_XLAYER_ID},
     seq::Av2SequenceHeader,
 };
 
@@ -71,6 +74,19 @@ impl Av2LayerSource {
             .xlayer(self.declared_xlayer(active_x))
     }
 
+    fn embedded_layer(&self, header: Av2ObuHeader) -> Option<&Av2LcrEmbeddedLayer> {
+        let layer = self
+            .xlayer_info(header.xlayer_id())?
+            .lcr_embedded_layer_info
+            .as_ref()?
+            .layer(header.mlayer_id())?;
+        // Table 6.8 requires ignoring reserved layer types. A reserved
+        // auxiliary code still identifies an auxiliary layer (Table 6.9).
+        (layer.lcr_tlayer_map & (1 << header.tlayer_id()) != 0
+            && !matches!(layer.lcr_layer_type, Av2LcrLayerType::Reserved(_)))
+        .then_some(layer)
+    }
+
     pub(super) fn available(&self, access: u64) -> bool {
         self.is_external() || self.unit >= access
     }
@@ -113,6 +129,17 @@ impl Av2LayerSource {
     }
 }
 
+/// Both selected LCRs describe the frame's layer but disagree on its role.
+/// A `None` field denotes a described layer without an auxiliary type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("conflicting AV2 layer roles (local {local:?}, global {global:?})")]
+pub struct Av2LayerRoleConflict {
+    /// Role in the selected local record.
+    pub local: Option<Av2LcrAuxiliaryType>,
+    /// Role in the referenced global record.
+    pub global: Option<Av2LcrAuxiliaryType>,
+}
+
 /// The declarations actually selected for a frame, including transitive
 /// references. Cloning a binding does not copy any OBU bytes or syntax.
 #[derive(Debug, Default, Clone)]
@@ -144,6 +171,31 @@ impl Av2LayerSelection {
     /// Most recent available multistream decoder operation.
     pub fn msdo(&self) -> Option<&Av2LayerSource> {
         self.msdo.as_ref()
+    }
+
+    /// Resolve the auxiliary type for the frame that selected these records
+    /// (AV2 §§6.8.7 and 6.8.9). Pass its current header after any X reassignment.
+    /// Either record may omit embedded layer information. `Ok(None)` means
+    /// neither declares an auxiliary role. Conflicts leave both declarations
+    /// inspectable. Unknown auxiliary codes are preserved for inspection.
+    pub fn auxiliary_type(
+        &self,
+        header: Av2ObuHeader,
+    ) -> Result<Option<Av2LcrAuxiliaryType>, Av2LayerRoleConflict> {
+        if !header.obu_type.is_frame() {
+            return Ok(None);
+        }
+        let local = self.local().and_then(|s| s.embedded_layer(header));
+        let global = self.global().and_then(|s| s.embedded_layer(header));
+        if let (Some(a), Some(b)) = (local, global)
+            && a.lcr_auxiliary_type != b.lcr_auxiliary_type
+        {
+            return Err(Av2LayerRoleConflict {
+                local: a.lcr_auxiliary_type,
+                global: b.lcr_auxiliary_type,
+            });
+        }
+        Ok(local.or(global).and_then(|layer| layer.lcr_auxiliary_type))
     }
 
     /// Logical sub-stream for a physical extended-layer ID (AV2 §7.6).
