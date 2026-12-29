@@ -11,8 +11,9 @@ use std::{borrow::Cow, ops::Range};
 
 use wire_codec::{
     BitCursor, BitRead, BitSpan, ByteCursor, ByteReader, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec,
-    InspectBitReader, InspectLabel, InspectReport, RbspBitCursor, SyntaxTree, SyntaxValue,
-    WireCodecError, WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
+    InspectBitReader, InspectLabel, InspectReport, InspectValues, RbspBitCursor, RefRole,
+    SyntaxTree, SyntaxValue, ValueInfo, ValueKey, ValueStatus, ValueTable, WireCodecError,
+    WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
 };
 
 /// Independent ID spaces in a decoder's parameter tables.
@@ -191,28 +192,109 @@ pub enum Aud {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.4", semantics = "7.4.2.4")]
 pub struct AvcAud {
-    #[wire(direct_only,
-    doc = "Slice types permitted in the primary coded picture of this AVC access unit.",
-    note = "3-bit code 0..=7 per AVC Table 7-5 (I, P, B, SI, and SP combinations).",
-    spec = media_standards::H264_V15,
-    syntax = "7.3.2.4",
-    semantics = "7.4.2.4",
-    table = "Table 7-5")]
+    /// Slice types permitted in the primary coded picture of this AVC access unit.
+    #[wire(
+        direct_only,
+        values = AvcAud,
+        spec = media_standards::H264_V15,
+        syntax = "7.3.2.4",
+        semantics = "7.4.2.4"
+    )]
     pub primary_pic_type: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.2.5", semantics = "7.4.3.5")]
 pub struct HevcAud {
-    #[wire(direct_only,
-    doc = "Slice types permitted in the coded pictures of this HEVC access unit.",
-    note = "3-bit code 0..=2 (I; P/I; B/P/I); values 3..=7 are reserved in HEVC Table 7-2.",
-    spec = media_standards::H265_V10,
-    syntax = "7.3.2.5",
-    semantics = "7.4.3.5",
-    table = "Table 7-2",
-    constraint = "7.4.3.5")]
+    /// Slice types permitted in the coded pictures of this HEVC access unit.
+    #[wire(
+        direct_only,
+        values = HevcAud,
+        spec = media_standards::H265_V10,
+        syntax = "7.3.2.5",
+        semantics = "7.4.3.5",
+        constraint = "7.4.3.5"
+    )]
     pub pic_type: u8,
+}
+
+const fn permitted_slices(code: u64, label: &'static str, summary: &'static str) -> ValueInfo {
+    ValueInfo {
+        key: ValueKey::Exact(code),
+        label,
+        summary: Some(summary),
+        status: ValueStatus::Assigned,
+        refs: &[],
+    }
+}
+
+// The first three codes permit the same slice types in both codecs.
+const AUD_I: ValueInfo = permitted_slices(0, "I", "Only intra slices are permitted.");
+const AUD_IP: ValueInfo = permitted_slices(1, "I, P", "Intra and predictive slices are permitted.");
+const AUD_IPB: ValueInfo = permitted_slices(
+    2,
+    "I, P, B",
+    "Intra, predictive and bi-predictive slices are permitted.",
+);
+
+impl InspectValues for AvcAud {
+    const TABLE: &'static ValueTable = {
+        static TABLE: ValueTable = ValueTable::new(
+            "h264.primary_pic_type",
+            &[media_standards::H264_V15.reference(RefRole::ValueTable, Some("Table 7-5"))],
+            &[
+                AUD_I,
+                AUD_IP,
+                AUD_IPB,
+                permitted_slices(3, "SI", "Only switching intra slices are permitted."),
+                permitted_slices(
+                    4,
+                    "SI, SP",
+                    "Switching intra and switching predictive slices are permitted.",
+                ),
+                permitted_slices(
+                    5,
+                    "I, SI",
+                    "Intra and switching intra slices are permitted.",
+                ),
+                permitted_slices(
+                    6,
+                    "I, SI, P, SP",
+                    "All AVC slice types except bi-predictive slices are permitted.",
+                ),
+                permitted_slices(7, "I, SI, P, SP, B", "All AVC slice types are permitted."),
+            ],
+        );
+        &TABLE
+    };
+}
+
+impl HevcAud {
+    const FIRST_RESERVED: u64 = 3;
+}
+
+impl InspectValues for HevcAud {
+    const TABLE: &'static ValueTable = {
+        static TABLE: ValueTable = ValueTable::new(
+            "hevc.pic_type",
+            &[media_standards::H265_V10.reference(RefRole::ValueTable, Some("Table 7-2"))],
+            &[
+                AUD_I,
+                AUD_IP,
+                AUD_IPB,
+                ValueInfo {
+                    key: ValueKey::Range(HevcAud::FIRST_RESERVED, 7),
+                    label: "Reserved",
+                    summary: Some("Reserved for future use. HEVC decoders ignore these values."),
+                    status: ValueStatus::Reserved,
+                    refs: &[
+                        media_standards::H265_V10.reference(RefRole::Constraint, Some("7.4.3.5"))
+                    ],
+                },
+            ],
+        );
+        &TABLE
+    };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -504,25 +586,15 @@ pub struct ContentLight {
 struct Trailing;
 
 impl InspectLabel for Aud {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        match self {
+            Self::Avc(avc) => AvcAud::TABLE.lookup(avc.primary_pic_type.into()),
+            Self::Hevc(hevc) => HevcAud::TABLE.lookup(hevc.pic_type.into()),
+        }
+    }
+
     fn inspect_label(&self) -> Option<Cow<'static, str>> {
-        let value = match self {
-            Self::Avc(avc) => avc.primary_pic_type,
-            Self::Hevc(hevc) => hevc.pic_type,
-        };
-        Some(
-            match value {
-                0 => "I",
-                1 => "I, P",
-                2 => "I, P, B",
-                3 => "SI",
-                4 => "SI, SP",
-                5 => "I, SI",
-                6 => "I, SI, P, SP",
-                7 => "I, SI, P, SP, B",
-                _ => return None,
-            }
-            .into(),
-        )
+        self.value_info().map(|entry| Cow::Borrowed(entry.label))
     }
 }
 
@@ -544,7 +616,7 @@ fn read_aud(c: &mut Bits<'_>, len: usize, is_hevc: bool) -> WireCodecResult<Aud>
     };
     let picture = c.try_map_bits(field, 3, |value| {
         if is_hevc {
-            if value > 2 {
+            if value >= HevcAud::FIRST_RESERVED {
                 return Err(WireCodecError::InvalidData("reserved HEVC pic_type"));
             }
             Ok(Aud::Hevc(HevcAud {
@@ -1221,7 +1293,83 @@ mod tests {
     }
 
     #[test]
-    fn aud_validates_codec_specific_codes_stop_alignment_and_annex_b_padding() {
+    fn aud_picture_type_tables_match_all_three_bit_codes() {
+        let labels = [
+            "I",
+            "I, P",
+            "I, P, B",
+            "SI",
+            "SI, SP",
+            "I, SI",
+            "I, SI, P, SP",
+            "I, SI, P, SP, B",
+        ];
+        for (hevc, name, table) in [
+            (false, "primary_pic_type", AvcAud::TABLE),
+            (true, "pic_type", HevcAud::TABLE),
+        ] {
+            assert!(table.lookup(8).is_none());
+            for code in 0..=7u8 {
+                let bytes = [code << 5 | 0x10];
+                let plain = decode_aud(&bytes, hevc);
+                let report = inspect_aud(&bytes, hevc);
+                let field = node(&report.tree, name);
+                assert_eq!(field.value, SyntaxValue::UInt(code.into()));
+                assert_eq!(field.span.start, BitPos::new(0, 0));
+                assert_eq!(field.span.end, BitPos::new(0, 3));
+                assert_eq!(field.span.effective_bits, 3);
+                for bit in 0..3 {
+                    assert_eq!(
+                        report.tree.node_at_bit(BitPos::new(0, bit)),
+                        BitHit::Node(field.id)
+                    );
+                }
+                let entry = table.lookup(code.into()).unwrap();
+                assert!(std::ptr::eq(field.value_info().unwrap(), entry));
+                assert!(entry.summary.is_some());
+                if hevc && code >= 3 {
+                    assert_eq!(entry.key, ValueKey::Range(3, 7));
+                    assert_eq!(entry.status, ValueStatus::Reserved);
+                    assert_eq!(entry.label, "Reserved");
+                    for result in [plain, report.parsed] {
+                        assert!(matches!(
+                            result,
+                            Err(WireCodecError::InvalidData("reserved HEVC pic_type"))
+                        ));
+                    }
+                    assert_eq!(field.status, NodeStatus::Invalid);
+                    assert_eq!(report.tree.diagnostics.len(), 1);
+                    assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+                    assert_eq!(report.tree.diagnostics[0].span, field.span);
+                } else {
+                    let value = plain.unwrap();
+                    assert_eq!(report.parsed.unwrap(), value);
+                    assert_eq!(field.status, NodeStatus::Ok);
+                    assert!(report.tree.diagnostics.is_empty());
+                    assert_eq!(entry.key, ValueKey::Exact(code.into()));
+                    assert_eq!(entry.status, ValueStatus::Assigned);
+                    assert_eq!(entry.label, labels[usize::from(code)]);
+                    assert!(std::ptr::eq(value.value_info().unwrap(), entry));
+                    assert_eq!(value.inspect_label().as_deref(), Some(entry.label));
+                    assert_eq!(field.meaning.as_deref(), Some(entry.label));
+                }
+            }
+            let report = inspect_aud(&[], hevc);
+            for result in [decode_aud(&[], hevc), report.parsed] {
+                assert!(matches!(result, Err(WireCodecError::UnexpectedEof { .. })));
+            }
+            let field = node(&report.tree, name);
+            assert_eq!(field.status, NodeStatus::Truncated);
+            assert_eq!(field.span.start, BitPos::new(0, 0));
+            assert_eq!(field.span.end, field.span.start);
+            assert!(field.value_info().is_none());
+            assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+            assert_eq!(report.tree.diagnostics[0].span, field.span);
+        }
+    }
+
+    #[test]
+    fn aud_validates_stop_alignment_and_annex_b_padding() {
         let report = inspect_aud(&[0xf0, 0, 0], false);
         let expected = Aud::Avc(AvcAud {
             primary_pic_type: 7,
@@ -1241,19 +1389,20 @@ mod tests {
         assert!(hevc.diagnostics.is_empty());
         assert_eq!(node(&hevc, "pic_type").value, SyntaxValue::UInt(2));
         for (bytes, name) in [
-            (&[0x70][..], "pic_type"),
             (&[0x40][..], "rbsp_stop_one_bit"),
             (&[0x51][..], "rbsp_alignment_zero_bit"),
             (&[0x50, 1][..], "trailing_zero_8bits"),
         ] {
-            let tree = inspect_aud(bytes, true).tree;
+            let report = inspect_aud(bytes, true);
+            assert_eq!(
+                report.parsed.unwrap_err().to_string(),
+                decode_aud(bytes, true).unwrap_err().to_string()
+            );
+            let tree = report.tree;
             assert_eq!(node(&tree, name).status, NodeStatus::Invalid);
             assert_eq!(tree.diagnostics[0].node_id, node(&tree, name).id);
+            assert_eq!(tree.diagnostics[0].span, node(&tree, name).span);
         }
-        assert_eq!(
-            node(&inspect_aud(&[], false).tree, "primary_pic_type").status,
-            NodeStatus::Truncated
-        );
     }
 
     #[test]
