@@ -486,13 +486,26 @@ struct Leading {
     content: Content,
 }
 
+// §§5.2.2, 7.3.6, 7.3.8.1. Explicit M0/X0 can repeat a sequence
+// from the inferred base layer. Keep wire configuration identity stricter.
+fn same_available_header(a: &Parameter, b: &Parameter) -> bool {
+    let (left, right) = (a.obu.header(), b.obu.header());
+    if left == right {
+        return same_parameter(a, b);
+    }
+    left.obu_type == Av2ObuType::SequenceHeader
+        && right.obu_type == left.obu_type
+        && crate::frame::same_layer(left, right)
+        && parameter_payload(&a.obu) == parameter_payload(&b.obu)
+}
+
 /// Preserve the original physical source when the two decoding paths
 /// agree. A changed or newly introduced slot needs a regular declaration.
 fn surviving_headers(
     mut prior: BTreeMap<u8, Parameter>,
     live: &BTreeMap<u8, Parameter>,
 ) -> BTreeMap<u8, Parameter> {
-    prior.retain(|id, p| live.get(id).is_some_and(|q| same_parameter(p, q)));
+    prior.retain(|id, p| live.get(id).is_some_and(|q| same_available_header(p, q)));
     prior
 }
 

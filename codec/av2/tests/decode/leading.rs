@@ -329,6 +329,57 @@ const IMPORTS: &[(&[u8], &[u8], usize, &str)] = &[
 ];
 
 #[test]
+fn repeated_base_sequence_with_explicit_layers_keeps_external_open_and_ras_headers() {
+    use codec_av2::obu::Av2ObuHeader;
+    use wire_codec::WireEncode;
+
+    // AVM 1.0.0 with the same SH supplied again at the access point.
+    for (input, digest) in [
+        (
+            IMPORT_WARM,
+            "24479ffe91063a0701733a2f5feef484001c77d6b4df81604f06f7456bff1d55",
+        ),
+        (
+            &include_bytes!("../data/avm-ras-start.obu")[..],
+            "8e2f6a301e15730d62d9be4e153859251ff128d23b4db432909d584b9207bde9",
+        ),
+    ] {
+        let mut obus = Av2ObuStream::decode_exact(input).unwrap().obus;
+        let external = obus.remove(4); // second TU, after its TD
+        assert_eq!(obus[1], external);
+        let header = Av2ObuHeader::try_new(Av2ObuType::SequenceHeader, 0, Some((0, 0))).unwrap();
+        obus[1] = Av2Obu::try_new(header, external.payload().clone()).unwrap();
+        let mut parser = Av2TemporalAssembler::default();
+        parser
+            .install_external_parameters(10000, std::slice::from_ref(&external))
+            .unwrap();
+        let mut offset = 0;
+        let mut stream = Vec::new();
+        for obu in &obus {
+            stream.extend(parser.push(offset, obu.clone()).unwrap());
+            offset += obu.encoded_len();
+        }
+        stream.extend(parser.finish().unwrap());
+        let first = stream[0].config().unwrap();
+        let next = stream[1].config().unwrap();
+        assert_eq!(first.sequence_offset(), 2);
+        assert_eq!(first.sequence(), &obus[1]);
+        assert_eq!(next.sequence_offset(), 10000);
+        assert_eq!(next.sequence(), &external);
+        assert!(next.sequence_is_external());
+        assert!(!next.same_decoder_config(first));
+        let wire: Vec<_> = stream
+            .iter()
+            .flat_map(|u| u.obus())
+            .flat_map(|r| r.obu.encode_to_vec().unwrap())
+            .collect();
+        assert_eq!(wire, Av2ObuStream { obus }.encode_to_vec().unwrap());
+        let (_, samples) = mlayer::rendered(&stream, OutputMode::Reconstruction);
+        assert_eq!(format!("{:x}", Sha256::digest(samples)), digest);
+    }
+}
+
+#[test]
 fn imported_key_is_distinct_from_hidden_keys_shown_by_sef() {
     use codec_av2::assembly::Av2DecodeStep;
     let cases: &[(&[u8], bool, &str)] = &[

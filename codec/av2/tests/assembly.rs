@@ -1408,6 +1408,41 @@ fn identical_parameter_bytes_and_offsets_preserve_the_selected_source() {
 }
 
 #[test]
+fn inferred_layer_copy_keeps_only_the_matching_external_sequence() {
+    let mut a = Av2TemporalAssembler::default();
+    let external = in_extended_layer(seq(), 0);
+    a.install_external_parameters(9000, std::slice::from_ref(&external))
+        .unwrap();
+    let first = a.assemble_external_unit(100, vec![seq(), clk()]).unwrap();
+    for access in [access::open_key_at(8), open_or_switch(Kind::RasFrame, 0)] {
+        let next = a
+            .clone()
+            .assemble_external_unit(500, vec![access.clone()])
+            .unwrap();
+        let restored = next.config().unwrap();
+        assert_eq!(restored.sequence_offset(), 9000);
+        assert_eq!(restored.sequence(), &external);
+        assert!(!first.config().unwrap().same_decoder_config(restored));
+        assert!(matches!(
+            a.clone()
+                .assemble_external_unit(500, vec![in_extended_layer(access.clone(), 1)]),
+            Err(Av2CodecError::Assembly {
+                problem: Problem::MissingSequence(0),
+                ..
+            })
+        ));
+        assert!(matches!(
+            a.clone()
+                .assemble_external_unit(500, vec![new_layout(0xb1), access]),
+            Err(Av2CodecError::Assembly {
+                offset: 500,
+                problem: Problem::SequenceChange
+            })
+        ));
+    }
+}
+
+#[test]
 fn repeated_sequence_padding_preserves_sources_and_external_dependencies() {
     let pad = |obu: &Av2Obu| {
         let mut payload = obu.payload().to_vec();
