@@ -1994,6 +1994,91 @@ fn nested_metadata_counts_share_a_budget_across_all_retained_records() {
 }
 
 #[test]
+fn a_new_clk_retires_only_the_external_sequence_it_replaced() {
+    let mut parser = Av2TemporalAssembler::default();
+    let dependent = mfh(64, 48);
+    let inactive = with_sequence_id(1);
+    let other_layer = in_extended_layer(seq(), 1);
+    let ext = [
+        seq(),
+        dependent.clone(),
+        inactive.clone(),
+        seq(),
+        other_layer.clone(),
+    ];
+    parser.install_external_parameters(9000, &ext).unwrap();
+    let changed = new_layout(0xb1);
+    let key = tiled_key(2, 0, 1, None);
+    let via_mfh = picture(Kind::ClosedLoopKey, 1, Av2Output::Immediate, None);
+    let conflict = |mut a: Av2TemporalAssembler, obus: Vec<_>, at| {
+        assert!(matches!(
+            a.assemble_external_unit(500, obus),
+            Err(Av2CodecError::Assembly { offset, problem: Problem::SequenceChange }) if offset == at
+        ));
+    };
+    conflict(parser.clone(), vec![changed.clone(), key.clone()], 500);
+    let first = parser
+        .assemble_external_unit(100, vec![via_mfh.clone()])
+        .unwrap();
+    for (a, b) in [(changed.clone(), seq()), (seq(), changed.clone())] {
+        conflict(
+            parser.clone(),
+            vec![a.clone(), b, key.clone()],
+            500 + a.encoded_len(),
+        );
+    }
+
+    // The old MFH is already unavailable within the prospective CVS, but
+    // a failed unit cannot permanently retire either external definition.
+    let mut retry = parser.clone();
+    assert!(matches!(
+        retry.assemble_external_unit(500, vec![changed.clone(), via_mfh.clone()]),
+        Err(Av2CodecError::Assembly {
+            problem: Problem::MissingMultiFrame(1),
+            ..
+        })
+    ));
+    let restored = retry
+        .assemble_external_unit(800, vec![via_mfh.clone()])
+        .unwrap();
+    assert!(
+        restored
+            .config()
+            .unwrap()
+            .same_decoder_config(first.config().unwrap())
+    );
+
+    let next = parser
+        .assemble_external_unit(500, vec![changed.clone(), changed.clone(), key])
+        .unwrap();
+    let active = next.config().unwrap();
+    let other = 9000 + seq().encoded_len() + dependent.encoded_len();
+    assert_eq!(active.sequence_offset(), 500 + changed.encoded_len());
+    let other_x = other + inactive.encoded_len() + seq().encoded_len();
+    assert!(
+        active
+            .external_parameters()
+            .eq([(other, &inactive), (other_x, &other_layer)])
+    );
+    assert_eq!(first.config().unwrap().external_parameters().len(), 4);
+    let retained = [other, other_x, active.sequence_offset()];
+    assert!(
+        parser
+            .parameter_offsets()
+            .all(|pos| retained.contains(&pos))
+    );
+    for (frame, expected) in [
+        (via_mfh, Problem::MissingMultiFrame(1)),
+        (clk(), Problem::MissingSequence(0)),
+    ] {
+        assert!(matches!(
+            parser.assemble_external_unit(1200, vec![frame]),
+            Err(Av2CodecError::Assembly { problem, .. }) if problem == expected
+        ));
+    }
+}
+
+#[test]
 fn conflicting_external_sequences_cannot_be_selected_by_an_optional_copy() {
     let gray = Av2ObuStream::decode_exact(&include_bytes!("data/gray.obu")[..]).unwrap();
     let smaller = &gray.obus[1];

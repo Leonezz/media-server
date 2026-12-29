@@ -380,6 +380,47 @@ fn repeated_base_sequence_with_explicit_layers_keeps_external_open_and_ras_heade
 }
 
 #[test]
+fn a_new_closed_sequence_replaces_external_motion_tools_for_native_replay() {
+    let seq = Av2Obu::decode_exact(&IMPORT_WARM[2..26]).unwrap();
+    let key = Av2Obu::decode_exact(&IMPORT_WARM[26..46]).unwrap();
+    let mut bytes = IMPORT_WARM[2..26].to_vec();
+    bytes[19] ^= 0x40; // enable_global_motion, unused by the intra picture
+    let changed = Av2Obu::decode_exact(&bytes[..]).unwrap();
+    let mut parser = Av2TemporalAssembler::default();
+    parser
+        .install_external_parameters(10000, std::slice::from_ref(&seq))
+        .unwrap();
+    let first = parser.assemble_external_unit(2, vec![key.clone()]).unwrap();
+    let replacement = vec![changed, key];
+    let second = parser
+        .assemble_external_unit(24, replacement.clone())
+        .unwrap();
+    let before = first.config().unwrap();
+    let after = second.config().unwrap();
+    assert_ne!(
+        before.syntax().sequence_inter_config.enable_global_motion,
+        after.syntax().sequence_inter_config.enable_global_motion
+    );
+    assert!(first.is_closed_random_access() && second.is_closed_random_access());
+    assert!(before.sequence_is_external());
+    assert_eq!(after.sequence_offset(), 24);
+    assert_eq!(after.external_parameters().len(), 0);
+    let cold = Av2TemporalAssembler::default()
+        .assemble_external_unit(24, replacement)
+        .unwrap();
+    assert!(after.same_decoder_config(cold.config().unwrap()));
+    let (shown, samples) = mlayer::rendered(&[first, second], OutputMode::Reconstruction);
+    assert_eq!(shown, [0, 1]);
+    // AVM 1.0.0, supplying the external SH before the first CLK.
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&samples)),
+        "3fb96f0d439646b98c0bc5af29a995d1b3f660384ddd5d5e411c6d0e48711891"
+    );
+    let (_, replay) = mlayer::rendered(&[cold], OutputMode::Reconstruction);
+    assert_eq!(replay, samples[6144..]);
+}
+
+#[test]
 fn imported_key_is_distinct_from_hidden_keys_shown_by_sef() {
     use codec_av2::assembly::Av2DecodeStep;
     let cases: &[(&[u8], bool, &str)] = &[

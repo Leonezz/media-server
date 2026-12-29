@@ -454,6 +454,9 @@ pub(super) struct Layer {
     // §7.3.6 constrains repetitions of the selected ID. Retain the first
     // conflict until activation, including conflicts in external parameters.
     conflicts: BTreeMap<u8, usize>,
+    // Only while assembling a CLK TU. The prior CVS may have activated
+    // an external SH that the incoming CVS can supersede (§§7.3.6, 7.3.8.1).
+    previous_external: Option<u8>,
     multi: BTreeMap<u8, Parameter>,
     // Only between an OLK and the next TU of this X layer. The 15
     // addressable MFH IDs share the existing physical definitions.
@@ -823,10 +826,18 @@ impl Parameters {
     pub(super) fn commit_headers(&mut self, unit: &mut super::Av2TemporalUnit) {
         let mut ops = false;
         let mut layers = false;
+        let mut sequences = false;
         for r in unit.obus() {
             let h = r.obu.header();
             let x = h.xlayer_id();
             match h.obu_type {
+                Av2ObuType::ClosedLoopKey => {
+                    if let (Some(bank), Some(layer)) =
+                        (self.external.get_mut(&x), self.layers.get_mut(&x))
+                    {
+                        sequences |= bank.retire_sequence(layer);
+                    }
+                }
                 Av2ObuType::MultiFrameHeader => {
                     let id = r
                         .obu
@@ -873,7 +884,7 @@ impl Parameters {
             }
         }
         let Some(headers) = &self.headers else { return };
-        if ops || layers {
+        if ops || layers || sequences {
             let external_sets = ops.then(|| {
                 self.operating_points
                     .external_sources()
@@ -881,6 +892,12 @@ impl Parameters {
                     .collect::<std::collections::BTreeSet<_>>()
             });
             let keep = |p: &Parameter| {
+                if sequences && let Some(seq) = p.obu.sequence_header() {
+                    return self
+                        .external
+                        .get(&p.obu.header().xlayer_id())
+                        .is_some_and(|bank| bank.sequences.contains_key(&seq.seq_header_id));
+                }
                 if let Some(sets) = &external_sets
                     && let Some(set) = p.obu.operating_point_set()
                 {
@@ -992,6 +1009,13 @@ impl Parameters {
         }
         self.operating_points.random_access(x);
         let mut available = self.external.get(&x).cloned().unwrap_or_default();
+        if kind == Av2ObuType::ClosedLoopKey
+            && let Some((id, active)) = self.layers.get(&x).and_then(Layer::active_sequence)
+            && let Some(old) = available.sequences.get(&id)
+            && same_available_header(old, active)
+        {
+            available.previous_external = Some(id);
+        }
         let has_external_metadata = self
             .external_metadata()
             .any(|p| p.obu.metadata().is_some_and(|v| !v.cancellations_only()));
@@ -1162,6 +1186,36 @@ impl Layer {
         Ok(FilmGrainBinding(p.clone()))
     }
 
+    fn active_sequence(&self) -> Option<(u8, &Parameter)> {
+        let active = self.active.as_ref()?;
+        let seq = active.obu.sequence_header().expect("active sequence");
+        Some((seq.seq_header_id, active))
+    }
+
+    fn retire_sequence(&mut self, layer: &mut Self) -> bool {
+        if let Some(previous) = layer.previous_external.take()
+            && let Some((id, active)) = layer.active_sequence()
+            && previous == id
+            && let Some(old) = self.sequences.get(&id)
+            && !same_available_header(old, active)
+        {
+            self.sequences.remove(&id);
+            self.invalidate_multi_for(id);
+            return true;
+        }
+        false
+    }
+
+    // An MFH validated against a previous definition cannot follow a
+    // reused sequence ID, either immediately or on a later cold start.
+    fn invalidate_multi_for(&mut self, id: u8) {
+        self.multi.retain(|_, m| {
+            m.obu
+                .multi_frame_header()
+                .is_some_and(|h| h.mfh_seq_header_id != id)
+        });
+    }
+
     pub(super) fn store_sequence(&mut self, record: &Av2LocatedObu) -> Av2CodecResult<()> {
         self.define_sequence(record, Origin::InBand)
     }
@@ -1170,25 +1224,21 @@ impl Layer {
         let header = record.obu.sequence_header().expect("sequence OBU");
         let id = header.seq_header_id;
         let payload = parameter_payload(&record.obu);
-        if self.active.as_ref().is_some_and(|a| {
-            a.obu
-                .sequence_header()
-                .is_some_and(|s| s.seq_header_id == id)
-                && parameter_payload(&a.obu) != payload
-        }) {
+        if let Some((current, active)) = self.active_sequence()
+            && current == id
+            && parameter_payload(&active.obu) != payload
+        {
             return Err(Problem::SequenceChange.at(record.offset));
         }
         if let Some(old) = self.sequences.get(&id)
             && parameter_payload(&old.obu) != payload
         {
-            self.conflicts.entry(id).or_insert(record.offset);
-            // An MFH validated against the prior definition must not silently
-            // follow a reused sequence ID.
-            self.multi.retain(|_, m| {
-                m.obu
-                    .multi_frame_header()
-                    .is_some_and(|h| h.mfh_seq_header_id != id)
-            });
+            // Only the first inline definition can replace the previous
+            // CVS. Conflicting copies in this TU still prevent activation.
+            if self.previous_external != Some(id) || old.origin != Origin::External {
+                self.conflicts.entry(id).or_insert(record.offset);
+            }
+            self.invalidate_multi_for(id);
         }
         self.sequences.insert(id, snapshot(record, origin));
         Ok(())
@@ -1258,11 +1308,9 @@ impl Layer {
             .sequences
             .get(&id)
             .ok_or_else(|| Problem::MissingSequence(id).at(record.offset))?;
-        if let Some(active) = &self.active
-            && active
-                .obu
-                .sequence_header()
-                .is_some_and(|h| h.seq_header_id != id)
+        if self
+            .active_sequence()
+            .is_some_and(|(current, _)| current != id)
         {
             return Err(Problem::SequenceChange.at(record.offset));
         }
