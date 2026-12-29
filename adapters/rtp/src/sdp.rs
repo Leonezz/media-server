@@ -713,6 +713,11 @@ impl PreparedPayload {
                         let params = f.params.parse::<RtpMpeg4Fmtp>()?;
                         RtpMpeg4GenericSequencer::validate_parameters(&params)?;
                         let asc = AudioSpecificConfig::try_from(&params)?;
+                        // RFC 3640 also supports CELP. This media track and its
+                        // configuration snapshots belong only to AAC.
+                        if !asc.audio_object_type.is_aac_core() {
+                            return Err(invalid("audio_object_type"));
+                        }
                         let format = AudioFormat::try_from(&asc)?;
                         if u64::from(format.sample_rate.as_hz()) != map.clock_rate {
                             return Err(invalid("clock_rate"));

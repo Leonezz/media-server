@@ -108,21 +108,37 @@ fn assigned_extended_audio_object_keeps_its_codec_identity_without_a_decoder() {
     };
     use mp4_formats::{boxes::AudioSampleEntryHeader, descriptors::EsdsBox};
 
-    let entry = SampleEntry::Mp4a {
+    let mp4a = |asc: &'static [u8]| SampleEntry::Mp4a {
         audio: AudioSampleEntryHeader::new(2, 48_000),
-        esds: EsdsBox::from_aac_audio_specific_config(
-            1,
-            Bytes::from_static(&[0xf9, 0x46, 0x40]),
-            0,
-        ),
+        esds: EsdsBox::from_aac_audio_specific_config(1, Bytes::from_static(asc), 0),
         btrt: None,
         chnl: None,
     };
+    let entry = mp4a(&[
+        0xf9, 0x46, 0x43, 0x22, 0x1c, 0xc0, 0x58, 0x52, 0, 0x20, 0, 0x9f, 0x70, 0x46, 0x98, 0xb8, 0,
+    ]);
     assert_eq!(rfc6381_codec_string(&entry).as_deref(), Some("mp4a.40.42"));
     assert!(matches!(
         decode_sample_entry(&entry),
         Err(Mp4AdapterError::UnsupportedAudioObjectType { aot: 42 })
     ));
+
+    // A truncated UsacConfig is malformed even when its AOT is identifiable.
+    let partial = mp4a(&[0xf9, 0x46, 0x43]);
+    assert_eq!(
+        rfc6381_codec_string(&partial).as_deref(),
+        Some("mp4a.40.42")
+    );
+    let error = decode_sample_entry(&partial).unwrap_err();
+    assert!(
+        yams_diagnostics::find_source::<wire_codec::WireCodecError>(&error).is_some(),
+        "{error:?}"
+    );
+
+    // A partial escape or absent object type cannot establish an AAC-LC identity.
+    for raw in [&[0xf9][..], &[], &[0]] {
+        assert_eq!(rfc6381_codec_string(&mp4a(raw)), None);
+    }
 }
 
 #[test]

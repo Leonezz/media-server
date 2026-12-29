@@ -119,12 +119,94 @@ impl BitDecode for UsacConfig {
 impl BitInspect for UsacConfig {
     type Error = AACCodecError;
     fn decode_traced_bits<C: BitCursor>(b: &mut C) -> AACCodecResult<Self> {
+        Self::read(b, None)
+    }
+}
+
+/// ISO/IEC 23003-3, 6.1.2. A containing syntax may already declare
+/// the output clock and speaker layout. A standalone Config has neither.
+#[derive(Clone, Copy)]
+pub(super) struct ExpectedOutput {
+    pub(super) hz: u32,
+    pub(super) layout: ExpectedLayout,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ExpectedLayout {
+    FromConfig,
+    Indexed(LayoutIndex),
+    Speakers(&'static [Speaker]),
+}
+
+impl ExpectedOutput {
+    fn check_frequency(self, actual: Frequency) -> AACCodecResult<()> {
+        if self.hz != actual.hz() {
+            return Err(AACCodecError::InvalidSyntax(
+                "USAC output frequency disagrees with the enclosing configuration",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_layout(self, actual: &Layout) -> AACCodecResult<()> {
+        let matches = match self.layout {
+            ExpectedLayout::FromConfig => true,
+            ExpectedLayout::Indexed(index) => match actual {
+                Layout::Predefined(value) => *value == index,
+                Layout::Explicit(map) => {
+                    let expected = Layout::Predefined(index);
+                    expected.channels() == actual.channels()
+                        && map
+                            .speakers()
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &speaker)| expected.speaker(i) == Some(speaker))
+                }
+            },
+            ExpectedLayout::Speakers(speakers) => {
+                usize::from(actual.channels()) == speakers.len()
+                    && speakers
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &speaker)| actual.speaker(i) == Some(speaker))
+            }
+        };
+        if !matches {
+            return Err(AACCodecError::InvalidSyntax(
+                "USAC speaker layout disagrees with the enclosing configuration",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check(self, config: &UsacConfig) -> AACCodecResult<()> {
+        self.check_frequency(config.frequency())?;
+        self.check_layout(config.layout())
+    }
+}
+
+impl UsacConfig {
+    pub(super) fn read(
+        b: &mut impl BitCursor,
+        expected: Option<ExpectedOutput>,
+    ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let usac_sampling_frequency = Frequency::read(
             b,
             f.usac_sampling_frequency_index,
             f.usac_sampling_frequency,
         )?;
+        if let Some(output) = expected {
+            output
+                .check_frequency(usac_sampling_frequency)
+                .map_err(|e| {
+                    let field = match usac_sampling_frequency {
+                        Frequency::Explicit(_) => f.usac_sampling_frequency,
+                        _ => f.usac_sampling_frequency_index,
+                    };
+                    b.field_error(field, e)
+                })?;
+        }
         let core_sbr_frame_length_index =
             b.try_map_bits(f.core_sbr_frame_length_index, 3, |v| {
                 FrameLength::try_from(v as u8)
@@ -138,6 +220,11 @@ impl BitInspect for UsacConfig {
             }
             other => Layout::Predefined(other),
         };
+        if let Some(output) = expected {
+            output
+                .check_layout(&usac_channel_config)
+                .map_err(|e| b.field_error(f.channel_configuration_index, e))?;
+        }
         let mut budget = Budget::default();
         let usac_decoder_config = b.scope(f.usac_decoder_config, |b| {
             DecoderConfig::read(

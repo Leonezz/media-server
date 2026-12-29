@@ -33,6 +33,7 @@ impl BitEncode for AudioSpecificConfig {
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
         self.audio_object_type.check_specific_config()?;
         self.check_ssr()?;
+        self.checked_usac()?;
         let eld = self.checked_eld()?;
         if self.ep_config.is_some() != self.audio_object_type.has_ep_config() {
             return Err(AACCodecError::InvalidSyntax(
@@ -165,6 +166,7 @@ impl BitEncode for SpecificConfig {
             }
             Self::SLS(sls) => sls.encode_bits(writer),
             Self::ELD(eld) => eld.encode_bits(writer),
+            Self::Usac(usac) => usac.encode_bits(writer),
             Self::SymbolicMusic() => Err(AACCodecError::InvalidSyntax(
                 "SymbolicMusic specific config unsupported",
             )),

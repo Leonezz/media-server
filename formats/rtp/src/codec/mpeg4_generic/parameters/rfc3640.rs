@@ -3,7 +3,9 @@ use crate::codec::mpeg4_generic::{
     parameters::mode::Mode,
 };
 use bytes::Bytes;
-use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_aac::mpeg4_configuration::audio_specific_config::{
+    AudioSpecificConfig, audio_object_type::AudioObjectType,
+};
 use sdp_formats::attributes::extension::SdpAttributeExtension;
 use wire_codec::WireSchema;
 
@@ -85,6 +87,25 @@ impl Default for RtpMpeg4Fmtp {
 }
 
 impl RtpMpeg4Fmtp {
+    // A syntactically valid ASC may describe another MPEG-4 audio codec.
+    // Use the negotiated restriction in both conversion directions.
+    fn check_audio_object(&self, object: AudioObjectType) -> RtpMpeg4Result<()> {
+        let compatible = match self.mode {
+            Mode::AAChbr | Mode::AAClbr => object.is_aac_core(),
+            Mode::CELPcbr | Mode::CELPvbr => {
+                matches!(object, AudioObjectType::CELP | AudioObjectType::ERCELP)
+            }
+            Mode::Generic => return Err(RtpMpeg4Error::UnsupportedGenericMode),
+        };
+        if compatible {
+            return Ok(());
+        }
+        Err(RtpMpeg4Error::IncompatibleFmtp {
+            mode: self.mode,
+            reason: "audio object type does not match packetization mode",
+        })
+    }
+
     pub(crate) fn au_duration(&self) -> RtpMpeg4Result<u32> {
         let ticks = match self.constant_duration {
             Some(explicit) => u32::try_from(explicit).ok(),
@@ -267,7 +288,9 @@ impl RtpMpeg4Fmtp {
 impl TryFrom<&RtpMpeg4Fmtp> for AudioSpecificConfig {
     type Error = RtpMpeg4Error;
     fn try_from(value: &RtpMpeg4Fmtp) -> Result<Self, Self::Error> {
-        Ok(AudioSpecificConfig::parse(&value.config)?)
+        let config = AudioSpecificConfig::parse(&value.config)?;
+        value.check_audio_object(config.audio_object_type)?;
+        Ok(config)
     }
 }
 
@@ -275,6 +298,7 @@ impl TryFrom<&AudioSpecificConfig> for RtpMpeg4Fmtp {
     type Error = RtpMpeg4Error;
     fn try_from(value: &AudioSpecificConfig) -> Result<Self, Self::Error> {
         let mut result = Self::default();
+        result.check_audio_object(value.audio_object_type)?;
         let config = value.to_bytes()?;
         result.config = config;
         Ok(result)

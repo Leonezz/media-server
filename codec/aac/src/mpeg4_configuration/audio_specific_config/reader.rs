@@ -11,16 +11,15 @@ use crate::{
         ga_specific_config::GASpecificConfig, hvxc_specific_config::HvxcSpecificConfig,
         sls_specific_config::SLSSpecificConfig, ssc_specific_config::SSCSpecificConfig,
         structured_audio_specific_config::StructuredAudioSpecificConfig,
-        tts_specific_config::TTSSpecificConfig,
+        tts_specific_config::TTSSpecificConfig, usac_specific_config::UsacConfig,
     },
 };
 
 use super::{
-    AudioSpecificConfig, EpConfig, HierarchicalExtension, PS_SYNC_EXTENSION_TYPE,
+    AudioSpecificConfig, EpConfig, ExpectedOutput, HierarchicalExtension, PS_SYNC_EXTENSION_TYPE,
     SYNC_EXTENSION_TYPE, SYNC_MARKER_BITS, SpecificConfig, SyncExtensionAudioObjectType5,
-    SyncExtensionAudioObjectType22,
-    audio_object_type::AudioObjectType,
-    sampling_frequency_index::{SamplingFrequency, SamplingFrequencyIndex},
+    SyncExtensionAudioObjectType22, audio_object_type::AudioObjectType,
+    sampling_frequency_index::SamplingFrequency, usac_frequency, usac_layout,
 };
 
 impl AudioObjectType {
@@ -58,6 +57,12 @@ impl AudioSpecificConfig {
                 HierarchicalExtension::Sbr(rate)
             };
             audio_object_type = AudioObjectType::decode_bits_cursor(cursor)?;
+            if audio_object_type == AudioObjectType::USAC {
+                return Err(cursor.field_error(
+                    f.audio_object_type_ext,
+                    AACCodecError::InvalidSyntax("unexpected outer extension for USAC"),
+                ));
+            }
             if audio_object_type == AudioObjectType::ERBSAC {
                 extension_channel_configuration =
                     Some(cursor.bits(f.extension_channel_configuration, 4)? as u8);
@@ -66,16 +71,10 @@ impl AudioSpecificConfig {
         } else {
             None
         };
-        let specific_config = cursor.scope(f.specific_config, |c| {
-            SpecificConfig::decode_bits_with_cursor(
-                c,
-                (
-                    audio_object_type,
-                    channel_configuration,
-                    sampling_frequency.index(),
-                ),
-            )
-        })?;
+        let specific_config = SpecificConfig::decode_bits_with_cursor(
+            cursor,
+            (audio_object_type, channel_configuration, sampling_frequency),
+        )?;
         let ep_config = if audio_object_type.has_ep_config() {
             Some(cursor.scope(f.ep_config, EpConfig::decode_bits_cursor)?)
         } else {
@@ -85,7 +84,10 @@ impl AudioSpecificConfig {
         let mut sync_extension_audio_object_type = None;
         let mut sync_extension_audio_object_type5 = None;
         let mut sync_extension_audio_object_type22 = None;
-        if hierarchical_extension.is_none() && cursor.has_bits(16) {
+        if audio_object_type != AudioObjectType::USAC
+            && hierarchical_extension.is_none()
+            && cursor.has_bits(16)
+        {
             let sync_ext = cursor.bits(f.sync_extension_type, SYNC_MARKER_BITS)? as u16;
             sync_extension_type = Some(sync_ext);
             if sync_ext == SYNC_EXTENSION_TYPE {
@@ -124,10 +126,36 @@ impl AudioSpecificConfig {
 impl SpecificConfig {
     pub fn decode_bits_with_cursor<C: BitCursor>(
         cursor: &mut C,
-        header: (AudioObjectType, u8, SamplingFrequencyIndex),
+        header: (AudioObjectType, u8, SamplingFrequency),
     ) -> Result<Self, AACCodecError> {
         let f = &AudioSpecificConfig::F;
-        let (audio_object_type, channel_configuration, sampling_frequency_index) = header;
+        let (audio_object_type, channel_configuration, sampling_frequency) = header;
+        if audio_object_type == AudioObjectType::USAC {
+            // Diagnose invalid outer codes in their own scope. Only the
+            // declared output reaches the nested configuration reader.
+            let hz = usac_frequency(sampling_frequency).map_err(|error| {
+                let field = match sampling_frequency {
+                    SamplingFrequency::Explicit(_) => f.sampling_frequency,
+                    _ => f.sampling_frequency_index,
+                };
+                cursor.field_error(field, error)
+            })?;
+            let layout = usac_layout(channel_configuration)
+                .map_err(|error| cursor.field_error(f.channel_configuration, error))?;
+            return cursor.scope(f.specific_config, |b| {
+                UsacConfig::read(b, Some(ExpectedOutput { hz, layout })).map(Self::Usac)
+            });
+        }
+        cursor.scope(f.specific_config, |b| Self::decode_payload(b, header))
+    }
+
+    fn decode_payload<C: BitCursor>(
+        cursor: &mut C,
+        header: (AudioObjectType, u8, SamplingFrequency),
+    ) -> Result<Self, AACCodecError> {
+        let f = &AudioSpecificConfig::F;
+        let (audio_object_type, channel_configuration, sampling_frequency) = header;
+        let sampling_frequency_index = sampling_frequency.index();
         audio_object_type.check_specific_config()?;
         match audio_object_type {
             AudioObjectType::AACMain
@@ -304,12 +332,12 @@ impl BitDecode for AudioSpecificConfig {
     }
 }
 
-impl BitDecodeWith<(AudioObjectType, u8, SamplingFrequencyIndex)> for SpecificConfig {
+impl BitDecodeWith<(AudioObjectType, u8, SamplingFrequency)> for SpecificConfig {
     type Error = AACCodecError;
 
     fn decode_bits_with<R: BitRead + ?Sized>(
         reader: &mut R,
-        header: (AudioObjectType, u8, SamplingFrequencyIndex),
+        header: (AudioObjectType, u8, SamplingFrequency),
     ) -> Result<Self, Self::Error> {
         Self::decode_bits_with_cursor(&mut BitReadCursor::new(reader), header)
     }

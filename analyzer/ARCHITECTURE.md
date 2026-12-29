@@ -1299,6 +1299,14 @@ track properties if one is indeterminate. A mono downmix does not imply
 mono output. Reject unsupported spatial rendering before exposing the
 downmix as playable audio.
 
+USAC (AOT 42) uses the ASC output clock. Its frame-length code determines
+both core and output samples. The USAC reader checks the enclosing rate
+and any declared speaker layout before reading decoder elements. Zero in
+the outer channel field delegates the mapping to UsacConfig. Preserve the
+distinction between coded, rendered and assigned channels. The AAC raw
+block reader and transport plans require an AAC core even when the ASC
+can be inspected and its output properties are known.
+
 AAC SSR (AOT 3) requires 1024 samples per core frame. With a matching
 configuration the raw reader exposes gain changes for up to three upper
 PQF bands. Each channel has its own controls even in a shared window.

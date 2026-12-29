@@ -4,23 +4,28 @@ use audio_object_type::AudioObjectType;
 use bytes::{Buf, Bytes};
 use sampling_frequency_index::{SamplingFrequency, SamplingFrequencyIndex};
 use wire_codec::{
-    BitDecode, BitEncode, ByteCursor, ByteReader, ByteWriter, InspectValues, MsbBitReader,
-    MsbBitWriter, RefRole, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, BitEncode, ByteCursor, ByteReader, ByteWriter, InspectValues, MsbBitReader,
+    MsbBitWriter, RefRole, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable,
+    WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{AACCodecError, AACCodecResult};
 
 use super::{
-    als_specific_config::ALSSpecificConfig, celp_specific_config::CelpSpecificConfig,
-    dst_specific_config::DSTSpecificConfig, eld_specific_config::ELDSpecificConfig,
+    als_specific_config::ALSSpecificConfig,
+    celp_specific_config::CelpSpecificConfig,
+    dst_specific_config::DSTSpecificConfig,
+    eld_specific_config::ELDSpecificConfig,
     error_protection_specific_config::ErrorProtectionSpecificConfig,
     error_resilient_celp_specific_config::ErrorResilientCelpSpecificConfig,
     error_resilient_hvxc_specific_config::ErrorResilientHvxcSpecificConfig,
-    ga_specific_config::GASpecificConfig, hvxc_specific_config::HvxcSpecificConfig,
-    sls_specific_config::SLSSpecificConfig, ssc_specific_config::SSCSpecificConfig,
+    ga_specific_config::GASpecificConfig,
+    hvxc_specific_config::HvxcSpecificConfig,
+    sls_specific_config::SLSSpecificConfig,
+    ssc_specific_config::SSCSpecificConfig,
     structured_audio_specific_config::StructuredAudioSpecificConfig,
     tts_specific_config::TTSSpecificConfig,
+    usac_specific_config::{ExpectedLayout, ExpectedOutput, LayoutIndex, Speaker, UsacConfig},
 };
 
 pub mod audio_object_type;
@@ -70,6 +75,10 @@ impl HierarchicalExtension {
     doc = "Bit-level AudioSpecificConfig() syntax carrying the object type and decoder configuration."
 )]
 #[wire_transient(
+    byte_alignment,
+    doc = "Alignment at the end of an octet-bounded USAC AudioSpecificConfig."
+)]
+#[wire_transient(
     audio_object_type_ext,
     syntax = "Table 1.20",
     semantics = "1.6.3.2",
@@ -90,7 +99,7 @@ impl HierarchicalExtension {
     sampling_frequency_index,
     semantics = "1.6.3.4",
     values = SamplingFrequencyIndex,
-    doc = "4-bit index selecting the core sampling rate, or 0xF when an explicit 24-bit rate follows."
+    doc = "4-bit index selecting the ASC rate, or 0xF when an explicit 24-bit rate follows."
 )]
 #[wire_transient(
     extension_sampling_frequency_index,
@@ -103,7 +112,7 @@ pub struct AudioSpecificConfig {
     /// Base (or initial extension) MPEG-4 Audio Object Type from GetAudioObjectType().
     #[wire(syntax = "Table 1.20", semantics = "1.6.3.1", values = AudioObjectType)]
     pub audio_object_type: AudioObjectType,
-    /// Core sampling frequency. The explicit 24-bit field is present only after index 0xF.
+    /// The output clock for USAC and the core clock for AAC. Only index 0xF carries an explicit rate.
     #[wire(unit = "Hz", semantics = "1.6.3.3")]
     pub sampling_frequency: SamplingFrequency,
     /// 4-bit predefined channel layout index (1..=7, 11..=14), or 0 when channels are signalled in specific_config.
@@ -155,6 +164,39 @@ pub(crate) const fn indexed_channels(index: u8) -> Option<u8> {
     }
 }
 
+fn usac_frequency(frequency: SamplingFrequency) -> AACCodecResult<u32> {
+    frequency.clock_hz().ok_or(AACCodecError::InvalidSyntax(
+        "invalid outer USAC sampling frequency",
+    ))
+}
+
+// ISO/IEC 14496-3 Table 1.23 shares its assigned layouts with USAC
+// Table 73 except 7.1 Top, which requires an explicit USAC speaker map.
+fn usac_layout(channels: u8) -> AACCodecResult<ExpectedLayout> {
+    use Speaker::*;
+    Ok(match channels {
+        0 => ExpectedLayout::FromConfig,
+        14 => ExpectedLayout::Speakers(&[
+            FrontCenter,
+            FrontLeft,
+            FrontRight,
+            SurroundLeft,
+            SurroundRight,
+            Lfe,
+            TopFrontLeft,
+            TopFrontRight,
+        ]),
+        index if indexed_channels(index).is_some() => {
+            ExpectedLayout::Indexed(LayoutIndex::try_from(index)?)
+        }
+        _ => {
+            return Err(AACCodecError::InvalidSyntax(
+                "reserved outer USAC channel configuration",
+            ));
+        }
+    })
+}
+
 impl AudioSpecificConfig {
     /// Logical storage owned by this configuration, excluding the inline struct.
     pub fn retained_heap_bytes(&self) -> usize {
@@ -172,6 +214,7 @@ impl AudioSpecificConfig {
             SpecificConfig::SLS(sls) => sls.program_config_element.as_ref().map_or(0, pce_bytes),
             SpecificConfig::StructuredAudio(sa) => sa.retained_heap_bytes(),
             SpecificConfig::ELD(eld) => eld.retained_heap_bytes(),
+            SpecificConfig::Usac(config) => config.retained_heap_bytes(),
             SpecificConfig::ALS { config, .. } => {
                 config
                     .chan_pos
@@ -243,10 +286,44 @@ impl AudioSpecificConfig {
         }
     }
 
+    /// USAC carries its own SBR and spatial parameters. The enclosing
+    /// ASC declares the output clock, never a second upsampling stage.
+    fn checked_usac(&self) -> AACCodecResult<Option<&UsacConfig>> {
+        match (&self.specific_config, self.audio_object_type) {
+            (SpecificConfig::Usac(config), AudioObjectType::USAC) => {
+                if self.hierarchical_extension.is_some()
+                    || self.extension_channel_configuration.is_some()
+                    || self.ep_config.is_some()
+                    || self.sync_extension_type.is_some()
+                    || self.sync_extension_audio_object_type.is_some()
+                    || self.sync_extension_audio_object_type5.is_some()
+                    || self.sync_extension_audio_object_type22.is_some()
+                {
+                    return Err(AACCodecError::InvalidSyntax(
+                        "unexpected outer extension for USAC",
+                    ));
+                }
+                ExpectedOutput {
+                    hz: usac_frequency(self.sampling_frequency)?,
+                    layout: usac_layout(self.channel_configuration)?,
+                }
+                .check(config)?;
+                Ok(Some(config))
+            }
+            (SpecificConfig::Usac(_), _) | (_, AudioObjectType::USAC) => Err(
+                AACCodecError::InvalidSyntax("mismatched USAC configuration"),
+            ),
+            _ => Ok(None),
+        }
+    }
+
     /// Output clock signalled by the ASC, independent of decoder support.
     /// Implicit extensions cannot be inferred until the media is decoded.
     pub fn output_sample_rate(&self) -> Option<u32> {
         self.check_ssr().ok()?;
+        if let Some(usac) = self.checked_usac().ok()? {
+            return Some(usac.frequency().hz());
+        }
         let core = self.sampling_frequency.clock_hz()?;
         if let Some(eld) = self.checked_eld().ok()? {
             if self.signals_outer_extension() {
@@ -337,9 +414,14 @@ impl AudioSpecificConfig {
         !matches!(self.sbr_frequency(), Ok(None)) || self.signals_ps() == Some(true)
     }
 
-    /// Declared output channels after parametric stereo or low-delay MPEG Surround.
+    /// Signalled output channels, including spatial decoding. USAC can
+    /// carry additional channels without a speaker assignment.
     pub fn output_channels(&self) -> Option<u8> {
         self.check_ssr().ok()?;
+        if let Some(usac) = self.checked_usac().ok()? {
+            let count = usac.layout().channels();
+            return (count != 0).then_some(count);
+        }
         let core = self.core_channels()?;
         if let Some(eld) = self.checked_eld().ok()? {
             if self.signals_outer_extension() {
@@ -361,6 +443,9 @@ impl AudioSpecificConfig {
     /// Transform length at the core clock, before replication or downscaling.
     pub(crate) fn core_samples_per_frame(&self) -> Option<u32> {
         self.check_ssr().ok()?;
+        if let Some(usac) = self.checked_usac().ok()? {
+            return Some(usac.frame_length().core_samples());
+        }
         let low_delay = |short| if short { 480 } else { 512 };
         Some(match (&self.specific_config, self.audio_object_type) {
             (SpecificConfig::Ga(ga), AudioObjectType::ERAACLD) => low_delay(ga.frame_length_flag),
@@ -376,6 +461,9 @@ impl AudioSpecificConfig {
     /// Implicit extensions keep the core clock until the payload is decoded.
     /// Explicit SBR can double the sample count without changing wall time.
     pub fn output_samples_per_frame(&self) -> Option<u32> {
+        if let Some(usac) = self.checked_usac().ok()? {
+            return Some(usac.frame_length().output_samples());
+        }
         let samples = self.core_samples_per_frame()?;
         // ELD downscaling can reduce the sample count. Divide only
         // after multiplying to preserve an exact fractional clock ratio.
@@ -390,6 +478,9 @@ impl AudioSpecificConfig {
     /// Coded channels before extensions such as parametric stereo. Returns
     /// None when the raw configuration cannot establish a representable count.
     pub fn core_channels(&self) -> Option<u8> {
+        if let Some(usac) = self.checked_usac().ok()? {
+            return u8::try_from(usac.core_channels()).ok();
+        }
         if self.channel_configuration != 0 {
             return indexed_channels(self.channel_configuration);
         }
@@ -403,9 +494,22 @@ impl AudioSpecificConfig {
         }
     }
 
+    // A complete ASC owns the final alignment. Embedded readers must
+    // leave the first bit of the following syntax untouched.
+    fn decode_record(b: &mut impl BitCursor, size: usize) -> AACCodecResult<Self> {
+        let asc = Self::decode_bits_cursor(b)?;
+        if asc.audio_object_type == AudioObjectType::USAC {
+            b.align_byte(Self::F.byte_alignment);
+            if b.has_bits(8) {
+                let trailing = b.available_bits_up_to(size.saturating_mul(8)) / 8;
+                return Err(WireCodecError::TrailingBytes(trailing).into());
+            }
+        }
+        Ok(asc)
+    }
+
     pub fn parse(raw: &[u8]) -> AACCodecResult<Self> {
-        let mut reader = MsbBitReader::new(raw);
-        Self::decode_bits(&mut reader)
+        Self::decode_record(&mut MsbBitReader::new(raw), raw.len())
     }
 
     pub fn to_bytes(&self) -> AACCodecResult<Bytes> {
@@ -421,7 +525,7 @@ impl WireInspect for AudioSpecificConfig {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let rem = cursor.remaining();
-        cursor.msb_bits(Self::F.bits, rem, Self::decode_bits_cursor)
+        cursor.msb_bits(Self::F.bits, rem, |b| Self::decode_record(b, rem))
     }
 }
 
@@ -469,6 +573,7 @@ pub enum SpecificConfig {
     },
     SLS(SLSSpecificConfig),
     ELD(ELDSpecificConfig),
+    Usac(UsacConfig),
     SymbolicMusic(),
     Reserved,
 }

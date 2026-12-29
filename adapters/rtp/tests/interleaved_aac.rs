@@ -22,10 +22,11 @@ fn offer(config: &str, params: &str) -> RtpAdapterResult<RtpTrackSpec> {
 }
 
 fn offer_with_layout(config: &str, layout: &str, params: &str) -> RtpAdapterResult<RtpTrackSpec> {
+    let separator = if params.is_empty() { "" } else { ";" };
     let sdp = Sdp::parse(&format!(
         "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
          m=audio 5004 RTP/AVP 98\r\na=rtpmap:98 mpeg4-generic/48000/2\r\n\
-         a=fmtp:98 streamtype=5;profile-level-id=1;{layout};config={config};{params}\r\n"
+         a=fmtp:98 streamtype=5;profile-level-id=1;{layout};config={config}{separator}{params}\r\n"
     ))
     .unwrap();
     Ok(RtpTrackSpec::select(&sdp.media_description[0])?.unwrap())
@@ -111,6 +112,65 @@ fn audio(output: RtpIngestOutput) -> Vec<(u8, u32, u32, u64)> {
             _ => panic!("expected AAC"),
         })
         .collect()
+}
+
+#[test]
+fn usac_configuration_never_selects_an_aac_packetizer() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::audio::AudioConfig;
+    use rtp_adapter::sdp::RtpMediaParameters;
+
+    let config = "F94643221CC058520020009F704698B800";
+    let bytes = [
+        0xf9, 0x46, 0x43, 0x22, 0x1c, 0xc0, 0x58, 0x52, 0, 0x20, 0, 0x9f, 0x70, 0x46, 0x98, 0xb8, 0,
+    ];
+    let audio = AudioConfig::from(AudioSpecificConfig::parse(&bytes).unwrap());
+    let format = audio.audio_format().unwrap();
+    assert_eq!(format.sample_rate.as_hz(), 48_000);
+    assert_eq!(format.channels.count(), 2);
+    let low_rate = "mode=AAC-lbr;sizeLength=6;indexLength=2;indexDeltaLength=2";
+    // Each SDP must work with an AAC-LC configuration under the same clock.
+    offer("1190", "").unwrap();
+    offer("1190", "constantDuration=1024").unwrap();
+    offer_with_layout("1190", low_rate, "constantDuration=1024").unwrap();
+    for error in [
+        offer(config, "").unwrap_err(),
+        offer(config, "constantDuration=1024").unwrap_err(),
+        offer_with_layout(config, low_rate, "constantDuration=1024").unwrap_err(),
+        RtpMediaParameters::from_audio_config(&audio).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                find_source::<RtpMpeg4Error>(&error),
+                Some(RtpMpeg4Error::IncompatibleFmtp { .. })
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_matching_celp_mode_cannot_bind_an_aac_track() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::{
+        AudioSpecificConfig, audio_object_type::AudioObjectType,
+    };
+    use rtp_formats::codec::mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp;
+    const LAYOUT: &str = "mode=CELP-vbr;sizeLength=6;indexLength=2;indexDeltaLength=2";
+    let params = format!("{LAYOUT};config=419000;constantDuration=480")
+        .parse::<RtpMpeg4Fmtp>()
+        .unwrap();
+    assert_eq!(
+        AudioSpecificConfig::try_from(&params)
+            .unwrap()
+            .audio_object_type,
+        AudioObjectType::CELP
+    );
+    assert!(offer_with_layout("419000", LAYOUT, "constantDuration=480").is_err());
+    let mismatch = offer_with_layout("1190", LAYOUT, "constantDuration=480").unwrap_err();
+    assert!(matches!(
+        find_source::<RtpMpeg4Error>(&mismatch),
+        Some(RtpMpeg4Error::IncompatibleFmtp { .. })
+    ));
 }
 
 #[test]

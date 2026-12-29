@@ -158,7 +158,7 @@ const fn extended(aot: u64, label: &'static str, summary: &'static str) -> Value
 impl AudioObjectType {
     pub(super) fn check_specific_config(self) -> Result<(), AACCodecError> {
         match self {
-            Self::USAC | Self::SAOC | Self::LdMpegSurround | Self::SaocDe | Self::AudioSync => {
+            Self::SAOC | Self::LdMpegSurround | Self::SaocDe | Self::AudioSync => {
                 Err(AACCodecError::UnsupportedAudioObjectType(self.into()))
             }
             _ => Ok(()),
