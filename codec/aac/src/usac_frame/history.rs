@@ -1,8 +1,8 @@
 //! Access-unit continuity is checked before looking up a channel.
 //! Never substitute the first channel for an unresolved second one.
 use super::{
-    ChannelPrefix, CoreElement, CoreMode, Division, Element, Extension, FdChannel, FdTools,
-    FrameElement, FrameEnd, IcsInfo, LpdPrefix, SecondChannel, SpectralWindow, Spectrum,
+    ChannelPrefix, ChannelSlot, CoreElement, CoreMode, Division, Element, Extension, FdChannel,
+    FdTools, FrameElement, FrameEnd, IcsInfo, LpdPrefix, SecondChannel, SpectralWindow, Spectrum,
     UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
 };
 
@@ -101,9 +101,16 @@ impl<'a> FrameContext<'a> {
         }
     }
 
+    pub(super) fn sbr(self, index: usize) -> Option<super::SbrParameters> {
+        let FrameElement::Channel { sbr: Some(sbr), .. } = self.previous.get(index)? else {
+            return None;
+        };
+        sbr.update.parameters()
+    }
+
     pub(super) fn core(self, index: usize) -> CoreContext<'a> {
         let previous = match self.previous.get(index) {
-            Some(FrameElement::Core(c)) => Some(&c.element),
+            Some(FrameElement::Channel { core, .. }) => Some(&core.element),
             _ => None,
         };
         CoreContext {
@@ -186,6 +193,30 @@ impl ChannelPrefix {
     }
 }
 
+impl FrameElement {
+    fn matches_slot(&self, slot: &Element) -> bool {
+        let (core, sbr) = match self {
+            Self::Extension(ext) => {
+                return matches!(slot, Element::Extension(e)
+                if e.usac_ext_element_type == ext.kind);
+            }
+            Self::Channel { core, sbr } => (core, sbr),
+        };
+        let channel = match (slot, &core.element) {
+            (Element::Single(ch), CoreElement::Single(_)) => ChannelSlot::Single(ch),
+            (Element::Lfe, CoreElement::Lfe(_)) => ChannelSlot::Lfe,
+            (Element::Pair(pair), CoreElement::Pair { second, .. })
+                if (slot.core_channels() == 2) == second.is_some() =>
+            {
+                ChannelSlot::Pair(pair)
+            }
+            _ => return false,
+        };
+        sbr.as_ref()
+            .is_none_or(|previous| Some(previous.slot) == channel.sbr())
+    }
+}
+
 impl UsacFrame {
     fn compatible_slots(&self, config: &UsacConfig) -> &[FrameElement] {
         if self.core_frame_length != config.frame_length() {
@@ -206,24 +237,10 @@ impl UsacFrame {
         {
             return &[];
         }
-        let compatible =
-            slots
-                .iter()
-                .zip(&self.elements)
-                .all(|(slot, entry)| match (slot, entry) {
-                    (Element::Extension(e), FrameElement::Extension(v)) => {
-                        e.usac_ext_element_type == v.kind
-                    }
-                    (_, FrameElement::Core(v)) => match (slot, &v.element) {
-                        (Element::Single(_), CoreElement::Single(_))
-                        | (Element::Lfe, CoreElement::Lfe(_)) => true,
-                        (Element::Pair(_), CoreElement::Pair { second, .. }) => {
-                            (slot.core_channels() == 2) == second.is_some()
-                        }
-                        _ => false,
-                    },
-                    _ => false,
-                });
+        let compatible = slots
+            .iter()
+            .zip(&self.elements)
+            .all(|(slot, entry)| entry.matches_slot(slot));
         if compatible { &self.elements } else { &[] }
     }
 }

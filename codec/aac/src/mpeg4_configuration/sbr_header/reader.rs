@@ -1,8 +1,29 @@
-use wire_codec::{BitCursor, BitDecode, BitRead, BitReadCursor, WireCodecError};
+use wire_codec::{BitCursor, BitDecode, BitRead, BitReadCursor, FieldSpec, WireCodecError};
 
 use crate::errors::AACCodecError;
 
 use super::{BsHeaderExtra1, BsHeaderExtra2, SbrHeader};
+
+// The two presence bits precede both groups in AAC, USAC configuration
+// and in-band USAC headers. Omitted groups reset to their specified defaults.
+pub(crate) fn read_header_extras(
+    b: &mut impl BitCursor,
+    flag1: FieldSpec,
+    flag2: FieldSpec,
+    group1: FieldSpec,
+    group2: FieldSpec,
+) -> Result<(Option<BsHeaderExtra1>, Option<BsHeaderExtra2>), WireCodecError> {
+    let first = b.bit(flag1)?;
+    let second = b.bit(flag2)?;
+    Ok((
+        first
+            .then(|| b.scope(group1, BsHeaderExtra1::decode_bits_cursor))
+            .transpose()?,
+        second
+            .then(|| b.scope(group2, BsHeaderExtra2::decode_bits_cursor))
+            .transpose()?,
+    ))
+}
 
 impl BitDecode for BsHeaderExtra1 {
     type Error = AACCodecError;
@@ -63,18 +84,13 @@ impl SbrHeader {
         let bs_stop_freq = b.u8_bits(f.bs_stop_freq, 4)?;
         let bs_xover_band = b.u8_bits(f.bs_xover_band, 3)?;
         let bs_reserved = b.u8_bits(f.bs_reserved, 2)?;
-        let bs_header_extra_1 = b.bit(f.bs_header_extra_1)?;
-        let bs_header_extra_2 = b.bit(f.bs_header_extra_2)?;
-        let extra1 = if bs_header_extra_1 {
-            Some(b.scope(f.extra1, BsHeaderExtra1::decode_bits_cursor)?)
-        } else {
-            None
-        };
-        let extra2 = if bs_header_extra_2 {
-            Some(b.scope(f.extra2, BsHeaderExtra2::decode_bits_cursor)?)
-        } else {
-            None
-        };
+        let (extra1, extra2) = read_header_extras(
+            b,
+            f.bs_header_extra_1,
+            f.bs_header_extra_2,
+            f.extra1,
+            f.extra2,
+        )?;
         Ok(Self {
             bs_amp_res,
             bs_start_freq,

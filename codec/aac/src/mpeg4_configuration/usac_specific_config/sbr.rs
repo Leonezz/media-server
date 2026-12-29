@@ -1,4 +1,4 @@
-use super::super::sbr_header::{BsHeaderExtra1, BsHeaderExtra2};
+use super::super::sbr_header::{BsHeaderExtra1, BsHeaderExtra2, reader::read_header_extras};
 use crate::errors::AACCodecResult;
 use wire_codec::{BitCursor, BitEncode, BitWrite, WireSchema};
 
@@ -60,17 +60,18 @@ impl DefaultHeader {
         let f = &Self::F;
         let dflt_start_freq = b.u8_bits(f.dflt_start_freq, 4)?;
         let dflt_stop_freq = b.u8_bits(f.dflt_stop_freq, 4)?;
-        let group1 = b.bit(f.dflt_header_extra1)?;
-        let group2 = b.bit(f.dflt_header_extra2)?;
+        let (extra1, extra2) = read_header_extras(
+            b,
+            f.dflt_header_extra1,
+            f.dflt_header_extra2,
+            f.extra1,
+            f.extra2,
+        )?;
         Ok(Self {
             dflt_start_freq,
             dflt_stop_freq,
-            extra1: group1
-                .then(|| b.scope(f.extra1, BsHeaderExtra1::decode_bits_cursor))
-                .transpose()?,
-            extra2: group2
-                .then(|| b.scope(f.extra2, BsHeaderExtra2::decode_bits_cursor))
-                .transpose()?,
+            extra1,
+            extra2,
         })
     }
 

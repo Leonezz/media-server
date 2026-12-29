@@ -2857,6 +2857,53 @@ fn a_cold_dependent_usac_sample_retains_its_clock_and_undecoded_spectrum() {
 }
 
 #[test]
+fn usac_sbr_controls_keep_sample_offsets_and_isolate_a_bad_pvc_mode() {
+    use wire_codec::{BitHit, BitPos, NodeStatus};
+    // A 48 kHz mono, 2:1 SBR ASC and a zero-band FD core followed by
+    // a libxaac PVC mode 2 payload. Its in-band header ends at bit 45.
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0x00, 0xbb, 0x60];
+    let raw = [
+        0x80, 0x00, 0x04, 0x13, 0x6e, 0x71, 0x48, 0x00, 0x90, 0xdd, 0xae, 0x00,
+    ];
+    let mut invalid = raw;
+    invalid[3] = 0x1b; // Reserved mode 3 at bits 27..29.
+    let bytes = audio_file(aac_entry(1, asc), &[(&invalid, 2048), (&raw, 2048)], |_| {});
+    let s = analyzer_inputs::Inputs::from_bytes("esbr.m4a", bytes, None).unwrap();
+    let ids = s.track_frames(TrackId(0));
+    let damaged = s.frame(ids[1]).unwrap();
+    assert!(damaged.is_corrupted);
+    let stack = s.resolve_lineage(EntityAnchor::Frame(damaged.id));
+    let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let bad = view.tree.find_by_path("sbr_info.bs_pvc_mode").unwrap();
+    assert_eq!(bad.status, NodeStatus::Invalid);
+    assert_eq!(view.tree.diagnostics[0].node_id, bad.id);
+    let good = s.frame(ids[2]).unwrap();
+    assert!(!good.is_corrupted);
+    assert_eq!(s.mp4_record(good.id).unwrap().clock().unwrap().dts, 2048);
+    for anchor in [
+        EntityAnchor::SubUnit(good.sub_units[0]),
+        EntityAnchor::Frame(good.id),
+    ] {
+        let stack = s.resolve_lineage(anchor);
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        assert_eq!(view.raw_bytes.as_ref(), &raw);
+        for (field, start, end) in [
+            ("sbr_info.bs_pvc_mode", 27, 29),
+            ("sbr_header.bs_start_freq", 30, 34),
+            ("patching[0].sbr_pitch_in_bins", 48, 55),
+            ("sbr_data", 55, 96),
+        ] {
+            let n = view.tree.find_by_path(field).unwrap();
+            let pos = BitPos::from_total_bits(0, start);
+            assert_eq!(n.span.start, pos);
+            assert_eq!(n.span.end, BitPos::from_total_bits(0, end));
+            assert_eq!(view.tree.node_at_bit(pos), BitHit::Node(n.id));
+        }
+    }
+}
+
+#[test]
 fn a_truncated_usac_extension_does_not_poison_the_next_sample() {
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
