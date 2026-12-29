@@ -1,7 +1,7 @@
 //! One externally bounded sample at a time. Bind the entire prefix and
 //! suffix before reconstruction. A failed sample cannot activate a VOL,
 //! discard the previous group, or end the sequence.
-use super::{DecodedFrame, Decoder, history::Origin};
+use super::{DecodedFrame, Decoder, FrameSource, history::Origin};
 use crate::{
     VideoError, VideoResult,
     error::unsupported,
@@ -12,6 +12,7 @@ use crate::{
 };
 use bytes::Bytes;
 use wire_codec::WireDecodeWith;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 #[derive(Debug)]
 struct Active {
@@ -105,7 +106,7 @@ impl SampleDecoder {
         }
 
         let mut replacement = unit
-            .resets_references()
+            .configuration_changed()
             .then(|| Active::new(unit.configuration().clone()))
             .transpose()?;
         let active = replacement
@@ -114,7 +115,16 @@ impl SampleDecoder {
             .ok_or(VideoError::Missing {
                 syntax: "video_object_layer",
             })?;
-        let result = apply(&mut active.decoder, &unit, cancelled)?;
+        let result = match apply(&mut active.decoder, &unit, cancelled) {
+            Err(error @ (VideoError::Cancelled | VideoError::MissingReference { .. })) => {
+                return Err(error);
+            }
+            result => result.ctx(VideoError::Unit, |error| {
+                let index = unit.plane_index();
+                let offset = unit.plane_range().start;
+                frame!("mpeg_video.unit", index, offset).with_reason(error.diagnostic())
+            })?,
+        };
         if unit.next_configuration().is_none() {
             self.active = None;
         } else if replacement.is_some() {
@@ -136,6 +146,7 @@ impl Decoder {
         // The bounded VOP decoder sees only the suffix. Return the header
         // from the same syntax reader positioned in the complete sample.
         frame.header = unit.plane().clone();
+        frame.source = FrameSource::Sample(unit.configuration().clone());
         Ok(frame)
     }
 }

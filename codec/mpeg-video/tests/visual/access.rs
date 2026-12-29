@@ -49,6 +49,7 @@ fn repeated_headers_preserve_the_open_group_but_closed_or_broken_groups_reset_it
             assert_eq!(gov.closed_gov, flags & 2 != 0);
             assert_eq!(gov.broken_link, flags & 1 != 0);
             assert_eq!(plan.resets_references(), flags != 0);
+            assert_eq!(plan.starts_layer(), !leading.is_empty());
             assert_eq!(plan.next_configuration(), Some(&previous));
         }
     }
@@ -60,6 +61,7 @@ fn repeated_headers_preserve_the_open_group_but_closed_or_broken_groups_reset_it
         let headers = check(raw, previous.context()).0;
         let plan = AccessUnit::plan(&headers, Some(&previous)).unwrap();
         assert_eq!(plan.plane().vop_coding_type, kind);
+        assert!(!plan.starts_layer());
         assert_eq!(plan.plane_index(), 0);
         assert!(!plan.resets_references());
     }

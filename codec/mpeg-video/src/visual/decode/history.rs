@@ -40,6 +40,7 @@ impl Vectors {
 pub(super) struct Origin {
     group: Option<Group>,
     starts_layer: bool,
+    reset_references: bool,
 }
 
 impl From<&AccessUnit<'_>> for Origin {
@@ -47,6 +48,7 @@ impl From<&AccessUnit<'_>> for Origin {
         Self {
             group: unit.group().copied(),
             starts_layer: unit.starts_layer(),
+            reset_references: unit.resets_references(),
         }
     }
 }
@@ -74,6 +76,7 @@ pub(super) enum Update {
     Reference {
         base: u64,
         ticks: u64,
+        reset_references: bool,
         vectors: Vectors,
         period: Option<NonZeroU64>,
     },
@@ -100,6 +103,8 @@ impl History {
         let seconds = (u64::from(group.time_code_hours) * 60 + u64::from(group.time_code_minutes))
             * 60
             + u64::from(group.time_code_seconds);
+        // Group time codes carry no day count. Interpret a smaller
+        // second of day as a rollover on this continuous timeline.
         let advance = (seconds + DAY - whole % DAY) % DAY;
         (whole * rate)
             .checked_add(advance * rate)
@@ -141,15 +146,22 @@ impl History {
         Ok(Update::Reference {
             base,
             ticks,
+            reset_references: origin.reset_references,
             vectors,
             period: self.period(origin),
         })
     }
 
+    fn backward(&self) -> VideoResult<&Window> {
+        self.window.as_ref().ok_or(VideoError::MissingReference {
+            direction: Direction::Backward,
+        })
+    }
+
     // A seek starting at an open group's I picture may skip leading
-    // B-VOPs without the previous group's last anchor.
+    // B-VOPs without the previous group's last anchor. It still needs I.
     pub(super) fn advance_b(&mut self, plane: &Plane, origin: Origin) -> VideoResult<()> {
-        self.period = if self.window.as_ref().and_then(|w| w.past.as_ref()).is_some() {
+        self.period = if self.backward()?.past.is_some() {
             let prefix = Prefix {
                 coding: plane.vop_coding_type,
                 seconds: plane.modulo_time_base,
@@ -163,9 +175,7 @@ impl History {
     }
 
     pub(super) fn between(&self, prefix: Prefix, origin: Origin) -> VideoResult<Between<'_>> {
-        let window = self.window.as_ref().ok_or(VideoError::MissingReference {
-            direction: Direction::Backward,
-        })?;
+        let window = self.backward()?;
         let past = window.past.as_ref().ok_or(VideoError::MissingReference {
             direction: Direction::Forward,
         })?;
@@ -190,12 +200,17 @@ impl History {
             Update::Reference {
                 base,
                 ticks,
+                reset_references,
                 vectors,
                 period,
             } => {
                 self.period = period;
                 self.window = Some(Window {
-                    past: self.window.take().map(|w| w.latest),
+                    past: self
+                        .window
+                        .take()
+                        .filter(|_| !reset_references)
+                        .map(|w| w.latest),
                     latest: Anchor {
                         image: Arc::clone(image),
                         ticks,

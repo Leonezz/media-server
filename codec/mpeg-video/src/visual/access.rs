@@ -83,7 +83,7 @@ pub struct AccessUnit<'a> {
     index: usize,
     range: &'a Range<usize>,
     starts_layer: bool,
-    reset: bool,
+    configuration_changed: bool,
     ended: bool,
 }
 
@@ -133,8 +133,7 @@ impl<'a> AccessUnit<'a> {
         input.finish()?;
         // Repeated, identical in-band headers are common on open groups.
         // Their leading B pictures can still use the preceding reference.
-        let reset =
-            current != Some(&configuration) || group.is_some_and(|g| g.closed_gov || g.broken_link);
+        let configuration_changed = current != Some(&configuration);
         Ok(Self {
             configuration,
             group,
@@ -142,7 +141,7 @@ impl<'a> AccessUnit<'a> {
             index,
             range: &unit.range,
             starts_layer,
-            reset,
+            configuration_changed,
             ended,
         })
     }
@@ -168,8 +167,12 @@ impl<'a> AccessUnit<'a> {
     pub fn starts_layer(&self) -> bool {
         self.starts_layer
     }
+    /// Only a different configuration needs a replacement decoder.
+    pub fn configuration_changed(&self) -> bool {
+        self.configuration_changed
+    }
     pub fn resets_references(&self) -> bool {
-        self.reset
+        self.configuration_changed || self.group.is_some_and(|g| g.closed_gov || g.broken_link)
     }
     /// Apply only if the entire sample was accepted.
     pub fn next_configuration(&self) -> Option<&Configuration> {
