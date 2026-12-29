@@ -119,7 +119,7 @@ fn candidate(a: Option<Vector>, b: Option<Vector>, c: Option<Vector>) -> Vector 
 }
 
 impl Motion {
-    /// ISO/IEC 14496-2 §7.6.5. Chroma always uses half-sample units.
+    /// ISO/IEC 14496-2 §§7.6.5 and 7.7. Chroma always uses half-sample units.
     /// Convert each quarter-sample displacement *before* summing four
     /// vectors. Truncating the sum instead changes small signed offsets.
     pub(super) fn chroma(self, precision: LumaPrecision) -> Self {
@@ -139,8 +139,11 @@ impl Motion {
             } => Self::Fields {
                 references,
                 vectors: vectors.map(|v| {
-                    // Vertical field positions address alternate lines.
-                    // The signed shift keeps -1/4 on the preceding line.
+                    // Field vectors here are in field lines. The reference
+                    // model scales y in frame lines and drops the low bit
+                    // when stepping by two rows (mvLookupUV, motionCompFieldUV).
+                    // In field units this floors before chroma rounding:
+                    // -1 quarter luma step gives -1 half chroma step, +1 gives 0.
                     match precision {
                         LumaPrecision::Half => v,
                         LumaPrecision::Quarter => Vector {
@@ -285,6 +288,37 @@ mod tests {
                 vectors: [Vector { x: 0, y: -1 }, Vector::ZERO],
             }
         );
+    }
+
+    #[test]
+    fn vertical_quarter_field_offsets_keep_the_field_phase_before_rounding() {
+        let references = FieldReferences {
+            forward_top_field_reference: true,
+            forward_bottom_field_reference: false,
+        };
+        // One chroma field line spans eight quarter luma field steps.
+        // The reference model's frame-line rounding followed by field
+        // addressing gives these half-chroma offsets within each period.
+        let phase = [0, 0, 1, 1, 1, 1, 1, 1];
+        for y in -1024i32..1024 {
+            let offsets = [y, -1 - y];
+            let fields = Motion::Fields {
+                references,
+                vectors: offsets.map(|y| Vector { x: 0, y }),
+            };
+            let expected = offsets.map(|dy| Vector {
+                x: 0,
+                y: 2 * dy.div_euclid(8) + phase[dy.rem_euclid(8) as usize],
+            });
+            assert_eq!(
+                fields.chroma(LumaPrecision::Quarter),
+                Motion::Fields {
+                    references,
+                    vectors: expected
+                },
+                "dy={y}"
+            );
+        }
     }
 
     #[test]

@@ -214,12 +214,30 @@ fn quarter_sample_uses_the_whole_motion_block_and_clips_between_passes() {
 }
 
 #[test]
+fn whole_sample_quarter_vectors_can_move_in_both_directions() {
+    let vol = b"\0\0\x01\x20\x08\xd4\x8d\x88\x00\x45\x01\x04\x02\x14\x38\x3f";
+    for (code, edge) in [(0b0000110, 7), (0b0000111, 9)] {
+        let mut d = decoder(vol);
+        d.decode(FIRST, || false).unwrap();
+        let mut bits = prefix(1, false);
+        bits.extend([(4, 0b0111), (7, code), (1, 1), (1, 1)]);
+        let raw = syntax(0xb6, &bits);
+        let frame = d.decode(&raw[..], || false).unwrap();
+        for row in frame.visible_rows(Luma) {
+            assert!(row[..edge].iter().all(|&y| y == 128));
+            assert!(row[edge..].iter().all(|&y| y == 32));
+        }
+    }
+}
+
+const FIELD_VOL: &[u8] = b"\0\0\x01\x20\x08\xd4\x8d\x88\x00\x45\x01\x04\x02\x1c\x38\x3f";
+
+#[test]
 fn field_quarter_sample_has_no_mirror_at_column_eight() {
     // Same step edge as FIRST, interlaced with a +1/4 offset on both
     // fields. ISO/IEC 14496-2 §7.6.2.2 uses one 16x8 support per field.
     // FFmpeg 09108af8 and a direct eight-tap sum agree at the edge.
-    let vol = b"\0\0\x01\x20\x08\xd4\x8d\x88\x00\x45\x01\x04\x02\x1c\x38\x3f";
-    let mut d = decoder(vol);
+    let mut d = decoder(FIELD_VOL);
     d.decode(
         &b"\0\0\x01\xb6\x11\x80\x71\x98\x27\xdb\xf8\xcd\xb7\xef"[..],
         || false,
@@ -230,5 +248,49 @@ fn field_quarter_sample_has_no_mirror_at_column_eight() {
         .unwrap();
     for row in frame.visible_rows(Luma) {
         assert_eq!(row[4..11], [130, 125, 134, 104, 26, 35, 31]);
+    }
+}
+
+#[test]
+fn field_quarter_vectors_use_vertical_field_units_for_all_three_planes() {
+    // FFmpeg 32x16: a luma step at y=8 and two opposite chroma ramps.
+    // Top predicts from bottom with a negative displacement, bottom
+    // from top with a positive displacement. The right MB is skipped.
+    let initial = b"\x00\x00\x01\xb6\x11\x80\x6c\x60\x4e\xb0\x32\xcc\
+        \x31\x07\x81\xff\x14\x18\x56\x78\x3c\x0c\x09\xe0\
+        \xc4\x81\x53\x19\xb6\xf0\x78\x1f\xf1\x41\x85\x78\
+        \x3c\x0c\x09\xe0\xc4\x81\x53";
+    for (raw, y, cb, cr) in [
+        (
+            &b"\0\0\x01\xb6\x55\xbc\x52\xfa\x0f\x06\xbf"[..], // -7, +7
+            [
+                30, 35, 30, 21, 28, 143, 35, 190, 21, 176, 68, 183, 190, 180, 176, 180,
+            ],
+            [110, 121, 119, 140, 141, 160, 159, 176],
+            [181, 168, 167, 141, 142, 116, 116, 96],
+        ),
+        (
+            &b"\0\0\x01\xb6\x55\xbc\x52\xfa\xea"[..], // -1, +1
+            [
+                30, 28, 28, 35, 35, 21, 21, 68, 143, 190, 190, 176, 176, 183, 183, 180,
+            ],
+            [115, 110, 130, 131, 150, 149, 170, 171],
+            [174, 181, 155, 154, 129, 128, 103, 103],
+        ),
+    ] {
+        let mut d = decoder(FIELD_VOL);
+        let source = d.decode(&initial[..], || false).unwrap();
+        let result = d.decode(raw, || false).unwrap();
+        for (plane, expected) in [(Luma, &y[..]), (Cb, &cb[..]), (Cr, &cr[..])] {
+            let rows = result.visible_rows(plane).zip(source.visible_rows(plane));
+            for ((row, original), &sample) in rows.zip(expected) {
+                let (predicted, skipped) = row.split_at(row.len() / 2);
+                assert!(
+                    predicted.iter().all(|&v| v == sample),
+                    "{plane:?} expected {sample}, got {predicted:?}"
+                );
+                assert_eq!(skipped, &original[predicted.len()..]);
+            }
+        }
     }
 }
