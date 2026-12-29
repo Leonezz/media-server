@@ -756,6 +756,10 @@ impl RenameRule {
 ///   clause = "Table 1")]`. Give variants numeric or literal text `value` keys,
 ///   inclusive `range` keys or explicit numeric Rust discriminants. Rust variant
 ///   order is never used to infer a wire code.
+/// - For a closed numeric enum, put `#[inspect(reserved = 0, reserved = 5..=7)]`
+///   on the enum to label rejected codes in its table. This does not change
+///   parsing or create variants. Use a variant with `status = reserved` when
+///   the format permits preserving the original code.
 #[proc_macro_derive(InspectLabel, attributes(inspect))]
 pub fn derive_inspect_label(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -814,8 +818,9 @@ mod tests {
         let code = forwarded(quote!(1));
         let range = forwarded(quote!(2..=5));
         let status = forwarded(quote!(reserved));
+        let rejected = forwarded(quote!(6..=8));
         let table = parse_quote! {
-            #[inspect(table = "events", spec = #spec, clause = #clause)]
+            #[inspect(table = "events", spec = #spec, clause = #clause, reserved = #rejected)]
             enum Event {
                 #[inspect(value = #code)] Start,
                 #[inspect(range = #range, status = #status)] Reserved(u8),
@@ -831,6 +836,51 @@ mod tests {
             }
         };
         values::expand_inspect_label(&table).unwrap();
+    }
+
+    #[test]
+    fn closed_code_reservations_require_a_table_and_numeric_literals() {
+        for (input, message) in [
+            (
+                parse_quote!(
+                    #[inspect(reserved = 1)]
+                    enum E {
+                        A = 0,
+                    }
+                ),
+                "require an inspect table",
+            ),
+            (
+                parse_quote!(
+                    #[inspect(table = "e", reserved = "other")]
+                    enum E {
+                        A = 0,
+                    }
+                ),
+                "integer literal",
+            ),
+            (
+                parse_quote!(
+                    #[inspect(table="e",reserved=1..4)]
+                    enum E {
+                        A = 0,
+                    }
+                ),
+                "inclusive range",
+            ),
+            (
+                parse_quote!(
+                    #[inspect(table="e",reserved=4..=1)]
+                    enum E {
+                        A = 0,
+                    }
+                ),
+                "inclusive range",
+            ),
+        ] {
+            let error = values::expand_inspect_label(&input).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[test]

@@ -73,6 +73,14 @@
 //!     #[inspect(value = 3)] Other,
 //! }
 //! ```
+//!
+//! A table-only reservation cannot overlap a constructible variant.
+//!
+//! ```compile_fail
+//! #[derive(wire_codec::InspectLabel)]
+//! #[inspect(table = "demo.closed", reserved = 3..=7)]
+//! enum Closed { Start = 3 }
+//! ```
 
 use std::borrow::Cow;
 
@@ -478,6 +486,28 @@ impl NodeSemantics {
 mod tests {
     use super::*;
     use crate::{InspectLabel, WireSchema};
+
+    #[derive(InspectLabel)]
+    #[inspect(reserved = 5..=7, table = "test.closed", reserved = 0)]
+    enum Closed {
+        First = 1,
+        Last = 4,
+    }
+
+    #[test]
+    fn closed_numeric_tables_explain_reserved_codes_without_adding_variants() {
+        let table = Closed::TABLE;
+        for code in [0, 5, 6, 7] {
+            let info = table.lookup(code).unwrap();
+            assert_eq!(info.status, ValueStatus::Reserved);
+            assert_eq!(info.label, "Reserved");
+        }
+        assert_eq!(table.lookup(1), Closed::First.value_info());
+        assert_eq!(table.lookup(4), Closed::Last.value_info());
+        assert_eq!(table.lookup(1).unwrap().status, ValueStatus::Assigned);
+        assert_eq!(table.lookup(2), None);
+        assert_eq!(table.lookup(8), None);
+    }
 
     #[derive(InspectLabel)]
     #[inspect(table = "test.media_kind")]
