@@ -20,7 +20,7 @@ const PAIR: &[u8] = &[
     0x02, 0x10, 0x84, 0x38,
 ];
 
-fn unprotected(blocks: &[&[u8]], index: u8, layout: u8) -> Bytes {
+pub(super) fn unprotected(blocks: &[&[u8]], index: u8, layout: u8) -> Bytes {
     let len = 7 + blocks.iter().map(|x| x.len()).sum::<usize>();
     let mut data = vec![
         0xff,

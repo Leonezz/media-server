@@ -235,10 +235,9 @@ fn short_windows_and_other_profiles_do_not_consume_a_main_mask() {
     assert!(lc.tree.find_by_path("predictor_data").is_none());
     let ssr = AudioSpecificConfig::parse(&[0x19, 0x88]).unwrap();
     assert!(RawInspector::try_new(&ssr).is_ok());
-    assert!(matches!(
-        AacCoreConfig::try_from(&ssr),
-        Err(AacCoreConfigError::Profile)
-    ));
+    let core = AacCoreConfig::try_from(&ssr).unwrap();
+    assert!(core.is_ssr());
+    assert!(core.needs_ordered_replay());
     let ltp = AudioSpecificConfig::parse(&[0x21, 0x88]).unwrap();
     assert!(RawInspector::try_new(&ltp).is_ok());
     let core = AacCoreConfig::try_from(&ltp).unwrap();

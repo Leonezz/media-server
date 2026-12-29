@@ -127,14 +127,20 @@ pub struct MatrixMixdownIdx {
 )]
 #[wire_transient(
     num_valid_cc_elements,
+    reference(spec = media_standards::ISO_13818_7_2004, clause = "7.1.3", role = constraint),
+    note = "Must be zero in MPEG-2 AAC SSR.",
     doc = "4-bit count of valid coupling channel elements (CCE)."
 )]
 #[wire_transient(
     mono_mixdown_present,
+    reference(spec = media_standards::ISO_13818_7_2004, clause = "7.1.3", role = constraint),
+    note = "Must be zero in MPEG-2 AAC SSR.",
     doc = "1-bit flag indicating a dedicated mono mixdown SCE is signalled."
 )]
 #[wire_transient(
     stereo_mixdown_present,
+    reference(spec = media_standards::ISO_13818_7_2004, clause = "7.1.3", role = constraint),
+    note = "Must be zero in MPEG-2 AAC SSR.",
     doc = "1-bit flag indicating a dedicated stereo mixdown CPE is signalled."
 )]
 #[wire_transient(

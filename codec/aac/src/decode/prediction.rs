@@ -5,7 +5,7 @@
 mod ltp;
 mod main;
 
-use super::{AacCoreConfig, ChannelEvidence, DecodeError, Decoder, Overlap, SynthesisMode};
+use super::{AacCoreConfig, ChannelEvidence, DecodeError, Decoder, Origin, Overlap, SynthesisMode};
 
 pub(super) use main::MissingLines;
 
@@ -23,12 +23,6 @@ impl std::fmt::Display for PredictionSource {
             Self::Coupling(tag) => write!(f, "coupling element {tag}"),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Origin {
-    StreamStart,
-    AfterLoss,
 }
 
 /// Independent coupling has a separate lifetime per instance tag.
@@ -49,7 +43,7 @@ impl History {
         if config.is_main() {
             Self::Main(main::History::new(origin))
         } else if config.is_ltp() {
-            Self::Ltp(ltp::History::new(origin))
+            Self::Ltp(ltp::History::default())
         } else {
             Self::Inactive
         }
@@ -66,7 +60,9 @@ impl<'a> Update<'a> {
     pub(super) fn new(decoder: &'a Decoder, mode: SynthesisMode) -> Self {
         match &decoder.predictors {
             History::Inactive => Self::Inactive,
-            History::Main(previous) => Self::Main(main::Update::new(decoder.config, previous)),
+            History::Main(previous) => {
+                Self::Main(main::Update::new(decoder.config, previous, decoder.origin))
+            }
             History::Ltp(previous) => Self::Ltp(ltp::Update::new(previous, decoder, mode)),
         }
     }

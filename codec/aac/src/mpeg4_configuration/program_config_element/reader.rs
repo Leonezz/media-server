@@ -1,7 +1,7 @@
 use wire_codec::{BitCursor, BitDecode, BitRead, BitReadCursor};
 
 use crate::{
-    errors::AACCodecError,
+    errors::AACCodecError, mpeg4_configuration::AacVersion,
     mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex,
 };
 
@@ -82,6 +82,13 @@ impl BitDecode for ProgramConfigElement {
 
 impl ProgramConfigElement {
     pub(crate) fn decode_bits_cursor(b: &mut impl BitCursor) -> Result<Self, AACCodecError> {
+        Self::decode_for(b, AacVersion::Mpeg4)
+    }
+
+    pub(crate) fn decode_for(
+        b: &mut impl BitCursor,
+        version: AacVersion,
+    ) -> Result<Self, AACCodecError> {
         let f = &Self::F;
         let element_instance_tag = b.u8_bits(f.element_instance_tag, 4)?;
         let object_type: ObjectType = b.u8_bits(f.object_type, 2)?.try_into()?;
@@ -93,13 +100,34 @@ impl ProgramConfigElement {
         let num_lfe_channel_elements = b.u8_bits(f.num_lfe_channel_elements, 2)?;
         let num_assoc_data_elements = b.u8_bits(f.num_assoc_data_elements, 3)?;
         let num_valid_cc_elements = b.u8_bits(f.num_valid_cc_elements, 4)?;
+        // ISO/IEC 13818-7 §7.1.3. Check each declaration while the
+        // cursor still points at the field, before reading its payload.
+        let restricted = version == AacVersion::Mpeg2 && object_type == ObjectType::AACSSR;
+        if restricted && num_valid_cc_elements != 0 {
+            return Err(b.field_error(
+                f.num_valid_cc_elements,
+                AACCodecError::InvalidSyntax("coupling channels in MPEG-2 AAC SSR"),
+            ));
+        }
         let mono_mixdown_present = b.bit(f.mono_mixdown_present)?;
+        if restricted && mono_mixdown_present {
+            return Err(b.field_error(
+                f.mono_mixdown_present,
+                AACCodecError::InvalidSyntax("mono mixdown in MPEG-2 AAC SSR"),
+            ));
+        }
         let mono_mixdown_element_number = if mono_mixdown_present {
             Some(b.u8_bits(f.mono_mixdown_element_number, 4)?)
         } else {
             None
         };
         let stereo_mixdown_present = b.bit(f.stereo_mixdown_present)?;
+        if restricted && stereo_mixdown_present {
+            return Err(b.field_error(
+                f.stereo_mixdown_present,
+                AACCodecError::InvalidSyntax("stereo mixdown in MPEG-2 AAC SSR"),
+            ));
+        }
         let stereo_mixdown_element_number = if stereo_mixdown_present {
             Some(b.u8_bits(f.stereo_mixdown_element_number, 4)?)
         } else {

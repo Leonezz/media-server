@@ -15,3 +15,11 @@ pub mod sls_specific_config;
 pub mod ssc_specific_config;
 pub mod structured_audio_specific_config;
 pub mod tts_specific_config;
+
+/// Raw blocks use the version of the enclosing configuration. Only ADTS
+/// explicitly selects MPEG-2. An MPEG-4 AudioSpecificConfig implies MPEG-4.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AacVersion {
+    Mpeg2,
+    Mpeg4,
+}

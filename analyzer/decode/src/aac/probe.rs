@@ -71,7 +71,7 @@ fn plot(label: &str, axis: &'static str, unit: &'static str, values: Vec<f32>) -
     }
 }
 
-fn prediction_fields(ch: &ChannelEvidence, fields: &mut Vec<(&'static str, String)>) {
+fn channel_tool_fields(ch: &ChannelEvidence, fields: &mut Vec<(&'static str, String)>) {
     if let Some(p) = ch.prediction.main() {
         fields.push((
             "Prediction mask length",
@@ -85,6 +85,16 @@ fn prediction_fields(ch: &ChannelEvidence, fields: &mut Vec<(&'static str, Strin
         fields.push(("LTP gain index", p.ltp_coef.index().to_string()));
         fields.push(("LTP gain", p.ltp_coef.gain().to_string()));
         fields.push(("Prediction mask length", p.ltp_long_used.len().to_string()));
+    }
+    if let Some(control) = &ch.gain_control {
+        let changes = control
+            .bands
+            .iter()
+            .flat_map(|band| &band.windows)
+            .map(|window| window.adjustments.len())
+            .sum::<usize>();
+        fields.push(("SSR controlled bands", control.bands.len().to_string()));
+        fields.push(("SSR gain changes", changes.to_string()));
     }
 }
 
@@ -355,6 +365,19 @@ pub(super) fn build(
         decoded.profile,
         OutputProfile::He | OutputProfile::HeV2 | OutputProfile::EldSbr | OutputProfile::EldMps(_)
     );
+    let (inverse, contribution) = if decoded.profile == OutputProfile::Ssr {
+        (
+            ("SSR inverse MDCT", "Subband / transform output"),
+            ("SSR IPQF contribution", "Core sample"),
+        )
+    } else {
+        (
+            ("Inverse MDCT", "Transform output"),
+            ("Windowed block", "Window position"),
+        )
+    };
+    let inverse_mdct = |values| plot(inverse.0, inverse.1, "amplitude", values);
+    let windowed = |values| plot(contribution.0, contribution.1, "FS", values);
     let leading = if config.low_delay().is_some() {
         // The channel layout supplies the kind. The ELD single-channel
         // element has no header. Its first real field is global_gain.
@@ -466,7 +489,7 @@ pub(super) fn build(
             ("Pulses", ch.pulses.to_string()),
             ("Channel stream", format!("{} bits", ch.bits.len())),
         ];
-        prediction_fields(&ch, &mut fields);
+        channel_tool_fields(&ch, &mut fields);
         let mut series = spectra(&ch);
         for span in ch.windows {
             let term = |values: &[f32], inputs: Vec<WindowInput>| {
@@ -496,8 +519,8 @@ pub(super) fn build(
                 "amplitude",
                 ch.spectrum,
             ),
-            plot("Inverse MDCT", "Transform output", "amplitude", ch.imdct),
-            plot("Windowed block", "Window position", "FS", ch.windowed),
+            inverse_mdct(ch.imdct),
+            windowed(ch.windowed),
             plot("Prior overlap", "Core sample", "FS", ch.overlap),
         ]);
         if !post_qmf {
@@ -573,7 +596,7 @@ pub(super) fn build(
             ("Gain lists", coupling.targets.len().to_string()),
             ("global_gain", source.global_gain.to_string()),
         ];
-        prediction_fields(&source, &mut fields);
+        channel_tool_fields(&source, &mut fields);
         let mut series = spectra(&source);
         series.extend([
             plot(
@@ -590,12 +613,10 @@ pub(super) fn build(
             ),
         ]);
         if coupling.point == CouplingPoint::TimeDomain {
-            series.push(plot(
-                "Windowed block",
-                "Window position",
-                "FS",
-                source.windowed,
-            ));
+            if decoded.profile == OutputProfile::Ssr {
+                series.push(inverse_mdct(source.imdct));
+            }
+            series.push(windowed(source.windowed));
             series.push(plot("Prior overlap", "Core sample", "FS", source.overlap));
         }
         regions.push(AudioRegion {
@@ -929,6 +950,7 @@ pub(super) fn build(
     }
     let profile = match decoded.profile {
         OutputProfile::Main => "AAC Main",
+        OutputProfile::Ssr => "AAC SSR",
         OutputProfile::Ltp => "AAC LTP",
         OutputProfile::Lc => "AAC-LC",
         OutputProfile::Ld => "AAC-LD",
@@ -947,6 +969,8 @@ pub(super) fn build(
         synthesis: Some(AudioSynthesis {
             transform: if decoded.profile == OutputProfile::Main {
                 "Frequency-domain prediction, inverse MDCT, window and overlap-add"
+            } else if decoded.profile == OutputProfile::Ssr {
+                "Four subband inverse MDCTs, gain compensation, overlap-add and IPQF synthesis"
             } else if decoded.profile == OutputProfile::Ltp {
                 "Long-term prediction, inverse MDCT, window and overlap-add"
             } else if matches!(decoded.profile, OutputProfile::EldMps(_)) {
@@ -962,6 +986,8 @@ pub(super) fn build(
             },
             history: if decoded.profile == OutputProfile::Main {
                 "Earlier blocks supply the overlap and per-line predictor state. The mask describes this block only."
+            } else if decoded.profile == OutputProfile::Ssr {
+                "Previous gain fragments affect the current transform contribution. Prior overlap includes the synthesis filter tails of up to two earlier blocks."
             } else if decoded.profile == OutputProfile::Ltp {
                 "Each channel predicts from earlier time samples and the previous window tail. The mask describes this block only."
             } else if matches!(decoded.profile, OutputProfile::EldMps(_)) {

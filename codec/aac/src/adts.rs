@@ -8,6 +8,7 @@ use wire_codec::{
 
 use crate::{
     errors::{AACCodecError, AACCodecResult},
+    mpeg4_configuration::AacVersion,
     mpeg4_configuration::audio_specific_config::{
         AudioSpecificConfig, indexed_channels,
         sampling_frequency_index::{
@@ -113,6 +114,14 @@ impl AdtsHeader {
         matches!(bytes, [0xff, next, ..] if next & 0xf6 == 0xf0)
     }
 
+    pub(crate) fn version(self) -> AacVersion {
+        if self.id {
+            AacVersion::Mpeg2
+        } else {
+            AacVersion::Mpeg4
+        }
+    }
+
     // ISO/IEC 14496-3 Table 1.A.11. The last value is LTP only for
     // MPEG-4. A reserved MPEG-2 profile cannot select that decoder.
     fn checked_profile(id: bool, profile: u8) -> AACCodecResult<ObjectType> {
@@ -157,7 +166,7 @@ impl AdtsHeader {
         if b.u8_bits(RawDataBlockPrefix::F.id_syn_ele, 3)? != 5 {
             return Ok(None);
         }
-        let pce = ProgramConfigElement::decode_bits_cursor(&mut b)?;
+        let pce = ProgramConfigElement::decode_for(&mut b, self.version())?;
         if pce.object_type != profile
             || pce.sampling_frequency_index != self.sampling_frequency_index.index()
         {

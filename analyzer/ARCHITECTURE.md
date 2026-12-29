@@ -1305,7 +1305,18 @@ PQF bands. Each channel has its own controls even in a shared window.
 Positions increase strictly within each region in steps of eight subband
 samples. The flat region of a transition has only 14 positions. Short
 windows retain separate gain lists regardless of scale factor grouping.
-Use the SSR TNS limits. Raw inspection does not enable PCM playback.
+Use the SSR TNS limits. In MPEG-2 ADTS reject SSR coupling channels and
+dedicated mono or stereo mixdowns. Codebook 13 is reserved in MPEG-2.
+
+Synthesize four independent subband transforms, reversing odd bands within
+each window. Apply the previous and current gain fragments before combining
+short windows. Convolve each block with the 96-tap synthesis filters.
+Linearity lets full-rate overlap-add carry the last 92 samples into a second
+future block. Keep each intermittent independent coupling channel's tail
+and gain fragment with its instance tag. A seek replays the ordered run.
+After loss a long left ramp needs two complete preroll blocks, a short
+one needs one. Report the subband transforms, full-rate contribution and
+prior overlap. Exact per-sample bit provenance remains partial.
 
 AAC LTP (AOT 4) raw blocks share the window and section reader. Preserve
 the distinction between an absent window predictor and a disabled channel.

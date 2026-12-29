@@ -124,15 +124,12 @@ enum Gap {
 
 pub(in crate::decode) struct History {
     banks: Vec<(PredictionSource, Bank)>,
-    // A CCE may first appear long after the overlap has recovered.
-    origin: Origin,
     gap: Option<Gap>,
 }
 
 impl History {
     pub(super) fn new(origin: Origin) -> Self {
         Self {
-            origin,
             banks: Vec::new(),
             gap: matches!(origin, Origin::AfterLoss).then_some(Gap::Discontinuity),
         }
@@ -146,18 +143,19 @@ pub(in crate::decode) struct MissingLines(Vec<usize>);
 
 pub(in crate::decode) struct Update<'a> {
     previous: &'a History,
+    origin: Origin,
     next: History,
     bands: Bands,
     count: usize,
 }
 
 impl<'a> Update<'a> {
-    pub(super) fn new(config: AacCoreConfig, previous: &'a History) -> Self {
+    pub(super) fn new(config: AacCoreConfig, previous: &'a History, origin: Origin) -> Self {
         Self {
             previous,
+            origin,
             next: History {
                 banks: Vec::with_capacity(previous.banks.len().max(config.channels())),
-                origin: previous.origin,
                 gap: None,
             },
             bands: Bands::new(config, false),
@@ -232,7 +230,7 @@ impl<'a> Update<'a> {
         let previous = self.previous.banks.iter().find(|(id, _)| *id == owner);
         let prior = |line: usize| match previous {
             Some((_, Bank::Long(lines))) => lines[line],
-            None if matches!(self.previous.origin, Origin::AfterLoss) => None,
+            None if matches!(self.origin, Origin::AfterLoss) => None,
             _ => Some(Line::default()),
         };
         let mut next = Vec::with_capacity(self.bands.offset(self.count));
