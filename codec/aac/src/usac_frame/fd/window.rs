@@ -8,6 +8,9 @@ use crate::{
 };
 
 pub(super) const SHORT_WINDOWS: u8 = 8;
+// ISO/IEC 23003-3:2020 §6.2.6 limits the nonzero coefficients,
+// not the number of scalefactor bands or coded pairs.
+const LFE_LINES: usize = 24;
 
 /// ISO/IEC 23003-3:2020, Table 84 and §6.2.9.4. The band tables use a
 /// 1024-sample reference spacing. Adjust for SBR and for the 768-sample
@@ -43,13 +46,35 @@ impl BandTable {
         }
     }
 
-    pub(super) fn count(self, short: bool) -> u8 {
-        let lines = if short {
+    fn lines(self, short: bool) -> usize {
+        if short {
             self.lines / usize::from(SHORT_WINDOWS)
         } else {
             self.lines
-        };
-        band_starts(self.rate, short, lines).len() as u8
+        }
+    }
+
+    pub(super) fn count(self, short: bool) -> u8 {
+        band_starts(self.rate, short, self.lines(short)).len() as u8
+    }
+
+    pub(super) fn geometry(
+        self,
+        info: IcsInfo,
+        lfe: bool,
+    ) -> crate::usac_frame::spectral::Geometry {
+        let lines = self.lines(info.is_short());
+        // max_sfb was validated against these exact boundaries.
+        let starts = band_starts(self.rate, info.is_short(), lines);
+        let coded = starts
+            .get(usize::from(info.max_sfb))
+            .copied()
+            .unwrap_or(lines);
+        crate::usac_frame::spectral::Geometry {
+            lines,
+            coded,
+            nonzero_limit: if lfe { LFE_LINES } else { lines },
+        }
     }
 
     pub(super) fn max_sfb(

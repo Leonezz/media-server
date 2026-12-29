@@ -1,4 +1,4 @@
-//! Leading frequency-domain channel up to the arithmetic spectral data.
+//! Leading frequency-domain channel through its quantized spectral coefficients.
 //! The position of the second channel depends on decoding the first.
 mod delta;
 mod prediction;
@@ -6,9 +6,12 @@ mod stereo;
 mod tns;
 mod window;
 
-use wire_codec::{BitCursor, MsbBitCursor, WireSchema};
+use wire_codec::{BitCursor, MsbBitCursor, SyntaxValue, WireSchema};
 
-use super::{AACCodecError, AACCodecResult, UsacConfig};
+use super::{
+    AACCodecError, AACCodecResult, FrameContext, SpectralWindow, Spectrum, UsacConfig,
+    spectral::Geometry,
+};
 use crate::mpeg4_configuration::usac_specific_config::{CoreConfig, StereoConfig};
 pub use delta::{ScaleFactorGroup, ScaleFactors};
 pub use prediction::{ComplexPrediction, PredictionDelta, PredictionDirection, PredictionUsage};
@@ -42,13 +45,13 @@ pub enum FdTools {
 impl FdPrefix {
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
-        config: &UsacConfig,
+        context: FrameContext<'_>,
         core: CoreConfig,
         stereo: Option<StereoConfig>,
         independent: bool,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
-        let table = BandTable::new(config);
+        let table = BandTable::new(context.config);
         let tools = if let Some(index) = stereo {
             FdTools::Stereo(b.scope(f.stereo_core_tool_info, |b| {
                 StereoTools::read(b, table, index, core.tw_mdct, independent)
@@ -59,7 +62,13 @@ impl FdPrefix {
             }
         };
         let fd_channel_stream = b.scope(f.fd_channel_stream, |b| {
-            FdChannel::read(b, table, ChannelTools::Core(core, &tools), independent)
+            FdChannel::read(
+                b,
+                table,
+                ChannelTools::Core(core, &tools),
+                independent,
+                context.previous,
+            )
         })?;
         Ok(Self {
             tools,
@@ -76,10 +85,6 @@ enum ChannelTools<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 29", semantics = "6.2.9")]
-#[wire_scope(
-    ac_spectral_data,
-    doc = "Arithmetic coding control before spectral data."
-)]
 pub struct FdChannel {
     /// Reference scalefactor for the first band.
     pub global_gain: u8,
@@ -93,9 +98,8 @@ pub struct FdChannel {
     pub scale_factor_data: ScaleFactors,
     /// Local filter sets, absent when shared or inactive.
     pub tns_data: Option<TnsData>,
-    /// Only dependent frames transmit this reset flag.
-    #[wire(reference(spec = media_standards::ISO_23003_3_2020, clause = "Table 34", role = constraint))]
-    pub arith_reset_flag: Option<bool>,
+    /// Arithmetic control and quantized windows before the transition FAC.
+    pub ac_spectral_data: AcSpectralData,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -119,10 +123,16 @@ impl NoiseFilling {
 impl FdChannel {
     pub(super) fn lfe(
         b: &mut impl MsbBitCursor,
-        config: &UsacConfig,
+        context: FrameContext<'_>,
         independent: bool,
     ) -> AACCodecResult<Self> {
-        Self::read(b, BandTable::new(config), ChannelTools::Lfe, independent)
+        Self::read(
+            b,
+            BandTable::new(context.config),
+            ChannelTools::Lfe,
+            independent,
+            context.previous,
+        )
     }
 
     fn read(
@@ -130,6 +140,7 @@ impl FdChannel {
         table: BandTable,
         tools: ChannelTools<'_>,
         independent: bool,
+        previous: Option<&SpectralWindow>,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let (noise, local_warp, shared, local_tns) = match tools {
@@ -148,12 +159,11 @@ impl FdChannel {
         let noise_filling = noise
             .then(|| b.scope(f.noise_filling, NoiseFilling::read))
             .transpose()?;
+        let lfe = matches!(tools, ChannelTools::Lfe);
         let (ics_info, active) = if let Some(info) = shared {
             (None, info)
         } else {
-            let info = b.scope(f.ics_info, |b| {
-                IcsInfo::read(b, table, matches!(tools, ChannelTools::Lfe))
-            })?;
+            let info = b.scope(f.ics_info, |b| IcsInfo::read(b, table, lfe))?;
             (Some(info), info)
         };
         let tw_data = local_warp
@@ -165,9 +175,15 @@ impl FdChannel {
         let tns_data = local_tns
             .then(|| b.scope(f.tns_data, |b| TnsData::read(b, table, active)))
             .transpose()?;
-        let arith_reset_flag = (!independent)
-            .then(|| b.scope(f.ac_spectral_data, |b| b.bit(f.arith_reset_flag)))
-            .transpose()?;
+        let ac_spectral_data = b.scope(f.ac_spectral_data, |b| {
+            AcSpectralData::read(
+                b,
+                table.geometry(active, lfe),
+                active,
+                independent,
+                previous,
+            )
+        })?;
         Ok(Self {
             global_gain,
             noise_filling,
@@ -175,7 +191,66 @@ impl FdChannel {
             tw_data,
             scale_factor_data,
             tns_data,
+            ac_spectral_data,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 34", semantics = "6.2.9.2.4")]
+#[wire_computed(
+    previous_window_missing,
+    local,
+    doc = "A prior window is needed to locate the rest of this channel."
+)]
+pub struct AcSpectralData {
+    /// Only dependent frames transmit this reset flag.
+    pub arith_reset_flag: Option<bool>,
+    /// One set of pairs per transform window, independent of window grouping.
+    #[wire(rename = "arith_data")]
+    pub spectrum: Spectrum,
+}
+
+impl AcSpectralData {
+    fn read(
+        b: &mut impl MsbBitCursor,
+        geometry: Geometry,
+        info: IcsInfo,
+        independent: bool,
+        previous: Option<&SpectralWindow>,
+    ) -> AACCodecResult<Self> {
+        let f = &Self::F;
+        let arith_reset_flag = (!independent)
+            .then(|| b.bit(f.arith_reset_flag))
+            .transpose()?;
+        let reset = arith_reset_flag.unwrap_or(true);
+        // With zero coded lines arith_finish sets all contexts to one
+        // without examining the old model or reading a single bit.
+        let spectrum = if !reset && previous.is_none() && geometry.coded != 0 {
+            b.computed(f.previous_window_missing, || {
+                (SyntaxValue::Bool(true), None)
+            });
+            Spectrum::NeedsPreviousWindow
+        } else {
+            let count = if info.is_short() {
+                window::SHORT_WINDOWS
+            } else {
+                1
+            };
+            let mut windows = Vec::with_capacity(usize::from(count));
+            let initial = if reset { None } else { previous };
+            for index in 0..count {
+                let prior = windows.last().or(initial);
+                let window = b.scope_indexed(f.spectrum, index.into(), |b| {
+                    SpectralWindow::read(b, geometry, prior)
+                })?;
+                windows.push(window);
+            }
+            Spectrum::Decoded(windows)
+        };
+        Ok(Self {
             arith_reset_flag,
+            spectrum,
         })
     }
 }

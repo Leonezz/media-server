@@ -13,7 +13,7 @@ use codec_aac::{
         audio_specific_config::AudioSpecificConfig, usac_specific_config::UsacConfig,
     },
     raw_data_block::{RawDataBlockPrefix, RawDataBlockUnit, low_delay},
-    usac_frame::UsacFramePrefix,
+    usac_frame::{FrameContext, UsacFramePrefix},
 };
 use codec_ac3::{Ac3Config, Ac3Frame};
 use codec_common::audio::{AudioCodecCommon, AudioConfig};
@@ -240,7 +240,7 @@ const USAC_FRAME: Syntax = Syntax {
                 Some("USAC frame requires a USAC configuration".into()),
             );
         };
-        let report = UsacFramePrefix::inspect_bytes_with(bytes, config);
+        let report = UsacFramePrefix::inspect_bytes_with(bytes, FrameContext::new(config));
         (
             report.tree,
             report.parsed.err().map(|error| error.to_string()),
