@@ -31,7 +31,12 @@ const TWO_KEYS: Oracle = (
 // Producer numbers count retained instructions within each stream.
 // A missing or incorrectly discarded instruction changes this schedule,
 // even when two key pictures happen to have identical pixel values.
-fn verify(data: &[u8], discard_leading: bool, expected: [Oracle; 2]) -> Vec<Av2TemporalUnit> {
+fn verify(
+    data: &[u8],
+    discard_leading: bool,
+    new_sequence_at: Option<usize>,
+    expected: [Oracle; 2],
+) -> Vec<Av2TemporalUnit> {
     let units = assemble(data, &[(0, data.len())]);
     let mut history = None;
     let mut order = Av2OutputOrder::default();
@@ -41,6 +46,8 @@ fn verify(data: &[u8], discard_leading: bool, expected: [Oracle; 2]) -> Vec<Av2T
     let mut next = [0; 2];
     let mut shown = Vec::new();
     for (index, unit) in units.iter().enumerate() {
+        let boundary = new_sequence_at == Some(index);
+        assert_eq!(unit.ends_previous_multistream(), boundary, "TU {index}");
         let frames = unit.frames();
         let mut ids = Vec::new();
         for frame in frames {
@@ -60,7 +67,7 @@ fn verify(data: &[u8], discard_leading: bool, expected: [Oracle; 2]) -> Vec<Av2T
         let skip = frames.iter().all(|f| f.is_discarded());
         let step = if skip {
             Step::DiscardLeading
-        } else if index == 0 || unit.ends_previous_multistream() {
+        } else if index == 0 || boundary {
             Step::Restart
         } else {
             Step::Continue
@@ -74,7 +81,7 @@ fn verify(data: &[u8], discard_leading: bool, expected: [Oracle; 2]) -> Vec<Av2T
         }
         check_unit(unit).unwrap();
         history = Some(ReconstructionHistory::advance(history.as_ref(), unit).unwrap());
-        if unit.ends_previous_multistream() {
+        if boundary {
             sources = Default::default();
         }
         let batches = order.observe_unit(unit, |i| ids[i]);
@@ -134,7 +141,7 @@ fn verify(data: &[u8], discard_leading: bool, expected: [Oracle; 2]) -> Vec<Av2T
 #[test]
 fn leading_and_regular_frames_share_a_tu_without_sharing_a_discard_decision() {
     let data = samples::mixed();
-    let units = verify(&data, true, [OPEN, KEY]);
+    let units = verify(&data, true, None, [OPEN, KEY]);
     let mixed = units[1].frames();
     assert_eq!(
         mixed.iter().map(|f| f.is_discarded()).collect::<Vec<_>>(),
@@ -161,14 +168,13 @@ fn simultaneous_open_entries_drain_the_absent_stream_once() {
         &[1][..],
         "351db9d0cef2717451bba0d17f075b803d2659a36bafbf8c427a8e172b4c6de6",
     );
-    verify(&data, true, [OPEN, pending]);
+    verify(&data, true, None, [OPEN, pending]);
 }
 
 #[test]
 fn a_renumbered_open_stream_keeps_its_references_and_implicit_output() {
     let data = samples::swapped();
-    let units = verify(&data, true, [OPEN, TWO_KEYS]);
-    assert!(units.iter().all(|u| !u.ends_previous_multistream()));
+    let units = verify(&data, true, None, [OPEN, TWO_KEYS]);
     let frame = &units[9].frames()[0];
     assert_eq!((frame.header().xlayer_id(), frame.stream_id()), (1, 0));
     assert_eq!(frame.config().sequence_offset(), TD.len() + MSDO.len());
@@ -191,8 +197,7 @@ fn a_new_stream_can_start_open_on_a_previously_used_x_id() {
         &upper(&closed(1)),
     ]
     .concat();
-    let units = verify(&data, true, [TWO_KEYS, OPEN]);
-    assert!(!units[1].ends_previous_multistream());
+    let units = verify(&data, true, None, [TWO_KEYS, OPEN]);
     let first = &units[1].frames()[0];
     assert_eq!((first.header().xlayer_id(), first.stream_id()), (0, 1));
 }
@@ -223,8 +228,7 @@ fn a_new_multistream_sequence_invalidates_old_history_for_the_peer_open_key() {
             &RAMP[206..],
         ]
         .concat();
-        let units = verify(&data, new, [first, TWO_KEYS]);
-        assert_eq!(units[1].ends_previous_multistream(), new);
+        verify(&data, new, new.then_some(1), [first, TWO_KEYS]);
     }
 }
 
@@ -238,8 +242,7 @@ fn a_late_open_peer_preserves_the_absent_streams_inter_references() {
         &[0, 2, 1][..],
         "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0",
     );
-    let units = verify(&data, true, [svt, OPEN]);
-    assert!(units.iter().all(|u| !u.ends_previous_multistream()));
+    let units = verify(&data, true, None, [svt, OPEN]);
     let first = &units[1].frames()[0];
     assert_eq!((first.header().xlayer_id(), first.stream_id()), (1, 1));
 }

@@ -552,6 +552,9 @@ fn av2_cold_open_preserves_each_streams_history_when_the_other_discards_leading_
                     .video()
                     .decode_selection(&s, trigger, selected, || false),
             );
+            assert_eq!(hot.layout(), cold.layout());
+            assert_eq!((hot.width(), hot.height()), (cold.width(), cold.height()));
+            assert_eq!(hot.source_bit_depth(), 8);
             assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
             displayed.push(event.target.unwrap().0);
             for plane in hot.planes.as_u8().unwrap() {
