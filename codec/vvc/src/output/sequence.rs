@@ -50,6 +50,7 @@ pub(super) enum Order {
 pub(super) struct Input<'a> {
     pub layer: VvcLayerId,
     pub constrained_rasl: bool,
+    pub field: Option<(usize, codec_h26x::VvcFieldInfo)>,
     pub tid: u8,
     pub config: &'a VvcConfig,
     pub ph: &'a VvcPictureHeader,
@@ -63,6 +64,7 @@ impl<'a> Input<'a> {
         Self {
             layer: au.layer_id(),
             constrained_rasl: au.coded_picture().constrained_rasl(),
+            field: au.coded_picture().field(),
             tid: au.temporal_id(),
             config: au.config(),
             ph: au.picture_header(),
@@ -100,6 +102,7 @@ impl From<&VvcDpbParameters> for Limits {
 pub(super) struct Picture {
     pub role: Role,
     pub constrained_rasl: bool,
+    pub field: super::fields::Signal,
     pub layer: VvcLayerId,
     pub tid: u8,
     pub non_ref: bool,
@@ -282,6 +285,7 @@ impl Sequence {
         Ok(Picture {
             role,
             constrained_rasl: input.constrained_rasl,
+            field: super::fields::Signal::new(sps.sps_field_seq_flag, input.field),
             layer: input.layer,
             tid: input.tid,
             non_ref: ph.prefix.ph_non_ref_pic_flag,

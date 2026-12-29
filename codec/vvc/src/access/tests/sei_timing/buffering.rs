@@ -368,8 +368,7 @@ fn pending_sps_replacement_cannot_change_the_previous_delay_bound() {
     }
 }
 
-#[test]
-fn vps_table_applies_only_to_its_multilayer_ols_before_extraction() {
+pub(super) fn grouped_schedule() -> (Vec<VvcNalUnit>, VvcNalUnit) {
     use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
     let mut source = first(GROUPED, 13);
     // Insert the same schedule as SCHEDULE into OLS 1 of VTM's VPS.
@@ -381,6 +380,13 @@ fn vps_table_applies_only_to_its_multilayer_ols_before_extraction() {
     body.extend(25u32.to_be_bytes());
     body.extend([0xd0, 0, 0x12, 0xfe, 0x43, 0xce, 0x40]);
     source[2] = VvcNalUnit::try_new(source[2].header(), rbsp_vec_to_ebsp_bytes(body)).unwrap();
+    (source, period(WIDTHS, LIMITS))
+}
+
+#[test]
+fn vps_table_applies_only_to_its_multilayer_ols_before_extraction() {
+    use wire_codec::ebsp::unescape_ebsp_to_rbsp;
+    let (source, valid) = grouped_schedule();
     let survey: VvcLayerSurvey = source.iter().map(VvcNalUnit::header).collect();
     let intact = physical(source.clone()).unwrap();
     let plan = survey
@@ -402,7 +408,7 @@ fn vps_table_applies_only_to_its_multilayer_ols_before_extraction() {
         let extracted = plan.extract_au(units.into_iter().zip(0..).collect());
         assert_eq!(extracted.is_err(), reject, "{:?}", extracted.err());
     };
-    check(period(WIDTHS, LIMITS), false);
+    check(valid, false);
     let mut over = LIMITS;
     over[6] += 1;
     let late = period(WIDTHS, over);

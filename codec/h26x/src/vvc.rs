@@ -79,6 +79,7 @@ pub struct VvcSeiMessages {
     // D.2.2 applies even after optional detail retention has stopped.
     pu_payload_count: usize,
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
+    omitted_frame_fields: Vec<(u32, VvcFrameFieldInfo)>,
     omitted_declarations: Vec<(SeiPayload, u32, VvcSeiDeclaration)>,
     duis: dui::Index,
     first_bp: Option<repetition::Period>,
@@ -173,6 +174,7 @@ impl VvcSeiMessages {
     pub fn retained_heap_bytes(&self) -> usize {
         buffer_bytes(&self.messages)
             + buffer_bytes(&self.omitted_pu_payloads)
+            + buffer_bytes(&self.omitted_frame_fields)
             + self.declaration_bytes()
             + self.duis.heap_bytes()
             + self

@@ -213,9 +213,11 @@ impl VvcOlsPlan {
 
     pub(in crate::access) fn keep_picture(&self, pu: &PhysicalPu) -> bool {
         pu.temporal_id <= self.operating_point().highest_tid()
-            && self
-                .sublayer_count(pu.layer)
-                .is_some_and(|count| pu.immediate || pu.temporal_id < count)
+            && crate::access::layers::included(
+                self.sublayer_count(pu.layer),
+                pu.temporal_id,
+                pu.immediate,
+            )
     }
 
     /// §C.6 steps 2–9. Parameter sets surviving the removal of the last

@@ -232,6 +232,66 @@ impl ReferenceIndex {
 pub(crate) struct VvcPictureId {
     pub frame: FrameId,
     pub unit: SubUnitId,
+    // The source may be in a preceding PU and released by a later AU.
+    pub field: Option<SubUnitId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct VvcOrderFailure {
+    pub field: Option<SubUnitId>,
+    pub error: ReferenceError,
+}
+
+impl VvcReferenceIndex {
+    fn reject_order(
+        &mut self,
+        ids: &[VvcPictureId],
+        signal: Option<(VvcPictureId, usize)>,
+        error: codec_vvc::VvcCodecError,
+    ) -> VvcOrderFailure {
+        let (summary, context) = if let Some((id, nal)) = signal {
+            (
+                "Inconsistent VVC field pairing in output order",
+                yams_diagnostics::frame!(
+                    "references.vvc_field_pair",
+                    frame_id = id.frame.0,
+                    unit_id = id.field.expect("tracked field signal").0,
+                    nal_index = nal
+                ),
+            )
+        } else if let [id] = ids {
+            (
+                "Missing or inconsistent VVC picture references",
+                yams_diagnostics::frame!(
+                    "references.vvc_picture",
+                    frame_id = id.frame.0,
+                    unit_id = id.unit.0
+                ),
+            )
+        } else {
+            // Non-field failures belong to the AU as a whole.
+            (
+                "Missing or inconsistent VVC access unit references",
+                yams_diagnostics::frame!(
+                    "references.vvc_access_unit",
+                    first_frame_id = ids.first().expect("nonempty AU").frame.0,
+                    last_frame_id = ids.last().expect("nonempty AU").frame.0
+                ),
+            )
+        };
+        let context = context.with_reason(error.diagnostic_or("analyzer.references"));
+        let error = ReferenceError::Failed {
+            summary,
+            source: Arc::new(yams_diagnostics::ContextError::with_frame(error, context)),
+        };
+        for id in ids {
+            self.lists.insert(id.frame, Err(error.clone()));
+        }
+        VvcOrderFailure {
+            field: signal.and_then(|(id, _)| id.field),
+            error,
+        }
+    }
 }
 
 /// A resolved reference with RPR restrictions (§8.3.2), including a
@@ -436,29 +496,15 @@ impl VvcReferenceTracker {
         id: VvcPictureId,
         has_parameters: bool,
         origin: impl Fn(usize) -> SubUnitId,
-    ) -> Option<VvcOutputBatch<VvcPictureId>> {
-        let batch = match self.order.observe(au, id) {
-            Ok(batch) => batch,
-            Err(error) => {
+    ) -> Result<VvcOutputBatch<VvcPictureId>, VvcOrderFailure> {
+        let mut signal = None;
+        let batch = self
+            .order
+            .observe_tracked(au, id, |id, nal| signal = Some((id, nal)))
+            .map_err(|error| {
                 *self = Self::default();
-                let context = yams_diagnostics::frame!(
-                    "references.vvc_picture",
-                    frame_id = id.frame.0,
-                    unit_id = id.unit.0
-                )
-                .with_reason(error.diagnostic_or("analyzer.references"));
-                index.lists.insert(
-                    id.frame,
-                    Err(ReferenceError::Failed {
-                        summary: "Missing or inconsistent VVC picture references",
-                        source: Arc::new(yams_diagnostics::ContextError::with_frame(
-                            error, context,
-                        )),
-                    }),
-                );
-                return None;
-            }
-        };
+                index.reject_order(&[id], signal, error)
+            })?;
         self.advance_restart(au, id.frame, &batch, has_parameters);
         let dpb = vvc_transition(
             &mut self.previous,
@@ -479,7 +525,7 @@ impl VvcReferenceTracker {
             self.replay,
             origin,
         );
-        Some(batch)
+        Ok(batch)
     }
 }
 
@@ -530,32 +576,18 @@ impl VvcLayeredReferenceTracker {
         index: &mut VvcReferenceIndex,
         au: &VvcLayeredAccessUnit<SubUnitId>,
         ids: &[VvcPictureId],
-    ) -> Option<VvcLayeredObservation> {
+    ) -> Result<VvcLayeredObservation, VvcOrderFailure> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             *self = Self::default();
         }
-        let batches = match self.order.observe_au(au, ids) {
-            Ok(batches) => batches,
-            Err(error) => {
+        let mut signal = None;
+        let batches = self
+            .order
+            .observe_au_tracked(au, ids, |id, nal| signal = Some((id, nal)))
+            .map_err(|error| {
                 *self = Self::default();
-                // The failure belongs to the complete AU. Share its typed
-                // cause without attributing it to any particular layer.
-                let context = yams_diagnostics::frame!(
-                    "references.vvc_access_unit",
-                    first_frame_id = ids.first()?.frame.0,
-                    last_frame_id = ids.last()?.frame.0
-                )
-                .with_reason(error.diagnostic_or("analyzer.references"));
-                let failure = ReferenceError::Failed {
-                    summary: "Missing or inconsistent VVC access unit references",
-                    source: Arc::new(yams_diagnostics::ContextError::with_frame(error, context)),
-                };
-                for id in ids {
-                    index.lists.insert(id.frame, Err(failure.clone()));
-                }
-                return None;
-            }
-        };
+                index.reject_order(ids, signal, error)
+            })?;
         self.position = Some(au.position());
         // The caller has already bound every active set to its physical
         // origin. Preflight the entire AU before publishing its first PU.
@@ -597,7 +629,7 @@ impl VvcLayeredReferenceTracker {
                 |i| pu.units()[i].1,
             );
         }
-        Some(VvcLayeredObservation {
+        Ok(VvcLayeredObservation {
             batches,
             decode_error,
         })
@@ -1192,6 +1224,7 @@ mod tests {
             let id = VvcPictureId {
                 frame,
                 unit: SubUnitId(n as u32),
+                field: None,
             };
             tracker
                 .observe(&mut index, &pictures[picture], id, origins, |_| id.unit)

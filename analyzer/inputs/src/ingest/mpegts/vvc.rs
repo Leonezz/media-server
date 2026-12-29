@@ -515,7 +515,7 @@ impl VvcIndex {
         });
         let assembly = &mut draft.container_configs.video_assembly;
         assembly.bind_vvc_timing(logical.iter().copied(), |i| unit.timing(i));
-        assembly.bind_vvc_origins(&mut self.origins, unit, |i| logical[i]);
+        let order = assembly.bind_vvc_origins(&mut self.origins, unit, |i| logical[i]);
         register_track(draft, track);
         let caps = draft
             .container_configs
@@ -608,6 +608,9 @@ impl VvcIndex {
             },
         );
         link_packets(draft, frame_id, packets);
+        if let Err(failure) = order {
+            failure.report(draft);
+        }
         Ok(kind)
     }
 }

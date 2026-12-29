@@ -132,7 +132,11 @@ fn replace_tail(sps: &VvcNalUnit, at: usize, write: impl FnOnce(&mut MsbBitWrite
 }
 
 fn vui(payload: &[u8]) -> Bytes {
-    replace_tail(&vtm()[1], 897, |w| {
+    with_vui(&vtm()[1], 897, payload)
+}
+
+pub(super) fn with_vui(sps: &VvcNalUnit, at: usize, payload: &[u8]) -> Bytes {
+    replace_tail(sps, at, |w| {
         w.write_bit(true);
         w.write_ue(payload.len() as u64 - 1).unwrap();
         w.byte_align_zero();

@@ -1,7 +1,9 @@
-//! H.266 V4 §§7.4.3.3–6. Layer ID, VPS index and direct-reference
+//! H.266 V4 §§7.4.3.1, 7.4.3.3–6 and 7.4.4.1. Layer ID, VPS index and direct-reference
 //! index have different domains. Keep the mapping in the codec.
 use super::VvcVideoParameters;
-use crate::{VvcCodecError, VvcCodecResult, VvcLayerId};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSpsPrefix, VvcSyntax,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VvcDirectReference {
@@ -15,6 +17,54 @@ pub(super) fn bit(layer: VvcLayerId) -> u64 {
     1u64 << layer.get()
 }
 
+// §C.6 step 4. A count of zero still keeps an immediate refresh,
+// whereas an absent layer contributes no pictures at all.
+pub(super) fn immediate_refresh(kind: VvcNaluType, mixed: bool, recovery: Option<u32>) -> bool {
+    !mixed && (kind.is_irap() || (kind == VvcNaluType::GdrNut && recovery == Some(0)))
+}
+
+pub(super) fn included(count: Option<u8>, tid: u8, immediate: bool) -> bool {
+    count.is_some_and(|n| immediate || tid < n)
+}
+
+/// §7.4.3.1 applies across CVS boundaries. Every OLS needs at least
+/// one compatible DCI profile. Only unanimous frame-only declarations
+/// can exclude fields without testing all the other PTL constraints.
+#[derive(Clone, Copy, Default)]
+pub(super) enum DciFields {
+    #[default]
+    Unknown,
+    FrameOnly,
+    FieldsSeen,
+}
+
+impl DciFields {
+    pub fn observe(&mut self, nal: &VvcNalUnit, field_in_ols: bool) -> VvcCodecResult<()> {
+        let evidence = match nal.syntax() {
+            VvcSyntax::Dci(dci)
+                if dci
+                    .profile_tier_levels
+                    .iter()
+                    .all(|p| p.ptl_frame_only_constraint_flag) =>
+            {
+                Self::FrameOnly
+            }
+            _ if field_in_ols && nal.header().nal_unit_type.is_vcl() => Self::FieldsSeen,
+            _ => return Ok(()),
+        };
+        if matches!(
+            (*self, evidence),
+            (Self::FrameOnly, Self::FieldsSeen) | (Self::FieldsSeen, Self::FrameOnly)
+        ) {
+            return Err(VvcCodecError::picture(
+                "field picture excluded by every DCI profile",
+            ));
+        }
+        *self = evidence;
+        Ok(())
+    }
+}
+
 /// Layer-local part of a VPS. The two masks use physical nuh_layer_id bits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LayerRules {
@@ -22,6 +72,8 @@ pub(super) struct LayerRules {
     pub direct: Box<[VvcDirectReference]>,
     pub dependencies: u64,
     sources: u64,
+    single_layer_ols: bool,
+    frame_only_sublayers: Option<u8>,
 }
 
 impl LayerRules {
@@ -31,11 +83,39 @@ impl LayerRules {
             direct: Box::new([]),
             dependencies: 0,
             sources: bit(id),
+            single_layer_ols: true,
+            frame_only_sublayers: None,
         }
     }
 
     pub fn independent(&self) -> bool {
         self.direct.is_empty()
+    }
+
+    // §7.4.4.1. The SPS PTL describes the independent layer's own
+    // single-layer OLS, not every PU borrowing its parameter set.
+    pub fn check_field_sps(&self, sps: &VvcSpsPrefix) -> VvcCodecResult<()> {
+        if self.single_layer_ols
+            && self.independent()
+            && sps
+                .profile_tier_level
+                .as_ref()
+                .is_some_and(|p| p.ptl_frame_only_constraint_flag)
+        {
+            return Err(VvcCodecError::picture(
+                "field sequence excluded by SPS profile",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_field_picture(&self, tid: u8, immediate: bool) -> VvcCodecResult<()> {
+        if included(self.frame_only_sublayers, tid, immediate) {
+            return Err(VvcCodecError::picture(
+                "field picture excluded by VPS profile",
+            ));
+        }
+        Ok(())
     }
 
     pub fn permits(&self, source: VvcLayerId) -> bool {
@@ -101,11 +181,27 @@ impl VvcVideoParameters {
                 sources |= bit(self.layer_id(j).expect("earlier VPS layer"));
             }
         }
+        // §§7.4.3.3, 7.4.4.1. Frame-only PTLs constrain the union of
+        // their OLSs, including reference layers. Temporal limits are
+        // nested, so their union only needs the largest applicable count.
+        let mut single_layer_ols = false;
+        let mut frame_only_sublayers = None;
+        for ols in &self.output_layer_sets {
+            if let Some(n) = ols.sublayers[index] {
+                single_layer_ols |= !ols.is_multilayer();
+                let ptl = &self.profiles[usize::from(ols.vps_ols_ptl_idx)].profile_tier_level;
+                if ptl.ptl_frame_only_constraint_flag {
+                    frame_only_sublayers = frame_only_sublayers.max(Some(n));
+                }
+            }
+        }
         Ok(LayerRules {
             id,
             direct: direct.into_boxed_slice(),
             dependencies: dependencies[index],
             sources,
+            single_layer_ols,
+            frame_only_sublayers,
         })
     }
 }

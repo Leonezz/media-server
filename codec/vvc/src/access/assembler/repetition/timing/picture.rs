@@ -145,11 +145,11 @@ pub(super) struct Limits {
 }
 
 #[derive(Clone, Copy)]
-struct Facts {
+pub(super) struct Facts {
     required_ctbs: u64,
-    count: Option<u32>,
+    pub(super) count: Option<u32>,
     output_delay: bool,
-    multiple_periods: bool,
+    pub(super) periods_minus1: u8,
     alternatives: bool,
 }
 
@@ -166,7 +166,7 @@ impl From<&VvcPictureTiming> for Facts {
             required_ctbs,
             count: pt.du_cpb.as_ref().map(|du| du.units.len().max(1) as u32),
             output_delay: pt.pt_dpb_output_delay != 0,
-            multiple_periods: pt.pt_display_elemental_periods_minus1 != 0,
+            periods_minus1: pt.pt_display_elemental_periods_minus1,
             alternatives: !pt.alternatives.is_empty(),
         }
     }
@@ -195,7 +195,7 @@ impl Facts {
                 "nonzero PT output delay with one DPB slot",
             ));
         }
-        if self.multiple_periods && limits.field_seq {
+        if self.periods_minus1 != 0 && limits.field_seq {
             return Err(VvcCodecError::picture(
                 "multiple PT display periods in a field sequence",
             ));
@@ -220,7 +220,7 @@ impl Decoder {
         value: usize,
         layout: VvcPictureTimingLayout,
         limits: Limits,
-    ) -> VvcCodecResult<Option<u32>> {
+    ) -> VvcCodecResult<Facts> {
         use std::collections::hash_map::Entry;
         let tid = nal.header().temporal_id();
         let facts = match self.parsed.entry((value, tid, layout)) {
@@ -242,6 +242,6 @@ impl Decoder {
             }
         };
         facts.check(limits)?;
-        Ok(facts.count)
+        Ok(facts)
     }
 }

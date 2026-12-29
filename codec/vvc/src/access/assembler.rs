@@ -4,6 +4,7 @@ use super::{
     VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
     config::{ParameterSets, allocation, nal_bytes, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
+    layers::DciFields,
     operating_point::{ExternalSelection, OperatingState},
 };
 use crate::{
@@ -110,6 +111,7 @@ struct Picture {
     config: VvcConfig,
     header: VvcNaluHeader,
     constrained_rasl: bool,
+    field: Option<(usize, codec_h26x::VvcFieldInfo)>,
     standalone: Option<Box<VvcPictureHeader>>,
     slices: Vec<VvcSliceHeader>,
     next_address: u32,
@@ -302,6 +304,9 @@ impl<'a, T> CodedPicture<'a, T> {
     pub(crate) fn constrained_rasl(&self) -> bool {
         self.picture.constrained_rasl
     }
+    pub(crate) fn field(&self) -> Option<(usize, codec_h26x::VvcFieldInfo)> {
+        self.picture.field
+    }
     pub(crate) fn slices(&self) -> &'a [VvcSliceHeader] {
         &self.picture.slices
     }
@@ -390,6 +395,11 @@ impl VvcAccessUnit<()> {
 impl<T> VvcAccessUnit<T> {
     pub fn units(&self) -> &[(VvcNalUnit, T)] {
         self.coded_picture().units()
+    }
+    /// Index in this AU's units() and field information for a whole picture.
+    /// A pending field can be checked only when its picture is output.
+    pub fn field_info(&self) -> Option<(usize, codec_h26x::VvcFieldInfo)> {
+        self.coded_picture().field()
     }
     pub fn into_units(self) -> Vec<(VvcNalUnit, T)> {
         self.units
@@ -632,6 +642,7 @@ enum Sequence {
 #[derive(Clone)]
 pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
+    dci_fields: DciFields,
     sps_in_cvs: u16,
     buffering: CvsBuffering,
     declarations: CvsDeclarations,
@@ -653,6 +664,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
     fn default() -> Self {
         Self {
             sets: ParameterSets::default(),
+            dci_fields: DciFields::default(),
             sps_in_cvs: 0,
             buffering: CvsBuffering::default(),
             declarations: CvsDeclarations::default(),
@@ -858,6 +870,15 @@ impl<T> VvcAccessUnitAssembler<T> {
         let kind = picture.header.nal_unit_type;
         let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
             || (!picture.mixed() && kind.is_idr());
+        let refresh = !picture.mixed() && (kind.is_irap() || kind == VvcNaluType::GdrNut);
+        let operating_point = self.operating.select(
+            &picture.config,
+            &self.units,
+            start,
+            refresh,
+            picture.picture_header().ph_recovery_poc_cnt,
+            previous,
+        )?;
         let mut timing = TimingIndex::default();
         if !self.layered {
             let layer = super::layers::bit(picture.header.nuh_layer_id);
@@ -883,7 +904,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     start,
                     BpLimits::sequence(picture.config.sequence()),
                 )
-                .with_pictures(BpPictures::single(&picture))
+                .with_pictures(BpPictures::single(&picture), Some(operating_point))
                 .with_max_ctbs(pic_size_in_ctbs(
                     &picture.config.sequence().prefix,
                     &picture.config.picture().prefix,
@@ -892,14 +913,24 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .picture_header()
                 .ph_recovery_poc_cnt
                 .is_some_and(|n| n > 0);
+            let mut field = None;
             for (index, (nal, tag)) in self.units.iter().enumerate() {
                 if nal.must_discard() {
                     continue;
                 }
+                if let Err(error) = self
+                    .dci_fields
+                    .observe(nal, picture.config.sequence().sps_field_seq_flag)
+                {
+                    at(tag);
+                    return Err(error);
+                }
                 if nal.header().nal_unit_type.is_vcl() {
                     contents.observe_vcl(nal.header(), delayed_gdr);
                 } else {
-                    match contents.observe(nal) {
+                    match contents.observe_fields(nal, |_, info| {
+                        field.get_or_insert((index, info));
+                    }) {
                         Ok(context) => timing.push(index, context),
                         Err(error) => {
                             at(tag);
@@ -908,18 +939,14 @@ impl<T> VvcAccessUnitAssembler<T> {
                     }
                 }
             }
-            self.nesting = match contents.finish() {
+            self.nesting = match contents.finish(&self.units) {
                 Ok(state) => state,
-                Err((_, error)) => {
-                    let (_, tag) = self
-                        .units
-                        .iter()
-                        .find(|(n, _)| !n.must_discard() && n.header().nal_unit_type.is_vcl())
-                        .expect("picture has VCL");
+                Err((tag, error)) => {
                     at(tag);
                     return Err(error);
                 }
             };
+            picture.field = field;
             if let Err((i, error)) = self.declarations.check(&self.units, start) {
                 at(&self.units[i].1);
                 return Err(error);
@@ -935,15 +962,6 @@ impl<T> VvcAccessUnitAssembler<T> {
         self.sets
             .sps_updates
             .check(&mut self.sps_in_cvs, &self.units, at)?;
-        let refresh = !picture.mixed() && (kind.is_irap() || kind == VvcNaluType::GdrNut);
-        let operating_point = self.operating.select(
-            &picture.config,
-            &self.units,
-            start,
-            refresh,
-            picture.picture_header().ph_recovery_poc_cnt,
-            previous,
-        )?;
         if end_of_input
             || self.units.last().is_some_and(|(n, _)| {
                 matches!(
@@ -1214,6 +1232,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             config,
             header: h,
             constrained_rasl: false,
+            field: None,
             standalone: ph.map(Box::new),
             slices: Vec::new(),
             next_address: 0,

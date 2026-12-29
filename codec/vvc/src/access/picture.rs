@@ -874,6 +874,14 @@ impl VvcSliceHeader {
         {
             return Err(VvcCodecError::picture("PH and coded slice disagree"));
         }
+        if s.sps_field_seq_flag {
+            let immediate = super::layers::immediate_refresh(
+                ctx.kind,
+                p.prefix.pps_mixed_nalu_types_in_pic_flag,
+                ph.ph_recovery_poc_cnt,
+            );
+            ctx.config.check_field_picture(ctx.temporal_id, immediate)?;
+        }
         if let Some(id) = ph.ph_lmcs_aps_id {
             ctx.config
                 .require_aps(VvcApsType::Lmcs, id, ctx.temporal_id, None)?;

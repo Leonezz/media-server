@@ -1,5 +1,5 @@
 //! H.274 V4 §§7.2–7.3 in the byte-delimited H.266 VUI payload.
-use codec_h26x::{ColourDescription, VideoSignal, vui::AspectRatioIdc};
+use codec_h26x::{ColourDescription, VideoSignal, VvcSourceScanType, vui::AspectRatioIdc};
 use wire_codec::{
     BitCursor, RbspByteCursor, WireCodecError, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
@@ -9,6 +9,14 @@ use crate::{VvcChromaFormat, VvcCodecError, VvcCodecResult, params::bounded_ue, 
 
 // H.274 §7.3 also permits code 6 (unspecified) for 4:2:0 chroma siting.
 const MAX_CHROMA_LOCATION: u8 = 6;
+
+/// Scan type constraints signalled by the active SPS. D.11 permits
+/// external VUI when the whole structure is absent.
+#[derive(Clone, Copy)]
+pub(super) enum SourceScan {
+    Mixed,
+    Known(VvcSourceScanType),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "vui_parameters", spec = media_standards::H274_V4, syntax = "7.2", semantics = "7.3")]
@@ -67,6 +75,18 @@ pub struct VvcVuiParameters {
 }
 
 impl VvcVuiParameters {
+    pub(super) fn source_scan(&self) -> SourceScan {
+        match (
+            self.vui_progressive_source_flag,
+            self.vui_interlaced_source_flag,
+        ) {
+            (true, true) => SourceScan::Mixed,
+            (true, false) => SourceScan::Known(VvcSourceScanType::Progressive),
+            (false, true) => SourceScan::Known(VvcSourceScanType::Interlaced),
+            (false, false) => SourceScan::Known(VvcSourceScanType::Unspecified),
+        }
+    }
+
     /// Explicit range and colour information. Preserve the distinction between
     /// omitted VUI colour information and signalled unspecified CICP values.
     pub fn signal(&self) -> Option<VideoSignal> {

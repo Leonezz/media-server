@@ -10,7 +10,9 @@ use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcTimingContext,
 };
 use bytes::Bytes;
-use codec_h26x::{SeiPayload, VvcNestingTargets, VvcSeiMessages};
+use codec_h26x::{
+    SeiPayload, VvcFieldInfo, VvcNestingTargets, VvcPictureStructure, VvcSeiMessages,
+};
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use wire_codec::{WireCodecError, ebsp::unescape_ebsp_to_rbsp};
 
@@ -378,7 +380,12 @@ impl<'a> AuSei<'a> {
         self
     }
 
-    pub(in crate::access) fn with_pictures(mut self, pictures: BpPictures<'a>) -> Self {
+    pub(in crate::access) fn with_pictures(
+        mut self,
+        mut pictures: BpPictures<'a>,
+        point: Option<crate::access::VvcOperatingPoint>,
+    ) -> Self {
+        pictures.select(self.timing.map, self.layers, point);
         self.timing.pictures = Some(pictures);
         self
     }
@@ -388,8 +395,32 @@ impl<'a> AuSei<'a> {
         self
     }
 
-    pub(in crate::access) fn finish(self) -> Result<CvsNesting, (VvcLayerId, VvcCodecError)> {
-        self.timing.finish()?;
+    pub(in crate::access) fn finish<T>(
+        self,
+        units: &[(VvcNalUnit, T)],
+    ) -> Result<CvsNesting, (&T, VvcCodecError)> {
+        if let Some(pictures) = &self.timing.pictures
+            && let Err((nal, error)) = pictures.check_display()
+        {
+            // Report the original FFI even when PT came later. Identity
+            // distinguishes identical messages in different wrappers.
+            let (_, tag) = units
+                .iter()
+                .find(|(unit, _)| std::ptr::eq(nal, unit))
+                .expect("borrowed SEI in AU");
+            return Err((tag, error));
+        }
+        self.timing.finish().map_err(|(layer, error)| {
+            let (_, tag) = units
+                .iter()
+                .find(|(n, _)| {
+                    !n.must_discard()
+                        && n.header().nal_unit_type.is_vcl()
+                        && n.header().nuh_layer_id == layer
+                })
+                .expect("picture has VCL");
+            (tag, error)
+        })?;
         Ok(self.nesting)
     }
 
@@ -400,6 +431,16 @@ impl<'a> AuSei<'a> {
     pub(in crate::access) fn observe(
         &mut self,
         nal: &'a VvcNalUnit,
+    ) -> VvcCodecResult<Option<VvcTimingContext>> {
+        self.observe_fields(nal, |_, _| {})
+    }
+
+    /// Only whole-picture signals can establish an output-order pair.
+    /// Do not infer the missing parts of a subpicture-scoped message.
+    pub(in crate::access) fn observe_fields(
+        &mut self,
+        nal: &'a VvcNalUnit,
+        mut field: impl FnMut(u64, VvcFieldInfo),
     ) -> VvcCodecResult<Option<VvcTimingContext>> {
         let VvcSyntax::Sei(messages) = nal.syntax() else {
             return Ok(None);
@@ -425,6 +466,21 @@ impl<'a> AuSei<'a> {
             let layers = mask & self.layers;
             if layers == 0 {
                 continue;
+            }
+            if let Some(info) = messages.frame_field_at(header, offset)
+                && let Some(pictures) = &mut self.timing.pictures
+            {
+                let whole = if ids.is_empty() {
+                    layers
+                } else {
+                    layers & self.single
+                };
+                pictures.frame_field(layers, whole, info, nal)?;
+                if whole != 0
+                    && let VvcPictureStructure::Field(info) = info.structure
+                {
+                    field(whole, info);
+                }
             }
             if let Some(first) = self.pending.take() {
                 let first_rbsp = rbsp(first.nal);

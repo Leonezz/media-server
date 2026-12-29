@@ -2,6 +2,7 @@
 //! (H.266 V4 §§8.1, 8.3.1–8.3.4 and C.5.2). The output-order DPB
 //! assigns no clock or decoder timestamps.
 mod dpb;
+mod fields;
 mod layered;
 mod references;
 mod refresh;
@@ -17,6 +18,38 @@ pub use references::{
 };
 pub(crate) use sequence::derive_poc;
 use sequence::{Boundary, Input, Order, Picture, Sequence};
+
+/// A bump can diagnose an earlier AU. Carry its exact identity only as
+/// far as the current transaction, never in the public codec error.
+#[derive(Debug)]
+enum OutputError<T> {
+    Codec(VvcCodecError),
+    Field {
+        id: T,
+        nal: usize,
+        reason: &'static str,
+    },
+}
+
+type OutputResult<T, R> = Result<R, OutputError<T>>;
+
+impl<T> From<VvcCodecError> for OutputError<T> {
+    fn from(value: VvcCodecError) -> Self {
+        Self::Codec(value)
+    }
+}
+
+impl<T> OutputError<T> {
+    fn report(self, at: impl FnOnce(T, usize)) -> VvcCodecError {
+        match self {
+            Self::Codec(error) => error,
+            Self::Field { id, nal, reason } => {
+                at(id, nal);
+                VvcCodecError::picture(reason)
+            }
+        }
+    }
+}
 
 /// Effect of the current picture's reconstruction on its own presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +169,18 @@ impl<T: Copy> VvcOutputOrder<T> {
         au: &VvcAccessUnit<S>,
         id: T,
     ) -> VvcCodecResult<VvcOutputBatch<T>> {
+        self.observe_tracked(au, id, |_, _| {})
+    }
+
+    /// As [Self::observe], reporting a proven field pairing violation at
+    /// its original picture ID and NAL index in that AU's `units()`. Other
+    /// failures do not invent a source or invoke the callback.
+    pub fn observe_tracked<S>(
+        &mut self,
+        au: &VvcAccessUnit<S>,
+        id: T,
+        at: impl FnOnce(T, usize),
+    ) -> VvcCodecResult<VvcOutputBatch<T>> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             self.reset();
         }
@@ -152,7 +197,7 @@ impl<T: Copy> VvcOutputOrder<T> {
             }
             Err(error) => {
                 self.reset();
-                Err(error)
+                Err(error.report(at))
             }
         }
     }
@@ -166,7 +211,7 @@ fn advance<T: Copy>(
     input: &Input<'_>,
     id: T,
     direct: impl Fn(u8) -> Option<VvcDirectReference>,
-) -> VvcCodecResult<VvcOutputBatch<T>> {
+) -> OutputResult<T, VvcOutputBatch<T>> {
     let picture = Sequence::next(state, input)?;
     let sequence = state.as_mut().expect("established by Sequence::next");
     let mut batch = VvcOutputBatch::new(&picture, input.slices.len());
@@ -180,7 +225,7 @@ fn advance<T: Copy>(
             .ok_or_else(|| VvcCodecError::picture("missing CVSS output flag"))?;
         dpb.start_sequence(no_prior, &mut batch)?;
     } else if picture.clvss {
-        dpb.start_layer(picture.layer);
+        dpb.start_layer(picture.layer)?;
     }
     let mut marking = None;
     let mut collocated = None;
@@ -213,14 +258,15 @@ fn advance<T: Copy>(
                 {
                     return Err(VvcCodecError::picture(
                         "different collocated pictures across slices",
-                    ));
+                    )
+                    .into());
                 }
             }
             let set = lists.marking()?;
             if marking.as_ref().is_some_and(|previous| previous != &set) {
-                return Err(VvcCodecError::picture(
-                    "different reference sets across slices",
-                ));
+                return Err(
+                    VvcCodecError::picture("different reference sets across slices").into(),
+                );
             }
             marking = Some(set);
             batch.references.push(lists);

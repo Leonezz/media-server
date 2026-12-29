@@ -77,6 +77,18 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
         au: &VvcLayeredAccessUnit<S>,
         ids: &[T],
     ) -> VvcCodecResult<Vec<VvcPictureOutputBatch<T>>> {
+        self.observe_au_tracked(au, ids, |_, _| {})
+    }
+
+    /// As [Self::observe_au], with the picture ID and the index in the
+    /// entire original AU's `units()` for a field pairing failure. A nested
+    /// SEI can be carried by a different PU in that AU.
+    pub fn observe_au_tracked<S>(
+        &mut self,
+        au: &VvcLayeredAccessUnit<S>,
+        ids: &[T],
+        at: impl FnOnce(T, usize),
+    ) -> VvcCodecResult<Vec<VvcPictureOutputBatch<T>>> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             self.reset();
         }
@@ -87,7 +99,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
             }
             Err(error) => {
                 self.reset();
-                Err(error)
+                Err(error.report(at))
             }
         }
     }
@@ -96,9 +108,9 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         ids: &[T],
-    ) -> VvcCodecResult<Vec<VvcPictureOutputBatch<T>>> {
+    ) -> super::OutputResult<T, Vec<VvcPictureOutputBatch<T>>> {
         if self.ended {
-            return Err(VvcCodecError::picture("picture after EOB"));
+            return Err(VvcCodecError::picture("picture after EOB").into());
         }
         if ids.is_empty()
             || ids.len() != au.pictures().len()
@@ -107,12 +119,12 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
                 .enumerate()
                 .any(|(i, id)| ids[..i].contains(id) || self.dpb.contains_id(*id))
         {
-            return Err(VvcCodecError::picture("expected a distinct ID for each PU"));
+            return Err(VvcCodecError::picture("expected a distinct ID for each PU").into());
         }
         if au.starts_cvs() {
             self.layers.clear();
         } else if self.position.is_none() {
-            return Err(VvcCodecError::picture("missing initial CVSS AU"));
+            return Err(VvcCodecError::picture("missing initial CVSS AU").into());
         }
 
         let limits = Limits::from(au.dpb_parameters());
@@ -127,22 +139,23 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
                 || seen >> layer.get() != 0
                 || poc.replace(pu.poc()).is_some_and(|p| p != pu.poc())
             {
-                return Err(VvcCodecError::picture("inconsistent VVC access unit"));
+                return Err(VvcCodecError::picture("inconsistent VVC access unit").into());
             }
             let mut state = self.layers.remove(&layer);
             if (au.starts_cvs() && !pu.starts_clvs()) || (!au.starts_cvs() && state.is_none()) {
-                return Err(VvcCodecError::picture("layer missing from CVSS AU"));
+                return Err(VvcCodecError::picture("layer missing from CVSS AU").into());
             }
             let boundary = Boundary::of(pu.units());
             if boundary == Boundary::EndOfBitstream {
                 if i + 1 != ids.len() {
-                    return Err(VvcCodecError::picture("picture after EOB"));
+                    return Err(VvcCodecError::picture("picture after EOB").into());
                 }
                 self.ended = true;
             }
             let input = Input {
                 layer,
                 constrained_rasl: pu.coded_picture().constrained_rasl(),
+                field: pu.coded_picture().field(),
                 tid: pu.temporal_id(),
                 config: pu.config(),
                 ph: pu.picture_header(),

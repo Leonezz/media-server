@@ -169,7 +169,9 @@ fn active_sps_limits_the_display_period_and_dpb_delay_independently() {
     let mut slot = units.clone();
     // FFmpeg trace_headers locates sps_field_seq_flag at NAL bit
     // 1173 and dpb_max_dec_pic_buffering_minus1[0] at bits 111..116.
-    field[0] = edited(&units[0], |body| body[144] |= 4);
+    field[0] = super::field_sps(&units[0]);
+    // §7.4.3.4 requires a matching FFI on every field.
+    field.insert(4, prefix(0, vec![168, 1, 0x92]));
     let bytes = units[0].payload();
     let mut b = MsbBitWriter::new();
     let copy = |range: std::ops::Range<usize>, b: &mut MsbBitWriter| {

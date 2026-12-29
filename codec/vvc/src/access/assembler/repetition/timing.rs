@@ -109,6 +109,27 @@ impl TimingOls {
             .map(|o| o.layers)
     }
 
+    /// Is this PU retained by at least one OLS at its maximum Htid?
+    /// A reference layer can be present with zero ordinary sublayers.
+    pub(in crate::access) fn includes_picture(
+        &self,
+        layer: crate::VvcLayerId,
+        tid: u8,
+        immediate: bool,
+    ) -> bool {
+        let mask = crate::access::layers::bit(layer);
+        self.entries.as_ref().is_none_or(|entries| {
+            entries.iter().any(|ols| {
+                let kept = if immediate {
+                    ols.layers
+                } else {
+                    ols.ordinary[usize::from(tid)]
+                };
+                kept & mask != 0
+            })
+        })
+    }
+
     pub(in crate::access) fn retained_bytes(&self) -> usize {
         self.entries.as_deref().map_or(0, size_of_val)
             + self.hrd.as_deref().map_or(0, VpsHrd::retained_bytes)
@@ -263,6 +284,9 @@ impl<'a> AuTiming<'a> {
     }
 
     pub(super) fn finish(mut self) -> Result<(), (crate::VvcLayerId, VvcCodecError)> {
+        if let Some(pictures) = &self.pictures {
+            pictures.require_frame_fields()?;
+        }
         if let (Some(cvs), Some(layers), Some(limits)) = (self.cvs, self.layers, self.limits) {
             cvs.sli.finish(&mut subpicture::Scope {
                 map: self.map,
@@ -510,7 +534,20 @@ impl<'a> AuTiming<'a> {
                                 );
                                 if let Some(layout) = current {
                                     let count = if let Some((source, value)) = pt {
-                                        self.pt.check(nal, source, value, layout.picture, limits)?
+                                        let facts = self.pt.check(
+                                            nal,
+                                            source,
+                                            value,
+                                            layout.picture,
+                                            limits,
+                                        )?;
+                                        if part.is_none()
+                                            && subpics.is_empty()
+                                            && let Some(pictures) = &mut self.pictures
+                                        {
+                                            pictures.picture_period(id, facts.periods_minus1);
+                                        }
+                                        facts.count
                                     } else {
                                         None
                                     };

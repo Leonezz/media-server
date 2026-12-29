@@ -39,7 +39,7 @@ use crate::{
     TrackCapabilityReason, TrackId, TrackKind, codecs,
     index::{
         BuiltinSession,
-        references::{VvcPictureId, VvcReferenceIndex, VvcReferenceTracker},
+        references::{VvcOrderFailure, VvcPictureId, VvcReferenceIndex, VvcReferenceTracker},
     },
     presentation::{
         ActionKind, Configuration, ConfigurationCause, ConfigurationId, MissingDependency,
@@ -656,7 +656,7 @@ impl AssemblyIndex {
         origins: &mut VvcOrigins,
         au: &VvcAccessUnit<T>,
         origin: impl Fn(usize) -> SubUnitId,
-    ) {
+    ) -> Result<(), VvcOrderFailure> {
         let Some(FrameAssembly {
             record,
             group,
@@ -671,7 +671,7 @@ impl AssemblyIndex {
             ..
         }) = self.frames.last_mut()
         else {
-            return;
+            return Ok(());
         };
         origins.check_continuity(au);
         origins.position = Some(au.position());
@@ -713,6 +713,7 @@ impl AssemblyIndex {
         let id = VvcPictureId {
             frame: *record,
             unit: SubUnitId(coded.start as u32),
+            field: au.field_info().map(|(nal, _)| origin(nal)),
         };
         // A valid SDP base alone cannot recover an APS delivered outside
         // the recording. Require a complete binding at the first VCL.
@@ -732,11 +733,10 @@ impl AssemblyIndex {
         }
         // A suffix APS can only supply a later picture.
         origins.observe(rest, |index| origin(slice + index));
-        let Some(batch) = batch else {
-            return;
-        };
+        let batch = batch?;
         *reconstruction_supported = start.is_some() && batch.output != VvcPictureOutput::Hidden;
         self.apply_vvc_output(self.frames.len() - 1, batch);
+        Ok(())
     }
 
     /// Publish only after attaching every projected PU and its physical
@@ -747,13 +747,15 @@ impl AssemblyIndex {
         tracker: &mut VvcLayeredReferenceTracker,
         frames: Range<usize>,
         au: &codec_vvc::access::VvcLayeredAccessUnit<SubUnitId>,
-    ) -> Option<codec_vvc::decode::DecodeError> {
+    ) -> Result<Option<codec_vvc::decode::DecodeError>, VvcOrderFailure> {
         let ids = self
             .frames
             .range(frames.clone())
-            .map(|frame| VvcPictureId {
+            .zip(au.pictures())
+            .map(|(frame, pu)| VvcPictureId {
                 frame: frame.record,
                 unit: SubUnitId(frame.coded.start as u32),
+                field: pu.field_info().map(|(nal, _)| au.units()[nal].1),
             })
             .collect::<Vec<_>>();
         let observation = tracker.observe(&mut self.vvc_references, au, &ids)?;
@@ -763,7 +765,7 @@ impl AssemblyIndex {
                     && result.batch.output != VvcPictureOutput::Hidden;
             self.apply_vvc_output(index, result.batch);
         }
-        observation.decode_error
+        Ok(observation.decode_error)
     }
 
     fn apply_vvc_output(
@@ -1506,11 +1508,36 @@ pub(super) fn av2_unresolved(error: &(dyn std::error::Error + 'static)) -> bool 
     })
 }
 
+impl VvcOrderFailure {
+    pub(crate) fn report(self, draft: &mut IngestDraft) {
+        // The reference index retains every failure. Only a known field
+        // origin warrants a diagnostic on an individual physical NAL.
+        if let Some(unit) = self.field {
+            assembly_issue(draft, unit, codecs::VVC, &self.error);
+        }
+    }
+}
+
 // A failed assembly can share a record with a valid picture. Report the
 // rejected input without corrupting the other pictures or the next delimiter.
 fn unresolved(
     draft: &mut IngestDraft,
     id: SubUnitId,
+    error: &(impl Diagnostic + std::error::Error + 'static),
+) {
+    let frame = draft.sub_units[id.0 as usize].frame_id;
+    assembly_issue(
+        draft,
+        id,
+        draft.frames[frame.0 as usize].codec.clone(),
+        error,
+    );
+}
+
+fn assembly_issue(
+    draft: &mut IngestDraft,
+    id: SubUnitId,
+    codec: CodecKind,
     error: &(impl Diagnostic + std::error::Error + 'static),
 ) {
     use crate::{DiagnosticId, DiagnosticIssue, DiagnosticSeverity};
@@ -1520,16 +1547,35 @@ fn unresolved(
         .diagnostic()
         .map_or("unresolved", |reason| reason.code());
     unit.label.push_str(&format!(" (assembly: {reason})"));
-    let frame = &mut draft.frames[unit.frame_id.0 as usize];
-    if frame.sub_units.len() == 1 {
-        frame.summary.clone_from(&unit.label);
-    }
-    if frame.is_corrupted {
-        // The record integrity check already reports the framing failure.
-        return;
+    // Live and transport readers index NALs before appending the media
+    // frame. Its ID is already stable, packet and clock bindings may not be.
+    let index = unit.frame_id.0 as usize;
+    let mut packet_id = None;
+    let mut timestamp_ms = None;
+    if index < draft.frames.len() {
+        let frame = &mut draft.frames[index];
+        if frame.sub_units.len() == 1 {
+            frame.summary.clone_from(&unit.label);
+        }
+        if frame.is_corrupted {
+            // The record integrity check already reports the framing failure.
+            return;
+        }
+        packet_id = draft
+            .container_configs
+            .mpegts
+            .vvc_unit(frame.id, id)
+            .map_or_else(|| frame.packet_ids.first().copied(), |nal| nal.packet);
+        timestamp_ms = draft
+            .container_configs
+            .ivf
+            .header
+            .as_ref()
+            .and_then(|h| h.time_base())
+            .map(|_| frame.pts_ms);
     }
     let source: &(dyn std::error::Error + 'static) = error;
-    let (code, severity) = if frame.codec == codecs::AV2 {
+    let (code, severity) = if codec == codecs::AV2 {
         if av2_unresolved(source) {
             ("AV2_ASSEMBLY_UNRESOLVED", DiagnosticSeverity::Warning)
         } else {
@@ -1549,22 +1595,16 @@ fn unresolved(
         id: DiagnosticId(issues.len() as u32),
         severity,
         code: code.into(),
-        title: format!("{} assembly failed", frame.codec.short_name()),
+        title: format!("{} assembly failed", codec.short_name()),
         detail: format!(
             "{} at bytes {}..{} ({reason})",
-            frame.codec.short_name(),
+            codec.short_name(),
             unit.byte_range.start,
             unit.byte_range.end
         ),
-        frame_id: Some(frame.id),
-        packet_id: frame.packet_ids.first().copied(),
-        timestamp_ms: draft
-            .container_configs
-            .ivf
-            .header
-            .as_ref()
-            .and_then(|h| h.time_base())
-            .map(|_| frame.pts_ms),
+        frame_id: Some(unit.frame_id),
+        packet_id,
+        timestamp_ms,
         measured_ms: None,
         threshold_ms: None,
     });
@@ -1740,7 +1780,7 @@ fn commit_vvc_group(
         *origins = VvcOrigins::default();
         return;
     }
-    assembly.bind_vvc_origins(origins, &au, |i| units[i].1);
+    let order = assembly.bind_vvc_origins(origins, &au, |i| units[i].1);
     let picture = assembly.frames.last().expect("attached VVC picture");
     let frame = &mut draft.frames[picture.record.0 as usize];
     frame.kind = if au.can_start_stream() {
@@ -1749,6 +1789,9 @@ fn commit_vvc_group(
         FrameKind::VideoDelta
     };
     let size = picture.display_size;
+    if let Err(failure) = order {
+        failure.report(draft);
+    }
     dimensions(draft, size);
 }
 

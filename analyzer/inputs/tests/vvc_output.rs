@@ -155,6 +155,180 @@ fn transport_pictures(source: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn vtm_fields(grouped: bool, second: u8) -> Bytes {
+    // Existing VTM pictures, with field sequences permitted in each PTL.
+    // For the grouped stream use a nested second field for both layers.
+    const GROUPED: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-grouped.vvc");
+    let (input, count) = if grouped {
+        (GROUPED, 18)
+    } else {
+        (vvc_fixture::VTM, 10)
+    };
+    let mut bytes = Vec::new();
+    for (i, (_, range)) in wire_codec::nalu::find_annexb_nalu_ranges(input)
+        .take(count)
+        .enumerate()
+    {
+        let mut nal = input[range].to_vec();
+        match (grouped, i) {
+            (false, 1) => {
+                nal[6] &= 0x7f;
+                nal[112] |= 0x80;
+            }
+            (true, 2) => {
+                nal[10] &= 0x7f;
+                nal[14] &= 0x7f;
+            }
+            (true, 3 | 8) => {
+                nal[6] &= 0x7f;
+                nal[111] |= 1;
+            }
+            (false, 5) | (true, 6) => {
+                bytes.extend([0, 0, 0, 1, 0, 0xb9, 168, 1, 0xb9, 0x80]);
+            }
+            (false, 8) => {
+                bytes.extend([0, 0, 0, 1, 0, 0xb9, 168, 1, second, 0x80]);
+            }
+            (true, 11) => {
+                bytes.extend([0, 0, 0, 1, 1, 0xb9, 168, 1, 0xf9, 0x80]);
+            }
+            (true, 14) => {
+                bytes.extend([0, 0, 0, 1, 0, 0xb9, 133, 4, 0x30, 168, 1, second, 0x80]);
+            }
+            _ => {}
+        }
+        bytes.extend([0, 0, 0, 1]);
+        bytes.extend(nal);
+    }
+    bytes.extend([0, 0, 0, 1, 0, 0xb1]);
+    bytes.into()
+}
+
+#[test]
+fn field_pairing_reports_the_original_sei_even_if_another_layer_fails_at_bump() {
+    use analyzer_inputs::{FrameId, PacketId};
+    // Top first, bottom second. For an unpaired following field the
+    // missing mate belongs to the previous SEI. In the last case the
+    // base-layer SEI applies to both layers and only layer 1 fails.
+    for (grouped, second, expected) in [
+        (false, 0xe9, None),
+        (false, 0xa9, Some(9)),
+        (false, 0x92, Some(5)),
+        (true, 0xe9, Some(16)),
+    ] {
+        let s = Inputs::from_bytes(
+            "fields.vvc",
+            vtm_fields(grouped, second),
+            Some(Path::new("fields.vvc")),
+        )
+        .unwrap();
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), if grouped { 4 } else { 2 });
+        let issues = s
+            .diagnostics
+            .iter()
+            .filter(|e| e.code == "VVC_ASSEMBLY_INVALID")
+            .collect::<Vec<_>>();
+        let Some(nal) = expected else {
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(s.presentation().displays().len(), 2);
+            continue;
+        };
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].frame_id, Some(FrameId(nal)));
+        assert_eq!(issues[0].packet_id, Some(PacketId(nal)));
+        assert!(s.sub_units[nal as usize].label.contains("assembly:"));
+        assert_eq!(
+            s.sub_units
+                .iter()
+                .filter(|u| u.label.contains("assembly:"))
+                .count(),
+            1
+        );
+        let failure = s.reference_error(frames.last().unwrap().record).unwrap();
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_vvc::VvcCodecError>(failure),
+            Some(codec_vvc::VvcCodecError::InvalidPicture { .. })
+        ));
+    }
+}
+
+#[test]
+fn field_error_can_precede_the_demuxed_frame_registration() {
+    use analyzer_inputs::{DemuxedVideo, FrameId, VideoInput, ingest::IngestDraft};
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+    };
+    use vvc_fixture::{BASE, transport};
+    let bytes = vtm_fields(false, 0xa9);
+    let at = wire_codec::nalu::find_annexb_nalu_ranges(&bytes)
+        .nth(8)
+        .unwrap()
+        .0
+        .start;
+    // Place the SEI on a different TS packet from its PES header and AUD.
+    let mut second = bytes[at..].to_vec();
+    second.splice(7..7, [0; 188]);
+    let ts = transport(
+        mpegts_formats::stream_type::VVC,
+        &[
+            (&bytes[..at], Some(BASE), None),
+            (&second, Some(BASE + 3_000), None),
+        ],
+    );
+    let s = Inputs::from_bytes("fields.ts", ts.into(), Some(Path::new("fields.ts"))).unwrap();
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 2);
+    let id = frames[1].record;
+    let frame = s.frame(id).unwrap();
+    assert_eq!(frame.packet_ids.len(), 2);
+    let issue = s
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "VVC_ASSEMBLY_INVALID")
+        .unwrap();
+    assert_eq!(issue.frame_id, Some(id));
+    assert_eq!(issue.packet_id, Some(frame.packet_ids[1]));
+    let sei = frame.sub_units[vvc_source(&s, id).unwrap().pes.len() + 1];
+    assert!(s.sub_units[sei.0 as usize].label.contains("assembly:"));
+
+    let stream = VvcAnnexB::decode_exact(bytes).unwrap();
+    let mut parser = VvcAccessUnitAssembler::default();
+    let mut units = Vec::new();
+    for n in stream.units() {
+        units.extend(parser.push(n.nal.clone(), ()).unwrap());
+    }
+    units.extend(parser.finish().unwrap());
+    let mut draft = IngestDraft::default();
+    let mut reader = DemuxedVideo::default();
+    let mut offset = 0;
+    for (i, unit) in units.into_iter().enumerate() {
+        let info = VideoFrameInfo::new(
+            VideoCodecCommon::VVC,
+            FrameType::CodedFrames,
+            MediaFrameTimestamp::new(0, 0),
+        );
+        let record = reader.index(
+            &mut draft,
+            FrameId(i as u32),
+            VideoInput::Sample(
+                &info,
+                &VideoFrameUnit::Vvc {
+                    unit: Box::new(unit),
+                },
+            ),
+            |bytes| {
+                let start = offset;
+                offset += bytes.len();
+                start..offset
+            },
+        );
+        assert!(!record.damaged);
+    }
+    assert!(draft.sub_units[9].label.contains("assembly:"));
+}
+
 #[test]
 fn ts_bumps_retain_the_original_pes_clock_and_nal_sources() {
     use vvc_fixture::{BASE, transport};

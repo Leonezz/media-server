@@ -4,11 +4,19 @@ use super::*;
 
 mod buffering;
 mod decoding_unit;
+mod frame_field;
 mod picture_timing;
 mod subpicture;
 
 const GROUPED: &[u8] = include_bytes!("../../../tests/vtm-grouped.vvc");
 const SEPARATE: &[u8] = include_bytes!("../../../tests/vtm-ols.vvc");
+
+fn field_sps(sps: &VvcNalUnit) -> VvcNalUnit {
+    edited(sps, |body| {
+        body[4] &= !0x80; // ptl_frame_only_constraint_flag
+        body[144] |= 4; // sps_field_seq_flag in vtm-du.vvc
+    })
+}
 
 fn first(data: &'static [u8], count: usize) -> Vec<VvcNalUnit> {
     VvcAnnexB::decode_exact(Bytes::from_static(data))

@@ -479,6 +479,9 @@ impl VvcConfig {
             pps.header().nuh_layer_id,
             sequence.sps_inter_layer_prediction_enabled_flag == Some(true),
         )?;
+        if sequence.sps_field_seq_flag {
+            layer.check_field_sps(s)?;
+        }
         if target.is_none() && !points.has_single_layer_ols() {
             return Err(VvcCodecError::unsupported(
                 "layer has no independent output layer set",
@@ -559,6 +562,9 @@ impl VvcConfig {
     }
     pub(super) fn reference_layers(&self) -> u64 {
         self.0.layer.dependencies
+    }
+    pub(super) fn check_field_picture(&self, tid: u8, immediate: bool) -> VvcCodecResult<()> {
+        self.0.layer.check_field_picture(tid, immediate)
     }
     pub fn direct_reference(&self, index: u8) -> Option<super::VvcDirectReference> {
         self.0.layer.direct.get(usize::from(index)).copied()

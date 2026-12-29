@@ -404,7 +404,7 @@ impl Layered {
         }
         origins.position = Some(au.position());
         let first = index.frames[frames.start].record;
-        let error = index.bind_vvc_layered_output(&mut self.tracker, frames, &au);
+        let order = index.bind_vvc_layered_output(&mut self.tracker, frames, &au);
         // A replay may enter this CVSS from an earlier suffix producer.
         // Retain the actual selection even when it is not a cold anchor.
         if let Some(slots) = restart
@@ -425,7 +425,7 @@ impl Layered {
             caps.reason = Some(crate::TrackCapabilityReason::PreviewLimit(
                 analyzer_core::model::PreviewLimit::new(
                     analyzer_core::Key::literal("vvc_multilayer_ols"),
-                    error.map_or_else(
+                    order.as_ref().ok().and_then(Option::as_ref).map_or_else(
                         || {
                             "VVC preview cannot reconstruct this multi-layer output layer set"
                                 .to_owned()
@@ -434,6 +434,9 @@ impl Layered {
                     ),
                 ),
             ));
+        }
+        if let Err(failure) = order {
+            failure.report(draft);
         }
         dimensions(draft, size);
         Ok(())
@@ -787,6 +790,7 @@ mod tests {
         assert!(
             index
                 .bind_vvc_layered_output(&mut tracker, 0..2, &au)
+                .unwrap()
                 .is_none()
         );
         let target = au.operating_point();

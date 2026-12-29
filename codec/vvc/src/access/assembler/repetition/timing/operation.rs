@@ -1,15 +1,19 @@
 //! H.266 V4 D.3.2 checks that need a specific operation point. A BP
 //! carried by one layer can describe a different set of pictures.
 
+mod display;
+use display::Display;
+
 use super::{Ols, SliLayer, TimingOls, picture::Limits};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluType,
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType,
     access::{
-        VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcSequenceHeader, VvcVideoParameters,
-        VvcVpsTiming, assembler::Picture, layers::bit, splitter::PhysicalPu,
+        VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcOperatingPoint, VvcSequenceHeader,
+        VvcVideoParameters, VvcVpsTiming, assembler::Picture, layers::bit, splitter::PhysicalPu,
+        vui::SourceScan,
     },
 };
-use codec_h26x::VvcBufferingPeriod;
+use codec_h26x::{VvcBufferingPeriod, VvcFrameFieldInfo, VvcPictureStructure, VvcSourceScanType};
 use std::sync::Arc;
 
 /// The VPS may share one table between many OLSs. Keep it once, indexed
@@ -23,13 +27,12 @@ pub(super) struct VpsHrd {
 impl VpsHrd {
     pub(super) fn bind(vps: &VvcVideoParameters) -> Option<Arc<Self>> {
         let general = vps.general_timing_hrd.as_ref()?;
-        (general.general_nal_hrd_params_present_flag || general.general_vcl_hrd_params_present_flag)
-            .then(|| {
-                Arc::new(Self {
-                    general: general.clone(),
-                    tables: vps.timing_parameters.as_slice().into(),
-                })
-            })
+        // §7.4.6.2: a fixed picture rate can be signalled even without
+        // NAL or VCL CPB schedules.
+        Some(Arc::new(Self {
+            general: general.clone(),
+            tables: vps.timing_parameters.as_slice().into(),
+        }))
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -191,9 +194,126 @@ pub(in crate::access) struct BpPictures<'a> {
     source: Source<'a>,
     projection: Option<Projection>,
     single_level: Option<SliLayer>,
+    frame_field_layers: u64,
+    display: Option<Display<'a>>,
 }
 
 impl<'a> BpPictures<'a> {
+    pub(in crate::access::assembler::repetition) fn select(
+        &mut self,
+        map: &TimingOls,
+        layers: u64,
+        point: Option<VvcOperatingPoint>,
+    ) {
+        self.display = Display::select(map, layers, &self.source, point);
+    }
+
+    pub(super) fn picture_period(&mut self, ols: u16, periods_minus1: u8) {
+        if let Some(display) = &mut self.display {
+            display.picture_period(ols, periods_minus1);
+        }
+    }
+
+    pub(in crate::access::assembler::repetition) fn check_display(
+        &self,
+    ) -> Result<(), (&'a VvcNalUnit, VvcCodecError)> {
+        if let Some(display) = &self.display {
+            display.check(self.frame_field_layers)?;
+        }
+        Ok(())
+    }
+
+    // D.12.6. A nested message can apply to pictures in other PUs.
+    // Only visit pictures in this AU, using each one's referenced SPS.
+    fn frame_sources(&self) -> impl Iterator<Item = (VvcLayerId, bool, Option<SourceScan>)> + '_ {
+        let (one, many) = match &self.source {
+            Source::Single(pic) => {
+                let sps = pic.config.sequence();
+                (
+                    Some((
+                        pic.header.nuh_layer_id,
+                        sps.sps_field_seq_flag,
+                        sps.vui.as_ref().map(|v| v.source_scan()),
+                    )),
+                    &[][..],
+                )
+            }
+            Source::Physical(pus) => (None, *pus),
+        };
+        one.into_iter().chain(
+            many.iter()
+                .map(|pu| (pu.layer, pu.timing.field_seq, pu.timing.scan)),
+        )
+    }
+
+    pub(in crate::access::assembler::repetition) fn frame_field(
+        &mut self,
+        layers: u64,
+        whole: u64,
+        info: VvcFrameFieldInfo,
+        nal: &'a VvcNalUnit,
+    ) -> VvcCodecResult<()> {
+        // H.274 §8.16.2 reserves code 3 for encoders, and requires
+        // decoders to interpret it as 2. Preserve the original on Wire.
+        let scan = match info.ffi_source_scan_type {
+            VvcSourceScanType::Reserved => VvcSourceScanType::Unspecified,
+            code => code,
+        };
+        let field = matches!(info.structure, VvcPictureStructure::Field(_));
+        let mut present = 0;
+        for (id, field_seq, source) in self.frame_sources() {
+            if bit(id) & layers == 0 {
+                continue;
+            }
+            present |= bit(id);
+            if field != field_seq {
+                return Err(VvcCodecError::picture(
+                    "frame-field information disagrees with SPS structure",
+                ));
+            }
+            if let Some(SourceScan::Known(expected)) = source
+                && expected != scan
+            {
+                return Err(VvcCodecError::picture(
+                    "frame-field information disagrees with VUI scan type",
+                ));
+            }
+            // H.274 Table 14 permits two or three alternating fields
+            // regardless of FixedPicRateWithinCvsFlag.
+            if let VvcPictureStructure::Frame(frame) = info.structure
+                && frame.ffi_top_field_first_flag.is_some()
+                && !matches!(frame.ffi_display_elemental_periods_minus1, 1 | 2)
+            {
+                return Err(VvcCodecError::picture(
+                    "invalid display period for alternating fields",
+                ));
+            }
+        }
+        self.frame_field_layers |= present;
+        if let Some(display) = &mut self.display
+            && let VvcPictureStructure::Frame(frame) = info.structure
+        {
+            display.frame(nal, frame, present & whole)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_frame_fields(&self) -> Result<(), (VvcLayerId, VvcCodecError)> {
+        // §7.4.3.4 and D.12.6 require an FFI on every such picture,
+        // independently of whether it is an output picture.
+        for (id, field_seq, source) in self.frame_sources() {
+            if (field_seq || matches!(source, Some(SourceScan::Mixed)))
+                && bit(id) & self.frame_field_layers == 0
+            {
+                return Err((
+                    id,
+                    VvcCodecError::picture("missing frame-field information"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_levels(
         &mut self,
         layers: u64,
@@ -228,6 +348,8 @@ impl<'a> BpPictures<'a> {
             source: Source::Single(picture),
             projection: None,
             single_level: None,
+            frame_field_layers: 0,
+            display: None,
         }
     }
 
@@ -236,6 +358,8 @@ impl<'a> BpPictures<'a> {
             source: Source::Physical(pictures),
             projection: None,
             single_level: None,
+            frame_field_layers: 0,
+            display: None,
         }
     }
 }
@@ -337,29 +461,36 @@ impl TimingOls {
             // durations do not constrain an extracted subpicture schedule.
             return Ok(());
         }
-        // C.1 step 4. A single-layer OLS always uses the referenced SPS.
-        let schedule = if layers.is_power_of_two() {
-            pictures.and_then(|pictures| pictures.source.sps(layers))
-        } else {
-            self.hrd.as_ref().and_then(|vps| {
-                let table = vps.tables.get(usize::from(ols?.hrd_index?))?;
-                Some(Schedule {
-                    general: &vps.general,
-                    rows: &table.sublayers,
-                    highest: table.vps_hrd_max_tid,
-                })
-            })
-        };
-        if let Some(schedule) = schedule {
+        if let Some(schedule) = self.schedule(layers, ols, pictures.as_deref().map(|p| &p.source)) {
             schedule.check(bp)?;
         }
         Ok(())
+    }
+
+    // C.1 step 4. A single-layer OLS always uses the referenced SPS.
+    fn schedule<'a>(
+        &'a self,
+        layers: u64,
+        ols: Option<&Ols>,
+        source: Option<&'a Source<'_>>,
+    ) -> Option<Schedule<'a>> {
+        if layers.is_power_of_two() {
+            source?.sps(layers)
+        } else {
+            let vps = self.hrd.as_ref()?;
+            let table = vps.tables.get(usize::from(ols?.hrd_index?))?;
+            Some(Schedule {
+                general: &vps.general,
+                rows: &table.sublayers,
+                highest: table.vps_hrd_max_tid,
+            })
+        }
     }
 }
 
 impl Source<'_> {
     fn project(&self) -> Projection {
-        use VvcNaluType::{GdrNut, RadlNut, RaslNut};
+        use VvcNaluType::{RadlNut, RaslNut};
         let mut result = Projection::default();
         match self {
             Self::Single(picture) => {
@@ -367,8 +498,11 @@ impl Source<'_> {
                 let ph = picture.picture_header();
                 let kind = h.nal_unit_type;
                 result.tid = h.temporal_id();
-                let immediate = !picture.mixed()
-                    && (kind.is_irap() || (kind == GdrNut && ph.ph_recovery_poc_cnt == Some(0)));
+                let immediate = crate::access::layers::immediate_refresh(
+                    kind,
+                    picture.mixed(),
+                    ph.ph_recovery_poc_cnt,
+                );
                 let not_discardable = result.tid == 0
                     && !ph.prefix.ph_non_ref_pic_flag
                     && picture

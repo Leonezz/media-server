@@ -1,7 +1,7 @@
 //! H.266 V4 §§7.4.2.4.3–4 and 8.3.1. Delimit physical picture units before
 //! OLS projection. A dependent layer can inherit the complete AU POC.
 use super::{
-    VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
+    VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
         BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting, PuSei, SliLayer,
         TimingOls, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
@@ -9,9 +9,10 @@ use super::{
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
-    layers::{LayerRules, bit},
+    layers::{DciFields, LayerRules, bit, immediate_refresh},
     operating_point::{OperatingInfo, opi_unit},
     picture::OrderSyntax,
+    vui::SourceScan,
 };
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax,
@@ -43,6 +44,7 @@ pub(super) struct SpsTiming {
     pub sli: SliLayer,
     pub hrd: Option<Arc<VvcTimingHrd>>,
     pub field_seq: bool,
+    pub scan: Option<SourceScan>,
     pub zero_dpb: bool,
 }
 
@@ -54,6 +56,8 @@ struct SpsSyntax {
 
 pub(super) struct PhysicalPu {
     pub timing: SpsTiming,
+    /// Source in the layered AU after removing must_discard NALs.
+    pub field: Option<(usize, codec_h26x::VvcFieldInfo)>,
     pub max_tid: u8,
     pub not_discardable: bool,
     pub ctbs: u64,
@@ -155,6 +159,8 @@ struct PhysicalPictures {
 
 #[derive(Default)]
 struct SourceSequence {
+    selected: Option<VvcOperatingPoint>,
+    dci_fields: DciFields,
     info: OperatingInfo,
     sps_in_cvs: u16,
     buffering: CvsBuffering,
@@ -178,7 +184,7 @@ impl SourceSequence {
             layers,
             eos_layers,
             eos_dependents,
-            pictures,
+            mut pictures,
             required_htid_plus1,
         } = pictures;
         // A later delimiter can trigger validation of this AU. Attribute
@@ -234,20 +240,31 @@ impl SourceSequence {
                 &video.timing_ols,
             )
             .with_buffering(&mut self.buffering, starts_cvs, video.limits)
-            .with_pictures(BpPictures::physical(&pictures))
+            .with_pictures(BpPictures::physical(&pictures), self.selected)
             // A DUI applies to an operation point, not the layer carrying
             // the SEI NAL. Use a safe upper bound if picture sizes differ.
             .with_max_ctbs(pictures.iter().map(|p| p.ctbs).max().expect("physical PU"));
+        let mut fields = Vec::new();
+        let mut bound = 0u64;
+        let mut discarded = 0;
         for (i, pu) in pictures.iter().enumerate() {
             let end = pictures.get(i + 1).map_or(units.len(), |next| next.start);
             let group = &units[pu.start..end];
             pu.sps_updates
                 .check(&mut self.sps_in_cvs, group, &mut *at)?;
+            let field_in_ols = pu.timing.field_seq
+                && video
+                    .timing_ols
+                    .includes_picture(pu.layer, pu.temporal_id, pu.immediate);
             let mut sei = PuSei::default();
             for (index, (n, tag)) in group.iter().enumerate() {
                 if n.must_discard() {
+                    discarded += 1;
                     continue;
                 }
+                self.dci_fields
+                    .observe(n, field_in_ols)
+                    .inspect_err(|_| at(tag))?;
                 let kind = n.header().nal_unit_type;
                 if kind.is_vcl() {
                     contents.observe_vcl(n.header(), !pu.mixed && !pu.immediate);
@@ -270,15 +287,32 @@ impl SourceSequence {
                     sei.observe(group, index).inspect_err(|_| at(tag))?;
                     timing.push(
                         pu.start + index,
-                        contents.observe(n).inspect_err(|_| at(tag))?,
+                        contents
+                            .observe_fields(n, |whole, info| {
+                                // One retained source per layer, even for nested
+                                // messages addressing PUs other than their owner.
+                                let fresh = whole & layers & !bound;
+                                if fresh != 0 {
+                                    bound |= fresh;
+                                    fields.push((fresh, pu.start + index - discarded, info));
+                                }
+                            })
+                            .inspect_err(|_| at(tag))?,
                     );
                 }
             }
         }
-        let nesting = contents.finish().map_err(|(layer, error)| {
-            at(vcl(layer));
+        let nesting = contents.finish(&units).map_err(|(tag, error)| {
+            at(tag);
             error
         })?;
+        if bound != 0 {
+            for pu in &mut pictures {
+                pu.field = fields.iter().find_map(|&(layers, nal, info)| {
+                    (bit(pu.layer) & layers != 0).then_some((nal, info))
+                });
+            }
+        }
         if let Err((i, error)) = self.declarations.check(&units, starts_cvs) {
             at(&units[i].1);
             return Err(error);
@@ -430,9 +464,13 @@ impl<T> Default for VvcAccessUnitSplitter<T> {
 type Group<T> = Vec<(VvcNalUnit, T)>;
 
 impl<T> VvcAccessUnitSplitter<T> {
-    pub(super) fn with_sets(sets: ParameterSets) -> Self {
+    pub(super) fn with_sets(sets: ParameterSets, selected: VvcOperatingPoint) -> Self {
         Self {
             sets,
+            sequence: SourceSequence {
+                selected: Some(selected),
+                ..SourceSequence::default()
+            },
             ..Self::default()
         }
     }
@@ -674,6 +712,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
                         timing,
+                        field: None,
                         max_tid: video.max_tid,
                         not_discardable: false,
                         ctbs: picture.ctbs,
@@ -861,6 +900,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     timing: SpsTiming {
                         sli: SliLayer::sequence(&sequence),
                         field_seq: sequence.sps_field_seq_flag,
+                        scan: sequence.vui.as_ref().map(|v| v.source_scan()),
                         zero_dpb: sequence
                             .dpb_parameters
                             .last()
@@ -913,9 +953,15 @@ impl<T> VvcAccessUnitSplitter<T> {
                 state.previous_tid0,
             )?
         };
-        let immediate = !pps.pps_mixed_nalu_types_in_pic_flag
-            && (kind.is_irap()
-                || (kind == VvcNaluType::GdrNut && order.ph_recovery_poc_cnt == Some(0)));
+        let immediate = immediate_refresh(
+            kind,
+            pps.pps_mixed_nalu_types_in_pic_flag,
+            order.ph_recovery_poc_cnt,
+        );
+        if bound.timing.field_seq {
+            rules.check_field_sps(prefix)?;
+            rules.check_field_picture(header.temporal_id(), immediate)?;
+        }
         Ok((
             Picture {
                 ctbs: pic_size_in_ctbs(prefix, pps),

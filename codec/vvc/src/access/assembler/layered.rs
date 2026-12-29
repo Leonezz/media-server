@@ -133,6 +133,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     pub fn unit_range(&self) -> Range<usize> {
         self.entry.range.clone()
     }
+    /// Whole-picture field information. The index is relative to the entire
+    /// projected AU: scalable nesting can bind an earlier PU's SEI here.
+    pub fn field_info(&self) -> Option<(usize, codec_h26x::VvcFieldInfo)> {
+        self.entry.picture.field
+    }
     pub fn config(&self) -> &'a VvcConfig {
         &self.entry.picture.config
     }
@@ -210,7 +215,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         reader.sets.next_picture();
         reader.layered = true;
         Ok(Self {
-            splitter: VvcAccessUnitSplitter::with_sets(reader.sets.clone()),
+            splitter: VvcAccessUnitSplitter::with_sets(reader.sets.clone(), plan.operating_point()),
             reader,
             plan,
             layers: std::array::from_fn(|_| Sequence::Start),
@@ -336,6 +341,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 }
             }
             let mut picture = self.reader.take_picture()?;
+            picture.field = pu.field;
             if let Err((index, error)) = self.reader.bind_crei(&mut picture, au.crei_active) {
                 at(&self.reader.units[index].1);
                 return Err(error);

@@ -1,6 +1,7 @@
 //! Reference marking (§§8.3.2–4), storage and bumping (Annex C.5.2).
 use super::{
-    VvcOutputBatch, VvcPendingOutput, VvcPictureOutput,
+    OutputResult, VvcOutputBatch, VvcPendingOutput, VvcPictureOutput,
+    fields::{Pairs, Queued},
     references::{Mark, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
     refresh::{Kind, Region, Role},
     sequence::Picture,
@@ -89,6 +90,7 @@ struct Entry<T> {
     marking: Marking,
     // Some(PicLatencyCount) iff marked "needed for output".
     latency: Option<u64>,
+    field: Option<Queued>,
     origin: Origin,
     geometry: VvcReferenceGeometry,
     subpictures: Vec<(Region, Origin)>,
@@ -110,6 +112,7 @@ impl<T: Copy> Entry<T> {
             non_ref: id.is_some() && picture.non_ref,
             marking,
             latency: (id.is_some() && picture.output).then_some(0),
+            field: None,
             origin: Origin::new(picture.role.kind),
             geometry: picture.geometry,
             subpictures: picture
@@ -204,6 +207,7 @@ impl<T: Copy> Entry<T> {
 pub(super) struct Dpb<T> {
     entries: Vec<Entry<T>>,
     last_output: Option<(i32, u8)>,
+    fields: Pairs<T>,
 }
 
 impl<T> Default for Dpb<T> {
@@ -211,6 +215,7 @@ impl<T> Default for Dpb<T> {
         Self {
             entries: Vec::new(),
             last_output: None,
+            fields: Pairs::default(),
         }
     }
 }
@@ -374,13 +379,15 @@ impl<T: Copy> Dpb<T> {
 
     /// A CLVSS alone does not begin a new CVS. Keep pending output and
     /// every other layer's reference state (§8.3.3).
-    pub fn start_layer(&mut self, layer: VvcLayerId) {
+    pub fn start_layer(&mut self, layer: VvcLayerId) -> OutputResult<T, ()> {
+        self.fields.end_layer(layer)?;
         for entry in &mut self.entries {
             if entry.layer == layer {
                 entry.marking = Marking::Unused;
             }
         }
         self.remove_unused();
+        Ok(())
     }
 
     fn remove_unused(&mut self) {
@@ -422,7 +429,7 @@ impl<T: Copy> Dpb<T> {
         &mut self,
         discard: bool,
         batch: &mut VvcOutputBatch<T>,
-    ) -> VvcCodecResult<()> {
+    ) -> OutputResult<T, ()> {
         if discard {
             batch.discarded.extend(
                 self.entries
@@ -435,6 +442,7 @@ impl<T: Copy> Dpb<T> {
                 self.bump(|_, id| batch.before.push(id))?;
             }
         }
+        self.fields.finish(discard)?;
         self.entries.clear();
         self.last_output = None;
         Ok(())
@@ -445,13 +453,13 @@ impl<T: Copy> Dpb<T> {
         picture: &Picture,
         id: T,
         batch: &mut VvcOutputBatch<T>,
-    ) -> VvcCodecResult<()> {
+    ) -> OutputResult<T, ()> {
         if self
             .entries
             .iter()
             .any(|e| e.layer == picture.layer && e.poc == picture.poc)
         {
-            return Err(VvcCodecError::picture("duplicate DPB picture order count"));
+            return Err(VvcCodecError::picture("duplicate DPB picture order count").into());
         }
         // C.5.2.2: making room may output multiple still-referenced pictures
         // before an unused buffer is finally freed.
@@ -463,9 +471,7 @@ impl<T: Copy> Dpb<T> {
                 .last_output
                 .is_some_and(|p| p >= (picture.poc, picture.layer.get()))
             {
-                return Err(VvcCodecError::picture(
-                    "picture precedes a committed output",
-                ));
+                return Err(VvcCodecError::picture("picture precedes a committed output").into());
             }
             for entry in &mut self.entries {
                 if entry.poc > picture.poc
@@ -477,8 +483,11 @@ impl<T: Copy> Dpb<T> {
         }
         // §C.3.4 stores even ph_non_ref_pic_flag pictures. Their use as a
         // reference is prohibited, and the next marking pass can remove them.
-        self.entries
-            .push(Entry::new(picture, Some(id), picture.poc, Marking::Short));
+        let mut entry = Entry::new(picture, Some(id), picture.poc, Marking::Short);
+        if entry.latency.is_some() {
+            entry.field = self.fields.queue(picture.layer, picture.field);
+        }
+        self.entries.push(entry);
         while self.pending() > picture.limits.reorder
             || picture.limits.latency.is_some_and(|limit| {
                 self.entries
@@ -495,10 +504,11 @@ impl<T: Copy> Dpb<T> {
         &mut self,
         layer: VvcLayerId,
         batch: &mut VvcOutputBatch<T>,
-    ) -> VvcCodecResult<()> {
+    ) -> OutputResult<T, ()> {
         while self.pending() != 0 {
             self.release(layer, batch)?;
         }
+        self.fields.finish(false)?;
         self.entries.clear();
         Ok(())
     }
@@ -510,7 +520,7 @@ impl<T: Copy> Dpb<T> {
             .count()
     }
 
-    fn release(&mut self, layer: VvcLayerId, batch: &mut VvcOutputBatch<T>) -> VvcCodecResult<()> {
+    fn release(&mut self, layer: VvcLayerId, batch: &mut VvcOutputBatch<T>) -> OutputResult<T, ()> {
         self.bump(|key, id| {
             if key == (batch.poc, layer.get()) {
                 batch.output = VvcPictureOutput::Immediate;
@@ -524,7 +534,7 @@ impl<T: Copy> Dpb<T> {
 
     // C.5.2.4. One bump releases *all* pending pictures with the minimum
     // POC, in layer order, even if the first alone would satisfy a limit.
-    fn bump(&mut self, mut output: impl FnMut((i32, u8), T)) -> VvcCodecResult<()> {
+    fn bump(&mut self, mut output: impl FnMut((i32, u8), T)) -> OutputResult<T, ()> {
         let poc = self
             .entries
             .iter()
@@ -540,11 +550,14 @@ impl<T: Copy> Dpb<T> {
         {
             let key = (poc, entry.layer.get());
             if self.last_output.is_some_and(|last| last >= key) {
-                return Err(VvcCodecError::picture("non-increasing DPB output"));
+                return Err(VvcCodecError::picture("non-increasing DPB output").into());
             }
             let id = entry
                 .id
                 .ok_or_else(|| VvcCodecError::picture("unavailable output picture"))?;
+            if let Some(field) = entry.field.take() {
+                self.fields.release(id, field)?;
+            }
             self.last_output = Some(key);
             entry.latency = None;
             output(key, id);

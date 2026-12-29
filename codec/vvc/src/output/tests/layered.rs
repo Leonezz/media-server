@@ -11,7 +11,7 @@ const SPATIAL: &[u8] = include_bytes!("../../../tests/vtm-spatial.vvc");
 
 type Au = VvcLayeredAccessUnit<VvcExtractionSource<usize>>;
 
-fn projected(units: impl IntoIterator<Item = VvcNalUnit>) -> Vec<Au> {
+pub(super) fn projected(units: impl IntoIterator<Item = VvcNalUnit>) -> Vec<Au> {
     projected_at(units, None)
 }
 
@@ -377,7 +377,7 @@ fn partial_clvss_never_revives_prior_output_as_a_generated_long_term_reference()
     };
     enqueue(&mut dpb, &lower, 0);
     enqueue(&mut dpb, &upper, 1);
-    dpb.start_layer(upper.layer);
+    dpb.start_layer(upper.layer).unwrap();
     assert_eq!(dpb.retained_references().collect::<Vec<_>>(), [(0, false)]);
     let mut recovery = Picture {
         poc: 2,

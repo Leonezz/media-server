@@ -2,8 +2,9 @@
 //! extension bits. A PU can span several NAL units of either SEI kind.
 
 use super::{
-    MAX_SEI_DETAIL_HEAP_BYTES, VvcBufferingPeriod, VvcDecodingUnitPrefix, VvcScalableNesting,
-    VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui, nesting,
+    MAX_SEI_DETAIL_HEAP_BYTES, PrefixSyntax, VvcBufferingPeriod, VvcDecodingUnitPrefix,
+    VvcFrameFieldInfo, VvcScalableNesting, VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui,
+    nesting,
 };
 use crate::{SeiData, SeiPayload};
 use std::{ops::Range, sync::Arc};
@@ -94,6 +95,36 @@ impl VvcSeiMessages {
             .map_or(0, |more| layer_mask(nal_layer_id, more))
     }
 
+    /// A complete H.274 §8.16 message at a logical offset returned by
+    /// [`Self::layer_payloads`]. A reserved suffix payload or malformed
+    /// prefix has no interpretation, even if its payload type matches.
+    pub fn frame_field_at(&self, header: SeiPayload, offset: u32) -> Option<VvcFrameFieldInfo> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::FrameFieldInfo)
+        ) {
+            return None;
+        }
+        // Each wrapper starts before its children. Both levels record
+        // offsets in the same RBSP. D.6.2 forbids recursive nesting.
+        let mut list = self;
+        for _ in 0..=1 {
+            if let Ok(i) = list
+                .omitted_frame_fields
+                .binary_search_by_key(&offset, |entry| entry.0)
+            {
+                return Some(list.omitted_frame_fields[i].1);
+            }
+            let end = list.messages.partition_point(|m| m.rbsp_offset <= offset);
+            let m = list.messages[..end].last()?;
+            if let SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) = &m.data {
+                return (m.rbsp_offset == offset).then_some(*info);
+            }
+            list = nested(&m.data)?;
+        }
+        None
+    }
+
     /// D.2.2 payload headers and logical byte offsets in this NAL's RBSP.
     /// The offset addresses the first byte after the payload size field.
     pub fn pu_payloads(&self) -> impl Iterator<Item = (SeiPayload, u32)> + '_ {
@@ -174,6 +205,25 @@ impl VvcSeiMessages {
         }
         if omitted {
             self.keep_declarations(header, offset, data);
+            // Keep the parsed fields only when dropping their owning
+            // message. Every entry is charged to MAX_PU_PAYLOADS above.
+            match data {
+                SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => {
+                    self.omitted_frame_fields.push((offset, *info));
+                }
+                SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
+                    self.omitted_frame_fields
+                        .extend(sn.nested.messages.iter().filter_map(|m| match &m.data {
+                            SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => {
+                                Some((m.rbsp_offset, *info))
+                            }
+                            _ => None,
+                        }));
+                    self.omitted_frame_fields
+                        .extend_from_slice(&sn.nested.omitted_frame_fields);
+                }
+                _ => {}
+            }
             for entry in records(header, offset, data) {
                 self.omitted_pu_payloads.push(entry);
             }

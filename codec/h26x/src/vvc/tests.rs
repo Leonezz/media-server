@@ -1233,6 +1233,54 @@ mod picture_timing;
 mod subpicture;
 
 #[test]
+fn frame_field_lookup_uses_typed_prefix_values_at_the_original_logical_offsets() {
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(skip);
+        raw.extend([42, 4, 0, 0, 1, 2]); // one EPB before the nested frame
+        let start = raw.len() as u32;
+        raw.extend([133, 5, 0x30, 168, 2, 0, 0x34]); // reserved scan code
+        raw.extend([168, 1, 0x92, 0x80]);
+        let report = inspect(Prefix, &rbsp_vec_to_ebsp_bytes(raw));
+        let sei = report.parsed.unwrap();
+        let values = sei.layer_payloads(2).map(|(h, offset, layers, _)| {
+            (
+                offset - start,
+                layers & 0xf,
+                sei.frame_field_at(h, offset).unwrap().ffi_source_scan_type,
+            )
+        });
+        assert!(values.eq([
+            (5, 12, VvcSourceScanType::Reserved),
+            (9, 4, VvcSourceScanType::Unspecified)
+        ]));
+        if skip == 0 {
+            assert!(sei.omitted_frame_fields.is_empty());
+            let scan = node(&report.tree, "ffi_source_scan_type");
+            assert_eq!(scan.span.start, BitPos::new(start + 7, 2));
+            assert_eq!(scan.span.effective_bits, 2);
+            assert_eq!(
+                report.tree.node_at_bit(scan.span.start),
+                BitHit::Node(scan.id)
+            );
+        } else {
+            assert_eq!(sei.omitted_frame_fields.len(), 2);
+            assert_eq!(
+                sei.retained_heap_bytes(),
+                buffer_bytes(&sei.messages)
+                    + buffer_bytes(&sei.omitted_pu_payloads)
+                    + buffer_bytes(&sei.omitted_frame_fields)
+                    + sei.omitted_targets.as_ref().unwrap().heap_bytes()
+            );
+        }
+    }
+    for (place, payload) in [(Suffix, 0x92), (Prefix, 0)] {
+        let sei = inspect(place, &[168, 1, payload, 0x80]).parsed.unwrap();
+        let m = &sei.messages[0];
+        assert!(sei.frame_field_at(m.header, m.rbsp_offset).is_none());
+    }
+}
+
+#[test]
 fn layer_content_uses_original_masks_and_ranges_past_the_detail_budget() {
     for skip in [0, MAX_SEI_MESSAGES] {
         let mut raw = [42, 1, 0x55].repeat(skip);

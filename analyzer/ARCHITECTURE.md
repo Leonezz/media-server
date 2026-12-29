@@ -341,6 +341,12 @@ configuration. A citation alone says nothing about which checks ran.
   and reference state start afresh. A gap or a failed assembly cancels the handoff.
   An end-of-bitstream NAL drains pending output. An end-of-sequence NAL or a
   physical file boundary alone leaves unproved displays pending.
+  The [field pairing check](../codec/vvc/src/output/fields.rs) follows actual
+  output within each coded layer video sequence. A queued picture carries
+  the original frame-field SEI location through reordering. When one nested
+  message covers several layers, the diagnostic points at its source NAL
+  even if a different layer fails later. Subpicture-only information cannot
+  establish a whole-picture pairing.
 - **VVC containers and capture.** MP4 and Matroska retain opaque VVC samples,
   timing and configuration bytes. The project lacks the ISO/IEC 14496-15:2024
   text needed to implement the MP4 binding. The [MPEG-TS reader](inputs/src/ingest/mpegts/vvc.rs)
