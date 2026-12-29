@@ -298,6 +298,17 @@ pub enum FLVTagType {
 
 `ValueStatus` 表示码表分配状态。`Assigned` 有指定含义，`Unspecified` 表示规范明定的“未指定”，`Reserved` 留作保留用途，`Unassigned` 尚未分配，`Deprecated` 已弃用，`Private` 用于私有约定，`Dynamic` 需要动态绑定。解析器是否接受取决于适用规则，不能仅按状态名推断。例如动态 PT 可先读出编号，只有同一协商代次、同一媒体段的实际绑定才能确定编码。
 
+**用 `Semantics.domain` 指明字段怎样解释。** 复用已有声明能确定的取值类别。遇到下表中的例外，在原字段或产生它的宏上写 `#[wire(domain = ...)]`。这项声明不参与读写、校验或会话选择。
+
+| `ValueDomain` | 何时使用 | 怎样声明 |
+| --- | --- | --- |
+| `Code` | 规范或登记表给码值赋义 | `values = T` 自动给出。已确定是码、还没有查询表时用 `domain = Code` |
+| `Negotiated` | 会话或协议约定的绑定能决定或覆盖含义 | RTP 扩展 ID 和 SDP rtpmap 的 PT 写 `domain = Negotiated`。RTP 头的 PT 同时保留 `values = StaticRtpPayloadTypeInfo`，静态表命中仍不能代替实际协商 |
+| `Numeric` | 数值本身表示量、计数或序号 | `quantity = Q` 自动给出。没有专门的量时可以直接写 `domain = Numeric`，如时钟刻度。带有单位的字段也可能存储编码索引 |
+| `Opaque` | 这一层只保留字节或文本供其他语法解释 | `wire_opaque` 自动给出。需要在业务类型里存储的原始内容用 `domain = Opaque`，如 RTP 扩展项的内容 |
+
+按定义键查看分类时，先核对 `CodeWithoutTable` 和只有表格出处、尚未声明类别的 `TableCitationOnly`。表格也可列出约束或计算步骤。只有引用时需回到原始定义判断它是否适合做码表。`Unclassified` 表示声明不足，既不计作已覆盖，也不自动要求补表。结构分组与本地定义分别列出。审计不按字段名、整数宽度、显示进制或文案猜测含义，也不以绑定数量代替取值完备性测试。
+
 <a name="wire-values"></a>
 
 ### 8.3 分开描述字段角色、值的来源和解释阶段
@@ -570,6 +581,7 @@ trun 样本显式声明      → Sample(ticks)
 
 ```sh
 cargo test -p wire-macros --lib schema_ids_are_unique -- --nocapture
+cargo test -p wire-macros --lib coverage::list_field_domains -- --ignored --exact --nocapture
 cargo test -p wire-codec --lib
 cargo test -p codec-h264 --lib avcc::tests
 cargo test -p flv-formats --lib
