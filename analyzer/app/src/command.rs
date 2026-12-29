@@ -21,6 +21,7 @@ pub enum AppCommand {
     SwapComparison(SessionId),
     CloseTab(SessionId),
     OpenPaths(Vec<PathBuf>),
+    RetryOpenFiles,
     OpenExample,
     Locate(crate::Location),
     DismissTimeRequest,

@@ -302,6 +302,7 @@ impl WorkspaceEngine {
             && !matches!(
                 cmd,
                 AppCommand::OpenPaths(_)
+                    | AppCommand::RetryOpenFiles
                     | AppCommand::OpenExample
                     | AppCommand::CancelOpen(_)
                     | AppCommand::RequestOpenFileDialog
@@ -350,6 +351,12 @@ impl WorkspaceEngine {
             AppCommand::CloseTab(sid) => self.close_tab(sid, &mut effects),
             AppCommand::OpenPaths(paths) => {
                 if !paths.is_empty() {
+                    effects.push(self.open_files(paths));
+                }
+            }
+            AppCommand::RetryOpenFiles => {
+                if !self.retry_paths.is_empty() {
+                    let paths = std::mem::take(&mut self.retry_paths);
                     effects.push(self.open_files(paths));
                 }
             }

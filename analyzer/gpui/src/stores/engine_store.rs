@@ -369,9 +369,7 @@ impl EngineStore {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if let AppCommand::OpenPaths(paths) = &cmd
-            && paths.as_slice() != self.engine.retry_paths()
-        {
+        if matches!(&cmd, AppCommand::OpenPaths(paths) if !paths.is_empty()) {
             self.file_options = Default::default();
         }
         self.dispatch_inner(cmd, window, cx);

@@ -403,7 +403,7 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                         engine,
                         "retry-files",
                         t!("open_retry_files"),
-                        AppCommand::OpenPaths(store.engine.retry_paths().to_vec()),
+                        AppCommand::RetryOpenFiles,
                     )
                     .xsmall(),
                 )
@@ -486,7 +486,7 @@ impl AnalyzerWindow {
                     engine,
                     "retry-open",
                     t!("open_retry"),
-                    AppCommand::OpenPaths(paths.to_vec()),
+                    AppCommand::RetryOpenFiles,
                 ))
             })
             .child(

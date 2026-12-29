@@ -231,6 +231,23 @@ mod tests {
     }
 
     #[test]
+    fn retry_uses_the_failed_request_once_even_before_the_first_tab_opens() {
+        let (mut engine, _) = WorkspaceEngine::new(vec![]);
+        assert!(engine.reduce(AppCommand::RetryOpenFiles).is_empty());
+        let failed = begin(&mut engine, &["source.obu"]);
+        engine.apply_event(failure(failed, "source.obu"));
+        let effects = engine.reduce(AppCommand::RetryOpenFiles);
+        let [AppEffect::OpenFiles { task_id, paths }] = effects.as_slice() else {
+            panic!("retry should reopen the source");
+        };
+        assert_ne!(*task_id, failed);
+        assert_eq!(paths, &[PathBuf::from("source.obu")]);
+        assert!(engine.reduce(AppCommand::RetryOpenFiles).is_empty());
+        engine.apply_event(failure(*task_id, "source.obu"));
+        assert_eq!(engine.retry_paths(), paths);
+    }
+
+    #[test]
     fn retry_targets_follow_the_visible_error_under_reordered_completions() {
         let (mut engine, _) = WorkspaceEngine::new(vec![]);
         let slow = begin(&mut engine, &["earlier.flv"]);
@@ -251,6 +268,12 @@ mod tests {
             Some(("Could not open missing.flv".into(), true))
         );
         assert_eq!(engine.protected_recordings(), [PathBuf::from("loaded.flv")]);
+        let effects = engine.reduce(AppCommand::RetryOpenFiles);
+        let [AppEffect::OpenFiles { task_id, paths }] = effects.as_slice() else {
+            panic!("only the latest failed path should be retried");
+        };
+        assert_eq!(paths, &[PathBuf::from("missing.flv")]);
+        engine.apply_event(failure(*task_id, "missing.flv"));
         engine.set_status("different operation", true);
         assert!(engine.retry_paths().is_empty());
     }
