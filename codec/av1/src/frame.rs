@@ -346,13 +346,11 @@ impl Av1FrameHeaderPrefix {
         if let Some(model) = model
             && b.bit(f.buffer_removal_time_present_flag)?
         {
-            let (temporal, spatial) = ctx
-                .extension
-                .map_or((0, 0), |e| (e.temporal_id.get(), e.spatial_id.get()));
+            // With no extension, timing uses the inferred layer (0, 0).
+            // OBU filtering separately retains all unextended units.
+            let layer = ctx.extension.unwrap_or_default();
             for (index, op) in seq.operating_points().enumerate() {
-                let applies = op.idc == 0
-                    || (op.idc & (1 << temporal) != 0 && op.idc & (1 << (spatial + 8)) != 0);
-                if applies && op.buffer_delay.is_some() {
+                if op.idc.covers_layer(layer) && op.buffer_delay.is_some() {
                     b.scope_indexed(f.operating_point, index as u32, |b| {
                         b.u32_bits(
                             f.buffer_removal_time,
@@ -447,7 +445,7 @@ pub(crate) fn trailing_bytes<C: ByteCursor>(c: &mut C) -> Av1CodecResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seq::{Av1BufferDelay, Av1DecoderModel, Av1TimingInfo};
+    use crate::seq::{Av1BufferDelay, Av1DecoderModel, Av1OperatingPointIdc, Av1TimingInfo};
     use bytes::Bytes;
     use std::collections::VecDeque;
     use wire_codec::{BitHit, BitPos, SyntaxValue};
@@ -636,9 +634,9 @@ mod tests {
             encoder: 2,
             low_delay_mode: false,
         });
-        seq.tools.operating_point_idc_0 = 0x101;
+        seq.tools.operating_point_idc_0 = Av1OperatingPointIdc::try_new(0x101).unwrap();
         let mut additional = seq.operating_points().next().unwrap();
-        additional.idc = 0x202;
+        additional.idc = Av1OperatingPointIdc::try_new(0x202).unwrap();
         seq.tools.additional_operating_points.push(additional);
         let seq = Av1SequenceHeader::from_obu(&seq.to_obu().unwrap()).unwrap();
         let ctx = Av1FrameContext {
@@ -672,6 +670,29 @@ mod tests {
             report
                 .tree
                 .find_by_path("uncompressed_header.operating_point[1].buffer_removal_time")
+                .unwrap()
+                .value,
+            SyntaxValue::UInt(9)
+        );
+        let unextended = Av1FrameContext {
+            extension: None,
+            ..ctx
+        };
+        let (report, _) = Av1FrameHeaderPrefix::inspect_prefix_with(
+            Bytes::from_static(&[0x15, 0, 0x32]),
+            unextended,
+        );
+        report.parsed.unwrap();
+        assert!(
+            report
+                .tree
+                .find_by_path("uncompressed_header.operating_point[1]")
+                .is_none()
+        );
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("uncompressed_header.operating_point[0].buffer_removal_time")
                 .unwrap()
                 .value,
             SyntaxValue::UInt(9)

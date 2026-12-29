@@ -2,7 +2,9 @@
 //! and §5.9.2 Temporal Unit keyframe inspection.
 
 mod context;
+mod operating_point;
 pub use context::*;
+pub use operating_point::{Av1OperatingPointIdc, Av1OperatingPointIndex};
 
 use std::{
     borrow::Cow,
@@ -495,24 +497,8 @@ impl Default for Av1ColorConfig {
     doc = "Five-bit value plus one giving the number of operating points (1 to 32) declared by the sequence."
 )]
 #[wire_transient(
-    operating_point_idc,
-    doc = "Twelve-bit bitmask selecting temporal layers (bits 0 to 7) and spatial layers (bits 8 to 11) for this operating point, or zero for all layers."
-)]
-#[wire_transient(
     decoder_model_present_for_this_op,
     doc = "Flag indicating that decoder and encoder buffer delay parameters follow for this operating point."
-)]
-#[wire_transient(
-    decoder_buffer_delay,
-    doc = "Delay in 1/90000-second units between frame arrival in the smoothing buffer and removal for decoding for this operating point."
-)]
-#[wire_transient(
-    encoder_buffer_delay,
-    doc = "Delay in 1/90000-second units between encoding a frame and transmitting its first bit for this operating point."
-)]
-#[wire_transient(
-    low_delay_mode_flag,
-    doc = "Flag enabling low-delay smoothing buffer operation for this operating point."
 )]
 #[wire_transient(
     initial_display_delay_present_for_this_op,
@@ -742,16 +728,22 @@ impl Av1SequenceHeader {
             }
             let model = tools.timing.and_then(|t| t.decoder_model);
             let initial_display_delay_present_flag = b.bit(f.initial_display_delay_present_flag)?;
-            let operating_points_cnt_minus_1 = b.u8_bits(f.operating_points_cnt_minus_1, 5)?;
+            let operating_points_cnt_minus_1 =
+                b.u8_bits(f.operating_points_cnt_minus_1, Av1OperatingPointIndex::BITS)?;
             for i in 0..=operating_points_cnt_minus_1 {
                 let op =
                     b.scope_indexed(f.operating_point, u32::from(i), |ob| -> Av1CodecResult<_> {
-                        let idc = ob.u16_bits(f.operating_point_idc, 12)?;
-                        let level_idx = ob.try_map_bits(f.seq_level_idx_0, 5, |v| {
+                        let point = Av1OperatingPoint::F;
+                        let idc = ob.try_map_bits(point.idc, Av1OperatingPointIdc::BITS, |v| {
+                            let idc = Av1OperatingPointIdc::try_new(v as u16)?;
+                            tools.check_distinct_idc(usize::from(i), idc)?;
+                            Ok::<_, Av1CodecError>(idc)
+                        })?;
+                        let level_idx = ob.try_map_bits(point.level, 5, |v| {
                             Ok::<_, Av1CodecError>(Av1Level::from_5bits(v as u8))
                         })?;
                         let tier = if level_idx.get() > 7 {
-                            ob.try_map_bit(f.seq_tier_0, |high| {
+                            ob.try_map_bit(point.tier, |high| {
                                 Ok::<_, Av1CodecError>(Av1Tier::from_bool(high))
                             })?
                         } else {
@@ -762,9 +754,9 @@ impl Av1SequenceHeader {
                         {
                             let bits = u32::from(m.buffer_delay_length);
                             Some(Av1BufferDelay {
-                                decoder: ob.u32_bits(f.decoder_buffer_delay, bits)?,
-                                encoder: ob.u32_bits(f.encoder_buffer_delay, bits)?,
-                                low_delay_mode: ob.bit(f.low_delay_mode_flag)?,
+                                decoder: ob.u32_bits(Av1BufferDelay::F.decoder, bits)?,
+                                encoder: ob.u32_bits(Av1BufferDelay::F.encoder, bits)?,
+                                low_delay_mode: ob.bit(Av1BufferDelay::F.low_delay_mode)?,
                             })
                         } else {
                             None
@@ -773,15 +765,12 @@ impl Av1SequenceHeader {
                         if initial_display_delay_present_flag
                             && ob.bit(f.initial_display_delay_present_for_this_op)?
                         {
-                            op_delay = Some(ob.try_map_bits(
-                                f.initial_display_delay_minus_1_0,
-                                4,
-                                |v| {
+                            op_delay =
+                                Some(ob.try_map_bits(point.initial_display_delay, 4, |v| {
                                     Ok::<_, Av1CodecError>(
                                         Av1InitialDisplayDelay::from_4bits_minus_1(v as u8),
                                     )
-                                },
-                            )?);
+                                })?);
                         }
                         Ok(Av1OperatingPoint {
                             idc,
