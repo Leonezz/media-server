@@ -456,6 +456,14 @@ configuration. A citation alone says nothing about which checks ran.
   neither MP4 timestamps nor an associated alpha track. Planning checks the
   entire range before creating a destination and rejects any required visual
   association that the output would lose.
+- **Per-sample geometry.** The [visual group index](../adapters/mp4/src/inventory/visual.rs)
+  resolves track and fragment descriptions before clipping. A delayed display
+  carries its producer's sample mapping. An explicit redisplay carries the
+  mapping of its instruction. Default preview, thumbnails and scans check the
+  final display selected for that record. Explicit picture requests check the
+  coded sample. Keep the physical alpha link available even if the pair cannot
+  be composited. [Flat MP4 export](../adapters/mp4/src/mux/visual.rs) rebuilds
+  the runs and description indices for the selected range.
 - **Embedded AV2 opacity.** The [layer resolver](../adapters/mp4/src/av2/embedded.rs)
   follows the direct colour layer and matching auxiliary layers through stream
   renumbering. Each sample binds its output instructions to physical OBU IDs.
@@ -483,6 +491,12 @@ configuration. A citation alone says nothing about which checks ran.
   Picture and display queries follow the producer. An SDI auxiliary role
   keeps the picture individually addressable and out of default playback.
   A role alone provides no compositing instructions.
+- **VVC object metadata.** Freeze the original SEI locations when parsing
+  the access unit. Apply annotated region and object mask changes when the
+  DPB releases the picture, in output order. Attach the result to its producer
+  even if a later unit or end-of-stream triggered output. The paginated
+  `query annotations` view follows separate origins for a label definition,
+  an object's label assignment and its bounding box.
 - **AV2 auxiliary displays.** For raw OBU, IVF and MP4 input, the graph
   indexes the role selected by each frame instruction at its first unit.
   Picture queries follow the producer. Display queries follow the explicit
