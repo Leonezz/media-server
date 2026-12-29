@@ -1,6 +1,9 @@
 //! ISO/IEC 13818-7 §6.2, tables 2–7. ADTS frames carry one to four
 //! raw_data_block()s. Only protected multi-block frames signal their boundaries.
 
+mod output;
+pub use output::AdtsConfig;
+
 use wire_codec::{
     BitCursor, BitEncode, BitWrite, ByteCursor, ByteReader, ByteWriter, FieldSpec, MsbBitReader,
     MsbBitWriter, StructSchema, SyntaxNode, WireEncode, WireInspect, WireSchema,
@@ -11,12 +14,10 @@ use crate::{
     mpeg4_configuration::AacVersion,
     mpeg4_configuration::audio_specific_config::{
         AudioSpecificConfig, indexed_channels,
-        sampling_frequency_index::{
-            KnownFrequencyIndex, SamplingFrequency, SamplingFrequencyIndex,
-        },
+        sampling_frequency_index::{KnownFrequencyIndex, SamplingFrequencyIndex},
     },
     mpeg4_configuration::program_config_element::{ObjectType, ProgramConfigElement},
-    raw_data_block::RawDataBlockPrefix,
+    raw_data_block::{ElementKind, RawDataBlockPrefix},
 };
 
 /// ADTS fixed and variable frame header.
@@ -112,8 +113,23 @@ impl AacVersion {
     }
 }
 
+fn check_program(
+    profile: ObjectType,
+    frequency: KnownFrequencyIndex,
+    pce: &ProgramConfigElement,
+) -> AACCodecResult<()> {
+    if pce.object_type != profile || pce.sampling_frequency_index != frequency.index() {
+        return Err(AACCodecError::InvalidSyntax(
+            "ADTS and program configuration disagree",
+        ));
+    }
+    Ok(())
+}
+
 impl AdtsHeader {
     pub const LEN: usize = 7;
+    const MAX_FRAME_LEN: usize = (1 << 13) - 1;
+    const VBR_FULLNESS: u16 = (1 << 11) - 1;
 
     /// Recognize the syncword and zero layer bits before checking the rest of a header.
     pub fn has_syncword(bytes: &[u8]) -> bool {
@@ -159,17 +175,11 @@ impl AdtsHeader {
             return Ok(self.indexed_config(profile).map(Vec::from));
         }
         let mut b = MsbBitReader::new(raw_data_block);
-        if b.u8_bits(RawDataBlockPrefix::F.id_syn_ele, 3)? != 5 {
+        if RawDataBlockPrefix::read_kind(&mut b)? != ElementKind::ProgramConfig {
             return Ok(None);
         }
         let pce = ProgramConfigElement::decode_for(&mut b, self.version())?;
-        if pce.object_type != profile
-            || pce.sampling_frequency_index != self.sampling_frequency_index.index()
-        {
-            return Err(AACCodecError::InvalidSyntax(
-                "ADTS and program configuration disagree",
-            ));
-        }
+        check_program(profile, self.sampling_frequency_index, &pce)?;
         let mut writer = MsbBitWriter::with_capacity(16);
         writer.write_bits(5, u64::from(u8::from(profile)) + 1)?;
         writer.write_bits(4, u64::from(u8::from(self.sampling_frequency_index)))?;
@@ -293,52 +303,11 @@ impl AdtsHeader {
         indexed_channels(self.channel_configuration).map(u16::from)
     }
 
-    /// Construct a 7-byte MPEG-4 ADTS header (`protection_absent = true`, single
-    /// raw data block, VBR fullness) from a validated [`AudioSpecificConfig`].
+    /// Build an MPEG-4 VBR header for a single complete, nonempty raw block.
+    /// The length must already include any leading program configuration.
+    /// Use [`AdtsConfig::encode_access_unit`] to supply one from ASC.
     pub fn from_asc(asc: &AudioSpecificConfig, raw_payload_len: usize) -> AACCodecResult<Self> {
-        let aot = u8::from(asc.audio_object_type);
-        if !(1..=4).contains(&aot) {
-            return Err(AACCodecError::InvalidSyntax(
-                "ADTS only supports AAC audio object types 1..=4",
-            ));
-        }
-        asc.check_ssr()?;
-        asc.sbr_frequency()?;
-        let sfi = asc.sampling_frequency.as_indexed().ok_or_else(|| {
-            if let SamplingFrequency::Reserved(_) = asc.sampling_frequency {
-                AACCodecError::UnknownAACSamplingFrequencyIndex(
-                    asc.sampling_frequency.index().into(),
-                )
-            } else {
-                AACCodecError::InvalidSyntax("ADTS cannot represent explicit sampling frequency")
-            }
-        })?;
-        if asc.channel_configuration > 7 {
-            return Err(AACCodecError::InvalidSyntax(
-                "ADTS channel configuration exceeds 3-bit range",
-            ));
-        }
-        let aac_frame_length = Self::LEN
-            .checked_add(raw_payload_len)
-            .filter(|&len| len <= 0x1fff)
-            .ok_or(AACCodecError::InvalidSyntax(
-                "ADTS frame length exceeds 13-bit limit",
-            ))?;
-        Ok(Self {
-            id: false,
-            protection_absent: true,
-            profile: aot - 1,
-            sampling_frequency_index: sfi,
-            private_bit: false,
-            channel_configuration: asc.channel_configuration,
-            original_copy: false,
-            home: false,
-            copyright_identification_bit: false,
-            copyright_identification_start: false,
-            aac_frame_length,
-            adts_buffer_fullness: 0x7ff,
-            number_of_raw_data_blocks_in_frame: 0,
-        })
+        AdtsConfig::try_from(asc)?.header(raw_payload_len)
     }
 
     /// Encode this 7-byte header into a fixed array after range validation.
@@ -349,12 +318,12 @@ impl AdtsHeader {
                 "ADTS channel configuration exceeds 3-bit range",
             ));
         }
-        if !(Self::LEN..=0x1fff).contains(&self.aac_frame_length) {
+        if !(Self::LEN..=Self::MAX_FRAME_LEN).contains(&self.aac_frame_length) {
             return Err(AACCodecError::InvalidSyntax(
                 "ADTS frame length out of 13-bit range",
             ));
         }
-        if self.adts_buffer_fullness > 0x7ff {
+        if self.adts_buffer_fullness > Self::VBR_FULLNESS {
             return Err(AACCodecError::InvalidSyntax(
                 "ADTS buffer fullness exceeds 11-bit range",
             ));
@@ -582,6 +551,7 @@ impl WireInspect for AdtsFrame {
 
 #[cfg(test)]
 mod tests {
+    use crate::mpeg4_configuration::audio_specific_config::sampling_frequency_index::SamplingFrequency;
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, WireCodecError};
 
     use super::*;

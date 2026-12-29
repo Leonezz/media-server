@@ -1,9 +1,7 @@
 //! MPEG-2 Transport Stream muxer converting `MediaFrame`s to 188-byte TS packets.
 
 use bytes::{Bytes, BytesMut};
-use codec_aac::{
-    adts::AdtsHeader, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-};
+use codec_aac::adts::AdtsConfig;
 use codec_common::{
     FrameType,
     audio::{AudioCodecCommon, AudioConfig, OpusConfig},
@@ -100,7 +98,7 @@ impl VideoTrackState {
 
 #[derive(Debug, Clone)]
 enum AudioTrackState {
-    Aac(Box<AudioSpecificConfig>),
+    Aac(AdtsConfig),
     Mp3 { version: MpegVersion },
     Ac3,
     Opus(OpusConfig),
@@ -387,11 +385,14 @@ impl MpegTsMuxer {
     fn update_audio_config(&mut self, config: &AudioConfig) -> MpegTsAdapterResult<()> {
         match config {
             AudioConfig::AAC(asc) => {
-                let stream_changed = !matches!(self.audio, Some(AudioTrackState::Aac(_)));
-                if stream_changed {
+                let next = AdtsConfig::try_from(asc.as_ref())
+                    .ctx(MpegTsAdapterError::EncodeAudioAccessUnit, |e| {
+                        frame!("mpegts.mux.adts.config").with_reason(e.diagnostic())
+                    })?;
+                if !matches!(self.audio, Some(AudioTrackState::Aac(_))) {
                     self.bump_pmt();
                 }
-                self.audio = Some(AudioTrackState::Aac(asc.clone()));
+                self.audio = Some(AudioTrackState::Aac(next));
                 Ok(())
             }
             AudioConfig::Mp3(mp3) => {
@@ -818,26 +819,16 @@ impl MpegTsMuxer {
         let mut framed = BytesMut::new();
         let pes_id = match codec {
             AudioCodecCommon::AAC => {
-                let Some(AudioTrackState::Aac(asc)) = &self.audio else {
+                let Some(AudioTrackState::Aac(config)) = &self.audio else {
                     return Err(MpegTsAdapterError::MissingCodecConfig(
                         "AAC AudioSpecificConfig",
                     ));
                 };
-                if AdtsHeader::has_syncword(payload)
-                    && AdtsHeader::parse(payload).is_ok_and(|h| h.aac_frame_length == payload.len())
-                {
-                    framed.extend_from_slice(payload);
-                } else {
-                    let adts = AdtsHeader::from_asc(asc, payload.len())
-                        .ctx(MpegTsAdapterError::EncodeAudioAccessUnit, |e| {
-                            frame!("mpegts.mux.adts").with_reason(e.diagnostic())
-                        })?;
-                    adts.encode(&mut ByteWriter::new(&mut framed))
-                        .ctx(MpegTsAdapterError::EncodeAudioAccessUnit, |e| {
-                            frame!("mpegts.mux.adts").with_reason(e.diagnostic())
-                        })?;
-                    framed.extend_from_slice(payload);
-                }
+                config
+                    .encode_access_unit(payload, &mut ByteWriter::new(&mut framed))
+                    .ctx(MpegTsAdapterError::EncodeAudioAccessUnit, |e| {
+                        frame!("mpegts.mux.adts").with_reason(e.diagnostic())
+                    })?;
                 stream_id::AUDIO_MIN
             }
             AudioCodecCommon::MP3 => {

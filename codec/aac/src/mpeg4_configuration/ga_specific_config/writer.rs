@@ -15,7 +15,7 @@ impl BitEncode for GASpecificConfig {
         } else {
             writer.write_bit(false);
         }
-        writer.write_bit(self.extension.is_some() || self.extension_flag);
+        writer.write_bit(self.has_extension());
         if let Some(config) = self.program_config_element.as_ref() {
             config.encode_bits(writer)?;
         }

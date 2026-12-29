@@ -60,7 +60,6 @@ pub struct GASpecificConfig {
     pub core_coder_delay: Option<u16>, // 14 bits
     // }
     /// 1-bit flag indicating presence of the GA extension fields (0 for standard non-ER AAC).
-    #[allow(unused)]
     extension_flag: bool, // 1 bit
     /// Embedded program_config_element() defining channel layout when channelConfiguration is 0.
     #[wire(clause = "4.4.1.1")]
@@ -74,6 +73,10 @@ pub struct GASpecificConfig {
 }
 
 impl GASpecificConfig {
+    pub(crate) fn has_extension(&self) -> bool {
+        self.extension_flag || self.extension.is_some()
+    }
+
     pub(crate) fn check_frame_length(
         aot: AudioObjectType,
         short: bool,
