@@ -122,7 +122,10 @@ impl VvcSeiMessages {
             });
         }
         // An invalid first SLI must not borrow the next message's fields.
-        if header.kind == nesting::SUBPICTURE_LEVEL_INFO && self.first_sli.is_none() {
+        if header.kind == nesting::SUBPICTURE_LEVEL_INFO
+            && !matches!(data, SeiData::Opaque)
+            && self.first_sli.is_none()
+        {
             let summary = match data {
                 SeiData::Codec(VvcSeiPayload::SubpictureLevelInfo(v)) => Some(v.summary()),
                 _ => None,
@@ -270,7 +273,7 @@ impl Selections {
                 sli: sn.nested.first_sli,
                 duis,
                 children,
-                timing: sn.nested.timing,
+                timing: sn.nested.timing_codes(),
                 ids,
                 subpictures,
                 id_bits: sn.subpicture_id_bits(),
@@ -417,17 +420,20 @@ impl VvcSeiMessages {
     /// or one OLS-based wrapper. Validate composition before applying
     /// these groups in decoding order to the active VPS.
     pub fn timing_groups(&self) -> impl Iterator<Item = VvcSeiTimingGroup<'_>> {
-        let direct = self.timing.any().then_some(VvcSeiTimingGroup {
-            buffering_period: self.buffering_period(),
-            picture_timing: self.first_pt,
-            subpicture_level: self.first_sli,
-            timing: self.timing,
-            ols_indices: None,
-            subpicture_ids: &[],
-            kept: &self.messages,
-            omitted: &self.omitted_pu_payloads,
-            duis: &self.duis.omitted,
-        });
+        let direct = self
+            .timing
+            .filter(|(placement, _)| *placement == super::VvcSei::Prefix)
+            .map(|(_, timing)| VvcSeiTimingGroup {
+                buffering_period: self.buffering_period(),
+                picture_timing: self.first_pt,
+                subpicture_level: self.first_sli,
+                timing,
+                ols_indices: None,
+                subpicture_ids: &[],
+                kept: &self.messages,
+                omitted: &self.omitted_pu_payloads,
+                duis: &self.duis.omitted,
+            });
         let retained = self.messages.iter().filter_map(|m| {
             let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = &m.data else {
                 return None;
@@ -436,7 +442,7 @@ impl VvcSeiMessages {
                 buffering_period: sn.nested.buffering_period(),
                 picture_timing: sn.nested.first_pt,
                 subpicture_level: sn.nested.first_sli,
-                timing: sn.nested.timing,
+                timing: sn.nested.timing_codes(),
                 ols_indices: Some(sn.ols_indices()?),
                 subpicture_ids: sn.subpicture_ids().unwrap_or_default(),
                 kept: &sn.nested.messages,

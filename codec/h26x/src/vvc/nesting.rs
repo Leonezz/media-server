@@ -531,7 +531,9 @@ impl NestingRules {
             _ if !previous.messages.is_empty() && previous.has_ols_timing() != timing => {
                 "mixed timing and other nested SEI messages"
             }
-            _ if !previous.timing.can_precede(current) => "out-of-order nested timing SEI messages",
+            _ if !previous.timing_codes().can_precede(current) => {
+                "out-of-order nested timing SEI messages"
+            }
             _ => return Ok(()),
         };
         Err(WireCodecError::InvalidData(reason))

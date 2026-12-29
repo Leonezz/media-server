@@ -126,12 +126,12 @@ impl VvcSeiMessages {
                 }
             };
             if !remove && promote && (applies || layer_match) {
-                if !promoted_timing.can_precede(sn.nested.timing) {
+                if !promoted_timing.can_precede(sn.nested.timing_codes()) {
                     return Err(WireCodecError::InvalidData(
                         "out-of-order timing between scalable nesting messages",
                     ));
                 }
-                promoted_timing.merge(sn.nested.timing);
+                promoted_timing.merge(sn.nested.timing_codes());
                 output.append(sn)?;
             }
             Ok(())
@@ -144,7 +144,10 @@ impl VvcSeiMessages {
             }
         );
         if remove
-            || (reduce && self.timing.remove_on_reduction(target.same_pic_timing))
+            || (reduce
+                && self
+                    .timing_codes()
+                    .remove_on_reduction(target.same_pic_timing))
             || (matches!(selection, Selection::Subpictures(_)) && self.direct_hash)
         {
             return Ok(None);

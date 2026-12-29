@@ -67,7 +67,7 @@ pub struct VvcSeiMessages {
     pub omitted_messages: u32,
     hashes: VvcPictureHashes,
     // Direct NAL-level facts remain available past the detail budget.
-    timing: nesting::Timing,
+    timing: Option<(VvcSei, nesting::Timing)>,
     contents: nesting::Contents,
     common_timing_conflict: Option<(u32, u32)>,
     direct_hash: bool,
@@ -110,10 +110,15 @@ impl VvcSeiMessages {
         self.hashes
     }
 
-    /// Non-scalable-nested BP, PT, DUI or SLI, including omitted details.
-    /// H.266 C.6 step 3 exempts this entire NAL from layer exclusion.
+    /// H.266 C.6 step 3 exempts the entire NAL by the numeric payloadType
+    /// (0, 1, 130 or 203), including omitted payloads. To interpret timing,
+    /// use [`Self::timing_groups`], which excludes reserved suffix messages.
     pub fn has_ols_timing(&self) -> bool {
-        self.timing.any()
+        self.timing.is_some()
+    }
+
+    fn timing_codes(&self) -> nesting::Timing {
+        self.timing.map(|(_, codes)| codes).unwrap_or_default()
     }
 
     /// H.266 D.2.2 VclAssociatedSeiList. Only direct messages require
@@ -193,8 +198,16 @@ impl VvcSeiMessages {
     ) -> WireCodecResult<()> {
         use nesting::{Contents, Timing};
         let timing = Timing::for_kind(header.kind);
-        let ordered = self.timing.can_precede(timing);
-        self.timing.merge(timing);
+        // D.2.2's composition and C.6's extraction tests use payloadType.
+        // BP/PT/DUI/SLI ordering only applies to the actual messages.
+        // In a suffix these codes are reserved_message() (D.2.1, H.274 §8.41.2).
+        let ordered = placement == VvcSei::Suffix || self.timing_codes().can_precede(timing);
+        if timing.any() {
+            self.timing
+                .get_or_insert((placement, Timing::default()))
+                .1
+                .merge(timing);
+        }
         self.direct_hash |= header.kind == nesting::DECODED_PICTURE_HASH;
         self.direct_vcl |= nesting::vcl_associated(header.kind);
         let syntax = placement.syntax(header.kind);
@@ -225,14 +238,15 @@ impl VvcSeiMessages {
             }));
         }
         let index = self.messages.len() as u32 + self.omitted_messages;
-        if self.timing.pt && self.timing.has_other_than_pt() {
+        let codes = self.timing_codes();
+        if codes.pt && codes.has_other_than_pt() {
             self.common_timing_conflict
                 .get_or_insert((index, header.kind));
         }
         let contents = match &data {
             SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
                 self.required_olss = self.required_olss.max(sn.required_olss());
-                if sn.nested.timing.pt {
+                if sn.nested.timing_codes().pt {
                     self.common_timing_conflict
                         .get_or_insert((index, header.kind));
                 }

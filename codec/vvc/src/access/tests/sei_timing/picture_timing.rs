@@ -10,6 +10,45 @@ fn short() -> VvcNalUnit {
 }
 
 #[test]
+fn suffix_reserved_types_do_not_discard_the_active_bp_or_supply_delays() {
+    let stream = first(DU, 17);
+    let (idr, p) = stream.split_at(10);
+    let mut bad = p.to_vec();
+    bad[0] = short();
+    // D.2.1. In suffix NALs all four codes are reserved_message().
+    // H.274 §8.41.2 says to ignore them, even after a real PT or DUI.
+    for kind in [0, 1, 130, 203] {
+        let mut picture = idr.to_vec();
+        picture.push(
+            VvcNalUnit::try_new(
+                VvcNaluHeader::new(VvcNaluType::SuffixSeiNut),
+                vec![kind, 1, 0x58, 0x80].into(),
+            )
+            .unwrap(),
+        );
+        let mut readers = Readers::default();
+        readers.picture(&picture, None);
+        readers.picture(&bad, Some(0));
+    }
+
+    // A suffix BP also cannot revoke the layout when there is no other
+    // timing in the same AU, so this checks more than message ordering.
+    let mut middle = p.to_vec();
+    middle.retain(|nal| nal.header().nal_unit_type != VvcNaluType::PrefixSeiNut);
+    middle.push(
+        VvcNalUnit::try_new(
+            VvcNaluHeader::new(VvcNaluType::SuffixSeiNut),
+            vec![0, 1, 0x58, 0x80].into(),
+        )
+        .unwrap(),
+    );
+    let mut readers = Readers::default();
+    readers.picture(idr, None);
+    readers.picture(&middle, None);
+    readers.picture(&bad, Some(0));
+}
+
+#[test]
 fn pt_uses_the_cvs_period_and_reports_the_actual_message_not_the_closing_picture() {
     let stream = first(DU, 17);
     let (idr, p) = stream.split_at(10);

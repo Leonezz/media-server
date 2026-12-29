@@ -819,6 +819,26 @@ fn direct_timing_checks_the_partial_order_at_the_offending_message() {
 }
 
 #[test]
+fn reserved_suffix_codes_remain_numeric_evidence_but_never_form_timing_groups() {
+    for kind in [0, 1, 130, 203] {
+        let mut bytes = [kind, 1, 0x58].repeat(MAX_SEI_MESSAGES + 1);
+        bytes.push(0x80);
+        let sei = plain(Suffix, &bytes).unwrap();
+        assert_eq!(sei.omitted_messages, 1);
+        assert!(sei.has_ols_timing()); // H.266 C.6, step 3 tests payloadType.
+        assert_eq!(sei.timing_groups().count(), 0);
+        if kind != 130 {
+            assert_eq!(sei.pu_payloads().last().unwrap().0.kind, u32::from(kind));
+        }
+    }
+    // The order of reserved payloads is not the order of actual BP and PT.
+    let (sei, _) = valid(Suffix, &[1, 1, 0x58, 0, 1, 0x58, 0x80]);
+    assert!(sei.validate_composition(false).is_ok());
+    assert!(sei.validate_composition(true).is_err());
+    assert_eq!(sei.timing_groups().count(), 0);
+}
+
+#[test]
 fn late_ols_timing_uses_original_logical_offsets_and_keeps_dui_separate() {
     // Every DUI in the leading wrappers is below OLS 0. All are
     // ordering evidence, with no per-AU payload to compare.
@@ -988,15 +1008,7 @@ fn dui_wire_prefix_preserves_the_context_dependent_tail() {
     );
     let (suffix, _) = valid(Suffix, &raw);
     assert_eq!(suffix.messages[0].data, SeiData::Opaque);
-    assert_eq!(
-        suffix
-            .timing_groups()
-            .next()
-            .unwrap()
-            .decoding_units()
-            .count(),
-        0
-    );
+    assert_eq!(suffix.timing_groups().count(), 0);
 }
 
 #[test]
