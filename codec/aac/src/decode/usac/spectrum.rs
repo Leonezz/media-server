@@ -7,8 +7,8 @@ use crate::{
     mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex,
     transform::window_groups,
     usac_frame::{
-        BandTable, CommonWindow, FdChannel, IcsInfo, NoiseFilling, Side, Spectrum, StereoMask,
-        StereoTools, TnsData, TnsPlacement,
+        BandTable, FdChannel, IcsInfo, NoiseFilling, Side, Spectrum, StereoTools, TnsData,
+        TnsPlacement,
     },
 };
 use std::ops::Range;
@@ -228,59 +228,19 @@ impl<'a> Channel<'a> {
         }
     }
 
-    pub(super) fn stereo(
-        &mut self,
-        right: &mut Self,
-        tools: &StereoTools,
-        bit: usize,
-    ) -> Result<(), DecodeError> {
-        let on_lr = tools.tns.as_ref().is_some_and(|t| t.tns_on_lr);
-        if !on_lr {
-            self.filter();
-            right.filter();
-        }
-        if let Some(window) = &tools.window {
-            self.mix(right, window, bit)?;
-        }
-        if on_lr {
-            self.filter();
-            right.filter();
-        }
-        Ok(())
+    pub(super) fn lines(&self) -> usize {
+        self.bands.lines
     }
 
-    fn mix(
-        &mut self,
-        right: &mut Self,
-        window: &CommonWindow,
-        bit: usize,
-    ) -> Result<(), DecodeError> {
-        let mask = match &window.mask {
-            StereoMask::None => return Ok(()),
-            StereoMask::All => None,
-            StereoMask::PerBand(data) => Some(data),
-            StereoMask::Complex(_) => {
-                return Err(DecodeError::Unsupported {
-                    bit,
-                    tool: Tool::ComplexPrediction,
-                });
-            }
-        };
-        let bands = usize::from(self.info.max_sfb.max(right.info.max_sfb));
-        for (g, windows) in window_groups(self.info.scale_factor_grouping).enumerate() {
-            for band in 0..bands {
-                if mask.is_some_and(|m| !m[g].ms_used[band]) {
-                    continue;
-                }
-                for w in windows.clone() {
-                    for i in self.bands.range(w, band) {
-                        let (m, s) = (self.values[i], right.values[i]);
-                        self.values[i] = m + s;
-                        right.values[i] = m - s;
-                    }
-                }
-            }
+    pub(super) fn band_start(&self, band: u8) -> usize {
+        self.bands.offset(band.into())
+    }
+
+    pub(super) fn into_last_window(mut self) -> Vec<f32> {
+        if self.info.is_short() {
+            self.values.split_off(self.values.len() - self.lines())
+        } else {
+            self.values
         }
-        Ok(())
     }
 }

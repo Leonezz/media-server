@@ -4,6 +4,7 @@
 //! in configured element order, before loudness normalization, edit lists
 //! or container trimming. One outer access unit yields one core frame.
 mod spectrum;
+mod stereo;
 
 use super::filterbank::{self, Windowing};
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
     mpeg4_configuration::usac_specific_config::{Element, ExtensionType, FrameLength, UsacConfig},
     usac_frame::{
         BandTable, ChannelPrefix, CoreElement, Extension, FdTools, FrameContext, FrameElement,
-        FrameEnd, IcsInfo, PreRoll, SecondChannel, Side, UsacFrame, WindowSequence,
+        FrameEnd, IcsInfo, PreRoll, SecondChannel, Side, TransformShape, UsacFrame, WindowSequence,
     },
 };
 use bytes::Bytes;
@@ -26,8 +27,6 @@ pub enum Tool {
     Lpd,
     #[error("forward aliasing cancellation")]
     Fac,
-    #[error("complex stereo prediction")]
-    ComplexPrediction,
     #[error("fragmented audio pre-roll")]
     FragmentedPreRoll,
     #[error("pre-roll configuration change")]
@@ -52,6 +51,8 @@ pub enum DecodeError {
     Unsupported { bit: usize, tool: Tool },
     #[error("USAC requires previous frame at bit {bit}")]
     MissingHistory { bit: usize },
+    #[error("USAC prediction coefficient overflow at bit {bit}, group {group}, band {band}")]
+    PredictionOverflow { bit: usize, group: usize, band: u8 },
     #[error("USAC channel {channel} produced a non-finite signal")]
     NonFinite { channel: usize },
 }
@@ -66,6 +67,9 @@ impl Diagnostic for DecodeError {
             Self::Layout => reason!("aac.usac.layout"),
             Self::Unsupported { bit, .. } => reason!("aac.usac.unsupported_tool", bit),
             Self::MissingHistory { bit } => reason!("aac.usac.missing_history", bit),
+            Self::PredictionOverflow { bit, group, band } => {
+                reason!("aac.usac.prediction_overflow", bit, group, band)
+            }
             Self::NonFinite { channel } => reason!("aac.usac.non_finite", channel),
         })
     }
@@ -78,7 +82,21 @@ pub struct Decoder {
 
 struct History {
     frame: UsacFrame,
-    channels: Vec<Overlap>,
+    elements: Vec<ElementHistory>,
+}
+
+enum ElementHistory {
+    Single(Overlap),
+    Pair(PairHistory),
+}
+
+struct PairHistory {
+    left: Overlap,
+    right: Overlap,
+    prediction: stereo::Prediction,
+    // The current direction determines which downmix to form. Retain
+    // both reconstructed channels, even if this AU did not predict.
+    last_window: [Vec<f32>; 2],
 }
 
 struct Overlap {
@@ -119,7 +137,7 @@ impl Decoder {
         &self.config
     }
 
-    /// Drop arithmetic, overlap and noise history together on a discontinuity.
+    /// Drop arithmetic, prediction, overlap and noise history together on a discontinuity.
     pub fn reset(&mut self) {
         self.history = None;
     }
@@ -137,7 +155,7 @@ impl Decoder {
         let previous = self
             .history
             .as_ref()
-            .map_or(&[][..], |h| h.channels.as_slice());
+            .map_or(&[][..], |h| h.elements.as_slice());
         let mut primed = Vec::new();
         let previous = match Extension::pre_roll(frame.elements.first()) {
             PreRoll::Absent => previous,
@@ -164,7 +182,7 @@ impl Decoder {
                 }
                 if previous.is_empty() {
                     for child in &roll.access_units {
-                        primed = self.synthesize(child, &primed)?.channels;
+                        primed = self.synthesize(child, &primed)?.elements;
                     }
                     &primed
                 } else {
@@ -177,12 +195,16 @@ impl Decoder {
         // channel and every contributing child have succeeded.
         self.history = Some(History {
             frame,
-            channels: output.channels,
+            elements: output.elements,
         });
         Ok(output.pcm)
     }
 
-    fn synthesize(&self, frame: &UsacFrame, previous: &[Overlap]) -> Result<Output, DecodeError> {
+    fn synthesize(
+        &self,
+        frame: &UsacFrame,
+        previous: &[ElementHistory],
+    ) -> Result<Output, DecodeError> {
         if !frame.usac_independency_flag && previous.is_empty() {
             return Err(DecodeError::MissingHistory {
                 bit: frame.bits.start,
@@ -196,7 +218,8 @@ impl Decoder {
         let table = BandTable::new(&self.config);
         let count = self.config.core_channels();
         let mut output = Output {
-            channels: Vec::with_capacity(count),
+            elements: Vec::with_capacity(frame.elements.len()),
+            next: 0,
             pcm: vec![0.; count * table.core_samples()],
         };
         for element in &frame.elements {
@@ -204,8 +227,7 @@ impl Decoder {
                 continue;
             };
             let bit = core.bits.start;
-            let index = output.channels.len();
-            let left = previous.get(index);
+            let prior = previous.get(output.elements.len());
             let single = match &core.element {
                 CoreElement::Lfe(channel) => channel.as_ref(),
                 CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)) => &fd.fd_channel_stream,
@@ -216,7 +238,13 @@ impl Decoder {
                     let FdTools::Stereo(tools) = &fd.tools else {
                         return Err(DecodeError::Layout);
                     };
-                    let right = previous.get(index + 1);
+                    let previous = match prior {
+                        Some(ElementHistory::Pair(pair)) => Some(pair),
+                        None => None,
+                        Some(ElementHistory::Single(_)) => return Err(DecodeError::Layout),
+                    };
+                    let left = previous.map(|p| &p.left);
+                    let right = previous.map(|p| &p.right);
                     let mut a = Channel::new(
                         table,
                         &fd.fd_channel_stream,
@@ -233,9 +261,14 @@ impl Decoder {
                         right.map(|p| p.noise),
                         bit,
                     )?;
-                    a.stereo(&mut b, tools, bit)?;
-                    output.push(a, left, count)?;
-                    output.push(b, right, count)?;
+                    let prediction = stereo::reconstruct(&mut a, &mut b, tools, previous, bit)?;
+                    let pair = PairHistory {
+                        left: output.push(&a, left, count)?,
+                        right: output.push(&b, right, count)?,
+                        prediction,
+                        last_window: [a.into_last_window(), b.into_last_window()],
+                    };
+                    output.elements.push(ElementHistory::Pair(pair));
                     continue;
                 }
                 _ => {
@@ -245,12 +278,18 @@ impl Decoder {
                     });
                 }
             };
+            let left = match prior {
+                Some(ElementHistory::Single(overlap)) => Some(overlap),
+                None => None,
+                Some(ElementHistory::Pair(_)) => return Err(DecodeError::Layout),
+            };
             let mut channel =
                 Channel::new(table, single, None, Side::First, left.map(|p| p.noise), bit)?;
             channel.filter();
-            output.push(channel, left, count)?;
+            let overlap = output.push(&channel, left, count)?;
+            output.elements.push(ElementHistory::Single(overlap));
         }
-        if output.channels.len() != count {
+        if output.next != count {
             return Err(DecodeError::Layout);
         }
         Ok(output)
@@ -258,53 +297,57 @@ impl Decoder {
 }
 
 struct Output {
-    channels: Vec<Overlap>,
+    elements: Vec<ElementHistory>,
+    next: usize,
     pcm: Vec<f32>,
 }
 
 impl Output {
     fn push(
         &mut self,
-        channel: Channel<'_>,
+        channel: &Channel<'_>,
         previous: Option<&Overlap>,
         count: usize,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<Overlap, DecodeError> {
         let info = channel.info;
+        let windowing = resolved_windowing(info, previous.map(|p| p.info));
         // §7.9.3.2 uses the same shape on both halves at startup.
-        let shape = previous
-            .map_or(info.window_shape, |p| p.info.window_shape)
-            .into();
-        let windowing = match (
-            previous.map(|p| p.info.window_sequence),
-            info.window_sequence,
-        ) {
-            (
-                Some(WindowSequence::LongStart | WindowSequence::EightShort),
-                WindowSequence::LongStart,
-            ) => Windowing::StopStart,
-            (_, sequence) => Windowing::Standard(sequence),
-        };
-        let (_, mut block) =
-            filterbank::symmetric(&channel.values, windowing, shape, info.window_shape.into());
+        let shape = previous.map_or(info.window_shape, |p| p.info.window_shape);
+        let (_, mut block) = filterbank::symmetric(
+            &channel.values,
+            windowing,
+            shape.into(),
+            info.window_shape.into(),
+        );
         let tail = block.split_off(channel.values.len());
         if let Some(p) = previous {
             for (new, old) in block.iter_mut().zip(&p.tail) {
                 *new += old;
             }
         }
-        let index = self.channels.len();
+        let index = self.next;
         if !block.iter().chain(&tail).all(|v| v.is_finite()) {
             return Err(DecodeError::NonFinite { channel: index });
         }
         for (sample, value) in self.pcm.chunks_exact_mut(count).zip(block) {
             sample[index] = value;
         }
-        self.channels.push(Overlap {
+        self.next += 1;
+        Ok(Overlap {
             info,
             noise: channel.noise,
             tail,
-        });
-        Ok(())
+        })
+    }
+}
+
+fn resolved_windowing(info: IcsInfo, previous: Option<IcsInfo>) -> Windowing {
+    match (previous.map(|p| p.window_sequence), info.window_sequence) {
+        (
+            Some(WindowSequence::LongStart | WindowSequence::EightShort),
+            WindowSequence::LongStart,
+        ) => Windowing::StopStart,
+        (_, sequence) => Windowing::Standard(sequence),
     }
 }
 

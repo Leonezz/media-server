@@ -2,7 +2,7 @@
 //! adjacent scalefactor bands or the last unpaired one.
 use wire_codec::{InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
 
-use super::{AACCodecError, AACCodecResult, delta::prediction_delta};
+use super::{AACCodecError, AACCodecResult, CoreContext, IcsInfo, Side, delta::prediction_delta};
 
 const SFB_PER_PRED_BAND: u8 = 2;
 
@@ -39,6 +39,7 @@ pub struct ComplexPrediction {
     /// Real and imaginary components are coded when set.
     pub complex_coef: bool,
     /// MDST estimation across frames, signalled only for dependent complex coding.
+    #[wire(reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.4.2.8", role = constraint))]
     pub use_prev_frame: Option<bool>,
     /// A set bit selects temporal differential coding, omitted on independent frames.
     pub delta_code_time: Option<bool>,
@@ -68,14 +69,20 @@ pub struct PredictionDelta {
 }
 
 impl ComplexPrediction {
+    pub(crate) fn band_starts(max_sfb: u8) -> impl ExactSizeIterator<Item = u8> + Clone {
+        (0..max_sfb).step_by(SFB_PER_PRED_BAND.into())
+    }
+
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
-        groups: u8,
+        context: CoreContext<'_>,
+        info: IcsInfo,
         max_sfb: u8,
         independent: bool,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
-        let starts = (0..max_sfb).step_by(SFB_PER_PRED_BAND.into());
+        let groups = info.groups();
+        let starts = Self::band_starts(max_sfb);
         let selection = if b.bit(f.selection)? {
             None
         } else {
@@ -100,7 +107,17 @@ impl ComplexPrediction {
         })?;
         let complex_coef = b.bit(f.complex_coef)?;
         let use_prev_frame = (complex_coef && !independent)
-            .then(|| b.bit(f.use_prev_frame))
+            .then(|| {
+                b.try_map_bit(f.use_prev_frame, |use_previous| {
+                    // Cold inspection cannot infer the preceding mode or window.
+                    if use_previous {
+                        for side in [Side::First, Side::Second] {
+                            context.history(side).check_mdst_reference(info)?;
+                        }
+                    }
+                    Ok::<_, AACCodecError>(use_previous)
+                })
+            })
             .transpose()?;
         let delta_code_time = (!independent)
             .then(|| b.bit(f.delta_code_time))

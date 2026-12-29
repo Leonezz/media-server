@@ -56,7 +56,7 @@ impl FdPrefix {
         let table = BandTable::new(context.config);
         let tools = if let Some(index) = stereo {
             FdTools::Stereo(b.scope(f.stereo_core_tool_info, |b| {
-                StereoTools::read(b, table, index, core.tw_mdct, independent)
+                StereoTools::read(b, table, context, index, core.tw_mdct, independent)
             })?)
         } else {
             FdTools::Individual {
