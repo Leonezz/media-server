@@ -318,7 +318,12 @@ configuration. A citation alone says nothing about which checks ran.
   the NAL layer ID can differ. Each coded video sequence can change the
   selection. Extraction respects its temporal limit. `VvcProjection`
   records exclusions and rewrites for replay while inspection retains the
-  original NALs. For an OLS with several decoded layers,
+  original NALs. The [timing index](../codec/vvc/src/access/inspection.rs)
+  attaches an unambiguous buffering period layout to each original picture
+  timing payload by RBSP offset. Inspecting a rewritten nested message uses
+  its input coordinates. A missing layout leaves the payload opaque. TS and
+  RTP capture bind the same context to the reassembled input NAL.
+  For an OLS with several decoded layers,
   [layered assembly](../codec/vvc/src/output/layered.rs) commits one access unit
   at a time. Each picture unit has its own record and parameter origins. Layer
   histories share the VPS buffer limits. Inter-layer references retain the
@@ -357,8 +362,11 @@ configuration. A citation alone says nothing about which checks ran.
   multiple slots. [`Av2OutputOrder`](../codec/av2/src/assembly/output.rs)
   keeps one queue per logical stream. MSDO can change the extended layer ID
   of a stream without moving its pending pictures to another stream.
-  Temporal dependencies control which
-  reference slots are visible. The unwrapped order hint and embedded layer ID
+  In a recording that starts partway through a stream, each extended layer
+  can join at its own access point. Replay includes earlier waiting units
+  for their global declarations, even when several units share an IVF record.
+  A diagnostic picture with missing history cannot start another stream.
+  Temporal dependencies control which reference slots are visible. The unwrapped order hint and embedded layer ID
   determine output order within that queue. One action can release several
   implicit displays. Show-existing
   frame (SEF) creates a display of an earlier producer without adding a picture.
