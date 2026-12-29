@@ -276,15 +276,36 @@ impl SyntaxTreeBuilder {
         raw: SyntaxValue,
         result: Result<T, E>,
     ) -> Result<T, E> {
-        let (meaning, status) = match &result {
+        self.record_mapped(field, None, span, coding, raw, &result);
+        result
+    }
+
+    /// Record the wire representation independently of the domain conversion.
+    pub(in crate::inspect) fn record_mapped<T: InspectLabel, E: fmt::Display>(
+        &mut self,
+        field: FieldSpec,
+        index: Option<u32>,
+        span: BitSpan,
+        coding: BitCoding,
+        raw: SyntaxValue,
+        result: &Result<T, E>,
+    ) {
+        let (meaning, status) = match result {
             Ok(value) => (value.inspect_label(), NodeStatus::Ok),
             Err(_) => (None, NodeStatus::Invalid),
         };
-        let id = self.push_node(field.descriptor(), None, span, coding, raw, meaning, status);
-        if let Err(err) = &result {
+        let id = self.push_node(
+            field.descriptor(),
+            index,
+            span,
+            coding,
+            raw,
+            meaning,
+            status,
+        );
+        if let Err(err) = result {
             self.push_diagnostic(id, span, err.to_string());
         }
-        result
     }
 
     pub(crate) fn push_diagnostic(&mut self, node_id: NodeId, span: BitSpan, message: String) {

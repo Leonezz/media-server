@@ -253,13 +253,45 @@ pub trait TextCursor<'a>: Sized {
         map_redacted_str(self, field, Some(index), sub, parse)
     }
 
-    /// Parse/validate an unsigned integer text token `sub`, storing `SyntaxValue::UInt(raw)` on `Ok`
-    /// (honoring `#[wire(hex)]` / `unit` metadata) or `NodeStatus::Invalid` on `Err`.
+    /// Parse an indivisible token whose numeric representation exists only on success.
+    /// For a number followed by a fallible domain check use [`Self::try_map_checked_uint_str`].
     fn try_map_uint_str<T, E, F>(&mut self, field: FieldSpec, sub: &'a str, f: F) -> Result<T, E>
     where
         T: InspectLabel,
         E: fmt::Display,
         F: FnOnce(&'a str) -> Result<(u64, T), E>;
+
+    /// Parse a complete unsigned token once, then apply its domain conversion.
+    /// Keep spelling, width and overflow checks in `parse`. Only a complete number
+    /// can be looked up in a value table, even if `convert` subsequently rejects it.
+    /// Both outcomes refer to the original `token`, including any XML escapes.
+    fn try_map_checked_uint_str<N, T, E>(
+        &mut self,
+        field: FieldSpec,
+        token: &'a str,
+        parse: impl FnOnce(&'a str) -> Result<N, E>,
+        convert: impl FnOnce(N) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        N: Copy + Into<u64>,
+        T: InspectLabel,
+        E: fmt::Display,
+    {
+        let (raw, result) = match parse(token) {
+            Ok(n) => (Some(n), convert(n)),
+            Err(err) => (None, Err(err)),
+        };
+        self.inspect_with_tracer(|reader| {
+            reader.record_typed(
+                field,
+                None,
+                token,
+                raw.map(|n| SyntaxValue::UInt(n.into())),
+                &result,
+            );
+        });
+        result
+    }
 
     /// Indexed variant of [`Self::try_map_uint_str`].
     fn try_map_uint_str_indexed<T, E, F>(
@@ -302,10 +334,7 @@ pub trait TextCursor<'a>: Sized {
         E: fmt::Display,
         F: FnOnce(N::Err) -> E,
     {
-        self.try_map_uint_str(field, sub, |s| {
-            let v = s.parse::<N>().map_err(map_err)?;
-            Ok((v.into(), v))
-        })
+        self.try_map_checked_uint_str(field, sub, |s| s.parse::<N>().map_err(map_err), Ok)
     }
 
     /// Record optional surrounding whitespace while keeping token offsets
@@ -329,7 +358,8 @@ pub trait TextCursor<'a>: Sized {
     }
 
     /// Parse a decimal byte and validate its domain in the same field.
-    /// The inspector records the raw number and the converted value's label.
+    /// A complete number survives a domain error. Its text span always
+    /// identifies the original spelling, including leading zeros.
     #[track_caller]
     fn map_decimal_byte<T, E>(
         &mut self,
@@ -341,16 +371,38 @@ pub trait TextCursor<'a>: Sized {
         T: InspectLabel,
         E: fmt::Display + From<TextFieldError>,
     {
+        self.map_decimal_byte_with_width(field, token, None, convert)
+    }
+
+    /// As [`Self::map_decimal_byte`], optionally requiring an exact number
+    /// of digits. A partial or overlong token has no numeric wire value.
+    #[track_caller]
+    fn map_decimal_byte_with_width<T, E>(
+        &mut self,
+        field: FieldSpec,
+        token: &'a str,
+        digits: Option<usize>,
+        convert: impl FnOnce(u8) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        T: InspectLabel,
+        E: fmt::Display + From<TextFieldError>,
+    {
         let root = self.root_str();
         let origin = yams_diagnostics::SourceLocation::caller();
-        self.try_map_uint_str(field, token, |s| {
-            let invalid = || TextFieldError::invalid_at(field, root, s, origin);
-            let raw = s.parse::<u8>().map_err(|e| invalid().with_integer(e))?;
-            if s.starts_with('+') {
-                return Err(invalid().into());
-            }
-            Ok((u64::from(raw), convert(raw)?))
-        })
+        self.try_map_checked_uint_str(
+            field,
+            token,
+            |s| {
+                let invalid = || TextFieldError::invalid_at(field, root, s, origin);
+                let raw = s.parse::<u8>().map_err(|e| invalid().with_integer(e))?;
+                if s.starts_with('+') || digits.is_some_and(|n| n != s.len()) {
+                    return Err(invalid().into());
+                }
+                Ok(raw)
+            },
+            convert,
+        )
     }
 
     /// Convert a decimal byte with the field type's checked constructor.
@@ -798,36 +850,30 @@ impl<'a> InspectTextReader<'a> {
         F: FnOnce(&'a str) -> Result<(R, T), E>,
         V: FnOnce(R) -> SyntaxValue,
     {
-        let span = self.span_of(sub);
-        let desc = field.descriptor();
-        match f(sub) {
-            Ok((raw, val)) => {
-                let meaning = val.inspect_label();
-                self.builder.push_node(
-                    desc,
-                    index,
-                    span,
-                    BitCoding::Text,
-                    to_val(raw),
-                    meaning,
-                    NodeStatus::Ok,
-                );
-                Ok(val)
-            }
-            Err(err) => {
-                let id = self.builder.push_node(
-                    desc,
-                    index,
-                    span,
-                    BitCoding::Text,
-                    SyntaxValue::Text(Cow::Owned(sub.to_owned())),
-                    None,
-                    NodeStatus::Invalid,
-                );
-                self.builder.push_diagnostic(id, span, err.to_string());
-                Err(err)
-            }
-        }
+        let (raw, result) = match f(sub) {
+            Ok((raw, value)) => (Some(to_val(raw)), Ok(value)),
+            Err(err) => (None, Err(err)),
+        };
+        self.record_typed(field, index, sub, raw, &result);
+        result
+    }
+
+    fn record_typed<T: InspectLabel, E: fmt::Display>(
+        &mut self,
+        field: FieldSpec,
+        index: Option<u32>,
+        sub: &str,
+        raw: Option<SyntaxValue>,
+        result: &Result<T, E>,
+    ) {
+        self.builder.record_mapped(
+            field,
+            index,
+            self.span_of(sub),
+            BitCoding::Text,
+            raw.unwrap_or_else(|| SyntaxValue::Text(Cow::Owned(sub.to_owned()))),
+            result,
+        );
     }
 }
 
@@ -1082,6 +1128,49 @@ mod tests {
     #[wire_transient(duration, local, doc = "Duration of this entry.")]
     #[wire_transient(other, local, doc = "Unrelated timing field.")]
     struct Timing {}
+
+    #[test]
+    fn decimal_conversion_runs_once_for_a_complete_token_even_when_clipped() {
+        fn read<'a>(cursor: &mut impl TextCursor<'a>, expected: Option<u8>) -> TextFieldError {
+            let root = cursor.root_str();
+            let field = Timing::F.duration;
+            cursor.take_bytes("·".len()).unwrap();
+            let token = cursor.remaining_str();
+            let mut seen = None;
+            let result = cursor.map_decimal_byte_with_width(field, token, Some(2), |n| {
+                assert_eq!(seen.replace(n), None);
+                Err::<(), _>(TextFieldError::invalid(field, root, token))
+            });
+            assert_eq!(seen, expected);
+            result.unwrap_err()
+        }
+        for (token, expected) in [
+            ("03", Some(3)),
+            ("3", None),
+            ("256", None),
+            ("PRIVATE", None),
+        ] {
+            let input = format!("·{token}");
+            let mut plain = PlainTextReader::new(&input);
+            let error = read(&mut plain, expected);
+            assert_eq!(error.byte_offset, Some("·".len()));
+            for clipped in [false, true] {
+                let mut traced = InspectTextReader::new_root(Timing::SCHEMA.root, &input);
+                if clipped {
+                    traced.builder.omit_output();
+                }
+                let traced_error = read(&mut traced, expected);
+                assert_eq!(traced_error.byte_offset, error.byte_offset);
+                assert_eq!(traced_error.source, error.source);
+                assert_eq!(plain.current_offset(), traced.current_offset());
+                assert_eq!(plain.remaining_str(), traced.remaining_str());
+                let report = traced.finish(Err::<(), _>(traced_error));
+                assert_eq!(report.tree.output_budget_exhausted, clipped);
+                assert_eq!(report.tree.diagnostics.len(), 1);
+                assert!(!report.tree.diagnostics[0].message.contains("PRIVATE"));
+            }
+        }
+    }
 
     #[test]
     fn indexed_redacted_tokens_preserve_positions_without_exposing_values_or_errors() {

@@ -52,7 +52,7 @@ mod tests {
     }
 
     #[test]
-    fn vp09_levels_resolve_numeric_pairs_and_keep_rejected_text_literal() {
+    fn vp09_levels_resolve_only_complete_numeric_pairs_even_when_rejected() {
         use crate::config::{
             VpLevel,
             VpLevelPolicy::{AllowV1_0Undefined, StrictV1_1},
@@ -104,11 +104,60 @@ mod tests {
                             plain.unwrap_err().to_string()
                         );
                         assert_eq!(node.status, NodeStatus::Invalid);
-                        assert_eq!(node.value, SyntaxValue::Text(token.into()));
                         assert_eq!(report.tree.diagnostics[0].node_id, node.id);
-                        assert!(node.value_info().is_none());
+                        if matches!(token, "00" | "09") {
+                            let raw = if token == "00" { 0 } else { 9 };
+                            assert_eq!(node.value, SyntaxValue::UInt(raw));
+                            assert_eq!(node.value_info(), VpLevel::TABLE.lookup(raw));
+                        } else {
+                            assert_eq!(node.value, SyntaxValue::Text(token.into()));
+                            assert!(node.value_info().is_none());
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn vp09_reserved_decimal_matches_binary_only_for_complete_pairs() {
+        use crate::config::{VpCodecConfigurationRecord, VpLevelPolicy};
+        use wire_codec::{
+            BitCoding, NodeStatus, SyntaxValue, TextInspect, ValueStatus, WireInspectWith,
+        };
+
+        let binary = VpCodecConfigurationRecord::inspect_bytes_with(
+            Bytes::from_static(&[0, 31, 0x82, 3, 1, 1, 0, 0]),
+            VpLevelPolicy::StrictV1_1,
+        );
+        assert!(binary.parsed.is_err());
+        let reserved = binary.tree.find_by_path("colourPrimaries").unwrap();
+        assert_eq!(reserved.status, NodeStatus::Invalid);
+        assert_eq!(reserved.value_info().unwrap().status, ValueStatus::Reserved);
+
+        for token in ["03", "3", "003", "+3", "3x", "256", ""] {
+            let input = format!("vp09.00.31.08.01.{token}.01.01.00");
+            let report = Vp09CodecStringParams::inspect_text(&input);
+            let error = input.parse::<Vp09CodecStringParams>().unwrap_err();
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let node = report.tree.find_by_path("colour_primaries").unwrap();
+            assert_eq!(node.coding, BitCoding::Text);
+            assert_eq!(node.span.byte_range(), 17..17 + token.len());
+            assert_eq!(&input[node.span.byte_range()], token);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            let diagnostic = &report.tree.diagnostics[0];
+            assert_eq!(diagnostic.node_id, node.id);
+            assert_eq!(diagnostic.span, node.span);
+            assert_eq!(diagnostic.message, error.to_string());
+            if token == "03" {
+                assert_eq!(node.value, SyntaxValue::UInt(3));
+                assert!(std::ptr::eq(
+                    node.value_info().unwrap(),
+                    reserved.value_info().unwrap()
+                ));
+            } else {
+                assert_eq!(node.value, SyntaxValue::Text(token.into()));
+                assert!(node.value_info().is_none());
             }
         }
     }
