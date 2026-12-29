@@ -649,11 +649,15 @@ impl Recovery {
         if !separate && !capture.deferred_deblocking() {
             filter(&mut walker, &mut frame)?;
         }
-        // Each independent column is also a full tile. Use the same
-        // sample bounds to gate SAO neighbours, ALF and CC-ALF.
-        let edges = ((capture.deferred_sao() || tiled_alf.is_some())
-            && deblocking::independent(au))
-        .then(|| region::filter_bounds(&layout, &scan));
+        // Only closed edges clip the assembled postfilters. DBF and
+        // local SAO already used the same region rectangles above.
+        let edges =
+            if (capture.deferred_sao() || tiled_alf.is_some()) && deblocking::independent(au) {
+                let views = local.as_deref().ok_or(DecodeError::InconsistentPicture)?;
+                Some(region::filter_bounds(&layout, &scan, views)?)
+            } else {
+                None
+            };
         let bounds = edges.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice()));
         let blocks = capture.finish(&walker, &mut frame, bounds)?;
         if let Some((binding, picture)) = tiled_alf {

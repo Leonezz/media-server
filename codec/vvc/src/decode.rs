@@ -788,13 +788,7 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
     {
         return false;
     }
-    // §8.8.5. The projected ALF pass uses tile edges to clip samples
-    // when filtering across slices is disabled. Strips within one tile
-    // have no such edges. The filter plan still checks shared settings.
     let alf = slices.iter().any(|slice| slice_alf(au, slice));
-    if alf && count == 1 {
-        return false;
-    }
     let crossing = !deblocking::independent(au);
     let offsets = deblocking::effective(au, &slices[0]);
     let sao = slice_sao_components(au, &slices[0]);

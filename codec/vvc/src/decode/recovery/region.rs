@@ -12,18 +12,39 @@ use crate::{
     decode::{self, FilterPlan, deblocking},
 };
 
-// §§8.8.4.2 and 8.8.5.5–6 use the same tile boundaries in luma
-// samples. The last tile can end inside a CTU.
-pub(super) fn filter_bounds(layout: &CtuLayout, scan: &TileScan) -> (Vec<u32>, Vec<u32>) {
+// §§8.8.4.2, 8.8.5.5–6. SAO and ALF use the same boundaries in
+// luma samples. The last tile or strip can end inside a CTU.
+pub(super) fn filter_bounds(
+    layout: &CtuLayout,
+    scan: &TileScan,
+    views: &[Local],
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    if scan.num_tile_columns == 1 && scan.num_tile_rows == 1 {
+        // A slice boundary inside one tile is absent from TileRowBd.
+        // Use the rectangles checked against CtbAddrInSlice by bounds().
+        let mut rows = Vec::with_capacity(views.len() + 1);
+        rows.push(0);
+        for view in views {
+            let r = view.rect;
+            if r.x != 0 || r.width != layout.pic_width_luma || rows.last() != Some(&r.y) {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            rows.push(r.y + r.height);
+        }
+        if rows.last() != Some(&layout.pic_height_luma) {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        return Ok((vec![0, layout.pic_width_luma], rows));
+    }
     let positions = |axis: &[u32], length| {
         axis.iter()
             .map(|&v| (v * layout.ctb_size_y).min(length))
             .collect::<Vec<_>>()
     };
-    (
+    Ok((
         positions(&scan.tile_col_bd_val, layout.pic_width_luma),
         positions(&scan.tile_row_bd_val, layout.pic_height_luma),
-    )
+    ))
 }
 
 pub(super) struct Local {

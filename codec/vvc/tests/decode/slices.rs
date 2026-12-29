@@ -860,6 +860,59 @@ fn resampled_tiles_apply_alf_before_the_next_picture_uses_them() {
     super::assert_motion(&pics[2], (92, 16), 0, 1, [12, 1268]);
 }
 
+// Same VTM 24.0 lowdelay_P settings, CTU32. RectSlicePositions
+// "0 7 8 15" splits a single tile after the second row of CTUs.
+const RPR_ALF_STRIPS: &[u8] = include_bytes!("../vtm-rpr-wpp-strip-alf.vvc");
+
+#[test]
+fn resampled_strips_clip_each_filter_at_the_slice_edge_inside_a_tile() {
+    // Encoding with TileRowHeightArray="2 2" instead of "4" changes
+    // only PPS 0. DecoderApp produces identical samples in both layouts.
+    let mut tiles = RPR_ALF_STRIPS.to_vec();
+    tiles.splice(126..134, [0xb2, 0xd2, 0x10, 0x07, 0x18, 0x58, 0x08]);
+    for (stream, second_tile, end, repeat, flag) in [
+        (RPR_ALF_STRIPS, 0, 134, 3141, 0x02),
+        (&tiles[..], 1, 133, 3140, 0x20),
+    ] {
+        check_picture_filters(
+            stream,
+            4,
+            "caacb30d5d8bf3fd59b0bc7abcc1059cef1233a5607756bf9a6fed46a0dfc0f6",
+            |ctu| ctu / 8,
+        );
+        let frames = assemble(stream);
+        let grid = frames[2].config().picture().grid.as_ref().unwrap();
+        assert_eq!(grid.pps_log2_ctu_size_minus5, 0);
+        assert_eq!(grid.pps_tile_column_width_minus1, [3]);
+        assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(false));
+        assert!(
+            grid.rectangular_slices()
+                .iter()
+                .map(|r| (r.first_tile, r.top_in_ctus, r.height_in_ctus))
+                .eq([(0, 0, 2), (second_tile, 2, 2)])
+        );
+        for (sh, offset) in frames[2].slices().iter().zip([205, 183]) {
+            assert_eq!(sh.sh_alf_aps_id_luma, [7]);
+            assert_eq!(sh.sh_alf_aps_id_chroma, Some(7));
+            assert_eq!(sh.controls.sh_entry_point_offset_minus1, [offset]);
+        }
+
+        // Open just the POC 2 seam. DecoderApp changes 701 samples
+        // after DBF, SAO and ALF, and 151 on the following picture.
+        let mut pps = stream[113..end].to_vec();
+        pps[14] |= flag;
+        let mut open = stream.to_vec();
+        open.splice(repeat..repeat, pps);
+        let frames = without_suffix_sei_from(&open, 0);
+        let grid = frames[2].config().picture().grid.as_ref().unwrap();
+        assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(true));
+        check_crossing_references(
+            &frames,
+            "7279164f69906d87a43a4b4df14652ff6220cecc28b6fc42e3555dd3d52f0999",
+        );
+    }
+}
+
 #[test]
 fn resampling_never_clips_a_filter_at_an_open_slice_boundary() {
     // VTM 24.0 decodes these same VCLs with the PPS crossing flags set
@@ -1611,6 +1664,7 @@ fn a_bad_resampled_slice_cannot_supply_the_next_picture() {
         (RPR_FILTERED_STRIPS, 1833, 1, 348, zero),
         (RPR_FILTERED_COLUMNS, 2136, 2, 101, zero),
         (RPR_ALF_COLUMNS, 3662, 1, 489, zero),
+        (RPR_ALF_STRIPS, 4044, 1, 413, zero),
     ] {
         check_termination(
             stream,
