@@ -2,8 +2,8 @@
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
+    WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{RistFormatError, RistFormatResult};
@@ -17,6 +17,39 @@ pub const VSF_RIST_SUBTYPE_REDUCED_OVERHEAD: u16 = 0x0000;
 pub const VSF_RIST_SUBTYPE_KEEPALIVE: u16 = 0x8000;
 pub const VSF_RIST_SUBTYPE_FUTURE_NONCE_ANNOUNCEMENT: u16 = 0x8001;
 pub const DEFAULT_KEEPALIVE_BODY: &[u8; 8] = &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x25, 0x20];
+
+/// TR-06-2:2023 §5.1 RIST versions understood by this receiver.
+/// RV=3 and RV=4 use the 2022 packet format but retain their wire codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[repr(u8)]
+pub enum RistVersion {
+    Tr2020 = 0b000,
+    Tr2021 = 0b001,
+    Tr2022 = 0b010,
+    Compatible3 = 0b011,
+    Compatible4 = 0b100,
+}
+
+impl TryFrom<u8> for RistVersion {
+    type Error = RistFormatError;
+
+    fn try_from(raw: u8) -> RistFormatResult<Self> {
+        match raw {
+            0b000 => Ok(Self::Tr2020),
+            0b001 => Ok(Self::Tr2021),
+            0b010 => Ok(Self::Tr2022),
+            0b011 => Ok(Self::Compatible3),
+            0b100 => Ok(Self::Compatible4),
+            _ => Err(RistFormatError::InvalidGre("unsupported RIST version")),
+        }
+    }
+}
+
+impl From<RistVersion> for u8 {
+    fn from(version: RistVersion) -> Self {
+        version as u8
+    }
+}
 
 /// TR-06-2:2023 §5.2 assigns the high bit to the control range. Only
 /// the complete VSF type/subtype pair identifies the packet format.
@@ -59,7 +92,7 @@ impl PayloadKind {
 )]
 #[wire_scope(
     flags_and_version,
-    doc = "GRE header flag bits, reserved bits, and 3-bit version."
+    doc = "GRE flags, RIST profile bits, reserved bits and three-bit GRE version."
 )]
 #[wire_scope(
     vsf_header,
@@ -70,8 +103,12 @@ impl PayloadKind {
     doc = "Reduced-overhead inner UDP source and destination ports."
 )]
 #[wire_transient(resv0, doc = "Reserved bit following the checksum-present flag.")]
-#[wire_transient(resv1, doc = "Nine reserved header bits preceding the version field.")]
-#[wire_transient(version, doc = "Three-bit GRE version number (0 for standard GRE).")]
+#[wire_transient(
+    resv1,
+    semantics = "5.1",
+    doc = "Five reserved GRE bits preceding H and RV."
+)]
+#[wire_transient(version, doc = "GRE version zero, distinct from the RIST version.")]
 #[wire_transient(
     checksum_resv,
     doc = "Reserved 16-bit word following the GRE checksum."
@@ -89,6 +126,18 @@ impl PayloadKind {
     doc = "Indicates whether the optional 32-bit sequence number field is present."
 )]
 pub struct GrePacket {
+    /// Raw H flag selecting 128-bit (0) or 256-bit (1) keys for PSK with nonzero RV.
+    #[wire(
+        domain = Code, semantics = "5.1",
+        note = "With RV zero or outside PSK mode, send zero and ignore the received bit."
+    )]
+    pub h: bool,
+    /// Three-bit RIST version (RV) carried in GRE bits 10–12.
+    #[wire(
+        domain = Code, semantics = "5.1", constraint = "5.2",
+        note = "Senders using the VSF EtherType must not set RV to zero or one."
+    )]
+    pub rv: RistVersion,
     /// EtherType identifying the encapsulated payload or RIST extension.
     #[wire(hex)]
     pub protocol_type: u16,
@@ -115,8 +164,11 @@ pub struct GrePacket {
 }
 
 impl GrePacket {
+    /// Legacy reduced-overhead encapsulation for peers predating the VSF EtherType.
     pub fn reduced_overhead(src_port: u16, dst_port: u16, body: &[u8]) -> Self {
         Self {
+            h: false,
+            rv: RistVersion::Tr2020,
             protocol_type: GRE_PROTO_REDUCED_OVERHEAD,
             checksum: None,
             key: None,
@@ -129,8 +181,11 @@ impl GrePacket {
         }
     }
 
+    /// Legacy Keep-Alive encapsulation for peers predating the VSF EtherType.
     pub fn keepalive(body: Bytes) -> Self {
         Self {
+            h: false,
+            rv: RistVersion::Tr2020,
             protocol_type: GRE_PROTO_KEEPALIVE,
             checksum: None,
             key: None,
@@ -161,13 +216,15 @@ impl GrePacket {
     }
 
     pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> RistFormatResult<Self> {
-        let (has_checksum, has_key, has_seq) =
+        let (has_checksum, has_key, has_seq, h, rv) =
             cursor.msb_fields::<2, _, _, _, _>(Self::F.flags_and_version, |bc| {
                 let c = bc.bit(Self::F.has_checksum)?;
                 let _r0 = bc.bit(Self::F.resv0)?;
                 let k = bc.bit(Self::F.has_key)?;
                 let s = bc.bit(Self::F.has_seq)?;
-                let _r1 = bc.u16_bits(Self::F.resv1, 9)?;
+                let _r1 = bc.u8_bits(Self::F.resv1, 5)?;
+                let h = bc.bit(Self::F.h)?;
+                let rv = bc.try_map_bits(Self::F.rv, 3, |raw| RistVersion::try_from(raw as u8))?;
                 let _ver = bc.try_map_bits(Self::F.version, 3, |raw| {
                     if raw != 0 {
                         Err(RistFormatError::InvalidGre("unsupported GRE version"))
@@ -175,7 +232,7 @@ impl GrePacket {
                         Ok(0u8)
                     }
                 })?;
-                Ok::<_, RistFormatError>((c, k, s))
+                Ok::<_, RistFormatError>((c, k, s, h, rv))
             })?;
         let protocol_type = cursor.u16_be(Self::F.protocol_type)?;
         let checksum = if has_checksum {
@@ -229,6 +286,8 @@ impl GrePacket {
         let len = cursor.remaining();
         let payload = cursor.bytes(Self::F.payload, len)?;
         Ok(Self {
+            h,
+            rv,
             protocol_type,
             checksum,
             key,
@@ -262,12 +321,24 @@ impl WireDecode for GrePacket {
 impl WireEncode for GrePacket {
     type Error = RistFormatError;
 
+    /// Transmit without PSK. Preserve the observed RV and reject combinations
+    /// that a sender cannot emit instead of silently rewriting a captured header.
     fn encode(&self, writer: &mut ByteWriter<'_>) -> RistFormatResult<()> {
         writer.transaction(|w| {
-            let c = self.checksum.is_some();
-            let k = self.key.is_some();
-            let s = self.sequence_number.is_some();
-            let flags = (u16::from(c) << 15) | (u16::from(k) << 13) | (u16::from(s) << 12);
+            if self.h {
+                return Err(RistFormatError::InvalidGre("H must be zero without PSK"));
+            }
+            if self.protocol_type == GRE_PROTO_VSF
+                && matches!(self.rv, RistVersion::Tr2020 | RistVersion::Tr2021)
+            {
+                return Err(RistFormatError::InvalidGre(
+                    "VSF encapsulation requires RIST version 2 or later",
+                ));
+            }
+            let flags = (u16::from(self.checksum.is_some()) << 15)
+                | (u16::from(self.key.is_some()) << 13)
+                | (u16::from(self.sequence_number.is_some()) << 12)
+                | (u16::from(u8::from(self.rv)) << 3);
             w.write_u16_be(flags);
             w.write_u16_be(self.protocol_type);
             if let Some(value) = self.checksum {

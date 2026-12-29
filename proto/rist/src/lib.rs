@@ -154,6 +154,42 @@ mod tests {
     }
 
     #[test]
+    fn unknown_rist_versions_cannot_introduce_a_peer_or_change_media_state() {
+        let start = Instant::now();
+        let mut rx = RistSessionEngine::new(
+            RistSessionConfig::new(RistProfile::Main, 0x1234_0000),
+            1,
+            start,
+        );
+        let deadline = rx.idle_deadline();
+        let now = start + Duration::from_millis(20);
+        let media = |flags| {
+            Bytes::from(vec![
+                0, flags, 0xcc, 0xe0, 0, 0, 0, 0, 0x13, 0x88, 7, 0xb0, 0x80, 33, 0, 1, 0, 0, 0, 1,
+                0, 0, 0, 2, 0x47,
+            ])
+        };
+        // An unknown outer-header format cannot be processed as a valid
+        // tunnel containing an unsupported inner packet.
+        for flags in [0x28, 0x30, 0x38] {
+            assert_eq!(MainFirstPacket::classify(media(flags)), None);
+            assert!(rx.on_gre_datagram(media(flags), now).is_err());
+        }
+        assert_eq!(rx.idle_deadline(), deadline);
+        assert_eq!(rx.received_packets, 0);
+        assert_eq!(rx.media_ssrc(), None);
+        for flags in [0x18, 0x20] {
+            assert_eq!(
+                MainFirstPacket::classify(media(flags)),
+                Some(MainFirstPacket::Media)
+            );
+        }
+        rx.on_gre_datagram(media(0x20), now).unwrap();
+        assert_eq!(rx.received_packets, 1);
+        assert_eq!(rx.media_ssrc(), Some(2));
+    }
+
+    #[test]
     fn unsupported_gre_only_counts_as_activity_on_an_established_tunnel() {
         let start = Instant::now();
         let elapsed = Duration::from_millis(20);
@@ -776,6 +812,11 @@ mod tests {
                 RistAction::SendRtcp(b) if profile == RistProfile::Simple => b,
                 other => panic!("unexpected response action: {other:?}"),
             };
+            if profile == RistProfile::Main {
+                let mut unknown = resp_a_bytes.to_vec();
+                unknown[1] = 0x38; // RV=111 on an otherwise valid echo response.
+                assert!(!srv_a.confirm_echo_response(Bytes::from(unknown), &nonce_a, t0));
+            }
             assert!(srv_a.confirm_echo_response(resp_a_bytes, &nonce_a, t0));
 
             // Multiple ECHO_REQUESTs packed into one compound RTCP emit at most one response.

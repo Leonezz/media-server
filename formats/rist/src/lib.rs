@@ -8,7 +8,7 @@ pub mod ssrc;
 pub use errors::{RistFormatError, RistFormatResult};
 pub use gre::{
     DEFAULT_KEEPALIVE_BODY, GRE_PROTO_IPV4, GRE_PROTO_KEEPALIVE, GRE_PROTO_REDUCED_OVERHEAD,
-    GRE_PROTO_VSF, GrePacket,
+    GRE_PROTO_VSF, GrePacket, RistVersion,
 };
 pub use rtcp_app::{
     MAX_RIST_NACK_RANGES, RIST_APP_NAME, RIST_APP_SUBTYPE_ECHO_REQUEST,
@@ -51,6 +51,8 @@ mod tests {
     #[test]
     fn gre_optional_fields_and_invalid_version() {
         let pkt = GrePacket {
+            h: false,
+            rv: RistVersion::Tr2021,
             protocol_type: GRE_PROTO_KEEPALIVE,
             checksum: Some(0x1234),
             key: Some(0xDEAD_BEEF),
@@ -64,7 +66,7 @@ mod tests {
         let mut buf = BytesMut::new();
         pkt.encode(&mut ByteWriter::new(&mut buf)).unwrap();
         let bytes = buf.freeze();
-        assert_eq!(bytes[0], 0xb0);
+        assert_eq!(&bytes[..2], &[0xb0, 0x08]);
         assert_eq!(GrePacket::decode_exact(bytes.clone()).unwrap(), pkt);
         let report = GrePacket::inspect_bytes(bytes);
         assert_eq!(report.parsed.unwrap(), pkt);
@@ -95,6 +97,8 @@ mod tests {
         );
 
         let vsf_red = GrePacket {
+            h: false,
+            rv: RistVersion::Tr2022,
             protocol_type: GRE_PROTO_VSF,
             checksum: None,
             key: None,
@@ -139,6 +143,8 @@ mod tests {
         assert!(legacy_ka.split_reduced_overhead().is_none());
 
         let vsf_ka = GrePacket {
+            h: false,
+            rv: RistVersion::Tr2022,
             protocol_type: GRE_PROTO_VSF,
             checksum: None,
             key: None,
@@ -151,6 +157,92 @@ mod tests {
         };
         assert!(vsf_ka.is_keepalive());
         assert!(vsf_ka.split_reduced_overhead().is_none());
+    }
+
+    #[test]
+    fn gre_rist_version_preserves_compatible_codes_and_the_raw_h_flag() {
+        use wire_codec::{BitHit, BitPos, FieldRole, SyntaxValue};
+
+        for (flags, expected) in [
+            (0x00, RistVersion::Tr2020),
+            (0x08, RistVersion::Tr2021),
+            (0x10, RistVersion::Tr2022),
+            (0x18, RistVersion::Compatible3),
+            (0x20, RistVersion::Compatible4),
+        ] {
+            for h in [false, true] {
+                let second = if h { flags | 0x40 } else { flags };
+                let raw = [0, second, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20];
+                let packet = GrePacket::decode_exact(&raw[..]).unwrap();
+                let report = GrePacket::inspect_slice(&raw);
+                assert_eq!(report.parsed.unwrap(), packet);
+                assert_eq!((packet.h, packet.rv), (h, expected));
+                assert_contiguous(&report.tree, raw.len());
+                for (field, start, end, value) in [
+                    ("h", 9, 10, SyntaxValue::Bool(h)),
+                    ("rv", 10, 13, SyntaxValue::UInt(u64::from(flags >> 3))),
+                ] {
+                    let path = format!("flags_and_version.{field}");
+                    let node = report.tree.find_by_path(&path).unwrap();
+                    assert_eq!(node.role(), FieldRole::Stored);
+                    assert_eq!(node.value, value);
+                    assert_eq!(node.span.start, BitPos::from_total_bits(0, start));
+                    assert_eq!(node.span.end, BitPos::from_total_bits(0, end));
+                    for bit in start..end {
+                        assert_eq!(
+                            report.tree.node_at_bit(BitPos::from_total_bits(0, bit)),
+                            BitHit::Node(node.id)
+                        );
+                    }
+                }
+                if h {
+                    assert!(packet.encode_to_bytes().is_err());
+                } else {
+                    assert_eq!(packet.encode_to_bytes().unwrap().as_ref(), &raw);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gre_reports_unknown_rist_versions_on_rv_before_reading_the_protocol() {
+        use wire_codec::{BitPos, ByteReader, NodeStatus, SyntaxValue};
+
+        for (second, code) in [(0x28, 5), (0x30, 6), (0x38, 7)] {
+            let raw = [
+                0, second, 0xcc, 0xe0, 0, 0, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20,
+            ];
+            let mut reader = ByteReader::from_slice(&raw);
+            let err = GrePacket::decode(&mut reader).unwrap_err();
+            assert_eq!(reader.into_inner(), &raw[2..]);
+            let report = GrePacket::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap_err().to_string(), err.to_string());
+            let rv = report.tree.find_by_path("flags_and_version.rv").unwrap();
+            assert_eq!(rv.value, SyntaxValue::UInt(code));
+            assert_eq!(rv.status, NodeStatus::Invalid);
+            assert_eq!(rv.span.start, BitPos::new(1, 2));
+            assert_eq!(rv.span.end, BitPos::new(1, 5));
+            assert_eq!(report.tree.diagnostics[0].node_id, rv.id);
+            assert_eq!(report.tree.diagnostics[0].span, rv.span);
+            assert!(report.tree.find_by_path("protocol_type").is_none());
+        }
+    }
+
+    #[test]
+    fn gre_rist_transmission_rules_do_not_restrict_inspection() {
+        // §5.2 restricts the sender's RV on 0xCCE0. Non-PSK receivers
+        // ignore H under §5.1, but must never advertise it on transmission.
+        for flags in [0, 0x08, 0x40, 0x48, 0x50] {
+            let raw = [
+                0, flags, 0xcc, 0xe0, 0, 0, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20,
+            ];
+            let packet = GrePacket::decode_exact(&raw[..]).unwrap();
+            assert_eq!(GrePacket::inspect_slice(&raw).parsed.unwrap(), packet);
+            assert!(packet.is_keepalive());
+            let mut out = BytesMut::from(&b"prefix"[..]);
+            assert!(packet.encode(&mut ByteWriter::new(&mut out)).is_err());
+            assert_eq!(out.as_ref(), b"prefix");
+        }
     }
 
     #[test]
@@ -197,6 +289,7 @@ mod tests {
                 );
             }
             let encoded = packet.encode_to_bytes().unwrap();
+            assert_eq!(encoded.as_ref(), &raw);
             assert_eq!(GrePacket::decode_exact(encoded).unwrap(), packet);
         }
     }
@@ -205,6 +298,7 @@ mod tests {
     fn gre_ports_require_a_reduced_overhead_header() {
         let mut packet = GrePacket::reduced_overhead(5000, 1968, b"inner");
         packet.protocol_type = GRE_PROTO_VSF;
+        packet.rv = RistVersion::Tr2022;
         packet.vsf_type = Some(0);
         packet.vsf_subtype = Some(0x8001);
         assert!(packet.split_reduced_overhead().is_none());

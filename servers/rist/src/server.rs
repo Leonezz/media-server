@@ -1207,6 +1207,13 @@ mod tests {
                 0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20
             ]));
             assert!(accepts(&[0, 0, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20]));
+            // RV=100 is compatible, RV=101 has an unknown packet format.
+            assert!(accepts(&[
+                0, 0x20, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            assert!(!accepts(&[
+                0, 0x28, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
             // A reduced-overhead MP2T packet can only start ingest.
             assert_eq!(
                 accepts(&[

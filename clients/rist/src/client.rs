@@ -1269,10 +1269,11 @@ mod tests {
         let dest = main.rtp_or_gre.local_addr().unwrap();
         let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         attacker.send_to(b"garbage-packet", dest).await.unwrap();
-        // Neither a Future Nonce Announcement nor a reserved VSF protocol
-        // using the Keep-Alive subtype may select a listener peer.
+        // Neither unsupported control packets nor an incompatible RV
+        // carrying a valid legacy Keep-Alive may select a listener peer.
         for datagram in [
-            &[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 1, 1, 2, 3, 4][..],
+            &[0, 0x28, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20][..],
+            &[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 1, 1, 2, 3, 4],
             &[
                 0, 0x10, 0xcc, 0xe0, 0, 1, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20,
             ],
