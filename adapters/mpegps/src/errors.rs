@@ -34,6 +34,9 @@ pub enum MpegPsAdapterError {
     MissingConfig { codec: &'static str },
     #[error("invalid RTP max payload length {len}")]
     InvalidMaxPayloadLen { len: usize },
+    #[context]
+    #[error("could not decode ADTS frame")]
+    DecodeAdts,
     #[error("corrupt ADTS frame at offset {offset}: {reason}")]
     CorruptAdts { offset: usize, reason: &'static str },
 }
@@ -48,6 +51,7 @@ impl Diagnostic for MpegPsAdapterError {
             Self::H264(ref e) => return e.diagnostic(),
             Self::Hevc(ref e) => return e.diagnostic(),
             Self::Aac(ref e) => return e.diagnostic(),
+            Self::DecodeAdts(ref e) => return e.diagnostic(),
             Self::BufferLimitExceeded { len, limit } => {
                 reason!("mpegps.buffer_limit", len, limit)
             }

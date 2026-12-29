@@ -126,6 +126,16 @@ fn check_program(
     Ok(())
 }
 
+// A byte-aligned PCE must still leave space for every ID_END and its padding.
+fn check_program_tail(remaining: usize, blocks: usize) -> AACCodecResult<()> {
+    if remaining < blocks {
+        return Err(AACCodecError::InvalidSyntax(
+            "ADTS program leaves no room for raw data blocks",
+        ));
+    }
+    Ok(())
+}
+
 impl AdtsHeader {
     pub const LEN: usize = 7;
     const MAX_FRAME_LEN: usize = (1 << 13) - 1;
@@ -162,7 +172,8 @@ impl AdtsHeader {
         ])
     }
 
-    /// Resolve a configuration from a complete, headerless raw data block.
+    /// Resolve a configuration from a complete headerless block, or all
+    /// concatenated blocks of an unprotected multi-block frame.
     /// A zero channel index requires a leading program configuration. Its
     /// byte alignment in ASC differs from its alignment after ID_PCE.
     /// When no new PCE is present the caller retains the prior configuration.
@@ -180,6 +191,7 @@ impl AdtsHeader {
         }
         let pce = ProgramConfigElement::decode_for(&mut b, self.version())?;
         check_program(profile, self.sampling_frequency_index, &pce)?;
+        check_program_tail(b.remaining_bits() / 8, self.leading_block_count())?;
         let mut writer = MsbBitWriter::with_capacity(16);
         writer.write_bits(5, u64::from(u8::from(profile)) + 1)?;
         writer.write_bits(4, u64::from(u8::from(self.sampling_frequency_index)))?;
@@ -273,6 +285,20 @@ impl AdtsHeader {
         })
     }
 
+    /// Whether two headers describe the same AAC program context. Transport
+    /// properties like protection, fullness and frame length can change.
+    pub fn same_audio_config(self, other: Self) -> bool {
+        self.id == other.id
+            && self.profile == other.profile
+            && self.sampling_frequency_index == other.sampling_frequency_index
+            && self.channel_configuration == other.channel_configuration
+    }
+
+    /// Core samples per channel, before any implicit SBR upsampling.
+    pub fn samples_per_frame(self) -> u32 {
+        1024 * self.block_count() as u32
+    }
+
     pub fn block_count(self) -> usize {
         usize::from(self.number_of_raw_data_blocks_in_frame) + 1
     }
@@ -283,6 +309,15 @@ impl AdtsHeader {
             Self::LEN
         } else {
             Self::LEN + 2 * self.block_count()
+        }
+    }
+
+    /// Number of blocks in the first delimited payload range.
+    fn leading_block_count(self) -> usize {
+        if self.protection_absent {
+            self.block_count()
+        } else {
+            1
         }
     }
 
@@ -435,6 +470,34 @@ impl AdtsFrame {
     /// Parse one frame from the front of a stream without copying its payload.
     pub fn parse(bytes: &[u8]) -> AACCodecResult<Self> {
         Self::decode_wire(&mut ByteReader::new(bytes))
+    }
+
+    /// Extract decoder configuration, bounding any program to the first
+    /// delimited payload range. A missing program can be inherited only
+    /// from the same continuous stream and matching fixed header.
+    pub fn audio_specific_config(&self, bytes: &[u8]) -> AACCodecResult<Option<Vec<u8>>> {
+        self.header
+            .audio_specific_config_with_pce(self.leading_payload(bytes)?)
+    }
+
+    /// Data starting at the first syntactic element of this frame. A leading
+    /// PCE must not consume a block CRC, a later indexed block or another
+    /// frame. Unprotected blocks have no individual byte offsets.
+    fn leading_payload<'a>(&self, frame: &'a [u8]) -> AACCodecResult<&'a [u8]> {
+        let header = self.header;
+        let short = AACCodecError::InvalidSyntax("invalid ADTS payload range");
+        let payload = frame
+            .get(header.payload_offset()..header.aac_frame_length)
+            .ok_or(short)?;
+        if header.protection_absent || header.block_count() == 1 {
+            return Ok(payload);
+        }
+        self.raw_data_block_position[0]
+            .and_then(|pos| usize::from(pos).checked_sub(2))
+            .and_then(|len| payload.get(..len))
+            .ok_or(AACCodecError::InvalidSyntax(
+                "invalid ADTS first block position",
+            ))
     }
 
     /// Scopes that a decoder can replace with their fully traced AAC syntax.

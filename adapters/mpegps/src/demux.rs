@@ -3,14 +3,12 @@
 use std::collections::{BTreeSet, HashMap};
 
 use bytes::{Buf, Bytes, BytesMut};
-use codec_aac::{
-    adts::AdtsHeader, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
-};
+use codec_aac::adts::{AdtsFrame, AdtsHeader};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{
-        AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, G711Config, SampleFormat,
-        SampleRate,
+        AdtsStream, AudioCodecCommon, AudioConfig, AudioFrameInfo, COMMON_AUDIO_TIMESCALE,
+        ChannelLayout, G711Config, SampleFormat, SampleRate, adts_frame_ticks,
     },
     video::{
         H264VideoConfig, HevcVideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo,
@@ -36,6 +34,7 @@ use mpegps_formats::{
 };
 use wire_codec::nalu::find_annexb_nalu_ranges;
 use wire_codec::{WireDecode, WireFrame};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     clock::PsClockUnwrapper,
@@ -167,15 +166,19 @@ pub struct MpegPsRecordDemuxer {
 
 #[derive(Clone, Default)]
 struct AudioState {
-    config: Option<AudioParameters>,
-    last_ts_ns: u64,
+    config: AudioParameters,
+    anchor_ns: u64,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default)]
 enum AudioParameters {
-    Aac(Bytes),
-    G711A,
-    G711U,
+    #[default]
+    Unconfigured,
+    Aac {
+        stream: AdtsStream,
+        ticks: u64,
+    },
+    G711(G711Config),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -207,6 +210,7 @@ impl MpegPsDemuxer {
     pub fn reset_partial(&mut self) {
         self.buf.clear();
         self.records.pending_video.clear();
+        self.records.invalidate_adts_programs();
         self.resynced_bytes = 0;
     }
 
@@ -291,6 +295,9 @@ impl MpegPsDemuxer {
                         .map_or(self.buf.len() - (PES_START_CODE_PREFIX.len() - 1), |i| {
                             i + 1
                         });
+                    if self.resynced_bytes == 0 {
+                        self.records.invalidate_adts_programs();
+                    }
                     self.resynced_bytes = self.resynced_bytes.saturating_add(skip);
                     if self.resynced_bytes > MAX_RESYNC_BYTES {
                         self.reset_partial();
@@ -334,6 +341,14 @@ impl MpegPsDemuxer {
 }
 
 impl MpegPsRecordDemuxer {
+    fn invalidate_adts_programs(&mut self) {
+        for audio in self.audio.values_mut() {
+            if let AudioParameters::Aac { stream, .. } = &mut audio.config {
+                *stream = AdtsStream::default();
+            }
+        }
+    }
+
     /// Deliver one already decoded record. A single boundary may complete
     /// several interleaved video streams, in their first-PES order.
     pub fn push_record(&mut self, record: &PsRecord) -> MpegPsAdapterResult<PsRecordOutput> {
@@ -494,31 +509,29 @@ impl MpegPsRecordDemuxer {
         let mut audio = self.audio.get(&sid).cloned().unwrap_or_default();
         let mut clock = self.clock;
         if pts.is_some() || dts.is_some() {
-            (audio.last_ts_ns, _) = clock.unwrap_pair_ns(pts, dts)?;
+            (audio.anchor_ns, _) = clock.unwrap_pair_ns(pts, dts)?;
+            if let AudioParameters::Aac { ticks, .. } = &mut audio.config {
+                *ticks = 0;
+            }
         }
-        let base_ts_ns = audio.last_ts_ns;
+        let base_ts_ns = audio.anchor_ns;
         match kind {
             AudioStreamKind::AacAdts => audio.emit_aac_adts(payload, base_ts_ns, out)?,
             AudioStreamKind::G711A | AudioStreamKind::G711U => {
-                let (codec_id, params, config) = if kind == AudioStreamKind::G711A {
-                    (
-                        AudioCodecCommon::G711ALawLogarithmicPCM,
-                        AudioParameters::G711A,
-                        G711Config::pcma(),
-                    )
+                let (codec_id, config) = if kind == AudioStreamKind::G711A {
+                    (AudioCodecCommon::G711ALawLogarithmicPCM, G711Config::pcma())
                 } else {
                     (
                         AudioCodecCommon::G711MULawLogarithmicPCM,
-                        AudioParameters::G711U,
                         G711Config::pcmu(),
                     )
                 };
-                if audio.config.as_ref() != Some(&params) {
+                if !matches!(audio.config, AudioParameters::G711(previous) if previous == config) {
                     out.push(MediaFrame::audio_config(
                         base_ts_ns,
                         AudioConfig::G711(config),
                     )?);
-                    audio.config = Some(params);
+                    audio.config = AudioParameters::G711(config);
                 }
                 let frame_info = AudioFrameInfo::new(
                     codec_id,
@@ -606,7 +619,10 @@ impl AudioState {
         out: &mut Vec<MediaFrame>,
     ) -> MpegPsAdapterResult<()> {
         let mut offset = 0usize;
-        let mut frame_index = 0u64;
+        let (mut stream, mut ticks) = match std::mem::take(&mut self.config) {
+            AudioParameters::Aac { stream, ticks } => (stream, ticks),
+            _ => (AdtsStream::default(), 0),
+        };
         while offset + AdtsHeader::LEN <= payload.len() {
             let slice = &payload[offset..];
             if !AdtsHeader::has_syncword(slice) {
@@ -615,7 +631,9 @@ impl AudioState {
                     reason: "missing ADTS syncword",
                 });
             }
-            let hdr = AdtsHeader::parse(slice)?;
+            let hdr = AdtsHeader::parse(slice).ctx(MpegPsAdapterError::DecodeAdts, |e| {
+                frame!("mpegps.demux.adts.header", offset).with_reason(e.diagnostic())
+            })?;
             let frame_len = hdr.aac_frame_length;
             let hdr_len = hdr.payload_offset();
             if frame_len <= hdr_len || frame_len > slice.len() {
@@ -624,41 +642,42 @@ impl AudioState {
                     reason: "ADTS frame length out of bounds",
                 });
             }
-            let raw = &slice[hdr_len..frame_len];
-            let asc_bytes = hdr.audio_specific_config_with_pce(raw)?;
-            let (sample_rate, channels) = if let Some(bytes) = asc_bytes {
-                let asc = AudioSpecificConfig::parse(&bytes)?;
-                let audio_cfg = AudioConfig::AAC(Box::new(asc));
-                let fmt = audio_cfg.audio_format()?;
-                if !matches!(&self.config, Some(AudioParameters::Aac(last)) if last.as_ref() == bytes.as_slice())
-                {
-                    out.push(MediaFrame::audio_config(base_ts_ns, audio_cfg)?);
-                    self.config = Some(AudioParameters::Aac(bytes.into()));
-                }
-                (fmt.sample_rate, fmt.channels)
-            } else {
-                (SampleRate::Hz48000, ChannelLayout::Mono)
+            let bytes = &slice[..frame_len];
+            let frame = AdtsFrame::parse(bytes).ctx(MpegPsAdapterError::DecodeAdts, |e| {
+                frame!("mpegps.demux.adts", offset, frame_len).with_reason(e.diagnostic())
+            })?;
+            stream
+                .observe(&frame, bytes)
+                .ctx(MpegPsAdapterError::DecodeAdts, |e| {
+                    frame!("mpegps.demux.adts.config", offset, frame_len)
+                        .with_reason(e.diagnostic())
+                })?;
+            let elapsed_ns = u128::from(ticks) * 1_000_000_000 / u128::from(COMMON_AUDIO_TIMESCALE);
+            let ts_ns = u64::try_from(u128::from(base_ts_ns) + elapsed_ns)
+                .map_err(|_| MpegPsAdapterError::TimestampOutOfRange)?;
+            ticks = ticks
+                .checked_add(adts_frame_ticks(hdr))
+                .ok_or(MpegPsAdapterError::TimestampOutOfRange)?;
+            let start = offset + hdr_len;
+            offset += frame_len;
+            let Some(block) = stream.take_block_format() else {
+                continue;
             };
-            let ts_ns = base_ts_ns.saturating_add(
-                frame_index
-                    .saturating_mul(1024)
-                    .saturating_mul(1_000_000_000)
-                    / u64::from(sample_rate.as_hz().max(1)),
-            );
+            if let Some(config) = block.change {
+                out.push(MediaFrame::audio_config(ts_ns, config)?);
+            }
             let frame_info = AudioFrameInfo::new(
                 AudioCodecCommon::AAC,
                 FrameType::KeyFrame,
-                sample_rate,
-                SampleFormat::S16,
-                channels,
+                block.format.sample_rate,
+                block.format.sample_format,
+                block.format.channels,
                 ts_ns,
             );
             out.push(MediaFrame::Audio {
                 frame_info,
-                payload: payload.slice(offset + hdr_len..offset + frame_len),
+                payload: payload.slice(start..offset),
             });
-            offset += frame_len;
-            frame_index = frame_index.saturating_add(1);
         }
         if offset != payload.len() {
             return Err(MpegPsAdapterError::CorruptAdts {
@@ -666,6 +685,7 @@ impl AudioState {
                 reason: "truncated trailing ADTS header",
             });
         }
+        self.config = AudioParameters::Aac { stream, ticks };
         Ok(())
     }
 }
@@ -1164,6 +1184,71 @@ mod tests {
 
     const ADTS: &[u8] = &[0xff, 0xf1, 0x4c, 0x80, 0x01, 0x1f, 0xfc, 0x21];
     const EMPTY_ADTS: &[u8] = &[0xff, 0xf1, 0x4c, 0x80, 0x00, 0xff, 0xfc];
+
+    const PROGRAM: &[u8] = &[
+        0xff, 0xf1, 0x8c, 0, 2, 0x5f, 0xfc, 0xa1, 0x18, 0x80, 0, 0, 0, 0, 1, 0x68, 0x20, 7,
+    ];
+    const CONTINUATION: &[u8] = &[0xff, 0xf1, 0x8c, 0, 1, 0x7f, 0xfc, 1, 0x68, 0x20, 7];
+
+    #[test]
+    fn adts_keeps_format_and_clock_across_packets_with_no_new_pts() {
+        let sid = stream_id::AUDIO_MIN;
+        let mut demux = MpegPsDemuxer::new();
+        let first = pes(sid, &[CONTINUATION, PROGRAM].concat());
+        let initial = collect(&mut demux, &first).unwrap();
+        assert!(matches!(initial.as_slice(), [
+            MediaFrame::AudioConfig {timestamp_nano: 21_333_333, ..},
+            MediaFrame::Audio {frame_info, ..}
+        ] if frame_info.timestamp_nano == 21_333_333 && frame_info.format.channels == ChannelLayout::Mono));
+
+        let stereo = &[0xff, 0xf1, 0x50, 0x80, 1, 0x1f, 0xfc, 0x21][..];
+        let mut invalid = PROGRAM.to_vec();
+        invalid[2] = 0x90;
+        let bad = pes(sid, &[stereo, &invalid].concat());
+        let mut after_error = Vec::new();
+        let err = demux.push(&bad, &mut after_error).unwrap_err();
+        assert!(matches!(err, MpegPsAdapterError::DecodeAdts(_)));
+        assert!(std::error::Error::source(&err).is_some());
+        assert!(after_error.is_empty());
+        let next = pes(sid, &[CONTINUATION, stereo, stereo].concat());
+        let frames = collect(&mut demux, &next).unwrap();
+        assert!(matches!(frames.as_slice(), [
+            MediaFrame::Audio {frame_info: mono, ..},
+            MediaFrame::AudioConfig {timestamp_nano: 64_000_000, ..},
+            MediaFrame::Audio {frame_info: first, ..},
+            MediaFrame::Audio {frame_info: second, ..}
+        ] if mono.timestamp_nano == 42_666_666 && mono.format.channels == ChannelLayout::Mono
+            && first.timestamp_nano == 64_000_000 && first.format.channels == ChannelLayout::Stereo
+            && second.timestamp_nano == 87_219_954 && second.format.sample_rate.as_hz() == 44_100));
+    }
+
+    #[test]
+    fn adts_cannot_reuse_a_program_after_packet_loss_or_resync() {
+        let sid = stream_id::AUDIO_MIN;
+        for loss in [true, false] {
+            let mut demux = MpegPsDemuxer::new();
+            let first = collect(&mut demux, &pes(sid, PROGRAM)).unwrap();
+            assert_eq!(first.len(), 2);
+            let mut next = Vec::new();
+            if loss {
+                demux.reset_partial();
+            } else {
+                next.extend_from_slice(&[0x33, 0x55, 0x11, 0x22]);
+            }
+            next.extend_from_slice(&pes(sid, &[CONTINUATION, PROGRAM].concat()));
+            let frames = collect(&mut demux, &next).unwrap();
+            assert!(matches!(
+                frames.as_slice(),
+                [
+                    MediaFrame::AudioConfig {
+                        timestamp_nano: 42_666_666,
+                        ..
+                    },
+                    MediaFrame::Audio { .. }
+                ]
+            ));
+        }
+    }
 
     #[test]
     fn malformed_second_adts_block_cannot_consume_the_config_or_clock() {
