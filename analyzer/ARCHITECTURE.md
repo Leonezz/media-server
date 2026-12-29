@@ -399,7 +399,7 @@ configuration. A citation alone says nothing about which checks ran.
   inference. Only a proven sequence boundary can release outstanding pictures
   at a transition. End of input alone does not flush the queue.
 - **AV2 operating points.** `--av2-operating-point X:OPS:INDEX` selects an
-  explicit point in AV2 Annex B, AV02 IVF or a self-contained AV2 MP4 recording. X=31 addresses the
+  explicit point in AV2 Annex B, AV02 IVF or an AV2 MP4 recording. X=31 addresses the
   global set. The [selector](../codec/av2/src/assembly/selection.rs) follows
   the active OPS declarations and maintains its own reference history.
   [Indexing](inputs/src/ingest/elementary/av2_projection.rs) keeps physical
@@ -415,13 +415,17 @@ configuration. A citation alone says nothing about which checks ran.
   reference pictures into the new entry.
   The presentation graph and decoder consume the same selected instructions.
   Only a full copy of the original recording is available for export.
-- **Complete AV2 recordings.** For AV2 Annex B, AV02 IVF or a self-contained MP4,
+- **Complete AV2 recordings.** For AV2 Annex B, AV02 IVF or AV2 MP4,
   `--av2-complete-stream` selects [explicit finalization](inputs/src/ingest/elementary.rs).
   Validate the last temporal unit, reference history and pending timecodes
   before draining all logical streams in output order. Mark each appended
   display with [`DisplayRelease::EndOfBitstream`](core/src/presentation.rs).
   [MP4 indexing](inputs/src/ingest/mp4/av2.rs) accounts for all declared
-  samples on every AV2 track. A continuous description change carries
+  samples on every AV2 track. [Pairing](inputs/src/indexing.rs) an initialization
+  file with a media segment uses the same reader and options as a single
+  file. Each byte keeps its offset in its original file. An excluded sample
+  has no reference uses. Replay checks continuity and consumes its syntax
+  on the way to the next selected picture. A continuous description change carries
   pending outputs across parameter banks. Finalization happens only once
   per track, after the last media extent, including for fragmented files.
   Navigation uses each track's last coded instruction as an anchor. Playback selects

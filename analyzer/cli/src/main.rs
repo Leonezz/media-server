@@ -172,12 +172,12 @@ struct InputArgs {
         value_parser = InputOptions::parse_vvc_operating_point
     )]
     vvc_operating_point: Option<VvcOperatingPoint>,
-    /// Select an AV2 operating point in OBU, AV02 IVF or self-contained AV2 MP4. X=31 selects a global set. INDEX is zero-based.
-    #[arg(long, value_name = "X:OPS:INDEX", requires = "file", conflicts_with_all = ["demo", "init", "vvc_operating_point"],
+    /// Select an AV2 operating point in OBU, AV02 IVF or AV2 MP4. X=31 selects a global set. INDEX is zero-based.
+    #[arg(long, value_name = "X:OPS:INDEX", requires = "file", conflicts_with_all = ["demo", "vvc_operating_point"],
         value_parser = InputOptions::parse_av2_operating_point)]
     av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,
-    /// Release pending pictures in a complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file.
-    #[arg(long, requires = "file", conflicts_with_all = ["demo", "init", "vvc_operating_point"])]
+    /// Release pending pictures in a complete AV2 Annex B, AV02 IVF or AV2 MP4 recording. With --init this declares the supplied segment complete.
+    #[arg(long, requires = "file", conflicts_with_all = ["demo", "vvc_operating_point"])]
     av2_complete_stream: bool,
     /// Load built-in self-contained demo FLV stream with intentional anomalies.
     #[arg(long, default_value_t = false)]
@@ -422,7 +422,8 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
         .as_ref()
         .ok_or_else(|| AnalyzerError::InvalidRange("missing input path".to_owned()))?;
     if let Some(init) = &input.init {
-        return analyzer_inputs::Inputs::try_open_mp4_pair(init, path, &mut ())?
+        return analyzer_live::Recordings::with_options(&input.options())
+            .pair(init, path, &mut ())?
             .filter(|(media, _)| *media == path)
             .map(|(_, session)| session)
             .ok_or_else(|| {

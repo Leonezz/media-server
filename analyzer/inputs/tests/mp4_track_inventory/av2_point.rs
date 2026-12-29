@@ -14,7 +14,8 @@ use mp4_formats::boxes::{
 };
 
 const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
-const DUAL: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
+pub(super) const DUAL: &[u8] =
+    include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
 const LONG: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-leading-t3.obu");
 
 fn open(bytes: &Bytes, point: Option<&str>, complete: bool) -> AnalyzerResult<AnalysisSession> {
@@ -42,11 +43,14 @@ fn tail(entry: SampleEntry, samples: &[&[u8]], edit: impl FnOnce(&mut SampleTabl
     super::av2_alpha::file_with_samples(&movie, &[&samples.concat()])
 }
 
-fn global_config() -> SampleEntry {
+pub(super) fn global_config() -> SampleEntry {
     av2_entry(Av02, [&[0, 5][..], &DUAL[2..58], &DUAL[102..135]].concat())
 }
 
-fn reordered() -> Bytes {
+pub(super) const REORDER_OFFSETS: [i32; 12] =
+    [0, 280, -40, -40, -40, -40, -40, -40, -40, 80, -40, -40];
+
+pub(super) fn reordered_samples() -> (SampleEntry, Vec<&'static [u8]>) {
     // Local OPS 1, point 0 retains only M0/T0. The SH repeats on the
     // open key. Bind it once in av2C and keep the original coded tiles.
     let ops = [8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
@@ -55,11 +59,16 @@ fn reordered() -> Bytes {
     for w in [208, 255, 260, 269, 274, 307, 312, 327, 350, 366, 383].windows(2) {
         samples.push(&LONG[w[0] + 2..w[1]]);
     }
+    (config, samples)
+}
+
+fn reordered() -> Bytes {
+    let (config, samples) = reordered_samples();
     tail(config, &samples, |stbl| {
         stbl.ctts = Some(CompositionOffsetBox {
             full_header: FullBoxHeader::new(1, 0),
             entries: CttsEntries::V1(
-                [0, 280, -40, -40, -40, -40, -40, -40, -40, 80, -40, -40]
+                REORDER_OFFSETS
                     .map(|sample_offset| CttsEntryV1 {
                         sample_count: 1,
                         sample_offset,

@@ -211,16 +211,16 @@ fn explicit_end_rejects_unchecked_or_incomplete_records_and_never_recovers_acros
         assert!(open(data, formats::IVF).is_err());
     }
     assert!(open(raw.clone(), formats::MP4).is_err());
-    let conflict = complete()
+    let vvc = InputOptions::default()
         .with_vvc_operating_point(InputOptions::parse_vvc_operating_point("0:0").unwrap());
+    let conflict = vvc.with_av2_complete_stream();
     assert!(
         conflict
             .open_source(ByteSource::from_bytes("raw.av2", raw), formats::AV2_OBU)
             .is_err()
     );
     assert!(
-        complete()
-            .pair(Path::new("not-init"), Path::new("not-media"), &mut ())
+        vvc.pair(Path::new("not-init"), Path::new("not-media"), &mut ())
             .unwrap()
             .is_none()
     );

@@ -2,11 +2,16 @@
 //! picture pending. A closed key under a second sample description can
 //! release that picture only if the track's decode timeline is continuous.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
+use super::av2_export::sample_ids;
+use super::av2_point::{DUAL, REORDER_OFFSETS, global_config, reordered_samples};
 use super::*;
 use analyzer_inputs::{
-    AnalysisSession, ExportRange, Inputs, export_sample_bytes, presentation::PictureId,
+    AnalysisSession, ByteSource, ExportRange, InputOptions, Inputs, RecordingReader,
+    export_sample_bytes, formats,
+    ingest::elementary::assemblies,
+    presentation::{DisplayRelease, PictureId},
 };
 use mp4_adapter::fragment::{TrackFragmentDefaults, index_fragment, index_fragment_with_durations};
 use mp4_formats::boxes::{
@@ -33,13 +38,17 @@ fn init_at(timescale: u32) -> Vec<u8> {
     }
     let mut table = single_stbl(first, Vec::new(), STEP, 0);
     table.stsd.entries.push(second);
-    let movie = MovieBox {
+    build_mp4(&fragment_movie(table, timescale, 128, 96), &[]).to_vec()
+}
+
+fn fragment_movie(table: SampleTableBox, timescale: u32, width: u16, height: u16) -> MovieBox {
+    MovieBox {
         mvhd: MovieHeaderBox {
             next_track_id: 2,
             ..Default::default()
         },
         tracks: vec![make_track(
-            TrackHeaderBox::default_video(1, 128, 96, 0),
+            TrackHeaderBox::default_video(1, width, height, 0),
             HandlerType::Video,
             "Video",
             *b"und",
@@ -63,8 +72,7 @@ fn init_at(timescale: u32) -> Vec<u8> {
         udta: None,
         meta: None,
         pssh: Vec::new(),
-    };
-    build_mp4(&movie, &[]).to_vec()
+    }
 }
 
 pub(super) fn fragment(
@@ -125,7 +133,10 @@ pub(super) fn fragment(
 }
 
 fn append(bytes: &mut Vec<u8>, seq: u32, slot: u32, tfdt: Option<u64>, samples: &[(&[u8], u32)]) {
-    let mut moof = fragment(seq, slot, tfdt, samples);
+    append_fragment(bytes, fragment(seq, slot, tfdt, samples), samples);
+}
+
+fn append_fragment(bytes: &mut Vec<u8>, mut moof: MovieFragmentBox, samples: &[(&[u8], u32)]) {
     if !samples.is_empty() {
         let start = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
         moof.trafs[0].truns[0].data_offset = Some(start as i32);
@@ -143,7 +154,6 @@ fn append(bytes: &mut Vec<u8>, seq: u32, slot: u32, tfdt: Option<u64>, samples: 
 #[test]
 fn complete_av2_waits_for_the_entire_file_across_fragments() {
     use super::av2_export::complete_av2;
-    use analyzer_inputs::presentation::DisplayRelease;
 
     let mut bytes = init();
     assert!(complete_av2(bytes.clone().into()).is_err());
@@ -436,7 +446,7 @@ fn several_trafs_of_one_track_use_decode_order_for_overlap_and_the_next_clock() 
 
 #[test]
 fn media_ticks_drive_fractional_av2_export_without_inventing_a_ci_clock() {
-    use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+    use analyzer_inputs::ingest::elementary::FrameSyntax;
     // The movie and media clocks differ. Two 1001/24000 intervals and a
     // shorter tail do not identify any particular AV2 timing_info syntax.
     let mut bytes = init_at(24_000);
@@ -492,4 +502,248 @@ fn media_ticks_drive_fractional_av2_export_without_inventing_a_ci_clock() {
         assert_eq!(clock.pts(), i128::from(clock.dts));
     }
     assert_eq!(clocks[2].duration * 1000, 17 * clocks[2].timescale.get());
+}
+
+fn point_init(entry: SampleEntry) -> Vec<u8> {
+    let table = single_stbl(entry, Vec::new(), STEP, 0);
+    let ftyp = FileTypeBox {
+        major_brand: FourCC::ISO6,
+        minor_version: 0,
+        compatible_brands: vec![FourCC::CMFC, FourCC::AV02],
+    };
+    [
+        encode_box(FourCC::FTYP, &ftyp).unwrap(),
+        encode_box(FourCC::MOOV, &fragment_movie(table, 1_000, 64, 64)).unwrap(),
+    ]
+    .concat()
+}
+
+fn global_media(key: &[u8]) -> Vec<u8> {
+    let mut media = Vec::new();
+    // §8.8.5 and §8.8.12.1. Sequence numbers need not be consecutive.
+    // The second anchor extends the first sample by one tick.
+    for (seq, time, sample) in [
+        (8, 1000, key),
+        (12, 1041, &DUAL[182..233]),
+        (13, 1081, &DUAL[235..]),
+    ] {
+        let samples = [(sample, STEP)];
+        let mut moof = fragment(seq, 1, Some(time), &samples);
+        if seq != 8 {
+            moof.trafs[0].truns[0].samples[0].flags = Some(SampleFlags::non_sync());
+        }
+        append_fragment(&mut media, moof, &samples);
+    }
+    media
+}
+
+fn temporal_media(samples: &[&[u8]]) -> Vec<u8> {
+    let mut media = Vec::new();
+    // The last movie fragment contains only pictures outside point 0:1:0.
+    for (n, range) in [0..1, 1..2, 2..samples.len()].into_iter().enumerate() {
+        let start = range.start;
+        let run: Vec<_> = samples[range].iter().map(|&s| (s, STEP)).collect();
+        let mut moof = fragment(n as u32 + 1, 1, Some(start as u64 * u64::from(STEP)), &run);
+        for (i, trun) in moof.trafs[0].truns.iter_mut().enumerate() {
+            trun.full_header = FullBoxHeader::new(1, 0);
+            trun.samples[0].composition_time_offset = Some(REORDER_OFFSETS[start + i].into());
+            if start + i != 0 {
+                trun.samples[0].flags = Some(SampleFlags::non_sync());
+            }
+        }
+        append_fragment(&mut media, moof, &run);
+    }
+    media
+}
+
+fn point(id: &str) -> InputOptions {
+    InputOptions::default()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point(id).unwrap())
+}
+
+fn paired(init: &[u8], media: &[u8], options: InputOptions) -> AnalysisSession {
+    let dir = tempfile::tempdir().unwrap();
+    let init_path = dir.path().join("header.mp4");
+    let media_path = dir.path().join("sample.m4s");
+    std::fs::write(&init_path, init).unwrap();
+    std::fs::write(&media_path, media).unwrap();
+    let joined = ByteSource::from_bytes("joined.mp4", [init, media].concat().into());
+    let whole = options.open_source(joined, formats::MP4).unwrap();
+    let expected = assemblies(&whole).unwrap();
+    let check = |first: &Path, second: &Path| {
+        let (path, s) = options.pair(first, second, &mut ()).unwrap().unwrap();
+        assert_eq!(path, media_path);
+        assert_eq!(s.frames, whole.frames);
+        assert_eq!(s.packets, whole.packets);
+        assert_eq!(s.sub_units, whole.sub_units);
+        assert_eq!(s.diagnostics, whole.diagnostics);
+        assert_eq!(s.presentation().actions(), whole.presentation().actions());
+        assert_eq!(s.presentation().displays(), whole.presentation().displays());
+        let index = assemblies(&s).unwrap();
+        assert_eq!(
+            index.requested_av2_operating_point(),
+            options.av2_operating_point()
+        );
+        assert_eq!(index.av2_complete_stream(), options.av2_complete_stream());
+        assert_eq!(index.frames(), expected.frames());
+        for id in sample_ids(&s) {
+            let record = s.frame(id).unwrap();
+            let first = record.sub_units[0];
+            assert_eq!(
+                index.av2_point_binding(first),
+                expected.av2_point_binding(first)
+            );
+            let offset = record.payload_range.start - init.len();
+            assert_eq!(
+                s.source.file_position(record.payload_range.start),
+                Some((media_path.as_path(), offset as u64))
+            );
+            if let Some(binding) = index.av2_point_binding(first) {
+                let pos = s.sub_unit(binding.source).unwrap().byte_range.start;
+                let original = if pos < init.len() {
+                    (init_path.as_path(), pos as u64)
+                } else {
+                    (media_path.as_path(), (pos - init.len()) as u64)
+                };
+                assert_eq!(s.source.file_position(pos), Some(original));
+            }
+        }
+        s
+    };
+    check(&media_path, &init_path);
+    check(&init_path, &media_path)
+}
+
+#[test]
+fn paired_global_ops_preserve_file_coordinates_across_movie_fragments() {
+    let key = [&DUAL[58..102], &DUAL[135..180]].concat();
+    for (entry, first, external) in [
+        (global_config(), &key[..], true),
+        (global_config(), &DUAL[2..180], false),
+        (av2_entry(Au02, vec![7, 255]), &DUAL[2..180], false),
+    ] {
+        let init = point_init(entry);
+        let media = global_media(first);
+        let choice = point("31:1:0");
+        for options in [choice, choice.with_av2_complete_stream()] {
+            let s = paired(&init, &media, options);
+            let index = assemblies(&s).unwrap();
+            let ids = sample_ids(&s);
+            assert_eq!(ids.len(), 3);
+            assert_eq!(s.presentation().displays().len(), 9);
+            for (id, time) in ids.iter().zip([1000, 1041, 1081]) {
+                let sample = s.frame(*id).unwrap();
+                let binding = index.av2_point_binding(sample.sub_units[0]).unwrap();
+                let source = s.sub_unit(binding.source).unwrap();
+                assert_eq!(source.byte_range.start < init.len(), external);
+                assert_eq!(
+                    s.source.slice(source.byte_range.clone()).unwrap(),
+                    &DUAL[11..27]
+                );
+                assert_eq!(binding.replay_start, s.frame(ids[0]).unwrap().sub_units[0]);
+                assert_eq!(index.for_record(*id).count(), 3);
+                assert_eq!(sample.pts_ms, time);
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_local_ops_release_only_at_an_explicit_end_after_a_filtered_fragment() {
+    let (entry, samples) = reordered_samples();
+    let init = point_init(entry);
+    let media = temporal_media(&samples);
+    let choice = point("0:1:0");
+    for options in [InputOptions::default(), choice] {
+        for request in [options, options.with_av2_complete_stream()] {
+            let s = paired(&init, &media, request);
+            let ids = sample_ids(&s);
+            assert_eq!(ids.len(), 12);
+            let graph = s.presentation();
+            if request.av2_operating_point().is_none() {
+                assert_eq!(graph.displays().len(), 12);
+                continue;
+            }
+            let index = assemblies(&s).unwrap();
+            for id in &ids[2..] {
+                let first = s.frame(*id).unwrap().sub_units[0];
+                assert!(index.av2_point_binding(first).is_some());
+                assert_eq!(index.for_record(*id).count(), 0);
+            }
+            assert_eq!(
+                graph.displays().len(),
+                1 + usize::from(request.av2_complete_stream())
+            );
+            if request.av2_complete_stream() {
+                let end = &graph.displays()[1];
+                assert_eq!(end.release, DisplayRelease::EndOfBitstream);
+                assert_eq!(end.target, Ok(PictureId(3)));
+                assert_eq!(s.display_clock_record(end.id), Some(ids[1]));
+                assert_eq!(
+                    s.display_time(end.id).unwrap().checked_micros(),
+                    Some(320_000)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn paired_av2_never_falls_back_when_a_point_or_its_history_is_missing() {
+    use codec_av2::{assembly::Av2AssemblyError, errors::Av2CodecError};
+    let dir = tempfile::tempdir().unwrap();
+    let init_path = dir.path().join("init.mp4");
+    let media_path = dir.path().join("media.m4s");
+    let file = dir.path().join("whole.mp4");
+    let missing = [&DUAL[2..11], &DUAL[27..180]].concat();
+    let (entry, mut samples) = reordered_samples();
+    // Only the first T0 pictures are retained. A later, excluded SEF
+    // still needs the original T3 picture for slot 3.
+    samples.remove(2);
+    for (init, media, id, broken) in [
+        (
+            point_init(av2_entry(Au02, vec![7, 255])),
+            global_media(&missing),
+            "31:1:0",
+            0,
+        ),
+        (point_init(entry), temporal_media(&samples), "0:1:0", 2),
+    ] {
+        std::fs::write(&init_path, &init).unwrap();
+        std::fs::write(&media_path, &media).unwrap();
+        std::fs::write(&file, [init, media].concat()).unwrap();
+        let all = Inputs::open_file(&file).unwrap();
+        let offset = all
+            .frame(sample_ids(&all)[broken])
+            .unwrap()
+            .payload_range
+            .start;
+        let choice = point(id);
+        for options in [choice, choice.with_av2_complete_stream()] {
+            assert!(options.pair(&init_path, &file, &mut ()).unwrap().is_none());
+            assert!(options.pair(&file, &media_path, &mut ()).unwrap().is_none());
+            for err in [
+                options.open_file(&file).unwrap_err(),
+                options.pair(&init_path, &media_path, &mut ()).unwrap_err(),
+                options.pair(&media_path, &init_path, &mut ()).unwrap_err(),
+            ] {
+                let failure = yams_diagnostics::find_source::<Av2CodecError>(&err).unwrap();
+                assert_eq!(failure.assembly_offset(), Some(offset));
+                assert!(matches!(
+                    (broken, failure),
+                    (
+                        0,
+                        Av2CodecError::Assembly {
+                            problem: Av2AssemblyError::MissingOperatingPoint {
+                                x: 31,
+                                id: 1,
+                                index: 0
+                            },
+                            ..
+                        }
+                    ) | (2, Av2CodecError::FrameHeader { .. })
+                ));
+            }
+        }
+    }
 }

@@ -71,6 +71,7 @@ fn av2_operating_point_distinguishes_bad_requests_from_missing_or_unavailable_po
     ] {
         probe(&["info", file, flag, value], 2);
     }
+
     for args in [
         &["info", "--demo", flag, "0:0:0"][..],
         &["info", file, flag, "0:0:0", flag, "0:0:0"],
@@ -148,6 +149,7 @@ fn av2_complete_stream_keeps_the_release_separate_from_the_anchor_record() {
     ] {
         probe(args, 2);
     }
+
     probe(&["info", VP9, flag], 1);
 }
 
@@ -172,6 +174,63 @@ fn complete_av2_mp4_preserves_already_released_displays_and_is_scoped_to_one_sid
     );
     assert_eq!(comparison["source"]["right"]["av2_complete_stream"], true);
     assert_eq!(comparison["data"]["rows"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn av2_split_mp4_applies_stream_options_to_the_paired_source_on_each_side() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind, build_av2_mp4};
+    let dir = tempfile::tempdir().unwrap();
+    let init = dir.path().join("init.mp4");
+    let media = dir.path().join("media.m4s");
+    let (init, media) = (init.to_str().unwrap(), media.to_str().unwrap());
+    for kind in [Av2SampleEntryKind::Av02, Av2SampleEntryKind::Au02] {
+        let bytes = build_av2_mp4(kind, true);
+        let split = bytes.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        std::fs::write(init, &bytes[..split]).unwrap();
+        std::fs::write(media, &bytes[split..]).unwrap();
+        let q = report(&[
+            "query",
+            "displays",
+            media,
+            "--init",
+            init,
+            "--av2-complete-stream",
+        ]);
+        assert_eq!(q["source"]["av2_complete_stream"], true);
+        assert_eq!(q["data"]["rows"].as_array().unwrap().len(), 3);
+        for (flag, selected, other) in [
+            ("--left-av2-complete-stream", "left", "right"),
+            ("--right-av2-complete-stream", "right", "left"),
+        ] {
+            let q = report(&[
+                "compare",
+                "timing",
+                media,
+                media,
+                "--left-init",
+                init,
+                "--right-init",
+                init,
+                flag,
+            ]);
+            assert_eq!(q["source"][selected]["av2_complete_stream"], true);
+            assert!(q["source"][other].get("av2_complete_stream").is_none());
+            assert_eq!(q["data"]["rows"].as_array().unwrap().len(), 3);
+        }
+        // This stream has no OPS. The request must reach the selected reader.
+        probe(
+            &[
+                "info",
+                media,
+                "--init",
+                init,
+                "--av2-operating-point",
+                "0:0:0",
+            ],
+            1,
+        );
+        probe(&["info", init, "--init", media, "--av2-complete-stream"], 2);
+    }
 }
 
 #[test]

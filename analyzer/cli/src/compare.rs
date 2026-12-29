@@ -109,19 +109,19 @@ struct Inputs {
     #[arg(long, value_name = "OLS:HTID", requires = "right", conflicts_with = "right_init",
         value_parser = analyzer_inputs::InputOptions::parse_vvc_operating_point)]
     right_vvc_operating_point: Option<analyzer_inputs::VvcOperatingPoint>,
-    /// Select an AV2 operating point for LEFT (OBU, AV02 IVF or self-contained AV2 MP4).
-    #[arg(long, value_name = "X:OPS:INDEX", conflicts_with_all = ["left_init", "left_vvc_operating_point"],
+    /// Select an AV2 operating point for LEFT (OBU, AV02 IVF or AV2 MP4).
+    #[arg(long, value_name = "X:OPS:INDEX", conflicts_with = "left_vvc_operating_point",
         value_parser = analyzer_inputs::InputOptions::parse_av2_operating_point)]
     left_av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,
-    /// Select an AV2 operating point for RIGHT (OBU, AV02 IVF or self-contained AV2 MP4).
-    #[arg(long, value_name = "X:OPS:INDEX", requires = "right", conflicts_with_all = ["right_init", "right_vvc_operating_point"],
+    /// Select an AV2 operating point for RIGHT (OBU, AV02 IVF or AV2 MP4).
+    #[arg(long, value_name = "X:OPS:INDEX", requires = "right", conflicts_with = "right_vvc_operating_point",
         value_parser = analyzer_inputs::InputOptions::parse_av2_operating_point)]
     right_av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,
-    /// Declare LEFT a complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file.
-    #[arg(long, conflicts_with_all = ["left_init", "left_vvc_operating_point"])]
+    /// Declare LEFT a complete AV2 Annex B, AV02 IVF or AV2 MP4 recording.
+    #[arg(long, conflicts_with = "left_vvc_operating_point")]
     left_av2_complete_stream: bool,
-    /// Declare RIGHT a complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file.
-    #[arg(long, requires = "right", conflicts_with_all = ["right_init", "right_vvc_operating_point"])]
+    /// Declare RIGHT a complete AV2 Annex B, AV02 IVF or AV2 MP4 recording.
+    #[arg(long, requires = "right", conflicts_with = "right_vvc_operating_point")]
     right_av2_complete_stream: bool,
     #[arg(long, visible_alias = "track")]
     left_track: Option<u32>,

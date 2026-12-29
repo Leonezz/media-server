@@ -105,7 +105,8 @@ impl Launch {
             }
             if launch.paths.is_empty() {
                 return Err(
-                    "--av2-operating-point requires an AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file".into(),
+                    "--av2-operating-point requires an AV2 Annex B, AV02 IVF or AV2 MP4 file"
+                        .into(),
                 );
             }
         }
@@ -118,7 +119,8 @@ impl Launch {
             }
             if launch.paths.is_empty() {
                 return Err(
-                    "--av2-complete-stream requires an AV2 Annex B, AV02 IVF or self-contained AV2 MP4 file".into(),
+                    "--av2-complete-stream requires an AV2 Annex B, AV02 IVF or AV2 MP4 file"
+                        .into(),
                 );
             }
         }
@@ -139,7 +141,7 @@ fn main() -> ExitCode {
         } else {
             writeln!(
                 io::stdout().lock(),
-                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID] [--av2-operating-point X:OPS:INDEX] [--av2-complete-stream] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files.\nSelect one AV2 operating point for AV2 Annex B, AV02 IVF or self-contained AV2 MP4. X=31 selects a global set. AV2 and VVC options are mutually exclusive.\nUse --av2-complete-stream to release pending pictures at the end of complete AV2 Annex B, AV02 IVF or self-contained AV2 MP4 files."
+                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID] [--av2-operating-point X:OPS:INDEX] [--av2-complete-stream] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files.\nSelect one AV2 operating point for AV2 Annex B, AV02 IVF or AV2 MP4. Supply the initialization and a media segment together for a split recording. X=31 selects a global set. AV2 and VVC options are mutually exclusive.\nUse --av2-complete-stream to release pending pictures at the end of complete AV2 Annex B, AV02 IVF or AV2 MP4 files."
             )
         };
         if let Err(error) = result {

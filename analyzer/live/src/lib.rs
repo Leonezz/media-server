@@ -47,6 +47,7 @@ impl analyzer_core::RecordingReader for Recordings {
 
 #[cfg(test)]
 mod tests {
+    use analyzer_core::RecordingReader;
     use analyzer_inputs::{DecoderParameters, Movie, MovieInventory};
     mod audio;
     mod mp4_http;
@@ -483,10 +484,10 @@ mod tests {
         std::fs::write(&segment, &bytes[start..]).unwrap();
         std::fs::write(&movie, &bytes).unwrap();
         for (first, second) in [(&init, &segment), (&segment, &init)] {
-            let (media, combined) =
-                analyzer_inputs::Inputs::try_open_mp4_pair(first, second, &mut ())
-                    .unwrap()
-                    .unwrap();
+            let (media, combined) = analyzer_inputs::Inputs
+                .pair(first, second, &mut ())
+                .unwrap()
+                .unwrap();
             assert_eq!(media, segment);
             assert_eq!(combined.source.file_position(0), Some((init.as_path(), 0)));
             assert_eq!(combined.source.file_position(start), Some((media, 0)));
@@ -495,12 +496,14 @@ mod tests {
             assert_eq!(combined.source.as_slice(), bytes.as_ref());
         }
         assert!(
-            analyzer_inputs::Inputs::try_open_mp4_pair(&init, &movie, &mut ())
+            analyzer_inputs::Inputs
+                .pair(&init, &movie, &mut ())
                 .unwrap()
                 .is_none()
         );
         assert!(
-            analyzer_inputs::Inputs::try_open_mp4_pair(&segment, &movie, &mut ())
+            analyzer_inputs::Inputs
+                .pair(&segment, &movie, &mut ())
                 .unwrap()
                 .is_none()
         );
