@@ -215,28 +215,36 @@ pub(super) enum FieldSource {
     Inherited,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Domain {
-    Code,
-    Negotiated,
-    Numeric,
-    Opaque,
+// Parse and emit the same spelling. Only the declared domains can appear in
+// generated code, independently of which features are enabled by the caller.
+macro_rules! domains {
+    ($($name:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Domain { $($name),+ }
+
+        impl Domain {
+            fn parse(expr: &Expr) -> syn::Result<Self> {
+                match path(expr)?.require_ident()?.to_string().as_str() {
+                    $(stringify!($name) => Ok(Self::$name),)+
+                    _ => Err(Error::new_spanned(
+                        expr, concat!("expected a wire value domain: ", stringify!($($name),+)),
+                    )),
+                }
+            }
+
+            fn tokens(self) -> TokenStream {
+                match self {
+                    $(Self::$name => quote!(::wire_codec::ValueDomain::$name),)+
+                }
+            }
+        }
+    };
 }
 
-impl Domain {
-    fn parse(expr: &Expr) -> syn::Result<Self> {
-        match path(expr)?.require_ident()?.to_string().as_str() {
-            "Code" => Ok(Self::Code),
-            "Negotiated" => Ok(Self::Negotiated),
-            "Numeric" => Ok(Self::Numeric),
-            "Opaque" => Ok(Self::Opaque),
-            _ => Err(Error::new_spanned(
-                expr,
-                "expected Code, Negotiated, Numeric or Opaque",
-            )),
-        }
-    }
-}
+domains!(
+    Code, Negotiated, Numeric, Flag, Bitmask, Fixed, Reserved, Identifier, Text, Structure, Bytes,
+    Contextual, Opaque,
+);
 
 /// A table interprets a code, while a quantity describes a measurement.
 /// A field cannot bind both, regardless of the order of its attributes.
@@ -451,12 +459,7 @@ impl Metadata {
         };
         let summary = option(doc);
         let note = option(self.note.as_ref());
-        let domain = option(self.domain.map(|domain| match domain {
-            Domain::Code => quote!(::wire_codec::ValueDomain::Code),
-            Domain::Negotiated => quote!(::wire_codec::ValueDomain::Negotiated),
-            Domain::Numeric => quote!(::wire_codec::ValueDomain::Numeric),
-            Domain::Opaque => quote!(::wire_codec::ValueDomain::Opaque),
-        }));
+        let domain = option(self.domain.map(Domain::tokens));
         let (table, measure) = match &self.binding {
             Some(Binding::Values(ty)) => (Some(ty), None),
             Some(Binding::Quantity(q)) => (None, Some(q)),

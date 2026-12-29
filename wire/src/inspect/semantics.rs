@@ -219,6 +219,8 @@ pub enum ValueKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueStatus {
     Assigned,
+    /// The standard explicitly prohibits this code, independent of parser policy.
+    Forbidden,
     Reserved,
     Unspecified,
     Unassigned,
@@ -360,6 +362,73 @@ pub trait InspectValues {
     const TABLE: &'static ValueTable;
 }
 
+/// Declare a code space without introducing a second parser or a runtime enum.
+/// Prefer deriving `InspectLabel` on an existing enum when it owns the codes.
+/// Keys are sorted, mutually exclusive numeric codes or literal text tokens.
+/// A document with no section numbers can be cited with `None`.
+///
+/// ```
+/// # static DOC: wire_codec::Spec = wire_codec::Spec {
+/// #     publisher: wire_codec::Publisher::Other("Example"), id: "Media", edition: "1",
+/// #     title: "Media types", url: None, kind: wire_codec::DocumentKind::Specification,
+/// # };
+/// use wire_codec::{InspectValues, ValueStatus};
+/// wire_codec::value_table! {
+///     pub(crate) Kind, "example.kind", DOC, "4.2",
+///     [
+///         (Exact(1), Assigned, "Audio", "An audio record."),
+///         (Range(2, 3), Reserved, "Reserved", "Reserved for future use."),
+///     ]
+/// }
+/// assert_eq!(Kind::TABLE.lookup(2).unwrap().status, ValueStatus::Reserved);
+/// assert!(Kind::TABLE.lookup(4).is_none());
+/// ```
+///
+/// Invalid tables fail during constant evaluation, including in unused types.
+///
+/// ```compile_fail
+/// # static SPEC: wire_codec::Spec = wire_codec::Spec {
+/// #     publisher: wire_codec::Publisher::Other("Test"), id: "T", edition: "1",
+/// #     title: "Example", url: None, kind: wire_codec::DocumentKind::Specification,
+/// # };
+/// wire_codec::value_table! {
+///     Overlap, "test.overlap", SPEC, None, [
+///         (Range(1, 3), Reserved, "Reserved", "Set aside for future use."),
+///         (Exact(3), Assigned, "Mode", "A conflicting assignment."),
+///     ]
+/// }
+/// ```
+#[macro_export]
+macro_rules! value_table {
+    (@clause None) => { ::core::option::Option::None };
+    (@clause $clause:literal) => { ::core::option::Option::Some($clause) };
+    (
+        $(#[$attr:meta])*
+        $vis:vis $ty:ident, $name:literal, $spec:path, $clause:tt,
+        [$(($key:ident($($arg:expr),+), $status:ident, $label:expr, $summary:expr)),+ $(,)?] $(,)?
+    ) => {
+        $(#[$attr])*
+        $vis struct $ty;
+
+        impl $crate::InspectValues for $ty {
+            const TABLE: &'static $crate::ValueTable = {
+                static TABLE: $crate::ValueTable = $crate::ValueTable::new(
+                    $name,
+                    &[$spec.reference($crate::RefRole::ValueTable, $crate::value_table!(@clause $clause))],
+                    &[$($crate::ValueInfo {
+                        key: $crate::ValueKey::$key($($arg),+),
+                        label: $label,
+                        summary: ::core::option::Option::Some($summary),
+                        status: $crate::ValueStatus::$status,
+                        refs: &[],
+                    }),+],
+                );
+                &TABLE
+            };
+        }
+    };
+}
+
 /// Whether a definition can use the enclosing schema as evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CitationPolicy {
@@ -394,6 +463,25 @@ pub enum ValueDomain {
     Negotiated,
     /// A number, count or measurement. See `quantity` for its precise meaning.
     Numeric,
+    /// A two-state predicate such as the presence of an optional field.
+    Flag,
+    /// Independently meaningful bits which may be set in combination.
+    Bitmask,
+    /// A prescribed literal, magic value or delimiter.
+    Fixed,
+    /// Bits or bytes set aside for future use, padding or alignment.
+    Reserved,
+    /// An identity or reference, even if represented by an integer.
+    Identifier,
+    /// Interpreted text, such as a name or a language tag.
+    Text,
+    /// A compound value defined by its constituent fields or elements.
+    Structure,
+    /// A byte string meaningful as a whole, such as a checksum.
+    Bytes,
+    /// Interpretation depends on another syntax element or selected context.
+    /// The field definition identifies the required context.
+    Contextual,
     /// Bytes or text deliberately left uninterpreted by this syntax owner.
     Opaque,
 }
@@ -540,6 +628,41 @@ mod tests {
     #[wire(spec = FIRST)]
     #[wire_transient(tag, values = Tag, doc = "Textual media type.")]
     struct Header;
+
+    #[test]
+    fn declared_tables_keep_wire_keys_and_distinguish_prohibitions_from_gaps() {
+        const MAGIC: u8 = 0x80;
+        crate::value_table! {
+            Kind, "test.kind", FIRST, "Table 3", [
+                (Range(0, 2), Reserved, "Reserved", "Reserved for later assignment."),
+                (Exact(MAGIC as u64), Forbidden, "Forbidden", "This value shall not occur."),
+            ]
+        }
+        crate::value_table! {
+            Names, "test.names", FIRST, None, [
+                (Text("A"), Assigned, "Audio", "Audio record."),
+                (Text("V"), Assigned, "Video", "Video record."),
+            ]
+        }
+        #[derive(WireSchema)]
+        #[wire(spec = FIRST)]
+        #[wire_transient(kind, values = Kind, doc = "Record type.")]
+        #[wire_transient(name, values = Names, doc = "Record name.")]
+        struct Record;
+        let kind = Record::F.kind.descriptor();
+        let facts = kind.resolve(Some(&SyntaxValue::UInt(128)));
+        assert_eq!(facts.value.unwrap().status, ValueStatus::Forbidden);
+        assert_eq!(facts.value.unwrap().key, ValueKey::Exact(128));
+        assert!(facts.refs().any(|r| r.clause == Some("Table 3")));
+        assert_eq!(Kind::TABLE.lookup(2).unwrap().status, ValueStatus::Reserved);
+        assert!(Kind::TABLE.lookup(3).is_none());
+        assert!(Kind::TABLE.lookup_text("128").is_none());
+        let names = Record::F.name.descriptor().semantics.values.unwrap();
+        assert_eq!(names.refs[0].clause, None);
+        assert_eq!(names.lookup_text("A").unwrap().label, "Audio");
+        assert!(names.lookup_text("a").is_none());
+        assert!(names.lookup(65).is_none());
+    }
 
     #[test]
     fn generated_fields_keep_their_domains_without_parsing_a_sample() {
