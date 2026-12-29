@@ -307,6 +307,27 @@ pub trait ByteCursor {
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>;
 
+    /// Read one delegated string argument, then let its owner consume it and
+    /// finish dispatch. Only the selected result gives the argument a role.
+    /// The argument index belongs to the source grammar. Its group spans the
+    /// read alone, including the original children, never the later dispatch.
+    /// Only a registered text key may be copied to the group. Use this for
+    /// public tokens, never for fields protected by the source grammar.
+    /// Plain cursors run only `read` and `apply`, each exactly once.
+    #[inline]
+    fn delegated_text<T: AsRef<str>, U, E: fmt::Display>(
+        &mut self,
+        _source: crate::ScopeSpec,
+        _index: u32,
+        _field: FieldSpec,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        apply: impl FnOnce(&mut Self, T) -> Result<U, E>,
+        _selected: impl FnOnce(&U) -> bool,
+    ) -> Result<U, E> {
+        let token = read(self)?;
+        apply(self, token)
+    }
+
     /// Read high-nibble-first packed values, with a trailing padding nibble for odd counts.
     /// Table windows, spans and indices refer to individual four-bit values.
     /// The format checks the low nibble only when it is padding, regardless of the table window.

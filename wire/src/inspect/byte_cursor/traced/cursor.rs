@@ -654,6 +654,39 @@ impl ByteCursor for InspectByteReader {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
+    fn delegated_text<T: AsRef<str>, U, E: fmt::Display>(
+        &mut self,
+        source: crate::ScopeSpec,
+        index: u32,
+        field: FieldSpec,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        apply: impl FnOnce(&mut Self, T) -> Result<U, E>,
+        selected: impl FnOnce(&U) -> bool,
+    ) -> Result<U, E> {
+        if self.silent || self.builder.output_omitted() {
+            let token = read(self)?;
+            return apply(self, token);
+        }
+        // Keep the handle local. A later read may have the same spelling,
+        // descriptor or byte offset in a different arena.
+        let id = self.builder.next_node_id();
+        let token = self.scope_indexed(source, index, read)?;
+        let key = if !self.builder.output_omitted()
+            && let Some(table) = field.descriptor().semantics.values
+            && let Some(row) = table.lookup_text(token.as_ref())
+            && let crate::ValueKey::Text(key) = row.key
+        {
+            Some(key)
+        } else {
+            None
+        };
+        let result = apply(self, token)?;
+        if !self.builder.output_omitted() && selected(&result) {
+            self.builder.bind_delegated_text(id, field, key);
+        }
+        Ok(result)
+    }
+
     fn packed_u4_table<E, F>(
         &mut self,
         field: FieldSpec,

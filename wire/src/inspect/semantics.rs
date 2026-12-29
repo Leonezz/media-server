@@ -807,6 +807,126 @@ mod tests {
     #[wire_transient(tag, values = Tag, doc = "Textual media type.")]
     struct Header;
 
+    #[derive(WireSchema)]
+    #[wire(local, doc = "One encoded string followed by its discriminator.")]
+    #[wire_transient(raw, local, doc = "Encoded token bytes.")]
+    #[wire_transient(kind, local, doc = "Discriminator following the token.")]
+    struct Argument;
+
+    fn argument(
+        c: &mut impl crate::ByteCursor,
+        index: u32,
+        selected: impl FnOnce(&u8) -> bool,
+    ) -> crate::WireCodecResult<u8> {
+        c.delegated_text(
+            Argument::SCHEMA.root,
+            index,
+            Header::F.tag,
+            |c| {
+                let bytes = c.bytes(Argument::F.raw, 5)?;
+                let token =
+                    std::str::from_utf8(&bytes).map_err(crate::WireCodecError::InvalidUtf8)?;
+                Ok(token.to_owned())
+            },
+            |c, token| {
+                assert_eq!(token.len(), 5);
+                c.u8(Argument::F.kind)
+            },
+            selected,
+        )
+    }
+
+    #[test]
+    fn delegated_tokens_follow_dispatch_without_claiming_the_discriminator() {
+        use crate::{BitCoding, ByteCursor, ByteReader, InspectByteReader};
+        let data = bytes::Bytes::from_static(b"video0video1C7xTy1audio");
+        let mut plain = ByteReader::from_bytes(data.clone());
+        let mut traced = InspectByteReader::new_root(Header::SCHEMA.root, data);
+        let final_result = (0..=3).try_for_each(|i| {
+            let plain_result = argument(&mut plain, i, |_| panic!("plain reader resolved a role"));
+            let traced_result = argument(&mut traced, i, |kind| *kind == b'1');
+            assert_eq!(
+                plain_result.as_ref().map_err(|e| e.to_string()),
+                traced_result.as_ref().map_err(|e| e.to_string())
+            );
+            assert_eq!(plain.remaining(), traced.remaining());
+            traced_result.map(|_| ())
+        });
+        let report = traced.finish(final_result);
+        assert!(matches!(
+            report.parsed,
+            Err(crate::WireCodecError::UnexpectedEof { .. })
+        ));
+        let tree = report.tree;
+        let roles: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|n| std::ptr::eq(n.desc, Header::F.tag.descriptor()))
+            .collect();
+        assert_eq!(roles.len(), 2);
+        let known = roles[0];
+        assert_eq!(known.index, Some(1));
+        assert_eq!(known.coding, BitCoding::Group);
+        assert_eq!(known.span.byte_range(), 6..11);
+        assert!(matches!(
+            known.value,
+            SyntaxValue::Text(Cow::Borrowed("video"))
+        ));
+        assert_eq!(known.value_info().unwrap().key, ValueKey::Text("video"));
+        let raw = tree.find_by_path("tag[1].raw").unwrap();
+        assert_eq!(raw.parent, Some(known.id));
+        assert_eq!(raw.span, known.span);
+        assert!(matches!(
+            raw.value,
+            SyntaxValue::BytesRange { start: 6, len: 5 }
+        ));
+        assert_eq!(roles[1].index, Some(2));
+        assert_eq!(roles[1].value, SyntaxValue::Group);
+        assert!(roles[1].value_info().is_none());
+        assert!(tree.find_by_path("argument[0].raw").is_some());
+        assert!(tree.find_by_path("argument[3].raw").is_some());
+        assert!(!format!("{tree:?}").contains("C7xTy"));
+    }
+
+    #[test]
+    fn folded_and_exhausted_arguments_never_publish_a_role() {
+        use crate::{ByteCursor, InspectByteReader, InspectOptions};
+        let mut folded = InspectByteReader::new_root_with_options(
+            Header::SCHEMA.root,
+            bytes::Bytes::from_static(b"video1audio1"),
+            InspectOptions::new().with_table_inline_limit(1),
+        );
+        let calls = std::cell::Cell::new(0);
+        let rows = folded.table_entries(Argument::F.raw, 2, |c, i| {
+            argument(c, i, |_| {
+                calls.set(calls.get() + 1);
+                true
+            })
+        });
+        let report = folded.finish(rows);
+        assert_eq!(report.parsed.unwrap(), [b'1', b'1']);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(report.tree.omitted_entry_count(), 1);
+        assert!(report.tree.find_by_path("tag[0]").is_some());
+        assert!(report.tree.find_by_path("tag[1]").is_none());
+
+        // Only the source and its raw child still fit. The later
+        // discriminator consumes its byte but exhausts the node budget.
+        let count = SyntaxTree::MAX_NODES - 3;
+        let mut bytes = vec![0; count];
+        bytes.extend_from_slice(b"video1");
+        let mut exhausted = InspectByteReader::new_root(Header::SCHEMA.root, bytes.into());
+        for _ in 0..count {
+            exhausted.u8(Argument::F.kind).unwrap();
+        }
+        let parsed = argument(&mut exhausted, 2, |_| panic!("exhausted consumer"));
+        assert_eq!(exhausted.remaining(), 0);
+        let report = exhausted.finish(parsed);
+        assert_eq!(report.parsed.unwrap(), b'1');
+        assert!(report.tree.is_partial());
+        assert!(report.tree.nodes.iter().all(|n| n.value_info().is_none()));
+    }
+
     #[test]
     fn declared_tables_keep_wire_keys_and_distinguish_prohibitions_from_gaps() {
         const MAGIC: u8 = 0x80;
