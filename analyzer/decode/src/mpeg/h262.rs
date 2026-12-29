@@ -13,9 +13,7 @@ use codec_mpeg_video::{
     },
 };
 use tokio_util::bytes::Bytes;
-use wire_codec::{
-    Graft, GraftError, InspectFocus, InspectReport, SyntaxTree, WireInspect, WireInspectWith,
-};
+use wire_codec::{Graft, InspectFocus, InspectReport, SyntaxTree, WireInspect, WireInspectWith};
 
 pub(crate) fn inspect_unit(
     session: &AnalysisSession,
@@ -88,23 +86,15 @@ fn expand(
     let root = detail.tree.root().ok_or("Missing H.262 slice root")?;
     // The slice grammar includes the prefix and vertical position. Replace
     // the entire start-code branch so those four bytes are owned only once.
-    tree.clear_children(parent)?;
-    match tree.try_graft(
+    super::replace_branch(
+        tree,
         parent,
         Graft::Selected {
             tree: &detail.tree,
             roots: &[root.id],
             byte_shift: range.start as u32,
         },
-    ) {
-        Ok(_) => {}
-        Err(GraftError::Budget) => {
-            // Preserve the header view and distinguish a projection limit
-            // from a failure of the coded data.
-            *tree = Headers::inspect_bytes(bytes.clone()).tree;
-            tree.mark_output_budget_exhausted();
-        }
-        Err(e) => return Err(e.into()),
-    }
+        || Headers::inspect_bytes(bytes.clone()).tree,
+    )?;
     Ok(detail.parsed.err())
 }

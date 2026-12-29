@@ -717,3 +717,189 @@ fn coded_syntax_needs_parameters_but_not_reference_pixels() {
         assert_eq!(page.tree.coverage().opaque_ranges, 0);
     }
 }
+
+#[test]
+fn visual_pages_keep_physical_bits_across_open_groups_and_container_layers() {
+    use analyzer_core::{EntityAnchor, inspect_lineage_node};
+    use wire_codec::{BitHit, BitPos, InspectFocus};
+    for (name, bytes) in [("v.mp4", VISUAL_MP4), ("v.mkv", VISUAL_MKV)] {
+        let s = Inputs::from_bytes(name, Bytes::from_static(bytes), None).unwrap();
+        let frames = s
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .collect::<Vec<_>>();
+        for (i, future, field, bit) in [
+            (0, None, "mcbpc", 7 * 8 + 51),
+            (1, None, "not_coded", 55),
+            (2, Some(1), "modb", 57),
+            (3, Some(1), "modb", 57),
+            (4, None, "mcbpc", 7 * 8 + 51),
+            (5, Some(4), "modb", 57),
+            (6, Some(4), "modb", 57),
+        ] {
+            let frame = frames[i];
+            let input = indexed_visual_sample(&s, frame.id).unwrap();
+            assert_eq!(
+                input.future_reference(),
+                future.map(|j: usize| frames[j].id)
+            );
+            let id = frame.sub_units[0];
+            let unit = s.sub_unit(id).unwrap();
+            let reader = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+            for owner in [EntityAnchor::Frame(frame.id), EntityAnchor::SubUnit(id)] {
+                let lineage = s.resolve_lineage(owner);
+                let initial = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
+                let region = initial.region_for_unit(&s, id).unwrap();
+                assert!(!initial.unit_loaded(id));
+                let page =
+                    reader(&s, unit, Some(InspectFocus::Byte(bit / 8)), &mut || false).unwrap();
+                assert_eq!(page.error_message, None);
+                let view = initial.with_unit_page(&s, region, page).unwrap();
+                assert_eq!(view.raw_bytes, initial.raw_bytes);
+                assert!(view.unit_loaded(id));
+                let path =
+                    format!("video_object_plane.coded.video_packet[0].macroblock[0].{field}");
+                let node = view
+                    .tree
+                    .find_by_path(&path)
+                    .unwrap_or_else(|| panic!("{name} {i} {path}"));
+                assert_eq!(node.span.start, BitPos::from_total_bits(region.start, bit));
+                assert!(
+                    matches!(view.tree.node_at_bit(node.span.start),BitHit::Node(hit) if hit==node.id)
+                );
+                assert_eq!(
+                    view.tree
+                        .nodes
+                        .iter()
+                        .filter(|n| n.name() == "vop_coding_type")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn visual_syntax_can_use_an_orphan_p_but_never_a_missing_or_damaged_reference() {
+    use wire_codec::InspectFocus;
+    let src = Inputs::from_bytes("sample.mp4", Bytes::from_static(VISUAL_MP4), None).unwrap();
+    let raw = |i: usize| {
+        src.source
+            .slice(src.frames[i].payload_range.clone())
+            .unwrap()
+    };
+    let (cfg, p, b) = (raw(0), raw(2), raw(3));
+    let mut orphan = [cfg, p].concat();
+    let s = mpeg_matroska(b"V_MPEG4/ISO/ASP", &[&orphan, b]);
+    let read = |s: &analyzer_core::AnalysisSession, n: usize| {
+        let id = s.frames[n].sub_units[0];
+        let unit = s.sub_unit(id).unwrap();
+        let reader = analyzer_decode::playback().unit_inspector(s, id).unwrap();
+        reader(s, unit, None, &mut || false).unwrap()
+    };
+    for (n, field) in [(0, "not_coded"), (1, "modb")] {
+        let input = indexed_visual_sample(&s, s.frames[n].id).unwrap();
+        assert!(input.replay_anchor().is_none());
+        let page = read(&s, n);
+        assert_eq!(page.error_message, None);
+        assert!(
+            page.tree
+                .find_by_path(&format!("macroblock[0].{field}"))
+                .is_some()
+        );
+    }
+    let standalone = mpeg_matroska(b"V_MPEG4/ISO/ASP", &[&[cfg, b].concat()]);
+    let page = read(&standalone, 0);
+    assert!(page.error_message.unwrap().contains("future I/P"));
+    assert!(
+        page.tree
+            .find_by_path("video_object_plane.coded.macroblocks")
+            .is_some()
+    );
+
+    let tail = orphan.len() - 4;
+    orphan[tail..].fill(0xff);
+    let bad = mpeg_matroska(b"V_MPEG4/ISO/ASP", &[&orphan, b]);
+    let damaged = read(&bad, 0);
+    assert!(damaged.error_message.is_some());
+    assert!(!damaged.tree.diagnostics.is_empty());
+    let dependent = read(&bad, 1);
+    assert!(
+        dependent
+            .error_message
+            .unwrap()
+            .contains(&format!("Frame #{} · mpeg4.future_vop", bad.frames[0].id.0))
+    );
+    assert!(
+        dependent
+            .tree
+            .find_by_path("video_object_plane.coded.macroblocks")
+            .is_some()
+    );
+    let id = s.frames[1].sub_units[0];
+    let unit = s.sub_unit(id).unwrap();
+    let reader = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+    assert!(reader(&s, unit, Some(InspectFocus::Byte(b.len())), &mut || false).is_err());
+    let mut calls = 0;
+    let error = reader(&s, unit, None, &mut || {
+        calls += 1;
+        calls == 3
+    })
+    .unwrap_err();
+    assert_eq!(error.frame_id(), unit.frame_id);
+    assert!(error.summary().to_lowercase().contains("cancel"));
+    let mut wrong = unit.clone();
+    wrong.byte_range.start += 1;
+    assert!(reader(&s, &wrong, None, &mut || false).is_err());
+}
+
+#[test]
+fn visual_selection_replaces_only_the_selected_plane_body() {
+    use analyzer_core::{EntityAnchor, inspect_lineage_node};
+    use wire_codec::{BitHit, InspectFocus, SyntaxValue};
+    // 32x16 at 8 Hz with two consecutive intra macroblocks.
+    let raw = b"\0\0\x01\x20\x08\xd4\x8d\x08\x00\x45\x01\x04\x02\x14\x38\x3f\
+        \0\0\x01\xb2zz\0\0\x01\xb6\x11\x81\xc6\xc1\x3e\xdf\xc6\xdb\x7e\0\0\x01\xb1";
+    let s = mpeg_matroska(b"V_MPEG4/ISO/ASP", &[raw]);
+    let id = s.frames[0].sub_units[0];
+    let unit = s.sub_unit(id).unwrap();
+    let reader = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+    let lineage = s.resolve_lineage(EntityAnchor::Frame(unit.frame_id));
+    let initial = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
+    let replace = |view: &analyzer_core::InspectView, focus| {
+        let page = reader(&s, unit, focus, &mut || false).unwrap();
+        assert_eq!(page.error_message, None);
+        view.with_unit_page(&s, view.region_for_unit(&s, id).unwrap(), page)
+            .unwrap()
+    };
+    let header = replace(&initial, Some(InspectFocus::Byte(21)));
+    assert!(header.tree.find_by_path("coded.macroblocks").is_some());
+    let first = replace(&initial, None);
+    assert!(first.tree.find_by_path("macroblock[0].mcbpc").is_some());
+    assert!(
+        first
+            .tree
+            .nodes
+            .iter()
+            .any(|n| matches!(n.value, SyntaxValue::OmittedRange { .. }))
+    );
+    let last = replace(&first, Some(InspectFocus::Byte(34)));
+    assert!(last.tree.find_by_path("macroblock[0].mcbpc").is_none());
+    let second = last
+        .tree
+        .find_by_path("unit[2].video_object_plane.coded.video_packet[0].macroblock[1].mcbpc")
+        .unwrap();
+    assert!(matches!(last.tree.node_at_bit(second.span.start),BitHit::Node(n) if n==second.id));
+    for path in [
+        "unit[1].user_data",
+        "unit[2].start_code",
+        "unit[3].start_code",
+    ] {
+        assert_eq!(
+            initial.tree.find_by_path(path).unwrap().span,
+            last.tree.find_by_path(path).unwrap().span
+        );
+    }
+}

@@ -1,6 +1,7 @@
 //! File-only MPEG video replay. The index owns the sample boundary and
 //! restart, Seek owns the replay window, and the codec owns reference images.
 pub(super) mod h262;
+pub(super) mod visual;
 
 use analyzer_core::{AnalysisSession, FrameId, MediaFrame, VideoColor};
 use analyzer_inputs::{indexed_h262_sample, indexed_visual_sample};
@@ -17,6 +18,7 @@ use codec_mpeg_video::{
     visual::decode::SampleDecoder,
 };
 use tokio_util::bytes::Bytes;
+use wire_codec::{Graft, GraftError, NodeId, SyntaxTree};
 
 use crate::{
     errors::VideoIssue,
@@ -38,6 +40,26 @@ fn issue(error: VideoError) -> VideoIssue {
         VideoError::Cancelled => VideoIssue::Cancelled,
         other => other.into(),
     }
+}
+
+// Replacing a header branch must not lose the original inspection if the
+// combined projection exceeds either tree budget.
+fn replace_branch(
+    tree: &mut SyntaxTree,
+    parent: NodeId,
+    graft: Graft<'_>,
+    reload: impl FnOnce() -> SyntaxTree,
+) -> Result<(), VideoIssue> {
+    tree.clear_children(parent)?;
+    match tree.try_graft(parent, graft) {
+        Ok(_) => {}
+        Err(GraftError::Budget | GraftError::Depth) => {
+            *tree = reload();
+            tree.mark_output_budget_exhausted();
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 // Only the two native sample decoders know how to initialize a cold

@@ -53,7 +53,13 @@ pub(super) fn inspect_sample(
         },
         bytes,
         tree,
-        diagnostic.map(|error| error.summary().to_owned()),
+        diagnostic.map(|error| {
+            if error.frame_id() == unit.frame_id {
+                error.summary().to_owned()
+            } else {
+                error.to_string()
+            }
+        }),
     ))
 }
 

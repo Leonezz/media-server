@@ -363,6 +363,7 @@ impl Unit {
 /// a context that can change the meaning of a later sample.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(id="visual_headers",spec=media_standards::ISO_14496_2_2004,syntax="6.2",semantics="6.3")]
+#[wire_scope(bitstream, doc = "The complete bounded record in transmission order.")]
 #[wire_transient(leading_zero, doc = "Zero octets before the first prefix.")]
 #[wire_scope(unit, doc = "A start code and the complete span it owns.")]
 pub struct Headers {
@@ -392,16 +393,18 @@ impl WireInspectWith<Context> for Headers {
     type Error = VideoError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, mut ctx: Context) -> VideoResult<Self> {
-        let initial = ctx;
-        let units = start::units(c, Self::F.leading_zero, Self::F.unit, |c, offset, _| {
-            let unit = Unit::read(c, offset, ctx)?;
-            ctx.apply(&unit);
-            Ok(unit)
-        })?;
-        Ok(Self {
-            units,
-            initial,
-            context: ctx,
+        c.scope(Self::F.bitstream, |c| {
+            let initial = ctx;
+            let units = start::units(c, Self::F.leading_zero, Self::F.unit, |c, offset, _| {
+                let unit = Unit::read(c, offset, ctx)?;
+                ctx.apply(&unit);
+                Ok(unit)
+            })?;
+            Ok(Self {
+                units,
+                initial,
+                context: ctx,
+            })
         })
     }
 }

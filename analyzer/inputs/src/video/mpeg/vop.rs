@@ -13,6 +13,7 @@ use visual::{
 pub struct VisualSample {
     before: Timeline,
     anchor: Option<FrameId>,
+    future: Option<FrameId>,
     signal: Option<VideoSignal>,
 }
 
@@ -22,6 +23,16 @@ impl VisualSample {
     }
     pub fn replay_anchor(&self) -> Option<FrameId> {
         self.anchor
+    }
+    /// Co-located I/P picture for B-VOP syntax, independent of pixel replay.
+    pub fn future_reference(&self) -> Option<FrameId> {
+        self.future
+    }
+    pub fn for_inspection(session: &crate::AnalysisSession, id: FrameId) -> Option<&Self> {
+        match picture_input(session, id)? {
+            VideoParameters::Vop(input) => Some(input),
+            _ => None,
+        }
     }
     pub(crate) fn context(&self) -> Context {
         self.before.context()
@@ -40,10 +51,7 @@ pub fn indexed_visual_sample(
     if session.frame(id)?.is_corrupted {
         return None;
     }
-    match picture_input(session, id)? {
-        VideoParameters::Vop(input) => Some(input),
-        _ => None,
-    }
+    VisualSample::for_inspection(session, id)
 }
 
 #[derive(Debug, Default)]
@@ -75,9 +83,9 @@ impl Reader {
         if plan.resets_references() {
             references = References::Empty;
         }
-        let (kind, anchor) = match plan.plane().vop_coding_type {
-            CodingType::Intra => (FrameKind::VideoKey, Some(references.intra(id))),
-            CodingType::Predictive => (FrameKind::VideoDelta, references.predictive()),
+        let (kind, anchor, future) = match plan.plane().vop_coding_type {
+            CodingType::Intra => (FrameKind::VideoKey, Some(references.intra(id)), None),
+            CodingType::Predictive => (FrameKind::VideoDelta, references.predictive(id), None),
             // The current Visual decoder needs both anchors. H.262 can
             // also reconstruct backward-only pictures following a lone I.
             CodingType::Bidirectional => (
@@ -86,6 +94,7 @@ impl Reader {
                     References::Intra { preceding, .. } => preceding,
                     _ => references.bidirectional(),
                 },
+                references.future(),
             ),
             CodingType::Sprite => {
                 return Err(VideoError::Unsupported {
@@ -99,6 +108,7 @@ impl Reader {
         let input = VisualSample {
             before,
             anchor,
+            future,
             signal: config.signal(),
         };
         if timeline.configuration().is_some() {
