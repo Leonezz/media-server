@@ -8,11 +8,53 @@ use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use quote::quote;
 use syn::{Attribute, Item, Meta, Token, punctuated::Punctuated};
 
-use super::{ItemRole, parse_schema, references::FieldSource};
+use super::{
+    ItemRole, SchemaItem, parse_schema,
+    references::{Domain, FieldSource},
+};
+
+/// A table citation describes a source, not the existence of a lookup.
+/// Keep negotiated fields visible even when they also have static assignments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Category {
+    CodeWithTable,
+    CodeWithoutTable,
+    NegotiatedWithTable,
+    Negotiated,
+    Numeric,
+    Opaque,
+    Scope,
+    Local,
+    TableCitationOnly,
+    Unclassified,
+}
+
+impl Category {
+    fn of(field: &SchemaItem) -> Self {
+        let meta = &field.metadata;
+        if field.role == ItemRole::Scope {
+            return Self::Scope;
+        }
+        if meta.is_local() {
+            return Self::Local;
+        }
+        match meta.domain() {
+            Some(Domain::Code) if meta.has_table() => Self::CodeWithTable,
+            Some(Domain::Code) => Self::CodeWithoutTable,
+            Some(Domain::Negotiated) if meta.has_table() => Self::NegotiatedWithTable,
+            Some(Domain::Negotiated) => Self::Negotiated,
+            Some(Domain::Numeric) => Self::Numeric,
+            Some(Domain::Opaque) => Self::Opaque,
+            None if meta.refs.cites_table() => Self::TableCitationOnly,
+            None => Self::Unclassified,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Inventory {
     keys: BTreeMap<String, String>,
+    categories: BTreeMap<String, Category>,
     roots: usize,
     local_roots: usize,
     fields: usize,
@@ -78,7 +120,10 @@ impl Inventory {
             for field in &schema.items {
                 self.fields += 1;
                 let name = format!("{root}.{}", field.rust_ident);
-                self.record(format!("{key}.{}", field.key()), name);
+                let field_key = format!("{key}.{}", field.key());
+                self.categories
+                    .insert(field_key.clone(), Category::of(field));
+                self.record(field_key, name);
                 match field.metadata.field_source(&schema.root_metadata) {
                     Some(FieldSource::Local) => self.local += 1,
                     Some(FieldSource::Direct) => self.direct += 1,
@@ -136,6 +181,97 @@ fn is_schema(attr: &Attribute) -> bool {
                     .last()
                     .is_some_and(|s| s.ident == "WireSchema")
             })
+}
+
+#[test]
+fn domains_follow_declarations_even_when_types_and_units_match() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, id = "header", version = 2)]
+        #[wire_scope(bits, doc = "Header bit fields.")]
+        #[wire_transient(mode, domain = Code, doc = "Mode code.")]
+        #[wire_transient(size, quantity = PayloadBytes, doc = "Payload byte count.")]
+        #[wire_computed(derived, local, doc = "Local projection.")]
+        #[wire_opaque(tail, doc = "Uninterpreted extension.")]
+        struct Header {
+            #[wire(values = Codes, doc = "Format code.")]
+            kind: u8,
+            #[wire(values = Profile, domain = Negotiated, doc = "Payload type.")]
+            pt: u8,
+            #[wire(domain = Negotiated, doc = "Header extension identifier.")]
+            ext: u8,
+            #[wire(table = "Table 2", doc = "Value described in a table.")]
+            cited: u8,
+            #[wire(reference(spec = B, role = value_table), doc = "Referenced value.")]
+            other: u8,
+            #[wire(unit = "ms", domain = Numeric, doc = "Duration.")]
+            duration: u8,
+            #[wire(unit = "ms", id = "raw", doc = "Clock-specific value.")]
+            clock: u8,
+        }
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+    assert_eq!(audit.categories.len(), 12);
+    for (key, class) in [
+        ("kind", Category::CodeWithTable),
+        ("mode", Category::CodeWithoutTable),
+        ("pt", Category::NegotiatedWithTable),
+        ("ext", Category::Negotiated),
+        ("size", Category::Numeric),
+        ("duration", Category::Numeric),
+        ("tail", Category::Opaque),
+        ("bits", Category::Scope),
+        ("derived", Category::Local),
+        ("cited", Category::TableCitationOnly),
+        ("other", Category::TableCitationOnly),
+        ("raw", Category::Unclassified),
+    ] {
+        assert_eq!(audit.categories[&format!("header@2.{key}")], class);
+    }
+}
+
+#[test]
+fn audit_and_derive_reject_tables_outside_code_and_negotiated_domains() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, values = Codes)]
+        struct Root;
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        #[wire_scope(group, values = Codes, doc = "Field group.")]
+        struct Group;
+
+        #[derive(WireSchema)]
+        #[wire(spec = A, variant_scopes)]
+        enum Payload {
+            #[wire(values = Codes, doc = "Audio data.")]
+            Audio,
+        }
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        struct Clock {
+            #[wire(domain = Numeric, values = Codes, doc = "Clock ticks.")]
+            ticks: u32,
+        }
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        #[wire_transient(size, values = Codes, quantity = PayloadBytes, doc = "Payload size.")]
+        struct Count;
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!(audit.problems.len(), file.items.len());
+    assert!(audit.categories.is_empty());
+    for (item, problem) in file.items.iter().zip(audit.problems) {
+        let input: syn::DeriveInput = syn::parse2(quote!(#item)).unwrap();
+        let error = super::expand_wire_schema(&input).unwrap_err();
+        assert_eq!(problem, format!("example.rs::{}: {error}", input.ident));
+    }
 }
 
 #[test]
@@ -277,8 +413,7 @@ fn audit_requires_a_summary_for_each_field_even_with_a_documented_parent() {
     );
 }
 
-#[test]
-fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
+fn workspace_inventory() -> BTreeMap<String, Inventory> {
     // Cargo supplies the package prefixes used in generated field keys.
     // Discover new members without a second list of workspace directories.
     let output = Command::new(env!("CARGO"))
@@ -292,9 +427,7 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
         String::from_utf8_lossy(&output.stderr)
     );
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut problems = Vec::new();
-    let mut fields = 0;
-    let mut schemas = 0;
+    let mut workspace = BTreeMap::new();
     for package in metadata["packages"].as_array().unwrap() {
         let name = package["name"].as_str().unwrap();
         let dir = Path::new(package["manifest_path"].as_str().unwrap())
@@ -306,9 +439,41 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
         }
         let mut inventory = Inventory::default();
         inventory.directory(&dir);
+        workspace.insert(name.to_owned(), inventory);
+    }
+    workspace
+}
+
+#[test]
+#[ignore = "optional per-definition report, sorted by stable key"]
+fn list_field_domains() {
+    for (name, inventory) in workspace_inventory() {
+        assert!(
+            inventory.problems.is_empty(),
+            "{}",
+            inventory.problems.join("\n")
+        );
+        for (key, category) in inventory.categories {
+            println!("{name}/{key}\t{category:?}\t{}", inventory.keys[&key]);
+        }
+    }
+}
+
+#[test]
+fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
+    let mut problems = Vec::new();
+    let mut fields = 0;
+    let mut schemas = 0;
+    let mut totals = BTreeMap::<Category, usize>::new();
+    for (name, inventory) in workspace_inventory() {
         if inventory.roots > 0 {
+            let mut counts = BTreeMap::<Category, usize>::new();
+            for category in inventory.categories.values() {
+                *counts.entry(*category).or_default() += 1;
+                *totals.entry(*category).or_default() += 1;
+            }
             eprintln!(
-                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} opaque, {} scopes, {} computed)",
+                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} opaque, {} scopes, {} computed), {counts:?}",
                 inventory.roots,
                 inventory.local_roots,
                 inventory.fields,
@@ -327,7 +492,8 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
         }
         problems.extend(inventory.problems);
     }
-    eprintln!("Explicit workspace definitions: {schemas} schemas, {fields} fields");
+    eprintln!("Explicit workspace definitions: {schemas} schemas, {fields} fields, {totals:?}");
     assert!(schemas > 0 && fields > 0);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(totals.values().sum::<usize>(), fields);
 }

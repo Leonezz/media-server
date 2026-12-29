@@ -44,6 +44,62 @@ mod test {
     }
 
     #[test]
+    fn vui_preserves_reserved_codes_and_uses_the_2024_matrix_assignments() {
+        use wire_codec::{BitHit, SyntaxValue, ValueStatus, WireInspect};
+
+        // No SAR or overscan, video format 5, limited range, explicit colour.
+        let input = [0x35, 0, 2, 17, 0x02];
+        let mut reader = RbspBitReader::new(&input);
+        let decoded = VuiParameters::decode_bits(&mut reader).unwrap();
+        let plain = decoded
+            .video_signal_type
+            .unwrap()
+            .colour_description
+            .unwrap();
+        let report = VuiParameters::inspect_slice(&input);
+        let traced = report
+            .parsed
+            .unwrap()
+            .video_signal_type
+            .unwrap()
+            .colour_description
+            .unwrap();
+        for v in [plain, traced] {
+            assert_eq!(
+                (
+                    v.colour_primaries,
+                    v.transfer_characteristics,
+                    v.matrix_coefficients
+                ),
+                (0, 2, 17)
+            );
+        }
+        for (i, (name, status)) in [
+            ("colour_primaries", ValueStatus::Reserved),
+            ("transfer_characteristics", ValueStatus::Unspecified),
+            ("matrix_coefficients", ValueStatus::Assigned),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = format!("rbsp.video_signal_type.colour_description.{name}");
+            let node = report.tree.find_by_path(&path).unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(input[i + 1].into()));
+            assert_eq!(node.span.byte_range(), i + 1..i + 2);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(node.value_info().unwrap().status, status);
+            assert!(
+                node.semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::H273_V4)
+            );
+        }
+    }
+
+    #[test]
     fn test_vui() {
         let mut vui = VuiParameters {
             aspect_ratio_info: Some(AspectRatioInfo {

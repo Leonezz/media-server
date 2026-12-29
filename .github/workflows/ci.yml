@@ -221,6 +221,8 @@ jobs:
           check_deps mp4-formats "$pure|media-core" --no-default-features --features av2
           # Capture data may name TS spans. Demux state belongs to the client.
           check_deps yams-net "$hosts|$center|$analyzers|$endpoints|[a-z0-9-]+-adapter" --no-default-features --features mpegts-lineage
+          check_deps yams-net "$hosts|$center|$analyzers|$endpoints|[a-z0-9-]+-adapter|rtp-formats" --no-default-features --features rtp-lineage
+          cargo test --target-dir "$MIN_TARGET" -p yams-net --no-default-features --features rtp-lineage --lib bounded_capture_charges_rtp
           cargo test --target-dir "$MIN_TARGET" -p client-utils --no-default-features --features mpegts-tap --lib
           check_deps webrtc-proto 'tracing|observability|[a-z0-9-]+-adapter'
           check_deps rtp-session 'codec-[a-z0-9-]+|tracing|observability|sdp-formats'

@@ -1,3 +1,4 @@
+pub use wire_codec::cicp::{H273_V1, H273_V4, ISO_23001_8_2016};
 use wire_codec::{DocumentKind, Publisher, Spec};
 
 macro_rules! documents {
@@ -12,7 +13,8 @@ macro_rules! documents {
                 kind: DocumentKind::$kind,
             };
         )*
-        pub const DOCUMENTS: &[&Spec] = &[$(&$name),*];
+        // The CICP definitions and their publications live below this crate.
+        pub const DOCUMENTS: &[&Spec] = &[$(&$name,)* &ISO_23001_8_2016, &H273_V1, &H273_V4];
     };
 }
 
@@ -20,7 +22,7 @@ documents! {
     (H222_0_V9, ItuT, Specification, "ITU-T H.222.0", "2023-08", "Generic coding of moving pictures and associated audio information — Systems",
         Some("https://www.itu.int/rec/T-REC-H.222.0-202308-S/en")),
     (H264_V15, ItuT, Specification, "ITU-T H.264", "2024-08", "Advanced video coding for generic audiovisual services",
-        Some("https://www.itu.int/rec/T-REC-H.264-202408-I/en")),
+        Some("https://www.itu.int/rec/T-REC-H.264-202408-S/en")),
     (H264_2026, ItuT, Specification, "ITU-T H.264", "2026-06", "Advanced video coding for generic audiovisual services",
         Some("https://www.itu.int/rec/T-REC-H.264-202606-I/en")),
     (H265_V10, ItuT, Specification, "ITU-T H.265", "2024-07", "High efficiency video coding",
@@ -29,8 +31,6 @@ documents! {
         Some("https://www.itu.int/rec/T-REC-H.265-202601-I/en")),
     (H266_V4, ItuT, Specification, "ITU-T H.266", "2026-01", "Versatile video coding",
         Some("https://www.itu.int/rec/T-REC-H.266-202601-I/en")),
-    (H273_V4, ItuT, Specification, "ITU-T H.273", "2024-07", "Coding-independent code points for video signal type identification",
-        Some("https://www.itu.int/rec/T-REC-H.273-202407-I/en")),
     (H274_V4, ItuT, Specification, "ITU-T H.274", "2026-01", "Versatile supplemental enhancement information messages for coded video bitstreams",
         Some("https://handle.itu.int/11.1002/1000/16664")),
     (T35_2000, ItuT, Specification, "ITU-T T.35", "2000-02", "Procedure for the allocation of ITU-T defined codes for non-standard facilities",
@@ -87,6 +87,8 @@ documents! {
         Some("https://www.iso.org/standard/79110.html")),
     (ISO_14496_15_2022, IsoIec, Specification, "ISO/IEC 14496-15", "2022", "Carriage of network abstraction layer (NAL) unit structured video in the ISO base media file format",
         Some("https://www.iso.org/standard/83336.html")),
+    (ISO_14496_15_2024, IsoIec, Specification, "ISO/IEC 14496-15", "2024", "Carriage of network abstraction layer (NAL) unit structured video in the ISO base media file format",
+        Some("https://www.iso.org/standard/89118.html")),
     (ISO_14496_30_2018, IsoIec, Specification, "ISO/IEC 14496-30", "2018", "Coding of audio-visual objects — Part 30: Timed text and other visual overlays in ISO base media file format",
         None),
     (ISO_23001_7_2023, IsoIec, Specification, "ISO/IEC 23001-7", "2023", "Common encryption in ISO base media file format files",

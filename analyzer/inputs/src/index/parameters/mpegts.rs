@@ -2,7 +2,7 @@
 //! parameter table can advance even when the demuxer emits no media.
 use std::{collections::HashSet, ops::Range, sync::Arc};
 
-use codec_common::video::VideoConfig;
+use codec_common::video::{InbandParameterSets, ParameterEvent, VideoConfig};
 use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind, ParameterNal, ParameterOmissions};
 use codec_h264::{errors::H264CodecError, nalu::NalUnit, slice::AvcParameterSets};
 use codec_hevc::nalu::HevcNalUnit;
@@ -39,12 +39,12 @@ pub struct ParameterPes {
     pub publication: Option<ParameterPublication>,
 }
 
-/// The configuration actually emitted by the demuxer. AVC can keep a PPS in
-/// its table until the referenced SPS makes it eligible for an avcC record.
+/// Only declarations present in this decoder record can explain its publication.
+/// Unresolved chains and excess avcC entries stay pending in the TS table.
 #[derive(Debug)]
 pub struct ParameterPublication {
     frame: FrameId,
-    avc_pps: Option<HashSet<u8>>,
+    included: HashSet<ParameterKey>,
 }
 
 impl ParameterPublication {
@@ -53,20 +53,26 @@ impl ParameterPublication {
     }
 
     pub fn from_config(frame: FrameId, config: &VideoConfig) -> Option<Self> {
-        let avc_pps = match config {
-            VideoConfig::H264(avc) => Some(
-                avc.avc_decoder_configuration_record
-                    .as_ref()?
-                    .picture_parameter_sets
-                    .iter()
-                    .map(|entry| entry.parameter_set.pic_parameter_set_id)
-                    .collect(),
-            ),
-            // The TS demuxer includes every stored VPS, SPS and PPS in hvcC.
-            VideoConfig::Hevc(_) => None,
-            _ => return None,
-        };
-        Some(Self { frame, avc_pps })
+        let mut included = HashSet::new();
+        InbandParameterSets::from_config_with(config, |event| {
+            let ParameterEvent::Change { effect, .. } = event else {
+                return;
+            };
+            // Record membership is separate from slice decoder support.
+            // Never infer a key for a NAL that did not identify its slot.
+            match effect {
+                ParameterEffect::Installed(key)
+                | ParameterEffect::Unchanged(key)
+                | ParameterEffect::Invalidated(key) => {
+                    included.insert(key);
+                }
+                ParameterEffect::Rejected { kind, id: Some(id) } => {
+                    included.insert(ParameterKey::new(kind, id));
+                }
+                _ => {}
+            }
+        })?;
+        Some(Self { frame, included })
     }
 }
 
@@ -255,12 +261,7 @@ impl TsParameters {
         };
         let mut units = Vec::new();
         track.pending.retain(|key, unit| {
-            if key.kind == ParameterKind::Pps
-                && publication
-                    .avc_pps
-                    .as_ref()
-                    .is_some_and(|ids| !ids.contains(&key.id))
-            {
+            if !publication.included.contains(key) {
                 return true;
             }
             units.push(*unit);

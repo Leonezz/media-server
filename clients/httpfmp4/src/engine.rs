@@ -30,6 +30,7 @@ struct FrameBatch {
 /// Evidence available to the demuxer at different HLS boundaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MpegTsBoundary {
+    Part,
     Segment,
     Timeline,
     Stream,
@@ -38,6 +39,12 @@ pub enum MpegTsBoundary {
 pub(crate) enum DemuxStep<'a> {
     Bytes(&'a [u8]),
     End(MpegTsBoundary),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TsFrameContext {
+    pub after_discontinuity: bool,
+    pub video_config_packet: Option<u64>,
 }
 
 enum DemuxBackend {
@@ -77,7 +84,7 @@ pub struct HttpFmp4DemuxEngine {
     bytes_received: u64,
     raw_frames: Vec<MediaFrame>,
     raw_in_mdat: Vec<bool>,
-    raw_after_discontinuity: Vec<bool>,
+    raw_ts_frames: Vec<TsFrameContext>,
 }
 
 impl HttpFmp4DemuxEngine {
@@ -141,7 +148,7 @@ impl HttpFmp4DemuxEngine {
             bytes_received: 0,
             raw_frames: Vec::with_capacity(16),
             raw_in_mdat: Vec::with_capacity(16),
-            raw_after_discontinuity: Vec::with_capacity(16),
+            raw_ts_frames: Vec::new(),
         }
     }
 
@@ -188,13 +195,14 @@ impl HttpFmp4DemuxEngine {
         }
     }
 
-    pub fn has_pending_vvc(&self) -> bool {
-        self.pending_vvc_since(0)
+    pub fn has_pending_video(&self) -> bool {
+        matches!(&self.backend, DemuxBackend::MpegTs { demux, .. }
+            if demux.pending_video_packet_seqs().next().is_some())
     }
 
-    pub(crate) fn pending_vvc_since(&self, first_packet: u64) -> bool {
+    pub(crate) fn ts_video_continues_since(&self, first_packet: u64) -> bool {
         matches!(&self.backend, DemuxBackend::MpegTs { demux, .. }
-            if demux.pending_vvc_packet_seqs().any(|seq| seq >= first_packet))
+            if demux.video_continues_since(first_packet))
     }
 
     /// Whether an `#EXT-X-SKIP` delta playlist must still have an `#EXT-X-MAP` initialization segment.
@@ -219,6 +227,23 @@ impl HttpFmp4DemuxEngine {
         {
             demux.reset_transport();
             pkt_units.discard_in_flight();
+            *segment_stream_origin = demux.input_offset();
+        }
+    }
+
+    /// A TS rendition owns both the parameter table and its captured
+    /// origins. Keep only session progress and the presentation clock.
+    pub fn reset_rendition(&mut self) {
+        if let DemuxBackend::MpegTs {
+            demux,
+            pkt_units,
+            stream_info_committed,
+            segment_stream_origin,
+        } = &mut self.backend
+        {
+            demux.reset_rendition();
+            pkt_units.clear();
+            *stream_info_committed = false;
             *segment_stream_origin = demux.input_offset();
         }
     }
@@ -248,16 +273,22 @@ impl HttpFmp4DemuxEngine {
         &self.raw_in_mdat
     }
 
-    /// Per-frame video recovery markers. Audio PID gaps remain visible in the tap.
+    /// Per-frame TS video recovery and configuration identity, in demux order.
     #[inline]
-    pub(crate) fn last_batch_after_discontinuity(&self) -> &[bool] {
-        &self.raw_after_discontinuity
+    pub(crate) fn last_batch_ts_frames(&self) -> &[TsFrameContext] {
+        &self.raw_ts_frames
     }
 
     #[cfg(test)]
     pub(crate) fn set_batch_flags_for_test(&mut self, in_mdat: Vec<bool>, after_disc: Vec<bool>) {
         self.raw_in_mdat = in_mdat;
-        self.raw_after_discontinuity = after_disc;
+        self.raw_ts_frames = after_disc
+            .into_iter()
+            .map(|after_discontinuity| TsFrameContext {
+                after_discontinuity,
+                ..Default::default()
+            })
+            .collect();
     }
 
     #[inline]
@@ -414,7 +445,7 @@ impl HttpFmp4DemuxEngine {
     ) -> HttpFmp4ClientResult<()> {
         self.raw_frames.clear();
         self.raw_in_mdat.clear();
-        self.raw_after_discontinuity.clear();
+        self.raw_ts_frames.clear();
         if chunk.is_empty() {
             return Ok(());
         }
@@ -677,7 +708,7 @@ impl HttpFmp4DemuxEngine {
         let media_samples_received = &mut self.media_samples_received;
         let frames_emitted = &mut self.frames_emitted;
         let raw_in_mdat = &mut self.raw_in_mdat;
-        let raw_after_discontinuity = &mut self.raw_after_discontinuity;
+        let raw_ts_frames = &mut self.raw_ts_frames;
         let origin = *segment_stream_origin;
         demux.set_parameter_tracing(T::ENABLED);
 
@@ -696,14 +727,18 @@ impl HttpFmp4DemuxEngine {
                 media_samples_received,
                 frames_emitted,
                 raw_in_mdat,
-                raw_after_discontinuity,
+                raw_ts_frames,
                 out,
             );
         };
         let res = match step {
             DemuxStep::Bytes(chunk) => demux.push_bytes_traced(chunk, &mut record),
-            DemuxStep::End(MpegTsBoundary::Segment) => {
-                let result = demux.finish_segment_traced(&mut record);
+            DemuxStep::End(boundary @ (MpegTsBoundary::Segment | MpegTsBoundary::Part)) => {
+                let result = if boundary == MpegTsBoundary::Part {
+                    demux.finish_part_traced(&mut record)
+                } else {
+                    demux.finish_segment_traced(&mut record)
+                };
                 *segment_stream_origin = demux.input_offset();
                 result
             }
@@ -735,7 +770,7 @@ impl HttpFmp4DemuxEngine {
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
         self.raw_in_mdat.clear();
-        self.raw_after_discontinuity.clear();
+        self.raw_ts_frames.clear();
         if let DemuxBackend::AutoPending {
             pending,
             strict_cc,
@@ -840,7 +875,7 @@ fn record_mpegts_event<T: WireTap>(
     media_samples_received: &mut u64,
     frames_emitted: &mut u64,
     raw_in_mdat: &mut Vec<bool>,
-    raw_after_discontinuity: &mut Vec<bool>,
+    raw_ts_frames: &mut Vec<TsFrameContext>,
     out: &mut Vec<SequencedMediaFrame>,
 ) {
     match ev {
@@ -885,7 +920,10 @@ fn record_mpegts_event<T: WireTap>(
                 *media_samples_received += 1;
             }
             raw_in_mdat.push(df.is_inband_config);
-            raw_after_discontinuity.push(df.after_discontinuity && df.frame.is_video());
+            raw_ts_frames.push(TsFrameContext {
+                after_discontinuity: df.after_discontinuity && df.frame.is_video(),
+                video_config_packet: df.video_config_packet,
+            });
             let frame_seq = sequencer.next_frame_seq();
             *frames_emitted += 1;
             if T::ENABLED {

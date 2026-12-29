@@ -303,6 +303,11 @@ configuration. A citation alone says nothing about which checks ran.
   to the track analyzer for one record. Configuration order and physical offsets
   are independent. A failed assembly keeps the packet links and blocks decoding
   of the incomplete unit.
+  AVC thumbnail checks, decoding and slice inspection share
+  [`avc_units`](inputs/src/video/nal.rs). Each NAL carries the snapshot from
+  immediately before it and the backing of its coded bytes. A deep page must
+  match its indexed unit's ordered fragments. Prediction offsets count only
+  those bytes. A synthesized FU-A header does not create an indexed unit.
 - **RTP receive decisions.** A tap unit identifies the observed input, including
   an RTX packet before decapsulation. The reorder owner records admission,
   late arrivals and duplicates. Rejected auxiliary traffic (padding,
@@ -1062,6 +1067,22 @@ own failure status even when some records were indexed successfully.
   A successful installation owns a version identified by its record, physical
   unit or original ordinal, kind and ID. Repetitions leave the owner intact.
   Invalidations clear only the affected slots.
+- For live AVC and HEVC, [RTP parameter records](inputs/src/index/parameters/rtp.rs)
+  follow the receiver's table and continuity interval. `rtp_parameter_record`
+  separates the ordered decisions in `commits`, the selected installation
+  version in `binding` and the decoder publication count in `revision`.
+  The candidate table receives every committed effect. At `selected_after`
+  the index freezes its owners for the picture, even when identical decoder
+  bytes suppressed a new publication. Later decisions remain pending. A zero
+  cut selects the previous tail and an absent cut keeps the earlier owners.
+  A new table clears the previous track's presentation configuration.
+  `rtp_parameter_source` follows a specific installation back to SDP or
+  packets and the NAL position in an aggregate. A superseded installation
+  can have a source without contributing bytes to the delivered picture.
+  A copied decoder prefix can restore lost configuration bytes without
+  claiming a packet origin. A successful repair can leave the packet list
+  incomplete while the media remains intact. Gaps, clipped evidence and
+  missing capture events stay explicit. Late links affect only new snapshots.
 - The [MP4 index](inputs/src/index/parameters/mp4.rs) consumes the interpreter's
   committed AVC3 and HEV1 batches during ingest. It binds persistent tables to
   the installed video provider before linking records. The prefix snapshot is

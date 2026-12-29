@@ -63,6 +63,24 @@
 //! }
 //! ```
 //!
+//! Even a valid code table cannot be attached to a numeric measurement.
+//!
+//! ```compile_fail
+//! # static EXAMPLE: wire_codec::Spec = wire_codec::Spec {
+//! #     publisher: wire_codec::Publisher::Other("Test"), id: "Codes", edition: "1",
+//! #     title: "Example codes", url: None, kind: wire_codec::DocumentKind::Specification,
+//! # };
+//! #[derive(wire_codec::InspectLabel)]
+//! #[inspect(table = "demo.code")]
+//! enum Code { First = 1 }
+//! #[derive(wire_codec::WireSchema)]
+//! #[wire(spec = EXAMPLE)]
+//! struct Header {
+//!     #[wire(domain = Numeric, values = Code, doc = "Clock ticks.")]
+//!     ticks: u32,
+//! }
+//! ```
+//!
 //! Overlapping ranges are invalid even if no consumer queries the table.
 //!
 //! ```compile_fail
@@ -364,6 +382,22 @@ pub enum FieldQuantity {
     CompositionOffsetMs,
 }
 
+/// How the owner defines a field's values. Independent of storage, display
+/// format and whether a table lookup succeeded for a particular input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValueDomain {
+    /// A code space defined by a specification or registry. Its lookup
+    /// table can be absent or cover only part of the code space.
+    Code,
+    /// A session or profile binding can supply or override the meaning.
+    /// A static table, if present, describes assignments before negotiation.
+    Negotiated,
+    /// A number, count or measurement. See `quantity` for its precise meaning.
+    Numeric,
+    /// Bytes or text deliberately left uninterpreted by this syntax owner.
+    Opaque,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Semantics {
     pub summary: Option<&'static str>,
@@ -371,6 +405,8 @@ pub struct Semantics {
     pub note: Option<&'static str>,
     pub citation_policy: CitationPolicy,
     pub refs: &'static [SpecRef],
+    /// None for structural scopes and fields with no declared domain.
+    pub domain: Option<ValueDomain>,
     pub values: Option<&'static ValueTable>,
     pub quantity: Option<FieldQuantity>,
 }
@@ -381,6 +417,7 @@ impl Semantics {
         note: None,
         citation_policy: CitationPolicy::Inherit,
         refs: &[],
+        domain: None,
         values: None,
         quantity: None,
     };
@@ -503,6 +540,45 @@ mod tests {
     #[wire(spec = FIRST)]
     #[wire_transient(tag, values = Tag, doc = "Textual media type.")]
     struct Header;
+
+    #[test]
+    fn generated_fields_keep_their_domains_without_parsing_a_sample() {
+        macro_rules! schema {
+            ($binding:ident) => {
+                #[derive(WireSchema)]
+                #[wire(spec = FIRST)]
+                #[wire_transient(lookup, domain = $binding, values = Tag, doc = "Binding with defaults.")]
+                #[wire_transient(kind, domain = Code, doc = "Record type code.")]
+                #[wire_transient(count, quantity = PayloadBytes, doc = "Payload byte count.")]
+                #[wire_opaque(bytes, doc = "Uninterpreted payload.")]
+                #[wire_computed(extra, doc = "Derived value.")]
+                struct Entry;
+            }
+        }
+        schema!(Negotiated);
+        assert_eq!(
+            Header::F.tag.descriptor().semantics.domain,
+            Some(ValueDomain::Code)
+        );
+        let meta = Entry::F.lookup.descriptor().semantics;
+        assert_eq!(meta.domain, Some(ValueDomain::Negotiated));
+        assert_eq!(meta.values, Header::F.tag.descriptor().semantics.values);
+        assert_eq!(
+            Entry::F.kind.descriptor().semantics.domain,
+            Some(ValueDomain::Code)
+        );
+        assert!(Entry::F.kind.descriptor().semantics.values.is_none());
+        assert_eq!(
+            Entry::F.count.descriptor().semantics.domain,
+            Some(ValueDomain::Numeric)
+        );
+        assert_eq!(
+            Entry::F.bytes.descriptor().semantics.domain,
+            Some(ValueDomain::Opaque)
+        );
+        assert_eq!(Entry::F.extra.descriptor().semantics.domain, None);
+        assert_eq!(Entry::SCHEMA.root.descriptor().semantics.domain, None);
+    }
 
     #[test]
     fn normalized_text_lookup_uses_the_token_even_when_two_spellings_map_to_one_variant() {

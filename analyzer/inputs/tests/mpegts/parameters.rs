@@ -359,11 +359,64 @@ fn avc_repeated_pps_restores_slice_context_without_moving_its_declaration() {
 }
 
 #[test]
+fn hevc_other_layers_cannot_replace_base_layer_parameter_owners() {
+    use codec_hevc::nalu::{HevcLayerId, HevcNalUnit};
+
+    let units = first_picture(stream_type::HEVC);
+    let first = annex_b(&units);
+    for (source, kind) in
+        units
+            .iter()
+            .zip([ParameterKind::Vps, ParameterKind::Sps, ParameterKind::Pps])
+    {
+        let mut other = HevcNalUnit::decode_exact(source.clone()).unwrap();
+        other.header.layer_id = HevcLayerId::try_new(1).unwrap();
+        let bytes = other.encode_to_bytes().unwrap();
+        let second = annex_b(&[bytes.clone(), units[3].clone()]);
+        let wire = transport(
+            stream_type::HEVC,
+            &[
+                (&first, Some(BASE), None),
+                (&second, Some(BASE + 3600), None),
+            ],
+        );
+        let session = Inputs::from_bytes("layers.ts", wire.into(), None).unwrap();
+        let pictures: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::VideoKey)
+            .collect();
+        let &[a, b] = pictures.as_slice() else {
+            panic!("expected both base-layer pictures");
+        };
+        let [change] = session.parameter_changes(b.id) else {
+            panic!("expected one physical parameter NAL");
+        };
+        assert_eq!(
+            (change.kind, change.id, change.outcome),
+            (kind, None, ParameterOutcome::Ignored)
+        );
+        let unit = session.sub_unit(change.unit.unwrap()).unwrap();
+        assert_eq!(
+            session
+                .source
+                .gather_bytes(session.unit_ranges(unit), bytes.len())
+                .unwrap(),
+            bytes
+        );
+        let [first, second] = [a, b].map(|frame| {
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            session.parameter_activation(slice).unwrap()
+        });
+        assert_eq!(first, second);
+        assert_eq!(session.presentation().configurations().len(), 1);
+        assert!(session.parameter_coverage().is_complete());
+    }
+}
+
+#[test]
 fn hevc_unusable_pps_only_blocks_its_own_slot_until_replaced() {
-    use codec_hevc::{
-        nalu::HevcLayerId,
-        params::{HevcPps, HevcPpsId},
-    };
+    use codec_hevc::params::{HevcPps, HevcPpsId};
 
     let units = first_picture(stream_type::HEVC);
     let first = annex_b(&units);
@@ -379,17 +432,16 @@ fn hevc_unusable_pps_only_blocks_its_own_slot_until_replaced() {
             Bytes::from_static(&[0x44, 1, 0x51, 0x7d, 0x60, 0x45, 0x40, 0xa8]),
         ),
     ] {
-        let mut pps = HevcPps {
+        let pps = HevcPps {
             pps_id: HevcPpsId::try_new(id).unwrap(),
             ..Default::default()
         }
         .to_nalu();
         let encoded = pps.encode_to_bytes().unwrap();
         // The demuxer reads the IDs and flags. The slice decoder needs the
-        // rest of the PPS and only supports base-layer parameter sets.
+        // rest of the PPS.
         let truncated = encoded.slice(..4);
-        pps.header.layer_id = HevcLayerId::try_new(1).unwrap();
-        for unusable in [truncated, pps.encode_to_bytes().unwrap(), poc_reset] {
+        for unusable in [truncated, poc_reset] {
             let update = annex_b(&[unusable, units[3].clone()]);
             let wire = transport(
                 stream_type::HEVC,
@@ -691,6 +743,72 @@ fn avc_deferred_pps_belongs_only_to_the_first_configuration_that_includes_it() {
         graph.action_for_unit(unit).unwrap().record,
         configs[1].record
     );
+    assert!(session.parameter_coverage().is_complete());
+}
+
+#[test]
+fn hevc_pending_chain_is_attributed_when_its_vps_completes_the_record() {
+    use codec_hevc::nalu::{HevcLayerId, HevcNalUnit};
+    use codec_hevc::params::{HevcPps, HevcPpsId, HevcSpsId, HevcVps, HevcVpsId};
+
+    let units = first_picture(stream_type::HEVC);
+    let vps = HevcVps {
+        vps_id: HevcVpsId::try_new(1).unwrap(),
+        ..Default::default()
+    };
+    let sps = HevcSps {
+        sps_id: HevcSpsId::try_new(1).unwrap(),
+        vps_id: vps.vps_id,
+        ..HevcSps::from_nalu(&HevcNalUnit::decode_exact(units[1].clone()).unwrap()).unwrap()
+    };
+    let pps = HevcPps {
+        pps_id: HevcPpsId::try_new(1).unwrap(),
+        sps_id: sps.sps_id,
+        ..Default::default()
+    };
+    // A same-numbered declaration outside the base layer cannot supply
+    // the missing VPS or take ownership of the subsequent publication.
+    let mut other_layer = vps.to_nalu();
+    other_layer.header.layer_id = HevcLayerId::try_new(1).unwrap();
+    let deferred = annex_b(&[
+        pps.to_nalu().encode_to_bytes().unwrap(),
+        sps.to_nalu().encode_to_bytes().unwrap(),
+        other_layer.encode_to_bytes().unwrap(),
+    ]);
+    let first = annex_b(&units);
+    let supply = annex_b(&[vps.to_nalu().encode_to_bytes().unwrap()]);
+    let picture = annex_b(&units[3..]);
+    let wire = transport(
+        stream_type::HEVC,
+        &[
+            (&deferred, None, None),
+            (&first, Some(BASE), None),
+            (&supply, None, None),
+            (&picture, Some(BASE + 3600), None),
+        ],
+    );
+    let session = Inputs::from_bytes("deferred.ts", wire.into(), None).unwrap();
+    let pending: Vec<_> = session
+        .frames
+        .iter()
+        .flat_map(|frame| session.parameter_changes(frame.id))
+        .filter(|change| change.id == Some(1))
+        .map(|change| change.unit.unwrap())
+        .collect();
+    let &[pps, sps, vps] = pending.as_slice() else {
+        panic!("expected three base-layer declarations in transport order");
+    };
+    let graph = session.presentation();
+    let configs = graph.configurations();
+    assert_eq!(configs.len(), 2);
+    assert_eq!(configs[0].units.len(), 3);
+    assert_eq!(configs[1].units, [pps, sps, vps]);
+    for unit in [pps, sps, vps] {
+        assert_eq!(
+            graph.action_for_unit(unit).unwrap().record,
+            configs[1].record
+        );
+    }
     assert!(session.parameter_coverage().is_complete());
 }
 

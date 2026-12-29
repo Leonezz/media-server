@@ -20,13 +20,15 @@ use crate::errors::SDPError;
 )]
 pub struct RtpMap {
     /// Payload type bound within this media description.
+    #[wire(domain = Negotiated)]
     pub payload_type: u8,
     /// Media subtype identifying the payload format.
     pub encoding_name: String,
     /// Frequency of the RTP timestamp clock for this binding.
-    #[wire(unit = "Hz")]
+    #[wire(unit = "Hz", domain = Numeric)]
     pub clock_rate: u64,
     /// Optional numeric encoding parameter following the clock rate, such as the audio channel count.
+    #[wire(domain = Numeric)]
     pub encoding_params: Option<u64>,
 }
 

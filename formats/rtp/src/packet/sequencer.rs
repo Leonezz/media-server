@@ -8,6 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "codecs")]
+mod parameters;
+#[cfg(feature = "codecs")]
+pub use parameters::{ParameterBinding, ParameterChanges, ParameterOrigin, ParameterOrigins};
+
 /// Thin wall-clock watchdog that observes [`RtpTrivialSequencer::pending_gap`] and skips any
 /// head-of-line gap remaining unrecovered past `max_wait`, keeping [`RtpTrivialSequencer`]
 /// itself pure RFC 3550 sequence-space logic without wall-clock dependencies.
@@ -69,15 +74,23 @@ const MAX_ACCESS_UNIT_PACKETS: usize = 8192;
 /// Opaque session-local input identities carried through reordering and
 /// depacketization. A single input stays inline. Cloned aggregates share their
 /// immutable lists. Missing input identities never become guessed references.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PacketOrigins(Origins);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Origins {
     #[default]
     Unavailable,
+    /// Observed recovery with no single wire input, e.g. FEC.
+    Unmapped,
+    /// The datagram that triggered a recovery can identify the receiver
+    /// instance even if the very first ordered input is reconstructed.
+    RecoveredBy(u64),
     Single(u64),
-    Many(std::sync::Arc<Vec<u64>>),
+    Many {
+        units: std::sync::Arc<Vec<u64>>,
+        complete: bool,
+    },
 }
 
 impl PacketOrigins {
@@ -85,46 +98,86 @@ impl PacketOrigins {
         Self(Origins::Single(unit))
     }
 
+    pub fn unmapped() -> Self {
+        Self(Origins::Unmapped)
+    }
+
+    pub fn recovered_by(trigger: u64) -> Self {
+        Self(Origins::RecoveredBy(trigger))
+    }
+
+    /// Only for naming a receiver when it starts. The trigger of a repair
+    /// never appears among the packet contributors of the repaired NAL.
+    pub fn observation(&self) -> Option<u64> {
+        match self.0 {
+            Origins::RecoveredBy(trigger) | Origins::Single(trigger) => Some(trigger),
+            _ => None,
+        }
+    }
+
+    pub fn observed(&self) -> bool {
+        !matches!(self.0, Origins::Unavailable)
+    }
+
+    /// Known contributors, including the retained part of an incomplete
+    /// assembly. Missing input identities are not missing media fragments.
+    pub fn known_units(&self) -> &[u64] {
+        match &self.0 {
+            Origins::Unavailable | Origins::Unmapped | Origins::RecoveredBy(_) => &[],
+            Origins::Single(unit) => std::slice::from_ref(unit),
+            Origins::Many { units, .. } => units,
+        }
+    }
+
     /// Empty if unobserved, incomplete, or over budget. This has no bearing
     /// on the validity or completeness of the coded frame.
     pub fn units(&self) -> &[u64] {
-        match &self.0 {
-            Origins::Unavailable => &[],
-            Origins::Single(unit) => std::slice::from_ref(unit),
-            Origins::Many(units) => units,
+        match self.0 {
+            Origins::Single(_) | Origins::Many { complete: true, .. } => self.known_units(),
+            _ => &[],
         }
     }
 
     /// Join only when the payload reader actually joins the contributions.
     /// Adjacent NALs from an aggregate share the same input unit.
     pub fn append(&mut self, next: &Self) {
-        if matches!(self.0, Origins::Unavailable) {
+        if !self.observed() && !next.observed() {
             return;
         }
-        let mut more = next.units();
-        if more.is_empty() {
-            self.0 = Origins::Unavailable;
-            return;
-        }
-        if self.units().last() == more.first() {
+        let mut more = next.known_units();
+        if !more.is_empty() && self.known_units().last() == more.first() {
             more = &more[1..];
         }
-        if more.is_empty() {
-            return;
-        }
-        if self.units().len() + more.len() > MAX_ACCESS_UNIT_PACKETS {
-            self.0 = Origins::Unavailable;
+        let room = MAX_ACCESS_UNIT_PACKETS - self.known_units().len();
+        let complete = !self.units().is_empty() && !next.units().is_empty() && more.len() <= room;
+        more = &more[..more.len().min(room)];
+        if more.is_empty() && complete {
             return;
         }
         match &mut self.0 {
-            Origins::Single(first) => {
-                let mut units = Vec::with_capacity(1 + more.len());
-                units.push(*first);
-                units.extend_from_slice(more);
-                self.0 = Origins::Many(std::sync::Arc::new(units));
+            Origins::Many {
+                units,
+                complete: all,
+            } => {
+                *all = complete;
+                if !more.is_empty() {
+                    std::sync::Arc::make_mut(units).extend_from_slice(more);
+                }
             }
-            Origins::Many(units) => std::sync::Arc::make_mut(units).extend_from_slice(more),
-            Origins::Unavailable => unreachable!(),
+            Origins::Unavailable | Origins::Unmapped | Origins::RecoveredBy(_)
+                if more.is_empty() =>
+            {
+                self.0 = Origins::Unmapped;
+            }
+            _ => {
+                let mut units = Vec::with_capacity(self.known_units().len() + more.len());
+                units.extend_from_slice(self.known_units());
+                units.extend_from_slice(more);
+                self.0 = Origins::Many {
+                    units: std::sync::Arc::new(units),
+                    complete,
+                };
+            }
         }
     }
 }
@@ -353,6 +406,10 @@ mod media {
     pub trait RtpBufferedSequencer {
         fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError>;
         fn try_dump(&mut self) -> Vec<RtpBufferItem>;
+
+        /// The reorder owner starts a new evidence interval on the first
+        /// observed input and after confirmed loss. This never resets a codec.
+        fn begin_parameter_epoch(&mut self, _epoch: u64) {}
 
         /// Ordered non-media packet using the primary SSRC sequence space.
         /// Readers tracking fragmented units or cross-AU continuity use this
@@ -837,6 +894,11 @@ mod tests {
         joined.append(&PacketOrigins::default());
         joined.append(&PacketOrigins::single(91));
         assert!(joined.units().is_empty());
+        assert_eq!(joined.known_units(), &[80, 70, 90, 91]);
+        let mut repair = PacketOrigins::unmapped();
+        repair.append(&PacketOrigins::single(50));
+        assert!(repair.units().is_empty());
+        assert_eq!(repair.known_units(), &[50]);
         let mut bounded = PacketOrigins::single(0);
         for unit in 1..MAX_ACCESS_UNIT_PACKETS {
             bounded.append(&PacketOrigins::single(unit as u64));
@@ -844,6 +906,7 @@ mod tests {
         assert_eq!(bounded.units().len(), MAX_ACCESS_UNIT_PACKETS);
         bounded.append(&PacketOrigins::single(u64::MAX));
         assert!(bounded.units().is_empty());
+        assert_eq!(bounded.known_units().len(), MAX_ACCESS_UNIT_PACKETS);
     }
 
     #[test]

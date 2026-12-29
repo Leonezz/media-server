@@ -26,6 +26,11 @@ fn interleaved_colour_planes_use_independent_reference_pictures() {
             let mut slices = unit.slices();
             assert_eq!(slices.len(), 3);
             slices.rotate_right((id + 1) % 3);
+            assert!(check_picture_configuration(slices.iter().copied()).unwrap());
+            assert!(matches!(
+                check_picture_configuration(slices[..2].iter().copied()),
+                Err(DecodeError::Header(_))
+            ));
             let frame = decoder
                 .decode(id as u32, &slices, Capture::default(), || false)
                 .unwrap();
