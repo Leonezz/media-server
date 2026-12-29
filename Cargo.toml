@@ -167,7 +167,7 @@ image = { version = "0.25", default-features = false }
 openh264 = "0.9.10"
 openh264-sys2 = "0.9.10"
 # VVC conformance fixes on top of OxideAV/oxideav-h266 c416294.
-oxideav-h266 = { git = "https://github.com/Leonezz/oxideav-h266.git", rev = "1fd9395ce6c56e4b0fb9e7226fbc72d47ae960e7" }
+oxideav-h266 = { git = "https://github.com/Leonezz/oxideav-h266.git", rev = "042b97f67e1c0f64857e5c305926281550252eb1" }
 # AV2 conformance fixes on top of stukenov/rav2d 88a632e.
 rav2d = { git = "https://github.com/Leonezz/rav2d.git", rev = "5b04ad85ae7513d3d6ebb924fac11b7ca1fffcb3" }
 symphonia-core = "0.6.1"
