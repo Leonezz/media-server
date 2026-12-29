@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use codec_common::video::VideoCodecCommon;
 
 use crate::errors::FLVError;
@@ -7,9 +5,7 @@ use crate::errors::FLVError;
 use super::{
     enhanced::{
         AvMultiTrackType,
-        ex_video::ex_video_header::{
-            ExVideoTagHeader, VideoFourCC, VideoModEx, VideoPacketType, VideoTrackInfo,
-        },
+        ex_video::ex_video_header::{ExVideoTagHeader, VideoFourCC, VideoPacketType},
     },
     video_tag_header::{self, FrameTypeFLV, VideoCommand, VideoTagHeader},
 };
@@ -126,32 +122,23 @@ impl TryInto<video_tag_header::LegacyVideoTagHeader> for &VideoTagHeaderWithoutM
 impl TryInto<ExVideoTagHeader> for &VideoTagHeaderWithoutMultiTrack {
     type Error = FLVError;
     fn try_into(self) -> Result<ExVideoTagHeader, Self::Error> {
-        let mut tracks: HashMap<u8, VideoTrackInfo> = HashMap::new();
-        tracks.insert(
-            0,
-            VideoTrackInfo {
-                codec: self.codec_id.try_into()?,
-                composition_time: self.composition_time,
-                payload: None,
-            },
-        );
-
-        Ok(ExVideoTagHeader {
-            packet_type: if self.packet_type == VideoPacketType::CodedFramesX
-                && self.composition_time.unwrap_or(0) != 0
-            {
-                VideoPacketType::CodedFrames
-            } else {
-                self.packet_type
-            },
-            frame_type: self.frame_type,
-            packet_mod_ex: VideoModEx {
-                timestamp_nano: self.timestamp_nano,
-            },
-            track_type: self.track_type,
-            video_command: self.video_command,
-            tracks,
-        })
+        let packet_type = if self.packet_type == VideoPacketType::CodedFramesX
+            && self.composition_time.unwrap_or(0) != 0
+        {
+            VideoPacketType::CodedFrames
+        } else {
+            self.packet_type
+        };
+        let mut header = ExVideoTagHeader::try_single_track(
+            self.frame_type,
+            packet_type,
+            self.codec_id.try_into()?,
+            self.composition_time,
+            self.timestamp_nano,
+        )?;
+        header.track_type = self.track_type;
+        header.video_command = self.video_command;
+        Ok(header)
     }
 }
 
@@ -189,8 +176,8 @@ impl TryFrom<&ExVideoTagHeader> for VideoTagHeaderWithoutMultiTrack {
             })
             .ok_or_else(|| {
                 FLVError::InconsistentHeader(format!(
-                    "expect a valid single-track ExVideoHeader, got {:?} instead",
-                    value
+                    "expected track 0 or a single video track, got {} tracks without track 0",
+                    value.tracks.len()
                 ))
             })?;
         Ok(Self {
@@ -199,7 +186,7 @@ impl TryFrom<&ExVideoTagHeader> for VideoTagHeaderWithoutMultiTrack {
             frame_type: value.frame_type,
             video_command: value.video_command,
             composition_time: track_info.composition_time,
-            timestamp_nano: value.packet_mod_ex.timestamp_nano,
+            timestamp_nano: value.timestamp_nano(),
             track_type: value.track_type,
             is_enhanced_rtmp: true,
         })

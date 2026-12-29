@@ -78,11 +78,21 @@ pub trait ByteCursor {
         self.remaining() > 0
     }
 
+    /// Copy lookahead bytes at a relative offset without consuming or tracing them.
+    /// Stop at the current cursor's boundary, leaving the rest of `dst` untouched.
+    fn peek_at(&self, offset: usize, dst: &mut [u8]) -> usize;
+
     /// Non-destructively copy up to `dst.len().min(self.remaining())` lookahead bytes into `dst`.
-    fn peek_up_to(&self, dst: &mut [u8]) -> usize;
+    #[inline]
+    fn peek_up_to(&self, dst: &mut [u8]) -> usize {
+        self.peek_at(0, dst)
+    }
 
     /// Non-destructively copy up to `dst.len().min(self.remaining())` trailing bytes into `dst`.
-    fn peek_tail(&self, dst: &mut [u8]) -> usize;
+    #[inline]
+    fn peek_tail(&self, dst: &mut [u8]) -> usize {
+        self.peek_at(self.remaining().saturating_sub(dst.len()), dst)
+    }
 
     fn u8(&mut self, field: FieldSpec) -> WireCodecResult<u8>;
     fn u8_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u8>;
@@ -501,6 +511,57 @@ mod tests {
     #[wire_transient(other, local, doc = "Second field of the packet.")]
     #[wire_scope(group, local, doc = "Byte fields in one group.")]
     struct Packet;
+
+    #[test]
+    fn lookahead_respects_offsets_splits_and_bounded_children_without_consuming() {
+        fn check(c: &mut impl ByteCursor) -> WireCodecResult<()> {
+            assert_eq!(c.u8(Packet::F.byte)?, b'a');
+            let mut dst = [0; 3];
+            assert_eq!(c.peek_at(1, &mut dst), 3);
+            assert_eq!(&dst, b"cde");
+            assert_eq!(c.peek_tail(&mut dst), 3);
+            assert_eq!(&dst, b"def");
+            c.sub_bytes(Packet::F.group, 3, |child| {
+                assert_eq!(child.u8(Packet::F.byte)?, b'b');
+                for offset in [2, usize::MAX] {
+                    assert_eq!(child.peek_at(offset, &mut dst), 0);
+                    assert_eq!(&dst, b"def");
+                }
+                dst.fill(b'!');
+                assert_eq!(child.peek_at(1, &mut dst), 1);
+                assert_eq!(&dst, b"d!!");
+                assert_eq!(child.peek_tail(&mut dst), 2);
+                assert_eq!(&dst, b"cd!");
+                assert_eq!(child.remaining_bytes(Packet::F.other), &b"cd"[..]);
+                Ok::<_, WireCodecError>(())
+            })?;
+            assert_eq!(c.remaining_bytes(Packet::F.other), &b"ef"[..]);
+            Ok(())
+        }
+
+        let input = Bytes::from_static(b"abcdef");
+        for split in 0..=input.len() {
+            check(&mut ByteReader::new(crate::tests::split_buffer(
+                &input, split,
+            )))
+            .unwrap();
+        }
+        let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, input);
+        let parsed = check(&mut traced);
+        let (report, rest) = traced.finish_prefix(parsed);
+        report.parsed.unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(report.tree.nodes.len(), 6);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("group.other")
+                .unwrap()
+                .span
+                .byte_range(),
+            2..4
+        );
+    }
 
     #[test]
     fn length_prefixes_commit_the_prefix_and_the_payload_separately_across_splits() {

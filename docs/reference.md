@@ -465,6 +465,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 默认成功退出码为 0，输入读取或分析失败为 1，参数错误为 2。`doctor --fail-on warning|error` 写完原格式报告后，命中阈值返回 3。请求的能力不可用返回 4，`--require-complete` 遇到部分结果时写完报告返回 5。
 
+`inspect --path` 只筛选显示的字段，完整性仍按所选语法树判断。例如，Enhanced FLV 多轨视频的 `track[i].track_data.composition_time` 保留各轨自己的 24 位偏移。只要树中还有未展开的非空轨道载荷，报告就会包含 `opaque_payload`，即使所选偏移已完整读取。未选定轨道时，这些偏移不会绑定到整条记录的时钟。
+
 #### 从原始位定位到编码语法
 
 ```bash

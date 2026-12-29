@@ -257,7 +257,7 @@ fn is_bootstrap(body: &FLVTagBody) -> bool {
                 matches!(
                     header.packet_type,
                     VideoPacketType::SequenceStart | VideoPacketType::Metadata
-                ) && header.packet_mod_ex.timestamp_nano.unwrap_or_default() == 0
+                ) && header.timestamp_nano().unwrap_or_default() == 0
             }
         },
     }

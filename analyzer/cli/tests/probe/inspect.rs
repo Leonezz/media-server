@@ -585,6 +585,15 @@ mod flv_evidence {
     const AUDIO: (u8, u8) = (0x04, 8);
 
     fn explain(
+        envelope: (u8, u8),
+        tags: &[(u32, &[u8])],
+        selector: &[&str],
+        expected_exit: i32,
+    ) -> Value {
+        explain_report(envelope, tags, selector, expected_exit)["data"].take()
+    }
+
+    fn explain_report(
         (flags, kind): (u8, u8),
         tags: &[(u32, &[u8])],
         selector: &[&str],
@@ -613,9 +622,9 @@ mod flv_evidence {
             "--require-complete",
         ];
         args.extend_from_slice(selector);
-        let mut result = json_status(&args, expected_exit);
+        let result = json_status(&args, expected_exit);
         assert_eq!(result["coverage"]["complete"], expected_exit == 0);
-        result["data"].take()
+        result
     }
 
     #[test]
@@ -631,15 +640,48 @@ mod flv_evidence {
         for second in [0, 33] {
             let mut body = b"\xa6\x11avc1\x01\0\0\x05\0\0\0\x09\xf0\x02\0\0\x05\0\0".to_vec();
             body.extend_from_slice(&[second, 0x09, 0xf0]);
-            let data = explain(VIDEO, &[(100, &body)], &selector, 0);
+            // The FLV header identifies both offsets. Its two nonempty
+            // track payloads remain opaque even under a narrower path filter.
+            let report = explain_report(VIDEO, &[(100, &body)], &selector, 5);
+            assert_eq!(
+                report["diagnostics"],
+                json!([{"code":"opaque_payload","tree":0}])
+            );
+            let data = &report["data"];
+            assert_eq!(data["trees"][0]["root_ok"], true);
+            assert_eq!(data["trees"][0]["opaque_ranges"], 2);
+            assert_eq!(data["trees"][0]["diagnostic_count"], 0);
             let rows = data["rows"].as_array().unwrap();
             assert_eq!(rows.len(), 2);
-            for (row, offset) in rows.iter().zip([0, second]) {
+            for (i, (row, offset)) in rows.iter().zip([0, second]).enumerate() {
+                assert!(
+                    row["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(&format!("track[{i}].track_data.composition_time"))
+                );
+                assert_eq!(row["opaque"], false);
+                assert_eq!(row["span"]["effective_bits"], 24);
                 assert_eq!(row["value"], offset);
                 assert!(row["explanation"]["summary"].is_string());
                 assert!(row["explanation"].get("clock").is_none());
             }
         }
+        // Each track contains just its three-byte offset. An empty range
+        // contributes no unknown bits and must not cause a partial result.
+        let offsets_only = explain(
+            VIDEO,
+            &[(100, b"\xa6\x11avc1\x01\0\0\x03\0\0\0\x02\0\0\x03\0\0\x21")],
+            &selector,
+            0,
+        );
+        assert_eq!(offsets_only["trees"][0]["opaque_ranges"], 0);
+        assert_eq!(offsets_only["rows"][1]["value"], 33);
+        assert!(
+            offsets_only["rows"][1]["explanation"]
+                .get("clock")
+                .is_none()
+        );
         let single = explain(
             VIDEO,
             &[(100, b"\xa1avc1\0\0\0\0\0\0\x02\x09\xf0")],

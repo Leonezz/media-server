@@ -42,3 +42,29 @@ impl TryFrom<u8> for AvMultiTrackType {
         }
     }
 }
+
+#[cfg(test)]
+fn coverage(tree: &wire_codec::SyntaxTree, len: usize) {
+    use wire_codec::{FieldRole, NodeStatus};
+
+    assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
+    assert!(tree.diagnostics.is_empty());
+    for node in &tree.nodes {
+        assert_eq!(node.status, NodeStatus::Ok);
+        let mut pos = node.span.start;
+        let mut visited = false;
+        for child in tree.nodes.iter().filter(|n| n.parent == Some(node.id)) {
+            if child.role() == FieldRole::Computed {
+                assert_eq!(child.span.effective_bits, 0);
+                continue;
+            }
+            assert_eq!(pos, child.span.start, "{}", child.name());
+            assert!(child.span.end <= node.span.end);
+            pos = child.span.end;
+            visited = true;
+        }
+        if visited {
+            assert_eq!(pos, node.span.end, "{}", node.name());
+        }
+    }
+}

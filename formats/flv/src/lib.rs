@@ -193,6 +193,17 @@ mod tests {
         // 3. Legacy non-standard CodecID (HEVC = 12) marked Private under FLV 10.1
         let legacy_hevc = VideoTagHeader::inspect_slice(&[0x1c, 0x01, 0x00, 0x00, 0x00]);
         assert!(legacy_hevc.is_ok(), "{}", legacy_hevc.tree);
+        let frame = legacy_hevc.tree.find_by_path("flags.frame_type").unwrap();
+        assert_eq!(frame.span.start, BitPos::new(0, 0));
+        assert_eq!(frame.span.end, BitPos::new(0, 4));
+        assert_eq!(frame.value_info().unwrap().label, "KeyFrame");
+        assert!(
+            frame
+                .semantics()
+                .refs()
+                .all(|r| r.spec == &media_standards::FLV_10_1)
+        );
+        assert!(legacy_hevc.tree.find_by_path("enhanced").is_none());
         let codec_id = legacy_hevc.tree.find_by_path("flags.codec_id").unwrap();
         assert_eq!(codec_id.span.start, BitPos::new(0, 4));
         assert_eq!(codec_id.span.end, BitPos::new(1, 0));
@@ -238,6 +249,7 @@ mod tests {
         let ex_hevc = VideoTagHeader::inspect_slice(b"\x91hvc1\x00\x00\x21");
         assert!(ex_hevc.is_ok(), "{}", ex_hevc.tree);
         let hvc_cc = ex_hevc.tree.find_by_path("enhanced.four_cc").unwrap();
+        assert_eq!(hvc_cc.role(), FieldRole::Stored);
         assert_eq!(hvc_cc.span.byte_range(), 1..5);
         assert_eq!(hvc_cc.value_info().unwrap().label, "HEVC");
         let hvc_specs: Vec<_> = hvc_cc.semantics().refs().map(|r| r.spec).collect();
@@ -248,35 +260,43 @@ mod tests {
             .find_by_path("enhanced.composition_time")
             .unwrap();
         assert_eq!(cts.span.byte_range(), 5..8);
+        assert_eq!(cts.role(), FieldRole::Stored);
         assert_eq!(cts.desc.unit, Some("ms"));
         let cts_specs: Vec<_> = cts.semantics().refs().map(|r| r.spec).collect();
         assert!(cts_specs.contains(&&media_standards::ENHANCED_RTMP_V1));
         assert!(cts_specs.contains(&&media_standards::ENHANCED_RTMP_V2));
 
-        // ModEx + OneTrack video header: ModEx and track_id cite V2 only, never V1
+        // ModEx + OneTrack: the original timestamp and both wrappers belong to V2.
         let ex_v2 = VideoTagHeader::inspect_slice(b"\x97\x02\x00\x00\x05\x06\x03avc1\x07");
         assert!(ex_v2.is_ok(), "{}", ex_v2.tree);
         for path in [
-            "enhanced.timestamp_nano",
-            "enhanced.multi_track_type",
+            "enhanced.flags.packet_type",
+            "enhanced.mod_ex[0].timestamp_nano",
+            "enhanced.mod_ex[0].flags.mod_ex_type",
+            "enhanced.mod_ex[0].flags.packet_type",
+            "enhanced.multitrack_flags.multi_track_type",
+            "enhanced.four_cc",
             "enhanced.track_id",
         ] {
-            let node = ex_v2.tree.find_by_path(path).unwrap();
-            let specs: Vec<_> = node.semantics().refs().map(|r| r.spec).collect();
-            assert_eq!(
-                specs,
-                vec![&media_standards::ENHANCED_RTMP_V2],
-                "unexpected specs for {path}"
+            let node = ex_v2
+                .tree
+                .find_by_path(path)
+                .unwrap_or_else(|| panic!("{path}\n{}", ex_v2.tree));
+            let semantics = node.semantics();
+            let mut refs = semantics.refs().peekable();
+            assert!(
+                refs.peek().is_some() && refs.all(|r| r.spec == &media_standards::ENHANCED_RTMP_V2),
+                "unexpected specs for {path}",
             );
         }
-        assert_eq!(
-            ex_v2
-                .tree
-                .find_by_path("enhanced.timestamp_nano")
-                .unwrap()
-                .role(),
-            FieldRole::Computed
-        );
+        let nano = ex_v2
+            .tree
+            .find_by_path("enhanced.mod_ex[0].timestamp_nano")
+            .unwrap();
+        assert_eq!(nano.span.byte_range(), 2..5);
+        assert_eq!(nano.value, SyntaxValue::UInt(5));
+        assert_eq!(nano.desc.unit, Some("ns"));
+        assert_eq!(nano.role(), FieldRole::Stored);
 
         // Enhanced CommandFrame cites V1, V2, and FLV 10.1 Annex E.4.3.1
         let ex_cmd = VideoTagHeader::inspect_slice(&[0xd0, 0x00]);

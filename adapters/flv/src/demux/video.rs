@@ -73,7 +73,7 @@ impl FlvDemuxState {
                         frame_type: ex.frame_type,
                         codec_id: track.codec.into(),
                         composition_time: track.composition_time,
-                        timestamp_nano: ex.packet_mod_ex.timestamp_nano,
+                        timestamp_nano: ex.timestamp_nano(),
                         track_type: ex.track_type,
                         video_command: ex.video_command,
                         is_enhanced_rtmp: true,
