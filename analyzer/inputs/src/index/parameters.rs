@@ -32,6 +32,7 @@ pub(crate) enum VideoParameters {
     Missing,
     Avc(Arc<AvcParameterSets>),
     Hevc(Arc<HevcParameterSets>),
+    H262(crate::video::H262Sample),
     Visual(codec_mpeg_video::visual::Context),
 }
 
@@ -69,6 +70,26 @@ pub(crate) struct SampleParameters(
 );
 
 impl SampleParameters {
+    /// Link a frozen parameter history to its matching picture producer.
+    /// This shares the exact context used at ingest, including sequence ends.
+    pub(crate) fn bind(&self, analyzers: &mut crate::TrackAnalyzers) {
+        use crate::{
+            codecs::MPEG2_VIDEO_ID,
+            ingest::presentation::{H262, Producers},
+        };
+        let Some(producer) = analyzers
+            .video_mut(MPEG2_VIDEO_ID)
+            .and_then(|p| (p as &mut dyn std::any::Any).downcast_mut::<Producers<H262>>())
+        else {
+            return;
+        };
+        for (&(track, codec), timeline) in &self.0 {
+            if codec == MPEG2_VIDEO_ID {
+                producer.bind_parameters(track, timeline.clone());
+            }
+        }
+    }
+
     pub(crate) fn record(
         &mut self,
         track: crate::TrackId,
@@ -326,6 +347,7 @@ impl ParameterTimeline {
             (VideoParameters::Missing, VideoParameters::Missing) => true,
             (VideoParameters::Avc(a), VideoParameters::Avc(b)) => Arc::ptr_eq(a, b),
             (VideoParameters::Hevc(a), VideoParameters::Hevc(b)) => Arc::ptr_eq(a, b),
+            (VideoParameters::H262(a), VideoParameters::H262(b)) => a == b,
             (VideoParameters::Visual(a), VideoParameters::Visual(b)) => a == b,
             _ => false,
         };
@@ -755,7 +777,9 @@ mod tests {
             [0, 1].map(|id| match params {
                 VideoParameters::Avc(sets) => sets.decoder_ebsp(id).is_some(),
                 VideoParameters::Hevc(sets) => sets.decoder_parameters(id).is_some(),
-                VideoParameters::Missing | VideoParameters::Visual(_) => false,
+                VideoParameters::H262(_)
+                | VideoParameters::Missing
+                | VideoParameters::Visual(_) => false,
             })
         };
         for (kind, inspect_target, records) in [

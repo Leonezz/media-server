@@ -1664,6 +1664,74 @@ const H262_SEQUENCE: &[u8] =
 const VISUAL_VOL: &[u8] = b"\0\0\x01\x20\x08\xd4\x8d\x08\0\x65\x05\x04\x0c\x14\x18\x3f";
 const VISUAL_P: &[u8] = b"\0\0\x01\xb6\x53\xe0\xa4\x29";
 
+#[test]
+fn mp4v_h262_description_changes_never_reuse_references_or_an_unselected_sequence() {
+    use analyzer_inputs::indexed_h262_sample;
+    use mp4_formats::descriptors::ObjectTypeIndication::Mpeg2VisualMain;
+    const SEQUENCE: &[u8] =
+        b"\0\0\x01\xb3\x01\0\x10\x13\xff\xff\xe0\x18\0\0\x01\xb5\x14\x8a\0\x01\0\0";
+    const INTRA:&[u8]=b"\0\0\x01\0\0\x0f\xff\xf8\0\0\x01\xb5\x8f\xff\xf3\x41\x80\0\0\x01\x01\x1b\xf8\xfd\xf4\x0b\xcf\xdf\x40\xbe\x66\xfa\x88";
+    const PREDICTED:&[u8]=b"\0\0\x01\0\0\xd7\xff\xfb\x80\0\0\x01\xb5\x81\x1f\xf3\x41\x80\0\0\x01\x01\x1a\x98\0\x45\0\x11\x40\x04\x50\x01\x14\x02\x08\x01\xcc";
+    let entry = |config| {
+        let mut slot = mp4v_entry(Mpeg2VisualMain, config);
+        if let SampleEntry::Mp4v { visual, .. } = &mut slot {
+            *visual = VisualSampleEntryHeader::new(16, 16);
+        }
+        slot
+    };
+    for initialized in [false, true] {
+        let s = video_file(entry(Some(SEQUENCE)), &[INTRA, PREDICTED, INTRA], |stbl| {
+            alternate_slots(stbl, entry(initialized.then_some(SEQUENCE)))
+        });
+        let pictures = s
+            .frames
+            .iter()
+            .filter(|f| f.kind != FrameKind::Config)
+            .collect::<Vec<_>>();
+        let [a, b, c] = pictures.as_slice() else {
+            panic!()
+        };
+        for f in [a, c] {
+            let input = indexed_h262_sample(&s, f.id).unwrap();
+            assert_eq!(input.replay_anchor(), Some(f.id));
+            assert!(input.configuration().is_some());
+            let selected = s.mp4_record(f.id).unwrap().config.unwrap();
+            assert_eq!(
+                s.presentation()
+                    .sample_for_record(f.id)
+                    .unwrap()
+                    .configuration
+                    .map(|id| s.presentation().configuration(id).unwrap().record),
+                Some(selected)
+            );
+        }
+        assert_ne!(
+            s.mp4_record(a.id).unwrap().config,
+            s.mp4_record(c.id).unwrap().config
+        );
+        assert!(!b.is_corrupted, "{}", b.summary);
+        if initialized {
+            assert_eq!(b.kind, FrameKind::VideoDelta);
+            assert!(
+                indexed_h262_sample(&s, b.id)
+                    .unwrap()
+                    .replay_anchor()
+                    .is_none()
+            );
+        } else {
+            assert_eq!(b.kind, FrameKind::Unit);
+            assert!(indexed_h262_sample(&s, b.id).is_none());
+            assert!(
+                s.presentation()
+                    .sample_for_record(b.id)
+                    .unwrap()
+                    .configuration
+                    .is_none()
+            );
+        }
+    }
+}
+
 fn assert_vop_context(
     s: &analyzer_inputs::AnalysisSession,
     f: &analyzer_inputs::MediaFrame,
@@ -1813,8 +1881,24 @@ fn mp4v_empty_sample_keeps_sample_metadata_and_diagnosis_at_both_anchors() {
 }
 
 #[test]
-fn mp4v_cannot_overwrite_an_earlier_preview_restriction() {
-    use analyzer_inputs::codecs::{AV2, MPEG2_VIDEO};
+fn mp4v_h262_repeated_description_headers_report_the_actual_picture_limit() {
+    let entry = mp4v_entry(ObjectTypeIndication::Mpeg2VisualMain, None);
+    let s = video_file(entry.clone(), &[H262_SEQUENCE, H262_SEQUENCE], |table| {
+        alternate_slots(table, entry)
+    });
+    let caps = s.track_capabilities(s.tracks[0].id).unwrap();
+    assert!(caps.demux_supported && caps.syntax_inspectable);
+    assert!(!caps.indexed && !caps.preview_compatible);
+    assert!(
+        matches!(&caps.reason,Some(TrackCapabilityReason::PreviewLimit(limit)) if limit.kind().as_str()=="h262_no_picture"),
+        "{:?}",
+        caps.reason
+    );
+}
+
+#[test]
+fn mp4v_preserves_hard_limits_but_replaces_a_provisional_header_only_status() {
+    use analyzer_inputs::codecs::{AV2, MPEG4_VISUAL};
     use mp4_formats::boxes::Av2SampleEntryKind::Au02;
     use mp4_formats::descriptors::ObjectTypeIndication::{Mpeg2VisualMain, Mpeg4Visual};
     let gray = include_bytes!("../../../codec/av2/tests/data/gray.obu");
@@ -1823,7 +1907,7 @@ fn mp4v_cannot_overwrite_an_earlier_preview_restriction() {
         (
             mp4v_entry(Mpeg2VisualMain, None),
             H262_SEQUENCE,
-            MPEG2_VIDEO,
+            MPEG4_VISUAL,
         ),
     ] {
         let b = mp4v_entry(Mpeg4Visual, Some(VISUAL_VOL));

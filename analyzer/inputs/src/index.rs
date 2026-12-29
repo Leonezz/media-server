@@ -55,6 +55,10 @@ impl SessionIndex {
             .mp4
             .parameters
             .bind(&mut index.analyzers);
+        draft
+            .container_configs
+            .sample_parameters
+            .bind(&mut index.analyzers);
         index.navigation = Navigation::link(
             has_packet_arrivals,
             draft,

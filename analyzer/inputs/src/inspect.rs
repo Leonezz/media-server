@@ -97,6 +97,17 @@ impl Inspector for crate::index::SessionIndex {
             .video
             .contextual(root, node, enclosing)
     }
+    fn contextual_payload(
+        &self,
+        target: InspectTarget,
+        parent: &wire_codec::SyntaxNode,
+        field: &wire_codec::SyntaxNode,
+    ) -> bool {
+        self.container_configs
+            .video
+            .inspector(None, target)
+            .is_some_and(|syntax| (syntax.contextual_payload)(parent, field))
+    }
     fn unit(&self, kind: crate::SubUnitKind) -> UnitProfile {
         crate::syntax::unit(self.container_configs.video, kind)
     }

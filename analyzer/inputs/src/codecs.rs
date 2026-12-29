@@ -89,6 +89,26 @@ pub(crate) fn avc_format() -> TrackCapabilityReason {
         "Native H.264 analysis requires 8–14 bits per sample with matching depths for jointly coded components",
     ))
 }
+const H262_HEADER_ONLY: Key = Key::literal("h262_no_picture");
+
+pub(crate) fn h262_picture_required() -> TrackCapabilityReason {
+    TrackCapabilityReason::PreviewLimit(PreviewLimit::new(
+        H262_HEADER_ONLY,
+        "No framed H.262 picture with an active sequence",
+    ))
+}
+
+pub(crate) fn h262_header_only(caps: &mut crate::TrackCapabilities) {
+    if !caps.indexed && caps.demux_supported {
+        caps.reason = Some(h262_picture_required());
+        caps.preview_compatible = false;
+    }
+}
+
+pub(crate) fn pending_h262_picture(reason: Option<&TrackCapabilityReason>) -> bool {
+    matches!(reason,Some(TrackCapabilityReason::PreviewLimit(limit)) if limit.kind()==H262_HEADER_ONLY)
+}
+
 const HEVC_BASE_LAYER: Key = Key::literal("unsupported_hevc_base_layer");
 const HEVC_FORMAT: Key = Key::literal("unsupported_hevc_format");
 

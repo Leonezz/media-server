@@ -356,7 +356,7 @@ impl State {
                 lace_count: count as u16,
                 keyframe,
                 invisible: data.block.invisible,
-                suppress_output: matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                suppress_output: matches!(unit.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
                     && (data.block.invisible || stamp.time.is_some_and(|t| t.elapsed_ticks < 0)),
                 discardable: data.block.discardable,
                 duration_ns: stamp.duration_ns,
@@ -379,8 +379,14 @@ impl State {
             crate::ingest::note_hevc_auxiliary(caps);
             return;
         }
-        if video::mpeg_headers(&self.codec) {
+        if video::mpeg_headers(&self.codec) && kind == FrameKind::Unit {
+            if self.codec == MPEG2_VIDEO && caps.reason.is_none() {
+                h262_header_only(caps);
+            }
             return;
+        }
+        if self.codec == MPEG2_VIDEO && pending_h262_picture(caps.reason.as_ref()) {
+            caps.reason = None;
         }
         let first = !caps.indexed;
         caps.indexed = true;

@@ -255,6 +255,16 @@ impl Playback {
             return self.audio_provider(codec)?.inspect_unit;
         }
         let inspect = self.video_provider(codec)?.inspect_unit?;
+        // Damage produces an unresolved action even for a configuration
+        // or an unclassified header. Keep their original syntax visible.
+        if frame.is_corrupted
+            && matches!(
+                frame.kind,
+                analyzer_core::FrameKind::Config | analyzer_core::FrameKind::Unit
+            )
+        {
+            return None;
+        }
         // An action or a validated slice establishes the producing unit.
         // Neither producer can claim an unrelated child of the same record.
         let coded = match s.presentation().action_for_unit(id) {

@@ -220,8 +220,21 @@ flowchart TD
    description starts a new generation even without initialization bytes.
    Part 2 records the incoming object and layer context in the parameter
    timeline when it changes. A failed record keeps its input for inspection
-   and invalidates the next record's context. Header readers produce no
-   pictures, decoder actions or preview claims.
+   and invalidates the next record's context. Part 2 produces no pictures.
+   For non-scalable H.262, the [sample index](inputs/src/video/mpeg/picture.rs)
+   saves the incoming sequence, matrix state and replay anchor for each
+   frame or complementary pair in a sample. Header-only records keep
+   their byte ranges without creating pictures. The presentation index
+   uses the container clock and suppresses invisible output. A leading
+   B picture in an open group may require the previous group's anchor.
+   The [native provider](decode/src/mpeg2.rs) uses bounded replay to
+   reconstruct the necessary I/P references and the selected picture.
+   Reference planes belong to the decoder and never enter the index.
+   [Slice inspection](decode/src/mpeg2/inspect.rs) uses the same incoming
+   parameters without replaying pixels. It replaces one complete start-code
+   unit at a time, including the prefix. Other slices keep their opaque byte
+   ranges. The syntax binding distinguishes them from application data and
+   lets the workbench request another page by byte.
    The [MP4 writer](inputs/src/export/mp4.rs) checks whether it can reproduce
    each selected entry before writing a clip. These local descriptions do not
    extend the server transport registry.

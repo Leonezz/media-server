@@ -617,7 +617,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 [MPEG-PS](../analyzer/inputs/src/ingest/mpegps.rs) 优先采用当前节目流映射表（PSM）的编码声明。没有声明时，在重组视频访问单元后按流 ID 确认 AVC 或 HEVC。声明的编码不受支持或缺少可靠依据时，保留视频轨道和原始包，不生成视频样本。`yams-probe info recording.ps --verbose --format json` 可查看流 ID 和限制原因。
 
-[Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、Motion JPEG、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
+[Matroska / WebM](../analyzer/inputs/src/ingest/matroska.rs) 按轨道和块建立索引，支持 AVC、HEVC、VP8、VP9、AV1、MPEG-2 Video、Motion JPEG、ProRes、AAC、Opus、MP3、AC-3 和 E-AC-3 的原始样本。实际预览还取决于配置、样本和解码器能力。用 `yams-probe info recording.mkv --verbose --format json` 可查看轨道号、CodecID、配置状态和预览限制。字幕、未知编码和带内容变换的轨道保留声明及字节范围，可继续检查其他轨道。隐藏帧和负时间视频帧保留在记录中，按时间播放时跳过。
 
 [Ogg](../analyzer/inputs/src/ingest/ogg.rs) 可以查看页、跨页包、逻辑流和 Opus 头，按 48 kHz 的采样位置裁掉预跳过和尾部填充。链式文件的每一段都建立独立轨道。Vorbis、FLAC 等其他映射只提供包和轨道信息。记录必须从逻辑流起始页开始。校验失败、缺页、续包不完整或包超过 16 MiB 时会报错。缺少结束标记但包完整时可打开，`info --verbose --format json` 中的 `eos_page` 为空。
 
@@ -638,7 +638,9 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 MP4 的 `mp4v` 样本项可以承载多种编码。`yams-probe info 文件名 --verbose` 在轨道上展示主样本项 `sample_entry` 和已有的 `esds_object_type_indication`。分析器按每个样本选中的描述项区分 MPEG-2 Video 与 MPEG-4 Visual（Part 2），保留独立的初始化数据范围。Matroska 按 `V_MPEG2` 和 `V_MPEG4/ISO/SP`、`V_MPEG4/ISO/ASP`、`V_MPEG4/ISO/AP` 识别对应声明。
 
 - 用 `yams-probe query records 文件名` 找到记录号，再用 `yams-probe inspect 文件名 --record 记录号` 回查头字段与原始位范围。MPEG-2 可查序列、GOP、图像头和已解析的扩展。MPEG-4 Visual 可查视觉对象、对象层（VOL）、图像组和对象平面（VOP）头。VOP 时钟按该样本开始时及样本内已生效的 VOL 解释。
-- 初始化数据存在时单列为配置记录，样本保留容器时间。切换样本描述、替换配置或遇到损坏记录后，后续 VOP 必须重新获得有效的层参数。缺失上下文、尚不支持的工具、切片或宏块数据保留原始范围。两种编码均可检查头部，尚不提供像素重建、播放预览、裁剪导出和转推。
+- 初始化数据存在时单列为配置记录，样本保留容器时间。切换描述、替换配置或遇到损坏记录后，后续图像必须重新获得有效的序列或对象层参数。仅有头部时仍可检查原始字节和字段。MPEG-4 Visual 暂不提供像素重建。两种编码暂不支持裁剪导出和转推。
+- [MPEG-2 画面](../analyzer/decode/src/mpeg2.rs)　可预览 MP4 和 Matroska 中非可伸缩的 8 位 I、P、B 图像，每个样本须包含一帧或一对互补场。随机定位按解码顺序重建所需参考画面，显示使用容器 PTS。开放 GOP 的前导 B 帧可能依赖上一组。缺少参考画面时会报告错误。用启用 `deep-analysis` 的 `yams-probe video pixel 文件名 --display 0 --xy 0,0` 读取原生分量值，也可查看直方图和导出单帧。暂不提供宏块、运动、已用参考关系和像素依赖查询。
+- [MPEG-2 切片](../analyzer/decode/src/mpeg2/inspect.rs)　启用 `deep-analysis` 后，`yams-probe inspect 文件名 --record 记录号 --layer unit --deep` 默认展开第一片，可加 `--byte 字节偏移` 选择另一片。偏移从该样本的第一个字节算起，包含起始码。可查看片内量化参数、宏块类型、运动码和变换系数的原始位范围。未展开的切片保留字节范围，未校验其内容。
 
 本地读取和裁剪导出有各自的格式限制。Motion JPEG、ProRes 和 E-AC-3 轨道可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。
 

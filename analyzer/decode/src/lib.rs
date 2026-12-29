@@ -15,6 +15,7 @@ mod g722;
 mod intra;
 mod mjpeg;
 mod mp3;
+mod mpeg2;
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod test_planes;
@@ -57,7 +58,7 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
         AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID, HEVC_ID,
-        MJPEG_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
+        MJPEG_ID, MP3_ID, MPEG2_VIDEO_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
     };
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -95,6 +96,13 @@ pub fn playback() -> analyzer_playback::Playback {
             accepts_configuration: None,
             codec: VP9_ID,
             create: || Box::<video::Decoder<vp9::Vp9Decoder>>::default(),
+        },
+        VideoProvider {
+            probes: analyzer_playback::VideoProbes::PreviewOnly,
+            inspect_unit: Some(mpeg2::inspect_unit),
+            accepts_configuration: None,
+            codec: MPEG2_VIDEO_ID,
+            create: || Box::<video::Decoder<mpeg2::Mpeg2Decoder>>::default(),
         },
         VideoProvider {
             probes: analyzer_playback::VideoProbes::Intra,
