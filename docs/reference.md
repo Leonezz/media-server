@@ -734,9 +734,9 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 **AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)按逻辑流分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
 
 - 对 AV2 Annex B、`AV02` IVF 或 AV2 MP4 录制文件，`yams-probe` 和 `yams-analyzer` 可用 `--av2-operating-point X:OPS:INDEX` 选择[操作点](../codec/av2/src/assembly/selection.rs)。X 为 0 至 30 时指定本地操作点集所在的扩展层，31 表示全局操作点集。OPS 是 0 至 15 的集标识，INDEX 是从 0 开始的点序号，最高为 6。选择需要有效的声明和对应的参考链。指定的操作点缺失时会报告错误。比较两份文件时分别使用 `--left-av2-operating-point` 和 `--right-av2-operating-point`。
-- 初始化段与媒体段分开保存时，可用 `yams-probe query displays media.m4s --init init.mp4`，比较时用 `--left-init`、`--right-init`。桌面端同时打开两个文件即可。选层与完整码流选项作用于配对后的输入。阅读原始字段时仍可区分两个文件及各自的偏移。
+- 初始化段与媒体段分开保存时，可用 `yams-probe query displays media.m4s --init init.mp4`，比较时用 `--left-init`、`--right-init`。桌面端可按任意顺序同时打开两个文件。命令行的 `--init` 只能指定初始化段。识别出配对后，选层与完整码流选项作用于组合输入，配对错误会一次性报告。阅读原始字段时仍可区分两个文件及各自的偏移。
 - MP4 选层按输入的 AV2 轨道逐一验证。每次切换样本条目，都从该条目的配置和样本重新取得操作点集。外带声明、带内声明和允许重复的副本均保留实际文件位置。交织的其它轨道不会参与当前轨道的解码。被完全滤掉的样本仍保留原始单元，时钟和随机访问标记按原始样本检查。
-- 选层后，`query pictures` 和 `query displays` 按所选画面编号，JSON 的 `source.av2_operating_point` 标明请求，行内 `av2_operating_point_set` 给出生效声明的单元号和记录号。可用 `inspect --record` 查看被跳过的原始帧头。选层会话只能按原样导出包含所有层的完整源文件。选层可与 `--av2-complete-stream` 合用。
+- 选层后，`query pictures` 和 `query displays` 按所选画面编号，JSON 的 `source.av2_operating_point` 标明请求，行内 `av2_operating_point_set` 给出生效声明的单元号和记录号。可用 `inspect --record` 查看被跳过的原始帧头。选层会话只接受从第一条到最后一条记录的原样导出，保留全部层和轨道。分开保存的 MP4 会按初始化段、媒体段的顺序逐字节复制到同一文件。截取子区间、选轨重封装或转为 Annex B 都会在写出前被拒绝。选层可与 `--av2-complete-stream` 合用。
 - 从多流录制片段开始预览时，各扩展层分别等待自己的随机访问点。已起播的流可以继续输出。等待期间的 OBU 仍可检查。即使等待和起播发生在同一条 IVF 记录内，也按时间单元顺序回放。单流片段可保留缺少历史的画面供诊断，这些画面不能充当后续流的起播依据。
 - 一条指令可触发多幅画面显示。显示已有帧（SEF）可再次显示参考槽中的画面，无需生成第二幅重建图像。遇到历史中断、顺序冲突或不支持的层依赖时停止推导。仅到达文件末尾不会强行输出等待中的画面。
 - [完整码流的最后一批显示](../analyzer/inputs/tests/elementary_video/av2_complete.rs)需要由调用者确认输入完整。对本地 AV2 裸流、`AV02` IVF 或[包含初始化信息和全部样本的 AV2 MP4](../analyzer/inputs/src/ingest/mp4/av2.rs)，给 `yams-probe` 或 `yams-analyzer` 加上 `--av2-complete-stream`。比较两个文件时用 `--left-av2-complete-stream`、`--right-av2-complete-stream` 分别声明。索引检查记录边界、引用历史和输出顺序，遇到截断或无法解析的依赖会中止。要校验实际像素，仍需运行解码检查。

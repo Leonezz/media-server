@@ -167,6 +167,7 @@ impl analyzer_core::RecordingReader for InputOptions {
             (Part::Media, Some(Part::Init)) => (b, a, second, first),
             _ => return Ok(None),
         };
+        observer.paired(path)?;
         init.len().checked_add(media.len()).ok_or_else(|| {
             crate::AnalyzerError::InvalidRange("combined MP4 input too large".into())
         })?;

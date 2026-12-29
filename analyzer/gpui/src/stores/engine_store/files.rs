@@ -235,6 +235,41 @@ fn av2_launch_preserves_the_explicit_end_and_rejects_other_inputs() {
 }
 
 #[test]
+fn paired_av2_launch_reports_the_stream_error_once_in_either_order() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind, build_av2_mp4};
+    let dir = tempfile::tempdir().unwrap();
+    let init = dir.path().join("private-init.mp4");
+    let fragment = dir.path().join("private-fragment.m4s");
+    let bytes = build_av2_mp4(Av2SampleEntryKind::Av02, true);
+    let split = bytes.windows(4).position(|w| w == b"moof").unwrap() - 4;
+    std::fs::write(&init, &bytes[..split]).unwrap();
+    std::fs::write(&fragment, &bytes[split..]).unwrap();
+    let launch = crate::Launch::parse(
+        ["--av2-operating-point", "0:0:0", "file"]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+    )
+    .unwrap();
+    for paths in [[&init, &fragment], [&fragment, &init]] {
+        let batch = load_recordings(
+            &FileRequest::default(),
+            Vec::from(paths.map(Clone::clone)),
+            launch.options,
+        );
+        assert!(batch.sessions.is_empty());
+        assert!(
+            matches!(
+                batch.errors.as_slice(),
+                [(OpenTarget::Pair, error @ analyzer_core::AnalyzerError::InvalidRecord(_))]
+                    if error.public_message().contains("av2.missing_operating_point")
+            ),
+            "{:?}",
+            batch.errors
+        );
+    }
+}
+
+#[test]
 fn vvc_launch_files_apply_the_requested_point_and_keep_failures_explicit() {
     let parse = |args: &[&str]| crate::Launch::parse(args.iter().map(std::ffi::OsString::from));
     let file = "../../codec/vvc/tests/vtm-ols.vvc";

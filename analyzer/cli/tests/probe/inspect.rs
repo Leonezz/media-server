@@ -230,6 +230,17 @@ fn av2_split_mp4_applies_stream_options_to_the_paired_source_on_each_side() {
             1,
         );
         probe(&["info", init, "--init", media, "--av2-complete-stream"], 2);
+        probe(
+            &[
+                "info",
+                init,
+                "--init",
+                media,
+                "--av2-operating-point",
+                "0:0:0",
+            ],
+            2,
+        );
     }
 }
 

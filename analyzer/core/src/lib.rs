@@ -28,7 +28,7 @@ pub use index::references::{
 };
 pub use index::{FrameTime, SourceSpan, WireDirection, WireSegment};
 pub use index::{Navigation, RecordPolicy};
-pub use indexing::{IndexObserver, IndexPhase, RecordingReader};
+pub use indexing::{IndexObserver, IndexPhase, PairSelection, RecordingReader};
 pub mod detect;
 pub mod errors;
 mod evidence;

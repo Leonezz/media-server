@@ -47,13 +47,7 @@ impl Opening {
                     // even though a desktop multi-selection accepts either order.
                     return job
                         .run_pair(reader, init, media)?
-                        .filter(|(_, path, _)| path.as_ref() == Some(media))
-                        .ok_or_else(|| {
-                            AnalyzerError::InvalidRange(
-                                "expected --init with an initialization file and a separate media fragment"
-                                    .into(),
-                            )
-                        });
+                        .ok_or_else(analyzer_core::PairSelection::invalid);
                 }
                 let mut batch = job.run(reader, paths);
                 if let Some((_, error)) = batch.errors.pop() {
@@ -240,6 +234,35 @@ mod tests {
         ));
         assert!(opening.poll().unwrap().is_none());
         opening.close().unwrap();
+    }
+
+    #[test]
+    fn explicit_init_checks_roles_before_the_operating_point() {
+        use analyzer_inputs::{
+            InputOptions,
+            demo::{Av2SampleEntryKind, build_av2_mp4},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let init = dir.path().join("init.mp4");
+        let media = dir.path().join("media.m4s");
+        let data = build_av2_mp4(Av2SampleEntryKind::Au02, true);
+        let split = data.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        std::fs::write(&init, &data[..split]).unwrap();
+        std::fs::write(&media, &data[split..]).unwrap();
+        let options = InputOptions::default()
+            .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap());
+        let mut reversed =
+            Opening::start(TaskId(8), vec![media.clone(), init.clone()], options).unwrap();
+        assert!(matches!(
+            next_event(&mut reversed),
+            Err(Error::Analyze(AnalyzerError::InvalidRange(_)))
+        ));
+        let mut correct = Opening::start(TaskId(9), vec![init, media], options).unwrap();
+        assert!(matches!(
+            next_event(&mut correct),
+            Err(Error::Analyze(error @ AnalyzerError::InvalidRecord(_)))
+                if error.public_message().contains("av2.missing_operating_point")
+        ));
     }
 
     #[test]

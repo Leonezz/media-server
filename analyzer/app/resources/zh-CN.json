@@ -1110,7 +1110,7 @@
   "matrix_negative": "负值",
   "matrix_positive": "正值",
   "metadata_only": "仅元数据",
-  "mp4_pair_failed": "MP4 配对失败，已分别打开",
+  "mp4_pair_failed": "无法配对打开 MP4 初始化段和媒体段",
   "mv_a0": "A0 · 左下",
   "mv_a1": "A1 · 左",
   "mv_angular": "角度",

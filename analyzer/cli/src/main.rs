@@ -423,15 +423,13 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
         .ok_or_else(|| AnalyzerError::InvalidRange("missing input path".to_owned()))?;
     if let Some(init) = &input.init {
         return analyzer_live::Recordings::with_options(&input.options())
-            .pair(init, path, &mut ())?
-            .filter(|(media, _)| *media == path)
+            .pair(
+                init,
+                path,
+                &mut analyzer_core::PairSelection::Explicit(path),
+            )?
             .map(|(_, session)| session)
-            .ok_or_else(|| {
-                AnalyzerError::InvalidRange(
-                    "expected --init with an initialization file and a separate media fragment"
-                        .into(),
-                )
-            });
+            .ok_or_else(analyzer_core::PairSelection::invalid);
     }
     analyzer_live::Recordings::with_options(&input.options()).open(path, &mut ())
 }

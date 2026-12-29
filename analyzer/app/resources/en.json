@@ -1110,7 +1110,7 @@
   "matrix_negative": "Negative",
   "matrix_positive": "Positive",
   "metadata_only": "Metadata only",
-  "mp4_pair_failed": "MP4 pairing failed. Files opened separately.",
+  "mp4_pair_failed": "Could not open the MP4 initialization and media fragments together.",
   "mv_a0": "A0 · below left",
   "mv_a1": "A1 · left",
   "mv_angular": "Angular",

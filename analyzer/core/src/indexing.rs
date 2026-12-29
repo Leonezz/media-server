@@ -28,6 +28,12 @@ pub enum IndexPhase {
 }
 
 pub trait IndexObserver {
+    /// Called as soon as the reader identifies a pair, before indexing its
+    /// combined source. A subsequent error belongs to the pair.
+    fn paired(&mut self, _primary: &Path) -> AnalyzerResult<()> {
+        Ok(())
+    }
+
     fn checkpoint(&mut self, _phase: IndexPhase) -> AnalyzerResult<()> {
         Ok(())
     }
@@ -49,6 +55,34 @@ pub trait IndexObserver {
     }
 }
 impl IndexObserver for () {}
+
+/// A file picker may accept either order. Explicit initialization and
+/// media paths must be checked before any stream-specific selection.
+pub enum PairSelection<'a> {
+    Detect,
+    Explicit(&'a Path),
+    Recognized,
+}
+
+impl PairSelection<'_> {
+    pub fn invalid() -> crate::AnalyzerError {
+        crate::AnalyzerError::InvalidRange(
+            "expected an initialization file followed by a separate media fragment".into(),
+        )
+    }
+}
+
+impl IndexObserver for PairSelection<'_> {
+    fn paired(&mut self, primary: &Path) -> AnalyzerResult<()> {
+        if let Self::Explicit(expected) = *self
+            && primary != expected
+        {
+            return Err(Self::invalid());
+        }
+        *self = Self::Recognized;
+        Ok(())
+    }
+}
 
 /// Selected by the composition root. A negative pair probe leaves both inputs
 /// available for independent opening. A positive probe identifies the primary path.

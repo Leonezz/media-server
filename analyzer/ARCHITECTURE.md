@@ -415,6 +415,10 @@ configuration. A citation alone says nothing about which checks ran.
   reference pictures into the new entry.
   The presentation graph and decoder consume the same selected instructions.
   Only a full copy of the original recording is available for export.
+  The [planner](inputs/src/export/plan.rs) rejects partial ranges and track
+  selection before opening the destination. For a paired MP4 the writer
+  streams the initialization and media sources in that order, including
+  original boxes and samples omitted from playback.
 - **Complete AV2 recordings.** For AV2 Annex B, AV02 IVF or AV2 MP4,
   `--av2-complete-stream` selects [explicit finalization](inputs/src/ingest/elementary.rs).
   Validate the last temporal unit, reference history and pending timecodes

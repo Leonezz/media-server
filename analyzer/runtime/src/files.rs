@@ -9,7 +9,9 @@ use std::{
 };
 
 use analyzer_app::{PreparedSession, TimeTarget};
-use analyzer_core::{AnalysisSession, AnalyzerError, AnalyzerResult, IndexObserver, IndexPhase};
+use analyzer_core::{
+    AnalysisSession, AnalyzerError, AnalyzerResult, IndexObserver, IndexPhase, PairSelection,
+};
 
 use crate::{FileBatch, OpenTarget, OpenedSession};
 
@@ -69,12 +71,22 @@ impl FileRequest {
     }
 
     /// Probe a pair without falling back to opening either file on its own.
-    /// On success the session path identifies the primary file, in either selection order.
+    /// The first path is the initialization file and the second is the expected primary.
     pub fn run_pair(
         &self,
         reader: &dyn analyzer_core::RecordingReader,
         first: &Path,
         second: &Path,
+    ) -> AnalyzerResult<Option<OpenedSession>> {
+        self.try_pair(reader, first, second, &mut PairSelection::Explicit(second))
+    }
+
+    fn try_pair(
+        &self,
+        reader: &dyn analyzer_core::RecordingReader,
+        first: &Path,
+        second: &Path,
+        selection: &mut PairSelection<'_>,
     ) -> AnalyzerResult<Option<OpenedSession>> {
         if self.cancelled() {
             return Err(AnalyzerError::Cancelled);
@@ -83,6 +95,7 @@ impl FileRequest {
             job: self,
             file: 0,
             path: first,
+            selection: Some(selection),
             single: false,
             published: false,
             last: FileProgress::default(),
@@ -112,18 +125,22 @@ impl FileRequest {
         paths: Vec<PathBuf>,
     ) -> FileBatch {
         let mut result = FileBatch::default();
-        let mut pair_error = None;
         if let [first, second] = paths.as_slice() {
             // Non-pairs and individually damaged files go through ordinary
             // opening so a failure never hides a healthy second selection.
-            match self.run_pair(reader, first, second) {
+            let mut selection = PairSelection::Detect;
+            match self.try_pair(reader, first, second, &mut selection) {
                 Ok(Some(session)) => {
                     result.sessions.push(session);
                     return result;
                 }
                 Ok(None) => {}
                 Err(AnalyzerError::Cancelled) => return result,
-                Err(error) => pair_error = Some(error),
+                Err(error) if matches!(selection, PairSelection::Recognized) => {
+                    result.errors.push((OpenTarget::Pair, error));
+                    return result;
+                }
+                Err(_) => {}
             }
         }
         let single = paths.len() == 1;
@@ -135,6 +152,7 @@ impl FileRequest {
                 job: self,
                 file,
                 path: &path,
+                selection: None,
                 single,
                 published: false,
                 last: FileProgress::default(),
@@ -148,13 +166,6 @@ impl FileRequest {
                 Err(error) => result.errors.push((OpenTarget::File(file), error)),
             }
         }
-        // An individually unreadable file already explains the failed probe.
-        // Keep a real pairing failure when the files both opened separately.
-        if result.sessions.len() == 2
-            && let Some(error) = pair_error
-        {
-            result.errors.push((OpenTarget::Pair, error));
-        }
         result
     }
 }
@@ -163,12 +174,20 @@ struct Reader<'a> {
     job: &'a FileRequest,
     file: usize,
     path: &'a Path,
+    selection: Option<&'a mut dyn IndexObserver>,
     single: bool,
     published: bool,
     last: FileProgress,
 }
 
 impl IndexObserver for Reader<'_> {
+    fn paired(&mut self, primary: &Path) -> AnalyzerResult<()> {
+        if let Some(selection) = &mut self.selection {
+            selection.paired(primary)?;
+        }
+        Ok(())
+    }
+
     fn checkpoint(&mut self, phase: IndexPhase) -> AnalyzerResult<()> {
         if self.job.cancelled() {
             return Err(AnalyzerError::Cancelled);
