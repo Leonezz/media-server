@@ -509,7 +509,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
 
 #[cfg(feature = "decode")]
 enum ColPicBindings<'a> {
-    NativeStrps([i32; 2]),
+    NativeStrps(&'a NativeStrps),
     InterLayer(&'a crate::output::VvcSliceReferences<u64>, ColMotion),
 }
 
@@ -542,7 +542,8 @@ fn validate_temporal_field(
         return Err(DecodeError::InconsistentPicture);
     }
     if let Some(ColPicBindings::NativeStrps(pocs)) = refs
-        && (pocs.into_iter().any(|poc| poc >= col_poc) || !field.long_term_pocs().is_empty())
+        && (pocs.iter().flatten().flatten().any(|&poc| poc >= col_poc)
+            || !field.long_term_pocs().is_empty())
     {
         return Err(DecodeError::InconsistentPicture);
     }
@@ -566,7 +567,7 @@ fn validate_temporal_field(
                 // The second list selection is the collocated block's own
                 // reference. Its slot was bound to an exact PU by the plan.
                 if let Some(ColPicBindings::NativeStrps(pocs)) = refs
-                    && (index != 0 || poc != pocs[list])
+                    && pocs[list].get(index as usize).copied().flatten() != Some(poc)
                 {
                     return Err(DecodeError::MissingReference);
                 }
@@ -672,37 +673,46 @@ fn each_native_colpic_slot_must_match_its_own_short_term_poc() {
     cell.pred_flag_l1 = true;
     cell.ref_idx_l0 = 0;
     cell.ref_idx_l1 = 0;
-    field.ref_pocs = vec![(1, 1)];
-    let check = |f: &MotionField, pocs| {
+    let check = |f: &MotionField, pocs: &NativeStrps| {
         validate_temporal_field(f, 2, (4, 4), Some(ColPicBindings::NativeStrps(pocs)))
     };
-    check(&field, [1, 1]).unwrap();
-    field.ref_pocs[0] = (0, 1);
-    check(&field, [0, 1]).unwrap();
-    for wrong in [[1, 0], [0, 0], [1, 1]] {
+    let single = [[Some(0), None], [Some(1), None]];
+    let both = [[Some(0), Some(1)], [Some(1), Some(0)]];
+    field.ref_pocs = vec![(0, 1)];
+    check(&field, &single).unwrap();
+    check(&field, &both).unwrap();
+    for list in [0, 1] {
+        let mut future = both;
+        future[list][1] = Some(2);
         assert!(matches!(
-            check(&field, wrong),
-            Err(DecodeError::MissingReference)
-        ));
-    }
-    for future in [[2, 1], [0, 2]] {
-        assert!(matches!(
-            check(&field, future),
+            check(&field, &future),
             Err(DecodeError::InconsistentPicture)
         ));
-    }
-    for list in [0, 1] {
         let cell = &mut field.field[0];
         cell.ref_idx_l0 = i32::from(list == 0);
         cell.ref_idx_l1 = i32::from(list == 1);
         assert!(matches!(
-            check(&field, [0, 1]),
+            check(&field, &single),
+            Err(DecodeError::MissingReference)
+        ));
+        assert!(matches!(
+            check(&field, &both),
+            Err(DecodeError::MissingReference)
+        ));
+    }
+    field.field[0].ref_idx_l0 = 1;
+    field.ref_pocs[0] = (1, 0);
+    check(&field, &both).unwrap();
+    for invalid in [-1, 2] {
+        field.field[0].ref_idx_l1 = invalid;
+        assert!(matches!(
+            check(&field, &both),
             Err(DecodeError::MissingReference)
         ));
     }
     field.field[0].pred_flag_l1 = false;
     field.ref_pocs[0].1 = i32::MIN;
-    check(&field, [0, 1]).unwrap();
+    check(&field, &both).unwrap();
 }
 
 #[cfg(all(test, feature = "decode"))]
@@ -750,7 +760,7 @@ fn temporal_motion_requires_resolved_per_cell_distances() {
 #[cfg(feature = "decode")]
 use super::{
     Picture,
-    recovery::{Recovery, Stored},
+    recovery::{NativeStrps, Recovery, Stored},
 };
 #[cfg(feature = "decode")]
 use crate::{VvcLayerId, output::VvcLayeredOutputOrder};
@@ -948,7 +958,7 @@ impl LayeredDecoder {
                     field,
                     poc,
                     pu.config().reference_geometry().coded_size(),
-                    col.native_strps.map(ColPicBindings::NativeStrps),
+                    col.native_strps.as_ref().map(ColPicBindings::NativeStrps),
                 )?;
             }
             let picture = recovery.decode(

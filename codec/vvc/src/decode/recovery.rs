@@ -53,13 +53,18 @@ pub(super) struct Recovery {
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
+// The native ColPic path currently admits up to two active STRPs on
+// each list. Preserve their original positions without another DPB copy.
+const NATIVE_STRP_LIMIT: usize = 2;
+pub(super) type NativeStrps = [[Option<i32>; NATIVE_STRP_LIMIT]; 2];
+
 pub(super) struct Stored {
     pub(super) layer_id: VvcLayerId,
     pub(super) picture: ReferencePicture,
     pub(super) origin: [i64; 2],
-    // Original zero-slot POC of each list, checked against the
+    // Original POC of each active slot, checked against the
     // exported field before this local picture is used as ColPic.
-    pub(super) native_strps: Option<[i32; 2]>,
+    pub(super) native_strps: Option<NativeStrps>,
 }
 
 // §§8.3.2 and 8.5.2.12. Record the producing slice's binding.
@@ -67,39 +72,61 @@ pub(super) struct Stored {
 fn native_strps<T, R: Copy + Eq>(
     au: &CodedPicture<'_, T>,
     batch: &VvcOutputBatch<R>,
-) -> Option<[i32; 2]> {
+) -> Option<NativeStrps> {
     if au.config().is_independent_layer() || !super::layered::direct_tools(au) {
         return None;
     }
     let [refs] = batch.references.as_slice() else {
         return None;
     };
-    let [[a], [b]] = refs.lists.each_ref().map(Vec::as_slice) else {
-        return None;
-    };
-    // §7.4.8. ColPic is selected by the producing slice. Its own
-    // two prediction slots can refer to different earlier pictures.
-    let collocated = match au.slices()[0].collocated_reference(au.picture_header()) {
+    let slice = &au.slices()[0];
+    // §7.4.8. The producer's ColPic index is independent of each
+    // block's ref_idx_lX. Check the selected slot with its source ID.
+    let collocated = match slice.collocated_reference(au.picture_header()) {
         None => None,
-        Some((list, 0)) => Some(refs.lists[list][0].source),
-        _ => return None,
+        Some((list, index)) => Some(refs.lists[list].get(index)?.source),
     };
     if refs.collocated != collocated {
         return None;
     }
-    let native = |r: &VvcReferenceBinding<R>| {
-        let VvcReferenceTarget::ShortTerm(past) = r.target else {
+    let mut pocs = NativeStrps::default();
+    for (list, count) in slice.active_counts().into_iter().enumerate() {
+        let entries = &refs.lists[list];
+        // Keep empty lists and inactive tails outside this path.
+        if count == 0 || entries.len() != usize::from(count) {
             return None;
-        };
-        (r.active
-            && past < batch.poc
-            && matches!(r.source, VvcReferenceSource::Picture { poc, .. } if poc == past)
-            && r.scale.is_some_and(|s| !s.constraints_active))
-        .then_some(past)
-    };
-    let pocs = [native(a)?, native(b)?];
-    // Equal POCs in this layer must name the same bound picture.
-    (a == b || (pocs[0] != pocs[1] && a.source.id() != b.source.id())).then_some(pocs)
+        }
+        let slots = pocs[list].get_mut(..entries.len())?;
+        for (index, r) in entries.iter().enumerate() {
+            let (VvcReferenceTarget::ShortTerm(past), VvcReferenceSource::Picture { id, poc }) =
+                (r.target, r.source)
+            else {
+                return None;
+            };
+            if !r.active
+                || past >= batch.poc
+                || past != poc
+                || r.scale.is_none_or(|s| s.constraints_active)
+            {
+                return None;
+            }
+            // §8.3.2 allows repetition. We only accept a shared source
+            // across lists, and only with an identical binding.
+            let aliases = |other: &VvcReferenceBinding<R>| {
+                other.target == r.target || other.source.id() == Some(id)
+            };
+            if entries[..index].iter().any(aliases)
+                || (list == 1
+                    && refs.lists[0]
+                        .iter()
+                        .any(|other| other != r && aliases(other)))
+            {
+                return None;
+            }
+            slots[index] = Some(past);
+        }
+    }
+    Some(pocs)
 }
 
 // Keep this AU's borrowed PUs out of the current layer's DPB.

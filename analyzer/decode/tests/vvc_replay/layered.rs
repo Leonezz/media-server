@@ -1071,6 +1071,45 @@ fn native_sbcol_replay_retains_both_producing_frames_across_rewinds() {
 }
 
 #[test]
+fn native_temporal_replay_resolves_each_lists_second_slot_after_reordering() {
+    for (from_l0, hash, [dx, dy]) in gpm::MULTI_TMVP_VTM {
+        let mut first = None;
+        replay_weighted_upper(
+            &gpm::multi_tmvp_chain(from_l0),
+            hash,
+            |i, _, previous, units| {
+                if i == 5 {
+                    first = previous;
+                } else if i == 8 {
+                    let earlier = first.unwrap();
+                    let recent = previous.unwrap();
+                    let pair = if from_l0 {
+                        [
+                            spatial_vector(recent, 1, 1, -24, 28),
+                            spatial_vector(earlier, 0, 1, 72, -84),
+                        ]
+                    } else {
+                        [
+                            spatial_vector(earlier, 0, 1, -24, 28),
+                            spatial_vector(recent, 1, 1, 48, -56),
+                        ]
+                    };
+                    assert_eq!(
+                        units.at(32, 32).unwrap().motion,
+                        SpatialMotion::Translational(pair)
+                    );
+                } else if i == 11 {
+                    assert_eq!(
+                        units.subblock_at(20, 24).unwrap().vectors,
+                        [spatial_vector(previous.unwrap(), 2, 0, dx, dy), None]
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (

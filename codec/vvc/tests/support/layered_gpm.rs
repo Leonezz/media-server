@@ -772,6 +772,40 @@ pub fn distinct_tmvp_chain(from_l0: bool) -> Vec<u8> {
     data
 }
 
+// VTM 24.0, OLS 2. POC 2 uses both earlier upper pictures on
+// each list in opposite order. ColPic is POC 1 at the selected
+// list's second slot. The last CU uses slot 1 on both lists.
+pub const MULTI_TMVP_VTM: [(bool, &str, [i32; 2]); 2] = [
+    (
+        true,
+        "d5e9757af552594d5f6d41bd6f5d563cb71ab98a697ccc7ba8ba66d9ed7bbb98",
+        [32, -36],
+    ),
+    (
+        false,
+        "98c41e9b8aa5a14b6a3a5364b59e8d633501966abc6f3af51e8356c42d0b2c81",
+        [36, -44],
+    ),
+];
+
+pub fn multi_tmvp_chain(from_l0: bool) -> Vec<u8> {
+    let mut data = shared_tmvp_chain();
+    let [a, b, c, col] = if from_l0 {
+        [0x52, 0x36, 0x5a, 0x4a]
+    } else {
+        [0xca, 0xca, 0x4a, 0x42]
+    };
+    data.splice(
+        1188..1208,
+        [
+            0xd4, 0x26, a, b, c, col, 0x6e, 0x98, 0x49, 0x01, 0x99, 0x81, 0x76, 0x88, 0x1f, 0x60,
+            0x65, 0x40, 0x72, 0x37, 0x80, 0xf5, 0x4d, 0x2f, 0x4e, 0xf4, 0xc8, 0x86, 0x70, 0x32,
+            0x37, 0x1e, 0xce, 0xbd, 0x50,
+        ],
+    );
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();
