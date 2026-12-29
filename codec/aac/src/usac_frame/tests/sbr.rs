@@ -1,7 +1,17 @@
+mod payload;
+
 use super::*;
 
 const PVC: &[u8] = &[0x1b, 0x08, 0x05, 0x59, 0x00];
-const FIRST: &[u8] = &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x1c];
+const FIRST: &[u8] = &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x10, 0x00, 0x00, 0x00];
+
+// Supply the all-zero start values, shortest Huffman codes and absent
+// harmonic flags following the specified controls. The AU length is exact.
+fn zero_levels<const N: usize>(prefix: &[u8]) -> [u8; N] {
+    let mut data = [0; N];
+    data[..prefix.len()].copy_from_slice(prefix);
+    data
+}
 
 fn controls(frame: &UsacFrame) -> &SbrPrefix {
     let FrameElement::Channel { sbr: Some(sbr), .. } = frame.elements.last().unwrap() else {
@@ -35,7 +45,7 @@ fn in_band_tables_use_the_signalled_ratio_and_output_frequency() {
     // distinct modes. The 8:3 analysis bank has 24 bands but k_x is 31.
     let (frame, tree) = checked(
         &[0x1a, 0x08, 0x00, 0x59, 0x00],
-        &[0x80, 0x00, 0x04, 0x0f, 0xc9, 0xe0, 0x1b, 0xc0],
+        &[0x80, 0x00, 0x04, 0x0f, 0xc9, 0xe0, 0x18, 0x00, 0x00, 0x00],
     );
     let spectrum = controls(&frame).spectrum().unwrap();
     let f = &spectrum.frequencies;
@@ -49,7 +59,7 @@ fn in_band_tables_use_the_signalled_ratio_and_output_frequency() {
     span(&tree, "sbr_invf[0].band[2].bs_invf_mode", 52, 54);
     let (frame, tree) = checked(
         &[0x1c, 0x08, 0x00, 0x59, 0x00],
-        &[0x80, 0x00, 0x04, 0x0a, 0xbb, 0xa0, 0xdf],
+        &[0x80, 0x00, 0x04, 0x0a, 0xbb, 0xa0, 0xd0, 0x00, 0x00, 0x00],
     );
     let spectrum = controls(&frame).spectrum().unwrap();
     let f = &spectrum.frequencies;
@@ -100,7 +110,7 @@ fn table_errors_belong_to_the_active_header_or_its_update() {
 fn independent_pvc_uses_the_configured_header_and_explicit_pitch() {
     let (u, t) = checked(PVC, FIRST);
     let s = controls(&u);
-    assert_eq!(s.bits, 21..52);
+    assert_eq!(s.bits, 21..74);
     let h = s.effective_header().unwrap();
     assert_eq!((h.bs_start_freq, h.bs_stop_freq), (5, 9));
     assert!(h.extra1.is_none() && h.extra2.is_none());
@@ -124,21 +134,23 @@ fn independent_pvc_uses_the_configured_header_and_explicit_pitch() {
             sbr_pitch_in_bins: Some(26)
         }))
     );
-    assert_eq!(u.end, FrameEnd::Sbr);
-    assert_eq!(u.elements[0].bits(), 1..52);
-    assert_eq!(u.tail(), 52..56);
+    assert_eq!(u.end, FrameEnd::Aligned);
+    assert_eq!(u.elements[0].bits(), 1..74);
+    assert_eq!(u.tail(), 74..80);
     assert!(t.find_by_path("sbr_info_present").is_none());
     span(&t, "sbr_info.bs_xover_band", 22, 26);
     span(&t, "sbr_info.bs_pvc_mode", 27, 29);
     span(&t, "sbr_use_dflt_header", 29, 30);
     span(&t, "patching[0].sbr_pitch_in_bins", 33, 40);
-    span(&t, "sbr_data", 52, 56);
+    span(&t, "pvc_envelope[0].divMode", 52, 55);
 }
 
 const STEREO: &[u8] = &[0x1b, 0x10, 0x24, 0x59, 0x00];
-const REUSE: &[u8] = &[0x00, 0x00, 0x01, 0x00, 0x00];
-const CHANGE: &[u8] = &[0x00, 0x00, 0x02, 0x11, 0x80, 0x00];
-const FULL: &[u8] = &[0x00, 0x00, 0x03, 0x90, 0x53, 0xf9, 0x6c, 0x00, 0x00];
+const REUSE: &[u8] = &[0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+const CHANGE: &[u8] = &[0x00, 0x00, 0x02, 0x11, 0x80, 0x00, 0x00, 0x00, 0x00];
+const FULL: &[u8] = &[
+    0x00, 0x00, 0x03, 0x90, 0x53, 0xf9, 0x6c, 0x00, 0x00, 0x00, 0x00,
+];
 
 #[test]
 fn dependent_updates_preserve_only_known_fields() {
@@ -163,7 +175,11 @@ fn dependent_updates_preserve_only_known_fields() {
     assert!(tree.find_by_path("sbr_invf[0]").is_none());
 
     let (first, _) = checked(PVC, FIRST);
-    let (amp, _) = after(PVC, &first, &[0, 0, 2, 0x19, 0x80, 0]);
+    let (amp, _) = after(
+        PVC,
+        &first,
+        &[0x00, 0x00, 0x02, 0x19, 0x80, 0x00, 0x00, 0x00, 0x00],
+    );
     assert!(std::sync::Arc::ptr_eq(
         &controls(&first).spectrum().unwrap().frequencies,
         &controls(&amp).spectrum().unwrap().frequencies
@@ -224,7 +240,9 @@ fn explicit_replacement_carries_both_groups_until_another_header() {
             sbr_pitch_in_bins: None
         }))
     );
-    let (changed, _) = after(PVC, &first, CHANGE);
+    // This header has only one noise band, so the same control update
+    // occupies one byte less.
+    let (changed, _) = after(PVC, &first, &CHANGE[..8]);
     assert_eq!(
         controls(&changed).update.parameters().unwrap().header,
         Some(HeaderSource::InBand(h))
@@ -238,12 +256,7 @@ fn explicit_replacement_carries_both_groups_until_another_header() {
 
 #[test]
 fn coupling_selects_one_patching_record_instead_of_two() {
-    let (separate, t) = checked(
-        STEREO,
-        &[
-            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x00, 0x00, 0x00, 0x00,
-        ],
-    );
+    let (separate, t) = checked(STEREO, &zero_levels::<19>(&[0x80, 0, 0, 0, 0, 1, 0x48]));
     assert_eq!(
         controls(&separate).channels,
         SbrChannels::Separate([
@@ -268,10 +281,7 @@ fn coupling_selects_one_patching_record_instead_of_two() {
     );
     span(&t, "sbr_invf[0].band[0].bs_invf_mode", 70, 72);
     span(&t, "sbr_invf[1].band[0].bs_invf_mode", 78, 80);
-    let (coupled, t) = checked(
-        STEREO,
-        &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00],
-    );
+    let (coupled, t) = checked(STEREO, &zero_levels::<15>(&[0x80, 0, 0, 0, 0, 1, 0xa0]));
     assert_eq!(
         controls(&coupled).channels,
         SbrChannels::Coupled(Patching::Harmonic(HarmonicPatching {
@@ -290,7 +300,12 @@ fn coupling_selects_one_patching_record_instead_of_two() {
             .len(),
         1
     );
-    span(&t, "sbr_data", 65, 72);
+    span(
+        &t,
+        "sbr_envelope[0].envelope[0].band[0].bs_env_start_value_level",
+        65,
+        72,
+    );
 }
 
 #[test]
@@ -299,15 +314,30 @@ fn residual_pairs_use_their_sbr_layout_even_with_two_core_channels() {
     // stereo config 3 carries two. Bit 48 changes meaning with the layout.
     let mono = &[0x1b, 0x10, 0x24, 0x59, 0x22, 0x00, 0x04];
     let stereo = &[0x1b, 0x10, 0x24, 0x59, 0x32, 0x00, 0x04];
-    let data = &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00];
-    let (one, t) = checked(mono, data);
+    let (one, t) = checked(
+        mono,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40,
+        ],
+    );
+    assert_eq!(one.end, FrameEnd::Mps);
+    span(&t, "mps_data", 95, 104);
+
     assert_eq!(
         controls(&one).channels,
         SbrChannels::Single(Patching::Conventional)
     );
     span(&t, "patching[0].sbr_patching_mode", 48, 49);
     assert!(t.find_by_path("bs_coupling").is_none());
-    let (two, t) = checked(stereo, data);
+    let (two, t) = checked(
+        stereo,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x05,
+        ],
+    );
+    assert_eq!(two.end, FrameEnd::Mps);
+    span(&t, "mps_data", 117, 120);
     assert!(matches!(controls(&two).channels, SbrChannels::Coupled(_)));
     span(&t, "bs_coupling", 48, 49);
     span(&t, "patching[0].sbr_patching_mode", 49, 50);
@@ -319,13 +349,13 @@ fn pre_roll_replaces_the_active_slot_binding_and_shares_its_tables() {
     // The second child and the outer SCE reuse it.
     let old = &[0x23, 0x08, 0xe6, 0x00, 0x55, 0x90];
     let new = &[0x1b, 0x08, 0xe6, 0x00, 0x55, 0x90];
-    let reuse = &[0x00, 0x00, 0x00, 0x80, 0x00];
+    let reuse = &[0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00];
     let (outer, tree) = checked(
         old,
         &[
-            0x42, 0xec, 0x36, 0x11, 0xcc, 0x00, 0xab, 0x20, 0x40, 0x00, 0xf0, 0x00, 0x00, 0x4f,
-            0x59, 0xaa, 0x61, 0xc0, 0x00, 0xa0, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x40,
-            0x00, 0x00,
+            0x43, 0xac, 0x36, 0x11, 0xcc, 0x00, 0xab, 0x20, 0x40, 0x01, 0x50, 0x00, 0x00, 0x4f,
+            0x59, 0xaa, 0x61, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00,
         ],
     );
     let [first, second] = pre_roll(&outer).access_units.as_slice() else {
@@ -348,7 +378,10 @@ fn pre_roll_replaces_the_active_slot_binding_and_shares_its_tables() {
     let (stale, _) = after(old, &outer, reuse);
     assert_eq!(stale.end, FrameEnd::NeedsPreviousSbrInfo);
     // An explicit replacement with no children cannot inherit an old header.
-    let (before, _) = checked(old, &[0x80, 0x00, 0x02, 0x7a, 0xcd, 0x53, 0x0e]);
+    let (before, _) = checked(
+        old,
+        &[0x80, 0x00, 0x02, 0x7a, 0xcd, 0x53, 0x08, 0x00, 0x00, 0x00],
+    );
     let (cold, _) = after(
         old,
         &before,
@@ -361,10 +394,14 @@ fn pre_roll_replaces_the_active_slot_binding_and_shares_its_tables() {
 
 #[test]
 fn a_partial_frame_cannot_hide_a_changed_slot_or_core_tool() {
-    // The first SCE stops at SBR. The fill slot was never visited.
+    // An info-only update cannot reach the fill slot without a header.
     let with_fill = &[0x1b, 0x08, 0x85, 0x59, 0x30, 0x00];
-    let (short, _) = checked(PVC, FIRST);
-    let (long, _) = checked(with_fill, FIRST);
+    let (short, _) = checked(PVC, CHANGE);
+    let (long, _) = checked(with_fill, CHANGE);
+    assert_eq!(short.end, FrameEnd::NeedsPreviousSbrHeader);
+    let (same, _) = after(with_fill, &long, REUSE);
+    assert_eq!(same.end, FrameEnd::NeedsPreviousSbrHeader);
+
     assert_eq!(short.elements.len(), long.elements.len());
     for (config, previous) in [(with_fill.as_slice(), &short), (PVC, &long)] {
         let (next, tree) = after(config, previous, REUSE);
@@ -433,7 +470,10 @@ fn envelope(frame: &UsacFrame) -> &EnvelopeGrid {
 #[test]
 fn eight_fixed_envelopes_share_one_resolution_and_infer_the_first_flags() {
     // Independent FD core, default SBR header, then FIXFIX 11 1 and 1010101 1.
-    let (frame, t) = checked(ENVELOPE, &[0x80, 0x00, 0x04, 0x13, 0xd5, 0x80, 0x00]);
+    let (frame, t) = checked(
+        ENVELOPE,
+        &zero_levels::<27>(&[0x80, 0x00, 0x04, 0x13, 0xd5, 0x80]),
+    );
     let grid = envelope(&frame);
     assert_eq!(grid.frame_class(), FrameClass::FixFix);
     assert_eq!(grid.fixed_exponent(), Some(3));
@@ -451,12 +491,15 @@ fn eight_fixed_envelopes_share_one_resolution_and_infer_the_first_flags() {
     assert!(t.find_by_path("sbr_dtdf[0].envelope[0]").is_none());
     span(&t, "sbr_dtdf[0].envelope[1].bs_df_env", 33, 34);
     span(&t, "sbr_dtdf[0].noise[1].bs_df_noise", 40, 41);
-    assert_eq!(frame.tail(), 49..56);
+    assert_eq!(frame.tail(), 210..216);
 }
 
 #[test]
 fn variable_grids_keep_wire_order_for_steps_and_time_order_for_resolution() {
-    let (frame, t) = checked(ENVELOPE, &[0x80, 0x00, 0x04, 0x16, 0x8a, 0xd4, 0x00]);
+    let (frame, t) = checked(
+        ENVELOPE,
+        &zero_levels::<15>(&[0x80, 0x00, 0x04, 0x16, 0x8a, 0xd4]),
+    );
     let g = envelope(&frame);
     assert_eq!(g.frame_class(), FrameClass::FixVar);
     assert_eq!(g.leading(), None);
@@ -468,7 +511,10 @@ fn variable_grids_keep_wire_order_for_steps_and_time_order_for_resolution() {
     span(&t, "sbr_grid[0].resolution[2].bs_freq_res", 40, 41);
     span(&t, "sbr_grid[0].resolution[0].bs_freq_res", 42, 43);
 
-    let (frame, t) = checked(ENVELOPE, &[0x80, 0x00, 0x04, 0x1b, 0x84, 0x50, 0x00]);
+    let (frame, t) = checked(
+        ENVELOPE,
+        &zero_levels::<15>(&[0x80, 0x00, 0x04, 0x1b, 0x84, 0x50]),
+    );
     let g = envelope(&frame);
     assert_eq!(g.frame_class(), FrameClass::VarFix);
     assert_eq!(g.leading(), Some((3, &[0, 1][..])));
@@ -477,7 +523,10 @@ fn variable_grids_keep_wire_order_for_steps_and_time_order_for_resolution() {
     assert_eq!((g.pointer(), g.attack(), g.middle()), (Some(0), None, 1));
     span(&t, "sbr_grid[0].resolution[0].bs_freq_res", 40, 41);
 
-    let (frame, t) = checked(ENVELOPE, &[0x80, 0x00, 0x04, 0x1d, 0x99, 0x18, 0xac, 0x00]);
+    let (frame, t) = checked(
+        ENVELOPE,
+        &zero_levels::<18>(&[0x80, 0x00, 0x04, 0x1d, 0x99, 0x18, 0xac]),
+    );
     let g = envelope(&frame);
     assert_eq!(g.frame_class(), FrameClass::VarVar);
     assert_eq!(g.leading(), Some((1, &[1][..])));
@@ -487,14 +536,14 @@ fn variable_grids_keep_wire_order_for_steps_and_time_order_for_resolution() {
     span(&t, "sbr_grid[0].relative[0].bs_rel_bord_0", 38, 40);
     span(&t, "sbr_grid[0].relative[1].bs_rel_bord_1", 40, 42);
     span(&t, "sbr_grid[0].bs_pointer", 44, 47);
-    assert_eq!(frame.tail(), 63..64);
+    assert_eq!(frame.tail(), 138..144);
 }
 
 #[test]
 fn a_coupled_pair_shares_the_grid_but_signals_both_sets_of_directions() {
     let (frame, t) = checked(
         STEREO,
-        &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa1, 0xc8, 0x00],
+        &zero_levels::<27>(&[0x80, 0, 0, 0, 0, 1, 0xa1, 0xc8]),
     );
     let s = timing(&frame);
     assert_eq!(s.grids.len(), 1);
@@ -509,9 +558,7 @@ fn a_coupled_pair_shares_the_grid_but_signals_both_sets_of_directions() {
 
     let (frame, t) = checked(
         STEREO,
-        &[
-            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x00, 0x16, 0xc0, 0x00, 0x00,
-        ],
+        &zero_levels::<34>(&[0x80, 0, 0, 0, 0, 1, 0x48, 0, 0x16, 0xc0]),
     );
     let s = timing(&frame);
     assert_eq!(s.grids.len(), 2);
@@ -529,7 +576,7 @@ fn pvc_trailing_codes_are_self_delimiting_and_limit_the_next_split() {
         (10, PvcLength::Two, 18, 3),
         (12, PvcLength::Three, 19, 3),
     ] {
-        let mut bytes = FIRST.to_vec();
+        let mut bytes = [0x80, 0, 4, 0xf5, 0x9a, 0, 0, 0, 0];
         bytes[5] = last;
         let (frame, t) = checked(PVC, &bytes);
         let SbrGrid::Pvc(grid) = &timing(&frame).grids[0] else {
@@ -540,11 +587,15 @@ fn pvc_trailing_codes_are_self_delimiting_and_limit_the_next_split() {
         assert_eq!(timing(&frame).grids[0].envelope_count(), 1);
         assert!(timing(&frame).coding[0].envelope().is_empty());
         assert_eq!(timing(&frame).coding[0].noise(), &[false]);
-        assert_eq!(frame.tail(), 50 + width..56);
+        assert_eq!(frame.tail(), 69 + width..72);
     }
 
-    let (previous, _) = checked(PVC, &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0x0c, 0x00]);
-    let (frame, t) = after(PVC, &previous, &[0x00, 0x00, 0x01, 0x4b, 0x80, 0x00]);
+    let (previous, _) = checked(PVC, &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0x0c, 0x00, 0x00, 0x00]);
+    let (frame, t) = after(
+        PVC,
+        &previous,
+        &[0x00, 0x00, 0x01, 0x4b, 0x80, 0x00, 0x00, 0x00],
+    );
     let SbrGrid::Pvc(grid) = &timing(&frame).grids[0] else {
         panic!()
     };
@@ -573,7 +624,7 @@ fn only_a_missing_pvc_choice_stops_before_the_grid() {
     assert!(controls(&frame).timing().is_none());
     assert!(t.find_by_path("previous_sbr_info_missing").is_some());
     assert!(t.find_by_path("sbr_grid[0]").is_none());
-    span(&t, "sbr_data", 24, 40);
+    span(&t, "sbr_data", 24, 56);
     let (frame, t) = checked(&[0x1b, 0x08, 0x04, 0x59, 0x00], REUSE);
     assert_eq!(frame.end, FrameEnd::NeedsPreviousSbrHeader);
     assert!(t.find_by_path("previous_sbr_info_missing").is_none());

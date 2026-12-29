@@ -22,7 +22,8 @@ use wire_codec::{
 
 pub use crate::mpeg4_configuration::sbr_header::SbrFrequencies;
 pub use crate::sbr::{
-    DifferentialCoding, EnvelopeGrid, FrameClass, InverseFilterMode, InverseFiltering,
+    DifferentialCoding, EnvelopeBalance, EnvelopeGrid, EnvelopeLevel, FrameClass, Harmonics,
+    InverseFilterMode, InverseFiltering, NoiseBalance, NoiseLevel, SbrScaleFactors, SbrStart,
 };
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
@@ -45,8 +46,9 @@ pub use lpd::{
 };
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use sbr::{
-    HarmonicPatching, HeaderSource, Patching, PvcGrid, PvcLength, PvcMode, SbrChannels, SbrGrid,
-    SbrHeader, SbrInfo, SbrParameters, SbrPrefix, SbrProgress, SbrSpectralData, SbrTiming,
+    EnvelopeData, HarmonicPatching, HeaderSource, InterTesMode, Patching, PvcDivision, PvcEnvelope,
+    PvcGrid, PvcLength, PvcMode, PvcSegment, SbrChannels, SbrEnvelope, SbrGrid, SbrHeader, SbrInfo,
+    SbrParameters, SbrPayload, SbrPrefix, SbrProgress, SbrSinusoids, SbrSpectralData, SbrTiming,
     SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
@@ -95,7 +97,7 @@ pub enum FrameEnd {
     NeedsPreviousWindow,
     NeedsPreviousSbrInfo,
     NeedsPreviousSbrHeader,
-    Sbr,
+    Mps,
 }
 
 /// All bit ranges, including pre-roll children, are in outer AU coordinates.
@@ -103,7 +105,7 @@ pub enum FrameEnd {
 #[wire(name = "usac_frame", spec = media_standards::ISO_23003_3_2020, syntax = "Table 21", semantics = "6.2.2")]
 #[wire_scope(bits, local, doc = "One bounded USAC access unit.")]
 #[wire_scope(core, doc = "Core channel data in this element.")]
-#[wire_scope(usac_sbr_data, doc = "In-band SBR controls after this core.")]
+#[wire_scope(usac_sbr_data, doc = "SBR channel data after this core.")]
 #[wire_scope(extension, doc = "Configured extension, including its presence flag.")]
 #[wire_transient(
     byte_alignment,
@@ -115,6 +117,7 @@ pub enum FrameEnd {
     doc = "Unresolved arithmetic data and the rest of the access unit."
 )]
 #[wire_opaque(sbr_data, doc = "Unresolved SBR payload and subsequent elements.")]
+#[wire_opaque(mps_data, doc = "MPEG Surround payload and subsequent elements.")]
 pub struct UsacFrame {
     /// The entire bounded access unit.
     #[wire(skip)]
@@ -208,14 +211,18 @@ impl UsacFrame {
                 FrameElement::Channel { core, .. } if !core.element.is_complete() => {
                     Some((FrameEnd::NeedsPreviousWindow, f.coded_data))
                 }
-                FrameElement::Channel { sbr: Some(sbr), .. } => {
-                    let reason = match &sbr.progress {
-                        SbrProgress::NeedsPreviousInfo => FrameEnd::NeedsPreviousSbrInfo,
-                        SbrProgress::NeedsPreviousHeader(_) => FrameEnd::NeedsPreviousSbrHeader,
-                        SbrProgress::Spectral(_) => FrameEnd::Sbr,
-                    };
-                    Some((reason, f.sbr_data))
-                }
+                FrameElement::Channel { sbr: Some(sbr), .. } => match &sbr.progress {
+                    SbrProgress::NeedsPreviousInfo => {
+                        Some((FrameEnd::NeedsPreviousSbrInfo, f.sbr_data))
+                    }
+                    SbrProgress::NeedsPreviousHeader(_) => {
+                        Some((FrameEnd::NeedsPreviousSbrHeader, f.sbr_data))
+                    }
+                    SbrProgress::Spectral(_) if sbr.slot.has_mps() => {
+                        Some((FrameEnd::Mps, f.mps_data))
+                    }
+                    SbrProgress::Spectral(_) => None,
+                },
                 _ => None,
             };
             elements.push(entry);

@@ -1,7 +1,7 @@
 //! The number of grids and the number of differential flag sets differ
 //! in a coupled pair. Do not duplicate its shared grid in the syntax tree.
 use super::{
-    AACCodecError, AACCodecResult, PvcMode, SbrChannels, SbrPrefix, SbrSlot, SbrUpdate, Usac,
+    AACCodecError, AACCodecResult, PvcMode, SbrChannels, SbrContext, SbrPrefix, SbrUpdate, Usac,
 };
 use crate::sbr::{DifferentialCoding, DifferentialLayout, EnvelopeGrid, GridFormat, USAC_SLOTS};
 use wire_codec::{InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
@@ -151,12 +151,15 @@ pub struct SbrTiming {
 impl SbrTiming {
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
-        slot: SbrSlot,
+        context: SbrContext<'_>,
         update: SbrUpdate,
         channels: SbrChannels,
-        independent: bool,
-        previous: Option<&SbrPrefix>,
     ) -> AACCodecResult<Option<Self>> {
+        let SbrContext {
+            slot,
+            independent,
+            previous,
+        } = context;
         let f = &Self::F;
         let (n_grids, n_channels) = match channels {
             SbrChannels::Single(_) => (1, 1),

@@ -1,6 +1,6 @@
 //! SBR time grids (Table 4.69) expressed in analysis QMF time slots.
 
-use crate::sbr::{EnvelopeGrid, FrameClass, GridFormat, MAX_AAC_FIXED, SbrInput, fixed_borders};
+use crate::sbr::{EnvelopeGrid, GridFormat, MAX_AAC_FIXED, SbrInput, fixed_borders};
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 use super::{DecodeError, Input};
@@ -138,7 +138,7 @@ impl Grid {
         Ok(Self {
             ld: None,
             borders,
-            coarse: coarse && !(raw.frame_class() == FrameClass::FixFix && high.len() == 1),
+            coarse: raw.coarse_amplitude(coarse),
             high,
             attack: raw.attack(),
             middle: raw.middle(),

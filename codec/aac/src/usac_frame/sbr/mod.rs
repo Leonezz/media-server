@@ -3,8 +3,12 @@
 //! of the number of core channels and the final speaker layout.
 mod grid;
 mod header;
+mod levels;
+mod pvc;
 pub use grid::{PvcGrid, PvcLength, SbrGrid, SbrTiming};
 pub use header::{HeaderSource, PvcMode, SbrHeader, SbrInfo, SbrParameters, SbrUpdate};
+pub use levels::{EnvelopeData, InterTesMode, SbrEnvelope, SbrPayload, SbrSinusoids};
+pub use pvc::{PvcDivision, PvcEnvelope, PvcSegment};
 
 use super::{AACCodecError, AACCodecResult, ChannelSlot, position};
 use crate::{
@@ -54,6 +58,10 @@ impl SbrSlot {
         match self {
             Self::Single(c) | Self::Pair(c, _) => c,
         }
+    }
+
+    pub(super) fn has_mps(self) -> bool {
+        matches!(self, Self::Pair(_, stereo) if stereo != StereoConfig::Regular)
     }
 
     fn stereo(self) -> bool {
@@ -134,6 +142,13 @@ pub struct SbrPrefix {
     pub progress: SbrProgress,
 }
 
+#[derive(Clone, Copy)]
+struct SbrContext<'a> {
+    slot: SbrSlot,
+    independent: bool,
+    previous: Option<&'a SbrPrefix>,
+}
+
 impl SbrPrefix {
     pub fn timing(&self) -> Option<&SbrTiming> {
         match &self.progress {
@@ -188,8 +203,13 @@ impl SbrPrefix {
         } else {
             SbrChannels::Separate([Self::patching(b, config, 0)?, Self::patching(b, config, 1)?])
         };
-        let timing = SbrTiming::read(b, slot, update, channels, independent, previous)?;
-        let progress = SbrProgress::read(b, timing, frequencies)?;
+        let context = SbrContext {
+            slot,
+            independent,
+            previous,
+        };
+        let timing = SbrTiming::read(b, context, update, channels)?;
+        let progress = SbrProgress::read(b, context, update, timing, frequencies)?;
         Ok(Self {
             progress,
             bits: start..position(b, end),
@@ -225,11 +245,15 @@ pub struct SbrSpectralData {
     /// Inverse filtering modes for one or two SBR grids.
     #[wire(rename = "sbr_invf")]
     pub inverse_filtering: Vec<InverseFiltering>,
+    #[wire(skip)]
+    pub payload: SbrPayload,
 }
 
 impl SbrProgress {
     fn read(
         b: &mut impl MsbBitCursor,
+        context: SbrContext<'_>,
+        update: SbrUpdate,
         timing: Option<SbrTiming>,
         frequencies: Option<Arc<SbrFrequencies>>,
     ) -> AACCodecResult<Self> {
@@ -237,7 +261,7 @@ impl SbrProgress {
             return Ok(Self::NeedsPreviousInfo);
         };
         let f = &SbrSpectralData::F;
-        let Some(frequencies) = frequencies else {
+        let (Some(frequencies), Some(params)) = (frequencies, update.parameters()) else {
             b.computed(f.previous_sbr_header_missing, || {
                 (SyntaxValue::Bool(true), None)
             });
@@ -249,10 +273,12 @@ impl SbrProgress {
                 InverseFiltering::read(b, &mut Usac, &frequencies)
             })?);
         }
+        let payload = SbrPayload::read(b, context, params.info, &timing, &frequencies)?;
         Ok(Self::Spectral(SbrSpectralData {
             timing,
             frequencies,
             inverse_filtering,
+            payload,
         }))
     }
 }

@@ -1,15 +1,17 @@
 //! Tables 4.62–4.74. The enclosing FIL or ELD block and its extensions own a
 //! bit budget. Entropy decoding never borrows a bit from a later element.
 
-use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
+use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
 use super::{
     DecodeError, Grid, Input, Packet, Payload, PendingSbr, SbrHeader, SbrHeaderSource, SbrStartup,
-    tables::DELTAS,
 };
 use crate::{
     decode::SbrReference,
-    sbr::{DifferentialCoding, DifferentialLayout, InverseFiltering},
+    sbr::{
+        BandCoding, DifferentialCoding, DifferentialLayout, Harmonics, InverseFiltering,
+        SbrScaleFactors, ScaleKind, scale_order,
+    },
 };
 
 /// Syntax elements of sbr_extension_data() and nested SBR channel, envelope, noise, sinusoidal, and extension blocks.
@@ -77,42 +79,12 @@ use crate::{
     doc = "Inverse filtering modes per noise-floor band (sbr_invf()) for one SBR channel."
 )]
 #[wire_scope(
-    band,
-    doc = "One frequency band inside sbr_envelope, sbr_noise, or sbr_sinusoidal_coding."
-)]
-#[wire_scope(
     sbr_envelope,
     doc = "Huffman- and DPCM-coded SBR spectral envelope scalefactors (sbr_envelope())."
 )]
 #[wire_scope(
     sbr_noise,
     doc = "Huffman- and DPCM-coded SBR noise-floor level scalefactors (sbr_noise())."
-)]
-#[wire_transient(
-    bs_env_start_value_level,
-    doc = "6-bit (3 dB) or 7-bit (1.5 dB) initial absolute envelope level for frequency-differential band 0."
-)]
-#[wire_transient(
-    bs_env_start_value_balance,
-    doc = "5-bit (3 dB) or 6-bit (1.5 dB) initial absolute coupled-channel envelope balance (scaled by 2) for band 0."
-)]
-#[wire_transient(
-    bs_noise_start_value_level,
-    doc = "5-bit initial absolute noise-floor level for frequency-differential band 0."
-)]
-#[wire_transient(
-    bs_noise_start_value_balance,
-    doc = "5-bit initial absolute coupled-channel noise-floor balance (scaled by 2) for band 0."
-)]
-#[wire_transient(
-    bs_codeword,
-    binary,
-    doc = "Huffman codeword from the selected SBR time/frequency level/balance table encoding a centered signed delta."
-)]
-#[wire_computed(
-    delta,
-    clause = "4.6.18",
-    doc = "Signed Huffman-decoded differential step (centered around 0) from bs_codeword before applying the balance multiplier (2x for coupled balance, 1x for level)."
 )]
 #[wire_computed(
     scalefactor,
@@ -122,14 +94,6 @@ use crate::{
 #[wire_scope(
     sbr_sinusoidal_coding,
     doc = "Optional additional missing-harmonic sine flags per high-resolution band (sbr_sinusoidal_coding())."
-)]
-#[wire_transient(
-    bs_add_harmonic_flag,
-    doc = "1-bit flag indicating per-band additional sinusoidal flags follow."
-)]
-#[wire_transient(
-    bs_add_harmonic,
-    doc = "1-bit flag enabling an additional synthesized sine component in this high-resolution SBR band."
 )]
 #[wire_transient(
     bs_extended_data,
@@ -338,20 +302,14 @@ fn read_payload(
             })?
         };
     }
-    // In coupling mode the level channel is completed before either
-    // balance grid. Otherwise both envelopes precede both noise grids.
-    for step in 0..2 * count {
-        let (index, noise) = if coupled {
-            (step / 2, step % 2 == 1)
-        } else {
-            (step % count, step >= count)
-        };
+    for (index, kind) in scale_order(count, coupled) {
+        let noise = kind == ScaleKind::Noise;
         let scope = if noise { f.sbr_noise } else { f.sbr_envelope };
         b.scope_indexed(scope, index as u32, |b| {
             let packet = &mut channels[index];
             let dt = &flags[index];
             let flags = if noise { dt.noise() } else { dt.envelope() };
-            let coding = Coding::new(packet.grid.coarse, coupled && index == 1, noise);
+            let coding = Coding::new(packet.grid.coarse, coupled && index == 1, kind);
             let rows = coding.read(b, r, flags, packet, previous(index))?;
             if noise {
                 packet.floors = rows;
@@ -363,13 +321,9 @@ fn read_payload(
     }
     for (i, ch) in channels.iter_mut().enumerate() {
         b.scope_indexed(f.sbr_sinusoidal_coding, i as u32, |b| {
-            let present = r.flag(b, f.bs_add_harmonic_flag)?;
-            for k in 0..bands.frequencies().grid(true).len() - 1 {
-                ch.harmonics.push(
-                    present
-                        && b.scope_indexed(f.band, k as u32, |b| r.flag(b, f.bs_add_harmonic))?,
-                );
-            }
+            let count = bands.frequencies().grid(true).len() - 1;
+            ch.harmonics = Harmonics::read(b, r, count)?
+                .map_or_else(|| vec![false; count], |v| v.bs_add_harmonic);
             Ok::<_, DecodeError>(())
         })?;
     }
@@ -461,46 +415,23 @@ fn extension(
 }
 
 struct Coding {
-    absolute: FieldSpec,
-    width: u32,
-    books: [usize; 2],
+    syntax: BandCoding,
     multiplier: i16,
     max: i16,
     noise: bool,
 }
 
 impl Coding {
-    fn new(coarse: bool, balance: bool, noise: bool) -> Self {
-        let f = &Fields::F;
-        let absolute = match (noise, balance) {
-            (true, true) => f.bs_noise_start_value_balance,
-            (true, false) => f.bs_noise_start_value_level,
-            (false, true) => f.bs_env_start_value_balance,
-            (false, false) => f.bs_env_start_value_level,
-        };
-        let time = 4 * usize::from(coarse || noise) + 2 * usize::from(balance);
+    fn new(coarse: bool, balance: bool, kind: ScaleKind) -> Self {
+        let noise = kind == ScaleKind::Noise;
         Self {
-            absolute,
-            width: if noise {
-                5
-            } else {
-                7 - u32::from(coarse) - u32::from(balance)
-            },
-            books: [
-                time + 1,
-                if noise {
-                    8 + usize::from(balance)
-                } else {
-                    time
-                },
-            ],
+            syntax: BandCoding::new(kind, balance, coarse),
             multiplier: if balance { 2 } else { 1 },
-            max: if noise {
-                if balance { 24 } else { 30 }
-            } else if coarse {
-                63
-            } else {
-                127
+            max: match kind {
+                ScaleKind::Noise if balance => 24,
+                ScaleKind::Noise => 30,
+                ScaleKind::Envelope if coarse => 63,
+                ScaleKind::Envelope => 127,
             },
             noise,
         }
@@ -516,6 +447,7 @@ impl Coding {
     ) -> Result<Vec<Vec<i16>>, DecodeError> {
         let f = &Fields::F;
         let mut rows: Vec<Vec<i16>> = Vec::with_capacity(flags.len());
+        let sf = &SbrScaleFactors::F;
         let scope = if self.noise { f.noise } else { f.envelope };
         for (i, &time) in flags.iter().enumerate() {
             let grid = if self.noise {
@@ -526,10 +458,10 @@ impl Coding {
             let row = b.scope_indexed(scope, i as u32, |b| {
                 let mut row = Vec::with_capacity(grid.len() - 1);
                 for (k, &edge) in grid[..grid.len() - 1].iter().enumerate() {
-                    let value = b.scope_indexed(f.band, k as u32, |b| {
+                    let value = b.scope_indexed(sf.band, k as u32, |b| {
                         let start = r.pos;
                         let value = if k == 0 && !time {
-                            i16::from(r.read(b, self.absolute, self.width)?) * self.multiplier
+                            i16::from(self.syntax.read_start(b, r)?.value()) * self.multiplier
                         } else {
                             let predictor = if time {
                                 let (prior, values, j) = if i != 0 {
@@ -537,7 +469,7 @@ impl Coding {
                                 } else {
                                     let Some(packet) = previous else {
                                         return Err(b.field_error(
-                                            f.bs_codeword,
+                                            sf.bs_codeword,
                                             DecodeError::MissingHeader {
                                                 bit: start,
                                                 reference: SbrReference::Envelope,
@@ -558,23 +490,23 @@ impl Coding {
                                 };
                                 let index = borders.partition_point(|&x| x <= edge);
                                 if index == 0 || index > values.len() {
-                                    return Err(r.invalid(b, f.bs_codeword, start, edge));
+                                    return Err(r.invalid(b, sf.bs_codeword, start, edge));
                                 }
                                 values[index - 1]
                             } else {
                                 row[k - 1]
                             };
-                            let book = &DELTAS[self.books[usize::from(time)]];
+                            let book = self.syntax.book(time);
                             let (delta, width) = book.centered(r.lookahead());
-                            r.bits(b, f.bs_codeword, width)?;
-                            b.computed(f.delta, || (SyntaxValue::Int(delta.into()), None));
+                            r.bits(b, sf.bs_codeword, width)?;
+                            SbrScaleFactors::record_delta(b, delta);
                             predictor + self.multiplier * delta
                         };
                         if !(0..=self.max).contains(&value) || value % self.multiplier != 0 {
                             let field = if k == 0 && !time {
-                                self.absolute
+                                self.syntax.start_field()
                             } else {
-                                f.bs_codeword
+                                sf.bs_codeword
                             };
                             return Err(r.invalid(b, field, start, value));
                         }

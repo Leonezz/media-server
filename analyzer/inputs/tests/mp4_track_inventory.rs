@@ -2857,7 +2857,7 @@ fn a_cold_dependent_usac_sample_retains_its_clock_and_undecoded_spectrum() {
 }
 
 #[test]
-fn usac_sbr_controls_keep_sample_offsets_and_isolate_a_bad_pvc_mode() {
+fn usac_sbr_payload_keeps_sample_offsets_and_isolates_a_bad_pvc_mode() {
     use wire_codec::{BitHit, BitPos, NodeStatus};
     // A 48 kHz mono, 2:1 SBR ASC and a zero-band FD core followed by
     // a libxaac PVC mode 2 payload. Its in-band header ends at bit 45.
@@ -2896,7 +2896,19 @@ fn usac_sbr_controls_keep_sample_offsets_and_isolate_a_bad_pvc_mode() {
             ("sbr_grid[0].bs_var_len_hf", 59, 60),
             ("sbr_invf[0].band[0].bs_invf_mode", 60, 62),
             ("sbr_invf[0].band[1].bs_invf_mode", 62, 64),
-            ("sbr_data", 64, 96),
+            ("pvc_envelope[0].divMode", 64, 67),
+            ("pvc_envelope[0].nsMode", 67, 68),
+            ("pvc_envelope[0].segment[0].pvcID", 68, 75),
+            ("pvc_envelope[0].segment[1].grid_info", 75, 76),
+            ("pvc_envelope[0].segment[1].pvcID", 76, 83),
+            (
+                "sbr_noise[0].noise[0].band[0].bs_noise_start_value_level",
+                83,
+                88,
+            ),
+            ("sbr_noise[0].noise[0].band[1].bs_codeword", 88, 89),
+            ("sbr_sinusoidal_coding[0].bs_add_harmonic_flag", 89, 90),
+            ("byte_alignment", 90, 96),
         ] {
             let n = view.tree.find_by_path(field).unwrap();
             let pos = BitPos::from_total_bits(0, start);

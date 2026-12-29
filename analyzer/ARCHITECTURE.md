@@ -1359,8 +1359,13 @@ before the grid. A known grid without a prior header stops before inverse
 filtering. With a known header, the codec derives the master, high, low and
 noise tables for 2:1, 8:3 or 4:1 and reads one inverse filtering mode per
 noise band. Coupled channels share one set. A rate change invalidates
-previous tables. The remaining range starts with the envelope payload
-and includes any MPS data and later slots.
+previous tables. Both readers use the same Huffman books and channel
+ordering for envelope and noise levels. Inspection retains transmitted
+indices and signed deltas before prediction, along with inter-TES modes
+and harmonic flags. A PVC vector replaces the ordinary envelopes. Its
+leading IDs remain unknown when their predecessor is unavailable.
+After the harmonic data the reader resumes at the next element, except
+when the stereo configuration introduces an unresolved MPS payload.
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.

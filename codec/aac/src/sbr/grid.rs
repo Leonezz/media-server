@@ -113,6 +113,12 @@ pub struct EnvelopeGrid {
 }
 
 impl EnvelopeGrid {
+    // A single FIXFIX envelope always uses 1.5 dB resolution in normal SBR.
+    pub(crate) fn coarse_amplitude(&self, signalled: bool) -> bool {
+        signalled
+            && !(self.frame_class() == FrameClass::FixFix && self.high_resolution().len() == 1)
+    }
+
     pub fn frame_class(&self) -> FrameClass {
         self.bs_frame_class
     }

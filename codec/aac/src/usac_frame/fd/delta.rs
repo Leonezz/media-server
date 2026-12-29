@@ -5,16 +5,8 @@ use wire_codec::{FieldSpec, MsbBitCursor, SyntaxValue, WireSchema};
 use super::{AACCodecError, AACCodecResult, IcsInfo};
 use crate::codebook::SCALE_FACTOR;
 
-/// Zeroes in an incomplete prefix only select the tentative code width.
-/// The field read must consume that width inside the current AU.
-fn symbol(b: &impl MsbBitCursor) -> AACCodecResult<(i16, u32)> {
-    let available = b.available_bits_up_to(u32::BITS as usize) as u32;
-    let word = b.peek_bits(available)? << (u32::BITS - available);
-    Ok(SCALE_FACTOR.centered(word as u32))
-}
-
 pub(super) fn prediction_delta(b: &mut impl MsbBitCursor, field: FieldSpec) -> AACCodecResult<i16> {
-    let (value, width) = symbol(b)?;
+    let (value, width) = SCALE_FACTOR.peek_centered(b)?;
     b.bits(field, width)?;
     Ok(-value)
 }
@@ -63,7 +55,7 @@ impl ScaleFactorGroup {
         let mut deltas = Vec::with_capacity(end.saturating_sub(first).into());
         for band in first..end {
             let delta = b.scope_indexed(f.sfb, band.into(), |b| {
-                let (delta, width) = symbol(b)?;
+                let (delta, width) = SCALE_FACTOR.peek_centered(b)?;
                 *current = b.try_map_bits(f.hcod_sf, width, |_| {
                     u8::try_from(i16::from(*current) + delta).map_err(|_| {
                         AACCodecError::InvalidSyntax("USAC scalefactor outside 0..=255")
