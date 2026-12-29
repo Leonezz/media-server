@@ -1577,6 +1577,53 @@ mod tests {
     }
 
     #[test]
+    fn sub_bits_focus_keeps_the_full_failed_row_after_recovery() {
+        // Row 3 is the second row on the requested page. It either reads
+        // past a failed child or retries in a shorter window before failing.
+        for retry in [false, true] {
+            let options = InspectOptions::default()
+                .with_table_inline_limit(1)
+                .with_table_selection(TableSelection::containing_byte(4, 2));
+            let mut c = InspectByteReader::new_root_with_options(
+                DemoTable::SCHEMA.root,
+                Bytes::from_static(&[1, 2, 3, 4, 5]),
+                options,
+            );
+            let f = SubScopeTest::F;
+            let mut values = Vec::new();
+            let result = c.msb_bits(f.bits, 5, |b| {
+                b.extend_table(DemoTable::F.entries, 0..4, &mut values, |b, index| {
+                    if index < 3 {
+                        return b.u8_bits(DemoTableEntry::F.id, 8);
+                    }
+                    if retry {
+                        b.sub_bits(f.outer, 16, |b| b.bits(f.field, 17))
+                            .unwrap_err();
+                    }
+                    b.sub_bits(f.sub, 4, |b| b.bits(f.field, 5)).unwrap_err();
+                    if !retry {
+                        b.u16_bits(f.field, 16)?;
+                    }
+                    Err(WireCodecError::InvalidData("bad recovered row"))
+                })
+            });
+            let report = c.finish(result);
+            assert!(report.parsed.is_err());
+            assert_eq!(values, [1, 2, 3]);
+            assert!(report.tree.find_by_path("bits.entries[2].id").is_some());
+            assert_eq!(
+                report
+                    .tree
+                    .find_by_path("bits.entries[3]")
+                    .unwrap()
+                    .span
+                    .end,
+                BitPos::from_byte(5)
+            );
+        }
+    }
+
+    #[test]
     fn sub_bits_keeps_partial_final_rows_in_folded_and_focused_tables() {
         fn read(c: &mut impl ByteCursor, values: &mut Vec<u8>) -> crate::WireCodecResult<()> {
             c.msb_bits(SubScopeTest::F.bits, 3, |b| {

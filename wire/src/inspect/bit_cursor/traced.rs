@@ -93,7 +93,8 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         if self.options.is_none() {
             let result = read_fn(&mut self.source);
             if matches!(result, Err(WireCodecError::UnexpectedEof { .. })) {
-                self.truncated_end = Some(self.source.eof_pos(self.base_byte).0);
+                let end = self.source.wire_end(self.base_byte);
+                self.truncated_end = self.truncated_end.max(Some(end));
             }
             return result.map(|val| (val, BitSpan::default()));
         }
@@ -711,7 +712,7 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
                 probe.truncated_end = None;
                 let row = read(&mut probe, index, &mut probe_history, &mut scratch);
                 let end = match (&row, probe.truncated_end) {
-                    (Err(_), Some(end)) => end,
+                    (Err(_), Some(end)) => end.max(probe.current_pos()),
                     _ => probe.current_pos(),
                 };
                 if start < end && BitPos::from_byte(byte) < end {

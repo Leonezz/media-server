@@ -392,10 +392,14 @@ pub trait TracedBitSource: BitRead {
         self.eof_pos(base_byte)
     }
 
-    /// Exclusive physical byte bound for table lookups. A source with byte
-    /// escapes can answer without measuring its remaining logical length.
+    /// Exclusive physical end of the current window, without scanning
+    /// logical bits on sources with byte escapes.
+    fn wire_end(&self, base_byte: u32) -> BitPos {
+        self.eof_pos(base_byte).0
+    }
+
     fn physical_byte_limit(&self, base_byte: u32) -> usize {
-        let (end, _) = self.eof_pos(base_byte);
+        let end = self.wire_end(base_byte);
         end.byte as usize + usize::from(end.bit != 0)
     }
     fn logical_bits_read(&self) -> u32;

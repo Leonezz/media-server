@@ -84,7 +84,7 @@ impl<B: AsRef<[u8]>> OwnedRbspBitReader<B> {
     }
 
     fn end_position(&self, base_byte: u32, escape: impl FnMut(usize)) -> (BitPos, u32) {
-        let end = BitPos::from_byte(self.physical_byte_limit(base_byte));
+        let end = self.wire_end(base_byte);
         (
             end,
             self.logical_bits
@@ -238,8 +238,8 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
         }
     }
 
-    fn physical_byte_limit(&self, base_byte: u32) -> usize {
-        base_byte as usize + self.ebsp.as_ref().len()
+    fn wire_end(&self, base_byte: u32) -> BitPos {
+        BitPos::from_byte(base_byte as usize + self.ebsp.as_ref().len())
     }
 
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32) {
