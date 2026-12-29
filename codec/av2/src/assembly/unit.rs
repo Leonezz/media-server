@@ -214,6 +214,8 @@ struct Unit {
     // Summarize frame-bearing layers so orphan padding is diagnosed at
     // the padding OBU itself, even when it precedes the sequence header.
     frame_layers: u32,
+    waiting_xlayers: u32,
+    waiting_frame: Option<Av2ObuHeader>,
     // §7.3.9.1. Keys not available at the instant of the reference,
     // including those which a later refresh in this TU might replace.
     missing_keys: u32,
@@ -237,6 +239,9 @@ impl Unit {
         if self.prefix.layer.is_some() {
             return Err(Problem::ObuOrder);
         }
+        if self.waiting_frame.is_some() {
+            return Ok(());
+        }
         if self.first_kind.is_none()
             || self
                 .frames
@@ -256,6 +261,7 @@ impl Unit {
             None => {}
         }
         self.xlayer = Some(x);
+        self.waiting_frame = None;
         self.phase = HeaderOrder::Start;
         self.first_kind = None;
         self.awaiting_access_frame = false;
@@ -567,6 +573,38 @@ impl Unit {
         Ok(())
     }
 
+    // §7.4.6 skips the entire coded extended layer, including its local
+    // parameters. Check only framing that does not require its missing
+    // decoder state. A continuation must never attach to a running stream.
+    fn wait_for_access(&mut self, record: &Av2LocatedObu) -> Result<(), Problem> {
+        let h = record.obu.header();
+        let previous = self.waiting_frame;
+        if record.obu.starts_frame() {
+            if self.prefix.layer.is_some_and(|p| !same_layer(p, h)) {
+                return Err(Problem::ObuOrder);
+            }
+            self.prefix = Prefix::default();
+            self.waiting_frame = Some(h);
+            self.suffix = false;
+        } else if h.obu_type.is_frame() {
+            if self.suffix
+                || self.prefix.layer.is_some()
+                || !previous.is_some_and(|p| p.obu_type == h.obu_type && same_layer(p, h))
+            {
+                return Err(Problem::OrphanContinuation);
+            }
+        } else if record.obu.metadata_is_suffix() == Some(true) {
+            if self.prefix.layer.is_some() || !previous.is_some_and(|p| same_layer(p, h)) {
+                return Err(Problem::ObuOrder);
+            }
+            self.suffix = true;
+        } else {
+            self.prefix
+                .add(h, previous.is_none_or(|p| p.mlayer_id() != h.mlayer_id()))?;
+        }
+        Ok(())
+    }
+
     fn accept(
         &mut self,
         obus: &[Av2LocatedObu],
@@ -579,14 +617,15 @@ impl Unit {
         let kind = h.obu_type;
         let err = |problem: Problem| problem.at(record.offset);
         let global = x == GLOBAL_XLAYER_ID;
-        if !global {
+        let waiting = self.waiting_xlayers & (1 << x) != 0;
+        if !global && !waiting {
             parameters.layer(x).observe(h, record.offset).map_err(err)?;
         }
         if matches!(kind, Kind::Reserved(_)) || (global && kind == Kind::Padding) {
             return Ok(());
         }
         if !global {
-            if kind == Kind::Padding && self.frame_layers & (1 << x) == 0 {
+            if kind == Kind::Padding && !waiting && self.frame_layers & (1 << x) == 0 {
                 return Err(err(Problem::LayerDependency));
             }
             self.enter(x).map_err(err)?;
@@ -614,6 +653,12 @@ impl Unit {
             _ => HeaderOrder::Frames,
         };
         self.advance(order).map_err(err)?;
+        if waiting {
+            if order == HeaderOrder::Frames {
+                self.wait_for_access(record).map_err(err)?;
+            }
+            return Ok(());
+        }
         parameters.routing.define(record, false)?;
         match order {
             HeaderOrder::Metadata => {
@@ -686,7 +731,7 @@ impl Unit {
     }
 }
 
-fn random_access_kind(kind: Kind) -> bool {
+pub(super) fn random_access_kind(kind: Kind) -> bool {
     matches!(
         kind,
         Kind::ClosedLoopKey | Kind::OpenLoopKey | Kind::RasFrame
@@ -701,6 +746,9 @@ fn classify(
     frames: &mut [Av2CodedFrame],
     missing_keys: u32,
 ) -> (Av2RandomAccess, Av2DecodeStep) {
+    if frames.is_empty() {
+        return (Av2RandomAccess::NotSignalled, Av2DecodeStep::Continue);
+    }
     if frames.iter().all(Av2CodedFrame::is_discarded) {
         return (Av2RandomAccess::NotSignalled, Av2DecodeStep::DiscardLeading);
     }
@@ -814,23 +862,31 @@ pub(super) fn assemble(
     obus: Vec<Av2LocatedObu>,
     encoded_len: usize,
     parameters: &mut Parameters,
+    random_entry: bool,
 ) -> Av2CodecResult<Av2TemporalUnit> {
     // §7.4.1 includes RAS preceded by a non-output frame. Resolve HLS
     // before accepting this TU's parameters, independently per extended
     // layer because access points need not be aligned (§7.4.6).
-    let mut unit = Unit::default();
-    let renamed = parameters.routing.begin_temporal_unit(&obus)?;
+    let renamed = parameters.routing.prepare_temporal_unit(&obus)?;
     let ends_previous_multistream = parameters.routing.ends_multistream();
     if ends_previous_multistream {
         parameters.end_multistream()?;
     } else if !renamed.is_empty() {
         parameters.remap_streams(&renamed);
     }
+    let active = random_entry.then(|| parameters.started_layers());
+    let mut unit = Unit {
+        waiting_xlayers: parameters.routing.enter_temporal_unit(active),
+        ..Unit::default()
+    };
     let mut started = [false; GLOBAL_XLAYER_ID as usize];
     let mut has_leading = false;
     for record in obus.iter().filter(|r| r.obu.starts_frame()) {
         let h = record.obu.header();
         let x = h.xlayer_id();
+        if unit.waiting_xlayers & (1 << x) != 0 {
+            continue;
+        }
         has_leading |= leading(h.obu_type);
         if unit.frame_layers & (1 << x) == 0 {
             parameters.layer(x).begin_temporal_unit(leading(h.obu_type));
@@ -847,7 +903,8 @@ pub(super) fn assemble(
         .is_some_and(|r| r.obu.header().obu_type == Kind::TemporalDelimiter);
     let mut metadata_updates = false;
     for (index, record) in obus.iter().enumerate().skip(usize::from(explicit)) {
-        metadata_updates |= record.obu.metadata().is_some();
+        metadata_updates |= record.obu.metadata().is_some()
+            && unit.waiting_xlayers & (1 << record.obu.header().xlayer_id()) == 0;
         unit.accept(&obus, index, record, parameters)?;
     }
     unit.close_layer()
@@ -876,8 +933,29 @@ pub(super) fn assemble(
     parameters
         .operating_points
         .activate_external_models(checked)?;
-    let (random_access, decode_step) =
+    let (mut random_access, decode_step) =
         classify(parameters, &obus, &mut unit.frames, unit.missing_keys);
+    if random_entry {
+        let declared = parameters.routing.declared_layers();
+        // Before the first RAP the cut may lack even the declaration.
+        // Once a stream has started, require proof that every waiting X
+        // belongs to the same multistream (§7.3.1).
+        let unknown = unit.waiting_xlayers & !declared.unwrap_or_default();
+        if unknown != 0 && (declared.is_some() || active != Some(0) || !unit.frames.is_empty()) {
+            let bad = obus
+                .iter()
+                .find(|r| unknown & (1 << r.obu.header().xlayer_id()) != 0)
+                .expect("waiting layer has a frame");
+            return Err(Problem::LayerDependency.at(bad.offset));
+        }
+        // A decoder can start the admitted subset without the TU being
+        // an independent entry for every stream, including absent ones.
+        if random_access != Av2RandomAccess::NotSignalled
+            && declared.is_some_and(|mask| mask & !unit.frame_layers != 0)
+        {
+            random_access = Av2RandomAccess::RequiresContext;
+        }
+    }
     parameters.routing.finish_temporal_unit()?;
     parameters.finish_metadata(unit.frame_layers, &unit.global_metadata, metadata_updates)?;
     // Each OPS header precedes the pictures it governs. Snapshot the
@@ -894,6 +972,7 @@ pub(super) fn assemble(
         previous: None,
         decode_step,
         ends_previous_multistream,
+        waiting_xlayers: unit.waiting_xlayers,
         position: super::Av2AssemblyPosition(parameters.routing.multistream_config().into()),
         obus,
         frames,

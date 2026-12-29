@@ -114,7 +114,12 @@ impl ReconstructionHistory {
             reservations.fill(0);
         }
         if unit.frames().is_empty() {
-            return Err(DecodeError::InconsistentPicture);
+            // A waiting-only TU preserves all reservations. Its global
+            // updates first affect reconstruction at the next picture.
+            return Ok(Self {
+                position: unit.position(),
+                reservations,
+            });
         }
         // The decoder releases every restarting layer before allocating
         // the first picture, even if a later layer shrinks considerably.

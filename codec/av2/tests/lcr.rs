@@ -1549,3 +1549,213 @@ fn msdo_alignment_uses_extended_layer_ids_and_aggregate_limits() {
     msdo.multistream_profile_idc = Av2Profile::Main422Ip1;
     assert!(g.validate_msdo(&msdo).is_err());
 }
+
+#[test]
+fn waiting_does_not_admit_an_unannounced_x_or_replace_a_parameter_source() {
+    use codec_av2::assembly::{Av2DecodeStep, Av2RandomAccess};
+
+    for globals in [vec![TWO_LAYERS], vec![MSDO, TWO_LAYERS]] {
+        let mut external = obus(&globals);
+        let sequence = 2000 + globals.iter().map(|r| r.len()).sum::<usize>();
+        external.extend(obus(&[AVM_SEQUENCE]));
+        external.push(in_layer(1, AVM_SEQUENCE));
+        let mut assembler = Av2TemporalAssembler::for_random_access();
+        assembler
+            .install_external_parameters(2000, &external)
+            .unwrap();
+
+        // Even a known SH is insufficient evidence for the X1 inter frame.
+        // Neither the repeated SH nor its local prefix becomes active.
+        let mut first = obus(&[AVM_KEY]);
+        first.extend([in_layer(1, AVM_SEQUENCE), in_layer(1, AVM_INTER)]);
+        let start = assembler.assemble_external_unit(90, first).unwrap();
+        assert_eq!(start.waiting_xlayers(), 1 << 1);
+        assert_eq!(start.decode_step(), Av2DecodeStep::Restart);
+        assert_eq!(start.random_access(), Av2RandomAccess::RequiresContext);
+        assert_eq!(start.frames().len(), 1);
+        assert_eq!(start.frames()[0].config().sequence_offset(), sequence);
+        assert_eq!(start.obus()[1].offset, 90 + AVM_KEY.len());
+        assert!(
+            !assembler
+                .parameter_offsets()
+                .any(|p| p == start.obus()[1].offset)
+        );
+
+        let wait = assembler
+            .assemble_external_unit(500, vec![in_layer(1, AVM_INTER)])
+            .unwrap();
+        assert!(wait.frames().is_empty());
+        let next = assembler
+            .assemble_external_unit(600, vec![in_layer(1, AVM_KEY)])
+            .unwrap();
+        assert!(next.follows(&start.position()));
+        assert_eq!(next.decode_step(), Av2DecodeStep::Continue);
+        assert_eq!(
+            next.frames()[0].config().sequence_offset(),
+            sequence + AVM_SEQUENCE.len()
+        );
+        assert!(next.frames()[0].config().sequence_is_external());
+
+        let bad = assembler.assemble_external_unit(700, vec![in_layer(2, AVM_INTER)]);
+        assert!(
+            matches!(
+                bad,
+                Err(Av2CodecError::Assembly {
+                    offset: 700,
+                    problem: Problem::LayerDependency
+                })
+            ),
+            "{bad:?}"
+        );
+        // No stream remains started after a failed TU. External declarations
+        // and the random access choice survive, but no prior pixels do.
+        let wait = assembler
+            .assemble_external_unit(800, obus(&[AVM_INTER]))
+            .unwrap();
+        assert_eq!(wait.waiting_xlayers(), 1);
+        let mut both = obus(&[AVM_KEY]);
+        both.push(in_layer(1, AVM_KEY));
+        let restart = assembler.assemble_external_unit(900, both).unwrap();
+        assert!(restart.is_closed_random_access());
+        assert_eq!(restart.waiting_xlayers(), 0);
+        assert!(!restart.follows(&next.position()));
+    }
+}
+
+#[test]
+fn a_single_stream_cut_keeps_missing_reference_and_sequence_evidence() {
+    let mut asm = Av2TemporalAssembler::for_random_access();
+    assert!(matches!(
+        asm.assemble_external_unit(9, obus(&[AVM_INTER])),
+        Err(Av2CodecError::Assembly {
+            offset: 9,
+            problem: Problem::MissingSequence(_),
+            ..
+        })
+    ));
+    let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+    let unit = asm
+        .assemble_external_unit(500, obus(&[&ivf[46..68], &ivf[532..]]))
+        .unwrap();
+    assert_eq!(unit.waiting_xlayers(), 0);
+    assert_eq!(unit.frames().len(), 1);
+    assert!(unit.frames()[0].info().missing_reference_history());
+    assert!(!unit.is_closed_random_access());
+}
+
+#[test]
+fn an_active_single_layer_record_does_not_end_diagnostic_replay() {
+    let mut asm = Av2TemporalAssembler::for_random_access();
+    let first = asm
+        .assemble_external_unit(20, obus(&[GLOBAL, AVM_LOCAL, AVM_SEQUENCE, AVM_INTER]))
+        .unwrap();
+    assert!(first.frames()[0].info().missing_reference_history());
+    let second = asm.assemble_external_unit(200, obus(&[AVM_INTER])).unwrap();
+    assert!(second.follows(&first.position()));
+    assert_eq!(second.waiting_xlayers(), 0);
+    assert_eq!(second.frames().len(), 1);
+}
+
+#[test]
+fn a_diagnostic_picture_is_not_a_started_stream_when_the_first_access_point_arrives() {
+    use codec_av2::assembly::{Av2DecodeStep, Av2RandomAccess};
+    let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+    for x in [0, 1] {
+        for msdo in [false, true] {
+            let mut asm = Av2TemporalAssembler::for_random_access();
+            // The unused global record does not turn a single X into two.
+            let first = asm
+                .assemble_external_unit(
+                    50,
+                    vec![
+                        Av2Obu::decode_exact(TWO_LAYERS).unwrap(),
+                        in_layer(x, &ivf[46..68]),
+                        in_layer(x, &ivf[532..]),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(first.frames().len(), 1);
+            assert!(first.frames()[0].info().missing_reference_history());
+            let mut partial = if msdo { obus(&[MSDO]) } else { Vec::new() };
+            partial.extend(obus(&[TWO_LAYERS, AVM_INTER]));
+            partial.extend([in_layer(1, AVM_SEQUENCE), in_layer(1, AVM_KEY)]);
+            let next = asm.assemble_external_unit(1000, partial).unwrap();
+            assert_eq!(next.waiting_xlayers(), 1);
+            assert_eq!(next.frames().len(), 1);
+            assert_eq!(next.frames()[0].header().xlayer_id(), 1);
+            assert!(!next.follows(&first.position()));
+            assert_eq!(next.random_access(), Av2RandomAccess::RequiresContext);
+            assert_eq!(next.decode_step(), Av2DecodeStep::Restart);
+        }
+    }
+}
+
+#[test]
+fn a_waiting_unit_keeps_global_signalling_and_strict_order() {
+    let waiting = || {
+        let mut records = obus(&[MSDO]);
+        records.push(in_layer(1, AVM_INTER));
+        records
+    };
+    assert!(
+        Av2TemporalAssembler::default()
+            .assemble_external_unit(5, waiting())
+            .is_err()
+    );
+    let mut asm = Av2TemporalAssembler::for_random_access();
+    let prefix = asm.assemble_external_unit(5, waiting()).unwrap();
+    assert!(prefix.frames().is_empty());
+    assert_eq!(prefix.waiting_xlayers(), 1 << 1);
+    assert!(asm.parameter_offsets().any(|offset| offset == 5));
+    let first = asm
+        .assemble_external_unit(50, obus(&[MSDO, TWO_LAYERS, AVM_SEQUENCE, AVM_KEY]))
+        .unwrap();
+    assert_eq!(
+        first.decode_step(),
+        codec_av2::assembly::Av2DecodeStep::Restart
+    );
+    assert!(!first.follows(&prefix.position()));
+    assert!(
+        asm.assemble_external_unit(600, waiting())
+            .unwrap()
+            .frames()
+            .is_empty()
+    );
+    let next = asm.assemble_external_unit(800, obus(&[AVM_INTER])).unwrap();
+    assert_eq!(
+        next.frames()[0]
+            .layer_selection()
+            .unwrap()
+            .msdo()
+            .unwrap()
+            .offset(),
+        600
+    );
+    assert!(next.follows(&first.position()));
+
+    let mut bad = waiting();
+    bad.swap(0, 1);
+    let offset = 1100 + bad[0].encoded_len();
+    assert!(
+        matches!(asm.assemble_external_unit(1100,bad),Err(Av2CodecError::Assembly {offset: at,problem:Problem::ObuOrder}) if at == offset)
+    );
+    asm.reset();
+    let mut unknown = obus(&[MSDO, TWO_LAYERS, AVM_KEY]);
+    unknown.push(in_layer(1, AVM_INTER));
+    assert!(matches!(
+        asm.assemble_external_unit(900, unknown),
+        Err(Av2CodecError::Assembly {
+            problem: Problem::MissingSequence(_),
+            ..
+        })
+    ));
+    let mut wrong_order = vec![in_layer(1, AVM_INTER)];
+    wrong_order.extend(obus(&[AVM_INTER]));
+    assert!(matches!(
+        asm.assemble_external_unit(1200, wrong_order),
+        Err(Av2CodecError::Assembly {
+            problem: Problem::ObuOrder,
+            ..
+        })
+    ));
+}

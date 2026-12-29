@@ -119,6 +119,14 @@ impl super::Av2TemporalUnit {
         value: Av2ContentInterpretation,
     ) -> Av2CodecResult<Self> {
         value.validate_external()?;
+        if self.waiting_xlayers() != 0 {
+            let waiting = self
+                .obus
+                .iter()
+                .find(|o| self.waiting_xlayers() & (1 << o.obu.header().xlayer_id()) != 0)
+                .expect("waiting layer has a frame");
+            return Err(Problem::ExternalContentLayers.at(waiting.offset));
+        }
         let first = self.frames[0].header;
         for frame in &self.frames {
             let h = frame.header;
@@ -720,6 +728,43 @@ impl Parameters {
         self.layers.entry(x).or_default()
     }
 
+    // A single extended layer need not use X0 (§6.2.2). Neither its ID nor
+    // an unused LCR proves there is another stream (§§7.3.1 and 7.3.8).
+    pub(super) fn starts_access(&self, obus: &[Av2LocatedObu]) -> bool {
+        if self
+            .routing
+            .declared_layers()
+            .is_some_and(|layers| layers.count_ones() > 1)
+            || self
+                .external
+                .values()
+                .filter(|layer| !layer.sequences.is_empty())
+                .nth(1)
+                .is_some()
+        {
+            return true;
+        }
+        let mut first = None;
+        obus.iter().any(|record| {
+            let h = record.obu.header();
+            record.obu.msdo().is_some()
+                || super::unit::random_access_kind(h.obu_type)
+                || (record.obu.starts_frame()
+                    && *first.get_or_insert(h.xlayer_id()) != h.xlayer_id())
+        })
+    }
+
+    // Evaluate after simultaneous namespace moves and CMVS resets.
+    pub(super) fn started_layers(&self) -> u32 {
+        self.layers.iter().fold(0, |mask, (&x, layer)| {
+            if layer.entry == Entry::Fresh {
+                mask
+            } else {
+                mask | (1 << x)
+            }
+        })
+    }
+
     fn external_metadata(&self) -> impl Iterator<Item = &Parameter> {
         self.headers.iter().flat_map(|h| h.metadata())
     }
@@ -830,6 +875,9 @@ impl Parameters {
         for r in unit.obus() {
             let h = r.obu.header();
             let x = h.xlayer_id();
+            if unit.waiting_xlayers() & (1 << x) != 0 {
+                continue;
+            }
             match h.obu_type {
                 Av2ObuType::ClosedLoopKey => {
                     if let (Some(bank), Some(layer)) =

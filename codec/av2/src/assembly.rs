@@ -257,8 +257,9 @@ pub enum Av2DecodeStep {
     DiscardLeading,
 }
 
-/// A stable identity for a committed unit. A clone of the assembler can
-/// branch here, without making later units on different branches adjacent.
+/// A stable reconstruction position. A waiting-only unit leaves the
+/// preceding position unchanged. Branching an assembler keeps subsequent
+/// reconstruction instructions on different branches non-adjacent.
 #[derive(Debug, Clone, Default)]
 pub struct Av2AssemblyPosition(Arc<Option<crate::lcr::MultistreamConfig>>);
 
@@ -274,6 +275,7 @@ impl Eq for Av2AssemblyPosition {}
 pub struct Av2TemporalUnit {
     previous: Option<Av2AssemblyPosition>,
     ends_previous_multistream: bool,
+    waiting_xlayers: u32,
     position: Av2AssemblyPosition,
     obus: Vec<Av2LocatedObu>,
     frames: Vec<Av2CodedFrame>,
@@ -307,6 +309,15 @@ impl Av2TemporalUnit {
             .first()
             .is_some_and(|r| r.obu.header().obu_type == Av2ObuType::TemporalDelimiter)
     }
+    /// Physical X IDs skipped in this TU while waiting for their own
+    /// access point (§7.4.6). Their original OBUs remain in [Self::obus].
+    pub const fn waiting_xlayers(&self) -> u32 {
+        self.waiting_xlayers
+    }
+
+    /// Instructions for the streams that have started. During random
+    /// access this can be empty. Such TUs still carry global declarations
+    /// and must be replayed in order, but require no reconstruction.
     pub fn frames(&self) -> &[Av2CodedFrame] {
         &self.frames
     }
@@ -321,11 +332,12 @@ impl Av2TemporalUnit {
     /// §7.3.1. Partial recordings can preserve multiple X layers without
     /// the common declaration required to deliver a complete multistream.
     pub fn has_multistream_declaration(&self) -> bool {
-        self.frames.iter().all(|frame| {
-            frame
-                .layer_selection()
-                .is_some_and(|s| s.msdo().is_some() || s.global().is_some())
-        })
+        !self.frames.is_empty()
+            && self.frames.iter().all(|frame| {
+                frame
+                    .layer_selection()
+                    .is_some_and(|s| s.msdo().is_some() || s.global().is_some())
+            })
     }
 
     /// Active OPS colours after all declarations in this TU, for points
@@ -342,8 +354,9 @@ impl Av2TemporalUnit {
         self.random_access
     }
     /// The action at this boundary for a decoder following the assembler.
-    /// Mixed units use `Continue`. Check [Av2CodedFrame::is_discarded]
-    /// when processing individual streams.
+    /// A restart applies to the admitted streams only. Use
+    /// [Self::random_access] for the whole TU and [Av2CodedFrame::is_discarded]
+    /// for leading pictures of an admitted stream.
     pub const fn decode_step(&self) -> Av2DecodeStep {
         self.decode_step
     }
@@ -423,10 +436,31 @@ impl AssemblyBudget {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Input {
+    #[default]
+    Complete,
+    // Inspect pre-roll until the first access point or multistream evidence.
+    // A parseable inter picture here cannot start a reference history.
+    Recording,
+    // §7.4.6 now governs access independently in every logical stream.
+    RandomAccess,
+}
+
+impl Input {
+    fn initial(self) -> Self {
+        match self {
+            Self::Complete => Self::Complete,
+            Self::Recording | Self::RandomAccess => Self::Recording,
+        }
+    }
+}
+
 /// One elementary stream. Use a separate instance per independently ordered
 /// input and call reset() on discontinuities or failures in the OBU decoder.
 #[derive(Debug, Clone, Default)]
 pub struct Av2TemporalAssembler {
+    input: Input,
     last: Option<Av2AssemblyPosition>,
     pending: Vec<Av2LocatedObu>,
     encoded_len: usize,
@@ -443,9 +477,25 @@ impl Av2TemporalAssembler {
     /// Leave room for control flags, the Annex B envelope and trailing padding.
     pub const MAX_QUANTIZER_BYTES: usize = 16 * 1024;
 
-    /// Discard pending input, in-band history and all external configuration.
+    /// Start at a cut in a recording. In a multistream, wait for a CLK,
+    /// OLK or RAS in each logical stream independently (§7.4.6), including
+    /// across MSDO renumbering. Single-stream recordings retain inspectable
+    /// pictures even when prior references are missing. Use [Self::default]
+    /// for a complete bitstream.
+    pub fn for_random_access() -> Self {
+        Self {
+            input: Input::Recording,
+            ..Self::default()
+        }
+    }
+
+    /// Discard pending input, history and external configuration. Preserve
+    /// the choice of complete-bitstream or random-access assembly.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            input: self.input.initial(),
+            ..Self::default()
+        };
     }
 
     /// Origins still reachable by a subsequent frame, including parameters
@@ -501,9 +551,29 @@ impl Av2TemporalAssembler {
         obus: Vec<Av2LocatedObu>,
         bytes: usize,
     ) -> Av2CodecResult<Av2TemporalUnit> {
-        let unit = unit::assemble(obus, bytes, &mut self.parameters)?;
+        if self.input == Input::Recording && self.parameters.starts_access(&obus) {
+            // A recording can begin with one or more inspectable TUs whose
+            // references predate the cut. Do not import their parameter,
+            // output or continuity state into a real random access point.
+            if self.last.is_some() {
+                self.discard_history();
+            }
+            self.input = Input::RandomAccess;
+        }
+        let unit = unit::assemble(
+            obus,
+            bytes,
+            &mut self.parameters,
+            self.input == Input::RandomAccess,
+        )?;
         output::validate(&mut self.parameters, &unit)?;
         Ok(unit)
+    }
+
+    fn discard_history(&mut self) {
+        self.input = self.input.initial();
+        self.last = None;
+        self.parameters.discard_in_band();
     }
 
     fn commit(
@@ -515,12 +585,20 @@ impl Av2TemporalAssembler {
                 self.parameters.commit_models();
                 self.parameters.operating_points.commit_temporal_unit();
                 self.parameters.commit_headers(&mut unit);
-                unit.previous = self.last.replace(unit.position());
+                // Configuration-only progress must not split a decoder's
+                // reference chain or release an earlier implicit display.
+                if unit.frames.is_empty() {
+                    if let Some(last) = &self.last {
+                        unit.previous = Some(last.clone());
+                        unit.position = last.clone();
+                    }
+                } else {
+                    unit.previous = self.last.replace(unit.position());
+                }
                 Ok(unit)
             }
             Err(error) => {
-                self.last = None;
-                self.parameters.discard_in_band();
+                self.discard_history();
                 Err(error)
             }
         }
@@ -634,11 +712,10 @@ impl Av2TemporalAssembler {
             )
         };
         let len = bounds.inspect_err(|_| {
-            self.last = None;
+            self.discard_history();
             self.pending.clear();
             self.encoded_len = 0;
             self.budget = AssemblyBudget::default();
-            self.parameters.discard_in_band();
         })?;
         let previous = if delim { self.finish() } else { Ok(None) };
         self.encoded_len += len;

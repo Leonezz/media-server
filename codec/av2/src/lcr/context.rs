@@ -240,6 +240,7 @@ struct Unit {
     access: u32,
     closed: u32,
     msdo_seen: bool,
+    before_access: bool,
     // Copy only when a definition first supersedes an external declaration.
     // A failed TU cannot retire anything, even if an earlier OBU was valid.
     pending_external: Option<Arc<Bank>>,
@@ -536,6 +537,17 @@ impl Av2LayerContext {
         &mut self,
         records: &[Av2LocatedObu],
     ) -> Av2CodecResult<Vec<(u8, u8)>> {
+        let renamed = self.prepare_temporal_unit(records)?;
+        self.enter_temporal_unit(None);
+        Ok(renamed)
+    }
+
+    // The assembler must move per-stream state before deciding which
+    // physical layers still await their own random access point.
+    pub(crate) fn prepare_temporal_unit(
+        &mut self,
+        records: &[Av2LocatedObu],
+    ) -> Av2CodecResult<Vec<(u8, u8)>> {
         self.serial = self
             .serial
             .checked_add(1)
@@ -571,10 +583,7 @@ impl Av2LayerContext {
         {
             self.unit.embedded = previous.embedded;
         }
-        if self.unit.access == 0
-            && self.unit.leading == 0
-            && !self.live.layers.iter().any(|ns| ns.regular.is_some())
-        {
+        if renamed.is_empty() && !self.unit.ends_multistream {
             return Ok(renamed);
         }
         let bank = Arc::make_mut(&mut self.live);
@@ -603,6 +612,23 @@ impl Av2LayerContext {
                 }
             }
         }
+        Ok(renamed)
+    }
+
+    // A leading picture on a waiting stream must not put a running
+    // stream's global declarations in the temporary leading namespace.
+    pub(crate) fn enter_temporal_unit(&mut self, started: Option<u32>) -> u32 {
+        let waiting = started.map_or(0, |active| self.unit.present & !self.unit.access & !active);
+        self.unit.before_access = started == Some(0) && self.unit.access == 0 && waiting != 0;
+        self.unit.present &= !waiting;
+        self.unit.leading &= !waiting;
+        if self.unit.access == 0
+            && self.unit.leading == 0
+            && !self.live.layers.iter().any(|ns| ns.regular.is_some())
+        {
+            return waiting;
+        }
+        let bank = Arc::make_mut(&mut self.live);
         for x in 0..GLOBAL {
             let bit = 1 << x;
             if self.unit.present & bit == 0 {
@@ -623,7 +649,31 @@ impl Av2LayerContext {
         if self.unit.access != 0 && (bank.msdo().is_some() || self.external.msdo().is_some()) {
             bank.scope_mut(GLOBAL).msdo = self.external.msdo().cloned();
         }
-        Ok(renamed)
+        waiting
+    }
+
+    /// §7.3.1. A global LCR must have been activated, not merely sent.
+    /// A waiting-only unit can still use the last active declaration.
+    pub(crate) fn declared_layers(&self) -> Option<u32> {
+        if let Some(msdo) = self.live.msdo() {
+            return Some(
+                msdo.operation()
+                    .sub_streams
+                    .iter()
+                    .fold(0, |mask, sub| mask | (1 << sub.sub_xlayer_id)),
+            );
+        }
+        let global = match &self.unit.first {
+            Some(first) => first.global.as_ref()?,
+            None => self
+                .live
+                .record(GLOBAL, self.multistream?.config.global_id?)?
+                .global()?,
+        };
+        let Record::Global(record) = global.record() else {
+            unreachable!()
+        };
+        Some(record.lcr_xlayer_map)
     }
 
     /// Apply a declaration at its actual input position. A sequence header
@@ -696,7 +746,9 @@ impl Av2LayerContext {
                 if !external
                     && (self.unit.msdo_seen
                         || (self.unit.access == 0
-                            && bank.msdo().is_none_or(|old| !old.same(&source))))
+                            && bank
+                                .msdo()
+                                .map_or(!self.unit.before_access, |old| !old.same(&source))))
                 {
                     return Err(Problem::MultistreamChange.at(record.offset));
                 }

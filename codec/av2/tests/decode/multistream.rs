@@ -239,7 +239,140 @@ fn a_reused_x_id_does_not_make_a_partial_restart_seekable() {
         }
     }
     assert_eq!(pixels, [16, 191, 62, 16, 63, 16, 64]);
+
+    // AVM 1.0.0 --rawvideo on logical stream 1 extracted at byte 48.
+    // Its active X0 moves to X1. Stream 0, now using X0, has no entry.
+    let partial = cut(data, 48);
+    assert_eq!(partial[2].waiting_xlayers(), 1);
+    assert_eq!(partial[2].frames()[0].obu_range(), 2..3);
+    assert_eq!(partial[2].frames()[0].stream_id(), 1);
+    let pictures = decode(&partial);
+    let raw: Vec<_> = pictures.iter().flat_map(grain::visible_bytes).collect();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(raw)),
+        "791abec0e606e45366bec039297c71f3f2dfd20c16027051dd94339c0b04c172"
+    );
 }
 
 #[path = "open_multistream.rs"]
 mod open;
+
+fn cut(data: &[u8], mut offset: usize) -> Vec<Av2TemporalUnit> {
+    let mut assembler = Av2TemporalAssembler::for_random_access();
+    let mut units = Vec::new();
+    for obu in Av2ObuStream::decode_exact(&data[offset..]).unwrap().obus {
+        let n = obu.encoded_len();
+        units.extend(assembler.push(offset, obu).unwrap());
+        offset += n;
+    }
+    units.extend(assembler.finish().unwrap());
+    units
+}
+
+#[test]
+fn a_partial_entry_preserves_unavailable_obus_and_the_running_output_schedule() {
+    use codec_av2::assembly::{Av2DecodeStep as Step, Av2OutputOrder, Av2RandomAccess as Access};
+
+    // AVM 1.0.0 --rawvideo on the independent X0 extraction:
+    // INPUT[544..546] + INPUT[555..1027] + INPUT[1045..]. The unfiltered
+    // cut contains a P for X1 whose references predate the cut.
+    let interposed = [&INPUT[..1045], &INPUT[523..544], &INPUT[1045..]].concat();
+    for data in [INPUT, &interposed] {
+        let units = cut(data, 544);
+        assert_eq!(units[0].decode_step(), Step::Restart);
+        assert_eq!(units[0].random_access(), Access::RequiresContext);
+        assert_eq!(units[1].waiting_xlayers(), 1 << 1);
+        assert_eq!(units[1].obus()[2].range(), 1027..1045);
+        assert_eq!(units[1].frames()[0].obu_range(), 1..2);
+        let mut order = Av2OutputOrder::default();
+        let mut history = None;
+        let mut decoder = Decoder::new(OutputMode::Display);
+        let mut pictures = Vec::new();
+        let mut shown = Vec::new();
+        let mut offset = 544;
+        for unit in &units {
+            for record in unit.obus() {
+                assert_eq!(record.offset, offset);
+                assert_eq!(record.obu.encode_to_vec().unwrap(), &data[record.range()]);
+                offset = record.range().end;
+            }
+            check_unit(unit).unwrap();
+            history = Some(ReconstructionHistory::advance(history.as_ref(), unit).unwrap());
+            let batch = order.observe_unit(unit, |_| pictures.len());
+            if unit.frames().is_empty() {
+                assert_eq!(unit.waiting_xlayers(), 1 << 1);
+                assert_eq!(unit.decode_step(), Step::Continue);
+                assert_eq!(unit.random_access(), Access::NotSignalled);
+                assert!(batch.is_none());
+                continue;
+            }
+            let [frame] = unit.frames() else { panic!() };
+            assert_eq!(frame.stream_id(), 0);
+            assert_eq!(frame.config().sequence_offset(), 555);
+            let batch = &batch.unwrap()[0];
+            shown.extend_from_slice(&batch.before);
+            if frame.output() == codec_av2::assembly::Av2Output::Immediate {
+                shown.push(pictures.len());
+            }
+            pictures.push(decoder.decode_frame(unit, 0).unwrap().unwrap());
+            shown.extend_from_slice(&batch.after);
+        }
+        assert_eq!(offset, data.len());
+        assert_eq!(shown, [0, 2, 1]);
+        assert!(order.finish().is_empty());
+        pictures.swap(1, 2);
+        assert_eq!(
+            pixel_hash(&pictures),
+            "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0"
+        );
+    }
+}
+
+#[test]
+fn waiting_tracks_the_logical_stream_across_a_swap_and_a_later_join() {
+    use codec_av2::assembly::{Av2DecodeStep as Step, Av2RandomAccess as Access};
+
+    // Only stream 0 starts. It moves X0 -> X1, leaving X0 waiting
+    // for stream 1 even though that physical ID was decoded earlier.
+    let s = include_bytes!("../data/avm-x-swap.obu");
+    let bytes = [&s[..52], &s[119..130], &s[176..186], &s[130..], &s[..96]].concat();
+    for at in [0, 52] {
+        let units = cut(&bytes, at);
+        let mixed = &units[usize::from(at == 0)];
+        assert_eq!(mixed.waiting_xlayers(), 1);
+        assert_eq!(mixed.decode_step(), Step::Restart);
+        assert_eq!(mixed.random_access(), Access::RequiresContext);
+        assert_eq!(mixed.frames()[0].stream_id(), 0);
+        assert_eq!(mixed.frames()[0].header().xlayer_id(), 1);
+        assert_eq!(mixed.frames()[0].obu_range(), 5..6);
+        assert_eq!(mixed.frames()[0].config().sequence_offset(), 73);
+        assert!(units[units.len() - 3].frames().is_empty());
+        assert!(units.last().unwrap().is_closed_random_access());
+        let values: Vec<_> = decode(&units)
+            .iter()
+            .map(|p| grain::visible_bytes(p)[0])
+            .collect();
+        assert_eq!(values, &[16, 62, 63, 16, 191][usize::from(at != 0)..]);
+    }
+}
+
+#[test]
+fn a_waiting_show_existing_instruction_never_uses_another_streams_slots() {
+    // AVM 1.0.0 --rawvideo on the independent X1 sub-bitstream. The
+    // omitted X0 show-existing instruction refers to a pre-cut picture.
+    let data = include_bytes!("../data/avm-x-sef.obu");
+    let units = cut(data, 110);
+    assert_eq!(units.len(), 3);
+    assert_eq!(units[1].waiting_xlayers(), 1);
+    assert_eq!(units[1].obus()[1].range(), 162..166);
+    assert!(units[1].frames().is_empty());
+    assert!(units[2].follows(&units[0].position()));
+    let output = decode(&units)
+        .iter()
+        .flat_map(grain::visible_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(output)),
+        "be2ea2cfad73fceaf9cc16841d9cc5ccf27d39c90f72f6af5fd07200ab3763df"
+    );
+}
