@@ -46,8 +46,8 @@ impl VvcSeiMessages {
     /// per NAL, including children of omitted scalable nesting messages.
     pub const MAX_PU_PAYLOADS: usize = 32 * 1024;
 
-    /// Bound explicit subpicture IDs in one NAL and expanded layer /
-    /// subpicture associations in one AU, independently of detail retention.
+    /// Bound explicit OLS and subpicture targets in one NAL and expanded
+    /// associations in one AU, independently of detail retention.
     pub const MAX_LAYER_TARGETS: usize = 64 * 1024;
 
     /// Number of PicUnitRepConSeiList payloads, including nested messages.
@@ -90,9 +90,11 @@ impl VvcSeiMessages {
             return;
         }
         if let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = data
-            && sn.nested.pu_payloads().any(|(h, _)| layer_content(h.kind))
+            && (sn.ols_indices().is_some()
+                || sn.nested.pu_payloads().any(|(h, _)| layer_content(h.kind)))
         {
-            self.targeted_ids += sn.subpicture_ids().map_or(0, <[u16]>::len);
+            self.targeted_ids += sn.ols_indices().map_or(0, <[u16]>::len)
+                + sn.subpicture_ids().map_or(0, <[u16]>::len);
             if omitted && self.targeted_ids <= Self::MAX_LAYER_TARGETS {
                 self.omitted_targets
                     .get_or_insert_with(Default::default)
@@ -143,6 +145,16 @@ fn additional(sn: &VvcScalableNesting) -> u64 {
     }
 }
 
+// Record spans include the header, but the stored offset points after
+// that header. Only a final empty child can start at the exclusive end.
+// A sibling's own header places its payload strictly beyond that end.
+fn contains_payload(children: &Range<u32>, header: SeiPayload, offset: u32) -> bool {
+    offset >= children.start
+        && offset
+            .checked_add(header.size)
+            .is_some_and(|end| end <= children.end)
+}
+
 // Retained wrappers already own the target lists. For omitted wrappers,
 // index only nontrivial selections, once per wrapper rather than per child.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,36 +164,144 @@ struct Selection {
     ids: Range<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OlsSelection {
+    children: Range<u32>,
+    timing: nesting::Timing,
+    ids: Range<u32>,
+    subpictures: Range<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Selections {
     ranges: Vec<Selection>,
-    subpics: Vec<u16>,
+    ols: Vec<OlsSelection>,
+    ids: Vec<u16>,
 }
 
 impl Selections {
     fn push(&mut self, sn: &VvcScalableNesting) {
-        let additional = additional(sn);
-        let ids = sn.subpicture_ids().unwrap_or_default();
-        if additional == 0 && ids.is_empty() {
-            return;
-        }
-        let start = self.subpics.len();
-        let end = start + ids.len();
         let children = sn.record_range();
-        self.ranges.push(Selection {
-            children: children.start as u32..children.end as u32,
-            additional,
-            ids: start as u32..end as u32,
-        });
-        self.subpics.extend_from_slice(ids);
+        let children = children.start as u32..children.end as u32;
+        if let Some(ids) = sn.ols_indices() {
+            let ids = self.extend(ids);
+            let subpictures = self.extend(sn.subpicture_ids().unwrap_or_default());
+            self.ols.push(OlsSelection {
+                children,
+                timing: sn.nested.timing,
+                ids,
+                subpictures,
+            });
+        } else {
+            let additional = additional(sn);
+            let ids = sn.subpicture_ids().unwrap_or_default();
+            if additional != 0 || !ids.is_empty() {
+                let ids = self.extend(ids);
+                self.ranges.push(Selection {
+                    children,
+                    additional,
+                    ids,
+                });
+            }
+        }
+    }
+
+    fn extend(&mut self, ids: &[u16]) -> Range<u32> {
+        let start = self.ids.len();
+        self.ids.extend_from_slice(ids);
+        start as u32..self.ids.len() as u32
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        size_of::<Self>() + buffer_bytes(&self.ranges) + buffer_bytes(&self.subpics)
+        size_of::<Self>()
+            + buffer_bytes(&self.ranges)
+            + buffer_bytes(&self.ids)
+            + buffer_bytes(&self.ols)
+    }
+}
+
+/// One direct timing scope or one explicit OLS wrapper in H.266 D.2.2.
+pub struct VvcSeiTimingGroup<'a> {
+    pub timing: nesting::Timing,
+    /// None for direct timing associated with the CVS by D.2.2.
+    pub ols_indices: Option<&'a [u16]>,
+    /// Empty indicates all subpictures of the targeted OLSs.
+    pub subpicture_ids: &'a [u16],
+    kept: &'a [crate::SeiMessage<VvcSeiPayload>],
+    omitted: &'a [(SeiPayload, u32)],
+}
+
+impl VvcSeiTimingGroup<'_> {
+    /// Original headers and logical RBSP payload offsets for AU agreement.
+    /// DUI contributes to ordering only. Its content and copy limits are
+    /// per decoding unit, so this iterator excludes it.
+    pub fn payloads(&self) -> impl Iterator<Item = (SeiPayload, u32)> + '_ {
+        self.kept
+            .iter()
+            .map(|m| (m.header, m.rbsp_offset))
+            .chain(self.omitted.iter().copied())
+            .filter(|(h, _)| constrained(h.kind) && nesting::Timing::for_kind(h.kind).any())
     }
 }
 
 impl VvcSeiMessages {
+    /// H.266 D.2.2. Each group is the non-nested timing in this NAL
+    /// or one OLS-based wrapper. Validate composition before applying
+    /// these groups in decoding order to the active VPS.
+    pub fn timing_groups(&self) -> impl Iterator<Item = VvcSeiTimingGroup<'_>> {
+        let direct = self.timing.any().then_some(VvcSeiTimingGroup {
+            timing: self.timing,
+            ols_indices: None,
+            subpicture_ids: &[],
+            kept: &self.messages,
+            omitted: &self.omitted_pu_payloads,
+        });
+        let retained = self.messages.iter().filter_map(|m| {
+            let SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) = &m.data else {
+                return None;
+            };
+            Some(VvcSeiTimingGroup {
+                timing: sn.nested.timing,
+                ols_indices: Some(sn.ols_indices()?),
+                subpicture_ids: sn.subpicture_ids().unwrap_or_default(),
+                kept: &sn.nested.messages,
+                omitted: &sn.nested.omitted_pu_payloads,
+            })
+        });
+        // Children of omitted wrappers already have logical offsets in
+        // the PU index. Advance once over these disjoint ranges.
+        let records = &self.omitted_pu_payloads;
+        let mut i = 0;
+        let omitted = self
+            .omitted_targets
+            .iter()
+            .flat_map(|targets| targets.ols.iter().map(|s| (s, &targets.ids)))
+            .map(move |(s, all)| {
+                while records
+                    .get(i)
+                    .is_some_and(|&(_, offset)| offset < s.children.start)
+                {
+                    i += 1;
+                }
+                let first = i;
+                while records
+                    .get(i)
+                    .is_some_and(|&(h, offset)| contains_payload(&s.children, h, offset))
+                {
+                    i += 1;
+                }
+                let ids = &all[s.ids.start as usize..s.ids.end as usize];
+                VvcSeiTimingGroup {
+                    timing: s.timing,
+                    ols_indices: Some(ids),
+                    subpicture_ids: &all[s.subpictures.start as usize..s.subpictures.end as usize],
+                    kept: &[],
+                    omitted: &records[first..i],
+                }
+            });
+        direct.into_iter().chain(retained).chain(omitted)
+    }
+
     /// D.2.2 layer-associated payloads subject to content equality. The
     /// tuple gives the header, logical RBSP byte offset, candidate layer
     /// mask (intersect with the active layers), and targeted subpicture IDs.
@@ -215,7 +335,7 @@ impl VvcSeiMessages {
         let mut selections = self
             .omitted_targets
             .iter()
-            .flat_map(|targets| targets.ranges.iter().map(|s| (s, &targets.subpics)))
+            .flat_map(|targets| targets.ranges.iter().map(|s| (s, &targets.ids)))
             .peekable();
         let omitted = self
             .omitted_pu_payloads
@@ -224,13 +344,13 @@ impl VvcSeiMessages {
             .map(move |&(header, offset)| {
                 while selections
                     .peek()
-                    .is_some_and(|(s, _)| s.children.end <= offset)
+                    .is_some_and(|(s, _)| s.children.end < offset)
                 {
                     selections.next();
                 }
                 if let Some(&(s, all)) = selections
                     .peek()
-                    .filter(|(s, _)| s.children.contains(&offset))
+                    .filter(|(s, _)| contains_payload(&s.children, header, offset))
                 {
                     let ids = &all[s.ids.start as usize..s.ids.end as usize];
                     (header, offset, layers(s.additional), ids)

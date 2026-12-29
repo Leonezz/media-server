@@ -4,7 +4,7 @@
 use super::{
     VvcAccessUnitAssembler, VvcConfig, VvcOperatingPoint, VvcPhysicalAccessUnit,
     VvcVideoParameters,
-    assembler::{AuSei, PuSei, aud_nal, check_au_size, check_non_vcl_header},
+    assembler::{AuSei, PuSei, TimingOls, aud_nal, check_au_size, check_non_vcl_header},
     config::check_budget,
     layers::bit,
 };
@@ -167,6 +167,7 @@ impl VvcLayerSurvey {
         // §C.6 step 9, in contrast, explicitly uses the entire bitstream.
         plan.removes_layers = self.is_multilayer();
         plan.same_timing |= source.same_timing;
+        plan.cvs_layers = Some(first_au.cvs_layers);
         // Under §8.1.1 the default Htid is an upper bound. A short
         // recording may finish before the highest sublayer appears.
         Ok(VvcOlsSelection::Independent(if external.is_some() {
@@ -187,8 +188,8 @@ pub struct VvcNalRewrite {
     removes_layers: bool,
 }
 
-/// Extraction plan for one active VPS. Only the selected VPS and a small
-/// table of observed VCL temporal identifiers survive the header pass.
+/// Extraction plan for one active VPS. Retain the selected VPS, compact
+/// OLS timing targets and the observed VCL temporal identifiers.
 /// Rebuild the plan if the referenced VPS changes.
 #[derive(Clone, Debug)]
 pub struct VvcIndependentSubBitstream {
@@ -196,7 +197,8 @@ pub struct VvcIndependentSubBitstream {
     target: VvcOperatingPoint,
     layer: VvcLayerId,
     observed: [u8; LAYERS],
-    ols_count: usize,
+    timing_ols: TimingOls,
+    cvs_layers: Option<u64>,
     same_timing: bool,
     removes_layers: bool,
 }
@@ -252,7 +254,7 @@ impl VvcIndependentSubBitstream {
             target,
             layer,
             &present,
-            video.output_layer_sets.len(),
+            TimingOls::explicit(video),
             video.common_picture_timing(),
             survey,
         )
@@ -301,7 +303,15 @@ impl VvcIndependentSubBitstream {
         let mut present = [false; LAYERS];
         present[usize::from(layer.get())] = true;
         let target = VvcOperatingPoint::try_new(0, target.highest_tid())?;
-        Self::survey(None, target, layer, &present, 1, false, survey)
+        Self::survey(
+            None,
+            target,
+            layer,
+            &present,
+            TimingOls::INFERRED,
+            false,
+            survey,
+        )
     }
 
     fn survey(
@@ -309,7 +319,7 @@ impl VvcIndependentSubBitstream {
         target: VvcOperatingPoint,
         layer: VvcLayerId,
         present: &[bool; LAYERS],
-        ols_count: usize,
+        timing_ols: TimingOls,
         same_timing: bool,
         survey: VvcLayerSurvey,
     ) -> VvcCodecResult<Self> {
@@ -328,7 +338,8 @@ impl VvcIndependentSubBitstream {
             target,
             layer,
             observed,
-            ols_count,
+            timing_ols,
+            cvs_layers: None,
             same_timing,
             removes_layers: survey.is_multilayer(),
         })
@@ -421,14 +432,23 @@ impl VvcIndependentSubBitstream {
             .enumerate()
             .filter(|(_, tids)| **tids != 0)
             .fold(0, |mask, (i, _)| mask | (1u64 << i));
-        let mut contents = AuSei::new(layers, 0, self.same_timing);
+        let cvs = self
+            .cvs_layers
+            .or_else(|| layers.is_power_of_two().then_some(layers));
+        let mut contents = AuSei::for_source(
+            cvs.unwrap_or(layers),
+            0,
+            self.same_timing,
+            &self.timing_ols,
+            cvs,
+        );
         for (index, (nal, _)) in units.iter().enumerate() {
             size += nal.encoded_len();
             check_au_size(units.len(), size)?;
             if nal.must_discard() {
                 continue;
             }
-            nal.validate_ols_count(self.ols_count)?;
+            nal.validate_ols_count(self.timing_ols.count())?;
             let h = nal.header();
             if h.nal_unit_type == VvcNaluType::VpsNut
                 && let Some(vps) = &self.vps

@@ -1,6 +1,6 @@
 //! H.266 V4 §§7.4.3.2–4 and 8.1.1. An OLS index is neither a VPS
 //! layer index nor a nuh_layer_id.
-use super::{VvcConfig, VvcSequenceHeader, VvcVideoParameters};
+use super::{VvcConfig, VvcSequenceHeader, VvcVideoParameters, assembler::TimingOls};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSyntax,
     params::MAX_TEMPORAL_ID,
@@ -120,6 +120,7 @@ pub(super) enum OperatingPoints {
     Implicit(u8),
     Explicit {
         same_timing: bool,
+        timing_ols: TimingOls,
         default: u16,
         choices: Box<[LayerChoice]>,
     },
@@ -165,6 +166,7 @@ impl OperatingPoints {
         }
         Ok(Self::Explicit {
             same_timing: video.common_picture_timing(),
+            timing_ols: TimingOls::explicit(video),
             default: video.default_ols_index()?,
             choices: choices.into_boxed_slice(),
         })
@@ -179,10 +181,21 @@ impl OperatingPoints {
         }
     }
 
+    pub(super) fn timing_ols(&self) -> &TimingOls {
+        match self {
+            Self::Implicit(_) => &TimingOls::INFERRED,
+            Self::Explicit { timing_ols, .. } => timing_ols,
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         match self {
             Self::Implicit(_) => 0,
-            Self::Explicit { choices, .. } => size_of_val(choices.as_ref()),
+            Self::Explicit {
+                choices,
+                timing_ols,
+                ..
+            } => size_of_val(choices.as_ref()) + timing_ols.retained_bytes(),
         }
     }
 

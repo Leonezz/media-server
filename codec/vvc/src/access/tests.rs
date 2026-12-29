@@ -14,6 +14,7 @@ mod extraction;
 mod headers;
 mod inspection;
 mod layered;
+mod sei_timing;
 mod sequence;
 mod video;
 

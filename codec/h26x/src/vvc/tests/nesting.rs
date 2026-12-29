@@ -738,3 +738,146 @@ fn common_picture_timing_checks_the_full_nal_before_reduction() {
         messages.validate_composition(true).unwrap();
     }
 }
+
+#[test]
+fn direct_timing_checks_the_partial_order_at_the_offending_message() {
+    for (a, b) in [(203, 0), (0, 1), (0, 130), (1, 130)] {
+        let good = [a, 1, 0x59, b, 1, 0x58, 0x80];
+        valid(Prefix, &good).0.validate_composition(false).unwrap();
+        let bad = [b, 1, 0x58, a, 1, 0x59, 0x80];
+        let report = inspect(Prefix, &bad);
+        let messages = report.parsed.unwrap();
+        let second = node(&report.tree, "message[1].payload");
+        assert_eq!(report.tree.diagnostics[0].node_id, second.id);
+        assert_eq!(second.span.byte_range(), 5..6);
+        assert!(matches!(
+            messages.validate_composition(false),
+            Err(SeiError::Message { index: 1, kind, .. }) if kind == u32::from(a)
+        ));
+    }
+    for kind in [1, 130] {
+        let ok = [kind, 1, 0x58, 203, 1, 0x59, 0x80];
+        valid(Prefix, &ok).0.validate_composition(false).unwrap();
+    }
+}
+
+#[test]
+fn late_ols_timing_uses_original_logical_offsets_and_keeps_dui_separate() {
+    // Every DUI in the leading wrappers is below OLS 0. All are
+    // ordering evidence, with no per-AU payload to compare.
+    let mut ebsp = [133, 4, 0xb8, 130, 1, 0x80].repeat(MAX_SEI_MESSAGES);
+    let start = ebsp.len() as u32;
+    // OLS 0 and 2, BP and PT, one emulation prevention byte in the BP.
+    ebsp.extend([133, 11, 0x95, 0x20, 0, 4, 0, 0, 3, 1, 2, 1, 1, 0xe0]);
+    ebsp.extend([133, 4, 0xaa, 203, 1, 0x59, 0x80]);
+    let messages = plain(Prefix, &ebsp).unwrap();
+    assert!(messages.omitted_messages >= 2);
+    messages.validate_composition(false).unwrap();
+    let mut groups = messages.timing_groups();
+    let mut order = crate::VvcSeiTiming::default();
+    for _ in 0..MAX_SEI_MESSAGES {
+        let group = groups.next().unwrap();
+        assert_eq!(group.ols_indices.unwrap(), [0]);
+        assert_eq!(group.payloads().count(), 0);
+        order.append(group.timing).unwrap();
+    }
+    let group = groups.next().unwrap();
+    assert_eq!(group.ols_indices.unwrap(), [0, 2]);
+    assert!(group.timing.has_picture_timing());
+    assert!(order.append(group.timing).is_err());
+    assert!(
+        group
+            .payloads()
+            .map(|(h, off)| (h.kind, off - start))
+            .eq([(0, 6), (1, 12)])
+    );
+    let group = groups.next().unwrap();
+    assert_eq!(group.ols_indices.unwrap(), [1]);
+    assert!(
+        group
+            .payloads()
+            .map(|(h, off)| (h.kind, off - start))
+            .eq([(203, 18)])
+    );
+    assert!(groups.next().is_none());
+}
+
+#[test]
+fn explicit_ols_target_budget_is_inclusive() {
+    use wire_codec::{BitWrite, MsbBitWriter};
+    let mut bits = MsbBitWriter::new();
+    bits.write_bits(2, 2).unwrap(); // OLSs, no subpictures
+    bits.write_ue(255).unwrap();
+    for _ in 0..256 {
+        bits.write_ue(0).unwrap();
+    }
+    bits.write_ue(0).unwrap();
+    while !bits.bits_written().is_multiple_of(8) {
+        bits.write_bit(false);
+    }
+    let mut inner = bits.into_bytes().to_vec();
+    inner.extend([130, 1, 0x80]);
+    let wrapper = [&[133, inner.len() as u8][..], &inner].concat();
+    let n = VvcSeiMessages::MAX_LAYER_TARGETS;
+    let mut body = wrapper.repeat(n / 256);
+    let parse = |mut raw: Vec<u8>| {
+        raw.push(0x80);
+        plain(Prefix, &wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(raw))
+    };
+    let messages = parse(body.clone()).unwrap();
+    assert_eq!(
+        messages
+            .timing_groups()
+            .map(|group| group.ols_indices.unwrap().len())
+            .sum::<usize>(),
+        n
+    );
+    body.extend([133, 4, 0xb8, 130, 1, 0x80]);
+    assert!(
+        matches!(parse(body), Err(SeiError::Framing(WireCodecError::LengthOverflow { value, max }))
+            if value == n + 1 && max == n)
+    );
+}
+
+#[test]
+fn omitted_wrappers_own_a_final_empty_payload_but_no_following_message() {
+    let mut raw = [42, 1, 0x59].repeat(MAX_SEI_MESSAGES);
+    raw.extend([
+        133, 3, 0x30, 227, 0, // all layers
+        227, 0, // direct sibling
+        133, 4, 0x18, 227, 1, 0x58, // local wrapper
+        0x80,
+    ]);
+    let sei = plain(Prefix, &raw).unwrap();
+    let targets = sei.layer_payloads(0).map(|(h, _, mask, _)| (h.size, mask));
+    assert!(targets.eq([(0, u64::MAX), (0, 1), (1, 1)]));
+
+    let mut raw = [133, 4, 0xb8, 130, 1, 0x80].repeat(MAX_SEI_MESSAGES);
+    let start = raw.len() as u32;
+    raw.extend([
+        133, 4, 0xfa, 0x60, 1, 0, // OLS 0, subpicture ID 1
+        133, 4, 0xaa, 1, 1, 0x58, // OLS 1
+        0x80,
+    ]);
+    let sei = plain(Prefix, &raw).unwrap();
+    let mut last = sei.timing_groups().skip(MAX_SEI_MESSAGES);
+    let current = last.next().unwrap();
+    assert_eq!(current.subpicture_ids, [1]);
+    assert_eq!(current.ols_indices.unwrap(), [0]);
+    assert!(
+        current
+            .payloads()
+            .map(|(h, off)| (h.size, off - start))
+            .eq([(0, 6)])
+    );
+    let current = last.next().unwrap();
+    assert!(current.subpicture_ids.is_empty());
+    assert_eq!(current.ols_indices.unwrap(), [1]);
+    assert!(
+        current
+            .payloads()
+            .map(|(h, off)| (h.size, off - start))
+            .eq([(1, 11)])
+    );
+    assert!(last.next().is_none());
+}

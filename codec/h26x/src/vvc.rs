@@ -6,7 +6,8 @@ mod extract;
 mod hash;
 mod nesting;
 mod repetition;
-pub use nesting::VvcScalableNesting;
+pub use nesting::{Timing as VvcSeiTiming, VvcScalableNesting};
+pub use repetition::VvcSeiTimingGroup;
 pub(super) mod prefix;
 pub use hash::{VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes};
 use prefix::*;
@@ -135,6 +136,7 @@ impl VvcSeiMessages {
     ) -> WireCodecResult<()> {
         use nesting::{Contents, Timing};
         let timing = Timing::for_kind(header.kind);
+        let ordered = self.timing.can_precede(timing);
         self.timing.merge(timing);
         self.direct_hash |= header.kind == nesting::DECODED_PICTURE_HASH;
         self.direct_vcl |= nesting::vcl_associated(header.kind);
@@ -180,7 +182,7 @@ impl VvcSeiMessages {
             _ if matches!(syntax, VvcPayloadSyntax::Filler) => Contents::Filler,
             _ => Contents::Ordinary,
         };
-        let composition = self.contents.observe(contents, index, header.kind);
+        let composition = self.contents.observe(contents, index, header.kind, ordered);
         let conflict = match &data {
             SeiData::Codec(VvcSeiPayload::DecodedPictureHash(dph)) => {
                 self.hashes.record(dph.hash())

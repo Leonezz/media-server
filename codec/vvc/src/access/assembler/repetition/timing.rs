@@ -1,0 +1,224 @@
+//! H.266 D.2.2. Ordering is per OLS index. Content agreement is also
+//! required between OLSs with the same layers and sublayer counts.
+
+use super::{Content, payload, rbsp};
+use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, access::VvcVideoParameters};
+use bytes::Bytes;
+use codec_h26x::{VvcSeiMessages, VvcSeiTiming};
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ols {
+    layers: u64,
+    class: u16,
+}
+
+/// Retain only two facts per OLS from the VPS already bound for this
+/// picture. Prior AUs may still use the previous VPS at the same ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::access) struct TimingOls(Option<Arc<[Ols]>>);
+
+impl TimingOls {
+    pub(in crate::access) const INFERRED: Self = Self(None);
+
+    pub(in crate::access) fn explicit(video: &VvcVideoParameters) -> Self {
+        // Within one VPS, sublayers is indexed by VPS layer number. Full
+        // slice equality distinguishes absent layers from included layers
+        // with Some(0), without using PTL, output flags or DPB settings.
+        let mut classes = HashMap::new();
+        let entries = video
+            .output_layer_sets
+            .iter()
+            .enumerate()
+            .map(|(index, ols)| {
+                let class = *classes
+                    .entry(ols.sublayers.as_slice())
+                    .or_insert(index as u16);
+                let mut layers = 0;
+                for (i, need) in ols.sublayers.iter().enumerate() {
+                    if need.is_some() {
+                        layers |= 1u64 << video.layer_id(i).expect("VPS layer index").get();
+                    }
+                }
+                Ols { layers, class }
+            })
+            .collect();
+        Self(Some(entries))
+    }
+
+    pub(in crate::access) fn layers(&self, index: u16) -> Option<u64> {
+        self.0.as_ref()?.get(usize::from(index)).map(|o| o.layers)
+    }
+
+    pub(in crate::access) fn retained_bytes(&self) -> usize {
+        self.0.as_deref().map_or(0, size_of_val)
+    }
+
+    pub(in crate::access) fn count(&self) -> usize {
+        self.0.as_deref().map_or(1, <[Ols]>::len)
+    }
+
+    fn class(&self, id: u16) -> u16 {
+        self.0
+            .as_ref()
+            .and_then(|olss| olss.get(usize::from(id)))
+            .map_or(id, |o| o.class)
+    }
+
+    fn direct(&self, layers: Option<u64>, common_pt: bool) -> Vec<u16> {
+        let Some(olss) = self.0.as_ref() else {
+            return vec![0];
+        };
+        let mut ids = Vec::new();
+        for (i, ols) in olss.iter().enumerate() {
+            if common_pt || Some(ols.layers) == layers {
+                ids.push(i as u16);
+            }
+        }
+        // A bare cross-CVS header survey alone cannot prove which OLSs
+        // contain exactly the current CVS layers. Keep the common scope
+        // of direct messages distinct from every real VPS index.
+        if layers.is_none() {
+            ids.push(olss.len() as u16);
+        }
+        ids
+    }
+}
+
+// A whole-OLS message follows every part. An individual part follows
+// earlier whole-OLS messages and its own history. Keep their unions to
+// avoid rescanning the ID map on every whole-OLS message.
+#[derive(Default)]
+struct Order {
+    all: VvcSeiTiming,
+    whole: VvcSeiTiming,
+    parts: HashMap<u16, VvcSeiTiming>,
+}
+
+impl Order {
+    fn observe(&mut self, ids: &[u16], timing: VvcSeiTiming) -> VvcCodecResult<()> {
+        if ids.is_empty() {
+            self.all.append(timing)?;
+            self.whole.merge(timing);
+        } else {
+            let mut previous = self.whole;
+            previous.append(timing)?;
+            for &id in ids {
+                self.parts.entry(id).or_default().append(timing)?;
+            }
+            self.all.merge(timing);
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct AuTiming<'a> {
+    map: &'a TimingOls,
+    layers: Option<u64>,
+    direct: Option<Vec<u16>>,
+    common: Option<Vec<u16>>,
+    order: HashMap<u16, Order>,
+    single: u64,
+}
+
+impl<'a> AuTiming<'a> {
+    pub(super) fn new(map: &'a TimingOls, layers: Option<u64>, single: u64) -> Self {
+        Self {
+            map,
+            layers,
+            direct: None,
+            common: None,
+            order: HashMap::new(),
+            single,
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        nal: &VvcNalUnit,
+        messages: &VvcSeiMessages,
+        same_timing: bool,
+        content: &mut Content,
+        bytes: &mut Option<Bytes>,
+    ) -> VvcCodecResult<()> {
+        messages.validate_ols_count(self.map.count())?;
+        for group in messages.timing_groups() {
+            let ids = if let Some(ids) = group.ols_indices {
+                // D.2.2 and D.6.2. The layer is the lowest over all layers
+                // in all the OLSs named by this particular wrapper.
+                let mut layers = 0u64;
+                for &id in ids {
+                    layers |= self
+                        .map
+                        .layers(id)
+                        .ok_or_else(|| VvcCodecError::picture("unknown timing OLS"))?;
+                }
+                if layers.trailing_zeros() != u32::from(nal.header().nuh_layer_id.get()) {
+                    return Err(VvcCodecError::picture(
+                        "scalable nesting OLS layer mismatch",
+                    ));
+                }
+                if group.timing == VvcSeiTiming::default() {
+                    continue;
+                }
+                ids
+            } else {
+                // §7.4.6.1 gives common PT a wider scope for ordering,
+                // but D.2.2 still requires an OLS with every CVS layer.
+                let full = self
+                    .direct
+                    .get_or_insert_with(|| self.map.direct(self.layers, false));
+                if full.is_empty() {
+                    return Err(VvcCodecError::picture(
+                        "no OLS contains exactly the CVS layers for direct timing",
+                    ));
+                }
+                if same_timing && group.timing.has_picture_timing() {
+                    self.common
+                        .get_or_insert_with(|| self.map.direct(self.layers, true))
+                        .as_slice()
+                } else {
+                    full.as_slice()
+                }
+            };
+            // D.6.2: every list also covers the single subpicture of
+            // each proven singleton layer in this OLS.
+            let parts = |id| {
+                if self
+                    .map
+                    .layers(id)
+                    .is_some_and(|mask| mask & self.single != 0)
+                {
+                    &[][..]
+                } else {
+                    group.subpicture_ids
+                }
+            };
+            let work = ids.iter().map(|&id| parts(id).len().max(1)).sum();
+            content.charge(work)?;
+            for &id in ids {
+                self.order
+                    .entry(id)
+                    .or_default()
+                    .observe(parts(id), group.timing)?;
+            }
+            // Charge the first association above even for a DUI-only
+            // wrapper. Check each extra child before expanding its targets.
+            for (i, (header, offset)) in group.payloads().enumerate() {
+                if i != 0 {
+                    content.charge(work)?;
+                }
+                let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
+                let value = content.intern(header.kind, data);
+                for &id in ids {
+                    if !content.agrees(header.kind, self.map.class(id).into(), parts(id), value) {
+                        return Err(VvcCodecError::picture(
+                            "different timing payloads for equivalent OLSs in one AU",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -392,10 +392,19 @@ pub(super) enum Contents {
 }
 
 impl Contents {
-    pub(super) fn observe(&mut self, next: Self, index: u32, kind: u32) -> WireCodecResult<()> {
+    pub(super) fn observe(
+        &mut self,
+        next: Self,
+        index: u32,
+        kind: u32,
+        ordered: bool,
+    ) -> WireCodecResult<()> {
         use Contents::*;
         *self = match (*self, next) {
             (Conflict { .. }, _) => return Ok(()),
+            // Direct timing applies to a common set of OLSs. Wrapper
+            // ordering, in contrast, depends on their actual targets.
+            _ if !ordered => Conflict { index, kind },
             (Empty, new) => new,
             (a, b) if a == b => a,
             (Ordinary, NestedOther) | (NestedOther, Ordinary) => NestedOther,
@@ -412,8 +421,9 @@ impl Contents {
     }
 }
 
+/// H.266 D.2.2 ordering evidence for timing messages in one OLS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Timing {
+pub struct Timing {
     bp: bool,
     pub(super) pt: bool,
     dui: bool,
@@ -421,6 +431,22 @@ pub(super) struct Timing {
 }
 
 impl Timing {
+    /// Common picture timing applies to every OLS, even across layers.
+    pub fn has_picture_timing(self) -> bool {
+        self.pt
+    }
+
+    /// Merge a later group for this OLS only if its ordering is permitted.
+    pub fn append(&mut self, next: Self) -> WireCodecResult<()> {
+        if !self.can_precede(next) {
+            return Err(WireCodecError::InvalidData(
+                "out-of-order timing messages for one OLS",
+            ));
+        }
+        self.merge(next);
+        Ok(())
+    }
+
     pub(super) fn for_kind(kind: u32) -> Self {
         Self {
             bp: kind == BUFFERING_PERIOD,
@@ -430,7 +456,8 @@ impl Timing {
         }
     }
 
-    pub(super) fn merge(&mut self, next: Self) {
+    /// Combine evidence from disjoint scopes without imposing an order.
+    pub fn merge(&mut self, next: Self) {
         self.bp |= next.bp;
         self.pt |= next.pt;
         self.dui |= next.dui;

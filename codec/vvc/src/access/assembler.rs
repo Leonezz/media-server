@@ -14,7 +14,7 @@ use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspect
 mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
-pub(super) use repetition::{AuSei, PuSei};
+pub(super) use repetition::{AuSei, PuSei, TimingOls};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -836,7 +836,12 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .is_some_and(|layout| layout.regions.len() > 1);
             // §7.4.6.1 makes signalled timing common to the bitstream.
             self.same_timing |= picture.config.common_picture_timing();
-            let mut contents = AuSei::new(layer, if multi { 0 } else { layer }, self.same_timing);
+            let mut contents = AuSei::new(
+                layer,
+                if multi { 0 } else { layer },
+                self.same_timing,
+                picture.config.operating_points().timing_ols(),
+            );
             for (nal, tag) in &self.units {
                 if !nal.must_discard()
                     && let Err(error) = contents.observe(nal)

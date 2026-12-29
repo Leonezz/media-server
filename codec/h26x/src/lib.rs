@@ -18,7 +18,7 @@ pub use vvc::prefix::{
 };
 pub use vvc::{
     VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes, VvcScalableNesting,
-    VvcSei, VvcSeiIssue, VvcSeiMessages, VvcSeiPayload,
+    VvcSei, VvcSeiIssue, VvcSeiMessages, VvcSeiPayload, VvcSeiTiming, VvcSeiTimingGroup,
 };
 
 use std::{borrow::Cow, ops::Range};

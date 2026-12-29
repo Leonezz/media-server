@@ -3,8 +3,8 @@
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
     assembler::{
-        AuSei, PuSei, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
-        check_pu_order,
+        AuSei, PuSei, TimingOls, aud_unit, check_after_ph, check_au_size, check_aud,
+        check_non_vcl_header, check_pu_order,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
@@ -82,7 +82,14 @@ impl<T> VvcPhysicalAccessUnit<T> {
     }
 }
 
+struct LayerGraph {
+    vps: VvcNalUnit,
+    rules: Vec<LayerRules>,
+    timing_ols: TimingOls,
+}
+
 pub(super) struct PhysicalVideo {
+    timing_ols: TimingOls,
     pub(super) same_timing: bool,
     pub(super) vps: Option<VvcNalUnit>,
     pub(super) layer: VvcLayerId,
@@ -91,24 +98,16 @@ pub(super) struct PhysicalVideo {
 
 impl PhysicalVideo {
     fn check_ols(&self, index: u16, layers: u64, excluded: &mut u64) -> VvcCodecResult<()> {
-        let Some(vps) = &self.vps else {
+        if self.vps.is_none() {
             if index != 0 {
                 return Err(VvcCodecError::picture("unknown inferred OLS"));
             }
             return Ok(());
-        };
-        let params =
-            VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))?;
-        let ols = params
-            .output_layer_sets
-            .get(usize::from(index))
-            .ok_or_else(|| VvcCodecError::picture("unknown OPI output layer set"))?;
-        let mut included = 0u64;
-        for (i, count) in ols.sublayers.iter().enumerate() {
-            if count.is_some() {
-                included |= 1 << params.layer_id(i).expect("VPS layer index").get();
-            }
         }
+        let included = self
+            .timing_ols
+            .layers(index)
+            .ok_or_else(|| VvcCodecError::picture("unknown OPI output layer set"))?;
         *excluded = layers & !included;
         if *excluded != 0 {
             return Err(VvcCodecError::picture("CVS layer outside signalled OPI"));
@@ -201,6 +200,7 @@ impl SourceSequence {
             if starts_cvs { layers } else { self.layers },
             single,
             video.same_timing,
+            &video.timing_ols,
         );
         for (i, pu) in pictures.iter().enumerate() {
             let end = pictures.get(i + 1).map_or(units.len(), |next| next.start);
@@ -338,7 +338,7 @@ pub struct VvcAccessUnitSplitter<T> {
     sequence: SourceSequence,
     pictures: Option<PhysicalPictures>,
     syntax: [Option<(OrderSyntax, bool)>; 1 << SPS_VPS_ID_BITS],
-    graph: Option<(VvcNalUnit, Vec<LayerRules>)>,
+    graph: Option<LayerGraph>,
     // §7.4.6.1 makes this signal common across all VPSs and SPSs. Keep
     // positive evidence from the parameter sets we have actually bound.
     same_timing: bool,
@@ -585,9 +585,9 @@ impl<T> VvcAccessUnitSplitter<T> {
                 if pictures.eos_layers & layer == 0 {
                     pictures.eos_layers |= layer;
                     if pictures.video.vps.is_some()
-                        && let Some((_, rules)) = &self.graph
+                        && let Some(graph) = &self.graph
                     {
-                        for r in rules {
+                        for r in &graph.rules {
                             if r.dependencies & layer != 0 {
                                 pictures.eos_dependents |= bit(r.id);
                             }
@@ -751,8 +751,8 @@ impl<T> VvcAccessUnitSplitter<T> {
             .then(|| self.sets.get(Slot::Vps(id)).cloned())
             .transpose()?;
         let implicit;
-        let rules = if let Some(vps) = &vps {
-            if !same_vps_content(self.graph.as_ref().map(|(nal, _)| nal), Some(vps)) {
+        let (rules, timing_ols) = if let Some(vps) = &vps {
+            if !same_vps_content(self.graph.as_ref().map(|g| &g.vps), Some(vps)) {
                 let params = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                     vps.payload().clone(),
                 ))?;
@@ -760,18 +760,22 @@ impl<T> VvcAccessUnitSplitter<T> {
                 let rules = (0..=params.additional_layers.len())
                     .map(|i| params.layer_rules(params.layer_id(i).expect("known layer")))
                     .collect::<VvcCodecResult<Vec<_>>>()?;
-                self.graph = Some((vps.clone(), rules));
+                self.graph = Some(LayerGraph {
+                    vps: vps.clone(),
+                    rules,
+                    timing_ols: TimingOls::explicit(&params),
+                });
             }
-            self.graph
-                .as_ref()
-                .expect("loaded VPS")
-                .1
+            let graph = self.graph.as_ref().expect("loaded VPS");
+            let rules = graph
+                .rules
                 .iter()
                 .find(|r| r.id == layer)
-                .ok_or_else(|| VvcCodecError::picture("VCL layer absent from active VPS"))?
+                .ok_or_else(|| VvcCodecError::picture("VCL layer absent from active VPS"))?;
+            (rules, graph.timing_ols.clone())
         } else {
             implicit = LayerRules::single(layer);
-            &implicit
+            (&implicit, TimingOls::INFERRED)
         };
         rules.validate(sps.header().nuh_layer_id, pps_layer, false)?;
         let slot = &mut self.syntax[usize::from(pps.pps_seq_parameter_set_id)];
@@ -852,6 +856,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 },
             },
             PhysicalVideo {
+                timing_ols,
                 vps,
                 layer,
                 max_tid: prefix.sps_max_sublayers_minus1,

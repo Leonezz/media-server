@@ -1,6 +1,9 @@
 //! H.266 V4 D.2.2. Repetitions are limited per physical PU. Content
 //! agreement is checked per target over the complete multi-layer AU.
 
+mod timing;
+pub(in crate::access) use timing::TimingOls;
+
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax};
 use bytes::Bytes;
 use codec_h26x::{SeiPayload, VvcSeiMessages};
@@ -134,6 +137,34 @@ struct Content {
 }
 
 impl Content {
+    fn charge(&mut self, work: usize) -> VvcCodecResult<()> {
+        self.work += work;
+        if self.work > MAX_AU_TARGETS {
+            return Err(WireCodecError::LengthOverflow {
+                value: self.work,
+                max: MAX_AU_TARGETS,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    // Hash each exact payload once before expanding its targets.
+    // HashMap verifies full key equality, including all extension bytes.
+    fn intern(&mut self, kind: u32, bytes: Bytes) -> usize {
+        let next = self.values.len();
+        *self.values.entry((kind, bytes)).or_insert(next)
+    }
+
+    // Timing and layer payload types are disjoint. The second key
+    // identifies an OLS equivalence class or a nuh_layer_id respectively.
+    fn agrees(&mut self, kind: u32, scope: u32, ids: &[u16], value: usize) -> bool {
+        self.targets
+            .entry((kind, scope))
+            .or_insert_with(|| Target::Parts(HashMap::new()))
+            .accepts(ids, value)
+    }
+
     fn add(
         &mut self,
         kind: u32,
@@ -142,20 +173,11 @@ impl Content {
         single: u64,
         ids: &[u16],
     ) -> VvcCodecResult<()> {
-        self.work += (layers & single).count_ones() as usize
-            + (layers & !single).count_ones() as usize * ids.len().max(1);
-        if self.work > MAX_AU_TARGETS {
-            return Err(WireCodecError::LengthOverflow {
-                value: self.work,
-                max: MAX_AU_TARGETS,
-            }
-            .into());
-        }
-        // Intern the exact bytes before expanding targets. Do not compare
-        // a large payload repeatedly for every targeted subpicture.
-
-        let next = self.values.len();
-        let value = *self.values.entry((kind, bytes)).or_insert(next);
+        self.charge(
+            (layers & single).count_ones() as usize
+                + (layers & !single).count_ones() as usize * ids.len().max(1),
+        )?;
+        let value = self.intern(kind, bytes);
         while layers != 0 {
             let layer = layers.trailing_zeros();
             layers &= layers - 1;
@@ -164,11 +186,7 @@ impl Content {
             } else {
                 ids
             };
-            let target = self
-                .targets
-                .entry((kind, layer))
-                .or_insert_with(|| Target::Parts(HashMap::new()));
-            if !target.accepts(ids, value) {
+            if !self.agrees(kind, layer, ids, value) {
                 return Err(VvcCodecError::picture(
                     "different SEI payloads for the same AU target",
                 ));
@@ -190,6 +208,7 @@ struct Pending<'a> {
 
 pub(in crate::access) struct AuSei<'a> {
     same_timing: bool,
+    timing: timing::AuTiming<'a>,
     layers: u64,
     single: u64,
     pending: Option<Pending<'a>>,
@@ -199,9 +218,27 @@ pub(in crate::access) struct AuSei<'a> {
 impl<'a> AuSei<'a> {
     /// D.2.2 and D.6.2. Without the active SPS we can prove intersections
     /// by ID or whole-layer selection but cannot infer singleton coverage.
-    pub(in crate::access) fn new(layers: u64, single: u64, same_timing: bool) -> Self {
+    pub(in crate::access) fn new(
+        layers: u64,
+        single: u64,
+        same_timing: bool,
+        map: &'a TimingOls,
+    ) -> Self {
+        Self::for_source(layers, single, same_timing, map, Some(layers))
+    }
+
+    // A caller with only the entire stream's header survey can supply
+    // candidate layers for layer targets but must not infer CVS membership.
+    pub(in crate::access) fn for_source(
+        layers: u64,
+        single: u64,
+        same_timing: bool,
+        map: &'a TimingOls,
+        cvs_layers: Option<u64>,
+    ) -> Self {
         Self {
             same_timing,
+            timing: timing::AuTiming::new(map, cvs_layers, single),
             layers,
             single,
             pending: None,
@@ -215,6 +252,13 @@ impl<'a> AuSei<'a> {
         };
         messages.validate_composition(self.same_timing)?;
         let mut bytes = None;
+        self.timing.observe(
+            nal,
+            messages,
+            self.same_timing,
+            &mut self.content,
+            &mut bytes,
+        )?;
         for (header, offset, mask, ids) in messages.layer_payloads(nal.header().nuh_layer_id.get())
         {
             let layers = mask & self.layers;
@@ -233,7 +277,7 @@ impl<'a> AuSei<'a> {
                 if std::ptr::eq(first.nal, nal) {
                     bytes = Some(first_rbsp);
                 }
-            } else if self.content.values.is_empty() {
+            } else if self.content.targets.is_empty() {
                 self.pending = Some(Pending {
                     nal,
                     header,
