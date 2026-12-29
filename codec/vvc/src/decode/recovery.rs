@@ -57,6 +57,39 @@ pub(super) struct Stored {
     pub(super) layer_id: VvcLayerId,
     pub(super) picture: ReferencePicture,
     pub(super) origin: [i64; 2],
+    // Original zero-slot binding of both lists, checked against the
+    // exported field before this local picture is used as ColPic.
+    pub(super) shared_strp: Option<i32>,
+}
+
+// §§8.3.2 and 8.5.2.12. Record the producing slice's binding.
+// An absent long-term mark alone cannot identify an STRP.
+fn shared_native_strp<T, R: Copy + Eq>(
+    au: &CodedPicture<'_, T>,
+    batch: &VvcOutputBatch<R>,
+) -> Option<i32> {
+    if au.config().is_independent_layer()
+        || !super::layered::direct_tools(au)
+        || au.picture_header().ph_temporal_mvp_enabled_flag == Some(true)
+    {
+        return None;
+    }
+    let [refs] = batch.references.as_slice() else {
+        return None;
+    };
+    let [[a], [b]] = refs.lists.each_ref().map(Vec::as_slice) else {
+        return None;
+    };
+    let VvcReferenceTarget::ShortTerm(past) = a.target else {
+        return None;
+    };
+    (past < batch.poc
+        && refs.collocated.is_none()
+        && matches!(a.source, VvcReferenceSource::Picture { poc, .. } if poc == past)
+        && a == b
+        && a.active
+        && a.scale.is_some_and(|s| !s.constraints_active))
+    .then_some(past)
 }
 
 // Keep this AU's borrowed PUs out of the current layer's DPB.
@@ -219,7 +252,7 @@ impl Recovery {
         }
     }
 
-    pub(super) fn decode<T, R: Copy>(
+    pub(super) fn decode<T, R: Copy + Eq>(
         &mut self,
         au: &CodedPicture<'_, T>,
         batch: &VvcOutputBatch<R>,
@@ -764,6 +797,7 @@ impl Recovery {
             });
             self.pictures.push(Stored {
                 layer_id: config.layer_id(),
+                shared_strp: shared_native_strp(au, batch),
                 origin: config.reference_geometry().scaling_origin(),
                 picture: ReferencePicture {
                     poc: batch.poc,

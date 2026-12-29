@@ -99,10 +99,13 @@ impl Sampler<'_> {
             .ok_or(DecodeError::MissingReference)?;
         let inter_layer_col = matches!(binding.target, VvcReferenceTarget::InterLayer { .. });
         if info.inter.non_merge.inter_affine_flag {
-            // §§8.5.5.7 and 8.5.2.12. With both ILRP markings
-            // present the walker can derive each list's own AMVP from
-            // the native ColPic, including an unselected candidate.
-            if self.mixed_rpr_pair && t.input.current_ref_long_term && field.is_long_term(col_poc) {
+            // §§8.5.5.7 and 8.5.2.12. A checked pair of native STRP
+            // slots supplies only the short-term candidate. The current
+            // ILRP still needs its own LT marking to exclude that motion.
+            if self.mixed_rpr_pair
+                && t.input.current_ref_long_term
+                && (field.is_long_term(col_poc) || col.shared_strp.is_some())
+            {
                 return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol)
                     .map(Some);
             }

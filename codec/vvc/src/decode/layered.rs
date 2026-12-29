@@ -507,6 +507,12 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     Ok(selected)
 }
 
+#[cfg(feature = "decode")]
+enum ColPicBindings<'a> {
+    SharedStrp(i32),
+    InterLayer(&'a crate::output::VvcSliceReferences<u64>, ColMotion),
+}
+
 // §§8.3.3 and 8.5.2.12. A reference at ColPic's own POC must be
 // an ILRP. An independent ColPic can also reference an LTRP at a
 // different POC. Check the actual slot and the native field's marking
@@ -525,13 +531,18 @@ fn validate_temporal_field(
     field: &oxideav_h266::inter::MotionField,
     col_poc: i32,
     (width, height): (u32, u32),
-    refs: Option<(&crate::output::VvcSliceReferences<u64>, ColMotion)>,
+    refs: Option<ColPicBindings<'_>>,
 ) -> Result<(), DecodeError> {
     // The exported motion grid has one entry per 4×4 luma block.
     let (cols, rows) = (width.div_ceil(4), height.div_ceil(4));
     if (field.blocks_w, field.blocks_h) != (cols, rows)
         || field.field.len() as u64 != u64::from(cols) * u64::from(rows)
         || field.ref_pocs.len() != field.field.len()
+    {
+        return Err(DecodeError::InconsistentPicture);
+    }
+    if let Some(ColPicBindings::SharedStrp(past)) = refs
+        && (past >= col_poc || !field.long_term_pocs().is_empty())
     {
         return Err(DecodeError::InconsistentPicture);
     }
@@ -554,7 +565,12 @@ fn validate_temporal_field(
                 diff_pic_order_cnt(col_poc, poc)?;
                 // The second list selection is the collocated block's own
                 // reference. Its slot was bound to an exact PU by the plan.
-                if let Some((refs, motion)) = refs {
+                if let Some(ColPicBindings::SharedStrp(past)) = refs
+                    && (index != 0 || poc != past)
+                {
+                    return Err(DecodeError::MissingReference);
+                }
+                if let Some(ColPicBindings::InterLayer(refs, motion)) = refs {
                     let binding = refs.lists[list]
                         .get(index as usize)
                         .filter(|r| r.active && r.source.poc() == Some(poc))
@@ -607,7 +623,12 @@ fn an_inter_layer_field_must_resolve_the_blocks_own_list_and_slot() {
         collocated: None,
     };
     let check = |refs: &VvcSliceReferences<u64>| {
-        validate_temporal_field(&field, 2, (4, 4), Some((refs, ColMotion::Projected)))
+        validate_temporal_field(
+            &field,
+            2,
+            (4, 4),
+            Some(ColPicBindings::InterLayer(refs, ColMotion::Projected)),
+        )
     };
     check(&refs).unwrap();
     // The slots and POCs resolve, but this export has no LT marking.
@@ -616,7 +637,12 @@ fn an_inter_layer_field_must_resolve_the_blocks_own_list_and_slot() {
         list[0].target = VvcReferenceTarget::LongTerm(1);
     }
     assert!(matches!(
-        validate_temporal_field(&field, 2, (4, 4), Some((&long_term, ColMotion::Native))),
+        validate_temporal_field(
+            &field,
+            2,
+            (4, 4),
+            Some(ColPicBindings::InterLayer(&long_term, ColMotion::Native))
+        ),
         Err(DecodeError::InconsistentPicture)
     ));
     refs.lists[1].swap(0, 1);
@@ -631,6 +657,33 @@ fn an_inter_layer_field_must_resolve_the_blocks_own_list_and_slot() {
     ));
     refs.lists[1].truncate(1);
     assert!(matches!(check(&refs), Err(DecodeError::MissingReference)));
+}
+
+#[cfg(all(test, feature = "decode"))]
+#[test]
+fn a_shared_strp_must_match_both_colpic_slots_and_resolved_pocs() {
+    use oxideav_h266::inter::MotionField;
+
+    let mut field = MotionField::new(4, 4);
+    let cell = &mut field.field[0];
+    cell.available = true;
+    cell.mode_inter = true;
+    cell.pred_flag_l0 = true;
+    cell.pred_flag_l1 = true;
+    cell.ref_idx_l0 = 0;
+    cell.ref_idx_l1 = 0;
+    field.ref_pocs = vec![(1, 1)];
+    let check = |f: &MotionField| {
+        validate_temporal_field(f, 2, (4, 4), Some(ColPicBindings::SharedStrp(1)))
+    };
+    check(&field).unwrap();
+    field.field[0].ref_idx_l1 = 1;
+    assert!(matches!(check(&field), Err(DecodeError::MissingReference)));
+    field.field[0].ref_idx_l1 = 0;
+    for pair in [(0, 1), (1, 2)] {
+        field.ref_pocs[0] = pair;
+        assert!(matches!(check(&field), Err(DecodeError::MissingReference)));
+    }
 }
 
 #[cfg(all(test, feature = "decode"))]
@@ -826,7 +879,10 @@ impl LayeredDecoder {
                             field,
                             pic.poc(),
                             pu.config().reference_geometry().coded_size(),
-                            Some((&batches[i].batch.references[0], source.temporal)),
+                            Some(ColPicBindings::InterLayer(
+                                &batches[i].batch.references[0],
+                                source.temporal,
+                            )),
                         )?;
                         Some(Arc::clone(field))
                     } else {
@@ -834,6 +890,7 @@ impl LayeredDecoder {
                     };
                     Ok::<_, DecodeError>(Stored {
                         layer_id: lower.layer_id(),
+                        shared_strp: None,
                         origin: lower.config().reference_geometry().scaling_origin(),
                         picture: ReferencePicture {
                             poc: pic.poc(),
@@ -868,7 +925,12 @@ impl LayeredDecoder {
                     .motion_field
                     .as_deref()
                     .ok_or(DecodeError::MissingReference)?;
-                check_temporal_field(field, poc, pu.config().reference_geometry().coded_size())?;
+                validate_temporal_field(
+                    field,
+                    poc,
+                    pu.config().reference_geometry().coded_size(),
+                    col.shared_strp.map(ColPicBindings::SharedStrp),
+                )?;
             }
             let picture = recovery.decode(
                 &pu.coded_picture(),

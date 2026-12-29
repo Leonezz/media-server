@@ -4124,16 +4124,48 @@ fn a_mixed_spatial_colpic_exports_both_reference_markings_for_temporal_amvp() {
                 case.pair(direct_vector(0)(dx, dy), direct_vector(1)(-dx, -dy))
             )
         );
-        let map = pictures[2].block_map().unwrap();
-        for y in (0..32).step_by(4) {
-            for x in (0..32).step_by(4) {
-                let native = direct_vector(1)(dx + 2 - y, dy + 2 + x);
-                let scaled = direct_vector(2)(-dx, -dy);
-                assert_eq!(
-                    map.subblock_at(x as u32, y as u32),
-                    Some(case.pair(native, scaled))
-                );
-            }
+        check_temporal_amvp_grid(&pictures[2], case, dx, dy, direct_vector(2)(-dx, -dy));
+    }
+}
+
+#[test]
+fn a_shared_native_strp_supplies_only_the_short_term_temporal_candidate() {
+    for (case, expected, changed) in gpm::SpatialProf::SHARED_STRP_VTM {
+        let pictures = check_prof_pair(
+            |disabled| case.shared_strp_upper(disabled),
+            2,
+            expected,
+            changed,
+            true,
+            Some(true),
+        );
+        assert_eq!(
+            pictures[1].block_map().unwrap().at(32, 32).unwrap().motion,
+            InterMotion::Translational([direct_vector(0)(24, -28), direct_vector(0)(-24, 28)])
+        );
+        let (dx, dy) = match case {
+            gpm::SpatialProf::L0 => (24, -28),
+            gpm::SpatialProf::L1 => (-24, 28),
+        };
+        check_temporal_amvp_grid(&pictures[2], case, dx, dy, direct_vector(2)(0, 0));
+    }
+}
+
+fn check_temporal_amvp_grid(
+    picture: &Picture,
+    case: gpm::SpatialProf,
+    dx: i32,
+    dy: i32,
+    scaled: Option<Translation>,
+) {
+    let map = picture.block_map().unwrap();
+    for y in (0..32).step_by(4) {
+        for x in (0..32).step_by(4) {
+            let native = direct_vector(1)(dx + 2 - y, dy + 2 + x);
+            assert_eq!(
+                map.subblock_at(x as u32, y as u32),
+                Some(case.pair(native, scaled))
+            );
         }
     }
 }

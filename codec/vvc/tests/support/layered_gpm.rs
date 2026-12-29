@@ -477,6 +477,36 @@ impl SpatialProf {
         data
     }
 
+    // DecoderApp 24.0 -p 2. Replace both POC 1 lists with the
+    // same native STRP. POC 2 can use only its short-term candidate.
+    pub const SHARED_STRP_VTM: [(Self, [&str; 2], [usize; 3]); 2] = [
+        (
+            Self::L0,
+            [
+                "ffcc23d1885980a98adaef54f1b66a6c7557e95f3193a451c53ca85c212b3c3e",
+                "7fdd06525e84cb855f31968373906c7249715eeb0d52342d76685e7eb1fd1507",
+            ],
+            [0, 0, 468],
+        ),
+        (
+            Self::L1,
+            [
+                "87a72fa8035ac61645e59641c0caeaa0a20ea3b80ab3605d37025045819eceb8",
+                "1a09f4bc1cc66c8193a80be76523cf8fbcabd2f21fe6cbe2987c7ee6e70a6062",
+            ],
+            [0, 0, 540],
+        ),
+    ];
+
+    pub fn shared_strp_upper(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = self.exported_upper(disable_prof);
+        data[885..888].copy_from_slice(&[0x24, 0xd3, 0x37]);
+        // The two STRPs need one extra RPL bit. The rest of the
+        // weighted header now has the same alignment as POC 2.
+        data.copy_within(1192..1205, 888);
+        data
+    }
+
     pub fn local_temporal_upper(self, disable_prof: bool) -> Vec<u8> {
         let mut data = self.local_upper(disable_prof);
         self.enable_tmvp_header(&mut data[884..901]);

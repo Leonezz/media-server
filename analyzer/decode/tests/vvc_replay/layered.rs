@@ -1264,6 +1264,40 @@ fn temporal_amvp_replays_distinct_short_term_and_inter_layer_colpic_vectors() {
 }
 
 #[test]
+fn temporal_amvp_replays_a_shared_strp_without_copying_it_into_the_scaled_list() {
+    for (case, [_, hash], _) in gpm::SpatialProf::SHARED_STRP_VTM {
+        replay_weighted_upper(
+            &case.shared_strp_upper(false),
+            hash,
+            |i, [base, _], previous, units| {
+                let Some(id) = previous else { return };
+                if i == 5 {
+                    assert_eq!(
+                        units.at(32, 32).unwrap().motion,
+                        SpatialMotion::Translational([
+                            spatial_vector(id, 0, 0, 24, -28),
+                            spatial_vector(id, 0, 0, -24, 28),
+                        ])
+                    );
+                } else {
+                    let (dx, dy) = match case {
+                        gpm::SpatialProf::L0 => (24, -28),
+                        gpm::SpatialProf::L1 => (-24, 28),
+                    };
+                    let scaled = spatial_vector(base, 2, 0, 0, 0);
+                    for (pos, x, y) in [(0, 2, 2), (28, -26, 30)] {
+                        assert_eq!(
+                            units.subblock_at(pos, pos).unwrap().vectors,
+                            case.pair(spatial_vector(id, 1, 0, dx + x, dy + y), scaled)
+                        );
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
