@@ -14,7 +14,9 @@ use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspect
 mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
-pub(super) use repetition::{AuSei, BpLimits, CvsBuffering, CvsDeclarations, PuSei, TimingOls};
+pub(super) use repetition::{
+    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, PuSei, TimingOls,
+};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -860,6 +862,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 start,
                 BpLimits::sequence(picture.config.sequence()),
             )
+            .with_pictures(BpPictures::single(&picture))
             .with_max_ctbs(pic_size_in_ctbs(
                 &picture.config.sequence().prefix,
                 &picture.config.picture().prefix,

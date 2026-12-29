@@ -4,7 +4,7 @@
 mod declarations;
 mod timing;
 pub(in crate::access) use declarations::CvsDeclarations;
-pub(in crate::access) use timing::{BpLimits, CvsBuffering, TimingOls};
+pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, TimingOls};
 
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax};
 use bytes::Bytes;
@@ -269,6 +269,11 @@ impl<'a> AuSei<'a> {
         limits: BpLimits,
     ) -> Self {
         self.timing.bind(cvs, start, limits);
+        self
+    }
+
+    pub(in crate::access) fn with_pictures(mut self, pictures: BpPictures<'a>) -> Self {
+        self.timing.pictures = Some(pictures);
         self
     }
 

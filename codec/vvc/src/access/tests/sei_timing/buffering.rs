@@ -224,3 +224,184 @@ fn cross_au_subpicture_intersections_include_singleton_inference() {
         }
     }
 }
+
+// Both HRDs present, one CPB each, scales (bit_rate, size, DU size) =
+// (0, 1, 2). NAL: 32 bits / 64 bps, DU 64 / 256. VCL: 32 / 192,
+// DU 64 / 448. VCL DU duration is 12857 + 1/7 ticks, not 12858.
+const SCHEDULE: &[u8] = &[0xd0, 0x00, 0x12, 0xfc, 0x87, 0x9c, 0x20];
+const LIMITS: [u32; 8] = [45000, 65535, 22500, 65535, 15000, 65535, 12857, 65535];
+
+#[test]
+fn sps_delay_limits_follow_the_matching_schedule_not_the_offsets() {
+    let mut units = vtm()[..7].to_vec();
+    let original = units[1].clone();
+    units[1] = with_timing(&original, 1, 25, SCHEDULE);
+    units.insert(5, period(WIDTHS, LIMITS));
+    let mut readers = Readers::default();
+    readers.picture(&units, None);
+    for i in (0..8).step_by(2) {
+        let mut above = LIMITS;
+        above[i] += 1;
+        let mut bad = units.clone();
+        bad[5] = period(WIDTHS, above);
+        readers.picture(&bad, Some(5));
+        // No in-band HRD, so no proof of a duration violation.
+        bad[1] = original.clone();
+        readers.picture(&bad, None);
+    }
+}
+
+#[test]
+fn bp_eligibility_uses_the_attached_ph_and_all_of_its_slices() {
+    let stream = first(DU, 17);
+    let (idr, p) = stream.split_at(10);
+    let mut readers = Readers::default();
+    for non_reference in [false, true] {
+        readers.picture(idr, None);
+        let mut next = p.to_vec();
+        assert_eq!(next[2].header().nal_unit_type, VvcNaluType::PhNut);
+        if non_reference {
+            next[2] = edited(&next[2], |b| b[0] |= 0x40);
+        }
+        assert_eq!(
+            next[2].picture_header().unwrap().ph_non_ref_pic_flag,
+            non_reference
+        );
+        next.insert(0, idr[2].clone());
+        readers.picture(&next, non_reference.then_some(0));
+    }
+}
+
+#[test]
+fn discardable_and_alternative_bp_constraints_follow_the_target_ols() {
+    let stream = first(GROUPED, 18);
+    let check = |base_only: bool, non_reference: [bool; 2], alt: bool, bad: bool| {
+        let mut splitter = VvcAccessUnitSplitter::default();
+        let mut next = stream[13..].to_vec();
+        for (i, flag) in [1, 3].into_iter().zip(non_reference) {
+            if flag {
+                next[i] = edited(&next[i], |b| b[0] |= 0x20); // embedded PH
+            }
+            assert_eq!(next[i].picture_header().unwrap().ph_non_ref_pic_flag, flag);
+        }
+        // Presence of bp_use_alt_cpb_params_flag is restricted even
+        // when its value is zero (1101 0100 vs 1100 1000).
+        let mut bp = vec![0, 4, 0x80, 0, 0, if alt { 0xd4 } else { 0xc8 }];
+        if base_only {
+            bp.splice(..0, [133, 7, 0xb8]);
+        }
+        next.insert(1, prefix(0, bp));
+        for (units, bad) in [(&stream[..13], false), (&next[..], bad)] {
+            for (i, nal) in units.iter().enumerate() {
+                assert!(splitter.push(nal.clone(), i).unwrap().is_none());
+            }
+            let mut at = None;
+            let result = splitter.finish_access_unit_tracked(|&id| at = Some(id), Err);
+            assert_eq!(result.is_err(), bad, "{:?}", result.err());
+            if bad {
+                assert_eq!(at, Some(1));
+            }
+        }
+    };
+    // A reference in layer 1 counts for the full OLS, not OLS 0.
+    check(false, [true, false], false, false);
+    check(true, [true, false], false, true);
+    check(true, [false, true], false, false);
+    check(false, [true, true], false, true);
+    check(false, [false, false], true, true);
+    check(true, [false, false], true, true);
+    let mut idr = stream[..13].to_vec();
+    idr.insert(6, prefix(0, vec![0, 4, 0x80, 0, 0, 0xd4]));
+    assert!(physical(idr).is_ok());
+    // GDR is also eligible even when it has a nonzero recovery count.
+    let mut gdr = first(include_bytes!("../../../../tests/vtm-gdr-p.vvc"), 6);
+    gdr.insert(5, prefix(0, vec![0, 4, 0x80, 0, 0, 0xd4]));
+    Readers::default().picture(&gdr, None);
+}
+
+#[test]
+fn pending_sps_replacement_cannot_change_the_previous_delay_bound() {
+    let stream = vtm();
+    let signalled = with_timing(&stream[1], 1, 25, SCHEDULE);
+    for strict_first in [true, false] {
+        let mut start = stream[..7].to_vec();
+        let mut following = stream[1..=5].to_vec(); // no AUD to force early completion
+        if strict_first {
+            start[1] = signalled.clone();
+        } else {
+            following[0] = signalled.clone();
+        }
+        let mut above = LIMITS;
+        above[0] += 1;
+        start.insert(5, period(WIDTHS, above));
+        let mut splitter = VvcAccessUnitSplitter::default();
+        let mut at = None;
+        let mut push = |i, n| splitter.push_tracked(n, i, |&t| at = Some(t), Err, |_| {});
+        let last = following.pop().unwrap();
+        for (i, n) in start.into_iter().chain(following).enumerate() {
+            assert!(push(i, n).unwrap().is_none());
+        }
+        let result = push(100, last);
+        if strict_first {
+            assert!(result.is_err());
+            assert_eq!(at, Some(5));
+        } else {
+            assert!(result.unwrap().is_some());
+            assert!(splitter.finish().unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn vps_table_applies_only_to_its_multilayer_ols_before_extraction() {
+    use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
+    let mut source = first(GROUPED, 13);
+    // Insert the same schedule as SCHEDULE into OLS 1 of VTM's VPS.
+    // vps_timing_hrd_params_present_flag changes at RBSP bit 159.
+    let mut body = unescape_ebsp_to_rbsp(source[2].payload()).into_owned();
+    assert_eq!(body.split_off(19), [0x56, 0x40]);
+    body.push(0x57);
+    body.extend(1u32.to_be_bytes());
+    body.extend(25u32.to_be_bytes());
+    body.extend([0xd0, 0, 0x12, 0xfe, 0x43, 0xce, 0x40]);
+    source[2] = VvcNalUnit::try_new(source[2].header(), rbsp_vec_to_ebsp_bytes(body)).unwrap();
+    let survey: VvcLayerSurvey = source.iter().map(VvcNalUnit::header).collect();
+    let intact = physical(source.clone()).unwrap();
+    let plan = survey
+        .select(
+            &intact,
+            Some(VvcOperatingPoint::try_new(0, 0).unwrap()),
+            None,
+        )
+        .unwrap();
+    let check = |nal: VvcNalUnit, reject: bool| {
+        let mut units = source.clone();
+        units.insert(6, nal);
+        assert_eq!(
+            physical(units.clone()).err(),
+            reject.then_some(6),
+            "BP header {:02x?}",
+            &units[6].payload()[..4]
+        );
+        let extracted = plan.extract_au(units.into_iter().zip(0..).collect());
+        assert_eq!(extracted.is_err(), reject, "{:?}", extracted.err());
+    };
+    check(period(WIDTHS, LIMITS), false);
+    let mut over = LIMITS;
+    over[6] += 1;
+    let late = period(WIDTHS, over);
+    check(late.clone(), true);
+    let rbsp = unescape_ebsp_to_rbsp(late.payload());
+    let nested = &rbsp[..rbsp.len() - 1];
+    let wrapped = |ids: &[u8]| {
+        let len = (ids.len() + nested.len()) as u8;
+        prefix(0, [&[133, len][..], ids, nested].concat())
+    };
+    // OLS 0 uses its SPS, which carries no CPB schedule.
+    check(wrapped(&[0xb8]), false);
+    // This wrapper names both OLSs, including the one with the DU bound.
+    check(wrapped(&[0x97]), true);
+    // C.7 derives a separate schedule for an explicit subpicture.
+    // D.6.2 allows only a zero delta for a two-OLS VPS. Name both.
+    check(wrapped(&[0xd7, 0xa0]), false);
+}

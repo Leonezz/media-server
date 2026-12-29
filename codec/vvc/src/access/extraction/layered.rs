@@ -211,7 +211,7 @@ impl VvcOlsPlan {
         Ok(())
     }
 
-    pub(in crate::access) fn keep_picture(&self, pu: PhysicalPu) -> bool {
+    pub(in crate::access) fn keep_picture(&self, pu: &PhysicalPu) -> bool {
         pu.temporal_id <= self.operating_point().highest_tid()
             && self
                 .sublayer_count(pu.layer)
@@ -233,7 +233,7 @@ impl VvcOlsPlan {
         let mut kept = 0;
         let mut irap = true;
         let mut gdr = true;
-        for &pu in &au.pictures {
+        for pu in &au.pictures {
             if self.observed[usize::from(pu.layer.get())] & (1 << pu.temporal_id) == 0 {
                 return Err(VvcCodecError::picture(
                     "VCL header not covered by input index",

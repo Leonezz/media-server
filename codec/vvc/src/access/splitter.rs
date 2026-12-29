@@ -1,10 +1,11 @@
 //! H.266 V4 §§7.4.2.4.3–4 and 8.3.1. Delimit physical picture units before
 //! OLS projection. A dependent layer can inherit the complete AU POC.
 use super::{
-    VvcSequenceHeader, VvcVideoParameters,
+    VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
-        AuSei, BpLimits, CvsBuffering, CvsDeclarations, PuSei, TimingOls, aud_unit, check_after_ph,
-        check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
+        AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, PuSei, TimingOls, aud_unit,
+        check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
+        pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
@@ -15,6 +16,7 @@ use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcSyntax,
     output::derive_poc, params::SPS_VPS_ID_BITS,
 };
+use std::sync::Arc;
 use wire_codec::{BitRead, ByteReader, RbspBitCursor, WireInspect, inspect::OwnedRbspBitReader};
 
 #[derive(Default, Clone, Copy)]
@@ -36,8 +38,17 @@ struct Picture {
     required_htid_plus1: u8,
 }
 
-#[derive(Clone, Copy)]
+struct SpsSyntax {
+    order: OrderSyntax,
+    single_subpicture: bool,
+    limits: BpLimits,
+    timing: Option<Arc<VvcTimingHrd>>,
+}
+
 pub(super) struct PhysicalPu {
+    pub timing: Option<Arc<VvcTimingHrd>>,
+    pub max_tid: u8,
+    pub not_discardable: bool,
     ctbs: u64,
     single_subpicture: bool,
     pub start: usize,
@@ -208,6 +219,7 @@ impl SourceSequence {
             &video.timing_ols,
         )
         .with_buffering(&mut self.buffering, starts_cvs, video.limits)
+        .with_pictures(BpPictures::physical(&pictures))
         // A DUI applies to an operation point, not the layer carrying
         // the SEI NAL. Use a safe upper bound if picture sizes differ.
         .with_max_ctbs(pictures.iter().map(|p| p.ctbs).max().expect("physical PU"));
@@ -351,7 +363,7 @@ pub struct VvcAccessUnitSplitter<T> {
     sets: ParameterSets,
     sequence: SourceSequence,
     pictures: Option<PhysicalPictures>,
-    syntax: [Option<(OrderSyntax, bool, BpLimits)>; 1 << SPS_VPS_ID_BITS],
+    syntax: [Option<SpsSyntax>; 1 << SPS_VPS_ID_BITS],
     graph: Option<LayerGraph>,
     // §7.4.6.1 makes this signal common across all VPSs and SPSs. Keep
     // positive evidence from the parameter sets we have actually bound.
@@ -376,7 +388,7 @@ impl<T> Default for VvcAccessUnitSplitter<T> {
             sets: ParameterSets::default(),
             sequence: SourceSequence::default(),
             pictures: None,
-            syntax: [None; 1 << SPS_VPS_ID_BITS],
+            syntax: [const { None }; 1 << SPS_VPS_ID_BITS],
             graph: None,
             same_timing: false,
             order: [LayerOrder::default(); VvcLayerId::MAX_ASSIGNED as usize + 1],
@@ -616,7 +628,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     return Err(VvcCodecError::picture("duplicate picture header"));
                 }
                 if standalone.is_some() || nal.picture_header().is_some() {
-                    let (picture, video) = self.picture(&nal, standalone)?;
+                    let (picture, video, timing) = self.picture(&nal, standalone)?;
                     if let Some(prev) = self.delimited_after.take()
                         && !picture.starts_au_after(prev)
                     {
@@ -636,6 +648,9 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
+                        timing,
+                        max_tid: video.max_tid,
+                        not_discardable: false,
                         ctbs: picture.ctbs,
                         single_subpicture: picture.single_subpicture,
                         sps_updates: self.sets.sps_updates,
@@ -725,6 +740,15 @@ impl<T> VvcAccessUnitSplitter<T> {
                     && !picture.non_reference
                     && !matches!(kind, RadlNut | RaslNut)
                 {
+                    // §§3.115, 3.118 and D.3.2. Even in a mixed picture,
+                    // one non-leading VCL proves this is not RADL or RASL.
+                    self.pictures
+                        .as_mut()
+                        .expect("active picture")
+                        .pictures
+                        .last_mut()
+                        .expect("current PU")
+                        .not_discardable = true;
                     self.order[usize::from(picture.layer.get())].previous_tid0 = Some(picture.poc);
                 }
                 self.candidate = None;
@@ -743,7 +767,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         &mut self,
         vcl: &VvcNalUnit,
         standalone: Option<usize>,
-    ) -> VvcCodecResult<(Picture, PhysicalVideo)> {
+    ) -> VvcCodecResult<(Picture, PhysicalVideo, Option<Arc<VvcTimingHrd>>)> {
         let nal = standalone.map_or(vcl, |i| &self.pending[i].0);
         let ph = nal.picture_header().expect("PH or embedded PH");
         let header = vcl.header();
@@ -795,23 +819,25 @@ impl<T> VvcAccessUnitSplitter<T> {
         };
         rules.validate(sps.header().nuh_layer_id, pps_layer, false)?;
         let slot = &mut self.syntax[usize::from(pps.pps_seq_parameter_set_id)];
-        let (syntax, single_subpicture, limits) = match *slot {
+        let bound = match slot {
             Some(s) => s,
             None => {
                 let sequence = VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(
                     sps.payload().clone(),
                 ))?;
                 self.same_timing |= sequence.common_picture_timing();
-                *slot.insert((
-                    OrderSyntax::new(&sequence),
-                    sequence
+                slot.insert(SpsSyntax {
+                    order: OrderSyntax::new(&sequence),
+                    single_subpicture: sequence
                         .subpictures
                         .as_ref()
                         .is_none_or(|layout| layout.regions.len() == 1),
-                    BpLimits::sequence(&sequence),
-                ))
+                    limits: BpLimits::sequence(&sequence),
+                    timing: sequence.timing_hrd.map(Arc::new),
+                })
             }
         };
+        let syntax = bound.order;
         // Resume at the logical end of the already parsed prefix. This
         // cannot be inferred from raw offsets in the presence of EPBs.
         let mut bits = OwnedRbspBitReader::new(nal.payload().as_ref());
@@ -860,7 +886,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         Ok((
             Picture {
                 ctbs: pic_size_in_ctbs(prefix, pps),
-                single_subpicture,
+                single_subpicture: bound.single_subpicture,
                 layer,
                 lsb,
                 poc,
@@ -874,13 +900,14 @@ impl<T> VvcAccessUnitSplitter<T> {
                 },
             },
             PhysicalVideo {
-                limits,
+                limits: bound.limits,
                 timing_ols,
                 vps,
                 layer,
                 max_tid: prefix.sps_max_sublayers_minus1,
                 same_timing: self.same_timing,
             },
+            bound.timing.clone(),
         ))
     }
 }

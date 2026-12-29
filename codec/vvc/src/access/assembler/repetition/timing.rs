@@ -3,7 +3,10 @@
 
 mod buffering;
 mod du;
+mod operation;
 pub(in crate::access) use buffering::{BpLimits, CvsBuffering};
+pub(in crate::access) use operation::BpPictures;
+use operation::VpsHrd;
 
 use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{
@@ -19,6 +22,7 @@ struct Ols {
     layers: u64,
     ordinary: [u64; MAX_TEMPORAL_ID as usize + 1],
     class: u16,
+    hrd_index: Option<u8>,
 }
 
 /// Retain membership, temporal selection and equivalence from the VPS
@@ -27,12 +31,14 @@ struct Ols {
 pub(in crate::access) struct TimingOls {
     entries: Option<Arc<[Ols]>>,
     video: Option<BpLimits>,
+    hrd: Option<Arc<VpsHrd>>,
 }
 
 impl TimingOls {
     pub(in crate::access) const INFERRED: Self = Self {
         entries: None,
         video: None,
+        hrd: None,
     };
 
     pub(in crate::access) fn explicit(video: &VvcVideoParameters) -> Self {
@@ -63,12 +69,14 @@ impl TimingOls {
                     layers,
                     ordinary,
                     class,
+                    hrd_index: ols.vps_ols_timing_hrd_idx,
                 }
             })
             .collect();
         Self {
             entries: Some(entries),
             video: Some(BpLimits::video(video)),
+            hrd: VpsHrd::bind(video),
         }
     }
 
@@ -81,6 +89,7 @@ impl TimingOls {
 
     pub(in crate::access) fn retained_bytes(&self) -> usize {
         self.entries.as_deref().map_or(0, size_of_val)
+            + self.hrd.as_deref().map_or(0, VpsHrd::retained_bytes)
     }
 
     pub(in crate::access) fn count(&self) -> usize {
@@ -190,6 +199,7 @@ pub(super) struct AuTiming<'a> {
     prefix: du::Prefix,
     limits: Option<BpLimits>,
     cvs: Option<&'a mut CvsBuffering>,
+    pub(super) pictures: Option<BpPictures<'a>>,
     pub(super) max_ctbs: u64,
 }
 
@@ -206,6 +216,7 @@ impl<'a> AuTiming<'a> {
             prefix: du::Prefix::new(),
             limits: map.video,
             cvs: None,
+            pictures: None,
             max_ctbs: u64::MAX,
         }
     }
@@ -347,12 +358,25 @@ impl<'a> AuTiming<'a> {
                 if let Some(limits) = self.limits {
                     limits.check(bp)?;
                 }
-                if let Some(cvs) = self.cvs.as_deref_mut() {
+                if self.cvs.is_some() || self.map.hrd.is_some() {
                     let slots = bp.sublayers.len() * bp.sublayers[0].len();
                     // One association per target was charged above.
                     content.charge(work * (slots - 1))?;
                     for &id in ids {
-                        cvs.observe(bp, id, parts(id))?;
+                        // The extraction-only path can verify a bound
+                        // multi-layer VPS without retaining any PH state.
+                        if let Some(layers) = self.layers {
+                            self.map.check_period(
+                                bp,
+                                id,
+                                layers,
+                                !group.subpicture_ids.is_empty(),
+                                self.pictures.as_mut(),
+                            )?;
+                        }
+                        if let Some(cvs) = self.cvs.as_deref_mut() {
+                            cvs.observe(bp, id, parts(id))?;
+                        }
                     }
                 }
             }

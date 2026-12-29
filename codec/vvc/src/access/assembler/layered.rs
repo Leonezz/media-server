@@ -302,7 +302,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         let mut units = Vec::with_capacity(au.units.len());
         let mut entries = Vec::with_capacity(au.pictures.len());
         let mut input = au.units.into_iter();
-        for (i, &pu) in au.pictures.iter().enumerate() {
+        for (i, pu) in au.pictures.iter().enumerate() {
             if self.ended || !self.plan.keep_picture(pu) {
                 return Err(VvcCodecError::picture("picture outside projected OLS"));
             }

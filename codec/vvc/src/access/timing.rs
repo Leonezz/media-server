@@ -64,25 +64,14 @@ impl VvcSequenceHeader {
             return Ok(limits);
         };
         let max_tid = self.prefix.sps_max_sublayers_minus1;
-        let layer = match (
-            max_tid,
-            hrd.sps_sublayer_cpb_params_present_flag,
-            &hrd.sublayers[..],
-        ) {
-            (1.., Some(true), layers) if layers.len() == usize::from(max_tid) + 1 => {
-                &layers[usize::from(tid)]
-            }
-            (0, None, [highest]) | (1.., Some(false), [highest]) => highest,
-            _ => return Err(VvcCodecError::picture("inconsistent NAL HRD sublayers")),
-        };
-        let (Some(rate_scale @ 0..=15), Some(size_scale @ 0..=15)) =
-            (hrd.general.bit_rate_scale, hrd.general.cpb_size_scale)
-        else {
-            return Err(VvcCodecError::picture("invalid NAL HRD scales"));
-        };
+        let explicit = hrd.sps_sublayer_cpb_params_present_flag;
+        let layer = VvcHrdSublayer::for_tid(&hrd.sublayers, max_tid, tid)
+            .filter(|_| explicit == (max_tid > 0).then_some(hrd.sublayers.len() > 1))
+            .ok_or_else(|| VvcCodecError::picture("inconsistent NAL HRD sublayers"))?;
         for schedule in &layer.nal_schedules {
-            let bit_rate = (u64::from(schedule.bit_rate_value_minus1) + 1) << (6 + rate_scale);
-            let cpb_size_bits = (u64::from(schedule.cpb_size_value_minus1) + 1) << (4 + size_scale);
+            let (bit_rate, cpb_size_bits) = schedule
+                .au_limits(&hrd.general)
+                .ok_or_else(|| VvcCodecError::picture("invalid NAL HRD scales"))?;
             if bit_rate <= limits.max_bit_rate && cpb_size_bits <= limits.cpb_size_bits {
                 return Ok(VvcNalHrdLimits {
                     bit_rate,
@@ -134,12 +123,7 @@ impl VvcTimingHrd {
     }
 
     pub(super) fn retained_heap_bytes(&self) -> usize {
-        allocation(&self.sublayers)
-            + self
-                .sublayers
-                .iter()
-                .map(|s| allocation(&s.nal_schedules) + allocation(&s.vcl_schedules))
-                .sum::<usize>()
+        VvcHrdSublayer::retained_bytes(&self.sublayers)
     }
 }
 
@@ -246,6 +230,26 @@ pub struct VvcHrdSublayer {
 }
 
 impl VvcHrdSublayer {
+    pub(super) fn retained_bytes(rows: &Vec<Self>) -> usize {
+        allocation(rows)
+            + rows
+                .iter()
+                .map(|s| allocation(&s.nal_schedules) + allocation(&s.vcl_schedules))
+                .sum::<usize>()
+    }
+
+    // §7.4.6.3. A single highest row also applies to all lower sublayers.
+    pub(super) fn for_tid(rows: &[Self], highest: u8, tid: u8) -> Option<&Self> {
+        if tid > highest {
+            return None;
+        }
+        match rows {
+            [row] => Some(row),
+            rows if rows.len() == usize::from(highest) + 1 => rows.get(usize::from(tid)),
+            _ => None,
+        }
+    }
+
     pub(super) fn decode_ols(
         b: &mut impl BitCursor,
         general: &VvcGeneralTimingHrd,
@@ -341,6 +345,43 @@ fn increasing_rate(
 }
 
 impl VvcCpbSchedule {
+    // §7.4.6.3 (109)–(112). Keep BitRate and CpbSize on the same
+    // schedule. The AU and DU bit rates share one scale, the sizes do not.
+    fn limits(
+        hrd: &VvcGeneralTimingHrd,
+        rate: u32,
+        size: u32,
+        size_scale: Option<u8>,
+    ) -> Option<(u64, u64)> {
+        let (Some(rate_scale @ 0..=15), Some(size_scale @ 0..=15)) =
+            (hrd.bit_rate_scale, size_scale)
+        else {
+            return None;
+        };
+        Some((
+            (u64::from(rate) + 1) << (6 + rate_scale),
+            (u64::from(size) + 1) << (4 + size_scale),
+        ))
+    }
+
+    pub(super) fn au_limits(&self, hrd: &VvcGeneralTimingHrd) -> Option<(u64, u64)> {
+        Self::limits(
+            hrd,
+            self.bit_rate_value_minus1,
+            self.cpb_size_value_minus1,
+            hrd.cpb_size_scale,
+        )
+    }
+
+    pub(super) fn du_limits(&self, hrd: &VvcGeneralTimingHrd) -> Option<(u64, u64)> {
+        Self::limits(
+            hrd,
+            self.bit_rate_du_value_minus1?,
+            self.cpb_size_du_value_minus1?,
+            hrd.cpb_size_du_scale,
+        )
+    }
+
     fn decode(b: &mut impl BitCursor, count: u8, du: bool) -> VvcCodecResult<Vec<Self>> {
         let f = &Self::F;
         let mut schedules: Vec<Self> = Vec::with_capacity(usize::from(count));
