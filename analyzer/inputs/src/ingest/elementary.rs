@@ -243,8 +243,13 @@ impl Av2History {
         }
         tu.extended_layers().all(|layer| {
             let first = &layer[0];
+            let previous = if tu.initial_stream_assignment().is_some() {
+                first.header().xlayer_id()
+            } else {
+                first.stream_id()
+            };
             first.header().obu_type == Av2ObuType::ClosedLoopKey
-                || self.sources.contains_key(&first.stream_id())
+                || self.sources.contains_key(&previous)
         })
     }
 
@@ -1133,6 +1138,12 @@ impl AssemblyIndex {
         } else if tu.ends_previous_multistream() {
             // Output order still needs the pending pictures from the old CMVS.
             history.sources.clear();
+        } else if tu.initial_stream_assignment().is_some() {
+            for (x, sources) in std::mem::take(&mut history.sources) {
+                if let Some(stream) = tu.successor_stream_id(x) {
+                    history.sources.insert(stream, sources);
+                }
+            }
         }
         history.reconstruction = reconstruction;
         let mut layers = 0u32;

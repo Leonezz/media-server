@@ -34,6 +34,9 @@ impl<T> Av2ImplicitOutputs<T> {
 pub struct Av2OutputOrder<T> {
     position: Option<Av2AssemblyPosition>,
     layers: BTreeMap<u8, StreamOutput<T>>,
+    // A preceding standalone X absent from the first MSDO has no
+    // assigned decoder context. Only a confirmed end can release it.
+    unassigned: Vec<T>,
 }
 
 enum Reconfiguration {
@@ -105,6 +108,7 @@ impl<T> Default for Av2OutputOrder<T> {
         Self {
             position: None,
             layers: BTreeMap::new(),
+            unassigned: Vec::new(),
         }
     }
 }
@@ -145,9 +149,9 @@ impl<T> Av2OutputOrder<T> {
         }
         let old = self.position.as_ref().and_then(|p| *p.0);
         let next = *unit.position.0;
-        if unit.ends_previous_multistream() || old.is_none_or(|c| c.ends_before(next)) {
+        if unit.ends_previous_multistream() || old.map_or(next.is_none(), |c| c.ends_before(next)) {
             Reconfiguration::EndSequence
-        } else if old == next {
+        } else if old.is_none() || old == next {
             Reconfiguration::AwaitKeys
         } else {
             Reconfiguration::Discontinuity
@@ -173,6 +177,7 @@ impl<T> Av2OutputOrder<T> {
         let before = match self.reconfiguration(unit) {
             Reconfiguration::EndSequence => self.flush_streams(),
             Reconfiguration::AwaitKeys => {
+                self.assign_streams(unit);
                 self.layers.retain(|_, state| {
                     let ids = state.take_pending();
                     if ids.is_empty() {
@@ -191,10 +196,27 @@ impl<T> Av2OutputOrder<T> {
         self.advance(unit, id, before)
     }
 
+    fn assign_streams(&mut self, unit: &Av2TemporalUnit) {
+        let Some(first) = self
+            .position
+            .as_ref()
+            .and_then(|p| unit.assignment_after(p))
+        else {
+            return;
+        };
+        for (x, mut state) in std::mem::take(&mut self.layers) {
+            if let Some(stream) = first.stream_index(x) {
+                self.layers.insert(stream, state);
+            } else {
+                self.unassigned.extend(state.take_pending());
+            }
+        }
+    }
+
     fn flush_streams(&mut self) -> Vec<T> {
         // Logical stream order is stable even when an MSDO renumbers X.
         // Different streams need not have comparable display positions.
-        let mut output = Vec::new();
+        let mut output = std::mem::take(&mut self.unassigned);
         for state in std::mem::take(&mut self.layers).into_values() {
             match state {
                 StreamOutput::Active(mut layer) => layer.flush(None, &mut output),
@@ -232,6 +254,7 @@ impl<T> Av2OutputOrder<T> {
             self.position = Some(unit.position());
             return None;
         }
+        self.assign_streams(unit);
         let previous = if unit.ends_previous_multistream() {
             self.flush_streams()
         } else {

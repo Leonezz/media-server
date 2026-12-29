@@ -1217,3 +1217,106 @@ fn monotonic_streams_follow_coding_order_without_a_strictly_increasing_hint() {
         }
     }
 }
+
+#[test]
+fn first_msdo_binds_pending_outputs_by_x_then_follows_the_logical_stream() {
+    // §7.4.3. X1 and X2 become stream 0 and 1 respectively. A first
+    // assignment is not a reassignment of a previous MSDO's stream 1.
+    let data = include_bytes!("../data/avm-x-closed.obu");
+    let operation = Av2Obu::decode_exact(&data[114..123]).unwrap();
+    for x in [1, 2] {
+        let mut assembler = Av2TemporalAssembler::default();
+        let mut order = Av2OutputOrder::default();
+        let first = assemble(
+            &mut assembler,
+            vec![
+                td(),
+                in_extended_layer(seq(), x),
+                in_extended_layer(clk(), x),
+            ],
+        )
+        .unwrap();
+        order.observe_unit(&first, |_| 0).unwrap();
+        let pending =
+            assemble(&mut assembler, vec![td(), in_extended_layer(regular(), x)]).unwrap();
+        order.observe_unit(&pending, |_| 1).unwrap();
+        assert_eq!(order.clone().finish(), [1]);
+        let mut branch = assembler.clone();
+        let both = assemble(
+            &mut branch,
+            Av2ObuStream::decode_exact(&data[112..203]).unwrap().obus,
+        )
+        .unwrap();
+        let releases = order.clone().observe_unit(&both, |i| i + 2).unwrap();
+        assert_eq!(releases[usize::from(x - 1)].before, [1]);
+        assert!(releases[usize::from(2 - x)].before.is_empty());
+
+        // Only the peer starts a new CVS. A later MSDO exchanges the
+        // physical labels. It must not cause a second numeric remapping.
+        let key = |op: Av2Obu, layer| {
+            vec![
+                td(),
+                op,
+                in_extended_layer(seq(), layer),
+                in_extended_layer(clk(), layer),
+            ]
+        };
+        let mut replacement = Av2TemporalAssembler::default();
+        let other = assemble(&mut replacement, key(operation.clone(), 3 - x)).unwrap();
+        let mut switched = order.clone();
+        assert!(
+            switched.observe_reconfigured_unit(&other, |_| 2).unwrap()[0]
+                .before
+                .is_empty()
+        );
+        let own = assemble(&mut replacement, key(operation.clone(), x)).unwrap();
+        assert_eq!(switched.observe_unit(&own, |_| 3).unwrap()[0].before, [1]);
+        assert!(switched.finish().is_empty());
+
+        let peer = assemble(&mut assembler, key(operation.clone(), 3 - x)).unwrap();
+        assert_eq!(peer.successor_stream_id(x), Some(x - 1));
+        assert_eq!(peer.successor_stream_id(0), None);
+        assert!(
+            order.observe_unit(&peer, |_| 2).unwrap()[0]
+                .before
+                .is_empty()
+        );
+        assert_eq!(order.clone().finish(), [1]);
+        let shifted = assemble(&mut assembler, key(self::operation(false), x - 1)).unwrap();
+        assert!(shifted.initial_stream_assignment().is_none());
+        assert_eq!(shifted.successor_stream_id(x - 1), Some(x - 1));
+        assert_eq!(order.observe_unit(&shifted, |_| 3).unwrap()[0].before, [1]);
+        assert!(order.finish().is_empty());
+    }
+}
+
+#[test]
+fn first_msdo_does_not_borrow_an_unlisted_x_or_revive_a_failed_chain() {
+    let data = include_bytes!("../data/avm-x-closed.obu");
+    let next = || Av2ObuStream::decode_exact(&data[112..203]).unwrap().obus;
+    let mut assembler = Av2TemporalAssembler::default();
+    let mut order = Av2OutputOrder::default();
+    let first = assemble(&mut assembler, vec![td(), seq(), clk()]).unwrap();
+    order.observe_unit(&first, |_| 0).unwrap();
+    let delayed = assemble(&mut assembler, vec![td(), regular()]).unwrap();
+    order.observe_unit(&delayed, |_| 1).unwrap();
+    let mut failed = assembler.clone();
+    let mut malformed = next();
+    malformed.pop();
+    assert!(assemble(&mut failed, malformed).is_err());
+    let after_gap = assemble(&mut failed, next()).unwrap();
+    assert!(after_gap.initial_stream_assignment().is_none());
+    let mut broken = order.clone();
+    broken.observe_unit(&after_gap, |i| i + 2).unwrap();
+    assert!(broken.finish().is_empty());
+
+    // Stream 0 is X1. X0's old pending picture cannot have been
+    // triggered by this CLK, and is still owed at the complete end.
+    let joint = assemble(&mut assembler, next()).unwrap();
+    let out = order.observe_unit(&joint, |i| i + 2).unwrap();
+    assert!(
+        out.iter()
+            .all(|event| event.before.is_empty() && event.after.is_empty())
+    );
+    assert_eq!(order.finish(), [1]);
+}

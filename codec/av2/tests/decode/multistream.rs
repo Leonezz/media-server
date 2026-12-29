@@ -376,3 +376,41 @@ fn a_waiting_show_existing_instruction_never_uses_another_streams_slots() {
         "be2ea2cfad73fceaf9cc16841d9cc5ccf27d39c90f72f6af5fd07200ab3763df"
     );
 }
+
+#[test]
+fn first_msdo_keeps_the_absent_streams_original_reference_and_reservation() {
+    use codec_av2::assembly::Av2DecodeStep;
+    let data = include_bytes!("../data/avm-x-closed.obu");
+    // §7.1 per-X extraction, AVM 1.0.0 --rawvideo. Start one physical
+    // X before the first MSDO [1, 2]. The new CLK belongs to its peer.
+    for (old, peer, expected) in [
+        (123..163, 163..203, [62, 191, 63, 191]),
+        (163..203, 123..163, [191, 62, 63, 191]),
+    ] {
+        let input = [
+            &data[112..114],
+            &data[old],
+            &data[112..123],
+            &data[peer],
+            &data[203..234],
+        ]
+        .concat();
+        let units = assemble(&input, &[(0, input.len())]);
+        assert_eq!(units[1].decode_step(), Av2DecodeStep::Continue);
+        assert!(matches!(
+            ReconstructionHistory::advance(None, &units[1]),
+            Err(DecodeError::MissingReference)
+        ));
+        let mut decoder = Decoder::default();
+        let mut actual = Vec::new();
+        for unit in &units {
+            for i in 0..unit.frames().len() {
+                let picture = decoder.decode_frame(unit, i).unwrap().unwrap();
+                let bytes = grain::visible_bytes(&picture);
+                assert_eq!(bytes, vec![bytes[0]; 128 * 96]);
+                actual.push(bytes[0]);
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+}

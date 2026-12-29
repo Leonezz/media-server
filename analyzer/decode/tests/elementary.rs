@@ -1771,3 +1771,60 @@ fn av2_auxiliary_tracks_the_display_clock_across_reordered_pictures() {
         check(&open("copy.mp4", exported));
     }
 }
+
+#[test]
+fn first_msdo_warm_open_requires_the_original_x_and_replays_all_leading_frames() {
+    use analyzer_inputs::{AnalyzerError, ByteSource, InputOptions, formats};
+    use open_multistream::{RAMP, SWAPPED, TD, closed, upper};
+
+    let start = |key: &[u8]| [TD, key, TD, SWAPPED, &closed(8), &upper(&RAMP[78..206])].concat();
+    let whole = |data: Vec<u8>| {
+        InputOptions::default()
+            .with_av2_complete_stream()
+            .open_source(
+                ByteSource::from_bytes("assigned", data.into()),
+                formats::AV2_OBU,
+            )
+    };
+    // [1, 0] puts X1 in decoder 0. An earlier X0 key cannot authorize
+    // this X1 OLK, even though X0 also used decoder 0 before the MSDO.
+    assert!(matches!(
+        whole(start(&closed(0))),
+        Err(AnalyzerError::InvalidRange(_))
+    ));
+
+    let bytes = [start(&upper(&closed(0))), upper(&RAMP[206..])].concat();
+    let cut = open("assigned.obu", bytes.clone());
+    let session = whole(bytes).unwrap();
+    let graph = session.presentation();
+    assert_eq!(cut.presentation().pictures(), graph.pictures());
+    assert!(
+        cut.presentation().displays().iter().eq(graph
+            .displays()
+            .iter()
+            .take(cut.presentation().displays().len()))
+    );
+    let mut video = playback().video();
+    let mut hash = Sha256::new();
+    for event in graph.displays() {
+        let trigger = graph.action(event.trigger).unwrap().record;
+        let selection = VideoSelection::Display(event.id);
+        let hot = ready(video.decode_selection(&session, trigger, selection, || false));
+        let cold = ready(
+            playback()
+                .video()
+                .decode_selection(&session, trigger, selection, || false),
+        );
+        assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+        for plane in hot.planes.as_u8().unwrap() {
+            hash.update(plane);
+        }
+    }
+    // AVM 1.0.0 rawvideo, §7.1 extracted streams. The X0 CLK is
+    // displayed immediately after X1's first 64x64 monochrome picture.
+    assert_eq!(graph.displays().len(), 13);
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "d684f3eb1c00039541e647c89e83031b332893889843e0e83629c4f3edac4634"
+    );
+}

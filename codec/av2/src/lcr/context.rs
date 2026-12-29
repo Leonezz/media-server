@@ -292,12 +292,6 @@ pub(crate) struct MultistreamConfig {
     monotonic: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Multistream {
-    config: MultistreamConfig,
-    embedded: [u8; NAMESPACES],
-}
-
 impl MultistreamConfig {
     fn ends(self, allocation: Option<Allocation>, global: impl FnOnce() -> bool) -> bool {
         match allocation {
@@ -390,12 +384,14 @@ pub struct Av2LayerContext {
     live: Arc<Bank>,
     unit: Unit,
     serial: u64,
-    multistream: Option<Multistream>,
+    multistream: Option<MultistreamConfig>,
+    // Counts are physical before the first MSDO, including standalone X.
+    embedded: [u8; NAMESPACES],
 }
 
 impl Av2LayerContext {
     pub(crate) fn multistream_config(&self) -> Option<MultistreamConfig> {
-        self.multistream.map(|m| m.config)
+        self.multistream
     }
 
     /// Restore surviving external declarations after a discontinuity.
@@ -404,6 +400,7 @@ impl Av2LayerContext {
         self.unit = Unit::default();
         self.serial = 0;
         self.multistream = None;
+        self.embedded.fill(0);
     }
 
     /// Original offsets of definitions still reachable through any binding.
@@ -554,15 +551,19 @@ impl Av2LayerContext {
             .ok_or_else(|| Problem::UnitLimit.at(records.first().map_or(0, |r| r.offset)))?;
         self.unit = Unit::boundaries(records);
         let mut renamed = Vec::new();
+        let msdo = if self.unit.access != 0 {
+            records
+                .iter()
+                .find_map(|r| r.obu.msdo())
+                .or_else(|| self.external.msdo().map(Av2LayerSource::operation))
+        } else {
+            None
+        };
         if self.unit.access != 0
             && let Some(previous) = self.multistream
         {
-            let msdo = records
-                .iter()
-                .find_map(|r| r.obu.msdo())
-                .or_else(|| self.external.msdo().map(Av2LayerSource::operation));
             self.unit.ends_multistream = self.unit.closed != 0
-                && previous.config.ends(msdo.map(Allocation::from), || {
+                && previous.ends(msdo.map(Allocation::from), || {
                     self.closed_uses_global(records)
                 });
             // §7.3.2 permits reassignment without ending the CMVS. The
@@ -578,10 +579,17 @@ impl Av2LayerContext {
                 }
             }
         }
-        if !self.unit.ends_multistream
-            && let Some(previous) = self.multistream
+        if !self.unit.ends_multistream && self.multistream.is_some() {
+            self.unit.embedded = self.embedded;
+        } else if self.multistream.is_none()
+            && let Some(first) = msdo
         {
-            self.unit.embedded = previous.embedded;
+            // A peer's first CLK does not restart an absent X (§7.4.6).
+            // The parameter bank already addresses the old physical X.
+            for sub in &first.sub_streams {
+                let x = usize::from(sub.sub_xlayer_id);
+                self.unit.embedded[x] = self.embedded[x];
+            }
         }
         if renamed.is_empty() && !self.unit.ends_multistream {
             return Ok(renamed);
@@ -667,7 +675,7 @@ impl Av2LayerContext {
             Some(first) => first.global.as_ref()?,
             None => self
                 .live
-                .record(GLOBAL, self.multistream?.config.global_id?)?
+                .record(GLOBAL, self.multistream?.global_id?)?
                 .global()?,
         };
         let Record::Global(record) = global.record() else {
@@ -921,10 +929,8 @@ impl Av2LayerContext {
                     }
                 }
             }
-            self.multistream = config.map(|config| Multistream {
-                config,
-                embedded: self.unit.embedded,
-            });
+            self.multistream = config;
+            self.embedded = self.unit.embedded;
         }
         if let Some(pending) = self.unit.pending_external.take() {
             self.external = pending;

@@ -326,3 +326,46 @@ fn cancelled_complete_opens_cannot_publish_a_partial_drain() {
         }
     }
 }
+
+#[test]
+fn first_msdo_retains_the_original_producer_for_a_late_redisplay() {
+    let data = include_bytes!("../../../../codec/av2/tests/data/avm-x-closed.obu");
+    // Each §7.1 extracted substream is independently decodable. Slot
+    // 1 belongs to the P before the first MSDO, even if X1 becomes
+    // stream 0, and the first assigned stream 1 receives a new key.
+    for (x, old, p, peer) in [
+        (1, 123..163, 205..223, 163..203),
+        (2, 163..203, 223..234, 123..163),
+    ] {
+        let before = [&data[112..114], &data[old], &data[203..205], &data[p]].concat();
+        let start = [&data[112..123], &data[peer]].concat();
+        let show = [1, 8, 4, 0xb0, x, 0xc8, 0x14];
+        for (bytes, format) in [
+            (
+                [&before[..], &start, &show].concat().into(),
+                formats::AV2_OBU,
+            ),
+            (
+                ivf_records(&[(0, &before), (1, &start), (2, &show)]),
+                formats::IVF,
+            ),
+        ] {
+            let source = ByteSource::from_bytes("late", bytes);
+            for options in [InputOptions::default(), complete()] {
+                let session = options.open_source(source.clone(), format).unwrap();
+                let graph = session.presentation();
+                assert_eq!(
+                    graph
+                        .displays()
+                        .iter()
+                        .map(|d| d.target.unwrap().0)
+                        .collect::<Vec<_>>(),
+                    [0, 1, 2, 1]
+                );
+                let last = graph.displays().last().unwrap();
+                assert!(graph.is_explicit_redisplay(last.id));
+                assert_eq!(last.release, DisplayRelease::Instruction);
+            }
+        }
+    }
+}

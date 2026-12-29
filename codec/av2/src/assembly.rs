@@ -292,6 +292,32 @@ impl Av2TemporalUnit {
         self.ends_previous_multistream
     }
 
+    /// §7.6. The first MSDO following a standalone sequence transfers
+    /// histories from physical X labels to indices in this assignment.
+    /// Subsequent relabellings keep those indices. A CMVS end instead
+    /// invalidates all histories, including absent streams (§7.3.2).
+    pub fn initial_stream_assignment(&self) -> Option<&crate::msdo::Av2Msdo> {
+        self.assignment_after(self.previous.as_ref()?)
+    }
+
+    fn assignment_after(&self, previous: &Av2AssemblyPosition) -> Option<&crate::msdo::Av2Msdo> {
+        if self.ends_previous_multistream() || previous.0.is_some() {
+            return None;
+        }
+        self.frames.first()?.layer_selection()?.msdo()?.obu().msdo()
+    }
+
+    /// The current decoder context for an earlier stream in this chain.
+    /// An unlisted physical X must never alias a new stream of the same
+    /// numeric index. The caller must independently establish continuity.
+    pub fn successor_stream_id(&self, previous: u8) -> Option<u8> {
+        if self.ends_previous_multistream() {
+            return None;
+        }
+        self.initial_stream_assignment()
+            .map_or(Some(previous), |msdo| msdo.stream_index(previous))
+    }
+
     pub fn position(&self) -> Av2AssemblyPosition {
         self.position.clone()
     }

@@ -112,6 +112,11 @@ impl ReconstructionHistory {
         let mut reservations = previous.map(|h| h.reservations).unwrap_or_default();
         if unit.ends_previous_multistream() {
             reservations.fill(0);
+        } else if let Some(first) = unit.initial_stream_assignment() {
+            let physical = std::mem::take(&mut reservations);
+            for (stream, sub) in first.sub_streams.iter().enumerate() {
+                reservations[stream] = physical[usize::from(sub.sub_xlayer_id)];
+            }
         }
         if unit.frames().is_empty() {
             // A waiting-only TU preserves all reservations. Its global
@@ -737,6 +742,14 @@ impl Decoder {
             if unit.ends_previous_multistream() {
                 self.layers.clear();
             } else {
+                if let Some(first) = unit.initial_stream_assignment() {
+                    let mut physical = std::mem::take(&mut self.layers);
+                    for (stream, sub) in first.sub_streams.iter().enumerate() {
+                        if let Some(layer) = physical.remove(&sub.sub_xlayer_id) {
+                            self.layers.insert(stream as u8, layer);
+                        }
+                    }
+                }
                 let restart = restarting_layers(unit);
                 self.layers.retain(|&x, _| restart & (1 << x) == 0);
             }
