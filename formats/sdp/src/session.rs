@@ -655,34 +655,64 @@ impl SDPAttrManager for SDPMediaDescription {
     }
 }
 
+/// Where the selected encoding and RTP clock came from. A static profile
+/// supplies a mapping only when this media section has no explicit one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtpMapSource {
+    /// Zero-based index among all media-level attributes, including extensions.
+    Attribute(usize),
+    /// The applicable RTP profile supplied the mapping. No attribute exists.
+    Static,
+}
+
+/// Positions in one media description, before filtering or ranking.
+/// The caller owns the description identity and original media-section index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpPayloadSource {
+    /// Zero-based index in the original m= format list.
+    pub format_index: usize,
+    pub rtpmap: RtpMapSource,
+    /// Index of the selected fmtp among all media-level attributes, if used.
+    pub fmtp_index: Option<usize>,
+}
+
 /// An advertised payload and its parameters from a single m= section.
 #[derive(Debug, Clone, Copy)]
 pub struct RtpPayload<'a> {
     pub map: &'a RtpMap,
     pub fmtp: Option<&'a FormatParameters>,
+    pub source: RtpPayloadSource,
 }
 
 impl SDPMediaDescription {
     /// Associate attributes by payload type, preserving m= order. Dynamic
     /// payloads lacking a mapping cannot be used. Equal repeats are harmless.
     pub fn rtp_payloads(&self) -> Result<Vec<RtpPayload<'_>>, SDPError> {
+        self.rtp_payloads_with_static(&[])
+    }
+
+    /// The caller chooses the static mappings permitted by its RTP profile.
+    /// Explicit declarations always win. Check all listed PTs for conflicts
+    /// before exposing any candidate, including those without a usable map.
+    pub fn rtp_payloads_with_static<'a>(
+        &'a self,
+        defaults: &'a [RtpMap],
+    ) -> Result<Vec<RtpPayload<'a>>, SDPError> {
         let mut seen = [false; 128];
         let mut out = Vec::new();
-        for pt in self
-            .media_line
-            .format
-            .iter()
-            .filter_map(|f| f.parse::<u8>().ok())
-        {
+        for (format_index, format) in self.media_line.format.iter().enumerate() {
+            let Ok(pt) = format.parse::<u8>() else {
+                continue;
+            };
             if pt >= 128 || std::mem::replace(&mut seen[pt as usize], true) {
                 continue;
             }
-            let mut map: Option<&RtpMap> = None;
-            let mut fmtp: Option<&FormatParameters> = None;
-            for attr in &self.attributes {
+            let mut map: Option<(RtpMapSource, &RtpMap)> = None;
+            let mut fmtp: Option<(usize, &FormatParameters)> = None;
+            for (index, attr) in self.attributes.iter().enumerate() {
                 match attr {
                     SDPAttribute::RtpMap(m) if m.payload_type == pt => {
-                        if map.is_some_and(|prev| {
+                        if map.is_some_and(|(_, prev)| {
                             prev.clock_rate != m.clock_rate
                                 || prev.encoding_params != m.encoding_params
                                 || !prev.encoding_name.eq_ignore_ascii_case(&m.encoding_name)
@@ -692,22 +722,35 @@ impl SDPMediaDescription {
                                 payload_type: pt,
                             });
                         }
-                        map = Some(m);
+                        map = Some((RtpMapSource::Attribute(index), m));
                     }
                     SDPAttribute::Fmtp(f) if f.fmt == pt => {
-                        if fmtp.is_some_and(|prev| prev.params != f.params) {
+                        if fmtp.is_some_and(|(_, prev)| prev.params != f.params) {
                             return Err(SDPError::ConflictingPayload {
                                 attribute: "fmtp",
                                 payload_type: pt,
                             });
                         }
-                        fmtp = Some(f);
+                        fmtp = Some((index, f));
                     }
                     _ => {}
                 }
             }
-            if let Some(map) = map {
-                out.push(RtpPayload { map, fmtp });
+            if let Some((rtpmap, map)) = map.or_else(|| {
+                defaults
+                    .iter()
+                    .find(|m| m.payload_type == pt)
+                    .map(|m| (RtpMapSource::Static, m))
+            }) {
+                out.push(RtpPayload {
+                    map,
+                    fmtp: fmtp.map(|(_, f)| f),
+                    source: RtpPayloadSource {
+                        format_index,
+                        rtpmap,
+                        fmtp_index: fmtp.map(|(index, _)| index),
+                    },
+                });
             }
         }
         Ok(out)
