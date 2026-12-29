@@ -1013,7 +1013,7 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
     let file = dir.path().join("usac.m4a");
     for (first, id) in [(true, "1"), (false, "4")] {
         let source = analyzer_inputs::demo::build_switching_audio_mp4(first);
-        let prefix = [0xc0, 0xa0, 0x20, 0x00, 0x50, 0x0a, 0x41, 0xff];
+        let prefix = [0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc1, 0xff];
         let at = source
             .windows(prefix.len())
             .position(|w| w == prefix)
@@ -1051,6 +1051,16 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
         for (row, bit) in modes.into_iter().zip([37, 38, 51, 52]) {
             assert_eq!(row["span"]["bits"], json!([bit, bit + 1]));
             assert_eq!(row["span"]["media_bits"], json!([at + bit, at + bit + 1]));
+        }
+        for (field, start, end) in [
+            ("acelp_core_mode", 39, 42),
+            ("lpd_mode", 42, 47),
+            ("core_mode_last", 48, 49),
+            ("fac_data_present", 49, 50),
+        ] {
+            let row = rows.iter().find(|r| r["name"] == field).unwrap();
+            assert_eq!(row["span"]["bits"], json!([start, end]));
+            assert_eq!(row["span"]["media_bits"], json!([at + start, at + end]));
         }
         // Increase the payload length beyond the containing packet.
         let mut broken = source.to_vec();

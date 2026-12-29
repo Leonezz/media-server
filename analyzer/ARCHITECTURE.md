@@ -1317,8 +1317,11 @@ and never becomes an AAC MediaFrame. Timeline edits and durations use the
 container clock. The USAC frame prefix reader uses the sample's own description
 for ingestion, unit inspection and the sample subtree in mdat. Pre-roll frames
 stay within the containing access unit and keep their original bit positions.
-Only the first core's mode signals are exposed. The unresolved suffix makes
-coverage partial. A malformed prefix marks just that sample as damaged.
+The reader exposes the first core's mode signals. For a leading LPD channel
+it also reads the four-division plan and the initial ACELP divisions or
+the first TCX header. It stops before a leading or intervening FAC, LPC data
+or arithmetic payload. The unresolved suffix makes coverage partial.
+A malformed prefix marks just that sample as damaged.
 USAC has no AAC raw-block syntax or PCM provider.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized

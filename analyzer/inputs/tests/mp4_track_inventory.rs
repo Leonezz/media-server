@@ -2897,6 +2897,17 @@ fn usac_inspection_uses_each_sample_description_even_on_cold_reverse_lookup() {
         let mode = view.tree.find_by_path("core.channel[0].core_mode").unwrap();
         assert_eq!(mode.span.start.to_wire_bits(), 2);
         assert_eq!(mode.value_info().unwrap().label, "LPD");
+        let lpd = view
+            .tree
+            .find_by_path("core.lpd_channel_stream.lpd_mode")
+            .unwrap();
+        let start = if pair { 7 } else { 6 };
+        assert_eq!(lpd.span.start.to_wire_bits(), start);
+        assert_eq!(lpd.span.end.to_wire_bits(), start + 5);
+        assert_eq!(
+            view.tree.node_at_bit(lpd.span.start),
+            wire_codec::BitHit::Node(lpd.id)
+        );
         let right = view.tree.find_by_path("core.channel[1].core_mode");
         assert_eq!(
             right.map(|n| n.span.start.to_wire_bits()),
