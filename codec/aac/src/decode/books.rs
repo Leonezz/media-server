@@ -1,7 +1,6 @@
 //! Spectral codebooks, ISO/IEC 14496-3 Annex 4.A, Tables 4.A.2–4.A.12.
 //! Non-canonical extension codes use the ordered representation instead.
 
-pub(super) mod ordered;
 use crate::codebook::Book;
 
 #[rustfmt::skip]

@@ -2,6 +2,7 @@ mod elements;
 mod fd;
 mod lpc;
 mod lpd;
+mod mps;
 mod pair;
 mod sbr;
 mod spectral;

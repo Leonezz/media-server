@@ -2,6 +2,16 @@
 //! MPEG-4 Audio raw blocks, USAC scalefactors and stereo prediction.
 //! Check prefix completeness and the symbol count at compile time.
 
+pub(crate) mod ordered;
+
+/// Right-pad only the lookahead. The field read still needs the full symbol.
+pub(crate) fn lookahead(
+    b: &impl wire_codec::MsbBitCursor,
+) -> Result<u32, wire_codec::WireCodecError> {
+    let available = b.available_bits_up_to(u32::BITS as usize) as u32;
+    Ok((b.peek_bits(available)? << (u32::BITS - available)) as u32)
+}
+
 pub(crate) struct Book {
     counts: &'static [u16],
     indices: &'static [u16],
@@ -26,9 +36,7 @@ impl Book {
         &self,
         b: &impl wire_codec::MsbBitCursor,
     ) -> Result<(i16, u32), wire_codec::WireCodecError> {
-        let available = b.available_bits_up_to(u32::BITS as usize) as u32;
-        let word = b.peek_bits(available)? << (u32::BITS - available);
-        Ok(self.centered(word as u32))
+        Ok(self.centered(lookahead(b)?))
     }
 
     /// The first available bit is at the high end of the word.

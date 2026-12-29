@@ -1,8 +1,8 @@
 //! ISO/IEC 23003-1:2007, Annex A.1, CLD and ICC Huffman tables.
-//! LD-MPS uses frequency pairing for both differential directions.
+//! Frequency pairing for both differential directions.
 //! Each table lists lengths and decoded symbols in bit-string order.
 use super::entropy::PairSymbol;
-use crate::decode::books::ordered::{Book, intervals};
+use crate::codebook::ordered::{Book, intervals};
 use PairSymbol::{Escape as E, Values as P};
 
 pub(super) struct Codes {

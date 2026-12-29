@@ -272,7 +272,7 @@ impl FrameElement {
                 return matches!(slot, Element::Extension(e)
                 if e.usac_ext_element_type == ext.kind);
             }
-            Self::Channel { core, sbr } => (core, sbr),
+            Self::Channel { core, sbr, .. } => (core, sbr),
         };
         let channel = match (slot, &core.element) {
             (Element::Single(ch), CoreElement::Single(_)) => ChannelSlot::Single(ch),

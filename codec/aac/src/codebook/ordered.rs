@@ -2,21 +2,19 @@
 //! Surround. Rows follow lexicographic bit-string order. Each prefix
 //! denotes an aligned interval in a left-justified word. Check that all
 //! intervals meet exactly and cover the word space at compile time.
-pub(in crate::decode) type Book<T> = &'static [Entry<T>];
+pub(crate) type Book<T> = &'static [Entry<T>];
 #[derive(Clone, Copy)]
-pub(in crate::decode) struct Entry<T> {
+pub(crate) struct Entry<T> {
     start: u32,
     pub width: u32,
     pub symbol: T,
 }
 
-pub(in crate::decode) fn lookup<T: Copy>(book: Book<T>, word: u32) -> &'static Entry<T> {
+pub(crate) fn lookup<T: Copy>(book: Book<T>, word: u32) -> &'static Entry<T> {
     &book[book.partition_point(|e| e.start <= word) - 1]
 }
 
-pub(in crate::decode) const fn intervals<T: Copy, const N: usize>(
-    rows: [(u32, T); N],
-) -> [Entry<T>; N] {
+pub(crate) const fn intervals<T: Copy, const N: usize>(rows: [(u32, T); N]) -> [Entry<T>; N] {
     let mut entries = [Entry {
         start: 0,
         width: 0,
