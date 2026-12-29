@@ -5,11 +5,12 @@ pub mod block;
 pub mod codes;
 mod layer;
 mod object;
+pub mod picture;
 mod plane;
 mod quant;
 mod timing;
 
-pub use codes::{CodingType, ProfileLevel, StartCode};
+pub use codes::{CodingType, DcThreshold, ProfileLevel, StartCode};
 pub use layer::{
     BufferModel, Control, Layer, LayerIdentifier, NewPrediction, PixelAspect, Rectangle,
     Resilience, Tools, VideoLayer,
@@ -31,13 +32,18 @@ fn marker(b: &mut impl BitCursor, field: FieldSpec) -> VideoResult<()> {
     start::literal(b, field, 1, 1, "marker_bit")
 }
 
-fn stuffing(b: &mut impl BitCursor) -> VideoResult<()> {
+fn align(b: &mut impl BitCursor) -> VideoResult<()> {
     // next_start_code() contributes a zero and then ones to the next
     // byte boundary. This is not H.262's run of zero bits.
     start::literal(b, Unit::F.zero_bit, 1, 0, "zero_bit")?;
     while !b.is_byte_aligned() {
         start::literal(b, Unit::F.one_bit, 1, 1, "one_bit")?;
     }
+    Ok(())
+}
+
+fn stuffing(b: &mut impl BitCursor) -> VideoResult<()> {
+    align(b)?;
     if b.has_bits(1) {
         return Err(invalid(
             "stuffing_bytes",
@@ -53,12 +59,17 @@ fn remaining_bits(
     end: usize,
     name: &'static str,
 ) -> VideoResult<Range<usize>> {
+    let range = remaining_range(b, end, name)?;
+    b.bit_range(field, range.len() as u32)?;
+    Ok(range)
+}
+
+fn remaining_range(b: &impl BitRead, end: usize, name: &'static str) -> VideoResult<Range<usize>> {
     let count = b.available_bits_up_to(end);
     if count == 0 {
         return Err(VideoError::Missing { syntax: name });
     }
     // 'end' is relative to the caller's bounded (at most 64 MiB) sample.
-    b.bit_range(field, count as u32)?;
     Ok(end - count..end)
 }
 
@@ -71,6 +82,20 @@ pub enum DeferredReason {
     Sprite,
     ComplexityEstimation,
     Scalability,
+}
+
+impl DeferredReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingLayer => "missing layer",
+            Self::UnknownLayer => "unknown layer",
+            Self::Studio => "studio profile",
+            Self::NonRectangular => "non-rectangular shape",
+            Self::Sprite => "sprite coding",
+            Self::ComplexityEstimation => "complexity estimation",
+            Self::Scalability => "scalability",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]

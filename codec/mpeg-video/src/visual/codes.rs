@@ -369,6 +369,69 @@ impl From<CodingType> for u8 {
         value as Self
     }
 }
+
+/// Intra DC switching uses the running quantiser **before** this
+/// macroblock's DQUANT, or the initial value at a packet boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table="mpeg4_visual.intra_dc_vlc_thr",spec=ISO_14496_2_2004,clause="6.3.5")]
+#[repr(u8)]
+pub enum DcThreshold {
+    #[inspect(value = 0)]
+    AlwaysSeparate = 0,
+    #[inspect(value = 1)]
+    At13 = 1,
+    #[inspect(value = 2)]
+    At15 = 2,
+    #[inspect(value = 3)]
+    At17 = 3,
+    #[inspect(value = 4)]
+    At19 = 4,
+    #[inspect(value = 5)]
+    At21 = 5,
+    #[inspect(value = 6)]
+    At23 = 6,
+    #[inspect(value = 7)]
+    AlwaysTexture = 7,
+}
+impl DcThreshold {
+    pub(super) const BITS: u32 = 3;
+
+    pub fn separate_dc(self, running_quant: std::num::NonZeroU8) -> bool {
+        let switch = match self {
+            Self::AlwaysSeparate => return true,
+            Self::At13 => 13,
+            Self::At15 => 15,
+            Self::At17 => 17,
+            Self::At19 => 19,
+            Self::At21 => 21,
+            Self::At23 => 23,
+            Self::AlwaysTexture => return false,
+        };
+        running_quant.get() < switch
+    }
+}
+impl TryFrom<u8> for DcThreshold {
+    type Error = VideoError;
+    fn try_from(code: u8) -> Result<Self, Self::Error> {
+        match code {
+            0 => Ok(Self::AlwaysSeparate),
+            1 => Ok(Self::At13),
+            2 => Ok(Self::At15),
+            3 => Ok(Self::At17),
+            4 => Ok(Self::At19),
+            5 => Ok(Self::At21),
+            6 => Ok(Self::At23),
+            7 => Ok(Self::AlwaysTexture),
+            _ => Err(invalid("intra_dc_vlc_thr", code)),
+        }
+    }
+}
+impl From<DcThreshold> for u8 {
+    fn from(value: DcThreshold) -> Self {
+        value as Self
+    }
+}
+
 codes!(ISO_14496_2_2004, Sprite, "mpeg4_visual.sprite_enable", "6.3.3", 2, "sprite_enable", {
     0 => None,
     1 => Static,

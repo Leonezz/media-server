@@ -1,12 +1,16 @@
 //! The clock width and field order flags come from a validated VOL.
 //! Coded texture and motion blocks remain in their original bit domain.
-use super::{codes::CodingType, marker, remaining_bits, stuffing, timing::Resolution};
+use super::{
+    codes::{CodingType, DcThreshold},
+    marker, remaining_range, stuffing,
+    timing::Resolution,
+};
 use crate::{VideoError, VideoResult, error::invalid};
 use std::{
     num::{NonZeroU8, NonZeroU16},
     ops::Range,
 };
-use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireSchema};
+use wire_codec::{BitCursor, FieldSpec, MsbLookahead, WireCodecError, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Layout {
@@ -71,7 +75,8 @@ pub struct CodedPlane {
     /// Whether this plane uses the reduced resolution.
     pub vop_reduced_resolution: Option<bool>,
     /// Code for switching the intra DC VLC.
-    pub intra_dc_vlc_thr: u8,
+    #[wire(values=DcThreshold)]
+    pub intra_dc_vlc_thr: DcThreshold,
     /// Field presentation order and vertical scanning flags.
     pub interlace: Option<Interlace>,
     /// Initial quantiser step.
@@ -116,7 +121,9 @@ impl CodedPlane {
         } else {
             None
         };
-        let intra_dc_vlc_thr = b.u8_bits(f.intra_dc_vlc_thr, 3)?;
+        let intra_dc_vlc_thr = b.try_map_bits(f.intra_dc_vlc_thr, DcThreshold::BITS, |value| {
+            DcThreshold::try_from(value as u8)
+        })?;
         let interlace = if layout.interlaced {
             Some(b.scope(f.interlace, |b| {
                 let q = Interlace::F;
@@ -141,7 +148,7 @@ impl CodedPlane {
         } else {
             None
         };
-        let macroblocks = remaining_bits(b, f.macroblocks, end, "VOP macroblocks")?;
+        let macroblocks = remaining_range(b, end, "VOP macroblocks")?;
         Ok(Self {
             prediction,
             vop_rounding_type,
@@ -171,8 +178,41 @@ pub struct Plane {
     /// Additional headers and packet data for a coded plane.
     pub coded: Option<CodedPlane>,
 }
+/// Fields repeated by a video packet header extension.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Prefix {
+    pub coding: CodingType,
+    pub seconds: u16,
+    pub increment: u16,
+}
+
+pub(super) fn seconds(b: &mut impl BitCursor, field: FieldSpec) -> VideoResult<u16> {
+    Ok(b.unary_ones(field, u16::MAX.into()).map_err(|e| match e {
+        WireCodecError::ValueOutOfRange { .. } => VideoError::Limit {
+            resource: "modulo_time_base seconds",
+            limit: u16::MAX as usize,
+        },
+        e => e.into(),
+    })? as u16)
+}
+
 impl Plane {
-    pub(super) fn read(b: &mut impl BitCursor, layout: Layout, end: usize) -> VideoResult<Self> {
+    pub(super) fn read(b: &mut impl MsbLookahead, layout: Layout, end: usize) -> VideoResult<Self> {
+        Self::read_with(b, layout, end, |b, _, coded| {
+            b.bit_range(CodedPlane::F.macroblocks, coded.macroblocks.len() as u32)?;
+            Ok(())
+        })
+        .map(|(plane, _)| plane)
+    }
+
+    /// The fast path keeps the texture opaque. A detailed reader starts
+    /// on the very next bit in the same bounded cursor.
+    pub(super) fn read_with<B: MsbLookahead, T>(
+        b: &mut B,
+        layout: Layout,
+        end: usize,
+        texture: impl FnOnce(&mut B, Prefix, &CodedPlane) -> VideoResult<T>,
+    ) -> VideoResult<(Self, Option<T>)> {
         let f = Self::F;
         let vop_coding_type = b.try_map_bits(f.vop_coding_type, 2, |v| {
             let coding = CodingType::try_from(v as u8)?;
@@ -183,34 +223,32 @@ impl Plane {
                 Ok(coding)
             }
         })?;
-        let modulo_time_base = b
-            .unary_ones(f.modulo_time_base, u16::MAX.into())
-            .map_err(|e| match e {
-                WireCodecError::ValueOutOfRange { .. } => VideoError::Limit {
-                    resource: "modulo_time_base seconds",
-                    limit: u16::MAX as usize,
-                },
-                e => e.into(),
-            })? as u16;
+        let modulo_time_base = seconds(b, f.modulo_time_base)?;
         marker(b, f.marker_bit)?;
         let vop_time_increment =
             layout
                 .resolution
                 .increment(b, f.vop_time_increment, "vop_time_increment")?;
         marker(b, f.marker_bit)?;
-        let coded = if b.bit(f.vop_coded)? {
-            Some(b.scope(f.coded, |b| {
-                CodedPlane::read(b, layout, vop_coding_type, end)
-            })?)
-        } else {
-            stuffing(b)?;
-            None
-        };
-        Ok(Self {
+        let plane = |coded| Self {
             vop_coding_type,
             modulo_time_base,
             vop_time_increment,
             coded,
+        };
+        if !b.bit(f.vop_coded)? {
+            stuffing(b)?;
+            return Ok((plane(None), None));
+        }
+        b.scope(f.coded, |b| {
+            let coded = CodedPlane::read(b, layout, vop_coding_type, end)?;
+            let prefix = Prefix {
+                coding: vop_coding_type,
+                seconds: modulo_time_base,
+                increment: vop_time_increment,
+            };
+            let data = texture(b, prefix, &coded)?;
+            Ok((plane(Some(coded)), Some(data)))
         })
     }
 }

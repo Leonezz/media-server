@@ -294,12 +294,15 @@ pub struct Rectangle {
     pub tools: Section<Tools>,
 }
 
+pub(super) const DIMENSION_BITS: u32 = 13;
+pub(super) const QUANT_BITS: u8 = 5;
+
 fn dimension(
     b: &mut impl BitCursor,
     field: FieldSpec,
     name: &'static str,
 ) -> VideoResult<NonZeroU16> {
-    b.try_map_bits(field, 13, |v| {
+    b.try_map_bits(field, DIMENSION_BITS, |v| {
         NonZeroU16::new(v as u16).ok_or_else(|| invalid(name, v))
     })
 }
@@ -472,7 +475,7 @@ impl Layer {
         })
     }
 
-    pub(super) fn layout(&self) -> Result<Layout, DeferredReason> {
+    pub(super) fn rectangular(&self) -> Result<Rectangular<'_>, DeferredReason> {
         let layer = self.body.available()?;
         let rectangle = layer.rectangle.available()?;
         let tools = rectangle.tools.available()?;
@@ -480,12 +483,43 @@ impl Layer {
         if let Some(tail) = &resilience.scalable_layer {
             return Err(tail.reason);
         }
-        Ok(Layout {
+        Ok(Rectangular {
+            layer,
+            rectangle,
+            tools,
+            resilience,
+        })
+    }
+
+    pub(super) fn layout(&self) -> Result<Layout, DeferredReason> {
+        self.rectangular().map(|v| v.layout())
+    }
+}
+
+/// Validated references to the active non-scalable VOL. Header inspection
+/// and texture parsing select exactly the same branch of the layer syntax.
+pub(super) struct Rectangular<'a> {
+    pub layer: &'a VideoLayer,
+    pub rectangle: &'a Rectangle,
+    pub tools: &'a Tools,
+    pub resilience: &'a Resilience,
+}
+impl Rectangular<'_> {
+    pub(super) fn layout(&self) -> Layout {
+        let Self {
+            layer,
+            rectangle,
+            tools,
+            resilience,
+        } = self;
+        Layout {
             resolution: layer.timing.vop_time_increment_resolution,
             interlaced: rectangle.interlaced,
-            quant_bits: tools.precision.map_or(5, |p| p.quant_precision.get()),
+            quant_bits: tools
+                .precision
+                .map_or(QUANT_BITS, |p| p.quant_precision.get()),
             new_prediction: resilience.new_prediction.is_some(),
             reduced_resolution: resilience.reduced_resolution_vop_enable == Some(true),
-        })
+        }
     }
 }
