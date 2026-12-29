@@ -12,34 +12,37 @@ use wire_codec::{BitCursor, WireCodecError, WireSchema};
 #[wire(name = "intra_header", spec = media_standards::AV2, syntax = "5.18.3.3", semantics = "6.17.3.2")]
 #[wire_transient(
     change_bvp_drl,
+    domain = Flag,
     syntax = "5.18.3.4",
     doc = "Presence of a frame-local BVP DRL override."
 )]
 pub struct Av2IntraHeader {
     /// Allow screen-content tools, inferred from the sequence when forced.
+    #[wire(domain = Flag)]
     pub allow_screen_content_tools: bool,
     /// Restrict motion vectors to integer precision.
+    #[wire(domain = Flag)]
     pub force_integer_mv: bool,
     /// Allow intra block copy.
-    #[wire(syntax = "5.18.3.4", semantics = "6.17.3.3")]
+    #[wire(syntax = "5.18.3.4", semantics = "6.17.3.3", domain = Flag)]
     pub allow_intrabc: bool,
     /// Allow global block copy.
-    #[wire(syntax = "5.18.3.4", semantics = "6.17.3.3")]
+    #[wire(syntax = "5.18.3.4", semantics = "6.17.3.3", domain = Flag)]
     pub allow_global_intrabc: bool,
     /// Allow local block copy.
-    #[wire(syntax = "5.18.3.4", semantics = "6.17.3.3")]
+    #[wire(syntax = "5.18.3.4", semantics = "6.17.3.3", domain = Flag)]
     pub allow_local_intrabc: bool,
-    /// Index in the BVP DRL domain with the sequence default removed.
-    #[wire(syntax = "5.18.3.4", semantics = "6.17.3.3")]
+    /// Raw BVP DRL index. Skip the sequence default by incrementing indices at or above it.
+    #[wire(syntax = "5.18.3.4", semantics = "6.17.3.3", domain = Contextual)]
     pub max_bvp_drl_bits_minus_1: Option<u8>,
-    /// Tile whose probability model updates the frame context.
-    #[wire(syntax = "5.18.7.2", semantics = "6.17.7.2")]
+    /// Index of the tile whose probability model updates the frame context.
+    #[wire(syntax = "5.18.7.2", semantics = "6.17.7.2", domain = Numeric)]
     pub context_update_tile_id: Option<u16>,
     /// Tile byte-count field width minus one.
-    #[wire(syntax = "5.18.7.2", semantics = "6.17.7.2")]
+    #[wire(syntax = "5.18.7.2", semantics = "6.17.7.2", domain = Numeric)]
     pub tile_size_bytes_minus_1: Option<u8>,
     /// Base frame quantizer index for a resolved tile layout.
-    #[wire(syntax = "5.18.6.1", semantics = "6.17.6.1")]
+    #[wire(syntax = "5.18.6.1", semantics = "6.17.6.1", domain = Numeric)]
     pub base_q_idx: Option<u16>,
 }
 

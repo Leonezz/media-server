@@ -401,6 +401,24 @@ pub enum Vp9FrameHeaderKind {
     },
 }
 
+wire_codec::value_table! {
+    ResetFrameContext, "vp9.reset_frame_context", media_standards::VP9, "7.2",
+    [
+        (Range(0, 1), Assigned, "No reset", "Keep the saved entropy contexts."),
+        (Exact(2), Assigned, "Reset selected", "Reset the context selected by frame_context_idx to its defaults."),
+        (Exact(3), Assigned, "Reset all", "Reset all four saved entropy contexts to their defaults."),
+    ]
+}
+
+// The bit in color_config is a selector, not a literal depth such as the vpcC field.
+wire_codec::value_table! {
+    HighBitDepth, "vp9.ten_or_twelve_bit", media_standards::VP9, "7.2.2",
+    [
+        (Exact(0), Assigned, "10-bit", "Use ten bits per sample in profile 2 or 3."),
+        (Exact(1), Assigned, "12-bit", "Use twelve bits per sample in profile 2 or 3."),
+    ]
+}
+
 /// Uncompressed VP9 frame header prefix covering profile, sync code, color config, dimensions, and context control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "vp9_uncompressed_header", spec = media_standards::VP9, syntax = "6.2", semantics = "7.2")]
@@ -416,6 +434,7 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     zero_bit,
+    domain = Reserved,
     syntax = "6.1.1",
     constraint = "6.1.1",
     doc = "Trailing alignment bit padding the uncompressed header to a byte boundary.",
@@ -429,6 +448,7 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     frame_marker,
+    domain = Fixed,
     syntax = "6.2",
     semantics = "7.2",
     constraint = "7.2",
@@ -437,18 +457,21 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     profile_low_bit,
+    domain = Contextual,
     syntax = "6.2",
     semantics = "7.2",
-    doc = "Least-significant bit (bit 0) of the 2-bit VP9 coding profile."
+    doc = "Low bit of the profile number, computed as profile_low_bit + 2 * profile_high_bit."
 )]
 #[wire_transient(
     profile_high_bit,
+    domain = Contextual,
     syntax = "6.2",
     semantics = "7.2",
-    doc = "Most-significant bit (bit 1) of the 2-bit VP9 coding profile."
+    doc = "High bit of the profile number, computed as profile_low_bit + 2 * profile_high_bit."
 )]
 #[wire_transient(
     reserved_zero,
+    domain = Reserved,
     syntax = "6.2",
     syntax = "6.2.2",
     constraint = "7.2",
@@ -457,12 +480,14 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     show_existing_frame,
+    domain = Flag,
     syntax = "6.2",
     semantics = "7.2",
     doc = "1-bit flag instructing the decoder to redisplay an already decoded reference slot without coded frame data."
 )]
 #[wire_transient(
     frame_to_show_map_idx,
+    domain = Numeric,
     syntax = "6.2",
     semantics = "7.2",
     doc = "3-bit reference buffer slot index (0..=7) output when show_existing_frame is 1."
@@ -476,48 +501,56 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     show_frame,
+    domain = Flag,
     syntax = "6.2",
     semantics = "7.2",
     doc = "1-bit flag controlling whether this decoded frame is output immediately (1) or kept hidden as a reference (0)."
 )]
 #[wire_transient(
     error_resilient_mode,
+    domain = Flag,
     syntax = "6.2",
     semantics = "7.2",
     doc = "1-bit flag disabling cross-frame probability adaptation and temporal MV prediction for independent decoding."
 )]
 #[wire_transient(
     intra_only,
+    domain = Flag,
     syntax = "6.2",
     semantics = "7.2",
     doc = "1-bit flag on hidden non-keyframes indicating an intra-only frame carrying a sync code and dimensions."
 )]
 #[wire_transient(
     reset_frame_context,
+    values = ResetFrameContext,
     syntax = "6.2",
     semantics = "7.2",
     doc = "2-bit context reset control on non-resilient intra-only/inter frames (0–1 = none, 2 = reset selected context, 3 = reset all 4 contexts)."
 )]
 #[wire_transient(
     refresh_frame_context,
+    domain = Flag,
     syntax = "6.2",
     semantics = "7.2",
     doc = "1-bit flag saving backward-adapted probability updates back into the selected entropy context after decoding."
 )]
 #[wire_transient(
     frame_parallel_decoding_mode,
+    domain = Flag,
     syntax = "6.2",
     semantics = "7.2",
     doc = "1-bit flag disabling backward probability adaptation so subsequent frames can parse entropy data in parallel."
 )]
 #[wire_transient(
     frame_context_idx,
+    domain = Numeric,
     syntax = "6.2",
     semantics = "7.2",
     doc = "2-bit index (0..=3) selecting which of the 4 persistent entropy probability contexts is loaded and updated."
 )]
 #[wire_transient(
     frame_sync_code,
+    domain = Fixed,
     hex,
     syntax = "6.2.1",
     semantics = "7.2.1",
@@ -527,6 +560,7 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     ten_or_twelve_bit,
+    values = HighBitDepth,
     syntax = "6.2.2",
     semantics = "7.2.2",
     doc = "1-bit high bit-depth selector for profiles 2 and 3 (0 = 10-bit, 1 = 12-bit)."
@@ -549,12 +583,14 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     subsampling_x,
+    domain = Flag,
     syntax = "6.2.2",
     semantics = "7.2.2",
     doc = "1-bit horizontal chroma subsampling flag (1 = half width, 0 = full width; implicit 1 for profiles 0 and 2)."
 )]
 #[wire_transient(
     subsampling_y,
+    domain = Flag,
     syntax = "6.2.2",
     semantics = "7.2.2",
     constraint = "7.2.2",
@@ -563,13 +599,15 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     refresh_frame_flags,
+    domain = Bitmask,
     hex,
     syntax = "6.2",
     semantics = "7.2",
-    doc = "8-bit bitmask selecting which of the 8 reference buffer slots are overwritten with this decoded frame."
+    doc = "Bit i set replaces reference buffer slot i with this decoded frame (bit 0 is the least significant bit)."
 )]
 #[wire_transient(
     frame_width_minus_1,
+    domain = Numeric,
     unit = "px",
     syntax = "6.2.3",
     semantics = "7.2.3",
@@ -577,6 +615,7 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     frame_height_minus_1,
+    domain = Numeric,
     unit = "px",
     syntax = "6.2.3",
     semantics = "7.2.3",
@@ -584,12 +623,14 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     render_and_frame_size_different,
+    domain = Flag,
     syntax = "6.2.4",
     semantics = "7.2.4",
     doc = "1-bit flag indicating explicit display render dimensions follow rather than matching coded dimensions."
 )]
 #[wire_transient(
     render_width_minus_1,
+    domain = Numeric,
     unit = "px",
     syntax = "6.2.4",
     semantics = "7.2.4",
@@ -597,6 +638,7 @@ pub enum Vp9FrameHeaderKind {
 )]
 #[wire_transient(
     render_height_minus_1,
+    domain = Numeric,
     unit = "px",
     syntax = "6.2.4",
     semantics = "7.2.4",
@@ -607,6 +649,7 @@ pub struct Vp9FrameHeader {
     #[wire(values = Vp9Profile)]
     pub profile: Vp9Profile,
     /// Decoded uncompressed header variant (show-existing, keyframe, intra-only, or interframe).
+    #[wire(domain = Structure)]
     pub kind: Vp9FrameHeaderKind,
 }
 
@@ -1045,13 +1088,15 @@ impl ContextControl {
 )]
 #[wire_transient(
     frame_data,
+    domain = Opaque,
     syntax = "6.1",
     syntax = "6.3",
     syntax = "6.4",
-    doc = "Remaining opaque coded bytes carrying the compressed header and tile partitions during a stateless frame probe."
+    doc = "Coded bytes after the header prefix. The remaining header and tile syntax require the frame decoding context."
 )]
 #[wire_transient(
     padding,
+    domain = Reserved,
     syntax = "6.1",
     constraint = "6.1",
     doc = "Trailing zero padding bytes allowed after a show_existing_frame header.",

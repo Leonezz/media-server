@@ -27,26 +27,31 @@ pub(super) struct Position {
 #[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3", semantics = "6.3")]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     semantics = "6.3.1",
     doc = "Reserved low bits of the slice header size octet."
 )]
 #[wire_transient(
     coded_size_of_y_data,
+    domain = Numeric,
     semantics = "6.3.1",
     doc = "Number of bytes occupied by coded luma data."
 )]
 #[wire_transient(
     coded_size_of_cb_data,
+    domain = Numeric,
     semantics = "6.3.1",
     doc = "Number of bytes occupied by coded blue-difference chroma data."
 )]
 #[wire_transient(
     coded_size_of_cr_data,
+    domain = Numeric,
     semantics = "6.3.1",
     doc = "Number of bytes occupied by coded red-difference chroma data, signalled when alpha is present."
 )]
 #[wire_transient(
     extension,
+    domain = Opaque,
     semantics = "6.4",
     doc = "Additional bytes within the signalled slice header length."
 )]
@@ -67,22 +72,22 @@ pub struct Slice {
     #[wire(skip)]
     pub size: u16,
     /// Byte length of the slice header including its size field.
-    #[wire(semantics = "6.3.1")]
+    #[wire(semantics = "6.3.1", domain = Numeric)]
     pub slice_header_size: u8,
-    /// Index from 1 to 224 specifying the quantization scale for the slice.
-    #[wire(semantics = "6.3.1")]
+    /// Quantization scale for indices 1 to 128. Higher indices through 224 add four per step.
+    #[wire(semantics = "6.3.1", table = "Table 15", domain = Numeric)]
     pub quantization_index: u8,
     /// Coded transform coefficients for the luma component.
-    #[wire(syntax = "5.3.2")]
+    #[wire(syntax = "5.3.2", domain = Structure)]
     pub luma: Component,
-    /// A luma-only slice codes both chroma lengths as zero. The two
-    /// empty ranges still identify the precise end of the luma payload.
+    /// Coded blue-difference chroma data. Both chroma ranges are empty after luma on a luma-only slice.
+    #[wire(syntax = "5.3.2", domain = Structure)]
     pub cb: Component,
     /// Coded red-difference chroma data, sized from the remaining slice extent when alpha is absent.
-    #[wire(syntax = "5.3.2")]
+    #[wire(syntax = "5.3.2", domain = Structure)]
     pub cr: Component,
     /// Run-length coded alpha samples following the colour components.
-    #[wire(syntax = "5.3.3")]
+    #[wire(syntax = "5.3.3", domain = Structure)]
     pub alpha: Option<Component>,
 }
 

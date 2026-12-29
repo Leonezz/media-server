@@ -11,8 +11,9 @@ use std::{
 
 use bytes::Bytes;
 use wire_codec::{
-    BitCursor, BitWrite, ByteCursor, InspectLabel, MsbBitReader, MsbBitWriter, StructSchema,
-    SyntaxValue, WireDecode, WireInspect, WireSchema,
+    BitCursor, BitWrite, ByteCursor, InspectLabel, InspectValues, MsbBitReader, MsbBitWriter,
+    StructSchema, SyntaxValue, ValueInfo, ValueStatus, ValueTable, WireDecode, WireInspect,
+    WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -25,15 +26,41 @@ use crate::{
 
 /// AV1 §6.4.1 `seq_profile` (`0..=2`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Av1Profile {
     /// Profile `0` (`Main`: 8/10-bit 4:2:0 or Monochrome).
     #[default]
     Main = 0,
     /// Profile `1` (`High`: 8/10-bit 4:4:4).
     High = 1,
-    /// Profile `2` (`Professional`: 8/10/12-bit 4:2:0, 4:2:2, 4:4:4, or Monochrome).
+    /// Professional profile adds 4:2:2 and 12-bit coding.
     Professional = 2,
+}
+
+// Keep the three-bit reserved range queryable even when the checked
+// conversion rejects the code. It is not a constructible profile.
+wire_codec::value_table! {
+    ProfileCodes, "av1.seq_profile", media_standards::AV1, "6.4.1",
+    [
+        (Exact(Av1Profile::Main as u64), Assigned, "Main", "8- or 10-bit monochrome or 4:2:0 video."),
+        (Exact(Av1Profile::High as u64), Assigned, "High", "8- or 10-bit 4:4:4 video."),
+        (Exact(Av1Profile::Professional as u64), Assigned, "Professional", "Monochrome or 4:2:2 video, also 4:2:0 or 4:4:4 at 12 bits."),
+        (Range(3, 7), Reserved, "Reserved", "Reserved sequence profile code."),
+    ]
+}
+
+impl InspectValues for Av1Profile {
+    const TABLE: &'static ValueTable = ProfileCodes::TABLE;
+}
+
+impl InspectLabel for Av1Profile {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(u64::from(self.as_u8()))
+    }
+
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        self.value_info().map(|entry| Cow::Borrowed(entry.label))
+    }
 }
 
 impl Av1Profile {
@@ -93,6 +120,44 @@ impl From<Av1Profile> for u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Av1Level(u8);
 
+// Annex A.3 names more levels than it defines operating limits for.
+// Keep those indices distinct from the explicitly reserved range.
+wire_codec::value_table! {
+    LevelCodes, "av1.seq_level_idx", media_standards::AV1, "Annex A.3",
+    [
+        (Exact(0), Assigned, "2.0", "Level 2.0 operating limits."),
+        (Exact(1), Assigned, "2.1", "Level 2.1 operating limits."),
+        (Exact(2), Unassigned, "2.2", "Level 2.2 has no defined limits in this edition."),
+        (Exact(3), Unassigned, "2.3", "Level 2.3 has no defined limits in this edition."),
+        (Exact(4), Assigned, "3.0", "Level 3.0 operating limits."),
+        (Exact(5), Assigned, "3.1", "Level 3.1 operating limits."),
+        (Exact(6), Unassigned, "3.2", "Level 3.2 has no defined limits in this edition."),
+        (Exact(7), Unassigned, "3.3", "Level 3.3 has no defined limits in this edition."),
+        (Exact(8), Assigned, "4.0", "Level 4.0 operating limits."),
+        (Exact(9), Assigned, "4.1", "Level 4.1 operating limits."),
+        (Exact(10), Unassigned, "4.2", "Level 4.2 has no defined limits in this edition."),
+        (Exact(11), Unassigned, "4.3", "Level 4.3 has no defined limits in this edition."),
+        (Exact(12), Assigned, "5.0", "Level 5.0 operating limits."),
+        (Exact(13), Assigned, "5.1", "Level 5.1 operating limits."),
+        (Exact(14), Assigned, "5.2", "Level 5.2 operating limits."),
+        (Exact(15), Assigned, "5.3", "Level 5.3 operating limits."),
+        (Exact(16), Assigned, "6.0", "Level 6.0 operating limits."),
+        (Exact(17), Assigned, "6.1", "Level 6.1 operating limits."),
+        (Exact(18), Assigned, "6.2", "Level 6.2 operating limits."),
+        (Exact(19), Assigned, "6.3", "Level 6.3 operating limits."),
+        (Exact(20), Unassigned, "7.0", "Level 7.0 has no defined limits in this edition."),
+        (Exact(21), Unassigned, "7.1", "Level 7.1 has no defined limits in this edition."),
+        (Exact(22), Unassigned, "7.2", "Level 7.2 has no defined limits in this edition."),
+        (Exact(23), Unassigned, "7.3", "Level 7.3 has no defined limits in this edition."),
+        (Range(24, 30), Reserved, "Reserved", "Reserved sequence level index."),
+        (Exact(31), Assigned, "Max", "Maximum parameters level."),
+    ]
+}
+
+impl InspectValues for Av1Level {
+    const TABLE: &'static ValueTable = LevelCodes::TABLE;
+}
+
 impl Default for Av1Level {
     fn default() -> Self {
         Self::LEVEL_4_0
@@ -137,17 +202,19 @@ impl Av1Level {
 
     /// Human-readable level label (e.g. `"4.0"`, `"5.1"`, `"Max"`).
     pub fn label(self) -> Option<String> {
-        match self.0 {
-            0..=23 => Some(format!("{}.{}", 2 + (self.0 >> 2), self.0 & 3)),
-            31 => Some("Max".to_owned()),
-            _ => None,
-        }
+        self.inspect_label().map(Cow::into_owned)
     }
 }
 
 impl InspectLabel for Av1Level {
-    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
-        self.label().map(std::borrow::Cow::Owned)
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(u64::from(self.get()))
+    }
+
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        self.value_info()
+            .filter(|entry| entry.status != ValueStatus::Reserved)
+            .map(|entry| Cow::Borrowed(entry.label))
     }
 }
 
@@ -200,9 +267,12 @@ impl InspectLabel for Av1InitialDisplayDelay {}
 /// AV1 `seq_tier` (`0` = Main `'M'`, `1` = High `'H'`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "av1.seq_tier", spec = media_standards::AV1, clause = "Annex A.3")]
 pub enum Av1Tier {
+    /// Main tier bitrate limits for the selected level.
     #[default]
     Main = 0,
+    /// High tier bitrate limits for an eligible level.
     High = 1,
 }
 
@@ -229,12 +299,16 @@ impl Av1Tier {
 /// AV1 §5.5.2 `BitDepth` (`8`, `10`, or `12` bits).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "av1.bit_depth", spec = media_standards::AV1, clause = "5.5.2")]
 pub enum Av1BitDepth {
+    /// Eight bits per sample.
     #[default]
     #[inspect(label = "8-bit")]
     Bit8 = 8,
+    /// Ten bits per sample.
     #[inspect(label = "10-bit")]
     Bit10 = 10,
+    /// Twelve bits per sample in Professional profile.
     #[inspect(label = "12-bit")]
     Bit12 = 12,
 }
@@ -287,11 +361,18 @@ impl From<Av1BitDepth> for u8 {
 /// AV1 §6.4.2 2-bit `chroma_sample_position` (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "av1.chroma_sample_position", spec = media_standards::AV1, clause = "6.4.2")]
 pub enum Av1ChromaSamplePosition {
+    /// Chroma sample position is unspecified.
     #[default]
+    #[inspect(status = unspecified)]
     Unknown = 0,
+    /// Aligned with the first luma column and midway between the two luma rows.
     Vertical = 1,
+    /// Co-located with the top-left luma sample.
     Colocated = 2,
+    /// Reserved chroma sample position.
+    #[inspect(status = reserved)]
     Reserved = 3,
 }
 
@@ -343,18 +424,23 @@ impl From<Av1ChromaSamplePosition> for u8 {
 #[wire(name = "color_config", spec = media_standards::AV1, syntax = "5.5.2", semantics = "6.4.2")]
 #[wire_transient(
     high_bitdepth,
+    domain = Flag,
     doc = "Flag indicating a sample bit depth above 8 bits (10-bit unless twelve_bit selects 12-bit in Professional profile)."
 )]
 #[wire_transient(
     twelve_bit,
+    domain = Flag,
     doc = "Selects 12-bit (1) or 10-bit (0) samples in a Professional profile sequence with high_bitdepth set."
 )]
 pub struct Av1ColorConfig {
     /// Sample bit depth (8, 10, or 12 bits) derived from seq_profile, high_bitdepth, and twelve_bit.
+    #[wire(values = Av1BitDepth)]
     pub bit_depth: Av1BitDepth,
     /// Flag indicating monochrome video with a single luma plane and no chroma planes, omitted and inferred false in High profile.
+    #[wire(domain = Flag)]
     pub mono_chrome: bool,
     /// Flag indicating that explicit CICP color primaries, transfer characteristics, and matrix coefficients are signaled.
+    #[wire(domain = Flag)]
     pub color_description_present: bool,
     /// Eight-bit CICP color primaries code identifying the chromaticity coordinates of the source primaries.
     #[wire(values = CicpColorPrimaries)]
@@ -366,14 +452,19 @@ pub struct Av1ColorConfig {
     #[wire(values = CicpMatrixCoefficients)]
     pub matrix_coefficients: CicpMatrixCoefficients,
     /// Flag selecting full sample swing (1) over studio swing (0), omitted and inferred true for non-monochrome sRGB identity.
+    #[wire(domain = Flag)]
     pub color_range: bool,
     /// Horizontal chroma subsampling flag (1 halves chroma width relative to luma), explicitly signaled only for 12-bit Professional non-sRGB color.
+    #[wire(domain = Flag)]
     pub subsampling_x: bool,
     /// Vertical chroma subsampling flag (1 halves chroma height relative to luma), explicitly signaled only for 12-bit Professional color when subsampling_x is set.
+    #[wire(domain = Flag)]
     pub subsampling_y: bool,
     /// Two-bit chroma sample position (0 unknown, 1 vertical, 2 colocated, 3 reserved), signaled only for non-monochrome 4:2:0 video.
+    #[wire(values = Av1ChromaSamplePosition)]
     pub chroma_sample_position: Av1ChromaSamplePosition,
     /// Flag allowing separate quantizer index deltas for the U and V chroma planes, omitted and inferred false for monochrome.
+    #[wire(domain = Flag)]
     pub separate_uv_delta_q: bool,
 }
 
@@ -448,202 +539,254 @@ impl Default for Av1ColorConfig {
 )]
 #[wire_transient(
     timing_info_present_flag,
+    domain = Flag,
     doc = "Flag indicating that display timing parameters (timing_info) follow in the sequence header."
 )]
 #[wire_transient(
     num_units_in_display_tick,
+    domain = Numeric,
     doc = "Number of time_scale units corresponding to one tick of the display clock."
 )]
 #[wire_transient(
     time_scale,
+    domain = Numeric,
     doc = "Number of clock units per second used to interpret display and decoding tick intervals."
 )]
 #[wire_transient(
     equal_picture_interval,
+    domain = Flag,
     doc = "Flag indicating that consecutive output pictures are spaced by a constant number of display ticks."
 )]
 #[wire_transient(
     num_ticks_per_picture_minus_1,
+    domain = Numeric,
     doc = "UVLC-coded number of display ticks per picture minus one, present when equal_picture_interval is set."
 )]
 #[wire_transient(
     decoder_model_info_present_flag,
+    domain = Flag,
     doc = "Flag indicating that decoder buffer model field widths and decoding tick parameters follow."
 )]
 #[wire_transient(
     buffer_delay_length_minus_1,
+    domain = Numeric,
     doc = "Five-bit value plus one giving the bit width (1 to 32) of decoder_buffer_delay and encoder_buffer_delay."
 )]
 #[wire_transient(
     num_units_in_decoding_tick,
+    domain = Numeric,
     doc = "Number of time_scale units corresponding to one tick of the decoding clock."
 )]
 #[wire_transient(
     buffer_removal_time_length_minus_1,
+    domain = Numeric,
     doc = "Five-bit value plus one giving the bit width (1 to 32) of buffer_removal_time in frame headers."
 )]
 #[wire_transient(
     frame_presentation_time_length_minus_1,
+    domain = Numeric,
     doc = "Five-bit value plus one giving the bit width (1 to 32) of frame_presentation_time in frame headers."
 )]
 #[wire_transient(
     initial_display_delay_present_flag,
+    domain = Flag,
     doc = "Flag indicating that operating points include presence flags for initial display delay values."
 )]
 #[wire_transient(
     operating_points_cnt_minus_1,
+    domain = Numeric,
     doc = "Five-bit value plus one giving the number of operating points (1 to 32) declared by the sequence."
 )]
 #[wire_transient(
     operating_point_idc,
+    domain = Bitmask,
     doc = "Twelve-bit bitmask selecting temporal layers (bits 0 to 7) and spatial layers (bits 8 to 11) for this operating point, or zero for all layers."
 )]
 #[wire_transient(
     decoder_model_present_for_this_op,
+    domain = Flag,
     doc = "Flag indicating that decoder and encoder buffer delay parameters follow for this operating point."
 )]
 #[wire_transient(
     decoder_buffer_delay,
+    domain = Numeric,
     doc = "Delay in 1/90000-second units between frame arrival in the smoothing buffer and removal for decoding for this operating point."
 )]
 #[wire_transient(
     encoder_buffer_delay,
+    domain = Numeric,
     doc = "Delay in 1/90000-second units between encoding a frame and transmitting its first bit for this operating point."
 )]
 #[wire_transient(
     low_delay_mode_flag,
+    domain = Flag,
     doc = "Flag enabling low-delay smoothing buffer operation for this operating point."
 )]
 #[wire_transient(
     initial_display_delay_present_for_this_op,
+    domain = Flag,
     doc = "Flag indicating that an initial display delay value is signaled for this operating point."
 )]
 #[wire_transient(
     frame_width_bits_minus_1,
+    domain = Numeric,
     doc = "Four-bit value plus one giving the bit width (1 to 16) used to code max_frame_width_minus_1 and frame widths."
 )]
 #[wire_transient(
     frame_height_bits_minus_1,
+    domain = Numeric,
     doc = "Four-bit value plus one giving the bit width (1 to 16) used to code max_frame_height_minus_1 and frame heights."
 )]
 #[wire_transient(
     frame_id_numbers_present_flag,
+    domain = Flag,
     doc = "Flag indicating that frame headers carry explicit frame ID numbers and that ID length fields follow."
 )]
 #[wire_transient(
     delta_frame_id_length_minus_2,
+    domain = Numeric,
     doc = "Four-bit value plus two giving the bit width of delta_frame_id_minus_1 elements used to reference prior frames."
 )]
 #[wire_transient(
     additional_frame_id_length_minus_1,
+    domain = Numeric,
     doc = "Three-bit value plus one added to the delta frame ID width to form the total frame ID bit width (at most 16 bits)."
 )]
 #[wire_transient(
     use_128x128_superblock,
+    domain = Flag,
     doc = "Flag selecting 128x128 luma superblocks instead of 64x64 superblocks."
 )]
 #[wire_transient(
     enable_filter_intra,
+    domain = Flag,
     doc = "Flag allowing recursive filter intra prediction modes in frames of this sequence."
 )]
 #[wire_transient(
     enable_intra_edge_filter,
+    domain = Flag,
     doc = "Flag enabling smoothing and upsampling filters on intra prediction reference edge samples."
 )]
 #[wire_transient(
     enable_interintra_compound,
+    domain = Flag,
     doc = "Flag allowing combined inter and intra compound prediction modes within inter frames."
 )]
 #[wire_transient(
     enable_masked_compound,
+    domain = Flag,
     doc = "Flag allowing wedge and difference-modulated masked compound inter prediction."
 )]
 #[wire_transient(
     enable_warped_motion,
+    domain = Flag,
     doc = "Allows eligible inter frame headers to enable local warped motion prediction with allow_warped_motion."
 )]
 #[wire_transient(
     enable_dual_filter,
+    domain = Flag,
     doc = "Flag allowing separate horizontal and vertical interpolation filters for inter prediction."
 )]
 #[wire_transient(
     enable_order_hint,
+    domain = Flag,
     doc = "Flag enabling picture order hints and gating distance-weighted compound prediction, motion field estimation, and order_hint_bits_minus_1."
 )]
 #[wire_transient(
     enable_jnt_comp,
+    domain = Flag,
     doc = "Flag allowing distance-weighted compound inter prediction based on reference order hints."
 )]
 #[wire_transient(
     enable_ref_frame_mvs,
+    domain = Flag,
     doc = "Flag allowing temporal motion field estimation from previous reference frames."
 )]
 #[wire_transient(
     seq_choose_screen_content_tools,
+    domain = Flag,
     doc = "Lets each frame select screen content tools. A clear bit signals the sequence-wide choice."
 )]
 #[wire_transient(
     seq_force_screen_content_tools,
+    domain = Flag,
     doc = "Sequence-wide screen content tools setting (0 disabled, 1 enabled) signaled when seq_choose_screen_content_tools is clear."
 )]
 #[wire_transient(
     seq_choose_integer_mv,
+    domain = Flag,
     doc = "Lets each frame select integer motion vectors. A clear bit signals the sequence-wide choice."
 )]
 #[wire_transient(
     seq_force_integer_mv,
+    domain = Flag,
     doc = "Sequence-wide integer motion-vector setting (0 fractional allowed, 1 integer forced) signaled when seq_choose_integer_mv is clear."
 )]
 #[wire_transient(
     order_hint_bits_minus_1,
+    domain = Numeric,
     doc = "Three-bit value plus one giving the bit width (1 to 8) of order_hint fields in frame headers."
 )]
 #[wire_transient(
     enable_superres,
+    domain = Flag,
     doc = "Flag allowing frame-level horizontal super-resolution upscaling during decoding."
 )]
 #[wire_transient(
     enable_cdef,
+    domain = Flag,
     doc = "Flag allowing the constrained directional enhancement filter (CDEF) after deblocking."
 )]
 #[wire_transient(
     enable_restoration,
+    domain = Flag,
     doc = "Flag allowing loop restoration filters (Wiener and self-guided) at the end of the in-loop filter stage."
 )]
 #[wire_transient(
     trailing_one_bit,
+    domain = Fixed,
     doc = "Mandatory trailing 1 bit marking the end of sequence_header_obu() before zero alignment bits."
 )]
 #[wire_transient(
     trailing_zero_bit,
+    domain = Reserved,
     doc = "Zero padding bits following trailing_one_bit to byte-align and finish the sequence header OBU."
 )]
 #[wire_computed(
     resolution,
-    doc = "Maximum coded dimensions in pixels, adding one to each of the two signaled maxima."
+    domain = Text,
+    doc = "Maximum coded dimensions formatted as width x height in pixels, adding one to each signaled maximum."
 )]
 pub struct Av1SequenceHeader {
     /// Three-bit AV1 profile (0 Main, 1 High, 2 Professional) constraining supported bit depths and chroma subsampling.
+    #[wire(values = Av1Profile)]
     pub seq_profile: Av1Profile,
     /// Flag indicating that the coded video sequence contains only a single still picture.
+    #[wire(domain = Flag)]
     pub still_picture: bool,
     /// Flag requiring still_picture to be set and omitting timing, multi-operating-point, and inter-frame sequence syntax.
+    #[wire(domain = Flag)]
     pub reduced_still_picture_header: bool,
     /// Level index of the current operating point, with 31 denoting maximum parameters. The top-level member represents operating point 0.
+    #[wire(values = Av1Level)]
     pub seq_level_idx_0: Av1Level,
     /// Tier of the current operating point, inferred as Main below level 4.0. The top-level member represents operating point 0.
+    #[wire(values = Av1Tier)]
     pub seq_tier_0: Av1Tier,
     /// Frames to decode before initial display minus one for the current operating point. The top-level member represents operating point 0.
+    #[wire(domain = Numeric)]
     pub initial_display_delay_minus_1_0: Option<Av1InitialDisplayDelay>,
     /// Maximum coded frame width in luma pixels, encoded on the wire as max_frame_width_minus_1.
-    #[wire(rename = "max_frame_width_minus_1", unit = "px")]
+    #[wire(domain = Numeric, rename = "max_frame_width_minus_1", unit = "px")]
     pub max_frame_width: NonZeroU32,
     /// Maximum coded frame height in luma pixels, encoded on the wire as max_frame_height_minus_1.
-    #[wire(rename = "max_frame_height_minus_1", unit = "px")]
+    #[wire(domain = Numeric, rename = "max_frame_height_minus_1", unit = "px")]
     pub max_frame_height: NonZeroU32,
     /// Sequence color configuration specifying bit depth, monochrome mode, CICP color description, sample range, and chroma subsampling.
+    #[wire(domain = Structure)]
     pub color_config: Av1ColorConfig,
     /// Flag indicating that frame headers in this sequence may signal film grain synthesis parameters.
+    #[wire(domain = Flag)]
     pub film_grain_params_present: bool,
     #[wire(skip)]
     pub tools: Av1SequenceTools,

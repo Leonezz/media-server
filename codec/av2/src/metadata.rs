@@ -38,6 +38,38 @@ fn leb<C: ByteCursor>(c: &mut C, field: FieldSpec, name: &'static str) -> Av2Cod
     })
 }
 
+wire_codec::value_table! {
+    MetadataApplication, "av2.metadata_application_id", media_standards::AV2, "Table 6.16",
+    [
+        (Exact(0), Unspecified, "UNSPECIFIED", "No target application is identified."),
+        (Exact(1), Assigned, "MOBILE_OR_TV", "Intended for mobile devices or television."),
+        (Exact(2), Assigned, "MOBILE", "Intended for a mobile device."),
+        (Exact(3), Assigned, "TV", "Intended for television."),
+        (Exact(4), Assigned, "HMD", "Intended for a head-mounted display."),
+        (Exact(5), Assigned, "WEARABLE", "Intended for a wearable device."),
+        (Range(6, 15), Reserved, "Reserved", "Reserved for AOMedia."),
+        (Range(16, 31), Dynamic, "Externally defined", "External signalling identifies the application."),
+    ]
+}
+
+wire_codec::value_table! {
+    MetadataType, "av2.metadata_type", media_standards::AV2, "Table 6.17",
+    [
+        (Exact(0), Reserved, "Reserved", "Reserved for AOMedia."),
+        (Exact(1), Assigned, "METADATA_TYPE_HDR_CLL", "HDR content light levels across layers."),
+        (Exact(2), Assigned, "METADATA_TYPE_HDR_MDCV", "HDR mastering display colour volume across layers."),
+        (Exact(3), Assigned, "METADATA_TYPE_ITUT_T35", "ITU-T T.35 data with payload-defined layer scope."),
+        (Exact(4), Assigned, "METADATA_TYPE_TIMECODE", "Timecode for a layer."),
+        (Exact(5), Assigned, "METADATA_TYPE_DECODED_FRAME_HASH", "Hash of a decoded frame in a layer."),
+        (Exact(6), Assigned, "METADATA_TYPE_BANDING_HINTS", "Layer-specific banding hints."),
+        (Exact(7), Assigned, "METADATA_TYPE_ICC_PROFILE", "ICC colour profile across layers."),
+        (Exact(8), Assigned, "METADATA_TYPE_SCAN_TYPE", "Scan type across layers."),
+        (Exact(9), Assigned, "METADATA_TYPE_TEMPORAL_POINT_INFO", "Layer timing in a short metadata OBU only."),
+        (Exact(10), Assigned, "METADATA_TYPE_USER_DATA_UNREGISTERED", "Unregistered user data with payload-defined layer scope."),
+        (Range(11, u32::MAX as u64), Reserved, "Reserved", "Reserved for AOMedia."),
+    ]
+}
+
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_metadata", spec = media_standards::AV2, syntax = "5.17.3", semantics = "6.16.3")]
 #[wire_scope(flags, doc = "Short or grouped metadata ordering and scope.")]
@@ -48,18 +80,21 @@ fn leb<C: ByteCursor>(c: &mut C, field: FieldSpec, name: &'static str) -> Av2Cod
 )]
 #[wire_transient(
     metadata_unit_cnt_minus_1,
+    domain = Numeric,
     doc = "Unit count minus one for grouped metadata."
 )]
 pub struct Av2Metadata {
     /// True after the coded picture, false before it.
+    #[wire(domain = Flag)]
     pub metadata_is_suffix: bool,
     /// Essentiality of the metadata units. Undefined for the short form.
     #[wire(values = Av2MetadataNecessity)]
     pub metadata_necessity_idc: Av2MetadataNecessity,
     /// Application identifier (Table 6.16). Zero for the short form.
+    #[wire(values = MetadataApplication)]
     pub metadata_application_id: u8,
     /// One entry in the short form or a bounded list in the group form.
-    #[wire(rename = "metadata_unit")]
+    #[wire(rename = "metadata_unit", domain = Structure)]
     pub units: Vec<Av2MetadataUnit>,
 }
 
@@ -78,36 +113,44 @@ impl fmt::Debug for Av2Metadata {
 #[wire_scope(header, doc = "Exactly muh_header_size bytes, including extensions.")]
 #[wire_scope(target, doc = "Layer, persistence, priority and alignment.")]
 #[wire_scope(layer, doc = "One embedded layer map.")]
-#[wire_transient(muh_cancel_flag, doc = "Cancellation omits the metadata payload.")]
+#[wire_transient(muh_cancel_flag, domain = Flag, doc = "Cancellation omits the metadata payload.")]
 #[wire_transient(
     muh_payload_size,
+    domain = Numeric,
     doc = "Size of the bounded metadata payload in bytes."
 )]
 #[wire_transient(
     muh_reserved_zero_2bits,
+    domain = Reserved,
     doc = "Reserved two bits, required to be zero."
 )]
 pub struct Av2MetadataUnit {
-    /// Metadata type code, including unassigned 32-bit LEB128 values (Table 6.17).
+    /// Metadata type encoded as a 32-bit LEB128 value, including reserved codes.
+    #[wire(values = MetadataType)]
     pub metadata_type: u32,
     /// Original size of the grouped unit header, excluding the descriptor.
+    #[wire(domain = Numeric)]
     pub muh_header_size: Option<u8>,
-    /// Layer selection, absent for cancelled grouped units.
+    /// Layer selection. Explicit maps are available only in grouped metadata.
     #[wire(values = Av2MetadataLayer)]
     pub muh_layer_idc: Option<Av2MetadataLayer>,
     /// Persistence, absent for cancelled grouped units.
     #[wire(values = Av2MetadataPersistence)]
     pub muh_persistence_idc: Option<Av2MetadataPersistence>,
-    /// Explicit priority in grouped metadata.
+    /// Grouped metadata priority. Lower numbers indicate higher priority.
+    #[wire(domain = Numeric)]
     pub muh_priority: Option<u8>,
-    /// Explicit global extended-layer selection.
+    /// Bit x selects extended layer x for this unit. Bit 31 must be clear.
+    #[wire(domain = Bitmask)]
     pub muh_xlayer_map: Option<u32>,
-    /// Embedded-layer maps in ascending selected extended-layer order.
+    /// Bit m selects embedded layer m, with one map per selected extended layer in ascending order.
+    #[wire(domain = Bitmask)]
     pub muh_mlayer_map: Vec<u8>,
-    /// Reserved extension bytes of a grouped header.
+    /// Additional grouped header bytes ignored by AV2 v1.0.0 decoders.
+    #[wire(domain = Opaque)]
     pub muh_header_extension_byte: Option<Range<u32>>,
     /// Bounded type-specific metadata. Absent for cancellation.
-    #[wire(rename = "metadata_payload", syntax = "5.17.1", semantics = "6.16.1")]
+    #[wire(rename = "metadata_payload", syntax = "5.17.1", semantics = "6.16.1", domain = Opaque)]
     pub payload: Option<Range<u32>>,
 }
 

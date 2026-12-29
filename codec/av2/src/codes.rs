@@ -2,13 +2,21 @@
 //! preserved for inspection. Chroma and bit depth have normative upper bounds.
 
 use crate::errors::{Av2CodecError, Av2CodecResult};
-use wire_codec::InspectLabel;
+use wire_codec::{InspectLabel, InspectValues, ValueInfo, ValueTable};
+
+wire_codec::value_table! {
+    pub(crate) Av2Tier, "av2.tier", media_standards::AV2, "6.4.1",
+    [
+        (Exact(0), Assigned, "Main", "Main tier limits apply at the indicated level."),
+        (Exact(1), Assigned, "High", "High tier limits apply at the indicated level."),
+    ]
+}
 
 // A single row defines the wire value, display label and checked conversions.
 macro_rules! byte_codes {
     (
         $ty:ident, $field:tt, $table:tt, $clause:tt,
-        { $($code:tt => $variant:ident, $label:tt;)+ }
+        { $($code:tt => $variant:ident, $label:tt $(, $status:ident)?;)+ }
         $(reserved $reserved:ident, $low:tt..=$high:tt;)?
     ) => {
         $(
@@ -26,7 +34,7 @@ macro_rules! byte_codes {
         #[inspect(table = $table, spec = media_standards::AV2, clause = $clause)]
         pub enum $ty {
             $(
-                #[inspect(value = $code, label = $label)]
+                #[inspect(value = $code, label = $label $(, status = $status)?)]
                 $variant,
             )+
             $(
@@ -35,6 +43,13 @@ macro_rules! byte_codes {
             )?
         }
 
+        byte_codes!(@conversions $ty, $field, { $($code => $variant;)+ }
+            $(reserved $reserved, $low..=$high;)?);
+    };
+    (
+        @conversions $ty:ident, $field:tt, { $($code:tt => $variant:ident;)+ }
+        $(reserved $reserved:ident, $low:tt..=$high:tt;)?
+    ) => {
         impl TryFrom<u8> for $ty {
             type Error = Av2CodecError;
             fn try_from(value: u8) -> Av2CodecResult<Self> {
@@ -111,10 +126,39 @@ byte_codes! {
     }
 }
 
-byte_codes! {
-    Av2BitDepth, "bit_depth_idc", "av2.bit_depth_idc", "6.4.1", {
-        0 => Ten, "10 bit";
-        1 => Eight, "8 bit";
+/// Only the two conforming UVLC codes have a decoded bit depth. The wire
+/// table also describes reserved values which cannot inhabit this enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Av2BitDepth {
+    Ten,
+    Eight,
+}
+
+byte_codes!(@conversions Av2BitDepth, "bit_depth_idc", { 0 => Ten; 1 => Eight; });
+
+impl InspectValues for Av2BitDepth {
+    const TABLE: &'static ValueTable = {
+        // §4.11.3 excludes the all-ones saturation value from the UVLC domain.
+        const MAX_UVLC: u64 = u32::MAX as u64 - 1;
+        wire_codec::value_table! {
+            Codes, "av2.bit_depth_idc", media_standards::AV2, "6.4.1",
+            [
+                (Exact(Av2BitDepth::Ten.as_u8() as u64), Assigned, "10 bit", "Ten bits per sample."),
+                (Exact(Av2BitDepth::Eight.as_u8() as u64), Assigned, "8 bit", "Eight bits per sample."),
+                (Range(Av2BitDepth::Eight.as_u8() as u64 + 1, MAX_UVLC), Reserved, "Reserved", "Reserved for future use by AOMedia."),
+            ]
+        }
+        Codes::TABLE
+    };
+}
+
+impl InspectLabel for Av2BitDepth {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(u64::from(self.as_u8()))
+    }
+
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.value_info().map(|info| info.label.into())
     }
 }
 
@@ -155,7 +199,7 @@ impl Av2BitDepth {
 
 byte_codes! {
     Av2MetadataNecessity, "metadata_necessity_idc", "av2.metadata_necessity", "6.16.3", {
-        0 => Undefined, "UNDEFINED";
+        0 => Undefined, "UNDEFINED", unspecified;
         1 => Necessary, "NECESSARY";
         2 => Advisory, "ADVISORY";
         3 => Mixed, "MIXED";
@@ -164,7 +208,7 @@ byte_codes! {
 
 byte_codes! {
     Av2MetadataLayer, "muh_layer_idc", "av2.metadata_layer", "6.16.3", {
-        0 => Unspecified, "LAYER_UNSPECIFIED";
+        0 => Unspecified, "LAYER_UNSPECIFIED", unspecified;
         1 => Global, "LAYER_GLOBAL";
         2 => Current, "LAYER_CURRENT";
         3 => Values, "LAYER_VALUES";

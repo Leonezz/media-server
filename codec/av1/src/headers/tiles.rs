@@ -18,6 +18,7 @@ const MAX_TILES: usize = 512;
 #[wire(name = "tile_info", spec = media_standards::AV1, syntax = "5.9.15")]
 #[wire_transient(
     uniform_tile_spacing_flag,
+    domain = Flag,
     doc = "Selects uniform tile spacing. A clear bit introduces explicit column widths and row heights in superblocks."
 )]
 #[wire_scope(
@@ -30,34 +31,42 @@ const MAX_TILES: usize = 512;
 )]
 #[wire_transient(
     increment_tile_cols_log2,
+    domain = Flag,
     doc = "Adds one to the tile column log2 value for uniform spacing. A zero bit ends the column count increments."
 )]
 #[wire_transient(
     increment_tile_rows_log2,
+    domain = Flag,
     doc = "Adds one to the tile row log2 value for uniform spacing. A zero bit ends the row count increments."
 )]
 #[wire_transient(
     width_in_sbs_minus_1,
+    domain = Numeric,
     doc = "Non-symmetric unsigned width of one tile column in superblocks, biased by -1, in non-uniform tile mode."
 )]
 #[wire_transient(
     height_in_sbs_minus_1,
+    domain = Numeric,
     doc = "Non-symmetric unsigned height of one tile row in superblocks, biased by -1, in non-uniform tile mode."
 )]
 #[wire_transient(
     context_update_tile_id,
+    domain = Numeric,
     doc = "Raster-order index of the tile whose adapted CDFs update frame context at frame end, omitted for single-tile frames."
 )]
 #[wire_transient(
     tile_size_bytes_minus_1,
+    domain = Numeric,
     doc = "Raw 2-bit value biased by -1 giving the byte width (1..=4) of each tile_size_minus_1 field in tile groups, omitted for single-tile frames."
 )]
 #[wire_computed(
     tile_cols,
+    domain = Numeric,
     doc = "Number of column intervals between the decoded tile boundaries, including the right edge."
 )]
 #[wire_computed(
     tile_rows,
+    domain = Numeric,
     doc = "Number of row intervals between the decoded tile boundaries, including the bottom edge."
 )]
 struct Layout;
@@ -201,14 +210,17 @@ impl TileInfo {
 )]
 #[wire_transient(
     tile_start_and_end_present_flag,
+    domain = Flag,
     doc = "Signals explicit first and last tile indices. Required for continuation groups and forbidden inside a frame OBU."
 )]
 #[wire_transient(
     tg_start,
+    domain = Numeric,
     doc = "First tile in raster order for this group, immediately following the preceding group if any."
 )]
 #[wire_transient(
     tg_end,
+    domain = Numeric,
     doc = "Inclusive last raster-order tile index in this tile group when explicit bounds are present."
 )]
 #[wire_scope(
@@ -217,12 +229,14 @@ impl TileInfo {
 )]
 #[wire_transient(
     tile_size_minus_1,
+    domain = Numeric,
     unit = "bytes",
     doc = "Little-endian byte length of the following tile_data partition, biased by -1, omitted for the final tile in the group."
 )]
 #[wire_transient(
     tile_data,
-    doc = "Entropy-coded byte payload of the tile partition, spanning the declared size or the remainder of the tile group for the last tile."
+    domain = Structure,
+    doc = "Entropy-coded tile syntax, expanded by the partition visitor using the frame parameters and probability model."
 )]
 struct Group;
 

@@ -20,6 +20,30 @@ use crate::{
 pub const VP9_SUPERFRAME_MARKER_MASK: u8 = 0xE0;
 pub const VP9_SUPERFRAME_MARKER_BITS: u8 = 0xC0;
 
+// Both delimiters are traced as a single byte. Enumerate the combinations
+// of size width and frame count, excluding bytes with another marker prefix.
+macro_rules! superframe_markers {
+    ($($width:literal => [$($count:literal),+]),+ $(,)?) => {
+        wire_codec::value_table! {
+            SuperframeMarker, "vp9.superframe_marker", media_standards::VP9, "Annex B.3",
+            [
+                $($(
+                    (Exact(VP9_SUPERFRAME_MARKER_BITS as u64 | (($width - 1) << 3) | ($count - 1)),
+                     Assigned, concat!($count, " × ", $width, "-byte sizes"),
+                     concat!("Frame count = ", $count, ". Bytes per little-endian frame size = ", $width, ".")),
+                )+)+
+            ]
+        }
+    };
+}
+
+superframe_markers! {
+    1 => [1, 2, 3, 4, 5, 6, 7, 8],
+    2 => [1, 2, 3, 4, 5, 6, 7, 8],
+    3 => [1, 2, 3, 4, 5, 6, 7, 8],
+    4 => [1, 2, 3, 4, 5, 6, 7, 8],
+}
+
 /// Trailing VP9 Annex B superframe index mapping 1..=8 packed subframes at its original offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -30,6 +54,7 @@ pub const VP9_SUPERFRAME_MARKER_BITS: u8 = 0xC0;
 )]
 #[wire_transient(
     superframe_header,
+    values = SuperframeMarker,
     hex,
     syntax = "Annex B.2.2",
     semantics = "Annex B.3",
@@ -39,6 +64,7 @@ pub const VP9_SUPERFRAME_MARKER_BITS: u8 = 0xC0;
 )]
 #[wire_transient(
     frame_size,
+    domain = Numeric,
     unit = "bytes",
     syntax = "Annex B.2.1",
     semantics = "Annex B.3",
@@ -48,6 +74,7 @@ pub const VP9_SUPERFRAME_MARKER_BITS: u8 = 0xC0;
 )]
 #[wire_transient(
     superframe_footer,
+    values = SuperframeMarker,
     hex,
     syntax = "Annex B.2.2",
     semantics = "Annex B.3",
@@ -121,7 +148,7 @@ impl WireInspect for Vp9SuperframeIndex {
 )]
 pub struct Vp9Superframe {
     /// Constituent VP9 compressed frames in decoding order (1..=8 frames).
-    #[wire(syntax = "Annex B", semantics = "Annex B.3")]
+    #[wire(domain = Structure, syntax = "Annex B", semantics = "Annex B.3")]
     pub frames: Vec<Bytes>,
 }
 

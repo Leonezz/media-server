@@ -15,12 +15,15 @@ use wire_codec::{BitCursor, WireSchema};
 #[wire_scope(delta, doc = "Quantizer adjustment for an enabled direction.")]
 #[wire_transient(
     df_delta_q_present,
+    domain = Flag,
     doc = "Presence of a coded deblocking filter adjustment."
 )]
 pub struct Av2Deblocking {
     /// Effective vertical Y, horizontal Y, U and V filter flags.
+    #[wire(domain = Flag)]
     pub apply_deblocking_filter: [bool; 4],
-    /// Raw coded adjustments before bias removal. None means absent.
+    /// Subtract half the range set by df_par_bits_minus_2 + 2 bits to recover each signed adjustment.
+    #[wire(domain = Contextual)]
     pub df_delta_q: [Option<u8>; 4],
 }
 
@@ -61,6 +64,25 @@ impl Av2Deblocking {
     }
 }
 
+// The bit selects one of two modes. Lossless ONLY_4X4 transmits no selector.
+wire_codec::value_table! {
+    TransformSizeMode, "av2.tx_mode_select", media_standards::AV2, "5.18.8.1",
+    [
+        (Exact(0), Assigned, "TX_MODE_LARGEST", "Use the largest transform that fits each block."),
+        (Exact(1), Assigned, "TX_MODE_SELECT", "Signal the transform size for each eligible block."),
+    ]
+}
+
+wire_codec::value_table! {
+    TransformSetRestriction, "av2.reduced_tx_set", media_standards::AV2, "5.20.8.3",
+    [
+        (Exact(0), Assigned, "Full set", "Apply the ordinary luma transform rules for the block size and prediction mode."),
+        (Exact(1), Assigned, "Reduced inter and intra", "Select DCT_IDTX for inter or INTRA_2 for intra when size permits."),
+        (Exact(2), Assigned, "DCT and identity", "Select DCT_IDTX for either prediction mode when size permits."),
+        (Exact(3), Assigned, "Reduced with IDDCT", "Select DCT_IDTX_IDDCT for inter or INTRA_2 for intra when size permits."),
+    ]
+}
+
 /// Resolved fields after the base quantizer. A partial tail retains the last
 /// signalled decision. Only a located tile payload establishes completion.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -73,44 +95,49 @@ impl Av2Deblocking {
 #[wire_scope(alignment, syntax = "5.2.4", doc = "One bit of tile-group alignment.")]
 #[wire_transient(
     zero_bit,
+    domain = Reserved,
     syntax = "5.2.4",
     doc = "Must be zero before the tile payload."
 )]
 pub struct Av2KeyFrameTail {
     /// Frame uses per-segment parameters.
-    #[wire(syntax = "5.18.7.1", semantics = "6.17.7.1")]
+    #[wire(syntax = "5.18.7.1", semantics = "6.17.7.1", domain = Flag)]
     pub segmentation_enabled: bool,
     /// Frame uses quantization matrices.
-    #[wire(syntax = "5.18.6.2", semantics = "6.17.6.2")]
+    #[wire(syntax = "5.18.6.2", semantics = "6.17.6.2", domain = Flag)]
     pub using_qmatrix: Option<bool>,
     /// Per-block quantizer adjustments are present.
-    #[wire(syntax = "5.18.7.8", semantics = "6.17.7.4")]
+    #[wire(syntax = "5.18.7.8", semantics = "6.17.7.4", domain = Flag)]
     pub delta_q_present: Option<bool>,
-    /// Adjustment resolution exponent.
-    #[wire(syntax = "5.18.7.8", semantics = "6.17.7.4")]
+    /// Left shift applied to decoded quantizer index deltas.
+    #[wire(syntax = "5.18.7.8", semantics = "6.17.7.4", domain = Numeric)]
     pub delta_q_res: Option<u8>,
     /// Effective trellis-coded quantization decision.
+    #[wire(domain = Flag)]
     pub allow_tcq: Option<bool>,
     /// Effective parity hiding decision.
+    #[wire(domain = Flag)]
     pub allow_parity_hiding: Option<bool>,
     /// Deblocking controls for non-lossless frames.
+    #[wire(domain = Structure)]
     pub deblocking: Option<Av2Deblocking>,
     /// Guided filtering enable.
-    #[wire(syntax = "5.18.7.9", semantics = "6.17.7.5")]
+    #[wire(syntax = "5.18.7.9", semantics = "6.17.7.5", domain = Flag)]
     pub gdf_frame_enable: Option<bool>,
     /// Constrained directional enhancement enable.
-    #[wire(syntax = "5.18.7.10", semantics = "6.17.7.6")]
+    #[wire(syntax = "5.18.7.10", semantics = "6.17.7.6", domain = Flag)]
     pub cdef_frame_enable: Option<bool>,
-    /// Indices into the sequence-specific restoration tools for Y, U and V.
-    #[wire(syntax = "5.18.7.11", semantics = "6.17.7.7")]
+    /// Index in the restoration tools enabled for this plane by the sequence. Zero selects no filter.
+    #[wire(syntax = "5.18.7.11", semantics = "6.17.7.7", domain = Contextual)]
     pub tool_index: [Option<u8>; 3],
     /// Cross-component sample offset enable.
-    #[wire(syntax = "5.18.7.12", semantics = "6.17.7.8")]
+    #[wire(syntax = "5.18.7.12", semantics = "6.17.7.8", domain = Flag)]
     pub ccso_frame_flag: Option<bool>,
-    /// Select transform dimensions in the tile.
-    #[wire(syntax = "5.18.8.1", semantics = "6.17.8.1")]
+    /// Select per-block transform sizes or use the largest fitting size on non-lossless frames.
+    #[wire(syntax = "5.18.8.1", semantics = "6.17.8.1", values = TransformSizeMode)]
     pub tx_mode_select: Option<bool>,
-    /// Restriction on the set of allowed transforms.
+    /// Luma transform restriction subject to block size and inter or intra prediction.
+    #[wire(values = TransformSetRestriction)]
     pub reduced_tx_set: Option<u8>,
 }
 

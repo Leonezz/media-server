@@ -44,54 +44,70 @@ pub enum Av2Output {
     doc = "Context-dependent portion of the frame-bearing OBU."
 )]
 #[wire_scope(reference, doc = "One required long-term reference.")]
-#[wire_transient(num_key_ref_frames, doc = "Number of long-term reference identifiers.")]
-#[wire_transient(derive_sef_order_hint, doc = "True when sef_order_hint is absent.")]
+#[wire_transient(num_key_ref_frames, domain = Numeric, doc = "Number of long-term reference identifiers.")]
+#[wire_transient(derive_sef_order_hint, domain = Flag, doc = "True when sef_order_hint is absent.")]
 #[wire_transient(
     apply_grain,
+    domain = Flag,
     syntax = "5.18.10.1",
     doc = "Presence of a film-grain reference on SEF."
 )]
 pub struct Av2FrameInfo {
     /// Group boundary and configuration references, including any repeated header.
+    #[wire(domain = Structure)]
     pub prefix: Av2FrameHeaderPrefix,
     /// Bridge reference slot.
+    #[wire(domain = Numeric)]
     pub bridge_frame_ref_idx: Option<u8>,
     /// Slot selected by a show-existing-frame instruction.
+    #[wire(domain = Numeric)]
     pub frame_to_show_map_idx: Option<u8>,
     /// Explicit SEF order hint. Absent when inherited from the reference slot.
+    #[wire(domain = Numeric)]
     pub sef_order_hint: Option<u16>,
     /// Restrict the available reference frames for a switch or RAS frame.
+    #[wire(domain = Flag)]
     pub restricted_prediction_switch: Option<bool>,
-    /// Select inter or intra-only coding in a regular or leading tile group.
+    /// True for inter coding, false for intra-only coding in a regular or leading tile group.
+    #[wire(domain = Flag)]
     pub frame_is_inter: Option<bool>,
     /// Long-term key frame ID plus one. Zero means no assigned ID.
+    #[wire(domain = Identifier)]
     pub long_term_id_plus_1: Option<u8>,
     /// Referenced long-term frames, in signalled order.
+    #[wire(domain = Identifier)]
     pub ref_long_term_id: Vec<u8>,
-    /// Effective immediate output flag, including inferred values.
+    /// Queue this frame for output immediately after decoding when set.
+    #[wire(domain = Flag)]
     pub immediate_output_frame: bool,
-    /// Effective implicit output flag, including inferred values.
+    /// Queue this frame through output_frame_buffers when set. Display may be deferred.
+    #[wire(domain = Flag)]
     pub implicit_output_frame: bool,
     /// Whether this picture overrides sequence or multi-frame dimensions.
     /// Absent on SEF and bridge instructions.
+    #[wire(domain = Flag)]
     pub frame_size_override_flag: Option<bool>,
     /// Low-order bits of the signalled display hint, not a timestamp.
+    #[wire(domain = Numeric)]
     pub order_hint: Option<u16>,
     /// Refresh, explicit reference slots and picture dimensions for a coded frame.
+    #[wire(domain = Structure)]
     pub parameters: Option<Av2FrameParameters>,
     /// Intra-only and key frame tools, including any resolved tile/quantizer fields.
+    #[wire(domain = Structure)]
     pub intra: Option<Av2IntraHeader>,
     /// Additional parameters resolved for a single-tile CLK.
+    #[wire(domain = Structure)]
     pub key_frame_tail: Option<Av2KeyFrameTail>,
     /// Exact byte range of the aligned, entropy-coded tile in the OBU payload.
     /// Locating this range does not decode the tile or verify its symbols.
-    #[wire(syntax = "5.20.1", semantics = "6.19.1")]
+    #[wire(syntax = "5.20.1", semantics = "6.19.1", domain = Opaque)]
     pub tile_group_payload: Option<std::ops::Range<usize>>,
     /// Film-grain model selected by an SEF instruction.
-    #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1")]
+    #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1", domain = Identifier)]
     pub fgm_id: Option<u8>,
     /// Film-grain synthesis seed for SEF.
-    #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1")]
+    #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1", domain = Numeric)]
     pub grain_seed: Option<u16>,
 }
 

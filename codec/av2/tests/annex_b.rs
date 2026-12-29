@@ -201,6 +201,11 @@ fn full_code_table_and_all_header_octets_round_trip() {
         assert_eq!(kind.as_u8(), code);
         assert_eq!(u8::from(kind), code);
         assert!(kind.name().starts_with("OBU_"));
+        let info = wire_codec::InspectLabel::value_info(&kind).unwrap();
+        assert_eq!(
+            info.status == wire_codec::ValueStatus::Reserved,
+            matches!(code, 0 | 26..=31)
+        );
         if !matches!(kind, Av2ObuType::Reserved(_)) {
             known += 1;
         }
@@ -608,6 +613,29 @@ fn multilayer_clock_dependencies_and_explicit_tile_sizes() {
     assert_eq!(s.prefix.chroma_format_idc, Av2ChromaFormat::Yuv422);
     assert_eq!(s.prefix.seq_level_idx, Av2Level::Level40);
     assert!(s.prefix.seq_tier);
+    let node = |name| {
+        report
+            .tree
+            .find_by_path(&format!("open_bitstream_unit.sequence_header_obu.{name}"))
+            .unwrap()
+    };
+    assert_eq!(node("seq_tier").value_info().unwrap().label, "High");
+    let cfl = node("sequence_intra_config.cfl_ds_filter_index")
+        .desc
+        .semantics
+        .values
+        .unwrap();
+    assert_eq!(
+        cfl.lookup(3).unwrap().status,
+        wire_codec::ValueStatus::Assigned
+    );
+    assert!(cfl.lookup(4).is_none());
+    let dependency = node("current_layer[2].reference_layer[0].mlayer_dependency_map");
+    assert_eq!(dependency.value, SyntaxValue::Bool(true));
+    assert_eq!(
+        dependency.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Flag)
+    );
     assert_eq!(s.prefix.seq_initial_display_delay_minus_1, Some(3));
     let model = s.prefix.decoder_model.unwrap();
     assert_eq!(model.num_units_in_decoding_tick.get(), 1001);
@@ -768,6 +796,14 @@ fn multistream_profile_bounds_and_reusable_frame_overrides() {
     assert_eq!(parsed.header().xlayer_id(), GLOBAL_XLAYER_ID);
     let operation = parsed.msdo().unwrap();
     assert_eq!(operation.multistream_large_picture_idc, Some(1));
+    let tiers = report
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.name(), "multistream_tier" | "sub_stream_max_tier"))
+        .map(|n| n.value_info().unwrap().label)
+        .collect::<Vec<_>>();
+    assert_eq!(tiers, ["High", "Main", "High"]);
     assert_eq!(operation.sub_streams.len(), 2);
     assert_eq!(operation.sub_streams[1].sub_xlayer_id, 1);
     assert_eq!(
@@ -876,6 +912,18 @@ fn frame_references_implicit_and_copied_headers_do_not_invent_new_frames() {
 #[test]
 fn reserved_profiles_and_levels_are_lossless_but_the_uvlc_domains_are_closed() {
     use codec_av2::seq::Av2BitDepth;
+    use wire_codec::{InspectLabel, InspectValues, ValueStatus};
+
+    let depth = Av2BitDepth::TABLE;
+    assert_eq!(depth.lookup(0).unwrap().label, "10 bit");
+    assert_eq!(depth.lookup(1).unwrap().label, "8 bit");
+    assert_eq!(depth.lookup(1), Av2BitDepth::Eight.value_info());
+    assert_eq!(
+        depth.lookup(0xffff_fffe).unwrap().status,
+        ValueStatus::Reserved
+    );
+    assert!(depth.lookup(0xffff_ffff).is_none());
+
     for n in 0..=31 {
         let p = Av2Profile::try_from(n).unwrap();
         let level = Av2Level::try_from(n).unwrap();
@@ -910,6 +958,15 @@ fn reserved_profiles_and_levels_are_lossless_but_the_uvlc_domains_are_closed() {
             .find(|n| n.name() == field)
             .unwrap();
         assert_eq!(node.status, NodeStatus::Invalid, "{field}");
+        if field == "bit_depth_idc" {
+            assert_eq!(node.value, SyntaxValue::UInt(2));
+            assert_eq!(
+                node.value_info().unwrap().status,
+                wire_codec::ValueStatus::Reserved
+            );
+        } else {
+            assert!(node.value_info().is_none());
+        }
         assert!(
             report
                 .tree
@@ -975,6 +1032,14 @@ fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
     let meta = parsed.metadata().unwrap();
     assert_eq!(meta.metadata_necessity_idc, Av2MetadataNecessity::Mixed);
     assert_eq!(meta.metadata_application_id, 5);
+    let first_type = report
+        .tree
+        .find_by_path("open_bitstream_unit.metadata.metadata_unit[0].metadata_type")
+        .unwrap();
+    assert_eq!(
+        first_type.value_info().unwrap().label,
+        "METADATA_TYPE_HDR_CLL"
+    );
     assert_eq!(meta.units.len(), 2);
     let first = &meta.units[0];
     assert_eq!(first.metadata_type, 1);
@@ -1009,9 +1074,126 @@ fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
     let report = Av2Obu::inspect_slice(short);
     let parsed = report.parsed.unwrap();
     assert_eq!(parsed.metadata_is_suffix(), Some(true));
+    let layer = report
+        .tree
+        .find_by_path("open_bitstream_unit.metadata.flags.muh_layer_idc")
+        .unwrap();
+    assert_eq!(
+        layer.value_info().unwrap().status,
+        wire_codec::ValueStatus::Unspecified
+    );
     assert_eq!(parsed.metadata().unwrap().units[0].payload, Some(3..4));
     assert_eq!(parsed.encode_to_vec().unwrap(), short);
     assert_partition(&report.tree, short.len());
+}
+
+#[test]
+fn selector_tables_distinguish_absence_from_sentinels_and_boolean_codes() {
+    use codec_av2::{frame::Av2FrameParameters, seq::Av2SequenceTransformQuantEntropyConfig};
+
+    let primary = Av2FrameParameters::F.primary_ref_frame.descriptor();
+    assert!(primary.resolve(None).value.is_none());
+    let label = |raw| {
+        primary
+            .resolve(Some(&SyntaxValue::UInt(raw)))
+            .value
+            .map(|v| v.label)
+    };
+    assert_eq!(label(6), Some("Reference index"));
+    assert_eq!(label(7), Some("PRIMARY_REF_NONE"));
+    assert_eq!(label(8), None);
+
+    let avg = Av2SequenceTransformQuantEntropyConfig::F
+        .avg_cdf_type
+        .descriptor();
+    for (bit, label) in [(false, "Reference frames"), (true, "Tiles")] {
+        let info = avg.resolve(Some(&SyntaxValue::Bool(bit))).value.unwrap();
+        assert_eq!(info.label, label);
+    }
+}
+
+#[test]
+fn metadata_codes_distinguish_external_assignments_reservations_and_short_reads() {
+    use wire_codec::ValueStatus::*;
+
+    for (app, expected) in [
+        (0, Unspecified),
+        (1, Assigned),
+        (5, Assigned),
+        (6, Reserved),
+        (15, Reserved),
+        (16, Dynamic),
+        (31, Dynamic),
+    ] {
+        let raw = [6, 0x24, app, 0, 10, 1, 0x80];
+        let report = Av2Obu::inspect_slice(&raw);
+        let obu = report.parsed.unwrap();
+        assert_eq!(obu, Av2Obu::decode_exact(&raw[..]).unwrap());
+        assert_eq!(obu.encode_to_vec().unwrap(), raw);
+        let node = report
+            .tree
+            .find_by_path("open_bitstream_unit.metadata.flags.metadata_application_id")
+            .unwrap();
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("open_bitstream_unit.metadata.flags.metadata_necessity_idc")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .status,
+            Unspecified
+        );
+        assert_eq!(node.value, SyntaxValue::UInt(app.into()));
+        assert_eq!(node.value_info().unwrap().status, expected);
+        assert!(node.desc.semantics.values.unwrap().lookup(32).is_none());
+    }
+
+    let path = "open_bitstream_unit.metadata.metadata_type";
+    for (raw, code, status, name) in [
+        (&[4, 0x20, 8, 0, 0x80][..], 0, Reserved, "Reserved"),
+        (
+            &[4, 0x20, 8, 9, 0x80],
+            9,
+            Assigned,
+            "METADATA_TYPE_TEMPORAL_POINT_INFO",
+        ),
+        (
+            &[4, 0x20, 8, 10, 0x80],
+            10,
+            Assigned,
+            "METADATA_TYPE_USER_DATA_UNREGISTERED",
+        ),
+        (&[4, 0x20, 8, 11, 0x80], 11, Reserved, "Reserved"),
+        (
+            &[8, 0x20, 8, 0xff, 0xff, 0xff, 0xff, 15, 0x80],
+            u32::MAX,
+            Reserved,
+            "Reserved",
+        ),
+    ] {
+        let report = Av2Obu::inspect_slice(raw);
+        assert_eq!(
+            report.parsed.unwrap().metadata().unwrap().units[0].metadata_type,
+            code
+        );
+        let node = report.tree.find_by_path(path).unwrap();
+        let info = node.value_info().unwrap();
+        assert_eq!((info.status, info.label), (status, name));
+        assert!(
+            node.desc
+                .semantics
+                .values
+                .unwrap()
+                .lookup(1 << 32)
+                .is_none()
+        );
+    }
+    let report = Av2Obu::inspect_slice(&[3, 0x20, 8, 0x81]);
+    assert!(report.parsed.is_err());
+    let partial = report.tree.find_by_path(path).unwrap();
+    assert_eq!(partial.status, NodeStatus::Truncated);
+    assert!(partial.value_info().is_none());
 }
 
 #[test]

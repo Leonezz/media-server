@@ -19,12 +19,16 @@ use wire_codec::{BitCursor, ByteCursor, StructSchema, WireInspectWith, WireSchem
 )]
 pub struct Av2Continuation {
     /// Group header. This form has no frame header copy.
+    #[wire(domain = Structure)]
     pub prefix: Av2FrameHeaderPrefix,
-    /// A continuation cannot cover all tiles starting at tile zero.
+    /// Signals explicit start and end tiles. Required to be set for a continuation.
+    #[wire(domain = Flag)]
     pub tile_start_and_end_present_flag: bool,
     /// First tile number, inclusive.
+    #[wire(domain = Numeric)]
     pub tg_start: u16,
     /// Final tile number, inclusive.
+    #[wire(domain = Numeric)]
     pub tg_end: u16,
 }
 

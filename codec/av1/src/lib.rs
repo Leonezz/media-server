@@ -92,6 +92,105 @@ mod tests {
     }
 
     #[test]
+    fn profile_and_level_keep_reserved_codes_distinct_from_incomplete_reads() {
+        use wire_codec::{InspectValues, NodeStatus, SyntaxValue, ValueStatus};
+
+        for code in 0..8u8 {
+            let sampling = match code {
+                1 => 0x00, // High, 4:4:4
+                2 => 0x08, // Professional, 4:2:2
+                _ => 0x0c, // Main, 4:2:0
+            };
+            let bytes = [0x81, code << 5, sampling, 0];
+            let report = Av1CodecConfigurationRecord::inspect_slice(&bytes);
+            let plain = Av1CodecConfigurationRecord::decode_exact(&bytes[..]);
+            assert_eq!(plain.is_ok(), code < 3);
+            assert_eq!(report.parsed.is_ok(), plain.is_ok());
+            let profile = report
+                .tree
+                .find_by_path("profile_and_level.seq_profile")
+                .unwrap();
+            assert_eq!(profile.value, SyntaxValue::UInt(u64::from(code)));
+            let row = profile.value_info().unwrap();
+            if code < 3 {
+                assert_eq!(
+                    row.label,
+                    ["Main", "High", "Professional"][usize::from(code)]
+                );
+                assert_eq!(row.status, ValueStatus::Assigned);
+            } else {
+                assert_eq!(profile.status, NodeStatus::Invalid);
+                assert_eq!(row.status, ValueStatus::Reserved);
+            }
+        }
+        assert!(Av1Profile::TABLE.lookup(8).is_none());
+
+        for (index, label, status) in [
+            (19, "6.3", ValueStatus::Assigned),
+            (23, "7.3", ValueStatus::Unassigned),
+            (24, "Reserved", ValueStatus::Reserved),
+            (30, "Reserved", ValueStatus::Reserved),
+            (31, "Max", ValueStatus::Assigned),
+        ] {
+            let report = Av1CodecConfigurationRecord::inspect_slice(&[0x81, index, 0x0c, 0]);
+            let level = report
+                .tree
+                .find_by_path("profile_and_level.seq_level_idx_0")
+                .unwrap();
+            let row = level.value_info().unwrap();
+            assert_eq!((row.label, row.status), (label, status));
+            let level = report.parsed.unwrap().seq_level_idx_0;
+            assert_eq!(level.get(), index);
+            assert_eq!(
+                level.label().as_deref(),
+                (status != ValueStatus::Reserved).then_some(label)
+            );
+        }
+        assert!(Av1Level::TABLE.lookup(32).is_none());
+
+        // Reduced still header with only three bits left for the five-bit level.
+        let short = Av1SequenceHeader::inspect_payload(&[0x18]);
+        assert!(short.parsed.is_err());
+        let level = short.tree.find_by_path("seq_level_idx_0").unwrap();
+        assert_eq!(level.status, NodeStatus::Truncated);
+        assert!(level.value_info().is_none());
+    }
+
+    #[test]
+    fn av1c_delay_selects_either_a_numeric_field_or_padding() {
+        use wire_codec::{SyntaxValue, ValueDomain};
+
+        for (last, present) in [(0, false), (0x10, true), (0x1f, true)] {
+            let report = Av1CodecConfigurationRecord::inspect_slice(&[0x81, 0, 0x0c, last]);
+            assert_eq!(
+                report
+                    .parsed
+                    .unwrap()
+                    .initial_presentation_delay_minus_one
+                    .is_some(),
+                present
+            );
+            let delay = report
+                .tree
+                .find_by_path("delay_flags.initial_presentation_delay_minus_one");
+            let reserved = report.tree.find_by_path("delay_flags.reserved_4bits");
+            assert_eq!(delay.is_some(), present);
+            assert_eq!(reserved.is_some(), !present);
+            let field = delay.or(reserved).unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(u64::from(last & 15)));
+            assert_eq!(
+                field.desc.semantics.domain,
+                Some(if present {
+                    ValueDomain::Numeric
+                } else {
+                    ValueDomain::Reserved
+                })
+            );
+            assert!(field.value_info().is_none());
+        }
+    }
+
+    #[test]
     fn av01_fields_have_source_offsets_without_echoing_the_codec_string() {
         use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};
@@ -109,6 +208,15 @@ mod tests {
             end = range.end;
         }
         assert_eq!(end, valid.len());
+        assert!(report.tree.find_by_path("level_tier").is_none());
+        assert!(report.tree.find_by_path("chroma").is_none());
+        // The parser also accepts lowercase input. Only the literal tokens
+        // specified for av01 carry a table assignment.
+        let alias = Av01CodecStringParams::inspect_text("0.13h.10");
+        assert_eq!(alias.parsed.unwrap().tier, Av1Tier::High);
+        let lower = alias.tree.find_by_path("tier").unwrap();
+        assert!(matches!(&lower.value, SyntaxValue::Text(s) if s == "h"));
+        assert!(lower.value_info().is_none());
         for (name, range, value) in [
             ("level", 8..10, 13),
             ("chroma_sample_position", 19..20, 2),
@@ -176,6 +284,20 @@ mod tests {
             assert_eq!(node.span.byte_range(), range);
             assert_eq!(node.status, NodeStatus::Invalid);
             assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            if matches!(field, "level_tier" | "chroma") {
+                assert_eq!(
+                    node.desc.semantics.domain,
+                    Some(wire_codec::ValueDomain::Text)
+                );
+                assert!(node.value_info().is_none());
+            }
+            if field == "tier" {
+                // The complete letter has a meaning even at an ineligible level.
+                assert_eq!(
+                    node.value_info().unwrap().key,
+                    wire_codec::ValueKey::Text("H")
+                );
+            }
         }
     }
 
@@ -251,6 +373,7 @@ mod tests {
         assert_eq!(report.parsed.unwrap(), record);
         let tree = report.tree;
         let parent = tree.find_by_path("config_obus").unwrap();
+        assert!(!parent.is_opaque());
         let stream = tree.find_by_path("config_obus.av1_obu_stream").unwrap();
         assert_eq!(stream.parent, Some(parent.id));
         assert_eq!(stream.span, parent.span);
@@ -320,6 +443,7 @@ mod tests {
             .find_by_path("config_obus.av1_obu_stream.unparsed")
             .unwrap();
         assert_eq!(tail.span.byte_range(), 8..9);
+        assert!(tail.is_opaque());
         assert_eq!(
             bad.tree.diagnostics[0].span,
             child.tree.diagnostics[0].span.shifted_bytes(4)
@@ -677,6 +801,78 @@ mod tests {
         // the same codes in decimal. They must use the very same table rows.
         let text = <Av01CodecStringParams as wire_codec::TextInspect>::inspect_text(
             "av01.0.13H.10.0.112.09.16.09.0",
+        );
+        for (in_record, in_sequence, in_text, label) in [
+            (
+                "profile_and_level.seq_profile",
+                "seq_profile",
+                "profile",
+                "Main",
+            ),
+            (
+                "profile_and_level.seq_level_idx_0",
+                "operating_point[0].seq_level_idx_0",
+                "level",
+                "5.1",
+            ),
+            (
+                "color_flags.chroma_sample_position",
+                "color_config.chroma_sample_position",
+                "chroma_sample_position",
+                "Colocated",
+            ),
+        ] {
+            let path = format!(
+                "config_obus.av1_obu_stream.obu[0].sequence_header_obu.seq_bits.{in_sequence}"
+            );
+            let row = report
+                .tree
+                .find_by_path(in_record)
+                .unwrap()
+                .value_info()
+                .unwrap();
+            assert_eq!(row.label, label);
+            assert!(std::ptr::eq(
+                row,
+                report
+                    .tree
+                    .find_by_path(&path)
+                    .unwrap()
+                    .value_info()
+                    .unwrap()
+            ));
+            assert!(std::ptr::eq(
+                row,
+                text.tree
+                    .find_by_path(in_text)
+                    .unwrap()
+                    .value_info()
+                    .unwrap()
+            ));
+        }
+        let binary = report
+            .tree
+            .find_by_path("color_flags.seq_tier_0")
+            .unwrap()
+            .value_info()
+            .unwrap();
+        let letter = text
+            .tree
+            .find_by_path("tier")
+            .unwrap()
+            .value_info()
+            .unwrap();
+        assert_eq!(binary.key, wire_codec::ValueKey::Exact(1));
+        assert_eq!(letter.key, wire_codec::ValueKey::Text("H"));
+        assert_eq!((binary.label, letter.label), ("High", "High"));
+        assert_eq!(
+            text.tree
+                .find_by_path("bit_depth")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "10-bit"
         );
         for (field, code, expected) in [
             ("color_primaries", 9, "BT.2020"),

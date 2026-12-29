@@ -9,22 +9,27 @@ use crate::{errors::Av1CodecResult, frame::Av1FrameType};
 #[wire(name = "film_grain_params", spec = media_standards::AV1, syntax = "5.9.30")]
 #[wire_transient(
     apply_grain,
+    domain = Flag,
     doc = "Enables film grain synthesis for this frame. When zero, all remaining film grain parameters are omitted."
 )]
 #[wire_transient(
     grain_seed,
+    domain = Numeric,
     doc = "16-bit initial PRNG seed for film grain synthesis, replacing any inherited seed when update_grain is zero."
 )]
 #[wire_transient(
     update_grain,
+    domain = Flag,
     doc = "Signals full film grain parameters on inter frames. A clear bit reuses the model from film_grain_params_ref_idx with the new seed."
 )]
 #[wire_transient(
     film_grain_params_ref_idx,
+    domain = Numeric,
     doc = "Active reference slot supplying the film grain model when update_grain is zero."
 )]
 #[wire_transient(
     num_y_points,
+    domain = Numeric,
     doc = "Number of luma intensity-to-scaling control points (0..=14). Zero disables luma grain synthesis."
 )]
 #[wire_scope(
@@ -33,18 +38,22 @@ use crate::{errors::Av1CodecResult, frame::Av1FrameType};
 )]
 #[wire_transient(
     point_y_value,
+    domain = Numeric,
     doc = "Luma intensity coordinate of a scaling point. Coordinates strictly increase along the curve."
 )]
 #[wire_transient(
     point_y_scaling,
+    domain = Numeric,
     doc = "8-bit luma grain scaling factor at the corresponding point_y_value."
 )]
 #[wire_transient(
     chroma_scaling_from_luma,
+    domain = Flag,
     doc = "Reuses the luma scaling curve for chroma on non-monochrome streams, omitting separate Cb/Cr scaling curves and affine chroma scaling."
 )]
 #[wire_transient(
     num_cb_points,
+    domain = Numeric,
     doc = "Number of Cb scaling curve control points (0..=10) when chroma curves are signaled independently."
 )]
 #[wire_scope(
@@ -53,14 +62,17 @@ use crate::{errors::Av1CodecResult, frame::Av1FrameType};
 )]
 #[wire_transient(
     point_cb_value,
+    domain = Numeric,
     doc = "Cb intensity coordinate of a scaling point. Coordinates strictly increase along the curve."
 )]
 #[wire_transient(
     point_cb_scaling,
+    domain = Numeric,
     doc = "8-bit Cb grain scaling factor at the corresponding point_cb_value."
 )]
 #[wire_transient(
     num_cr_points,
+    domain = Numeric,
     doc = "Number of Cr scaling points from 0 to 10. In 4:2:0, the Cb and Cr point counts must both be zero or both be nonzero."
 )]
 #[wire_scope(
@@ -69,18 +81,22 @@ use crate::{errors::Av1CodecResult, frame::Av1FrameType};
 )]
 #[wire_transient(
     point_cr_value,
+    domain = Numeric,
     doc = "Cr intensity coordinate of a scaling point. Coordinates strictly increase along the curve."
 )]
 #[wire_transient(
     point_cr_scaling,
+    domain = Numeric,
     doc = "8-bit Cr grain scaling factor at the corresponding point_cr_value."
 )]
 #[wire_transient(
     grain_scaling_minus_8,
+    domain = Numeric,
     doc = "Raw 2-bit value biased by -8 giving the right-shift (8..=11) applied when scaling synthesized grain."
 )]
 #[wire_transient(
     ar_coeff_lag,
+    domain = Numeric,
     doc = "2-bit autoregressive neighborhood lag (0..=3) setting the per-plane coefficient count to 2 * lag * (lag + 1)."
 )]
 #[wire_scope(
@@ -97,54 +113,67 @@ use crate::{errors::Av1CodecResult, frame::Av1FrameType};
 )]
 #[wire_transient(
     ar_coeffs_y_plus_128,
+    domain = Numeric,
     doc = "8-bit unsigned luma autoregressive coefficient biased by +128 (decoded signed range -128..=127)."
 )]
 #[wire_transient(
     ar_coeffs_cb_plus_128,
+    domain = Numeric,
     doc = "8-bit unsigned Cb autoregressive coefficient biased by +128 (decoded signed range -128..=127)."
 )]
 #[wire_transient(
     ar_coeffs_cr_plus_128,
+    domain = Numeric,
     doc = "8-bit unsigned Cr autoregressive coefficient biased by +128 (decoded signed range -128..=127)."
 )]
 #[wire_transient(
     ar_coeff_shift_minus_6,
+    domain = Numeric,
     doc = "Raw 2-bit value biased by -6 giving the right-shift (6..=9) applied to the autoregressive filter sum."
 )]
 #[wire_transient(
     grain_scale_shift,
+    domain = Numeric,
     doc = "2-bit additional right-shift (0..=3) scaling down the initial Gaussian grain template amplitude."
 )]
 #[wire_transient(
     cb_mult,
+    domain = Numeric,
     doc = "8-bit Cb sample multiplier (applied with -128 bias) for deriving the Cb scaling table input when num_cb_points is non-zero."
 )]
 #[wire_transient(
     cb_luma_mult,
+    domain = Numeric,
     doc = "8-bit luma average multiplier (applied with -128 bias) for deriving the Cb scaling table input when num_cb_points is non-zero."
 )]
 #[wire_transient(
     cb_offset,
+    domain = Numeric,
     doc = "9-bit offset (applied with -256 bias) added to the Cb scaling table input when num_cb_points is non-zero."
 )]
 #[wire_transient(
     cr_mult,
+    domain = Numeric,
     doc = "8-bit Cr sample multiplier (applied with -128 bias) for deriving the Cr scaling table input when num_cr_points is non-zero."
 )]
 #[wire_transient(
     cr_luma_mult,
+    domain = Numeric,
     doc = "8-bit luma average multiplier (applied with -128 bias) for deriving the Cr scaling table input when num_cr_points is non-zero."
 )]
 #[wire_transient(
     cr_offset,
+    domain = Numeric,
     doc = "9-bit offset (applied with -256 bias) added to the Cr scaling table input when num_cr_points is non-zero."
 )]
 #[wire_transient(
     overlap_flag,
+    domain = Flag,
     doc = "Enables overlap blending along horizontal and vertical borders of synthesized grain blocks."
 )]
 #[wire_transient(
     clip_to_restricted_range,
+    domain = Flag,
     doc = "Clips samples after film grain synthesis to the restricted video range when set."
 )]
 struct Grain;

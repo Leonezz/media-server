@@ -44,52 +44,68 @@ pub const AV1C_VERSION: u8 = 1;
 )]
 #[wire_transient(
     marker,
-    doc = "Configuration record marker.",
+    domain = Fixed,
+    doc = "Fixed one bit marking the start of the AV1 configuration record.",
     constraint = "2.3.4",
     note = "Must be one."
 )]
-#[wire_transient(version, doc = "MUST be 1")]
+#[wire_transient(version, domain = Fixed, doc = "AV1 configuration record version, fixed at 1.")]
 #[wire_transient(
     high_bitdepth,
+    domain = Flag,
     doc = "Flag indicating a sample bit depth above 8 bits (10-bit when twelve_bit is 0, or 12-bit when twelve_bit is 1)."
 )]
 #[wire_transient(
     twelve_bit,
+    domain = Flag,
     doc = "Selects 12-bit samples when high_bitdepth is set. This bit must be zero for 8-bit samples."
 )]
 #[wire_transient(
     reserved_3bits,
+    domain = Reserved,
     doc = "Reserved 3-bit padding preceding the initial presentation delay flag in the av1C header."
 )]
 #[wire_transient(
     initial_presentation_delay_present,
+    domain = Flag,
     doc = "Signals a four-bit initial presentation delay code. A clear bit reserves the next four bits as zero."
 )]
 #[wire_transient(
     reserved_4bits,
+    domain = Reserved,
     doc = "Reserved 4-bit padding present when initial_presentation_delay_present is clear."
 )]
-#[wire_computed(rfc6381_codec, doc = "AV1 codec string derived from the configuration record.", semantics = "5", reference(spec = media_standards::RFC6381, role = informative))]
+#[wire_computed(rfc6381_codec, domain = Text, doc = "AV1 codec string derived from the configuration record.", semantics = "5", reference(spec = media_standards::RFC6381, role = informative))]
 pub struct Av1CodecConfigurationRecord {
     /// Three-bit AV1 sequence profile (0 Main, 1 High, 2 Professional) matching the sequence header.
+    #[wire(values = Av1Profile)]
     pub seq_profile: Av1Profile,
     /// Five-bit AV1 level index for operating point 0 (31 denotes maximum parameters).
+    #[wire(values = Av1Level)]
     pub seq_level_idx_0: Av1Level,
     /// Tier of operating point 0. A set bit selects High tier, which requires level 4.0 or above.
+    #[wire(values = Av1Tier)]
     pub seq_tier_0: Av1Tier,
     /// Sample bit depth (8, 10, or 12 bits) derived from the av1C high_bitdepth and twelve_bit flags.
+    #[wire(values = Av1BitDepth)]
     pub bit_depth: Av1BitDepth,
     /// Flag indicating monochrome video with only a luma plane and no chroma planes.
+    #[wire(domain = Flag)]
     pub mono_chrome: bool,
     /// Horizontal chroma subsampling flag (1 halves chroma width relative to luma, and is also set for monochrome).
+    #[wire(domain = Flag)]
     pub chroma_subsampling_x: bool,
     /// Vertical chroma subsampling flag (1 halves chroma height relative to luma, and is also set for monochrome).
+    #[wire(domain = Flag)]
     pub chroma_subsampling_y: bool,
     /// Two-bit chroma sample position for 4:2:0 subsampling (0 unknown, 1 vertical, 2 colocated, 3 reserved).
+    #[wire(values = Av1ChromaSamplePosition)]
     pub chroma_sample_position: Av1ChromaSamplePosition,
     /// Four-bit container initial presentation delay minus one (1 to 16 frames to decode before first presentation) when present.
+    #[wire(domain = Numeric)]
     pub initial_presentation_delay_minus_one: Option<Av1InitialDisplayDelay>,
     /// Zero or more configOBUs in low-overhead bitstream format (typically `OBU_SEQUENCE_HEADER`).
+    #[wire(domain = Structure)]
     pub config_obus: Bytes,
 }
 
@@ -453,50 +469,74 @@ impl WireEncode for Av1CodecConfigurationRecord {
     }
 }
 
+// Section 5 assigns uppercase characters. Preserve other spellings as
+// read, even when the parser accepts an alias for compatibility.
+wire_codec::value_table! {
+    Av01Tier, "av01.tier", media_standards::AV1_ISOBMFF, "5",
+    [
+        (Text("H"), Assigned, "High", "High tier for an eligible level."),
+        (Text("M"), Assigned, "Main", "Main tier for the selected level."),
+    ]
+}
+
 /// AV1 codec parameter string (`av01.<suffix>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::AV1_ISOBMFF, syntax = "5", reference(spec = media_standards::RFC6381, role = informative))]
 #[wire(name = "av01_codec_string")]
 #[wire_transient(
     prefix,
+    domain = Fixed,
     doc = "Optional leading av01 codec identifier prefix before the dot-separated parameter fields."
 )]
 #[wire_transient(
     separator,
+    domain = Fixed,
     doc = "Dot delimiter separating consecutive components of the av01 codec string."
 )]
 #[wire_transient(
     extra,
+    domain = Text,
     doc = "Unexpected trailing component beyond the defined av01 codec string fields."
 )]
 #[wire_transient(
     padding,
+    domain = Reserved,
     doc = "Leading or trailing whitespace trimmed around the av01 codec string."
 )]
 #[wire_transient(
     level_tier,
-    doc = "Combined 3-character level-and-tier token (two decimal level digits followed by M or H) validated before splitting."
+    domain = Text,
+    doc = "Malformed level and tier token recorded when it cannot be split into three ASCII characters for level and tier."
 )]
 #[wire_transient(
     chroma,
-    doc = "Combined 3-digit chroma subsampling token (subsampling_x, subsampling_y, and chroma_sample_position) validated before splitting."
+    domain = Text,
+    doc = "Malformed chroma token recorded when it cannot be split into three ASCII characters for subsampling and sample position."
 )]
 pub struct Av01CodecStringParams {
     /// Single-digit decimal AV1 profile code (0 Main, 1 High, 2 Professional) in the av01 codec string.
+    #[wire(values = Av1Profile)]
     pub profile: Av1Profile,
     /// Two-digit decimal AV1 level index for operating point 0 (31 denotes maximum parameters).
+    #[wire(values = Av1Level)]
     pub level: Av1Level,
     /// Tier of operating point 0, written as M for Main or H for High. High tier requires level 4.0 or above.
+    #[wire(values = Av01Tier)]
     pub tier: Av1Tier,
     /// Two-digit decimal sample bit depth (08, 10, or 12 bits) in the av01 codec string.
+    #[wire(values = Av1BitDepth)]
     pub bit_depth: Av1BitDepth,
     /// Optional single-digit monochrome flag (0 for color with chroma planes, 1 for luma-only monochrome).
+    #[wire(domain = Flag)]
     pub mono_chrome: bool,
     /// Optional horizontal chroma subsampling digit (1 halves chroma width relative to luma).
+    #[wire(domain = Flag)]
     pub subsampling_x: bool,
     /// Optional vertical chroma subsampling digit (1 halves chroma height relative to luma).
+    #[wire(domain = Flag)]
     pub subsampling_y: bool,
     /// Optional chroma sample position digit for 4:2:0 subsampling (0 unknown, 1 vertical, 2 colocated, 3 reserved).
+    #[wire(values = Av1ChromaSamplePosition)]
     pub chroma_sample_position: Av1ChromaSamplePosition,
     /// Optional two-digit decimal CICP color primaries code identifying the chromaticity coordinates of the source.
     #[wire(values = CicpColorPrimaries)]
@@ -508,6 +548,7 @@ pub struct Av01CodecStringParams {
     #[wire(values = CicpMatrixCoefficients)]
     pub matrix_coefficients: CicpMatrixCoefficients,
     /// Optional single-digit video range flag (0 for studio swing, 1 for full swing).
+    #[wire(domain = Flag)]
     pub full_range: bool,
 }
 

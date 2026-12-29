@@ -144,12 +144,20 @@ fn alternate_copy_precedes_golden_copy_and_both_precede_refresh() {
         assert_eq!(plain.references.next, expected);
         assert_eq!(frame.references.next, expected);
         if id == 2 {
-            for (name, mode) in [
-                ("copy_buffer_to_alternate", 1),
-                ("copy_buffer_to_golden", 2),
+            for (name, mode, source, other) in [
+                ("copy_buffer_to_alternate", 1, "Last", "Golden"),
+                ("copy_buffer_to_golden", 2, "Altref", "Altref"),
             ] {
                 let node = report.tree.find_by_path(name).unwrap();
                 assert_eq!(node.value, SyntaxValue::UInt(mode));
+                assert_eq!(node.value_info().unwrap().label, source);
+                let table = node.desc.semantics.values.unwrap();
+                assert_eq!(table.lookup(2).unwrap().label, other);
+                assert_eq!(
+                    table.lookup(3).unwrap().status,
+                    wire_codec::ValueStatus::Reserved
+                );
+                assert!(table.lookup(4).is_none());
             }
         }
         if id == 3 {
@@ -705,6 +713,16 @@ fn decoded_vp8_syntax_report_exposes_fine_grained_rfc6386_clauses_and_locations(
 
     let y_mode = t.find_by_path("macroblock[0].y_mode").unwrap();
     assert_eq!(t.node_at_bit(y_mode.span.start), BitHit::Node(y_mode.id));
+    let modes = y_mode.desc.semantics.values.unwrap();
+    assert_eq!(modes.lookup(4).unwrap().label, "B_PRED");
+    assert!(modes.lookup(5).is_none());
+    assert_eq!(y_mode.value_info().unwrap().label, "DC_PRED");
+    let chroma = t.find_by_path("macroblock[0].uv_mode").unwrap();
+    assert!(chroma.desc.semantics.values.unwrap().lookup(4).is_none());
+    let direction = Syntax::F.b_mode.descriptor().semantics.values.unwrap();
+    assert_eq!(direction.lookup(1).unwrap().label, "B_TM_PRED");
+    assert_eq!(direction.lookup(9).unwrap().label, "B_HU_PRED");
+    assert_eq!(modes.lookup(1).unwrap().label, "V_PRED");
     let y_mode_refs: Vec<_> = y_mode.semantics().refs().map(|r| r.citation()).collect();
     assert!(y_mode_refs.iter().any(|c| c == "RFC 6386 §11.2"));
     assert!(y_mode_refs.iter().any(|c| c == "RFC 6386 §19.3"));

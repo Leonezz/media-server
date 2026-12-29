@@ -132,10 +132,12 @@ pub fn visit_vp9_sample(
 )]
 #[wire_transient(
     prefix,
-    doc = "Leading VP9 sample-entry code in a complete codec string."
+    domain = Fixed,
+    doc = "Literal 'vp09' sample-entry code in a complete codec string."
 )]
 #[wire_transient(
     separator,
+    domain = Fixed,
     doc = "Literal '.' delimiter separating decimal codec parameter components."
 )]
 #[wire_transient(
@@ -176,7 +178,7 @@ pub struct Vp09CodecStringParams {
     )]
     pub matrix_coefficients: VpMatrixCoefficients,
     /// Two-digit decimal range flag (00 = studio swing, 01 = full range; defaults to 00 when omitted).
-    #[wire(note = "Must be 00 (studio swing) or 01 (full range).")]
+    #[wire(domain = Flag, note = "Must be 00 (studio swing) or 01 (full range).")]
     pub video_full_range_flag: bool,
 }
 

@@ -21,26 +21,31 @@ pub enum Field {
 #[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.2", semantics = "6.2")]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     semantics = "6.2.1",
     doc = "Reserved bits following the picture header length."
 )]
 #[wire_transient(
     reserved_before,
+    domain = Reserved,
     semantics = "6.2.1",
     doc = "Reserved bits preceding the desired slice width code."
 )]
 #[wire_transient(
     reserved_after,
+    domain = Reserved,
     semantics = "6.2.1",
     doc = "Reserved bits following the desired slice width code."
 )]
 #[wire_transient(
     extension,
+    domain = Opaque,
     semantics = "6.4",
     doc = "Additional bytes covered by the signalled picture header size."
 )]
 #[wire_transient(
     coded_size_of_slice,
+    domain = Numeric,
     syntax = "5.2.2",
     semantics = "6.2.2",
     doc = "Length in bytes of the corresponding slice, including its header."
@@ -78,16 +83,16 @@ pub struct Picture {
     #[wire(skip)]
     pub height: u16,
     /// Byte length of the picture header, including the size field.
-    #[wire(semantics = "6.2.1")]
+    #[wire(semantics = "6.2.1", domain = Numeric)]
     pub picture_header_size: u8,
     /// Total picture length in bytes, including its header, slice table and slices.
-    #[wire(semantics = "6.2.1")]
+    #[wire(semantics = "6.2.1", domain = Numeric)]
     pub picture_size: u32,
     /// Legacy slice count, set to zero when the count exceeds 65535 and ignored by decoders.
-    #[wire(semantics = "6.2.1")]
+    #[wire(semantics = "6.2.1", domain = Numeric)]
     pub deprecated_number_of_slices: u16,
     /// Base-two logarithm of the desired slice width in macroblocks.
-    #[wire(semantics = "6.2.1")]
+    #[wire(semantics = "6.2.1", domain = Numeric)]
     pub log2_desired_slice_size_in_mb: u8,
     #[wire(skip)]
     pub slices: Vec<Slice>,

@@ -95,6 +95,102 @@ fn frame_offsets_and_inspection_follow_the_same_grammar() {
 }
 
 #[test]
+fn header_tables_use_rdd36_codes_and_keep_version_checks_separate() {
+    use wire_codec::{InspectLabel, InspectValues, ValueDomain, ValueStatus::*};
+
+    let mut raw = ONE.to_vec();
+    raw[11] = 1;
+    raw[20..=25].copy_from_slice(&[0xc0, 0x3a, 12, 16, 9, 0]);
+    let report = ProResFrame::inspect_slice(&raw);
+    let frame = report.parsed.unwrap();
+    assert_eq!(frame, ProResFrame::decode_exact(&raw[..]).unwrap());
+    assert_eq!(frame.header.chroma, Chroma::Yuv444);
+    for (path, code, label) in [
+        ("bitstream_version", 1, "Version 1"),
+        ("flags.chroma_format", 3, "4:4:4"),
+        ("flags.interlace_mode", 0, "Progressive"),
+        ("display.aspect_ratio_information", 3, "16:9"),
+        ("display.frame_rate_code", 10, "120000/1001 fps"),
+        ("color_primaries", 12, "P3-D65"),
+        ("transfer_characteristic", 16, "SMPTE ST 2084 (PQ)"),
+        ("matrix_coefficients", 9, "BT.2020"),
+        ("alpha_flags.alpha_channel_type", 0, "No alpha"),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(&format!("body.header.{path}"))
+            .unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(code));
+        assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Code));
+        let info = node.value_info().unwrap();
+        assert_eq!((info.status, info.label), (Assigned, label), "{path}");
+    }
+    // Chroma's Rust discriminants differ from the two-bit codes.
+    assert_eq!(Chroma::Yuv444.value_info(), Chroma::TABLE.lookup(3));
+    assert_eq!(Chroma::Yuv422.value_info(), Chroma::TABLE.lookup(2));
+
+    for (offset, value, path, status) in [
+        (11, 2, "bitstream_version", None),
+        (20, 0, "flags.chroma_format", Some(Reserved)),
+        (20, 0xc0, "flags.chroma_format", Some(Assigned)),
+        (20, 0x8c, "flags.interlace_mode", Some(Reserved)),
+        (25, 1, "alpha_flags.alpha_channel_type", Some(Assigned)),
+        (25, 3, "alpha_flags.alpha_channel_type", Some(Reserved)),
+    ] {
+        let mut raw = ONE.to_vec(); // Version 0
+        raw[offset] = value;
+        let report = ProResFrame::inspect_slice(&raw);
+        assert!(report.parsed.is_err());
+        assert!(ProResFrame::decode_exact(&raw[..]).is_err());
+        let node = report
+            .tree
+            .find_by_path(&format!("body.header.{path}"))
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.value_info().map(|v| v.status), status, "{path}");
+    }
+}
+
+#[test]
+fn display_and_colour_codes_preserve_unspecified_and_reserved_ranges() {
+    use wire_codec::ValueStatus::*;
+
+    for (display, primaries, transfer, matrix, expected) in [
+        (0x00, 0, 0, 0, [Unspecified; 5]),
+        (0x00, 2, 2, 2, [Unspecified; 5]),
+        (0x1b, 11, 1, 6, [Assigned; 5]),
+        (0x4c, 13, 18, 10, [Reserved; 5]),
+        (0xff, 255, 255, 255, [Reserved; 5]),
+    ] {
+        let mut raw = ONE.to_vec();
+        raw[21..=24].copy_from_slice(&[display, primaries, transfer, matrix]);
+        let report = ProResFrame::inspect_slice(&raw);
+        assert_eq!(
+            report.parsed.unwrap(),
+            ProResFrame::decode_exact(&raw[..]).unwrap()
+        );
+        for (path, status) in [
+            "display.aspect_ratio_information",
+            "display.frame_rate_code",
+            "color_primaries",
+            "transfer_characteristic",
+            "matrix_coefficients",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let node = report
+                .tree
+                .find_by_path(&format!("body.header.{path}"))
+                .unwrap();
+            assert_eq!(node.value_info().unwrap().status, status, "{path}");
+            let limit = 1 << node.span.wire_bits();
+            assert!(node.desc.semantics.values.unwrap().lookup(limit).is_none());
+        }
+    }
+}
+
+#[test]
 fn every_truncated_prefix_keeps_matching_progress_and_diagnostics() {
     for n in 0..ONE.len() {
         let data = Bytes::from_static(&ONE[..n]);

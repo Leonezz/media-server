@@ -7,86 +7,107 @@ use super::{Leaf, Palette, Result, cdf::Model, state::Reader};
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_transient(
     has_palette_y,
+    domain = Flag,
     doc = "Enables a luma palette in DC mode with screen content tools. Eligible blocks have at least 64 pixels and neither dimension exceeds 64."
 )]
 #[wire_transient(
     has_palette_uv,
+    domain = Flag,
     doc = "Adaptive flag for eligible DC-mode chroma intra blocks enabling U/V palette coding."
 )]
 #[wire_transient(
     palette_size_y_minus_2,
+    domain = Numeric,
     doc = "Adaptive symbol (0-6) specifying two less than the number of luma palette colors (2-8) when has_palette_y is true."
 )]
 #[wire_transient(
     palette_size_uv_minus_2,
+    domain = Numeric,
     doc = "Adaptive symbol (0-6) specifying two less than the number of chroma palette colors (2-8) when has_palette_uv is true."
 )]
 #[wire_transient(
     use_palette_color_cache_y,
+    domain = Flag,
     doc = "Equiprobable bypass bit repeated per unique neighbor-cached luma palette color (until the palette is full), selecting whether to reuse that cached color."
 )]
 #[wire_transient(
     use_palette_color_cache_u,
+    domain = Flag,
     doc = "Equiprobable bypass bit repeated per unique neighbor-cached U-plane palette color (until the palette is full), selecting whether to reuse that cached color."
 )]
 #[wire_transient(
     palette_colors_y,
+    domain = Numeric,
     doc = "Bit-depth equiprobable bypass literal giving the first uncached luma palette color when cached colors do not fill the luma palette."
 )]
 #[wire_transient(
     palette_colors_u,
+    domain = Numeric,
     doc = "Bit-depth equiprobable bypass literal giving the first uncached U-plane palette color when cached colors do not fill the U palette."
 )]
 #[wire_transient(
     palette_colors_v,
+    domain = Numeric,
     doc = "Bit-depth equiprobable bypass literal giving the first V-plane palette color when delta-coded, or each V palette color directly when delta_encode_palette_colors_v is false."
 )]
 #[wire_transient(
     palette_num_extra_bits_y,
+    domain = Numeric,
     doc = "2-bit equiprobable bypass literal setting the initial bit width (bit_depth - 3 + value) for subsequent palette_delta_y literals."
 )]
 #[wire_transient(
     palette_num_extra_bits_u,
+    domain = Numeric,
     doc = "2-bit equiprobable bypass literal setting the initial bit width (bit_depth - 3 + value) for subsequent palette_delta_u literals."
 )]
 #[wire_transient(
     palette_num_extra_bits_v,
+    domain = Numeric,
     doc = "2-bit equiprobable bypass literal setting the bit width (bit_depth - 4 + value) for subsequent palette_delta_v literals when V colors are delta-coded."
 )]
 #[wire_transient(
     palette_delta_y,
+    domain = Numeric,
     doc = "Equiprobable bypass literal repeated per remaining uncached luma color, encoding one less than the positive increment above the previous color (width shrinks as remaining range narrows)."
 )]
 #[wire_transient(
     palette_delta_u,
+    domain = Numeric,
     doc = "Equiprobable bypass literal repeated per remaining uncached U-plane color, encoding the non-negative increment above the previous color (width shrinks as remaining range narrows)."
 )]
 #[wire_transient(
     palette_delta_v,
+    domain = Numeric,
     doc = "Equiprobable bypass literal repeated per remaining V-plane palette color when delta-coded, giving the magnitude added modulo 2^bit_depth after optional sign inversion."
 )]
 #[wire_transient(
     delta_encode_palette_colors_v,
+    domain = Flag,
     doc = "Equiprobable bypass bit selecting delta coding (true) or direct per-entry coding (false) for the V-plane palette colors."
 )]
 #[wire_transient(
     palette_delta_sign_bit_v,
+    domain = Flag,
     doc = "Equiprobable bypass sign bit following a nonzero palette_delta_v (false = positive, true = negative)."
 )]
 #[wire_transient(
     color_index_map_y,
+    domain = Numeric,
     doc = "Non-symmetric unsigned bypass code in 0..palette_size_y giving the top-left sample's luma palette index."
 )]
 #[wire_transient(
     color_index_map_uv,
+    domain = Numeric,
     doc = "Non-symmetric unsigned bypass code in 0..palette_size_uv giving the top-left sample's shared U/V palette index."
 )]
 #[wire_transient(
     palette_color_idx_y,
+    domain = Contextual,
     doc = "Adaptive symbol (0..palette_size_y) repeated along anti-diagonals for remaining in-frame luma samples, selecting the rank in the neighbor-ordered luma palette."
 )]
 #[wire_transient(
     palette_color_idx_uv,
+    domain = Contextual,
     doc = "Adaptive symbol (0..palette_size_uv) repeated along anti-diagonals for remaining in-frame chroma samples, selecting the rank in the neighbor-ordered U/V palette."
 )]
 struct Colors;

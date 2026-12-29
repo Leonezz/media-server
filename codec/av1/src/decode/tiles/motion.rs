@@ -4,6 +4,42 @@ use wire_codec::WireSchema;
 
 use super::{Leaf, Mv, Result, TileError, WarpSample, cdf::Model, stack::Stack, state::Reader};
 
+wire_codec::value_table! {
+    MvJoint, "av1.mv_joint", media_standards::AV1, "6.10.29",
+    [
+        (Exact(0), Assigned, "MV_JOINT_ZERO", "Both motion-vector differences are zero."),
+        (Exact(1), Assigned, "MV_JOINT_HNZVZ", "Only the column difference is nonzero."),
+        (Exact(2), Assigned, "MV_JOINT_HZVNZ", "Only the row difference is nonzero."),
+        (Exact(3), Assigned, "MV_JOINT_HNZVNZ", "Both motion-vector differences are nonzero."),
+    ]
+}
+
+wire_codec::value_table! {
+    MvClass, "av1.mv_class", media_standards::AV1, "6.10.30",
+    [
+        (Exact(0), Assigned, "MV_CLASS_0", "Difference magnitude of 1 to 16 eighths of a luma sample."),
+        (Exact(1), Assigned, "MV_CLASS_1", "Difference magnitude of 17 to 32 eighths of a luma sample."),
+        (Exact(2), Assigned, "MV_CLASS_2", "Difference magnitude of 33 to 64 eighths of a luma sample."),
+        (Exact(3), Assigned, "MV_CLASS_3", "Difference magnitude of 65 to 128 eighths of a luma sample."),
+        (Exact(4), Assigned, "MV_CLASS_4", "Difference magnitude of 129 to 256 eighths of a luma sample."),
+        (Exact(5), Assigned, "MV_CLASS_5", "Difference magnitude of 257 to 512 eighths of a luma sample."),
+        (Exact(6), Assigned, "MV_CLASS_6", "Difference magnitude of 513 to 1024 eighths of a luma sample."),
+        (Exact(7), Assigned, "MV_CLASS_7", "Difference magnitude of 1025 to 2048 eighths of a luma sample."),
+        (Exact(8), Assigned, "MV_CLASS_8", "Difference magnitude of 2049 to 4096 eighths of a luma sample."),
+        (Exact(9), Assigned, "MV_CLASS_9", "Difference magnitude of 4097 to 8192 eighths of a luma sample."),
+        (Exact(10), Assigned, "MV_CLASS_10", "Difference magnitude of 8193 to 16384 eighths of a luma sample."),
+    ]
+}
+
+wire_codec::value_table! {
+    MotionMode, "av1.motion_mode", media_standards::AV1, "6.10.26",
+    [
+        (Exact(0), Assigned, "SIMPLE", "Use simple translation."),
+        (Exact(1), Assigned, "OBMC", "Use overlapped block motion compensation."),
+        (Exact(2), Assigned, "LOCALWARP", "Use a locally estimated warp."),
+    ]
+}
+
 #[derive(WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_scope(
@@ -16,50 +52,62 @@ use super::{Leaf, Mv, Result, TileError, WarpSample, cdf::Model, stack::Stack, s
 )]
 #[wire_transient(
     drl_mode,
+    domain = Flag,
     doc = "Adaptive flag repeated up to twice to select the dynamic reference-MV list index. True advances to the next candidate and false keeps the current one."
 )]
 #[wire_transient(
     mv_joint,
+    values = MvJoint,
     doc = "Adaptive symbol (0-3) indicating which motion-vector delta axes are nonzero (0 = none, 1 = horizontal, 2 = vertical, 3 = both)."
 )]
 #[wire_transient(
     mv_sign,
+    domain = Flag,
     doc = "Adaptive sign flag for a nonzero motion-vector delta component (false = positive, true = negative)."
 )]
 #[wire_transient(
     mv_class,
+    values = MvClass,
     doc = "Adaptive magnitude class symbol (0-10) for a motion-vector delta component. Class 0 uses mv_class0_* symbols, and class c >= 1 encodes integer offset 2^c plus c mv_bit flags."
 )]
 #[wire_transient(
     mv_class0_bit,
+    domain = Numeric,
     doc = "Adaptive flag for a class-0 motion-vector delta giving its integer luma-sample magnitude (0 or 1) and selecting the mv_class0_fr context."
 )]
 #[wire_transient(
     mv_class0_fr,
+    domain = Numeric,
     doc = "Adaptive symbol (0-3) for a class-0 motion-vector delta giving its quarter-pel fractional offset when integer MVs are not forced."
 )]
 #[wire_transient(
     mv_class0_hp,
+    domain = Numeric,
     doc = "Adaptive flag for a class-0 motion-vector delta supplying the eighth-pel precision bit when allow_high_precision_mv is enabled."
 )]
 #[wire_transient(
     mv_bit,
+    domain = Numeric,
     doc = "Adaptive flag repeated mv_class times (LSB to MSB) for class >= 1 to form the lower integer magnitude bits added to 2^mv_class."
 )]
 #[wire_transient(
     mv_fr,
+    domain = Numeric,
     doc = "Adaptive symbol (0-3) for a class >= 1 motion-vector delta giving its quarter-pel fractional offset when integer MVs are not forced."
 )]
 #[wire_transient(
     mv_hp,
+    domain = Numeric,
     doc = "Adaptive flag for a class >= 1 motion-vector delta supplying the eighth-pel precision bit when allow_high_precision_mv is enabled."
 )]
 #[wire_transient(
     use_obmc,
+    domain = Flag,
     doc = "Adaptive flag for switchable single-reference inter blocks without eligible warp samples selecting simple translation (false) or OBMC (true)."
 )]
 #[wire_transient(
     motion_mode,
+    values = MotionMode,
     doc = "Adaptive symbol for switchable single-reference inter blocks with eligible warp samples selecting simple translation (0), OBMC (1), or local warp (2)."
 )]
 struct Motion;

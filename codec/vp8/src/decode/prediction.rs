@@ -1,5 +1,9 @@
 //! Prediction syntax (§§11, 16 and 17). The row cache contains only the
 //! modes needed by the next macroblock. Frame-level history lives separately.
+use wire_codec::{
+    InspectLabel, InspectValues, RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable,
+};
+
 use super::{
     Bool, DecodeError, Reference,
     control::{Control, Probabilities},
@@ -7,28 +11,58 @@ use super::{
     syntax::Syntax,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "vp8.uv_mode", spec = media_standards::RFC6386, clause = "11.4")]
 pub enum Intra {
+    /// Predict a constant from the available edges.
     #[default]
-    Dc,
-    Vertical,
-    Horizontal,
-    TrueMotion,
+    #[inspect(label = "DC_PRED")]
+    Dc = 0,
+    /// Copy the row above the block.
+    #[inspect(label = "V_PRED")]
+    Vertical = 1,
+    /// Copy the column to the left of the block.
+    #[inspect(label = "H_PRED")]
+    Horizontal = 2,
+    /// Add the left and top samples and subtract the top-left sample.
+    #[inspect(label = "TM_PRED")]
+    TrueMotion = 3,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "vp8.b_mode", spec = media_standards::RFC6386, clause = "11.3")]
 pub enum Direction {
+    /// Predict a 4x4 block from the average of its edges.
     #[default]
-    Dc,
-    TrueMotion,
-    Vertical,
-    Horizontal,
-    LeftDown,
-    RightDown,
-    VerticalRight,
-    VerticalLeft,
-    HorizontalDown,
-    HorizontalUp,
+    #[inspect(label = "B_DC_PRED")]
+    Dc = 0,
+    /// Use true-motion prediction for the 4x4 block.
+    #[inspect(label = "B_TM_PRED")]
+    TrueMotion = 1,
+    /// Predict vertically from the filtered top edge.
+    #[inspect(label = "B_VE_PRED")]
+    Vertical = 2,
+    /// Predict horizontally from the filtered left edge.
+    #[inspect(label = "B_HE_PRED")]
+    Horizontal = 3,
+    /// Predict diagonally down and to the left.
+    #[inspect(label = "B_LD_PRED")]
+    LeftDown = 4,
+    /// Predict diagonally down and to the right.
+    #[inspect(label = "B_RD_PRED")]
+    RightDown = 5,
+    /// Predict near vertical toward the right.
+    #[inspect(label = "B_VR_PRED")]
+    VerticalRight = 6,
+    /// Predict near vertical toward the left.
+    #[inspect(label = "B_VL_PRED")]
+    VerticalLeft = 7,
+    /// Predict near horizontal toward the bottom.
+    #[inspect(label = "B_HD_PRED")]
+    HorizontalDown = 8,
+    /// Predict near horizontal toward the top.
+    #[inspect(label = "B_HU_PRED")]
+    HorizontalUp = 9,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,12 +71,45 @@ pub enum Luma {
     Subblocks([Direction; 16]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Only luma adds the subblock selector to the four whole-block modes.
+impl InspectValues for Luma {
+    const TABLE: &'static ValueTable = {
+        const WHOLE_MODES: &[ValueInfo] = Intra::TABLE.entries();
+        const MODES: &[ValueInfo] = &[
+            WHOLE_MODES[0],
+            WHOLE_MODES[1],
+            WHOLE_MODES[2],
+            WHOLE_MODES[3],
+            ValueInfo {
+                key: ValueKey::Exact(4),
+                label: "B_PRED",
+                summary: Some(
+                    "Signal an independent direction for each of the sixteen 4x4 luma blocks.",
+                ),
+                status: ValueStatus::Assigned,
+                refs: &[],
+            },
+        ];
+        static TABLE: ValueTable = ValueTable::new(
+            "vp8.y_mode",
+            &[media_standards::RFC6386.reference(RefRole::ValueTable, Some("11.2"))],
+            MODES,
+        );
+        &TABLE
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "vp8.split_mv_partition", spec = media_standards::RFC6386, clause = "16.4")]
 pub enum Split {
-    Horizontal,
-    Vertical,
-    Quarters,
-    Sixteen,
+    /// Two 16x8 motion partitions stacked vertically.
+    Horizontal = 0,
+    /// Two 8x16 motion partitions side by side.
+    Vertical = 1,
+    /// Four 8x8 motion partitions.
+    Quarters = 2,
+    /// Sixteen 4x4 motion partitions.
+    Sixteen = 3,
 }
 
 impl Split {

@@ -11,12 +11,36 @@ use crate::{
     seq::{Av1SequenceHeader, Av1ToolChoice},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "av1.frame_type", spec = media_standards::AV1, clause = "6.8.2")]
 pub enum Av1FrameType {
+    /// Intra-coded key frame. A shown key frame refreshes every reference slot.
+    #[inspect(value = 0, label = "KEY_FRAME")]
     Key,
+    /// Frame that can use prediction from previously decoded frames.
+    #[inspect(value = 1, label = "INTER_FRAME")]
     Inter,
+    /// Intra-coded frame that cannot refresh every reference slot.
+    #[inspect(value = 2, label = "INTRA_ONLY_FRAME")]
     IntraOnly,
+    /// Error-resilient switching frame that refreshes every reference slot.
+    #[inspect(value = 3, label = "SWITCH_FRAME")]
     Switch,
+}
+
+// Logical indices in ref_frame_idx[], independent of the physical buffer slots.
+wire_codec::value_table! {
+    PrimaryReference, "av1.primary_ref_frame", media_standards::AV1, "6.8.2",
+    [
+        (Exact(0), Assigned, "LAST_FRAME", "Load state from the LAST reference."),
+        (Exact(1), Assigned, "LAST2_FRAME", "Load state from the LAST2 reference."),
+        (Exact(2), Assigned, "LAST3_FRAME", "Load state from the LAST3 reference."),
+        (Exact(3), Assigned, "GOLDEN_FRAME", "Load state from the GOLDEN reference."),
+        (Exact(4), Assigned, "BWDREF_FRAME", "Load state from the BWDREF reference."),
+        (Exact(5), Assigned, "ALTREF2_FRAME", "Load state from the ALTREF2 reference."),
+        (Exact(6), Assigned, "ALTREF_FRAME", "Load state from the ALTREF reference."),
+        (Exact(7), Assigned, "PRIMARY_REF_NONE", "Initialize default state without loading a reference."),
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,97 +77,120 @@ pub enum Av1FrameAction {
 )]
 #[wire_transient(
     show_existing_frame,
+    domain = Flag,
     doc = "Outputs an existing reference frame without decoding a new one. This flag must be zero in a frame OBU."
 )]
 #[wire_transient(
     frame_to_show_map_idx,
+    domain = Numeric,
     doc = "Three-bit reference slot index (0 to 7) selecting the previously decoded frame to output when show_existing_frame is set."
 )]
 #[wire_transient(
     display_frame_id,
+    domain = Identifier,
     doc = "Expected frame identifier of the reference slot selected by frame_to_show_map_idx when frame IDs are enabled."
 )]
 #[wire_transient(
     frame_type,
+    values = Av1FrameType,
     doc = "Two-bit coded frame type (0 KEY_FRAME, 1 INTER_FRAME, 2 INTRA_ONLY_FRAME, 3 SWITCH_FRAME)."
 )]
 #[wire_transient(
     show_frame,
+    domain = Flag,
     doc = "Marks the decoded frame for immediate display. A hidden frame may still serve as a reference."
 )]
 #[wire_transient(
     showable_frame,
+    domain = Flag,
     doc = "Flag present for hidden frames indicating whether the frame may later be output by a show_existing_frame header."
 )]
 #[wire_transient(
     error_resilient_mode,
+    domain = Flag,
     doc = "Flag enabling error-resilient decoding without depending on prior frame probability updates, inferred true for switch frames and shown keyframes."
 )]
 #[wire_transient(
     disable_cdf_update,
+    domain = Flag,
     doc = "Flag disabling adaptive CDF probability updates while decoding this frame's symbol stream."
 )]
 #[wire_transient(
     allow_screen_content_tools,
+    domain = Flag,
     doc = "Per-frame flag enabling screen content coding tools such as palette mode and IntraBC when not fixed by the sequence header."
 )]
 #[wire_transient(
     force_integer_mv,
+    domain = Flag,
     doc = "Per-frame flag restricting motion vectors to integer precision when screen content tools are allowed and not fixed by the sequence header."
 )]
 #[wire_transient(
     current_frame_id,
+    domain = Identifier,
     doc = "Identifier assigned to this coded frame when frame IDs are enabled, advancing within half the modular ID range after non-resetting frames."
 )]
 #[wire_transient(
     frame_size_override_flag,
+    domain = Flag,
     doc = "Flag indicating that the frame may override the sequence maximum dimensions, inferred true for switch frames and false for reduced still headers."
 )]
 #[wire_transient(
     order_hint,
+    domain = Numeric,
     doc = "Modular picture order hint of width order_hint_bits used for temporal distance calculations when order hints are enabled."
 )]
 #[wire_transient(
     primary_ref_frame,
+    values = PrimaryReference,
     doc = "Three-bit index selecting which of the 7 inter reference frames supplies initial CDF and state, or 7 for none."
 )]
 #[wire_transient(
     buffer_removal_time_present_flag,
+    domain = Flag,
     doc = "Flag indicating that decoder buffer removal times follow for applicable operating points with a decoder model."
 )]
 #[wire_transient(
     buffer_removal_time,
+    domain = Numeric,
     doc = "Decoder buffer removal timestamp in decoding ticks for the enclosing operating point."
 )]
 #[wire_transient(
     refresh_frame_flags,
+    domain = Bitmask,
     hex,
-    doc = "Eight-bit mask specifying which of the 8 reference frame slots are refreshed with this decoded frame, inferred 0xff for switch frames and shown keyframes."
+    doc = "Each set bit i refreshes reference slot i with this frame, counting from bit 0 at the least significant end. Switch frames and shown keyframes imply 0xff."
 )]
 #[wire_transient(
     ref_order_hint,
+    domain = Numeric,
     doc = "Expected order hint of the enclosing reference slot, signaled in error-resilient mode to detect missing or mismatched references."
 )]
 #[wire_transient(
     unparsed_header_bits,
-    doc = "Bits of the following uncompressed header syntax in the final byte of the prefix."
+    domain = Opaque,
+    doc = "Uninterpreted continuation of the uncompressed header in the last prefix byte. These bits are not padding."
 )]
 #[wire_transient(
     trailing_one_bit,
+    domain = Fixed,
     doc = "Required one bit after a standalone frame header, including a header that displays an existing frame."
 )]
 #[wire_transient(
     trailing_zero_bit,
+    domain = Reserved,
     doc = "Zero padding following the frame header stop bit."
 )]
 #[wire_transient(
     trailing_zero_bytes,
+    domain = Reserved,
     doc = "Whole bytes of zero padding after a standalone frame header."
 )]
 pub struct Av1FrameHeaderPrefix {
     #[wire(skip)]
     pub action: Av1FrameAction,
     /// Frame presentation timestamp in display ticks, present on shown frames when the decoder model is active without equal picture intervals.
+    #[wire(domain = Numeric)]
     pub frame_presentation_time: Option<u32>,
 }
 
@@ -488,6 +535,28 @@ mod tests {
             .find_by_path("uncompressed_header.refresh_frame_flags")
             .unwrap();
         assert_eq!(flags.value, SyntaxValue::UInt(128));
+        assert_eq!(
+            flags.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Bitmask)
+        );
+        let kind = report
+            .tree
+            .find_by_path("uncompressed_header.frame_type")
+            .unwrap();
+        assert_eq!(kind.value_info().unwrap().label, "INTER_FRAME");
+        let reference = report
+            .tree
+            .find_by_path("uncompressed_header.primary_ref_frame")
+            .unwrap();
+        assert_eq!(reference.value, SyntaxValue::UInt(4));
+        assert_eq!(reference.value_info().unwrap().label, "BWDREF_FRAME");
+        assert!(
+            report
+                .tree
+                .find_by_path("unparsed_header_bits")
+                .unwrap()
+                .is_opaque()
+        );
         assert_eq!(flags.span.start, BitPos::new(2, 3));
         assert_eq!(flags.span.end, BitPos::new(3, 3));
         assert_eq!(
@@ -530,6 +599,21 @@ mod tests {
         let (existing, remain) =
             Av1FrameHeaderPrefix::inspect_prefix_with(Bytes::from_static(&[0xf8]), ctx);
         assert!(remain.is_empty());
+        let slot = existing
+            .tree
+            .find_by_path("uncompressed_header.frame_to_show_map_idx")
+            .unwrap();
+        assert_eq!(
+            slot.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Numeric)
+        );
+        assert!(slot.value_info().is_none());
+        assert!(
+            existing
+                .tree
+                .find_by_path("uncompressed_header.primary_ref_frame")
+                .is_none()
+        );
         assert_eq!(
             existing.parsed.unwrap().action,
             Av1FrameAction::ShowExisting {
@@ -537,14 +621,7 @@ mod tests {
                 display_frame_id: None
             }
         );
-        assert_eq!(
-            existing
-                .tree
-                .find_by_path("uncompressed_header.frame_to_show_map_idx")
-                .unwrap()
-                .value,
-            SyntaxValue::UInt(7)
-        );
+        assert_eq!(slot.value, SyntaxValue::UInt(7));
         assert!(
             existing
                 .tree
