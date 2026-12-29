@@ -265,10 +265,10 @@ impl OpusPacketSummary {
 )]
 pub struct OpusPacket {
     /// 5-bit TOC configuration index selecting coding mode, audio bandwidth, and frame duration.
-    #[wire(syntax = "3.1", table = "Table 2")]
+    #[wire(syntax = "3.1", table = "Table 2", values = OpusTocConfig)]
     pub config: OpusTocConfig,
     /// 1-bit TOC stereo flag selecting mono (0) or stereo (1) for this elementary stream.
-    #[wire(syntax = "3.1", semantics = "3.1")]
+    #[wire(syntax = "3.1", semantics = "3.1", values = OpusChannelMode)]
     pub channel_mode: OpusChannelMode,
     /// Packet frame-packing mode (Code 0..=3, CBR/VBR, and optional Code 3 padding length).
     #[wire(syntax = "3.2", semantics = "3.2")]

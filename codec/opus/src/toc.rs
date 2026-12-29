@@ -159,45 +159,78 @@ impl From<OpusFrameDuration> for Duration {
 /// Hybrid 60 ms) unrepresentable at compile time.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
+#[inspect(table = "opus.toc.config", spec = media_standards::RFC6716, clause = "Table 2")]
 pub enum OpusTocConfig {
+    /// SILK-only, narrowband, 10 ms frames.
     SilkNb10Ms = 0,
+    /// SILK-only, narrowband, 20 ms frames.
     SilkNb20Ms = 1,
+    /// SILK-only, narrowband, 40 ms frames.
     SilkNb40Ms = 2,
+    /// SILK-only, narrowband, 60 ms frames.
     SilkNb60Ms = 3,
 
+    /// SILK-only, medium-band, 10 ms frames.
     SilkMb10Ms = 4,
+    /// SILK-only, medium-band, 20 ms frames.
     SilkMb20Ms = 5,
+    /// SILK-only, medium-band, 40 ms frames.
     SilkMb40Ms = 6,
+    /// SILK-only, medium-band, 60 ms frames.
     SilkMb60Ms = 7,
 
+    /// SILK-only, wideband, 10 ms frames.
     SilkWb10Ms = 8,
+    /// SILK-only, wideband, 20 ms frames.
     SilkWb20Ms = 9,
+    /// SILK-only, wideband, 40 ms frames.
     SilkWb40Ms = 10,
+    /// SILK-only, wideband, 60 ms frames.
     SilkWb60Ms = 11,
 
+    /// Hybrid, super-wideband, 10 ms frames.
     HybridSwb10Ms = 12,
+    /// Hybrid, super-wideband, 20 ms frames.
     HybridSwb20Ms = 13,
+    /// Hybrid, fullband, 10 ms frames.
     HybridFb10Ms = 14,
+    /// Hybrid, fullband, 20 ms frames.
     HybridFb20Ms = 15,
 
+    /// CELT-only, narrowband, 2.5 ms frames.
     CeltNb2_5Ms = 16,
+    /// CELT-only, narrowband, 5 ms frames.
     CeltNb5Ms = 17,
+    /// CELT-only, narrowband, 10 ms frames.
     CeltNb10Ms = 18,
+    /// CELT-only, narrowband, 20 ms frames.
     CeltNb20Ms = 19,
 
+    /// CELT-only, wideband, 2.5 ms frames.
     CeltWb2_5Ms = 20,
+    /// CELT-only, wideband, 5 ms frames.
     CeltWb5Ms = 21,
+    /// CELT-only, wideband, 10 ms frames.
     CeltWb10Ms = 22,
+    /// CELT-only, wideband, 20 ms frames.
     CeltWb20Ms = 23,
 
+    /// CELT-only, super-wideband, 2.5 ms frames.
     CeltSwb2_5Ms = 24,
+    /// CELT-only, super-wideband, 5 ms frames.
     CeltSwb5Ms = 25,
+    /// CELT-only, super-wideband, 10 ms frames.
     CeltSwb10Ms = 26,
+    /// CELT-only, super-wideband, 20 ms frames.
     CeltSwb20Ms = 27,
 
+    /// CELT-only, fullband, 2.5 ms frames.
     CeltFb2_5Ms = 28,
+    /// CELT-only, fullband, 5 ms frames.
     CeltFb5Ms = 29,
+    /// CELT-only, fullband, 10 ms frames.
     CeltFb10Ms = 30,
+    /// CELT-only, fullband, 20 ms frames.
     CeltFb20Ms = 31,
 }
 
@@ -432,8 +465,11 @@ impl From<OpusTocConfig> for (OpusMode, OpusBandwidth, OpusFrameDuration) {
 /// Single-stream TOC channel mode bit (`s` bit in RFC 6716 §3.1: `0` = mono, `1` = stereo).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "opus.toc.stereo", spec = media_standards::RFC6716, clause = "3.1")]
 pub enum OpusChannelMode {
+    /// One coded channel.
     Mono = 0,
+    /// Two coded channels.
     Stereo = 1,
 }
 
@@ -460,6 +496,7 @@ impl OpusChannelMode {
 /// 2-bit packet frame packing code (`c` bits `0..=3`, RFC 6716 §3.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "opus.toc.frame_count_code", spec = media_standards::RFC6716, clause = "3.1")]
 pub enum OpusFrameCountCode {
     /// `0`: 1 frame in the packet.
     SingleFrame = 0,
@@ -524,12 +561,13 @@ impl From<OpusFrameCountCode> for u8 {
 )]
 pub struct OpusToc {
     /// 5-bit configuration index (0..=31) selecting SILK, Hybrid, or CELT mode, audio bandwidth, and frame duration.
+    #[wire(values = OpusTocConfig)]
     pub config: OpusTocConfig,
     /// 1-bit stereo flag (0 = mono, 1 = stereo) for this Opus stream.
-    #[wire(rename = "s")]
+    #[wire(rename = "s", values = OpusChannelMode)]
     pub channel_mode: OpusChannelMode,
     /// Frame packing code selecting one frame (0), two equal-size frames (1), two separately sized frames (2) or a frame count byte (3).
-    #[wire(rename = "c")]
+    #[wire(rename = "c", values = OpusFrameCountCode)]
     pub frame_count_code: OpusFrameCountCode,
 }
 
