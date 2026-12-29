@@ -41,6 +41,10 @@ impl ByteCursor for InspectByteReader {
     }
 
     #[inline]
+    fn peek_prefix_len(&self, limit: usize, accept: impl FnMut(u8) -> bool) -> usize {
+        crate::inspect::byte_cursor::prefix_len(&self.root[self.pos..self.limit], limit, accept)
+    }
+
     fn peek_tail(&self, dst: &mut [u8]) -> usize {
         let n = self.remaining().min(dst.len());
         dst[..n].copy_from_slice(&self.root[self.limit - n..self.limit]);
@@ -791,6 +795,7 @@ impl ByteCursor for InspectByteReader {
         });
         if !self.silent {
             self.builder.record_length_bound(LengthBound {
+                encoding: prefix,
                 prefix: prefix_id,
                 payload,
                 progress: progress

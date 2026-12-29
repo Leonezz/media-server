@@ -46,6 +46,16 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline]
+    fn peek_prefix_len(&self, limit: usize, accept: impl FnMut(u8) -> bool) -> usize {
+        let first = self.inner().chunk();
+        if first.len() >= limit.min(self.remaining()) {
+            super::prefix_len(first, limit, accept)
+        } else {
+            super::prefix_len(self.inner().clone(), limit, accept)
+        }
+    }
+
+    #[inline]
     fn peek_tail(&self, dst: &mut [u8]) -> usize {
         let rem = self.remaining();
         let n = rem.min(dst.len());
