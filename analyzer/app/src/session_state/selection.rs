@@ -653,6 +653,7 @@ impl SessionState {
             return Some(action.record);
         }
         (pin.selection == analyzer_playback::VideoSelection::Default
+            && !self.session.presentation().clock_excluded(pin.frame)
             && self
                 .session
                 .presentation()

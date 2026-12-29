@@ -413,7 +413,7 @@ fn preview_status(
     decode: Availability,
 ) -> Availability {
     if target.display.is_none() {
-        return if s.presentation().has_display(target.record) == Some(false) {
+        return if !s.presentation().allows_record_preview(target.record) {
             Availability::NotApplicable
         } else {
             decode

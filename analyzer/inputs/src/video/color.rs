@@ -106,11 +106,7 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
         }
         codecs::AV1_ID => {
             let graph = session.presentation();
-            let mut displays = graph.displays_for_record(id);
-            let picture = graph.picture(displays.next()?.target.ok()?)?;
-            if displays.next().is_some() {
-                return None;
-            }
+            let picture = graph.picture(graph.sole_record_display(id)?.target.ok()?)?;
             let config = graph.action(picture.producer)?.configuration?;
             Some(av1_signal(
                 crate::ingest::av1::sequence(session, config)?.color_config,
@@ -130,11 +126,7 @@ pub fn indexed_video_color(session: &AnalysisSession, id: FrameId) -> Option<Vid
                 ingest::presentation::{Producers, Vp9},
             };
             let graph = session.presentation();
-            let mut displays = graph.displays_for_record(id);
-            let picture = displays.next()?.target.ok()?;
-            if displays.next().is_some() {
-                return None;
-            }
+            let picture = graph.sole_record_display(id)?.target.ok()?;
             let analyzer = session.builtin()?.analyzers.video(codecs::VP9_ID)?;
             let color = (analyzer as &dyn std::any::Any)
                 .downcast_ref::<Producers<Vp9>>()?

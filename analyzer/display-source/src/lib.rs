@@ -151,7 +151,7 @@ impl<'a> Request<'a> {
         if !intact(frame)
             || analyzer_inputs::requires_separate_alpha(session, frame.track_id)
             || frame.payload_range.len() > MAX_SAMPLE
-            || session.presentation().has_display(target) == Some(false)
+            || !session.presentation().allows_record_preview(target)
         {
             return None;
         }
@@ -168,11 +168,11 @@ impl<'a> Request<'a> {
             }
             codecs::AV1_ID | codecs::VP9_ID | codecs::PRORES_ID => {
                 // Multiple internal actions are fine, multiple outputs are not.
-                let index = session.presentation();
-                let mut displays = index.displays_for_record(target);
-                if displays.next()?.target.is_err() || displays.next().is_some() {
-                    return None;
-                }
+                session
+                    .presentation()
+                    .sole_record_display(target)?
+                    .target
+                    .ok()?;
                 if frame.codec == codecs::PRORES {
                     (frame.kind == FrameKind::VideoKey).then_some(target)?
                 } else {

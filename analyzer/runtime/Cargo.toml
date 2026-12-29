@@ -24,5 +24,5 @@ tokio-util.workspace = true
 wire-codec.workspace = true
 analyzer-decode.workspace = true
 analyzer-live.workspace = true
-analyzer-inputs.workspace = true
+analyzer-inputs = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

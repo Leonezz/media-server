@@ -284,23 +284,13 @@ pub(crate) fn av2_output_for_record(
     id: FrameId,
 ) -> Option<&FrameAssembly> {
     let graph = session.presentation();
-    let mut displays = graph.displays_for_record(id);
-    let action = match displays.next() {
-        Some(event) if displays.next().is_none() => {
-            let picture = graph.picture(event.target.ok()?)?;
-            if graph.is_explicit_redisplay(event.id) {
-                event.trigger
-            } else {
-                picture.producer
-            }
-        }
-        Some(_) => return None,
-        None => graph.picture(graph.sole_reconstruction(id)?)?.producer,
+    let action = if let Some(event) = graph.sole_record_display(id) {
+        event.target.ok()?;
+        graph.display_instruction(event.id)?
+    } else {
+        graph.action(graph.picture(graph.sole_reconstruction(id)?)?.producer)?
     };
-    let first = *graph.action(action)?.units.first()?;
-    assemblies(session)?
-        .for_unit(first)
-        .find(|f| f.coded.start == first.0 as usize)
+    assemblies(session)?.for_action(action)
 }
 
 // Local records follow the stream when an MSDO changes its physical X.

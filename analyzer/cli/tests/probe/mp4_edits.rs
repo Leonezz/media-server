@@ -471,6 +471,34 @@ fn check_reordered_preroll(path: &str) {
     }
 }
 
+fn check_excluded_trigger(path: &str, trigger: FrameId, display: &serde_json::Value) {
+    let id = trigger.0.to_string();
+    let caps = report(&["capabilities", path, "--record", &id]);
+    let row = &caps["data"]["record"];
+    assert_eq!(row["displays"], 1);
+    let preview = &row["preview"];
+    assert_eq!(preview["status"], "not_applicable");
+    assert!(
+        preview["display"].is_null() && preview["picture"].is_null() && preview["pts_us"].is_null()
+    );
+    assert!(preview.get("origin_record").is_none());
+    #[cfg(feature = "deep-analysis")]
+    {
+        let event = display["display"].to_string();
+        assert!(
+            probe(
+                &["video", "refs", path, "--record", &id, "--mode", "used"],
+                4
+            )
+            .is_empty()
+        );
+        assert!(probe(&["video", "pixel", path, "--record", &id, "--xy", "0,0"], 4).is_empty());
+        let refs = report(&["video", "refs", path, "--display", &event, "--mode", "used"]);
+        assert_eq!(refs["selection"]["origin_record"], display["origin_record"]);
+    }
+    assert_eq!(display["record"], trigger.0);
+}
+
 #[test]
 fn mp4_edit_keeps_a_visible_delayed_output_even_when_its_trigger_is_excluded() {
     let dir = tempfile::tempdir().unwrap();
@@ -484,6 +512,7 @@ fn mp4_edit_keeps_a_visible_delayed_output_even_when_its_trigger_is_excluded() {
         "query", "displays", path, "--from", "0ms", "--to", "40ms", "--clock", "pts",
     ]);
     assert_eq!(query["data"]["rows"][0]["origin_record"], records[1].0.0);
+    check_excluded_trigger(path, records[2].0, &query["data"]["rows"][0]);
     let out = copy_movie(
         &dir,
         "delayed-out.mp4",
@@ -567,7 +596,7 @@ fn mp4_an_excluded_record_only_releases_the_visible_pair_by_explicit_display() {
         "0,0",
     ]);
     assert_eq!(pixel["data"]["samples"]["alpha"]["value"], 170);
-    assert!(probe(&["video", "pixel", path, "--record", "7", "--xy", "0,0"], 4).is_empty());
+    check_excluded_trigger(path, FrameId(7), colour);
 }
 
 #[test]

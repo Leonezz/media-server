@@ -40,6 +40,9 @@ fn record_compatible(
     check: RecordCheck,
 ) -> bool {
     use crate::{DecoderParameters, MovieInventory, index::BuiltinSession};
+    if matches!(check, RecordCheck::Preview) && session.presentation().clock_excluded(frame.id) {
+        return false;
+    }
     if frame.codec == crate::codecs::VVC || frame.codec == crate::codecs::AV2 {
         return matches!(
             frame.kind,

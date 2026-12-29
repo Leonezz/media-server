@@ -359,6 +359,23 @@ impl PresentationIndex {
             .is_some_and(|r| r.excluded_clock)
     }
 
+    /// Whether the sample itself can be used for a record-based preview.
+    /// An explicit display may still be addressed through its trigger.
+    pub fn allows_record_preview(&self, record: FrameId) -> bool {
+        !self.clock_excluded(record) && self.has_display(record) != Some(false)
+    }
+
+    /// The unique independent occurrence when an API cannot select among
+    /// siblings. The default card shows the last release.
+    pub fn sole_record_display(&self, record: FrameId) -> Option<&DisplayEvent> {
+        if !self.allows_record_preview(record) {
+            return None;
+        }
+        let mut displays = self.displays_for_record(record);
+        let only = displays.next()?;
+        displays.next().is_none().then_some(only)
+    }
+
     /// Only record-oriented media may use the source clock directly.
     /// Once coded pictures or show instructions are indexed, an occurrence
     /// needs its own display clock. A pending producer does not supply one.
@@ -383,9 +400,13 @@ impl PresentationIndex {
             .filter(|event| !self.is_auxiliary_display(event.id))
     }
 
-    /// The last independent occurrence released here. Its clock and visual
-    /// properties can belong to an earlier sample, even for a single release.
+    /// The last independent release for a record-oriented preview. A movie
+    /// edit may exclude the trigger while leaving another picture visible.
+    /// Such a release remains addressable by its explicit display ID.
     pub fn default_display(&self, record: FrameId) -> Option<&DisplayEvent> {
+        if !self.allows_record_preview(record) {
+            return None;
+        }
         self.displays_for_record(record).last()
     }
 
@@ -1180,6 +1201,13 @@ mod tests {
                 excluded == FrameId(1)
             );
             assert_eq!(graph.has_display(FrameId(1)), Some(true));
+            assert_eq!(graph.displays_for_record(FrameId(1)).count(), 1);
+            let expected = (excluded == FrameId(0)).then_some(display.id);
+            assert_eq!(
+                graph.sole_record_display(FrameId(1)).map(|d| d.id),
+                expected
+            );
+            assert_eq!(graph.default_display(FrameId(1)).map(|d| d.id), expected);
         }
     }
 

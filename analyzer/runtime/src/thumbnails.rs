@@ -481,6 +481,42 @@ mod tests {
     }
 
     #[test]
+    fn excluded_trigger_only_has_a_thumbnail_for_the_visible_occurrence() {
+        use analyzer_inputs::demo::{build_edited_av2_mp4, edited_pair::edited_pair};
+        for bytes in [
+            build_edited_av2_mp4(&[(40, 80)], true),
+            edited_pair([(40, 7200); 2], 10_800),
+        ] {
+            let s = analyzer_inputs::Inputs::from_bytes("edit.mp4", bytes, None).unwrap();
+            let g = s.presentation();
+            let event = g
+                .displays()
+                .iter()
+                .find(|e| !g.is_auxiliary_display(e.id))
+                .unwrap();
+            let id = g.action(event.trigger).unwrap().record;
+            assert!(g.clock_excluded(id));
+            let playback = analyzer_decode::playback();
+            assert!(!playback.video().supports_thumbnail(&s, id));
+            let chosen = ThumbnailRequest::SelectedCard(VideoPin {
+                frame: id,
+                selection: VideoSelection::Display(event.id),
+            });
+            let ids = [
+                chosen,
+                ThumbnailRequest::Timeline(id),
+                ThumbnailRequest::Card(id),
+                ThumbnailRequest::Poster(id),
+                chosen,
+            ];
+            let images = build(playback, &s, &ids, &AtomicBool::new(false));
+            assert_eq!(images.len(), ids.len());
+            assert!(images[1..4].iter().all(|(_, image)| image.is_none()));
+            assert_eq!(images[0].1.as_ref().unwrap(), images[4].1.as_ref().unwrap());
+        }
+    }
+
+    #[test]
     fn av2_cards_keep_sibling_outputs_and_the_record_default_separate() {
         use analyzer_core::presentation::DisplayEventId;
         use analyzer_playback::ChannelView;

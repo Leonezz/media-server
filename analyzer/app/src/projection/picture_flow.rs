@@ -469,6 +469,41 @@ mod tests {
     }
 
     #[test]
+    fn excluded_trigger_keeps_the_visible_step_only_for_an_explicit_display() {
+        let input = analyzer_inputs::demo::edited_pair::edited_pair([(40, 7200); 2], 10_800);
+        let s = analyzer_inputs::Inputs::from_bytes("edit.mp4", input, None).unwrap();
+        let trigger = FrameId(7);
+        let owner = FrameId(5);
+        let event = s
+            .presentation()
+            .displays_for_record(trigger)
+            .next()
+            .unwrap()
+            .id;
+        let selection = VideoSelection::Display(event);
+        let default = crate::VideoStep::at_record(&s, trigger);
+        assert_eq!(
+            (default.id, default.at, default.selection),
+            (trigger, None, VideoSelection::Default)
+        );
+        assert!(default.selection.producer(&s, trigger).is_none());
+        let step = crate::VideoStep::at_selection(&s, trigger, selection);
+        assert_eq!(
+            (step.id, step.at, step.selection),
+            (trigger, Some(0), selection)
+        );
+        assert_eq!(selection.producer(&s, trigger).unwrap().record, owner);
+        let track = s.frame(trigger).unwrap().track_id;
+        let (engine, _) = WorkspaceEngine::new(vec![("edit.mp4".into(), None, s)]);
+        assert!(
+            engine
+                .active_tab()
+                .video_steps(track, None)
+                .any(|item| item == step)
+        );
+    }
+
+    #[test]
     fn terminal_display_in_its_own_record_keeps_an_explicit_selection() {
         let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
         let raw = [&ivf[44..286], &ivf[298..530]].concat();

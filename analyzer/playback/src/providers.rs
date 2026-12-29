@@ -55,7 +55,7 @@ impl VideoSelection {
         let graph = session.presentation();
         // An explicitly selected display may cross an edit boundary. A
         // record preview must still pass the decoder's record eligibility.
-        if graph.clock_excluded(record) || graph.has_display(record) == Some(false) {
+        if !graph.allows_record_preview(record) {
             return Self::Default;
         }
         let mut displays = graph.displays_for_record(record);
@@ -123,16 +123,14 @@ impl VideoSelection {
     /// when it is the sole, direct display of its trigger.
     pub fn is_record_preview(self, session: &AnalysisSession, record: FrameId) -> bool {
         let graph = session.presentation();
-        if !self.belongs_to(session, record) || graph.has_display(record) == Some(false) {
+        if !self.belongs_to(session, record) || !graph.allows_record_preview(record) {
             return false;
         }
-        let mut events = graph.displays_for_record(record);
-        let Some(event) = events.next() else {
+        let Some(event) = graph.sole_record_display(record) else {
             return self == Self::Default && graph.uses_record_presentation(record);
         };
         (self == Self::Default || self == Self::Display(event.id))
             && event.target.is_ok()
-            && events.next().is_none()
             && graph.is_direct_display(event.id)
     }
 
@@ -635,7 +633,7 @@ impl VideoCursor {
     }
 
     pub fn supports_thumbnail(&mut self, s: &AnalysisSession, id: FrameId) -> bool {
-        s.presentation().has_display(id) != Some(false)
+        s.presentation().allows_record_preview(id)
             && self
                 .select(s, id)
                 .is_some_and(|b| b.supports_thumbnail(s, id))

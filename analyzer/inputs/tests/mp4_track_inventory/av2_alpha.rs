@@ -1105,6 +1105,15 @@ fn a_paired_edit_keeps_excluded_preroll_and_trailing_samples_off_the_display_clo
         assert!(displays.next().is_none());
         assert_eq!(graph.action(release.trigger).unwrap().record, c[2].id);
         assert_eq!(s.display_clock_record(release.id), Some(c[shown].id));
+        let trigger = c[2].id;
+        assert_eq!(
+            graph.sole_record_display(trigger).map(|d| d.id),
+            (shown == 2).then_some(release.id)
+        );
+        if shown != 2 {
+            assert!(analyzer_inputs::ingest::video_color(&s, trigger).is_none());
+            assert!(analyzer_inputs::indexed_video_color(&s, trigger).is_none());
+        }
         assert_eq!(s.display_time(release.id), s.frame_time(c[shown].id));
         assert!(
             s.export_plan(ExportRange {
