@@ -772,7 +772,8 @@ impl RtpVvcFmtp {
     /// Bind the operating point and the receive window from the same fmtp.
     pub fn declarative_binding(&self) -> RtpResult<RtpVvcBinding> {
         // The public fields can also be populated without the text parser.
-        VvcSendMode::IN_ORDER.with_selection(self.sprop_ols_id, self.sprop_sublayer_id)?;
+        let selection =
+            VvcSendMode::IN_ORDER.with_selection(self.sprop_ols_id, self.sprop_sublayer_id)?;
         if self.sprop_dci.is_some() || !self.sprop_sei.is_empty() {
             return Err(RtpError::VvcConfiguration("out-of-band DCI or SEI"));
         }
@@ -785,6 +786,9 @@ impl RtpVvcFmtp {
             ([sps], [pps]) => Some(VvcConfig::try_new(vps.cloned(), sps.clone(), pps.clone())?),
             _ => return Err(RtpError::VvcConfiguration("expected one SPS and one PPS")),
         };
+        if let Some(config) = &config {
+            selection.check_config(config)?;
+        }
         let ols = match (self.sprop_ols_id, config.as_ref()) {
             (Some(id), Some(config)) => Some(DeclaredOls::from_config(id, config)?),
             (Some(id), None) => Some(DeclaredOls::from_vps(id, vps)?),

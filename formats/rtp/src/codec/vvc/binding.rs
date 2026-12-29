@@ -12,7 +12,7 @@ use utils::random::{random_u16, random_u32};
 use wire_codec::{ByteWriter, WireEncode};
 
 use super::{
-    RtpVvcApsSource, RtpVvcBinding, VvcDepacketizer, VvcInterleaving, VvcPacketizer, VvcSendMode,
+    RtpVvcApsSource, RtpVvcBinding, VvcDepacketizer, VvcInterleaving, VvcPacketizer,
     interleaving::{Interleaved, Reception},
     packet::{DONL_BYTES, FU_OVERHEAD},
     parameters::{parameter_sets, prefix_sets},
@@ -44,9 +44,9 @@ fn signature(config: &VvcConfig) -> RtpResult<Vec<u8>> {
 struct SentSets {
     config: VvcConfig,
     suffixes: VvcSuffixHistory,
-    // Only selected streams need an independent check of the actual
-    // outgoing prefix and any OPI inherited from a preceding picture.
-    assembler: Option<Box<VvcAccessUnitAssembler>>,
+    // An in-band OPI can constrain subsequent pictures even in the
+    // absence of an explicit sublayer or output layer set in SDP.
+    assembler: Box<VvcAccessUnitAssembler>,
 }
 
 // The adapter may cancel a built batch before handing out a single
@@ -125,13 +125,10 @@ impl RtpVvcPacketizer {
         &self,
         config: &VvcConfig,
         units: &[VvcNalUnit],
-    ) -> RtpResult<Option<Box<VvcAccessUnitAssembler>>> {
-        if !self.negotiated.has_selection() {
-            return Ok(None);
-        }
+    ) -> RtpResult<Box<VvcAccessUnitAssembler>> {
         self.negotiated.check_units(units)?;
-        let mut reader = match self.sent.as_ref().and_then(|s| s.assembler.as_deref()) {
-            Some(prior) => prior.clone(),
+        let mut reader = match &self.sent {
+            Some(prior) => (*prior.assembler).clone(),
             None => self.negotiated.assembler(self.negotiated.config())?,
         };
         for nal in units {
@@ -147,7 +144,7 @@ impl RtpVvcPacketizer {
                 "outgoing VVC parameter sets changed",
             ));
         }
-        Ok(Some(Box::new(reader)))
+        Ok(Box::new(reader))
     }
 
     fn send(&mut self, unit: VvcAccessUnit<()>) -> RtpResult<()> {
@@ -217,9 +214,7 @@ impl RtpVvcPacketizer {
         let assembler = self.validate_selection(&config, &units)?;
         let mut h = self.header.clone();
         h.timestamp = self.packets.timestamp(&h, self.get_rtp_clockrate());
-        let checkpoint = (self.packetizer.mode() != VvcSendMode::IN_ORDER
-            && self.packets.is_empty())
-        .then(|| self.packetizer.clone());
+        let checkpoint = self.packets.is_empty().then(|| self.packetizer.clone());
         let mut aus = Vec::new();
         let handoff = if checkpoint.is_some() {
             Some(&mut aus)
@@ -365,6 +360,8 @@ pub struct RtpVvcSequencer {
     snapshot: Option<Snapshot>,
     suffix_sources: Vec<RtpVvcApsSource>,
     ready: Vec<RtpBufferItem>,
+    // Several packets can be enqueued before the adapter drains the batch.
+    pending_rejections: Vec<(RtpHeader, RtpError)>,
     rejected: Vec<(RtpHeader, RtpError)>,
 }
 
@@ -413,7 +410,36 @@ impl RtpVvcSequencer {
             snapshot: None,
             suffix_sources: Vec::new(),
             ready: Vec::new(),
+            pending_rejections: Vec::new(),
             rejected: Vec::new(),
+        }
+    }
+
+    fn check_boundary(&mut self, next: Option<&RtpHeader>) {
+        let Some((old, expected)) = self.next_packet else {
+            return;
+        };
+        let gap = next
+            .filter(|h| h.ssrc == old && h.sequence_number != expected)
+            .map(|h| ReassemblyError::SequenceGap {
+                expected,
+                received: h.sequence_number,
+            });
+        if let Some(reason) = gap {
+            self.gap.get_or_insert(reason);
+            if let Receiver::Interleaved(order) = &mut self.receiver {
+                order.packet_gap(reason);
+            }
+        }
+        if let Receiver::InOrder { depacketizer, .. } = &self.receiver
+            && let Some((first, unmarked)) =
+                depacketizer.interrupted(next, expected.wrapping_sub(1))
+        {
+            // A missing packet could itself have carried M. Prefer a
+            // measured hole over inferring a missing marker in that case.
+            let reason = gap.unwrap_or(unmarked);
+            self.gap.get_or_insert(reason);
+            self.pending_rejections.push((first, reason.into()));
         }
     }
 
@@ -469,7 +495,7 @@ impl RtpVvcSequencer {
         if let Some(error) = previous_error
             && let Some(header) = self.pending_opi.take()
         {
-            self.rejected.push((header, error.into()));
+            self.pending_rejections.push((header, error.into()));
         }
         if self.gap.is_some() {
             self.suffix_sources.clear();
@@ -532,39 +558,34 @@ impl RtpVvcSequencer {
 
 impl RtpBufferedSequencer for RtpVvcSequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> RtpResult<()> {
-        // In-order pictures, including any delayed failure of the
-        // preceding CVS, are resolved here. DON pictures resolve in dump.
-        if matches!(self.receiver, Receiver::InOrder { .. }) && self.ready.is_empty() {
-            self.rejected.clear();
-        }
+        self.check_boundary(Some(&packet.header));
         let ssrc = packet.header.ssrc;
         let received = packet.header.sequence_number;
-        match self.next_packet.replace((ssrc, received.wrapping_add(1))) {
-            Some((old, _)) if old != ssrc => {
-                self.assembler = self.binding.assembler(self.binding.config())?;
-                self.pending_opi = None;
-                self.snapshot = None;
-                self.suffix_sources.clear();
-                self.gap = None;
-                if let Receiver::Interleaved(order) = &mut self.receiver {
-                    order.reset();
+        if self.next_packet.is_some_and(|(old, _)| old != ssrc) {
+            self.assembler = self.binding.assembler(self.binding.config())?;
+            self.pending_opi = None;
+            self.snapshot = None;
+            self.suffix_sources.clear();
+            self.gap = None;
+            match &mut self.receiver {
+                Receiver::InOrder { depacketizer, .. } => {
+                    *depacketizer = VvcDepacketizer::default()
                 }
+                Receiver::Interleaved(order) => order.reset(),
             }
-            Some((_, expected)) if expected != received => {
-                let gap = ReassemblyError::SequenceGap { expected, received };
-                self.gap.get_or_insert(gap);
-                if let Receiver::Interleaved(order) = &mut self.receiver {
-                    order.packet_gap(gap);
-                }
-            }
-            _ => {}
         }
+        self.next_packet = Some((ssrc, received.wrapping_add(1)));
         let (rtp_header, units, capture) = match &mut self.receiver {
             Receiver::InOrder {
                 depacketizer,
                 capture,
             } => {
-                let Some((first, units)) = depacketizer.push_with_header(&packet)? else {
+                let Some((first, units)) =
+                    depacketizer.push_with_header(&packet).inspect_err(|_| {
+                        self.gap
+                            .get_or_insert(ReassemblyError::RejectedPrefix { sequence: received });
+                    })?
+                else {
                     return Ok(());
                 };
                 (first, units, *capture)
@@ -580,7 +601,10 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
                 };
             }
         };
-        let mut item = self.assemble(rtp_header, units)?;
+        let mut item = self.assemble(rtp_header, units).inspect_err(|_| {
+            self.gap
+                .get_or_insert(ReassemblyError::RejectedPrefix { sequence: received });
+        })?;
         if capture {
             // In-order reassembly already checked continuity and the packet
             // budget through M. A later AU can reuse the same timestamp.
@@ -597,9 +621,6 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        if matches!(self.receiver, Receiver::Interleaved(_)) {
-            self.rejected.clear();
-        }
         for _ in 0..Self::INTERLEAVED_BATCH {
             let Receiver::Interleaved(order) = &mut self.receiver else {
                 break;
@@ -622,10 +643,11 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
                     self.gap.get_or_insert(ReassemblyError::RejectedPrefix {
                         sequence: header.sequence_number,
                     });
-                    self.rejected.push((header, error));
+                    self.pending_rejections.push((header, error));
                 }
             }
         }
+        self.rejected = std::mem::take(&mut self.pending_rejections);
         std::mem::take(&mut self.ready)
     }
 
@@ -666,6 +688,7 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
     }
 
     fn finish(&mut self) -> Vec<RtpBufferItem> {
+        self.check_boundary(None);
         match &mut self.receiver {
             Receiver::InOrder { depacketizer, .. } => *depacketizer = VvcDepacketizer::default(),
             Receiver::Interleaved(order) => order.finish(),

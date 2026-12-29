@@ -511,6 +511,26 @@ impl VvcDepacketizer {
         self.current.as_ref().map(|au| au.first.timestamp)
     }
 
+    /// An AU is identified by its first packet. Name the last received
+    /// packet in the diagnostic, as for an incomplete DON group.
+    pub(super) fn interrupted(
+        &self,
+        next: Option<&RtpHeader>,
+        sequence: u16,
+    ) -> Option<(RtpHeader, ReassemblyError)> {
+        let first = &self.current.as_ref()?.first;
+        if next.is_some_and(|h| (h.ssrc, h.timestamp) == (first.ssrc, first.timestamp)) {
+            return None;
+        }
+        let codec = RTP_ENCODING_H266;
+        let reason = if self.fragments.pending_sequence().is_some() {
+            ReassemblyError::UnfinishedFragment { codec, sequence }
+        } else {
+            ReassemblyError::MissingMarker { codec, sequence }
+        };
+        Some((first.clone(), reason))
+    }
+
     pub fn try_new(mode: VvcDonMode) -> RtpResult<Self> {
         mode.require_in_order()?;
         Ok(Self::default())

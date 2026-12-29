@@ -1685,47 +1685,85 @@ fn gap_recovery_accepts_sdp_sets_but_requires_fresh_inband_aps() {
 }
 
 #[test]
-fn rejected_au_preserves_suffix_slots_and_end_of_sequence() {
+fn suffix_aps_requires_continuity_and_cannot_override_eos() {
     let [first, second] = vtm_with_suffix_aps(false);
-    let mut tx = VvcPacketizer::default();
-    for eos in [false, true] {
+    for (eos, missing) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut tx = VvcPacketizer::default();
         let mut rx = RtpVvcSequencer::new_passthru(None);
         let mut h = header();
         let mut units = first.clone().into_nals();
         if eos {
             units.push(nal(EOS));
         }
-        for packet in tx.packetize(&h, 1200, &units).unwrap() {
-            h.sequence_number = packet.header.sequence_number.wrapping_add(1);
-            rx.enqueue(packet).unwrap();
-        }
+        let mut send = |rx: &mut RtpVvcSequencer, nals: &[VvcNalUnit]| {
+            h.timestamp += 1500;
+            for packet in tx.packetize(&h, 1200, nals).unwrap() {
+                h.sequence_number = packet.header.sequence_number.wrapping_add(1);
+                rx.enqueue(packet)?;
+            }
+            Ok::<_, RtpError>(())
+        };
+        send(&mut rx, &units).unwrap();
         let before = dump_picture(&mut rx);
         assert_eq!(before.unit.config(), first.config());
-        h.timestamp += 1500;
-        let bad = RtpTrivialPacket::new(h.clone(), Bytes::from_static(AUD));
-        assert!(rx.enqueue(bad).is_err());
-        assert!(rx.try_dump().is_empty());
-        h.timestamp += 1500;
-        h.sequence_number = h.sequence_number.wrapping_add(1);
-        let result = tx
-            .packetize(&h, 1200, &second.clone().into_nals())
-            .unwrap()
-            .into_iter()
-            .try_for_each(|packet| rx.enqueue(packet));
-        if eos {
-            // No non-refresh picture can follow EOS, even after a failed AU.
-            assert!(result.is_err());
+        if missing {
+            // M on an AUD alone can be all that remains of a lost picture.
+            assert!(send(&mut rx, &[nal(AUD)]).is_err());
             assert!(rx.try_dump().is_empty());
-        } else {
-            result.unwrap();
-            let after = dump_picture(&mut rx);
-            assert_eq!(after.unit.as_ref(), &second);
-            assert_ne!(
-                before.inband_config().unwrap().0,
-                after.inband_config().unwrap().0
-            );
         }
+        if missing || eos {
+            let error = send(&mut rx, &second.clone().into_nals()).unwrap_err();
+            if missing {
+                assert!(matches!(
+                    error,
+                    RtpError::IncompleteAccessUnit(ReassemblyError::RejectedPrefix { sequence: 0 })
+                ));
+            }
+            assert!(rx.try_dump().is_empty());
+            send(&mut rx, &first.clone().into_nals()).unwrap();
+            assert!(dump_picture(&mut rx).unit.can_start_stream());
+        }
+        send(&mut rx, &second.clone().into_nals()).unwrap();
+        let after = dump_picture(&mut rx);
+        assert_eq!(after.unit.as_ref(), &second);
+        assert_ne!(
+            before.inband_config().unwrap().0,
+            after.inband_config().unwrap().0
+        );
     }
+}
+
+#[test]
+fn in_order_drain_retains_each_interrupted_au_across_sequence_wrap() {
+    let mut rx = RtpVvcSequencer::new_passthru(None);
+    let mut h = header();
+    for (i, payload) in [AUD, IDR, AUD, AUD].into_iter().enumerate() {
+        h.sequence_number = u16::MAX.wrapping_sub(1).wrapping_add(i as u16);
+        h.timestamp = 9000 + (i as u32).saturating_sub(1) * 3000;
+        h.marker = false;
+        rx.enqueue(RtpTrivialPacket::new(
+            h.clone(),
+            Bytes::from_static(payload),
+        ))
+        .unwrap();
+    }
+    assert!(rx.try_dump().is_empty());
+    let rejected = rx.take_rejections();
+    assert_eq!(rejected.len(), 2);
+    for ((first, error), (start, end)) in
+        rejected.into_iter().zip([(u16::MAX - 1, u16::MAX), (0, 0)])
+    {
+        assert_eq!(first.sequence_number, start);
+        assert!(matches!(error, RtpError::IncompleteAccessUnit(
+            ReassemblyError::MissingMarker { sequence, .. }
+        ) if sequence == end));
+    }
+    assert!(rx.finish().is_empty());
+    let tail = rx.take_rejections();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].0.sequence_number, 1);
+    assert!(rx.finish().is_empty());
+    assert!(rx.take_rejections().is_empty());
 }
 
 #[test]

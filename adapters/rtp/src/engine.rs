@@ -657,18 +657,20 @@ impl RtpIngestTrackEngine {
                 }
                 continue;
             }
-            if let Err(error) = self.depacketizer.enqueue(pkt) {
-                self.reject_packet(&mut out, ssrc, pt, timestamp, sequence, error);
+            let result = self.depacketizer.enqueue(pkt);
+            if remaining.is_none() && result.is_ok() {
+                continue;
             }
-            // Keep a packet and the early AUs it unlocks atomic. Defer the
-            // unexpanded tail so a large repair cannot amplify the entire
-            // transport window into frames in a single turn.
+            // Keep the packet and the early AUs it unlocks atomic. A hole
+            // can invalidate an earlier AU and this packet in one step.
+            // Report the earlier failure first, including at sequence wrap.
+            let mut count = self.drain_codec(false, &mut out);
+            if let Err(error) = result {
+                self.reject_packet(&mut out, ssrc, pt, timestamp, sequence, error);
+                count += 1;
+            }
             if let Some(left) = &mut remaining {
-                let count = self.drain_codec(false, &mut out);
                 *left = left.saturating_sub(count.max(1));
-                if *left == 0 {
-                    break;
-                }
             }
         }
         if remaining.is_none() {
@@ -1017,6 +1019,12 @@ struct DtmfEgressState {
     active_tone: Option<(u32, u8)>,
 }
 
+#[derive(Clone, Copy)]
+struct LastVideoPacket {
+    timestamp: u32,
+    marker: bool,
+}
+
 /// Pure Sans-I/O `MediaFrame` -> RTP packetization engine.
 pub struct RtpEgressTrackEngine {
     packetizer: Box<dyn RtpTrivialPacketPacketizer + Send + Sync>,
@@ -1027,7 +1035,7 @@ pub struct RtpEgressTrackEngine {
     audio_clock_anchor: Option<(u64, u32)>,
     dtmf: Option<DtmfEgressState>,
     active_layer: Option<String>,
-    last_video_timestamp: Option<u32>,
+    last_video: Option<LastVideoPacket>,
     layer_offset: u32,
     mtu: usize,
     next_sequence: u16,
@@ -1109,7 +1117,7 @@ impl RtpEgressTrackEngine {
             audio_clock_anchor: None,
             dtmf: None,
             active_layer: None,
-            last_video_timestamp: None,
+            last_video: None,
             layer_offset: 0,
         })
     }
@@ -1389,6 +1397,27 @@ impl RtpEgressTrackEngine {
         {
             return Err(rtp_formats::errors::RtpError::MTUTooSmall(self.mtu).into());
         }
+        // A partial handoff leaves an open AU on the wire. An IDR may
+        // restart it only at a distinguishable sampling instant (§4.1).
+        let interrupted = if let Some(LastVideoPacket {
+            timestamp,
+            marker: false,
+        }) = self.last_video
+            && let MediaFrame::Video {
+                payload: codec_common::video::VideoFrameUnit::Vvc { unit },
+                ..
+            } = &frame
+        {
+            if !unit.can_start_stream() {
+                return Err(rtp_formats::errors::RtpError::VvcConfiguration(
+                    "partial handoff requires an independent IDR",
+                )
+                .into());
+            }
+            Some(timestamp)
+        } else {
+            None
+        };
         let video = matches!(frame, MediaFrame::Video { .. });
         let switch = (video && frame.video_layer() != self.active_layer.as_deref())
             .then(|| frame.video_layer().map(str::to_owned));
@@ -1443,7 +1472,9 @@ impl RtpEgressTrackEngine {
         // Correct continuity only at layer splices. Negative PTS deltas within a layer are valid.
         let mut offset = self.layer_offset;
         if switch.is_some()
-            && let Some(last) = self.last_video_timestamp
+            && let Some(LastVideoPacket {
+                timestamp: last, ..
+            }) = self.last_video
             && first
                 .header
                 .timestamp
@@ -1452,6 +1483,15 @@ impl RtpEgressTrackEngine {
                 <= 0
         {
             offset = last.wrapping_add(1).wrapping_sub(first.header.timestamp);
+        }
+        // Compare the actual 90 kHz value after any layer splice. A new
+        // nanosecond PTS can still produce the same timestamp.
+        if interrupted == Some(first.header.timestamp.wrapping_add(offset)) {
+            self.packetizer.discard_built(0);
+            return Err(rtp_formats::errors::RtpError::VvcConfiguration(
+                "partial handoff requires a different RTP timestamp",
+            )
+            .into());
         }
         self.pending = Some(Box::new(PendingSample {
             packets: packets.into_iter(),
@@ -1531,7 +1571,10 @@ impl RtpEgressTrackEngine {
             self.next_sequence = self.next_sequence.wrapping_add(1);
             if pending.video {
                 packet.header.timestamp = packet.header.timestamp.wrapping_add(pending.offset);
-                self.last_video_timestamp = Some(packet.header.timestamp);
+                self.last_video = Some(LastVideoPacket {
+                    timestamp: packet.header.timestamp,
+                    marker: packet.header.marker,
+                });
             }
         }
         if pending.packets.len() == 0 {

@@ -943,6 +943,41 @@ fn gap_or_bad_packet_cannot_turn_an_open_au_suffix_into_a_new_idr() {
 }
 
 #[test]
+fn a_don_gap_reports_the_original_au_before_the_discarded_suffix_at_wrap() {
+    let source = pictures();
+    let now = Instant::now();
+    let mut rx = interleaved_receiver(9, 1024);
+    let mut prefix = aggregate(u16::MAX, 9000, 0, &source[0]);
+    prefix.header.marker = false;
+    rx.push_rtp(now, prefix).unwrap();
+    rx.push_rtp(now, aggregate(1, 9000, 7, &source[1])).unwrap();
+    let out = rx.mark_abandoned(now, &[0]).unwrap();
+    assert!(out.frames.is_empty());
+    assert_eq!(
+        out.rejected_packets
+            .iter()
+            .map(|(n, _)| *n)
+            .collect::<Vec<_>>(),
+        [u16::MAX, 1],
+    );
+    for (_, error) in out.rejected_packets {
+        assert!(matches!(
+            error,
+            RtpError::IncompleteAccessUnit(ReassemblyError::SequenceGap {
+                expected: 0,
+                received: 1
+            })
+        ));
+    }
+    rx.push_rtp(now, aggregate(2, 12000, 10, &source[0]))
+        .unwrap();
+    let end = rx.finish();
+    assert!(end.rejected_packets.is_empty());
+    assert_eq!(end.frames.len(), 2);
+    assert_eq!(end.frames[1].rtp_timestamp, Some(12000));
+}
+
+#[test]
 fn a_discarded_suffix_cannot_reopen_a_gap_after_a_fresh_sequence_has_started() {
     let source = pictures();
     let now = Instant::now();
@@ -1745,31 +1780,53 @@ fn opi_zero_applies_to_later_pictures_and_an_unsent_restart_cannot_lift_it() {
         units.insert(1, VvcNalUnit::decode_exact(&[0, 0x61, opi][..]).unwrap());
         VvcAccessUnit::try_new(None, units).unwrap()
     });
-    let spec = declared_track(
-        &RtpVvcFmtp::from_config(
-            source[0].config(),
-            VvcSendMode::IN_ORDER.with_sublayer_id(0).unwrap(),
-        )
-        .unwrap(),
-    );
-    let mut sender = spec.packetizer(7, MTU).unwrap();
-    let initial = packetize(&mut sender, &keys[0], 0);
-    assert!(sender.begin_frame(picture(&source[1], 10_000_000)).is_err());
-    sender.begin_frame(picture(&keys[1], 20_000_000)).unwrap();
-    sender.cancel_pending();
-    assert!(sender.begin_frame(picture(&source[1], 30_000_000)).is_err());
-    let restart = packetize(&mut sender, &keys[1], 40_000_000);
-    assert_eq!(
-        restart[0].header.sequence_number,
-        initial
-            .last()
-            .unwrap()
-            .header
-            .sequence_number
-            .wrapping_add(1)
-    );
-    assert!(!packetize(&mut sender, &source[1], 50_000_000).is_empty());
+    let selected = VvcSendMode::IN_ORDER.with_sublayer_id(0).unwrap();
+    for mode in [
+        selected,
+        VvcSendMode::IN_ORDER,
+        VvcSendMode::slice_first(65_536).unwrap(),
+    ] {
+        let spec = declared_track(&RtpVvcFmtp::from_config(source[0].config(), mode).unwrap());
+        let mut sender = spec.packetizer(7, MTU).unwrap();
+        let initial = packetize(&mut sender, &keys[0], 0);
+        assert!(sender.begin_frame(picture(&source[1], 10_000_000)).is_err());
+        sender.begin_frame(picture(&keys[1], 20_000_000)).unwrap();
+        sender.cancel_pending();
+        assert!(sender.begin_frame(picture(&source[1], 30_000_000)).is_err());
+        let restart = packetize(&mut sender, &keys[1], 40_000_000);
+        assert_eq!(
+            restart[0].header.sequence_number,
+            initial
+                .last()
+                .unwrap()
+                .header
+                .sequence_number
+                .wrapping_add(1)
+        );
+        let next = packetize(&mut sender, &source[1], 50_000_000);
+        assert!(!next.is_empty());
+        let mut rx = receiver(&spec);
+        let mut delivered = 0;
+        for packet in initial.into_iter().chain(restart).chain(next) {
+            let out = rx.push_rtp(Instant::now(), packet).unwrap();
+            assert!(out.rejected_packets.is_empty(), "{mode:?}");
+            delivered += out
+                .frames
+                .iter()
+                .filter(|f| !f.frame.is_sequence_header())
+                .count();
+        }
+        let tail = rx.finish();
+        assert!(!tail.more && tail.rejected_packets.is_empty());
+        delivered += tail
+            .frames
+            .iter()
+            .filter(|f| !f.frame.is_sequence_header())
+            .count();
+        assert_eq!(delivered, 3, "{mode:?}");
+    }
 
+    let spec = declared_track(&RtpVvcFmtp::from_config(source[0].config(), selected).unwrap());
     let mut rx = receiver(&spec);
     for (i, unit) in [&keys[0], &source[1], &keys[1], &source[1]]
         .into_iter()
@@ -2210,7 +2267,12 @@ fn suffix_aps_is_inherited_only_after_the_whole_picture_has_been_handed_off() {
         for (index, au) in [&first, &second].into_iter().enumerate() {
             // A retryable byte budget and cancellation with no pending picture
             // must leave the preceding, fully delivered suffix APS intact.
-            let packets = packetize(&mut tx, au, 1_000_000_000 + index as u64 * 33_333_333);
+            let timestamp = 1_000_000_000 + index as u64 * 33_333_333;
+            if index == 1 {
+                tx.begin_frame(picture(au, timestamp)).unwrap();
+                tx.cancel_pending();
+            }
+            let packets = packetize(&mut tx, au, timestamp);
             tx.cancel_pending();
             let mut frames = Vec::new();
             for packet in packets {
@@ -2684,3 +2746,267 @@ fn vvc_source_switch_drains_complete_preroll_before_the_new_transport() {
 
 #[path = "vvc/clock.rs"]
 mod clock;
+
+fn in_order_vtm(seq: u16, au: &VvcAccessUnit) -> RtpTrivialPacket {
+    interleaved_packet(
+        seq,
+        u32::from(seq) * 3_000,
+        true,
+        None,
+        VvcRtpPayload::Aggregation(au.clone().into_nals()),
+    )
+}
+
+fn in_order_tail(seq: u16, au: &VvcAccessUnit, partial_fu: bool) -> RtpTrivialPacket {
+    let mut packet = in_order_vtm(seq, au);
+    packet.header.marker = false;
+    if partial_fu {
+        let nal = &au
+            .units()
+            .iter()
+            .find(|(n, _)| n.header().nal_unit_type.is_vcl())
+            .unwrap()
+            .0;
+        packet = interleaved_packet(
+            seq,
+            packet.header.timestamp,
+            false,
+            None,
+            VvcRtpPayload::Fragment(VvcFragment {
+                start: true,
+                end: false,
+                picture_end: false,
+                fu_type: nal.header().nal_unit_type,
+                layer_id: nal.header().nuh_layer_id,
+                tid: nal.header().nuh_temporal_id_plus1,
+                data: nal.payload().slice(..5),
+            }),
+        );
+    }
+    packet
+}
+
+#[test]
+fn rejected_in_order_picture_blocks_its_dependent_until_the_next_idr() {
+    let source = pictures();
+    let mut order = codec_vvc::output::VvcOutputOrder::default();
+    for (i, au) in source.iter().enumerate() {
+        let batch = order.observe(au, i).unwrap();
+        if i == 2 {
+            assert!(
+                batch.references[0].lists[0]
+                    .iter()
+                    .any(|r| r.active && r.source.id() == Some(1))
+            );
+        }
+    }
+    let spec = declared_track(&RtpVvcFmtp::try_from(source[0].config()).unwrap());
+    let mut bad = in_order_vtm(1, &source[1]);
+    bad.payload = Bytes::from_static(&[0xff, 0xff]);
+    let aud = source[1].units()[0].0.clone();
+    assert_eq!(aud.header().nal_unit_type, VvcNaluType::AudNut);
+    for middle in [
+        bad,
+        interleaved_packet(1, 3_000, true, None, VvcRtpPayload::Single(aud)),
+        in_order_tail(1, &source[1], false),
+        in_order_tail(1, &source[1], true),
+    ] {
+        for immediate_refresh in [false, true] {
+            let mut rx = receiver(&spec);
+            let now = Instant::now();
+            let mut delivered = Vec::new();
+            let mut rejected = Vec::new();
+            let mut packets = vec![in_order_vtm(0, &source[0]), middle.clone()];
+            if !immediate_refresh {
+                packets.push(in_order_vtm(2, &source[2]));
+            }
+            let last = packets.len() as u16;
+            packets.push(in_order_vtm(last, &source[0]));
+            for packet in packets {
+                let out = rx.push_rtp(now, packet).unwrap();
+                delivered.extend(
+                    out.frames
+                        .iter()
+                        .filter(|f| !f.frame.is_sequence_header())
+                        .map(|f| f.rtp_timestamp.unwrap()),
+                );
+                rejected.extend(
+                    out.rejected_packets
+                        .into_iter()
+                        .map(|(sequence, _)| sequence),
+                );
+            }
+            assert_eq!(delivered, [0, u32::from(last) * 3_000]);
+            assert_eq!(rejected, (1..last).collect::<Vec<_>>());
+            assert!(rx.finish().rejected_packets.is_empty());
+        }
+    }
+}
+
+#[test]
+fn in_order_tail_lost_on_wrap_reports_the_gap_before_any_dependent_picture() {
+    let source = pictures();
+    let spec = declared_track(&RtpVvcFmtp::try_from(source[0].config()).unwrap());
+    let now = Instant::now();
+    let gap = ReassemblyError::SequenceGap {
+        expected: 0,
+        received: 1,
+    };
+    for fragment in [false, true] {
+        for dependent in [false, true] {
+            let mut rx = receiver(&spec);
+            let mut prefix = in_order_tail(u16::MAX, &source[1], fragment);
+            prefix.header.timestamp = 0;
+            rx.push_rtp(now, prefix).unwrap();
+            let next = in_order_vtm(1, if dependent { &source[2] } else { &source[0] });
+            let held = rx.push_rtp(now, next).unwrap();
+            assert!(held.frames.is_empty() && held.rejected_packets.is_empty());
+            let out = rx.mark_abandoned(now, &[0]).unwrap();
+            let mut expected = vec![u16::MAX];
+            if dependent {
+                expected.push(1);
+            }
+            assert_eq!(out.rejected_packets.len(), expected.len());
+            for ((seq, error), original) in out.rejected_packets.into_iter().zip(expected) {
+                assert_eq!(seq, original);
+                assert!(
+                    matches!(error, RtpError::IncompleteAccessUnit(reason) if reason == gap),
+                    "{error:?}"
+                );
+            }
+            assert_eq!(
+                out.frames.iter().any(|f| f.frame.is_video_key_frame()),
+                !dependent
+            );
+            assert!(rx.finish().rejected_packets.is_empty());
+        }
+    }
+}
+
+#[test]
+fn in_order_eof_or_bye_reports_the_actual_unmarked_tail_once() {
+    let source = pictures();
+    let spec = declared_track(&RtpVvcFmtp::try_from(source[0].config()).unwrap());
+    let now = Instant::now();
+    for partial_fu in [false, true] {
+        for via_bye in [false, true] {
+            let mut rx = receiver(&spec);
+            let key = rx.push_rtp(now, in_order_vtm(40, &source[0])).unwrap();
+            assert!(key.frames.iter().any(|f| !f.frame.is_sequence_header()));
+            let p = rx
+                .push_rtp(now, in_order_tail(41, &source[1], partial_fu))
+                .unwrap();
+            assert!(p.frames.is_empty() && p.rejected_packets.is_empty());
+            let out = if via_bye {
+                rx.on_rtcp_bye(now, &bye(7)).unwrap()
+            } else {
+                rx.finish()
+            };
+            assert!(out.frames.is_empty() && !out.more);
+            let [(41, RtpError::IncompleteAccessUnit(reason))] = out.rejected_packets.as_slice()
+            else {
+                panic!(
+                    "expected exactly one unfinished AU: {:?}",
+                    out.rejected_packets
+                )
+            };
+            assert!(matches!(
+                (partial_fu, reason),
+                (
+                    true,
+                    ReassemblyError::UnfinishedFragment { sequence: 41, .. }
+                ) | (false, ReassemblyError::MissingMarker { sequence: 41, .. })
+            ));
+            let end = rx.finish();
+            assert!(end.frames.is_empty() && end.rejected_packets.is_empty() && !end.more);
+        }
+    }
+}
+
+#[test]
+fn an_out_of_band_pps_cannot_exceed_the_declared_temporal_ceiling() {
+    let source = assemble(VVENC_B);
+    let cfg = source[0].config();
+    for tid in [1, 0] {
+        let mode = VvcSendMode::IN_ORDER.with_sublayer_id(tid).unwrap();
+        let mut params = RtpVvcFmtp::from_config(cfg, mode).unwrap();
+        let mut h = cfg.pps().header();
+        h.nuh_temporal_id_plus1 = 2_u8.try_into().unwrap();
+        params.sprop_pps[0] = VvcNalUnit::try_new(h, cfg.pps().payload().clone()).unwrap();
+        let sdp = Sdp::reader()
+            .read_from(&format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+             m=video 0 RTP/AVP 117\r\na=rtpmap:117 H266/90000\r\na=fmtp:117 {params}\r\n"
+            ))
+            .unwrap();
+        let selected = RtpTrackSpec::select(&sdp.media_description[0]);
+        let allowed = tid == 1;
+        assert_eq!(matches!(selected, Ok(Some(_))), allowed);
+        assert_eq!(params.negotiated_binding().is_ok(), allowed);
+        assert_eq!(params.declarative_binding().is_ok(), allowed);
+    }
+}
+
+#[test]
+fn a_partial_vvc_handoff_requires_a_fresh_marker_boundary_at_another_rtp_timestamp() {
+    let source = pictures();
+    for mode in [
+        VvcSendMode::IN_ORDER,
+        VvcSendMode::slice_first(65_536).unwrap(),
+    ] {
+        let spec = declared_track(&RtpVvcFmtp::from_config(source[0].config(), mode).unwrap());
+        let mut probe = spec.packetizer(7, MTU).unwrap();
+        let count = packetize(&mut probe, &source[0], 0).len();
+        assert!(count > 2);
+        for cut in 1..count {
+            let mut tx = spec.packetizer(7, MTU).unwrap();
+            let mut rx = receiver(&spec);
+            tx.begin_frame(picture(&source[0], 0)).unwrap();
+            let first = tx.take_batch(cut, usize::MAX).unwrap();
+            let last = &first.last().unwrap().header;
+            assert!(!last.marker);
+            let expected = last.sequence_number.wrapping_add(1);
+            let start = last.timestamp;
+            // Both the exact PTS and a distinct nanosecond round to the
+            // unfinished AU's sampling instant. A P picture cannot restart.
+            tx.cancel_pending();
+            for (index, pts) in [(0, 0), (0, 1), (1, 33_333_333)] {
+                let err = tx.begin_frame(picture(&source[index], pts)).unwrap_err();
+                assert!(
+                    matches!(
+                        find_source::<RtpError>(&err),
+                        Some(RtpError::VvcConfiguration(_))
+                    ),
+                    "{err:?}"
+                );
+                assert!(!tx.has_pending());
+            }
+            let retry = packetize(&mut tx, &source[0], 33_333_333);
+            assert_eq!(retry[0].header.sequence_number, expected);
+            assert_eq!(retry[0].header.timestamp, start.wrapping_add(3000));
+            let mut delivered = 0;
+            let mut rejected = Vec::new();
+            for packet in first.into_iter().chain(retry) {
+                let out = rx.push_rtp(Instant::now(), packet).unwrap();
+                delivered += out
+                    .frames
+                    .iter()
+                    .filter(|f| !f.frame.is_sequence_header())
+                    .count();
+                rejected.extend(out.rejected_packets);
+            }
+            let out = rx.finish();
+            delivered += out
+                .frames
+                .iter()
+                .filter(|f| !f.frame.is_sequence_header())
+                .count();
+            rejected.extend(out.rejected_packets);
+            assert_eq!(delivered, 1, "{mode:?} {cut} {rejected:?}");
+            assert_eq!(rejected.len(), 1, "{mode:?} {cut} {rejected:?}");
+            // A complete marker disambiguates another AU at the same PTS.
+            let duplicate = packetize(&mut tx, &source[0], 33_333_333);
+            assert_eq!(duplicate[0].header.timestamp, start.wrapping_add(3000));
+        }
+    }
+}
