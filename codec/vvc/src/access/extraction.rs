@@ -425,11 +425,7 @@ impl VvcIndependentSubBitstream {
                     "active VPS changed during extraction",
                 ));
             }
-            if let Some(ph) = nal.picture_header()
-                && pending_ph
-                    .replace((h.nuh_layer_id, ph.ph_gdr_or_irap_pic_flag))
-                    .is_some()
-            {
+            if nal.picture_header().is_some() && pending_ph.replace(h.nuh_layer_id).is_some() {
                 return Err(VvcCodecError::picture(
                     "duplicate picture header in input AU",
                 ));
@@ -451,18 +447,23 @@ impl VvcIndependentSubBitstream {
                     "different VCL temporal IDs in input AU",
                 ));
             }
-            if let Some((ph_layer, is_refresh)) = pending_ph.take() {
+            if let Some(ph_layer) = pending_ph.take() {
                 if ph_layer != layer || previous.is_some_and(|old| old >= layer.get()) {
                     return Err(VvcCodecError::picture(
                         "invalid picture layer order in input AU",
                     ));
                 }
                 previous = Some(layer.get());
-                if layer == self.layer && h.temporal_id() <= self.target.highest_tid() {
-                    refresh = Some(is_refresh);
-                }
             } else if previous != Some(layer.get()) {
                 return Err(VvcCodecError::picture("missing picture header in input AU"));
+            }
+            // §§3.58, 3.72, 7.4.3.8. An IRAP need not be flagged in
+            // the PH. A mixed IRAP/TRAIL picture is never an IRAP.
+            if layer == self.layer && h.temporal_id() <= self.target.highest_tid() {
+                let kind = h.nal_unit_type;
+                refresh = Some(
+                    refresh.unwrap_or(true) && (kind.is_irap() || kind == VvcNaluType::GdrNut),
+                );
             }
         }
         if tid.is_none() || pending_ph.is_some() {

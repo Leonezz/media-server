@@ -388,18 +388,6 @@ impl OperatingState {
         recovery_count: Option<u32>,
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<VvcOperatingPoint> {
-        let first = units[0].0.header().nal_unit_type;
-        let aud = first == VvcNaluType::AudNut;
-        if refresh
-            && !aud
-            && config.vps().is_some_and(
-                |vps| matches!(vps.syntax(), VvcSyntax::Vps(v) if v.vps_max_layers_minus1 > 0),
-            )
-        {
-            return Err(VvcCodecError::picture(
-                "multi-layer VPS refresh AU requires an AUD",
-            ));
-        }
         let points = config.operating_points();
         let required_htid_plus1 = if refresh && recovery_count.is_none_or(|c| c == 0) {
             0

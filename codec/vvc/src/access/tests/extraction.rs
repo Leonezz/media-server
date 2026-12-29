@@ -800,3 +800,75 @@ fn original_opi_is_checked_before_layer_and_temporal_rewriting() {
         next
     );
 }
+
+#[test]
+fn a_partial_idr_becomes_a_refresh_au_only_in_the_selected_ols() {
+    // VTM 24.0. Layer 0 retains its POC 1 TRAIL. Replace layer 3 with
+    // its IDR at POC 1, retaining the original CABAC and per-plane DPH.
+    // §7.4.3.8 permits ph_gdr_or_irap_pic_flag = 0 for an IRAP picture.
+    for hinted in [true, false] {
+        let mut source = input();
+        source.truncate(2);
+        let idr = &source[0][13].0;
+        let mut payload = idr.payload().to_vec();
+        payload[1] = 1;
+        if !hinted {
+            // Remove ph_gdr_pic_flag and realign the slice data.
+            payload[..6].copy_from_slice(&[0x84, 3, 0x6a, 0x70, 0x0d, 0xf0]);
+        }
+        let idr = VvcNalUnit::try_new(idr.header(), payload.into()).unwrap();
+        assert_eq!(
+            idr.picture_header().unwrap().ph_gdr_or_irap_pic_flag,
+            hinted
+        );
+        source[1][3].0 = idr;
+        source[1][4].0 = source[0][14].0.clone();
+
+        let mut splitter = VvcAccessUnitSplitter::default();
+        let mut groups = Vec::new();
+        for (nal, tag) in source.iter().flatten() {
+            groups.extend(splitter.push(nal.clone(), *tag).unwrap());
+        }
+        groups.extend(splitter.finish().unwrap());
+        assert_eq!(groups.len(), 2);
+        assert!(!groups[1].starts_cvs());
+        for target in [0, 1] {
+            let selected = plan(&source, target);
+            let mut reader = selected.assembler().unwrap();
+            let mut pictures = Vec::new();
+            for group in &groups {
+                let projected = selected.extract_au(group.units().to_vec()).unwrap();
+                for (n, tag) in projected {
+                    pictures.extend(reader.push(n, tag).unwrap());
+                }
+            }
+            pictures.extend(reader.finish().unwrap());
+            assert_eq!(pictures.len(), 2);
+            let (aud, tag) = &pictures[1].units()[0];
+            let refresh = target == 1;
+            assert!(matches!(aud.syntax(), VvcSyntax::Aud(a) if a.aud_irap_or_gdr_flag == refresh));
+            assert_eq!(
+                aud.encode_to_vec().unwrap(),
+                [0, 0xa1, if refresh { 0x98 } else { 0x18 }]
+            );
+            assert_eq!(*tag.original(), 15);
+            assert_eq!(matches!(tag, VvcExtractionSource::Rewritten(_)), refresh);
+            #[cfg(feature = "decode")]
+            {
+                let mut decoder = crate::decode::Decoder::default();
+                for au in &pictures {
+                    let picture = decoder.decode(au).unwrap().unwrap();
+                    assert!(
+                        picture
+                            .hash_checks()
+                            .eq([crate::decode::HashCheck::Compared {
+                                method: crate::decode::HashMethod::Md5,
+                                y: true,
+                                chroma: Some([true, true]),
+                            }])
+                    );
+                }
+            }
+        }
+    }
+}

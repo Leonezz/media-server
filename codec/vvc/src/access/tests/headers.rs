@@ -163,6 +163,16 @@ fn mixed_subpictures_never_promote_a_partial_idr_to_random_access() {
     let aud = au.make_aud().unwrap();
     assert!(matches!(aud.syntax(), VvcSyntax::Aud(a) if !a.aud_irap_or_gdr_flag));
     nals.insert(0, aud);
+    let plan = VvcIndependentSubBitstream::for_config(
+        au.config(),
+        VvcOperatingPoint::try_new(0, 0).unwrap(),
+        nals.iter().map(VvcNalUnit::header),
+    )
+    .unwrap();
+    let original: Vec<_> = nals.iter().cloned().map(|n| (n, ())).collect();
+    let projected = plan.extract_au(original).unwrap();
+    assert_eq!(projected[0].0, nals[0]);
+    assert_eq!(projected[0].1, VvcExtractionSource::Original(()));
     assert!(VvcAccessUnit::try_new(None, nals).is_ok());
 }
 

@@ -311,6 +311,92 @@ fn physical_eob_commits_the_complete_au_and_rejects_every_trailing_nal() {
 }
 
 #[test]
+fn physical_au_checks_the_original_delimiter_and_non_vcl_headers_per_pu() {
+    use VvcNaluType::*;
+    let stream = VvcAnnexB::decode_exact(GROUPED).unwrap();
+    let original: Vec<_> = stream.units()[..13].iter().map(|n| n.nal.clone()).collect();
+    let check = |units: &[VvcNalUnit], expected: Option<(usize, &str)>| {
+        let mut splitter = VvcAccessUnitSplitter::default();
+        for (tag, n) in units.iter().enumerate() {
+            assert!(splitter.push(n.clone(), tag).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = splitter.finish_tracked(|&tag| at = Some(tag), Err, |_| {});
+        if let Some((pos, why)) = expected {
+            assert!(matches!(result, Err(VvcCodecError::InvalidPicture {reason}) if reason == why));
+            assert_eq!(at, Some(pos));
+        } else {
+            assert_eq!(result.unwrap().unwrap().pictures.len(), 2);
+        }
+    };
+    check(
+        &original[1..],
+        Some((5, "multi-layer VPS refresh AU requires an AUD")),
+    );
+    let mut units = original.clone();
+    units[0] = edited(&units[0], |p| p[0] ^= 0x80);
+    units.insert(0, nal(RsvNvcl26, &[0x80]));
+    check(&units, Some((1, "AUD refresh flag disagrees with AU")));
+
+    let mut slices = two_slices();
+    slices[4] =
+        VvcNalUnit::try_new(VvcNaluHeader::new(TrailNut), slices[4].payload().clone()).unwrap();
+    check(
+        &slices,
+        Some((4, "different VCL types in an unmixed picture")),
+    );
+
+    let fd = nal(FdNut, &[0xff, 0x80]);
+    for (pos, layer) in [(8, 0), (13, 1)] {
+        let mut units = original.clone();
+        for target in [layer, layer ^ 1] {
+            let mut h = fd.header();
+            h.nuh_layer_id = VvcLayerId::try_from(target).unwrap();
+            units.insert(pos, VvcNalUnit::try_new(h, fd.payload().clone()).unwrap());
+            check(
+                &units,
+                (target != layer).then_some((pos, "PH or FD layer disagrees with picture")),
+            );
+            units.remove(pos);
+        }
+    }
+
+    for pos in [0, 7, 12] {
+        let mut units = original.clone();
+        let n = &units[pos];
+        let mut h = n.header();
+        h.nuh_temporal_id_plus1 = VvcTemporalIdPlus1::try_from(2).unwrap();
+        units[pos] = VvcNalUnit::try_new(h, n.payload().clone()).unwrap();
+        check(&units, Some((pos, "non-VCL temporal ID disagrees with AU")));
+    }
+}
+
+#[test]
+fn filtered_radl_cannot_hide_a_parameter_set_below_its_temporal_id() {
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../tests/vvenc-b.vvc").as_slice()).unwrap();
+    let units = stream.units();
+    assert_eq!(units[3].nal.header().temporal_id(), 3);
+    for param in [&units[0].nal, &units[1].nal, &vtm()[3]] {
+        let mut splitter = VvcAccessUnitSplitter::default();
+        for n in &units[..3] {
+            splitter.push(n.nal.clone(), 0).unwrap();
+        }
+        splitter.push(param.clone(), 20).unwrap();
+        assert!(splitter.push(units[3].nal.clone(), 3).unwrap().is_some());
+        let mut at = None;
+        let result = splitter.finish_tracked(|&t| at = Some(t), Err, |_| {});
+        assert!(matches!(
+            result,
+            Err(VvcCodecError::InvalidPicture {
+                reason: "non-VCL temporal ID disagrees with AU"
+            })
+        ));
+        assert_eq!(at, Some(20));
+    }
+}
+
+#[test]
 fn physical_ols_failure_names_the_original_opi_at_aud_or_eof() {
     let mut bytes = include_bytes!("../../../tests/vtm-ols.vvc").to_vec();
     bytes[13] = 0xe5; // OLS 0 excludes the layer 3 VCL in this AU.

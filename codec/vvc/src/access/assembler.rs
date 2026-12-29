@@ -188,6 +188,64 @@ impl Picture {
     }
 }
 
+pub(super) fn aud_unit<T>(units: &[(VvcNalUnit, T)]) -> Option<(&crate::VvcAud, &T)> {
+    let (n, tag) = units.iter().find(|(n, _)| !n.must_discard())?;
+    match n.syntax() {
+        VvcSyntax::Aud(a) => Some((a, tag)),
+        _ => None,
+    }
+}
+
+// §§7.4.2.4.3 and 7.4.3.10 apply to each complete AU, including the input
+// before §C.6 can remove pictures and turn the AU into an IRAP or GDR AU.
+pub(super) fn check_aud(
+    aud: Option<&crate::VvcAud>,
+    vps: Option<&VvcNalUnit>,
+    refresh: bool,
+) -> VvcCodecResult<()> {
+    if let Some(aud) = aud {
+        if aud.aud_irap_or_gdr_flag != refresh {
+            return Err(VvcCodecError::picture("AUD refresh flag disagrees with AU"));
+        }
+    } else if refresh
+        && matches!(vps.map(VvcNalUnit::syntax), Some(VvcSyntax::Vps(v)) if v.vps_max_layers_minus1 > 0)
+    {
+        return Err(VvcCodecError::picture(
+            "multi-layer VPS refresh AU requires an AUD",
+        ));
+    }
+    Ok(())
+}
+
+// §7.4.2.2. Match the containing PU even if a subsequent OLS selection
+// would remove this NAL. A parameter set can belong to another layer.
+pub(super) fn check_non_vcl_header(
+    nal: &VvcNalUnit,
+    layer: VvcLayerId,
+    target: u8,
+) -> VvcCodecResult<()> {
+    use VvcNaluType::*;
+    let h = nal.header();
+    let tid = h.temporal_id();
+    let valid = match h.nal_unit_type {
+        OpiNut | DciNut | VpsNut | SpsNut => target == 0,
+        PhNut | AudNut | FdNut | PrefixSeiNut | SuffixSeiNut => tid == target,
+        PpsNut | PrefixApsNut | SuffixApsNut => tid >= target,
+        _ => true,
+    };
+    if !valid {
+        return Err(VvcCodecError::picture(
+            "non-VCL temporal ID disagrees with AU",
+        ));
+    }
+    if h.nuh_layer_id != layer && matches!(h.nal_unit_type, PhNut | FdNut) {
+        return Err(VvcCodecError::picture(
+            "PH or FD layer disagrees with picture",
+        ));
+    }
+    Ok(())
+}
+
 fn check_aud_slice(a: &crate::VvcAud, slice: &VvcSliceHeader) -> VvcCodecResult<()> {
     if matches!(
         (a.aud_pic_type, slice.slice_type()),
@@ -868,7 +926,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             }
             PrefixSeiNut => {
                 if let Some(pic) = &self.picture {
-                    self.validate_non_vcl(&nal, pic.header, pic.mixed())?;
+                    self.validate_non_vcl(&nal, pic.header)?;
                 }
             }
             _ if kind.requires_preceding_vcl() => {
@@ -876,7 +934,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     .picture
                     .as_ref()
                     .ok_or_else(|| VvcCodecError::picture("suffix before first slice"))?;
-                self.validate_non_vcl(&nal, pic.header, pic.mixed())?;
+                self.validate_non_vcl(&nal, pic.header)?;
                 if kind == SuffixApsNut && !pic.complete() {
                     return Err(VvcCodecError::picture("suffix APS before last slice"));
                 }
@@ -891,46 +949,19 @@ impl<T> VvcAccessUnitAssembler<T> {
         Ok(ready)
     }
 
-    fn validate_non_vcl(
-        &self,
-        nal: &VvcNalUnit,
-        slice: VvcNaluHeader,
-        mixed: bool,
-    ) -> VvcCodecResult<()> {
-        use VvcNaluType::*;
-        let h = nal.header();
-        if h.nal_unit_type.is_unspecified() {
-            // §7.4.2.2 assigns no decoding semantics to application data.
+    fn validate_non_vcl(&self, nal: &VvcNalUnit, slice: VvcNaluHeader) -> VvcCodecResult<()> {
+        if self.layered {
+            // The projected splitter already checked every PU in this AU.
             return Ok(());
         }
-        let tid = h.temporal_id();
-        let target = slice.temporal_id();
-        let valid = match h.nal_unit_type {
-            OpiNut | DciNut | VpsNut | SpsNut => target == 0,
-            PhNut | AudNut | FdNut | PrefixSeiNut | SuffixSeiNut => tid == target,
-            PpsNut | PrefixApsNut | SuffixApsNut => tid >= target,
-            _ => true,
-        };
-        if !valid {
-            return Err(VvcCodecError::picture(
-                "non-VCL temporal ID disagrees with AU",
-            ));
-        }
+        check_non_vcl_header(nal, slice.nuh_layer_id, slice.temporal_id())?;
+        let h = nal.header();
         if h.nuh_layer_id != slice.nuh_layer_id
+            && !h.nal_unit_type.is_unspecified()
             && !nal.unconstrained_layer()
-            && (!self.layered || matches!(h.nal_unit_type, PhNut | FdNut))
         {
             return Err(VvcCodecError::unsupported(
                 "multiple layers in an access unit",
-            ));
-        }
-        if !self.layered
-            && let VvcSyntax::Aud(aud) = nal.syntax()
-            && aud.aud_irap_or_gdr_flag
-                != (!mixed && (slice.nal_unit_type.is_irap() || slice.nal_unit_type == GdrNut))
-        {
-            return Err(VvcCodecError::picture(
-                "AUD refresh flag disagrees with picture",
             ));
         }
         Ok(())
@@ -967,8 +998,15 @@ impl<T> VvcAccessUnitAssembler<T> {
             )?;
             let mixed = config.picture().prefix.pps_mixed_nalu_types_in_pic_flag;
             config.validate_picture_nal(h)?;
+            if !self.layered {
+                check_aud(
+                    aud_unit(&self.units).map(|(a, _)| a),
+                    config.vps(),
+                    !mixed && (kind.is_irap() || kind == VvcNaluType::GdrNut),
+                )?;
+            }
             for (n, _) in &self.units {
-                self.validate_non_vcl(n, h, mixed)?;
+                self.validate_non_vcl(n, h)?;
             }
             // §8.1.1: without an external override, CRA and GDR start
             // a CLVS only at the start of the layer or following EOS.
@@ -1011,9 +1049,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     .or_else(|| self.picture.as_ref()?.standalone.as_deref()),
             },
         )?;
-        if let Some((aud, _)) = self.units.first()
-            && let VvcSyntax::Aud(a) = aud.syntax()
-        {
+        if let Some((a, _)) = aud_unit(&self.units) {
             check_aud_slice(a, &slice)?;
         }
         let picture = self.picture.get_or_insert_with(|| Picture {

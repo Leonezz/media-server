@@ -3,11 +3,11 @@
 use super::{
     Arc, Picture, Sequence, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcCodecError,
     VvcCodecResult, VvcConfig, VvcLayerId, VvcNalUnit, VvcNaluType, VvcOperatingPoint,
-    VvcPictureHeader, VvcSliceHeader, VvcSliceType, VvcSyntax, check_aud_slice, same_vps_content,
+    VvcPictureHeader, VvcSliceHeader, VvcSliceType, aud_unit, check_aud_slice, same_vps_content,
 };
 use crate::access::{
     VvcAccessUnitSplitter, VvcDirectReference, VvcDpbParameters, VvcExtractionSource, VvcOlsPlan,
-    VvcPhysicalAccessUnit, layers::bit,
+    VvcPhysicalAccessUnit,
 };
 use std::ops::Range;
 
@@ -295,14 +295,10 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         if starts_cvs {
             self.formats.fill(None);
         }
-        let aud = match au.units[0].0.syntax() {
-            VvcSyntax::Aud(a) => Some(*a),
-            _ => None,
-        };
+        // The projected splitter checked the AU-level refresh flag. Full
+        // slice types are only available after binding this PU's parameters.
+        let aud = aud_unit(&au.units).map(|(a, _)| *a);
         let mut prior = None;
-        let mut mask = 0;
-        let mut irap = true;
-        let mut gdr = true;
         let mut units = Vec::with_capacity(au.units.len());
         let mut entries = Vec::with_capacity(au.pictures.len());
         let mut input = au.units.into_iter();
@@ -358,9 +354,6 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                     ));
                 }
             }
-            mask |= bit(pu.layer);
-            irap &= !picture.mixed() && pu.kind.is_irap();
-            gdr &= !picture.mixed() && pu.kind == GdrNut;
             let start = units.len();
             units.extend(self.reader.commit_picture(&picture));
             self.layers[index] = std::mem::take(&mut self.reader.sequence);
@@ -381,12 +374,6 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 clvss: pu.clvss,
                 output: self.plan.is_output_layer(pu.layer),
             });
-        }
-        let refresh = mask == au.cvs_layers && (irap || gdr);
-        if aud.is_some_and(|a| a.aud_irap_or_gdr_flag != refresh) || (refresh && aud.is_none()) {
-            return Err(VvcCodecError::picture(
-                "missing or inconsistent AUD for projected AU",
-            ));
         }
         let position = VvcAssemblyPosition(Arc::new(()));
         Ok(VvcLayeredAccessUnit {

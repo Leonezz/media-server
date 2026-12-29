@@ -2,7 +2,9 @@
 //! OLS projection. A dependent layer can inherit the complete AU POC.
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
-    assembler::{check_after_ph, check_au_size, check_pu_order},
+    assembler::{
+        aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
+    },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
     operating_point::{OperatingInfo, opi_unit},
@@ -163,15 +165,15 @@ impl SourceSequence {
         // §§3.36, 3.56 and 3.71. Starting every individual layer is
         // insufficient: the AU must be entirely IRAP or entirely GDR.
         let gdr = pictures[0].kind == VvcNaluType::GdrNut;
-        let starts_cvs = pictures.iter().all(|pu| {
-            pu.clvss
-                && !pu.mixed
+        let same_refresh_class = pictures.iter().all(|pu| {
+            !pu.mixed
                 && if gdr {
                     pu.kind == VvcNaluType::GdrNut
                 } else {
                     pu.kind.is_irap()
                 }
         });
+        let starts_cvs = same_refresh_class && pictures.iter().all(|pu| pu.clvss);
         if !starts_cvs && self.layers == 0 {
             return Err(VvcCodecError::picture("missing initial CVSS AU"));
         }
@@ -180,9 +182,34 @@ impl SourceSequence {
         if starts_cvs {
             self.sps_in_cvs = 0;
         }
-        for pu in &pictures {
+        let refresh = same_refresh_class && (starts_cvs || layers == self.layers);
+        let aud = aud_unit(&units);
+        check_aud(aud.map(|(a, _)| a), video.vps.as_ref(), refresh).inspect_err(|_| {
+            if let Some((_, tag)) = aud {
+                at(tag);
+            }
+        })?;
+        for (i, pu) in pictures.iter().enumerate() {
+            let end = pictures.get(i + 1).map_or(units.len(), |next| next.start);
+            let group = &units[pu.start..end];
             pu.sps_updates
-                .check(&mut self.sps_in_cvs, &units[pu.start..], &mut *at)?;
+                .check(&mut self.sps_in_cvs, group, &mut *at)?;
+            for (n, tag) in group {
+                if n.must_discard() {
+                    continue;
+                }
+                let kind = n.header().nal_unit_type;
+                if kind.is_vcl() {
+                    if !pu.mixed && kind != pu.kind {
+                        at(tag);
+                        return Err(VvcCodecError::picture(
+                            "different VCL types in an unmixed picture",
+                        ));
+                    }
+                } else {
+                    check_non_vcl_header(n, pu.layer, pu.temporal_id).inspect_err(|_| at(tag))?;
+                }
+            }
         }
         let previous = self.info.declared_ols();
         let checked = if starts_cvs {
@@ -742,7 +769,10 @@ impl<T> VvcAccessUnitSplitter<T> {
         } = header;
         let clvss = !state.active || (!pps.pps_mixed_nalu_types_in_pic_flag && kind.is_idr());
         if clvss {
-            if !ph.ph_gdr_or_irap_pic_flag {
+            // §7.4.3.8 permits ph_gdr_or_irap_pic_flag = 0 on IRAP.
+            if pps.pps_mixed_nalu_types_in_pic_flag
+                || !(kind.is_irap() || kind == VvcNaluType::GdrNut)
+            {
                 return Err(VvcCodecError::picture(
                     "layer does not start with IRAP or GDR",
                 ));
