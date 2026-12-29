@@ -1,9 +1,7 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use wire_codec::{
-    BitCoding, BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireDecode, WireInspect,
-};
+use wire_codec::{BitCoding, BitHit, BitPos, NodeStatus, SyntaxValue, WireDecode, WireInspect};
 
 use super::*;
 
@@ -39,22 +37,7 @@ fn request<'a, 'b>(
     }
 }
 
-fn check_coverage(tree: &SyntaxTree, len: usize) {
-    assert!(tree.diagnostics.is_empty());
-    assert_eq!(tree.nodes[0].span.byte_range(), 0..len);
-    let mut ends = vec![None; tree.nodes.len()];
-    for node in &tree.nodes[1..] {
-        let parent = node.parent.unwrap().index();
-        let cursor = ends[parent].get_or_insert(tree.nodes[parent].span.start);
-        assert_eq!(*cursor, node.span.start, "{}", tree.node_path(node.id));
-        *cursor = node.span.end;
-    }
-    for (node, end) in tree.nodes.iter().zip(ends) {
-        if let Some(end) = end {
-            assert_eq!(node.span.end, end, "{}", tree.node_path(node.id));
-        }
-    }
-}
+use crate::tests::check_coverage;
 
 // Replace the uncompressed header of KEY with the §6.2 profile-0
 // intra-only form. Keep its original compressed header and lossless tile.

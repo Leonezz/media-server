@@ -121,7 +121,7 @@ impl Surface {
     pub fn new(h: &Header, render: Render<'_>) -> Self {
         let frame = Frame::new(h);
         let recording = Recording::new(h, &frame, render.capture, render.unit_bytes);
-        let refs = h.ref_frame_idx.map(|i| {
+        let refs = h.ref_frame_idx().map(|i| {
             if h.intra {
                 None
             } else {
@@ -374,7 +374,7 @@ impl Recording {
         let cells = Self::capture_cells(frame, capture);
         let map = (capture != Capture::Off).then(|| Inspection {
             blocks: Vec::new(),
-            ref_frame_idx: h.ref_frame_idx,
+            ref_frame_idx: h.ref_frame_idx(),
             segmented: h.segmentation.enabled,
             quantizers: h.quantizers,
             dequant: h.dequant,

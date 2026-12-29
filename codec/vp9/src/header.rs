@@ -12,6 +12,10 @@ use wire_codec::{
 
 use crate::errors::{Vp9CodecError, Vp9CodecResult};
 
+mod prediction;
+pub use prediction::{Vp9InterPrediction, Vp9PictureSize, Vp9Reference, Vp9SizeSource};
+use prediction::{read_frame_and_render_size_cursor, write_frame_and_render_size};
+
 /// Normative 2-bit `frame_marker` at the start of every VP9 frame (`0b10` = `2`, §6.2).
 pub const VP9_FRAME_MARKER: u8 = 0b10;
 
@@ -398,6 +402,7 @@ pub enum Vp9FrameHeaderKind {
         show_frame: bool,
         error_resilient_mode: bool,
         refresh_frame_flags: u8,
+        prediction: Vp9InterPrediction,
     },
 }
 
@@ -623,7 +628,9 @@ impl Vp9FrameHeader {
     pub fn decode_bits<C: BitCursor>(b: &mut C) -> Vp9CodecResult<Self> {
         match FrameStart::read(b)? {
             FrameStart::Existing(h) => Ok(h),
-            FrameStart::Coded(start) => start.read_summary(b).map(|(h, _)| h),
+            FrameStart::Coded(start) => start
+                .read_summary(b, |_| Ok::<_, Vp9CodecError>(()))
+                .map(|(h, _)| h),
         }
     }
 
@@ -702,7 +709,7 @@ impl Vp9FrameHeader {
                 frame_to_show_map_idx,
             } => {
                 bw.write_bit(true);
-                bw.write_bits(3, u64::from(*frame_to_show_map_idx & 0x07))?;
+                bw.write_bits(3, u64::from(*frame_to_show_map_idx))?;
             }
             Vp9FrameHeaderKind::KeyFrame {
                 show_frame,
@@ -741,6 +748,7 @@ impl Vp9FrameHeader {
                 show_frame,
                 error_resilient_mode,
                 refresh_frame_flags,
+                prediction,
             } => {
                 bw.write_bit(false);
                 bw.write_bit(true); // NON_KEY_FRAME = 1
@@ -753,6 +761,7 @@ impl Vp9FrameHeader {
                     bw.write_bits(2, 0)?;
                 }
                 bw.write_bits(8, u64::from(*refresh_frame_flags))?;
+                prediction.write(&mut bw)?;
             }
         }
         let mut out = bw.into_vec();
@@ -864,10 +873,14 @@ impl FrameStart {
 }
 
 impl CodedFrame {
-    pub(crate) fn read_summary(
+    pub(crate) fn read_summary<E>(
         self,
         b: &mut impl BitCursor,
-    ) -> Vp9CodecResult<(Vp9FrameHeader, u8)> {
+        check_reference: impl FnMut(u8) -> Result<(), E>,
+    ) -> Result<(Vp9FrameHeader, u8), E>
+    where
+        E: From<Vp9CodecError> + From<wire_codec::WireCodecError> + std::fmt::Display,
+    {
         let f = &Vp9FrameHeader::F;
         let Self {
             profile,
@@ -883,8 +896,10 @@ impl CodedFrame {
             verify_sync_code_cursor(b)?;
             let color_config =
                 b.scope(f.color_config, |cb| read_color_config_cursor(cb, profile))?;
-            let (width, height, render_width, render_height) =
-                read_frame_and_render_size_cursor(b)?;
+            let Vp9PictureSize {
+                coded: [width, height],
+                render: [render_width, render_height],
+            } = read_frame_and_render_size_cursor(b)?;
             return Ok((
                 Vp9FrameHeader {
                     profile,
@@ -929,8 +944,10 @@ impl CodedFrame {
                 }
             };
             let refresh_frame_flags = b.u8_bits(f.refresh_frame_flags, 8)?;
-            let (width, height, render_width, render_height) =
-                read_frame_and_render_size_cursor(b)?;
+            let Vp9PictureSize {
+                coded: [width, height],
+                render: [render_width, render_height],
+            } = read_frame_and_render_size_cursor(b)?;
             return Ok((
                 Vp9FrameHeader {
                     profile,
@@ -957,6 +974,7 @@ impl CodedFrame {
                     show_frame,
                     error_resilient_mode,
                     refresh_frame_flags: b.u8_bits(f.refresh_frame_flags, 8)?,
+                    prediction: Vp9InterPrediction::read(b, check_reference)?,
                 },
             },
             reset,
@@ -1076,7 +1094,7 @@ impl WireInspect for Vp9Frame {
             }),
             FrameStart::Coded(start) => c.scope(Self::F.coded_frame, |c| {
                 let frame = c.msb_prefix::<16, _, _, _, _>(Self::F.uncompressed_header, |b| {
-                    let (header, reset) = start.read_summary(b)?;
+                    let (header, reset) = start.read_summary(b, |_| Ok::<_, Vp9CodecError>(()))?;
                     let restart = match header.kind {
                         Vp9FrameHeaderKind::KeyFrame { .. } => Vp9Restart::Independent,
                         Vp9FrameHeaderKind::IntraOnly {
@@ -1233,47 +1251,6 @@ fn write_color_config(
         }
     } else {
         bw.write_bit(false);
-    }
-    Ok(())
-}
-
-pub(crate) fn read_frame_and_render_size_cursor<C: BitCursor>(
-    b: &mut C,
-) -> Vp9CodecResult<(NonZeroU32, NonZeroU32, NonZeroU32, NonZeroU32)> {
-    let f = &Vp9FrameHeader::F;
-    let w = NonZeroU32::new(u32::from(b.u16_bits(f.frame_width_minus_1, 16)?) + 1).unwrap();
-    let h = NonZeroU32::new(u32::from(b.u16_bits(f.frame_height_minus_1, 16)?) + 1).unwrap();
-    let (rw, rh) = read_render_size(b, w, h)?;
-    Ok((w, h, rw, rh))
-}
-
-pub(crate) fn read_render_size<C: BitCursor>(
-    b: &mut C,
-    w: NonZeroU32,
-    h: NonZeroU32,
-) -> Vp9CodecResult<(NonZeroU32, NonZeroU32)> {
-    let f = &Vp9FrameHeader::F;
-    let (rw, rh) = if b.bit(f.render_and_frame_size_different)? {
-        let rw = NonZeroU32::new(u32::from(b.u16_bits(f.render_width_minus_1, 16)?) + 1).unwrap();
-        let rh = NonZeroU32::new(u32::from(b.u16_bits(f.render_height_minus_1, 16)?) + 1).unwrap();
-        (rw, rh)
-    } else {
-        (w, h)
-    };
-    Ok((rw, rh))
-}
-
-fn write_frame_and_render_size(
-    bw: &mut MsbBitWriter,
-    info: &Vp9IntraFrameInfo,
-) -> Vp9CodecResult<()> {
-    bw.write_bits(16, u64::from((info.width.get() - 1) as u16))?;
-    bw.write_bits(16, u64::from((info.height.get() - 1) as u16))?;
-    let diff = info.render_width != info.width || info.render_height != info.height;
-    bw.write_bit(diff);
-    if diff {
-        bw.write_bits(16, u64::from((info.render_width.get() - 1) as u16))?;
-        bw.write_bits(16, u64::from((info.render_height.get() - 1) as u16))?;
     }
     Ok(())
 }

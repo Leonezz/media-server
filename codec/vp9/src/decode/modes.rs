@@ -195,7 +195,7 @@ impl Picture<'_> {
         };
         if compound {
             let mut refs = [0; 2];
-            let i = usize::from(self.h.sign_bias[usize::from(self.coding.fixed)]);
+            let i = usize::from(self.h.sign_bias()[usize::from(self.coding.fixed)]);
             let ctx = neighbors.variable(&self.coding, 1 - i);
             let var = b.binary(f.comp_ref, &mut self.model.comp_ref[ctx]);
             refs[i] = self.coding.fixed;
