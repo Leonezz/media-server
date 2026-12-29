@@ -25,8 +25,8 @@ mod alac;
 mod demuxed;
 pub(crate) mod eac3;
 pub(crate) mod elementary;
+mod file_audio;
 mod flac;
-mod lossless;
 pub(crate) mod recorded;
 pub use demuxed::{DemuxedAudio, DemuxedRecord};
 
@@ -616,6 +616,40 @@ pub(crate) static BUILTINS: &[Binding] = &[
     eac3::BINDING,
     flac::BINDING,
     alac::BINDING,
+    Binding {
+        codec: USAC,
+        common: &[],
+        grammar: PacketGrammar::Mp4Only,
+        sample: None,
+        mp4_config: Some(&ASC),
+        framing: None,
+        flv: None,
+        independent: None,
+        demuxed: None,
+        install: |providers, binding| {
+            file_audio::install(
+                providers,
+                binding,
+                const {
+                    &[ViewDescriptor {
+                        key: Key::literal("usac-clock"),
+                        title: "USAC access units and sample clock",
+                        kind: ViewKind::AudioTiming,
+                    }]
+                },
+                |desc| {
+                    let config = desc.usac_config()?;
+                    Some(analyzer_core::AudioProperties {
+                        programs: Vec::new(),
+                        sample_rate: Some(config.frequency().hz()),
+                        channels: config.output_channels().map(u16::from),
+                        bit_rate: None,
+                    })
+                },
+            );
+        },
+        limit: |_| Some(TrackCapabilityReason::NoPreviewDecoder { codec: USAC }),
+    },
     Binding {
         codec: AAC,
         independent: None,

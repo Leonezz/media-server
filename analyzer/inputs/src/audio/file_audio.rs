@@ -1,4 +1,4 @@
-//! Lossless MP4 tracks share the same timing and configuration lineage.
+//! File-only MP4 audio tracks share the same timing and configuration lineage.
 //! Each binding supplies its own syntax, properties and view identity.
 use super::*;
 use crate::ingest::mp4::Mp4Description;
@@ -9,7 +9,7 @@ use analyzer_core::{
 };
 
 #[derive(Clone, Debug)]
-struct Lossless {
+struct FileAudioAnalyzer {
     configs: Producers,
     views: &'static [ViewDescriptor],
     properties: fn(&Mp4Description) -> Option<AudioProperties>,
@@ -24,16 +24,16 @@ pub(super) fn install(
     providers
         .register_audio(
             binding.id(),
-            Lossless {
+            FileAudioAnalyzer {
                 configs: Producers::default(),
                 views,
                 properties,
             },
         )
-        .expect("unique lossless audio provider");
+        .expect("unique file audio provider");
 }
 
-impl AudioAnalyzer for Lossless {
+impl AudioAnalyzer for FileAudioAnalyzer {
     fn properties(
         &self,
         s: &AnalysisSession,

@@ -106,7 +106,8 @@ fn media_status(
     record: Option<&MediaFrame>,
     operation: Operation,
 ) -> Availability {
-    let status = provider(t.kind, &t.codec, operation);
+    let codec = record.map_or(&t.codec, |frame| &frame.codec);
+    let status = provider(t.kind, codec, operation);
     if status != Availability::Available {
         return status;
     }
@@ -145,11 +146,6 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
         return Availability::MissingPrerequisite;
     };
     let status = media_status(s, track, Some(frame), operation);
-    let status = if status == Availability::Available && frame.codec != track.codec {
-        provider(track.kind, &frame.codec, operation)
-    } else {
-        status
-    };
     #[cfg(feature = "deep-analysis")]
     if status == Availability::Available
         && let Some(check) = frame

@@ -323,6 +323,52 @@ fn mixed_track_inventory_lists_all_tracks_without_false_aac_or_placeholder_chann
 }
 
 #[test]
+fn usac_inventory_uses_the_configured_output_but_never_selects_aac() {
+    // exhale 44.1 kHz, 5.1. The v0 mp4a placeholders are deliberately wrong.
+    const USAC: &[u8] = &[
+        0xf9, 0x48, 0x04, 0x26, 0x4c, 0xc0, 0x15, 0x5a, 0x14, 0x80, 0x08, 0x00, 0x29, 0x16, 0x11,
+        0x00, 0x2e, 0x00, 0x00,
+    ];
+    let audio = |id, asc| {
+        make_track(
+            TrackHeaderBox::default_audio(id, 0),
+            HandlerType::Audio,
+            "Audio",
+            *b"und",
+            44_100,
+            0,
+            empty_stbl(aac_entry(2, asc)),
+        )
+    };
+    let moov = MovieBox {
+        mvhd: MovieHeaderBox::default(),
+        tracks: vec![audio(1, USAC), audio(2, &USAC[..3])],
+        mvex: None,
+        udta: None,
+        meta: None,
+        pssh: Vec::new(),
+    };
+    let tracks = inventory_moov_tracks(&moov);
+    assert_eq!(tracks[0].codec, Mp4TrackCodec::Usac);
+    assert_eq!(
+        (tracks[0].sample_rate, tracks[0].channels),
+        (Some(44_100), Some(6))
+    );
+    assert!(!tracks[0].capabilities.demux_supported);
+    assert!(matches!(
+        tracks[0].capabilities.reason,
+        Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry {
+            fourcc: FourCC::MP4A
+        })
+    ));
+    assert_eq!((tracks[1].sample_rate, tracks[1].channels), (None, None));
+    assert!(matches!(
+        tracks[1].capabilities.reason,
+        Some(Mp4TrackCapabilityReason::InvalidDecoderConfig { .. })
+    ));
+}
+
+#[test]
 fn inventory_uses_audio_object_evidence_and_demuxes_only_supported_descriptions() {
     let aac = || aac_entry(2, &[0x11, 0x90]); // AAC-LC, 48 kHz, stereo
     let twin_vq = || aac_entry(2, &[0x39, 0x90]); // AOT 7, same rate and channel fields

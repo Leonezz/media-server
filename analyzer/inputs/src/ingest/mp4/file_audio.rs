@@ -8,6 +8,7 @@ use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind, codecs,
     ingest::IngestDraft,
 };
+use codec_aac::mpeg4_configuration::usac_specific_config::UsacConfig;
 use codec_ac3::Eac3Config;
 use media_core::sample::{SamplePayload, SourceSpan};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ pub(super) enum FileAudio {
     Eac3(Arc<Eac3Config>),
     Flac(Arc<FlacConfig>),
     Alac(Arc<AlacConfig>),
+    Usac(Arc<UsacConfig>),
 }
 impl FileAudio {
     pub(super) fn sample_rate(&self) -> u32 {
@@ -25,13 +27,24 @@ impl FileAudio {
             Self::Eac3(c) => c.streams()[0].sample_rate(),
             Self::Flac(c) => c.format().sample_rate().get(),
             Self::Alac(c) => c.specific().sample_rate.get(),
+            Self::Usac(c) => c.frequency().hz(),
         }
     }
-    pub(super) fn channels(&self) -> u16 {
+    pub(super) fn channels(&self) -> Option<u16> {
         match self {
-            Self::Eac3(c) => c.streams()[0].channels().into(),
-            Self::Flac(c) => c.format().channels().into(),
-            Self::Alac(c) => c.specific().num_channels.get().into(),
+            Self::Eac3(c) => Some(c.streams()[0].channels().into()),
+            Self::Flac(c) => Some(c.format().channels().into()),
+            Self::Alac(c) => Some(c.specific().num_channels.get().into()),
+            Self::Usac(c) => c.output_channels().map(u16::from),
+        }
+    }
+
+    pub(super) fn preview_limit(&self) -> Option<crate::TrackCapabilityReason> {
+        match self {
+            Self::Usac(_) => Some(crate::TrackCapabilityReason::NoPreviewDecoder {
+                codec: self.codec(),
+            }),
+            _ => codecs::audio_context_limit(self.sample_rate()),
         }
     }
 
@@ -40,6 +53,7 @@ impl FileAudio {
             Self::Eac3(_) => codecs::EAC3,
             Self::Flac(_) => codecs::FLAC,
             Self::Alac(_) => codecs::ALAC,
+            Self::Usac(_) => codecs::USAC,
         }
     }
 }
@@ -54,6 +68,7 @@ enum Packet {
         samples: u32,
         exceeded_limit: Option<u32>,
     },
+    Usac,
     UnsupportedAlac(AlacSampleError),
     UnconfirmedFlac,
 }
@@ -63,7 +78,7 @@ impl Packet {
         match self {
             Self::Eac3 { samples, .. } | Self::Alac { samples, .. } => Some(u64::from(*samples)),
             Self::Flac(frame) => Some(frame.count()),
-            Self::UnconfirmedFlac | Self::UnsupportedAlac(_) => None,
+            Self::UnconfirmedFlac | Self::UnsupportedAlac(_) | Self::Usac => None,
         }
     }
 
@@ -155,7 +170,7 @@ impl Track {
         let track = &mut draft.tracks[self.id.0 as usize];
         track.decoder_config = Some(raw.clone());
         track.sample_rate = Some(config.sample_rate());
-        track.channels = Some(config.channels());
+        track.channels = config.channels();
         draft
             .container_configs
             .mp4
@@ -212,6 +227,7 @@ impl Track {
         self.bind_file_audio(draft, bytes, &mut record, location, &config)?;
         self.seen_audio = true;
         let checked = match &config {
+            FileAudio::Usac(_) => Ok(Packet::Usac),
             FileAudio::Eac3(c) => crate::audio::eac3::packet(sample.raw.clone(), Some(c))
                 .map(|p| Packet::Eac3 {
                     samples: p.samples_per_channel(),
@@ -237,6 +253,16 @@ impl Track {
             },
         };
         record.audio_samples = match &checked {
+            // The container supplies the edit and clock, but no USAC frame
+            // parser has confirmed the coded packet's PCM extent.
+            Ok(Packet::Usac) => super::clip_samples(
+                clock,
+                rate,
+                edit.map_or(0..u128::MAX, |e| e.audio_interval(rate)),
+            )
+            .map(Mp4AudioSamples::Indexed)
+            .unwrap_or_default(),
+            Ok(Packet::UnsupportedAlac(_)) => Mp4AudioSamples::Unsupported,
             Ok(p) => match p.samples() {
                 Some(count) => {
                     let start = to_pcm(clock, rate, clock.dts.into());

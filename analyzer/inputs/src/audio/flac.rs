@@ -16,7 +16,7 @@ pub(super) const BINDING: Binding = Binding {
     independent: None,
     demuxed: None,
     install: |providers, binding| {
-        lossless::install(
+        file_audio::install(
             providers,
             binding,
             const {

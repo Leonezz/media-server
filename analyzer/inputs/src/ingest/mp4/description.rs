@@ -4,13 +4,19 @@
 use std::{ops::Range, sync::Arc};
 
 use super::{AlacConfig, FlacConfig, file_audio::FileAudio};
+use codec_aac::mpeg4_configuration::usac_specific_config::UsacConfig;
 use codec_ac3::Eac3Config;
 use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, Reason, reason, typed_causes, with_context};
 
 use codec_common::audio::AudioCodecCommon;
 use codec_common::video::VideoCodecCommon;
-use mp4_adapter::{errors::Mp4AdapterError, inventory::Mp4TrackCodec, track::DecodedTrackConfig};
+use mp4_adapter::{
+    demux::DescriptionAccess,
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+    inventory::Mp4TrackCodec,
+    track::DecodedTrackConfig,
+};
 use mp4_formats::boxes::{ColourType, HandlerType, SampleEntry, moov::DescriptionExtent};
 
 use crate::{CodecKind, VideoColor, codecs, video::Bindings};
@@ -46,7 +52,7 @@ pub(super) enum Local {
 }
 
 impl Mp4Description {
-    /// Valid for local playback without a transport or muxer configuration.
+    /// Valid for file analysis without a transport or muxer configuration.
     pub(crate) fn file_only(&self) -> bool {
         self.local.is_some()
     }
@@ -75,6 +81,12 @@ impl Mp4Description {
             _ => None,
         }
     }
+    pub fn usac_config(&self) -> Option<&UsacConfig> {
+        match self.file_audio()? {
+            FileAudio::Usac(config) => Some(config),
+            _ => None,
+        }
+    }
 
     /// Bounded initialization data for this exact sample description.
     pub(crate) fn av2_config(&self) -> Option<&mp4_formats::boxes::Av2CodecConfiguration> {
@@ -95,6 +107,7 @@ pub(super) fn map_inventory_codec(codec: &Mp4TrackCodec, video: Bindings) -> Cod
         Mp4TrackCodec::Vp8 => video.identify(VideoCodecCommon::VP8),
         Mp4TrackCodec::Vp9 => video.identify(VideoCodecCommon::VP9),
         Mp4TrackCodec::Aac => super::audio_codec(AudioCodecCommon::AAC),
+        Mp4TrackCodec::Usac => codecs::USAC,
         Mp4TrackCodec::Opus => super::audio_codec(AudioCodecCommon::OPUS),
         Mp4TrackCodec::MpegAudio => CodecKind::Unknown("MPEG Audio".to_owned()),
         Mp4TrackCodec::Ac3 => super::audio_codec(AudioCodecCommon::AC3),
@@ -306,11 +319,13 @@ pub(super) fn classify(
     entry: Option<&SampleEntry>,
     handler: Option<HandlerType>,
     decoded: Option<&DecodedTrackConfig>,
-    failure: Option<&Mp4AdapterError>,
+    access: Option<&Mp4AdapterResult<DescriptionAccess>>,
     video: Bindings,
 ) -> (CodecKind, Admission) {
     use Mp4DescriptionStatus as Status;
+    let failure = access.and_then(|result| result.as_ref().err());
     let codec = match (entry, decoded) {
+        _ if matches!(access, Some(Ok(DescriptionAccess::Usac(_)))) => codecs::USAC,
         (Some(SampleEntry::Eac3 { .. }), _) => codecs::EAC3,
         (Some(SampleEntry::Flac { .. }), _) => super::audio_codec(AudioCodecCommon::FLAC),
         _ if extent.format == mp4_formats::fourcc::FourCC::ALAC => codecs::ALAC,
@@ -352,6 +367,14 @@ pub(super) fn classify(
         ) =>
         {
             Status::Unsupported
+        }
+        Some(SampleEntry::Mp4a { .. })
+            if let Some(Ok(DescriptionAccess::Usac(config))) = access =>
+        {
+            return (
+                codec,
+                Admission::File(Ok(Local::Audio(FileAudio::Usac(config.clone())))),
+            );
         }
         Some(SampleEntry::Alac {
             audio,

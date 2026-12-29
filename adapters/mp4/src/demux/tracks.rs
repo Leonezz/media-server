@@ -1,6 +1,6 @@
 //! One selection and description state for indexed files and both streaming readers.
 mod inventory;
-pub use inventory::{InterpretedSample, SampleInterpreter};
+pub use inventory::{DescriptionAccess, InterpretedSample, SampleInterpreter};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -43,8 +43,8 @@ use crate::{
         normalize_timelines_with_floor, ticks_to_ns,
     },
     track::{
-        DecodedTrackConfig, build_stream_metadata, decode_sample_entry, decode_subtitle_entry,
-        supports_cmaf_audio_codec,
+        DecodedTrackConfig, ParsedSampleEntry, build_stream_metadata, decode_sample_entry,
+        decode_subtitle_entry, parse_sample_entry, supports_cmaf_audio_codec,
     },
 };
 
@@ -1428,7 +1428,10 @@ fn decode_track_stsd_entries(
         )));
     }
     (0..trak.mdia.minf.stbl.stsd.entries.len())
-        .map(|slot| decode_description(trak, desired_handler, slot, cenc_keys))
+        .map(|slot| {
+            let (parsed, info, key) = decode_description(trak, desired_handler, slot, cenc_keys)?;
+            Ok((parsed.into_media()?, info, key))
+        })
         .collect()
 }
 
@@ -1437,7 +1440,7 @@ fn decode_description(
     desired_handler: HandlerType,
     slot: usize,
     cenc_keys: &CencKeyRing,
-) -> Mp4AdapterResult<(DecodedTrackConfig, Option<CencTrackInfo>, Option<CencKey>)> {
+) -> Mp4AdapterResult<(ParsedSampleEntry, Option<CencTrackInfo>, Option<CencKey>)> {
     let id = trak.tkhd.track_id;
     let entry = &trak.mdia.minf.stbl.stsd.entries[slot];
     if !crate::inventory::local_data(trak, entry) {
@@ -1465,7 +1468,7 @@ fn decode_description(
         (None, None, None)
     };
     let target = effective_entry.as_ref().unwrap_or(entry);
-    let decoded = match decode_sample_entry(target) {
+    let decoded = match parse_sample_entry(target) {
         Err(
             error @ (Mp4AdapterError::UnsupportedAudioObjectType { .. }
             | Mp4AdapterError::UnsupportedEsdsObjectType { .. }),
@@ -1481,10 +1484,10 @@ fn decode_description(
             trak.mdia.hdlr.handler_type
         )));
     }
-    if let DecodedTrackConfig::Audio {
+    if let ParsedSampleEntry::Media(DecodedTrackConfig::Audio {
         config: AudioConfig::Ac3(ac3),
         ..
-    } = &decoded
+    }) = &decoded
         && ac3.sample_rate() != trak.mdia.mdhd.timescale.get()
     {
         return Err(Mp4AdapterError::AudioRateMismatch {

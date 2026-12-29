@@ -47,6 +47,8 @@ pub const FLAC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Fla
 pub const FLAC: CodecKind = CodecKind::known(FLAC_ID, "FLAC");
 pub const ALAC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Alac");
 pub const ALAC: CodecKind = CodecKind::known(ALAC_ID, "ALAC");
+pub const USAC_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Usac");
+pub const USAC: CodecKind = CodecKind::known(USAC_ID, "USAC");
 
 pub const G711_PCMU_ID: analyzer_core::CodecId = analyzer_core::CodecId::literal("Pcmu");
 pub const G711_PCMU: CodecKind = CodecKind::known(G711_PCMU_ID, "G.711 PCMU");

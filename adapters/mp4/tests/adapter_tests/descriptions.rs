@@ -698,12 +698,12 @@ fn essential_groups_keep_track_metadata_but_prevent_selection_and_interpretation
     });
     let (_, raw) = extract_top_level_boxes(&init).remove(1);
     let movie = MovieBox::decode_exact(raw.clone()).unwrap();
-    let (reader, failures) = SampleInterpreter::new(&movie, &movie.tracks[0], &raw, 8);
+    let (reader, access) = SampleInterpreter::new(&movie, &movie.tracks[0], &raw, 8);
     assert!(reader.initial_configuration().is_none());
     assert!(reader.description(1).is_none() && reader.description(2).is_none());
-    assert!(failures.iter().all(|failure| matches!(
-        failure,
-        Some(Mp4AdapterError::UnsupportedEssentialGroup { track_id: 1, grouping_type })
+    assert!(access.iter().all(|slot| matches!(
+        slot,
+        Err(Mp4AdapterError::UnsupportedEssentialGroup { track_id: 1, grouping_type })
             if *grouping_type == FourCC(*b"extn")
     )));
     assert!(reader.record(1).is_some());

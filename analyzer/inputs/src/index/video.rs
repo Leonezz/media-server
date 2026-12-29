@@ -11,16 +11,14 @@ use analyzer_core::{
 };
 use imbl::HashMap;
 
-/// The track summary covers every configuration observed so far. Only a
-/// restriction derived from selected parameters may be refined per picture.
-pub fn record_preview_compatible(
+/// A track-wide HEVC restriction can be refined using the parameter sets
+/// selected by an individual picture.
+pub(super) fn record_preview_compatible(
     session: &crate::AnalysisSession,
     frame: &crate::MediaFrame,
+    caps: &crate::TrackCapabilities,
 ) -> bool {
     use crate::{DecoderParameters, index::BuiltinSession};
-    let Some(caps) = session.track_capabilities(frame.track_id) else {
-        return true;
-    };
     if frame.codec == crate::codecs::HEVC
         && caps.indexed
         && caps.demux_supported

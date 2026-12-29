@@ -344,11 +344,11 @@ impl Mp4Stream {
             let track_id = item.header.as_ref().map(|h| h.track_id);
             let mut descriptions = Vec::with_capacity(item.entries.len());
             let trak = item.movie_index.map(|i| &movie.tracks[i]);
-            let (reader, failures) = match trak {
+            let (reader, access) = match trak {
                 Some(track) => {
-                    let (reader, errors) =
+                    let (reader, slots) =
                         SampleInterpreter::new(&movie, track, &payload, header_size);
-                    (Some(reader), errors)
+                    (Some(reader), slots)
                 }
                 None => (None, Vec::new()),
             };
@@ -360,7 +360,7 @@ impl Mp4Stream {
                     entry,
                     trak.map(|t| t.mdia.hdlr.handler_type),
                     reader.as_ref().and_then(|r| r.description(index)),
-                    failures.get(slot).and_then(Option::as_ref),
+                    access.get(slot),
                     draft.container_configs.video,
                 );
                 let (status, local, local_error) = match admission {
@@ -388,7 +388,12 @@ impl Mp4Stream {
                         .as_ref()
                         .map(reason)
                         .or_else(|| local_error.as_ref().map(reason))
-                        .or_else(|| failures.get(slot).and_then(Option::as_ref).map(reason))
+                        .or_else(|| {
+                            access
+                                .get(slot)
+                                .and_then(|result| result.as_ref().err())
+                                .map(reason)
+                        })
                         .unwrap_or_default();
                     issue(
                         draft,
@@ -508,7 +513,7 @@ impl Mp4Stream {
                 });
                 if let Some(cfg) = desc.file_audio() {
                     track.sample_rate = Some(cfg.sample_rate());
-                    track.channels = Some(cfg.channels());
+                    track.channels = cfg.channels();
                 }
             }
             draft.tracks.push(track);

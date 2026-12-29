@@ -51,7 +51,10 @@ pub enum Mp4AudioSamples {
     #[default]
     Unspecified,
     Indexed(Range<usize>),
+    /// A damaged or unconfirmed packet still permits a decode attempt.
     Unavailable,
+    /// A recognized coding tool precludes this packet's reconstruction.
+    Unsupported,
 }
 
 /// A captured configuration or sample. Presentation time includes the demuxer's
@@ -105,7 +108,7 @@ impl Mp4Record {
         match &self.audio_samples {
             Mp4AudioSamples::Unspecified => None,
             Mp4AudioSamples::Indexed(range) => Some(range.clone()),
-            Mp4AudioSamples::Unavailable => Some(0..0),
+            Mp4AudioSamples::Unavailable | Mp4AudioSamples::Unsupported => Some(0..0),
         }
     }
 
@@ -165,6 +168,17 @@ impl Configuration {
     }
 }
 
+fn configuration_limit(
+    video: video::Bindings,
+    codec: &CodecKind,
+    config: Option<&Configuration>,
+) -> Option<crate::TrackCapabilityReason> {
+    match config {
+        Some(Configuration::FileAudio(file)) if file.codec() == *codec => file.preview_limit(),
+        _ => crate::codecs::preview_limit(video, codec, config.and_then(Configuration::transport)),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
@@ -212,6 +226,22 @@ pub(crate) fn cenc_sample(
 impl Mp4Records {
     // Use the configuration bound to this sample, including when replaying
     // a realigned capture. The current track may have changed descriptions.
+    pub(crate) fn audio_preview_compatible(
+        &self,
+        frame: &MediaFrame,
+        video: video::Bindings,
+    ) -> bool {
+        let Some(record) = self.frames.get(&frame.id) else {
+            return false;
+        };
+        let Some(config) = record.config.and_then(|id| self.configs.get(&id)) else {
+            return false;
+        };
+        record.status == Mp4DescriptionStatus::Supported
+            && record.audio_samples != Mp4AudioSamples::Unsupported
+            && configuration_limit(video, &frame.codec, Some(config)).is_none()
+    }
+
     fn audio_clock(&self, sample: &Mp4Record) -> Option<(&AudioConfig, u32)> {
         let Encoded::AudioConfig {
             audio_format,
@@ -230,7 +260,21 @@ impl Mp4Records {
         output_rate: u32,
     ) -> Option<Range<usize>> {
         let sample = self.frames.get(&id)?;
-        if output_rate == 0 || sample.audio_samples != Mp4AudioSamples::Unavailable {
+        if !matches!(
+            sample.audio_samples,
+            Mp4AudioSamples::Unavailable | Mp4AudioSamples::Unsupported
+        ) {
+            return None;
+        }
+        self.container_audio_samples(sample, output_rate)
+    }
+
+    fn container_audio_samples(
+        &self,
+        sample: &Mp4Record,
+        output_rate: u32,
+    ) -> Option<Range<usize>> {
+        if output_rate == 0 {
             return None;
         }
         let window = self
@@ -248,6 +292,14 @@ impl Mp4Records {
         if let Some(Configuration::FileAudio(config)) =
             sample.config.and_then(|id| self.configs.get(&id))
         {
+            if output_rate == config.sample_rate() {
+                return Some(indexed);
+            }
+            if let FileAudio::Usac(_) = config {
+                // No decoded extent. Use the original ticks once, preserving
+                // an open edit even when the output clock is different.
+                return self.container_audio_samples(sample, output_rate);
+            }
             let rate = NonZeroU32::new(config.sample_rate())?;
             let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
             return Some(scale(indexed.start)?..scale(indexed.end)?);
@@ -965,16 +1017,8 @@ impl Track {
             capabilities.syntax_inspectable = true;
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
-                capabilities.reason = match config {
-                    Some(Configuration::FileAudio(file)) if file.codec() == indexed.codec => {
-                        crate::codecs::audio_context_limit(file.sample_rate())
-                    }
-                    _ => crate::codecs::preview_limit(
-                        draft.container_configs.video,
-                        &indexed.codec,
-                        config.and_then(Configuration::transport),
-                    ),
-                };
+                capabilities.reason =
+                    configuration_limit(draft.container_configs.video, &indexed.codec, config);
             }
             capabilities.indexed = true;
             capabilities.preview_compatible =

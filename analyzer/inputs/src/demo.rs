@@ -450,34 +450,19 @@ pub fn build_three_track_large_ctts_mp4(ctts_count: usize) -> (Bytes, usize) {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Bytes, usize) {
-    use std::num::NonZeroU32;
-
-    use mp4_formats::mp4_box::Mp4Box;
+fn demo_mp4_audio_track(track_id: u32, samples: u32) -> mp4_formats::boxes::TrackBox {
     use mp4_formats::{
         boxes::{
-            AudioSampleEntryHeader, AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox,
-            CttsEntries, CttsEntryV1, FileTypeBox, HandlerBox, MediaBox, MediaDataBox,
-            MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox, SampleDescriptionBox,
-            SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox,
-            StscEntry, SttsEntry, TimeToSampleBox, TrackBox, TrackHeaderBox,
-            VisualSampleEntryHeader, VisualSampleExtensions,
+            AudioSampleEntryHeader, ChunkOffsetBox, HandlerBox, MediaBox, MediaHeaderBox,
+            MediaInformationBox, SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleSizeMode,
+            SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry, TimeToSampleBox, TrackBox,
+            TrackHeaderBox,
         },
         descriptors::EsdsBox,
-        fourcc::FourCC,
-        header::{FullBoxHeader, encode_box},
+        header::FullBoxHeader,
     };
-    use wire_codec::WireInspect;
-    let ftyp = encode_box(
-        FourCC::FTYP,
-        &FileTypeBox {
-            major_brand: FourCC::ISOM,
-            minor_version: 512,
-            compatible_brands: vec![FourCC::ISOM],
-        },
-    )
-    .unwrap();
-    let make_audio = |track_id: u32, samples: u32| TrackBox {
+    use std::num::NonZeroU32;
+    TrackBox {
         tkhd: TrackHeaderBox::default_audio(track_id, 2000),
         tref: None,
         edts: None,
@@ -544,7 +529,118 @@ pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Byt
         },
         udta: None,
         meta: None,
+    }
+}
+
+/// Two active mp4a descriptions. Only the AAC-LC chunk has a decoder.
+/// It contains silence followed by a missing packet in the same configuration.
+#[cfg(feature = "test-support")]
+pub fn build_switching_audio_mp4(usac_first: bool) -> Bytes {
+    use mp4_formats::{
+        boxes::{
+            AudioSampleEntryHeader, FileTypeBox, MovieBox, MovieHeaderBox, SampleEntry,
+            SampleSizeMode, StscEntry,
+        },
+        descriptors::EsdsBox,
+        fourcc::FourCC,
+        header::{encode_box, encode_raw_box},
     };
+    use std::num::NonZeroU32;
+    let mut track = demo_mp4_audio_track(1, 3);
+    let table = &mut track.mdia.minf.stbl;
+    // exhale, 48 kHz stereo. Only the leading USAC bits are inspected.
+    let usac = SampleEntry::Mp4a {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        esds: EsdsBox::from_aac_audio_specific_config(
+            1,
+            Bytes::from_static(&[
+                0xf9, 0x46, 0x43, 0x22, 0x1c, 0xc0, 0x58, 0x52, 0x00, 0x20, 0x00, 0xa4, 0x58, 0x44,
+                0x00, 0xb8, 0x00,
+            ]),
+            128_000,
+        ),
+        btrt: None,
+        chnl: None,
+    };
+    table.stsd.entries.insert(usize::from(!usac_first), usac);
+    let ftyp = encode_box(
+        FourCC::FTYP,
+        &FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 512,
+            compatible_brands: vec![FourCC::ISOM],
+        },
+    )
+    .unwrap();
+    let mut payload = Vec::new();
+    let mut sizes = Vec::new();
+    let aac: &[&[u8]] = &[&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c], &[]];
+    let usac: &[&[u8]] = &[&[0x80]];
+    let chunks = if usac_first { [usac, aac] } else { [aac, usac] };
+    table.stsc.entries.clear();
+    table.stco.offsets.clear();
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let slot = NonZeroU32::new(i as u32 + 1).unwrap();
+        table.stsc.entries.push(StscEntry {
+            first_chunk: slot,
+            samples_per_chunk: chunk.len() as u32,
+            sample_description_index: slot,
+        });
+        table
+            .stco
+            .offsets
+            .push((ftyp.len() + 8 + payload.len()) as u64);
+        for sample in chunk {
+            sizes.push(sample.len() as u32);
+            payload.extend_from_slice(sample);
+        }
+    }
+    table.stsz.mode = SampleSizeMode::Variable(sizes);
+    // Keep even a final zero-size sample strictly inside mdat.
+    payload.push(0);
+    let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
+    let moov = encode_box(
+        FourCC::MOOV,
+        &MovieBox {
+            mvhd: MovieHeaderBox::default(),
+            tracks: vec![track],
+            mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
+        },
+    )
+    .unwrap();
+    Bytes::from([ftyp, mdat, moov].concat())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Bytes, usize) {
+    use std::num::NonZeroU32;
+
+    use mp4_formats::mp4_box::Mp4Box;
+    use mp4_formats::{
+        boxes::{
+            AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox, CttsEntries, CttsEntryV1,
+            FileTypeBox, HandlerBox, MediaBox, MediaDataBox, MediaHeaderBox, MediaInformationBox,
+            MovieBox, MovieHeaderBox, SampleDescriptionBox, SampleEntry, SampleSizeBox,
+            SampleSizeMode, SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry,
+            TimeToSampleBox, TrackBox, TrackHeaderBox, VisualSampleEntryHeader,
+            VisualSampleExtensions,
+        },
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box},
+    };
+    use wire_codec::WireInspect;
+    let ftyp = encode_box(
+        FourCC::FTYP,
+        &FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 512,
+            compatible_brands: vec![FourCC::ISOM],
+        },
+    )
+    .unwrap();
     let mut moov = MovieBox {
         mvhd: MovieHeaderBox {
             duration: 2000,
@@ -632,8 +728,8 @@ pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Byt
                 udta: None,
                 meta: None,
             },
-            make_audio(2, audio_count),
-            make_audio(3, 1),
+            demo_mp4_audio_track(2, audio_count),
+            demo_mp4_audio_track(3, 1),
         ],
         mvex: None,
         udta: None,

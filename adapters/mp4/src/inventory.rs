@@ -20,7 +20,7 @@ use crate::{
     demux::Mp4DemuxConfig,
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::{MAX_FILE_FRAGMENT_SAMPLES, decode_moof},
-    track::{DecodedTrackConfig, decode_sample_entry},
+    track::{DecodedTrackConfig, ParsedSampleEntry, parse_sample_entry},
 };
 
 /// Coarse handler classification used by the inventory without misclassifying unknown handlers.
@@ -75,6 +75,7 @@ pub enum Mp4TrackCodec {
     Vp8,
     Vp9,
     Aac,
+    Usac,
     Opus,
     /// MPEG-1 or MPEG-2 Audio. Only the elementary stream can confirm its layer.
     MpegAudio,
@@ -393,7 +394,7 @@ fn inventory_single_track(
     let primary = primary_sample_entry(moov, trak);
     let sample_entry_fourcc = primary.map(|entry| *entry.format().as_bytes());
     let esds_object_type_indication = primary.and_then(extract_esds_oti);
-    let primary_decoded = primary.map(decode_sample_entry);
+    let primary_decoded = primary.map(parse_sample_entry);
     let codec = primary.map_or_else(
         || Mp4TrackCodec::Unknown("Unknown".to_owned()),
         |entry| classify_sample_entry_codec(entry, primary_decoded.as_ref()),
@@ -515,7 +516,7 @@ fn extract_esds_oti(entry: &SampleEntry) -> Option<u8> {
 
 fn classify_sample_entry_codec(
     entry: &SampleEntry,
-    decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
+    decoded: Option<&Mp4AdapterResult<ParsedSampleEntry>>,
 ) -> Mp4TrackCodec {
     match entry {
         SampleEntry::ProRes { .. } => Mp4TrackCodec::ProRes,
@@ -541,7 +542,8 @@ fn classify_sample_entry_codec(
                 Mp4TrackCodec::MpegAudio
             }
             Some(oti) if oti.may_contain_aac() => match decoded {
-                Some(Ok(_)) => Mp4TrackCodec::Aac,
+                Some(Ok(ParsedSampleEntry::Media(_))) => Mp4TrackCodec::Aac,
+                Some(Ok(ParsedSampleEntry::Usac(_))) => Mp4TrackCodec::Usac,
                 Some(Err(Mp4AdapterError::UnsupportedAudioObjectType { aot })) => {
                     Mp4TrackCodec::Unknown(format!("MPEG-4 Audio (AOT {aot})"))
                 }
@@ -629,9 +631,10 @@ fn extract_dimensions(
     kind: Mp4TrackKind,
     trak: &TrackBox,
     primary: Option<&SampleEntry>,
-    primary_decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
+    primary_decoded: Option<&Mp4AdapterResult<ParsedSampleEntry>>,
 ) -> (Option<u32>, Option<u32>) {
-    if let Some(Ok(DecodedTrackConfig::Video { width, height, .. })) = primary_decoded
+    if let Some(Ok(ParsedSampleEntry::Media(DecodedTrackConfig::Video { width, height, .. }))) =
+        primary_decoded
         && (width.is_some() || height.is_some())
     {
         return (*width, *height);
@@ -656,9 +659,17 @@ fn extract_dimensions(
 
 fn extract_audio_properties(
     primary: Option<&SampleEntry>,
-    primary_decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
+    primary_decoded: Option<&Mp4AdapterResult<ParsedSampleEntry>>,
 ) -> (Option<u32>, Option<u16>) {
-    if let Some(Ok(DecodedTrackConfig::Audio { format, .. })) = primary_decoded {
+    if let Some(Ok(ParsedSampleEntry::Usac(config))) = primary_decoded {
+        return (
+            Some(config.frequency().hz()),
+            config.output_channels().map(u16::from),
+        );
+    }
+    if let Some(Ok(ParsedSampleEntry::Media(DecodedTrackConfig::Audio { format, .. }))) =
+        primary_decoded
+    {
         return (
             Some(format.sample_rate.as_hz()),
             Some(u16::from(format.channels.count())),
@@ -740,7 +751,7 @@ fn classify_capability(
     handler_cc: FourCC,
     entries: &[SampleEntry],
     primary: Option<&SampleEntry>,
-    primary_decoded: Option<&crate::errors::Mp4AdapterResult<DecodedTrackConfig>>,
+    primary_decoded: Option<&Mp4AdapterResult<ParsedSampleEntry>>,
     encrypted_entry: Option<&SampleEntry>,
     sample_count: u32,
     is_fragmented: bool,
@@ -781,18 +792,13 @@ fn classify_capability(
 
     for entry in entries {
         let owned;
-        let result = if std::ptr::eq(entry, primary_entry) {
-            match primary_decoded {
-                Some(res) => res,
-                None => {
-                    owned = decode_sample_entry(entry);
-                    &owned
-                }
-            }
-        } else {
-            owned = decode_sample_entry(entry);
-            &owned
-        };
+        let result =
+            if let Some(decoded) = primary_decoded.filter(|_| std::ptr::eq(entry, primary_entry)) {
+                decoded
+            } else {
+                owned = parse_sample_entry(entry);
+                &owned
+            };
         match result {
             Ok(decoded) => {
                 if !decoded.matches_handler(handler) {
@@ -801,6 +807,14 @@ fn classify_capability(
                         Some(Mp4TrackCapabilityReason::HandlerSampleEntryMismatch {
                             handler: handler_cc,
                             sample_entry: entry.format(),
+                        }),
+                    );
+                }
+                if let ParsedSampleEntry::Usac(_) = decoded {
+                    return (
+                        false,
+                        Some(Mp4TrackCapabilityReason::UnsupportedSampleEntry {
+                            fourcc: entry.format(),
                         }),
                     );
                 }
