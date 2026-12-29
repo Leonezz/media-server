@@ -57,6 +57,12 @@ pub struct AudioPreRoll {
 }
 
 impl AudioPreRoll {
+    /// Repeating the active decoder configuration is a normal random
+    /// access point. Only a different value replaces the input binding.
+    pub(super) fn replacement_for(&self, input: &UsacConfig) -> Option<&EmbeddedConfig> {
+        self.config.as_ref().filter(|config| &config.value != input)
+    }
+
     fn read_config(b: &mut impl MsbBitCursor) -> AACCodecResult<UsacConfig> {
         let config = UsacConfig::decode_traced_bits(b)?;
         let tail = b.available_bits_up_to(MAX_ASC_PADDING + 1);

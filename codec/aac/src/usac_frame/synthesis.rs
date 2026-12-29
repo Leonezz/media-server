@@ -105,9 +105,7 @@ impl UsacFrame {
                 });
             }
             PreRoll::Complete(roll) => {
-                if let Some(config) = &roll.config
-                    && &config.value != context.config
-                {
+                if let Some(config) = roll.replacement_for(context.config) {
                     return Err(SynthesisLimit::Unsupported {
                         bit: config.bits.start,
                         tool: UnsupportedTool::ConfigurationChange,

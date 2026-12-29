@@ -190,6 +190,11 @@ impl<'a> FrameContext<'a> {
         self.previous.is_some_and(Reference::complete)
     }
 
+    pub(super) fn replaces_config(self, first: Option<&FrameElement>) -> bool {
+        matches!(Extension::pre_roll(first), PreRoll::Complete(roll)
+            if roll.replacement_for(self.config).is_some())
+    }
+
     pub(super) fn after_first(self, first: Option<&'a FrameElement>) -> Self {
         match Extension::pre_roll(first) {
             PreRoll::Absent => self,
@@ -200,7 +205,7 @@ impl<'a> FrameContext<'a> {
                 // They are still parsed on their own cold history.
                 if self.has_complete_history()
                     && !roll.apply_crossfade
-                    && roll.config.as_ref().is_none_or(|c| &c.value == self.config)
+                    && roll.replacement_for(self.config).is_none()
                 {
                     return self;
                 }
@@ -379,6 +384,11 @@ impl UsacFrame {
     // when its payload replaces the layout for the rest of this AU.
     pub(super) fn matches_context(&self, context: FrameContext<'_>) -> bool {
         let first = self.elements.first();
+        match (&self.replaced_layout, context.replaces_config(first)) {
+            (None, false) => {}
+            (Some(input), true) if input.matches(context.config) => {}
+            _ => return false,
+        }
         first
             .zip(context.config.elements().first())
             .is_some_and(|(entry, slot)| entry.matches_slot(slot))
@@ -388,9 +398,7 @@ impl UsacFrame {
     fn compatible_with(&self, config: &UsacConfig) -> bool {
         match Extension::pre_roll(self.elements.first()) {
             PreRoll::Fragment => false,
-            PreRoll::Complete(roll) if roll.config.as_ref().is_some_and(|c| &c.value != config) => {
-                false
-            }
+            PreRoll::Complete(roll) if roll.replacement_for(config).is_some() => false,
             _ => self.matches_layout(config),
         }
     }

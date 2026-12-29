@@ -517,6 +517,51 @@ fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
 }
 
 #[test]
+fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
+    // Same leading pre-roll slot. The payload contains the 48 kHz
+    // configuration and one complete independent FD child.
+    let bytes = &[
+        0xc1, 0xca, 0x32, 0x11, 0xcc, 0, 0, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
+    ];
+    let old = &[0x21, 0x08, 0xe6, 0, 0][..]; // 44.1 kHz
+    let input = UsacConfig::decode_exact(old).unwrap();
+    let repeated = UsacConfig::decode_exact(ROLL_MONO).unwrap();
+    let (switched, _) = checked(old, bytes);
+    let (unchanged, _) = checked(ROLL_MONO, bytes);
+    assert!(matches!(
+        switched.fd_priming(FrameContext::new(&input)),
+        Err(SynthesisLimit::Unsupported {
+            tool: UnsupportedTool::ConfigurationChange,
+            ..
+        })
+    ));
+    assert_eq!(
+        unchanged
+            .fd_priming(FrameContext::new(&repeated))
+            .unwrap()
+            .len(),
+        1
+    );
+    for (frame, wrong) in [
+        (&switched, &repeated),
+        (&unchanged, &input),
+        (
+            &unchanged,
+            &UsacConfig::decode_exact(&[0x19, 8, 0xe6, 8, 0][..]).unwrap(),
+        ),
+        (
+            &unchanged,
+            &UsacConfig::decode_exact(&[0x1b, 8, 0xe6, 0, 0x55, 0x90][..]).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            frame.fd_priming(FrameContext::new(wrong)),
+            Err(SynthesisLimit::Layout)
+        );
+    }
+}
+
+#[test]
 fn only_contributing_pre_roll_children_restrict_fd_synthesis() {
     let config = UsacConfig::decode_exact(ROLL_MONO).unwrap();
     let (first, _) = checked(ROLL_MONO, ROLL_FIRST);
