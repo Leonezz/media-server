@@ -1,6 +1,6 @@
 //! ISO/IEC 14496-2 §§6.2.6, 6.3.6. A transmitted CBP bit selects
 //! texture. A separately coded DC still occurs in an unmarked block.
-use super::QUANT_BITS;
+use super::{BLOCKS, LUMA, QUANT_BITS};
 use crate::{
     VideoError, VideoResult,
     codepoint::codebook,
@@ -13,8 +13,6 @@ use crate::{
 use std::{borrow::Cow, fmt, num::NonZeroU8};
 use wire_codec::{BitCursor, BitInspectWith, InspectLabel, SyntaxValue, VlcTable, WireSchema};
 
-const LUMA: usize = 4;
-const BLOCKS: usize = LUMA + 2;
 const MAX_QUANT: u8 = (1 << QUANT_BITS) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]

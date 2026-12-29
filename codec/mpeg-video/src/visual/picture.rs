@@ -5,7 +5,7 @@ mod macroblock;
 mod packet;
 
 use super::{
-    CodingType, Layer, Plane, StartCode,
+    CodedPlane, CodingType, Layer, Plane, StartCode, Tools,
     codes::ChromaFormat,
     layer::{DIMENSION_BITS, QUANT_BITS},
     plane,
@@ -26,7 +26,9 @@ pub use macroblock::{Dquant, Macroblock, MacroblockType};
 pub use packet::{HeaderExtension, PacketHeader, VideoPacket};
 
 const MAX_DIMENSION: u16 = (1 << DIMENSION_BITS) - 1;
-const SAMPLE_BITS: u8 = 8;
+pub(super) const SAMPLE_BITS: u8 = 8;
+const LUMA: usize = 4;
+pub(super) const BLOCKS: usize = LUMA + 2;
 
 /// Checked syntax of a non-scalable, rectangular, combined (non-partitioned)
 /// layer. No decoder state or reference images are retained here.
@@ -40,6 +42,12 @@ pub struct Combined {
 impl TryFrom<&Layer> for Combined {
     type Error = VideoError;
     fn try_from(layer: &Layer) -> VideoResult<Self> {
+        Self::prepare(layer).map(|(layout, _)| layout)
+    }
+}
+
+impl Combined {
+    pub(super) fn prepare(layer: &Layer) -> VideoResult<(Self, &Tools)> {
         let rect = layer
             .rectangular()
             .map_err(|reason| VideoError::DeferredLayer { reason })?;
@@ -74,14 +82,16 @@ impl TryFrom<&Layer> for Combined {
         if height > MAX_DIMENSION {
             return Err(invalid("video_object_layer_height", height));
         }
-        Ok(Self {
-            layout,
-            size: (width, height),
-            resync: !rect.resilience.resync_marker_disable,
-        })
+        Ok((
+            Self {
+                layout,
+                size: (width, height),
+                resync: !rect.resilience.resync_marker_disable,
+            },
+            rect.tools,
+        ))
     }
-}
-impl Combined {
+
     pub fn dimensions(self) -> (u16, u16) {
         self.size
     }
@@ -148,6 +158,34 @@ impl WireInspectWith<Combined> for Picture {
     type Error = VideoError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: Combined) -> VideoResult<Self> {
+        let mut collect = packet::Collector::default();
+        let header = Self::read_into(c, ctx, &mut collect)?;
+        Ok(Self {
+            header,
+            packets: collect.packets,
+        })
+    }
+}
+
+/// A syntax inspection retains all packets. A pixel decoder consumes each
+/// macroblock immediately and commits only a complete, exact VOP.
+pub(super) trait Texture {
+    fn macroblock(
+        &mut self,
+        coded: &CodedPlane,
+        packet_start: u32,
+        index: u32,
+        mb: Macroblock,
+    ) -> VideoResult<()>;
+    fn end_packet(&mut self, _header: Option<PacketHeader>) {}
+}
+
+impl Picture {
+    pub(super) fn read_into(
+        c: &mut impl ByteCursor,
+        ctx: Combined,
+        texture: &mut impl Texture,
+    ) -> VideoResult<Plane> {
         let f = Self::F;
         start::prefix(c, f.start_code_prefix)?;
         c.try_map_u8(f.vop_start_code, |value| {
@@ -158,17 +196,13 @@ impl WireInspectWith<Combined> for Picture {
         })?;
         let size = start::payload_bytes(c)?;
         let end = (start::HEADER_BYTES + size) * 8;
-        let (header, packets) = c.msb_bits(f.video_object_plane, size, |b| {
+        c.msb_bits(f.video_object_plane, size, |b| {
             Plane::read_with(b, ctx.layout, end, |b, prefix, coded| {
                 if prefix.coding != CodingType::Intra {
                     return Err(unsupported("vop_coding_type", u8::from(prefix.coding)));
                 }
-                packet::read(b, ctx, prefix, coded)
+                packet::read(b, ctx, prefix, coded, texture)
             })
-        })?;
-        Ok(Self {
-            header,
-            packets: packets.unwrap_or_default(),
         })
     }
 }

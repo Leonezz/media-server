@@ -1,6 +1,6 @@
 //! A resynchronisation marker starts a fresh packet. It never licenses
 //! skipping, overwriting or synthesising missing macroblocks.
-use super::{Combined, Macroblock, Picture, QUANT_BITS};
+use super::{Combined, Macroblock, Picture, QUANT_BITS, Texture};
 use crate::{
     VideoError, VideoResult,
     error::invalid,
@@ -175,6 +175,26 @@ impl VideoPacket {
 }
 
 #[derive(Default)]
+pub(super) struct Collector {
+    pub(super) packets: Vec<VideoPacket>,
+    current: Vec<Macroblock>,
+}
+
+impl Texture for Collector {
+    fn macroblock(&mut self, _: &CodedPlane, _: u32, _: u32, mb: Macroblock) -> VideoResult<()> {
+        self.current.push(mb);
+        Ok(())
+    }
+
+    fn end_packet(&mut self, header: Option<PacketHeader>) {
+        self.packets.push(VideoPacket {
+            header,
+            macroblocks: std::mem::take(&mut self.current).into_boxed_slice(),
+        });
+    }
+}
+
+#[derive(Default)]
 struct Progress {
     next: u32,
     stuffing: usize,
@@ -212,7 +232,8 @@ impl Progress {
         b: &mut impl MsbLookahead,
         ctx: PacketContext,
         coded: &CodedPlane,
-    ) -> VideoResult<VideoPacket> {
+        texture: &mut impl Texture,
+    ) -> VideoResult<()> {
         let f = VideoPacket::F;
         let header = if self.next == 0 {
             None
@@ -224,7 +245,7 @@ impl Progress {
             None => NonZeroU8::try_from(coded.vop_quant)
                 .map_err(|_| invalid("vop_quant", coded.vop_quant.get()))?,
         };
-        let mut macroblocks = Vec::with_capacity(1);
+        let packet_start = self.next;
         self.skip_stuffing(b)?;
         loop {
             let index = self.next;
@@ -247,7 +268,7 @@ impl Progress {
                     frame!("mpeg_video.macroblock", index).with_reason(e.diagnostic())
                 })?;
             running = mb.quant();
-            macroblocks.push(mb);
+            texture.macroblock(coded, packet_start, index, mb)?;
             self.next += 1;
             self.skip_stuffing(b)?;
             if self.next == ctx.layer.count() {
@@ -259,10 +280,8 @@ impl Progress {
                 break;
             }
         }
-        Ok(VideoPacket {
-            header,
-            macroblocks: macroblocks.into_boxed_slice(),
-        })
+        texture.end_packet(header);
+        Ok(())
     }
 }
 
@@ -291,19 +310,20 @@ pub(super) fn read(
     layer: Combined,
     prefix: Prefix,
     coded: &CodedPlane,
-) -> VideoResult<Vec<VideoPacket>> {
+    texture: &mut impl Texture,
+) -> VideoResult<()> {
     let ctx = PacketContext {
         layer,
         prefix,
         threshold: coded.intra_dc_vlc_thr,
     };
     let mut progress = Progress::default();
-    let mut packets = Vec::new();
+    let mut packet = 0;
     while progress.next < layer.count() {
-        let packet = b.scope_indexed(Picture::F.video_packet, packets.len() as u32, |b| {
-            progress.read_packet(b, ctx, coded)
+        b.scope_indexed(Picture::F.video_packet, packet, |b| {
+            progress.read_packet(b, ctx, coded, texture)
         })?;
-        packets.push(packet);
+        packet += 1;
     }
-    Ok(packets)
+    Ok(())
 }

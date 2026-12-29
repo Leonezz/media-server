@@ -16,10 +16,10 @@ pub enum VideoError {
     #[error("MPEG video macroblock")]
     Macroblock,
     #[context]
-    #[error("MPEG-2 video block reconstruction")]
+    #[error("MPEG video block reconstruction")]
     Block,
     #[cfg(feature = "decode")]
-    #[error("MPEG-2 video decode cancelled")]
+    #[error("MPEG video decode cancelled")]
     Cancelled,
     #[cfg(feature = "decode")]
     #[error("MPEG-2 picture coverage expected macroblock {expected}, found {actual}")]

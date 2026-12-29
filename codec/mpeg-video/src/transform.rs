@@ -10,26 +10,31 @@ pub(crate) const ALTERNATE_VERTICAL: [usize; AREA] = [
     61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63,
 ];
 
-const COEFF_MAX: i32 = 2047;
-const COEFF_MIN: i32 = -2048;
-const QUANTISER_DIVISOR: i32 = 32;
+const COEFF_MAX: i64 = 2047;
+const COEFF_MIN: i64 = -2048;
 
-pub(crate) fn saturate(value: i32) -> i16 {
+pub(crate) fn saturate(value: i64) -> i16 {
     value.clamp(COEFF_MIN, COEFF_MAX) as i16
 }
 
-/// Matrix inverse quantisation for AC and non-intra DC. The scale is
-/// in 1/32 units (H.262 quantiser_scale). ISO/IEC 14496-2 matrix
-/// quantisation uses 1/16 units, so its 5-bit quant must be doubled.
-/// The largest MPEG-2 product is 4095 × 255 × 112. Use a wider product to cover
-/// a signed predicted level as well. Division truncates towards zero.
-pub(crate) fn weighted(level: i16, weight: u8, scale_32nds: u8, intra: bool) -> i16 {
+/// The scale factors in the two matrix quantisation equations have
+/// different units. Keep the choice at the coding standard boundary.
+#[derive(Clone, Copy)]
+pub(crate) enum MatrixScale {
+    Div32(u8),
+    Div16(u8),
+}
+
+/// Matrix inverse quantisation for AC and non-intra DC. Keep predicted
+/// levels wide through the product and truncate towards zero only once.
+pub(crate) fn weighted(level: i16, weight: u8, scale: MatrixScale, intra: bool) -> i16 {
+    let (scale, divisor) = match scale {
+        MatrixScale::Div32(s) => (s, 32),
+        MatrixScale::Div16(s) => (s, 16),
+    };
     let q = i64::from(level);
     let offset = if intra { 0 } else { q.signum() };
-    let value = (2 * q + offset) * i64::from(weight) * i64::from(scale_32nds)
-        / i64::from(QUANTISER_DIVISOR);
-    // Even the full i16 × u8 × u8 range fits in i32 after division.
-    saturate(value as i32)
+    saturate((2 * q + offset) * i64::from(weight) * i64::from(scale) / divisor)
 }
 
 /// Force an odd sum after saturation, changing only the final LSB.
@@ -55,7 +60,10 @@ mod tests {
         for quant in 1u8..=31 {
             for level in [-13i16, -1, 0, 1, 13] {
                 let expected = (2 * level + level.signum()) * 17 * i16::from(quant) / 16;
-                assert_eq!(weighted(level, 17, 2 * quant, false), expected);
+                assert_eq!(
+                    weighted(level, 17, MatrixScale::Div16(quant), false),
+                    expected
+                );
             }
         }
     }
@@ -70,7 +78,10 @@ mod tests {
             (i16::MAX, 255, 255, false, 2047),
             (i16::MIN, 255, 255, true, -2048),
         ] {
-            assert_eq!(weighted(level, weight, scale, intra), expected);
+            assert_eq!(
+                weighted(level, weight, MatrixScale::Div32(scale), intra),
+                expected
+            );
         }
     }
 }

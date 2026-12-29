@@ -1,3 +1,6 @@
+#[cfg(feature = "decode")]
+#[path = "visual/intra.rs"]
+mod intra;
 #[path = "visual/pictures.rs"]
 mod pictures;
 mod support;
