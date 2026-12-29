@@ -60,10 +60,6 @@ impl SbrSlot {
         }
     }
 
-    pub(super) fn has_mps(self) -> bool {
-        matches!(self, Self::Pair(_, stereo) if stereo != StereoConfig::Regular)
-    }
-
     fn stereo(self) -> bool {
         matches!(
             self,

@@ -21,7 +21,10 @@ fn fine_phase_reads_low_bits_after_unsigned_differences_and_coarse_omits_them() 
     let MpsCoding::Huffman(h) = &ipd(&frame).coding else {
         panic!()
     };
-    let v = &h.vectors[0];
+    let MpsDifferences::Singles(sets) = &h.differences else {
+        panic!()
+    };
+    let v = &sets[0];
     assert_eq!(v.huff_part0, Some(7));
     assert_eq!(
         v.singles.iter().map(MpsSingle::delta).collect::<Vec<_>>(),
@@ -53,7 +56,7 @@ fn fine_phase_reads_low_bits_after_unsigned_differences_and_coarse_omits_them() 
     let MpsCoding::Huffman(coarse) = &ipd(&frame).coding else {
         panic!()
     };
-    assert_eq!(h.vectors, coarse.vectors);
+    assert_eq!(h.differences, coarse.differences);
     assert!(coarse.bs_lsb.is_empty());
     assert!(t.find_by_path("bs_lsb").is_none());
     assert_eq!(spatial(&frame).bits, 95..146);
@@ -78,12 +81,23 @@ fn temporal_differences_use_the_phase_lav_order_and_preserve_packed_escape_value
     let MpsCoding::Huffman(h) = &ipd(&frame).coding else {
         panic!()
     };
-    let v = &h.vectors[0];
+    let MpsDifferences::FrequencyPairs(sets) = &h.differences else {
+        panic!()
+    };
+    let v = &sets[0];
     assert_eq!(v.diff_type, Direction::Time);
     assert_eq!(v.lav_idx, Some(0));
     assert_eq!(v.huff_part0, None);
-    assert_eq!(v.escape_pcm, [[6, -5], [0, -2], [5, 4], [-2, -3], [4, 7]]);
-    assert!(v.pairs.iter().all(|p| p.huff_2d == PairSymbol::Escape));
+    assert_eq!(
+        v.paired.escape_pcm,
+        [[6, -5], [0, -2], [5, 4], [-2, -3], [4, 7]]
+    );
+    assert!(
+        v.paired
+            .pairs
+            .iter()
+            .all(|p| p.huff_2d == PairSymbol::Escape)
+    );
     span(&t, "bs_independency_flag", 92, 93);
     span(&t, "direction[0].diff_type", 106, 107);
     span(&t, "lav_idx", 108, 109);
@@ -169,13 +183,61 @@ fn phase_pair_symmetry_only_exchanges_unequal_values() {
     let MpsCoding::Huffman(h) = &ipd(&frame).coding else {
         panic!()
     };
-    let v = &h.vectors[0];
-    assert_eq!(v.pairs[0].swap, None);
-    assert_eq!(v.pairs[1].huff_2d, PairSymbol::Values(7, 1));
-    assert_eq!(v.pairs[1].swap, Some(true));
-    assert_eq!(v.pairs[1].deltas(), Some([1, 7]));
-    assert!(v.pairs.iter().all(|p| p.negate.is_none()));
+    let MpsDifferences::FrequencyPairs(sets) = &h.differences else {
+        panic!()
+    };
+    let v = &sets[0];
+    assert_eq!(v.paired.pairs[0].swap, None);
+    assert_eq!(v.paired.pairs[1].huff_2d, PairSymbol::Values(7, 1));
+    assert_eq!(v.paired.pairs[1].swap, Some(true));
+    assert_eq!(v.paired.pairs[1].deltas(), Some([1, 7]));
+    assert!(v.paired.pairs.iter().all(|p| p.negate.is_none()));
     assert!(t.find_by_path("negate").is_none());
     span(&t, "pairs[1].swap", 116, 117);
     assert_eq!(spatial(&frame).bits, 95..140);
+}
+
+#[test]
+fn zero_bands_allow_default_and_coarse_pcm_reads_three_bits_per_value() {
+    let (frame, t) = checked(
+        &[0x1b, 0x10, 0x24, 0x59, 0x22, 1, 0x80, 0],
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+        ],
+    );
+    let data = &spatial(&frame).phase.as_ref().unwrap().ipd;
+    assert_eq!(data.bs_data_mode, [DataMode::Default]);
+    assert!(data.groups.is_empty());
+    span(&t, "ipd.set_mode[0].bs_data_mode", 101, 103);
+    let (frame, t) = checked(
+        PHASE,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xb3,
+            0x08, 0x00,
+        ],
+    );
+    let MpsCoding::Pcm(p) = &ipd(&frame).coding else {
+        panic!()
+    };
+    assert_eq!(p.pcm_value, [vec![1, 4, 1, 0, 0]]);
+    span(&t, "band[4].set[0].pcm_value", 120, 123);
+    assert!(t.find_by_path("bs_lsb").is_none());
+}
+#[test]
+fn phase_lav_one_uses_the_second_index() {
+    let (frame, t) = checked(
+        PHASE,
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x0c,
+            0x5d, 0xcd, 0xdf, 0x80,
+        ],
+    );
+    let MpsCoding::Huffman(h) = &ipd(&frame).coding else {
+        panic!()
+    };
+    let MpsDifferences::FrequencyPairs(v) = &h.differences else {
+        panic!()
+    };
+    assert_eq!(v[0].lav_idx, Some(1));
+    span(&t, "lav_idx", 109, 111);
 }

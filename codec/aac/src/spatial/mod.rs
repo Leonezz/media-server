@@ -5,11 +5,11 @@ mod entropy;
 mod parameters;
 mod temporal;
 
-pub use entropy::{Direction, Pair, PairSymbol, Scheme, Single, Vector};
-pub use parameters::{DataMode, Pcm, Stride};
+pub use entropy::{Direction, Pair, PairSequence, PairSymbol, Scheme, Single, TimePairs, Vector};
+pub use parameters::{DataMode, Framing, Pcm, Stride};
 pub(crate) use parameters::{Kind, Quantizer};
 pub(crate) use temporal::ShapeData;
-pub use temporal::{ShapeRun, TemporalData};
+pub use temporal::{ShapeRun, SmoothMode, Smoothing, TemporalData};
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireCodecError};
 
 /// LD-MPS is bounded by an AAC extension and maintains its own offsets.

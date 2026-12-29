@@ -24,16 +24,8 @@ impl Differential {
         paired: bool,
         allow_time: bool,
     ) -> Result<Self, DecodeError> {
-        use Direction::Frequency;
         let f = &Self::F;
-        let mut choose = |i| b.scope_indexed(f.direction, i, |b| Direction::read(b, r));
-        let mut directions = [Frequency; 2];
-        if paired || allow_time {
-            directions[0] = choose(0)?;
-        }
-        if paired && (allow_time || directions[0] == Frequency) {
-            directions[1] = choose(1)?;
-        }
+        let directions = Direction::read_group(b, r, f.direction, paired, allow_time)?;
         let coding_scheme = Scheme::read(b, r, f.coding_scheme)?;
         let mut vectors = Vec::with_capacity(1 + usize::from(paired));
         for (i, &direction) in directions[..=usize::from(paired)].iter().enumerate() {

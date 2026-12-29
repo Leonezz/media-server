@@ -8,15 +8,15 @@ mod shaping;
 use super::{DecodeError, ExtensionPayload, Input};
 use crate::raw_data_block::low_delay::Spatial;
 pub use crate::spatial::{
-    DataMode, Direction, Pair, PairSymbol, Pcm, Scheme, ShapeRun, Single, Stride, TemporalData,
-    Vector,
+    DataMode, Direction, Framing, Pair, PairSequence, PairSymbol, Pcm, Scheme, ShapeRun, Single,
+    SmoothMode, Smoothing, Stride, TemporalData, Vector,
 };
 use crate::spatial::{Kind, SpatialInput};
 pub use entropy::Differential;
 pub use parameters::{Encoding, Group, ParameterData};
 pub use prediction::BandIndices;
 pub(in crate::decode) use prediction::History;
-pub use shaping::{FrameTail, SmoothMode, Smoothing};
+pub use shaping::FrameTail;
 use std::ops::Range;
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireSchema};
 
@@ -76,14 +76,6 @@ pub enum Segment {
     Stop = 1,
     Start = 2,
     Complete = 3,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, InspectLabel)]
-#[inspect(table = "aac.ld_mps.framing", spec = media_standards::ISO_23003_2_2018, clause = "Annex B")]
-#[repr(u8)]
-pub enum Framing {
-    Fixed = 0,
-    Variable = 1,
 }
 
 /// Low-delay MPEG Surround ancillary data inside a single AAC extension.

@@ -150,8 +150,9 @@ impl Stride {
 impl Vector {
     fn differences(&self) -> impl Iterator<Item = i8> + '_ {
         // Escapes follow all the pairs on the wire, in order of occurrence.
-        let mut escaped = self.escape_pcm.iter();
-        self.pairs
+        let mut escaped = self.paired.escape_pcm.iter();
+        self.paired
+            .pairs
             .iter()
             .flat_map(move |pair| {
                 pair.deltas().unwrap_or_else(|| {
