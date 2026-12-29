@@ -1,7 +1,7 @@
 //! Normative Zero-I/O AV1 codec structures built on [`wire_codec`]:
 //! - **AV1 Bitstream Specification §5.3**: Open Bitstream Unit framing ([`obu::Av1ObuHeader`], [`obu::Av1ObuType`], [`obu::Av1Obu`], zero-copy [`obu::split_av1_obus`])
 //! - **AV1 Bitstream Specification §5.5**: [`seq::Av1SequenceHeader`], [`seq::Av1ColorConfig`], and temporal-unit keyframe inspection ([`seq::inspect_av1_obus`])
-//! - **AV1-ISOBMFF v1.2.0 §2.3 & §5**: [`av1c::Av1CodecConfigurationRecord`] (`av1C`) and [`av1c::Av01CodecStringParams`] (`av01.<profile>.<level><tier>.<bitDepth>...`)
+//! - **AV1-ISOBMFF v1.3.0 §2.3 & §5**: [`av1c::Av1CodecConfigurationRecord`] (`av1C`) and [`av1c::Av01CodecStringParams`] (`av01.<profile>.<level><tier>.<bitDepth>...`)
 
 pub mod av1c;
 #[cfg(feature = "decode")]
@@ -187,6 +187,202 @@ mod tests {
                 })
             );
             assert!(field.value_info().is_none());
+        }
+    }
+
+    #[test]
+    fn av01_omitted_tail_is_bt709_without_inventing_fields() {
+        use wire_codec::{SyntaxValue, TextInspect};
+
+        let short = "0.08M.08";
+        let report = Av01CodecStringParams::inspect_text(short);
+        let params = report.parsed.unwrap();
+        assert_eq!(params, short.parse().unwrap());
+        assert_eq!(params, "0.08M.08.0.110.01.01.01.0".parse().unwrap());
+        assert_eq!(params.to_string(), short);
+        assert_eq!(
+            params,
+            Av01CodecStringParams::try_from(&Av1CodecConfigurationRecord::default()).unwrap()
+        );
+        let explicit = "0.08M.08.0.110.02.02.02.0";
+        let full = Av01CodecStringParams::inspect_text(explicit);
+        let unspecified = full.parsed.unwrap();
+        assert_eq!(unspecified, explicit.parse().unwrap());
+        assert_eq!(unspecified.to_string(), explicit);
+        for (name, range, code) in [
+            ("mono_chrome", 9..10, 0),
+            ("subsampling_x", 11..12, 1),
+            ("subsampling_y", 12..13, 1),
+            ("chroma_sample_position", 13..14, 0),
+            ("color_primaries", 15..17, 2),
+            ("transfer_characteristics", 18..20, 2),
+            ("matrix_coefficients", 21..23, 2),
+            ("full_range", 24..25, 0),
+        ] {
+            assert!(report.tree.find_by_path(name).is_none());
+            let node = full.tree.find_by_path(name).unwrap();
+            assert_eq!(node.span.byte_range(), range);
+            assert_eq!(node.value, SyntaxValue::UInt(code));
+            assert_eq!(
+                full.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+    }
+
+    fn av1c_with_color(color: Av1ColorConfig) -> Av1CodecConfigurationRecord {
+        let mut seq = Av1SequenceHeader::parse_payload(&[0x18, 0, 0, 0x11]).unwrap();
+        seq.seq_level_idx_0 = Av1Level::LEVEL_4_0;
+        seq.color_config = color;
+        let record = Av1CodecConfigurationRecord::try_from(&seq).unwrap();
+        let parsed = record.parse_sequence_header().unwrap().unwrap();
+        assert_eq!(parsed.color_config, color);
+        record
+    }
+
+    #[test]
+    fn av01_sequence_color_defaults_apply_only_to_the_codec_string() {
+        for (present, range, suffix) in [
+            (false, false, "0.08M.08"),
+            (false, true, "0.08M.08.0.110.01.01.01.1"),
+            (true, false, "0.08M.08.0.110.02.02.02.0"),
+        ] {
+            let color = Av1ColorConfig {
+                color_description_present: present,
+                color_range: range,
+                ..Default::default()
+            };
+            assert_eq!(color.color_primaries.as_u8(), 2);
+            assert_eq!(color.transfer_characteristics.as_u8(), 2);
+            assert_eq!(color.matrix_coefficients.as_u8(), 2);
+            assert_eq!(
+                av1c_with_color(color).rfc6381_codec_suffix().unwrap(),
+                suffix
+            );
+        }
+    }
+
+    #[test]
+    fn av01_nclx_overrides_sequence_before_checking_decimal_width() {
+        let record = av1c_with_color(Av1ColorConfig {
+            color_description_present: true,
+            color_primaries: CicpColorPrimaries::try_from_u8(100).unwrap(),
+            ..Default::default()
+        });
+        assert!(matches!(
+            record.rfc6381_codec_suffix(),
+            Err(Av1CodecError::InvalidCodecParameter {
+                field: "colorPrimaries"
+            })
+        ));
+        let report = Av1CodecConfigurationRecord::inspect_bytes(record.encode_to_bytes().unwrap());
+        assert_eq!(report.parsed.unwrap(), record);
+        assert_eq!(
+            report.tree.find_by_path("rfc6381_codec").unwrap().value,
+            wire_codec::SyntaxValue::Incomplete
+        );
+        let params = Av01CodecStringParams::from_record_with_color(
+            &record,
+            CicpColorPrimaries::Bt2020,
+            CicpTransferCharacteristics::Pq,
+            CicpMatrixCoefficients::Bt2020Ncl,
+            true,
+        )
+        .unwrap();
+        assert_eq!(params.to_string(), "0.08M.08.0.110.09.16.09.1");
+    }
+
+    #[test]
+    fn av01_profile_checks_use_implicit_and_explicit_sampling() {
+        use wire_codec::TextInspect;
+
+        for (input, explicit) in [
+            ("1.08M.08", false),
+            ("0.08M.12", false),
+            ("0.08M.08.0.000.01.01.01.0", true),
+        ] {
+            let report = Av01CodecStringParams::inspect_text(input);
+            let plain = input.parse::<Av01CodecStringParams>().unwrap_err();
+            let traced = report.parsed.unwrap_err();
+            assert!(matches!(plain, Av1CodecError::InvalidCodecParameter { .. }));
+            assert!(matches!(
+                traced,
+                Av1CodecError::InvalidCodecParameter { .. }
+            ));
+            assert_eq!(plain.to_string(), traced.to_string());
+            assert!(report.tree.find_by_path("chroma").is_none());
+            assert_eq!(report.tree.find_by_path("mono_chrome").is_some(), explicit);
+            assert_eq!(
+                report.tree.find_by_path("subsampling_x").is_some(),
+                explicit
+            );
+        }
+    }
+
+    #[test]
+    fn av01_field_widths_and_required_tail_follow_the_signaled_form() {
+        use wire_codec::{NodeStatus, TextInspect};
+        use yams_diagnostics::Diagnostic;
+
+        for input in ["1.08M.08.0.000.01.01.01.0", "2.08M.10.0.100.01.01.01.0"] {
+            let parsed = input.parse::<Av01CodecStringParams>().unwrap();
+            assert_eq!(
+                Av01CodecStringParams::inspect_text(input).parsed.unwrap(),
+                parsed
+            );
+            assert_eq!(parsed.to_string(), input);
+        }
+        for (input, name, range) in [
+            ("0.08M.08.0", "chroma", 10..10),
+            ("0.08M.08.0.110", "color_primaries", 14..14),
+            ("0.08M.08.0.110.01", "transfer_characteristics", 17..17),
+            ("0.08M.08.0.110.01.01", "matrix_coefficients", 20..20),
+            ("0.08M.08.0.110.01.01.01", "full_range", 23..23),
+            ("00.08M.08", "profile", 0..2),
+            ("0.08M.8", "bit_depth", 6..7),
+            ("0.08M.008", "bit_depth", 6..9),
+            ("0.08M.08.0.110.1.01.01.0", "color_primaries", 15..16),
+            (
+                "0.08M.08.0.110.01.1.01.0",
+                "transfer_characteristics",
+                18..19,
+            ),
+            ("0.08M.08.0.110.01.01.1.0", "matrix_coefficients", 21..22),
+            ("0.08M.08.0.110.01.01.001.0", "matrix_coefficients", 21..24),
+            (
+                "1.08M.08.0.001.01.01.01.0",
+                "chroma_sample_position",
+                13..14,
+            ),
+            (
+                "2.08M.10.0.102.01.01.01.0",
+                "chroma_sample_position",
+                13..14,
+            ),
+        ] {
+            let report = Av01CodecStringParams::inspect_text(input);
+            let plain = input.parse::<Av01CodecStringParams>().unwrap_err();
+            let traced = report.parsed.unwrap_err();
+            assert_eq!(plain.to_string(), traced.to_string());
+            assert_eq!(
+                plain.diagnostic().unwrap().code(),
+                traced.diagnostic().unwrap().code()
+            );
+            for error in [plain, traced] {
+                match error {
+                    Av1CodecError::InvalidCodecString(e) => assert_eq!(
+                        (e.field, e.byte_offset, e.bytes),
+                        (name, Some(range.start), range.len())
+                    ),
+                    Av1CodecError::InvalidCodecParameter { field } => assert_eq!(field, name),
+                    other => panic!("{input}: {other}"),
+                }
+            }
+            let node = report.tree.find_by_path(name).unwrap();
+            assert_eq!(node.span.byte_range(), range, "{input}");
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert_eq!(report.tree.diagnostics[0].span, node.span);
         }
     }
 

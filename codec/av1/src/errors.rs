@@ -79,6 +79,8 @@ pub enum Av1CodecError {
     InvalidAv1cMarker(u8),
     #[error("unsupported av1C version {0} (expected 1)")]
     UnsupportedAv1cVersion(u8),
+    #[error("AV1 configuration cannot be represented by codec parameter {field}")]
+    InvalidCodecParameter { field: &'static str },
     #[error("invalid AV1 RFC 6381 codec string: {0}")]
     InvalidCodecString(#[from] wire_codec::TextFieldError),
 }
@@ -87,6 +89,7 @@ impl Diagnostic for Av1CodecError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             Self::Wire(ref e) => return e.diagnostic(),
+            Self::InvalidCodecParameter { field } => reason!("av1.codec_parameter", field),
             Self::InvalidCodecString(ref e) => {
                 return e.diagnostic().map(|r| r.field("codec", "av1"));
             }

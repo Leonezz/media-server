@@ -1,4 +1,4 @@
-//! AV1-ISOBMFF v1.2.0 §2.3.3 `AV1CodecConfigurationRecord` (`av1C`) and
+//! AV1-ISOBMFF v1.3.0 §2.3.3 `AV1CodecConfigurationRecord` (`av1C`) and
 //! §5 RFC 6381 / WebCodecs `av01.<profile>.<level><tier>.<bitDepth>[...]` Codec String.
 
 use std::{borrow::Cow, fmt, str::FromStr};
@@ -24,7 +24,7 @@ pub const AV1C_VERSION: u8 = 1;
 
 /// AV1 codec configuration record (`av1C`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::AV1_ISOBMFF, syntax = "2.3.3", semantics = "2.3.4")]
+#[wire(spec = media_standards::AV1_ISOBMFF_V1_3, syntax = "2.3.3", semantics = "2.3.4")]
 #[wire(name = "av1_codec_configuration_record")]
 #[wire_scope(
     header_version,
@@ -473,7 +473,7 @@ impl WireEncode for Av1CodecConfigurationRecord {
 }
 
 wire_codec::value_table! {
-    Av01Tier, "av01.tier", media_standards::AV1_ISOBMFF, "5",
+    Av01Tier, "av01.tier", media_standards::AV1_ISOBMFF_V1_3, "5",
     [
         (Text("H"), Assigned, "High", "High tier for an eligible level."),
         (Text("M"), Assigned, "Main", "Main tier for the selected level."),
@@ -482,7 +482,7 @@ wire_codec::value_table! {
 
 /// AV1 codec parameter string (`av01.<suffix>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(spec = media_standards::AV1_ISOBMFF, syntax = "5", reference(spec = media_standards::RFC6381, role = informative))]
+#[wire(spec = media_standards::AV1_ISOBMFF_V1_3, syntax = "5", reference(spec = media_standards::RFC6381, role = informative))]
 #[wire(name = "av01_codec_string")]
 #[wire_transient(
     prefix,
@@ -553,40 +553,117 @@ pub struct Av01CodecStringParams {
     pub full_range: bool,
 }
 
-impl TryFrom<&Av1CodecConfigurationRecord> for Av01CodecStringParams {
-    type Error = Av1CodecError;
+impl Av01CodecStringParams {
+    /// §5 defines the omitted suffix as 0.110.01.01.01.0. These defaults
+    /// belong to the codec string, independently of AV1 bitstream inference.
+    fn short(profile: Av1Profile, level: Av1Level, tier: Av1Tier, bit_depth: Av1BitDepth) -> Self {
+        Self {
+            profile,
+            level,
+            tier,
+            bit_depth,
+            mono_chrome: false,
+            subsampling_x: true,
+            subsampling_y: true,
+            chroma_sample_position: Av1ChromaSamplePosition::Unknown,
+            color_primaries: CicpColorPrimaries::Bt709,
+            transfer_characteristics: CicpTransferCharacteristics::Bt709,
+            matrix_coefficients: CicpMatrixCoefficients::Bt709,
+            full_range: false,
+        }
+    }
 
-    fn try_from(rec: &Av1CodecConfigurationRecord) -> Av1CodecResult<Self> {
-        let (cp, tc, mc, fr) = rec.parse_sequence_header()?.map_or(
-            (
-                CicpColorPrimaries::Unspecified,
-                CicpTransferCharacteristics::Unspecified,
-                CicpMatrixCoefficients::Unspecified,
-                false,
-            ),
-            |s| {
-                (
-                    s.color_config.color_primaries,
-                    s.color_config.transfer_characteristics,
-                    s.color_config.matrix_coefficients,
-                    s.color_config.color_range,
-                )
-            },
-        );
-        Ok(Self {
-            profile: rec.seq_profile,
-            level: rec.seq_level_idx_0,
-            tier: rec.seq_tier_0,
-            bit_depth: rec.bit_depth,
+    fn record_fields(rec: &Av1CodecConfigurationRecord) -> Av1CodecResult<Self> {
+        let mut params = Self {
             mono_chrome: rec.mono_chrome,
             subsampling_x: rec.chroma_subsampling_x,
             subsampling_y: rec.chroma_subsampling_y,
             chroma_sample_position: rec.chroma_sample_position,
-            color_primaries: cp,
-            transfer_characteristics: tc,
-            matrix_coefficients: mc,
-            full_range: fr,
-        })
+            ..Self::short(
+                rec.seq_profile,
+                rec.seq_level_idx_0,
+                rec.seq_tier_0,
+                rec.bit_depth,
+            )
+        };
+        if let Some(seq) = rec.parse_sequence_header()? {
+            let color = seq.color_config;
+            params.full_range = color.color_range;
+            if color.color_description_present {
+                params.color_primaries = color.color_primaries;
+                params.transfer_characteristics = color.transfer_characteristics;
+                params.matrix_coefficients = color.matrix_coefficients;
+            }
+        }
+        Ok(params)
+    }
+
+    /// An explicit nclx description takes precedence over sequence color.
+    /// The initialization data must still agree with the fixed record.
+    pub fn from_record_with_color(
+        rec: &Av1CodecConfigurationRecord,
+        color_primaries: CicpColorPrimaries,
+        transfer_characteristics: CicpTransferCharacteristics,
+        matrix_coefficients: CicpMatrixCoefficients,
+        full_range: bool,
+    ) -> Av1CodecResult<Self> {
+        Self {
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+            full_range,
+            ..Self::record_fields(rec)?
+        }
+        .checked()
+    }
+
+    fn validate_sampling(&self) -> Av1CodecResult<()> {
+        if !self.profile.accepts_sampling(
+            self.bit_depth,
+            self.mono_chrome,
+            self.subsampling_x,
+            self.subsampling_y,
+        ) {
+            return Err(Av1CodecError::InvalidCodecParameter {
+                field: "chromaSubsampling",
+            });
+        }
+        if !(self.subsampling_x && self.subsampling_y)
+            && self.chroma_sample_position != Av1ChromaSamplePosition::Unknown
+        {
+            return Err(Av1CodecError::InvalidCodecParameter {
+                field: "chroma_sample_position",
+            });
+        }
+        Ok(())
+    }
+
+    fn checked(self) -> Av1CodecResult<Self> {
+        self.level.validate_tier(self.tier)?;
+        self.validate_sampling()?;
+        // Binary registries can retain future values outside the two-digit
+        // codec string grammar. Never truncate them or emit an invalid token.
+        for (field, code) in [
+            ("colorPrimaries", self.color_primaries.as_u8()),
+            (
+                "transferCharacteristics",
+                self.transfer_characteristics.as_u8(),
+            ),
+            ("matrixCoefficients", self.matrix_coefficients.as_u8()),
+        ] {
+            if code > 99 {
+                return Err(Av1CodecError::InvalidCodecParameter { field });
+            }
+        }
+        Ok(self)
+    }
+}
+
+impl TryFrom<&Av1CodecConfigurationRecord> for Av01CodecStringParams {
+    type Error = Av1CodecError;
+
+    fn try_from(rec: &Av1CodecConfigurationRecord) -> Av1CodecResult<Self> {
+        Self::record_fields(rec)?.checked()
     }
 }
 
@@ -615,43 +692,31 @@ impl From<&Av01CodecStringParams> for Av1CodecConfigurationRecord {
 }
 
 impl fmt::Display for Av01CodecStringParams {
-    /// Formats the suffix after `"av01."`, e.g. `"0.08M.08.0.110.01.01.01.0"` or short `"0.08M.08"` when default 4:2:0 CICP unspecified.
+    /// Format the suffix after `av01.`, omitting only the complete default tail.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let is_default_tail = !self.mono_chrome
-            && self.subsampling_x
-            && self.subsampling_y
-            && self.chroma_sample_position == Av1ChromaSamplePosition::Unknown
-            && self.color_primaries == CicpColorPrimaries::Unspecified
-            && self.transfer_characteristics == CicpTransferCharacteristics::Unspecified
-            && self.matrix_coefficients == CicpMatrixCoefficients::Unspecified
-            && !self.full_range;
-        if is_default_tail {
-            write!(
-                f,
-                "{}.{:02}{}.{:02}",
-                self.profile.as_u8(),
-                self.level.get(),
-                self.tier.as_char(),
-                self.bit_depth.as_u8()
-            )
-        } else {
-            write!(
-                f,
-                "{}.{:02}{}.{:02}.{}.{}{}{}.{:02}.{:02}.{:02}.{}",
-                self.profile.as_u8(),
-                self.level.get(),
-                self.tier.as_char(),
-                self.bit_depth.as_u8(),
-                u8::from(self.mono_chrome),
-                u8::from(self.subsampling_x),
-                u8::from(self.subsampling_y),
-                self.chroma_sample_position.as_u8(),
-                self.color_primaries.as_u8(),
-                self.transfer_characteristics.as_u8(),
-                self.matrix_coefficients.as_u8(),
-                u8::from(self.full_range),
-            )
+        write!(
+            f,
+            "{}.{:02}{}.{:02}",
+            self.profile.as_u8(),
+            self.level.get(),
+            self.tier.as_char(),
+            self.bit_depth.as_u8()
+        )?;
+        if *self == Self::short(self.profile, self.level, self.tier, self.bit_depth) {
+            return Ok(());
         }
+        write!(
+            f,
+            ".{}.{}{}{}.{:02}.{:02}.{:02}.{}",
+            u8::from(self.mono_chrome),
+            u8::from(self.subsampling_x),
+            u8::from(self.subsampling_y),
+            self.chroma_sample_position.as_u8(),
+            self.color_primaries.as_u8(),
+            self.transfer_characteristics.as_u8(),
+            self.matrix_coefficients.as_u8(),
+            u8::from(self.full_range)
+        )
     }
 }
 
@@ -692,7 +757,12 @@ impl TextInspect for Av01CodecStringParams {
                 })
             };
             let profile = parts.required(c);
-            let profile = c.map_decimal_byte(f.profile, profile, Av1Profile::try_from_u8)?;
+            let profile = c.map_decimal_byte_with_width(
+                f.profile,
+                profile,
+                Some(1),
+                Av1Profile::try_from_u8,
+            )?;
             let lt = parts.required(c);
             triple(c, f.level_tier, lt)?;
             let level = c.map_decimal_byte(f.level, &lt[..2], Av1Level::try_new)?;
@@ -710,47 +780,51 @@ impl TextInspect for Av01CodecStringParams {
                 Ok(tier)
             })?;
             let depth = parts.required(c);
-            let bit_depth = c.map_decimal_byte(f.bit_depth, depth, Av1BitDepth::try_from_u8)?;
-            let mut out = Self {
-                profile,
-                level,
-                tier,
-                bit_depth,
-                mono_chrome: false,
-                subsampling_x: profile == Av1Profile::Main,
-                subsampling_y: profile == Av1Profile::Main,
-                chroma_sample_position: Av1ChromaSamplePosition::Unknown,
-                color_primaries: CicpColorPrimaries::Unspecified,
-                transfer_characteristics: CicpTransferCharacteristics::Unspecified,
-                matrix_coefficients: CicpMatrixCoefficients::Unspecified,
-                full_range: false,
-            };
+            let bit_depth = c.map_decimal_byte_with_width(
+                f.bit_depth,
+                depth,
+                Some(2),
+                Av1BitDepth::try_from_u8,
+            )?;
+            let mut out = Self::short(profile, level, tier, bit_depth);
+            // The six optional components form one indivisible group.
             if let Some(token) = parts.next(c) {
                 out.mono_chrome = flag(c, f.mono_chrome, token)?;
-            }
-            if let Some(cs) = parts.next(c) {
+                let cs = parts.required(c);
                 triple(c, f.chroma, cs)?;
                 out.subsampling_x = flag(c, f.subsampling_x, &cs[..1])?;
                 out.subsampling_y = flag(c, f.subsampling_y, &cs[1..2])?;
-                out.chroma_sample_position = c.map_decimal_byte(
-                    f.chroma_sample_position,
-                    &cs[2..],
-                    Av1ChromaSamplePosition::try_from_u8,
+                out.chroma_sample_position =
+                    c.map_decimal_byte(f.chroma_sample_position, &cs[2..], |raw| {
+                        let position = Av1ChromaSamplePosition::try_from_u8(raw)?;
+                        Self {
+                            chroma_sample_position: position,
+                            ..out
+                        }
+                        .validate_sampling()?;
+                        Ok::<_, Av1CodecError>(position)
+                    })?;
+                let cp = parts.required(c);
+                out.color_primaries =
+                    c.map_decimal_byte_with_width(f.color_primaries, cp, Some(2), |code| {
+                        Ok::<_, Av1CodecError>(CicpColorPrimaries::try_from_u8(code)?)
+                    })?;
+                let tc = parts.required(c);
+                out.transfer_characteristics = c.map_decimal_byte_with_width(
+                    f.transfer_characteristics,
+                    tc,
+                    Some(2),
+                    |code| Ok::<_, Av1CodecError>(CicpTransferCharacteristics::try_from_u8(code)?),
                 )?;
-            }
-            if let Some(token) = parts.next(c) {
-                out.color_primaries = c.decimal_byte::<_, Self::Error>(f.color_primaries, token)?;
-            }
-            if let Some(token) = parts.next(c) {
-                out.transfer_characteristics =
-                    c.decimal_byte::<_, Self::Error>(f.transfer_characteristics, token)?;
-            }
-            if let Some(token) = parts.next(c) {
+                let mc = parts.required(c);
                 out.matrix_coefficients =
-                    c.decimal_byte::<_, Self::Error>(f.matrix_coefficients, token)?;
-            }
-            if let Some(token) = parts.next(c) {
-                out.full_range = flag(c, f.full_range, token)?;
+                    c.map_decimal_byte_with_width(f.matrix_coefficients, mc, Some(2), |code| {
+                        Ok::<_, Av1CodecError>(CicpMatrixCoefficients::try_from_u8(code)?)
+                    })?;
+                let fr = parts.required(c);
+                out.full_range = flag(c, f.full_range, fr)?;
+            } else {
+                out.validate_sampling()?;
             }
             parts.finish(c, f.extra)?;
             Ok(out)

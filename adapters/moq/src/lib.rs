@@ -9,6 +9,7 @@ pub mod ingest;
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use codec_av1::seq::Av1ColorConfig;
     use codec_common::{
         FrameType, MediaFrameTimestamp,
         audio::{
@@ -3105,13 +3106,44 @@ mod tests {
 
     #[test]
     fn test_av1_av01_egress_to_ingest_roundtrip() {
+        // AV1-ISOBMFF §5 defaults the codec string to BT.709 even when
+        // the sequence header omits the color description.
+        check_av1_roundtrip(Av1ColorConfig::default(), "av01.0.08M.08", 1);
+    }
+
+    #[test]
+    fn av1_catalog_preserves_explicit_unspecified_color() {
+        check_av1_roundtrip(
+            Av1ColorConfig {
+                color_description_present: true,
+                ..Default::default()
+            },
+            "av01.0.08M.08.0.110.02.02.02.0",
+            2,
+        );
+    }
+
+    #[test]
+    fn av1_catalog_preserves_full_range_without_a_color_description() {
+        check_av1_roundtrip(
+            Av1ColorConfig {
+                color_range: true,
+                ..Default::default()
+            },
+            "av01.0.08M.08.0.110.01.01.01.1",
+            1,
+        );
+    }
+
+    fn check_av1_roundtrip(color_config: Av1ColorConfig, expected: &str, cicp: u8) {
         use std::num::NonZeroU32;
 
         use codec_av1::{
             obu::{Av1Obu, Av1ObuType, encode_av1_obus},
-            seq::{Av1ColorConfig, Av1Level, Av1Profile, Av1SequenceHeader, Av1Tier},
+            seq::{Av1Level, Av1Profile, Av1SequenceHeader, Av1Tier},
         };
         use codec_common::video::Av1VideoConfig;
+        use wire_codec::TextInspect;
 
         let seq = Av1SequenceHeader {
             seq_profile: Av1Profile::Main,
@@ -3122,7 +3154,7 @@ mod tests {
             initial_display_delay_minus_1_0: None,
             max_frame_width: NonZeroU32::new(1920).unwrap(),
             max_frame_height: NonZeroU32::new(1080).unwrap(),
-            color_config: Av1ColorConfig::default(),
+            color_config,
             film_grain_params_present: false,
             tools: Default::default(),
         };
@@ -3189,10 +3221,31 @@ mod tests {
         }
         let cat_json =
             std::str::from_utf8(&egress.latest_catalog_object().unwrap().payload).unwrap();
-        assert!(cat_json.contains("av01.0.08M.08"));
+        let report = MsfCatalog::inspect_text(cat_json);
+        let codec = report.tree.find_by_path("tracks.item[0].codec").unwrap();
+        assert_eq!(
+            &cat_json[codec.span.byte_range()],
+            format!(r#""{expected}""#)
+        );
+        let catalog = ingest.catalog().unwrap();
+        assert_eq!(report.parsed.unwrap(), *catalog);
+        let Some(WebCodecsCodec::Av01(params)) = &catalog.tracks[0].codec else {
+            panic!("missing AV1 codec parameters");
+        };
+        assert_eq!(
+            [
+                params.color_primaries.as_u8(),
+                params.transfer_characteristics.as_u8(),
+                params.matrix_coefficients.as_u8()
+            ],
+            [cicp; 3],
+        );
+        assert_eq!(params.full_range, color_config.color_range);
         assert!(out_frames.iter().any(|f| matches!(
             f,
             MediaFrame::VideoConfig { config, .. } if config.dimensions() == Some((1920, 1080))
+                && matches!(config.as_ref(), VideoConfig::Av1(av1)
+                    if av1.sequence_header.as_ref().is_some_and(|s| s.color_config == color_config))
         )));
         let kinds: Vec<_> = out_frames
             .iter()
