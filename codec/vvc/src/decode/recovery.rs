@@ -748,11 +748,15 @@ impl Recovery {
         let picture = Picture::checked(decoded, au, batch.poc)?;
         if retain {
             let field = temporal.unwrap_or_else(|| {
-                // §8.3.3. The resampler has finished the current
-                // picture. Mark its ILRP only for subsequent TMVP queries.
+                // §§8.3.3 and 8.5.2.12. With TMVP off, defer the ILRP
+                // marking until export. In the mixed pair the native STRP
+                // has a distinct, earlier POC and remains short-term.
                 if inter_layer.len() == 1
                     && !sampling.unshifted()
-                    && super::layered::resampled_ilrp_field(au, &batch.references)
+                    && let [refs] = batch.references.as_slice()
+                    && refs.collocated.is_none()
+                    && (super::layered::resampled_ilrp_field(au, &batch.references)
+                        || super::layered::mixed_rpr_pair(au, refs))
                 {
                     walker.mark_long_term_reference(batch.poc);
                 }

@@ -1227,6 +1227,43 @@ fn replay_local_prof(case: gpm::SpatialProf, data: &[u8], hash: &str, scaled: (i
 }
 
 #[test]
+fn temporal_amvp_replays_distinct_short_term_and_inter_layer_colpic_vectors() {
+    for (case, [_, hash], _) in gpm::SpatialProf::EXPORTED_VTM {
+        replay_weighted_upper(
+            &case.exported_upper(false),
+            hash,
+            |i, [base, _], previous, units| {
+                let Some(id) = previous else { return };
+                let (dx, dy) = match case {
+                    gpm::SpatialProf::L0 => (24, -28),
+                    gpm::SpatialProf::L1 => (-24, 28),
+                };
+                let poc = (i / 3) as i32;
+                let pair = |x, y| {
+                    case.pair(
+                        spatial_vector(id, poc - 1, 0, x, y),
+                        spatial_vector(base, poc, 0, -dx, -dy),
+                    )
+                };
+                if i == 5 {
+                    assert_eq!(
+                        units.at(32, 32).unwrap().motion,
+                        SpatialMotion::Translational(pair(dx, dy))
+                    );
+                } else {
+                    for (pos, x, y) in [(0, 2, 2), (28, -26, 30)] {
+                        assert_eq!(
+                            units.subblock_at(pos, pos).unwrap().vectors,
+                            pair(dx + x, dy + y)
+                        );
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();

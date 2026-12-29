@@ -4103,6 +4103,90 @@ fn mixed_temporal_amvp_uses_the_native_colpic_for_the_scaled_list() {
 }
 
 #[test]
+fn a_mixed_spatial_colpic_exports_both_reference_markings_for_temporal_amvp() {
+    for (case, expected, changed) in gpm::SpatialProf::EXPORTED_VTM {
+        let pictures = check_prof_pair(
+            |disabled| case.exported_upper(disabled),
+            2,
+            expected,
+            changed,
+            true,
+            Some(true),
+        );
+        let (dx, dy) = match case {
+            gpm::SpatialProf::L0 => (24, -28),
+            gpm::SpatialProf::L1 => (-24, 28),
+        };
+        let col = pictures[1].block_map().unwrap();
+        assert_eq!(
+            col.at(32, 32).unwrap().motion,
+            InterMotion::Translational(
+                case.pair(direct_vector(0)(dx, dy), direct_vector(1)(-dx, -dy))
+            )
+        );
+        let map = pictures[2].block_map().unwrap();
+        for y in (0..32).step_by(4) {
+            for x in (0..32).step_by(4) {
+                let native = direct_vector(1)(dx + 2 - y, dy + 2 + x);
+                let scaled = direct_vector(2)(-dx, -dy);
+                assert_eq!(
+                    map.subblock_at(x as u32, y as u32),
+                    Some(case.pair(native, scaled))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_exported_mixed_colpic_requires_the_original_short_term_slot() {
+    let good = without_suffix_sei(&gpm::SpatialProf::L0.exported_upper(false));
+    let col = good[1].pictures().nth(2).unwrap();
+    assert_eq!(
+        col.picture_header().ph_temporal_mvp_enabled_flag,
+        Some(false)
+    );
+    let mut order = VvcLayeredOutputOrder::default();
+    let first = order.observe_au(&good[0], &[0, 1, 2]).unwrap();
+    let second = order.observe_au(&good[1], &[3, 4, 5]).unwrap();
+    for target in [
+        VvcReferenceTarget::LongTerm(0),
+        VvcReferenceTarget::LongTermLsb(0),
+    ] {
+        let mut support = LayeredDecodeSupport::default();
+        support.advance(&good[0], &first).unwrap();
+        let mut bad = second.clone();
+        let local = &mut bad[2].batch.references[0].lists[0][0];
+        assert_eq!(local.target, VvcReferenceTarget::ShortTerm(0));
+        local.target = target;
+        assert!(matches!(
+            failure(support.advance(&good[1], &bad), Some(2)),
+            DecodeError::Unsupported("layered long-term reference prediction")
+        ));
+    }
+    let mut support = LayeredDecodeSupport::default();
+    support.advance(&good[0], &first).unwrap();
+    support.advance(&good[1], &second).unwrap();
+    let mut third = order.observe_au(&good[2], &[6, 7, 8]).unwrap();
+    let col = &mut third[2].batch.references[0].collocated;
+    assert_eq!(*col, Some(VvcReferenceSource::Picture { id: 5, poc: 1 }));
+    *col = Some(VvcReferenceSource::Picture { id: 3, poc: 1 });
+    assert!(matches!(
+        failure(support.advance(&good[2], &third), Some(2)),
+        DecodeError::MissingReference
+    ));
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    decoder.decode_without_block_maps(&good[0]).unwrap();
+    assert!(matches!(
+        failure(decoder.decode(&good[2]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &good {
+        decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
 fn mixed_temporal_amvp_rejects_a_substituted_or_resampled_colpic() {
     let mut data = gpm::SpatialProf::L1.local_temporal_upper(false);
     let good = without_suffix_sei(&data);
@@ -4142,7 +4226,7 @@ fn mixed_temporal_prediction_still_rejects_ciip() {
     let mut data = gpm::mixed_spatial_ciip_upper();
     data[885] |= 0x80; // Disable PROF so the actual CIIP reaches the sampler.
     let good = without_suffix_sei(&data);
-    gpm::SpatialProf::L1.enable_local_tmvp(&mut data);
+    gpm::SpatialProf::L1.enable_tmvp_header(&mut data[884..901]);
     let bad = without_suffix_sei(&data);
     let upper = bad[1].pictures().nth(2).unwrap();
     assert_eq!(

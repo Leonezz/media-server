@@ -427,16 +427,66 @@ impl SpatialProf {
         ),
     ];
 
-    pub fn local_temporal_upper(self, disable_prof: bool) -> Vec<u8> {
-        let mut data = self.local_upper(disable_prof);
-        self.enable_local_tmvp(&mut data);
+    // DecoderApp 24.0 -p 2. POC 1 has no TMVP. At POC 2 both
+    // lists choose temporal AMVP index 0. Only POC 2 toggles PROF.
+    pub const EXPORTED_VTM: [(Self, [&str; 2], [usize; 3]); 2] = [
+        (
+            Self::L0,
+            [
+                "d7d106b165e3acc7df5a19190ad7464f5998a5ee52707aea37c5fe5bc8888776",
+                "e5539651db07ff363b210e09efd087b4fdf13fc41c29142fbcaf667402728590",
+            ],
+            [0, 0, 464],
+        ),
+        (
+            Self::L1,
+            [
+                "b17c8c1c9c1a8f7a119f1d53ff8a2e452dad9a89196d8333b8c42fb5e4c713ec",
+                "beccda4595d1e45a49bf0733e5e3e11a44fc994c2f1abe29b6be1f463243c726",
+            ],
+            [0, 0, 513],
+        ),
+    ];
+
+    // BinEncoder_Std at QP 45. Opposite MVDs on the two lists of
+    // POC 1 produce (24, −28) and (−24, 28) at ColPic's (32, 32).
+    pub fn exported_upper(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = self.local_upper(false);
+        let mut header = data[884..901].to_vec();
+        self.enable_tmvp_header(&mut header);
+        if disable_prof {
+            header[1] |= 0x80;
+        }
+        let (end, last): (usize, &[u8]) = match self {
+            Self::L0 => (910, &[0xf5, 0x4e, 0x63, 0x56, 0xea, 0x60, 0x6d, 0x50, 0x68]),
+            Self::L1 => (
+                912,
+                &[
+                    0xf5, 0x51, 0xfb, 0xb0, 0x1d, 0x26, 0x23, 0x52, 0xd4, 0xe6, 0x80,
+                ],
+            ),
+        };
+        data[884] &= !1; // ph_mvd_l1_zero_flag
+        data.splice(
+            901..end,
+            [
+                0xf5, 0x4e, 0xd3, 0x73, 0xa5, 0x32, 0x3f, 0xad, 0x94, 0x79, 0x19, 0x05, 0xf0,
+            ],
+        );
+        data.splice(1188..1222, header.into_iter().chain(last.iter().copied()));
         data
     }
 
-    pub fn enable_local_tmvp(self, data: &mut [u8]) {
-        data[884] |= 0x04;
+    pub fn local_temporal_upper(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = self.local_upper(disable_prof);
+        self.enable_tmvp_header(&mut data[884..901]);
+        data
+    }
+
+    pub fn enable_tmvp_header(self, header: &mut [u8]) {
+        header[0] |= 0x04;
         let col = if self == Self::L0 { 0xb7 } else { 0x37 };
-        data[887..901].copy_from_slice(&[
+        header[3..].copy_from_slice(&[
             col, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xee, 0x40, 0xfb, 0x03, 0x2a, 0x03, 0x91, 0xbc,
         ]);
     }
