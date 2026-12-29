@@ -362,6 +362,7 @@ impl Plan<'_> {
                     "track":a.track,"config":a.configuration.map(|c|c.0),"unit_ids":a.units,
                     "display":display.map(|v| v.0),"output":p.output,"temporal":p.layer.map(|l|l.temporal),
                     "spatial":p.layer.map(|l|l.spatial)});
+                crate::output::visual_fields(&mut row, s, a.record);
                 if let Some(role) = graph.picture_plane(p.id) {
                     auxiliary_fields(&mut row, role);
                 }
@@ -405,6 +406,9 @@ impl Plan<'_> {
                     "track":a.track,"picture":target.map(|v|v.0),"origin_record":producer.map(|p|p.record),
                     "pts_us":pts_us,"explicit_redisplay":graph.is_explicit_redisplay(d.id),
                     "missing":d.target.err().map(|e|e.to_string())});
+                if let Some(record) = s.display_clock_record(d.id) {
+                    crate::output::visual_fields(&mut row, s, record);
+                }
                 crate::output::display_release(&mut row, s, d.id);
                 if let Some(producer) = producer
                 && let Some(frame) = assemblies(s).and_then(|index| index.for_action(producer))
@@ -551,10 +555,12 @@ pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {
 
 fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
     if select.is_empty() {
-        return json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
+        let mut row = json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
             "pts_us":Clock::Pts.read(s,f),"dts_us":Clock::Dts.read(s,f),
             "size":s.frame_byte_len(f.id), "packets":f.packet_ids.len(),"units":f.sub_units.len(),
             "has_issue":f.is_corrupted || s.has_actionable_frame_issue(f.id),"corrupted":f.is_corrupted});
+        crate::output::visual_fields(&mut row, s, f.id);
+        return row;
     }
     let mut row = json!({"record":f.id});
     for field in select {

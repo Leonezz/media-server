@@ -65,6 +65,59 @@ fn inspect_edit(path: &str, id: FrameId, expected: &str) {
 }
 
 #[test]
+fn mp4_visual_groups_follow_the_display_instruction_not_the_releasing_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("grouped.mp4");
+    std::fs::write(&file, analyzer_inputs::demo::build_grouped_av2_mp4()).unwrap();
+    let path = file.to_str().unwrap();
+    let records = samples(path);
+    let origin = records[1].0.0;
+    let trigger = records[2].0.0;
+    let expected = serde_json::json!({
+        "record":origin,
+        "pasr":{"fragment_local":false,"index":1,"h_spacing":4,"v_spacing":3},
+        "casg":{"fragment_local":false,"index":1,"width":[120,1],"height":[92,1],
+             "horizontal_offset":[-1,2],"vertical_offset":[2,4]}
+    });
+    for kind in ["records", "pictures"] {
+        let query = report(&["query", kind, path]);
+        let rows = query["data"]["rows"].as_array().unwrap();
+        let grouped: Vec<_> = rows
+            .iter()
+            .filter(|r| r.get("mp4_visual_groups").is_some())
+            .collect();
+        assert_eq!(grouped.len(), 1, "{query}");
+        assert_eq!(grouped[0]["record"], origin);
+        assert_eq!(grouped[0]["mp4_visual_groups"], expected);
+    }
+    let query = report(&["query", "displays", path]);
+    let rows = query["data"]["rows"].as_array().unwrap();
+    let delayed = rows.iter().find(|d| d["origin_record"] == origin).unwrap();
+    assert_eq!(delayed["record"], trigger);
+    assert_eq!(delayed["mp4_visual_groups"], expected);
+    assert!(
+        rows.iter()
+            .filter(|d| d["origin_record"] != origin)
+            .all(|d| d.get("mp4_visual_groups").is_none())
+    );
+    for (selector, id) in [
+        ("--record", origin.to_string()),
+        ("--picture", delayed["picture"].to_string()),
+        ("--display", delayed["display"].to_string()),
+    ] {
+        let args = ["inspect", path, selector, &id];
+        assert_eq!(report(&args)["selection"]["mp4_visual_groups"], expected);
+        let text = probe(&args, 0);
+        assert!(
+            text.contains("MP4 visual groups") && text.contains("horizontal_offset"),
+            "{text}"
+        );
+    }
+    let released = report(&["inspect", path, "--record", &trigger.to_string()]);
+    assert!(released["selection"].get("mp4_visual_groups").is_none());
+}
+
+#[test]
 fn mp4_edit_excludes_the_tail_from_display_queries_and_both_extract_targets() {
     let dir = tempfile::tempdir().unwrap();
     let path = source(&dir, &[(40, 0)]);

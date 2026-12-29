@@ -2,7 +2,8 @@
 //! its requested window even when there are more rows to request.
 use std::io::Write;
 
-use analyzer_core::AnalysisSession;
+use analyzer_core::{AnalysisSession, FrameId};
+use analyzer_inputs::{Movie, MovieInventory};
 use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -38,6 +39,52 @@ pub struct Report {
 
 pub(super) fn vvc_operating_point(point: analyzer_inputs::VvcOperatingPoint) -> Value {
     json!({"ols_index":point.ols_index(), "highest_tid":point.highest_tid()})
+}
+
+/// The mapping belongs to a sample, even if a later packet triggers its display.
+/// Preserve the stored rational terms and one-based index in the selected table.
+pub(super) fn mp4_visual_groups(s: &AnalysisSession, id: FrameId) -> Option<Value> {
+    s.mp4_record(id)?.clock()?;
+    let track = s.frame(id)?.track_id;
+    let groups = s.mp4_visual_groups(id);
+    let conflict = s.mp4_visual_group_conflict(track);
+    let alpha_issue = s
+        .mp4_av2_alpha(track)
+        .and_then(|link| link.visual_issue(id));
+    if groups.is_none() && conflict.is_none() && alpha_issue.is_none() {
+        return None;
+    }
+    let mut visual = json!({"record":id});
+    if let Some(g) = groups {
+        if let Some(p) = g.pixel_aspect_ratio {
+            visual["pasr"] = json!({"fragment_local":p.fragment_local, "index":p.index,
+                "h_spacing":p.entry.h_spacing, "v_spacing":p.entry.v_spacing});
+        }
+        if let Some(c) = g.clean_aperture {
+            let a = c.entry;
+            visual["casg"] = json!({"fragment_local":c.fragment_local, "index":c.index,
+                "width":[a.clean_aperture_width_n,a.clean_aperture_width_d],
+                "height":[a.clean_aperture_height_n,a.clean_aperture_height_d],
+                "horizontal_offset":[a.horiz_off_n,a.horiz_off_d],
+                "vertical_offset":[a.vert_off_n,a.vert_off_d]});
+        }
+        if let Some(kind) = g.unsupported {
+            visual["unsupported"] = kind.to_string().into();
+        }
+    }
+    if let Some(kind) = conflict {
+        visual["track_conflict"] = kind.to_string().into();
+    }
+    if let Some((source, kind)) = alpha_issue {
+        visual["alpha_issue"] = json!({"record":source,"group":kind.to_string()});
+    }
+    Some(visual)
+}
+
+pub(super) fn visual_fields(row: &mut Value, s: &AnalysisSession, record: FrameId) {
+    if let Some(groups) = mp4_visual_groups(s, record) {
+        row["mp4_visual_groups"] = groups;
+    }
 }
 
 pub fn source(s: &AnalysisSession) -> Value {
@@ -165,6 +212,9 @@ impl Report {
                     )?;
                 } else if let Some(source) = source_label(&self.source) {
                     writeln!(out, "{}  {}  {}", self.schema, source, self.status)?;
+                }
+                if let Some(groups) = self.selection.get("mp4_visual_groups") {
+                    writeln!(out, "MP4 visual groups {groups}")?;
                 }
                 print_fields(out, &self.data, 0, self.text_layout)?;
                 for diagnostic in &self.diagnostics {

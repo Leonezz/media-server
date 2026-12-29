@@ -145,7 +145,8 @@ impl Mp4Av2Alpha {
             .map_or(Some(self.samples[i].1), |ids| ids[i])
     }
 
-    pub(crate) fn visual_issue(&self, colour: FrameId) -> Option<(FrameId, FourCC)> {
+    /// The physical sample and grouping type that prevent an aligned alpha preview.
+    pub fn visual_issue(&self, colour: FrameId) -> Option<(FrameId, FourCC)> {
         self.visual_issues.get(&colour).copied()
     }
 

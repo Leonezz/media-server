@@ -735,6 +735,7 @@ fn edited_av2_mp4(
             delta: 1024,
             entries,
         }),
+        |_| {},
     )
 }
 
@@ -759,7 +760,67 @@ pub fn build_av2_mp4_with_aac_edits(movie_scale: u32, delta: u32, entries: &[(u6
             delta,
             entries,
         }),
+        |_| {},
     )
+}
+
+/// A single reordered picture changes both visual properties, then the
+/// next sample releases that picture without inheriting its group mapping.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_grouped_av2_mp4() -> Bytes {
+    use mp4_formats::{
+        boxes::{
+            CleanApertureBox, PixelAspectRatioBox, SampleGroupDescriptionBox,
+            SampleGroupDescriptionEntry, SampleGroupMapping, SampleToGroupBox, SampleToGroupEntry,
+        },
+        fourcc::FourCC,
+        header::FullBoxHeader,
+    };
+    av2_movie(&[], true, None, 1000, None, |table| {
+        let ratio = PixelAspectRatioBox {
+            h_spacing: 4,
+            v_spacing: 3,
+        };
+        let aperture = CleanApertureBox {
+            clean_aperture_width_n: 120,
+            clean_aperture_width_d: 1,
+            clean_aperture_height_n: 92,
+            clean_aperture_height_d: 1,
+            horiz_off_n: -1,
+            horiz_off_d: 2,
+            vert_off_n: 2,
+            vert_off_d: 4,
+        };
+        for (grouping_type, entry) in [
+            (
+                FourCC::PASR,
+                SampleGroupDescriptionEntry::try_from(ratio).unwrap(),
+            ),
+            (
+                FourCC::CASG,
+                SampleGroupDescriptionEntry::try_from(aperture).unwrap(),
+            ),
+        ] {
+            table.sgpd.push(SampleGroupDescriptionBox {
+                full_header: FullBoxHeader::new(2, 0),
+                grouping_type,
+                default_length: Some(entry.payload.len() as u32),
+                default_sample_description_index: Some(0),
+                entries: vec![entry],
+            });
+            table.sbgp.push(SampleGroupMapping::Runs(SampleToGroupBox {
+                full_header: FullBoxHeader::new(0, 0),
+                grouping_type,
+                grouping_type_parameter: None,
+                entries: [0, 1, 0]
+                    .map(|group_description_index| SampleToGroupEntry {
+                        sample_count: 1,
+                        group_description_index,
+                    })
+                    .into(),
+            }));
+        }
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -769,6 +830,7 @@ fn av2_movie(
     timing: Option<([i32; 3], u64)>,
     movie_scale: u32,
     audio: Option<AacTrack<'_>>,
+    configure_video: impl FnOnce(&mut mp4_formats::boxes::SampleTableBox),
 ) -> Bytes {
     use mp4_formats::{
         boxes::{
@@ -868,6 +930,7 @@ fn av2_movie(
     table.stsz.mode = SampleSizeMode::Variable(samples.iter().map(|s| s.len() as u32).collect());
     let offset = ftyp.len() + mdat.len() - payload.len();
     table.stco.offsets = vec![offset as u64];
+    configure_video(table);
     if let Some((AacTrack { delta, entries, .. }, packets)) = audio {
         let sizes = SampleSizeMode::Variable(packets.iter().map(|p| p.len() as u32).collect());
         let duration = if entries.is_empty() {

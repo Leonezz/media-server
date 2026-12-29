@@ -436,6 +436,7 @@ fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
             matches!(a.kind, analyzer_core::presentation::ActionKind::Reconstruct(_))).count(),
         "displays": s.presentation().displays_for_record(f.id).count()
     });
+    crate::output::visual_fields(&mut record, s, f.id);
     if (f.codec == codecs::VVC || f.codec == codecs::AV2)
         && let Ok(target) = crate::video::Target::resolve(
             s,

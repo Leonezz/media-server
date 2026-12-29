@@ -45,6 +45,9 @@ impl<'a> Output<'a> {
                 analyzer_core::presentation::DisplayEventId(id),
             );
         }
+        if let Some(groups) = super::visual_groups(s, anchor, request.focus()) {
+            selection["mp4_visual_groups"] = groups;
+        }
         Self {
             request,
             session: s,

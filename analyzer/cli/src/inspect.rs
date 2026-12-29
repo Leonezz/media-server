@@ -22,6 +22,22 @@ use crate::{
     selection::{self, Clock, Time},
 };
 
+pub(super) fn visual_groups(
+    s: &AnalysisSession,
+    anchor: EntityAnchor,
+    focus: Option<Focus>,
+) -> Option<serde_json::Value> {
+    let record = match (focus, anchor) {
+        (Some(Focus::Presentation(AnalysisEntity::Display(id))), _) => {
+            s.display_clock_record(id)?
+        }
+        (_, EntityAnchor::Frame(id)) => id,
+        (_, EntityAnchor::SubUnit(id)) => s.sub_unit(id)?.frame_id,
+        _ => return None,
+    };
+    crate::output::mp4_visual_groups(s, record)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
     All,

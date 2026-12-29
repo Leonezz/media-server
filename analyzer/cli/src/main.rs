@@ -853,6 +853,9 @@ fn render_inspect_report(
     if let EntityAnchor::Frame(frame_id) = selection {
         append_frame_context(&mut out, session, frame_id);
     }
+    if let Some(groups) = inspect::visual_groups(session, anchor, focus) {
+        let _ = writeln!(out, "MP4 visual groups {groups}");
+    }
     append_presentation(&mut out, session, anchor, focus);
     out.push_str(&format_view_text(&view));
     Ok(out)
