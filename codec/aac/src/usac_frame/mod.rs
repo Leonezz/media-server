@@ -37,8 +37,8 @@ pub use fd::{
 pub use history::FrameContext;
 use history::Side;
 pub use lpd::{
-    AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, LpdData, LpdMode, LpdPrefix, PitchIndex,
-    TcxHeader,
+    AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, FdTransition, LpcFilter, LpcMode, LpcSet,
+    LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,
 };
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
@@ -68,14 +68,14 @@ impl From<bool> for CoreMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelPrefix {
     FrequencyDomain(Box<FdPrefix>),
-    LinearPrediction(LpdPrefix),
+    LinearPrediction(Box<LpdPrefix>),
 }
 
 impl ChannelPrefix {
     fn is_complete(&self) -> bool {
         match self {
             Self::FrequencyDomain(fd) => fd.fd_channel_stream.is_complete(),
-            Self::LinearPrediction(_) => false,
+            Self::LinearPrediction(lpd) => lpd.is_complete(),
         }
     }
 
@@ -94,7 +94,7 @@ pub enum SecondChannel {
     Pending(CoreMode),
     /// A pair of FD channels shares the stereo tools of the first.
     Stereo(Box<FdChannel>),
-    /// Channels in different domains carry individual side information.
+    /// At least one LPD stream. Each channel has separate side information.
     Separate(ChannelPrefix),
 }
 
@@ -183,8 +183,14 @@ impl CorePrefix {
             }
             CoreMode::LinearPrediction => b
                 .scope(Self::F.lpd_channel_stream, |b| {
-                    LpdPrefix::read(b, context.config.frame_length(), independent)
+                    LpdPrefix::read(
+                        b,
+                        context.config.frame_length(),
+                        independent,
+                        context.history(side),
+                    )
                 })
+                .map(Box::new)
                 .map(ChannelPrefix::LinearPrediction),
         }
     }
@@ -251,7 +257,7 @@ impl CorePrefix {
             }
         };
         let start = position(b, end);
-        // A complete final FD stream can end exactly at the AU boundary.
+        // A complete final core stream can end exactly at the AU boundary.
         // Missing history, later configured elements or enhancement data
         // still need a nonempty suffix.
         let following = has_following

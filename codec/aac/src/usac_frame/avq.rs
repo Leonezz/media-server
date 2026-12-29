@@ -49,15 +49,61 @@ impl CodebookNumber {
     }
 }
 
+/// Table 37. Modes 0 and 3 share the same Q5, Q6, Q0 escape order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NumberCoding {
+    Unary,
+    Extended,
+    ZeroFirst,
+}
+
+impl NumberCoding {
+    fn read_pair(self, b: &mut impl BitCursor) -> AACCodecResult<[CodebookNumber; 2]> {
+        let f = &AvqIndex::F;
+        if self == Self::Unary {
+            let mut read = |i| b.scope_indexed(f.qn_data, i, CodebookNumber::unary);
+            return Ok([read(0)?, read(1)?]);
+        }
+        // The bases of both subvectors precede *either* escape.
+        let mut base = |i| b.scope_indexed(f.qn_base, i, |b| b.u8_bits(f.qn, 2));
+        let bases = [base(0)?, base(1)?];
+        let mut number = |i: usize| {
+            let q = 2 + bases[i];
+            if q <= LAST_BASE {
+                return CodebookNumber::try_from(q);
+            }
+            b.scope_indexed(f.qn_ext, i as u32, |b| {
+                let limit = u32::from(MAX_CODEBOOK - LAST_BASE) + 1;
+                let ones = b.truncated_unary(f.qn, limit)? as u8;
+                let q = match (self, ones) {
+                    (Self::ZeroFirst, 0) | (Self::Extended, 2) => 0,
+                    (Self::Extended, 0) => 5,
+                    (Self::Extended, 1) => 6,
+                    _ => LAST_BASE + ones,
+                };
+                CodebookNumber::try_from(q).map_err(|e| b.field_error(f.qn, e))
+            })
+        };
+        Ok([number(0)?, number(1)?])
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 39", semantics = "7.12")]
+#[wire_scope(qn_data, doc = "Unary number of an LPC subvector.")]
+#[wire_scope(qn_base, doc = "Two-bit prefix of an LPC codebook number.")]
+#[wire_scope(
+    qn_ext,
+    doc = "Unary extension of the corresponding escaped LPC prefix."
+)]
+#[wire_scope(subvector, doc = "LPC index after both codebook numbers.")]
 #[wire_scope(component, doc = "Component of the Voronoi extension index.")]
 #[wire_computed(
     codebook_number,
-    doc = "Effective codebook after decoding the Q0 and Q1 special cases."
+    doc = "Effective codebook after decoding the variable-length number."
 )]
 pub struct AvqIndex {
-    /// Modified unary code for the codebook number (Table 37).
+    /// Codebook number, signalled in unary or with a base and optional extension (Table 37).
     #[wire(reference(spec = media_standards::ISO_23003_3_2020, clause = "Table 37", role = syntax))]
     pub qn: CodebookNumber,
     /// Index within the base codebook, absent for the zero vector.
@@ -67,6 +113,15 @@ pub struct AvqIndex {
 }
 
 impl AvqIndex {
+    pub(super) fn read_pair(
+        b: &mut impl BitCursor,
+        coding: NumberCoding,
+    ) -> AACCodecResult<[Self; 2]> {
+        let [a, bk] = coding.read_pair(b)?;
+        let mut read = |i, book| b.scope_indexed(Self::F.subvector, i, |b| Self::read(b, book));
+        Ok([read(0, a)?, read(1, bk)?])
+    }
+
     fn read(b: &mut impl BitCursor, qn: CodebookNumber) -> AACCodecResult<Self> {
         let f = &Self::F;
         b.computed(f.codebook_number, || (SyntaxValue::UInt(qn.0.into()), None));
@@ -110,7 +165,21 @@ impl FacData {
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let fac_gain = b.u8_bits(f.fac_gain, 7)?;
-        // Tables 29 and 99. Both 768 and 1024 divide exactly.
+        let code_book_indices = Self::read_indices(b, core_samples, short)?;
+        Ok(Self {
+            fac_gain,
+            code_book_indices,
+        })
+    }
+
+    /// Internal LPD transitions carry the same vectors without a gain.
+    pub(super) fn read_indices(
+        b: &mut impl BitCursor,
+        core_samples: usize,
+        short: bool,
+    ) -> AACCodecResult<Vec<AvqIndex>> {
+        let f = &Self::F;
+        // Tables 29 and 35. Both 768 and 1024 divide exactly.
         let length = core_samples / if short { 16 } else { 8 };
         let mut code_book_indices = Vec::with_capacity(length / DIMENSION);
         for i in 0..length / DIMENSION {
@@ -119,9 +188,6 @@ impl FacData {
                 AvqIndex::read(b, qn)
             })?);
         }
-        Ok(Self {
-            fac_gain,
-            code_book_indices,
-        })
+        Ok(code_book_indices)
     }
 }

@@ -84,7 +84,7 @@ impl SpectralWindow {
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
         geometry: Geometry,
-        previous: Option<&Self>,
+        previous: Option<Model<'_>>,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let count = geometry.coded / 2;
@@ -138,16 +138,53 @@ impl SpectralWindow {
     }
 }
 
+/// Arithmetic contexts are resampled between successive transforms (7.4.3).
+/// Most calls borrow the preceding spectrum directly. An ACELP-only
+/// superframe has no transform, so retain just its predecessor's four-bit
+/// contexts without holding the media or the rest of the frame.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CarriedModel(Box<[u8]>);
+
+impl fmt::Debug for CarriedModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CarriedModel")
+            .field("pairs", &self.0.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Model<'a> {
+    Window(&'a SpectralWindow),
+    Carried(&'a CarriedModel),
+}
+
+impl Model<'_> {
+    pub(super) fn carry(self) -> CarriedModel {
+        match self {
+            Self::Carried(model) => model.clone(),
+            Self::Window(w) => CarriedModel((0..w.lines / 2).map(|i| w.context(i) as u8).collect()),
+        }
+    }
+
+    fn mapped(self, index: usize, lines: usize) -> u32 {
+        match self {
+            Self::Window(w) => w.context(index * w.lines / lines),
+            Self::Carried(model) => u32::from(model.0[index * model.0.len() / (lines / 2)]),
+        }
+    }
+}
+
 /// The high three nibbles come from the previous, resampled window.
 /// The low nibble and the quiet-neighbour flag use this window's history.
 struct Contexts<'a> {
-    previous: Option<&'a SpectralWindow>,
+    previous: Option<Model<'a>>,
     lines: usize,
     recent: [u32; 3],
 }
 
 impl<'a> Contexts<'a> {
-    fn new(previous: Option<&'a SpectralWindow>, lines: usize) -> Self {
+    fn new(previous: Option<Model<'a>>, lines: usize) -> Self {
         Self {
             previous,
             lines,
@@ -157,7 +194,7 @@ impl<'a> Contexts<'a> {
     fn at(&self, index: usize) -> u32 {
         let mut state = self.recent[2];
         if let Some(prev) = self.previous {
-            let mapped = |i: usize| prev.context(i * prev.lines / self.lines);
+            let mapped = |i: usize| prev.mapped(i, self.lines);
             if index > 0 {
                 state |= mapped(index - 1) << 4;
             }

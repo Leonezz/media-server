@@ -1,9 +1,15 @@
-//! ISO/IEC 23003-3 Tables 35, 40 and 94. A superframe has four
+//! ISO/IEC 23003-3 Tables 35, 40, 41 and 94. A superframe has four
 //! divisions. Medium and long TCX blocks span multiple divisions.
-use super::{AACCodecError, AACCodecResult, CoreMode};
+mod lpc;
+use super::{
+    AACCodecError, AACCodecResult, AvqIndex, CoreMode, FacData, SpectralWindow,
+    history::Previous,
+    spectral::{CarriedModel, Geometry, Model},
+};
 use crate::mpeg4_configuration::usac_specific_config::FrameLength;
+pub use lpc::{LpcFilter, LpcMode, LpcSet};
 use std::borrow::Cow;
-use wire_codec::{BitCursor, InspectLabel, WireSchema};
+use wire_codec::{BitCursor, InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 #[inspect(table = "aac.usac.acelp_core_mode", spec = media_standards::ISO_23003_3_2020, clause = "Table 40")]
@@ -137,7 +143,10 @@ impl InspectLabel for LpdMode {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 35", semantics = "6.2.10.2")]
 #[wire_scope(acelp_coding, doc = "ACELP division in coding order.")]
-#[wire_scope(tcx_coding, doc = "First TCX transform before its arithmetic payload.")]
+#[wire_scope(tcx_coding, doc = "TCX transform indexed by its first division.")]
+#[wire_scope(fac_data, doc = "Transition vectors before this division.")]
+#[wire_scope(lpc_data, doc = "Filter parameters for this superframe.")]
+#[wire_scope(fd_transition, doc = "Transition from the preceding FD channel.")]
 pub struct LpdPrefix {
     /// Fixed codebook allocation for every ACELP subframe.
     #[wire(values = AcelpCoreMode, reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.5.2.1", role = constraint))]
@@ -148,31 +157,113 @@ pub struct LpdPrefix {
     /// Bass post-filter control.
     pub bpf_control_info: bool,
     /// Previous mode as signalled, not inferred from decoder history.
-    #[wire(values = CoreMode)]
+    #[wire(values = CoreMode, reference(spec=media_standards::ISO_23003_7_2022,clause="4.3.5.2.1",role=constraint))]
     pub core_mode_last: CoreMode,
     /// Forward aliasing cancellation at the frame transition.
     #[wire(reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.5.2.1", role = constraint))]
     pub fac_data_present: bool,
-    /// Leading coding units up to the first unresolved payload.
+    /// One record per ACELP or TCX unit. A transform can span several divisions.
     #[wire(skip)]
-    pub data: LpdData,
+    pub blocks: Vec<LpdBlock>,
+    /// The first missing model stops the channel before any LPC fields.
+    #[wire(skip)]
+    pub tail: LpdTail,
+    #[wire(skip)]
+    carried: Option<CarriedModel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LpdData {
-    /// FAC precedes the first division. No following fields are guessed.
-    LeadingFac,
-    /// Initial run of ACELP divisions, before LPC data or a transition FAC.
-    Acelp(Vec<AcelpFrame>),
-    /// The first transform's header up to the start of arithmetic coding.
-    Tcx(TcxHeader),
+pub struct LpdBlock {
+    /// A transition within LPD carries no separate gain.
+    pub fac_data: Option<Vec<AvqIndex>>,
+    pub coding: LpdCoding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LpdCoding {
+    Acelp(AcelpFrame),
+    Tcx {
+        header: TcxHeader,
+        spectrum: SpectralWindow,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LpdTail {
+    /// The first TCX requires a model the caller could not supply.
+    NeedsPreviousWindow {
+        fac_data: Option<Vec<AvqIndex>>,
+        header: TcxHeader,
+    },
+    Complete {
+        lpc_data: Vec<LpcFilter>,
+        /// A transition from FD follows the LPC filters and includes a gain.
+        transition: Option<FdTransition>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::ISO_23003_3_2020,syntax="Table 35",semantics="6.2.10.2")]
+pub struct FdTransition {
+    /// Select the short transition after an eight-short FD window.
+    #[wire(reference(spec=media_standards::ISO_23003_7_2022,clause="4.3.5.2.1",role=constraint))]
+    pub short_fac_flag: bool,
+    /// Gain and vectors of the FD to ACELP transition.
+    pub fac_data: FacData,
+}
+
+impl FdTransition {
+    fn read(
+        b: &mut impl BitCursor,
+        samples: usize,
+        previous: Previous<'_>,
+    ) -> AACCodecResult<Self> {
+        let f = &Self::F;
+        let short_fac_flag = b.try_map_bit(f.short_fac_flag, |short| {
+            if previous
+                .short_window()
+                .is_some_and(|expected| expected != short)
+            {
+                return Err(AACCodecError::InvalidSyntax(
+                    "USAC short FAC flag disagrees with the previous window",
+                ));
+            }
+            Ok(short)
+        })?;
+        let fac_data = b.scope(f.fac_data, |b| FacData::read(b, samples, short_fac_flag))?;
+        Ok(Self {
+            short_fac_flag,
+            fac_data,
+        })
+    }
+}
+
+fn last_tcx(blocks: &[LpdBlock]) -> Option<&SpectralWindow> {
+    blocks.iter().rev().find_map(|block| match &block.coding {
+        LpdCoding::Acelp(_) => None,
+        LpdCoding::Tcx { spectrum, .. } => Some(spectrum),
+    })
 }
 
 impl LpdPrefix {
+    pub fn is_complete(&self) -> bool {
+        matches!(self.tail, LpdTail::Complete { .. })
+    }
+
+    pub(super) fn last_model(&self) -> Option<Model<'_>> {
+        if !self.is_complete() {
+            return None;
+        }
+        last_tcx(&self.blocks)
+            .map(Model::Window)
+            .or_else(|| self.carried.as_ref().map(Model::Carried))
+    }
+
     pub(super) fn read(
-        b: &mut impl BitCursor,
+        b: &mut impl MsbBitCursor,
         frame: FrameLength,
         independent: bool,
+        previous: Previous<'_>,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let acelp_core_mode = b.try_map_bits(f.acelp_core_mode, 3, |raw| {
@@ -188,34 +279,43 @@ impl LpdPrefix {
         })?;
         let lpd_mode = b.try_map_bits(f.lpd_mode, 5, |raw| LpdMode::try_from(raw as u8))?;
         let bpf_control_info = b.bit(f.bpf_control_info)?;
-        let core_mode_last = b.try_map_bit(f.core_mode_last, |v| {
-            Ok::<_, AACCodecError>(CoreMode::from(v))
-        })?;
-        let fac_data_present = b.bit(f.fac_data_present)?;
-        let divisions = lpd_mode.divisions();
-        let data = if core_mode_last == CoreMode::LinearPrediction && fac_data_present {
-            LpdData::LeadingFac
-        } else if divisions[0] == Division::Acelp {
-            let mut frames = Vec::new();
-            for (index, mode) in divisions.into_iter().enumerate() {
-                if mode != Division::Acelp {
-                    break;
-                }
-                frames.push(b.scope_indexed(f.acelp_coding, index as u32, |b| {
-                    AcelpFrame::read(b, frame, acelp_core_mode)
-                })?);
-            }
-            LpdData::Acelp(frames)
-        } else {
-            // A switch from FD to TCX does not carry FAC. The case
-            // depending on the previous LPD divisions needs history.
-            if fac_data_present {
-                return Err(b.field_error(
-                    f.fac_data_present,
-                    AACCodecError::InvalidSyntax("unexpected FAC on USAC FD to TCX transition"),
+        let core_mode_last = b.try_map_bit(f.core_mode_last, |bit| {
+            let value = CoreMode::from(bit);
+            if previous.mode().is_some_and(|expected| expected != value) {
+                return Err(AACCodecError::InvalidSyntax(
+                    "USAC core_mode_last disagrees with the preceding channel",
                 ));
             }
-            LpdData::Tcx(b.scope(f.tcx_coding, |b| TcxHeader::read(b, independent))?)
+            Ok(value)
+        })?;
+        let divisions = lpd_mode.divisions();
+        let first_lpd = core_mode_last == CoreMode::FrequencyDomain;
+        let fac_data_present = b.try_map_bit(f.fac_data_present, |present| {
+            if present && divisions[0] != Division::Acelp && (first_lpd || !previous.permits_fac())
+            {
+                return Err(AACCodecError::InvalidSyntax(
+                    "unexpected FAC on USAC transition to TCX",
+                ));
+            }
+            Ok(present)
+        })?;
+        let plan = Plan {
+            frame,
+            divisions,
+            first_lpd,
+            fac_data_present,
+            independent,
+            acelp_core_mode,
+        };
+        let mut blocks = Vec::with_capacity(divisions.len());
+        let tail = plan.read_blocks(b, previous, &mut blocks)?;
+        // Independence resets the first transform (Table 41). Pure
+        // ACELP has none. Keep an available model, including one from
+        // pre-roll, without manufacturing history on random access.
+        let carried = if divisions == [Division::Acelp; 4] {
+            previous.window().map(Model::carry)
+        } else {
+            None
         };
         Ok(Self {
             acelp_core_mode,
@@ -223,32 +323,146 @@ impl LpdPrefix {
             bpf_control_info,
             core_mode_last,
             fac_data_present,
-            data,
+            blocks,
+            tail,
+            carried,
+        })
+    }
+}
+
+struct Plan {
+    frame: FrameLength,
+    divisions: [Division; 4],
+    first_lpd: bool,
+    fac_data_present: bool,
+    independent: bool,
+    acelp_core_mode: AcelpCoreMode,
+}
+
+impl Plan {
+    fn needs_fac(&self, index: usize) -> bool {
+        if index == 0 {
+            return !self.first_lpd && self.fac_data_present;
+        }
+        (self.divisions[index - 1] == Division::Acelp) != (self.divisions[index] == Division::Acelp)
+    }
+
+    fn read_blocks(
+        &self,
+        b: &mut impl MsbBitCursor,
+        previous: Previous<'_>,
+        blocks: &mut Vec<LpdBlock>,
+    ) -> AACCodecResult<LpdTail> {
+        let f = &LpdPrefix::F;
+        let samples = self.frame.core_samples() as usize;
+        let mut k = 0;
+        while k < self.divisions.len() {
+            let fac_data = self
+                .needs_fac(k)
+                .then(|| {
+                    b.scope_indexed(f.fac_data, k as u32, |b| {
+                        FacData::read_indices(b, samples, false)
+                    })
+                })
+                .transpose()?;
+            let count = match self.divisions[k] {
+                Division::Acelp => {
+                    let acelp = b.scope_indexed(f.acelp_coding, k as u32, |b| {
+                        AcelpFrame::read(b, self.frame, self.acelp_core_mode)
+                    })?;
+                    blocks.push(LpdBlock {
+                        fac_data,
+                        coding: LpdCoding::Acelp(acelp),
+                    });
+                    k += 1;
+                    continue;
+                }
+                Division::TcxShort => 1,
+                Division::TcxMedium => 2,
+                Division::TcxLong => 4,
+            };
+            let lg = count * samples / self.divisions.len();
+            let (header, window) = b.scope_indexed(f.tcx_coding, k as u32, |b| {
+                TcxHeader::read(b, lg, self.independent, last_tcx(blocks), previous)
+            })?;
+            let Some(spectrum) = window else {
+                return Ok(LpdTail::NeedsPreviousWindow { fac_data, header });
+            };
+            blocks.push(LpdBlock {
+                fac_data,
+                coding: LpdCoding::Tcx { header, spectrum },
+            });
+            k += count;
+        }
+        let lpc_data = b.scope(f.lpc_data, |b| {
+            LpcFilter::read_all(b, self.first_lpd, self.divisions)
+        })?;
+        let transition = (self.first_lpd && self.fac_data_present)
+            .then(|| {
+                b.scope(f.fd_transition, |b| {
+                    FdTransition::read(b, samples, previous)
+                })
+            })
+            .transpose()?;
+        Ok(LpdTail::Complete {
+            lpc_data,
+            transition,
         })
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 41", semantics = "6.2.10")]
+#[wire_scope(arith_data, doc = "TCX transform in frequency order.")]
+#[wire_computed(
+    previous_window_missing,
+    local,
+    doc = "A prior arithmetic model is needed to decode this transform."
+)]
 pub struct TcxHeader {
     /// Noise filling parameter.
     pub noise_factor: u8,
     /// Transform gain index.
     pub global_gain: u8,
-    /// Signalled reset. Independent frames implicitly reset.
+    /// Only the first transform in a dependent superframe signals reset.
     pub arith_reset_flag: Option<bool>,
 }
 
 impl TcxHeader {
-    fn read(b: &mut impl BitCursor, independent: bool) -> AACCodecResult<Self> {
+    fn read(
+        b: &mut impl MsbBitCursor,
+        lines: usize,
+        independent: bool,
+        within: Option<&SpectralWindow>,
+        previous: Previous<'_>,
+    ) -> AACCodecResult<(Self, Option<SpectralWindow>)> {
         let f = &Self::F;
-        Ok(Self {
+        let header = Self {
             noise_factor: b.u8_bits(f.noise_factor, 3)?,
             global_gain: b.u8_bits(f.global_gain, 7)?,
-            arith_reset_flag: (!independent)
+            arith_reset_flag: (within.is_none() && !independent)
                 .then(|| b.bit(f.arith_reset_flag))
                 .transpose()?,
-        })
+        };
+        let prior = if let Some(window) = within {
+            Some(Model::Window(window))
+        } else if header.arith_reset_flag.unwrap_or(true) {
+            None
+        } else if let Some(model) = previous.window() {
+            Some(model)
+        } else {
+            b.computed(f.previous_window_missing, || {
+                (SyntaxValue::Bool(true), None)
+            });
+            return Ok((header, None));
+        };
+        let geometry = Geometry {
+            lines,
+            coded: lines,
+            nonzero_limit: lines,
+        };
+        let spectrum = b.scope(f.arith_data, |b| SpectralWindow::read(b, geometry, prior))?;
+        Ok((header, Some(spectrum)))
     }
 }
 

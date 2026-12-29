@@ -2739,9 +2739,10 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
 fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
     use analyzer_inputs::inspect::Expansion;
     use wire_codec::{BitHit, BitPos};
-    // 5.1 starts with a single core channel. One two-octet child at bit 35.
+    // 5.1 starts with a single core channel. One six-octet TCX child at bit 35.
     let raw = &[
-        0xc0, 0xa0, 0x20, 0x00, 0x54, 0x01, 0xc3, 0x20, 0x00, 0x04, 0x12, 0x78, 0xdb, 0x00,
+        0xc1, 0x20, 0x20, 0x00, 0xd4, 0x65, 0x00, 0x03, 0x00, 0xfd, 0x83, 0x20, 0x00, 0x04, 0x12,
+        0x78, 0xdb, 0x00,
     ];
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
@@ -2792,13 +2793,13 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
             .tree
             .find_by_path("bits.core.fd_channel_stream.fac_data_present")
             .unwrap();
-        let fac = BitPos::from_total_bits(0, start + 104);
+        let fac = BitPos::from_total_bits(0, start + 136);
         assert_eq!(flag.span.start, fac);
         assert_eq!(view.tree.node_at_bit(fac), BitHit::Node(flag.id));
-        let first = BitPos::from_total_bits(0, start + 101);
+        let first = BitPos::from_total_bits(0, start + 133);
         assert_eq!(sign.span.start, first);
         assert_eq!(view.tree.node_at_bit(first), BitHit::Node(sign.id));
-        for (n, bit) in modes.iter().zip([37, 51]) {
+        for (n, bit) in modes.iter().zip([37, 83]) {
             let pos = BitPos::from_total_bits(0, start + bit);
             assert_eq!(n.span.start, pos);
             assert_eq!(view.tree.node_at_bit(pos), BitHit::Node(n.id));
@@ -2895,8 +2896,8 @@ fn a_truncated_usac_extension_does_not_poison_the_next_sample() {
 }
 
 // Dependent frame without pre-roll. The first core channel is LPD with
-// leading FAC in both the SCE and the stereo CPE descriptions.
-const USAC_SWITCH_PACKET: &[u8; 4] = &[0x20, 0x1e, 0, 0];
+// a cold TCX in both the SCE and the stereo CPE descriptions.
+const USAC_SWITCH_PACKET: &[u8; 4] = &[0x20, 0x30, 0x00, 0x00];
 
 fn switching_audio_file(
     (first, a): (SampleEntry, &[u8; 4]),

@@ -1,8 +1,9 @@
 //! Access-unit continuity is checked before looking up a channel.
 //! Never substitute the first channel for an unresolved second one.
 use super::{
-    ChannelPrefix, CoreElement, CoreMode, Division, Element, Extension, FdChannel, SecondChannel,
-    SpectralWindow, Spectrum, UsacConfig, UsacFramePrefix, extension::PreRoll,
+    ChannelPrefix, CoreElement, CoreMode, Division, Element, Extension, FdChannel, FdTools,
+    IcsInfo, LpdPrefix, SecondChannel, SpectralWindow, Spectrum, UsacConfig, UsacFramePrefix,
+    extension::PreRoll, spectral::Model,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14,22 +15,48 @@ pub(super) enum Side {
 #[derive(Clone, Copy)]
 pub(super) enum Previous<'a> {
     Unknown,
-    Fd(Option<&'a SpectralWindow>),
-    Lpd(Division),
+    /// Both mode bits precede the streams, even if the first one stalled.
+    Pending(CoreMode),
+    Fd {
+        info: IcsInfo,
+        window: Option<&'a SpectralWindow>,
+    },
+    Lpd(&'a LpdPrefix),
 }
 
 impl<'a> Previous<'a> {
-    pub(super) fn window(self) -> Option<&'a SpectralWindow> {
+    pub(super) fn window(self) -> Option<Model<'a>> {
         match self {
-            Self::Fd(window) => window,
-            Self::Unknown | Self::Lpd(_) => None,
+            Self::Fd { window, .. } => window.map(Model::Window),
+            Self::Lpd(lpd) => lpd.last_model(),
+            Self::Unknown | Self::Pending(_) => None,
+        }
+    }
+
+    pub(super) fn mode(self) -> Option<CoreMode> {
+        match self {
+            Self::Fd { .. } => Some(CoreMode::FrequencyDomain),
+            Self::Pending(mode) => Some(mode),
+            Self::Lpd(_) => Some(CoreMode::LinearPrediction),
+            Self::Unknown => None,
+        }
+    }
+
+    pub(super) fn short_window(self) -> Option<bool> {
+        match self {
+            Self::Fd { info, .. } => Some(info.is_short()),
+            _ => None,
         }
     }
 
     // ISO/IEC 23003-7:2022 §4.3.4.2.1. Missing history alone
     // does not prove a signalled transition is invalid.
     pub(super) fn permits_fac(self) -> bool {
-        matches!(self, Self::Unknown | Self::Lpd(Division::Acelp))
+        match self {
+            Self::Unknown | Self::Pending(CoreMode::LinearPrediction) => true,
+            Self::Lpd(lpd) => lpd.lpd_mode.divisions()[3] == Division::Acelp,
+            Self::Fd { .. } | Self::Pending(CoreMode::FrequencyDomain) => false,
+        }
     }
 }
 
@@ -63,17 +90,19 @@ impl<'a> FrameContext<'a> {
             (Some(CoreElement::Single(ch) | CoreElement::Pair { first: ch, .. }), Side::First) => {
                 self.channel(ch)
             }
-            (Some(CoreElement::Lfe(fd)), Side::First) => self.fd(fd),
+            (Some(CoreElement::Lfe(fd)), Side::First) => self.fd(fd, None),
             (
                 Some(CoreElement::Pair {
+                    first,
                     second: Some(second),
-                    ..
                 }),
                 Side::Second,
             ) => match second {
-                SecondChannel::Pending(CoreMode::FrequencyDomain) => Previous::Fd(None),
-                SecondChannel::Pending(CoreMode::LinearPrediction) => Previous::Unknown,
-                SecondChannel::Stereo(fd) => self.fd(fd),
+                SecondChannel::Pending(mode) => match first.shared_ics() {
+                    Some(info) => Previous::Fd { info, window: None },
+                    None => Previous::Pending(*mode),
+                },
+                SecondChannel::Stereo(fd) => self.fd(fd, first.shared_ics()),
                 SecondChannel::Separate(ch) => self.channel(ch),
             },
             _ => Previous::Unknown,
@@ -82,19 +111,29 @@ impl<'a> FrameContext<'a> {
 
     fn channel(self, prefix: &'a ChannelPrefix) -> Previous<'a> {
         match prefix {
-            ChannelPrefix::FrequencyDomain(fd) => self.fd(&fd.fd_channel_stream),
-            ChannelPrefix::LinearPrediction(lpd) => Previous::Lpd(lpd.lpd_mode.divisions()[3]),
+            ChannelPrefix::FrequencyDomain(fd) => {
+                self.fd(&fd.fd_channel_stream, prefix.shared_ics())
+            }
+            ChannelPrefix::LinearPrediction(lpd) => Previous::Lpd(lpd),
         }
     }
 
-    fn fd(self, channel: &'a FdChannel) -> Previous<'a> {
+    fn fd(self, channel: &'a FdChannel, shared: Option<IcsInfo>) -> Previous<'a> {
+        // The window sequence is known before the first arithmetic symbol.
+        // A cold read can still validate the next short_fac_flag.
+        let Some(info) = shared.or(channel.ics_info) else {
+            return Previous::Pending(CoreMode::FrequencyDomain);
+        };
         let Spectrum::Decoded(windows) = &channel.ac_spectral_data.spectrum else {
-            return Previous::Fd(None);
+            return Previous::Fd { info, window: None };
         };
         let samples = self.config.frame_length().core_samples() as usize;
         match windows.last() {
             Some(last) if last.lines().checked_mul(windows.len()) == Some(samples) => {
-                Previous::Fd(Some(last))
+                Previous::Fd {
+                    info,
+                    window: Some(last),
+                }
             }
             _ => Previous::Unknown,
         }
@@ -111,6 +150,17 @@ impl<'a> FrameContext<'a> {
                     .map_or(active, |last| active.with_previous(last))
             }
         }
+    }
+}
+
+impl ChannelPrefix {
+    fn shared_ics(&self) -> Option<IcsInfo> {
+        if let Self::FrequencyDomain(fd) = self
+            && let FdTools::Stereo(stereo) = &fd.tools
+        {
+            return stereo.window.as_ref().map(|w| w.ics_info);
+        }
+        None
     }
 }
 
