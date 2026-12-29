@@ -153,7 +153,7 @@ pub struct VideoPacket {
     /// Present after a resynchronisation marker. The first packet uses the VOP header.
     header: Option<PacketHeader>,
     #[wire(skip)]
-    macroblocks: Vec<Macroblock>,
+    macroblocks: Box<[Macroblock]>,
 }
 
 impl fmt::Debug for VideoPacket {
@@ -224,7 +224,7 @@ impl Progress {
             None => NonZeroU8::try_from(coded.vop_quant)
                 .map_err(|_| invalid("vop_quant", coded.vop_quant.get()))?,
         };
-        let mut macroblocks = Vec::new();
+        let mut macroblocks = Vec::with_capacity(1);
         self.skip_stuffing(b)?;
         loop {
             let index = self.next;
@@ -261,7 +261,7 @@ impl Progress {
         }
         Ok(VideoPacket {
             header,
-            macroblocks,
+            macroblocks: macroblocks.into_boxed_slice(),
         })
     }
 }
@@ -269,14 +269,21 @@ impl Progress {
 // Peek across the complete next_resync_marker() alignment. A zero
 // prefix alone can also be an ordinary MCBPC, or macroblock stuffing.
 fn next_packet(b: &impl MsbLookahead, bound: usize) -> VideoResult<bool> {
-    if !b.has_bits(INTRA_RESYNC_BITS as usize + 1) || b.peek_bits(1)? != 0 {
+    if !b.has_bits(1) || b.peek_bits(1)? != 0 {
         return Ok(false);
     }
     let remaining = b.available_bits_up_to(bound) as u32;
     let alignment = (remaining - 1) % 8 + 1;
-    let n = alignment + INTRA_RESYNC_BITS;
+    let marker = (remaining - alignment).min(INTRA_RESYNC_BITS);
+    if marker == 0 {
+        return Ok(false);
+    }
+    // At a byte-bounded EOF the marker may have only its first one or
+    // two zero bytes. Let the header report the missing bits at their
+    // actual position instead of interpreting alignment as texture.
     let fill = (1u64 << (alignment - 1)) - 1;
-    Ok(remaining >= n && b.peek_bits(n)? == (fill << INTRA_RESYNC_BITS) | 1)
+    let expected = (fill << marker) | u64::from(marker == INTRA_RESYNC_BITS);
+    Ok(b.peek_bits(alignment + marker)? == expected)
 }
 
 pub(super) fn read(

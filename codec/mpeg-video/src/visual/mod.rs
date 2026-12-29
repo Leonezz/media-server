@@ -33,8 +33,8 @@ fn marker(b: &mut impl BitCursor, field: FieldSpec) -> VideoResult<()> {
 }
 
 fn align(b: &mut impl BitCursor) -> VideoResult<()> {
-    // next_start_code() contributes a zero and then ones to the next
-    // byte boundary. This is not H.262's run of zero bits.
+    // next_start_code() and next_resync_marker() contribute a zero and
+    // then ones to the next byte boundary (ISO/IEC 14496-2, 5.2.4–5).
     start::literal(b, Unit::F.zero_bit, 1, 0, "zero_bit")?;
     while !b.is_byte_aligned() {
         start::literal(b, Unit::F.one_bit, 1, 1, "one_bit")?;
@@ -59,18 +59,17 @@ fn remaining_bits(
     end: usize,
     name: &'static str,
 ) -> VideoResult<Range<usize>> {
-    let range = remaining_range(b, end, name)?;
+    let range = remaining_range(b, end);
+    if range.is_empty() {
+        return Err(VideoError::Missing { syntax: name });
+    }
     b.bit_range(field, range.len() as u32)?;
     Ok(range)
 }
 
-fn remaining_range(b: &impl BitRead, end: usize, name: &'static str) -> VideoResult<Range<usize>> {
-    let count = b.available_bits_up_to(end);
-    if count == 0 {
-        return Err(VideoError::Missing { syntax: name });
-    }
+fn remaining_range(b: &impl BitRead, end: usize) -> Range<usize> {
     // 'end' is relative to the caller's bounded (at most 64 MiB) sample.
-    Ok(end - count..end)
+    end - b.available_bits_up_to(end)..end
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,8 +222,11 @@ pub enum Header {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(id="visual_unit",spec=media_standards::ISO_14496_2_2004,syntax="6.2.1",semantics="6.3")]
 #[wire_transient(start_code_prefix, doc = "Fixed three-octet prefix 00 00 01.")]
-#[wire_transient(zero_bit, doc = "Start of next_start_code alignment.")]
-#[wire_transient(one_bit, doc = "Fill bit completing the next_start_code alignment.")]
+#[wire_transient(
+    zero_bit,
+    doc = "Start of alignment before a start code or resynchronisation marker."
+)]
+#[wire_transient(one_bit, doc = "Fill bit completing byte alignment.")]
 #[wire_scope(visual_object_sequence, doc = "Profile and level information.")]
 #[wire_scope(
     visual_object,

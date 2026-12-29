@@ -292,7 +292,10 @@ fn no_packet_for_an_uncoded_vop_and_no_consumption_of_the_next_prefix() {
     let (report, tail) = Picture::inspect_prefix_with(Bytes::from(with_next), ctx);
     assert!(report.parsed.is_err());
     assert_eq!(&tail[..], END);
-    failure(&[FLAT, &[0x7f]].concat(), ctx);
+    // Ordinary next_start_code() has no trailing zero bytes, unlike Studio.
+    for extra in [0, 0x7f] {
+        failure(&[FLAT, &[extra], END].concat(), ctx);
+    }
 }
 
 #[test]
@@ -405,4 +408,119 @@ fn a_partial_stuffing_code_after_the_header_is_truncated_not_an_impossible_mcbpc
         .unwrap_or_else(|| panic!("{t}"));
     assert_eq!(node.span.start, BitPos::from_total_bits(0, 49));
     assert_eq!(node.span.wire_bits(), 7);
+}
+
+#[test]
+fn packet_marker_cut_short_at_a_byte_boundary_is_not_texture() {
+    for n in 0..8 {
+        let ctx = layout(8, 32, false, true);
+        let mut bits = prefix(7, 2);
+        bits.push(INTRA);
+        bits.extend(std::iter::repeat_n((9, 1), n));
+        let padding = 8 - (23 + 9 * n as u32) % 8;
+        bits.push((padding, (1 << (padding - 1)) - 1));
+        let marker = (32 + 23 + 9 * n + padding as usize) / 8;
+        bits.extend([(17, 1), (1, 1), (5, 5), (1, 0), INTRA]);
+        let raw = syntax(0xb6, &bits);
+        picture(&raw, ctx);
+        for extra in [1, 2] {
+            let t = failure(&raw[..marker + extra], ctx);
+            let node = t
+                .find_by_path(&format!("{SECOND}.resync_marker"))
+                .unwrap_or_else(|| panic!("{n}: {t}"));
+            assert_eq!(node.status, NodeStatus::Truncated);
+            assert_eq!(node.span.start, BitPos::from_byte(marker));
+            assert_eq!(node.span.end, BitPos::from_byte(marker + extra));
+            assert_eq!(node.span, t.diagnostics[0].span);
+        }
+    }
+}
+
+#[test]
+fn aligned_coded_plane_without_a_single_macroblock_bit_is_truncated() {
+    let mut raw = syntax(
+        0xb6,
+        &[
+            (2, 0),
+            (1, 0),
+            (1, 1),
+            (10, 0),
+            (1, 1),
+            (1, 1),
+            (3, 0),
+            (5, 4),
+        ],
+    );
+    assert_eq!(raw.pop(), Some(0x7f));
+    let ctx = layout(1000, 16, false, false);
+    let t = failure(&raw, ctx);
+    let n = t
+        .find_by_path(&format!("{FIRST}.mcbpc"))
+        .unwrap_or_else(|| panic!("{t}"));
+    assert_eq!(n.status, NodeStatus::Truncated);
+    assert_eq!(n.span.start, BitPos::from_byte(raw.len()));
+    assert_eq!(n.span.wire_bits(), 0);
+    let cfg = check(
+        &rectangular_vol(1000, 16, 16, false, false),
+        Context::default(),
+    )
+    .0;
+    let fast = rejected(&raw, cfg.context());
+    let n = fast
+        .find_by_path("unit[0].video_object_plane.coded.macroblocks")
+        .unwrap();
+    assert_eq!(n.status, NodeStatus::Truncated);
+    assert_eq!(n.span.wire_bits(), 0);
+}
+
+#[test]
+fn a_parsed_section_alone_cannot_override_the_layer_discriminants() {
+    let vol = layer(&check(VOL, Context::default()).0, 0).clone();
+    let assert_deferred = |v: &Layer, why| {
+        assert!(
+            matches!(Combined::try_from(v), Err(codec_mpeg_video::VideoError::DeferredLayer{reason}) if reason==why)
+        );
+    };
+    for (kind, reason) in [
+        (LayerType::SimpleStudio, DeferredReason::Studio),
+        (LayerType::CoreStudio, DeferredReason::Studio),
+        (
+            LayerType::FineGranularityScalable,
+            DeferredReason::Scalability,
+        ),
+        (
+            LayerType::try_from(0xff).unwrap(),
+            DeferredReason::UnknownLayer,
+        ),
+    ] {
+        let mut v = vol.clone();
+        v.video_object_type_indication = kind;
+        assert_deferred(&v, reason);
+    }
+    for (version, reason) in [
+        (LayerVersion::Studio, DeferredReason::Studio),
+        (
+            LayerVersion::try_from(3).unwrap(),
+            DeferredReason::UnknownLayer,
+        ),
+    ] {
+        let mut v = vol.clone();
+        v.identifier.as_mut().unwrap().video_object_layer_verid = version;
+        assert_deferred(&v, reason);
+    }
+    let mut v = vol.clone();
+    let Section::Parsed(ref mut body) = v.body else {
+        panic!()
+    };
+    body.video_object_layer_shape = codec_mpeg_video::visual::codes::Shape::Binary;
+    assert_deferred(&v, DeferredReason::NonRectangular);
+    let mut v = vol;
+    let Section::Parsed(ref mut body) = v.body else {
+        panic!()
+    };
+    let Section::Parsed(ref mut rect) = body.rectangle else {
+        panic!()
+    };
+    rect.sprite_enable = codec_mpeg_video::visual::codes::Sprite::GlobalMotion;
+    assert_deferred(&v, DeferredReason::Sprite);
 }

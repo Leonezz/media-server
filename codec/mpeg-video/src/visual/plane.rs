@@ -148,7 +148,7 @@ impl CodedPlane {
         } else {
             None
         };
-        let macroblocks = remaining_range(b, end, "VOP macroblocks")?;
+        let macroblocks = remaining_range(b, end);
         Ok(Self {
             prediction,
             vop_rounding_type,
@@ -199,7 +199,12 @@ pub(super) fn seconds(b: &mut impl BitCursor, field: FieldSpec) -> VideoResult<u
 impl Plane {
     pub(super) fn read(b: &mut impl MsbLookahead, layout: Layout, end: usize) -> VideoResult<Self> {
         Self::read_with(b, layout, end, |b, _, coded| {
-            b.bit_range(CodedPlane::F.macroblocks, coded.macroblocks.len() as u32)?;
+            // Even the light path requires at least one bit of coded data.
+            // Charge an empty range to the field that actually ran out of input.
+            b.bit_range(
+                CodedPlane::F.macroblocks,
+                coded.macroblocks.len().max(1) as u32,
+            )?;
             Ok(())
         })
         .map(|(plane, _)| plane)
