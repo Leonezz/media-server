@@ -9,6 +9,7 @@ mod output;
 mod plan;
 mod query;
 mod selection;
+mod tap;
 #[cfg(feature = "tui")]
 mod tui;
 mod video;
@@ -80,6 +81,8 @@ enum Command {
     },
     /// List indexed entities or discover filter fields with "query fields".
     Query(query::Query),
+    /// Read a versioned, payload-free WireTap JSONL archive.
+    Tap(tap::Request),
     /// Run a versioned read-only plan or process JSON lines on one indexed recording.
     Run {
         #[command(flatten)]
@@ -240,6 +243,8 @@ enum ProbeError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Analyze(#[from] AnalyzerError),
+    #[error("{0}")]
+    Tap(#[from] analyzer_core::tap_archive::TapArchiveError),
     #[error("{}", .0.public_message())]
     Capture(#[from] LiveCaptureError),
     #[context]
@@ -405,6 +410,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
     match cli.command {
         #[cfg(feature = "tui")]
         Command::Tui(request) => request.run(cli.require_complete)?,
+        Command::Tap(request) => report(&mut writer, request.format, request.run()?)?,
         Command::Info {
             input,
             track,

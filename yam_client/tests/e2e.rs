@@ -422,6 +422,161 @@ async fn synthetic_rtsp_push_answers_a_player_pli_before_the_next_gop() {
 }
 
 #[tokio::test]
+async fn rtsp_tap_scopes_standalone_pull_and_each_pipe_output() {
+    use std::collections::{HashMap, HashSet};
+
+    use clap::Parser;
+    use stream_types::tap_archive::{
+        DeliveryStep, Direction, PacketSummary, SessionRole, TapRecord, TapSummary,
+    };
+    use yam_client::cli::{ClientCli, Command};
+
+    let srv = TestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = format!("rtsp://127.0.0.1:{}/live/tap_private_input", srv.rtsp_port);
+    let publisher = ClientCli::try_parse_from([
+        "yam_client",
+        "push",
+        &input,
+        "--size",
+        "160x96",
+        "--audio",
+        "none",
+        "--gop",
+        "6",
+        "--duration",
+        "4s",
+    ])
+    .unwrap();
+    let Command::Push(args) = publisher.command else {
+        unreachable!()
+    };
+    let observe = async {
+        srv.wait_stream_active("tap_private_input").await;
+        // No recording outputs: keep the real live queue active. With capture
+        // off the same fanout must still deliver the requested six pictures.
+        for (outputs, capture) in [(0, true), (1, true), (2, true), (2, false)] {
+            let path = dir.path().join(format!("pipe-{outputs}-{capture}.jsonl"));
+            let mut cli = vec!["yam_client".to_string()];
+            if outputs == 0 {
+                cli.extend(["pull".to_string(), input.clone()]);
+            } else {
+                cli.extend(["pipe".to_string(), "--input".to_string(), input.clone()]);
+                for ordinal in 0..outputs {
+                    cli.extend([
+                        "--output".to_string(),
+                        format!(
+                            "rtsp://127.0.0.1:{}/live/tap_private_{outputs}_{capture}_{ordinal}",
+                            srv.rtsp_port
+                        ),
+                    ]);
+                }
+            }
+            cli.extend(["--max-frames", "6", "--rtsp-transport", "tcp"].map(str::to_owned));
+            if capture {
+                cli.extend(["--tap-out".to_string(), path.display().to_string()]);
+            }
+            let cli = ClientCli::try_parse_from(cli).unwrap();
+            let report = match cli.command {
+                Command::Pull(args) => commands::pull::execute(cli.global, *args).await,
+                Command::Pipe(args) => commands::pipe::execute(cli.global, args).await,
+                _ => unreachable!(),
+            }
+            .unwrap();
+            assert_eq!(report.frames_forwarded, 6);
+            if outputs != 0 {
+                assert_eq!(report.sinks.len(), outputs);
+                assert!(report.sinks.iter().all(|sink| sink.frames_consumed == 6));
+            }
+            if !capture {
+                assert!(!path.exists());
+                continue;
+            }
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.ends_with('\n'));
+            assert!(!text.contains("tap_private"));
+            assert!(!text.contains("rtsp://"));
+            let rows: Vec<_> = text
+                .lines()
+                .map(|line| serde_json::from_str::<TapRecord>(line).unwrap())
+                .collect();
+            let mut sessions = HashMap::new();
+            let mut frames = HashMap::<u64, HashSet<_>>::new();
+            let mut units = HashMap::new();
+            let mut live = false;
+            let mut flushed = false;
+            for (index, row) in rows.iter().enumerate() {
+                assert_eq!(row.event_seq.get(), index as u64 + 1);
+                let session = row.session_id;
+                assert_eq!(
+                    *sessions.entry(session).or_insert(row.session_role),
+                    row.session_role
+                );
+                match &row.summary {
+                    TapSummary::TransportUnit {
+                        id,
+                        packet: PacketSummary::Rtp { .. },
+                        direction,
+                        ..
+                    } => {
+                        assert!(units.insert((session, *id), *direction).is_none());
+                    }
+                    TapSummary::FrameLineage {
+                        frame_seq,
+                        unit_ids,
+                        ..
+                    } if !unit_ids.is_empty() => {
+                        assert!(frames.entry(*frame_seq).or_default().insert(session));
+                    }
+                    TapSummary::LiveQueue(_) => {
+                        assert_eq!(row.session_role, SessionRole::Pull);
+                        live = true;
+                    }
+                    TapSummary::FrameDelivery {
+                        step: DeliveryStep::Flushed,
+                        ..
+                    } => {
+                        assert_eq!(row.session_role, SessionRole::Pull);
+                        flushed = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(live && flushed);
+            assert_eq!(sessions.len(), outputs + 1);
+            assert_eq!(
+                sessions
+                    .values()
+                    .filter(|role| **role == SessionRole::Pull)
+                    .count(),
+                1
+            );
+            // Reusing a local frame number in all clients is expected. Every
+            // ordered contributor must resolve in its own direction and scope.
+            assert!(frames.values().any(|ids| ids.len() == sessions.len()));
+            for row in rows {
+                if let TapSummary::FrameLineage { unit_ids, .. } = row.summary {
+                    let expected = match row.session_role {
+                        SessionRole::Pull => Direction::Rx,
+                        SessionRole::Push => Direction::Tx,
+                    };
+                    for id in unit_ids {
+                        assert_eq!(units.get(&(row.session_id, id)), Some(&expected));
+                    }
+                }
+            }
+        }
+    };
+    let (push, ()) = timeout(Duration::from_secs(12), async {
+        tokio::join!(commands::push::execute(publisher.global, args), observe)
+    })
+    .await
+    .unwrap();
+    push.unwrap();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn push_and_pull_with_assertions_and_flv_capture() {
     let srv = TestServer::start().await;
     let dir = tempfile::tempdir().unwrap();

@@ -45,6 +45,7 @@ pub mod presentation;
 pub mod schema;
 mod snapshot;
 pub mod source;
+pub mod tap_archive;
 pub use snapshot::SnapshotVec;
 
 pub use detect::{

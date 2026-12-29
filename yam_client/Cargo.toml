@@ -62,6 +62,7 @@ rtp-formats = { workspace = true }
 rtsp-client = { workspace = true }
 srt-client = { workspace = true }
 srt-proto = { workspace = true }
+stream-types = { workspace = true }
 turn-client = { workspace = true }
 turn-proto = { workspace = true }
 webrtc-client = { workspace = true }

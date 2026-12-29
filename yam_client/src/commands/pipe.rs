@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use stream_types::tap_archive::SessionRole;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -121,7 +122,12 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         } else {
             PullPurpose::Playback
         };
-        spawn_pull_with_selection(cfg, tap.producer(), cancel.clone(), purpose)?
+        spawn_pull_with_selection(
+            cfg,
+            tap.producer(SessionRole::Pull)?,
+            cancel.clone(),
+            purpose,
+        )?
     } else if use_mp4 {
         let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
         for k in &global.cenc_keys {
@@ -175,7 +181,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
                     moq_publish_mode: args.moq_publish_mode,
                     keyframe_tx: source.keyframe_tx.clone(),
                 };
-                spawn_protocol_push_sink(push_cfg, tap.producer(), cancel.clone())
+                spawn_protocol_push_sink(push_cfg, tap.producer(SessionRole::Push)?, cancel.clone())
             }
         })
         .collect::<ClientResult<Vec<_>>>()?;

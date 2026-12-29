@@ -1,3 +1,4 @@
+use stream_types::tap_archive::SessionRole;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -83,7 +84,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
 
     let (source, track_selection) = spawn_pull_with_selection(
         pull_cfg,
-        tap.producer(),
+        tap.producer(SessionRole::Pull)?,
         cancel.clone(),
         if file.as_ref().is_some_and(FileOutput::needs_track_selection) {
             PullPurpose::RecordWithSelection
