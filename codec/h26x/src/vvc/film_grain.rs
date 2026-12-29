@@ -199,6 +199,20 @@ impl VvcFilmGrainExtension {
     }
 }
 
+/// H.274 §8.5.2 facts needed even when the model tables are omitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcFilmGrainSignal {
+    Cancelled,
+    /// A reserved model, blending mode or dimension cannot replace an earlier model.
+    Ignored,
+    Model {
+        persistent: bool,
+        /// None for a separate colour description. Otherwise the minimum
+        /// input depths for Y, Cb and Cr, with None for unmodelled components.
+        input_depths: Option<[Option<u8>; 3]>,
+    },
+}
+
 impl VvcFilmGrainCharacteristics {
     /// H.274 §8.5.2 requires decoders to ignore the entire declaration
     /// on a reserved model, blending mode or dimension.
@@ -208,6 +222,34 @@ impl VvcFilmGrainCharacteristics {
             || self.extension.and_then(|e| e.resolution).is_some_and(|s| {
                 s.fg_pic_width_in_luma_samples == 0 || s.fg_pic_height_in_luma_samples == 0
             })
+    }
+
+    pub(super) fn signal(&self) -> VvcFilmGrainSignal {
+        if self.ignored() {
+            return VvcFilmGrainSignal::Ignored;
+        }
+        let input_depths = self.colour.is_none().then(|| {
+            let signed = self.fg_model_id == VvcFilmGrainModel::AutoRegression;
+            self.components.each_ref().map(|component| {
+                let c = component.as_ref()?;
+                // Signed n-bit values range from -2^(n-1) to 2^(n-1)-1.
+                // Complementing negative values also handles the exact
+                // negative endpoint. Unused slots are zero.
+                let peak = c
+                    .intervals
+                    .iter()
+                    .flat_map(|row| row.fg_comp_model_value)
+                    .map(|v| if v < 0 { !v } else { v })
+                    .max()
+                    .unwrap_or_default();
+                let bits = i32::BITS - peak.leading_zeros() + u32::from(signed);
+                Some(bits.max(8) as u8)
+            })
+        });
+        VvcFilmGrainSignal::Model {
+            persistent: self.fg_characteristics_persistence_flag,
+            input_depths,
+        }
     }
 
     /// All six model coefficients, with §8.5.2 defaults only for absent fields.

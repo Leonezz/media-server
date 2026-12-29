@@ -22,7 +22,8 @@ pub use vvc::depth::{
 };
 pub use vvc::film_grain::{
     VvcFilmGrainBlending, VvcFilmGrainCharacteristics, VvcFilmGrainColour, VvcFilmGrainComponent,
-    VvcFilmGrainExtension, VvcFilmGrainInterval, VvcFilmGrainModel, VvcFilmGrainSize,
+    VvcFilmGrainExtension, VvcFilmGrainInterval, VvcFilmGrainModel, VvcFilmGrainSignal,
+    VvcFilmGrainSize,
 };
 pub use vvc::object_mask::{
     VvcObjectMask, VvcObjectMaskBounds, VvcObjectMaskInfo, VvcObjectMaskLabels,

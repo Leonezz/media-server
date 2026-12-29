@@ -6,7 +6,7 @@ use display::Display;
 
 use super::{Ols, SliLayer, TimingOls, picture::Limits};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType,
+    VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType,
     access::{
         VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcOperatingPoint, VvcSequenceHeader,
         VvcVideoParameters, VvcVpsTiming, assembler::Picture, layers::bit, splitter::PhysicalPu,
@@ -221,6 +221,28 @@ impl<'a> BpPictures<'a> {
             display.check(self.frame_field_layers)?;
         }
         Ok(())
+    }
+
+    /// Only a present PU supplies the active SPS. A later PU can
+    /// already have replaced its parameter slot when the AU closes.
+    pub(in crate::access::assembler::repetition) fn sample_format(
+        &self,
+        layer: u8,
+    ) -> Option<(VvcChromaFormat, u8)> {
+        match &self.source {
+            Source::Single(pic) if pic.header.nuh_layer_id.get() == layer => {
+                let sps = &pic.config.sequence().prefix;
+                Some((
+                    sps.sps_chroma_format_idc,
+                    sps.sample_format?.sps_bitdepth_minus8 + 8,
+                ))
+            }
+            Source::Single(_) => None,
+            Source::Physical(pus) => {
+                let i = pus.binary_search_by_key(&layer, |p| p.layer.get()).ok()?;
+                Some(pus[i].mask.sample_format())
+            }
+        }
     }
 
     // D.12.6. A nested message can apply to pictures in other PUs.

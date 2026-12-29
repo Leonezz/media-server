@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     VvcFilmGrainBlending, VvcFilmGrainExtension, VvcFilmGrainInterval, VvcFilmGrainModel,
-    VvcFilmGrainSize,
+    VvcFilmGrainSignal, VvcFilmGrainSize,
 };
 use wire_codec::{BitWrite, MsbBitWriter, cicp::CicpMatrixCoefficients};
 
@@ -25,6 +25,14 @@ fn vtm_grain_keeps_the_transmitted_rows_and_physical_escape_positions() {
     let (sei, tree) = valid(Prefix, VTM);
     assert_eq!(sei.messages[0].interpreted_bits, 223);
     assert!(sei.has_vcl_associated());
+    let (header, offset, ..) = sei.layer_payloads(0).next().unwrap();
+    assert_eq!(
+        sei.film_grain_at(header, offset),
+        Some(VvcFilmGrainSignal::Model {
+            persistent: true,
+            input_depths: Some([Some(8), Some(10), Some(8)]),
+        })
+    );
     let v = info(&sei);
     assert_eq!(v.fg_model_id, VvcFilmGrainModel::FrequencyFiltering);
     assert_eq!(v.fg_blending_mode_id, VvcFilmGrainBlending::Additive);
@@ -140,6 +148,8 @@ fn dispatch_and_prefixes_distinguish_cancel_reserved_suffix_and_partial_coeffici
     assert!(tree.find_by_path("fg_model_id").is_none());
     let (suffix, tree) = valid(Suffix, VTM);
     assert!(matches!(suffix.messages[0].data, SeiData::Opaque));
+    let (header, offset, ..) = suffix.layer_payloads(0).next().unwrap();
+    assert_eq!(suffix.film_grain_at(header, offset), None);
     assert_eq!(
         node(&tree, "payload_type").meaning.as_deref(),
         Some("reserved_message")
@@ -396,6 +406,46 @@ fn extension_presence_uses_the_bounded_payload_and_requires_the_alignment_marker
 }
 
 #[test]
+fn late_nested_signals_keep_depth_requirements_and_distinguish_ignored_from_cancel() {
+    use VvcFilmGrainSignal::{Cancelled, Ignored, Model};
+    let samples = [
+        (
+            finish(model(1, 0, None, [&[-128, 128], &[-32768], &[0]])),
+            Model {
+                persistent: false,
+                input_depths: Some([Some(9), Some(16), Some(8)]),
+            },
+        ),
+        (
+            finish(model(0, 0, Some([4, 4, 1, 1, 1]), [&[], &[1024], &[]])),
+            Model {
+                persistent: false,
+                input_depths: None,
+            },
+        ),
+        (finish(model(2, 0, None, [&[]; 3])), Ignored),
+        (finish(model(0, 3, None, [&[]; 3])), Ignored),
+        (extension(Some((1, 0))), Ignored),
+        (vec![0xc0], Cancelled),
+    ];
+    for count in [0, 4096] {
+        let mut raw = [42, 1, 0x59].repeat(count);
+        for (body, _) in &samples {
+            raw.extend([133, 3 + body.len() as u8, 0x30, 19, body.len() as u8]);
+            raw.extend(body);
+        }
+        raw.push(0x80);
+        let ebsp = rbsp_vec_to_ebsp_bytes(raw);
+        let messages = plain(Prefix, &ebsp).unwrap();
+        assert_eq!(messages, inspect(Prefix, &ebsp).parsed.unwrap());
+        let signals = messages
+            .layer_payloads(0)
+            .filter_map(|(header, offset, ..)| messages.film_grain_at(header, offset));
+        assert!(signals.eq(samples.iter().map(|s| s.1)));
+    }
+}
+
+#[test]
 fn maximal_overlapping_models_are_charged_even_if_an_earlier_message_used_the_budget() {
     let mut b = MsbBitWriter::new();
     b.write_bits(13, 7).unwrap();
@@ -426,5 +476,25 @@ fn maximal_overlapping_models_are_charged_even_if_an_earlier_message_used_the_bu
         256
     );
     assert_eq!(detail_bytes(&sei.messages[0].data), cost);
-    assert!(sei.retained_heap_bytes() >= limit * cost + buffer_bytes(&sei.messages));
+    assert_eq!(sei.omitted_picture_signals.len(), 2);
+    let mut signals = sei
+        .layer_payloads(0)
+        .skip(limit)
+        .map(|(header, offset, ..)| sei.film_grain_at(header, offset));
+    assert_eq!(
+        signals.next(),
+        Some(Some(VvcFilmGrainSignal::Model {
+            persistent: true,
+            input_depths: Some([Some(8); 3]),
+        }))
+    );
+    assert_eq!(signals.next(), Some(Some(VvcFilmGrainSignal::Cancelled)));
+    assert_eq!(signals.next(), None);
+    assert_eq!(
+        sei.retained_heap_bytes(),
+        limit * cost
+            + buffer_bytes(&sei.messages)
+            + buffer_bytes(&sei.omitted_pu_payloads)
+            + buffer_bytes(&sei.omitted_picture_signals)
+    );
 }

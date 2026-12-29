@@ -16,13 +16,13 @@ pub(in crate::access) use targets::PictureTargets;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSyntax,
+    VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSyntax,
     access::{VvcTimingContext, layers::bit},
 };
 use bytes::Bytes;
 use codec_h26x::{
-    SeiPayload, VvcDependentRap, VvcExtendedDrap, VvcFieldInfo, VvcNestingTargets,
-    VvcPictureStructure, VvcSeiMessages,
+    SeiPayload, VvcDependentRap, VvcExtendedDrap, VvcFieldInfo, VvcFilmGrainSignal,
+    VvcNestingTargets, VvcPictureStructure, VvcSeiMessages,
 };
 use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use wire_codec::{WireCodecError, ebsp::unescape_ebsp_to_rbsp};
@@ -508,6 +508,34 @@ pub(in crate::access) struct CheckedSei {
     pub regions: regions::RegionBounds,
 }
 
+// H.266 D.12.2 and H.274 §§8.5.2, 8.30.3.1. Unwrapped messages
+// also have an implicit single-stage application to the decoded picture.
+// Missing VUI colour fields can be supplied externally.
+fn check_grain(
+    pictures: &BpPictures<'_>,
+    mut layers: u64,
+    depths: [Option<u8>; 3],
+) -> VvcCodecResult<()> {
+    while layers != 0 {
+        let layer = layers.trailing_zeros() as u8;
+        layers &= layers - 1;
+        let Some((chroma, depth)) = pictures.sample_format(layer) else {
+            continue;
+        };
+        if chroma == VvcChromaFormat::Monochrome && (depths[1].is_some() || depths[2].is_some()) {
+            return Err(VvcCodecError::picture(
+                "film grain inherits a monochrome input but models chroma",
+            ));
+        }
+        if depths.into_iter().flatten().any(|min| min > depth) {
+            return Err(VvcCodecError::picture(
+                "film grain coefficient exceeds inherited bit depth",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl<'a> AuSei<'a> {
     /// D.2.2 and D.6.2. Without the active SPS we can prove intersections
     /// by ID or whole-layer selection but cannot infer singleton coverage.
@@ -704,6 +732,15 @@ impl<'a> AuSei<'a> {
             }
             // Content::add has bounded expansion. A lone pending message
             // has at most 56 assigned layers and 1000 subpicture IDs.
+            if whole != 0
+                && let Some(pictures) = &self.timing.pictures
+                && let Some(VvcFilmGrainSignal::Model {
+                    input_depths: Some(depths),
+                    ..
+                }) = messages.film_grain_at(header, offset)
+            {
+                check_grain(pictures, whole, depths)?;
+            }
             if let Some(info) = messages.dependent_rap_at(header, offset) {
                 self.drap.insert(layers, whole, ids, index, info);
             }

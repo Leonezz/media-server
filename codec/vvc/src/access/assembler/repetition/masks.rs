@@ -118,6 +118,10 @@ impl MaskPicture {
         self.pending = None;
     }
 
+    pub(super) fn sample_format(&self) -> (VvcChromaFormat, u8) {
+        (self.geometry.chroma, self.geometry.depth)
+    }
+
     fn resolve(&mut self) -> VvcCodecResult<Geometry> {
         if let Some((prefix, bytes)) = self.pending.take() {
             let mut b = OwnedRbspBitReader::new(bytes);

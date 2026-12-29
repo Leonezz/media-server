@@ -4,7 +4,7 @@
 use super::{
     MAX_SEI_DETAIL_HEAP_BYTES, PrefixSyntax, VvcBufferingPeriod, VvcDecodingUnitPrefix,
     VvcExtendedDrap, VvcFrameFieldInfo, VvcPayloadSyntax, VvcScalableNesting, VvcSei,
-    VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui, nesting,
+    VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui, film_grain::VvcFilmGrainSignal, nesting,
 };
 use crate::{SeiData, SeiPayload};
 use std::{ops::Range, sync::Arc};
@@ -73,6 +73,7 @@ pub enum VvcDependentRap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PictureSignal {
     Field(VvcFrameFieldInfo),
+    Grain(VvcFilmGrainSignal),
     Rap(VvcDependentRap),
     Regions(Option<super::annotated_regions::VvcRegionSummary>),
 }
@@ -81,6 +82,12 @@ impl PictureSignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
+            SeiData::Codec(VvcSeiPayload::FilmGrainCharacteristics(info)) => {
+                Some(Self::Grain(info.as_ref().map_or(
+                    VvcFilmGrainSignal::Cancelled,
+                    super::VvcFilmGrainCharacteristics::signal,
+                )))
+            }
             SeiData::Codec(VvcSeiPayload::AnnotatedRegions(info)) => Some(Self::Regions(
                 info.as_ref().map(super::VvcAnnotatedRegions::summary),
             )),
@@ -140,6 +147,21 @@ impl VvcSeiMessages {
         }
         match self.picture_signal_at(offset)? {
             PictureSignal::Field(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// H.274 §8.5 signal at a logical offset returned by [`Self::layer_payloads`].
+    /// Only a complete prefix message can supply a model or cancel it.
+    pub fn film_grain_at(&self, header: SeiPayload, offset: u32) -> Option<VvcFilmGrainSignal> {
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::FilmGrainCharacteristics
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Grain(info) => Some(info),
             _ => None,
         }
     }

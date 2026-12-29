@@ -2,6 +2,7 @@
 use super::*;
 use codec_h26x::{VvcAuxiliaryId, VvcLayerRole};
 
+mod film_grain;
 mod masks;
 mod regions;
 
