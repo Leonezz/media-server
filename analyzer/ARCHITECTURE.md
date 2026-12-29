@@ -1059,7 +1059,11 @@ and preserves a missing or unverifiable dependency at the requested depth.
   selects the region. When that region is treated as a picture, sample
   tracing clips each interpolation tap to its component bounds before
   reading the reference. The trace retains the requested coordinate as
-  `extended_from`. Filtering obeys a separate boundary flag.
+  `extended_from`. Filtering obeys separate boundary flags. With one
+  rectangular slice per subpicture and no ALF, each slice can use its own
+  deblocking offsets and SAO settings when all shared edges are closed.
+  The decoder keeps picture coordinates for prediction and applies the
+  slice settings during filtering.
   [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
   picture and inter-layer slots before a picture can become a reference.

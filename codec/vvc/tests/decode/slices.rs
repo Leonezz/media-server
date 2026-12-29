@@ -88,6 +88,99 @@ fn independent_slices_apply_their_own_sao_and_deblocking_before_tmvp() {
     );
 }
 
+// VTM 24.0 encoder_lowdelay_P + lossless_mixed, CTU64, QP 30,
+// SliceLevelDblk/Sao and one rectangle per 64x64 subpicture. Compare
+// DecoderApp's 8-bit planes and DPH, then replay without any hash SEI.
+fn check_subpicture_filters(bytes: &[u8], count: usize, expected: &str) {
+    let pictures = super::reference_output(bytes, count, expected);
+    let stripped = without_suffix_sei_from(bytes, 0);
+    assert_eq!(stripped.len(), count);
+    let mut order = VvcOutputOrder::default();
+    let mut support = DecodeSupport::default();
+    let mut decoder = Decoder::with_block_maps(1);
+    for (au, pic) in stripped.iter().zip(pictures) {
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .unwrap();
+        let map = pic.block_map().unwrap();
+        super::blocks::check_index(map);
+        assert!(
+            map.units()
+                .iter()
+                .all(|cu| cu.slice_index == (cu.rect.x / 64) as usize)
+        );
+        let bare = decoder.decode(au).unwrap().unwrap();
+        assert_eq!(bare.block_map(), Err(BlockMapError::BudgetExceeded));
+        assert_eq!(bare.hash_checks().count(), 0);
+        for c in 0..3 {
+            assert!(bare.rows(c).eq(pic.rows(c)));
+        }
+    }
+}
+
+#[test]
+fn subpicture_filters_preserve_motion_and_references_between_pictures() {
+    // Only the SPS closes the seam. The right slice is lossless.
+    let stream = include_bytes!("../vtm-subpic-local.vvc");
+    for (i, au) in assemble(stream).iter().enumerate() {
+        let [left, right] = au.slices() else {
+            panic!("expected two subpictures")
+        };
+        for (slice, enabled) in [(left, true), (right, false)] {
+            let sh = &slice.controls;
+            assert_eq!(sh.sh_deblocking_filter_disabled_flag, Some(!enabled));
+            assert_eq!(sh.sh_sao_luma_used_flag, Some(enabled));
+            assert_eq!(sh.sh_sao_chroma_used_flag, Some(enabled));
+            if i != 0 {
+                assert!(slice.collocated_reference(au.picture_header()).is_some());
+            }
+        }
+    }
+    check_subpicture_filters(
+        stream,
+        3,
+        "8f5e76138b19047249139b82416ec6b838d3a8b80fbf561f1528b8f337b20494",
+    );
+}
+
+#[test]
+fn subpicture_filters_require_closed_edges_on_both_sides() {
+    // Reverse the lossless side. The right slice's beta/tC offsets
+    // are +12. Opening both SPS gates changes Y(63,0)/Y(64,0) from
+    // 96/99 to 97/98 even though the left slice disables deblocking.
+    check_subpicture_filters(
+        include_bytes!("../vtm-subpic-dbf-closed.vvc"),
+        1,
+        "78ff30d838fbcb92f09132049a50a2bc9e8100228a1342a3d0e457c33fd3b02b",
+    );
+    // Identical VCL with SAO only on the left. Closing either PPS
+    // gate suffices. With both open and SPS flags [1,0], the left
+    // SAO still uses the right samples, changing 50 luma values.
+    for bytes in [
+        include_bytes!("../vtm-subpic-sao-slice.vvc"),
+        include_bytes!("../vtm-subpic-sao-tile.vvc"),
+    ] {
+        check_subpicture_filters(
+            bytes,
+            1,
+            "5c54ce9acf1f87b471db2faa19c05b300aaf7430dff2bf5ec1da513bdf77caa6",
+        );
+    }
+    for (bytes, reason) in [
+        (
+            include_bytes!("../vtm-subpic-dbf-open.vvc").as_slice(),
+            "per-slice deblocking overrides",
+        ),
+        (
+            include_bytes!("../vtm-subpic-sao-open.vvc").as_slice(),
+            "per-slice loop-filter parameters",
+        ),
+    ] {
+        unsupported(&assemble(bytes)[0], reason);
+        unsupported(&without_suffix_sei_from(bytes, 0)[0], reason);
+    }
+}
+
 #[test]
 fn all_slice_leaves_and_reference_slots_match_vtm_in_decoding_order() {
     for (bytes, count, expected, pixels) in [

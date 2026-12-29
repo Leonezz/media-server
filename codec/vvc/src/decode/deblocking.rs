@@ -193,6 +193,35 @@ pub(super) fn independent<T>(au: &CodedPicture<'_, T>) -> bool {
                     .all(Vec::is_empty)))
 }
 
+// §§6.5.1, 8.8.3.2 and 8.8.4.2. The PPS binds at least one complete
+// rectangular slice to every subpicture. Equal counts therefore prove
+// one per region, even with explicit slice addresses. DBF tests both
+// sides, but SAO tests the current subpicture. Require closure on every
+// side unless the PPS already closes the boundaries.
+fn isolated_subpictures<T>(au: &CodedPicture<'_, T>) -> bool {
+    let config = au.config();
+    let (Some(layout), Some(grid)) = (&config.sequence().subpictures, &config.picture().grid)
+    else {
+        return false;
+    };
+    let rectangles = grid.rectangular_slices();
+    // Subpictures can split a tile into strips. Only rely on the
+    // tile gate when each slice starts at its own tile.
+    let tiled = grid.pps_loop_filter_across_tiles_enabled_flag == Some(false)
+        && rectangles
+            .windows(2)
+            .all(|pair| pair[0].first_tile < pair[1].first_tile);
+    config.is_independent_layer()
+        && layout.regions.len() == au.slices().len()
+        && rectangles.len() == au.slices().len()
+        && (tiled
+            || grid.pps_loop_filter_across_slices_enabled_flag != Some(true)
+            || layout
+                .regions
+                .iter()
+                .all(|region| region.sps_loop_filter_across_subpic_enabled_flag != Some(true)))
+}
+
 // The picture-wide postpass retains one record per coded leaf.
 pub(super) const MAX_CUS: usize = 1 << 16;
 
@@ -557,12 +586,15 @@ pub(super) fn plan<S, T>(
     let Some(reason) = reason else {
         return Ok(FilterPlan::Picture);
     };
-    if super::multiple_subpictures(au.config())
-        || first
-            .sh_alf_enabled_flag
-            .or(au.picture_header().ph_alf_enabled_flag)
-            == Some(true)
-    {
+    // Subpictures keep the native walker in full-picture coordinates.
+    // A strip or column view cannot preserve their reference clipping.
+    let subpictures = super::multiple_subpictures(au.config());
+    let separate = if subpictures {
+        isolated_subpictures(au)
+    } else {
+        independent(au)
+    };
+    if (subpictures && !separate) || super::slice_alf(au, first) {
         return Err(DecodeError::Unsupported(reason));
     }
     if !within_work_limit(
@@ -571,7 +603,7 @@ pub(super) fn plan<S, T>(
     ) {
         return Err(DecodeError::Limit);
     }
-    if independent(au) {
+    if separate {
         Ok(FilterPlan::Separate)
     } else if supports_strips(au, batch) {
         Ok(FilterPlan::Strips)
