@@ -2,11 +2,11 @@
 //! extension bits. A PU can span several NAL units of either SEI kind.
 
 use super::{
-    VvcDecodingUnitInfo, VvcScalableNesting, VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui,
-    nesting,
+    MAX_SEI_DETAIL_HEAP_BYTES, VvcBufferingPeriod, VvcDecodingUnitInfo, VvcScalableNesting,
+    VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui, nesting,
 };
 use crate::{SeiData, SeiPayload};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 use wire_codec::{WireCodecError, WireCodecResult};
 
 // PicUnitRepConSeiList. In particular 130 is subject to a DU limit, not
@@ -43,7 +43,35 @@ fn records(
         }))
 }
 
+// D.2.2 compares the complete payloads for all BP messages with the
+// same targets. One parsed BP suffices for D.3.2 after that check. Keep
+// an index for retained details and a single fallback for omitted ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Period {
+    Kept(usize),
+    Omitted(Box<VvcBufferingPeriod>),
+}
+
+impl Period {
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Kept(_) => 0,
+            Self::Omitted(bp) => bp.heap_bytes(),
+        }
+    }
+}
+
 impl VvcSeiMessages {
+    fn buffering_period(&self) -> Option<&VvcBufferingPeriod> {
+        match self.first_bp.as_ref()? {
+            Period::Kept(i) => match &self.messages.get(*i)?.data {
+                SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => Some(bp),
+                _ => None,
+            },
+            Period::Omitted(bp) => Some(bp),
+        }
+    }
+
     /// Implementation budget for PU repetition checks, independent of
     /// the Wire tree and optional details. At most 384 KiB of extra ranges
     /// per NAL, including children of omitted scalable nesting messages.
@@ -84,6 +112,15 @@ impl VvcSeiMessages {
                 self.fillers[0] = Some((header, offset));
             }
         }
+        if let SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) = data
+            && self.first_bp.is_none()
+        {
+            self.first_bp = Some(if omitted {
+                Period::Omitted(bp.clone())
+            } else {
+                Period::Kept(self.messages.len())
+            });
+        }
         let duis = self.duis.record(header, offset, data, omitted);
         // The only container, scalable nesting (133), is itself in the list.
         if !constrained(header.kind) {
@@ -121,6 +158,14 @@ impl VvcSeiMessages {
             });
         }
         self.duis.check_budget()?;
+        if let Some(targets) = &self.omitted_targets
+            && targets.bp_bytes > MAX_SEI_DETAIL_HEAP_BYTES
+        {
+            return Err(WireCodecError::LengthOverflow {
+                value: targets.bp_bytes,
+                max: MAX_SEI_DETAIL_HEAP_BYTES,
+            });
+        }
         if self.targeted_ids > Self::MAX_LAYER_TARGETS {
             return Err(WireCodecError::LengthOverflow {
                 value: self.targeted_ids,
@@ -172,6 +217,7 @@ struct Selection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OlsSelection {
+    bp: Option<Arc<VvcBufferingPeriod>>,
     duis: Range<u32>,
     children: Range<u32>,
     timing: nesting::Timing,
@@ -181,6 +227,9 @@ struct OlsSelection {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Selections {
+    // Independently bound BP fallbacks for discarded wrappers. A
+    // direct timing group needs at most one BP per NAL.
+    bp_bytes: usize,
     ranges: Vec<Selection>,
     ols: Vec<OlsSelection>,
     ids: Vec<u16>,
@@ -193,7 +242,21 @@ impl Selections {
         if let Some(ids) = sn.ols_indices() {
             let ids = self.extend(ids);
             let subpictures = self.extend(sn.subpicture_ids().unwrap_or_default());
+            let bp = sn.nested.buffering_period().and_then(|bp| {
+                // Repeated wrappers can share the same interpretation.
+                // Payload agreement still compares full RBSP bytes.
+                if let Some(prior) = self.ols.last().and_then(|s| s.bp.as_ref())
+                    && prior.as_ref() == bp
+                {
+                    return Some(Arc::clone(prior));
+                }
+                self.bp_bytes = self
+                    .bp_bytes
+                    .saturating_add(bp.heap_bytes() + 2 * size_of::<usize>());
+                (self.bp_bytes <= MAX_SEI_DETAIL_HEAP_BYTES).then(|| Arc::new(bp.clone()))
+            });
             self.ols.push(OlsSelection {
+                bp,
                 duis,
                 children,
                 timing: sn.nested.timing,
@@ -225,12 +288,16 @@ impl Selections {
             + buffer_bytes(&self.ranges)
             + buffer_bytes(&self.ids)
             + buffer_bytes(&self.ols)
+            + self.bp_bytes
     }
 }
 
 /// One direct timing scope or one explicit OLS wrapper in H.266 D.2.2.
 pub struct VvcSeiTimingGroup<'a> {
     pub timing: nesting::Timing,
+    /// First readable BP in this group, including omitted details.
+    /// Compare all payloads for agreement before using these fields.
+    pub buffering_period: Option<&'a VvcBufferingPeriod>,
     /// None for direct timing associated with the CVS by D.2.2.
     pub ols_indices: Option<&'a [u16]>,
     /// Empty indicates all subpictures of the targeted OLSs.
@@ -269,6 +336,7 @@ impl VvcSeiMessages {
     /// these groups in decoding order to the active VPS.
     pub fn timing_groups(&self) -> impl Iterator<Item = VvcSeiTimingGroup<'_>> {
         let direct = self.timing.any().then_some(VvcSeiTimingGroup {
+            buffering_period: self.buffering_period(),
             timing: self.timing,
             ols_indices: None,
             subpicture_ids: &[],
@@ -281,6 +349,7 @@ impl VvcSeiMessages {
                 return None;
             };
             Some(VvcSeiTimingGroup {
+                buffering_period: sn.nested.buffering_period(),
                 timing: sn.nested.timing,
                 ols_indices: Some(sn.ols_indices()?),
                 subpicture_ids: sn.subpicture_ids().unwrap_or_default(),
@@ -313,6 +382,7 @@ impl VvcSeiMessages {
                 }
                 let ids = &all[s.ids.start as usize..s.ids.end as usize];
                 VvcSeiTimingGroup {
+                    buffering_period: s.bp.as_deref(),
                     timing: s.timing,
                     ols_indices: Some(ids),
                     subpicture_ids: &all[s.subpictures.start as usize..s.subpictures.end as usize],

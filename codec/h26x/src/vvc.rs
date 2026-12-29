@@ -58,6 +58,7 @@ pub struct VvcSeiMessages {
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
     omitted_declarations: Vec<(SeiPayload, u32, VvcSeiDeclaration)>,
     duis: dui::Index,
+    first_bp: Option<repetition::Period>,
     targeted_ids: usize,
     omitted_targets: Option<Box<repetition::Selections>>,
     fillers: [Option<(SeiPayload, u32)>; 2],
@@ -142,6 +143,10 @@ impl VvcSeiMessages {
             + buffer_bytes(&self.omitted_pu_payloads)
             + self.declaration_bytes()
             + self.duis.heap_bytes()
+            + self
+                .first_bp
+                .as_ref()
+                .map_or(0, repetition::Period::heap_bytes)
             + self
                 .omitted_targets
                 .as_ref()

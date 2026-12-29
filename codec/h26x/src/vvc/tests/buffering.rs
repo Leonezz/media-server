@@ -287,3 +287,71 @@ fn maximum_tables_preserve_domain_order_and_count_towards_detail_budget() {
         buffer_bytes(&sei.messages) + retained * cost + buffer_bytes(&sei.omitted_pu_payloads)
     );
 }
+
+#[test]
+fn buffering_period_association_survives_direct_and_nested_detail_limits() {
+    let direct = [0, 4, 0x80, 0, 0, 0xc8];
+    // A preceding SLI may fill the detail list without preventing a
+    // later BP in the same group from applying to an AU.
+    let mut body = [203, 1, 0x80].repeat(MAX_SEI_MESSAGES);
+    body.extend(direct);
+    body.extend(direct);
+    body.push(0x80);
+    let sei = plain(Prefix, &rbsp_vec_to_ebsp_bytes(body)).unwrap();
+    assert_eq!(sei.omitted_messages, 2);
+    let group = sei.timing_groups().next().unwrap();
+    let bp = group.buffering_period.unwrap();
+    assert_eq!(bp.sublayers[0][0].bp_nal_initial_cpb_removal_delay, Some(1));
+    assert_eq!(
+        sei.retained_heap_bytes(),
+        buffer_bytes(&sei.messages) + buffer_bytes(&sei.omitted_pu_payloads) + bp.heap_bytes()
+    );
+
+    let record = |i: usize| {
+        [
+            133,
+            7,
+            0xb8,
+            0,
+            4,
+            0x80,
+            0,
+            0,
+            if i.is_multiple_of(2) { 0xc8 } else { 0xe8 },
+        ]
+    };
+    let cost = bp.heap_bytes() + 2 * size_of::<usize>();
+    let kept = MAX_SEI_DETAIL_HEAP_BYTES / cost;
+    // Alternate the signalled offsets to exercise the exact bound even
+    // when adjacent equal declarations share their interpretation.
+    let mut body = [133, 4, 0xb8, 130, 1, 0x80].repeat(MAX_SEI_MESSAGES);
+    body.extend((0..kept).flat_map(record));
+    body.push(0x80);
+    let declared = plain(Prefix, &rbsp_vec_to_ebsp_bytes(body.clone())).unwrap();
+    let mut groups = declared.timing_groups();
+    assert!(
+        groups
+            .by_ref()
+            .take(MAX_SEI_MESSAGES)
+            .all(|group| group.buffering_period.is_none())
+    );
+    assert!(
+        groups
+            .map(|group| {
+                group.buffering_period.unwrap().sublayers[0][0].bp_nal_initial_cpb_removal_offset
+            })
+            .eq((0..kept).map(|i| Some((i % 2) as u32)))
+    );
+    let targets = declared.omitted_targets.as_ref().unwrap();
+    assert!(targets.heap_bytes() >= kept * cost);
+
+    body.pop();
+    body.extend(record(kept));
+    body.push(0x80);
+    let excess = rbsp_vec_to_ebsp_bytes(body);
+    assert!(matches!(
+        inspect(Prefix,&excess).parsed,
+        Err(SeiError::Framing(wire_codec::WireCodecError::LengthOverflow {value,max}))
+            if value == (kept+1)*cost && max==MAX_SEI_DETAIL_HEAP_BYTES
+    ));
+}

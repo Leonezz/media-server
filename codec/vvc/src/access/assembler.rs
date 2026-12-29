@@ -14,7 +14,7 @@ use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspect
 mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
-pub(super) use repetition::{AuSei, PuSei, TimingOls};
+pub(super) use repetition::{AuSei, BpLimits, CvsBuffering, PuSei, TimingOls};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +616,7 @@ enum Sequence {
 pub struct VvcAccessUnitAssembler<T = ()> {
     sets: ParameterSets,
     sps_in_cvs: u16,
+    buffering: CvsBuffering,
     same_timing: bool,
     last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
@@ -634,6 +635,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
         Self {
             sets: ParameterSets::default(),
             sps_in_cvs: 0,
+            buffering: CvsBuffering::default(),
             same_timing: false,
             last: None,
             sequence: Sequence::Start,
@@ -833,6 +835,8 @@ impl<T> VvcAccessUnitAssembler<T> {
         }
         let picture = self.take_picture()?;
         let kind = picture.header.nal_unit_type;
+        let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
+            || (!picture.mixed() && kind.is_idr());
         if !self.layered {
             let layer = super::layers::bit(picture.header.nuh_layer_id);
             let multi = picture
@@ -848,6 +852,11 @@ impl<T> VvcAccessUnitAssembler<T> {
                 if multi { 0 } else { layer },
                 self.same_timing,
                 picture.config.operating_points().timing_ols(),
+            )
+            .with_buffering(
+                &mut self.buffering,
+                start,
+                BpLimits::sequence(picture.config.sequence()),
             )
             .with_max_ctbs(pic_size_in_ctbs(
                 &picture.config.sequence().prefix,
@@ -869,8 +878,6 @@ impl<T> VvcAccessUnitAssembler<T> {
                 }
             }
         }
-        let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
-            || (!picture.mixed() && kind.is_idr());
         if start {
             self.sps_in_cvs = 0;
         }

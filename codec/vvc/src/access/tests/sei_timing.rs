@@ -3,6 +3,8 @@
 use super::*;
 use crate::VvcNaluType::PrefixSeiNut;
 
+mod buffering;
+
 const GROUPED: &[u8] = include_bytes!("../../../tests/vtm-grouped.vvc");
 const SEPARATE: &[u8] = include_bytes!("../../../tests/vtm-ols.vvc");
 

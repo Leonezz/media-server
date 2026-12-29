@@ -2,7 +2,7 @@
 //! agreement is checked per target over the complete multi-layer AU.
 
 mod timing;
-pub(in crate::access) use timing::TimingOls;
+pub(in crate::access) use timing::{BpLimits, CvsBuffering, TimingOls};
 
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax};
 use bytes::Bytes;
@@ -103,13 +103,21 @@ fn record(counts: &mut Counts, nal: &VvcNalUnit) -> VvcCodecResult<()> {
 // physical PU in which the nested declaration was received. A whole-layer
 // declaration must agree with every previously targeted subpicture, even
 // if their separate declarations were themselves allowed to differ.
-enum Target {
-    Whole(usize),
-    Parts(HashMap<u16, usize>),
+#[derive(Clone)]
+enum Target<T = usize> {
+    Whole(T),
+    Parts(HashMap<u16, T>),
 }
 
-impl Target {
-    fn accepts(&mut self, ids: &[u16], value: usize) -> bool {
+impl<T: Copy + Eq> Target<T> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Whole(_) => 1,
+            Self::Parts(parts) => parts.len(),
+        }
+    }
+
+    fn accepts(&mut self, ids: &[u16], value: T) -> bool {
         match self {
             Self::Whole(first) => *first == value,
             Self::Parts(by_id) if ids.is_empty() => {
@@ -250,6 +258,16 @@ impl<'a> AuSei<'a> {
             pending: None,
             content: Content::default(),
         }
+    }
+
+    pub(in crate::access) fn with_buffering(
+        mut self,
+        cvs: &'a mut CvsBuffering,
+        start: bool,
+        limits: BpLimits,
+    ) -> Self {
+        self.timing.bind(cvs, start, limits);
+        self
     }
 
     pub(in crate::access) fn with_max_ctbs(mut self, max_ctbs: u64) -> Self {

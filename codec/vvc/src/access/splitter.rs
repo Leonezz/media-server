@@ -3,8 +3,8 @@
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
     assembler::{
-        AuSei, PuSei, TimingOls, aud_unit, check_after_ph, check_au_size, check_aud,
-        check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
+        AuSei, BpLimits, CvsBuffering, PuSei, TimingOls, aud_unit, check_after_ph, check_au_size,
+        check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
@@ -91,6 +91,7 @@ struct LayerGraph {
 }
 
 pub(super) struct PhysicalVideo {
+    limits: BpLimits,
     timing_ols: TimingOls,
     pub(super) same_timing: bool,
     pub(super) vps: Option<VvcNalUnit>,
@@ -131,6 +132,7 @@ struct PhysicalPictures {
 struct SourceSequence {
     info: OperatingInfo,
     sps_in_cvs: u16,
+    buffering: CvsBuffering,
     layers: u64,
     require_clvss: u64,
     vps: Option<VvcNalUnit>,
@@ -204,6 +206,7 @@ impl SourceSequence {
             video.same_timing,
             &video.timing_ols,
         )
+        .with_buffering(&mut self.buffering, starts_cvs, video.limits)
         // A DUI applies to an operation point, not the layer carrying
         // the SEI NAL. Use a safe upper bound if picture sizes differ.
         .with_max_ctbs(pictures.iter().map(|p| p.ctbs).max().expect("physical PU"));
@@ -343,7 +346,7 @@ pub struct VvcAccessUnitSplitter<T> {
     sets: ParameterSets,
     sequence: SourceSequence,
     pictures: Option<PhysicalPictures>,
-    syntax: [Option<(OrderSyntax, bool)>; 1 << SPS_VPS_ID_BITS],
+    syntax: [Option<(OrderSyntax, bool, BpLimits)>; 1 << SPS_VPS_ID_BITS],
     graph: Option<LayerGraph>,
     // §7.4.6.1 makes this signal common across all VPSs and SPSs. Keep
     // positive evidence from the parameter sets we have actually bound.
@@ -663,6 +666,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                             ));
                         }
                         state.video.same_timing |= video.same_timing;
+                        state.video.limits.include(video.limits);
                         state.layers |= layer;
                         state.pictures.push(pu);
                         state.required_htid_plus1 =
@@ -786,7 +790,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         };
         rules.validate(sps.header().nuh_layer_id, pps_layer, false)?;
         let slot = &mut self.syntax[usize::from(pps.pps_seq_parameter_set_id)];
-        let (syntax, single_subpicture) = match *slot {
+        let (syntax, single_subpicture, limits) = match *slot {
             Some(s) => s,
             None => {
                 let sequence = VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(
@@ -799,6 +803,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                         .subpictures
                         .as_ref()
                         .is_none_or(|layout| layout.regions.len() == 1),
+                    BpLimits::sequence(&sequence),
                 ))
             }
         };
@@ -864,6 +869,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 },
             },
             PhysicalVideo {
+                limits,
                 timing_ols,
                 vps,
                 layer,

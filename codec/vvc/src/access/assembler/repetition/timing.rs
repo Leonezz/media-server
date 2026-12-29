@@ -1,7 +1,9 @@
 //! H.266 D.2.2. Ordering is per OLS index. Content agreement is also
 //! required between OLSs with the same layers and sublayer counts.
 
+mod buffering;
 mod du;
+pub(in crate::access) use buffering::{BpLimits, CvsBuffering};
 
 use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{
@@ -22,10 +24,16 @@ struct Ols {
 /// Retain membership, temporal selection and equivalence from the VPS
 /// bound for this picture. Prior AUs may use another VPS at the same ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::access) struct TimingOls(Option<Arc<[Ols]>>);
+pub(in crate::access) struct TimingOls {
+    entries: Option<Arc<[Ols]>>,
+    video: Option<BpLimits>,
+}
 
 impl TimingOls {
-    pub(in crate::access) const INFERRED: Self = Self(None);
+    pub(in crate::access) const INFERRED: Self = Self {
+        entries: None,
+        video: None,
+    };
 
     pub(in crate::access) fn explicit(video: &VvcVideoParameters) -> Self {
         // Within one VPS, sublayers is indexed by VPS layer number. Full
@@ -58,30 +66,36 @@ impl TimingOls {
                 }
             })
             .collect();
-        Self(Some(entries))
+        Self {
+            entries: Some(entries),
+            video: Some(BpLimits::video(video)),
+        }
     }
 
     pub(in crate::access) fn layers(&self, index: u16) -> Option<u64> {
-        self.0.as_ref()?.get(usize::from(index)).map(|o| o.layers)
+        self.entries
+            .as_ref()?
+            .get(usize::from(index))
+            .map(|o| o.layers)
     }
 
     pub(in crate::access) fn retained_bytes(&self) -> usize {
-        self.0.as_deref().map_or(0, size_of_val)
+        self.entries.as_deref().map_or(0, size_of_val)
     }
 
     pub(in crate::access) fn count(&self) -> usize {
-        self.0.as_deref().map_or(1, <[Ols]>::len)
+        self.entries.as_deref().map_or(1, <[Ols]>::len)
     }
 
     fn class(&self, id: u16) -> u16 {
-        self.0
+        self.entries
             .as_ref()
             .and_then(|olss| olss.get(usize::from(id)))
             .map_or(id, |o| o.class)
     }
 
     fn direct(&self, layers: Option<u64>, common_pt: bool) -> Vec<u16> {
-        let Some(olss) = self.0.as_ref() else {
+        let Some(olss) = self.entries.as_ref() else {
             return vec![0];
         };
         let mut ids = Vec::new();
@@ -174,6 +188,8 @@ pub(super) struct AuTiming<'a> {
     copies: HashMap<(u16, usize), DuCopies>,
     single: u64,
     prefix: du::Prefix,
+    limits: Option<BpLimits>,
+    cvs: Option<&'a mut CvsBuffering>,
     pub(super) max_ctbs: u64,
 }
 
@@ -188,7 +204,21 @@ impl<'a> AuTiming<'a> {
             copies: HashMap::new(),
             single,
             prefix: du::Prefix::new(),
+            limits: map.video,
+            cvs: None,
             max_ctbs: u64::MAX,
+        }
+    }
+
+    pub(super) fn bind(&mut self, cvs: &'a mut CvsBuffering, start: bool, sps: BpLimits) {
+        if start {
+            *cvs = CvsBuffering::default();
+        }
+        self.cvs = Some(cvs);
+        if let Some(video) = &mut self.limits {
+            video.include(sps);
+        } else {
+            self.limits = Some(sps);
         }
     }
 
@@ -282,7 +312,11 @@ impl<'a> AuTiming<'a> {
                     let class = self.map.class(id);
                     let ids = parts(id);
                     let scope = if let Some(index) = index {
-                        let ols = self.map.0.as_ref().and_then(|m| m.get(usize::from(id)));
+                        let ols = self
+                            .map
+                            .entries
+                            .as_ref()
+                            .and_then(|m| m.get(usize::from(id)));
                         if let Some(before) = self.prefix.before(ols, nal.header().temporal_id()) {
                             if u64::from(index) >= self.max_ctbs {
                                 return Err(VvcCodecError::picture(
@@ -304,6 +338,21 @@ impl<'a> AuTiming<'a> {
                         return Err(VvcCodecError::picture(
                             "different timing payloads for equivalent OLSs in one AU",
                         ));
+                    }
+                }
+            }
+            // D.2.2 has established byte agreement within this group.
+            // Invalid optional payloads keep their local diagnostic.
+            if let Some(bp) = group.buffering_period {
+                if let Some(limits) = self.limits {
+                    limits.check(bp)?;
+                }
+                if let Some(cvs) = self.cvs.as_deref_mut() {
+                    let slots = bp.sublayers.len() * bp.sublayers[0].len();
+                    // One association per target was charged above.
+                    content.charge(work * (slots - 1))?;
+                    for &id in ids {
+                        cvs.observe(bp, id, parts(id))?;
                     }
                 }
             }
