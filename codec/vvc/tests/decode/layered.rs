@@ -3342,6 +3342,27 @@ fn resampled_ciip_blends_the_weighted_inter_prediction_before_the_residual() {
 }
 
 #[test]
+fn resampled_ciip_keeps_the_scaled_base_and_native_previous_upper() {
+    let aus = without_suffix_sei(&gpm::mixed_spatial_ciip_upper());
+    let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
+    check_resampled_outputs(&aus, [middle, gpm::MIXED_SPATIAL_CIIP_HASH], |i, _, top| {
+        if i == 1 {
+            let pair = [direct_vector(1)(16, 0), direct_vector(0)(0, 0)];
+            for x in [12, 20, 24] {
+                let cu = top.at(x, 0).unwrap();
+                assert_eq!(cu.merge, x != 12);
+                assert_eq!(cu.hpel_if_idx.is_none(), x == 24);
+                assert_eq!(cu.motion, InterMotion::Translational(pair));
+            }
+            assert_eq!(top.subblock_at(32, 0), Some(pair));
+            assert_eq!(top.subblock_at(60, 28), Some(pair));
+        } else if i == 2 {
+            assert_eq!(top.at(0, 16).unwrap().motion, InterMotion::Geometric);
+        }
+    });
+}
+
+#[test]
 fn resampled_ciip_keeps_two_sample_chroma_inter_and_repeated_slots() {
     // VTM 24.0. All four active slots name layer 2, no LMCS. Scale
     // the 64×64 reference into the upper picture's 62×64 window.
@@ -4027,9 +4048,8 @@ fn spatial_prof_rejects_smvd_and_shifted_references_without_partial_output() {
 }
 
 #[test]
-fn spatial_prof_rejects_a_substituted_base_or_a_temporal_candidate() {
-    let mut data = gpm::SpatialProf::L1.local_upper(false);
-    let good = without_suffix_sei(&data);
+fn spatial_prof_rejects_a_substituted_base() {
+    let good = without_suffix_sei(&gpm::SpatialProf::L1.local_upper(false));
     let mut order = VvcLayeredOutputOrder::default();
     let mut support = LayeredDecodeSupport::default();
     let first = order.observe_au(&good[0], &[0, 1, 2]).unwrap();
@@ -4041,7 +4061,21 @@ fn spatial_prof_rejects_a_substituted_base_or_a_temporal_candidate() {
         failure(support.advance(&good[1], &wrong), Some(2)),
         DecodeError::MissingReference
     ));
+}
 
+#[test]
+fn mixed_spatial_prediction_rejects_unverified_temporal_candidates() {
+    reject_local_tmvp(
+        gpm::SpatialProf::L1.local_upper(false),
+        "mixed or subpicture RPR",
+    );
+    let mut ciip = gpm::mixed_spatial_ciip_upper();
+    ciip[885] |= 0x80; // Disable PROF so the actual CIIP reaches the sampler.
+    reject_local_tmvp(ciip, "mixed inter-layer temporal MVP mode");
+}
+
+fn reject_local_tmvp(mut data: Vec<u8>, reason: &str) {
+    let good = without_suffix_sei(&data);
     // Enable TMVP with the real native L1[0] ColPic at POC 1.
     data[884] |= 0x04;
     data[887..901].copy_from_slice(&[
@@ -4057,7 +4091,7 @@ fn spatial_prof_rejects_a_substituted_base_or_a_temporal_candidate() {
     decoder.decode(&bad[0]).unwrap();
     assert!(matches!(
         failure(decoder.decode_without_block_maps(&bad[1]), Some(2)),
-        DecodeError::Unsupported("mixed or subpicture RPR")
+        DecodeError::Unsupported(found) if found == reason
     ));
     assert!(matches!(
         failure(decoder.decode(&good[1]), None),

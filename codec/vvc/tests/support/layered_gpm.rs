@@ -487,6 +487,27 @@ impl SpatialProf {
     }
 }
 
+// VTM 24.0 BinEncoder_Std, B slice at QP 45. The POC 1 CIIP and
+// following affine merge inherit L0[0] (scaled base) and L1[0]
+// (previous upper). Keep both weights and POC 2's GPM payload.
+pub fn mixed_spatial_ciip_upper() -> Vec<u8> {
+    let mut data = SpatialProf::L1.local_upper(false);
+    data[884] |= 0x01; // ph_mvd_l1_zero_flag
+    data.splice(
+        901..912,
+        [
+            0xfa, 0x08, 0x07, 0x1d, 0x6b, 0x7f, 0xd7, 0xe0, 0x63, 0xd0, 0x7c, 0x9a, 0x22, 0x69,
+            0x1c, 0xad, 0xd9, 0x3c, 0xc1, 0x50, 0xcd, 0x74, 0x1c, 0x3b, 0x3f, 0xa9, 0x2e, 0x00,
+            0xdf, 0xa1, 0x6a, 0xa8, 0xd2, 0xb0, 0xd5, 0x80,
+        ],
+    );
+    data
+}
+
+// DecoderApp -p 2, all three upper Y/Cb/Cr pictures.
+pub const MIXED_SPATIAL_CIIP_HASH: &str =
+    "ec3989ab849d1491bfa871c74c20eb364c1d2c2ef19508d49af402d4bcb0043d";
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();

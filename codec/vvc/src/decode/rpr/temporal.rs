@@ -35,7 +35,9 @@ impl Sampler<'_> {
             && self.single_region
             && self.chroma == VvcChromaFormat::Yuv420
             && walker.slice_header().sh_slice_type == SliceType::B
-            && geometric::resampled_ilrp(refs, self.col_slot)
+            // §§8.5.5.9, 8.5.6.7 and 8.5.7. Without a ColPic, a native
+            // STRP and a scaled ILRP keep their actual spatial candidates.
+            && (self.mixed_spatial_pair || geometric::resampled_ilrp(refs, self.col_slot))
     }
 
     pub(in crate::decode) fn inter_input<R: Copy>(
@@ -49,14 +51,8 @@ impl Sampler<'_> {
         }
         let merge = &info.inter.merge_data;
         let subblock = merge.merge_subblock_flag || info.inter.non_merge.inter_affine_flag;
-        // With no ColPic both lists keep their original spatial candidates.
-        // The same-layer slot can use PROF. GPM keeps both actual partitions.
-        let direct = if self.mixed_spatial_pair {
-            info.tree == TreeType::SingleTree && (merge.gpm_flag || subblock)
-        } else {
-            (self.col_slot.is_some() || merge.gpm_flag || subblock)
-                && self.resampled_direct_prediction(walker, info, refs)
-        };
+        let direct = (self.col_slot.is_some() || merge.gpm_flag || subblock)
+            && self.resampled_direct_prediction(walker, info, refs);
         if direct && !merge.gpm_flag && !subblock {
             // §8.3.3. The walker already has both long-term lists and
             // the real ColPic. Sample its final slots, including CIIP.

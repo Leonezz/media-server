@@ -850,6 +850,28 @@ fn resampled_ciip_replays_the_original_merge_and_inherited_affine_source() {
 }
 
 #[test]
+fn mixed_spatial_ciip_replays_the_scaled_base_and_previous_upper() {
+    replay_weighted_upper(
+        &gpm::mixed_spatial_ciip_upper(),
+        gpm::MIXED_SPATIAL_CIIP_HASH,
+        |i, [base, _], previous, units| {
+            if i == 5 {
+                let pair = [
+                    spatial_vector(base, 1, 0, 16, 0),
+                    spatial_vector(previous.unwrap(), 0, 0, 0, 0),
+                ];
+                let ciip = units.at(24, 0).unwrap();
+                assert!(ciip.merge && !ciip.skip);
+                assert_eq!(ciip.motion, SpatialMotion::Translational(pair));
+                assert_eq!(units.subblock_at(32, 0).unwrap().vectors, pair);
+            } else if i == 8 {
+                assert_eq!(units.at(0, 16).unwrap().motion, SpatialMotion::Geometric);
+            }
+        },
+    );
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (
@@ -1114,7 +1136,7 @@ fn mixed_prof_replay_keeps_both_sources_in_coded_grid_order() {
     }
 }
 
-fn prof_vector(
+fn spatial_vector(
     id: FrameId,
     poc: i32,
     slot: u8,
@@ -1140,7 +1162,7 @@ fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
             hash,
             |i, [base, middle], previous, units| {
                 if let Some(id) = previous {
-                    let prior = prof_vector(id, (i / 3) as i32 - 1, 0, 0, 0);
+                    let prior = spatial_vector(id, (i / 3) as i32 - 1, 0, 0, 0);
                     assert_eq!(
                         units.at(0, 0).unwrap().motion,
                         SpatialMotion::Translational([prior; 2])
@@ -1148,8 +1170,8 @@ fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
                     return;
                 }
                 for (pos, dx, dy) in [(0, 2, 2), (28, -26, 30)] {
-                    let native = prof_vector(middle, 0, 1, dx, dy);
-                    let scaled = prof_vector(base, 0, 0, 0, 0);
+                    let native = spatial_vector(middle, 0, 1, dx, dy);
+                    let scaled = spatial_vector(base, 0, 0, 0, 0);
                     assert_eq!(
                         units.subblock_at(pos, pos).unwrap().vectors,
                         case.pair(native, scaled)
@@ -1171,8 +1193,8 @@ fn spatial_prof_replays_the_previous_upper_and_current_base_in_list_order() {
                 let poc = (i / 3) as i32;
                 let pair = |dx_16, dy_16| {
                     case.pair(
-                        prof_vector(id, poc - 1, 0, dx_16, dy_16),
-                        prof_vector(base, poc, 0, 0, 0),
+                        spatial_vector(id, poc - 1, 0, dx_16, dy_16),
+                        spatial_vector(base, poc, 0, 0, 0),
                     )
                 };
                 if i == 5 {
