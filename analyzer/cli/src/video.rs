@@ -2,9 +2,12 @@
 //! requested from the host's installed playback providers.
 #[cfg(feature = "deep-analysis")]
 pub(crate) mod decode;
+mod operating_points;
 mod references;
 #[cfg(feature = "deep-analysis")]
 mod samples;
+
+pub use operating_points::LayerOptions;
 
 use std::path::PathBuf;
 
@@ -24,6 +27,8 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub enum Operation {
+    /// List each sequence's AV1 operating points without decoding.
+    OperatingPoints,
     /// Decode the selected picture and optionally save a PNG.
     Frame,
     /// Inspect coding units, optionally at a single point.
@@ -95,6 +100,8 @@ pub struct Request {
     pub clock: Option<Clock>,
     #[arg(long)]
     pub track: Option<u32>,
+    #[command(flatten)]
+    pub layers: LayerOptions,
     /// Visible luma coordinates for blocks, motion, pixel or trace.
     #[arg(long,value_parser=point,value_name="X,Y")]
     pub xy: Option<(u32, u32)>,
@@ -185,7 +192,7 @@ impl Target {
     }
 
     pub fn report(self, s: &AnalysisSession, command: &str) -> Report {
-        Report::new(
+        let mut report = Report::new(
             command,
             Some(s),
             json!({
@@ -194,7 +201,9 @@ impl Target {
                 "action":self.action.map(|v|v.0)
             }),
             json!({}),
-        )
+        );
+        operating_points::annotate(s, self, &mut report);
+        report
     }
 }
 
@@ -212,11 +221,17 @@ impl From<Plane> for analyzer_playback::reconstruction::Component {
 impl Request {
     pub fn validate(&self) -> Result<(), ProbeError> {
         use Operation::*;
-        if self.picture.is_none()
-            && self.record.is_none()
-            && self.time.is_none()
-            && self.display.is_none()
-        {
+        let has_target = self.picture.is_some()
+            || self.record.is_some()
+            || self.time.is_some()
+            || self.display.is_some();
+        if self.operation == OperatingPoints {
+            if has_target || self.layers.av1_operating_point.is_some() {
+                return Err(ProbeError::Usage(
+                    "list operating points before selecting a target or point",
+                ));
+            }
+        } else if !has_target {
             return Err(ProbeError::Usage(
                 "select --record, --picture, --display or --time",
             ));
@@ -231,13 +246,14 @@ impl Request {
             || self.component.is_some() && !matches!(op, Pixel | Trace | Blocks | Motion)
             || (self.mode.is_some() || self.direction.is_some()) && op != Refs
             || (self.page.cursor != 0 || self.page.limit != 100)
-                && !matches!(op, Blocks | Motion | Refs)
+                && !matches!(op, Blocks | Motion | Refs | OperatingPoints)
         {
             return Err(ProbeError::Usage(
                 "option does not apply to this video operation",
             ));
         }
         if !cfg!(feature = "deep-analysis")
+            && op != OperatingPoints
             && !(op == Refs && self.mode.unwrap_or_default() == Mode::Candidates)
         {
             return Err(ProbeError::Unavailable(
@@ -254,6 +270,9 @@ impl Request {
         _strict: bool,
     ) -> Result<Report, ProbeError> {
         self.validate()?;
+        if self.operation == Operation::OperatingPoints {
+            return operating_points::list(s, self);
+        }
         let target = Target::resolve(
             s,
             self.record,
@@ -263,6 +282,7 @@ impl Request {
             self.time,
             self.clock.unwrap_or_default(),
         )?;
+        self.layers.check_target(s, target)?;
         #[cfg(feature = "deep-analysis")]
         if matches!(self.operation, Operation::Motion | Operation::Refs)
             && analyzer_decode::playback().video_probes(s, target.record)

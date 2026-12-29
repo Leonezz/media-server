@@ -67,6 +67,101 @@ fn plan_reuses_the_snapshot_and_returns_the_single_command_results_in_order() {
 }
 
 #[test]
+fn av1_operating_point_is_bound_to_the_recording_for_all_requests() {
+    let list = json!({"id":"points","command":"video.operating_points"});
+    let plan = json!({"version":1,"queries":[list]});
+    for options in [
+        &["--track", "0"][..],
+        &["--av1-operating-point", "0"],
+        &["--track", "0", "--av1-operating-point", "4"],
+    ] {
+        let mut args = vec!["run", AV1_SVC, "--stdio"];
+        args.extend_from_slice(options);
+        probe(&args, 2);
+    }
+    let body = from_stdin(&["run", AV1_SVC, "--plan", "-"], plan.to_string(), 0);
+    let result: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        result["data"]["rows"][0]["result"],
+        report(&["video", "operating-points", AV1_SVC])
+    );
+
+    let change = json!({"id":"change","command":"video.pixel","record":6,"xy":[16,16],"track":0,"av1_operating_point":0});
+    let invalid = json!({"version":1,"queries":[list,change]});
+    assert!(from_stdin(&["run", AV1_SVC, "--plan", "-"], invalid.to_string(), 2).is_empty());
+    let pixel = json!({"id":"pixel","command":"video.pixel","record":6,"xy":[16,16],"track":0});
+    let excluded = json!({"id":"excluded","command":"video.frame","record":5,"track":0});
+    let body = from_stdin(
+        &[
+            "run",
+            AV1_SVC,
+            "--track",
+            "0",
+            "--av1-operating-point",
+            "3",
+            "--stdio",
+        ],
+        format!("{list}\n{change}\n{excluded}\n{pixel}\n"),
+        0,
+    );
+    let lines: Vec<Value> = body
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        lines[0]["result"]["data"]["rows"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(lines[1]["exit_code"], 2);
+    assert!(
+        lines[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("operating point")
+    );
+    assert_eq!(lines[2]["exit_code"], 4);
+    #[cfg(not(feature = "deep-analysis"))]
+    assert_eq!(lines[3]["exit_code"], 4);
+    #[cfg(feature = "deep-analysis")]
+    {
+        let single = report(&[
+            "video",
+            "pixel",
+            AV1_SVC,
+            "--track",
+            "0",
+            "--av1-operating-point",
+            "3",
+            "--record",
+            "6",
+            "--xy",
+            "16,16",
+        ]);
+        assert_eq!(single["data"]["samples"]["value"], 50);
+        assert_eq!(single["data"]["origin"]["unit"], 21);
+        assert_eq!(lines[3]["result"], single);
+        let plan = json!({"version":1,"queries":[pixel]});
+        let body = from_stdin(
+            &[
+                "run",
+                AV1_SVC,
+                "--track",
+                "0",
+                "--av1-operating-point",
+                "3",
+                "--plan",
+                "-",
+            ],
+            plan.to_string(),
+            0,
+        );
+        let selected: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(selected["data"]["rows"][0]["result"], single);
+    }
+}
+
+#[test]
 fn plan_is_read_only_and_validates_all_parameters_before_opening_media() {
     for invalid in [
         json!({"command":"video.frame","output":"PRIVATE.png","record":1}),

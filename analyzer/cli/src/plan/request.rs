@@ -64,6 +64,15 @@ fn strings(value: Value, separator: &str) -> Result<String, ProbeError> {
         .join(separator))
 }
 
+fn request_name(name: &str) -> bool {
+    name.split('_').all(|part| {
+        part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    })
+}
+
 impl Spec {
     pub fn id(&self) -> Option<&str> {
         self.0.get("id")?.as_str().filter(|s| {
@@ -98,10 +107,8 @@ impl Spec {
         match (root, operation) {
             ("info" | "capabilities" | "inspect" | "doctor", None) => {}
             ("extract", Some("plan")) => args.push("--dry-run".into()),
-            ("query" | "video" | "audio", Some(op))
-                if !op.is_empty() && op.bytes().all(|c| c.is_ascii_lowercase()) && op != "wav" =>
-            {
-                args.push(op.to_owned());
+            ("query" | "video" | "audio", Some(op)) if request_name(op) && op != "wav" => {
+                args.push(op.replace('_', "-"));
             }
             _ => return Err(ProbeError::Usage("expected a read-only analysis command")),
         }
@@ -110,10 +117,15 @@ impl Spec {
             .find_subcommand(root)
             .ok_or(ProbeError::Usage("unknown analysis command"))?;
         for (key, value) in self.0 {
-            if !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            if !request_name(&key) {
                 return Err(ProbeError::Usage("use snake_case for request arguments"));
             }
             let key = key.replace('_', "-");
+            if key == "av1-operating-point" {
+                return Err(ProbeError::Usage(
+                    "select the AV1 operating point when opening the recording, before running requests",
+                ));
+            }
             if matches!(
                 key.as_str(),
                 "demo"

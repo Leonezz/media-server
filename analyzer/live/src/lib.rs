@@ -5,7 +5,8 @@ pub mod errors;
 pub use capture::{
     CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol, LiveStatus,
     LiveUrlResolution, available_protocols, choices_for_scheme, open_recording,
-    open_recording_observed, redact_url, resolve_protocol, resolve_url_for_ui,
+    open_recording_observed, open_recording_with_options, redact_url, resolve_protocol,
+    resolve_url_for_ui,
 };
 pub use errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResult};
 

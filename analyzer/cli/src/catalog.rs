@@ -306,6 +306,9 @@ fn installed_codecs(filter: Option<&str>) -> Vec<Value> {
                     .iter()
                     .any(|v| v.kind == analyzer_core::ViewKind::References);
                 entry["video"] = video_probes(codec, decode, lists);
+                if codec.id() == Some(codecs::AV1_ID) {
+                    entry["video"]["operating_points"] = json!("available");
+                }
             } else if kind == TrackKind::Audio {
                 entry["audio"] = json!({
                     "frame": decode, "sample": decode, "waveform": decode, "spectrum": decode,
