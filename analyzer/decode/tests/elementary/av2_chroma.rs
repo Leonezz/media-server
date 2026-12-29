@@ -229,6 +229,36 @@ fn reserved_raw_and_display_hashes_leave_pixels_available_but_unverified() {
 }
 
 #[test]
+fn reserved_algorithm_alone_does_not_choose_the_grain_stage() {
+    use analyzer_playback::PictureHashCheck;
+
+    for sample in SAMPLES {
+        for flags in [0x10, 0x14] {
+            let mut data = sample.key.to_vec();
+            // No known hash. The request alone determines which pixels to return.
+            declare(&mut data, flags, &[0]);
+            let s = open("reserved-producer.obu", data);
+            let graph = s.presentation();
+            let picture = &graph.pictures()[0];
+            let id = graph.action(picture.producer).unwrap().record;
+            let mut video = playback().video();
+            for (selection, stage) in [
+                (VideoSelection::Picture(picture.id), RAW),
+                (VideoSelection::Display(graph.displays()[0].id), KEY),
+                (VideoSelection::Picture(picture.id), RAW),
+            ] {
+                let image = ready(video.decode_selection(&s, id, selection, || false));
+                assert_eq!(sample.digest(&image), sample.sha256[stage]);
+                assert_eq!(
+                    image.picture_hash,
+                    Some(PictureHashCheck::Unsupported { hash_type: 1 })
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn invalid_raw_redisplay_never_returns_pixels_or_poisons_the_producer() {
     for sample in SAMPLES {
         let raw = sample.md5[RAW];
@@ -249,7 +279,15 @@ fn invalid_raw_redisplay_never_returns_pixels_or_poisons_the_producer() {
                 if whole_first {
                     declare(&mut data, 0, &[raw]);
                 }
+                // An unknown digest cannot mask the SEF's invalid raw MD5,
+                // regardless of declaration order.
+                if sef == WITH_GRAIN {
+                    declare(&mut data, 0xf0, &[raw]);
+                }
                 declare(&mut data, flags, &evidence);
+                if sef == WITHOUT_GRAIN {
+                    declare(&mut data, 0xf0, &[raw]);
+                }
                 // The display hash is correct even in the failing cases.
                 declare(&mut data, 4, &[sample.md5[expected]]);
                 let s = open("bad-redisplay.obu", data);
