@@ -14,7 +14,7 @@ pub(super) struct RawHashes<'a> {
 #[cfg(feature = "decode")]
 impl super::Picture {
     /// When replay skips the show-existing instruction, check each of
-    /// its raw declarations against this producer before applying grain.
+    /// its raw MD5 declarations against this producer before applying grain.
     /// The instruction may supply the first declaration for the picture.
     pub fn checks_redisplay_hashes(&self) -> bool {
         self.check_redisplay_hashes
@@ -38,13 +38,14 @@ pub(super) fn raw_hashes(frame: &Av2CodedFrame) -> Result<Option<RawHashes<'_>>,
         let Some(Av2MetadataPayload::DecodedFrameHash(hash)) = unit.syntax() else {
             continue;
         };
-        if hash.has_grain {
+        // §6.16.13 only defines MD5. Keep reserved declarations as
+        // metadata, separate from the MD5s that gate reconstruction.
+        if hash.has_grain || matches!(hash.hash_type, Av2HashType::Reserved(_)) {
             continue;
         }
         if source.is_external()
             || source.is_inherited()
             || unit.muh_persistence_idc != Some(Av2MetadataPersistence::None)
-            || hash.hash_type != Av2HashType::Md5
             || (hash.per_plane()
                 && hash.is_monochrome != (prefix.chroma_format_idc == Av2ChromaFormat::Monochrome))
         {

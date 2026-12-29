@@ -292,16 +292,20 @@ impl Default for Independent {
 
 /// The playback surface shows one verdict. A valid checksum must never
 /// mask an invalid declaration or a failing digest of the same picture.
-fn retain_verdict(result: &mut Option<PictureHashCheck>, check: PictureHashCheck) {
-    fn priority(check: &PictureHashCheck) -> u8 {
-        match check {
-            PictureHashCheck::Invalid(_) => 4,
-            PictureHashCheck::Unsupported { .. } => 0,
-            PictureHashCheck::Limit(_) | PictureHashCheck::Incomplete(_) => 2,
-            _ if check.is_verified() => 1,
-            _ => 3,
-        }
-    }
+fn retain_verdict(
+    result: &mut Option<PictureHashCheck>,
+    check: PictureHashCheck,
+    require_all: bool,
+) {
+    let priority = |check: &PictureHashCheck| match check {
+        PictureHashCheck::Invalid(_) => 4,
+        PictureHashCheck::Unsupported { .. } if !require_all => 0,
+        PictureHashCheck::Unsupported { .. }
+        | PictureHashCheck::Limit(_)
+        | PictureHashCheck::Incomplete(_) => 2,
+        _ if check.is_verified() => 1,
+        _ => 3,
+    };
     if result
         .as_ref()
         .is_none_or(|old| priority(&check) > priority(old))
@@ -338,7 +342,7 @@ fn vvc_hash(
                 PictureHashCheck::Compared { method, y, chroma }
             }
         };
-        retain_verdict(&mut result, check);
+        retain_verdict(&mut result, check, false);
     }
     Ok(result)
 }
@@ -358,13 +362,15 @@ fn av2_hash<'a>(
         if stop() {
             return Err(VideoIssue::Cancelled);
         }
-        let required = require_raw && !expected.has_grain;
-        if !required && let Av2HashType::Reserved(_) = expected.hash_type {
+        // AV2 declarations can cover different planes or grain stages.
+        // A verified digest cannot attest to the scope of a reserved one.
+        if let Av2HashType::Reserved(_) = expected.hash_type {
             retain_verdict(
                 result,
                 PictureHashCheck::Unsupported {
                     hash_type: expected.hash_type.as_u8(),
                 },
+                true,
             );
             continue;
         }
@@ -373,7 +379,7 @@ fn av2_hash<'a>(
             None => hashes.insert(picture.frame_hashes(stop)?.ok_or(VideoIssue::Cancelled)?),
         };
         let method = PictureHashMethod::Md5;
-        let comparison = if required {
+        let comparison = if require_raw && !expected.has_grain {
             actual
                 .verify_required_raw(expected)
                 .map_err(|error| VideoIssue::from(error).in_record(record))?
@@ -391,7 +397,7 @@ fn av2_hash<'a>(
                 ))
             }
         };
-        retain_verdict(result, check);
+        retain_verdict(result, check, true);
     }
     Ok(())
 }

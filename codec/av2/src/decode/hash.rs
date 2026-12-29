@@ -69,7 +69,7 @@ impl FrameHashes {
     }
 
     /// Require one ungrained declaration to prove every present plane.
-    /// Use for every active raw hash on a show-existing instruction when
+    /// Use for every active raw MD5 on a show-existing instruction when
     /// [`Picture::checks_redisplay_hashes`] is true and the producer is replayed
     /// independently. The instruction must first pass [`super::check_unit`].
     pub fn verify_required_raw(

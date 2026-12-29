@@ -216,7 +216,6 @@ fn admission_checks_only_active_raw_declarations_and_requires_all_planes() {
     ));
     for (index, flags) in [
         (9, 0x0a), // per-plane, luma only
-        (9, 0x10), // reserved algorithm
         (7, 0x44), // BASIC_PERSISTENCE
     ] {
         let mut edited = hash.to_vec();
@@ -299,6 +298,49 @@ mod pixels {
             let suffix = [&[21, 0x20, 0xa2, 5, 0][..], &digest.to_be_bytes(), &[0x80]].concat();
             (key, instructions, suffix)
         })
+    }
+
+    #[test]
+    fn reserved_raw_algorithms_do_not_claim_or_displace_a_known_digest() {
+        use codec_av2::decode::hash::HashCheck;
+
+        for stream in [BAWP, CCTX] {
+            let reference = decode_mode(&assemble(stream), OutputMode::Reconstruction);
+            for algorithm in [1, 15] {
+                // Change only the four-bit algorithm in the first metadata
+                // group. Even an identical digest is not comparable (§6.16.13).
+                let mut data = stream.to_vec();
+                data[35] = algorithm << 4;
+                let units = assemble(&data);
+                check_unit(&units[0]).unwrap();
+                let pictures = decode_mode(&units, OutputMode::Reconstruction);
+                assert_eq!(pictures.len(), reference.len());
+                for (actual, expected) in pictures.iter().zip(&reference) {
+                    assert_eq!(visible_bytes(actual), visible_bytes(expected));
+                }
+                let source = &units[0].frames()[0].metadata()[0];
+                let Some(Av2MetadataPayload::DecodedFrameHash(hash)) = source.unit().syntax()
+                else {
+                    panic!("expected decoded frame hash")
+                };
+                let actual = pictures[0].frame_hashes(&mut || false).unwrap().unwrap();
+                assert_eq!(
+                    actual.verify(hash),
+                    HashCheck::Unsupported {
+                        hash_type: algorithm
+                    }
+                );
+
+                let mut mixed = [&stream[..53], &data[26..]].concat();
+                mixed[36] ^= 1; // first byte of the known MD5
+                let key = &assemble(&mixed)[0];
+                check_unit(key).unwrap();
+                assert!(matches!(
+                    Decoder::new(OutputMode::Display).decode_frame(key, 0),
+                    Err(DecodeError::RawHashMismatch)
+                ));
+            }
+        }
     }
 
     #[test]

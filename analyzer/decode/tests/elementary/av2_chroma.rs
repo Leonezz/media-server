@@ -168,6 +168,67 @@ fn picture_and_both_redisplays_match_avm_on_cold_and_reused_cursors() {
 }
 
 #[test]
+fn reserved_raw_and_display_hashes_leave_pixels_available_but_unverified() {
+    use analyzer_playback::PictureHashCheck;
+
+    for sample in SAMPLES {
+        let raw = sample.md5[RAW];
+        let mut data = sample.key.to_vec();
+        declare(&mut data, 0x10, &[raw]);
+        declare(&mut data, 4, &[sample.md5[KEY]]);
+        data.extend(WITH_GRAIN);
+        declare(&mut data, 0, &[raw]);
+        declare(&mut data, 0xf4, &[sample.md5[REPEAT]]);
+        data.extend(WITHOUT_GRAIN);
+        declare(&mut data, 0x20, &[raw]);
+        let s = open("reserved-hashes.obu", data.clone());
+        let graph = s.presentation();
+        let mut video = playback().video();
+        for (index, expected, hash_type) in [(2, RAW, 2), (0, KEY, 1), (1, REPEAT, 15)] {
+            let event = &graph.displays()[index];
+            let id = graph.action(event.trigger).unwrap().record;
+            let display = VideoSelection::Display(event.id);
+            let frame = ready(video.decode_selection(&s, id, display, || false));
+            assert_eq!(sample.digest(&frame), sample.sha256[expected]);
+            assert_eq!(
+                frame.picture_hash,
+                Some(PictureHashCheck::Unsupported { hash_type })
+            );
+            let thumbnail = ready(video.decode_thumbnail(&s, id, || false));
+            assert_eq!(thumbnail.planes, frame.planes);
+            assert_eq!(thumbnail.picture_hash, None);
+        }
+        let picture = &graph.pictures()[0];
+        let id = graph.action(picture.producer).unwrap().record;
+        let frame =
+            ready(video.decode_selection(&s, id, VideoSelection::Picture(picture.id), || false));
+        assert_eq!(sample.digest(&frame), sample.sha256[RAW]);
+        assert_eq!(
+            frame.picture_hash,
+            Some(PictureHashCheck::Unsupported { hash_type: 1 })
+        );
+
+        // A known display mismatch outranks the unknown raw declaration,
+        // even when this SEF does not apply grain (§6.16.13).
+        declare(&mut data, 4, &[raw ^ 1]);
+        let bad = open("wrong-display.obu", data);
+        let graph = bad.presentation();
+        let event = &graph.displays()[2];
+        let id = graph.action(event.trigger).unwrap().record;
+        let frame = ready(playback().video().decode_selection(
+            &bad,
+            id,
+            VideoSelection::Display(event.id),
+            || false,
+        ));
+        assert!(matches!(
+            frame.picture_hash,
+            Some(PictureHashCheck::Frame { matches: false, .. })
+        ));
+    }
+}
+
+#[test]
 fn invalid_raw_redisplay_never_returns_pixels_or_poisons_the_producer() {
     for sample in SAMPLES {
         let raw = sample.md5[RAW];
@@ -178,7 +239,6 @@ fn invalid_raw_redisplay_never_returns_pixels_or_poisons_the_producer() {
                 (true, 0, vec![raw ^ 1], false), // conflicting whole hashes
                 (true, 8, vec![y, u, v ^ 1], true), // only V is wrong
                 (false, 0x0a, vec![y], false),   // luma alone
-                (false, 0x10, vec![raw], false), // reserved algorithm
             ] {
                 let mut data = if whole_first {
                     sample.producer()
