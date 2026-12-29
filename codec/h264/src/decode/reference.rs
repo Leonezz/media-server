@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::{
     DecodeError::MissingReference, Geometry, Macroblock, Motion, Pixels, Plane, Result, Rows,
 };
-use crate::picture::{Parity, Picture, PictureTracker, ReferenceSlot, SliceReferences};
+use crate::picture::{Parity, Picture, PictureTracker, ReferenceClass, SliceReferences};
 
 #[derive(Clone, Copy)]
 struct Field {
@@ -58,7 +58,6 @@ pub(super) struct Reference {
     pub id: u32,
     pub poc: i64,
     pub fields: [i64; 2],
-    pub long_term: bool,
     pub geometry: Geometry,
     surface: Surface,
     grid: Arc<Grid>,
@@ -176,6 +175,20 @@ impl Reference {
     }
 }
 
+/// A surface can be promoted between fields. Its reference class is a
+/// property of this slice's list entry, independent of stored pixels.
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedReference<'a> {
+    pub picture: &'a Reference,
+    class: ReferenceClass,
+}
+
+impl ResolvedReference<'_> {
+    pub fn is_long_term(self) -> bool {
+        self.class == ReferenceClass::LongTerm
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Store(Vec<Reference>);
 
@@ -184,13 +197,22 @@ impl Store {
         self.0.iter().find(|r| r.id == id)
     }
 
-    pub fn resolve(&self, refs: &SliceReferences, list: usize, index: u8) -> Result<&Reference> {
-        refs.lists[list]
+    pub fn resolve(
+        &self,
+        refs: &SliceReferences,
+        list: usize,
+        index: u8,
+    ) -> Result<ResolvedReference<'_>> {
+        let missing = || MissingReference { list, index };
+        let target = refs.lists[list]
             .get(usize::from(index))
             .copied()
             .flatten()
-            .and_then(|id| self.by_id(id))
-            .ok_or(MissingReference { list, index })
+            .ok_or_else(missing)?;
+        Ok(ResolvedReference {
+            picture: self.by_id(target.id).ok_or_else(missing)?,
+            class: target.class,
+        })
     }
 
     fn grid(&self, picture: &Picture, blocks: &[Macroblock], plane: Option<usize>) -> Arc<Grid> {
@@ -208,12 +230,13 @@ impl Store {
                     lists: std::array::from_fn(|list| {
                         s.lists[list]
                             .iter()
-                            .enumerate()
-                            .map(|(slot, key)| {
-                                key.and_then(|v| self.by_id(v)).map(|r| Input {
+                            .map(|target| {
+                                let target = (*target)?;
+                                let r = self.by_id(target.id)?;
+                                Some(Input {
                                     id: r.id,
                                     fields: r.fields,
-                                    target: s.target_field(list, slot),
+                                    target: target.field,
                                 })
                             })
                             .collect()
@@ -258,7 +281,12 @@ impl Store {
         // Direct mode consults only L1[0]. A second P or I field
         // never needs a separate co-located grid for this first field.
         let collocated = picture.slices.iter().any(|s| {
-            s.colour_plane_id.map(usize::from) == plane && s.lists[1].first() == Some(&Some(id))
+            s.colour_plane_id.map(usize::from) == plane
+                && s.lists[1]
+                    .first()
+                    .copied()
+                    .flatten()
+                    .is_some_and(|target| target.id == id)
         });
         // An IDR may reuse an output identity. Never let the next field
         // resolve it to a surface from the preceding coded video sequence.
@@ -272,7 +300,6 @@ impl Store {
             id,
             poc: picture.poc,
             fields: picture.marked_fields(),
-            long_term: false,
             geometry,
             surface: Surface::FirstField(first),
             grid,
@@ -291,13 +318,11 @@ impl Store {
         let mut retained = Vec::new();
         for entry in tracker.retained_references() {
             let key = entry.id;
-            let long_term = matches!(entry.slot, ReferenceSlot::Long(_));
             if key == id {
                 retained.push(Reference {
                     id,
                     poc: picture.poc,
                     fields: picture.marked_fields(),
-                    long_term,
                     surface: Surface::Complete {
                         pixels: Arc::clone(pixels),
                         plane,
@@ -306,10 +331,7 @@ impl Store {
                     grid: self.grid(picture, blocks, plane),
                 });
             } else if let Some(old) = self.by_id(key) {
-                retained.push(Reference {
-                    long_term,
-                    ..old.clone()
-                });
+                retained.push(old.clone());
             }
         }
         self.0 = retained;

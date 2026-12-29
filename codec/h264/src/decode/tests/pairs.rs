@@ -496,7 +496,10 @@ fn field_motion_and_filter_probes_read_the_selected_parity() {
                             } = input.source
                             {
                                 let refs = &frame.picture.slices[slice as usize].lists[list];
-                                assert_eq!(refs[usize::from(motion.index / 2)], Some(picture));
+                                assert_eq!(
+                                    refs[usize::from(motion.index / 2)].map(|r| r.id),
+                                    Some(picture)
+                                );
                                 let other = usize::from(motion.index % 2);
                                 assert!(!input.reads.is_empty());
                                 assert!(

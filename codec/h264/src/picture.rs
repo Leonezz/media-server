@@ -91,14 +91,29 @@ impl Picture {
     }
 }
 
+/// A list records how the reference was marked when the slice started.
+/// A command between two fields can promote an already stored surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceClass {
+    ShortTerm,
+    LongTerm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceTarget {
+    pub id: u32,
+    pub field: Option<Parity>,
+    pub class: ReferenceClass,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceReferences {
     pub colour_plane_id: Option<u8>,
     pub slice_type: SliceType,
     /// Active reference slots for L0 and L1. Missing slots retain their indices.
     /// These are candidates, not evidence of use by an individual coded block.
-    pub lists: [Vec<Option<u32>>; 2],
-    field: Option<FieldLists>,
+    pub lists: [Vec<Option<ReferenceTarget>>; 2],
+    field: Option<Parity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,27 +138,15 @@ impl Parity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FieldLists {
-    current: Parity,
-    targets: [Vec<Option<Parity>>; 2],
-}
-
 impl SliceReferences {
     /// Independent field slices select one field per active slot. MBAFF
     /// slices still use a frame list and expand it per macroblock pair.
     pub fn field(&self) -> Option<Parity> {
-        self.field.as_ref().map(|f| f.current)
+        self.field
     }
 
     pub fn target_field(&self, list: usize, index: usize) -> Option<Parity> {
-        self.field
-            .as_ref()?
-            .targets
-            .get(list)?
-            .get(index)
-            .copied()
-            .flatten()
+        self.lists.get(list)?.get(index)?.as_ref()?.field
     }
 }
 
@@ -369,9 +372,6 @@ impl PictureTracker {
         if sps.frame_mbs_only() {
             return Err(invalid("field in frame-only AVC sequence"));
         }
-        if !first.marking.supported_field_marking() {
-            return Err(invalid("unsupported AVC reference field marking"));
-        }
         let reference = first.nal_ref_idc != 0;
         let frame_num = first.frame_num;
         let mut header = first;
@@ -403,7 +403,6 @@ impl PictureTracker {
                     || !origins.complete()
                     || !header.complementary_field(&slice)
                     || slice.redundant_pic_cnt != 0
-                    || !slice.marking.supported_field_marking()
                 {
                     return Err(invalid("inconsistent complementary AVC fields"));
                 }
@@ -691,6 +690,10 @@ mod tests {
         sps::PicOrderCntType1,
     };
 
+    pub(super) fn ids(lists: &[Vec<Option<ReferenceTarget>>; 2]) -> [Vec<Option<u32>>; 2] {
+        std::array::from_fn(|i| lists[i].iter().map(|entry| entry.map(|r| r.id)).collect())
+    }
+
     // libx264, 128x96, ref=2, bframes=2, b-pyramid=none and slices=2.
     // Only the NAL prefixes through the end of slice_header are needed.
     const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0xcf, 0xcc];
@@ -752,7 +755,10 @@ mod tests {
             assert_eq!(picture.slices[0], picture.slices[1]);
             if id == 13 {
                 assert!(!picture.is_reference);
-                assert_eq!(picture.slices[0].lists, [vec![Some(7)], vec![Some(11)]]);
+                assert_eq!(
+                    ids(&picture.slices[0].lists),
+                    [vec![Some(7)], vec![Some(11)]]
+                );
             }
         }
     }
@@ -780,7 +786,7 @@ mod tests {
         }
         tracker.push(4, [sets.parse_slice(IDR)]).unwrap();
         let p = tracker.push(5, [sets.parse_slice(P)]).unwrap();
-        assert_eq!(p.slices[0].lists[0], [Some(4)]);
+        assert_eq!(ids(&p.slices[0].lists)[0], [Some(4)]);
     }
 
     fn retained_frame(id: u32, slot: ReferenceSlot) -> RetainedReference {
@@ -821,6 +827,36 @@ mod tests {
         }
         let (h, sps) = sets.parse_slice(&nals.next().unwrap()).unwrap();
         (h, sps.clone())
+    }
+
+    #[test]
+    fn a_failed_second_assignment_cannot_publish_the_first_field() {
+        let (mut first, sps) = field_fixture();
+        first.marking = RefMarking::Idr { long_term: true };
+        let mut second = first.clone();
+        second.idr_pic_id = None;
+        second.bottom_field_flag = Some(true);
+        second.pic_order_cnt_lsb = Some(1);
+        second.marking = RefMarking::Adaptive(vec![Mmco::ForgetLong(0)]);
+        let mut tracker = PictureTracker::default();
+        assert!(
+            tracker
+                .push(0, [Ok((first.clone(), &sps)), Ok((second.clone(), &sps))])
+                .is_err()
+        );
+        assert!(tracker.retained_references().next().is_none());
+        second.marking = RefMarking::Adaptive(vec![Mmco::MarkLong(0)]);
+        tracker
+            .push(1, [Ok((first, &sps)), Ok((second, &sps))])
+            .unwrap();
+        assert_eq!(
+            tracker.retained_references().collect::<Vec<_>>(),
+            [RetainedReference {
+                id: 1,
+                slot: ReferenceSlot::Long(0),
+                only_field: None
+            }]
+        );
     }
 
     #[test]
@@ -967,7 +1003,7 @@ mod tests {
             },
         ]);
         let picture = tracker.push(11, [Ok((h, &sps))]).unwrap();
-        assert_eq!(picture.slices[0].lists[0], [Some(10)]);
+        assert_eq!(ids(&picture.slices[0].lists)[0], [Some(10)]);
         let mut retained = tracker.retained_references().collect::<Vec<_>>();
         retained.sort_unstable_by_key(|r| r.id);
         assert_eq!(
@@ -1068,7 +1104,7 @@ mod tests {
                 1 => [present, gap],
                 _ => [gap, present],
             };
-            assert_eq!(b.slices[0].lists, expected);
+            assert_eq!(ids(&b.slices[0].lists), expected);
             assert_eq!(
                 tracker.retained_references().collect::<Vec<_>>(),
                 [retained_frame(id, ReferenceSlot::Short(0))]
@@ -1089,7 +1125,7 @@ mod tests {
             assert!(tracker.clone().push(21, [Ok((h.clone(), &s))]).is_err());
             h.marking = RefMarking::Adaptive(vec![ForgetShort(1)]);
             let p = tracker.push(21, [Ok((h, &s))]).unwrap();
-            assert_eq!(p.slices[0].lists[0], [None, Some(id)]);
+            assert_eq!(ids(&p.slices[0].lists)[0], [None, Some(id)]);
             assert_eq!(tracker.retained_references().count(), 2);
         }
     }
@@ -1133,14 +1169,14 @@ mod tests {
         h.marking = RefMarking::Sliding;
         let p = tracker.push(20, [Ok((h.clone(), &s))]).unwrap();
         assert_eq!(p.poc, 196_602);
-        assert_eq!(p.slices[0].lists[0], [None, None, None, Some(10)]);
+        assert_eq!(ids(&p.slices[0].lists)[0], [None, None, None, Some(10)]);
         // A gap may not pass over an already retained short-term number.
         h.frame_num = 65_533;
         assert!(tracker.clone().push(30, [Ok((h.clone(), &s))]).is_err());
         h.frame_num = 1;
         let p = tracker.push(30, [Ok((h, &s))]).unwrap();
         assert_eq!(p.poc, 196_610);
-        assert_eq!(p.slices[0].lists[0], [None, None, Some(20), Some(10)]);
+        assert_eq!(ids(&p.slices[0].lists)[0], [None, None, Some(20), Some(10)]);
         let mut retained = tracker.retained_references().collect::<Vec<_>>();
         retained.sort_unstable_by_key(|r| r.id);
         assert_eq!(

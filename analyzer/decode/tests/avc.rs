@@ -2290,14 +2290,20 @@ fn mbaff_field_probes_follow_alternating_display_lines() {
     }
 }
 
-// FFmpeg 9.1 -r 50 -i input.264 -vcodec copy -movflags +faststart
-// stores one field per physical MP4 sample.
+// FFmpeg 9.1 -r 50 -i input.264 -vcodec copy stores one field per
+// physical MP4 sample. For the B field, use -avoid_negative_ts make_zero
+// -video_track_timescale 12800 so the six field times begin at zero.
 #[test]
 fn paff_marking_preserves_a_single_display_per_pair_of_samples() {
     for (bytes, luma, reference) in [
         (
             include_bytes!("paff-forget-top.mp4").as_slice(),
             [[40, 180], [40, 180], [180, 180]],
+            0,
+        ),
+        (
+            include_bytes!("paff-mix-weight.mp4").as_slice(),
+            [[40, 180], [40, 110], [180, 180]],
             0,
         ),
         (
@@ -2334,6 +2340,93 @@ fn paff_marking_preserves_a_single_display_per_pair_of_samples() {
                     refs.slices
                         .iter()
                         .all(|s| s.lists[0][0] == Some(video[reference]))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn paff_long_term_prediction_uses_the_marking_at_each_field_boundary() {
+    use SampleRows::{BottomField, Frame, TopField};
+    use analyzer_core::{DpbAction, DpbSlot, model::SampleRows};
+    for (data, previous_is_long, row, sources) in [
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/paff-mix-weight-tff.264").as_slice(),
+            true,
+            1,
+            [BottomField, TopField],
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/paff-staged-bff.264").as_slice(),
+            false,
+            0,
+            [TopField, BottomField],
+        ),
+    ] {
+        let (session, [a, b, c]) = stream(data);
+        let middle = session.picture_references(b).unwrap();
+        let (owner, rows) = if previous_is_long {
+            (a, BottomField)
+        } else {
+            (b, Frame)
+        };
+        let slot = DpbSlot::NumberedLong(1, rows);
+        assert!(
+            middle
+                .dpb
+                .after
+                .iter()
+                .any(|r| r.frame == owner && r.slot == slot)
+        );
+        if owner == a {
+            assert!(
+                middle
+                    .dpb
+                    .changes()
+                    .any(|change| change.entry.frame == a
+                        && change.kind == DpbAction::Remarked(slot))
+            );
+        }
+        assert!(
+            session
+                .reference_dependents(owner)
+                .iter()
+                .any(|&id| id == c)
+        );
+        let last = session.picture_references(c).unwrap();
+        assert_eq!(last.dpb.before, middle.dpb.after);
+        assert!(last.slices.iter().all(|s| s.lists[0][0] == Some(owner)));
+
+        let playback = analyzer_decode::playback();
+        let mut cursor = playback.video();
+        for id in [c, a, b, c, b] {
+            let frame = ready(cursor.decode_frame(&session, id));
+            assert_eq!(
+                ready(cursor.decode_thumbnail(&session, id, || false)).planes,
+                frame.planes
+            );
+            if id != b {
+                continue;
+            }
+            let point = (7, row);
+            assert_eq!(
+                frame.component_at(Component::Y, point.0, point.1),
+                Some(110)
+            );
+            let trace = cursor
+                .trace_prediction(&session, id, &frame, point, || false)
+                .unwrap();
+            assert_eq!(trace.unit.weighting, Weighting::Implicit([32, 32]));
+            let slice = &middle.slices[1];
+            assert_eq!(trace.slice, slice.sub_unit_id);
+            for (list, target) in [a, b].into_iter().enumerate() {
+                let mv = trace.unit.motion[list].unwrap();
+                assert_eq!(slice.lists[list][mv.slot()], Some(target));
+                assert_eq!(mv.field.unwrap().target, sources[list]);
+                assert_eq!(
+                    slice.field.as_ref().unwrap().targets[list][mv.slot()],
+                    Some(sources[list])
                 );
             }
         }

@@ -242,9 +242,17 @@ fn complementary_fields_are_a_single_atomic_display_output() {
 
 #[test]
 fn a_failed_second_field_discards_the_first_and_cancellation_is_retryable() {
-    let units = stream(Bytes::from_static(include_bytes!(
-        "../../../tests/fixtures/paff-fields-cabac.264"
-    )));
+    for data in [
+        include_bytes!("../../../tests/fixtures/paff-fields-cabac.264").as_slice(),
+        include_bytes!("../../../tests/fixtures/paff-mix-weight-tff.264").as_slice(),
+        include_bytes!("../../../tests/fixtures/paff-staged-bff.264").as_slice(),
+    ] {
+        check_field_retry(data);
+    }
+}
+
+fn check_field_retry(data: &'static [u8]) {
+    let units = stream(Bytes::from_static(data));
     let mut frames = display_slices(&units);
     let key = frames.next().unwrap();
     let next = frames.next().unwrap();
@@ -406,21 +414,77 @@ fn check_field_planes(data: &'static [u8], expected: [[u16; 2]; 3]) {
     assert_eq!(ready, [0, 1, 2]);
 }
 
+// Three independently generated Main 16x32 PAFF streams. The B-skip
+// field must use implicit [32,32] weights when either reference is long
+// term. Both references carry different luma and chroma values.
 #[test]
-fn field_marking_keeps_unsupported_long_term_operations_explicit() {
-    use crate::slice::{Mmco::*, RefMarking::*};
-    for supported in [
-        Adaptive(vec![Reset]),
-        Adaptive(vec![ForgetShort(3), ForgetShort(4)]),
-        Adaptive(vec![ForgetShort(1)]),
+fn long_term_field_samples_follow_the_class_at_the_start_of_the_slice() {
+    // MMCO 3 promotes both old fields, then MMCO 2 discards the top
+    // one. The current bottom field averages the surviving old bottom
+    // and the newly decoded top. JM 19.0 and FFmpeg agree byte for byte.
+    check_field_planes(
+        include_bytes!("../../../tests/fixtures/paff-mix-weight-tff.264"),
+        [[40, 180], [40, 110], [180, 180]],
+    );
+    // The first field itself takes LT index 1 with MMCO 6. Its new
+    // sibling uses it immediately, before either surface is committed.
+    check_field_planes(
+        include_bytes!("../../../tests/fixtures/paff-staged-bff.264"),
+        [[180, 40], [110, 40], [110, 110]],
+    );
+    // Long-term IDR, followed by MMCO 2 on only its top field.
+    // Reference samples from the JM 19.0 decoder.
+    check_field_planes(
+        include_bytes!("../../../tests/fixtures/paff-long-idr.264"),
+        [[40, 180], [40, 180], [180, 180]],
+    );
+}
+
+#[test]
+fn promotion_depends_on_which_fields_are_short_term_when_mmco_three_runs() {
+    use crate::slice::{Mmco::*, RefMarking::Adaptive};
+    // §7.4.3.3, notes 3–4. Release the old bottom field before promoting
+    // its sibling. The B field and both subsequent P fields use the top.
+    let data = include_bytes!("../../../tests/fixtures/paff-order-release-bff.264");
+    check_field_planes(data, [[180, 40], [110, 40], [180, 180]]);
+    let units = stream(Bytes::from_static(data));
+    let mut pairs = display_slices(&units);
+    let key = pairs.next().unwrap();
+    let mut pair = pairs.next().unwrap();
+    let marking = |slice: Slice<'_>| slice.parameters.parse_slice(slice.nal).unwrap().0.marking;
+    let promote = AssignLong {
+        difference: 3,
+        index: 1,
+    };
+    assert_eq!(
+        marking(pair[0]),
+        Adaptive(vec![SetMaxLongPlusOne(3), ForgetShort(2), promote])
+    );
+    // Only reverse the last two commands. A later MMCO 1 cannot replace
+    // the other MMCO 3 required for a complete short-term pair.
+    pair[0].nal = &[0x41, 0xe3, 0x85, 0x49, 0x48, 0x46, 0x92, 0xd2, 0x80];
+    assert_eq!(
+        marking(pair[0]),
+        Adaptive(vec![SetMaxLongPlusOne(3), promote, ForgetShort(2)])
+    );
+    let mut decoder = Decoder::default();
+    decoder
+        .decode(0, &key, Capture::default(), || false)
+        .unwrap();
+    let mut trace = decoder.clone();
+    for result in [
+        decoder.decode(1, &pair, Capture::default(), || false),
+        trace
+            .inspect(1, &pair, 0, Capture::default(), || false)
+            .parsed,
     ] {
-        assert!(supported.supported_field_marking());
+        assert!(matches!(
+            result,
+            Err(DecodeError::Header(H264CodecError::SyntaxError(_)))
+        ));
     }
-    for unsupported in [
-        Idr { long_term: true },
-        Adaptive(vec![MarkLong(0)]),
-        Adaptive(vec![ForgetShort(2), ForgetLong(0)]),
-    ] {
-        assert!(!unsupported.supported_field_marking());
+    for d in [&mut decoder, &mut trace] {
+        assert!(d.tracker.retained_references().next().is_none());
+        assert!(d.drain().is_empty());
     }
 }

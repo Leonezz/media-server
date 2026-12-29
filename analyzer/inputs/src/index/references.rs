@@ -375,7 +375,7 @@ impl Tracker {
                             colour_plane_id: s.colour_plane_id,
                             dependent: false,
                             field: field_references(&s, picture.prediction_fields),
-                            lists: frame_lists(s.lists),
+                            lists: frame_lists(s.lists, |target| target.id),
                         }
                     })
                     .collect();
@@ -456,7 +456,7 @@ impl Tracker {
                             colour_plane_id: None,
                             dependent: s.dependent,
                             field: None,
-                            lists: frame_lists(s.lists),
+                            lists: frame_lists(s.lists, std::convert::identity),
                         }
                     })
                     .collect();
@@ -537,8 +537,12 @@ fn field_references(
     }))
 }
 
-fn frame_lists(lists: [Vec<Option<u32>>; 2]) -> [Vec<Option<FrameId>>; 2] {
-    lists.map(|list| list.into_iter().map(|id| id.map(FrameId)).collect())
+fn frame_lists<T>(lists: [Vec<Option<T>>; 2], id: fn(T) -> u32) -> [Vec<Option<FrameId>>; 2] {
+    lists.map(|list| {
+        list.into_iter()
+            .map(|entry| entry.map(|target| FrameId(id(target))))
+            .collect()
+    })
 }
 
 pub(super) fn selected_hevc<'a>(

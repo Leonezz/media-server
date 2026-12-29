@@ -8,12 +8,33 @@ use crate::{
     sps::Sps,
 };
 
-use super::{FieldLists, Parity, RetainedReference, SliceReferences, invalid, max_frame_num};
+use super::{
+    Parity, ReferenceClass, ReferenceTarget, RetainedReference, SliceReferences, invalid,
+    max_frame_num,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
     Short(u16), // FrameNum, wrapped relative to each new picture
     Long(u64),  // LongTermFrameIdx
+}
+
+/// Both fields use one storage identity, even when an operation targets
+/// just the previously marked sibling.
+#[derive(Debug, Clone, Copy)]
+struct CurrentField {
+    id: u32,
+    parity: Parity,
+}
+
+impl CurrentField {
+    fn relative(self, same: bool) -> Parity {
+        if same {
+            self.parity
+        } else {
+            self.parity.other()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +59,17 @@ impl Reference {
             Origin::Coded { id, .. } => Some(id),
             Origin::Inferred(_) => None,
         }
+    }
+
+    fn target(&self, field: Option<Parity>) -> Option<ReferenceTarget> {
+        Some(ReferenceTarget {
+            id: self.id()?,
+            field,
+            class: match self.slot {
+                Slot::Short(_) => ReferenceClass::ShortTerm,
+                Slot::Long(_) => ReferenceClass::LongTerm,
+            },
+        })
     }
 
     fn poc(&self) -> Option<i64> {
@@ -271,10 +303,10 @@ impl Dpb {
         header: &SliceHeader,
         sps: &Sps,
         poc: i64,
-    ) -> H264CodecResult<[Vec<Option<u32>>; 2]> {
+    ) -> H264CodecResult<[Vec<Option<ReferenceTarget>>; 2]> {
         let Initial {
             mut lists, swap, ..
-        } = self.initial(header, sps, poc, Reference::id)?;
+        } = self.initial(header, sps, poc, |r| r.target(None))?;
         if swap && lists[1].len() > 1 {
             lists[1].swap(0, 1)
         }
@@ -296,7 +328,7 @@ impl Dpb {
                         },
                         None,
                     )
-                    .map(|r| r.and_then(Reference::id))
+                    .map(|r| r.and_then(|r| r.target(None)))
                 },
             )?;
         }
@@ -315,7 +347,6 @@ impl Dpb {
     ) -> H264CodecResult<SliceReferences> {
         let initial = self.initial(h, sps, poc, |r| r)?;
         let mut lists: [Vec<_>; 2] = Default::default();
-        let mut targets: [Vec<_>; 2] = Default::default();
         let max = u64::from(max_frame_num(sps)?) * 2;
         let mut expanded = initial.lists.map(|frames| {
             let mut list = Vec::with_capacity(frames.len() * 2);
@@ -362,17 +393,16 @@ impl Dpb {
                     Ok(self.lookup(slot, Some(parity))?.map(|r| (r, parity)))
                 },
             )?;
-            for entry in list {
-                let resolved = entry.and_then(|(r, parity)| Some((r.id()?, parity)));
-                lists[i].push(resolved.map(|(id, _)| id));
-                targets[i].push(resolved.map(|(_, target)| target));
-            }
+            lists[i] = list
+                .into_iter()
+                .map(|entry| entry.and_then(|(r, parity)| r.target(Some(parity))))
+                .collect();
         }
         Ok(SliceReferences {
             colour_plane_id: h.colour_plane_id,
             slice_type: h.slice_type,
             lists,
-            field: Some(FieldLists { current, targets }),
+            field: Some(current),
         })
     }
 
@@ -386,27 +416,36 @@ impl Dpb {
         id: u32,
     ) -> H264CodecResult<()> {
         let parity = Parity::of(header)?;
-        let slot = Slot::Short(header.frame_num);
-        if !self
+        let first_slot = self
             .refs
             .iter()
-            .any(|r| r.id() == Some(id) && r.slot == slot && r.only_field == Some(parity.other()))
-        {
-            return Err(invalid("missing first H.264 field reference"));
-        }
-        match &header.marking {
-            RefMarking::Sliding => {}
-            RefMarking::Adaptive(ops) => {
-                self.adaptive(ops, header.frame_num, sps, Some(parity))?;
-            }
+            .find(|r| r.id() == Some(id) && r.only_field == Some(parity.other()))
+            .ok_or_else(|| invalid("missing first H.264 field reference"))?
+            .slot;
+        let slot = match &header.marking {
+            RefMarking::Sliding => Slot::Short(header.frame_num),
+            RefMarking::Adaptive(ops) => self.adaptive(
+                ops,
+                header.frame_num,
+                sps,
+                Some(CurrentField { parity, id }),
+            )?,
             _ => return Err(invalid("invalid second H.264 field marking")),
+        };
+        // §7.4.3.3. Even an intervening MMCO 2 cannot cancel the
+        // obligation to repeat the first field's long-term assignment.
+        if matches!(first_slot, Slot::Long(_)) && slot != first_slot {
+            return Err(invalid("missing matching H.264 second-field MMCO 6"));
         }
         let origin = Origin::Coded { id, fields };
         if let Some(first) = self.refs.iter_mut().find(|r| r.id() == Some(id)) {
+            if first.slot != slot {
+                return Err(invalid("inconsistent H.264 complementary field marking"));
+            }
             first.origin = origin;
             first.only_field = None;
         } else {
-            // MMCO 1 with difference 1 can release the first field itself.
+            // The first field may already have been released by MMCO 1 or 2.
             self.refs.push(Reference {
                 slot,
                 origin,
@@ -448,7 +487,12 @@ impl Dpb {
                 self.slide(header.frame_num, sps)?;
                 Slot::Short(header.frame_num)
             }
-            RefMarking::Adaptive(ops) => self.adaptive(ops, header.frame_num, sps, only_field)?,
+            RefMarking::Adaptive(ops) => self.adaptive(
+                ops,
+                header.frame_num,
+                sps,
+                only_field.map(|parity| CurrentField { parity, id }),
+            )?,
         };
         if self.refs.len() >= capacity {
             return Err(invalid(
@@ -490,7 +534,7 @@ impl Dpb {
         ops: &[Mmco],
         frame_num: u16,
         sps: &Sps,
-        field: Option<Parity>,
+        field: Option<CurrentField>,
     ) -> H264CodecResult<Slot> {
         use Mmco::*;
         let max = max_frame_num(sps)?;
@@ -517,35 +561,36 @@ impl Dpb {
                         return Err(invalid("invalid H.264 MMCO picture number difference"));
                     }
                     let target = i64::from(frame_num) - (diff / units) as i64;
-                    let parity = field.map(|p| if diff.is_multiple_of(2) { p } else { p.other() });
+                    let parity = field.map(|f| f.relative(diff.is_multiple_of(2)));
                     let index = self.refs.iter().position(|r| r.available(parity)
                         && matches!(r.slot, Slot::Short(n) if pic_num(n, frame_num,max) == target))
                         .ok_or_else(|| invalid("missing H.264 short-term MMCO target"))?;
-                    if let Some(parity) = parity
-                        && self.refs[index].only_field.is_none()
-                    {
-                        self.refs[index].only_field = Some(parity.other());
-                        continue;
-                    }
-                    let old = self.refs.swap_remove(index);
+                    let split = parity.is_some() && self.refs[index].only_field.is_none();
+                    let old = self.take_reference(index, parity);
                     if let AssignLong { index, .. } = op {
-                        if old.id().is_none() {
-                            return Err(invalid("H.264 MMCO 3 selects a non-existing frame"));
+                        // §7.4.3.3 notes 3–4. Test the pair at this command.
+                        // MMCO 1 before promotion can leave a lone field.
+                        // A later release cannot waive the other MMCO 3.
+                        if split
+                            && !ops.contains(&AssignLong {
+                                difference: diff ^ 1,
+                                index,
+                            })
+                        {
+                            return Err(invalid("missing complementary H.264 MMCO 3"));
                         }
-                        self.release_long(index, current)?;
-                        self.refs.push(Reference {
-                            slot: Slot::Long(index),
-                            ..old
-                        });
+                        self.promote(old, index, current, field, ops)?;
                     }
                 }
-                ForgetLong(index) => {
+                ForgetLong(number) => {
+                    let index = if field.is_some() { number / 2 } else { number };
+                    let parity = field.map(|f| f.relative(!number.is_multiple_of(2)));
                     let i = self
                         .refs
                         .iter()
-                        .position(|r| r.available(None) && r.slot == Slot::Long(index))
+                        .position(|r| r.slot == Slot::Long(index) && r.available(parity))
                         .ok_or_else(|| invalid("missing H.264 long-term MMCO target"))?;
-                    self.refs.swap_remove(i);
+                    self.take_reference(i, parity);
                 }
                 SetMaxLongPlusOne(limit) => {
                     if limit_changed
@@ -573,10 +618,11 @@ impl Dpb {
                     if matches!(current, Slot::Long(_)) {
                         return Err(invalid("repeated H.264 MMCO 6"));
                     }
-                    self.release_long(index, current)?;
-                    // The capacity constraint applies immediately at MMCO 6,
-                    // even if a later command will free another slot.
-                    if self.refs.len() as u64 >= sps.max_num_ref_frames.max(1) {
+                    let owner = field.map(|f| f.id);
+                    self.claim_long(index, owner)?;
+                    // Check capacity now, before later commands can release
+                    // a different picture. A second field needs no new slot.
+                    if self.other_pictures(owner) >= sps.max_num_ref_frames.max(1) as usize {
                         return Err(invalid("H.264 MMCO 6 exceeds reference frame capacity"));
                     }
                     current = Slot::Long(index);
@@ -586,18 +632,85 @@ impl Dpb {
         Ok(current)
     }
 
-    fn release_long(&mut self, index: u64, current: Slot) -> H264CodecResult<()> {
-        if index >= self.long_limit || current == Slot::Long(index) {
+    /// Split only within one adaptive marking sequence. Its result can
+    /// retain a full pair or a single field, never two incompatible halves.
+    fn take_reference(&mut self, index: usize, field: Option<Parity>) -> Reference {
+        let entry = &mut self.refs[index];
+        if let Some(parity) = field
+            && entry.only_field.is_none()
+        {
+            entry.only_field = Some(parity.other());
+            Reference {
+                only_field: Some(parity),
+                ..*entry
+            }
+        } else {
+            self.refs.swap_remove(index)
+        }
+    }
+
+    fn promote(
+        &mut self,
+        old: Reference,
+        index: u64,
+        current: Slot,
+        field: Option<CurrentField>,
+        ops: &[Mmco],
+    ) -> H264CodecResult<()> {
+        let id = old
+            .id()
+            .ok_or_else(|| invalid("H.264 MMCO 3 selects a non-existing frame"))?;
+        let slot = Slot::Long(index);
+        if field.is_some_and(|f| f.id == id) {
+            if !ops.contains(&Mmco::MarkLong(index)) {
+                return Err(invalid(
+                    "H.264 MMCO 3 on the first field requires matching MMCO 6",
+                ));
+            }
+        } else if current == slot {
+            return Err(invalid("H.264 MMCO 3 would displace the current picture"));
+        }
+        self.claim_long(index, Some(id))?;
+        if let Some(other) = self.refs.iter_mut().find(|r| r.slot == slot) {
+            // The other field of this very picture was promoted earlier.
+            other.only_field = None;
+        } else {
+            self.refs.push(Reference { slot, ..old });
+        }
+        Ok(())
+    }
+
+    // §§8.2.5.4.3 and 8.2.5.4.6 replace the old owner of an index,
+    // except for a complementary field of the new owner.
+    fn claim_long(&mut self, index: u64, owner: Option<u32>) -> H264CodecResult<()> {
+        if index >= self.long_limit {
             return Err(invalid("invalid H.264 long-term reference index"));
         }
-        self.refs.retain(|r| r.slot != Slot::Long(index));
+        self.refs
+            .retain(|r| r.slot != Slot::Long(index) || r.id() == owner);
         Ok(())
+    }
+
+    fn other_pictures(&self, current: Option<u32>) -> usize {
+        let mut count = 0;
+        for (i, r) in self.refs.iter().enumerate() {
+            // Two MMCO 3 commands can straddle MMCO 6. Each inferred
+            // reference counts independently, even though it lacks an ID.
+            if let Some(id) = r.id()
+                && (Some(id) == current
+                    || r.only_field.is_some() && self.refs[..i].iter().any(|p| p.id() == Some(id)))
+            {
+                continue;
+            }
+            count += 1;
+        }
+        count
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::fixture;
+    use super::super::tests::{fixture, ids};
     use super::*;
     use Mmco::*;
     use RefMarking::{Adaptive, Idr, Sliding};
@@ -637,12 +750,13 @@ mod tests {
         h.field_pic_flag = Some(true);
         h.bottom_field_flag = Some(false);
         // Drop the previous top field, wrapping through FrameNum 0.
-        dpb.adaptive(&[ForgetShort(2)], h.frame_num, &sps, Some(Parity::Top))
+        let top = Some(CurrentField {
+            parity: Parity::Top,
+            id: 12,
+        });
+        dpb.adaptive(&[ForgetShort(2)], h.frame_num, &sps, top)
             .unwrap();
-        assert!(
-            dpb.adaptive(&[ForgetShort(2)], 0, &sps, Some(Parity::Top))
-                .is_err()
-        );
+        assert!(dpb.adaptive(&[ForgetShort(2)], 0, &sps, top).is_err());
         assert!(dpb.adaptive(&[ForgetShort(1)], 0, &sps, None).is_err());
         assert_eq!(dpb.lookup(Slot::Short(15), None).unwrap(), None);
         assert_eq!(
@@ -657,17 +771,22 @@ mod tests {
         h.slice_type = SliceType::B;
         h.active_refs = [3, 3];
         let b = dpb.field_lists(&h, &sps, 6, Parity::Top).unwrap();
-        assert_eq!(b.lists[0], [Some(10), Some(10), Some(11)]);
-        assert_eq!(b.lists[1], [Some(10), Some(11), Some(10)]);
+        assert_eq!(ids(&b.lists)[0], [Some(10), Some(10), Some(11)]);
+        assert_eq!(ids(&b.lists)[1], [Some(10), Some(11), Some(10)]);
         assert_eq!(b.target_field(1, 1), Some(Parity::Bottom));
         h.slice_type = SliceType::P;
         h.field_pic_flag = Some(false);
         h.bottom_field_flag = None;
-        assert_eq!(dpb.lists(&h, &sps, 6).unwrap()[0], [Some(10), None, None]);
+        assert_eq!(
+            ids(&dpb.lists(&h, &sps, 6).unwrap())[0],
+            [Some(10), None, None]
+        );
         h.modifications[0] = vec![Subtract(1)];
-        assert_eq!(dpb.lists(&h, &sps, 6).unwrap()[0], [None, Some(10), None]);
-        dpb.adaptive(&[ForgetShort(3)], 0, &sps, Some(Parity::Top))
-            .unwrap();
+        assert_eq!(
+            ids(&dpb.lists(&h, &sps, 6).unwrap())[0],
+            [None, Some(10), None]
+        );
+        dpb.adaptive(&[ForgetShort(3)], 0, &sps, top).unwrap();
         assert_eq!(dpb.entries().count(), 1);
     }
 
@@ -694,9 +813,128 @@ mod tests {
         assert_eq!(dpb.entries().count(), 2);
         assert!(dpb.entries().all(|r| r.id != 10));
         assert_eq!(
-            dpb.field_lists(&h, &sps, 6, Parity::Bottom).unwrap().lists[0],
+            ids(&dpb.field_lists(&h, &sps, 6, Parity::Bottom).unwrap().lists)[0],
             [Some(12), Some(12)]
         );
+    }
+
+    #[test]
+    fn promotion_counts_a_split_reference_once_and_requires_both_fields() {
+        let (base, mut h, sps) = start(2, false);
+        h.field_pic_flag = Some(true);
+        h.bottom_field_flag = Some(false);
+        h.frame_num = 1;
+        let top = AssignLong {
+            difference: 2,
+            index: 0,
+        };
+        let bottom = AssignLong {
+            difference: 3,
+            index: 0,
+        };
+        for ops in [
+            vec![top],
+            vec![top, ForgetLong(1)],
+            vec![
+                top,
+                AssignLong {
+                    difference: 3,
+                    index: 1,
+                },
+            ],
+            vec![MarkLong(0), top, bottom],
+        ] {
+            h.marking = Adaptive([vec![SetMaxLongPlusOne(2)], ops].concat());
+            assert!(base.clone().mark(&h, &sps, [2, 0], 11).is_err());
+        }
+        for pair in [[top, bottom], [bottom, top]] {
+            let mut dpb = base.clone();
+            h.bottom_field_flag = Some(false);
+            h.marking = Adaptive(vec![SetMaxLongPlusOne(2), pair[0], MarkLong(1), pair[1]]);
+            dpb.mark(&h, &sps, [2, 0], 11).unwrap();
+            h.bottom_field_flag = Some(true);
+            h.marking = Adaptive(vec![MarkLong(1)]);
+            dpb.finish_pair(&h, &sps, [2, 3], 11).unwrap();
+            for (index, id) in [(0, 10), (1, 11)] {
+                assert_eq!(
+                    dpb.lookup(Slot::Long(index), None).unwrap().unwrap().id(),
+                    Some(id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_field_can_promote_or_release_its_short_term_sibling() {
+        let (mut first, mut h, sps) = start(2, true);
+        h.frame_num = 1;
+        h.field_pic_flag = Some(true);
+        h.bottom_field_flag = Some(false);
+        first.mark(&h, &sps, [2, 0], 11).unwrap();
+        h.bottom_field_flag = Some(true);
+        let promote = AssignLong {
+            difference: 1,
+            index: 0,
+        };
+        for ops in [
+            vec![MarkLong(0)],
+            vec![promote],
+            vec![promote, ForgetLong(0)],
+            vec![SetMaxLongPlusOne(2), promote, MarkLong(1)],
+        ] {
+            h.marking = Adaptive(ops);
+            assert!(first.clone().finish_pair(&h, &sps, [2, 3], 11).is_err());
+        }
+        for (op, remaining) in [(promote, None), (ForgetShort(1), Some(Parity::Bottom))] {
+            for ops in [[op, MarkLong(0)], [MarkLong(0), op]] {
+                let mut dpb = first.clone();
+                h.marking = Adaptive(ops.to_vec());
+                dpb.finish_pair(&h, &sps, [2, 3], 11).unwrap();
+                // Index 0 no longer belongs to the previous IDR.
+                assert_eq!(
+                    dpb.entries().collect::<Vec<_>>(),
+                    [RetainedReference {
+                        id: 11,
+                        slot: Slot::Long(0),
+                        only_field: remaining
+                    }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_idr_requires_a_matching_second_assignment_even_after_release() {
+        for first_bottom in [false, true] {
+            let (mut h, mut sps) = fixture();
+            sps.max_num_ref_frames = 2;
+            h.field_pic_flag = Some(true);
+            h.bottom_field_flag = Some(first_bottom);
+            h.marking = Idr { long_term: true };
+            let mut first = Dpb::default();
+            first.mark(&h, &sps, [0, 1], 10).unwrap();
+            h.bottom_field_flag = Some(!first_bottom);
+            h.idr_pic_id = None;
+            // From this field, the sibling has opposite parity (even LongTermPicNum).
+            for bad in [
+                Sliding,
+                Adaptive(vec![ForgetLong(0)]),
+                Adaptive(vec![ForgetLong(1), MarkLong(0)]),
+                Adaptive(vec![SetMaxLongPlusOne(2), MarkLong(1)]),
+            ] {
+                h.marking = bad;
+                assert!(first.clone().finish_pair(&h, &sps, [0, 1], 10).is_err());
+            }
+            h.marking = Adaptive(vec![ForgetLong(0), MarkLong(0)]);
+            first.finish_pair(&h, &sps, [0, 1], 10).unwrap();
+            let parity = Parity::of(&h).unwrap();
+            assert_eq!(first.entries().next().unwrap().only_field, Some(parity));
+            assert_eq!(first.lookup(Slot::Long(0), None).unwrap(), None);
+            h.frame_num = 1;
+            h.marking = Adaptive(vec![SetMaxLongPlusOne(0)]);
+            first.mark(&h, &sps, [2, 3], 11).unwrap();
+            assert_eq!(first.lookup(Slot::Long(0), Some(parity)).unwrap(), None);
+        }
     }
 
     #[test]
@@ -708,13 +946,17 @@ mod tests {
         dpb.mark(&h, &sps, [17; 2], 17).unwrap();
         for kind in [SliceType::P, SliceType::SP] {
             h.slice_type = kind;
-            let [l0, l1] = dpb.lists(&h, &sps, 17).unwrap();
+            let [l0, l1] = ids(&dpb.lists(&h, &sps, 17).unwrap());
             assert_eq!(l0, [Some(16), Some(15), Some(10), None]);
             assert!(l1.is_empty());
         }
         for kind in [SliceType::I, SliceType::SI] {
             h.slice_type = kind;
-            assert!(dpb.lists(&h, &sps, 17).unwrap().iter().all(Vec::is_empty));
+            assert!(
+                ids(&dpb.lists(&h, &sps, 17).unwrap())
+                    .iter()
+                    .all(Vec::is_empty)
+            );
         }
     }
 
@@ -728,17 +970,17 @@ mod tests {
         h.frame_num = 5;
         h.slice_type = SliceType::B;
         h.active_refs = [5, 5];
-        let [l0, l1] = dpb.lists(&h, &sps, 6).unwrap();
+        let [l0, l1] = ids(&dpb.lists(&h, &sps, 6).unwrap());
         assert_eq!(l0, [4, 2, 1, 3, 10].map(Some));
         assert_eq!(l1, [1, 3, 4, 2, 10].map(Some));
         h.active_refs = [1, 1];
         assert_eq!(
-            dpb.lists(&h, &sps, 12).unwrap(),
+            ids(&dpb.lists(&h, &sps, 12).unwrap()),
             [vec![Some(3)], vec![Some(1)]]
         );
         h.modifications = [vec![Subtract(3)], vec![Subtract(1)]];
         assert_eq!(
-            dpb.lists(&h, &sps, 6).unwrap(),
+            ids(&dpb.lists(&h, &sps, 6).unwrap()),
             [vec![Some(2)], vec![Some(4)]]
         );
         assert!(dpb.lists(&h, &sps, 4).is_err());
@@ -750,17 +992,17 @@ mod tests {
         h.active_refs[0] = 5;
         h.modifications[0] = vec![Subtract(2), LongTerm(0), Add(1), Subtract(1), Subtract(16)];
         assert_eq!(
-            dpb.lists(&h, &sps, 17).unwrap()[0],
+            ids(&dpb.lists(&h, &sps, 17).unwrap())[0],
             [15, 10, 16, 15, 15].map(Some)
         );
         h.modifications[0] = vec![Subtract(3), Add(1), LongTerm(1)];
         assert_eq!(
-            dpb.lists(&h, &sps, 17).unwrap()[0],
+            ids(&dpb.lists(&h, &sps, 17).unwrap())[0],
             [None, Some(15), None, Some(16), Some(10)]
         );
         h.active_refs[0] = 1;
         h.modifications[0] = vec![LongTerm(0)];
-        assert_eq!(dpb.lists(&h, &sps, 17).unwrap()[0], [Some(10)]);
+        assert_eq!(ids(&dpb.lists(&h, &sps, 17).unwrap())[0], [Some(10)]);
         h.modifications[0] = vec![Add(u64::MAX)];
         assert!(dpb.lists(&h, &sps, 17).is_err());
     }
@@ -794,21 +1036,21 @@ mod tests {
         }
         h.frame_num = 4;
         assert_eq!(
-            dpb.lists(&h, &sps, 4).unwrap()[0],
+            ids(&dpb.lists(&h, &sps, 4).unwrap())[0],
             [Some(3), Some(2), Some(1), None]
         );
         h.marking = Adaptive(vec![ForgetShort(1), ForgetLong(1)]);
         dpb.mark(&h, &sps, [4; 2], 4).unwrap();
         h.frame_num = 5;
         assert_eq!(
-            dpb.lists(&h, &sps, 5).unwrap()[0],
+            ids(&dpb.lists(&h, &sps, 5).unwrap())[0],
             [Some(4), Some(1), None, None]
         );
         h.marking = Adaptive(vec![SetMaxLongPlusOne(1)]);
         dpb.mark(&h, &sps, [5; 2], 5).unwrap();
         h.frame_num = 6;
         assert_eq!(
-            dpb.lists(&h, &sps, 6).unwrap()[0],
+            ids(&dpb.lists(&h, &sps, 6).unwrap())[0],
             [Some(5), Some(4), None, None]
         );
         h.marking = Adaptive(vec![Reset]);
@@ -816,7 +1058,7 @@ mod tests {
         h.frame_num = 1;
         h.modifications[0] = vec![Subtract(1)];
         assert_eq!(
-            dpb.lists(&h, &sps, 1).unwrap()[0],
+            ids(&dpb.lists(&h, &sps, 1).unwrap())[0],
             [Some(6), None, None, None]
         );
         assert_eq!(dpb.long_limit, 0);
@@ -835,14 +1077,14 @@ mod tests {
         dpb.mark(&h, &sps, [17; 2], 17).unwrap();
         h.frame_num = 2;
         assert_eq!(
-            dpb.lists(&h, &sps, 18).unwrap()[0],
+            ids(&dpb.lists(&h, &sps, 18).unwrap())[0],
             [Some(17), Some(15), None]
         );
         h.marking = Adaptive(vec![MarkLong(0)]);
         dpb.mark(&h, &sps, [18; 2], 18).unwrap();
         h.frame_num = 3;
         assert_eq!(
-            dpb.lists(&h, &sps, 19).unwrap()[0],
+            ids(&dpb.lists(&h, &sps, 19).unwrap())[0],
             [Some(17), Some(18), None]
         );
     }
