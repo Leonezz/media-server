@@ -7,6 +7,7 @@ use wire_codec::{
     cicp::CicpTransferCharacteristics,
 };
 
+use super::MAX_SUBLAYERS;
 use crate::vui::AspectRatioIdc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
@@ -667,7 +668,6 @@ impl VvcSphereRotation {
 
 // H.266 V4 §7.4.3.4 limits sps_max_sublayers_minus1 to six. D.12.10
 // requires a fixed interval when there is only one temporal sublayer.
-const MAX_SUBLAYERS: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "shutter_sublayers", spec = media_standards::H274_V4, syntax = "8.27.1", semantics = "8.27.2")]

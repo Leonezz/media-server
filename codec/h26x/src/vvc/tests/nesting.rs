@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use super::*;
 
 // NAL HRD alone, single-bit fields, one schedule and initial delay 1.
+const SLI: &[u8] = &[203, 4, 1, 0, 0, 64];
 const BP: &[u8] = &[0, 4, 0x80, 0, 0, 0xc8];
 const NESTED_BP: &[u8] = &[133, 7, 0xb8, 0, 4, 0x80, 0, 0, 0xc8];
 // A 16-bit CPB delta straddles an emulation-prevention byte.
@@ -394,7 +395,8 @@ fn nesting_rejects_recursion_forbidden_types_wrong_targets_and_timing_order() {
     }
     // An SLI must precede BP. BP must precede PT and DUI. PT precedes DUI.
     let raw = [
-        133, 17, 0xb2, 0, 203, 1, 0x55, 0, 4, 0x80, 0, 0, 0xc8, 1, 1, 0x55, 130, 1, 0x55, 0x80,
+        133, 20, 0xb2, 0, 203, 4, 1, 0, 0, 64, 0, 4, 0x80, 0, 0, 0xc8, 1, 1, 0x55, 130, 1, 0x55,
+        0x80,
     ];
     let (sei, _) = valid(Prefix, &raw);
     assert!(nesting(&sei, 0).nested.has_ols_timing());
@@ -677,7 +679,7 @@ fn direct_composition_preserves_the_invalid_message_and_its_wire_boundary() {
         (filler, t35),
         (filler, transfer),
         (filler, &[1, 1, 0x59]),
-        (&[203, 1, 0x59], reserved),
+        (SLI, reserved),
         (&[130, 1, 0x59], t35),
     ] {
         for (first, second) in [(a, b), (b, a)] {
@@ -763,7 +765,11 @@ fn direct_timing_checks_the_partial_order_at_the_offending_message() {
     for (a, b) in [(203, 0), (0, 1), (0, 130), (1, 130)] {
         let first = [a, 1, 0x59];
         let second = [b, 1, 0x58];
-        let first = if a == 0 { BP } else { &first };
+        let first: &[u8] = match a {
+            0 => BP,
+            203 => SLI,
+            _ => &first,
+        };
         let second = if b == 0 { BP } else { &second };
         let good = [first, second, &[0x80]].concat();
         valid(Prefix, &good).0.validate_composition(false).unwrap();
@@ -780,7 +786,7 @@ fn direct_timing_checks_the_partial_order_at_the_offending_message() {
         ));
     }
     for kind in [1, 130] {
-        let ok = [kind, 1, 0x58, 203, 1, 0x59, 0x80];
+        let ok = [&[kind, 1, 0x58][..], SLI, &[0x80]].concat();
         valid(Prefix, &ok).0.validate_composition(false).unwrap();
     }
 }
@@ -793,7 +799,7 @@ fn late_ols_timing_uses_original_logical_offsets_and_keeps_dui_separate() {
     let start = ebsp.len() as u32;
     // OLS 0 and 2, BP and PT, one emulation prevention byte in the BP.
     ebsp.extend(BP_PT);
-    ebsp.extend([133, 4, 0xaa, 203, 1, 0x59, 0x80]);
+    ebsp.extend([133, 7, 0xaa, 203, 4, 1, 0, 0, 64, 0x80]);
     let messages = plain(Prefix, &ebsp).unwrap();
     assert!(messages.omitted_messages >= 2);
     messages.validate_composition(false).unwrap();

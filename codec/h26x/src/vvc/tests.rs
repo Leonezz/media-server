@@ -1221,6 +1221,7 @@ fn mounted_ebsp_offsets_and_diagnostics_include_the_enclosing_prefix_once() {
 
 mod buffering;
 mod nesting;
+mod subpicture;
 
 #[test]
 fn layer_content_uses_original_masks_and_ranges_past_the_detail_budget() {

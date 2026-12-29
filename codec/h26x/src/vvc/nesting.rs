@@ -16,10 +16,9 @@ pub(super) const DECODED_PICTURE_HASH: u32 = 132;
 pub(super) const BUFFERING_PERIOD: u32 = 0;
 const PICTURE_TIMING: u32 = 1;
 pub(super) const DECODING_UNIT_INFO: u32 = 130;
-const SUBPICTURE_LEVEL_INFO: u32 = 203;
+pub(super) const SUBPICTURE_LEVEL_INFO: u32 = 203;
 pub(super) const MAX_LAYER_ID: u8 = 55; // §7.4.2.2
 pub(super) const MAX_OLSS: usize = 257; // vps_num_output_layer_sets_minus2 is u(8), Eq. (31)
-const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 const MAX_SUBPICTURE_ID_BITS: usize = 16;
 const MAX_NESTED_MESSAGES: usize = 64;
 
@@ -290,7 +289,7 @@ impl VvcScalableNesting {
         };
         let subpictures = if subpic {
             let s = Subpictures::F;
-            let count = bounded_ue(c, s.sn_num_subpics_minus1, MAX_SUBPICTURES - 1)? + 1;
+            let count = bounded_ue(c, s.sn_num_subpics_minus1, super::MAX_SUBPICTURES - 1)? + 1;
             let width = bounded_ue(c, s.sn_subpic_id_len_minus1, MAX_SUBPICTURE_ID_BITS - 1)? as u8;
             let mut sn_subpic_id = Vec::with_capacity(count);
             for i in 0..count {

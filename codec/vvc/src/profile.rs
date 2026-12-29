@@ -1,6 +1,7 @@
 //! H.266 V4 §7.3.3.1. Shared PTL syntax for SPS, VPS and DCI.
 
 use crate::{VvcCodecError, VvcCodecResult, access::VvcNalHrdLimits, params::MAX_TEMPORAL_ID};
+use codec_h26x::VvcLevelIdc;
 use wire_codec::{BitCursor, BitWrite, FieldSpec, MsbBitWriter, WireSchema};
 
 const GCI_EXTRA_FLAGS: u8 = 6;
@@ -232,6 +233,7 @@ pub struct VvcProfileTierLevel {
     /// Select the high tier when set and the main tier otherwise.
     pub general_tier_flag: bool,
     /// Level signalled for the highest temporal sublayer in scope.
+    #[wire(values = VvcLevelIdc)]
     pub general_level_idc: u8,
     /// Restrict the coded pictures to frames.
     pub ptl_frame_only_constraint_flag: bool,
@@ -242,6 +244,7 @@ pub struct VvcProfileTierLevel {
     /// Reserved nonzero values are ignored by V4 decoders.
     pub ptl_reserved_zero_bit: Vec<bool>,
     /// Indexed by temporal identifier, absent entries are inferred by the decoder.
+    #[wire(values = VvcLevelIdc)]
     pub sublayer_level_idc: Vec<Option<u8>>,
     /// Identifier of an additional subprofile to which the stream conforms.
     pub general_sub_profile_idc: Vec<u32>,
@@ -267,29 +270,32 @@ impl VvcProfileTierLevel {
             return Err(VvcCodecError::picture("HRD sublayer out of range"));
         }
         // general_level_idc -> (MaxBR, MaxCPB), in profile-specific units.
-        let (max_br, max_cpb) = match (self.level_for_sublayer(tid), self.general_tier_flag) {
-            (16, false) => (128, 350),
-            (32, false) => (1_500, 1_500),
-            (35, false) => (3_000, 3_000),
-            (48, false) => (6_000, 6_000),
-            (51, false) => (10_000, 10_000),
-            (64, false) => (12_000, 12_000),
-            (67, false) => (20_000, 20_000),
-            (80, false) => (25_000, 25_000),
-            (83, false) => (40_000, 40_000),
-            (86, false) => (60_000, 60_000),
-            (96, false) => (60_000, 80_000),
-            (99, false) => (120_000, 120_000),
-            (102, false) => (240_000, 180_000),
-            (105, false) => (320_000, 240_000),
-            (64, true) => (30_000, 30_000),
-            (67, true) => (50_000, 50_000),
-            (80, true) => (100_000, 100_000),
-            (83, true) => (160_000, 160_000),
-            (86 | 96, true) => (240_000, 240_000),
-            (99, true) => (480_000, 480_000),
-            (102, true) => (800_000, 800_000),
-            (105, true) => (1_600_000, 1_600_000),
+        use VvcLevelIdc::*;
+        let level = VvcLevelIdc::try_from(self.level_for_sublayer(tid))
+            .map_err(|_| VvcCodecError::unsupported("unbounded or unknown VVC tier/level"))?;
+        let (max_br, max_cpb) = match (level, self.general_tier_flag) {
+            (L1, false) => (128, 350),
+            (L2, false) => (1_500, 1_500),
+            (L2_1, false) => (3_000, 3_000),
+            (L3, false) => (6_000, 6_000),
+            (L3_1, false) => (10_000, 10_000),
+            (L4, false) => (12_000, 12_000),
+            (L4_1, false) => (20_000, 20_000),
+            (L5, false) => (25_000, 25_000),
+            (L5_1, false) => (40_000, 40_000),
+            (L5_2, false) => (60_000, 60_000),
+            (L6, false) => (60_000, 80_000),
+            (L6_1, false) => (120_000, 120_000),
+            (L6_2, false) => (240_000, 180_000),
+            (L6_3, false) => (320_000, 240_000),
+            (L4, true) => (30_000, 30_000),
+            (L4_1, true) => (50_000, 50_000),
+            (L5, true) => (100_000, 100_000),
+            (L5_1, true) => (160_000, 160_000),
+            (L5_2 | L6, true) => (240_000, 240_000),
+            (L6_1, true) => (480_000, 480_000),
+            (L6_2, true) => (800_000, 800_000),
+            (L6_3, true) => (1_600_000, 1_600_000),
             _ => {
                 return Err(VvcCodecError::unsupported(
                     "unbounded or unknown VVC tier/level",

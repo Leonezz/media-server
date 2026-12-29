@@ -2,6 +2,11 @@
 //! A malformed optional interpretation is recoverable only at a known
 //! payload boundary. The shared SEI reader still validates the entire EBSP.
 
+const MAX_SUBLAYERS: usize = 7; // §7.4.3.3 vps_max_sublayers_minus1
+const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
+
+mod subpicture;
+pub use subpicture::{VvcLevelIdc, VvcSubpictureLevel, VvcSubpictureLevelInfo};
 mod buffering;
 pub use buffering::{VvcBufferingPeriod, VvcDuHrd, VvcInitialCpb};
 mod dui;
@@ -266,6 +271,7 @@ impl VvcSeiMessages {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcSeiPayload {
     BufferingPeriod(Box<VvcBufferingPeriod>),
+    SubpictureLevelInfo(VvcSubpictureLevelInfo),
     Manifest(VvcSeiManifest),
     PrefixIndication(VvcSeiPrefixIndication),
     /// A run of 0xff octets of the length specified in the message header.
@@ -313,6 +319,7 @@ fn buffer_bytes<T>(values: &Vec<T>) -> usize {
 fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
     match data {
         SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => bp.heap_bytes(),
+        SeiData::Codec(VvcSeiPayload::SubpictureLevelInfo(sli)) => sli.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
@@ -458,7 +465,6 @@ impl VvcSei {
             (Prefix, 180) => "multiview_view_position",
             (Prefix, manifest::PREFIX_INDICATION) => return VvcPayloadSyntax::PrefixIndication,
             (Prefix, 202) => "annotated_regions",
-            (Prefix, 203) => "subpic_level_info",
             (Prefix, 207) => return VvcPayloadSyntax::ConstrainedRasl,
             (Prefix, 208) => "scalability_dimension_info",
             (Prefix, 209) => "vdi_sei_envelope",
@@ -630,7 +636,7 @@ struct Filler;
 // H.266 D.2.1 prefix-only H.274 syntax. Use the schema name for the type
 // label and the exact same schema for the payload's indexed fields.
 macro_rules! prefix_syntax {
-    ($($kind:ident = $code:literal => $ty:ident;)+) => {
+    ($($kind:ident = $code:pat_param => $ty:ident;)+) => {
         #[derive(Clone, Copy)]
         enum PrefixSyntax { $($kind,)+ }
 
@@ -654,6 +660,7 @@ macro_rules! prefix_syntax {
 
 prefix_syntax! {
     Manifest = 200 => VvcSeiManifest;
+    SubpictureLevelInfo = nesting::SUBPICTURE_LEVEL_INFO => VvcSubpictureLevelInfo;
     FramePacking = 45 => VvcFramePacking;
     DisplayOrientation = 47 => VvcDisplayOrientation;
     ParameterSetsInclusion = 129 => VvcParameterSetsInclusion;

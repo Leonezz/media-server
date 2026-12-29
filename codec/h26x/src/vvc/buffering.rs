@@ -5,7 +5,6 @@
 use super::buffer_bytes;
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
-const MAX_SUBLAYERS: u64 = 7; // §7.4.3.3 vps_max_sublayers_minus1
 const MAX_DELTAS: u64 = 16;
 const MAX_SCHEDULES: u64 = 32;
 
@@ -267,13 +266,12 @@ impl VvcBufferingPeriod {
             .transpose()?;
         let bp_cpb_removal_delay_delta_minus1 =
             c.u32_bits(f.bp_cpb_removal_delay_delta_minus1, removal_width)?;
-        let max = c.try_map_bits(f.bp_max_sublayers_minus1, 3, |v| {
-            (v < MAX_SUBLAYERS)
-                .then_some(v as u8)
-                .ok_or(WireCodecError::InvalidData(
-                    "invalid VVC buffering period sublayer count",
-                ))
-        })?;
+        let max =
+            c.try_map_bits(f.bp_max_sublayers_minus1, 3, |v| {
+                (v < super::MAX_SUBLAYERS as u64).then_some(v as u8).ok_or(
+                    WireCodecError::InvalidData("invalid VVC buffering period sublayer count"),
+                )
+            })?;
         let mut deltas = Vec::new();
         if max > 0 && c.bit(f.bp_cpb_removal_delay_deltas_present_flag)? {
             let n = count(c, f.bp_num_cpb_removal_delay_deltas_minus1, MAX_DELTAS)?;

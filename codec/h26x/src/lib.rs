@@ -18,9 +18,10 @@ pub use vvc::prefix::{
 };
 pub use vvc::{
     VvcBufferingPeriod, VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitInfo, VvcDuHrd,
-    VvcInitialCpb, VvcManifestDescription, VvcManifestEntry, VvcPictureHash, VvcPictureHashes,
-    VvcScalableNesting, VvcSei, VvcSeiDeclaration, VvcSeiIssue, VvcSeiManifest, VvcSeiMessages,
-    VvcSeiPayload, VvcSeiPrefix, VvcSeiPrefixIndication, VvcSeiTiming, VvcSeiTimingGroup,
+    VvcInitialCpb, VvcLevelIdc, VvcManifestDescription, VvcManifestEntry, VvcPictureHash,
+    VvcPictureHashes, VvcScalableNesting, VvcSei, VvcSeiDeclaration, VvcSeiIssue, VvcSeiManifest,
+    VvcSeiMessages, VvcSeiPayload, VvcSeiPrefix, VvcSeiPrefixIndication, VvcSeiTiming,
+    VvcSeiTimingGroup, VvcSubpictureLevel, VvcSubpictureLevelInfo,
 };
 
 use std::{borrow::Cow, ops::Range};
