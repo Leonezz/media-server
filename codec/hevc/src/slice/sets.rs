@@ -365,8 +365,8 @@ impl HevcParameterSets {
 
     /// Replace active base-layer entries and remove explicitly invalidated
     /// IDs. Keep unmanaged extensions, SEI, array order, framing and other layers.
-    /// Defer until every retained reference resolves and at least one installed
-    /// PPS can supply the record's primary sequence.
+    /// Defer until every retained reference resolves and every installed PPS
+    /// has an installed sequence. Local reconstruction support is independent.
     pub fn decoder_record(
         &self,
         base: &HevcDecoderConfigurationRecord,
@@ -383,7 +383,7 @@ impl HevcParameterSets {
         )?;
         // A standalone SPS/PPS capture may have no VPS. Removing the last
         // declared VPS must not turn a previously required dependency optional.
-        let needs_vps = self.vps.is_some() || vps.contains(&true);
+        let declared_vps = self.vps.is_some() || vps.contains(&true);
         let mut complete = true;
         let sps = merge(
             &mut record,
@@ -392,7 +392,14 @@ impl HevcParameterSets {
             HevcSps::from_nalu,
             |s| s.sps_id.get(),
             |s| &s.sps,
-            |_, s| complete &= !needs_vps || vps[usize::from(s.vps_id.get())],
+            |_, s| {
+                // An SPS can require a VPS before any PPS references it.
+                let required = declared_vps
+                    || self
+                        .sequence(s.sps_id)
+                        .is_some_and(|seq| seq.sps_multilayer_extension_flag);
+                complete &= !required || vps[usize::from(s.vps_id.get())];
+            },
         )?;
         let mut first = None;
         let mut primary = None;
@@ -408,10 +415,18 @@ impl HevcParameterSets {
                 if first.is_none_or(|old| position < old) {
                     first = Some(position);
                 }
-                if primary.is_none_or(|(old, _)| position < old)
-                    && let Some(active) = self.decoder_parameters(p.pps_id.get())
-                {
-                    primary = Some((position, active.sequence));
+                // An unmanaged prefix may be carried through, but it cannot
+                // supply the dependency of an installed picture parameter set.
+                let Some(picture) = self.picture(p.pps_id) else {
+                    return;
+                };
+                let Some(sequence) = self.sequence(p.sps_id) else {
+                    complete = false;
+                    return;
+                };
+                complete &= self.base_layer(sequence, picture) != BaseLayer::MissingVps;
+                if primary.is_none_or(|(old, _)| position < old) {
+                    primary = Some((position, &sequence.sps));
                 }
             },
         )?;
@@ -834,6 +849,43 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_pps_needs_an_installed_sps_even_with_another_complete_chain() {
+        let mut base = config();
+        let mut sps = HevcSps::from_nalu(
+            &base
+                .first_base_nalu_of_type(HevcNaluType::SpsNut)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        sps.sps_id = HevcSpsId::try_new(1).unwrap();
+        let mut prefix = sps.to_nalu().encode_to_bytes().unwrap();
+        prefix.truncate(prefix.len() - 1);
+        assert_eq!(
+            HevcSps::from_nalu(&HevcNalUnit::decode_exact(prefix.clone()).unwrap()).unwrap(),
+            sps
+        );
+        base.arrays[1].nalus.push(prefix);
+        let mut sets = HevcParameterSets::from_hvcc(&base);
+        assert!(sets.sequence(sps.sps_id).is_none());
+        assert_eq!(sets.decoder_record(&base).unwrap().as_ref(), Some(&base));
+
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            sps_id: sps.sps_id,
+            ..Default::default()
+        };
+        assert!(sets.observe(&pps.to_nalu()));
+        assert!(sets.decoder_parameters(0).is_some());
+        assert!(sets.decoder_parameters(1).is_none());
+        assert!(sets.decoder_record(&base).unwrap().is_none());
+
+        assert!(sets.observe(&sps.to_nalu()));
+        let published = sets.decoder_record(&base).unwrap().unwrap();
+        assert_eq!(HevcParameterSets::from_hvcc(&published), sets);
+    }
+
+    #[test]
     fn missing_dependencies_defer_publication_without_reviving_the_old_chain() {
         use crate::params::HevcVpsId;
 
@@ -986,11 +1038,9 @@ mod tests {
         assert_eq!(newer, sets);
     }
 
-    #[test]
-    fn only_an_embedded_base_layer_can_supply_multilayer_pictures() {
+    fn layered_prefix_without_vps(sets: &mut HevcParameterSets) -> (Bytes, Bytes) {
         let stream =
             Bytes::from_static(include_bytes!("../../tests/fixtures/layered-spatial.h265"));
-        let mut sets = HevcParameterSets::default();
         let mut vps = None;
         let mut first = None;
         for (_, range) in wire_codec::nalu::find_annexb_nalu_ranges(&stream) {
@@ -1011,8 +1061,67 @@ mod tests {
                 }
             }
         }
-        let first = first.unwrap();
-        let vps = vps.unwrap();
+        (vps.unwrap(), first.unwrap())
+    }
+
+    #[test]
+    fn each_multilayer_extension_requires_a_vps_even_with_a_complete_sibling() {
+        let mut layered = HevcParameterSets::default();
+        let (vps, _) = layered_prefix_without_vps(&mut layered);
+        let params = layered.decoder_parameters(0).unwrap();
+
+        // PPS 1 -> SPS 1 stays complete. SPS 0 is not yet referenced, and
+        // a new PPS 0 would reference a standalone, single-layer SPS 0.
+        let mut base = config();
+        base.arrays.remove(0);
+        let mut sps = HevcParameterSets::from_hvcc(&base)
+            .decoder_parameters(0)
+            .unwrap()
+            .sequence
+            .clone();
+        sps.sps_id = HevcSpsId::try_new(1).unwrap();
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            sps_id: sps.sps_id,
+            ..Default::default()
+        };
+        base.arrays[0]
+            .nalus
+            .push(sps.to_nalu().encode_to_bytes().unwrap());
+        base.arrays[1].nalus = vec![pps.to_nalu().encode_to_bytes().unwrap()];
+        for unit in [params.sps, params.pps] {
+            let mut sets = HevcParameterSets::from_hvcc(&base);
+            assert!(sets.observe(unit));
+            assert_eq!(
+                sets.decoder_parameters(1).unwrap().base_layer,
+                BaseLayer::SingleLayer
+            );
+            assert!(sets.decoder_record(&base).unwrap().is_none());
+            assert!(sets.observe_bytes(vps.clone()));
+            assert!(sets.decoder_record(&base).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn only_an_embedded_base_layer_can_supply_multilayer_pictures() {
+        let size = std::num::NonZeroU32::new(64).unwrap();
+        let sps = HevcSps::minimal_main(size, size, Default::default());
+        let pps = HevcPps {
+            pps_id: HevcPpsId::try_new(1).unwrap(),
+            ..Default::default()
+        };
+        let base = HevcDecoderConfigurationRecord::try_from_parameter_sets(
+            vec![],
+            vec![sps.to_nalu().encode_to_bytes().unwrap()],
+            vec![pps.to_nalu().encode_to_bytes().unwrap()],
+            &sps,
+        )
+        .unwrap();
+        let mut sets = HevcParameterSets::from_hvcc(&base);
+        assert_eq!(sets.decoder_record(&base).unwrap().as_ref(), Some(&base));
+        assert!(sets.observe_bytes(EXTENSION_PPS));
+        assert!(sets.decoder_parameters(1).is_none());
+        let (vps, first) = layered_prefix_without_vps(&mut sets);
         let check = |sets: &HevcParameterSets, expected| {
             let params = sets.decoder_parameters(0).unwrap();
             let segment = sets.parse_slice(&first).unwrap();
@@ -1022,6 +1131,15 @@ mod tests {
                 params.supports_reconstruction,
                 expected == BaseLayer::Embedded
             );
+            // A signaled external or unavailable base is still a complete
+            // declaration. A missing mandatory VPS is a pending dependency.
+            let published = sets.decoder_record(&base).unwrap();
+            assert_eq!(published.is_some(), expected != BaseLayer::MissingVps);
+            if let Some(record) = published {
+                let rebuilt = HevcParameterSets::from_hvcc(&record);
+                assert_eq!(rebuilt.decoder_parameters(0).unwrap().base_layer, expected);
+                assert!(rebuilt.decoder_parameters(1).is_none());
+            }
         };
         check(&sets, BaseLayer::MissingVps);
         for (mask, expected) in [
