@@ -420,3 +420,39 @@ fn annotated_region_detail_omission_keeps_late_invalid_text_in_the_wire_tree() {
     );
     assert_eq!(report.tree.diagnostics[0].node_id, field.id);
 }
+
+#[test]
+fn annotated_regions_summary_tracks_exact_logical_offsets_through_omitted_wrappers() {
+    use crate::VvcAnnotatedRegionsRef::*;
+    let expected = info(&plain(Prefix, FULL).unwrap()).summary();
+    assert_eq!(expected.minimum_size, (4, 5));
+    assert!(expected.format.occluded && expected.format.partial_present);
+    assert_eq!(expected.format.confidence_bits, Some(16));
+    let raw = wire_codec::ebsp::unescape_ebsp_to_rbsp(&FULL[..FULL.len() - 1]);
+    for n in [0, MAX_SEI_MESSAGES] {
+        let mut body = [42, 1, 0x59].repeat(n);
+        body.extend([133, 37, 0x30]);
+        body.extend(&*raw);
+        body.extend([202, 1, 0xc0, 0x80]);
+        let values = plain(Prefix, &rbsp_vec_to_ebsp_bytes(body)).unwrap();
+        let mut payloads = values.layer_payloads(1);
+        let (h, offset, _, _) = payloads.next().unwrap();
+        assert_eq!(offset, (3 * n + 5) as u32);
+        let local = values.annotated_regions_at(h, offset).unwrap();
+        assert_eq!(local.summary(), Some(expected));
+        if n == 0 {
+            assert!(matches!(local, Detail(_)))
+        } else {
+            assert_eq!(local, Summary(expected))
+        }
+        assert!(values.annotated_regions_at(h, offset + 1).is_none());
+        let (h, offset, _, _) = payloads.next().unwrap();
+        assert_eq!(values.annotated_regions_at(h, offset), Some(Cancelled));
+        assert!(payloads.next().is_none());
+    }
+    for (placement, raw) in [(Suffix, FULL), (Prefix, &[202, 1, 0x7f, 0x80][..])] {
+        let sei = plain(placement, raw).unwrap();
+        let m = &sei.messages[0];
+        assert!(sei.annotated_regions_at(m.header, m.rbsp_offset).is_none());
+    }
+}

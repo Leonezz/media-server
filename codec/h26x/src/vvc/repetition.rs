@@ -74,12 +74,16 @@ pub enum VvcDependentRap {
 pub(super) enum PictureSignal {
     Field(VvcFrameFieldInfo),
     Rap(VvcDependentRap),
+    Regions(Option<super::annotated_regions::VvcRegionSummary>),
 }
 
 impl PictureSignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
+            SeiData::Codec(VvcSeiPayload::AnnotatedRegions(info)) => Some(Self::Regions(
+                info.as_ref().map(super::VvcAnnotatedRegions::summary),
+            )),
             SeiData::Codec(VvcSeiPayload::DependentRapIndication) => {
                 Some(Self::Rap(VvcDependentRap::Drap))
             }
@@ -157,17 +161,48 @@ impl VvcSeiMessages {
         }
     }
 
+    fn omitted_signal(&self, offset: u32) -> Option<PictureSignal> {
+        let i = self
+            .omitted_picture_signals
+            .binary_search_by_key(&offset, |entry| entry.0)
+            .ok()?;
+        Some(self.omitted_picture_signals[i].1)
+    }
+
     fn picture_signal_at(&self, offset: u32) -> Option<PictureSignal> {
         self.signal_at(
             offset,
-            |list| {
-                let i = list
-                    .omitted_picture_signals
-                    .binary_search_by_key(&offset, |entry| entry.0)
-                    .ok()?;
-                Some(list.omitted_picture_signals[i].1)
-            },
+            |list| list.omitted_signal(offset),
             PictureSignal::from_data,
+        )
+    }
+
+    /// Valid H.274 §8.18 update at an offset returned by [`Self::layer_payloads`].
+    /// A reserved suffix or a malformed prefix supplies no update.
+    pub fn annotated_regions_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<super::annotated_regions::VvcAnnotatedRegionsRef<'_>> {
+        use super::annotated_regions::VvcAnnotatedRegionsRef::{Cancelled, Detail, Summary};
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::AnnotatedRegions
+        ) {
+            return None;
+        }
+        self.signal_at(
+            offset,
+            |list| match list.omitted_signal(offset)? {
+                PictureSignal::Regions(v) => Some(v.map_or(Cancelled, Summary)),
+                _ => None,
+            },
+            |data| match data {
+                SeiData::Codec(VvcSeiPayload::AnnotatedRegions(v)) => {
+                    Some(v.as_ref().map_or(Cancelled, Detail))
+                }
+                _ => None,
+            },
         )
     }
 

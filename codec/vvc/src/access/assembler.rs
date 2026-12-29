@@ -1008,13 +1008,17 @@ impl<T> VvcAccessUnitAssembler<T> {
                 }
             }
             self.nesting = match contents.finish(&self.units) {
-                Ok((state, drap, markers)) => {
-                    masks = markers;
-                    if let Err((i, error)) = drap.bind(&mut picture) {
+                Ok(checked) => {
+                    if let Err((i, error)) = checked.regions.check_single(&picture.config) {
                         at(&self.units[i].1);
                         return Err(error);
                     }
-                    state
+                    masks = checked.masks;
+                    if let Err((i, error)) = checked.drap.bind(&mut picture) {
+                        at(&self.units[i].1);
+                        return Err(error);
+                    }
+                    checked.nesting
                 }
                 Err((tag, error)) => {
                     at(tag);

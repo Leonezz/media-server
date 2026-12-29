@@ -4,6 +4,7 @@
 mod declarations;
 mod depth;
 mod masks;
+mod regions;
 mod timing;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
@@ -247,6 +248,7 @@ struct Pending<'a> {
 #[derive(Clone, Default)]
 pub(in crate::access) struct CvsNesting {
     pub(in crate::access) depth: DepthBindings,
+    region_format: Option<codec_h26x::VvcRegionFormat>,
     ended_layers: u64,
     id_bits: Option<u8>,
     counts: Option<Arc<[u16; VvcLayerId::MAX_ASSIGNED as usize + 1]>>,
@@ -485,6 +487,7 @@ impl DrapTargets {
 pub(in crate::access) struct AuSei<'a> {
     nesting: CvsNesting,
     masks: MaskTargets,
+    regions: regions::RegionBounds,
     depth: depth::Updates,
     same_timing: bool,
     timing: timing::AuTiming<'a>,
@@ -493,6 +496,13 @@ pub(in crate::access) struct AuSei<'a> {
     pending: Option<Pending<'a>>,
     content: Content,
     pub(in crate::access) drap: DrapTargets,
+}
+
+pub(in crate::access) struct CheckedSei {
+    pub nesting: CvsNesting,
+    pub drap: DrapTargets,
+    pub masks: MaskTargets,
+    pub regions: regions::RegionBounds,
 }
 
 impl<'a> AuSei<'a> {
@@ -520,6 +530,7 @@ impl<'a> AuSei<'a> {
             same_timing,
             nesting: CvsNesting::default(),
             masks: MaskTargets::default(),
+            regions: regions::RegionBounds::default(),
             depth: depth::Updates::default(),
             timing: timing::AuTiming::new(map, cvs_layers, single),
             layers,
@@ -558,7 +569,7 @@ impl<'a> AuSei<'a> {
     pub(in crate::access) fn finish<T>(
         self,
         units: &[(VvcNalUnit, T)],
-    ) -> Result<(CvsNesting, DrapTargets, MaskTargets), (&T, VvcCodecError)> {
+    ) -> Result<CheckedSei, (&T, VvcCodecError)> {
         if let Err((i, error)) = self.drap.check_whole() {
             // Sources address the committed order. On failure map back
             // through discarded NALs to the actual physical SEI.
@@ -591,7 +602,12 @@ impl<'a> AuSei<'a> {
                 .expect("picture has VCL");
             (tag, error)
         })?;
-        Ok((self.nesting, self.drap, self.masks))
+        Ok(CheckedSei {
+            nesting: self.nesting,
+            drap: self.drap,
+            masks: self.masks,
+            regions: self.regions,
+        })
     }
 
     pub(in crate::access) fn observe_vcl(&mut self, h: crate::VvcNaluHeader, delayed_gdr: bool) {
@@ -687,6 +703,12 @@ impl<'a> AuSei<'a> {
             // has at most 56 assigned layers and 1000 subpicture IDs.
             if let Some(info) = messages.dependent_rap_at(header, offset) {
                 self.drap.insert(layers, whole, ids, index, info);
+            }
+            if let Some(info) = messages.annotated_regions_at(header, offset)
+                && let Some(summary) = info.summary()
+            {
+                self.regions
+                    .observe(&mut self.nesting.region_format, summary, whole, raw)?;
             }
             if messages.object_mask_at(header, offset).is_some() {
                 self.masks.insert(

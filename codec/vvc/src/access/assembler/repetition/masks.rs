@@ -222,6 +222,17 @@ impl MaskPicture {
     }
 }
 
+pub(super) fn cropped_grid(
+    pictures: &mut [PhysicalPu],
+    layer: u8,
+) -> VvcCodecResult<Option<(u32, u32)>> {
+    Ok(geometry(pictures, layer)?.map(|geometry| {
+        let (w, h) = geometry.size;
+        let (x, y) = geometry.chroma.units();
+        (w / x, h / y)
+    }))
+}
+
 fn geometry(pictures: &mut [PhysicalPu], layer: u8) -> VvcCodecResult<Option<Geometry>> {
     // The splitter starts a new AU at every non-increasing layer ID.
     // An isolated AU supplied for extraction has no activation history.

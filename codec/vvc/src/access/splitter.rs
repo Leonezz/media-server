@@ -367,10 +367,14 @@ impl SourceSequence {
                 }
             }
         }
-        let (nesting, drap, masks) = contents.finish(&units).map_err(|(tag, error)| {
+        let checked_sei = contents.finish(&units).map_err(|(tag, error)| {
             at(tag);
             error
         })?;
+        if let Err((i, error)) = checked_sei.regions.check_physical(&mut pictures) {
+            at(&units[i].1);
+            return Err(error);
+        }
         if bound != 0 {
             for pu in &mut pictures {
                 pu.field = fields.iter().find_map(|&(layers, nal, info)| {
@@ -434,7 +438,7 @@ impl SourceSequence {
                 "dependent layer did not restart after EOS",
             ));
         }
-        self.nesting = nesting;
+        self.nesting = checked_sei.nesting;
         let depth = self.nesting.depth.clone();
         self.nesting.end_clvs(eos_layers | eos_dependents);
         self.require_clvss = (self.require_clvss & !layers) | (eos_dependents & self.layers);
@@ -462,9 +466,9 @@ impl SourceSequence {
         });
         Ok(VvcPhysicalAccessUnit {
             sdi: self.declarations.sdi.clone(),
-            masks,
+            masks: checked_sei.masks,
             depth,
-            drap,
+            drap: checked_sei.drap,
             crei_active: self.declarations.crei_active(),
             timing,
             units,

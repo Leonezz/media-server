@@ -4,6 +4,40 @@
 use super::text::{Text, TextCursor};
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
+/// H.274 §8.18.2. Only these properties must agree across a CVS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcRegionFormat {
+    pub occluded: bool,
+    pub partial_present: bool,
+    pub confidence_bits: Option<u8>,
+}
+
+/// Message-local requirements that survive optional detail omission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcRegionSummary {
+    pub format: VvcRegionFormat,
+    /// Minimum cropped dimensions in SubWidthC and SubHeightC units.
+    /// (0, 0) when no new boxes are signalled.
+    pub minimum_size: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcAnnotatedRegionsRef<'a> {
+    Cancelled,
+    Detail(&'a VvcAnnotatedRegions),
+    Summary(VvcRegionSummary),
+}
+
+impl VvcAnnotatedRegionsRef<'_> {
+    pub fn summary(self) -> Option<VvcRegionSummary> {
+        match self {
+            Self::Cancelled => None,
+            Self::Detail(v) => Some(v.summary()),
+            Self::Summary(s) => Some(s),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "annotated_regions", spec = media_standards::H274_V4, syntax = "8.18.1", semantics = "8.18.2")]
 #[wire_transient(ar_cancel_flag, doc = "Cancel previous annotations.")]
@@ -113,6 +147,25 @@ fn code(b: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<u8> {
 }
 
 impl VvcAnnotatedRegions {
+    pub fn summary(&self) -> VvcRegionSummary {
+        let mut minimum_size = (0u32, 0u32);
+        for object in &self.objects {
+            if let Some(VvcRegionBoxUpdate::Set(rect)) = object.update.map(|u| u.bounding_box) {
+                let (width, height) = rect.minimum_size();
+                minimum_size.0 = minimum_size.0.max(width);
+                minimum_size.1 = minimum_size.1.max(height);
+            }
+        }
+        VvcRegionSummary {
+            format: VvcRegionFormat {
+                occluded: self.ar_occluded_object_flag,
+                partial_present: self.ar_partial_object_flag_present_flag,
+                confidence_bits: self.ar_object_confidence_length_minus1.map(|n| n + 1),
+            },
+            minimum_size,
+        }
+    }
+
     pub(super) fn decode(b: &mut impl TextCursor) -> WireCodecResult<Option<Self>> {
         let f = Self::F;
         if b.bit(f.ar_cancel_flag)? {
@@ -222,6 +275,17 @@ impl VvcAnnotatedRegions {
                         .map(str::len)
                         .sum::<usize>()
             })
+    }
+}
+
+impl VvcRegionBox {
+    /// §8.18.2 permits zero width or height but the origin must still
+    /// lie inside the cropped grid. Sum in u32, including invalid boxes.
+    pub fn minimum_size(self) -> (u32, u32) {
+        (
+            u32::from(self.ar_bounding_box_left) + u32::from(self.ar_bounding_box_width.max(1)),
+            u32::from(self.ar_bounding_box_top) + u32::from(self.ar_bounding_box_height.max(1)),
+        )
     }
 }
 
