@@ -91,7 +91,9 @@ impl ProgramConfigElement {
     ) -> Result<Self, AACCodecError> {
         let f = &Self::F;
         let element_instance_tag = b.u8_bits(f.element_instance_tag, 4)?;
-        let object_type: ObjectType = b.u8_bits(f.object_type, 2)?.try_into()?;
+        let object_type = b.try_map_bits(f.object_type, 2, |code| {
+            ObjectType::from_profile(code as u8, version)
+        })?;
         let sampling_frequency_index: SamplingFrequencyIndex =
             b.u8_bits(f.sampling_frequency_index, 4)?.try_into()?;
         let num_front_channel_elements = b.u8_bits(f.num_front_channel_elements, 4)?;

@@ -309,6 +309,33 @@ fn adts_uses_the_signalled_version_for_every_block_and_commits_only_complete_fra
 }
 
 #[test]
+fn mpeg2_rejects_a_reserved_program_profile_before_later_fields() {
+    // Object type 3 followed by an incomplete PCE, or a dependent CCE.
+    // MPEG-4 would continue into different errors in those two cases.
+    let pce = &[0xa1, 0x98, 0x80, 0x00, 0x40, 0x00, 0x00];
+    for raw in [&pce[..2], &pce[..]] {
+        let bytes = adts(&[raw], true);
+        let mut header = AdtsHeader::parse(&bytes).unwrap();
+        header.channel_configuration = 0;
+        assert!(matches!(
+            header.audio_specific_config_with_pce(raw),
+            Err(crate::errors::AACCodecError::InvalidSyntax(
+                "reserved MPEG-2 AAC profile"
+            ))
+        ));
+        let report = mono().inspect_adts(bytes.clone());
+        let node = report.tree.find_by_path("object_type").unwrap();
+        assert_eq!(node.span.start.to_wire_bits(), 56 + 7);
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        assert_eq!(
+            mono().decode_adts_pcm(bytes).unwrap_err().to_string(),
+            report.parsed.unwrap_err().to_string()
+        );
+    }
+}
+
+#[test]
 fn mpeg2_program_constraints_match_configuration_extraction_and_deep_inspection() {
     for (pce, field, start) in [
         (

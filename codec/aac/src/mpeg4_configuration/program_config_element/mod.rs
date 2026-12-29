@@ -1,6 +1,6 @@
 use crate::errors::AACCodecError;
 
-use super::audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex;
+use super::{AacVersion, audio_specific_config::sampling_frequency_index::SamplingFrequencyIndex};
 pub mod reader;
 pub mod writer;
 /// 2-bit AAC object type code in program_config_element() (audioObjectType minus 1).
@@ -23,6 +23,16 @@ pub enum ObjectType {
 }
 
 impl ObjectType {
+    /// ISO/IEC 13818-7 Table 11 and ISO/IEC 14496-3 Table 1.A.11.
+    /// Both an ADTS header and its PCE use the enclosing MPEG version.
+    pub(crate) fn from_profile(code: u8, version: AacVersion) -> Result<Self, AACCodecError> {
+        let object = Self::try_from(code)?;
+        if version == AacVersion::Mpeg2 && object == Self::AACLTP {
+            return Err(AACCodecError::InvalidSyntax("reserved MPEG-2 AAC profile"));
+        }
+        Ok(object)
+    }
+
     /// ISO/IEC 14496-3 §4.6.7.4.3. This constraint applies to the
     /// profile even when a particular block does not signal prediction.
     pub(crate) fn check_coupling(self, independent: bool) -> Result<(), AACCodecError> {

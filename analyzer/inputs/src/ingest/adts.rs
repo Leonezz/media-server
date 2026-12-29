@@ -84,7 +84,8 @@ impl Index {
                 self.programs.insert(id, Some(config));
             }
         } else if !previous.is_some_and(|p| {
-            p.profile == h.profile
+            p.id == h.id
+                && p.profile == h.profile
                 && p.sampling_frequency_index == h.sampling_frequency_index
                 && p.channel_configuration == 0
         }) {
@@ -341,6 +342,27 @@ mod tests {
                 .changes
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn an_in_band_program_cannot_cross_an_mpeg_version_change() {
+        // MPEG-4 SSR, channel index 0. The program announces a mono
+        // mixdown element, which is forbidden in MPEG-2 SSR.
+        let program = [
+            0xff, 0xf1, 0x8c, 0, 2, 0x5f, 0xfc, 0xa1, 0x18, 0x80, 0x00, 0x20, 0x00, 0x00, 0x01,
+            0x68, 0x20, 0x07,
+        ];
+        let next = [0xff, 0xf1, 0x8c, 0, 1, 0x7f, 0xfc, 0x01, 0x68, 0x20, 0x07];
+        let mut other = next;
+        other[1] = 0xf9;
+        let draft = ingest(&[&program, &next, &other, &next, &program]);
+        let adts = &draft.container_configs.adts;
+        assert!(draft.frames.iter().all(|frame| !frame.is_corrupted));
+        assert!(adts.program(FrameId(0)).is_some());
+        assert!(adts.program(FrameId(1)).is_some());
+        assert!(adts.program(FrameId(2)).is_none());
+        assert!(adts.program(FrameId(3)).is_none());
+        assert!(adts.program(FrameId(4)).is_some());
     }
 
     #[test]
