@@ -36,7 +36,7 @@ impl Alignment {
     }
 
     fn read(self, s: &AnalysisSession, f: &MediaFrame) -> Option<i64> {
-        if self == Self::Pts && s.presentation().has_display(f.id) == Some(false) {
+        if self == Self::Pts && !selection::has_presentation_sample(s, f) {
             return None;
         }
         self.clock()
@@ -318,8 +318,7 @@ impl Sources<'_> {
                 selection::matches_media_track(left, self.filter.left_track, f.track_id)
                     && media(f).is_some_and(|k| kinds.contains(&k))
                     && records.is_none_or(|r| r.contains(&f.id.0))
-                    && (axis != Alignment::Pts
-                        || left.presentation().has_display(f.id) != Some(false))
+                    && (axis != Alignment::Pts || selection::has_presentation_sample(left, f))
                     && (from.is_none() && to.is_none()
                         || axis.read(left, f).is_some_and(|t| {
                             from.is_none_or(|x| x.0 <= t) && to.is_none_or(|x| t < x.0)

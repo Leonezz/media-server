@@ -27,6 +27,18 @@ pub fn matches_media_track(s: &AnalysisSession, track: Option<u32>, id: TrackId)
     track.map_or_else(|| !s.is_paired_auxiliary(id), |wanted| wanted == id.0)
 }
 
+/// A paired auxiliary track is reachable only by explicit track selection.
+/// Its samples have clocks but never count as independent colour releases.
+/// Follow the instruction rather than the record that released its picture.
+pub fn has_presentation_sample(s: &AnalysisSession, f: &MediaFrame) -> bool {
+    let graph = s.presentation();
+    graph.has_display(f.id) != Some(false)
+        || (s.is_paired_auxiliary(f.track_id)
+            && graph
+                .actions_for_record(f.id)
+                .any(|action| graph.instruction_display(action.id).is_some()))
+}
+
 pub fn media_track(
     s: &AnalysisSession,
     track: Option<u32>,
@@ -169,7 +181,7 @@ pub fn at_time(
                     | analyzer_core::FrameKind::Unit
             )
         })
-        .filter(|f| clock != Clock::Pts || s.presentation().has_display(f.id) != Some(false))
+        .filter(|f| clock != Clock::Pts || has_presentation_sample(s, f))
         .filter_map(|f| Some((clock.read(s, f)?.abs_diff(time.0), f)))
         .min_by_key(|p| p.0)
         .map(|p| p.1)

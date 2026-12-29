@@ -257,7 +257,15 @@ fn av2_paired_video_is_one_timed_track_and_keeps_the_opacity_prerequisites() {
         "--right-track",
         "1",
     ]);
-    assert_eq!(mask["data"]["rows"].as_array().unwrap().len(), 12);
+    let rows = mask["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    // Sample 6 owns the final presentation, despite being second in decode order.
+    assert_eq!(rows[1]["left"]["record"], 6);
+    assert_eq!(rows[1]["left"]["pts_us"], 440_000);
+    for row in rows {
+        assert_eq!(row["left"], row["right"]);
+        assert_eq!(row["left"]["track"], 1);
+    }
 }
 
 #[test]
