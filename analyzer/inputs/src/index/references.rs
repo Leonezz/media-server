@@ -3,7 +3,9 @@
 
 mod selections;
 
-pub use super::parameters::rtp::{RtpParameterRecord, RtpParameterSource, RtpRecordKind};
+pub use super::parameters::rtp::{
+    RtpParameterDelivery, RtpParameterRecord, RtpParameterSource, RtpRecordKind,
+};
 pub use super::parameters::{ParameterActivation, ParameterDeclaration, ParameterKind};
 use super::parameters::{ParameterChange, ParameterSnapshot, ParameterTimeline, VideoParameters};
 use crate::index::{BuiltinSession, parameters::ParameterQuery};
@@ -555,6 +557,9 @@ pub trait DecoderParameters {
     /// Producer evidence in the order of the delivered decoder record or
     /// picture, including unchanged entries that installed no declaration.
     fn rtp_parameter_record(&self, frame: FrameId) -> Option<&RtpParameterRecord>;
+    /// Delivery identity and exact evidence gaps, including missing sources
+    /// for which no producer record is available yet.
+    fn rtp_parameter_delivery(&self, frame: FrameId) -> Option<RtpParameterDelivery>;
     /// Packet-level evidence for this exact installed version, if the reader
     /// provides it. A generated decoder record owns no RTP byte ranges.
     fn rtp_parameter_source(
@@ -648,10 +653,23 @@ impl DecoderParameters for AnalysisSession {
         self.builtin()?.container_configs.rtp_parameters.record(id)
     }
 
+    fn rtp_parameter_delivery(&self, id: FrameId) -> Option<RtpParameterDelivery> {
+        let index = self.builtin()?;
+        index.container_configs.rtp_parameters.delivery(id, || {
+            let frame = self.frame(id)?;
+            let timeline = index.video(frame.codec.id()?)?.parameters(frame.track_id)?;
+            Some(timeline.awaiting_sources.contains(&id))
+        })
+    }
+
     fn rtp_parameter_source(
         &self,
         declaration: ParameterDeclaration,
     ) -> Option<&RtpParameterSource> {
+        let records = &self.builtin()?.container_configs.rtp_parameters;
+        if !records.contains(declaration.frame) {
+            return None;
+        }
         let frame = self.frame(declaration.frame)?;
         if !self
             .parameter_declarations(frame.id)?
@@ -660,10 +678,7 @@ impl DecoderParameters for AnalysisSession {
         {
             return None;
         }
-        self.builtin()?
-            .container_configs
-            .rtp_parameters
-            .source(frame, declaration)
+        records.source(frame, declaration)
     }
 
     fn parameter_selection(&self, unit: SubUnitId) -> Option<&ParameterActivation> {
@@ -784,6 +799,84 @@ mod tests {
             raw.extend_from_slice(nal);
         }
         ByteSource::from_bytes("bframes.h264", raw.into())
+    }
+
+    #[test]
+    fn missing_rtp_units_keep_journal_origins_instead_of_swapping_nal_ordinals() {
+        use codec_common::video::{
+            ParameterCommit, ParameterEffect, ParameterKey, ParameterKind as Slot, ParameterPhase,
+        };
+
+        // Simulate a receiver whose two ordered decisions were captured, but
+        // the reconstructed media failed to supply their physical children.
+        for publication in [false, true] {
+            let bytes = source(&[IDR]);
+            let mut draft = ingest_annexb(&bytes, false).unwrap();
+            let frame = &mut draft.frames[0];
+            let id = frame.id;
+            frame.kind = if publication {
+                crate::FrameKind::Config
+            } else {
+                crate::FrameKind::VideoKey
+            };
+            frame.sub_units.clear();
+            frame.is_corrupted = true;
+            let install = |ordinal: u8, source| ParameterCommit {
+                effect: ParameterEffect::Installed(ParameterKey::new(Slot::Sps, ordinal)),
+                phase: ParameterPhase::Prefix,
+                version: 2 - u64::from(ordinal),
+                source,
+                sample_ordinal: (!publication).then_some(usize::from(ordinal)),
+                config_ordinal: publication.then_some(usize::from(ordinal)),
+            };
+            let record = RtpParameterRecord {
+                table: 1,
+                epoch: 0,
+                revision: u64::from(publication),
+                binding: 2,
+                commits: 0..2,
+                selected_after: Some(2),
+                changes: vec![
+                    install(1, RtpParameterSource::NoUniquePacket),
+                    install(0, RtpParameterSource::NotCaptured),
+                ],
+                kind: if publication {
+                    RtpRecordKind::Configuration
+                } else {
+                    RtpRecordKind::Picture {
+                        inserted_prefix: 0,
+                        incomplete: true,
+                    }
+                },
+                parameters: vec![],
+                omitted: false,
+            };
+            draft
+                .container_configs
+                .record_rtp_parameters(id, Some(record));
+            let session = SessionBuilder::new(crate::formats::RTSP, SessionOrigin::LiveTransport)
+                .finish(bytes, draft)
+                .unwrap();
+            let declarations = session.parameter_declarations(id).unwrap();
+            assert_eq!(declarations.len(), 2);
+            for (index, expected) in [
+                RtpParameterSource::NoUniquePacket,
+                RtpParameterSource::NotCaptured,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let declaration = declarations[index];
+                assert!(declaration.unit.is_none());
+                assert_eq!(session.rtp_parameter_source(declaration), Some(&expected));
+                assert_eq!(declaration.ordinal, index);
+                let producer = session.rtp_parameter_record(id).unwrap();
+                assert_eq!(
+                    producer.change_source(&session.parameter_changes(id)[index]),
+                    &expected
+                );
+            }
+        }
     }
 
     #[test]

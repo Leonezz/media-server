@@ -11,9 +11,11 @@ use crate::{FrameId, MediaFrame, PacketId, TrackAnalyzers, ingest::ContainerConf
 use codec_common::video::ParameterPhase as Phase;
 use codec_h264::nalu::NalUnit;
 use codec_hevc::nalu::HevcNalUnit;
+use serde::Serialize;
 use wire_codec::WireDecode;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RtpRecordKind {
     Negotiated,
     Configuration,
@@ -23,7 +25,8 @@ pub enum RtpRecordKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RtpParameterSource {
     /// Declared in SDP. No RTP payload supplied these bytes.
     Negotiated,
@@ -76,6 +79,21 @@ pub struct RtpParameterRecord {
 }
 
 impl RtpParameterRecord {
+    /// Source of a decision projected from this record. Only a seeded
+    /// configuration can be read directly without a producer journal entry.
+    pub fn change_source(&self, change: &super::ParameterChange) -> &RtpParameterSource {
+        if let Some(index) = change.rtp_commit {
+            return self
+                .changes
+                .get(index as usize)
+                .map_or(&RtpParameterSource::NotCaptured, |commit| &commit.source);
+        }
+        if self.publication() && change.phase == ParameterPhase::Configuration {
+            return self.source(change.ordinal as usize);
+        }
+        &RtpParameterSource::NotCaptured
+    }
+
     fn declaration_source(&self, declaration: ParameterDeclaration) -> Option<&RtpParameterSource> {
         // A stripped or superseded installation has no physical unit. Its
         // ordinal indexes the journal, even when reported on a publication.
@@ -107,6 +125,22 @@ enum Delivery {
     Replay(FrameId),
 }
 
+/// A decoder record can arrive before its source, or replay a previous
+/// publication. Only the original observation contributes new decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RtpParameterDelivery {
+    Awaiting,
+    Observed {
+        /// Exact membership in this snapshot's incomplete records. A
+        /// provider without a parameter timeline cannot assess completeness.
+        incomplete: Option<bool>,
+    },
+    Replay {
+        original: FrameId,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RtpRecords(imbl::HashMap<FrameId, Delivery>);
 
@@ -123,6 +157,22 @@ impl ContainerConfigs {
 }
 
 impl RtpRecords {
+    pub(crate) fn delivery(
+        &self,
+        id: FrameId,
+        incomplete: impl FnOnce() -> Option<bool>,
+    ) -> Option<RtpParameterDelivery> {
+        Some(match self.0.get(&id)? {
+            Delivery::Awaiting => RtpParameterDelivery::Awaiting,
+            Delivery::Observed(_) => RtpParameterDelivery::Observed {
+                incomplete: incomplete(),
+            },
+            Delivery::Replay(original) => RtpParameterDelivery::Replay {
+                original: *original,
+            },
+        })
+    }
+
     pub(crate) fn record(&self, frame: FrameId) -> Option<&RtpParameterRecord> {
         let original = match self.0.get(&frame)? {
             Delivery::Replay(id) => self.0.get(id)?,
@@ -208,7 +258,8 @@ impl RtpParameterRecord {
         !matches!(self.kind, RtpRecordKind::Picture { .. })
     }
 
-    fn clipped(&self) -> bool {
+    /// Some committed decisions were omitted from this producer journal.
+    pub fn clipped(&self) -> bool {
         self.commits.start.checked_add(self.changes.len() as u64) != Some(self.commits.end)
     }
 }
@@ -473,7 +524,17 @@ impl RtpTrack {
                     .sample_ordinal
                     .map(|ordinal| (frame.sub_units.get(ordinal).copied(), ordinal))
             };
-            let (unit, ordinal) = position.unwrap_or((None, index));
+            // An ordinal only identifies a physical NAL while that unit is
+            // present. A missing projection and an intentionally stripped
+            // input both use the journal index, but only the former is a gap.
+            let (unit, ordinal) = match position {
+                Some((Some(unit), ordinal)) => (Some(unit), ordinal),
+                Some((None, _)) => {
+                    complete = false;
+                    (None, index)
+                }
+                None => (None, index),
+            };
             let at = Position {
                 frame: frame.id,
                 unit,
@@ -481,7 +542,13 @@ impl RtpTrack {
                 before: start,
                 after: end,
             };
-            timeline.apply(&mut self.candidate, at, phase, change.effect);
+            timeline.apply_decision(
+                &mut self.candidate,
+                at,
+                phase,
+                change.effect,
+                u32::try_from(index).ok(),
+            );
             if record.selected_after == Some(index as u64 + 1) {
                 self.select();
             }

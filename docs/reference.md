@@ -412,10 +412,11 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 **复现当前选择。** 在本地录制或内置示例中按 `y`，查看当前已确认选择对应的命令。可以用 `Tab` 切到 v1 JSON 计划，按预览里的 `run` 命令在相同输入上执行。按 `Esc` 返回，按 `Enter` 退出并打印当前文本，工具不会执行该命令。选区只生成导出预演。不能精确还原时，请查看预览中的范围说明。直播地址和未完成索引的输入不能直接生成复现命令。
 
-**检查直播。** 将文件名换成 URL。HTTP(S) 需要用 `--protocol` 指明协议。协议选择、MoQ 证书、`--strip-transport` 和采集上限与 `capture` 共用。
+**检查直播。** 将文件名换成 URL。HTTP(S) 需要用 `--protocol` 指明协议。协议选择、[交付策略](#跟踪直播与分析最终快照)、MoQ 证书、`--strip-transport` 和采集上限与 `capture` 共用。
 
 ```bash
 ./target/debug/yams-probe tui "$STREAM_URL" --protocol httpflv --view timing --max-records 5000
+./target/debug/yams-probe tui "$RTSP_URL" --delivery live
 ```
 
 - `L` 在跟随最新记录（FOLLOW）与固定当前选择（PINNED）之间切换。预选其他行时自动固定位置，新记录仍会追加到列表。
@@ -439,10 +440,11 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe query issues --demo --code DTS_ROLLBACK
 ```
 
-按编码或具体输入运行 `capabilities` 时，终端只显示相关编码。JSON 保留读取器和协议清单。能力分三个范围判断。
+按编码或具体输入运行 `capabilities` 时，终端只显示相关编码。JSON 保留读取器和协议清单，按以下范围列出能力。
 
 | 范围 | 如何解释 |
 | --- | --- |
+| `data.protocols` | 采集驱动支持的选项。`live_delivery` 表示可选 `--delivery live`。`request_keyframe` 表示支持请求关键帧，实际生效还取决于会话和对端 |
 | `data.codecs` | 当前构建安装的分析器、解码器和语法检查器。视频参考列表和参考槽对应不同的查询方式。检查 `motion_model` 和 `max_trace_depth` |
 | `data.tracks` | 当前输入的轨道是否已建立媒体索引，以及封装和配置是否允许预览或语法检查。容器可提供 `capabilities.reason` |
 | `data.record` | 本条记录是否是可解码的媒体，是否有参考列表和可深读单元，是否已损坏或受前序损坏影响。配置记录仍可查看基本语法 |
@@ -452,7 +454,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `query` 对象 | 可查内容 |
 | --- | --- |
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
-| `parameter-changes` | AVC、HEVC 参数表按处理顺序给出的安装、重复、拒绝、忽略和失效结果。`ordinal` 是原始列表中的零基位置。`phase` 区分配置、描述、单个带内 NAL、当前图像之前的批次和延后到后续样本的批次 |
+| `parameter-changes` | AVC、HEVC 参数表按处理顺序给出的安装、重复、拒绝、忽略和失效结果。`change.ordinal` 通常是原始列表中的零基位置。RTP 中没有对应物理单元的变更使用本条记录内的提交序号。`phase` 区分配置、描述、单个带内 NAL、当前图像之前的批次和延后到后续样本的批次 |
 | `parameters` | 已安装的参数集及使用次数。`--declared-by 记录编号` 按声明列出使用它的完整图像中的切片，另加 `--record` 可限定使用者。`query units` 的 `activation` 给出成功成图的切片依赖。仅完成局部解析时给出 `selection`，不会计入反查 |
 | `framing` | FLV、Matroska 和 MP4 中 AVC、HEVC 样本的长度字段宽度、配置来源和读取结果。用 `--declared-by` 反查配置记录的使用者，或用 `--description 包编号,轨道编号,条目序号` 反查 MP4 样本描述。条目序号从 1 开始 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
@@ -461,6 +463,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `transport` 中的 `delivery` | RTSP、WHEP 拉流以 `frame_seq` 关联帧来源和交付。每次 `submitted` 有独立 `submission`，与对应的 `flushed`、`flush_failed`、`flush_timed_out` 或 `flush_cancelled` 共用编号。`records` 的 `delivery_events` 可反查采集端实际接收的提交和刷新。仅 `offered` 不能证明已发送，仅 `submitted` 不能证明已刷新，`flushed` 只确认本地接收端 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
+
+`query transport --queue-frame-seq 11` 只查与本次交付驱动输入序号 11 相关的队列决定，即使该帧从未送达、没有分析记录编号也可查询。`queue_role` 给出它在每条决定中的角色。`trigger` 表示触发操作，`subject` 表示受到影响，两者相同时只返回一行 `trigger_and_subject`。在[直播分析计划](#跟踪直播与分析最终快照)中使用 `queue_frame_seq`。筛选发生在分页之前，不能与 `--record` 等媒体筛选条件合用。
 
 `--records 100..200` 与 `--from 5s --to 6s` 均左闭右开。时间单位有 `s`、`ms` 和 `us`，默认按 PTS 筛选，也可选 `dts` 或 `arrival`。`frame.pts` 等注册字段沿用毫秒，`timing` 同时保留微秒和索引提供的时基。缺失时间用 `null` 表示。分页默认 100 行，最多 10000 行。将 `data.next_cursor` 传给同一输入和筛选条件的 `--cursor`，直到其为 `null`。
 
@@ -506,6 +510,20 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 独立带内 NAL 的头部损坏时，如果仍可识别为 SPS、PPS 或 VPS，`parameter-changes` 保留原单元和 `rejected`，无法确认的参数编号为 `null`。MP4 按整个样本提交。样本被拒绝时保留可检查的语法和诊断，丢弃该样本的试算变更。
 
 在 MPEG-TS 中，AVC 和 HEVC 的参数集可以独占一个 PES。本地文件中的独立参数有自己的记录，可以从 `query parameter-changes` 追溯到原始包，不计作带时间戳的图像。合成配置只关联实际进入该配置的参数。直播采集在下一张图像交付时带回之前的独立参数。HLS 跳过重叠的图像时，已生效的参数更新仍能追溯到原分段，跳过的图像不计入样本数。采集结束前尚未等到图像的尾部更新可能没有进入快照。
+
+**追溯 RTSP 和 WHEP 的 AVC、HEVC 参数集。** 从 `query units` 的 `activation` 找到声明记录，再用 `query parameters` 和 `query parameter-changes` 核对安装和变更来源。`rtp_parameter_source.kind` 的取值见下表。
+
+| 取值 | 能确认的来源 |
+| --- | --- |
+| `negotiated` | SDP 中声明的参数 |
+| `packets` | `packets` 按组装顺序列出已关联的包编号，可与 `query packets` 对照。`packet_nal` 是聚合包内从 0 开始的 NAL 序号，单个 NAL 和分片均为 0。`incomplete` 表示包来源是否有缺口 |
+| `before_gap` | 来自缺口之前的缓存。恢复时沿用该值不代表再次收到声明 |
+| `no_unique_packet` | 观察到修复，无法唯一定位原始数据报 |
+| `not_captured` | 缺少所需的观测，或采集时已省略 |
+
+`query records` 的默认行和 `query configs` 中的 `rtp_parameter_record` 保留接收端的参数快照。检查 `delivery.state`。`awaiting` 表示仍在等待来源。`observed` 的 `delivery.incomplete` 标记该条记录的参数证据是否有缺口，`null` 表示无参数时间线可供判断。`replay` 通过 `delivery.original` 指向原记录，重放配置不会重复安装参数。
+
+`commits` 给出接收端的左闭右开提交区间，`clipped` 表示有提交未保留。`selected_after` 是选定解码配置之前已处理的决定数，0 表示采用上一批的尾部，`null` 表示延续原选择。`query parameter-changes` 中的 `change.rtp_commit` 是本条记录内从 0 开始的提交序号。对应的 `rtp_commit.sample_ordinal`、`rtp_commit.config_ordinal` 分别保留样本和配置里的位置，二者都可能为空。
 
 `coverage.parameters` 统计整份快照的缺口，独立于分页。
 
@@ -635,6 +653,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 ```bash
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --duration 10s --follow
+./yams-probe capture "$WHEP_URL" --protocol whep --delivery live --duration 10s --follow
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --duration 1.5s --plan analysis.json
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --max-records 5000 --require-complete --format json
 ./yams-probe capture moqt://127.0.0.1:4443/moq/live/demo --cert-sha256 "$MOQ_CERT_SHA256" --follow
@@ -647,6 +666,26 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - 默认抓取 5 秒，输出 Stream Doctor 报告。`--plan` 在连接前检查计划，在停止并处理完尾部数据后执行一次，默认输出 JSON。计划中引用的轨道和记录必须与实际直播匹配。JSON 的 `capture` 对象给出结束原因、预算和完整性。
 - `--follow` 使用 NDJSON，每条事件带有 `yams.capture.v1`。先发送 `start`，快照变化时发送 `snapshot` 摘要，最后发送同一版本的 `report` 和 `end`。首版标记 `initial`，只有索引确认保留先前所有记录时才标记 `append` 并附上 `base_revision`。`replace` 表示先前索引已失效。单独指定 `--format ndjson` 只提供最终快照和报告。
 - 正常结束原因为 `eof` 或 `duration`。默认上限为 64 MiB 或 200000 条记录，`--max-bytes` 和 `--max-records` 可调整。预算包括排队数据、协议记录和重组成本，可能高于媒体大小。到达上限保留已接收的前缀，标记 `limit` 和 `partial`，指定 `--require-complete` 时退出 5。Ctrl+C 会先结束抓取并输出已有快照，再以 130 退出。拉流失败返回 1。
+
+**选择交付策略。** 默认的 `--delivery ordered` 保留完整的有序前缀。RTSP 和 WHEP 可选 `--delivery live`，让接收端在丢包或积压后尝试从可解码的边界恢复。其他协议指定 `live` 时，在连接前返回 2。两种策略都受相同的采集上限约束。`--follow` 仅控制输出方式。
+
+例如，将 `RTSP_URL` 设为流地址，抓取后用同一份快照核对参数声明、使用者、原始包和队列决定。`transport` 查询列出传输事件，`queue` 查询只返回与驱动输入序号 1 相关的队列决定。
+
+```bash
+./yams-probe capture "$RTSP_URL" --delivery live --duration 10s --plan - <<'JSON'
+{"version":1,"queries":[
+  {"id":"frames","command":"query.records"},
+  {"id":"changes","command":"query.parameter-changes"},
+  {"id":"parameters","command":"query.parameters"},
+  {"id":"units","command":"query.units"},
+  {"id":"packets","command":"query.packets"},
+  {"id":"transport","command":"query.transport"},
+  {"id":"queue","command":"query.transport","queue_frame_seq":1}
+]}
+JSON
+```
+
+查询结果的 `source.live_source.delivery` 记录本次选择。即使直播恢复且抓取正常结束，`coverage.parameters.first_unobserved_record` 仍可能指出最早缺少参数证据的记录。常规交付可能未触发队列决定，`queue` 为空时应对照 `transport` 中的 `delivery` 核对提交和刷新。
 
 每次发布的 `snapshot` 与 `boundary` 一起冻结。JSON 的 `capture.boundary` 和 NDJSON 的 `snapshot`、`end` 事件包含已计费的 `usage`、接收事件数 `accepted_inputs`、首次拒收 `first_rejected` 和最终状态 `end`。一个事件可以占多条预算记录。首次拒收只记录类别、成本和触发的上限，其成本未计入用量。若拒收的是 HTTP 分块分隔符，保留的分块可能看起来被截断，此时不能断定对端漏发了分隔符。即使没有新媒体，结束状态也可以单独形成一个新版本。
 

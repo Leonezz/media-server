@@ -426,6 +426,7 @@
   "capture_moq_reset_stream_at": "未协商 QUIC RESET_STREAM_AT",
   "capture_moq_webtransport_setting": "WebTransport 所需的 HTTP/3 设置未启用",
   "capture_pin_invalid": "证书指纹必须为 64 位十六进制字符",
+  "capture_live_delivery_unsupported": "%{protocol} 采集不支持 Live 交付策略",
   "capture_pins_unsupported": "仅 MoQ 采集支持指定证书指纹",
   "capture_protocol_mismatch": "%{protocol} 与当前地址的协议头不匹配",
   "capture_protocol_required": "HTTP 或 HTTPS 地址需要明确选择协议（HTTP-FLV、HTTP-fMP4、HLS、DASH、WHEP，或 HTTPS 下的 MoQ）",

@@ -318,6 +318,15 @@ fn ice_server_validation_rejects_unsupported_protocol_and_bad_entries_safely() {
 
 #[test]
 fn whep_live_capture_indexes_lineage_and_redacts_secrets() {
+    for delivery in [
+        crate::CaptureDelivery::Ordered,
+        crate::CaptureDelivery::Live,
+    ] {
+        check_whep_capture(delivery);
+    }
+}
+
+fn check_whep_capture(delivery: crate::CaptureDelivery) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -431,6 +440,7 @@ fn whep_live_capture_indexes_lineage_and_redacts_secrets() {
         url,
         CaptureOptions {
             protocol: Some(analyzer_inputs::protocols::WHEP),
+            delivery,
             ..Default::default()
         },
     )
@@ -469,6 +479,14 @@ fn whep_live_capture_indexes_lineage_and_redacts_secrets() {
 
     let session =
         session.unwrap_or_else(|| panic!("WHEP session snapshot missing; status={status:?}"));
+    assert_eq!(session.summary.live_source.unwrap().delivery, delivery);
+    assert_eq!(
+        session
+            .transport
+            .iter()
+            .any(|event| session.queries().live_queue_decision(event.id).is_some()),
+        delivery == crate::CaptureDelivery::Live,
+    );
     assert!(
         session.frames.iter().any(|f| f.kind == FrameKind::VideoKey),
         "expected video keyframe; frames={}, status={status:?}, logs={}",

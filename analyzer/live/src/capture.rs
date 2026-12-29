@@ -17,7 +17,7 @@ use analyzer_core::{
     AnalysisSession, CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureRejection,
     InputFormat,
 };
-pub use analyzer_core::{CaptureLimits, CaptureUsage, LiveProtocol};
+pub use analyzer_core::{CaptureDelivery, CaptureLimits, CaptureUsage, LiveProtocol};
 use analyzer_inputs::{VideoInput, ingest::moq::MoqSignaling};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
@@ -176,6 +176,8 @@ impl LiveStatus {
 #[derive(Debug, Clone, Default)]
 pub struct CaptureOptions {
     pub protocol: Option<LiveProtocol>,
+    /// Ordered by default. Live permits recovery at decodable boundaries.
+    pub delivery: CaptureDelivery,
     pub limits: CaptureLimits,
     pub strip_transport: bool,
     /// Explicit SHA-256 leaf certificate pins for this MoQ connection only.
@@ -183,6 +185,20 @@ pub struct CaptureOptions {
     pub moq_cert_sha256: Vec<String>,
     /// Optional STUN/TURN server URIs for WHEP capture only.
     pub ice_servers: Vec<String>,
+}
+
+impl CaptureOptions {
+    /// Resolve the same capture contract for interactive and headless hosts
+    /// before starting the client or allocating its feed.
+    pub fn validate_protocol(&self, protocol: LiveProtocol) -> LiveCaptureResult<()> {
+        if self.strip_transport && !protocol.supports_strip() {
+            return Err(LiveCaptureError::StripTransportUnsupported);
+        }
+        if self.delivery == CaptureDelivery::Live && !protocol.live_delivery {
+            return Err(LiveCaptureError::LiveDeliveryUnsupported { protocol });
+        }
+        Ok(())
+    }
 }
 
 enum Input {
@@ -902,9 +918,7 @@ impl LiveCaptureHandle {
         let driver = resolve_driver(&parsed_url, options.protocol)?;
         let protocol = driver.protocol;
         let format = protocol.input_format();
-        if options.strip_transport && !protocol.supports_strip() {
-            return Err(LiveCaptureError::StripTransportUnsupported);
-        }
+        options.validate_protocol(protocol)?;
         if !parsed_url.has_host() {
             return Err(LiveCaptureError::MissingHost);
         }
@@ -912,8 +926,19 @@ impl LiveCaptureHandle {
         let ice_servers = drivers::ice_servers(protocol, options.ice_servers)?;
         let display_name = redact_url_for_debug(&parsed_url);
         let drivers::PreparedPull { transport, start } = (driver.prepare)(url, parsed_url)?;
-        let accumulator =
-            LiveSessionAccumulator::for_capture(display_name.clone(), protocol, transport);
+        let session = SessionOptions {
+            delivery: match options.delivery {
+                CaptureDelivery::Ordered => media_core::delivery::DeliveryPolicy::ordered(),
+                CaptureDelivery::Live => media_core::delivery::DeliveryPolicy::live(),
+            },
+            ..Default::default()
+        };
+        let accumulator = LiveSessionAccumulator::for_capture(
+            display_name.clone(),
+            protocol,
+            transport,
+            options.delivery,
+        );
         // Reconstructed inputs (e.g. FLV) already carry a header before
         // connecting. Charge it before handing ownership to the pull task.
         let initial_bytes = accumulator.stats().2;
@@ -940,6 +965,7 @@ impl LiveCaptureHandle {
         })?;
         let worker = rt.spawn(start(Pull {
             strip: options.strip_transport,
+            session,
             moq_verification,
             ice_servers,
             feed: feed.clone(),
@@ -2098,6 +2124,25 @@ mod tests {
                 b"4\r\nabcd"
             );
             assert!(handle.snapshot_if_changed(revision).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn only_explicitly_supported_drivers_accept_live_delivery() {
+        use analyzer_inputs::protocols::{RTSP, WHEP};
+        for protocol in available_protocols() {
+            let mut options = CaptureOptions::default();
+            assert_eq!(options.delivery, CaptureDelivery::Ordered);
+            options.validate_protocol(protocol).unwrap();
+            options.delivery = CaptureDelivery::Live;
+            if [RTSP, WHEP].contains(&protocol) {
+                options.validate_protocol(protocol).unwrap();
+            } else {
+                assert!(matches!(
+                    options.validate_protocol(protocol),
+                    Err(LiveCaptureError::LiveDeliveryUnsupported { protocol: selected }) if selected == protocol
+                ));
+            }
         }
     }
 

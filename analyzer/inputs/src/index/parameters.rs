@@ -181,6 +181,10 @@ pub enum ParameterOutcome {
 pub struct ParameterChange {
     pub unit: Option<SubUnitId>,
     pub ordinal: u32,
+    /// Index of the producer decision in this RTP record. A config or
+    /// sample ordinal can denote several decisions or no surviving NAL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtp_commit: Option<u32>,
     pub phase: ParameterPhase,
     pub kind: ParameterKind,
     pub id: Option<u8>,
@@ -376,6 +380,17 @@ impl ParameterTimeline {
         phase: ParameterPhase,
         effect: ParameterEffect,
     ) {
+        self.apply_decision(snapshot, at, phase, effect, None);
+    }
+
+    fn apply_decision(
+        &mut self,
+        snapshot: &mut ParameterSnapshot,
+        at: Position,
+        phase: ParameterPhase,
+        effect: ParameterEffect,
+        rtp_commit: Option<u32>,
+    ) {
         use ParameterEffect as E;
         use ParameterOutcome as O;
         let (kind, id, outcome) = match effect {
@@ -394,6 +409,7 @@ impl ParameterTimeline {
             Arc::make_mut(changes).push(ParameterChange {
                 unit: at.unit,
                 ordinal,
+                rtp_commit,
                 phase,
                 kind,
                 id,

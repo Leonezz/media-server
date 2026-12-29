@@ -37,7 +37,11 @@ pub struct Report {
 }
 
 pub fn source(s: &AnalysisSession) -> Value {
-    json!({"name":s.name,"revision":s.revision,"format":s.format})
+    let mut source = json!({"name":s.name,"revision":s.revision,"format":s.format});
+    if let Some(live_source) = s.summary.live_source {
+        source["live_source"] = json!(live_source);
+    }
+    source
 }
 
 impl Report {

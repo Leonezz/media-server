@@ -426,6 +426,7 @@
   "capture_moq_reset_stream_at": "QUIC RESET_STREAM_AT not negotiated",
   "capture_moq_webtransport_setting": "Required HTTP/3 setting for WebTransport not enabled",
   "capture_pin_invalid": "A certificate pin must contain exactly 64 hexadecimal digits",
+  "capture_live_delivery_unsupported": "Live delivery is not supported for %{protocol} capture",
   "capture_pins_unsupported": "Only MoQ capture accepts certificate pins",
   "capture_protocol_mismatch": "%{protocol} does not match this URL scheme",
   "capture_protocol_required": "Select a protocol for HTTP or HTTPS URLs (HTTP-FLV, HTTP-fMP4, HLS, DASH, WHEP, or MoQ for HTTPS)",

@@ -13,8 +13,8 @@ pub use context::{
 };
 mod capture;
 pub use capture::{
-    CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureLimits, CaptureRejection,
-    CaptureTransport, CaptureUsage, LiveSource,
+    CaptureBoundary, CaptureDelivery, CaptureEnd, CaptureInput, CaptureLimit, CaptureLimits,
+    CaptureRejection, CaptureTransport, CaptureUsage, LiveSource,
 };
 mod identity;
 pub use identity::{CodecId, InvalidKey, Key};

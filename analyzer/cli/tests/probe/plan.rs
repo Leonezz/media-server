@@ -103,6 +103,8 @@ fn plan_is_read_only_and_validates_all_parameters_before_opening_media() {
         json!({"command":"query.parameter-changes","file":"PRIVATE"}),
         json!({"command":"query.parameter-changes","unknown":0}),
         json!({"command":"query.parameter-changes.extra"}),
+        json!({"command":"query.records","queue_frame_seq":1}),
+        json!({"command":"query.transport","queue_frame_seq":1,"record":1}),
         json!({"command":"info","demo":true}),
         json!({"command":"inspect","path":"a","file":"PRIVATE"}),
         json!({"command":"query.records","select":["PRIVATE"]}),

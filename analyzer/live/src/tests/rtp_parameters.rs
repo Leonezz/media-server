@@ -1,8 +1,8 @@
-use std::{io::Write, time::Instant};
+use std::time::Instant;
 
 use analyzer_inputs::{
     AnalysisSession, DecoderParameters, FrameId, FrameKind, PacketId, ParameterActivation,
-    ParameterDeclaration, RtpParameterSource, RtpRecordKind,
+    ParameterDeclaration, RtpParameterDelivery, RtpParameterSource, RtpRecordKind,
 };
 use client_utils::{
     sink::{SequencedMediaFrame, SessionOptions},
@@ -14,30 +14,15 @@ use client_utils::{
 use tokio_util::bytes::Bytes;
 use wire_codec::nalu::split_annexb_nalus;
 
-use super::{capture_interleaved, whep::h264_config_and_idr};
+use super::{
+    capture_interleaved,
+    rtsp_fixture::{AVC, FULL, IDR, PPS, SPS, gap, send},
+    whep::h264_config_and_idr,
+};
 use crate::accumulator::LiveSessionAccumulator;
 
-const AVC: &str = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=rtp\r\nt=0 0\r\na=control:*\r\n\
-    m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\na=control:v\r\n";
 const HEVC: &str = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=rtp\r\nt=0 0\r\na=control:*\r\n\
     m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=control:v\r\n";
-const SPS: &[u8] = &[0x67, 0x42, 0, 0x1e, 0xda, 5, 7, 0xe4];
-const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
-const IDR: &[u8] = &[0x65, 0xb8, 0x4a, 0x80];
-
-fn send(socket: &mut std::net::TcpStream, ssrc: u32, seq: u16, ts: u32, marker: bool, nal: &[u8]) {
-    let len = u16::try_from(12 + nal.len()).unwrap();
-    socket.write_all(&[b'$', 0]).unwrap();
-    socket.write_all(&len.to_be_bytes()).unwrap();
-    socket
-        .write_all(&[0x80, if marker { 0xe0 } else { 0x60 }])
-        .unwrap();
-    socket.write_all(&seq.to_be_bytes()).unwrap();
-    socket.write_all(&ts.to_be_bytes()).unwrap();
-    socket.write_all(&ssrc.to_be_bytes()).unwrap();
-    socket.write_all(nal).unwrap();
-}
-
 fn activation(session: &AnalysisSession, id: usize) -> ParameterActivation {
     let frame = &session.frames[id];
     let slice = *frame.sub_units.last().unwrap();
@@ -511,9 +496,6 @@ fn rtsp_negotiated_pps_keeps_its_owner_when_inband_sps_completes_the_table() {
 
 #[test]
 fn rtsp_static_sdp_owns_both_parameters_without_linking_the_first_keyframe() {
-    const FULL: &str = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=rtp\r\nt=0 0\r\na=control:*\r\n\
-        m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
-        a=fmtp:96 profile-level-id=42001e;packetization-mode=1;sprop-parameter-sets=Z0IAHtoFB+Q=,aM48gA==\r\na=control:v\r\n";
     let session = capture_interleaved(FULL, 1, |socket| {
         send(socket, 7, 1, 100, true, IDR);
         send(socket, 7, 2, 200, true, IDR);
@@ -573,24 +555,19 @@ fn rtsp_hevc_partial_prefix_is_an_inband_declaration_before_the_first_hvcc() {
     check_source(&session, owners.pps.unwrap(), 0, &[4]);
 }
 
-fn gap(socket: &mut std::net::TcpStream) {
-    send(socket, 7, 1, 100, true, SPS);
-    send(socket, 7, 2, 200, true, PPS);
-    send(socket, 7, 3, 300, true, IDR);
-    // At EOF the receiver abandons 4 and discards the ambiguous 5.
-    send(socket, 7, 5, 500, true, IDR);
-    send(socket, 7, 6, 600, true, IDR);
-    send(socket, 7, 7, 700, true, &[0x68, 0xce, 0x0d, 0xc8]);
-    send(socket, 7, 8, 800, true, IDR);
-    // Signal clean EOF but let the client finish writing loss feedback.
-    // Closing a socket with unread interleaved RTCP can send a TCP reset.
-    socket.shutdown(std::net::Shutdown::Write).unwrap();
-    std::io::copy(socket, &mut std::io::sink()).unwrap();
-}
-
 #[test]
 fn rtsp_ordered_capture_stops_at_the_first_gap_even_with_later_tap_events() {
     let session = capture_interleaved(AVC, 1, gap);
+    assert_eq!(
+        session.summary.live_source.unwrap().delivery,
+        crate::CaptureDelivery::Ordered
+    );
+    assert!(
+        session
+            .transport
+            .iter()
+            .all(|event| session.queries().live_queue_decision(event.id).is_none())
+    );
     assert_eq!(session.frames.len(), 2);
     let first = activation(&session, 1);
     check_source(&session, first.sps.unwrap(), 0, &[1]);
@@ -654,6 +631,7 @@ async fn rtp_publication_keeps_an_unchanged_sps_owner_in_both_capture_profiles()
             "whep",
             analyzer_inputs::protocols::WHEP,
             analyzer_core::CaptureTransport::WebRtc,
+            analyzer_core::CaptureDelivery::Live,
         ),
     ] {
         let session = live_session(
@@ -746,20 +724,63 @@ async fn rtsp_live_loss_detaches_inband_owners_without_disabling_decoder_recover
         |_| {},
     )
     .await;
+    assert_live_recovery(&session);
+}
+
+#[test]
+fn explicit_live_capture_drives_recovery_and_indexes_queue_decisions() {
+    let (url, server) = super::interleaved_peer(AVC, 1, gap);
+    let capture = crate::LiveCaptureHandle::start_with_options(
+        url,
+        crate::CaptureOptions {
+            delivery: crate::CaptureDelivery::Live,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    super::wait_for_eof(&capture);
+    server.join().unwrap();
+    let session = capture.snapshot().unwrap();
+    assert_eq!(
+        session.summary.live_source.unwrap().delivery,
+        crate::CaptureDelivery::Live
+    );
+    assert!(!session.parameter_coverage().capture_incomplete);
+    let queries = session.queries();
+    let mut linked = 0;
+    for row in &session.transport {
+        if let Some(decision) = queries.live_queue_decision(row.id) {
+            for seq in decision.related_frames() {
+                assert!(
+                    queries
+                        .live_queue_events(seq)
+                        .unwrap()
+                        .iter()
+                        .any(|&id| id == row.id)
+                );
+                linked += 1;
+            }
+        }
+    }
+    assert!(linked > 0);
+    assert_live_recovery(&session);
+}
+
+fn assert_live_recovery(session: &AnalysisSession) {
     assert_eq!(session.frames.len(), 5);
-    let first = activation(&session, 1);
-    let recovered = activation(&session, 2);
+    let first = activation(session, 1);
+    let recovered = activation(session, 2);
     assert!(recovered.sps.is_none() && recovered.pps.is_none());
-    let rtp = rtp_packets(&session);
+    let rtp = rtp_packets(session);
     assert_eq!(session.frames[2].packet_ids, [rtp[4]]);
     assert_eq!(
         session.parameter_users(first.sps.unwrap()).unwrap().len(),
         1
     );
     assert!(!session.frames[2].is_corrupted);
-    let refreshed = activation(&session, 4);
+    let refreshed = activation(session, 4);
     assert!(refreshed.sps.is_none());
-    check_source(&session, refreshed.pps.unwrap(), 0, &[7]);
+    check_source(session, refreshed.pps.unwrap(), 0, &[7]);
     assert_eq!(session.frames[3].packet_ids, [rtp[5]]);
     let record = session.rtp_parameter_record(FrameId(3)).unwrap();
     assert_eq!(record.parameters[0], (0, RtpParameterSource::BeforeGap));
@@ -806,6 +827,7 @@ fn whep_late_fragment_completes_only_the_new_snapshot_and_never_borrows_a_duplic
         "rtp",
         analyzer_inputs::protocols::WHEP,
         analyzer_core::CaptureTransport::WebRtc,
+        analyzer_core::CaptureDelivery::Ordered,
     );
     let packet = |unit, seq, is_rtx| TapEvent::TransportUnit {
         id: TapUnitId(unit),
@@ -828,6 +850,10 @@ fn whep_late_fragment_completes_only_the_new_snapshot_and_never_borrows_a_duplic
     });
     let missing = acc.snapshot().unwrap();
     let id = FrameId(0);
+    assert_eq!(
+        missing.rtp_parameter_delivery(id),
+        Some(RtpParameterDelivery::Awaiting)
+    );
     let declarations = missing.parameter_declarations(id).unwrap();
     let (sps, pps) = (declarations[0], declarations[1]);
     assert_eq!(
@@ -870,6 +896,12 @@ fn whep_late_fragment_completes_only_the_new_snapshot_and_never_borrows_a_duplic
     acc.push_tap_event(now, lineage(0, source, &[40, 42, 41]));
     let partial = acc.snapshot().unwrap();
     assert_eq!(
+        partial.rtp_parameter_delivery(id),
+        Some(RtpParameterDelivery::Observed {
+            incomplete: Some(true)
+        })
+    );
+    assert_eq!(
         partial.rtp_parameter_source(pps),
         Some(&RtpParameterSource::Negotiated)
     );
@@ -896,6 +928,24 @@ fn whep_late_fragment_completes_only_the_new_snapshot_and_never_borrows_a_duplic
     // part of the history only, not a contributor to the emitted bytes.
     acc.push_tap_event(now, packet(39, 9, false));
     let complete = acc.snapshot().unwrap();
+    assert_eq!(
+        complete.rtp_parameter_delivery(id),
+        Some(RtpParameterDelivery::Observed {
+            incomplete: Some(false)
+        })
+    );
+    let record = complete.rtp_parameter_record(id).unwrap();
+    let changes = complete.parameter_changes(id);
+    assert_eq!(changes[0].ordinal, changes[1].ordinal);
+    assert_ne!(changes[0].rtp_commit, changes[1].rtp_commit);
+    assert_eq!(
+        record.change_source(&changes[0]),
+        complete.rtp_parameter_source(prior).unwrap()
+    );
+    assert_eq!(
+        record.change_source(&changes[1]),
+        complete.rtp_parameter_source(sps).unwrap()
+    );
     assert_eq!(
         complete.rtp_parameter_source(prior),
         Some(&RtpParameterSource::Packets {
@@ -1315,6 +1365,12 @@ async fn rtsp_replayed_configuration_keeps_its_original_revision_and_owners() {
         assert_eq!(session.frames.len(), 6);
         let original = session.rtp_parameter_record(FrameId(2)).unwrap();
         assert_eq!(session.rtp_parameter_record(FrameId(3)), Some(original));
+        assert_eq!(
+            session.rtp_parameter_delivery(FrameId(3)),
+            Some(RtpParameterDelivery::Replay {
+                original: FrameId(2)
+            })
+        );
         let first = FrameId(4);
         let observed = session.rtp_parameter_record(first).unwrap();
         assert!(matches!(

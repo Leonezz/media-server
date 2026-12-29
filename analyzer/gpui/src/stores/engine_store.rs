@@ -115,6 +115,16 @@ fn start_failure(error: &LiveCaptureError) -> Notice {
         LiveCaptureError::StripTransportUnsupported => {
             Notice::new(|locale| t!("capture_strip_unsupported", locale = locale))
         }
+        LiveCaptureError::LiveDeliveryUnsupported { protocol } => {
+            let label = protocol.label();
+            Notice::new(|locale| {
+                t!(
+                    "capture_live_delivery_unsupported",
+                    locale = locale,
+                    protocol = label
+                )
+            })
+        }
         LiveCaptureError::CertificatePinsUnsupported => {
             Notice::new(|locale| t!("capture_pins_unsupported", locale = locale))
         }
@@ -938,6 +948,18 @@ mod tests {
     use analyzer_inputs::{
         ByteSource, EntityAnchor, FrameKind, SessionBuilder, SessionOrigin, demo, ingest,
     };
+
+    #[test]
+    fn unsupported_live_delivery_names_the_selected_protocol_in_both_locales() {
+        let protocol = analyzer_inputs::protocols::HLS;
+        let error = LiveCaptureError::LiveDeliveryUnsupported { protocol };
+        let notice = start_failure(&error);
+        assert_eq!(notice.text("en"), error.to_string());
+        assert_ne!(notice.text("en"), notice.text("zh-CN"));
+        for locale in ["en", "zh-CN"] {
+            assert!(notice.text(locale).contains(protocol.label()));
+        }
+    }
 
     #[test]
     fn moq_handshake_hints_identify_the_capability_in_both_locales() {

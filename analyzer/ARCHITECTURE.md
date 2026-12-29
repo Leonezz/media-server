@@ -330,13 +330,19 @@ configuration. A citation alone says nothing about which checks ran.
   offer, a deadline or a track operation. The action can target an older
   frame, including a cached header scheduled again after recovery.
   `live_queue_events(frame_seq)` looks up both roles even for inputs that
-  never reached the sink. Admission charges the decision and each distinct
+  never reached the sink. The [probe](cli/src/query.rs) uses that index
+  before pagination for `query transport --queue-frame-seq N` or
+  `queue_frame_seq` in a capture plan. The key is the driver's input
+  sequence. A single input can have no record or several after replay.
+  [`related_frames_with_roles`](../stream-types/src/delivery.rs) supplies
+  `queue_role` as `trigger`, `subject` or `trigger_and_subject`. The last
+  case produces one link for that decision.
+  Admission charges the decision and each distinct
   frame link together. Repeating the same decision for an event ID leaves
   both indexes unchanged. A conflicting decision is rejected before the
   transport row is published. Equal decisions with different event IDs
-  remain separate observations. The default capture policy stays ordered. Readers
-  leave missing decisions unknown and never infer eviction from a missing
-  submission.
+  remain separate observations. Readers leave missing decisions unknown
+  and never infer eviction from a missing submission.
 - **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
@@ -1027,13 +1033,24 @@ gaps and channel measurements have different semantics from video prediction.
 
 ## Live snapshots and incremental updates
 
-[`LiveSource`](core/src/capture.rs) records the protocol, transport and
-optional container at capture admission. Each snapshot carries that identity
+[`LiveSource`](core/src/capture.rs) records the protocol, transport, delivery
+policy and optional container at capture admission. Each snapshot carries that identity
 in `summary.live_source`, including when no file format applies or capture
 stops early. The CLI, TUI and desktop workbench use the same source label.
 For example, a MoQ capture distinguishes native QUIC and WebTransport even
 when `summary.format` is unknown. The transport field describes the selected
 capture path. The negotiated ICE pair is a separate session observation.
+
+The [protocol registry](inputs/src/protocols.rs) declares `live_delivery`
+and `request_keyframe` independently. `yams-probe capabilities --format json`
+exposes both under `data.protocols`. The [capture service](live/src/capture.rs)
+validates `CaptureOptions.delivery` before dialing and supplies the selected
+policy to the client through `SessionOptions`. Ordered delivery preserves the
+complete prefix by default. The CLI and TUI accept `--delivery live` for
+RTSP and WHEP to allow recovery at decodable boundaries. A successful recovery
+can leave gaps in parameter evidence. Queries report the selected policy in
+`source.live_source.delivery` and parameter coverage separately. Both policies
+stop at the same capture limits.
 
 [`LiveCaptureHandle`](live/src/capture.rs) receives transport taps and media frames in one
 bounded inbox. `snapshot_if_changed` drains pending inputs into the
@@ -1094,6 +1111,19 @@ own failure status even when some records were indexed successfully.
   claiming a packet origin. A successful repair can leave the packet list
   incomplete while the media remains intact. Gaps, clipped evidence and
   missing capture events stay explicit. Late links affect only new snapshots.
+  [Record and configuration queries](cli/src/query.rs) expose
+  `rtp_parameter_record.delivery.state` as `awaiting`, `observed` or `replay`.
+  An observed record reports its own `delivery.incomplete`, with `null`
+  when no parameter timeline can assess it. A replay points back to
+  `delivery.original` and contributes no new decisions.
+  For `query parameter-changes`, `change.rtp_commit` indexes the producer's
+  decision list within that record. Several decisions can share a physical
+  NAL position. When a decision has no surviving unit, its `ordinal` uses
+  the decision index. A missing expected unit also marks coverage incomplete.
+  The producer's `sample_ordinal` and `config_ordinal` remain available in
+  `rtp_commit`. Both changes and declarations expose `rtp_parameter_source`,
+  distinguishing negotiation, packet contributors, cached values from before
+  a gap, repairs with no unique packet and missing observations.
 - The [MP4 index](inputs/src/index/parameters/mp4.rs) consumes the interpreter's
   committed AVC3 and HEV1 batches during ingest. It binds persistent tables to
   the installed video provider before linking records. The prefix snapshot is
