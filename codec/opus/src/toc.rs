@@ -502,7 +502,8 @@ pub enum OpusFrameCountCode {
     SingleFrame = 0,
     /// `1`: 2 frames in the packet, each with equal compressed size.
     TwoEqualFrames = 1,
-    /// `2`: 2 frames in the packet, with different compressed sizes.
+    /// `2`: Two frames with the first frame length explicitly coded. Their sizes may be equal.
+    #[inspect(label = "TwoVariableFrames", semantics = "3.2.4")]
     TwoDifferentFrames = 2,
     /// `3`: An arbitrary number of frames `M` (`1..=48`) signaled in byte 1.
     ArbitraryFrames = 3,
@@ -566,7 +567,7 @@ pub struct OpusToc {
     /// 1-bit stereo flag (0 = mono, 1 = stereo) for this Opus stream.
     #[wire(rename = "s", values = OpusChannelMode)]
     pub channel_mode: OpusChannelMode,
-    /// Frame packing code selecting one frame (0), two equal-size frames (1), two separately sized frames (2) or a frame count byte (3).
+    /// Frame packing code selecting one frame (0), two equal-size frames (1), two frames with an explicit first length (2) or a frame count byte (3).
     #[wire(rename = "c", values = OpusFrameCountCode)]
     pub frame_count_code: OpusFrameCountCode,
 }

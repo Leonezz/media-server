@@ -34,7 +34,8 @@ pub enum OpusFramePacking {
     SingleFrame,
     /// Code 1 (`c = 1`, §3.2.3): Two equal-size frames, no padding.
     TwoEqualFrames,
-    /// Code 2 (`c = 2`, §3.2.4): Two variable-size frames, no padding.
+    /// Code 2 (`c = 2`, §3.2.4) explicitly codes the first of two frame lengths.
+    /// The lengths may be equal. No padding is present.
     TwoVariableFrames,
     /// Code 3 (`c = 3`, §3.2.5): Arbitrary `1..=48` frames with explicit CBR/VBR flag and
     /// optional trailing padding data length `P` (`None` => `p = 0`, `Some(P)` => `p = 1`).
@@ -880,6 +881,46 @@ mod tests {
         assert_eq!(tree.diagnostics[0].node_id, count.id);
         assert_eq!(tree.diagnostics[0].span, count.span);
         assert!(tree.find_by_path("padding_len_indicator[0]").is_none());
+    }
+
+    #[test]
+    fn code_2_preserves_the_explicit_first_length_even_for_equal_frames() {
+        for raw in [&[0x02, 1, 0xaa, 0xbb][..], &[0x02, 0]] {
+            let plain = OpusPacket::decode_exact(raw).unwrap();
+            let report = OpusPacket::inspect_slice(raw);
+            assert_eq!(report.parsed.unwrap(), plain);
+            assert_eq!(plain.packing, OpusFramePacking::TwoVariableFrames);
+            assert_eq!(plain.encode_to_bytes().unwrap().as_ref(), raw);
+            let len = usize::from(raw[1]);
+            assert_eq!(plain.frames.len(), 2);
+            assert_eq!(plain.frames[0].as_ref(), &raw[2..2 + len]);
+            assert_eq!(plain.frames[1].as_ref(), &raw[2 + len..]);
+            let summary = OpusPacketSummary::inspect(raw).unwrap();
+            assert_eq!(summary.frame_count.get(), 2);
+            assert_eq!(summary.packing, plain.packing);
+
+            let code = report.tree.find_by_path("toc.bits.c").unwrap();
+            assert_eq!(code.value, SyntaxValue::UInt(2));
+            let info = code.value_info().unwrap();
+            assert_eq!(code.meaning.as_deref(), Some(info.label));
+            assert_eq!(info.label, "TwoVariableFrames");
+            let description = info.summary.unwrap();
+            assert!(description.contains("first frame length"));
+            assert!(description.contains("may be equal"));
+            assert_eq!(info.refs[0].citation(), "RFC 6716 §3.2.4");
+            assert!(
+                code.semantics()
+                    .refs()
+                    .any(|r| r.citation() == "RFC 6716 §3.1")
+            );
+            let length = report.tree.find_by_path("frame_length").unwrap();
+            assert_eq!(length.value, SyntaxValue::UInt(raw[1].into()));
+            assert_eq!(length.span.byte_range(), 1..2);
+            assert_eq!(
+                report.tree.node_at_bit(length.span.start),
+                BitHit::Node(length.id)
+            );
+        }
     }
 
     #[test]

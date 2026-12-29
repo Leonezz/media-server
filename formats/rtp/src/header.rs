@@ -1002,6 +1002,7 @@ mod tests {
             let ext = RtpHeaderExtension::decode_exact(&raw[..]).unwrap();
             assert_eq!(report.parsed.unwrap(), ext);
             assert_eq!(ext.encode_to_bytes().unwrap().as_ref(), raw);
+            assert!(!report.tree.is_partial());
             let field = report.tree.find_by_path("profile_defined").unwrap();
             assert_eq!(field.span, BitSpan::from_byte_range(0, 2));
             assert_eq!(field.value, SyntaxValue::UInt(u64::from(profile)));
@@ -1028,6 +1029,59 @@ mod tests {
                 .value_info()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn extension_coverage_counts_only_nonempty_uninterpreted_ranges() {
+        use wire_codec::{BitHit, BitSpan, FieldRole, ValueDomain};
+
+        for (raw, path, role, range) in [
+            (
+                [0x42, 0x42, 0, 1, 0xaa, 0xbb, 0xcc, 0xdd],
+                "extension_data.opaque_bytes",
+                FieldRole::Transient,
+                4..8,
+            ),
+            (
+                [0xbe, 0xde, 0, 1, 0x10, 0xaa, 0, 0],
+                "extension_data.entry[0].payload",
+                FieldRole::Stored,
+                5..6,
+            ),
+            (
+                [0xbe, 0xde, 0, 1, 0x1f, 0xaa, 0, 0],
+                "extension_data.opaque_bytes",
+                FieldRole::Transient,
+                4..8,
+            ),
+            (
+                [0x10, 0, 0, 1, 1, 0, 0, 0],
+                "extension_data.entry[0].payload",
+                FieldRole::Stored,
+                6..6,
+            ),
+        ] {
+            let ext = RtpHeaderExtension::decode_exact(&raw[..]).unwrap();
+            let report = RtpHeaderExtension::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), ext);
+            assert_eq!(ext.encode_to_bytes().unwrap().as_ref(), raw);
+            let tree = report.tree;
+            let node = tree.find_by_path(path).unwrap();
+            assert_eq!(node.role(), role);
+            assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Opaque));
+            assert_eq!(node.span, BitSpan::from_byte_range(range.start, range.end));
+            let populated = !range.is_empty();
+            assert_eq!(node.is_opaque(), populated);
+            let coverage = tree.coverage();
+            assert!(coverage.root_ok && tree.diagnostics.is_empty());
+            assert_eq!(coverage.opaque_ranges, usize::from(populated));
+            assert_eq!(coverage.is_partial(), populated);
+            assert_eq!(tree.is_partial(), populated);
+            assert_eq!(tree.to_string().contains("[opaque]"), populated);
+            if populated {
+                assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+            }
+        }
     }
 
     #[test]
