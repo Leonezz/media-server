@@ -186,6 +186,10 @@ impl<'a> FrameContext<'a> {
         self
     }
 
+    pub(super) fn has_complete_history(self) -> bool {
+        self.previous.is_some_and(Reference::complete)
+    }
+
     pub(super) fn after_first(self, first: Option<&'a FrameElement>) -> Self {
         match Extension::pre_roll(first) {
             PreRoll::Absent => self,
@@ -194,7 +198,7 @@ impl<'a> FrameContext<'a> {
                 // With an uninterrupted stream and unchanged configuration,
                 // the embedded children prime random access only (§7.18).
                 // They are still parsed on their own cold history.
-                if self.previous.is_some_and(Reference::complete)
+                if self.has_complete_history()
                     && !roll.apply_crossfade
                     && roll.config.as_ref().is_none_or(|c| &c.value == self.config)
                 {
@@ -371,7 +375,7 @@ impl FrameElement {
 }
 
 impl UsacFrame {
-    fn compatible_with(&self, config: &UsacConfig) -> bool {
+    pub(super) fn compatible_with(&self, config: &UsacConfig) -> bool {
         if !self.layout.matches(config) {
             return false;
         }

@@ -481,3 +481,41 @@ fn independent_acelp_carries_the_last_pre_roll_window_through_another_acelp_fram
     let (next, _) = after(ROLL_MONO, &middle, ROLL_NEXT);
     assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
 }
+
+#[test]
+fn only_contributing_pre_roll_children_restrict_fd_synthesis() {
+    let config = UsacConfig::decode_exact(ROLL_MONO).unwrap();
+    let (first, _) = checked(ROLL_MONO, ROLL_FIRST);
+    let saved = first.fd_history(&config).unwrap();
+    let cold = FrameContext::new(&config);
+    let warm = cold.with_fd_history(&saved);
+    let lpd = &[
+        0x40, 0xe0, 0x20, 0, 0x84, 0x65, 0, 6, 0x63, 0x20, 5, 0xf4, 0x5c,
+    ];
+    let (frame, _) = checked(ROLL_MONO, lpd);
+    assert_eq!(
+        frame.fd_priming(cold),
+        Err(SynthesisLimit::Unsupported {
+            bit: 37,
+            tool: UnsupportedTool::Lpd
+        })
+    );
+    let (frame, _) = after(ROLL_MONO, &first, lpd);
+    assert!(frame.fd_priming(warm).unwrap().is_empty());
+    let (frame, _) = checked(
+        ROLL_MONO,
+        &[
+            0xc1, 0x20, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
+        ],
+    );
+    assert_eq!(
+        frame.fd_priming(cold).unwrap(),
+        pre_roll(&frame).access_units
+    );
+    assert!(frame.fd_priming(warm).unwrap().is_empty());
+    let other = UsacConfig::decode_exact(MONO).unwrap();
+    assert_eq!(
+        frame.fd_priming(FrameContext::new(&other)),
+        Err(SynthesisLimit::Layout)
+    );
+}

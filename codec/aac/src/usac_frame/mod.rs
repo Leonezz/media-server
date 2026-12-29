@@ -11,6 +11,7 @@ mod mps;
 mod pre_roll;
 mod sbr;
 mod spectral;
+mod synthesis;
 #[cfg(test)]
 mod tests;
 
@@ -22,7 +23,7 @@ use wire_codec::{
 };
 
 #[cfg(feature = "decode")]
-pub(crate) use self::{extension::PreRoll, fd::BandTable, history::Side};
+pub(crate) use self::{fd::BandTable, history::Side};
 pub use crate::mpeg4_configuration::sbr_header::SbrFrequencies;
 pub use crate::sbr::{
     DifferentialCoding, EnvelopeBalance, EnvelopeGrid, EnvelopeLevel, FrameClass, Harmonics,
@@ -64,6 +65,7 @@ pub use sbr::{
     SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
+pub use synthesis::{SynthesisLimit, UnsupportedTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {

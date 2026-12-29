@@ -4,6 +4,10 @@
 mod stereo;
 
 use super::*;
+use crate::{
+    mpeg4_configuration::usac_specific_config::{ExtensionType, FrameLength},
+    usac_frame::UnsupportedTool,
+};
 use std::{error::Error as _, f64::consts::PI};
 use wire_codec::WireDecode;
 
@@ -96,10 +100,10 @@ fn a_late_lpd_channel_cannot_commit_the_first_channels_overlap() {
     assert!(
         matches!(
             err,
-            DecodeError::Unsupported {
+            DecodeError::Limit(SynthesisLimit::Unsupported {
                 bit: 21,
-                tool: Tool::Lpd
-            }
+                tool: UnsupportedTool::Lpd
+            })
         ),
         "{err:?}"
     );
@@ -358,10 +362,10 @@ fn rejected_outer_frame_does_not_commit_a_partially_primed_decoder() {
     assert!(
         matches!(
             err,
-            DecodeError::Unsupported {
+            DecodeError::Limit(SynthesisLimit::Unsupported {
                 bit: 123,
-                tool: Tool::Lpd
-            }
+                tool: UnsupportedTool::Lpd
+            })
         ),
         "{err:?}"
     );
@@ -404,48 +408,68 @@ fn pre_roll_primes_once_never_emits_a_child_and_restarts_after_reset() {
 #[test]
 fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
     for (cfg, au, tool) in [
-        (MONO, &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..], Tool::Lpd),
-        (MONO, &[0x8c, 0x80, 0x0c, 0x50, 0, 0], Tool::Fac),
+        (
+            MONO,
+            &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..],
+            UnsupportedTool::Lpd,
+        ),
+        (MONO, &[0x8c, 0x80, 0x0c, 0x50, 0, 0], UnsupportedTool::Fac),
         (
             ROLL,
             &[0xc0, 0xca, 0x30, 0x11, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00],
-            Tool::ConfigurationChange,
+            UnsupportedTool::ConfigurationChange,
         ),
         (
             ROLL,
             &[
                 0xc1, 0x21, 0x20, 0x00, 0xd0, 0xc8, 0x01, 0x04, 0x9e, 0x36, 0xc0, 0x00, 0x00,
             ],
-            Tool::Crossfade,
+            UnsupportedTool::Crossfade,
         ),
         (
             &[0x19, 8, 0xe6, 8, 0],
             &[0xc0, 0x35, 0xb0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0],
-            Tool::FragmentedPreRoll,
+            UnsupportedTool::FragmentedPreRoll,
         ),
     ] {
         let mut d = decoder(cfg);
         let err = d.decode_pcm(Bytes::copy_from_slice(au)).unwrap_err();
-        assert!(
-            matches!(err,DecodeError::Unsupported{tool:actual,..} if actual==tool),
-            "{err:?}"
+        let DecodeError::Limit(limit @ SynthesisLimit::Unsupported { tool: actual, .. }) = err
+        else {
+            panic!("unexpected failure: {err:?}");
+        };
+        assert_eq!(actual, tool);
+        assert_eq!(
+            err.source().unwrap().downcast_ref::<SynthesisLimit>(),
+            Some(&limit)
         );
+        assert_eq!(err.diagnostic(), limit.diagnostic());
         assert!(d.history.is_none());
     }
     let cfg = UsacConfig::decode_exact(&[0x19, 0, 0, 0][..]).unwrap();
-    assert!(matches!(Decoder::try_new(&cfg), Err(DecodeError::Layout)));
+    assert!(matches!(
+        Decoder::try_new(&cfg),
+        Err(DecodeError::Limit(SynthesisLimit::Layout))
+    ));
     let cfg = UsacConfig::decode_exact(&[0x19, 8, 0x86, 0x82, 0, 0][..]).unwrap();
     assert!(matches!(
         Decoder::try_new(&cfg),
-        Err(DecodeError::Extension(ExtensionType::UniDrc))
+        Err(DecodeError::Limit(SynthesisLimit::Extension(
+            ExtensionType::UniDrc
+        )))
     ));
     let cfg = UsacConfig::decode_exact(&[0x1b, 8, 5, 0x59, 0][..]).unwrap();
     assert!(matches!(
         Decoder::try_new(&cfg),
-        Err(DecodeError::Sbr(FrameLength::Sbr2To1))
+        Err(DecodeError::Limit(SynthesisLimit::Sbr(
+            FrameLength::Sbr2To1
+        )))
     ));
     let cfg = UsacConfig::decode_exact(&[0x19, 8, 0x18][..]).unwrap();
-    assert!(matches!(Decoder::try_new(&cfg), Err(DecodeError::TimeWarp)));
+    assert!(matches!(
+        Decoder::try_new(&cfg),
+        Err(DecodeError::Limit(SynthesisLimit::TimeWarp))
+    ));
 }
 
 #[test]

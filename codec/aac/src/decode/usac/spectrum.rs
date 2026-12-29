@@ -1,7 +1,7 @@
 //! Frequency-domain reconstruction (ISO/IEC 23003-3:2020 §§7.1–4,
 //! 7.7–8). The parser has already deinterleaved and zero-extended each
 //! transform. Only scalefactors and noise are walked in group/band order.
-use super::{DecodeError, Tool};
+use super::DecodeError;
 use crate::{
     decode::{spectral::inverse_power, tns},
     mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex,
@@ -112,12 +112,6 @@ impl<'a> Channel<'a> {
         previous: Option<Noise>,
         bit: usize,
     ) -> Result<Self, DecodeError> {
-        if channel.fac_data.is_some() {
-            return Err(DecodeError::Unsupported {
-                bit,
-                tool: Tool::Fac,
-            });
-        }
         let info = channel
             .ics_info
             .or_else(|| stereo?.window.as_ref().map(|w| w.info(side)))

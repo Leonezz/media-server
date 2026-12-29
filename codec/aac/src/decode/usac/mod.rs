@@ -9,10 +9,10 @@ mod stereo;
 use super::filterbank::{self, Windowing};
 use crate::{
     errors::AACCodecError,
-    mpeg4_configuration::usac_specific_config::{Element, ExtensionType, FrameLength, UsacConfig},
+    mpeg4_configuration::usac_specific_config::UsacConfig,
     usac_frame::{
-        BandTable, ChannelPrefix, CoreElement, Extension, FdHistory, FdTools, FrameContext,
-        FrameElement, FrameEnd, IcsInfo, PreRoll, SecondChannel, Side, TransformShape, UsacFrame,
+        BandTable, ChannelPrefix, CoreElement, FdHistory, FdTools, FrameContext, FrameElement,
+        FrameEnd, IcsInfo, SecondChannel, Side, SynthesisLimit, TransformShape, UsacFrame,
         WindowSequence,
     },
 };
@@ -22,34 +22,14 @@ use thiserror::Error;
 use wire_codec::WireDecodeWith;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
-pub enum Tool {
-    #[error("linear prediction domain coding")]
-    Lpd,
-    #[error("forward aliasing cancellation")]
-    Fac,
-    #[error("fragmented audio pre-roll")]
-    FragmentedPreRoll,
-    #[error("pre-roll configuration change")]
-    ConfigurationChange,
-    #[error("pre-roll crossfade")]
-    Crossfade,
-}
-
 #[derive(Debug, Error)]
 pub enum DecodeError {
     #[error("USAC syntax: {0}")]
     Syntax(#[from] AACCodecError),
-    #[error("USAC eSBR synthesis unavailable for {0:?}")]
-    Sbr(FrameLength),
-    #[error("USAC time-warped MDCT is unsupported")]
-    TimeWarp,
-    #[error("USAC extension {0:?} is unsupported")]
-    Extension(ExtensionType),
-    #[error("USAC output layout is incomplete")]
+    #[error("{0}")]
+    Limit(#[from] SynthesisLimit),
+    #[error("USAC synthesized channels disagree with the prepared layout")]
     Layout,
-    #[error("USAC element at bit {bit} requires {tool}")]
-    Unsupported { bit: usize, tool: Tool },
     #[error("USAC requires previous frame at bit {bit}")]
     MissingHistory { bit: usize },
     #[error("USAC prediction coefficient overflow at bit {bit}, group {group}, band {band}")]
@@ -62,11 +42,8 @@ impl Diagnostic for DecodeError {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             Self::Syntax(ref e) => return e.diagnostic(),
-            Self::Sbr(frame) => reason!("aac.usac.sbr", index = u8::from(frame)),
-            Self::TimeWarp => reason!("aac.usac.time_warp"),
-            Self::Extension(kind) => reason!("aac.usac.extension", kind = u32::from(kind)),
+            Self::Limit(ref e) => return e.diagnostic(),
             Self::Layout => reason!("aac.usac.layout"),
-            Self::Unsupported { bit, .. } => reason!("aac.usac.unsupported_tool", bit),
             Self::MissingHistory { bit } => reason!("aac.usac.missing_history", bit),
             Self::PredictionOverflow { bit, group, band } => {
                 reason!("aac.usac.prediction_overflow", bit, group, band)
@@ -108,26 +85,7 @@ struct Overlap {
 
 impl Decoder {
     pub fn try_new(config: &UsacConfig) -> Result<Self, DecodeError> {
-        if config.frame_length().has_sbr() {
-            return Err(DecodeError::Sbr(config.frame_length()));
-        }
-        for element in config.elements() {
-            let core = match element {
-                Element::Single(ch) => ch.usac_core_config,
-                Element::Pair(pair) => pair.channel.usac_core_config,
-                Element::Lfe => continue,
-                Element::Extension(ext) => match ext.usac_ext_element_type {
-                    ExtensionType::Fill | ExtensionType::AudioPreRoll => continue,
-                    kind => return Err(DecodeError::Extension(kind)),
-                },
-            };
-            if core.tw_mdct {
-                return Err(DecodeError::TimeWarp);
-            }
-        }
-        if config.output_channels().is_none() {
-            return Err(DecodeError::Layout);
-        }
+        config.check_fd_synthesis()?;
         Ok(Self {
             config: config.clone(),
             history: None,
@@ -153,44 +111,14 @@ impl Decoder {
             .as_ref()
             .map_or(ctx, |h| ctx.with_fd_history(&h.syntax));
         let frame = UsacFrame::decode_with_exact(bytes, ctx)?;
+        let mut primed = Vec::new();
+        for child in frame.fd_priming(ctx)? {
+            primed = self.synthesize(child, &primed)?.elements;
+        }
         let previous = self
             .history
             .as_ref()
-            .map_or(&[][..], |h| h.elements.as_slice());
-        let mut primed = Vec::new();
-        let previous = match Extension::pre_roll(frame.elements.first()) {
-            PreRoll::Absent => previous,
-            PreRoll::Fragment => {
-                return Err(DecodeError::Unsupported {
-                    bit: frame.elements[0].bits().start,
-                    tool: Tool::FragmentedPreRoll,
-                });
-            }
-            PreRoll::Complete(roll) => {
-                if let Some(config) = &roll.config
-                    && config.value != self.config
-                {
-                    return Err(DecodeError::Unsupported {
-                        bit: config.bits.start,
-                        tool: Tool::ConfigurationChange,
-                    });
-                }
-                if roll.apply_crossfade {
-                    return Err(DecodeError::Unsupported {
-                        bit: roll.bits.start,
-                        tool: Tool::Crossfade,
-                    });
-                }
-                if previous.is_empty() {
-                    for child in &roll.access_units {
-                        primed = self.synthesize(child, &primed)?.elements;
-                    }
-                    &primed
-                } else {
-                    previous
-                }
-            }
-        };
+            .map_or(primed.as_slice(), |h| h.elements.as_slice());
         let output = self.synthesize(&frame, previous)?;
         // Publish both syntax and synthesis state only after the last
         // channel and every contributing child have succeeded.
@@ -272,12 +200,7 @@ impl Decoder {
                     output.elements.push(ElementHistory::Pair(pair));
                     continue;
                 }
-                _ => {
-                    return Err(DecodeError::Unsupported {
-                        bit,
-                        tool: Tool::Lpd,
-                    });
-                }
+                _ => return Err(DecodeError::Layout),
             };
             let left = match prior {
                 Some(ElementHistory::Single(overlap)) => Some(overlap),
