@@ -1,7 +1,7 @@
 mod ts_parameters;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
     time::Instant,
 };
@@ -88,6 +88,35 @@ struct PendingFrame {
     units: Option<Vec<TapUnitId>>,
     missing_fragments: u16,
     source: Option<TapFrameSource>,
+}
+
+impl PendingFrame {
+    fn ts_pid(&self) -> Option<u16> {
+        match &self.source {
+            Some(TapFrameSource::MpegTsVideo(video)) => Some(video.pid),
+            Some(TapFrameSource::MpegTsVvc(vvc)) => Some(vvc.pid),
+            Some(TapFrameSource::MpegTsVvcConfig { pid, .. }) => Some(*pid),
+            _ => None,
+        }
+    }
+}
+
+/// Only the sink establishes delivery order. A lineage by itself may belong
+/// to a frame filtered by the client. Each pending video in the capture
+/// budget owns one sequence number, either awaiting its PID or in that PID's
+/// queue. No second copy of the frame or of its source is retained.
+#[derive(Default)]
+struct TsDeliveries {
+    frames: HashMap<u64, StreamMediaFrame>,
+    awaiting_pid: VecDeque<u64>,
+    by_pid: BTreeMap<Option<u16>, VecDeque<u64>>,
+    last_video_config: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TsStage {
+    Collecting,
+    EndOfCapture,
 }
 
 #[derive(Default)]
@@ -455,7 +484,7 @@ pub struct LiveSessionAccumulator {
     ts_pmt_pid: Option<u16>,
     ts_pat_asm: LivePsiAssembler,
     ts_pmt_asm: LivePsiAssembler,
-    ts_media: HashMap<u64, StreamMediaFrame>,
+    ts_media: TsDeliveries,
     ts_video_cfg: HashMap<TrackId, FrameId>,
     ts_audio_cfg: HashMap<TrackId, FrameId>,
     ts_audio_tracks: HashMap<CodecKind, TrackId>,
@@ -559,7 +588,7 @@ impl LiveSessionAccumulator {
             ts_pmt_pid: None,
             ts_pat_asm: LivePsiAssembler::default(),
             ts_pmt_asm: LivePsiAssembler::default(),
-            ts_media: HashMap::new(),
+            ts_media: TsDeliveries::default(),
             ts_video_cfg: HashMap::new(),
             ts_audio_cfg: HashMap::new(),
             ts_audio_tracks: HashMap::new(),
@@ -759,43 +788,96 @@ impl LiveSessionAccumulator {
     }
 
     fn resolve_ts(&mut self, seq: u64) {
-        let Some(pending) = self.lineage.frames.get(&seq) else {
+        let Some(media) = self.ts_media.frames.get(&seq) else {
             return;
+        };
+        if !media.is_video() {
+            self.try_resolve_ts(seq, TsStage::Collecting);
+            return;
+        }
+        if self.ts_media.awaiting_pid.front() != Some(&seq) {
+            // A late packet only wakes the head of its own track.
+            if let Some(pending) = self.lineage.frames.get(&seq) {
+                let pid = pending.ts_pid();
+                if self.ts_media.by_pid.get(&pid).and_then(VecDeque::front) == Some(&seq) {
+                    self.drain_ts_video(pid, TsStage::Collecting);
+                }
+            }
+            return;
+        }
+
+        // The sink can precede FrameLineage. Assign the contiguous prefix
+        // before letting packets from unrelated PIDs progress independently.
+        while let Some(&next) = self.ts_media.awaiting_pid.front()
+            && let Some(pending) = self.lineage.frames.get(&next)
+        {
+            let pid = pending.ts_pid();
+            self.ts_media.awaiting_pid.pop_front();
+            // In-order capture needs no per-track queue.
+            if self.ts_media.by_pid.contains_key(&pid)
+                || !self.try_resolve_ts(next, TsStage::Collecting)
+            {
+                self.ts_media.by_pid.entry(pid).or_default().push_back(next);
+            }
+        }
+    }
+
+    fn drain_ts_video(&mut self, pid: Option<u16>, stage: TsStage) {
+        let mut queue = self.ts_media.by_pid.remove(&pid).unwrap_or_default();
+        while let Some(&seq) = queue.front() {
+            if !self.try_resolve_ts(seq, stage) {
+                self.ts_media.by_pid.insert(pid, queue);
+                return;
+            }
+            queue.pop_front();
+        }
+    }
+
+    fn try_resolve_ts(&mut self, seq: u64, stage: TsStage) -> bool {
+        let Some(pending) = self.lineage.frames.get(&seq) else {
+            return false;
         };
         let Some(units) = pending.units.as_ref() else {
-            return;
+            return false;
         };
-        if !self.ts_media.contains_key(&seq) {
-            return;
-        }
         let mut links_published_prefix = false;
+        // At EOF index_parameter_pes accounts for missing observations.
+        // A missing parameter packet does not truncate the picture.
         for unit in ts_parameters::standalone_packets(&pending.source) {
-            let Some(packet) = self.lineage.packets.get(unit) else {
-                return;
-            };
-            links_published_prefix |= (packet.0 as usize) < self.published_packets;
+            if let Some(packet) = self.lineage.packets.get(unit) {
+                links_published_prefix |= (packet.0 as usize) < self.published_packets;
+            } else if stage == TsStage::Collecting {
+                return false;
+            }
         }
-        let Some(packets) = units
-            .iter()
-            .map(|u| self.lineage.packets.get(u).copied())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return;
+        let ids = units.iter().map(|u| self.lineage.packets.get(u).copied());
+        let packets = if stage == TsStage::EndOfCapture
+            && matches!(pending.source, Some(TapFrameSource::MpegTsVideo(_)))
+            && self.ts_media.frames[&seq].is_sequence_header()
+        {
+            // A synthesized configuration can reference the same missing
+            // parameter packet. It has no physical sample bytes of its own.
+            ids.flatten().collect()
+        } else {
+            let Some(packets) = ids.collect::<Option<Vec<_>>>() else {
+                return false;
+            };
+            packets
         };
+        self.commit_ts(seq, packets, links_published_prefix);
+        true
+    }
+
+    fn commit_ts(&mut self, seq: u64, packets: Vec<PacketId>, mut links_published_prefix: bool) {
+        let pending = self.lineage.frames.remove(&seq).expect("pending TS frame");
+        let source_pid = pending.ts_pid();
         let mut missing_fragments = pending.missing_fragments;
-        let origin = self
-            .lineage
+        let origin = pending.source;
+        let media = self
+            .ts_media
             .frames
             .remove(&seq)
-            .expect("pending TS frame")
-            .source;
-        let media = self.ts_media.remove(&seq).expect("checked");
-        let source_pid = match &origin {
-            Some(TapFrameSource::MpegTsVideo(video)) => Some(video.pid),
-            Some(TapFrameSource::MpegTsVvc(vvc)) => Some(vvc.pid),
-            Some(TapFrameSource::MpegTsVvcConfig { pid, .. }) => Some(*pid),
-            _ => None,
-        };
+            .expect("delivered TS frame");
         let track_id = match &media {
             StreamMediaFrame::VideoConfig { config, .. } => {
                 let codec = match codec_common::video::VideoCodecCommon::from(config.as_ref()) {
@@ -2716,7 +2798,19 @@ impl LiveSessionAccumulator {
         }
         if self.format == analyzer_inputs::formats::MPEG_TS {
             if !item.frame.is_metadata() {
-                self.ts_media.insert(item.frame_seq, item.frame);
+                // LiveBacklog may submit its retained header again on
+                // recovery. That submission has no new demux observation.
+                if matches!(item.frame, StreamMediaFrame::VideoConfig { .. })
+                    && self.ts_media.last_video_config.replace(item.frame_seq)
+                        == Some(item.frame_seq)
+                {
+                    self.ts_delivered += 1;
+                    return;
+                }
+                if item.frame.is_video() {
+                    self.ts_media.awaiting_pid.push_back(item.frame_seq);
+                }
+                self.ts_media.frames.insert(item.frame_seq, item.frame);
                 self.resolve_ts(item.frame_seq);
             }
             return;
@@ -2846,7 +2940,7 @@ impl LiveSessionAccumulator {
         self.check_recording()?;
         self.finish_http();
         if self.format == analyzer_inputs::formats::MPEG_TS {
-            if self.ts_delivered != delivered || !self.ts_media.is_empty() {
+            if self.ts_delivered != delivered || !self.ts_media.frames.is_empty() {
                 return Err(analyzer_core::AnalyzerError::InvalidRange(
                     "a delivered sample could not be linked to its original TS packets".into(),
                 ));
@@ -2892,6 +2986,23 @@ impl LiveSessionAccumulator {
 
     fn prepare_snapshot(&mut self) -> ByteSource {
         self.mp4.finish_batch(&mut self.draft);
+        if self.format == analyzer_inputs::formats::MPEG_TS {
+            // These deliveries have no FrameId yet. Count only the current
+            // waiters so a late join can restore complete coverage.
+            let pending = self
+                .ts_media
+                .frames
+                .values()
+                .filter_map(VideoInput::from_frame)
+                .filter(|video| {
+                    matches!(
+                        video.codec(&self.draft),
+                        analyzer_inputs::codecs::AVC | analyzer_inputs::codecs::HEVC
+                    )
+                })
+                .count();
+            analyzer_inputs::ingest::mpegts::set_pending_video_records(&mut self.draft, pending);
+        }
         let source = self.wire_buf.snapshot(&self.name);
         self.published_frames = self.draft.frames.len();
         self.published_packets = self.draft.packets.len();
@@ -2905,6 +3016,12 @@ impl LiveSessionAccumulator {
     }
 
     pub fn snapshot_final(&mut self) -> analyzer_core::AnalyzerResult<AnalysisSession> {
+        if self.format == analyzer_inputs::formats::MPEG_TS {
+            let pids: Vec<_> = self.ts_media.by_pid.keys().copied().collect();
+            for pid in pids {
+                self.drain_ts_video(pid, TsStage::EndOfCapture);
+            }
+        }
         let source = self.prepare_snapshot();
         self.builder.snapshot_final(source, &mut self.draft)
     }

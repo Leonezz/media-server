@@ -1,8 +1,13 @@
-//! AVC parameter-only PES are observable even when no media frame is delivered.
+//! Parameter-only PES are observable even when no media frame is delivered.
+use std::time::Instant;
+
 use analyzer_inputs::{
     AnalysisSession, DecoderParameters, FrameKind, ParameterKind, ParameterOutcome, formats,
 };
-use client_utils::tap::{MemoryTap, TapEvent, TapFrameSource, TapQosEvent};
+use client_utils::{
+    sink::SequencedMediaFrame,
+    tap::{MemoryTap, TapEvent, TapFrameSource, TapQosEvent, TapSequencer},
+};
 use codec_h264::{nalu::NalUnit, sps::Sps};
 use mpegts_formats::{
     PesHeader, TS_MAX_PAYLOAD_LEN, TS_PACKET_LEN, TsPacket, stream_id, stream_type,
@@ -19,6 +24,16 @@ use super::{
 };
 use crate::accumulator::LiveSessionAccumulator;
 
+fn annex_b(units: &[Bytes]) -> Vec<u8> {
+    let mut buf = BytesMut::new();
+    let mut writer = ByteWriter::new(&mut buf);
+    for unit in units {
+        write_annexb_start_code(&mut writer, true);
+        writer.write_slice(unit);
+    }
+    buf.to_vec()
+}
+
 fn split_avc() -> (Vec<u8>, [Bytes; 3]) {
     const AVC_LEVEL_2_0: u8 = 20;
     let units = split_annexb_nalus(Bytes::from_static(include_bytes!(
@@ -31,12 +46,7 @@ fn split_avc() -> (Vec<u8>, [Bytes; 3]) {
     updated.level_idc = AVC_LEVEL_2_0;
     let replacement = updated.try_to_nalu().unwrap().encode_to_bytes().unwrap();
 
-    let packet = |nal: &Bytes| {
-        let mut buf = BytesMut::new();
-        write_annexb_start_code(&mut ByteWriter::new(&mut buf), true);
-        buf.extend_from_slice(nal);
-        buf.to_vec()
-    };
+    let packet = |nal: &Bytes| annex_b(std::slice::from_ref(nal));
     let mut first = packet(sps);
     // Leave just three bytes of the original SPS in the first TS packet.
     let header =
@@ -58,6 +68,78 @@ fn split_avc() -> (Vec<u8>, [Bytes; 3]) {
         ],
     );
     (bytes, [sps.clone(), pps.clone(), replacement])
+}
+
+fn hevc_with_repeated_pps() -> Vec<u8> {
+    let units = split_annexb_nalus(Bytes::from_static(include_bytes!(
+        "../../../../decode/tests/translation.h265"
+    )));
+    // VPS, SPS, PPS, IDR, P1, P2. Insert the same PPS in a separate PES
+    // before P1. Neither its source nor a later packet belongs to P1's bytes.
+    transport(
+        stream_type::HEVC,
+        &[
+            (&annex_b(&units[..4]), Some(BASE), None),
+            (&annex_b(&units[2..3]), None, None),
+            (&annex_b(&units[4..5]), Some(BASE + 3_600), None),
+            (&annex_b(&units[5..]), Some(BASE + 7_200), None),
+        ],
+    )
+}
+
+fn demux(raw: &[u8]) -> (Vec<(Instant, TapEvent)>, Vec<SequencedMediaFrame>) {
+    demux_on(raw, &mut TapSequencer::new())
+}
+
+fn demux_on(
+    raw: &[u8],
+    seq: &mut TapSequencer,
+) -> (Vec<(Instant, TapEvent)>, Vec<SequencedMediaFrame>) {
+    let now = Instant::now();
+    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut frames = vec![];
+    engine
+        .push_bytes_with_sequencer(raw, now, seq, &mut tap, &mut frames)
+        .unwrap();
+    engine
+        .finish_eof_with_sequencer(now, seq, &mut tap, &mut frames)
+        .unwrap();
+    (tap.snapshot(), frames)
+}
+
+fn withhold_parameter(
+    acc: &mut LiveSessionAccumulator,
+    raw: &[u8],
+    seq: &mut TapSequencer,
+    standalone: usize,
+) -> (Instant, TapEvent) {
+    let (mut events, frames) = demux_on(raw, seq);
+    let missing = events
+        .iter()
+        .find_map(|(_, event)| {
+            let TapEvent::Qos(TapQosEvent::FrameLineage {
+                source: Some(TapFrameSource::MpegTsVideo(video)),
+                ..
+            }) = event
+            else {
+                return None;
+            };
+            Some(video.pending.get(standalone)?.packets[0].1)
+        })
+        .unwrap();
+    let pos = events
+        .iter()
+        .position(|(_, e)| matches!(e, TapEvent::TransportUnit { id, .. } if *id == missing))
+        .unwrap();
+    let late = events.remove(pos);
+    for (at, event) in events {
+        acc.push_tap_event(at, event);
+    }
+    for frame in frames {
+        acc.push_media_frame(frame);
+    }
+    late
 }
 
 fn pictures(session: &AnalysisSession) -> [&analyzer_inputs::MediaFrame; 2] {
@@ -149,14 +231,9 @@ fn http_ts_and_hls_keep_split_parameter_origins_across_config_and_repeat() {
 #[test]
 fn delivered_configuration_waits_for_its_own_pes_without_mutating_published_snapshots() {
     let (raw, _) = split_avc();
-    let now = std::time::Instant::now();
-    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
-    let mut tap = MemoryTap::new();
-    let mut frames = vec![];
-    engine.push_bytes(&raw, now, &mut tap, &mut frames).unwrap();
-    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    let (events, frames) = demux(&raw);
     let mut acc = LiveSessionAccumulator::new("late.ts", formats::MPEG_TS);
-    for (at, event) in tap.snapshot() {
+    for (at, event) in events {
         acc.push_tap_event(at, event);
     }
     let mut frames = frames.into_iter();
@@ -196,15 +273,10 @@ fn delivered_configuration_waits_for_its_own_pes_without_mutating_published_snap
 #[test]
 fn lost_standalone_sps_update_cannot_reuse_the_old_slice_owner() {
     let (raw, _) = split_avc();
-    let now = std::time::Instant::now();
-    let mut engine = mpegts_client::MpegTsTapDemuxEngine::new(Default::default());
-    let mut tap = MemoryTap::new();
-    let mut frames = vec![];
-    engine.push_bytes(&raw, now, &mut tap, &mut frames).unwrap();
-    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    let (events, frames) = demux(&raw);
     let mut acc = LiveSessionAccumulator::new("lost-update.ts", formats::MPEG_TS);
     let mut pictures_seen = 0;
-    for (at, mut event) in tap.snapshot() {
+    for (at, mut event) in events {
         if let TapEvent::Qos(TapQosEvent::FrameLineage {
             source: Some(TapFrameSource::MpegTsVideo(video)),
             ..
@@ -242,4 +314,259 @@ fn lost_standalone_sps_update_cannot_reuse_the_old_slice_owner() {
             .parameter_selection(unit)
             .is_none_or(|selection| selection.sps != Some(old))
     }));
+}
+
+#[test]
+fn live_video_does_not_advance_to_a_future_configuration_while_waiting_for_a_pps() {
+    let (raw, _) = split_avc();
+    let mut acc = LiveSessionAccumulator::new("late.ts", formats::MPEG_TS);
+    let (at, repeat) = withhold_parameter(&mut acc, &raw, &mut TapSequencer::new(), 2);
+    let pending = acc.snapshot().unwrap();
+    assert_eq!(pending.frames.len(), 1);
+    assert_eq!(pending.presentation().configurations().len(), 1);
+    assert!(!pending.parameter_coverage().is_complete());
+    acc.push_tap_event(at, repeat);
+    let resolved = acc.snapshot_final().unwrap();
+    let graph = resolved.presentation();
+    for (i, frame) in pictures(&resolved).into_iter().enumerate() {
+        let config = &graph.configurations()[i];
+        assert_eq!(
+            resolved.sample_binding(frame).configuration,
+            Some(config.record)
+        );
+        assert_eq!(graph.samples()[i].configuration, Some(config.id));
+    }
+    assert!(resolved.parameter_coverage().is_complete());
+    assert_eq!(pending.frames.len(), 1);
+    assert!(pending.presentation().configurations()[0].units.is_empty());
+}
+
+#[test]
+fn live_video_commits_in_delivery_order_when_a_standalone_pps_arrives_late() {
+    let mut acc = LiveSessionAccumulator::new("late.ts", formats::MPEG_TS);
+    let (at, repeat) = withhold_parameter(
+        &mut acc,
+        &hevc_with_repeated_pps(),
+        &mut TapSequencer::new(),
+        0,
+    );
+    let pending = acc.snapshot().unwrap();
+    assert_eq!(pending.presentation().samples().len(), 1);
+    assert_eq!(pending.parameter_coverage().unobserved_parameter_records, 2);
+    acc.push_tap_event(at, repeat);
+    let resolved = acc.snapshot_final().unwrap();
+    let samples = resolved.presentation().samples();
+    assert_eq!(samples.len(), 3);
+    for (i, sample) in samples.iter().enumerate() {
+        let frame = resolved.frame(sample.record).unwrap();
+        assert_eq!(frame.pts_ms, i as i64 * 40);
+        assert_eq!(sample.configuration, samples[0].configuration);
+        let refs = resolved.picture_references(frame.id).unwrap();
+        if i > 0 {
+            assert!(
+                refs.slots()
+                    .flatten()
+                    .any(|&id| id == samples[i - 1].record)
+            );
+        }
+    }
+    assert!(resolved.parameter_coverage().is_complete());
+    assert_eq!(pending.presentation().samples().len(), 1);
+    assert_eq!(pending.parameter_coverage().unobserved_parameter_records, 2);
+}
+
+#[test]
+fn a_delivered_picture_waiting_for_lineage_or_its_own_packet_counts_without_a_frame_id() {
+    let (events, mut frames) = demux(&hevc_with_repeated_pps());
+    let last = frames.pop().unwrap();
+    let lineage = events.iter().position(|(_, event)| matches!(
+        event,
+        TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, .. }) if *frame_seq == last.frame_seq
+    )).unwrap();
+    let TapEvent::Qos(TapQosEvent::FrameLineage { units, .. }) = &events[lineage].1 else {
+        unreachable!()
+    };
+    let packet = events
+        .iter()
+        .position(|(_, event)| {
+            matches!(
+                event,
+                TapEvent::TransportUnit { id, .. } if *id == units[0]
+            )
+        })
+        .unwrap();
+    for missing in [lineage, packet] {
+        for recover in [true, false] {
+            let mut acc = LiveSessionAccumulator::new("late.ts", formats::MPEG_TS);
+            for (index, (at, event)) in events.iter().cloned().enumerate() {
+                if index != missing {
+                    acc.push_tap_event(at, event);
+                }
+            }
+            for frame in frames.iter().cloned() {
+                acc.push_media_frame(frame);
+            }
+            let before = acc.snapshot().unwrap();
+            assert!(before.parameter_coverage().is_complete());
+            acc.push_media_frame(last.clone());
+            let pending = acc.snapshot().unwrap();
+            assert_eq!(pending.frames.len(), before.frames.len());
+            assert_eq!(pending.parameter_coverage().unobserved_parameter_records, 1);
+            assert_eq!(pending.parameter_coverage().first_unobserved_record, None);
+            if recover {
+                let (at, event) = events[missing].clone();
+                acc.push_tap_event(at, event);
+            }
+            let end = acc.snapshot_final().unwrap();
+            assert_eq!(end.presentation().samples().len(), 2 + usize::from(recover));
+            assert_eq!(end.parameter_coverage().is_complete(), recover);
+            assert!(before.parameter_coverage().is_complete());
+            assert!(!pending.parameter_coverage().is_complete());
+        }
+    }
+}
+
+#[test]
+fn final_live_snapshot_keeps_delivered_pictures_and_reports_a_missing_parameter_packet() {
+    let mut acc = LiveSessionAccumulator::new("lost.ts", formats::MPEG_TS);
+    withhold_parameter(
+        &mut acc,
+        &hevc_with_repeated_pps(),
+        &mut TapSequencer::new(),
+        0,
+    );
+    let final_session = acc.snapshot_final().unwrap();
+    let samples = final_session.presentation().samples();
+    assert_eq!(samples.len(), 3);
+    let coverage = final_session.parameter_coverage();
+    assert_eq!(coverage.omitted_changes, 1, "{coverage:?}");
+    assert!(!coverage.is_complete());
+    let first = final_session
+        .picture_references(samples[0].record)
+        .unwrap()
+        .slices[0]
+        .sub_unit_id;
+    let old = final_session
+        .parameter_activation(first)
+        .unwrap()
+        .pps
+        .unwrap();
+    assert!(
+        final_session
+            .parameter_users(old)
+            .unwrap()
+            .iter()
+            .eq([&first])
+    );
+    for (i, sample) in samples.iter().enumerate().skip(1) {
+        let frame = final_session.frame(sample.record).unwrap();
+        assert_eq!(frame.pts_ms, i as i64 * 40);
+        assert!(!frame.is_corrupted);
+        assert!(!frame.packet_ids.is_empty());
+    }
+}
+
+#[test]
+fn missing_configuration_pes_is_a_live_evidence_gap_and_a_recording_error() {
+    let (raw, _) = split_avc();
+    // The first PPS produces a synthesized configuration. Its packet is
+    // referenced by both the configuration and the later picture's history.
+    let mut live = LiveSessionAccumulator::new("missing-config.ts", formats::MPEG_TS);
+    withhold_parameter(&mut live, &raw, &mut TapSequencer::new(), 1);
+    let partial = live.snapshot_final().unwrap();
+    assert_eq!(pictures(&partial).map(|frame| frame.pts_ms), [0, 40]);
+    assert_eq!(partial.parameter_coverage().omitted_changes, 1);
+    assert!(!partial.parameter_coverage().is_complete());
+
+    let mut recording = LiveSessionAccumulator::recording("missing-config.ts");
+    withhold_parameter(&mut recording, &raw, &mut TapSequencer::new(), 1);
+    let error = recording.finish_recording(vec![], 4, &mut ()).unwrap_err();
+    assert!(matches!(
+        error,
+        analyzer_inputs::AnalyzerError::InvalidRange(_)
+    ));
+}
+
+#[test]
+fn retained_configuration_replay_and_late_lineage_do_not_create_a_second_declaration() {
+    let (events, frames) = demux(&hevc_with_repeated_pps());
+    let (packets, lineage): (Vec<_>, Vec<_>) = events
+        .into_iter()
+        .partition(|(_, event)| matches!(event, TapEvent::TransportUnit { .. }));
+    assert_eq!(frames.len(), 4);
+    assert!(frames[0].frame.is_sequence_header());
+    for sink_first in [false, true] {
+        let mut acc = LiveSessionAccumulator::new("replay.ts", formats::MPEG_TS);
+        for (at, event) in packets.iter().cloned() {
+            acc.push_tap_event(at, event);
+        }
+        if !sink_first {
+            for (at, event) in lineage.iter().cloned() {
+                acc.push_tap_event(at, event);
+            }
+        }
+        // A retained header has a second delivery, not a second lineage.
+        for i in [0, 1, 0, 2, 3] {
+            acc.push_media_frame(frames[i].clone());
+        }
+        if sink_first {
+            for (at, event) in lineage.iter().rev().cloned() {
+                acc.push_tap_event(at, event);
+            }
+        }
+        let session = acc.snapshot_final().unwrap();
+        let graph = session.presentation();
+        assert_eq!(graph.configurations().len(), 1);
+        assert_eq!(graph.samples().len(), 3);
+        assert_eq!(graph.configurations()[0].units.len(), 3);
+        for (i, sample) in graph.samples().iter().enumerate() {
+            assert_eq!(sample.configuration, Some(graph.configurations()[0].id));
+            assert_eq!(session.frame(sample.record).unwrap().pts_ms, i as i64 * 40);
+        }
+        assert!(session.parameter_coverage().is_complete());
+    }
+}
+
+#[test]
+fn a_pending_picture_does_not_hold_a_different_video_pid_or_audio() {
+    use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
+    use mpegts_formats::Pid;
+    let mut seq = TapSequencer::new();
+    let mut acc = LiveSessionAccumulator::new("pid.ts", formats::MPEG_TS);
+    let (at, repeat) = withhold_parameter(&mut acc, &hevc_with_repeated_pps(), &mut seq, 0);
+    let second = Pid::new(0x120).unwrap();
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig {
+        video_pid: second,
+        ..Default::default()
+    })
+    .unwrap();
+    let (events, frames) = demux_on(&super::mux_segment_with(&mut mux, 0), &mut seq);
+    for (at, event) in events {
+        acc.push_tap_event(at, event);
+    }
+    for frame in frames {
+        acc.push_media_frame(frame);
+    }
+    let waiting = acc.snapshot().unwrap();
+    assert!(waiting.frames.iter().any(|f| f.kind == FrameKind::Audio));
+    assert!(waiting.frames.iter().any(|f| {
+        f.kind == FrameKind::VideoKey
+            && waiting.tracks[f.track_id.0 as usize].source_track_id == Some(second.get().into())
+    }));
+    assert!(
+        !waiting
+            .frames
+            .iter()
+            .any(|f| f.kind == FrameKind::VideoDelta)
+    );
+    acc.push_tap_event(at, repeat);
+    let resolved = acc.snapshot_final().unwrap();
+    assert_eq!(
+        resolved
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::VideoDelta)
+            .count(),
+        2
+    );
 }
