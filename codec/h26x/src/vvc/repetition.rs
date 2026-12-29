@@ -124,6 +124,7 @@ pub(super) enum PictureSignal {
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
     Text(crate::VvcTextDescriptionSignal),
+    AiUsage(Option<crate::VvcAiUsageSummary>),
     ImageFormat(Option<crate::VvcImageFormatSummary>),
     Modality(VvcDisplayUpdate<super::VvcModalityInfo>),
     Orientation(VvcDisplayUpdate<VvcDisplayOrientation>),
@@ -152,6 +153,14 @@ impl PictureSignal {
             SeiData::ContentLight(value) => Some(Self::ContentLight(*value)),
             SeiData::Codec(VvcSeiPayload::AlternativeTransfer(info)) => Some(Self::Transfer(*info)),
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
+            SeiData::Codec(VvcSeiPayload::AiUsageRestrictionsRequest(info)) => {
+                Some(Self::AiUsage(info.as_ref().map(|i| {
+                    crate::VvcAiUsageSummary {
+                        omitted: true,
+                        ..i.summary()
+                    }
+                })))
+            }
             SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(info)) => {
                 Some(Self::ImageFormat(info.as_ref().map(|i| {
                     crate::VvcImageFormatSummary {
@@ -463,6 +472,31 @@ impl VvcSeiMessages {
             PictureSignal::Phase(info) => Some(info),
             _ => None,
         }
+    }
+
+    /// H.274 §8.38. Original request at an offset returned by
+    /// [`Self::layer_payloads`], including scalable nesting and omitted detail.
+    pub fn ai_usage_at(&self, header: SeiPayload, offset: u32) -> Option<crate::VvcAiUsageRef<'_>> {
+        use crate::VvcAiUsageRef::{Cancelled, Detail, Omitted};
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::AiUsageRestrictionsRequest)
+        ) {
+            return None;
+        }
+        self.signal_at(
+            offset,
+            |list| match list.omitted_signal(offset)? {
+                PictureSignal::AiUsage(signal) => Some(signal.map_or(Cancelled, Omitted)),
+                _ => None,
+            },
+            |data| match data {
+                SeiData::Codec(VvcSeiPayload::AiUsageRestrictionsRequest(info)) => {
+                    Some(info.as_ref().map_or(Cancelled, Detail))
+                }
+                _ => None,
+            },
+        )
     }
 
     /// H.274 §8.40. Image metadata at a logical payload offset returned by

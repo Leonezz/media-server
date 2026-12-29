@@ -176,6 +176,10 @@ pub struct VvcOutputBatch<T> {
     /// source to inspect individual items, including reserved type codes.
     /// No external resources are accessed or profiles applied.
     pub image_format_metadata: Vec<VvcDisplayOutput<T, codec_h26x::VvcImageFormatSummary>>,
+    /// H.274 §8.38.2. Direct and scalable-nested requests in output order.
+    /// These declarations do not establish permissions. Post-processing
+    /// chains and processing-order-nested requests are outside this view.
+    pub ai_usage_restrictions: Vec<VvcDisplayOutput<T, codec_h26x::VvcAiUsageSummary>>,
     /// Preview corrections only. Apply in arrival order, initially allowing
     /// the VUI. These changes neither issue a display nor commit metadata.
     pub vui_colour_changes: Vec<VvcVuiColourChange<T>>,
@@ -239,6 +243,7 @@ impl<T> VvcOutputBatch<T> {
             omnidirectional: Vec::new(),
             modality: Vec::new(),
             image_format_metadata: Vec::new(),
+            ai_usage_restrictions: Vec::new(),
             vui_colour_changes: Vec::new(),
             display_orientation: Vec::new(),
             phase_indication: Vec::new(),

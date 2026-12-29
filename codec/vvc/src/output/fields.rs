@@ -10,9 +10,9 @@ use crate::{
     access::{TransformGroup, VvcColourTransformUpdate, VvcColourVolumeStatus},
 };
 use codec_h26x::{
-    VvcConstituentFrame, VvcContentColourVolume, VvcDisplayOrientation, VvcFieldInfo,
-    VvcFramePacking, VvcImageFormatSummary, VvcModalityInfo, VvcPackingId, VvcSampleAspectRatio,
-    VvcSourcePictureTiming, VvcStereoViews,
+    VvcAiUsageSummary, VvcConstituentFrame, VvcContentColourVolume, VvcDisplayOrientation,
+    VvcFieldInfo, VvcFramePacking, VvcImageFormatSummary, VvcModalityInfo, VvcPackingId,
+    VvcSampleAspectRatio, VvcSourcePictureTiming, VvcStereoViews,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +127,19 @@ impl<T: Copy, S: Copy> Persistent<T, VvcDisplayState<S>> {
             VvcDisplayState::Cancelled => false,
             VvcDisplayState::Unknown => uncertain,
         })
+    }
+
+    fn display_scoped(
+        &mut self,
+        id: T,
+        local: Option<(usize, u32, VvcDisplayState<S>)>,
+        partial_persistent: bool,
+        flag: impl FnOnce(S) -> bool,
+        output: &mut Vec<VvcDisplayOutput<T, S>>,
+    ) {
+        if let Some((source, state)) = self.release_scoped(id, local, partial_persistent, flag) {
+            output.push(VvcDisplayOutput { id, source, state });
+        }
     }
 
     fn display(
@@ -287,6 +300,7 @@ struct Clvs<T> {
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
     modality: Persistent<T, VvcDisplayState<VvcModalityInfo>>,
     image_format: Persistent<T, VvcDisplayState<VvcImageFormatSummary>>,
+    ai_usage: Persistent<T, VvcDisplayState<VvcAiUsageSummary>>,
     orientation: Persistent<T, VvcDisplayState<VvcDisplayOrientation>>,
     phase: Option<phase::History<T>>,
     optimization: Persistent<T, VvcDisplayState<codec_h26x::VvcEncoderOptimizationInfo>>,
@@ -310,8 +324,10 @@ pub(super) struct Queued {
     source_timing_excluded: bool,
     modality: Option<(usize, u32, VvcDisplayState<VvcModalityInfo>)>,
     image_format: Option<(usize, u32, VvcDisplayState<VvcImageFormatSummary>)>,
+    ai_usage: Option<(usize, u32, VvcDisplayState<VvcAiUsageSummary>)>,
     partial_modality_persistent: bool,
     partial_image_format_persistent: bool,
+    partial_ai_usage_persistent: bool,
     orientation: Option<(usize, u32, VvcDisplayState<VvcDisplayOrientation>)>,
     phase: phase::Queued,
     optimization: Option<crate::access::OptimizationInput>,
@@ -430,6 +446,7 @@ impl<T: Copy> Histories<T> {
                     source_timing: Persistent(None),
                     modality: Persistent(None),
                     image_format: Persistent(None),
+                    ai_usage: Persistent(None),
                     orientation: Persistent(None),
                     phase: None,
                     optimization: Persistent(None),
@@ -455,8 +472,10 @@ impl<T: Copy> Histories<T> {
             source_timing_excluded: input.source_timing_excluded,
             modality: input.modality.map(VvcDisplayState::capture),
             image_format: input.image_format.map(VvcDisplayState::capture),
+            ai_usage: input.ai_usage.map(VvcDisplayState::capture),
             partial_modality_persistent: input.partial_modality_persistent,
             partial_image_format_persistent: input.partial_image_format_persistent,
+            partial_ai_usage_persistent: input.partial_ai_usage_persistent,
             orientation: input.orientation.map(VvcDisplayState::capture),
             phase: phase::Queued::capture(input),
             optimization: input.optimization,
@@ -483,8 +502,10 @@ impl<T: Copy> Histories<T> {
             source_timing,
             source_timing_excluded,
             modality,
+            ai_usage,
             image_format,
             partial_modality_persistent,
+            partial_ai_usage_persistent,
             partial_image_format_persistent,
             orientation,
             phase,
@@ -539,16 +560,20 @@ impl<T: Copy> Histories<T> {
                 .push(VvcAlphaOutput { id, source, state });
         }
 
-        if let Some((source, state)) = clvs.image_format.release_scoped(
+        clvs.ai_usage.display_scoped(
+            id,
+            ai_usage,
+            partial_ai_usage_persistent,
+            |info| info.persistent,
+            &mut batch.ai_usage_restrictions,
+        );
+        clvs.image_format.display_scoped(
             id,
             image_format,
             partial_image_format_persistent,
             |info| info.persistent,
-        ) {
-            batch
-                .image_format_metadata
-                .push(VvcDisplayOutput { id, source, state });
-        }
+            &mut batch.image_format_metadata,
+        );
 
         let volume_status = if let Some((source, state)) =
             clvs.modality

@@ -11,6 +11,10 @@ pub use vvc::acquisition::{
     VvcCameraExponent, VvcExtrinsicParameters, VvcExtrinsicRow, VvcExtrinsicView,
     VvcIntrinsicParameters, VvcIntrinsicView, VvcMultiviewAcquisitionInfo, VvcRotationElement,
 };
+pub use vvc::ai_usage::{
+    VvcAiRestriction, VvcAiUsageContext, VvcAiUsageEntry, VvcAiUsageRef,
+    VvcAiUsageRestrictionsRequest, VvcAiUsageSummary,
+};
 pub use vvc::annotated_regions::{
     VvcAnnotatedRegions, VvcAnnotatedRegionsRef, VvcRegionBox, VvcRegionBoxUpdate,
     VvcRegionChanges, VvcRegionFormat, VvcRegionLabel, VvcRegionLabels, VvcRegionObject,

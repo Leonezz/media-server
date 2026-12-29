@@ -3,7 +3,7 @@
 use super::{MaskInput, OptimizationInput, SdiBinding, Source, bit};
 use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
 use codec_h26x::{
-    SeiPayload, VvcAlphaSignal, VvcAlternativeTransfer, VvcAnnotatedRegionsRef,
+    SeiPayload, VvcAiUsageSummary, VvcAlphaSignal, VvcAlternativeTransfer, VvcAnnotatedRegionsRef,
     VvcDisplayOrientation, VvcDisplayUpdate, VvcEncoderOptimizationInfo, VvcFilmGrainSignal,
     VvcImageFormatSummary, VvcModalityInfo, VvcSampleAspectRatio, VvcSeiMessages, VvcSeiPayload,
     VvcShutterInterval, VvcSourcePictureTiming,
@@ -39,8 +39,10 @@ pub(crate) struct OutputSignals<'a> {
     pub grain: Local<VvcFilmGrainSignal>,
     pub modality: Local<VvcDisplayUpdate<VvcModalityInfo>>,
     pub image_format: Local<VvcDisplayUpdate<VvcImageFormatSummary>>,
+    pub ai_usage: Local<VvcDisplayUpdate<VvcAiUsageSummary>>,
     pub partial_modality_persistent: bool,
     pub partial_image_format_persistent: bool,
+    pub partial_ai_usage_persistent: bool,
     pub orientation: Local<VvcDisplayUpdate<VvcDisplayOrientation>>,
     pub phase: Local<codec_h26x::VvcPhaseIndication>,
     pub optimization: Option<OptimizationInput>,
@@ -77,8 +79,10 @@ pub(in crate::access) struct PictureTargets {
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) modality: Targets<VvcDisplayUpdate<VvcModalityInfo>>,
     pub(in crate::access) image_format: Targets<VvcDisplayUpdate<VvcImageFormatSummary>>,
+    pub(in crate::access) ai_usage: Targets<VvcDisplayUpdate<VvcAiUsageSummary>>,
     partial_modality_persistent: u64,
     partial_image_format_persistent: u64,
+    partial_ai_usage_persistent: u64,
     pub(in crate::access) orientation: Targets<VvcDisplayUpdate<VvcDisplayOrientation>>,
     pub(in crate::access) phase: Targets<codec_h26x::VvcPhaseIndication>,
     pub(in crate::access) optimization: Targets<VvcDisplayUpdate<VvcEncoderOptimizationInfo>>,
@@ -115,8 +119,10 @@ impl PictureTargets {
             grain: Targets::new(present),
             modality: Targets::new(present),
             image_format: Targets::new(present),
+            ai_usage: Targets::new(present),
             partial_modality_persistent: 0,
             partial_image_format_persistent: 0,
+            partial_ai_usage_persistent: 0,
             orientation: Targets::new(present),
             phase: Targets::new(present),
             optimization: Targets::new(present),
@@ -154,6 +160,7 @@ impl PictureTargets {
             + self.grain.retained_heap_bytes()
             + self.modality.retained_heap_bytes()
             + self.image_format.retained_heap_bytes()
+            + self.ai_usage.retained_heap_bytes()
             + self.orientation.retained_heap_bytes()
             + self.phase.retained_heap_bytes()
             + self.optimization.retained_heap_bytes()
@@ -189,6 +196,23 @@ impl PictureTargets {
             update,
             &mut self.partial_modality_persistent,
             |info| info.mi_modality_info_persistence_flag,
+        );
+    }
+
+    pub(super) fn add_ai_usage(
+        &mut self,
+        layers: u64,
+        whole: u64,
+        source: Source,
+        update: VvcDisplayUpdate<VvcAiUsageSummary>,
+    ) {
+        self.ai_usage.insert_scoped(
+            layers,
+            whole,
+            source,
+            update,
+            &mut self.partial_ai_usage_persistent,
+            |info| info.persistent,
         );
     }
 
@@ -280,8 +304,10 @@ impl PictureTargets {
             grain: self.grain.local(layer),
             modality: self.modality.local(layer),
             image_format: self.image_format.local(layer),
+            ai_usage: self.ai_usage.local(layer),
             partial_modality_persistent: self.partial_modality_persistent & bit(layer) != 0,
             partial_image_format_persistent: self.partial_image_format_persistent & bit(layer) != 0,
+            partial_ai_usage_persistent: self.partial_ai_usage_persistent & bit(layer) != 0,
             orientation: self.orientation.local(layer),
             phase: self.phase.local(layer),
             optimization: Some(self.optimization_input(picture)),

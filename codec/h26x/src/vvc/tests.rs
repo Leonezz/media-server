@@ -1,4 +1,5 @@
 mod acquisition;
+mod ai_usage;
 mod annotated_regions;
 mod colour_transform;
 mod depth;

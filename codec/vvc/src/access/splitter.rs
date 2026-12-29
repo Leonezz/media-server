@@ -265,6 +265,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn image_format_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.image_format.source(layer, true)
     }
+    /// Local AI usage restrictions request, including cancellation and partial scope.
+    /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
+    pub fn ai_usage_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.ai_usage.source(layer, true)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {

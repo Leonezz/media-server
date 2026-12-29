@@ -14,6 +14,8 @@ const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
 pub(super) mod acquisition;
 use acquisition::VvcMultiviewAcquisitionInfo;
+pub(super) mod ai_usage;
+use ai_usage::VvcAiUsageRestrictionsRequest;
 pub(super) mod annotated_regions;
 use annotated_regions::VvcAnnotatedRegions;
 pub(super) mod colour_transform;
@@ -414,6 +416,8 @@ pub enum VvcSeiPayload {
     /// None cancels the previously persistent modality information.
     ModalityInfo(Option<VvcModalityInfo>),
     TextDescriptionInfo(VvcTextDescriptionInfo),
+    /// None cancels the previous AI usage restrictions request.
+    AiUsageRestrictionsRequest(Option<VvcAiUsageRestrictionsRequest>),
     /// None cancels previous image format metadata in output order.
     ImageFormatMetadata(Option<VvcImageFormatMetadata>),
     ExtendedDrap(VvcExtendedDrap),
@@ -469,6 +473,9 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::AnnotatedRegions(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(info)) => info.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::AiUsageRestrictionsRequest(Some(request))) => {
+            size_of_val(request.restrictions.as_ref())
+        }
         SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
@@ -650,7 +657,6 @@ impl VvcSei {
             (Suffix, 222) => "digitally_signed_content_verification",
             (Suffix, 223) => "generative_face_video",
             (Suffix, 224) => "generative_enhancement_face_video",
-            (Prefix, 225) => "ai_usage_restrictions_request",
             (Prefix, 226) => "packed_regions_info",
             (Prefix, VvcImageFormatMetadata::PAYLOAD_TYPE) => {
                 return VvcPayloadSyntax::ImageFormatMetadata;
@@ -961,6 +967,7 @@ prefix_syntax! {
     ScalabilityDimensionInfo = 208 => VvcScalabilityDimensionInfo;
     PhaseIndication = 212 => VvcPhaseIndication;
     ModalityInfo = 218 => VvcModalityInfo;
+    AiUsageRestrictionsRequest = 225 => VvcAiUsageRestrictionsRequest;
 }
 
 #[cfg(test)]

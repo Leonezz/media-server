@@ -6,6 +6,7 @@ use crate::{
 use bytes::Bytes;
 use wire_codec::WireDecode;
 
+mod ai_usage;
 mod alpha;
 mod display;
 mod drap;
