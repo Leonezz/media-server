@@ -346,6 +346,8 @@ fn pvc_trailing_codes_are_self_delimiting_and_limit_the_next_split() {
         };
         assert_eq!((grid.bs_var_len_hf, grid.end()), (code, end));
         span(&t, "sbr_grid[0].bs_var_len_hf", 44, 44 + width);
+        assert_eq!(timing(&frame).grids[0].envelope_count(), 1);
+        assert!(timing(&frame).coding[0].envelope().is_empty());
         assert_eq!(timing(&frame).coding[0].noise(), &[false]);
         assert_eq!(frame.tail(), 44 + width..48);
     }
@@ -360,6 +362,7 @@ fn pvc_trailing_codes_are_self_delimiting_and_limit_the_next_split() {
         (Some(3), 4, 18)
     );
     assert!(timing(&frame).coding[0].envelope().is_empty());
+    assert_eq!(timing(&frame).grids[0].envelope_count(), 2);
     assert_eq!(timing(&frame).coding[0].noise(), &[true, true]);
     span(&t, "sbr_dtdf[0].noise[0].bs_df_noise", 31, 32);
     let cfg = UsacConfig::decode_exact(PVC).unwrap();

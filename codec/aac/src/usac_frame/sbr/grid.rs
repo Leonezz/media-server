@@ -116,7 +116,9 @@ impl PvcGrid {
         })
     }
 
-    fn noise_floors(&self) -> usize {
+    /// ISO/IEC 23003-3 §7.5.1.4. PVC uses the same borders for the
+    /// envelope and noise grids (L_Q = L_E).
+    pub fn envelope_count(&self) -> usize {
         1 + usize::from(self.bs_noise_position != 0)
     }
 
@@ -142,14 +144,16 @@ impl SbrGrid {
     fn layout(&self) -> DifferentialLayout {
         match self {
             Self::Envelope(g) => DifferentialLayout::Envelopes(g.high_resolution().len()),
-            Self::Pvc(p) => DifferentialLayout::Pvc(p.noise_floors()),
+            Self::Pvc(p) => DifferentialLayout::Pvc(p.envelope_count()),
         }
     }
 
+    /// Effective envelope count (L_E), including PVC. In PVC the
+    /// conventional envelope direction list is empty even when L_E is two.
     pub fn envelope_count(&self) -> usize {
         match self {
             Self::Envelope(g) => g.high_resolution().len(),
-            Self::Pvc(p) => p.noise_floors(),
+            Self::Pvc(p) => p.envelope_count(),
         }
     }
 }

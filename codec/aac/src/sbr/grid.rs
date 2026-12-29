@@ -6,7 +6,8 @@ use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
 const MAX_RELATIVE: usize = 3;
 const MAX_VARIABLE: usize = 5;
-const MAX_AAC_FIXED: usize = 4;
+#[cfg(feature = "decode")]
+pub(crate) const MAX_AAC_FIXED: usize = 4;
 pub(super) const MAX_FIXED: usize = 8;
 pub(crate) const USAC_SLOTS: u8 = 16;
 
@@ -51,15 +52,15 @@ pub(crate) enum GridFormat {
     Usac,
 }
 
-impl GridFormat {
-    pub(crate) fn fixed_exponent<R: SbrInput>(
-        self,
+impl EnvelopeGrid {
+    pub(crate) fn read_fixed_exponent<R: SbrInput>(
         b: &mut impl BitCursor,
         r: &mut R,
+        max_envelopes: usize,
     ) -> Result<u8, R::Error> {
         let f = &EnvelopeGrid::F;
         let exponent = r.number(b, f.bs_num_env, 2)?;
-        if !matches!(self, Self::Usac) && 1_usize << exponent > MAX_AAC_FIXED {
+        if 1_usize << exponent > max_envelopes {
             return Err(r.invalid(
                 b,
                 f.bs_num_env,
@@ -215,10 +216,10 @@ impl EnvelopeGrid {
         format: GridFormat,
     ) -> Result<Self, R::Error> {
         let f = &Self::F;
-        let slots = match format {
+        let (slots, max_fixed) = match format {
             #[cfg(feature = "decode")]
-            GridFormat::Aac { slots } => slots,
-            GridFormat::Usac => USAC_SLOTS,
+            GridFormat::Aac { slots } => (slots, MAX_AAC_FIXED),
+            GridFormat::Usac => (USAC_SLOTS, MAX_FIXED),
         };
         let raw = r.number(b, f.bs_frame_class, 2)?;
         let class = FrameClass::try_from(raw)
@@ -237,7 +238,7 @@ impl EnvelopeGrid {
             bs_freq_res: [false; MAX_FIXED],
         };
         if class == FrameClass::FixFix {
-            let exponent = format.fixed_exponent(b, r)?;
+            let exponent = Self::read_fixed_exponent(b, r, max_fixed)?;
             grid.bs_num_env = Some(exponent);
             grid.bs_freq_res[..1 << exponent].fill(r.flag(b, f.bs_freq_res)?);
         } else {
@@ -287,6 +288,7 @@ impl EnvelopeGrid {
                         b,
                         field,
                         2,
+                        // AAC diagnostics report analysis QMF slots. USAC uses the field span.
                         2 * distance,
                         "overlapping SBR envelope borders",
                     ));

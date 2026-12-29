@@ -1,6 +1,6 @@
 //! SBR time grids (Table 4.69) expressed in analysis QMF time slots.
 
-use crate::sbr::{EnvelopeGrid, FrameClass, GridFormat, SbrInput, fixed_borders};
+use crate::sbr::{EnvelopeGrid, FrameClass, GridFormat, MAX_AAC_FIXED, SbrInput, fixed_borders};
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 use super::{DecodeError, Input};
@@ -155,7 +155,7 @@ impl Grid {
             return Self::low_delay_transient(b, r, slots, coarse);
         }
         let f = &EnvelopeGrid::F;
-        let exponent = GridFormat::Aac { slots: slots as u8 }.fixed_exponent(b, r)?;
+        let exponent = EnvelopeGrid::read_fixed_exponent(b, r, MAX_AAC_FIXED)?;
         let count = 1 << exponent;
         let bs_amp_res = (count == 1)
             .then(|| r.flag(b, LowDelayGrid::F.bs_amp_res))

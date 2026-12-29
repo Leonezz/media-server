@@ -2,10 +2,10 @@
 //! This module does not depend on either synthesis or a playback feature.
 mod grid;
 
-#[cfg(feature = "decode")]
-pub(crate) use grid::fixed_borders;
 pub use grid::{EnvelopeGrid, FrameClass};
 pub(crate) use grid::{GridFormat, USAC_SLOTS};
+#[cfg(feature = "decode")]
+pub(crate) use grid::{MAX_AAC_FIXED, fixed_borders};
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireSchema};
 
 /// The AAC decoder enforces a FIL-local bound and tracks offsets for
