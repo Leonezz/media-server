@@ -1,33 +1,17 @@
 //! Private header views for the pinned oxideav-h266 decoder. The access-unit
 //! parser owns all syntax and supplies logical RBSP boundaries. Apply
-//! only required inference fixes in source order, before either decoder.
+//! only required inference fixes in source order, before reconstruction.
 //! Coded subsets and wire inspection always use the original NALs.
 use std::borrow::Cow;
 
-use bytes::{Bytes, BytesMut};
 use wire_codec::{
-    BitRead, BitWrite, MsbBitWriter, RbspBitCursor, RbspByteCursor, WireEncode,
-    ebsp::{escape_rbsp_to_ebsp_into, unescape_ebsp_to_rbsp},
+    BitRead, BitWrite, MsbBitWriter, RbspBitCursor, RbspByteCursor,
+    ebsp::unescape_ebsp_to_rbsp,
     inspect::{OwnedRbspBitReader, TracedBitSource},
 };
 
 use super::{CodedPicture, deblocking};
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType};
-
-pub(super) fn encode<T>(
-    au: &CodedPicture<'_, T>,
-    nal: &VvcNalUnit,
-    slice: usize,
-) -> VvcCodecResult<Bytes> {
-    let Some((header, data)) = rewrite(au, nal, slice)? else {
-        return nal.encode_to_bytes();
-    };
-    let mut out = BytesMut::with_capacity(nal.encoded_len());
-    out.extend_from_slice(&nal.header().to_bytes()?);
-    escape_rbsp_to_ebsp_into(&header, &mut out);
-    out.extend_from_slice(data);
-    Ok(out.freeze())
-}
 
 pub(super) fn rbsp<'a, T>(
     au: &CodedPicture<'_, T>,

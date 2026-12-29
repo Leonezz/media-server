@@ -26,6 +26,8 @@ mod refresh;
 mod rpr;
 #[path = "decode/slices.rs"]
 mod slices;
+#[path = "decode/subpictures.rs"]
+mod subpictures;
 
 const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
 // Generated with VVenC 1.14.0, --preset faster -t 1 --qp 28 -r 30,
@@ -44,6 +46,33 @@ fn assemble(bytes: &[u8]) -> Vec<VvcAccessUnit> {
     }
     units.extend(parser.finish().unwrap());
     units
+}
+
+// DecoderApp output in POC order, one byte per sample. Compare the
+// original per-picture DPH on each plane as well as the raw sequence.
+fn reference_output(bytes: &[u8], count: usize, expected: &str) -> Vec<Picture> {
+    let mut pictures = blocks::alongside(bytes, 512 * 1024);
+    assert_eq!(pictures.len(), count);
+    pictures.sort_by_key(Picture::poc);
+    let mut sum = Sha256::new();
+    for (poc, pic) in pictures.iter().enumerate() {
+        assert_eq!(pic.poc(), poc as i32);
+        assert_eq!(
+            pic.hash_checks().collect::<Vec<_>>(),
+            [HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]
+        );
+        for component in 0..3 {
+            for &value in pic.rows(component).flatten() {
+                sum.update([u8::try_from(value).unwrap()]);
+            }
+        }
+    }
+    assert_eq!(format!("{:x}", sum.finalize()), expected);
+    pictures
 }
 
 fn check(bytes: &[u8], pocs: &[i32], expected: &str) {

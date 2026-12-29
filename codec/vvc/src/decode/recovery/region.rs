@@ -98,7 +98,6 @@ pub(super) fn local_views<T>(
     let local_aps = plan.filters.local_aps(au);
     if (crossing && !require_tiles)
         || !allowed
-        || decode::walker_sequence(config).is_err()
         || seq.sps_ibc_enabled_flag
         || (plan.filters != FilterPlan::DirectColumns && !decode::supports_local_filters(au))
         || slices.iter().any(|sh| {

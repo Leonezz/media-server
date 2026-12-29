@@ -657,7 +657,7 @@ impl VvcPictureParameters {
         }
     }
 
-    pub(super) fn slice_range(
+    pub(crate) fn slice_range(
         &self,
         layout: &VvcSubpictureLayout,
         id: u16,

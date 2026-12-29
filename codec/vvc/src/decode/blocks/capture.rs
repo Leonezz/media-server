@@ -22,7 +22,7 @@ use crate::{
         DecodeError, RowSyntax, backend, check_rows, deblocking, large_intra_tree,
         recovery::{Rows, decode_ctu},
         rpr::{ColumnScale, Projection, Sampler, TransformUnit, max_tb_size},
-        slice_alf, slice_lmcs, slice_sao, walker_sequence,
+        slice_alf, slice_lmcs, slice_sao,
     },
     output::{VvcReferenceSource, VvcSliceReferences},
 };
@@ -110,7 +110,6 @@ fn check_traversal<T>(
     native: bool,
 ) -> Result<()> {
     let config = au.config();
-    walker_sequence(config).map_err(BlockMapError::Unsupported)?;
     let layout = walker.layout();
     let sh = walker.slice_header();
     if !native {
@@ -212,13 +211,13 @@ impl Capture {
                 // settings of every slice, including inherited PH/PPS values.
                 let config = au.config();
                 if config.is_independent_layer()
-                    && config.sequence().subpictures.is_none()
                     && !config.picture().pps_ref_wraparound_enabled_flag
                     && au
                         .slices()
                         .iter()
                         .all(|sh| !slice_lmcs(au, sh) && !slice_sao(au, sh) && !slice_alf(au, sh))
                 {
+                    builder.bind_subpictures(au)?;
                     // Use the active SPS. The backend also gives its
                     // monochrome placeholder planes a 2x2 footprint.
                     builder.uni_format =

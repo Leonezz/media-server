@@ -1,6 +1,6 @@
-//! Pixel references for a cold GDR (H.266 V4 §§8.3.2–4) and CU observation.
-//! The stream decoder cannot accept unavailable references. Drive the same
-//! CTU walker with the active lists and POCs already resolved by the codec.
+//! Reference picture storage and reconstruction (H.266 V4 §§8.3.2–4).
+//! All slices use the active lists and POCs resolved by the output-order
+//! process. Optional CU recording never changes the reference picture set.
 mod region;
 mod rows;
 mod tiles;
@@ -264,9 +264,7 @@ impl Recovery {
         // Native prediction (including optical flow) also consumes
         // each tile's terminating bin. If independent tile traversal
         // fits the same limits, map requests cannot select that reader.
-        let native_tiles = plan.path == super::DecodePath::REQUIRED_WALKER
-            && slices.len() == 1
-            && config.picture().tile_count() > 1;
+        let native_tiles = slices.len() == 1 && config.picture().tile_count() > 1;
         let local = if require_tiles || native_tiles {
             region::local_views(au, &layout, &scan, &slices, plan, require_tiles)?
         } else {
@@ -316,8 +314,7 @@ impl Recovery {
         // §7.3.2.15. Even a single entropy subset needs a stop bit,
         // zero alignment and whole rbsp_cabac_zero_words. Reuse the
         // final arithmetic position without restarting the walker.
-        let single = plan.path == super::DecodePath::REQUIRED_WALKER
-            && slices.len() == 1
+        let single = slices.len() == 1
             && config.picture().tile_count() == 1
             && (!sps.sps_entropy_coding_sync_enabled_flag || layout.pic_height_in_ctbs_y == 1);
         // One source NAL per slice. A WPP entry never counts the
@@ -582,7 +579,7 @@ impl Recovery {
             if let Some(data) = &mut tiles {
                 let last_row = row_layout.unwrap_or(layout).pic_height_in_ctbs_y - 1;
                 data.finish_region(last_row, consumed)?;
-            } else if plan.path == super::DecodePath::REQUIRED_WALKER {
+            } else {
                 tiles::finish_slice(i, sh, consumed)?;
             }
             if let Some(work) = &mut scratch {
@@ -803,12 +800,31 @@ fn parse_headers<T>(
             )
             .map_err(backend)?;
             let slice = &au.slices()[slices.len()];
+            // The backend clips motion by CurrSubpicIdx, not by the signalled ID.
+            // Check both before it samples a reference or filters a boundary.
+            let subpic = if let Some(id) = slice.sh_subpic_id {
+                let config = au.config();
+                let layout = config
+                    .sequence()
+                    .subpictures
+                    .as_ref()
+                    .ok_or(DecodeError::InconsistentPicture)?;
+                config
+                    .picture()
+                    .slice_range(layout, id)
+                    .ok_or(DecodeError::InconsistentPicture)?
+                    .0
+            } else {
+                0
+            };
             let kind = match slice.slice_type() {
                 VvcSliceType::I => SliceType::I,
                 VvcSliceType::P => SliceType::P,
                 VvcSliceType::B => SliceType::B,
             };
             if sh.sh_slice_type != kind
+                || sh.sh_subpic_id != slice.sh_subpic_id.map(u32::from)
+                || sh.curr_subpic_idx as usize != subpic
                 || sh.pic_level_slice_idx != slice.picture_address()
                 || sh.sh_qp_delta != slice.controls.sh_qp_delta.unwrap_or_default()
                 || sh.sh_cu_chroma_qp_offset_enabled_flag

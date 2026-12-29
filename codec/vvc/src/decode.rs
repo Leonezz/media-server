@@ -9,10 +9,7 @@ use std::{
 };
 
 #[cfg(feature = "decode")]
-use oxideav_h266::{
-    reconstruct::PictureBuffer,
-    stream::{DecodedPicture, StreamDecoder},
-};
+use oxideav_h266::reconstruct::PictureBuffer;
 
 #[cfg(feature = "decode")]
 mod blocks;
@@ -39,7 +36,7 @@ pub use blocks::{
 pub use hash::{HashCheck, HashError, HashMethod};
 
 use crate::{
-    VvcAccessUnit, VvcChromaFormat, VvcCodecError, VvcConfig, VvcNaluType, VvcRandomAccess,
+    VvcAccessUnit, VvcChromaFormat, VvcCodecError, VvcConfig,
     access::{CodedPicture, MAX_DPB_PICTURES, VvcPictureHeader, VvcSliceHeader},
     output::{
         VvcOutputBatch, VvcPictureOutput, VvcReferenceBinding, VvcReferenceSource,
@@ -170,26 +167,14 @@ impl SampleCount {
     }
 }
 
-/// Reference capabilities of one continuous software replay. This mirrors
-/// backend selection without retaining pictures or linking the decoder.
+/// Check the same slice and reference plan as one continuous software
+/// replay, without retaining pictures or linking the decoder.
 /// Parameter availability and the suffix APS origins belong to the caller.
 /// Decisions requiring decoded coefficients, motion or filter results
 /// remain with the pixel decoder.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct DecodeSupport(Option<DecodePath>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodePath {
-    Stream,
-    Walker(WalkerMode),
-}
-
-// A PPS can start using tiles after refresh. A walker selected solely
-// to observe CUs cannot impose extra syntax or reference checks then.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WalkerMode {
-    Required,
-    Observation,
+pub struct DecodeSupport {
+    synchronized: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,7 +194,6 @@ impl ReferenceShift {
 }
 
 struct DecodePlan {
-    path: DecodePath,
     sampling: Sampling,
     filters: FilterPlan,
 }
@@ -294,29 +278,23 @@ impl DecodeSupport {
         au: &VvcAccessUnit<S>,
         batch: &VvcOutputBatch<T>,
     ) -> Result<(), DecodeError> {
-        let previous = self.0.take();
-        self.0 = Some(DecodePath::select(previous, &au.coded_picture(), batch, false)?.path);
+        if !std::mem::take(&mut self.synchronized) && !batch.reset {
+            return Err(DecodeError::MissingReference);
+        }
+        DecodePlan::select(&au.coded_picture(), batch)?;
+        self.synchronized = true;
         Ok(())
     }
 }
 
-/// Pick the DPB owner at refresh, before the first request
-/// for block evidence or a reference under a different scaling window.
-fn walker_sequence(config: &VvcConfig) -> Result<(), &'static str> {
-    let seq = config.sequence();
-    if config.is_independent_layer() && seq.sps_inter_layer_prediction_enabled_flag == Some(true) {
-        Err("inter-layer prediction")
-    } else if seq.subpictures.is_some() {
-        Err("subpicture boundaries")
-    } else {
-        Ok(())
-    }
-}
-
-fn chroma_bdpcm(config: &VvcConfig) -> bool {
-    let seq = config.sequence();
-    seq.sps_bdpcm_enabled_flag == Some(true)
-        && seq.prefix.sps_chroma_format_idc != VvcChromaFormat::Monochrome
+// A subpicture can have its own motion clipping and filter boundary.
+// Keep all its slices in the native, picture-wide CTU traversal.
+fn multiple_subpictures(config: &VvcConfig) -> bool {
+    config
+        .sequence()
+        .subpictures
+        .as_ref()
+        .is_some_and(|layout| layout.regions.len() > 1)
 }
 
 #[cfg(feature = "decode")]
@@ -387,6 +365,7 @@ fn tiled_transforms(config: &VvcConfig) -> bool {
 // §§7.3.11.3, 7.3.11.9. Joint-tree CUs may span four 64x64
 // transform blocks. Even a dual-tree I picture may be followed by
 // a P or B slice using an intra CU of that size.
+#[cfg(feature = "decode")]
 fn large_intra_tree(config: &VvcConfig) -> bool {
     let sps = config.sequence();
     row_tools_supported(config)
@@ -398,22 +377,6 @@ fn large_intra_tree(config: &VvcConfig) -> bool {
 
 fn row_tools_supported(config: &VvcConfig) -> bool {
     config.is_independent_layer() && !config.sequence().sps_palette_enabled_flag
-}
-
-// Fix the DPB owner at refresh. A later PPS or slice can change the
-// active tile grid, QP controls, SAO and ALF flags within this sequence.
-fn intra_row_sequence(config: &VvcConfig) -> bool {
-    let seq = config.sequence();
-    let ctu = 1 << (5 + seq.prefix.sps_log2_ctu_size_minus5);
-    let wpp = seq
-        .prefix
-        .sample_format
-        .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag);
-    (tiled_transforms(config)
-        || seq.sps_alf_enabled_flag
-        || ((wpp || seq.sps_sao_enabled_flag)
-            && seq.prefix.sps_pic_height_max_in_luma_samples > ctu))
-        && native_row_tools(config)
 }
 
 fn native_row_tools(config: &VvcConfig) -> bool {
@@ -495,7 +458,6 @@ fn native_filter_rows<S>(au: &CodedPicture<'_, S>) -> bool {
     let tiled = tiled_transforms(config);
     config.picture().tile_count() == 1
         && row_tools_supported(config)
-        && (intra || walker_sequence(config).is_ok())
         && (tiled
             || slice_alf(au, slice)
             || multirow
@@ -537,23 +499,14 @@ fn check_rows<S>(au: &CodedPicture<'_, S>, sao: bool, rows: RowSyntax) -> Result
     Ok(())
 }
 
-impl DecodePath {
-    const REQUIRED_WALKER: Self = Self::Walker(WalkerMode::Required);
-
+impl DecodePlan {
     fn select<S, T>(
-        previous: Option<Self>,
         au: &CodedPicture<'_, S>,
         batch: &VvcOutputBatch<T>,
-        observe: bool,
-    ) -> Result<DecodePlan, DecodeError> {
-        let entries = || {
-            batch
-                .references
-                .iter()
-                .flat_map(|s| s.lists.iter().flatten())
-        };
-        let plan_partitions =
-            !batch.skipped_rasl && (batch.reset || previous == Some(Self::REQUIRED_WALKER));
+    ) -> Result<Self, DecodeError> {
+        // A subsequent PPS may change the slice layout without a DPB
+        // reset. The block-map budget must never select a CABAC reader.
+        let plan_partitions = !batch.skipped_rasl && !multiple_subpictures(au.config());
         let slice_regions =
             plan_partitions && au.slices().len() > 1 && supports_slice_regions(au, batch);
         let tiles = if plan_partitions {
@@ -566,103 +519,54 @@ impl DecodePath {
             .sequence()
             .prefix
             .sps_ref_pic_resampling_enabled_flag;
-        let path = if batch.reset {
-            // An inactive §8.3.4 generated entry can become active later.
-            // Keep the walker for the whole CLVS, including real pictures
-            // referenced after the recovery point.
-            let generated = au.random_access() == VvcRandomAccess::Gdr
-                && entries().any(|e| matches!(e.source, VvcReferenceSource::Generated { .. }));
-            // A fresh stream decoder would have missed this suffix APS.
-            let suffix = previous.filter(|p| {
-                matches!(p, Self::Walker(_))
-                    && au
-                        .config()
-                        .aps()
-                        .iter()
-                        .any(|n| n.header().nal_unit_type == VvcNaluType::SuffixApsNut)
-            });
-            // StreamDecoder cannot change the reference window. Only
-            // opt into the walker for a sequence it can safely retain.
-            let leaves = rpr
-                || au.config().sequence().sps_long_term_ref_pics_flag
-                || tiles.is_some()
-                || intra_row_sequence(au.config())
-                // §7.4.3.5 permits a later PPS to split either an
-                // implicit or an explicit tile without resetting the DPB.
-                // Keep the CABAC owner even for the initial single subset.
-                || (au.config().picture().tile_count() == 1
-                    && (native_row_tools(au.config()) || large_intra_tree(au.config())))
-                || au.slices().len() > 1
-                || chroma_bdpcm(au.config())
-                || au.config().sequence().sps_explicit_mts_inter_enabled_flag == Some(true);
-            let supported = walker_sequence(au.config()).is_ok();
-            if generated || (leaves && supported) {
-                Self::REQUIRED_WALKER
-            } else if let Some(previous) = suffix {
-                previous
-            } else if observe && supported {
-                Self::Walker(WalkerMode::Observation)
-            } else {
-                Self::Stream
-            }
-        } else {
-            previous.ok_or(DecodeError::MissingReference)?
-        };
         let mut sampling = Sampling::Uniform(Vec::new());
         let mut native = false;
         let mut filters = FilterPlan::Picture;
         if !batch.skipped_rasl {
-            for entry in entries().filter(|e| e.active) {
+            for entry in batch
+                .references
+                .iter()
+                .flat_map(|s| s.lists.iter().flatten())
+                .filter(|e| e.active)
+            {
                 match entry.source {
                     VvcReferenceSource::Picture { .. } => {}
                     VvcReferenceSource::Generated { .. }
-                        if path != Self::Stream && batch.output == VvcPictureOutput::Hidden => {}
+                        if batch.output == VvcPictureOutput::Hidden => {}
                     VvcReferenceSource::Generated { .. } | VvcReferenceSource::Missing => {
                         return Err(DecodeError::MissingReference);
                     }
                 }
-                // §§7.4.3.4 and 8.3.2. An active RPR constraint needs
-                // SPS permission. StreamDecoder cannot bind a change
-                // in dimensions or scaling window even if permitted.
-                if (!rpr || path == Self::Stream)
-                    && entry.scale.is_some_and(|scale| scale.constraints_active)
-                {
+                // §§7.4.3.4 and 8.3.2. An active RPR constraint needs SPS permission.
+                if !rpr && entry.scale.is_some_and(|scale| scale.constraints_active) {
                     return Err(DecodeError::Unsupported(
                         "stream reference picture resampling",
                     ));
                 }
-                if path != Self::Stream {
-                    match check_walker_reference(entry, !au.config().is_independent_layer())? {
-                        Prediction::Native => native = true,
-                        Prediction::Resample => {
-                            if !sampling.resamples() {
-                                sampling = Sampling::PerSample(if use_subset_reader(au) {
-                                    RowSyntax::Subsets
-                                } else {
-                                    RowSyntax::Walker
-                                });
-                            }
+                match check_walker_reference(entry, !au.config().is_independent_layer())? {
+                    Prediction::Native => native = true,
+                    Prediction::Resample => {
+                        if !sampling.resamples() {
+                            sampling = Sampling::PerSample(if use_subset_reader(au) {
+                                RowSyntax::Subsets
+                            } else {
+                                RowSyntax::Walker
+                            });
                         }
-                        Prediction::Shift(shift) => {
-                            if let Sampling::Uniform(shifts) = &mut sampling
-                                && !shifts.contains(&shift)
-                            {
-                                if shifts.len() == usize::from(MAX_DPB_PICTURES) {
-                                    return Err(DecodeError::Limit);
-                                }
-                                shifts.push(shift);
+                    }
+                    Prediction::Shift(shift) => {
+                        if let Sampling::Uniform(shifts) = &mut sampling
+                            && !shifts.contains(&shift)
+                        {
+                            if shifts.len() == usize::from(MAX_DPB_PICTURES) {
+                                return Err(DecodeError::Limit);
                             }
+                            shifts.push(shift);
                         }
                     }
                 }
             }
-            filters = deblocking::plan(
-                au,
-                batch,
-                path != Self::Stream,
-                tiles,
-                slice_regions && sampling.resamples(),
-            )?;
+            filters = deblocking::plan(au, batch, tiles, slice_regions && sampling.resamples())?;
         }
         if !matches!(&sampling, Sampling::Uniform(shifts) if shifts.is_empty()) {
             // The walker's wraparound and optical-flow gates apply to
@@ -697,11 +601,7 @@ impl DecodePath {
         {
             check_independent_references(au, batch)?;
         }
-        Ok(DecodePlan {
-            path,
-            sampling,
-            filters,
-        })
+        Ok(Self { sampling, filters })
     }
 }
 
@@ -838,7 +738,6 @@ fn check_inter_traversal<S>(
     reason: &'static str,
     rows: RowSyntax,
 ) -> Result<(), DecodeError> {
-    let config = au.config();
     let [slice] = au.slices() else {
         return Err(DecodeError::Unsupported(
             "multi-slice coding-unit traversal",
@@ -846,8 +745,7 @@ fn check_inter_traversal<S>(
     };
     let sao = slice_sao(au, slice);
     check_rows(au, sao, rows)?;
-    if walker_sequence(config).is_err()
-        || slice.slice_type() == crate::access::VvcSliceType::I
+    if slice.slice_type() == crate::access::VvcSliceType::I
         || (slice_alf(au, slice) && !rows.reads_alf())
     {
         return Err(DecodeError::Unsupported(reason));
@@ -858,7 +756,6 @@ fn check_inter_traversal<S>(
 fn supports_region_tools<S>(au: &CodedPicture<'_, S>, kind: crate::access::VvcSliceType) -> bool {
     let config = au.config();
     single_tree_tb32(config)
-        && walker_sequence(config).is_ok()
         && native_row_tools(config)
         && supports_local_filters(au)
         && (kind == crate::access::VvcSliceType::I
@@ -975,11 +872,7 @@ fn native_tile_plan<S, T>(
 ) -> Result<Option<FilterPlan>, DecodeError> {
     let config = au.config();
     let seq = config.sequence();
-    if !slice_regions
-        && (config.picture().tile_count() == 1
-            || walker_sequence(config).is_err()
-            || !native_row_tools(config))
-    {
+    if !slice_regions && (config.picture().tile_count() == 1 || !native_row_tools(config)) {
         return Ok(None);
     }
     let first = &au.slices()[0];
@@ -1347,20 +1240,6 @@ struct Reconstruction {
     blocks: Result<BlockMap, BlockMapError>,
 }
 
-#[cfg(feature = "decode")]
-impl From<DecodedPicture> for Reconstruction {
-    fn from(pic: DecodedPicture) -> Self {
-        Self {
-            poc: pic.poc,
-            bit_depth: pic.bit_depth,
-            chroma_format_idc: pic.chroma_format_idc,
-            crop: pic.crop,
-            frame: Arc::new(pic.frame),
-            blocks: Err(BlockMapError::Disabled),
-        }
-    }
-}
-
 /// Owned reconstruction with the conformance crop applied by the row views.
 /// The backend's decoded picture buffer remains private to the decoder.
 #[cfg(feature = "decode")]
@@ -1471,18 +1350,12 @@ impl Picture {
     }
 }
 
-#[cfg(feature = "decode")]
-enum Backend {
-    Stream(Box<StreamDecoder>),
-    Walker(WalkerMode, recovery::Recovery),
-}
-
 /// One contiguous coded stream. Starting a different assembly branch drops
 /// the previous pixel references even if the two sequences have identical IDs.
 #[cfg(feature = "decode")]
 #[derive(Default)]
 pub struct Decoder {
-    active: Option<Backend>,
+    active: Option<recovery::Recovery>,
     last: Option<VvcAssemblyPosition>,
     suffix: VvcSuffixHistory,
     order: VvcOutputOrder<()>,
@@ -1554,90 +1427,17 @@ impl Decoder {
         if (self.active.is_none() && !au.is_decoding_refresh()) || !self.suffix.advance(au) {
             return Err(DecodeError::MissingReference);
         }
-        let config = au.config();
-        check_limits(config)?;
+        check_limits(au.config())?;
         let batch = self.order.observe(au, ())?;
         let au = &au.coded_picture();
-        let previous = self.active.as_ref().map(|backend| match backend {
-            Backend::Stream(_) => DecodePath::Stream,
-            Backend::Walker(mode, _) => DecodePath::Walker(*mode),
-        });
-        let observe = self.block_budget.is_some_and(|budget| budget != 0);
-        let plan = DecodePath::select(previous, au, &batch, observe)?;
+        let plan = DecodePlan::select(au, &batch)?;
         if batch.reset {
-            match plan.path {
-                DecodePath::Walker(mode) => {
-                    self.active = Some(Backend::Walker(mode, recovery::Recovery::default()))
-                }
-                DecodePath::Stream if matches!(previous, Some(DecodePath::Walker(_))) => {
-                    self.active = None
-                }
-                DecodePath::Stream => {}
-            }
+            self.active = Some(recovery::Recovery::default());
         }
-        let decoder = match self.active.get_or_insert_with(|| {
-            let mut decoder = Box::new(StreamDecoder::new());
-            decoder.set_max_pixels(Some(MAX_LUMA_SAMPLES));
-            decoder.set_threads(1);
-            Backend::Stream(decoder)
-        }) {
-            Backend::Stream(decoder) => decoder,
-            Backend::Walker(_, recovery) => {
-                if batch.skipped_rasl {
-                    return Ok(None);
-                }
-                return recovery.decode(au, &batch, None, &plan, budget).map(Some);
-            }
-        };
-
-        // Inject only the sets selected by the assembler. This also handles
-        // out-of-band configuration and seeks whose original SPS precedes
-        // the refresh. Suffix APS must stay after the picture they accompany.
-        let sets = config
-            .vps()
-            .into_iter()
-            .chain([config.sps(), config.pps()])
-            .chain(config.aps().iter().filter(|n| {
-                n.header().nal_unit_type == VvcNaluType::PrefixApsNut && au.references_aps(n)
-            }));
-        let remaining = au.units().iter().map(|(nal, _)| nal).filter(|nal| {
-            let kind = nal.header().nal_unit_type;
-            !kind.is_unspecified()
-                && (!kind.is_parameter_set() || kind == VvcNaluType::SuffixApsNut)
-        });
-        let mut result = None;
-        let mut multiple = false;
-        let mut receive = |picture| {
-            multiple |= result.replace(picture).is_some();
-        };
-        let mut slice = 0;
-        for nal in sets.chain(remaining) {
-            let data = headers::encode(au, nal, slice)?;
-            slice += usize::from(nal.header().nal_unit_type.is_vcl());
-            decoder.push_nal(&data, &mut receive).map_err(backend)?;
+        let recovery = self.active.as_mut().ok_or(DecodeError::MissingReference)?;
+        if batch.skipped_rasl {
+            return Ok(None);
         }
-        decoder.finish_picture(&mut receive).map_err(backend)?;
-        if multiple {
-            return Err(DecodeError::InconsistentPicture);
-        }
-        match result {
-            None if batch.skipped_rasl => Ok(None),
-            Some(picture) if !batch.skipped_rasl => {
-                let mut picture = Reconstruction::from(picture);
-                if let Some(budget) = budget {
-                    picture.blocks = Err(if budget == 0 {
-                        BlockMapError::BudgetExceeded
-                    } else {
-                        BlockMapError::Unsupported(
-                            walker_sequence(config)
-                                .err()
-                                .unwrap_or("stream backend selected at refresh"),
-                        )
-                    });
-                }
-                Picture::checked(picture, au, batch.poc).map(Some)
-            }
-            _ => Err(DecodeError::InconsistentPicture),
-        }
+        recovery.decode(au, &batch, None, &plan, budget).map(Some)
     }
 }

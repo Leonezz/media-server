@@ -2,10 +2,10 @@
 //! Each leg uses a uniform translation. The picture, CU and point proofs
 //! exclude filter writes, residuals and decoder-side motion refinements.
 use super::{
-    BlockMap, Builder, CodingUnit, InterMotion, Mode, Result, Translation, VvcReferenceSource,
-    reserve,
+    BlockMap, BlockMapError, Builder, CodingUnit, InterMotion, Mode, Rect, Result, Translation,
+    VvcReferenceSource, reserve,
 };
-use crate::{VvcChromaFormat, decode::rpr, output::VvcSliceReferences};
+use crate::{VvcChromaFormat, access::CodedPicture, decode::rpr, output::VvcSliceReferences};
 use oxideav_h266::inter::{
     ExplicitWpParams, ExplicitWpTables, MotionField, blend_bi_hp_into,
     explicit_weighted_sample_pred,
@@ -170,12 +170,12 @@ pub struct UniPrediction {
     pair: bool,
     motion_scale: [i32; 2],
     point: [u32; 2],
-    size: [u32; 2],
+    bounds: Rect,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct UniTap {
-    /// Requested component coordinates before picture-edge extension.
+    /// Requested component coordinates before picture or subpicture edge extension.
     pub requested: (i32, i32),
     pub at: (u32, u32),
     /// Horizontal and vertical Table 27 or 33 entries, including zero weights.
@@ -256,6 +256,62 @@ impl CodingUnit {
 }
 
 impl Builder {
+    // §§7.4.8, 8.5.6.3.2 and 8.5.6.3.4. Clipping precedes
+    // interpolation. In-loop filtering permissions are independent.
+    pub(super) fn bind_subpictures<S>(&mut self, au: &CodedPicture<'_, S>) -> Result<()> {
+        let config = au.config();
+        let Some(layout) = &config.sequence().subpictures else {
+            return Ok(());
+        };
+        if layout.regions.len() <= 1
+            || layout
+                .regions
+                .iter()
+                .all(|r| r.sps_subpic_treated_as_pic_flag == Some(false))
+        {
+            return Ok(());
+        }
+        let count = au.slices().len();
+        let free = self.budget.saturating_sub(self.index.retained_bytes());
+        reserve(&mut self.index.clips, count, count, free)?;
+        for slice in au.slices() {
+            let (index, _) = slice
+                .sh_subpic_id
+                .and_then(|id| config.picture().slice_range(layout, id))
+                .ok_or(BlockMapError::Inconsistent)?;
+            let region = &layout.regions[index];
+            let rect = if region.sps_subpic_treated_as_pic_flag == Some(false) {
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: self.width,
+                    height: self.height,
+                }
+            } else {
+                let [x, y, end_x, end_y] = region.bounds().map(|n| n * self.ctu);
+                let width = end_x
+                    .min(self.width)
+                    .checked_sub(x)
+                    .ok_or(BlockMapError::Inconsistent)?;
+                let height = end_y
+                    .min(self.height)
+                    .checked_sub(y)
+                    .ok_or(BlockMapError::Inconsistent)?;
+                if width == 0 || height == 0 {
+                    return Err(BlockMapError::Inconsistent);
+                }
+                Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            };
+            self.index.clips.push(rect);
+        }
+        Ok(())
+    }
+
     pub(super) fn eligible_planes<R>(
         &mut self,
         unit: &CodingUnit,
@@ -402,6 +458,16 @@ impl BlockMap {
             (UniPlane::Cb | UniPlane::Cr, Eligible::All) => (None, [2 / sw as i32, 2 / sh as i32]),
             _ => return None,
         };
+        let clip = if self.index.clips.is_empty() {
+            Rect {
+                x: 0,
+                y: 0,
+                width: self.coded_width,
+                height: self.coded_height,
+            }
+        } else {
+            *self.index.clips.get(unit.slice_index)?
+        };
         let (mode, lists) = unit.translations()?;
         Some(std::array::from_fn(|list| {
             let motion = lists[list]?;
@@ -424,7 +490,12 @@ impl BlockMap {
                 pair: lists.iter().all(Option::is_some),
                 motion_scale,
                 point: [x, y],
-                size: [self.coded_width / sw, self.coded_height / sh],
+                bounds: Rect {
+                    x: clip.x / sw,
+                    y: clip.y / sh,
+                    width: clip.width.div_ceil(sw),
+                    height: clip.height.div_ceil(sh),
+                },
             })
         }))
     }
@@ -497,10 +568,16 @@ impl UniPrediction {
         if !(8..=16).contains(&self.bit_depth) {
             return None;
         }
-        let [w, h] = self.size;
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = self.bounds;
+        let low = [x as i32, y as i32];
         let limits = [
-            i32::try_from(w.checked_sub(1)?).ok()?,
-            i32::try_from(h.checked_sub(1)?).ok()?,
+            i32::try_from(x.checked_add(width.checked_sub(1)?)?).ok()?,
+            i32::try_from(y.checked_add(height.checked_sub(1)?)?).ok()?,
         ];
         let mv = [
             self.motion.dx_16.checked_mul(self.motion_scale[0])?,
@@ -519,7 +596,7 @@ impl UniPrediction {
         };
         let position = |d: usize, i: usize| {
             let requested = self.point[d] as i32 + integer[d] + i as i32 - origin as i32;
-            let at = requested.clamp(0, limits[d]) as u32;
+            let at = requested.clamp(low[d], limits[d]) as u32;
             (requested, at)
         };
         let mut taps = [[0u16; N]; N];
@@ -599,7 +676,12 @@ mod tests {
                             pair: false,
                             motion_scale,
                             point: [x, y],
-                            size: [9, 7],
+                            bounds: Rect {
+                                x: 0,
+                                y: 0,
+                                width: 9,
+                                height: 7,
+                            },
                         };
                         let mut taps = Vec::new();
                         let prediction = op

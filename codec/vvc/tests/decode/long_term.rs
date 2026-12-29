@@ -4,31 +4,6 @@
 //! each plane and the selected slot from D_BLOCK_STATISTICS_ALL.
 use super::*;
 
-fn reference_output(bytes: &[u8], count: usize, expected: &str) -> Vec<Picture> {
-    let mut pictures = blocks::alongside(bytes, 512 * 1024);
-    assert_eq!(pictures.len(), count);
-    pictures.sort_by_key(Picture::poc);
-    let mut sum = Sha256::new();
-    for (poc, pic) in pictures.iter().enumerate() {
-        assert_eq!(pic.poc(), poc as i32);
-        assert_eq!(
-            pic.hash_checks().collect::<Vec<_>>(),
-            [HashCheck::Compared {
-                method: HashMethod::Md5,
-                y: true,
-                chroma: Some([true, true]),
-            }]
-        );
-        for component in 0..3 {
-            for &value in pic.rows(component).flatten() {
-                sum.update([u8::try_from(value).unwrap()]);
-            }
-        }
-    }
-    assert_eq!(format!("{:x}", sum.finalize()), expected);
-    pictures
-}
-
 fn target(bytes: &[u8], poc: i32, slot: usize) -> VvcReferenceTarget {
     let mut order = VvcOutputOrder::default();
     for au in assemble(bytes) {

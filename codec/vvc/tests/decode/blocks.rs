@@ -44,6 +44,79 @@ pub(super) fn alongside(bytes: &[u8], budget: usize) -> Vec<Picture> {
     }
     pictures
 }
+// VTM 24.0, 128x128 4:2:0 10-bit. POC 2 switches to two slices.
+// One stream changes deblocking offsets (+3, -5), the other uses
+// separate QP subdivisions (P: 2, I: 4). POC 3 returns to PPS 0 and
+// references POC 2. DecoderApp hashes cover all samples in yuv420p10le.
+#[test]
+fn changing_pps_keeps_the_same_dpb_at_every_observation_budget() {
+    check_pps_switch(
+        include_bytes!("../vtm-ibc-pps-switch.vvc"),
+        (185, 105),
+        "988fab3216bf8612a47113154086675328d3d8c31941301fbc84d67df0a55a50",
+    );
+    check_pps_switch(
+        include_bytes!("../vtm-ibc-pps-qp.vvc"),
+        (89, 46),
+        "617a21eaa2226ea59b9a84e4050d9a2267b4461fb49b5d27ae4d174778c95fd1",
+    );
+}
+fn check_pps_switch(bytes: &[u8], changed: (usize, usize), expected: &str) {
+    use super::{DecodeSupport, VvcOutputOrder};
+    let aus = assemble(bytes);
+    assert_eq!(aus.len(), 4);
+    let mut order = VvcOutputOrder::default();
+    let mut support = DecodeSupport::default();
+    for (au, id) in aus.iter().zip([0, 0, 1, 0]) {
+        assert_eq!(au.picture_header().prefix.ph_pic_parameter_set_id, id);
+        assert_eq!(au.slices().len(), if id == 1 { 2 } else { 1 });
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .unwrap();
+    }
+
+    let pictures = alongside(bytes, BUDGET);
+    let mut sum = Sha256::new();
+    for (pic, (cus, ibc)) in pictures
+        .iter()
+        .zip([(40, 23), (113, 53), changed, (93, 59)])
+    {
+        let map = pic.block_map().unwrap();
+        check_index(map);
+        assert_eq!(map.units().len(), cus);
+        assert_eq!(
+            map.units().iter().filter(|u| u.mode == Mode::Ibc).count(),
+            ibc
+        );
+        for c in 0..3 {
+            for &v in pic.rows(c).flatten() {
+                sum.update(v.to_le_bytes());
+            }
+        }
+    }
+    assert_eq!(format!("{:x}", sum.finalize()), expected);
+    for budget in [0, 1, BUDGET] {
+        let mut dec = Decoder::with_block_maps(budget);
+        for (i, au) in aus.iter().enumerate() {
+            let replay = budget == BUDGET && i + 1 < aus.len();
+            let pic = if replay {
+                dec.decode_without_block_map(au)
+            } else {
+                dec.decode(au)
+            }
+            .unwrap()
+            .unwrap();
+            same_picture(&pictures[i], &pic);
+            if replay {
+                assert_eq!(pic.block_map(), Err(BlockMapError::Disabled));
+            } else if budget < BUDGET {
+                assert_eq!(pic.block_map(), Err(BlockMapError::BudgetExceeded));
+            } else {
+                assert_eq!(pic.block_map(), pictures[i].block_map());
+            }
+        }
+    }
+}
 
 // Generated independently with VTM 24.0 DecoderApp --TraceFile=blocks.stats
 // --TraceRule=D_BLOCK_STATISTICS_ALL:poc>=0. Hash x and y as little-endian
@@ -3038,7 +3111,7 @@ fn intra_rows_keep_cabac_and_pixels_independent_of_observation() {
 }
 
 #[test]
-fn native_tiled_intra_captures_ibc_and_bdpcm_coding_units() {
+fn tiled_intra_with_ibc_or_bdpcm_stays_on_native_dispatch() {
     // VTM 24.0, 176x80 CTU64 and 104x88 CTU32. Each SPS enables
     // one of the two tools excluded from separate intra traversal.
     for (bytes, ibc, digest) in [

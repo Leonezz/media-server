@@ -23,7 +23,7 @@ pub struct VvcSubpicture {
 
 impl VvcSubpicture {
     /// Left, top, right and bottom CTU bounds, with exclusive end positions.
-    pub(super) fn bounds(&self) -> [u32; 4] {
+    pub(crate) fn bounds(&self) -> [u32; 4] {
         let x = self.sps_subpic_ctu_top_left_x;
         let y = self.sps_subpic_ctu_top_left_y;
         [

@@ -2,8 +2,8 @@
 //! marking and the source of each ILRP come from the same committed AU as
 //! the slice data. No independent-layer bitstream is synthesized.
 use super::{
-    DecodeError, DecodePath, DecodePlan, FilterPlan, SampleCount, VvcReferenceSource,
-    VvcReferenceTarget, check_limits, deblocking, diff_pic_order_cnt, walker_sequence,
+    DecodeError, DecodePlan, FilterPlan, SampleCount, VvcReferenceSource, VvcReferenceTarget,
+    check_limits, deblocking, diff_pic_order_cnt,
 };
 use crate::{
     VvcApsType, VvcAssemblyPosition, VvcNaluType, VvcSuffixHistory, VvcSyntax,
@@ -96,14 +96,12 @@ impl LayeredDecodeSupport {
             {
                 return Err(DecodeError::InconsistentPicture);
             }
-            walker_sequence(config).map_err(DecodeError::Unsupported)?;
             while let Some((_, set)) = required.next_if(|(index, _)| *index == i) {
                 if !previous.suffix.contains(set) {
                     return Err(DecodeError::MissingReference);
                 }
             }
-            let mut decode =
-                DecodePath::select(Some(DecodePath::REQUIRED_WALKER), &picture, batch, true)?;
+            let mut decode = DecodePlan::select(&picture, batch)?;
             let inter_layer = plan_inter_layer(au, &batches[..i], transition, pu, &mut decode)?;
             let filters = if deblocking::independent(&picture) {
                 FilterPlan::Separate

@@ -997,6 +997,38 @@ fn skip_query<'a>(file: &'a str, xy: &'a str, component: &'a str) -> [&'a str; 9
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn vvc_trace_records_the_requested_and_actual_subpicture_samples() {
+    // VTM 24.0, same motion on both sides of the internal boundary.
+    for (fixture, xy, component, requested, at, value) in [
+        ("id31", "63,32", "y", [67, 32], [63, 32], 26),
+        ("open", "63,32", "y", [67, 32], [67, 32], 150),
+        ("id31", "64,32", "cb", [30, 16], [32, 16], 125),
+        ("open", "64,32", "cb", [30, 16], [30, 16], 139),
+        ("tb", "32,63", "cr", [16, 33], [16, 31], 149),
+    ] {
+        let file = format!("../../codec/vvc/tests/vtm-subpic-{fixture}.vvc");
+        let mut args = skip_query(&file, xy, component).to_vec();
+        args.push("--require-complete");
+        let trace = report(&args);
+        let data = &trace["data"];
+        assert_eq!(data["samples"]["value"], value);
+        let op = &data["graph"]["nodes"][0]["operations"][0];
+        let edges = op["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 1);
+        let tap = &edges[0];
+        assert_eq!(tap["at"], json!(at));
+        assert_eq!(tap["value"], value);
+        assert_eq!(tap["role"], "integer_sample");
+        if requested == at {
+            assert!(tap.get("extended_from").is_none());
+        } else {
+            assert_eq!(tap["extended_from"], json!(requested));
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn vvc_trace_with_deblocking_requires_an_untouched_coded_component_position() {
     for (fixture, probes) in [
         (

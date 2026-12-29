@@ -219,9 +219,6 @@ impl<'a, T> CodedPicture<'a, T> {
     pub(crate) fn slices(&self) -> &'a [VvcSliceHeader] {
         &self.picture.slices
     }
-    pub(crate) fn random_access(&self) -> VvcRandomAccess {
-        self.picture.random_access()
-    }
     fn required_suffix_aps(self) -> impl Iterator<Item = &'a VvcNalUnit> {
         self.config().aps().iter().filter(move |set| {
             set.header().nal_unit_type == VvcNaluType::SuffixApsNut && self.references_aps(set)

@@ -141,6 +141,8 @@ struct Index {
     units: Vec<CodingUnit>,
     fields: Vec<SpatialField>,
     weights: Vec<uni::WeightSlot>,
+    // Per-slice reference windows, only for independent subpicture clipping.
+    clips: Vec<Rect>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -192,6 +194,7 @@ impl Index {
         index_bytes(self.addresses.capacity(), self.units.capacity())
             + self.fields.capacity() * size_of::<SpatialField>()
             + self.weights.capacity() * size_of::<uni::WeightSlot>()
+            + self.clips.capacity() * size_of::<Rect>()
     }
 }
 
@@ -270,6 +273,7 @@ impl Builder {
                 units: Vec::new(),
                 fields: Vec::new(),
                 weights: Vec::new(),
+                clips: Vec::new(),
             },
             uni_format: None,
             width,

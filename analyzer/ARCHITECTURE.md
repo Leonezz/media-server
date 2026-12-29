@@ -1053,6 +1053,13 @@ and preserves a missing or unverifiable dependency at the requested depth.
   full POC after resolving the optional MSB cycle. Native tile decoding
   reports coding units during reconstruction, including when filters
   operate across tiles. Running out of capture space only stops recording.
+  The same decoder owns the reference pictures when capture is disabled,
+  enabled or out of budget, including across a PPS change. For
+  [subpictures](../codec/vvc/tests/decode/subpictures.rs), the slice's ID
+  selects the region. When that region is treated as a picture, sample
+  tracing clips each interpolation tap to its component bounds before
+  reading the reference. The trace retains the requested coordinate as
+  `extended_from`. Filtering obeys a separate boundary flag.
   [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
   picture and inter-layer slots before a picture can become a reference.

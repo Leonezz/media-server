@@ -79,9 +79,8 @@ pub(super) fn replacement<T>(
 ) -> Option<Offsets> {
     let pps = au.config().picture();
     pps.dbf_suffix_bits?;
-    // A skipped RASL never runs the filter pass, but StreamDecoder
-    // still parses its headers. Enable the temporary PPS whenever any
-    // slice overrides it. Each SH consumes its own coded offset widths.
+    // Enable the temporary PPS whenever any slice overrides it.
+    // Each SH consumes its own coded offset widths.
     let values = match current {
         Some(slice) => effective(au, slice)?,
         None => au.slices().iter().find_map(|s| effective(au, s))?,
@@ -516,7 +515,6 @@ fn supports_strips<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) ->
 pub(super) fn plan<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
-    walker: bool,
     tiles: Option<FilterPlan>,
     resampled_regions: bool,
 ) -> Result<FilterPlan, DecodeError> {
@@ -559,8 +557,7 @@ pub(super) fn plan<S, T>(
     let Some(reason) = reason else {
         return Ok(FilterPlan::Picture);
     };
-    if !walker
-        || super::walker_sequence(au.config()).is_err()
+    if super::multiple_subpictures(au.config())
         || first
             .sh_alf_enabled_flag
             .or(au.picture_header().ph_alf_enabled_flag)
