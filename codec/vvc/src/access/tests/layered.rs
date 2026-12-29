@@ -338,6 +338,31 @@ fn physical_au_checks_the_original_delimiter_and_non_vcl_headers_per_pu() {
     units.insert(0, nal(RsvNvcl26, &[0x80]));
     check(&units, Some((1, "AUD refresh flag disagrees with AU")));
 
+    // §7.4.2.2 requires the same NAL type across pictures of a refresh AU,
+    // even when both VCL types would independently start an IDR picture.
+    check(&original, None);
+    for (first, second) in [(IdrNLp, IdrWRadl), (IdrWRadl, IdrNLp)] {
+        let mut mixed = original.clone();
+        let mut last = None;
+        for (pos, nal) in mixed.iter_mut().enumerate() {
+            let mut header = nal.header();
+            if !header.nal_unit_type.is_vcl() {
+                continue;
+            }
+            header.nal_unit_type = if header.nuh_layer_id.get() == 0 {
+                first
+            } else {
+                last.get_or_insert(pos);
+                second
+            };
+            *nal = VvcNalUnit::try_new(header, nal.payload().clone()).unwrap();
+        }
+        check(
+            &mixed,
+            Some((last.unwrap(), "different NAL types in a refresh AU")),
+        );
+    }
+
     let mut slices = two_slices();
     slices[4] =
         VvcNalUnit::try_new(VvcNaluHeader::new(TrailNut), slices[4].payload().clone()).unwrap();

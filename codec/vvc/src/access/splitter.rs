@@ -206,6 +206,14 @@ impl SourceSequence {
                             "different VCL types in an unmixed picture",
                         ));
                     }
+                    // §7.4.2.2. Every picture of an IRAP or GDR AU has
+                    // the same NAL type, even across independent layers.
+                    if refresh && kind != pictures[0].kind {
+                        at(tag);
+                        return Err(VvcCodecError::picture(
+                            "different NAL types in a refresh AU",
+                        ));
+                    }
                 } else {
                     check_non_vcl_header(n, pu.layer, pu.temporal_id).inspect_err(|_| at(tag))?;
                 }
