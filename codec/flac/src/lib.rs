@@ -2,13 +2,19 @@
 //! A frame header describes the decoded block, not the encoded frame length.
 mod codes;
 mod error;
+mod frame;
 mod header;
+mod residual;
 mod streaminfo;
+mod subframe;
 
-pub use codes::{BlockCode, ChannelAssignment, DepthCode, RateCode};
+pub use codes::{BlockCode, ChannelAssignment, DepthCode, RateCode, ResidualMethod};
 pub use error::FlacError;
+pub use frame::Frame;
 pub use header::{CodedNumber, FrameBoundary, FrameHeader};
+pub use residual::{Partition, Residual, ResidualCoding};
 pub use streaminfo::{AudioFormat, StreamInfo};
+pub use subframe::{LinearPrediction, Prediction, Samples, Subframe};
 
 #[cfg(test)]
 mod tests;
