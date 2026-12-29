@@ -53,4 +53,5 @@ mod mpegts;
 mod plan;
 mod query;
 mod video;
+mod vvc_metadata;
 mod whep_mkv_ogg;
