@@ -1062,8 +1062,9 @@ and preserves a missing or unverifiable dependency at the requested depth.
   `extended_from`. Filtering obeys separate boundary flags. In an independent
   layer with one rectangular slice per subpicture, each slice can select
   its own deblocking offsets, SAO settings and ALF enable flag. ALF and
-  cross-component ALF follow the owner of each coding tree block. All active
-  slices must agree on the ordered ALF parameter sets and component flags.
+  cross-component ALF follow the owner of each coding tree block. Each slice
+  selects its own ordered ALF parameter sets and component flags for both
+  CABAC and filtering. Projected and tiled passes still require shared bindings.
   The decoder keeps picture coordinates for prediction and applies the
   slice settings during filtering.
   [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)

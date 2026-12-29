@@ -514,6 +514,26 @@ fn supports_strips<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) ->
         && u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) <= MAX_CUS as u64 / 3
 }
 
+// §§6.5.1, 8.8.3–5. One native walker owns every CTB in picture
+// coordinates. Each subpicture has exactly one rectangular slice.
+// Projected or tiled passes still require identical ALF bindings.
+pub(super) fn subpicture_filters<S>(au: &CodedPicture<'_, S>) -> bool {
+    let config = au.config();
+    let count = au.slices().len();
+    count > 1
+        && config.is_independent_layer()
+        && config
+            .sequence()
+            .subpictures
+            .as_ref()
+            .is_some_and(|layout| layout.regions.len() == count)
+        && config
+            .picture()
+            .grid
+            .as_ref()
+            .is_some_and(|grid| grid.rectangular_slices().len() == count)
+}
+
 pub(super) fn plan<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
@@ -526,34 +546,10 @@ pub(super) fn plan<S, T>(
     let first = &au.slices()[0];
     let common = effective(au, first);
     let local_aps = tiles.is_some_and(|plan| plan.local_aps(au));
-    // §§6.5.1, 8.8.3–5. The native walker owns every CTB in
-    // picture coordinates, with one rectangular slice per subpicture.
-    // Other layouts still require identical ALF controls on every slice.
-    let config = au.config();
-    let subpictures = config
-        .sequence()
-        .subpictures
-        .as_ref()
-        .filter(|layout| layout.regions.len() > 1);
-    let native = tiles.is_none()
-        && config.is_independent_layer()
-        && subpictures.is_some_and(|layout| layout.regions.len() == au.slices().len())
-        && config
-            .picture()
-            .grid
-            .as_ref()
-            .is_some_and(|grid| grid.rectangular_slices().len() == au.slices().len());
-    // Disabled slices omit the ALF syntax. The remaining slices must
-    // agree on a single ordered APS list and all component switches.
-    let alf = au.slices().iter().find(|s| super::slice_alf(au, s));
+    let native = tiles.is_none() && subpicture_filters(au);
     let mut reason = None;
     for slice in &au.slices()[1..] {
-        let compatible = if native {
-            !super::slice_alf(au, slice) || alf.is_some_and(|bound| same_alf(bound, slice))
-        } else {
-            same_alf(first, slice)
-        };
-        if !compatible || !same_picture_tools(first, slice, local_aps) {
+        if (!native && !same_alf(first, slice)) || !same_picture_tools(first, slice, local_aps) {
             return Err(DecodeError::Unsupported("per-slice loop-filter parameters"));
         }
         let (x, y) = (&first.controls, &slice.controls);
@@ -587,7 +583,7 @@ pub(super) fn plan<S, T>(
     if native {
         return Ok(FilterPlan::Picture);
     }
-    if alf.is_some() || subpictures.is_some() {
+    if super::slice_alf(au, first) || super::multiple_subpictures(au.config()) {
         return Err(DecodeError::Unsupported(reason));
     }
     if !within_work_limit(

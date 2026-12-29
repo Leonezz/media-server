@@ -289,10 +289,10 @@ fn subpicture_alf_can_start_in_the_second_slice() {
 }
 
 #[test]
-fn subpicture_alf_cannot_borrow_another_active_slices_aps() {
+fn subpicture_alf_resolves_component_ids_independently() {
     // Copy APS 7 as APS 6 and redirect only the right luma, CC-Cb
-    // or CC-Cr reference. VTM verifies every DPH, but a single binding
-    // cannot stand in for different active references.
+    // or CC-Cr reference. DecoderApp verified identical output for
+    // every combination.
     let mut aps = SUBPIC_CC[133..170].to_vec();
     assert_eq!(aps[6], 7);
     aps[6] = 6;
@@ -300,7 +300,51 @@ fn subpicture_alf_cannot_borrow_another_active_slices_aps() {
         let mut bytes = SUBPIC_CC.to_vec();
         bytes[byte] ^= mask;
         bytes.splice(170..170, aps.iter().copied());
-        unsupported(&assemble(&bytes)[0], "per-slice loop-filter parameters");
+        check_subpicture_filters(
+            &bytes,
+            1,
+            "111ca885ddd8054d9f8448f358f5a0c902395a0e9e618eaa057a95f41de76d9b",
+        );
+    }
+}
+
+#[test]
+fn subpicture_alf_uses_distinct_coefficients_independent_of_prefix_order() {
+    // VTM 24.0 lowdelay_P, QP 28, 128x64 8-bit 4:2:0, CTU64, TMVP,
+    // one independent rectangle per tile. Join two synthetic moving
+    // gradients with identical SPS, PPS and PH. Relabel the right APS
+    // and SH references from 7 to 6 without changing either CABAC stream.
+    // DecoderApp verified all three pictures with both APS orders.
+    let stream = include_bytes!("../vtm-subpic-alf-ids.vvc");
+    let reversed = [
+        &stream[..133],
+        &stream[191..229],
+        &stream[133..191],
+        &stream[229..],
+    ]
+    .concat();
+    for bytes in [stream.as_slice(), &reversed] {
+        let frames = assemble(bytes);
+        let first = &frames[0];
+        assert_eq!(first.config().aps().len(), 2);
+        assert!(
+            first
+                .config()
+                .aps()
+                .iter()
+                .all(|aps| first.references_aps(aps))
+        );
+        for (slice, id) in first.slices().iter().zip([7, 6]) {
+            assert_eq!(slice.sh_alf_aps_id_luma, [id]);
+            assert_eq!(slice.sh_alf_aps_id_chroma, Some(id));
+            assert_eq!(slice.sh_alf_cc_cb_aps_id, Some(id));
+            assert_eq!(slice.sh_alf_cc_cr_aps_id, Some(id));
+        }
+        check_subpicture_filters(
+            bytes,
+            3,
+            "676d6e701f3180fab21cda6b47a92a7b276e82638b817929455aa05784ebe18e",
+        );
     }
 }
 

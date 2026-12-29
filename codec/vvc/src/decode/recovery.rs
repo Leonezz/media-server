@@ -447,32 +447,35 @@ impl Recovery {
                 motion_field: source.motion_field.clone(),
             });
         }
-        // §8.8.5. The first subpicture may have ALF off. Admission
-        // proved every active slice uses this same binding. Resolve it
-        // anew from this picture's APS snapshot, including reused IDs.
-        let active = slices
-            .iter()
-            .find(|sh| sh.sh_alf_enabled_flag)
-            .unwrap_or(first);
-        let luma = active
-            .sh_alf_aps_id_luma
-            .iter()
-            .map(|&id| alf_aps(&aps, id).map(Some))
-            .collect::<Result<Vec<_>>>()?;
-        let filters = AlfApsBinding {
-            luma_apses: &luma,
-            chroma_aps: (active.sh_alf_cb_enabled_flag || active.sh_alf_cr_enabled_flag)
-                .then(|| alf_aps(&aps, active.sh_alf_aps_id_chroma))
-                .transpose()?,
-            cc_cb_aps: active
-                .sh_alf_cc_cb_enabled_flag
-                .then(|| alf_aps(&aps, active.sh_alf_cc_cb_aps_id))
-                .transpose()?,
-            cc_cr_aps: active
-                .sh_alf_cc_cr_enabled_flag
-                .then(|| alf_aps(&aps, active.sh_alf_cc_cr_aps_id))
-                .transpose()?,
+        // §7.4.3.6. Native subpicture CTUs use their owning slice's
+        // ordered APS IDs for both CABAC and filtering. The activated
+        // snapshot already excludes the current picture's suffix sets.
+        let luma;
+        let filters = if !separate && deblocking::subpicture_filters(au) {
+            walker.set_slice_alf_aps(&aps).map_err(backend)?;
+            None
+        } else {
+            luma = first
+                .sh_alf_aps_id_luma
+                .iter()
+                .map(|&id| alf_aps(&aps, id).map(Some))
+                .collect::<Result<Vec<_>>>()?;
+            Some(AlfApsBinding {
+                luma_apses: &luma,
+                chroma_aps: (first.sh_alf_cb_enabled_flag || first.sh_alf_cr_enabled_flag)
+                    .then(|| alf_aps(&aps, first.sh_alf_aps_id_chroma))
+                    .transpose()?,
+                cc_cb_aps: first
+                    .sh_alf_cc_cb_enabled_flag
+                    .then(|| alf_aps(&aps, first.sh_alf_cc_cb_aps_id))
+                    .transpose()?,
+                cc_cr_aps: first
+                    .sh_alf_cc_cr_enabled_flag
+                    .then(|| alf_aps(&aps, first.sh_alf_cc_cr_aps_id))
+                    .transpose()?,
+            })
         };
+        let shared = || filters.as_ref().ok_or(DecodeError::InconsistentPicture);
         // §§7.3.11.2, 8.8.5. One rectangular slice covering all tiles
         // or one slice per tile with matching effective ALF parameters.
         // Collect CTU decisions at picture coordinates. Empty local grids
@@ -513,12 +516,14 @@ impl Recovery {
             let [l0, l1] = &batch.references[i].lists;
             let col = au.slices()[i].collocated_reference(au.picture_header());
             let weights = prediction_weights(&pps, &ph, sh)?;
-            let alf = alf_syntax(sps.sps_chroma_format_idc, sh, &filters);
+            let alf = filters
+                .as_ref()
+                .and_then(|f| alf_syntax(sps.sps_chroma_format_idc, sh, f));
             let qp_subdiv = QpSubdivisions::for_slice(au.picture_header(), &pps, sh)?;
             for walker in std::iter::once(&mut walker).chain(syntax.iter_mut()) {
                 qp_subdiv.configure(walker);
                 if !subsets && let Some(cfg) = alf {
-                    walker.set_alf_decode(cfg);
+                    walker.set_alf_decode(cfg).map_err(backend)?;
                 }
                 walker.set_explicit_wp(weights.clone());
                 walker.set_ref_pic_list_l0(self.list(l0, inter_layer, &surface, &adjusted)?);
@@ -612,7 +617,7 @@ impl Recovery {
                 } else if !local_aps && !capture.deferred_deblocking() {
                     filter_boundaries(&mut walker, &sps, &ph, Some(rect));
                     walker
-                        .apply_in_loop_filters_with_alf(work, &filters)
+                        .apply_in_loop_filters_with_alf(work, shared()?)
                         .map_err(backend)?;
                 }
                 region::samples(rect, surface.chroma, work, &mut frame)?;
@@ -625,9 +630,11 @@ impl Recovery {
             }
         }
         if !separate && !capture.deferred_deblocking() {
-            walker
-                .apply_in_loop_filters_with_alf(&mut frame, &filters)
-                .map_err(backend)?;
+            match &filters {
+                Some(f) => walker.apply_in_loop_filters_with_alf(&mut frame, f),
+                None => walker.apply_in_loop_filters(&mut frame),
+            }
+            .map_err(backend)?;
         }
         // Each independent column is also a full tile. Use the same
         // sample bounds to gate SAO neighbours, ALF and CC-ALF.
@@ -637,7 +644,7 @@ impl Recovery {
         let bounds = edges.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice()));
         let blocks = capture.finish(&walker, &mut frame, bounds)?;
         if let Some(picture) = tiled_alf {
-            region::filter_alf(&mut frame, &picture, &walker, &filters, bounds);
+            region::filter_alf(&mut frame, &picture, &walker, shared()?, bounds);
         }
         let decoded = Reconstruction {
             poc: batch.poc,
