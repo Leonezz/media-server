@@ -149,6 +149,9 @@ pub struct UsacFrame {
     /// Complete effective slot layout, including any unread suffix.
     #[wire(skip)]
     layout: Arc<history::FrameLayout>,
+    /// Input slot layout, only when the pre-roll changes the active config.
+    #[wire(skip)]
+    replaced_layout: Option<Arc<history::FrameLayout>>,
     /// Reason the element walk ended.
     #[wire(skip)]
     pub end: FrameEnd,
@@ -265,12 +268,16 @@ impl UsacFrame {
                 break reason;
             }
         };
+        let replaced_layout = context
+            .replaces_config(elements.first())
+            .then(|| context.layout());
         let layout = context.after_first(elements.first()).layout();
         Ok(Self {
             bits,
             usac_independency_flag,
             elements,
             layout,
+            replaced_layout,
             end,
         })
     }
