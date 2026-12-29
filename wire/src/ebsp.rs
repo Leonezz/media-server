@@ -132,15 +132,18 @@ pub(crate) fn rbsp_has_one(
 }
 
 /// Count the unread logical bits without allocating or advancing the source.
-/// A zero run can start before the first unread byte.
+/// A zero run can start before the first unread byte. The callback receives
+/// physical offsets relative to `unread`, including on a failing preflight.
 pub(crate) fn remaining_rbsp_bits(
     unread: &[u8],
     mut zeros: u8,
     bits_left: u8,
+    mut escape: impl FnMut(usize),
 ) -> crate::WireCodecResult<u32> {
     let mut bytes = unread.len();
-    for &byte in unread {
+    for (index, &byte) in unread.iter().enumerate() {
         if zeros == 2 && byte == 0x03 {
+            escape(index);
             zeros = 0;
             bytes -= 1;
         } else {

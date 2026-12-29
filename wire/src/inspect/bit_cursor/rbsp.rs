@@ -74,6 +74,24 @@ impl<B: AsRef<[u8]>> OwnedRbspBitReader<B> {
         None
     }
 
+    fn unread_bits(&self, escape: impl FnMut(usize)) -> WireCodecResult<u32> {
+        crate::ebsp::remaining_rbsp_bits(
+            &self.ebsp.as_ref()[self.next_idx..],
+            self.zeros_run,
+            self.bits_left,
+            escape,
+        )
+    }
+
+    fn end_position(&self, base_byte: u32, escape: impl FnMut(usize)) -> (BitPos, u32) {
+        let end = self.wire_end(base_byte);
+        (
+            end,
+            self.logical_bits
+                .saturating_add(self.unread_bits(escape).unwrap_or(u32::MAX)),
+        )
+    }
+
     pub fn more_rbsp_data(&self) -> bool {
         self.rbsp_has_one(true)
     }
@@ -190,11 +208,7 @@ impl<B: AsRef<[u8]>> RbspBitCursor for OwnedRbspBitReader<B> {
     }
 
     fn remaining_rbsp_bits(&self) -> WireCodecResult<u32> {
-        crate::ebsp::remaining_rbsp_bits(
-            &self.ebsp.as_ref()[self.next_idx..],
-            self.zeros_run,
-            self.bits_left,
-        )
+        self.unread_bits(|_| {})
     }
 
     fn rbsp_remainder(&mut self, _field: FieldSpec) -> WireCodecResult<u32> {
@@ -214,7 +228,6 @@ impl<B: AsRef<[u8]>> RbspBitCursor for OwnedRbspBitReader<B> {
 
 impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
     const BIT_ORDER: BitOrder = BitOrder::Msb0;
-    const CONSUMES_ON_EOF: bool = true;
 
     #[inline]
     fn wire_pos(&self, base_byte: u32) -> BitPos {
@@ -225,19 +238,18 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
         }
     }
 
-    fn physical_byte_limit(&self, base_byte: u32) -> usize {
-        base_byte as usize + self.ebsp.as_ref().len()
+    fn wire_end(&self, base_byte: u32) -> BitPos {
+        BitPos::from_byte(base_byte as usize + self.ebsp.as_ref().len())
     }
 
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32) {
-        let slice = self.ebsp.as_ref();
-        let total_logical = self
-            .logical_bits
-            .saturating_add(self.remaining_rbsp_bits().unwrap_or(u32::MAX));
-        (
-            BitPos::new(base_byte + (slice.len() as u32), 0),
-            total_logical,
-        )
+        self.end_position(base_byte, |_| {})
+    }
+
+    fn trace_eof(&self, base_byte: u32, escapes: &mut Vec<u32>) -> (BitPos, u32) {
+        self.end_position(base_byte, |index| {
+            record_escape_sorted(escapes, base_byte + (self.next_idx + index) as u32);
+        })
     }
 
     #[inline]

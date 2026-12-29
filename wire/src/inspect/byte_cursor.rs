@@ -9,7 +9,7 @@ use bytes::Bytes;
 use crate::{
     errors::{WireCodecError, WireCodecResult},
     inspect::{
-        bit_cursor::{BitCursor, RbspBitCursor},
+        bit_cursor::{BitCursor, MsbBitCursor, RbspBitCursor},
         tree::{
             BitPos, ComputedSpec, FieldSpec, InspectLabel, ScopeTarget, SyntaxTree, SyntaxValue,
         },
@@ -65,10 +65,10 @@ pub trait ByteCursor {
     const TRACING: bool = false;
 
     type Sub: ByteCursor;
-    type MsbArray<const N: usize>: BitCursor;
+    type MsbArray<const N: usize>: MsbBitCursor;
     type LsbArray<const N: usize>: BitCursor;
     type MsbPrefix<'a>: BitCursor;
-    type MsbSlice: BitCursor;
+    type MsbSlice: MsbBitCursor;
     type RbspSlice: RbspBitCursor;
 
     fn remaining(&self) -> usize;

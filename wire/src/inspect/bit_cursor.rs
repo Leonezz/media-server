@@ -276,6 +276,20 @@ pub trait BitCursor: BitRead {
     }
 }
 
+/// MSB-first syntax with length-delimited child records, including records
+/// that start between physical bytes.
+pub trait MsbBitCursor: BitCursor {
+    /// Parse exactly `bit_len` bits without copying them. Byte alignment is
+    /// relative to the child's first bit. Wire positions stay in the parent.
+    /// A short input fails before calling `read`. Otherwise only consumed bits
+    /// advance the cursor, including on error. Unread child bits are an error.
+    fn sub_bits<Sc, T, E, F>(&mut self, scope: Sc, bit_len: usize, read: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>;
+}
+
 /// Extension subtrait for RBSP bit cursors supporting ITU-T `more_rbsp_data()`.
 pub trait RbspBitCursor: BitCursor {
     fn more_rbsp_data(&self) -> bool;
@@ -368,17 +382,24 @@ impl<R: BitRead + ?Sized> BitCursor for BitReadCursor<'_, R> {}
 
 pub trait TracedBitSource: BitRead {
     const BIT_ORDER: BitOrder;
-    /// Streaming readers stop at the actual failed read, which may be the
-    /// end of a bounded child rather than the end of its enclosing stream.
-    const CONSUMES_ON_EOF: bool = false;
 
     fn wire_pos(&self, base_byte: u32) -> BitPos;
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32);
 
-    /// Exclusive physical byte bound for table lookups. A source with byte
-    /// escapes can answer without measuring its remaining logical length.
+    /// Locate the end of a failed read and record any escape bytes it
+    /// encompassed, even if a length check left the source untouched.
+    fn trace_eof(&self, base_byte: u32, _escapes: &mut Vec<u32>) -> (BitPos, u32) {
+        self.eof_pos(base_byte)
+    }
+
+    /// Exclusive physical end of the current window, without scanning
+    /// logical bits on sources with byte escapes.
+    fn wire_end(&self, base_byte: u32) -> BitPos {
+        self.eof_pos(base_byte).0
+    }
+
     fn physical_byte_limit(&self, base_byte: u32) -> usize {
-        let (end, _) = self.eof_pos(base_byte);
+        let end = self.wire_end(base_byte);
         end.byte as usize + usize::from(end.bit != 0)
     }
     fn logical_bits_read(&self) -> u32;
