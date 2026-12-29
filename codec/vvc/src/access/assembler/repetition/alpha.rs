@@ -41,18 +41,24 @@ impl ActivePictures<'_> {
 }
 
 // One layer mask per u(3) alpha_channel_bit_depth_minus8. Built only
-// on the first effective ACI. Repetitions use a single mask intersection.
+// once per AU with alpha evidence. A declaration can arrive later in
+// decoding order and apply to an already queued picture.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct AlphaDepths([u64; 8]);
 
 impl AlphaDepths {
     fn bind(sdi: &VvcScalabilityDimensionInfo, depths: [u8; 64]) -> Self {
         let mut peers = [0u64; 64];
+        let mut alphas = 0u64;
+        let mut repeated = 0u64;
         for alpha in sdi
             .layers
             .iter()
             .filter(|a| a.auxiliary_id() == VvcAuxiliaryId::Alpha)
         {
             let a = alpha.sdi_layer_id;
+            repeated |= alphas & (1 << a);
+            alphas |= 1 << a;
             for &index in &alpha.sdi_associated_primary_layer_idx {
                 let primary = sdi.layers[usize::from(index)].sdi_layer_id;
                 peers[usize::from(a)] |= 1 << primary;
@@ -72,31 +78,48 @@ impl AlphaDepths {
         }
         let mut mismatch = [0; 8];
         for (id, links) in peers.into_iter().enumerate() {
-            if known & (1 << id) == 0 || depths[id] == 0 {
+            let own = 1u64 << id;
+            if known & own == 0 || depths[id] == 0 {
                 continue;
             }
-            if links & known == 0
-                && sdi.layer_role(id as u8) == VvcLayerRole::Known(VvcAuxiliaryId::Primary)
-            {
-                // No unambiguous Alpha declaration refers to this primary.
+            // An Alpha applies to *each* explicitly associated primary
+            // (§8.19.2). In reverse, ACI cannot select among multiple
+            // candidate Alpha layers, including absent or extracted ones.
+            let others = if alphas & own != 0 {
+                if repeated & own == 0 {
+                    links & known
+                } else {
+                    0
+                }
+            } else if links & known == 0 {
                 continue;
-            }
-            // ACI has no selector among multiple possible counterparts.
-            // Count candidates in the full SDI, even if some are absent
-            // from this AU or were dropped by OLS extraction.
-            let other = if links.is_power_of_two() && links & known != 0 {
-                depths[links.trailing_zeros() as usize]
+            } else if links.is_power_of_two() {
+                links & !repeated
             } else {
                 0
             };
-            for (minus8, mask) in mismatch.iter_mut().enumerate() {
-                let depth = 8 + minus8 as u8;
-                if depth != depths[id] || other != 0 && depth != other {
-                    *mask |= 1u64 << id;
+            let mut checked = own | others;
+            while checked != 0 {
+                let depth = depths[checked.trailing_zeros() as usize];
+                checked &= checked - 1;
+                if depth != 0 {
+                    for (minus8, mask) in mismatch.iter_mut().enumerate() {
+                        if depth != 8 + minus8 as u8 {
+                            *mask |= own;
+                        }
+                    }
                 }
             }
         }
         Self(mismatch)
+    }
+
+    /// Retain only this picture's eight impossibility bits in the DPB.
+    pub(super) fn conflicts(&self, layer: crate::VvcLayerId) -> u8 {
+        let target = 1u64 << layer.get();
+        self.0.iter().enumerate().fold(0, |bits, (i, mask)| {
+            bits | (u8::from(mask & target != 0) << i)
+        })
     }
 
     pub(super) fn contradicts(&self, layers: u64, minus8: u8) -> bool {
@@ -108,6 +131,38 @@ impl AlphaDepths {
 mod tests {
     use super::*;
     use codec_h26x::VvcSdiLayer;
+
+    #[test]
+    fn all_explicit_primaries_bind_an_alpha_even_if_only_one_disagrees() {
+        let layer = |id, role, indices| VvcSdiLayer {
+            sdi_layer_id: id,
+            sdi_view_id_val: None,
+            sdi_aux_id: Some(role),
+            sdi_associated_primary_layer_idx: indices,
+        };
+        let sdi = VvcScalabilityDimensionInfo {
+            sdi_max_layers_minus1: 2,
+            sdi_view_id_len_minus1: None,
+            layers: [
+                layer(3, VvcAuxiliaryId::Alpha, Box::new([1, 2])),
+                layer(0, VvcAuxiliaryId::Primary, Box::default()),
+                layer(5, VvcAuxiliaryId::Primary, Box::default()),
+            ]
+            .into(),
+        };
+        let mut depths = [0; 64];
+        depths[0] = 10;
+        depths[3] = 10;
+        let alpha = crate::VvcLayerId::try_from(3).unwrap();
+        for depth in [0, 10, 12, 16] {
+            depths[5] = depth;
+            let table = AlphaDepths::bind(&sdi, depths);
+            assert_eq!(table.contradicts(1 << 3, 2), depth > 10);
+            assert_eq!(table.conflicts(alpha), if depth > 10 { 0xff } else { 0xfb });
+            assert!(!table.contradicts(1, 2));
+            assert!(table.contradicts(1, 4));
+        }
+    }
 
     #[test]
     fn the_other_depth_is_binding_only_when_its_identity_is_proven() {

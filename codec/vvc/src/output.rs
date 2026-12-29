@@ -54,6 +54,8 @@ pub enum VvcOrderSignal {
     ObjectMask(usize),
     /// An inherited box outside the cropped area of a released picture.
     AnnotatedRegions(usize),
+    /// A persistent ACI incompatible with a released picture's association.
+    AlphaChannel(usize),
 }
 
 /// A bump can diagnose an earlier AU. Carry its exact identity only as

@@ -2,7 +2,7 @@
 //! A declaration belongs to the whole source CVS,
 //! including SEI messages in NAL units that layer extraction can discard.
 
-use super::{ActivePictures, Source, masks::MaskState, payload, rbsp};
+use super::{ActivePictures, Source, alpha::AlphaDepths, masks::MaskState, payload, rbsp};
 use crate::{
     VvcAccessUnitAssembler, VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluType, VvcSyntax,
     access::{layers::bit, splitter::PhysicalPu},
@@ -30,6 +30,8 @@ pub(in crate::access) struct SdiBinding {
     pub(in crate::access) value: Option<VvcScalabilityDimensionInfo>,
     pub(in crate::access) known_absent: bool,
     source: Option<Source>,
+    // The immediate AU only, including pictures with no local ACI.
+    alpha_depths: Option<Arc<AlphaDepths>>,
 }
 
 impl PartialEq for SdiBinding {
@@ -55,14 +57,22 @@ impl SdiBinding {
         self.source.map(|s| (s.raw, s.offset))
     }
 
+    pub(super) fn alpha_conflicts(&self, layer: crate::VvcLayerId) -> u8 {
+        self.alpha_depths.as_ref().map_or(0, |a| a.conflicts(layer))
+    }
+
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
         // A local declaration already owns this table in the SEI NAL.
-        if self.source.is_some() {
-            return 0;
-        }
-        self.value
+        let table = self
+            .value
             .as_ref()
-            .map_or(0, VvcScalabilityDimensionInfo::retained_heap_bytes)
+            .filter(|_| self.source.is_none())
+            .map_or(0, VvcScalabilityDimensionInfo::retained_heap_bytes);
+        table
+            + self
+                .alpha_depths
+                .as_ref()
+                .map_or(0, |_| size_of::<AlphaDepths>() + 2 * size_of::<usize>())
     }
 }
 
@@ -389,6 +399,19 @@ impl CvsDeclarations {
                     pictures.physical(),
                 )
                 .map_err(|e| (index, e))?;
+            }
+        }
+        if pass != Pass::Prefixes && self.views.alpha == Some(true) {
+            // A different layer's CLVS can restart while an earlier
+            // declaration still persists for the target in output order.
+            let depths = alpha_depths.or_else(|| {
+                self.sdi
+                    .value
+                    .as_ref()
+                    .map(|sdi| pictures.alpha_depths(sdi))
+            });
+            if self.sdi.alpha_depths.as_deref() != depths.as_ref() {
+                self.sdi.alpha_depths = depths.map(Arc::new);
             }
         }
         self.crei.check(units, start, targets)

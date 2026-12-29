@@ -202,3 +202,55 @@ fn hidden_changes_and_discarded_generations_cannot_leak_alpha() {
             .eq([(0, 0), (2, 0)])
     );
 }
+
+#[test]
+fn an_already_queued_picture_checks_the_model_in_output_order_at_its_original_source() {
+    let inputs = stream(VTM, &[&[SDI, KEEP].concat(), CANCEL, &[]], false);
+    let (nal, _) = inputs[0].alpha_channel_update().unwrap();
+    let mut first = picture(1);
+    first.limits.reorder = 2;
+    let next = picture(0);
+    for (cancel, hidden, discard) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        first.output = !hidden;
+        let mut dpb = Dpb::default();
+        let mut batch = VvcOutputBatch::new(&first, 1);
+        let mut later = inputs[if cancel { 1 } else { 2 }].output_signals();
+        // The target remains ten-bit. Simulate a peer-only CLVSS whose
+        // new SPS rules out the remaining ten-bit candidate, as produced
+        // by AlphaDepths::bind for an explicitly associated primary.
+        assert_eq!(later.alpha_conflicts, 0xfb);
+        later.alpha_conflicts |= 1 << 2;
+        dpb.store(&first, 71, &mut batch, Default::default(), later)
+            .unwrap();
+        dpb.store(
+            &next,
+            43,
+            &mut batch,
+            Default::default(),
+            inputs[0].output_signals(),
+        )
+        .unwrap();
+        assert_eq!(batch.alpha_channel.len(), usize::from(!hidden));
+        let mut released = VvcOutputBatch::new(&next, 1);
+        let result = dpb.start_sequence(discard, &mut released);
+        if cancel || hidden || discard {
+            result.unwrap();
+            assert_eq!(released.alpha_channel.len(), usize::from(cancel || hidden));
+            if cancel {
+                assert_eq!(released.alpha_channel[0].state, Cancelled);
+            }
+        } else {
+            let mut at = None;
+            result
+                .unwrap_err()
+                .report(|id, signal| at = Some((id, signal)));
+            assert_eq!(at, Some((43, VvcOrderSignal::AlphaChannel(nal))));
+            assert!(released.alpha_channel.is_empty());
+        }
+    }
+}

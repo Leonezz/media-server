@@ -120,6 +120,7 @@ pub(super) struct Queued {
     signal: Signal,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     alpha: Option<(usize, u32, VvcAlphaState)>,
+    alpha_conflicts: u8,
     masks: masks::Queued,
 }
 
@@ -184,6 +185,7 @@ impl<T: Copy> Histories<T> {
             signal,
             grain: VvcFilmGrainState::capture(input),
             alpha: VvcAlphaState::capture(input),
+            alpha_conflicts: input.alpha_conflicts,
             masks: masks::Queued::capture(input.masks, layer, &mut self.budget),
         }
     }
@@ -196,6 +198,7 @@ impl<T: Copy> Histories<T> {
             signal,
             grain,
             alpha,
+            alpha_conflicts,
             masks,
         }: Queued,
         batch: &mut VvcOutputBatch<T>,
@@ -214,6 +217,15 @@ impl<T: Copy> Histories<T> {
                 .push(VvcFilmGrainOutput { id, source, state });
         }
         if let Some((source, state)) = clvs.alpha.release(id, alpha, VvcAlphaState::persists) {
+            if let VvcAlphaState::Signalled(info) = state
+                && alpha_conflicts & (1 << info.alpha_channel_bit_depth_minus8) != 0
+            {
+                return Err(OutputError::Signal {
+                    id: source.id,
+                    signal: VvcOrderSignal::AlphaChannel(source.nal),
+                    reason: "persistent ACI bit depth differs from an associated picture",
+                });
+            }
             batch
                 .alpha_channel
                 .push(VvcAlphaOutput { id, source, state });
