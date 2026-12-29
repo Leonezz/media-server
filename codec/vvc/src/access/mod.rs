@@ -51,7 +51,7 @@ pub use video::{
     VvcVpsLayer, VvcVpsProfile, VvcVpsTiming,
 };
 mod vui;
-pub use vui::VvcVuiParameters;
+pub use vui::{VvcColourVolumeStatus, VvcVuiParameters};
 mod weights;
 pub use weights::VvcPredictionWeights;
 mod subpicture;

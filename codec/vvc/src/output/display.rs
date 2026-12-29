@@ -1,5 +1,5 @@
-//! H.274 §§8.17.2 and 8.25.2. An orientation and an aspect ratio
-//! are independent recommendations for the released picture.
+//! H.274 §§8.14.2, 8.17.2 and 8.25.2. CCV, sample aspect ratio and
+//! orientation are independent declarations for the released picture.
 use super::VvcSeiSource;
 use codec_h26x::VvcDisplayUpdate;
 
@@ -10,8 +10,8 @@ pub enum VvcDisplayState<S> {
     Signalled(S),
     /// Ends a prior declaration. Reported on the cancelling picture only.
     Cancelled,
-    /// A subpicture update precludes a whole-picture interpretation until
-    /// a complete declaration or a new CLVS. The source is for tracing only.
+    /// Partial coverage or uncertain CCV eligibility prevents a
+    /// whole-picture interpretation. The source is for tracing only.
     Unknown,
 }
 

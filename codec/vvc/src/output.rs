@@ -144,6 +144,10 @@ pub struct VvcOutputBatch<T> {
     /// as orientation. In the absence of an override or after cancellation
     /// the applicable VUI remains the baseline.
     pub sample_aspect_ratio: Vec<VvcDisplayOutput<T, codec_h26x::VvcSampleAspectRatio>>,
+    /// H.274 §8.14.2. CCV declarations in output order, including
+    /// persistence, cancellation and partial coverage. An ignored or
+    /// undecidable colour context is available on the AU, not applied here.
+    pub content_colour_volume: Vec<VvcDisplayOutput<T, codec_h26x::VvcContentColourVolume>>,
     /// OMI evidence for pictures actually released, in presentation order
     /// across before, the current picture and after. Includes continuing
     /// persistence even without a new OMI. Discarded pictures never appear.
@@ -177,6 +181,7 @@ impl<T> VvcOutputBatch<T> {
             film_grain: Vec::new(),
             display_orientation: Vec::new(),
             sample_aspect_ratio: Vec::new(),
+            content_colour_volume: Vec::new(),
             object_masks: Vec::new(),
             annotated_regions: Vec::new(),
             references: Vec::with_capacity(slices),

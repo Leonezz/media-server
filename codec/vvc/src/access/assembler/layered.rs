@@ -109,6 +109,22 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn alternative_transfer_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.transfer.source(layer, false)
     }
+    /// CCV eligibility from the active VUI and ATC, even on pictures
+    /// without a new declaration. This does not imply full-picture scope.
+    /// Returns None for a layer with no picture in this AU.
+    pub fn content_colour_volume_status(
+        &self,
+        layer: VvcLayerId,
+    ) -> Option<crate::access::VvcColourVolumeStatus> {
+        self.pictures()
+            .find(|pu| pu.layer_id() == layer)
+            .map(|pu| pu.content_colour_volume_status())
+    }
+    /// Local CCV source in the entire AU and logical RBSP payload
+    /// offset. Includes partial, ignored and cancelling declarations.
+    pub fn content_colour_volume_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.volume.source(layer, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -307,6 +323,16 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// offset. Includes partial scope, which cannot replace a whole-picture source.
     pub fn alternative_transfer_source(&self) -> Option<(usize, u32)> {
         self.targets.transfer.source(self.layer_id(), false)
+    }
+    /// CCV eligibility from the active VUI and ATC, even on pictures
+    /// without a new declaration. This does not imply full-picture scope.
+    pub fn content_colour_volume_status(&self) -> crate::access::VvcColourVolumeStatus {
+        self.targets.colour_volume_status(self.config())
+    }
+    /// Local CCV source in the entire AU and logical RBSP payload
+    /// offset. Includes partial, ignored and cancelling declarations.
+    pub fn content_colour_volume_update(&self) -> Option<(usize, u32)> {
+        self.targets.volume.source(self.layer_id(), false)
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.

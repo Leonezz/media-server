@@ -1,11 +1,13 @@
-//! H.274 §§3.47, 8.5.2, 8.16.2, 8.17.2, 8.23.2, 8.25.2 and 8.33.2.
+//! H.274 §§3.47, 8.5.2, 8.14.2, 8.16.2, 8.17.2, 8.23.2, 8.25.2 and 8.33.2.
 //! Field pairs, display metadata and object identities share a CLVS.
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
     VvcFilmGrainOutput, VvcFilmGrainState, VvcOrderSignal, VvcOutputBatch, VvcSeiSource, masks,
 };
-use crate::VvcLayerId;
-use codec_h26x::{VvcDisplayOrientation, VvcFieldInfo, VvcSampleAspectRatio};
+use crate::{VvcLayerId, access::VvcColourVolumeStatus};
+use codec_h26x::{
+    VvcContentColourVolume, VvcDisplayOrientation, VvcFieldInfo, VvcSampleAspectRatio,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Signal {
@@ -124,6 +126,7 @@ struct Clvs<T> {
     queued: usize,
     previous: Previous<T>,
     grain: Persistent<T, VvcFilmGrainState>,
+    volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     orientation: Persistent<T, VvcDisplayState<VvcDisplayOrientation>>,
     aspect_ratio: Persistent<T, VvcDisplayState<VvcSampleAspectRatio>>,
     alpha: Persistent<T, VvcAlphaState>,
@@ -135,6 +138,8 @@ pub(super) struct Queued {
     slot: usize,
     signal: Signal,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
+    volume_status: VvcColourVolumeStatus,
+    volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
     orientation: Option<(usize, u32, VvcDisplayState<VvcDisplayOrientation>)>,
     aspect_ratio: Option<(usize, u32, VvcDisplayState<VvcSampleAspectRatio>)>,
     alpha: Option<(usize, u32, VvcAlphaState)>,
@@ -191,6 +196,7 @@ impl<T: Copy> Histories<T> {
                     queued: 0,
                     previous: Previous::Closed,
                     grain: Persistent(None),
+                    volume: Persistent(None),
                     orientation: Persistent(None),
                     aspect_ratio: Persistent(None),
                     alpha: Persistent(None),
@@ -204,6 +210,8 @@ impl<T: Copy> Histories<T> {
             slot,
             signal,
             grain: VvcFilmGrainState::capture(input),
+            volume_status: input.volume_status,
+            volume: input.volume.map(VvcDisplayState::capture),
             orientation: input.orientation.map(VvcDisplayState::capture),
             aspect_ratio: input.aspect_ratio.map(VvcDisplayState::capture),
             alpha: VvcAlphaState::capture(input),
@@ -219,6 +227,8 @@ impl<T: Copy> Histories<T> {
             slot,
             signal,
             grain,
+            volume_status,
+            volume,
             orientation,
             aspect_ratio,
             alpha,
@@ -253,6 +263,30 @@ impl<T: Copy> Histories<T> {
             batch
                 .alpha_channel
                 .push(VvcAlphaOutput { id, source, state });
+        }
+
+        // The preferred transfer can change eligibility in decoding
+        // order. Freeze it with each picture, including delayed output.
+        match volume_status {
+            VvcColourVolumeStatus::Applicable => clvs.volume.display(
+                id,
+                volume,
+                |v| v.ccv_persistence_flag,
+                &mut batch.content_colour_volume,
+            ),
+            VvcColourVolumeStatus::Ignored => {}
+            VvcColourVolumeStatus::Unknown => {
+                // Do not let an uncertain replacement resurrect a stale
+                // declaration when whole-picture evidence resumes.
+                // With no prior state, neither a cancellation nor a
+                // one-picture declaration can affect the next picture.
+                if let Some((nal, offset, state)) = volume
+                    && (clvs.volume.0.is_some() || state.persists(|v| v.ccv_persistence_flag))
+                {
+                    clvs.volume
+                        .release(id, Some((nal, offset, VvcDisplayState::Unknown)), |_| true);
+                }
+            }
         }
         clvs.orientation.display(
             id,

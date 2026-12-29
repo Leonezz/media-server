@@ -10,6 +10,82 @@ use crate::{VvcChromaFormat, VvcCodecError, VvcCodecResult, params::bounded_ue, 
 // H.274 §7.3 also permits code 6 (unspecified) for 4:2:0 chroma siting.
 const MAX_CHROMA_LOCATION: u8 = 6;
 
+/// H.274 §8.14.2. Eligibility of content colour volume (CCV) for this
+/// picture, independently of whether a local CCV declaration was sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VvcColourVolumeStatus {
+    /// The known colour description allows a CCV interpretation.
+    Applicable,
+    /// A mandatory ignore condition is known, even for a cancellation.
+    Ignored,
+    /// Missing external context, an unassigned matrix or an ATC that
+    /// is known only for part of the picture prevents a positive claim.
+    #[default]
+    Unknown,
+}
+
+impl VvcColourVolumeStatus {
+    pub(super) fn from_vui(vui: Option<&VvcVuiParameters>) -> Self {
+        use CicpTransferCharacteristics as Transfer;
+        let Some(vui) = vui else {
+            // H.266 D.11 allows the absent *structure* to be supplied
+            // externally. Missing fields inside a VUI instead infer 2.
+            return Self::Unknown;
+        };
+        let (Some(primaries), Some(transfer), Some(matrix)) = (
+            vui.vui_colour_primaries,
+            vui.vui_transfer_characteristics,
+            vui.vui_matrix_coeffs,
+        ) else {
+            return Self::Ignored;
+        };
+        // The separate restriction on the nominal transfer applies even
+        // when the preferred transfer is usable. H.274 §7.3 equates
+        // reserved primaries and transfer codes with 2, but does not
+        // specify that interpretation for reserved matrix codes.
+        if matches!(
+            primaries,
+            CicpColorPrimaries::Unspecified | CicpColorPrimaries::FutureReserved(_)
+        ) || matrix == CicpMatrixCoefficients::Unspecified
+            || matches!(
+                transfer,
+                Transfer::Unspecified
+                    | Transfer::FutureReserved(_)
+                    | Transfer::Gamma22
+                    | Transfer::Gamma28
+            )
+        {
+            Self::Ignored
+        } else if matches!(matrix, CicpMatrixCoefficients::FutureReserved(_)) {
+            Self::Unknown
+        } else {
+            Self::Applicable
+        }
+    }
+
+    pub(super) fn with_transfer(
+        self,
+        preferred: Option<codec_h26x::VvcAlternativeTransfer>,
+        partial: bool,
+    ) -> Self {
+        use CicpTransferCharacteristics as Transfer;
+        if self == Self::Ignored
+            || preferred.is_some_and(|p| {
+                matches!(
+                    p.preferred_transfer_characteristics,
+                    Transfer::Unspecified | Transfer::FutureReserved(_)
+                )
+            })
+        {
+            Self::Ignored
+        } else if partial {
+            Self::Unknown
+        } else {
+            self
+        }
+    }
+}
+
 /// Scan type constraints signalled by the active SPS. D.11 permits
 /// external VUI when the whole structure is absent.
 #[derive(Clone, Copy)]

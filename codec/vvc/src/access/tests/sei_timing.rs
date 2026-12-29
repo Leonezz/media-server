@@ -3,6 +3,7 @@
 use super::*;
 
 mod buffering;
+mod colour;
 mod decoding_unit;
 mod display;
 mod drap;

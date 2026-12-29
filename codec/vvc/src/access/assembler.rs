@@ -501,6 +501,18 @@ impl<T> VvcAccessUnit<T> {
             .transfer
             .source(self.picture.header.nuh_layer_id, false)
     }
+    /// CCV eligibility from the active VUI and ATC, even on pictures
+    /// without a new declaration. This does not imply full-picture scope.
+    pub fn content_colour_volume_status(&self) -> crate::access::VvcColourVolumeStatus {
+        self.targets.colour_volume_status(self.config())
+    }
+    /// Local CCV source in the entire AU and logical RBSP payload
+    /// offset. Includes partial, ignored and cancelling declarations.
+    pub fn content_colour_volume_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .volume
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self) -> Option<(usize, u32)> {

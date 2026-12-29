@@ -48,6 +48,7 @@ pub(super) struct SpsTiming {
     pub field_seq: bool,
     pub scan: Option<SourceScan>,
     pub constant_sar: bool,
+    volume: super::VvcColourVolumeStatus,
     pub zero_dpb: bool,
 }
 
@@ -171,6 +172,25 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// offset. Includes partial scope, which cannot replace a whole-picture source.
     pub fn alternative_transfer_source(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.transfer.source(layer, true)
+    }
+    /// CCV eligibility from the active VUI and ATC, even on pictures
+    /// without a new declaration. This does not imply full-picture scope.
+    /// Returns None for a layer with no picture in this AU.
+    pub fn content_colour_volume_status(
+        &self,
+        layer: VvcLayerId,
+    ) -> Option<crate::access::VvcColourVolumeStatus> {
+        let pu = self.pictures.iter().find(|pu| pu.layer == layer)?;
+        Some(
+            self.targets
+                .preferred
+                .colour_volume_status(layer, pu.timing.volume),
+        )
+    }
+    /// Local CCV source in the physical AU before extraction and logical RBSP payload
+    /// offset. Includes partial, ignored and cancelling declarations.
+    pub fn content_colour_volume_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.volume.source(layer, true)
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
@@ -1067,6 +1087,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                         field_seq: sequence.sps_field_seq_flag,
                         scan: sequence.vui.as_ref().map(|v| v.source_scan()),
                         constant_sar: sequence.constant_sar(),
+                        volume: super::VvcColourVolumeStatus::from_vui(sequence.vui.as_ref()),
                         zero_dpb: sequence
                             .dpb_parameters
                             .last()

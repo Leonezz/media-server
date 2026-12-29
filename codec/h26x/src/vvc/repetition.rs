@@ -71,7 +71,7 @@ pub enum VvcDependentRap {
     Extended(VvcExtendedDrap),
 }
 
-/// A complete H.274 §8.17 or §8.25 prefix message. A missing or
+/// A complete H.274 §8.14, §8.17 or §8.25 prefix message. A missing or
 /// malformed message cannot cancel an earlier display declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcDisplayUpdate<S> {
@@ -208,6 +208,37 @@ impl VvcSeiMessages {
             PictureSignal::Transfer(update) => Some(update),
             _ => None,
         }
+    }
+
+    /// Complete H.274 §8.14 syntax, independent of the active VUI and
+    /// ATC. A cancelled declaration remains distinct from missing data.
+    pub fn content_colour_volume_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<VvcDisplayUpdate<super::VvcContentColourVolume>> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::ContentColourVolume)
+        ) {
+            return None;
+        }
+        self.signal_at(
+            offset,
+            |list| {
+                let i = list
+                    .omitted_volumes
+                    .binary_search_by_key(&offset, |entry| entry.0)
+                    .ok()?;
+                Some(list.omitted_volumes[i].1)
+            },
+            |data| match data {
+                SeiData::Codec(VvcSeiPayload::ContentColourVolume(value)) => {
+                    Some(VvcDisplayUpdate::decoded(*value))
+                }
+                _ => None,
+            },
+        )
     }
 
     /// H.274 §8.25 update at a logical offset returned by [`Self::layer_payloads`].
@@ -434,6 +465,15 @@ impl VvcSeiMessages {
             .chain(self.omitted_pu_payloads.iter().copied())
     }
 
+    fn keep_picture_signal(&mut self, offset: u32, data: &SeiData<VvcSeiPayload>) {
+        if let Some(info) = PictureSignal::from_data(data) {
+            self.omitted_picture_signals.push((offset, info));
+        } else if let SeiData::Codec(VvcSeiPayload::ContentColourVolume(value)) = data {
+            self.omitted_volumes
+                .push((offset, VvcDisplayUpdate::decoded(*value)));
+        }
+    }
+
     pub(super) fn record_pu_payloads(
         &mut self,
         header: SeiPayload,
@@ -525,15 +565,16 @@ impl VvcSeiMessages {
             self.keep_declarations(header, offset, data);
             // Keep the parsed fields only when dropping their owning
             // message. Every entry is charged to MAX_PU_PAYLOADS above.
-            if let Some(info) = PictureSignal::from_data(data) {
-                self.omitted_picture_signals.push((offset, info));
-            } else if let Some(inner) = nested(data) {
-                self.omitted_picture_signals
-                    .extend(inner.messages.iter().filter_map(|m| {
-                        PictureSignal::from_data(&m.data).map(|info| (m.rbsp_offset, info))
-                    }));
+            if let Some(inner) = nested(data) {
+                for m in &inner.messages {
+                    self.keep_picture_signal(m.rbsp_offset, &m.data);
+                }
                 self.omitted_picture_signals
                     .extend_from_slice(&inner.omitted_picture_signals);
+                self.omitted_volumes
+                    .extend_from_slice(&inner.omitted_volumes);
+            } else {
+                self.keep_picture_signal(offset, data);
             }
             for entry in records(header, offset, data) {
                 self.omitted_pu_payloads.push(entry);

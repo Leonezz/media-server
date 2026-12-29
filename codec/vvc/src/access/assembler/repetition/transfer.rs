@@ -19,6 +19,14 @@ pub(in crate::access) struct Active {
 }
 
 impl Active {
+    pub(in crate::access) fn colour_volume_status(
+        &self,
+        layer: VvcLayerId,
+        base: crate::access::VvcColourVolumeStatus,
+    ) -> crate::access::VvcColourVolumeStatus {
+        base.with_transfer(self.get(layer), self.partial & super::bit(layer) != 0)
+    }
+
     pub(in crate::access) fn get(&self, layer: VvcLayerId) -> Option<VvcAlternativeTransfer> {
         self.values.as_ref()?[usize::from(layer.get())]
     }

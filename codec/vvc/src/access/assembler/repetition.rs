@@ -795,6 +795,11 @@ impl<'a> AuSei<'a> {
                     .orientation
                     .insert(layers, whole, source, update);
             }
+            if let Some(update) = messages.content_colour_volume_at(header, offset) {
+                // Eligibility is resolved against the target's active SPS
+                // after the entire AU, including any later ATC, is known.
+                self.targets.volume.insert(layers, whole, source, update);
+            }
             if let Some(update) = messages.sample_aspect_ratio_at(header, offset) {
                 // H.274 §8.17.2 forbids the message itself, including
                 // cancellation and updates targeting just one subpicture.

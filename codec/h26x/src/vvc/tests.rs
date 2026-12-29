@@ -1578,3 +1578,67 @@ fn layer_content_target_budget_includes_retained_and_omitted_wrappers() {
             if value==limit+1 && max==limit));
     }
 }
+
+#[test]
+fn ccv_lookup_keeps_original_ranges_and_charges_omitted_numeric_updates_once() {
+    use VvcDisplayUpdate::{Cancelled, Signalled};
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(skip);
+        let start = raw.len() as u32;
+        raw.extend([133, 8, 0x30, 149, 5, 0x44, 0, 0, 0, 11, 149, 1, 0xc0, 0x80]);
+        let report = inspect(Prefix, &rbsp_vec_to_ebsp_bytes(raw));
+        let sei = report.parsed.unwrap();
+        let mut updates = sei
+            .layer_payloads(0)
+            .map(|(h, offset, ..)| (offset - start, sei.content_colour_volume_at(h, offset)));
+        let Some((5, Some(Signalled(volume)))) = updates.next() else {
+            panic!()
+        };
+        assert!(volume.ccv_persistence_flag);
+        assert_eq!(volume.ccv_avg_luminance_value, Some(11));
+        assert_eq!(updates.next(), Some((12, Some(Cancelled))));
+        assert!(updates.next().is_none());
+        if skip == 0 {
+            assert!(sei.omitted_volumes.is_empty());
+            let avg = node(&report.tree, "ccv_avg_luminance_value");
+            assert_eq!(avg.span.byte_range(), 6..11);
+            assert_eq!(avg.span.effective_bits, 32);
+            assert_eq!(
+                report.tree.node_at_bit(avg.span.start),
+                BitHit::Node(avg.id)
+            );
+            assert_eq!(report.tree.ebsp_escapes.as_slice(), [8]);
+        } else {
+            assert_eq!(sei.omitted_volumes.len(), 2);
+            assert_eq!(
+                sei.retained_heap_bytes(),
+                buffer_bytes(&sei.messages)
+                    + buffer_bytes(&sei.omitted_pu_payloads)
+                    + buffer_bytes(&sei.omitted_volumes)
+                    + sei.omitted_targets.as_ref().unwrap().heap_bytes()
+            );
+        }
+    }
+    for (place, bad) in [(Suffix, 0xc0), (Prefix, 0)] {
+        let sei = inspect(place, &[149, 1, bad, 0x80]).parsed.unwrap();
+        let m = &sei.messages[0];
+        assert!(
+            sei.content_colour_volume_at(m.header, m.rbsp_offset)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn ccv_numeric_updates_do_not_bypass_the_per_nal_payload_limit() {
+    let limit = VvcSeiMessages::MAX_PU_PAYLOADS;
+    let mut raw = [149, 1, 0xc0].repeat(limit);
+    raw.push(0x80);
+    let messages = plain(Prefix, &raw).unwrap();
+    assert_eq!(messages.omitted_volumes.len(), limit - MAX_SEI_MESSAGES);
+    raw.pop();
+    raw.extend([149, 1, 0xc0, 0x80]);
+    assert!(matches!(plain(Prefix,&raw),
+        Err(SeiError::Framing(WireCodecError::LengthOverflow {value,max}))
+        if value==limit+1 && max==limit));
+}

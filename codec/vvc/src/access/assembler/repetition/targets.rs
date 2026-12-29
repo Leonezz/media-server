@@ -12,6 +12,8 @@ type Local<S> = Option<(usize, u32, Option<S>)>;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
+    pub volume_status: crate::access::VvcColourVolumeStatus,
+    pub volume: Local<VvcDisplayUpdate<codec_h26x::VvcContentColourVolume>>,
     pub alpha_primaries: u64,
     pub alpha_conflicts: u8,
     pub alpha: Local<VvcAlphaSignal>,
@@ -25,6 +27,7 @@ pub(crate) struct OutputSignals<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(in crate::access) volume: Targets<VvcDisplayUpdate<codec_h26x::VvcContentColourVolume>>,
     pub(in crate::access) transfer: Targets,
     pub(in crate::access) preferred: super::transfer::Active,
     pub(in crate::access) alpha: Targets<VvcAlphaSignal>,
@@ -44,6 +47,7 @@ impl Default for PictureTargets {
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            volume: Targets::new(present),
             transfer: Targets::new(present),
             preferred: super::transfer::Active::default(),
             alpha: Targets::new(present),
@@ -56,7 +60,8 @@ impl PictureTargets {
     }
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
-        self.transfer.retained_heap_bytes()
+        self.volume.retained_heap_bytes()
+            + self.transfer.retained_heap_bytes()
             + self.preferred.heap_bytes()
             + self.alpha.retained_heap_bytes()
             + self.grain.retained_heap_bytes()
@@ -64,6 +69,16 @@ impl PictureTargets {
             + self.aspect_ratio.retained_heap_bytes()
             + self.masks.retained_heap_bytes()
             + self.regions.retained_heap_bytes()
+    }
+
+    pub(in crate::access) fn colour_volume_status(
+        &self,
+        config: &VvcConfig,
+    ) -> crate::access::VvcColourVolumeStatus {
+        self.preferred.colour_volume_status(
+            config.layer_id(),
+            crate::access::VvcColourVolumeStatus::from_vui(config.sequence().vui.as_ref()),
+        )
     }
 
     pub(in crate::access) fn signals<'a, T>(
@@ -74,6 +89,8 @@ impl PictureTargets {
     ) -> OutputSignals<'a> {
         let layer = config.layer_id();
         OutputSignals {
+            volume_status: self.colour_volume_status(config),
+            volume: self.volume.local(layer),
             // Only a layered OLS can establish the primary CLVS boundaries.
             alpha_primaries: 0,
             alpha_conflicts: sdi.alpha_conflicts(layer),
