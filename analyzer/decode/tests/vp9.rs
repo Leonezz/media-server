@@ -273,6 +273,26 @@ fn an_independent_intra_after_damage_can_restart_without_becoming_a_keyframe() {
 }
 
 #[test]
+fn invalid_reference_profile_and_scale_keep_the_vp9_diagnostic() {
+    let oversized = [0x86, 0x00, 0x40, 0x90, 0x00, 0xff, 0x80, 0xff, 0x80];
+    for packet in [&[0x98][..], &oversized] {
+        let session = controlled(&[FULL_KEY, packet]);
+        let id = FrameId(1);
+        let DecodeState::Undecodable { missing_prereq, .. } =
+            playback().video().decode_frame(&session, id)
+        else {
+            panic!("reference must not be used");
+        };
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
+            "vp9.reference"
+        );
+        assert!(!missing_prereq.to_string().contains("cannot be shown again"));
+        assert!(analyzer_inputs::indexed_video_color(&session, id).is_none());
+    }
+}
+
+#[test]
 fn reference_compatibility_excludes_range_and_redisplay_uses_each_picture_metadata() {
     use analyzer_playback::frame::YuvMatrix::{Bt601, Bt601Full};
     // Slot 1 now belongs to the profile-0 intra-only picture. The inter

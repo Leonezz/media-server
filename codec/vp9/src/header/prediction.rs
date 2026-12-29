@@ -74,6 +74,15 @@ pub struct Vp9PictureSize {
     pub render: [NonZeroU32; 2],
 }
 
+/// VP9 §7.2.4. Check both coded dimensions against the same reference.
+/// The header needs one usable binding. Each inter block must also meet
+/// this condition for the predictors it actually selects.
+pub fn valid_reference_scale(reference: [usize; 2], current: [usize; 2]) -> bool {
+    reference.into_iter().zip(current).all(|(source, target)| {
+        source != 0 && source <= target.saturating_mul(2) && target <= source.saturating_mul(16)
+    })
+}
+
 impl Vp9InterPrediction {
     pub(super) fn read<E>(
         b: &mut impl BitCursor,

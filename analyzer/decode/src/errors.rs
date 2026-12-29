@@ -180,7 +180,15 @@ impl Diagnostic for VideoIssue {
                     _ => reason,
                 }
             }
-            Self::Missing(_) => reason!("video.missing_dependency"),
+            Self::Missing(source) => {
+                use analyzer_core::presentation::MissingDependency;
+                match find_source::<MissingDependency>(source) {
+                    Some(MissingDependency::Vp9ProfileMismatch(slot)) => {
+                        reason!(VP9_REFERENCE_CODE, slot = *slot)
+                    }
+                    _ => reason!("video.missing_dependency"),
+                }
+            }
             Self::VpConfig(_) => reason!("vp.config"),
             Self::Av1(source) => reason!(av1_failure(source).0),
             Self::Vp9(source) => reason!(vp9_failure(source).0),
@@ -250,6 +258,8 @@ fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
     }
 }
 
+const VP9_REFERENCE_CODE: &str = "vp9.reference";
+
 fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
     use codec_vp9::{decode::DecodeError, errors::Vp9CodecError};
     use wire_codec::WireCodecError::UnexpectedEof;
@@ -280,7 +290,7 @@ fn vp9_failure(source: &ContextError) -> (&'static str, &'static str) {
             ("vp9.size", "VP9 dimensions exceed the decode limit")
         }
         Some(DecodeError::Scale | DecodeError::ReferenceFormat) => {
-            ("vp9.reference", "Incompatible VP9 reference picture")
+            (VP9_REFERENCE_CODE, "Incompatible VP9 reference picture")
         }
         Some(DecodeError::Cancelled) => ("video.cancelled", "Video seek cancelled"),
         _ => ("vp9.decoder", "Invalid VP9 picture data"),
