@@ -79,27 +79,7 @@ fn native_strps<T, R: Copy + Eq>(
         return None;
     };
     let slice = &au.slices()[0];
-    let prefix = |list: usize| {
-        let entries = &refs.lists[list];
-        let count = slice.active_counts()[list];
-        let selected = slice
-            .reference_lists(au.picture_header())
-            .get(list)?
-            .selected(au.config().sequence(), list)?;
-        // §§7.4.8 (139), 8.3.2. Inactive STRPs may be missing from
-        // the DPB. In a P slice even a nonempty L1 is wholly inactive.
-        let used = list == 0 || slice.slice_type() == VvcSliceType::B;
-        if (count > 0) != used
-            || entries.len() != selected.entries.len()
-            || entries
-                .iter()
-                .any(|r| !matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
-        {
-            return None;
-        }
-        super::active_bindings(entries, count).ok()
-    };
-    let active = [prefix(0)?, prefix(1)?];
+    let active = super::layered::active_with_strp_tails(au, refs)?;
     // §7.4.8. The producer's ColPic index is independent of each
     // block's ref_idx_lX. Check the selected slot with its source ID.
     let collocated = match slice.collocated_reference(au.picture_header()) {

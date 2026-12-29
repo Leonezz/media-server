@@ -260,6 +260,42 @@ pub(super) fn native_colpic_tools<S>(pu: &crate::access::CodedPicture<'_, S>) ->
         && !seq.sps_smvd_enabled_flag
 }
 
+// §§7.4.8 (139), 8.3.2–3. An inactive STRP can preserve a DPB
+// entry for a later picture or be missing. It cannot supply motion.
+// Check both the selected RPL and the externally supplied bindings.
+pub(super) fn active_with_strp_tails<'a, S, T>(
+    picture: &crate::access::CodedPicture<'_, S>,
+    refs: &'a crate::output::VvcSliceReferences<T>,
+) -> Option<[&'a [super::VvcReferenceBinding<T>]; 2]> {
+    let [slice] = picture.slices() else {
+        return None;
+    };
+    let lists = slice.reference_lists(picture.picture_header());
+    let prefix = |list: usize| {
+        let bindings = &refs.lists[list];
+        let count = slice.active_counts()[list];
+        // Even a nonempty L1 is wholly inactive on a P slice.
+        let used = list == 0 || slice.slice_type() == crate::access::VvcSliceType::B;
+        let selected = lists
+            .get(list)?
+            .selected(picture.config().sequence(), list)?;
+        if (count > 0) != used || bindings.len() != selected.entries.len() {
+            return None;
+        }
+        let active = super::active_bindings(bindings, count).ok()?;
+        for (entry, binding) in selected.entries.iter().zip(bindings).skip(active.len()) {
+            if entry.ilrp_idx.is_some()
+                || entry.st_ref_pic_flag == Some(false)
+                || !matches!(binding.target, VvcReferenceTarget::ShortTerm(_))
+            {
+                return None;
+            }
+        }
+        Some(active)
+    };
+    Some([prefix(0)?, prefix(1)?])
+}
+
 // §§7.4.8 and 8.3.2. With one native STRP and a resampled ILRP,
 // only the STRP can be ColPic. Layered preflight checks the original
 // RPL entries and the exact ColPic binding, including its source id.
@@ -267,7 +303,7 @@ pub(super) fn mixed_rpr_pair<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &crate::output::VvcSliceReferences<T>,
 ) -> bool {
-    let [[a], [b]] = refs.lists.each_ref().map(Vec::as_slice) else {
+    let Some([[a], [b]]) = active_with_strp_tails(picture, refs) else {
         return false;
     };
     let (local, direct, native_list) = if matches!(a.target, VvcReferenceTarget::ShortTerm(_)) {
@@ -283,7 +319,7 @@ pub(super) fn mixed_rpr_pair<S, T>(
     past < poc
         && [local, direct]
             .iter()
-            .all(|r| r.active && matches!(r.source, VvcReferenceSource::Picture { .. }))
+            .all(|r| matches!(r.source, VvcReferenceSource::Picture { .. }))
         && local.scale.is_some_and(|s| !s.constraints_active)
         && direct
             .scale

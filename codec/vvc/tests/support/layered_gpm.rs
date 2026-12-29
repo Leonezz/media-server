@@ -728,21 +728,54 @@ pub const SHARED_TMVP_HASHES: [&str; 2] = [
     "fe87d328ea0a02b33e90b7f588e7bdf71645ff3e8572974f9789331f87a0f453",
 ];
 
+fn append_const4(data: &mut Vec<u8>, poc: u8) {
+    let next = data.len();
+    data.extend_from_within(972..1205);
+    data[next + 13] = (poc << 2) | 2;
+    data[next + 119] = poc;
+    data[next + 215] = poc;
+    data.extend_from_slice(&CONST4_CABAC);
+}
+
 // VTM 24.0, OLS 2. Insert a native SbCol picture before Const4.
 // The last AU keeps the mixed RPLs, with all three POCs advanced.
 pub fn shared_tmvp_chain() -> Vec<u8> {
     let mut data = SpatialProf::L0.shared_strp_upper(false);
-    let next = data.len();
-    data.extend_from_within(972..1205);
-    data[next + 13] = 0x0e;
-    data[next + 119] = 3;
-    data[next + 215] = 3;
-    data.extend_from_slice(&CONST4_CABAC);
+    append_const4(&mut data, 3);
     // QP 45. Quad split, then four 32×32 skip CUs selecting SbCol.
     data.splice(
         1188..1214,
         SHARED_TMVP_HEADER.into_iter().chain([0xf9, 0x4e, 0xd2]),
     );
+    data
+}
+
+// VTM 24.0, OLS 2. At POC 3, L1[0] is the scaled base and
+// L1[1] is inactive. Keep POC 1 for POC 4 or name a missing POC 5.
+pub const RETAINED_TMVP_HASHES: [&str; 2] = [
+    "c46e9bb3984036400698dd3623aeee1b93496e84f99f03eecae31875347edd52",
+    "a142d000a1f8491846456eb93f1c8ad6a60bf64a9d99c9fdb4dd236247c15653",
+];
+
+pub fn inactive_tmvp_chain(keep: bool) -> Vec<u8> {
+    let mut data = shared_tmvp_chain();
+    let end = data.len() - CONST4_CABAC.len();
+    let delta = if keep { 0x72 } else { 0x62 };
+    data.splice(
+        end - 17..end,
+        [
+            0xd5, 0x24, 0xde, delta, 0xde, 0xc2, 0x48, 0x0c, 0xcc, 0x0b, 0xb9, 0x03, 0xec, 0x0c,
+            0xa8, 0x0e, 0x46, 0xf0,
+        ],
+    );
+    if keep {
+        append_const4(&mut data, 4);
+        let end = data.len() - CONST4_CABAC.len();
+        data[end - 17..end].copy_from_slice(&[
+            0xd5, 0x24, 0x75, 0xad, 0xec, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x90, 0x3e, 0xc0, 0xca,
+            0x80, 0xe4, 0x6f,
+        ]);
+    }
     data
 }
 

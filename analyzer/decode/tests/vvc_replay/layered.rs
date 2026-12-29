@@ -763,7 +763,7 @@ fn replay_weighted_upper(
     let s = open("weighted.vvc", ended(&without_hashes(data)));
     let frames = assemblies(&s).unwrap().frames();
     let mut cursor = playback().video();
-    assert!(matches!(frames.len(), 3 | 9 | 12));
+    assert!(matches!(frames.len(), 3 | 9 | 12 | 15));
     let last_index = frames.len() - 1;
     let last = ready(&mut cursor, &s, last_index);
     let mut hash = Sha256::new();
@@ -1166,6 +1166,33 @@ fn a_p_colpic_replays_only_l0_before_the_b_slice_chooses_its_list() {
             },
         );
     }
+}
+
+#[test]
+fn a_retained_strp_replays_from_its_original_frame_after_changing_lists() {
+    let mut first = None;
+    replay_weighted_upper(
+        &gpm::inactive_tmvp_chain(true),
+        gpm::RETAINED_TMVP_HASHES[1],
+        |i, [base, _], previous, units| {
+            if i == 8 {
+                first = previous;
+            } else if i == 11 {
+                assert_eq!(
+                    units.at(32, 32).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(previous.unwrap(), 2, 0, 20, -24),
+                        spatial_vector(base, 3, 0, 0, 0)
+                    ])
+                );
+            } else if i == 14 {
+                assert_eq!(
+                    units.subblock_at(20, 24).unwrap().vectors,
+                    [spatial_vector(first.unwrap(), 1, 0, 40, -52), None]
+                );
+            }
+        },
+    );
 }
 
 #[test]

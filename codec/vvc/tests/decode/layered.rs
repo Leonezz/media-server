@@ -4946,6 +4946,120 @@ fn a_p_colpic_cannot_activate_l1_or_substitute_its_collocated_slot() {
 }
 
 #[test]
+fn a_mixed_inactive_strp_can_be_missing_or_supply_the_next_colpic() {
+    for (keep, expected) in [
+        (false, gpm::SHARED_TMVP_HASHES),
+        (true, gpm::RETAINED_TMVP_HASHES),
+    ] {
+        let aus = without_suffix_sei(&gpm::inactive_tmvp_chain(keep));
+        let mut order = VvcLayeredOutputOrder::default();
+        let retained = VvcReferenceSource::Picture { id: 5, poc: 1 };
+        for (i, au) in aus.iter().enumerate() {
+            let result = order
+                .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
+                .unwrap();
+            let refs = &result[2].batch.references[0];
+            if i == 3 {
+                let tail = refs.lists[1][1];
+                assert!(!tail.active);
+                assert_eq!(
+                    tail.target,
+                    VvcReferenceTarget::ShortTerm(if keep { 1 } else { 5 })
+                );
+                assert_eq!(
+                    tail.source,
+                    if keep {
+                        retained
+                    } else {
+                        VvcReferenceSource::Missing
+                    }
+                );
+                assert_eq!(
+                    refs.collocated,
+                    Some(VvcReferenceSource::Picture { id: 8, poc: 2 })
+                );
+            } else if i == 4 {
+                assert_eq!(refs.collocated, Some(retained));
+                assert_eq!(refs.lists[0][0].source, retained);
+            }
+        }
+        check_resampled_outputs(&aus, expected, |i, _, top| {
+            if i == 3 {
+                assert_eq!(
+                    top.subblock_at(20, 24),
+                    Some([direct_vector(2)(12, -16), None])
+                );
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([direct_vector(2)(20, -24), direct_vector(3)(0, 0)])
+                );
+            } else if i == 4 {
+                assert_eq!(
+                    top.subblock_at(20, 24),
+                    Some([direct_vector(1)(40, -52), None])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn an_unused_active_slot_is_not_an_inactive_strp_tail() {
+    // VTM 24.0. Activate L1[1] and recode the explicit ref_idx_l1
+    // bins at QP 45. Every CU still selects index 0.
+    let mut data = gpm::shared_tmvp_chain();
+    data.splice(
+        data.len() - 28..,
+        [
+            0xd5, 0x24, 0xde, 0x7a, 0x5b, 0xd8, 0x49, 0x01, 0x99, 0x81, 0x76, 0x88, 0x1f, 0x60,
+            0x65, 0x40, 0x72, 0x37, 0x80, 0xfa, 0xe9, 0x56, 0x60, 0x4a, 0x59, 0xfa, 0xe8, 0x0b,
+            0xf0, 0x60,
+        ],
+    );
+    let aus = without_suffix_sei(&data);
+    let top = aus[3].pictures().nth(2).unwrap();
+    assert_eq!(top.slices()[0].active_counts(), [1, 2]);
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for au in &aus[..3] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    assert!(matches!(
+        failure(decoder.decode(&aus[3]), Some(2)),
+        DecodeError::Unsupported("mixed or subpicture RPR")
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&aus[3]), None),
+        DecodeError::MissingReference
+    ));
+}
+
+#[test]
+fn dropping_an_inactive_strp_fails_at_its_first_active_use_and_resets() {
+    let good = gpm::inactive_tmvp_chain(true);
+    let mut lost = gpm::inactive_tmvp_chain(false);
+    lost.extend_from_slice(&good[lost.len()..]);
+    let aus = without_suffix_sei(&lost);
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for au in &aus[..4] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    assert!(matches!(
+        failure(decoder.decode(&aus[4]), None),
+        DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "missing active reference picture"
+        })
+    ));
+    let fresh = without_suffix_sei(&good);
+    assert!(matches!(
+        failure(decoder.decode(&fresh[4]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &fresh {
+        decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
 fn a_non_reference_picture_cannot_supply_either_temporal_hop() {
     for (offset, consumer) in [(882, 2), (1186, 3)] {
         let mut data = gpm::shared_tmvp_chain();
