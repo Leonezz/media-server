@@ -1035,6 +1035,18 @@ and preserves a missing or unverifiable dependency at the requested depth.
   D.2.2. Filler and direct timing each require their own NAL units.
   When picture timing is common to all output layer sets, PT messages
   must be direct and can share a NAL only with other PT messages.
+  The active buffering period determines the syntax of picture timing and
+  decoding unit information for matching output layer sets and subpictures.
+  Suffix types 0, 1, 130 and 203 remain opaque. Their type codes affect NAL
+  composition and extraction but leave the active timing context intact.
+  Nested selections share a subpicture ID width across the CVS and agree
+  on the number of subpictures in targeted multi-subpicture layers.
+  A constrained RASL encoding indication (H.266 §D.10.2) must cover the
+  first picture of the CVSS AU and persists through the CVS. Picture
+  assembly checks DMVR and reference wraparound. Reference binding checks
+  the selected collocated picture against the associated CRA in decoding
+  order. Reconstruction checks actual CCLM use in P and B slices, including
+  local chroma trees, independently of block-map collection.
   The assembler counts restricted repetitions across direct and nested SEI
   in the same picture unit. A fifth copy
   of the same payload type and RBSP bytes fails even in a discarded layer.
@@ -1118,6 +1130,11 @@ and preserves a missing or unverifiable dependency at the requested depth.
   an open key or a [random access switch](../codec/av2/tests/decode/switch.rs)
   with all required headers and an empty long-term reference list (§§7.4.4–5).
   A declared key must be available even if only a later picture uses it.
+  A RAS may follow ordinary pictures in its temporal unit, including
+  inter predictions and lower-layer outputs (§§7.3.6 and 7.4.1).
+  Replay starts with empty reference slots. All inputs to size derivation,
+  reference ordering and prediction must resolve within that unit.
+  Hidden pictures contribute references without becoming preview outputs.
   Only the open key starts leading-picture suppression. Neither entry
   promotes the sample to a closed key.
   The assembler tracks entry per logical stream across X identifier changes.

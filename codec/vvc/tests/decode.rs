@@ -168,6 +168,52 @@ fn leading_and_reordered_vvenc_pictures_match_independent_reconstruction() {
 }
 
 #[test]
+fn crei_checks_the_local_chroma_tree_without_requiring_a_block_map() {
+    // VTM 24.0, 64x64 Main 10 4:2:0, intra period and GOP size 2.
+    // Only the top-left 24x32 of the middle input frame differs from
+    // neutral grey, with one value per 8x8 square and matching chroma.
+    // VTM reports exactly one LM_CHROMA_IDX at (8,0), 16x32, in B RASL 1.
+    // Its three luma CUs are 4x32, 8x32 and 4x32, none carries the flag.
+    let source = include_bytes!("vtm-crei-local-cclm.vvc");
+    reference_output(
+        source,
+        3,
+        "74332129530ea1f3e8bf2e2a159e3b796b720b2db6d8d414e2ffbf4a65e257fb",
+    );
+    // The SPS also allows CCLM here, but this constrained stream never
+    // selects it for the B slice.
+    reference_output(
+        include_bytes!("vtm-crei.vvc"),
+        3,
+        "fab86b96cb5c6b5bb3d74d721888af099c45fdd762ae6a46f5818cbdcd6c8fec",
+    );
+    // Add only the indication, immediately before the first PH.
+    let crei = [0, 0, 0, 1, 0, 0xb9, 207, 0, 0x80];
+    let pictures = assemble(&[&source[..229], &crei, &source[229..]].concat());
+    for budget in [None, Some(0), Some(1), Some(512 * 1024)] {
+        let mut decoder = budget.map(Decoder::with_block_maps).unwrap_or_default();
+        decoder
+            .decode_without_block_map(&pictures[0])
+            .unwrap()
+            .unwrap();
+        decoder.decode(&pictures[1]).unwrap().unwrap();
+        assert!(matches!(
+            decoder.decode(&pictures[2]),
+            Err(DecodeError::Syntax(VvcCodecError::InvalidPicture {
+                reason: "CCLM in a constrained RASL P or B slice"
+            }))
+        ));
+        assert!(matches!(
+            decoder.decode(&pictures[2]),
+            Err(DecodeError::MissingReference)
+        ));
+        // Cold CRA skips the RASL. No CU syntax is available to validate.
+        decoder.decode(&pictures[1]).unwrap().unwrap();
+        assert!(decoder.decode(&pictures[2]).unwrap().is_none());
+    }
+}
+
+#[test]
 fn only_a_cold_cra_skips_its_associated_rasl() {
     check(
         refresh::VVENC,

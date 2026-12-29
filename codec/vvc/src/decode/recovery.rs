@@ -36,7 +36,7 @@ use super::{
     rpr::{ColumnScale, Mapping, Sampler},
 };
 use crate::{
-    VvcChromaFormat, VvcConfig, VvcNaluType,
+    VvcChromaFormat, VvcCodecError, VvcConfig, VvcNaluType,
     access::CodedPicture,
     access::VvcSliceType,
     output::{VvcOutputBatch, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
@@ -88,16 +88,33 @@ pub(super) struct Rows<'a, 's> {
 
 enum RowReader<'a, 's> {
     Walker(&'s mut CtuWalker<'a, 'a>),
-    Subsets(Box<rows::Reader<'a, 's>>),
+    Subsets {
+        reader: Box<rows::Reader<'a, 's>>,
+        check_cclm: bool,
+    },
 }
 
 pub(super) type Leaves = (Vec<CtuCu>, Vec<LeafCuInfo>, Vec<LeafCuResidual>);
+
+fn check_no_cclm(used: bool) -> Result<()> {
+    if used {
+        return Err(VvcCodecError::picture("CCLM in a constrained RASL P or B slice").into());
+    }
+    Ok(())
+}
 
 impl<'a> Rows<'a, '_> {
     pub(super) fn decode(&mut self, ctu: &CtuPos) -> Result<Leaves> {
         match &mut self.syntax {
             RowReader::Walker(reader) => decode_ctu(reader, ctu),
-            RowReader::Subsets(reader) => reader.decode(ctu),
+            RowReader::Subsets { reader, check_cclm } => {
+                let leaves = reader.decode(ctu)?;
+                if *check_cclm {
+                    // Include local chroma leaves without a luma observation.
+                    check_no_cclm(leaves.1.iter().any(LeafCuInfo::uses_cclm))?;
+                }
+                Ok(leaves)
+            }
         }
     }
 
@@ -107,7 +124,7 @@ impl<'a> Rows<'a, '_> {
                 reader.finish_slice().map_err(backend)?;
                 Ok((reader.arith_bits_consumed(), reader.sao_picture()))
             }
-            RowReader::Subsets(reader) => reader.finish(walker),
+            RowReader::Subsets { reader, .. } => reader.finish(walker),
         }
     }
 }
@@ -554,17 +571,22 @@ impl Recovery {
                     col.map_or(0, |(_, index)| index as u32),
                 );
             }
+            // D.10.2 applies to every CU of P/B slices, including intra CUs.
+            let check_cclm = au.constrained_rasl() && sh.sh_slice_type != SliceType::I;
             let rows = if let Some(layout) = row_layout {
                 let syntax = match syntax.as_mut() {
                     Some(reader) => RowReader::Walker(reader),
-                    None => RowReader::Subsets(Box::new(rows::Reader::new(
-                        &walker,
-                        layout,
-                        tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,
-                        alf,
-                        tiled_alf.as_mut().map(|(_, grid)| grid).zip(placement),
-                        qp_subdiv,
-                    )?)),
+                    None => RowReader::Subsets {
+                        reader: Box::new(rows::Reader::new(
+                            &walker,
+                            layout,
+                            tiles.as_mut().ok_or(DecodeError::InconsistentPicture)?,
+                            alf,
+                            tiled_alf.as_mut().map(|(_, grid)| grid).zip(placement),
+                            qp_subdiv,
+                        )?),
+                        check_cclm,
+                    },
                 };
                 let first_ctu = next_ctu;
                 if tiled {
@@ -607,6 +629,10 @@ impl Recovery {
                 sampler.as_mut(),
                 (i, placement),
             )?;
+            if check_cclm && !subsets {
+                // A separate walker may have decoded the syntax.
+                check_no_cclm(syntax.as_ref().unwrap_or(&walker).used_cclm())?;
+            }
             if let Some(data) = &mut tiles {
                 let last_row = row_layout.unwrap_or(layout).pic_height_in_ctbs_y - 1;
                 data.finish_region(last_row, consumed)?;
