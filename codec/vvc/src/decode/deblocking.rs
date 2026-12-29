@@ -521,7 +521,7 @@ pub(super) fn plan<S, T>(
     batch: &VvcOutputBatch<T>,
     walker: bool,
     tiles: Option<FilterPlan>,
-    slice_regions: bool,
+    resampled_regions: bool,
 ) -> Result<FilterPlan, DecodeError> {
     if au.slices().len() < 2 {
         return Ok(FilterPlan::Picture);
@@ -546,14 +546,13 @@ pub(super) fn plan<S, T>(
     if batch.references.len() != au.slices().len() {
         return Err(DecodeError::InconsistentPicture);
     }
-    // §8.8.3.5, Note 1. With open DBF edges, supports_slice_regions
-    // requires actual RPR. The bounded region pass resolves motion
-    // against each slice's own lists before the next walker opens.
-    // Both the deblocking grid and the temporal field carry POCs.
+    // §§8.5.2.12 and 8.8.3.5, Note 1. The bounded RPR pass
+    // resolves the temporal field and any deblocking grid against
+    // each slice's own lists before the next walker opens. SAO uses
+    // reconstructed samples, independent of the reference lists.
     if reason.is_none()
-        && slice_regions
+        && resampled_regions
         && tiles == Some(FilterPlan::Separate)
-        && common.is_some()
         && !independent(au)
     {
         return Ok(FilterPlan::Separate);

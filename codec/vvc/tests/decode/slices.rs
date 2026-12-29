@@ -681,7 +681,7 @@ fn cross_slice_deblocking_compares_the_actual_pictures_selected_by_each_list() {
     // VTM 24.0 controls. Open the PPS filter edges and reverse
     // the middle slice's L0 at POC 2, then both lists at POC 4.
     // L0[0] still selects POC 2 for TMVP. No CABAC bytes change.
-    for (stream, switches, headers, p, digest) in [
+    for (stream, switches, headers, p, dbf, digests) in [
         (
             RPR_TMVP_STRIPS,
             &[(88, 0x08)][..],
@@ -690,7 +690,11 @@ fn cross_slice_deblocking_compares_the_actual_pictures_selected_by_each_list() {
                 (2285, [0x33, 0x59, 0xad, 0x49, 0xae]),
             ],
             (32, 31),
-            "dfefaefd9cad97ec8536f1cd1c86aca068967cd65fcdf9edf53a5fa832753a1f",
+            (91, [0x40, 0x40]),
+            [
+                "dfefaefd9cad97ec8536f1cd1c86aca068967cd65fcdf9edf53a5fa832753a1f",
+                "3479cd9ec5de8529d24a39afdf81240cedc5a367ba987b1a400d194aa3817885",
+            ],
         ),
         (
             RPR_TMVP_COLUMNS,
@@ -700,7 +704,11 @@ fn cross_slice_deblocking_compares_the_actual_pictures_selected_by_each_list() {
                 (2471, [0x33, 0x59, 0xad, 0x4b, 0xae]),
             ],
             (31, 32),
-            "831348c8ffa1dbdebf816c475ef6e7e63e6afae4da30f6917b218b1a81b482ca",
+            (88, [0xa0, 0x20]),
+            [
+                "831348c8ffa1dbdebf816c475ef6e7e63e6afae4da30f6917b218b1a81b482ca",
+                "d137d167c0e90efd33dc4813a177ac2ea556f10d0367ab42ced2ee86274f0a25",
+            ],
         ),
     ] {
         let mut bytes = stream.to_vec();
@@ -710,50 +718,173 @@ fn cross_slice_deblocking_compares_the_actual_pictures_selected_by_each_list() {
         for (offset, sh) in headers {
             bytes[offset..offset + sh.len()].copy_from_slice(&sh);
         }
-        let mut order = VvcOutputOrder::default();
-        let mut support = DecodeSupport::default();
-        let mut plain = Decoder::default();
-        let mut mapped = Decoder::with_block_maps(256 * 1024);
-        let mut hash = Sha256::new();
-        for (i, au) in without_suffix_sei_from(&bytes, 0).iter().enumerate() {
-            support
-                .advance(au, &order.observe(au, ()).unwrap())
-                .unwrap();
-            let expected = plain.decode(au).unwrap().unwrap();
-            let pic = mapped.decode(au).unwrap().unwrap();
-            if i == 4 {
-                let grid = au.config().picture().grid.as_ref().unwrap();
-                assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(true));
-                assert_ne!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
-                // §8.8.3.5. Same slots and vectors across the seam, but
-                // different pictures. The horizontal case has Cbf_Y=0
-                // on both sides. The VTM luma at (40,29) goes from
-                // 343 to 363 with DBF and takes no further SAO offset.
-                let map = pic.block_map().unwrap();
-                for ((x, y), slice, poc) in [(p, 0, 2), ((32, 32), 1, 3)] {
-                    let unit = map.at(x, y).unwrap();
-                    assert_eq!(unit.slice_index, slice);
-                    let super::InterMotion::Translational([Some(a), Some(b)]) = unit.motion else {
-                        panic!("expected bidirectional motion")
-                    };
-                    for (mv, expected) in [(a, [128, 48]), (b, [96, 64])] {
-                        assert_eq!((mv.ref_idx, mv.reference.poc()), (1, Some(poc)));
-                        assert_eq!([mv.dx_16, mv.dy_16], expected);
-                    }
-                }
-                if stream == RPR_TMVP_STRIPS {
-                    assert_eq!(pic.rows(0).nth(29).unwrap()[40], 363);
+
+        for (disabled, digest) in [false, true].into_iter().zip(digests) {
+            if disabled {
+                // In PPS 0 disable deblocking, omit beta/tC and realign.
+                // The single-slice half-resolution pictures retain PPS 3.
+                bytes.splice(dbf.0..dbf.0 + 3, dbf.1);
+            }
+            let frames = without_suffix_sei_from(&bytes, 0);
+            let au = &frames[4];
+            assert_eq!(
+                au.config().picture().pps_deblocking_filter_disabled_flag,
+                Some(disabled)
+            );
+            assert!(
+                au.slices()
+                    .iter()
+                    .all(|sh| sh.controls.sh_sao_luma_used_flag == Some(true))
+            );
+            let pics = check_crossing_references(&frames, digest);
+            let pic = &pics[4];
+            let grid = au.config().picture().grid.as_ref().unwrap();
+            assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(true));
+            assert_ne!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
+            // §8.8.3.5. Same slots and vectors across the seam, but
+            // different pictures. The horizontal case has Cbf_Y=0
+            // on both sides. The VTM luma at (40,29) goes from
+            // 343 to 363 with DBF and takes no further SAO offset.
+            let map = pic.block_map().unwrap();
+            for ((x, y), slice, poc) in [(p, 0, 2), ((32, 32), 1, 3)] {
+                let unit = map.at(x, y).unwrap();
+                assert_eq!(unit.slice_index, slice);
+                let super::InterMotion::Translational([Some(a), Some(b)]) = unit.motion else {
+                    panic!("expected bidirectional motion")
+                };
+                for (mv, expected) in [(a, [128, 48]), (b, [96, 64])] {
+                    assert_eq!((mv.ref_idx, mv.reference.poc()), (1, Some(poc)));
+                    assert_eq!([mv.dx_16, mv.dy_16], expected);
                 }
             }
-            for c in 0..3 {
-                assert!(pic.rows(c).eq(expected.rows(c)));
-                for sample in pic.rows(c).flatten() {
-                    hash.update(sample.to_le_bytes());
-                }
+            if !disabled && stream == RPR_TMVP_STRIPS {
+                assert_eq!(pic.rows(0).nth(29).unwrap()[40], 363);
             }
         }
-        assert_eq!(format!("{:x}", hash.finalize()), digest);
     }
+}
+
+fn check_crossing_references(frames: &[VvcAccessUnit], digest: &str) -> Vec<super::Picture> {
+    let mut order = VvcOutputOrder::default();
+    let mut support = DecodeSupport::default();
+    let mut plain = Decoder::default();
+    let mut mapped = Decoder::with_block_maps(256 * 1024);
+    let mut hash = Sha256::new();
+    let mut pictures = Vec::new();
+    for au in frames {
+        support
+            .advance(au, &order.observe(au, ()).unwrap())
+            .unwrap();
+        let expected = plain.decode(au).unwrap().unwrap();
+        let pic = mapped.decode(au).unwrap().unwrap();
+        for c in 0..3 {
+            assert!(pic.rows(c).eq(expected.rows(c)));
+            for sample in pic.rows(c).flatten() {
+                hash.update(sample.to_le_bytes());
+            }
+        }
+        pictures.push(pic);
+    }
+    assert_eq!(format!("{:x}", hash.finalize()), digest);
+    pictures
+}
+
+#[test]
+fn crossing_permission_without_filters_still_uses_slice_local_references() {
+    // Same VTM 24.0 source. No WPP, DBF, SAO or ALF. Reverse only
+    // L1 in the middle strip or L0 in the middle column at POC 2.
+    for (stream, switches, sh, poc, digest) in [
+        (
+            RPR_UNEVEN_STRIPS,
+            &[(88, 0x08)][..],
+            [0x33, 0xf6, 0xb5, 0x23, 0x80],
+            1,
+            "811fe528fa56c7d500c59db6b01f358e17888d06b95fb84f23186671416f586d",
+        ),
+        (
+            RPR_UNEVEN_COLUMNS,
+            &[(84, 0x20), (85, 0x04)],
+            [0x33, 0x59, 0xfd, 0x23, 0x80],
+            0,
+            "60f64e40762ccde188c49a2f7d70daf234d1ff6f92eb5b6b3514cf6be6bd82cc",
+        ),
+    ] {
+        let mut bytes = stream.to_vec();
+        for &(offset, flag) in switches {
+            bytes[offset] |= flag;
+        }
+        bytes.splice(342..346, sh);
+        let frames = without_suffix_sei_from(&bytes, 0);
+        let pics = check_crossing_references(&frames, digest);
+        let cu = pics[2].block_map().unwrap().at(32, 32).unwrap();
+        let super::InterMotion::Translational([Some(a), Some(b)]) = cu.motion else {
+            panic!("expected bidirectional motion")
+        };
+        assert_eq!((a.ref_idx, b.ref_idx), (0, 1));
+        assert_eq!(
+            (a.reference.poc(), b.reference.poc()),
+            (Some(poc), Some(poc))
+        );
+        if stream == RPR_UNEVEN_COLUMNS {
+            // The SPS permits RPR. Simulate a batch with no actual scaling.
+            // The shared native walker cannot resolve conflicting slots.
+            let mut order = VvcOutputOrder::default();
+            let mut support = DecodeSupport::default();
+            for au in &frames[..2] {
+                support
+                    .advance(au, &order.observe(au, ()).unwrap())
+                    .unwrap();
+            }
+            let mut batch = order.observe(&frames[2], ()).unwrap();
+            let native = batch.references[0].lists[0][1].scale.unwrap();
+            assert!(!native.constraints_active);
+            for entry in batch
+                .references
+                .iter_mut()
+                .flat_map(|r| r.lists.iter_mut().flatten())
+            {
+                entry.scale = Some(native);
+            }
+            assert!(matches!(
+                support.advance(&frames[2], &batch),
+                Err(DecodeError::Unsupported("per-slice reference lists"))
+            ));
+        }
+    }
+}
+
+#[test]
+fn sao_only_tmvp_still_requires_an_unscaled_collocated_picture() {
+    // Same middle-column lists as the SAO-only VTM control. At
+    // POC 4, disabling TMVP removes the temporal contribution to
+    // both active vectors. Selecting the smaller POC 3 is invalid.
+    let mut bytes = RPR_TMVP_COLUMNS.to_vec();
+    bytes[84] |= 0x20;
+    bytes[85] |= 0x04;
+    bytes[1885..1890].copy_from_slice(&[0x33, 0x59, 0xfd, 0x29, 0x2e]);
+    bytes.splice(88..91, [0xa0, 0x20]);
+    let mut invalid = bytes.clone();
+    invalid.splice(2470..2475, [0x33, 0x59, 0xad, 0x4b, 0x4b, 0x80]);
+    check_bad_colpic(&without_suffix_sei_from(&invalid, 0));
+
+    bytes[2370] &= !2;
+    bytes[2380..2382].copy_from_slice(&[0xab, 0x80]);
+    bytes[2470..2475].copy_from_slice(&[0x33, 0x59, 0xad, 0x4a, 0xb8]);
+    bytes[2638..2640].copy_from_slice(&[0xab, 0x80]);
+    let frames = without_suffix_sei_from(&bytes, 0);
+    assert_eq!(
+        frames[4].picture_header().ph_temporal_mvp_enabled_flag,
+        Some(false)
+    );
+    let pics = check_crossing_references(
+        &frames,
+        "4db43b7181e8ef35e6312aa68ef8335a61cfcc21e0b34bdcdfb6f8bd2e89bf08",
+    );
+    let unit = pics[4].block_map().unwrap().at(32, 32).unwrap();
+    let super::InterMotion::Translational([Some(a), Some(b)]) = unit.motion else {
+        panic!("expected bidirectional motion")
+    };
+    assert_eq!([a.dx_16, a.dy_16, b.dx_16, b.dy_16], [32, -16, 0, 0]);
 }
 
 #[test]
@@ -762,7 +893,10 @@ fn tmvp_rejects_a_scaled_colpic_before_publishing_any_slice() {
     // Change only the middle SH to L1[0] and restore its alignment.
     let mut bytes = RPR_TMVP_COLUMNS.to_vec();
     bytes[2474..2476].copy_from_slice(&[0xaa, 0xe0]);
-    let frames = assemble(&bytes);
+    check_bad_colpic(&assemble(&bytes));
+}
+
+fn check_bad_colpic(frames: &[VvcAccessUnit]) {
     for mut decoder in [
         Decoder::default(),
         Decoder::with_block_maps(1),
