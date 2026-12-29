@@ -131,3 +131,51 @@ fn incomplete_steering_keeps_the_position_or_phase_as_the_failing_field() {
         assert_eq!(t.diagnostics[0].node_id, n.id);
     }
 }
+
+#[test]
+fn zero_rank_reaches_slot_zero_and_leaves_an_unaligned_fill_after_the_last_phase() {
+    // 8:3 SBR, rank zero. The first three slots are all selected.
+    let (frame, t) = checked(
+        &[0x1a, 0x10, 0xa4, 0x59, 0x22, 0x30, 5, 0x80, 0],
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x00,
+            0x01, 0x5e, 0x01, 0xa5,
+        ],
+    );
+    let data = tsd(&frame);
+    assert_eq!(data.bs_tsd_coded_pos, 0);
+    assert_eq!(
+        data.transients.iter().map(|s| s.slot).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    let first = t
+        .find_by_path("transients[0].bs_tsd_tr_phase_data")
+        .unwrap();
+    assert_eq!(first.value_info().unwrap().label, "π/4");
+    span(&t, "transients[2].bs_tsd_tr_phase_data", 123, 126);
+    span(&t, "usac_ext_element_present", 126, 127);
+    assert_eq!(
+        extension_at(&frame, 1).data.as_ref().unwrap().payload,
+        Payload::Fill(136..144)
+    );
+}
+
+#[test]
+fn full_width_spare_word_and_a_short_count_stay_in_their_own_fields() {
+    let mut bytes = [0; 33];
+    bytes[0] = 0x80;
+    bytes[5] = 1;
+    bytes[6] = 0xa0;
+    bytes[12] = 0x1f;
+    // The last count bit and 61 position bits cross eight bytes.
+    bytes[13..20].fill(0xff);
+    bytes[20] = 0xfc;
+    let (frame, t) = checked(SLOTS_64, &bytes);
+    assert_eq!(tsd(&frame).bs_tsd_coded_pos, (1u64 << 61) - 1);
+    assert_eq!(tsd(&frame).transients[0].slot, 32);
+    span(&t, "bs_tsd_coded_pos", 105, 166);
+    let (_, t) = rejected(SLOTS_64, &bytes[..13]);
+    let n = t.find_by_path("bs_tsd_num_tr_slots").unwrap();
+    assert_eq!(n.status, NodeStatus::Truncated);
+    assert_eq!(t.diagnostics[0].node_id, n.id);
+}
