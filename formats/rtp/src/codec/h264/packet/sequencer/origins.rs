@@ -5,13 +5,16 @@ use std::{collections::HashMap, sync::Arc};
 use codec_common::{
     errors::CodecCommonResult,
     video::{
-        ParameterEffect, ParameterEvent, ParameterKey, ParameterKind, ParameterPhase, VideoConfig,
+        ParameterCommit, ParameterEffect, ParameterEvent, ParameterKey, ParameterKind,
+        ParameterPhase, VideoConfig,
     },
 };
 use codec_h264::nalu::NalUnit;
 
 use super::{AvcParameters, AvcSnapshot, RtpH264BufferItem};
-use crate::packet::sequencer::{ParameterOrigin, ParameterOrigins};
+use crate::packet::sequencer::{
+    ParameterBinding, ParameterChanges, ParameterOrigin, ParameterOrigins,
+};
 
 #[derive(Default)]
 pub(super) enum AvcOrigins {
@@ -27,17 +30,20 @@ pub(super) struct Trace {
     prior: ParameterOrigin,
     owners: Arc<Owners>,
     active: ParameterOrigins,
+    binding: u64,
+    pending: ParameterChanges,
 }
 
 #[derive(Default, Clone)]
 struct Owners {
-    slots: HashMap<ParameterKey, ParameterOrigin>,
+    slots: HashMap<ParameterKey, (u64, ParameterOrigin)>,
+    version: u64,
     packets: usize,
 }
 
 impl Owners {
     fn replace(&mut self, key: ParameterKey, source: Option<ParameterOrigin>) {
-        if let Some(old) = self.slots.remove(&key) {
+        if let Some((_, old)) = self.slots.remove(&key) {
             self.packets -= old.packet_count();
         }
         if let Some(mut source) = source {
@@ -46,7 +52,8 @@ impl Owners {
                 source = ParameterOrigin::Unavailable;
             }
             self.packets += source.packet_count();
-            self.slots.insert(key, source);
+            self.version += 1;
+            self.slots.insert(key, (self.version, source));
         }
     }
 
@@ -68,7 +75,12 @@ impl Owners {
             .iter()
             .map(|p| ParameterKey::new(ParameterKind::Pps, p.parameter_set.pic_parameter_set_id));
         for (ordinal, key) in sequences.chain(pictures).enumerate() {
-            result.push(ordinal, self.slots.get(&key).unwrap_or(prior).clone());
+            if let Some((version, source)) = self.slots.get(&key) {
+                result.push(ordinal, source.clone());
+                result.bind(ordinal, *version);
+            } else {
+                result.push(ordinal, prior.clone());
+            }
         }
         result
     }
@@ -95,6 +107,8 @@ impl AvcOrigins {
             prior,
             owners,
             active,
+            binding: 0,
+            pending: ParameterChanges::default(),
         }));
     }
 
@@ -102,7 +116,7 @@ impl AvcOrigins {
         let Self::Recording(trace) = self else { return };
         for (ordinal, nal) in item.nal_units.iter().enumerate() {
             if nal.header.nal_unit_type.parameter_kind().is_some() {
-                item.parameter_nals.push(
+                item.parameters.sample.push(
                     ordinal,
                     ParameterOrigin::from_packets(
                         trace.epoch,
@@ -119,29 +133,50 @@ impl AvcOrigins {
         parameters: &mut AvcParameters,
         units: &[NalUnit],
         item: &RtpH264BufferItem,
-    ) -> CodecCommonResult<()> {
+    ) -> CodecCommonResult<ParameterBinding> {
         let Self::Recording(trace) = self else {
             parameters.update(units)?;
             *self = Self::Unobserved;
-            return Ok(());
+            return Ok(ParameterBinding::default());
         };
         // A PPS-only announcement is checked together with the first in-band SPS.
         let seeded = units.len() - item.nal_units.len();
         let mut staged = trace.owners.clone();
         let mut prefix = None;
+        let mut trial = ParameterBinding::default();
         let published = parameters.update_with(units, |event| match event {
             ParameterEvent::Change {
-                ordinal, effect, ..
-            } => match effect {
-                ParameterEffect::Installed(key) => {
-                    let source = ordinal
-                        .checked_sub(seeded)
-                        .map_or(ParameterOrigin::Negotiated, |i| item.parameter_nals.at(i));
-                    Arc::make_mut(&mut staged).replace(key, Some(source));
+                phase,
+                ordinal,
+                effect,
+            } => {
+                let sample_ordinal = ordinal.checked_sub(seeded);
+                let source = sample_ordinal.map_or(ParameterOrigin::Negotiated, |i| {
+                    item.parameters.sample.at(i)
+                });
+                match effect {
+                    ParameterEffect::Installed(key) => {
+                        Arc::make_mut(&mut staged).replace(key, Some(source.clone()));
+                    }
+                    ParameterEffect::Invalidated(key) => {
+                        Arc::make_mut(&mut staged).replace(key, None)
+                    }
+                    _ => {}
                 }
-                ParameterEffect::Invalidated(key) => Arc::make_mut(&mut staged).replace(key, None),
-                _ => {}
-            },
+                let changes = if phase == ParameterPhase::Tail {
+                    &mut trial.tail
+                } else {
+                    &mut trial.prefix
+                };
+                changes.push(ParameterCommit {
+                    phase,
+                    effect,
+                    version: staged.version,
+                    source,
+                    sample_ordinal,
+                    config_ordinal: None,
+                });
+            }
             ParameterEvent::Snapshot {
                 phase: ParameterPhase::Prefix,
                 ..
@@ -150,20 +185,30 @@ impl AvcOrigins {
             }
             _ => {}
         })?;
-        if published {
-            trace.active = prefix
-                .zip(parameters.active.as_ref())
-                .map(|(owners, active)| owners.publication(active, &trace.prior))
-                .unwrap_or_default();
+        // An accepted SPS can leave its PPS unavailable. The committed
+        // table advances, but no new prefix exists for the reader to use.
+        if published && let Some((owners, active)) = prefix.zip(parameters.active.as_ref()) {
+            trace.binding = owners.version;
+            trace.active = owners.publication(active, &trace.prior);
+            trial.prefix.select();
         }
         trace.owners = staged;
-        Ok(())
+        trial.version = trace.binding;
+        Ok(trial)
     }
 
-    pub(super) fn active(&self) -> ParameterOrigins {
-        match self {
-            Self::Recording(trace) => trace.active.clone(),
-            _ => ParameterOrigins::default(),
-        }
+    pub(super) fn defer(&mut self, updates: ParameterBinding) {
+        let Self::Recording(trace) = self else { return };
+        trace.pending.defer(updates);
+    }
+
+    pub(super) fn finish(&mut self, mut updates: ParameterBinding) -> ParameterBinding {
+        let Self::Recording(trace) = self else {
+            return updates;
+        };
+        trace.pending.append(updates.prefix);
+        updates.prefix = std::mem::take(&mut trace.pending);
+        updates.config = trace.active.clone();
+        updates
     }
 }

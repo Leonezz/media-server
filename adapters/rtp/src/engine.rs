@@ -29,9 +29,9 @@ use rtp_formats::{
         RtpTrivialPacket,
         packetizer::RtpTrivialPacketPacketizer,
         sequencer::{
-            PacketOrigins, ParameterOrigins, ReorderDecision, RepairSlot, RtpBufferAudioItem,
-            RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer,
-            SequencerGapWatchdog,
+            PacketOrigins, ParameterBinding, ParameterChanges, ParameterOrigins, ReorderDecision,
+            RepairSlot, RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem,
+            RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog,
         },
     },
 };
@@ -76,13 +76,66 @@ pub struct RtpParameterScope {
     pub revision: u64,
 }
 
-impl RtpParameterScope {
-    fn publish(&mut self, record: RtpParameterRecord) -> RtpParameterTrace {
-        self.revision += 1;
-        RtpParameterTrace {
-            scope: *self,
-            record,
+/// The reader has already committed its decisions, but a sample can still
+/// be filtered by delivery policy. Keep those changes until the first
+/// configuration or picture that can carry them in committed order.
+struct ParameterDelivery {
+    scope: RtpParameterScope,
+    committed: u64,
+    pending: ParameterChanges,
+}
+
+impl ParameterDelivery {
+    fn publish(
+        &mut self,
+        record: RtpParameterRecord,
+        binding: u64,
+        changes: ParameterChanges,
+    ) -> RtpParameterTrace {
+        if !matches!(record, RtpParameterRecord::Picture { .. }) {
+            self.scope.revision += 1;
         }
+        let start = self.committed;
+        self.committed += changes.total();
+        RtpParameterTrace {
+            scope: self.scope,
+            record,
+            binding,
+            commits: start..self.committed,
+            changes,
+        }
+    }
+
+    fn configuration(&mut self, input: &mut ParameterBinding) -> RtpParameterTrace {
+        self.pending.append(std::mem::take(&mut input.prefix));
+        self.pending.bind(&input.config, None);
+        let changes = std::mem::take(&mut self.pending);
+        self.publish(
+            RtpParameterRecord::Configuration(std::mem::take(&mut input.config)),
+            input.version,
+            changes,
+        )
+    }
+
+    fn picture(&mut self, mut input: ParameterBinding) -> RtpParameterTrace {
+        self.pending.append(input.prefix);
+        self.pending.bind(
+            &input.config,
+            (input.inserted_prefix == 0).then_some(&input.sample),
+        );
+        if input.inserted_prefix != 0 {
+            input.tail.bind(&input.config, None);
+        }
+        self.pending.append(input.tail);
+        let changes = std::mem::take(&mut self.pending);
+        self.publish(
+            RtpParameterRecord::Picture {
+                inserted_prefix: input.inserted_prefix,
+                nals: input.sample,
+            },
+            input.version,
+            changes,
+        )
     }
 }
 
@@ -90,6 +143,15 @@ impl RtpParameterScope {
 pub struct RtpParameterTrace {
     pub scope: RtpParameterScope,
     pub record: RtpParameterRecord,
+    /// Applied decoder-record version, independent of configuration
+    /// emission. Zero precedes any complete observed in-band installation,
+    /// including SDP-only and still incomplete parameter tables.
+    pub binding: u64,
+    /// Receiver-local range of all committed decisions, including repeats,
+    /// inactive updates and any omitted suffix.
+    pub commits: std::ops::Range<u64>,
+    /// Ordered effects committed by the reader, never trial changes.
+    pub changes: ParameterChanges,
 }
 
 #[derive(Debug)]
@@ -374,7 +436,7 @@ pub struct RtpIngestTrackEngine {
     ordered: VecDeque<RtpTrivialPacket>,
     ordered_bytes: usize,
     continuity: RtpPacketContinuity,
-    parameter_scope: Option<RtpParameterScope>,
+    parameters: Option<ParameterDelivery>,
     resume_at: Option<Instant>,
     gap_watchdog: SequencerGapWatchdog,
     depacketizer: Box<dyn RtpBufferedSequencer + Send>,
@@ -436,7 +498,7 @@ impl RtpIngestTrackEngine {
             ordered: VecDeque::new(),
             ordered_bytes: 0,
             continuity,
-            parameter_scope: None,
+            parameters: None,
             resume_at: None,
             gap_watchdog: SequencerGapWatchdog::new(max_gap_wait),
             depacketizer,
@@ -788,17 +850,21 @@ impl RtpIngestTrackEngine {
             }
             // Admission, a sequence high-water mark and an RTX arrival are
             // not discontinuities. Only the ordered cursor can start an epoch.
-            if let Some(scope) = &mut self.parameter_scope {
+            if let Some(state) = &mut self.parameters {
                 if !started && out.discontinuity.is_some() {
-                    scope.epoch += 1;
-                    self.depacketizer.begin_parameter_epoch(scope.epoch);
+                    state.scope.epoch += 1;
+                    self.depacketizer.begin_parameter_epoch(state.scope.epoch);
                 }
             } else if let Some(table) = pkt.header.origins.observation() {
                 self.depacketizer.begin_parameter_epoch(0);
-                self.parameter_scope = Some(RtpParameterScope {
-                    table,
-                    epoch: 0,
-                    revision: 0,
+                self.parameters = Some(ParameterDelivery {
+                    committed: 0,
+                    scope: RtpParameterScope {
+                        table,
+                        epoch: 0,
+                        revision: 0,
+                    },
+                    pending: ParameterChanges::default(),
                 });
             }
             started = true;
@@ -946,8 +1012,16 @@ impl RtpIngestTrackEngine {
     }
 
     fn emit_units(&mut self, units: Vec<RtpBufferItem>, out: &mut RtpIngestOutput) {
-        for item in units {
+        for mut item in units {
             let item_rtp_ts = item.rtp_timestamp();
+            let mut parameters = self.parameters.as_mut().and_then(|state| {
+                let binding = match &mut item {
+                    RtpBufferItem::Video(RtpBufferVideoItem::H264(avc)) => &mut avc.parameters,
+                    RtpBufferItem::Video(RtpBufferVideoItem::Hevc(hevc)) => &mut hevc.parameters,
+                    _ => return None,
+                };
+                Some((state, std::mem::take(binding)))
+            });
             let inband =
                 match extract_inband_video_config(&item, self.last_inband_config_sig.as_deref()) {
                     Ok(config) => config,
@@ -962,6 +1036,9 @@ impl RtpIngestTrackEngine {
                             );
                         }
                         out.rejected_units.push((item_rtp_ts, error));
+                        if let Some((state, input)) = parameters {
+                            state.pending.defer(input);
+                        }
                         continue;
                     }
                 };
@@ -981,22 +1058,14 @@ impl RtpIngestTrackEngine {
                         count,
                     );
                 }
+                if let Some((state, input)) = parameters {
+                    state.pending.defer(input);
+                }
                 continue;
             };
             self.latest_pts_ns = self.latest_pts_ns.max(pts_ns);
             let packet_timestamp = item.packet_timestamp();
             let origins = item.origins().clone();
-            let mut parameters = self.parameter_scope.as_mut().and_then(|scope| match &item {
-                RtpBufferItem::Video(RtpBufferVideoItem::H264(avc)) => {
-                    let (inserted_prefix, nals) = avc.sample_origins();
-                    Some((scope, avc.config_origins(), inserted_prefix, nals))
-                }
-                RtpBufferItem::Video(RtpBufferVideoItem::Hevc(hevc)) => {
-                    let (inserted_prefix, nals) = hevc.sample_origins();
-                    Some((scope, hevc.config_origins(), inserted_prefix, nals))
-                }
-                _ => None,
-            });
             let from_packet = |frame| RtpIngestFrame {
                 frame,
                 rtp_timestamp: Some(item_rtp_ts),
@@ -1029,9 +1098,13 @@ impl RtpIngestTrackEngine {
                     rtp_timestamp: None,
                     packet_timestamp: None,
                     origins: PacketOrigins::default(),
-                    parameters: parameters
-                        .as_mut()
-                        .map(|(scope, ..)| scope.publish(RtpParameterRecord::Negotiated)),
+                    parameters: parameters.as_mut().map(|(state, _)| {
+                        state.publish(
+                            RtpParameterRecord::Negotiated,
+                            0,
+                            ParameterChanges::default(),
+                        )
+                    }),
                 });
             }
             if let Some((sig, mut config_frame)) = inband {
@@ -1054,27 +1127,22 @@ impl RtpIngestTrackEngine {
                 // sets. The access unit triggering it is not its byte source.
                 out.frames.push(RtpIngestFrame {
                     origins: PacketOrigins::default(),
-                    parameters: parameters.as_mut().map(|(scope, inputs, ..)| {
-                        scope.publish(RtpParameterRecord::Configuration((*inputs).clone()))
-                    }),
+                    parameters: parameters
+                        .as_mut()
+                        .map(|(state, input)| state.configuration(input)),
                     ..from_packet(config_frame.with_video_layer(self.layer_id.clone()))
                 });
             }
 
-            let picture = parameters.map(|(scope, _, inserted_prefix, nals)| RtpParameterTrace {
-                scope: *scope,
-                record: RtpParameterRecord::Picture {
-                    inserted_prefix,
-                    nals,
-                },
-            });
             let frame = frame_from_rtp(item, pts_ns, self.clock_rate, self.aac_channels)
                 .with_video_layer(self.layer_id.clone());
             if self.continuity.accept_frame(&frame) {
                 out.frames.push(RtpIngestFrame {
-                    parameters: picture,
+                    parameters: parameters.map(|(state, input)| state.picture(input)),
                     ..from_packet(frame)
                 });
+            } else if let Some((state, input)) = parameters {
+                state.pending.defer(input);
             }
         }
     }

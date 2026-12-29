@@ -1,7 +1,9 @@
 mod parameter_sets;
-pub use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
+pub use codec_h26x::{
+    ParameterCommit, ParameterEffect, ParameterKey, ParameterKind, ParameterPhase,
+};
 pub use parameter_sets::{
-    InbandAvcParameterSets, InbandParameterSets, ParameterEvent, ParameterPhase, ParameterSetsRef,
+    InbandAvcParameterSets, InbandParameterSets, ParameterEvent, ParameterSetsRef,
 };
 pub mod reader;
 pub mod writer;
