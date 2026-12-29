@@ -47,6 +47,7 @@ pub(super) struct SpsTiming {
     pub hrd: Option<Arc<VvcTimingHrd>>,
     pub field_seq: bool,
     pub scan: Option<SourceScan>,
+    pub constant_sar: bool,
     pub zero_dpb: bool,
 }
 
@@ -152,6 +153,16 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// rewriting the AU. Includes cancellation and partial coverage.
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, true)
+    }
+    /// Local orientation update, including cancellation and partial scope.
+    /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
+    pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.orientation.source(layer, true)
+    }
+    /// Local SARI update, including cancellation and partial scope.
+    /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
+    pub fn sample_aspect_ratio_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.aspect_ratio.source(layer, true)
     }
 
     /// Effective whole-picture DRI for this source layer in decoding order.
@@ -1037,6 +1048,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                         sli: SliLayer::sequence(&sequence),
                         field_seq: sequence.sps_field_seq_flag,
                         scan: sequence.vui.as_ref().map(|v| v.source_scan()),
+                        constant_sar: sequence.constant_sar(),
                         zero_dpb: sequence
                             .dpb_parameters
                             .last()

@@ -24,7 +24,7 @@ fn indication(target: u16, byte: u8) -> Vec<u8> {
     m
 }
 
-fn nested(data: &[u8]) -> Vec<u8> {
+pub(super) fn nested(data: &[u8]) -> Vec<u8> {
     let mut outer = vec![133, (1 + data.len()) as u8, 0x30];
     outer.extend(data);
     outer

@@ -4,6 +4,7 @@ use super::*;
 
 mod buffering;
 mod decoding_unit;
+mod display;
 mod drap;
 mod frame_field;
 mod picture_timing;

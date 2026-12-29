@@ -503,6 +503,14 @@ pub struct VvcSequenceHeader {
 }
 
 impl VvcSequenceHeader {
+    /// H.274 §7.3. An absent flag imposes no SARI restriction.
+    pub(super) fn constant_sar(&self) -> bool {
+        self.vui
+            .as_ref()
+            .and_then(|v| v.vui_aspect_ratio_constant_flag)
+            == Some(true)
+    }
+
     /// §7.4.5 and Annex C.1. In a single-layer OLS, an omitted lower
     /// sublayer inherits the highest sublayer's DPB parameters.
     pub fn dpb_for_tid(&self, highest_tid: u8) -> Option<&VvcDpbParameters> {

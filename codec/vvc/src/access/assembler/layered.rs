@@ -91,6 +91,16 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, false)
     }
+    /// Local orientation update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.orientation.source(layer, false)
+    }
+    /// Local SARI update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn sample_aspect_ratio_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.aspect_ratio.source(layer, false)
+    }
     pub(crate) fn mask_geometry(&self) -> super::MaskGeometry {
         super::MaskGeometry::new(&self.sdi, self.pictures().map(|pu| pu.config()))
     }
@@ -264,6 +274,16 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// including cancellation and partial coverage.
     pub fn alpha_channel_update(&self) -> Option<(usize, u32)> {
         self.targets.alpha.source(self.layer_id(), false)
+    }
+    /// Local orientation update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn display_orientation_update(&self) -> Option<(usize, u32)> {
+        self.targets.orientation.source(self.layer_id(), false)
+    }
+    /// Local SARI update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn sample_aspect_ratio_update(&self) -> Option<(usize, u32)> {
+        self.targets.aspect_ratio.source(self.layer_id(), false)
     }
     pub fn config(&self) -> &'a VvcConfig {
         &self.entry.picture.config

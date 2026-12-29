@@ -1,11 +1,11 @@
-//! H.274 §§3.47, 8.5.2, 8.16.2, 8.23.2 and 8.33.2. Field pairs,
-//! grain and alpha declarations and object identities share a CLVS.
+//! H.274 §§3.47, 8.5.2, 8.16.2, 8.17.2, 8.23.2, 8.25.2 and 8.33.2.
+//! Field pairs, display metadata and object identities share a CLVS.
 use super::{
-    OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcFilmGrainOutput,
-    VvcFilmGrainState, VvcOrderSignal, VvcOutputBatch, VvcSeiSource, masks,
+    OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
+    VvcFilmGrainOutput, VvcFilmGrainState, VvcOrderSignal, VvcOutputBatch, VvcSeiSource, masks,
 };
 use crate::VvcLayerId;
-use codec_h26x::VvcFieldInfo;
+use codec_h26x::{VvcDisplayOrientation, VvcFieldInfo, VvcSampleAspectRatio};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Signal {
@@ -74,7 +74,7 @@ impl<T: Copy> Previous<T> {
     }
 }
 
-/// ACI and FGC replace the old declaration when the target is output,
+/// A new declaration replaces the old one when the target is output,
 /// even when the new value itself lasts for only one picture. A partial
 /// update precludes a whole-picture claim until a complete replacement.
 #[derive(Clone, Debug)]
@@ -103,6 +103,20 @@ impl<T: Copy, S: Copy> Persistent<T, S> {
     }
 }
 
+impl<T: Copy, S: Copy> Persistent<T, VvcDisplayState<S>> {
+    fn display(
+        &mut self,
+        id: T,
+        local: Option<(usize, u32, VvcDisplayState<S>)>,
+        flag: impl FnOnce(S) -> bool,
+        output: &mut Vec<VvcDisplayOutput<T, S>>,
+    ) {
+        if let Some((source, state)) = self.release(id, local, |state| state.persists(flag)) {
+            output.push(VvcDisplayOutput { id, source, state });
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Clvs<T> {
     layer: VvcLayerId,
@@ -110,6 +124,8 @@ struct Clvs<T> {
     queued: usize,
     previous: Previous<T>,
     grain: Persistent<T, VvcFilmGrainState>,
+    orientation: Persistent<T, VvcDisplayState<VvcDisplayOrientation>>,
+    aspect_ratio: Persistent<T, VvcDisplayState<VvcSampleAspectRatio>>,
     alpha: Persistent<T, VvcAlphaState>,
     masks: Option<Box<masks::History<T>>>,
 }
@@ -119,6 +135,8 @@ pub(super) struct Queued {
     slot: usize,
     signal: Signal,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
+    orientation: Option<(usize, u32, VvcDisplayState<VvcDisplayOrientation>)>,
+    aspect_ratio: Option<(usize, u32, VvcDisplayState<VvcSampleAspectRatio>)>,
     alpha: Option<(usize, u32, VvcAlphaState)>,
     alpha_conflicts: u8,
     masks: masks::Queued,
@@ -173,6 +191,8 @@ impl<T: Copy> Histories<T> {
                     queued: 0,
                     previous: Previous::Closed,
                     grain: Persistent(None),
+                    orientation: Persistent(None),
+                    aspect_ratio: Persistent(None),
                     alpha: Persistent(None),
                     masks: None,
                 });
@@ -184,6 +204,8 @@ impl<T: Copy> Histories<T> {
             slot,
             signal,
             grain: VvcFilmGrainState::capture(input),
+            orientation: input.orientation.map(VvcDisplayState::capture),
+            aspect_ratio: input.aspect_ratio.map(VvcDisplayState::capture),
             alpha: VvcAlphaState::capture(input),
             alpha_conflicts: input.alpha_conflicts,
             masks: masks::Queued::capture(input.masks, layer, &mut self.budget),
@@ -197,6 +219,8 @@ impl<T: Copy> Histories<T> {
             slot,
             signal,
             grain,
+            orientation,
+            aspect_ratio,
             alpha,
             alpha_conflicts,
             masks,
@@ -230,6 +254,18 @@ impl<T: Copy> Histories<T> {
                 .alpha_channel
                 .push(VvcAlphaOutput { id, source, state });
         }
+        clvs.orientation.display(
+            id,
+            orientation,
+            |s| s.display_orientation_persistence_flag,
+            &mut batch.display_orientation,
+        );
+        clvs.aspect_ratio.display(
+            id,
+            aspect_ratio,
+            |s| s.sari_persistence_flag,
+            &mut batch.sample_aspect_ratio,
+        );
         clvs.queued -= 1;
         if clvs.ended && clvs.queued == 0 {
             self.close(slot)?;

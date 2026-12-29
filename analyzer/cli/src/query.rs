@@ -7,8 +7,9 @@ use analyzer_core::{
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::ingest::elementary::{
-    FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcFilmGrainState, VvcMaskState,
-    VvcPictureMetadata, VvcProjection, VvcRegionsState, VvcSeiSource, assemblies,
+    FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcDisplayState,
+    VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata, VvcPresentation, VvcProjection,
+    VvcRegionsState, VvcSeiSource, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -383,7 +384,7 @@ impl Plan<'_> {
                     row["poc"] = json!(poc);
                     row["poc_lsb"] = json!(poc_lsb);
                     if let Some(metadata) = metadata {
-                        vvc_metadata_fields(s, &mut row, metadata);
+                        vvc_metadata_fields(s, &mut row, metadata, display.is_some());
                     }
                 }
                 Some(row)
@@ -414,7 +415,7 @@ impl Plan<'_> {
                 && let Some(frame) = assemblies(s).and_then(|index| index.for_action(producer))
                 && let FrameSyntax::Vvc { metadata: Some(metadata), .. } = &frame.syntax
             {
-                vvc_metadata_fields(s, &mut row, metadata);
+                vvc_metadata_fields(s, &mut row, metadata, true);
             }
             match s.mp4_av2_plane(d.id) {
                     Mp4Av2Plane::Independent => (),
@@ -475,7 +476,81 @@ fn annotation_row(s: &AnalysisSession, annotation: VvcAnnotation<'_>) -> Value {
     }
 }
 
-fn vvc_metadata_fields(s: &AnalysisSession, row: &mut Value, metadata: &VvcPictureMetadata) {
+fn vvc_output_state<T>(
+    s: &AnalysisSession,
+    event: &VvcPresentation<VvcDisplayState<T>>,
+    describe: impl FnOnce(&T) -> Value,
+) -> Value {
+    let mut value = match &event.state {
+        VvcDisplayState::Signalled(info) => {
+            let mut value = describe(info);
+            value["state"] = json!("signalled");
+            value
+        }
+        VvcDisplayState::Cancelled => json!({"state":"cancelled"}),
+        VvcDisplayState::Unknown => json!({"state":"unknown"}),
+    };
+    value["source"] = json!(event.source.map(|src| vvc_sei_source(s, src)));
+    value
+}
+
+fn vvc_display_fields(
+    s: &AnalysisSession,
+    row: &mut Value,
+    metadata: &VvcPictureMetadata,
+    released: bool,
+) {
+    if let Some(origin) = metadata.local.orientation {
+        row["vvc_display_orientation_update"] = vvc_sei_source(s, origin);
+    }
+    if let Some(origin) = metadata.local.aspect_ratio {
+        row["vvc_sample_aspect_ratio_update"] = vvc_sei_source(s, origin);
+    }
+    if let Some(vui) = metadata.vui_aspect_ratio {
+        let source = vui.source.map(|origin| match origin {
+            VvcOrigin::Unit(unit) => {
+                json!({"unit_id":unit,"record":s.sub_unit(unit).map(|u|u.frame_id)})
+            }
+            VvcOrigin::Declared(record) => json!({"configuration_record":record}),
+        });
+        row["vvc_vui_aspect_ratio"] = json!({
+            "idc":u8::from(vui.idc),"extended":vui.extended,
+            "constant":vui.constant,"source":source,
+        });
+    }
+    if !released {
+        return;
+    }
+    if let Some(event) = &metadata.orientation {
+        row["vvc_display_orientation"] = vvc_output_state(s, event, |info| {
+            let transform = info.display_orientation_transform_type;
+            json!({"transform_type":u8::from(transform),
+                   "anticlockwise_degrees":transform.anticlockwise_degrees(),
+                   "mirror_horizontal":transform.mirrors_horizontally(),
+                   "persistent":info.display_orientation_persistence_flag})
+        });
+    }
+    if let Some(event) = &metadata.aspect_ratio {
+        row["vvc_sample_aspect_ratio"] = vvc_output_state(s, event, |info| {
+            json!({
+               "idc":u8::from(info.sari_aspect_ratio_idc),
+               "extended":info.extended.map(|v|(v.sari_sar_width,v.sari_sar_height)),
+               "persistent":info.sari_persistence_flag,
+            })
+        });
+    }
+    if metadata.vui_aspect_ratio.is_some() || metadata.aspect_ratio.is_some() {
+        row["vvc_sample_size"] = json!(metadata.sample_size());
+    }
+}
+
+fn vvc_metadata_fields(
+    s: &AnalysisSession,
+    row: &mut Value,
+    metadata: &VvcPictureMetadata,
+    released: bool,
+) {
+    vvc_display_fields(s, row, metadata, released);
     let source = |origin| vvc_sei_source(s, origin);
     if let Some((origin, _)) = metadata.scalability {
         row["vvc_sdi"] = json!({

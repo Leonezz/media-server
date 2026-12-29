@@ -7,6 +7,7 @@ use bytes::Bytes;
 use wire_codec::WireDecode;
 
 mod alpha;
+mod display;
 mod drap;
 mod fields;
 mod film_grain;

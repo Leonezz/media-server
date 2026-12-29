@@ -29,11 +29,12 @@ mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
 pub use codec_vvc::output::{
-    VvcAlphaSampleEnd, VvcAlphaState, VvcFilmGrainState, VvcMaskState, VvcRegionsState,
+    VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
+    VvcRegionsState,
 };
 pub use vvc_metadata::{
     VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPictureMetadata,
-    VvcPresentation, VvcSeiSource,
+    VvcPresentation, VvcSeiSource, VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -761,6 +762,7 @@ impl AssemblyIndex {
                     .insert(SubUnitId(coded.start as u32), active);
             }
         }
+        origins.attach_vui(au.config(), metadata);
         let id = VvcPictureId {
             frame: *record,
             unit: SubUnitId(coded.start as u32),
@@ -815,6 +817,8 @@ impl AssemblyIndex {
                     regions: pu.annotated_regions_source().and_then(origin),
                     film_grain: pu.film_grain_update().and_then(origin),
                     alpha_channel: pu.alpha_channel_update().and_then(origin),
+                    orientation: pu.display_orientation_update().and_then(origin),
+                    aspect_ratio: pu.sample_aspect_ratio_update().and_then(origin),
                 },
             })
             .collect::<Vec<_>>();
@@ -861,6 +865,18 @@ impl AssemblyIndex {
         for event in batch.alpha_channel {
             self.vvc_output_metadata(event.id).alpha_channel = Some(VvcPresentation {
                 source: event.source.id.local.alpha_channel,
+                state: event.state,
+            });
+        }
+        for event in batch.display_orientation {
+            self.vvc_output_metadata(event.id).orientation = Some(VvcPresentation {
+                source: event.source.id.local.orientation,
+                state: event.state,
+            });
+        }
+        for event in batch.sample_aspect_ratio {
+            self.vvc_output_metadata(event.id).aspect_ratio = Some(VvcPresentation {
+                source: event.source.id.local.aspect_ratio,
                 state: event.state,
             });
         }
@@ -1794,7 +1810,7 @@ fn dimensions(draft: &mut IngestDraft, size: Option<(u32, u32)>) {
 type VvcSlots = imbl::OrdMap<VvcParameter, VvcOrigin>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VvcOrigin {
+pub enum VvcOrigin {
     Unit(SubUnitId),
     Declared(FrameId),
 }

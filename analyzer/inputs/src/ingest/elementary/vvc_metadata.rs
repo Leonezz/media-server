@@ -1,12 +1,17 @@
 //! Physical SEI evidence for a VVC picture. An OLS extraction can replace a
 //! whole SEI NAL and promote its nested messages, changing all RBSP offsets.
 
-use super::{AuxiliaryPlane, SubUnitId, VvcAccessUnit, VvcPictureId};
-use codec_h26x::{VvcAuxiliaryId, VvcDepthRepresentationInfo, VvcLayerRole};
+use super::{
+    AuxiliaryPlane, SubUnitId, VvcAccessUnit, VvcOrigin, VvcOrigins, VvcParameter, VvcPictureId,
+};
+use codec_h26x::{
+    VvcAuxiliaryId, VvcDepthRepresentationInfo, VvcDisplayOrientation, VvcLayerRole,
+    VvcSampleAspectRatio, vui::AspectRatioIdc,
+};
 use codec_vvc::output::{
-    VvcAlphaSampleEnd, VvcAlphaSamples, VvcAlphaState, VvcFilmGrainState, VvcMaskIdentity,
-    VvcMaskOutput, VvcMaskPicture, VvcMaskState, VvcRegionSource, VvcRegionsOutput,
-    VvcRegionsState, VvcTrackedObject,
+    VvcAlphaSampleEnd, VvcAlphaSamples, VvcAlphaState, VvcDisplayState, VvcFilmGrainState,
+    VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState, VvcRegionSource,
+    VvcRegionsOutput, VvcRegionsState, VvcTrackedObject,
 };
 use codec_vvc::{VvcLayerId, access::VvcPhysicalAccessUnit};
 use std::{
@@ -37,6 +42,8 @@ pub struct VvcAnnotationSources {
     pub regions: Option<VvcSeiSource>,
     pub film_grain: Option<VvcSeiSource>,
     pub alpha_channel: Option<VvcSeiSource>,
+    pub orientation: Option<VvcSeiSource>,
+    pub aspect_ratio: Option<VvcSeiSource>,
 }
 
 /// An output-order decision and the original input message it depends on.
@@ -65,6 +72,9 @@ pub struct VvcPictureMetadata {
     pub film_grain: Option<VvcPresentation<VvcFilmGrainState>>,
     pub alpha_channel: Option<VvcPresentation<VvcAlphaState>>,
     pub alpha_samples: Option<Box<VvcAlphaLifetime>>,
+    pub orientation: Option<VvcPresentation<VvcDisplayState<VvcDisplayOrientation>>>,
+    pub aspect_ratio: Option<VvcPresentation<VvcDisplayState<VvcSampleAspectRatio>>>,
+    pub vui_aspect_ratio: Option<VvcVuiAspectRatio>,
     pub object_masks: Option<Box<VvcMaskOutput<VvcPictureId>>>,
     pub annotated_regions: Option<Box<VvcRegionsOutput<VvcPictureId>>>,
 }
@@ -79,7 +89,55 @@ pub enum VvcAnnotation<'a> {
     Object(u8, &'a VvcTrackedObject<VvcPictureId>),
 }
 
+/// The active SPS of this picture, independent of the SEI carrier and
+/// the access unit that ultimately releases it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcVuiAspectRatio {
+    pub source: Option<VvcOrigin>,
+    pub idc: AspectRatioIdc,
+    pub extended: Option<(u16, u16)>,
+    pub constant: bool,
+}
+
+impl VvcOrigins {
+    pub(super) fn attach_vui(
+        &self,
+        cfg: &codec_vvc::VvcConfig,
+        picture: &mut Option<Arc<VvcPictureMetadata>>,
+    ) {
+        let Some(vui) = cfg.sequence().vui.as_ref() else {
+            return;
+        };
+        let (Some(idc), Some(constant)) =
+            (vui.vui_aspect_ratio_idc, vui.vui_aspect_ratio_constant_flag)
+        else {
+            return;
+        };
+        let source = VvcParameter::key(cfg.sps()).and_then(|key| self.positions.get(&key).copied());
+        Arc::make_mut(picture.get_or_insert_with(Default::default)).vui_aspect_ratio =
+            Some(VvcVuiAspectRatio {
+                source,
+                idc,
+                extended: vui.vui_sar_width.zip(vui.vui_sar_height),
+                constant,
+            });
+    }
+}
+
 impl VvcPictureMetadata {
+    /// H.274 §8.17.2. An unspecified or partially scoped SARI still
+    /// supersedes the VUI. Cancellation restores the active SPS baseline.
+    pub fn sample_size(&self) -> Option<(u16, u16)> {
+        match self.aspect_ratio.as_ref().map(|event| event.state) {
+            Some(VvcDisplayState::Signalled(info)) => info.sample_size(),
+            Some(VvcDisplayState::Unknown) => None,
+            None | Some(VvcDisplayState::Cancelled) => {
+                let baseline = self.vui_aspect_ratio?;
+                baseline.idc.sample_size(baseline.extended)
+            }
+        }
+    }
+
     /// Borrow the effective identities and assignments. This stays lazy
     /// even if a large, persistent mask table spans thousands of pictures.
     pub fn annotations(&self) -> impl Iterator<Item = VvcAnnotation<'_>> {
@@ -232,6 +290,8 @@ impl History {
                         regions: au.annotated_regions_source(layer).map(origin),
                         film_grain: au.film_grain_update(layer).map(origin),
                         alpha_channel: au.alpha_channel_update(layer).map(origin),
+                        orientation: au.display_orientation_update(layer).map(origin),
+                        aspect_ratio: au.sample_aspect_ratio_update(layer).map(origin),
                     },
                 )
             {
@@ -254,7 +314,9 @@ impl VvcAnnotationSources {
             mask: au.object_mask_source().and_then(&origin),
             regions: au.annotated_regions_source().and_then(&origin),
             film_grain: au.film_grain_update().and_then(&origin),
-            alpha_channel: au.alpha_channel_update().and_then(origin),
+            alpha_channel: au.alpha_channel_update().and_then(&origin),
+            orientation: au.display_orientation_update().and_then(&origin),
+            aspect_ratio: au.sample_aspect_ratio_update().and_then(origin),
         }
     }
 }

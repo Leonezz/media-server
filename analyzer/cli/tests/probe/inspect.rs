@@ -204,6 +204,166 @@ fn vvc_film_grain_pictures_follow_display_order_and_keep_their_original_messages
 }
 
 #[test]
+fn vvc_orientation_and_sample_shape_follow_releases_and_cancel_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("shape.vvc");
+    let path = file.to_str().unwrap();
+    let clip = include_bytes!("../../../../codec/vvc/tests/vtm-sari.vvc");
+    // VTM 24.0: the SPS declares square samples, the first SARI a persistent 4:3.
+    // Add a rotation in its own carrier, followed by two updates in the P1 carrier.
+    let rotate = [0, 0, 1, 0, 0xb9, 47, 1, 0x68, 0x80];
+    for (update, p1_size, p2_size) in [
+        (&[][..], json!([4, 3]), json!([4, 3])),
+        (&[204, 1, 0xc0], json!([1, 1]), json!([1, 1])),
+        (&[204, 2, 0, 0x20], Value::Null, json!([1, 1])),
+        (&[204, 2, 0x44, 0x60], Value::Null, Value::Null),
+    ] {
+        let second = [0, 0, 0, 1, 0, 0xb9, 47, 1, 0xc0];
+        std::fs::write(
+            &file,
+            [
+                &clip[..140],
+                &rotate,
+                &clip[140..296],
+                &second,
+                update,
+                &[0x80],
+                &clip[296..],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let pictures = report(&["query", "pictures", path]);
+        let rows = pictures["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0]["vvc_display_orientation"],
+            json!({
+                "state":"signalled","transform_type":5,"anticlockwise_degrees":90,
+                "mirror_horizontal":false,"persistent":true,
+                "source":{"unit_id":2,"record":2,"rbsp_byte":2}
+            })
+        );
+        assert_eq!(rows[1]["vvc_display_orientation"]["state"], "cancelled");
+        assert!(rows[2].get("vvc_display_orientation").is_none());
+        let first = json!({"unit_id":3,"record":3,"rbsp_byte":2});
+        assert_eq!(rows[0]["vvc_sample_aspect_ratio_update"], first);
+        assert_eq!(
+            rows[0]["vvc_sample_aspect_ratio"],
+            json!({
+                "state":"signalled","idc":255,"extended":[4,3],"persistent":true,"source":first
+            })
+        );
+        if update.is_empty() {
+            assert_eq!(rows[2]["vvc_sample_aspect_ratio"]["source"], first);
+        } else {
+            assert_eq!(
+                rows[1]["vvc_sample_aspect_ratio_update"],
+                json!({"unit_id":7,"record":7,"rbsp_byte":5})
+            );
+        }
+        let displays = report(&["query", "displays", path]);
+        let released = displays["data"]["rows"].as_array().unwrap();
+        assert_eq!(released.len(), 3);
+        for (i, size) in [json!([4, 3]), p1_size, p2_size].into_iter().enumerate() {
+            assert_eq!(rows[i].get("vvc_sample_size"), Some(&size));
+            assert_eq!(
+                rows[i]["vvc_vui_aspect_ratio"],
+                json!({
+                    "constant":false,"idc":1,"extended":null,"source":{"unit_id":0,"record":0}
+                })
+            );
+            for key in [
+                "vvc_sample_size",
+                "vvc_sample_aspect_ratio",
+                "vvc_vui_aspect_ratio",
+                "vvc_display_orientation",
+            ] {
+                assert_eq!(rows[i].get(key), released[i].get(key));
+            }
+        }
+    }
+}
+
+#[test]
+fn vvc_shape_and_orientation_distinguish_partial_coverage_and_selected_ols() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("nested.vvc");
+    let path = file.to_str().unwrap();
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-subpic-id31.vvc");
+    // Only one subpicture is addressed. A subsequent whole-picture message
+    // in the same NAL can independently replace each uncertain declaration.
+    let partial = [
+        0, 0, 0, 1, 0, 0xb9, 133, 9, 0x5a, 0xd0, 47, 1, 0x68, 204, 2, 0x40, 0x60,
+    ];
+    for (extra, state, offset, size) in [
+        (&[][..], "unknown", 6, Value::Null),
+        (
+            &[47, 1, 0x68, 204, 2, 0x40, 0x60],
+            "signalled",
+            13,
+            json!([1, 1]),
+        ),
+    ] {
+        std::fs::write(
+            &file,
+            [
+                &stream[..135],
+                &partial,
+                extra,
+                &[0x80],
+                &stream[135..],
+                &eob,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let query = report(&["query", "displays", path]);
+        let rows = query["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.get("vvc_sample_size"), Some(&size));
+            for (key, pos) in [
+                ("vvc_display_orientation", offset),
+                ("vvc_sample_aspect_ratio", offset + 3),
+            ] {
+                assert_eq!(row[key]["state"], state);
+                assert_eq!(
+                    row[key]["source"],
+                    json!({"unit_id":2,"record":2,"rbsp_byte":pos})
+                );
+            }
+        }
+    }
+
+    // Two scalable nesting messages are promoted into the selected OLS.
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
+    let prefix = [
+        0, 0, 1, 0, 0xb9, 133, 4, 0x30, 47, 1, 0x68, 133, 5, 0x30, 204, 2, 0x40, 0x60, 0x80,
+    ];
+    std::fs::write(
+        &file,
+        [&stream[..196], &prefix, &stream[196..642], &eob].concat(),
+    )
+    .unwrap();
+    let query = report(&["query", "displays", path, "--vvc-operating-point", "0:0"]);
+    let rows = query["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["vvc_sample_size"], json!([1, 1]));
+    for (key, pos) in [
+        ("vvc_display_orientation", 5),
+        ("vvc_sample_aspect_ratio", 11),
+    ] {
+        assert_eq!(rows[0][key]["state"], "signalled");
+        assert_eq!(
+            rows[0][key]["source"],
+            json!({"unit_id":6,"record":6,"rbsp_byte":pos})
+        );
+    }
+}
+
+#[test]
 fn vvc_alpha_channel_uses_the_surviving_carrier_and_reports_partial_scope() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("aci.vvc");

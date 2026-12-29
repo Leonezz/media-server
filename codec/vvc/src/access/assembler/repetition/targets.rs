@@ -3,18 +3,23 @@
 use super::{MaskInput, SdiBinding, Source, bit};
 use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
 use codec_h26x::{
-    SeiPayload, VvcAlphaSignal, VvcAnnotatedRegionsRef, VvcFilmGrainSignal, VvcSeiMessages,
+    SeiPayload, VvcAlphaSignal, VvcAnnotatedRegionsRef, VvcDisplayOrientation, VvcDisplayUpdate,
+    VvcFilmGrainSignal, VvcSampleAspectRatio, VvcSeiMessages,
 };
 
 /// A missing update differs from a present one of uncertain scope.
+type Local<S> = Option<(usize, u32, Option<S>)>;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
     pub alpha_primaries: u64,
     pub alpha_conflicts: u8,
-    pub alpha: Option<(usize, u32, Option<VvcAlphaSignal>)>,
-    pub grain: Option<(usize, u32, Option<VvcFilmGrainSignal>)>,
+    pub alpha: Local<VvcAlphaSignal>,
+    pub grain: Local<VvcFilmGrainSignal>,
+    pub orientation: Local<VvcDisplayUpdate<VvcDisplayOrientation>>,
+    pub aspect_ratio: Local<VvcDisplayUpdate<VvcSampleAspectRatio>>,
     pub masks: MaskInput<'a>,
-    pub regions: Option<(usize, u32, Option<VvcAnnotatedRegionsRef<'a>>)>,
+    pub regions: Local<VvcAnnotatedRegionsRef<'a>>,
     pub cropped_grid: (u32, u32),
 }
 
@@ -22,6 +27,8 @@ pub(crate) struct OutputSignals<'a> {
 pub(in crate::access) struct PictureTargets {
     pub(in crate::access) alpha: Targets<VvcAlphaSignal>,
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
+    pub(in crate::access) orientation: Targets<VvcDisplayUpdate<VvcDisplayOrientation>>,
+    pub(in crate::access) aspect_ratio: Targets<VvcDisplayUpdate<VvcSampleAspectRatio>>,
     pub(in crate::access) masks: Targets,
     pub(in crate::access) regions: Targets,
 }
@@ -37,6 +44,8 @@ impl PictureTargets {
         Self {
             alpha: Targets::new(present),
             grain: Targets::new(present),
+            orientation: Targets::new(present),
+            aspect_ratio: Targets::new(present),
             masks: Targets::new(present),
             regions: Targets::new(present),
         }
@@ -45,6 +54,8 @@ impl PictureTargets {
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
         self.alpha.retained_heap_bytes()
             + self.grain.retained_heap_bytes()
+            + self.orientation.retained_heap_bytes()
+            + self.aspect_ratio.retained_heap_bytes()
             + self.masks.retained_heap_bytes()
             + self.regions.retained_heap_bytes()
     }
@@ -62,6 +73,8 @@ impl PictureTargets {
             alpha_conflicts: sdi.alpha_conflicts(layer),
             alpha: self.alpha.local(layer),
             grain: self.grain.local(layer),
+            orientation: self.orientation.local(layer),
+            aspect_ratio: self.aspect_ratio.local(layer),
             masks: MaskInput {
                 layers: self.masks.layers,
                 geometry: None,
@@ -131,7 +144,7 @@ impl<S: Copy> Targets<S> {
         ))
     }
 
-    fn local(&self, layer: VvcLayerId) -> Option<(usize, u32, Option<S>)> {
+    fn local(&self, layer: VvcLayerId) -> Local<S> {
         let (source, value) = self.record(layer)?;
         Some((
             source.kept,
@@ -162,7 +175,7 @@ impl Targets {
         layer: VvcLayerId,
         units: &'a [(VvcNalUnit, T)],
         at: impl FnOnce(&'a VvcSeiMessages, SeiPayload, u32) -> Option<V>,
-    ) -> Option<(usize, u32, Option<V>)> {
+    ) -> Local<V> {
         let (index, offset, header) = self.local(layer)?;
         let value = match (header, units[index].0.syntax()) {
             (Some(header), VvcSyntax::Sei(messages)) => at(messages, header, offset),

@@ -2,6 +2,7 @@
 //! (H.266 V4 §§8.1, 8.3.1–8.3.4 and C.5.2). The output-order DPB
 //! assigns no clock or decoder timestamps.
 mod alpha;
+mod display;
 mod dpb;
 mod drap;
 mod fields;
@@ -19,6 +20,7 @@ use crate::{
 pub use alpha::{
     VvcAlphaOutput, VvcAlphaSampleEnd, VvcAlphaSampleEvent, VvcAlphaSamples, VvcAlphaState,
 };
+pub use display::{VvcDisplayOutput, VvcDisplayState};
 use dpb::Dpb;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
@@ -134,6 +136,14 @@ pub struct VvcOutputBatch<T> {
     /// Includes inherited models, partial scope and explicit cancellations.
     /// Hidden and discarded pictures do not participate.
     pub film_grain: Vec<VvcFilmGrainOutput<T>>,
+    /// H.274 §8.25.2. Orientation of the cropped picture, in release
+    /// order. Rotation precedes horizontal mirroring. Includes inherited
+    /// declarations, partial coverage and cancellations.
+    pub display_orientation: Vec<VvcDisplayOutput<T, codec_h26x::VvcDisplayOrientation>>,
+    /// H.274 §8.17.2. SARI in release order, with the same scope rules
+    /// as orientation. In the absence of an override or after cancellation
+    /// the applicable VUI remains the baseline.
+    pub sample_aspect_ratio: Vec<VvcDisplayOutput<T, codec_h26x::VvcSampleAspectRatio>>,
     /// OMI evidence for pictures actually released, in presentation order
     /// across before, the current picture and after. Includes continuing
     /// persistence even without a new OMI. Discarded pictures never appear.
@@ -165,6 +175,8 @@ impl<T> VvcOutputBatch<T> {
             alpha_channel: Vec::new(),
             alpha_samples: Vec::new(),
             film_grain: Vec::new(),
+            display_orientation: Vec::new(),
+            sample_aspect_ratio: Vec::new(),
             object_masks: Vec::new(),
             annotated_regions: Vec::new(),
             references: Vec::with_capacity(slices),

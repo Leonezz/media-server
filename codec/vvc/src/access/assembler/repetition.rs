@@ -758,6 +758,28 @@ impl<'a> AuSei<'a> {
             if let Some(update) = messages.alpha_channel_at(header, offset) {
                 self.targets.alpha.insert(layers, whole, source, update);
             }
+            if let Some(update) = messages.display_orientation_at(header, offset) {
+                self.targets
+                    .orientation
+                    .insert(layers, whole, source, update);
+            }
+            if let Some(update) = messages.sample_aspect_ratio_at(header, offset) {
+                // H.274 §8.17.2 forbids the message itself, including
+                // cancellation and updates targeting just one subpicture.
+                if self
+                    .timing
+                    .pictures
+                    .as_ref()
+                    .is_some_and(|p| p.constant_sar(layers))
+                {
+                    return Err(VvcCodecError::picture(
+                        "SARI conflicts with constant VUI sample aspect ratio",
+                    ));
+                }
+                self.targets
+                    .aspect_ratio
+                    .insert(layers, whole, source, update);
+            }
             if let Some(info) = messages.annotated_regions_at(header, offset) {
                 if let Some(summary) = info.summary() {
                     self.regions

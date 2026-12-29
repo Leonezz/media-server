@@ -245,6 +245,19 @@ impl<'a> BpPictures<'a> {
         }
     }
 
+    // H.274 §§7.3 and 8.17.2. Only the active SPS of an addressed
+    // picture can establish a prohibition, not a pending SPS or the carrier.
+    pub(in crate::access::assembler::repetition) fn constant_sar(&self, layers: u64) -> bool {
+        match &self.source {
+            Source::Single(pic) => {
+                layers & bit(pic.header.nuh_layer_id) != 0 && pic.config.sequence().constant_sar()
+            }
+            Source::Physical(pus) => pus
+                .iter()
+                .any(|p| p.timing.constant_sar && layers & bit(p.layer) != 0),
+        }
+    }
+
     // D.12.6. A nested message can apply to pictures in other PUs.
     // Only visit pictures in this AU, using each one's referenced SPS.
     fn frame_sources(&self) -> impl Iterator<Item = (VvcLayerId, bool, Option<SourceScan>)> + '_ {

@@ -3,8 +3,9 @@
 
 use super::{
     MAX_SEI_DETAIL_HEAP_BYTES, PrefixSyntax, VvcBufferingPeriod, VvcDecodingUnitPrefix,
-    VvcExtendedDrap, VvcFrameFieldInfo, VvcPayloadSyntax, VvcScalableNesting, VvcSei,
-    VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui, film_grain::VvcFilmGrainSignal, nesting,
+    VvcDisplayOrientation, VvcExtendedDrap, VvcFrameFieldInfo, VvcPayloadSyntax,
+    VvcSampleAspectRatio, VvcScalableNesting, VvcSei, VvcSeiMessages, VvcSeiPayload, buffer_bytes,
+    dui, film_grain::VvcFilmGrainSignal, nesting,
 };
 use crate::{SeiData, SeiPayload};
 use std::{ops::Range, sync::Arc};
@@ -70,10 +71,26 @@ pub enum VvcDependentRap {
     Extended(VvcExtendedDrap),
 }
 
+/// A complete H.274 §8.17 or §8.25 prefix message. A missing or
+/// malformed message cannot cancel an earlier display declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcDisplayUpdate<S> {
+    Signalled(S),
+    Cancelled,
+}
+
+impl<S: Copy> VvcDisplayUpdate<S> {
+    fn decoded(value: Option<S>) -> Self {
+        value.map_or(Self::Cancelled, Self::Signalled)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PictureSignal {
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
+    Orientation(VvcDisplayUpdate<VvcDisplayOrientation>),
+    AspectRatio(VvcDisplayUpdate<VvcSampleAspectRatio>),
     Rap(VvcDependentRap),
     Regions(Option<super::annotated_regions::VvcRegionSummary>),
 }
@@ -82,6 +99,12 @@ impl PictureSignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
+            SeiData::Codec(VvcSeiPayload::DisplayOrientation(info)) => {
+                Some(Self::Orientation(VvcDisplayUpdate::decoded(*info)))
+            }
+            SeiData::Codec(VvcSeiPayload::SampleAspectRatio(info)) => {
+                Some(Self::AspectRatio(VvcDisplayUpdate::decoded(*info)))
+            }
             SeiData::Codec(VvcSeiPayload::FilmGrainCharacteristics(info)) => {
                 Some(Self::Grain(info.as_ref().map_or(
                     VvcFilmGrainSignal::Cancelled,
@@ -162,6 +185,42 @@ impl VvcSeiMessages {
         }
         match self.picture_signal_at(offset)? {
             PictureSignal::Grain(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// H.274 §8.25 update at a logical offset returned by [`Self::layer_payloads`].
+    pub fn display_orientation_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<VvcDisplayUpdate<VvcDisplayOrientation>> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::DisplayOrientation)
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Orientation(update) => Some(update),
+            _ => None,
+        }
+    }
+
+    /// H.274 §8.17 update at a logical offset returned by [`Self::layer_payloads`].
+    pub fn sample_aspect_ratio_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<VvcDisplayUpdate<VvcSampleAspectRatio>> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::SampleAspectRatio)
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::AspectRatio(update) => Some(update),
             _ => None,
         }
     }

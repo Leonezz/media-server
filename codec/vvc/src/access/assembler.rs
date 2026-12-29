@@ -482,6 +482,20 @@ impl<T> VvcAccessUnit<T> {
             .alpha
             .source(self.picture.header.nuh_layer_id, false)
     }
+    /// Local orientation update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn display_orientation_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .orientation
+            .source(self.picture.header.nuh_layer_id, false)
+    }
+    /// Local SARI update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn sample_aspect_ratio_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .aspect_ratio
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     pub(crate) fn output_signals(&self) -> OutputSignals<'_> {
         self.targets.signals(self.config(), &self.units, &self.sdi)
     }

@@ -636,6 +636,28 @@ fn content_colour_volume_retains_signed_coordinates_and_optional_luminances() {
 }
 
 #[test]
+fn display_orientation_uses_table_19_before_horizontal_mirroring() {
+    for (id, (rotation, mirror)) in [
+        (0, false),
+        (0, true),
+        (180, false),
+        (180, true),
+        (90, true),
+        (90, false),
+        (270, true),
+        (270, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let transform = VvcDisplayTransform::try_from(id as u8).unwrap();
+        assert_eq!(transform.anticlockwise_degrees(), rotation);
+        assert_eq!(transform.mirrors_horizontally(), mirror);
+        assert_eq!(usize::from(u8::from(transform)), id);
+    }
+}
+
+#[test]
 fn cancellations_frame_structure_and_aspect_ratio_keep_exact_alignment() {
     use crate::vui::AspectRatioIdc;
     let raw = [
@@ -712,6 +734,64 @@ fn cancellations_frame_structure_and_aspect_ratio_keep_exact_alignment() {
     );
     let (suffix, _) = valid(Suffix, &raw);
     assert!(suffix.messages.iter().all(|m| m.data == SeiData::Opaque));
+}
+
+#[test]
+fn display_updates_use_logical_offsets_and_keep_wire_positions_after_an_escape() {
+    use VvcDisplayUpdate::{Cancelled, Signalled};
+    let payloads = [
+        42, 3, 0, 0, 1, 47, 1, 0x6d, 204, 6, 0x7f, 0xc0, 1, 0, 0, 0xe0, 47, 1, 0xc0, 204, 1, 0xc0,
+        0x80,
+    ];
+    for skip in [0, 4096] {
+        let mut raw = [42, 1, 0x59].repeat(skip);
+        let start = raw.len() as u32;
+        raw.extend(payloads);
+        let ebsp = rbsp_vec_to_ebsp_bytes(raw);
+        let messages = if skip == 0 {
+            let (messages, tree) = valid(Prefix, &ebsp);
+            assert_eq!(
+                node(&tree, "display_orientation_transform_type").span.start,
+                BitPos::new(8, 2)
+            );
+            assert_eq!(node(&tree, "sari_sar_width").span.start, BitPos::new(12, 2));
+            messages
+        } else {
+            plain(Prefix, &ebsp).unwrap()
+        };
+        let entries: Vec<_> = messages.pu_payloads().collect();
+        assert!(
+            entries
+                .iter()
+                .map(|&(_, offset)| offset - start)
+                .eq([7, 10, 18, 21])
+        );
+        let orientation = |i: usize| messages.display_orientation_at(entries[i].0, entries[i].1);
+        let ratio = |i: usize| messages.sample_aspect_ratio_at(entries[i].0, entries[i].1);
+        let Some(Signalled(info)) = orientation(0) else {
+            panic!()
+        };
+        assert_eq!(
+            info.display_orientation_transform_type,
+            VvcDisplayTransform::Rotate90
+        );
+        assert_eq!(info.display_orientation_reserved_zero_3bits, 5);
+        let Some(Signalled(info)) = ratio(1) else {
+            panic!()
+        };
+        assert_eq!(info.extended.unwrap().sari_sar_width, 4);
+        assert_eq!(orientation(2), Some(Cancelled));
+        assert_eq!(ratio(3), Some(Cancelled));
+        for list in [
+            plain(Suffix, &ebsp).unwrap(),
+            plain(Prefix, &[47, 0, 204, 0, 0x80]).unwrap(),
+        ] {
+            for (h, pos) in list.pu_payloads() {
+                assert_eq!(list.display_orientation_at(h, pos), None);
+                assert_eq!(list.sample_aspect_ratio_at(h, pos), None);
+            }
+        }
+    }
 }
 
 #[test]

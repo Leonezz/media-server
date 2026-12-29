@@ -75,6 +75,12 @@ pub struct VvcVuiParameters {
 }
 
 impl VvcVuiParameters {
+    /// H.274 §7.3. Baseline luma sample shape before any applicable SARI.
+    pub fn sample_size(&self) -> Option<(u16, u16)> {
+        self.vui_aspect_ratio_idc?
+            .sample_size(self.vui_sar_width.zip(self.vui_sar_height))
+    }
+
     pub(super) fn source_scan(&self) -> SourceScan {
         match (
             self.vui_progressive_source_flag,

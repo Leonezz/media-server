@@ -414,7 +414,8 @@ impl Layered {
             let Sources::Projected(pending) = &mut origins.sei else {
                 return Err(invalid());
             };
-            let metadata = pending.pictures.remove(&rest[0].1);
+            let mut metadata = pending.pictures.remove(&rest[0].1);
+            origins.attach_vui(pu.config(), &mut metadata);
             snapshots.push((metadata, origins.selected(pu.config()).ok_or_else(invalid)?));
             origins.observe(rest, |i| rest[i].1);
         }

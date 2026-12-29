@@ -247,6 +247,15 @@ pub struct VvcSampleAspectRatio {
 }
 
 impl VvcSampleAspectRatio {
+    /// The declared luma sample shape. An unspecified update still
+    /// replaces the prior SARI and does not select a default ratio.
+    pub fn sample_size(&self) -> Option<(u16, u16)> {
+        self.sari_aspect_ratio_idc.sample_size(
+            self.extended
+                .map(|ratio| (ratio.sari_sar_width, ratio.sari_sar_height)),
+        )
+    }
+
     pub(super) fn decode(b: &mut impl BitCursor) -> WireCodecResult<Option<Self>> {
         let f = Self::F;
         if b.bit(f.sari_cancel_flag)? {
@@ -338,6 +347,28 @@ pub enum VvcDisplayTransform {
     Rotate90 = 5,
     Rotate270ThenMirror = 6,
     Rotate270 = 7,
+}
+
+impl VvcDisplayTransform {
+    /// H.274 Table 19. Rotate the cropped picture before mirroring.
+    pub const fn anticlockwise_degrees(self) -> u16 {
+        match self {
+            Self::Identity | Self::MirrorHorizontal => 0,
+            Self::Rotate90 | Self::Rotate90ThenMirror => 90,
+            Self::Rotate180 | Self::Rotate180ThenMirror => 180,
+            Self::Rotate270 | Self::Rotate270ThenMirror => 270,
+        }
+    }
+
+    pub const fn mirrors_horizontally(self) -> bool {
+        matches!(
+            self,
+            Self::MirrorHorizontal
+                | Self::Rotate90ThenMirror
+                | Self::Rotate180ThenMirror
+                | Self::Rotate270ThenMirror
+        )
+    }
 }
 
 impl TryFrom<u8> for VvcDisplayTransform {
