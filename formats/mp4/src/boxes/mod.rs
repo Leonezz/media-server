@@ -58,6 +58,9 @@ pub use media_header::{
 };
 pub use moov::{EditBox, MediaBox, MediaInformationBox, MovieBox, SampleTableBox, TrackBox};
 pub use mvhd::MovieHeaderBox;
+#[cfg(feature = "av2")]
+pub use sample_group::{Av2LayerIdentifier, Av2OperatingPointIdentifier, Av2SapTarget};
+
 pub use sample_group::{
     CompactSampleToGroupBox, SampleDependencyFlags, SampleDependencyTypeBox,
     SampleGroupDescriptionBox, SampleGroupDescriptionEntry, SampleGroupMapping, SampleToGroupBox,

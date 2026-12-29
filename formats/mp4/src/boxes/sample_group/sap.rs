@@ -1,5 +1,10 @@
 //! Stream access point sample groups, ISO/IEC 14496-12:2026 §10.6.
 
+#[cfg(feature = "av2")]
+mod av2;
+#[cfg(feature = "av2")]
+pub use av2::{Av2LayerIdentifier, Av2OperatingPointIdentifier, Av2SapTarget};
+
 use bytes::Buf;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, FieldSpec, InspectLabel, MsbBitReader,

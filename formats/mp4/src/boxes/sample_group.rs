@@ -5,6 +5,9 @@ pub use compact::{
 };
 pub use sap::{SapEntry, SapGroupParameter, SapType, UnassignedSapType};
 
+#[cfg(feature = "av2")]
+pub use sap::{Av2LayerIdentifier, Av2OperatingPointIdentifier, Av2SapTarget};
+
 use std::{borrow::Cow, collections::BTreeSet};
 
 use bytes::{Buf, Bytes};
