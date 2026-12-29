@@ -381,7 +381,7 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
                 "opus_head",
                 "opus_specific_box",
                 "aac_raw_data_block",
-                codec_aac::usac_frame::UsacFramePrefix::SCHEMA.name(),
+                codec_aac::usac_frame::UsacFrame::SCHEMA.name(),
                 "mp3_frame",
                 "ac3_syncframe",
                 "ac3_specific_box",

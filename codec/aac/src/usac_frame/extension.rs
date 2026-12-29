@@ -1,6 +1,8 @@
 //! USAC extension framing. Only complete, locally delimited extension
 //! records can contain independently inspectable audio pre-roll syntax.
-use super::{AACCodecError, AACCodecResult, AudioPreRoll, Placement, UsacConfig, position};
+use super::{
+    AACCodecError, AACCodecResult, AudioPreRoll, FrameElement, Placement, UsacConfig, position,
+};
 use crate::mpeg4_configuration::usac_specific_config::{ExtensionElement, ExtensionType};
 use std::{num::NonZeroU32, ops::Range};
 use wire_codec::{BitCursor, MsbBitCursor, WireSchema};
@@ -30,6 +32,8 @@ pub struct Fragment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Payload {
     AudioPreRoll(Box<AudioPreRoll>),
+    /// Padding octets, including an explicitly empty fill.
+    Fill(Range<usize>),
     /// Other extension families or fragments awaiting reassembly.
     Segment(Range<usize>),
 }
@@ -49,6 +53,7 @@ pub enum Payload {
     value_add,
     doc = "Length increment including the two extra length octets."
 )]
+#[wire_transient(fill_byte, doc = "Physical padding octets of a fill extension.")]
 #[wire_scope(audio_pre_roll, doc = "Complete audio pre-roll extension.")]
 #[wire_opaque(
     usac_ext_element_segment_data,
@@ -110,18 +115,28 @@ impl ExtensionData {
         let start = position(b, end);
         // The largest configured length is 255 + 65535 + 1 bytes.
         let count = len * 8;
-        let payload =
-            if len != 0 && complete && ext.usac_ext_element_type == ExtensionType::AudioPreRoll {
+        let payload = match ext.usac_ext_element_type {
+            ExtensionType::AudioPreRoll if len != 0 && complete => {
                 b.sub_bits(f.audio_pre_roll, count, |b| {
                     AudioPreRoll::read(b, config, start + count)
                         .map(|p| Payload::AudioPreRoll(Box::new(p)))
                 })?
-            } else {
+            }
+            ExtensionType::Fill => {
+                // §6.2.1.1 recommends 0xA5, but does not require it.
+                // Even a fragment has no semantics beyond padding.
+                if count != 0 {
+                    b.bit_range(f.fill_byte, count as u32)?;
+                }
+                Payload::Fill(start..start + count)
+            }
+            _ => {
                 if count != 0 {
                     b.bit_range(f.usac_ext_element_segment_data, count as u32)?;
                 }
                 Payload::Segment(start..start + count)
-            };
+            }
+        };
         Ok(Self {
             length_coding,
             fragment,
@@ -134,6 +149,9 @@ impl ExtensionData {
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 25", semantics = "6.2.4")]
 #[wire_transient(usac_ext_element_present, reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.12.1", role = constraint), doc = "Payload present for this configured extension.")]
 pub struct Extension {
+    /// Presence flag through the end of the locally bounded payload.
+    #[wire(skip)]
+    pub bits: Range<usize>,
     /// Extension type from the corresponding configuration element.
     #[wire(skip)]
     pub kind: ExtensionType,
@@ -151,6 +169,7 @@ impl Extension {
         index: usize,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
+        let start = position(b, end);
         let kind = ext.usac_ext_element_type;
         let data = if b.bit(f.usac_ext_element_present)? {
             if kind == ExtensionType::AudioPreRoll {
@@ -172,21 +191,26 @@ impl Extension {
         } else {
             None
         };
-        Ok(Self { kind, data })
+        Ok(Self {
+            bits: start..position(b, end),
+            kind,
+            data,
+        })
     }
 
-    pub(super) fn pre_roll(extensions: &[Self]) -> PreRoll<'_> {
-        let Some(Self {
+    pub(super) fn pre_roll(first: Option<&FrameElement>) -> PreRoll<'_> {
+        let Some(FrameElement::Extension(Self {
             kind: ExtensionType::AudioPreRoll,
             data: Some(data),
-        }) = extensions.first()
+            ..
+        })) = first
         else {
             return PreRoll::Absent;
         };
         match &data.payload {
             Payload::AudioPreRoll(roll) => PreRoll::Complete(roll),
             Payload::Segment(range) if !range.is_empty() => PreRoll::Fragment,
-            Payload::Segment(_) => PreRoll::Absent,
+            Payload::Segment(_) | Payload::Fill(_) => PreRoll::Absent,
         }
     }
 }

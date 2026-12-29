@@ -3,8 +3,8 @@ use crate::usac_frame::Division::{Acelp, TcxLong, TcxMedium, TcxShort};
 
 use wire_codec::{BitWrite, MsbBitWriter};
 
-pub(super) fn lpd(frame: &UsacFramePrefix) -> &LpdPrefix {
-    let CoreElement::Single(ChannelPrefix::LinearPrediction(data)) = &frame.core.element else {
+pub(super) fn lpd(frame: &UsacFrame) -> &LpdPrefix {
+    let CoreElement::Single(ChannelPrefix::LinearPrediction(data)) = leading_core(frame) else {
         panic!("expected LPD SCE")
     };
     data
@@ -130,7 +130,7 @@ fn division_order_and_spans_cover_the_complete_table_94_code_space() {
                 }
             }
             assert_eq!(k, 4);
-            assert_eq!(frame.core.coded_data.start, end);
+            assert_eq!(frame.tail().start, end);
             span(&tree, "lpd_mode", 5, 10);
             span(&tree, "core_mode_last", 11, 12);
             span(&tree, "fac_data[0].code_book_indices[0].qn", 13, 14);
@@ -186,7 +186,7 @@ fn acelp_uses_each_codebook_width_and_the_core_clock() {
                 );
                 pos += width + 7;
             }
-            assert_eq!(frame.core.coded_data.start, end);
+            assert_eq!(frame.tail().start, end);
             let LpdTail::Complete {
                 transition: Some(t),
                 ..
@@ -272,7 +272,7 @@ fn independent_tcx_omits_the_reset_signal() {
             tree.find_by_path("arith_reset_flag").is_some(),
             reset.is_some()
         );
-        assert_eq!(frame.core.coded_data, stop..bytes.len() * 8);
+        assert_eq!(frame.tail(), stop..bytes.len() * 8);
     }
     // A dependent frame can't borrow its first arithmetic bit from the next AU.
     let (_, tree) = rejected(MONO, &[0x56, 0x53, 0x83]);
@@ -294,7 +294,7 @@ fn nonconforming_modes_and_invalid_transitions_fail_at_their_field() {
         let field = tree.find_by_path(path).unwrap();
         assert_eq!(field.status, NodeStatus::Invalid);
         assert_eq!(tree.diagnostics[0].node_id, field.id);
-        assert!(tree.find_by_path("core.coded_data").is_none());
+        assert!(tree.find_by_path("coded_data").is_none());
     }
 }
 
@@ -347,5 +347,5 @@ fn only_the_first_transform_signals_reset_after_an_acelp_prefix() {
         matches!(&prefix.tail,LpdTail::NeedsPreviousWindow{fac_data:Some(v),..} if v.len()==16)
     );
     assert!(tree.find_by_path("tcx_coding[1].arith_data").is_none());
-    assert_eq!(cold.core.coded_data.start, reset + 1);
+    assert_eq!(cold.tail().start, reset + 1);
 }

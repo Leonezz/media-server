@@ -1314,10 +1314,13 @@ can be inspected and its output properties are known.
 For local MP4, description inspection returns either a transport configuration
 or a checked USAC configuration. The latter is attached to the exact stsd slot
 and never becomes an AAC MediaFrame. Timeline edits and durations use the
-container clock. The USAC frame prefix reader uses the sample's own description
+container clock. The USAC frame reader uses the sample's own description
 for ingestion, unit inspection and the sample subtree in mdat. Pre-roll frames
 stay within the containing access unit and keep their original bit positions.
-The first core's mode signals determine the prefix grammar. For FD channels,
+Each configured slot retains its position, including absent extensions.
+The reader follows SCE, CPE, LFE and extension elements in order. A complete
+pre-roll replacement governs the child frames and the remaining slots in
+this AU. Histories are matched by element index and channel. For FD channels,
 the reader follows the stereo tools, window, noise parameters,
 time warp, scalefactors and TNS. Band limits use the configured core length
 and SBR ratio. LFE uses its implicit FD syntax and limits nonzero values to
@@ -1338,9 +1341,11 @@ transform uses the preceding transform's model. An ACELP-only
 superframe carries forward the last available model of that channel,
 including a model from pre-roll. Random access still starts cold.
 The previous coding mode and window sequence can constrain a transition
-even when the arithmetic model is missing. The reader stops before any
-unresolved spectrum, SBR, MPS or subsequent element and retains the suffix.
-A malformed prefix marks just that sample as damaged.
+even when the arithmetic model is missing. The reader stops at an unresolved
+spectrum or SBR payload and retains that suffix, including any MPS data and
+later slots. Other extension families keep their declared payload spans.
+Fill and byte alignment are padding. An aligned AU can still contain opaque
+extensions. An extra full octet or malformed field damages only that sample.
 USAC has no AAC raw-block syntax or PCM provider.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized

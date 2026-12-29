@@ -2,7 +2,7 @@ use super::lpd::{acelp_blocks, lpd};
 use super::*;
 use wire_codec::{BitWrite, MsbBitWriter};
 
-fn filters(frame: &UsacFramePrefix) -> &[LpcFilter] {
+fn filters(frame: &UsacFrame) -> &[LpcFilter] {
     let LpdTail::Complete { lpc_data, .. } = &lpd(frame).tail else {
         panic!("missing LPC")
     };
@@ -86,7 +86,7 @@ fn lpc_prefixes_select_the_set_specific_quantizer() {
                 start + bits_a as usize,
             );
             assert!(tree.find_by_path("lpc_set[4].binary_code").is_none());
-            assert_eq!(frame.core.coded_data.start, end);
+            assert_eq!(frame.tail().start, end);
         }
     }
 }
@@ -122,7 +122,7 @@ fn both_codebook_prefixes_precede_extensions_and_indices() {
         span(&tree, "qn_base[1].qn", 38, 40);
         span(&tree, "qn_ext[0].qn", 40, 41 + ones);
         span(&tree, "subvector[1].code_book_index", end - 8, end);
-        assert_eq!(frame.core.coded_data.start, end);
+        assert_eq!(frame.tail().start, end);
         let (_, bad) = rejected(MONO, &bytes[..bytes.len() - 1]);
         let field = bad.find_by_path("subvector[1].code_book_index").unwrap();
         assert_eq!(field.status, NodeStatus::Truncated);
@@ -179,7 +179,7 @@ fn relative_refinements_use_their_own_escape_order_and_consume_the_terminal_zero
     assert_eq!(b.code_book_index, Some(0xbeef));
     assert_eq!(b.kv, Some([0x1234; 8]));
     span(&tree, "qn_data[1].qn", start, start + 36);
-    assert_eq!(frame.core.coded_data.start, end);
+    assert_eq!(frame.tail().start, end);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! AudioPreRoll carries its own unaligned octet records. All nested AU
 //! offsets remain relative to the original, enclosing access unit.
 use super::{
-    AACCodecError, AACCodecResult, FrameContext, Placement, UsacConfig, UsacFramePrefix, position,
+    AACCodecError, AACCodecResult, FrameContext, Placement, UsacConfig, UsacFrame, position,
 };
 use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType};
 use std::ops::Range;
@@ -53,7 +53,7 @@ pub struct AudioPreRoll {
     pub reserved: bool,
     /// Access units in decoding order. They do not advance the presentation timeline.
     #[wire(rename = "access_unit")]
-    pub access_units: Vec<UsacFramePrefix>,
+    pub access_units: Vec<UsacFrame>,
 }
 
 impl AudioPreRoll {
@@ -125,7 +125,7 @@ impl AudioPreRoll {
                 let len = b.escaped_value(f.au_len, AU_LENGTH)? as usize;
                 let start = position(b, end);
                 b.sub_bits(f.access_units, len * 8, |b| {
-                    UsacFramePrefix::read(b, context, start..start + len * 8, Placement::PreRoll)
+                    UsacFrame::read(b, context, start..start + len * 8, Placement::PreRoll)
                 })
             })?);
         }

@@ -10,7 +10,7 @@ use crate::{
 };
 use codec_aac::{
     mpeg4_configuration::usac_specific_config::UsacConfig,
-    usac_frame::{FrameContext, UsacFramePrefix},
+    usac_frame::{FrameContext, UsacFrame},
 };
 use codec_ac3::Eac3Config;
 use media_core::sample::{SamplePayload, SourceSpan};
@@ -232,7 +232,7 @@ impl Track {
         self.seen_audio = true;
         let checked = match &config {
             FileAudio::Usac(c) => {
-                UsacFramePrefix::decode_with_exact(sample.raw.clone(), FrameContext::new(c))
+                UsacFrame::decode_with_exact(sample.raw.clone(), FrameContext::new(c))
                     .map(|_| Packet::Usac)
                     .map_err(|e| inventory::reason(&e))
             }

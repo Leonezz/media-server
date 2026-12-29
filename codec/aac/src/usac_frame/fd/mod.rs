@@ -9,8 +9,8 @@ mod window;
 use wire_codec::{BitCursor, MsbBitCursor, SyntaxValue, WireSchema};
 
 use super::{
-    AACCodecError, AACCodecResult, FacData, FrameContext, SpectralWindow, Spectrum, UsacConfig,
-    history::{Previous, Side},
+    AACCodecError, AACCodecResult, FacData, SpectralWindow, Spectrum, UsacConfig,
+    history::{CoreContext, Previous, Side},
     spectral::{Geometry, Model},
 };
 use crate::mpeg4_configuration::usac_specific_config::{CoreConfig, StereoConfig};
@@ -46,7 +46,7 @@ pub enum FdTools {
 impl FdPrefix {
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
-        context: FrameContext<'_>,
+        context: CoreContext<'_>,
         side: Side,
         core: CoreConfig,
         stereo: Option<StereoConfig>,
@@ -81,7 +81,7 @@ impl FdPrefix {
     pub(super) fn read_right(
         &self,
         b: &mut impl MsbBitCursor,
-        context: FrameContext<'_>,
+        context: CoreContext<'_>,
         core: CoreConfig,
         independent: bool,
     ) -> AACCodecResult<FdChannel> {
@@ -151,7 +151,7 @@ impl FdChannel {
 
     pub(super) fn lfe(
         b: &mut impl MsbBitCursor,
-        context: FrameContext<'_>,
+        context: CoreContext<'_>,
         independent: bool,
     ) -> AACCodecResult<Self> {
         Self::read(

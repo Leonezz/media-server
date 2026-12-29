@@ -1,11 +1,11 @@
 use super::*;
 use wire_codec::{BitWrite, MsbBitWriter};
 
-fn stereo_channels(frame: &UsacFramePrefix) -> (&FdChannel, &FdChannel) {
+fn stereo_channels(frame: &UsacFrame) -> (&FdChannel, &FdChannel) {
     let CoreElement::Pair {
         first: ChannelPrefix::FrequencyDomain(fd),
         second: Some(SecondChannel::Stereo(right)),
-    } = &frame.core.element
+    } = leading_core(frame)
     else {
         panic!("expected two frequency-domain channels")
     };
@@ -58,18 +58,18 @@ fn each_channel_continues_only_its_own_model() {
         let (l, r) = stereo_channels(&frame);
         assert_eq!(coefficients(l), left);
         assert_eq!(coefficients(r), right);
-        assert_eq!(frame.core.coded_data.start, end);
+        assert_eq!(frame.tail().start, end);
     }
     let (cold, tree) = checked(PAIR, both);
     assert!(matches!(
-        cold.core.element,
+        leading_core(&cold),
         CoreElement::Pair {
             second: Some(SecondChannel::Pending(CoreMode::FrequencyDomain)),
             ..
         }
     ));
     assert!(tree.find_by_path("second_channel").is_none());
-    span(&tree, "core.coded_data", 26, 80);
+    span(&tree, "coded_data", 26, 80);
     let (partial, tree) = checked(PAIR, left_reset);
     let (l, r) = stereo_channels(&partial);
     assert!(l.is_complete() && !r.is_complete());
@@ -77,7 +77,7 @@ fn each_channel_continues_only_its_own_model() {
         tree.find_by_path("second_channel.fd_channel_stream.fac_data_present")
             .is_none()
     );
-    span(&tree, "core.coded_data", 62, 88);
+    span(&tree, "coded_data", 62, 88);
     // The following frame can continue the left stream without pretending
     // the missing right stream supplied the same context.
     let (next, _) = after(PAIR, &partial, both);
@@ -113,8 +113,8 @@ fn both_local_tns_and_truncated_second_stream_are_reported_in_order() {
     assert_eq!(gain.span.end.to_wire_bits(), 32);
 }
 
-fn transition(frame: &UsacFramePrefix) -> &FacData {
-    let CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)) = &frame.core.element else {
+fn transition(frame: &UsacFrame) -> &FacData {
+    let CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)) = leading_core(frame) else {
         panic!()
     };
     fd.fd_channel_stream.fac_data.as_ref().unwrap()
@@ -129,7 +129,8 @@ fn fac_uses_actual_window_duration_and_checks_the_previous_domain() {
             (long.as_slice(), n, 28, 69),
             (short.as_slice(), n / 2, 33, 127),
         ] {
-            let (frame, tree) = checked(config, bytes);
+            let end: usize = pos + count;
+            let (frame, tree) = checked(config, &bytes[..end.div_ceil(8)]);
             let fac = transition(&frame);
             assert_eq!(fac.fac_gain, gain);
             assert_eq!(fac.code_book_indices.len(), count);
@@ -205,7 +206,7 @@ fn avq_indices_use_their_full_width_through_q36() {
                 end - 15,
             );
         }
-        assert_eq!(frame.core.coded_data.start, end);
+        assert_eq!(frame.tail().start, end);
     }
     assert!(CodebookNumber::try_from(1).is_err());
     assert!(CodebookNumber::try_from(37).is_err());
@@ -282,7 +283,7 @@ fn a_completed_left_tcx_locates_the_fd_stream_but_a_cold_one_does_not() {
         &[0xc3, 0x28, 0x00, 0x18, 0x07, 0xec, 0x00, 0x00, 0x00],
     );
     assert!(matches!(
-        full.core.element,
+        leading_core(&full),
         CoreElement::Pair {
             first: ChannelPrefix::LinearPrediction(_),
             second: Some(SecondChannel::Separate(ChannelPrefix::FrequencyDomain(_)))
@@ -301,9 +302,9 @@ fn a_completed_left_tcx_locates_the_fd_stream_but_a_cold_one_does_not() {
     ] {
         let (cold, tree) = checked(PAIR, &bytes);
         assert!(
-            matches!(&cold.core.element,CoreElement::Pair{second:Some(SecondChannel::Pending(m)),..} if *m==mode)
+            matches!(leading_core(&cold),CoreElement::Pair{second:Some(SecondChannel::Pending(m)),..} if *m==mode)
         );
-        span(&tree, "core.coded_data", 25, 32);
+        span(&tree, "coded_data", 25, 32);
         assert!(tree.find_by_path("second_channel").is_none());
         let config = UsacConfig::decode_exact(PAIR).unwrap();
         let ctx = FrameContext::new(&config).with_previous(&cold);
@@ -334,14 +335,14 @@ fn stalled_right_tcx_preserves_only_the_completed_left_model() {
     let CoreElement::Pair {
         first: ChannelPrefix::FrequencyDomain(left),
         second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(right))),
-    } = &cold.core.element
+    } = leading_core(&cold)
     else {
         panic!()
     };
     assert_eq!(coefficients(&left.fd_channel_stream), [-13, 5, 0, 2]);
     assert!(matches!(right.tail, LpdTail::NeedsPreviousWindow { .. }));
-    assert!(!cold.core.element.is_complete());
-    span(&tree, "core.coded_data", 71, 96);
+    assert!(!leading_core(&cold).is_complete());
+    span(&tree, "coded_data", 71, 96);
     let (next, _) = after(
         PAIR,
         &cold,
