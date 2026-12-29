@@ -1631,6 +1631,11 @@ fn deblocking_distinguishes_the_two_direct_layers_even_with_identical_motion() {
     }
 }
 
+// VTM 24.0 CIIP CABAC for CHAIN_DBF, including a 4×16 luma CU.
+const NARROW_CIIP: &[u8] = &[
+    0xfa, 0x91, 0xa7, 0x84, 0xa6, 0xb6, 0x37, 0x58, 0x25, 0xd1, 0x49, 0x13, 0x13, 0x2a, 0x4f, 0x76,
+];
+
 #[test]
 fn multi_ilrp_ciip_preserves_merge_slots_and_neighbour_motion() {
     // VTM 24.0, CHAIN_DBF with CIIP in the layer-3 SPS (§8.5.6.7).
@@ -1659,10 +1664,7 @@ fn multi_ilrp_ciip_preserves_merge_slots_and_neighbour_motion() {
         // Omit +3. L0-only CIIP, including the 4×16 luma-only blend.
         (
             &ciip,
-            &[
-                0xfa, 0x91, 0xa7, 0x84, 0xa6, 0xb6, 0x37, 0x58, 0x25, 0xd1, 0x49, 0x13, 0x13, 0x2a,
-                0x4f, 0x76,
-            ],
+            NARROW_CIIP,
             &[(36, 8), (40, 0), (56, 0)],
             None,
             "b66638f8e036b6ec56d43633abf1002427770b416c7ac49b332463fa72104cd3",
@@ -3215,15 +3217,127 @@ fn resampled_gpm_preserves_same_list_and_cross_list_partitions_with_weights() {
 }
 
 #[test]
-fn resampled_ciip_with_weights_cannot_publish_a_partial_chain() {
-    let data = weighted_ciip_upper();
+fn resampled_ciip_blends_the_weighted_inter_prediction_before_the_residual() {
+    // VTM 24.0. The CIIP at (24,0) has a reconstructed left border,
+    // no top border and LMCS. The next affine CU inherits its motion.
+    for (explicit, bi, samples, hash) in [
+        (
+            false,
+            false,
+            [481, 538, 546],
+            "53e7842c0b4d2412689d34ed02cb85969fe63adcbfd8a161b1e93b9021dbb87f",
+        ),
+        (
+            true,
+            false,
+            [399, 742, 358],
+            "797cf34c4c6c004a2981c21722bc503826009dc79c67225cdd21155b8c4b0aee",
+        ),
+        (
+            true,
+            true,
+            [460, 590, 516],
+            "b918e49886350262149c3b3761b9905d04ad709b34d7dbc0fe4c74b6e3a72ff9",
+        ),
+    ] {
+        let mut data = weighted_ciip_upper(explicit);
+        if bi {
+            // VTM BinEncoder_Std, same B slice at QP 35, merge_idx 2.
+            data.splice(
+                610..634,
+                [
+                    0xc1, 0x80, 0xd5, 0xcf, 0x97, 0xe9, 0x40, 0x29, 0x87, 0x6b, 0xfc, 0x7b, 0x8e,
+                    0xcf, 0x29, 0xc8, 0x58, 0xb8, 0xb4, 0x25, 0xc9, 0xcb, 0x7a, 0x46,
+                ],
+            );
+        }
+        let aus = without_suffix_sei(&data);
+        let pictures = LayeredDecoder::default()
+            .decode_without_block_maps(&aus[0])
+            .unwrap();
+        let upper = pictures[2].as_ref().unwrap();
+        assert_eq!(
+            [
+                upper.rows(0).nth(18).unwrap()[27],
+                upper.rows(1).nth(9).unwrap()[13],
+                upper.rows(2).nth(9).unwrap()[13],
+            ],
+            samples
+        );
+        check_resampled_outputs(&aus, [CHAIN_LOWER[1], hash], |i, _, top| {
+            if i != 0 {
+                return;
+            }
+            let vector = direct_vector(i);
+            let pair = if bi {
+                [vector(8, 0), vector(0, 0)]
+            } else {
+                [vector(16, 0), None]
+            };
+            let cu = top.at(24, 0).unwrap();
+            assert!(cu.merge && !cu.skip);
+            assert_eq!(cu.hpel_if_idx, None);
+            assert_eq!(cu.motion, InterMotion::Translational(pair));
+            assert_eq!(top.subblock_at(32, 0), Some(pair));
+            assert_eq!(
+                top.at(0, 40).unwrap().motion,
+                InterMotion::Translational([vector(if bi { 0 } else { 8 }, 0), vector(0, 0)])
+            );
+        });
+    }
+}
+
+#[test]
+fn resampled_ciip_keeps_two_sample_chroma_inter_and_repeated_slots() {
+    // VTM 24.0. All four active slots name layer 2, no LMCS. Scale
+    // the 64×64 reference into the upper picture's 62×64 window.
+    let mut data = CHAIN_DBF[..897].to_vec();
+    data[867] |= 0x40;
+    data.extend([0xea, 0x9d, 0x55, 0x20, 0xfc]);
+    data.extend_from_slice(NARROW_CIIP);
+    data.splice(
+        881..889,
+        [0x0a, 0xba, 0xe0, 0x14, 0x7b, 0x21, 0x65, 0x96, 0x20],
+    );
+    let aus = without_suffix_sei(&data);
+    let pictures = LayeredDecoder::with_block_maps(1 << 20)
+        .decode(&aus[0])
+        .unwrap();
+    let upper = pictures[2].as_ref().unwrap();
+    let mut hash = Sha256::new();
+    hash_samples(&mut hash, upper);
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "eb27a233daae2518857ffaef767b310534e18a46ce10007bde417fd04ff01378"
+    );
+    let map = upper.block_map().unwrap();
+    for (x, y, width) in [(36, 8, 4), (40, 0, 16), (56, 0, 8)] {
+        let cu = map.at(x, y).unwrap();
+        assert_eq!(cu.rect.width, width);
+        assert_eq!(cu.hpel_if_idx, None);
+        let mv = Translation {
+            ref_idx: 1,
+            ..direct_vector(0)(0, 0).unwrap()
+        };
+        assert_eq!(cu.motion, InterMotion::Translational([Some(mv), None]));
+    }
+    // Across x=40 the chroma prediction switches to the CIIP blend.
+    assert_eq!(upper.rows(0).nth(14).unwrap()[38..41], [526, 520, 535]);
+    for c in [1, 2] {
+        assert_eq!(upper.rows(c).nth(7).unwrap()[18..21], [386, 387, 368]);
+    }
+}
+
+#[test]
+fn resampled_ciip_from_two_layers_cannot_publish_a_partial_chain() {
+    let data = gpm::multi_layer_ciip_upper();
     let bad = without_suffix_sei(&data);
     let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     let check = |result| {
         assert!(matches!(
             failure(result, Some(2)),
-            DecodeError::Unsupported("RPR subblock, geometric or combined prediction")
+            DecodeError::Unsupported("multiple inter-layer prediction tools")
         ));
     };
     check(decoder.decode_without_block_maps(&bad[0]));

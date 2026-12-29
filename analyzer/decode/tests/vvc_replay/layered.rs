@@ -755,12 +755,12 @@ fn scaled_affine_amvp_replays_l1_then_two_distinct_vectors_from_the_same_picture
     assert_eq!(ready(&mut cursor, &s, 8), last);
 }
 
-#[test]
-fn weighted_gpm_replays_the_upper_picture_with_its_original_merge_sources() {
-    let s = open(
-        "weighted-gpm.vvc",
-        ended(&without_hashes(&weighted_gpm_upper(true))),
-    );
+fn replay_weighted_upper(
+    data: &[u8],
+    expected: &str,
+    check: impl Fn(usize, FrameId, &dyn analyzer_playback::CodingUnits),
+) {
+    let s = open("weighted.vvc", ended(&without_hashes(data)));
     let frames = assemblies(&s).unwrap().frames();
     let mut cursor = playback().video();
     let last = ready(&mut cursor, &s, 8);
@@ -776,35 +776,70 @@ fn weighted_gpm_replays_the_upper_picture_with_its_original_merge_sources() {
                 hash.update(sample.to_le_bytes());
             }
         }
-        if i == 5 {
-            continue;
-        }
         let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
-        let (x, y, after, dx) = if i == 2 {
-            (24, 0, 40, [8, 0])
-        } else {
-            (0, 16, 48, [-32, -32])
-        };
-        assert_eq!(units.at(x, y).unwrap().motion, SpatialMotion::Geometric);
-        let pair = dx.map(|dx_16| {
-            Some(SpatialTranslation {
-                source: ReferenceSource::Coded(frames[i - 1].record),
-                poc: (i / 3) as i32,
-                slot: 0,
-                dx_16,
-                dy_16: 0,
-            })
-        });
-        assert_eq!(
-            units.at(0, after).unwrap().motion,
-            SpatialMotion::Translational(pair)
-        );
+        check(i, frames[i - 1].record, units);
     }
-    assert_eq!(
-        format!("{:x}", hash.finalize()),
-        "b6d2a3c029d21dd4c626beb70ff13b0d8d9010e4afbc60e009610e3111458758"
-    );
+    assert_eq!(format!("{:x}", hash.finalize()), expected);
     assert_eq!(ready(&mut cursor, &s, 8), last);
+}
+
+#[test]
+fn weighted_gpm_replays_the_upper_picture_with_its_original_merge_sources() {
+    replay_weighted_upper(
+        &weighted_gpm_upper(true),
+        "b6d2a3c029d21dd4c626beb70ff13b0d8d9010e4afbc60e009610e3111458758",
+        |i, source, units| {
+            if i == 5 {
+                return;
+            }
+            let (x, y, after, dx) = if i == 2 {
+                (24, 0, 40, [8, 0])
+            } else {
+                (0, 16, 48, [-32, -32])
+            };
+            assert_eq!(units.at(x, y).unwrap().motion, SpatialMotion::Geometric);
+            let pair = dx.map(|dx_16| {
+                Some(SpatialTranslation {
+                    source: ReferenceSource::Coded(source),
+                    poc: (i / 3) as i32,
+                    slot: 0,
+                    dx_16,
+                    dy_16: 0,
+                })
+            });
+            assert_eq!(
+                units.at(0, after).unwrap().motion,
+                SpatialMotion::Translational(pair)
+            );
+        },
+    );
+}
+
+#[test]
+fn resampled_ciip_replays_the_original_merge_and_inherited_affine_source() {
+    replay_weighted_upper(
+        &weighted_ciip_upper(true),
+        "797cf34c4c6c004a2981c21722bc503826009dc79c67225cdd21155b8c4b0aee",
+        |i, source, units| {
+            if i != 2 {
+                return;
+            }
+            let pair = [
+                Some(SpatialTranslation {
+                    source: ReferenceSource::Coded(source),
+                    poc: 0,
+                    slot: 0,
+                    dx_16: 16,
+                    dy_16: 0,
+                }),
+                None,
+            ];
+            let ciip = units.at(24, 0).unwrap();
+            assert!(ciip.merge && !ciip.skip);
+            assert_eq!(ciip.motion, SpatialMotion::Translational(pair));
+            assert_eq!(units.subblock_at(32, 0).unwrap().vectors, pair);
+        },
+    );
 }
 
 #[test]
@@ -819,13 +854,13 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let mut scaled = scaled_affine_pairs();
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
-    let data = weighted_ciip_upper();
+    let data = gpm::multi_layer_ciip_upper();
     let unsupported = without_hashes(&data);
     for (bad, failed, reason) in [
         (
             unsupported.as_slice(),
             2,
-            Some("RPR subblock, geometric or combined prediction"),
+            Some("multiple inter-layer prediction tools"),
         ),
         (truncated.as_slice(), 1, None),
         (damaged.as_slice(), 2, None),
@@ -838,15 +873,16 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
                 panic!("leaked a partial output at PU {i}")
             };
             assert_eq!(missing_prereq.frame_id(), frames[failed].record);
-            assert_eq!(missing_prereq.stage(), "picture.decode");
             let cause =
                 yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq);
             if let Some(expected) = reason {
+                assert_eq!(missing_prereq.stage(), "picture.preflight");
                 assert!(matches!(
                     cause,
                     Some(codec_vvc::decode::DecodeError::Unsupported(found)) if *found == expected
                 ));
             } else {
+                assert_eq!(missing_prereq.stage(), "picture.decode");
                 assert!(matches!(
                     cause,
                     Some(codec_vvc::decode::DecodeError::Backend(_))

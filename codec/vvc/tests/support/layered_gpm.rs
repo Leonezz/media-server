@@ -44,16 +44,32 @@ pub fn weighted_gpm_upper(explicit: bool) -> Vec<u8> {
     data
 }
 
-pub fn weighted_ciip_upper() -> Vec<u8> {
-    let mut data = weighted_gpm_upper(true);
+pub fn weighted_ciip_upper(explicit: bool) -> Vec<u8> {
+    let mut data = weighted_gpm_upper(explicit);
     // VTM 24.0 BinEncoder_Std, B slice, QP 35. Recode (24,0) as
     // CIIP with merge_idx 0. Omit the GPM indices and cu_sbt_flag
     // per §§7.3.11.5 and 7.3.11.7. Keep the residual bins.
+    let start = if explicit { 610 } else { 599 };
     data.splice(
-        610..635,
+        start..start + 25,
         [
             0xae, 0x98, 0xb9, 0xf2, 0xfd, 0x28, 0x05, 0x30, 0xed, 0xab, 0x8f, 0xa0, 0x1e, 0xb6,
             0xf2, 0x03, 0x72, 0x03, 0xd1, 0x14, 0x90, 0xd9, 0x0d, 0xe0,
+        ],
+    );
+    data
+}
+
+// VTM 24.0. Make the base a second direct reference of layer 3.
+// At POC 0 L0 names layer 2 and L1 names layer 0, both resampled.
+pub fn multi_layer_ciip_upper() -> Vec<u8> {
+    let mut data = weighted_ciip_upper(true);
+    data[25] = 0x67;
+    data.splice(
+        583..600,
+        [
+            0x68, 0x91, 0x52, 0xcd, 0xec, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x90, 0x3e, 0xc0, 0xca,
+            0x80, 0xe4, 0x3f, 0xc0,
         ],
     );
     data

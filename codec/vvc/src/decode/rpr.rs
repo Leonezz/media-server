@@ -305,7 +305,10 @@ impl<'a> Sampler<'a> {
                     .lists
                     .iter()
                     .flatten()
-                    .any(|r| r.active && r.scale.is_none_or(|s| s.constraints_active)))
+                    .any(|r| r.active && r.scale.is_none_or(|s| s.constraints_active))
+                && (!self.single_resampled_ilrp(walker, info, refs)
+                    // The walker's Planar predictor stores samples in i16.
+                    || walker.sps().bit_depth_y() >= i16::BITS))
         {
             return Err(DecodeError::Unsupported(
                 "RPR subblock, geometric or combined prediction",
@@ -358,8 +361,16 @@ impl<'a> Sampler<'a> {
         {
             return Ok(());
         }
+        // §§8.5.6.6.1–2. A nonzero inherited BCW index disables
+        // explicit weights, but CIIP still uses the equal blend (980).
+        // Leave the original motion and BCW index in the walker.
+        let (bcw, weights) = if inter.merge_data.ciip_flag && mv.bcw_idx != 0 {
+            (0, None)
+        } else {
+            (mv.bcw_idx, self.weights)
+        };
         self.reconstruct_samples(walker, leaf, frame, rect, |component, dst| {
-            predict::write(&lists, mv.bcw_idx, rect, component, self.weights, dst)
+            predict::write(&lists, bcw, rect, component, weights, dst)
         })
     }
 
