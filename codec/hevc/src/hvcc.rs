@@ -4,8 +4,9 @@ use std::borrow::Cow;
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, LengthPrefix, StructSchema,
-    SyntaxValue, WireCodecError, WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectValues, LengthPrefix,
+    StructSchema, SyntaxValue, ValueInfo, ValueTable, WireCodecError, WireDecode, WireEncode,
+    WireInspect, WireInspectWith, WireSchema,
 };
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -25,19 +26,41 @@ pub const HVCC_CONFIGURATION_VERSION: u8 = 1;
 
 /// Validated length-prefixed NALU size byte width (`1`, `2`, or `4` bytes; `lengthSizeMinusOne == 2` is invalid in `hvcC`).
 #[repr(u8)]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-#[inspect(table = "hevc.length_size_minus_one", spec = media_standards::ISO_14496_15_2024, clause = "8.3.2.1.3")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HevcNaluLengthSize {
     /// Each sample NAL unit has a one-byte length prefix.
-    #[inspect(value = 0, label = "1 byte")]
     OneByte = 1,
     /// Each sample NAL unit has a two-byte length prefix.
-    #[inspect(value = 1, label = "2 bytes")]
     TwoBytes = 2,
     /// Each sample NAL unit has a four-byte length prefix.
     #[default]
-    #[inspect(value = 3, label = "4 bytes")]
     FourBytes = 4,
+}
+
+// The two-bit field has one forbidden code with no constructible width.
+// Keep the permitted keys tied to the encoding used by the writer.
+wire_codec::value_table! {
+    LengthSizeMinusOne, "hevc.length_size_minus_one", media_standards::ISO_14496_15_2024, "8.3.2.1.3",
+    [
+        (Exact(HevcNaluLengthSize::OneByte.minus_one() as u64), Assigned, "1 byte", "Each sample NAL unit has a one-byte length prefix."),
+        (Exact(HevcNaluLengthSize::TwoBytes.minus_one() as u64), Assigned, "2 bytes", "Each sample NAL unit has a two-byte length prefix."),
+        (Exact(2), Forbidden, "Forbidden", "A three-byte sample NAL unit length prefix is prohibited."),
+        (Exact(HevcNaluLengthSize::FourBytes.minus_one() as u64), Assigned, "4 bytes", "Each sample NAL unit has a four-byte length prefix."),
+    ]
+}
+
+impl InspectValues for HevcNaluLengthSize {
+    const TABLE: &'static ValueTable = LengthSizeMinusOne::TABLE;
+}
+
+impl InspectLabel for HevcNaluLengthSize {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(u64::from(self.minus_one()))
+    }
+
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        self.value_info().map(|entry| Cow::Borrowed(entry.label))
+    }
 }
 
 impl HevcNaluLengthSize {
@@ -80,6 +103,7 @@ impl HevcNaluLengthSize {
 )]
 pub struct HvccNaluStream {
     /// Ordered list of length-prefixed HEVC NAL units decoded from the sample.
+    #[wire(domain = Structure)]
     pub nalus: Vec<HevcNalUnit>,
 }
 
@@ -356,10 +380,12 @@ impl InspectLabel for HevcTemporalLayerCount {}
 )]
 #[wire_transient(
     reserved_1bit,
+    domain = Reserved,
     doc = "Reserved 1-bit filler between array_completeness and NAL_unit_type, written as 0."
 )]
 #[wire_transient(
     num_nalus,
+    domain = Numeric,
     doc = "16-bit big-endian count of NAL units carried in this array."
 )]
 #[wire_transient(
@@ -370,10 +396,12 @@ impl InspectLabel for HevcTemporalLayerCount {}
 )]
 #[wire_transient(
     nal_unit,
-    doc = "Raw HEVC NAL unit bytes of length nal_unit_length, including its 2-byte NAL header."
+    domain = Structure,
+    doc = "HEVC NAL unit of nal_unit_length bytes, including the two-byte header that selects the payload syntax."
 )]
 pub struct HevcParameterSetArray {
     /// 1-bit flag indicating whether all NAL units of this type are in the array (1) or additional ones may appear in-band (0).
+    #[wire(domain = Flag)]
     pub array_completeness: bool,
     /// HEVC NAL unit type shared by all NAL units in this array.
     #[wire(
@@ -384,6 +412,7 @@ pub struct HevcParameterSetArray {
     )]
     pub nal_unit_type: HevcNaluType,
     /// Indexed NAL unit entries in this array (0..num_nalus), each carrying a 16-bit length prefix and raw NAL unit bytes.
+    #[wire(domain = Structure)]
     pub nalus: Vec<Bytes>,
 }
 
@@ -431,31 +460,38 @@ impl std::fmt::Debug for HevcParameterSetArray {
 )]
 #[wire_transient(
     configuration_version,
+    domain = Fixed,
     doc = "HEVC configuration record version.",
     constraint = "8.3.2.1.2",
     note = "Must be one."
 )]
 #[wire_transient(
     reserved_4bits,
+    domain = Reserved,
     doc = "Reserved 4-bit padding preceding min_spatial_segmentation_idc, written as all 1s (0b1111)."
 )]
 #[wire_transient(
     reserved_6bits,
+    domain = Reserved,
     doc = "Reserved 6-bit padding preceding parallelism_type and chroma_format, written as all 1s (0b111111)."
 )]
 #[wire_transient(
     reserved_5bits,
+    domain = Reserved,
     doc = "Reserved 5-bit padding preceding luma and chroma bit depth minus 8, written as all 1s (0b11111)."
 )]
 #[wire_transient(
     num_of_arrays,
+    domain = Numeric,
     doc = "8-bit count of NAL unit arrays following the fixed 23-byte configuration header."
 )]
-#[wire_computed(rfc6381_codec, doc = "HEVC codec string derived from profile, tier, level and compatibility flags.", spec = media_standards::ISO_14496_15_2022, semantics = "Annex E.3")]
+#[wire_computed(rfc6381_codec, domain = Text, doc = "HEVC codec string derived from profile, tier, level and compatibility flags.", spec = media_standards::ISO_14496_15_2022, semantics = "Annex E.3")]
 pub struct HevcDecoderConfigurationRecord {
     /// General 12-byte profile, tier, compatibility flags, constraint flags, and level for the configured stream.
+    #[wire(domain = Structure)]
     pub profile_tier_level: HevcProfileTierLevel,
     /// 12-bit minimum spatial segmentation indicator (0..=4095). 0 means unspecified, higher values bound picture segmentation.
+    #[wire(domain = Numeric)]
     pub min_spatial_segmentation_idc: HevcSpatialSegmentationIdc,
     /// Parallel decoding mode used to meet the segmentation restrictions when min_spatial_segmentation_idc is nonzero.
     #[wire(values = HevcParallelismType)]
@@ -464,17 +500,22 @@ pub struct HevcDecoderConfigurationRecord {
     #[wire(values = HevcChromaFormatIdc)]
     pub chroma_format: HevcChromaFormatIdc,
     /// 3-bit luma sample bit depth minus 8 on the wire (0..=7), decoded as 8..=15 bits per luma sample.
+    #[wire(domain = Numeric)]
     pub bit_depth_luma: HevcBitDepth,
     /// 3-bit chroma sample bit depth minus 8 on the wire (0..=7), decoded as 8..=15 bits per chroma sample.
+    #[wire(domain = Numeric)]
     pub bit_depth_chroma: HevcBitDepth,
     /// 16-bit average frame rate in units of frames per 256 seconds. 0 indicates an unspecified frame rate.
+    #[wire(domain = Numeric)]
     pub avg_frame_rate: u16,
     /// Indicates whether frame rate is constant across the stream or within each temporal layer.
     #[wire(values = HevcConstantFrameRate)]
     pub constant_frame_rate: HevcConstantFrameRate,
     /// 3-bit temporal layer count (0 = unknown, 1 = single non-scalable layer, 2..=7 = number of temporal sub-layers).
+    #[wire(domain = Numeric)]
     pub num_temporal_layers: HevcTemporalLayerCount,
     /// 1-bit flag indicating whether all active SPSs guarantee temporal sub-layer upswitching nesting (1) or not (0).
+    #[wire(domain = Flag)]
     pub temporal_id_nested: bool,
     /// Sample NAL unit length prefix width in bytes minus one.
     #[wire(
@@ -485,6 +526,7 @@ pub struct HevcDecoderConfigurationRecord {
     )]
     pub length_size: HevcNaluLengthSize,
     /// Indexed NAL unit arrays (0..num_of_arrays) carrying configuration parameter sets and optional SEI units.
+    #[wire(domain = Structure)]
     pub arrays: Vec<HevcParameterSetArray>,
 }
 
@@ -878,8 +920,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use wire_codec::{
-        BitHit, BitPos, InspectValues, NodeStatus, RefOrigin, RefRole, SyntaxTree, ValueKey,
-        ValueStatus,
+        BitHit, BitPos, NodeStatus, RefOrigin, RefRole, SyntaxTree, ValueKey, ValueStatus,
     };
 
     use super::*;
@@ -922,6 +963,25 @@ mod tests {
                     == media_standards::ISO_14496_15_2024
                         .reference(RefRole::Syntax, Some("8.3.2.1.2"))
         }));
+    }
+
+    #[test]
+    fn configuration_uses_the_rbsp_profile_tier_and_level_code_spaces() {
+        let mut data = HEADER;
+        data[1] = 0x2d; // General space, High tier, Multiview Extended 10.
+        data[12] = 216;
+        let report = HevcDecoderConfigurationRecord::inspect_slice(&data);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), &data);
+        for (path, entry) in [
+            ("general_profile_space", HevcProfileSpace::TABLE.lookup(0)),
+            ("general_tier_flag", HevcTier::TABLE.lookup(1)),
+            ("general_profile_idc", HevcProfileIdc::TABLE.lookup(13)),
+            ("general_level_idc", HevcLevel::TABLE.lookup(216)),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert!(std::ptr::eq(node.value_info().unwrap(), entry.unwrap()));
+        }
     }
 
     #[test]
@@ -1031,7 +1091,12 @@ mod tests {
                     HevcNaluLengthSize::try_from_minus_one(code),
                     Err(HevcCodecError::InvalidNaluLengthSizeMinusOne(raw)) if raw == code
                 ));
-                assert!(HevcNaluLengthSize::TABLE.lookup(u64::from(code)).is_none());
+                let info = HevcNaluLengthSize::TABLE.lookup(u64::from(code));
+                if code == 2 {
+                    assert_eq!(info.unwrap().status, ValueStatus::Forbidden);
+                } else {
+                    assert!(info.is_none());
+                }
             }
         }
         assert!(HevcChromaFormatIdc::try_from(u64::MAX).is_err());
@@ -1055,7 +1120,7 @@ mod tests {
         assert_eq!(node.value, SyntaxValue::UInt(2));
         assert_eq!(node.span.start, BitPos::new(21, 6));
         assert_eq!(node.span.end, BitPos::new(22, 0));
-        assert!(node.value_info().is_none());
+        assert_eq!(node.value_info().unwrap().status, ValueStatus::Forbidden);
         assert_eq!(report.tree.diagnostics[0].node_id, node.id);
         assert!(node.semantics().refs().any(|source| {
             *source

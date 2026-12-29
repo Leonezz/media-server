@@ -9,9 +9,21 @@ use crate::params::{HevcChromaFormatIdc, HevcSps};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, wire_codec::InspectLabel)]
 pub(crate) enum MotionResolution {
     #[default]
-    Quarter,
-    Integer,
-    Slice,
+    Quarter = 0,
+    Integer = 1,
+    Slice = 2,
+}
+
+// The closed decoder enum contains only usable resolutions. The complete
+// two-bit wire table also explains the rejected fourth code.
+wire_codec::value_table! {
+    MotionResolutionCode, "hevc.motion_vector_resolution_control_idc", media_standards::H265_V10, "7.4.3.2.3",
+    [
+        (Exact(MotionResolution::Quarter as u64), Assigned, "Quarter", "Use quarter-sample motion vectors for inter prediction."),
+        (Exact(MotionResolution::Integer as u64), Assigned, "Integer", "Use integer-sample motion vectors for inter prediction."),
+        (Exact(MotionResolution::Slice as u64), Assigned, "Slice", "The slice header selects the resolution with use_integer_mv_flag."),
+        (Exact(3), Reserved, "Reserved", "Reserved for future motion vector resolution control."),
+    ]
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,126 +64,147 @@ pub(crate) struct PicturePalette {
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.2.2.3", semantics = "7.4.3.2.3", syntax = "7.3.2.3.3", semantics = "7.4.3.3.3")]
 #[wire_transient(
     sps_curr_pic_ref_enabled_flag,
+    domain = Flag,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Allows pictures in the sequence to use the current picture as a reference."
 )]
 #[wire_transient(
     palette_mode_enabled_flag,
+    domain = Flag,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Enables palette coding of blocks in the coded video sequence."
 )]
 #[wire_transient(
     palette_max_size,
+    domain = Numeric,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Maximum number of entries in a block palette."
 )]
 #[wire_transient(
     delta_palette_max_predictor_size,
+    domain = Numeric,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Difference between the maximum palette predictor size and the maximum palette size."
 )]
 #[wire_transient(
     sps_palette_predictor_initializers_present_flag,
+    domain = Flag,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Signals sequence-level initial entries for the palette predictor."
 )]
 #[wire_transient(
     sps_num_palette_predictor_initializers_minus1,
+    domain = Numeric,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Number of sequence-level palette predictor initializers minus one."
 )]
 #[wire_transient(
     sps_palette_predictor_initializer,
+    domain = Numeric,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Value of one component of a sequence-level palette predictor entry."
 )]
 #[wire_transient(
     motion_vector_resolution_control_idc,
+    values = MotionResolutionCode,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Selects quarter-sample, integer-sample or slice-controlled motion vector resolution."
 )]
 #[wire_transient(
     intra_boundary_filtering_disabled_flag,
+    domain = Flag,
     syntax = "7.3.2.2.3",
     semantics = "7.4.3.2.3",
     doc = "Disables boundary filtering for applicable intra prediction modes."
 )]
 #[wire_transient(
     pps_curr_pic_ref_enabled_flag,
+    domain = Flag,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Enables use of the current picture as a reference for pictures using this PPS."
 )]
 #[wire_transient(
     residual_adaptive_colour_transform_enabled_flag,
+    domain = Flag,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Enables adaptive colour transformation of residual samples."
 )]
 #[wire_transient(
     pps_slice_act_qp_offsets_present_flag,
+    domain = Flag,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Signals that slices carry additional adaptive colour transform quantizer offsets."
 )]
 #[wire_transient(
     pps_act_y_qp_offset_plus5,
+    domain = Numeric,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Picture-level luma quantizer offset for adaptive colour transform plus five."
 )]
 #[wire_transient(
     pps_act_cb_qp_offset_plus5,
+    domain = Numeric,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Picture-level Cb quantizer offset for adaptive colour transform plus five."
 )]
 #[wire_transient(
     pps_act_cr_qp_offset_plus3,
+    domain = Numeric,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Picture-level Cr quantizer offset for adaptive colour transform plus three."
 )]
 #[wire_transient(
     pps_palette_predictor_initializers_present_flag,
+    domain = Flag,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Signals picture-level palette predictor initialization information."
 )]
 #[wire_transient(
     pps_num_palette_predictor_initializers,
+    domain = Numeric,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Number of picture-level initial entries for the palette predictor."
 )]
 #[wire_transient(
     monochrome_palette_flag,
+    domain = Flag,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Specifies that each palette initializer has only a luma component."
 )]
 #[wire_transient(
     luma_bit_depth_entry_minus8,
+    domain = Numeric,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Number of bits per luma initializer value minus eight."
 )]
 #[wire_transient(
     chroma_bit_depth_entry_minus8,
+    domain = Numeric,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Number of bits per chroma initializer value minus eight."
 )]
 #[wire_transient(
     pps_palette_predictor_initializer,
+    domain = Numeric,
     syntax = "7.3.2.3.3",
     semantics = "7.4.3.3.3",
     doc = "Value of one component of a picture-level palette predictor entry."
@@ -487,6 +520,15 @@ mod tests {
             .unwrap();
         assert_eq!(n.status, NodeStatus::Invalid);
         assert_eq!(n.span.start, BitPos::new(45, 3));
+        assert_eq!(
+            n.value_info().unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        let codes = n.semantics().field.semantics.values.unwrap();
+        for (raw, label) in [(0, "Quarter"), (1, "Integer"), (2, "Slice")] {
+            assert_eq!(codes.lookup(raw).unwrap().label, label);
+        }
+        assert!(codes.lookup(4).is_none());
         assert_eq!(report.tree.diagnostics[0].node_id, n.id);
         for raw in [[INTRA, &[0]].concat(), {
             let mut d = INTRA.to_vec();

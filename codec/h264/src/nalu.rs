@@ -10,8 +10,10 @@ use crate::{nalu_header::NaluHeader, nalu_type::NALUType};
 #[wire(name = "h264_nal_unit", spec = media_standards::H264_V15, syntax = "7.3.1", semantics = "7.4.1")]
 pub struct NalUnit {
     /// One-byte NAL unit header carrying reference priority and payload type.
+    #[wire(domain = Structure)]
     pub header: NaluHeader,
-    /// Wire-ready EBSP payload bytes excluding the 1-byte NAL header.
+    /// EBSP excluding the header. The NAL unit type selects the RBSP syntax, and slice headers use the active parameter sets.
+    #[wire(domain = Structure)]
     pub body: Bytes,
 }
 

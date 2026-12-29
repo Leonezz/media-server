@@ -256,6 +256,20 @@ fn idr_p_b_and_non_idr_i_stop_before_slice_data() {
                 assert_eq!(slice.marking, RefMarking::Idr { long_term: false });
             }
             0 => {
+                for (path, label) in [
+                    ("list0[0].modification_of_pic_nums_idc", "Subtract"),
+                    ("list0[1].modification_of_pic_nums_idc", "End"),
+                    ("adaptive_ref_pic_marking_mode_flag", "Adaptive"),
+                    (
+                        "operation[0].memory_management_control_operation",
+                        "Assign long-term index",
+                    ),
+                    ("operation[1].memory_management_control_operation", "End"),
+                    ("cabac_init_idc", "Initialization set 2"),
+                    ("disable_deblocking_filter_idc", "Enabled"),
+                ] {
+                    assert_eq!(node(path).value_info().unwrap().label, label, "{path}");
+                }
                 assert_eq!(node("long_term_frame_idx").value, SyntaxValue::UInt(2));
                 assert_eq!(node("abs_diff_pic_num_minus1").value, SyntaxValue::UInt(1));
                 assert_eq!(slice.modifications[0], [RefModification::Subtract(2)]);

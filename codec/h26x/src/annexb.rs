@@ -28,12 +28,14 @@ pub enum NalPlacement {
 )]
 #[wire_transient(
     start_code,
+    domain = Fixed,
     hex,
     doc = "3-byte (0x000001) or 4-byte (0x00000001) Annex B start code prefix.",
     note = "Optional leading zero_byte followed by start_code_prefix_one_3bytes (0x000001)."
 )]
 #[wire_transient(
     payload,
+    domain = Structure,
     doc = "Escaped NAL unit bytes (EBSP) excluding the start code and trailing zero bytes.",
     note = "Must be non-empty. Parsed by the codec-specific AVC, HEVC or VVC NAL unit grammar.",
     reference(spec = media_standards::H264_V15, clause = "7.3.1", role = syntax),
@@ -42,6 +44,7 @@ pub enum NalPlacement {
 )]
 #[wire_transient(
     trailing_zero_8bits,
+    domain = Reserved,
     doc = "Zero-valued padding bytes following the NAL unit before the next start code or end of stream.",
     note = "Each byte must be 0x00.",
     constraint = "Annex B.1.2",

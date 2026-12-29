@@ -3,6 +3,22 @@
 
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
+wire_codec::value_table! {
+    ApplicationVersion, "st2094_40.application_version", media_standards::SMPTE_ST_2094_40_2020, "5",
+    [
+        (Exact(0), Assigned, "Version 0", "Up to 15 distribution entries and 15 Bézier anchors per window."),
+        (Exact(1), Assigned, "Version 1", "Nine distribution entries and up to nine Bézier anchors per window."),
+    ]
+}
+
+wire_codec::value_table! {
+    OverlapProcess, "st2094_40.overlap_process_option", media_standards::SMPTE_ST_2094_40_2020, "6.7",
+    [
+        (Exact(0), Assigned, "WeightedAverage", "Blend each elliptical selection with the full-picture window."),
+        (Exact(1), Assigned, "Layering", "Blend the lowest-numbered contributing additional window with the full-picture window."),
+    ]
+}
+
 /// Window geometry, per-window colour statistics and display mapping
 /// parameters carried by an HDR10+ dynamic metadata message.
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
@@ -14,31 +30,42 @@ use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSche
 )]
 #[wire_transient(
     targeted_system_display_actual_peak_luminance_flag,
+    domain = Flag,
     doc = "Indicates that a target display peak luminance grid follows."
 )]
 #[wire_transient(
     mastering_display_actual_peak_luminance_flag,
+    domain = Flag,
     doc = "Indicates that a mastering display peak luminance grid follows."
 )]
 #[wire_transient(
     alignment_zero_bit,
+    domain = Reserved,
     doc = "Zero padding up to the next whole byte of registered data."
 )]
-#[wire_transient(num_windows,doc="Number of processing windows including the full picture.",spec=media_standards::SMPTE_ST_2094_40_2020, semantics="9.2")]
+#[wire_transient(num_windows, domain = Numeric,doc="Number of processing windows including the full picture.",spec=media_standards::SMPTE_ST_2094_40_2020, semantics="9.2")]
 pub struct Hdr10Plus {
     /// Version of application 4 carried by this message.
-    #[wire(spec = media_standards::SMPTE_ST_2094_40_2020, semantics = "5")]
+    #[wire(
+        values = ApplicationVersion,
+        spec = media_standards::SMPTE_ST_2094_40_2020,
+        semantics = "5",
+        constraint = "8.5.3",
+        constraint = "8.5.4",
+        constraint = "8.7.3"
+    )]
     pub application_version: u8,
     /// Nominal maximum luminance of the target system display.
-    #[wire(unit = "cd/m²")]
+    #[wire(domain = Numeric, unit = "cd/m²")]
     pub targeted_system_display_maximum_luminance: u32,
     /// Processing windows, joined by index across the three runs of syntax.
+    #[wire(domain = Structure)]
     pub windows: Vec<ProcessingWindow>,
-    #[wire(doc = "Actual peak luminance lookup table for the target display.",
+    #[wire(domain = Structure, doc = "Actual peak luminance lookup table for the target display.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "7.2")]
     pub targeted_system_display_actual_peak_luminance: Option<PeakGrid>,
-    #[wire(doc = "Actual peak luminance lookup table for the mastering display.",
+    #[wire(domain = Structure, doc = "Actual peak luminance lookup table for the mastering display.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.2")]
     pub mastering_display_actual_peak_luminance: Option<PeakGrid>,
@@ -53,12 +80,13 @@ pub struct Hdr10Plus {
 )]
 pub struct ProcessingWindow {
     #[wire(
+        domain = Structure,
         doc = "Geometry of an additional processing window. Window zero covers the complete picture."
     )]
     pub window: Option<Geometry>,
-    #[wire(doc = "Signal statistics for one processing window, starting with the whole picture.")]
+    #[wire(domain = Structure, doc = "Signal statistics for one processing window, starting with the whole picture.")]
     pub statistics: Statistics,
-    #[wire(doc = "Tone and saturation mapping parameters for one processing window.")]
+    #[wire(domain = Structure, doc = "Tone and saturation mapping parameters for one processing window.")]
     pub mapping: Mapping,
 }
 
@@ -71,56 +99,60 @@ pub struct ProcessingWindow {
 )]
 pub struct Geometry {
     #[wire(
+        domain = Numeric,
         unit = "pixels",
         doc = "Horizontal position of the left edge of the window."
     )]
     pub window_upper_left_corner_x: u16,
     #[wire(
+        domain = Numeric,
         unit = "pixels",
         doc = "Vertical position of the top edge of the window."
     )]
     pub window_upper_left_corner_y: u16,
     #[wire(
+        domain = Numeric,
         unit = "pixels",
         doc = "Horizontal position of the right edge of the window."
     )]
     pub window_lower_right_corner_x: u16,
     #[wire(
+        domain = Numeric,
         unit = "pixels",
         doc = "Vertical position of the bottom edge of the window."
     )]
     pub window_lower_right_corner_y: u16,
-    #[wire(unit = "pixels",
+    #[wire(domain = Numeric, unit = "pixels",
     doc = "Horizontal coordinate of the ellipse centre.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "6.2")]
     pub center_of_ellipse_x: u16,
-    #[wire(unit = "pixels",
+    #[wire(domain = Numeric, unit = "pixels",
     doc = "Vertical coordinate of the ellipse centre.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "6.2")]
     pub center_of_ellipse_y: u16,
-    #[wire(unit = "degrees",
+    #[wire(domain = Numeric, unit = "degrees",
     doc = "Rotation of the major axis of the ellipse.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "6.3")]
     pub rotation_angle: u8,
-    #[wire(unit = "pixels",
+    #[wire(domain = Numeric, unit = "pixels",
     doc = "Semi-major axis of the inner ellipse.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "6.4")]
     pub semimajor_axis_internal_ellipse: u16,
-    #[wire(unit = "pixels",
+    #[wire(domain = Numeric, unit = "pixels",
     doc = "Semi-major axis of the outer ellipse.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "6.5")]
     pub semimajor_axis_external_ellipse: u16,
-    #[wire(unit = "pixels",
+    #[wire(domain = Numeric, unit = "pixels",
     doc = "Semi-minor axis of the outer ellipse.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "6.6")]
     pub semiminor_axis_external_ellipse: u16,
-    #[wire(doc = "Selects weighted averaging or layering for overlapping windows.",
+    #[wire(values = OverlapProcess, doc = "Selects layering when set and weighted averaging when clear for overlapping windows.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "6.7")]
     pub overlap_process_option: bool,
@@ -133,10 +165,10 @@ pub struct Geometry {
     semantics = "Annex S.3",
     reference(spec = media_standards::SMPTE_ST_2094_40_2020, clause = "9.1", role = semantics)
 )]
-#[wire_transient(num_rows, doc = "Number of rows in this peak luminance table.")]
-#[wire_transient(num_cols, doc = "Number of columns in this peak luminance table.")]
+#[wire_transient(num_rows, domain = Numeric, doc = "Number of rows in this peak luminance table.")]
+#[wire_transient(num_cols, domain = Numeric, doc = "Number of columns in this peak luminance table.")]
 pub struct PeakGrid {
-    #[wire(doc = "Indexed row of the current display table.")]
+    #[wire(domain = Structure, doc = "Indexed row of the current display table.")]
     pub row: Vec<PeakRow>,
 }
 
@@ -148,7 +180,7 @@ pub struct PeakGrid {
     reference(spec = media_standards::SMPTE_ST_2094_40_2020, clause = "9.1", role = semantics)
 )]
 pub struct PeakRow {
-    #[wire(doc = "Indexed cell in the current row.")]
+    #[wire(domain = Structure, doc = "Indexed cell in the current row.")]
     pub column: Vec<PeakCell>,
 }
 
@@ -161,6 +193,7 @@ pub struct PeakRow {
 )]
 pub struct PeakCell {
     #[wire(
+        domain = Numeric,
         unit = "1/15",
         doc = "Normalised actual peak luminance at this table position."
     )]
@@ -176,21 +209,22 @@ pub struct PeakCell {
 )]
 #[wire_transient(
     num_distribution_maxrgb_percentiles,
+    domain = Numeric,
     doc = "Number of percentage and MaxRGB value pairs in this window."
 )]
 pub struct Statistics {
-    #[wire(doc = "Maximum scene level for one colour component in red, green, blue order.")]
+    #[wire(domain = Structure, doc = "Maximum scene level for one colour component in red, green, blue order.")]
     pub maxscl: [Component; 3],
-    #[wire(unit = "1/100000",
+    #[wire(domain = Numeric, unit = "1/100000",
     doc = "Mean of the per-pixel maxima of the linearised RGB components.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.4")]
     pub average_maxrgb: u32,
-    #[wire(doc = "One point in the distribution of per-pixel RGB maxima.",
+    #[wire(domain = Structure, doc = "One point in the distribution of per-pixel RGB maxima.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.5")]
     pub distribution: Vec<Distribution>,
-    #[wire(unit = "1/1000",
+    #[wire(domain = Numeric, unit = "1/1000",
     doc = "Fraction of selected pixels classified as bright.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.6")]
@@ -205,7 +239,7 @@ pub struct Statistics {
     reference(spec = media_standards::SMPTE_ST_2094_40_2020, clause = "9.1", role = semantics)
 )]
 pub struct Component {
-    #[wire(unit = "1/100000",
+    #[wire(domain = Numeric, unit = "1/100000",
     doc = "Maximum linearised component value within the selected pixels.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.3")]
@@ -221,11 +255,13 @@ pub struct Component {
 )]
 pub struct Distribution {
     #[wire(
+        domain = Numeric,
         unit = "%",
         doc = "Percentage associated with this MaxRGB distribution value."
     )]
     pub distribution_maxrgb_percentages: u8,
     #[wire(
+        domain = Numeric,
         unit = "1/100000",
         doc = "Linearised MaxRGB value at the associated percentage."
     )]
@@ -239,20 +275,22 @@ pub struct Distribution {
     semantics = "Annex S.3",
     reference(spec = media_standards::SMPTE_ST_2094_40_2020, clause = "9.1", role = semantics)
 )]
-#[wire_transient(tone_mapping_flag, doc = "Indicates that a knee point and Bézier control points follow.",
+#[wire_transient(tone_mapping_flag, domain = Flag, doc = "Indicates that a knee point and Bézier control points follow.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.7")]
 #[wire_transient(
     color_saturation_mapping_flag,
+    domain = Flag,
     doc = "Indicates the presence of a saturation adjustment weight."
 )]
 pub struct Mapping {
-    #[wire(unit = "1/8",
+    #[wire(domain = Numeric, unit = "1/8",
     doc = "Weight governing saturation adjustment after tone mapping.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.8")]
     pub color_saturation_weight: Option<u8>,
     /// Optional knee point and control points of the tone-mapping curve.
+    #[wire(domain = Structure)]
     pub tone_mapping: Option<ToneMapping>,
 }
 
@@ -265,20 +303,21 @@ pub struct Mapping {
 )]
 #[wire_transient(
     num_bezier_curve_anchors,
+    domain = Numeric,
     doc = "Count of intermediate Bézier curve anchors."
 )]
 pub struct ToneMapping {
-    #[wire(unit = "1/4095",
+    #[wire(domain = Numeric, unit = "1/4095",
     doc = "Normalised input coordinate where the linear segment meets the curve.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.7.2")]
     pub knee_point_x: u16,
-    #[wire(unit = "1/4095",
+    #[wire(domain = Numeric, unit = "1/4095",
     doc = "Normalised output coordinate at the tone mapping knee.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.7.2")]
     pub knee_point_y: u16,
-    #[wire(doc = "One indexed control point between the knee and the endpoint.")]
+    #[wire(domain = Structure, doc = "One indexed control point between the knee and the endpoint.")]
     pub bezier_curve_anchors: Vec<Anchor>,
 }
 
@@ -290,7 +329,7 @@ pub struct ToneMapping {
     reference(spec = media_standards::SMPTE_ST_2094_40_2020, clause = "9.1", role = semantics)
 )]
 pub struct Anchor {
-    #[wire(unit = "1/1023",
+    #[wire(domain = Numeric, unit = "1/1023",
     doc = "Normalised Bézier anchor value.",
     spec = media_standards::SMPTE_ST_2094_40_2020,
     semantics = "8.7.3")]

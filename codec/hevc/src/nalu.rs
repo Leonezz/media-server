@@ -407,6 +407,7 @@ impl InspectLabel for HevcTemporalIdPlus1 {
 )]
 #[wire_transient(
     forbidden_zero_bit,
+    domain = Fixed,
     doc = "Forbidden bit at the start of the NAL unit.",
     constraint = "7.4.2.2",
     note = "Must be zero."
@@ -416,10 +417,11 @@ pub struct HevcNaluHeader {
     #[wire(values = HevcNaluType)]
     pub nal_unit_type: HevcNaluType,
     /// Layer to which this NAL unit belongs.
-    #[wire(rename = "nuh_layer_id")]
+    #[wire(domain = Identifier, rename = "nuh_layer_id")]
     pub layer_id: HevcLayerId,
     /// Temporal sub-layer identifier plus one.
     #[wire(
+        domain = Identifier,
         rename = "nuh_temporal_id_plus1",
         constraint = "7.4.2.2",
         note = "Zero is forbidden."
@@ -598,9 +600,10 @@ impl HevcAccessUnitHeaders {
 )]
 pub struct HevcNalUnit {
     /// 2-byte HEVC NAL unit header identifying payload syntax type, layer ID, and temporal sub-layer.
+    #[wire(domain = Structure)]
     pub header: HevcNaluHeader,
-    /// Remaining EBSP payload bytes after the 2-byte header, retaining any emulation-prevention 0x03 bytes.
-    #[wire(rename = "ebsp_payload")]
+    /// EBSP containing the syntax selected by NAL unit type and layer, with emulation-prevention bytes retained.
+    #[wire(domain = Structure, rename = "ebsp_payload")]
     pub payload: Bytes,
 }
 

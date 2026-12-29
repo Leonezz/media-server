@@ -20,6 +20,7 @@ pub struct VvcTimingHrd {
     #[wire(skip)]
     pub general: VvcGeneralTimingHrd,
     /// Explicit schedules for every temporal sublayer when set.
+    #[wire(domain = Flag)]
     pub sps_sublayer_cpb_params_present_flag: Option<bool>,
     /// Explicitly coded sublayers, from the lowest signalled TID to the highest.
     #[wire(skip)]
@@ -76,30 +77,41 @@ impl VvcTimingHrd {
 #[wire(name = "general_timing_hrd_parameters", spec = media_standards::H266_V4, syntax = "7.3.5.1", semantics = "7.4.6.1")]
 #[wire_transient(
     general_du_hrd_params_present_flag,
+    domain = Flag,
     doc = "Decoding unit timing fields follow."
 )]
 #[wire_transient(
     hrd_cpb_cnt_minus1,
+    domain = Numeric,
     doc = "Number of schedules minus one in each present HRD table."
 )]
 pub struct VvcGeneralTimingHrd {
     /// Number of clock units per tick.
+    #[wire(domain = Numeric)]
     pub num_units_in_tick: u32,
     /// Number of clock units per second.
+    #[wire(domain = Numeric)]
     pub time_scale: u32,
-    /// Type II conformance point, with non-VCL NAL units.
+    /// NAL HRD parameters for the Type II conformance point are present.
+    #[wire(domain = Flag)]
     pub general_nal_hrd_params_present_flag: bool,
-    /// Type I conformance point, for coded video data.
+    /// VCL HRD parameters for the Type I conformance point are present.
+    #[wire(domain = Flag)]
     pub general_vcl_hrd_params_present_flag: bool,
-    /// A common picture timing SEI applies across output layer sets.
+    /// Require common picture timing across output layer sets and forbid scalable-nested picture timing SEI when set.
+    #[wire(domain = Flag)]
     pub general_same_pic_timing_in_all_ols_flag: Option<bool>,
     /// Subdivision of a tick into sub-ticks, minus two.
+    #[wire(domain = Numeric)]
     pub tick_divisor_minus2: Option<u8>,
     /// Bit-rate scale exponent.
+    #[wire(domain = Numeric)]
     pub bit_rate_scale: Option<u8>,
     /// AU-level CPB size scale exponent.
+    #[wire(domain = Numeric)]
     pub cpb_size_scale: Option<u8>,
     /// Decoding-unit-level CPB size scale exponent.
+    #[wire(domain = Numeric)]
     pub cpb_size_du_scale: Option<u8>,
 }
 
@@ -160,13 +172,17 @@ impl VvcGeneralTimingHrd {
 #[wire_scope(nal_hrd, doc = "NAL HRD schedules.")]
 #[wire_scope(vcl_hrd, doc = "VCL HRD schedules.")]
 pub struct VvcHrdSublayer {
-    /// Fixed output picture rate for the sublayer.
+    /// Impose a fixed output rate when set, otherwise read fixed_pic_rate_within_cvs_flag.
+    #[wire(domain = Flag)]
     pub fixed_pic_rate_general_flag: bool,
-    /// Explicit fixed-rate constraint within each CVS.
+    /// Constrain the output rate within a coded video sequence when set. A clear flag leaves it unconstrained.
+    #[wire(domain = Flag)]
     pub fixed_pic_rate_within_cvs_flag: Option<bool>,
     /// Clock ticks per elemental output interval minus one.
+    #[wire(domain = Numeric)]
     pub elemental_duration_in_tc_minus1: Option<u16>,
     /// Allow delayed removal for low-delay operation.
+    #[wire(domain = Flag)]
     pub low_delay_hrd_flag: Option<bool>,
     #[wire(skip)]
     pub nal_schedules: Vec<VvcCpbSchedule>,
@@ -216,14 +232,19 @@ impl VvcHrdSublayer {
 #[wire(name = "cpb", spec = media_standards::H266_V4, syntax = "7.3.5.3", semantics = "7.4.6.3")]
 pub struct VvcCpbSchedule {
     /// Input bit rate mantissa minus one at the AU level.
+    #[wire(domain = Numeric)]
     pub bit_rate_value_minus1: u32,
     /// Coded picture buffer size mantissa minus one at the AU level.
+    #[wire(domain = Numeric)]
     pub cpb_size_value_minus1: u32,
     /// Buffer size mantissa minus one at the decoding unit level.
+    #[wire(domain = Numeric)]
     pub cpb_size_du_value_minus1: Option<u32>,
     /// Input bit rate mantissa minus one at the decoding unit level.
+    #[wire(domain = Numeric)]
     pub bit_rate_du_value_minus1: Option<u32>,
-    /// The schedule uses constant bit rate operation.
+    /// The schedule uses a constant bit rate when set and an intermittent bit rate when clear.
+    #[wire(domain = Flag)]
     pub cbr_flag: bool,
 }
 

@@ -11,6 +11,16 @@ use crate::{
 pub mod reader;
 pub mod writer;
 
+wire_codec::value_table! {
+    LengthSizeMinusOne, "avcc.length_size_minus_one", media_standards::ISO_14496_15_2022, "5.3.3.1",
+    [
+        (Exact(0), Assigned, "1 byte", "Sample NAL units use an 8-bit length prefix."),
+        (Exact(1), Assigned, "2 bytes", "Sample NAL units use a 16-bit length prefix."),
+        (Exact(2), Forbidden, "Forbidden", "A three-byte sample NAL length prefix is prohibited."),
+        (Exact(3), Assigned, "4 bytes", "Sample NAL units use a 32-bit length prefix."),
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub struct ParameterSetInAvcDecoderConfigurationRecord<T> {
     pub sequence_parameter_set_length: u16, // u(16)
@@ -56,18 +66,22 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
 )]
 #[wire_transient(
     reserved_6_bits_1,
+    domain = Reserved,
     doc = "Six reserved bits preceding chroma_format_idc, written as all ones (0b111111)."
 )]
 #[wire_transient(
     reserved_5_bits_1,
+    domain = Reserved,
     doc = "Five reserved bits preceding bit_depth_luma_minus8, written as all ones (0b11111)."
 )]
 #[wire_transient(
     reserved_5_bits_1_chroma,
+    domain = Reserved,
     doc = "Five reserved bits preceding bit_depth_chroma_minus8, written as all ones (0b11111)."
 )]
 #[wire_transient(
     num_of_sequence_parameter_ext,
+    domain = Numeric,
     doc = "Number of sequence parameter set extension NAL units that follow."
 )]
 #[wire_transient(
@@ -78,6 +92,7 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
 )]
 #[wire_transient(
     nalu_bytes,
+    domain = Structure,
     doc = "Raw NAL unit bytes of one sequence parameter set extension, sized by the preceding 16-bit length."
 )]
 pub struct SpsExtRelated {
@@ -85,10 +100,13 @@ pub struct SpsExtRelated {
     #[wire(values = ChromaFormatIdc)]
     pub chroma_format_idc: ChromaFormatIdc,
     /// Luma sample bit depth minus 8, encoded in 3 bits (actual luma bit depth is value + 8).
+    #[wire(domain = Numeric)]
     bit_depth_luma_minus8: u8,
     /// Chroma sample bit depth minus 8, encoded in 3 bits (actual chroma bit depth is value + 8).
+    #[wire(domain = Numeric)]
     bit_depth_chroma_minus8: u8,
     /// Length-prefixed sequence parameter set extension NAL units, indexed from 0 up to num_of_sequence_parameter_ext - 1.
+    #[wire(domain = Structure)]
     sequence_parameter_set_ext: Vec<SpsExt>,
 }
 
@@ -167,29 +185,33 @@ impl SpsExtRelated {
 )]
 #[wire_transient(
     nalu_bytes,
+    domain = Structure,
     doc = "Raw parameter-set NAL unit bytes (SPS or PPS), bounded by the preceding 16-bit nalu_length."
 )]
 pub struct AvcDecoderConfigurationRecord {
     /// Version of the AVC decoder configuration record syntax (fixed to 1).
     #[wire(
+        domain = Fixed,
         constraint = "5.3.3.1",
         note = "Must be one for this configuration record."
     )]
     pub configuration_version: u8,
     /// AVC profile code corresponding to the profile_idc of the sequence parameter sets.
-    #[wire(rename = "AVCProfileIndication")]
+    #[wire(values = crate::sps::ProfileIdc, rename = "AVCProfileIndication")]
     pub avc_profile_indication: u8, // u(8)
-    /// Profile constraint bitmask corresponding to the byte between profile_idc and level_idc in the SPS.
-    #[wire(hex)]
+    /// SPS constraint_set0_flag through constraint_set5_flag occupy bits 7 through 2 respectively. Bits 1 and 0 are reserved as zero.
+    #[wire(domain = Bitmask, hex)]
     pub profile_compatibility: u8, // u(8)
-    /// Level code matching SPS level_idc (encoded as ten times the level number, such as 31 for Level 3.1).
-    #[wire(rename = "AVCLevelIndication")]
+    /// SPS level_idc. The profile indication and constraint_set3_flag in profile_compatibility distinguish Level 1b from 1.1 for code 11.
+    #[wire(values = crate::sps::LevelIdc, rename = "AVCLevelIndication")]
     pub avc_level_indication: u8, // u(8)
     /// Six reserved bits preceding lengthSizeMinusOne, written as all ones (0b111111).
     #[allow(unused)]
+    #[wire(domain = Reserved)]
     pub reserved_6_bits_1: u8, // u(6), equal to 1
     /// Sample NAL length prefix width in bytes minus one.
     #[wire(
+        values = LengthSizeMinusOne,
         rename = "lengthSizeMinusOne",
         constraint = "5.3.3.1",
         note = "Permitted widths are 1, 2 and 4 bytes."
@@ -197,20 +219,24 @@ pub struct AvcDecoderConfigurationRecord {
     pub length_size_minus_one: u8, // u(2), in {0, 1, 3}
     /// Three reserved bits preceding numOfSequenceParameterSets, written as all ones (0b111).
     #[allow(unused)]
+    #[wire(domain = Reserved)]
     pub reserved_3_bits_1: u8, // u(3), equal to 1
     /// Number of sequence parameter set NAL units in the following array (5-bit count, 0 to 31).
     #[allow(unused)]
-    #[wire(rename = "numOfSequenceParameterSets")]
+    #[wire(domain = Numeric, rename = "numOfSequenceParameterSets")]
     pub num_of_sequence_parameter_sets: u8, // u(5)
     /// Array of 16-bit length-prefixed SPS NAL units, indexed from 0 up to numOfSequenceParameterSets - 1.
+    #[wire(domain = Structure)]
     pub sequence_parameter_sets: Vec<ParameterSetInAvcDecoderConfigurationRecord<Sps>>,
     /// Number of picture parameter set NAL units in the following array (8-bit count).
     #[allow(unused)]
-    #[wire(rename = "numOfPictureParameterSets")]
+    #[wire(domain = Numeric, rename = "numOfPictureParameterSets")]
     pub num_of_picture_parameter_sets: u8, // u(8)
     /// Array of 16-bit length-prefixed PPS NAL units, indexed from 0 up to numOfPictureParameterSets - 1.
+    #[wire(domain = Structure)]
     pub picture_parameter_sets: Vec<ParameterSetInAvcDecoderConfigurationRecord<Pps>>,
     /// Profile-dependent chroma format, luma and chroma bit depths, and sequence parameter set extensions.
+    #[wire(domain = Structure)]
     pub sps_ext_related: Option<SpsExtRelated>,
 }
 
@@ -356,6 +382,97 @@ mod tests {
 
     use super::*;
     use crate::nalu_type::NALUType;
+
+    #[test]
+    fn configuration_and_sps_share_the_raw_profile_and_level_assignments() {
+        use crate::sps::{LevelIdc, ProfileIdc};
+        use wire_codec::{InspectValues, SyntaxValue, ValueStatus};
+
+        // Baseline with constraint_set3_flag and level_idc 11 indicates 1b.
+        let sps = Sps::inspect_slice(&[66, 0x10, 11, 0xfb, 0xc8]);
+        assert!(sps.parsed.unwrap().constraint_set3_flag);
+        let config =
+            AvcDecoderConfigurationRecord::inspect_slice(&[1, 66, 0x10, 11, 0xff, 0xe0, 0]);
+        assert_eq!(config.parsed.unwrap().profile_compatibility, 0x10);
+        for (path, sps_path, code, expected) in [
+            ("AVCProfileIndication", "profile_idc", 66, "Baseline"),
+            ("AVCLevelIndication", "level_idc", 11, "Level 1.1 or 1b"),
+        ] {
+            let avcc = config.tree.find_by_path(path).unwrap();
+            let rbsp = sps.tree.find_by_path(sps_path).unwrap();
+            assert_eq!(avcc.value, SyntaxValue::UInt(code));
+            assert_eq!(rbsp.value, avcc.value);
+            assert_eq!(avcc.value_info().unwrap().label, expected);
+            assert!(std::ptr::eq(
+                avcc.value_info().unwrap(),
+                rbsp.value_info().unwrap()
+            ));
+        }
+        for (table, assigned) in [
+            (
+                ProfileIdc::TABLE,
+                &[
+                    44, 66, 77, 83, 86, 88, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244,
+                ][..],
+            ),
+            (
+                LevelIdc::TABLE,
+                &[
+                    9, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62,
+                ][..],
+            ),
+        ] {
+            for code in 0..=255 {
+                let expected = if assigned.contains(&code) {
+                    ValueStatus::Assigned
+                } else if code == 0 && std::ptr::eq(table, LevelIdc::TABLE) {
+                    ValueStatus::Unspecified
+                } else {
+                    ValueStatus::Reserved
+                };
+                assert_eq!(table.lookup(code).unwrap().status, expected, "{code}");
+            }
+            assert!(table.lookup(256).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_length_size_retains_the_complete_forbidden_code() {
+        use wire_codec::{SyntaxValue, ValueStatus};
+
+        for (packed, code, expected) in [
+            (0xfc, 0, "1 byte"),
+            (0xfd, 1, "2 bytes"),
+            (0xfe, 2, "Forbidden"),
+            (0xff, 3, "4 bytes"),
+        ] {
+            let data = [1, 66, 0, 31, packed, 0xe0, 0];
+            let report = AvcDecoderConfigurationRecord::inspect_slice(&data);
+            let node = report.tree.find_by_path("lengthSizeMinusOne").unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(code));
+            assert_eq!(node.value_info().unwrap().label, expected);
+            assert_eq!(node.span.start.to_wire_bits(), 38);
+            assert_eq!(node.span.effective_bits, 2);
+            let plain = AvcDecoderConfigurationRecord::decode_exact(&data[..]);
+            if code == 2 {
+                assert!(matches!(
+                    plain,
+                    Err(H264CodecError::InvalidLengthSizeMinusOne(2))
+                ));
+                assert!(matches!(
+                    report.parsed,
+                    Err(H264CodecError::InvalidLengthSizeMinusOne(2))
+                ));
+                assert_eq!(node.value_info().unwrap().status, ValueStatus::Forbidden);
+            } else {
+                assert_eq!(u64::from(plain.unwrap().length_size_minus_one), code);
+                assert_eq!(
+                    u64::from(report.parsed.unwrap().length_size_minus_one),
+                    code
+                );
+            }
+        }
+    }
 
     #[test]
     fn indexes_only_fully_framed_parameter_sets_in_each_prefix() {

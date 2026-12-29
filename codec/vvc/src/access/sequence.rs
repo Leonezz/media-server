@@ -21,10 +21,13 @@ const MAX_ABS_DELTA_POC_ST: u32 = (1 << 15) - 1;
 #[wire(name = "dpb_parameters", spec = media_standards::H266_V4, syntax = "7.3.4", semantics = "7.4.5")]
 pub struct VvcDpbParameters {
     /// Decoded picture buffer capacity minus one.
+    #[wire(domain = Numeric)]
     pub dpb_max_dec_pic_buffering_minus1: u8,
     /// Maximum number of reordered pictures.
+    #[wire(domain = Numeric)]
     pub dpb_max_num_reorder_pics: u8,
     /// Additional latency allowance plus one, or zero if unspecified.
+    #[wire(domain = Numeric)]
     pub dpb_max_latency_increase_plus1: u32,
 }
 
@@ -56,14 +59,17 @@ impl VvcDpbParameters {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "chroma_qp_table", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
-#[wire_transient(sps_num_points_in_qp_table_minus1, doc = "Number of points minus one.")]
+#[wire_transient(sps_num_points_in_qp_table_minus1, domain = Numeric, doc = "Number of points minus one.")]
 #[wire_scope(point, doc = "One chroma QP mapping point.")]
 pub struct VvcChromaQpTable {
     /// Initial QP minus 26.
+    #[wire(domain = Numeric)]
     pub sps_qp_table_start_minus26: i32,
     /// Horizontal increments minus one.
+    #[wire(domain = Numeric)]
     pub sps_delta_qp_in_val_minus1: Vec<u32>,
-    /// Difference values used to derive the output increment.
+    /// XOR with sps_delta_qp_in_val_minus1 at the same pivot to obtain the output QP increment.
+    #[wire(domain = Contextual)]
     pub sps_delta_qp_diff_val: Vec<u32>,
 }
 
@@ -96,9 +102,10 @@ impl VvcChromaQpTable {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "ref_pic_list_struct", spec = media_standards::H266_V4, syntax = "7.3.10", semantics = "7.4.11")]
-#[wire_transient(num_ref_entries, doc = "Number of reference picture list entries.")]
+#[wire_transient(num_ref_entries, domain = Numeric, doc = "Number of reference picture list entries.")]
 pub struct VvcRefPicList {
     /// Long-term picture order counts are signalled in the picture or slice header.
+    #[wire(domain = Flag)]
     pub ltrp_in_header_flag: Option<bool>,
     #[wire(skip)]
     pub entries: Vec<VvcReference>,
@@ -107,13 +114,17 @@ pub struct VvcRefPicList {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "reference", spec = media_standards::H266_V4, syntax = "7.3.10", semantics = "7.4.11")]
 pub struct VvcReference {
-    /// Select a short-term reference when both reference kinds are allowed.
+    /// Select a short-term reference when set and a long-term reference when clear.
+    #[wire(domain = Flag)]
     pub st_ref_pic_flag: Option<bool>,
-    /// Coded magnitude of a short-term picture order count difference.
+    /// Add one to obtain the POC magnitude except after the first entry when the SPS enables weighted prediction.
+    #[wire(domain = Contextual)]
     pub abs_delta_poc_st: Option<u32>,
-    /// Sign of a nonzero short-term difference.
+    /// Set for a negative short-term POC difference and clear for a nonnegative one.
+    #[wire(domain = Flag)]
     pub strp_entry_sign_flag: Option<bool>,
     /// Long-term picture order count low bits when included in this list.
+    #[wire(domain = Numeric)]
     pub rpls_poc_lsb_lt: Option<u16>,
 }
 
@@ -172,202 +183,289 @@ impl VvcRefPicList {
 #[wire(name = "seq_parameter_set_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
 #[wire_scope(rbsp, doc = "Sequence parameter set RBSP.")]
 #[wire_scope(list, doc = "Reference picture list index.")]
-#[wire_transient(sps_poc_msb_cycle_flag, doc = "The POC MSB cycle length is present.")]
+#[wire_transient(sps_poc_msb_cycle_flag, domain = Flag, doc = "The POC MSB cycle length is present.")]
 #[wire_transient(
     sps_num_ref_pic_lists,
+    domain = Numeric,
     doc = "Number of reference picture list candidates."
 )]
 #[wire_transient(
     sps_timing_hrd_params_present_flag,
+    domain = Flag,
     doc = "Timing and HRD parameters follow."
 )]
-#[wire_transient(sps_vui_parameters_present_flag, doc = "A VUI payload follows.")]
-#[wire_transient(sps_vui_alignment_zero_bit, doc = "Zero padding to byte alignment.")]
+#[wire_transient(sps_vui_parameters_present_flag, domain = Flag, doc = "A VUI payload follows.")]
+#[wire_transient(sps_vui_alignment_zero_bit, domain = Reserved, doc = "Zero padding to byte alignment.")]
 #[wire_opaque(vui_payload, doc = "H.274 VUI payload in its declared byte range.")]
 pub struct VvcSequenceHeader {
     #[wire(skip)]
     pub prefix: VvcSpsPrefix,
     /// Number of bits in the POC MSB cycle minus one.
+    #[wire(domain = Numeric)]
     pub sps_poc_msb_cycle_len_minus1: Option<u8>,
     /// Number of extra picture-header presence bytes, zero in V4.
+    #[wire(domain = Numeric)]
     pub sps_num_extra_ph_bytes: u8,
     /// Number of extra slice-header presence bytes, zero in V4.
+    #[wire(domain = Numeric)]
     pub sps_num_extra_sh_bytes: u8,
     /// DPB parameters are present for every sublayer.
+    #[wire(domain = Flag)]
     pub sps_sublayer_dpb_params_flag: Option<bool>,
     #[wire(skip)]
     /// Decoded picture buffer limits.
     pub dpb_parameters: Vec<VvcDpbParameters>,
     /// Minimum log2 coding block size minus two.
+    #[wire(domain = Numeric)]
     pub sps_log2_min_luma_coding_block_size_minus2: u8,
     /// Allow the PH to override partition constraints.
+    #[wire(domain = Flag)]
     pub sps_partition_constraints_override_enabled_flag: bool,
     /// Minimum luma intra quadtree size relative to the minimum coding block.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_min_qt_min_cb_intra_slice_luma: u32,
     /// Maximum intra luma multi-type tree depth.
+    #[wire(domain = Numeric)]
     pub sps_max_mtt_hierarchy_depth_intra_slice_luma: u32,
     /// Maximum intra luma binary split relative size.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_max_bt_min_qt_intra_slice_luma: Option<u32>,
     /// Maximum intra luma ternary split relative size.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_max_tt_min_qt_intra_slice_luma: Option<u32>,
     /// Separate intra partition trees for chroma.
+    #[wire(domain = Flag)]
     pub sps_qtbtt_dual_tree_intra_flag: Option<bool>,
     /// Minimum chroma intra quadtree relative size.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_min_qt_min_cb_intra_slice_chroma: Option<u32>,
     /// Maximum intra chroma multi-type tree depth.
+    #[wire(domain = Numeric)]
     pub sps_max_mtt_hierarchy_depth_intra_slice_chroma: Option<u32>,
     /// Maximum intra chroma binary split relative size.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_max_bt_min_qt_intra_slice_chroma: Option<u32>,
     /// Maximum intra chroma ternary split relative size.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_max_tt_min_qt_intra_slice_chroma: Option<u32>,
     /// Minimum inter quadtree relative size.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_min_qt_min_cb_inter_slice: u32,
     /// Maximum inter multi-type tree depth.
+    #[wire(domain = Numeric)]
     pub sps_max_mtt_hierarchy_depth_inter_slice: u32,
     /// Maximum inter binary split relative size.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_max_bt_min_qt_inter_slice: Option<u32>,
     /// Maximum inter ternary split relative size.
+    #[wire(domain = Numeric)]
     pub sps_log2_diff_max_tt_min_qt_inter_slice: Option<u32>,
-    /// Allow 64-sample transforms.
+    /// Maximum luma transform size is 64 samples when set and 32 when clear.
+    #[wire(domain = Flag)]
     pub sps_max_luma_transform_size_64_flag: Option<bool>,
     /// Allow transform skip.
+    #[wire(domain = Flag)]
     pub sps_transform_skip_enabled_flag: bool,
     /// Largest skipped transform log2 size minus two.
+    #[wire(domain = Numeric)]
     pub sps_log2_transform_skip_max_size_minus2: Option<u8>,
     /// Allow block differential pulse-code modulation.
+    #[wire(domain = Flag)]
     pub sps_bdpcm_enabled_flag: Option<bool>,
     /// Allow multiple transform selection.
+    #[wire(domain = Flag)]
     pub sps_mts_enabled_flag: bool,
     /// Explicit transform selection for intra blocks.
+    #[wire(domain = Flag)]
     pub sps_explicit_mts_intra_enabled_flag: Option<bool>,
     /// Explicit transform selection for inter blocks.
+    #[wire(domain = Flag)]
     pub sps_explicit_mts_inter_enabled_flag: Option<bool>,
     /// Allow low-frequency non-separable transforms.
+    #[wire(domain = Flag)]
     pub sps_lfnst_enabled_flag: bool,
     /// Allow joint CbCr coding.
+    #[wire(domain = Flag)]
     pub sps_joint_cbcr_enabled_flag: Option<bool>,
     /// Use one QP table for all chroma components.
+    #[wire(domain = Flag)]
     pub sps_same_qp_table_for_chroma_flag: Option<bool>,
     #[wire(skip)]
     /// Chroma QP mapping tables.
     pub chroma_qp_tables: Vec<VvcChromaQpTable>,
     /// Allow sample adaptive offsets.
+    #[wire(domain = Flag)]
     pub sps_sao_enabled_flag: bool,
     /// Allow adaptive loop filtering.
+    #[wire(domain = Flag)]
     pub sps_alf_enabled_flag: bool,
     /// Allow cross-component adaptive loop filtering.
+    #[wire(domain = Flag)]
     pub sps_ccalf_enabled_flag: Option<bool>,
     /// Allow luma mapping and chroma scaling.
+    #[wire(domain = Flag)]
     pub sps_lmcs_enabled_flag: bool,
     /// Allow weighted prediction in P slices.
+    #[wire(domain = Flag)]
     pub sps_weighted_pred_flag: bool,
     /// Allow weighted prediction in B slices.
+    #[wire(domain = Flag)]
     pub sps_weighted_bipred_flag: bool,
     /// Long-term references may appear in lists.
+    #[wire(domain = Flag)]
     pub sps_long_term_ref_pics_flag: bool,
     /// Enable inter-layer prediction.
+    #[wire(domain = Flag)]
     pub sps_inter_layer_prediction_enabled_flag: Option<bool>,
     /// Include reference picture lists in IDR pictures.
+    #[wire(domain = Flag)]
     pub sps_idr_rpl_present_flag: bool,
     /// Infer list one from list zero.
+    #[wire(domain = Flag)]
     pub sps_rpl1_same_as_rpl0_flag: bool,
     #[wire(skip)]
     /// Reference picture list candidates.
     pub ref_pic_lists: Vec<Vec<VvcRefPicList>>,
     /// Allow horizontal reference wraparound.
+    #[wire(domain = Flag)]
     pub sps_ref_wraparound_enabled_flag: bool,
     /// Allow temporal motion vector prediction.
+    #[wire(domain = Flag)]
     pub sps_temporal_mvp_enabled_flag: bool,
     /// Allow subblock temporal prediction.
+    #[wire(domain = Flag)]
     pub sps_sbtmvp_enabled_flag: Option<bool>,
     /// Allow adaptive motion vector resolution.
+    #[wire(domain = Flag)]
     pub sps_amvr_enabled_flag: bool,
     /// Allow bidirectional optical flow.
+    #[wire(domain = Flag)]
     pub sps_bdof_enabled_flag: bool,
-    /// Picture-level optical flow control.
+    /// Signal the bidirectional optical flow disable flag in the picture header.
+    #[wire(domain = Flag)]
     pub sps_bdof_control_present_in_ph_flag: Option<bool>,
     /// Allow symmetric motion vector differences.
+    #[wire(domain = Flag)]
     pub sps_smvd_enabled_flag: bool,
     /// Allow decoder motion vector refinement.
+    #[wire(domain = Flag)]
     pub sps_dmvr_enabled_flag: bool,
-    /// Picture-level motion refinement control.
+    /// Signal the decoder-side motion refinement disable flag in the picture header.
+    #[wire(domain = Flag)]
     pub sps_dmvr_control_present_in_ph_flag: Option<bool>,
     /// Allow merge mode with motion vector differences.
+    #[wire(domain = Flag)]
     pub sps_mmvd_enabled_flag: bool,
     /// Signal full-pixel precision in picture headers.
+    #[wire(domain = Flag)]
     pub sps_mmvd_fullpel_only_enabled_flag: Option<bool>,
     /// Six minus maximum merge candidates.
+    #[wire(domain = Numeric)]
     pub sps_six_minus_max_num_merge_cand: u8,
     /// Allow subblock transforms.
+    #[wire(domain = Flag)]
     pub sps_sbt_enabled_flag: bool,
     /// Allow affine motion compensation.
+    #[wire(domain = Flag)]
     pub sps_affine_enabled_flag: bool,
     /// Five minus maximum subblock merge candidates.
+    #[wire(domain = Numeric)]
     pub sps_five_minus_max_num_subblock_merge_cand: Option<u8>,
     /// Allow six-parameter affine prediction.
+    #[wire(domain = Flag)]
     pub sps_6param_affine_enabled_flag: Option<bool>,
     /// Allow adaptive resolution for affine prediction.
+    #[wire(domain = Flag)]
     pub sps_affine_amvr_enabled_flag: Option<bool>,
     /// Allow affine optical flow refinement.
+    #[wire(domain = Flag)]
     pub sps_affine_prof_enabled_flag: Option<bool>,
-    /// Picture-level prediction refinement control.
+    /// Signal the affine prediction refinement disable flag in the picture header.
+    #[wire(domain = Flag)]
     pub sps_prof_control_present_in_ph_flag: Option<bool>,
     /// Allow bidirectional prediction with coding-unit weights.
+    #[wire(domain = Flag)]
     pub sps_bcw_enabled_flag: bool,
     /// Allow combined inter and intra prediction.
+    #[wire(domain = Flag)]
     pub sps_ciip_enabled_flag: bool,
     /// Allow geometric partitioning.
+    #[wire(domain = Flag)]
     pub sps_gpm_enabled_flag: Option<bool>,
     /// Difference between merge and geometric candidate limits.
+    #[wire(domain = Numeric)]
     pub sps_max_num_merge_cand_minus_max_num_gpm_cand: Option<u8>,
     /// Log2 parallel merge level minus two.
+    #[wire(domain = Numeric)]
     pub sps_log2_parallel_merge_level_minus2: u32,
     /// Allow intra subpartitions.
+    #[wire(domain = Flag)]
     pub sps_isp_enabled_flag: bool,
     /// Allow multiple reference lines.
+    #[wire(domain = Flag)]
     pub sps_mrl_enabled_flag: bool,
     /// Allow matrix-based intra prediction.
+    #[wire(domain = Flag)]
     pub sps_mip_enabled_flag: bool,
     /// Allow cross-component linear prediction.
+    #[wire(domain = Flag)]
     pub sps_cclm_enabled_flag: Option<bool>,
-    /// Horizontally collocated chroma samples.
+    /// Chroma is horizontally collocated with luma when set, otherwise shifted right by half a luma sample.
+    #[wire(domain = Flag)]
     pub sps_chroma_horizontal_collocated_flag: Option<bool>,
-    /// Vertically collocated chroma samples.
+    /// Chroma is vertically collocated with luma when set, otherwise shifted down by half a luma sample.
+    #[wire(domain = Flag)]
     pub sps_chroma_vertical_collocated_flag: Option<bool>,
     /// Allow palette coding.
+    #[wire(domain = Flag)]
     pub sps_palette_enabled_flag: bool,
     /// Allow adaptive colour transform.
+    #[wire(domain = Flag)]
     pub sps_act_enabled_flag: Option<bool>,
-    /// Minimum quantization parameter for transform skip.
+    /// The minimum transform skip QP is four plus six times this value.
+    #[wire(domain = Numeric)]
     pub sps_min_qp_prime_ts: Option<u32>,
     /// Allow intra block copy.
+    #[wire(domain = Flag)]
     pub sps_ibc_enabled_flag: bool,
     /// Six minus maximum intra block copy merge candidates.
+    #[wire(domain = Numeric)]
     pub sps_six_minus_max_num_ibc_merge_cand: Option<u8>,
     /// Enable luma-adaptive deblocking.
+    #[wire(domain = Flag)]
     pub sps_ladf_enabled_flag: bool,
     /// Allow explicit scaling list APS references.
+    #[wire(domain = Flag)]
     pub sps_explicit_scaling_list_enabled_flag: bool,
     /// Disable scaling for low-frequency non-separable transforms.
+    #[wire(domain = Flag)]
     pub sps_scaling_matrix_for_lfnst_disabled_flag: Option<bool>,
     /// Disable scaling for an alternative colour space.
+    #[wire(domain = Flag)]
     pub sps_scaling_matrix_for_alternative_colour_space_disabled_flag: Option<bool>,
-    /// Designated colour space for the scaling matrix.
+    /// Scaling matrices apply to unconverted residuals when set and colour-converted residuals when clear.
+    #[wire(domain = Flag)]
     pub sps_scaling_matrix_designated_colour_space_flag: Option<bool>,
     /// Allow dependent quantization.
+    #[wire(domain = Flag)]
     pub sps_dep_quant_enabled_flag: bool,
     /// Allow sign data hiding.
+    #[wire(domain = Flag)]
     pub sps_sign_data_hiding_enabled_flag: bool,
-    /// Enable virtual boundaries.
+    /// Permit suppression of in-loop filtering across virtual boundaries.
+    #[wire(domain = Flag)]
     pub sps_virtual_boundaries_enabled_flag: bool,
     /// Explicit SPS timing and HRD schedules for the single-layer OLS.
     #[wire(skip)]
     pub timing_hrd: Option<VvcTimingHrd>,
-    /// Each picture represents one field.
+    /// Each picture represents a field when set and a frame when clear.
+    #[wire(domain = Flag)]
     pub sps_field_seq_flag: bool,
     /// Declared H.274 VUI payload byte count minus one.
+    #[wire(domain = Numeric)]
     pub sps_vui_payload_size_minus1: Option<u32>,
     /// SPS extensions are present.
+    #[wire(domain = Flag)]
     pub sps_extension_flag: bool,
 }
 
@@ -832,6 +930,7 @@ impl WireInspect for VvcSequenceHeader {
 #[wire_scope(rbsp, doc = "Video parameter set RBSP.")]
 #[wire_transient(
     vps_ptl_alignment_zero_bit,
+    domain = Reserved,
     doc = "Zero padding before profile-tier-level."
 )]
 pub struct VvcVideoParameters {
@@ -839,7 +938,8 @@ pub struct VvcVideoParameters {
     pub prefix: crate::VvcVpsPrefix,
     #[wire(skip)]
     pub profile_tier_level: crate::VvcProfileTierLevel,
-    /// VPS extension syntax is present.
+    /// Additional VPS extension data may follow when set.
+    #[wire(domain = Flag)]
     pub vps_extension_flag: bool,
 }
 

@@ -44,6 +44,97 @@ mod test {
     }
 
     #[test]
+    fn vui_resolves_shared_codes_only_after_reading_the_whole_field() {
+        use codec_h26x::vui::{AspectRatioIdc, ChromaSampleLocType, VideoFormat};
+        use wire_codec::{
+            BitHit, InspectValues, NodeStatus, SyntaxValue, ValueStatus, WireInspect,
+        };
+
+        // Aspect ratio 5, no overscan, video format 7, no colour description,
+        // and top/bottom chroma positions ue(2) = 011 and ue(5) = 00110.
+        let data = [0x82, 0xbc, 0xb3, 0x00];
+        let plain = VuiParameters::decode_bits(&mut RbspBitReader::new(&data)).unwrap();
+        let report = VuiParameters::inspect_slice(&data);
+        for vui in [plain, report.parsed.unwrap()] {
+            assert_eq!(
+                vui.aspect_ratio_info.unwrap().aspect_ratio_idc,
+                AspectRatioIdc::Ratio40_33
+            );
+            assert_eq!(
+                vui.video_signal_type.unwrap().video_format,
+                VideoFormat::Reserved7
+            );
+            let loc = vui.chroma_loc_info.unwrap();
+            assert_eq!(
+                (
+                    loc.chroma_sample_loc_type_top_field,
+                    loc.chroma_sample_loc_type_bottom_field
+                ),
+                (2, 5)
+            );
+        }
+        for (path, start, width, code, table) in [
+            (
+                "aspect_ratio_info.aspect_ratio_idc",
+                1,
+                8,
+                5,
+                AspectRatioIdc::TABLE,
+            ),
+            (
+                "video_signal_type.video_format",
+                11,
+                3,
+                7,
+                VideoFormat::TABLE,
+            ),
+            (
+                "chroma_loc_info.chroma_sample_loc_type_top_field",
+                17,
+                3,
+                2,
+                ChromaSampleLocType::TABLE,
+            ),
+            (
+                "chroma_loc_info.chroma_sample_loc_type_bottom_field",
+                20,
+                5,
+                5,
+                ChromaSampleLocType::TABLE,
+            ),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(code));
+            assert_eq!(node.span.start.to_wire_bits(), start);
+            assert_eq!(node.span.effective_bits, width);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert!(std::ptr::eq(
+                node.value_info().unwrap(),
+                table.lookup(code).unwrap()
+            ));
+        }
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("video_format")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .status,
+            ValueStatus::Reserved
+        );
+
+        let short = VuiParameters::inspect_slice(&data[..1]);
+        assert!(short.parsed.is_err());
+        let sar = short.tree.find_by_path("aspect_ratio_idc").unwrap();
+        assert_eq!(sar.status, NodeStatus::Truncated);
+        assert!(sar.value_info().is_none());
+    }
+
+    #[test]
     fn vui_preserves_reserved_codes_and_uses_the_2024_matrix_assignments() {
         use wire_codec::{BitHit, SyntaxValue, ValueStatus, WireInspect};
 

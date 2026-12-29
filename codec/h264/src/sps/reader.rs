@@ -11,6 +11,7 @@ use crate::{
 
 use super::{
     FrameCropping, PicOrderCntType1, ProfileIdcRelated, Sps, chroma_format_idc::ChromaFormatIdc,
+    profile,
 };
 
 impl ProfileIdcRelated {
@@ -139,9 +140,22 @@ impl Sps {
         })?;
         let level_idc = cursor.bits(f.level_idc, 8)? as u8;
         let seq_parameter_set_id = ue_u8(cursor, f.seq_parameter_set_id)?;
-        let profile_idc_related = if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]
-            .contains(&profile_idc)
-        {
+        let profile_idc_related = if matches!(
+            profile_idc,
+            profile::HIGH
+                | profile::HIGH_10
+                | profile::HIGH_422
+                | profile::HIGH_444_PREDICTIVE
+                | profile::CAVLC_444_INTRA
+                | profile::SCALABLE_BASELINE
+                | profile::SCALABLE_HIGH
+                | profile::MULTIVIEW_HIGH
+                | profile::STEREO_HIGH
+                | profile::MULTIVIEW_DEPTH_HIGH
+                | profile::ENHANCED_MULTIVIEW_DEPTH_HIGH
+                | profile::MFC_HIGH
+                | profile::MFC_DEPTH_HIGH
+        ) {
             Some(cursor.scope(f.profile_idc_related, ProfileIdcRelated::decode_bits_cursor)?)
         } else {
             None

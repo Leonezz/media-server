@@ -1,9 +1,19 @@
-//! Profile-tier-level with profileTierPresentFlag set (SPS and DCI).
+//! Profile-tier-level with profileTierPresentFlag set (VPS, SPS and DCI).
 
-use crate::{VvcCodecError, VvcCodecResult};
+use crate::{VvcCodecError, VvcCodecResult, VvcLevelIdc, VvcProfileIdc};
 use wire_codec::{BitCursor, BitWrite, FieldSpec, MsbBitWriter, WireSchema};
 
 const GCI_EXTRA_FLAGS: u8 = 6;
+
+wire_codec::value_table! {
+    ChromaFormatConstraint, "vvc.gci_three_minus_max_chroma_format_constraint_idc", media_standards::H266_V4, "7.4.4.2",
+    [
+        (Exact(0), Assigned, "Unconstrained", "No additional chroma format constraint."),
+        (Exact(1), Assigned, "Up to 4:2:2", "The maximum permitted sps_chroma_format_idc is 2."),
+        (Exact(2), Assigned, "Up to 4:2:0", "The maximum permitted sps_chroma_format_idc is 1."),
+        (Exact(3), Assigned, "Monochrome", "Only sps_chroma_format_idc equal to 0 is permitted."),
+    ]
+}
 
 pub(crate) fn zero(b: &mut impl BitCursor, field: FieldSpec) -> VvcCodecResult<()> {
     b.try_map_bit(field, |v| {
@@ -26,27 +36,47 @@ macro_rules! general_constraints {
     ) => {
         #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
         #[wire(name = "general_constraints_info", spec = media_standards::H266_V4, syntax = "7.3.3.2", semantics = "7.4.4.2")]
-        #[wire_transient(gci_num_additional_bits, doc = "Size of the additional flags and reserved suffix.")]
+        #[wire_transient(gci_num_additional_bits, domain = Numeric, doc = "Number of additional constraint bits. V4 defines zero or six and ignores reserved bits beyond six.")]
         pub struct VvcGeneralConstraints {
-            $(#[doc = $first_doc] pub $first: bool,)*
-            /// Sixteen minus the maximum permitted sample bit depth.
+            $(
+                #[doc = $first_doc]
+                #[wire(domain = Flag, note = "A clear flag imposes no such constraint.")]
+                pub $first: bool,
+            )*
+            /// Sixteen minus the maximum sample bit depth, or zero for no additional constraint.
+            #[wire(domain = Numeric)]
             pub gci_sixteen_minus_max_bitdepth_constraint_idc: u8,
-            /// Three minus the largest permitted chroma format identifier.
+            /// Three minus the maximum chroma format code, or zero for no additional constraint.
+            #[wire(values = ChromaFormatConstraint)]
             pub gci_three_minus_max_chroma_format_constraint_idc: u8,
-            $(#[doc = $second_doc] pub $second: bool,)*
-            /// Three minus the maximum allowed value of sps_log2_ctu_size_minus5.
+            $(
+                #[doc = $second_doc]
+                #[wire(domain = Flag, note = "A clear flag imposes no such constraint.")]
+                pub $second: bool,
+            )*
+            /// Three minus the upper bound on sps_log2_ctu_size_minus5, or zero for no additional constraint.
+            #[wire(domain = Numeric)]
             pub gci_three_minus_max_log2_ctu_size_constraint_idc: u8,
-            $(#[doc = $third_doc] pub $third: bool,)*
+            $(
+                #[doc = $third_doc]
+                #[wire(domain = Flag, note = "A clear flag imposes no such constraint.")]
+                pub $third: bool,
+            )*
             #[wire(skip)]
             pub additional: Option<VvcAdditionalConstraints>,
             /// Reserved constraint bits beyond the defined additional flags.
+            #[wire(domain = Reserved)]
             pub gci_reserved_bit: Vec<bool>,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
         #[wire(name = "additional_constraints", spec = media_standards::H266_V4, syntax = "7.3.3.2", semantics = "7.4.4.2")]
         pub struct VvcAdditionalConstraints {
-            $(#[doc = $extra_doc] pub $extra: bool,)*
+            $(
+                #[doc = $extra_doc]
+                #[wire(domain = Flag, note = "A clear flag imposes no such constraint.")]
+                pub $extra: bool,
+            )*
         }
 
         #[cfg(test)]
@@ -135,9 +165,9 @@ macro_rules! general_constraints {
 }
 
 general_constraints! {
-    gci_intra_only_constraint_flag => "Restrict all coded slices to intra prediction.",
+    gci_intra_only_constraint_flag => "Require every slice to be an I slice.",
     gci_all_layers_independent_constraint_flag => "Require all coded layers to be independently decodable.",
-    gci_one_au_only_constraint_flag => "Limit the bitstream to a single access unit.",
+    gci_one_au_only_constraint_flag => "Require exactly one access unit in the output layer set.",
     ;
     gci_no_mixed_nalu_types_in_pic_constraint_flag => "Exclude pictures containing multiple VCL NAL unit types.",
     gci_no_trail_constraint_flag => "Exclude trailing pictures with TRAIL NAL units.",
@@ -146,11 +176,11 @@ general_constraints! {
     gci_no_radl_constraint_flag => "Exclude random access decodable leading pictures.",
     gci_no_idr_constraint_flag => "Exclude instantaneous decoding refresh pictures.",
     gci_no_cra_constraint_flag => "Exclude clean random access pictures.",
-    gci_no_gdr_constraint_flag => "Exclude gradual decoding refresh pictures.",
-    gci_no_aps_constraint_flag => "Exclude adaptation parameter sets.",
+    gci_no_gdr_constraint_flag => "Require gradual decoding refresh to be disabled in each SPS.",
+    gci_no_aps_constraint_flag => "Exclude adaptation parameter sets and tools that reference them. Fixed ALF filters remain permitted.",
     gci_no_idr_rpl_constraint_flag => "Exclude reference picture list signalling for IDR pictures.",
     gci_one_tile_per_pic_constraint_flag => "Require exactly one tile per picture.",
-    gci_pic_header_in_slice_header_constraint_flag => "Require picture headers to be carried in slice headers.",
+    gci_pic_header_in_slice_header_constraint_flag => "Require a single slice per picture carrying its picture header.",
     gci_one_slice_per_pic_constraint_flag => "Require exactly one slice per picture.",
     gci_no_rectangular_slice_constraint_flag => "Exclude rectangular slice mode.",
     gci_one_slice_per_subpic_constraint_flag => "Require exactly one slice per subpicture.",
@@ -201,7 +231,7 @@ general_constraints! {
     gci_no_ladf_constraint_flag => "Disable luma-adaptive deblocking.",
     gci_no_virtual_boundaries_constraint_flag => "Disable virtual boundaries for in-loop filtering.",
     ;
-    gci_all_rap_pictures_constraint_flag => "Restrict the stream to random access pictures.",
+    gci_all_rap_pictures_constraint_flag => "Require IRAP pictures or GDR pictures with zero recovery distance.",
     gci_no_extended_precision_processing_constraint_flag => "Disable extended precision processing.",
     gci_no_ts_residual_coding_rice_constraint_flag => "Exclude explicit Rice parameters for transform skip residual coding.",
     gci_no_rrc_rice_extension_constraint_flag => "Disable the Rice parameter extension for regular residual coding.",
@@ -217,33 +247,43 @@ general_constraints! {
     syntax = "7.3.3.2",
     semantics = "7.4.4.2"
 )]
-#[wire_transient(gci_present_flag, doc = "Whether general constraint fields follow.")]
-#[wire_transient(gci_alignment_zero_bit, doc = "Fixed zero alignment.")]
+#[wire_transient(gci_present_flag, domain = Flag, doc = "Whether general constraint fields follow.")]
+#[wire_transient(gci_alignment_zero_bit, domain = Reserved, doc = "Fixed zero alignment.")]
 #[wire_transient(
     ptl_sublayer_level_present_flag,
+    domain = Flag,
     doc = "Whether a sublayer level is specified."
 )]
-#[wire_transient(ptl_num_sub_profiles, doc = "Number of subprofile identifiers.")]
+#[wire_transient(ptl_num_sub_profiles, domain = Numeric, doc = "Number of subprofile identifiers.")]
 #[wire_scope(sublayer, doc = "Sublayer in descending temporal identifier order.")]
 #[wire_scope(sub_profile, doc = "Additional profile identifier.")]
 pub struct VvcProfileTierLevel {
     /// Profile governing the coded sequence or output layer set.
+    #[wire(values = VvcProfileIdc)]
     pub general_profile_idc: u8,
-    /// Select the high tier when set and the main tier otherwise.
+    /// Select High tier when set and Main tier when clear. Levels below 4 require Main.
+    /// Level 15.5 requires a set flag but ignores the tier.
+    #[wire(domain = Flag, semantics = "Annex A.4.1")]
     pub general_tier_flag: bool,
     /// Level signalled for the highest temporal sublayer in scope.
+    #[wire(values = VvcLevelIdc)]
     pub general_level_idc: u8,
     /// Restrict the coded pictures to frames.
+    #[wire(domain = Flag)]
     pub ptl_frame_only_constraint_flag: bool,
     /// Permit multiple layers within the profile and tier constraints.
+    #[wire(domain = Flag)]
     pub ptl_multilayer_enabled_flag: bool,
     #[wire(skip)]
     pub constraints: Option<VvcGeneralConstraints>,
     /// Reserved nonzero values are ignored by V4 decoders.
+    #[wire(domain = Reserved)]
     pub ptl_reserved_zero_bit: Vec<bool>,
     /// Indexed by temporal identifier, absent entries are inferred by the decoder.
+    #[wire(values = VvcLevelIdc)]
     pub sublayer_level_idc: Vec<Option<u8>>,
-    /// Identifier of an additional subprofile to which the stream conforms.
+    /// T.35-registered interoperability identifier for an additional subprofile.
+    #[wire(domain = Identifier)]
     pub general_sub_profile_idc: Vec<u32>,
 }
 
@@ -339,14 +379,51 @@ impl VvcProfileTierLevel {
 #[test]
 fn constraint_fields_retain_their_schema_and_summaries() {
     use media_standards::H266_V4;
-    use wire_codec::{FieldRole, RefOrigin, RefRole};
+    use wire_codec::{FieldRole, RefOrigin, RefRole, ValueDomain};
 
     let syntax = H266_V4.reference(RefRole::Syntax, Some("7.3.3.2"));
     let semantics = H266_V4.reference(RefRole::Semantics, Some("7.4.4.2"));
-    let count = VvcGeneralConstraints::F
-        .gci_num_additional_bits
+    let f = &VvcGeneralConstraints::F;
+    let count = f.gci_num_additional_bits.descriptor();
+    let chroma = f
+        .gci_three_minus_max_chroma_format_constraint_idc
         .descriptor();
+    assert_eq!(GENERAL_FLAGS.len(), 63);
     assert_eq!(ADDITIONAL_FLAGS.len(), usize::from(GCI_EXTRA_FLAGS));
+    assert_eq!(
+        VvcGeneralConstraints::SCHEMA.items.len(),
+        GENERAL_FLAGS.len() + 5
+    );
+    assert_eq!(
+        VvcAdditionalConstraints::SCHEMA.items.len(),
+        ADDITIONAL_FLAGS.len()
+    );
+    for (field, domain) in [
+        (count, ValueDomain::Numeric),
+        (
+            f.gci_sixteen_minus_max_bitdepth_constraint_idc.descriptor(),
+            ValueDomain::Numeric,
+        ),
+        (
+            f.gci_three_minus_max_log2_ctu_size_constraint_idc
+                .descriptor(),
+            ValueDomain::Numeric,
+        ),
+        (chroma, ValueDomain::Code),
+        (f.gci_reserved_bit.descriptor(), ValueDomain::Reserved),
+    ] {
+        assert_eq!(field.semantics.domain, Some(domain), "{}", field.key);
+    }
+    let formats = chroma.semantics.values.unwrap();
+    for (code, label) in [
+        (0, "Unconstrained"),
+        (1, "Up to 4:2:2"),
+        (2, "Up to 4:2:0"),
+        (3, "Monochrome"),
+    ] {
+        assert_eq!(formats.lookup(code).unwrap().label, label);
+    }
+    assert!(formats.lookup(4).is_none());
     for (schema, key, flags) in [
         (
             VvcGeneralConstraints::SCHEMA,
@@ -381,12 +458,19 @@ fn constraint_fields_retain_their_schema_and_summaries() {
                 "{}",
                 field.key
             );
+            let resolved = field.resolve(None);
+            let mut sources = resolved.sources().map(|(origin, source)| (origin, *source));
+            if std::ptr::eq(field, chroma) {
+                assert_eq!(
+                    sources.next(),
+                    Some((
+                        RefOrigin::Table,
+                        H266_V4.reference(RefRole::ValueTable, Some("7.4.4.2"))
+                    ))
+                );
+            }
             assert_eq!(
-                field
-                    .resolve(None)
-                    .sources()
-                    .map(|(origin, source)| (origin, *source))
-                    .collect::<Vec<_>>(),
+                sources.collect::<Vec<_>>(),
                 [(RefOrigin::Schema, syntax), (RefOrigin::Schema, semantics)],
                 "{}",
                 field.key
@@ -396,7 +480,19 @@ fn constraint_fields_retain_their_schema_and_summaries() {
             let field = handle.descriptor();
             assert!(schema.items.contains(&field), "{}", field.key);
             assert_eq!(field.name, name);
+            assert_eq!(
+                field.semantics.domain,
+                Some(ValueDomain::Flag),
+                "{}",
+                field.key
+            );
             assert_eq!(field.semantics.summary, Some(summary), "{}", field.key);
+            assert_eq!(
+                field.semantics.note,
+                Some("A clear flag imposes no such constraint."),
+                "{}",
+                field.key
+            );
         }
     }
 }

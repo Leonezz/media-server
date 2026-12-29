@@ -20,49 +20,68 @@ const CABAC_ZERO_WORD_EBSP: [u8; 3] = [0, 0, 3];
 #[wire_scope(rbsp, doc = "Picture header RBSP syntax.")]
 #[wire_transient(
     ph_poc_msb_cycle_present_flag,
+    domain = Flag,
     doc = "Explicit POC MSB cycle is present."
 )]
-#[wire_transient(ph_lmcs_enabled_flag, doc = "Picture uses a luma mapping APS.")]
+#[wire_transient(ph_lmcs_enabled_flag, domain = Flag, doc = "Picture uses a luma mapping APS.")]
 #[wire_transient(
     ph_explicit_scaling_list_enabled_flag,
+    domain = Flag,
     doc = "Picture uses a scaling list APS."
 )]
 pub struct VvcPictureHeader {
     #[wire(skip)]
     pub prefix: VvcPictureHeaderPrefix,
     /// Low bits of picture order count, modulo MaxPicOrderCntLsb.
+    #[wire(domain = Numeric)]
     pub ph_pic_order_cnt_lsb: u16,
     /// GDR recovery point distance in output order.
+    #[wire(domain = Numeric)]
     pub ph_recovery_poc_cnt: Option<u32>,
     /// Explicit cycle of the most significant picture order count bits.
+    #[wire(domain = Numeric)]
     pub ph_poc_msb_cycle_val: Option<u32>,
     /// Luma mapping and chroma scaling APS identifier.
+    #[wire(domain = Identifier)]
     pub ph_lmcs_aps_id: Option<u8>,
     /// Scale chroma residuals using the LMCS APS.
+    #[wire(domain = Flag)]
     pub ph_chroma_residual_scale_flag: Option<bool>,
     /// Explicit scaling list APS identifier.
+    #[wire(domain = Identifier)]
     pub ph_scaling_list_aps_id: Option<u8>,
     /// This picture is intended for output.
+    #[wire(domain = Flag)]
     pub ph_pic_output_flag: Option<bool>,
     /// Override SPS coding tree partition constraints.
+    #[wire(domain = Flag)]
     pub ph_partition_constraints_override_flag: Option<bool>,
     /// Intra QP delta subdivision depth.
+    #[wire(domain = Numeric)]
     pub ph_cu_qp_delta_subdiv_intra_slice: Option<u32>,
     /// Inter QP delta subdivision depth.
+    #[wire(domain = Numeric)]
     pub ph_cu_qp_delta_subdiv_inter_slice: Option<u32>,
     /// Enable temporal motion vector prediction.
+    #[wire(domain = Flag)]
     pub ph_temporal_mvp_enabled_flag: Option<bool>,
     /// Merge with motion vector differences uses full-pixel precision.
+    #[wire(domain = Flag)]
     pub ph_mmvd_fullpel_only_flag: Option<bool>,
     /// L1 uses zero motion vector differences.
+    #[wire(domain = Flag)]
     pub ph_mvd_l1_zero_flag: Option<bool>,
     /// Disable bidirectional optical flow.
+    #[wire(domain = Flag)]
     pub ph_bdof_disabled_flag: Option<bool>,
     /// Disable decoder motion vector refinement.
+    #[wire(domain = Flag)]
     pub ph_dmvr_disabled_flag: Option<bool>,
     /// Disable affine prediction refinement.
+    #[wire(domain = Flag)]
     pub ph_prof_disabled_flag: Option<bool>,
-    /// Sign for joint CbCr residual coding.
+    /// Joint Cb and Cr residuals have opposite signs when set and matching signs when clear.
+    #[wire(domain = Flag)]
     pub ph_joint_cbcr_sign_flag: Option<bool>,
 }
 
@@ -237,39 +256,51 @@ pub struct VvcSliceContext<'a> {
 #[wire_scope(ebsp, doc = "Escaped slice-layer payload.")]
 #[wire_scope(rbsp, doc = "Slice header and coded data.")]
 #[wire_scope(alf_luma, doc = "Luma adaptive loop filter APS reference.")]
-#[wire_transient(sh_num_alf_aps_ids_luma, doc = "Number of luma APS references.")]
-#[wire_transient(sh_alf_cc_cb_enabled_flag, doc = "Cb cross-component ALF APS follows.")]
-#[wire_transient(sh_alf_cc_cr_enabled_flag, doc = "Cr cross-component ALF APS follows.")]
+#[wire_transient(sh_num_alf_aps_ids_luma, domain = Numeric, doc = "Number of luma APS references.")]
+#[wire_transient(sh_alf_cc_cb_enabled_flag, domain = Flag, doc = "Cb cross-component ALF APS follows.")]
+#[wire_transient(sh_alf_cc_cr_enabled_flag, domain = Flag, doc = "Cr cross-component ALF APS follows.")]
 #[wire_opaque(slice_remainder, doc = "CABAC-coded slice data and trailing bits.")]
 pub struct VvcSliceHeader {
     #[wire(skip)]
     pub picture_header: Option<VvcPictureHeader>,
-    /// Rectangular slice index or the first raster-scan tile index.
+    /// Slice index within the subpicture when pps_rect_slice_flag is set, otherwise the first tile's raster-scan index.
+    #[wire(domain = Contextual)]
     pub sh_slice_address: Option<u32>,
     /// Raster-scan tile run length minus one.
+    #[wire(domain = Numeric)]
     pub sh_num_tiles_in_slice_minus1: Option<u32>,
     /// Explicit slice type, inferred as I when inter slices are disallowed.
     #[wire(values = VvcSliceType)]
     pub sh_slice_type: Option<VvcSliceType>,
     /// Suppress output of prior pictures at a refresh point.
+    #[wire(domain = Flag)]
     pub sh_no_output_of_prior_pics_flag: Option<bool>,
     /// Slice uses adaptive loop filtering.
+    #[wire(domain = Flag)]
     pub sh_alf_enabled_flag: Option<bool>,
     /// Luma filter APS identifiers.
+    #[wire(domain = Identifier)]
     pub sh_alf_aps_id_luma: Vec<u8>,
     /// Apply filtering to Cb.
+    #[wire(domain = Flag)]
     pub sh_alf_cb_enabled_flag: Option<bool>,
     /// Apply filtering to Cr.
+    #[wire(domain = Flag)]
     pub sh_alf_cr_enabled_flag: Option<bool>,
     /// Common chroma ALF APS identifier.
+    #[wire(domain = Identifier)]
     pub sh_alf_aps_id_chroma: Option<u8>,
     /// Cross-component Cb filter APS.
+    #[wire(domain = Identifier)]
     pub sh_alf_cc_cb_aps_id: Option<u8>,
     /// Cross-component Cr filter APS.
+    #[wire(domain = Identifier)]
     pub sh_alf_cc_cr_aps_id: Option<u8>,
     /// Use luma mapping conveyed in a separate PH.
+    #[wire(domain = Flag)]
     pub sh_lmcs_used_flag: Option<bool>,
     /// Use the scaling list conveyed in a separate PH.
+    #[wire(domain = Flag)]
     pub sh_explicit_scaling_list_used_flag: Option<bool>,
     #[wire(skip)]
     pub controls: VvcSliceControls,

@@ -395,6 +395,7 @@ impl InspectValues for HevcAud {
 )]
 #[wire_transient(
     payload_bit_equal_to_one,
+    domain = Fixed,
     doc = "Mandatory 1-bit separating SEI payload or extension data from byte-alignment zero bits.",
     note = "Must be equal to 1 (bit_equal_to_one in AVC Annex D.1; payload_bit_equal_to_one in HEVC Annex D.2).",
     syntax = "Annex D.1",
@@ -406,6 +407,7 @@ impl InspectValues for HevcAud {
 )]
 #[wire_transient(
     payload_bit_equal_to_zero,
+    domain = Reserved,
     doc = "Zero padding bits aligning a non-byte-aligned SEI payload to a byte boundary.",
     note = "Each bit must be equal to 0 (bit_equal_to_zero in AVC Annex D.1; payload_bit_equal_to_zero in HEVC Annex D.2).",
     syntax = "Annex D.1",
@@ -434,7 +436,7 @@ impl InspectValues for HevcAud {
     reference(spec = media_standards::H274_V4, clause = "8.4.2", role = semantics)
 )]
 pub struct Sei<T> {
-    #[wire(rename = "message", doc = "Single SEI message with extended payload type, byte size, and bounded payload.",
+    #[wire(domain = Structure, rename = "message", doc = "Single SEI message with extended payload type, byte size, and bounded payload.",
     syntax = "7.3.2.3.1",
     semantics = "7.4.2.3.1",
     reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
@@ -480,7 +482,7 @@ pub enum SeiSyntax<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2",reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
 pub struct DisplayPrimary {
-    #[wire(unit = "0.00002",
+    #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of mastering display primary c.",
     note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
     syntax = "Annex D.1",
@@ -491,7 +493,7 @@ pub struct DisplayPrimary {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub display_primaries_x: u16,
-    #[wire(unit = "0.00002",
+    #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of mastering display primary c.",
     note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
     syntax = "Annex D.1",
@@ -507,7 +509,7 @@ pub struct DisplayPrimary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2",reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
 pub struct MasteringDisplay {
-    #[wire(doc = "Mastering display CIE 1931 chromaticity primary pair (index 0=green, 1=blue, 2=red for RGB displays).",
+    #[wire(domain = Structure, doc = "Mastering display CIE 1931 chromaticity primary pair (index 0=green, 1=blue, 2=red for RGB displays).",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -516,7 +518,7 @@ pub struct MasteringDisplay {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub display_primaries: [DisplayPrimary; 3],
-    #[wire(unit = "0.00002",
+    #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of the mastering display white point.",
     note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
     syntax = "Annex D.1",
@@ -527,7 +529,7 @@ pub struct MasteringDisplay {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub white_point_x: u16,
-    #[wire(unit = "0.00002",
+    #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of the mastering display white point.",
     note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
     syntax = "Annex D.1",
@@ -538,7 +540,7 @@ pub struct MasteringDisplay {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub white_point_y: u16,
-    #[wire(unit = "0.0001 cd/m^2",
+    #[wire(domain = Numeric, unit = "0.0001 cd/m^2",
     doc = "Nominal maximum luminance of the mastering display.",
     note = "32-bit unsigned value in units of 0.0001 cd/m^2; must exceed min_display_mastering_luminance.",
     syntax = "Annex D.1",
@@ -549,7 +551,7 @@ pub struct MasteringDisplay {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub max_display_mastering_luminance: u32,
-    #[wire(unit = "0.0001 cd/m^2",
+    #[wire(domain = Numeric, unit = "0.0001 cd/m^2",
     doc = "Nominal minimum luminance of the mastering display.",
     note = "32-bit unsigned value in units of 0.0001 cd/m^2; must be less than max_display_mastering_luminance.",
     syntax = "Annex D.1",
@@ -565,7 +567,7 @@ pub struct MasteringDisplay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2",reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
 pub struct ContentLight {
-    #[wire(unit = "cd/m^2",
+    #[wire(domain = Numeric, unit = "cd/m^2",
     doc = "Upper bound for the maximum light level of any single sample in the video sequence (MaxCLL).",
     note = "16-bit unsigned value in cd/m^2; 0 indicates that no maximum is signaled.",
     syntax = "Annex D.1",
@@ -576,7 +578,7 @@ pub struct ContentLight {
     reference(spec = media_standards::H274_V4, clause = "8.10.2", role = semantics)
 )]
     pub max_content_light_level: u16,
-    #[wire(unit = "cd/m^2",
+    #[wire(domain = Numeric, unit = "cd/m^2",
     doc = "Upper bound for the maximum frame-average light level across the video sequence (MaxFALL).",
     note = "16-bit unsigned value in cd/m^2; 0 indicates that no maximum is signaled.",
     syntax = "Annex D.1",
@@ -603,6 +605,7 @@ pub struct ContentLight {
 )]
 #[wire_transient(
     rbsp_stop_one_bit,
+    domain = Fixed,
     doc = "Final 1-bit terminating the RBSP string of data bits.",
     note = "Must be equal to 1.",
     constraint = "7.4.2.11",
@@ -611,6 +614,7 @@ pub struct ContentLight {
 )]
 #[wire_transient(
     rbsp_alignment_zero_bit,
+    domain = Reserved,
     doc = "Zero padding bits appended after rbsp_stop_one_bit to reach the next byte boundary.",
     note = "Each bit must be equal to 0.",
     constraint = "7.4.2.11",
@@ -619,6 +623,7 @@ pub struct ContentLight {
 )]
 #[wire_transient(
     trailing_zero_8bits,
+    domain = Reserved,
     direct_only,
     doc = "Annex B zero padding bytes following rbsp_trailing_bits() outside the RBSP syntax.",
     note = "Each byte must be 0x00.",
@@ -697,8 +702,8 @@ fn read_aud(c: &mut Bits<'_>, len: usize, is_hevc: bool) -> WireCodecResult<Aud>
     reference(spec = media_standards::H265_V10, clause = "7.4.3.4", role = semantics)
 )]
 pub struct SeiPayload {
-    #[wire(rename = "payload_type", doc = "SEI payload type summed from zero or more 0xFF extension bytes plus a final byte below 0xFF.",
-    note = "Selects the syntax inside sei_payload(); common shared types are 0, 1, 4, 5, 6, 137, and 144.",
+    #[wire(domain = Contextual, rename = "payload_type", doc = "SEI syntax selector interpreted by codec and, for HEVC and VVC, by prefix or suffix NAL type.",
+    note = "Each 0xFF adds 255 to the final byte. For example, 6 selects recovery_point in AVC but is reserved in VVC.",
     syntax = "7.3.2.3.1",
     semantics = "7.4.2.3.1",
     reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
@@ -708,7 +713,7 @@ pub struct SeiPayload {
     reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax)
 )]
     pub kind: u32,
-    #[wire(rename = "payload_size", unit = "bytes",
+    #[wire(domain = Numeric, rename = "payload_size", unit = "bytes",
     doc = "Declared RBSP byte length of sei_payload(), excluding emulation-prevention bytes.",
     note = "Encoded as zero or more 0xFF bytes summed with a final byte below 0xFF.",
     syntax = "7.3.2.3.1",

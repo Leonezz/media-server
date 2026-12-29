@@ -1,4 +1,8 @@
-use wire_codec::{BitDecode, BitEncode, BitWrite, MsbBitWriter, RbspBitReader, WireSchema};
+use media_standards::H264_V15;
+use wire_codec::{
+    BitDecode, BitEncode, BitWrite, InspectValues, MsbBitWriter, RbspBitReader, RefRole, ValueInfo,
+    ValueKey, ValueStatus, ValueTable, WireSchema,
+};
 
 use crate::{
     errors::H264CodecError, nalu::NalUnit, nalu_header::NaluHeader, nalu_type::NALUType,
@@ -12,6 +16,183 @@ pub mod reader;
 mod sps_test;
 pub mod writer;
 
+// The SPS and avcC carry the same profile and level code spaces. Profile
+// constraints still depend on the adjacent constraint_set flags.
+pub(crate) mod profile {
+    pub const CAVLC_444_INTRA: u8 = 44;
+    pub const BASELINE: u8 = 66;
+    pub const MAIN: u8 = 77;
+    pub const SCALABLE_BASELINE: u8 = 83;
+    pub const SCALABLE_HIGH: u8 = 86;
+    pub const EXTENDED: u8 = 88;
+    pub const HIGH: u8 = 100;
+    pub const HIGH_10: u8 = 110;
+    pub const MULTIVIEW_HIGH: u8 = 118;
+    pub const HIGH_422: u8 = 122;
+    pub const STEREO_HIGH: u8 = 128;
+    pub const MFC_HIGH: u8 = 134;
+    pub const MFC_DEPTH_HIGH: u8 = 135;
+    pub const MULTIVIEW_DEPTH_HIGH: u8 = 138;
+    pub const ENHANCED_MULTIVIEW_DEPTH_HIGH: u8 = 139;
+    pub const HIGH_444_PREDICTIVE: u8 = 244;
+}
+
+const fn reserved(first: u64, last: u64) -> ValueInfo {
+    const SOURCE: &[wire_codec::SpecRef] = &[H264_V15.reference(RefRole::Constraint, Some("A.1"))];
+    ValueInfo {
+        key: ValueKey::Range(first, last),
+        label: "Reserved",
+        status: ValueStatus::Reserved,
+        summary: Some("Reserved for future profile or level assignments."),
+        refs: SOURCE,
+    }
+}
+
+pub(crate) struct ProfileIdc;
+impl InspectValues for ProfileIdc {
+    const TABLE: &'static ValueTable = {
+        macro_rules! profile {
+            ($name:ident, $label:literal, $clause:literal) => {
+                ValueInfo {
+                    key: ValueKey::Exact(profile::$name as u64),
+                    label: $label,
+                    status: ValueStatus::Assigned,
+                    summary: None,
+                    refs: &[H264_V15.reference(RefRole::ValueTable, Some($clause))],
+                }
+            };
+        }
+
+        static TABLE: ValueTable = ValueTable::new(
+            "h264.profile_idc",
+            &[H264_V15.reference(RefRole::ValueTable, Some("A.1"))],
+            &[
+                reserved(0, 43),
+                profile!(CAVLC_444_INTRA, "CAVLC 4:4:4 Intra", "A.2.11"),
+                reserved(45, 65),
+                profile!(BASELINE, "Baseline", "A.2.1"),
+                reserved(67, 76),
+                profile!(MAIN, "Main", "A.2.2"),
+                reserved(78, 82),
+                profile!(SCALABLE_BASELINE, "Scalable Baseline", "F.10.1.1"),
+                reserved(84, 85),
+                profile!(SCALABLE_HIGH, "Scalable High", "F.10.1.2"),
+                reserved(87, 87),
+                profile!(EXTENDED, "Extended", "A.2.3"),
+                reserved(89, 99),
+                profile!(HIGH, "High", "A.2.4"),
+                reserved(101, 109),
+                profile!(HIGH_10, "High 10", "A.2.5"),
+                reserved(111, 117),
+                profile!(MULTIVIEW_HIGH, "Multiview High", "G.10.1.1"),
+                reserved(119, 121),
+                profile!(HIGH_422, "High 4:2:2", "A.2.6"),
+                reserved(123, 127),
+                profile!(STEREO_HIGH, "Stereo High", "G.10.1.2"),
+                reserved(129, 133),
+                profile!(MFC_HIGH, "MFC High", "G.10.1.3"),
+                profile!(MFC_DEPTH_HIGH, "MFC Depth High", "H.10.1.2"),
+                reserved(136, 137),
+                profile!(MULTIVIEW_DEPTH_HIGH, "Multiview Depth High", "H.10.1.1"),
+                profile!(
+                    ENHANCED_MULTIVIEW_DEPTH_HIGH,
+                    "Enhanced Multiview Depth High",
+                    "I.10.1.1"
+                ),
+                reserved(140, 243),
+                profile!(HIGH_444_PREDICTIVE, "High 4:4:4 Predictive", "A.2.7"),
+                reserved(245, 255),
+            ],
+        );
+        &TABLE
+    };
+}
+
+pub(crate) struct LevelIdc;
+impl InspectValues for LevelIdc {
+    const TABLE: &'static ValueTable = {
+        const fn level(code: u64, label: &'static str) -> ValueInfo {
+            ValueInfo {
+                key: ValueKey::Exact(code),
+                label,
+                status: ValueStatus::Assigned,
+                summary: None,
+                refs: &[],
+            }
+        }
+
+        static TABLE: ValueTable = ValueTable::new(
+            "h264.level_idc",
+            &[
+                H264_V15.reference(RefRole::ValueTable, Some("Table A-1")),
+                H264_V15.reference(RefRole::Semantics, Some("A.3.1")),
+                H264_V15.reference(RefRole::Semantics, Some("A.3.2")),
+            ],
+            &[
+                ValueInfo {
+                    key: ValueKey::Exact(0),
+                    label: "Unspecified (multiview)",
+                    status: ValueStatus::Unspecified,
+                    summary: Some(
+                        "For multiview signalling under Annex G or H, the level for all output views is unspecified. Reserved in Annex A.",
+                    ),
+                    refs: &[
+                        H264_V15.reference(RefRole::Semantics, Some("G.10.2.1")),
+                        H264_V15.reference(RefRole::Semantics, Some("H.10.2.1")),
+                    ],
+                },
+                reserved(1, 8),
+                ValueInfo {
+                    summary: Some(
+                        "Level 1b for profiles using the level indication of A.3.2 or the corresponding extension rules.",
+                    ),
+                    ..level(9, "Level 1b")
+                },
+                level(10, "Level 1"),
+                ValueInfo {
+                    summary: Some(
+                        "Level 1b when profile_idc is 66, 77 or 88 and constraint_set3_flag is set. Otherwise Level 1.1.",
+                    ),
+                    ..level(11, "Level 1.1 or 1b")
+                },
+                level(12, "Level 1.2"),
+                level(13, "Level 1.3"),
+                reserved(14, 19),
+                level(20, "Level 2"),
+                level(21, "Level 2.1"),
+                level(22, "Level 2.2"),
+                reserved(23, 29),
+                level(30, "Level 3"),
+                level(31, "Level 3.1"),
+                level(32, "Level 3.2"),
+                reserved(33, 39),
+                level(40, "Level 4"),
+                level(41, "Level 4.1"),
+                level(42, "Level 4.2"),
+                reserved(43, 49),
+                level(50, "Level 5"),
+                level(51, "Level 5.1"),
+                level(52, "Level 5.2"),
+                reserved(53, 59),
+                level(60, "Level 6"),
+                level(61, "Level 6.1"),
+                level(62, "Level 6.2"),
+                reserved(63, 255),
+            ],
+        );
+        &TABLE
+    };
+}
+
+wire_codec::value_table! {
+    PicOrderCntType, "h264.pic_order_cnt_type", media_standards::H264_V15, "8.2.1",
+    [
+        (Exact(0), Assigned, "Picture order count LSB", "Reconstruct picture order count from the transmitted low bits and wraparound."),
+        (Exact(1), Assigned, "Reference frame cycle", "Use the repeating cycle of reference frame offsets and any signalled deltas."),
+        (Exact(2), Assigned, "Frame number", "Derive picture order count from the frame number and reference status."),
+    ]
+}
+
 #[derive(Debug, Clone, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct ProfileIdcRelated {
@@ -20,15 +201,20 @@ pub struct ProfileIdcRelated {
     pub chroma_format_idc: ChromaFormatIdc,
     // if( chroma_format_idc == 3 ) {
     /// Present only for 4:4:4 chroma. When true, codes the three colour planes as separate monochrome pictures (defaults to false).
+    #[wire(domain = Flag)]
     pub separate_colour_plane_flag: Option<bool>, // u(1)
     /// Luma bit depth minus eight. If absent, the bit depth defaults to eight.
+    #[wire(domain = Numeric)]
     pub bit_depth_luma_minus8: u64, // ue(v)
     /// Chroma bit depth minus eight. If absent, the bit depth defaults to eight.
+    #[wire(domain = Numeric)]
     pub bit_depth_chroma_minus8: u64, // ue(v)
     /// Enables lossless bypass of transform, scaling, and deblocking whenever the luma quantization parameter QP'Y equals 0.
+    #[wire(domain = Flag)]
     pub qpprime_y_zero_transform_bypass_flag: bool, // u(1)
     /// Indicates whether SPS-level scaling list presence flags and optional custom scaling lists follow.
     #[allow(unused)]
+    #[wire(domain = Flag)]
     seq_scaling_matrix_present_flag: bool, // u(1),
     // if seq_scaling_matrix_present_flag {
     #[wire(skip)]
@@ -40,15 +226,20 @@ pub struct ProfileIdcRelated {
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct PicOrderCntType1 {
     /// When true, omits delta_pic_order_cnt fields from slice headers and infers their values as 0.
+    #[wire(domain = Flag)]
     pub delta_pic_order_always_zero_flag: bool, // u(1)
     /// Signed picture order count offset applied to non-reference pictures.
+    #[wire(domain = Numeric)]
     pub offset_for_non_ref_pic: i64, // se(v)
     /// Signed picture order count offset from the top field to the bottom field of a coded frame.
+    #[wire(domain = Numeric)]
     pub offset_for_top_to_bottom_field: i64, // se(v)
     /// Number of reference-frame entries (0 to 255) in the repeating picture order count cycle.
     #[allow(unused)]
+    #[wire(domain = Numeric)]
     num_ref_frames_in_pic_order_cnt_cycle: u64, // ue(v)
     /// Signed picture order count offsets for each reference frame in the cycle, repeated num_ref_frames_in_pic_order_cnt_cycle times.
+    #[wire(domain = Numeric)]
     pub offset_for_ref_frame: Vec<i64>, // se(v)
 }
 
@@ -56,12 +247,16 @@ pub struct PicOrderCntType1 {
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct FrameCropping {
     /// Left-edge cropping offset in horizontal crop units (multiplied by CropUnitX to get luma samples).
+    #[wire(domain = Numeric)]
     pub frame_crop_left_offset: u64, // ue(v)
     /// Right-edge cropping offset in horizontal crop units (multiplied by CropUnitX to get luma samples).
+    #[wire(domain = Numeric)]
     pub frame_crop_right_offset: u64, // ue(v)
     /// Top-edge cropping offset in vertical crop units (multiplied by CropUnitY, which doubles when frame_mbs_only_flag is false).
+    #[wire(domain = Numeric)]
     pub frame_crop_top_offset: u64, // ue(v)
     /// Bottom-edge cropping offset in vertical crop units (multiplied by CropUnitY, which doubles when frame_mbs_only_flag is false).
+    #[wire(domain = Numeric)]
     pub frame_crop_bottom_offset: u64, // ue(v)
 }
 
@@ -74,25 +269,35 @@ pub struct FrameCropping {
     doc = "RBSP bitstream of the sequence parameter set after emulation-prevention removal."
 )]
 pub struct Sps {
-    /// AVC profile code, such as 66 for Baseline, 77 for Main or 100 for High. The profile determines whether additional SPS fields follow.
+    /// AVC profile code selecting additional SPS syntax. The constraint flags further qualify the indicated profile.
+    #[wire(values = ProfileIdc)]
     pub profile_idc: u8, // u(8)
     /// Indicates conformance to the Baseline profile constraints when true.
+    #[wire(domain = Flag)]
     pub constraint_set0_flag: bool, // u(1)
     /// Indicates conformance to the Main profile constraints when true.
+    #[wire(domain = Flag)]
     pub constraint_set1_flag: bool, // u(1)
     /// Indicates conformance to the Extended profile constraints when true.
+    #[wire(domain = Flag)]
     pub constraint_set2_flag: bool, // u(1)
     /// Profile-dependent constraint flag (for example, selects Level 1b when level_idc is 11 in Baseline, Main, or Extended profiles).
+    #[wire(domain = Flag)]
     pub constraint_set3_flag: bool, // u(1)
     /// Profile-dependent constraint flag (for example, indicates Progressive High constraints when profile_idc is 100).
+    #[wire(domain = Flag)]
     pub constraint_set4_flag: bool, // u(1)
     /// Profile-dependent constraint flag (for example, indicates Constrained High constraints when profile_idc is 100).
+    #[wire(domain = Flag)]
     pub constraint_set5_flag: bool, // u(1)
     /// Two bits reserved as zero between constraint_set5_flag and level_idc.
+    #[wire(domain = Reserved)]
     pub reserved_zero_2bits: u8, // u(2), equal to 0
-    /// Level identifier encoded as ten times the level number (for example, 31 for Level 3.1).
+    /// Level code. For code 11, profile_idc and constraint_set3_flag distinguish Level 1b from Level 1.1.
+    #[wire(values = LevelIdc)]
     pub level_idc: u8, // u(8)
     /// Identifier of this sequence parameter set (0 to 31), referenced by picture parameter sets.
+    #[wire(domain = Identifier)]
     pub seq_parameter_set_id: u8, // ue(v), value shoud be in [0, 31]
     // if( profile_idc == 100 || profile_idc == 110 ||
     //     profile_idc == 122 || profile_idc == 244 || profile_idc == 44 ||
@@ -100,47 +305,63 @@ pub struct Sps {
     //     profile_idc == 128 || profile_idc == 138 || profile_idc == 139 ||
     //     profile_idc == 134 || profile_idc == 135 ) {
     /// Chroma format, bit-depth, lossless bypass, and scaling-matrix parameters present only for High, 4:4:4, Scalable, and Multiview profile_idc values.
+    #[wire(domain = Structure)]
     pub profile_idc_related: Option<ProfileIdcRelated>,
     // }
     /// Bit width minus 4 of slice header frame_num (actual width is value + 4 bits, giving MaxFrameNum = 2^(value + 4)).
+    #[wire(domain = Numeric)]
     pub log2_max_frame_num_minus4: u64, // ue(v)
     /// Picture order count decoding method (0 explicit LSB, 1 cycle-based delta, 2 derived from frame_num), selecting the following POC syntax.
+    #[wire(values = PicOrderCntType)]
     pub pic_order_cnt_type: u64, // ue(v)
     // if pic_order_cnt_type == 0 {
     /// Width in bits of pic_order_cnt_lsb minus four, signaled for picture order count type 0.
+    #[wire(domain = Numeric)]
     pub log2_max_pic_order_cnt_lsb_minus4: Option<u64>, // ue(v)
     // } else if pic_order_cnt_type == 1 {
     /// Cycle-based picture order count offset parameters present only when pic_order_cnt_type is 1.
+    #[wire(domain = Structure)]
     pub pic_order_cnt_type_1: Option<PicOrderCntType1>,
     // }
     /// Maximum number of short-term and long-term reference frames that may be used for inter prediction.
+    #[wire(domain = Numeric)]
     pub max_num_ref_frames: u64, // ue(v),
     /// Indicates whether gaps in slice header frame_num values are permitted in the coded video sequence.
+    #[wire(domain = Flag)]
     pub gaps_in_frame_num_value_allowed_flag: bool, // u(1)
     /// Coded picture width in 16-sample macroblocks minus 1 (uncropped luma width is (value + 1) * 16 samples).
+    #[wire(domain = Numeric)]
     pub pic_width_in_mbs_minus1: u64, // ue(v)
     /// Coded picture height in map units minus 1 (uncropped frame height is (value + 1) * 16 * (2 - frame_mbs_only_flag) luma samples).
+    #[wire(domain = Numeric)]
     pub pic_height_in_map_units_minus1: u64, // ue(v)
     /// When true, restricts the sequence to frame macroblocks only. When false, allows fields and includes mb_adaptive_frame_field_flag.
+    #[wire(domain = Flag)]
     frame_mbs_only_flag: bool, // u(1),
     // if !frame_mbs_only_flag {
     /// Enables macroblock-adaptive frame and field coding when frame-only coding is disabled. Defaults to false.
+    #[wire(domain = Flag)]
     pub mb_adaptive_frame_field_flag: Option<bool>, // u(1)
     // }
     /// Selects 8x8 motion vector derivation for B_Skip and B_Direct modes (required to be true when frame_mbs_only_flag is false).
+    #[wire(domain = Flag)]
     pub direct_8x8_inference_flag: bool, // u(1)
     /// Indicates whether the frame cropping offset parameters follow to trim the decoded frame dimensions.
     #[allow(unused)]
+    #[wire(domain = Flag)]
     frame_cropping_flag: bool, // u(1)
     // if frame_cropping_flag {
     /// Cropping offsets defining the output display rectangle, present only when frame_cropping_flag is true.
+    #[wire(domain = Structure)]
     pub frame_cropping: Option<FrameCropping>,
     // }
     /// Indicates whether Video Usability Information (VUI) parameters follow in this SPS.
     #[allow(unused)]
+    #[wire(domain = Flag)]
     vui_parameters_present_flag: bool, // u(1)
     // if vui_parameters_present_flag {
     /// Video Usability Information block (aspect ratio, colour, timing, HRD, and buffering limits), present only when vui_parameters_present_flag is true.
+    #[wire(domain = Structure)]
     pub vui_parameters: Option<VuiParameters>,
     // }
 }
