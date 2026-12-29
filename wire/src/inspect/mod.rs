@@ -946,6 +946,114 @@ mod tests {
         assert_eq!(rep.tree.diagnostics[0].span.byte_range(), 0..10);
     }
 
+    #[derive(Debug, PartialEq, Eq, WireSchema)]
+    #[wire(spec = DEMO)]
+    #[wire_scope(codes, doc = "MSB-first integer codewords.")]
+    struct IntegerCodes {
+        /// Leading zero count before a terminating one.
+        quotient: u32,
+        /// Signed folded Rice value.
+        residual: i32,
+    }
+
+    #[test]
+    fn unary_and_signed_rice_keep_the_exact_codeword_spans() {
+        // First five bits are 00001. The following codeword 00001110
+        // is +19 with k=3 (RFC 9639 §9.2.7.2). A final 010 codes +1 at k=1.
+        let bytes = Bytes::from_static(&[0x08, 0x72]);
+        let f = IntegerCodes::F;
+        let mut cursor = InspectByteReader::new_root(IntegerCodes::SCHEMA.root, bytes.clone());
+        let parsed = cursor.msb_fields::<2, _, _, WireCodecError, _>(f.codes, |b| {
+            let quotient = b.unary(f.quotient, 4)?;
+            let first = b.signed_rice(f.residual, 3)?;
+            let second = b.signed_rice(f.residual, 1)?;
+            Ok((quotient, first, second))
+        });
+        let report = cursor.finish(parsed);
+        assert_eq!(report.parsed.unwrap(), (4, 19, 1));
+        let mut plain = OwnedMsbBitReader::new(bytes);
+        assert_eq!(plain.unary(f.quotient, 4).unwrap(), 4);
+        assert_eq!(plain.signed_rice(f.residual, 3).unwrap(), 19);
+        assert_eq!(plain.signed_rice(f.residual, 1).unwrap(), 1);
+        assert_eq!(plain.remaining_bits(), 0);
+        let q = report.tree.find_by_path("codes.quotient").unwrap();
+        assert_eq!(q.coding, BitCoding::Unary);
+        assert_eq!(q.span.start, BitPos::from_byte(0));
+        assert_eq!(q.span.end, BitPos::new(0, 5));
+        let first = &report.tree.nodes[q.id.index() + 1];
+        assert_eq!(first.span.start, q.span.end);
+        assert_eq!(first.coding, BitCoding::SignedRice(3));
+        assert_eq!(first.value, SyntaxValue::Int(19));
+        assert_eq!(first.span.end, BitPos::new(1, 5));
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(1, 4)),
+            BitHit::Node(first.id)
+        );
+        let last = &report.tree.nodes[first.id.index() + 1];
+        assert_eq!(last.span.start, first.span.end);
+        assert_eq!(last.span.end, BitPos::from_byte(2));
+        assert_eq!(last.value, SyntaxValue::Int(1));
+        assert!(report.tree.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn rice_distinguishes_an_excessive_quotient_from_a_cut_remainder() {
+        use crate::BitRead;
+        let f = IntegerCodes::F;
+        for (byte, k, status, end) in [
+            (0, 0, NodeStatus::Truncated, 8),
+            (1, 1, NodeStatus::Truncated, 8),
+            (0, 31, NodeStatus::Invalid, 2),
+            (255, 32, NodeStatus::Invalid, 0),
+        ] {
+            let mut cursor =
+                InspectByteReader::new_root(IntegerCodes::SCHEMA.root, Bytes::from(vec![byte]));
+            let parsed = cursor.msb_fields::<1, _, _, WireCodecError, _>(f.codes, |b| {
+                b.signed_rice(f.residual, k)
+            });
+            let report = cursor.finish(parsed);
+            let node = report.tree.find_by_path("codes.residual").unwrap();
+            assert_eq!(node.status, status);
+            assert_eq!(node.span.effective_bits, end);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            let mut reader = OwnedMsbBitReader::new([byte]);
+            let plain = reader.read_signed_rice(k).unwrap_err();
+            assert_eq!(plain.to_string(), report.parsed.unwrap_err().to_string());
+            assert_eq!(reader.remaining_bits(), 8 - end as usize);
+        }
+        for (last, value) in [(0x80, i32::MIN), (0x00, i32::MAX)] {
+            let mut b = OwnedMsbBitReader::new([0x7f, 0xff, 0xff, 0xff, last]);
+            assert_eq!(b.read_signed_rice(31).unwrap(), value);
+            assert_eq!(b.remaining_bits(), 7);
+        }
+    }
+
+    #[test]
+    fn unary_msb_scanner_and_fallback_stop_on_the_same_bit() {
+        use crate::{BitRead, MsbBitReader};
+        for byte in 0..=u8::MAX {
+            let raw = [byte, 0, byte.reverse_bits()];
+            for skip in 0usize..8 {
+                for limit in [0, 1, 7, 8, 15, 23, u32::MAX] {
+                    let mut owned = OwnedMsbBitReader::new(raw);
+                    let mut borrowed = MsbBitReader::new(&raw);
+                    let mut simple = MsbBitReader::new(&raw);
+                    owned.skip_bits(skip as u32).unwrap();
+                    borrowed.skip_bits(skip as u32).unwrap();
+                    simple.skip_bits(skip as u32).unwrap();
+                    let expected = BitReadCursor::new(&mut simple).read_unary(limit);
+                    let expect = expected.as_ref().map_err(|e| e.to_string());
+                    let a = borrowed.read_unary(limit);
+                    let b = owned.read_unary(limit);
+                    assert_eq!(a.as_ref().map_err(|e| e.to_string()), expect);
+                    assert_eq!(b.as_ref().map_err(|e| e.to_string()), expect);
+                    assert_eq!(borrowed.remaining_bits(), simple.remaining_bits());
+                    assert_eq!(owned.remaining_bits(), simple.remaining_bits());
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_owned_msb_bit_reader_read_bytes_vec_aligned_unaligned_and_eof() {
         use crate::bit_reader::BitRead;
