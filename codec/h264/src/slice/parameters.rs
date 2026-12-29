@@ -112,6 +112,39 @@ fn parameter_reader(body: &[u8]) -> H264CodecResult<OwnedRbspBitReader<&[u8]>> {
 }
 
 impl Sps {
+    // H.264 §7.4.2.1.1. Keep absence observable on the SPS itself, but
+    // interpret an omitted chroma_format_idc as 1 everywhere a PPS uses it.
+    fn pps_chroma_format(&self) -> ChromaFormatIdc {
+        self.get_chroma_format_idc()
+            .unwrap_or(ChromaFormatIdc::Chroma420)
+    }
+
+    // Annex A.2 constrains activated parameter sets. Check only the tools
+    // signalled by this PPS when carrying it into another AVC profile.
+    // This does not validate the sequence or activate a picture on receipt.
+    fn allows_pps_tools(&self, p: &Pps) -> bool {
+        const BASELINE: u8 = 66;
+        const EXTENDED: u8 = 88;
+        const CAVLC_444_INTRA: u8 = 44;
+
+        if p.more_data.is_some() && self.profile_idc_related.is_none() {
+            return false;
+        }
+        if (p.num_slice_groups_minus1 != 0 || p.redundant_pic_cnt_present_flag)
+            && (self.constraint_set1_flag || !matches!(self.profile_idc, BASELINE | EXTENDED))
+        {
+            return false;
+        }
+        let baseline = self.profile_idc == BASELINE || self.constraint_set0_flag;
+        if baseline && (p.weighted_pred_flag || p.weighted_bipred_idc != 0) {
+            return false;
+        }
+        let cavlc_only = baseline
+            || self.constraint_set2_flag
+            || matches!(self.profile_idc, EXTENDED | CAVLC_444_INTRA);
+        !cavlc_only || !p.entropy_coding_mode_flag
+    }
+
     /// Read a complete sequence parameter set body without the NAL header.
     /// Apply the same checks used before committing an in-band update.
     pub fn from_complete_ebsp(body: &[u8]) -> H264CodecResult<Self> {
@@ -220,14 +253,23 @@ impl AvcParameterSets {
             if bytes.as_ref() == body {
                 return ParameterEffect::Unchanged(key);
             }
-            let chroma_changed = previous.get_chroma_format_idc() != sps.get_chroma_format_idc();
-            if chroma_changed
-                || previous.pic_width_in_mbs_minus1 != sps.pic_width_in_mbs_minus1
-                || previous.pic_height_in_map_units_minus1 != sps.pic_height_in_map_units_minus1
-            {
+            // §7.4.1.2.1: replacing an SPS is not a new PPS declaration.
+            // Keep the cached parse only for the same effective chroma, and
+            // recheck the map units and luma QP range against the new SPS.
+            let same_chroma = previous.pps_chroma_format() == sps.pps_chroma_format();
+            let profile_changed = previous.profile_idc != sps.profile_idc
+                || previous.constraint_set0_flag != sps.constraint_set0_flag
+                || previous.constraint_set1_flag != sps.constraint_set1_flag
+                || previous.constraint_set2_flag != sps.constraint_set2_flag;
+            let compatible = |p: &Pps| {
+                p.seq_parameter_set_id != id
+                    || (same_chroma
+                        && valid_pps(p, &sps)
+                        && (!profile_changed || sps.allows_pps_tools(p)))
+            };
+            if self.pictures.values().any(|(_, p)| !compatible(p)) {
                 Arc::make_mut(&mut self.pictures).retain(|&pps_id, (_, p)| {
-                    let keep =
-                        p.seq_parameter_set_id != id || (!chroma_changed && p.groups_fit(&sps));
+                    let keep = compatible(p);
                     if !keep {
                         emit(ParameterEffect::Invalidated(ParameterKey::new(
                             ParameterKind::Pps,
@@ -286,10 +328,7 @@ impl AvcParameterSets {
     /// Look up the SPS referenced by a PPS EBSP, excluding its NAL header.
     pub(crate) fn pps_chroma(&self, body: &[u8]) -> Option<ChromaFormatIdc> {
         let (_, s) = self.sequences.get(&pps_sps_id(body).ok()?)?;
-        Some(
-            s.get_chroma_format_idc()
-                .unwrap_or(ChromaFormatIdc::Chroma420),
-        )
+        Some(s.pps_chroma_format())
     }
 
     /// Observe one complete NAL including its one-byte header. No Annex B
@@ -432,10 +471,7 @@ impl AvcParameterSets {
             .sequences
             .get(&sps_id)
             .ok_or(H264CodecError::MissingSps { id: sps_id })?;
-        let chroma = sps
-            .get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420);
-        let p = Pps::decode_bits_with_cursor(chroma, &mut c)?;
+        let p = Pps::decode_bits_with_cursor(sps.pps_chroma_format(), &mut c)?;
         check_trailing_bits(&mut c)?;
         if !valid_pps(&p, sps) {
             return Err(H264CodecError::ParameterField { field: "pps" });

@@ -494,7 +494,7 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
         9
     );
 
-    // A new SPS chroma format changes how scaling lists in the PPS are read.
+    // The table conservatively drops cached PPS parses on a real format change.
     s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;
     let mut effects = Vec::new();
     active.update_from_avcc_with(&avcc(&s, &p), |ordinal, effect| {
@@ -515,6 +515,219 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
     assert!(active.decoder_ebsp(0).is_none());
     assert!(active.decoder_ebsp(9).is_some());
     assert!(initial.decoder_ebsp(0).is_some());
+}
+
+const CAVLC: &[u8] = include_bytes!("../../../../analyzer/decode/tests/avc_cavlc.h264");
+// #890: High, SPS 0, explicit 8-bit 4:2:0, same 64×64 map as CAVLC.
+const HIGH_420: &[u8] = &[
+    0x67, 0x64, 0x00, 0x0a, 0xac, 0xb4, 0x21, 0x34, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00,
+    0x06, 0x41, 0xe2, 0x44, 0xd4,
+];
+
+fn first_nals<const N: usize>(data: &[u8]) -> [&[u8]; N] {
+    let mut ranges = wire_codec::nalu::find_annexb_nalu_ranges(data);
+    std::array::from_fn(|_| &data[ranges.next().unwrap().1])
+}
+
+fn observe_effects(sets: &mut AvcParameterSets, nal: &NalUnit) -> Vec<ParameterEffect> {
+    let mut effects = Vec::new();
+    let changed = sets.try_observe_with(nal, |e| effects.push(e)).unwrap();
+    assert_eq!(changed, effects.iter().any(|e| e.changed()));
+    effects
+}
+
+const INSTALLED_SPS_0: ParameterEffect =
+    ParameterEffect::Installed(ParameterKey::new(ParameterKind::Sps, 0));
+const PPS_0: ParameterKey = ParameterKey::new(ParameterKind::Pps, 0);
+const INVALIDATED_PPS_0: ParameterEffect = ParameterEffect::Invalidated(PPS_0);
+
+#[test]
+fn sps_replacement_preserves_the_original_pps_across_implicit_and_explicit_420() {
+    let [baseline, pps, idr] = first_nals(CAVLC);
+    let pps = NalUnit::decode_exact(pps).unwrap();
+    for (first, next) in [(baseline, HIGH_420), (HIGH_420, baseline)] {
+        let mut sets = AvcParameterSets::default();
+        assert_eq!(
+            observe_effects(&mut sets, &NalUnit::decode_exact(first).unwrap()),
+            [INSTALLED_SPS_0]
+        );
+        assert_eq!(
+            observe_effects(&mut sets, &pps),
+            [ParameterEffect::Installed(PPS_0)]
+        );
+        let original = sets.clone();
+        let (slice, old) = original.parse_slice(idr).unwrap();
+        assert_eq!(slice.idr_pic_id, Some(0));
+
+        let replacement = NalUnit::decode_exact(next).unwrap();
+        assert_eq!(observe_effects(&mut sets, &replacement), [INSTALLED_SPS_0]);
+        assert!(Arc::ptr_eq(&original.pictures, &sets.pictures));
+        assert_eq!(
+            original.decoder_ebsp(0),
+            Some((&first[1..], pps.body.as_ref()))
+        );
+        assert_eq!(sets.decoder_ebsp(0), Some((&next[1..], pps.body.as_ref())));
+        let (second, new) = sets.parse_slice(idr).unwrap();
+        assert_eq!(slice, second);
+        assert_ne!(old.get_chroma_format_idc(), new.get_chroma_format_idc());
+        assert_eq!(sets.pps_chroma(&pps.body), Some(ChromaFormatIdc::Chroma420));
+        let report = NalUnit::inspect_slice_with(idr, &sets);
+        assert!(report.tree.diagnostics.is_empty());
+        assert_eq!(report.parsed.unwrap(), NalUnit::decode_exact(idr).unwrap());
+        assert_eq!(
+            sets.decoder_record(None)
+                .unwrap()
+                .unwrap()
+                .avc_profile_indication,
+            next[1]
+        );
+
+        // An incremental avcC with just the new SPS has the same effect.
+        let update = AvcDecoderConfigurationRecord::try_from_parameter_sets(
+            next[1..4].try_into().unwrap(),
+            std::slice::from_ref(new),
+            &[],
+        )
+        .unwrap();
+        let mut from_record = original.clone();
+        let mut effects = Vec::new();
+        from_record.update_from_avcc_with(&update, |i, e| effects.push((i, e)));
+        assert_eq!(effects, [(0, INSTALLED_SPS_0)]);
+        assert!(Arc::ptr_eq(&original.pictures, &from_record.pictures));
+        assert_eq!(from_record.decoder_ebsp(0), sets.decoder_ebsp(0));
+
+        // Only a physical PPS repeat is an unchanged declaration.
+        assert_eq!(
+            observe_effects(&mut sets, &pps),
+            [ParameterEffect::Unchanged(PPS_0)]
+        );
+    }
+}
+
+#[test]
+fn sps_replacement_checks_the_referenced_profile_and_leaves_other_ids_alone() {
+    let [baseline, cavlc] = first_nals(CAVLC);
+    let [main, cabac] = first_nals(include_bytes!(
+        "../../../../analyzer/decode/tests/avc_cabac.h264"
+    ));
+    let [high_422] = first_nals(include_bytes!("../../tests/fixtures/422-cavlc.264"));
+    let (mut other_sps, mut other_pps) = params();
+    other_sps.seq_parameter_set_id = 1;
+    other_pps.seq_parameter_set_id = 1;
+    other_pps.pic_parameter_set_id = 9;
+    let other = AvcParameterSets::from_avcc(&avcc(&other_sps, &other_pps));
+    for (pps, next, keep) in [
+        (cabac, main, true),
+        (cabac, baseline, false),
+        (PPS, main, false), // Main allows CABAC but forbids the PPS extension.
+        (cavlc, high_422, false),
+    ] {
+        let mut sets = other.clone();
+        assert!(sets.observe_bytes(Bytes::from_static(HIGH_420)));
+        assert!(sets.observe_bytes(Bytes::from_static(pps)));
+        let effects = observe_effects(&mut sets, &NalUnit::decode_exact(next).unwrap());
+        if keep {
+            assert_eq!(effects, [INSTALLED_SPS_0]);
+            assert_eq!(sets.decoder_ebsp(0), Some((&next[1..], &pps[1..])));
+        } else {
+            assert_eq!(effects, [INVALIDATED_PPS_0, INSTALLED_SPS_0]);
+            assert!(sets.decoder_ebsp(0).is_none());
+        }
+        assert_eq!(sets.decoder_ebsp(9), other.decoder_ebsp(9));
+    }
+}
+
+#[test]
+fn sps_replacement_rechecks_luma_qp_at_the_new_bit_depth() {
+    let [high10] = first_nals(include_bytes!("../../tests/fixtures/high10-cavlc.264"));
+    let mut sets = AvcParameterSets::default();
+    assert!(sets.observe_bytes(Bytes::from_static(high10)));
+    let (_, mut pps) = params();
+    // §7.4.2.2: both fit at 10 bits, only -26 still fits at 8 bits.
+    for (id, qp) in [(0, -27), (1, -26)] {
+        pps.pic_parameter_set_id = id;
+        pps.pic_init_qp_minus26 = qp;
+        assert!(sets.try_observe(&NalUnit::from(&pps)).unwrap());
+    }
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::decode_exact(HIGH_420).unwrap()),
+        [INVALIDATED_PPS_0, INSTALLED_SPS_0]
+    );
+    assert!(sets.decoder_ebsp(0).is_none());
+    assert!(sets.decoder_ebsp(1).is_some());
+}
+
+#[test]
+fn sps_replacement_rechecks_fmo_against_the_map_grid_and_profile() {
+    // JM 19 Baseline 4×4 map units. Type 6 only needs the same count.
+    // Type 2's second rectangle spans addresses 5..=11: columns 1..=3
+    // at width 4, but invalid columns 5..=3 at width 8 (§7.4.2.2).
+    let [sps, map] = first_nals(include_bytes!("../../tests/fixtures/fmo-6.264"));
+    let [_, rects] = first_nals(include_bytes!("../../tests/fixtures/fmo-2.264"));
+    let mut sets = AvcParameterSets::default();
+    assert!(sets.observe_bytes(Bytes::from_static(sps)));
+    assert!(sets.observe_bytes(Bytes::from_static(map)));
+    let [constrained_baseline] = first_nals(CAVLC);
+    for next in [constrained_baseline, HIGH_420] {
+        assert_eq!(
+            observe_effects(&mut sets.clone(), &NalUnit::decode_exact(next).unwrap()),
+            [INVALIDATED_PPS_0, INSTALLED_SPS_0]
+        );
+    }
+
+    let mut rectangles = Pps::try_from((
+        ChromaFormatIdc::Chroma420,
+        &NalUnit::decode_exact(rects).unwrap(),
+    ))
+    .unwrap();
+    rectangles.pic_parameter_set_id = 1;
+    assert!(sets.try_observe(&NalUnit::from(&rectangles)).unwrap());
+    let mut resized = Sps::from_complete_ebsp(&sps[1..]).unwrap();
+    resized.pic_width_in_mbs_minus1 = 7;
+    resized.pic_height_in_map_units_minus1 = 1;
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::from(&resized)),
+        [
+            ParameterEffect::Invalidated(ParameterKey::new(ParameterKind::Pps, 1)),
+            INSTALLED_SPS_0
+        ]
+    );
+    assert_eq!(sets.decoder_ebsp(0).unwrap().1, &map[1..]);
+    resized.pic_height_in_map_units_minus1 = 2;
+    assert_eq!(
+        observe_effects(&mut sets, &NalUnit::from(&resized)),
+        [INVALIDATED_PPS_0, INSTALLED_SPS_0]
+    );
+    assert!(sets.decoder_record(None).unwrap().is_none());
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn sps_replacement_decodes_the_next_idr_without_repeating_the_pps() {
+    use crate::decode::{Capture, Decoder, Slice};
+
+    // §7.4.3: separate the two identical IDRs in #890 by the source P
+    // picture, since consecutive IDR access units must differ in idr_pic_id.
+    let [baseline, pps, idr, predicted] = first_nals(CAVLC);
+    for (first, next) in [(baseline, HIGH_420), (HIGH_420, baseline)] {
+        let mut sets = AvcParameterSets::default();
+        let mut decoder = Decoder::default();
+        let mut decode = |id, nal, parameters| {
+            decoder
+                .decode(id, &[Slice { nal, parameters }], Capture::default(), || {
+                    false
+                })
+                .unwrap()
+                .pixels
+        };
+        assert!(sets.observe_bytes(Bytes::from_static(first)));
+        assert!(sets.observe_bytes(Bytes::from_static(pps)));
+        let original = sets.clone();
+        let pixels = decode(0, idr, &original);
+        assert_ne!(pixels, decode(1, predicted, &original));
+        assert!(sets.observe_bytes(Bytes::from_static(next)));
+        assert_eq!(pixels, decode(2, idr, &sets));
+    }
 }
 
 #[test]
