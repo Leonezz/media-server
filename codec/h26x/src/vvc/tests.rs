@@ -11,6 +11,7 @@ mod multiview;
 mod object_mask;
 mod omni;
 mod source_timing;
+mod text_description;
 
 use std::collections::VecDeque;
 

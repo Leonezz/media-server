@@ -53,6 +53,9 @@ pub use vvc::prefix::{
     VvcPhaseIndication, VvcPictureStructure, VvcSampleAspectRatio, VvcShutterDuration,
     VvcShutterInterval, VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
+pub use vvc::text_description::{
+    VvcDescriptionString, VvcTextContent, VvcTextDescriptionInfo, VvcTextPurpose, VvcTextStrings,
+};
 pub use vvc::{
     VvcAuxiliaryId, VvcLayerRole, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo,
     VvcSdiLayer,

@@ -278,11 +278,11 @@ impl BitRead for PrefixReader<'_> {
 impl BitCursor for PrefixReader<'_> {}
 
 impl super::text::TextCursor for PrefixReader<'_> {
-    fn sei_text(
+    fn sei_text<T: super::text::TextField>(
         &mut self,
         _: wire_codec::FieldSpec,
-        text: super::text::Text,
-    ) -> WireCodecResult<Box<str>> {
+        text: T,
+    ) -> WireCodecResult<T::Value> {
         self.element(|b| text.read(b))
     }
 }
@@ -359,6 +359,9 @@ fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
         }
         VvcPayloadSyntax::AnnotatedRegions => super::VvcAnnotatedRegions::decode(&mut b).map(drop),
         VvcPayloadSyntax::ObjectMaskInfo => super::VvcObjectMaskInfo::decode(&mut b).map(drop),
+        VvcPayloadSyntax::TextDescriptionInfo => {
+            super::VvcTextDescriptionInfo::decode(&mut b, 0).map(drop)
+        }
         VvcPayloadSyntax::PrefixIndication => indication_prefix(&mut b),
         VvcPayloadSyntax::ScalableNesting(_) => nesting_prefix(&mut b, data),
         VvcPayloadSyntax::DecodingUnitInfo => match super::VvcDecodingUnitInfo::index(&mut b) {

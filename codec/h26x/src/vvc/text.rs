@@ -38,10 +38,16 @@ impl Text {
         }
         b.sei_text(field, self)
     }
+}
 
-    // st(v) is one element, including the NUL. D.9 prefix indications
-    // cannot stop in the middle of the string.
-    pub(super) fn read(self, b: &mut impl BitRead) -> WireCodecResult<Box<str>> {
+impl TextField for Text {
+    type Value = Box<str>;
+
+    fn retained(value: &Self::Value) -> Option<&str> {
+        Some(value)
+    }
+
+    fn read(self, b: &mut impl BitRead) -> WireCodecResult<Self::Value> {
         let mut bytes = [0; MAX_TEXT_BYTES];
         for len in 0..=MAX_TEXT_BYTES {
             let byte = b.read_u8(8)?;
@@ -73,16 +79,36 @@ impl Text {
     }
 }
 
+// st(v) is one element, including the NUL. D.9 prefix indications
+// cannot stop in the middle of a string, even after detail omission.
+pub(super) trait TextField {
+    type Value;
+    fn read(self, b: &mut impl BitRead) -> WireCodecResult<Self::Value>;
+    fn retained(value: &Self::Value) -> Option<&str>;
+}
+
 pub(super) trait TextCursor: BitCursor {
-    fn sei_text(&mut self, field: FieldSpec, text: Text) -> WireCodecResult<Box<str>>;
+    fn sei_text<T: TextField>(&mut self, field: FieldSpec, text: T) -> WireCodecResult<T::Value>;
 }
 
 impl TextCursor for SeiReader<'_> {
-    fn sei_text(&mut self, field: FieldSpec, text: Text) -> WireCodecResult<Box<str>> {
+    fn sei_text<T: TextField>(&mut self, field: FieldSpec, text: T) -> WireCodecResult<T::Value> {
         self.byte_field(
             field,
             |b| text.read(b),
-            |s, _| (SyntaxValue::Text(s.to_string().into()), None),
+            |s, span| {
+                if let Some(text) = T::retained(s) {
+                    (SyntaxValue::Text(text.to_owned().into()), None)
+                } else {
+                    (
+                        SyntaxValue::BytesRange {
+                            start: span.start.byte,
+                            len: span.byte_range().len() as u32,
+                        },
+                        Some("UTF-8 validated, text omitted by detail budget".into()),
+                    )
+                }
+            },
         )
     }
 }

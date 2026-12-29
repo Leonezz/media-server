@@ -66,8 +66,10 @@ pub use source_timing::{
     VvcSourceCharacteristic, VvcSourceIntervals, VvcSourcePictureTiming, VvcSourceSublayer,
 };
 mod text;
+pub(super) mod text_description;
 pub use nesting::{Timing as VvcSeiTiming, VvcScalableNesting};
 pub use repetition::{VvcDependentRap, VvcDisplayUpdate, VvcNestingTargets, VvcSeiTimingGroup};
+use text_description::VvcTextDescriptionInfo;
 pub(super) mod prefix;
 pub use hash::{VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes};
 use prefix::*;
@@ -264,8 +266,15 @@ impl VvcSeiMessages {
         }
         let mut interpreted_bits = 0;
         let mut data = SeiData::Opaque;
+        let retain = self.omitted_messages == 0 && self.messages.len() < MAX_SEI_MESSAGES;
         let result = payload(c, header, false, |b, h| {
-            let parsed = syntax.decode(b, h, nal_layer_id, state.timing);
+            let parsed = syntax.decode(
+                b,
+                h,
+                nal_layer_id,
+                state.timing,
+                if retain { state.budget } else { 0 },
+            );
             interpreted_bits = b.logical_bits_read() - start;
             let (value, remainder) = parsed?;
             data = value;
@@ -320,7 +329,7 @@ impl VvcSeiMessages {
             }
             _ => false,
         };
-        let remaining = (self.omitted_messages == 0 && self.messages.len() < MAX_SEI_MESSAGES)
+        let remaining = retain
             .then(|| state.budget.checked_sub(detail_bytes(&data)))
             .flatten();
         self.record_pu_payloads(header, start / 8, &mut data, remaining.is_none());
@@ -402,6 +411,7 @@ pub enum VvcSeiPayload {
     SourcePictureTimingInfo(Option<VvcSourcePictureTiming>),
     /// None cancels the previously persistent modality information.
     ModalityInfo(Option<VvcModalityInfo>),
+    TextDescriptionInfo(VvcTextDescriptionInfo),
     ExtendedDrap(VvcExtendedDrap),
     ScalabilityDimensionInfo(VvcScalabilityDimensionInfo),
     PhaseIndication(VvcPhaseIndication),
@@ -454,6 +464,7 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => mvp.view_position.len(),
         SeiData::Codec(VvcSeiPayload::AnnotatedRegions(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(Some(info))) => info.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(info)) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
@@ -626,7 +637,7 @@ impl VvcSei {
             (_, 215) => return VvcPayloadSyntax::EncoderOptimizationInfo,
             (Prefix, 216) => return VvcPayloadSyntax::SourcePictureTimingInfo,
             (_, 217) => return VvcPayloadSyntax::ObjectMaskInfo,
-            (Prefix, 219) => "text_description",
+            (Prefix, 219) => return VvcPayloadSyntax::TextDescriptionInfo,
             (Prefix, 220) => "digitally_signed_content_initialization",
             (_, 221) => "digitally_signed_content_selection",
             (Suffix, 222) => "digitally_signed_content_verification",
@@ -643,6 +654,7 @@ impl VvcSei {
 #[derive(Clone, Copy)]
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
+    TextDescriptionInfo,
     EncoderOptimizationInfo,
     SourcePictureTimingInfo,
     FilmGrainCharacteristics,
@@ -668,6 +680,7 @@ impl VvcPayloadSyntax {
     fn label(self) -> &'static str {
         match self {
             Self::Prefix(syntax) => syntax.label(),
+            Self::TextDescriptionInfo => VvcTextDescriptionInfo::SCHEMA.name(),
             Self::EncoderOptimizationInfo => VvcEncoderOptimizationInfo::SCHEMA.name(),
             Self::SourcePictureTimingInfo => VvcSourcePictureTiming::SCHEMA.name(),
             Self::FilmGrainCharacteristics => VvcFilmGrainCharacteristics::SCHEMA.name(),
@@ -696,6 +709,7 @@ impl VvcPayloadSyntax {
         header: SeiPayload,
         nal_layer_id: Option<u8>,
         timing: Option<picture_timing::Lookup<'_>>,
+        detail_budget: usize,
     ) -> WireCodecResult<(SeiData<VvcSeiPayload>, SeiRemainder)> {
         use SeiRemainder::{Extension, Opaque};
         Ok(match self {
@@ -708,6 +722,14 @@ impl VvcPayloadSyntax {
                 };
                 (SeiData::Codec(value), tail)
             }
+            Self::TextDescriptionInfo => (
+                SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(
+                    c.scope(VvcTextDescriptionInfo::SCHEMA.root, |b| {
+                        VvcTextDescriptionInfo::decode(b, detail_budget)
+                    })?,
+                )),
+                Extension,
+            ),
             Self::EncoderOptimizationInfo => (
                 SeiData::Codec(VvcSeiPayload::EncoderOptimizationInfo(c.scope(
                     VvcEncoderOptimizationInfo::SCHEMA.root,
