@@ -580,15 +580,16 @@ impl InbandAvcParameterSets {
         base: Option<&AvcDecoderConfigurationRecord>,
         nal_units: &[NalUnit],
     ) -> CodecCommonResult<Option<AvcDecoderConfigurationRecord>> {
-        self.observe_with(base, nal_units, |_| {})
+        self.observe_with(base, nal_units, |_| {}, Ok)
     }
 
-    fn observe_with(
+    fn observe_with<T>(
         &mut self,
         base: Option<&AvcDecoderConfigurationRecord>,
         nal_units: &[NalUnit],
         mut emit: impl FnMut(ParameterEvent<'_>),
-    ) -> CodecCommonResult<Option<AvcDecoderConfigurationRecord>> {
+        finish_record: impl FnOnce(AvcDecoderConfigurationRecord) -> CodecCommonResult<T>,
+    ) -> CodecCommonResult<Option<T>> {
         if !self.needs_update(nal_units) {
             return Ok(None);
         }
@@ -623,6 +624,9 @@ impl InbandAvcParameterSets {
                 sets: ParameterSetsRef::Avc(&staged),
             });
         }
+        // The VideoConfig caller must also validate the assembled record
+        // before either the current picture or its delayed updates commit.
+        let next = next.map(finish_record).transpose()?;
         self.sets = staged;
         self.pending = pending;
         Ok(next)
@@ -738,29 +742,41 @@ impl InbandParameterSets {
         self.observe_with(base, unit, |_| {})
     }
 
-    /// Observe the same candidate changes used for decoder configuration.
-    /// The caller commits the candidate and its events together on success.
+    /// Events describe candidate changes in application order. On error the
+    /// tables and pending flag are unchanged and the caller must discard the
+    /// events. A successful call can commit changes even if it returns `None`.
     pub fn observe_with(
         &mut self,
         base: &VideoConfig,
         unit: &VideoFrameUnit,
         mut emit: impl FnMut(ParameterEvent<'_>),
     ) -> CodecCommonResult<Option<VideoConfig>> {
-        let next = match (&mut self.0, base, unit) {
+        match (&mut self.0, base, unit) {
             (Sets::Avc(sets), VideoConfig::H264(c), VideoFrameUnit::H264 { nal_units }) => {
                 let record = c
                     .avc_decoder_configuration_record
                     .as_ref()
                     .ok_or(InvalidParameterSets("missing avcC"))?;
-                sets.observe_with(Some(record), nal_units, emit)?
-                    .map(VideoConfig::from)
+                sets.observe_with(Some(record), nal_units, emit, |record| {
+                    let next = VideoConfig::from(record);
+                    next.validate_parameter_sets()?;
+                    Ok(next)
+                })
             }
             (
                 Sets::Hevc { sets, pending },
                 VideoConfig::Hevc(c),
                 VideoFrameUnit::Hevc { nal_units },
             ) => {
-                let mut changed = std::mem::take(pending);
+                if !*pending
+                    && !nal_units
+                        .iter()
+                        .any(|n| n.header.nal_unit_type.is_parameter_set())
+                {
+                    return Ok(None);
+                }
+                let mut staged = sets.clone();
+                let mut changed = *pending;
                 let (prefix, tail) = nal_units.split_at(
                     nal_units
                         .iter()
@@ -768,7 +784,7 @@ impl InbandParameterSets {
                         .unwrap_or(nal_units.len()),
                 );
                 for (ordinal, n) in prefix.iter().enumerate() {
-                    changed |= sets.observe_with(n, |effect| {
+                    changed |= staged.observe_with(n, |effect| {
                         emit(ParameterEvent::Change {
                             phase: ParameterPhase::Prefix,
                             ordinal,
@@ -781,20 +797,21 @@ impl InbandParameterSets {
                         .hvcc
                         .as_ref()
                         .ok_or(InvalidParameterSets("missing hvcC"))?;
-                    let next = sets
+                    let next = staged
                         .decoder_record(record)?
                         .map(VideoConfig::try_from)
                         .transpose()?;
                     emit(ParameterEvent::Snapshot {
                         phase: ParameterPhase::Prefix,
-                        sets: ParameterSetsRef::Hevc(sets),
+                        sets: ParameterSetsRef::Hevc(&staged),
                     });
                     next
                 } else {
                     None
                 };
+                let mut deferred = false;
                 for (index, n) in tail.iter().enumerate() {
-                    *pending |= sets.observe_with(n, |effect| {
+                    deferred |= staged.observe_with(n, |effect| {
                         emit(ParameterEvent::Change {
                             phase: ParameterPhase::Tail,
                             ordinal: prefix.len() + index,
@@ -802,19 +819,258 @@ impl InbandParameterSets {
                         })
                     });
                 }
-                if *pending {
+                if deferred {
                     emit(ParameterEvent::Snapshot {
                         phase: ParameterPhase::Tail,
-                        sets: ParameterSetsRef::Hevc(sets),
+                        sets: ParameterSetsRef::Hevc(&staged),
                     });
                 }
-                next
+                *sets = staged;
+                *pending = deferred;
+                Ok(next)
             }
-            _ => return Err(InvalidParameterSets("parameter set codec mismatch")),
-        };
-        if let Some(VideoConfig::H264(config)) = &next {
-            config.validate_parameter_sets()?;
+            _ => Err(InvalidParameterSets("parameter set codec mismatch")),
         }
-        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use codec_h26x::{ParameterKey, ParameterKind};
+    use codec_h264::{pps::Pps, sps::Sps, sps::chroma_format_idc::ChromaFormatIdc};
+    use yams_diagnostics::find_source;
+
+    use super::super::tests::{avc_pair, hevc_recovery};
+    use super::*;
+    use ParameterPhase::{Prefix, Tail};
+
+    const PPS: ParameterKey = ParameterKey::new(ParameterKind::Pps, 0);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Candidate {
+        Change(ParameterPhase, usize, ParameterEffect),
+        // The encoded PPS 0 visible at this boundary, before any later replacement.
+        Snapshot(ParameterPhase, Bytes),
+    }
+
+    fn capture(event: ParameterEvent<'_>) -> Candidate {
+        match event {
+            ParameterEvent::Change {
+                phase,
+                ordinal,
+                effect,
+            } => Candidate::Change(phase, ordinal, effect),
+            ParameterEvent::Snapshot { phase, sets } => Candidate::Snapshot(
+                phase,
+                match sets {
+                    ParameterSetsRef::Avc(s) => {
+                        Bytes::copy_from_slice(s.decoder_ebsp(0).unwrap().1)
+                    }
+                    ParameterSetsRef::Hevc(s) => {
+                        s.decoder_parameters(0).unwrap().pps.payload.clone()
+                    }
+                },
+            ),
+        }
+    }
+
+    fn assert_state(actual: &InbandParameterSets, expected: &InbandParameterSets) {
+        match (&actual.0, &expected.0) {
+            (
+                Sets::Hevc { sets, pending },
+                Sets::Hevc {
+                    sets: original,
+                    pending: delayed,
+                },
+            ) => {
+                assert!(sets == original, "HEVC parameter slots differ");
+                assert_eq!(pending, delayed);
+            }
+            (Sets::Avc(a), Sets::Avc(b)) => {
+                assert_eq!(a.sets.annex_b(), b.sets.annex_b());
+                assert_eq!(a.pending, b.pending);
+            }
+            _ => panic!("changed codec"),
+        }
+    }
+
+    fn check_retry(
+        mut control: InbandParameterSets,
+        base: &VideoConfig,
+        broken: &VideoConfig,
+        sample: &VideoFrameUnit,
+        check_error: impl Fn(&CodecCommonError),
+        candidates: &[Candidate],
+    ) -> InbandParameterSets {
+        let mut observed = control.clone();
+        let mut plain = control.clone();
+        let mut attempted = Vec::new();
+        check_error(
+            &observed
+                .observe_with(broken, sample, |e| attempted.push(capture(e)))
+                .unwrap_err(),
+        );
+        check_error(&plain.observe(broken, sample).unwrap_err());
+        assert_eq!(attempted, candidates);
+        assert_state(&observed, &control);
+        assert_state(&plain, &control);
+
+        let mut expected = Vec::new();
+        let mut retried = Vec::new();
+        let config = control
+            .observe_with(base, sample, |e| expected.push(capture(e)))
+            .unwrap()
+            .unwrap();
+        let actual = observed
+            .observe_with(base, sample, |e| retried.push(capture(e)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried, expected);
+        assert!(actual.same_decoder_config(&config));
+        assert!(
+            plain
+                .observe(base, sample)
+                .unwrap()
+                .unwrap()
+                .same_decoder_config(&config)
+        );
+        assert_state(&observed, &control);
+        assert_state(&plain, &control);
+        observed
+    }
+
+    #[test]
+    fn missing_hvcc_preserves_the_delayed_recovery_for_retry() {
+        let (base, recovery, picture) = hevc_recovery();
+        let mut state = InbandParameterSets::from_config(&base).unwrap();
+        assert!(state.observe(&base, &recovery).unwrap().is_none());
+        assert!(matches!(state.0, Sets::Hevc { pending: true, .. }));
+        let mut retried = check_retry(
+            state,
+            &base,
+            &VideoConfig::from(HevcVideoConfig::default()),
+            &picture,
+            |error| assert!(matches!(error, InvalidParameterSets("missing hvcC"))),
+            &[],
+        );
+        assert!(
+            retried
+                .observe_with(&base, &picture, |_| panic!("repeated recovery"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hevc_prefix_is_retryable_after_record_merge_or_validation_fails() {
+        let (base, recovery, _) = hevc_recovery();
+        let mut state = InbandParameterSets::from_config(&base).unwrap();
+        let replacement = HevcPps {
+            output_flag_present_flag: true,
+            ..Default::default()
+        };
+        let sample = VideoFrameUnit::Hevc {
+            nal_units: vec![replacement.to_nalu()],
+        };
+        let candidate = [Candidate::Change(
+            Prefix,
+            0,
+            ParameterEffect::Installed(PPS),
+        )];
+        let VideoConfig::Hevc(config) = &base else {
+            unreachable!()
+        };
+        let mut broken = config.as_ref().clone();
+        let record = broken.hvcc.as_mut().unwrap();
+        // An SPS in the PPS array fails while merging the original slots.
+        record.arrays[1].nalus[0] = record.arrays[0].nalus[0].clone();
+        check_retry(
+            state.clone(),
+            &base,
+            &broken.into(),
+            &sample,
+            |error| {
+                assert!(matches!(error, CodecCommonError::HevcCodec(_)));
+                assert!(matches!(
+                    find_source::<HevcCodecError>(error),
+                    Some(HevcCodecError::UnexpectedNaluType {
+                        expected: HevcNaluType::PpsNut,
+                        actual: HevcNaluType::SpsNut
+                    })
+                ));
+            },
+            &candidate,
+        );
+
+        // Also exercise a replacement while a previous tail is pending.
+        assert!(state.observe(&base, &recovery).unwrap().is_none());
+        // SEI arrays survive the merge and are checked when installing the resulting hvcC.
+        let mut broken = config.as_ref().clone();
+        broken.hvcc.as_mut().unwrap().arrays[0].nal_unit_type = HevcNaluType::PrefixSeiNut;
+        check_retry(
+            state,
+            &base,
+            &broken.into(),
+            &sample,
+            |error| {
+                assert!(matches!(error, CodecCommonError::ReadHevcConfiguration(_)));
+                assert!(matches!(
+                    find_source::<HevcCodecError>(error),
+                    Some(HevcCodecError::UnexpectedNaluType {
+                        expected: HevcNaluType::PrefixSeiNut,
+                        actual: HevcNaluType::SpsNut
+                    })
+                ));
+            },
+            &candidate,
+        );
+    }
+
+    #[test]
+    fn failed_avc_validation_keeps_both_prefix_and_tail_retryable() {
+        let (sps, pps) = avc_pair();
+        let sps = Sps::try_from(&sps).unwrap();
+        let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+        let mut record = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
+        let base = VideoConfig::from(record.clone());
+        record.length_size_minus_one = 2;
+        pps.pic_init_qp_minus26 += 1;
+        let prefix = pps.try_to_nalu().unwrap();
+        pps.pic_init_qp_minus26 += 1;
+        let tail = pps.try_to_nalu().unwrap();
+        let picture = NalUnit::decode_exact(Bytes::from_static(&[0x65, 0x88])).unwrap();
+        let sample = VideoFrameUnit::H264 {
+            nal_units: vec![prefix.clone(), picture.clone(), tail.clone()],
+        };
+        let mut retried = check_retry(
+            InbandParameterSets::from_config(&base).unwrap(),
+            &base,
+            &record.into(),
+            &sample,
+            |error| {
+                assert!(matches!(error, CodecCommonError::ParseH264NaluFailed(_)));
+                assert!(matches!(
+                    find_source::<H264CodecError>(error),
+                    Some(H264CodecError::InvalidLengthSizeMinusOne(2))
+                ));
+            },
+            &[
+                Candidate::Change(Prefix, 0, ParameterEffect::Installed(PPS)),
+                Candidate::Snapshot(Prefix, prefix.body),
+                Candidate::Change(Tail, 2, ParameterEffect::Installed(PPS)),
+                Candidate::Snapshot(Tail, tail.body),
+            ],
+        );
+        let next = VideoFrameUnit::H264 {
+            nal_units: vec![picture],
+        };
+        let VideoConfig::H264(config) = retried.observe(&base, &next).unwrap().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            config.pps.unwrap().pic_init_qp_minus26,
+            pps.pic_init_qp_minus26
+        );
+        assert!(retried.observe(&base, &next).unwrap().is_none());
     }
 }
