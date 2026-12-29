@@ -18,20 +18,12 @@ use crate::decode::{
     BandEvidence, ChannelEvidence, StereoBand, WindowSequence, WindowShape, bands::Bands, huffman,
 };
 use crate::raw_data_block::{LowDelayProfile, MsMask};
+use crate::transform::TransformShape;
 
 const RESERVED_HCB: u8 = 12;
 const NOISE_HCB: u8 = 13;
 const INTENSITY_HCB2: u8 = 14;
 const INTENSITY_HCB: u8 = 15;
-
-#[derive(Clone, Copy, wire_codec::InspectLabel)]
-#[inspect(table = "aac.window_shape", spec = media_standards::ISO_14496_3_2019, clause = "4.5.2")]
-enum LcShape {
-    #[inspect(value = 0)]
-    Sine,
-    #[inspect(value = 1)]
-    KaiserBessel,
-}
 
 #[derive(Clone, Copy, wire_codec::InspectLabel)]
 #[inspect(table = "aac.ld_window_shape", spec = media_standards::ISO_14496_3_2019, clause = "4.5.2")]
@@ -75,7 +67,7 @@ struct LowDelayWindow {
 )]
 #[wire_transient(
     window_shape,
-    values = LcShape,
+    values = TransformShape,
     doc = "1-bit MDCT window shape selector (Sine or Kaiser-Bessel derived)."
 )]
 #[wire_transient(
@@ -310,7 +302,7 @@ impl WindowInfo {
         input: &mut Input<'_>,
         source: WindowSource,
     ) -> Result<Self, DecodeError> {
-        use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
+        use WindowSequence::{EightShort, OnlyLong};
         let config = input.config;
         let f = &Fields::F;
         b.scope(f.ics_info, |b| {
@@ -323,12 +315,7 @@ impl WindowInfo {
                     return Err(input.invalid(b, f.ics_reserved_bit, start, 1));
                 }
                 let sequence_start = input.pos;
-                let sequence = input.labeled(
-                    b,
-                    f.window_sequence,
-                    2,
-                    &[OnlyLong, LongStart, EightShort, LongStop],
-                )?;
+                let sequence = input.labeled(b, f.window_sequence, 2, &WindowSequence::BY_CODE)?;
                 let shape = if config.low_delay() == Some(LowDelayProfile::Ld) {
                     if sequence != OnlyLong {
                         return Err(input.invalid(b, f.window_sequence, start + 1, sequence as u8));
@@ -346,14 +333,9 @@ impl WindowInfo {
                         LdShape::LowOverlap => WindowShape::LowOverlap,
                     }
                 } else {
-                    match input.labeled(
-                        b,
-                        f.window_shape,
-                        1,
-                        &[LcShape::Sine, LcShape::KaiserBessel],
-                    )? {
-                        LcShape::Sine => WindowShape::Sine,
-                        LcShape::KaiserBessel => WindowShape::KaiserBessel,
+                    match input.labeled(b, f.window_shape, 1, &TransformShape::BY_CODE)? {
+                        TransformShape::Sine => WindowShape::Sine,
+                        TransformShape::KaiserBessel => WindowShape::KaiserBessel,
                     }
                 };
                 (sequence, shape, Some(sequence_start..input.pos))

@@ -26,6 +26,7 @@ use wire_codec::{
 };
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
+pub use crate::transform::WindowSequence;
 use crate::{
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
     raw_data_block::{AacCoreConfig, AacCoreConfigError, LowDelayProfile},
@@ -133,29 +134,6 @@ impl Diagnostic for DecodeError {
             Self::NonFinite { channel } => reason!("aac.non_finite", channel),
         })
     }
-}
-
-/// 2-bit transform window sequence selector in ics_info().
-#[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
-#[inspect(
-    rename_all = "SCREAMING_SNAKE_CASE",
-    table = "aac.window_sequence",
-    spec = media_standards::ISO_14496_3_2019,
-    clause = "4.5.2"
-)]
-pub enum WindowSequence {
-    /// Single long MDCT block (1024/960 or 512/480 samples).
-    #[inspect(value = 0)]
-    OnlyLong,
-    /// Long-to-short transition window.
-    #[inspect(value = 1)]
-    LongStart,
-    /// Eight consecutive short MDCT blocks (128 or 120 samples each).
-    #[inspect(value = 2)]
-    EightShort,
-    /// Short-to-long transition window.
-    #[inspect(value = 3)]
-    LongStop,
 }
 
 /// Effective MDCT window after interpreting window_shape for the core.

@@ -577,7 +577,9 @@ pub fn build_switching_audio_mp4(usac_first: bool) -> Bytes {
     let aac: &[&[u8]] = &[&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c], &[]];
     // Two-byte pre-roll CPE with an LPD first channel and leading FAC.
     // The enclosing access unit begins with two FD channels.
-    let usac: &[&[u8]] = &[&[0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc1, 0xff]];
+    let usac: &[&[u8]] = &[&[
+        0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc0, 0xc8, 0x00, 0x00, 0x94,
+    ]];
     let chunks = if usac_first { [usac, aac] } else { [aac, usac] };
     table.stsc.entries.clear();
     table.stco.offsets.clear();

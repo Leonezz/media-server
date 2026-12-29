@@ -1,64 +1,11 @@
-//! ISO/IEC 14496-3:2001, Annex 4.A, Tables 4.A.1–4.A.12 (also
-//! ISO/IEC 13818-7:2004 A.1–A.12). Represent the prefix codes canonically
-//! by a length histogram and a permutation of the tuple indices. Codewords
-//! are consecutive within each length, so no explicit bit patterns are needed.
+//! Spectral codebooks, ISO/IEC 14496-3 Annex 4.A, Tables 4.A.2–4.A.12.
 //! Non-canonical extension codes use the ordered representation instead.
 
 pub(super) mod ordered;
-
-pub(super) struct Book {
-    counts: &'static [u16],
-    indices: &'static [u16],
-}
-
-impl Book {
-    pub(super) const fn new(counts: &'static [u16], indices: &'static [u16]) -> Self {
-        let (mut available, mut n, mut i) = (1, 0, 0);
-        while i < counts.len() {
-            available = 2 * available - counts[i] as i32;
-            assert!(available >= 0);
-            n += counts[i] as usize;
-            i += 1;
-        }
-        assert!(available == 0 && n == indices.len() && counts.len() <= 20);
-        Self { counts, indices }
-    }
-
-    /// The first available bit is at the high end of the word.
-    pub(super) fn centered(&self, word: u32) -> (i16, u32) {
-        let (symbol, width) = self.lookup(word);
-        (symbol as i16 - (self.indices.len() / 2) as i16, width)
-    }
-
-    pub(super) fn lookup(&self, word: u32) -> (u16, u32) {
-        let (mut base, mut first) = (0usize, 0);
-        for (index, &count) in self.counts.iter().enumerate() {
-            let width = index as u32 + 1;
-            let relative = (word >> (32 - width)) - first;
-            if relative < u32::from(count) {
-                return (self.indices[base + relative as usize], width);
-            }
-            base += usize::from(count);
-            first = (first + u32::from(count)) << 1;
-        }
-        unreachable!("complete prefix code")
-    }
-}
+use crate::codebook::Book;
 
 #[rustfmt::skip]
-pub(super) static BOOKS: [Book; 12] = [
-    // Differential scalefactors
-    Book::new(&[1, 0, 1, 3, 2, 4, 3, 5, 4, 6, 6, 6, 5, 8, 4, 7, 3, 7, 46], &[
-        60, 59, 61, 58, 62, 57, 63, 56, 64, 55, 65, 66, 54, 67, 53,
-        68, 52, 69, 51, 70, 50, 49, 71, 72, 48, 73, 47, 74, 46, 76,
-        75, 77, 78, 45, 43, 44, 79, 42, 41, 80, 40, 81, 39, 82, 38,
-        83, 37, 35, 85, 33, 36, 34, 84, 32, 87, 89, 30, 31, 86, 29,
-        26, 27, 28, 24, 88, 25, 22, 23, 90, 21, 19, 3, 1, 2, 0,
-        98, 99, 100, 101, 102, 117, 97, 91, 92, 93, 94, 95, 96, 104, 111,
-        112, 113, 114, 115, 116, 110, 105, 106, 107, 108, 109, 118, 6, 8, 9,
-        10, 5, 103, 120, 119, 4, 7, 15, 16, 18, 20, 17, 11, 12, 14,
-        13,
-    ]),
+pub(super) static SPECTRAL: [Book; 11] = [
     // Spectral codebook 1
     Book::new(&[1, 0, 0, 0, 8, 0, 24, 0, 24, 8, 16], &[
         40, 67, 13, 39, 49, 41, 37, 43, 31, 58, 22, 38, 46, 34, 42,
