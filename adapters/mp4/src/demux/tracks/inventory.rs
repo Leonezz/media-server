@@ -1,19 +1,29 @@
 //! Interpret one physically located track without requiring other tracks
 //! or descriptions to be playable. The caller owns the raw index.
 use bytes::Bytes;
+use codec_aac::mpeg4_configuration::usac_specific_config::UsacConfig;
 use media_core::{
     MediaFrame,
     sample::{SamplePayload, SampleSource, SourceSpan},
 };
 use mp4_formats::boxes::{MovieBox, TrackBox};
+use std::sync::Arc;
 
 use super::{SelectedTrack, decode_description, record_spans, track_defaults};
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::TrackFragmentDefaults,
     timeline::IndexedSample,
-    track::DecodedTrackConfig,
+    track::{DecodedTrackConfig, ParsedSampleEntry},
 };
+
+/// How a local stsd slot may be read. Media uses the interpreter's state,
+/// whereas USAC supplies its checked configuration for file analysis only.
+#[derive(Debug)]
+pub enum DescriptionAccess {
+    Media,
+    Usac(Arc<UsacConfig>),
+}
 
 pub struct SampleInterpreter {
     track: SelectedTrack,
@@ -33,37 +43,43 @@ impl SampleInterpreter {
         track: &TrackBox,
         payload: &[u8],
         header_size: u64,
-    ) -> (Self, Vec<Option<Mp4AdapterError>>) {
+    ) -> (Self, Vec<Mp4AdapterResult<DescriptionAccess>>) {
         let (frag, index) = track_defaults(movie, track, true);
         let empty_keys = crate::cenc::CencKeyRing::default();
         let entry_count = track.mdia.minf.stbl.stsd.entries.len();
         let mut entries = Vec::with_capacity(entry_count);
         let mut cenc = Vec::with_capacity(entry_count);
         let mut keys = Vec::with_capacity(entry_count);
-        let mut errors = Vec::with_capacity(entry_count);
+        let mut access = Vec::with_capacity(entry_count);
         for slot in 0..entry_count {
             if let Some(grouping_type) = frag.unsupported_essential_group {
                 entries.push(None);
                 cenc.push(None);
                 keys.push(None);
-                errors.push(Some(Mp4AdapterError::UnsupportedEssentialGroup {
+                access.push(Err(Mp4AdapterError::UnsupportedEssentialGroup {
                     track_id: frag.track_id,
                     grouping_type,
                 }));
                 continue;
             }
             match decode_description(track, track.mdia.hdlr.handler_type, slot, &empty_keys) {
-                Ok((description, c, k)) => {
+                Ok((ParsedSampleEntry::Media(description), c, k)) => {
                     entries.push(Some(description));
                     cenc.push(c);
                     keys.push(k);
-                    errors.push(None);
+                    access.push(Ok(DescriptionAccess::Media));
+                }
+                Ok((ParsedSampleEntry::Usac(config), _, _)) => {
+                    entries.push(None);
+                    cenc.push(None);
+                    keys.push(None);
+                    access.push(Ok(DescriptionAccess::Usac(config)));
                 }
                 Err(error) => {
                     entries.push(None);
                     cenc.push(None);
                     keys.push(None);
-                    errors.push(Some(error));
+                    access.push(Err(error));
                 }
             }
         }
@@ -82,7 +98,7 @@ impl SampleInterpreter {
         );
         state.needs_configuration |= initial.is_none();
         state.records = record_spans(track, payload, header_size);
-        (Self { track: state }, errors)
+        (Self { track: state }, access)
     }
 
     /// Keep the edit in source ticks for decoders that refine the PCM clock.

@@ -1259,7 +1259,9 @@ fn audio_file(
         .flat_map(|(data, _)| data.iter().copied())
         .collect::<Vec<_>>();
     let offset = build_mp4(&movie, &payload).len() - payload.len();
-    movie.tracks[0].mdia.minf.stbl.stco.offsets[0] = offset as u64;
+    for pos in &mut movie.tracks[0].mdia.minf.stbl.stco.offsets {
+        *pos += offset as u64;
+    }
     build_mp4(&movie, &payload)
 }
 
@@ -1577,6 +1579,13 @@ mod alac {
         let ids = s.track_frames(TRACK);
         assert_eq!(ids.len(), 6, "{:?}", s.diagnostics);
         for (i, damaged) in [(1, false), (2, false), (3, true), (4, true), (5, false)] {
+            // Only the recognized, unsupported ALAC element blocks an attempt.
+            // Corruption in the other samples is a decode finding.
+            assert_eq!(
+                analyzer_inputs::record_preview_compatible(&s, s.frame(ids[i]).unwrap()),
+                i != 2,
+                "sample {i}",
+            );
             assert_eq!(
                 s.frame(ids[i]).unwrap().is_corrupted,
                 damaged,
@@ -2387,7 +2396,11 @@ fn essential_groups_preserve_inventory_and_block_only_the_affected_initializatio
         boxes::{MovieFragmentBox, SampleGroupDescriptionBox},
         header::parse_child_boxes,
     };
-    for entry in [aac_entry(2, &[0x11, 0x90]), eac3_entry()] {
+    for entry in [
+        aac_entry(2, &[0x11, 0x90]),
+        eac3_entry(),
+        aac_entry(2, USAC_SURROUND),
+    ] {
         let audio = audio_fragment(entry);
         for location in [FourCC::MOOV, FourCC::MOOF] {
             let mut wire = Vec::new();
@@ -2628,6 +2641,281 @@ fn external_or_invalid_data_references_never_claim_coincident_local_bytes() {
         assert!(session.diagnostics.iter().any(
             |d| d.code == "MP4_NON_LOCAL_DATA" && d.packet_id == session.tracks[0].init_packet
         ));
+    }
+}
+
+// 44.1 kHz 5.1 exhale ASC, kept separate from the mp4a v0 placeholders.
+const USAC_SURROUND: &[u8] = &[
+    0xf9, 0x48, 0x04, 0x26, 0x4c, 0xc0, 0x15, 0x5a, 0x14, 0x80, 0x08, 0x00, 0x29, 0x16, 0x11, 0x00,
+    0x2e, 0x00, 0x00,
+];
+
+#[test]
+fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
+    use analyzer_inputs::{InspectTarget, codecs::USAC};
+    let raw = &[0x81, 0xe0, 0x11, 0x22];
+    let bytes = audio_file(
+        aac_entry(2, USAC_SURROUND),
+        &[(raw, 480), (raw, 960)],
+        |_| {},
+    );
+    let s = analyzer_inputs::Inputs::from_bytes("usac.mp4", bytes, None).unwrap();
+    let t = &s.tracks[0];
+    assert_eq!(t.codec, USAC);
+    assert_eq!(
+        (t.sample_rate, t.channels, t.timescale),
+        (Some(44_100), Some(6), 48_000)
+    );
+    assert_eq!(s.indexed_samples(t.id), 2);
+    let caps = s.track_capabilities(t.id).unwrap();
+    assert!(caps.indexed && caps.demux_supported && caps.syntax_inspectable);
+    assert!(!caps.preview_compatible);
+    assert_eq!(
+        caps.reason,
+        Some(TrackCapabilityReason::NoPreviewDecoder { codec: USAC })
+    );
+    let ids = s.track_frames(t.id);
+    assert_eq!(ids.len(), 3);
+    let config = s.frame(ids[0]).unwrap();
+    let desc = s.mp4_description(ids[1]).unwrap();
+    assert_eq!(desc.status, Mp4DescriptionStatus::Supported);
+    assert_eq!(desc.codec, USAC);
+    assert_eq!(desc.usac_config().unwrap().layout().channels(), 6);
+    assert_eq!(desc.record.as_ref(), Some(&config.payload_range));
+    let stack = s.resolve_lineage(EntityAnchor::TrackConfig(t.id));
+    let node = stack.active_node().unwrap();
+    let view = inspect_lineage_node(&s, node).unwrap();
+    assert_eq!(node.frame_id, Some(config.id));
+    assert_eq!(view.error_message, None);
+    assert_eq!(&view.raw_bytes[..], USAC_SURROUND);
+    assert!(
+        view.tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "usac_sampling_frequency_index")
+    );
+    for (&id, (dts, duration, samples)) in ids.iter().skip(1).zip([(0, 480, 441), (480, 960, 882)])
+    {
+        let f = s.frame(id).unwrap();
+        assert_eq!(f.codec, USAC);
+        assert_eq!(f.kind, FrameKind::Audio);
+        assert!(!f.is_corrupted);
+        let m = s.mp4_record(id).unwrap();
+        let clock = m.clock().unwrap();
+        assert_eq!((clock.dts, clock.duration), (dts, duration));
+        assert_eq!(m.audible_samples(), Some(0..samples));
+        assert_eq!(m.config, Some(config.id));
+        assert!(s.mp4_config(id).is_none());
+        assert_eq!(&s.source.as_slice()[f.payload_range.clone()], raw);
+        let props = s.audio_properties(id).unwrap();
+        assert_eq!((props.sample_rate, props.channels), (Some(44_100), Some(6)));
+        assert_eq!(f.sub_units.len(), 1);
+        let unit = s.sub_unit(f.sub_units[0]).unwrap();
+        assert_eq!(unit.byte_range, f.payload_range);
+        assert_eq!(unit.inspect_target, InspectTarget::RawBytes);
+        assert!(!analyzer_inputs::record_preview_compatible(&s, f));
+    }
+}
+
+#[test]
+fn usac_and_aac_switches_keep_distinct_slot_bindings_and_preview_capabilities() {
+    use analyzer_inputs::codecs::{AAC, USAC};
+    for usac_first in [true, false] {
+        let usac = aac_entry(2, USAC_SURROUND);
+        let aac = aac_entry(2, &[0x11, 0x90]);
+        let (first, second) = if usac_first { (usac, aac) } else { (aac, usac) };
+        let bytes = audio_file(
+            first,
+            &[(&[0x21, 0x10, 0x04, 0x60][..], 1024); 3],
+            |movie| {
+                let stbl = &mut movie.tracks[0].mdia.minf.stbl;
+                stbl.stsd.entries.push(second);
+                stbl.stsc.entries = [1, 2, 1]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, slot)| StscEntry {
+                        first_chunk: NonZeroU32::new(i as u32 + 1).unwrap(),
+                        samples_per_chunk: 1,
+                        sample_description_index: NonZeroU32::new(slot).unwrap(),
+                    })
+                    .collect();
+                stbl.stco.offsets = vec![0, 4, 8];
+            },
+        );
+        let s = analyzer_inputs::Inputs::from_bytes("mixed.mp4", bytes, None).unwrap();
+        let t = &s.tracks[0];
+        assert_eq!(s.tracks.len(), 1);
+        assert_eq!(s.indexed_samples(t.id), 3);
+        assert_eq!(s.track_configs(t.id).len(), 3);
+        assert!(!s.track_capabilities(t.id).unwrap().preview_compatible);
+        let mut previous = None;
+        for (i, f) in s
+            .frames
+            .iter()
+            .filter(|f| f.kind == FrameKind::Audio)
+            .enumerate()
+        {
+            let is_usac = usac_first == (i != 1);
+            let expected = if is_usac { USAC } else { AAC };
+            let m = s.mp4_record(f.id).unwrap();
+            let config = s.frame(m.config.unwrap()).unwrap();
+            assert_ne!(m.config, previous);
+            previous = m.config;
+            assert_eq!(m.source.description_index, [1, 2, 1][i]);
+            assert_eq!(f.codec, expected);
+            assert_eq!(config.codec, expected);
+            assert_eq!(s.mp4_config(f.id).is_none(), is_usac);
+            let asc = if is_usac {
+                USAC_SURROUND
+            } else {
+                &[0x11, 0x90]
+            };
+            assert_eq!(&s.source.as_slice()[config.payload_range.clone()], asc);
+            assert_eq!(
+                s.mp4_description(f.id).unwrap().usac_config().is_some(),
+                is_usac
+            );
+            assert_eq!(analyzer_inputs::record_preview_compatible(&s, f), !is_usac);
+        }
+    }
+}
+
+#[test]
+fn usac_unknown_duration_keeps_the_open_end_in_every_output_clock() {
+    let bytes = audio_file(aac_entry(2, USAC_SURROUND), &[(&[0x80], 0)], |_| {});
+    let s = analyzer_inputs::Inputs::from_bytes("open.mp4", bytes, None).unwrap();
+    let id = s.track_frames(TrackId(0))[1];
+    let container = s.queries().container().unwrap();
+    assert_eq!(container.audible_samples(id, 0), None);
+    for rate in [22_050, 44_100, 48_000, 1_000_000] {
+        assert_eq!(
+            container.audible_samples(id, rate),
+            Some(0..usize::MAX),
+            "at {rate} Hz",
+        );
+    }
+}
+
+#[test]
+fn usac_edits_use_original_ticks_when_the_output_clock_changes() {
+    use mp4_formats::boxes::{EditBox, EditListBox, EditListEntry};
+    let bytes = audio_file(aac_entry(2, USAC_SURROUND), &[(&[0x80][..], 480); 2], |m| {
+        m.mvhd.timescale = m.tracks[0].mdia.mdhd.timescale;
+        m.tracks[0].edts = Some(EditBox {
+            elst: Some(EditListBox {
+                full_header: FullBoxHeader::new(0, 0),
+                entries: vec![EditListEntry {
+                    segment_duration: 600,
+                    media_time: 7,
+                    media_rate_integer: 1,
+                    media_rate_fraction: 0,
+                }],
+            }),
+        });
+    });
+    let s = analyzer_inputs::Inputs::from_bytes("edit.mp4", bytes, None).unwrap();
+    let ids = s.track_frames(TrackId(0));
+    let container = s.queries().container().unwrap();
+    // 7 / 48,000 rounds to 6 samples at 44.1 kHz. Converting the rounded
+    // value back to container ticks would move the trim by one sample.
+    for (rate, first, last) in [
+        (44_100, 6..441, 0..116),
+        (48_000, 7..480, 0..127),
+        (1_000_000, 146..10_000, 0..2646),
+    ] {
+        assert_eq!(container.audible_samples(ids[1], rate), Some(first));
+        assert_eq!(container.audible_samples(ids[2], rate), Some(last));
+    }
+}
+
+#[test]
+fn encrypted_usac_keeps_the_original_description_private_to_the_adapter() {
+    use mp4_adapter::{
+        cenc::{CencKey, CencKeyRing, CencProtectionConfig},
+        demux::{Mp4DemuxConfig, Mp4Demuxer},
+        errors::Mp4AdapterError,
+    };
+    let key = CencKey::new([0x11; 16], [0x22; 16]);
+    let protection = CencProtectionConfig::cenc(key.clone());
+    let entry = aac_entry(2, USAC_SURROUND)
+        .into_encrypted(FourCC::CENC, 0x0001_0000, protection.to_tenc(false))
+        .unwrap();
+    let bytes = audio_file(entry, &[(&[0x80], 1024)], |_| {});
+    let s = analyzer_inputs::Inputs::from_bytes("protected.mp4", bytes.clone(), None).unwrap();
+    let track = TrackId(0);
+    let desc = &s.mp4_descriptions(track)[0];
+    assert_eq!(desc.status, Mp4DescriptionStatus::Encrypted);
+    assert!(desc.usac_config().is_none());
+    assert_eq!(s.indexed_samples(track), 0);
+    let config = Mp4DemuxConfig {
+        audio_track_id: Some(1),
+        cenc_keys: CencKeyRing::new().with_key(key),
+        ..Default::default()
+    };
+    let err = Mp4Demuxer::open(std::io::Cursor::new(bytes), config)
+        .err()
+        .unwrap();
+    use codec_aac::mpeg4_configuration::audio_specific_config::audio_object_type::AudioObjectType;
+    assert!(matches!(err, Mp4AdapterError::DecodeTrack(_)));
+    assert!(yams_diagnostics::typed_causes::<Mp4AdapterError>(&err).any(|e|
+        matches!(e, Mp4AdapterError::UnsupportedAudioObjectType {aot} if *aot == u8::from(AudioObjectType::USAC))
+    ));
+}
+
+#[test]
+fn usac_partial_mapping_retains_config_without_assuming_stereo() {
+    // FL and FR are mapped. The final SCE has no assigned output.
+    let entry = aac_entry(2, &[0xf9, 0x46, 0x03, 0x20, 0x10, 0x02, 0x28, 0]);
+    let bytes = audio_fragment(entry);
+    let s = analyzer_inputs::Inputs::from_bytes("partial.mp4", bytes.into(), None).unwrap();
+    assert_eq!(s.tracks[0].channels, None);
+    assert_eq!(s.tracks[0].sample_rate, Some(48_000));
+    let id = s.track_frames(TrackId(0))[1];
+    let config = s.mp4_description(id).unwrap().usac_config().unwrap();
+    assert_eq!(
+        (config.layout().channels(), config.element_channels()),
+        (2, 3)
+    );
+    assert_eq!(s.audio_properties(id).unwrap().channels, None);
+}
+
+#[test]
+fn usac_requires_a_complete_local_audio_description() {
+    use Mp4DescriptionStatus::{Invalid, NonLocal, Unsupported};
+    let entry = || aac_entry(2, USAC_SURROUND);
+    let mut external = entry();
+    let SampleEntry::Mp4a { audio, .. } = &mut external else {
+        unreachable!()
+    };
+    audio.data_reference_index = 2;
+    let mut mpeg2 = entry();
+    let SampleEntry::Mp4a { esds, .. } = &mut mpeg2 else {
+        unreachable!()
+    };
+    esds.es_descriptor
+        .decoder_config
+        .as_mut()
+        .unwrap()
+        .object_type_indication = ObjectTypeIndication::Mpeg2AudioAacLc;
+    for (entry, handler, expected) in [
+        (external, HandlerType::Audio, NonLocal),
+        (entry(), HandlerType::Video, Invalid),
+        (
+            aac_entry(2, &USAC_SURROUND[..3]),
+            HandlerType::Audio,
+            Invalid,
+        ),
+        (mpeg2, HandlerType::Audio, Unsupported),
+    ] {
+        let bytes = audio_file(entry, &[(&[0xe0], 1024)], |moov| {
+            moov.tracks[0].mdia.hdlr.handler_type = handler;
+        });
+        let s = analyzer_inputs::Inputs::from_bytes("invalid.mp4", bytes, None).unwrap();
+        let desc = &s.mp4_descriptions(TrackId(0))[0];
+        assert_eq!(desc.status, expected);
+        assert!(desc.usac_config().is_none());
+        assert_eq!(s.indexed_samples(TrackId(0)), 0);
+        assert!(s.track_configs(TrackId(0)).is_empty());
     }
 }
 

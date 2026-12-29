@@ -1311,6 +1311,15 @@ downmix counts do not determine the rendered count. The AAC raw
 block reader and transport plans require an AAC core even when the ASC
 can be inspected and its output properties are known.
 
+For local MP4, description inspection returns either a transport configuration
+or a checked USAC configuration. The latter is attached to the exact stsd slot
+and never becomes an AAC MediaFrame. Timeline edits and durations use the
+container clock. A raw access unit has no AAC raw-block syntax or PCM provider.
+An unsupported active codec constrains whole-track playback. Individual
+records use the provider and configuration of their own slot. A recognized
+unsupported coding tool blocks that packet. Missing or damaged media stays
+eligible for verification so doctor can report the failed attempt.
+
 AAC SSR (AOT 3) requires 1024 samples per core frame. With a matching
 configuration the raw reader exposes gain changes for up to three upper
 PQF bands. Each channel has its own controls even in a shared window.

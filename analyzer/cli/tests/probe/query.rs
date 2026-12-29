@@ -160,6 +160,54 @@ fn discovery_checks_the_parameter_sets_used_by_each_avc_slice() {
 }
 
 #[test]
+fn audio_discovery_and_verification_use_the_selected_mp4_description() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("switch.m4a");
+    let file = file.to_str().unwrap();
+    for (usac_first, usac, valid, damaged) in [(true, "1", "3", "4"), (false, "4", "1", "2")] {
+        std::fs::write(
+            file,
+            analyzer_inputs::demo::build_switching_audio_mp4(usac_first),
+        )
+        .unwrap();
+        let caps = |id| report(&["capabilities", file, "--record", id])["data"].clone();
+        let whole = caps(usac);
+        if !cfg!(feature = "deep-analysis") {
+            for id in [usac, valid, damaged] {
+                assert_eq!(caps(id)["record"]["decode"], "not_built");
+            }
+            continue;
+        }
+        assert_eq!(
+            whole["tracks"][0]["decode"],
+            if usac_first {
+                "not_implemented"
+            } else {
+                "unsupported_configuration"
+            }
+        );
+        assert_eq!(whole["record"]["decode"], "not_implemented");
+        for id in [valid, damaged] {
+            assert_eq!(caps(id)["record"]["decode"], "available", "{id}");
+        }
+        let doctor = report(&["doctor", file, "--decode"]);
+        let decode = &doctor["coverage"]["decode"];
+        assert_eq!(decode["checked"], 2, "{decode}");
+        assert_eq!(decode["failed"], 1, "{decode}");
+        assert_eq!(decode["unavailable"], 1, "{decode}");
+        let exceptions = decode["exceptions"].as_array().unwrap();
+        let exception = |id: &str| {
+            exceptions
+                .iter()
+                .find(|e| e["record"] == id.parse::<u32>().unwrap())
+                .unwrap()
+        };
+        assert_eq!(exception(damaged)["status"], "failed");
+        assert_eq!(exception(usac)["reason"], "not_implemented");
+    }
+}
+
+#[test]
 fn hevc_discovery_uses_the_selected_vps_even_on_a_mixed_track() {
     let base = include_bytes!("../../../decode/tests/pq-hevc.h265").as_slice();
     let mut external = base.to_vec();

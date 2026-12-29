@@ -36,8 +36,8 @@ pub mod model;
 #[path = "lineage.rs"]
 mod resolve;
 pub use index::analyzers;
+pub use index::record_preview_compatible;
 pub use index::references::DecoderParameters;
-pub use index::video::record_preview_compatible;
 pub use ingest::SampleFraming;
 pub use ingest::ivf::IvfSession;
 pub use ingest::matroska::{MatroskaSample, MatroskaSession, requires_separate_alpha};

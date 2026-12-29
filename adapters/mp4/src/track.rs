@@ -2,12 +2,16 @@ use std::{
     borrow::Cow,
     fmt::Write as _,
     num::{NonZeroU8, NonZeroU32},
+    sync::Arc,
 };
 
 use bytes::Bytes;
-use codec_aac::mpeg4_configuration::audio_specific_config::{
-    AudioSpecificConfig, audio_object_type::AudioObjectType,
-    sampling_frequency_index::SamplingFrequency,
+use codec_aac::mpeg4_configuration::{
+    audio_specific_config::{
+        AudioSpecificConfig, SpecificConfig, audio_object_type::AudioObjectType,
+        sampling_frequency_index::SamplingFrequency,
+    },
+    usac_specific_config::UsacConfig,
 };
 use codec_ac3::Ac3Config;
 use codec_av1::av1c::Av1CodecConfigurationRecord;
@@ -111,9 +115,38 @@ pub fn validate_vp8_sample(bytes: &Bytes) -> Mp4AdapterResult<()> {
     Ok(())
 }
 
+/// Configuration inspection can succeed even when this adapter cannot
+/// turn the samples into MediaFrames. Only Media reaches the stream path.
+pub(crate) enum ParsedSampleEntry {
+    Media(DecodedTrackConfig),
+    Usac(Arc<UsacConfig>),
+}
+
+impl ParsedSampleEntry {
+    pub(crate) fn into_media(self) -> Mp4AdapterResult<DecodedTrackConfig> {
+        match self {
+            Self::Media(config) => Ok(config),
+            Self::Usac(_) => Err(Mp4AdapterError::UnsupportedAudioObjectType {
+                aot: AudioObjectType::USAC.into(),
+            }),
+        }
+    }
+
+    pub(crate) fn matches_handler(&self, handler: HandlerType) -> bool {
+        match self {
+            Self::Media(config) => config.matches_handler(handler),
+            Self::Usac(_) => handler == HandlerType::Audio,
+        }
+    }
+}
+
 /// Convert an ISO BMFF `SampleEntry` into YAMS strongly-typed `VideoConfig` / `AudioConfig`.
 pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
-    match entry {
+    parse_sample_entry(entry)?.into_media()
+}
+
+pub(crate) fn parse_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<ParsedSampleEntry> {
+    let config = match entry {
         SampleEntry::Avc {
             kind,
             visual,
@@ -251,11 +284,11 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                 _ => None,
             };
             if let Some(version) = version {
-                return Ok(DecodedTrackConfig::MpegAudio {
+                return Ok(ParsedSampleEntry::Media(DecodedTrackConfig::MpegAudio {
                     version,
                     sample_rate_hz: audio.sample_rate_hz,
                     bitrate_bps,
-                });
+                }));
             }
             if !dc.object_type_indication.may_contain_aac() {
                 return Err(Mp4AdapterError::UnsupportedEsdsObjectType {
@@ -273,6 +306,11 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                 }
                 result => result?,
             };
+            if dc.object_type_indication == ObjectTypeIndication::Mpeg4Audio
+                && let SpecificConfig::Usac(config) = asc.specific_config
+            {
+                return Ok(ParsedSampleEntry::Usac(Arc::new(config)));
+            }
             if !asc.audio_object_type.is_aac_core() {
                 return Err(Mp4AdapterError::UnsupportedAudioObjectType {
                     aot: asc.audio_object_type.into(),
@@ -330,7 +368,8 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
             "unsupported sample entry '{}'",
             entry.format()
         ))),
-    }
+    }?;
+    Ok(ParsedSampleEntry::Media(config))
 }
 
 /// Synthesize a [`StreamMetadata`] summary for the selected tracks.

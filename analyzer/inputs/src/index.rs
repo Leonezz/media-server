@@ -28,6 +28,32 @@ impl BuiltinSession for AnalysisSession {
     }
 }
 
+/// A track spans all active configurations. Refine a restriction only
+/// from the parameters or local description of the selected record.
+pub fn record_preview_compatible(session: &AnalysisSession, frame: &crate::MediaFrame) -> bool {
+    let Some(caps) = session.track_capabilities(frame.track_id) else {
+        return true;
+    };
+    if frame.kind != FrameKind::Audio {
+        return video::record_preview_compatible(session, frame, caps);
+    }
+    if caps.indexed
+        && caps.demux_supported
+        && matches!(
+            caps.reason,
+            Some(
+                crate::TrackCapabilityReason::NoPreviewDecoder { .. }
+                    | crate::TrackCapabilityReason::PreviewLimit(_)
+            )
+        )
+        && let Some(index) = session.builtin()
+    {
+        let configs = &index.container_configs;
+        return configs.mp4.audio_preview_compatible(frame, configs.video);
+    }
+    caps.preview_compatible
+}
+
 fn fragmented(format: InputFormat, frame: &crate::MediaFrame) -> bool {
     format.profile.boundary == crate::RecordBoundary::Fragment && frame.packet_ids.len() > 1
 }
