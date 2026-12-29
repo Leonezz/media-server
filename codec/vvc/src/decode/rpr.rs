@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     VvcChromaFormat,
-    access::CodedPicture,
+    access::{CodedPicture, VvcSliceHeader},
     output::{VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences},
 };
 use oxideav_h266::{
@@ -83,7 +83,7 @@ pub(super) struct Sampler<'a> {
 
 impl<'a> Sampler<'a> {
     pub(super) fn new<S>(
-        (au, subblock_poc): (&CodedPicture<'_, S>, Option<i32>),
+        (au, slice, subblock_poc): (&CodedPicture<'_, S>, &VvcSliceHeader, Option<i32>),
         walker: &CtuWalker<'_, '_>,
         pictures: PredictionSources<'a>,
         unavailable: Option<&'a PictureBuffer>,
@@ -94,7 +94,7 @@ impl<'a> Sampler<'a> {
         let config = au.config();
         let seq = config.sequence();
         let sh = walker.slice_header();
-        if sh.sh_alf_enabled_flag != super::slice_alf(au, &au.slices()[0])
+        if sh.sh_alf_enabled_flag != super::slice_alf(au, slice)
             || sh.sh_explicit_scaling_list_used_flag != aps.scaling.is_some()
             || sh.sh_lmcs_used_flag != aps.lmcs.is_some()
         {
@@ -119,7 +119,7 @@ impl<'a> Sampler<'a> {
                 seq.sps_chroma_vertical_collocated_flag.unwrap_or(true),
             ],
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
-            col_slot: au.slices()[0].collocated_reference(au.picture_header()),
+            col_slot: slice.collocated_reference(au.picture_header()),
             subblock_poc,
             chroma_qps,
             lmcs,

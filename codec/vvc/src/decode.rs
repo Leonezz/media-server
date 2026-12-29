@@ -256,14 +256,15 @@ impl Sampling {
         }
     }
 
-    fn wavefront<S>(&self, au: &CodedPicture<'_, S>) -> bool {
-        self.syntax_for(au) == RowSyntax::Subsets
-            && au
-                .config()
-                .sequence()
-                .prefix
-                .sample_format
-                .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+    fn checks_colpic<S>(&self, au: &CodedPicture<'_, S>) -> bool {
+        (self.resamples() && au.slices().len() > 1)
+            || self.syntax_for(au) == RowSyntax::Subsets
+                && au
+                    .config()
+                    .sequence()
+                    .prefix
+                    .sample_format
+                    .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
     }
 
     fn resamples(&self) -> bool {
@@ -729,7 +730,7 @@ impl DecodePath {
         } else if filters.separate() {
             check_buffers(au.config(), &[], filters)?;
         }
-        if !batch.skipped_rasl && (sampling.wavefront(au) || subblocks) {
+        if !batch.skipped_rasl && (sampling.checks_colpic(au) || subblocks) {
             check_independent_references(au, batch)?;
         }
         Ok(DecodePlan {
@@ -740,9 +741,8 @@ impl DecodePath {
     }
 }
 
-// §§7.4.8, 8.3.6 and 8.5.2.12. WPP and SbTMVP both require the
-// signalled active ColPic slot with matching geometry. Inactive RPL
-// entries do not participate.
+// §§7.4.8, 8.3.6 and 8.5.2.12. The active list and index are local
+// to each slice. All non-I slices must select the same unscaled ColPic.
 fn check_independent_references<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
@@ -750,9 +750,14 @@ fn check_independent_references<S, T>(
     if au.slices().len() != batch.references.len() {
         return Err(DecodeError::InconsistentPicture);
     }
+    let mut col_poc = None;
     for (slice, refs) in au.slices().iter().zip(&batch.references) {
         let slot = slice.collocated_reference(au.picture_header());
-        check_collocated_reference(slice, slot, refs, batch.poc)?;
+        if let Some(poc) = check_collocated_reference(slice, slot, refs, batch.poc)?
+            && col_poc.replace(poc).is_some_and(|previous| previous != poc)
+        {
+            return Err(DecodeError::InconsistentPicture);
+        }
     }
     Ok(())
 }
@@ -762,9 +767,9 @@ fn check_collocated_reference<T>(
     slot: Option<(usize, usize)>,
     refs: &crate::output::VvcSliceReferences<T>,
     poc: i32,
-) -> Result<(), DecodeError> {
+) -> Result<Option<i32>, DecodeError> {
     let (list, index) = match (slot, &refs.collocated) {
-        (None, None) => return Ok(()),
+        (None, None) => return Ok(None),
         (Some(slot), Some(_)) => slot,
         _ => return Err(DecodeError::MissingReference),
     };
@@ -777,21 +782,24 @@ fn check_collocated_reference<T>(
     }
     // The decoder's same-layer DPB is keyed by full POC. Generated
     // references have no stored field and must retain their marking.
-    match (&col.source, &refs.collocated) {
+    let col_poc = match (&col.source, &refs.collocated) {
         (
             VvcReferenceSource::Picture { poc, .. },
             Some(VvcReferenceSource::Picture { poc: p, .. }),
         )
         | (VvcReferenceSource::Generated { poc }, Some(VvcReferenceSource::Generated { poc: p }))
-            if p == poc => {}
+            if p == poc =>
+        {
+            *poc
+        }
         _ => return Err(DecodeError::MissingReference),
-    }
+    };
     for (bindings, count) in refs.lists.iter().zip(slice.active_counts()) {
         for binding in active_bindings(bindings, count)? {
             short_term_poc(poc, binding)?;
         }
     }
-    Ok(())
+    Ok(Some(col_poc))
 }
 
 fn active_bindings<T>(
@@ -878,11 +886,13 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
     let crossing = !deblocking::independent(au);
     let offsets = deblocking::effective(au, &slices[0]);
     let sao = slice_sao_components(au, &slices[0]);
-    // §§8.8.3–4. Open edges need a single picture-wide deblocking pass
-    // followed by SAO. Only select this pass for actual resampling,
-    // keeping the native path for unscaled and shifted pictures.
-    if crossing
-        && (offsets.is_some() || sao.contains(&true))
+    // Only actual resampling needs the region path for TMVP or a
+    // picture-wide deblocking/SAO pass (§§8.8.3–4). The PH and shared
+    // slice type determine use of TMVP. Each slice owns its selector.
+    let temporal = slices[0]
+        .collocated_reference(au.picture_header())
+        .is_some();
+    if (temporal || (crossing && (offsets.is_some() || sao.contains(&true))))
         && !batch.references.iter().any(|refs| {
             refs.lists.iter().flatten().any(|entry| {
                 entry.active
@@ -911,7 +921,7 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
             || (crossing
                 && (deblocking::effective(au, slice) != offsets
                     || slice_sao_components(au, slice) != sao))
-            || slice.collocated_reference(au.picture_header()).is_some()
+            || (!temporal && refs.collocated.is_some())
             || !local_references(slice, refs, batch.poc, true)
         {
             return false;
@@ -927,22 +937,20 @@ fn local_references<T>(
     poc: i32,
     allow_scaled: bool,
 ) -> bool {
-    refs.collocated.is_none()
-        && refs
-            .lists
-            .iter()
-            .zip(slice.active_counts())
-            .all(|(list, count)| {
-                active_bindings(list, count).is_ok_and(|active| {
-                    active.iter().all(|entry| {
-                        matches!(entry.source, VvcReferenceSource::Picture { .. })
-                            && entry
-                                .scale
-                                .is_some_and(|s| allow_scaled || !s.constraints_active)
-                            && short_term_poc(poc, entry).is_ok()
-                    })
+    refs.lists
+        .iter()
+        .zip(slice.active_counts())
+        .all(|(list, count)| {
+            active_bindings(list, count).is_ok_and(|active| {
+                active.iter().all(|entry| {
+                    matches!(entry.source, VvcReferenceSource::Picture { .. })
+                        && entry
+                            .scale
+                            .is_some_and(|s| allow_scaled || !s.constraints_active)
+                        && short_term_poc(poc, entry).is_ok()
                 })
             })
+        })
 }
 
 fn supports_local_filters<S>(au: &CodedPicture<'_, S>) -> bool {
@@ -1069,6 +1077,7 @@ fn native_slice_tiles<S, T>(
             || slice.picture_address() != rect.first_tile
             || slice.slice_type() != first.slice_type()
             || slice.collocated_reference(ph).is_some()
+            || refs.collocated.is_some()
             || !local_references(slice, refs, batch.poc, false)
             || (!joint && (slice_sao(au, slice) || slice_alf(au, slice)))
             || deblocking::effective(au, slice) != filter

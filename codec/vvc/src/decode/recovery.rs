@@ -288,11 +288,12 @@ impl Recovery {
         // A deblocking window still needs the per-CU chroma QPs,
         // including when a column binds its LMCS alignment points.
         let sample_cus = !direct && (sampling.per_cu() || subblocks);
-        // §§8.5.2.11–12, 8.5.5.2. Excluding WPP B0 or same-region A1
-        // can change the temporal candidate. Validate the actual ColPic
-        // once before reusing its motion field throughout this slice.
-        if (sampling.wavefront(au) || subblocks)
-            && let Some(VvcReferenceSource::Picture { poc, .. }) = batch.references[0].collocated
+        // §§8.5.2.11–12, 8.5.5.2. The plan checked each slice's slot.
+        // Validate the shared ColPic field once, including the reference
+        // POCs that each producing slice exported at its own positions.
+        if (sampling.checks_colpic(au) || subblocks)
+            && let Some(VvcReferenceSource::Picture { poc, .. }) =
+                batch.references.iter().find_map(|s| s.collocated)
         {
             let col = self
                 .active_sources(None)
@@ -551,7 +552,7 @@ impl Recovery {
             };
             let mut sampler = if sample_cus {
                 Some(Sampler::new(
-                    (au, subblocks.then_some(batch.poc)),
+                    (au, &au.slices()[i], subblocks.then_some(batch.poc)),
                     &walker,
                     self.active_sources(inter_layer),
                     self.unavailable.as_deref(),

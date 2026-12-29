@@ -519,6 +519,199 @@ fn resampling_never_clips_a_filter_at_an_open_slice_boundary() {
     }
 }
 
+// VTM 24.0, RPR_FILTERED_STRIPS / COLUMNS above extended to six
+// pictures with TMVPMode=1. At POC 2 ColPic is intra. At POC 4
+// each slice selects the B picture at POC 2. Both formats use
+// independent 1+2+1 CTU regions with partial final rows and columns.
+const RPR_TMVP_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-tmvp-columns.vvc");
+
+#[test]
+fn resampled_slices_use_stored_motion_for_tmvp() {
+    let strips = include_bytes!("../vtm-rpr-tmvp-strips.vvc");
+    for (stream, wpp, trace, hashes) in [
+        (
+            &strips[..],
+            true,
+            "6c764ff924f08b6cdca9acadd18989f165656cf827738658f05fb7b9ce2bc3f0",
+            [
+                "fed689fe11136f1c13eba9079a26505990b0d6cd2c50a62f900ed677e159a98f",
+                "71f58fa8f939275f5af76d0d3745f20a47b322494fbafc64a1721306a2a08f1b",
+                "1f9fbb550970826f59e536da6407f34b2c9a89285600c065c2569fa5d70a5afe",
+                "e541f33c3c668f225161d34346704c44ff80e80118c1be58d1df0e452cb7b5b9",
+                "ef44690cb48953c8b8974b5af4560373e46a6da92cc882b666287408089a7563",
+                "1aefe7ae2fe31d926891951d02f8a2ffa5b39907ec7b0f1e0c38b11742e9ea60",
+            ],
+        ),
+        (
+            RPR_TMVP_COLUMNS,
+            false,
+            "ba5d89991f021c0fb7bb06207390d7454bafb2d203cbb533f49cefceb7a5a7ce",
+            [
+                "61a05c53f97b0e858841490fa9a4df6b83224b18b9988ec41e2c8ee441c8a6c6",
+                "15705c970ea5247baeb3c94a326a5bafb5f95866cd484233ec14954ad6023d82",
+                "d9d292921b2042b2421be7715a3c46272d9faecc65958d905e9e87eedeeb2b0c",
+                "a0fdb1bbb36221a5bf7a79dc3fa925dfbcb3981bc1cf943679f5af86ac621a31",
+                "06cae04159b9a5ed2ccf95075659b277c485a1ee74e49dc50170e1d96e022591",
+                "cd6cf46d98dc909942e53796cd7194a7e0e4087d2bc54248c14182fb0a9871c3",
+            ],
+        ),
+    ] {
+        let pictures = check_rows(stream, &[], trace, hashes);
+        let frames = assemble(stream);
+        let producer = &frames[2];
+        let consumer = &frames[4];
+        let format = consumer.config().sequence().prefix.sample_format.unwrap();
+        assert_eq!(format.sps_entropy_coding_sync_enabled_flag, wpp);
+        for au in [producer, consumer] {
+            assert_eq!(au.slices().len(), 3);
+            assert!(
+                au.slices()
+                    .iter()
+                    .all(|s| s.collocated_reference(au.picture_header()) == Some((1, 1)))
+            );
+        }
+        // A replay may first request a map after both reference pictures.
+        let mut replay = Decoder::with_block_maps(256 * 1024);
+        for (i, au) in without_suffix_sei_from(stream, 0).iter().enumerate() {
+            let picture = if i == 4 {
+                let pic = replay.decode(au).unwrap().unwrap();
+                assert_eq!(pic.block_map(), pictures[i].block_map());
+                pic
+            } else {
+                replay.decode_without_block_map(au).unwrap().unwrap()
+            };
+            assert_eq!(super::native_sha256(&picture), hashes[i]);
+        }
+    }
+}
+
+#[test]
+fn tmvp_uses_slice_local_pocs_for_both_the_producer_and_the_consumer() {
+    // VTM 24.0 controls with identical CABAC bytes. Reverse L0 in
+    // the middle column at POCs 2 and 4. The latter now signals
+    // L0[0] for ColPic while each neighbour still uses L1[1].
+    let mut bytes = RPR_TMVP_COLUMNS.to_vec();
+    bytes[1885..1890].copy_from_slice(&[0x33, 0x59, 0xfd, 0x29, 0x2e]);
+    bytes[2471..2476].copy_from_slice(&[0x33, 0x59, 0xfd, 0x2e, 0xb8]);
+    for (enabled, vectors, digest) in [
+        (
+            true,
+            [[128, 48], [192, 128]],
+            "0976439611c04841df5cca1b6414c3e3a37c3b7a1841da516ac301ebeadcc174",
+        ),
+        (
+            false,
+            [[32, -16], [0, 0]],
+            "90aa9212b072062416a8e246ce9140682ef200607799e9558b79303d8ec4a3e8",
+        ),
+    ] {
+        if !enabled {
+            // Clear ph_temporal_mvp_enabled_flag, remove all three
+            // collocated selectors and restore SH byte_alignment().
+            bytes[2371] &= !2;
+            bytes[2381..2383].copy_from_slice(&[0xab, 0x80]);
+            bytes[2474..2476].copy_from_slice(&[0x2a, 0xe0]);
+            bytes[2639..2641].copy_from_slice(&[0xab, 0x80]);
+        }
+        let mut order = VvcOutputOrder::default();
+        let mut support = DecodeSupport::default();
+        let mut decoder = Decoder::with_block_maps(256 * 1024);
+        let mut hash = Sha256::new();
+        for (i, au) in without_suffix_sei_from(&bytes, 0).iter().enumerate() {
+            let batch = order.observe(au, i).unwrap();
+            if i == 2 {
+                assert!(
+                    batch
+                        .references
+                        .iter()
+                        .map(|r| r.lists[0][1].source.poc())
+                        .eq([Some(0), Some(1), Some(0)])
+                );
+            }
+            if i == 4 && enabled {
+                let slots = au
+                    .slices()
+                    .iter()
+                    .map(|s| s.collocated_reference(au.picture_header()));
+                assert!(slots.eq([Some((1, 1)), Some((0, 0)), Some((1, 1))]));
+                assert!(
+                    batch
+                        .references
+                        .iter()
+                        .all(|r| r.collocated.unwrap().poc() == Some(2))
+                );
+                let mut wrong = batch.clone();
+                wrong.references[1].collocated = Some(batch.references[1].lists[0][1].source);
+                let mut invalid = support;
+                assert!(matches!(
+                    invalid.advance(au, &wrong),
+                    Err(DecodeError::MissingReference)
+                ));
+            }
+            support.advance(au, &batch).unwrap();
+            let pic = decoder.decode(au).unwrap().unwrap();
+            if i == 2 {
+                super::assert_motion(&pic, (48, 16), 1, 1, [96, 64]);
+            }
+            if i == 4 {
+                // §§8.5.2.11–12. Centre (48,16) in slice 1 has td=1.
+                // L0 keeps its vector and adds MVD. L1 doubles it (tb=2).
+                let unit = pic.block_map().unwrap().at(32, 0).unwrap();
+                assert_eq!(unit.slice_index, 1);
+                let super::InterMotion::Translational([Some(l0), Some(l1)]) = unit.motion else {
+                    panic!("expected bidirectional motion")
+                };
+                for ((v, poc), expected) in [(l0, 3), (l1, 2)].into_iter().zip(vectors) {
+                    assert_eq!((v.ref_idx, v.reference.poc()), (1, Some(poc)));
+                    assert_eq!([v.dx_16, v.dy_16], expected);
+                }
+            }
+            for c in 0..3 {
+                for sample in pic.rows(c).flatten() {
+                    hash.update(sample.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), digest);
+    }
+}
+
+#[test]
+fn tmvp_rejects_a_scaled_colpic_before_publishing_any_slice() {
+    // §7.4.8 forbids POC 3 (56x56) as ColPic for POC 4 (112x112).
+    // Change only the middle SH to L1[0] and restore its alignment.
+    let mut bytes = RPR_TMVP_COLUMNS.to_vec();
+    bytes[2474..2476].copy_from_slice(&[0xaa, 0xe0]);
+    let frames = assemble(&bytes);
+    for mut decoder in [
+        Decoder::default(),
+        Decoder::with_block_maps(1),
+        Decoder::with_block_maps(256 * 1024),
+    ] {
+        for au in &frames[..4] {
+            decoder.decode_without_block_map(au).unwrap().unwrap();
+        }
+        assert!(matches!(
+            decoder.decode(&frames[4]),
+            Err(DecodeError::Syntax(super::VvcCodecError::InvalidPicture {
+                reason: "incompatible collocated reference geometry"
+            }))
+        ));
+        assert!(matches!(
+            decoder.decode(&frames[5]),
+            Err(DecodeError::MissingReference)
+        ));
+        for au in assemble(RPR_TMVP_COLUMNS) {
+            let pic = decoder.decode(&au).unwrap().unwrap();
+            assert!(pic.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true])
+            }]));
+        }
+    }
+}
+
 #[test]
 fn a_bad_resampled_slice_cannot_supply_the_next_picture() {
     // VTM rejects each edited byte in BinDecoder::finish.
