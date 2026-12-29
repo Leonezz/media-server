@@ -114,13 +114,6 @@ pub(super) struct Queued {
     local: Option<(usize, u32, Arc<Action>)>,
 }
 
-pub(super) fn tracks(input: MaskInput<'_>, layer: VvcLayerId) -> bool {
-    input.signal.is_some()
-        || input
-            .sdi
-            .is_some_and(|sdi| sdi.object_mask_layers(layer.get()).next().is_some())
-}
-
 impl Action {
     fn capture(input: MaskInput<'_>, layer: VvcLayerId, budget: &mut Budget) -> Self {
         let Some(sdi) = input.sdi else {

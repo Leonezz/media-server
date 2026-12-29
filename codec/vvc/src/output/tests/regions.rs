@@ -1,6 +1,6 @@
 //! H.274 §8.18.1/2 independently packed deltas on real access units.
-use super::drap::prefix;
 use super::*;
+use super::{drap::prefix, stream_with_updates as stream};
 use std::sync::Arc;
 
 // Assign 3 twice, with an empty string at 255. Object 1 receives a box
@@ -26,30 +26,6 @@ fn applied(event: &VvcRegionsOutput<usize>) -> &Arc<VvcRegions<usize>> {
         panic!("{event:?}")
     };
     table
-}
-
-fn stream(data: &[u8], updates: &[&[u8]], eob: bool) -> Vec<VvcAccessUnit> {
-    let mut units = nals(data);
-    let vcl = units
-        .iter()
-        .enumerate()
-        .filter_map(|(i, n)| n.header().nal_unit_type.is_vcl().then_some(i))
-        .collect::<Vec<_>>();
-    for (&at, &update) in vcl.iter().zip(updates).rev() {
-        if !update.is_empty() {
-            let unit = prefix(0, update.to_vec());
-            let mut header = unit.header();
-            header.nuh_temporal_id_plus1 = units[at].header().nuh_temporal_id_plus1;
-            units.insert(
-                at,
-                VvcNalUnit::try_new(header, unit.payload().clone()).unwrap(),
-            );
-        }
-    }
-    if eob {
-        units.push(nal(VvcNaluType::EobNut, &[]));
-    }
-    assemble(units)
 }
 
 fn release(aus: &[VvcAccessUnit]) -> Vec<VvcRegionsOutput<usize>> {

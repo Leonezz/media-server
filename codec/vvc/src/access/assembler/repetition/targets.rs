@@ -2,32 +2,43 @@
 //! A record is always relative to the target picture's entire AU.
 use super::{MaskInput, SdiBinding, Source, bit};
 use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
-use codec_h26x::{SeiPayload, VvcAnnotatedRegionsRef, VvcSeiMessages};
+use codec_h26x::{SeiPayload, VvcAnnotatedRegionsRef, VvcFilmGrainSignal, VvcSeiMessages};
 
 /// A missing update differs from a present one of uncertain scope.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
+    pub grain: Option<(usize, u32, Option<VvcFilmGrainSignal>)>,
     pub masks: MaskInput<'a>,
     pub regions: Option<(usize, u32, Option<VvcAnnotatedRegionsRef<'a>>)>,
     pub cropped_grid: (u32, u32),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) masks: Targets,
     pub(in crate::access) regions: Targets,
+}
+
+impl Default for PictureTargets {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            grain: Targets::new(present),
             masks: Targets::new(present),
             regions: Targets::new(present),
         }
     }
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
-        self.masks.retained_heap_bytes() + self.regions.retained_heap_bytes()
+        self.grain.retained_heap_bytes()
+            + self.masks.retained_heap_bytes()
+            + self.regions.retained_heap_bytes()
     }
 
     pub(in crate::access) fn signals<'a, T>(
@@ -38,6 +49,7 @@ impl PictureTargets {
     ) -> OutputSignals<'a> {
         let layer = config.layer_id();
         OutputSignals {
+            grain: self.grain.local(layer),
             masks: MaskInput {
                 layers: self.masks.layers,
                 geometry: None,
@@ -55,23 +67,25 @@ impl PictureTargets {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::access) struct Targets {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::access) struct Targets<S = SeiPayload> {
     layers: u64,
     seen: u64,
     whole: u64,
-    records: Vec<(u64, Source, SeiPayload)>,
+    records: Vec<(u64, Source, S)>,
 }
 
-impl Targets {
+impl<S: Copy> Targets<S> {
     pub(super) fn new(layers: u64) -> Self {
         Self {
             layers,
-            ..Self::default()
+            seen: 0,
+            whole: 0,
+            records: Vec::new(),
         }
     }
 
-    pub(super) fn insert(&mut self, layers: u64, whole: u64, source: Source, header: SeiPayload) {
+    pub(super) fn insert(&mut self, layers: u64, whole: u64, source: Source, value: S) {
         let layers = layers & self.layers;
         let whole = whole & self.layers;
         let fresh = (whole & !self.whole) | (layers & !self.seen);
@@ -80,11 +94,11 @@ impl Targets {
         // D.2.2 also checks agreement. A first whole-picture declaration
         // supersedes partial coverage. At most two records per VCL layer.
         if fresh != 0 {
-            self.records.push((fresh, source, header));
+            self.records.push((fresh, source, value));
         }
     }
 
-    fn record(&self, layer: VvcLayerId) -> Option<(Source, SeiPayload)> {
+    fn record(&self, layer: VvcLayerId) -> Option<(Source, S)> {
         let bit = bit(layer);
         self.records
             .iter()
@@ -93,6 +107,33 @@ impl Targets {
             .map(|r| (r.1, r.2))
     }
 
+    pub(in crate::access) fn source(
+        &self,
+        layer: VvcLayerId,
+        physical: bool,
+    ) -> Option<(usize, u32)> {
+        let (source, _) = self.record(layer)?;
+        Some((
+            if physical { source.raw } else { source.kept },
+            source.offset,
+        ))
+    }
+
+    fn local(&self, layer: VvcLayerId) -> Option<(usize, u32, Option<S>)> {
+        let (source, value) = self.record(layer)?;
+        Some((
+            source.kept,
+            source.offset,
+            (self.whole & bit(layer) != 0).then_some(value),
+        ))
+    }
+
+    fn retained_heap_bytes(&self) -> usize {
+        self.records.capacity() * size_of::<(u64, Source, S)>()
+    }
+}
+
+impl Targets {
     pub(in crate::access) fn update(
         &self,
         layer: VvcLayerId,
@@ -101,11 +142,7 @@ impl Targets {
         if self.whole & bit(layer) == 0 {
             return None;
         }
-        let (source, _) = self.record(layer)?;
-        Some((
-            if physical { source.raw } else { source.kept },
-            source.offset,
-        ))
+        self.source(layer, physical)
     }
 
     fn signal<'a, T, V>(
@@ -114,17 +151,11 @@ impl Targets {
         units: &'a [(VvcNalUnit, T)],
         at: impl FnOnce(&'a VvcSeiMessages, SeiPayload, u32) -> Option<V>,
     ) -> Option<(usize, u32, Option<V>)> {
-        let (source, header) = self.record(layer)?;
-        let value = match units[source.kept].0.syntax() {
-            VvcSyntax::Sei(messages) if self.whole & bit(layer) != 0 => {
-                at(messages, header, source.offset)
-            }
+        let (index, offset, header) = self.local(layer)?;
+        let value = match (header, units[index].0.syntax()) {
+            (Some(header), VvcSyntax::Sei(messages)) => at(messages, header, offset),
             _ => None,
         };
-        Some((source.kept, source.offset, value))
-    }
-
-    fn retained_heap_bytes(&self) -> usize {
-        self.records.capacity() * size_of::<(u64, Source, SeiPayload)>()
+        Some((index, offset, value))
     }
 }

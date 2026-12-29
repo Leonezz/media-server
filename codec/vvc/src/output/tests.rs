@@ -8,6 +8,7 @@ use wire_codec::WireDecode;
 
 mod drap;
 mod fields;
+mod film_grain;
 mod layered;
 mod masks;
 mod regions;
@@ -77,6 +78,30 @@ fn assemble(nals: impl IntoIterator<Item = VvcNalUnit>) -> Vec<VvcAccessUnit> {
     }
     result.extend(assembler.finish().unwrap());
     result
+}
+
+fn stream_with_updates(data: &[u8], updates: &[&[u8]], eob: bool) -> Vec<VvcAccessUnit> {
+    let mut units = nals(data);
+    let vcl = units
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| n.header().nal_unit_type.is_vcl().then_some(i))
+        .collect::<Vec<_>>();
+    for (&at, &update) in vcl.iter().zip(updates).rev() {
+        if !update.is_empty() {
+            let unit = drap::prefix(0, update.to_vec());
+            let mut header = unit.header();
+            header.nuh_temporal_id_plus1 = units[at].header().nuh_temporal_id_plus1;
+            units.insert(
+                at,
+                VvcNalUnit::try_new(header, unit.payload().clone()).unwrap(),
+            );
+        }
+    }
+    if eob {
+        units.push(nal(VvcNaluType::EobNut, &[]));
+    }
+    assemble(units)
 }
 
 fn nal(kind: VvcNaluType, payload: &'static [u8]) -> VvcNalUnit {

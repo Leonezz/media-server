@@ -452,6 +452,14 @@ impl<T> VvcAccessUnit<T> {
             .regions
             .update(self.picture.header.nuh_layer_id, false)
     }
+    /// Local film grain source, including cancellation and partial scope.
+    /// The pair addresses units() and the logical RBSP payload byte.
+    /// A source alone does not establish whole-picture applicability.
+    pub fn film_grain_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .grain
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     pub(crate) fn output_signals(&self) -> OutputSignals<'_> {
         self.targets.signals(self.config(), &self.units, &self.sdi)
     }

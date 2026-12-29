@@ -10,7 +10,7 @@ fn original_nal(signal: VvcOrderSignal) -> usize {
     nal
 }
 
-const TOP_FIRST: u8 = 0xb9;
+pub(super) const TOP_FIRST: u8 = 0xb9;
 const BOTTOM_FIRST: u8 = 0xf9;
 const TOP_SECOND: u8 = 0xa9;
 const BOTTOM_SECOND: u8 = 0xe9;
@@ -39,7 +39,7 @@ fn coded_fields(mut units: Vec<VvcNalUnit>, signals: &[u8]) -> Vec<VvcNalUnit> {
     out
 }
 
-fn fields(signals: &[u8], eob: bool) -> Vec<VvcAccessUnit> {
+pub(super) fn fields(signals: &[u8], eob: bool) -> Vec<VvcAccessUnit> {
     let mut units = coded_fields(nals(VTM)[..[0, 7, 10, 13][signals.len()]].to_vec(), signals);
     if eob {
         units.push(nal(VvcNaluType::EobNut, &[]));

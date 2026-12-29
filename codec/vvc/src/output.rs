@@ -4,6 +4,7 @@
 mod dpb;
 mod drap;
 mod fields;
+mod film_grain;
 mod layered;
 mod masks;
 mod references;
@@ -15,6 +16,7 @@ use crate::{
     VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, access::VvcDirectReference,
 };
 use dpb::Dpb;
+pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
 pub use masks::{VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState};
 pub use references::{
@@ -114,6 +116,10 @@ pub struct VvcOutputBatch<T> {
     pub after: Vec<T>,
     /// Earlier pending pictures suppressed by sh_no_output_of_prior_pics_flag.
     pub discarded: Vec<T>,
+    /// Implicit single-stage film grain declarations in release order.
+    /// Includes inherited models, partial scope and explicit cancellations.
+    /// Hidden and discarded pictures do not participate.
+    pub film_grain: Vec<VvcFilmGrainOutput<T>>,
     /// OMI evidence for pictures actually released, in presentation order
     /// across before, the current picture and after. Includes continuing
     /// persistence even without a new OMI. Discarded pictures never appear.
@@ -142,6 +148,7 @@ impl<T> VvcOutputBatch<T> {
             before: Vec::new(),
             after: Vec::new(),
             discarded: Vec::new(),
+            film_grain: Vec::new(),
             object_masks: Vec::new(),
             annotated_regions: Vec::new(),
             references: Vec::with_capacity(slices),

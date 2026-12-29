@@ -131,6 +131,13 @@ impl<T> VvcPhysicalAccessUnit<T> {
         self.targets.regions.update(layer, true)
     }
 
+    /// Local film grain source before discard or rewrite. The NAL index
+    /// and logical RBSP payload offset include partial scope and cancels.
+    /// A source alone does not establish whole-picture applicability.
+    pub fn film_grain_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.grain.source(layer, true)
+    }
+
     /// Effective whole-picture DRI for this source layer in decoding order.
     /// A sparse AU may update a layer even if it has no PU in this AU.
     pub fn depth_representation(

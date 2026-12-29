@@ -516,9 +516,7 @@ impl<T: Copy> Dpb<T> {
         let mut entry = Entry::new(picture, Some(id), picture.poc, Marking::Short);
         entry.rap = Some(current);
         if entry.latency.is_some() {
-            entry.signals = self
-                .histories
-                .queue(picture.layer, picture.field, signals.masks);
+            entry.signals = Some(self.histories.queue(picture.layer, picture.field, signals));
             // A later decoded declaration can precede this picture at output.
             entry.regions = regions::Queued::capture(signals);
         }
@@ -595,10 +593,8 @@ impl<T: Copy> Dpb<T> {
             let id = entry
                 .id
                 .ok_or_else(|| VvcCodecError::picture("unavailable output picture"))?;
-            if let Some(signals) = entry.signals.take() {
-                self.histories
-                    .release(id, signals, &mut batch.object_masks)?;
-            }
+            let signals = entry.signals.take().expect("queued output picture");
+            self.histories.release(id, signals, batch)?;
             self.regions.release(
                 entry.layer,
                 id,

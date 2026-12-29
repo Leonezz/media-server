@@ -732,15 +732,6 @@ impl<'a> AuSei<'a> {
             }
             // Content::add has bounded expansion. A lone pending message
             // has at most 56 assigned layers and 1000 subpicture IDs.
-            if whole != 0
-                && let Some(pictures) = &self.timing.pictures
-                && let Some(VvcFilmGrainSignal::Model {
-                    input_depths: Some(depths),
-                    ..
-                }) = messages.film_grain_at(header, offset)
-            {
-                check_grain(pictures, whole, depths)?;
-            }
             if let Some(info) = messages.dependent_rap_at(header, offset) {
                 self.drap.insert(layers, whole, ids, index, info);
             }
@@ -749,6 +740,19 @@ impl<'a> AuSei<'a> {
                 kept: index,
                 offset,
             };
+            if let Some(pictures) = &self.timing.pictures
+                && let Some(grain) = messages.film_grain_at(header, offset)
+                && grain != VvcFilmGrainSignal::Ignored
+            {
+                if let VvcFilmGrainSignal::Model {
+                    input_depths: Some(depths),
+                    ..
+                } = grain
+                {
+                    check_grain(pictures, whole, depths)?;
+                }
+                self.targets.grain.insert(layers, whole, source, grain);
+            }
             if let Some(info) = messages.annotated_regions_at(header, offset) {
                 if let Some(summary) = info.summary() {
                     self.regions

@@ -1,6 +1,6 @@
-//! H.274 §§3.47, 8.16.2 and 8.33.2. Field pairs and object identities
-//! share a CLVS lifetime and advance only at actual DPB releases.
-use super::{OutputError, OutputResult, VvcOrderSignal, masks};
+//! H.274 §§3.47, 8.5.2, 8.16.2 and 8.33.2. Field pairs, film grain
+//! declarations and object identities share a CLVS lifetime.
+use super::{OutputError, OutputResult, VvcOrderSignal, VvcOutputBatch, film_grain, masks};
 use crate::VvcLayerId;
 use codec_h26x::VvcFieldInfo;
 
@@ -77,6 +77,7 @@ struct Clvs<T> {
     ended: bool,
     queued: usize,
     previous: Previous<T>,
+    grain: film_grain::History<T>,
     masks: Option<Box<masks::History<T>>>,
 }
 
@@ -84,6 +85,7 @@ struct Clvs<T> {
 pub(super) struct Queued {
     slot: usize,
     signal: Signal,
+    grain: film_grain::Queued,
     masks: masks::Queued,
 }
 
@@ -115,13 +117,12 @@ impl<T: Copy> Histories<T> {
         &mut self,
         layer: VvcLayerId,
         signal: Signal,
-        input: crate::access::MaskInput<'_>,
-    ) -> Option<Queued> {
+        input: crate::access::OutputSignals<'_>,
+    ) -> Queued {
+        // Even an unannotated frame can follow a later-decoded update
+        // in output order. Pin its slot now, before a layer-only restart.
         let slot = match self.active(layer) {
             Some(slot) => slot,
-            // A picture already in the DPB can follow a later-decoded
-            // persistent update in output order.
-            None if matches!(signal, Signal::Frame) && !masks::tracks(input, layer) => return None,
             None => {
                 let i = self
                     .slots
@@ -136,17 +137,19 @@ impl<T: Copy> Histories<T> {
                     ended: false,
                     queued: 0,
                     previous: Previous::Closed,
+                    grain: None,
                     masks: None,
                 });
                 i
             }
         };
         self.slots[slot].as_mut().expect("active CLVS").queued += 1;
-        Some(Queued {
+        Queued {
             slot,
             signal,
-            masks: masks::Queued::capture(input, layer, &mut self.budget),
-        })
+            grain: film_grain::Queued::capture(input),
+            masks: masks::Queued::capture(input.masks, layer, &mut self.budget),
+        }
     }
 
     pub(super) fn release(
@@ -155,13 +158,20 @@ impl<T: Copy> Histories<T> {
         Queued {
             slot,
             signal,
+            grain,
             masks,
         }: Queued,
-        events: &mut Vec<super::VvcMaskOutput<T>>,
+        batch: &mut VvcOutputBatch<T>,
     ) -> OutputResult<T, ()> {
         let clvs = self.slots[slot].as_mut().expect("queued CLVS");
         clvs.previous = clvs.previous.release(id, signal)?;
-        masks.release(id, &mut clvs.masks, &mut self.budget, events)?;
+        masks.release(
+            id,
+            &mut clvs.masks,
+            &mut self.budget,
+            &mut batch.object_masks,
+        )?;
+        grain.release(id, &mut clvs.grain, &mut batch.film_grain);
         clvs.queued -= 1;
         if clvs.ended && clvs.queued == 0 {
             self.close(slot)?;
