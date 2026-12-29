@@ -54,6 +54,8 @@ pub enum ManifestFetchOutcome {
 pub enum SegmentKind {
     Initialization,
     Media,
+    /// LL-HLS media part. Its HTTP response may end within a video PES.
+    Part,
     Subtitle,
 }
 
@@ -498,7 +500,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         if !self.running()? {
             return Ok(false);
         }
-        if input.track.demux.has_pending_vvc() {
+        if input.track.demux.has_pending_video() {
             input.track.continuation.resume_video_tail();
         }
         match self
@@ -520,6 +522,10 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         kind: SegmentKind,
         input: &mut TrackInput<'_>,
     ) -> Result<SegmentStreamOutcome, SegmentFailure> {
+        let (kind, boundary) = match kind {
+            SegmentKind::Part => (SegmentKind::Media, MpegTsBoundary::Part),
+            _ => (kind, MpegTsBoundary::Segment),
+        };
         let TrackInput {
             track: input,
             sequencer,
@@ -676,7 +682,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             && let Some(outcome) = self
                 .segment_output()
                 .1
-                .decode(input, sequencer, DemuxStep::End(MpegTsBoundary::Segment))
+                .decode(input, sequencer, DemuxStep::End(boundary))
                 .await?
         {
             return Ok(outcome);
@@ -814,13 +820,10 @@ impl SegmentEvidence {
             SegmentKind::Media if !input.continuation.active() => {
                 Ok(SegmentStreamOutcome::ProbeRejected(None))
             }
-            SegmentKind::Media if input.demux.pending_vvc_since(self.first_packet) => {
+            // Only decoder state advanced by this response counts. Replaying
+            // accepted TS packets would invalidate the continuity counters.
+            SegmentKind::Media if input.demux.ts_video_continues_since(self.first_packet) => {
                 input.continuation.remember_video_tail();
-                Ok(SegmentStreamOutcome::Completed)
-            }
-            // A complete parameter PES has already advanced the selected
-            // transport and decoder state. Replaying it would break CC.
-            SegmentKind::Media if input.demux.ts_parameters_only_since(self.first_packet) => {
                 Ok(SegmentStreamOutcome::Completed)
             }
             SegmentKind::Media

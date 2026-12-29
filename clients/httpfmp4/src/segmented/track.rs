@@ -163,6 +163,18 @@ pub struct MpegTsVideoTail {
     // A configuration may be complete long before its first timed picture.
     // Keep only the latest, with the original frame sequence for lineage.
     configuration: Option<(u64, SequencedMediaFrame)>,
+    /// A decoder may still hold a previous rendition's configuration. Its
+    /// first accepted replacement picture must install a local one.
+    needs_configuration: bool,
+}
+
+impl MpegTsVideoTail {
+    pub fn new_rendition() -> Self {
+        Self {
+            needs_configuration: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Only compare against positions committed *before* this response. A response
@@ -225,7 +237,7 @@ impl<'a> SegmentContinuation<'a> {
     }
 
     pub(super) fn resume_video_tail(&mut self) {
-        if let Some(tail) = self.ts_tail.take() {
+        if let Some(tail) = &self.ts_tail {
             self.after.video = tail.after;
             self.switch_entered = tail.switch_entry.is_some();
             self.switch_entry_source_dts = tail.switch_entry.unwrap_or_default();
@@ -292,16 +304,24 @@ impl<'a> SegmentContinuation<'a> {
     fn take_video_config(
         &mut self,
         video_config_packet: Option<u64>,
-    ) -> Option<SequencedMediaFrame> {
-        let staged = self
-            .ts_tail
-            .as_deref_mut()
-            .and_then(|tail| tail.configuration.take());
-        if let Some((packet, config)) = staged {
+    ) -> HttpFmp4ClientResult<Option<SequencedMediaFrame>> {
+        let Some(tail) = &mut self.ts_tail else {
+            return Ok(self.pending_inband_video_cfg.take());
+        };
+        let config = if let Some((packet, config)) = tail.configuration.take() {
             // A PMT can reassign even the same PID to a new parameter table.
-            return (Some(packet) == video_config_packet).then_some(config);
+            (Some(packet) == video_config_packet).then_some(config)
+        } else {
+            self.pending_inband_video_cfg.take()
+        };
+        if tail.needs_configuration && config.is_none() {
+            return Err(mpegts_adapter::MpegTsAdapterError::MissingCodecConfig(
+                "video parameter sets for the selected rendition",
+            )
+            .into());
         }
-        self.pending_inband_video_cfg.take()
+        tail.needs_configuration = false;
+        Ok(config)
     }
 
     #[cfg(test)]
@@ -803,8 +823,9 @@ impl TrackResponse<'_> {
             }
             match &item.frame {
                 MediaFrame::Video { .. } => {
-                    if let Some(mut cfg_item) =
-                        self.continuation.take_video_config(ts.video_config_packet)
+                    if let Some(mut cfg_item) = self
+                        .continuation
+                        .take_video_config(ts.video_config_packet)?
                     {
                         cfg_item
                             .frame

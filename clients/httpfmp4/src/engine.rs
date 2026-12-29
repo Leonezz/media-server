@@ -30,6 +30,7 @@ struct FrameBatch {
 /// Evidence available to the demuxer at different HLS boundaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MpegTsBoundary {
+    Part,
     Segment,
     Timeline,
     Stream,
@@ -194,18 +195,14 @@ impl HttpFmp4DemuxEngine {
         }
     }
 
-    pub fn has_pending_vvc(&self) -> bool {
-        self.pending_vvc_since(0)
+    pub fn has_pending_video(&self) -> bool {
+        matches!(&self.backend, DemuxBackend::MpegTs { demux, .. }
+            if demux.pending_video_packet_seqs().next().is_some())
     }
 
-    pub(crate) fn pending_vvc_since(&self, first_packet: u64) -> bool {
+    pub(crate) fn ts_video_continues_since(&self, first_packet: u64) -> bool {
         matches!(&self.backend, DemuxBackend::MpegTs { demux, .. }
-            if demux.pending_vvc_packet_seqs().any(|seq| seq >= first_packet))
-    }
-
-    pub(crate) fn ts_parameters_only_since(&self, first_packet: u64) -> bool {
-        matches!(&self.backend, DemuxBackend::MpegTs { demux, .. }
-            if demux.parameters_only_since(first_packet))
+            if demux.video_continues_since(first_packet))
     }
 
     /// Whether an `#EXT-X-SKIP` delta playlist must still have an `#EXT-X-MAP` initialization segment.
@@ -230,6 +227,23 @@ impl HttpFmp4DemuxEngine {
         {
             demux.reset_transport();
             pkt_units.discard_in_flight();
+            *segment_stream_origin = demux.input_offset();
+        }
+    }
+
+    /// A TS rendition owns both the parameter table and its captured
+    /// origins. Keep only session progress and the presentation clock.
+    pub fn reset_rendition(&mut self) {
+        if let DemuxBackend::MpegTs {
+            demux,
+            pkt_units,
+            stream_info_committed,
+            segment_stream_origin,
+        } = &mut self.backend
+        {
+            demux.reset_rendition();
+            pkt_units.clear();
+            *stream_info_committed = false;
             *segment_stream_origin = demux.input_offset();
         }
     }
@@ -719,8 +733,12 @@ impl HttpFmp4DemuxEngine {
         };
         let res = match step {
             DemuxStep::Bytes(chunk) => demux.push_bytes_traced(chunk, &mut record),
-            DemuxStep::End(MpegTsBoundary::Segment) => {
-                let result = demux.finish_segment_traced(&mut record);
+            DemuxStep::End(boundary @ (MpegTsBoundary::Segment | MpegTsBoundary::Part)) => {
+                let result = if boundary == MpegTsBoundary::Part {
+                    demux.finish_part_traced(&mut record)
+                } else {
+                    demux.finish_segment_traced(&mut record)
+                };
                 *segment_stream_origin = demux.input_offset();
                 result
             }

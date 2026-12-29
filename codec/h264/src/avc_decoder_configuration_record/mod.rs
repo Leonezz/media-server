@@ -238,6 +238,35 @@ impl AvcDecoderConfigurationRecord {
         Ok((sps, pps))
     }
 
+    /// Build a decoder record from the in-band tables. The first picture
+    /// selects the primary sequence, regardless of the order of SPS entries.
+    pub fn try_from_inband_parameter_sets(
+        sequences: &[Sps],
+        pictures: &[Pps],
+    ) -> H264CodecResult<Self> {
+        let primary = pictures.first().ok_or(H264CodecError::ParameterField {
+            field: "num_of_picture_parameter_sets",
+        })?;
+        let sps = sequences
+            .iter()
+            .find(|s| s.seq_parameter_set_id == primary.seq_parameter_set_id)
+            .ok_or(H264CodecError::MissingSps {
+                id: primary.seq_parameter_set_id,
+            })?;
+        let compat = (u8::from(sps.constraint_set0_flag) << 7)
+            | (u8::from(sps.constraint_set1_flag) << 6)
+            | (u8::from(sps.constraint_set2_flag) << 5)
+            | (u8::from(sps.constraint_set3_flag) << 4)
+            | (u8::from(sps.constraint_set4_flag) << 3)
+            | (u8::from(sps.constraint_set5_flag) << 2);
+
+        Self::try_from_parameter_sets(
+            [sps.profile_idc, compat, sps.level_idc],
+            sequences,
+            pictures,
+        )
+    }
+
     /// Construct avcC from the advertised profile, compatibility and level bytes.
     /// The parameter sets can be absent when signalled out of band.
     pub fn try_from_parameter_sets(
@@ -306,18 +335,7 @@ impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
     type Error = H264CodecError;
 
     fn try_from((sps, pps): (&Sps, &Pps)) -> H264CodecResult<Self> {
-        let compat = (u8::from(sps.constraint_set0_flag) << 7)
-            | (u8::from(sps.constraint_set1_flag) << 6)
-            | (u8::from(sps.constraint_set2_flag) << 5)
-            | (u8::from(sps.constraint_set3_flag) << 4)
-            | (u8::from(sps.constraint_set4_flag) << 3)
-            | (u8::from(sps.constraint_set5_flag) << 2);
-
-        Self::try_from_parameter_sets(
-            [sps.profile_idc, compat, sps.level_idc],
-            std::slice::from_ref(sps),
-            std::slice::from_ref(pps),
-        )
+        Self::try_from_inband_parameter_sets(std::slice::from_ref(sps), std::slice::from_ref(pps))
     }
 }
 

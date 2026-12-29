@@ -218,7 +218,9 @@ impl HlsPullEngine {
         };
         let disc_seq = track.active_discontinuity_sequence.unwrap_or(0);
         let continuation = match request {
-            MediaRequest::Init => SegmentContinuation::default(),
+            MediaRequest::Init => {
+                SegmentContinuation::default().with_mpegts_tail(&mut track.ts_tail)
+            }
             MediaRequest::Media(msn) => {
                 let fallback_iv = track
                     .segment_keys

@@ -666,17 +666,58 @@ async fn parameter_only_segments_advance_without_a_tap_or_an_extra_sample() {
     }
 }
 
-#[tokio::test]
-async fn layer_switch_keeps_the_staged_configuration_of_the_inherited_ts_demuxer() {
-    use client_utils::sink::ClientControl;
-    use mpegts_formats::stream_type;
-    use vvc_fixture::{BASE, transport};
-    use wire_codec::nalu::find_annexb_nalu_ranges;
+// A complete 16x16 libx264 Baseline red IDR encoded with sps-id=1.
+// The original SPS/PPS and slice all name ID 1, unlike avc_cavlc.h264.
+const AVC_PARAMS_1: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0x56, 0x47, 0xb0, 0x11, 0x00, 0x00, 0x03, 0x00,
+    0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0f, 0x12, 0x26, 0x48, 0x00, 0x00, 0x00, 0x01, 0x68, 0x48,
+    0xb8, 0x3c, 0xb2,
+];
+const AVC_IDR_1: &[u8] = &[
+    0x00, 0x00, 0x01, 0x65, 0x88, 0x41, 0x02, 0xbc, 0x46, 0x28, 0x00, 0x09, 0x00, 0xc7, 0x00, 0x01,
+    0x0e, 0xb8, 0xe0, 0x00, 0x25, 0xf1, 0x80,
+];
 
-    let source = include_bytes!("../../../analyzer/decode/tests/avc_cavlc.h264");
-    let (idr, _) = find_annexb_nalu_ranges(source).nth(2).unwrap();
-    let head = transport(stream_type::AVC, &[(&source[..idr.start], None, None)]);
-    let tail = transport(stream_type::AVC, &[(&source[idr], Some(BASE), None)]);
+fn assert_avc_chain(frames: &[client_utils::sink::SequencedMediaFrame], pps_id: u8, sets: usize) {
+    assert_eq!(frames.len(), 2);
+    let MediaFrame::VideoConfig { config, .. } = &frames[0].frame else {
+        panic!("missing video configuration")
+    };
+    config.validate_parameter_sets().unwrap();
+    let VideoConfig::H264(avc) = config.as_ref() else {
+        panic!("expected AVC")
+    };
+    assert_eq!(avc.pps.as_ref().unwrap().pic_parameter_set_id, pps_id);
+    assert_eq!(avc.sps.as_ref().unwrap().seq_parameter_set_id, pps_id);
+    let avcc = avc.avc_decoder_configuration_record.as_ref().unwrap();
+    assert_eq!(avcc.picture_parameter_sets.len(), sets);
+    assert_eq!(avcc.sequence_parameter_sets.len(), sets);
+    assert_eq!(
+        avcc.picture_parameter_sets[0]
+            .parameter_set
+            .pic_parameter_set_id,
+        pps_id
+    );
+    assert!(frames[1].frame.is_video_key_frame());
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
+    let mut out = BytesMut::new();
+    for item in frames {
+        mux.push_frame(&item.frame, &mut out).unwrap();
+    }
+    assert!(!out.is_empty());
+}
+
+async fn switch_ts_after_head(
+    low_head: Vec<u8>,
+    high_head: &[u8],
+    high_tail: &[u8],
+    session: SessionOptions,
+) -> (
+    hls_client::errors::HlsClientResult<hls_client::client::HlsPullReport>,
+    Vec<client_utils::sink::SequencedMediaFrame>,
+) {
+    use client_utils::sink::ClientControl;
+
     let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500\nlayers/low/index.m3u8\n\
         #EXT-X-STREAM-INF:BANDWIDTH=2000\nlayers/high/index.m3u8\n";
     let media = b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.04,\nhead.ts\n\
@@ -688,8 +729,18 @@ async fn layer_switch_keeps_the_staged_configuration_of_the_inherited_ts_demuxer
             ("/master.m3u8".into(), playlist(master)),
             ("/layers/low/index.m3u8".into(), playlist(media)),
             ("/layers/high/index.m3u8".into(), playlist(media)),
-            ("/layers/low/head.ts".into(), ("video/mp2t".into(), head)),
-            ("/layers/high/tail.ts".into(), ("video/mp2t".into(), tail)),
+            (
+                "/layers/low/head.ts".into(),
+                ("video/mp2t".into(), low_head),
+            ),
+            (
+                "/layers/high/head.ts".into(),
+                ("video/mp2t".into(), high_head.to_vec()),
+            ),
+            (
+                "/layers/high/tail.ts".into(),
+                ("video/mp2t".into(), high_tail.to_vec()),
+            ),
         ]),
         move |path| {
             if path == "/layers/low/head.ts" {
@@ -700,10 +751,10 @@ async fn layer_switch_keeps_the_staged_configuration_of_the_inherited_ts_demuxer
         },
     )
     .await;
-    let (mut sink, rx) = frame_channel(4);
+    let (mut sink, rx) = frame_channel(8);
     let report = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
         preferred_layer: Some("low".into()),
-        session: SessionOptions::ordered(),
+        session,
         low_latency: false,
         ..Default::default()
     })
@@ -712,15 +763,263 @@ async fn layer_switch_keeps_the_staged_configuration_of_the_inherited_ts_demuxer
         &mut sink,
         Some(&mut commands),
     )
-    .await
-    .unwrap();
+    .await;
     drop(sink);
-    let frames: Vec<_> = rx.collect().await;
-    assert_eq!(report.segments_fetched, 2);
-    assert_eq!(report.playlists_fetched, 3);
-    assert_eq!(frames.len(), 2);
-    assert!(matches!(frames[0].frame, MediaFrame::VideoConfig { .. }));
-    assert!(frames[1].frame.is_video_key_frame());
+    (report, rx.collect().await)
+}
+
+#[tokio::test]
+async fn layer_switch_reads_the_target_ts_parameter_prefix_before_its_first_picture() {
+    use mpegts_formats::stream_type;
+    use vvc_fixture::{BASE, transport};
+    use wire_codec::nalu::find_annexb_nalu_ranges;
+
+    let source = include_bytes!("../../../analyzer/decode/tests/avc_cavlc.h264");
+    let (idr, _) = find_annexb_nalu_ranges(source).nth(2).unwrap();
+    let head = transport(stream_type::AVC, &[(&source[..idr.start], None, None)]);
+    let high = transport(
+        stream_type::AVC,
+        &[(AVC_PARAMS_1, None, None), (AVC_IDR_1, Some(BASE), None)],
+    );
+    let (high_head, high_tail) = high.split_at(vvc_fixture::second_pes(&high));
+    for session in [SessionOptions::ordered(), SessionOptions::default()] {
+        let (report, frames) =
+            switch_ts_after_head(head.clone(), high_head, high_tail, session).await;
+        let report = report.unwrap();
+        assert_eq!(report.playlists_fetched, 3);
+        assert_avc_chain(&frames, 1, 1);
+        assert_eq!(report.segments_fetched, 3);
+    }
+}
+
+#[tokio::test]
+async fn ts_switch_after_playback_requires_target_config_and_preserves_prefix() {
+    use hls_client::errors::HlsClientError;
+    use mpegts_adapter::MpegTsAdapterError;
+    use mpegts_formats::stream_type;
+    use vvc_fixture::{BASE, transport};
+    use wire_codec::nalu::find_annexb_nalu_ranges;
+
+    let source = include_bytes!("../../../analyzer/decode/tests/avc_cavlc.h264");
+    let (idr, _) = find_annexb_nalu_ranges(source).nth(2).unwrap();
+    let head = transport(stream_type::AVC, &[(&source[..idr.end], Some(BASE), None)]);
+    let high_head = transport(stream_type::AVC, &[(AVC_PARAMS_1, None, None)]);
+    let complete = [AVC_PARAMS_1, AVC_IDR_1].concat();
+    for (picture, configured) in [(complete.as_slice(), true), (AVC_IDR_1, false)] {
+        let tail = transport(stream_type::AVC, &[(picture, Some(BASE + 3_600), None)]);
+        for session in [SessionOptions::ordered(), SessionOptions::default()] {
+            let (report, frames) =
+                switch_ts_after_head(head.clone(), &high_head, &tail, session).await;
+            assert_avc_chain(&frames[..2], 0, 1);
+            if configured {
+                assert_eq!(report.unwrap().segments_fetched, 2);
+                assert_avc_chain(&frames[2..], 1, 1);
+                assert_eq!(frames[3].frame.get_decode_timestamp_ns(), 40_000_000);
+            } else {
+                assert_eq!(frames.len(), 2);
+                assert!(matches!(
+                    report,
+                    Err(HlsClientError::MpegTsAdapter(
+                        MpegTsAdapterError::MissingCodecConfig(_)
+                    ))
+                ));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn staged_ts_configuration_uses_the_picture_chain_across_parameter_orders() {
+    use mpegts_formats::stream_type;
+    use vvc_fixture::{BASE, second_pes, transport};
+    use wire_codec::nalu::find_annexb_nalu_ranges;
+
+    let source = include_bytes!("../../../analyzer/decode/tests/avc_cavlc.h264");
+    let (idr, _) = find_annexb_nalu_ranges(source).nth(2).unwrap();
+    let params0 = &source[..idr.start];
+    for prefix in [
+        [params0, AVC_PARAMS_1].concat(),
+        [AVC_PARAMS_1, params0].concat(),
+    ] {
+        for (picture, pps_id) in [(AVC_IDR_1, 1), (&source[idr.clone()], 0)] {
+            let wire = transport(
+                stream_type::AVC,
+                &[(&prefix, None, None), (picture, Some(BASE), None)],
+            );
+            let (head, tail) = wire.split_at(second_pes(&wire));
+            let url = ts_playlist("#EXTINF:0.04,\na.ts\n#EXTINF:0.04,\nb.ts\n", head, tail).await;
+            for session in [SessionOptions::ordered(), SessionOptions::default()] {
+                let (mut sink, rx) = frame_channel(8);
+                let report = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                    session,
+                    ..Default::default()
+                })
+                .pull_into_sink(&url, &mut sink)
+                .await
+                .unwrap();
+                drop(sink);
+                let frames: Vec<_> = rx.collect().await;
+                assert_avc_chain(&frames, pps_id, 2);
+                assert_eq!(report.segments_fetched, 2);
+                assert_eq!(report.segments_skipped, 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ts_parameter_progress_belongs_to_the_part_completing_the_pes() {
+    use mpegts_formats::{TS_PACKET_LEN, stream_type};
+    use vvc_fixture::{BASE, second_pes, transport};
+    use wire_codec::nalu::find_annexb_nalu_ranges;
+
+    let (pps, _) = find_annexb_nalu_ranges(AVC_PARAMS_1).nth(1).unwrap();
+    // Place the PPS in packet two of its bounded PES using a filler-data NAL.
+    let padded = [
+        &[0, 0, 1, 0x0c][..],
+        &[0xff; TS_PACKET_LEN],
+        &[0x80],
+        &AVC_PARAMS_1[pps.clone()],
+    ]
+    .concat();
+    let wire = transport(
+        stream_type::AVC,
+        &[
+            (&AVC_PARAMS_1[..pps.start], None, None),
+            (&padded, None, None),
+            (AVC_IDR_1, Some(BASE), None),
+        ],
+    );
+    let pps_start = second_pes(&wire);
+    let picture = pps_start + second_pes(&wire[pps_start..]);
+    // A part may also end before *any* parameter table update. A bounded
+    // PES is real continuation state until its final payload packet arrives.
+    let joined = [&AVC_PARAMS_1[..pps.start], &padded].concat();
+    let combined = transport(
+        stream_type::AVC,
+        &[(&joined, None, None), (AVC_IDR_1, Some(BASE), None)],
+    );
+    let combined_picture = second_pes(&combined);
+    let manifest =
+        b"#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n#EXT-X-PART-INF:PART-TARGET=0.3\n\
+        #EXT-X-PART:DURATION=0.3,URI=\"sps.ts\",INDEPENDENT=YES\n\
+        #EXT-X-PART:DURATION=0.3,URI=\"pps.ts\"\n\
+        #EXT-X-PART:DURATION=0.3,URI=\"idr.ts\"\n#EXT-X-ENDLIST\n";
+    for (wire, cut, picture) in [
+        (&wire, pps_start, picture),
+        (&wire, pps_start + TS_PACKET_LEN, picture),
+        (
+            &combined,
+            combined_picture - TS_PACKET_LEN,
+            combined_picture,
+        ),
+    ] {
+        assert!(cut < picture);
+        let media = |bytes: &[u8]| ("video/mp2t".into(), bytes.to_vec());
+        let base = serve_routes(HashMap::from([
+            (
+                "/parts.m3u8".into(),
+                ("application/vnd.apple.mpegurl".into(), manifest.to_vec()),
+            ),
+            ("/sps.ts".into(), media(&wire[..cut])),
+            ("/pps.ts".into(), media(&wire[cut..picture])),
+            ("/idr.ts".into(), media(&wire[picture..])),
+        ]))
+        .await;
+        for session in [SessionOptions::default(), SessionOptions::ordered()] {
+            let (mut sink, rx) = frame_channel(8);
+            let report = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                session,
+                low_latency: true,
+                ..Default::default()
+            })
+            .pull_into_sink(&base.join("parts.m3u8").unwrap(), &mut sink)
+            .await
+            .unwrap();
+            drop(sink);
+            assert_eq!((report.parts_fetched, report.parts_skipped), (3, 0));
+            let frames: Vec<_> = rx.collect().await;
+            assert_avc_chain(&frames, 1, 1);
+        }
+    }
+    // This relaxation belongs to partial segments. A real EOF still
+    // rejects the incomplete bounded PES, even at a TS packet boundary.
+    let partial = &combined[..combined_picture - TS_PACKET_LEN];
+    for segment in [
+        "#EXT-X-PART-INF:PART-TARGET=0.3\n#EXT-X-PART:DURATION=0.3,URI=\"a.ts\",INDEPENDENT=YES\n",
+        "#EXTINF:0.3,\na.ts\n",
+    ] {
+        let url = ts_playlist(segment, partial, &[]).await;
+        let (mut sink, rx) = frame_channel(8);
+        let result = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+            session: SessionOptions::ordered(),
+            low_latency: true,
+            ..Default::default()
+        })
+        .pull_into_sink(&url, &mut sink)
+        .await;
+        assert!(result.unwrap_err().is_truncated_segment());
+        drop(sink);
+        assert_eq!(rx.count().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn ts_pmt_remap_cannot_erase_an_untimed_picture_in_the_same_response() {
+    use hls_client::errors::HlsClientError;
+    use mpegts_formats::{
+        Pid, PmtSection, PmtStream, TS_PACKET_LEN, TsPacket, packetize_bytes, stream_type,
+    };
+    use vvc_fixture::{second_pes, transport};
+    use wire_codec::WireEncode;
+    let data = transport(
+        stream_type::AVC,
+        &[(AVC_IDR_1, None, None), (AVC_PARAMS_1, None, None)],
+    );
+    let (head, tail) = data.split_at(second_pes(&data));
+    for pid in [
+        mpegts_adapter::DEFAULT_VIDEO_PID,
+        mpegts_adapter::DEFAULT_VIDEO_PID + 1,
+    ] {
+        let video = Pid::new(pid).unwrap();
+        let pmt = PmtSection::new(
+            1,
+            1,
+            video,
+            vec![],
+            vec![PmtStream {
+                stream_type: stream_type::AVC,
+                elementary_pid: video,
+                descriptors: vec![],
+            }],
+        )
+        .unwrap();
+        let pmt_pid = Pid::new(mpegts_adapter::DEFAULT_PMT_PID).unwrap();
+        let payload = [&[0][..], &pmt.encode_to_bytes().unwrap()].concat();
+        let mut wire = head.to_vec();
+        for packet in packetize_bytes(pmt_pid, &mut 1, true, None, &payload).unwrap() {
+            wire.extend_from_slice(&packet);
+        }
+        for bytes in tail.as_chunks::<TS_PACKET_LEN>().0 {
+            let mut packet = TsPacket::decode_exact(bytes.as_slice()).unwrap();
+            packet.pid = video;
+            wire.extend_from_slice(&packet.encode_to_bytes().unwrap());
+        }
+        let url = ts_playlist("#EXTINF:0.04,\na.ts\n", &wire, &[]).await;
+        let (mut sink, rx) = frame_channel(8);
+        let result = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+            session: SessionOptions::ordered(),
+            ..Default::default()
+        })
+        .pull_into_sink(&url, &mut sink)
+        .await;
+        assert!(
+            matches!(result, Err(HlsClientError::MissingSegment { msn: 0 })),
+            "{result:?}"
+        );
+        drop(sink);
+        assert_eq!(rx.count().await, 0);
+    }
 }
 
 #[tokio::test]
