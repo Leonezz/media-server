@@ -1,5 +1,8 @@
 //! RFC 9639 Appendix D.1–D.3. The byte strings exclude unrelated metadata
 //! blocks. Channel properties and samples also checked against libFLAC.
+#[cfg(feature = "decode")]
+mod pcm;
+
 use super::{EXAMPLE, check_coverage};
 use crate::{
     ChannelAssignment, FlacError, Frame, FrameBoundary, ResidualCoding, ResidualMethod, Samples,
@@ -180,11 +183,15 @@ fn linear_prediction_keeps_signed_coefficients_and_escape_partitions() {
 
 // Build a separately bounded 8-bit, mono frame with an explicit block size.
 fn mono(count: u8, fields: &[(u32, u64)]) -> Bytes {
+    synthetic(0x02, count, fields)
+}
+
+fn synthetic(assignment_and_depth: u8, count: u8, fields: &[(u32, u64)]) -> Bytes {
     use wire_codec::{
         BitWrite, MsbBitWriter,
         crc::{crc8_07, crc16_8005},
     };
-    let mut frame = D3_LPC[..5].to_vec();
+    let mut frame = vec![0xff, 0xf8, 0x68, assignment_and_depth, 0];
     frame.push(count - 1);
     frame.push(crc8_07(0, &frame));
     let mut bits = MsbBitWriter::new();
@@ -402,6 +409,11 @@ fn inherited_precision_and_one_sided_frame_bounds_use_the_current_stream() {
             panic!()
         };
         assert_eq!(*value, -(1i64 << (precision - 1)));
+        #[cfg(feature = "decode")]
+        assert_eq!(
+            frame.decode_pcm(FrameBoundary::Last).unwrap(),
+            [*value as i32]
+        );
     }
 }
 
@@ -422,7 +434,17 @@ fn decorrelated_channels_can_straddle_bytes_and_need_a_signed_33rd_bit() {
     body.byte_align_zero();
     raw.extend_from_slice(&body.into_bytes());
     raw.extend_from_slice(&crc16_8005(0, &raw).to_be_bytes());
-    let (frame, tree) = check_frame(&EXAMPLE[8..42], &raw);
+    let mut info = EXAMPLE[8..42].to_vec();
+    info[4..10].fill(0);
+    info[13] = 0xf0;
+    info[12] |= 1;
+    info[18..].fill(0);
+    let (frame, tree) = check_frame(&info, &raw);
+    #[cfg(feature = "decode")]
+    assert_eq!(
+        frame.decode_pcm(FrameBoundary::Last).unwrap(),
+        [i32::MAX, i32::MIN]
+    );
     let channels = frame.subframes();
     assert_eq!(channels[0].bit_range(), 56..97);
     assert_eq!(channels[1].bit_range(), 97..137);

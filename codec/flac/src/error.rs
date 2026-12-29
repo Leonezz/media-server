@@ -74,6 +74,20 @@ pub enum FlacError {
         min: usize,
         max: usize,
     },
+    #[error("FLAC prediction exceeds {precision} bits in coded channel {channel}, sample {sample}")]
+    PredictionOverflow {
+        channel: u8,
+        sample: u16,
+        precision: u8,
+    },
+    #[error(
+        "FLAC stereo reconstruction exceeds {precision} bits in output channel {channel}, sample {sample}"
+    )]
+    StereoOverflow {
+        channel: u8,
+        sample: u16,
+        precision: u8,
+    },
 }
 
 impl Diagnostic for FlacError {
@@ -119,6 +133,16 @@ impl Diagnostic for FlacError {
             Self::FramePadding => reason!("flac.frame_padding"),
             Self::FrameCrc { expected, actual } => reason!("flac.frame_crc", expected, actual),
             Self::FrameSize { actual, min, max } => reason!("flac.frame_size", actual, min, max),
+            Self::PredictionOverflow {
+                channel,
+                sample,
+                precision,
+            } => reason!("flac.prediction_overflow", channel, sample, precision),
+            Self::StereoOverflow {
+                channel,
+                sample,
+                precision,
+            } => reason!("flac.stereo_overflow", channel, sample, precision),
         })
     }
 }
