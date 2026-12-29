@@ -5,7 +5,7 @@ use super::{
     MvField, Rect, Result, TemporalMergeInputs, VvcSliceReferences, backend, mmvd,
 };
 use oxideav_h266::{
-    affine::derive_subblock_mvs,
+    affine::{SubblockMvGrid, derive_subblock_mvs},
     affine_amvp::{AffineMvpCandidate, cumulate_affine_mvd_cp, derive_final_affine_cpmvs},
     affine_merge::{
         AffineCpRecord, AffineMergeCandidate, ConstructedAffineFlags, InheritedAffineCandidate,
@@ -138,32 +138,34 @@ impl Spatial {
     }
 }
 
-// With TMVP disabled neither SbCol nor the fourth corner is present.
-// A constructed or inherited candidate can also have zero CPMVs.
-pub(super) fn check_padding(
+// No TMVP means neither SbCol nor the temporal fourth corner can
+// enter the list. Count both inherited slots before selecting the
+// spatial model. Identical CPMVs do not identify the candidate kind.
+pub(super) fn resampled<R>(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,
+    refs: &VvcSliceReferences<R>,
     prior: &ProjectedSbCol,
-) -> Result<()> {
-    let spatial = Spatial::read(walker, info, prior)?;
+) -> Result<Affine> {
     let list = candidates(
         info,
-        spatial,
+        Spatial::read(walker, info, prior)?,
         false,
         None,
         walker.sps().tool_flags.six_param_affine_enabled_flag,
         walker.cu_tool_flags().max_num_subblock_merge_cand,
     );
-    require_padding(&list, info.inter.merge_data.merge_subblock_idx)
+    let selected = resampled_candidate(&list, info.inter.merge_data.merge_subblock_idx)?;
+    Affine::merge(walker, refs, selected)
 }
 
-fn require_padding(list: &SubblockMergeList, index: u32) -> Result<()> {
+fn resampled_candidate(list: &SubblockMergeList, index: u32) -> Result<AffineMergeCandidate> {
     match list.pick(index) {
-        Some((Zero, _)) => Ok(()),
-        Some(_) => Err(DecodeError::Unsupported(
-            "scaled affine merge requires zero padding",
-        )),
-        None => Err(DecodeError::InconsistentPicture),
+        Some((Zero | Const(1 | 5 | 6), selected)) => Ok(selected),
+        Some((InheritedA | InheritedB, _)) => {
+            Err(DecodeError::Unsupported("scaled inherited affine merge"))
+        }
+        _ => Err(DecodeError::InconsistentPicture),
     }
 }
 
@@ -195,15 +197,7 @@ pub(super) fn prepare<R>(
         tools.six_param_affine_enabled_flag,
         walker.cu_tool_flags().max_num_subblock_merge_cand,
     )?;
-    let lists = control_points(refs, selected)?;
-    Ok((
-        view,
-        Affine {
-            lists,
-            bcw: selected.bcw_idx,
-            history: walker.hmvp_table().entries.clone(),
-        },
-    ))
+    Ok((view, Affine::merge(walker, refs, selected)?))
 }
 
 fn control_points<R>(
@@ -330,6 +324,18 @@ fn explicit_l0(info: &LeafCuInfo, picture: [u32; 2]) -> Result<AffineCpmvs> {
 }
 
 impl Affine {
+    fn merge<R>(
+        walker: &CtuWalker<'_, '_>,
+        refs: &VvcSliceReferences<R>,
+        selected: AffineMergeCandidate,
+    ) -> Result<Self> {
+        Ok(Self {
+            lists: control_points(refs, selected)?,
+            bcw: selected.bcw_idx,
+            history: walker.hmvp_table().entries.clone(),
+        })
+    }
+
     pub(in crate::decode::rpr) fn explicit<R>(
         walker: &CtuWalker<'_, '_>,
         refs: &VvcSliceReferences<R>,
@@ -349,39 +355,85 @@ impl Affine {
         })
     }
 
-    pub(in crate::decode::rpr) fn verify(&self, walker: &CtuWalker<'_, '_>, r: Rect) -> Result<()> {
+    pub(in crate::decode::rpr) fn verify(
+        &self,
+        walker: &CtuWalker<'_, '_>,
+        r: Rect,
+    ) -> Result<AffineGrid> {
         if self.history != walker.hmvp_table().entries {
             return Err(DecodeError::InconsistentPicture);
         }
+        let verified = self.grid(r)?;
+        verified.for_each_block(r, [1; 2], |sb, expected| {
+            let actual = walker.motion_field().get_at_luma(sb.x as i32, sb.y as i32);
+            if actual != expected {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            Ok(())
+        })?;
+        Ok(verified)
+    }
+
+    fn grid(&self, r: Rect) -> Result<AffineGrid> {
         let bi = self.lists.iter().all(Option::is_some);
         let grid = |list: usize| {
             self.lists[list]
                 .map(|(_, cp)| derive_subblock_mvs(r.width, r.height, &cp, bi).map_err(backend))
                 .transpose()
         };
-        let g0 = grid(0)?;
-        let g1 = grid(1)?;
-        for y in 0..r.height / AFFINE_SB_SIZE {
-            for x in 0..r.width / AFFINE_SB_SIZE {
-                let expected = MvField {
-                    mv_l0: g0.as_ref().map_or(Default::default(), |g| g.mv_at(x, y)),
-                    mv_l1: g1.as_ref().map_or(Default::default(), |g| g.mv_at(x, y)),
-                    ref_idx_l0: self.lists[0].map_or(-1, |r| r.0),
-                    ref_idx_l1: self.lists[1].map_or(-1, |r| r.0),
-                    pred_flag_l0: g0.is_some(),
-                    pred_flag_l1: g1.is_some(),
-                    available: true,
-                    mode_inter: true,
-                    bcw_idx: self.bcw,
-                    ..MvField::UNAVAILABLE
+        Ok(AffineGrid {
+            grids: [grid(0)?, grid(1)?],
+            motion: MvField {
+                ref_idx_l0: self.lists[0].map_or(-1, |r| r.0),
+                ref_idx_l1: self.lists[1].map_or(-1, |r| r.0),
+                pred_flag_l0: self.lists[0].is_some(),
+                pred_flag_l1: self.lists[1].is_some(),
+                available: true,
+                mode_inter: true,
+                bcw_idx: self.bcw,
+                ..MvField::UNAVAILABLE
+            },
+        })
+    }
+}
+
+// Preserve the per-list fallback and signed 18-bit clipping from
+// (858–875). The same grids checked against the decoded 4×4 field
+// supply the two diagonal vectors for each chroma group (876–879).
+pub(in crate::decode::rpr) struct AffineGrid {
+    grids: [Option<SubblockMvGrid>; 2],
+    motion: MvField,
+}
+
+impl AffineGrid {
+    pub(in crate::decode::rpr) fn for_each_block(
+        &self,
+        r: Rect,
+        [sx, sy]: [u32; 2],
+        mut apply: impl FnMut(Rect, MvField) -> Result<()>,
+    ) -> Result<()> {
+        let width = sx * AFFINE_SB_SIZE;
+        let height = sy * AFFINE_SB_SIZE;
+        for y in (0..r.height).step_by(height as usize) {
+            for x in (0..r.width).step_by(width as usize) {
+                let mv = |grid: &Option<SubblockMvGrid>| match grid {
+                    Some(g) => g
+                        .chroma_mv_at(x / AFFINE_SB_SIZE, y / AFFINE_SB_SIZE, sx, sy)
+                        .ok_or(DecodeError::InconsistentPicture),
+                    None => Ok(MotionVector::ZERO),
                 };
-                let actual = walker.motion_field().get_at_luma(
-                    (r.x + x * AFFINE_SB_SIZE) as i32,
-                    (r.y + y * AFFINE_SB_SIZE) as i32,
-                );
-                if actual != expected {
-                    return Err(DecodeError::InconsistentPicture);
-                }
+                let block = Rect {
+                    x: r.x + x,
+                    y: r.y + y,
+                    width,
+                    height,
+                };
+                let motion = MvField {
+                    mv_l0: mv(&self.grids[0])?,
+                    mv_l1: mv(&self.grids[1])?,
+                    ..self.motion
+                };
+                apply(block, motion)?;
             }
         }
         Ok(())
@@ -426,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_motion_in_inherited_and_constructed_slots_is_not_padding() {
+    fn scaled_merge_checks_the_kind_even_when_all_control_points_are_zero() {
         let mut both = vector(0);
         both.pred_flag_l1 = true;
         both.ref_idx_l1 = 0;
@@ -444,16 +496,79 @@ mod tests {
             let (_, cand) = list.pick(i).unwrap();
             assert_eq!(cand.cpmvs_l0.cpmvs, zero.cpmvs_l0.cpmvs);
             assert_eq!(cand.cpmvs_l1.cpmvs, zero.cpmvs_l1.cpmvs);
-            assert!(matches!(
-                require_padding(&list, i),
-                Err(DecodeError::Unsupported(_))
-            ));
         }
-        require_padding(&list, 2).unwrap();
         assert!(matches!(
-            require_padding(&list, 5),
+            resampled_candidate(&list, 0),
+            Err(DecodeError::Unsupported("scaled inherited affine merge"))
+        ));
+        resampled_candidate(&list, 1).unwrap();
+        resampled_candidate(&list, 2).unwrap();
+        assert!(matches!(
+            resampled_candidate(&list, 5),
             Err(DecodeError::InconsistentPicture)
         ));
+    }
+
+    #[test]
+    fn scaled_affine_preserves_per_list_fallback_and_clips_before_averaging() {
+        // (862–867). Bi-prediction has one area limit of 225, uni
+        // has two axis limits of 165. Test equality and one step beyond.
+        let r = Rect {
+            x: 8,
+            y: 16,
+            width: 8,
+            height: 8,
+        };
+        let mv = |x, y| MotionVector { x, y };
+        let cp = |x, y| AffineCpmvs::new_4param(MotionVector::ZERO, mv(x, y));
+        let chroma = |l0: Option<AffineCpmvs>, l1, fallback| {
+            let affine = Affine {
+                lists: [l0.map(|cp| (0, cp)), Some((1, l1))],
+                bcw: if l0.is_some() { 3 } else { 0 },
+                history: Vec::new(),
+            };
+            let grid = affine.grid(r).unwrap();
+            assert_eq!(
+                grid.grids
+                    .each_ref()
+                    .map(|g| g.as_ref().map(|g| g.fallback)),
+                fallback
+            );
+            let mut cell = None;
+            grid.for_each_block(r, [2; 2], |b, m| {
+                assert_eq!((b.x, b.y, b.width, b.height), (8, 16, 8, 8));
+                assert!(cell.replace(m).is_none());
+                Ok(())
+            })
+            .unwrap();
+            cell.unwrap()
+        };
+        let both = chroma(Some(cp(95, 0)), cp(96, 0), [Some(false), Some(true)]);
+        assert_eq!(
+            (both.mv_l0, both.mv_l1, both.bcw_idx),
+            (mv(47, 47), mv(48, 48), 3)
+        );
+        let uni = chroma(None, cp(95, 64), [None, Some(false)]);
+        assert!(!uni.pred_flag_l0 && uni.pred_flag_l1);
+        assert_eq!(
+            (uni.ref_idx_l0, uni.ref_idx_l1, uni.mv_l1),
+            (-1, 1, mv(15, 79))
+        );
+        assert_eq!(
+            chroma(None, cp(96, 64), [None, Some(true)]).mv_l1,
+            mv(16, 80)
+        );
+
+        // (874–879). Last X clips to 131071 or −131072 before the
+        // midpoint with ±131034. Odd signed sums round towards zero.
+        for (sign, x) in [(1, 131_052), (-1, -131_053)] {
+            let points =
+                AffineCpmvs::new_4param(mv(sign * 131_000, 0), mv(sign * 131_071, -64 * sign));
+            assert_eq!(
+                chroma(None, points, [None, Some(false)]).mv_l1,
+                mv(x, 3 * sign)
+            );
+        }
     }
 
     #[test]

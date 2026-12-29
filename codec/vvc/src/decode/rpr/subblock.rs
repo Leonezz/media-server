@@ -261,8 +261,9 @@ fn zero_padding() -> Result<MvField> {
         .ok_or(DecodeError::InconsistentPicture)
 }
 
-pub(super) fn resampled_zero(
+pub(super) fn resampled_affine<R>(
     walker: &CtuWalker<'_, '_>,
+    refs: &VvcSliceReferences<R>,
     info: &LeafCuInfo,
     prior: &ProjectedSbCol,
 ) -> Result<Projection> {
@@ -272,14 +273,8 @@ pub(super) fn resampled_zero(
     {
         return Err(DecodeError::InconsistentPicture);
     }
-    affine::check_padding(walker, info, prior)?;
-    let count = info.cb_width / SIDE * (info.cb_height / SIDE);
-    let grid = Grid {
-        fields: vec![zero_padding()?; count as usize],
-        history: walker.hmvp_table().entries.clone(),
-        prediction: Some(LumaFilter::Affine),
-    };
-    Ok(Projection::Leaf(*info, Expected::Subblocks(grid)))
+    let affine = affine::resampled(walker, info, refs, prior)?;
+    Ok(Projection::Leaf(*info, Expected::ResampledAffine(affine)))
 }
 
 pub(super) fn prepare<R: Copy>(

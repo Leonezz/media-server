@@ -52,6 +52,7 @@ pub(in crate::decode) enum Expected {
     Translation(MvField),
     Subblocks(subblock::Grid),
     Affine(subblock::Affine),
+    ResampledAffine(subblock::Affine),
     Geometric(temporal::Geometric),
     ResampledGeometric(temporal::Geometric),
 }
@@ -253,7 +254,23 @@ impl<'a> Sampler<'a> {
                     )
                 });
             }
-            Some(Expected::Affine(affine)) => return affine.verify(walker, rect),
+            Some(Expected::Affine(affine)) => return affine.verify(walker, rect).map(drop),
+            Some(Expected::ResampledAffine(affine)) => {
+                let grid = affine.verify(walker, rect)?;
+                // §8.5.5.9 disables PROF for each RPR-constrained slot.
+                // §8.5.6.1 uses a 4×4 prediction block on every plane.
+                return self.reconstruct_samples(walker, leaf, frame, rect, |component, dst| {
+                    let (sx, sy) = if component == 0 {
+                        (1, 1)
+                    } else {
+                        self.chroma.units()
+                    };
+                    grid.for_each_block(rect, [sx, sy], |block, mv| {
+                        let lists = self.selected(refs, mv, LumaFilter::Affine)?;
+                        predict::write(&lists, mv.bcw_idx, block, component, self.weights, dst)
+                    })
+                });
+            }
             Some(Expected::Subblocks(grid)) => {
                 grid.verify(walker.motion_field(), &walker.hmvp_table().entries, rect)?;
                 let Some(filter) = grid.prediction else {

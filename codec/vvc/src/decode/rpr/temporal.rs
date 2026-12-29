@@ -46,7 +46,8 @@ impl Sampler<'_> {
                 if merge.gpm_flag {
                     return Geometric::resampled(walker, info, refs).map(Some);
                 }
-                return subblock::resampled_zero(walker, info, &self.projected_sbcol).map(Some);
+                return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol)
+                    .map(Some);
             }
             return Ok(self
                 .mmvd_input(walker, info, refs)?

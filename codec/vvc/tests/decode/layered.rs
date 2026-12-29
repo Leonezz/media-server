@@ -2584,7 +2584,147 @@ fn affine_padding_resamples_the_middle_colpic_before_the_next_merge() {
 }
 
 #[test]
-fn scaled_affine_merge_rejects_a_constructed_zero_and_discards_the_au() {
+fn scaled_spatial_affine_uses_the_selected_directions_and_chroma_groups() {
+    // VTM 24.0. Keep every CABAC byte. In all three upper-layer
+    // headers disable TMVP, remove the collocated-list bit and realign.
+    // Only the upper PPS gets a 62×64 scaling window.
+    let mut six = CHAIN_AFFINE.to_vec();
+    six[654..659].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
+    six[1016..1020].copy_from_slice(&[0xd1, 0x2b, 0x58, 0x9e]);
+    six[1356..1361].copy_from_slice(&[0x08, 0x4a, 0xd6, 0x27, 0x80]);
+    six.splice(
+        621..629,
+        [0x0a, 0xba, 0xe0, 0x39, 0xec, 0x85, 0x96, 0x58, 0x80],
+    );
+    let mut pairs = AFFINE_PAIRS.to_vec();
+    pairs[652..657].copy_from_slice(&[0x68, 0xb2, 0xd6, 0x1f, 0xe0]);
+    for start in [1143, 1462] {
+        pairs[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x59, 0x78]);
+    }
+    pairs.splice(
+        619..627,
+        [0x0a, 0xba, 0xe0, 0x31, 0xec, 0x85, 0x96, 0x58, 0x80],
+    );
+    let mut above = AFFINE_ABOVE.to_vec();
+    above[707..712].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
+    for start in [1151, 1502] {
+        above[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x5b, 0xe0]);
+    }
+    above[674..682].copy_from_slice(&[0x0a, 0xba, 0xe0, 0x47, 0xb2, 0x16, 0x59, 0x62]);
+
+    for (data, origin, motion, bi, expected) in [
+        // Six-parameter Const1. The 8×32 CU has the same gradient
+        // at each row of the field.
+        (
+            six,
+            (32, 32),
+            [(0, -18), (0, 10), (0, -18), (0, 10)],
+            false,
+            [
+                "d9a51448098b82b5cee7a7e1ebae8e029d879cc86234360cfc701c655524ed19",
+                "c51227cb1bfab1f45cabf565a74f0d7d9ebdba560a13fe83ecde12c0221b3ded",
+            ],
+        ),
+        // Const6 follows Const5. Chroma uses (16,64), giving D_TMP
+        // checksums c50/80. Taking (8,72) changes 12 Cb and 6 Cr samples.
+        (
+            pairs,
+            (16, 36),
+            [(8, 72), (8, 56), (24, 72), (24, 56)],
+            false,
+            [
+                "884bd7ad75198a99a6251b2e8d794791d1220548133824375f4a9a6f11103115",
+                "35f63d08c6c0ba04cb241f5fa9736504112861628e9cbc567277dc93f218617e",
+            ],
+        ),
+        // The Zero above is a genuine affine neighbour. Its inherited
+        // slot precedes bidirectional Const5. Both chroma MVs are (24,−24).
+        (
+            above,
+            (32, 8),
+            [(36, -12), (12, -12), (36, -36), (12, -36)],
+            true,
+            [
+                "12618e9c6e7c0994d35b7ba59a7c3cf5b979e60f1ff7649a566eab84fc1d649a",
+                "b924547c2aa27cb66fec0033953073a2d90e5ed6394cf3e62066592757361c78",
+            ],
+        ),
+    ] {
+        let aus = without_suffix_sei(&data);
+        let upper = aus[0].pictures().nth(2).unwrap();
+        // PROF is enabled in the PH. Each scaled slot excludes it.
+        assert_eq!(upper.picture_header().ph_prof_disabled_flag, Some(false));
+        let batches = VvcLayeredOutputOrder::default()
+            .observe_au(&aus[0], &[0, 1, 2])
+            .unwrap();
+        let refs = &batches[2].batch.references[0];
+        assert!(refs.collocated.is_none());
+        for list in &refs.lists {
+            assert_eq!(
+                list[0].source,
+                VvcReferenceSource::Picture { id: 1, poc: 0 }
+            );
+            let scale = list[0].scale.unwrap();
+            assert!(scale.constraints_active);
+            assert_eq!([scale.x, scale.y], [16_913, 1 << 14]);
+        }
+        check_resampled_outputs(&aus, expected, |i, _, top| {
+            let vector = direct_vector(i);
+            if i > 0 {
+                let next = if origin == (32, 32) {
+                    [vector(0, if i == 1 { -88 } else { -80 }), None]
+                } else {
+                    [vector(0, 0); 2]
+                };
+                assert_eq!(
+                    top.at(0, 0).unwrap().motion,
+                    InterMotion::Translational(next)
+                );
+                return;
+            }
+            let (x, y) = origin;
+            let cu = top.at(x, y).unwrap();
+            assert_eq!(cu.motion, InterMotion::Subblock);
+            assert!(cu.merge);
+            for (k, (dx, dy)) in motion.into_iter().enumerate() {
+                let mv = vector(dx, dy);
+                assert_eq!(
+                    top.subblock_at(x + (k as u32 % 2) * 4, y + (k as u32 / 2) * 4),
+                    Some([mv, if bi { mv } else { None }])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn scaled_affine_amvp_cannot_commit_the_second_access_unit() {
+    let mut data = AFFINE_LATER.to_vec();
+    data[608..613].copy_from_slice(&[0x68, 0x92, 0xd6, 0x1f, 0xe0]);
+    for start in [941, 1240] {
+        data[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x58, 0xde]);
+    }
+    data.splice(
+        575..583,
+        [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
+    );
+    let aus = without_suffix_sei(&data);
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for _ in 0..2 {
+        decoder.decode_without_block_maps(&aus[0]).unwrap();
+        assert!(matches!(
+            failure(decoder.decode(&aus[1]), Some(2)),
+            DecodeError::Unsupported("RPR subblock, geometric or combined prediction")
+        ));
+        assert!(matches!(
+            failure(decoder.decode(&aus[2]), None),
+            DecodeError::MissingReference
+        ));
+    }
+}
+
+#[test]
+fn scaled_affine_merge_rejects_inheritance_and_discards_the_au() {
     // Recode the three upper PHs without TMVP and remove each SH's
     // collocated-list bit. All CABAC bytes remain unchanged.
     let mut data = AFFINE_INHERITED.to_vec();
@@ -2610,8 +2750,8 @@ fn scaled_affine_merge_rejects_a_constructed_zero_and_discards_the_au() {
             }
         },
     );
-    // Change only the upper PPS window to 62×64. The Zero slot at
-    // (0,32) is valid. Const5 at (0,56) cannot be treated as padding.
+    // The 62×64 upper PPS window leaves Zero at (0,32) and Const5
+    // at (0,56) valid. InheritedA at (32,32) also has zero CPMVs.
     data.splice(
         575..583,
         [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
@@ -2622,7 +2762,7 @@ fn scaled_affine_merge_rejects_a_constructed_zero_and_discards_the_au() {
     let check = |result| {
         assert!(matches!(
             failure(result, Some(2)),
-            DecodeError::Unsupported("scaled affine merge requires zero padding")
+            DecodeError::Unsupported("scaled inherited affine merge")
         ));
     };
     check(decoder.decode_without_block_maps(&bad[0]));

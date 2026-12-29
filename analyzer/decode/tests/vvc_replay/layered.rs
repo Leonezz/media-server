@@ -616,6 +616,47 @@ fn resampled_affine_padding_replays_the_base_and_middle_motion_sources() {
 }
 
 #[test]
+fn scaled_affine_const6_replays_each_luma_cell_from_the_same_middle_record() {
+    // Recode the three upper headers without TMVP. The 62×64
+    // scaling window belongs to layer 3, so its affine motion is resampled.
+    let mut data = AFFINE_PAIRS.to_vec();
+    data[652..657].copy_from_slice(&[0x68, 0xb2, 0xd6, 0x1f, 0xe0]);
+    for start in [1143, 1462] {
+        data[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x59, 0x78]);
+    }
+    data.splice(
+        619..627,
+        [0x0a, 0xba, 0xe0, 0x31, 0xec, 0x85, 0x96, 0x58, 0x80],
+    );
+    let s = open("const6.vvc", ended(&without_hashes(&data)));
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let last = ready(&mut cursor, &s, 8);
+    let DecodeState::Ready(image) = select(&mut cursor, &s, 2) else {
+        panic!("missing resampled upper affine PU")
+    };
+    assert!(image.picture_hash.is_none());
+    let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+    assert_eq!(units.at(16, 36).unwrap().motion, SpatialMotion::Subblock);
+    for (x, y, dx_16, dy_16) in [
+        (16, 36, 8, 72),
+        (20, 36, 8, 56),
+        (16, 40, 24, 72),
+        (20, 40, 24, 56),
+    ] {
+        let mv = SpatialTranslation {
+            source: ReferenceSource::Coded(frames[1].record),
+            poc: 0,
+            slot: 0,
+            dx_16,
+            dy_16,
+        };
+        assert_eq!(units.subblock_at(x, y).unwrap().vectors, [Some(mv), None]);
+    }
+    assert_eq!(ready(&mut cursor, &s, 8), last);
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -634,8 +675,8 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     for start in [928, 1221] {
         data[start..start + 4].copy_from_slice(&[0xd1, 0x2b, 0x58, 0xde]);
     }
-    // The 62×64 upper PPS window puts a true Zero before an
-    // unsupported Const5 candidate with exactly the same zero CPMVs.
+    // The 62×64 upper PPS window puts Zero and Const5 before
+    // an unsupported InheritedA with exactly the same zero CPMVs.
     data.splice(
         575..583,
         [0x0a, 0xba, 0xe0, 0x16, 0x7b, 0x21, 0x65, 0x96, 0x20],
@@ -645,7 +686,7 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
         (
             unsupported.as_slice(),
             2,
-            Some("scaled affine merge requires zero padding"),
+            Some("scaled inherited affine merge"),
         ),
         (truncated.as_slice(), 1, None),
         (damaged.as_slice(), 2, None),
