@@ -50,6 +50,22 @@ impl TransformShape {
     pub(crate) const BY_CODE: [Self; 2] = [Self::Sine, Self::KaiserBessel];
 }
 
+/// Window indices in each scalefactor group. The MSB joins windows
+/// zero and one. Long transforms have no grouping field.
+#[cfg(feature = "decode")]
+pub(crate) fn window_groups(grouping: Option<u8>) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let count = if grouping.is_some() { 8 } else { 1 };
+    let mask = grouping.unwrap_or(0);
+    let mut start = 0;
+    (1..=count).filter_map(move |end| {
+        if end == count || mask & (1 << (7 - end)) == 0 {
+            Some(std::mem::replace(&mut start, end)..end)
+        } else {
+            None
+        }
+    })
+}
+
 /// ISO/IEC 14496-3, Tables 4.73–4.85. Band starts exclude the end of
 /// the transform. Shorter transforms keep the prefix below that endpoint.
 pub(crate) fn band_starts(

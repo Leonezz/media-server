@@ -16,6 +16,8 @@ mod qmf;
 mod sbr;
 mod spectral;
 mod syntax;
+mod tns;
+pub mod usac;
 
 use std::{ops::Range, sync::Arc};
 
@@ -145,6 +147,16 @@ pub enum WindowShape {
     LowOverlap,
     /// Fixed asymmetric low-delay window, inferred from the ELD profile.
     Eld,
+}
+
+impl From<crate::transform::TransformShape> for WindowShape {
+    fn from(shape: crate::transform::TransformShape) -> Self {
+        use crate::transform::TransformShape;
+        match shape {
+            TransformShape::Sine => Self::Sine,
+            TransformShape::KaiserBessel => Self::KaiserBessel,
+        }
+    }
 }
 
 /// Stereo reconstruction actually applied to a band. The transmitted

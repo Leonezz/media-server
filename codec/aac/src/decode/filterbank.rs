@@ -53,6 +53,8 @@ impl Transform {
         static SHORT: OnceLock<Transform> = OnceLock::new();
         static LONG_960: OnceLock<Transform> = OnceLock::new();
         static SHORT_120: OnceLock<Transform> = OnceLock::new();
+        static USAC_LONG: OnceLock<Transform> = OnceLock::new();
+        static USAC_SHORT: OnceLock<Transform> = OnceLock::new();
         static LD_512: OnceLock<Transform> = OnceLock::new();
         static LD_480: OnceLock<Transform> = OnceLock::new();
         static SSR_LONG: OnceLock<Transform> = OnceLock::new();
@@ -62,6 +64,8 @@ impl Transform {
             128 => &SHORT,
             960 => &LONG_960,
             120 => &SHORT_120,
+            768 => &USAC_LONG,
+            96 => &USAC_SHORT,
             512 => &LD_512,
             480 => &LD_480,
             ssr::LONG => &SSR_LONG,
@@ -276,7 +280,12 @@ impl Bank {
                 let (raw, out) = if ch.window_shape == WindowShape::Eld {
                     eld::synthesize(&ch.spectrum, evidence)
                 } else {
-                    symmetric(ch, previous, initial)
+                    symmetric(
+                        &ch.spectrum,
+                        Windowing::Standard(ch.window_sequence),
+                        left_shape(ch, previous, initial),
+                        ch.window_shape,
+                    )
                 };
                 (raw, out, Context::Plain)
             }
@@ -327,47 +336,54 @@ fn left_shape(
         .unwrap_or(ch.window_shape)
 }
 
-fn symmetric(
-    ch: &ChannelEvidence,
-    previous: Option<&Overlap>,
-    initial: Option<WindowShape>,
+/// The effective pair of ramps is distinct from the on-wire sequence.
+/// USAC can signal LONG_START twice, with a short ramp at both ends
+/// of the second long transform (ISO/IEC 23003-3:2020, Table 93).
+#[derive(Clone, Copy)]
+pub(super) enum Windowing {
+    Standard(WindowSequence),
+    StopStart,
+}
+
+pub(super) fn symmetric(
+    spectrum: &[f32],
+    windowing: Windowing,
+    previous_shape: WindowShape,
+    shape: WindowShape,
 ) -> (Vec<f32>, Vec<f32>) {
-    let n = ch.spectrum.len();
+    let n = spectrum.len();
     let ramp = switched_ramp(n);
     let short = ramp.len();
     let inset = ramp.start;
-    let previous_shape = left_shape(ch, previous, initial);
     let mut windowed = vec![0.; 2 * n];
     let mut imdct = vec![0.; 2 * n];
-    if ch.window_sequence == WindowSequence::EightShort {
+    if matches!(windowing, Windowing::Standard(WindowSequence::EightShort)) {
         let short_plan = Transform::for_size(short);
         let mut scratch = vec![Complex64::default(); short];
-        for (i, (spectrum, raw)) in ch
-            .spectrum
+        for (i, (spectrum, raw)) in spectrum
             .chunks_exact(short)
             .zip(imdct.chunks_exact_mut(2 * short))
             .enumerate()
         {
             short_plan.inverse(spectrum, raw, &mut scratch);
             let start = inset + i * short;
-            let left = if i == 0 {
-                previous_shape
-            } else {
-                ch.window_shape
-            };
-            short_plan.window_short(raw, left, ch.window_shape, |j, v| windowed[start + j] += v);
+            let left = if i == 0 { previous_shape } else { shape };
+            short_plan.window_short(raw, left, shape, |j, v| windowed[start + j] += v);
         }
     } else {
         let plan = Transform::for_size(n);
-        plan.inverse(&ch.spectrum, &mut imdct, &mut vec![Complex64::default(); n]);
-        window_long(ch, previous_shape, &mut windowed, |i| imdct[i]);
+        plan.inverse(spectrum, &mut imdct, &mut vec![Complex64::default(); n]);
+        window_long(windowing, previous_shape, shape, &mut windowed, |i| {
+            imdct[i]
+        });
     }
     (imdct, windowed)
 }
 
 fn window_long(
-    ch: &ChannelEvidence,
+    windowing: Windowing,
     previous_shape: WindowShape,
+    shape: WindowShape,
     out: &mut [f32],
     signal: impl Fn(usize) -> f32,
 ) {
@@ -387,20 +403,18 @@ fn window_long(
             1.
         }
     };
+    let stop = matches!(
+        windowing,
+        Windowing::StopStart | Windowing::Standard(WindowSequence::LongStop)
+    );
+    let start = matches!(
+        windowing,
+        Windowing::StopStart | Windowing::Standard(WindowSequence::LongStart)
+    );
     for i in 0..n {
-        out[i] = signal(i)
-            * rising(
-                i,
-                previous_shape,
-                ch.window_sequence == WindowSequence::LongStop,
-            );
+        out[i] = signal(i) * rising(i, previous_shape, stop);
         let j = 2 * n - 1 - i;
-        out[j] = signal(j)
-            * rising(
-                i,
-                ch.window_shape,
-                ch.window_sequence == WindowSequence::LongStart,
-            );
+        out[j] = signal(j) * rising(i, shape, start);
     }
 }
 
@@ -415,7 +429,13 @@ pub(super) fn analyze_prediction(
     let n = ch.spectrum.len();
     let h = n / 2;
     let mut time = vec![0.; 2 * n];
-    window_long(ch, previous.shape, &mut time, signal);
+    window_long(
+        Windowing::Standard(ch.window_sequence),
+        previous.shape,
+        ch.window_shape,
+        &mut time,
+        signal,
+    );
     let mut folded = Vec::with_capacity(n);
     for k in 0..n {
         let shifted = if k < h { -time[3 * h + k] } else { time[k - h] };

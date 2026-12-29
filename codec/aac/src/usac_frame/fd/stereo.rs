@@ -121,7 +121,7 @@ pub struct MidSideGroup {
 }
 
 impl CommonWindow {
-    pub(super) fn info(&self, side: Side) -> IcsInfo {
+    pub(crate) fn info(&self, side: Side) -> IcsInfo {
         let mut info = self.ics_info;
         if side == Side::Second {
             info.max_sfb = self.max_sfb1.unwrap_or(info.max_sfb);

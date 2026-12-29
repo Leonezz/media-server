@@ -21,6 +21,8 @@ use wire_codec::{
     WireInspectWith, WireSchema,
 };
 
+#[cfg(feature = "decode")]
+pub(crate) use self::{extension::PreRoll, fd::BandTable, history::Side};
 pub use crate::mpeg4_configuration::sbr_header::SbrFrequencies;
 pub use crate::sbr::{
     DifferentialCoding, EnvelopeBalance, EnvelopeGrid, EnvelopeLevel, FrameClass, Harmonics,

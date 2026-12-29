@@ -198,7 +198,7 @@ impl Extension {
         })
     }
 
-    pub(super) fn pre_roll(first: Option<&FrameElement>) -> PreRoll<'_> {
+    pub(crate) fn pre_roll(first: Option<&FrameElement>) -> PreRoll<'_> {
         let Some(FrameElement::Extension(Self {
             kind: ExtensionType::AudioPreRoll,
             data: Some(data),
@@ -217,7 +217,7 @@ impl Extension {
 
 /// An unassembled pre-roll may change the configuration or seed new
 /// arithmetic models. A zero-length payload has neither effect.
-pub(super) enum PreRoll<'a> {
+pub(crate) enum PreRoll<'a> {
     Absent,
     Fragment,
     Complete(&'a AudioPreRoll),

@@ -12,7 +12,7 @@ use crate::mpeg4_configuration::usac_specific_config::{
 use std::{num::NonZeroU32, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Side {
+pub(crate) enum Side {
     First,
     Second,
 }

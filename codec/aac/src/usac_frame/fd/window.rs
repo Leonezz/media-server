@@ -16,13 +16,13 @@ const LFE_LINES: usize = 24;
 /// 1024-sample reference spacing. Adjust for SBR and for the 768-sample
 /// transform in one ratio, before selecting a frequency interval.
 #[derive(Clone, Copy)]
-pub(super) struct BandTable {
+pub(crate) struct BandTable {
     rate: KnownFrequencyIndex,
     lines: usize,
 }
 
 impl BandTable {
-    pub(super) fn new(config: &UsacConfig) -> Self {
+    pub(crate) fn new(config: &UsacConfig) -> Self {
         let frame = config.frame_length();
         let hz = u64::from(config.frequency().hz()) * 1024 / u64::from(frame.output_samples());
         use KnownFrequencyIndex::*;
@@ -46,11 +46,16 @@ impl BandTable {
         }
     }
 
-    pub(super) fn core_samples(self) -> usize {
+    pub(crate) fn core_samples(self) -> usize {
         self.lines
     }
 
-    fn lines(self, short: bool) -> usize {
+    #[cfg(feature = "decode")]
+    pub(crate) fn rate(self) -> KnownFrequencyIndex {
+        self.rate
+    }
+
+    pub(crate) fn lines(self, short: bool) -> usize {
         if short {
             self.lines / usize::from(SHORT_WINDOWS)
         } else {
@@ -58,8 +63,12 @@ impl BandTable {
         }
     }
 
+    pub(crate) fn starts(self, short: bool) -> &'static [usize] {
+        band_starts(self.rate, short, self.lines(short))
+    }
+
     pub(super) fn count(self, short: bool) -> u8 {
-        band_starts(self.rate, short, self.lines(short)).len() as u8
+        self.starts(short).len() as u8
     }
 
     pub(super) fn geometry(
@@ -69,7 +78,7 @@ impl BandTable {
     ) -> crate::usac_frame::spectral::Geometry {
         let lines = self.lines(info.is_short());
         // max_sfb was validated against these exact boundaries.
-        let starts = band_starts(self.rate, info.is_short(), lines);
+        let starts = self.starts(info.is_short());
         let coded = starts
             .get(usize::from(info.max_sfb))
             .copied()
