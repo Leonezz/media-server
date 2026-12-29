@@ -438,6 +438,9 @@ pub struct TapVideoSource {
     pub table_unit: Option<TapUnitId>,
     /// First packet of the PES that produced this configuration or picture.
     pub packet_seq: u64,
+    /// Previous demuxed picture's frame_seq on this table. The sink may have
+    /// skipped it even though its parameter decisions took effect.
+    pub previous_picture: Option<u64>,
     /// Unmapped TS packets of this frame, excluded from FrameLineage::units.
     pub missing_packets: usize,
     /// Standalone parameter PES since the preceding picture, in source order.
@@ -453,15 +456,29 @@ pub struct TapVideoSource {
 pub struct TapVideoPes {
     pub packet_seq: u64,
     pub previous_update: Option<u64>,
+    /// Clock epoch of this PES, independent of the picture carrying it.
+    pub discontinuity_sequence: Option<u64>,
     pub after_discontinuity: bool,
     /// The demuxer emitted a synthesized configuration for this PES.
     pub configuration: bool,
     pub changes: Vec<codec_h26x::ParameterNal>,
     /// Additional decisions beyond the per-PES tracing limit.
-    pub omitted: usize,
-    /// Standalone PES only. Samples use their frame's existing projection.
+    pub omitted: codec_h26x::ParameterOmissions,
+    /// Standalone PES, or the parameter-bearing prefix of a picture that
+    /// could be suppressed before delivery. No media payload is retained.
     pub packets: Vec<(u64, TapUnitId)>,
     pub payload_slices: Vec<mpegts_formats::PacketSliceRef>,
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl TapVideoPes {
+    pub fn retained_records(&self) -> usize {
+        1 + self.changes.len() + self.packets.len() + self.payload_slices.len()
+    }
+
+    pub fn decision_count(&self) -> usize {
+        self.changes.len().saturating_add(self.omitted.count())
+    }
 }
 
 #[cfg(feature = "mpegts-lineage")]
@@ -498,7 +515,7 @@ impl TapVideoSource {
         self.pending
             .iter()
             .chain(&self.sample)
-            .map(|pes| 1 + pes.changes.len() + pes.packets.len() + pes.payload_slices.len())
+            .map(TapVideoPes::retained_records)
             .sum()
     }
 }
@@ -1080,6 +1097,7 @@ fn bounded_capture_charges_video_decisions_and_standalone_packet_maps() {
     let entry = |packet_seq| TapVideoPes {
         packet_seq,
         previous_update: None,
+        discontinuity_sequence: None,
         after_discontinuity: false,
         configuration: false,
         changes: vec![ParameterNal {
@@ -1087,7 +1105,7 @@ fn bounded_capture_charges_video_decisions_and_standalone_packet_maps() {
             range: 4..12,
             effect: ParameterEffect::Ignored(ParameterKind::Sps),
         }],
-        omitted: 0,
+        omitted: Default::default(),
         packets: Vec::new(),
         payload_slices: Vec::new(),
     };
@@ -1103,6 +1121,7 @@ fn bounded_capture_charges_video_decisions_and_standalone_packet_maps() {
         first_packet: 1,
         table_unit: Some(TapUnitId(3)),
         packet_seq: 2,
+        previous_picture: None,
         missing_packets: 0,
         pending: vec![pending],
         sample: Some(entry(2)),

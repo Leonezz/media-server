@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use bytes::Bytes;
-use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind, ParameterNal};
+use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind, ParameterNal, ParameterOmissions};
 
 use super::{PacketSliceRef, Pid, StreamCodec};
 
@@ -33,7 +33,7 @@ pub struct VideoPes<'a> {
     pub output: VideoPesOutput,
     pub changes: Vec<ParameterNal>,
     /// Decisions beyond the recording limit still take effect.
-    pub omitted: usize,
+    pub omitted: ParameterOmissions,
 }
 
 // Bound auxiliary storage independently of the size of the PES.
@@ -42,7 +42,7 @@ const MAX_DECISIONS: usize = 4096;
 pub(super) struct VideoChanges {
     enabled: bool,
     pub(super) entries: Vec<ParameterNal>,
-    pub(super) omitted: usize,
+    pub(super) omitted: ParameterOmissions,
 }
 
 impl VideoChanges {
@@ -50,12 +50,12 @@ impl VideoChanges {
         Self {
             enabled,
             entries: Vec::new(),
-            omitted: 0,
+            omitted: ParameterOmissions::default(),
         }
     }
 
     pub(super) fn observed(&self) -> bool {
-        self.omitted > 0 || !self.entries.is_empty()
+        self.omitted.count() > 0 || !self.entries.is_empty()
     }
 
     fn record(&mut self, ordinal: usize, range: Range<usize>, effect: ParameterEffect) {
@@ -66,7 +66,7 @@ impl VideoChanges {
                 effect,
             });
         } else {
-            self.omitted += 1;
+            self.omitted.record(ordinal);
         }
     }
 

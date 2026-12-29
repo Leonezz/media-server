@@ -1249,7 +1249,8 @@ fn tracing_parameter_decisions_does_not_change_the_delivered_prefix() {
             DemuxTraceEvent::VideoPes(pes) => {
                 assert!(enabled);
                 assert_eq!(pes.previous_update, last_update);
-                assert_eq!(pes.omitted, 0);
+                assert_eq!(pes.omitted.count(), 0);
+                assert_eq!(pes.omitted.first_ordinal(), None);
                 if !pes.changes.is_empty() {
                     last_update = Some(pes.packet_seqs[0]);
                 }

@@ -20,6 +20,7 @@ struct VideoHistory {
     pid: u16,
     first_packet: u64,
     table_unit: Option<TapUnitId>,
+    previous_picture: Option<u64>,
     pending: Vec<TapVideoPes>,
     pending_records: usize,
     omitted: usize,
@@ -30,6 +31,7 @@ struct VideoHistory {
 impl VideoHistory {
     fn lineage(
         &mut self,
+        frame_seq: u64,
         packet_seq: u64,
         missing_packets: usize,
         config: bool,
@@ -41,12 +43,14 @@ impl VideoHistory {
             first_packet: self.first_packet,
             table_unit: self.table_unit,
             packet_seq,
+            previous_picture: None,
             missing_packets,
             pending: Vec::new(),
             sample: None,
             omitted: 0,
         };
         if !config {
+            source.previous_picture = self.previous_picture.replace(frame_seq);
             source.pending = std::mem::take(&mut self.pending);
             source.sample = self.sample.take();
             source.omitted = std::mem::take(&mut self.omitted);
@@ -54,6 +58,71 @@ impl VideoHistory {
         }
         TapFrameSource::MpegTsVideo(Box::new(source))
     }
+}
+
+#[cfg(feature = "mpegts-tap")]
+const MAX_PENDING_RECORDS: usize = 32_768;
+
+/// At the sink, join the parameter history of demuxed pictures suppressed
+/// before this delivery (e.g. overlapping segments or live recovery).
+/// `take` returns only still-unclaimed pictures from this capture. Follow the
+/// producer's links, never timestamps or adjacent sequence numbers. Return the
+/// number of prepended PES records whose packet dependencies need resolving.
+#[cfg(feature = "mpegts-tap")]
+pub fn inherit_skipped_video_pes(
+    source: &mut TapVideoSource,
+    mut take: impl FnMut(u64) -> Option<Box<TapVideoSource>>,
+) -> usize {
+    let Some((table, mut previous)) = source.table_unit.zip(source.previous_picture.take()) else {
+        return 0;
+    };
+    let mut upper = source.packet_seq;
+    let original = source.pending.len();
+    let mut budget = MAX_PENDING_RECORDS.saturating_sub(
+        source
+            .pending
+            .iter()
+            .map(TapVideoPes::retained_records)
+            .sum(),
+    );
+    // Visit newest to oldest so a budget gap never splices two disjoint
+    // histories. Reverse only once in each direction, even for a long drop.
+    source.pending.reverse();
+    while let Some(older) = take(previous) {
+        if older.table_unit != Some(table) || older.pid != source.pid || older.packet_seq >= upper {
+            break;
+        }
+        upper = older.packet_seq;
+        for pes in older
+            .sample
+            .into_iter()
+            .chain(older.pending.into_iter().rev())
+        {
+            let count = pes.decision_count();
+            if count == 0 && !pes.configuration {
+                if pes.after_discontinuity
+                    && let Some(next) = source.pending.last_mut().or(source.sample.as_mut())
+                {
+                    next.after_discontinuity = true;
+                }
+                continue;
+            }
+            let cost = pes.retained_records();
+            if source.omitted == 0 && !pes.packets.is_empty() && cost <= budget {
+                budget -= cost;
+                source.pending.push(pes);
+            } else {
+                source.omitted = source.omitted.saturating_add(count);
+            }
+        }
+        source.omitted = source.omitted.saturating_add(older.omitted);
+        let Some(next) = older.previous_picture.filter(|&seq| seq < previous) else {
+            break;
+        };
+        previous = next;
+    }
+    source.pending.reverse();
+    source.pending.len() - original
 }
 
 #[cfg(feature = "mpegts-tap")]
@@ -93,9 +162,6 @@ impl TapMpegTsPackets {
     pub fn video_pes(&mut self, pes: mpegts_adapter::VideoPes<'_>) {
         use mpegts_adapter::VideoPesOutput::{Configuration, ConfigurationAndSample, Sample};
 
-        // Bound metadata even if a stream never supplies a picture. Check the
-        // entire PES before allocating either packet or slice arrays.
-        const MAX_PENDING_RECORDS: usize = 32_768;
         let Some(&packet_seq) = pes.packet_seqs.first() else {
             // Without a PES identity no subsequent frame may inherit this table.
             self.video = None;
@@ -114,6 +180,7 @@ impl TapMpegTsPackets {
                 pid,
                 first_packet: pes.first_packet,
                 table_unit: self.units.get(&pes.first_packet).copied(),
+                previous_picture: None,
                 pending: Vec::new(),
                 pending_records: 0,
                 omitted: 0,
@@ -123,6 +190,7 @@ impl TapMpegTsPackets {
         let mut entry = TapVideoPes {
             packet_seq,
             previous_update: pes.previous_update,
+            discontinuity_sequence: self.discontinuity_sequence,
             after_discontinuity: pes.after_discontinuity,
             configuration: matches!(pes.output, Configuration | ConfigurationAndSample),
             changes: pes.changes,
@@ -130,21 +198,48 @@ impl TapMpegTsPackets {
             packets: Vec::new(),
             payload_slices: Vec::new(),
         };
-        if matches!(pes.output, Sample | ConfigurationAndSample) {
-            history.sample = Some(entry);
-            return;
-        }
-        let records = 1 + entry.changes.len() + pes.packet_seqs.len() + pes.payload_slices.len();
-        if records <= MAX_PENDING_RECORDS - history.pending_records
-            && !pes.payload_slices.is_empty()
-            && let Some(packets) = pes
-                .packet_seqs
+        // A dropped picture can still have changed the table. Keep only
+        // the prefix through its last decision, never the following slice
+        // packets of a large IDR. Delivered pictures use their own units.
+        let picture = matches!(pes.output, Sample | ConfigurationAndSample);
+        let (seqs, slices) = if picture {
+            let Some(last) = entry.changes.last() else {
+                history.sample = Some(entry);
+                return;
+            };
+            let mut end = 0;
+            let size = pes.payload_slices.iter().position(|s| {
+                end += s.byte_range.len();
+                end >= last.range.end
+            });
+            let Some(index) = size else {
+                history.sample = Some(entry);
+                return;
+            };
+            let slices = &pes.payload_slices[..=index];
+            let upto = pes.payload_slices[index].packet_seq;
+            (
+                &pes.packet_seqs[..pes.packet_seqs.partition_point(|&n| n <= upto)],
+                slices,
+            )
+        } else {
+            (pes.packet_seqs, pes.payload_slices)
+        };
+        let records = entry.retained_records() + seqs.len() + slices.len();
+        let budget = MAX_PENDING_RECORDS - history.pending_records;
+        if records <= budget
+            && !slices.is_empty()
+            && let Some(packets) = seqs
                 .iter()
                 .map(|&seq| self.units.get(&seq).map(|&id| (seq, id)))
                 .collect::<Option<Vec<_>>>()
         {
             entry.packets = packets;
-            entry.payload_slices = pes.payload_slices.to_vec();
+            entry.payload_slices = slices.to_vec();
+        }
+        if picture {
+            history.sample = Some(entry);
+        } else if !entry.packets.is_empty() {
             history.pending_records += records;
             history.pending.push(entry);
         } else {
@@ -154,10 +249,7 @@ impl TapMpegTsPackets {
                 .into_iter()
                 .chain([entry])
             {
-                history.omitted = history
-                    .omitted
-                    .saturating_add(lost.changes.len())
-                    .saturating_add(lost.omitted);
+                history.omitted = history.omitted.saturating_add(lost.decision_count());
             }
             history.pending_records = 0;
         }
@@ -211,6 +303,7 @@ impl TapMpegTsPackets {
             && let Some(&packet_seq) = df.packet_seqs.first()
         {
             Some(video.lineage(
+                frame_seq,
                 packet_seq,
                 missing_packets,
                 df.is_synthesized_config,

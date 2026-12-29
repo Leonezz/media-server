@@ -69,6 +69,31 @@ pub struct ParameterNal {
     pub effect: ParameterEffect,
 }
 
+/// A partial parameter journal still covers every NAL preceding its first
+/// missing decision. The count refers to decisions, not intervening slices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParameterOmissions {
+    first: usize,
+    count: usize,
+}
+
+impl ParameterOmissions {
+    pub fn record(&mut self, ordinal: usize) {
+        if self.count == 0 || ordinal < self.first {
+            self.first = ordinal;
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    pub fn first_ordinal(self) -> Option<usize> {
+        (self.count != 0).then_some(self.first)
+    }
+
+    pub fn count(self) -> usize {
+        self.count
+    }
+}
+
 /// ITU-T H.264 §7.3.1 and H.265 §7.3.1.1 share the first NAL header bit.
 pub const fn forbidden_zero_bit(first: u8) -> bool {
     first & 0x80 != 0

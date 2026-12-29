@@ -587,6 +587,9 @@ struct VideoParamState {
     // Packet numbers are monotone across PID reassignments in this demuxer.
     first_packet: Option<u64>,
     previous_update: Option<u64>,
+    // A loss may be detected on a continuation packet of a discarded PES.
+    // Keep the reference boundary until this table emits its next record.
+    pending_after_disc: bool,
     h264_sps: BTreeMap<u8, Bytes>,
     h264_pps: BTreeMap<u8, Bytes>,
     active_h264_sps_id: Option<u8>,
@@ -834,6 +837,9 @@ impl MpegTsStreamDemuxEngine {
     pub fn reset_timeline(&mut self) {
         self.clock.reset();
         self.reset_transport();
+        for video in self.video_params.values_mut() {
+            video.pending_after_disc = true;
+        }
     }
 
     /// Commit complete TS packets before an external loss boundary. A gap is
@@ -868,6 +874,9 @@ impl MpegTsStreamDemuxEngine {
     // timeline. Leave packet staging, CC and program selection to the caller.
     fn discard_pending_media(&mut self) {
         self.pes_buffers.clear();
+        for video in self.video_params.values_mut() {
+            video.pending_after_disc = true;
+        }
         if let Some(vvc) = &mut self.vvc {
             vvc.discard();
         }
@@ -1230,19 +1239,7 @@ impl MpegTsStreamDemuxEngine {
         if self.config.strict_eof || self.config.cc_policy == CcDiscontinuityPolicy::Fail {
             return Err(MpegTsAdapterError::TransportError { pid: pid.get() });
         }
-        self.cc_discontinuities += 1;
-        self.discontinuity_pending = true;
-        self.pes_buffers.remove(&pid.get());
-        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
-            audio.clear();
-            audio.pending_after_disc = true;
-        }
-        if self.pmt_pid == Some(pid) {
-            self.pmt_asm.clear();
-        }
-        if pid == Pid::PAT {
-            self.pat_asm.clear();
-        }
+        self.discard_disrupted_pid(pid);
         Ok(())
     }
 
@@ -1259,12 +1256,34 @@ impl MpegTsStreamDemuxEngine {
             .is_some_and(|af| af.discontinuity_indicator);
         if explicit {
             self.discontinuity_pending = true;
+            // A new PUSI can first flush an *earlier* lengthless PES. Its
+            // successor already carries the marker in the new PES header.
+            if !(pkt.payload_unit_start_indicator && pkt.adaptation_field_control.has_payload())
+                && let Some(video) = self.video_params.get_mut(&pid.get())
+            {
+                video.pending_after_disc = true;
+            }
             return Ok(());
         }
+        self.discard_disrupted_pid(pid);
+        if self.config.cc_policy == CcDiscontinuityPolicy::Fail {
+            return Err(MpegTsAdapterError::ContinuityDiscontinuity {
+                pid: pid.get(),
+                expected,
+                actual: pkt.continuity_counter,
+            });
+        }
+        Ok(())
+    }
+
+    fn discard_disrupted_pid(&mut self, pid: Pid) {
         self.cc_discontinuities += 1;
         self.discontinuity_pending = true;
         // Never emit a half-assembled PES spanning lost packets.
         self.pes_buffers.remove(&pid.get());
+        if let Some(video) = self.video_params.get_mut(&pid.get()) {
+            video.pending_after_disc = true;
+        }
         if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
             audio.clear();
             audio.pending_after_disc = true;
@@ -1275,14 +1294,6 @@ impl MpegTsStreamDemuxEngine {
         if pid == Pid::PAT {
             self.pat_asm.clear();
         }
-        if self.config.cc_policy == CcDiscontinuityPolicy::Fail {
-            return Err(MpegTsAdapterError::ContinuityDiscontinuity {
-                pid: pid.get(),
-                expected,
-                actual: pkt.continuity_counter,
-            });
-        }
-        Ok(())
     }
 
     fn process_packet<F>(
@@ -1748,11 +1759,13 @@ impl MpegTsStreamDemuxEngine {
                     _ => unreachable!(),
                 };
                 let picture = picture.filter(|_| allow_vcl);
+                params.pending_after_disc |= pes.after_discontinuity;
                 let previous = params.previous_update;
                 if changes.observed() {
                     params.previous_update = Some(pes.packet_seqs[0]);
                 }
                 if changes.observed() || config.is_some() || picture.is_some() {
+                    let after_discontinuity = std::mem::take(&mut params.pending_after_disc);
                     let first_packet = *params.first_packet.get_or_insert(pes.packet_seqs[0]);
                     let output = match (&config, &picture) {
                         (Some(_), Some(_)) => VideoPesOutput::ConfigurationAndSample,
@@ -1768,7 +1781,7 @@ impl MpegTsStreamDemuxEngine {
                             previous_update: previous,
                             packet_seqs: &pes.packet_seqs,
                             payload_slices: &pes.payload_slices,
-                            after_discontinuity: pes.after_discontinuity,
+                            after_discontinuity,
                             output,
                             changes: changes.entries,
                             omitted: changes.omitted,
