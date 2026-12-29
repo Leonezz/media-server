@@ -376,6 +376,8 @@ impl Plan<'_> {
                 match s.mp4_av2_plane(d.id) {
                     Mp4Av2Plane::Independent => (),
                     Mp4Av2Plane::Opacity => row["auxiliary"] = json!("alpha"),
+                    Mp4Av2Plane::Depth => row["auxiliary"] = json!("depth"),
+                    Mp4Av2Plane::Segmentation => row["auxiliary"] = json!("segmentation"),
                     Mp4Av2Plane::Colour { opacity } => row["alpha_display"] = json!(opacity.0),
                     Mp4Av2Plane::MissingOrAmbiguousOpacity => row["alpha_display"] = Value::Null,
                 }

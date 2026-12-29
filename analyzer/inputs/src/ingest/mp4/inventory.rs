@@ -118,7 +118,15 @@ impl MovieInventory for AnalysisSession {
 
     fn mp4_av2_plane(&self, display: DisplayEventId) -> super::Mp4Av2Plane {
         use super::Mp4Av2Plane::*;
+        use analyzer_core::presentation::AuxiliaryPlane;
         let graph = self.presentation();
+        if let Some(role) = graph.auxiliary_plane(display) {
+            return match role {
+                AuxiliaryPlane::Alpha => Opacity,
+                AuxiliaryPlane::Depth => Depth,
+                AuxiliaryPlane::Segmentation => Segmentation,
+            };
+        }
         let Some(action) = graph.display_instruction(display) else {
             return Independent;
         };
@@ -134,9 +142,6 @@ impl MovieInventory for AnalysisSession {
         let Some(first) = action.units.first() else {
             return MissingOrAmbiguousOpacity;
         };
-        if binding.opacity.contains(first) {
-            return Opacity;
-        }
         if !binding.colour.contains(first) {
             return Independent;
         }
@@ -164,7 +169,7 @@ impl MovieInventory for AnalysisSession {
             .action_for_unit(*alpha)
             .and_then(|a| graph.instruction_display(a.id))
             .filter(|e| {
-                graph.is_auxiliary_display(e.id)
+                graph.auxiliary_plane(e.id) == Some(AuxiliaryPlane::Alpha)
                     && self.display_clock_record(e.id) == Some(action.record)
             })
             .map_or(MissingOrAmbiguousOpacity, |event| Colour {

@@ -1472,6 +1472,8 @@
   "present_warning": "Warning",
   "presentation_action": "Action %{id} · %{count} units",
   "presentation_alpha": " · alpha plane",
+  "presentation_depth": " · depth plane",
+  "presentation_segmentation": " · segmentation plane",
   "presentation_display": "Display %{id} · #%{record}",
   "presentation_end_of_bitstream": "Display %{id} · end of bitstream · anchor #%{record}",
   "presentation_hidden": "Hidden at decode",

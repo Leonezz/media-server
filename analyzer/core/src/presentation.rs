@@ -145,6 +145,15 @@ pub enum DisplayRelease {
     EndOfBitstream,
 }
 
+/// Container role of an auxiliary output. Each occurrence remains in
+/// the display list, even when ordinary playback uses only the texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxiliaryPlane {
+    Alpha,
+    Depth,
+    Segmentation,
+}
+
 /// One presentation occurrence in trigger order. An implicit output keeps
 /// the composition time of its coded sample. Explicit redisplay uses the
 /// sample with the display instruction.
@@ -200,7 +209,7 @@ pub struct PresentationIndex {
     repeats: imbl::HashMap<PictureId, SnapshotVec<DisplayEventId>>,
     // The first coded unit identifies an auxiliary instruction even when
     // its output is released by a different record or a different layer.
-    auxiliary: imbl::HashSet<SubUnitId>,
+    auxiliary: imbl::HashMap<SubUnitId, AuxiliaryPlane>,
     records: SnapshotVec<RecordLinks>,
     owners: SnapshotVec<Option<DecodeActionId>>,
     // A structurally valid record can have an invalid conditional header.
@@ -361,16 +370,12 @@ impl PresentationIndex {
     }
 
     /// Register a container association before projecting the sample.
-    pub fn mark_auxiliary(&mut self, first: SubUnitId) {
-        self.auxiliary.insert(first);
+    pub fn mark_auxiliary(&mut self, first: SubUnitId, plane: AuxiliaryPlane) {
+        self.auxiliary.insert(first, plane);
     }
 
-    fn auxiliary_action(&self, action: DecodeActionId) -> bool {
-        !self.auxiliary.is_empty()
-            && self
-                .action(action)
-                .and_then(|a| a.units.first())
-                .is_some_and(|first| self.auxiliary.contains(first))
+    fn instruction_plane(&self, action: &DecodeAction) -> Option<AuxiliaryPlane> {
+        self.auxiliary.get(action.units.first()?).copied()
     }
 
     /// The instruction supplying an occurrence's clock and associated
@@ -390,11 +395,17 @@ impl PresentationIndex {
         self.action(clock)
     }
 
+    /// Resolve the role at the output instruction, including a delayed
+    /// release whose trigger belongs to another layer or configuration.
+    pub fn auxiliary_plane(&self, id: DisplayEventId) -> Option<AuxiliaryPlane> {
+        if self.auxiliary.is_empty() {
+            return None;
+        }
+        self.instruction_plane(self.display_instruction(id)?)
+    }
+
     pub fn is_auxiliary_display(&self, id: DisplayEventId) -> bool {
-        !self.auxiliary.is_empty()
-            && self
-                .display_instruction(id)
-                .is_some_and(|a| self.auxiliary_action(a.id))
+        self.auxiliary_plane(id).is_some()
     }
 
     /// A record with no output may still have one inspectable producer.
@@ -410,7 +421,7 @@ impl PresentationIndex {
         let ActionKind::Reconstruct(id) = producer.kind else {
             return None;
         };
-        (!self.auxiliary_action(producer.id)
+        (self.instruction_plane(producer).is_none()
             && actions.next().is_none()
             && matches!(
                 self.picture(id)?.output,
@@ -810,7 +821,11 @@ impl PresentationIndex {
                 self.repeats.entry(picture).or_default().push(id);
             }
         }
-        if self.auxiliary_action(clock) {
+        if !self.auxiliary.is_empty()
+            && self
+                .instruction_plane(&self.actions[clock.0 as usize])
+                .is_some()
+        {
             self.no_display(record);
         } else {
             self.records[record.0 as usize].has_display = Some(true);

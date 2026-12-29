@@ -10,6 +10,7 @@ use codec_av2::{
     content::Av2Color,
     errors::Av2CodecError,
     frame::{Av2FrameSources, Av2ReferenceSnapshot, Av2ReferenceSources},
+    lcr::{Av2LcrAuxiliaryType, Av2LcrLayerType, Av2LcrXLayerInfo},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
 };
 use codec_vvc::{
@@ -88,6 +89,8 @@ pub enum FrameSyntax {
         /// First coded OBU of the preceding TU on this uninterrupted assembly branch.
         previous: Option<SubUnitId>,
         header: Av2ObuHeader,
+        /// Only a role agreed on by all selected LCRs describing this layer.
+        auxiliary_type: Option<Av2LcrAuxiliaryType>,
         output: Av2Output,
         order_hint: Option<u16>,
         existing_slot: Option<u8>,
@@ -269,6 +272,34 @@ pub(crate) fn av2_output_for_record(
         .find(|f| f.coded.start == first.0 as usize)
 }
 
+// Local records follow the stream when an MSDO changes its physical X.
+// Global records remain indexed by the current X (§§6.8 and 7.6).
+fn av2_layers(frame: &Av2CodedFrame) -> impl Iterator<Item = &Av2LcrXLayerInfo> {
+    frame
+        .layer_selection()
+        .into_iter()
+        .flat_map(|selected| selected.local().into_iter().chain(selected.global()))
+        .filter_map(move |source| source.xlayer_info(frame.header().xlayer_id()))
+}
+
+// §6.8.9. A missing map contributes no evidence. A conflicting declaration
+// (including a texture declaration) cannot establish an auxiliary role.
+fn av2_auxiliary_type(frame: &Av2CodedFrame) -> Option<Av2LcrAuxiliaryType> {
+    let mut declarations = av2_layers(frame).filter_map(|x| {
+        x.lcr_embedded_layer_info
+            .as_ref()?
+            .layer(frame.header().mlayer_id())
+    });
+    let first = declarations.next()?;
+    let role = first.lcr_auxiliary_type?;
+    (first.lcr_layer_type == Av2LcrLayerType::Auxiliary
+        && declarations.all(|layer| {
+            layer.lcr_layer_type == Av2LcrLayerType::Auxiliary
+                && layer.lcr_auxiliary_type == Some(role)
+        }))
+    .then_some(role)
+}
+
 // AV2 §§6.8.10, 6.10.1 and 6.10.6. A full-stream probe selects no
 // particular operating point. Only report a common description, allowing
 // another applicable declaration to supply unspecified CICP components.
@@ -276,18 +307,7 @@ fn av2_layer_color(
     frame: &Av2CodedFrame,
     points: impl Iterator<Item = Av2Color>,
 ) -> Option<Av2Color> {
-    let layers = frame
-        .layer_selection()
-        .into_iter()
-        .flat_map(|selected| selected.local().into_iter().chain(selected.global()))
-        .filter_map(|source| {
-            source
-                .obu()
-                .layer_configuration_record()?
-                .xlayer(frame.header().xlayer_id())?
-                .lcr_xlayer_color_info?
-                .color()
-        });
+    let layers = av2_layers(frame).filter_map(|x| x.lcr_xlayer_color_info?.color());
     let mut colors = layers.chain(points);
     let first = colors.next()?;
     colors.try_fold(first, Av2Color::merge)
@@ -930,6 +950,7 @@ impl AssemblyIndex {
                     },
                     previous,
                     header: frame.header(),
+                    auxiliary_type: av2_auxiliary_type(frame),
                     output: frame.output(),
                     order_hint: frame.info().order_hint.or(frame.info().sef_order_hint),
                     existing_slot: frame.info().frame_to_show_map_idx,

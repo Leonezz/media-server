@@ -2,7 +2,9 @@
 //! of the event they represent, including a display of an earlier picture.
 use analyzer_core::{
     AnalysisEntity, AnalysisKey, AnalysisSession, FrameId, ViewKind,
-    presentation::{ActionKind, DisplayEvent, DisplayRelease, PictureId, PictureOutput},
+    presentation::{
+        ActionKind, AuxiliaryPlane, DisplayEvent, DisplayRelease, PictureId, PictureOutput,
+    },
 };
 use rust_i18n::t;
 
@@ -142,8 +144,13 @@ pub fn project_presentation(
             ),
         }
         .into_owned();
-        if graph.is_auxiliary_display(event.id) {
-            label.push_str(&t!("presentation_alpha"));
+        if let Some(plane) = graph.auxiliary_plane(event.id) {
+            let suffix = match plane {
+                AuxiliaryPlane::Alpha => t!("presentation_alpha"),
+                AuxiliaryPlane::Depth => t!("presentation_depth"),
+                AuxiliaryPlane::Segmentation => t!("presentation_segmentation"),
+            };
+            label.push_str(&suffix);
         }
         link(AnalysisEntity::Display(event.id), label)
     };
@@ -279,6 +286,69 @@ mod tests {
             ivf.extend_from_slice(data);
         }
         analyzer_inputs::Inputs::from_bytes("show.ivf", ivf.into(), None).unwrap()
+    }
+
+    #[test]
+    fn auxiliary_planes_have_named_links_without_adding_playback_steps() {
+        for (plane, suffix) in [
+            (AuxiliaryPlane::Alpha, t!("presentation_alpha")),
+            (AuxiliaryPlane::Depth, t!("presentation_depth")),
+            (
+                AuxiliaryPlane::Segmentation,
+                t!("presentation_segmentation"),
+            ),
+        ] {
+            let s = analyzer_inputs::Inputs::from_bytes(
+                "planes.mp4",
+                analyzer_inputs::demo::build_av2_auxiliary_mp4(plane),
+                None,
+            )
+            .unwrap();
+            let panel = project_presentation(&s, FrameId(2)).unwrap();
+            let displays: Vec<_> = panel
+                .rows
+                .iter()
+                .filter_map(|row| row.display.as_ref())
+                .collect();
+            assert_eq!(displays.len(), 2);
+            assert_eq!(
+                displays[1].key.entity,
+                AnalysisEntity::Display(DisplayEventId(3))
+            );
+            assert!(
+                displays[1].label.ends_with(suffix.as_ref()),
+                "{}",
+                displays[1].label
+            );
+            assert!(!displays[0].label.ends_with(suffix.as_ref()));
+
+            let (mut engine, _) = WorkspaceEngine::new(vec![("planes".into(), None, s)]);
+            engine.reduce(AppCommand::SetAnalysisView(crate::AnalysisView::Video));
+            let tab = engine.active_tab();
+            let track = tab.session.frame(FrameId(2)).unwrap().track_id;
+            let steps: Vec<_> = tab.video_steps(track, None).collect();
+            assert_eq!(steps.len(), 3);
+            for (i, step) in steps.iter().enumerate() {
+                assert_eq!(
+                    *step,
+                    crate::VideoStep::at_record(&tab.session, FrameId(i as u32 + 1))
+                );
+                assert_eq!(step.at, Some(i as i64 * 40_000));
+                assert_eq!(
+                    step.selection,
+                    VideoSelection::Display(DisplayEventId(2 * i as u32))
+                );
+            }
+
+            engine.reduce(AppCommand::SelectAnalysis(displays[1].key));
+            let tab = engine.active_tab();
+            assert_eq!(
+                tab.decode_selection,
+                VideoSelection::Display(DisplayEventId(3))
+            );
+            assert_eq!(tab.selection.selected_frame, Some(FrameId(2)));
+            assert_eq!(tab.presentation_position(), Some((track, 40_000)));
+        }
     }
 
     #[test]

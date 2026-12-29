@@ -65,6 +65,55 @@ fn av2_blocks_require_a_decoder_build() {
 }
 
 #[test]
+fn av2_depth_and_segmentation_displays_are_explicit_only() {
+    use analyzer_core::presentation::AuxiliaryPlane;
+
+    let dir = tempfile::tempdir().unwrap();
+    for (plane, label) in [
+        (AuxiliaryPlane::Depth, "depth"),
+        (AuxiliaryPlane::Segmentation, "segmentation"),
+    ] {
+        let path = dir.path().join(format!("{label}.mp4"));
+        std::fs::write(&path, analyzer_inputs::demo::build_av2_auxiliary_mp4(plane)).unwrap();
+        let file = path.to_str().unwrap();
+        let query = report(&["query", "displays", file]);
+        let rows = query["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        for (i, [colour, auxiliary]) in rows.as_chunks::<2>().0.iter().enumerate() {
+            assert!(colour.get("auxiliary").is_none());
+            assert!(colour.get("alpha_display").is_none());
+            assert_eq!(auxiliary["auxiliary"], label);
+            assert_eq!(auxiliary["record"], colour["record"]);
+            assert_eq!(colour["pts_us"], i * 40_000);
+            assert_eq!(auxiliary["pts_us"], colour["pts_us"]);
+        }
+        let timing = report(&["compare", "timing", file, file]);
+        assert_eq!(timing["data"]["rows"].as_array().unwrap().len(), 3);
+
+        #[cfg(feature = "deep-analysis")]
+        {
+            let pixel =
+                |selector, id| report(&["video", "pixel", file, selector, id, "--xy", "50,32"]);
+            let colour = pixel("--display", "2");
+            let by_record = pixel("--record", "2");
+            let timed = report(&[
+                "video", "pixel", file, "--time", "40ms", "--clock", "pts", "--xy", "50,32",
+            ]);
+            for texture in [&colour, &by_record, &timed] {
+                assert_eq!(texture["data"]["samples"]["y"], 168);
+                assert!(texture["data"]["samples"]["alpha"].is_null());
+                assert_eq!(texture["data"]["av2_block"]["unit_id"], 5);
+            }
+            for selected in [pixel("--display", "3"), pixel("--picture", "3")] {
+                assert_eq!(selected["data"]["samples"]["y"], 166);
+                assert!(selected["data"]["samples"]["alpha"].is_null());
+                assert_eq!(selected["data"]["av2_block"]["unit_id"], 6);
+            }
+        }
+    }
+}
+
+#[test]
 fn av2_embedded_alpha_keeps_masks_queryable_but_only_times_colour_presentations() {
     // Three 64×64 AVM texture/opacity pairs in one av02 sample entry. Each
     // physical sample has two coded pictures with the same composition time.

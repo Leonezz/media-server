@@ -30,6 +30,8 @@ pub enum Mp4Av2Plane {
     Colour { opacity: DisplayEventId },
     MissingOrAmbiguousOpacity,
     Opacity,
+    Depth,
+    Segmentation,
 }
 
 /// Absence from the map means no alpha association. An invalid declaration

@@ -3,6 +3,7 @@
 
 use super::*;
 use analyzer_inputs::{ExportRange, FrameId, Inputs, export_sample_bytes};
+use codec_av2::lcr::Av2LcrAuxiliaryType as Auxiliary;
 use mp4_formats::boxes::{
     Av2SampleEntryKind::{self, Au02, Av02},
     ColourInformationBox, ColourType,
@@ -546,31 +547,37 @@ fn x1_key_and_delta() -> (Vec<u8>, Vec<u8>) {
     (a, b)
 }
 
-fn alpha_pair_samples() -> [Vec<u8>; 4] {
+fn x1_auxiliary_lcr(role: Auxiliary) -> [u8; 12] {
+    let aux = role.as_u8() << 4;
+    [11, 0xc0, 1, 4, 0, 0x10, 1, 0x10, 0x10, aux, 0x18, 0x40]
+}
+
+fn layer_pair_samples(role: Auxiliary) -> [Vec<u8>; 4] {
     let msdo = &RESTART[2..11];
     let texture = &[9, 0x40, 4, 0, 0x10, 1, 0x10, 0, 0x18, 0x40];
-    let opacity = &[11, 0xc0, 1, 4, 0, 0x10, 1, 0x10, 0x10, 0, 0x18, 0x40];
+    let auxiliary = &x1_auxiliary_lcr(role);
     let (mut x1, delta) = x1_key_and_delta();
     let mut x0 = IVF[46..286].to_vec();
     x0[4] |= 0x20; // seq_lcr_id = 1, implicit X0.
     x1[5] |= 0x20; // Same ID, explicit X1.
-    let key = [msdo, texture, &x0, opacity, &x1].concat();
+    let key = [msdo, texture, &x0, auxiliary, &x1].concat();
     let pending = [&IVF[300..530], &delta].concat();
     let colour_restart = [msdo, texture, &x0].concat();
-    let mask_restart = [msdo, opacity, &x1].concat();
+    let mask_restart = [msdo, auxiliary, &x1].concat();
     [key, pending, colour_restart, mask_restart]
 }
+
+const SHOW_PAIR: &[u8] = &[3, 0x30, 0xc0, 0x1c, 4, 0xb0, 1, 0xc0, 0x1c];
 
 #[test]
 fn embedded_alpha_distinguishes_an_implicit_release_from_the_same_triggers_redisplay() {
     use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
-    let [key, pending, ..] = alpha_pair_samples();
+    let [key, pending, ..] = layer_pair_samples(Auxiliary::Alpha);
     // Each SEF releases its own pending picture (hint 2) before showing
     // slot 0 again (hint 3). AVM 1.0.0 --all-layers produces K,K,P,K,P,K.
-    let show = [3, 0x30, 0xc0, 0x1c, 4, 0xb0, 1, 0xc0, 0x1c];
     let s = layered_file(
         layered_entry(None, true, Some((2, false))),
-        &[&key, &pending, &show],
+        &[&key, &pending, SHOW_PAIR],
         &[1],
     );
     let ids = sample_ids(&s);
@@ -598,9 +605,29 @@ fn embedded_alpha_distinguishes_an_implicit_release_from_the_same_triggers_redis
 }
 
 #[test]
+fn av2_auxiliary_lcr_keeps_delayed_and_explicit_redisplays_attached_to_their_instructions() {
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
+    let [key, pending, ..] = layer_pair_samples(Auxiliary::Segmentation);
+    let s = layered_file(
+        layered_entry(None, false, None),
+        &[&key, &pending, SHOW_PAIR],
+        &[1],
+    );
+    let g = s.presentation();
+    let d = g.displays();
+    assert_eq!(d.len(), 6, "{:?}", s.diagnostics);
+    assert_eq!(d[4].trigger, d[5].trigger);
+    assert!(!g.is_explicit_redisplay(d[4].id));
+    assert!(g.is_explicit_redisplay(d[5].id));
+    for index in [1, 4, 5] {
+        assert_eq!(s.mp4_av2_plane(d[index].id), Mp4Av2Plane::Segmentation);
+    }
+}
+
+#[test]
 fn embedded_alpha_needs_matching_rasters_and_never_previews_an_unpaired_pending_picture() {
     use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
-    let [key, pending, _, _] = alpha_pair_samples();
+    let [key, pending, _, _] = layer_pair_samples(Auxiliary::Alpha);
     let entry = layered_entry(None, true, Some((2, false)));
     let mut fields = entry.clone();
     let SampleEntry::Av2 { visual_ext, .. } = &mut fields else {
@@ -633,7 +660,7 @@ fn embedded_alpha_needs_matching_rasters_and_never_previews_an_unpaired_pending_
 #[test]
 fn embedded_alpha_without_a_resolved_direct_layer_cannot_fall_back_to_opaque() {
     use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
-    let [_, _, _, mask] = alpha_pair_samples();
+    let [_, _, _, mask] = layer_pair_samples(Auxiliary::Alpha);
     let s = layered_file(layered_entry(None, true, Some((2, false))), &[&mask], &[1]);
     let id = sample_ids(&s)[0];
     assert_eq!(
@@ -655,7 +682,7 @@ fn embedded_alpha_without_a_resolved_direct_layer_cannot_fall_back_to_opaque() {
 #[test]
 fn embedded_alpha_correspondence_follows_composition_instructions_across_sparse_releases() {
     use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane, presentation::PictureId};
-    let [key, pending, colour_restart, mask_restart] = alpha_pair_samples();
+    let [key, pending, colour_restart, mask_restart] = layer_pair_samples(Auxiliary::Alpha);
     for switch in [false, true] {
         let entry = layered_entry(None, true, Some((2, false)));
         let s = layered_file_with(
@@ -716,11 +743,185 @@ fn in_band_masks_survive_a_file_copy_even_when_their_display_is_ambiguous() {
     assert_eq!(clip.presentation().displays().len(), 7);
 }
 
+// Replace only the first LCR of the AVM scalable example. Its M1
+// auxiliary type starts at the low nibble of byte 10.
+fn auxiliary_lcr(role: Auxiliary) -> [u8; 14] {
+    let aux = role.as_u8() << 4;
+    [
+        13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, aux, 0x1c, 0x40,
+    ]
+}
+
+#[test]
+fn av2_auxiliary_lcr_keeps_all_layers_but_only_presents_the_texture() {
+    use analyzer_inputs::{ingest::mp4::Mp4Av2Plane as Plane, presentation::AuxiliaryPlane};
+    for (role, plane, expected) in [
+        (Auxiliary::Depth, AuxiliaryPlane::Depth, Plane::Depth),
+        (
+            Auxiliary::Segmentation,
+            AuxiliaryPlane::Segmentation,
+            Plane::Segmentation,
+        ),
+    ] {
+        let lcr = &auxiliary_lcr(role);
+        let in_band = [lcr, &TIP[8..86]].concat();
+        let out = [&[0, 2][..], lcr, &TIP[8..42]].concat();
+        for (config, key) in [
+            (None, &in_band[..]),
+            (Some(out.clone()), &TIP[42..86]),
+            (Some(out), &in_band),
+        ] {
+            let mut entry = layered_entry(config, true, Some((2, false)));
+            if let SampleEntry::Av2 { visual, .. } = &mut entry {
+                *visual = VisualSampleEntryHeader::new(64, 64);
+            }
+            let s = layered_file(entry, &[key, &TIP[88..113], &TIP[115..]], &[1]);
+            for file in [&s, &remux_all_layers(&s)] {
+                let g = file.presentation();
+                assert_eq!(g.displays().len(), 6, "{:?}", file.diagnostics);
+                for i in [0, 2, 4] {
+                    let texture = &g.displays()[i];
+                    let auxiliary = &g.displays()[i + 1];
+                    let record = g.action(texture.trigger).unwrap().record;
+                    assert_eq!(g.displays_for_record(record).collect::<Vec<_>>(), [texture]);
+                    assert_eq!(g.auxiliary_plane(auxiliary.id), Some(plane));
+                    assert_eq!(file.mp4_av2_plane(auxiliary.id), expected);
+                    assert_eq!(file.mp4_av2_plane(texture.id), Plane::Independent);
+                    assert!(file.mp4_av2_embedded_alpha(record).is_none());
+                    assert!(analyzer_inputs::record_preview_compatible(
+                        file,
+                        file.frame(record).unwrap()
+                    ));
+                }
+                assert_eq!(annex_b(file), [&TIP[..2], lcr, &TIP[8..]].concat());
+            }
+        }
+    }
+}
+
+#[test]
+fn av2_auxiliary_lcr_follows_the_original_instruction_through_sparse_replacement() {
+    use analyzer_inputs::{ingest::mp4::Mp4Av2Plane as Plane, presentation::PictureId};
+    let [key, pending, texture, _] = layer_pair_samples(Auxiliary::Depth);
+    let [_, _, _, segmentation] = layer_pair_samples(Auxiliary::Segmentation);
+    // No pixi or colr. X1's pending depth picture is released at its new
+    // CLK, whose LCR reuses the same ID for a segmentation mask.
+    let s = layered_file(
+        layered_entry(None, false, None),
+        &[&key, &pending, &texture, &segmentation],
+        &[1, 3],
+    );
+    let ids = sample_ids(&s);
+    let graph = s.presentation();
+    assert_eq!(graph.displays().len(), 6, "{:?}", s.diagnostics);
+    let event = |p| graph.reconstruction_display(PictureId(p)).unwrap();
+    assert_eq!(s.mp4_av2_plane(event(1).id), Plane::Depth);
+    assert_eq!(s.mp4_av2_plane(event(3).id), Plane::Depth);
+    assert_eq!(s.mp4_av2_plane(event(4).id), Plane::Independent);
+    assert_eq!(s.mp4_av2_plane(event(5).id), Plane::Segmentation);
+    assert_eq!(graph.action(event(3).trigger).unwrap().record, ids[3]);
+    assert_eq!(s.display_clock_record(event(3).id), Some(ids[1]));
+    assert_eq!(graph.displays_for_record(ids[3]).count(), 0);
+    assert_eq!(graph.has_display(ids[3]), Some(false));
+    assert!(!analyzer_inputs::record_preview_compatible(
+        &s,
+        s.frame(ids[3]).unwrap()
+    ));
+}
+
+#[test]
+fn av2_auxiliary_lcr_uses_the_global_record_alone_or_with_a_matching_local_record() {
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
+    // Global LCR 1, X0 only, constrained DOH, nine-byte layer payload.
+    // AVM 1.0.0 emits the same six pictures with either declaration.
+    let mut local = auxiliary_lcr(Auxiliary::Depth);
+    local[2] = 0x24; // Local record 1 references global record 1.
+    let header = [20, 0xc0, 31, 0x20, 0, 0, 0, 0x48, 2, 0, 9];
+    for local_obu in [&[][..], &local] {
+        let key = [&header[..], &local[4..], local_obu, &TIP[8..86]].concat();
+        let s = layered_file(
+            layered_entry(None, false, None),
+            &[&key, &TIP[88..113], &TIP[115..]],
+            &[1],
+        );
+        let g = s.presentation();
+        assert_eq!(g.displays().len(), 6, "{:?}", s.diagnostics);
+        for i in [1, 3, 5] {
+            assert_eq!(s.mp4_av2_plane(g.displays()[i].id), Mp4Av2Plane::Depth);
+        }
+    }
+}
+
+#[test]
+fn av2_auxiliary_lcr_uses_only_selected_configuration_and_rejects_mismatched_copies() {
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
+    let mut dormant = auxiliary_lcr(Auxiliary::Depth);
+    dormant[2] = 8; // Local ID 2. The sequence selects the unannotated ID 1.
+    let entry = |record| layered_entry(Some(record), true, Some((2, false)));
+    let config = [&[0, 3][..], &dormant, &TIP[2..42]].concat();
+    let s = layered_file(entry(config), &[&TIP[42..86]], &[1]);
+    let id = sample_ids(&s)[0];
+    assert_eq!(
+        s.presentation().displays_for_record(id).count(),
+        2,
+        "{:?}",
+        s.diagnostics
+    );
+    assert!(
+        s.presentation()
+            .displays()
+            .iter()
+            .all(|e| s.mp4_av2_plane(e.id) == Mp4Av2Plane::Independent)
+    );
+
+    // A sample cannot introduce a different auxiliary type for the same ID
+    // under av02, even if the replacement would be valid in au02.
+    let config = [&[0, 2][..], &auxiliary_lcr(Auxiliary::Depth), &TIP[8..42]].concat();
+    let wrong = [&auxiliary_lcr(Auxiliary::Segmentation)[..], &TIP[8..86]].concat();
+    let rejected = layered_file(entry(config), &[&wrong], &[1]);
+    assert!(rejected.presentation().displays().is_empty());
+    assert!(
+        rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MP4_AV2_INVALID")
+    );
+}
+
+#[test]
+fn av2_auxiliary_lcr_tracks_a_stream_across_physical_x_reassignment() {
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
+    // Stream 1 is initially X1. Activate local record 1 for its
+    // monochrome sequence, without annotating the texture in stream 0.
+    let mut sequence = RESTART[251..276].to_vec();
+    sequence[5] |= 0x08;
+    let depth = x1_auxiliary_lcr(Auxiliary::Depth);
+    let key = [&RESTART[2..251], &depth, &sequence, &RESTART[276..291]].concat();
+    let mut msdo = RESTART[2..11].to_vec();
+    msdo[4] = 0x42; // Stream 0 now reuses X1 for a fresh unannotated CLK.
+    msdo[6] = 4; // Stream 1 continues at X2 without repeating its LCR.
+    let restart = [msdo, x1_key_and_delta().0].concat();
+    let mut inter = RESTART[525..544].to_vec();
+    inter[2] = 2;
+    let s = layered_file(
+        layered_entry(None, false, None),
+        &[&key, &restart, &inter],
+        &[1],
+    );
+    let ids = sample_ids(&s);
+    let g = s.presentation();
+    let d = g.displays();
+    assert_eq!(d.len(), 4, "{:?}", s.diagnostics);
+    assert_eq!(s.mp4_av2_plane(d[1].id), Mp4Av2Plane::Depth);
+    assert_eq!(s.mp4_av2_plane(d[2].id), Mp4Av2Plane::Independent);
+    assert_eq!(s.mp4_av2_plane(d[3].id), Mp4Av2Plane::Depth);
+    assert_eq!(g.displays_for_record(ids[1]).count(), 1);
+    assert_eq!(g.displays_for_record(ids[2]).count(), 0);
+}
+
 #[test]
 fn embedded_alpha_allows_complete_annex_b_but_not_an_unrepresentable_av02_remux() {
-    let lcr = &[
-        13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, 0, 0x1c, 0x40,
-    ];
+    let lcr = &auxiliary_lcr(Auxiliary::Alpha);
     let config = [&[0, 2][..], lcr, &TIP[8..42]].concat();
     let s = layered_file(
         layered_entry(Some(config), true, Some((2, false))),

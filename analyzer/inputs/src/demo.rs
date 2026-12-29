@@ -572,6 +572,24 @@ pub fn build_av2_repeat_ivf(hint: u8) -> Bytes {
     bytes.into()
 }
 
+/// Three pairs of texture and monochrome images. Only the LCR auxiliary role changes.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_av2_auxiliary_mp4(plane: analyzer_core::presentation::AuxiliaryPlane) -> Bytes {
+    use analyzer_core::presentation::AuxiliaryPlane;
+    use codec_av2::lcr::Av2LcrAuxiliaryType;
+    let role = match plane {
+        AuxiliaryPlane::Alpha => Av2LcrAuxiliaryType::Alpha,
+        AuxiliaryPlane::Depth => Av2LcrAuxiliaryType::Depth,
+        AuxiliaryPlane::Segmentation => Av2LcrAuxiliaryType::Segmentation,
+    };
+    let mut file = include_bytes!("../tests/av2-alpha-embedded.mp4").to_vec();
+    // lcr_auxiliary_type for X1 starts in the high nibble of this av2C byte.
+    const ROLE: usize = 620;
+    assert_eq!(&file[ROLE - 3..=ROLE], &[0x18, 0x10, 0x10, 0]);
+    file[ROLE] = role.as_u8() << 4;
+    file.into()
+}
+
 /// Reordered SVT-AV2 pictures with 0, 80 and 40 ms composition timestamps.
 /// Both MP4 layouts use one complete temporal unit per sample.
 #[cfg(any(test, feature = "test-support"))]

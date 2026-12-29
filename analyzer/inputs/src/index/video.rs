@@ -74,25 +74,33 @@ fn embedded_preview(
     record: FrameId,
 ) -> Option<bool> {
     use crate::{MovieInventory, index::BuiltinSession, ingest::mp4::Mp4Av2Plane};
-    let associations = &session.builtin()?.container_configs.mp4.embedded_alpha;
-    if associations.is_empty() {
+    let mp4 = &session.builtin()?.container_configs.mp4;
+    let auxiliary = mp4.frames.contains_key(&record)
+        && index
+            .for_record(record)
+            .any(|frame| super::auxiliary_plane(frame).is_some());
+    if mp4.embedded_alpha.is_empty() && !auxiliary {
         return None;
     }
     let graph = session.presentation();
     let Some(event) = graph.displays_for_record(record).last() else {
-        return associations.contains_key(&record).then_some(false);
+        return (auxiliary || mp4.embedded_alpha.contains_key(&record)).then_some(false);
     };
     let opacity = match session.mp4_av2_plane(event.id) {
+        Mp4Av2Plane::Independent if auxiliary => None,
         Mp4Av2Plane::Independent => return None,
-        Mp4Av2Plane::Colour { opacity } => opacity,
-        Mp4Av2Plane::Opacity | Mp4Av2Plane::MissingOrAmbiguousOpacity => return Some(false),
+        Mp4Av2Plane::Colour { opacity } => Some(opacity),
+        Mp4Av2Plane::Opacity
+        | Mp4Av2Plane::Depth
+        | Mp4Av2Plane::Segmentation
+        | Mp4Av2Plane::MissingOrAmbiguousOpacity => return Some(false),
     };
     let supported = |action| {
         index
             .for_action(action)
             .is_some_and(|f| f.reconstruction_supported)
     };
-    Some([event.id, opacity].into_iter().all(|id| {
+    Some(std::iter::once(event.id).chain(opacity).all(|id| {
         graph
             .display(id)
             .and_then(|e| e.target.ok())

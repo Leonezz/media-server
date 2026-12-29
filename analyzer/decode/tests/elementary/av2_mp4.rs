@@ -4,6 +4,7 @@ use super::{IVF, open, ready};
 use analyzer_core::{AnalysisSession, VideoColor};
 use analyzer_decode::playback;
 use analyzer_playback::VideoSelection;
+use codec_av2::lcr::Av2LcrAuxiliaryType as Auxiliary;
 use mp4_formats::{
     boxes::{
         Av2CodecConfiguration, Av2SampleEntryKind, ColourInformationBox, ColourType, MovieBox,
@@ -393,15 +394,16 @@ fn open_key_with_leading_samples_replays_with_both_parameter_sources() {
 }
 
 // AVM 1.0.0 scalable_encoder with a replacement LCR. The Y planes of
-// the second picture of each pair are the opacity reference, decoded
+// the second picture of each pair are the auxiliary reference, decoded
 // independently with avmdec --all-layers --i420 --output-bit-depth=8.
-fn opacity_movie(out_of_band: bool, omit_last_mask: bool) -> AnalysisSession {
+fn auxiliary_movie(out_of_band: bool, omit_last_mask: bool, role: Auxiliary) -> AnalysisSession {
     use mp4_formats::boxes::{Av2PixelInformationBox, VisualSampleEntryHeader};
     const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
-    const LCR: &[u8] = &[
-        13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, 0, 0x1c, 0x40,
+    let aux = role.as_u8() << 4;
+    let lcr: &[u8] = &[
+        13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, aux, 0x1c, 0x40,
     ];
-    let tu = [LCR, &TIP[8..86]].concat();
+    let tu = [lcr, &TIP[8..86]].concat();
     let first = if out_of_band { &TIP[42..86] } else { &tu[..] };
     let last = if omit_last_mask {
         &TIP[115..122]
@@ -421,7 +423,7 @@ fn opacity_movie(out_of_band: bool, omit_last_mask: bool) -> AnalysisSession {
         };
         if out_of_band {
             *config = Av2CodecConfiguration::decode_with_exact(
-                Bytes::from([&[0, 2][..], LCR, &TIP[8..42]].concat()),
+                Bytes::from([&[0, 2][..], lcr, &TIP[8..42]].concat()),
                 Av2SampleEntryKind::Av02,
             )
             .unwrap();
@@ -445,6 +447,37 @@ fn opacity_movie(out_of_band: bool, omit_last_mask: bool) -> AnalysisSession {
 }
 
 #[test]
+fn av2_auxiliary_lcr_keeps_the_texture_as_the_default_without_applying_alpha() {
+    // AVM 1.0.0, pair 2 at (50,32). The top M-layer is a different picture.
+    for out_of_band in [false, true] {
+        for role in [Auxiliary::Depth, Auxiliary::Segmentation] {
+            let session = auxiliary_movie(out_of_band, false, role);
+            let graph = session.presentation();
+            let events = graph.displays();
+            assert_eq!(events.len(), 6, "{:?}", session.diagnostics);
+            let record = graph.action(events[2].trigger).unwrap().record;
+            let mut decoder = playback().video();
+            for (selection, expected) in [
+                (VideoSelection::Default, 168),
+                (VideoSelection::Display(events[3].id), 166),
+                (VideoSelection::Picture(events[3].target.unwrap()), 166),
+                (VideoSelection::Display(events[2].id), 168),
+            ] {
+                let image = ready(decoder.decode_selection(&session, record, selection, || false));
+                assert_eq!(image.probe_pixel(50, 32).unwrap().luma_y, expected);
+                assert!(image.planes.alpha().is_none());
+            }
+            let thumbnail = ready(
+                playback()
+                    .video()
+                    .decode_thumbnail(&session, record, || false),
+            );
+            assert_eq!(thumbnail.probe_pixel(50, 32).unwrap().luma_y, 168);
+        }
+    }
+}
+
+#[test]
 fn embedded_alpha_uses_each_display_instruction_and_preserves_raw_layers() {
     use analyzer_inputs::MovieInventory;
     use sha2::{Digest, Sha256};
@@ -454,7 +487,7 @@ fn embedded_alpha_uses_each_display_instruction_and_preserves_raw_layers() {
         "2264679527c7dd0db1a363ad9c6bbdab0a9bba555736a6de5947c2c280086c77",
     ];
     for external in [false, true] {
-        let session = opacity_movie(external, false);
+        let session = auxiliary_movie(external, false, Auxiliary::Alpha);
         let graph = session.presentation();
         assert_eq!(graph.displays().len(), 6, "{:?}", session.diagnostics);
         let mut decoder = playback().video();
@@ -610,7 +643,7 @@ fn missing_embedded_alpha_does_not_reuse_a_mask_or_silently_turn_opaque() {
     use analyzer_inputs::MovieInventory;
     use analyzer_playback::DecodeState;
     for external in [false, true] {
-        let session = opacity_movie(external, true);
+        let session = auxiliary_movie(external, true, Auxiliary::Alpha);
         let graph = session.presentation();
         assert_eq!(graph.displays().len(), 5, "{:?}", session.diagnostics);
         let mut decoder = playback().video();
