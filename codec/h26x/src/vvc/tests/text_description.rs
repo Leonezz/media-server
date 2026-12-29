@@ -140,6 +140,53 @@ fn text_description_language_keys_utf8_and_termination() {
 }
 
 #[test]
+fn text_description_tag_uris_preserve_spelling_and_check_omitted_bytes() {
+    let tag = |value: &[u8]| {
+        let mut body = single(b"zxx", value);
+        body[0] = u8::from(VvcTextPurpose::TagUri);
+        body
+    };
+    for value in [
+        "tag:timothy@hpl.hp.com,2001:web/externalHome",
+        "TaG:Example.org,2026-01-01:Clip%20One?A#B",
+        "tag:future!authority,2026:content",
+    ] {
+        let body = tag(value.as_bytes());
+        let (m, tree) = valid(Prefix, &frame_then_transfer(219, &body));
+        assert_eq!(&*strings(&info(&m))[0].tdi_descr_string, value);
+        assert_eq!(
+            node(&tree, TEXT).span.effective_bits as usize,
+            (value.len() + 1) * 8
+        );
+    }
+    for value in [
+        "",
+        "tag",
+        "tags:abc",
+        "https://example.org",
+        "tag:bad space",
+        "tag:a#b#c",
+        "tag:a%A",
+    ] {
+        malformed_field(219, &tag(value.as_bytes()), TEXT, false);
+    }
+    let mut long = b"tag:example.org,2024:".to_vec();
+    long.resize(MAX_SEI_DETAIL_HEAP_BYTES + 255, b'a');
+    long.extend(b"%2F");
+    assert!(matches!(
+        decoded(&tag(&long)).content.unwrap().strings,
+        VvcTextStrings::Omitted { count: 1 }
+    ));
+    long.push(b'%');
+    malformed_field(219, &tag(&long), TEXT, false);
+
+    // A reserved description ID ignores purpose semantics, not st(v) framing.
+    let mut ignored = tag(b"other:scheme");
+    ignored[2] = 1;
+    assert!(decoded(&ignored).ignored());
+}
+
+#[test]
 fn text_description_detail_limit_does_not_end_validation() {
     let capacity = MAX_SEI_DETAIL_HEAP_BYTES - size_of::<VvcDescriptionString>() - 3;
     let mut bytes = vec![b'a'; capacity];

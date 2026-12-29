@@ -202,7 +202,11 @@ impl VvcTextDescriptionInfo {
             info.tdi_descr_id = Some(b.u16_bits(f.tdi_descr_id, 13)?);
             if !b.bit(f.tdi_id_cancel_flag)? {
                 info.content = Some(b.scope(f.content, |b| {
-                    VvcTextContent::decode(b, budget, !info.ignored())
+                    VvcTextContent::decode(
+                        b,
+                        budget,
+                        (!info.ignored()).then_some(info.tdi_descr_purpose),
+                    )
                 })?);
             }
         }
@@ -224,7 +228,11 @@ impl VvcTextDescriptionInfo {
 }
 
 impl VvcTextContent {
-    fn decode(b: &mut impl TextCursor, budget: usize, applicable: bool) -> WireCodecResult<Self> {
+    fn decode(
+        b: &mut impl TextCursor,
+        budget: usize,
+        purpose: Option<VvcTextPurpose>,
+    ) -> WireCodecResult<Self> {
         let f = Self::F;
         let tdi_persistence_flag = b.bit(f.tdi_persistence_flag)?;
         let count = u16::from(b.u8_bits(f.tdi_num_strings_minus1, 8)?) + 1;
@@ -239,11 +247,17 @@ impl VvcTextContent {
                     e.tdi_descr_string_lang,
                     Language {
                         seen: &mut seen,
-                        applicable,
+                        applicable: purpose.is_some(),
                     },
                 )?;
                 available = available.and_then(|n| n.checked_sub(lang.len()));
-                let body = b.sei_text(e.tdi_descr_string, Description(available))?;
+                let body = b.sei_text(
+                    e.tdi_descr_string,
+                    Description {
+                        available,
+                        tag_uri: purpose == Some(VvcTextPurpose::TagUri),
+                    },
+                )?;
                 if let (Some(left), Some(body)) = (available, body) {
                     available = Some(left - body.len());
                     kept.push(VvcDescriptionString {
@@ -313,7 +327,10 @@ impl TextField for Language<'_> {
 
 // No per-description length limit is specified. Validate the entire
 // st(v), including when its owner or text has exceeded a retention limit.
-struct Description(Option<usize>);
+struct Description {
+    available: Option<usize>,
+    tag_uri: bool,
+}
 
 impl TextField for Description {
     type Value = Option<Box<str>>;
@@ -323,6 +340,21 @@ impl TextField for Description {
     }
 
     fn read(self, b: &mut impl BitRead) -> WireCodecResult<Self::Value> {
-        super::text::utf8(b, self.0, "invalid UTF-8 in TDI text", |_| {})
+        let mut uri = self.tag_uri.then(wire_codec::uri::UriValidator::tag);
+        let text = super::text::utf8(b, self.available, "invalid UTF-8 in TDI text", |s| {
+            if let Some(v) = uri.as_mut() {
+                // Failure is sticky. Still consume the complete st(v) for
+                // the physical span and termination diagnostics.
+                for byte in s.bytes() {
+                    if !v.push(byte) {
+                        break;
+                    }
+                }
+            }
+        })?;
+        if uri.is_some_and(|v| !v.finish()) {
+            return Err(WireCodecError::InvalidData("invalid TDI tag URI"));
+        }
+        Ok(text)
     }
 }

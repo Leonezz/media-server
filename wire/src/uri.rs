@@ -38,6 +38,7 @@ pub struct UriValidator {
 enum Part {
     #[default]
     Start,
+    TagScheme(&'static [u8]),
     Scheme,
     Hierarchy,
     FirstSlash,
@@ -51,6 +52,13 @@ enum Part {
 impl UriValidator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A tag URI (RFC 4151). Check the scheme and the generic URI
+    /// components. Section 3 requires readers to accept future tagging
+    /// syntax, so do not enforce today's authority or date grammar.
+    pub fn tag() -> Self {
+        Self::from_part(Part::TagScheme(b"tag:"))
     }
 
     fn from_part(part: Part) -> Self {
@@ -84,6 +92,19 @@ impl UriValidator {
     fn advance(&mut self, b: u8) -> bool {
         use Part::*;
         match &mut self.part {
+            TagScheme(expected) => {
+                let Some((first, rest)) = expected.split_first() else {
+                    return false;
+                };
+                if !b.eq_ignore_ascii_case(first) {
+                    return false;
+                }
+                self.part = if rest.is_empty() {
+                    Hierarchy
+                } else {
+                    TagScheme(rest)
+                };
+            }
             Start if b.is_ascii_alphabetic() => self.part = Scheme,
             Scheme if b == b':' => self.part = Hierarchy,
             Scheme if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') => {}
@@ -106,7 +127,7 @@ impl UriValidator {
     pub fn finish(self) -> bool {
         self.escape == 0
             && match self.part {
-                Part::Start | Part::Scheme | Part::Invalid => false,
+                Part::Start | Part::TagScheme(_) | Part::Scheme | Part::Invalid => false,
                 Part::Authority(a) => a.complete(),
                 _ => true,
             }
@@ -207,6 +228,31 @@ impl Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_scheme_is_case_insensitive_and_allows_future_names() {
+        for uri in [
+            "tag:sandro@w3.org,2004-05:Sandro",
+            "TaG:other+name,2024:foo%20bar?x#y",
+        ] {
+            assert!(UriValidator::tag().accepts(uri));
+        }
+        for uri in [
+            "",
+            "t",
+            "tag",
+            "tagx:example",
+            "data:tag:",
+            "tag:x%",
+            "tag:x#f#f",
+        ] {
+            assert!(!UriValidator::tag().accepts(uri));
+        }
+        let mut bad = UriValidator::tag();
+        assert!(!bad.push(b'x'));
+        assert!(!bad.push(b't'));
+        assert!(!bad.finish());
+    }
 
     #[test]
     fn uri_has_a_scheme_and_preserves_component_boundaries() {
