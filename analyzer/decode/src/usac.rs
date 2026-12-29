@@ -1,8 +1,11 @@
 //! MP4 USAC has a local sample description, not an AAC transport header.
 //! Keep a single continuous decoder per cursor and warm cold seeks in
 //! coded order. Edit-list trimming belongs to the presentation consumer.
+mod inspect;
 #[cfg(test)]
 mod tests;
+
+pub(super) use inspect::inspect_unit;
 
 use analyzer_core::{AnalysisSession, FrameId};
 use analyzer_inputs::{Movie, MovieInventory, codecs::USAC_ID, formats};

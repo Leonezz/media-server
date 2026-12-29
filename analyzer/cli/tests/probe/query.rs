@@ -180,6 +180,7 @@ fn audio_discovery_and_verification_use_the_selected_mp4_description() {
         }
         assert_eq!(whole["tracks"][0]["decode"], "unsupported_configuration");
         assert_eq!(whole["record"]["decode"], "unsupported_configuration");
+        assert_eq!(whole["record"]["deep_syntax"], "available");
         for id in [valid, damaged] {
             assert_eq!(caps(id)["record"]["decode"], "available", "{id}");
         }

@@ -144,7 +144,7 @@ pub fn playback() -> analyzer_playback::Playback {
         },
         AudioProvider {
             codec: USAC_ID,
-            inspect_unit: None,
+            inspect_unit: Some(usac::inspect_unit),
             factory: AudioFactory::Fixed(|| Box::<UsacDecoder>::default()),
         },
         AudioProvider {

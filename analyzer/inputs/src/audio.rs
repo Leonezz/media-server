@@ -232,7 +232,7 @@ const USAC_FRAME: Syntax = Syntax {
     badge: "USAC",
     configuration: false,
     watches: &["usac_independency_flag", "num_pre_roll_frames", "core_mode"],
-    contextual: None,
+    contextual: Some(|_, node| UsacFrame::is_contextual(node)),
     trace: |bytes, context| {
         let TraceContext::Usac(config) = context else {
             return (

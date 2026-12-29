@@ -162,6 +162,12 @@ fn position(b: &impl MsbBitCursor, end: usize) -> usize {
 }
 
 impl UsacFrame {
+    /// The whole bit scope is stable when a predecessor changes the
+    /// elements or replaces an unresolved suffix with decoded fields.
+    pub fn is_contextual(node: &wire_codec::SyntaxNode) -> bool {
+        node.desc == Self::F.bits.descriptor()
+    }
+
     /// Alignment or the unresolved part of the AU, excluding parsed fields.
     pub fn tail(&self) -> Range<usize> {
         let start = self
