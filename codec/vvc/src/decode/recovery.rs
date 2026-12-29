@@ -68,10 +68,7 @@ fn shared_native_strp<T, R: Copy + Eq>(
     au: &CodedPicture<'_, T>,
     batch: &VvcOutputBatch<R>,
 ) -> Option<i32> {
-    if au.config().is_independent_layer()
-        || !super::layered::direct_tools(au)
-        || au.picture_header().ph_temporal_mvp_enabled_flag == Some(true)
-    {
+    if au.config().is_independent_layer() || !super::layered::direct_tools(au) {
         return None;
     }
     let [refs] = batch.references.as_slice() else {
@@ -83,8 +80,16 @@ fn shared_native_strp<T, R: Copy + Eq>(
     let VvcReferenceTarget::ShortTerm(past) = a.target else {
         return None;
     };
+    // §7.4.8. The producing slice may itself use TMVP. Its ColPic
+    // must be the same native STRP bound to both zero slots. The
+    // exported vectors still name this slice's own references.
+    let collocated = match au.slices()[0].collocated_reference(au.picture_header()) {
+        None => None,
+        Some((list, 0)) => Some(refs.lists[list][0].source),
+        _ => return None,
+    };
     (past < batch.poc
-        && refs.collocated.is_none()
+        && refs.collocated == collocated
         && matches!(a.source, VvcReferenceSource::Picture { poc, .. } if poc == past)
         && a == b
         && a.active

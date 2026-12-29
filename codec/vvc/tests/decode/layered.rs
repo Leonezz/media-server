@@ -4516,29 +4516,116 @@ fn mixed_const4_uses_each_zero_slot_with_its_own_colpic_marking() {
 }
 
 #[test]
-fn mixed_const4_rejects_an_unverified_temporal_colpic_and_resets() {
-    let mut data = gpm::mixed_const4_upper(false);
+fn native_tmvp_exports_the_immediate_short_term_reference() {
+    // POC 1 enables TMVP, but POC 0 supplies only long-term motion.
+    // In the longer stream POC 2 selects SbCol from POC 1. Const4
+    // gets the same nonzero corner at (32,32), one picture later.
+    let mut spatial = gpm::mixed_const4_upper(false);
+    spatial[884..901].copy_from_slice(&gpm::SHARED_TMVP_HEADER);
+    let mut from_l1 = gpm::shared_tmvp_chain();
+    from_l1[1191] &= !0x40; // sh_collocated_from_l0_flag
+    for (data, list, expected) in [
+        (
+            spatial,
+            0,
+            [
+                "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c",
+                "dcde192cd08832ebed79dbb98b97a6e97902278656896411aa136e35f1fadd2c",
+            ],
+        ),
+        (gpm::shared_tmvp_chain(), 0, gpm::SHARED_TMVP_HASHES),
+        (from_l1, 1, gpm::SHARED_TMVP_HASHES),
+    ] {
+        let aus = without_suffix_sei(&data);
+        let last = aus.len() - 1;
+        let producer = aus[last - 1].pictures().nth(2).unwrap();
+        assert_eq!(
+            producer.slices()[0].collocated_reference(producer.picture_header()),
+            Some((list, 0))
+        );
+        check_resampled_outputs(&aus, expected, |i, _, top| {
+            if i == 1 {
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([
+                        direct_vector(0)(24, -28),
+                        direct_vector(0)(-24, 28)
+                    ])
+                );
+            } else if i == last {
+                let native = direct_vector(i - 1);
+                for (x, y, dx, dy) in [(16, 16, 3, -7), (20, 24, 12, -16), (28, 28, 21, -25)] {
+                    assert_eq!(top.subblock_at(x, y), Some([native(dx, dy), None]));
+                }
+                // The next translational CU still uses both original lists.
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([native(20, -24), direct_vector(i)(0, 0)])
+                );
+            } else if i == 2 {
+                for (x, y, dx, dy) in [(0, 0, -2, -2), (16, 16, 14, -18), (32, 32, 24, -28)] {
+                    assert_eq!(
+                        top.subblock_at(x, y),
+                        Some([direct_vector(1)(dx, dy), direct_vector(1)(-dx, -dy)])
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn a_repeated_strp_in_the_producing_slice_cannot_alias_slot_zero() {
+    let mut data = gpm::shared_tmvp_chain();
     let good = without_suffix_sei(&data);
-    // Only POC 1's header changes. Both lists are now native STRPs
-    // with TMVP enabled, outside the verified shared STRP export.
-    data[884..901].copy_from_slice(&[
-        0xd4, 0x24, 0xd3, 0x5b, 0xd8, 0x49, 0x01, 0x99, 0x81, 0x77, 0x20, 0x7d, 0x81, 0x95, 0x01,
-        0xc8, 0xde,
-    ]);
+    // VTM accepts the duplicate active STRP and selects L0[1] at POC 2.
+    // The pixels match the control, but the original RPL is different.
+    data.splice(
+        1188..1205,
+        [
+            0xd4, 0x26, 0xd4, 0xe9, 0x4d, 0xd3, 0x09, 0x20, 0x33, 0x30, 0x2e, 0xe4, 0x0f, 0xb0,
+            0x32, 0xa0, 0x39, 0x1b, 0xc0,
+        ],
+    );
     let bad = without_suffix_sei(&data);
+    let producer = bad[2].pictures().nth(2).unwrap();
+    assert_eq!(
+        producer.slices()[0].collocated_reference(producer.picture_header()),
+        Some((0, 1))
+    );
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    decoder.decode_without_block_maps(&bad[0]).unwrap();
-    decoder.decode_without_block_maps(&bad[1]).unwrap();
+    for au in &bad[..3] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
     assert!(matches!(
-        failure(decoder.decode(&bad[2]), Some(2)),
+        failure(decoder.decode(&bad[3]), Some(2)),
         DecodeError::Unsupported("mixed inter-layer subblock merge")
     ));
     assert!(matches!(
-        failure(decoder.decode(&good[2]), None),
+        failure(decoder.decode(&good[3]), None),
         DecodeError::MissingReference
     ));
     for au in &good {
         decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
+fn a_non_reference_picture_cannot_supply_either_temporal_hop() {
+    for (offset, consumer) in [(882, 2), (1186, 3)] {
+        let mut data = gpm::shared_tmvp_chain();
+        data[offset] |= 0x20; // ph_non_ref_pic_flag
+        let aus = without_suffix_sei(&data);
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        for au in &aus[..consumer] {
+            decoder.decode_without_block_maps(au).unwrap();
+        }
+        assert!(matches!(
+            failure(decoder.decode(&aus[consumer]), None),
+            DecodeError::Syntax(VvcCodecError::InvalidPicture {
+                reason: "invalid reference picture"
+            })
+        ));
     }
 }
 

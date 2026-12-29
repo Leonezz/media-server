@@ -707,13 +707,41 @@ pub const MIXED_CONST4_HASHES: [&str; 2] = [
     "be27c4f69faad4189907418823fdc4511d16dd4b46b2ead121de259d202ffa32",
 ];
 
+const CONST4_CABAC: [u8; 11] = [
+    0xfa, 0xe9, 0x56, 0xcf, 0xaf, 0x45, 0xf0, 0xc3, 0x29, 0xd4, 0x80,
+];
+
 pub fn mixed_const4_upper(disable_prof: bool) -> Vec<u8> {
     let mut data = SpatialProf::L0.exported_upper(disable_prof);
+    data.splice(1205..1214, CONST4_CABAC);
+    data
+}
+
+// Both native lists name the preceding upper picture. TMVP uses L0[0].
+pub const SHARED_TMVP_HEADER: [u8; 17] = [
+    0xd4, 0x24, 0xd3, 0x5b, 0xd8, 0x49, 0x01, 0x99, 0x81, 0x77, 0x20, 0x7d, 0x81, 0x95, 0x01, 0xc8,
+    0xde,
+];
+
+pub const SHARED_TMVP_HASHES: [&str; 2] = [
+    "c41c4175d6ee890243fe179d30740d90ac73258990e19121b679e3c3554a28cb",
+    "fe87d328ea0a02b33e90b7f588e7bdf71645ff3e8572974f9789331f87a0f453",
+];
+
+// VTM 24.0, OLS 2. Insert a native SbCol picture before Const4.
+// The last AU keeps the mixed RPLs, with all three POCs advanced.
+pub fn shared_tmvp_chain() -> Vec<u8> {
+    let mut data = SpatialProf::L0.shared_strp_upper(false);
+    let next = data.len();
+    data.extend_from_within(972..1205);
+    data[next + 13] = 0x0e;
+    data[next + 119] = 3;
+    data[next + 215] = 3;
+    data.extend_from_slice(&CONST4_CABAC);
+    // QP 45. Quad split, then four 32×32 skip CUs selecting SbCol.
     data.splice(
-        1205..1214,
-        [
-            0xfa, 0xe9, 0x56, 0xcf, 0xaf, 0x45, 0xf0, 0xc3, 0x29, 0xd4, 0x80,
-        ],
+        1188..1214,
+        SHARED_TMVP_HEADER.into_iter().chain([0xf9, 0x4e, 0xd2]),
     );
     data
 }

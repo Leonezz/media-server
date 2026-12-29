@@ -763,7 +763,7 @@ fn replay_weighted_upper(
     let s = open("weighted.vvc", ended(&without_hashes(data)));
     let frames = assemblies(&s).unwrap().frames();
     let mut cursor = playback().video();
-    assert!(matches!(frames.len(), 3 | 9));
+    assert!(matches!(frames.len(), 3 | 9 | 12));
     let last_index = frames.len() - 1;
     let last = ready(&mut cursor, &s, last_index);
     let mut hash = Sha256::new();
@@ -996,6 +996,39 @@ fn mixed_const4_replays_the_native_and_scaled_sources_after_temporal_selection()
                         ]
                     );
                 }
+            }
+        },
+    );
+}
+
+#[test]
+fn native_sbcol_replay_uses_the_immediate_source_at_each_hop() {
+    replay_weighted_upper(
+        &gpm::shared_tmvp_chain(),
+        gpm::SHARED_TMVP_HASHES[1],
+        |i, [base, _], previous, units| {
+            if i == 8 {
+                let source = previous.unwrap();
+                assert_eq!(
+                    units.subblock_at(32, 32).unwrap().vectors,
+                    [
+                        spatial_vector(source, 1, 0, 24, -28),
+                        spatial_vector(source, 1, 0, -24, 28)
+                    ]
+                );
+            } else if i == 11 {
+                let source = previous.unwrap();
+                assert_eq!(
+                    units.subblock_at(28, 28).unwrap().vectors,
+                    [spatial_vector(source, 2, 0, 21, -25), None]
+                );
+                assert_eq!(
+                    units.at(32, 32).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(source, 2, 0, 20, -24),
+                        spatial_vector(base, 3, 0, 0, 0)
+                    ])
+                );
             }
         },
     );
