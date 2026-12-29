@@ -47,7 +47,7 @@ fn escapes_refinements_finish_and_signs_have_disjoint_bit_ownership() {
     span(&tree, "coefficient[1].s", 44, 45);
     assert!(tree.find_by_path("coefficient[2].s").is_none());
     span(&tree, "coefficient[3].s", 45, 46);
-    span(&tree, "core.coded_data", 46, 48);
+    span(&tree, "core.coded_data", 47, 48);
     let signed = tree.find_by_path("coefficient[0].x_ac_dec").unwrap();
     assert_eq!(signed.value, wire_codec::SyntaxValue::Int(-13));
     assert_eq!(signed.span.effective_bits, 0);
@@ -62,20 +62,24 @@ fn stop_signals_and_zero_shift_symbols_do_not_consume_lookahead() {
     assert!(w.coefficients().skip(1).all(|x| x == 0));
     span(&tree, "arith_finish", 32, 34);
     span(&tree, "coefficient[0].s", 34, 35);
-    span(&tree, "core.coded_data", 35, 40);
-    // Both symbols are zero. The first requires no shifts. The last bit
-    // of this AU belongs to the next syntax element and can take either value.
-    for tail in [0x1c, 0x1d] {
-        let (frame, tree) = checked(MONO, &[0x8c, 0x80, tail]);
-        let w = window(&frame);
-        assert_eq!(w.pairs().len(), 2);
-        assert!(!w.pairs()[0].is_stop());
-        assert!(w.coefficients().all(|x| x == 0));
-        span(&tree, "pair[0].msb[0].acod_m", 20, 20);
-        span(&tree, "pair[1].msb[0].acod_m", 20, 21);
-        span(&tree, "arith_finish", 21, 23);
-        span(&tree, "core.coded_data", 23, 24);
-    }
+    span(&tree, "core.coded_data", 36, 40);
+    // Neither symbol is nonzero. The final bit of the AU is the FAC flag.
+    let (frame, tree) = checked(MONO, &[0x8c, 0x80, 0x1c]);
+    let w = window(&frame);
+    assert_eq!(w.pairs().len(), 2);
+    assert!(!w.pairs()[0].is_stop());
+    assert!(w.coefficients().all(|x| x == 0));
+    span(&tree, "pair[0].msb[0].acod_m", 20, 20);
+    span(&tree, "pair[1].msb[0].acod_m", 20, 21);
+    span(&tree, "arith_finish", 21, 23);
+    span(&tree, "fac_data_present", 23, 24);
+    assert!(tree.find_by_path("core.coded_data").is_none());
+    assert_eq!(frame.core.coded_data, 24..24);
+    let (_, tree) = rejected(MONO, &[0x8c, 0x80, 0x1d]);
+    assert_eq!(
+        tree.find_by_path("fac_gain").unwrap().status,
+        NodeStatus::Truncated
+    );
 }
 
 #[test]
@@ -88,7 +92,7 @@ fn the_model_saturates_after_seven_escapes_but_all_planes_are_decoded() {
     assert_eq!(w.pairs()[0].escapes(), 9);
     assert_eq!(w.pairs()[0].coefficients(), [1189, -1130]);
     span(&tree, "pair[0].msb[9].acod_m", 44, 48);
-    span(&tree, "core.coded_data", 77, 80);
+    span(&tree, "core.coded_data", 78, 80);
     let (err, tree) = rejected(
         MONO,
         &[
@@ -117,8 +121,8 @@ fn cold_dependent_data_waits_for_history_and_explicit_reset_ignores_it() {
     let config = UsacConfig::decode_exact(MONO).unwrap();
     let ctx = FrameContext::new(&config).with_previous(&first);
     for (bytes, expected, end) in [
-        (NEXT, [0, 1, -3, 0], 37),
-        (&[0x0c, 0x80, 0x18, 0x24, 0xf1, 0xb6], [-13, 5, 0, 2], 47),
+        (NEXT, [0, 1, -3, 0], 38),
+        (&[0x0c, 0x80, 0x18, 0x24, 0xf1, 0xb6], [-13, 5, 0, 2], 48),
     ] {
         let report = UsacFramePrefix::inspect_slice_with(bytes, ctx);
         let frame = UsacFramePrefix::decode_with_exact(bytes, ctx).unwrap();
@@ -145,28 +149,28 @@ fn zero_active_bands_establish_history_without_reading_a_tag() {
     assert!(window(&first).arith_finish.is_none());
     assert!(window(&first).coefficients().all(|x| x == 0));
     assert!(tree.find_by_path("previous_window_missing").is_none());
-    span(&tree, "core.coded_data", 21, 24);
+    span(&tree, "core.coded_data", 22, 24);
     let config = UsacConfig::decode_exact(MONO).unwrap();
     let ctx = FrameContext::new(&config).with_previous(&first);
     let frame =
         UsacFramePrefix::decode_with_exact([0x0c, 0x80, 0x10, 0x10].as_slice(), ctx).unwrap();
     assert!(window(&frame).pairs()[0].is_stop());
-    assert_eq!(frame.core.coded_data, 28..32);
+    assert_eq!(frame.core.coded_data, 29..32);
 }
 
 #[test]
 fn nested_access_units_chain_only_their_own_completed_windows() {
-    // Two child records start at bits 35 and 107, off the outer byte grid.
+    // Two child records start at bits 35 and 99, off the outer byte grid.
     let (frame, tree) = checked(
-        ROLL,
+        ROLL_MONO,
         &[
-            0xc2, 0x40, 0x40, 0x00, 0xf0, 0x32, 0x00, 0x41, 0x27, 0x8d, 0xb0, 0x00, 0x00, 0xc0,
-            0x32, 0x00, 0x5f, 0x45, 0xc0, 0x00, 0xc8, 0x00, 0x00,
+            0xc2, 0x00, 0x40, 0x00, 0xd0, 0xc8, 0x01, 0x04, 0x9e, 0x36, 0xc0, 0x00, 0xa0, 0xc8,
+            0x01, 0x7d, 0x17, 0x00, 0x00, 0x00,
         ],
     );
     let children = &pre_roll(&frame).access_units;
-    assert_eq!(children[0].bits, 35..91);
-    assert_eq!(children[1].bits, 107..155);
+    assert_eq!(children[0].bits, 35..83);
+    assert_eq!(children[1].bits, 99..139);
     assert!(
         window(&children[0])
             .coefficients()
@@ -179,12 +183,12 @@ fn nested_access_units_chain_only_their_own_completed_windows() {
             .take(4)
             .eq([0, 1, -3, 0])
     );
-    assert_eq!(children[1].core.coded_data, 147..155);
+    assert_eq!(children[1].core.coded_data, 138..139);
     span(
         &tree,
         "frame[1].access_unit.core.fd_channel_stream.ac_spectral_data.arith_data[0].arith_finish",
-        143,
-        145,
+        133,
+        135,
     );
     let (_, tree) = rejected(
         ROLL,
@@ -245,22 +249,12 @@ fn lfe_restricts_nonzero_lines_without_shortening_the_coded_spectrum() {
     }
 }
 
-fn after(config: &[u8], previous: &UsacFramePrefix, data: &[u8]) -> (UsacFramePrefix, SyntaxTree) {
-    let config = UsacConfig::decode_exact(config).unwrap();
-    let ctx = FrameContext::new(&config).with_previous(previous);
-    let frame = UsacFramePrefix::decode_with_exact(data, ctx).unwrap();
-    let report = UsacFramePrefix::inspect_slice_with(data, ctx);
-    assert_eq!(report.parsed.unwrap(), frame);
-    assert!(report.tree.diagnostics.is_empty());
-    (frame, report.tree)
-}
-
 #[test]
 fn incompatible_slots_frame_lengths_and_lpd_do_not_seed_fd() {
     let (lpd, _) = checked(MONO, &[0xc0, 0x1f]);
     let (lfe, _) = checked(&[0x19, 0x00, 0x46, 0x10], &[0x80, 0, 1]);
     let (small, _) = checked(&[0x18, 0x08, 0], FIRST);
-    let (pair, _) = checked(PAIR, &[0xa0, 0, 1]);
+    let (pair, _) = checked(PAIR, &[0xa0, 0x00, 0x00, 0x01, 0x80]);
     for previous in [&lpd, &lfe, &small, &pair] {
         let (frame, tree) = after(MONO, previous, NEXT);
         assert_eq!(spectrum(&frame), &Spectrum::NeedsPreviousWindow);

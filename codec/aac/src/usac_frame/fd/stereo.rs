@@ -2,7 +2,8 @@
 use wire_codec::{BitCursor, InspectLabel, MsbBitCursor, WireSchema};
 
 use super::{
-    AACCodecError, AACCodecResult, ComplexPrediction, IcsInfo, TimeWarp, TnsData, window::BandTable,
+    AACCodecError, AACCodecResult, ComplexPrediction, IcsInfo, Side, TimeWarp, TnsData,
+    window::BandTable,
 };
 use crate::mpeg4_configuration::usac_specific_config::StereoConfig;
 
@@ -47,10 +48,15 @@ impl StereoTools {
         })
     }
 
-    pub(super) fn first_tns(&self) -> bool {
-        self.tns
-            .as_ref()
-            .is_some_and(|t| matches!(t.placement, TnsPlacement::Left | TnsPlacement::Both))
+    pub(super) fn local_tns(&self, side: Side) -> bool {
+        self.tns.as_ref().is_some_and(|t| {
+            matches!(
+                (&t.placement, side),
+                (TnsPlacement::Both, _)
+                    | (TnsPlacement::Left, Side::First)
+                    | (TnsPlacement::Right, Side::Second)
+            )
+        })
     }
 }
 
@@ -115,6 +121,14 @@ pub struct MidSideGroup {
 }
 
 impl CommonWindow {
+    pub(super) fn info(&self, side: Side) -> IcsInfo {
+        let mut info = self.ics_info;
+        if side == Side::Second {
+            info.max_sfb = self.max_sfb1.unwrap_or(info.max_sfb);
+        }
+        info
+    }
+
     fn read(
         b: &mut impl MsbBitCursor,
         table: BandTable,

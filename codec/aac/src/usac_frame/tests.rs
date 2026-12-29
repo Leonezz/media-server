@@ -1,5 +1,6 @@
 mod fd;
 mod lpd;
+mod pair;
 mod spectral;
 
 use super::*;
@@ -39,6 +40,16 @@ fn checked(config: &[u8], bytes: &[u8]) -> (UsacFramePrefix, SyntaxTree) {
     (frame, tree)
 }
 
+fn after(config: &[u8], previous: &UsacFramePrefix, data: &[u8]) -> (UsacFramePrefix, SyntaxTree) {
+    let config = UsacConfig::decode_exact(config).unwrap();
+    let ctx = FrameContext::new(&config).with_previous(previous);
+    let frame = UsacFramePrefix::decode_with_exact(data, ctx).unwrap();
+    let report = UsacFramePrefix::inspect_slice_with(data, ctx);
+    assert_eq!(report.parsed.unwrap(), frame);
+    assert!(report.tree.diagnostics.is_empty());
+    (frame, report.tree)
+}
+
 fn span(tree: &SyntaxTree, path: &str, start: usize, end: usize) {
     let node = tree
         .find_by_path(path)
@@ -62,18 +73,25 @@ fn mode_bits_follow_the_core_count_not_the_output_layout() {
         mono.core.element,
         CoreElement::Single(ChannelPrefix::LinearPrediction(_))
     ));
-    let (pair, tree) = checked(PAIR, &[0xa0, 0x00, 0x01]);
+    let (pair, tree) = checked(PAIR, &[0xa0, 0x00, 0x00, 0x01, 0x80]);
     assert!(pair.usac_independency_flag);
     assert!(matches!(
         pair.core.element,
         CoreElement::Pair {
             first: ChannelPrefix::FrequencyDomain(_),
-            second: Some(CoreMode::LinearPrediction)
+            second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(_)))
         }
     ));
     span(&tree, "core.channel[1].core_mode", 2, 3);
     span(&tree, "core.tns_data_present", 3, 4);
-    span(&tree, "core.coded_data", 21, 24);
+    span(&tree, "core.fd_channel_stream.fac_data_present", 21, 22);
+    span(
+        &tree,
+        "second_channel.lpd_channel_stream.acelp_core_mode",
+        22,
+        25,
+    );
+    span(&tree, "core.coded_data", 33, 40);
     let mps = &[0x1b, 0x10, 0x2a, 0x4a, 0x14, 0x74, 0x00];
     let (single, tree) = checked(mps, &[0x40, 0x1f]);
     assert!(matches!(
@@ -85,7 +103,7 @@ fn mode_bits_follow_the_core_count_not_the_output_layout() {
     ));
     assert!(!single.usac_independency_flag);
     span(&tree, "core.coded_data", 13, 16);
-    let (roll, tree) = checked(ROLL, &[0x90, 0, 1]);
+    let (roll, tree) = checked(ROLL, &[0x90, 0x00, 0x00, 0x00, 0xc0]);
     assert!(roll.extensions[0].data.is_none());
     span(&tree, "extensions[0].usac_ext_element_present", 1, 2);
 }
@@ -103,7 +121,9 @@ fn pre_roll_preserves_unaligned_child_boundaries_and_parent_modes() {
     // both set. One two-byte child starts at bit 35. Current modes are FD/LPD.
     let (frame, tree) = checked(
         ROLL,
-        &[0xc0, 0xa1, 0xa0, 0x00, 0x54, 0x00, 0xc8, 0x00, 0x01],
+        &[
+            0xc0, 0xa1, 0xa0, 0x00, 0x54, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x60,
+        ],
     );
     let roll = pre_roll(&frame);
     assert!(roll.config.is_none() && roll.apply_crossfade && roll.reserved);
@@ -113,7 +133,7 @@ fn pre_roll_preserves_unaligned_child_boundaries_and_parent_modes() {
     };
     assert_eq!(child.bits, 35..51);
     assert_eq!(child.core.coded_data, 50..51);
-    assert_eq!(frame.core.coded_data, 71..72);
+    assert_eq!(frame.core.coded_data, 83..88);
     let path = "bits.extensions[0].data.audio_pre_roll";
     for (field, start, end) in [
         ("config_len", 11, 15),
@@ -138,12 +158,12 @@ fn pre_roll_preserves_unaligned_child_boundaries_and_parent_modes() {
         span(&tree, &format!("{path}.{field}"), start, end);
     }
     span(&tree, "bits.core.channel[0].core_mode", 51, 52);
-    span(&tree, "bits.core.coded_data", 71, 72);
+    span(&tree, "bits.core.coded_data", 83, 88);
     let (frame, tree) = checked(
         ROLL,
         &[
             0xc1, 0xc0, 0x60, 0x00, 0x05, 0x40, 0x0e, 0x00, 0x05, 0x40, 0x0e, 0x00, 0x05, 0x40,
-            0x0e, 0x08, 0x00, 0x01,
+            0x0e, 0x08, 0x00, 0x00, 0x00, 0x60,
         ],
     );
     assert_eq!(pre_roll(&frame).access_units.len(), 3);
@@ -322,7 +342,7 @@ fn extension_length_escape_preserves_the_overlapping_encodings() {
         let data = frame.extensions[0].data.as_ref().unwrap();
         assert_eq!(data.length_coding, coding);
         assert_eq!(data.payload, Payload::Segment(start..start + len * 8));
-        assert_eq!(frame.core.coded_data.start, start + len * 8 + 19);
+        assert_eq!(frame.core.coded_data.start, start + len * 8 + 20);
         span(&tree, "usac_ext_element_payload_length", 3, 11);
         if start == 27 {
             span(&tree, "value_add", 11, 27);
@@ -414,7 +434,7 @@ fn implicit_lfe_and_exhausted_core_prefixes_have_distinct_bit_boundaries() {
     assert!(matches!(frame.core.element, CoreElement::Lfe(_)));
     assert!(tree.find_by_path("core_mode").is_none());
     span(&tree, "core.fd_channel_stream.global_gain", 1, 9);
-    span(&tree, "core.coded_data", 18, 24);
+    span(&tree, "core.coded_data", 19, 24);
     // Six absent fill slots leave exactly one bit for the SCE mode.
     for (config, bytes, path, end) in [
         (MONO, &[][..], "usac_independency_flag", 0),

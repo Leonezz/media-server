@@ -1,0 +1,240 @@
+use super::*;
+use wire_codec::{BitWrite, MsbBitWriter};
+
+fn stereo_channels(frame: &UsacFramePrefix) -> (&FdChannel, &FdChannel) {
+    let CoreElement::Pair {
+        first: ChannelPrefix::FrequencyDomain(fd),
+        second: Some(SecondChannel::Stereo(right)),
+    } = &frame.core.element
+    else {
+        panic!("expected two frequency-domain channels")
+    };
+    (&fd.fd_channel_stream, right)
+}
+
+fn coefficients(channel: &FdChannel) -> [i32; 4] {
+    let Spectrum::Decoded(windows) = &channel.ac_spectral_data.spectrum else {
+        panic!("missing spectrum")
+    };
+    let mut it = windows[0].coefficients();
+    std::array::from_fn(|_| it.next().unwrap())
+}
+
+#[test]
+fn each_channel_continues_only_its_own_model() {
+    // A common window with one band. The same models would decode
+    // different coefficients if the left and right histories were swapped.
+    let (first, tree) = checked(
+        PAIR,
+        &[0x88, 0x06, 0x32, 0x02, 0x4f, 0x1b, 0x65, 0x7a, 0xc0],
+    );
+    let (l, r) = stereo_channels(&first);
+    assert_eq!(coefficients(l), [-13, 5, 0, 2]);
+    assert_eq!(coefficients(r), [0, 0, 1, 0]);
+    span(&tree, "core.fd_channel_stream.fac_data_present", 51, 52);
+    span(
+        &tree,
+        "second_channel.fd_channel_stream.global_gain",
+        52,
+        60,
+    );
+    span(
+        &tree,
+        "second_channel.fd_channel_stream.fac_data_present",
+        66,
+        67,
+    );
+    let both = &[0x08, 0x06, 0x32, 0x3e, 0x8b, 0x8a, 0xe0, 0x04, 0xea, 0x00];
+    let left_reset = &[
+        0x08, 0x06, 0x32, 0x41, 0x27, 0x8d, 0xb2, 0xb8, 0x01, 0x3a, 0x80,
+    ];
+    let right_reset = &[0x08, 0x06, 0x32, 0x3e, 0x8b, 0x8a, 0xfa, 0xc0];
+    for (bytes, left, right, end) in [
+        (both.as_slice(), [0, 1, -3, 0], [-2, 3, 0, -1], 73),
+        (left_reset.as_slice(), [-13, 5, 0, 2], [-2, 3, 0, -1], 83),
+        (right_reset.as_slice(), [0, 1, -3, 0], [0, 0, 1, 0], 59),
+    ] {
+        let (frame, _) = after(PAIR, &first, bytes);
+        let (l, r) = stereo_channels(&frame);
+        assert_eq!(coefficients(l), left);
+        assert_eq!(coefficients(r), right);
+        assert_eq!(frame.core.coded_data.start, end);
+    }
+    let (cold, tree) = checked(PAIR, both);
+    assert!(matches!(
+        cold.core.element,
+        CoreElement::Pair {
+            second: Some(SecondChannel::Pending(CoreMode::FrequencyDomain)),
+            ..
+        }
+    ));
+    assert!(tree.find_by_path("second_channel").is_none());
+    span(&tree, "core.coded_data", 26, 80);
+    let (partial, tree) = checked(PAIR, left_reset);
+    let (l, r) = stereo_channels(&partial);
+    assert!(l.is_complete() && !r.is_complete());
+    assert!(
+        tree.find_by_path("second_channel.fd_channel_stream.fac_data_present")
+            .is_none()
+    );
+    span(&tree, "core.coded_data", 62, 88);
+    // The following frame can continue the left stream without pretending
+    // the missing right stream supplied the same context.
+    let (next, _) = after(PAIR, &partial, both);
+    let (l, r) = stereo_channels(&next);
+    assert_eq!(coefficients(l), [0, 1, -3, 0]);
+    assert!(!r.is_complete());
+}
+
+#[test]
+fn both_local_tns_and_truncated_second_stream_are_reported_in_order() {
+    let bytes = &[0x92, 0xc8, 0, 0x0c, 0xc0, 0];
+    let (frame, tree) = checked(PAIR, bytes);
+    let (l, r) = stereo_channels(&frame);
+    assert!(l.tns_data.is_some() && r.tns_data.is_some());
+    span(
+        &tree,
+        "core.fd_channel_stream.tns_data.window[0].n_filt",
+        24,
+        26,
+    );
+    span(
+        &tree,
+        "second_channel.fd_channel_stream.tns_data.window[0].n_filt",
+        44,
+        46,
+    );
+    let (_, bad) = rejected(PAIR, &bytes[..4]);
+    let gain = bad
+        .find_by_path("second_channel.fd_channel_stream.global_gain")
+        .unwrap();
+    assert_eq!(gain.status, NodeStatus::Truncated);
+    assert_eq!(bad.diagnostics[0].node_id, gain.id);
+    assert_eq!(gain.span.end.to_wire_bits(), 32);
+}
+
+fn transition(frame: &UsacFramePrefix) -> &FacData {
+    let CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)) = &frame.core.element else {
+        panic!()
+    };
+    fd.fd_channel_stream.fac_data.as_ref().unwrap()
+}
+
+#[test]
+fn fac_uses_actual_window_duration_and_checks_the_previous_domain() {
+    let long = &[0x8c, 0x80, 0x0c, 0x50, 0, 0];
+    let short = &[0x8c, 0x90, 0x3f, 0xff, 0x80, 0x00];
+    for (config, n) in [(MONO, 16), (&[0x18, 0x08, 0], 12)] {
+        for (bytes, count, pos, gain) in [
+            (long.as_slice(), n, 28, 69),
+            (short.as_slice(), n / 2, 33, 127),
+        ] {
+            let (frame, tree) = checked(config, bytes);
+            let fac = transition(&frame);
+            assert_eq!(fac.fac_gain, gain);
+            assert_eq!(fac.code_book_indices.len(), count);
+            assert!(
+                fac.code_book_indices
+                    .iter()
+                    .all(|v| u8::from(v.qn) == 0 && v.code_book_index.is_none() && v.kv.is_none())
+            );
+            span(&tree, "fac_data.fac_gain", pos - 7, pos);
+            span(
+                &tree,
+                &format!("fac_data.code_book_indices[{}].qn", count - 1),
+                pos + count - 1,
+                pos + count,
+            );
+        }
+    }
+    let (acelp, _) = checked(MONO, &[0xc0, 0x1f]);
+    let (next, _) = after(MONO, &acelp, long);
+    assert_eq!(transition(&next).fac_gain, 69);
+    let (tcx, _) = checked(MONO, &[0xc6, 0x40, 0, 0]);
+    let cfg = UsacConfig::decode_exact(MONO).unwrap();
+    for prior in [&next, &tcx] {
+        let ctx = FrameContext::new(&cfg).with_previous(prior);
+        let plain = UsacFramePrefix::decode_with_exact(long.as_slice(), ctx).unwrap_err();
+        let report = UsacFramePrefix::inspect_slice_with(long, ctx);
+        assert_eq!(
+            format!("{plain:?}"),
+            format!("{:?}", report.parsed.unwrap_err())
+        );
+        let node = report.tree.find_by_path("fac_data_present").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+    }
+}
+
+#[test]
+fn avq_indices_use_their_full_width_through_q36() {
+    for q in 2_u8..=36 {
+        let mut w = MsbBitWriter::new();
+        // Independent FD with no active bands, FAC gain 69.
+        w.write_bits(28, 0x8c800c5).unwrap();
+        for _ in 1..q {
+            w.write_bit(true)
+        }
+        w.write_bit(false);
+        // Qn has 4n address bits in total. Fill them with ones so
+        // any misplaced boundary changes a neighbouring zero vector.
+        for _ in 0..4 * usize::from(q) {
+            w.write_bit(true)
+        }
+        w.write_bits(15, 0).unwrap();
+        let end = w.bits_written();
+        let (frame, tree) = checked(MONO, &w.into_vec());
+        let value = &transition(&frame).code_book_indices[0];
+        assert_eq!(u8::from(value.qn), q);
+        let bits = match q {
+            2 => 8,
+            n if n % 2 == 0 => 16,
+            _ => 12,
+        };
+        assert_eq!(value.code_book_index, Some((u16::MAX) >> (16 - bits)));
+        let k = (4 * usize::from(q) - bits) / 8;
+        assert_eq!(value.kv, (k != 0).then(|| [u16::MAX >> (16 - k); 8]));
+        let base = 28 + usize::from(q);
+        span(&tree, "code_book_indices[0].qn", 28, base);
+        span(
+            &tree,
+            "code_book_indices[0].code_book_index",
+            base,
+            base + bits,
+        );
+        if k != 0 {
+            span(
+                &tree,
+                "code_book_indices[0].component[7].kv",
+                end - 15 - k,
+                end - 15,
+            );
+        }
+        assert_eq!(frame.core.coded_data.start, end);
+    }
+    assert!(CodebookNumber::try_from(1).is_err());
+    assert!(CodebookNumber::try_from(37).is_err());
+    // Thirty-six ones are invalid even when followed by a stop bit.
+    let (_, tree) = rejected(MONO, &[0x8c, 0x80, 0x0c, 0x5f, 0xff, 0xff, 0xff, 0xff, 0]);
+    let field = tree.find_by_path("code_book_indices[0].qn").unwrap();
+    assert_eq!(field.status, NodeStatus::Invalid);
+    assert_eq!(field.span.end.to_wire_bits(), 64);
+    assert_eq!(tree.diagnostics[0].node_id, field.id);
+}
+
+#[test]
+fn byte_aligned_spectral_data_still_requires_the_fac_flag() {
+    for (config, data) in [
+        (&[0x19, 0, 0x46, 0x10][..], &[0xb2, 0, 0x6a]),
+        (&[0x19, 0x08, 0x10], &[0x8c, 0x80, 0x17]),
+    ] {
+        let (_, bad) = rejected(config, data);
+        let missing = bad.find_by_path("fac_data_present").unwrap();
+        assert_eq!(missing.status, NodeStatus::Truncated);
+        assert_eq!(missing.span.start.to_wire_bits(), 24);
+        let mut bytes = data.to_vec();
+        bytes.push(0);
+        let (_, tree) = checked(config, &bytes);
+        span(&tree, "fac_data_present", 24, 25);
+    }
+}

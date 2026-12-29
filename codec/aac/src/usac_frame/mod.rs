@@ -2,8 +2,10 @@
 //! Element order comes from UsacConfig, not a sync search. Entropy-coded
 //! data has no element length, so stop at the first core without guessing
 //! where later elements start.
+mod avq;
 mod extension;
 mod fd;
+mod history;
 mod lpd;
 mod pre_roll;
 mod spectral;
@@ -22,7 +24,7 @@ use crate::{
     errors::{AACCodecError, AACCodecResult},
     mpeg4_configuration::usac_specific_config::{CoreConfig, Element, StereoConfig, UsacConfig},
 };
-use extension::PreRoll;
+pub use avq::{AvqIndex, CodebookNumber, FacData};
 pub use extension::{Extension, ExtensionData, Fragment, LengthCoding, Payload};
 pub use fd::{
     AcSpectralData, CommonWindow, ComplexPrediction, FdChannel, FdPrefix, FdTools, IcsInfo,
@@ -30,6 +32,8 @@ pub use fd::{
     ScaleFactorGroup, ScaleFactors, StereoMask, StereoTns, StereoTools, TimeWarp, TnsCoefficients,
     TnsData, TnsFilter, TnsPlacement, TnsWindow,
 };
+pub use history::FrameContext;
+use history::Side;
 pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, LpdData, LpdMode, LpdPrefix, PitchIndex,
     TcxHeader,
@@ -66,10 +70,59 @@ pub enum ChannelPrefix {
 }
 
 impl ChannelPrefix {
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::FrequencyDomain(fd) => fd.fd_channel_stream.is_complete(),
+            Self::LinearPrediction(_) => false,
+        }
+    }
+
     pub fn mode(&self) -> CoreMode {
         match self {
             Self::FrequencyDomain(_) => CoreMode::FrequencyDomain,
             Self::LinearPrediction(_) => CoreMode::LinearPrediction,
+        }
+    }
+}
+
+/// Both mode bits precede the channel data. The second mode is
+/// retained even when the first stream cannot be consumed in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecondChannel {
+    Pending(CoreMode),
+    /// A pair of FD channels shares the stereo tools of the first.
+    Stereo(Box<FdChannel>),
+    /// Channels in different domains carry individual side information.
+    Separate(ChannelPrefix),
+}
+
+impl SecondChannel {
+    pub fn mode(&self) -> CoreMode {
+        match self {
+            Self::Pending(mode) => *mode,
+            Self::Stereo(_) => CoreMode::FrequencyDomain,
+            Self::Separate(channel) => channel.mode(),
+        }
+    }
+}
+
+impl CoreElement {
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Single(ch)
+            | Self::Pair {
+                first: ch,
+                second: None,
+            } => ch.is_complete(),
+            Self::Pair {
+                second: Some(second),
+                ..
+            } => match second {
+                SecondChannel::Pending(_) => false,
+                SecondChannel::Stereo(fd) => fd.is_complete(),
+                SecondChannel::Separate(ch) => ch.is_complete(),
+            },
+            Self::Lfe(channel) => channel.is_complete(),
         }
     }
 }
@@ -80,7 +133,7 @@ pub enum CoreElement {
     Single(ChannelPrefix),
     Pair {
         first: ChannelPrefix,
-        second: Option<CoreMode>,
+        second: Option<SecondChannel>,
     },
     Lfe(Box<FdChannel>),
 }
@@ -88,14 +141,15 @@ pub enum CoreElement {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 27", semantics = "6.2.7")]
 #[wire_scope(channel, doc = "Channel in coding order.")]
-#[wire_scope(lpd_channel_stream, doc = "Leading linear prediction channel.")]
+#[wire_scope(lpd_channel_stream, doc = "Linear prediction channel.")]
+#[wire_scope(second_channel, doc = "Second channel after the first coded stream.")]
 #[wire_scope(fd_channel_stream, direct_only, spec = media_standards::ISO_23003_3_2020, syntax = "Table 24", semantics = "6.2.6", doc = "Implicit LFE frequency-domain channel.")]
 #[wire_opaque(
     coded_data,
     doc = "Remaining core syntax and subsequent elements in this access unit."
 )]
 pub struct CorePrefix {
-    /// Coding domains in bitstream order and the first stream's prefix.
+    /// Coding domains and available streams in bitstream order.
     #[wire(rename = "core_mode", values = CoreMode)]
     pub element: CoreElement,
     /// Bit range relative to the original input, also for pre-roll frames.
@@ -113,15 +167,18 @@ impl CorePrefix {
     fn channel(
         b: &mut impl MsbBitCursor,
         mode: CoreMode,
+        side: Side,
         context: FrameContext<'_>,
         core: CoreConfig,
         stereo: Option<StereoConfig>,
         independent: bool,
     ) -> AACCodecResult<ChannelPrefix> {
         match mode {
-            CoreMode::FrequencyDomain => FdPrefix::read(b, context, core, stereo, independent)
-                .map(Box::new)
-                .map(ChannelPrefix::FrequencyDomain),
+            CoreMode::FrequencyDomain => {
+                FdPrefix::read(b, context, side, core, stereo, independent)
+                    .map(Box::new)
+                    .map(ChannelPrefix::FrequencyDomain)
+            }
             CoreMode::LinearPrediction => b
                 .scope(Self::F.lpd_channel_stream, |b| {
                     LpdPrefix::read(b, context.config.frame_length(), independent)
@@ -133,6 +190,7 @@ impl CorePrefix {
     fn read(
         b: &mut impl MsbBitCursor,
         element: &Element,
+        has_following: bool,
         context: FrameContext<'_>,
         independent: bool,
         end: usize,
@@ -143,6 +201,7 @@ impl CorePrefix {
                 CoreElement::Single(Self::channel(
                     b,
                     mode,
+                    Side::First,
                     context,
                     channel.usac_core_config,
                     None,
@@ -156,17 +215,29 @@ impl CorePrefix {
                     .transpose()?;
                 let stereo = (second == Some(CoreMode::FrequencyDomain))
                     .then_some(pair.stereo_config_index.unwrap_or(StereoConfig::Regular));
-                CoreElement::Pair {
-                    first: Self::channel(
-                        b,
-                        mode,
-                        context,
-                        pair.channel.usac_core_config,
-                        stereo,
-                        independent,
-                    )?,
-                    second,
-                }
+                let core = pair.channel.usac_core_config;
+                let first =
+                    Self::channel(b, mode, Side::First, context, core, stereo, independent)?;
+                let second = second
+                    .map(|mode| {
+                        if !first.is_complete() {
+                            return Ok(SecondChannel::Pending(mode));
+                        }
+                        b.scope(Self::F.second_channel, |b| {
+                            if let ChannelPrefix::FrequencyDomain(fd) = &first
+                                && mode == CoreMode::FrequencyDomain
+                            {
+                                return fd
+                                    .read_right(b, context, core, independent)
+                                    .map(Box::new)
+                                    .map(SecondChannel::Stereo);
+                            }
+                            Self::channel(b, mode, Side::Second, context, core, None, independent)
+                                .map(SecondChannel::Separate)
+                        })
+                    })
+                    .transpose()?;
+                CoreElement::Pair { first, second }
             }
             Element::Lfe => {
                 CoreElement::Lfe(Box::new(b.scope(Self::F.fd_channel_stream, |b| {
@@ -178,9 +249,14 @@ impl CorePrefix {
             }
         };
         let start = position(b, end);
-        // At least some channel data has to follow the prefix. A
-        // successful prefix does not validate the remaining syntax.
-        b.bit_range(Self::F.coded_data, (end - start).max(1) as u32)?;
+        // A complete final FD stream can end exactly at the AU boundary.
+        // Missing history, later configured elements or enhancement data
+        // still need a nonempty suffix.
+        let following = has_following
+            || (!matches!(element, CoreElement::Lfe(_)) && context.config.frame_length().has_sbr());
+        if start != end || following || !element.is_complete() {
+            b.bit_range(Self::F.coded_data, (end - start).max(1) as u32)?;
+        }
         Ok(Self {
             element,
             coded_data: start..end,
@@ -215,85 +291,7 @@ fn position(b: &impl MsbBitCursor, end: usize) -> usize {
     end - b.available_bits_up_to(end)
 }
 
-/// Context for the first coded channel of one access unit. A new
-/// configuration, track switch, discontinuity or failure starts cold.
-#[derive(Clone, Copy)]
-pub struct FrameContext<'a> {
-    config: &'a UsacConfig,
-    previous: Option<&'a SpectralWindow>,
-}
-
-impl<'a> FrameContext<'a> {
-    pub fn new(config: &'a UsacConfig) -> Self {
-        Self {
-            config,
-            previous: None,
-        }
-    }
-
-    /// The caller owns track, configuration and sequence continuity.
-    /// Supply only the immediately preceding successful AU. Reject
-    /// incompatible element slots, transforms and replacement configs
-    /// even if the caller mistakenly carries a frame across a boundary.
-    pub fn with_previous(mut self, frame: &'a UsacFramePrefix) -> Self {
-        self.previous = frame.last_window_for(self.config);
-        self
-    }
-
-    fn after_extensions(self, extensions: &'a [Extension]) -> Self {
-        match Extension::pre_roll(extensions) {
-            PreRoll::Absent => self,
-            PreRoll::Fragment => Self::new(self.config),
-            PreRoll::Complete(roll) => {
-                let active = roll.config.as_ref().map_or(self, |c| Self::new(&c.value));
-                roll.access_units
-                    .last()
-                    .map_or(active, |last| active.with_previous(last))
-            }
-        }
-    }
-}
-
 impl UsacFramePrefix {
-    fn last_window_for(&self, config: &UsacConfig) -> Option<&SpectralWindow> {
-        match Extension::pre_roll(&self.extensions) {
-            PreRoll::Fragment => return None,
-            PreRoll::Complete(roll) if roll.config.as_ref().is_some_and(|c| &c.value != config) => {
-                return None;
-            }
-            _ => {}
-        }
-        let index = self.extensions.len();
-        let (prefix, element) = config.elements().split_at_checked(index)?;
-        if !prefix.iter().zip(&self.extensions).all(|(slot, ext)| {
-            matches!(slot, Element::Extension(e) if e.usac_ext_element_type == ext.kind)
-        }) {
-            return None;
-        }
-        let slot = element.first()?;
-        let channel = match (slot, &self.core.element) {
-            (Element::Single(_), CoreElement::Single(ChannelPrefix::FrequencyDomain(fd))) => {
-                &fd.fd_channel_stream
-            }
-            (
-                Element::Pair(_),
-                CoreElement::Pair {
-                    first: ChannelPrefix::FrequencyDomain(fd),
-                    second,
-                },
-            ) if (slot.core_channels() == 2) == second.is_some() => &fd.fd_channel_stream,
-            (Element::Lfe, CoreElement::Lfe(channel)) => channel.as_ref(),
-            _ => return None,
-        };
-        let Spectrum::Decoded(windows) = &channel.ac_spectral_data.spectrum else {
-            return None;
-        };
-        let last = windows.last()?;
-        (last.lines().checked_mul(windows.len())
-            == Some(config.frame_length().core_samples() as usize))
-        .then_some(last)
-    }
-
     fn read(
         b: &mut impl MsbBitCursor,
         context: FrameContext<'_>,
@@ -313,7 +311,14 @@ impl UsacFramePrefix {
             };
             let Element::Extension(ext) = element else {
                 break b.scope(f.core, |b| {
-                    CorePrefix::read(b, element, active, usac_independency_flag, bits.end)
+                    CorePrefix::read(
+                        b,
+                        element,
+                        index + 1 < active.config.elements().len(),
+                        active,
+                        usac_independency_flag,
+                        bits.end,
+                    )
                 })?;
             };
             let value = b.scope_indexed(f.extensions, index as u32, |b| {

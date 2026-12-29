@@ -1014,7 +1014,8 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
     for (first, id) in [(true, "1"), (false, "4")] {
         let source = analyzer_inputs::demo::build_switching_audio_mp4(first);
         let prefix = [
-            0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc0, 0xc8, 0x00, 0x01, 0x04, 0x9e, 0x36, 0xc0,
+            0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc0, 0xc8, 0x00, 0x01, 0x04, 0x9e, 0x36, 0xcb,
+            0x60, 0x00, 0x00,
         ];
         let at = source
             .windows(prefix.len())
@@ -1058,6 +1059,14 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
         assert_eq!(gain["value"], 100);
         assert_eq!(gain["span"]["bits"], json!([55, 63]));
         assert_eq!(gain["span"]["media_bits"], json!([at + 55, at + 63]));
+        let right = rows
+            .iter()
+            .filter(|r| r["name"] == "global_gain")
+            .nth(1)
+            .unwrap();
+        assert_eq!(right["value"], 91);
+        assert_eq!(right["span"]["bits"], json!([107, 115]));
+        assert_eq!(right["span"]["media_bits"], json!([at + 107, at + 115]));
         let finish = rows
             .iter()
             .find(|row| row["name"] == "arith_finish")

@@ -46,6 +46,10 @@ impl BandTable {
         }
     }
 
+    pub(super) fn core_samples(self) -> usize {
+        self.lines
+    }
+
     fn lines(self, short: bool) -> usize {
         if short {
             self.lines / usize::from(SHORT_WINDOWS)

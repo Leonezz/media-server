@@ -1,5 +1,5 @@
-//! Leading frequency-domain channel through its quantized spectral coefficients.
-//! The position of the second channel depends on decoding the first.
+//! Frequency-domain streams use individual arithmetic histories and may
+//! share stereo tools without sharing their active band counts.
 mod delta;
 mod prediction;
 mod stereo;
@@ -9,7 +9,8 @@ mod window;
 use wire_codec::{BitCursor, MsbBitCursor, SyntaxValue, WireSchema};
 
 use super::{
-    AACCodecError, AACCodecResult, FrameContext, SpectralWindow, Spectrum, UsacConfig,
+    AACCodecError, AACCodecResult, FacData, FrameContext, SpectralWindow, Spectrum, UsacConfig,
+    history::{Previous, Side},
     spectral::Geometry,
 };
 use crate::mpeg4_configuration::usac_specific_config::{CoreConfig, StereoConfig};
@@ -46,6 +47,7 @@ impl FdPrefix {
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
         context: FrameContext<'_>,
+        side: Side,
         core: CoreConfig,
         stereo: Option<StereoConfig>,
         independent: bool,
@@ -65,9 +67,9 @@ impl FdPrefix {
             FdChannel::read(
                 b,
                 table,
-                ChannelTools::Core(core, &tools),
+                ChannelTools::Core(core, &tools, side),
                 independent,
-                context.previous,
+                context.history(side),
             )
         })?;
         Ok(Self {
@@ -75,16 +77,35 @@ impl FdPrefix {
             fd_channel_stream,
         })
     }
+
+    pub(super) fn read_right(
+        &self,
+        b: &mut impl MsbBitCursor,
+        context: FrameContext<'_>,
+        core: CoreConfig,
+        independent: bool,
+    ) -> AACCodecResult<FdChannel> {
+        b.scope(Self::F.fd_channel_stream, |b| {
+            FdChannel::read(
+                b,
+                BandTable::new(context.config),
+                ChannelTools::Core(core, &self.tools, Side::Second),
+                independent,
+                context.history(Side::Second),
+            )
+        })
+    }
 }
 
 /// LFE has neither a mode bit nor a transmitted TNS selector (Table 24).
 enum ChannelTools<'a> {
-    Core(CoreConfig, &'a FdTools),
+    Core(CoreConfig, &'a FdTools, Side),
     Lfe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 29", semantics = "6.2.9")]
+#[wire_transient(fac_data_present, reference(spec=media_standards::ISO_23003_7_2022,clause="4.3.4.2.1",role=constraint), doc="The channel carries forward aliasing cancellation data.")]
 pub struct FdChannel {
     /// Reference scalefactor for the first band.
     pub global_gain: u8,
@@ -100,6 +121,8 @@ pub struct FdChannel {
     pub tns_data: Option<TnsData>,
     /// Arithmetic control and quantized windows before the transition FAC.
     pub ac_spectral_data: AcSpectralData,
+    /// Transition from ACELP. The flag is available only after a complete spectrum.
+    pub fac_data: Option<FacData>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -121,6 +144,11 @@ impl NoiseFilling {
 }
 
 impl FdChannel {
+    /// All fields including the transition flag were consumed.
+    pub fn is_complete(&self) -> bool {
+        matches!(self.ac_spectral_data.spectrum, Spectrum::Decoded(_))
+    }
+
     pub(super) fn lfe(
         b: &mut impl MsbBitCursor,
         context: FrameContext<'_>,
@@ -131,7 +159,7 @@ impl FdChannel {
             BandTable::new(context.config),
             ChannelTools::Lfe,
             independent,
-            context.previous,
+            context.history(Side::First),
         )
     }
 
@@ -140,19 +168,19 @@ impl FdChannel {
         table: BandTable,
         tools: ChannelTools<'_>,
         independent: bool,
-        previous: Option<&SpectralWindow>,
+        previous: Previous<'_>,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let (noise, local_warp, shared, local_tns) = match tools {
             ChannelTools::Lfe => (false, false, None, false),
-            ChannelTools::Core(core, FdTools::Individual { tns_data_present }) => {
+            ChannelTools::Core(core, FdTools::Individual { tns_data_present }, _) => {
                 (core.noise_filling, core.tw_mdct, None, *tns_data_present)
             }
-            ChannelTools::Core(core, FdTools::Stereo(pair)) => (
+            ChannelTools::Core(core, FdTools::Stereo(pair), side) => (
                 core.noise_filling,
                 core.tw_mdct && pair.tw_data.is_none(),
-                pair.window.as_ref().map(|w| w.ics_info),
-                pair.first_tns(),
+                pair.window.as_ref().map(|w| w.info(side)),
+                pair.local_tns(side),
             ),
         };
         let global_gain = b.u8_bits(f.global_gain, 8)?;
@@ -181,9 +209,24 @@ impl FdChannel {
                 table.geometry(active, lfe),
                 active,
                 independent,
-                previous,
+                previous.window(),
             )
         })?;
+        let fac_data = if matches!(ac_spectral_data.spectrum, Spectrum::Decoded(_))
+            && b.bit(f.fac_data_present)?
+        {
+            if !previous.permits_fac() {
+                return Err(b.field_error(
+                    f.fac_data_present,
+                    AACCodecError::InvalidSyntax("unexpected FAC after USAC FD or TCX"),
+                ));
+            }
+            Some(b.scope(f.fac_data, |b| {
+                FacData::read(b, table.core_samples(), active.is_short())
+            })?)
+        } else {
+            None
+        };
         Ok(Self {
             global_gain,
             noise_filling,
@@ -192,6 +235,7 @@ impl FdChannel {
             scale_factor_data,
             tns_data,
             ac_spectral_data,
+            fac_data,
         })
     }
 }
