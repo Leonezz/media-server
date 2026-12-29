@@ -1,5 +1,6 @@
 mod compact;
 mod sap;
+mod visual;
 pub use compact::{
     CompactGroupIndex, CompactGroupPattern, CompactGroupWidth, CompactSampleToGroupBox,
 };
@@ -304,6 +305,27 @@ impl WireEncode for SampleToGroupBox {
     doc = "Stream access point description for the target layers."
 )]
 #[wire_scope(
+    pasr,
+    direct_only,
+    syntax = "10.9.2",
+    semantics = "10.9.3",
+    constraint = "10.9.1",
+    doc = "Pixel aspect ratio applicable to samples assigned to this description."
+)]
+#[wire_scope(
+    casg,
+    direct_only,
+    syntax = "10.10.2",
+    semantics = "10.10.3",
+    constraint = "10.10.1",
+    doc = "Clean aperture applicable to samples assigned to this description."
+)]
+#[wire_opaque(
+    unparsed,
+    local,
+    doc = "Remainder of a bounded visual description after a failed field or unexpected suffix."
+)]
+#[wire_scope(
     esgh,
     direct_only,
     syntax = "10.12.2",
@@ -532,6 +554,8 @@ impl WireInspect for SampleGroupDescriptionBox {
                 Some(0usize)
             } else if grouping_type == FourCC::SAP {
                 Some(SapEntry::LEN)
+            } else if let Some(len) = visual::fixed_len(grouping_type) {
+                Some(len)
             } else if grouping_type == FourCC::ROLL {
                 let expected = entry_count
                     .checked_mul(2)
@@ -602,6 +626,10 @@ impl WireInspect for SampleGroupDescriptionBox {
                     )
                 })?
                 .0
+            } else if C::TRACING && matches!(grouping_type, FourCC::PASR | FourCC::CASG) {
+                c.scope_indexed(f.entries, idx, |c| {
+                    visual::inspect_entry(c, grouping_type, entry_len)
+                })?
             } else {
                 c.bytes_indexed(f.entry_payload, idx, entry_len)?
             };
@@ -658,6 +686,18 @@ impl WireEncode for SampleGroupDescriptionBox {
                         box_type: FourCC::SGPD,
                         field: "entries",
                         reason: "sgpd v0 roll entries must be 2 bytes".to_owned(),
+                    });
+                }
+                if let Some(len) = visual::fixed_len(self.grouping_type)
+                    && first_len != len
+                {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::SGPD,
+                        field: "entries",
+                        reason: format!(
+                            "sgpd v0 {} entries must be {len} bytes",
+                            self.grouping_type
+                        ),
                     });
                 }
                 if self.entries.iter().any(|e| e.payload.len() != first_len) {
