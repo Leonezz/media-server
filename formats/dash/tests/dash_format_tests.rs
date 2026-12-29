@@ -8,7 +8,9 @@ use dash_formats::{
         expand_segment_template,
     },
 };
-use wire_codec::{ByteWriter, NodeStatus, TextInspect, WireDecode, WireEncode};
+use wire_codec::{
+    ByteWriter, NodeStatus, TextInspect, ValueDomain, ValueKey, ValueStatus, WireDecode, WireEncode,
+};
 
 #[test]
 fn audio_channel_descriptors_preserve_hierarchy_order_and_source_positions() {
@@ -34,6 +36,12 @@ fn audio_channel_descriptors_preserve_hierarchy_order_and_source_positions() {
     for wire in [xml.to_owned(), parsed.try_to_xml().unwrap()] {
         let report = Mpd::inspect_text(&wire);
         assert_eq!(report.parsed.unwrap(), parsed);
+        let dolby = report.tree.find_by_path(
+            "period[0].adaptation_sets[0].representations[0].audio_channel_configurations[0].scheme_id_uri",
+        ).unwrap();
+        assert!(dolby.value_info().unwrap().refs.iter().any(|r| {
+            r.spec == &media_standards::ETSI_TS_102_366_V141 && r.clause == Some("I.1.2.1")
+        }));
         for (field, token) in [
             ("audio_channel_configurations[0].value", "6"),
             (
@@ -145,6 +153,7 @@ fn calendar_durations_do_not_lose_months_during_serialization() {
     assert_eq!(report.parsed.unwrap(), duration);
     let node = report.tree.find_by_path("calendar_duration").unwrap();
     assert_eq!(node.span.byte_range(), 0.."P1Y2M3DT4H5M6.25S".len());
+    assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Contextual));
     assert!(report.tree.find_by_path("seconds").is_none());
     assert_eq!(IsoDuration::parse("P12M").unwrap().to_string(), "P1Y");
     assert!(IsoDuration::parse("P18446744073709551615Y").is_err());
@@ -1125,6 +1134,116 @@ fn presentation_type_preserves_whitespace_and_distinguishes_an_omitted_default()
 }
 
 #[test]
+fn content_type_assignments_use_xml_tokens_even_for_extension_variants() {
+    use wire_codec::{InspectLabel, InspectValues};
+
+    let assigned = ["application", "audio", "font", "image", "text", "video"];
+    assert_eq!(ContentType::TABLE.entries().len(), assigned.len());
+    for token in assigned.into_iter().chain(["muxed", "x-custom", " video "]) {
+        let xml = format!(
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet contentType="{token}"/></Period></MPD>"#
+        );
+        let report = Mpd::inspect_text(&xml);
+        let mpd = report.parsed.unwrap();
+        let content_type = mpd.periods[0].adaptation_sets[0]
+            .content_type
+            .as_ref()
+            .unwrap();
+        let node = report
+            .tree
+            .find_by_path("period[0].adaptation_sets[0].content_type")
+            .unwrap();
+        assert_eq!(&xml[node.span.byte_range()], token);
+        assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Code));
+        if assigned.contains(&token) {
+            let row = node.value_info().unwrap();
+            assert_eq!(row.key, ValueKey::Text(token));
+            assert_eq!(row.status, ValueStatus::Assigned);
+            assert_eq!(content_type.value_info(), Some(row));
+        } else {
+            // The parser accepts a multiplexed-stream hint and trims whitespace.
+            // Neither spelling is an additional XSD assignment.
+            assert_eq!(node.value_info(), None, "{token}");
+        }
+    }
+}
+
+#[test]
+fn descriptor_and_mime_lookups_preserve_source_bytes_and_scheme_context() {
+    let xml = r#"<MPD profiles="p" minBufferTime="PT1S">
+      <UTCTiming schemeIdUri="urn:mpeg:dash:utc:d&#105;rect:2014" value="2026-12-24T00:00:00Z"/>
+      <Period>
+        <EventStream schemeIdUri="urn:mpeg:dash:event:callback:2015"/>
+        <AdaptationSet id="7" mimeType="audio&#47;mp4">
+          <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>
+          <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/>
+          <Role schemeIdUri="urn:test:extension" value="main"/>
+          <AudioChannelConfiguration schemeIdUri="urn:mpeg:mpegB:cicp:ChannelConfiguration" value="6"/>
+          <InbandEventStream schemeIdUri="urn:mpeg:dash:event:2012"/>
+          <Representation id="a" bandwidth="1" mimeType="application/x-new"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let report = Mpd::inspect_text(xml);
+    assert_eq!(report.parsed.unwrap(), parse_mpd(xml).unwrap());
+    let node = |path: &str| {
+        report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"))
+    };
+    let field = |suffix: &str| node(&format!("period[0].adaptation_sets[0].{suffix}"));
+    let utc = node("utc_timing[0].scheme_id_uri");
+    assert_eq!(
+        &xml[utc.span.byte_range()],
+        "urn:mpeg:dash:utc:d&#105;rect:2014"
+    );
+    assert_eq!(&xml[field("mime_type").span.byte_range()], "audio&#47;mp4");
+    for (item, key) in [
+        (utc, "urn:mpeg:dash:utc:direct:2014"),
+        (
+            node("period[0].event_streams[0].scheme_id_uri"),
+            "urn:mpeg:dash:event:callback:2015",
+        ),
+        (field("mime_type"), "audio/mp4"),
+        (
+            field("content_protections[0].scheme_id_uri"),
+            "urn:mpeg:dash:mp4protection:2011",
+        ),
+        (field("roles[0].scheme_id_uri"), "urn:mpeg:dash:role:2011"),
+        (
+            field("audio_channel_configurations[0].scheme_id_uri"),
+            "urn:mpeg:mpegB:cicp:ChannelConfiguration",
+        ),
+        (
+            field("inband_event_streams[0].scheme_id_uri"),
+            "urn:mpeg:dash:event:2012",
+        ),
+    ] {
+        assert_eq!(item.value_info().unwrap().key, ValueKey::Text(key));
+    }
+    assert_eq!(
+        field("id").desc.semantics.domain,
+        Some(ValueDomain::Identifier)
+    );
+    for item in [
+        field("roles[1].scheme_id_uri"),
+        field("representations[0].mime_type"),
+    ] {
+        assert!(item.desc.semantics.values.is_some());
+        assert!(item.value_info().is_none());
+    }
+    for item in [
+        field("roles[0].value"),
+        field("roles[1].value"),
+        node("utc_timing[0].value"),
+    ] {
+        assert_eq!(item.desc.semantics.domain, Some(ValueDomain::Contextual));
+        assert!(item.value_info().is_none());
+    }
+}
+
+#[test]
 fn xml_attribute_references_decode_typed_values_and_keep_their_source_ranges() {
     let xml = r#"<MPD profiles="p" type="st&#97;tic" minBufferTime="PT&#49;S">
       <Period start="PT&#48;S">
@@ -1152,6 +1271,7 @@ fn xml_attribute_references_decode_typed_values_and_keep_their_source_ranges() {
         .unwrap();
     assert_eq!(&xml[content.span.byte_range()], "v&#105;deo");
     assert_eq!(content.value, wire_codec::SyntaxValue::Text("video".into()));
+    assert_eq!(content.value_info().unwrap().key, ValueKey::Text("video"));
     assert_eq!(aset.segment_alignment, Some(true));
     assert_eq!(aset.start_with_sap, Some(1));
     let rep = &aset.representations[0];
@@ -2480,11 +2600,21 @@ fn start_with_sap_uses_the_schema_range_on_input_and_output() {
             mpd.periods[0].adaptation_sets[0].start_with_sap,
             Some(value)
         );
+        let report = Mpd::inspect_text(&mpd.try_to_xml().unwrap());
+        assert_eq!(report.parsed.unwrap(), mpd);
+        let node = report
+            .tree
+            .find_by_path("period[0].adaptation_sets[0].start_with_sap")
+            .unwrap();
+        let row = node.value_info().unwrap();
+        assert_eq!(row.key, ValueKey::Exact(u64::from(value)));
         assert_eq!(
-            Mpd::inspect_text(&mpd.try_to_xml().unwrap())
-                .parsed
-                .unwrap(),
-            mpd
+            row.status,
+            if value == 0 {
+                ValueStatus::Unspecified
+            } else {
+                ValueStatus::Assigned
+            }
         );
     }
     let bad = xml.replace('6', "7");
@@ -2500,6 +2630,8 @@ fn start_with_sap_uses_the_schema_range_on_input_and_output() {
         .unwrap();
     assert_eq!(node.status, NodeStatus::Invalid);
     assert_eq!(&bad[node.span.byte_range()], "7");
+    assert!(node.value_info().is_none());
+    assert!(node.desc.semantics.values.unwrap().lookup(7).is_none());
     assert!(
         node.semantics()
             .refs()
@@ -2883,6 +3015,17 @@ fn cenc_roles_events_and_segment_base_roundtrip_and_inspect() {
         .tree
         .find_by_path("period[0].adaptation_sets[0].content_protections[0].default_kid")
         .unwrap();
+    let event = report
+        .tree
+        .find_by_path("period[0].adaptation_sets[0].inband_event_streams[0].scheme_id_uri")
+        .unwrap();
+    let row = event.value_info().unwrap();
+    assert_eq!(row.key, ValueKey::Text("urn:scte:scte35:2013:bin"));
+    assert!(
+        row.refs
+            .iter()
+            .any(|r| { r.spec == &media_standards::SCTE_35_2023 && r.clause == Some("12") })
+    );
     assert_eq!(
         &xml[kid_node.span.byte_range()],
         "00112233-4455-6677-8899-aabbccddeeff"

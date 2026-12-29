@@ -1,8 +1,12 @@
 //! Strongly-typed ISO/IEC 23009-1 MPEG-DASH & LL-DASH MPD data structures.
 
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::{borrow::Cow, collections::BTreeSet, fmt, str::FromStr};
 
-use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
+use iana_formats::media_types::{MediaTopLevelType, MediaTypeInfo};
+use wire_codec::{
+    InspectLabel, InspectValues, RefRole, SpecRef, StructSchema, TextCursor, TextInspect,
+    ValueInfo, ValueKey, ValueStatus, ValueTable, WireSchema,
+};
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -46,17 +50,45 @@ impl MpdType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, InspectLabel)]
+/// AdaptationSet content type, retaining extensions and the multiplexed-stream hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentType {
-    #[inspect(label = "video")]
     Video,
-    #[inspect(label = "audio")]
     Audio,
-    #[inspect(label = "text")]
     Text,
-    #[inspect(label = "muxed")]
     Muxed,
     Other(String),
+}
+
+// The XSD enumerates a subset of IANA top-level types. It includes types
+// preserved in Other, but does not assign a code to the "muxed" hint.
+wire_codec::value_table! {
+    ContentTypeValues, "dash.content_type", media_standards::DASH_MPD_XSD_6, "XSD RFC6838ContentTypeType",
+    [
+        (Text(MediaTopLevelType::Application.as_str()), Assigned, "application", "Application media content."),
+        (Text(MediaTopLevelType::Audio.as_str()), Assigned, "audio", "Audio media content."),
+        (Text(MediaTopLevelType::Font.as_str()), Assigned, "font", "Font resources."),
+        (Text(MediaTopLevelType::Image.as_str()), Assigned, "image", "Image media content."),
+        (Text(MediaTopLevelType::Text.as_str()), Assigned, "text", "Text media content."),
+        (Text(MediaTopLevelType::Video.as_str()), Assigned, "video", "Video media content."),
+    ]
+}
+
+impl InspectValues for ContentType {
+    const TABLE: &'static ValueTable = ContentTypeValues::TABLE;
+}
+
+impl InspectLabel for ContentType {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup_text(self.as_str())
+    }
+
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        Some(Cow::Borrowed(match self {
+            Self::Muxed => "muxed",
+            _ => self.value_info().map_or("Other", |entry| entry.label),
+        }))
+    }
 }
 
 impl ContentType {
@@ -91,11 +123,12 @@ impl ContentType {
 )]
 #[wire_transient(
     calendar_duration,
+    domain = Contextual,
     doc = "Duration with year or month components. Its length in seconds depends on the calendar start date."
 )]
 pub struct IsoDuration {
     /// Elapsed time in seconds for a duration made up of days, hours, minutes and seconds.
-    #[wire(unit = "s")]
+    #[wire(domain = Numeric, unit = "s")]
     seconds: f64,
     #[wire(skip)]
     months: u64,
@@ -350,18 +383,19 @@ fn parse_iso8601_duration(raw: &str) -> Result<IsoDuration, DurationError> {
 pub struct Latency {
     /// Identifier of the Producer Reference Time used to measure this latency (Latency@referenceId).
     #[wire(
+        domain = Identifier,
         semantics = "Annex K.3.2",
         note = "Required when multiple Producer Reference Times are present."
     )]
     pub reference_id: Option<u32>,
     /// Target live-edge presentation latency (Latency@target).
-    #[wire(unit = "ms", note = "Optional unsigned integer in milliseconds.")]
+    #[wire(domain = Numeric, unit = "ms", note = "Optional unsigned integer in milliseconds.")]
     pub target_ms: Option<u64>,
     /// Minimum allowable presentation latency (Latency@min).
-    #[wire(unit = "ms", note = "Optional unsigned integer in milliseconds.")]
+    #[wire(domain = Numeric, unit = "ms", note = "Optional unsigned integer in milliseconds.")]
     pub min_ms: Option<u64>,
     /// Maximum allowable presentation latency (Latency@max).
-    #[wire(unit = "ms", note = "Optional unsigned integer in milliseconds.")]
+    #[wire(domain = Numeric, unit = "ms", note = "Optional unsigned integer in milliseconds.")]
     pub max_ms: Option<u64>,
 }
 
@@ -386,10 +420,13 @@ pub struct Latency {
 )]
 pub struct ServiceScope {
     /// URI identifying the client selection scheme (Scope@schemeIdUri).
+    #[wire(domain = Identifier)]
     pub scheme_id_uri: String,
-    /// Optional selection value interpreted by the named scheme (Scope@value).
+    /// Optional selection value interpreted according to Scope@schemeIdUri (Scope@value).
+    #[wire(domain = Contextual)]
     pub value: Option<String>,
     /// Optional descriptor identifier (Scope@id).
+    #[wire(domain = Identifier)]
     pub id: Option<String>,
 }
 
@@ -414,15 +451,16 @@ pub struct ServiceScope {
 pub struct ServiceDescription {
     /// Identifier of this service description (ServiceDescription@id).
     #[wire(
+        domain = Identifier,
         reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD ServiceDescriptionType/@id"),
         note = "Required unsigned integer unique among all service descriptions in the MPD."
     )]
     pub id: u32,
     /// Client scopes in document order. Without a Scope the description applies to all clients.
-    #[wire(rename = "scope", semantics = "Annex K.4.2.1")]
+    #[wire(domain = Structure, rename = "scope", semantics = "Annex K.4.2.1")]
     pub scopes: Vec<ServiceScope>,
     /// Live latency targets and bounds, in document order (<Latency> elements).
-    #[wire(rename = "latency", semantics = "Annex K.4.2.2")]
+    #[wire(domain = Structure, rename = "latency", semantics = "Annex K.4.2.2")]
     pub latencies: Vec<Latency>,
 }
 
@@ -459,12 +497,13 @@ pub(crate) fn register_service_id(ids: &mut BTreeSet<u32>, id: u32) -> DashForma
 pub struct UtcTiming {
     /// URI identifying the UTC timing synchronization scheme (@schemeIdUri).
     #[wire(
+        values = UtcTimingScheme,
         semantics = "5.8.5.7",
         note = "Required non-empty URI, e.g., urn:mpeg:dash:utc:http-xsdate:2014 or urn:mpeg:dash:utc:direct:2014."
     )]
     pub scheme_id_uri: String,
-    /// Scheme-specific timing source or direct ISO 8601 UTC timestamp (@value).
-    #[wire(semantics = "5.8.5.7")]
+    /// Timing source list or direct UTC timestamp selected by UTCTiming@schemeIdUri (@value).
+    #[wire(domain = Contextual, semantics = "5.8.5.7")]
     pub value: Option<String>,
 }
 
@@ -472,6 +511,82 @@ impl UtcTiming {
     /// ISO/IEC 23009-1 §5.8.5.7. The descriptor itself carries the time,
     /// without dereferencing a network location.
     pub const DIRECT_2014: &'static str = "urn:mpeg:dash:utc:direct:2014";
+}
+
+wire_codec::value_table! {
+    UtcTimingScheme, "dash.utc_timing_scheme", media_standards::ISO_23009_1_2022, "5.8.5.7",
+    [
+        (Text(UtcTiming::DIRECT_2014), Assigned, "Direct", "The descriptor value supplies the UTC time directly."),
+        (Text("urn:mpeg:dash:utc:http-head:2014"), Assigned, "HTTP HEAD", "Use the Date header of an HTTP HEAD response."),
+        (Text("urn:mpeg:dash:utc:http-iso:2014"), Assigned, "HTTP ISO", "An HTTP GET response carries an ISO 8601 time."),
+        (Text("urn:mpeg:dash:utc:http-ntp:2014"), Assigned, "HTTP NTP", "An HTTP GET response carries an NTP timestamp."),
+        (Text("urn:mpeg:dash:utc:http-xsdate:2014"), Assigned, "HTTP xs:dateTime", "An HTTP GET response carries an XML Schema dateTime."),
+        (Text("urn:mpeg:dash:utc:ntp:2014"), Assigned, "NTP", "The descriptor lists Network Time Protocol servers."),
+        (Text("urn:mpeg:dash:utc:sntp:2014"), Assigned, "SNTP", "The descriptor lists Simple Network Time Protocol servers."),
+    ]
+}
+
+// Each externally defined scheme carries its own assignment reference.
+const fn scheme(
+    uri: &'static str,
+    label: &'static str,
+    summary: &'static str,
+    refs: &'static [SpecRef],
+) -> ValueInfo {
+    ValueInfo {
+        key: ValueKey::Text(uri),
+        label,
+        summary: Some(summary),
+        status: ValueStatus::Assigned,
+        refs,
+    }
+}
+
+struct AudioChannelScheme;
+
+impl InspectValues for AudioChannelScheme {
+    const TABLE: &'static ValueTable = {
+        const MPEG: &[SpecRef] =
+            &[media_standards::ISO_23009_1_2022.reference(RefRole::ValueTable, Some("5.8.5.4"))];
+        const AC3: &[SpecRef] =
+            &[media_standards::ETSI_TS_102_366_V141
+                .reference(RefRole::ValueTable, Some("I.1.2.1"))];
+        const CICP: &[SpecRef] = &[
+            media_standards::ISO_23001_8_2016.reference(RefRole::ValueTable, Some("6.4")),
+            media_standards::ISO_23001_8_2016.reference(RefRole::Semantics, Some("8.2")),
+        ];
+        static TABLE: ValueTable = ValueTable::new(
+            "dash.audio_channel_scheme",
+            &[media_standards::ISO_23009_1_2022.reference(RefRole::ValueTable, Some("5.8.4.7"))],
+            &[
+                scheme(
+                    "tag:dolby.com,2014:dash:audio_channel_configuration:2011",
+                    "Dolby channel assignment",
+                    "Four hexadecimal digits encode a 16-bit speaker position mask.",
+                    AC3,
+                ),
+                scheme(
+                    "urn:mpeg:dash:23003:3:audio_channel_configuration:2011",
+                    "MPEG audio channel configuration",
+                    "The value selects a channel configuration by index.",
+                    MPEG,
+                ),
+                scheme(
+                    "urn:mpeg:dash:outputChannelPositionList:2012",
+                    "Output channel positions",
+                    "The value lists individual output speaker positions.",
+                    MPEG,
+                ),
+                scheme(
+                    "urn:mpeg:mpegB:cicp:ChannelConfiguration",
+                    "CICP channel configuration",
+                    "A CICP index identifies the channel count and speaker layout.",
+                    CICP,
+                ),
+            ],
+        );
+        &TABLE
+    };
 }
 
 /// Audio channel layout descriptor declared by <AudioChannelConfiguration>.
@@ -497,15 +612,16 @@ impl UtcTiming {
 pub struct AudioChannelConfiguration {
     /// URI identifying the audio channel configuration scheme (@schemeIdUri).
     #[wire(
+        values = AudioChannelScheme,
         semantics = "5.8.5.4",
         note = "Required non-empty URI, e.g., urn:mpeg:mpegB:cicp:ChannelConfiguration."
     )]
     pub scheme_id_uri: String,
     /// Channel configuration value interpreted according to schemeIdUri (@value).
-    #[wire(semantics = "5.8.2")]
+    #[wire(domain = Contextual, semantics = "5.8.2")]
     pub value: Option<String>,
     /// Optional descriptor identifier (@id).
-    #[wire(semantics = "5.8.2")]
+    #[wire(domain = Identifier, semantics = "5.8.2")]
     pub id: Option<String>,
 }
 
@@ -521,8 +637,10 @@ pub struct AudioChannelConfiguration {
 #[wire_transient(unknown_element, local, doc = "Extension element inside Pattern.")]
 pub struct SegmentPattern {
     /// Pattern identifier referenced by S@p, S@ssp or P@ssp.
+    #[wire(domain = Identifier)]
     pub id: u64,
     /// Ordered duration runs (P).
+    #[wire(domain = Structure)]
     pub runs: Vec<SegmentPatternRun>,
 }
 
@@ -584,13 +702,16 @@ impl PatternScope<'_> {
 #[wire_transient(unknown_element, local, doc = "Extension element inside P.")]
 pub struct SegmentPatternRun {
     /// Duration of a segment or sequence in timescale units.
-    #[wire(unit = "ticks")]
+    #[wire(domain = Numeric, unit = "ticks")]
     pub d: Option<u64>,
     /// Count of additional runs of the same duration.
+    #[wire(domain = Numeric)]
     pub r: Option<u32>,
     /// Nominal number of partial segments in a sequence.
+    #[wire(domain = Numeric)]
     pub k: Option<u32>,
     /// Pattern identifier for a segment sequence.
+    #[wire(domain = Identifier)]
     pub ssp: Option<u32>,
 }
 
@@ -640,12 +761,14 @@ fn validate_sequence_size(
 pub struct SegmentTimelineEntry {
     /// Segment earliest presentation start time in timescale units (S@t).
     #[wire(
+        domain = Numeric,
         unit = "ticks",
         note = "Optional; defaults to 0 on the first S, otherwise derived from previous S as prev_t + prev_d * (prev_r + 1)."
     )]
     pub t: Option<u64>,
     /// Duration of each segment described by this S entry in timescale units (S@d).
     #[wire(
+        domain = Numeric,
         unit = "ticks",
         reference(spec = media_standards::ISO_23009_1_2026, role = constraint, clause = "5.3.9.6.2"),
         note = "Unsigned duration in SegmentTemplate@timescale units for an explicit-duration entry."
@@ -653,19 +776,24 @@ pub struct SegmentTimelineEntry {
     pub d: Option<u64>,
     /// Repeat count of consecutive equal-duration segments following the first (S@r).
     #[wire(
+        domain = Numeric,
         note = "Optional signed integer; defaults to 0 (single segment). Negative value repeats until the next S element, Period end, or MPD update."
     )]
     pub r: Option<i64>,
     /// Number of the first segment in the series (S@n).
+    #[wire(domain = Numeric)]
     pub n: Option<u64>,
     /// Nominal number of segments in each segment sequence (S@k). Defaults to one.
+    #[wire(domain = Numeric)]
     pub k: Option<u32>,
     /// Reference to the pattern describing a segment sequence (S@ssp).
+    #[wire(domain = Identifier)]
     pub ssp: Option<u32>,
     /// Reference to a duration pattern on a SegmentTimeline entry (S@p).
+    #[wire(domain = Identifier)]
     pub p: Option<u32>,
     /// Zero-based entry point into the duration pattern referenced by S@p.
-    #[wire(rename = "pE")]
+    #[wire(domain = Numeric, rename = "pE")]
     pub p_e: Option<u32>,
 }
 
@@ -794,6 +922,7 @@ impl TimingRequirements {
 pub struct SegmentTemplate {
     /// Number of time units per second for segment durations and timestamps (@timescale).
     #[wire(
+        domain = Numeric,
         unit = "ticks/s",
         semantics = "5.3.9.2.2",
         constraint = "5.3.9.2.2",
@@ -805,6 +934,7 @@ pub struct SegmentTemplate {
     pub has_timescale: bool,
     /// Constant approximate media segment duration in timescale units (@duration).
     #[wire(
+        domain = Numeric,
         unit = "ticks",
         semantics = "5.3.9.2.2",
         reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@duration"),
@@ -812,21 +942,22 @@ pub struct SegmentTemplate {
     )]
     pub duration: Option<u64>,
     /// Nominal partial segment count for a fixed-duration sequence (@k).
-    #[wire(semantics = "5.3.9.7.1", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@k"))]
+    #[wire(domain = Numeric, semantics = "5.3.9.7.1", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@k"))]
     pub k: Option<u64>,
     /// Number of the last media segment in the Period (@endNumber).
-    #[wire(rename = "endNumber", semantics = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endNumber"))]
+    #[wire(domain = Numeric, rename = "endNumber", semantics = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endNumber"))]
     pub end_number: Option<u64>,
     /// Sub-number of the final partial segment in the last sequence (@endSubNumber).
-    #[wire(rename = "endSubNumber", semantics = "5.3.9.7.2", constraint = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endSubNumber"))]
+    #[wire(domain = Numeric, rename = "endSubNumber", semantics = "5.3.9.7.2", constraint = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@endSubNumber"))]
     pub end_sub_number: Option<u64>,
     /// Segment number of the first Media Segment in the Period (@startNumber).
-    #[wire(semantics = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@startNumber"), note = "Defaults to 1 when omitted.")]
+    #[wire(domain = Numeric, semantics = "5.3.9.2.2", reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD MultipleSegmentBaseType/@startNumber"), note = "Defaults to 1 when omitted.")]
     pub start_number: u64,
     #[wire(skip)]
     pub has_start_number: bool,
     /// URL template for the Initialization Segment (@initialization).
     #[wire(
+        domain = Text,
         semantics = "5.3.9.4.2",
         reference(spec = media_standards::ISO_23009_1_2026, role = syntax, clause = "5.3.9.4.4"),
         note = "May contain $RepresentationID$ and $Bandwidth$ (not $Number$ or $Time$)."
@@ -834,6 +965,7 @@ pub struct SegmentTemplate {
     pub initialization: Option<String>,
     /// URL template for Media Segments (@media).
     #[wire(
+        domain = Text,
         semantics = "5.3.9.4.2",
         reference(spec = media_standards::ISO_23009_1_2026, role = syntax, clause = "5.3.9.4.4"),
         note = "Template identifiers include $RepresentationID$, $Bandwidth$, $Number$ and $Time$. $SubNumber$ requires $Number$ or $Time$. A literal dollar sign is escaped as $$."
@@ -841,6 +973,7 @@ pub struct SegmentTemplate {
     pub media: Option<String>,
     /// Presentation time offset relative to the start of the Period in timescale units (@presentationTimeOffset).
     #[wire(
+        domain = Numeric,
         unit = "ticks",
         semantics = "5.3.9.2.2",
         note = "Defaults to 0 when omitted."
@@ -848,6 +981,7 @@ pub struct SegmentTemplate {
     pub presentation_time_offset: Option<u64>,
     /// Early availability offset subtracted from segment availability start time (@availabilityTimeOffset).
     #[wire(
+        domain = Numeric,
         unit = "s",
         semantics = "5.3.9.2.2",
         note = "Subtract the offset in seconds when computing adjusted availability. INF signals availability from MPD@availabilityStartTime."
@@ -855,15 +989,16 @@ pub struct SegmentTemplate {
     pub availability_time_offset: Option<f64>,
     /// Whether segments are completely available at their adjusted availability start time (@availabilityTimeComplete).
     #[wire(
+        domain = Flag,
         semantics = "5.3.9.2.2",
         note = "Defaults to true when omitted; false signals incremental low-latency chunk delivery."
     )]
     pub availability_time_complete: Option<bool>,
     /// Duration patterns defined by this SegmentTimeline.
-    #[wire(semantics = "5.3.9.6.5.2")]
+    #[wire(domain = Structure, semantics = "5.3.9.6.5.2")]
     pub patterns: Vec<SegmentPattern>,
     /// Ordered segment timing entries from <SegmentTimeline>.
-    #[wire(semantics = "5.3.9.6.3")]
+    #[wire(domain = Structure, semantics = "5.3.9.6.3")]
     pub timeline: Vec<SegmentTimelineEntry>,
     #[wire(skip)]
     pub offsets: TemplateOffsets,
@@ -1159,6 +1294,14 @@ impl fmt::Display for AudioSamplingRate {
     }
 }
 
+wire_codec::value_table! {
+    ContentProtectionScheme, "dash.content_protection_scheme", media_standards::ISO_23009_1_2022, "5.8.5.2",
+    [
+        (Text("urn:mpeg:dash:13818:1:CA_descriptor:2011"), Assigned, "MPEG-2 conditional access", "The value identifies the conditional access system of an MPEG-2 transport stream."),
+        (Text("urn:mpeg:dash:mp4protection:2011"), Assigned, "MP4 protection", "The value identifies the scheme type in the ISO base media file protection information."),
+    ]
+}
+
 /// Content protection descriptor (<ContentProtection>).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -1178,15 +1321,24 @@ impl fmt::Display for AudioSamplingRate {
 )]
 pub struct ContentProtection {
     /// URI identifying the content protection scheme (ContentProtection@schemeIdUri).
+    #[wire(values = ContentProtectionScheme)]
     pub scheme_id_uri: String,
-    /// Optional value qualifier defined by the protection scheme (@value).
+    /// Qualifier defined by ContentProtection@schemeIdUri, such as an MP4 scheme type (@value).
+    #[wire(domain = Contextual)]
     pub value: Option<String>,
     /// Default 128-bit key identifier UUID formatted for Common Encryption (@cenc:default_KID).
-    #[wire(reference(spec = media_standards::ISO_23001_7_2023, role = syntax))]
+    #[wire(domain = Identifier, reference(spec = media_standards::ISO_23001_7_2023, role = syntax))]
     pub default_kid: Option<String>,
     /// Base64-encoded ProtectionSystemSpecificHeaderBox payload (<cenc:pssh>).
-    #[wire(reference(spec = media_standards::ISO_23001_7_2023, role = syntax, clause = "8.1"))]
+    #[wire(domain = Opaque, reference(spec = media_standards::ISO_23001_7_2023, role = syntax, clause = "8.1"))]
     pub pssh: Option<String>,
+}
+
+wire_codec::value_table! {
+    RoleScheme, "dash.role_scheme", media_standards::ISO_23009_1_2022, "5.8.5.5",
+    [
+        (Text("urn:mpeg:dash:role:2011"), Assigned, "DASH role", "The value identifies the role of a media component in the presentation."),
+    ]
 }
 
 /// Media content role descriptor (<Role>).
@@ -1208,8 +1360,10 @@ pub struct ContentProtection {
 )]
 pub struct Role {
     /// URI identifying the role scheme (Role@schemeIdUri).
+    #[wire(values = RoleScheme)]
     pub scheme_id_uri: String,
-    /// Optional role label defined by the scheme (@value).
+    /// Optional role label from the vocabulary selected by Role@schemeIdUri (@value).
+    #[wire(domain = Contextual)]
     pub value: Option<String>,
 }
 
@@ -1232,13 +1386,70 @@ pub struct Role {
 )]
 pub struct DashEvent {
     /// Optional event identifier unique within the event stream (Event@id).
+    #[wire(domain = Identifier)]
     pub id: Option<String>,
     /// Event presentation time in EventStream@timescale units (@presentationTime).
+    #[wire(domain = Numeric)]
     pub presentation_time: Option<u64>,
     /// Optional event duration in EventStream@timescale units (@duration).
+    #[wire(domain = Numeric)]
     pub duration: Option<u64>,
-    /// Optional text payload carried inside the <Event> element.
+    /// Event message text interpreted according to the enclosing EventStream@schemeIdUri and @value.
+    #[wire(domain = Contextual)]
     pub content: Option<String>,
+}
+
+struct EventScheme;
+
+impl InspectValues for EventScheme {
+    const TABLE: &'static ValueTable = {
+        use media_standards::ISO_23009_1_2022 as DASH;
+        const SCTE: &[SpecRef] =
+            &[media_standards::SCTE_35_2023.reference(RefRole::ValueTable, Some("12"))];
+        static TABLE: ValueTable = ValueTable::new(
+            "dash.event_scheme",
+            &[DASH.reference(RefRole::ValueTable, Some("5.10"))],
+            &[
+                scheme(
+                    "urn:mpeg:dash:event:2012",
+                    "MPD validity expiration",
+                    "An in-band event indicates when the current MPD expires.",
+                    &[DASH.reference(RefRole::ValueTable, Some("5.10.4"))],
+                ),
+                scheme(
+                    "urn:mpeg:dash:event:callback:2015",
+                    "DASH callback",
+                    "The event requests a callback at its presentation time.",
+                    &[DASH.reference(RefRole::ValueTable, Some("5.10.4.5"))],
+                ),
+                scheme(
+                    "urn:mpeg:dash:event:ttfn:2016",
+                    "Presentation termination",
+                    "The event signals the end of the presentation.",
+                    &[DASH.reference(RefRole::ValueTable, Some("5.10.4.6"))],
+                ),
+                scheme(
+                    scte35_formats::SCTE35_SCHEME_ID_URI,
+                    "SCTE 35 binary",
+                    "The message carries a complete binary splice_info_section.",
+                    SCTE,
+                ),
+                scheme(
+                    "urn:scte:scte35:2013:xml",
+                    "SCTE 35 XML",
+                    "An XML Signal carries a SpliceInfoSection or Binary element.",
+                    SCTE,
+                ),
+                scheme(
+                    "urn:scte:scte35:2014:xml+bin",
+                    "SCTE 35 binary in XML",
+                    "An XML Signal contains the splice message in its Binary element.",
+                    SCTE,
+                ),
+            ],
+        );
+        &TABLE
+    };
 }
 
 /// Manifest-delivered timed event stream (<EventStream>).
@@ -1260,13 +1471,16 @@ pub struct DashEvent {
 )]
 pub struct EventStream {
     /// URI identifying the event scheme (EventStream@schemeIdUri).
+    #[wire(values = EventScheme)]
     pub scheme_id_uri: String,
-    /// Optional scheme-specific value qualifier (@value).
+    /// Optional event qualifier defined by EventStream@schemeIdUri (@value).
+    #[wire(domain = Contextual)]
     pub value: Option<String>,
     /// Clock ticks per second used for Event presentationTime and duration (@timescale).
-    #[wire(unit = "ticks/s")]
+    #[wire(domain = Numeric, unit = "ticks/s")]
     pub timescale: Option<u64>,
     /// Timed <Event> entries carried in this event stream.
+    #[wire(domain = Structure)]
     pub events: Vec<DashEvent>,
 }
 
@@ -1289,8 +1503,10 @@ pub struct EventStream {
 )]
 pub struct InbandEventStream {
     /// URI identifying the in-band event scheme (InbandEventStream@schemeIdUri).
+    #[wire(values = EventScheme)]
     pub scheme_id_uri: String,
-    /// Optional scheme-specific value qualifier (@value).
+    /// Optional event qualifier defined by InbandEventStream@schemeIdUri (@value).
+    #[wire(domain = Contextual)]
     pub value: Option<String>,
 }
 
@@ -1303,10 +1519,10 @@ pub struct InbandEventStream {
 )]
 pub struct DashByteRange {
     /// Inclusive zero-based start byte offset.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub start: u64,
     /// Inclusive zero-based end byte offset, greater than or equal to start.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub end: u64,
 }
 
@@ -1418,8 +1634,10 @@ impl fmt::Display for DashByteRange {
 )]
 pub struct SegmentInitialization {
     /// Optional source URL for the initialization segment (@sourceURL).
+    #[wire(domain = Text)]
     pub source_url: Option<String>,
     /// Optional inclusive byte range containing the initialization segment (@range).
+    #[wire(domain = Structure)]
     pub range: Option<DashByteRange>,
 }
 
@@ -1442,15 +1660,19 @@ pub struct SegmentInitialization {
 )]
 pub struct SegmentBase {
     /// Media presentation timescale in ticks per second (@timescale).
-    #[wire(unit = "ticks/s")]
+    #[wire(domain = Numeric, unit = "ticks/s")]
     pub timescale: Option<u64>,
     /// Presentation time offset subtracted from media segment timestamps (@presentationTimeOffset).
+    #[wire(domain = Numeric)]
     pub presentation_time_offset: Option<u64>,
     /// Inclusive byte range locating the segment index (sidx) box (@indexRange).
+    #[wire(domain = Structure)]
     pub index_range: Option<DashByteRange>,
     /// Indicates whether indexRange covers all segment index boxes exactly (@indexRangeExact).
+    #[wire(domain = Flag)]
     pub index_range_exact: Option<bool>,
     /// Optional initialization segment locator (<Initialization>).
+    #[wire(domain = Structure)]
     pub initialization: Option<SegmentInitialization>,
 }
 
@@ -1512,34 +1734,37 @@ impl SegmentBase {
 pub struct Representation {
     /// Identifier of this Representation within its Period (Representation@id).
     #[wire(
+        domain = Identifier,
         reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD StringNoWhitespaceType"),
         note = "Required without whitespace. Only functionally identical Representations may share an identifier within a Period."
     )]
     pub id: String,
     /// Minimum hypothetical constant bit rate required to play this Representation (@bandwidth).
-    #[wire(unit = "bps", note = "Required unsigned integer in bits per second.")]
+    #[wire(domain = Numeric, unit = "bps", note = "Required unsigned integer in bits per second.")]
     pub bandwidth: u64,
     /// Comma-separated RFC 6381 codec parameter strings (@codecs).
     #[wire(
+        domain = Text,
         semantics = "5.3.7.2",
         reference(spec = media_standards::RFC6381, role = syntax),
         note = "May be inherited from AdaptationSet."
     )]
     pub codecs: Option<String>,
     /// MIME media type of the Representation container (@mimeType).
-    #[wire(semantics = "5.3.7.2", note = "May be inherited from AdaptationSet.")]
+    #[wire(values = MediaTypeInfo, semantics = "5.3.7.2", note = "May be inherited from AdaptationSet.")]
     pub mime_type: Option<String>,
     /// Horizontal visual presentation size in pixels (@width).
-    #[wire(unit = "px", semantics = "5.3.7.2")]
+    #[wire(domain = Numeric, unit = "px", semantics = "5.3.7.2")]
     pub width: Option<u32>,
     /// Vertical visual presentation size in pixels (@height).
-    #[wire(unit = "px", semantics = "5.3.7.2")]
+    #[wire(domain = Numeric, unit = "px", semantics = "5.3.7.2")]
     pub height: Option<u32>,
     /// Video output frame rate as integer or rational num/den string (@frameRate).
-    #[wire(unit = "fps", semantics = "5.3.7.2")]
+    #[wire(domain = Numeric, unit = "fps", semantics = "5.3.7.2")]
     pub frame_rate: Option<String>,
     /// Audio sampling rate in Hz (@audioSamplingRate).
     #[wire(
+        domain = Numeric,
         unit = "Hz",
         semantics = "5.3.7.2",
         reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD AudioSamplingRateType"),
@@ -1548,25 +1773,41 @@ pub struct Representation {
     pub audio_sampling_rate: Option<AudioSamplingRate>,
     /// Audio channel layout descriptors (<AudioChannelConfiguration>).
     #[wire(
+        domain = Structure,
         semantics = "5.3.7.2",
         reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.5.4")
     )]
     pub audio_channel_configurations: Vec<AudioChannelConfiguration>,
     /// Content protection descriptors declared on this Representation (<ContentProtection>).
-    #[wire(semantics = "5.8.5.2")]
+    #[wire(domain = Structure, semantics = "5.8.5.2")]
     pub content_protections: Vec<ContentProtection>,
     /// In-band event stream declarations for this Representation (<InbandEventStream>).
-    #[wire(semantics = "5.10.3.2")]
+    #[wire(domain = Structure, semantics = "5.10.3.2")]
     pub inband_event_streams: Vec<InbandEventStream>,
     /// Representation-level BaseURL resolved against enclosing BaseURLs (<BaseURL>).
-    #[wire(semantics = "5.6")]
+    #[wire(domain = Text, semantics = "5.6")]
     pub base_url: Option<String>,
     /// Representation-level SegmentBase overriding inherited Period/AdaptationSet values (<SegmentBase>).
-    #[wire(semantics = "5.3.9.2.2")]
+    #[wire(domain = Structure, semantics = "5.3.9.2.2")]
     pub segment_base: Option<SegmentBase>,
     /// Representation-level SegmentTemplate overriding inherited Period/AdaptationSet templates (<SegmentTemplate>).
-    #[wire(semantics = "5.3.9.4.2")]
+    #[wire(domain = Structure, semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
+}
+
+// startWithSAP bounds the SAP type at each segment start. It is not an
+// observation of a particular access point in a segment index.
+wire_codec::value_table! {
+    StartWithSap, "dash.start_with_sap", media_standards::ISO_23009_1_2026, "5.3.7.2",
+    [
+        (Exact(0), Unspecified, "No guarantee", "No stream access point is guaranteed at a segment start."),
+        (Exact(1), Assigned, "SAP type 1", "Each segment or segment sequence starts with a type 1 SAP."),
+        (Exact(2), Assigned, "SAP type 1 or 2", "The starting SAP type is at most 2."),
+        (Exact(3), Assigned, "SAP type 1 to 3", "The starting SAP type is at most 3."),
+        (Exact(4), Assigned, "SAP type 1 to 4", "The starting SAP type is at most 4."),
+        (Exact(5), Assigned, "SAP type 1 to 5", "The starting SAP type is at most 5."),
+        (Exact(6), Assigned, "SAP type 1 to 6", "Any defined SAP type may start each segment or segment sequence."),
+    ]
 }
 
 /// Set of interchangeable encoded versions of one or more media content components (<AdaptationSet>).
@@ -1589,24 +1830,27 @@ pub struct Representation {
 )]
 pub struct AdaptationSet {
     /// Unique unsigned integer identifier within the Period (AdaptationSet@id).
+    #[wire(domain = Identifier)]
     pub id: Option<u32>,
     /// Top-level media content type of the AdaptationSet (@contentType).
-    #[wire(reference(spec = media_standards::RFC6838, role = informative))]
+    #[wire(values = ContentType, reference(spec = media_standards::RFC6838, role = informative))]
     pub content_type: Option<ContentType>,
     /// Default MIME media type inherited by contained Representations (@mimeType).
-    #[wire(semantics = "5.3.7.2")]
+    #[wire(values = MediaTypeInfo, semantics = "5.3.7.2")]
     pub mime_type: Option<String>,
     /// Default comma-separated RFC 6381 codec strings inherited by contained Representations (@codecs).
     #[wire(
+        domain = Text,
         semantics = "5.3.7.2",
         reference(spec = media_standards::RFC6381, role = syntax)
     )]
     pub codecs: Option<String>,
     /// Default video frame rate as integer or rational num/den string (@frameRate).
-    #[wire(unit = "fps", semantics = "5.3.7.2")]
+    #[wire(domain = Numeric, unit = "fps", semantics = "5.3.7.2")]
     pub frame_rate: Option<String>,
     /// Default audio sampling rate in Hz (@audioSamplingRate).
     #[wire(
+        domain = Numeric,
         unit = "Hz",
         semantics = "5.3.7.2",
         reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD AudioSamplingRateType"),
@@ -1615,42 +1859,45 @@ pub struct AdaptationSet {
     pub audio_sampling_rate: Option<AudioSamplingRate>,
     /// Default audio channel layout descriptors (<AudioChannelConfiguration>).
     #[wire(
+        domain = Structure,
         semantics = "5.3.7.2",
         reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "5.8.5.4")
     )]
     pub audio_channel_configurations: Vec<AudioChannelConfiguration>,
     /// Content protection descriptors inherited by contained Representations (<ContentProtection>).
-    #[wire(semantics = "5.8.5.2")]
+    #[wire(domain = Structure, semantics = "5.8.5.2")]
     pub content_protections: Vec<ContentProtection>,
     /// Media content role descriptors for this AdaptationSet (<Role>).
-    #[wire(semantics = "5.8.5.5")]
+    #[wire(domain = Structure, semantics = "5.8.5.5")]
     pub roles: Vec<Role>,
     /// In-band event stream declarations for this AdaptationSet (<InbandEventStream>).
-    #[wire(semantics = "5.10.3.2")]
+    #[wire(domain = Structure, semantics = "5.10.3.2")]
     pub inband_event_streams: Vec<InbandEventStream>,
     /// Indicates whether segment boundaries align across Representations for seamless switching (@segmentAlignment).
-    #[wire(note = "Defaults to false when omitted.")]
+    #[wire(domain = Flag, note = "Defaults to false when omitted.")]
     pub segment_alignment: Option<bool>,
     /// Upper bound on the type of Stream Access Point at the start of each segment or segment sequence (@startWithSAP).
     #[wire(
+        values = StartWithSap,
         semantics = "5.3.7.2",
         reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD SAPType"),
         note = "Values 1 through 6 provide an upper bound. Zero makes no guarantee."
     )]
     pub start_with_sap: Option<u8>,
     /// Language code for the media content in RFC 5646 format (@lang).
+    #[wire(domain = Text)]
     pub lang: Option<String>,
     /// AdaptationSet-level BaseURL resolved against enclosing BaseURLs (<BaseURL>).
-    #[wire(semantics = "5.6")]
+    #[wire(domain = Text, semantics = "5.6")]
     pub base_url: Option<String>,
     /// AdaptationSet-level SegmentBase inherited by contained Representations (<SegmentBase>).
-    #[wire(semantics = "5.3.9.2.2")]
+    #[wire(domain = Structure, semantics = "5.3.9.2.2")]
     pub segment_base: Option<SegmentBase>,
     /// AdaptationSet-level SegmentTemplate inherited by contained Representations (<SegmentTemplate>).
-    #[wire(semantics = "5.3.9.4.2")]
+    #[wire(domain = Structure, semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
     /// Contained <Representation> alternatives.
-    #[wire(semantics = "5.3.5.2", reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.43"))]
+    #[wire(domain = Structure, semantics = "5.3.5.2", reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.43"))]
     pub representations: Vec<Representation>,
 }
 
@@ -1674,34 +1921,37 @@ pub struct AdaptationSet {
 )]
 pub struct Period {
     /// Optional identifier unique within the MPD (Period@id).
+    #[wire(domain = Identifier)]
     pub id: Option<String>,
     /// Period start time relative to the start of the Media Presentation (Period@start).
     #[wire(
+        domain = Structure,
         note = "Optional xs:duration; derived from previous Period end or PT0S for the first static Period when omitted."
     )]
     pub start: Option<IsoDuration>,
     /// Duration of this Period (Period@duration).
     #[wire(
+        domain = Structure,
         note = "Optional xs:duration; derived from next Period@start or MPD@mediaPresentationDuration when omitted."
     )]
     pub duration: Option<IsoDuration>,
     /// Period-level BaseURL resolved against MPD-level BaseURL (<BaseURL>).
-    #[wire(semantics = "5.6")]
+    #[wire(domain = Text, semantics = "5.6")]
     pub base_url: Option<String>,
     /// Period-level SegmentBase inherited by AdaptationSets and Representations (<SegmentBase>).
-    #[wire(semantics = "5.3.9.2.2")]
+    #[wire(domain = Structure, semantics = "5.3.9.2.2")]
     pub segment_base: Option<SegmentBase>,
     /// Period-level SegmentTemplate inherited by AdaptationSets and Representations (<SegmentTemplate>).
-    #[wire(semantics = "5.3.9.4.2")]
+    #[wire(domain = Structure, semantics = "5.3.9.4.2")]
     pub segment_template: Option<SegmentTemplate>,
     /// Service descriptions that override MPD-level descriptions of the same scope for this Period.
-    #[wire(rename = "service_description", semantics = "5.3.2.2", reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "Annex K.4.2.1"))]
+    #[wire(domain = Structure, rename = "service_description", semantics = "5.3.2.2", reference(spec = media_standards::ISO_23009_1_2026, role = semantics, clause = "Annex K.4.2.1"))]
     pub service_descriptions: Vec<ServiceDescription>,
     /// Manifest-level timed event streams active during this Period (<EventStream>).
-    #[wire(semantics = "5.10.2.2")]
+    #[wire(domain = Structure, semantics = "5.10.2.2")]
     pub event_streams: Vec<EventStream>,
     /// Contained <AdaptationSet> elements.
-    #[wire(semantics = "5.3.3.2", reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.3"))]
+    #[wire(domain = Structure, semantics = "5.3.3.2", reference(spec = media_standards::ISO_23009_1_2026, role = informative, clause = "3.1.3"))]
     pub adaptation_sets: Vec<AdaptationSet>,
 }
 

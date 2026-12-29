@@ -1726,10 +1726,8 @@ fn record_attribute<'a, C: TextCursor<'a>>(
     field: FieldSpec,
     attr: &Attribute<'a>,
 ) -> DashFormatResult<String> {
-    let TextLabel(s) = c.try_map_str(field, attr.raw, |_| {
-        Ok::<_, DashFormatError>(TextLabel(attr.value.to_string()))
-    })?;
-    Ok(s)
+    // Look up video/mp4 even when the source range spells it video&#47;mp4.
+    c.try_map_token(field, attr.raw, &attr.value, |token| Ok(token.to_owned()))
 }
 
 fn record_non_empty_attribute<'a, C: TextCursor<'a>>(
@@ -1738,19 +1736,17 @@ fn record_non_empty_attribute<'a, C: TextCursor<'a>>(
     attr: &Attribute<'a>,
     name: &'static str,
 ) -> DashFormatResult<String> {
-    let TextLabel(s) = c
-        .try_map_str(field, attr.raw, |_| {
-            if attr.value.trim().is_empty() {
-                return Err(DashFormatError::InvalidAttribute {
-                    name,
-                    detail: "attribute must not be empty",
-                    byte_offset: None,
-                });
-            }
-            Ok::<_, DashFormatError>(TextLabel(attr.value.to_string()))
-        })
-        .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))?;
-    Ok(s)
+    c.try_map_token(field, attr.raw, &attr.value, |token| {
+        if token.trim().is_empty() {
+            return Err(DashFormatError::InvalidAttribute {
+                name,
+                detail: "attribute must not be empty",
+                byte_offset: None,
+            });
+        }
+        Ok(token.to_owned())
+    })
+    .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
 }
 
 fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(

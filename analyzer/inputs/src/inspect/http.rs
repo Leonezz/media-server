@@ -10,6 +10,83 @@ use wire_codec::{
 
 use crate::{HttpPartKind, InspectTarget};
 
+// RFC 9110 registers a subset of the extensible HTTP code spaces.
+// Other methods and status codes retain their original tokens or numbers.
+wire_codec::value_table! {
+    HttpMethod, "http.method", media_standards::RFC9110, "18.2",
+    [
+        (Text("*"), Reserved, "Reserved", "The wildcard cannot be assigned as a method name."),
+        (Text("CONNECT"), Assigned, "CONNECT", "Establish a tunnel to the specified destination."),
+        (Text("DELETE"), Assigned, "DELETE", "Remove the association between the target URI and its resource."),
+        (Text("GET"), Assigned, "GET", "Retrieve the selected representation of the target."),
+        (Text("HEAD"), Assigned, "HEAD", "Request the response metadata of a GET without its content."),
+        (Text("OPTIONS"), Assigned, "OPTIONS", "Ask about communication options for the target or server."),
+        (Text("POST"), Assigned, "POST", "Ask the target to process the enclosed representation."),
+        (Text("PUT"), Assigned, "PUT", "Create or replace the state of the target resource."),
+        (Text("TRACE"), Assigned, "TRACE", "Request a diagnostic loopback of the received request."),
+    ]
+}
+
+wire_codec::value_table! {
+    HttpStatus, "http.status_code", media_standards::RFC9110, "18.3",
+    [
+        (Exact(100), Assigned, "Continue", "The server is ready to receive the remaining request content."),
+        (Exact(101), Assigned, "Switching Protocols", "The server accepts the requested protocol change."),
+        (Exact(200), Assigned, "OK", "The request succeeded."),
+        (Exact(201), Assigned, "Created", "The request created one or more resources."),
+        (Exact(202), Assigned, "Accepted", "The server accepted the request for processing, which may still be pending."),
+        (Exact(203), Assigned, "Non-Authoritative Information", "A transforming proxy modified the successful response content."),
+        (Exact(204), Assigned, "No Content", "The request succeeded without response content."),
+        (Exact(205), Assigned, "Reset Content", "The client is asked to reset the document view after success."),
+        (Exact(206), Assigned, "Partial Content", "The response carries one or more requested ranges of the representation."),
+        (Exact(300), Assigned, "Multiple Choices", "The target offers multiple representations to choose from."),
+        (Exact(301), Assigned, "Moved Permanently", "Future requests should use a new permanent URI."),
+        (Exact(302), Assigned, "Found", "The resource is temporarily available at a different URI."),
+        (Exact(303), Assigned, "See Other", "Retrieve a separate resource for an indirect response."),
+        (Exact(304), Assigned, "Not Modified", "The stored representation satisfies this conditional retrieval."),
+        (Exact(305), Deprecated, "Use Proxy", "The former proxy redirection code is deprecated."),
+        (Exact(306), Reserved, "Unused", "Reserved former redirection code."),
+        (Exact(307), Assigned, "Temporary Redirect", "A temporary redirect preserves the request method."),
+        (Exact(308), Assigned, "Permanent Redirect", "A permanent redirect preserves the request method."),
+        (Exact(400), Assigned, "Bad Request", "The server detected a client error in the request."),
+        (Exact(401), Assigned, "Unauthorized", "The request lacks valid authentication credentials for the target."),
+        (Exact(402), Reserved, "Payment Required", "Reserved for future use."),
+        (Exact(403), Assigned, "Forbidden", "The server understood the request and refuses to fulfill it."),
+        (Exact(404), Assigned, "Not Found", "The server cannot locate the resource or declines to disclose it."),
+        (Exact(405), Assigned, "Method Not Allowed", "The target resource does not support the requested method."),
+        (Exact(406), Assigned, "Not Acceptable", "No available representation meets the request's negotiation preferences."),
+        (Exact(407), Assigned, "Proxy Authentication Required", "The client needs to authenticate to the proxy."),
+        (Exact(408), Assigned, "Request Timeout", "The server timed out while waiting for the complete request."),
+        (Exact(409), Assigned, "Conflict", "The request conflicts with the resource's current state."),
+        (Exact(410), Assigned, "Gone", "The resource is unavailable and the condition is likely permanent."),
+        (Exact(411), Assigned, "Length Required", "The server requires a Content-Length field."),
+        (Exact(412), Assigned, "Precondition Failed", "At least one request precondition evaluated to false."),
+        (Exact(413), Assigned, "Content Too Large", "The request content exceeds what the server can process."),
+        (Exact(414), Assigned, "URI Too Long", "The target URI exceeds what the server can interpret."),
+        (Exact(415), Assigned, "Unsupported Media Type", "The request content format is unsupported for this method and target."),
+        (Exact(416), Assigned, "Range Not Satisfiable", "The requested ranges cannot be served."),
+        (Exact(417), Assigned, "Expectation Failed", "The server cannot satisfy the request's Expect field."),
+        (Exact(418), Reserved, "Unused", "Reserved status code without an assigned HTTP operation."),
+        (Exact(421), Assigned, "Misdirected Request", "The server cannot provide an authoritative response for this target."),
+        (Exact(422), Assigned, "Unprocessable Content", "The content is understood but its instructions cannot be processed."),
+        (Exact(426), Assigned, "Upgrade Required", "The server requires a different protocol before proceeding."),
+        (Exact(500), Assigned, "Internal Server Error", "An unexpected server condition prevented completion."),
+        (Exact(501), Assigned, "Not Implemented", "The server lacks functionality required by the request."),
+        (Exact(502), Assigned, "Bad Gateway", "A gateway or proxy received an invalid upstream response."),
+        (Exact(503), Assigned, "Service Unavailable", "The server is temporarily unable to handle the request."),
+        (Exact(504), Assigned, "Gateway Timeout", "A gateway or proxy timed out waiting for an upstream response."),
+        (Exact(505), Assigned, "HTTP Version Not Supported", "The server rejects the request's HTTP major version."),
+    ]
+}
+
+wire_codec::value_table! {
+    HttpVersion, "http.version", media_standards::RFC9112, "2.3",
+    [
+        (Text("HTTP/1.0"), Assigned, "HTTP/1.0", "HTTP major version 1, minor version 0."),
+        (Text("HTTP/1.1"), Assigned, "HTTP/1.1", "HTTP major version 1, minor version 1."),
+    ]
+}
+
 #[derive(WireSchema)]
 #[wire(name = "http", spec = media_standards::RFC9112, syntax = "2.1")]
 #[wire_scope(
@@ -39,68 +116,80 @@ use crate::{HttpPartKind, InspectTarget};
 )]
 #[wire_transient(
     method,
+    values = HttpMethod,
     syntax = "3.1",
     doc = "Case-sensitive token identifying the operation requested on the target resource."
 )]
 #[wire_transient(
     target,
+    domain = Text,
     syntax = "3.2",
     doc = "Request target in origin, absolute, authority or asterisk form."
 )]
 #[wire_transient(
     version,
+    values = HttpVersion,
     syntax = "2.3",
     doc = "Protocol name and major and minor HTTP version numbers in the start line."
 )]
 #[wire_transient(
     status_code,
+    values = HttpStatus,
     syntax = "4",
     doc = "Three-digit code describing the result of the request."
 )]
 #[wire_transient(
     reason_phrase,
+    domain = Text,
     syntax = "4",
     doc = "Optional human-readable text following the status code."
 )]
 #[wire_transient(
     space,
+    domain = Text,
     syntax = "3",
     syntax = "4",
-    doc = "Separator between components of a request line or status line."
+    doc = "Run of spaces or horizontal tabs captured between start-line components. The canonical separator is a single space."
 )]
 #[wire_transient(
     name,
+    domain = Identifier,
     syntax = "5",
     syntax = "7.1.1",
-    doc = "Token naming a field or a chunk extension."
+    doc = "Name token identifying a header field, trailer field, or chunk extension."
 )]
 #[wire_transient(
     colon,
+    domain = Fixed,
     syntax = "5",
-    doc = "Delimiter separating a field name from its value."
+    doc = "Literal colon separating a field name from its value."
 )]
 #[wire_transient(
     whitespace,
+    domain = Text,
     syntax = "5",
     syntax = "7.1.1",
     doc = "Space or horizontal tab characters around a field value or chunk extension delimiter."
 )]
 #[wire_transient(
     value,
+    domain = Contextual,
     syntax = "5",
     syntax = "7.1.1",
-    doc = "Field value or chunk extension value associated with the preceding name."
+    doc = "The preceding field or chunk extension name determines how to interpret these value octets."
 )]
-#[wire_transient(crlf, doc = "Carriage return and line feed terminating an HTTP line.")]
+#[wire_transient(crlf, domain = Fixed, doc = "Carriage return and line feed terminating an HTTP line.")]
 #[wire_transient(
     headers_end,
+    domain = Fixed,
     syntax = "2.1",
-    doc = "Empty line terminating the header section."
+    doc = "CRLF terminating the header section."
 )]
 #[wire_transient(
     trailers_end,
+    domain = Fixed,
     syntax = "7.1",
-    doc = "Empty line terminating the trailer section and the chunked body."
+    doc = "CRLF terminating the trailer section and the chunked body."
 )]
 #[wire_transient(
     chunk_size, hex, quantity = PayloadBytes, unit = "bytes", syntax = "7.1",
@@ -109,28 +198,33 @@ use crate::{HttpPartKind, InspectTarget};
 )]
 #[wire_transient(
     semicolon,
+    domain = Fixed,
     syntax = "7.1.1",
-    doc = "Delimiter introducing a chunk extension."
+    doc = "Literal semicolon introducing a chunk extension."
 )]
 #[wire_transient(
     equals,
+    domain = Fixed,
     syntax = "7.1.1",
-    doc = "Delimiter introducing the value of a chunk extension."
+    doc = "Literal equals sign introducing the value of a chunk extension."
 )]
 #[wire_transient(
     chunk_data,
+    domain = Contextual,
     syntax = "7.1",
-    doc = "Chunk data, independent of media packet boundaries."
+    doc = "Fragment of the transfer-coded body. Its media interpretation depends on the message codings and content type across chunk boundaries."
 )]
 #[wire_transient(
     chunk_delimiter,
+    domain = Fixed,
     syntax = "7.1",
     doc = "CRLF following the chunk data, outside the payload."
 )]
 #[wire_transient(
     body,
+    domain = Contextual,
     syntax = "6",
-    doc = "Octets of the message body after the header section."
+    doc = "Body octets interpreted according to the transfer coding, content coding and media type in the headers."
 )]
 #[wire_transient(
     packet,
