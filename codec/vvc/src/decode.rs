@@ -641,7 +641,7 @@ impl DecodePath {
         let mut native = false;
         let mut filters = FilterPlan::Picture;
         if !batch.skipped_rasl {
-            filters = deblocking::plan(au, batch, path != Self::Stream, tiles)?;
+            filters = deblocking::plan(au, batch, path != Self::Stream, tiles, slice_regions)?;
             for entry in entries().filter(|e| e.active) {
                 match entry.source {
                     VvcReferenceSource::Picture { .. } => {}

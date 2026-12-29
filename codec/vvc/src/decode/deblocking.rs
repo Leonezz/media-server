@@ -521,6 +521,7 @@ pub(super) fn plan<S, T>(
     batch: &VvcOutputBatch<T>,
     walker: bool,
     tiles: Option<FilterPlan>,
+    slice_regions: bool,
 ) -> Result<FilterPlan, DecodeError> {
     if au.slices().len() < 2 {
         return Ok(FilterPlan::Picture);
@@ -542,13 +543,25 @@ pub(super) fn plan<S, T>(
             reason.get_or_insert("per-slice loop-filter parameters");
         }
     }
-    // The backend resolves both deblocking and exported collocated
-    // POCs against the last slice's active lists. If the active counts
-    // differ, a common prefix can be extended *after* reconstruction.
-    // A conflicting target at a shared index needs independent walkers.
     if batch.references.len() != au.slices().len() {
         return Err(DecodeError::InconsistentPicture);
     }
+    // §8.8.3.5, Note 1. With open DBF edges, supports_slice_regions
+    // requires actual RPR. The bounded region pass resolves motion
+    // against each slice's own lists before the next walker opens.
+    // Both the deblocking grid and the temporal field carry POCs.
+    if reason.is_none()
+        && slice_regions
+        && tiles == Some(FilterPlan::Separate)
+        && common.is_some()
+        && !independent(au)
+    {
+        return Ok(FilterPlan::Separate);
+    }
+    // A shared walker resolves deblocking and exported collocated
+    // POCs against the last slice's active lists. If the active counts
+    // differ, a common prefix can be extended *after* reconstruction.
+    // A conflicting target at a shared index needs independent walkers.
     let last = batch.references.len() - 1;
     let mut owner = [last; 2];
     for i in 0..last {

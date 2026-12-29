@@ -523,14 +523,14 @@ fn resampling_never_clips_a_filter_at_an_open_slice_boundary() {
 // pictures with TMVPMode=1. At POC 2 ColPic is intra. At POC 4
 // each slice selects the B picture at POC 2. Both formats use
 // independent 1+2+1 CTU regions with partial final rows and columns.
+const RPR_TMVP_STRIPS: &[u8] = include_bytes!("../vtm-rpr-tmvp-strips.vvc");
 const RPR_TMVP_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-tmvp-columns.vvc");
 
 #[test]
 fn resampled_slices_use_stored_motion_for_tmvp() {
-    let strips = include_bytes!("../vtm-rpr-tmvp-strips.vvc");
     for (stream, wpp, trace, hashes) in [
         (
-            &strips[..],
+            RPR_TMVP_STRIPS,
             true,
             "6c764ff924f08b6cdca9acadd18989f165656cf827738658f05fb7b9ce2bc3f0",
             [
@@ -667,6 +667,86 @@ fn tmvp_uses_slice_local_pocs_for_both_the_producer_and_the_consumer() {
                 }
             }
             for c in 0..3 {
+                for sample in pic.rows(c).flatten() {
+                    hash.update(sample.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), digest);
+    }
+}
+
+#[test]
+fn cross_slice_deblocking_compares_the_actual_pictures_selected_by_each_list() {
+    // VTM 24.0 controls. Open the PPS filter edges and reverse
+    // the middle slice's L0 at POC 2, then both lists at POC 4.
+    // L0[0] still selects POC 2 for TMVP. No CABAC bytes change.
+    for (stream, switches, headers, p, digest) in [
+        (
+            RPR_TMVP_STRIPS,
+            &[(88, 0x08)][..],
+            [
+                (1481, [0x33, 0x59, 0xfd, 0x21, 0x2e]),
+                (2285, [0x33, 0x59, 0xad, 0x49, 0xae]),
+            ],
+            (32, 31),
+            "dfefaefd9cad97ec8536f1cd1c86aca068967cd65fcdf9edf53a5fa832753a1f",
+        ),
+        (
+            RPR_TMVP_COLUMNS,
+            &[(84, 0x20), (85, 0x04)],
+            [
+                (1885, [0x33, 0x59, 0xfd, 0x29, 0x2e]),
+                (2471, [0x33, 0x59, 0xad, 0x4b, 0xae]),
+            ],
+            (31, 32),
+            "831348c8ffa1dbdebf816c475ef6e7e63e6afae4da30f6917b218b1a81b482ca",
+        ),
+    ] {
+        let mut bytes = stream.to_vec();
+        for &(offset, flag) in switches {
+            bytes[offset] |= flag;
+        }
+        for (offset, sh) in headers {
+            bytes[offset..offset + sh.len()].copy_from_slice(&sh);
+        }
+        let mut order = VvcOutputOrder::default();
+        let mut support = DecodeSupport::default();
+        let mut plain = Decoder::default();
+        let mut mapped = Decoder::with_block_maps(256 * 1024);
+        let mut hash = Sha256::new();
+        for (i, au) in without_suffix_sei_from(&bytes, 0).iter().enumerate() {
+            support
+                .advance(au, &order.observe(au, ()).unwrap())
+                .unwrap();
+            let expected = plain.decode(au).unwrap().unwrap();
+            let pic = mapped.decode(au).unwrap().unwrap();
+            if i == 4 {
+                let grid = au.config().picture().grid.as_ref().unwrap();
+                assert_eq!(grid.pps_loop_filter_across_slices_enabled_flag, Some(true));
+                assert_ne!(grid.pps_loop_filter_across_tiles_enabled_flag, Some(false));
+                // §8.8.3.5. Same slots and vectors across the seam, but
+                // different pictures. The horizontal case has Cbf_Y=0
+                // on both sides. The VTM luma at (40,29) goes from
+                // 343 to 363 with DBF and takes no further SAO offset.
+                let map = pic.block_map().unwrap();
+                for ((x, y), slice, poc) in [(p, 0, 2), ((32, 32), 1, 3)] {
+                    let unit = map.at(x, y).unwrap();
+                    assert_eq!(unit.slice_index, slice);
+                    let super::InterMotion::Translational([Some(a), Some(b)]) = unit.motion else {
+                        panic!("expected bidirectional motion")
+                    };
+                    for (mv, expected) in [(a, [128, 48]), (b, [96, 64])] {
+                        assert_eq!((mv.ref_idx, mv.reference.poc()), (1, Some(poc)));
+                        assert_eq!([mv.dx_16, mv.dy_16], expected);
+                    }
+                }
+                if stream == RPR_TMVP_STRIPS {
+                    assert_eq!(pic.rows(0).nth(29).unwrap()[40], 363);
+                }
+            }
+            for c in 0..3 {
+                assert!(pic.rows(c).eq(expected.rows(c)));
                 for sample in pic.rows(c).flatten() {
                     hash.update(sample.to_le_bytes());
                 }
