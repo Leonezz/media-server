@@ -333,6 +333,76 @@ fn opaque_ranges_preserve_physical_ownership_without_claiming_interpretation() {
 }
 
 #[test]
+fn only_an_exact_partition_of_physical_children_resolves_an_opaque_range() {
+    #[derive(crate::WireSchema)]
+    #[wire(local, doc = "Envelope used to test mounted content.")]
+    #[wire_opaque(payload, local, doc = "Encoded envelope contents.")]
+    struct Envelope;
+    let input = Bytes::from_static(b"abcd");
+    let mut reader = InspectByteReader::new_root(Envelope::SCHEMA.root, input.clone());
+    let bytes = reader.remaining_bytes(Envelope::F.payload);
+    let mut tree = reader.finish(Ok::<_, WireCodecError>(bytes)).tree;
+    let id = tree.find_by_path("payload").unwrap().id;
+    let record = |start, end| PendingNode {
+        desc: &CHILD_FIELD_DESC,
+        index: None,
+        span: BitSpan::from_byte_range(start, end),
+        coding: BitCoding::Blob,
+        value: SyntaxValue::BytesRange {
+            start: start as u32,
+            len: (end - start) as u32,
+        },
+        meaning: None,
+        status: NodeStatus::Ok,
+    };
+    let mut decoded =
+        InspectByteReader::new_root(ScopeSpec::from_static(&CHILD_ROOT_DESC), input.clone());
+    let _ = decoded.remaining_bytes(FieldSpec::from_static(&CHILD_FIELD_DESC));
+    tree.attach_decoded(
+        id,
+        "decoded",
+        input,
+        decoded.finish(Ok::<_, WireCodecError>(())).tree,
+    );
+    assert!(tree.coverage_map().is_opaque(id));
+    for children in [
+        vec![record(1, 4)],
+        vec![record(0, 2), record(3, 4)],
+        vec![record(0, 2), record(1, 3)],
+        vec![record(0, 3), record(2, 4)],
+        vec![record(0, 5)],
+        vec![PendingNode {
+            status: NodeStatus::Truncated,
+            ..record(0, 4)
+        }],
+    ] {
+        let mut partial = tree.clone();
+        partial.try_graft(id, Graft::Nodes(&children)).unwrap();
+        assert!(partial.coverage_map().is_opaque(id));
+        assert!(partial.is_partial());
+    }
+    tree.try_graft(id, Graft::Nodes(&[record(2, 4)])).unwrap();
+    assert!(tree.is_partial());
+    let before = tree.coverage_map();
+    tree.try_graft(id, Graft::Nodes(&[record(0, 2)])).unwrap();
+    assert!(before.is_opaque(id));
+    assert!(tree.get(id).unwrap().is_opaque());
+    assert!(!tree.coverage_map().is_opaque(id));
+    assert_eq!(tree.coverage().opaque_ranges, 0);
+    assert!(!tree.is_partial());
+    tree.clear_children(id).unwrap();
+    assert!(tree.coverage_map().is_opaque(id));
+    let nested = PendingNode {
+        desc: Envelope::F.payload.descriptor(),
+        ..record(0, 4)
+    };
+    tree.try_graft(id, Graft::Nodes(&[nested])).unwrap();
+    assert_eq!(tree.coverage().opaque_ranges, 1);
+    assert!(!tree.coverage_map().is_opaque(id));
+    assert!(tree.coverage_map().is_opaque(tree.nodes.last().unwrap().id));
+}
+
+#[test]
 fn an_empty_or_failed_opaque_read_owns_no_bits() {
     #[derive(crate::WireSchema)]
     #[wire(local, doc = "Record with an optional extension and required tail.")]

@@ -7,7 +7,7 @@ use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph}
 
 use analyzer_app::{AppCommand, SessionState, SyntaxRow, SyntaxScope};
 use analyzer_core::{ByteBacking, InspectView, PayloadKind};
-use wire_codec::{BitPos, Coverage, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
+use wire_codec::{BitPos, CoverageMap, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
 
 use crate::ui::{ACCENT, DIM, SELECTED, WARNING, clean, panel};
 
@@ -43,7 +43,9 @@ impl Syntax {
         tab: &SessionState,
         focused: bool,
     ) {
-        self.bytes.render(frame, area, tab, focused);
+        self.tree.sync(tab);
+        self.bytes
+            .render(frame, area, tab, focused, &self.tree.coverage);
     }
 
     pub(crate) fn remember_bit(&mut self, tab: &SessionState, pos: BitPos) {
@@ -74,7 +76,8 @@ struct Outline {
     cursor: Option<usize>,
     first: usize,
     page: usize,
-    coverage: Coverage,
+    coverage: CoverageMap,
+    enclosing: CoverageMap,
     attachment: usize,
 }
 
@@ -104,7 +107,12 @@ impl Outline {
             || self.pending.is_some_and(|id| !tab.unit_loading(id))
         {
             if changed {
-                self.coverage = view.tree.coverage();
+                self.coverage = view.tree.coverage_map();
+                self.enclosing = tab
+                    .packet_branch
+                    .as_ref()
+                    .map(|branch| branch.parent.tree.coverage_map())
+                    .unwrap_or_default();
             }
             self.owner = owner;
             self.scope = tab.syntax_scope;
@@ -224,11 +232,11 @@ impl Outline {
             if view.tree.output_budget_exhausted || view.expansion_limited() {
                 title += " · limited";
             }
-            if self.coverage.omitted_entries != 0 {
-                title += &format!(" · {} omitted", self.coverage.omitted_entries);
+            if self.coverage.summary.omitted_entries != 0 {
+                title += &format!(" · {} omitted", self.coverage.summary.omitted_entries);
             }
-            if self.coverage.opaque_ranges != 0 {
-                title += &format!(" · {} opaque", self.coverage.opaque_ranges);
+            if self.coverage.summary.opaque_ranges != 0 {
+                title += &format!(" · {} opaque", self.coverage.summary.opaque_ranges);
             }
         }
         let area = panel(frame, area, &title, focused);
@@ -308,8 +316,18 @@ impl Outline {
             .skip(self.first)
             .take(self.page)
         {
-            if let Some(line) = tree_line(tab, row, self.cursor == Some(index), area.width as usize)
-            {
+            let coverage = if row.enclosing {
+                &self.enclosing
+            } else {
+                &self.coverage
+            };
+            if let Some(line) = tree_line(
+                tab,
+                row,
+                self.cursor == Some(index),
+                area.width as usize,
+                coverage,
+            ) {
                 lines.push(line);
             }
         }
@@ -358,6 +376,7 @@ fn tree_line(
     row: SyntaxRow,
     selected: bool,
     width: usize,
+    coverage: &CoverageMap,
 ) -> Option<Line<'static>> {
     let view = if row.enclosing {
         &tab.packet_branch.as_ref()?.parent
@@ -406,7 +425,7 @@ fn tree_line(
     } else if row.deferred {
         label += " · inspect";
     } else if !matches!(node.value, SyntaxValue::Group) {
-        label += &format!(" = {}", value(view, node));
+        label += &format!(" = {}", value(view, node, coverage));
     }
     let style = if error {
         WARNING
@@ -427,8 +446,8 @@ fn tree_line(
     ))
 }
 
-fn value(view: &InspectView, node: &SyntaxNode) -> String {
-    if node.is_opaque() {
+fn value(view: &InspectView, node: &SyntaxNode, coverage: &CoverageMap) -> String {
+    if coverage.is_opaque(node.id) {
         return format!("{} bits (opaque)", node.span.effective_bits);
     }
     match &node.value {
