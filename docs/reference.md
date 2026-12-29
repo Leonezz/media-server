@@ -512,7 +512,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 - `parameters --declared-by` 始终保留已确认的使用者。从首次发现缺口或省略变更的记录起，即便未查到声明，查询也会返回部分结果。超出快照范围的记录编号仍会报参数错误。
 - 采集不完整、缺少参数来源或图像重建关系不完整时，`parameters` 的 `users` 为 `null`，`known_users` 只计已确认的切片。查询变更和配置来源仅要求变更历史完整。可用 `--require-complete` 让证据不完整的查询返回退出码 5。
 
-`inspect --explain` 为当前页的每个字段返回定义标识、说明、匹配的值表条目和可用的标准版次与条款。不同语法里的同名字段有独立标识。标准引用说明定义的出处，执行了哪些检查以实际诊断为准。自由文本值保持脱敏。桌面端与终端选中字段时使用相同的定义。
+`inspect --explain` 为当前页的每个字段返回定义标识、说明、匹配的值表条目和可用的标准版次与条款。`explanation.value_domain` 来自语法定义。`Code` 表示规范码值，`Numeric` 表示数值或计数，`Opaque` 表示本层保留的原始内容，`Negotiated` 表示含义可能由会话协商决定。比如 RTP 载荷类型即使命中静态表，也不能仅凭表项断定本次会话的编码。定义未标注类别时该项为 `null`。不同语法里的同名字段有独立标识。标准引用说明定义的出处，执行了哪些检查以实际诊断为准。自由文本值保持脱敏。桌面端与终端选中字段时使用相同的定义。
 
 - 在第一条结果中取 `issue` 编号，用 `inspect --demo --issue 编号 --explain --format json` 查看对应的 `data.evidence`。记录 #11 的两条诊断各有依据。时间戳检查使用同轨的 #9 和 #11，视频 DTS 从 99 ms 回退到 90 ms。长度检查使用记录 #1 的配置、当前记录边界和长度前缀。两者都无法单独证明网络丢包或解码画面受损。
 - `fields` 列出检查直接引用的字段。成功定位时，`occurrence.media_bits` 是媒体源上的半开位区间。无法唯一定位时标明 `unavailable` 或 `ambiguous`，并将检查标记为 `partial`。`input_records` 按记录号列出本次核对的媒体区间及 SHA-256，范围仅限这些记录。进程内的 `source.snapshot` 标识同一来源的一次发布，跨进程核对还需比较内容和位置。
