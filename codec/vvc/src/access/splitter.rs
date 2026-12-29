@@ -580,6 +580,12 @@ impl<T> VvcAccessUnitSplitter<T> {
                         poc: picture.poc,
                         mixed: picture.mixed,
                     };
+                    if let Some((_, source)) = self.pending[pu.start..].iter().find(|(n, _)| {
+                        !n.must_discard() && n.header().nal_unit_type.requires_preceding_vcl()
+                    }) {
+                        at(source);
+                        return Err(VvcCodecError::picture("suffix before first slice"));
+                    }
                     if let Some(state) = &mut self.pictures {
                         if video.vps.is_none()
                             || !same_vps_content(state.video.vps.as_ref(), video.vps.as_ref())
@@ -607,15 +613,28 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     self.previous = Some(picture);
                     self.sets.next_picture();
-                } else if let Some((start, _)) = self.candidate
-                    && let Some((_, source)) = self.pending[start..].iter().find(|(n, _)| {
-                        !n.must_discard() && n.header().nal_unit_type.is_au_prefix(false)
-                    })
-                {
-                    // A continuation slice rules out a new PU. Only prefix
-                    // SEI and UNSPEC_28/29 may also occur between slices.
-                    at(source);
-                    return Err(VvcCodecError::picture("picture prefix between slices"));
+                } else if self.previous.is_some() {
+                    // §7.4.2.4.4. A continuation rules out a new PU. Walk
+                    // back to the previous slice, keeping the earliest error
+                    // even when it precedes the tentative prefix.
+                    let mut misplaced = None;
+                    for (n, source) in self.pending.iter().rev() {
+                        if n.must_discard() {
+                            continue;
+                        }
+                        let reason = match n.header().nal_unit_type {
+                            k if k.is_vcl() => break,
+                            SuffixApsNut => "suffix APS before last slice",
+                            EosNut => "EOS before last slice",
+                            k if k.is_au_prefix(false) => "picture prefix between slices",
+                            _ => continue,
+                        };
+                        misplaced = Some((source, reason));
+                    }
+                    if let Some((source, reason)) = misplaced {
+                        at(source);
+                        return Err(VvcCodecError::picture(reason));
+                    }
                 }
                 let picture = self
                     .previous

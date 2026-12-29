@@ -131,6 +131,15 @@ impl VvcNaluType {
         }
     }
 
+    /// §§7.4.2.4.3–4. These NAL units cannot precede a PU's first slice.
+    pub(crate) const fn requires_preceding_vcl(self) -> bool {
+        use VvcNaluType::*;
+        matches!(
+            self,
+            SuffixApsNut | SuffixSeiNut | FdNut | EosNut | EobNut | Unspec30 | Unspec31
+        )
+    }
+
     const fn requires_tid_zero(self) -> bool {
         self.is_irap()
             || matches!(

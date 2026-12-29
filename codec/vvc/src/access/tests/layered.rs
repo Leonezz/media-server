@@ -29,18 +29,109 @@ fn parameter_sets_must_precede_the_ph_and_first_vcl_even_before_projection() {
         assert!(matches!(result, Err(VvcCodecError::InvalidPicture { .. })));
         assert_eq!(at, Some(10));
     }
-    // A legal prefix SEI between slices survives in the same PU.
-    for (i, n) in nals.iter().enumerate() {
-        if i == 4 {
+}
+
+#[test]
+fn physical_slice_order_is_checked_before_ols_filtering() {
+    use VvcNaluType::*;
+    let base = two_slices();
+    let prefix = &vtm()[3];
+    // T0 extraction would remove a misplaced TID 1 APS before the
+    // selected assembler sees it.
+    let mut header = VvcNaluHeader::new(SuffixApsNut);
+    header.nuh_temporal_id_plus1 = VvcTemporalIdPlus1::try_from(2).unwrap();
+    let suffix = VvcNalUnit::try_new(header, prefix.payload().clone()).unwrap();
+    let mut splitter = VvcAccessUnitSplitter::default();
+    let mut reject = |nals: &[VvcNalUnit], source, expected| {
+        let mut at = None;
+        let result = nals.iter().enumerate().try_for_each(|(tag, n)| {
             splitter
-                .push(nal(VvcNaluType::PrefixSeiNut, &[1, 1, 0xe0, 0x80]), 9)
-                .unwrap();
-        }
-        splitter.push(n.clone(), i).unwrap();
+                .push_tracked(n.clone(), tag, |&t| at = Some(t), Err, |_| {})
+                .map(|_| ())
+        });
+        assert!(
+            matches!(result, Err(VvcCodecError::InvalidPicture { reason }) if reason == expected)
+        );
+        assert_eq!(at, Some(source));
+    };
+    for item in [
+        suffix.clone(),
+        nal(SuffixSeiNut, &[4, 2, 181, 1, 0x80]),
+        nal(FdNut, &[0xff, 0x80]),
+        nal(Unspec30, &[0x80]),
+        nal(Unspec31, &[0x80]),
+    ] {
+        let mut nals = base.clone();
+        nals.insert(3, item);
+        reject(&nals, 3, "suffix before first slice");
+    }
+    for (item, reason) in [
+        (prefix.clone(), "picture prefix between slices"),
+        (suffix.clone(), "suffix APS before last slice"),
+        (nal(EosNut, &[]), "EOS before last slice"),
+    ] {
+        let mut nals = base.clone();
+        nals.insert(4, item);
+        // A discarded VCL cannot hide an earlier invalid NAL.
+        nals.insert(5, nal(RsvVcl4, &[0x80]));
+        reject(&nals, 4, reason);
+    }
+    // The next VCL decides whether UNSPEC_28 starts a new PU. A suffix
+    // after this tentative prefix must not be assigned to the previous PU.
+    let mut next = base.clone();
+    next.extend([nal(Unspec28, &[0x80]), nal(Unspec30, &[0x80])]);
+    next.extend_from_slice(&base[2..]);
+    reject(&next, 6, "suffix before first slice");
+
+    // A suffix APS before a tentative prefix still belongs to this
+    // picture, but only if the previous slice really was the last one.
+    let mut nals = base.clone();
+    nals.insert(4, suffix.clone());
+    nals.insert(5, nal(Unspec28, &[0x80]));
+    reject(&nals, 4, "suffix APS before last slice");
+    nals.swap(4, 5);
+    reject(&nals, 5, "suffix APS before last slice");
+
+    nals.insert(5, prefix.clone());
+    reject(&nals, 5, "picture prefix between slices");
+
+    // After rejection the same splitter must retain exact physical tags
+    // for the legal mix on both sides of the first VCL.
+    let between = [
+        nal(PrefixSeiNut, &[4, 2, 181, 1, 0x80]),
+        nal(Unspec28, &[0x80]),
+        nal(Unspec29, &[0x80]),
+    ];
+    let mut nals = base[..3].to_vec();
+    nals.push(prefix.clone());
+    nals.extend_from_slice(&between);
+    nals.push(base[3].clone());
+    nals.extend(between);
+    nals.extend([
+        nal(SuffixSeiNut, &[4, 2, 181, 1, 0x80]),
+        nal(FdNut, &[0xff, 0x80]),
+        nal(Unspec30, &[0x80]),
+        nal(Unspec31, &[0x80]),
+        nal(SuffixApsNut, &[0xe0, 0x20]), // reserved APS type
+        base[4].clone(),
+        VvcNalUnit::try_new(VvcNaluHeader::new(SuffixApsNut), prefix.payload().clone()).unwrap(),
+        nal(EosNut, &[]),
+        nal(EosNut, &[]),
+    ]);
+    for (tag, n) in nals.iter().enumerate() {
+        assert!(splitter.push(n.clone(), tag).unwrap().is_none());
     }
     let au = splitter.finish().unwrap().unwrap();
-    assert_eq!(au.units()[4].1, 9);
-    assert_eq!(au.units().len(), nals.len() + 1);
+    assert!(
+        au.units()
+            .iter()
+            .map(|(n, tag)| (*tag, n))
+            .eq(nals.iter().enumerate())
+    );
+    assert_eq!(
+        VvcAccessUnit::try_new(None, nals).unwrap().slices().len(),
+        2
+    );
 }
 
 #[test]
@@ -53,8 +144,10 @@ fn all_layers_share_sps_ids_until_an_entire_au_starts_a_cvs() {
     let first = spare(3);
     let other = spare(8);
     assert_ne!(first.payload(), other.payload());
+    let moved = VvcNalUnit::try_new(other.header(), first.payload().clone()).unwrap();
+    assert_ne!(moved.header().nuh_layer_id, first.header().nuh_layer_id);
     for second_au in [false, true] {
-        for same in [true, false] {
+        for (replacement, same) in [(&first, true), (&other, false), (&moved, false)] {
             let mut splitter = VvcAccessUnitSplitter::default();
             // POC 0 has two IDRs. At POC 1 keep the base-layer TRAIL
             // and issue an IDR only in the upper layer (PPS 1, 8-bit LSB).
@@ -65,9 +158,7 @@ fn all_layers_share_sps_ids_until_an_entire_au_starts_a_cvs() {
                     splitter.push(first.clone(), 30).unwrap();
                 }
                 if i == insertion {
-                    splitter
-                        .push(if same { first.clone() } else { other.clone() }, 40)
-                        .unwrap();
+                    splitter.push(replacement.clone(), 40).unwrap();
                 }
                 let n = if i == 16 {
                     edited(&units[11].nal, |payload| payload[1] = 1)

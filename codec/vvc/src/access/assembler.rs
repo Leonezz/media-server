@@ -869,7 +869,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     self.validate_non_vcl(&nal, pic.header, pic.mixed())?;
                 }
             }
-            SuffixApsNut | SuffixSeiNut | FdNut | EosNut | EobNut | Unspec30 | Unspec31 => {
+            _ if kind.requires_preceding_vcl() => {
                 let pic = self
                     .picture
                     .as_ref()
