@@ -26,8 +26,8 @@ use mp4_formats::{
     av2_codec::Av2CodecString,
     boxes::{
         AudioSampleEntryHeader, Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox,
-        AvcSampleEntryKind, HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
-        VisualSampleExtensions,
+        AvcSampleEntryKind, HandlerType, HevcSampleEntryKind, PixelChannelId, SampleEntry,
+        VisualSampleEntryHeader, VisualSampleExtensions,
     },
     descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
 };
@@ -157,13 +157,27 @@ pub fn validate_av2_sample_dimensions(
     Ok(())
 }
 
-pub(crate) fn decode_av2_entry(
-    entry: &SampleEntry,
-    role: Av2AlphaRole,
-) -> Mp4AdapterResult<DecodedTrackConfig> {
+/// AV2-ISOBMFF §3.5.2. Check the direct pixel declaration for a
+/// fourth colour channel (e.g. K), regardless of component order.
+pub fn av2_has_fourth_colour(pixi: Option<&Av2PixelInformationBox>) -> bool {
+    pixi.is_some_and(|p| {
+        p.channels()
+            .iter()
+            .any(|c| c.channel_idc == PixelChannelId::FourthColour)
+    })
+}
+
+fn decode_av2_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
     let properties = av2_entry_properties(entry)?;
-    if let DecodedTrackConfig::Av2 { config, .. } = &properties {
-        crate::av2::validate_description(config, role)?;
+    if let DecodedTrackConfig::Av2 { config, pixi, .. } = &properties {
+        crate::av2::validate_description(config, Av2AlphaRole::Colour)?;
+        // A source-preserving file copy retains pixi. A transport
+        // configuration only carries the codec's ordinary colour planes.
+        if av2_has_fourth_colour(pixi.as_ref()) {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 transport cannot preserve a fourth colour channel".into(),
+            ));
+        }
     }
     Ok(properties)
 }
@@ -204,7 +218,7 @@ pub(crate) fn av2_entry_properties(entry: &SampleEntry) -> Mp4AdapterResult<Deco
 pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
     match entry {
         SampleEntry::PreservedAv2(source) => decode_sample_entry(source.entry()),
-        SampleEntry::Av2 { .. } => decode_av2_entry(entry, Av2AlphaRole::Colour),
+        SampleEntry::Av2 { .. } => decode_av2_entry(entry),
         SampleEntry::Avc {
             kind,
             visual,

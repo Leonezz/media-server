@@ -25,6 +25,64 @@ fn srgb(entry: &mut SampleEntry, full_range_flag: bool) {
 }
 
 #[test]
+fn fourth_colour_cannot_be_projected_to_ordinary_video() {
+    use mp4_adapter::{demux::SampleInterpreter, track::av2_has_fourth_colour};
+    use mp4_formats::boxes::PixelChannelId;
+
+    for (kind, codec, start) in [(Av02, "av02.0000M", 68), (Au02, "au02.0000M", 46)] {
+        let wire = custom_stream(
+            kind,
+            |ftyp, movie| {
+                ftyp.compatible_brands.push(FourCC::CMFC);
+                let entry = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0];
+                let SampleEntry::Av2 {
+                    pixi: Some(pixi), ..
+                } = entry
+                else {
+                    panic!()
+                };
+                assert!(!av2_has_fourth_colour(Some(pixi)));
+                let mut channels = pixi.channels().to_vec();
+                channels[2].channel_idc = PixelChannelId::FourthColour;
+                *pixi = Av2PixelInformationBox::try_new(Av2BitDepth::Eight, channels).unwrap();
+                assert!(av2_has_fourth_colour(Some(pixi)));
+            },
+            &[(1, &IVF[start..286])],
+        );
+        let (_, movie) = init(&wire);
+        let entry = &movie.tracks[0].mdia.minf.stbl.stsd.entries[0];
+        assert!(matches!(
+            decode_sample_entry(entry),
+            Err(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+        assert!(Mp4Demuxer::open(Cursor::new(&wire), Default::default()).is_err());
+        let (_, moov) = extract_top_level_boxes(&wire)
+            .into_iter()
+            .find(|(kind, _)| *kind == FourCC::MOOV)
+            .unwrap();
+        let (reader, _) = SampleInterpreter::new(&movie, &movie.tracks[0], &moov, 8, 0);
+        assert!(reader.description(1).is_none());
+
+        let mut manifest = Fmp4StreamDemuxEngine::new_manifest(Default::default());
+        manifest.set_manifest_codecs(declare(codec));
+        for mut reader in [
+            Fmp4StreamDemuxEngine::new_http(Default::default()),
+            Fmp4StreamDemuxEngine::new_cmaf(Default::default()),
+            manifest,
+        ] {
+            let mut out = Vec::new();
+            let error = reader.push_bytes(&wire, &mut out).unwrap_err();
+            assert!(
+                yams_diagnostics::typed_causes::<Mp4AdapterError>(&error)
+                    .any(|e| matches!(e, Mp4AdapterError::UnsupportedCodec(_))),
+                "{error:?}"
+            );
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[test]
 fn av2_descriptor_binds_nclx_for_every_selected_slot_and_reinitializes_on_colour_change() {
     for (kind, codec, start) in [(Av02, "av02", 68), (Au02, "au02", 46)] {
         let wire = custom_stream(

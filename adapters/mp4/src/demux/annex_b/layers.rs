@@ -2,8 +2,8 @@
 //! only the lowest embedded layer in the lowest extended layer.
 
 use super::*;
+use crate::track::av2_has_fourth_colour;
 use codec_av2::{lcr::Av2LayerConfigurationRecord, obu::GLOBAL_XLAYER_ID};
-use mp4_formats::boxes::PixelChannelId;
 
 pub(super) fn check_entry(
     config: &Av2CodecConfiguration,
@@ -11,11 +11,7 @@ pub(super) fn check_entry(
 ) -> Mp4AdapterResult<()> {
     av2::validate_sequence_bank(config)?;
     av2::check_channels(pixi, Av2AlphaRole::Colour)?;
-    if pixi.is_some_and(|p| {
-        p.channels()
-            .iter()
-            .any(|c| c.channel_idc == PixelChannelId::FourthColour)
-    }) {
+    if av2_has_fourth_colour(pixi) {
         return Err(Mp4AdapterError::UnsupportedCodec(
             "AV2 Annex B cannot map a fourth colour channel".into(),
         ));

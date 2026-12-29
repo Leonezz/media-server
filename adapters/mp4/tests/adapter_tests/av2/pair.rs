@@ -25,19 +25,23 @@ const ALPHA: &[u8] = &[
 const VARYING: &[u8] = include_bytes!("../../../../../codec/av2/tests/data/avm-alpha.obu");
 
 fn entry(kind: Av2SampleEntryKind, alpha: bool) -> Bytes {
-    entry_with_alpha(kind, alpha.then_some(&[0, 0, 0, 1, 1, 8, 0xa0]))
+    let pixels: &[u8] = if alpha {
+        &[0, 0, 0, 1, 1, 8, 0xa0]
+    } else {
+        &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80]
+    };
+    entry_with_pixels(kind, alpha, pixels)
 }
 
-fn entry_with_alpha(kind: Av2SampleEntryKind, pixels: Option<&[u8]>) -> Bytes {
+fn entry_with_pixels(kind: Av2SampleEntryKind, alpha: bool, pixels: &[u8]) -> Bytes {
     let mut body = VisualSampleEntryHeader::new(64, 64)
         .encode_to_vec()
         .unwrap();
     let mut child = |name, data: &[u8]| body.extend(encode_raw_box(name, data).unwrap());
-    let sequence = if let Some(pixels) = pixels {
-        child(FourCC::PIXI, pixels);
+    child(FourCC::PIXI, pixels);
+    let sequence = if alpha {
         &ALPHA[2..14]
     } else {
-        child(FourCC::PIXI, &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80]);
         child(FourCC::COLR, b"nclx\0\x02\0\x02\0\x02\0");
         &COLOUR[2..15]
     };
@@ -110,6 +114,45 @@ impl Fixture {
             alpha: raw(self.alpha, 90),
             end_of_bitstream: false,
         }
+    }
+}
+
+#[test]
+fn fourth_colour_survives_source_file_typed_and_paired_copy() {
+    use super::remux::extents;
+    use mp4_adapter::{demux::Av2AnnexBExtractor, mux::Av2FileRemuxEntry};
+
+    // The third coded component carries the fourth colour (channel_idc 7).
+    for kind in [Av02, Au02] {
+        let raw = entry_with_pixels(kind, false, &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0xe0]);
+        assert!(matches!(
+            Av2AnnexBExtractor::decode_exact(raw.clone()),
+            Err(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+        let mut f = Fixture::new(kind, kind);
+        f.colour_entry = Av2RemuxEntry::decode_exact(raw.clone(), 6).unwrap();
+        let entry = Av2FileRemuxEntry::decode_exact(raw.clone(), 6).unwrap();
+
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        mux.write_av2_file_sample(&entry, None, 100, f.sample(0, 40).colour)
+            .unwrap();
+        mux.finish().unwrap();
+        assert_eq!(extents(out.get_ref()), std::slice::from_ref(&raw));
+
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        mux.write_av2_remux_config(&f.colour_entry, &f.header)
+            .unwrap();
+        mux.write_sample(&f.header, f.sample(0, 40).colour).unwrap();
+        mux.finish().unwrap();
+        assert_eq!(extents(out.get_ref()), std::slice::from_ref(&raw));
+
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        mux.write_av2_pair(f.sample(0, 40)).unwrap();
+        mux.finish().unwrap();
+        assert_eq!(extents(out.get_ref()), [raw]);
     }
 }
 
@@ -198,7 +241,7 @@ fn explicit_full_resolution_alpha_pairs_under_both_sample_entries() {
             let pixi = Av2PixelInformationBox::decode_exact(&raw[..]).unwrap();
             assert_eq!(pixi.encode_to_vec().unwrap(), raw);
             let plane = validate_av2_paired_plane(Some(&pixi), &alpha, Auxiliary);
-            let entry = Av2AlphaEntry::decode_exact(entry_with_alpha(kind, Some(&raw)), 4);
+            let entry = Av2AlphaEntry::decode_exact(entry_with_pixels(kind, true, &raw), 4);
             if grid <= 5 {
                 assert_eq!(plane.unwrap(), Some((64, 64)));
                 let entry = entry.unwrap();
