@@ -483,6 +483,29 @@ fn each_stream_needs_its_own_reference_and_a_shared_multistream_declaration() {
 }
 
 #[test]
+fn the_first_msdo_moves_an_absent_streams_reference_history_to_its_new_index() {
+    const CLOSED: &[u8] = include_bytes!("../../../../../../codec/av2/tests/data/avm-x-closed.obu");
+    // Start one X without a table, then declare [1, 2] with just the
+    // other key picture. Each P in the third TU must use its own key.
+    for (old, new) in [(123, 163), (163, 123)] {
+        let stream = [
+            &CLOSED[..2],
+            &CLOSED[old..old + 40],
+            &CLOSED[112..123],
+            &CLOSED[new..new + 40],
+            &CLOSED[203..234],
+        ]
+        .concat();
+        roundtrip(
+            declaration(Au02, AU2C, (128, 96), None),
+            &stream,
+            &[0, 42, 93, 124],
+            0,
+        );
+    }
+}
+
+#[test]
 fn direct_colour_stays_on_the_same_logical_stream_across_sparse_units() {
     const MOVED: &[u8] =
         include_bytes!("../../../../../../codec/av2/tests/data/avm-x-renumber.obu");

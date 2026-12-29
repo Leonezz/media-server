@@ -36,6 +36,50 @@ pub struct Av2DirectLayer {
     embedded: u8,
 }
 
+/// Binding of the sample entry's direct properties (§3.2.3). Reset at a
+/// discontinuity or description change. The first MSDO changes the namespace
+/// even if this particular TU cannot use the properties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Av2DirectBinding {
+    #[default]
+    Pending,
+    Bound(Av2DirectLayer),
+    /// The first MSDO omitted the previously bound physical X layer.
+    Unlisted,
+}
+
+impl Av2DirectBinding {
+    /// Observe each assembled TU in decoding order. For a transactional
+    /// export, observe on a copy until the entire sample has been accepted.
+    pub fn observe(&mut self, unit: &Av2TemporalUnit) -> Mp4AdapterResult<Av2DirectLayer> {
+        if let Self::Bound(mut layer) = *self
+            && unit.initial_stream_assignment().is_some()
+        {
+            *self = match unit.successor_stream_id(layer.stream) {
+                Some(index) => {
+                    layer.stream = index;
+                    Self::Bound(layer)
+                }
+                None => Self::Unlisted,
+            };
+        }
+        let previous = match *self {
+            Self::Pending => None,
+            Self::Bound(layer) => Some(layer),
+            Self::Unlisted => return Err(unsupported()),
+        };
+        let layer = Av2DirectLayer::resolve(previous, unit)?;
+        *self = Self::Bound(layer);
+        Ok(layer)
+    }
+}
+
+fn unsupported() -> Mp4AdapterError {
+    Mp4AdapterError::UnsupportedCodec(
+        "AV2 direct sample-entry properties require an unambiguous first layer".into(),
+    )
+}
+
 impl Av2DirectLayer {
     fn of(frame: &Av2CodedFrame) -> Self {
         Self {
@@ -44,9 +88,7 @@ impl Av2DirectLayer {
         }
     }
 
-    /// Resolve the sample entry's direct layer (§3.2.3) in decoding order.
-    /// Preserve the returned identity until a discontinuity or entry change.
-    pub fn resolve(previous: Option<Self>, unit: &Av2TemporalUnit) -> Mp4AdapterResult<Self> {
+    fn resolve(previous: Option<Self>, unit: &Av2TemporalUnit) -> Mp4AdapterResult<Self> {
         let first = &unit.frames()[0];
         let selection = first.layer_selection();
         // The first picture of a sparse TU can belong to another stream.
@@ -57,11 +99,6 @@ impl Av2DirectLayer {
             .iter()
             .filter(|f| f.stream_id() == stream)
             .min_by_key(|f| f.header().mlayer_id());
-        let unsupported = || {
-            Mp4AdapterError::UnsupportedCodec(
-                "AV2 direct sample-entry properties require an unambiguous first layer".into(),
-            )
-        };
         let direct = previous
             .or_else(|| base.map(Av2DirectLayer::of))
             .ok_or_else(unsupported)?;
@@ -165,7 +202,11 @@ impl Av2DirectLayer {
             ));
         }
         has_properties
-            .then(|| Self::resolve(previous, unit))
+            .then(|| {
+                previous
+                    .map_or(Av2DirectBinding::Pending, Av2DirectBinding::Bound)
+                    .observe(unit)
+            })
             .transpose()
     }
 

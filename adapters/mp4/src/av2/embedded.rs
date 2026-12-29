@@ -331,12 +331,10 @@ impl InBand {
         if !unit.ends_previous_multistream()
             && self.position.as_ref().is_some_and(|p| unit.follows(p))
         {
-            layers.extend(
-                self.local
-                    .iter()
-                    .copied()
-                    .filter(|d| present & (1 << d.layer.stream_id) == 0),
-            );
+            layers.extend(self.local.iter().copied().filter_map(|mut d| {
+                d.layer.stream_id = unit.successor_stream_id(d.layer.stream_id)?;
+                (present & (1 << d.layer.stream_id) == 0).then_some(d)
+            }));
         }
         let local = selection.global().map(|_| layers.clone());
         add_global(&mut layers, selection);

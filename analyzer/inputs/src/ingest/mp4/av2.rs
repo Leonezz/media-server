@@ -11,7 +11,10 @@ use codec_av2::{
 };
 use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
-    demux::{Av2DirectLayer, Av2SampleProjection, SampleInterpreter, decode_av2_file_sample},
+    demux::{
+        Av2DirectBinding, Av2DirectLayer, Av2SampleProjection, SampleInterpreter,
+        decode_av2_file_sample,
+    },
     errors::{Mp4AdapterError, Mp4AdapterResult},
     inventory::SampleSapGroups,
     timeline::IndexedSample,
@@ -130,7 +133,7 @@ pub(super) struct State {
     // Consecutive samples across description changes, never across a gap.
     samples: u64,
     file_only: bool,
-    direct: Option<Av2DirectLayer>,
+    direct: Av2DirectBinding,
     embedded: Option<Av2EmbeddedAlpha>,
     order: crate::ingest::elementary::Av2History,
     // Only the origins of still-addressable parameter sets cross samples.
@@ -417,7 +420,7 @@ impl Track {
                 assembler: *assembler,
                 samples: previous.as_ref().map_or(0, |old| old.samples),
                 file_only: false,
-                direct: None,
+                direct: Av2DirectBinding::default(),
                 embedded: None,
                 order: Default::default(),
                 origins,
@@ -547,9 +550,8 @@ impl Track {
         });
         let mut property_error = None;
         let mut pixel_error = None;
-        let direct = match Av2DirectLayer::resolve(state.direct, &tu) {
+        let direct = match state.direct.observe(&tu) {
             Ok(layer) => {
-                state.direct = Some(layer);
                 record.av2_direct_layer = layer.physical(&tu);
                 if state.file_only
                     && let Some(physical) = record.av2_direct_layer

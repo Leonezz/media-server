@@ -122,6 +122,13 @@ impl References {
     fn observe(&mut self, unit: &Av2TemporalUnit) -> Mp4AdapterResult<()> {
         if unit.ends_previous_multistream() {
             self.0.clear();
+        } else if unit.initial_stream_assignment().is_some() {
+            // A stream can be absent when the first MSDO assigns its
+            // index. Keep its references for the next dependent picture.
+            self.0 = std::mem::take(&mut self.0)
+                .into_iter()
+                .filter_map(|(x, sources)| Some((unit.successor_stream_id(x)?, sources)))
+                .collect();
         }
         let mut previous = None;
         for frame in unit.frames() {

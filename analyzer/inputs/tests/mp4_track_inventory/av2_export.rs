@@ -769,6 +769,98 @@ fn sparse_extended_layers_retain_their_references_across_a_partial_restart() {
 }
 
 #[test]
+fn the_first_msdo_preserves_sparse_decoder_and_property_identities() {
+    for (old, new, depth) in [(123, 163, false), (163, 123, false), (123, 163, true)] {
+        let first = &CLOSED[old..old + 40];
+        let second = [&CLOSED[114..123], &CLOSED[new..new + 40]].concat();
+        let last = &CLOSED[205..234];
+        let s = layered_file(
+            if depth {
+                direct_pixels(&[0, 0, 0, 1, 1, 8, 0xc0], None)
+            } else {
+                layered_entry(None, false, None)
+            },
+            &[first, &second, last],
+            &[1],
+        );
+        let ids = sample_ids(&s);
+        assert_eq!(ids.len(), 3);
+        assert_eq!(s.presentation().displays().len(), 4, "{:?}", s.diagnostics);
+        let clip = remux_all_layers(&s);
+        if depth {
+            assert_eq!(
+                ids.iter()
+                    .map(|&id| s.mp4_record(id).unwrap().av2_direct_layer)
+                    .collect::<Vec<_>>(),
+                [Some((1, 0)), None, Some((1, 0))]
+            );
+            // A raw OBU stream cannot preserve the container's depth role.
+            let graph = clip.presentation();
+            assert_eq!(
+                graph
+                    .displays()
+                    .iter()
+                    .map(|d| graph.auxiliary_plane(d.id))
+                    .collect::<Vec<_>>(),
+                [
+                    Some(AuxiliaryPlane::Depth),
+                    None,
+                    Some(AuxiliaryPlane::Depth),
+                    None
+                ]
+            );
+            continue;
+        }
+        let expected = [
+            &CLOSED[..2],
+            first,
+            &CLOSED[112..114],
+            &second,
+            &CLOSED[203..234],
+        ]
+        .concat();
+        assert_eq!(annex_b(&s), expected);
+        assert_eq!(annex_b(&remux_all_layers(&s)), expected);
+    }
+}
+
+#[test]
+fn the_first_msdo_cannot_turn_an_old_physical_label_into_a_different_property_target() {
+    let mut second = CLOSED[114..123].to_vec();
+    second[6] = 0x40; // X1 became stream 0, the new, lower X0 became stream 1.
+    second.extend_from_slice(&CLOSED[11..49]);
+    for (old_x, samples) in [
+        (1, [&CLOSED[123..163], second.as_slice(), &CLOSED[91..101]]),
+        // X0 is not listed in [X1, X2]; it does not become logical stream 0.
+        (0, [&CLOSED[11..49], &CLOSED[114..163], &CLOSED[205..223]]),
+    ] {
+        let entry = direct_pixels(&[0, 0, 0, 1, 1, 8, 0xc0], None);
+        let s = layered_file(entry, &samples, &[1]);
+        let ids = sample_ids(&s);
+        assert_eq!(s.presentation().displays().len(), 3, "{:?}", s.diagnostics);
+        assert_eq!(
+            ids.iter()
+                .map(|&id| s.mp4_record(id).unwrap().av2_direct_layer)
+                .collect::<Vec<_>>(),
+            [Some((old_x, 0)), None, None],
+            "{:?}",
+            s.diagnostics
+        );
+        for (&id, shown) in ids[1..]
+            .iter()
+            .zip(s.presentation().displays().iter().skip(1))
+        {
+            assert_eq!(s.presentation().auxiliary_plane(shown.id), None);
+            assert!(
+                s.diagnostics
+                    .iter()
+                    .any(|d| d.frame_id == Some(id) && d.code == "MP4_AV2_INVALID")
+            );
+        }
+    }
+}
+
+#[test]
 fn complete_av2_preserves_the_file_timeline_when_transport_properties_conflict() {
     let first = [FULL_709, &IVF[46..286]].concat();
     let mut pixels = layered_entry(None, true, Some((1, true)));

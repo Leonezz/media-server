@@ -384,8 +384,9 @@ configuration. A citation alone says nothing about which checks ran.
   to a tile layout. Continuation tile groups retain their own byte ranges.
   A temporal unit can contain multiple coded pictures and a picture can refresh
   multiple slots. [`Av2OutputOrder`](../codec/av2/src/assembly/output.rs)
-  keeps one queue per logical stream. MSDO can change the extended layer ID
-  of a stream without moving its pending pictures to another stream.
+  keeps one queue per logical stream. The first MSDO maps existing physical
+  X histories to their declared stream indices, even for absent pictures.
+  Subsequent X changes preserve these logical queues.
   In a recording that starts partway through a stream, each extended layer
   can join at its own access point. Replay includes earlier waiting units
   for their global declarations, even when several units share an IVF record.
@@ -466,7 +467,10 @@ configuration. A citation alone says nothing about which checks ran.
   the runs and description indices for the selected range.
 - **AV2 component inspection.** The [direct-layer lookup](inputs/src/ingest/mod.rs)
   binds the sample entry's colour and channel declarations to the physical X
-  and M layers of the output instruction. Preserve unrelated layers, coded
+  and M layers of the output instruction. The [binding](../adapters/mp4/src/demux/annex_b/layers.rs)
+  follows the first MSDO even when a property cannot be used on that sample.
+  If the table omits the old X, its numeric label cannot select another
+  stream in the same description. Preserve unrelated layers, coded
   colour tags and raw sample values. Unused, auxiliary or fourth-colour
   components in a colour image disallow RGB conversion even when a matrix
   coefficient is available. [Pixel probes](playback/src/frame.rs) expose an

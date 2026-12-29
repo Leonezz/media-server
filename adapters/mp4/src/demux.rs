@@ -27,7 +27,7 @@ use crate::{
 mod annex_b;
 mod tracks;
 pub use crate::av2::decode_all_layers as decode_av2_file_sample;
-pub use annex_b::{Av2AnnexBExtractor, Av2DirectLayer};
+pub use annex_b::{Av2AnnexBExtractor, Av2DirectBinding, Av2DirectLayer};
 use tracks::IndexedTracks;
 pub use tracks::{Av2SampleProjection, InterpretedSample, SampleInterpreter, declared_duration};
 pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace, validate_cmaf_audio};

@@ -5,7 +5,7 @@ mod layers;
 
 use std::fmt;
 
-pub use layers::Av2DirectLayer;
+pub use layers::{Av2DirectBinding, Av2DirectLayer};
 
 use bytes::{Bytes, BytesMut};
 use codec_av2::{

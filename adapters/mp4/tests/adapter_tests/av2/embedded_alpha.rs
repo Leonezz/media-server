@@ -3,7 +3,7 @@
 use super::*;
 use codec_av2::assembly::Av2Output;
 use mp4_adapter::{
-    demux::{Av2AnnexBExtractor, Av2DirectLayer, decode_av2_file_sample},
+    demux::{Av2AnnexBExtractor, Av2DirectBinding, decode_av2_file_sample},
     mux::Av2RemuxEntry,
     track::{Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, Av2EmbeddedLayer},
 };
@@ -80,7 +80,7 @@ fn av02_is_known_before_media_and_au02_follows_selected_layers() {
             );
         }
         let mut extractor = Av2AnnexBExtractor::decode_exact(bytes).unwrap();
-        let mut direct = None;
+        let mut binding = Av2DirectBinding::default();
         for (i, (start, end)) in [(0, 94), (94, 121), (121, 138)].into_iter().enumerate() {
             let pos = if start == 0 && kind == Av02 {
                 50
@@ -90,7 +90,7 @@ fn av02_is_known_before_media_and_au02_follows_selected_layers() {
             let sample = Bytes::copy_from_slice(&alpha[pos..end]);
             let unit = decode_av2_file_sample(&mut assembler, &config, pos as u64, sample.clone())
                 .unwrap();
-            direct = Some(Av2DirectLayer::resolve(direct, &unit).unwrap());
+            let direct = Some(binding.observe(&unit).unwrap());
             state.observe(&unit, direct).unwrap();
             assert_eq!(state.pairs(), &[PAIR]);
             let [texture, auxiliary] = unit.frames() else {
@@ -218,7 +218,7 @@ fn sparse_streams_keep_their_logical_roles_across_a_partial_restart() {
         both[1029 - 797] = label;
         let mut state = Av2EmbeddedAlpha::new(&config, Some(&pixi())).unwrap();
         let mut assembler = Av2TemporalAssembler::default();
-        let mut direct = None;
+        let mut binding = Av2DirectBinding::default();
         let (first, restart) = if let Some(offset) = config.first_obu_offset() {
             assembler
                 .install_external_parameters(offset, config.obus())
@@ -245,7 +245,7 @@ fn sparse_streams_keep_their_logical_roles_across_a_partial_restart() {
                 Bytes::copy_from_slice(sample),
             )
             .unwrap_or_else(|error| panic!("TU {i}, {:?}: {error}", config.kind()));
-            direct = Some(Av2DirectLayer::resolve(direct, &unit).unwrap());
+            let direct = Some(binding.observe(&unit).unwrap());
             state.observe(&unit, direct).unwrap();
             assert_eq!(state.pairs(), &[X_PAIR], "TU {i}, {:?}", config.kind());
             assert_eq!(TEXTURE.physical(&unit), tx.map(|x| (x, 0)));
@@ -335,7 +335,10 @@ fn only_the_atlas_composition_using_this_alpha_and_texture_consumes_the_pair() {
         )
         .unwrap();
         selected
-            .observe(&unit, Some(Av2DirectLayer::resolve(None, &unit).unwrap()))
+            .observe(
+                &unit,
+                Some(Av2DirectBinding::default().observe(&unit).unwrap()),
+            )
             .unwrap();
         assert_eq!(selected.pairs(), expected);
     }
@@ -360,7 +363,7 @@ fn dormant_records_and_a_previous_entry_cannot_supply_the_missing_pair() {
         let sample = [lcr, &TIP[8..86]].concat();
         let unit = decode_av2_file_sample(&mut assembler, &au, 500 + i as u64 * 100, sample.into())
             .unwrap();
-        let direct = Some(Av2DirectLayer::resolve(None, &unit).unwrap());
+        let direct = Some(Av2DirectBinding::default().observe(&unit).unwrap());
         if i == 1 {
             assert!(selected.observe(&unit, None).is_err());
             assert_eq!(selected.pairs(), &[PAIR]);
@@ -391,6 +394,47 @@ fn renamed_msdo() -> Vec<u8> {
 }
 
 #[test]
+fn initial_msdo_preserves_the_absent_texture_when_alpha_takes_its_old_number() {
+    let (colour, alpha) = sequences();
+    let config = config(Au02, &[]);
+    let mut state = Av2EmbeddedAlpha::new(&config, Some(&pixi())).unwrap();
+    let mut assembler = Av2TemporalAssembler::default();
+    let mut binding = Av2DirectBinding::default();
+    let texture = [
+        renamed(X_TEXTURE, 1),
+        renamed(&colour, 1),
+        renamed(&X[33..251], 1),
+    ]
+    .concat();
+    let join = [
+        renamed_msdo(),
+        renamed(X_ALPHA, 2),
+        renamed(&alpha, 2),
+        renamed(&X[276..291], 2),
+    ]
+    .concat();
+    // Physical X1 becomes index 0, X2 becomes index 1. The original
+    // colour LCR remains meaningful while only X2 contributes a picture.
+    for (i, bytes) in [texture, join, renamed(&X[293..523], 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let unit =
+            decode_av2_file_sample(&mut assembler, &config, 1000 * (i as u64 + 1), bytes.into())
+                .unwrap();
+        let layer = binding.observe(&unit).unwrap();
+        assert_eq!(layer.physical(&unit), (i != 1).then_some((1, 0)));
+        let direct = Some(layer);
+        state.observe(&unit, direct).unwrap();
+        if i == 0 {
+            assert!(state.pairs().is_empty());
+        } else {
+            assert_eq!(state.pairs(), &[X_PAIR]);
+        }
+    }
+}
+
+#[test]
 fn texture_can_restart_at_the_previous_alpha_label_with_the_same_local_id() {
     let (colour, alpha) = sequences();
     let first = first_pair(X_TEXTURE, &colour, &alpha);
@@ -406,7 +450,7 @@ fn texture_can_restart_at_the_previous_alpha_label_with_the_same_local_id() {
     let config = config(Au02, &[]);
     let mut state = Av2EmbeddedAlpha::new(&config, Some(&pixi())).unwrap();
     let mut assembler = Av2TemporalAssembler::default();
-    let mut direct = None;
+    let mut binding = Av2DirectBinding::default();
     for (i, (bytes, tx, ax)) in [
         (first, Some(0), Some(1)),
         (restart, Some(1), None),
@@ -422,8 +466,8 @@ fn texture_can_restart_at_the_previous_alpha_label_with_the_same_local_id() {
             bytes.into(),
         )
         .unwrap_or_else(|error| panic!("TU {i}: {error:?}"));
-        let current = Av2DirectLayer::resolve(direct, &unit).unwrap();
-        direct = Some(current);
+        let current = binding.observe(&unit).unwrap();
+        let direct = Some(current);
         assert_eq!(current.physical(&unit), tx.map(|x| (x, 0)));
         assert_eq!(OTHER.physical(&unit), ax.map(|x| (x, 0)));
         state.observe(&unit, direct).unwrap();
@@ -462,7 +506,7 @@ fn an_absent_direct_layer_keeps_its_original_lcr_colour_when_both_labels_move() 
     let config = config(Au02, &[]);
     let mut state = Av2EmbeddedAlpha::new(&config, Some(&pixi())).unwrap();
     let mut assembler = Av2TemporalAssembler::default();
-    let mut direct = None;
+    let mut binding = Av2DirectBinding::default();
     for (i, (bytes, physical)) in [
         (first, Some((0, 0))),
         (restart, None),
@@ -478,8 +522,8 @@ fn an_absent_direct_layer_keeps_its_original_lcr_colour_when_both_labels_move() 
             bytes.into(),
         )
         .unwrap();
-        let current = Av2DirectLayer::resolve(direct, &unit).unwrap();
-        direct = Some(current);
+        let current = binding.observe(&unit).unwrap();
+        let direct = Some(current);
         assert_eq!(current.physical(&unit), physical);
         state.observe(&unit, direct).unwrap();
         assert_eq!(state.pairs(), &[X_PAIR]);
